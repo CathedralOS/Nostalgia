@@ -4,7 +4,7 @@
 
 ## Run the checks
 
-Use a sibling Silicon checkout with [MC68000 interrupt entry and RTE](https://github.com/CathedralOS/Silicon/tree/f7db1f37964cda84d96fe71bb82c16e1b31da511/processors/m68k).
+Use a sibling Silicon checkout with [MC68000 multiply and divide](https://github.com/CathedralOS/Silicon/tree/6be36267fceb5ba1e7d050931f57d8f0dd4a421b/processors/m68k).
 
 ~~~sh
 omega build --offline --compare-tests media/cartridges/build.omg
@@ -18,7 +18,7 @@ omega build --offline --build-dir build/genesis apps/genesis_probe/build.omg
 Each `step` checks the [video interrupt lines](core/VDP.md#interrupts) against the CPU mask before fetching an instruction. Successful interrupt entry consumes 44 CPU clocks and advances both video and sound before fetching the handler. Only the handler instruction counts toward the instruction budget. Failed entry leaves the request pending.
 
 * `power` clears volatile state, sets the region pins and reads SSP and PC from the first eight bytes in big-endian order. `reset` restarts the processor and its cycle count while retaining board memory. Processor reset currently charges the four vector reads only. The board maps each CPU clock to seven [master ticks](../../runtime/machines/clocks.omg). External reset, prefetch and bus contention timing remain open.
-* `run` stops on the first unimplemented instruction, privilege violation, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
+* `run` stops on the first unimplemented instruction, privilege violation, zero divisor, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
 * The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. Word transfers use the even byte as the high byte. Unbacked addresses stop. The board implements no speculative cartridge mirroring, mapper writes or save RAM.
 * The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. Serial I/O, six-button phases and electrical settling are unmodeled.
 * A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent save codec and whole-session replay remain open.
