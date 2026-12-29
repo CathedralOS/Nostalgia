@@ -21,7 +21,15 @@ omega build --offline --build-dir build/genesis apps/genesis_probe/build.omg
 * The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. Serial I/O, six-button phases and electrical settling are unmodeled.
 * A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent save codec and whole-session replay remain open.
 
-The [Mode 5 video ports](core/VDP.md) support register and video memory transfers, clocked VRAM fills and approximate beam status. Rendering, memory DMA, VRAM copy, Z80 execution and sound devices remain unimplemented. No gameplay or real-time throughput has been verified.
+The [Mode 5 video ports](core/VDP.md) support register and video memory transfers, clocked VRAM fills and approximate beam status. Rendering, memory DMA, VRAM copy, Z80 execution and FM synthesis remain unimplemented. No gameplay or real-time throughput has been verified.
+
+## Integrated PSG
+
+The MC68000 writes to `$C00011`, `$C00013`, `$C00015` or `$C00017` by byte, or to the corresponding even address by word using its low byte. Reads and even-byte writes stop. The port works independently of the Z80 bus grant.
+
+[The PSG](core/psg.omg) advances with the board. Call `psg_sample(@g)` for the instantaneous unsigned sum of three tone channels and one noise channel, from 0 through 32,764. The output is a raw level without a prescribed sample rate. There is no audio buffer, analog filtering, resampling or playback. The half-wave polarity, register latch, counters, noise state and fractional clocks survive checkpoint copies. A CPU-only reset advances the PSG through the reset cycles and preserves the registers.
+
+[Tests](tests/psg.omg) cover lane selection, the `$175D` guest upload, fractional clock boundaries, stable reloads, attenuation, periodic and white noise and checkpoint replay. See [implementation sources](PROVENANCE.md) for timing and reset assumptions.
 
 ## Z80 bus from the MC68000
 
