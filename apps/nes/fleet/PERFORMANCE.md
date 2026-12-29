@@ -10,6 +10,19 @@ The SDL2 wall ran 32 resident consoles with 32 previews, one repeated image and 
 build/nes/wall/omega-program 32 32 1 --threads 2 --offscreen 740 tests/nes/fleet/run.pads game.nes
 ```
 
+### Starting the wall at a checkpoint
+
+A 32-preview Contra sample using `--offscreen-from 740` ran 740 setup frames in place of 23,680. Each board then executed one untimed presentation and 27 timed frames on the two-thread wall. The one-second interval averaged 26.902 FPS per preview with a 41.25 ms p95. All 27 batches missed 60 Hz. This checks setup cost and equivalence under a changing background load. The difference from the earlier sample does not demonstrate a steady-state speedup.
+
+All 32 slots matched the uninterrupted single-board reference through frame 768, including CPU cycle and poll counts, PCM, memory, PPU status and picture digests. A second run started one frame before a controller transition, using four boards and alternating two cartridges. Both page changes occurred before the last presentation. All four slots matched their references through frame 388, including the final two pictures. Use the reported final frame when repeating a timed run.
+
+~~~sh
+build/nes/wall/omega-program 32 32 1 --threads 2 --offscreen-from 740 tests/nes/fleet/run.pads contra.nes
+build/nes/fleet/omega-program 1 768 1 --run 1 tests/nes/fleet/run.pads --render 1 --reference contra.nes
+build/nes/wall/omega-program 4 2 1 --threads 2 --offscreen-from 139 tests/nes/fleet/run.pads smb3.nes contra.nes
+build/nes/fleet/omega-program 4 388 1 --run 1 tests/nes/fleet/run.pads --render 4 --reference smb3.nes contra.nes
+~~~
+
 ## Short active-input checks with shared warm-up
 
 On the Windows host above, pin one fleet process to logical processor 6 and request one thread. These checks use Contra (U) with [run.pads](../../../tests/nes/fleet/run.pads), including held Right and B at the checkpoint. For each command, only one board executes the 740-field intro. Every board runs the entire untimed practice span, restores its own state, and then executes every timed field. The 32 rendered boards generate palette frames in memory. No window or GPU upload is involved.
