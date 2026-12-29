@@ -179,7 +179,7 @@ The [channel-zero front end](core/nv2a/pgraph.omg) accepts a 4 KiB RAMHT at PRAM
 
 Enable PGRAPH context validity (`CTX_CONTROL = 0x10000`), PGRAPH FIFO access and CACHE1 PULL0 access to drain the cache. The model advances CACHE1 GET by four per completed method, using a 256-position counter over 128 physical slots. [Nouveau advances GET in four-byte steps](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/engine/fifo/nv04.c#L292-L319). The exact wrap point and service rate still need Xbox hardware confirmation.
 
-SET_OBJECT selects a graphics context for one of eight subchannels. ENGINE, PULL1 and the five CTX_CACHE banks expose the binding. The graphics classes are NV062 CONTEXT_SURFACES_2D, NV09F IMAGE_BLIT and a color-clear subset of NV097 KELVIN_PRIMITIVE. NV062 methods `0x300` through `0x30C` set the shared surface format, source and destination pitches and offsets. The board retains a stalled entry and records the reason in `xbox.master.fifo.graph.stop` until a dispatch succeeds. This diagnostic belongs to the emulator. No guest interrupt is synthesized. Other classes remain unsupported.
+SET_OBJECT selects a graphics context for one of eight subchannels. ENGINE, PULL1 and the five CTX_CACHE banks expose the binding. The graphics classes are NV062 CONTEXT_SURFACES_2D, NV09F IMAGE_BLIT and the color-clear and immediate triangle subsets of NV097 KELVIN_PRIMITIVE. NV062 methods `0x300` through `0x30C` set the shared surface format, source and destination pitches and offsets. The board retains a stalled entry and records the reason in `xbox.master.fifo.graph.stop` until a dispatch succeeds. This diagnostic belongs to the emulator. No guest interrupt is synthesized. Other classes remain unsupported.
 
 [Pull tests](tests/pull.omg) exercise an x86 guest that submits five methods on subchannel 3 and reads back GET, class, engine and empty status across split execution. Further tests check failed bindings, an unknown method, a blocked full cache and slot reuse across wrap. See the [xemu puller](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pfifo.c#L142-L221), [context cache and NV062 methods](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L649-L758) and [class definitions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L776-L807).
 
@@ -198,6 +198,22 @@ After the initial SIZE check the scheduler copies one pixel per eligible guest r
 The model takes 12-bit inclusive minima and maxima at `0x1D98` and `0x1D9C`, intersects the rectangle with the programmed surface and reads the clear color at `0x1D90`. CLEAR_SURFACE (`0x1D94`) selects red, green, blue and alpha independently with bits 4–7. Enabled channels replace the corresponding destination bytes. The complete clipped extent must fit the writable DMA object, physical RAM and caller backing before the first pixel changes. An entirely clipped rectangle consumes the method without a store. Inverted rectangles and unsupported operations stall with a diagnostic. The board holds CLEAR_SURFACE at the head and writes one pixel per eligible retirement. The timing and clip model still need physical Xbox validation.
 
 The [hardware register definitions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L830-L870), [nxdk clear masks](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h#L637-L647) and [xemu clear path](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/gl/draw.c#L25-L105) inform this subset. [Board tests](tests/clear.omg) check exact masked bytes, the last legal pixel, out-of-bounds rejection, disabled channels and empty intersections. The [guest probe](../../apps/xbox_probe/clear_guest.omg) programs an entire frame through PFIFO. No vertex processing, shaders, texture sampling or triangle rasterization is involved.
+
+### NV097 immediate triangles
+
+[Triangle commands](core/nv2a/triangle.omg) use the same color DMA object, zero-origin clip rectangle and pitched A8R8G8B8 target as clears. The guest explicitly selects all four color writes and smooth shading, then sends complete groups of three vertices between BEGIN and END. The command subset follows the [nxdk register definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h) and [xemu immediate vertex handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2616-L2641).
+
+| Method | Supported values |
+| --- | --- |
+| `0x0358` SET_COLOR_MASK | `0x01010101` enables all channels |
+| `0x037C` SET_SHADE_MODE | `0x1D01` selects smooth interpolation |
+| `0x17FC` SET_BEGIN_END | 5 begins TRIANGLES, 0 ends |
+| `0x156C` SET_DIFFUSE_COLOR4UB or `0x194C` SET_VERTEX_DATA4UB slot 3 | Latch R, G, B, A in low-to-high byte order |
+| `0x1900` SET_VERTEX_DATA2S slot 0 | Signed X in low 16 bits and signed Y in high 16 bits, Z=0 and W=1. Emit a vertex with the latched diffuse color. |
+
+The synthetic pipeline assumes screen-space positions and direct diffuse output. It omits transforms, shader execution, combiner programming, culling, depth, texturing and blending. Integer pixel centers and top-left ownership follow the [Direct3D rasterization convention](https://learn.microsoft.com/en-us/windows/win32/direct3d9/rasterization-rules). Signed edge functions normalize winding. The model interpolates RGBA using integer barycentric weights and rounds each channel to nearest with ties up. Pixel rules, rounding and timing await hardware comparison.
+
+The clipped bounding box must fit writable DMA, RAM and caller backing before the first sample. This conservative check includes uncovered corners. Degenerate and fully clipped primitives produce no stores. The third vertex holds the FIFO head for one eligible tick per bounding-box sample. Unsupported setup, incomplete groups at END and invalid targets retain the failing entry with a diagnostic. [Tests](tests/triangle.omg) check both windings, a shared diagonal, signed clipping, empty primitives, pitch padding and recovery after extending a short DMA object.
 
 ## Verification
 
