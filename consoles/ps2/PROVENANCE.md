@@ -28,6 +28,12 @@ The [Direct RDRAM datasheet, InitDev](https://retrocdn.net/images/6/68/Direct_RD
 
 The automatic 4 KiB reserve, fixed and automatic heap end calculations, and empty argument layout follow the behavior documented by [Play! startup services](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2420-L2519). The [Play! thread context definition](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.h#L151-L167) sizes the context at 0x2A0 bytes. These are compatibility assumptions for direct entry. Verification covers synthetic programs and observed progression through startup calls, without a BIOS or hardware timing comparison.
 
+## EE thread descriptors
+
+[PS2tek](https://psi-rockin.github.io/ps2tek/#bioseethreading) describes the priority queues, shared heap, dormant state and thread context. PS2SDK documents [self ID and limits](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L57-L66), [the two layouts](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L190-L230) and [signed selectors](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L43-L61). Its [threading notes](https://akuhak.github.io/ps2sdk-doxy/ee/group__libkernel.html) reserve priority zero for kernel use and specify 16-byte stack alignment. Both local Ace Combat startup probes requested a priority-zero thread.
+
+The direct-entry model follows Play! for [creation and deletion results](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1880-L1940) and [status-only queries, vacant slots and selective output](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2142-L2222). First-free ID allocation, main ID 1, rejecting small stacks and requiring backed user addresses are model choices. These behaviors have not been measured on physical hardware.
+
 ## Single-thread semaphores
 
 The [PS2SDK kernel header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L181-L189) defines the descriptor layout and a 256-object limit. The [syscall numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L77-L86) identify interrupt variants, and the [EE syscall table](https://www.psdevwiki.com/ps2/EE_Syscalls) distinguishes reserved positive 0x49 from negative iDeleteSema. The [PS2SDK semaphore documentation](https://akuhak.github.io/ps2sdk-doxy/ee/group__libkernel.html) describes the different outcomes of an empty wait and an empty poll.
