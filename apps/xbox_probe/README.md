@@ -58,6 +58,12 @@ The [clear guest](clear_guest.omg) programs a 640×480 display with 64 padding b
 
 All four commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
 
+### Controller S to NV097 replay
+
+The [controller regression](controller_tests.omg) runs with the normal probe `--compare-tests` build. It combines the [board USB fixture](../../consoles/xbox/tests/usb.omg) with the compact clear guest. The fixture preloads endpoint 0 descriptors and a short x86 extension in low RAM. The guest assigns address 5, sets configuration 1 and schedules endpoint 1 IN in frame 4. The test advances emulated time to one tick before polling, saves the console and RAM, and injects Controller S pressures. It requires no physical controller, firmware or game.
+
+The next guest instruction crosses the poll deadline. The guest reads the 20-byte report’s A/B/X/Y pressure word from `0xC04` into EAX and writes it to the second clear color in the push buffer at `0x12050`. Only NV097 writes the framebuffer. With A at 122, B at 45 produces `0xFF002D7A` inside the rectangle. Substituting X at 211 produces `0xFFD3007A`. The test checks DMA completion, the guest register, packet and cached operand, framebuffer bytes and all 32 pixels. Restoring before the poll and splitting the draw mid-row must reproduce the image and CPU, USB and display timing.
+
 ## Firmware reset
 
 ```powershell
