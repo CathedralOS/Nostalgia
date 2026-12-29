@@ -16,7 +16,18 @@ Windows executables end in `.exe`. Arguments are console count, field count, thr
 * The image list repeats in order. For comparison use twice as many slots as images and render exactly the first half. For each pair compare the slot lines after removing the slot number and optional picture digest. Check the exit status and expected field count as well.
 * Exit 2 indicates invalid arguments or tape loading, 3 a failed board or insufficient workers, and 4 failed storage allocation. A failed board is excluded from further execution. Other slots continue. A failed run is invalid for throughput comparisons.
 
-Use `--scene WARMUP SPAN` in place of `--bench WARMUP` to repeat an exact section of a movie. Supply a single cartridge. All boards advance through warm-up and one practice pass. Each pass then begins from the same saved starting state and input position. Every board executes its own CPU, video and sound hardware. The timed interval includes subsequent restores. The slot reports show the final movie position and the summary counts all measured steps. For a component breakdown use `--profile WARMUP` on one NTSC console and one thread, with a frame count in place of seconds. See [examples and caveats](PERFORMANCE.md).
+## Independent movies and repeatable scenes
+
+By default every board receives the same movie. To run distinct inputs, replace the movie argument with `--movies N` followed by exactly N paths. Use `-` for a neutral track. N must be between one and the number of boards. Put this option after `--render` and `--reference` if present. The tracks and cartridges each repeat from the first item in their list. Slot i takes movie `i % N` and cartridge `i % image_count`.
+
+```sh
+build/snes/fleet/omega-program 4 60 1 1 --render 2 --movies 2 - tests/snes/clock.sgc world.zip
+build/snes/fleet/omega-program 8 1 1 --scene 4 3 --render 4 --movies 3 - tests/snes/clock.sgc tests/snes/start.sgc world.zip f-zero.zip
+```
+
+In the first command, slots 0 and 2 receive neutral input. Slots 1 and 3 use the tape's 32,076 Hz audio clock. Each pair contains one rendered and one headless board. Compare frames, PC, master ticks, controller polls, sample pairs, PCM and memory within each pair. The picture digest is present only for the rendered board. A tape's power events, EOF and parse failures affect only the slots following that tape.
+
+Use `--scene WARMUP SPAN` in place of `--bench WARMUP` to repeat a field range across the fleet. All boards advance through warm-up and one practice pass. Each pass then restores one checkpoint per distinct cartridge and movie pairing. The second command uses six checkpoints for eight boards. Repeated pairs share a checkpoint while each board retains its own display policy. Every board executes its own CPU, video and sound hardware. The timed interval includes subsequent restores. The slot reports show the final movie position and the summary counts all measured steps. For a component breakdown use `--profile WARMUP` on one NTSC console and one thread, with a frame count in place of seconds. See [examples and caveats](PERFORMANCE.md).
 
 ## Differential audit
 
@@ -103,11 +114,21 @@ The wall allocates a separate upload buffer for each slot. Workers touch these p
 
 ## Ownership
 
-Each image argument gets one immutable byte buffer. All boards referencing that argument share it. Each board owns the processor state, cartridge RAM, picture, audio ring and replay cursor. No rewind ring or physical display is allocated by the runner. At placement the complete board borrows an image and the movie. Workers never copy the board to step a field.
+Each image argument gets one immutable byte buffer. All boards referencing that argument share it. Each board owns the processor state, cartridge RAM, picture, audio ring and replay cursor. No rewind ring or physical display is allocated by the runner. At placement each board borrows an image and the exact byte range for its [input track](../boards/movies.omg). The CLI reserves 1 MiB of virtual address space per named track and packs the actual bytes into the front of the allocation. Each movie must be smaller than 1 MiB. Workers never copy the board to step a field.
 
 One coordinator publishes a set of disjoint tickets, then increments the epoch. Workers and the coordinator claim tickets by atomic fetch-add. A release/acquire completion barrier precedes observation or reuse. The scheduler grants each worker a slice of only the console it owns. Page storage is released after joining the workers and before releasing media.
 
 Omega 0.1.0 dc282c62 cannot zero-initialize a record with borrowed slices. Directly indexing a slice of such records at the raw borrow site also failed native lowering with “reference observation has no exact live backing”. Placement initializes the complete value once, then a typed function indexes the initialized slice. This keeps the native memory boundary out of the core.
+
+## Independent replay checks on Windows x86-64
+
+Run `omega build --offline --compare-tests --build-dir build/snes/boards apps/snes/boards/build.omg` for the [routing and checkpoint tests](../boards/movie_tests.omg). The following local checks used Super Mario World (USA) and F-Zero (USA).
+
+* A single thread ran three fields with 32 rendered boards and again with 128 headless boards. Every slot matched a standalone run on the corresponding track, using neutral input and `clock.sgc`. The rendering check covered all 32 offscreen pictures.
+* Six boards shared three movies including a power cycle at field four. One-thread runs at quanta 1 and 3 and a two-thread run at quantum 0 matched all three single-board controls after seven fields. A separate malformed track stopped its two slots while both healthy slots finished.
+* An eight-board, two-game, three-track scene repeated fields 5–7 for one second on one thread. The final field was six. All eight slot summaries and four pictures matched an uninterrupted six-field run. A separate single-track scene matched its standalone control.
+
+These are short correctness checks. Sustained real-time capacity and gameplay require separate measurements.
 
 ## Checks on Windows x86-64
 

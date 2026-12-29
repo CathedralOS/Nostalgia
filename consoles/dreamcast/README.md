@@ -1,0 +1,76 @@
+# Dreamcast direct executable runner
+
+The `nostalgia_console_dreamcast` package executes a caller-provided little-endian SH-4 image from system RAM. It uses the [Silicon SH-4 interpreter](https://github.com/CathedralOS/Silicon/tree/main/processors/sh4) and the static Silicon hardware bus. All state and memory remain under caller control.
+
+## Loading
+
+1. Read the high-density boot sector at LBA 45000 and pass the user-data payload to [boot.parse](boot.omg). This checks the hardware identifier and reads the 16-byte filename at offset `0x60`. When `valid` is true, use the first `length` bytes of `filename` for lookup. Space or NUL padding is accepted. Unsupported paths, empty names and truncated fields are rejected. For a disc with a different session layout, locate the boot sector using its track metadata.
+2. Obtain the named executable from the disc filesystem. Supply an executable image that can run directly. The caller is responsible for the optical container and filesystem.
+3. Allocate and zero `RAM_BYTES` bytes (16 MiB). Pass this same slice to [console.load and console.run](console.omg). The caller may use a shorter backing for tests. Unbacked RAM produces a fault. The optional bootstrap area starts at `0x8C008000` and stays untouched by the loader.
+
+```omega
+mutable dc: |console|::Console = |console|::create();
+let loaded: bool8 = |console|::load(@mutable dc, ram, executable);
+```
+
+A successful load copies the file to RAM offset `0x10000`, sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. These are explicit direct-entry settings. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the file extent retain their old contents, so clear RAM before a cold start.
+
+## Running and replay
+
+Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. A zero budget on a loaded console performs no fetch. The report records the instructions retired by that call and the current PC. The console also maintains the total retired count. Save both the console value and RAM to resume, including midway through a branch and delay-slot pair.
+
+| Stop | Meaning |
+| --- | --- |
+| `Budget` | The requested instruction count retired. |
+| `NoImage` | No executable has been loaded. |
+| `Unsupported` | Silicon did not implement the opcode at PC. |
+| `SlotIllegal` | A forbidden instruction occupied a delay slot. |
+| `AccessFault` | Inspect `fault` and `address` for the failed bus operation. |
+
+The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. [Silicon](https://github.com/CathedralOS/Silicon/pull/39) handles the SH7750 interrupt controller and three internal-clock TMU channels. The board rejects unclaimed P4 addresses. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
+
+The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, 3D rendering, sound, controller input and GD-ROM command processing remain outside this model. Reaching a budget only confirms that instructions executed.
+
+## Holly system bus
+
+[Holly](core/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6954`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. A transfer start faults before any data moves or completion signal is set. The PVR and G2 startup masks retain the low 22 normal and four external source bits. No automatic transfer is scheduled. Two write-only ports at `0x005F68A4` and `0x005F68AC` accept aligned longword zero initialization without a latch. Other values, reads and unimplemented offsets fault.
+
+The normal interrupt status includes external and error summaries. Writing ones clears the selected normal and error sources. Each external device must clear its own requests. `priority(@dc.system)` reports the highest enabled pending level (6, 4, 2 or idle 0). Device event generation and delivery to the SH-4 interrupt inputs are pending.
+
+## Video connector
+
+The [connector](core/cable.omg) defaults to VGA. Call `connect(@mutable dc, |cable|::Cable::Rgb)` or select `Composite` to change it. Pins 8 and 9 on SH-4 port A report VGA (0), RGB (2) or composite (3) when read as inputs. A successful direct load preserves the connector, sets the display mode latch to the cable code and clears the ARM reset request. The initial scan geometry remains VGA until guest software programs it.
+
+A later connector change affects the pins only. Guest software can copy the sensed code into bits 8 and 9 of `0xA0702C00`. A byte write at offset one updates the full mode byte. Bit zero of the low byte latches the ARM reset request. Aligned 16- and 32-bit accesses combine the two lanes. Upper bits read as zero. The model records these outputs for replay. It does not execute the sound processor, generate audio or simulate an analog encoder.
+
+## PowerVR display registers
+
+The [display bus](core/display_bus.omg) accepts aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and PowerVR scan interrupt controls remain unmapped.
+
+| Offsets | Model |
+| --- | --- |
+| `0x040` | VO_BORDER_COL retains the 24-bit color and chroma bit. |
+| `0x044–0x054`, `0x05C–0x064` | Framebuffer read and write formats, field offsets, write stride and read dimensions. |
+| `0x0D0–0x0E0` | SPG control, horizontal and vertical blank windows, counter limits and sync widths. |
+| `0x0E8–0x0F0` | Video output control and start offsets. |
+| `0x10C` | SPG_STATUS reports the vertical count in bits 0–9, field in bit 10, blank in bit 11 and horizontal and vertical sync in bits 12–13. |
+
+A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch. The tile accelerator and texture renderer remain unimplemented.
+
+## Video RAM and scanout
+
+Pass a separate zeroed `VRAM_BYTES` (8 MiB) slice to `run_with_vram(@mutable dc, ram, vram, limit)`. Save that slice alongside RAM and the console between runs. The original `run` is a RAM-only entry point and faults on video memory transactions. Loading an executable does not clear either backing store.
+
+The [VRAM decoder](core/vram.omg) stores the two 4 MiB banks in sequence. The physical windows at `0x05000000` and `0x07000000` use this order. Accesses at `0x04000000` and `0x06000000` alternate banks every four bytes. Only the low 8 MiB of each window are mapped. Byte access follows the same lane mapping. The model omits bus contention and store queues.
+
+Use [scanout](core/scanout.omg) to query `field(@dc.display, dc.retired)` and pass a buffer of at least `width * height` u32 pixels to `render(@dc.display, dc.retired, vram, out)`. This samples one field without advancing guest time. It selects the current field address, respects row pitch and line doubling and returns opaque `0xFFRRGGBB` pixels. Supported inputs are RGB0555, RGB565, packed RGB888 and C888. FB_R_CTRL supplies the low color bits for 16-bit pixels. Disabled output, overlapping rows, short buffers and rectangles that would wrap past VRAM fail without changing output. The snapshot excludes border, host scaling and interlace weaving.
+
+SPG_STATUS samples the transaction timestamp. The model keeps the fractional pixel phase when switching between 27 and 13.5 MHz. Interlace counts two vertical steps per horizontal line and alternates the field after each vertical wrap. Timing writes take effect immediately, interpreting elapsed pixel time against the new geometry. Sync pulses begin at counter zero and blank windows include their start and exclude their end. These are functional assumptions. Edge polarity at the pins, analog equalization, hardware latch timing during live mode changes and delivery of scan interrupts are unverified.
+
+## Verification
+
+```sh
+omega build --offline --compare-tests --build-dir build/dreamcast consoles/dreamcast/build.omg
+```
+
+[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics timer reads across a divided clock boundary, DMA programming and rejection, interrupt priority and acknowledgement, cable sensing and independent control byte writes. [Display tests](tests/display.omg) check a guest polling loop, border readback, rejected transactions, field layout, clock changes, fractional scanline boundaries and replay. [Video tests](tests/video.omg) execute an SH-4 framebuffer store and display setup, check the resulting pixels, and exercise both memory layouts, rejected transactions, row padding, line doubling and field selection. These tests do not establish a retail boot or playable game.

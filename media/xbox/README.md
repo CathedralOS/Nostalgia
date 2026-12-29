@@ -10,6 +10,19 @@ For a file-backed image, a host can read just the following regions.
 
 The parsers use 64-bit partition offsets and reuse the shared [little-endian readers](../discs/iso.omg). They perform structural checks only. Extraction, complete filesystem validation, executable authentication, memory loading and execution are outside this package.
 
+## File-backed probe
+
+From the repository root, build and run the streaming inspector on an extracted game partition.
+
+```powershell
+omega build --offline --build-dir build/disc-probe media/disc_probe/build.omg
+build/disc-probe/omega-program.exe 'path/to/game.iso'
+```
+
+After Nintendo format detection, the Xbox reader reuses 4 MiB of scratch space for the root and executable prefix. It starts with at most 4 KiB of the executable and reads a larger prefix only if the section table requires it. Exit codes are 0 for successful inspection, 1 for a file or format failure and 2 for incorrect usage.
+
+A local check of a 2,680,553,472-byte 007 Everything or Nothing partition found `default.xbe` at byte 542720 with length 3268608. An independent read of the section table confirmed 14 sections including 10 marked executable. This is evidence of layout parsing only.
+
 ## Verification
 
 From the repository root run `omega build --offline --build-dir build/xbox --compare-tests media/xbox/build.omg`. [Synthetic tests](tests.omg) cover a complete memory-backed image, a root beyond 4 GiB, case-insensitive lookup, branch ordering, directory cycles, out-of-range extents, malformed section tables, exact end boundaries and uninitialized data. Retail compatibility has not been verified.

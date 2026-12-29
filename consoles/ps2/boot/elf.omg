@@ -1,8 +1,9 @@
 // PS2 executable loading. Inspect every program header before touching EE RAM.
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
+use core/address.omg;
 
-public const RAM_BYTES: u64 = 0x0200_0000u64;
+public const RAM_BYTES: u64 = |address|::RAM_BYTES;
 const MAX_HEADERS: u64 = 128u64;
 
 public data ElfStatus [copy] {
@@ -28,11 +29,13 @@ data Segment [copy] {
     file_size: u64;
     mem_size: u64;
     executable: bool8;
+    direct_data: bool8;
 }
 
 data Plan {
     loads: [Segment; 128];
     count: u64;
+    segments: u64;
 }
 
 machine reject(
@@ -40,19 +43,6 @@ machine reject(
 ) -> ElfImage
     reaches none {
     ElfImage { status: status, entry: 0u32, segments: 0u64 }
-}
-
-// Invalid windows use the exclusive upper limit as a sentinel.
-machine ram_offset(
-    address: u64
-) -> u64
-    reaches none {
-    let window: u64 = address & 0xFE00_0000u64;
-    transition {
-        window == 0u64 || window == 0x2000_0000u64 || window == 0x8000_0000u64 || window == 0xA000_0000u64 -> address & 0x01FF_FFFFu64,
-        window == 0x3000_0000u64 && address >= 0x3010_0000u64 -> address & 0x01FF_FFFFu64,
-        _ -> RAM_BYTES
-    }
 }
 
 machine inspect(
@@ -90,34 +80,75 @@ machine inspect_header(
     }
 }
 
-machine overlaps(
-    plan: @Plan,
+// Some linkers place adjacent initialized data in separate RW loads.
+// The later load replaces the entire earlier zero-fill tail, so retaining
+// only that load's zero-fill produces the same bytes as ordered loading.
+machine covers_zero_tail(
+    previous: Segment,
+    next: Segment
+) -> bool8
+    reaches none {
+    previous.direct_data && next.direct_data && previous.file_size != 0u64 && next.file_size != 0u64 && previous.mem_size > previous.file_size
+        && previous.file_start +| previous.file_size <= next.file_start && previous.ram_start +| previous.file_size == next.ram_start && previous.ram_start +| previous.mem_size <= next.ram_start +| next.mem_size
+}
+
+// A linker can reserve the same BSS base twice at different sizes.
+// Keep one zero-fill operation, but check the whole proposed span against
+// every other load before growing it. No initialized bytes may overlap.
+machine insert_segment(
+    plan: @mutable Plan,
     index: u64,
+    slot: u64,
     next: Segment
 ) -> bool8
     terminates by index
     reaches none {
     transition {
-        index == 0u64 || index > MAX_HEADERS -> false,
+        index > MAX_HEADERS || slot >= MAX_HEADERS -> false,
+        index == 0u64 -> {
+            match slot == plan.count {
+                true -> {
+                    plan.loads[slot] = next;
+                    plan.count = plan.count + 1u64;
+                },
+                false -> {
+                    match next.mem_size > plan.loads[slot].mem_size {
+                        true -> {
+                            plan.loads[slot] = next;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            plan.segments = plan.segments +| 1u64;
+            true
+        },
         _ -> {
             let old: Segment = plan.loads[index - 1u64];
-            let collision: bool8 = old.ram_start < next.ram_start +| next.mem_size && next.ram_start < old.ram_start +| old.mem_size;
-            transition collision {
-                true -> true,
-                false -> overlaps(plan, index - 1u64, next)
+            transition {
+                index == plan.count && covers_zero_tail(old, next) -> {
+                    plan.loads[index - 1u64].mem_size = old.file_size;
+                    insert_segment(plan, index - 1u64, slot, next)
+                },
+                old.ram_start == next.ram_start && old.file_size == 0u64 && next.file_size == 0u64 -> insert_segment(plan, index - 1u64, index - 1u64, next),
+                old.ram_start < next.ram_start +| next.mem_size && next.ram_start < old.ram_start +| old.mem_size -> false,
+                _ -> insert_segment(plan, index - 1u64, slot, next)
             }
         }
     }
 }
 
-machine aligned(
+// Empty linker placeholders transfer no bytes. Validate the alignment
+// field itself, but require matching offsets only for mapped ranges.
+machine valid_alignment(
     file_start: u64,
     address: u64,
-    alignment: u64
+    alignment: u64,
+    mem_size: u64
 ) -> bool8
     reaches none {
     let mask: u64 = alignment -| 1u64;
-    (alignment & mask) == 0u64 && (file_start & mask) == (address & mask)
+    (alignment & mask) == 0u64 && (mem_size == 0u64 || (file_start & mask) == (address & mask))
 }
 
 machine scan(
@@ -133,7 +164,11 @@ machine scan(
     reaches none {
     transition {
         left == 0u64 && !found -> reject(ElfStatus::InvalidEntry),
-        left == 0u64 -> ElfImage { status: ElfStatus::Ready, entry: entry, segments: plan.count },
+        left == 0u64 -> ElfImage {
+                status: ElfStatus::Ready,
+                entry: entry,
+                segments: plan.segments
+            },
         file.length < 32u64 || offset > file.length - 32u64 -> reject(ElfStatus::InvalidTable),
         // A runtime linker would be required for PT_DYNAMIC or PT_INTERP.
         |bytes|::load_u32_le(file, offset) == 2u32 || |bytes|::load_u32_le(file, offset) == 3u32 -> reject(ElfStatus::DynamicLinking),
@@ -141,27 +176,30 @@ machine scan(
         _ -> {
             let address: u64 = |bytes|::load_u32_le(file, offset + 8u64) as u64;
             let alignment: u64 = |bytes|::load_u32_le(file, offset + 28u64) as u64;
+            let flags: u32 = |bytes|::load_u32_le(file, offset + 24u64);
             let s: Segment = Segment {
                 file_start: |bytes|::load_u32_le(file, offset + 4u64) as u64,
-                ram_start: ram_offset(address),
+                ram_start: |address|::ram_offset(address),
                 file_size: |bytes|::load_u32_le(file, offset + 16u64) as u64,
                 mem_size: |bytes|::load_u32_le(file, offset + 20u64) as u64,
-                executable: (|bytes|::load_u32_le(file, offset + 24u64) & 1u32) != 0u32
+                executable: (flags & 1u32) != 0u32,
+                direct_data: flags == 6u32 && address < RAM_BYTES
             };
             let end: u64 = s.ram_start +| s.mem_size;
-            let pc: u64 = ram_offset(entry as u64);
+            let pc: u64 = |address|::ram_offset(entry as u64);
             let contains: bool8 = s.executable && pc >= s.ram_start && pc +| 4u64 <= s.ram_start +| s.file_size;
             transition {
-                s.file_size > s.mem_size || s.file_start +| s.file_size > file.length || !aligned(s.file_start, address, alignment) ->
+                s.file_size > s.mem_size || s.file_start +| s.file_size > file.length || !valid_alignment(s.file_start, address, alignment, s.mem_size) ->
                     reject(ElfStatus::InvalidSegment),
                 s.mem_size == 0u64 -> scan(file, offset + 32u64, left - 1u64, available, plan, entry, found),
                 end > RAM_BYTES || end > available -> reject(ElfStatus::Unmapped),
                 plan.count >= MAX_HEADERS -> reject(ElfStatus::InvalidTable),
-                overlaps(plan, plan.count, s) -> reject(ElfStatus::Overlap),
                 _ -> {
-                    plan.loads[plan.count] = s;
-                    plan.count = plan.count + 1u64;
-                    scan(file, offset + 32u64, left - 1u64, available, plan, entry, found || contains)
+                    let count: u64 = plan.count;
+                    transition insert_segment(plan, count, count, s) {
+                        true -> scan(file, offset + 32u64, left - 1u64, available, plan, entry, found || contains),
+                        false -> reject(ElfStatus::Overlap)
+                    }
                 }
             }
         }

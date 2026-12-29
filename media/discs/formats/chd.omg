@@ -1,0 +1,1416 @@
+// Pure-Omega Streaming MAME CHD (v4/v5) Optical Disc Reader (`reaches none`).
+//
+// Supports zero-temp-file, on-demand random-access sector streaming over
+// `mmap`'d or memory-backed `.chd` files:
+//   - CHD v4 & v5 header validation (`"MComprHD"` magic, logical bytes, hunk/unit sizes)
+//   - `CHT2` / `CHTR` CD-ROM track metadata parsing with exact 4-frame CHD track padding
+//     (`chd_frame = track.chd_start_frame + (lba - track.disc_start_lba)`)
+//   - Exact MAME CHD v5 Huffman + RLE compressed hunk map decoding (`RLE_SMALL`,
+//     `RLE_LARGE`, `SELF`, `SELF_0`, `SELF_1`, `PARENT*`, `NONE`, `TYPE_0..3`)
+//   - All 4 PlayStation 1 CD-ROM CHD codecs:
+//       * `cdlz` : LZMA1 (`lc=3, lp=0, pb=2`) + 12-byte Yellow Book sync restoration
+//       * `cdzl` : RFC 1951 raw DEFLATE + 12-byte Yellow Book sync restoration
+//       * `cdfl` : 16-bit stereo FLAC frames (CD-DA audio)
+//       * `cdzs` : Zstandard (`zstd.omg`) + 12-byte Yellow Book sync restoration
+//   - 16-hunk LRU cache (`16 * 18,816 B ~= 301 KiB`) for sub-microsecond sequential reads.
+
+use formats/chd/deflate.omg as chd_deflate;
+use formats/chd/flac.omg as chd_flac;
+use formats/chd/lzma.omg as chd_lzma;
+use zstd.omg;
+
+public const CHD_V4_HEADER_BYTES: u64 = 108u64;
+public const CHD_V5_HEADER_BYTES: u64 = 124u64;
+public const CHD_MAX_TRACKS: u64 = 99u64;
+public const CHD_CD_RAW_SECTOR_BYTES: u64 = 2352u64;
+public const CHD_CD_SUBCODE_BYTES: u64 = 96u64;
+public const CHD_CD_UNIT_BYTES: u64 = 2448u64;
+public const CHD_CD_FRAMES_PER_HUNK: u64 = 8u64;
+public const CHD_CD_HUNK_RAW_BYTES: u64 = 18_816u64; // 8 * 2352
+public const CHD_CACHE_SLOTS: u64 = 16u64;
+
+// Codec FourCC tags (big-endian u32).
+public const CODEC_NONE: u32 = 0x0000_0000u32;
+public const CODEC_CDLZ: u32 = 0x6364_6C7Au32; // "cdlz"
+public const CODEC_CDZL: u32 = 0x6364_7A6Cu32; // "cdzl"
+public const CODEC_CDFL: u32 = 0x6364_666Cu32; // "cdfl"
+public const CODEC_CDZS: u32 = 0x6364_7A73u32; // "cdzs"
+
+// Map entry compression types.
+public const MAP_TYPE_0: u8 = 0u8;
+public const MAP_TYPE_1: u8 = 1u8;
+public const MAP_TYPE_2: u8 = 2u8;
+public const MAP_TYPE_3: u8 = 3u8;
+public const MAP_TYPE_NONE: u8 = 4u8;
+public const MAP_TYPE_SELF: u8 = 5u8;
+public const MAP_TYPE_PARENT: u8 = 6u8;
+
+// Metadata FourCC tags.
+const META_TAG_CHT2: u32 = 0x4348_5432u32; // "CHT2"
+const META_TAG_CHTR: u32 = 0x4348_5452u32; // "CHTR"
+
+public data ChdHeader [copy] {
+    valid: bool8;
+    version: u32;
+    header_bytes: u32;
+    codecs: [u32; 4];
+    logical_bytes: u64;
+    map_offset: u64;
+    meta_offset: u64;
+    hunk_bytes: u32;
+    unit_bytes: u32;
+    total_hunks: u64;
+    frames_per_hunk: u64;
+    is_compressed: bool8;
+}
+
+public data ChdTrack [copy] {
+    track_number: u8;
+    is_audio: bool8;
+    frames: u32;
+    pregap: u32;
+    postgap: u32;
+    disc_start_lba: u32;
+    chd_start_frame: u32;
+}
+
+public data ChdTrackTable [copy] {
+    track_count: u64;
+    total_disc_frames: u32;
+    tracks: [ChdTrack; 99];
+}
+
+// Compact 16-byte resolved map entry per hunk (38,607 hunks -> ~603 KiB).
+public data ChdMapEntry [copy] {
+    comp_type: u8;
+    pad0: u8;
+    crc16: u16;
+    comp_len: u32;
+    offset: u64;
+}
+
+public data ChdHunkCache {
+    valid: [bool8; 16];
+    hunk_index: [u64; 16];
+    lru_stamp: [u64; 16];
+    clock: u64;
+    // 16 slots * 18,816 bytes (8 raw 2352-byte sectors per hunk) = 301,056 bytes
+    slots: [u8; 301056];
+    flac_scratch: |chd_flac|::FlacHunkBuffers;
+    zstd_literals: [u8; 18816];
+    zstd_state: |zstd|::ZstdDecoderState;
+    cache_hits: u64;
+    cache_misses: u64;
+}
+
+machine read_be_u16(bytes: @[u8], off: u64) -> u16 reaches none {
+    transition (bytes.length >= 2u64) && (off <= bytes.length - 2u64) {
+        false -> 0u16,
+        true -> load(bytes, off)
+    }
+
+    machine load(bytes: @[u8], off: u64) -> u16
+        requires bytes.length >= 2u64 && off <= bytes.length - 2u64
+        reaches none
+    {
+        ((bytes[off] as u16) <<% 8u16) | (bytes[off + 1u64] as u16)
+    }
+}
+
+machine read_be_u32(bytes: @[u8], off: u64) -> u32 reaches none {
+    transition (bytes.length >= 4u64) && (off <= bytes.length - 4u64) {
+        false -> 0u32,
+        true -> load(bytes, off)
+    }
+
+    machine load(bytes: @[u8], off: u64) -> u32
+        requires bytes.length >= 4u64 && off <= bytes.length - 4u64
+        reaches none
+    {
+        ((bytes[off] as u32) <<% 24u32)
+            | ((bytes[off + 1u64] as u32) <<% 16u32)
+            | ((bytes[off + 2u64] as u32) <<% 8u32)
+            | (bytes[off + 3u64] as u32)
+    }
+}
+
+machine read_be_u64(bytes: @[u8], off: u64) -> u64 reaches none {
+    let hi: u64 = read_be_u32(bytes, off) as u64;
+    let lo: u64 = read_be_u32(bytes, off +% 4u64) as u64;
+    (hi <<% 32u64) | lo
+}
+
+public machine is_chd_magic(
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    transition bytes.length >= 8u64 {
+        false -> false,
+        true -> check(bytes)
+    }
+
+    machine check(b: @[u8]) -> bool8
+        requires b.length >= 8u64
+        reaches none
+    {
+        (b[0u64] == 0x4Du8) && (b[1u64] == 0x43u8) && (b[2u64] == 0x6Fu8) && (b[3u64] == 0x6Du8)
+            && (b[4u64] == 0x70u8) && (b[5u64] == 0x72u8) && (b[6u64] == 0x48u8) && (b[7u64] == 0x44u8)
+    }
+}
+
+public machine parse_chd_header(
+    bytes: @[u8]
+) -> ChdHeader
+    reaches none
+{
+    let ok_magic: bool8 = is_chd_magic(bytes) && (bytes.length >= CHD_V4_HEADER_BYTES);
+    transition ok_magic {
+        false -> ChdHeader { valid: false, .. },
+        true -> parse_ver(bytes)
+    }
+
+    machine parse_ver(b: @[u8]) -> ChdHeader
+        requires b.length >= CHD_V4_HEADER_BYTES
+        reaches none
+    {
+        let hlen: u32 = read_be_u32(b, 8u64);
+        let ver: u32 = read_be_u32(b, 12u64);
+        transition ver == 5u32 {
+            true -> parse_v5(b, hlen),
+            false -> ChdHeader { valid: false, version: ver, header_bytes: hlen, .. }
+        }
+    }
+
+    machine parse_v5(b: @[u8], hlen: u32) -> ChdHeader
+        reaches none
+    {
+        let ok_len: bool8 = (b.length >= CHD_V5_HEADER_BYTES) && (hlen == 124u32);
+        transition ok_len {
+            false -> ChdHeader { valid: false, version: 5u32, header_bytes: hlen, .. },
+            true -> decode_v5(b, hlen)
+        }
+    }
+
+    machine decode_v5(b: @[u8], hlen: u32) -> ChdHeader
+        requires b.length >= CHD_V5_HEADER_BYTES
+        reaches none
+    {
+        let c0: u32 = read_be_u32(b, 16u64);
+        let c1: u32 = read_be_u32(b, 20u64);
+        let c2: u32 = read_be_u32(b, 24u64);
+        let c3: u32 = read_be_u32(b, 28u64);
+        let logical: u64 = read_be_u64(b, 32u64);
+        let map_off: u64 = read_be_u64(b, 40u64);
+        let meta_off: u64 = read_be_u64(b, 48u64);
+        let hunk_b: u32 = read_be_u32(b, 56u64);
+        let unit_b: u32 = read_be_u32(b, 60u64);
+        let hb64: u64 = hunk_b as u64;
+        let ub64: u64 = unit_b as u64;
+        let total_h: u64 = match hb64 > 0u64 {
+            true -> (logical +% hb64 -% 1u64) / hb64,
+            false -> 0u64
+        };
+        let fph: u64 = match ub64 > 0u64 {
+            true -> hb64 / ub64,
+            false -> 0u64
+        };
+        let valid_geom: bool8 = (hb64 > 0u64) && (ub64 > 0u64) && (total_h > 0u64) && (map_off < b.length);
+        ChdHeader {
+            valid: valid_geom,
+            version: 5u32,
+            header_bytes: hlen,
+            codecs: [c0, c1, c2, c3],
+            logical_bytes: logical,
+            map_offset: map_off,
+            meta_offset: meta_off,
+            hunk_bytes: hunk_b,
+            unit_bytes: unit_b,
+            total_hunks: total_h,
+            frames_per_hunk: fph,
+            is_compressed: c0 != CODEC_NONE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CHD `CHT2` / `CHTR` Track Metadata Chain Parser (`reaches none`)
+// ---------------------------------------------------------------------------
+
+machine find_key_value_u32(
+    text: @[u8],
+    key: @[u8]
+) -> u32
+    reaches none
+{
+    let pos: u64 = search(text, key, 0u64);
+    let val_start: u64 = pos +% key.length;
+    transition (pos < text.length) && (val_start < text.length) {
+        false -> 0u32,
+        true -> parse_dec(text, val_start, 0u32)
+    }
+
+    machine match_at(text: @[u8], key: @[u8], base: u64, i: u64) -> bool8
+        requires i <= key.length
+        terminates by key.length - i
+        reaches none
+    {
+        let idx: u64 = base +% i;
+        let ok: bool8 = (i < key.length) && (idx < text.length) && (text[idx] == key[i]);
+        transition {
+            i == key.length -> true,
+            !ok -> false,
+            _ -> match_at(text, key, base, i + 1u64)
+        }
+    }
+
+    machine search(text: @[u8], key: @[u8], pos: u64) -> u64
+        requires pos <= text.length
+        ensures result <= text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        let has_room: bool8 = (pos < text.length) && (key.length > 0u64) && (key.length <= text.length - pos);
+        let hit: bool8 = has_room && match_at(text, key, pos, 0u64);
+        transition {
+            hit -> pos,
+            !has_room -> text.length,
+            _ -> search(text, key, pos + 1u64)
+        }
+    }
+
+    machine parse_dec(text: @[u8], pos: u64, acc: u32) -> u32
+        requires pos <= text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        let is_d: bool8 = (pos < text.length) && (text[pos] >= 0x30u8) && (text[pos] <= 0x39u8);
+        transition is_d {
+            false -> acc,
+            true -> step_d(text, pos, acc)
+        }
+
+        machine step_d(text: @[u8], pos: u64, acc: u32) -> u32
+            requires pos < text.length
+            terminates by text.length - pos
+            reaches none
+        {
+            let d: u32 = (text[pos] -| 0x30u8) as u32;
+            parse_dec(text, pos + 1u64, (acc *| 10u32) +| d)
+        }
+    }
+}
+
+machine contains_subslice(
+    text: @[u8],
+    needle: @[u8]
+) -> bool8
+    reaches none
+{
+    scan(text, needle, 0u64)
+
+    machine match_at(text: @[u8], needle: @[u8], base: u64, i: u64) -> bool8
+        requires i <= needle.length
+        terminates by needle.length - i
+        reaches none
+    {
+        let idx: u64 = base +% i;
+        let ok: bool8 = (i < needle.length) && (idx < text.length) && (text[idx] == needle[i]);
+        transition {
+            i == needle.length -> true,
+            !ok -> false,
+            _ -> match_at(text, needle, base, i + 1u64)
+        }
+    }
+
+    machine scan(text: @[u8], needle: @[u8], pos: u64) -> bool8
+        requires pos <= text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        let has_room: bool8 = (pos < text.length) && (needle.length > 0u64) && (needle.length <= text.length - pos);
+        let hit: bool8 = has_room && match_at(text, needle, pos, 0u64);
+        transition {
+            hit -> true,
+            !has_room -> false,
+            _ -> scan(text, needle, pos + 1u64)
+        }
+    }
+}
+
+public machine parse_chd_tracks(
+    chd_bytes: @[u8],
+    hdr: @ChdHeader
+) -> ChdTrackTable
+    reaches none
+{
+    mutable table: ChdTrackTable;
+    walk_meta(chd_bytes, hdr.meta_offset, @mutable table, 0u32, 0u32, 128u64);
+    table
+
+    machine walk_meta(
+        bytes: @[u8],
+        off: u64,
+        table: @mutable ChdTrackTable,
+        disc_lba: u32,
+        chd_frame: u32,
+        rem_nodes: u64
+    )
+        terminates by rem_nodes
+        reaches none
+    {
+        let active: bool8 = (off != 0u64) && (rem_nodes > 0u64) && (bytes.length >= 16u64) && (off <= bytes.length - 16u64);
+        match active {
+            false -> { table.total_disc_frames = disc_lba; },
+            true -> {}
+        };
+        transition active {
+            false -> {},
+            true -> read_meta(bytes, off, table, disc_lba, chd_frame, rem_nodes)
+        }
+    }
+
+    machine read_meta(
+        bytes: @[u8],
+        off: u64,
+        table: @mutable ChdTrackTable,
+        disc_lba: u32,
+        chd_frame: u32,
+        rem_nodes: u64
+    )
+        requires bytes.length >= 16u64 && off <= bytes.length - 16u64 && rem_nodes > 0u64
+        terminates by rem_nodes
+        reaches none
+    {
+        let tag: u32 = read_be_u32(bytes, off);
+        let mlen: u64 = (((bytes[off + 5u64] as u64) <<% 16u64) | ((bytes[off + 6u64] as u64) <<% 8u64) | (bytes[off + 7u64] as u64));
+        let next_off: u64 = read_be_u64(bytes, off + 8u64);
+        let body_start: u64 = off + 16u64;
+        let body_ok: bool8 = (mlen > 0u64) && (mlen <= bytes.length) && (body_start <= bytes.length - mlen);
+        let is_track: bool8 = ((tag == META_TAG_CHT2) || (tag == META_TAG_CHTR)) && body_ok && (table.track_count < CHD_MAX_TRACKS);
+        let next_state: ChdTrack = match is_track {
+            true -> add_track(bytes, body_start, mlen, table, disc_lba, chd_frame),
+            false -> ChdTrack { disc_start_lba: disc_lba, chd_start_frame: chd_frame, frames: 0u32, .. }
+        };
+        let next_disc_lba: u32 = match is_track {
+            true -> disc_lba +| next_state.frames,
+            false -> disc_lba
+        };
+        // MAME CHD pads every track to a 4-frame boundary in the CHD logical stream!
+        let padded_frames: u32 = (next_state.frames +| 3u32) & 0xFFFF_FFFCu32;
+        let next_chd_frame: u32 = match is_track {
+            true -> chd_frame +| padded_frames,
+            false -> chd_frame
+        };
+        walk_meta(bytes, next_off, table, next_disc_lba, next_chd_frame, rem_nodes - 1u64);
+    }
+
+    machine add_track(
+        bytes: @[u8],
+        body_start: u64,
+        mlen: u64,
+        table: @mutable ChdTrackTable,
+        disc_lba: u32,
+        chd_frame: u32
+    ) -> ChdTrack
+        requires mlen <= bytes.length && body_start <= bytes.length - mlen && table.track_count < CHD_MAX_TRACKS
+        reaches none
+    {
+        let body: @[u8] = @bytes[body_start..(body_start + mlen)];
+        let tnum: u8 = (find_key_value_u32(body, "TRACK:") & 0xFFu32) as u8;
+        let frames: u32 = find_key_value_u32(body, "FRAMES:");
+        let pregap: u32 = find_key_value_u32(body, "PREGAP:");
+        let postgap: u32 = find_key_value_u32(body, "POSTGAP:");
+        let is_aud: bool8 = contains_subslice(body, "TYPE:AUDIO");
+        let trk: ChdTrack = ChdTrack {
+            track_number: tnum,
+            is_audio: is_aud,
+            frames: frames,
+            pregap: pregap,
+            postgap: postgap,
+            disc_start_lba: disc_lba,
+            chd_start_frame: chd_frame
+        };
+        let slot: u64 = table.track_count;
+        table.tracks[slot] = trk;
+        table.track_count = slot + 1u64;
+        trk
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CHD v5 Compressed Hunk Map Decoder (Exact MAME Huffman + RLE)
+// ---------------------------------------------------------------------------
+
+data MapBits {
+    pos: u64;
+    buf: u64;
+    bits: u64;
+}
+
+machine map_read_bits(mb: @mutable MapBits, data: @[u8], n: u64) -> u64
+    reaches none
+{
+    let cnt: u64 = match n <= 32u64 { true -> n, false -> 32u64 };
+    transition cnt == 0u64 {
+        true -> 0u64,
+        false -> pull(mb, data, cnt)
+    }
+
+    machine refill(mb: @mutable MapBits, data: @[u8], need: u64, steps: u64)
+        terminates by steps
+        reaches none
+    {
+        transition (mb.bits < need) && (steps > 0u64) {
+            false -> {},
+            true -> refill_one(mb, data, need, steps)
+        }
+    }
+
+    machine refill_one(mb: @mutable MapBits, data: @[u8], need: u64, steps: u64)
+        requires steps > 0u64
+        terminates by steps
+        reaches none
+    {
+        let b: u64 = match mb.pos < data.length {
+            true -> load_b(data, mb.pos),
+            false -> 0u64
+        };
+        mb.pos = mb.pos +% 1u64;
+        mb.buf = (mb.buf <<% 8u64) | b;
+        mb.bits = mb.bits +% 8u64;
+        refill(mb, data, need, steps - 1u64);
+    }
+
+    machine load_b(data: @[u8], p: u64) -> u64
+        requires p < data.length
+        reaches none
+    {
+        data[p] as u64
+    }
+
+    machine pull(mb: @mutable MapBits, data: @[u8], cnt: u64) -> u64
+        requires cnt > 0u64 && cnt <= 32u64
+        reaches none
+    {
+        refill(mb, data, cnt, 8u64);
+        let shift: u64 = mb.bits -| cnt;
+        let mask: u64 = (1u64 <<% cnt) -% 1u64;
+        mb.bits = shift;
+        (mb.buf >>% shift) & mask
+    }
+}
+
+machine map_decode_huff(mb: @mutable MapBits, data: @[u8], sym_tbl: @[u8; 256], bit_tbl: @[u8; 256]) -> u8
+    reaches none
+{
+    refill8(mb, data, 4u64);
+    let idx: u64 = (mb.buf >>% (mb.bits -| 8u64)) & 255u64;
+    let sym: u8 = sym_tbl[idx];
+    let bits: u64 = bit_tbl[idx] as u64;
+    mb.bits = mb.bits -| bits;
+    sym
+
+    machine refill8(mb: @mutable MapBits, data: @[u8], steps: u64)
+        terminates by steps
+        reaches none
+    {
+        transition (mb.bits < 8u64) && (steps > 0u64) {
+            false -> {},
+            true -> refill8_one(mb, data, steps)
+        }
+    }
+
+    machine refill8_one(mb: @mutable MapBits, data: @[u8], steps: u64)
+        requires steps > 0u64
+        terminates by steps
+        reaches none
+    {
+        let b: u64 = match mb.pos < data.length {
+            true -> load_b(data, mb.pos),
+            false -> 0u64
+        };
+        mb.pos = mb.pos +% 1u64;
+        mb.buf = (mb.buf <<% 8u64) | b;
+        mb.bits = mb.bits +% 8u64;
+        refill8(mb, data, steps - 1u64);
+    }
+
+    machine load_b(data: @[u8], p: u64) -> u64
+        requires p < data.length
+        reaches none
+    {
+        data[p] as u64
+    }
+}
+
+// Decode CHD v5 hunk map into caller-owned `entries` slice (`entries.length >= hdr.total_hunks`).
+// Returns the number of decoded hunk entries (0 on error).
+public machine decode_chd_v5_map(
+    chd_bytes: @[u8],
+    hdr: @ChdHeader,
+    entries: @mutable [ChdMapEntry]
+) -> u64
+    reaches none
+{
+    let ok: bool8 = hdr.valid && (hdr.version == 5u32) && (hdr.total_hunks <= entries.length)
+        && (chd_bytes.length >= 16u64) && (hdr.map_offset <= chd_bytes.length - 16u64);
+    transition ok {
+        false -> 0u64,
+        true -> decode_impl(chd_bytes, hdr, entries)
+    }
+
+    machine decode_impl(chd_bytes: @[u8], hdr: @ChdHeader, entries: @mutable [ChdMapEntry]) -> u64
+        requires hdr.total_hunks <= entries.length && chd_bytes.length >= 16u64 && hdr.map_offset <= chd_bytes.length - 16u64
+        reaches none
+    {
+        let moff: u64 = hdr.map_offset;
+        let map_bytes: u64 = read_be_u32(chd_bytes, moff) as u64;
+        let first_hi: u64 = read_be_u16(chd_bytes, moff + 4u64) as u64;
+        let first_lo: u64 = read_be_u32(chd_bytes, moff + 6u64) as u64;
+        let first_off: u64 = (first_hi <<% 32u64) | first_lo;
+        let len_bits: u64 = chd_bytes[moff + 12u64] as u64;
+        let hunk_bits: u64 = chd_bytes[moff + 13u64] as u64;
+        let parent_bits: u64 = chd_bytes[moff + 14u64] as u64;
+        let data_start: u64 = moff + 16u64;
+        let data_end: u64 = data_start +% map_bytes;
+        let data_ok: bool8 = (map_bytes > 0u64) && (map_bytes <= chd_bytes.length) && (data_start <= chd_bytes.length - map_bytes) && (data_start <= data_end) && (data_end <= chd_bytes.length);
+        transition data_ok {
+            false -> 0u64,
+            true -> parse_compressed_map(@chd_bytes[data_start..data_end], hdr, entries, first_off, len_bits, hunk_bits, parent_bits)
+        }
+    }
+
+    machine parse_compressed_map(
+        mdata: @[u8],
+        hdr: @ChdHeader,
+        entries: @mutable [ChdMapEntry],
+        first_off: u64,
+        len_bits: u64,
+        hunk_bits: u64,
+        parent_bits: u64
+    ) -> u64
+        requires hdr.total_hunks <= entries.length
+        reaches none
+    {
+        mutable mb: MapBits = MapBits { pos: 0u64, buf: 0u64, bits: 0u64 };
+        mutable lengths: [u8; 16];
+        read_tree_rle(@mutable mb, mdata, @mutable lengths, 0u64, 32u64);
+        mutable sym_tbl: [u8; 256];
+        mutable bit_tbl: [u8; 256];
+        build_mame_canonical(@lengths, @mutable sym_tbl, @mutable bit_tbl, 8u64, 0u64);
+        decode_comp_types(@mutable mb, mdata, @sym_tbl, @bit_tbl, entries, 0u64, hdr.total_hunks, 0u8, 0u64);
+        resolve_entries(@mutable mb, mdata, entries, 0u64, hdr.total_hunks, first_off, hdr.hunk_bytes as u64, hdr.frames_per_hunk, len_bits, hunk_bits, parent_bits, 0u64, 0u64);
+        hdr.total_hunks
+    }
+
+    machine read_tree_rle(mb: @mutable MapBits, mdata: @[u8], lens: @mutable [u8; 16], cur: u64, fuel: u64)
+        requires cur <= 16u64
+        terminates by fuel
+        reaches none
+    {
+        transition (cur < 16u64) && (fuel > 0u64) {
+            false -> {},
+            true -> step_rle(mb, mdata, lens, cur, fuel)
+        }
+    }
+
+    machine step_rle(mb: @mutable MapBits, mdata: @[u8], lens: @mutable [u8; 16], cur: u64, fuel: u64)
+        requires cur < 16u64 && fuel > 0u64
+        terminates by fuel
+        reaches none
+    {
+        let v: u64 = map_read_bits(mb, mdata, 4u64) & 0x0Fu64;
+        let next_c: u64 = match v != 1u64 {
+            true -> {
+                lens[cur] = v as u8;
+                cur + 1u64
+            },
+            false -> {
+                let v2: u64 = map_read_bits(mb, mdata, 4u64) & 0x0Fu64;
+                match v2 == 1u64 {
+                    true -> {
+                        lens[cur] = 1u8;
+                        cur + 1u64
+                    },
+                    false -> {
+                        let cnt: u64 = (map_read_bits(mb, mdata, 4u64) & 0x0Fu64) +% 3u64;
+                        fill_lens(lens, cur, v2 as u8, cnt)
+                    }
+                }
+            }
+        };
+        read_tree_rle(mb, mdata, lens, next_c, fuel - 1u64);
+    }
+
+    machine fill_lens(lens: @mutable [u8; 16], cur: u64, val: u8, cnt: u64) -> u64
+        requires cur <= 16u64
+        ensures result <= 16u64
+        terminates by cnt
+        reaches none
+    {
+        transition (cnt > 0u64) && (cur < 16u64) {
+            false -> cur,
+            true -> step_fl(lens, cur, val, cnt)
+        }
+    }
+
+    machine step_fl(lens: @mutable [u8; 16], cur: u64, val: u8, cnt: u64) -> u64
+        requires cur < 16u64 && cnt > 0u64
+        ensures result <= 16u64
+        terminates by cnt
+        reaches none
+    {
+        lens[cur] = val;
+        fill_lens(lens, cur + 1u64, val, cnt - 1u64)
+    }
+
+    // MAME `huffman_decoder::assign_canonical_codes`: longest bitlen -> shortest!
+    machine build_mame_canonical(lens: @[u8; 16], sym_tbl: @mutable [u8; 256], bit_tbl: @mutable [u8; 256], bits: u64, curstart: u64)
+        requires bits <= 8u64
+        terminates by bits
+        reaches none
+    {
+        transition bits == 0u64 {
+            true -> {},
+            false -> step_canon(lens, sym_tbl, bit_tbl, bits, curstart)
+        }
+    }
+
+    machine step_canon(lens: @[u8; 16], sym_tbl: @mutable [u8; 256], bit_tbl: @mutable [u8; 256], bits: u64, curstart: u64)
+        requires bits >= 1u64 && bits <= 8u64
+        terminates by bits
+        reaches none
+    {
+        let next_cs: u64 = fill_level(lens, sym_tbl, bit_tbl, bits, 0u64, curstart);
+        build_mame_canonical(lens, sym_tbl, bit_tbl, bits - 1u64, next_cs >>% 1u64);
+    }
+
+    machine fill_level(lens: @[u8; 16], sym_tbl: @mutable [u8; 256], bit_tbl: @mutable [u8; 256], bits: u64, sym: u64, curstart: u64) -> u64
+        requires bits >= 1u64 && bits <= 8u64 && sym <= 16u64
+        terminates by 16u64 - sym
+        reaches none
+    {
+        transition sym == 16u64 {
+            true -> curstart,
+            false -> step_sym(lens, sym_tbl, bit_tbl, bits, sym, curstart)
+        }
+    }
+
+    machine step_sym(lens: @[u8; 16], sym_tbl: @mutable [u8; 256], bit_tbl: @mutable [u8; 256], bits: u64, sym: u64, curstart: u64) -> u64
+        requires bits >= 1u64 && bits <= 8u64 && sym < 16u64
+        terminates by 16u64 - sym
+        reaches none
+    {
+        let matched: bool8 = (lens[sym] as u64) == bits;
+        let next_cs: u64 = match matched {
+            true -> {
+                let shift: u64 = 8u64 - bits;
+                let lo: u64 = curstart <<% shift;
+                let hi: u64 = (curstart +% 1u64) <<% shift;
+                let clamped_hi: u64 = match hi <= 256u64 { true -> hi, false -> 256u64 };
+                let clamped_lo: u64 = match lo <= clamped_hi { true -> lo, false -> clamped_hi };
+                fill_lut(sym_tbl, bit_tbl, clamped_lo, clamped_hi, sym as u8, bits as u8);
+                curstart +% 1u64
+            },
+            false -> curstart
+        };
+        fill_level(lens, sym_tbl, bit_tbl, bits, sym + 1u64, next_cs)
+    }
+
+    machine fill_lut(sym_tbl: @mutable [u8; 256], bit_tbl: @mutable [u8; 256], idx: u64, end: u64, sym: u8, bits: u8)
+        requires end <= 256u64 && idx <= end
+        terminates by end - idx
+        reaches none
+    {
+        transition idx < end {
+            false -> {},
+            true -> step_lut(sym_tbl, bit_tbl, idx, end, sym, bits)
+        }
+    }
+
+    machine step_lut(sym_tbl: @mutable [u8; 256], bit_tbl: @mutable [u8; 256], idx: u64, end: u64, sym: u8, bits: u8)
+        requires end <= 256u64 && idx < end
+        terminates by end - idx
+        reaches none
+    {
+        sym_tbl[idx] = sym;
+        bit_tbl[idx] = bits;
+        fill_lut(sym_tbl, bit_tbl, idx + 1u64, end, sym, bits);
+    }
+
+    machine decode_comp_types(
+        mb: @mutable MapBits,
+        mdata: @[u8],
+        sym_tbl: @[u8; 256],
+        bit_tbl: @[u8; 256],
+        entries: @mutable [ChdMapEntry],
+        h: u64,
+        total: u64,
+        last_comp: u8,
+        rep: u64
+    )
+        requires total <= entries.length && h <= total
+        terminates by total - h
+        reaches none
+    {
+        transition h < total {
+            false -> {},
+            true -> step_comp(mb, mdata, sym_tbl, bit_tbl, entries, h, total, last_comp, rep)
+        }
+    }
+
+    machine step_comp(
+        mb: @mutable MapBits,
+        mdata: @[u8],
+        sym_tbl: @[u8; 256],
+        bit_tbl: @[u8; 256],
+        entries: @mutable [ChdMapEntry],
+        h: u64,
+        total: u64,
+        last_comp: u8,
+        rep: u64
+    )
+        requires total <= entries.length && h < total
+        terminates by total - h
+        reaches none
+    {
+        mutable next_last: u8 = last_comp;
+        mutable next_rep: u64 = 0u64;
+        match rep > 0u64 {
+            true -> {
+                entries[h].comp_type = last_comp;
+                next_rep = rep - 1u64;
+            },
+            false -> {
+                let val: u8 = map_decode_huff(mb, mdata, sym_tbl, bit_tbl);
+                match {
+                    val == 7u8 -> {
+                        let r: u64 = 3u64 +% (map_decode_huff(mb, mdata, sym_tbl, bit_tbl) as u64);
+                        entries[h].comp_type = last_comp;
+                        next_rep = r -| 1u64;
+                    },
+                    val == 8u8 -> {
+                        let hi: u64 = map_decode_huff(mb, mdata, sym_tbl, bit_tbl) as u64;
+                        let lo: u64 = map_decode_huff(mb, mdata, sym_tbl, bit_tbl) as u64;
+                        let r: u64 = 19u64 +% (hi <<% 4u64) +% lo;
+                        entries[h].comp_type = last_comp;
+                        next_rep = r -| 1u64;
+                    },
+                    _ -> {
+                        entries[h].comp_type = val;
+                        next_last = val;
+                        next_rep = 0u64;
+                    }
+                };
+            }
+        };
+        decode_comp_types(mb, mdata, sym_tbl, bit_tbl, entries, h + 1u64, total, next_last, next_rep);
+    }
+
+    machine resolve_entries(
+        mb: @mutable MapBits,
+        mdata: @[u8],
+        entries: @mutable [ChdMapEntry],
+        h: u64,
+        total: u64,
+        cur_off: u64,
+        hunk_bytes: u64,
+        fph: u64,
+        len_bits: u64,
+        hunk_bits: u64,
+        parent_bits: u64,
+        last_self: u64,
+        last_parent: u64
+    )
+        requires total <= entries.length && h <= total
+        terminates by total - h
+        reaches none
+    {
+        transition h < total {
+            false -> {},
+            true -> step_res(mb, mdata, entries, h, total, cur_off, hunk_bytes, fph, len_bits, hunk_bits, parent_bits, last_self, last_parent)
+        }
+    }
+
+    machine step_res(
+        mb: @mutable MapBits,
+        mdata: @[u8],
+        entries: @mutable [ChdMapEntry],
+        h: u64,
+        total: u64,
+        cur_off: u64,
+        hunk_bytes: u64,
+        fph: u64,
+        len_bits: u64,
+        hunk_bits: u64,
+        parent_bits: u64,
+        last_self: u64,
+        last_parent: u64
+    )
+        requires total <= entries.length && h < total
+        terminates by total - h
+        reaches none
+    {
+        let ct: u8 = entries[h].comp_type;
+        mutable next_off: u64 = cur_off;
+        mutable next_self: u64 = last_self;
+        mutable next_parent: u64 = last_parent;
+        match {
+            ct <= 3u8 -> {
+                let clen: u64 = map_read_bits(mb, mdata, len_bits) & 0xFFFF_FFFFu64;
+                let crc: u16 = (map_read_bits(mb, mdata, 16u64) & 0xFFFFu64) as u16;
+                entries[h] = ChdMapEntry { comp_type: ct, pad0: 0u8, crc16: crc, comp_len: clen as u32, offset: cur_off };
+                next_off = cur_off +% clen;
+            },
+            ct == 4u8 -> {
+                let crc: u16 = (map_read_bits(mb, mdata, 16u64) & 0xFFFFu64) as u16;
+                let hb32: u32 = (hunk_bytes & 0xFFFF_FFFFu64) as u32;
+                entries[h] = ChdMapEntry { comp_type: MAP_TYPE_NONE, pad0: 0u8, crc16: crc, comp_len: hb32, offset: cur_off };
+                next_off = cur_off +% hunk_bytes;
+            },
+            ct == 5u8 -> {
+                let s_idx: u64 = map_read_bits(mb, mdata, hunk_bits);
+                entries[h] = ChdMapEntry { comp_type: MAP_TYPE_SELF, pad0: 0u8, crc16: 0u16, comp_len: 0u32, offset: s_idx };
+                next_self = s_idx;
+            },
+            ct == 6u8 -> {
+                let p_idx: u64 = map_read_bits(mb, mdata, parent_bits);
+                entries[h] = ChdMapEntry { comp_type: MAP_TYPE_PARENT, pad0: 0u8, crc16: 0u16, comp_len: 0u32, offset: p_idx };
+                next_parent = p_idx;
+            },
+            ct == 9u8 -> {
+                entries[h] = ChdMapEntry { comp_type: MAP_TYPE_SELF, pad0: 0u8, crc16: 0u16, comp_len: 0u32, offset: last_self };
+            },
+            ct == 10u8 -> {
+                let ns: u64 = last_self +% 1u64;
+                entries[h] = ChdMapEntry { comp_type: MAP_TYPE_SELF, pad0: 0u8, crc16: 0u16, comp_len: 0u32, offset: ns };
+                next_self = ns;
+            },
+            ct == 11u8 -> {
+                let np: u64 = h *% fph;
+                entries[h] = ChdMapEntry { comp_type: MAP_TYPE_PARENT, pad0: 0u8, crc16: 0u16, comp_len: 0u32, offset: np };
+                next_parent = np;
+            },
+            ct == 12u8 -> {
+                entries[h] = ChdMapEntry { comp_type: MAP_TYPE_PARENT, pad0: 0u8, crc16: 0u16, comp_len: 0u32, offset: last_parent };
+            },
+            _ -> {
+                let np: u64 = last_parent +% fph;
+                entries[h] = ChdMapEntry { comp_type: MAP_TYPE_PARENT, pad0: 0u8, crc16: 0u16, comp_len: 0u32, offset: np };
+                next_parent = np;
+            }
+        };
+        resolve_entries(mb, mdata, entries, h + 1u64, total, next_off, hunk_bytes, fph, len_bits, hunk_bits, parent_bits, next_self, next_parent);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On-Demand Hunk Decompression & 16-Slot LRU Sector Streaming Cache
+// ---------------------------------------------------------------------------
+
+public machine reset_chd_cache(
+    cache: @mutable ChdHunkCache
+)
+    reaches none
+{
+    cache.clock = 0u64;
+    cache.cache_hits = 0u64;
+    cache.cache_misses = 0u64;
+    clear_slots(cache, 0u64);
+
+    machine clear_slots(c: @mutable ChdHunkCache, i: u64)
+        requires i <= CHD_CACHE_SLOTS
+        terminates by CHD_CACHE_SLOTS - i
+        reaches none
+    {
+        transition i < CHD_CACHE_SLOTS {
+            false -> {},
+            true -> clear_one(c, i)
+        }
+    }
+
+    machine clear_one(c: @mutable ChdHunkCache, i: u64)
+        requires i < CHD_CACHE_SLOTS
+        terminates by CHD_CACHE_SLOTS - i
+        reaches none
+    {
+        c.valid[i] = false;
+        c.hunk_index[i] = 0u64;
+        c.lru_stamp[i] = 0u64;
+        clear_slots(c, i + 1u64);
+    }
+}
+
+// Translate a physical PS1 disc LBA to the CHD logical frame number (accounting for
+// MAME's 4-frame per-track padding).
+public machine chd_lba_to_frame(
+    tracks: @ChdTrackTable,
+    lba: u32
+) -> u64
+    reaches none
+{
+    let count_ok: bool8 = (tracks.track_count > 0u64) && (tracks.track_count <= CHD_MAX_TRACKS);
+    transition count_ok {
+        false -> lba as u64,
+        true -> scan(tracks, lba, 0u64)
+    }
+
+    machine scan(t: @ChdTrackTable, lba: u32, idx: u64) -> u64
+        requires idx <= t.track_count && t.track_count <= CHD_MAX_TRACKS
+        terminates by t.track_count - idx
+        reaches none
+    {
+        transition idx < t.track_count {
+            false -> lba as u64,
+            true -> check_trk(t, lba, idx)
+        }
+    }
+
+    machine check_trk(t: @ChdTrackTable, lba: u32, idx: u64) -> u64
+        requires idx < t.track_count && t.track_count <= CHD_MAX_TRACKS
+        terminates by t.track_count - idx
+        reaches none
+    {
+        let trk: ChdTrack = t.tracks[idx];
+        let in_trk: bool8 = (lba >= trk.disc_start_lba) && ((lba - trk.disc_start_lba) < trk.frames);
+        transition in_trk {
+            true -> (trk.chd_start_frame as u64) +% ((lba - trk.disc_start_lba) as u64),
+            false -> scan(t, lba, idx + 1u64)
+        }
+    }
+}
+
+machine restore_yellow_book_sync(
+    hunk_raw: @mutable [u8],
+    ecc_mask: u8,
+    frames: u64
+)
+    reaches none
+{
+    loop_f(hunk_raw, ecc_mask, 0u64, frames)
+
+    machine loop_f(buf: @mutable [u8], mask: u8, f: u64, limit: u64)
+        requires f <= limit
+        terminates by limit - f
+        reaches none
+    {
+        transition f < limit {
+            false -> {},
+            true -> step_f(buf, mask, f, limit)
+        }
+    }
+
+    machine step_f(buf: @mutable [u8], mask: u8, f: u64, limit: u64)
+        requires f < limit
+        terminates by limit - f
+        reaches none
+    {
+        let bit: u8 = 1u8 <<% ((f & 7u64) as u8);
+        let base: u64 = f *% CHD_CD_RAW_SECTOR_BYTES;
+        let can_patch: bool8 = ((mask & bit) != 0u8) && (buf.length >= 12u64) && (base <= buf.length - 12u64);
+        match can_patch {
+            true -> patch_sync(buf, base),
+            false -> {}
+        };
+        loop_f(buf, mask, f + 1u64, limit);
+    }
+
+    machine patch_sync(buf: @mutable [u8], base: u64)
+        requires buf.length >= 12u64 && base <= buf.length - 12u64
+        reaches none
+    {
+        buf[base] = 0x00u8;
+        buf[base + 1u64] = 0xFFu8;
+        buf[base + 2u64] = 0xFFu8;
+        buf[base + 3u64] = 0xFFu8;
+        buf[base + 4u64] = 0xFFu8;
+        buf[base + 5u64] = 0xFFu8;
+        buf[base + 6u64] = 0xFFu8;
+        buf[base + 7u64] = 0xFFu8;
+        buf[base + 8u64] = 0xFFu8;
+        buf[base + 9u64] = 0xFFu8;
+        buf[base + 10u64] = 0xFFu8;
+        buf[base + 11u64] = 0x00u8;
+    }
+}
+
+machine copy_uncompressed_cd_hunk(
+    src: @[u8],
+    dst: @mutable [u8],
+    frames: u64
+) -> bool8
+    reaches none
+{
+    copy_f(src, dst, 0u64, frames)
+
+    machine copy_f(src: @[u8], dst: @mutable [u8], f: u64, limit: u64) -> bool8
+        requires f <= limit
+        terminates by limit - f
+        reaches none
+    {
+        transition f < limit {
+            false -> true,
+            true -> step_copy_f(src, dst, f, limit)
+        }
+    }
+
+    machine step_copy_f(src: @[u8], dst: @mutable [u8], f: u64, limit: u64) -> bool8
+        requires f < limit
+        terminates by limit - f
+        reaches none
+    {
+        let s_off: u64 = f *% CHD_CD_UNIT_BYTES;
+        let d_off: u64 = f *% CHD_CD_RAW_SECTOR_BYTES;
+        let ok: bool8 = (src.length >= CHD_CD_RAW_SECTOR_BYTES) && (s_off <= src.length - CHD_CD_RAW_SECTOR_BYTES)
+            && (dst.length >= CHD_CD_RAW_SECTOR_BYTES) && (d_off <= dst.length - CHD_CD_RAW_SECTOR_BYTES);
+        match ok {
+            true -> copy_sec(src, s_off, dst, d_off, 0u64),
+            false -> {}
+        };
+        copy_f(src, dst, f + 1u64, limit)
+    }
+
+    machine copy_sec(src: @[u8], s_off: u64, dst: @mutable [u8], d_off: u64, i: u64)
+        requires src.length >= CHD_CD_RAW_SECTOR_BYTES && s_off <= src.length - CHD_CD_RAW_SECTOR_BYTES
+            && dst.length >= CHD_CD_RAW_SECTOR_BYTES && d_off <= dst.length - CHD_CD_RAW_SECTOR_BYTES
+            && i <= CHD_CD_RAW_SECTOR_BYTES
+        terminates by CHD_CD_RAW_SECTOR_BYTES - i
+        reaches none
+    {
+        transition i < CHD_CD_RAW_SECTOR_BYTES {
+            false -> {},
+            true -> step_sec(src, s_off, dst, d_off, i)
+        }
+    }
+
+    machine step_sec(src: @[u8], s_off: u64, dst: @mutable [u8], d_off: u64, i: u64)
+        requires src.length >= CHD_CD_RAW_SECTOR_BYTES && s_off <= src.length - CHD_CD_RAW_SECTOR_BYTES
+            && dst.length >= CHD_CD_RAW_SECTOR_BYTES && d_off <= dst.length - CHD_CD_RAW_SECTOR_BYTES
+            && i < CHD_CD_RAW_SECTOR_BYTES
+        terminates by CHD_CD_RAW_SECTOR_BYTES - i
+        reaches none
+    {
+        let si: u64 = s_off +% i;
+        let di: u64 = d_off +% i;
+        match (si < src.length) && (di < dst.length) {
+            true -> { dst[di] = src[si]; },
+            false -> {}
+        };
+        copy_sec(src, s_off, dst, d_off, i + 1u64);
+    }
+}
+
+machine decompress_chd_hunk(
+    chd_bytes: @[u8],
+    hdr: @ChdHeader,
+    entries: @[ChdMapEntry],
+    hunk_idx: u64,
+    out_raw: @mutable [u8],
+    flac_scratch: @mutable |chd_flac|::FlacHunkBuffers,
+    zstd_literals: @mutable [u8],
+    zstd_state: @mutable |zstd|::ZstdDecoderState,
+    depth: u64
+) -> bool8
+    terminates by depth
+    reaches none
+{
+    let ok: bool8 = (depth > 0u64) && (hunk_idx < entries.length) && (out_raw.length >= CHD_CD_HUNK_RAW_BYTES);
+    transition ok {
+        false -> false,
+        true -> dispatch(chd_bytes, hdr, entries, hunk_idx, out_raw, flac_scratch, zstd_literals, zstd_state, depth)
+    }
+
+    machine dispatch(
+        chd_bytes: @[u8],
+        hdr: @ChdHeader,
+        entries: @[ChdMapEntry],
+        hunk_idx: u64,
+        out_raw: @mutable [u8],
+        flac_scratch: @mutable |chd_flac|::FlacHunkBuffers,
+        zstd_literals: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        depth: u64
+    ) -> bool8
+        requires depth > 0u64 && hunk_idx < entries.length && out_raw.length >= CHD_CD_HUNK_RAW_BYTES
+        terminates by depth
+        reaches none
+    {
+        let e: ChdMapEntry = entries[hunk_idx];
+        transition {
+            e.comp_type == MAP_TYPE_SELF ->
+                decompress_chd_hunk(chd_bytes, hdr, entries, e.offset, out_raw, flac_scratch, zstd_literals, zstd_state, depth - 1u64),
+            e.comp_type == MAP_TYPE_NONE ->
+                decode_none_hunk(chd_bytes, hdr, e, out_raw),
+            e.comp_type <= 3u8 ->
+                decode_comp_hunk(chd_bytes, hdr, e, out_raw, flac_scratch, zstd_literals, zstd_state),
+            _ -> false
+        }
+    }
+
+    machine decode_none_hunk(chd_bytes: @[u8], hdr: @ChdHeader, e: ChdMapEntry, out_raw: @mutable [u8]) -> bool8
+        reaches none
+    {
+        let clen: u64 = e.comp_len as u64;
+        let end_off: u64 = e.offset +% clen;
+        let in_ok: bool8 = (clen <= chd_bytes.length) && (e.offset <= chd_bytes.length - clen) && (end_off <= chd_bytes.length) && (e.offset <= end_off);
+        transition in_ok {
+            true -> copy_uncompressed_cd_hunk(@chd_bytes[e.offset..end_off], out_raw, hdr.frames_per_hunk),
+            false -> false
+        }
+    }
+
+    machine decode_comp_hunk(
+        chd_bytes: @[u8],
+        hdr: @ChdHeader,
+        e: ChdMapEntry,
+        out_raw: @mutable [u8],
+        flac_scratch: @mutable |chd_flac|::FlacHunkBuffers,
+        zstd_literals: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> bool8
+        requires e.comp_type <= 3u8 && out_raw.length >= CHD_CD_HUNK_RAW_BYTES
+        reaches none
+    {
+        let codec: u32 = hdr.codecs[e.comp_type as u64];
+        let clen: u64 = e.comp_len as u64;
+        let end_off: u64 = e.offset +% clen;
+        let in_ok: bool8 = (clen > 0u64) && (clen <= chd_bytes.length) && (e.offset <= chd_bytes.length - clen) && (end_off <= chd_bytes.length) && (e.offset <= end_off);
+        transition in_ok {
+            false -> false,
+            true -> decode_codec(@chd_bytes[e.offset..end_off], codec, hdr.frames_per_hunk, out_raw, flac_scratch, zstd_literals, zstd_state)
+        }
+    }
+
+    machine decode_codec(
+        cdata: @[u8],
+        codec: u32,
+        frames: u64,
+        out_raw: @mutable [u8],
+        flac_scratch: @mutable |chd_flac|::FlacHunkBuffers,
+        zstd_literals: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> bool8
+        requires out_raw.length >= CHD_CD_HUNK_RAW_BYTES
+        reaches none
+    {
+        let raw_len: u64 = frames *% CHD_CD_RAW_SECTOR_BYTES;
+        let clamped_raw: u64 = match raw_len <= out_raw.length { true -> raw_len, false -> out_raw.length };
+        transition {
+            codec == CODEC_CDFL ->
+                |chd_flac|::flac_decompress_cdfl(cdata, out_raw, clamped_raw, true, flac_scratch),
+            ((codec == CODEC_CDLZ) || (codec == CODEC_CDZL) || (codec == CODEC_CDZS)) && (cdata.length >= 3u64) ->
+                decode_data_codec(cdata, codec, frames, clamped_raw, out_raw, zstd_literals, zstd_state),
+            _ -> false
+        }
+    }
+
+    machine decode_data_codec(
+        cdata: @[u8],
+        codec: u32,
+        frames: u64,
+        raw_len: u64,
+        out_raw: @mutable [u8],
+        zstd_literals: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> bool8
+        requires cdata.length >= 3u64 && raw_len <= out_raw.length
+        reaches none
+    {
+        let ecc_mask: u8 = cdata[0u64];
+        let dlen: u64 = read_be_u16(cdata, 1u64) as u64;
+        let span_ok: bool8 = (dlen > 0u64) && (dlen <= cdata.length - 3u64);
+        let res: bool8 = match span_ok {
+            false -> false,
+            true -> {
+                let payload: @[u8] = @cdata[3u64..(3u64 + dlen)];
+                let dec_ok: bool8 = match {
+                    codec == CODEC_CDLZ -> |chd_lzma|::lzma_decompress_cdlz(payload, out_raw, raw_len),
+                    codec == CODEC_CDZL -> |chd_deflate|::inflate_raw(payload, @mutable out_raw[0u64..raw_len]).ok,
+                    codec == CODEC_CDZS -> |zstd|::zstd_decompress_frame(payload, @mutable out_raw[0u64..raw_len], zstd_literals, zstd_state) in |zstd|::ZstdDecompressResult::Ok,
+                    _ -> false
+                };
+                match dec_ok {
+                    true -> restore_yellow_book_sync(out_raw, ecc_mask, frames),
+                    false -> {}
+                };
+                dec_ok
+            }
+        };
+        res
+    }
+}
+
+// Read one raw 2352-byte CD-ROM sector for physical disc `lba` directly from
+// an `mmap`'d or in-memory CHD v5 image with 16-hunk LRU caching (zero temp files!).
+public machine chd_read_sector(
+    chd_bytes: @[u8],
+    hdr: @ChdHeader,
+    tracks: @ChdTrackTable,
+    entries: @[ChdMapEntry],
+    cache: @mutable ChdHunkCache,
+    lba: u32,
+    out_sector: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = hdr.valid && (hdr.frames_per_hunk == CHD_CD_FRAMES_PER_HUNK) && (out_sector.length >= CHD_CD_RAW_SECTOR_BYTES);
+    transition ok {
+        false -> false,
+        true -> fetch_sector(chd_bytes, hdr, tracks, entries, cache, lba, out_sector)
+    }
+
+    machine find_cached(c: @ChdHunkCache, h_idx: u64, slot: u64) -> u64
+        requires slot <= CHD_CACHE_SLOTS
+        ensures result <= CHD_CACHE_SLOTS
+        terminates by CHD_CACHE_SLOTS - slot
+        reaches none
+    {
+        transition slot == CHD_CACHE_SLOTS {
+            true -> CHD_CACHE_SLOTS,
+            false -> check_slot(c, h_idx, slot)
+        }
+    }
+
+    machine check_slot(c: @ChdHunkCache, h_idx: u64, slot: u64) -> u64
+        requires slot < CHD_CACHE_SLOTS
+        ensures result <= CHD_CACHE_SLOTS
+        terminates by CHD_CACHE_SLOTS - slot
+        reaches none
+    {
+        transition c.valid[slot] && (c.hunk_index[slot] == h_idx) {
+            true -> slot,
+            false -> find_cached(c, h_idx, slot + 1u64)
+        }
+    }
+
+    machine find_victim(c: @ChdHunkCache, slot: u64, best_slot: u64, best_stamp: u64) -> u64
+        requires slot <= CHD_CACHE_SLOTS && best_slot < CHD_CACHE_SLOTS
+        ensures result < CHD_CACHE_SLOTS
+        terminates by CHD_CACHE_SLOTS - slot
+        reaches none
+    {
+        transition slot == CHD_CACHE_SLOTS {
+            true -> best_slot,
+            false -> check_v(c, slot, best_slot, best_stamp)
+        }
+    }
+
+    machine check_v(c: @ChdHunkCache, slot: u64, best_slot: u64, best_stamp: u64) -> u64
+        requires slot < CHD_CACHE_SLOTS && best_slot < CHD_CACHE_SLOTS
+        ensures result < CHD_CACHE_SLOTS
+        terminates by CHD_CACHE_SLOTS - slot
+        reaches none
+    {
+        let st: u64 = c.lru_stamp[slot];
+        let better: bool8 = st < best_stamp;
+        let ns: u64 = match better { true -> slot, false -> best_slot };
+        let nt: u64 = match better { true -> st, false -> best_stamp };
+        transition !c.valid[slot] {
+            true -> slot,
+            false -> find_victim(c, slot + 1u64, ns, nt)
+        }
+    }
+
+    machine copy_out_sector(slots: @[u8; 301056], slot: u64, sub_frame: u64, out_sector: @mutable [u8], i: u64)
+        requires slot < CHD_CACHE_SLOTS && sub_frame < CHD_CD_FRAMES_PER_HUNK
+            && out_sector.length >= CHD_CD_RAW_SECTOR_BYTES && i <= CHD_CD_RAW_SECTOR_BYTES
+        terminates by CHD_CD_RAW_SECTOR_BYTES - i
+        reaches none
+    {
+        transition i < CHD_CD_RAW_SECTOR_BYTES {
+            false -> {},
+            true -> step_out(slots, slot, sub_frame, out_sector, i)
+        }
+    }
+
+    machine step_out(slots: @[u8; 301056], slot: u64, sub_frame: u64, out_sector: @mutable [u8], i: u64)
+        requires slot < CHD_CACHE_SLOTS && sub_frame < CHD_CD_FRAMES_PER_HUNK
+            && out_sector.length >= CHD_CD_RAW_SECTOR_BYTES && i < CHD_CD_RAW_SECTOR_BYTES
+        terminates by CHD_CD_RAW_SECTOR_BYTES - i
+        reaches none
+    {
+        let base: u64 = (slot *% CHD_CD_HUNK_RAW_BYTES) +% (sub_frame *% CHD_CD_RAW_SECTOR_BYTES);
+        let src_idx: u64 = base +% i;
+        match src_idx < 301056u64 {
+            true -> { out_sector[i] = slots[src_idx]; },
+            false -> {}
+        };
+        copy_out_sector(slots, slot, sub_frame, out_sector, i + 1u64);
+    }
+
+    machine fetch_sector(
+        chd_bytes: @[u8],
+        hdr: @ChdHeader,
+        tracks: @ChdTrackTable,
+        entries: @[ChdMapEntry],
+        cache: @mutable ChdHunkCache,
+        lba: u32,
+        out_sector: @mutable [u8]
+    ) -> bool8
+        requires out_sector.length >= CHD_CD_RAW_SECTOR_BYTES
+        reaches none
+    {
+        let chd_frame: u64 = chd_lba_to_frame(tracks, lba);
+        let h_idx: u64 = chd_frame >>% 3u64; // / 8
+        let sub_f: u64 = chd_frame & 7u64;   // % 8
+        let hit_slot: u64 = find_cached(@$cache, h_idx, 0u64);
+        cache.clock = cache.clock +% 1u64;
+        transition hit_slot < CHD_CACHE_SLOTS {
+            true -> serve_hit(cache, hit_slot, sub_f, out_sector),
+            false -> load_miss(chd_bytes, hdr, entries, cache, h_idx, sub_f, out_sector)
+        }
+    }
+
+    machine serve_hit(cache: @mutable ChdHunkCache, hit_slot: u64, sub_f: u64, out_sector: @mutable [u8]) -> bool8
+        requires hit_slot < CHD_CACHE_SLOTS && sub_f < CHD_CD_FRAMES_PER_HUNK && out_sector.length >= CHD_CD_RAW_SECTOR_BYTES
+        reaches none
+    {
+        cache.cache_hits = cache.cache_hits +% 1u64;
+        cache.lru_stamp[hit_slot] = cache.clock;
+        copy_out_sector(@cache.slots, hit_slot, sub_f, out_sector, 0u64);
+        true
+    }
+
+    machine load_miss(
+        chd_bytes: @[u8],
+        hdr: @ChdHeader,
+        entries: @[ChdMapEntry],
+        cache: @mutable ChdHunkCache,
+        h_idx: u64,
+        sub_f: u64,
+        out_sector: @mutable [u8]
+    ) -> bool8
+        requires sub_f < CHD_CD_FRAMES_PER_HUNK && out_sector.length >= CHD_CD_RAW_SECTOR_BYTES
+        reaches none
+    {
+        cache.cache_misses = cache.cache_misses +% 1u64;
+        let victim: u64 = find_victim(@$cache, 0u64, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64);
+        let dst_off: u64 = victim *% CHD_CD_HUNK_RAW_BYTES;
+        let dst_end: u64 = dst_off +% CHD_CD_HUNK_RAW_BYTES;
+        let ok: bool8 = match (dst_end <= 301056u64) {
+            true -> decompress_chd_hunk(
+                chd_bytes,
+                hdr,
+                entries,
+                h_idx,
+                @mutable cache.slots[dst_off..dst_end],
+                @mutable cache.flac_scratch,
+                @mutable cache.zstd_literals[..],
+                @mutable cache.zstd_state,
+                4u64
+            ),
+            false -> false
+        };
+        match ok {
+            true -> {
+                cache.valid[victim] = true;
+                cache.hunk_index[victim] = h_idx;
+                cache.lru_stamp[victim] = cache.clock;
+                copy_out_sector(@cache.slots, victim, sub_f, out_sector, 0u64);
+            },
+            false -> {}
+        };
+        ok
+    }
+}

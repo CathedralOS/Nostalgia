@@ -19,7 +19,7 @@
 
 | Directory | Question | Contents |
 |---|---|---|
-| `consoles/` | What machine are we emulating? | `nes/`, `snes/`, `n64/`, `gba/`, `gbc/`, `ps1/`, `gamecube/`, `wii/` (Migrated); `genesis/`, `dreamcast/`, `ps2/` (Planned) |
+| `consoles/` | What machine are we emulating? | `nes/`, `snes/`, `n64/`, `gba/`, `gbc/`, `ps1/`, `gamecube/`, `wii/` (Migrated); `ps2/` (loader), `dreamcast/` (direct execution), `genesis/` (Planned) |
 | `runtime/` | How do we execute and coordinate machines? | Strict 5-layer DAG: `machines/` -> `topology/` -> `execution/` -> `timeline/` -> `sessions/` |
 | `media/` | What content can we load and interpret? | `cartridges/`, `discs/`, `saves/` |
 | `host/` | How do we interact with the real computer? | `graphics/`, `audio/`, `input/`, `library/`, `threading/`, `web/` |
@@ -33,6 +33,10 @@ Nostalgia keeps foundational infrastructure in sibling CathedralOS repositories 
 - **`../Silicon`**: Processor ISAs (`mos`, `wdc65816`, `spc700`, `gsu`, `mips`, `arm`, `ppc`, `upd96050`, `hg51b`), CoW `PageStore`, interconnects, and Tier 2 lifting.
 - **`../Fabrica`**: Physical PCB/CAD engineering, 3D Studio rendering, and hardware circuit simulation.
 - **`../Gui` / `../Vector` / `../Scribe`**: Desktop windowing, immediate-mode UI, and vector graphics.
+
+## Optical media development
+
+The [Windows CHD probe](apps/chd_probe/README.md) reads PS2 and Dreamcast boot files. The [Dreamcast runner](consoles/dreamcast/README.md) steps the SH-4 and reports where execution stops. The [PS2 loader](consoles/ps2/README.md) can map static executables into RAM. The [Xbox media package](media/xbox/README.md) locates and inspects the executable on extracted game partitions. These are early loading milestones.
 
 ## NES and SNES
 

@@ -7,6 +7,7 @@ Start at [raster.omg](raster.omg). Each visible line uses the main screen and, f
 | [objects.omg](objects.omg) | Select objects, fetch up to 34 tile rows and compose the next line in priority order |
 | [tilemap.omg](tilemap.omg) | Address map pages and resolve per-column scroll |
 | [tiles.omg](tiles.omg) | Fetch one background character row and apply tile attributes and priority |
+| [indexed.omg](indexed.omg) | Compose unmasked indexed backgrounds one character row at a time |
 | [planes.omg](planes.omg) | Unpack two, four or eight bitplanes for backgrounds and sprites |
 | [scroll_tests.omg](scroll_tests.omg) | Check bitplanes, offset tables, screen masks and row boundaries |
 | [affine.omg](affine.omg) | Transform Mode 7 coordinates and select either background |
@@ -21,7 +22,9 @@ The [compositor](raster.omg) starts each screen with its enabled sprites. It vis
 
 The [row decoder](planes.omg) expands one bit per pixel into the low bit of each byte of a 64-bit word. Shifting and combining these words produces eight color indices with the leftmost pixel in the low byte. A background row expires at the next eight-sample boundary in scrolled coordinates. Horizontal tile offsets preserve the fine scroll, and a flip changes the index within a row without moving its boundary.
 
-An empty row can skip directly to the boundary unless mosaic holds the source coordinate. Rows are local to a layer on one scanline. No decoded data survives to hide later VRAM writes. The [scanline comparison](../../tests/raster/README.md#comparing-two-renderers) exercises the entire path without a ROM.
+For a narrow indexed layer with one-dot sampling and no effective mask, [indexed.omg](indexed.omg) clips each row to the remaining dots and paints its nonzero indices on the enabled screens. A disabled window or a constant window that hides nothing can use this path even when the screen mask bit is set. The decision is local to this scanline. Partial windows, mosaic blocks spanning multiple dots, direct color, Mode 7 and true high resolution use the dot compositor.
+
+An empty row can skip directly to the boundary unless mosaic holds the source coordinate. Rows are local to a layer on one scanline. No decoded data survives to hide later VRAM writes. The [scanline comparison](../../../../tests/snes/raster/README.md#comparing-two-renderers) exercises the entire path without a ROM.
 
 ## Object pipeline
 
@@ -31,7 +34,7 @@ An empty row can skip directly to the boundary unless mosaic holds the source co
 2. Fetch the selected objects in reverse order. Each consumes one slot per eight-pixel column that intersects the screen, up to 34. X = −256 consumes all its columns even though none display. A further request sets bit 7 at the next line boundary.
 3. Fetch columns from screen left to right even with horizontal flip. Each opaque pixel replaces the previous one. This gives earlier OAM entries priority over later objects regardless of their background priority.
 
-The two flags accumulate until the end of VBlank, when they clear if forced blank is off. STAT77 bit 4 retains the previous PPU1 bus value. See [Anomie's object rules](https://wiki.superfamicom.org/sprites), the [register descriptions](https://wiki.superfamicom.org/registers), [Fullsnes STAT77 timing](https://problemkaputt.de/fullsnes.htm) and the [diagnostic results](../../VERIFICATION.md#object-limits-and-electronics-test). The scanline model samples OAM and VRAM together. It cannot yet reproduce writes between individual fetches, interrupted evaluation or interlaced objects.
+The two flags accumulate until the end of VBlank, when they clear if forced blank is off. STAT77 bit 4 retains the previous PPU1 bus value. See [Anomie's object rules](https://wiki.superfamicom.org/sprites), the [register descriptions](https://wiki.superfamicom.org/registers), [Fullsnes STAT77 timing](https://problemkaputt.de/fullsnes.htm) and the [diagnostic results](../../../../docs/snes/VERIFICATION.md#object-limits-and-electronics-test). The scanline model samples OAM and VRAM together. It cannot yet reproduce writes between individual fetches, interrupted evaluation or interlaced objects.
 
 ## Overscan
 
@@ -43,11 +46,11 @@ The raster holds up to 239 rows. [Replay](../../lab/replay.omg) compares the act
 
 Modes 2 and 4 use the BG3 map for scroll words. Each layer keeps its normal scroll through its first, possibly partial, eight-pixel column. The next column uses the first word at BG3's own scroll position. Bits 13 and 14 enable replacement for BG1 and BG2 independently. Horizontal words preserve the layer's fine scroll.
 
-Mode 2 reads horizontal and vertical words eight rows of pixels apart. The second address can fall on a different screen or share the first word with 16-pixel tiles. Mode 4 uses one word with bit 15 selecting the vertical axis. See the [Mesen hardware test follow-up](https://github.com/nesdev-org/MesenCE/pull/56), [bsnes address calculation](https://github.com/bsnes-emu/bsnes/blob/master/bsnes/sfc/ppu-fast/background.cpp) and [verification](../../VERIFICATION.md#offset-per-tile).
+Mode 2 reads horizontal and vertical words eight rows of pixels apart. The second address can fall on a different screen or share the first word with 16-pixel tiles. Mode 4 uses one word with bit 15 selecting the vertical axis. See the [Mesen hardware test follow-up](https://github.com/nesdev-org/MesenCE/pull/56), [bsnes address calculation](https://github.com/bsnes-emu/bsnes/blob/master/bsnes/sfc/ppu-fast/background.cpp) and [verification](../../../../docs/snes/VERIFICATION.md#offset-per-tile).
 
 ## High resolution
 
-Modes 5 and 6 use pairs of adjacent characters per map entry. Tile widths are always 16 samples, with height selected independently. Horizontal scroll counts pairs of samples. Mode 5 supports four-plane BG1 and two-plane BG2. Mode 6 has just four-plane BG1, with offsets from BG3. It skips the first 16-sample column and advances the BG3 map once per column even with tall BG3 tiles. See [the hardware report](https://github.com/bsnes-emu/bsnes/issues/384) and [the measured edges](../../VERIFICATION.md#mode-6-console-comparison).
+Modes 5 and 6 use pairs of adjacent characters per map entry. Tile widths are always 16 samples, with height selected independently. Horizontal scroll counts pairs of samples. Mode 5 supports four-plane BG1 and two-plane BG2. Mode 6 has just four-plane BG1, with offsets from BG3. It skips the first 16-sample column and advances the BG3 map once per column even with tall BG3 tiles. See [the hardware report](https://github.com/bsnes-emu/bsnes/issues/384) and [the measured edges](../../../../docs/snes/VERIFICATION.md#mode-6-console-comparison).
 
 Each pair contains a sub-screen sample followed by a main-screen sample. SETINI bit 3 enables this sequence for ordinary backgrounds too, using one source coordinate for both screens. Object and window coordinates still count pairs. The [color stage](color.omg) uses the previous main pixel's math controls for the even sample, following the [ares DAC model](https://github.com/ares-emulator/ares/blob/master/ares/sfc/ppu/dac.cpp). Black at the first even sample is a working assumption. Precise color window timing, mosaic and interlace need hardware checks.
 
@@ -65,4 +68,4 @@ With CGWSEL bit 0 set, BG1 in Modes 3 and 4 combines the eight planes with three
 
 ## Mode 7 extension
 
-SETINI bit 6 enables BG2. It shares BG1's transform and interprets the top bit of each texel as priority. Both $00 and $80 are transparent for BG2. Its low priority sits below all objects and its high priority sits between object priorities 1 and 2. BG1 stays between object priorities 0 and 1. The [bsnes priority table](https://github.com/bsnes-emu/bsnes/blob/master/bsnes/sfc/ppu-fast/io.cpp#L631-L647) and [Mode 7 implementation](https://github.com/bsnes-emu/bsnes/blob/master/bsnes/sfc/ppu-fast/mode7.cpp#L40-L55) give a second implementation to compare. See [verification](../../VERIFICATION.md#direct-color-and-mode-7) for a hardware diagnostic and two game observations.
+SETINI bit 6 enables BG2. It shares BG1's transform and interprets the top bit of each texel as priority. Both $00 and $80 are transparent for BG2. Its low priority sits below all objects and its high priority sits between object priorities 1 and 2. BG1 stays between object priorities 0 and 1. The [bsnes priority table](https://github.com/bsnes-emu/bsnes/blob/master/bsnes/sfc/ppu-fast/io.cpp#L631-L647) and [Mode 7 implementation](https://github.com/bsnes-emu/bsnes/blob/master/bsnes/sfc/ppu-fast/mode7.cpp#L40-L55) give a second implementation to compare. See [verification](../../../../docs/snes/VERIFICATION.md#direct-color-and-mode-7) for a hardware diagnostic and two game observations.

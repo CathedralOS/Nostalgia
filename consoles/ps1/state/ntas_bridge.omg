@@ -1,0 +1,497 @@
+// Nostalgia Unified Runtime Bridge for PlayStation 1 (`reaches none`, zero `Unsafe`).
+//
+// Wires `consoles/ps1/core::Ps1Console<'mem>` natively onto Nostalgia's shared
+// `runtime/execution` (`UniverseTime`), `runtime/topology` (`PhysicalEvent`),
+// and `runtime/timeline` (`NTAS0002` + `NTST0001`):
+//   - Universe-level physical event application surviving cold resets, power-off/on,
+//     live mid-session disc swaps, lid opens/closes, memory-card hot-unplug/insert,
+//     controller hot-swapping, and SIO1 Link Cable attach/detach.
+//   - Lockstep 2-console SIO1 Link Cable stepping (`step_ps1_link_pair`).
+//   - Deterministic `NPS1ST01` register/digest chunk codec for `NTST0001` envelopes
+//     plus save-state-anchored (`StartMode::FromSavestate`) and cold-boot
+//     (`StartMode::ColdBoot`) `NtasMovie` replay over live `Ps1Console<'mem>`.
+
+use {silicon_interconnects}/serial_link.omg;
+use {nostalgia_ps1_core}/console.omg as ps1_core;
+use {nostalgia_ps1_core}/peripherals.omg as ps1_periph;
+use {nostalgia_ps1_core}/sio1.omg as ps1_sio1;
+use {nostalgia_runtime_timeline}/checkpoint.omg;
+use {nostalgia_runtime_timeline}/ntas.omg;
+use {nostalgia_runtime_topology}/events.omg;
+use state/savestate.omg as ps1_save;
+
+// PS1 master clock: 33.8688 MHz -> ~29,525.7 ps per master cycle.
+// Exact rational conversion: cycles = (ps * 33_868_800) / 1_000_000_000_000
+// Reduced by 12,800: cycles = (ps * 2646) / 78_125_000.
+public const PS1_CLOCK_REDUCED_NUM: u64 = 2_646u64;
+public const PS1_CLOCK_REDUCED_DEN: u64 = 78_125_000u64;
+
+public data Ps1PowerStatus [copy] {
+    case Off;
+    case Running;
+}
+
+public data Ps1NtasReplayResult [copy] {
+    ok: bool8;
+    powered_on: bool8;
+    events_applied: u64;
+    hard_resets: u64;
+    disc_swaps: u64;
+    memcard_events: u64;
+    cycles_executed: u64;
+    final_pc: u32;
+    state_hash: u64;
+    frame_hash: u64;
+}
+
+// Convert picosecond delta (`delta_ps`) into exact PS1 master cycles (33.8688 MHz).
+public machine ps_delta_to_ps1_cycles(
+    delta_ps: u64
+) -> u64
+    reaches none
+{
+    // Avoid u64 overflow for multi-second deltas by splitting whole seconds and sub-seconds.
+    let whole_secs: u64 = delta_ps / 1_000_000_000_000u64;
+    let rem_ps: u64 = delta_ps % 1_000_000_000_000u64;
+    let sec_cycles: u64 = whole_secs *% 33_868_800u64;
+    // rem_ps < 10^12 -> rem_ps / 1_000 < 10^9 -> * 2646 < 2.65e12 (never overflows u64).
+    let rem_cycles: u64 = ((rem_ps / 1_000u64) *% PS1_CLOCK_REDUCED_NUM) / 78_125u64;
+    sec_cycles +% rem_cycles
+}
+
+// Apply a single canonical Nostalgia `runtime/topology::PhysicalEvent` to a live
+// `Ps1Console<'mem>`, updating `powered` and swapping between `disc_image` and
+// `alt_disc_image` on `DiscSwap` / `DiscInsert`.
+public machine apply_runtime_event_to_ps1<'mem>(
+    console: @mutable |ps1_core|::Ps1Console<'mem>,
+    powered: @mutable Ps1PowerStatus,
+    ev: @|events|::PhysicalEvent
+) -> bool8
+    reaches none
+{
+    let port: u64 = (ev.port_index as u64) & 1u64;
+    transition ev.kind {
+        |events|::PhysicalEventKind::InputState -> apply_input(console, port, ev.payload_primary),
+        |events|::PhysicalEventKind::ControllerPlug -> apply_pad_plug(console, port),
+        |events|::PhysicalEventKind::ControllerUnplug -> apply_pad_unplug(console, port),
+        |events|::PhysicalEventKind::MemCardPull -> apply_mc_pull(console, port),
+        |events|::PhysicalEventKind::MemCardInsert -> apply_mc_insert(console, port),
+        |events|::PhysicalEventKind::MemCardMove -> apply_mc_move(console, port, ev.secondary_port_index),
+        |events|::PhysicalEventKind::DiscCoverOpen -> apply_lid(console, true),
+        |events|::PhysicalEventKind::DiscCoverClose -> apply_lid(console, false),
+        |events|::PhysicalEventKind::DiscInsert -> apply_disc_swap(console),
+        |events|::PhysicalEventKind::DiscRemove -> apply_disc_remove(console),
+        |events|::PhysicalEventKind::DiscSwap -> apply_disc_swap(console),
+        |events|::PhysicalEventKind::LinkCableAttach -> apply_link(console, |serial_link|::ContactState::Connected),
+        |events|::PhysicalEventKind::LinkCableDetach -> apply_link(console, |serial_link|::ContactState::Disconnected),
+        |events|::PhysicalEventKind::PowerOff -> apply_power_off(powered),
+        |events|::PhysicalEventKind::PowerOn -> apply_power_on(console, powered),
+        |events|::PhysicalEventKind::HardReset -> apply_hard_reset(console, powered),
+        |events|::PhysicalEventKind::CartridgeSwap -> false
+    }
+
+    machine apply_input(c: @mutable |ps1_core|::Ps1Console<'mem>, port: u64, buttons: u32) -> bool8 reaches none {
+        |ps1_core|::console_set_pad_buttons(c, port, (buttons & 0xFFFFu32) as u16);
+        true
+    }
+
+    machine apply_pad_plug(c: @mutable |ps1_core|::Ps1Console<'mem>, port: u64) -> bool8 reaches none {
+        _ = |ps1_core|::console_set_controller(c, port, |ps1_periph|::ControllerDeviceKind::DigitalPad, |serial_link|::ContactState::Connected);
+        true
+    }
+
+    machine apply_pad_unplug(c: @mutable |ps1_core|::Ps1Console<'mem>, port: u64) -> bool8 reaches none {
+        _ = |ps1_core|::console_set_controller(c, port, |ps1_periph|::ControllerDeviceKind::None, |serial_link|::ContactState::Disconnected);
+        true
+    }
+
+    machine apply_mc_pull(c: @mutable |ps1_core|::Ps1Console<'mem>, slot: u64) -> bool8 reaches none {
+        _ = |ps1_core|::console_hot_unplug_memcard(c, slot);
+        true
+    }
+
+    machine apply_mc_insert(c: @mutable |ps1_core|::Ps1Console<'mem>, slot: u64) -> bool8 reaches none {
+        _ = |ps1_core|::console_plug_memcard(c, slot, |serial_link|::ContactState::Connected);
+        true
+    }
+
+    machine apply_mc_move(c: @mutable |ps1_core|::Ps1Console<'mem>, src_slot: u64, dst_port: u8) -> bool8 reaches none {
+        _ = |ps1_core|::console_hot_unplug_memcard(c, src_slot);
+        _ = |ps1_core|::console_plug_memcard(c, (dst_port as u64) & 1u64, |serial_link|::ContactState::Connected);
+        true
+    }
+
+    machine apply_lid(c: @mutable |ps1_core|::Ps1Console<'mem>, open: bool8) -> bool8 reaches none {
+        |ps1_core|::console_set_disc_lid_open(c, open);
+        true
+    }
+
+    machine apply_disc_swap(c: @mutable |ps1_core|::Ps1Console<'mem>) -> bool8 reaches none {
+        |ps1_core|::console_swap_mounted_discs(c, |ps1_periph|::clean_disc_profile());
+        true
+    }
+
+    machine apply_disc_remove(c: @mutable |ps1_core|::Ps1Console<'mem>) -> bool8 reaches none {
+        |ps1_core|::console_set_disc_lid_open(c, true);
+        c.board.cdrom.disc_inserted = false;
+        c.board.cdrom.motor_on = false;
+        true
+    }
+
+    machine apply_link(c: @mutable |ps1_core|::Ps1Console<'mem>, contact: |serial_link|::ContactState) -> bool8 reaches none {
+        |ps1_core|::console_set_link_contact(c, contact);
+        true
+    }
+
+    machine apply_power_off(p: @mutable Ps1PowerStatus) -> bool8 reaches none {
+        $p = Ps1PowerStatus::Off;
+        true
+    }
+
+    machine apply_power_on(c: @mutable |ps1_core|::Ps1Console<'mem>, p: @mutable Ps1PowerStatus) -> bool8 reaches none {
+        $p = Ps1PowerStatus::Running;
+        |ps1_core|::reset_ps1_console(c);
+        true
+    }
+
+    machine apply_hard_reset(c: @mutable |ps1_core|::Ps1Console<'mem>, p: @mutable Ps1PowerStatus) -> bool8 reaches none {
+        $p = Ps1PowerStatus::Running;
+        |ps1_core|::reset_ps1_console(c);
+        true
+    }
+}
+
+// Step two PlayStation 1 consoles in deterministic lockstep connected by a
+// physical SIO1 Serial Link Cable (`slice_cycles` quanta per exchange).
+// Returns total number of SIO1 link byte exchanges transferred across the cable.
+public machine step_ps1_link_pair<'a, 'b>(
+    console_a: @mutable |ps1_core|::Ps1Console<'a>,
+    console_b: @mutable |ps1_core|::Ps1Console<'b>,
+    total_cycles: u64,
+    slice_cycles: u64
+) -> u64
+    reaches none
+{
+    let quantum: u64 = match slice_cycles == 0u64 { true -> 1024u64, false -> slice_cycles };
+    let iters: u64 = (total_cycles +% quantum -% 1u64) / quantum;
+    let bounded: u64 = match iters > 65536u64 { true -> 65536u64, false -> iters };
+    step_loop(console_a, console_b, quantum, bounded, 0u64)
+
+    machine step_loop(
+        a: @mutable |ps1_core|::Ps1Console<'a>,
+        b: @mutable |ps1_core|::Ps1Console<'b>,
+        quantum: u64,
+        rem: u64,
+        exchanges: u64
+    ) -> u64
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u64 {
+            true -> exchanges,
+            false -> step_one(a, b, quantum, rem, exchanges)
+        }
+    }
+
+    machine step_one(
+        a: @mutable |ps1_core|::Ps1Console<'a>,
+        b: @mutable |ps1_core|::Ps1Console<'b>,
+        quantum: u64,
+        rem: u64,
+        exchanges: u64
+    ) -> u64
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        _ = |ps1_core|::run_ps1_cycles(a, quantum, quantum);
+        _ = |ps1_core|::run_ps1_cycles(b, quantum, quantum);
+        let xfer: bool8 = |ps1_sio1|::transfer_link_cable(
+            @mutable a.board.sio1,
+            @mutable a.board.interrupts,
+            @mutable b.board.sio1,
+            @mutable b.board.interrupts
+        );
+        let next_ex: u64 = match xfer { true -> exchanges +% 1u64, false -> exchanges };
+        step_loop(a, b, quantum, rem - 1u64, next_ex)
+    }
+}
+
+// Compute a deterministic FNV-1a architectural digest of `Ps1Console<'mem>` (CPU + GTE + GPU + CD-ROM).
+public machine compute_ps1_universe_hash<'mem>(
+    console: @|ps1_core|::Ps1Console<'mem>
+) -> u64
+    reaches none
+{
+    let h0: u64 = |checkpoint|::fnv1a_hash_u64(|checkpoint|::FNV1A_OFFSET_BASIS_64, console.cpu.pc as u64);
+    let h1: u64 = |checkpoint|::fnv1a_hash_u64(h0, console.cpu.total_cycles);
+    let h2: u64 = |checkpoint|::fnv1a_hash_u64(h1, ((console.cpu.gpr[2u64] as u64) <<% 32u64) | (console.cpu.gpr[8u64] as u64));
+    let h3: u64 = |checkpoint|::fnv1a_hash_u64(h2, ((console.board.cdrom.disc_total_sectors as u64) <<% 32u64) | (console.board.cdrom.sectors_read & 0xFFFF_FFFFu64));
+    let h4: u64 = |checkpoint|::fnv1a_hash_u64(h3, (console.board.cdrom.disc_swap_events <<% 16u64) | (console.board.cdrom.lid_open_events & 0xFFFFu64));
+    let h5: u64 = |checkpoint|::fnv1a_hash_u64(h4, ((console.board.sio0.pads[0u64].buttons_pressed as u64) <<% 32u64) | (console.board.gpu.display_vram_x as u64));
+    |checkpoint|::fnv1a_hash_u64(h5, (console.board.sio1.bytes_sent <<% 32u64) | (console.board.sio1.bytes_received & 0xFFFF_FFFFu64))
+}
+
+// Encode a compact 64-byte `NPS1ST01` PS1 checkpoint digest chunk suitable for
+// embedding inside an `NTST0001` `CheckpointEnvelope` (for save-state-anchored NTAS movies).
+public machine encode_ps1_ntst_chunk<'mem>(
+    console: @|ps1_core|::Ps1Console<'mem>,
+    out_bytes: @mutable [u8]
+) -> u64
+    reaches none
+{
+    transition out_bytes.length >= 64u64 {
+        false -> 0u64,
+        true -> write_chunk(console, out_bytes)
+    }
+
+    machine put_u32(dst: @mutable [u8], off: u64, v: u32)
+        requires dst.length >= 64u64 && off <= 60u64
+        reaches none
+    {
+        dst[off] = (v & 0xFFu32) as u8;
+        dst[off + 1u64] = ((v >> 8u32) & 0xFFu32) as u8;
+        dst[off + 2u64] = ((v >> 16u32) & 0xFFu32) as u8;
+        dst[off + 3u64] = ((v >> 24u32) & 0xFFu32) as u8;
+    }
+
+    machine put_u64(dst: @mutable [u8], off: u64, v: u64)
+        requires dst.length >= 64u64 && off <= 56u64
+        reaches none
+    {
+        put_u32(dst, off, (v & 0xFFFF_FFFFu64) as u32);
+        put_u32(dst, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64) as u32);
+    }
+
+    machine write_chunk(c: @|ps1_core|::Ps1Console<'mem>, dst: @mutable [u8]) -> u64
+        requires dst.length >= 64u64
+        reaches none
+    {
+        // Magic "NPS1ST01"
+        dst[0u64] = 0x4Eu8; dst[1u64] = 0x50u8; dst[2u64] = 0x53u8; dst[3u64] = 0x31u8;
+        dst[4u64] = 0x53u8; dst[5u64] = 0x54u8; dst[6u64] = 0x30u8; dst[7u64] = 0x31u8;
+        put_u32(dst, 8u64, c.cpu.pc);
+        put_u32(dst, 12u64, c.cpu.next_pc);
+        put_u64(dst, 16u64, c.cpu.total_cycles);
+        put_u32(dst, 24u64, c.cpu.gpr[29u64]);
+        put_u32(dst, 28u64, c.cpu.cop0_sr);
+        put_u64(dst, 32u64, c.board.cdrom.sectors_read);
+        put_u64(dst, 40u64, c.board.cdrom.disc_swap_events);
+        put_u64(dst, 48u64, compute_ps1_universe_hash(c));
+        let crc: u64 = |checkpoint|::fnv1a_hash_bytes(@dst[0u64..56u64]);
+        put_u64(dst, 56u64, crc);
+        64u64
+    }
+}
+
+// Verify a 64-byte `NPS1ST01` chunk magic + FNV-1a integrity digest.
+public machine verify_ps1_ntst_chunk(
+    chunk: @[u8]
+) -> bool8
+    reaches none
+{
+    transition chunk.length >= 64u64 {
+        false -> false,
+        true -> check_chunk(chunk)
+    }
+
+    machine get_u64(b: @[u8], off: u64) -> u64
+        requires b.length >= 64u64 && off <= 56u64
+        reaches none
+    {
+        (b[off] as u64)
+            | ((b[off + 1u64] as u64) <<% 8u64)
+            | ((b[off + 2u64] as u64) <<% 16u64)
+            | ((b[off + 3u64] as u64) <<% 24u64)
+            | ((b[off + 4u64] as u64) <<% 32u64)
+            | ((b[off + 5u64] as u64) <<% 40u64)
+            | ((b[off + 6u64] as u64) <<% 48u64)
+            | ((b[off + 7u64] as u64) <<% 56u64)
+    }
+
+    machine check_chunk(b: @[u8]) -> bool8
+        requires b.length >= 64u64
+        reaches none
+    {
+        let magic_ok: bool8 = (b[0u64] == 0x4Eu8) && (b[1u64] == 0x50u8) && (b[2u64] == 0x53u8) && (b[3u64] == 0x31u8)
+            && (b[4u64] == 0x53u8) && (b[5u64] == 0x54u8) && (b[6u64] == 0x30u8) && (b[7u64] == 0x31u8);
+        let expected: u64 = get_u64(b, 56u64);
+        let computed: u64 = |checkpoint|::fnv1a_hash_bytes(@b[0u64..56u64]);
+        magic_ok && (expected == computed)
+    }
+}
+
+data ReplayCounters [copy] {
+    powered: Ps1PowerStatus;
+    applied: u64;
+    resets: u64;
+    swaps: u64;
+    mcs: u64;
+    total_cyc: u64;
+}
+
+machine walk_ntas_events<'mem>(
+    c: @mutable |ps1_core|::Ps1Console<'mem>,
+    m: @|ntas|::NtasMovie,
+    mid: u32,
+    idx: u64,
+    lim: u64,
+    cursor_ps: u64,
+    st: ReplayCounters
+) -> ReplayCounters
+    requires lim <= |ntas|::NTAS_MAX_EVENTS && idx <= lim
+    terminates by lim - idx
+    reaches none
+{
+    transition idx < lim {
+        false -> st,
+        true -> step_ev(c, m, mid, idx, lim, cursor_ps, st)
+    }
+
+    machine step_ev(
+        c: @mutable |ps1_core|::Ps1Console<'mem>,
+        m: @|ntas|::NtasMovie,
+        mid: u32,
+        idx: u64,
+        lim: u64,
+        cursor_ps: u64,
+        st: ReplayCounters
+    ) -> ReplayCounters
+        requires lim <= |ntas|::NTAS_MAX_EVENTS && idx < lim
+        terminates by lim - idx
+        reaches none
+    {
+        mutable next: ReplayCounters = st;
+        let ev: |events|::PhysicalEvent = m.events[idx];
+        let next_ps: u64 = match ev.timestamp_lo >= cursor_ps { true -> ev.timestamp_lo, false -> cursor_ps };
+        let delta_cyc: u64 = ps_delta_to_ps1_cycles(next_ps - cursor_ps);
+        match (next.powered == Ps1PowerStatus::Running) && (delta_cyc > 0u64) {
+            true -> {
+                _ = |ps1_core|::run_ps1_cycles(c, delta_cyc, delta_cyc);
+                next.total_cyc = next.total_cyc +% delta_cyc;
+            },
+            false -> {}
+        };
+        match ev.machine_id == mid {
+            true -> {
+                mutable p: Ps1PowerStatus = next.powered;
+                let did: bool8 = apply_runtime_event_to_ps1(c, @mutable p, @ev);
+                next.powered = p;
+                match did { true -> { next.applied = next.applied +% 1u64; }, false -> {} };
+                match ev.kind {
+                    |events|::PhysicalEventKind::HardReset -> { next.resets = next.resets +% 1u64; },
+                    |events|::PhysicalEventKind::PowerOn -> { next.resets = next.resets +% 1u64; },
+                    |events|::PhysicalEventKind::DiscSwap -> { next.swaps = next.swaps +% 1u64; },
+                    |events|::PhysicalEventKind::DiscInsert -> { next.swaps = next.swaps +% 1u64; },
+                    |events|::PhysicalEventKind::MemCardPull -> { next.mcs = next.mcs +% 1u64; },
+                    |events|::PhysicalEventKind::MemCardInsert -> { next.mcs = next.mcs +% 1u64; },
+                    |events|::PhysicalEventKind::MemCardMove -> { next.mcs = next.mcs +% 1u64; },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        walk_ntas_events(c, m, mid, idx + 1u64, lim, next_ps, next)
+    }
+}
+
+machine finish_ntas_walk<'mem>(
+    console: @mutable |ps1_core|::Ps1Console<'mem>,
+    movie: @|ntas|::NtasMovie,
+    machine_id: u32,
+    tail_cycles: u64
+) -> Ps1NtasReplayResult
+    reaches none
+{
+    let lim: u64 = movie.event_count;
+    let init_st: ReplayCounters = ReplayCounters {
+        powered: Ps1PowerStatus::Running,
+        applied: 0u64,
+        resets: 0u64,
+        swaps: 0u64,
+        mcs: 0u64,
+        total_cyc: 0u64
+    };
+    mutable st: ReplayCounters = walk_ntas_events(console, movie, machine_id, 0u64, lim, movie.start_time.lo, init_st);
+    match (st.powered == Ps1PowerStatus::Running) && (tail_cycles > 0u64) {
+        true -> {
+            _ = |ps1_core|::run_ps1_cycles(console, tail_cycles, tail_cycles);
+            st.total_cyc = st.total_cyc +% tail_cycles;
+        },
+        false -> {}
+    };
+    let fh: u64 = |ps1_core|::console_scanout_and_hash(console);
+    Ps1NtasReplayResult {
+        ok: true,
+        powered_on: st.powered == Ps1PowerStatus::Running,
+        events_applied: st.applied,
+        hard_resets: st.resets,
+        disc_swaps: st.swaps,
+        memcard_events: st.mcs,
+        cycles_executed: st.total_cyc,
+        final_pc: console.cpu.pc,
+        state_hash: compute_ps1_universe_hash(@$console),
+        frame_hash: fh
+    }
+}
+
+// Replay a `StartMode::ColdBoot` `NtasMovie` without allocating a 3.5 MiB `QuickSaveRam`.
+public machine replay_ntas_cold_boot_on_ps1<'mem>(
+    console: @mutable |ps1_core|::Ps1Console<'mem>,
+    movie: @|ntas|::NtasMovie,
+    machine_id: u32,
+    tail_cycles: u64
+) -> Ps1NtasReplayResult
+    reaches none
+{
+    |ps1_core|::reset_ps1_console(console);
+    finish_ntas_walk(console, movie, machine_id, tail_cycles)
+}
+
+// Replay a complete `runtime/timeline::NtasMovie` on a live `Ps1Console<'mem>`!
+// Supports BOTH `StartMode::ColdBoot` (surviving mid-run power cycles & hard resets)
+// and `StartMode::FromSavestate` (restoring from caller-supplied `anchor_regs`/`anchor_ram`
+// when valid, plus verifying the embedded `NTST0001` envelope).
+public machine replay_ntas_on_ps1<'mem>(
+    console: @mutable |ps1_core|::Ps1Console<'mem>,
+    movie: @|ntas|::NtasMovie,
+    anchor_regs: @|ps1_save|::QuickSaveRegs,
+    anchor_ram: @|ps1_save|::QuickSaveRam,
+    machine_id: u32,
+    tail_cycles: u64
+) -> Ps1NtasReplayResult
+    reaches none
+{
+    let start_ok: bool8 = match movie.start_mode {
+        |ntas|::StartMode::ColdBoot -> {
+            |ps1_core|::reset_ps1_console(console);
+            true
+        },
+        |ntas|::StartMode::FromSavestate -> restore_anchor(console, movie, anchor_regs, anchor_ram)
+    };
+    transition start_ok {
+        false -> Ps1NtasReplayResult { ok: false, powered_on: false, events_applied: 0u64, hard_resets: 0u64, disc_swaps: 0u64, memcard_events: 0u64, cycles_executed: 0u64, final_pc: 0u32, state_hash: 0u64, frame_hash: 0u64 },
+        true -> finish_ntas_walk(console, movie, machine_id, tail_cycles)
+    }
+
+    machine restore_anchor(
+        c: @mutable |ps1_core|::Ps1Console<'mem>,
+        m: @|ntas|::NtasMovie,
+        regs: @|ps1_save|::QuickSaveRegs,
+        ram: @|ps1_save|::QuickSaveRam
+    ) -> bool8
+        reaches none
+    {
+        mutable env: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(m.start_time, 0u64);
+        let dec: |checkpoint|::CheckpointDecodeOutcome = |checkpoint|::decode_checkpoint_envelope(@m.savestate_bytes[0u64..m.savestate_length], @mutable env);
+        let env_ok: bool8 = match dec {
+            |checkpoint|::CheckpointDecodeOutcome::Ok { .. } -> true,
+            _ -> false
+        };
+        let restored: bool8 = match env_ok && regs.valid {
+            true -> |ps1_save|::restore_quick_save(regs, ram, c),
+            false -> false
+        };
+        restored
+    }
+}

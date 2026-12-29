@@ -1,0 +1,230 @@
+// XBE direct mapping. Caller owns the complete file and independent RAM.
+// Validate even deferred sections before writing headers or payload.
+use {nostalgia_media_xbox}/xbe.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use core/memory_map.omg as map;
+
+const MAX_SECTIONS: u64 = 256u64;
+const PRELOAD: u32 = 2u32;
+const EXECUTABLE: u32 = 4u32;
+
+public data Policy [copy] {
+    case Preload;
+    case All;
+}
+
+public data Status [copy] {
+    case Ready;
+    case InvalidHeader;
+    case TooManySections;
+    case InvalidSection;
+    case Unmapped;
+    case Overlap;
+    case InvalidEntry;
+}
+
+public data Report [copy] {
+    status: Status;
+    loaded: u64;
+    deferred: u64;
+    copied_bytes: u64;
+    zeroed_bytes: u64;
+}
+
+data Plan {
+    sections: [|xbe|::Section; 256];
+    header: |xbe|::Image;
+    report: Report;
+    valid_pc: bool8;
+}
+
+// Compare bytes, not pages. A page can contain the tail and head of
+// neighboring sections. Shared source data never conflicts.
+machine overlaps(
+    plan: @Plan,
+    next: |xbe|::Section,
+    count: u64
+) -> bool8
+    terminates by count
+    reaches none {
+    transition {
+        count == 0u64 || count > MAX_SECTIONS -> false,
+        _ -> {
+            let old: |xbe|::Section = plan.sections[count - 1u64];
+            transition {
+                old.virtual_bytes != 0u64 && old.address < next.address +| next.virtual_bytes && next.address < old.address +| old.virtual_bytes -> true,
+                _ -> overlaps(plan, next, count - 1u64)
+            }
+        }
+    }
+}
+
+machine selected(
+    section: |xbe|::Section,
+    policy: Policy
+) -> bool8
+    reaches none {
+    policy == Policy::All || (section.flags & PRELOAD) != 0u32
+}
+
+machine record(
+    plan: @mutable Plan,
+    s: |xbe|::Section,
+    index: u64,
+    policy: Policy,
+    pc: u32
+) -> Status
+    reaches none {
+    transition {
+        index >= MAX_SECTIONS -> Status::TooManySections,
+        s.raw_bytes > s.virtual_bytes -> Status::InvalidSection,
+        s.virtual_bytes != 0u64 && (s.address < plan.header.base +| plan.header.header_bytes || overlaps(plan, s, index)) -> Status::Overlap,
+        _ -> {
+            plan.sections[index] = s;
+            match selected(s, policy) {
+                false -> {
+                    plan.report.deferred = plan.report.deferred +| 1u64;
+                },
+                true -> {
+                    plan.report.loaded = plan.report.loaded +| 1u64;
+                    plan.report.copied_bytes = plan.report.copied_bytes +| s.raw_bytes;
+                    plan.report.zeroed_bytes = plan.report.zeroed_bytes +| (s.virtual_bytes - s.raw_bytes);
+                    let entry: u64 = pc as u64;
+                    plan.valid_pc = plan.valid_pc || ((s.flags & EXECUTABLE) != 0u32 && entry >= s.address && entry < s.address +| s.raw_bytes);
+                }
+            };
+            Status::Ready
+        }
+    }
+}
+
+machine scan(
+    file: @[u8],
+    plan: @mutable Plan,
+    index: u64,
+    policy: Policy,
+    pc: u32
+) -> Status
+    terminates by MAX_SECTIONS -| index
+    reaches none {
+    transition {
+        index >= plan.header.section_count -> Status::Ready,
+        index >= MAX_SECTIONS -> Status::TooManySections,
+        _ -> {
+            let result: Status = match |xbe|::parse_section(file, file.length, index) {
+                |xbe|::SectionResult::Ok { section } -> record(plan, section, index, policy, pc),
+                _ -> Status::InvalidSection
+            };
+            transition result == Status::Ready {
+                true -> scan(file, plan, index + 1u64, policy, pc),
+                false -> result
+            }
+        }
+    }
+}
+
+machine zero_bss(
+    ram: @mutable [u8],
+    pos: u64,
+    end: u64
+)
+    terminates by end -| pos
+    reaches none {
+    transition {
+        pos >= end || end > ram.length -> {},
+        end - pos >= 8u64 -> {
+            |bytes|::store_u64_le(ram, pos, 0u64);
+            zero_bss(ram, pos + 8u64, end)
+        },
+        _ -> {
+            ram[pos] = 0u8;
+            zero_bss(ram, pos + 1u64, end)
+        }
+    }
+}
+
+machine install(
+    file: @[u8],
+    ram: @mutable [u8],
+    plan: @Plan,
+    policy: Policy,
+    index: u64
+)
+    terminates by MAX_SECTIONS -| index
+    reaches none {
+    transition {
+        index >= plan.header.section_count || index >= MAX_SECTIONS -> {},
+        _ -> {
+            let s: |xbe|::Section = plan.sections[index];
+            match selected(s, policy) {
+                true -> {
+                    match s.raw_bytes > 0u64 {
+                        true -> {
+                            _ = |slice|::copy_bytes_range(file, ram, s.file_offset, s.address, s.raw_bytes);
+                        },
+                        false -> {}
+                    };
+                    zero_bss(ram, s.address +| s.raw_bytes, s.address +| s.virtual_bytes);
+                },
+                false -> {}
+            };
+            install(file, ram, plan, policy, index + 1u64)
+        }
+    }
+}
+
+machine load(
+    file: @[u8],
+    ram: @mutable [u8],
+    policy: Policy,
+    require_pc: bool8,
+    pc: u32
+) -> Report
+    reaches none {
+    mutable plan: Plan;
+    plan.valid_pc = !require_pc;
+    plan.report = Report { status: Status::Ready, .. };
+    let status: Status = match |xbe|::parse_header(file, file.length) {
+        |xbe|::HeaderResult::Ok { image } -> {
+            plan.header = image;
+            let high: u64 = image.base +| image.image_bytes;
+            match {
+                high > |map|::RAM_BYTES || high > ram.length -> Status::Unmapped,
+                image.section_count > MAX_SECTIONS -> Status::TooManySections,
+                _ -> scan(file, @mutable plan, 0u64, policy, pc)
+            }
+        },
+        _ -> Status::InvalidHeader
+    };
+    transition {
+        status != Status::Ready -> Report { status: status, .. },
+        !plan.valid_pc -> Report { status: Status::InvalidEntry, .. },
+        _ -> {
+            _ = |slice|::copy_bytes_range(file, ram, 0u64, plan.header.base, plan.header.header_bytes);
+            install(file, ram, @plan, policy, 0u64);
+            plan.report
+        }
+    }
+}
+
+// Byte counts cover section payloads only, excluding the XBE header.
+public machine load_xbe(
+    file: @[u8],
+    ram: @mutable [u8],
+    policy: Policy
+) -> Report
+    reaches none {
+    load(file, ram, policy, false, 0u32)
+}
+
+// Explicit PC must point into file-backed executable bytes.
+public machine load_at(
+    file: @[u8],
+    ram: @mutable [u8],
+    policy: Policy,
+    pc: u32
+) -> Report
+    reaches none {
+    load(file, ram, policy, true, pc)
+}

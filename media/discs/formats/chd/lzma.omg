@@ -1,0 +1,727 @@
+// Freestanding LZMA1 Range Decoder (`reaches none`) for MAME CHD v5 `cdlz` hunks.
+//
+// Implements the exact LZMA1 specification with MAME's `cdlz` parameters
+// (`lc = 3`, `lp = 0`, `pb = 2`, 11-bit probability model, 4 rep distances,
+// 12-state finite automaton). Disjoint `LzmaRc` + `LzmaProbs` split gives
+// zero borrow conflicts, ~15 KiB footprint, zero heap allocation, zero `Unsafe`.
+
+const K_NUM_BIT_MODEL_TOTAL_BITS: u32 = 11u32;
+const K_BIT_MODEL_TOTAL: u32 = 2048u32;
+const K_NUM_MOVE_BITS: u32 = 5u32;
+const K_TOP_VALUE: u32 = 0x0100_0000u32;
+const K_PROB_INIT: u16 = 1024u16;
+
+const K_NUM_STATES: u64 = 12u64;
+const K_POS_MASK: u64 = 3u64;
+const K_NUM_LEN_TO_POS_STATES: u64 = 4u64;
+const K_MATCH_MIN_LEN: u64 = 2u64;
+const K_ALIGN_BITS: u64 = 4u64;
+const K_START_POS_MODEL_INDEX: u64 = 4u64;
+const K_END_POS_MODEL_INDEX: u64 = 14u64;
+
+data LzmaRc [copy] {
+    range: u32;
+    code: u32;
+    src_pos: u64;
+    corrupt: bool8;
+    state: u64;
+    rep0: u64;
+    rep1: u64;
+    rep2: u64;
+    rep3: u64;
+}
+
+data LzmaLenProbs {
+    choice: u16;
+    choice2: u16;
+    low: [u16; 32];
+    mid: [u16; 32];
+    high: [u16; 256];
+}
+
+data LzmaProbs {
+    is_match: [u16; 48];
+    is_rep: [u16; 12];
+    is_rep_g0: [u16; 12];
+    is_rep_g1: [u16; 12];
+    is_rep_g2: [u16; 12];
+    is_rep0_long: [u16; 48];
+    pos_slot: [u16; 256];
+    spec_pos: [u16; 128];
+    align: [u16; 16];
+    len_dec: LzmaLenProbs;
+    rep_len_dec: LzmaLenProbs;
+    lit_probs: [u16; 6144];
+}
+
+machine read_src_u8(src: @[u8], pos: u64) -> u8 reaches none {
+    transition pos < src.length {
+        true -> load(src, pos),
+        false -> 0u8
+    }
+
+    machine load(src: @[u8], pos: u64) -> u8
+        requires pos < src.length
+        reaches none
+    {
+        src[pos]
+    }
+}
+
+machine fill_probs(arr: @mutable [u16], idx: u64)
+    requires idx <= arr.length
+    terminates by arr.length - idx
+    reaches none
+{
+    transition idx < arr.length {
+        false -> {},
+        true -> set_one(arr, idx)
+    }
+
+    machine set_one(arr: @mutable [u16], idx: u64)
+        requires idx < arr.length
+        terminates by arr.length - idx
+        reaches none
+    {
+        arr[idx] = K_PROB_INIT;
+        fill_probs(arr, idx + 1u64);
+    }
+}
+
+machine init_len_probs(ld: @mutable LzmaLenProbs) reaches none {
+    ld.choice = K_PROB_INIT;
+    ld.choice2 = K_PROB_INIT;
+    fill_probs(@mutable ld.low[..], 0u64);
+    fill_probs(@mutable ld.mid[..], 0u64);
+    fill_probs(@mutable ld.high[..], 0u64);
+}
+
+machine init_probs(pr: @mutable LzmaProbs) reaches none {
+    fill_probs(@mutable pr.is_match[..], 0u64);
+    fill_probs(@mutable pr.is_rep[..], 0u64);
+    fill_probs(@mutable pr.is_rep_g0[..], 0u64);
+    fill_probs(@mutable pr.is_rep_g1[..], 0u64);
+    fill_probs(@mutable pr.is_rep_g2[..], 0u64);
+    fill_probs(@mutable pr.is_rep0_long[..], 0u64);
+    fill_probs(@mutable pr.pos_slot[..], 0u64);
+    fill_probs(@mutable pr.spec_pos[..], 0u64);
+    fill_probs(@mutable pr.align[..], 0u64);
+    init_len_probs(@mutable pr.len_dec);
+    init_len_probs(@mutable pr.rep_len_dec);
+    fill_probs(@mutable pr.lit_probs[..], 0u64);
+}
+
+machine init_rc(src: @[u8]) -> LzmaRc reaches none {
+    let b1: u32 = read_src_u8(src, 1u64) as u32;
+    let b2: u32 = read_src_u8(src, 2u64) as u32;
+    let b3: u32 = read_src_u8(src, 3u64) as u32;
+    let b4: u32 = read_src_u8(src, 4u64) as u32;
+    LzmaRc {
+        range: 0xFFFF_FFFFu32,
+        code: (b1 <<% 24u32) | (b2 <<% 16u32) | (b3 <<% 8u32) | b4,
+        src_pos: 5u64,
+        corrupt: src.length < 5u64,
+        state: 0u64,
+        rep0: 1u64,
+        rep1: 1u64,
+        rep2: 1u64,
+        rep3: 1u64
+    }
+}
+
+machine rc_normalize(rc: @mutable LzmaRc, src: @[u8]) reaches none {
+    match rc.range < K_TOP_VALUE {
+        true -> {
+            rc.range = rc.range <<% 8u32;
+            let nb: u32 = read_src_u8(src, rc.src_pos) as u32;
+            rc.src_pos = rc.src_pos +% 1u64;
+            rc.code = (rc.code <<% 8u32) | nb;
+        },
+        false -> {}
+    };
+}
+
+machine rc_decode_bit(rc: @mutable LzmaRc, src: @[u8], prob: @mutable u16) -> u64 reaches none {
+    let p: u32 = ($prob) as u32;
+    let bound: u32 = (rc.range >>% K_NUM_BIT_MODEL_TOTAL_BITS) *% p;
+    let bit: u64 = match rc.code < bound {
+        true -> {
+            rc.range = bound;
+            $prob = ((p +% ((K_BIT_MODEL_TOTAL -% p) >>% K_NUM_MOVE_BITS)) & 0xFFFFu32) as u16;
+            0u64
+        },
+        false -> {
+            rc.range = rc.range -% bound;
+            rc.code = rc.code -% bound;
+            $prob = ((p -% (p >>% K_NUM_MOVE_BITS)) & 0xFFFFu32) as u16;
+            1u64
+        }
+    };
+    rc_normalize(rc, src);
+    bit
+}
+
+machine rc_decode_bit_arr(rc: @mutable LzmaRc, src: @[u8], probs: @mutable [u16], idx: u64) -> u64
+    requires idx < probs.length
+    reaches none
+{
+    let p: u32 = probs[idx] as u32;
+    let bound: u32 = (rc.range >>% K_NUM_BIT_MODEL_TOTAL_BITS) *% p;
+    let bit: u64 = match rc.code < bound {
+        true -> {
+            rc.range = bound;
+            probs[idx] = ((p +% ((K_BIT_MODEL_TOTAL -% p) >>% K_NUM_MOVE_BITS)) & 0xFFFFu32) as u16;
+            0u64
+        },
+        false -> {
+            rc.range = rc.range -% bound;
+            rc.code = rc.code -% bound;
+            probs[idx] = ((p -% (p >>% K_NUM_MOVE_BITS)) & 0xFFFFu32) as u16;
+            1u64
+        }
+    };
+    rc_normalize(rc, src);
+    bit
+}
+
+machine rc_decode_direct_bits(rc: @mutable LzmaRc, src: @[u8], count: u64, acc: u64) -> u64
+    terminates by count
+    reaches none
+{
+    transition count == 0u64 {
+        true -> acc,
+        false -> step_direct(rc, src, count, acc)
+    }
+
+    machine step_direct(rc: @mutable LzmaRc, src: @[u8], count: u64, acc: u64) -> u64
+        requires count > 0u64
+        terminates by count
+        reaches none
+    {
+        rc.range = rc.range >>% 1u32;
+        let t: u32 = (rc.code -% rc.range) >>% 31u32;
+        let mask: u32 = t -% 1u32;
+        rc.code = rc.code -% (rc.range & mask);
+        let bit: u64 = (1u32 -% t) as u64;
+        rc_normalize(rc, src);
+        rc_decode_direct_bits(rc, src, count - 1u64, (acc <<% 1u64) | bit)
+    }
+}
+
+machine bit_tree_decode(rc: @mutable LzmaRc, src: @[u8], probs: @mutable [u16], base: u64, num_bits: u64) -> u64
+    requires num_bits <= 8u64 && base <= probs.length
+    reaches none
+{
+    let raw: u64 = loop_bt(rc, src, probs, base, num_bits, 1u64);
+    raw -% (1u64 <<% num_bits)
+
+    machine loop_bt(rc: @mutable LzmaRc, src: @[u8], probs: @mutable [u16], base: u64, rem: u64, m: u64) -> u64
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u64 {
+            true -> m,
+            false -> step_bt(rc, src, probs, base, rem, m)
+        }
+    }
+
+    machine step_bt(rc: @mutable LzmaRc, src: @[u8], probs: @mutable [u16], base: u64, rem: u64, m: u64) -> u64
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        let idx: u64 = base +% m;
+        let bit: u64 = match idx < probs.length {
+            true -> rc_decode_bit_arr(rc, src, probs, idx),
+            false -> 0u64
+        };
+        loop_bt(rc, src, probs, base, rem - 1u64, (m <<% 1u64) | bit)
+    }
+}
+
+machine bit_tree_reverse_decode(rc: @mutable LzmaRc, src: @[u8], probs: @mutable [u16], base: u64, num_bits: u64) -> u64
+    requires num_bits <= 8u64
+    reaches none
+{
+    loop_rev(rc, src, probs, base, num_bits, 0u64, 1u64, 0u64)
+
+    machine loop_rev(rc: @mutable LzmaRc, src: @[u8], probs: @mutable [u16], base: u64, num_bits: u64, i: u64, m: u64, sym: u64) -> u64
+        requires i <= num_bits
+        terminates by num_bits - i
+        reaches none
+    {
+        transition i < num_bits {
+            false -> sym,
+            true -> step_rev(rc, src, probs, base, num_bits, i, m, sym)
+        }
+    }
+
+    machine step_rev(rc: @mutable LzmaRc, src: @[u8], probs: @mutable [u16], base: u64, num_bits: u64, i: u64, m: u64, sym: u64) -> u64
+        requires i < num_bits
+        terminates by num_bits - i
+        reaches none
+    {
+        let idx: u64 = base +% m;
+        let bit: u64 = match idx < probs.length {
+            true -> rc_decode_bit_arr(rc, src, probs, idx),
+            false -> 0u64
+        };
+        loop_rev(rc, src, probs, base, num_bits, i + 1u64, (m <<% 1u64) | bit, sym | (bit <<% i))
+    }
+}
+
+machine decode_len(rc: @mutable LzmaRc, src: @[u8], ld: @mutable LzmaLenProbs, pos_state: u64) -> u64
+    requires pos_state < 4u64
+    reaches none
+{
+    let c0: u64 = rc_decode_bit(rc, src, @mutable ld.choice);
+    transition c0 == 0u64 {
+        true -> decode_low(rc, src, ld, pos_state),
+        false -> decode_mid_or_high(rc, src, ld, pos_state)
+    }
+
+    machine decode_low(rc: @mutable LzmaRc, src: @[u8], ld: @mutable LzmaLenProbs, pos_state: u64) -> u64
+        requires pos_state < 4u64
+        reaches none
+    {
+        bit_tree_decode(rc, src, @mutable ld.low[..], pos_state * 8u64, 3u64)
+    }
+
+    machine decode_mid_or_high(rc: @mutable LzmaRc, src: @[u8], ld: @mutable LzmaLenProbs, pos_state: u64) -> u64
+        requires pos_state < 4u64
+        reaches none
+    {
+        let c1: u64 = rc_decode_bit(rc, src, @mutable ld.choice2);
+        transition c1 == 0u64 {
+            true -> decode_mid(rc, src, ld, pos_state),
+            false -> decode_high(rc, src, ld)
+        }
+    }
+
+    machine decode_mid(rc: @mutable LzmaRc, src: @[u8], ld: @mutable LzmaLenProbs, pos_state: u64) -> u64
+        requires pos_state < 4u64
+        reaches none
+    {
+        8u64 +% bit_tree_decode(rc, src, @mutable ld.mid[..], pos_state * 8u64, 3u64)
+    }
+
+    machine decode_high(rc: @mutable LzmaRc, src: @[u8], ld: @mutable LzmaLenProbs) -> u64
+        reaches none
+    {
+        16u64 +% bit_tree_decode(rc, src, @mutable ld.high[..], 0u64, 8u64)
+    }
+}
+
+machine decode_literal(
+    rc: @mutable LzmaRc,
+    src: @[u8],
+    lit_probs: @mutable [u16],
+    prev_byte: u8,
+    has_match_byte: bool8,
+    match_byte: u8
+) -> u8
+    requires lit_probs.length == 6144u64
+    reaches none
+{
+    let lit_state: u64 = ((prev_byte >>% 5u8) & 7u8) as u64;
+    let base: u64 = lit_state * 768u64;
+    transition has_match_byte {
+        false -> decode_normal(rc, src, lit_probs, base, 1u64, 8u64),
+        true -> decode_matched(rc, src, lit_probs, base, match_byte as u64, 1u64, 8u64, true)
+    }
+
+    machine decode_normal(rc: @mutable LzmaRc, src: @[u8], lp: @mutable [u16], base: u64, sym: u64, rem: u64) -> u8
+        requires lp.length == 6144u64 && base <= 5376u64
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u64 {
+            true -> (sym & 0xFFu64) as u8,
+            false -> step_norm(rc, src, lp, base, sym, rem)
+        }
+    }
+
+    machine step_norm(rc: @mutable LzmaRc, src: @[u8], lp: @mutable [u16], base: u64, sym: u64, rem: u64) -> u8
+        requires lp.length == 6144u64 && base <= 5376u64 && rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        let idx: u64 = base +% sym;
+        let bit: u64 = match idx < 6144u64 {
+            true -> rc_decode_bit_arr(rc, src, lp, idx),
+            false -> 0u64
+        };
+        decode_normal(rc, src, lp, base, (sym <<% 1u64) | bit, rem - 1u64)
+    }
+
+    machine decode_matched(rc: @mutable LzmaRc, src: @[u8], lp: @mutable [u16], base: u64, mbyte: u64, sym: u64, rem: u64, matching: bool8) -> u8
+        requires lp.length == 6144u64 && base <= 5376u64
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u64 {
+            true -> (sym & 0xFFu64) as u8,
+            false -> step_m(rc, src, lp, base, mbyte, sym, rem, matching)
+        }
+    }
+
+    machine step_m(rc: @mutable LzmaRc, src: @[u8], lp: @mutable [u16], base: u64, mbyte: u64, sym: u64, rem: u64, matching: bool8) -> u8
+        requires lp.length == 6144u64 && base <= 5376u64 && rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        let next_mbyte: u64 = mbyte <<% 1u64;
+        let match_bit: u64 = (next_mbyte >>% 8u64) & 1u64;
+        let offset_base: u64 = match matching {
+            true -> base +% ((1u64 +% match_bit) <<% 8u64),
+            false -> base
+        };
+        let idx: u64 = offset_base +% sym;
+        let bit: u64 = match idx < 6144u64 {
+            true -> rc_decode_bit_arr(rc, src, lp, idx),
+            false -> 0u64
+        };
+        let still_matching: bool8 = matching && (match_bit == bit);
+        decode_matched(rc, src, lp, base, next_mbyte, (sym <<% 1u64) | bit, rem - 1u64, still_matching)
+    }
+}
+
+machine update_state_literal(st: u64) -> u64 reaches none {
+    transition {
+        st < 4u64 -> 0u64,
+        st < 10u64 -> st - 3u64,
+        _ -> st - 6u64
+    }
+}
+
+machine update_state_match(st: u64) -> u64 reaches none {
+    transition st < 7u64 { true -> 7u64, false -> 10u64 }
+}
+
+machine update_state_rep(st: u64) -> u64 reaches none {
+    transition st < 7u64 { true -> 8u64, false -> 11u64 }
+}
+
+machine update_state_short_rep(st: u64) -> u64 reaches none {
+    transition st < 7u64 { true -> 9u64, false -> 11u64 }
+}
+
+machine copy_match_bytes(
+    dst: @mutable [u8],
+    out_pos: u64,
+    dist: u64,
+    len: u64,
+    limit: u64
+) -> u64
+    requires limit <= dst.length && out_pos <= limit
+    ensures result <= limit
+    terminates by len
+    reaches none
+{
+    transition (len > 0u64) && (out_pos < limit) && (dist > 0u64) && (dist <= out_pos) {
+        false -> out_pos,
+        true -> step_copy(dst, out_pos, dist, len, limit)
+    }
+
+    machine step_copy(dst: @mutable [u8], out_pos: u64, dist: u64, len: u64, limit: u64) -> u64
+        requires limit <= dst.length && out_pos < limit && dist > 0u64 && dist <= out_pos && len > 0u64
+        ensures result <= limit
+        terminates by len
+        reaches none
+    {
+        dst[out_pos] = dst[out_pos - dist];
+        copy_match_bytes(dst, out_pos + 1u64, dist, len - 1u64, limit)
+    }
+}
+
+// Decompress a raw LZMA1 stream (MAME `cdlz` parameters: `lc=3, lp=0, pb=2`)
+// from `src` into `dst[0..expected_len]`. Returns `true` on exact success.
+public machine lzma_decompress_cdlz(
+    src: @[u8],
+    dst: @mutable [u8],
+    expected_len: u64
+) -> bool8
+    reaches none
+{
+    let ok_args: bool8 = (src.length >= 5u64) && (expected_len <= dst.length);
+    transition ok_args {
+        false -> false,
+        true -> run_decode(src, dst, expected_len)
+    }
+
+    machine run_decode(src: @[u8], dst: @mutable [u8], expected_len: u64) -> bool8
+        requires expected_len <= dst.length
+        reaches none
+    {
+        mutable rc: LzmaRc = init_rc(src);
+        mutable pr: LzmaProbs;
+        init_probs(@mutable pr);
+        let final_pos: u64 = decode_loop(@mutable rc, @mutable pr, src, dst, 0u64, expected_len, expected_len +% 16u64);
+        (!rc.corrupt) && (final_pos == expected_len)
+    }
+
+    machine decode_loop(
+        rc: @mutable LzmaRc,
+        pr: @mutable LzmaProbs,
+        src: @[u8],
+        dst: @mutable [u8],
+        out_pos: u64,
+        limit: u64,
+        fuel: u64
+    ) -> u64
+        requires limit <= dst.length && out_pos <= limit
+        terminates by fuel
+        reaches none
+    {
+        transition {
+            (out_pos >= limit) || rc.corrupt || (fuel == 0u64) -> out_pos,
+            _ -> step_sym(rc, pr, src, dst, out_pos, limit, fuel)
+        }
+    }
+
+    machine step_sym(
+        rc: @mutable LzmaRc,
+        pr: @mutable LzmaProbs,
+        src: @[u8],
+        dst: @mutable [u8],
+        out_pos: u64,
+        limit: u64,
+        fuel: u64
+    ) -> u64
+        requires limit <= dst.length && out_pos < limit && fuel > 0u64
+        terminates by fuel
+        reaches none
+    {
+        let pos_state: u64 = out_pos & K_POS_MASK;
+        let st: u64 = rc.state % K_NUM_STATES;
+        let match_idx: u64 = (st * 4u64) + pos_state;
+        let is_m: u64 = rc_decode_bit_arr(rc, src, @mutable pr.is_match[..], match_idx);
+        transition is_m == 0u64 {
+            true -> handle_literal(rc, pr, src, dst, out_pos, limit, fuel, st),
+            false -> handle_match_or_rep(rc, pr, src, dst, out_pos, limit, fuel, st, pos_state)
+        }
+    }
+
+    machine handle_literal(
+        rc: @mutable LzmaRc,
+        pr: @mutable LzmaProbs,
+        src: @[u8],
+        dst: @mutable [u8],
+        out_pos: u64,
+        limit: u64,
+        fuel: u64,
+        st: u64
+    ) -> u64
+        requires limit <= dst.length && out_pos < limit && fuel > 0u64
+        terminates by fuel
+        reaches none
+    {
+        let prev_b: u8 = match out_pos > 0u64 {
+            true -> read_prev(dst, out_pos),
+            false -> 0u8
+        };
+        let use_match_b: bool8 = (st >= 7u64) && (rc.rep0 > 0u64) && (rc.rep0 <= out_pos);
+        let match_b: u8 = match use_match_b {
+            true -> read_back(dst, out_pos, rc.rep0),
+            false -> 0u8
+        };
+        let lit: u8 = decode_literal(rc, src, @mutable pr.lit_probs[..], prev_b, use_match_b, match_b);
+        dst[out_pos] = lit;
+        rc.state = update_state_literal(st);
+        decode_loop(rc, pr, src, dst, out_pos + 1u64, limit, fuel - 1u64)
+    }
+
+    machine read_prev(dst: @[u8], out_pos: u64) -> u8
+        requires out_pos > 0u64 && out_pos <= dst.length
+        reaches none
+    {
+        dst[out_pos - 1u64]
+    }
+
+    machine read_back(dst: @[u8], out_pos: u64, rep0: u64) -> u8
+        requires rep0 > 0u64 && rep0 <= out_pos && out_pos <= dst.length
+        reaches none
+    {
+        dst[out_pos - rep0]
+    }
+
+    machine handle_match_or_rep(
+        rc: @mutable LzmaRc,
+        pr: @mutable LzmaProbs,
+        src: @[u8],
+        dst: @mutable [u8],
+        out_pos: u64,
+        limit: u64,
+        fuel: u64,
+        st: u64,
+        pos_state: u64
+    ) -> u64
+        requires limit <= dst.length && out_pos < limit && fuel > 0u64 && st < 12u64 && pos_state < 4u64
+        terminates by fuel
+        reaches none
+    {
+        let is_r: u64 = rc_decode_bit_arr(rc, src, @mutable pr.is_rep[..], st);
+        transition is_r == 1u64 {
+            true -> handle_rep(rc, pr, src, dst, out_pos, limit, fuel, st, pos_state),
+            false -> handle_new_match(rc, pr, src, dst, out_pos, limit, fuel, st, pos_state)
+        }
+    }
+
+    machine handle_rep(
+        rc: @mutable LzmaRc,
+        pr: @mutable LzmaProbs,
+        src: @[u8],
+        dst: @mutable [u8],
+        out_pos: u64,
+        limit: u64,
+        fuel: u64,
+        st: u64,
+        pos_state: u64
+    ) -> u64
+        requires limit <= dst.length && out_pos < limit && fuel > 0u64 && st < 12u64 && pos_state < 4u64
+        terminates by fuel
+        reaches none
+    {
+        let g0: u64 = rc_decode_bit_arr(rc, src, @mutable pr.is_rep_g0[..], st);
+        let short_rep: bool8 = match g0 == 0u64 {
+            true -> rc_decode_bit_arr(rc, src, @mutable pr.is_rep0_long[..], (st * 4u64) + pos_state) == 0u64,
+            false -> {
+                let g1: u64 = rc_decode_bit_arr(rc, src, @mutable pr.is_rep_g1[..], st);
+                let dist: u64 = match g1 == 0u64 {
+                    true -> rc.rep1,
+                    false -> {
+                        let g2: u64 = rc_decode_bit_arr(rc, src, @mutable pr.is_rep_g2[..], st);
+                        match g2 == 0u64 {
+                            true -> {
+                                let d: u64 = rc.rep2;
+                                rc.rep2 = rc.rep1;
+                                d
+                            },
+                            false -> {
+                                let d: u64 = rc.rep3;
+                                rc.rep3 = rc.rep2;
+                                rc.rep2 = rc.rep1;
+                                d
+                            }
+                        }
+                    }
+                };
+                rc.rep1 = rc.rep0;
+                rc.rep0 = dist;
+                false
+            }
+        };
+        let match_len: u64 = match short_rep {
+            true -> {
+                rc.state = update_state_short_rep(st);
+                1u64
+            },
+            false -> {
+                rc.state = update_state_rep(st);
+                decode_len(rc, src, @mutable pr.rep_len_dec, pos_state) +% K_MATCH_MIN_LEN
+            }
+        };
+        let dist_ok: bool8 = (rc.rep0 > 0u64) && (rc.rep0 <= out_pos);
+        match !dist_ok {
+            true -> { rc.corrupt = true; },
+            false -> {}
+        };
+        let next_pos: u64 = copy_match_bytes(dst, out_pos, rc.rep0, match_len, limit);
+        decode_loop(rc, pr, src, dst, next_pos, limit, fuel - 1u64)
+    }
+
+    machine handle_new_match(
+        rc: @mutable LzmaRc,
+        pr: @mutable LzmaProbs,
+        src: @[u8],
+        dst: @mutable [u8],
+        out_pos: u64,
+        limit: u64,
+        fuel: u64,
+        st: u64,
+        pos_state: u64
+    ) -> u64
+        requires limit <= dst.length && out_pos < limit && fuel > 0u64 && st < 12u64 && pos_state < 4u64
+        terminates by fuel
+        reaches none
+    {
+        rc.rep3 = rc.rep2;
+        rc.rep2 = rc.rep1;
+        rc.rep1 = rc.rep0;
+        let raw_len: u64 = decode_len(rc, src, @mutable pr.len_dec, pos_state);
+        let match_len: u64 = raw_len +% K_MATCH_MIN_LEN;
+        rc.state = update_state_match(st);
+        let len_to_pos: u64 = match raw_len < K_NUM_LEN_TO_POS_STATES {
+            true -> raw_len,
+            false -> K_NUM_LEN_TO_POS_STATES - 1u64
+        };
+        let pos_slot: u64 = bit_tree_decode(rc, src, @mutable pr.pos_slot[..], len_to_pos * 64u64, 6u64);
+        let dist0: u64 = match pos_slot < K_START_POS_MODEL_INDEX {
+            true -> pos_slot,
+            false -> decode_large_dist(rc, pr, src, pos_slot)
+        };
+        let is_eos: bool8 = dist0 == 0xFFFF_FFFFu64;
+        transition is_eos {
+            true -> out_pos,
+            false -> finish_new_match(rc, pr, src, dst, out_pos, limit, fuel, dist0 +% 1u64, match_len)
+        }
+    }
+
+    machine decode_large_dist(rc: @mutable LzmaRc, pr: @mutable LzmaProbs, src: @[u8], pos_slot: u64) -> u64
+        requires pos_slot >= 4u64
+        reaches none
+    {
+        let num_direct_bits: u64 = (pos_slot >>% 1u64) -| 1u64;
+        let base_dist: u64 = (2u64 | (pos_slot & 1u64)) <<% num_direct_bits;
+        transition pos_slot < K_END_POS_MODEL_INDEX {
+            true -> decode_spec(rc, pr, src, pos_slot, base_dist, num_direct_bits),
+            false -> decode_align(rc, pr, src, base_dist, num_direct_bits)
+        }
+    }
+
+    machine decode_spec(rc: @mutable LzmaRc, pr: @mutable LzmaProbs, src: @[u8], pos_slot: u64, base_dist: u64, num_direct_bits: u64) -> u64
+        requires pos_slot >= 4u64 && pos_slot < K_END_POS_MODEL_INDEX
+        reaches none
+    {
+        let clamped_bits: u64 = match num_direct_bits <= 8u64 { true -> num_direct_bits, false -> 8u64 };
+        let spec_base: u64 = base_dist -% pos_slot -% 1u64;
+        base_dist +% bit_tree_reverse_decode(rc, src, @mutable pr.spec_pos[..], spec_base, clamped_bits)
+    }
+
+    machine decode_align(rc: @mutable LzmaRc, pr: @mutable LzmaProbs, src: @[u8], base_dist: u64, num_direct_bits: u64) -> u64
+        reaches none
+    {
+        let hi_bits: u64 = match num_direct_bits >= K_ALIGN_BITS {
+            true -> num_direct_bits - K_ALIGN_BITS,
+            false -> 0u64
+        };
+        let direct_val: u64 = rc_decode_direct_bits(rc, src, hi_bits, 0u64);
+        let align_val: u64 = bit_tree_reverse_decode(rc, src, @mutable pr.align[..], 0u64, K_ALIGN_BITS);
+        base_dist +% (direct_val <<% K_ALIGN_BITS) +% align_val
+    }
+
+    machine finish_new_match(
+        rc: @mutable LzmaRc,
+        pr: @mutable LzmaProbs,
+        src: @[u8],
+        dst: @mutable [u8],
+        out_pos: u64,
+        limit: u64,
+        fuel: u64,
+        dist: u64,
+        match_len: u64
+    ) -> u64
+        requires limit <= dst.length && out_pos < limit && fuel > 0u64
+        terminates by fuel
+        reaches none
+    {
+        rc.rep0 = dist;
+        let dist_ok: bool8 = (dist > 0u64) && (dist <= out_pos);
+        match !dist_ok {
+            true -> { rc.corrupt = true; },
+            false -> {}
+        };
+        let next_pos: u64 = copy_match_bytes(dst, out_pos, dist, match_len, limit);
+        decode_loop(rc, pr, src, dst, next_pos, limit, fuel - 1u64)
+    }
+}

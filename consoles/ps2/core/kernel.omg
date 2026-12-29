@@ -1,0 +1,182 @@
+// Single-thread startup services for direct ELF entry. No host interaction.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {silicon_r5900}/registers.omg as r;
+use core/address.omg;
+use core/semaphores.omg;
+
+const AUTO: u64 = 0xFFFF_FFFFu64;
+const CONTEXT_BYTES: u64 = 0x2A0u64;
+const AUTO_TOP: u64 = |address|::RAM_BYTES - 0x1000u64;
+
+public data State [copy] {
+    thread_ready: bool8;
+    stack_base: u64;
+    stack_top: u64;
+    global_pointer: u64;
+    root: u64;
+    args: u64;
+    heap_ready: bool8;
+    heap_base: u64;
+    heap_end: u64;
+    semas: |semaphores|::Table;
+    handlers: [u32; 256];
+}
+
+machine arg(
+    cpu: @|r|::Cpu,
+    index: u32
+) -> u64
+    reaches none {
+    |r|::read(cpu, index) & 0xFFFF_FFFFu64
+}
+
+// Plan against the physical EE address space. An abbreviated backing slice
+// cannot move the automatic stack down into the program's data.
+public machine thread_layout(
+    cpu: @|r|::Cpu,
+    available: u64
+) -> State
+    reaches none {
+    let stack: u64 = arg(cpu, 5u32);
+    let size: u64 = arg(cpu, 6u32);
+    let args: u64 = arg(cpu, 7u32);
+    let top: u64 = match stack == AUTO {
+        true -> AUTO_TOP,
+        false -> stack +| size
+    };
+    mutable next: State;
+    match {
+        size < CONTEXT_BYTES || size > top || top > |address|::RAM_BYTES || top > available -> {},
+        (top & 15u64) != 0u64 || (size & 15u64) != 0u64 -> {},
+        args == 0u64 || (args & 3u64) != 0u64 || args +| 8u64 > |address|::RAM_BYTES || args +| 8u64 > available -> {},
+        args < top && args +| 8u64 > top -| CONTEXT_BYTES -> {},
+        _ -> {
+            next.thread_ready = true;
+            next.stack_base = top -| size;
+            next.stack_top = top;
+            next.global_pointer = arg(cpu, 4u32);
+            next.args = args;
+            next.root = arg(cpu, 8u32);
+        }
+    };
+    next
+}
+
+machine setup_thread(
+    state: @mutable State,
+    cpu: @mutable |r|::Cpu,
+    ram: @mutable [u8]
+) -> bool8
+    reaches none {
+    mutable next: State = thread_layout(@$cpu, ram.length);
+    transition {
+        !next.thread_ready || ram.length < 8u64 || next.args > ram.length - 8u64 -> false,
+        _ -> {
+            // Direct entry supplies no command line. argc and argv[0] are zero.
+            |bytes|::store_u64_le(ram, next.args, 0u64);
+            next.semas = state.semas;
+            next.handlers = state.handlers;
+            $state = next;
+            // The startup code moves v0 to sp itself.
+            |r|::write(cpu, 2u32, next.stack_top -| CONTEXT_BYTES);
+            true
+        }
+    }
+}
+
+machine setup_heap(
+    state: @mutable State,
+    cpu: @mutable |r|::Cpu,
+    available: u64
+) -> bool8
+    reaches none {
+    let base: u64 = arg(@$cpu, 4u32);
+    let size: u64 = arg(@$cpu, 5u32);
+    // Fixed sizes set the exact end pointer. This does not allocate memory,
+    // enforce a guest allocator's stack policy or clear any heap bytes.
+    let end: u64 = match size == AUTO {
+        true -> state.stack_base,
+        false -> base +| size
+    };
+    transition {
+        base > end || end > |address|::RAM_BYTES || end > available -> false,
+        _ -> {
+            state.heap_ready = true;
+            state.heap_base = base;
+            state.heap_end = end;
+            |r|::write(cpu, 2u32, end);
+            true
+        }
+    }
+}
+
+// Both normal and interrupt forms select the same kernel table slot.
+public machine handler(
+    state: @State,
+    selector: u64
+) -> u32
+    reaches none {
+    let raw: u64 = selector & 0xFFFF_FFFFu64;
+    let index: u64 = match raw >= 0x8000_0000u64 {
+        true -> 0x1_0000_0000u64 - raw,
+        false -> raw
+    };
+    transition index < 256u64 {
+        true -> state.handlers[index],
+        false -> 0u32
+    }
+}
+
+// SetSyscall is void. Keep the guest address verbatim, with no host pointer
+// translation or privilege changes. The first MiB is reserved for the
+// firmware kernel, which direct entry does not install.
+machine set_syscall(
+    state: @mutable State,
+    cpu: @|r|::Cpu,
+    available: u64
+) -> bool8
+    reaches none {
+    let index: u64 = arg(cpu, 4u32);
+    let target: u64 = arg(cpu, 5u32);
+    let offset: u64 = |address|::ram_offset(target);
+    transition {
+        index == 0u64 || index >= 256u64 -> false,
+        (target & 3u64) != 0u64 || (!cpu.supervisor && target >= 0x8000_0000u64) -> false,
+        offset < 0x0010_0000u64 || offset >= |address|::RAM_BYTES || offset +| 4u64 > available -> false,
+        _ -> {
+            state.handlers[index] = (target & 0xFFFF_FFFFu64) as u32;
+            true
+        }
+    }
+}
+
+// Called only for plain synchronous SYSCALL outside a branch delay slot.
+// On refusal all guest state, including the exception PC, stays intact.
+public machine dispatch(
+    state: @mutable State,
+    cpu: @mutable |r|::Cpu,
+    ram: @mutable [u8]
+) -> u32
+    reaches none {
+    let service: u64 = arg(@$cpu, 3u32);
+    let handled: bool8 = match {
+        // Never substitute a built-in service for a guest-installed handler.
+        handler(@$state, service) != 0u32 -> false,
+        service == 0x3Cu64 -> setup_thread(state, cpu, ram),
+        !state.thread_ready || state.stack_top > ram.length -> false,
+        service == 0x3Du64 -> setup_heap(state, cpu, ram.length),
+        service == 0x3Eu64 && state.heap_ready && state.heap_end <= ram.length -> {
+            |r|::write(cpu, 2u32, state.heap_end);
+            true
+        },
+        service == 0x74u64 -> set_syscall(state, @$cpu, ram.length),
+        _ -> |semaphores|::dispatch(@mutable state.semas, cpu, ram, service)
+    };
+    transition handled {
+        true -> {
+            |r|::advance(cpu);
+            (service & 0xFFFF_FFFFu64) as u32
+        },
+        false -> 0u32
+    }
+}

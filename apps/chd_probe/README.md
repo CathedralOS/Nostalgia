@@ -1,0 +1,61 @@
+# Reading PS2 and Dreamcast CHDs
+
+This opt-in Windows x86-64 probe reads CHD v5 media using a native [libchdr](https://github.com/rtissera/libchdr/tree/72db197125ab29f1ef3bec4066884ec0e10851c8) build. The native dependency is confined to [host/chd](../../host/chd). No external DLL is required for the pure [track](../../media/discs/formats/chd_tracks.omg) and [ISO 9660](../../media/discs/formats/iso9660.omg) tests.
+
+## Build and run
+
+Use PowerShell from the Nostalgia root with Git, CMake, MSVC and Omega on PATH. Build the pinned release locally. The host reads the decoded Win64 header layout from that revision.
+
+```powershell
+git clone https://github.com/rtissera/libchdr.git build/libchdr
+git -C build/libchdr checkout --detach 72db197125ab29f1ef3bec4066884ec0e10851c8
+cmake -S build/libchdr -B build/chd-native -A x64 -DCHDR_WANT_TESTS=OFF -DBUILD_SHARED_LIBS=ON
+cmake --build build/chd-native --config Release --target chdr --parallel 1
+omega build --offline --compare-tests --build-dir build/disc-tests media/discs/build.omg
+omega build --offline --compare-tests --build-dir build/chd-probe apps/chd_probe/build.omg
+Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
+./build/chd-probe/omega-program.exe 'D:\Games\title.chd'
+./build/chd-probe/omega-program.exe 'D:\Games\title.chd' 2000000
+./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel
+```
+
+The optional second argument sets a per-run instruction limit. Use one to eight decimal digits in the range 1–10,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state.
+
+For PS2, append `--kernel` after the optional limit to opt into [direct-entry startup services](../../consoles/ps2/README.md). The default runner stops at the first syscall. In service mode each handled request consumes one budget unit, reported separately from retired CPU instructions. The probe prints the number of handled services and the last handled selector before reporting the stop. A rejected or unimplemented syscall remains at its original PC. In service mode, the syscall stop line shows the low 32 bits of a0 through a3. A nonzero `handler` field identifies a guest target registered by SetSyscall. The CPU has stopped before executing that handler. Passing the flag for a Dreamcast image is an error.
+
+The probe uses one read-only handle and one cached hunk per reader. Close the reader before reusing its storage. A missing track, unreadable sector, malformed directory record or unsupported image causes a failed read. Discard the destination buffer after failure. Diagnostics identify the failed stage, including opening or decoding track metadata, finding the expected ISO root, reading the boot path and locating the executable. A missing root can indicate a different track layout. It does not establish image corruption.
+
+- PS2 discs use the root `SYSTEM.CNF` and its `BOOT2` path. The [ELF loader](../../consoles/ps2/README.md) validates the complete file before writing to 32 MiB of fresh RAM. The first PC is the mapped entry point. The board then attempts the requested number of R5900 instructions. Inspect the separate stop PC, opcode, branch slot, exception fields and syscall register when present. This requires a sibling [Silicon checkout with quadword support](https://github.com/CathedralOS/Silicon/pull/34).
+- Dreamcast GD-ROMs use the high-density volume at LBA 45016. Read the IP.BIN header at LBA 45000, look up the named file, then enter the [Dreamcast board](../../consoles/dreamcast/README.md) with fresh 16 MiB RAM and 8 MiB video RAM for the requested SH-4 instruction limit. Use [Silicon with SH-4 support](https://github.com/CathedralOS/Silicon/pull/42) beside Nostalgia.
+- Limits include 64 KiB hunks, 2048-byte cooked or 2448-byte CD units, CHGD or CHT2 track metadata, a primary descriptor at session sector 16, 16 MiB directories, 8 KiB configurations and 32 MiB boot files. Only contiguous files are supported. This physical LBA reader does not model CD audio playback, virtual pregaps, subchannel timing, Joliet or UDF.
+
+For both systems, exit 0 reports a successful load. Read the stop reason to distinguish an instruction limit from an unsupported opcode, exception or bus fault. These are direct-entry diagnostics that skip firmware. Reaching the instruction limit can also mean the CPU is looping.
+
+## Verification
+
+With [guest syscall registration](https://github.com/CathedralOS/Nostalgia/pull/35), a 10,000,000-step `--kernel` probe stopped at selector `0x83` for Ape Escape 2, Area 51 and Contra: Shattered Soldier. The registered targets were `0x003A54C8`, `0x003B12B0` and `0x005EF520` respectively. Crash Twinsanity stopped earlier at SetupThread with the automatic stack address and zero size. The rejection preserves the original syscall state.
+
+A 100,000-instruction check of 152 US Dreamcast images with Nostalgia `8f94493` and Silicon `26a9e84` recorded 115 budget stops, 22 earlier execution stops and 15 inspection failures. Seventeen images faulted before retiring any instruction. The new stage diagnostics localized all 15 inspection failures to reading the expected ISO root. These counts describe a specific local sample and instruction budget.
+
+### Previous runs
+
+With Silicon `4cd7ca0` and Nostalgia's [initial startup services](https://github.com/CathedralOS/Nostalgia/pull/25), a local sample of 20 PS2 images at the ten-million-step limit yielded 15 stops at syscall `0x3C` in raw mode. The same 15 reached `0x40` after two serviced calls with `--kernel`. Both Nexus discs and both Burnout discs reached the step limit. Champions of Norrath failed the ELF overlap check. Two independent service runs produced identical stop reports and exit codes.
+
+The [PS2 quadword runner](https://github.com/CathedralOS/Nostalgia/pull/21) with [Silicon c47b31b](https://github.com/CathedralOS/Silicon/commit/c47b31b81b438b9b098d27954ef51af869438a32) produced identical console output and exit codes on two runs of 13 PS2 and 11 Dreamcast game images at both the default and 2,000,000-instruction limits. An audio-only negative control failed inspection in both runs. This checks repeatability of the stop reports only.
+
+| System | Default limit | 2,000,000 instructions |
+| --- | --- | --- |
+| PS2 | Three reached the limit. Ten stopped at `0x00000011`. | Ace Combat 04, Ape Escape 2 and Area 51 reached syscall `0x3C` at PC `0x00100064`. Ten had the same instruction stop. |
+| Dreamcast | Nine reached the limit. Two hit bus faults. | Eight reached the limit. 18 Wheeler, Crazy Taxi and Ikaruga hit bus faults at `0xA30100C0`, `0xFFA00008` and `0xFFD8000C` respectively. |
+
+The [PS2SDK syscall table](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h) identifies `0x3C` as SetupThread. The processor reports the exception and leaves the service unhandled.
+
+### Earlier baselines
+
+The Windows probe mapped two real PS2 files, SLUS_201.52 at `0x00100008` and SLPS_259.18 at `0x00100134`. It read boot files from the UK 102 Dalmatians disc and US Crazy Taxi and ChuChu Rocket! discs. A disc with audio at the requested volume sector was rejected. Repeated direct-entry runs across eight titles produced identical stop reports with Silicon `8642b50`. At that revision, six stopped on a read from `0xFF00001C` after seven instructions. Crazy Taxi stopped on a write to the same register after 24,200 instructions, and 18 Wheeler reached an unsupported `0x400E`. With [Silicon fec149b](https://github.com/CathedralOS/Silicon/commit/fec149b61973a99bbcef3ae6a9b2e55a6b11c24f), six of those discs reached the 100,000-instruction limit. Crazy Taxi reached address `0xFF000010` and 18 Wheeler stopped on `0x406A`.
+
+At the same revision, two runs of eleven PS2 discs gave identical reports. Three stopped at `0x7C400000`, six at `0x70000C28`, and both Armored Core Nexus discs failed the overlap check. These observations describe the initial scalar runner. They do not establish gameplay.
+
+## References
+
+See the [libchdr header](https://github.com/rtissera/libchdr/blob/72db197125ab29f1ef3bec4066884ec0e10851c8/include/libchdr/chd.h) for the native API, [MAME's CD track offsets](https://github.com/mamedev/mame/blob/master/src/lib/util/cdrom.cpp) for physical versus stored frame counts and [ECMA-119](https://ecma-international.org/publications-and-standards/standards/ecma-119/) for directory records.

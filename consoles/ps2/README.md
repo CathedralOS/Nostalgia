@@ -1,4 +1,4 @@
-# PlayStation 2 boot media
+# PlayStation 2 direct ELF execution
 
 The `nostalgia_console_ps2` package resolves the game executable named in a PS2 disc configuration and maps a validated executable into caller-owned Emotion Engine RAM. The caller supplies both files. No filesystem access or system clock is required.
 
@@ -7,13 +7,69 @@ The `nostalgia_console_ps2` package resolves the game executable named in a PS2 
 1. Read `SYSTEM.CNF` from the root of the optical filesystem. Pass its bytes to [`parse_boot2`](boot/system_cnf.omg).
 2. On `BootStatus::Found`, look up the first `length` bytes of `path` relative to the disc root. Resolve ISO names ignoring version suffixes. For example, `BOOT2 = cdrom0:\BIN\SLUS_123.45;2` produces `BIN/SLUS_123.45`. Missing and malformed directives return distinct statuses and an empty path.
 3. Pass executable bytes to [`inspect_elf`](boot/elf.omg) for metadata only, or `load_elf(file, ram)` for installation. Both return an `ElfImage`. The loader checks all segments against the actual RAM slice before writing any bytes. The slice starts at physical address zero and normally spans `RAM_BYTES` (32 MiB).
-4. On `ElfStatus::Ready`, `entry` is the original virtual PC and `segments` counts nonempty loadable segments. Only initialized image bytes and the zero-filled tails of these segments change. Errors leave RAM untouched.
+4. On `ElfStatus::Ready`, `entry` is the original virtual PC and `segments` counts nonempty loadable segments. Only initialized image bytes and the zero-filled tails of these segments change. Errors leave RAM untouched. Empty `PT_LOAD` placeholders with both lengths zero may have incongruent file and virtual offsets. Their file offset and alignment field are still checked. They never establish an entry point or affect the segment count.
+
+## Running a program
+
+For execution, use [`boot_elf`](console.omg) in step 3. The caller owns the console and RAM. Start with zeroed RAM for a repeatable cold boot. Pass the same RAM to each call.
+
+```omega
+mutable ps2: |console|::Ps2Console;
+let image: |elf|::ElfImage = |console|::boot_elf(@mutable ps2, file, ram);
+match image.status == |elf|::ElfStatus::Ready {
+    true -> {
+        let result: |console|::RunReport = |console|::run(@mutable ps2, ram, 10000u64);
+        let v0: u64 = |console|::register(@ps2, 2u32);
+    },
+    false -> {}
+};
+```
+
+A successful load resets the CPU, counters and 16 KiB scratchpad. A rejected image preserves the previous state. Direct entry starts with zeroed registers and selects supervisor access for kernel entry points. There is no firmware setup of stack, arguments or system services.
+
+- `Unloaded` means no image has been installed.
+- `Budget` means the next call can continue at `pc`. Delay slot state survives a pause. A zero budget returns the current report without stepping.
+- `Unsupported`, `Exception` and `AccessFault` stop at the failed instruction and latch until the next successful load. Inspect `pc`, `in_slot`, `opcode`, `address`, `epc`, `cause` and `fault`. The address refers to the data access when applicable. A failed fetch has no opcode and reports zero.
+- `retired` and `ticks` accumulate since boot. One attempted instruction consumes one logical tick plus bus waits. The RAM bus currently adds zero waits. `clock()` exposes the nominal EE frequency. The current execution model does not predict real hardware timing.
+
+## Optional startup services
+
+`run` always reports a syscall exception. Use `run_with_kernel(console, ram, budget)` from the start to enable a small [single-thread startup model](core/kernel.omg). Both entry points preserve a latched stop. Each handled call consumes one attempt and one tick plus bus waits. The report counts completed CPU instructions in `retired` and handled calls separately in `services`. `last_service` records the last handled selector or zero if none.
+
+Only plain `syscall` instructions outside delay slots can be handled. The selector is the low 32 bits of `v1`. Return values go into `v0`.
+
+- `0x3C SetupThread` records the supplied global pointer, root function and stack. An automatic stack (`a1 = -1`) ends 4 KiB below the top of 32 MiB RAM. An explicit stack ends at `a1 + a2`. The return value leaves 0x2A0 bytes for context at the top. Guest code moves that value into `sp`. With no launch arguments, the service writes zero to `argc` and `argv[0]` at `a3`. A successful setup resets the heap state.
+- `0x3D SetupHeap` records the end pointer for the initial thread. A size of -1 selects the stack base. Fixed sizes select `a0 + a1` even if the nominal stack and heap ranges overlap. This call has no allocator or memory clearing side effects.
+- `0x3E EndOfHeap` returns the previously established limit.
+
+Thread and heap setup require low RAM addresses, 16-byte stack alignment and a nonzero word-aligned argument buffer outside the reserved context. All memory bounds are checked before mutation. Invalid startup requests, calls in the wrong order, calls in delay slots and unimplemented services return the original exception. There is no scheduling or firmware exception vector.
+
+### Semaphores
+
+After `SetupThread`, the [single-thread semaphore table](core/semaphores.omg) supports creation, deletion, signaling, immediate waits, polling and status queries. The table has 256 slots and assigns the lowest free ID from 1 through 256. Reinitializing the thread preserves the table. A successful ELF boot clears it.
+
+- `0x40 CreateSema` takes a 24-byte `ee_sema_t` pointer in `a0`. It requires a positive signed maximum and a nonnegative initial count at most that maximum.
+- `0x41 DeleteSema` releases an ID. `0x42 SignalSema` increments the count. The EE can signal beyond the nominal maximum. This model returns an error at the signed 32-bit limit.
+- `0x44 WaitSema` and `0x45 PollSema` consume one available token. An empty poll returns -1. An empty wait leaves the original syscall exception latched because there is no scheduler.
+- `0x47 ReferSemaStatus` writes count, maximum, zero waiters and option into the structure at `a1`. It leaves the initial count and attribute fields untouched.
+- Interrupt selectors `-0x43`, `-0x46`, `-0x48` and `-0x49` perform the corresponding signal, poll, status and delete operations. Positive `0x49` remains reserved.
+
+Operations on existing semaphores take the ID in `a0`. Successful calls return the ID. Invalid IDs, invalid counts and table exhaustion return -1. Descriptor pointers must be word-aligned and fully backed by accessible RAM. Invalid pointers leave the syscall unhandled without partial output.
+
+### Guest syscall registration
+
+`0x74 SetSyscall` takes a slot in `a0` and a guest handler address in `a1`. The opt-in runner records or replaces that slot after thread setup and leaves `v0` untouched. Each console owns its table. A successful ELF boot clears it.
+
+Direct entry accepts slots 1 through 255 and word-aligned targets with a complete instruction in accessible, backed EE RAM above the reserved first MiB. Null targets, unsupported indices, inaccessible kernel aliases and incomplete targets leave the syscall exception and previous registration intact.
+
+When a syscall selects a registered slot, execution stops at the calling instruction with `RunStatus::Exception`. The report's `blocked_handler` contains the registered guest address. No built-in service runs for that slot. There is no emulated firmware trampoline for entering or returning from a guest handler. The raw runner never processes registrations.
 
 ## Scope
 
 - The parser accepts the first line-leading `BOOT2` assignment with a case-insensitive key and `cdrom0:` or `cdrom:` device. It supports printable ASCII paths without whitespace or quotes up to 255 bytes, normalizes separators to `/`, and rejects dot components and empty internal components. It ignores PS1 `BOOT` directives.
-- The loader supports static little-endian ELF32 MIPS executables with up to 128 program headers. It uses virtual addresses, checks alignment and extent, and rejects overlapping physical ranges, unmapped addresses, and dynamic linking. The PC must be word-aligned with an entire instruction in an executable file-backed segment.
-- This stage models main RAM only, including the cached, uncached, accelerated and direct kernel aliases. It does not install a BIOS or kernel, execute MIPS instructions, implement TLB mappings, or establish that a game boots.
+- The loader supports static little-endian ELF32 MIPS executables with up to 128 program headers. It uses virtual addresses, checks alignment and extent, and rejects unmapped addresses and dynamic linking. The loader rejects overlapping initialized bytes. It coalesces entirely zero-filled ranges at the same physical base. Two successive read-write, non-executable loads in low RAM may share a zero-fill tail when their initialized destinations are adjacent, their file ranges are ordered and disjoint, and the second load fully covers the first tail. The loader omits the redundant clear. Each segment passes independent validation and counts toward the reported total. The PC must be word-aligned with an entire instruction in an executable file-backed segment.
+- The [EE bus](core/memory_map.omg) shares the loader's [RAM map](core/address.omg) and handles aligned little-endian byte, halfword, word and doubleword transfers. It checks the entire backing range before writes. User access to kernel aliases faults. The scratchpad is a separate window at `0x70000000`.
+- The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board admits these operations only when the entire span fits in RAM or scratchpad. There is no BIOS, full kernel, TLB or cache simulation, peripheral I/O, graphics or audio. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
 
 ## Verification
 
@@ -23,4 +79,4 @@ From the repository root run
 omega build --offline --compare-tests --build-dir build/ps2/tests consoles/ps2/build.omg
 ```
 
-[Boot tests](tests/boot_tests.omg) construct synthetic configuration files and a two-segment ELF in memory. They compare exact instruction and data bytes, BSS, entry PC, untouched sentinel bytes and rejection statuses. No game or firmware images are needed.
+[Boot tests](tests/boot_tests.omg) construct synthetic configuration files and a two-segment ELF in memory. They compare exact instruction and data bytes, BSS, entry PC, untouched sentinel bytes and rejection statuses. [Console tests](tests/console_tests.omg) run hand-encoded programs and check registers, memory, branch delay slots, split budgets, precise faults and restart behavior. [Startup tests](tests/kernel_tests.omg) check memory sentinels, automatic and explicit bounds, exception preservation and split execution against replay. [Semaphore tests](tests/semaphore_tests.omg) check slot reuse, status bytes, signed results, count balancing, invalid pointers and blocking waits. No game or firmware images are needed.
