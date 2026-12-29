@@ -30,6 +30,19 @@ The SDL2 wall ran 32 resident consoles with 32 previews, one repeated image and 
 build/snes/wall/omega-program 32 32 1 --threads 2 --offscreen 1490 tests/snes/fleet/mute_city.sgc game.zip
 ```
 
+### Starting at the race checkpoint
+
+With `--offscreen-from 1490` the same two-thread configuration executed 1,490 setup fields instead of 47,680. All 32 consoles then ran 28 fields each, including one untimed presentation. The 27 measured batches averaged 26.736 FPS per preview with a 44.75 ms p95 and 27 missed 60 Hz deadlines. The two runs were made under different host loads. The reduction in setup work is exact. The timing difference does not establish a steady-state speedup.
+
+All 32 reports at field 1518 matched one uninterrupted reference run on frame count, PC, master clock, controller polling, audio count, PCM, memory and picture digests. A second run with four boards, two previews and two games crossed two page changes and matched four reference boards at field 333, including both final pictures. When repeating these checks use the reported final field count, which varies with host load.
+
+```sh
+build/snes/wall/omega-program 32 32 1 --threads 2 --offscreen-from 1490 tests/snes/fleet/mute_city.sgc game.zip
+build/snes/fleet/omega-program 1 1518 1 1 --render 1 --reference tests/snes/fleet/mute_city.sgc game.zip
+build/snes/wall/omega-program 4 2 1 --threads 2 --offscreen-from 4 tests/snes/fleet/mute_city.sgc world.zip game.zip
+build/snes/fleet/omega-program 4 333 1 1 --render 4 --reference tests/snes/fleet/mute_city.sgc world.zip game.zip
+```
+
 ## Short serial active-play controls
 
 These runs test the [scene warm-up](README.md#independent-movies-and-repeatable-scenes) at the target board counts. The [island input](../../../tests/snes/island.sgc) changes from `0000` at field 2910 to `4100` at 2911. Each eight-field pass replays fields 2910–2917. One worker ran on logical CPU 2, first 32 boards with the full PPU picture and no SDL presentation, then 128 with pictures disconnected. Audio and controller polling remained active.
