@@ -33,7 +33,7 @@ The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamca
 
 ## Holly system bus
 
-[Holly](core/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6938`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. A transfer start faults before any data moves or completion signal is set. Unimplemented offsets also fault.
+[Holly](core/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6954`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. A transfer start faults before any data moves or completion signal is set. The PVR and G2 startup masks retain the low 22 normal and four external source bits. No automatic transfer is scheduled. Two write-only ports at `0x005F68A4` and `0x005F68AC` accept aligned longword zero initialization without a latch. Other values, reads and unimplemented offsets fault.
 
 The normal interrupt status includes external and error summaries. Writing ones clears the selected normal and error sources. Each external device must clear its own requests. `priority(@dc.system)` reports the highest enabled pending level (6, 4, 2 or idle 0). Device event generation and delivery to the SH-4 interrupt inputs are pending.
 
