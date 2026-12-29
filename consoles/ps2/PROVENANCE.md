@@ -18,6 +18,12 @@ The fixed path and header limits, overlap rejection and static executable requir
 
 [Wisi's SSBUSC hardware notes](https://gist.github.com/uyjulian/f3220a7f55110f05c3664cb40f64b02c#file-ssbusc_20180106-txt) document the MIPS PS2 address limits, channel 0 mirror, configuration values, writable fields and ADER semantics. [PS2SDK SSBUSC](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/ssbusc/src/ssbusc.c) independently identifies delay, base and common registers. The cited PS2-mode defaults are used as a starting profile because values before firmware setup are uncertain. [THREADMAN](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/threadman/src/thcommon.c#L447-L450) writes a diagnostic pattern to `0xBF802070`. Only that write transaction is recorded. The physical output device is unknown.
 
+## IOP scratchpad
+
+[Wisi's IOP map](https://gist.github.com/uyjulian/f3220a7f55110f05c3664cb40f64b02c#file-iop_memory_map-txt) associates `0xFFFE0140` and `0xFFFE0144` with two 1 KiB ranges. The paired SCPH-39001 trace independently confirms both firmware placements. The [SSBUSC notes](https://gist.github.com/uyjulian/f3220a7f55110f05c3664cb40f64b02c#file-ssbusc_20180106-txt) identify the IOP-local range from `0x1F7FFC00` through `0x1F8007FF`.
+
+The register descriptions are provisional. The low and KSEG0 aliases follow the [PSX scratchpad convention](https://psx-spx.consoledev.net/memorymap/#memory-map). Restricting placements to distinct, aligned blocks inside that range, preserving data on remap, starting detached with cleared bytes and rejecting uncached accesses are conservative model choices. PS2 hardware behavior beyond the observed startup mappings remains unverified.
+
 ## Reset I/O and EE serial
 
 The [PS2SDK IOP register header](https://github.com/ps2dev/ps2sdk/blob/master/common/include/iop_regs.h#L367) specifies a byte at `0xBF803204`. [PCSX2's TOOL configuration](https://github.com/PCSX2/pcsx2/commit/c1d46b1866) identifies the board register. [PS2-native's firmware and PS2Ident analysis](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.1-STATUS.md#L23-L43) distinguishes development hardware from the no-TOOL case and describes the limits of the `0xFF` assumption. We have no direct retail hardware measurement.

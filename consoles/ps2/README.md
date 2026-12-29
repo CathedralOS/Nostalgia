@@ -29,7 +29,15 @@ The [IOP system bus controller](core/iop/control.omg) accepts aligned data words
 - The MIPS PS2 configuration in the cited hardware notes supplies the initial address and delay fields. Common delay starts at zero. These are deterministic profile choices. Hardware power-on values have not been measured here. Configuration writes do not model wait timing, move ROM0 or implement the attached devices.
 - A word write at `0x1F802070` records the diagnostic pattern, write count and IOP cycle when channel 8 has the standard mapping and sufficient range. No peripheral responds to reads. Inspect `ps2.io_processor.control`.
 
-On a local SCPH-39001 paired reset, the IOP reached the SBUS control read at cycle 18, then the boot ROM delay register at cycle 28 and the diagnostic port at cycle 65. With all three accesses modeled it stopped on an unimplemented write to `0xFFFE0140` at IOP cycle 191, EE tick 1,528. This is early reset execution.
+On a local SCPH-39001 paired reset, the IOP reached the SBUS control read at cycle 18, then the boot ROM delay register at cycle 28 and the diagnostic port at cycle 65. The IOP first wrote `0xFFFE0140` at IOP cycle 191, EE tick 1,528.
+
+### IOP scratchpad
+
+The [scratchpad](core/iop/scratchpad.omg) stores two independent 1 KiB banks in `ps2.io_processor.scratch`. Reset clears both banks and leaves them unmapped. Supervisor word stores to `0xFFFE0140` place bank 1 and stores to `0xFFFE0144` place bank 0. The local profile accepts distinct bases at `0x1F7FFC00`, `0x1F800000` and `0x1F800400`. Remapping preserves the bank's contents. A rejected store leaves both mappings and all data unchanged.
+
+The IOP can read and write aligned bytes, halfwords and words through the low and KSEG0 aliases. The EE bridge only exposes shared IOP main RAM. Control reads, fetches, KSEG1 scratchpad accesses and unplaced banks fault. These limits leave unverified cache and alias behavior explicit. The [synthetic guest](tests/iop_tests.omg) writes the final word in each bank and remaps a bank during a load delay, checking both split and uninterrupted execution.
+
+SCPH-39001 paired reset placed bank 1 at `0x1F800400` and bank 0 at `0x1F800000`. It then stopped at a write to the IOP DMA priority register `0xBF8010F0` at IOP cycle 205, EE tick 1,640. This verifies the firmware's setup writes only.
 
 ## Reset I/O and EE serial output
 
