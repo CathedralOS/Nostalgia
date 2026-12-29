@@ -120,6 +120,26 @@ One board, one thread, one-field barriers. Alternate A, B, B, A in the same sess
 
 The decoder and timing comparisons used headless output. Use `--reference` immediately after the optional render selection to compare the full reference path against all enabled optimizations. Individual changes above were measured while introducing them. The [initial measurements](README.md) give additional context.
 
+### Settled sprite fetches
+
+For NTSC dots 257–320 of visible lines, the [PPU](../../../consoles/nes/core/video/ppu.omg) clocks secondary OAM every dot and dispatches the bus only on odd dots. The first nametable read takes the address before the horizontal reload. The second takes the current address. Mappers 0–4 without socket overrides use the direct nametable read. Both pattern reads still sample live banks. [The sprite bus test](../../../consoles/nes/core/tests/video_tests.omg) checks these addresses, the held data pins, the MMC3 A12 edge and a CHR bank switch between pattern reads on both paths.
+
+Compare base `89674f4` (A) and the shorter fetch path (B) on one worker pinned to logical processor 6. Run each command separately in order ABBA BAAB. The table gives means in ms per field over four runs per build using Contra (U) on the shared Windows host.
+
+~~~sh
+build/nes/fleet/omega-program 1 240 1 --profile 740 tests/nes/fleet/run.pads --render 0 contra.nes
+build/nes/fleet/omega-program 1 980 1 --run 1 tests/nes/fleet/run.pads --render 0 contra.nes
+~~~
+
+| Interval | Measure | A | B | Reduction |
+|---|---|---:|---:|---:|
+| 741–980 | Full board, wall | 1.6664 | 1.6291 | 2.24% |
+| 741–980 | Isolated PPU, wall | 0.6831 | 0.6491 | 4.97% |
+| 1–980 | Process CPU including startup | 1.5505 | 1.4987 | 3.34% |
+| 1–980 | Fleet timer, wall | 1.5257 | 1.4913 | 2.25% |
+
+All four pairs favored B for each measure. The isolated PPU probe repeats part of the full board work, so the times cannot be added. The 980-field slot reports matched `--reference` with output disabled and enabled, including the picture when rendered, 29,182,394 cycles, 963 polls and 782,643 audio samples. Rendered 360-field replays of Kirby’s Adventure (mapper 4) and Castlevania III (mapper 5) also matched the reference. These short runs measure single-board performance on a shared machine. Fleet throughput needs a separate check.
+
 ### Settled background addresses
 
 On odd dots 65–253 of a settled NTSC scanline the [PPU](../../../consoles/nes/core/video/ppu.omg) has already excluded overlapping CPU port accesses. [Background fetches](../../../consoles/nes/core/video/background.omg) on mappers 0–4 without socket overrides can use the current scroll bits directly. Each fetch still drives the address latch, checks the A12 edge, reads the live bank and drives the data latch. A [video test](../../../consoles/nes/core/tests/video_tests.omg) changes the pattern table and bank between bit planes and checks the fetched bytes, addresses, counter and plane reload on both paths.
