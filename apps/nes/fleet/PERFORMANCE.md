@@ -2,6 +2,26 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Short active-input checks with shared warm-up
+
+On the Windows host above, pin one fleet process to logical processor 6 and request one thread. These checks use Contra (U) with [run.pads](../../../tests/nes/fleet/run.pads), including held Right and B at the checkpoint. For each command, only one board executes the 740-field intro. Every board runs the entire untimed practice span, restores its own state, and then executes every timed field. The 32 rendered boards generate palette frames in memory. No window or GPU upload is involved.
+
+~~~sh
+build/nes/fleet/omega-program 32 1 1 --scene 740 3 tests/nes/fleet/run.pads --render 32 contra.nes
+build/nes/fleet/omega-program 128 1 1 --scene 740 2 tests/nes/fleet/run.pads --render 0 contra.nes
+~~~
+
+| Boards | Timed steps | Board fields | Elapsed ms | Mean ms per step | Reported p50 / p95 / p99 ms | Misses at 60 Hz |
+|---|---:|---:|---:|---:|---|---:|
+| 32 rendered | 13 | 416 | 1,038.394 | 79.88 | 80.50 / 90.20 / 90.20 | 13 |
+| 128 headless | 3 | 384 | 1,452.852 | 484.28 | 541.059 / 541.059 / 541.059 | 3 |
+
+A step completes one field on every board. Measured time includes four checkpoint restores for the rendered fleet and one for the headless fleet. Percentiles use 50 µs buckets. Ranks in the overflow bucket (409.55 ms and up) report the observed maximum, which accounts for all three headless percentile readings. These short shared-host checks verify replay at fleet size. They cannot predict sustained throughput or parallel scaling.
+
+Both runs finished at field 741. Compare each slot against the pre-change fleet executable at `fa396c6` with `1 741 1 --run 1 tests/nes/fleet/run.pads --render N contra.nes`, using N = 1 or 0. All 160 slot lines matched after adjusting the index alone. The common observation was PC 49239, 22,064,853 cycles, 724 polls, 591,758 samples, memory digest 10975460127790920643 and PCM digest 2243205560201873342. [Start only](../../../tests/nes/fleet/start.pads) produced PC 49241 and different RAM, memory and PCM. The rendered picture digest was identical at this field for both tapes.
+
+The [eight-board mixed example](README.md#independent-input-and-mixed-scenes) warmed six boards for two images and three tracks. After 37 timed steps all eight positions and reports at field 23 matched uninterrupted `--run 1` playback in both builds, including the four visible outputs.
+
 ## Repeated scenes and GPU checks
 
 These runs used the optimized decoder, shared cartridge backing and 60 measured seconds. The jungle and castle rows repeat visually checked gameplay. The original Contra run includes the stage introduction and the original MMC5 run remains at name entry. Keep those two measurements for comparison. The four CLI rows exclude SDL. Replaying from power-on with the reference path gave the same final observations for each scene. The measured window includes restoring all boards between passes. Background load and the positions in the tapes changed, so the results cannot isolate the speed difference between menus and gameplay. The two mixed runs include the latest GPU upload and HUD, with a hidden accelerated window. The earlier visible measurements below remain the evidence for an actual visible window.
