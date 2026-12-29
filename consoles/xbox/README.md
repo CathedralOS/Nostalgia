@@ -69,7 +69,7 @@ The [LPC model](core/lpc_pm.omg) follows the [Xbox I/O map](https://xboxdevwiki.
 
 A local reset check with a 1 MiB flash and 512-byte boot ROM previously stopped at 116 retirements on the ISA command write. With command handling alone the next stop was a byte output at `0x8049` after 145 retirements. The default PM profile proceeds through GPIO output at `0x80D9`. With strict vendor handling the first AGP write at `0x4C` stops execution at 227 retirements.
 
-With the configured profile the same run reached 482 retirements. The bridge window became `0x0F000000–0x0FFFFFFF`, BAR0 moved to `0x0F000000` and execution read PMC_BOOT_0. The next bus fault was `0x0F0010B0`, offset `0xB0` within [PBUS](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L115). Two further runs with the same 4627/1.0 pair identified a four-byte store of `0x07633461` at this address. The [Cromwell startup sequence](https://github.com/XboxDev/cromwell/blob/86f547387184d1001d377cce97d3756c8acf91cc/boot_rom/Xcodes.h#L35-L46) independently writes that value in one configuration. Its hardware effect and readback are unknown, so the fault remains. The run included two unassigned PM writes and two vendor reassertions. Actual pin behavior, vendor register effects and complete boot remain unverified.
+With the configured profile the same run reached 482 retirements. The bridge window became `0x0F000000–0x0FFFFFFF`, BAR0 moved to `0x0F000000` and execution read PMC_BOOT_0. The next bus fault was `0x0F0010B0`, offset `0xB0` within [PBUS](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L115). Two further runs with the same 4627/1.0 pair identified a four-byte store of `0x07633461` at this address. The [Cromwell startup sequence](https://github.com/XboxDev/cromwell/blob/86f547387184d1001d377cce97d3756c8acf91cc/boot_rom/Xcodes.h#L35-L46) independently writes that value in one configuration. The [Envytools PBUS map](https://github.com/envytools/envytools/blob/master/rnndb/bus/pbus.xml#L12-L28) documents nearby debug registers. [xemu PBUS](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pbus.c#L22-L60) handles the PCI mirrors. Neither establishes the effect or readback of offset `0xB0`, so the fault remains. The run included two unassigned PM writes and two vendor reassertions. Actual pin behavior, vendor register effects and complete boot remain unverified.
 
 ## USB0 and the Controller S
 
@@ -131,11 +131,27 @@ The board uses the [nominal 733 MHz CPU frequency](https://xboxdevwiki.net/CPU) 
 
 Use `elapse(xbox, ram, ticks)` in [console.omg](console.omg) with the same mutable RAM as `run` to advance USB DMA, the display, timer and board timestamp by an explicit number of idle ticks, for example during HLT. It returns the number of new blanking edges and leaves the CPU halted. Even the maximum u64 interval is processed in constant time. Save a copy of the complete `Console` and the matching RAM contents between calls for in-memory replay. The state includes the beam phase, cumulative edge count, latched status and enable bits. A portable snapshot format is outside this implementation.
 
+## NV2A core clock and master interrupts
+
+The [core clock](core/nv2a/nvpll.omg) follows xemu’s [PRAMDAC programming](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pramdac.c#L85-L97), [coefficient fields](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L720-L723) and [16,666,666 Hz reference](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L1458). The guest reads or writes NVPLL_COEFF at BAR0 + `0x680500`. M occupies bits 7–0, N bits 15–8 and P bits 18–16. NVCLK in integer Hz is the reference times N divided by M and by 2 to the power P, rounded down. A zero M stops the source. Bits above 18 are outside the supported profile.
+
+A coefficient write first charges earlier ticks at the old rate. The new rate drives [PTIMER](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/ptimer.c#L67-L92) immediately, retaining the partial core cycle and divider remainder. This model does not simulate analog PLL lock time, physical frequency limits, video or memory PLL programming. The raster clock stays independent. Full-width idle intervals are split internally into at most eight pieces to avoid intermediate overflow even at the highest encoded rate.
+
+The [card master](core/nv2a/nv2a.omg) combines [locally enabled PTIMER and PCRTC requests](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L33-L53). [NV2A register definitions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L58-L67) supply the source bits. The enable, software latch and active-low output use the [Envytools pre-GT215 PMC profile](https://envytools.readthedocs.io/en/latest/hw/bus/pmc.html). All addresses are BAR0-relative 32-bit accesses subject to the existing AGP window and PCI decode gates.
+
+| Offset | Behavior |
+| --- | --- |
+| `0x100` | INTR shows the timer on bit 20 and vertical blank on bit 24. Acknowledge hardware events at their source. Bit 31 is a writable software interrupt latch. |
+| `0x140` | INTR_EN bit 0 enables hardware requests on the output and bit 1 enables software requests. Masking the output preserves pending state. |
+| `0x160` | INTR_LINE reads zero for an asserted output and one otherwise. `nv2a::irq` returns the positive logical level. |
+
+This is a polling interface. The Xbox interrupt controller, other NV2A sources and physical board validation remain open. Save both `xbox.master` and `xbox.timer` with the rest of the console for replay.
+
 ## NV2A timer and alarm
 
 [PTIMER](core/ptimer.omg) uses the same synthetic board ticks as the display. Each timer access observes the retirements before the current instruction. Both `run` and `elapse` carry the fractional core clock and divider remainders forward. Idle time never adds retirements. Include `xbox.timer` in replay checkpoints.
 
-The direct-entry profile uses [xemu’s fixed 233,333,324 Hz NVCLK](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L292-L293) and [initial 1:1 timer ratio](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/ptimer.c). A successful start clears time, alarm, pending and enable. The board supports these 32-bit data accesses following [Envytools’ PTIMER register description](https://envytools.readthedocs.io/en/latest/hw/bus/ptimer.html).
+The board starts with [xemu’s 233,333,324 Hz NVCLK](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L292-L293) and [initial 1:1 timer ratio](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/ptimer.c). A successful start clears time, alarm, pending and enable. The board supports these 32-bit data accesses following [Envytools’ PTIMER register description](https://envytools.readthedocs.io/en/latest/hw/bus/ptimer.html).
 
 | Address | Register | Behavior |
 | --- | --- | --- |
@@ -145,7 +161,7 @@ The direct-entry profile uses [xemu’s fixed 233,333,324 Hz NVCLK](https://gith
 | `0xFD009400`, `0xFD009410` | TIME_LOW, TIME_HIGH | The 56-bit count occupies bits 5–31 of LOW and 0–28 of HIGH. Each half is independently writable. |
 | `0xFD009420` | ALARM | Compare bits 5–31 against TIME_LOW. Repeated events coalesce. |
 
-This profile latches a match on a counter increment. Setting the target to the current value waits for a full low-word wrap. A ratio change restarts the divider and preserves the core clock phase. DIV zero or MUL above DIV raises a bus fault without changing the ratio. These programming edge cases are emulator choices pending hardware verification. PLL changes, interrupt routing through PMC and CPU delivery are unimplemented.
+This profile latches a match on a counter increment. Setting the target to the current value waits for a full low-word wrap. A ratio change restarts the divider and preserves the core clock phase. DIV zero or MUL above DIV raises a bus fault without changing the ratio. These programming edge cases are emulator choices pending hardware verification. Interrupt delivery to the CPU is unimplemented.
 
 ## Verification
 
@@ -158,6 +174,8 @@ Run `omega build --compare-tests consoles/xbox/build.omg` from the repository ro
 A synthetic x86 program writes two RGB565 pixels to RAM, changes the display start register, reads it back and halts. The test checks black before the flip and red and green afterward. Separate tests cover padded rows, failed reads, color expansion and vertical blank acknowledgement. [CRTC checks](tests/crtc.omg) verify split pitch and height fields, indexed byte accesses, register protection, 555 and 565 pixels, and output preservation on invalid modes or short buffers.
 
 [Timing tests](tests/clock.omg) check fractional deadlines, 60,000 frames over 1,001 simulated seconds, a full-width idle interval and a restartable copy at the 720p boundary. The synthetic 480p guest enables INTR, samples status across the first edge, acknowledges it and stores the sequence 0, 1, 0. A checkpoint taken one tick before the edge reproduces the same observations, CPU position, retirement count, timestamp and display phase in a single run.
+
+[Master tests](tests/nv2a.omg) relocate BAR0 to the reset window. An x86 guest changes NVCLK from 233,333,324 to 366,666,652 Hz after five retirements. On the tenth retirement PTIMER reaches five counts as the first vertical blank arrives. The guest reads both sources, clears them separately and checks masking. Running in split windows and restoring for a continuous 25-instruction run give identical samples and timer phase. Other tests cover software requests, rejected register accesses, a stopped clock and maximum-length idle at the highest encoded frequency.
 
 [Timer tests](tests/ptimer.omg) verify clock conversion, maximum idle duration, counter rollover and masked alarm acknowledgement. An x86 guest polls at ticks 4, 7 and 10. It sees the alarm on the third read, clears it, records a zero status and samples TIME_LOW = 160 at tick 17. The guest halts after 20 retirements in split, replayed and uninterrupted runs. Retrying an invalid divider store costs no additional ticks.
 
