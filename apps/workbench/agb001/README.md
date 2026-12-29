@@ -6,7 +6,18 @@ Interactive pure-Omega Fabrica workbench composing `consoles/gba/core` (`nostalg
 
 Open [the standalone page](../../../site/agb001.html) to start the built-in drawing cartridge. Drag the handheld to rotate it, right-drag to pan and scroll to zoom. Click **Reset view** or press **Shift + R** to restore the original angle. Use the fullscreen button in the top right to zoom into the LCD. Press **Esc** to return. The fullscreen controls reappear on pointer movement or a tap.
 
-**Load ROM** and drag-and-drop both accept local `.gba` and `.zip` files. **Settings** holds volume, battery saves, gamepad status, key bindings and shell selection.
+**Load ROM** and drag-and-drop both accept local `.gba` and `.zip` files. **Settings** holds volume, battery saves, controller mapping, keyboard shortcuts and shell selection.
+
+### Map a controller on the web or macOS
+
+1. Open **Settings → Controller** and press a button while the emulator has focus. Use the standalone page in a browser.
+2. **Auto** selects the Steam profile when the host identifies a Steam Controller. If Steam Input presents a generic gamepad, select **Steam Controller** manually. If the controller only moves the mouse, use a gamepad layout in [Steam Input](https://help.steampowered.com/en/faqs/view/33E8-5EDF-24E6-4CFB).
+3. Select a GBA control, then press a button or move a stick. Reusing a primary input swaps the two bindings. **Esc** cancels capture. Press buttons to see the mapped actions light up without sending them to the game. Increase **Dead zone** if the stick drifts.
+4. Close settings to play. Release any controls held during setup before using them in the game. **Reset profile** restores only the selected layout.
+
+Standard starts with A and B and a 35% stick dead zone. Steam Controller uses A and X and a 20% dead zone. The left stick mirrors the directional pad and the triggers mirror the bumpers until those bindings are reassigned. The profiles save separately in the current browser’s local storage or macOS user defaults. They do not sync across hosts.
+
+[controller.omg](controller.omg) owns capture, profiles, dead zones and button mapping. The browser supplies up to 32 buttons and four axes from the Gamepad API. [controller_macos.omg](controller_macos.omg) supplies the equivalent standard inputs from GCExtendedGamepad. To use grips or trackpads that the host does not expose individually, assign them to gamepad inputs in Steam Input.
 
 Open **Settings → States and devices** for quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
 
