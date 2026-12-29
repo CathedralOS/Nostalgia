@@ -110,17 +110,23 @@ Operations on existing semaphores take the ID in `a0`. Successful calls return t
 
 ### Guest syscall registration
 
+[FlushCache](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) (`0x64`) accepts operations 0 and 2 after thread setup. Instruction fetch and data access share coherent RAM, so the call leaves the memory and return register unchanged. Other modes still stop.
+
 `0x74 SetSyscall` takes a slot in `a0` and a guest handler address in `a1`. The opt-in runner records or replaces that slot after thread setup and leaves `v0` untouched. Each console owns its table. A successful ELF boot clears it.
 
 Direct entry accepts slots 1 through 255 and word-aligned targets with a complete instruction in accessible, backed EE RAM above the reserved first MiB. Null targets, unsupported indices, inaccessible kernel aliases and incomplete targets leave the syscall exception and previous registration intact.
 
 A positive registered selector takes priority over any built-in service. The [direct-entry trampoline](core/handler.omg) rechecks the target against current permissions and the RAM slice. It saves the caller's next PC, privilege, `sp` and `ra`, then runs the registered guest instructions in supervisor mode with the argument registers unchanged. This applies equally to slots such as `0x83` and `0x5A`. Their results come from the installed code.
 
-The synthetic stack occupies physical RAM `0x000F8000..0x000FBFFF`. Its initial `sp` is `0x800FBFC0`. Under ordinary direct entry, the remaining bytes of the first MiB are unavailable to a handler through all RAM aliases. Handler instruction fetches from the entire first MiB fault.
+The synthetic stack occupies physical RAM `0x000F8000..0x000FBFFF`. Its initial `sp` is `0x800FBFC0`. Handler reads and writes in the remaining first MiB require backed kernel data or the guest installation pages described below.
 
 `boot_elf_seeded` optionally accepts the [KERNEL module](https://www.psdevwiki.com/ps2/Bios) extracted by the [ROMDIR reader](boot/romdir.omg) from a caller's ROM0. An empty slice selects ordinary direct entry. A nonempty module must have a multiple of eight bytes and end before the stack. Every ELF segment must lie above the reserved MiB. The board checks both images before modifying RAM. The module is copied to physical address zero and handlers gain data access to precisely those bytes. Save `kernel_bytes`, the syscall table offset and RAM with the console. A fresh boot clears the mapping.
 
 Following [PS2SDK's table lookup](https://ps2dev.github.io/ps2sdk/getkernel_8c_source.html), the board checks the vector at `0x800002F0` for a matching LUI and LW and verifies space for 256 slots in the module. SetSyscall mirrors accepted overrides into the RAM table when recognized. The direct-entry dispatcher remains authoritative. It does not execute existing BIOS slots or track arbitrary table edits. An unrecognized vector leaves the RAM table untouched. The application reports direct-entry stops separately from ROM reset.
+
+[Alarm initialization](https://ps2dev.github.io/ps2sdk/alarm_8c_source.html) installs guest code at physical `0x76000` and EENULL data at `0x82000`. The board permits scalar stores from a handler into one 4 KiB page at each destination. The [installation map](core/installed.omg) tracks written bytes independently of RAM. Reads require coverage of the whole transfer. Only complete words written on the first page can be registered and fetched as handler instructions. These pages are available even without a kernel seed. The guest supplies the code and all arguments. Quadword transfers to unseeded installation pages remain unsupported. A fresh ELF boot clears the map. Save it with the board for replay.
+
+SetSyscall also accepts `0x12C` to record the INTC 12 interrupt vector, mirroring the value when the seeded table has room. This slot is never dispatched as a syscall. Raising and delivering the interrupt are outside this model.
 
 A branch to the synthetic return address `0x800F7FF0` completes the call only after its delay instruction retires. The trampoline restores the saved caller state, leaves the guest's other register changes including `v0` intact, and resumes at the instruction following the syscall. No synthetic instruction retires. Faults and budget stops preserve the pending frame in `state.frame`. Save it with the rest of the console and RAM for replay. Resuming a paused handler with raw `run` returns `KernelRequired` without latching or advancing. Continue with `run_with_kernel`.
 
