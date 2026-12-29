@@ -1,4 +1,4 @@
-# Original Xbox preload probe
+# Original Xbox preload and reset probe
 
 Build from the repository root with sibling Silicon available. Pass one extracted XISO whose game partition begins at offset zero.
 
@@ -9,9 +9,19 @@ build/xbox-probe/omega-program.exe 'path/to/game.iso'
 
 The probe opens the image read-only. It reads one volume descriptor, up to 4 MiB of root directory data and up to 64 MiB for `default.xbe`. It frees the directory buffer before reading the payload. The [shared reader](../../media/probe_io/xiso.omg) uses 64-bit offsets and reads in chunks of at most 64 KiB. It also powers the [header-only inspector](../../media/xbox/README.md).
 
-The [board](../../consoles/xbox/README.md) validates every section before writing to the 64 MiB guest RAM window. It copies the headers and preloaded sections, clears their uninitialized tails and leaves deferred regions untouched. Both byte counts exclude the headers. The probe releases RAM after mapping and never runs guest code.
+The [board](../../consoles/xbox/README.md) validates every section before writing to the 64 MiB guest RAM window. It copies the headers and preloaded sections, clears their uninitialized tails and leaves deferred regions untouched. Both byte counts exclude the headers. XISO mode releases RAM after mapping and never runs guest code.
 
-## Output
+## Firmware reset
+
+```powershell
+build/xbox-probe/omega-program.exe --reset 'path/to/flash.bin' 'path/to/boot.bin'
+```
+
+The reset mode opens just these two files for reading. The board expects a 256, 512 or 1024 KiB flash followed by a 512-byte boot ROM. Size checks cannot verify the contents. The interpreter starts at the [reset mapping](../../consoles/xbox/README.md) with 64 MiB of fresh zeroed guest RAM. It has a fixed budget of 100,000 instruction steps and stops on the first CPU exit. The output reports the retired count and stop reason. Port numbers and bus fault addresses are decimal.
+
+This path ignores disks and does not attach a host port device. A successful exit means the probe generated a report. No firmware, hard drive or game files are part of this application.
+
+## XISO output
 
 The following output was observed on Windows x86-64 for a local 007 – Everything or Nothing partition.
 
@@ -24,7 +34,7 @@ Successful runs write these two lines to standard output. Failures write a diagn
 
 | Exit | Meaning |
 | ---: | --- |
-| 0 | Preload mapping completed |
+| 0 | Preload mapping completed or reset produced a report |
 | 1 | Open, metadata or read failure |
 | 2 | Expected one input path |
 | 3 | Invalid or truncated volume |
@@ -37,6 +47,7 @@ Successful runs write these two lines to standard output. Failures write a diagn
 | 10 | Virtual byte ranges overlap |
 | 11 | Image falls outside guest RAM |
 | 12 | More than 256 sections |
+| 13 | Reset ROM size mismatch |
 
 ## Regression checks
 
