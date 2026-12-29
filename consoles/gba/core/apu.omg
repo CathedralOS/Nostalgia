@@ -1,0 +1,1672 @@
+// GBA Audio Processing Unit (SOUNDCNT_L/H/X, SOUNDBIAS, PSG Channels 1-4,
+// Direct Sound FIFOs A & B, and Stereo 16-bit PCM Synthesizer at 32,768 Hz).
+//
+// Synthesizes authentic stereo signed 16-bit interleaved PCM (`[i16]` L/R at
+// exactly 32,768 Hz = 16,777,216 Hz / 512 master cycles per stereo sample)
+// directly compatible with `{audio}/pcm.omg` via `drain_audio_samples`.
+
+use dma.omg;
+
+public const FIFO_CAPACITY: u8 = 32u8;
+public const FIFO_DMA_THRESHOLD: u8 = 16u8;
+
+public const APU_SAMPLE_RATE_HZ: u32 = 32768u32;
+public const APU_CYCLES_PER_SAMPLE: u64 = 512u64;
+public const AUDIO_RING_FRAMES: u64 = 1024u64;
+public const AUDIO_RING_SAMPLES: u64 = 2048u64;
+public const AUDIO_RING_FRAME_MASK: u32 = 1023u32;
+
+public const SOUNDCNT_H_FIFO_A_TIMER: u16 = 0x0400u16;
+public const SOUNDCNT_H_FIFO_A_RESET: u16 = 0x0800u16;
+public const SOUNDCNT_H_FIFO_B_TIMER: u16 = 0x4000u16;
+public const SOUNDCNT_H_FIFO_B_RESET: u16 = 0x8000u16;
+public const SOUNDCNT_X_MASTER_ENABLE: u16 = 0x0080u16;
+
+public data DirectSoundFifo [copy] {
+    buffer: [u8; 32];
+    read_index: u8;
+    write_index: u8;
+    count: u8;
+    current_sample: u8;
+}
+
+public data PsgSquareState [copy] {
+    enabled: bool8;
+    duty_step: u8;
+    freq_timer: i32;
+    volume: u8;
+    env_timer: u8;
+    length_counter: u8;
+    sweep_shadow: u16;
+    sweep_timer: u8;
+}
+
+public data PsgWaveState [copy] {
+    enabled: bool8;
+    sample_index: u8;
+    freq_timer: i32;
+    length_counter: u16;
+}
+
+public data PsgNoiseState [copy] {
+    enabled: bool8;
+    lfsr: u16;
+    freq_timer: i32;
+    volume: u8;
+    env_timer: u8;
+    length_counter: u8;
+}
+
+public data GbaApu [copy] {
+    sound1cnt_l: u16;
+    sound1cnt_h: u16;
+    sound1cnt_x: u16;
+    sound2cnt_l: u16;
+    sound2cnt_h: u16;
+    sound3cnt_l: u16;
+    sound3cnt_h: u16;
+    sound3cnt_x: u16;
+    sound4cnt_l: u16;
+    sound4cnt_h: u16;
+    soundcnt_l: u16;
+    soundcnt_h: u16;
+    soundcnt_x: u16;
+    soundbias: u16;
+    wave_ram: [u8; 16];
+    fifo_a: DirectSoundFifo;
+    fifo_b: DirectSoundFifo;
+    ch1: PsgSquareState;
+    ch2: PsgSquareState;
+    ch3: PsgWaveState;
+    ch4: PsgNoiseState;
+    frame_seq_tick: u8;
+    frame_seq_samples: u8;
+    last_sync_cycle: u64;
+    audio_ring: [i16; 2048];
+    audio_read_frame: u32;
+    audio_write_frame: u32;
+    audio_frame_count: u32;
+    total_samples_generated: u64;
+}
+
+public machine create_fifo(
+) -> DirectSoundFifo
+    reaches none
+{
+    DirectSoundFifo {
+        read_index: 0u8,
+        write_index: 0u8,
+        count: 0u8,
+        current_sample: 0u8,
+        ..
+    }
+}
+
+public machine reset_fifo(
+    fifo: @mutable DirectSoundFifo
+)
+    reaches none
+{
+    fifo.read_index = 0u8;
+    fifo.write_index = 0u8;
+    fifo.count = 0u8;
+    fifo.current_sample = 0u8;
+}
+
+public machine push_fifo_byte(
+    fifo: @mutable DirectSoundFifo,
+    sample: u8
+) -> bool8
+    reaches none
+{
+    transition fifo.count < FIFO_CAPACITY {
+        false -> false,
+        true -> store_byte(fifo, sample)
+    }
+
+    machine store_byte(
+        fifo: @mutable DirectSoundFifo,
+        sample: u8
+    ) -> bool8
+        reaches none
+    {
+        let slot: u64 = (fifo.write_index & 31u8) as u64;
+        fifo.buffer[slot] = sample;
+        fifo.write_index = (fifo.write_index +% 1u8) & 31u8;
+        fifo.count = fifo.count +% 1u8;
+        true
+    }
+}
+
+public machine push_fifo_word(
+    fifo: @mutable DirectSoundFifo,
+    word: u32
+)
+    reaches none
+{
+    _ = push_fifo_byte(fifo, (word & 0xFFu32) as u8);
+    _ = push_fifo_byte(fifo, ((word >> 8u32) & 0xFFu32) as u8);
+    _ = push_fifo_byte(fifo, ((word >> 16u32) & 0xFFu32) as u8);
+    _ = push_fifo_byte(fifo, ((word >> 24u32) & 0xFFu32) as u8);
+}
+
+public machine pop_fifo_sample(
+    fifo: @mutable DirectSoundFifo
+) -> u8
+    reaches none
+{
+    transition fifo.count > 0u8 {
+        false -> fifo.current_sample,
+        true -> read_next(fifo)
+    }
+
+    machine read_next(
+        fifo: @mutable DirectSoundFifo
+    ) -> u8
+        requires fifo.count > 0u8
+        reaches none
+    {
+        let slot: u64 = (fifo.read_index & 31u8) as u64;
+        let sample: u8 = fifo.buffer[slot];
+        fifo.read_index = (fifo.read_index +% 1u8) & 31u8;
+        fifo.count = fifo.count - 1u8;
+        fifo.current_sample = sample;
+        sample
+    }
+}
+
+machine create_square_state(
+) -> PsgSquareState
+    reaches none
+{
+    PsgSquareState {
+        enabled: false,
+        duty_step: 0u8,
+        freq_timer: 0i32,
+        volume: 0u8,
+        env_timer: 0u8,
+        length_counter: 0u8,
+        sweep_shadow: 0u16,
+        sweep_timer: 0u8
+    }
+}
+
+machine create_wave_state(
+) -> PsgWaveState
+    reaches none
+{
+    PsgWaveState {
+        enabled: false,
+        sample_index: 0u8,
+        freq_timer: 0i32,
+        length_counter: 0u16
+    }
+}
+
+machine create_noise_state(
+) -> PsgNoiseState
+    reaches none
+{
+    PsgNoiseState {
+        enabled: false,
+        lfsr: 0x7FFFu16,
+        freq_timer: 0i32,
+        volume: 0u8,
+        env_timer: 0u8,
+        length_counter: 0u8
+    }
+}
+
+public machine create_apu(
+) -> GbaApu
+    reaches none
+{
+    GbaApu {
+        soundbias: 0x0200u16,
+        fifo_a: create_fifo(),
+        fifo_b: create_fifo(),
+        ch1: create_square_state(),
+        ch2: create_square_state(),
+        ch3: create_wave_state(),
+        ch4: create_noise_state(),
+        ..
+    }
+}
+
+public machine init_apu(
+    apu: @mutable GbaApu
+)
+    reaches none
+{
+    let fresh: GbaApu = create_apu();
+    apu.sound1cnt_l = fresh.sound1cnt_l;
+    apu.sound1cnt_h = fresh.sound1cnt_h;
+    apu.sound1cnt_x = fresh.sound1cnt_x;
+    apu.sound2cnt_l = fresh.sound2cnt_l;
+    apu.sound2cnt_h = fresh.sound2cnt_h;
+    apu.sound3cnt_l = fresh.sound3cnt_l;
+    apu.sound3cnt_h = fresh.sound3cnt_h;
+    apu.sound3cnt_x = fresh.sound3cnt_x;
+    apu.sound4cnt_l = fresh.sound4cnt_l;
+    apu.sound4cnt_h = fresh.sound4cnt_h;
+    apu.soundcnt_l = fresh.soundcnt_l;
+    apu.soundcnt_h = fresh.soundcnt_h;
+    apu.soundcnt_x = fresh.soundcnt_x;
+    apu.soundbias = fresh.soundbias;
+    apu.wave_ram = fresh.wave_ram;
+    apu.fifo_a = fresh.fifo_a;
+    apu.fifo_b = fresh.fifo_b;
+    apu.ch1 = fresh.ch1;
+    apu.ch2 = fresh.ch2;
+    apu.ch3 = fresh.ch3;
+    apu.ch4 = fresh.ch4;
+    apu.frame_seq_tick = 0u8;
+    apu.frame_seq_samples = 0u8;
+    apu.last_sync_cycle = 0u64;
+    apu.audio_read_frame = 0u32;
+    apu.audio_write_frame = 0u32;
+    apu.audio_frame_count = 0u32;
+    apu.total_samples_generated = 0u64;
+}
+
+machine update_soundcnt_x_status(
+    apu: @mutable GbaApu
+)
+    reaches none
+{
+    let master_bit: u16 = apu.soundcnt_x & SOUNDCNT_X_MASTER_ENABLE;
+    let b0: u16 = match apu.ch1.enabled {
+        true -> 0x0001u16,
+        false -> 0u16
+    };
+    let b1: u16 = match apu.ch2.enabled {
+        true -> 0x0002u16,
+        false -> 0u16
+    };
+    let b2: u16 = match apu.ch3.enabled {
+        true -> 0x0004u16,
+        false -> 0u16
+    };
+    let b3: u16 = match apu.ch4.enabled {
+        true -> 0x0008u16,
+        false -> 0u16
+    };
+    apu.soundcnt_x = master_bit | b0 | b1 | b2 | b3;
+}
+
+machine square_period_cycles(
+    freq11: u16
+) -> i32
+    ensures result >= 16i32
+    reaches none
+{
+    let masked: u32 = (freq11 & 0x07FFu16) as u32;
+    let steps: u32 = 2048u32 - masked;
+    (steps *% 16u32) as i32
+}
+
+machine wave_period_cycles(
+    rate11: u16
+) -> i32
+    ensures result >= 8i32
+    reaches none
+{
+    let masked: u32 = (rate11 & 0x07FFu16) as u32;
+    let steps: u32 = 2048u32 - masked;
+    (steps *% 8u32) as i32
+}
+
+machine u8_as_signed_i32(
+    byte_val: u8
+) -> i32
+    reaches none
+{
+    let v: i32 = byte_val as i32;
+    transition byte_val >= 128u8 {
+        true -> v -% 256i32,
+        false -> v
+    }
+}
+
+machine pow2_u32_13(
+    shift: u32
+) -> u32
+    ensures result >= 1u32 && result <= 8192u32
+    reaches none
+{
+    transition shift {
+        0u32 -> 1u32,
+        1u32 -> 2u32,
+        2u32 -> 4u32,
+        3u32 -> 8u32,
+        4u32 -> 16u32,
+        5u32 -> 32u32,
+        6u32 -> 64u32,
+        7u32 -> 128u32,
+        8u32 -> 256u32,
+        9u32 -> 512u32,
+        10u32 -> 1024u32,
+        11u32 -> 2048u32,
+        12u32 -> 4096u32,
+        _ -> 8192u32
+    }
+}
+
+machine noise_period_cycles(
+    cnt_h: u16
+) -> i32
+    ensures result >= 32i32
+    reaches none
+{
+    let r: u32 = (cnt_h & 7u16) as u32;
+    let s: u32 = ((cnt_h >> 4u16) & 0xFu16) as u32;
+    let base: u32 = match r == 0u32 {
+        true -> 32u32,
+        false -> r * 64u32
+    };
+    let mult: u32 = pow2_u32_13(s);
+    let raw_period: i32 = (base * mult) as i32;
+    transition raw_period < 32i32 {
+        true -> 32i32,
+        false -> raw_period
+    }
+}
+
+// ============================================================================
+// PSG & Sound Control MMIO Write Handlers
+// ============================================================================
+
+public machine write_sound1cnt_l(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound1cnt_l = value & 0x007Fu16;
+}
+
+public machine write_sound1cnt_h(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound1cnt_h = value;
+    let len_val: u8 = (value & 0x3Fu16) as u8;
+    apu.ch1.length_counter = 64u8 - len_val;
+    let dac_on: bool8 = (value & 0xF800u16) != 0u16;
+    let _off: bool8 = match dac_on {
+        true -> false,
+        false -> disable_ch1(apu)
+    };
+
+    machine disable_ch1(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        apu.ch1.enabled = false;
+        update_soundcnt_x_status(apu);
+        true
+    }
+}
+
+public machine write_sound1cnt_x(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound1cnt_x = value & 0xC7FFu16;
+    let trigger: bool8 = (value & 0x8000u16) != 0u16;
+    transition trigger {
+        false -> {},
+        true -> trigger_ch1(apu, value)
+    }
+
+    machine trigger_ch1(
+        apu: @mutable GbaApu,
+        value: u16
+    )
+        reaches none
+    {
+        let dac_on: bool8 = (apu.sound1cnt_h & 0xF800u16) != 0u16;
+        apu.ch1.enabled = dac_on;
+        let cur_len: u8 = apu.ch1.length_counter;
+        apu.ch1.length_counter = match cur_len == 0u8 {
+            true -> 64u8,
+            false -> cur_len
+        };
+        let freq11: u16 = value & 0x07FFu16;
+        apu.ch1.freq_timer = square_period_cycles(freq11);
+        apu.ch1.volume = ((apu.sound1cnt_h >> 12u16) & 0xFu16) as u8;
+        let env_p: u8 = ((apu.sound1cnt_h >> 8u16) & 7u16) as u8;
+        apu.ch1.env_timer = match env_p == 0u8 {
+            true -> 8u8,
+            false -> env_p
+        };
+        apu.ch1.sweep_shadow = freq11;
+        let sw_p: u8 = ((apu.sound1cnt_l >> 4u16) & 7u16) as u8;
+        apu.ch1.sweep_timer = match sw_p == 0u8 {
+            true -> 8u8,
+            false -> sw_p
+        };
+        update_soundcnt_x_status(apu);
+    }
+}
+
+public machine write_sound2cnt_l(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound2cnt_l = value;
+    let len_val: u8 = (value & 0x3Fu16) as u8;
+    apu.ch2.length_counter = 64u8 - len_val;
+    let dac_on: bool8 = (value & 0xF800u16) != 0u16;
+    let _off: bool8 = match dac_on {
+        true -> false,
+        false -> disable_ch2(apu)
+    };
+
+    machine disable_ch2(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        apu.ch2.enabled = false;
+        update_soundcnt_x_status(apu);
+        true
+    }
+}
+
+public machine write_sound2cnt_h(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound2cnt_h = value & 0xC7FFu16;
+    let trigger: bool8 = (value & 0x8000u16) != 0u16;
+    transition trigger {
+        false -> {},
+        true -> trigger_ch2(apu, value)
+    }
+
+    machine trigger_ch2(
+        apu: @mutable GbaApu,
+        value: u16
+    )
+        reaches none
+    {
+        let dac_on: bool8 = (apu.sound2cnt_l & 0xF800u16) != 0u16;
+        apu.ch2.enabled = dac_on;
+        let cur_len: u8 = apu.ch2.length_counter;
+        apu.ch2.length_counter = match cur_len == 0u8 {
+            true -> 64u8,
+            false -> cur_len
+        };
+        apu.ch2.freq_timer = square_period_cycles(value & 0x07FFu16);
+        apu.ch2.volume = ((apu.sound2cnt_l >> 12u16) & 0xFu16) as u8;
+        let env_p: u8 = ((apu.sound2cnt_l >> 8u16) & 7u16) as u8;
+        apu.ch2.env_timer = match env_p == 0u8 {
+            true -> 8u8,
+            false -> env_p
+        };
+        update_soundcnt_x_status(apu);
+    }
+}
+
+public machine write_sound3cnt_l(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound3cnt_l = value & 0x00E0u16;
+    let dac_on: bool8 = (value & 0x0080u16) != 0u16;
+    let _off: bool8 = match dac_on {
+        true -> false,
+        false -> disable_ch3(apu)
+    };
+
+    machine disable_ch3(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        apu.ch3.enabled = false;
+        update_soundcnt_x_status(apu);
+        true
+    }
+}
+
+public machine write_sound3cnt_h(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound3cnt_h = value & 0xE0FFu16;
+    let len_val: u16 = value & 0x00FFu16;
+    apu.ch3.length_counter = 256u16 - len_val;
+}
+
+public machine write_sound3cnt_x(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound3cnt_x = value & 0xC7FFu16;
+    let trigger: bool8 = (value & 0x8000u16) != 0u16;
+    transition trigger {
+        false -> {},
+        true -> trigger_ch3(apu, value)
+    }
+
+    machine trigger_ch3(
+        apu: @mutable GbaApu,
+        value: u16
+    )
+        reaches none
+    {
+        let dac_on: bool8 = (apu.sound3cnt_l & 0x0080u16) != 0u16;
+        apu.ch3.enabled = dac_on;
+        let cur_len: u16 = apu.ch3.length_counter;
+        apu.ch3.length_counter = match cur_len == 0u16 {
+            true -> 256u16,
+            false -> cur_len
+        };
+        apu.ch3.sample_index = 0u8;
+        apu.ch3.freq_timer = wave_period_cycles(value & 0x07FFu16);
+        update_soundcnt_x_status(apu);
+    }
+}
+
+public machine write_sound4cnt_l(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound4cnt_l = value & 0xFF3Fu16;
+    let len_val: u8 = (value & 0x3Fu16) as u8;
+    apu.ch4.length_counter = 64u8 - len_val;
+    let dac_on: bool8 = (value & 0xF800u16) != 0u16;
+    let _off: bool8 = match dac_on {
+        true -> false,
+        false -> disable_ch4(apu)
+    };
+
+    machine disable_ch4(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        apu.ch4.enabled = false;
+        update_soundcnt_x_status(apu);
+        true
+    }
+}
+
+public machine write_sound4cnt_h(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    apu.sound4cnt_h = value & 0xC0FFu16;
+    let trigger: bool8 = (value & 0x8000u16) != 0u16;
+    transition trigger {
+        false -> {},
+        true -> trigger_ch4(apu, value)
+    }
+
+    machine trigger_ch4(
+        apu: @mutable GbaApu,
+        value: u16
+    )
+        reaches none
+    {
+        let dac_on: bool8 = (apu.sound4cnt_l & 0xF800u16) != 0u16;
+        apu.ch4.enabled = dac_on;
+        let cur_len: u8 = apu.ch4.length_counter;
+        apu.ch4.length_counter = match cur_len == 0u8 {
+            true -> 64u8,
+            false -> cur_len
+        };
+        apu.ch4.lfsr = match (value & 0x0008u16) != 0u16 {
+            true -> 0x007Fu16,
+            false -> 0x7FFFu16
+        };
+        apu.ch4.freq_timer = noise_period_cycles(value);
+        apu.ch4.volume = ((apu.sound4cnt_l >> 12u16) & 0xFu16) as u8;
+        let env_p: u8 = ((apu.sound4cnt_l >> 8u16) & 7u16) as u8;
+        apu.ch4.env_timer = match env_p == 0u8 {
+            true -> 8u8,
+            false -> env_p
+        };
+        update_soundcnt_x_status(apu);
+    }
+}
+
+public machine write_soundcnt_h(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    let _reset_a: bool8 = match (value & SOUNDCNT_H_FIFO_A_RESET) != 0u16 {
+        true -> do_reset_a(apu),
+        false -> false
+    };
+    let _reset_b: bool8 = match (value & SOUNDCNT_H_FIFO_B_RESET) != 0u16 {
+        true -> do_reset_b(apu),
+        false -> false
+    };
+    // Reset bits 11 and 15 are write-only strobes.
+    apu.soundcnt_h = value & 0x770Fu16;
+
+    machine do_reset_a(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        reset_fifo(@mutable apu.fifo_a);
+        true
+    }
+
+    machine do_reset_b(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        reset_fifo(@mutable apu.fifo_b);
+        true
+    }
+}
+
+public machine write_soundcnt_x(
+    apu: @mutable GbaApu,
+    value: u16
+)
+    reaches none
+{
+    let master_on: bool8 = (value & SOUNDCNT_X_MASTER_ENABLE) != 0u16;
+    transition master_on {
+        true -> enable_master(apu),
+        false -> disable_master(apu)
+    }
+
+    machine enable_master(
+        apu: @mutable GbaApu
+    )
+        reaches none
+    {
+        apu.soundcnt_x = (apu.soundcnt_x & 0x000Fu16) | SOUNDCNT_X_MASTER_ENABLE;
+    }
+
+    machine disable_master(
+        apu: @mutable GbaApu
+    )
+        reaches none
+    {
+        apu.sound1cnt_l = 0u16;
+        apu.sound1cnt_h = 0u16;
+        apu.sound1cnt_x = 0u16;
+        apu.sound2cnt_l = 0u16;
+        apu.sound2cnt_h = 0u16;
+        apu.sound3cnt_l = 0u16;
+        apu.sound3cnt_h = 0u16;
+        apu.sound3cnt_x = 0u16;
+        apu.sound4cnt_l = 0u16;
+        apu.sound4cnt_h = 0u16;
+        apu.soundcnt_l = 0u16;
+        apu.soundcnt_x = 0u16;
+        apu.ch1 = create_square_state();
+        apu.ch2 = create_square_state();
+        apu.ch3 = create_wave_state();
+        apu.ch4 = create_noise_state();
+    }
+}
+
+// ============================================================================
+// Direct Sound FIFO Timer Clocking & DMA Trigger
+// ============================================================================
+
+public machine on_timer_overflow(
+    apu: @mutable GbaApu,
+    timer_index: u64,
+    overflow_count: u32,
+    dma: @mutable |dma|::GbaDma
+) -> bool8
+    reaches none
+{
+    let master_on: bool8 = (apu.soundcnt_x & SOUNDCNT_X_MASTER_ENABLE) != 0u16;
+    transition master_on && (overflow_count > 0u32) {
+        false -> false,
+        true -> service_fifos(apu, timer_index, overflow_count, dma)
+    }
+
+    machine service_fifos(
+        apu: @mutable GbaApu,
+        timer_index: u64,
+        overflow_count: u32,
+        dma: @mutable |dma|::GbaDma
+    ) -> bool8
+        reaches none
+    {
+        let fifo_a_timer: u64 = match (apu.soundcnt_h & SOUNDCNT_H_FIFO_A_TIMER) != 0u16 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let fifo_b_timer: u64 = match (apu.soundcnt_h & SOUNDCNT_H_FIFO_B_TIMER) != 0u16 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let dma_a: bool8 = match fifo_a_timer == timer_index {
+            true -> clock_fifo(@mutable apu.fifo_a, overflow_count, |dma|::DmaTriggerKind::SoundFifoA, dma),
+            false -> false
+        };
+        let dma_b: bool8 = match fifo_b_timer == timer_index {
+            true -> clock_fifo(@mutable apu.fifo_b, overflow_count, |dma|::DmaTriggerKind::SoundFifoB, dma),
+            false -> false
+        };
+        dma_a || dma_b
+    }
+
+    machine clock_fifo(
+        fifo: @mutable DirectSoundFifo,
+        overflow_count: u32,
+        trigger: |dma|::DmaTriggerKind,
+        dma: @mutable |dma|::GbaDma
+    ) -> bool8
+        reaches none
+    {
+        let pops: u32 = match overflow_count > 32u32 {
+            true -> 32u32,
+            false -> overflow_count
+        };
+        pop_n(fifo, pops);
+        transition fifo.count <= FIFO_DMA_THRESHOLD {
+            true -> |dma|::trigger_dma_timing(dma, trigger),
+            false -> false
+        }
+    }
+
+    machine pop_n(
+        fifo: @mutable DirectSoundFifo,
+        remaining: u32
+    )
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u32 {
+            true -> {},
+            false -> pop_once(fifo, remaining - 1u32)
+        }
+    }
+
+    machine pop_once(
+        fifo: @mutable DirectSoundFifo,
+        next_remaining: u32
+    )
+        terminates by next_remaining
+        reaches none
+    {
+        _ = pop_fifo_sample(fifo);
+        pop_n(fifo, next_remaining);
+    }
+}
+
+// ============================================================================
+// Stereo 16-bit PCM Synthesizer (32,768 Hz = 512 master cycles / stereo frame)
+// ============================================================================
+
+machine duty_high(
+    duty: u16,
+    step: u8
+) -> bool8
+    reaches none
+{
+    let s: u8 = step & 7u8;
+    transition duty & 3u16 {
+        0u16 -> s == 7u8,
+        1u16 -> (s == 0u8) || (s == 7u8),
+        2u16 -> (s >= 4u8) && (s <= 7u8),
+        _ -> (s != 0u8) && (s != 7u8)
+    }
+}
+
+machine step_psg_square(
+    ch: @mutable PsgSquareState,
+    duty_reg: u16,
+    freq_reg: u16
+) -> i32
+    reaches none
+{
+    transition ch.enabled {
+        false -> 0i32,
+        true -> advance_and_sample(ch, duty_reg, freq_reg)
+    }
+
+    machine advance_and_sample(
+        ch: @mutable PsgSquareState,
+        duty_reg: u16,
+        freq_reg: u16
+    ) -> i32
+        reaches none
+    {
+        let period: i32 = square_period_cycles(freq_reg & 0x07FFu16);
+        let next_t: i32 = ch.freq_timer -% 512i32;
+        advance_timer(ch, next_t, period, 32u32);
+        let duty: u16 = (duty_reg >> 6u16) & 3u16;
+        let vol: i32 = ch.volume as i32;
+        let high_out: bool8 = duty_high(duty, ch.duty_step);
+        transition high_out {
+            true -> vol,
+            false -> 0i32 -% vol
+        }
+    }
+
+    machine advance_timer(
+        ch: @mutable PsgSquareState,
+        timer_val: i32,
+        period: i32,
+        budget: u32
+    )
+        terminates by budget
+        reaches none
+    {
+        transition (timer_val > 0i32) || (budget == 0u32) {
+            true -> store_timer(ch, timer_val),
+            false -> wrap_once(ch, timer_val +% period, period, budget - 1u32)
+        }
+    }
+
+    machine store_timer(
+        ch: @mutable PsgSquareState,
+        timer_val: i32
+    )
+        reaches none
+    {
+        ch.freq_timer = timer_val;
+    }
+
+    machine wrap_once(
+        ch: @mutable PsgSquareState,
+        next_t: i32,
+        period: i32,
+        next_budget: u32
+    )
+        terminates by next_budget
+        reaches none
+    {
+        ch.duty_step = (ch.duty_step +% 1u8) & 7u8;
+        advance_timer(ch, next_t, period, next_budget);
+    }
+}
+
+machine step_psg_wave(
+    ch: @mutable PsgWaveState,
+    cnt_l: u16,
+    cnt_h: u16,
+    cnt_x: u16,
+    wave_ram: @[u8; 16]
+) -> i32
+    reaches none
+{
+    let active: bool8 = ch.enabled && ((cnt_l & 0x0080u16) != 0u16);
+    transition active {
+        false -> 0i32,
+        true -> advance_and_sample(ch, cnt_h, cnt_x, wave_ram)
+    }
+
+    machine advance_and_sample(
+        ch: @mutable PsgWaveState,
+        cnt_h: u16,
+        cnt_x: u16,
+        wave_ram: @[u8; 16]
+    ) -> i32
+        reaches none
+    {
+        let period: i32 = wave_period_cycles(cnt_x & 0x07FFu16);
+        let next_t: i32 = ch.freq_timer -% 512i32;
+        advance_timer(ch, next_t, period, 64u32);
+        let idx: u64 = ((ch.sample_index >> 1u8) & 15u8) as u64;
+        let byte_val: u8 = wave_ram[idx];
+        let nibble: i32 = match (ch.sample_index & 1u8) == 0u8 {
+            true -> ((byte_val >> 4u8) & 0x0Fu8) as i32,
+            false -> (byte_val & 0x0Fu8) as i32
+        };
+        let centered: i32 = (nibble -% 8i32) *% 2i32;
+        let force75: bool8 = (cnt_h & 0x8000u16) != 0u16;
+        let vol_code: u16 = (cnt_h >> 13u16) & 3u16;
+        transition force75 {
+            true -> (centered *% 3i32) >> 2i32,
+            false -> scale_wave(centered, vol_code)
+        }
+    }
+
+    machine scale_wave(
+        centered: i32,
+        vol_code: u16
+    ) -> i32
+        reaches none
+    {
+        transition vol_code {
+            1u16 -> centered,
+            2u16 -> centered >> 1i32,
+            3u16 -> centered >> 2i32,
+            _ -> 0i32
+        }
+    }
+
+    machine advance_timer(
+        ch: @mutable PsgWaveState,
+        timer_val: i32,
+        period: i32,
+        budget: u32
+    )
+        terminates by budget
+        reaches none
+    {
+        transition (timer_val > 0i32) || (budget == 0u32) {
+            true -> store_timer(ch, timer_val),
+            false -> wrap_once(ch, timer_val +% period, period, budget - 1u32)
+        }
+    }
+
+    machine store_timer(
+        ch: @mutable PsgWaveState,
+        timer_val: i32
+    )
+        reaches none
+    {
+        ch.freq_timer = timer_val;
+    }
+
+    machine wrap_once(
+        ch: @mutable PsgWaveState,
+        next_t: i32,
+        period: i32,
+        next_budget: u32
+    )
+        terminates by next_budget
+        reaches none
+    {
+        ch.sample_index = (ch.sample_index +% 1u8) & 31u8;
+        advance_timer(ch, next_t, period, next_budget);
+    }
+}
+
+machine step_psg_noise(
+    ch: @mutable PsgNoiseState,
+    cnt_h: u16
+) -> i32
+    reaches none
+{
+    transition ch.enabled {
+        false -> 0i32,
+        true -> advance_and_sample(ch, cnt_h)
+    }
+
+    machine advance_and_sample(
+        ch: @mutable PsgNoiseState,
+        cnt_h: u16
+    ) -> i32
+        reaches none
+    {
+        let period: i32 = noise_period_cycles(cnt_h);
+        let is_7bit: bool8 = (cnt_h & 0x0008u16) != 0u16;
+        let next_t: i32 = ch.freq_timer -% 512i32;
+        advance_timer(ch, next_t, period, is_7bit, 16u32);
+        let vol: i32 = ch.volume as i32;
+        transition (ch.lfsr & 1u16) == 0u16 {
+            true -> vol,
+            false -> 0i32 -% vol
+        }
+    }
+
+    machine advance_timer(
+        ch: @mutable PsgNoiseState,
+        timer_val: i32,
+        period: i32,
+        is_7bit: bool8,
+        budget: u32
+    )
+        terminates by budget
+        reaches none
+    {
+        transition (timer_val > 0i32) || (budget == 0u32) {
+            true -> store_timer(ch, timer_val),
+            false -> clock_lfsr(ch, timer_val +% period, period, is_7bit, budget - 1u32)
+        }
+    }
+
+    machine store_timer(
+        ch: @mutable PsgNoiseState,
+        timer_val: i32
+    )
+        reaches none
+    {
+        ch.freq_timer = timer_val;
+    }
+
+    machine clock_lfsr(
+        ch: @mutable PsgNoiseState,
+        next_t: i32,
+        period: i32,
+        is_7bit: bool8,
+        next_budget: u32
+    )
+        terminates by next_budget
+        reaches none
+    {
+        let cur: u16 = ch.lfsr;
+        let xor_bit: u16 = (cur ^ (cur >> 1u16)) & 1u16;
+        let shifted: u16 = (cur >> 1u16) | (xor_bit << 14u16);
+        let updated: u16 = match is_7bit {
+            true -> (shifted & (0xFFFFu16 ^ 0x0040u16)) | (xor_bit << 6u16),
+            false -> shifted
+        };
+        ch.lfsr = updated;
+        advance_timer(ch, next_t, period, is_7bit, next_budget);
+    }
+}
+
+// 512 Hz Frame Sequencer (runs once every 64 stereo samples = 32,768 cycles).
+machine tick_frame_sequencer(
+    apu: @mutable GbaApu
+)
+    reaches none
+{
+    let step: u8 = apu.frame_seq_tick & 7u8;
+    apu.frame_seq_tick = (step +% 1u8) & 7u8;
+    let clock_len: bool8 = (step & 1u8) == 0u8;
+    let clock_sweep: bool8 = (step == 2u8) || (step == 6u8);
+    let clock_env: bool8 = step == 7u8;
+
+    let _l: bool8 = match clock_len {
+        true -> run_lengths(apu),
+        false -> false
+    };
+    let _s: bool8 = match clock_sweep {
+        true -> run_ch1_sweep(apu),
+        false -> false
+    };
+    let _e: bool8 = match clock_env {
+        true -> run_envelopes(apu),
+        false -> false
+    };
+    update_soundcnt_x_status(apu);
+
+    machine run_lengths(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        tick_len_u8(@mutable apu.ch1.length_counter, @mutable apu.ch1.enabled, (apu.sound1cnt_x & 0x4000u16) != 0u16);
+        tick_len_u8(@mutable apu.ch2.length_counter, @mutable apu.ch2.enabled, (apu.sound2cnt_h & 0x4000u16) != 0u16);
+        tick_len_u16(@mutable apu.ch3.length_counter, @mutable apu.ch3.enabled, (apu.sound3cnt_x & 0x4000u16) != 0u16);
+        tick_len_u8(@mutable apu.ch4.length_counter, @mutable apu.ch4.enabled, (apu.sound4cnt_h & 0x4000u16) != 0u16);
+        true
+    }
+
+    machine tick_len_u8(
+        counter: @mutable u8,
+        enabled: @mutable bool8,
+        len_enable: bool8
+    )
+        reaches none
+    {
+        transition len_enable && ($counter > 0u8) {
+            false -> {},
+            true -> dec_u8(counter, enabled)
+        }
+
+        machine dec_u8(
+            counter: @mutable u8,
+            enabled: @mutable bool8
+        )
+            requires $counter > 0u8
+            reaches none
+        {
+            let next_v: u8 = $counter - 1u8;
+            $counter = next_v;
+            let keep_en: bool8 = $enabled;
+            $enabled = match next_v == 0u8 {
+                true -> false,
+                false -> keep_en
+            };
+        }
+    }
+
+    machine tick_len_u16(
+        counter: @mutable u16,
+        enabled: @mutable bool8,
+        len_enable: bool8
+    )
+        reaches none
+    {
+        transition len_enable && ($counter > 0u16) {
+            false -> {},
+            true -> dec_u16(counter, enabled)
+        }
+
+        machine dec_u16(
+            counter: @mutable u16,
+            enabled: @mutable bool8
+        )
+            requires $counter > 0u16
+            reaches none
+        {
+            let next_v: u16 = $counter - 1u16;
+            $counter = next_v;
+            let keep_en: bool8 = $enabled;
+            $enabled = match next_v == 0u16 {
+                true -> false,
+                false -> keep_en
+            };
+        }
+    }
+
+    machine run_ch1_sweep(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        let sw_period: u8 = ((apu.sound1cnt_l >> 4u16) & 7u16) as u8;
+        let sw_shift: u16 = apu.sound1cnt_l & 7u16;
+        transition apu.ch1.enabled && (sw_period > 0u8) && (sw_shift > 0u16) {
+            false -> false,
+            true -> step_sweep(apu, sw_period, sw_shift)
+        }
+
+        machine step_sweep(
+            apu: @mutable GbaApu,
+            sw_period: u8,
+            sw_shift: u16
+        ) -> bool8
+            reaches none
+        {
+            let next_t: u8 = match apu.ch1.sweep_timer > 0u8 {
+                true -> apu.ch1.sweep_timer - 1u8,
+                false -> 0u8
+            };
+            transition next_t > 0u8 {
+                true -> save_sw_timer(apu, next_t),
+                false -> apply_sweep(apu, sw_period, sw_shift)
+            }
+        }
+
+        machine save_sw_timer(
+            apu: @mutable GbaApu,
+            t: u8
+        ) -> bool8
+            reaches none
+        {
+            apu.ch1.sweep_timer = t;
+            true
+        }
+
+        machine apply_sweep(
+            apu: @mutable GbaApu,
+            sw_period: u8,
+            sw_shift: u16
+        ) -> bool8
+            reaches none
+        {
+            apu.ch1.sweep_timer = sw_period;
+            let shift_amt: u16 = sw_shift & 7u16;
+            let delta: u16 = apu.ch1.sweep_shadow >> shift_amt;
+            let negate: bool8 = (apu.sound1cnt_l & 0x0008u16) != 0u16;
+            let next_freq: u16 = match negate {
+                true -> apu.ch1.sweep_shadow -% delta,
+                false -> apu.ch1.sweep_shadow +% delta
+            };
+            transition (!negate) && (next_freq > 2047u16) {
+                true -> overflow_disable(apu),
+                false -> commit_freq(apu, next_freq & 0x07FFu16)
+            }
+        }
+
+        machine overflow_disable(
+            apu: @mutable GbaApu
+        ) -> bool8
+            reaches none
+        {
+            apu.ch1.enabled = false;
+            true
+        }
+
+        machine commit_freq(
+            apu: @mutable GbaApu,
+            f: u16
+        ) -> bool8
+            reaches none
+        {
+            apu.ch1.sweep_shadow = f;
+            apu.sound1cnt_x = (apu.sound1cnt_x & 0xF800u16) | f;
+            true
+        }
+    }
+
+    machine run_envelopes(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        tick_env(@mutable apu.ch1.volume, @mutable apu.ch1.env_timer, apu.ch1.enabled, apu.sound1cnt_h);
+        tick_env(@mutable apu.ch2.volume, @mutable apu.ch2.env_timer, apu.ch2.enabled, apu.sound2cnt_l);
+        tick_env(@mutable apu.ch4.volume, @mutable apu.ch4.env_timer, apu.ch4.enabled, apu.sound4cnt_l);
+        true
+    }
+
+    machine tick_env(
+        vol: @mutable u8,
+        timer: @mutable u8,
+        enabled: bool8,
+        reg: u16
+    )
+        reaches none
+    {
+        let period: u8 = ((reg >> 8u16) & 7u16) as u8;
+        transition enabled && (period > 0u8) {
+            false -> {},
+            true -> step_env(vol, timer, period, (reg & 0x0800u16) != 0u16)
+        }
+
+        machine step_env(
+            vol: @mutable u8,
+            timer: @mutable u8,
+            period: u8,
+            increase: bool8
+        )
+            reaches none
+        {
+            let cur_t: u8 = $timer;
+            let next_t: u8 = match cur_t > 0u8 {
+                true -> cur_t - 1u8,
+                false -> 0u8
+            };
+            transition next_t > 0u8 {
+                true -> store_t(timer, next_t),
+                false -> adjust_vol(vol, timer, period, increase)
+            }
+        }
+
+        machine store_t(
+            timer: @mutable u8,
+            next_t: u8
+        )
+            reaches none
+        {
+            $timer = next_t;
+        }
+
+        machine adjust_vol(
+            vol: @mutable u8,
+            timer: @mutable u8,
+            period: u8,
+            increase: bool8
+        )
+            reaches none
+        {
+            $timer = period;
+            let cur_v: u8 = $vol;
+            let next_v: u8 = match increase {
+                true ->
+                    match cur_v < 15u8 {
+                        true -> cur_v + 1u8,
+                        false -> cur_v
+                    },
+                false ->
+                    match cur_v > 0u8 {
+                        true -> cur_v - 1u8,
+                        false -> cur_v
+                    }
+            };
+            $vol = next_v;
+        }
+    }
+}
+
+machine clamp_i32_to_i16(
+    sample: i32
+) -> i16
+    reaches none
+{
+    transition {
+        sample > 32767i32 -> 32767i16,
+        sample < -32768i32 -> -32768i16,
+        _ -> sample as i16
+    }
+}
+
+machine push_stereo_frame(
+    apu: @mutable GbaApu,
+    left: i16,
+    right: i16
+)
+    reaches none
+{
+    let w_idx: u64 = ((apu.audio_write_frame & AUDIO_RING_FRAME_MASK) as u64) * 2u64;
+    apu.audio_ring[w_idx] = left;
+    apu.audio_ring[w_idx + 1u64] = right;
+    apu.audio_write_frame = (apu.audio_write_frame +% 1u32) & AUDIO_RING_FRAME_MASK;
+    let is_full: bool8 = apu.audio_frame_count >= (AUDIO_RING_FRAMES as u32);
+    apu.audio_read_frame = match is_full {
+        true -> (apu.audio_read_frame +% 1u32) & AUDIO_RING_FRAME_MASK,
+        false -> apu.audio_read_frame
+    };
+    apu.audio_frame_count = match is_full {
+        true -> AUDIO_RING_FRAMES as u32,
+        false -> apu.audio_frame_count +% 1u32
+    };
+    apu.total_samples_generated = apu.total_samples_generated +% 1u64;
+}
+
+machine synthesize_one_stereo_frame(
+    apu: @mutable GbaApu
+)
+    reaches none
+{
+    let master_on: bool8 = (apu.soundcnt_x & SOUNDCNT_X_MASTER_ENABLE) != 0u16;
+    transition master_on {
+        false -> push_stereo_frame(apu, 0i16, 0i16),
+        true -> mix_active(apu)
+    }
+
+    machine mix_active(
+        apu: @mutable GbaApu
+    )
+        reaches none
+    {
+        // Tick 512 Hz frame sequencer once every 64 stereo samples (32,768 master cycles).
+        let seq_samples: u8 = apu.frame_seq_samples +% 1u8;
+        let _seq: bool8 = match seq_samples >= 64u8 {
+            true -> fire_seq(apu),
+            false -> save_seq(apu, seq_samples)
+        };
+
+        let any_psg: bool8 = apu.ch1.enabled || apu.ch2.enabled || apu.ch3.enabled || apu.ch4.enabled;
+        let sc_h: u16 = apu.soundcnt_h;
+
+        // Direct Sound FIFO A & B: signed 8-bit PCM (-128..+127) with 50%/100% volume & L/R routing.
+        let raw_a: i32 = u8_as_signed_i32(apu.fifo_a.current_sample);
+        let raw_b: i32 = u8_as_signed_i32(apu.fifo_b.current_sample);
+        let scaled_a: i32 = match (sc_h & 0x0004u16) != 0u16 {
+            true -> raw_a *% 64i32,
+            false -> raw_a *% 32i32
+        };
+        let scaled_b: i32 = match (sc_h & 0x0008u16) != 0u16 {
+            true -> raw_b *% 64i32,
+            false -> raw_b *% 32i32
+        };
+
+        let ds_r: i32 = (
+            match (sc_h & 0x0100u16) != 0u16 {
+                true -> scaled_a,
+                false -> 0i32
+            }
+        ) +% (
+            match (sc_h & 0x1000u16) != 0u16 {
+                true -> scaled_b,
+                false -> 0i32
+            }
+        );
+        let ds_l: i32 = (
+            match (sc_h & 0x0200u16) != 0u16 {
+                true -> scaled_a,
+                false -> 0i32
+            }
+        ) +% (
+            match (sc_h & 0x2000u16) != 0u16 {
+                true -> scaled_b,
+                false -> 0i32
+            }
+        );
+
+        let ds_l16: i16 = clamp_i32_to_i16(ds_l);
+        let ds_r16: i16 = clamp_i32_to_i16(ds_r);
+
+        transition any_psg {
+            false -> push_stereo_frame(apu, ds_l16, ds_r16),
+            true -> mix_with_psg(apu, sc_h, ds_l, ds_r)
+        }
+    }
+
+    machine mix_with_psg(
+        apu: @mutable GbaApu,
+        sc_h: u16,
+        ds_l: i32,
+        ds_r: i32
+    )
+        reaches none
+    {
+        let s1: i32 = match apu.ch1.enabled {
+            true -> step_psg_square(@mutable apu.ch1, apu.sound1cnt_h, apu.sound1cnt_x),
+            false -> 0i32
+        };
+        let s2: i32 = match apu.ch2.enabled {
+            true -> step_psg_square(@mutable apu.ch2, apu.sound2cnt_l, apu.sound2cnt_h),
+            false -> 0i32
+        };
+        let s3: i32 = match apu.ch3.enabled {
+            true -> step_psg_wave(@mutable apu.ch3, apu.sound3cnt_l, apu.sound3cnt_h, apu.sound3cnt_x, @apu.wave_ram),
+            false -> 0i32
+        };
+        let s4: i32 = match apu.ch4.enabled {
+            true -> step_psg_noise(@mutable apu.ch4, apu.sound4cnt_h),
+            false -> 0i32
+        };
+
+        let sc_l: u16 = apu.soundcnt_l;
+        let psg_r_raw: i32 = (
+            match (sc_l & 0x0100u16) != 0u16 {
+                true -> s1,
+                false -> 0i32
+            }
+        ) +% (
+            match (sc_l & 0x0200u16) != 0u16 {
+                true -> s2,
+                false -> 0i32
+            }
+        ) +% (
+            match (sc_l & 0x0400u16) != 0u16 {
+                true -> s3,
+                false -> 0i32
+            }
+        ) +% (
+            match (sc_l & 0x0800u16) != 0u16 {
+                true -> s4,
+                false -> 0i32
+            }
+        );
+        let psg_l_raw: i32 = (
+            match (sc_l & 0x1000u16) != 0u16 {
+                true -> s1,
+                false -> 0i32
+            }
+        ) +% (
+            match (sc_l & 0x2000u16) != 0u16 {
+                true -> s2,
+                false -> 0i32
+            }
+        ) +% (
+            match (sc_l & 0x4000u16) != 0u16 {
+                true -> s3,
+                false -> 0i32
+            }
+        ) +% (
+            match (sc_l & 0x8000u16) != 0u16 {
+                true -> s4,
+                false -> 0i32
+            }
+        );
+
+        let master_r: i32 = ((sc_l & 7u16) as i32) +% 1i32;
+        let master_l: i32 = (((sc_l >> 4u16) & 7u16) as i32) +% 1i32;
+        let psg_shift: i32 = match sc_h & 3u16 {
+            0u16 -> 2i32,
+            1u16 -> 1i32,
+            _ -> 0i32
+        };
+        let psg_l: i32 = ((psg_l_raw *% master_l) *% 16i32) >> psg_shift;
+        let psg_r: i32 = ((psg_r_raw *% master_r) *% 16i32) >> psg_shift;
+
+        let mixed_l: i16 = clamp_i32_to_i16(psg_l +% ds_l);
+        let mixed_r: i16 = clamp_i32_to_i16(psg_r +% ds_r);
+        push_stereo_frame(apu, mixed_l, mixed_r);
+    }
+
+    machine fire_seq(
+        apu: @mutable GbaApu
+    ) -> bool8
+        reaches none
+    {
+        apu.frame_seq_samples = 0u8;
+        tick_frame_sequencer(apu);
+        true
+    }
+
+    machine save_seq(
+        apu: @mutable GbaApu,
+        count: u8
+    ) -> bool8
+        reaches none
+    {
+        apu.frame_seq_samples = count;
+        false
+    }
+}
+
+// Advance APU audio synthesis up to `target_cycle`, generating one stereo
+// 16-bit PCM sample frame every 512 master cycles (32,768 Hz).
+public machine sync_apu(
+    apu: @mutable GbaApu,
+    target_cycle: u64
+)
+    reaches none
+{
+    transition target_cycle > apu.last_sync_cycle {
+        false -> {},
+        true -> run_samples(apu, (target_cycle - apu.last_sync_cycle) / APU_CYCLES_PER_SAMPLE)
+    }
+
+    machine run_samples(
+        apu: @mutable GbaApu,
+        sample_count: u64
+    )
+        reaches none
+    {
+        transition sample_count == 0u64 {
+            true -> {},
+            false -> emit_bounded(apu, sample_count)
+        }
+    }
+
+    machine emit_bounded(
+        apu: @mutable GbaApu,
+        sample_count: u64
+    )
+        reaches none
+    {
+        // Advance `last_sync_cycle` by the exact multiple of 512 cycles consumed.
+        apu.last_sync_cycle = apu.last_sync_cycle +% (sample_count *% APU_CYCLES_PER_SAMPLE);
+        let capped: u64 = match sample_count > AUDIO_RING_FRAMES {
+            true -> AUDIO_RING_FRAMES,
+            false -> sample_count
+        };
+        synth_loop(apu, capped);
+    }
+
+    machine synth_loop(
+        apu: @mutable GbaApu,
+        remaining: u64
+    )
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> {},
+            false -> synth_one(apu, remaining - 1u64)
+        }
+    }
+
+    machine synth_one(
+        apu: @mutable GbaApu,
+        next_remaining: u64
+    )
+        terminates by next_remaining
+        reaches none
+    {
+        synthesize_one_stereo_frame(apu);
+        synth_loop(apu, next_remaining);
+    }
+}
+
+public machine available_audio_frames(
+    apu: @GbaApu
+) -> u64
+    reaches none
+{
+    apu.audio_frame_count as u64
+}
+
+// Drain interleaved stereo signed 16-bit PCM samples (`[L0, R0, L1, R1, ...]`)
+// from `apu` into `out_pcm_i16`. Returns the number of `i16` samples written
+// (always an even multiple of 2, ready to pass straight to `{audio}/pcm.omg`).
+public machine drain_audio_samples(
+    apu: @mutable GbaApu,
+    out_pcm_i16: @mutable [i16]
+) -> u64
+    ensures result <= out_pcm_i16.length
+    reaches none
+{
+    let avail_frames: u64 = apu.audio_frame_count as u64;
+    copy_frames(apu, out_pcm_i16, 0u64, avail_frames)
+
+    machine copy_frames(
+        apu: @mutable GbaApu,
+        out_pcm_i16: @mutable [i16],
+        out_idx: u64,
+        frames_left: u64
+    ) -> u64
+        requires out_idx <= out_pcm_i16.length
+        ensures result <= out_pcm_i16.length
+        terminates by frames_left
+        reaches none
+    {
+        let has_space: bool8 = (out_pcm_i16.length >= 2u64) && (out_idx <= out_pcm_i16.length - 2u64);
+        transition (frames_left > 0u64) && has_space {
+            false -> out_idx,
+            true -> copy_one_frame(apu, out_pcm_i16, out_idx, frames_left)
+        }
+    }
+
+    machine copy_one_frame(
+        apu: @mutable GbaApu,
+        out_pcm_i16: @mutable [i16],
+        out_idx: u64,
+        frames_left: u64
+    ) -> u64
+        requires frames_left > 0u64 && out_pcm_i16.length >= 2u64 && out_idx <= out_pcm_i16.length - 2u64
+        ensures result <= out_pcm_i16.length
+        terminates by frames_left
+        reaches none
+    {
+        let r_idx: u64 = ((apu.audio_read_frame & AUDIO_RING_FRAME_MASK) as u64) * 2u64;
+        out_pcm_i16[out_idx] = apu.audio_ring[r_idx];
+        out_pcm_i16[out_idx + 1u64] = apu.audio_ring[r_idx + 1u64];
+        apu.audio_read_frame = (apu.audio_read_frame +% 1u32) & AUDIO_RING_FRAME_MASK;
+        apu.audio_frame_count = match apu.audio_frame_count > 0u32 {
+            true -> apu.audio_frame_count - 1u32,
+            false -> 0u32
+        };
+        copy_frames(apu, out_pcm_i16, out_idx + 2u64, frames_left - 1u64)
+    }
+}
