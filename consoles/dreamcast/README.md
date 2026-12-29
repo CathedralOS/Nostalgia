@@ -158,6 +158,12 @@ Provide 2 MiB of caller-owned wave memory alongside RAM and VRAM by calling `run
 
 The [G2 controller](core/g2.omg) retains four channels of 32-byte aligned address and length settings. Channel zero supports transfers between backed Area 3 RAM and wave memory within the configured address range. In the existing ADTSEL zero profile either direction completes at the starting instruction. A one-shot transfer clears enable. Completion sets Holly normal bit 15. Unsupported endpoints, enabled expansion channel starts, automatic triggers, zero lengths and invalid ranges stop before transferring data.
 
+### Optional G2 protection register reads
+
+Sega lists [SB_G2APRO at 0x005F78BC](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=39) as write-only. The default rejects reads. Set `board.g2.apro_reads_zero = true` to assume zero on an aligned 32-bit data read at this register or its Area 0 image. This follows [Flycast's write-only registration](https://github.com/flyinghead/flycast/blob/master/core/hw/aica/aica_if.cpp#L463) and [invalid read response](https://github.com/flyinghead/flycast/blob/master/core/hw/hwreg.h#L98-L102). The physical read value is unverified.
+
+The setting survives a reload or snapshot restore. It leaves the [protected DMA range](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=73), interrupt status and transfer state unchanged. [Guest tests](tests/g2.omg) exercise a translated read after a keyed write, invalid writes, unsupported widths, privilege and replay. The [probe](../../apps/chd_probe/README.md) combines this setting with the two assumed revision bytes under `--gdrom-g2apro-zero`.
+
 ### FIFO-controlled AICA uploads
 
 ADTSEL 5 enables [FIFO-controlled wave DMA](core/wave_dma.omg) from system RAM to wave memory. Set SB_G2APRO and the channel zero addresses, length, direction and trigger while disabled, enable with SB_ADEN and write one to SB_ADST. The model uses the bandwidth limit of a 25 MHz, 16-bit bus to schedule 32 bytes every 128 nominal 200 MHz CPU ticks. Each burst reads its own source bytes at the scheduled edge. When retiring an instruction reaches the last edge, the data and interrupt are already visible at that budget boundary.
