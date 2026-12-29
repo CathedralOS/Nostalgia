@@ -39,11 +39,12 @@ At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 
 
 ## Guest-programmed scanout
 
-Use binary stdout redirection, for example in PowerShell 7.4 or later. The first two commands use built-in guests. The third accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
+Use binary stdout redirection, for example in PowerShell 7.4 or later. The first three commands use built-in guests. The fourth accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
 
 ~~~powershell
 build/xbox-probe/omega-program.exe --bars 400000 > build/xbox-bars.ppm
 build/xbox-probe/omega-program.exe --blit 642317 > build/xbox-blit.ppm
+build/xbox-probe/omega-program.exe --clear 561307 > build/xbox-clear.ppm
 build/xbox-probe/omega-program.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
 ~~~
 
@@ -53,7 +54,9 @@ The full CPU guest reaches HLT at 335,064 steps and 31,704 retired instructions.
 
 The [blit guest](blit_guest.omg) draws the same pattern off-screen, submits 19 words to PFIFO, then polls CACHE1 GET until NV09F finishes copying all 307,200 pixels to the display. The guest uses the [linear image copy](../../consoles/xbox/README.md#linear-image-copy) path and waits for all 13 methods. At 642,317 steps the PPM matches the CPU result byte for byte. At 642,316 steps the probe returns 16 with no frame. An 8×4 replay test checkpoints RAM and the console three pixels into the copy.
 
-All three commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. Both built-in guests apply the independent pattern check. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. These checks require no 3D engine, kernel or firmware.
+The [clear guest](clear_guest.omg) programs a 640×480 display with 64 padding bytes per row. The x86 code issues 28 push-buffer words and polls for 19 completed methods. Only [NV097 color clears](../../consoles/xbox/README.md#nv097-color-clears) write framebuffer pixels. A full background is followed by an orange rectangle extending past the right and bottom edges. The last rectangle changes red and blue across both earlier colors, preserving green and alpha. The host independently checks all 307,200 scanout pixels. At 561,307 steps the probe emits the complete frame. At one step less it returns 16 with no output. A compact test restores four pixels into the clipped clear and checks the final pixels, raw alpha, padding and timing.
+
+All four commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
 
 ## Firmware reset
 
