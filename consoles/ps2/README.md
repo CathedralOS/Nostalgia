@@ -84,6 +84,12 @@ A successful load resets the CPU, counters and 16 KiB scratchpad. A rejected ima
 - `Unsupported`, `Exception` and `AccessFault` stop at the failed instruction and latch until the next successful load. Inspect `pc`, `in_slot`, `opcode`, `address`, `epc`, `cause` and `fault`. The address refers to the data access when applicable. A failed fetch has no opcode and reports zero.
 - `retired` and `ticks` accumulate since boot. One attempted instruction consumes one logical tick plus bus waits. The RAM bus currently adds zero waits. `clock()` exposes the nominal EE frequency. The current execution model does not predict real hardware timing.
 
+### Unaligned doubleword stores
+
+The board opts into Silicon's masked stores for [SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) and [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101). The [EE memory map](core/memory_map.omg) checks access privileges and requires all eight bytes of the aligned span to be backed in RAM or scratchpad. It writes only enabled bytes. Handler copies into installation pages mark those same bytes as covered. ROM and MMIO reject the transfer without device reads or writes.
+
+Each instruction commits independently. A fault on the second instruction leaves the first store in place. The report retains the effective address before alignment. The usual RAM and scratchpad snapshots include partially completed copies.
+
 ## Optional startup services
 
 `run` always reports a syscall exception. Use `run_with_kernel(console, ram, budget)` from the start to enable [direct-entry services](core/kernel.omg). Both entry points preserve a latched stop. Each accepted syscall consumes one attempt and one tick plus bus waits. Guest handler instructions have their own ordinary costs. The report counts retired CPU instructions in `retired` and completed calls separately in `services`. `last_service` records the last completed selector or zero if none.
