@@ -24,7 +24,7 @@ One IOP cycle corresponds to eight EE ticks. On coincident events the EE instruc
 
 The [IOP system bus controller](core/iop/control.omg) accepts aligned data words through physical, KSEG0 and KSEG1 aliases. Silicon enforces user-mode access restrictions.
 
-- An SBUS control read at `0x1F801450` selects the MIPS IOP (bit 31 clear) in PS2 mode (bit 3 clear). The local idle profile returns zero for the remaining bits. Writes and accesses to `0x1F801454` fault.
+- An SBUS control read at `0x1F801450` selects the MIPS IOP (bit 31 clear) in PS2 mode (bit 3 clear). The low bit supports the save, disable and restore sequence in [IOP cache maintenance](https://github.com/ps2dev/ps2sdk/blob/88b94d2e9f33ac94eaa78cff827dcd7b7502bb8c/iop/system/loadcore/src/loadcore.c#L1424-L1432). The word starts at zero and accepts only values zero and one. This models the configuration latch without generating an interrupt. Writes that request any other bit, including a mode change, and accesses to `0x1F801454` fault.
 - SSBUSC address and delay/configuration registers at `0x1F801000–0x1F801020` and `0x1F801400–0x1F801420` retain masked writes. Channel 0 mirrors channel 11. The address limits depend on the channel. ADER clears on writing a one. The board does not yet raise external address errors. Common delay retains 18 bits.
 - The MIPS PS2 configuration in the cited hardware notes supplies the initial address and delay fields. Common delay starts at zero. These are deterministic profile choices. Hardware power-on values have not been measured here. Configuration writes do not model wait timing, move ROM0 or implement the attached devices.
 - A byte or word write at `0x1F802070` records the diagnostic pattern, width in bytes, write count and IOP cycle when channel 8 has the standard mapping and sufficient range. No peripheral responds to reads. Inspect `ps2.io_processor.control`.
@@ -39,7 +39,7 @@ The DRAM configuration register at `0x1F801060` accepts aligned words at the phy
 
 [Guest tests](tests/iop_tests.omg) check split execution through a pending load and an isolated store, restoration of the saved word, aliases, permissions, rejected widths and reset. The paired [ROM probe](../../apps/ps2_rom_probe/README.md) exposes both settings.
 
-In a local sample of 20 paired ROM0 resets the first BIU write occurred at cycle 226 or 268. The next DRAM configuration write occurred at cycle 1,712 or 1,754. All 20 eventually displayed BIU `0x0001EDD8` and DRAM `0x8000283D` at the subsequent SBUS control store between cycles 45,736 and 47,195. The sampled values come from guest stores. They are never preset.
+In a local sample of 20 paired ROM0 resets the first BIU write occurred at cycle 226 or 268. The next DRAM configuration write occurred at cycle 1,712 or 1,754. All 20 eventually displayed BIU `0x0001EDD8` and DRAM `0x8000283D` at the subsequent SBUS control store between cycles 45,736 and 47,195. The sampled values come from guest stores. They are never preset. With the SBUS save and restore sequence in place, all 20 reached a byte read at CD/DVD address `0xBF402005` between cycles 272,558 and 277,928. This is a firmware checkpoint only.
 
 ### IOP scratchpad
 
