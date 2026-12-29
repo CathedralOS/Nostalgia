@@ -65,6 +65,8 @@ The `nostalgia_console_ps2` package resolves the game executable named in a PS2 
 
 For execution, use [`boot_elf`](console.omg) in step 3. The caller owns the console and RAM. Start with zeroed RAM for a repeatable cold boot. Pass the same RAM to each call.
 
+Both board boot paths also accept read-write, non-executable `PT_LOAD` reservations with no file bytes wholly inside the EE scratchpad (`0x70000000` through `0x70003FFF`). Each nonempty reservation counts as a segment. On successful boot the new console supplies zeroed scratchpad storage. An invalid segment leaves the old console and RAM intact. The RAM-only inspection and loading functions still reject these reservations. File-backed scratchpad data and execution from scratchpad remain unsupported by the loader.
+
 ```omega
 mutable ps2: |console|::Ps2Console;
 let image: |elf|::ElfImage = |console|::boot_elf(@mutable ps2, file, ram);
