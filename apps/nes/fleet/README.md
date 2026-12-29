@@ -105,11 +105,16 @@ omega build --offline --build-dir build/nes/wall apps/nes/wall/build.omg
 build/nes/wall/omega-program 32 32 0 game-a.nes game-b.nes
 build/nes/wall/omega-program 128 32 360 game-a.nes
 build/nes/wall/omega-program 32 32 1 --threads 2 --offscreen 2 tests/nes/fleet/run.pads game-a.nes
+build/nes/wall/omega-program 32 32 1 --threads 2 --offscreen-from 740 tests/nes/fleet/run.pads game-a.nes
 ```
 
 To open the directory browser, replace the image arguments with `--library DIRECTORY`. Jump by initial letter, move with the arrows or page keys, mark a set with Space and press Enter. With an empty set, Enter runs the highlighted item. Click the bracket column to toggle a mark, double-click a name to launch or use Play. The set repeats in directory sort order. For a multi-game archive specify the exact member on the command line.
 
-Run `build/nes/wall/omega-program 2 2 0 --check IMAGE` to exercise input routing, focus, preview switching, checkpoint restore, fork replay, single and group steps, and reset. Supply just one cartridge so both slots can fork. The check feeds keyboard and mouse events into the same decoder as the window and verifies browser navigation, selection and the button latch. It does not exercise hardware gamepads or speaker output.
+Run `build/nes/wall/omega-program 2 2 0 --check IMAGE` to exercise checkpoint distribution during a held input, input routing, focus, preview switching, checkpoint restore, fork replay, single and group steps, and reset. Supply just one cartridge so both slots can fork. The check feeds keyboard and mouse events into the same decoder as the window and verifies browser navigation, selection and the button latch. It does not exercise hardware gamepads or speaker output.
+
+Use `--offscreen-from FRAME INPUT.pads IMAGE ...` to start a hidden benchmark during play. Supply a positive frame number. The viewer runs the shared tape through that frame once per image argument and copies the resulting states into the other boards. Each board keeps its own CPU and memory. One full presentation runs before timing, so the first measured frame is FRAME + 2. The tape continues forward, including any buttons held across the checkpoint and their eventual release. No rewinds occur during the measurement.
+
+The report separates `warmup_board_frames` from `work`. The latter counts all board frames in the presentation loop, including the first untimed one. Compare final slot lines to an uninterrupted `--reference` fleet run at `from_frame + presented` with the same tape and image order. Only slots with active previews on the last presentation include a picture digest. The [example results](PERFORMANCE.md#starting-the-wall-at-a-checkpoint) show both a repeated and a mixed workload.
 
 For a hidden accelerated window without speaker output, replace `--bench` with `--offscreen`. The same render loop runs, but the compositor may treat a hidden window differently. For a timed presentation run, pass `INSTANCES VISIBLE SECONDS --bench WARMUP INPUT.pads IMAGE ...`. A page change every 120 presentations exercises the transition between visible and headless execution. Escape cancels a measurement. Use the ordinary limit form below for interactive sessions.
 
