@@ -1,5 +1,7 @@
 # Original Xbox direct-entry board
 
+For a file-backed XISO, run the [Xbox preload probe](../../apps/xbox_probe/README.md).
+
 Use `boot/loader.omg` to map a complete XBE into an independent RAM slice. Guest addresses index RAM directly up to 64 MiB. Pass `Policy::Preload` to install only sections with the preload flag or `Policy::All` to inspect all payloads. A successful load also copies the headers at the image base. Reported byte totals exclude the headers.
 
 The board validates the entire image, including deferred records, before writing any bytes. It accepts shared source data and adjacent sections sharing virtual pages. It rejects intersecting virtual byte ranges, sections crossing the headers, raw data exceeding the virtual size, images outside RAM and tables larger than 256 entries. Section tails are zeroed exactly through the virtual end. Gaps and deferred bytes retain their previous contents.
