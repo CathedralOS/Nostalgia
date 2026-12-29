@@ -374,6 +374,20 @@ A branch to the synthetic return address `0x800F7FF0` completes the call only af
 
 Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. Guest handlers cannot reschedule. The trampoline does not construct a BIOS exception frame. Firmware slots other than the two SIF routines and Deci2Call remain outside this profile.
 
+## Idle Graphics Interface
+
+The [GIF control block](core/gif.omg) accepts aligned 32-bit data accesses through physical, KSEG0 and KSEG1 addresses. Save `ps2.gif` with the console. The register directions, bit positions and initial status follow the [EE User's Manual v6.0, section 7.6, pp. 161–165](https://studylib.net/doc/25813272/emotion-engine-user-s-manual), [gsKit](https://github.com/ps2dev/gsKit/blob/19e43bcfb40a1ab76feab170385334122e0fe648/ee/gs/include/gsInit.h#L471-L502) and [PS2tek](https://psi-rockin.github.io/ps2tek/#gifio).
+
+| Address | Access | Idle behavior |
+| --- | --- | --- |
+| `0x10003000` GIF_CTRL | Write | Bit 0 resets GIF. Bit 3 pauses transfer, and clearing it resumes. |
+| `0x10003010` GIF_MODE | Write | Bit 0 masks PATH3 and bit 2 selects intermittent mode. A write replaces both settings. |
+| `0x10003020` GIF_STAT | Read | Bits 0, 2 and 3 report M3R, IMT and PSE respectively. All start clear. |
+
+The idle profile has no active or queued paths, VIF MASKP3 command or FIFO data. Mask and pause changes apply at the write. A simultaneous reset and pause restores the initial state, following PCSX2's [control dispatch](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/HwWrite.cpp#L82-L106) and [register reset](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Gif_Unit.h#L523-L552). GIF reset leaves both VIFs, the GS display and its line clock intact. Reserved control bits, unsupported widths, debug tags, counters, FIFO transfers and direction reversals remain unsupported. No graphics transfer, DMA completion or interrupt is generated.
+
+[Guest tests](tests/gif_tests.omg) compare split execution to an uninterrupted run and check status, aliases, fault boundaries and reset isolation. With matching local NVM, SCPH-39001 advanced from the GIF_CTRL write after 32,956,634 retired EE instructions to an SQ at `0x8000D464` targeting the GIF FIFO at `0x10006000` after 32,956,654. The board rejects that store before either half reaches the device. This establishes register setup only.
+
 ## GS timing setup
 
 The [GS display registers](core/gs.omg) accept aligned 64-bit stores to physical `0x12000000–0x120000A0` at 16-byte intervals and the corresponding supervisor aliases. Checkpoint `ps2.display` and `ps2.timers.line` together.
