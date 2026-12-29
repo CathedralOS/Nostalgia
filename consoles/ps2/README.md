@@ -90,7 +90,7 @@ The [tests](tests/iop_dma_tests.omg) check register rejection, priority rotation
 
 ## Reset I/O and EE serial output
 
-The byte at physical `0x1F803204` and its KSEG0/KSEG1 aliases identifies an attached TOOL board. This retail profile assumes an absent board returns `0xFF` on a pulled-high bus. The exact byte on retail hardware is unverified. Wider loads, stores, instruction fetches and neighboring addresses remain unmapped. This EE-side response does not imply an IOP-side implementation.
+The EE and IOP can both read the TOOL board ID byte at physical `0x1F803204` and its KSEG0/KSEG1 aliases. This retail profile assumes an absent board returns `0xFF` on a pulled-high bus. The exact byte on retail hardware is unverified. Wider loads, stores, instruction fetches and neighboring addresses remain unmapped.
 
 The EE can write two [DEV9 halfword registers](core/dev9.omg) through the IOP window and its KSEG0/KSEG1 aliases. Physical `0x1F801470` accepts zero. Physical `0x1F801472` accepts zero or one. A first store establishes a known level. Subsequent changes advance the edge count and record the transaction tick in `ps2.dev9`. Repeating the same level preserves the timestamp. These latches do not drive a simulated expansion device. Reads, other values, other widths and adjacent DEV9 registers fault.
 
