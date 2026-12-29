@@ -75,12 +75,15 @@ The directory audit also accepts two optional numbers after the directory. Give 
 
 ## Desktop grid
 
+To limit CPU use on a shared host, put `--threads N` immediately after the three positional counts and before any mode or cartridge path. It caps emulation threads including the caller. Use a positive decimal value up to 4294967295. The viewer still limits parallelism to the physical core count and the number of resident consoles. Omit the flag to keep automatic sizing. The cap does not limit threads managed independently by SDL or the graphics driver.
+
 Build the viewer separately. It requires SDL2 and an accelerated renderer. On Windows x86-64, put the 64-bit `SDL2.dll` on PATH or beside the wall executable. Apple Silicon uses Homebrew SDL2. The Linux grid links libSDL2-2.0.so.0 and requires glibc 2.34 or newer for the worker entry point. The command-line runner has no SDL dependency. The Linux x86-64 and Apple Silicon grids were cross-compiled only. Runtime tests used Windows x86-64.
 
 ```sh
 omega build --offline --build-dir build/snes/wall apps/snes/wall/build.omg
 build/snes/wall/omega-program 32 32 0 game-a.zip game-b.sfc
 build/snes/wall/omega-program 128 32 360 game-a.zip
+build/snes/wall/omega-program 32 32 1 --threads 2 --offscreen 2 tests/snes/fleet/mute_city.sgc game-a.zip
 ```
 
 To open the directory browser, replace the image arguments with `--library DIRECTORY`. Jump by initial letter, move with the arrows or page keys, mark a set with Space and press Enter. With an empty set, Enter runs the highlighted item. Click the bracket column to toggle a mark, double-click a name to launch or use Play. The set repeats in directory sort order. Individual ZIP archives use the same loader as the CLI.
