@@ -2,6 +2,32 @@
 
 Interactive pure-Omega Fabrica workbench composing `consoles/gba/core` (`nostalgia_gba_core`), `consoles/gba/hardware` (`nostalgia_console_gba_hardware`), `CathedralOS/Silicon`, and `CathedralOS/Fabrica`.
 
+## Browser controls
+
+Open [the standalone page](../../../site/agb001.html) to start the built-in drawing cartridge. Drag the handheld to rotate it, right-drag to pan and scroll to zoom. Click **Reset view** or press **R** to restore the original angle. Use the fullscreen button in the top right to zoom into the LCD. Press **Esc** to return. The fullscreen controls reappear on pointer movement or a tap.
+
+**Load ROM** and drag-and-drop both accept local `.gba` and `.zip` files. **Settings** holds volume, battery saves, gamepad status, key bindings and shell selection.
+
+**Workbench** slides the tools into the current scene as the handheld separates into layers. The camera keeps your angle, pan and zoom. Search the component list (under **Parts** on small screens) or select a part on the model to see live values and actions. Select **Assemble** and **Bottom** to inspect the switch, headphone jack and volume wheel. The PCB, Fit and Logic tabs share the emulator session. **Console** reassembles the handheld in place. The transition respects the system’s reduced motion setting.
+
+Use [#workbench](../../../site/agb001.html#workbench) to open directly in inspection mode or [#bottom](../../../site/agb001.html#bottom) to see the assembled underside. The layout follows the [hardware manual](https://www.nintendo.com/eu/media/downloads/support_1/game_boy_advance_4/GBA_Manual_UK_DE_FR.pdf#page=3). Component positions are approximate.
+
+### How Omega reaches the GPU
+
+[wasm.omg](wasm.omg) exports the session, input, `tick`, `paint` and pointers into WebAssembly linear memory. The page calls these exports and reads the mesh, part transforms, camera uniforms and 240 × 160 BGR555 framebuffer through typed arrays. Its JavaScript host uploads the buffers to the browser's WebGPU API and runs WGSL shaders. WebGL2 and software rendering are fallbacks. Fullscreen reads the LCD buffer directly and skips rendering the shell. Keyboard, controller, audio and saves all use the same session across views.
+
+The browser draws the inspector with HTML controls at the display's native text scale. `inspect_refresh` snapshots the current labels, actions and readings. `inspect_text` returns a borrowed UTF-8 address in the high 32 bits and its length in the low 32 bits. `inspect_number` reads selection and control state. `inspect_command` dispatches the same events as the desktop workbench.
+
+### Refresh the standalone page
+
+From the repository root, run the [handheld bundler](../handheld_bundler/bundle_html.omg) with the new Wasm file. The default AGB-001 template is the checked-in page. The bundler replaces only its embedded module, so the result still works offline. An explicit fourth argument selects the generic Fabrica template instead.
+
+```text
+nostalgia_handheld_bundler agb001 path/to/agb001.wasm site/agb001.html
+```
+
+Check the default page, `?gpu=webgl2` and `?gpu=cpu`. In front view, drag right and down and check the power light moves in the same direction. Change the shell and volume, open the workbench, return to the console, then enter and exit fullscreen. Verify the LCD keeps a 3:2 aspect ratio in portrait and landscape and the cartridge and volume survive the switch.
+
 ## Targets
 
 - **Standalone Wasm `.html` Workbench** (`wasm_build.omg` -> `wasm32_freestanding`): Live WebGPU PBR 3D AGB-001 console with built-in interactive ARM32 Pixel Painting Studio cartridge, drag-and-drop `.gba` ROM loading, 3D/PCB/Fit/Logic views, exploded & translucent Indigo/Glacier/Spice shells, pivoting D-pad rocker kinematics, and one-click JLCPCB/3MF export.
