@@ -2,6 +2,30 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Read-only polling loops
+
+The [field runner](../../../consoles/snes/core/console.omg) on fixed-map boards uses a repeated PC as a hint to observe two more instructions through Silicon. Repetition requires the whole CPU state and the bus data latch to return to their initial values. Every write and every read outside the quiet storage path cancels observation. DMA, interrupt, controller, arithmetic and cartridge activity can also veto it. The runner advances by whole iterations and charges every instruction to the field budget. The [clock limit](../../../consoles/snes/core/timing.omg) leaves the next hardware edge to the normal sequencer. Single stepping and `--reference` playback never combine instructions.
+
+[Tests](../../../consoles/snes/core/polling_tests.omg) exercise writes of the same byte, serial reads, register changes, pending transfers, IRQ, refresh, HDMA, the short NTSC line and budget limits. A counter build found zero WAI cycles in either full replay. The measured binaries did not contain counters.
+
+Compare baseline `53944c3` (A) and this change (C) using one board and one worker on logical CPU 6. Four pairs per title used AC, CA, CA, AC for F-Zero and CA, AC, AC, CA for World. Each run replayed the tape from reset. Process CPU seconds include warm-up, the isolated component probes and observation. Full-board wall time uses only the 160 race fields or 110 island fields after warm-up. This shared host can preempt the measured process.
+
+~~~sh
+build/snes/fleet/omega-program 1 160 1 --profile 1490 --render 0 tests/snes/fleet/mute_city.sgc f-zero.zip
+build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 0 tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 1 1650 1 1 --render 0 --reference tests/snes/fleet/mute_city.sgc f-zero.zip
+build/snes/fleet/omega-program 1 2960 1 1 --render 0 --reference tests/snes/island.sgc world.zip
+~~~
+
+| Replay | CPU seconds total A / C | Mean active ms/field A / C | Median active ms/field A / C |
+| --- | ---: | ---: | ---: |
+| F-Zero (USA) | 6.922 / 5.406 | 1.232 / 1.287 | 1.195 / 1.235 |
+| Super Mario World (USA) | 10.984 / 8.313 | 0.993 / 0.805 | 0.986 / 0.803 |
+
+Process CPU fell in all eight pairs, totaling 17.906 s before and 13.719 s after (23.4% less). Mean wall time fell 18.9% in World’s active window. F-Zero’s race window averaged 4.4% slower, with two pairs faster and two slower. Its isolated raster and clock probe also varied, averaging 0.241 ms/field before and 0.295 after. The probe never enters the changed CPU loop. These data do not establish a race speedup.
+
+Each profiled slot matched the uninterrupted headless reference on field, PC, master clock, controller polls, audio sample count, cumulative PCM and memory digest. Repeating the fixed-length controls with `--render 1` both with and without `--reference` also matched picture digests. These measurements cover deterministic single-board replay. Sustained 128-board throughput remains unmeasured for this change.
+
 ## Fixed-cartridge storage reads
 
 Compared the same source at `3dbf236` before and after routing quiet direct-map reads to the storage decoder. Both executables used Silicon `caa1140` and the Windows SDK above. Each paired trial ran a single board pinned to logical CPU 6 with the same tape and field count. These are sums across trials. Process CPU time includes startup. The fleet clock measures the timed fields and can include preemption.
