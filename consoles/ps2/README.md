@@ -7,7 +7,7 @@ The `nostalgia_console_ps2` package resolves the game executable named in a PS2 
 1. Read `SYSTEM.CNF` from the root of the optical filesystem. Pass its bytes to [`parse_boot2`](boot/system_cnf.omg).
 2. On `BootStatus::Found`, look up the first `length` bytes of `path` relative to the disc root. Resolve ISO names ignoring version suffixes. For example, `BOOT2 = cdrom0:\BIN\SLUS_123.45;2` produces `BIN/SLUS_123.45`. Missing and malformed directives return distinct statuses and an empty path.
 3. Pass executable bytes to [`inspect_elf`](boot/elf.omg) for metadata only, or `load_elf(file, ram)` for installation. Both return an `ElfImage`. The loader checks all segments against the actual RAM slice before writing any bytes. The slice starts at physical address zero and normally spans `RAM_BYTES` (32 MiB).
-4. On `ElfStatus::Ready`, `entry` is the original virtual PC and `segments` counts nonempty loadable segments. Only initialized image bytes and the zero-filled tails of these segments change. Errors leave RAM untouched.
+4. On `ElfStatus::Ready`, `entry` is the original virtual PC and `segments` counts nonempty loadable segments. Only initialized image bytes and the zero-filled tails of these segments change. Errors leave RAM untouched. Empty `PT_LOAD` placeholders with both lengths zero may have incongruent file and virtual offsets. Their file offset and alignment field are still checked. They never establish an entry point or affect the segment count.
 
 ## Running a program
 
