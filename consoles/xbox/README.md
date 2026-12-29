@@ -1,12 +1,29 @@
-# Original Xbox direct-entry board
+# Original Xbox board
 
 For a file-backed XISO, run the [Xbox preload probe](../../apps/xbox_probe/README.md).
 
-Use `boot/loader.omg` to map a complete XBE into an independent RAM slice. Guest addresses index RAM directly up to 64 MiB. Pass `Policy::Preload` to install only sections with the preload flag or `Policy::All` to inspect all payloads. A successful load also copies the headers at the image base. Reported byte totals exclude the headers.
+Use `boot/loader.omg` to map a complete XBE into an independent RAM slice. XBE load addresses index low RAM directly up to 64 MiB. Pass `Policy::Preload` to install only sections with the preload flag or `Policy::All` to inspect all payloads. A successful load also copies the headers at the image base. Reported byte totals exclude the headers.
 
 The board validates the entire image, including deferred records, before writing any bytes. It accepts shared source data and adjacent sections sharing virtual pages. It rejects intersecting virtual byte ranges, sections crossing the headers, raw data exceeding the virtual size, images outside RAM and tables larger than 256 entries. Section tails are zeroed exactly through the virtual end. Gaps and deferred bytes retain their previous contents.
 
-For synthetic x86 code, use `console.omg` to create a console and call `start` with a caller-supplied PC inside an executable preloaded payload. On success, call `run` with the same RAM and an instruction budget. This flat 32-bit setup starts with ESP just past the highest RAM byte. Reserve stack space when constructing fixtures. Silicon executes instructions and reports the stop reason. The board provides RAM, three NV2A display registers and a programmable NV2A timer. Firmware startup, kernel services, 3D rendering, input and audio are unimplemented.
+For direct entry into synthetic x86 code, use `console.omg` to create a console and call `start` with a caller-supplied PC inside an executable preloaded payload. On success, call `run` with the same RAM and an instruction budget. This flat 32-bit setup starts with ESP just past the highest RAM byte. Reserve stack space when constructing fixtures. Silicon executes instructions and reports the stop reason. The board provides RAM, a reset-time ROM map, three NV2A display registers and a programmable NV2A timer. Complete firmware startup, kernel services, 3D rendering, input and audio are unimplemented.
+
+## Physical reset and ROM reads
+
+For a synthetic reset guest, start with `console::create()` and call `console::run_with_rom(xbox, ram, flash, boot, budget)`. Skip `start`, which configures direct XBE entry. Silicon supplies the reset state with hidden CS base `0xFFFF0000`, IP `0xFFF0` and 16-bit default decoding. The first instruction fetch is at physical `0xFFFFFFF0`. Execution uses the same display clock, timer and budget rules as `run`.
+
+The [physical bus](core/memory_map.omg) follows the [XboxDevWiki memory map](https://xboxdevwiki.net/Memory#Memory_map). Flash mirroring also follows the [xemu board mapping](https://github.com/xemu-project/xemu/blob/master/hw/xbox/xbox.c#L101-L115).
+
+| Physical range | Backing |
+| --- | --- |
+| `0x00000000–0x03FFFFFF` | Caller-owned RAM, limited by the supplied slice |
+| `0xF0000000–0xF3FFFFFF` | Same RAM at the same byte offsets, with identical bounds |
+| `0xFF000000–0xFFFFFFFF` | Read-only flash repeated every image length |
+| `0xFFFFFE00–0xFFFFFFFF` | Separate 512-byte boot ROM, taking priority only in the final 512 bytes |
+
+The [ROM decoder](core/rom.omg) accepts a 256, 512 or 1024 KiB flash slice paired with exactly 512 bytes of boot ROM. These are the supported sizes for this profile. Missing or malformed backing leaves the entire ROM range unmapped. `run` supplies no ROM. Reads of 1, 2, 4 and 8 bytes are little-endian and may cross an internal mirror or overlay boundary. Access beyond the 32-bit address space and writes to ROM fault.
+
+The caller owns both immutable byte slices and must supply the same contents on every call, including after restoring a checkpoint. No file handles or ROM bytes are stored in the console. This is a fixed reset-time view. Flash programming, cache behavior and changes to the map during startup are outside the model.
 
 ## Linear display reads
 
@@ -50,6 +67,8 @@ This profile latches a match on a counter increment. Setting the target to the c
 ## Verification
 
 Run `omega build --compare-tests consoles/xbox/build.omg` from the repository root with sibling Silicon available. The tests cover synthetic XBE mapping, bounds and failure handling, split versus uninterrupted x86 execution, and an out-of-range store that must leave RAM unchanged.
+
+[ROM checks](tests/rom.omg) use only generated arrays. A synthetic reset vector jumps from the overlay into flash. Code there reads a word straddling the two regions, writes `0x5577` to low RAM and halts after four retirements. Restoring after the jump and splitting the remaining budget gives the same result and display phase. Another guest reads through a flash mirror boundary, writes through the RAM alias and exercises a faulting ROM write. These tests do not establish firmware or retail boot compatibility.
 
 A synthetic x86 program writes two RGB565 pixels to RAM, changes the display start register, reads it back and halts. The test checks black before the flip and red and green afterward. Separate tests cover padded rows, failed reads, color expansion and vertical blank acknowledgement.
 
