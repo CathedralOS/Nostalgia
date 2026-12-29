@@ -122,6 +122,14 @@ Provide 2 MiB of caller-owned wave memory alongside RAM and VRAM by calling `run
 
 The [G2 controller](core/g2.omg) retains four channels of 32-byte aligned address and length settings. Channel zero supports both directions of CPU-initiated transfer between backed Area 3 RAM and wave memory within the configured address range. Transfers complete at the instruction boundary. A one-shot transfer clears enable. Completion sets Holly normal bit 15. Unsupported endpoints, enabled expansion channel starts, suspension, automatic triggers, zero lengths and invalid ranges stop a requested transfer without partial copies or completion. The model omits DMA bus latency, hardware error signaling, concurrent transfers, sound CPU execution and audio output.
 
+### AICA real-time clock
+
+The [RTC](core/rtc.omg) counts whole seconds in a wrapping 32-bit register. Each console starts at 2000-01-01 00:00 local time. To choose a different value, assign `dc.rtc = |rtc|::create(seconds)` before loading, using seconds since 1950-01-01 00:00 local time. Loading preserves the seconds and fractional phase and restores write protection. The console snapshot also preserves the enable bit and last sample tick.
+
+The clock advances once per 200 million guest ticks. It samples the retirement counter at each access and at the end of a run. Host time, pauses and time spent running another console have no effect. The two halves can straddle a second boundary. The model omits electrical uncertainty during rollover and battery discharge.
+
+Use aligned 32-bit data accesses at `0x00710000` (high half), `0x00710004` (low half) and `0x00710008` (write enable), or their Area 0 images. Only the lower 16 bits carry data. Set enable bit 0, write the low half to reset the subsecond phase, then write the high half to restore protection. The model ignores locked counter writes and returns zero on reads of the write-only enable port. [Guest tests](tests/rtc.omg) cover this sequence, split reads, replay, wraparound and invalid accesses.
+
 ### Empty expansion bus
 
 The default `board.g2.expansion` is `Expansion::Empty` from [core/g2.omg](core/g2.omg). The selection survives loading a new executable. With no expansion target attached, aligned CPU byte, word and longword data accesses at physical `0x01000000–0x01FFFFFF` and its image `0x03000000–0x03FFFFFF` time out. Each timeout sets G2TOCINT in Holly ISTERR bit 27. Guest software can mask the interrupt, observe the error summary in ISTNRM and clear the source by writing a one to that ISTERR bit. The timeout latch coalesces repeated requests. The board records the number of CPU timeouts, the write count, the first and last bus addresses and the final transfer width.
