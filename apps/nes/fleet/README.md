@@ -21,6 +21,18 @@ Compare the ordered slot lines between runs with identical **frame counts**. The
 
 RAM and picture fingerprints are FNV-1a over CPU RAM and palette indices. They detect divergence in those bytes. They do not verify the entire machine, image correctness or active gameplay. A rejected image or jam fails the run with status 3 after other slots have advanced. A worker startup shortfall also fails the run. Invalid arguments and allocation failures return 2 and 4 respectively.
 
+## Optional cartridge board database
+
+Add `--boards PATH` after `--render` and `--reference` (when used) and before the first image. This uses the [same board records as the desktop](../../../docs/nes/README.md) without opening save files. For example, supply your own database and cartridge and run
+
+~~~sh
+build/nes/fleet/omega-program 2 980 1 --run 1 tests/nes/fleet/run.pads --render 1 --boards build/MesenDB.txt game.nes
+~~~
+
+The fleet reads a nonempty file of at most 2 MiB once, before workers start. Each eligible legacy iNES image gets one CRC lookup over its declared PRG and CHR bytes, excluding any trainer. Exact records can change mapper, mirroring, RAM, bus conflicts and expansion sound wiring for every slot sharing the image. A mismatched size rejects the image. A missing database returns exit 2. An unknown CRC or explicit NES 2.0 header keeps its own wiring. Database contents are trusted. The loader never changes the source file. Input still comes from the two-port tracks and timing remains the fleet default. This option does not attempt desktop dump repair or alternate payload layouts.
+
+With the documented MesenDB revision, a legacy Death Race (U) image changed from mapper 11 to 144. It previously jammed at frame 15. The command above reached 980 frames and 753 polls, agreeing with the reference decoder on a separate mapper-144 header control. A Start-only control reached 792 polls with different memory and audio. The same database did not clear the early jams in Dr.Luigi, Somari or Stadium Events. These runs check wiring and repeatability only.
+
 ## Independent input and mixed scenes
 
 Use a `.pads` path or `-` for neutral input in the INPUT position. To supply more than one track, replace INPUT with `--movies N` and exactly N scripts. Options such as `--render` follow the scripts. Provide at most one track and one image argument per board. A single script still broadcasts to every slot. The [input reader](../boards/inputs.omg) validates all files before opening the cartridge images. Scripts must be nonempty and shorter than 2,097,680 bytes.
