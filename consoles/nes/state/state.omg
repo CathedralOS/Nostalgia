@@ -2,11 +2,13 @@
 //
 // Wire layout (all integers little-endian):
 //   [0..8)   Magic ASCII "NNESST01"
-//   [8..12)  Format version (u32 = 1)
+//   [8..12)  Format version (u32 = 2, reads 1 and 2)
 //   [12..16) Flags bitfield (u32: bit0=pal, bit1=loaded, bit2=bus_conflicts, bit3=no_exp_audio)
 //   [16..24) Pattern RAM payload byte count (u64, 0..=262144)
 //   [24..32) FNV-1a 64-bit hash over payload bytes [32..total_length)
 //   [32..)   Metadata + MOS 6502 Cpu + NES Board State + populated PatternRam slice
+//   v2 ends with the iNES header and trainer digests (u64 each) and a
+//   checked copy of the flags (u32), all covered by the payload hash.
 
 use {silicon_mos}/cpu.omg;
 use {nostalgia_nes_core}/board.omg;
@@ -15,13 +17,16 @@ use state/wire.omg;
 use state/sections.omg;
 
 public const HEADER_SIZE: u64 = 32u64;
-public const FORMAT_VERSION: u32 = 1u32;
+public const FORMAT_VERSION: u32 = 2u32;
+const IDENTITY_BYTES: u64 = 20u64;
 public const MAX_PATTERN_RAM_BYTES: u64 = 262144u64;
 public const MAX_STATE_BYTES: u64 = 327680u64;
 
 public data StateMetadata [copy] {
     flags: u32;
     crystal_ppm_trim: i32;
+    header_hash: u64;
+    trainer_hash: u64;
     rom_hash: u64;
     rom_length: u64;
     frame_count: u64;
@@ -44,6 +49,7 @@ public data DecodeStatus [copy] {
 }
 
 public data DecodedHeader [copy] {
+    version: u32;
     valid: bool8;
     status: DecodeStatus;
     flags: u32;
@@ -79,6 +85,9 @@ public machine encode_snapshot(
     |sections|::encode_cpu(buffer, @mutable cursor, registers);
     |sections|::encode_board_state(buffer, @mutable cursor, @board_ref.s);
     |wire|::write_bytes(buffer, @mutable cursor, @board_ref.patterns.bytes[..], pattern_bytes);
+    |wire|::write_u64(buffer, @mutable cursor, metadata.header_hash);
+    |wire|::write_u64(buffer, @mutable cursor, metadata.trainer_hash);
+    |wire|::write_u32(buffer, @mutable cursor, metadata.flags);
     let total_bytes: u64 = cursor.offset;
     let payload_length: u64 = match total_bytes >= HEADER_SIZE {
         true -> total_bytes -% HEADER_SIZE,
@@ -135,10 +144,12 @@ public machine inspect_header(
     transition {
         !has_header -> DecodedHeader { valid: false, status: DecodeStatus::TruncatedOrMalformed, .. },
         !magic_ok -> DecodedHeader { valid: false, status: DecodeStatus::InvalidMagic, .. },
-        version != FORMAT_VERSION -> DecodedHeader { valid: false, status: DecodeStatus::UnsupportedVersion, .. },
+        version != FORMAT_VERSION && version != 1u32 -> DecodedHeader { valid: false, status: DecodeStatus::UnsupportedVersion, .. },
         pattern_ram_length > MAX_PATTERN_RAM_BYTES -> DecodedHeader { valid: false, status: DecodeStatus::TruncatedOrMalformed, .. },
         computed_hash != payload_hash -> DecodedHeader { valid: false, status: DecodeStatus::HashMismatch, .. },
-        _ -> DecodedHeader {
+        _ ->
+            DecodedHeader {
+                version: version,
                 valid: true,
                 status: DecodeStatus::Ok,
                 flags: flags,
@@ -204,10 +215,32 @@ machine decode_checked(
             let rom_length: u64 = |wire|::read_u64(buffer, @mutable cursor);
             let frame_count: u64 = |wire|::read_u64(buffer, @mutable cursor);
             let master_cycles: u64 = |wire|::read_u64(buffer, @mutable cursor);
-            let same_image: bool8 = rom_length == expected.rom_length && (expected.flags & 2u32) == (header.flags & 2u32);
-            match (require_rom_match && rom_hash != expected.rom_hash) || (require_mount && !same_image) {
-                true -> DecodeStatus::RomMismatch,
-                false -> {
+            // Read the fixed trailer before copying any CHR RAM. The exact
+            // pattern length is checked after decoding the temporary board.
+            let bound: bool8 = header.version == FORMAT_VERSION;
+            let trailer: u64 = match bound {
+                true -> IDENTITY_BYTES,
+                false -> 0u64
+            };
+            mutable tail: |wire|::Cursor = |wire|::Cursor { offset: buffer.length -| trailer, overflowed: false };
+            let header_hash: u64 = match bound {
+                true -> |wire|::read_u64(buffer, @mutable tail),
+                false -> expected.header_hash
+            };
+            let trainer_hash: u64 = match bound {
+                true -> |wire|::read_u64(buffer, @mutable tail),
+                false -> expected.trainer_hash
+            };
+            let flags: u32 = match bound {
+                true -> |wire|::read_u32(buffer, @mutable tail),
+                false -> header.flags
+            };
+            let same_image: bool8 = header_hash == expected.header_hash && trainer_hash == expected.trainer_hash && rom_length == expected.rom_length
+                && (expected.flags & 2u32) == (header.flags & 2u32);
+            match {
+                tail.overflowed || flags != header.flags -> DecodeStatus::TruncatedOrMalformed,
+                (require_rom_match && rom_hash != expected.rom_hash) || (require_mount && !same_image) -> DecodeStatus::RomMismatch,
+                _ -> {
                     let decoded_cpu: |cpu|::Cpu = |sections|::decode_cpu(buffer, @mutable cursor);
                     mutable decoded_state: |board|::State;
                     |sections|::decode_board_state(buffer, @mutable cursor, @mutable decoded_state);
@@ -215,17 +248,19 @@ machine decode_checked(
                         true -> buffer.length -% cursor.offset,
                         false -> 0u64
                     };
-                    let pattern_matches: bool8 = !cursor.overflowed && remaining_bytes == header.pattern_ram_length && header.pattern_ram_length == pattern_ram_count(@decoded_state.cart);
+                    let pattern_matches: bool8 = !cursor.overflowed && remaining_bytes == header.pattern_ram_length +| trailer && header.pattern_ram_length == pattern_ram_count(@decoded_state.cart);
                     match {
                         !pattern_matches -> DecodeStatus::TruncatedOrMalformed,
                         require_mount && !same_decoder(@board_out.s.cart, @decoded_state.cart) -> DecodeStatus::RomMismatch,
                         _ -> {
                             |wire|::read_bytes(buffer, @mutable cursor, @mutable board_out.patterns.bytes[..], header.pattern_ram_length);
-                            match cursor.overflowed || cursor.offset != buffer.length {
+                            match cursor.overflowed || cursor.offset != buffer.length -| trailer {
                                 true -> DecodeStatus::TruncatedOrMalformed,
                                 false -> {
                                     $metadata_out = StateMetadata {
                                         flags: header.flags,
+                                        header_hash: header_hash,
+                                        trainer_hash: trainer_hash,
                                         crystal_ppm_trim: crystal_ppm_trim,
                                         rom_hash: rom_hash,
                                         rom_length: rom_length,
