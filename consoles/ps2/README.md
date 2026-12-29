@@ -399,7 +399,7 @@ The [GIF control block](core/gif.omg) accepts aligned 32-bit data accesses throu
 | --- | --- | --- |
 | `0x10003000` GIF_CTRL | Write | Bit 0 resets GIF. Bit 3 pauses transfer, and clearing it resumes. |
 | `0x10003010` GIF_MODE | Write | Bit 0 masks PATH3 and bit 2 selects intermittent mode. A write replaces both settings. |
-| `0x10003020` GIF_STAT | Read | Bits 0, 2 and 3 report M3R, IMT and PSE. Bit 6 reports queued PATH3 data. Bits 9–11 report OPH and APATH. Bits 24–28 count buffered quadwords. |
+| `0x10003020` GIF_STAT | Read | Bits 0–3 report M3R, M3P, IMT and PSE. Bit 6 reports queued PATH3 data. Bits 9–11 report OPH and APATH. Bits 24–28 count buffered quadwords. |
 | `0x10006000` GIF FIFO | Write | One aligned 128-bit SQ or SQC2 transaction. |
 
 The [EE bus](core/memory_map.omg) accepts the FIFO at the physical address and its two supervisor aliases. A rejected write leaves both the decoder and GS unchanged. GIF reset drops any buffered data and current packet, preserving both VIFs, GS state and line timing. A simultaneous reset and pause restores the initial state, following PCSX2's [control dispatch](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/HwWrite.cpp#L82-L106) and [register reset](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Gif_Unit.h#L523-L552).
@@ -467,9 +467,19 @@ The [EE bus](core/memory_map.omg) supports ordinary little-endian data transfers
 
 ## Vector interface control
 
-The [VIF register block](core/vif.omg) implements word access to STAT, ERR, MARK and write-only FBRST on both interfaces, including KSEG aliases. Writes can select the VIF1 FIFO direction, mask errors, update the mark, request a break or stop, cancel stalls and reset the interface. The interfaces have independent state in `console.vector`. With no command in flight, STOP takes effect immediately. The VIF1 direction bit records intent only. FIFO transfers, command processing, VU activity and interrupt generation are pending.
+The [VIF register block](core/vif.omg) holds separate interface state in `console.vector`. The EE can read STAT, ERR, MARK and command results at the register blocks starting at `0x10003800` and `0x10003C00`, including their KSEG aliases. Word writes select VIF1 FIFO direction, mask errors, set MARK and acknowledge MRK, or use write-only FBRST for break, stop, cancel and reset. See [PS2tek VIF registers](https://psi-rockin.github.io/ps2tek/#vifioregisters) and the [EE User's Manual, chapters 2 and 6](https://studylib.net/doc/25813272/emotion-engine-user-s-manual).
 
-[PS2tek VIF registers](https://psi-rockin.github.io/ps2tek/#vifioregisters) describes the command bits. Combined writes follow the break, stop, cancel and reset order in [PCSX2 Vif.cpp](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Vif.cpp#L132-L219). The idle reset profile clears status and error masks and retains the mark value. [Guest tests](tests/vif_tests.omg) cover split runs, aliases, status, width and reserved-bit faults.
+The [FIFO decoder](core/vif_fifo.omg) accepts aligned SQ and SQC2 stores at `0x10004000` (VIF0) and `0x10005000` (VIF1), plus privileged KSEG aliases. It processes each quadword as four little-endian words in address order.
+
+- Each command updates CODE. NOP has no further effect. STCYCL, ITOP, STMOD and MARK update their respective latches. MARK raises STAT.MRK. ITOP writes ITOPS. Without a microprogram launch or MPG/UNPACK transfer, ITOP, TOP and NUM remain zero.
+- STMASK consumes one data word. STROW and STCOL consume four. VPS reports a wait for data across stores. The decoder saves the remaining count and keeps CODE on the command during the payload.
+- VIF1 also accepts BASE, OFFSET and MSKPATH3. OFFSET clears DBF and copies BASE to TOPS. MSKPATH3 bit 15 controls GIF_STAT.M3P independently of GIF_MODE.M3R. Both masks apply at the next packet boundary. PATH3 drains only when both masks and pause are clear.
+
+The profile consumes each supported store synchronously. Unsupported commands or a failed GIF drain leave the entire store uncommitted, including any GS changes. Earlier stores remain visible. Reverse transfers, stalled writes, interrupt requests, STMOD mode 3, microprograms, UNPACK, DIRECT, flushes and DMA transfers remain unsupported. STOP takes effect at a command boundary. During a partial payload, direction changes fault and break or stop requests require a simultaneous FBRST reset.
+
+Combined FBRST writes follow the order in [PCSX2 Vif.cpp](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Vif.cpp#L132-L219). Local reset abandons partial commands, clears status, errors and CODE, and retains programmed data latches. VIF1 reset releases its PATH3 mask. A rejected release leaves the interface and GIF intact.
+
+[Control tests](tests/vif_tests.omg) and [FIFO tests](tests/vif_fifo_tests.omg) exercise split guest execution, aliases, register readback, cross-store data, rollback, independent masks and reset. With matching local NVM and Silicon `5a0b56e`, SCPH-30000 passed its VIF1 setup at 41,226,196 retired EE instructions and stopped on a word store to `0x1000F510` at `0x8000DA40` after 44,605,379 instructions.
 
 ## Scope
 
