@@ -52,8 +52,17 @@ consoles/<console>/
 ├── README.md
 ├── PROVENANCE.md
 ├── console.omg
-├── core/          # Hardware behavior, bus, video, audio, memory, timing
+├── domains.omg    # Named Omega domains for recurring hardware bounds
+├── core/          # Hardware behavior grouped into subsystem rooms (bus/, ppu/, io/, ...)
 ├── state/         # Console-owned savestate codec (plugs into runtime/timeline)
-├── hardware/      # Physical .fab circuits, PCBs, 3D enclosure meshes (when present)
+├── hardware/      # Physical specs in uniform board/, circuits/, enclosure/ rooms (when present)
 └── tests/         # Psi + native --compare-tests
 ```
+
+## 4. Naming, Domains & Separation of Concerns
+
+- **No single-letter symbols**: Use descriptive, domain-meaningful names for parameters, `let`/`mutable` bindings, and `use ... as <alias>` imports (e.g., `board`, `session`, `pixel_index`, `byte_offset`, `remaining` — never `b`, `s`, `i`, `n`, `p`, `v`).
+- **Prefer `domain` over repeated `requires`**: Recurring architectural bounds (RAM offsets, DMA/timer channel indices, screen coordinates, FD slots) belong in `domains.omg` (`runtime/machines/domains.omg` or `consoles/<console>/domains.omg`) rather than repeated raw numeric `requires` clauses.
+- **Keep 3D models in `consoles/*/hardware/.../enclosure/`**: Never place console 3D meshes, shells, or sculpts inside `apps/workbench/`.
+- **Share web bundlers through `host/web/`**: Workbench HTML bundlers live in `apps/workbench/<model>/bundler/` and compose onto `{nostalgia_host_web}/web.omg` / `ppc_disc_bundler.omg` instead of duplicating Base64, template, or JS glue.
+- **Modern Omega control flow**: Use `transition` for machine completion (no `[terminal-match]`, no statement blocks inside `transition` arms, no calls inside `transition` guards/subjects/terminal arguments).
