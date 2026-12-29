@@ -99,6 +99,26 @@ One board, one thread, one-field barriers. Alternate A, B, B, A in the same sess
 
 The decoder and timing comparisons used headless output. Use `--reference` immediately after the optional render selection to compare the full reference path against all enabled optimizations. Individual changes above were measured while introducing them. The [initial measurements](README.md) give additional context.
 
+### NTSC instruction clocks
+
+[Clocking](../../../consoles/nes/core/clocking.omg) takes a shorter path for NTSC instruction cycles before scanline 241 when no controller output or audio IRQ clear is pending. Both paths sample interrupt lines between the first two PPU dots. The next bus access or instruction end completes the third dot and the mapper and audio clocks. [Board tests](../../../consoles/nes/core/tests/board_tests.omg) cover a write crossing into vertical blank, NMI latency and delayed strobes. DMA, PAL and `--reference` use the general path.
+
+On Windows, run Contra (U) with one worker pinned to logical processor 6. Set N to 0 or 1 for headless or rendered output. A was `ffec7fd` and B added only this dispatch change.
+
+~~~sh
+build/nes/fleet/omega-program 1 980 1 --run 1 tests/nes/fleet/run.pads --render N contra.nes
+build/nes/fleet/omega-program 1 240 1 --profile 740 tests/nes/fleet/run.pads --render N contra.nes
+~~~
+
+| Output | A CPU ms/field | B CPU ms/field | Reduction | A active wall ms/field | B active wall ms/field |
+|---|---:|---:|---:|---:|---:|
+| Headless | 1.778 | 1.702 | 4.3% | 2.35, 2.00 | 1.95, 2.29 |
+| Rendered | 2.140 | 2.009 | 6.1% | 2.44, 2.45 | 2.27, 2.18 |
+
+CPU means include startup and all 980 fields over ABBA then BAAB. The first rendered block also ran two discarded audio experiments between the B samples. Active wall times use the profiler's full-board timer for the last 240 fields in BAAB order. The headless active samples overlap. These short shared-host runs cannot establish sustained fleet throughput.
+
+All final slot reports matched within each mode, including 29,182,394 cycles, 963 polls, 782,643 samples, PCM digest 12189658740106160480 and rendered picture digest 12933020947027449425. With the CPU fetch refactor in `9dc0fb8`, both the optimized and `--reference` rendered replays matched the same baseline. Separate checks matched Super Mario Bros. 3 (MMC3, 480 fields rendered) and Castlevania III (MMC5, 1,170 headless).
+
 ### CPU reads and mapper clocks
 
 On CPU reads from mirrored RAM and from PRG on mappers 0–4, skip the register and cartridge side-effect checks that cannot apply to these addresses. Keep PRG bank and pin decoding, both bus latches and the complete cycle. DMA still decodes its external and internal addresses separately. Mappers 0–4 also skip the per-cycle cartridge callback and expansion audio dispatch. Their APU, mixer and PPU clocks still run, including the deferred NTSC edge and MMC3 PPU address events. `--reference` selects the original dispatch.
