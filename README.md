@@ -19,7 +19,7 @@
 
 | Directory | Question | Contents |
 |---|---|---|
-| `consoles/` | What machine are we emulating? | `nes/`, `snes/`, `gba/`, `gamecube/`, `wii/` (Milestone 1); `genesis/`, `n64/`, `ps1/`, `dreamcast/`, `ps2/` (Milestone 2+) |
+| `consoles/` | What machine are we emulating? | `nes/`, `snes/`, `n64/`, `gba/`, `gamecube/`, `wii/` (Migrated); `genesis/`, `ps1/`, `dreamcast/`, `ps2/` (Planned) |
 | `runtime/` | How do we execute and coordinate machines? | Strict 5-layer DAG: `machines/` -> `topology/` -> `execution/` -> `timeline/` -> `sessions/` |
 | `media/` | What content can we load and interpret? | `cartridges/`, `discs/`, `saves/` |
 | `host/` | How do we interact with the real computer? | `graphics/`, `audio/`, `input/`, `library/`, `threading/`, `web/` |
@@ -30,7 +30,7 @@
 ## External Foundational Repositories
 
 Nostalgia keeps foundational infrastructure in sibling CathedralOS repositories rather than duplicating them:
-- **`../Silicon`**: Processor ISAs (`mos`, `wdc65816`, `spc700`, `gsu`, `arm`, `ppc`, `upd96050`, `hg51b`), CoW `PageStore`, interconnects, and Tier 2 lifting.
+- **`../Silicon`**: Processor ISAs (`mos`, `wdc65816`, `spc700`, `gsu`, `mips`, `arm`, `ppc`, `upd96050`, `hg51b`), CoW `PageStore`, interconnects, and Tier 2 lifting.
 - **`../Fabrica`**: Physical PCB/CAD engineering, 3D Studio rendering, and hardware circuit simulation.
 - **`../Gui` / `../Vector` / `../Scribe`**: Desktop windowing, immediate-mode UI, and vector graphics.
 
@@ -43,5 +43,6 @@ See the [NES and SNES guide](docs/nes-snes.md) for the players, single-process f
 Each console room preserves its exact source repository and import commit in `consoles/<console>/PROVENANCE.md`:
 - `consoles/nes/` — from `CathedralOS/GameCom`
 - `consoles/snes/` — from `CathedralOS/SuperGameCom`
+- `consoles/n64/` — from `CathedralOS/Iris64`
 - `consoles/gba/` — from `CathedralOS/Atlantis`
 - `consoles/gamecube/` & `consoles/wii/` — from `CathedralOS/Starlet`

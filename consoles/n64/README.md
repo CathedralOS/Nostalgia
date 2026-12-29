@@ -1,0 +1,10 @@
+# `consoles/n64` — Nintendo 64 (`NUS-001` / `NUS-CPU-04`)
+
+Pure-Omega, hardware-faithful, statically crash-free (`reaches none`, zero `Unsafe`) Nintendo 64 emulation core, deterministic savestate & physical device-event TAS layer, and Fabrica physical hardware model (`NUS-CPU-04` 4-layer mainboard + `NUS-01A-01` cartridge PCB + `.fab` circuits + `NUS-001` shell).
+
+## Room Structure
+
+- `console.omg` — Uniform Nostalgia console facade (`nostalgia_console_n64`) bridging onto `runtime/machines` (`93_750_000 / 1 Hz` `RationalClock`, `DeterministicHardwareProfile`, `FrameDescriptor`, `AudioFormat`) and `media/cartridges` (`N64HeaderInfo`).
+- `core/` — Pure-LLE `nostalgia_n64_core` (`NEC VR4300` MIPS III via `Silicon/processors/mips`, exact 2:3 `RCP` clock, `RSP` VU/SU + DMA, pixel-exact `RDP` rasterizer/combiner/blender + 9-bit RDRAM coverage, `VI` 5×3 silhouette AA scanout, `AI`/`PI`/`SI`/`RI`, `PIF`/`CIC`/Joybus/`NUS-020` VRU mic).
+- `state/` — Portable `"I64S"` binary savestate codec, instant savestate slots, subframe-exact physical device-event `"I64M"` TAS engine, and deterministic state/frame hashing.
+- `hardware/` — Physical `NUS-001` / `NUS-CPU-04` / `NUS-01A-01` Fabrica hardware engineering package (`nostalgia_console_n64_hardware`), `.fab` circuits, power tree, and physical cable rig.

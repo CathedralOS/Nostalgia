@@ -1,0 +1,1108 @@
+// Nintendo 64 RSP 128-Bit Vector Unit (VU) Arithmetic, Accumulator & RCP/RSQ.
+// Specialized zero-call 8-lane loops with direct scalar-broadcast / non-aliasing paths
+// and branchless sign-extension + split VMUD/VMAD (100% bit-exact LLE).
+use rsp/registers.omg;
+
+// Hardware-faithful 32-bit fixed-point reciprocal (0x8000_0000 / input) for VRCP/VRCPL.
+machine rsp_reciprocal(
+    input_s32: i32
+) -> u32
+    reaches none
+{
+    transition {
+        input_s32 == 0i32 -> 0x7FFF_FFFFu32,
+        input_s32 == -32768i32 -> 0xFFFF_0000u32,
+        _ -> compute_rcp(input_s32)
+    }
+
+    machine compute_rcp(input_s32: i32) -> u32 reaches none {
+        let neg: bool8 = input_s32 < 0i32;
+        let raw_u: u32 = |registers|::i32_to_u32_bits(input_s32);
+        let mag: u64 = match neg { true -> (0u32 -% raw_u) as u64, false -> raw_u as u64 };
+        transition mag > 0u64 {
+            false -> 0x7FFF_FFFFu32,
+            true -> finish_rcp(mag, neg)
+        }
+    }
+
+    machine finish_rcp(mag: u64, neg: bool8) -> u32 requires mag > 0u64 reaches none {
+        let q: u64 = 0x8000_0000u64 / mag;
+        let clamped: u32 = match q > 0x7FFF_FFFFu64 { true -> 0x7FFF_FFFFu32, false -> (q & 0xFFFF_FFFFu64) as u32 };
+        transition neg { true -> clamped ^ 0xFFFF_FFFFu32, false -> clamped }
+    }
+}
+
+// Integer square root for VRSQ/VRSQL.
+machine isqrt_u64(n: u64) -> u64 reaches none {
+    search_root(n, 0u64, 1u64 <<% 31u64, 32u32)
+
+    machine search_root(n: u64, res: u64, bit: u64, steps_left: u32) -> u64 terminates by steps_left reaches none {
+        transition (steps_left == 0u32) || (bit == 0u64) {
+            true -> res,
+            false -> step_root(n, res, bit, steps_left)
+        }
+    }
+
+    machine step_root(n: u64, res: u64, bit: u64, steps_left: u32) -> u64 requires steps_left > 0u32 terminates by steps_left reaches none {
+        let cand: u64 = res | bit;
+        let next_res: u64 = match (cand *% cand) <= n { true -> cand, false -> res };
+        search_root(n, next_res, bit >> 1u64, steps_left - 1u32)
+    }
+}
+
+machine rsp_inv_sqrt(input_s32: i32) -> u32 reaches none {
+    transition {
+        input_s32 == 0i32 -> 0x7FFF_FFFFu32,
+        input_s32 == -32768i32 -> 0xFFFF_0000u32,
+        _ -> compute_rsq(input_s32)
+    }
+
+    machine compute_rsq(input_s32: i32) -> u32 reaches none {
+        let neg: bool8 = input_s32 < 0i32;
+        let raw_u: u32 = |registers|::i32_to_u32_bits(input_s32);
+        let mag: u64 = match neg { true -> (0u32 -% raw_u) as u64, false -> raw_u as u64 };
+        let root: u64 = isqrt_u64(mag <<% 16u64);
+        transition root > 0u64 {
+            false -> 0x7FFF_FFFFu32,
+            true -> finish_rsq(root, neg)
+        }
+    }
+
+    machine finish_rsq(root: u64, neg: bool8) -> u32 requires root > 0u64 reaches none {
+        let q: u64 = 0x0000_007F_FFFF_FFFFu64 / root;
+        let clamped: u32 = match q > 0x7FFF_FFFFu64 { true -> 0x7FFF_FFFFu32, false -> (q & 0xFFFF_FFFFu64) as u32 };
+        transition neg { true -> clamped ^ 0xFFFF_FFFFu32, false -> clamped }
+    }
+}
+
+// Fast entry point for MAC family (funct 0x00..0x0F, ~75% of all VU ops).
+public machine exec_vu_mac_fast(
+    rsp: @mutable |registers|::RspState,
+    raw: u32
+)
+    reaches none
+{
+    let elem: u32 = (raw >> 21u32) & 0x0Fu32;
+    let vt: u32 = (raw >> 16u32) & 0x1Fu32;
+    let vs: u32 = (raw >> 11u32) & 0x1Fu32;
+    let vd: u32 = (raw >> 6u32) & 0x1Fu32;
+    let funct: u32 = raw & 0x0Fu32;
+    let vs_base: u64 = ((vs & 31u32) as u64) *% 8u64;
+    let vt_base: u64 = ((vt & 31u32) as u64) *% 8u64;
+    let vd_base: u64 = ((vd & 31u32) as u64) *% 8u64;
+
+    // Zero-copy scalar-broadcast fast path (elem >= 8, vd != vs): dominant in 3D matrix & audio FIR!
+    let is_scalar_fast: bool8 = (elem >= 8u32) && (vd != vs);
+    transition is_scalar_fast {
+        true -> run_mac_scalar(rsp, vs_base, vd_base, rsp.vpr[vt_base +% ((elem & 7u32) as u64)], funct),
+        false -> run_mac_general(rsp, vs_base, vt_base, vd_base, elem, funct)
+    }
+
+    machine run_mac_scalar(
+        rsp: @mutable |registers|::RspState,
+        vs: u64,
+        vd: u64,
+        tv: u16,
+        funct: u32
+    )
+        requires vs <= 248u64 && vd <= 248u64
+        reaches none
+    {
+        let ti_s: i64 = ((tv as i64) <<% 48i64) >> 48i64;
+        let ti_u: i64 = tv as i64;
+        transition funct {
+            0x00u32 -> sc_vmulf(rsp, vs, vd, ti_s, 0u64),
+            0x01u32 -> sc_vmulu(rsp, vs, vd, ti_s, 0u64),
+            0x04u32 -> sc_vmudl(rsp, vs, vd, tv as u64, 0u64),
+            0x05u32 -> sc_vmudm(rsp, vs, vd, ti_u, 0u64),
+            0x06u32 -> sc_vmudn(rsp, vs, vd, ti_s, 0u64),
+            0x07u32 -> sc_vmudh(rsp, vs, vd, ti_s, 0u64),
+            0x08u32 -> sc_vmacf(rsp, vs, vd, ti_s, false, 0u64),
+            0x09u32 -> sc_vmacf(rsp, vs, vd, ti_s, true, 0u64),
+            0x0Cu32 -> sc_vmadl(rsp, vs, vd, tv as u64, 0u64),
+            0x0Du32 -> sc_vmadm(rsp, vs, vd, ti_u, 0u64),
+            0x0Eu32 -> sc_vmadn(rsp, vs, vd, ti_s, 0u64),
+            0x0Fu32 -> sc_vmadh(rsp, vs, vd, ti_s, 0u64),
+            _ -> clear_vd_mac(rsp, vd)
+        }
+
+        machine sc_vmulf(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, ti, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((rsp.vpr[vs + i] as i64) <<% 48i64) >> 48i64;
+                let a48: i64 = ((si *% ti) *% 2i64) +% 0x8000i64;
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match a48 > 2147483647i64 { true -> 0x7FFFu16, false -> ((a48 >> 16i64) & 0xFFFFi64) as u16 };
+                sc_vmulf(rsp, vs, vd, ti, i + 1u64);
+            }
+        }
+
+        machine sc_vmulu(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, ti, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((rsp.vpr[vs + i] as i64) <<% 48i64) >> 48i64;
+                let a48: i64 = ((si *% ti) *% 2i64) +% 0x8000i64;
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < 0i64 -> 0x0000u16,
+                    a48 > 2147483647i64 -> 0xFFFFu16,
+                    _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                };
+                sc_vmulu(rsp, vs, vd, ti, i + 1u64);
+            }
+        }
+
+        machine sc_vmudl(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, tu: u64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, tu, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, tu: u64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let term: u64 = ((rsp.vpr[vs + i] as u64) *% tu) >> 16u64;
+                rsp.acc[i] = term as i64;
+                rsp.vpr[vd + i] = (term & 0xFFFFu64) as u16;
+                sc_vmudl(rsp, vs, vd, tu, i + 1u64);
+            }
+        }
+
+        machine sc_vmudm(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti_u: i64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, ti_u, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti_u: i64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((rsp.vpr[vs + i] as i64) <<% 48i64) >> 48i64;
+                let a48: i64 = si *% ti_u;
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = ((a48 >> 16i64) & 0xFFFFi64) as u16;
+                sc_vmudm(rsp, vs, vd, ti_u, i + 1u64);
+            }
+        }
+
+        machine sc_vmudn(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, ti, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let a48: i64 = (rsp.vpr[vs + i] as i64) *% ti;
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = (a48 & 0xFFFFi64) as u16;
+                sc_vmudn(rsp, vs, vd, ti, i + 1u64);
+            }
+        }
+
+        machine sc_vmudh(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, ti, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((rsp.vpr[vs + i] as i64) <<% 48i64) >> 48i64;
+                let p: i64 = si *% ti;
+                rsp.acc[i] = p <<% 16i64;
+                rsp.vpr[vd + i] = match {
+                    p < -32768i64 -> 0x8000u16,
+                    p > 32767i64 -> 0x7FFFu16,
+                    _ -> (p & 0xFFFFi64) as u16
+                };
+                sc_vmudh(rsp, vs, vd, ti, i + 1u64);
+            }
+        }
+
+        machine sc_vmacf(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, is_u: bool8, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, ti, is_u, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, is_u: bool8, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((rsp.vpr[vs + i] as i64) <<% 48i64) >> 48i64;
+                let acc: i64 = rsp.acc[i] +% ((si *% ti) *% 2i64);
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match is_u {
+                    true -> match {
+                        a48 < 0i64 -> 0x0000u16,
+                        a48 > 2147483647i64 -> 0xFFFFu16,
+                        _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                    },
+                    false -> match {
+                        a48 < -2147483648i64 -> 0x8000u16,
+                        a48 > 2147483647i64 -> 0x7FFFu16,
+                        _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                    }
+                };
+                sc_vmacf(rsp, vs, vd, ti, is_u, i + 1u64);
+            }
+        }
+
+        machine sc_vmadl(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, tu: u64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, tu, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, tu: u64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let acc: i64 = rsp.acc[i] +% ((((rsp.vpr[vs + i] as u64) *% tu) >> 16u64) as i64);
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < -2147483648i64 -> 0x0000u16,
+                    a48 > 2147483647i64 -> 0xFFFFu16,
+                    _ -> (a48 & 0xFFFFi64) as u16
+                };
+                sc_vmadl(rsp, vs, vd, tu, i + 1u64);
+            }
+        }
+
+        machine sc_vmadm(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti_u: i64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, ti_u, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti_u: i64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((rsp.vpr[vs + i] as i64) <<% 48i64) >> 48i64;
+                let acc: i64 = rsp.acc[i] +% (si *% ti_u);
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < -2147483648i64 -> 0x8000u16,
+                    a48 > 2147483647i64 -> 0x7FFFu16,
+                    _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                };
+                sc_vmadm(rsp, vs, vd, ti_u, i + 1u64);
+            }
+        }
+
+        machine sc_vmadn(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, ti, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let acc: i64 = rsp.acc[i] +% ((rsp.vpr[vs + i] as i64) *% ti);
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < -2147483648i64 -> 0x0000u16,
+                    a48 > 2147483647i64 -> 0xFFFFu16,
+                    _ -> (a48 & 0xFFFFi64) as u16
+                };
+                sc_vmadn(rsp, vs, vd, ti, i + 1u64);
+            }
+        }
+
+        machine sc_vmadh(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+            requires i <= 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, vs, vd, ti, i) }
+            machine step(rsp: @mutable |registers|::RspState, vs: u64, vd: u64, ti: i64, i: u64)
+                requires i < 8u64 && vs <= 248u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((rsp.vpr[vs + i] as i64) <<% 48i64) >> 48i64;
+                let acc: i64 = rsp.acc[i] +% ((si *% ti) <<% 16i64);
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < -2147483648i64 -> 0x8000u16,
+                    a48 > 2147483647i64 -> 0x7FFFu16,
+                    _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                };
+                sc_vmadh(rsp, vs, vd, ti, i + 1u64);
+            }
+        }
+    }
+
+    machine clear_vd_mac(rsp: @mutable |registers|::RspState, vd_base: u64) requires vd_base <= 248u64 reaches none {
+        rsp.vpr[vd_base] = 0u16; rsp.vpr[vd_base + 1u64] = 0u16;
+        rsp.vpr[vd_base + 2u64] = 0u16; rsp.vpr[vd_base + 3u64] = 0u16;
+        rsp.vpr[vd_base + 4u64] = 0u16; rsp.vpr[vd_base + 5u64] = 0u16;
+        rsp.vpr[vd_base + 6u64] = 0u16; rsp.vpr[vd_base + 7u64] = 0u16;
+    }
+
+    machine run_mac_general(
+        rsp: @mutable |registers|::RspState,
+        vs_base: u64,
+        vt_base: u64,
+        vd_base: u64,
+        elem: u32,
+        funct: u32
+    )
+        requires vs_base <= 248u64 && vt_base <= 248u64 && vd_base <= 248u64
+        reaches none
+    {
+        let s_lanes: [u16; 8] = [
+            rsp.vpr[vs_base], rsp.vpr[vs_base + 1u64], rsp.vpr[vs_base + 2u64], rsp.vpr[vs_base + 3u64],
+            rsp.vpr[vs_base + 4u64], rsp.vpr[vs_base + 5u64], rsp.vpr[vs_base + 6u64], rsp.vpr[vs_base + 7u64]
+        ];
+        let t_lanes: [u16; 8] = match {
+            elem <= 1u32 -> [
+                rsp.vpr[vt_base], rsp.vpr[vt_base + 1u64], rsp.vpr[vt_base + 2u64], rsp.vpr[vt_base + 3u64],
+                rsp.vpr[vt_base + 4u64], rsp.vpr[vt_base + 5u64], rsp.vpr[vt_base + 6u64], rsp.vpr[vt_base + 7u64]
+            ],
+            elem >= 8u32 -> {
+                let tv: u16 = rsp.vpr[vt_base +% ((elem & 7u32) as u64)];
+                [tv, tv, tv, tv, tv, tv, tv, tv]
+            },
+            elem <= 3u32 -> {
+                let qoff: u64 = (elem & 1u32) as u64;
+                let t0: u16 = rsp.vpr[vt_base +% qoff];
+                let t2: u16 = rsp.vpr[vt_base +% 2u64 +% qoff];
+                let t4: u16 = rsp.vpr[vt_base +% 4u64 +% qoff];
+                let t6: u16 = rsp.vpr[vt_base +% 6u64 +% qoff];
+                [t0, t0, t2, t2, t4, t4, t6, t6]
+            },
+            _ -> {
+                let hoff: u64 = (elem & 3u32) as u64;
+                let t0: u16 = rsp.vpr[vt_base +% hoff];
+                let t4: u16 = rsp.vpr[vt_base +% 4u64 +% hoff];
+                [t0, t0, t0, t0, t4, t4, t4, t4]
+            }
+        };
+        transition funct {
+            0x00u32 -> vv_vmulf(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x01u32 -> vv_vmulu(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x04u32 -> vv_vmudl(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x05u32 -> vv_vmudm(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x06u32 -> vv_vmudn(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x07u32 -> vv_vmudh(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x08u32 -> vv_vmacf(rsp, @s_lanes, @t_lanes, vd_base, false, 0u64),
+            0x09u32 -> vv_vmacf(rsp, @s_lanes, @t_lanes, vd_base, true, 0u64),
+            0x0Cu32 -> vv_vmadl(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x0Du32 -> vv_vmadm(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x0Eu32 -> vv_vmadn(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x0Fu32 -> vv_vmadh(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            _ -> clear_vd_mac(rsp, vd_base)
+        }
+
+        machine vv_vmulf(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((s[i] as i64) <<% 48i64) >> 48i64;
+                let ti: i64 = ((t[i] as i64) <<% 48i64) >> 48i64;
+                let a48: i64 = ((si *% ti) *% 2i64) +% 0x8000i64;
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match a48 > 2147483647i64 { true -> 0x7FFFu16, false -> ((a48 >> 16i64) & 0xFFFFi64) as u16 };
+                vv_vmulf(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine vv_vmulu(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((s[i] as i64) <<% 48i64) >> 48i64;
+                let ti: i64 = ((t[i] as i64) <<% 48i64) >> 48i64;
+                let a48: i64 = ((si *% ti) *% 2i64) +% 0x8000i64;
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < 0i64 -> 0x0000u16,
+                    a48 > 2147483647i64 -> 0xFFFFu16,
+                    _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                };
+                vv_vmulu(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine vv_vmudl(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let term: u64 = ((s[i] as u64) *% (t[i] as u64)) >> 16u64;
+                rsp.acc[i] = term as i64;
+                rsp.vpr[vd + i] = (term & 0xFFFFu64) as u16;
+                vv_vmudl(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine vv_vmudm(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((s[i] as i64) <<% 48i64) >> 48i64;
+                let a48: i64 = si *% (t[i] as i64);
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = ((a48 >> 16i64) & 0xFFFFi64) as u16;
+                vv_vmudm(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine vv_vmudn(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let ti: i64 = ((t[i] as i64) <<% 48i64) >> 48i64;
+                let a48: i64 = (s[i] as i64) *% ti;
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = (a48 & 0xFFFFi64) as u16;
+                vv_vmudn(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine vv_vmudh(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((s[i] as i64) <<% 48i64) >> 48i64;
+                let ti: i64 = ((t[i] as i64) <<% 48i64) >> 48i64;
+                let p: i64 = si *% ti;
+                rsp.acc[i] = p <<% 16i64;
+                rsp.vpr[vd + i] = match {
+                    p < -32768i64 -> 0x8000u16,
+                    p > 32767i64 -> 0x7FFFu16,
+                    _ -> (p & 0xFFFFi64) as u16
+                };
+                vv_vmudh(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine vv_vmacf(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, is_u: bool8, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, is_u, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, is_u: bool8, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((s[i] as i64) <<% 48i64) >> 48i64;
+                let ti: i64 = ((t[i] as i64) <<% 48i64) >> 48i64;
+                let acc: i64 = rsp.acc[i] +% ((si *% ti) *% 2i64);
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match is_u {
+                    true -> match {
+                        a48 < 0i64 -> 0x0000u16,
+                        a48 > 2147483647i64 -> 0xFFFFu16,
+                        _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                    },
+                    false -> match {
+                        a48 < -2147483648i64 -> 0x8000u16,
+                        a48 > 2147483647i64 -> 0x7FFFu16,
+                        _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                    }
+                };
+                vv_vmacf(rsp, s, t, vd, is_u, i + 1u64);
+            }
+        }
+
+        machine vv_vmadl(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let acc: i64 = rsp.acc[i] +% ((((s[i] as u64) *% (t[i] as u64)) >> 16u64) as i64);
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < -2147483648i64 -> 0x0000u16,
+                    a48 > 2147483647i64 -> 0xFFFFu16,
+                    _ -> (a48 & 0xFFFFi64) as u16
+                };
+                vv_vmadl(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine vv_vmadm(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((s[i] as i64) <<% 48i64) >> 48i64;
+                let acc: i64 = rsp.acc[i] +% (si *% (t[i] as i64));
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < -2147483648i64 -> 0x8000u16,
+                    a48 > 2147483647i64 -> 0x7FFFu16,
+                    _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                };
+                vv_vmadm(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine vv_vmadn(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let ti: i64 = ((t[i] as i64) <<% 48i64) >> 48i64;
+                let acc: i64 = rsp.acc[i] +% ((s[i] as i64) *% ti);
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < -2147483648i64 -> 0x0000u16,
+                    a48 > 2147483647i64 -> 0xFFFFu16,
+                    _ -> (a48 & 0xFFFFi64) as u16
+                };
+                vv_vmadn(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine vv_vmadh(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step(rsp, s, t, vd, i) }
+            machine step(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i64 = ((s[i] as i64) <<% 48i64) >> 48i64;
+                let ti: i64 = ((t[i] as i64) <<% 48i64) >> 48i64;
+                let acc: i64 = rsp.acc[i] +% ((si *% ti) <<% 16i64);
+                let a48: i64 = match {
+                    acc >= 140737488355328i64 -> acc -% 281474976710656i64,
+                    acc < -140737488355328i64 -> acc +% 281474976710656i64,
+                    _ -> acc
+                };
+                rsp.acc[i] = a48;
+                rsp.vpr[vd + i] = match {
+                    a48 < -2147483648i64 -> 0x8000u16,
+                    a48 > 2147483647i64 -> 0x7FFFu16,
+                    _ -> ((a48 >> 16i64) & 0xFFFFi64) as u16
+                };
+                vv_vmadh(rsp, s, t, vd, i + 1u64);
+            }
+        }
+    }
+}
+
+public machine exec_vu_op(
+    rsp: @mutable |registers|::RspState,
+    raw: u32
+)
+    reaches none
+{
+    let funct: u32 = raw & 0x3Fu32;
+    transition {
+        funct <= 0x0Fu32 -> exec_vu_mac_fast(rsp, raw),
+        _ -> exec_vu_non_mac(rsp, raw)
+    }
+}
+
+public machine exec_vu_non_mac(
+    rsp: @mutable |registers|::RspState,
+    raw: u32
+)
+    reaches none
+{
+    let elem: u32 = (raw >> 21u32) & 0x0Fu32;
+    let vt: u32 = (raw >> 16u32) & 0x1Fu32;
+    let vs: u32 = (raw >> 11u32) & 0x1Fu32;
+    let vd: u32 = (raw >> 6u32) & 0x1Fu32;
+    let funct: u32 = raw & 0x3Fu32;
+
+    transition {
+        funct == 0x30u32 -> do_vrcp(rsp, vt, vd, vs, elem, false, false),
+        funct == 0x31u32 -> do_vrcp(rsp, vt, vd, vs, elem, true, false),
+        funct == 0x32u32 -> do_vrcph(rsp, vt, vd, vs, elem),
+        funct == 0x33u32 -> do_vmov(rsp, vt, vd, vs, elem),
+        funct == 0x34u32 -> do_vrcp(rsp, vt, vd, vs, elem, false, true),
+        funct == 0x35u32 -> do_vrcp(rsp, vt, vd, vs, elem, true, true),
+        funct == 0x36u32 -> do_vrcph(rsp, vt, vd, vs, elem),
+        funct == 0x37u32 -> {},
+        _ -> run_8_lanes(rsp, vs, vt, vd, elem, funct)
+    }
+
+    machine do_vrcph(rsp: @mutable |registers|::RspState, vt: u32, vd: u32, de_raw: u32, elem: u32) reaches none {
+        let src_lane: u32 = elem & 7u32;
+        let dst_lane: u32 = de_raw & 7u32;
+        let val: u16 = rsp.vpr[((((vt & 31u32) <<% 3u32) | src_lane) as u64) & 0xFFu64];
+        rsp.div_in = |registers|::u16_to_i16_bits(val);
+        rsp.div_dp = true;
+        copy_vt_to_acc_lo(rsp, vt, elem, 0u32);
+        rsp.vpr[((((vd & 31u32) <<% 3u32) | dst_lane) as u64) & 0xFFu64] = ((rsp.div_out >> 16u32) & 0xFFFFu32) as u16;
+    }
+
+    machine do_vmov(rsp: @mutable |registers|::RspState, vt: u32, vd: u32, de_raw: u32, elem: u32) reaches none {
+        let src_lane: u32 = elem & 7u32;
+        let dst_lane: u32 = de_raw & 7u32;
+        let val: u16 = rsp.vpr[((((vt & 31u32) <<% 3u32) | src_lane) as u64) & 0xFFu64];
+        copy_vt_to_acc_lo(rsp, vt, elem, 0u32);
+        rsp.vpr[((((vd & 31u32) <<% 3u32) | dst_lane) as u64) & 0xFFu64] = val;
+    }
+
+    machine do_vrcp(rsp: @mutable |registers|::RspState, vt: u32, vd: u32, de_raw: u32, elem: u32, is_low: bool8, is_rsq: bool8) reaches none {
+        let src_lane: u32 = elem & 7u32;
+        let dst_lane: u32 = de_raw & 7u32;
+        let lo16: u16 = rsp.vpr[((((vt & 31u32) <<% 3u32) | src_lane) as u64) & 0xFFu64];
+        let input32: i32 = match is_low && rsp.div_dp {
+            true -> |registers|::u32_to_i32_bits(((|registers|::i16_to_u16_bits(rsp.div_in) as u32) <<% 16u32) | (lo16 as u32)),
+            false -> ((lo16 as i32) <<% 16i32) >> 16i32
+        };
+        let out32: u32 = match is_rsq {
+            true -> rsp_inv_sqrt(input32),
+            false -> rsp_reciprocal(input32)
+        };
+        rsp.div_out = out32;
+        rsp.div_dp = false;
+        copy_vt_to_acc_lo(rsp, vt, elem, 0u32);
+        rsp.vpr[((((vd & 31u32) <<% 3u32) | dst_lane) as u64) & 0xFFu64] = (out32 & 0xFFFFu32) as u16;
+    }
+
+    machine copy_vt_to_acc_lo(rsp: @mutable |registers|::RspState, vt: u32, elem: u32, lane: u32)
+        requires lane <= 8u32
+        terminates by 8u32 - lane
+        reaches none
+    {
+        transition lane < 8u32 {
+            false -> {},
+            true -> set_one(rsp, vt, elem, lane)
+        }
+
+        machine set_one(rsp: @mutable |registers|::RspState, vt: u32, elem: u32, lane: u32)
+            requires lane < 8u32
+            terminates by 8u32 - lane
+            reaches none
+        {
+            let e: u32 = elem & 0x0Fu32;
+            let src_l: u32 = match {
+                e < 2u32 -> lane & 7u32,
+                e < 4u32 -> (lane & 6u32) | (e & 1u32),
+                e < 8u32 -> (lane & 4u32) | (e & 3u32),
+                _ -> e & 7u32
+            };
+            let lo: u16 = rsp.vpr[((((vt & 31u32) <<% 3u32) | src_l) as u64) & 0xFFu64];
+            let li: u64 = lane as u64;
+            rsp.acc[li] = (rsp.acc[li] & -65536i64) | (lo as i64);
+            copy_vt_to_acc_lo(rsp, vt, elem, lane + 1u32);
+        }
+    }
+
+    machine run_8_lanes(
+        rsp: @mutable |registers|::RspState,
+        vs: u32,
+        vt: u32,
+        vd: u32,
+        elem: u32,
+        funct: u32
+    )
+        reaches none
+    {
+        let vs_base: u64 = ((vs & 31u32) as u64) *% 8u64;
+        let vt_base: u64 = ((vt & 31u32) as u64) *% 8u64;
+        let vd_base: u64 = ((vd & 31u32) as u64) *% 8u64;
+        let s_lanes: [u16; 8] = [
+            rsp.vpr[vs_base], rsp.vpr[vs_base +% 1u64], rsp.vpr[vs_base +% 2u64], rsp.vpr[vs_base +% 3u64],
+            rsp.vpr[vs_base +% 4u64], rsp.vpr[vs_base +% 5u64], rsp.vpr[vs_base +% 6u64], rsp.vpr[vs_base +% 7u64]
+        ];
+        let t_lanes: [u16; 8] = match {
+            elem <= 1u32 -> [
+                rsp.vpr[vt_base], rsp.vpr[vt_base +% 1u64], rsp.vpr[vt_base +% 2u64], rsp.vpr[vt_base +% 3u64],
+                rsp.vpr[vt_base +% 4u64], rsp.vpr[vt_base +% 5u64], rsp.vpr[vt_base +% 6u64], rsp.vpr[vt_base +% 7u64]
+            ],
+            elem >= 8u32 -> {
+                let tv: u16 = rsp.vpr[vt_base +% ((elem & 7u32) as u64)];
+                [tv, tv, tv, tv, tv, tv, tv, tv]
+            },
+            elem <= 3u32 -> {
+                let qoff: u64 = (elem & 1u32) as u64;
+                let t0: u16 = rsp.vpr[vt_base +% qoff];
+                let t2: u16 = rsp.vpr[vt_base +% 2u64 +% qoff];
+                let t4: u16 = rsp.vpr[vt_base +% 4u64 +% qoff];
+                let t6: u16 = rsp.vpr[vt_base +% 6u64 +% qoff];
+                [t0, t0, t2, t2, t4, t4, t6, t6]
+            },
+            _ -> {
+                let hoff: u64 = (elem & 3u32) as u64;
+                let t0: u16 = rsp.vpr[vt_base +% hoff];
+                let t4: u16 = rsp.vpr[vt_base +% 4u64 +% hoff];
+                [t0, t0, t0, t0, t4, t4, t4, t4]
+            }
+        };
+
+        transition funct {
+            0x10u32 -> loop_vadd_sub(rsp, @s_lanes, @t_lanes, vd_base, rsp.vco, false, 0u64),
+            0x11u32 -> loop_vadd_sub(rsp, @s_lanes, @t_lanes, vd_base, rsp.vco, true, 0u64),
+            0x13u32 -> loop_vabs(rsp, @s_lanes, @t_lanes, vd_base, 0u64),
+            0x14u32 -> loop_vaddc(rsp, @s_lanes, @t_lanes, vd_base, 0u16, 0u64),
+            0x15u32 -> loop_vsubc(rsp, @s_lanes, @t_lanes, vd_base, 0u16, 0u64),
+            0x1Du32 -> do_vsar_all(rsp, vd_base, elem),
+            0x20u32 -> loop_vcmp(rsp, @s_lanes, @t_lanes, vd_base, rsp.vco, 0u32, 0u16, 0u64),
+            0x21u32 -> loop_vcmp(rsp, @s_lanes, @t_lanes, vd_base, rsp.vco, 1u32, 0u16, 0u64),
+            0x22u32 -> loop_vcmp(rsp, @s_lanes, @t_lanes, vd_base, rsp.vco, 2u32, 0u16, 0u64),
+            0x23u32 -> loop_vcmp(rsp, @s_lanes, @t_lanes, vd_base, rsp.vco, 3u32, 0u16, 0u64),
+            0x24u32 -> loop_vcl(rsp, @s_lanes, @t_lanes, vd_base, rsp.vco, rsp.vcc, rsp.vce, 0u16, 0u64),
+            0x25u32 -> loop_vch(rsp, @s_lanes, @t_lanes, vd_base, 0u16, 0u16, 0u8, 0u64),
+            0x26u32 -> loop_vcr(rsp, @s_lanes, @t_lanes, vd_base, 0u16, 0u64),
+            0x27u32 -> loop_vmrg(rsp, @s_lanes, @t_lanes, vd_base, rsp.vcc, 0u64),
+            0x28u32 -> loop_vlogic(rsp, @s_lanes, @t_lanes, vd_base, 0u32, 0u64),
+            0x29u32 -> loop_vlogic(rsp, @s_lanes, @t_lanes, vd_base, 3u32, 0u64),
+            0x2Au32 -> loop_vlogic(rsp, @s_lanes, @t_lanes, vd_base, 1u32, 0u64),
+            0x2Bu32 -> loop_vlogic(rsp, @s_lanes, @t_lanes, vd_base, 4u32, 0u64),
+            0x2Cu32 -> loop_vlogic(rsp, @s_lanes, @t_lanes, vd_base, 2u32, 0u64),
+            0x2Du32 -> loop_vlogic(rsp, @s_lanes, @t_lanes, vd_base, 5u32, 0u64),
+            _ -> loop_vzero(rsp, vd_base, 0u64)
+        }
+
+        machine clear_vco_vce(rsp: @mutable |registers|::RspState) reaches none {
+            rsp.vco = 0u16;
+            rsp.vce = 0u8;
+        }
+
+        machine finish_vco(rsp: @mutable |registers|::RspState, vco_acc: u16) reaches none {
+            rsp.vco = vco_acc;
+        }
+
+        machine finish_vcc_clear_vco(rsp: @mutable |registers|::RspState, vcc_acc: u16) reaches none {
+            rsp.vcc = vcc_acc;
+            rsp.vco = 0u16;
+            rsp.vce = 0u8;
+        }
+
+        machine finish_vch_flags(rsp: @mutable |registers|::RspState, vco_acc: u16, vcc_acc: u16, vce_acc: u8) reaches none {
+            rsp.vco = vco_acc;
+            rsp.vcc = vcc_acc;
+            rsp.vce = vce_acc;
+        }
+
+        machine loop_vadd_sub(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, old_vco: u16, is_sub: bool8, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> clear_vco_vce(rsp), true -> step_vadd_sub(rsp, s, t, vd, old_vco, is_sub, i) }
+            machine step_vadd_sub(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, old_vco: u16, is_sub: bool8, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i32 = ((s[i] as i32) <<% 16i32) >> 16i32;
+                let ti: i32 = ((t[i] as i32) <<% 16i32) >> 16i32;
+                let c: i32 = (((old_vco >> (i as u16)) & 1u16) as i32);
+                let res: i32 = match is_sub { true -> si -% ti -% c, false -> si +% ti +% c };
+                let lo: u16 = ((res as i64) & 0xFFFFi64) as u16;
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (lo as i64);
+                rsp.vpr[vd + i] = match {
+                    res < -32768i32 -> 0x8000u16,
+                    res > 32767i32 -> 0x7FFFu16,
+                    _ -> lo
+                };
+                loop_vadd_sub(rsp, s, t, vd, old_vco, is_sub, i + 1u64);
+            }
+        }
+
+        machine loop_vabs(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step_vabs(rsp, s, t, vd, i) }
+            machine step_vabs(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let si: i32 = ((s[i] as i32) <<% 16i32) >> 16i32;
+                let ti: i32 = ((t[i] as i32) <<% 16i32) >> 16i32;
+                let res: i32 = match { si < 0i32 -> 0i32 -% ti, si == 0i32 -> 0i32, _ -> ti };
+                let lo: u16 = ((res as i64) & 0xFFFFi64) as u16;
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (lo as i64);
+                rsp.vpr[vd + i] = match res > 32767i32 {
+                    true -> 0x7FFFu16,
+                    false -> lo
+                };
+                loop_vabs(rsp, s, t, vd, i + 1u64);
+            }
+        }
+
+        machine loop_vaddc(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, vco_acc: u16, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> finish_vco(rsp, vco_acc), true -> step_vaddc(rsp, s, t, vd, vco_acc, i) }
+            machine step_vaddc(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, vco_acc: u16, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let sum: u32 = (s[i] as u32) +% (t[i] as u32);
+                let out: u16 = (sum & 0xFFFFu32) as u16;
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (out as i64);
+                rsp.vpr[vd + i] = out;
+                let nvco: u16 = match (sum & 0x10000u32) != 0u32 { true -> vco_acc | (1u16 <<% (i as u16)), false -> vco_acc };
+                loop_vaddc(rsp, s, t, vd, nvco, i + 1u64);
+            }
+        }
+
+        machine loop_vsubc(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, vco_acc: u16, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> finish_vco(rsp, vco_acc), true -> step_vsubc(rsp, s, t, vd, vco_acc, i) }
+            machine step_vsubc(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, vco_acc: u16, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let sv: u16 = s[i];
+                let tv: u16 = t[i];
+                let out: u16 = (((sv as u32) -% (tv as u32)) & 0xFFFFu32) as u16;
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (out as i64);
+                rsp.vpr[vd + i] = out;
+                let with_lo: u16 = match sv < tv { true -> vco_acc | (1u16 <<% (i as u16)), false -> vco_acc };
+                let nvco: u16 = match sv != tv { true -> with_lo | (1u16 <<% ((i + 8u64) as u16)), false -> with_lo };
+                loop_vsubc(rsp, s, t, vd, nvco, i + 1u64);
+            }
+        }
+
+        machine do_vsar_all(rsp: @mutable |registers|::RspState, vd: u64, elem: u32) requires vd <= 248u64 reaches none {
+            transition elem {
+                8u32 -> loop_vsar_shift(rsp, vd, 32i64, 0u64),
+                9u32 -> loop_vsar_shift(rsp, vd, 16i64, 0u64),
+                10u32 -> loop_vsar_shift(rsp, vd, 0i64, 0u64),
+                _ -> clear_vd_vsar(rsp, vd)
+            }
+
+            machine loop_vsar_shift(rsp: @mutable |registers|::RspState, vd: u64, sh: i64, i: u64)
+                requires i <= 8u64 && vd <= 248u64 && sh >= 0i64 && sh <= 32i64 terminates by 8u64 - i reaches none
+            {
+                transition i < 8u64 { false -> {}, true -> step_vsar_shift(rsp, vd, sh, i) }
+                machine step_vsar_shift(rsp: @mutable |registers|::RspState, vd: u64, sh: i64, i: u64)
+                    requires i < 8u64 && vd <= 248u64 && sh >= 0i64 && sh <= 32i64 terminates by 8u64 - i reaches none
+                {
+                    rsp.vpr[vd + i] = ((rsp.acc[i] >> sh) & 0xFFFFi64) as u16;
+                    loop_vsar_shift(rsp, vd, sh, i + 1u64);
+                }
+            }
+
+            machine clear_vd_vsar(rsp: @mutable |registers|::RspState, vd_base: u64) requires vd_base <= 248u64 reaches none {
+                rsp.vpr[vd_base] = 0u16; rsp.vpr[vd_base + 1u64] = 0u16;
+                rsp.vpr[vd_base + 2u64] = 0u16; rsp.vpr[vd_base + 3u64] = 0u16;
+                rsp.vpr[vd_base + 4u64] = 0u16; rsp.vpr[vd_base + 5u64] = 0u16;
+                rsp.vpr[vd_base + 6u64] = 0u16; rsp.vpr[vd_base + 7u64] = 0u16;
+            }
+        }
+
+        machine loop_vcmp(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, old_vco: u16, kind: u32, vcc_acc: u16, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> finish_vcc_clear_vco(rsp, vcc_acc), true -> step_vcmp(rsp, s, t, vd, old_vco, kind, vcc_acc, i) }
+            machine step_vcmp(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, old_vco: u16, kind: u32, vcc_acc: u16, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let sv: u16 = s[i];
+                let tv: u16 = t[i];
+                let si: i32 = ((sv as i32) <<% 16i32) >> 16i32;
+                let ti: i32 = ((tv as i32) <<% 16i32) >> 16i32;
+                let bit_lo: u16 = 1u16 <<% (i as u16);
+                let carry_in: bool8 = (old_vco & bit_lo) != 0u16;
+                let ne_in: bool8 = (old_vco & (1u16 <<% ((i + 8u64) as u16))) != 0u16;
+                let cond: bool8 = match kind {
+                    0u32 -> (si < ti) || ((si == ti) && carry_in && ne_in),
+                    1u32 -> (si == ti) && !ne_in,
+                    2u32 -> (si != ti) || ne_in,
+                    _ -> (si > ti) || ((si == ti) && (!carry_in || !ne_in))
+                };
+                let out: u16 = match cond { true -> sv, false -> tv };
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (out as i64);
+                rsp.vpr[vd + i] = out;
+                let nvcc: u16 = match cond { true -> vcc_acc | bit_lo, false -> vcc_acc };
+                loop_vcmp(rsp, s, t, vd, old_vco, kind, nvcc, i + 1u64);
+            }
+        }
+
+        machine loop_vcl(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, old_vco: u16, old_vcc: u16, old_vce: u8, vcc_acc: u16, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> finish_vcc_clear_vco(rsp, vcc_acc), true -> step_vcl(rsp, s, t, vd, old_vco, old_vcc, old_vce, vcc_acc, i) }
+            machine step_vcl(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, old_vco: u16, old_vcc: u16, old_vce: u8, vcc_acc: u16, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let sv: u16 = s[i];
+                let tv: u16 = t[i];
+                let bit_lo: u16 = 1u16 <<% (i as u16);
+                let bit_hi: u16 = 1u16 <<% ((i + 8u64) as u16);
+                let sign: bool8 = (old_vco & bit_lo) != 0u16;
+                let ne: bool8 = (old_vco & bit_hi) != 0u16;
+                let vce_flag: bool8 = ((old_vce >> (i as u8)) & 1u8) != 0u8;
+                let old_le: bool8 = (old_vcc & bit_lo) != 0u16;
+                let old_ge: bool8 = (old_vcc & bit_hi) != 0u16;
+                let sum: u32 = (sv as u32) +% (tv as u32);
+                let le: bool8 = match sign && !ne {
+                    true -> match vce_flag { true -> sum <= 0x10000u32, false -> sum == 0u32 },
+                    false -> old_le
+                };
+                let ge: bool8 = match !sign && !ne { true -> sv >= tv, false -> old_ge };
+                let vcc_a: u16 = match le { true -> vcc_acc | bit_lo, false -> vcc_acc };
+                let nvcc: u16 = match ge { true -> vcc_a | bit_hi, false -> vcc_a };
+                let out: u16 = match sign {
+                    true -> match le { true -> 0u16 -% tv, false -> sv },
+                    false -> match ge { true -> tv, false -> sv }
+                };
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (out as i64);
+                rsp.vpr[vd + i] = out;
+                loop_vcl(rsp, s, t, vd, old_vco, old_vcc, old_vce, nvcc, i + 1u64);
+            }
+        }
+
+        machine loop_vch(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, vco_acc: u16, vcc_acc: u16, vce_acc: u8, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> finish_vch_flags(rsp, vco_acc, vcc_acc, vce_acc), true -> step_vch(rsp, s, t, vd, vco_acc, vcc_acc, vce_acc, i) }
+            machine step_vch(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, vco_acc: u16, vcc_acc: u16, vce_acc: u8, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let sv: u16 = s[i];
+                let tv: u16 = t[i];
+                let si: i32 = ((sv as i32) <<% 16i32) >> 16i32;
+                let ti: i32 = ((tv as i32) <<% 16i32) >> 16i32;
+                let bit_lo: u16 = 1u16 <<% (i as u16);
+                let bit_hi: u16 = 1u16 <<% ((i + 8u64) as u16);
+                let sign: bool8 = ((sv ^ tv) & 0x8000u16) != 0u16;
+                let sum: i32 = si +% ti;
+                let le: bool8 = match sign { true -> sum <= 0i32, false -> ti < 0i32 };
+                let ge: bool8 = match sign { true -> ti < 0i32, false -> si >= ti };
+                let ce: bool8 = sign && (sum == -1i32);
+                let ne: bool8 = match sign { true -> (sum != 0i32) && (sum != -1i32), false -> si != ti };
+                let out: u16 = match sign {
+                    true -> match le { true -> (((0i32 -% ti) as i64) & 0xFFFFi64) as u16, false -> sv },
+                    false -> match ge { true -> tv, false -> sv }
+                };
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (out as i64);
+                rsp.vpr[vd + i] = out;
+                let vco_a: u16 = match sign { true -> vco_acc | bit_lo, false -> vco_acc };
+                let nvco: u16 = match ne { true -> vco_a | bit_hi, false -> vco_a };
+                let vcc_a: u16 = match le { true -> vcc_acc | bit_lo, false -> vcc_acc };
+                let nvcc: u16 = match ge { true -> vcc_a | bit_hi, false -> vcc_a };
+                let nvce: u8 = match ce { true -> vce_acc | (1u8 <<% (i as u8)), false -> vce_acc };
+                loop_vch(rsp, s, t, vd, nvco, nvcc, nvce, i + 1u64);
+            }
+        }
+
+        machine loop_vcr(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, vcc_acc: u16, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> finish_vcc_clear_vco(rsp, vcc_acc), true -> step_vcr(rsp, s, t, vd, vcc_acc, i) }
+            machine step_vcr(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, vcc_acc: u16, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let sv: u16 = s[i];
+                let tv: u16 = t[i];
+                let si: i32 = ((sv as i32) <<% 16i32) >> 16i32;
+                let ti: i32 = ((tv as i32) <<% 16i32) >> 16i32;
+                let bit_lo: u16 = 1u16 <<% (i as u16);
+                let bit_hi: u16 = 1u16 <<% ((i + 8u64) as u16);
+                let sign: bool8 = ((sv ^ tv) & 0x8000u16) != 0u16;
+                let le: bool8 = match sign { true -> (si +% ti +% 1i32) <= 0i32, false -> ti < 0i32 };
+                let ge: bool8 = match sign { true -> ti < 0i32, false -> si >= ti };
+                let vcc_a: u16 = match le { true -> vcc_acc | bit_lo, false -> vcc_acc };
+                let nvcc: u16 = match ge { true -> vcc_a | bit_hi, false -> vcc_a };
+                let out: u16 = match sign {
+                    true -> match le { true -> tv ^ 0xFFFFu16, false -> sv },
+                    false -> match ge { true -> tv, false -> sv }
+                };
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (out as i64);
+                rsp.vpr[vd + i] = out;
+                loop_vcr(rsp, s, t, vd, nvcc, i + 1u64);
+            }
+        }
+
+        machine loop_vmrg(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, old_vcc: u16, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> clear_vco_vce(rsp), true -> step_vmrg(rsp, s, t, vd, old_vcc, i) }
+            machine step_vmrg(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, old_vcc: u16, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let out: u16 = match (old_vcc & (1u16 <<% (i as u16))) != 0u16 { true -> s[i], false -> t[i] };
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (out as i64);
+                rsp.vpr[vd + i] = out;
+                loop_vmrg(rsp, s, t, vd, old_vcc, i + 1u64);
+            }
+        }
+
+        machine loop_vlogic(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, kind: u32, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step_vlogic(rsp, s, t, vd, kind, i) }
+            machine step_vlogic(rsp: @mutable |registers|::RspState, s: @[u16; 8], t: @[u16; 8], vd: u64, kind: u32, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                let v: u16 = match kind {
+                    0u32 -> s[i] & t[i],
+                    1u32 -> s[i] | t[i],
+                    2u32 -> s[i] ^ t[i],
+                    3u32 -> (s[i] & t[i]) ^ 0xFFFFu16,
+                    4u32 -> (s[i] | t[i]) ^ 0xFFFFu16,
+                    _ -> (s[i] ^ t[i]) ^ 0xFFFFu16
+                };
+                rsp.acc[i] = (rsp.acc[i] & -65536i64) | (v as i64);
+                rsp.vpr[vd + i] = v;
+                loop_vlogic(rsp, s, t, vd, kind, i + 1u64);
+            }
+        }
+
+        machine loop_vzero(rsp: @mutable |registers|::RspState, vd: u64, i: u64)
+            requires i <= 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+        {
+            transition i < 8u64 { false -> {}, true -> step_vzero(rsp, vd, i) }
+            machine step_vzero(rsp: @mutable |registers|::RspState, vd: u64, i: u64)
+                requires i < 8u64 && vd <= 248u64 terminates by 8u64 - i reaches none
+            {
+                rsp.acc[i] = rsp.acc[i] & -65536i64;
+                rsp.vpr[vd + i] = 0u16;
+                loop_vzero(rsp, vd, i + 1u64);
+            }
+        }
+    }
+}

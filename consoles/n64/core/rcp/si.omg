@@ -1,0 +1,258 @@
+// Nintendo 64 Serial Interface (SI) 64-Byte PIF RAM DMA.
+use pif/pif.omg;
+use rcp/registers.omg;
+
+// Authentic SI 64-byte PIF/Joybus DMA latency (VR4300 cycles @ 93.75 MHz):
+//   - WR64B (RDRAM -> PIF RAM): ~2,048 cycles (~22 us)
+//   - RD64B (Joybus serial poll + PIF RAM -> RDRAM): ~8,192 cycles (~87 us)
+// Real Joybus DMA never completes in 0 cycles; asynchronous completion allows
+// high-priority OS controller threads calling osRecvMesg(&siQ, BLOCK) to yield
+// cleanly instead of starving lower-priority game/graphics threads.
+public const SI_WR_DMA_CYCLES: u64 = 2048u64;
+public const SI_RD_DMA_CYCLES: u64 = 8192u64;
+
+public machine read_si(
+    io: @|registers|::RcpIoState,
+    offset: u32
+) -> u32
+    reaches none
+{
+    let si_irq: u32 = match (io.mi_intr & |registers|::MI_INTR_SI) != 0u32 {
+        true -> io.si_status | 0x1000u32,
+        false -> io.si_status & 0xFFFF_EFFFu32
+    };
+    let si_st: u32 = match io.si_dma_pending != 0u8 {
+        true -> si_irq | 0x01u32,
+        false -> si_irq & 0xFFFF_FFFEu32
+    };
+    transition offset & 0x1Cu32 {
+        0x00u32 -> io.si_dram_addr,
+        0x18u32 -> si_st,
+        _ -> 0u32
+    }
+}
+
+public machine write_si(
+    io: @mutable |registers|::RcpIoState,
+    pif: @mutable |pif|::PifState,
+    rdram: @mutable [u8],
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    transition offset & 0x1Cu32 {
+        0x00u32 -> set_si_dram(io, value),
+        0x04u32 -> start_si_rd_dma(io),
+        0x10u32 -> start_si_wr_dma(io, pif, rdram),
+        0x18u32 -> clear_si_irq(io),
+        _ -> {}
+    }
+
+    machine set_si_dram(io: @mutable |registers|::RcpIoState, v: u32) reaches none { io.si_dram_addr = v & 0x00FF_FFF8u32; }
+
+    machine clear_si_irq(io: @mutable |registers|::RcpIoState) reaches none {
+        io.si_status = io.si_status & 0xFFFF_EFFFu32;
+        |registers|::mi_clear_interrupt(io, |registers|::MI_INTR_SI);
+    }
+
+    // SI_PIF_ADDR_RD64B (0x0480_0004): schedule Joybus poll + 64B PIF RAM -> RDRAM transfer.
+    machine start_si_rd_dma(
+        io: @mutable |registers|::RcpIoState
+    )
+        reaches none
+    {
+        io.si_dma_pending = 1u8;
+        io.si_dma_dram_addr = io.si_dram_addr & 0x007F_FFF8u32;
+        io.si_dma_complete_cycle = io.current_cycle +% SI_RD_DMA_CYCLES;
+        io.si_status = io.si_status | 0x01u32;
+    }
+
+    // SI_PIF_ADDR_WR64B (0x0480_0010): latch 64 bytes from RDRAM -> PIF RAM and schedule completion.
+    machine start_si_wr_dma(
+        io: @mutable |registers|::RcpIoState,
+        pif: @mutable |pif|::PifState,
+        rdram: @mutable [u8]
+    )
+        reaches none
+    {
+        let base: u64 = (io.si_dram_addr & 0x007F_FFF8u32) as u64;
+        copy_pif_in(rdram, pif, base, 0u64);
+        io.si_dma_pending = 2u8;
+        io.si_dma_dram_addr = io.si_dram_addr & 0x007F_FFF8u32;
+        io.si_dma_complete_cycle = io.current_cycle +% SI_WR_DMA_CYCLES;
+        io.si_status = io.si_status | 0x01u32;
+    }
+
+    machine copy_pif_in(
+        rdram: @mutable [u8],
+        pif: @mutable |pif|::PifState,
+        base: u64,
+        idx: u64
+    )
+        requires idx <= 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        transition idx < 64u64 {
+            false -> {},
+            true -> copy_one_in(rdram, pif, base, idx)
+        }
+    }
+
+    machine copy_one_in(
+        rdram: @mutable [u8],
+        pif: @mutable |pif|::PifState,
+        base: u64,
+        idx: u64
+    )
+        requires idx < 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        let src: u64 = base +% idx;
+        pif.ram[idx] = read_byte_safe(rdram, src);
+        copy_pif_in(rdram, pif, base, idx + 1u64);
+    }
+
+    machine read_byte_safe(
+        rdram: @mutable [u8],
+        pos: u64
+    ) -> u8
+        reaches none
+    {
+        transition pos < rdram.length {
+            false -> 0u8,
+            true -> do_load(rdram, pos)
+        }
+
+        machine do_load(
+            rdram: @mutable [u8],
+            pos: u64
+        ) -> u8
+            requires pos < rdram.length
+            reaches none
+        {
+            rdram[pos]
+        }
+    }
+}
+
+public machine sync_si_to_cycle(
+    io: @mutable |registers|::RcpIoState,
+    pif: @mutable |pif|::PifState,
+    rdram: @mutable [u8],
+    current_cycle: u64
+)
+    reaches none
+{
+    let ready: bool8 = (io.si_dma_pending != 0u8) && (current_cycle >= io.si_dma_complete_cycle);
+    transition ready {
+        false -> {},
+        true -> finish_si_dma(io, pif, rdram)
+    }
+
+    machine finish_si_dma(
+        io: @mutable |registers|::RcpIoState,
+        pif: @mutable |pif|::PifState,
+        rdram: @mutable [u8]
+    )
+        reaches none
+    {
+        let kind: u8 = io.si_dma_pending;
+        io.si_dma_pending = 0u8;
+        transition kind {
+            1u8 -> finish_rd(io, pif, rdram),
+            2u8 -> finish_wr(io, pif),
+            _ -> {}
+        }
+    }
+
+    machine finish_rd(
+        io: @mutable |registers|::RcpIoState,
+        pif: @mutable |pif|::PifState,
+        rdram: @mutable [u8]
+    )
+        reaches none
+    {
+        |pif|::process_pif_read(pif);
+        let base: u64 = (io.si_dma_dram_addr & 0x007F_FFF8u32) as u64;
+        copy_pif_out(@$pif, rdram, base, 0u64);
+        io.si_status = (io.si_status & 0xFFFF_FFFEu32) | 0x1000u32;
+        io.si_dma_count = io.si_dma_count +% 1u64;
+        |registers|::mi_set_interrupt(io, |registers|::MI_INTR_SI);
+    }
+
+    machine finish_wr(
+        io: @mutable |registers|::RcpIoState,
+        pif: @mutable |pif|::PifState
+    )
+        reaches none
+    {
+        |pif|::process_pif_write(pif);
+        io.si_status = (io.si_status & 0xFFFF_FFFEu32) | 0x1000u32;
+        io.si_dma_count = io.si_dma_count +% 1u64;
+        |registers|::mi_set_interrupt(io, |registers|::MI_INTR_SI);
+    }
+
+    machine copy_pif_out(
+        pif: @|pif|::PifState,
+        rdram: @mutable [u8],
+        base: u64,
+        idx: u64
+    )
+        requires idx <= 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        transition idx < 64u64 {
+            false -> {},
+            true -> copy_one_out(pif, rdram, base, idx)
+        }
+    }
+
+    machine copy_one_out(
+        pif: @|pif|::PifState,
+        rdram: @mutable [u8],
+        base: u64,
+        idx: u64
+    )
+        requires idx < 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        let dst: u64 = base +% idx;
+        write_byte_safe(rdram, dst, pif.ram[idx]);
+        copy_pif_out(pif, rdram, base, idx + 1u64);
+    }
+
+    machine write_byte_safe(
+        rdram: @mutable [u8],
+        pos: u64,
+        val: u8
+    )
+        reaches none
+    {
+        transition pos < rdram.length {
+            false -> {},
+            true -> do_store(rdram, pos, val)
+        }
+
+        machine do_store(
+            rdram: @mutable [u8],
+            pos: u64,
+            val: u8
+        )
+            requires pos < rdram.length
+            reaches none
+        {
+            rdram[pos] = val;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authentic 9-bit Rambus RDRAM hidden-bit plane (2 hidden bits per 16-bit word)
+//   - 16-bit color pixel coverage: cvg[2:0] = ((pixel16 & 1) << 2) | hidden2
+//   - 16-bit Z-buffer delta-Z:     dz[3:0]  = ((z16 & 3) << 2) | hidden2
+// ---------------------------------------------------------------------------

@@ -1,0 +1,650 @@
+// External AV Capture Sink / CRT Display Monitor (`ExternalAvSink`).
+//
+// Strictly isolated from internal N64 RDRAM and VI registers: this monitor ONLY
+// receives video and stereo audio signals that successfully traverse the 12-pin
+// Nintendo Multi-Out AV cable (`MultiOutSignalPath`)!
+//
+// Signal-path fidelity:
+//   - `SIGNAL_NO_SYNC` (cable unplugged, power off, +12V_AV missing, or sync wire cut):
+//       Outputs black no-sync raster (`0x00, 0x00, 0x00, 0xFF`).
+//   - `SIGNAL_RGB_CSYNC`:
+//       Clean per-channel RGB gated individually by Pin 1 (R), Pin 2 (G), Pin 4 (B)!
+//       Cutting Pin 1 (R) removes red from the captured monitor image!
+//   - `SIGNAL_SVIDEO_YC`:
+//       Full Y/C NTSC S-Video decode (clean luma + chroma).
+//   - `SIGNAL_SVIDEO_LUMA_ONLY` (Pin 8 Chroma disconnected/broken):
+//       Authentic monochrome grayscale (BT.601 luma `Y = (77*R + 150*G + 29*B) >> 8`)!
+//   - `SIGNAL_COMPOSITE_CVBS` (Pin 9):
+//       Authentic NTSC composite chroma-bandwidth softening (3-tap horizontal chroma blend
+//       preserving crisp luma while subtly softening horizontal chroma edges).
+//   - Stereo Audio (Pins 11 & 12 + Pin 6 Audio GND + `+12V_AV` BU9480F rail):
+//       Each stereo channel is independently gated by its physical wire!
+use electrical/cables.omg;
+
+public data AvCableFrameMetrics [copy] {
+    frame_index: u64;
+    width: u64;
+    height: u64;
+    video_mode: u32;
+    sync_locked: bool8;
+    chroma_present: bool8;
+    nonzero_pixels: u64;
+    color_pixels: u64; // Pixels where R != G || G != B (0 when grayscale / monochrome!)
+    luma_checksum: u64;
+}
+
+public data AvAudioMetrics [copy] {
+    samples_captured: u64; // Total interleaved stereo i16 samples delivered
+    left_channel_live: bool8;
+    right_channel_live: bool8;
+    left_nonzero_samples: u64;
+    right_nonzero_samples: u64;
+    left_peak_abs: u32;
+    right_peak_abs: u32;
+}
+
+public data ExternalAvSink [copy] {
+    last_video: AvCableFrameMetrics;
+    last_audio: AvAudioMetrics;
+    total_synced_frames: u64;
+    total_nosync_frames: u64;
+    total_audio_frames_captured: u64;
+}
+
+public machine create_external_av_sink(
+) -> ExternalAvSink
+    reaches none
+{
+    ExternalAvSink {
+        last_video: AvCableFrameMetrics { .. },
+        last_audio: AvAudioMetrics { .. },
+        total_synced_frames: 0u64,
+        total_nosync_frames: 0u64,
+        total_audio_frames_captured: 0u64
+    }
+}
+
+// Transmit a raw VI DAC RGBA8 raster across the 12-pin Multi-Out AV cable into the external sink buffer.
+public machine transmit_video_over_cable(
+    sink: @mutable ExternalAvSink,
+    path: @|cables|::MultiOutSignalPath,
+    dac_rgba: @[u8],
+    sink_rgba: @mutable [u8],
+    width: u64,
+    height: u64
+) -> AvCableFrameMetrics
+    reaches none
+{
+    let pixel_count: u64 = width *| height;
+    let byte_count: u64 = pixel_count *| 4u64;
+    let fits: bool8 = (width > 0u64) && (width <= 4096u64) && (height > 0u64) && (height <= 4096u64) && (dac_rgba.length >= (width * height * 4u64))
+        && (sink_rgba.length >= (width * height * 4u64));
+
+    mutable nonzero: u64 = 0u64;
+    mutable colorful: u64 = 0u64;
+    mutable checksum: u64 = 0xCBF2_9CE4_8422_2325u64;
+
+    match fits {
+        false -> {},
+        true -> {
+            let count: u64 = width * height;
+            let nbytes: u64 = count * 4u64;
+            match {
+                path.video_signal_mode == |cables|::SIGNAL_NO_SYNC -> {
+                    fill_nosync_fast(sink_rgba, 0u64, nbytes);
+                },
+                path.video_signal_mode == |cables|::SIGNAL_RGB_CSYNC -> {
+                    decode_rgb_fast(
+                        dac_rgba,
+                        sink_rgba,
+                        0u64,
+                        nbytes,
+                        path.rgb_r_ok,
+                        path.rgb_g_ok,
+                        path.rgb_b_ok,
+                        0u64,
+                        0u64,
+                        0xCBF2_9CE4_8422_2325u64,
+                        @mutable nonzero,
+                        @mutable colorful,
+                        @mutable checksum
+                    );
+                },
+                path.video_signal_mode == |cables|::SIGNAL_SVIDEO_LUMA_ONLY -> {
+                    decode_svideo_luma_fast(dac_rgba, sink_rgba, 0u64, nbytes, 0u64, 0u64, 0xCBF2_9CE4_8422_2325u64, @mutable nonzero, @mutable colorful, @mutable checksum);
+                },
+                path.video_signal_mode == |cables|::SIGNAL_COMPOSITE_CVBS -> {
+                    decode_composite_cvbs(dac_rgba, sink_rgba, 0u64, width, height, count, @mutable nonzero, @mutable colorful, @mutable checksum);
+                },
+                _ -> {
+                    // SIGNAL_SVIDEO_YC: crisp luma + clean chroma
+                    decode_rgb_fast(dac_rgba, sink_rgba, 0u64, nbytes, true, true, true, 0u64, 0u64, 0xCBF2_9CE4_8422_2325u64, @mutable nonzero, @mutable colorful, @mutable checksum);
+                }
+            };
+        }
+    };
+
+    let next_index: u64 = sink.last_video.frame_index +% 1u64;
+    match path.video_sync_locked {
+        true -> {
+            sink.total_synced_frames = sink.total_synced_frames +% 1u64;
+        },
+        false -> {
+            sink.total_nosync_frames = sink.total_nosync_frames +% 1u64;
+        }
+    };
+
+    let metrics: AvCableFrameMetrics = AvCableFrameMetrics {
+        frame_index: next_index,
+        width: width,
+        height: height,
+        video_mode: path.video_signal_mode,
+        sync_locked: path.video_sync_locked,
+        chroma_present: path.chroma_present,
+        nonzero_pixels: nonzero,
+        color_pixels: colorful,
+        luma_checksum: checksum
+    };
+    sink.last_video = metrics;
+    metrics
+
+    machine put_rgba(
+        dst: @mutable [u8],
+        off: u64,
+        r: u8,
+        g: u8,
+        b: u8
+    )
+        reaches none
+    {
+        transition dst.length >= 4u64 && off <= dst.length - 4u64 {
+            false -> {},
+            true -> store_px(dst, off, r, g, b)
+        }
+
+        machine store_px(
+            dst: @mutable [u8],
+            off: u64,
+            r: u8,
+            g: u8,
+            b: u8
+        )
+            requires dst.length >= 4u64 && off <= dst.length - 4u64
+            reaches none
+        {
+            dst[off] = r;
+            dst[off + 1u64] = g;
+            dst[off + 2u64] = b;
+            dst[off + 3u64] = 255u8;
+        }
+    }
+
+    machine get_u8(
+        src: @[u8],
+        idx: u64
+    ) -> u8
+        reaches none
+    {
+        transition idx < src.length {
+            false -> 0u8,
+            true -> load_u8(src, idx)
+        }
+
+        machine load_u8(
+            src: @[u8],
+            idx: u64
+        ) -> u8
+            requires idx < src.length
+            reaches none
+        {
+            src[idx]
+        }
+    }
+
+    machine fill_nosync_fast(
+        dst: @mutable [u8],
+        off: u64,
+        nbytes: u64
+    )
+        requires off <= nbytes && nbytes <= dst.length && nbytes <= 67108864u64
+        terminates by nbytes - off
+        reaches none
+    {
+        transition (nbytes >= 4u64) && (off <= nbytes - 4u64) {
+            false -> {},
+            true -> write_black_fast(dst, off, nbytes)
+        }
+    }
+
+    machine write_black_fast(
+        dst: @mutable [u8],
+        off: u64,
+        nbytes: u64
+    )
+        requires nbytes >= 4u64 && off <= nbytes - 4u64 && nbytes <= dst.length && nbytes <= 67108864u64
+        terminates by nbytes - off
+        reaches none
+    {
+        dst[off] = 0u8;
+        dst[off + 1u64] = 0u8;
+        dst[off + 2u64] = 0u8;
+        dst[off + 3u64] = 255u8;
+        fill_nosync_fast(dst, off + 4u64, nbytes);
+    }
+
+    machine commit_metrics(nz: u64, col: u64, chk: u64, out_nz: @mutable u64, out_col: @mutable u64, out_chk: @mutable u64) reaches none {
+        $out_nz = nz;
+        $out_col = col;
+        $out_chk = chk;
+    }
+
+    machine decode_rgb_fast(
+        src: @[u8],
+        dst: @mutable [u8],
+        off: u64,
+        nbytes: u64,
+        r_ok: bool8,
+        g_ok: bool8,
+        b_ok: bool8,
+        nz: u64,
+        col: u64,
+        chk: u64,
+        out_nz: @mutable u64,
+        out_col: @mutable u64,
+        out_chk: @mutable u64
+    )
+        requires off <= nbytes && nbytes <= src.length && nbytes <= dst.length && nbytes <= 67108864u64
+        terminates by nbytes - off
+        reaches none
+    {
+        transition (nbytes >= 4u64) && (off <= nbytes - 4u64) {
+            false -> commit_metrics(nz, col, chk, out_nz, out_col, out_chk),
+            true -> rgb_one_fast(src, dst, off, nbytes, r_ok, g_ok, b_ok, nz, col, chk, out_nz, out_col, out_chk)
+        }
+    }
+
+    machine rgb_one_fast(
+        src: @[u8],
+        dst: @mutable [u8],
+        off: u64,
+        nbytes: u64,
+        r_ok: bool8,
+        g_ok: bool8,
+        b_ok: bool8,
+        nz: u64,
+        col: u64,
+        chk: u64,
+        out_nz: @mutable u64,
+        out_col: @mutable u64,
+        out_chk: @mutable u64
+    )
+        requires nbytes >= 4u64 && off <= nbytes - 4u64 && nbytes <= src.length && nbytes <= dst.length && nbytes <= 67108864u64
+        terminates by nbytes - off
+        reaches none
+    {
+        let r: u8 = match r_ok { true -> src[off], false -> 0u8 };
+        let g: u8 = match g_ok { true -> src[off + 1u64], false -> 0u8 };
+        let b: u8 = match b_ok { true -> src[off + 2u64], false -> 0u8 };
+        dst[off] = r;
+        dst[off + 1u64] = g;
+        dst[off + 2u64] = b;
+        dst[off + 3u64] = 255u8;
+        let nnz: u64 = match (r != 0u8) || (g != 0u8) || (b != 0u8) { true -> nz +% 1u64, false -> nz };
+        let ncol: u64 = match (r != g) || (g != b) { true -> col +% 1u64, false -> col };
+        let y_byte: u64 = (((77u32 * (r as u32) + 150u32 * (g as u32) + 29u32 * (b as u32)) >> 8u32) & 0xFFu32) as u64;
+        let nchk: u64 = (chk ^ y_byte) *% 0x0000_0100_0000_01B3u64;
+        decode_rgb_fast(src, dst, off + 4u64, nbytes, r_ok, g_ok, b_ok, nnz, ncol, nchk, out_nz, out_col, out_chk);
+    }
+
+    machine decode_svideo_luma_fast(
+        src: @[u8],
+        dst: @mutable [u8],
+        off: u64,
+        nbytes: u64,
+        nz: u64,
+        col: u64,
+        chk: u64,
+        out_nz: @mutable u64,
+        out_col: @mutable u64,
+        out_chk: @mutable u64
+    )
+        requires off <= nbytes && nbytes <= src.length && nbytes <= dst.length && nbytes <= 67108864u64
+        terminates by nbytes - off
+        reaches none
+    {
+        transition (nbytes >= 4u64) && (off <= nbytes - 4u64) {
+            false -> commit_metrics(nz, col, chk, out_nz, out_col, out_chk),
+            true -> luma_one_fast(src, dst, off, nbytes, nz, col, chk, out_nz, out_col, out_chk)
+        }
+    }
+
+    machine luma_one_fast(
+        src: @[u8],
+        dst: @mutable [u8],
+        off: u64,
+        nbytes: u64,
+        nz: u64,
+        col: u64,
+        chk: u64,
+        out_nz: @mutable u64,
+        out_col: @mutable u64,
+        out_chk: @mutable u64
+    )
+        requires nbytes >= 4u64 && off <= nbytes - 4u64 && nbytes <= src.length && nbytes <= dst.length && nbytes <= 67108864u64
+        terminates by nbytes - off
+        reaches none
+    {
+        let r: u32 = src[off] as u32;
+        let g: u32 = src[off + 1u64] as u32;
+        let b: u32 = src[off + 2u64] as u32;
+        let y: u8 = (((77u32 * r) + (150u32 * g) + (29u32 * b)) >> 8u32) as u8;
+        dst[off] = y;
+        dst[off + 1u64] = y;
+        dst[off + 2u64] = y;
+        dst[off + 3u64] = 255u8;
+        let nnz: u64 = match y != 0u8 { true -> nz +% 1u64, false -> nz };
+        let y_byte: u64 = (((77u32 * (y as u32) + 150u32 * (y as u32) + 29u32 * (y as u32)) >> 8u32) & 0xFFu32) as u64;
+        let nchk: u64 = (chk ^ y_byte) *% 0x0000_0100_0000_01B3u64;
+        decode_svideo_luma_fast(src, dst, off + 4u64, nbytes, nnz, col, nchk, out_nz, out_col, out_chk);
+    }
+
+    machine decode_composite_cvbs(
+        src: @[u8],
+        dst: @mutable [u8],
+        pix: u64,
+        width: u64,
+        height: u64,
+        count: u64,
+        nonzero: @mutable u64,
+        colorful: @mutable u64,
+        checksum: @mutable u64
+    )
+        requires pix <= count && width > 0u64 && count <= 16777216u64
+        terminates by count - pix
+        reaches none
+    {
+        transition pix < count {
+            false -> {},
+            true -> cvbs_one(src, dst, pix, width, height, count, nonzero, colorful, checksum)
+        }
+    }
+
+    machine cvbs_one(
+        src: @[u8],
+        dst: @mutable [u8],
+        pix: u64,
+        width: u64,
+        height: u64,
+        count: u64,
+        nonzero: @mutable u64,
+        colorful: @mutable u64,
+        checksum: @mutable u64
+    )
+        requires pix < count && width > 0u64 && count <= 16777216u64
+        terminates by count - pix
+        reaches none
+    {
+        let off: u64 = pix * 4u64;
+        let r_c: i32 = get_u8(src, off) as i32;
+        let g_c: i32 = get_u8(src, off + 1u64) as i32;
+        let b_c: i32 = get_u8(src, off + 2u64) as i32;
+
+        // Horizontal neighbor clamping for 3-tap NTSC chroma low-pass filter.
+        let col: u64 = pix % width;
+        let left_pix: u64 = match col > 0u64 && pix > 0u64 {
+            true -> pix - 1u64,
+            false -> pix
+        };
+        let right_pix: u64 = match (col + 1u64 < width) && (pix + 1u64 < count) {
+            true -> pix + 1u64,
+            false -> pix
+        };
+        let loff: u64 = left_pix * 4u64;
+        let roff: u64 = right_pix * 4u64;
+
+        let rl: i32 = get_u8(src, loff) as i32;
+        let gl: i32 = get_u8(src, loff + 1u64) as i32;
+        let bl: i32 = get_u8(src, loff + 2u64) as i32;
+        let rr: i32 = get_u8(src, roff) as i32;
+        let gr: i32 = get_u8(src, roff + 1u64) as i32;
+        let br: i32 = get_u8(src, roff + 2u64) as i32;
+
+        let y_c: i32 = (77i32 * r_c + 150i32 * g_c + 29i32 * b_c) >> 8i32;
+        let y_l: i32 = (77i32 * rl + 150i32 * gl + 29i32 * bl) >> 8i32;
+        let y_r: i32 = (77i32 * rr + 150i32 * gr + 29i32 * br) >> 8i32;
+
+        // Preserve center pixel luma while filtering chroma differences [1, 2, 1] / 4.
+        let dr: i32 = ((rl - y_l) + 2i32 * (r_c - y_c) + (rr - y_r)) / 4i32;
+        let dg: i32 = ((gl - y_l) + 2i32 * (g_c - y_c) + (gr - y_r)) / 4i32;
+        let db: i32 = ((bl - y_l) + 2i32 * (b_c - y_c) + (br - y_r)) / 4i32;
+
+        let out_r: u8 = clamp_u8(y_c + dr);
+        let out_g: u8 = clamp_u8(y_c + dg);
+        let out_b: u8 = clamp_u8(y_c + db);
+
+        put_rgba(dst, off, out_r, out_g, out_b);
+        record_pixel(out_r, out_g, out_b, nonzero, colorful, checksum);
+        decode_composite_cvbs(src, dst, pix + 1u64, width, height, count, nonzero, colorful, checksum);
+    }
+
+    machine clamp_u8(
+        v: i32
+    ) -> u8
+        reaches none
+    {
+        transition {
+            v <= 0i32 -> 0u8,
+            v >= 255i32 -> 255u8,
+            _ -> v as u8
+        }
+    }
+
+    machine record_pixel(
+        r: u8,
+        g: u8,
+        b: u8,
+        nonzero: @mutable u64,
+        colorful: @mutable u64,
+        checksum: @mutable u64
+    )
+        reaches none
+    {
+        match (r != 0u8) || (g != 0u8) || (b != 0u8) {
+            true -> {
+                $nonzero = $nonzero +% 1u64;
+            },
+            false -> {}
+        };
+        match (r != g) || (g != b) {
+            true -> {
+                $colorful = $colorful +% 1u64;
+            },
+            false -> {}
+        };
+        let y_byte: u64 = (((77u32 * (r as u32) + 150u32 * (g as u32) + 29u32 * (b as u32)) >> 8u32) & 0xFFu32) as u64;
+        $checksum = ($checksum ^ y_byte) *% 0x0000_0100_0000_01B3u64;
+    }
+}
+
+// Transmit interleaved stereo i16 PCM samples from `U6 BU9480F` across Pins 11 (L) & 12 (R)
+// into the external audio sink buffer. Independently gates Left and Right channels!
+public machine transmit_audio_over_cable(
+    sink: @mutable ExternalAvSink,
+    path: @|cables|::MultiOutSignalPath,
+    dac_pcm: @[i16],
+    sample_count: u64,
+    sink_pcm: @mutable [i16]
+) -> AvAudioMetrics
+    reaches none
+{
+    let n0: u64 = match sample_count <= dac_pcm.length {
+        true -> sample_count,
+        false -> dac_pcm.length
+    };
+    let n1: u64 = match n0 <= sink_pcm.length {
+        true -> n0,
+        false -> sink_pcm.length
+    };
+    // Process even stereo sample pairs (L, R).
+    let count: u64 = n1 & (0xFFFF_FFFF_FFFF_FFFEu64);
+
+    mutable l_nz: u64 = 0u64;
+    mutable r_nz: u64 = 0u64;
+    mutable l_peak: u32 = 0u32;
+    mutable r_peak: u32 = 0u32;
+
+    let pair_count: u64 = count / 2u64;
+
+    gate_pairs(dac_pcm, sink_pcm, 0u64, pair_count, path.audio_left_ok, path.audio_right_ok, @mutable l_nz, @mutable r_nz, @mutable l_peak, @mutable r_peak);
+
+    sink.total_audio_frames_captured = sink.total_audio_frames_captured +% pair_count;
+    let metrics: AvAudioMetrics = AvAudioMetrics {
+        samples_captured: count,
+        left_channel_live: path.audio_left_ok,
+        right_channel_live: path.audio_right_ok,
+        left_nonzero_samples: l_nz,
+        right_nonzero_samples: r_nz,
+        left_peak_abs: l_peak,
+        right_peak_abs: r_peak
+    };
+    sink.last_audio = metrics;
+    metrics
+
+    machine abs_i16(
+        v: i16
+    ) -> u32
+        reaches none
+    {
+        let wide: i32 = v as i32;
+        transition wide < 0i32 {
+            true -> (0i32 - wide) as u32,
+            false -> wide as u32
+        }
+    }
+
+    machine gate_pairs(
+        src: @[i16],
+        dst: @mutable [i16],
+        pair: u64,
+        pair_count: u64,
+        l_ok: bool8,
+        r_ok: bool8,
+        l_nz: @mutable u64,
+        r_nz: @mutable u64,
+        l_peak: @mutable u32,
+        r_peak: @mutable u32
+    )
+        requires pair <= pair_count
+        terminates by pair_count - pair
+        reaches none
+    {
+        transition pair < pair_count {
+            false -> {},
+            true -> gate_one_pair(src, dst, pair, pair_count, l_ok, r_ok, l_nz, r_nz, l_peak, r_peak)
+        }
+    }
+
+    machine gate_one_pair(
+        src: @[i16],
+        dst: @mutable [i16],
+        pair: u64,
+        pair_count: u64,
+        l_ok: bool8,
+        r_ok: bool8,
+        l_nz: @mutable u64,
+        r_nz: @mutable u64,
+        l_peak: @mutable u32,
+        r_peak: @mutable u32
+    )
+        requires pair < pair_count
+        terminates by pair_count - pair
+        reaches none
+    {
+        let idx: u64 = pair *% 2u64;
+        let idx1: u64 = idx +% 1u64;
+        let lv: i16 = match l_ok {
+            true -> get_i16(src, idx),
+            false -> 0i16
+        };
+        let rv: i16 = match r_ok {
+            true -> get_i16(src, idx1),
+            false -> 0i16
+        };
+        put_i16(dst, idx, lv);
+        put_i16(dst, idx1, rv);
+
+        let la: u32 = abs_i16(lv);
+        let ra: u32 = abs_i16(rv);
+        match la > 0u32 {
+            true -> {
+                $l_nz = $l_nz +% 1u64;
+            },
+            false -> {}
+        };
+        match ra > 0u32 {
+            true -> {
+                $r_nz = $r_nz +% 1u64;
+            },
+            false -> {}
+        };
+        match la > $l_peak {
+            true -> {
+                $l_peak = la;
+            },
+            false -> {}
+        };
+        match ra > $r_peak {
+            true -> {
+                $r_peak = ra;
+            },
+            false -> {}
+        };
+        gate_pairs(src, dst, pair + 1u64, pair_count, l_ok, r_ok, l_nz, r_nz, l_peak, r_peak);
+    }
+
+    machine get_i16(
+        src: @[i16],
+        idx: u64
+    ) -> i16
+        reaches none
+    {
+        transition idx < src.length {
+            false -> 0i16,
+            true -> load_s(src, idx)
+        }
+
+        machine load_s(
+            src: @[i16],
+            idx: u64
+        ) -> i16
+            requires idx < src.length
+            reaches none
+        {
+            src[idx]
+        }
+    }
+
+    machine put_i16(
+        dst: @mutable [i16],
+        idx: u64,
+        v: i16
+    )
+        reaches none
+    {
+        transition idx < dst.length {
+            false -> {},
+            true -> store_s(dst, idx, v)
+        }
+
+        machine store_s(
+            dst: @mutable [i16],
+            idx: u64,
+            v: i16
+        )
+            requires idx < dst.length
+            reaches none
+        {
+            dst[idx] = v;
+        }
+    }
+}
