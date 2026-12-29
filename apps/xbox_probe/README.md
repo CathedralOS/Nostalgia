@@ -39,18 +39,21 @@ At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 
 
 ## Guest-programmed scanout
 
-Use binary stdout redirection, for example in PowerShell 7.4 or later. The first command runs a built-in [x86 color bars guest](bars.omg). The second accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
+Use binary stdout redirection, for example in PowerShell 7.4 or later. The first two commands use built-in guests. The third accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
 
 ~~~powershell
 build/xbox-probe/omega-program.exe --bars 400000 > build/xbox-bars.ppm
+build/xbox-probe/omega-program.exe --blit 642317 > build/xbox-blit.ppm
 build/xbox-probe/omega-program.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
 ~~~
 
-The guest programs the [CRTC, pixel format and framebuffer address](../../consoles/xbox/README.md#linear-display-reads). It uses repeated x86 stores into the high RAM alias to draw eight fading bars at 640×480 with 16 bytes of padding per row. The host verifies the mode and all 307,200 pixels against an independent RGB calculation before emitting the picture. The app tests also replay the same instructions on an 8×4 image and check the pixels, padding, step count and display phase.
+The [CPU color bars guest](bars.omg) programs the [CRTC, pixel format and framebuffer address](../../consoles/xbox/README.md#linear-display-reads). It uses repeated x86 stores into the high RAM alias to draw eight fading bars at 640×480 with 16 bytes of padding per row. The host verifies the mode and all 307,200 pixels against an independent RGB calculation before emitting the picture. The app tests also replay the same instructions on an 8×4 image and check the pixels, padding, step count and display phase.
 
-The full guest reaches HLT at 335,064 steps and 31,704 retired instructions. Each repeated store takes one step per pixel. At one fewer step the probe exits with code 16 and writes no pixels. The complete PPM is 921,615 bytes including its header.
+The full CPU guest reaches HLT at 335,064 steps and 31,704 retired instructions. Each repeated store takes one step per pixel. At one fewer step the probe exits with code 16 and writes no pixels. The complete PPM is 921,615 bytes including its header.
 
-Both commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. Only `--bars` applies the pattern check. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. This tests CPU drawing and linear scanout. It requires no 3D engine, kernel or firmware.
+The [blit guest](blit_guest.omg) draws the same pattern off-screen, submits 19 words to PFIFO, then polls CACHE1 GET until NV09F finishes copying all 307,200 pixels to the display. The guest uses the [linear image copy](../../consoles/xbox/README.md#linear-image-copy) path and waits for all 13 methods. At 642,317 steps the PPM matches the CPU result byte for byte. At 642,316 steps the probe returns 16 with no frame. An 8×4 replay test checkpoints RAM and the console three pixels into the copy.
+
+All three commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. Both built-in guests apply the independent pattern check. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. These checks require no 3D engine, kernel or firmware.
 
 ## Firmware reset
 
