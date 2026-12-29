@@ -120,6 +120,23 @@ One board, one thread, one-field barriers. Alternate A, B, B, A in the same sess
 
 The decoder and timing comparisons used headless output. Use `--reference` immediately after the optional render selection to compare the full reference path against all enabled optimizations. Individual changes above were measured while introducing them. The [initial measurements](README.md) give additional context.
 
+### Settled background addresses
+
+On odd dots 65–253 of a settled NTSC scanline the [PPU](../../../consoles/nes/core/video/ppu.omg) has already excluded overlapping CPU port accesses. [Background fetches](../../../consoles/nes/core/video/background.omg) on mappers 0–4 without socket overrides can use the current scroll bits directly. Each fetch still drives the address latch, checks the A12 edge, reads the live bank and drives the data latch. A [video test](../../../consoles/nes/core/tests/video_tests.omg) changes the pattern table and bank between bit planes and checks the fetched bytes, addresses, counter and plane reload on both paths.
+
+Compare `1725d56` (A) to this change (B) on one worker pinned to logical processor 6. Run Contra (U) from power-on with `1 980 1 --run 1 tests/nes/fleet/run.pads --render N contra.nes`. Set N to 0 for headless or 1 for rendered. Each mean covers four runs. CPU time includes process startup and wall time comes from the fleet timer.
+
+| Output | Order | A / B CPU ms per field | CPU reduction | A / B wall ms per field |
+|---|---|---:|---:|---:|
+| Headless | ABBA BAAB | 1.547 / 1.511 | 2.32% | 1.687 / 1.729 |
+| Rendered | BAAB ABBA | 1.909 / 1.846 | 3.34% | 2.026 / 1.939 |
+
+Process CPU fell in each pair. Headless wall time rose in three of four pairs on this shared host. A broader experiment extending the path to clear and prefetch dots and specializing the plane reload reduced rendered CPU by 4.18% and headless CPU by 1.31%. We kept the narrower change because it needs less code and gave a larger headless saving. These short runs measure single-board cost and do not establish sustained fleet capacity.
+
+The active headless window (`1 240 1 --profile 740 tests/nes/fleet/run.pads --render 0 contra.nes`, ABBA) averaged 1.959 / 1.899 ms per field on the full board. Isolated video rose from 0.695 to 0.719 ms, and unchanged audio rose from 0.272 to 0.278 ms. Those two samples per build leave the isolated timing inconclusive.
+
+Complete slot reports agreed with `--reference` in both modes, including 29,182,394 CPU cycles, 963 polls, 782,643 samples, PCM digest 12189658740106160480 and rendered picture digest 12933020947027449425. Additional comparisons agreed for Super Mario Bros. 3 (480 fields rendered), Mike Tyson’s Punch-Out!! (210 rendered, only one controller poll) and Castlevania III (1,170 headless with `tests/nes/fleet/castle.pads`). These are replay checks only.
+
 ### Shared sprite and background phases
 
 During settled NTSC rendering, [the PPU](../../../consoles/nes/core/video/ppu.omg) now selects the phase once for dots 65–254. Odd dots read primary OAM and initiate a background fetch. Even dots compare the sprite row and reload the background planes on phase zero. Every dot still shifts the planes. Delayed writes, interrupted copying, PAL and the reference path keep the general sequence. [Video tests](../../../consoles/nes/core/tests/video_tests.omg) check the same eight background dots during secondary clear and sprite evaluation, including MMC3 address edges and all four bytes of a selected sprite.
