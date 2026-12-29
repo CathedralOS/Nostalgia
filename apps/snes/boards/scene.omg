@@ -1,36 +1,90 @@
-// A single immutable warm checkpoint seeds independent consoles on a
-// single image. One untimed pass warms every worker. Count subsequent
+// Each distinct image and movie pairing gets one immutable checkpoint.
+// One untimed pass warms every worker. Count subsequent
 // restores in the interval that pays for them, including memory traffic.
 use {omega}/language/core/concurrency/wait_wake.omg as wait;
 use {omega}/language/core/memory/unsafe.omg;
 use {system}/worker_pool/worker_pool_state.omg as pool_state;
 use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
 use branch.omg;
 use benchmark.omg;
 use instance.omg;
 use scheduler.omg;
 
 data Start {
-    mark: |branch|::Mark;
     warm: u64;
     length: u64;
+}
+
+// Image and input lists cycle independently. A pair repeats after the
+// least common multiple of their lengths. An incomplete cycle needs at
+// most one checkpoint per resident board.
+public machine period(
+    images: u64,
+    tracks: u64,
+    count: u64
+) -> u64
+    reaches none {
+    let common: u64 = gcd(images, tracks);
+    transition {
+        common == 0u64 || images == 0u64 || tracks == 0u64 -> 0u64,
+        _ -> {
+            let cycle: u64 = (images / common) *| tracks;
+            transition cycle < count {
+                true -> cycle,
+                false -> count
+            }
+        }
+    }
+
+    machine gcd(
+        a: u64,
+        b: u64
+    ) -> u64
+        terminates by b
+        reaches none {
+        transition b == 0u64 {
+            true -> a,
+            false -> gcd(b, a % b)
+        }
+    }
+}
+
+machine capture<'a>(
+    slots: @[|instance|::Console<'a>],
+    marks: @mutable [|branch|::Mark],
+    warm: u64,
+    i: u64
+) -> bool8
+    terminates? {
+    transition {
+        i >= marks.length -> true,
+        i >= slots.length || !slots[i].ready || slots[i].failed || slots[i].cursor.frames != warm -> false,
+        _ -> {
+            |branch|::save(@mutable marks[i], @slots[i]);
+            capture(slots, marks, warm, i + 1u64)
+        }
+    }
 }
 
 machine restore<'a>(
     slots: @mutable [|instance|::Console<'a>],
     start: @Start,
+    marks: @[|branch|::Mark],
     i: u64,
     expected: u64
 ) -> bool8
     terminates? {
     transition {
         i >= slots.length -> true,
-        !slots[i].ready || slots[i].image_id != start.mark.image || slots[i].failed || slots[i].cursor.frames != expected -> false,
+        marks.length == 0u64 || !slots[i].ready || slots[i].failed || slots[i].cursor.frames != expected -> false,
         _ -> {
-            |branch|::load(@start.mark, @mutable slots[i]);
+            let index: u64 = i % marks.length;
+            |branch|::load(@marks[index], @mutable slots[i]);
 
             transition slots[i].cursor.frames == start.warm {
-                true -> restore(slots, start, i + 1u64, expected),
+                true -> restore(slots, start, marks, i + 1u64, expected),
                 false -> false
             }
         }
@@ -43,6 +97,7 @@ machine loop < 'a >(
     slots: @mutable [|instance|::Console<'a>],
     base: u64,
     start: @Start,
+    marks: @[|branch|::Mark],
     stats: @mutable |benchmark|::Stats,
     previous: u64,
     limit: u64,
@@ -53,9 +108,9 @@ machine loop < 'a >(
     reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost {
     transition {
         index == start.length -> {
-            transition restore(slots, start, 0u64, start.warm +% index) {
+            transition restore(slots, start, marks, 0u64, start.warm +% index) {
                 true -> {
-                    blocks? loop (pool, workers, slots, base, start, stats, previous, limit, 0u64)
+                    blocks? loop (pool, workers, slots, base, start, marks, stats, previous, limit, 0u64)
                 },
                 false -> 0u64
             }
@@ -67,14 +122,18 @@ machine loop < 'a >(
             |benchmark|::add(stats, dt);
             stats.elapsed = stats.elapsed +% dt;
             transition stats.elapsed < limit {
-                true -> blocks? loop (pool, workers, slots, base, start, stats, now, limit, index +% 1u64),
+                true -> blocks? loop (pool, workers, slots, base, start, marks, stats, now, limit, index +% 1u64),
                 false -> index +% 1u64
             }
         }
     }
 }
 
-// A zero return means one or more machines could not finish the scene.
+public data Result [copy] {
+    done: u64;
+    allocation_failed: bool8;
+}
+
 public machine play<'a>(
     pool: @|pool_state|::WorkerPoolState,
     workers: u64,
@@ -83,27 +142,36 @@ public machine play<'a>(
     stats: @mutable |benchmark|::Stats,
     limit: u64,
     warm: u64,
-    span: u64
-) -> u64
+    span: u64,
+    images: u64,
+    tracks: u64
+) -> Result
     blocks?
     terminates?
-    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost {
-    transition slots.length > 0u64 && span > 0u64 {
-        true -> {
-            mutable start: Start;
-            start.warm = warm;
-            start.length = span;
-
-            |branch|::save(@mutable start.mark, @slots[0]);
-            blocks? |scheduler|::dispatch(pool, workers, base, slots.length, span);
-            transition restore(slots, @start, 0u64, warm +% span) {
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost + |vm|::OsPageMemory {
+    let count: u64 = period(images, tracks, slots.length);
+    let result: Result = match |pages|::allocate_zeroed::<|branch|::Mark>(count) {
+        |pages|::ZeroedAllocation::<|branch|::Mark>::Failed -> Result { allocation_failed: true, .. },
+        |pages|::ZeroedAllocation::<|branch|::Mark>::Ready { storage } -> {
+            mutable memory: |pages|::PageBuffer<|branch|::Mark> = move storage;
+            let marks: @mutable [|branch|::Mark] = |pages|::as_mut_slice::<|branch|::Mark>(@mutable memory);
+            let start: Start = Start { warm: warm, length: span };
+            let done: u64 = match count > 0u64 && span > 0u64 && capture(@slots[..], marks, warm, 0u64) {
                 true -> {
-                    let now: u64 = |clock|::TimeHost::monotonic_ticks();
-                    blocks? loop (pool, workers, slots, base, @start, stats, now, limit, 0u64)
+                    blocks? |scheduler|::dispatch(pool, workers, base, slots.length, span);
+                    match restore(slots, @start, @marks[..], 0u64, warm +% span) {
+                        true -> {
+                            let now: u64 = |clock|::TimeHost::monotonic_ticks();
+                            blocks? loop (pool, workers, slots, base, @start, @marks[..], stats, now, limit, 0u64)
+                        },
+                        false -> 0u64
+                    }
                 },
                 false -> 0u64
-            }
-        },
-        false -> 0u64
-    }
+            };
+            |pages|::release_plain::<|branch|::Mark>(move memory);
+            Result { done: done, allocation_failed: false }
+        }
+    };
+    result
 }
