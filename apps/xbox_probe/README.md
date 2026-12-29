@@ -1,11 +1,14 @@
 # Original Xbox preload, homebrew and reset probe
 
-Build from the repository root with sibling Silicon available. Pass one extracted XISO whose game partition begins at offset zero.
+Build from the repository root with sibling Silicon available. Pass an extracted XISO whose game partition begins at offset zero.
 
 ```powershell
 omega build --offline --compare-tests --build-dir build/xbox-probe apps/xbox_probe/build.omg
 build/xbox-probe/omega-program.exe 'path/to/game.iso'
+build/xbox-probe/omega-program.exe --split 'path/to/game.1.iso' 'path/to/game.2.iso'
 ```
+
+Use `--split` for exactly two nonempty parts of the same partition in order. The reader uses the first file's length as the boundary and resolves descriptor, root table and executable reads across it. It neither scans for siblings nor joins the files on disk. Preloading validates only the ranges read. It cannot establish that the remaining assets are intact.
 
 The probe opens the image read-only. It reads one volume descriptor, up to 4 MiB of root directory data and up to 64 MiB for `default.xbe`. It frees the directory buffer before reading the payload. The [shared reader](../../media/probe_io/xiso.omg) uses 64-bit offsets and reads in chunks of at most 64 KiB. It also powers the [header-only inspector](../../media/xbox/README.md).
 
