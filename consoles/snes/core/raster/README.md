@@ -26,7 +26,9 @@ For a narrow indexed layer with one-dot sampling and no effective mask, [indexed
 
 Narrow lines can skip sub-screen composition when color math has no enabled layers, the color window always suppresses math, or the second operand is fixed color. High resolution and pseudo-hires still need both screens. Sprite evaluation and STAT77 are independent of this decision.
 
-At full brightness, [output.omg](output.omg) takes a shorter path on narrow rows when color window effects are disabled and only the backdrop can participate in math. Opaque main samples use palette or direct color. The mixer computes the fallback for a transparent main and missing sub pixel once per row, preserving the different half-color rules for an explicit fixed operand and an absent sub pixel. A visible sub operand still uses the usual per-channel saturation and halving.
+At full brightness, [output.omg](output.omg) can store the narrow main screen directly when clipping is disabled and no dot can use color math. This includes a layer mask of zero, math suppressed everywhere and math confined to an empty color window. The [window check](windows.omg) keeps partial intervals on the mixer path, including a single dot at either end. Palette zero supplies the backdrop and direct-color samples keep their embedded RGB.
+
+When color window effects are disabled and only the backdrop can participate in math, the output stage handles transparent samples separately. Opaque main samples use palette or direct color. The mixer computes the fallback for a transparent main and missing sub pixel once per row, preserving the different half-color rules for an explicit fixed operand and an absent sub pixel. A visible sub operand still uses the usual per-channel saturation and halving.
 
 An empty row can skip directly to the boundary unless mosaic holds the source coordinate. Rows are local to a layer on one scanline. No decoded data survives to hide later VRAM writes. The [scanline comparison](../../../../tests/snes/raster/README.md#comparing-two-renderers) exercises the entire path without a ROM.
 
