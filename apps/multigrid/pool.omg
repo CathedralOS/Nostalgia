@@ -13,6 +13,8 @@ use {nostalgia_gba_core}/gpio_rtc.omg;
 use {nostalgia_gba_core}/memory_map.omg;
 use {nostalgia_gbc_core}/console.omg as gbc_console;
 use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/pif/pif.omg as n64_pif;
 use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
 use {omega}/language/core/memory/unsafe.omg as native_borrow;
 use {silicon_core}/fault.omg;
@@ -27,6 +29,52 @@ public const GRID_CELLS: u64 = 16u64;
 public const MODE_MIXED: u64 = 0u64;
 public const MODE_GBA: u64 = 1u64;
 public const MODE_GBC: u64 = 2u64;
+public const MODE_N64: u64 = 3u64;
+public const MODE_ALL: u64 = 4u64;
+public const MODE_N64_8: u64 = 5u64;
+
+public const CELL_KIND_GBA: u64 = 0u64;
+public const CELL_KIND_GBC: u64 = 1u64;
+public const CELL_KIND_N64: u64 = 2u64;
+
+public const N64_CELL_FB_W: u64 = 240u64;
+public const N64_CELL_FB_H: u64 = 160u64;
+public const N64_CELL_FB_BYTES: u64 = 153_600u64;
+
+public data N64CellBuffers {
+    rdram: [u8; 4_194_304];
+    rdram_hidden: [u8; 524_288];
+    sram: [u8; 32_768];
+    fb_rgba: [u8; 153_600];
+}
+
+// Persistent per-slot N64 console + RAM for zero-oversubscription work-stealing (`MODE_N64` / `MODE_N64_8`).
+public data N64SlotState {
+    console: |n64_core|::N64Console;
+    initialized: u64;
+}
+
+public machine n64_slot_aligned_stride() -> u64
+    reaches none
+{
+    let raw_size: u64 = size_of::<N64SlotState>();
+    let raw_align: u64 = align_of::<N64SlotState>();
+    let rem: u64 = raw_size % raw_align;
+    transition rem == 0u64 {
+        true -> raw_size,
+        false -> raw_size +% (raw_align -% rem)
+    }
+}
+
+public machine active_cell_count(mode: u64) -> u64
+    ensures result <= 16u64
+    reaches none
+{
+    transition mode == MODE_N64_8 {
+        true -> 8u64,
+        false -> GRID_CELLS
+    }
+}
 
 public data CellTelemetry [copy] {
     is_gbc: u64;
@@ -50,6 +98,13 @@ public data GridSharedContext {
     gba_rams_len: u64;
     gbc_mems_addr: u64;
     gbc_mems_len: u64;
+    n64_bufs_addr: u64;
+    n64_bufs_len: u64;
+    n64_slots_addr: u64;
+    n64_slots_stride: u64;
+    n64_rom_addrs: [u64; 8];
+    n64_rom_lens: [u64; 8];
+    n64_rom_count: u64;
     telemetry_addr: u64;
     telemetry_len: u64;
     save_kind_id: u64;
@@ -59,6 +114,9 @@ public data GridSharedContext {
     focused_cell: u64;
     focused_gba_mask: u16;
     focused_gbc_mask: u8;
+    focused_n64_mask: u16;
+    focused_n64_stick_x: u8;
+    focused_n64_stick_y: u8;
 }
 
 public boundary trait GridThreadEntry {
@@ -122,17 +180,39 @@ public machine shutdown_and_join(
     blocks? |worker_pool|::shutdown_and_join(pool, move handles);
 }
 
+public machine cell_kind(
+    mode: u64,
+    cell: u64
+) -> u64
+    reaches none
+{
+    let k: u64 = match mode {
+        1u64 -> CELL_KIND_GBA,
+        2u64 -> CELL_KIND_GBC,
+        3u64 -> CELL_KIND_N64,
+        5u64 -> CELL_KIND_N64,
+        4u64 -> match cell < 8u64 {
+            true -> CELL_KIND_N64,
+            false -> match cell < 12u64 {
+                true -> CELL_KIND_GBA,
+                false -> CELL_KIND_GBC
+            }
+        },
+        _ -> match cell < 8u64 {
+            true -> CELL_KIND_GBA,
+            false -> CELL_KIND_GBC
+        }
+    };
+    k
+}
+
 public machine cell_is_gbc(
     mode: u64,
     cell: u64
 ) -> bool8
     reaches none
 {
-    transition mode {
-        1u64 -> false,
-        2u64 -> true,
-        _ -> cell >= 8u64
-    }
+    cell_kind(mode, cell) == CELL_KIND_GBC
 }
 
 public machine encode_save_kind(
@@ -360,16 +440,21 @@ public GridWorkerEntry satisfies GridThreadEntry {
         let worker_id: u64 = pool.next_worker_id.fetch_add(1u64, ReceivePublish);
         let ctx_addr: u64 = |worker_pool|::load_slot_arg(pool, 0u64, 0u64);
         let ctx: @GridSharedContext = |native_borrow|::borrow_at::<GridSharedContext>(ctx_addr as address);
-        let is_gbc: bool8 = cell_is_gbc(ctx.mode, worker_id);
+        let is_ws_n64: bool8 = (ctx.mode == MODE_N64) || (ctx.mode == MODE_N64_8);
+        let kind: u64 = cell_kind(ctx.mode, worker_id);
         let _started: u64 = pool.started_workers.fetch_add(1u64, ReceivePublish);
         let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.started_workers);
-        match worker_id < GRID_CELLS {
-            false -> {},
-            true ->
-                match is_gbc {
-                    true -> blocks? run_gbc_worker(pool, worker_id, ctx),
-                    false -> blocks? run_gba_worker(pool, worker_id, ctx)
-                }
+        match is_ws_n64 {
+            true -> blocks? run_n64_stealing_worker(pool, ctx),
+            false -> match worker_id < GRID_CELLS {
+                false -> {},
+                true ->
+                    match kind {
+                        2u64 -> blocks? run_n64_worker(pool, worker_id, ctx),
+                        1u64 -> blocks? run_gbc_worker(pool, worker_id, ctx),
+                        _ -> blocks? run_gba_worker(pool, worker_id, ctx)
+                    }
+            }
         };
         0u64
     }
@@ -806,6 +891,511 @@ machine run_gbc_worker(
     }
 }
 
+machine hash_and_count_rgba(
+    fb: @[u8]
+) -> [u64; 2]
+    reaches none
+{
+    loop (fb, 0u64, 0xCBF2_9CE4_8422_2325u64, 0u64)
+
+    machine loop(
+        fb: @[u8],
+        idx: u64,
+        h: u64,
+        nz: u64
+    ) -> [u64; 2]
+        requires idx <= fb.length
+        terminates by fb.length - idx
+        reaches none
+    {
+        transition (fb.length >= 4u64) && (idx <= fb.length - 4u64) {
+            false -> [h, nz],
+            true -> step(fb, idx, h, nz)
+        }
+    }
+
+    machine step(
+        fb: @[u8],
+        idx: u64,
+        h: u64,
+        nz: u64
+    ) -> [u64; 2]
+        requires fb.length >= 4u64 && idx <= fb.length - 4u64
+        terminates by fb.length - idx
+        reaches none
+    {
+        let r: u64 = fb[idx] as u64;
+        let g: u64 = fb[idx + 1u64] as u64;
+        let b: u64 = fb[idx + 2u64] as u64;
+        let px: u64 = (r <<% 16u64) | (g <<% 8u64) | b;
+        let nh: u64 = (h ^ px) *% 0x0000_0100_0000_01B3u64;
+        let inc: u64 = match px != 0u64 { true -> 1u64, false -> 0u64 };
+        // Sample every 4th pixel for O(9600) fast telemetry hashing (< 10 us).
+        let next_idx: u64 = match (fb.length - idx) >= 16u64 { true -> idx + 16u64, false -> fb.length };
+        loop (fb, next_idx, nh, nz +% inc)
+    }
+}
+
+machine run_n64_worker(
+    pool: @|pool_state|::WorkerPoolState,
+    cell: u64,
+    ctx: @GridSharedContext
+)
+    reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    blocks?
+    terminates?
+{
+    let n64_bufs: @mutable [N64CellBuffers] = |native_borrow|::borrow_slice_mut_at::<N64CellBuffers>(ctx.n64_bufs_addr, ctx.n64_bufs_len);
+    let telemetry: @mutable [CellTelemetry] = |native_borrow|::borrow_slice_mut_at::<CellTelemetry>(ctx.telemetry_addr, ctx.telemetry_len);
+    let rcount: u64 = ctx.n64_rom_count;
+    let ridx: u64 = match rcount > 0u64 { true -> cell % rcount, false -> 0u64 };
+    let ridx_s: u64 = match ridx < 8u64 { true -> ridx, false -> 0u64 };
+    let n64_rom: @[u8] = |native_borrow|::borrow_slice_at::<u8>(ctx.n64_rom_addrs[ridx_s], ctx.n64_rom_lens[ridx_s]);
+    transition cell < n64_bufs.length {
+        false -> blocks? idle_until_shutdown(pool, 0u64),
+        true -> blocks? check_telem(pool, cell, ctx, @mutable n64_bufs[cell], telemetry, n64_rom)
+    }
+
+    machine check_telem(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        buf: @mutable N64CellBuffers,
+        telemetry: @mutable [CellTelemetry],
+        rom: @[u8]
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        transition cell < telemetry.length {
+            false -> blocks? idle_until_shutdown(pool, 0u64),
+            true -> blocks? boot_and_loop(pool, cell, ctx, buf, @mutable telemetry[cell], rom)
+        }
+    }
+
+    machine boot_and_loop(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        buf: @mutable N64CellBuffers,
+        telem: @mutable CellTelemetry,
+        rom: @[u8]
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        mutable console: |n64_core|::N64Console = |n64_core|::create_n64((cell & 0xFFFF_FFFFu64) as u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        _ = |n64_core|::boot_n64_from_rom(@mutable console, @mutable buf.rdram[..], rom);
+        telem.is_gbc = 2u64;
+        telem.fb_hash = 0u64;
+        telem.first_nonzero_hash = 0u64;
+        telem.hash_changes = 0u64;
+        telem.nonzero_pixels = 0u64;
+        telem.frames_done = 0u64;
+        telem.crashed = 0u64;
+        blocks? await_frame(pool, cell, ctx, @mutable console, buf, telem, rom, 0u64);
+    }
+
+    machine await_frame(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |n64_core|::N64Console,
+        buf: @mutable N64CellBuffers,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let current_epoch: u64 = pool.epoch.load(Receive);
+        transition current_epoch == seen_epoch {
+            true -> blocks? check_stop_or_park(pool, cell, ctx, console, buf, telem, rom, seen_epoch),
+            false -> blocks? check_stop_or_step(pool, cell, ctx, console, buf, telem, rom, current_epoch)
+        }
+    }
+
+    machine check_stop_or_park(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |n64_core|::N64Console,
+        buf: @mutable N64CellBuffers,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? park(pool, cell, ctx, console, buf, telem, rom, seen_epoch)
+        }
+    }
+
+    machine park(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |n64_core|::N64Console,
+        buf: @mutable N64CellBuffers,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        blocks? await_frame(pool, cell, ctx, console, buf, telem, rom, seen_epoch);
+    }
+
+    machine check_stop_or_step(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |n64_core|::N64Console,
+        buf: @mutable N64CellBuffers,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? step_one(pool, cell, ctx, console, buf, telem, rom, current_epoch)
+        }
+    }
+
+    machine step_one(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |n64_core|::N64Console,
+        buf: @mutable N64CellBuffers,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let frame_idx: u64 = pool.task_arg.load(Receive);
+        let is_focused: bool8 = ctx.focused_cell == cell;
+        let user_active: bool8 = is_focused && ((ctx.focused_n64_mask != 0u16) || (ctx.focused_n64_stick_x != 0u8) || (ctx.focused_n64_stick_y != 0u8));
+        let demo_start: bool8 = (frame_idx == (70u64 +% (cell & 7u64))) || (frame_idx == (130u64 +% (cell & 7u64)));
+        let demo_a: bool8 = (frame_idx == (100u64 +% (cell & 7u64))) || (frame_idx == (160u64 +% (cell & 7u64)));
+        let demo_btns: u16 = (match demo_start { true -> 0x1000u16, false -> 0u16 }) | (match demo_a { true -> 0x8000u16, false -> 0u16 });
+        let ctrl: |n64_pif|::N64ControllerState = match user_active {
+            true -> |n64_pif|::N64ControllerState {
+                connected: true,
+                buttons: ctx.focused_n64_mask,
+                stick_x: ctx.focused_n64_stick_x,
+                stick_y: ctx.focused_n64_stick_y
+            },
+            false -> |n64_pif|::N64ControllerState {
+                connected: true,
+                buttons: demo_btns,
+                stick_x: 0u8,
+                stick_y: 0u8
+            }
+        };
+        _ = |n64_core|::set_controller_input(console, 0u64, ctrl);
+        let res: |n64_core|::N64FrameRunResult = |n64_core|::run_n64_until_frame(
+            console,
+            @mutable buf.rdram[..],
+            @mutable buf.rdram_hidden[..],
+            rom,
+            @mutable buf.sram[..],
+            2_000_000u64
+        );
+        mutable pcm_sink: [i16; 2048];
+        _ = |n64_core|::drain_n64_audio(console, @mutable pcm_sink[..]);
+        _ = |n64_core|::scanout_n64_frame(@$console, @buf.rdram[..], @buf.rdram_hidden[..], @mutable buf.fb_rgba[..], N64_CELL_FB_W, N64_CELL_FB_H);
+        let crashed: bool8 = match res.disposition {
+            |fault|::StepDisposition::Completed -> console.has_fatal_fault,
+            _ -> true
+        };
+        let hn: [u64; 2] = hash_and_count_rgba(@buf.fb_rgba[..]);
+        record_telemetry(telem, false, hn[0u64], hn[1u64], crashed);
+        telem.is_gbc = 2u64;
+
+        let prev_active: u64 = pool.active_workers.fetch_sub(1u64, ReceivePublish);
+        transition prev_active == 1u64 {
+            true -> blocks? wake_coord(pool, cell, ctx, console, buf, telem, rom, current_epoch),
+            false -> blocks? await_frame(pool, cell, ctx, console, buf, telem, rom, current_epoch)
+        }
+    }
+
+    machine wake_coord(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |n64_core|::N64Console,
+        buf: @mutable N64CellBuffers,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.active_workers);
+        blocks? await_frame(pool, cell, ctx, console, buf, telem, rom, current_epoch);
+    }
+}
+
+// Zero-oversubscription lock-free work-stealing N64 worker for `MODE_N64` (16 cells on N=hw_threads)
+// and `MODE_N64_8` (8 cells on 8 threads). Eliminates thread preemption and P/E-core straggler stalls!
+machine run_n64_stealing_worker(
+    pool: @|pool_state|::WorkerPoolState,
+    ctx: @GridSharedContext
+)
+    reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    blocks?
+    terminates?
+{
+    blocks? await_epoch(pool, ctx, 0u64);
+
+    machine await_epoch(
+        pool: @|pool_state|::WorkerPoolState,
+        ctx: @GridSharedContext,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let cur: u64 = pool.epoch.load(Receive);
+        transition cur == seen_epoch {
+            true -> blocks? check_stop_park(pool, ctx, seen_epoch),
+            false -> blocks? check_stop_drain(pool, ctx, cur)
+        }
+    }
+
+    machine check_stop_park(
+        pool: @|pool_state|::WorkerPoolState,
+        ctx: @GridSharedContext,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? do_park(pool, ctx, seen_epoch)
+        }
+    }
+
+    machine do_park(
+        pool: @|pool_state|::WorkerPoolState,
+        ctx: @GridSharedContext,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let _o: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        blocks? await_epoch(pool, ctx, seen_epoch);
+    }
+
+    machine check_stop_drain(
+        pool: @|pool_state|::WorkerPoolState,
+        ctx: @GridSharedContext,
+        cur_epoch: u64
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? drain_and_finish(pool, ctx, cur_epoch)
+        }
+    }
+
+    machine drain_and_finish(
+        pool: @|pool_state|::WorkerPoolState,
+        ctx: @GridSharedContext,
+        cur_epoch: u64
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let frame_idx: u64 = pool.task_arg.load(Receive);
+        let limit: u64 = pool.ticket_limit.load(Receive);
+        drain_tickets(pool, ctx, frame_idx, limit);
+        let prev_active: u64 = pool.active_workers.fetch_sub(1u64, ReceivePublish);
+        transition prev_active == 1u64 {
+            true -> blocks? wake_done(pool, ctx, cur_epoch),
+            false -> blocks? await_epoch(pool, ctx, cur_epoch)
+        }
+    }
+
+    machine wake_done(
+        pool: @|pool_state|::WorkerPoolState,
+        ctx: @GridSharedContext,
+        cur_epoch: u64
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let _w: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.active_workers);
+        blocks? await_epoch(pool, ctx, cur_epoch);
+    }
+
+    machine drain_tickets(
+        pool: @|pool_state|::WorkerPoolState,
+        ctx: @GridSharedContext,
+        frame_idx: u64,
+        limit: u64
+    )
+        terminates?
+        reaches |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    {
+        let cell: u64 = pool.next_ticket.fetch_add(1u64, ReceivePublish);
+        transition cell < limit {
+            false -> {},
+            true -> run_one_ticket(pool, ctx, cell, frame_idx, limit)
+        }
+    }
+
+    machine run_one_ticket(
+        pool: @|pool_state|::WorkerPoolState,
+        ctx: @GridSharedContext,
+        cell: u64,
+        frame_idx: u64,
+        limit: u64
+    )
+        terminates?
+        reaches |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    {
+        step_stolen_n64_cell(ctx, cell, frame_idx);
+        drain_tickets(pool, ctx, frame_idx, limit);
+    }
+
+    machine step_stolen_n64_cell(
+        ctx: @GridSharedContext,
+        cell: u64,
+        frame_idx: u64
+    )
+        reaches |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    {
+        let slot_addr: u64 = ctx.n64_slots_addr +% (cell *% ctx.n64_slots_stride);
+        let slots: @mutable [N64SlotState] = |native_borrow|::borrow_slice_mut_at::<N64SlotState>(slot_addr, 1u64);
+        let n64_bufs: @mutable [N64CellBuffers] = |native_borrow|::borrow_slice_mut_at::<N64CellBuffers>(ctx.n64_bufs_addr, ctx.n64_bufs_len);
+        let telemetry: @mutable [CellTelemetry] = |native_borrow|::borrow_slice_mut_at::<CellTelemetry>(ctx.telemetry_addr, ctx.telemetry_len);
+        let rcount: u64 = ctx.n64_rom_count;
+        let ridx: u64 = match rcount > 0u64 { true -> cell % rcount, false -> 0u64 };
+        let ridx_s: u64 = match ridx < 8u64 { true -> ridx, false -> 0u64 };
+        let rom: @[u8] = |native_borrow|::borrow_slice_at::<u8>(ctx.n64_rom_addrs[ridx_s], ctx.n64_rom_lens[ridx_s]);
+        dispatch_cell(ctx, cell, frame_idx, slots, n64_bufs, telemetry, rom);
+
+        machine dispatch_cell(
+            ctx: @GridSharedContext,
+            cell: u64,
+            frame_idx: u64,
+            slots: @mutable [N64SlotState],
+            n64_bufs: @mutable [N64CellBuffers],
+            telemetry: @mutable [CellTelemetry],
+            rom: @[u8]
+        )
+            reaches none
+        {
+            match slots.length == 1u64 {
+                true -> match cell < n64_bufs.length {
+                    true -> match cell < telemetry.length {
+                        true -> run_cell(ctx, cell, frame_idx, @mutable slots[0u64], @mutable n64_bufs[cell], @mutable telemetry[cell], rom),
+                        false -> {}
+                    },
+                    false -> {}
+                },
+                false -> {}
+            };
+        }
+
+        machine run_cell(
+            ctx: @GridSharedContext,
+            cell: u64,
+            frame_idx: u64,
+            slot: @mutable N64SlotState,
+            buf: @mutable N64CellBuffers,
+            telem: @mutable CellTelemetry,
+            rom: @[u8]
+        )
+            reaches none
+        {
+            match slot.initialized == 0u64 {
+                true -> {
+                    |n64_core|::init_n64(@mutable slot.console, (cell & 0xFFFF_FFFFu64) as u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+                    _ = |n64_core|::boot_n64_from_rom(@mutable slot.console, @mutable buf.rdram[..], rom);
+                    slot.initialized = 1u64;
+                    telem.is_gbc = 2u64;
+                },
+                false -> {}
+            };
+            let is_focused: bool8 = ctx.focused_cell == cell;
+            let user_active: bool8 = is_focused && ((ctx.focused_n64_mask != 0u16) || (ctx.focused_n64_stick_x != 0u8) || (ctx.focused_n64_stick_y != 0u8));
+            let demo_start: bool8 = (frame_idx == (70u64 +% (cell & 7u64))) || (frame_idx == (130u64 +% (cell & 7u64))) || (frame_idx == (200u64 +% (cell & 7u64)));
+            let demo_a: bool8 = (frame_idx == (100u64 +% (cell & 7u64))) || (frame_idx == (160u64 +% (cell & 7u64))) || (frame_idx == (230u64 +% (cell & 7u64)));
+            let demo_btns: u16 = (match demo_start { true -> 0x1000u16, false -> 0u16 }) | (match demo_a { true -> 0x8000u16, false -> 0u16 });
+            let ctrl: |n64_pif|::N64ControllerState = match user_active {
+                true -> |n64_pif|::N64ControllerState {
+                    connected: true,
+                    buttons: ctx.focused_n64_mask,
+                    stick_x: ctx.focused_n64_stick_x,
+                    stick_y: ctx.focused_n64_stick_y
+                },
+                false -> |n64_pif|::N64ControllerState {
+                    connected: true,
+                    buttons: demo_btns,
+                    stick_x: 0u8,
+                    stick_y: 0u8
+                }
+            };
+            _ = |n64_core|::set_controller_input(@mutable slot.console, 0u64, ctrl);
+            let res: |n64_core|::N64FrameRunResult = |n64_core|::run_n64_until_frame(
+                @mutable slot.console,
+                @mutable buf.rdram[..],
+                @mutable buf.rdram_hidden[..],
+                rom,
+                @mutable buf.sram[..],
+                2_000_000u64
+            );
+            mutable pcm_sink: [i16; 2048];
+            _ = |n64_core|::drain_n64_audio(@mutable slot.console, @mutable pcm_sink[..]);
+            _ = |n64_core|::scanout_n64_frame(@slot.console, @buf.rdram[..], @buf.rdram_hidden[..], @mutable buf.fb_rgba[..], N64_CELL_FB_W, N64_CELL_FB_H);
+            let crashed: bool8 = match res.disposition {
+                |fault|::StepDisposition::Completed -> slot.console.has_fatal_fault,
+                _ -> true
+            };
+            let hn: [u64; 2] = hash_and_count_rgba(@buf.fb_rgba[..]);
+            record_telemetry(telem, false, hn[0u64], hn[1u64], crashed);
+            telem.is_gbc = 2u64;
+        }
+    }
+}
+
 machine idle_until_shutdown(
     pool: @|pool_state|::WorkerPoolState,
     seen_epoch: u64
@@ -836,7 +1426,8 @@ machine idle_until_shutdown(
 
 public machine start_grid_workers(
     pool: @|pool_state|::WorkerPoolState,
-    ctx_addr: u64
+    ctx_addr: u64,
+    worker_count_req: u64
 ) -> |pool_state|::WorkerPoolHandles
     reaches |core_wait|::WaitWake
     blocks?
@@ -851,7 +1442,8 @@ public machine start_grid_workers(
     ];
     _ = GridThreadIo::pthread_attr_init(@mutable attr);
     _ = GridThreadIo::pthread_attr_setstacksize(@mutable attr, WORKER_STACK_BYTES);
-    let started: u64 = spawn_loop(pool, @attr, @mutable out, 0u64, GRID_CELLS);
+    let clamped_req: u64 = match worker_count_req <= GRID_CELLS { true -> worker_count_req, false -> GRID_CELLS };
+    let started: u64 = spawn_loop(pool, @attr, @mutable out, 0u64, clamped_req);
     _ = GridThreadIo::pthread_attr_destroy(@mutable attr);
     out.worker_count = started;
     blocks? wait_started(pool, started);
@@ -970,6 +1562,7 @@ public machine start_grid_workers(
 public machine dispatch_tasks(
     pool: @|pool_state|::WorkerPoolState,
     worker_count: u64,
+    cell_count: u64,
     frame_index: u64
 )
     reaches |core_wait|::WaitWake
@@ -978,12 +1571,13 @@ public machine dispatch_tasks(
 {
     transition worker_count == 0u64 {
         true -> {},
-        false -> blocks? run_frame_batch(pool, worker_count, frame_index)
+        false -> blocks? run_frame_batch(pool, worker_count, cell_count, frame_index)
     }
 
     machine run_frame_batch(
         pool: @|pool_state|::WorkerPoolState,
         worker_count: u64,
+        cell_count: u64,
         frame_idx: u64
     )
         reaches |core_wait|::WaitWake
@@ -993,6 +1587,8 @@ public machine dispatch_tasks(
         blocks? |worker_pool|::wait_idle(pool);
         pool.task_kind.store(2u64, Publish);
         pool.task_arg.store(frame_idx, Publish);
+        pool.next_ticket.store(0u64, Publish);
+        pool.ticket_limit.store(cell_count, Publish);
         pool.active_workers.store(worker_count, Publish);
         let _prev: u64 = pool.epoch.fetch_add(1u64, ReceivePublish);
         let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_all(@pool.epoch);
