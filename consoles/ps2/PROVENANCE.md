@@ -50,7 +50,7 @@ The [PS2SDK kernel header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kerne
 
 Return IDs, error values and the status fields written generally follow [Play! semaphore services](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2522-L2691). The behavior of signals past `max_count` agrees with [PS2 developer observations](https://www.psx-place.com/threads/newlib-porting-challenges.26821/page-2). First-free allocation, rejection of invalid initial counts and the signed overflow guard are explicit model choices.
 
-[Play! waiter handling](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1121-L1212) informs FIFO selection and updating saved return values on release or cancellation. For `iSignalSema` the model follows [PS2tek](https://israpps.github.io/ps2tek/PS2/BIOS/EE_Syscalls.html) on deferred rescheduling and the −2 wake result. [PS2SDK](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L211-L230) defines wait type 2 and the wait ID field. Deferring interrupt-form deletion and leaving a wait stopped without a runnable peer are profile choices. Interrupt delivery and suspended waiters remain unimplemented.
+[Play! waiter handling](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1121-L1212) informs FIFO selection and updating saved return values on release or cancellation. For `iSignalSema` the model follows [PS2tek](https://israpps.github.io/ps2tek/PS2/BIOS/EE_Syscalls.html) on deferred rescheduling and the −2 wake result. [PS2SDK](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L211-L230) defines wait type 2 and the wait ID field. Deferring interrupt-form deletion and leaving a wait stopped without a runnable peer are profile choices. Releasing suspended waiters during guest DMA callbacks remains unimplemented.
 
 ## Guest syscall registration
 
@@ -77,6 +77,12 @@ PS2SDK's [InitTLBFunctions](https://ps2dev.github.io/ps2sdk/tlbfunc_8c_source.ht
 ## DMAC interrupt status
 
 The [EE User's Manual, DMAC interrupt conditions and D_STAT](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) specifies the paired channel and BUSERR flags, write-one semantics and INT1 equation. [PS2tek register fields](https://israpps.github.io/ps2tek/PS2/DMAC/IO.html) and [interrupt behavior](https://israpps.github.io/ps2tek/PS2/DMAC/Interrupts.html) confirm that BUSERR has no mask. [PS2SDK register addresses](https://ps2dev.github.io/ps2sdk/ee__regs_8h.html) identify D_STAT and the separate D5_CHCR.
+
+## Direct-entry DMAC callback model
+
+[PS2tek's kernel table](https://psi-rockin.github.io/ps2tek/#eekernel), [PS2SDK selectors](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h) and [handler declarations](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h) describe calls, arguments and causes. [Hardware test programs](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/kernel/ee/interrupt/dmac_order.cpp) and their [recorded output](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/kernel/ee/interrupt/dmac_order.expected) establish front, tail and relative insertion, removal and cancellation by a negative return. [PS2SDK SIF command processing](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/src/sifcmd.c) shows the interrupt-form receive rearm.
+
+[PS2tek's Status description](https://psi-rockin.github.io/ps2tek/#eecop0) supplies the CPU gates. [Play! dispatch](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L716-L800), [removal](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1848-L1873) and [mask calls](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1911-L1945) inform descending cause order, acknowledgement before entry, saved argument and gp, remaining-count result and return-on-change. Deferring unhandled requests, the fixed pool, stack reservation and return marker are local choices. No firmware exception frame is built.
 
 ## SIF DMA
 
