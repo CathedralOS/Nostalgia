@@ -79,6 +79,21 @@ One board, one thread, one-field barriers. Alternate A, B, B, A in the same sess
 
 The decoder and timing comparisons used headless output. Use `--reference` immediately after the optional render selection to compare the full reference path against all enabled optimizations. Individual changes above were measured while introducing them. The [initial measurements](README.md) give additional context.
 
+### Background data dots and late scanline work
+
+With stable NTSC rendering, each full visible line has 34 groups of eight background dots. Phases 2, 4 and 6 only shift the planes. Bypassing fetch dispatch at these phases removes 102 calls per fully rendered line. The settled-dot path also handles dots 255–336, including the last two pixels, 64 sprite fetch dots and 16 background prefetch dots. It still clocks one dot at a time. PAL, a connected gun or receiver, and pending port writes continue through the reference path.
+
+For a fixed amount of work, compare `1 910 1 --run 1 tests/nes/fleet/run.pads --render N contra.nes` at base `d728905` (A) and with both changes (B). The headless run also measured a background-only intermediate (I). The figures below are process CPU milliseconds per frame, averaged by build across two samples on one logical processor. Windows x86-64, Omega 0.1.0 dc282c62. No other instance ran in the process.
+
+| Render count | Execution order | A | B |
+|---|---|---:|---:|
+| 0 | A I B B I A | 2.35 | 2.23 |
+| 1 | B A A B | 2.51 | 2.46 |
+
+The rendered and headless slot reports also agreed with `--reference` on Contra (910 frames), Castlevania III (2,250), Super Mario Bros. 3 and Mike Tyson’s Punch-Out!! (210 each). These checks cover mapper IDs 2, 5, 4 and 9. The short runs on the last two titles verify early execution only. Tests in [video_tests.omg](../../../consoles/nes/core/tests/video_tests.omg) cover the delayed DAC output, sprite-zero window, scroll transfer, plane shifts and MMC3 address latch directly.
+
+Across four jungle probes per build (`1 120 1 --profile 740`, headless, A B B A then B A A B), the mean isolated PPU wall time went from 0.929 to 0.921 ms per frame and bus cadence from 1.593 to 1.562 ms. The full-board spans in the same probe rose from 2.396 to 2.502 ms. Individual PPU samples ranged from 0.848 to 0.987 ms, larger variation than the mean change. The paired CPU results and reduced dispatch count support the change, but these shared-host timings do not settle the effect on sustained throughput.
+
 ## Short scaling checks
 
 These are startup and scheduling diagnostics over 120 fields with output disconnected, without warm-up. They are unsuitable for sustained performance claims. Run the mixed input above, one-field barriers, with up to 16 workers and the first min(4, count) images. Aggregate FPS by number of consoles follows.
