@@ -82,6 +82,8 @@ struct MeshUniforms {
 @group(0) @binding(4) var pcb_tex: texture_2d<f32>;
 @group(0) @binding(5) var pcb_sampler: sampler;
 @group(0) @binding(6) var shadow_tex: texture_depth_2d;
+@group(0) @binding(7) var backdrop_tex: texture_2d<f32>;
+@group(0) @binding(8) var backdrop_sampler: sampler;
 
 struct FullOut {
   @builtin(position) pos: vec4<f32>,
@@ -116,6 +118,11 @@ fn unpack_rgb24(hex: u32) -> vec3<f32> {
 
 @fragment
 fn fs_bg(in: FullOut) -> @location(0) vec4<f32> {
+  let bdims = textureDimensions(backdrop_tex);
+  if (bdims.x > 1u && bdims.y > 1u) {
+    let sample_uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    return vec4<f32>(textureSampleLevel(backdrop_tex, backdrop_sampler, sample_uv, 0.0).rgb, 1.0);
+  }
   let top_c = unpack_rgb24(u.sel_hover_bg.z);
   let bot_c = unpack_rgb24(u.sel_hover_bg.w);
   let t = clamp(in.uv.y, 0.0, 1.0);
@@ -481,7 +488,9 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } }
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } }
     ]
   });
   const shadowLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowBgl] });
@@ -533,6 +542,10 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
   let pcbTex = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   device.queue.writeTexture({ texture: pcbTex }, new Uint8Array([22, 94, 61, 255]), { bytesPerRow: 4, rowsPerImage: 1 }, { width: 1, height: 1 });
   const pcbSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+  let backdropW = 1, backdropH = 1, lastBackdropGen = -1;
+  let backdropTex = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  device.queue.writeTexture({ texture: backdropTex }, new Uint8Array([11, 11, 33, 255]), { bytesPerRow: 4, rowsPerImage: 1 }, { width: 1, height: 1 });
+  const backdropSampler = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
   const shadowTex = device.createTexture({ size: [1024, 1024], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   let rtW = 1, rtH = 1;
   let msaaTex = device.createTexture({ size: [1, 1], sampleCount: 4, format: format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
@@ -558,7 +571,9 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
         { binding: 3, resource: { buffer: screenBuf } },
         { binding: 4, resource: pcbTex.createView() },
         { binding: 5, resource: pcbSampler },
-        { binding: 6, resource: shadowTex.createView() }
+        { binding: 6, resource: shadowTex.createView() },
+        { binding: 7, resource: backdropTex.createView() },
+        { binding: 8, resource: backdropSampler }
       ]
     });
   }
@@ -589,6 +604,7 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       try { idxBuf.destroy(); } catch (_) {}
       try { screenBuf.destroy(); } catch (_) {}
       try { pcbTex.destroy(); } catch (_) {}
+      try { backdropTex.destroy(); } catch (_) {}
       try { shadowTex.destroy(); } catch (_) {}
       try { msaaTex.destroy(); } catch (_) {}
       try { depthTex.destroy(); } catch (_) {}
@@ -644,6 +660,35 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
           );
           lastPcbGen = pGen;
           pcbUploadedOnce = true;
+        }
+      }
+      if (typeof app.backdrop_ptr === 'function' && typeof app.backdrop_w === 'function' && typeof app.backdrop_h === 'function') {
+        const bw = Number(app.backdrop_w(state));
+        const bh = Number(app.backdrop_h(state));
+        const bGen = typeof app.backdrop_gen === 'function' ? Number(app.backdrop_gen(state)) : 0;
+        if (bw > 1 && bh > 1 && bGen > 0) {
+          if (bw !== backdropW || bh !== backdropH) {
+            backdropTex.destroy();
+            backdropW = bw; backdropH = bh;
+            backdropTex = device.createTexture({ size: [backdropW, backdropH], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+            bgDirty = true;
+            lastBackdropGen = -1;
+          }
+          if (bGen !== lastBackdropGen) {
+            device.queue.writeTexture(
+              { texture: backdropTex },
+              new Uint8Array(mem, Number(app.backdrop_ptr(state)), backdropW * backdropH * 4),
+              { bytesPerRow: backdropW * 4, rowsPerImage: backdropH },
+              { width: backdropW, height: backdropH }
+            );
+            lastBackdropGen = bGen;
+          }
+        } else if (backdropW !== 1 || backdropH !== 1) {
+          backdropTex.destroy();
+          backdropW = 1; backdropH = 1;
+          backdropTex = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+          bgDirty = true;
+          lastBackdropGen = 0;
         }
       }
       if (typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
@@ -753,12 +798,18 @@ void main() {
 precision highp float;
 precision highp int;
 ${UNIFORMS_GLSL}
+uniform sampler2D u_backdrop_tex;
 in vec2 v_uv;
 out vec4 fragColor;
 vec3 unpack_rgb24(uint hex) {
   return vec3(float((hex >> 16u) & 255u), float((hex >> 8u) & 255u), float(hex & 255u)) / 255.0;
 }
 void main() {
+  ivec2 bdims = textureSize(u_backdrop_tex, 0);
+  if (bdims.x > 1 && bdims.y > 1) {
+    fragColor = vec4(texture(u_backdrop_tex, clamp(v_uv, 0.0, 1.0)).rgb, 1.0);
+    return;
+  }
   vec3 top_c = unpack_rgb24(u_sel_hover_bg.z);
   vec3 bot_c = unpack_rgb24(u_sel_hover_bg.w);
   float t = clamp(v_uv.y, 0.0, 1.0);
@@ -1141,6 +1192,8 @@ void main() {
     const pb = gl.getUniformBlockIndex(pProgs[i], 'PartsUBO');
     if (pb !== gl.INVALID_INDEX) gl.uniformBlockBinding(pProgs[i], pb, 1);
   }
+  gl.useProgram(bgProg);
+  gl.uniform1i(gl.getUniformLocation(bgProg, 'u_backdrop_tex'), 4);
   gl.useProgram(opProg);
   gl.uniform1i(gl.getUniformLocation(opProg, 'u_lcd_tex'), 0);
   gl.uniform1i(gl.getUniformLocation(opProg, 'u_pcb_tex'), 2);
@@ -1194,6 +1247,16 @@ void main() {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([22, 94, 61, 255]));
+
+  const backdropTex = gl.createTexture();
+  let backdropW = 1, backdropH = 1, lastBackdropGen = -1;
+  gl.activeTexture(gl.TEXTURE4);
+  gl.bindTexture(gl.TEXTURE_2D, backdropTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([11, 11, 33, 255]));
 
   const shadowTex = gl.createTexture();
   gl.activeTexture(gl.TEXTURE3);
@@ -1299,6 +1362,27 @@ void main() {
         }
       }
 
+      if (typeof app.backdrop_ptr === 'function' && typeof app.backdrop_w === 'function' && typeof app.backdrop_h === 'function') {
+        const bw = Number(app.backdrop_w(state));
+        const bh = Number(app.backdrop_h(state));
+        const bGen = typeof app.backdrop_gen === 'function' ? Number(app.backdrop_gen(state)) : 0;
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D, backdropTex);
+        if (bw > 1 && bh > 1 && bGen > 0) {
+          if (bw !== backdropW || bh !== backdropH) {
+            backdropW = bw; backdropH = bh;
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, backdropW, backdropH, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(mem, Number(app.backdrop_ptr(state)), backdropW * backdropH * 4));
+            lastBackdropGen = bGen;
+          } else if (bGen !== lastBackdropGen) {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, backdropW, backdropH, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(mem, Number(app.backdrop_ptr(state)), backdropW * backdropH * 4));
+            lastBackdropGen = bGen;
+          }
+        } else if (backdropW !== 1 || backdropH !== 1) {
+          backdropW = 1; backdropH = 1; lastBackdropGen = 0;
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([11, 11, 33, 255]));
+        }
+      }
+
       if (typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
         const sw = uView[40] || 240, sh = uView[41] || 160;
         const pixCount = sw * sh;
@@ -1365,6 +1449,7 @@ void main() {
       gl.disable(gl.BLEND);
       gl.disable(gl.DEPTH_TEST);
       gl.depthMask(false);
+      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, backdropTex);
       gl.useProgram(bgProg);
       gl.bindVertexArray(emptyVao);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -1378,7 +1463,9 @@ void main() {
       if (opDraw > 0) {
         gl.depthMask(true);
         gl.disable(gl.BLEND);
-        gl.useProgram(opProg);
+        gl.useProgram(bgProg);
+  gl.uniform1i(gl.getUniformLocation(bgProg, 'u_backdrop_tex'), 4);
+  gl.useProgram(opProg);
         gl.drawElements(gl.TRIANGLES, opDraw, gl.UNSIGNED_INT, 0);
       }
       if (trDraw > 0) {

@@ -1,0 +1,323 @@
+// Freestanding Nintendo 64 Raw RDP 64-bit Command Stream -> Compute-Silicon Ring Bridge (`reaches none`).
+//
+// Translates raw N64 RDP 64-bit hardware command words (`0x00..0x3F`, from RDRAM or XBUS DMEM)
+// and VI scanout descriptors into `compute_silicon::SiliconCmdRing` packets for Metal/WebGPU
+// Level-2 Compute-Silicon execution, keeping zero dependency on `consoles/n64/`.
+//
+// Packet layout inside `SiliconCmdRing` (word 0 header):
+//   word0 = (op << 24) | (flags << 16) | payload_words
+//   - `N64_RDP_OP_RAW_CMD (1)`:
+//       flags = cmd_id (0x00..0x3F)
+//       payload[0] = dp_clock (exact RDP clock before command execution for NOISE & Noise-dither)
+//       payload[1..2*qwords] = big-endian 64-bit RDP command words split as (hi32, lo32)
+//   - `N64_RDP_OP_VI_SCANOUT (2)`:
+//       flags = 0
+//       payload[0..9] = vi_control, vi_origin, vi_width, vi_v_sync, vi_h_start,
+//                       vi_v_start, vi_x_scale, vi_y_scale, out_width, out_height
+
+use compute_silicon.omg as cs;
+
+public const N64_RDP_OP_RAW_CMD: u32 = 1u32;
+public const N64_RDP_OP_VI_SCANOUT: u32 = 2u32;
+
+// Persistent GPU state buffer layout (`state_buf`: 1152 x u32 = 4608 bytes):
+//   words [0..31]    : N64 RDP registers (color/z/tex/scissor/other_modes/combine/colors/prim_depth/convert/key/dp_clock)
+//   words [32..63]   : 8 hardware tile descriptors (4 x u32 each)
+//   words [64..1087] : 4096 bytes TMEM (1024 x u32, little-endian byte order matching `[u8; 4096]`)
+//   words [1088..1151]: reserved / HD tracking metadata (hd_fb_addr, hd_fb_w, hd_fb_h, hd_valid)
+public const N64_GPU_STATE_U32_LEN: u64 = 1152u64;
+public const N64_GPU_STATE_BYTE_LEN: u64 = 4608u64;
+
+public machine pack_n64_header(
+    op: u32,
+    flags: u32,
+    payload_words: u32
+) -> u32
+    reaches none
+{
+    ((op & 0xFFu32) <<% 24u32) | ((flags & 0xFFu32) <<% 16u32) | (payload_words & 0xFFFFu32)
+}
+
+public machine n64_rdp_cmd_qwords(
+    cmd_id: u32
+) -> u32
+    ensures result <= 22u32
+    reaches none
+{
+    transition cmd_id & 0x3Fu32 {
+        0x08u32 -> 4u32,
+        0x09u32 -> 6u32,
+        0x0Au32 -> 12u32,
+        0x0Bu32 -> 14u32,
+        0x0Cu32 -> 12u32,
+        0x0Du32 -> 14u32,
+        0x0Eu32 -> 20u32,
+        0x0Fu32 -> 22u32,
+        0x24u32 -> 2u32,
+        0x25u32 -> 2u32,
+        _ -> 1u32
+    }
+}
+
+// Encode one raw N64 RDP command (1..22 x 64-bit words) + exact `dp_clock` into `SiliconCmdRing`.
+public machine encode_n64_rdp_raw_cmd(
+    ring: @mutable |cs|::SiliconCmdRing,
+    cmd_id: u32,
+    dp_clock: u32,
+    words64: @[u64]
+) -> bool8
+    reaches none
+{
+    let qwords: u32 = n64_rdp_cmd_qwords(cmd_id);
+    let need_ok: bool8 = (words64.length >= (qwords as u64))
+        && (ring.word_count +% (2u64 +% ((qwords as u64) *% 2u64)) <= |cs|::SILICON_CMD_RING_WORDS);
+    transition need_ok {
+        false -> mark_ovf(ring),
+        true -> emit_raw(ring, cmd_id & 0x3Fu32, dp_clock, words64, qwords as u64)
+    }
+
+    machine mark_ovf(ring: @mutable |cs|::SiliconCmdRing) -> bool8 reaches none {
+        ring.overflowed = true;
+        false
+    }
+
+    machine emit_raw(
+        ring: @mutable |cs|::SiliconCmdRing,
+        cid: u32,
+        clk: u32,
+        ws: @[u64],
+        qcnt: u64
+    ) -> bool8
+        requires qcnt <= 22u64 && qcnt <= ws.length
+        reaches none
+    {
+        let payload_u32: u32 = 1u32 +% ((qcnt as u32) *% 2u32);
+        let ok0: bool8 = |cs|::push_cmd_word(ring, pack_n64_header(N64_RDP_OP_RAW_CMD, cid, payload_u32))
+            && |cs|::push_cmd_word(ring, clk);
+        let ok1: bool8 = push_qwords(ring, ws, 0u64, qcnt, ok0);
+        match ok1 { true -> |cs|::finish_cmd_packet(ring), false -> {} };
+        ok1
+    }
+
+    machine push_qwords(
+        ring: @mutable |cs|::SiliconCmdRing,
+        ws: @[u64],
+        i: u64,
+        lim: u64,
+        acc: bool8
+    ) -> bool8
+        requires lim <= ws.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> acc,
+            true -> step_q(ring, ws, i, lim, acc)
+        }
+    }
+
+    machine step_q(
+        ring: @mutable |cs|::SiliconCmdRing,
+        ws: @[u64],
+        i: u64,
+        lim: u64,
+        acc: bool8
+    ) -> bool8
+        requires lim <= ws.length && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        let w: u64 = ws[i];
+        let hi: u32 = ((w >> 32u64) & 0xFFFF_FFFFu64) as u32;
+        let lo: u32 = (w & 0xFFFF_FFFFu64) as u32;
+        let next_acc: bool8 = acc && |cs|::push_cmd_word(ring, hi) && |cs|::push_cmd_word(ring, lo);
+        push_qwords(ring, ws, i + 1u64, lim, next_acc)
+    }
+}
+
+// Copy an already-encoded N64 RDP raw packet stream (`[u32]`) directly into `SiliconCmdRing`.
+public machine append_n64_rdp_packet_words(
+    ring: @mutable |cs|::SiliconCmdRing,
+    src_words: @[u32],
+    cmd_count_added: u64
+) -> bool8
+    reaches none
+{
+    let fits: bool8 = (src_words.length <= |cs|::SILICON_CMD_RING_WORDS)
+        && (ring.word_count <= |cs|::SILICON_CMD_RING_WORDS - src_words.length);
+    transition fits {
+        false -> fail_ovf(ring),
+        true -> copy_all(ring, src_words, 0u64, src_words.length, cmd_count_added)
+    }
+
+    machine fail_ovf(ring: @mutable |cs|::SiliconCmdRing) -> bool8 reaches none {
+        ring.overflowed = true;
+        false
+    }
+
+    machine copy_all(
+        ring: @mutable |cs|::SiliconCmdRing,
+        src: @[u32],
+        i: u64,
+        lim: u64,
+        cmds: u64
+    ) -> bool8
+        requires lim <= src.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> finish_copy(ring, cmds),
+            true -> step_c(ring, src, i, lim, cmds)
+        }
+    }
+
+    machine finish_copy(ring: @mutable |cs|::SiliconCmdRing, cmds: u64) -> bool8 reaches none {
+        ring.cmd_count = ring.cmd_count +% cmds;
+        true
+    }
+
+    machine step_c(
+        ring: @mutable |cs|::SiliconCmdRing,
+        src: @[u32],
+        i: u64,
+        lim: u64,
+        cmds: u64
+    ) -> bool8
+        requires lim <= src.length && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        _ = |cs|::push_cmd_word(ring, src[i]);
+        copy_all(ring, src, i + 1u64, lim, cmds)
+    }
+}
+
+// Encode a hardware N64 VI scanout packet (5x3 AA + Dedither + Divot + 2.10 Resampler + Sqrt Gamma)
+// into `SiliconCmdRing` so the GPU can directly produce BGRA8 display output from canonical RDRAM.
+public machine encode_n64_vi_scanout(
+    ring: @mutable |cs|::SiliconCmdRing,
+    vi_control: u32,
+    vi_origin: u32,
+    vi_width: u32,
+    vi_v_sync: u32,
+    vi_h_start: u32,
+    vi_v_start: u32,
+    vi_x_scale: u32,
+    vi_y_scale: u32,
+    out_width: u32,
+    out_height: u32
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = |cs|::push_cmd_word(ring, pack_n64_header(N64_RDP_OP_VI_SCANOUT, 0u32, 10u32))
+        && |cs|::push_cmd_word(ring, vi_control)
+        && |cs|::push_cmd_word(ring, vi_origin)
+        && |cs|::push_cmd_word(ring, vi_width)
+        && |cs|::push_cmd_word(ring, vi_v_sync)
+        && |cs|::push_cmd_word(ring, vi_h_start)
+        && |cs|::push_cmd_word(ring, vi_v_start)
+        && |cs|::push_cmd_word(ring, vi_x_scale)
+        && |cs|::push_cmd_word(ring, vi_y_scale)
+        && |cs|::push_cmd_word(ring, out_width)
+        && |cs|::push_cmd_word(ring, out_height);
+    match ok { true -> |cs|::finish_cmd_packet(ring), false -> {} };
+    ok
+}
+
+// Pack 4096 bytes of TMEM into `state_words[64..1087]` (little-endian u32 words matching raw byte array).
+public machine pack_n64_tmem_to_state_words(
+    tmem: @[u8],
+    state_words: @mutable [u32]
+)
+    reaches none
+{
+    let ok: bool8 = (tmem.length >= 4096u64) && (state_words.length >= 1088u64);
+    transition ok {
+        false -> {},
+        true -> copy_loop(tmem, state_words, 0u64)
+    }
+
+    machine copy_loop(tmem: @[u8], dst: @mutable [u32], i: u64)
+        requires tmem.length >= 4096u64 && dst.length >= 1088u64 && i <= 1024u64
+        terminates by 1024u64 - i
+        reaches none
+    {
+        transition i < 1024u64 {
+            false -> {},
+            true -> step_w(tmem, dst, i)
+        }
+    }
+
+    machine step_w(tmem: @[u8], dst: @mutable [u32], i: u64)
+        requires tmem.length >= 4096u64 && dst.length >= 1088u64 && i < 1024u64
+        terminates by 1024u64 - i
+        reaches none
+    {
+        let b: u64 = i * 4u64;
+        dst[64u64 + i] = (tmem[b] as u32)
+            | ((tmem[b + 1u64] as u32) <<% 8u32)
+            | ((tmem[b + 2u64] as u32) <<% 16u32)
+            | ((tmem[b + 3u64] as u32) <<% 24u32);
+        copy_loop(tmem, dst, i + 1u64);
+    }
+}
+
+// Pack one N64 hardware tile descriptor into 4 x u32 at `state_words[32 + idx*4 .. +3]`.
+public machine pack_n64_tile_to_state_words(
+    state_words: @mutable [u32],
+    tile_idx: u64,
+    format: u8,
+    size: u8,
+    line: u16,
+    tmem_addr: u16,
+    palette: u8,
+    clamp_t: bool8,
+    mirror_t: bool8,
+    mask_t: u8,
+    shift_t: u8,
+    clamp_s: bool8,
+    mirror_s: bool8,
+    mask_s: u8,
+    shift_s: u8,
+    sl: u16,
+    tl: u16,
+    sh: u16,
+    th: u16
+)
+    reaches none
+{
+    let base: u64 = 32u64 + ((tile_idx & 7u64) * 4u64);
+    transition (base <= 60u64) && (base + 4u64 <= state_words.length) {
+        false -> {},
+        true -> store_tile(state_words, base, format, size, line, tmem_addr, palette, clamp_t, mirror_t, mask_t, shift_t, clamp_s, mirror_s, mask_s, shift_s, sl, tl, sh, th)
+    }
+
+    machine store_tile(
+        dst: @mutable [u32],
+        base: u64,
+        format: u8, size: u8, line: u16, tmem_addr: u16, palette: u8,
+        clamp_t: bool8, mirror_t: bool8, mask_t: u8, shift_t: u8,
+        clamp_s: bool8, mirror_s: bool8, mask_s: u8, shift_s: u8,
+        sl: u16, tl: u16, sh: u16, th: u16
+    )
+        requires base <= 60u64 && base + 4u64 <= dst.length
+        reaches none
+    {
+        let flags: u32 = ((format as u32) & 7u32)
+            | (((size as u32) & 3u32) <<% 3u32)
+            | (((palette as u32) & 15u32) <<% 5u32)
+            | (match clamp_t { true -> 1u32, false -> 0u32 } <<% 9u32)
+            | (match mirror_t { true -> 1u32, false -> 0u32 } <<% 10u32)
+            | (match clamp_s { true -> 1u32, false -> 0u32 } <<% 11u32)
+            | (match mirror_s { true -> 1u32, false -> 0u32 } <<% 12u32)
+            | (((mask_t as u32) & 15u32) <<% 16u32)
+            | (((shift_t as u32) & 15u32) <<% 20u32)
+            | (((mask_s as u32) & 15u32) <<% 24u32)
+            | (((shift_s as u32) & 15u32) <<% 28u32);
+        dst[base] = flags;
+        dst[base + 1u64] = ((line as u32) & 0xFFFFu32) | (((tmem_addr as u32) & 0xFFFFu32) <<% 16u32);
+        dst[base + 2u64] = ((sl as u32) & 0xFFFFu32) | (((tl as u32) & 0xFFFFu32) <<% 16u32);
+        dst[base + 3u64] = ((sh as u32) & 0xFFFFu32) | (((th as u32) & 0xFFFFu32) <<% 16u32);
+    }
+}

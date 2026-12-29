@@ -4,6 +4,8 @@ This opt-in Windows x86-64 probe reads CHD v5 media using a native [libchdr](htt
 
 ## Build and run
 
+For a private 128 KiB [Dreamcast flash device](../../consoles/dreamcast/README.md#optional-flash-service) alongside SYSINFO and GD-ROM, use `--gdrom-flash` in place of `--gdrom`. Only this mode installs the flash vector. The call count includes handled requests that return errors. Changes last for the current run. No flash file is read or written.
+
 Use PowerShell from the Nostalgia root with Git, CMake, MSVC and Omega on PATH. Build the pinned release locally. The host reads the decoded Win64 header layout from that revision.
 
 ```powershell

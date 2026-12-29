@@ -31,6 +31,16 @@ The vector points to a small guest routine. Calls use the SH-4 interpreter, incl
 
 The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font and flash calls remain unavailable.
 
+### Optional flash service
+
+The [flash service](core/flash.omg) implements the [four calls at 0x8C0000B8](https://mc.pp.se/dc/syscalls.html). After loading a title, call `flash::install` with console flash state, mutable RAM and either an exact 128 KiB snapshot or an empty slice for a synthetic device. The input is read only. Changes live in console state and a new load resets the service. Installation refuses occupied vector and marker locations.
+
+R7 selects the operation. R4 is a partition number for INFO, a byte offset otherwise. R5 points to the guest buffer. R6 supplies a byte count for READ and WRITE. INFO returns offset and size in two words. DELETE requires a writable partition's exact start. Transfers return the length, other successful commands return zero and errors return minus one. Unsupported selectors, unprivileged calls, delay slots and missing tags remain unhandled. The marker costs one step. The return and delay slot execute as SH-4 instructions.
+
+The model uses the [five conventional partition extents](https://mc.pp.se/dc/flashmem.html). Programming clears bits. Erase sets all bits. Factory and reserved regions reject changes. Synthetic flash has a zeroed reserved area and two [factory identification records](https://github.com/flyinghead/flycast/blob/master/core/hw/flashrom/flashrom.cpp#L274-L293). The remaining bytes are erased. There are no formatted settings or personal data. SYSINFO remains an independent synthetic profile. Physical chip commands, programming delays and wear are outside this model.
+
+Guest buffers must translate to backed Area 3 RAM. The service checks every affected 1 KiB page before transferring any bytes. Invalid buffers return an error without dispatching a guest page fault. [Tests](tests/flash.omg) cover a guest call and delay slots, checkpoint replay, snapshots, partial pages and protection against partial writes.
+
 ### Optional GD-ROM services
 
 After a successful load, [gd_service.install](core/gd_service.omg) accepts `@mutable dc.services` and the RAM slice. It requires blank vector words at offsets `0xBC` and `0xC0` and eight blank bytes at `0x10F0`. The vectors point to `0x8C0010F0`. The board recognizes the complete installed marker on a privileged fetch from that entry or its P2 alias outside a delay slot. An accepted high-level service consumes one guest step. The SH-4 executes the subsequent RTS and delay slot normally. A fresh executable load disables services. Save both RAM and the console for replay.
