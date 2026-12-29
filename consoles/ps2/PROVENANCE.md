@@ -3,7 +3,7 @@
 Original Omega implementation and synthetic tests for Nostalgia. Instruction execution comes from the sibling Silicon package `silicon_r5900`. The console uses the nominal EE clock from [runtime/machines](../../runtime/machines/clocks.omg).
 
 - The [ELF file header](https://gabi.xinuos.com/elf/02-eheader.html) and [program loading](https://gabi.xinuos.com/elf/07-pheader.html) specification describe ELF32 layout, segment alignment, initialization and zero filling.
-- [PS2tek](https://psi-rockin.github.io/ps2tek/) describes the Emotion Engine virtual and physical memory map.
+- [PS2tek](https://psi-rockin.github.io/ps2tek/) describes the Emotion Engine virtual and physical memory map, reset vector, RESET extent and ROMDIR format. [PS2tek memory maps](https://israpps.github.io/ps2tek/PS2/memory_maps.html) identify the shared 4 MiB ROM0 window.
 - [PCSX2 CDVD implementation notes](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/CDVD/CDVD.cpp) record observed BIOS handling of `BOOT2` filename versions. The loader uses this behavior for the boot path only.
 
 The fixed path and header limits, overlap rejection and static executable requirements are restrictions of this implementation.
@@ -24,7 +24,9 @@ Return IDs, error values and the status fields written follow [Play! semaphore s
 
 The [PS2SDK selector table](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L139) assigns 0x74 to SetSyscall and 0x83 to FindAddress. The [PS2SDK kernel header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L447) specifies the void result and argument order. [PS2tek](https://israpps.github.io/ps2tek/PS2/BIOS/EE_Syscalls.html) describes replacement semantics and notes that the firmware lacks bounds checks. The [EE memory map](https://israpps.github.io/ps2tek/PS2/memory_maps.html) identifies the kernel reservation.
 
-This direct-entry model restricts registration to nonzero indices below 256 and backed application RAM. [Play!](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2757-L2765) also distinguishes ordinary indices below 256 and [normalizes signed selectors before dispatch](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L3026-L3045). The table limits are compatibility choices. The model stops before any guest handler invocation because firmware dispatch and return behavior have not been verified.
+This direct-entry model restricts registration to nonzero indices below 256 and backed application RAM. [Play!](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2757-L2765) also distinguishes ordinary indices below 256 and [normalizes signed selectors before dispatch](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L3026-L3045). The table limits are compatibility choices.
+
+[PS2SDK startup patches](https://ps2dev.github.io/ps2sdk/libosd_8c_source.html) install an ordinary [guest copy function](https://ps2dev.github.io/ps2sdk/setup_8c_source.html) at 0x5A. [PS2tek](https://israpps.github.io/ps2tek/PS2/BIOS/EE_Syscalls.html) distinguishes the kernel stack used for positive selectors from the thread stack used by negative selectors. [Play!'s custom handler](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L537-L562) demonstrates a linked call, preservation of the caller's return address and a separate exception return. Our bounded positive-call model uses an explicit continuation. Stack location and size, return marker, completion accounting and memory guards are direct-entry choices. The firmware's exact exception frame and scheduling behavior are unverified.
 
 ## EE timers
 

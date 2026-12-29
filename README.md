@@ -36,7 +36,7 @@ Nostalgia keeps foundational infrastructure in sibling CathedralOS repositories 
 
 ## Optical media development
 
-The [Windows CHD probe](apps/chd_probe/README.md) reads PS2 and Dreamcast boot files. The [Dreamcast runner](consoles/dreamcast/README.md) steps the SH-4 and reports where execution stops. The [PS2 loader](consoles/ps2/README.md) can map static executables into RAM. The [Xbox media package](media/xbox/README.md) locates and inspects the executable on extracted game partitions. These are early loading milestones.
+The [Windows CHD probe](apps/chd_probe/README.md) reads PS2 and Dreamcast boot files. The [Dreamcast runner](consoles/dreamcast/README.md) steps the SH-4 and reports where execution stops. The [PS2 board](consoles/ps2/README.md) supports direct ELF entry and a separate [EE firmware reset probe](apps/ps2_rom_probe/README.md). The [Xbox media package](media/xbox/README.md) locates and inspects the executable on extracted game partitions. These are early loading milestones.
 
 ## NES and SNES
 
