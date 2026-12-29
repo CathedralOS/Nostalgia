@@ -37,6 +37,8 @@ For both systems, exit 0 reports a successful load. Read the stop reason to dist
 
 For Dreamcast, append `--sysinfo` to install an optional [system information routine](../../consoles/dreamcast/README.md#optional-system-information) with a fixed synthetic console ID (`TEST0001`) and property bytes (`00000`, ASCII). The probe prints when this profile is active. The default leaves the vector empty. The flag cannot be combined with `--kernel` or used on PS2 images. The routine supplies only SYSINFO initialization and ID lookup. Reaching a later instruction still does not demonstrate gameplay.
 
+For Dreamcast, `--gdrom` enables the same synthetic system information profile and [GD-ROM services](../../consoles/dreamcast/README.md#optional-gd-rom-services). It reports the number of accepted calls. At an unsupported request the probe also prints R4 through R7 and PR. Use this flag alone after the optional instruction limit. The ordinary and `--sysinfo` modes leave GD-ROM service vectors untouched.
+
 ### Optional PS2 kernel data
 
 Use an explicit instruction limit followed by `--kernel-rom <ROM0>` to run the same services with a local 4 MiB PS2 boot ROM. The probe opens the file read-only and extracts the raw KERNEL module using its ROMDIR. A missing or malformed module fails the load. The reported byte count excludes alignment padding. The probe never loads the module from the network or writes it out.
