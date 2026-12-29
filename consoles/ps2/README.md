@@ -383,6 +383,12 @@ The model uses the runner's logical ticks as EE cycles. BUSCLK, BUSCLK/16 and BU
 - `capture_sbus` latches both HOLD registers at a supplied SBUS event. There is no autonomous SBUS source yet.
 - Selecting HBlank before a supported GS mode is programmed, video gating, register holes and unsupported widths stop on the original MMIO instruction. Inspect `ps2.timers.reject` and `ps2.timers.rejected_mode` for details. Failed writes leave the addressed register unchanged.
 
+## Vector interface control
+
+The [VIF register block](core/vif.omg) implements word access to STAT, ERR, MARK and write-only FBRST on both interfaces, including KSEG aliases. Writes can select the VIF1 FIFO direction, mask errors, update the mark, request a break or stop, cancel stalls and reset the interface. The interfaces have independent state in `console.vector`. With no command in flight, STOP takes effect immediately. The VIF1 direction bit records intent only. FIFO transfers, command processing, VU activity and interrupt generation are pending.
+
+[PS2tek VIF registers](https://psi-rockin.github.io/ps2tek/#vifioregisters) describes the command bits. Combined writes follow the break, stop, cancel and reset order in [PCSX2 Vif.cpp](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Vif.cpp#L132-L219). The idle reset profile clears status and error masks and retains the mark value. [Guest tests](tests/vif_tests.omg) cover split runs, aliases, status, width and reserved-bit faults.
+
 ## Scope
 
 - The parser accepts the first line-leading `BOOT2` assignment with a case-insensitive key and `cdrom0:` or `cdrom:` device. It supports printable ASCII paths without whitespace or quotes up to 255 bytes, normalizes separators to `/`, and rejects dot components and empty internal components. It ignores PS1 `BOOT` directives.
