@@ -24,6 +24,10 @@ The [row decoder](planes.omg) expands one bit per pixel into the low bit of each
 
 For a narrow indexed layer with one-dot sampling and no effective mask, [indexed.omg](indexed.omg) clips each row to the remaining dots and paints its nonzero indices on the enabled screens. A disabled window or a constant window that hides nothing can use this path even when the screen mask bit is set. The decision is local to this scanline. Partial windows, mosaic blocks spanning multiple dots, direct color, Mode 7 and true high resolution use the dot compositor.
 
+Narrow lines can skip sub-screen composition when color math has no enabled layers, the color window always suppresses math, or the second operand is fixed color. High resolution and pseudo-hires still need both screens. Sprite evaluation and STAT77 are independent of this decision.
+
+At full brightness, [output.omg](output.omg) takes a shorter path on narrow rows when color window effects are disabled and only the backdrop can participate in math. Opaque main samples use palette or direct color. The mixer computes the fallback for a transparent main and missing sub pixel once per row, preserving the different half-color rules for an explicit fixed operand and an absent sub pixel. A visible sub operand still uses the usual per-channel saturation and halving.
+
 An empty row can skip directly to the boundary unless mosaic holds the source coordinate. Rows are local to a layer on one scanline. No decoded data survives to hide later VRAM writes. The [scanline comparison](../../../../tests/snes/raster/README.md#comparing-two-renderers) exercises the entire path without a ROM.
 
 ## Object pipeline
