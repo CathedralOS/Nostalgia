@@ -95,7 +95,7 @@ On an access fault, `requested_sectors(@dc, report)` may identify a candidate da
 
 ## PowerVR display registers
 
-The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and PowerVR scan interrupt controls remain unmapped.
+The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands remain unmapped.
 
 | Offsets | Model |
 | --- | --- |
@@ -109,6 +109,9 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 | `0x098` | ISP_FEED_CFG retains the two cache fields, discard control and screen-wide pre-sort bit. |
 | `0x0A0–0x0A8` | SDRAM refresh, arbitration and configuration retain written words. Memory timing is unchanged. |
 | `0x0B0–0x0C0` | Two 24-bit fog colors, a 16-bit density and two 32-bit clamp colors. |
+| `0x0C4` | SPG_TRIGGER_POS retains two 10-bit counts. No external trigger is generated. |
+| `0x0C8` | SPG_HBLANK_INT selects the horizontal count in bits 16–25. Mode 0 matches the vertical count in bits 0–9. Mode 2 matches each horizontal line. Modes 1 and 3 fault. |
+| `0x0CC` | SPG_VBLANK_INT compares the vertical count with bits 0–9 for V-in and 16–25 for V-out. |
 | `0x0D0–0x0E0` | SPG control, horizontal and vertical blank windows, counter limits and sync widths. |
 | `0x0E4` | TEXT_CONTROL retains the written word. For a linear texture with stride selection, `texture_pitch` returns bits 4–0 times 32 in texels. |
 | `0x0E8–0x0F0` | Video output control and start offsets. |
@@ -116,6 +119,7 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 | `0x108` | PAL_RAM_CTRL selects the palette format with bits 0–1. |
 | `0x10C` | SPG_STATUS reports the vertical count in bits 0–9, field in bit 10, blank in bit 11 and horizontal and vertical sync in bits 12–13. |
 | `0x110` | FB_BURSTCTRL retains the written configuration word. |
+| `0x118` | Y_COEFF retains the written filter coefficient word. Renderer downsampling is unimplemented. |
 | `0x11C` | PT_ALPHA_REF retains an 8-bit punch-through threshold. |
 | `0x124–0x130` | TA object-list and ISP/TSP parameter bases and limits. |
 | `0x134–0x138` | Read-only TA_NEXT_OPB and TA_ITP_CURRENT initial pointers. |
@@ -126,6 +130,8 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 Clip and scaler setup affect the renderer's destination. Direct CPU writes to VRAM and framebuffer reads bypass them. No scaling or burst timing is simulated. Direct entry uses scaler `0x400` and burst control `0x90639`.
 
 A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch.
+
+The scan generator starts with horizontal and vertical interrupt controls `0x031D0000` and `0x00150104`. The comparators run independently of blank windows and framebuffer enable. A V-in, V-out or horizontal match sets Holly normal bit 3, 4 or 5 respectively. The board accounts for elapsed matches before changing timing, accessing Holly or returning a run. Repeated events coalesce until the guest writes ones to ISTNRM. The [display tests](tests/display.omg) cover the edge timestamps, interlaced field parity, acknowledgement and split runs. Interrupt delivery to the SH-4 and automatic Maple starts remain unimplemented.
 
 ## Tile accelerator input
 
