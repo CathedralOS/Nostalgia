@@ -1,0 +1,193 @@
+// IOP CD/DVD register port, fixed closed tray without media or DEV9.
+// See PS2tek CDVD I/O Ports and the profile notes in consoles/ps2.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use core/iop/control.omg;
+use core/iop/interrupts.omg;
+
+// Use the PCSX2 command-complete bit and initialized mechanism profile.
+// See the hardware notes for the conflicting older PS2tek interpretation.
+const COMPLETE: u32 = 1u32;
+const INITIALIZED_READY: u32 = 0x48u32;
+const NO_DISC: u32 = 0x12u32;
+
+public data Activity [copy] {
+    transactions: u64;
+    consecutive_reads: u64;
+    cycle: u64;
+    address: u32;
+    value: u32;
+    write: bool8;
+}
+
+public data Drive [copy] {
+    n_command: u32;
+    n_error: bool8;
+    error: u32;
+    parameters: [u8; 11];
+    count: u64;
+    interrupt: u32;
+    sticky: u32;
+    s_command: u32;
+    s_parameters: [u8; 16];
+    s_count: u64;
+    result_pending: bool8;
+    activity: Activity;
+}
+
+public machine mapped(
+    p: u32,
+    chip: @|control|::Controller
+) -> bool8
+    reaches none {
+    (p & 0xFFFFFFC0u32) == 0x1F402000u32 && chip.words[11] == 0x1F402000u32
+}
+
+machine record(
+    log: @mutable Activity,
+    access: |bus|::BusAccess,
+    p: u32,
+    value: u32
+)
+    reaches none {
+    let write: bool8 = access.kind == |bus|::BusAccessKind::DataWrite;
+    log.consecutive_reads = match {
+        write -> 0u64,
+        log.address == p -> log.consecutive_reads +| 1u64,
+        _ -> 1u64
+    };
+    log.transactions = log.transactions +| 1u64;
+    log.address = p;
+    log.write = write;
+    log.value = value;
+    log.cycle = access.master_cycle;
+}
+
+public machine read(
+    drive: @mutable Drive,
+    access: |bus|::BusAccess,
+    p: u32,
+    missing: |fault|::HardwareFaultKind
+) -> |bus|::BusReadResult
+    reaches none {
+    let value: u32 = match {
+        access.width != |bus|::BusWidth::Byte8 || access.kind != |bus|::BusAccessKind::DataRead -> 256u32,
+        p == 0x1F402004u32 -> drive.n_command,
+        // No active mechanical operation. Bit 0 is the most recent
+        // command status and does not clear on reading the error code.
+        p == 0x1F402005u32 ->
+            match drive.n_error {
+                true -> INITIALIZED_READY | 1u32,
+                false -> INITIALIZED_READY
+            },
+        p == 0x1F402006u32 -> {
+            let previous: u32 = drive.error;
+            drive.error = 0u32;
+            previous
+        },
+        p == 0x1F402007u32 -> 0u32,
+        p == 0x1F402008u32 -> drive.interrupt,
+        // Stopped, no disc, spindle stationary.
+        p == 0x1F40200Au32 || p == 0x1F40200Fu32 || p == 0x1F402013u32 -> 0u32,
+        p == 0x1F40200Bu32 -> drive.sticky,
+        p == 0x1F402016u32 -> drive.s_command,
+        p == 0x1F402017u32 ->
+            match drive.result_pending {
+                true -> 0u32,
+                false -> 0x40u32
+            },
+        p == 0x1F402018u32 && drive.result_pending -> {
+            drive.result_pending = false;
+            0u32
+        },
+        _ -> 256u32
+    };
+    transition value < 256u32 {
+        true -> {
+            record(@mutable drive.activity, access, p, value);
+            |bus|::ok_read(value, 0u32)
+        },
+        false -> |bus|::fault_read(missing, 0u32, 0u32)
+    }
+}
+
+// Only NOP can succeed. The empty drive rejects mechanical requests
+// before interpreting the packet, without issuing any DMA request.
+machine packet(
+    opcode: u32,
+    count: u64
+) -> bool8
+    reaches none {
+    transition {
+        opcode == 0u32 || (opcode >= 2u32 && opcode <= 4u32) -> count == 0u64,
+        opcode == 5u32 -> count == 4u64,
+        opcode == 6u32 || opcode == 8u32 -> count == 11u64,
+        _ -> false
+    }
+}
+
+public machine write(
+    drive: @mutable Drive,
+    pins: @mutable |interrupts|::Interrupts,
+    access: |bus|::BusAccess,
+    p: u32,
+    data: u32
+) -> |bus|::BusWriteResult
+    reaches none {
+    let value: u32 = data & 255u32;
+    let accepted: bool8 = match {
+        access.width != |bus|::BusWidth::Byte8 || access.kind != |bus|::BusAccessKind::DataWrite -> false,
+        p == 0x1F402005u32 && drive.count < 11u64 -> {
+            drive.parameters[drive.count] = value as u8;
+            drive.count = drive.count +% 1u64;
+            true
+        },
+        p == 0x1F402004u32 && packet(value, drive.count) -> {
+            drive.n_command = value;
+            drive.count = 0u64;
+            drive.n_error = value != 0u32;
+            match drive.n_error {
+                true -> {
+                    drive.error = NO_DISC;
+                },
+                false -> {}
+            };
+            // Immediate NOP or early rejection. Only a newly raised
+            // completion reason creates an edge on IOP IRQ2.
+            match (drive.interrupt & COMPLETE) == 0u32 {
+                true -> {
+                    pins.status = pins.status | 4u32;
+                },
+                false -> {}
+            };
+            drive.interrupt = drive.interrupt | COMPLETE;
+            true
+        },
+        p == 0x1F402008u32 -> {
+            drive.interrupt = drive.interrupt & (value ^ 255u32);
+            true
+        },
+        // Staging a parameter cannot itself start a command.
+        p == 0x1F402017u32 && !drive.result_pending && drive.s_count < 16u64 -> {
+            drive.s_parameters[drive.s_count] = value as u8;
+            drive.s_count = drive.s_count +% 1u64;
+            true
+        },
+        // UpdateStickyFlags snapshots the current closed, stopped
+        // drive. The single status result is consumed at SDATAOUT.
+        p == 0x1F402016u32 && value == 5u32 && !drive.result_pending && drive.s_count == 0u64 -> {
+            drive.sticky = 0u32;
+            drive.s_command = value;
+            drive.result_pending = true;
+            true
+        },
+        _ -> false
+    };
+    transition accepted {
+        true -> {
+            record(@mutable drive.activity, access, p, value);
+            |bus|::ok_write(0u32)
+        },
+        false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}
