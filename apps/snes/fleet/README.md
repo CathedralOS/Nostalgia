@@ -1,0 +1,137 @@
+# Multi-console execution
+
+Run from the repository root with the SDK and processor packages described in the [build instructions](../../../docs/snes/README.md#play).
+
+```sh
+omega build --offline --build-dir build/snes/fleet apps/snes/fleet/build.omg
+build/snes/fleet/omega-program 4 120 4 1 --render 2 - game-a.zip game-b.sfc
+build/snes/fleet/omega-program 4 2960 4 1 tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 32 60 16 --bench 2850 --render 0 tests/snes/island.sgc world.zip
+```
+
+Windows executables end in `.exe`. Arguments are console count, field count, threads including the caller, fields per dispatch, input movie and one or more images. A dash selects neutral input. A thread count of zero selects the SDK physical core count. Use one field per dispatch for a barrier after every field. Zero gives each worker the whole remaining run for its current board.
+
+* `--bench WARMUP` replaces fields per dispatch and makes the second argument a duration in seconds. The tape continues across warm-up. At EOF buttons release. Each measured step advances every board by one field. Time includes scheduling and input, excluding image loading, startup, warm-up, final observations and teardown.
+* `--render COUNT` before the movie keeps the first COUNT displays connected. The default renders every board. Disconnected displays omit composition and storage. Sprite evaluation still updates the status visible to CPU reads. The clocks, audio, input, DMA and cartridge chips run in both modes. The CLI has no window.
+* The image list repeats in order. For comparison use twice as many slots as images and render exactly the first half. For each pair compare the slot lines after removing the slot number and optional picture digest. Check the exit status and expected field count as well.
+* Exit 2 indicates invalid arguments or tape loading, 3 a failed board or insufficient workers, and 4 failed storage allocation. A failed board is excluded from further execution. Other slots continue. A failed run is invalid for throughput comparisons.
+
+Use `--scene WARMUP SPAN` in place of `--bench WARMUP` to repeat an exact section of a movie. Supply a single cartridge. All boards advance through warm-up and one practice pass. Each pass then begins from the same saved starting state and input position. Every board executes its own CPU, video and sound hardware. The timed interval includes subsequent restores. The slot reports show the final movie position and the summary counts all measured steps. For a component breakdown use `--profile WARMUP` on one NTSC console and one thread, with a frame count in place of seconds. See [examples and caveats](PERFORMANCE.md).
+
+## Differential audit
+
+~~~sh
+omega build --offline --build-dir build/snes/audit apps/snes/audit/build.omg
+build/snes/audit/omega-program 120 path-to-library
+~~~
+
+The directory scan tries loose SFC and SMC files and ZIP archives, one at a time. A collection of nested ZIPs counts as a rejected container. The runner deliberately constructs a local typed board for each pass. For every image compare a rendered reference, an optimized renderer and an optimized board with pixel output disconnected. The two rendered paths must also agree on the last picture. Logs include case names and slot measurements. Exit 3 indicates rejected or stopped games, 4 a harness or enumeration error and 5 differing observations. Repeat with more than 120 fields for a longer soak. Use the explicit tape commands for controller response.
+
+Use `--reference` after the optional `--render COUNT` to force the original memory decoder and CPU bus timing in a normal run. See [performance measurements](PERFORMANCE.md) for the measured limits, CPU costs and scaling checks.
+
+## Replaying inputs
+
+~~~sh
+build/snes/audit/omega-program 2960 --replay tests/snes/island.sgc world.zip
+build/snes/audit/omega-program 2960 --replay tests/snes/fleet/ground.sgc world.zip
+build/snes/audit/omega-program 5100 --replay tests/snes/gsu/flight.sgc star-fox.zip
+build/snes/audit/omega-program 5100 --replay tests/snes/fleet/coast.sgc star-fox.zip
+~~~
+
+The replay audit exits successfully only when one serial reference run and a parallel pair with one screen disconnected finish the requested length and agree. Exit 5 means a mismatch. The reference and optimized displays must also agree on the final image. Run each control with the same image revision. Recorded fingerprints are decimal values for the final picture. They provide repeatable checks on input response and output changes.
+
+| Tape | Field | Polls | Original | Control |
+|---|---:|---:|---:|---:|
+| World, island | 2960 | 2575 | 4815699565664710401 | 983658830159522312 |
+| Star Fox, flight | 5100 | 4875 | 3990677544940482053 | 17534312850816501696 |
+
+The ground tape releases B during the last 26 fields. The coast tape removes the final 118 fields of steering and firing. Both controls changed memory and sound as well as the picture. The original tapes have reviewed gameplay landmarks in [verification](../../../docs/snes/VERIFICATION.md). The additional input comparisons alone cannot establish accuracy.
+
+The directory audit also accepts two optional numbers after the directory. Give each invocation a zero-based index and the same partition count. The partition depends on filename bytes. Six partitions covered 763 unique filenames. Across three paths per case, 760 completed 120 fields, the two small images and nested collection were rejected, and no recorded observations disagreed. This test uses neutral input.
+
+## Desktop grid
+
+Build the viewer separately. It requires SDL2 and an accelerated renderer. On Windows x86-64, put the 64-bit `SDL2.dll` on PATH or beside the wall executable. Apple Silicon uses Homebrew SDL2. The Linux grid links libSDL2-2.0.so.0 and requires glibc 2.34 or newer for the worker entry point. The command-line runner has no SDL dependency. The Linux x86-64 and Apple Silicon grids were cross-compiled only. Runtime tests used Windows x86-64.
+
+```sh
+omega build --offline --build-dir build/snes/wall apps/snes/wall/build.omg
+build/snes/wall/omega-program 32 32 0 game-a.zip game-b.sfc
+build/snes/wall/omega-program 128 32 360 game-a.zip
+```
+
+To open the directory browser, replace the image arguments with `--library DIRECTORY`. Jump by initial letter, move with the arrows or page keys, mark a set with Space and press Enter. With an empty set, Enter runs the highlighted item. Click the bracket column to toggle a mark, double-click a name to launch or use Play. The set repeats in directory sort order. Individual ZIP archives use the same loader as the CLI.
+
+Run `build/snes/wall/omega-program 2 2 0 --check IMAGE` to exercise input routing, focus, preview switching, checkpoint restore, fork replay, single and group steps, and reset. Supply just one cartridge so both slots can fork. The check feeds keyboard and mouse events into the same decoder as the window and verifies browser navigation, selection and the button latch. It does not exercise hardware gamepads or speaker output.
+
+For a hidden accelerated window without speaker output, replace `--bench` with `--offscreen`. The same render loop runs, but the compositor may treat a hidden window differently. For a timed presentation run, pass `INSTANCES VISIBLE SECONDS --bench WARMUP MOVIE.sgc IMAGE ...`. A page change every 120 presentations exercises the transition between visible and headless execution. Escape cancels a measurement. Use the ordinary limit form below for interactive sessions.
+
+The arguments are resident console count, initial preview count, presentation limit and cartridge paths. Use zero as the limit to keep the window open. The limit counts presentations, including while paused. Hidden consoles keep running. Each GPU texture receives the pixels generated by its own board. The window caption reports the focused console, its frame rate, total throughput, an inspected RAM byte and the audio source.
+
+| Key | Action |
+|---|---|
+| F1 | Toggle the shortcut summary in the title bar |
+| Tab, Page Up, Page Down | Change focus and page through previews |
+| M | Toggle a single large preview |
+| [ and ] | Reduce or increase previews down to zero or up to the whole group |
+| Arrows, Z, A, Backspace, Enter | Direction, B, Y, Select, Start |
+| X, S, Q, W | A, X, L, R |
+| Click / double-click | Focus a tile or toggle zoom |
+| B | Switch between focused and broadcast input |
+| K | Hold the current keyboard buttons on the focused slot. Press with all buttons released to clear |
+| G | Transfer the first other attached SDL gamepad to the focused slot, swapping bindings if occupied |
+| Space, P | Toggle global pause or hold the focused console |
+| N, period | Advance the whole group or the selected console one frame, then pause it |
+| R, F2 | Power cycle the selected console or the group |
+| F5, F9 | Save or restore the focused slot |
+| C | Fork into the next slot using the same image argument and focus the new branch. This replaces its state and checkpoint |
+| L, U | Listen to the focused console or toggle mute |
+| F | Toggle unpaced execution |
+| Comma, slash | Move the WRAM address backward or forward |
+| Esc | Close the viewer |
+
+## Where the code lives
+
+* [Board runner](../boards/runner.omg) owns session lifetime and measurements. [Instances](../boards/instance.omg) own mutable emulation state. [Workers](../boards/scheduler.omg) receive non-overlapping tickets and publish completion before the coordinator reads them.
+* [Desktop](../wall/wall.omg) drives the grid. [Controls](../wall/controls.omg) update input, focus and visibility between frames. [Checkpoint operations](../boards/branch.omg) preserve emulation state separately from host controller and texture ownership.
+* [Audit](../audit/audit.omg) checks cartridge compatibility and fails on replay differences. [Scene measurements](../boards/scene.omg) use the same checkpoint mechanics as desktop branches.
+
+## Design and scheduling
+
+The persistent pool and single compositor follow the approach studied in Starlet. Atlantis informed the choice to advance clocks only through intervals known to have no observable edge. Neither project is needed at build time or runtime. The automatic pool size uses the physical processor count, subject to the SDK worker limit and the board count. There is no hard affinity or performance-core pinning. A fast worker can claim another unstarted board in the same batch. In synchronized mode the slowest remaining board determines when a new set of inputs can be published.
+
+The wall allocates a separate upload buffer for each slot. Workers touch these pages only when producing a visible frame. Ordinary images upload 256 columns and wide images upload 512. The GPU scales the texture to its tile. The CLI allocates no upload buffers. Fleet always uses direct digital output. Use the single-console player for the optional physical receiver.
+
+## Ownership
+
+Each image argument gets one immutable byte buffer. All boards referencing that argument share it. Each board owns the processor state, cartridge RAM, picture, audio ring and replay cursor. No rewind ring or physical display is allocated by the runner. At placement the complete board borrows an image and the movie. Workers never copy the board to step a field.
+
+One coordinator publishes a set of disjoint tickets, then increments the epoch. Workers and the coordinator claim tickets by atomic fetch-add. A release/acquire completion barrier precedes observation or reuse. The scheduler grants each worker a slice of only the console it owns. Page storage is released after joining the workers and before releasing media.
+
+Omega 0.1.0 dc282c62 cannot zero-initialize a record with borrowed slices. Directly indexing a slice of such records at the raw borrow site also failed native lowering with “reference observation has no exact live backing”. Placement initializes the complete value once, then a typed function indexes the initialized slice. This keeps the native memory boundary out of the core.
+
+## Checks on Windows x86-64
+
+The local suite contained 762 individual ZIPs and one collection ZIP with 762 nested ZIP entries. The collection was excluded from cartridge counts. Every individual archive was tried with neutral input for 120 fields, in batches of up to 24 games with 8 threads and one rendered and one headless slot per game.
+
+* 760 games completed on both paths. The final program counter, master clock, poll count, stereo sample count, PCM digest and memory digest matched between partners. The latter covers work RAM, VRAM, audio RAM and backup storage. It excludes registers and chip internals.
+* 592 of the 760 recorded controller polls. All 760 produced sample pairs. 310 ended on the all-zero 256 by 224 picture digest. Startup silence and blanking are common. These checks establish execution only.
+* Super 8 and Tri-Star, both 8 KiB unlicensed images, were rejected before execution as ZIPs and as raw images. A bad neighboring path also left a valid board running.
+* One thread with an uninterrupted run and four threads with one-field barriers matched on the [island](../../../tests/snes/island.sgc) and [flight](../../../tests/snes/gsu/flight.sgc) tapes at fields 2,960 and 1,990 respectively. The PCM fingerprints were `c9aabf78d67fb945` and `75bacf08419988f5`. See [verification](../../../docs/snes/VERIFICATION.md) for the reviewed scenes. These runs did not independently validate every field.
+* 1,024 resident boards across four images completed three fields each with 16 threads. This is a residency check.
+
+## Initial throughput measurements
+
+i9-12900K, Windows x86-64, Omega 0.1.0 dc282c62. All rows used 32 consoles and 16 threads, 60 seconds measured after warm-up, with other work on the machine. The island tape was applied to every console. The single-game runs started timing at field 2,850 of Super Mario World. The mix started after 420 fields and cycled through Super Mario World, Star Fox, F-Zero and Super Metroid. Only the first game has a reviewed input sequence for this tape. The tape ends at field 2,960. The time window includes neutral input after that point.
+
+| Workload | Pixels | Total fields/s | Each | Relative to 60 Hz | p50 / p95 / p99 ms | Misses / steps | CPU | Peak working set |
+|---|---|---:|---:|---:|---|---|---:|---:|
+| Island | all | 1,895 | 59.23 | 0.987 | 15.10 / 27.60 / 37.85 | 1,233 / 3,554 | 38.32% | 62,943,232 B |
+| Island | none | 3,273 | 102.27 | 1.704 | 7.05 / 24.20 / 38.55 | 635 / 6,137 | 33.12% | 62,472,192 B |
+| Mix | all | 1,874 | 58.56 | 0.976 | 16.10 / 27.90 / 37.25 | 1,536 / 3,515 | 36.80% | 87,744,512 B |
+| Mix | none | 672 | 20.99 | 0.350 | 36.70 / 116.55 / 161.95 | 1,254 / 1,261 | 9.64% | 87,711,744 B |
+
+The last row experienced particularly heavy contention. These runs measure different numbers of fields. Use fixed work on a quiet host to isolate speedups. CPU is process CPU time divided by elapsed time and 24 logical processors, including warm-up. Working set includes shared images and the program. Divide by 32 for amortized bytes per slot. Percentiles report upper bounds of 50 microsecond bins. Misses count steps over 1/60 second. These measurements do not include desktop presentation.
+
+## Verification scope
+
+Omega 0.1.0 on Windows passed interpreted/native comparisons for 129 core checks, 28 lab checks, eight host checks and three desktop checks. The single-console CLI and player, boards package, fleet CLI, audit and wall were built separately. The existing DSP, DSP-1 and S-DD1 comparison applications use macOS-only reference bindings. A complete Windows workspace check therefore cannot certify those targets. Use the application build files above on Windows. Keep the SDK outside the source root for a whole-workspace check, since this Omega version rejects overlapping installed sources and package roots.

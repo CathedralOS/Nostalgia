@@ -1,0 +1,302 @@
+// Replay the CPU port strobes through PPUSim. External RAM starts
+// from one snapshot. Only /WR and the pins of the simulated PPU
+// can mutate it. Traced mapper strobes drive a private copy
+// of the address decoder. Other boards still require a stable map.
+use pins.omg;
+use {nostalgia_nes_core}/cartridge/magic_card.omg;
+use {nostalgia_nes_core}/cartridge/cartridge.omg;
+use {nostalgia_nes_core}/cartridge/mmc2.omg;
+use ports.omg;
+use {omega}/language/core/memory/unsafe.omg;
+use {nostalgia_nes_core}/board.omg;
+use {nostalgia_nes_core}/cartridge/mmc1.omg;
+use mapping.omg;
+use {nostalgia_nes_core}/video/ppu_bus.omg;
+
+public data Chip {
+    nt: [u8; 4096];
+    chr: [u8; 262144];
+    writes: u64;
+    captured: [u64; 32];
+    tick: u64;
+    bus: u64;
+    address: u64;
+    phase: u64;
+    port: |ports|::Port;
+    delay: u64;
+    stable: u64;
+    overlap: u64;
+    longest: u64;
+    samples: u64;
+    blanked: u64;
+    bg: u64;
+    errors: u64;
+}
+
+machine nametable(
+    p: @Chip,
+    b: @|board|::Board,
+    a: u64
+) -> u64 {
+    match b.trace_mapper {
+        true -> |ppu_bus|::nt(@p.port.mapping, a),
+        false -> |ppu_bus|::nt(@b.s.cart, a)
+    }
+}
+
+machine store(
+    p: @mutable Chip,
+    b: @|board|::Board,
+    a: u64,
+    value: u8
+) {
+    p.writes = p.writes +% 1u64;
+    match p.writes <= 32u64 {
+        true -> {
+            p.captured[(p.writes -% 1u64) & 31u64] = (a <<% 8u64) | (value as u64);
+        },
+        false -> {}
+    };
+    match {
+        a < 8192u64 -> |mapping|::store(@p.port.mapping, b, @mutable p.chr, @mutable p.nt, a, value),
+        _ -> {
+            let index: u64 = nametable(p, b, a);
+            match {
+                index >= 0x40000u64 && |magic_card|::family(p.port.mapping.mapper) && (p.port.mapping.ram_control & 32u64) == 0u64 -> {
+                    p.chr[|cartridge|::ram_offset(b, index) & 262143u64] = value;
+                },
+                index < 4096u64 -> {
+                    p.nt[index & 4095u64] = value;
+                },
+                _ -> {}
+            };
+        }
+    }
+}
+
+public machine clock(
+    p: @mutable Chip,
+    b: @|board|::Board,
+    pins: u64
+)
+    reaches |unsafe|::ForeignCodeExecution {
+    let addr: u64 = p.address;
+    let data: u64 = match {
+        (p.bus & 32768u64) == 0u64 -> p.bus & 255u64,
+        // Conservative inertial model. Hold the AD bus until the
+        // external address has been stable for the selected interval.
+        // This is a sensitivity parameter, not a measured part delay.
+        p.stable < p.delay -> p.bus & 255u64,
+        addr < 8192u64 -> |mapping|::read(@p.port.mapping, b, @p.chr, @p.nt, addr),
+        _ -> {
+            let index: u64 = nametable(p, b, addr);
+            match {
+                index >= 0x40000u64 && |magic_card|::family(p.port.mapping.mapper) -> p.chr[|cartridge|::ram_offset(b, index) & 262143u64] as u64,
+                index >= 0x40000u64 -> |ppu_bus|::chr_table(b, index),
+                _ -> p.nt[index & 4095u64] as u64
+            }
+        }
+    };
+    let inputs: u64 = ((p.tick & 1u64) <<% 5u64) | pins;
+    let bus: u64 = |pins|::Api::ppu_half((inputs & 65535u64) as u32, (data & 255u64) as u32);
+    let low: u64 = match (bus & 16384u64) != 0u64 {
+        true -> bus & 255u64,
+        false -> addr & 255u64
+    };
+    p.address = (bus & 16128u64) | low;
+    match b.trace_mapper && p.port.mapping.watch_a12 && |mmc1|::family(p.port.mapping.mapper) && ((addr ^ p.address) & 4096u64) != 0u64 {
+        true -> |cartridge|::observe(@mutable p.port.mapping, p.address, p.tick),
+        false -> {}
+    };
+    p.stable = match p.address == addr {
+        true -> p.stable +% 1u64,
+        false -> 1u64
+    };
+    // The cartridge must finish driving the old bank before its
+    // pattern latch changes. Only real /RD pulses can clock it.
+    match b.trace_mapper && addr < 8192u64 && (p.bus & 32768u64) != 0u64 && (bus & 32768u64) == 0u64 && (p.port.mapping.mapper == 9u64 || p.port.mapping.mapper == 10u64
+            || |magic_card|::family(p.port.mapping.mapper)) {
+        true -> {
+            let index: u64 = (addr >>% 10u64) & 7u64;
+            let before: u64 = p.port.mapping.chr[index];
+            match |magic_card|::family(p.port.mapping.mapper) {
+                true -> |magic_card|::after_read(@mutable p.port.mapping, addr),
+                false -> |mmc2|::after_read(@mutable p.port.mapping, addr)
+            };
+            match before != p.port.mapping.chr[index] {
+                true -> {
+                    p.stable = 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    p.overlap = match (bus & 49152u64) == 49152u64 {
+        true -> p.overlap +% 1u64,
+        false -> 0u64
+    };
+    match p.overlap > p.longest {
+        true -> {
+            p.longest = p.overlap;
+        },
+        false -> {}
+    };
+    // Latch at the end of the write pulse, before the AD lines float.
+    match ((p.bus >>% 54u64) & 1u64) != 0u64 && ((bus >>% 54u64) & 1u64) == 0u64 {
+        true -> {
+            let data_out: u8 = (p.bus & 255u64) as u8;
+            store(p, b, addr, data_out);
+        },
+        false -> {}
+    };
+    p.phase = match (bus & 0x1ff0000u64) == (p.bus & 0x1ff0000u64) {
+        true -> p.phase +% 1u64,
+        false -> 0u64
+    };
+    p.bus = bus;
+    p.tick = p.tick +% 1u64;
+}
+
+public machine open(
+    p: @mutable Chip,
+    b: @|board|::Board
+)
+    terminates?
+    reaches |unsafe|::ForeignCodeExecution {
+    p.port.mapping = b.s.cart;
+    // Capture starts between instructions, never between the two
+    // writes of an RMW. Start a new clock epoch for the serial port.
+    match |mmc1|::family(b.s.cart.mapper) {
+        true -> {
+            p.port.mapping.last = 0;
+        },
+        false -> {}
+    };
+    p.nt = b.s.p.nt;
+    p.chr = b.patterns.bytes;
+    |pins|::Api::ppu_open(
+        match {
+            b.s.cart.unisystem -> 6u32,
+            b.s.p.pal -> 3u32,
+            _ -> 2u32
+        }
+    );
+    match b.s.p.frames == 0u64 {
+        true -> power(p, b),
+        false -> {
+            warm(p, b, false);
+            // The first warm capture starts before a short-capable
+            // NTSC pre-render line. Advance another field when the
+            // trace starts on the other half of the divider.
+            match !b.s.p.pal && !b.s.cart.rgb && (b.s.p.frames & 1u64) != 0u64 {
+                true -> warm(p, b, false),
+                false -> {}
+            };
+        }
+    };
+    |pins|::Api::ppu_seed(@b.s.p.palette, @b.s.p.oam);
+    // Pre-render fetches reuse the prior line's secondary OAM. Warm-up
+    // evaluates unrelated sprites, so restore the capture's 32 bytes.
+    |pins|::Api::ppu_secondary(@b.s.p.secondary);
+    // The warm-up field runs without CPU accesses. Restore the
+    // address counters and data latches alongside the memory arrays.
+    match b.s.p.frames != 0u64 {
+        true ->
+            |pins|::Api::ppu_latches(
+                (b.s.p.index & 255u64) as u32,
+                (b.s.p.oam2_addr & 31u64) as u32,
+                (b.s.p.oam_bus & 255u64) as u32,
+                (b.s.p.buffer & 255u64) as u32
+            ),
+        false -> {}
+    }
+}
+
+public machine close()
+    reaches |unsafe|::ForeignCodeExecution {
+    |pins|::Api::ppu_close()
+}
+
+// A cold NTSC chip receives one reset pulse. On PAL the initial
+// RESCL suppresses RC, so pulse again in vertical blank as in
+// startup.omg. Seed while reset is asserted, before scanline zero.
+machine power(
+    p: @mutable Chip,
+    b: @|board|::Board
+)
+    terminates?
+    reaches |unsafe|::ForeignCodeExecution {
+    let release: u64 = match b.s.p.pal {
+        true -> 850000u64,
+        false -> 100u64
+    };
+    transition p.tick < release {
+        true -> {
+            let drive: u64 = match p.tick < 100u64 || p.tick > 844000u64 {
+                true -> 16u64,
+                false -> 80u64
+            };
+            clock(p, b, drive);
+            power(p, b)
+        },
+        false -> {}
+    }
+}
+
+// The debugger cannot set the scroll registers. Load them through
+// the CPU pins before a warm capture. In forced blank the current
+// address survives into vblank, including a partial PPUDATA upload.
+// Write V first because $2006 also overwrites T. Restore both scroll
+// components, the temporary nametable and the shared write toggle.
+machine scroll(
+    v: @|board|::Video,
+    x: u64
+) -> u64 {
+    let horizontal: u64 = ((v.t & 31u64) <<% 3u64) | v.fine;
+    let vertical: u64 = ((v.t >>% 2u64) & 248u64) | ((v.t >>% 12u64) & 7u64);
+    let control: u64 = (v.ctrl & 252u64) | ((v.t >>% 10u64) & 3u64);
+    match {
+        (v.mask & 24u64) == 0u64 && x >= 210u64 && x < 212u64 -> 76u64 | (v.v & 0x3f00u64),
+        (v.mask & 24u64) == 0u64 && x >= 230u64 && x < 232u64 -> 76u64 | ((v.v & 255u64) <<% 8u64),
+        x >= 250u64 && x < 252u64 -> 64u64 | (control <<% 8u64),
+        x >= 270u64 && x < 272u64 -> 74u64 | (horizontal <<% 8u64),
+        x >= 290u64 && x < 292u64 -> 74u64 | (vertical <<% 8u64),
+        v.second && x >= 310u64 && x < 312u64 -> 74u64 | (horizontal <<% 8u64),
+        _ -> 80u64
+    }
+}
+
+machine warm(
+    p: @mutable Chip,
+    b: @|board|::Board,
+    ready: bool8
+)
+    terminates?
+    reaches |unsafe|::ForeignCodeExecution {
+    let y: u64 = (p.bus >>% 25u64) & 511u64;
+    let x: u64 = (p.bus >>% 16u64) & 511u64;
+    let drive: u64 = match {
+        p.tick < 100u64 -> 16u64,
+        ready && y == 239u64 && x >= 210u64 -> scroll(@b.s.p, x),
+        ready && y == 10u64 && x >= 20u64 && x < 22u64 -> 64u64 | (b.s.p.ctrl <<% 8u64),
+        ready && y == 10u64 && x >= 40u64 && x < 42u64 -> 66u64 | (b.s.p.mask <<% 8u64),
+        _ -> 80u64
+    };
+    transition p.tick < 2300000u64 && !(ready && y == 240u64) {
+        true -> {
+            clock(p, b, drive);
+            warm(p, b, ready || y > 245u64)
+        },
+        false -> {}
+    }
+}
+
+public machine align(
+    p: @mutable Chip,
+    b: @|board|::Board
+) {
+    let bus: u64 = p.bus;
+    let tick: u64 = p.tick;
+    |ports|::align(@mutable p.port, b, bus, tick)
+}

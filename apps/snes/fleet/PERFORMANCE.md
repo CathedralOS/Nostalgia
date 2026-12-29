@@ -1,0 +1,95 @@
+# Native performance and limits
+
+Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
+
+## Repeated scenes and GPU checks
+
+Each run includes 60 measured seconds. Super Mario World repeats the last 110 fields of the island tape and Star Fox the last 224 of the Corneria tape. These active windows include the reviewed input changes documented in [verification](../../../docs/snes/VERIFICATION.md). Both runs finished in agreement with uninterrupted reference playback at the same movie position. Each CLI render counts a full PPU picture with no SDL presentation. The mixed runs exercise the current accelerated window, including the status strip and texture uploads, with the window hidden. Use the earlier visible measurements below for the actual desktop. The 20-thread World and 16-thread Star Fox scenes used the original upload-buffer layout. The 24-thread repeat used the current layout with more background contention and matched the reference at field 2959. Change 20 to 24 in the first command to repeat it. The load changed between runs, so the difference cannot be attributed to thread count alone.
+
+~~~sh
+build/snes/fleet/omega-program 128 60 20 --scene 2850 110 --render 0 tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 32 60 16 --scene 4876 224 --render 32 tests/snes/gsu/flight.sgc star-fox.zip
+build/snes/wall/omega-program 32 32 60 --offscreen 420 tests/snes/island.sgc game1 game2 game3 game4
+build/snes/wall/omega-program 128 32 60 --offscreen 120 tests/snes/island.sgc game1 game2 game3 game4
+~~~
+
+| Workload | Aggregate FPS | Each | 60 Hz factor | p50 / p95 / p99 ms | Missed / steps | CPU | Peak MiB | MiB / slot |
+|---|---:|---:|---:|---|---|---:|---:|---:|
+| 128 World, headless | 7509.0 | 58.66 | 0.978 | 16.50 / 20.25 / 32.70 | 1516 / 3520 | 54.26% | 244.55 | 1.91 |
+| 128 World, headless, 24 threads | 4925.3 | 38.48 | 0.641 | 23.85 / 45.70 / 58.00 | 1895 / 2309 | 40.76% | 188.62 | 1.47 |
+| 32 Star Fox, rendered | 1563.8 | 48.87 | 0.814 | 20.25 / 31.60 / 41.70 | 2098 / 2933 | 47.08% | 76.26 | 2.38 |
+| 32 mixed, hidden window | 1418.1 | 44.32 | 0.739 | 20.70 / 37.35 / 49.00 | 2249 / 2659 | 26.68% | 160.92 | 5.03 |
+| 128 mixed, 32 rotating | 2953.5 | 23.07 | 0.385 | 40.05 / 71.30 / 96.55 | 1385 / 1385 | 38.36% | 396.91 | 3.10 |
+
+The current four-image residency check used `1024 3 16 1 --render 0 -` and reported 1,024 distinct slots at field three. Peak working set was 1,391.03 MiB, 1.36 MiB per slot. Moving texture staging out of the CLI saves 448 KiB of inline storage per board. The desktop now sends 256 pixels per ordinary row and retains all 512 samples of a wide row.
+
+### Where the time goes
+
+~~~sh
+build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 0 tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 1 224 1 --profile 4876 --render 1 tests/snes/gsu/flight.sgc star-fox.zip
+~~~
+
+| Mean ms per sample | Full board | SMP and DSP | Raster and clocks | GSU |
+|---|---:|---:|---:|---:|
+| World, headless | 5.64 | 1.67 | 0.86 | n/a |
+| World, rendered | 5.72 | 0.96 | 3.29 | n/a |
+| Star Fox, headless | 8.26 | 0.68 | 0.64 | 1.74 |
+| Star Fox, rendered | 10.38 | 0.88 | 0.71 | 1.85 |
+
+The [probe](../boards/cost.omg) copies pre-field state outside each measured span, then synchronizes the audio processor or GSU to a target 357,366 master clocks ahead, or issues 44,671 eight-clock advances on scratch state. It also measures real execution separately. Isolated probes omit concurrent CPU writes, DMA and chip handshakes. They overlap and do not add up to a complete field. Wall times include preemption.
+
+World shows substantial composition work with pixels connected. Headless throughput still pays for audio, bus traffic and timing. A 20-thread target of 7,680 fps allows only 2.60 ms of worker time per board under ideal scheduling. Mean World barrier time was 17.05 ms against 16.67 ms, with p99 almost twice the budget. The fixed-work results below show the gains from direct decoding and batching CPU reads between observable timing edges. Star Fox also pays for GSU execution and synchronization. Its 20.46 ms mean barrier already exceeds budget before display upload, even with no cable simulation. Removing the receiver or changing the GPU alone cannot recover that time.
+
+## Earlier sustained measurements
+
+Warm up 420 fields, then measure 60 wall seconds. The mix cycles through Super Mario World, Star Fox, F-Zero and Super Metroid. All machines receive the [same input](../../../tests/snes/island.sgc) through warm-up and measurement and release buttons at EOF. These windows can include menus, idle scenes and attract sequences. In particular, a tape for one cartridge does not establish gameplay on its neighbors. The runs below predate the quiet CPU read interval optimization and the added desktop status strip.
+
+~~~sh
+build/snes/wall/omega-program 32 32 60 --bench 420 tests/snes/island.sgc game1 game2 game3 game4
+build/snes/wall/omega-program 128 32 60 --bench 420 tests/snes/island.sgc game1 game2 game3 game4
+build/snes/fleet/omega-program 128 60 20 --bench 420 --render 0 tests/snes/island.sgc game1
+~~~
+
+The grid used 16 threads and 32 live previews. The larger grid changed preview groups every 120 presentations. The unpaced loop measures SDL texture conversion, upload, compositing and presentation, with host audio playback muted. The emulated audio path remains active. Each step includes one field on **every** console. Aggregate FPS includes invisible boards. Only the 32-board grid row measures exclusively presented frames.
+
+| Workload | Aggregate FPS | Each | 60 Hz factor | p50 / p95 / p99 ms | Missed / steps | CPU | Peak MiB | MiB / slot |
+|---|---:|---:|---:|---|---|---:|---:|---:|
+| Grid, 32 mixed | 1013.2 | 31.66 | 0.528 | 27.35 / 55.45 / 74.45 | 1900 / 1900 | 21.78% | 190.70 | 5.96 |
+| Grid, 128 mixed | 1795.2 | 14.03 | 0.234 | 65.25 / 106.60 / 122.15 | 842 / 842 | 25.89% | 445.05 | 3.48 |
+| Headless, 128 World | 3701.8 | 28.92 | 0.482 | 30.50 / 72.30 / 91.20 | 1631 / 1736 | 31.89% | 242.34 | 1.89 |
+
+CPU is process CPU seconds divided by elapsed seconds and 24, including setup and warm-up. Peak is the process peak working set sampled during execution, including shared resources and excluding untouched reserved pages. Per-slot figures are amortized. Timer percentiles are upper bounds of 50 microsecond bins. The final overflow bin returns the observed maximum. A missed deadline means one barrier took over 1/60 second. Each row missed real-time targets.
+
+## Fixed-work comparisons
+
+One board, one thread, one-field barriers. Alternate A, B, B, A in the same session and compare the ordered reports, ignoring the picture field when it is intentionally absent. Each number is the mean process CPU milliseconds per field including startup. Only compare the two numbers on the **same row**. CPU frequency and which core ran the process changed between trials.
+
+| Input and length | A | B | A ms | B ms |
+|---|---|---|---:|---:|
+| World, island, 2960 | Full picture | No picture | 3.57 | 1.83 |
+| Star Fox, flight, 1990 | Full picture | No picture | 5.05 | 3.96 |
+| World, island, 2960 | Reference decoder | Fixed decoder | 2.19 | 2.05 |
+| World, island, 2960 | Fixed decoder | Fixed decoder plus quiet intervals | 1.56 | 1.37 |
+
+The decoder and timing comparisons used headless output. Use `--reference` immediately after the optional render selection to compare the full reference path against all enabled optimizations. Individual changes above were measured while introducing them. The [initial measurements](README.md) give additional context.
+
+## Short scaling checks
+
+These are startup and scheduling diagnostics over 120 fields with output disconnected, without warm-up. They are unsuitable for sustained performance claims. Run the mixed input above, one-field barriers, with up to 16 workers and the first min(4, count) images. Aggregate FPS by number of consoles follows.
+
+| Consoles | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| FPS | 214.83 | 294.68 | 488.5 | 566.02 | 1670.85 | 1372.67 | 2259.47 | 2538.11 | 3531.39 |
+
+Holding 32 consoles fixed, every worker count gave identical ordered slot reports. Efficiency divides the measured speedup by the worker count. A value above 100% indicates that the single-worker run was particularly disadvantaged by other activity. Use the same input on a quiet machine to tune the pool.
+
+| Threads | Aggregate FPS | Speedup | Efficiency |
+|---:|---:|---:|---:|
+| 1 | 331.47 | 1.00 | 100.0% |
+| 2 | 585.22 | 1.77 | 88.3% |
+| 4 | 1054.06 | 3.18 | 79.5% |
+| 8 | 1333.96 | 4.02 | 50.3% |
+| 16 | 2725.87 | 8.22 | 51.4% |
+| 20 | 2804.06 | 8.46 | 42.3% |
+| 24 | 3717.96 | 11.22 | 46.7% |

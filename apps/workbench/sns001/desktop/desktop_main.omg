@@ -1,0 +1,537 @@
+// Pure-Omega Native macOS Metal 4x MSAA Desktop Host for the
+// SuperGameCom SNS-001 (1991 NA Super Nintendo) Hardware Workbench.
+//
+// Features:
+//   - Pass 1: 1024x1024 directional shadow map (`render_shadow_pass` + PartMatrix[128])
+//   - Pass 2: 4x MSAA Retina depth resolve (`begin_with_msaa_depth` + `record`)
+//   - Live 512x512 baked 3D SHVC-CPU-01 4-layer PCB texture upload (`update_pcb_rgba`)
+//   - Seamless CPU software fallback if Metal init fails
+//   - OS-page-backed zero-stack-bloat allocation
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/process_authority.omg as streams;
+use {omega}/language/core/authority/time_authority.omg as time;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/process_exit.omg as process;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/time/clock.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {window}/window.omg;
+use {window}/input.omg as keys;
+use {gpu}/gpu.omg as gpu_types;
+use {gpu}/presentation.omg as gpu_pres;
+use {gpu}/recording.omg as gpu_rec;
+use {gpu}/resources.omg as gpu_res;
+use {fabrica_rendering_gpu}/mesh_pass.omg;
+use {fabrica_inspector}/chrome.omg;
+use {nostalgia_sns001_workbench}/sns_mesh.omg as smesh;
+use {nostalgia_sns001_workbench}/workbench.omg;
+
+const START_WIDTH: u32 = 1120u32;
+const START_HEIGHT: u32 = 700u32;
+const MAX_WIDTH: u32 = 2560u32;
+const MAX_HEIGHT: u32 = 1440u32;
+const MAX_RGBA_BYTES: u64 = 14745600u64;
+const MAX_RGB_WORDS: u64 = 3686400u64;
+const MESH_SCRATCH_WORDS: u64 = 1310720u64;
+
+data MetalState {
+    device: |gpu_types|::Device;
+    surface: |gpu_types|::Surface;
+    width: u32;
+    height: u32;
+    uploaded_gen: u32;
+    uploaded_pcb_gen: u32;
+    active: bool8;
+}
+
+data Pump [copy] {
+    case More;
+    case Wait;
+    case Closed;
+    case Failed;
+}
+
+machine usb_to_key(
+    physical: u32
+) -> u32 {
+    let letter: bool8 = physical >= 4u32 && physical <= 29u32;
+    let digit: bool8 = physical >= 30u32 && physical <= 38u32;
+    transition {
+        letter -> 65u32 +| (physical -| 4u32),
+        digit -> 49u32 +| (physical -| 30u32),
+        physical == 39u32 -> 48u32,
+        physical == 40u32 -> 13u32,
+        physical == 43u32 -> 9u32,
+        physical == 44u32 -> 32u32,
+        physical == 79u32 -> 39u32,
+        physical == 80u32 -> 37u32,
+        physical == 81u32 -> 40u32,
+        physical == 82u32 -> 38u32,
+        _ -> 0u32
+    }
+}
+
+machine flush_export(
+    app: @mutable |workbench|::Session,
+    bufs: @|workbench|::SessionBuffers
+)
+    blocks?
+    terminates?
+    reaches |streams|::StandardOutput + |streams|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation {
+    let len: u64 = app.export_len;
+    let nlen: u64 = app.export_name_len;
+    match len > 0u64 && len <= bufs.export_buf.length && nlen > 0u64 && nlen <= app.export_name.length {
+        true -> {
+            let name: @[u8] = @app.export_name[..nlen];
+            match |bytes|::no_nul(name) {
+                true -> {
+                    match blocks? |fs|::Filesystem::write_all(name as + |paths|::Path, @bufs.export_buf[..len]) {
+                        |fs|::UnitResult::Ok -> {
+                            |console|::Console::write("Exported ");
+                            |console|::Console::write_line(name);
+                        },
+                        _ -> {
+                            |err|::ErrorConsole::write("Failed to export ");
+                            |err|::ErrorConsole::write_line(name);
+                        }
+                    };
+                },
+                false -> {}
+            };
+            |workbench|::clear_export(app);
+        },
+        false -> {}
+    };
+}
+
+machine dimensions(
+    win: @|window|::Window,
+    app: @mutable |workbench|::Session
+) {
+    let width: u32 = win.client_width;
+    let height: u32 = win.client_height;
+    app.width = match {
+        width == 0u32 -> START_WIDTH,
+        width < MAX_WIDTH -> width,
+        _ -> MAX_WIDTH
+    };
+    app.height = match {
+        height == 0u32 -> START_HEIGHT,
+        height < MAX_HEIGHT -> height,
+        _ -> MAX_HEIGHT
+    };
+}
+
+machine update(
+    app: @mutable |workbench|::Session,
+    bufs: @mutable |workbench|::SessionBuffers,
+    event: @|window|::Event
+)
+    terminates? {
+    let kind: u32 = event.kind;
+    let is_cancel: bool8 = kind == |keys|::CANCEL || kind == |keys|::CAPTURE_LOST || (kind == |keys|::FOCUS && !event.input.focused);
+    match {
+        is_cancel -> |workbench|::cancel(app),
+        kind == |window|::REDRAW || kind == |window|::RESIZED -> {
+            app.dirty = true;
+            app.ui_dirty = true;
+        },
+        kind == |keys|::KEY && event.input.pressed -> {
+            let code: u32 = usb_to_key(event.input.physical);
+            match code != 0u32 {
+                true -> |workbench|::key_down(app, bufs, code, event.input.repeated),
+                false -> {}
+            };
+        },
+        kind == |keys|::KEY && !event.input.pressed -> {
+            let code: u32 = usb_to_key(event.input.physical);
+            match code != 0u32 {
+                true -> |workbench|::key_up(app, code),
+                false -> {}
+            };
+        },
+        kind == |keys|::BUTTON -> |workbench|::button(app, bufs, event.input.button, event.input.pressed, event.input.horizontal, event.input.vertical),
+        kind == |keys|::MOTION -> |workbench|::motion(app, bufs, event.input.horizontal, event.input.vertical),
+        kind == |keys|::SCROLL -> |workbench|::scroll(app, bufs, 0.0 - event.input.vertical, event.input.unit == |keys|::STEPS),
+        _ -> {}
+    };
+}
+
+machine poll(
+    win: @mutable |window|::Window,
+    app: @mutable |workbench|::Session,
+    bufs: @mutable |workbench|::SessionBuffers,
+    remaining: u64
+) -> Pump
+    terminates? {
+    mutable event: |window|::Event;
+    let ready: bool8 = |window|::WindowHost::poll(win, @mutable event);
+    let escape: bool8 = ready && event.kind == |keys|::KEY && event.input.pressed && event.input.physical == 41u32;
+    match ready {
+        true -> {
+            match event.kind == |window|::RESIZED {
+                true -> dimensions(win, app),
+                false -> {}
+            };
+            update(app, bufs, @event);
+        },
+        false -> {}
+    };
+    transition {
+        !ready -> Pump::Wait,
+        event.kind == |window|::DISCONNECTED -> Pump::Failed,
+        event.kind == |window|::CLOSE_REQUESTED || escape -> Pump::Closed,
+        remaining == 0u64 -> Pump::More,
+        _ -> poll(win, app, bufs, remaining - 1u64)
+    }
+}
+
+machine init_metal(
+    win: @|window|::Window,
+    app: @mutable |workbench|::Session,
+    metal: @mutable MetalState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer
+)
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation {
+    metal.active = false;
+    metal.width = 0u32;
+    metal.height = 0u32;
+    metal.uploaded_gen = 0u32;
+    metal.uploaded_pcb_gen = 0u32;
+    let can_mac: bool8 = win.backend == 4u32 && win.mac.view != 0u64 && app.width > 0u32 && app.height > 0u32;
+    match can_mac {
+        false -> |workbench|::set_gpu_mode(app, |workbench|::GPU_CPU),
+        true -> {
+            let dev_ok: bool8 = |gpu_res|::open(@mutable metal.device);
+            let surf_ok: bool8 = dev_ok && |gpu_pres|::attach(@metal.device, @mutable metal.surface, win.mac.view, app.width, app.height);
+            let pass_ok: bool8 = surf_ok && |mesh_pass|::open(renderer, @metal.device) && |mesh_pass|::ensure_msaa_targets(
+                renderer,
+                @metal.device,
+                app.width,
+                app.height
+            );
+            match pass_ok {
+                true -> {
+                    metal.active = true;
+                    metal.width = app.width;
+                    metal.height = app.height;
+                    |workbench|::set_gpu_mode(app, |workbench|::GPU_METAL);
+                },
+                false -> {
+                    |mesh_pass|::close(renderer);
+                    |gpu_pres|::detach(@mutable metal.surface);
+                    |gpu_res|::close(@mutable metal.device);
+                    metal.active = false;
+                    |workbench|::set_gpu_mode(app, |workbench|::GPU_CPU);
+                }
+            };
+        }
+    };
+}
+
+machine close_metal(
+    metal: @mutable MetalState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer
+)
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation {
+    |mesh_pass|::close(renderer);
+    |gpu_pres|::detach(@mutable metal.surface);
+    |gpu_res|::close(@mutable metal.device);
+    metal.active = false;
+    metal.width = 0u32;
+    metal.height = 0u32;
+    metal.uploaded_gen = 0u32;
+    metal.uploaded_pcb_gen = 0u32;
+}
+
+machine paint_metal(
+    win: @|window|::Window,
+    app: @mutable |workbench|::Session,
+    bufs: @mutable |workbench|::SessionBuffers,
+    metal: @mutable MetalState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer,
+    rgba: @mutable [u8],
+    scratch_words: @mutable [u32],
+    width: u32,
+    height: u32
+) -> bool8
+    terminates?
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation {
+    let size_ok: bool8 = match metal.width == width && metal.height == height {
+        true -> |mesh_pass|::ensure_msaa_targets(renderer, @metal.device, width, height),
+        false -> {
+            |gpu_pres|::detach(@mutable metal.surface);
+            let reattached: bool8 = |gpu_pres|::attach(@metal.device, @mutable metal.surface, win.mac.view, width, height) && |mesh_pass|::ensure_msaa_targets(
+                renderer,
+                @metal.device,
+                width,
+                height
+            );
+            match reattached {
+                true -> {
+                    metal.width = width;
+                    metal.height = height;
+                },
+                false -> {
+                    metal.active = false;
+                    |workbench|::set_gpu_mode(app, |workbench|::GPU_CPU);
+                }
+            };
+            reattached
+        }
+    };
+    let ok: bool8 = match size_ok && |workbench|::paint_rgba(app, bufs, rgba) {
+        false -> false,
+        true -> {
+            let mesh_ok: bool8 = match metal.uploaded_gen == app.mesh_generation && renderer.mesh_ready {
+                true -> true,
+                false -> {
+                    let up: bool8 = |mesh_pass|::upload_mesh(
+                        renderer,
+                        @metal.device,
+                        @bufs.mesh_pool.verts[..],
+                        app.mesh_scene.vcount,
+                        @bufs.mesh_pool.opaque_idx[..],
+                        app.mesh_scene.opaque_icount,
+                        @bufs.mesh_pool.xray_idx[..],
+                        app.mesh_scene.xray_icount,
+                        @bufs.mesh_pool.trans_idx[..],
+                        app.mesh_scene.trans_icount,
+                        scratch_words
+                    );
+                    match up {
+                        true -> {
+                            metal.uploaded_gen = app.mesh_generation;
+                        },
+                        false -> {}
+                    };
+                    up
+                }
+            };
+            let pcb_ok: bool8 = mesh_ok && match metal.uploaded_pcb_gen == app.pcb_tex_gen && renderer.pcb_width == |smesh|::PCB_TEX_W {
+                true -> true,
+                false -> {
+                    let up_p: bool8 = |mesh_pass|::update_pcb_rgba(renderer, @metal.device, @bufs.mesh_pool.pcb_tex[..], |smesh|::PCB_TEX_W, |smesh|::PCB_TEX_H);
+                    match up_p {
+                        true -> {
+                            metal.uploaded_pcb_gen = app.pcb_tex_gen;
+                        },
+                        false -> {}
+                    };
+                    up_p
+                }
+            };
+            let shadow_ok: bool8 = pcb_ok && |mesh_pass|::render_shadow_pass(renderer, @metal.device, @app.mesh_uniforms, @app.mesh_scene.part_mats[..]);
+            mutable pass: |gpu_rec|::Pass;
+            let began: bool8 = shadow_ok && |gpu_pres|::begin_with_msaa_depth(
+                @metal.device,
+                @metal.surface,
+                @mutable pass,
+                @renderer.msaa_color,
+                @renderer.msaa_depth,
+                true,
+                true
+            );
+            let drawn: bool8 = began && |mesh_pass|::record(renderer, @metal.device, @mutable pass, @app.mesh_uniforms, rgba, width, height);
+            let presented: bool8 = match {
+                drawn -> |gpu_pres|::present(@mutable pass),
+                began -> {
+                    |gpu_pres|::cancel(@mutable pass);
+                    false
+                },
+                _ -> false
+            };
+            match presented {
+                true -> {
+                    app.dirty = false;
+                },
+                false -> {}
+            };
+            presented
+        }
+    };
+    ok
+}
+
+machine paint_cpu(
+    win: @mutable |window|::Window,
+    app: @mutable |workbench|::Session,
+    bufs: @mutable |workbench|::SessionBuffers,
+    rgba: @mutable [u8],
+    rgb32: @mutable [u32],
+    width: u32,
+    height: u32
+) -> bool8
+    terminates? {
+    let ok: bool8 = match {
+        !|window|::WindowHost::resize_surface(win, width, height) -> false,
+        !|workbench|::paint_rgba(app, bufs, rgba) -> false,
+        _ -> {
+            |chrome|::pack_rgba_to_rgb32(rgba, rgb32);
+            app.dirty = !|window|::WindowHost::present(win, rgb32);
+            !app.dirty || win.backend == 1u32
+        }
+    };
+    ok
+}
+
+machine paint_frame(
+    win: @mutable |window|::Window,
+    app: @mutable |workbench|::Session,
+    bufs: @mutable |workbench|::SessionBuffers,
+    metal: @mutable MetalState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer,
+    rgba: @mutable [u8],
+    rgb32: @mutable [u32],
+    scratch_words: @mutable [u32]
+) -> bool8
+    terminates? {
+    let width: u32 = app.width;
+    let height: u32 = app.height;
+    let pixel_count: u64 = (width as u64) *| (height as u64);
+    let byte_count: u64 = pixel_count *| 4u64;
+    let ok: bool8 = match {
+        !app.dirty -> true,
+        pixel_count == 0u64 || pixel_count > rgb32.length || byte_count > rgba.length -> false,
+        metal.active -> {
+            let rgba_view: @mutable [u8] = @mutable rgba[..byte_count];
+            let rgb32_view: @mutable [u32] = @mutable rgb32[..pixel_count];
+            match paint_metal(win, app, bufs, metal, renderer, rgba_view, scratch_words, width, height) {
+                true -> true,
+                false -> {
+                    close_metal(metal, renderer);
+                    |workbench|::set_gpu_mode(app, |workbench|::GPU_CPU);
+                    paint_cpu(win, app, bufs, rgba_view, rgb32_view, width, height)
+                }
+            }
+        },
+        _ -> paint_cpu(win, app, bufs, @mutable rgba[..byte_count], @mutable rgb32[..pixel_count], width, height)
+    };
+    ok
+}
+
+machine frames(
+    win: @mutable |window|::Window,
+    app: @mutable |workbench|::Session,
+    bufs: @mutable |workbench|::SessionBuffers,
+    metal: @mutable MetalState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer,
+    rgba: @mutable [u8],
+    rgb32: @mutable [u32],
+    scratch_words: @mutable [u32]
+) -> bool8
+    blocks?
+    terminates? {
+    let result: Pump = poll(win, app, bufs, 63u64);
+    blocks? flush_export(app, bufs);
+    let active: bool8 = match result {
+        Pump::Wait -> {
+            |workbench|::tick(app, bufs);
+            let painted: bool8 = paint_frame(win, app, bufs, metal, renderer, rgba, rgb32, scratch_words);
+            blocks? |clock|::Clock::sleep(16u32);
+            painted
+        },
+        Pump::More -> paint_frame(win, app, bufs, metal, renderer, rgba, rgb32, scratch_words),
+        _ -> false
+    };
+    transition {
+        active -> blocks? frames(win, app, bufs, metal, renderer, rgba, rgb32, scratch_words),
+        _ -> result in Pump::Closed
+    }
+}
+
+machine run_with_buffers(
+    app: @mutable |workbench|::Session,
+    bufs: @mutable |workbench|::SessionBuffers,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer,
+    rgba: @mutable [u8],
+    rgb32: @mutable [u32],
+    scratch_words: @mutable [u32]
+) -> i32
+    blocks?
+    terminates? {
+    |workbench|::boot(app, bufs, START_WIDTH, START_HEIGHT);
+    mutable win: |window|::Window;
+    let bounds: |window|::WindowBounds = |window|::WindowBounds { left: 60, top: 60, width: START_WIDTH, height: START_HEIGHT };
+    win.minimum_width = 900u32;
+    win.minimum_height = 624u32;
+    let code: i32 = match |window|::WindowHost::open_hidden(@mutable win, "SuperGameCom SNS-001 - Super Nintendo Hardware Workbench", bounds) {
+        false -> 1i32,
+        true -> {
+            let shown: bool8 = |window|::WindowHost::show(@mutable win);
+            dimensions(@win, app);
+            mutable metal: MetalState;
+            match shown {
+                true -> init_metal(@win, app, @mutable metal, renderer),
+                false -> {}
+            };
+            app.dirty = true;
+            app.ui_dirty = true;
+            let closed: bool8 = shown && (blocks? frames(@mutable win, app, bufs, @mutable metal, renderer, rgba, rgb32, scratch_words));
+            close_metal(@mutable metal, renderer);
+            |window|::WindowHost::close(@mutable win);
+            match closed {
+                true -> 0i32,
+                false -> 1i32
+            }
+        }
+    };
+    code
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |clock|::Clock + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::DirectoryEnumeration + |files|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::StandardError + |streams|::ProcessArguments + |process|::ProcessExit {
+    mutable app: |workbench|::Session;
+    mutable renderer: |mesh_pass|::MetalMeshRenderer;
+    let code: i32 = match |pages|::allocate_zeroed::<|workbench|::SessionBuffers>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> 1i32,
+        |pages|::ZeroedAllocation::Ready { storage as bufs_buf } -> {
+            mutable bufs_store: |pages|::PageBuffer<|workbench|::SessionBuffers> = move bufs_buf;
+            let c0: i32 = match |pages|::allocate_zeroed::<u8>(MAX_RGBA_BYTES) {
+                |pages|::ZeroedAllocation::Failed -> 1i32,
+                |pages|::ZeroedAllocation::Ready { storage as pix_buf } -> {
+                    mutable pix_store: |pages|::PageBuffer<u8> = move pix_buf;
+                    let c1: i32 = match |pages|::allocate_zeroed::<u32>(MAX_RGB_WORDS) {
+                        |pages|::ZeroedAllocation::Failed -> 1i32,
+                        |pages|::ZeroedAllocation::Ready { storage as word_buf } -> {
+                            mutable word_store: |pages|::PageBuffer<u32> = move word_buf;
+                            let c2: i32 = match |pages|::allocate_zeroed::<u32>(MESH_SCRATCH_WORDS) {
+                                |pages|::ZeroedAllocation::Failed -> 1i32,
+                                |pages|::ZeroedAllocation::Ready { storage as scr_buf } -> {
+                                    mutable scr_store: |pages|::PageBuffer<u32> = move scr_buf;
+                                    let bufs_slice: @mutable [|workbench|::SessionBuffers] = |pages|::as_mut_slice::<|workbench|::SessionBuffers>(@mutable bufs_store);
+                                    let pix_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pix_store);
+                                    let word_slice: @mutable [u32] = |pages|::as_mut_slice::<u32>(@mutable word_store);
+                                    let scr_slice: @mutable [u32] = |pages|::as_mut_slice::<u32>(@mutable scr_store);
+                                    let out: i32 = match bufs_slice.length >= 1u64 {
+                                        true ->
+                                            blocks? run_with_buffers(@mutable app, @mutable bufs_slice[0], @mutable renderer, pix_slice, word_slice, scr_slice),
+                                        false -> 1i32
+                                    };
+                                    |pages|::release_plain::<u32>(move scr_store);
+                                    out
+                                }
+                            };
+                            |pages|::release_plain::<u32>(move word_store);
+                            c2
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move pix_store);
+                    c1
+                }
+            };
+            |pages|::release_plain::<|workbench|::SessionBuffers>(move bufs_store);
+            c0
+        }
+    };
+    |process|::ProcessExit::exit_process(code);
+}

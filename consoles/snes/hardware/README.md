@@ -1,6 +1,6 @@
 # Cartridge edge and external RGB monitor
 
-[display.omg](display.omg) connects the NTSC video source to a detachable RGB cable and an external digitizer. [slot.omg](slot.omg) connects the CPU address and read lines to a cartridge. Both run as the dependency-free Omega package `supergamecom_physical`. The separate [Fabrica bench](../tests/fabrica/bench.omg) compares those paths against a digital circuit and emits the received test picture.
+[display.omg](display.omg) connects the NTSC video source to a detachable RGB cable and an external digitizer. [slot.omg](slot.omg) connects the CPU address and read lines to a cartridge. Both run as the dependency-free Omega package `nostalgia_snes_hardware`. The separate [Fabrica bench](../../../tests/snes/fabrica/bench.omg) compares those paths against a digital circuit and emits the received test picture.
 
 ## Connect the console
 
@@ -14,7 +14,7 @@ The receiver in [monitor.omg](monitor.omg) sees only quantized RGB, sync continu
 
 [adapter.omg](adapter.omg) routes CPU address lines to 32 KiB of workspace. Pro Action Replay exposes four 8 KiB pages at $6000–7FFF in banks $00, $02, $04 and $06. X-Terminator 2 exposes 32 pages of 1 KiB at $2C00–2FFF in banks $00–1F. See the Pro Action Replay SRAM and X-Terminator memory map sections of [Fullsnes](https://problemkaputt.de/fullsnes.htm).
 
-[Cartridge identification](../core/adapter/layout.omg) examines reset setup and vectors because these 32 KiB firmware images lack ordinary game headers. [Memory](../core/memory.omg) selects BIOS ROM in bank zero. Unpopulated ROM space retains the data bus value. [Checkpoints](../lab/checkpoint.omg) preserve workspace. Cold power clears it, assuming no battery. These are [menu tests](../tests/catalog/SWEEP.md#adapter-menus) with empty slots. Switches, pass-through cartridges, expansion ROMs and code hardware are outside the model. Board mirrors and power retention still need physical checks.
+[Cartridge identification](../core/adapter/layout.omg) examines reset setup and vectors because these 32 KiB firmware images lack ordinary game headers. [Memory](../core/memory.omg) selects BIOS ROM in bank zero. Unpopulated ROM space retains the data bus value. [Checkpoints](../lab/checkpoint.omg) preserve workspace. Cold power clears it, assuming no battery. These are [menu tests](../../../tests/snes/catalog/SWEEP.md#adapter-menus) with empty slots. Switches, pass-through cartridges, expansion ROMs and code hardware are outside the model. Board mirrors and power retention still need physical checks.
 
 The [Gamars FC-301](../core/adapter/README.md) has its own 2 KiB RAM window and address-driven BIOS latch. See [tests.omg](tests.omg) for serial and parallel selection checks.
 
@@ -22,10 +22,10 @@ The [Gamars FC-301](../core/adapter/README.md) has its own 2 KiB RAM window and 
 
 ## Run the checks
 
-Run from this directory with Omega on PATH. The local GameCom SDK works on Apple silicon.
+Run from this directory with Omega on PATH. The local Omega SDK works on Apple silicon.
 
 ```sh
-export PATH="$PWD/../../GameCom/build/sdk/bin:$PATH"
+export PATH="$PWD/../../../build/sdk/bin:$PATH"
 omega build --compare-tests build.omg
 ```
 
@@ -35,7 +35,7 @@ The package tests compare native execution with Psi for cartridge selection, ope
 
 [Fabrica's GBA sample](https://github.com/CathedralOS/Fabrica/tree/6a8c0956c8d3cf58cd66f1c066b98bddfaa5b0c2/samples/gba_lcd) uses separate timing and raster components. Here [board.fab](fabrica/board.fab) connects the [cartridge socket](fabrica/slot.fab) and [video circuit](fabrica/rgb.fab). The circuit drives Multi-out lines, which the Omega monitor samples. The mask ROM byte is an external input because Fabrica's built-in ROM is limited to 64 KiB.
 
-With a working Fabrica CLI, use its `check` and `omega` commands below. For the local GameCom SDK (`dc282c6`), prepare the pinned CLI once in an ignored checkout. The [compatibility patch](fabrica/omega-0.1.0.patch) adds a macOS ARM64 entry point and replaces two newer slice helpers in the CLI source path. It leaves the circuit evaluator and code generator untouched.
+With a working Fabrica CLI, use its `check` and `omega` commands below. For the local Omega SDK (`dc282c6`), prepare the pinned CLI once in an ignored checkout. The [compatibility patch](fabrica/omega-0.1.0.patch) adds a macOS ARM64 entry point and replaces two newer slice helpers in the CLI source path. It leaves the circuit evaluator and code generator untouched.
 
 ```sh
 git clone https://github.com/CathedralOS/Fabrica.git build/cli
@@ -47,10 +47,10 @@ omega build --offline --build-dir build/fabrica-cli build/cli/build.omg
 Regenerate the circuit after any netlist edit. A zero exit status verifies the checks before writing the PPM picture to standard output.
 
 ```sh
-mkdir -p ../tests/fabrica/generated
+mkdir -p ../../../tests/snes/fabrica/generated
 build/fabrica-cli/omega-program check fabrica/board.fab
-build/fabrica-cli/omega-program omega fabrica/board.fab > ../tests/fabrica/generated/board.omg
-omega build --offline --build-dir build/bench ../tests/fabrica/build.omg
+build/fabrica-cli/omega-program omega fabrica/board.fab > ../../../tests/snes/fabrica/generated/board.omg
+omega build --offline --build-dir build/bench ../../../tests/snes/fabrica/build.omg
 build/bench/omega-program > build/ramp.ppm
 build/bench/omega-program --wide > build/ramp512.ppm
 shasum -a 256 build/ramp.ppm build/ramp512.ppm
@@ -67,15 +67,15 @@ The narrow PPM is 172,047 bytes with SHA-256 `3504215060aa765a4e61371239c53d5308
 After generating the netlist and building the bench above, run these commands from this directory. The bench also needs the matching Silicon processor packages next to SuperGameCom.
 
 ```sh
-omega build --offline --build-dir build/probe ../tests/nmi/build.omg
+omega build --offline --build-dir build/probe ../../../tests/snes/nmi/build.omg
 build/probe/omega-program > build/nmi.sfc
 build/bench/omega-program --boot < build/nmi.sfc > build/received.ppm
 shasum -a 256 build/received.ppm
 ```
 
-[boot.omg](../tests/fabrica/boot.omg) connects Silicon's W65C816 bus to the generated board. The reset vector and instruction fetches traverse the generated address decoder, mask ROM offset and data mux. A separate 32 KiB array answers the ROM pins one clock after the address settles. The circuit advances once per master clock through bus waits and refresh. The bench compares its beam counters with the console timing model after each interval.
+[boot.omg](../../../tests/snes/fabrica/boot.omg) connects Silicon's W65C816 bus to the generated board. The reset vector and instruction fetches traverse the generated address decoder, mask ROM offset and data mux. A separate 32 KiB array answers the ROM pins one clock after the address settles. The circuit advances once per master clock through bus waits and refresh. The bench compares its beam counters with the console timing model after each interval.
 
-The Omega PPU supplies the last completed field to the circuit. The receiver recovers sync from the RGB cable during field one and captures field three, which carries the second PPU picture. The [diagnostic](../VERIFICATION.md#nmi-sampling-cartridge) should produce 57,344 green samples and store 1 at WRAM $0001. The received PPM matched the headless result byte for byte with SHA-256 `49996470e856c1ca1ecaa2707bd59999f6a0bf75e853c6ca29fac4a001b9c857`.
+The Omega PPU supplies the last completed field to the circuit. The receiver recovers sync from the RGB cable during field one and captures field three, which carries the second PPU picture. The [diagnostic](../../../docs/snes/VERIFICATION.md#nmi-sampling-cartridge) should produce 57,344 green samples and store 1 at WRAM $0001. The received PPM matched the headless result byte for byte with SHA-256 `49996470e856c1ca1ecaa2707bd59999f6a0bf75e853c6ca29fac4a001b9c857`.
 
 The boot mode targets this one diagnostic. It handles bank-zero work RAM and I/O, NMI and a plain NTSC LoROM. It omits DMA, sound, IRQ and expansion chips. Status 11 indicates initialization or input size, 12 reset fetch, 13 a bus or timing error, CPU stop or unsupported DMA, 14 incomplete capture and 15 the wrong color or counter. Empty input, a changed reset vector and a changed palette yielded 11, 12 and 15 respectively.
 

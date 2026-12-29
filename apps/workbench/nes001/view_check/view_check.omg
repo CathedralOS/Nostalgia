@@ -1,0 +1,362 @@
+// Headless Multi-View Visual & Functional Verifier for the GameCom 1985 `NES-001`
+// Nintendo Entertainment System Hardware Workbench.
+//
+// Renders and verifies all required Studio views & interactive states:
+//   1. Iso 3/4 Hero              -> build/nes001/views/nes001_iso.png
+//   2. Front Control & 7-Pin Bay -> build/nes001/views/nes001_front.png
+//   3. Back Punched Rear I/O     -> build/nes001/views/nes001_back_io.png
+//   4. Right Side Punched RCA    -> build/nes001/views/nes001_right_rca.png
+//   4b. Zoomed Right RCA Closeup -> build/nes001/views/nes001_rca_closeup.png
+//   5. Door Open + Cart Sliding  -> build/nes001/views/nes001_door_cart.png
+//   6. Exploded + X-Ray PCBA     -> build/nes001/views/nes001_exploded_pcba.png
+//   7. PCB View (NES-CPU-07 2L)  -> build/nes001/views/nes001_pcb_cpu07.png
+//   8. PCB View (NES-NROM-256)   -> build/nes001/views/nes001_pcb_nrom.png
+//   9. Power View (9V->7805 5V)  -> build/nes001/views/nes001_power.png
+//  10. Direct 3D ray-mesh picking + `nes_cpu07_gerbers.zip` export (> 2048 B, PK\x03\x04)
+//  11. Full 10/10 `device_audit` (incl. Gate 10 `visual_lint`) + verified SVG blueprint -> build/nes001/views/nes001_blueprint.svg
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {fabrica_design}/device_audit.omg as audit;
+use {fabrica_headless}/png.omg;
+use {fabrica_inspector}/chrome.omg;
+use {fabrica_manufacturing}/svg_blueprint.omg as bp;
+use {fabrica_pcb}/interconnect.omg as ic;
+use {fabrica_pcb}/netlist_bind.omg as nb;
+use {nostalgia_nes_eda}/nes_cad.omg;
+use {nostalgia_nes_eda}/nes_pcb.omg;
+use {nostalgia_nes001_workbench}/nes_views.omg as views;
+use {nostalgia_nes001_workbench}/workbench.omg as wb;
+
+const RGBA_BYTES: u64 = 3136000u64; // 1120 * 700 * 4
+const PNG_CAP: u64 = 4194304u64;
+
+machine check(
+    cond: bool8
+)
+    crashes? Trap {
+    transition cond {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine write_u64(
+    n: u64
+)
+    reaches |process|::StandardOutput {
+    mutable buf: [u8; 20];
+    let start: u64 = fmt(@mutable buf[..], 20u64, n);
+    match start < 20u64 {
+        true -> |console|::Console::write(@buf[start..]),
+        false -> {}
+    };
+
+    machine fmt(
+        out: @mutable [u8],
+        end: u64,
+        v: u64
+    ) -> u64
+        terminates by end {
+        let ok: bool8 = end > 0u64 && end <= out.length;
+        match ok {
+            true -> {
+                out[end - 1u64] = (48u64 + v % 10u64) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> out.length,
+            v < 10u64 -> end - 1u64,
+            _ -> fmt(out, end - 1u64, v / 10u64)
+        }
+    }
+}
+
+machine count_non_bg(
+    rgba: @[u8],
+    total: u64,
+    px: u64,
+    acc: u64
+) -> u64
+    terminates by total -| px {
+    let b0: u64 = px *| 4u64;
+    let b1: u64 = b0 +| 1u64;
+    let b2: u64 = b0 +| 2u64;
+    let active: bool8 = px < total && b0 < rgba.length && b1 < rgba.length && b2 < rgba.length;
+    let diff: bool8 = active && (rgba[b0] != 18u8 || rgba[b1] != 21u8 || rgba[b2] != 27u8);
+    let next: u64 = match diff {
+        true -> acc +| 1u64,
+        false -> acc
+    };
+    transition active {
+        true -> count_non_bg(rgba, total, px + 1u64, next),
+        false -> acc
+    }
+}
+
+machine write_png_file(
+    path: @[u8],
+    rgba: @[u8],
+    w: u32,
+    h: u32,
+    png_buf: @mutable [u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation {
+    let n: u64 = |png|::encode_rgba(rgba, w, h, png_buf);
+    let ok: bool8 = match n > 32u64 && n <= png_buf.length && |bytes|::no_nul(path) {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::write_all(path as + |paths|::Path, @png_buf[..n]) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine find_any_picked_part(
+    session: @|wb|::Session,
+    bufs: @|wb|::SessionBuffers,
+    vw: u32,
+    vh: u32,
+    row: u32,
+    col: u32
+) -> u32
+    terminates? {
+    let active: bool8 = row < 12u32 && col < 12u32;
+    let pid: u32 = match active {
+        false -> 0u32,
+        true -> {
+            let fx: f64 = (0.25 + (|floats|::F64::from_u32(col) / 12.0) * 0.50) * |floats|::F64::from_u32(vw);
+            let fy: f64 = (0.25 + (|floats|::F64::from_u32(row) / 12.0) * 0.50) * |floats|::F64::from_u32(vh);
+            |wb|::pick_3d_part(session, bufs, fx, fy)
+        }
+    };
+    let next_col: u32 = match col +| 1u32 < 12u32 {
+        true -> col +| 1u32,
+        false -> 0u32
+    };
+    let next_row: u32 = match col +| 1u32 < 12u32 {
+        true -> row,
+        false -> row +| 1u32
+    };
+    transition {
+        pid > 0u32 -> pid,
+        !active -> 0u32,
+        _ -> find_any_picked_part(session, bufs, vw, vh, next_row, next_col)
+    }
+}
+
+machine capture_view(
+    session: @mutable |wb|::Session,
+    bufs: @mutable |wb|::SessionBuffers,
+    rgba: @mutable [u8],
+    png_buf: @mutable [u8],
+    path: @[u8]
+)
+    blocks?
+    crashes? Trap
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation {
+    session.ui_dirty = true;
+    |wb|::tick(session, bufs);
+    check(|wb|::paint_rgba(session, bufs, rgba));
+    let px: u64 = count_non_bg(rgba, rgba.length / 4u64, 0u64, 0u64);
+    check(px > 200000u64);
+    check(blocks? write_png_file(path, rgba, |wb|::DEFAULT_WIDTH, |wb|::DEFAULT_HEIGHT, png_buf));
+}
+
+machine run_checks(
+    session: @mutable |wb|::Session,
+    bufs: @mutable |wb|::SessionBuffers,
+    rgba: @mutable [u8],
+    png_buf: @mutable [u8]
+)
+    blocks?
+    crashes? Trap
+    terminates?
+    reaches |process|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation {
+    let dir: @[u8] = "build/nes001/views";
+    _ = blocks? |fs|::Filesystem::create_dir_all(dir as + |paths|::Path);
+
+    |wb|::boot(session, bufs, |wb|::DEFAULT_WIDTH, |wb|::DEFAULT_HEIGHT);
+    check(!session.mesh_scene.overflow);
+    check(session.mesh_scene.vcount >= 6000u32);
+    check(bufs.pcba_report.footprints_emitted == 21u32);
+    check(session.netlist_cpu.ok);
+    check(session.drc_cpu.passed);
+    check(session.drc_cart.passed);
+    check(session.zif_report.passed);
+    check(session.mech_gates_ok);
+    check(session.visual_gate_ok);
+    check(session.pwr.valid && !session.pwr.any_overload && !session.pwr.thermal_fault);
+
+    // 1. Default 1985 Two-Tone Iso 3/4 Hero view.
+    session.studio.active_view = |wb|::VIEW_3D;
+    |views|::apply_nes_camera_preset(@mutable session.studio, 0u32);
+    session.door_mdeg = 0;
+    session.cart_milli = 1000;
+    session.studio.explode_milli = 0;
+    session.studio.xray = false;
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_iso.png");
+
+    // Verify 3D ray picking hits a real NES-001 part!
+    let lay: |chrome|::WorkbenchLayout = |chrome|::layout(|wb|::DEFAULT_WIDTH as i32, |wb|::DEFAULT_HEIGHT as i32);
+    let vw: u32 = match lay.viewport.w > 0 {
+        true -> lay.viewport.w as u32,
+        false -> 1u32
+    };
+    let vh: u32 = match lay.viewport.h > 0 {
+        true -> lay.viewport.h as u32,
+        false -> 1u32
+    };
+    let picked: u32 = find_any_picked_part(session, bufs, vw, vh, 0u32, 0u32);
+    check(picked > 0u32);
+
+    // 2. Front Straight-On (Door, Red Stripe, Black Louver Wrap, POWER/RESET, Red LED, Dual 7-Pin Controller Ports).
+    |views|::apply_nes_camera_preset(@mutable session.studio, 1u32);
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_front.png");
+
+    // 3. Back Rear I/O (Punched Rear Wall: RF Coax + CH 3/4 Slide Switch + 9V AC Barrel Jack).
+    |views|::apply_nes_camera_preset(@mutable session.studio, 2u32);
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_back_io.png");
+
+    // 4. Right Side RCA I/O (Punched Right Wall: Yellow Video + Red Mono Audio RCA Jacks).
+    |views|::apply_nes_camera_preset(@mutable session.studio, 4u32);
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_right_rca.png");
+
+    // 4b. Zoomed Close-Up of Right-Side Yellow/Red 44-Side RCA Phono Jacks!
+    |views|::apply_nes_rca_closeup_camera(@mutable session.studio);
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_rca_closeup.png");
+
+    // 5. Door Open (88 deg) + NES Game Pak sliding into mouth / elevated ZIF tray!
+    |views|::apply_nes_camera_preset(@mutable session.studio, 0u32);
+    session.door_mdeg = 88000;
+    session.cart_milli = 320;
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_door_cart.png");
+
+    // 6. Exploded (80%) + X-Ray revealing real procedurally emitted 3D NES-CPU-07 PCBA & NES-NROM-256!
+    |views|::apply_nes_camera_preset(@mutable session.studio, 5u32);
+    session.door_mdeg = 35000;
+    session.cart_milli = 1000;
+    session.studio.explode_milli = 800;
+    session.studio.xray = true;
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_exploded_pcba.png");
+
+    // 7. PCB Tab: NES-CPU-07 2-Layer Motherboard.
+    session.studio.active_view = |wb|::VIEW_PCB;
+    session.active_pcb = |views|::BOARD_CPU07;
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_pcb_cpu07.png");
+
+    // 8. PCB Tab: NES-NROM-256 2-Layer Cartridge PCB.
+    session.active_pcb = |views|::BOARD_NROM256;
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_pcb_nrom.png");
+
+    // 9. Power Tab: 9V AC -> LM7805 5.0V Thermal Telemetry.
+    session.studio.active_view = |wb|::VIEW_POWER;
+    session.cart_milli = 1000;
+    blocks? capture_view(session, bufs, rgba, png_buf, "build/nes001/views/nes001_power.png");
+
+    // 10. In-memory 11-file 2-layer `nes_cpu07_gerbers.zip` export check.
+    check(|wb|::trigger_export_gerber_pack(session, bufs));
+    check(session.export_len > 2048u64);
+
+    // 11. Full 10/10 device audit (including Gate 10 smooth visual_lint) + verified dimensioned blueprint SVG export.
+    let spec: |nb|::SchematicSpec = |nes_pcb|::build_nes_cpu07_spec();
+    let link: |ic|::BoardLink = |nes_pcb|::nes_cartridge_link();
+    let conns: [|audit|::EdgeConnectorSpec; 7] = |nes_pcb|::nes_edge_connectors();
+    let aud_rep: |audit|::DeviceAuditReport = |nes_cad|::run_nes001_10gate_audit(@bufs.cpu_board, @spec, @bufs.cart_board, @link, @conns[..]);
+    check(aud_rep.audit_visual_ok && aud_rep.visual_lint.passed);
+    check(aud_rep.visual_lint.open_boundary_edges == 0u32 && aud_rep.visual_lint.non_manifold_edges == 0u32 && aud_rep.visual_lint.faceted_curve_edges == 0u32);
+    check(aud_rep.visual_lint.effective_min_cyl_sides >= 36u32);
+    check(|audit|::device_audit_10gate_passed(aud_rep));
+
+    let bp_len: u64 = |nes_cad|::write_nes001_blueprint_svg(@bufs.cpu_board, png_buf);
+    let safe_bp_len: u64 = match bp_len <= png_buf.length {
+        true -> bp_len,
+        false -> 0u64
+    };
+    check(safe_bp_len > 2048u64);
+    check(|bp|::verify_svg_blueprint(@png_buf[..safe_bp_len]));
+    let bp_path: @[u8] = "build/nes001/views/nes001_blueprint.svg";
+    check(|bytes|::no_nul(bp_path));
+    let bp_ok: bool8 = match blocks? |fs|::Filesystem::write_all(bp_path as + |paths|::Path, @png_buf[..safe_bp_len]) {
+        |fs|::UnitResult::Ok -> true,
+        _ -> false
+    };
+    check(bp_ok);
+
+    |console|::Console::write("GameCom NES-001 view_check PASS (verts=");
+    write_u64(session.mesh_scene.vcount as u64);
+    |console|::Console::write(", tris=");
+    let total_tris: u64 = ((session.mesh_scene.opaque_icount +| session.mesh_scene.xray_icount +| session.mesh_scene.trans_icount) / 3u32) as u64;
+    write_u64(total_tris);
+    |console|::Console::write(", pcba_fps=");
+    write_u64(bufs.pcba_report.footprints_emitted as u64);
+    |console|::Console::write(", picked_part=");
+    write_u64(picked as u64);
+    |console|::Console::write(", gerber_zip=");
+    write_u64(session.export_len);
+    |console|::Console::write(" B, 10gate=PASS, min_cyl_sides=");
+    write_u64(aud_rep.visual_lint.effective_min_cyl_sides as u64);
+    |console|::Console::write(", blueprint_svg=");
+    write_u64(bp_len);
+    |console|::Console::write_line(" B)");
+}
+
+public machine main()
+    blocks?
+    crashes? Trap
+    terminates?
+    reaches |vm|::OsPageMemory + |process|::StandardOutput + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation {
+    mutable app: |wb|::Session;
+    let ok: bool8 = match |pages|::allocate_zeroed::<|wb|::SessionBuffers>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> false,
+        |pages|::ZeroedAllocation::Ready { storage as bbuf } -> {
+            mutable bstore: |pages|::PageBuffer<|wb|::SessionBuffers> = move bbuf;
+            let r0: bool8 = match |pages|::allocate_zeroed::<u8>(RGBA_BYTES) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as rbuf } -> {
+                    mutable rstore: |pages|::PageBuffer<u8> = move rbuf;
+                    let r1: bool8 = match |pages|::allocate_zeroed::<u8>(PNG_CAP) {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as pbuf } -> {
+                            mutable pstore: |pages|::PageBuffer<u8> = move pbuf;
+                            let bs: @mutable [|wb|::SessionBuffers] = |pages|::as_mut_slice::<|wb|::SessionBuffers>(@mutable bstore);
+                            let rs: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rstore);
+                            let ps: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pstore);
+                            match bs.length >= 1u64 {
+                                true -> blocks? run_checks(@mutable app, @mutable bs[0], rs, ps),
+                                false -> {}
+                            };
+                            |pages|::release_plain::<u8>(move pstore);
+                            bs.length >= 1u64
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move rstore);
+                    r1
+                }
+            };
+            |pages|::release_plain::<|wb|::SessionBuffers>(move bstore);
+            r0
+        }
+    };
+    |exit|::ProcessExit::exit_process(
+        match ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    );
+}

@@ -1,0 +1,100 @@
+# Native performance and limits
+
+Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
+
+## Repeated scenes and GPU checks
+
+These runs used the optimized decoder, shared cartridge backing and 60 measured seconds. The jungle and castle rows repeat visually checked gameplay. The original Contra run includes the stage introduction and the original MMC5 run remains at name entry. Keep those two measurements for comparison. The four CLI rows exclude SDL. Replaying from power-on with the reference path gave the same final observations for each scene. The measured window includes restoring all boards between passes. Background load and the positions in the tapes changed, so the results cannot isolate the speed difference between menus and gameplay. The two mixed runs include the latest GPU upload and HUD, with a hidden accelerated window. The earlier visible measurements below remain the evidence for an actual visible window.
+
+~~~sh
+build/nes/fleet/omega-program 128 60 20 --scene 740 120 tests/nes/fleet/run.pads --render 0 contra.nes
+build/nes/fleet/omega-program 32 60 16 --scene 1840 410 tests/nes/fleet/castle.pads --render 32 castlevania3.nes
+build/nes/fleet/omega-program 128 60 20 --scene 610 300 tests/nes/fleet/run.pads --render 0 contra.nes
+build/nes/fleet/omega-program 32 60 16 --scene 900 300 tests/nes/fleet/run.pads --render 32 castlevania3.nes
+build/nes/wall/omega-program 32 32 60 --offscreen 420 tests/nes/fleet/run.pads game1 game2 game3 game4
+build/nes/wall/omega-program 128 32 60 --offscreen 120 tests/nes/fleet/run.pads game1 game2 game3 game4
+~~~
+
+| Workload | Aggregate FPS | Each | 60 Hz factor | p50 / p95 / p99 ms | Missed / steps | CPU | Peak MiB | MiB / slot |
+|---|---:|---:|---:|---|---|---:|---:|---:|
+| 128 Contra, jungle, headless | 2017.3 | 15.76 | 0.263 | 59.55 / 110.25 / 126.50 | 946 / 946 | 31.59% | 33.82 | 0.26 |
+| 32 Castlevania III, first level, rendered | 863.4 | 26.98 | 0.450 | 37.45 / 64.80 / 77.15 | 1288 / 1620 | 22.98% | 14.67 | 0.46 |
+| 128 Contra, intro and jungle, headless | 3067.0 | 23.96 | 0.399 | 37.50 / 71.40 / 86.80 | 1438 / 1438 | 50.99% | 33.82 | 0.26 |
+| 32 MMC5, name entry, rendered | 1353.7 | 42.30 | 0.705 | 20.25 / 41.50 / 54.20 | 2244 / 2539 | 34.62% | 14.68 | 0.46 |
+| 32 mixed, hidden window | 1773.8 | 55.43 | 0.924 | 17.15 / 24.00 / 35.90 | 2083 / 3326 | 34.24% | 80.32 | 2.51 |
+| 128 mixed, 32 rotating | 2319.1 | 18.12 | 0.302 | 48.45 / 95.75 / 119.70 | 1089 / 1089 | 37.27% | 164.28 | 1.28 |
+
+The four-image residency check used `1024 3 16 --render 0` and reported 1,024 distinct slots at frame three. Peak working set was 55.21 MiB, about 55 KiB per slot. This is early, sparse page residency. The address space and commit charge are much larger because the legacy board layout reserves private storage even for unused facilities.
+
+### Where the time goes
+
+~~~sh
+build/nes/fleet/omega-program 1 120 1 --profile 740 tests/nes/fleet/run.pads --render 0 contra.nes
+build/nes/fleet/omega-program 1 410 1 --profile 1840 tests/nes/fleet/castle.pads --render 1 castlevania3.nes
+build/nes/fleet/omega-program 1 300 1 --profile 610 tests/nes/fleet/run.pads --render 0 contra.nes
+build/nes/fleet/omega-program 1 300 1 --profile 900 tests/nes/fleet/run.pads --render 1 castlevania3.nes
+~~~
+
+| Mean ms per sample | Full board | APU | PPU | Bus cadence including PPU and APU |
+|---|---:|---:|---:|---:|
+| Contra, jungle, headless | 5.78 | 0.59 | 2.35 | 3.40 |
+| Castlevania III, first level, rendered | 8.22 | 0.79 | 3.64 | 5.89 |
+| Contra, intro and jungle, headless | 6.79 | 1.05 | 3.10 | 4.84 |
+| MMC5, name entry, rendered | 10.39 | 0.83 | 4.80 | 6.94 |
+
+The [probe](../boards/cost.omg) takes a pre-frame copy outside the measured intervals, then clocks 29,781 audio cycles, 89,342 video dots or 29,781 complete bus cycles on scratch state. It advances the real game separately. The component tests omit concurrent CPU accesses. Their totals overlap and cannot be added. These are wall times including preemption. On a busier repeat the same Contra probe gave 10.65 ms full and 4.21 ms PPU with the same final observations.
+
+The dominant isolated work is clocking the PPU, even with pixels disconnected. A 20-thread, 7,680 fps run allows only 2.60 ms per board under perfect scheduling. A single-thread CPU cost of 2.88 ms in the fixed-work mapper test below already exceeds that budget. The barrier also waits for slower cores. The optimized visible-dot branch and mapper 0–4 fast fetch preserve fetch timing, packed sprite counters and hit tests. MMC5 keeps its split-screen and extra fetch callbacks. A separate sprite collision implementation showed no repeatable gain over the existing packed lanes in alternating Contra trials (3.49 / 3.62 vs 3.49 / 3.68 ms), so it was removed. Wider clock batching must still honor CPU write strobes, mask changes and IRQ samples. Skipping those edges would invalidate the comparison.
+
+## Earlier sustained measurements
+
+Warm up 420 fields, then measure 60 wall seconds. The mix cycles through Contra, Super Mario Bros. 3, Gradius and Kirby's Adventure. All machines receive the [same input](../../../tests/nes/fleet/run.pads) through warm-up and measurement and release buttons at EOF. These windows can include menus, idle scenes and attract sequences. In particular, a tape for one cartridge does not establish gameplay on its neighbors. The runs below predate the common mapper fetch specialization and shared ROM backing and the added desktop status strip.
+
+~~~sh
+build/nes/wall/omega-program 32 32 60 --bench 420 tests/nes/fleet/run.pads game1 game2 game3 game4
+build/nes/wall/omega-program 128 32 60 --bench 420 tests/nes/fleet/run.pads game1 game2 game3 game4
+build/nes/fleet/omega-program 128 60 20 --bench 420 tests/nes/fleet/run.pads --render 0 game1
+~~~
+
+The grid used 16 threads and 32 live previews. The larger grid changed preview groups every 120 presentations. The unpaced loop measures SDL texture conversion, upload, compositing and presentation, with host audio playback muted. The emulated audio path remains active. Each step includes one field on **every** console. Aggregate FPS includes invisible boards. Only the 32-board grid row measures exclusively presented frames.
+
+| Workload | Aggregate FPS | Each | 60 Hz factor | p50 / p95 / p99 ms | Missed / steps | CPU | Peak MiB | MiB / slot |
+|---|---:|---:|---:|---|---|---:|---:|---:|
+| Grid, 32 mixed | 1014.3 | 31.70 | 0.528 | 25.75 / 63.50 / 81.25 | 1889 / 1902 | 21.67% | 100.03 | 3.13 |
+| Grid, 128 mixed | 1628.9 | 12.73 | 0.212 | 75.90 / 119.05 / 134.25 | 764 / 764 | 29.38% | 219.55 | 1.72 |
+| Headless, 32 mixed | 1713.5 | 53.55 | 0.892 | 15.25 / 37.25 / 48.95 | 1452 / 3213 | 27.42% | 18.89 | 0.59 |
+| Headless, 128 Contra | 2391.6 | 18.68 | 0.311 | 49.70 / 82.50 / 94.50 | 1122 / 1122 | 40.91% | 32.07 | 0.25 |
+
+CPU is process CPU seconds divided by elapsed seconds and 24, including setup and warm-up. Peak is the process peak working set sampled during execution, including shared resources and excluding untouched reserved pages. Per-slot figures are amortized. Timer percentiles are upper bounds of 50 microsecond bins. The final overflow bin returns the observed maximum. A missed deadline means one barrier took over 1/60 second. Each row missed real-time targets.
+
+## Fixed-work comparisons
+
+One board, one thread, one-field barriers. Alternate A, B, B, A in the same session and compare the ordered reports, ignoring the picture field when it is intentionally absent. Each number is the mean process CPU milliseconds per field including startup. Only compare the two numbers on the **same row**. CPU frequency and which core ran the process changed between trials.
+
+| Input and length | A | B | A ms | B ms |
+|---|---|---|---:|---:|
+| Contra, run, 2160 | Full picture | No picture | 4.96 | 4.72 |
+| Contra, run, 2160 | Reference dot | Common visible dot | 4.96 | 4.09 |
+| Contra, run, 2160 | Common visible dot | Plus direct fetch on mappers 0–4 | 3.34 | 2.88 |
+
+The decoder and timing comparisons used headless output. Use `--reference` immediately after the optional render selection to compare the full reference path against all enabled optimizations. Individual changes above were measured while introducing them. The [initial measurements](README.md) give additional context.
+
+## Short scaling checks
+
+These are startup and scheduling diagnostics over 120 fields with output disconnected, without warm-up. They are unsuitable for sustained performance claims. Run the mixed input above, one-field barriers, with up to 16 workers and the first min(4, count) images. Aggregate FPS by number of consoles follows.
+
+| Consoles | 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| FPS | 194.79 | 292.81 | 371.89 | 582.01 | 982.63 | 1162.76 | 1672.25 | 1695.19 | 1388.63 |
+
+Holding 32 consoles fixed, every worker count gave identical ordered slot reports. Efficiency divides the measured speedup by the worker count. A value above 100% indicates that the single-worker run was particularly disadvantaged by other activity. Use the same input on a quiet machine to tune the pool.
+
+| Threads | Aggregate FPS | Speedup | Efficiency |
+|---:|---:|---:|---:|
+| 1 | 134.71 | 1.00 | 100.0% |
+| 2 | 365.75 | 2.72 | 135.8% |
+| 4 | 754.78 | 5.60 | 140.1% |
+| 8 | 845.12 | 6.27 | 78.4% |
+| 16 | 1587.36 | 11.78 | 73.6% |
+| 20 | 1811.8 | 13.45 | 67.2% |
+| 24 | 1785.95 | 13.26 | 55.2% |
