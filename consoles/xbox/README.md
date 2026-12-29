@@ -6,7 +6,7 @@ Use `boot/loader.omg` to map a complete XBE into an independent RAM slice. Guest
 
 The board validates the entire image, including deferred records, before writing any bytes. It accepts shared source data and adjacent sections sharing virtual pages. It rejects intersecting virtual byte ranges, sections crossing the headers, raw data exceeding the virtual size, images outside RAM and tables larger than 256 entries. Section tails are zeroed exactly through the virtual end. Gaps and deferred bytes retain their previous contents.
 
-For synthetic x86 code, use `console.omg` to create a console and call `start` with a caller-supplied PC inside an executable preloaded payload. On success, call `run` with the same RAM and an instruction budget. This flat 32-bit setup starts with ESP just past the highest RAM byte. Reserve stack space when constructing fixtures. Silicon executes instructions and reports the stop reason. The board provides RAM plus three NV2A display registers. Firmware startup, kernel services, 3D rendering, input and audio are unimplemented.
+For synthetic x86 code, use `console.omg` to create a console and call `start` with a caller-supplied PC inside an executable preloaded payload. On success, call `run` with the same RAM and an instruction budget. This flat 32-bit setup starts with ESP just past the highest RAM byte. Reserve stack space when constructing fixtures. Silicon executes instructions and reports the stop reason. The board provides RAM, three NV2A display registers and a programmable NV2A timer. Firmware startup, kernel services, 3D rendering, input and audio are unimplemented.
 
 ## Linear display reads
 
@@ -29,7 +29,23 @@ The board uses the [nominal 733 MHz CPU frequency](https://xboxdevwiki.net/CPU) 
 
 `run` limits each CPU batch to the next leading edge. A register access in the boundary instruction sees the old state. The next instruction sees the new event. Fractional pixels carry across calls in units of 1/2932 pixel. `scanline`, `blanking` and `until_vblank` inspect the beam. Clearing INTR during blanking leaves it clear until the next edge. Reading registers or rendering never advances time.
 
-Use `elapse` in [console.omg](console.omg) to advance the display and the board timestamp by an explicit number of idle ticks, for example during HLT. It returns the number of new blanking edges and leaves the CPU halted. Even the maximum u64 interval is processed in constant time. Save a copy of the complete `Console` and the matching RAM contents between calls for in-memory replay. The state includes the beam phase, cumulative edge count, latched status and enable bits. A portable snapshot format is outside this implementation.
+Use `elapse` in [console.omg](console.omg) to advance the display, timer and board timestamp by an explicit number of idle ticks, for example during HLT. It returns the number of new blanking edges and leaves the CPU halted. Even the maximum u64 interval is processed in constant time. Save a copy of the complete `Console` and the matching RAM contents between calls for in-memory replay. The state includes the beam phase, cumulative edge count, latched status and enable bits. A portable snapshot format is outside this implementation.
+
+## NV2A timer and alarm
+
+[PTIMER](core/ptimer.omg) uses the same synthetic board ticks as the display. Each timer access observes the retirements before the current instruction. Both `run` and `elapse` carry the fractional core clock and divider remainders forward. Idle time never adds retirements. Include `xbox.timer` in replay checkpoints.
+
+The direct-entry profile uses [xemu’s fixed 233,333,324 Hz NVCLK](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L292-L293) and [initial 1:1 timer ratio](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/ptimer.c). A successful start clears time, alarm, pending and enable. The board supports these 32-bit data accesses following [Envytools’ PTIMER register description](https://envytools.readthedocs.io/en/latest/hw/bus/ptimer.html).
+
+| Address | Register | Behavior |
+| --- | --- | --- |
+| `0xFD009100` | INTR | Bit 0 records alarm matches even when masked. Write one to clear. |
+| `0xFD009140` | INTR_ENABLE | Bit 0 gates the pending line returned by `irq`. |
+| `0xFD009200`, `0xFD009210` | CLOCK_DIV, CLOCK_MUL | Low 16 bits scale NVCLK by MUL / DIV. Zero MUL stops counting. |
+| `0xFD009400`, `0xFD009410` | TIME_LOW, TIME_HIGH | The 56-bit count occupies bits 5–31 of LOW and 0–28 of HIGH. Each half is independently writable. |
+| `0xFD009420` | ALARM | Compare bits 5–31 against TIME_LOW. Repeated events coalesce. |
+
+This profile latches a match on a counter increment. Setting the target to the current value waits for a full low-word wrap. A ratio change restarts the divider and preserves the core clock phase. DIV zero or MUL above DIV raises a bus fault without changing the ratio. These programming edge cases are emulator choices pending hardware verification. PLL changes, interrupt routing through PMC and CPU delivery are unimplemented.
 
 ## Verification
 
@@ -38,5 +54,7 @@ Run `omega build --compare-tests consoles/xbox/build.omg` from the repository ro
 A synthetic x86 program writes two RGB565 pixels to RAM, changes the display start register, reads it back and halts. The test checks black before the flip and red and green afterward. Separate tests cover padded rows, failed reads, color expansion and vertical blank acknowledgement.
 
 [Timing tests](tests/clock.omg) check fractional deadlines, 60,000 frames over 1,001 simulated seconds, a full-width idle interval and a restartable copy at the 720p boundary. The synthetic 480p guest enables INTR, samples status across the first edge, acknowledges it and stores the sequence 0, 1, 0. A checkpoint taken one tick before the edge reproduces the same observations, CPU position, retirement count, timestamp and display phase in a single run.
+
+[Timer tests](tests/ptimer.omg) verify clock conversion, maximum idle duration, counter rollover and masked alarm acknowledgement. An x86 guest polls at ticks 4, 7 and 10. It sees the alarm on the third read, clears it, records a zero status and samples TIME_LOW = 160 at tick 17. The guest halts after 20 retirements in split, replayed and uninterrupted runs. Retrying an invalid divider store costs no additional ticks.
 
 A local read-only check of the 3,268,608-byte default.xbe in 007 – Everything or Nothing mapped 10 preload sections and deferred four. The loader reported 3,214,224 copied bytes and 3,474,436 zero-filled bytes, matching independent totals from the section table. This check stopped at mapping. Game execution remains unverified.
