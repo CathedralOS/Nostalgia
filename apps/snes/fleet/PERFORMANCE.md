@@ -2,6 +2,21 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Grouping sound DSP voice phases
+
+During [sound bus catch-up](../../../consoles/snes/core/smp/README.md), the first 21 DSP clocks contain seven complete three-clock groups. When all three clocks can pass before the next observation, [the driver](../../../consoles/snes/core/dsp/driver.omg) enters those stages together. Partial groups, echo and voice zero's split synthesis still advance one clock at a time. A test compares the streaming path with individual bus clocks every seven clocks for 224 clocks, covering all 32 stopping phases.
+
+These measurements used one worker on logical CPU 6. The baseline was f3fc266. The two replays used the commands in the next section with both render settings. Four paired headless trials and two paired rendered trials per game alternated build order. The isolated sound probe runs a copy with no concurrent CPU writes. Full process CPU time includes warm-up and component probes.
+
+| Scene | Render | Sound ms/field before → after | Full ms/field before → after | Process CPU ms before → after |
+| --- | --- | ---: | ---: | ---: |
+| F-Zero | off | 0.294 → 0.272 | 1.126 → 1.113 | 1234 → 1215 |
+| F-Zero | on | 0.286 → 0.262 | 1.536 → 1.512 | 2227 → 2195 |
+| Super Mario World | off | 0.261 → 0.235 | 0.680 → 0.658 | 1852 → 1813 |
+| Super Mario World | on | 0.253 → 0.233 | 1.253 → 1.258 | 4211 → 4172 |
+
+All 24 observations agreed with uninterrupted reference replays for the same scene and mode, including PCM and any picture. Rendered World wall time increased slightly. The small whole-process changes need a longer run on a quiet host for a fleet estimate.
+
 ## Repeating a storage loop across display events
 
 During World fields 2851–2960, a counter build of `651dc7e` attributed 20,203,614 master clocks to verified [read-only polling loops](#read-only-polling-loops), about half the active window. It observed 236,218 attempts to recognize those loops. F-Zero fields 1491–1650 had 4,379,798 clocks in verified loops and 286,319 attempts. The horizontal timer was enabled on every sampled F-Zero CPU read and the board dispatched HDMA 35,840 times including initialization.
