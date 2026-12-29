@@ -8,7 +8,7 @@ Open [the standalone page](../../../site/agb001.html) to start the built-in draw
 
 **Load ROM** and drag-and-drop both accept local `.gba` and `.zip` files. **Settings** holds volume, battery saves, gamepad status, key bindings and shell selection.
 
-**Workbench** opens an exploded assembly. Search the component list (under **Parts** on small screens) or select a part on the model to see live values and actions. Select **Assemble** and **Bottom** to inspect the switch, headphone jack and volume wheel. The PCB, Fit and Logic tabs share the emulator session. **Console** returns to the handheld.
+**Workbench** slides the tools into the current scene as the handheld separates into layers. The camera keeps your angle, pan and zoom. Search the component list (under **Parts** on small screens) or select a part on the model to see live values and actions. Select **Assemble** and **Bottom** to inspect the switch, headphone jack and volume wheel. The PCB, Fit and Logic tabs share the emulator session. **Console** reassembles the handheld in place. The transition respects the system’s reduced motion setting.
 
 Use [#workbench](../../../site/agb001.html#workbench) to open directly in inspection mode or [#bottom](../../../site/agb001.html#bottom) to see the assembled underside. The layout follows the [hardware manual](https://www.nintendo.com/eu/media/downloads/support_1/game_boy_advance_4/GBA_Manual_UK_DE_FR.pdf#page=3). Component positions are approximate.
 
