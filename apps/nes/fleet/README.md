@@ -96,12 +96,15 @@ build/checks/omega-program replay path-to-library tests/nes/fleet/rewind.txt
 
 ## Desktop grid
 
+To limit CPU use on a shared host, put `--threads N` immediately after the three positional counts and before any mode or cartridge path. It caps emulation threads including the caller. Use a positive decimal value up to 4294967295. The viewer still limits parallelism to the physical core count and the number of resident consoles. Omit the flag to keep automatic sizing. The cap does not limit threads managed independently by SDL or the graphics driver.
+
 Build the viewer separately. It requires SDL2 and an accelerated renderer. On Windows x86-64, put the 64-bit `SDL2.dll` on PATH or beside the wall executable. Apple Silicon uses Homebrew SDL2. The Linux grid links libSDL2-2.0.so.0 and requires glibc 2.34 or newer for the worker entry point. The command-line runner has no SDL dependency. The Linux x86-64 and Apple Silicon grids were cross-compiled only. Runtime tests used Windows x86-64.
 
 ```sh
 omega build --offline --build-dir build/nes/wall apps/nes/wall/build.omg
 build/nes/wall/omega-program 32 32 0 game-a.nes game-b.nes
 build/nes/wall/omega-program 128 32 360 game-a.nes
+build/nes/wall/omega-program 32 32 1 --threads 2 --offscreen 2 tests/nes/fleet/run.pads game-a.nes
 ```
 
 To open the directory browser, replace the image arguments with `--library DIRECTORY`. Jump by initial letter, move with the arrows or page keys, mark a set with Space and press Enter. With an empty set, Enter runs the highlighted item. Click the bracket column to toggle a mark, double-click a name to launch or use Play. The set repeats in directory sort order. For a multi-game archive specify the exact member on the command line.

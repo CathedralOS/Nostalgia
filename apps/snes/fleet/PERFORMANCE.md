@@ -2,6 +2,14 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Two-thread wall check
+
+The SDL2 wall ran 32 resident consoles with 32 previews, one repeated image and a two-thread cap including the caller. On the shared Windows host, F-Zero reached 17.339 FPS per preview after 1490 warm-up presentations. All 18 measured batches in the one-second sample missed 60 Hz. The p95 batch was 62.20 ms. The hidden accelerated window includes texture upload and presentation without speaker output. Visible compositor behavior and sustained capacity remain unmeasured in this check.
+
+```sh
+build/snes/wall/omega-program 32 32 1 --threads 2 --offscreen 1490 tests/snes/fleet/mute_city.sgc game.zip
+```
+
 ## Short serial active-play controls
 
 These runs test the [scene warm-up](README.md#independent-movies-and-repeatable-scenes) at the target board counts. The [island input](../../../tests/snes/island.sgc) changes from `0000` at field 2910 to `4100` at 2911. Each eight-field pass replays fields 2910–2917. One worker ran on logical CPU 2, first 32 boards with the full PPU picture and no SDL presentation, then 128 with pictures disconnected. Audio and controller polling remained active.

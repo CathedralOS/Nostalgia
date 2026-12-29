@@ -2,6 +2,14 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Two-thread wall check
+
+The SDL2 wall ran 32 resident consoles with 32 previews, one repeated image and a two-thread cap including the caller. On the shared Windows host, Contra reached 15.405 FPS per preview after 740 warm-up presentations. All 16 measured batches in the one-second sample missed 60 Hz. The p95 batch was 72.35 ms. The hidden accelerated window includes texture upload and presentation without speaker output. Visible compositor behavior and sustained capacity remain unmeasured in this check.
+
+```sh
+build/nes/wall/omega-program 32 32 1 --threads 2 --offscreen 740 tests/nes/fleet/run.pads game.nes
+```
+
 ## Short active-input checks with shared warm-up
 
 On the Windows host above, pin one fleet process to logical processor 6 and request one thread. These checks use Contra (U) with [run.pads](../../../tests/nes/fleet/run.pads), including held Right and B at the checkpoint. For each command, only one board executes the 740-field intro. Every board runs the entire untimed practice span, restores its own state, and then executes every timed field. The 32 rendered boards generate palette frames in memory. No window or GPU upload is involved.
