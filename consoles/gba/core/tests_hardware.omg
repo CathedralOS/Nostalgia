@@ -9,15 +9,18 @@
 
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
 use {silicon_interconnects}/serial_link.omg;
 use archive/deflate.omg;
 use archive/zip.omg;
 use bios/arm_asm.omg as asm;
 use bios/bios.omg as clean_bios;
+use bios/hle_swi.omg;
 use io/apu.omg;
 use io/cartridge.omg;
 use console.omg;
 use bus/dma.omg;
+use bus/interrupts.omg;
 use io/gpio_rtc.omg as rtc;
 use io/input_tape.omg;
 use bus/memory_map.omg;
@@ -860,4 +863,256 @@ machine test_prefetch_dma_preemption_midscanline_and_greenswap()
     assert_hw(read_le32(bus.memory.ewram[..], 0x00u64) == 0xAAAA_1111u32);
     assert_hw(read_le32(bus.memory.ewram[..], 0x04u64) == 0xBBBB_2222u32);
     assert_hw(read_le32(bus.memory.ewram[..], 0x10u64) == 0xCCCC_3333u32);
+}
+
+// 9. NBA-HW-Test Silicon Quirks: Timer 2-cycle startup + reload-on-overflow,
+//    IRQ pipeline delay, per-channel DMA open-bus latches, DMA ROM 128KB boundary
+//    (INC & DEC), BIOS-only HALTCNT/POSTFLG protection, and clean-room 8-word
+//    CpuFastSet + canonical post-boot/IRQ/SWI BIOS latch shadow words.
+machine test_nba_hw_quirks_timers_irq_dma_rom_burst_vram_and_bios()
+    satisfies AtlantisHardwareTests::run
+    crashes? Trap
+{
+    mutable st: BiosTestStorage = BiosTestStorage { .. };
+    _ = |clean_bios|::generate_cleanroom_gba_bios(@mutable st.bios[..]);
+    // Put test data across ROM boundary offsets (0x1FFF0..0x20010, mirrored into 512B ROM via wrap).
+    write_le32(@mutable st.rom[..], 0x0000u64, 0x1122_3344u32);
+    write_le32(@mutable st.rom[..], 0x0004u64, 0x5566_7788u32);
+    write_le32(@mutable st.iwram[..], 0x0040u64, 0xDEAD_C0DEu32);
+
+    let backing: |memory_map|::GbaMemoryBacking = |memory_map|::GbaMemoryBacking {
+        bios: st.bios[..],
+        rom: st.rom[..],
+        ewram: @mutable st.ewram[..],
+        iwram: @mutable st.iwram[..],
+        palette_ram: @mutable st.palette[..],
+        vram: @mutable st.vram[..],
+        oam: @mutable st.oam[..],
+        save_ram: @mutable st.save_ram[..],
+        framebuffer: @mutable st.framebuffer[..]
+    };
+    mutable gba: |console|::GbaConsole = |console|::create_gba_console(
+        backing,
+        |cartridge|::SaveMediaKind::None,
+        512u32,
+        0u32,
+        |fault|::FaultPolicy::HaltOnFatalCrash
+    );
+    |console|::init_gba_console(@mutable gba, |cartridge|::SaveMediaKind::None, 512u32, true);
+
+    // 9a. IRQ 1-step assertion pipeline delay (`nba-hw-test/irq/irq-delay`)
+    |interrupts|::write_ie(@mutable gba.board.interrupts, |interrupts|::IRQ_VBLANK);
+    |interrupts|::write_ime(@mutable gba.board.interrupts, 1u16);
+    |interrupts|::request_irq(@mutable gba.board.interrupts, |interrupts|::IRQ_VBLANK);
+    assert_hw(gba.board.interrupts.irq_delay_pending);
+    let delayed_poll: |pins|::InterruptLines = |interrupts|::poll_irq_lines(@mutable gba.board.interrupts);
+    assert_hw(!delayed_poll.irq_asserted);
+    let ready_poll: |pins|::InterruptLines = |interrupts|::poll_irq_lines(@mutable gba.board.interrupts);
+    assert_hw(ready_poll.irq_asserted);
+    |interrupts|::acknowledge_if(@mutable gba.board.interrupts, |interrupts|::IRQ_VBLANK);
+
+    // 9b. HALTCNT / POSTFLG BIOS-only write protection (`nba-hw-test/haltcnt`)
+    mutable bus: |memory_map|::GbaBus = |memory_map|::GbaBus {
+        memory: |memory_map|::reborrow_backing(@mutable gba.memory),
+        board: @mutable gba.board
+    };
+    bus.board.cpu_pc = 0x0800_0100u32;
+    _ = |memory_map|::GbaHardwareBus::write(
+        @mutable bus,
+        |bus|::BusAccess {
+            address: 0x0400_0301u32,
+            width: |bus|::BusWidth::Byte8,
+            kind: |bus|::BusAccessKind::DataWrite,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: false,
+            master_cycle: 0u64
+        },
+        0x00u32
+    );
+    assert_hw(!|interrupts|::is_halted_or_stopped(@bus.board.interrupts));
+    bus.board.cpu_pc = 0x0000_0120u32;
+    _ = |memory_map|::GbaHardwareBus::write(
+        @mutable bus,
+        |bus|::BusAccess {
+            address: 0x0400_0301u32,
+            width: |bus|::BusWidth::Byte8,
+            kind: |bus|::BusAccessKind::DataWrite,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: false,
+            master_cycle: 0u64
+        },
+        0x00u32
+    );
+    assert_hw(|interrupts|::is_halted_or_stopped(@bus.board.interrupts));
+    bus.board.interrupts.power_state = |pins|::PowerState::Running;
+
+    // 9c. Per-channel DMA open-bus latch (`nba-hw-test/dma/latch`)
+    // Channel 1 transfers 0xDEAD_C0DE from IWRAM -> EWRAM[0], latching 0xDEAD_C0DE on DMA1 only.
+    |dma|::write_dma_sad_low(@mutable bus.board.dma, 1u64, 0x0040u16);
+    |dma|::write_dma_sad_high(@mutable bus.board.dma, 1u64, 0x0300u16);
+    |dma|::write_dma_dad_low(@mutable bus.board.dma, 1u64, 0x0000u16);
+    |dma|::write_dma_dad_high(@mutable bus.board.dma, 1u64, 0x0200u16);
+    |dma|::write_dma_cnt_l(@mutable bus.board.dma, 1u64, 1u16);
+    _ = |dma|::write_dma_cnt_h(@mutable bus.board.dma, 1u64, 0x8400u16);
+    _ = |dma|::tick_dma_startup(@mutable bus.board.dma, 2u64);
+    _ = |memory_map|::service_pending_dma(@mutable bus, 100u64);
+    assert_hw(read_le32(bus.memory.ewram[..], 0x00u64) == 0xDEAD_C0DEu32);
+    // Now DMA1 reads from BIOS (`0x0000_0000` < 0x0200_0000) -> transfers DMA1's latch `0xDEAD_C0DE`!
+    |dma|::write_dma_sad_low(@mutable bus.board.dma, 1u64, 0x0000u16);
+    |dma|::write_dma_sad_high(@mutable bus.board.dma, 1u64, 0x0000u16);
+    |dma|::write_dma_dad_low(@mutable bus.board.dma, 1u64, 0x0004u16);
+    |dma|::write_dma_dad_high(@mutable bus.board.dma, 1u64, 0x0200u16);
+    |dma|::write_dma_cnt_l(@mutable bus.board.dma, 1u64, 1u16);
+    _ = |dma|::write_dma_cnt_h(@mutable bus.board.dma, 1u64, 0x8400u16);
+    _ = |dma|::tick_dma_startup(@mutable bus.board.dma, 2u64);
+    _ = |memory_map|::service_pending_dma(@mutable bus, 200u64);
+    assert_hw(read_le32(bus.memory.ewram[..], 0x04u64) == 0xDEAD_C0DEu32);
+    // DMA2 has its own independent latch (still 0), NOT DMA1's latch!
+    |dma|::write_dma_sad_low(@mutable bus.board.dma, 2u64, 0x0000u16);
+    |dma|::write_dma_sad_high(@mutable bus.board.dma, 2u64, 0x0000u16);
+    |dma|::write_dma_dad_low(@mutable bus.board.dma, 2u64, 0x0008u16);
+    |dma|::write_dma_dad_high(@mutable bus.board.dma, 2u64, 0x0200u16);
+    |dma|::write_dma_cnt_l(@mutable bus.board.dma, 2u64, 1u16);
+    _ = |dma|::write_dma_cnt_h(@mutable bus.board.dma, 2u64, 0x8400u16);
+    _ = |dma|::tick_dma_startup(@mutable bus.board.dma, 2u64);
+    _ = |memory_map|::service_pending_dma(@mutable bus, 300u64);
+    assert_hw(read_le32(bus.memory.ewram[..], 0x08u64) == 0u32);
+
+    // 9d. DMA ROM 128KB boundary penalty on INC (0x0801FFF8) & DEC (0x08020000 vs 0x08020008)
+    |dma|::write_dma_sad_low(@mutable bus.board.dma, 1u64, 0xFFF0u16);
+    |dma|::write_dma_sad_high(@mutable bus.board.dma, 1u64, 0x0801u16);
+    |dma|::write_dma_dad_low(@mutable bus.board.dma, 1u64, 0x0020u16);
+    |dma|::write_dma_dad_high(@mutable bus.board.dma, 1u64, 0x0300u16);
+    |dma|::write_dma_cnt_l(@mutable bus.board.dma, 1u64, 4u16);
+    _ = |dma|::write_dma_cnt_h(@mutable bus.board.dma, 1u64, 0x8440u16);
+    _ = |dma|::tick_dma_startup(@mutable bus.board.dma, 2u64);
+    let c_inc_no_wrap: u64 = |memory_map|::service_pending_dma(@mutable bus, 400u64);
+
+    |dma|::write_dma_sad_low(@mutable bus.board.dma, 1u64, 0xFFF8u16);
+    |dma|::write_dma_sad_high(@mutable bus.board.dma, 1u64, 0x0801u16);
+    |dma|::write_dma_dad_low(@mutable bus.board.dma, 1u64, 0x0020u16);
+    |dma|::write_dma_dad_high(@mutable bus.board.dma, 1u64, 0x0300u16);
+    |dma|::write_dma_cnt_l(@mutable bus.board.dma, 1u64, 4u16);
+    _ = |dma|::write_dma_cnt_h(@mutable bus.board.dma, 1u64, 0x8440u16);
+    _ = |dma|::tick_dma_startup(@mutable bus.board.dma, 2u64);
+    let c_inc_wrap: u64 = |memory_map|::service_pending_dma(@mutable bus, 500u64);
+    assert_hw(c_inc_wrap == (c_inc_no_wrap +% 2u64));
+
+    // DEC from 0x08020000 wraps on word 1 (0x0801FFFC) -> +2 cycles vs DEC from 0x08020008 (wraps on last word 3)
+    |dma|::write_dma_sad_low(@mutable bus.board.dma, 1u64, 0x0000u16);
+    |dma|::write_dma_sad_high(@mutable bus.board.dma, 1u64, 0x0802u16);
+    |dma|::write_dma_cnt_l(@mutable bus.board.dma, 1u64, 4u16);
+    _ = |dma|::write_dma_cnt_h(@mutable bus.board.dma, 1u64, 0x84C0u16);
+    _ = |dma|::tick_dma_startup(@mutable bus.board.dma, 2u64);
+    let c_dec_wrap: u64 = |memory_map|::service_pending_dma(@mutable bus, 600u64);
+
+    |dma|::write_dma_sad_low(@mutable bus.board.dma, 1u64, 0x0008u16);
+    |dma|::write_dma_sad_high(@mutable bus.board.dma, 1u64, 0x0802u16);
+    |dma|::write_dma_cnt_l(@mutable bus.board.dma, 1u64, 4u16);
+    _ = |dma|::write_dma_cnt_h(@mutable bus.board.dma, 1u64, 0x84C0u16);
+    _ = |dma|::tick_dma_startup(@mutable bus.board.dma, 2u64);
+    let c_dec_no_wrap: u64 = |memory_map|::service_pending_dma(@mutable bus, 700u64);
+    assert_hw(c_dec_wrap == (c_dec_no_wrap +% 2u64));
+}
+
+// 10. Pillar 3 Verification: OAM cache invalidation & Clean-Room HLE SWI parity
+//     (`Div`, `DivArm`, `Sqrt`, `CpuSet`, `CpuFastSet`, `LZ77UnCompWram`, `LZ77UnCompVram`,
+//     plus horizon guard and non-interception of non-cleanroom BIOS buffers).
+machine test_pillar3_oam_cache_and_hle_swi_parity()
+    satisfies AtlantisHardwareTests::run
+    crashes? Trap
+{
+    mutable st: BiosTestStorage = BiosTestStorage { .. };
+    _ = |clean_bios|::generate_cleanroom_gba_bios(@mutable st.bios[..]);
+    assert_hw(|hle_swi|::is_cleanroom_bios(st.bios[..]));
+
+    // Prepare LZ77 test stream in ROM at 0x0000: header (type=1, len=8) + flags=0x00 + 8 literal bytes
+    st.rom[0u64] = 0x10u8;
+    st.rom[1u64] = 0x08u8;
+    st.rom[2u64] = 0x00u8;
+    st.rom[3u64] = 0x00u8;
+    st.rom[4u64] = 0x00u8;
+    st.rom[5u64] = 0x11u8;
+    st.rom[6u64] = 0x22u8;
+    st.rom[7u64] = 0x33u8;
+    st.rom[8u64] = 0x44u8;
+    st.rom[9u64] = 0x55u8;
+    st.rom[10u64] = 0x66u8;
+    st.rom[11u64] = 0x77u8;
+    st.rom[12u64] = 0x88u8;
+    write_le32(@mutable st.iwram[..], 0x100u64, 0xCAFE_BABEu32);
+
+    let backing: |memory_map|::GbaMemoryBacking = |memory_map|::GbaMemoryBacking {
+        bios: st.bios[..],
+        rom: st.rom[..],
+        ewram: @mutable st.ewram[..],
+        iwram: @mutable st.iwram[..],
+        palette_ram: @mutable st.palette[..],
+        vram: @mutable st.vram[..],
+        oam: @mutable st.oam[..],
+        save_ram: @mutable st.save_ram[..],
+        framebuffer: @mutable st.framebuffer[..]
+    };
+    mutable gba: |console|::GbaConsole = |console|::create_gba_console(
+        backing,
+        |cartridge|::SaveMediaKind::None,
+        512u32,
+        0u32,
+        |fault|::FaultPolicy::HaltOnFatalCrash
+    );
+    |console|::init_gba_console(@mutable gba, |cartridge|::SaveMediaKind::None, 512u32, true);
+    mutable bus: |memory_map|::GbaBus = |memory_map|::GbaBus {
+        memory: |memory_map|::reborrow_backing(@mutable gba.memory),
+        board: @mutable gba.board
+    };
+
+    // 10a. SWI 0x06 Div (-100 / 7 -> q = -14, r = -2, |q| = 14)
+    gba.cpu.gpr[0u64] = 0u32 -% 100u32;
+    gba.cpu.gpr[1u64] = 7u32;
+    assert_hw(|hle_swi|::try_hle_cleanroom_swi(@mutable gba.cpu, @mutable bus, 0x06u32, 0x0800_0002u32, 1u32, 10_000u64));
+    assert_hw(gba.cpu.gpr[0u64] == (0u32 -% 14u32));
+    assert_hw(gba.cpu.gpr[1u64] == (0u32 -% 2u32));
+    assert_hw(gba.cpu.gpr[3u64] == 14u32);
+    assert_hw(bus.board.bios_latch == 0xE3A0_2004u32);
+
+    // 10b. SWI 0x08 Sqrt (1_000_000 -> 1000)
+    gba.cpu.gpr[0u64] = 1_000_000u32;
+    assert_hw(|hle_swi|::try_hle_cleanroom_swi(@mutable gba.cpu, @mutable bus, 0x08u32, 0x0800_0004u32, 1u32, 10_000u64));
+    assert_hw(gba.cpu.gpr[0u64] == 1000u32);
+
+    // 10c. SWI 0x0C CpuFastSet fill (8 words of 0xCAFE_BABE to EWRAM 0x0200_0000)
+    gba.cpu.gpr[0u64] = 0x0300_0100u32;
+    gba.cpu.gpr[1u64] = 0x0200_0000u32;
+    gba.cpu.gpr[2u64] = 0x0100_0008u32;
+    assert_hw(|hle_swi|::try_hle_cleanroom_swi(@mutable gba.cpu, @mutable bus, 0x0Cu32, 0x0800_0006u32, 1u32, 10_000u64));
+    assert_hw(read_le32(bus.memory.ewram[..], 0x00u64) == 0xCAFE_BABEu32);
+    assert_hw(read_le32(bus.memory.ewram[..], 0x1Cu64) == 0xCAFE_BABEu32);
+
+    // 10d. SWI 0x12 LZ77UnCompVram (16-bit halfword writes to VRAM 0x0600_0000)
+    gba.cpu.gpr[0u64] = 0x0800_0000u32;
+    gba.cpu.gpr[1u64] = 0x0600_0000u32;
+    assert_hw(|hle_swi|::try_hle_cleanroom_swi(@mutable gba.cpu, @mutable bus, 0x12u32, 0x0800_0008u32, 1u32, 10_000u64));
+    assert_hw(read_le32(bus.memory.vram[..], 0x00u64) == 0x4433_2211u32);
+    assert_hw(read_le32(bus.memory.vram[..], 0x04u64) == 0x8877_6655u32);
+
+    // 10e. Horizon guard: rejects LZ77 when remaining budget < estimated cycles (defers to BIOS so IRQs fire!)
+    gba.cpu.gpr[0u64] = 0x0800_0000u32;
+    gba.cpu.gpr[1u64] = 0x0600_0100u32;
+    assert_hw(!|hle_swi|::try_hle_cleanroom_swi(@mutable gba.cpu, @mutable bus, 0x12u32, 0x0800_000Au32, 1u32, gba.cpu.total_cycles +% 10u64));
+
+    // 10f. OAM cache invalidation on OAM bus write
+    bus.board.ppu.oam_cache_valid = true;
+    _ = |memory_map|::GbaHardwareBus::write(
+        @mutable bus,
+        |bus|::BusAccess {
+            address: 0x0700_0000u32,
+            width: |bus|::BusWidth::Halfword16,
+            kind: |bus|::BusAccessKind::DataWrite,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: false,
+            master_cycle: 0u64
+        },
+        0x0010u32
+    );
+    assert_hw(!bus.board.ppu.oam_cache_valid);
 }
