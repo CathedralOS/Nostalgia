@@ -374,19 +374,26 @@ A branch to the synthetic return address `0x800F7FF0` completes the call only af
 
 Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. Guest handlers cannot reschedule. The trampoline does not construct a BIOS exception frame. Firmware slots other than the two SIF routines and Deci2Call remain outside this profile.
 
-## Idle Graphics Interface
+## Graphics Interface and PATH3
 
 The [GIF control block](core/gif.omg) accepts aligned 32-bit data accesses through physical, KSEG0 and KSEG1 addresses. Save `ps2.gif` with the console. The register directions, bit positions and initial status follow the [EE User's Manual v6.0, section 7.6, pp. 161–165](https://studylib.net/doc/25813272/emotion-engine-user-s-manual), [gsKit](https://github.com/ps2dev/gsKit/blob/19e43bcfb40a1ab76feab170385334122e0fe648/ee/gs/include/gsInit.h#L471-L502) and [PS2tek](https://psi-rockin.github.io/ps2tek/#gifio).
 
-| Address | Access | Idle behavior |
+| Address | Access | Behavior |
 | --- | --- | --- |
 | `0x10003000` GIF_CTRL | Write | Bit 0 resets GIF. Bit 3 pauses transfer, and clearing it resumes. |
 | `0x10003010` GIF_MODE | Write | Bit 0 masks PATH3 and bit 2 selects intermittent mode. A write replaces both settings. |
-| `0x10003020` GIF_STAT | Read | Bits 0, 2 and 3 report M3R, IMT and PSE respectively. All start clear. |
+| `0x10003020` GIF_STAT | Read | Bits 0, 2 and 3 report M3R, IMT and PSE. Bit 6 reports queued PATH3 data. Bits 9–11 report OPH and APATH. Bits 24–28 count buffered quadwords. |
+| `0x10006000` GIF FIFO | Write | One aligned 128-bit SQ or SQC2 transaction. |
 
-The idle profile has no active or queued paths, VIF MASKP3 command or FIFO data. Mask and pause changes apply at the write. A simultaneous reset and pause restores the initial state, following PCSX2's [control dispatch](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/HwWrite.cpp#L82-L106) and [register reset](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Gif_Unit.h#L523-L552). GIF reset leaves both VIFs, the GS display and its line clock intact. Reserved control bits, unsupported widths, debug tags, counters, FIFO transfers and direction reversals remain unsupported. No graphics transfer, DMA completion or interrupt is generated.
+The [EE bus](core/memory_map.omg) accepts the FIFO at the physical address and its two supervisor aliases. A rejected write leaves both the decoder and GS unchanged. GIF reset drops any buffered data and current packet, preserving both VIFs, GS state and line timing. A simultaneous reset and pause restores the initial state, following PCSX2's [control dispatch](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/HwWrite.cpp#L82-L106) and [register reset](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Gif_Unit.h#L523-L552).
 
-[Guest tests](tests/gif_tests.omg) compare split execution to an uninterrupted run and check status, aliases, fault boundaries and reset isolation. With matching local NVM, SCPH-39001 advanced from the GIF_CTRL write after 32,956,634 retired EE instructions to an SQ at `0x8000D464` targeting the GIF FIFO at `0x10006000` after 32,956,654. The board rejects that store before either half reaches the device. This establishes register setup only.
+This is a synchronous single-path model. An open packet owns PATH3 through EOP, including gaps between CPU writes. A mask requested mid-packet starts holding data at EOP. Pause takes effect immediately. A paused or masked path buffers up to [16 quadwords](https://psi-rockin.github.io/ps2tek/#gifpath3masking). A full queue faults instead of simulating a bus stall. A release drains queued data in order, staging the changes until the entire eligible prefix succeeds. An unsupported queued operation faults the release and leaves the queue intact. Timing within a transfer, other paths, GIF DMA, debug registers and interrupts remain open.
+
+The [decoder](core/gif/path3.omg) follows the [EE User's Manual, sections 7.2–7.4](https://studylib.net/doc/25813272/emotion-engine-user-s-manual). It tracks NLOOP, NREG, descriptor position, EOP and packed Q across calls. PACKED supports PRE, PRIM, RGBA, STQ, UV, TEX0, CLAMP, FOG, A+D and NOP. REGLIST consumes the lower then upper doubleword, treats A+D as NOP, ignores PRE and drops the last half on an odd count. A zero-loop tag outputs no registers. Either unsupported half rejects the entire quadword.
+
+Checkpoint `ps2.display.drawing` with `ps2.gif`. The [GS setup registers](core/gif/drawing.omg) retain raw words at their [GS indices](https://psi-rockin.github.io/ps2tek/#gsregisterlist), merge TEX2 into TEX0 and select primitive attributes via PRMODECONT. TEXFLUSH has no cached data to invalidate. [TRXDIR](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/GS/GSState.cpp#L2131-L2153) can arm a host upload by capturing the buffer, coordinates and extent or deactivate it. Vertex kicks, palette loads, local copies, readback, HWREG, IMAGE and GS events remain unsupported. No pixels are transferred or rasterized.
+
+[Control tests](tests/gif_tests.omg) and [PATH3 programs](tests/path3_tests.omg) cover aliases, permissions, replay, packet boundaries, queue capacity, atomic failures and reset isolation. With matching local NVM, SCPH-39001 issued the first FIFO store after 32,956,654 retired EE instructions. The decoder consumed one tag and 44 A+D register writes. The last armed a host upload with a zero extent. The next stop on this revision was a byte read from `0xBF80146E` at `0x8000C074` after 33,047,200 instructions.
 
 ## GS timing setup
 
@@ -404,7 +411,7 @@ Use `sample(@console.display.mixer, local_memory, x, y)` for one progressive ras
 
 PSMCT32 and PSMCT24 share the [64 by 32 page layout](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/GS/GSTables.cpp). The base is measured in 8 KiB pages and the pitch in 64-pixel units. Page addresses wrap within 4 MiB. A missing sampled word, zero stride or unsupported active format returns an invalid pixel. This also applies to an unsupported CRT mode or a request for pixel alpha from a 24-bit first circuit.
 
-The RGB result uses red in bits 0–7. Circuit one blends over circuit two or the background. The fixed coefficient uses all eight ALP bits. The pixel coefficient doubles stored alpha and saturates at 255, following the [reference compositor](https://github.com/PCSX2/pcsx2/blob/master/bin/resources/shaders/vulkan/merge.glsl). Color components round to nearest after division by 255. This rounding is a model choice. AMOD is retained for output alpha and has no effect on RGB. Interlaced field scheduling, feedback writes, GIF transfer and rasterization remain open. The sampler is independent of the line clock.
+The RGB result uses red in bits 0–7. Circuit one blends over circuit two or the background. The fixed coefficient uses all eight ALP bits. The pixel coefficient doubles stored alpha and saturates at 255, following the [reference compositor](https://github.com/PCSX2/pcsx2/blob/master/bin/resources/shaders/vulkan/merge.glsl). Color components round to nearest after division by 255. This rounding is a model choice. AMOD is retained for output alpha and has no effect on RGB. Interlaced field scheduling, feedback writes, image transfer and rasterization remain open. The sampler is independent of the line clock.
 
 [Display tests](tests/gs_tests.omg) check shared HBlank phase, clock changes, suspension, wraparound, reset, fault and retry, and guest loads on either side of a line boundary across split budgets. With Silicon `861052b` and a one-million-step budget, the reset probe reached an unmapped halfword write at `0xBF801472` for 17 of 20 local ROM0 images. The other three stopped on `SWC1` (`0xE7AC00B8`). These are firmware execution boundaries. The synthetic tests establish the HBlank clock behavior independently of those traces.
 
