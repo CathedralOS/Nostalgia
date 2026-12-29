@@ -21,7 +21,31 @@ Compare the ordered slot lines between runs with identical **frame counts**. The
 
 RAM and picture fingerprints are FNV-1a over CPU RAM and palette indices. They detect divergence in those bytes. They do not verify the entire machine, image correctness or active gameplay. A rejected image or jam fails the run with status 3 after other slots have advanced. A worker startup shortfall also fails the run. Invalid arguments and allocation failures return 2 and 4 respectively.
 
-Use `--scene WARMUP SPAN INPUT` in place of `--bench WARMUP INPUT` to repeat an exact section of a movie. Supply a single cartridge. All boards advance through warm-up and one practice pass. Each pass then begins from the same saved starting state and input position. Every board executes its own CPU, video and sound hardware. The timed interval includes subsequent restores. The slot reports show the final movie position and the summary counts all measured steps. For a component breakdown use `--profile WARMUP` on one NTSC console and one thread, with a frame count in place of seconds. See [examples and caveats](PERFORMANCE.md).
+## Independent input and mixed scenes
+
+Use a `.pads` path or `-` for neutral input in the INPUT position. To supply more than one track, replace INPUT with `--movies N` and exactly N scripts. Options such as `--render` follow the scripts. Provide at most one track and one image argument per board. A single script still broadcasts to every slot. The [input reader](../boards/inputs.omg) validates all files before opening the cartridge images. Scripts must be nonempty and shorter than 2,097,680 bytes.
+
+```sh
+build/nes/fleet/omega-program 8 26 1 --run 0 --movies 3 a.pads b.pads - --render 4 contra.nes mario3.nes
+build/nes/fleet/omega-program 8 1 1 --scene 18 8 --movies 3 a.pads b.pads - --render 4 contra.nes mario3.nes
+```
+
+Images and tracks cycle independently. Slot i receives image `i % image_count` and track `i % N`. Each script has a separate two-port cursor. The [coordinator](../boards/workload.omg) chooses the shortest remaining input run across all tracks and caps it at the requested quantum when positive. It publishes changed controller values to the affected slots before releasing workers. A finished track releases both ports and ceases to constrain the batch.
+
+Use `--scene WARMUP SPAN INPUT` in place of `--bench WARMUP INPUT` to repeat an exact range of frames. All boards advance through warm-up and one practice pass. The [scene runner](../boards/scene.omg) saves one starting checkpoint per distinct image and track pairing and one cursor per script. The eight boards in the example share six checkpoints. Restoring a checkpoint in the middle of a held button also restores the remaining duration and current controller mask. Every board executes its own CPU, video and sound hardware. The timed interval includes subsequent restores. The slot reports show the final movie position and the summary counts all measured steps. For a component breakdown use `--profile WARMUP` on one NTSC console and one thread, with a frame count in place of seconds. See [examples and caveats](PERFORMANCE.md).
+
+### Replay regression checks
+
+Run `omega build --offline --compare-tests --build-dir build/nes/boards apps/nes/boards/build.omg` for [boundary, checkpoint and malformed input tests](../boards/workload_tests.omg). To reproduce the examples, use the following input rows in order. Each cell represents a separate line.
+
+| a.pads | b.pads |
+| --- | --- |
+| `5 0102` | `2 04` |
+| `3 80` | `4 08` |
+| `14 04` | `15 80` |
+| `7 8008` | `2 08` |
+
+On Windows x86-64 the two scripts and neutral input gave six distinct single-board observations across Contra (U) and Super Mario Bros 3 (U). With a single thread and a barrier after every frame, 32 rendered boards and 128 headless boards each matched their corresponding controls at frame 14. At frame 26, eight boards matched single-board controls at quanta 0 and 1 with one thread and quantum 3 with two threads. The repeated scene matched uninterrupted playback at the same final frame. Comparisons covered CPU position and cycles, polls, audio sample count, memory, status, PCM and available pictures. These short runs verify replay routing and do not establish sustained real-time capacity or gameplay.
 
 ## Differential audit
 
