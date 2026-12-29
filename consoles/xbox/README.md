@@ -209,19 +209,33 @@ This follows [nxdk clear methods and masks](https://github.com/XboxDev/nxdk/blob
 
 ### NV097 immediate triangles
 
-[Triangle commands](core/nv2a/triangle.omg) use the same color DMA object, zero-origin clip rectangle and pitched A8R8G8B8 target as clears. The guest explicitly selects all four color writes and smooth shading, then sends triangle lists, strips or fans between BEGIN and END. The command subset follows the [nxdk register definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h) and [xemu immediate vertex handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2616-L2641).
+[Triangle commands](core/nv2a/triangle.omg) use the same color DMA object, zero-origin clip rectangle and pitched A8R8G8B8 target as clears. The guest explicitly selects a color mask and smooth shading, then sends triangle lists, strips or fans between BEGIN and END. The command subset follows the [nxdk register definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h) and [xemu immediate vertex handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2616-L2641).
 
 | Method | Supported values |
 | --- | --- |
-| `0x0358` SET_COLOR_MASK | `0x01010101` enables all channels |
+| `0x0358` SET_COLOR_MASK | Bits 0, 8, 16 and 24 enable blue, green, red and alpha individually |
 | `0x037C` SET_SHADE_MODE | `0x1D01` selects smooth interpolation |
 | `0x17FC` SET_BEGIN_END | 5 begins TRIANGLES, 6 TRIANGLE_STRIP, 7 TRIANGLE_FAN, 0 ends |
 | `0x156C` SET_DIFFUSE_COLOR4UB or `0x194C` SET_VERTEX_DATA4UB slot 3 | Latch R, G, B, A in low-to-high byte order |
 | `0x1900` SET_VERTEX_DATA2S slot 0 | Signed X in low 16 bits and signed Y in high 16 bits, Z=0 and W=1. Emit a vertex with the latched diffuse color. |
 
-The synthetic pipeline assumes screen-space positions and direct diffuse output. It omits transforms, shader execution, combiner programming, culling, texturing and blending. Integer pixel centers and top-left ownership follow the [Direct3D rasterization convention](https://learn.microsoft.com/en-us/windows/win32/direct3d9/rasterization-rules). Signed edge functions normalize winding. The model interpolates RGBA using integer barycentric weights and rounds each channel to nearest with ties up. Pixel rules, rounding and timing await hardware comparison.
+The synthetic pipeline assumes screen-space positions and direct diffuse output. It omits transforms, shader execution, combiner programming, culling and texturing. Integer pixel centers and top-left ownership follow the [Direct3D rasterization convention](https://learn.microsoft.com/en-us/windows/win32/direct3d9/rasterization-rules). Signed edge functions normalize winding. The model interpolates RGBA using integer barycentric weights and rounds each channel to nearest with ties up. Pixel rules, rounding and timing await hardware comparison.
 
 The clipped bounding box must fit writable DMA, RAM and caller backing before the first sample. This conservative check includes uncovered corners. Degenerate and fully clipped primitives produce no stores. Each vertex completing a triangle holds the FIFO head for one eligible tick per bounding-box sample. Unsupported setup, incomplete groups at END and invalid targets retain the failing entry with a diagnostic. [Tests](tests/triangle.omg) check both windings, a shared diagonal, signed clipping, empty primitives, pitch padding and recovery after extending a short DMA object.
+
+### NV097 alpha test and blending
+
+[Fragment processing](core/nv2a/fragment.omg) snapshots the controls for each triangle. Failed alpha comparisons discard the sample before any depth writes. A passing depth test may update Z even if the color mask is zero. Enabled color channels receive the blend result and the others keep their previous values. These draw controls do not affect clears.
+
+| Method | Supported values |
+| --- | --- |
+| `0x0300`, `0x0304` | Alpha test and blending each accept 0 or 1 and start disabled |
+| `0x033C`, `0x0340` | Compare interpolated alpha against the 8-bit reference using the same functions as depth. Program the function before drawing. |
+| `0x0344`, `0x0348` | Source and destination factors support ZERO, ONE, source, destination and constant colors or alphas and their complements. SRC_ALPHA_SATURATE is supported on the source only. |
+| `0x034C` | A8R8G8B8 constant color |
+| `0x0350` | ADD, SUBTRACT, REVERSE_SUBTRACT, MIN and MAX. Set both factors and the equation before drawing with blending enabled. |
+
+Method encodings follow [nxdk](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h#L220-L306). The model follows xemu’s [alpha discard](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/glsl/psh.c#L1424-L1446) and [OpenGL blend and mask setup](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/gl/draw.c#L128-L176). The reference and constant start at zero. MIN and MAX compare unweighted channels. Other equations combine two byte products, clamp to 0–65025, divide by 255 and round to nearest. Signed equations and destination saturation stall the draw setup. Precision and reset defaults await hardware comparison.
 
 ### NV097 Z16 depth tests
 
