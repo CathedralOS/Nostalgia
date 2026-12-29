@@ -125,7 +125,17 @@ Nonzero hardware delay, reversed word order or a rejected descriptor list return
 
 Provide 2 MiB of caller-owned wave memory alongside RAM and VRAM by calling `run_with_memory(@mutable dc, ram, vram, wave, limit)`. Include all three slices in a checkpoint. The two earlier entry points leave wave memory unbacked. The SH-4 can access the linear wave memory window at physical addresses `0x00800000–0x009FFFFF`.
 
-The [G2 controller](core/g2.omg) retains four channels of 32-byte aligned address and length settings. Channel zero supports both directions of CPU-initiated transfer between backed Area 3 RAM and wave memory within the configured address range. Transfers complete at the instruction boundary. A one-shot transfer clears enable. Completion sets Holly normal bit 15. Unsupported endpoints, enabled expansion channel starts, suspension, automatic triggers, zero lengths and invalid ranges stop a requested transfer without partial copies or completion. The model omits DMA bus latency, hardware error signaling, concurrent transfers, sound CPU execution and audio output.
+The [G2 controller](core/g2.omg) retains four channels of 32-byte aligned address and length settings. Channel zero supports transfers between backed Area 3 RAM and wave memory within the configured address range. In the existing ADTSEL zero profile either direction completes at the starting instruction. A one-shot transfer clears enable. Completion sets Holly normal bit 15. Unsupported endpoints, enabled expansion channel starts, automatic triggers, zero lengths and invalid ranges stop before transferring data.
+
+### FIFO-controlled AICA uploads
+
+ADTSEL 5 enables [FIFO-controlled wave DMA](core/wave_dma.omg) from system RAM to wave memory. Set SB_G2APRO and the channel zero addresses, length, direction and trigger while disabled, enable with SB_ADEN and write one to SB_ADST. The model uses the bandwidth limit of a 25 MHz, 16-bit bus to schedule 32 bytes every 128 nominal 200 MHz CPU ticks. Each burst reads its own source bytes at the scheduled edge. When retiring an instruction reaches the last edge, the data and interrupt are already visible at that budget boundary.
+
+SB_ADST reads one while a transfer is pending. Read the current device address, root address and remaining length at `0xA05F78C0`, `0xA05F78C4` and `0xA05F78C8`. These return the programmed values when idle. Write one to SB_ADSUSP to suspend or zero to resume. Read bit 4 for stopped status and bit 5 for the transfer request. Clearing SB_ADEN cancels the pending upload without posting completion. The model rejects changes to active channel registers other than suspend and disable.
+
+The AICA FIFO starts empty. To model an unavailable receiver, set `board.system.aica_fifo_busy` at a guest clock boundary. This raises SB_FFST bit zero and prevents transfer. Returning to empty or releasing suspension restarts a full burst interval. Save the console, RAM and wave contents together. Missing backing at a due edge returns `WaveDmaFault`. Retry with the restored backing to finish that burst before the next instruction. [Guest tests](tests/wave.omg) cover status polling, partial progress, pin changes, suspension, cancellation, retry and replay.
+
+This timing model excludes G2 arbitration, wait states, ARM execution and sound synthesis. The receiver stays ready unless the caller drives the pin. Illegal DMA programming stops explicitly without modeling all hardware error interrupts.
 
 ### AICA real-time clock
 
