@@ -2,6 +2,26 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Color windows during active play
+
+A counter build observed 35,840 fully lit rows with color-window controls enabled during F-Zero fields 1491–1650. On row 144 of the last field, the window's left endpoint was 1 and its right endpoint was 0. CGWSEL was `0x10`, confining math to this empty window. [Output](../../../consoles/snes/core/raster/output.omg) now copies main-screen colors directly on narrow full-brightness rows when clipping is disabled and no dot can use color math. Partial intervals keep the per-dot mixer. World’s 24,640 lit rows in fields 2851–2960 had color-window controls disabled.
+
+Compare `d1ab3fb` (A) and the new output path (B), both without counters, with Silicon `729437f`. Four pairs used one board, one worker and logical CPU 6. F-Zero ran AB, BA, BA, AB and World used the reverse order. Times are arithmetic means in milliseconds per active field after warm-up. Isolated probes start with a copy of the board and omit CPU writes, so their times cannot be added to estimate total cost.
+
+~~~sh
+build/snes/fleet/omega-program 1 160 1 --profile 1490 --render 1 tests/snes/fleet/mute_city.sgc f-zero.zip
+build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 1 tests/snes/island.sgc world.zip
+~~~
+
+| Replay | Full board A / B | Isolated video and clocks A / B | Isolated audio A / B |
+| --- | ---: | ---: | ---: |
+| F-Zero (USA) | 1.876 / 1.732 | 1.157 / 0.898 | 0.327 / 0.320 |
+| Super Mario World (USA) | 1.431 / 1.448 | 0.845 / 0.839 | 0.280 / 0.275 |
+
+F-Zero was faster in all four active windows, averaging 7.7% less full-board time and 22.4% less isolated video and clock time. World was faster twice and slower twice, averaging 1.2% more full-board time. These short, shared-host samples do not predict sustained 32-board performance. Headless execution already omits the output stage.
+
+Each replay matched its fixed-length rendered `--reference` on PC, master clock, input polls, audio count, cumulative PCM, memory and picture. The [synthetic raster comparison](../../../tests/snes/raster/README.md#comparing-two-renderers) matched the baseline digest across 32,768 rows.
+
 ## Read-only polling loops
 
 The [field runner](../../../consoles/snes/core/console.omg) on fixed-map boards uses a repeated PC as a hint to observe two more instructions through Silicon. Repetition requires the whole CPU state and the bus data latch to return to their initial values. Every write and every read outside the quiet storage path cancels observation. DMA, interrupt, controller, arithmetic and cartridge activity can also veto it. The runner advances by whole iterations and charges every instruction to the field budget. The [clock limit](../../../consoles/snes/core/timing.omg) leaves the next hardware edge to the normal sequencer. Single stepping and `--reference` playback never combine instructions.
