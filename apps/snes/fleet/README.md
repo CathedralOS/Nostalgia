@@ -27,7 +27,13 @@ build/snes/fleet/omega-program 8 1 1 --scene 4 3 --render 4 --movies 3 - tests/s
 
 In the first command, slots 0 and 2 receive neutral input. Slots 1 and 3 use the tape's 32,076 Hz audio clock. Each pair contains one rendered and one headless board. Compare frames, PC, master ticks, controller polls, sample pairs, PCM and memory within each pair. The picture digest is present only for the rendered board. A tape's power events, EOF and parse failures affect only the slots following that tape.
 
-Use `--scene WARMUP SPAN` in place of `--bench WARMUP` to repeat a field range across the fleet. All boards advance through warm-up and one practice pass. Each pass then restores one checkpoint per distinct cartridge and movie pairing. The second command uses six checkpoints for eight boards. Repeated pairs share a checkpoint while each board retains its own display policy. Every board executes its own CPU, video and sound hardware. The timed interval includes subsequent restores. The slot reports show the final movie position and the summary counts all measured steps. For a component breakdown use `--profile WARMUP` on one NTSC console and one thread, with a frame count in place of seconds. See [examples and caveats](PERFORMANCE.md).
+Use `--scene WARMUP SPAN` in place of `--bench WARMUP` to repeat a field range across the fleet. One board per cartridge and movie argument pair advances through warm-up. The second command warms six boards for four fields each. It saves six checkpoints and copies the first two into slots six and seven. Pairing uses argument positions, so specifying a file twice creates distinct entries even when the bytes are identical.
+
+Each slot keeps its ROM, movie, decoder and display policy. The first occurrence of a pair has a connected display whenever any copy of it renders, since `--render` connects a prefix. The checkpoint includes CPU, RAM, PPU, audio, input state, movie cursor and cumulative PCM digest. All boards execute a full practice pass, then rewind before timing. Each timed step advances every board independently by one field. Restoring all boards at later loop boundaries counts toward the next measured step.
+
+A successful scene reports `checkpoints` and `setup_ticks` separately. Setup covers checkpoint allocation, warm-up, copies, practice and the initial rewind. It excludes media loading, board placement, worker creation, final reports and teardown. Divide either tick count by `hz` for seconds. The fields of work are reported separately as `warmup_board_fields`, `practice_board_fields` and `measured_board_fields`. The last is `measured` times the board count. Each slot reports its final movie position, which can be earlier than the end of the span.
+
+For a component breakdown use `--profile WARMUP` on one NTSC console and one thread, with a frame count in place of seconds. See [examples and caveats](PERFORMANCE.md).
 
 ## Differential audit
 
@@ -127,6 +133,7 @@ Run `omega build --offline --compare-tests --build-dir build/snes/boards apps/sn
 * A single thread ran three fields with 32 rendered boards and again with 128 headless boards. Every slot matched a standalone run on the corresponding track, using neutral input and `clock.sgc`. The rendering check covered all 32 offscreen pictures.
 * Six boards shared three movies including a power cycle at field four. One-thread runs at quanta 1 and 3 and a two-thread run at quantum 0 matched all three single-board controls after seven fields. A separate malformed track stopped its two slots while both healthy slots finished.
 * An eight-board, two-game, three-track scene repeated fields 5–7 for one second on one thread. The final field was six. All eight slot summaries and four pictures matched an uninterrupted six-field run. A separate single-track scene matched its standalone control.
+* With shared warm-up, a 14-board scene repeated fields 5–7 with seven displays connected, two games and three tracks. Six checkpoints took 24 warm-up board-fields. Practice ran 42 board-fields and the 47 measured steps ran 658. At field six all slot reports matched uninterrupted runs before and after the change. A zero-warm-up scene also matched its fixed control. A malformed warm-up movie returned exit code 3 without throughput figures.
 
 These are short correctness checks. Sustained real-time capacity and gameplay require separate measurements.
 

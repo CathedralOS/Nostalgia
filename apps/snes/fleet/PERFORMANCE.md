@@ -2,6 +2,25 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Short serial active-play controls
+
+These runs test the [scene warm-up](README.md#independent-movies-and-repeatable-scenes) at the target board counts. The [island input](../../../tests/snes/island.sgc) changes from `0000` at field 2910 to `4100` at 2911. Each eight-field pass replays fields 2910–2917. One worker ran on logical CPU 2, first 32 boards with the full PPU picture and no SDL presentation, then 128 with pictures disconnected. Audio and controller polling remained active.
+
+~~~sh
+build/snes/fleet/omega-program 32 2 1 --scene 2909 8 --render 32 tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 128 2 1 --scene 2909 8 --render 0 tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 1 2915 1 1 --render 1 --reference tests/snes/island.sgc world.zip
+~~~
+
+Each scene used one checkpoint. The 2909 warm-up board-fields replaced 93,088 or 372,352 when every board warmed separately. Setup includes one complete practice pass and rewind. Every measured step ran the entire fleet. Loop rewinds after timing started are included in measured seconds. Whole-process wall time also includes startup, media access, observation and shutdown.
+
+| Boards | Setup s | Practice board-fields | Measured s | Measured board-fields | Whole process s | FPS each | Misses / steps |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 rendered | 10.762 | 256 | 2.002 | 704 | 18.139 | 10.986 | 22 / 22 |
+| 128 headless | 4.130 | 1024 | 2.036 | 1792 | 8.030 | 6.877 | 14 / 14 |
+
+Both runs ended six steps into a pass at field 2915. For a repeat, use the actual final field from the slot reports as the length of the uninterrupted reference. Every slot agreed with its reference on PC, master clock, 2530 polls, 1,552,110 stereo sample pairs, PCM and memory. All 32 rendered pictures matched. These brief, shared-host, single-worker samples missed every 60 Hz deadline. They establish repeatability at both board counts, without measuring sustained parallel throughput.
+
 ## Repeated scenes and GPU checks
 
 Each run includes 60 measured seconds. Super Mario World repeats the last 110 fields of the island tape and Star Fox the last 224 of the Corneria tape. These active windows include the reviewed input changes documented in [verification](../../../docs/snes/VERIFICATION.md). Both runs finished in agreement with uninterrupted reference playback at the same movie position. Each CLI render counts a full PPU picture with no SDL presentation. The mixed runs exercise the current accelerated window, including the status strip and texture uploads, with the window hidden. Use the earlier visible measurements below for the actual desktop. The 20-thread World and 16-thread Star Fox scenes used the original upload-buffer layout. The 24-thread repeat used the current layout with more background contention and matched the reference at field 2959. Change 20 to 24 in the first command to repeat it. The load changed between runs, so the difference cannot be attributed to thread count alone.
