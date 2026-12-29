@@ -39,12 +39,13 @@ At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 
 
 ## Guest-programmed scanout
 
-Use binary stdout redirection, for example in PowerShell 7.4 or later. The first three commands use built-in guests. The fourth accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
+Use binary stdout redirection, for example in PowerShell 7.4 or later. The first four commands use built-in guests. The fifth accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
 
 ~~~powershell
 build/xbox-probe/omega-program.exe --bars 400000 > build/xbox-bars.ppm
 build/xbox-probe/omega-program.exe --blit 642317 > build/xbox-blit.ppm
 build/xbox-probe/omega-program.exe --clear 561307 > build/xbox-clear.ppm
+build/xbox-probe/omega-program.exe --triangle 614473 > build/xbox-triangle.ppm
 build/xbox-probe/omega-program.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
 ~~~
 
@@ -56,7 +57,9 @@ The [blit guest](blit_guest.omg) draws the same pattern off-screen, submits 19 w
 
 The [clear guest](clear_guest.omg) programs a 640×480 display with 64 padding bytes per row. The x86 code issues 28 push-buffer words and polls for 19 completed methods. Only [NV097 color clears](../../consoles/xbox/README.md#nv097-color-clears) write framebuffer pixels. A full background is followed by an orange rectangle extending past the right and bottom edges. The last rectangle changes red and blue across both earlier colors, preserving green and alpha. The host independently checks all 307,200 scanout pixels. At 561,307 steps the probe emits the complete frame. At one step less it returns 16 with no output. A compact test restores four pixels into the clipped clear and checks the final pixels, raw alpha, padding and timing.
 
-All four commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
+The [triangle guest](triangle_guest.omg) reuses the background clear, sends a red apex and green and blue base vertices through [NV097 immediate methods](../../consoles/xbox/README.md#nv097-immediate-triangles), then polls for 21 completed methods. The GPU writes every framebuffer pixel. The test assumes screen-space positions and direct diffuse output. It does not execute shaders. The host checks all 307,200 scanout values using the triangle’s horizontal spans and color gradients. The guest halts after 614,473 steps. One fewer step returns 16 and emits no image. An 8×4 regression restores during the third row and checks shared state, edge samples, raw alpha, row padding and timing.
+
+All five commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
 
 ### Controller S to NV097 replay
 
