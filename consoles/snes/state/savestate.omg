@@ -1,0 +1,1433 @@
+// Crash-free (`reaches none`) SNES binary savestate codec (`NSNSST01`) and
+// deterministic FNV-1a 64-bit state integrity hashing.
+//
+// Format header (32 bytes, little-endian):
+//   0..8   Magic bytes "NSNSST01"
+//   8..12  Format version (1u32)
+//   12..16 Flags (0u32)
+//   16..24 Payload byte length (u64)
+//   24..32 FNV-1a 64-bit hash over payload bytes [32 .. 32 + payload_length]
+//
+// On decode, magic, version, length bounds, and payload FNV-1a checksum are
+// validated BEFORE mutating any CPU or board state.
+
+use {silicon_core}/binary_codec.omg as codec;
+use {silicon_wdc65816}/registers.omg as wdc_registers;
+use {nostalgia_snes_core}/board.omg;
+use {nostalgia_snes_core}/dsp/state.omg as dsp_state;
+use {nostalgia_snes_core}/smp/memory.omg as smp_memory;
+
+public const SAVESTATE_HEADER_BYTES: u64 = 32u64;
+public const SAVESTATE_VERSION: u32 = 1u32;
+public const SAVESTATE_MAX_SAVE_BYTES: u64 = 262_144u64;
+public const SAVESTATE_BASE_BUFFER_BYTES: u64 = 270_336u64;
+public const SAVESTATE_MIN_BUFFER_BYTES: u64 = 532_480u64;
+
+public const MAGIC_BYTE_0: u8 = 0x4Eu8; // 'N'
+public const MAGIC_BYTE_1: u8 = 0x53u8; // 'S'
+public const MAGIC_BYTE_2: u8 = 0x4Eu8; // 'N'
+public const MAGIC_BYTE_3: u8 = 0x53u8; // 'S'
+public const MAGIC_BYTE_4: u8 = 0x53u8; // 'S'
+public const MAGIC_BYTE_5: u8 = 0x54u8; // 'T'
+public const MAGIC_BYTE_6: u8 = 0x30u8; // '0'
+public const MAGIC_BYTE_7: u8 = 0x31u8; // '1'
+
+public data SavestateMetadata [copy] {
+    region_tag: u8;
+    cartridge_loaded: bool8;
+    direct_map: bool8;
+    hardware_revision: u16;
+    crystal_ppm_trim: i32;
+    deterministic_flags: u32;
+    initial_rtc_unix_seconds: u64;
+    power_on_ram_seed: u64;
+    audio_sample_hz: u64;
+    profile_hash: u64;
+    master_cycles_executed: u64;
+    fields_completed: u64;
+}
+
+public data EncodeResult [copy] {
+    bytes_written: u64;
+    state_hash: u64;
+    ok: bool8;
+}
+
+public data DecodeStatus [copy] {
+    case Ok;
+    case InvalidMagic;
+    case UnsupportedVersion;
+    case Truncated;
+    case ChecksumMismatch;
+    case InvalidPayload;
+}
+
+public data DecodeResult [copy] {
+    status: DecodeStatus;
+    metadata: SavestateMetadata;
+    state_hash: u64;
+}
+
+machine read_bool8(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let byte_result: |codec|::ReadU8Result = |codec|::read_u8(cursor, input);
+    byte_result.ok && (byte_result.value != 0u8)
+}
+
+machine read_u64_value(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8]
+) -> u64
+    reaches none
+{
+    |codec|::read_u64_le(cursor, input).value
+}
+
+machine read_u32_value(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8]
+) -> u32
+    reaches none
+{
+    |codec|::read_u32_le(cursor, input).value
+}
+
+machine read_u16_value(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8]
+) -> u16
+    reaches none
+{
+    |codec|::read_u16_le(cursor, input).value
+}
+
+machine read_u8_value(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8]
+) -> u8
+    reaches none
+{
+    |codec|::read_u8(cursor, input).value
+}
+
+machine i32_to_u32_bits(
+    value: i32
+) -> u32
+    reaches none
+{
+    let wide: i64 = value as i64;
+    let result: u32 = match wide < 0i64 {
+        true -> (wide + 4_294_967_296i64) as u32,
+        false -> wide as u32
+    };
+    result
+}
+
+machine u32_bits_to_i32(
+    bits: u32
+) -> i32
+    reaches none
+{
+    let wide: i64 = bits as i64;
+    let result: i32 = match wide >= 2_147_483_648i64 {
+        true -> (wide - 4_294_967_296i64) as i32,
+        false -> wide as i32
+    };
+    result
+}
+
+machine hash_bool8(
+    acc: u64,
+    flag: bool8
+) -> u64
+    reaches none
+{
+    let encoded: u8 = match flag {
+        true -> 1u8,
+        false -> 0u8
+    };
+    |codec|::fnv1a_step_byte(acc, encoded)
+}
+
+// Fast 8-byte-unrolled FNV-1a 64-bit hash over a byte slice.
+// Produces the exact same digest as byte-by-byte FNV-1a while reducing
+// interpreter loop overhead by 8x on RAM blocks.
+public machine fnv1a_hash_slice(
+    bytes: @[u8],
+    start_offset: u64,
+    byte_count: u64
+) -> u64
+    reaches none
+{
+    fnv1a_hash_slice_continue(|codec|::FNV1A_OFFSET_BASIS_64, bytes, start_offset, byte_count)
+}
+
+public machine fnv1a_hash_slice_continue(
+    initial_hash: u64,
+    bytes: @[u8],
+    start_offset: u64,
+    byte_count: u64
+) -> u64
+    reaches none
+{
+    let bounded_start: u64 = match start_offset <= bytes.length {
+        true -> start_offset,
+        false -> bytes.length
+    };
+    let available: u64 = bytes.length - bounded_start;
+    let clamped_count: u64 = match byte_count <= available {
+        true -> byte_count,
+        false -> available
+    };
+    let end_offset: u64 = bounded_start + clamped_count;
+    let view: @[u8] = @bytes[bounded_start..end_offset];
+    hash_chunks(view, 0u64, initial_hash)
+
+    machine hash_chunks(
+        view: @[u8],
+        position: u64,
+        acc: u64
+    ) -> u64
+        requires position <= view.length
+        terminates by view.length - position
+        reaches none
+    {
+        let can_eight: bool8 = (view.length >= 8u64) && (position <= (view.length - 8u64));
+        transition {
+            can_eight -> hash_eight(view, position, acc),
+            position < view.length -> hash_one(view, position, acc),
+            _ -> acc
+        }
+    }
+
+    machine hash_eight(
+        view: @[u8],
+        position: u64,
+        acc: u64
+    ) -> u64
+        requires view.length >= 8u64 && position <= (view.length - 8u64)
+        terminates by view.length - position
+        reaches none
+    {
+        let h0: u64 = |codec|::fnv1a_step_byte(acc, view[position]);
+        let h1: u64 = |codec|::fnv1a_step_byte(h0, view[position + 1u64]);
+        let h2: u64 = |codec|::fnv1a_step_byte(h1, view[position + 2u64]);
+        let h3: u64 = |codec|::fnv1a_step_byte(h2, view[position + 3u64]);
+        let h4: u64 = |codec|::fnv1a_step_byte(h3, view[position + 4u64]);
+        let h5: u64 = |codec|::fnv1a_step_byte(h4, view[position + 5u64]);
+        let h6: u64 = |codec|::fnv1a_step_byte(h5, view[position + 6u64]);
+        let h7: u64 = |codec|::fnv1a_step_byte(h6, view[position + 7u64]);
+        hash_chunks(view, position + 8u64, h7)
+    }
+
+    machine hash_one(
+        view: @[u8],
+        position: u64,
+        acc: u64
+    ) -> u64
+        requires position < view.length
+        terminates by view.length - position
+        reaches none
+    {
+        let next_acc: u64 = |codec|::fnv1a_step_byte(acc, view[position]);
+        hash_chunks(view, position + 1u64, next_acc)
+    }
+}
+
+// Fast 8-byte-unrolled bulk copy between equal-length slices.
+machine copy_slice_fast(
+    destination: @mutable [u8],
+    source: @[u8]
+)
+    requires destination.length == source.length
+    reaches none
+{
+    copy_chunks(destination, source, 0u64)
+
+    machine copy_chunks(
+        destination: @mutable [u8],
+        source: @[u8],
+        index: u64
+    )
+        requires index <= source.length && destination.length == source.length
+        terminates by source.length - index
+        reaches none
+    {
+        let can_eight: bool8 = (source.length >= 8u64) && (index <= (source.length - 8u64));
+        transition {
+            can_eight -> copy_eight(destination, source, index),
+            index < source.length -> copy_one(destination, source, index),
+            _ -> {}
+        }
+    }
+
+    machine copy_eight(
+        destination: @mutable [u8],
+        source: @[u8],
+        index: u64
+    )
+        requires source.length >= 8u64 && index <= (source.length - 8u64) && destination.length == source.length
+        terminates by source.length - index
+        reaches none
+    {
+        destination[index] = source[index];
+        destination[index + 1u64] = source[index + 1u64];
+        destination[index + 2u64] = source[index + 2u64];
+        destination[index + 3u64] = source[index + 3u64];
+        destination[index + 4u64] = source[index + 4u64];
+        destination[index + 5u64] = source[index + 5u64];
+        destination[index + 6u64] = source[index + 6u64];
+        destination[index + 7u64] = source[index + 7u64];
+        copy_chunks(destination, source, index + 8u64)
+    }
+
+    machine copy_one(
+        destination: @mutable [u8],
+        source: @[u8],
+        index: u64
+    )
+        requires index < source.length && destination.length == source.length
+        terminates by source.length - index
+        reaches none
+    {
+        destination[index] = source[index];
+        copy_chunks(destination, source, index + 1u64)
+    }
+}
+
+// Fast 8-byte-unrolled bulk write into the output buffer.
+machine write_bytes_fast(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    source: @[u8],
+    byte_count: u64
+)
+    reaches none
+{
+    let clamped_count: u64 = match byte_count <= source.length {
+        true -> byte_count,
+        false -> source.length
+    };
+    let start_offset: u64 = cursor.offset;
+    let fits: bool8 = !cursor.overflowed && (start_offset <= output.length) && ((output.length - start_offset) >= clamped_count);
+    transition fits {
+        false -> mark_write_overflow(cursor),
+        true -> perform_write(cursor, output, source, start_offset, clamped_count)
+    }
+
+    machine mark_write_overflow(
+        cursor: @mutable |codec|::BinaryCursor
+    )
+        reaches none
+    {
+        cursor.overflowed = true;
+    }
+
+    machine perform_write(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        source: @[u8],
+        start_offset: u64,
+        count: u64
+    )
+        requires count <= source.length && start_offset <= output.length && (output.length - start_offset) >= count
+        reaches none
+    {
+        let end_offset: u64 = start_offset + count;
+        copy_slice_fast(@mutable output[start_offset..end_offset], @source[0u64..count]);
+        cursor.offset = end_offset;
+    }
+}
+
+// Fast 8-byte-unrolled bulk read from the input buffer.
+machine read_bytes_fast(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    destination: @mutable [u8],
+    byte_count: u64
+)
+    reaches none
+{
+    let start_offset: u64 = cursor.offset;
+    let fits: bool8 = !cursor.overflowed && (byte_count <= destination.length) && (start_offset <= input.length) && ((input.length - start_offset) >= byte_count);
+    transition fits {
+        false -> mark_read_overflow(cursor),
+        true -> perform_read(cursor, input, destination, start_offset, byte_count)
+    }
+
+    machine mark_read_overflow(
+        cursor: @mutable |codec|::BinaryCursor
+    )
+        reaches none
+    {
+        cursor.overflowed = true;
+    }
+
+    machine perform_read(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u8],
+        start_offset: u64,
+        count: u64
+    )
+        requires count <= destination.length && start_offset <= input.length && (input.length - start_offset) >= count
+        reaches none
+    {
+        let end_offset: u64 = start_offset + count;
+        copy_slice_fast(@mutable destination[0u64..count], @input[start_offset..end_offset]);
+        cursor.offset = end_offset;
+    }
+}
+
+machine zero_tail_bytes(
+    buffer: @mutable [u8],
+    start_index: u64
+)
+    reaches none
+{
+    let total_length: u64 = buffer.length;
+    let clamped_start: u64 = match start_index <= total_length {
+        true -> start_index,
+        false -> total_length
+    };
+    zero_chunks(@mutable buffer[clamped_start..total_length], 0u64)
+
+    machine zero_chunks(
+        slice: @mutable [u8],
+        position: u64
+    )
+        requires position <= slice.length
+        terminates by slice.length - position
+        reaches none
+    {
+        let can_eight: bool8 = (slice.length >= 8u64) && (position <= (slice.length - 8u64));
+        transition {
+            can_eight -> zero_eight(slice, position),
+            position < slice.length -> zero_one(slice, position),
+            _ -> {}
+        }
+    }
+
+    machine zero_eight(
+        slice: @mutable [u8],
+        position: u64
+    )
+        requires slice.length >= 8u64 && position <= (slice.length - 8u64)
+        terminates by slice.length - position
+        reaches none
+    {
+        slice[position] = 0u8;
+        slice[position + 1u64] = 0u8;
+        slice[position + 2u64] = 0u8;
+        slice[position + 3u64] = 0u8;
+        slice[position + 4u64] = 0u8;
+        slice[position + 5u64] = 0u8;
+        slice[position + 6u64] = 0u8;
+        slice[position + 7u64] = 0u8;
+        zero_chunks(slice, position + 8u64)
+    }
+
+    machine zero_one(
+        slice: @mutable [u8],
+        position: u64
+    )
+        requires position < slice.length
+        terminates by slice.length - position
+        reaches none
+    {
+        slice[position] = 0u8;
+        zero_chunks(slice, position + 1u64)
+    }
+}
+
+// Find the 8-byte-aligned prefix length containing all non-zero bytes in `save`.
+machine active_save_length(
+    save_ram: @[u8; 262144]
+) -> u64
+    reaches none
+{
+    scan_backward(save_ram, SAVESTATE_MAX_SAVE_BYTES)
+
+    machine scan_backward(
+        save_ram: @[u8; 262144],
+        end_offset: u64
+    ) -> u64
+        requires end_offset <= 262_144u64
+        terminates by end_offset
+        reaches none
+    {
+        transition end_offset >= 8u64 {
+            false -> 0u64,
+            true -> check_eight(save_ram, end_offset)
+        }
+    }
+
+    machine check_eight(
+        save_ram: @[u8; 262144],
+        end_offset: u64
+    ) -> u64
+        requires end_offset >= 8u64 && end_offset <= 262_144u64
+        terminates by end_offset
+        reaches none
+    {
+        let base: u64 = end_offset - 8u64;
+        let combined: u8 = save_ram[base] | save_ram[base + 1u64] | save_ram[base + 2u64] | save_ram[base + 3u64] | save_ram[base + 4u64] | save_ram[base + 5u64] | save_ram[base + 6u64] | save_ram[base + 7u64];
+        transition combined != 0u8 {
+            true -> end_offset,
+            false -> scan_backward(save_ram, base)
+        }
+    }
+}
+
+machine write_u64_array(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    values: @[u64]
+)
+    reaches none
+{
+    write_loop(cursor, output, values, 0u64)
+
+    machine write_loop(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        values: @[u64],
+        index: u64
+    )
+        requires index <= values.length
+        terminates by values.length - index
+        reaches none
+    {
+        transition index < values.length {
+            false -> {},
+            true -> write_one(cursor, output, values, index)
+        }
+    }
+
+    machine write_one(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        values: @[u64],
+        index: u64
+    )
+        requires index < values.length
+        terminates by values.length - index
+        reaches none
+    {
+        |codec|::write_u64_le(cursor, output, values[index]);
+        write_loop(cursor, output, values, index + 1u64)
+    }
+}
+
+machine read_u64_array(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    destination: @mutable [u64]
+)
+    reaches none
+{
+    read_loop(cursor, input, destination, 0u64)
+
+    machine read_loop(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u64],
+        index: u64
+    )
+        requires index <= destination.length
+        terminates by destination.length - index
+        reaches none
+    {
+        transition index < destination.length {
+            false -> {},
+            true -> read_one(cursor, input, destination, index)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u64],
+        index: u64
+    )
+        requires index < destination.length
+        terminates by destination.length - index
+        reaches none
+    {
+        destination[index] = read_u64_value(cursor, input);
+        read_loop(cursor, input, destination, index + 1u64)
+    }
+}
+
+machine write_i32_array(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    values: @[i32]
+)
+    reaches none
+{
+    write_loop(cursor, output, values, 0u64)
+
+    machine write_loop(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        values: @[i32],
+        index: u64
+    )
+        requires index <= values.length
+        terminates by values.length - index
+        reaches none
+    {
+        transition index < values.length {
+            false -> {},
+            true -> write_one(cursor, output, values, index)
+        }
+    }
+
+    machine write_one(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        values: @[i32],
+        index: u64
+    )
+        requires index < values.length
+        terminates by values.length - index
+        reaches none
+    {
+        |codec|::write_u32_le(cursor, output, i32_to_u32_bits(values[index]));
+        write_loop(cursor, output, values, index + 1u64)
+    }
+}
+
+machine read_i32_array(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    destination: @mutable [i32]
+)
+    reaches none
+{
+    read_loop(cursor, input, destination, 0u64)
+
+    machine read_loop(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [i32],
+        index: u64
+    )
+        requires index <= destination.length
+        terminates by destination.length - index
+        reaches none
+    {
+        transition index < destination.length {
+            false -> {},
+            true -> read_one(cursor, input, destination, index)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [i32],
+        index: u64
+    )
+        requires index < destination.length
+        terminates by destination.length - index
+        reaches none
+    {
+        destination[index] = u32_bits_to_i32(read_u32_value(cursor, input));
+        read_loop(cursor, input, destination, index + 1u64)
+    }
+}
+
+machine write_dsp_voice(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    voice: @|dsp_state|::Voice
+)
+    reaches none
+{
+    write_i32_array(cursor, output, @voice.history[..]);
+    |codec|::write_u64_le(cursor, output, voice.head);
+    |codec|::write_u64_le(cursor, output, voice.position);
+    |codec|::write_u64_le(cursor, output, voice.address);
+    |codec|::write_u64_le(cursor, output, voice.pair);
+    |codec|::write_u64_le(cursor, output, voice.onset);
+    |codec|::write_u64_le(cursor, output, voice.env.stage);
+    |codec|::write_u32_le(cursor, output, i32_to_u32_bits(voice.env.value));
+    |codec|::write_u32_le(cursor, output, i32_to_u32_bits(voice.env.candidate));
+    |codec|::write_u8(cursor, output, voice.level);
+}
+
+machine read_dsp_voice(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    voice: @mutable |dsp_state|::Voice
+)
+    reaches none
+{
+    read_i32_array(cursor, input, @mutable voice.history[..]);
+    voice.head = read_u64_value(cursor, input);
+    voice.position = read_u64_value(cursor, input);
+    voice.address = read_u64_value(cursor, input);
+    voice.pair = read_u64_value(cursor, input);
+    voice.onset = read_u64_value(cursor, input);
+    voice.env.stage = read_u64_value(cursor, input);
+    voice.env.value = u32_bits_to_i32(read_u32_value(cursor, input));
+    voice.env.candidate = u32_bits_to_i32(read_u32_value(cursor, input));
+    voice.level = read_u8_value(cursor, input);
+}
+
+machine write_dsp_channel(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    channel: @|dsp_state|::Channel
+)
+    reaches none
+{
+    |codec|::write_u32_le(cursor, output, i32_to_u32_bits(channel.dry));
+    |codec|::write_u32_le(cursor, output, i32_to_u32_bits(channel.send));
+    write_i32_array(cursor, output, @channel.taps[..]);
+    |codec|::write_u32_le(cursor, output, i32_to_u32_bits(channel.filtered));
+}
+
+machine read_dsp_channel(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    channel: @mutable |dsp_state|::Channel
+)
+    reaches none
+{
+    channel.dry = u32_bits_to_i32(read_u32_value(cursor, input));
+    channel.send = u32_bits_to_i32(read_u32_value(cursor, input));
+    read_i32_array(cursor, input, @mutable channel.taps[..]);
+    channel.filtered = u32_bits_to_i32(read_u32_value(cursor, input));
+}
+
+machine write_smp_timer(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    timer: @|smp_memory|::Timer
+)
+    reaches none
+{
+    |codec|::write_bool8(cursor, output, timer.enabled);
+    |codec|::write_u64_le(cursor, output, timer.target);
+    |codec|::write_u64_le(cursor, output, timer.divider);
+    |codec|::write_u64_le(cursor, output, timer.counter);
+}
+
+machine read_smp_timer(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    timer: @mutable |smp_memory|::Timer
+)
+    reaches none
+{
+    timer.enabled = read_bool8(cursor, input);
+    timer.target = read_u64_value(cursor, input);
+    timer.divider = read_u64_value(cursor, input);
+    timer.counter = read_u64_value(cursor, input);
+}
+
+machine write_metadata(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    metadata: @SavestateMetadata
+)
+    reaches none
+{
+    |codec|::write_u8(cursor, output, metadata.region_tag);
+    |codec|::write_bool8(cursor, output, metadata.cartridge_loaded);
+    |codec|::write_bool8(cursor, output, metadata.direct_map);
+    |codec|::write_u8(cursor, output, 0u8);
+    |codec|::write_u16_le(cursor, output, metadata.hardware_revision);
+    |codec|::write_u16_le(cursor, output, 0u16);
+    |codec|::write_u32_le(cursor, output, i32_to_u32_bits(metadata.crystal_ppm_trim));
+    |codec|::write_u32_le(cursor, output, metadata.deterministic_flags);
+    |codec|::write_u64_le(cursor, output, metadata.initial_rtc_unix_seconds);
+    |codec|::write_u64_le(cursor, output, metadata.power_on_ram_seed);
+    |codec|::write_u64_le(cursor, output, metadata.audio_sample_hz);
+    |codec|::write_u64_le(cursor, output, metadata.profile_hash);
+    |codec|::write_u64_le(cursor, output, metadata.master_cycles_executed);
+    |codec|::write_u64_le(cursor, output, metadata.fields_completed);
+}
+
+machine read_metadata(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8]
+) -> SavestateMetadata
+    reaches none
+{
+    let region_tag: u8 = read_u8_value(cursor, input);
+    let cartridge_loaded: bool8 = read_bool8(cursor, input);
+    let direct_map: bool8 = read_bool8(cursor, input);
+    _ = read_u8_value(cursor, input);
+    let hardware_revision: u16 = read_u16_value(cursor, input);
+    _ = read_u16_value(cursor, input);
+    let crystal_ppm_trim: i32 = u32_bits_to_i32(read_u32_value(cursor, input));
+    let deterministic_flags: u32 = read_u32_value(cursor, input);
+    let initial_rtc_unix_seconds: u64 = read_u64_value(cursor, input);
+    let power_on_ram_seed: u64 = read_u64_value(cursor, input);
+    let audio_sample_hz: u64 = read_u64_value(cursor, input);
+    let profile_hash: u64 = read_u64_value(cursor, input);
+    let master_cycles_executed: u64 = read_u64_value(cursor, input);
+    let fields_completed: u64 = read_u64_value(cursor, input);
+    SavestateMetadata {
+        region_tag: region_tag,
+        cartridge_loaded: cartridge_loaded,
+        direct_map: direct_map,
+        hardware_revision: hardware_revision,
+        crystal_ppm_trim: crystal_ppm_trim,
+        deterministic_flags: deterministic_flags,
+        initial_rtc_unix_seconds: initial_rtc_unix_seconds,
+        power_on_ram_seed: power_on_ram_seed,
+        audio_sample_hz: audio_sample_hz,
+        profile_hash: profile_hash,
+        master_cycles_executed: master_cycles_executed,
+        fields_completed: fields_completed
+    }
+}
+
+machine write_cpu(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    cpu: @|wdc_registers|::Cpu
+)
+    reaches none
+{
+    |codec|::write_u64_le(cursor, output, cpu.pc);
+    |codec|::write_u64_le(cursor, output, cpu.pbr);
+    |codec|::write_u64_le(cursor, output, cpu.dbr);
+    |codec|::write_u64_le(cursor, output, cpu.d);
+    |codec|::write_u64_le(cursor, output, cpu.s);
+    |codec|::write_u64_le(cursor, output, cpu.p);
+    |codec|::write_u64_le(cursor, output, cpu.a);
+    |codec|::write_u64_le(cursor, output, cpu.x);
+    |codec|::write_u64_le(cursor, output, cpu.y);
+    |codec|::write_bool8(cursor, output, cpu.e);
+    |codec|::write_bool8(cursor, output, cpu.waiting);
+    |codec|::write_bool8(cursor, output, cpu.stopped);
+}
+
+machine read_cpu(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    cpu: @mutable |wdc_registers|::Cpu
+)
+    reaches none
+{
+    cpu.pc = read_u64_value(cursor, input);
+    cpu.pbr = read_u64_value(cursor, input);
+    cpu.dbr = read_u64_value(cursor, input);
+    cpu.d = read_u64_value(cursor, input);
+    cpu.s = read_u64_value(cursor, input);
+    cpu.p = read_u64_value(cursor, input);
+    cpu.a = read_u64_value(cursor, input);
+    cpu.x = read_u64_value(cursor, input);
+    cpu.y = read_u64_value(cursor, input);
+    cpu.e = read_bool8(cursor, input);
+    cpu.waiting = read_bool8(cursor, input);
+    cpu.stopped = read_bool8(cursor, input);
+}
+
+machine write_board_state(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    state: @|board|::State
+)
+    reaches none
+{
+    |codec|::write_bool8(cursor, output, state.discard_picture);
+    |codec|::write_bool8(cursor, output, state.wide);
+    |codec|::write_u64_le(cursor, output, state.rows);
+    |codec|::write_bool8(cursor, output, state.vblank);
+    |codec|::write_u64_le(cursor, output, state.adapter_latch);
+    |codec|::write_u64_le(cursor, output, state.selector);
+    |codec|::write_u64_le(cursor, output, state.x1.hz);
+    |codec|::write_u64_le(cursor, output, state.x1.phase);
+    |codec|::write_u64_le(cursor, output, state.x1.host);
+    |codec|::write_u64_le(cursor, output, state.wmadd);
+    |codec|::write_u64_le(cursor, output, state.mdr);
+    |codec|::write_u64_le(cursor, output, state.clock);
+    |codec|::write_u64_le(cursor, output, state.frames);
+    |codec|::write_u64_le(cursor, output, state.h);
+    |codec|::write_u64_le(cursor, output, state.v);
+    |codec|::write_bool8(cursor, output, state.pal);
+    |codec|::write_bool8(cursor, output, state.fast);
+    |codec|::write_u64_le(cursor, output, state.nmitimen);
+    |codec|::write_bool8(cursor, output, state.nmi);
+    |codec|::write_bool8(cursor, output, state.nmi_sampled);
+    |codec|::write_bool8(cursor, output, state.rdnmi);
+    |codec|::write_u64_le(cursor, output, state.htime);
+    |codec|::write_u64_le(cursor, output, state.vtime);
+    |codec|::write_bool8(cursor, output, state.irq);
+    |codec|::write_u64_le(cursor, output, state.wrio);
+
+    // 5A22 hardware multiply/divide unit
+    |codec|::write_u64_le(cursor, output, state.math.multiplicand);
+    |codec|::write_u64_le(cursor, output, state.math.dividend);
+    |codec|::write_u64_le(cursor, output, state.math.quotient);
+    |codec|::write_u64_le(cursor, output, state.math.product);
+    |codec|::write_u64_le(cursor, output, state.math.shift);
+    |codec|::write_u64_le(cursor, output, state.math.accept_in);
+    |codec|::write_bool8(cursor, output, state.math.dividing);
+
+    // Controllers
+    write_u64_array(cursor, output, @state.joy.buttons[..]);
+    write_u64_array(cursor, output, @state.joy.shift[..]);
+    write_u64_array(cursor, output, @state.joy.latched[..]);
+    |codec|::write_bool8(cursor, output, state.joy.manual);
+    |codec|::write_bool8(cursor, output, state.joy.automatic);
+    write_u64_array(cursor, output, @state.joy.sample[..]);
+    |codec|::write_u64_le(cursor, output, state.joy.phase);
+    |codec|::write_u64_le(cursor, output, state.joy.deadline);
+    |codec|::write_u64_le(cursor, output, state.joy.polls);
+
+    // DMA & HDMA
+    |codec|::write_u64_le(cursor, output, state.apu_reads);
+    |codec|::write_u64_le(cursor, output, state.apu_writes);
+    write_bytes_fast(cursor, output, @state.dma[..], 128u64);
+    |codec|::write_u64_le(cursor, output, state.mdma);
+    |codec|::write_bool8(cursor, output, state.dma_pending);
+    |codec|::write_bool8(cursor, output, state.dma_active);
+    |codec|::write_u64_le(cursor, output, state.dma_pause);
+    |codec|::write_bool8(cursor, output, state.fetched);
+    |codec|::write_u64_le(cursor, output, state.opcode);
+    |codec|::write_u64_le(cursor, output, state.dma_index);
+    |codec|::write_bool8(cursor, output, state.hdma_init);
+    |codec|::write_bool8(cursor, output, state.hdma_line);
+    |codec|::write_u64_le(cursor, output, state.hdma_done);
+    |codec|::write_u64_le(cursor, output, state.hdma_copy);
+    |codec|::write_u64_le(cursor, output, state.hdma);
+
+    // S-PPU registers & memories
+    write_bytes_fast(cursor, output, @state.ppu.regs[..], 64u64);
+    |codec|::write_u64_le(cursor, output, state.ppu.vmadd);
+    |codec|::write_u64_le(cursor, output, state.ppu.cgadd);
+    |codec|::write_u64_le(cursor, output, state.ppu.oamadd);
+    |codec|::write_u8(cursor, output, state.ppu.oam_latch);
+    |codec|::write_u64_le(cursor, output, state.ppu.overflow);
+    |codec|::write_bool8(cursor, output, state.ppu.time_over);
+    |codec|::write_u64_le(cursor, output, state.ppu.ppu1_bus);
+    |codec|::write_u64_le(cursor, output, state.ppu.counters.h);
+    |codec|::write_u64_le(cursor, output, state.ppu.counters.v);
+    |codec|::write_bool8(cursor, output, state.ppu.counters.high_h);
+    |codec|::write_bool8(cursor, output, state.ppu.counters.high_v);
+    |codec|::write_bool8(cursor, output, state.ppu.counters.latched);
+    |codec|::write_u64_le(cursor, output, state.ppu.counters.bus);
+    |codec|::write_u64_le(cursor, output, state.ppu.cg_latch);
+    |codec|::write_u64_le(cursor, output, state.ppu.fixed_color);
+    write_u64_array(cursor, output, @state.ppu.affine[..]);
+    |codec|::write_u64_le(cursor, output, state.ppu.affine_latch);
+    |codec|::write_u64_le(cursor, output, state.ppu.vbuf);
+    |codec|::write_u64_le(cursor, output, state.ppu.scroll_latch);
+    write_u64_array(cursor, output, @state.ppu.scroll[..]);
+    |codec|::write_u64_le(cursor, output, state.ppu.writes);
+    write_bytes_fast(cursor, output, @state.ppu.cgram[..], 512u64);
+    write_bytes_fast(cursor, output, @state.ppu.oam[..], 544u64);
+    write_bytes_fast(cursor, output, @state.ppu.vram[..], 65_536u64);
+
+    // S-SMP + SPC700 + S-DSP
+    |codec|::write_u64_le(cursor, output, state.audio.cpu.pc);
+    |codec|::write_u64_le(cursor, output, state.audio.cpu.a);
+    |codec|::write_u64_le(cursor, output, state.audio.cpu.x);
+    |codec|::write_u64_le(cursor, output, state.audio.cpu.y);
+    |codec|::write_u64_le(cursor, output, state.audio.cpu.sp);
+    |codec|::write_u64_le(cursor, output, state.audio.cpu.p);
+    |codec|::write_bool8(cursor, output, state.audio.cpu.sleep);
+    |codec|::write_bool8(cursor, output, state.audio.cpu.stop);
+    |codec|::write_u64_le(cursor, output, state.audio.synced);
+    |codec|::write_u64_le(cursor, output, state.audio.phase);
+    |codec|::write_u64_le(cursor, output, state.audio.sample_hz);
+    |codec|::write_u64_le(cursor, output, state.audio.target);
+
+    write_bytes_fast(cursor, output, @state.audio.ram.input[..], 4u64);
+    write_bytes_fast(cursor, output, @state.audio.ram.sampled[..], 4u64);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.sampled_tick);
+    write_bytes_fast(cursor, output, @state.audio.ram.output[..], 4u64);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.control);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp_address);
+    write_smp_timer(cursor, output, @state.audio.ram.timers[0]);
+    write_smp_timer(cursor, output, @state.audio.ram.timers[1]);
+    write_smp_timer(cursor, output, @state.audio.ram.timers[2]);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.ticks);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.sent);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.partial.count);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.partial.cursor);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.partial.deadline);
+    write_bytes_fast(cursor, output, @state.audio.ram.partial.reads[..], 16u64);
+
+    write_bytes_fast(cursor, output, @state.audio.ram.dsp.regs[..], 128u64);
+    write_dsp_voice(cursor, output, @state.audio.ram.dsp.voices[0]);
+    write_dsp_voice(cursor, output, @state.audio.ram.dsp.voices[1]);
+    write_dsp_voice(cursor, output, @state.audio.ram.dsp.voices[2]);
+    write_dsp_voice(cursor, output, @state.audio.ram.dsp.voices[3]);
+    write_dsp_voice(cursor, output, @state.audio.ram.dsp.voices[4]);
+    write_dsp_voice(cursor, output, @state.audio.ram.dsp.voices[5]);
+    write_dsp_voice(cursor, output, @state.audio.ram.dsp.voices[6]);
+    write_dsp_voice(cursor, output, @state.audio.ram.dsp.voices[7]);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.phase);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.counter);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.noise);
+    |codec|::write_bool8(cursor, output, state.audio.ram.dsp.key_phase);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.requested);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.key_on);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.key_off);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.noise_mask);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.mod_mask);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.echo_mask);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.directory);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.source);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.entry);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.bus.adsr);
+    |codec|::write_u32_le(cursor, output, i32_to_u32_bits(state.audio.ram.dsp.bus.pitch));
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.bus.pointer);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.bus.header);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.bus.packed);
+    |codec|::write_u32_le(cursor, output, i32_to_u32_bits(state.audio.ram.dsp.bus.result));
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.bus.ended);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.bus.endx);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.bus.envx);
+    |codec|::write_u8(cursor, output, state.audio.ram.dsp.bus.outx);
+    write_dsp_channel(cursor, output, @state.audio.ram.dsp.mix[0]);
+    write_dsp_channel(cursor, output, @state.audio.ram.dsp.mix[1]);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.echo.start);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.echo.length);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.echo.offset);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.echo.address);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.echo.head);
+    |codec|::write_bool8(cursor, output, state.audio.ram.dsp.echo.write);
+    |codec|::write_u64_le(cursor, output, state.audio.ram.dsp.dac.frames);
+    write_bytes_fast(cursor, output, @state.audio.ram.bytes[..], 65_536u64);
+
+    // Main WRAM (128 KiB) + trimmed cartridge backup RAM (up to 256 KiB)
+    write_bytes_fast(cursor, output, @state.wram[..], 131_072u64);
+    let save_len: u64 = active_save_length(@state.save);
+    |codec|::write_u64_le(cursor, output, save_len);
+    write_bytes_fast(cursor, output, @state.save[..], save_len);
+}
+
+machine read_board_state(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    state: @mutable |board|::State
+) -> bool8
+    reaches none
+{
+    state.discard_picture = read_bool8(cursor, input);
+    state.wide = read_bool8(cursor, input);
+    state.rows = read_u64_value(cursor, input);
+    state.vblank = read_bool8(cursor, input);
+    state.adapter_latch = read_u64_value(cursor, input);
+    state.selector = read_u64_value(cursor, input);
+    state.x1.hz = read_u64_value(cursor, input);
+    state.x1.phase = read_u64_value(cursor, input);
+    state.x1.host = read_u64_value(cursor, input);
+    state.wmadd = read_u64_value(cursor, input);
+    state.mdr = read_u64_value(cursor, input);
+    state.clock = read_u64_value(cursor, input);
+    state.frames = read_u64_value(cursor, input);
+    state.h = read_u64_value(cursor, input);
+    state.v = read_u64_value(cursor, input);
+    state.pal = read_bool8(cursor, input);
+    state.fast = read_bool8(cursor, input);
+    state.nmitimen = read_u64_value(cursor, input);
+    state.nmi = read_bool8(cursor, input);
+    state.nmi_sampled = read_bool8(cursor, input);
+    state.rdnmi = read_bool8(cursor, input);
+    state.htime = read_u64_value(cursor, input);
+    state.vtime = read_u64_value(cursor, input);
+    state.irq = read_bool8(cursor, input);
+    state.wrio = read_u64_value(cursor, input);
+
+    // 5A22 hardware multiply/divide unit
+    state.math.multiplicand = read_u64_value(cursor, input);
+    state.math.dividend = read_u64_value(cursor, input);
+    state.math.quotient = read_u64_value(cursor, input);
+    state.math.product = read_u64_value(cursor, input);
+    state.math.shift = read_u64_value(cursor, input);
+    state.math.accept_in = read_u64_value(cursor, input);
+    state.math.dividing = read_bool8(cursor, input);
+
+    // Controllers
+    read_u64_array(cursor, input, @mutable state.joy.buttons[..]);
+    read_u64_array(cursor, input, @mutable state.joy.shift[..]);
+    read_u64_array(cursor, input, @mutable state.joy.latched[..]);
+    state.joy.manual = read_bool8(cursor, input);
+    state.joy.automatic = read_bool8(cursor, input);
+    read_u64_array(cursor, input, @mutable state.joy.sample[..]);
+    state.joy.phase = read_u64_value(cursor, input);
+    state.joy.deadline = read_u64_value(cursor, input);
+    state.joy.polls = read_u64_value(cursor, input);
+
+    // DMA & HDMA
+    state.apu_reads = read_u64_value(cursor, input);
+    state.apu_writes = read_u64_value(cursor, input);
+    read_bytes_fast(cursor, input, @mutable state.dma[..], 128u64);
+    state.mdma = read_u64_value(cursor, input);
+    state.dma_pending = read_bool8(cursor, input);
+    state.dma_active = read_bool8(cursor, input);
+    state.dma_pause = read_u64_value(cursor, input);
+    state.fetched = read_bool8(cursor, input);
+    state.opcode = read_u64_value(cursor, input);
+    state.dma_index = read_u64_value(cursor, input);
+    state.hdma_init = read_bool8(cursor, input);
+    state.hdma_line = read_bool8(cursor, input);
+    state.hdma_done = read_u64_value(cursor, input);
+    state.hdma_copy = read_u64_value(cursor, input);
+    state.hdma = read_u64_value(cursor, input);
+
+    // S-PPU registers & memories
+    read_bytes_fast(cursor, input, @mutable state.ppu.regs[..], 64u64);
+    state.ppu.vmadd = read_u64_value(cursor, input);
+    state.ppu.cgadd = read_u64_value(cursor, input);
+    state.ppu.oamadd = read_u64_value(cursor, input);
+    state.ppu.oam_latch = read_u8_value(cursor, input);
+    state.ppu.overflow = read_u64_value(cursor, input);
+    state.ppu.time_over = read_bool8(cursor, input);
+    state.ppu.ppu1_bus = read_u64_value(cursor, input);
+    state.ppu.counters.h = read_u64_value(cursor, input);
+    state.ppu.counters.v = read_u64_value(cursor, input);
+    state.ppu.counters.high_h = read_bool8(cursor, input);
+    state.ppu.counters.high_v = read_bool8(cursor, input);
+    state.ppu.counters.latched = read_bool8(cursor, input);
+    state.ppu.counters.bus = read_u64_value(cursor, input);
+    state.ppu.cg_latch = read_u64_value(cursor, input);
+    state.ppu.fixed_color = read_u64_value(cursor, input);
+    read_u64_array(cursor, input, @mutable state.ppu.affine[..]);
+    state.ppu.affine_latch = read_u64_value(cursor, input);
+    state.ppu.vbuf = read_u64_value(cursor, input);
+    state.ppu.scroll_latch = read_u64_value(cursor, input);
+    read_u64_array(cursor, input, @mutable state.ppu.scroll[..]);
+    state.ppu.writes = read_u64_value(cursor, input);
+    read_bytes_fast(cursor, input, @mutable state.ppu.cgram[..], 512u64);
+    read_bytes_fast(cursor, input, @mutable state.ppu.oam[..], 544u64);
+    read_bytes_fast(cursor, input, @mutable state.ppu.vram[..], 65_536u64);
+
+    // S-SMP + SPC700 + S-DSP
+    state.audio.cpu.pc = read_u64_value(cursor, input);
+    state.audio.cpu.a = read_u64_value(cursor, input);
+    state.audio.cpu.x = read_u64_value(cursor, input);
+    state.audio.cpu.y = read_u64_value(cursor, input);
+    state.audio.cpu.sp = read_u64_value(cursor, input);
+    state.audio.cpu.p = read_u64_value(cursor, input);
+    state.audio.cpu.sleep = read_bool8(cursor, input);
+    state.audio.cpu.stop = read_bool8(cursor, input);
+    state.audio.synced = read_u64_value(cursor, input);
+    state.audio.phase = read_u64_value(cursor, input);
+    state.audio.sample_hz = read_u64_value(cursor, input);
+    state.audio.target = read_u64_value(cursor, input);
+
+    read_bytes_fast(cursor, input, @mutable state.audio.ram.input[..], 4u64);
+    read_bytes_fast(cursor, input, @mutable state.audio.ram.sampled[..], 4u64);
+    state.audio.ram.sampled_tick = read_u64_value(cursor, input);
+    read_bytes_fast(cursor, input, @mutable state.audio.ram.output[..], 4u64);
+    state.audio.ram.control = read_u64_value(cursor, input);
+    state.audio.ram.dsp_address = read_u64_value(cursor, input);
+    read_smp_timer(cursor, input, @mutable state.audio.ram.timers[0]);
+    read_smp_timer(cursor, input, @mutable state.audio.ram.timers[1]);
+    read_smp_timer(cursor, input, @mutable state.audio.ram.timers[2]);
+    state.audio.ram.ticks = read_u64_value(cursor, input);
+    state.audio.ram.sent = read_u64_value(cursor, input);
+    state.audio.ram.partial.count = read_u64_value(cursor, input);
+    state.audio.ram.partial.cursor = read_u64_value(cursor, input);
+    state.audio.ram.partial.deadline = read_u64_value(cursor, input);
+    read_bytes_fast(cursor, input, @mutable state.audio.ram.partial.reads[..], 16u64);
+
+    read_bytes_fast(cursor, input, @mutable state.audio.ram.dsp.regs[..], 128u64);
+    read_dsp_voice(cursor, input, @mutable state.audio.ram.dsp.voices[0]);
+    read_dsp_voice(cursor, input, @mutable state.audio.ram.dsp.voices[1]);
+    read_dsp_voice(cursor, input, @mutable state.audio.ram.dsp.voices[2]);
+    read_dsp_voice(cursor, input, @mutable state.audio.ram.dsp.voices[3]);
+    read_dsp_voice(cursor, input, @mutable state.audio.ram.dsp.voices[4]);
+    read_dsp_voice(cursor, input, @mutable state.audio.ram.dsp.voices[5]);
+    read_dsp_voice(cursor, input, @mutable state.audio.ram.dsp.voices[6]);
+    read_dsp_voice(cursor, input, @mutable state.audio.ram.dsp.voices[7]);
+    state.audio.ram.dsp.phase = read_u64_value(cursor, input);
+    state.audio.ram.dsp.counter = read_u64_value(cursor, input);
+    state.audio.ram.dsp.noise = read_u64_value(cursor, input);
+    state.audio.ram.dsp.key_phase = read_bool8(cursor, input);
+    state.audio.ram.dsp.requested = read_u8_value(cursor, input);
+    state.audio.ram.dsp.key_on = read_u8_value(cursor, input);
+    state.audio.ram.dsp.key_off = read_u8_value(cursor, input);
+    state.audio.ram.dsp.noise_mask = read_u8_value(cursor, input);
+    state.audio.ram.dsp.mod_mask = read_u8_value(cursor, input);
+    state.audio.ram.dsp.echo_mask = read_u8_value(cursor, input);
+    state.audio.ram.dsp.directory = read_u64_value(cursor, input);
+    state.audio.ram.dsp.source = read_u64_value(cursor, input);
+    state.audio.ram.dsp.entry = read_u64_value(cursor, input);
+    state.audio.ram.dsp.bus.adsr = read_u8_value(cursor, input);
+    state.audio.ram.dsp.bus.pitch = u32_bits_to_i32(read_u32_value(cursor, input));
+    state.audio.ram.dsp.bus.pointer = read_u64_value(cursor, input);
+    state.audio.ram.dsp.bus.header = read_u64_value(cursor, input);
+    state.audio.ram.dsp.bus.packed = read_u64_value(cursor, input);
+    state.audio.ram.dsp.bus.result = u32_bits_to_i32(read_u32_value(cursor, input));
+    state.audio.ram.dsp.bus.ended = read_u8_value(cursor, input);
+    state.audio.ram.dsp.bus.endx = read_u8_value(cursor, input);
+    state.audio.ram.dsp.bus.envx = read_u8_value(cursor, input);
+    state.audio.ram.dsp.bus.outx = read_u8_value(cursor, input);
+    read_dsp_channel(cursor, input, @mutable state.audio.ram.dsp.mix[0]);
+    read_dsp_channel(cursor, input, @mutable state.audio.ram.dsp.mix[1]);
+    state.audio.ram.dsp.echo.start = read_u64_value(cursor, input);
+    state.audio.ram.dsp.echo.length = read_u64_value(cursor, input);
+    state.audio.ram.dsp.echo.offset = read_u64_value(cursor, input);
+    state.audio.ram.dsp.echo.address = read_u64_value(cursor, input);
+    state.audio.ram.dsp.echo.head = read_u64_value(cursor, input);
+    state.audio.ram.dsp.echo.write = read_bool8(cursor, input);
+    state.audio.ram.dsp.dac.frames = read_u64_value(cursor, input);
+    read_bytes_fast(cursor, input, @mutable state.audio.ram.bytes[..], 65_536u64);
+
+    // Main WRAM + cartridge backup RAM
+    read_bytes_fast(cursor, input, @mutable state.wram[..], 131_072u64);
+    let save_len: u64 = read_u64_value(cursor, input);
+    let save_len_valid: bool8 = !cursor.overflowed && (save_len <= SAVESTATE_MAX_SAVE_BYTES);
+    match save_len_valid {
+        true -> {
+            read_bytes_fast(cursor, input, @mutable state.save[..], save_len);
+            zero_tail_bytes(@mutable state.save[..], save_len);
+        },
+        false -> {
+            cursor.overflowed = true;
+        }
+    };
+    !cursor.overflowed
+}
+
+// Compute a deterministic FNV-1a 64-bit digest directly over the live console
+// architectural state without requiring a scratch serialization buffer.
+public machine compute_state_hash(
+    metadata: @SavestateMetadata,
+    cpu: @|wdc_registers|::Cpu,
+    state: @|board|::State
+) -> u64
+    reaches none
+{
+    let h0: u64 = |codec|::fnv1a_step_byte(|codec|::FNV1A_OFFSET_BASIS_64, metadata.region_tag);
+    let h1: u64 = hash_bool8(h0, metadata.cartridge_loaded);
+    let h2: u64 = |codec|::fnv1a_hash_u64(h1, metadata.profile_hash);
+    let h3: u64 = |codec|::fnv1a_hash_u64(h2, metadata.master_cycles_executed);
+    let h4: u64 = |codec|::fnv1a_hash_u64(h3, metadata.fields_completed);
+
+    // WDC65816 CPU
+    let h5: u64 = |codec|::fnv1a_hash_u64(h4, cpu.pc);
+    let h6: u64 = |codec|::fnv1a_hash_u64(h5, cpu.pbr);
+    let h7: u64 = |codec|::fnv1a_hash_u64(h6, cpu.dbr);
+    let h8: u64 = |codec|::fnv1a_hash_u64(h7, cpu.d);
+    let h9: u64 = |codec|::fnv1a_hash_u64(h8, cpu.s);
+    let h10: u64 = |codec|::fnv1a_hash_u64(h9, cpu.p);
+    let h11: u64 = |codec|::fnv1a_hash_u64(h10, cpu.a);
+    let h12: u64 = |codec|::fnv1a_hash_u64(h11, cpu.x);
+    let h13: u64 = |codec|::fnv1a_hash_u64(h12, cpu.y);
+    let h14: u64 = hash_bool8(hash_bool8(hash_bool8(h13, cpu.e), cpu.waiting), cpu.stopped);
+
+    // Core timing, IRQ, DMA, PPU & SMP scalars
+    let h15: u64 = |codec|::fnv1a_hash_u64(h14, state.clock);
+    let h16: u64 = |codec|::fnv1a_hash_u64(h15, state.frames);
+    let h17: u64 = |codec|::fnv1a_hash_u64(h16, state.h);
+    let h18: u64 = |codec|::fnv1a_hash_u64(h17, state.v);
+    let h19: u64 = |codec|::fnv1a_hash_u64(h18, state.wmadd);
+    let h20: u64 = |codec|::fnv1a_hash_u64(h19, state.mdr);
+    let h21: u64 = |codec|::fnv1a_hash_u64(h20, state.nmitimen);
+    let h22: u64 = hash_bool8(hash_bool8(hash_bool8(hash_bool8(h21, state.pal), state.nmi), state.rdnmi), state.irq);
+    let h23: u64 = |codec|::fnv1a_hash_u64(h22, state.ppu.vmadd);
+    let h24: u64 = |codec|::fnv1a_hash_u64(h23, state.ppu.cgadd);
+    let h25: u64 = |codec|::fnv1a_hash_u64(h24, state.ppu.oamadd);
+    let h26: u64 = |codec|::fnv1a_hash_u64(h25, state.audio.cpu.pc);
+    let h27: u64 = |codec|::fnv1a_hash_u64(h26, state.audio.cpu.a);
+    let h28: u64 = |codec|::fnv1a_hash_u64(h27, state.audio.cpu.x);
+    let h29: u64 = |codec|::fnv1a_hash_u64(h28, state.audio.cpu.y);
+    let h30: u64 = |codec|::fnv1a_hash_u64(h29, state.audio.cpu.sp);
+    let h31: u64 = |codec|::fnv1a_hash_u64(h30, state.audio.cpu.p);
+    let h32: u64 = |codec|::fnv1a_hash_u64(h31, state.audio.ram.ticks);
+
+    // Core RAM & register arrays (8-byte unrolled FNV-1a)
+    let h33: u64 = fnv1a_hash_slice_continue(h32, @state.dma[..], 0u64, 128u64);
+    let h34: u64 = fnv1a_hash_slice_continue(h33, @state.ppu.regs[..], 0u64, 64u64);
+    let h35: u64 = fnv1a_hash_slice_continue(h34, @state.ppu.cgram[..], 0u64, 512u64);
+    let h36: u64 = fnv1a_hash_slice_continue(h35, @state.ppu.oam[..], 0u64, 544u64);
+    let h37: u64 = fnv1a_hash_slice_continue(h36, @state.ppu.vram[..], 0u64, 65_536u64);
+    let h38: u64 = fnv1a_hash_slice_continue(h37, @state.audio.ram.dsp.regs[..], 0u64, 128u64);
+    let h39: u64 = fnv1a_hash_slice_continue(h38, @state.audio.ram.bytes[..], 0u64, 65_536u64);
+    let h40: u64 = fnv1a_hash_slice_continue(h39, @state.wram[..], 0u64, 131_072u64);
+    let save_len: u64 = active_save_length(@state.save);
+    let h41: u64 = |codec|::fnv1a_hash_u64(h40, save_len);
+    fnv1a_hash_slice_continue(h41, @state.save[..], 0u64, save_len)
+}
+
+public machine encode(
+    metadata: @SavestateMetadata,
+    cpu: @|wdc_registers|::Cpu,
+    state: @|board|::State,
+    output: @mutable [u8]
+) -> EncodeResult
+    reaches none
+{
+    let has_header: bool8 = output.length >= SAVESTATE_HEADER_BYTES;
+    transition has_header {
+        false -> EncodeResult { bytes_written: 0u64, state_hash: 0u64, ok: false },
+        true -> write_envelope(metadata, cpu, state, output)
+    }
+
+    machine write_envelope(
+        metadata: @SavestateMetadata,
+        cpu: @|wdc_registers|::Cpu,
+        state: @|board|::State,
+        output: @mutable [u8]
+    ) -> EncodeResult
+        requires output.length >= SAVESTATE_HEADER_BYTES
+        reaches none
+    {
+        mutable payload_cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: SAVESTATE_HEADER_BYTES, overflowed: false };
+        write_metadata(@mutable payload_cursor, output, metadata);
+        write_cpu(@mutable payload_cursor, output, cpu);
+        write_board_state(@mutable payload_cursor, output, state);
+        let write_ok: bool8 = !payload_cursor.overflowed && (payload_cursor.offset >= SAVESTATE_HEADER_BYTES) && (payload_cursor.offset <= output.length);
+        transition write_ok {
+            false -> EncodeResult { bytes_written: 0u64, state_hash: 0u64, ok: false },
+            true -> finalize_header(output, payload_cursor.offset)
+        }
+    }
+
+    machine finalize_header(
+        output: @mutable [u8],
+        total_bytes: u64
+    ) -> EncodeResult
+        requires output.length >= SAVESTATE_HEADER_BYTES && total_bytes >= SAVESTATE_HEADER_BYTES && total_bytes <= output.length
+        reaches none
+    {
+        let payload_len: u64 = total_bytes - SAVESTATE_HEADER_BYTES;
+        let payload_hash: u64 = fnv1a_hash_slice(output, SAVESTATE_HEADER_BYTES, payload_len);
+        mutable header_cursor: |codec|::BinaryCursor = |codec|::create_cursor();
+        |codec|::write_u8(@mutable header_cursor, output, MAGIC_BYTE_0);
+        |codec|::write_u8(@mutable header_cursor, output, MAGIC_BYTE_1);
+        |codec|::write_u8(@mutable header_cursor, output, MAGIC_BYTE_2);
+        |codec|::write_u8(@mutable header_cursor, output, MAGIC_BYTE_3);
+        |codec|::write_u8(@mutable header_cursor, output, MAGIC_BYTE_4);
+        |codec|::write_u8(@mutable header_cursor, output, MAGIC_BYTE_5);
+        |codec|::write_u8(@mutable header_cursor, output, MAGIC_BYTE_6);
+        |codec|::write_u8(@mutable header_cursor, output, MAGIC_BYTE_7);
+        |codec|::write_u32_le(@mutable header_cursor, output, SAVESTATE_VERSION);
+        |codec|::write_u32_le(@mutable header_cursor, output, 0u32);
+        |codec|::write_u64_le(@mutable header_cursor, output, payload_len);
+        |codec|::write_u64_le(@mutable header_cursor, output, payload_hash);
+        EncodeResult {
+            bytes_written: total_bytes,
+            state_hash: payload_hash,
+            ok: !header_cursor.overflowed
+        }
+    }
+}
+
+public machine decode(
+    input: @[u8],
+    cpu: @mutable |wdc_registers|::Cpu,
+    state: @mutable |board|::State
+) -> DecodeResult
+    reaches none
+{
+    let empty_meta: SavestateMetadata = SavestateMetadata { .. };
+    let has_header: bool8 = input.length >= SAVESTATE_HEADER_BYTES;
+    transition has_header {
+        false -> DecodeResult {
+                status: DecodeStatus::Truncated,
+                metadata: empty_meta,
+                state_hash: 0u64
+            },
+        true -> verify_header(input, cpu, state, empty_meta)
+    }
+
+    machine verify_header(
+        input: @[u8],
+        cpu: @mutable |wdc_registers|::Cpu,
+        state: @mutable |board|::State,
+        empty_meta: SavestateMetadata
+    ) -> DecodeResult
+        requires input.length >= SAVESTATE_HEADER_BYTES
+        reaches none
+    {
+        let magic_ok: bool8 = (input[0] == MAGIC_BYTE_0) && (input[1] == MAGIC_BYTE_1) && (input[2] == MAGIC_BYTE_2) && (input[3] == MAGIC_BYTE_3)
+            && (input[4] == MAGIC_BYTE_4) && (input[5] == MAGIC_BYTE_5) && (input[6] == MAGIC_BYTE_6) && (input[7] == MAGIC_BYTE_7);
+        mutable header_cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: 8u64, overflowed: false };
+        let version: u32 = read_u32_value(@mutable header_cursor, input);
+        let flags: u32 = read_u32_value(@mutable header_cursor, input);
+        let payload_len: u64 = read_u64_value(@mutable header_cursor, input);
+        let stored_hash: u64 = read_u64_value(@mutable header_cursor, input);
+        let available_payload: u64 = input.length - SAVESTATE_HEADER_BYTES;
+        transition {
+            !magic_ok -> DecodeResult {
+                    status: DecodeStatus::InvalidMagic,
+                    metadata: empty_meta,
+                    state_hash: 0u64
+                },
+            version != SAVESTATE_VERSION || flags != 0u32 -> DecodeResult {
+                    status: DecodeStatus::UnsupportedVersion,
+                    metadata: empty_meta,
+                    state_hash: 0u64
+                },
+            payload_len > available_payload -> DecodeResult {
+                    status: DecodeStatus::Truncated,
+                    metadata: empty_meta,
+                    state_hash: 0u64
+                },
+            _ -> verify_checksum(input, cpu, state, empty_meta, payload_len, stored_hash)
+        }
+    }
+
+    machine verify_checksum(
+        input: @[u8],
+        cpu: @mutable |wdc_registers|::Cpu,
+        state: @mutable |board|::State,
+        empty_meta: SavestateMetadata,
+        payload_len: u64,
+        stored_hash: u64
+    ) -> DecodeResult
+        requires input.length >= SAVESTATE_HEADER_BYTES && payload_len <= input.length - SAVESTATE_HEADER_BYTES
+        reaches none
+    {
+        let computed_hash: u64 = fnv1a_hash_slice(input, SAVESTATE_HEADER_BYTES, payload_len);
+        transition computed_hash == stored_hash {
+            false -> DecodeResult {
+                    status: DecodeStatus::ChecksumMismatch,
+                    metadata: empty_meta,
+                    state_hash: 0u64
+                },
+            true -> apply_payload(input, cpu, state, empty_meta, payload_len, stored_hash)
+        }
+    }
+
+    machine apply_payload(
+        input: @[u8],
+        cpu: @mutable |wdc_registers|::Cpu,
+        state: @mutable |board|::State,
+        empty_meta: SavestateMetadata,
+        payload_len: u64,
+        stored_hash: u64
+    ) -> DecodeResult
+        requires input.length >= SAVESTATE_HEADER_BYTES && payload_len <= input.length - SAVESTATE_HEADER_BYTES
+        reaches none
+    {
+        let payload_end: u64 = SAVESTATE_HEADER_BYTES + payload_len;
+        let payload_view: @[u8] = @input[SAVESTATE_HEADER_BYTES..payload_end];
+        mutable cursor: |codec|::BinaryCursor = |codec|::create_cursor();
+        let metadata: SavestateMetadata = read_metadata(@mutable cursor, payload_view);
+        read_cpu(@mutable cursor, payload_view, cpu);
+        let board_ok: bool8 = read_board_state(@mutable cursor, payload_view, state);
+        let exact_end: bool8 = !cursor.overflowed && board_ok && (cursor.offset == payload_len);
+        transition exact_end {
+            true -> DecodeResult {
+                    status: DecodeStatus::Ok,
+                    metadata: metadata,
+                    state_hash: stored_hash
+                },
+            false -> DecodeResult {
+                    status: DecodeStatus::InvalidPayload,
+                    metadata: empty_meta,
+                    state_hash: 0u64
+                }
+        }
+    }
+}
