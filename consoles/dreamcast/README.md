@@ -139,6 +139,19 @@ With MDEN and MDTSEL both set, the next programmed SPG V-out edge starts a trans
 
 Nonzero hardware delay, reversed word order or a rejected descriptor list returns `MapleDmaFault` at the trigger boundary. A positive-budget retry reattempts the pending transfer before another instruction. The current model omits wire latency, subdevices, light guns and motor feedback.
 
+## Optional revision byte reads
+
+By default, reads of the PowerVR and system bus revision registers require aligned longwords. [Sega's hardware outline, table 2-6](https://www.scribd.com/document/626429325/Dreamcast-Hardware-Specification-Outline) lists four-byte accesses for system control registers and four-byte or 32-byte accesses for TA/PVR registers. It gives no result for narrower reads. The [SH7750 MPX interface](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware#page=563) transmits the access size separately from the address.
+
+Set `board.revision_bytes = true` or use [chd_probe](../../apps/chd_probe/README.md) with `--gdrom-revisions` to try two additional data reads. This option follows [Flycast's separate narrow-read policies](https://github.com/flyinghead/flycast/blob/master/core/hw/holly/sb_mem.cpp#L83-L92) and its [system bus revision value](https://github.com/flyinghead/flycast/blob/master/core/hw/holly/sb.cpp#L622). These are emulator assumptions without a hardware trace.
+
+| Physical address | Register | Optional byte | Ordinary longword |
+|---|---|---|---|
+| `0x005F8004` | PVR REVISION | `0x00` | `0x11` |
+| `0x005F689C` | SB_SBREV | `0x0B` | `0x0B` |
+
+The option survives reload and restore. It leaves privilege and MMU checks intact. No other byte lanes, halfwords, stores or instruction fetches are enabled. The [video tests](tests/video.omg) exercise user mappings, retry and replay.
+
 ## G2 and wave memory
 
 Provide 2 MiB of caller-owned wave memory alongside RAM and VRAM by calling `run_with_memory(@mutable dc, ram, vram, wave, limit)`. Include all three slices in a checkpoint. The two earlier entry points leave wave memory unbacked. The SH-4 can access the linear wave memory window at physical addresses `0x00800000–0x009FFFFF`.
