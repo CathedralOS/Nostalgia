@@ -1,0 +1,618 @@
+// Game Boy Advance PPU State, Register Writes, Timing Helpers & Scanline Primitives.
+//
+// Owns `GbaPpu`, `PpuSyncOutcome`, `ScanlineBuffer`, LCD/register constants,
+// 28-bit signed 20.8 affine reference latches (`BG2X/Y`, `BG3X/Y`), `DISPSTAT`
+// VCount-match IRQ logic, next-event horizon calculation, and safe per-scanline
+// pixel/buffer primitives shared by the tiled, affine, sprite, and compositor stages.
+
+use interrupts.omg;
+
+public const GBA_SCREEN_WIDTH: u32 = 240u32;
+public const GBA_SCREEN_HEIGHT: u32 = 160u32;
+public const GBA_FRAMEBUFFER_PIXELS: u64 = 38400u64;
+
+public const CYCLES_VISIBLE_SCANLINE: u32 = 960u32;
+public const CYCLES_HBLANK: u32 = 272u32;
+public const CYCLES_PER_SCANLINE: u32 = 1232u32;
+public const SCANLINES_VISIBLE: u16 = 160u16;
+public const SCANLINES_TOTAL: u16 = 228u16;
+public const CYCLES_PER_FRAME: u64 = 280896u64;
+
+public const DISPCNT_MODE_MASK: u16 = 0x0007u16;
+public const DISPCNT_FRAME_SELECT: u16 = 0x0010u16;
+public const DISPCNT_OBJ_1D_MAPPING: u16 = 0x0040u16;
+public const DISPCNT_FORCED_BLANK: u16 = 0x0080u16;
+public const DISPCNT_BG0_ENABLE: u16 = 0x0100u16;
+public const DISPCNT_BG1_ENABLE: u16 = 0x0200u16;
+public const DISPCNT_BG2_ENABLE: u16 = 0x0400u16;
+public const DISPCNT_BG3_ENABLE: u16 = 0x0800u16;
+public const DISPCNT_OBJ_ENABLE: u16 = 0x1000u16;
+public const DISPCNT_WIN0_ENABLE: u16 = 0x2000u16;
+public const DISPCNT_WIN1_ENABLE: u16 = 0x4000u16;
+public const DISPCNT_OBJWIN_ENABLE: u16 = 0x8000u16;
+
+public const DISPSTAT_VBLANK_FLAG: u16 = 0x0001u16;
+public const DISPSTAT_HBLANK_FLAG: u16 = 0x0002u16;
+public const DISPSTAT_VCOUNT_FLAG: u16 = 0x0004u16;
+public const DISPSTAT_VBLANK_IRQ: u16 = 0x0008u16;
+public const DISPSTAT_HBLANK_IRQ: u16 = 0x0010u16;
+public const DISPSTAT_VCOUNT_IRQ: u16 = 0x0020u16;
+
+public const LAYER_BG2: u8 = 2u8;
+public const LAYER_OBJ: u8 = 4u8;
+public const LAYER_BACKDROP: u8 = 5u8;
+
+public const WIN_MASK_ALL: u8 = 0x3Fu8;
+public const WIN_MASK_SFX: u8 = 0x20u8;
+
+public data GbaPpu [copy] {
+    dispcnt: u16;
+    greenswap: u16;
+    dispstat: u16;
+    vcount: u16;
+    bg_cnt: [u16; 4];
+    bg_hofs: [u16; 4];
+    bg_vofs: [u16; 4];
+    bg2_pa: u16;
+    bg2_pb: u16;
+    bg2_pc: u16;
+    bg2_pd: u16;
+    bg2_x: u32;
+    bg2_y: u32;
+    bg2_ref_x: i32;
+    bg2_ref_y: i32;
+    bg3_pa: u16;
+    bg3_pb: u16;
+    bg3_pc: u16;
+    bg3_pd: u16;
+    bg3_x: u32;
+    bg3_y: u32;
+    bg3_ref_x: i32;
+    bg3_ref_y: i32;
+    win0h: u16;
+    win1h: u16;
+    win0v: u16;
+    win1v: u16;
+    winin: u16;
+    winout: u16;
+    mosaic: u16;
+    bldcnt: u16;
+    bldalpha: u16;
+    bldy: u16;
+    line_cycle: u32;
+    in_hblank: bool8;
+    last_sync_cycle: u64;
+    frame_count: u64;
+}
+
+public data PpuSyncOutcome [copy] {
+    frame_completed: bool8;
+    vblank_entered: bool8;
+    scanlines_rendered: u32;
+    dma_triggered: bool8;
+}
+
+// Per-scanline compositing buffers (~3.6 KB stack scratch, reused per visible line).
+public data ScanlineBuffer {
+    top_color: [u16; 240];
+    top_layer: [u8; 240];
+    top_semi: [u8; 240];
+    sec_color: [u16; 240];
+    sec_layer: [u8; 240];
+    win_mask: [u8; 240];
+    obj_color: [u16; 240];
+    obj_prio: [u8; 240];
+    obj_semi: [u8; 240];
+    obj_valid: [u8; 240];
+    obj_win: [u8; 240];
+    has_any_obj: bool8;
+    has_semi_obj: bool8;
+    obj_prio_mask: u8;
+}
+
+public machine sign_extend_28(
+    raw: u32
+) -> i32
+    reaches none
+{
+    let masked: u32 = raw & 0x0FFF_FFFFu32;
+    let as_pos: i32 = masked as i32;
+    transition (masked & 0x0800_0000u32) != 0u32 {
+        true -> as_pos -% 268435456i32,
+        false -> as_pos
+    }
+}
+
+public machine u16_as_signed_i32(
+    half: u16
+) -> i32
+    reaches none
+{
+    let signed_val: i32 = half as i32;
+    transition half >= 32768u16 {
+        true -> signed_val -% 65536i32,
+        false -> signed_val
+    }
+}
+
+public machine create_ppu(
+) -> GbaPpu
+    reaches none
+{
+    GbaPpu {
+        dispcnt: DISPCNT_FORCED_BLANK,
+        bg2_pa: 0x0100u16,
+        bg2_pd: 0x0100u16,
+        bg3_pa: 0x0100u16,
+        bg3_pd: 0x0100u16,
+        ..
+    }
+}
+
+public machine init_ppu(
+    ppu: @mutable GbaPpu
+)
+    reaches none
+{
+    let fresh: GbaPpu = create_ppu();
+    ppu.dispcnt = fresh.dispcnt;
+    ppu.greenswap = fresh.greenswap;
+    ppu.dispstat = fresh.dispstat;
+    ppu.vcount = fresh.vcount;
+    ppu.bg_cnt = fresh.bg_cnt;
+    ppu.bg_hofs = fresh.bg_hofs;
+    ppu.bg_vofs = fresh.bg_vofs;
+    ppu.bg2_pa = fresh.bg2_pa;
+    ppu.bg2_pb = fresh.bg2_pb;
+    ppu.bg2_pc = fresh.bg2_pc;
+    ppu.bg2_pd = fresh.bg2_pd;
+    ppu.bg2_x = fresh.bg2_x;
+    ppu.bg2_y = fresh.bg2_y;
+    ppu.bg2_ref_x = fresh.bg2_ref_x;
+    ppu.bg2_ref_y = fresh.bg2_ref_y;
+    ppu.bg3_pa = fresh.bg3_pa;
+    ppu.bg3_pb = fresh.bg3_pb;
+    ppu.bg3_pc = fresh.bg3_pc;
+    ppu.bg3_pd = fresh.bg3_pd;
+    ppu.bg3_x = fresh.bg3_x;
+    ppu.bg3_y = fresh.bg3_y;
+    ppu.bg3_ref_x = fresh.bg3_ref_x;
+    ppu.bg3_ref_y = fresh.bg3_ref_y;
+    ppu.win0h = fresh.win0h;
+    ppu.win1h = fresh.win1h;
+    ppu.win0v = fresh.win0v;
+    ppu.win1v = fresh.win1v;
+    ppu.winin = fresh.winin;
+    ppu.winout = fresh.winout;
+    ppu.mosaic = fresh.mosaic;
+    ppu.bldcnt = fresh.bldcnt;
+    ppu.bldalpha = fresh.bldalpha;
+    ppu.bldy = fresh.bldy;
+    ppu.line_cycle = fresh.line_cycle;
+    ppu.in_hblank = fresh.in_hblank;
+    ppu.last_sync_cycle = fresh.last_sync_cycle;
+    ppu.frame_count = fresh.frame_count;
+}
+
+public machine reload_affine_refs(
+    ppu: @mutable GbaPpu
+)
+    reaches none
+{
+    ppu.bg2_ref_x = sign_extend_28(ppu.bg2_x);
+    ppu.bg2_ref_y = sign_extend_28(ppu.bg2_y);
+    ppu.bg3_ref_x = sign_extend_28(ppu.bg3_x);
+    ppu.bg3_ref_y = sign_extend_28(ppu.bg3_y);
+}
+
+public machine advance_affine_refs_hblank(
+    ppu: @mutable GbaPpu
+)
+    reaches none
+{
+    // Authentic GBA hardware increments internal affine reference points by PB/PD at HBlank.
+    ppu.bg2_ref_x = ppu.bg2_ref_x +% u16_as_signed_i32(ppu.bg2_pb);
+    ppu.bg2_ref_y = ppu.bg2_ref_y +% u16_as_signed_i32(ppu.bg2_pd);
+    ppu.bg3_ref_x = ppu.bg3_ref_x +% u16_as_signed_i32(ppu.bg3_pb);
+    ppu.bg3_ref_y = ppu.bg3_ref_y +% u16_as_signed_i32(ppu.bg3_pd);
+}
+
+public machine write_bg2_x_low(
+    ppu: @mutable GbaPpu,
+    low16: u16
+)
+    reaches none
+{
+    ppu.bg2_x = (ppu.bg2_x & 0x0FFF_0000u32) | (low16 as u32);
+    ppu.bg2_ref_x = sign_extend_28(ppu.bg2_x);
+}
+
+public machine write_bg2_x_high(
+    ppu: @mutable GbaPpu,
+    high16: u16
+)
+    reaches none
+{
+    ppu.bg2_x = (ppu.bg2_x & 0x0000_FFFFu32) | (((high16 & 0x0FFFu16) as u32) << 16u32);
+    ppu.bg2_ref_x = sign_extend_28(ppu.bg2_x);
+}
+
+public machine write_bg2_y_low(
+    ppu: @mutable GbaPpu,
+    low16: u16
+)
+    reaches none
+{
+    ppu.bg2_y = (ppu.bg2_y & 0x0FFF_0000u32) | (low16 as u32);
+    ppu.bg2_ref_y = sign_extend_28(ppu.bg2_y);
+}
+
+public machine write_bg2_y_high(
+    ppu: @mutable GbaPpu,
+    high16: u16
+)
+    reaches none
+{
+    ppu.bg2_y = (ppu.bg2_y & 0x0000_FFFFu32) | (((high16 & 0x0FFFu16) as u32) << 16u32);
+    ppu.bg2_ref_y = sign_extend_28(ppu.bg2_y);
+}
+
+public machine write_bg3_x_low(
+    ppu: @mutable GbaPpu,
+    low16: u16
+)
+    reaches none
+{
+    ppu.bg3_x = (ppu.bg3_x & 0x0FFF_0000u32) | (low16 as u32);
+    ppu.bg3_ref_x = sign_extend_28(ppu.bg3_x);
+}
+
+public machine write_bg3_x_high(
+    ppu: @mutable GbaPpu,
+    high16: u16
+)
+    reaches none
+{
+    ppu.bg3_x = (ppu.bg3_x & 0x0000_FFFFu32) | (((high16 & 0x0FFFu16) as u32) << 16u32);
+    ppu.bg3_ref_x = sign_extend_28(ppu.bg3_x);
+}
+
+public machine write_bg3_y_low(
+    ppu: @mutable GbaPpu,
+    low16: u16
+)
+    reaches none
+{
+    ppu.bg3_y = (ppu.bg3_y & 0x0FFF_0000u32) | (low16 as u32);
+    ppu.bg3_ref_y = sign_extend_28(ppu.bg3_y);
+}
+
+public machine write_bg3_y_high(
+    ppu: @mutable GbaPpu,
+    high16: u16
+)
+    reaches none
+{
+    ppu.bg3_y = (ppu.bg3_y & 0x0000_FFFFu32) | (((high16 & 0x0FFFu16) as u32) << 16u32);
+    ppu.bg3_ref_y = sign_extend_28(ppu.bg3_y);
+}
+
+public machine write_dispstat(
+    ppu: @mutable GbaPpu,
+    value: u16,
+    interrupts: @mutable |interrupts|::GbaInterrupts
+)
+    reaches none
+{
+    let was_vcount_match: bool8 = (ppu.dispstat & DISPSTAT_VCOUNT_FLAG) != 0u16;
+    let preserved_status: u16 = ppu.dispstat & 0x0007u16;
+    let writable_bits: u16 = value & 0xFF38u16;
+    ppu.dispstat = preserved_status | writable_bits;
+    let lyc: u16 = (ppu.dispstat >> 8u16) & 0x00FFu16;
+    let matched: bool8 = ppu.vcount == lyc;
+    let cleared: u16 = ppu.dispstat & (0xFFFFu16 ^ DISPSTAT_VCOUNT_FLAG);
+    let next_stat: u16 = match matched {
+        true -> cleared | DISPSTAT_VCOUNT_FLAG,
+        false -> cleared
+    };
+    ppu.dispstat = next_stat;
+    let fire_irq: bool8 = (!was_vcount_match) && matched && ((next_stat & DISPSTAT_VCOUNT_IRQ) != 0u16);
+    transition fire_irq {
+        true -> |interrupts|::request_irq(interrupts, |interrupts|::IRQ_VCOUNT),
+        false -> {}
+    }
+}
+
+public machine update_vcount_match_flag(
+    ppu: @mutable GbaPpu,
+    interrupts: @mutable |interrupts|::GbaInterrupts
+)
+    reaches none
+{
+    let lyc: u16 = (ppu.dispstat >> 8u16) & 0x00FFu16;
+    let matched: bool8 = ppu.vcount == lyc;
+    let cleared: u16 = ppu.dispstat & (0xFFFFu16 ^ DISPSTAT_VCOUNT_FLAG);
+    let next_stat: u16 = match matched {
+        true -> cleared | DISPSTAT_VCOUNT_FLAG,
+        false -> cleared
+    };
+    ppu.dispstat = next_stat;
+    let fire_irq: bool8 = matched && ((next_stat & DISPSTAT_VCOUNT_IRQ) != 0u16);
+    transition fire_irq {
+        true -> |interrupts|::request_irq(interrupts, |interrupts|::IRQ_VCOUNT),
+        false -> {}
+    }
+}
+
+public machine next_ppu_event_cycle(
+    ppu: @GbaPpu
+) -> u64
+    reaches none
+{
+    let delta: u32 = match ppu.line_cycle < CYCLES_VISIBLE_SCANLINE {
+        true -> CYCLES_VISIBLE_SCANLINE - ppu.line_cycle,
+        false ->
+            match ppu.line_cycle < CYCLES_PER_SCANLINE {
+                true -> CYCLES_PER_SCANLINE - ppu.line_cycle,
+                false -> 1u32
+            }
+    };
+    ppu.last_sync_cycle +% (delta as u64)
+}
+
+// ============================================================================
+// Safe VRAM / Palette / Framebuffer & ScanlineBuffer Primitives
+// ============================================================================
+
+public machine read_le_u16_safe(
+    bytes: @[u8],
+    offset: u64
+) -> u16
+    reaches none
+{
+    transition bytes.length >= 2u64 && offset <= bytes.length - 2u64 {
+        true -> load_pair(bytes, offset),
+        false -> 0u16
+    }
+
+    machine load_pair(
+        bytes: @[u8],
+        offset: u64
+    ) -> u16
+        requires bytes.length >= 2u64 && offset <= bytes.length - 2u64
+        reaches none
+    {
+        let lo: u16 = bytes[offset] as u16;
+        let hi: u16 = bytes[offset + 1u64] as u16;
+        lo | (hi << 8u16)
+    }
+}
+
+public machine read_u8_safe(
+    bytes: @[u8],
+    offset: u64
+) -> u8
+    reaches none
+{
+    transition offset < bytes.length {
+        true -> bytes[offset],
+        false -> 0u8
+    }
+}
+
+public machine write_pixel_safe(
+    framebuffer: @mutable [u16],
+    pixel_index: u64,
+    color: u16
+)
+    reaches none
+{
+    transition pixel_index < framebuffer.length {
+        true -> store_pixel(framebuffer, pixel_index, color),
+        false -> {}
+    }
+
+    machine store_pixel(
+        framebuffer: @mutable [u16],
+        pixel_index: u64,
+        color: u16
+    )
+        requires pixel_index < framebuffer.length
+        reaches none
+    {
+        framebuffer[pixel_index] = color;
+    }
+}
+
+public machine fill_scanline_color(
+    framebuffer: @mutable [u16],
+    line_y: u32,
+    color: u16
+)
+    reaches none
+{
+    let base_index: u64 = (line_y as u64) *% (GBA_SCREEN_WIDTH as u64);
+    transition framebuffer.length >= 240u64 && base_index <= framebuffer.length - 240u64 {
+        true -> start_fast(framebuffer, base_index, color),
+        false -> fill_safe(framebuffer, base_index, 0u32, color)
+    }
+
+    machine start_fast(
+        framebuffer: @mutable [u16],
+        base_index: u64,
+        color: u16
+    )
+        requires framebuffer.length >= 240u64 && base_index <= framebuffer.length - 240u64
+        reaches none
+    {
+        let row_slice: @mutable [u16] = @mutable framebuffer[base_index..(base_index + 240u64)];
+        transition row_slice.length == 240u64 {
+            true -> fill_fast(row_slice, 0u64, color),
+            false -> {}
+        }
+    }
+
+    machine fill_fast(
+        row_slice: @mutable [u16],
+        x_pos: u64,
+        color: u16
+    )
+        requires x_pos <= 240u64 && row_slice.length == 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> store_fast(row_slice, x_pos, color)
+        }
+    }
+
+    machine store_fast(
+        row_slice: @mutable [u16],
+        x_pos: u64,
+        color: u16
+    )
+        requires x_pos < 240u64 && row_slice.length == 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        row_slice[x_pos] = color;
+        fill_fast(row_slice, x_pos + 1u64, color);
+    }
+
+    machine fill_safe(
+        framebuffer: @mutable [u16],
+        base_index: u64,
+        x_pos: u32,
+        color: u16
+    )
+        requires x_pos <= GBA_SCREEN_WIDTH
+        terminates by GBA_SCREEN_WIDTH - x_pos
+        reaches none
+    {
+        transition x_pos < GBA_SCREEN_WIDTH {
+            false -> {},
+            true -> put_next(framebuffer, base_index, x_pos, color)
+        }
+    }
+
+    machine put_next(
+        framebuffer: @mutable [u16],
+        base_index: u64,
+        x_pos: u32,
+        color: u16
+    )
+        requires x_pos < GBA_SCREEN_WIDTH
+        terminates by GBA_SCREEN_WIDTH - x_pos
+        reaches none
+    {
+        write_pixel_safe(framebuffer, base_index +% (x_pos as u64), color);
+        fill_safe(framebuffer, base_index, x_pos + 1u32, color);
+    }
+}
+
+public machine init_scanline_buffer(
+    buf: @mutable ScanlineBuffer,
+    backdrop: u16,
+    default_win_mask: u8
+)
+    reaches none
+{
+    buf.has_any_obj = false;
+    buf.has_semi_obj = false;
+    init_x(buf, 0u64, backdrop, default_win_mask);
+
+    machine init_x(
+        buf: @mutable ScanlineBuffer,
+        x_pos: u64,
+        backdrop: u16,
+        default_win_mask: u8
+    )
+        requires x_pos <= 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> set_slot(buf, x_pos, backdrop, default_win_mask)
+        }
+    }
+
+    machine set_slot(
+        buf: @mutable ScanlineBuffer,
+        x_pos: u64,
+        backdrop: u16,
+        default_win_mask: u8
+    )
+        requires x_pos < 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        buf.top_color[x_pos] = backdrop;
+        buf.top_layer[x_pos] = LAYER_BACKDROP;
+        buf.sec_color[x_pos] = backdrop;
+        buf.sec_layer[x_pos] = LAYER_BACKDROP;
+        buf.win_mask[x_pos] = default_win_mask;
+        init_x(buf, x_pos + 1u64, backdrop, default_win_mask);
+    }
+}
+
+// Push a non-transparent pixel into the front-to-back top/second stack at `x_pos`.
+public machine push_layer_pixel(
+    buf: @mutable ScanlineBuffer,
+    x_pos: u64,
+    color: u16,
+    layer_id: u8,
+    semi: u8
+)
+    requires x_pos < 240u64
+    reaches none
+{
+    transition buf.top_layer[x_pos] == LAYER_BACKDROP {
+        true -> write_top(buf, x_pos, color, layer_id, semi),
+        false -> maybe_write_sec(buf, x_pos, color, layer_id)
+    }
+
+    machine write_top(
+        buf: @mutable ScanlineBuffer,
+        x_pos: u64,
+        color: u16,
+        layer_id: u8,
+        semi: u8
+    )
+        requires x_pos < 240u64
+        reaches none
+    {
+        buf.top_color[x_pos] = color;
+        buf.top_layer[x_pos] = layer_id;
+        buf.top_semi[x_pos] = semi;
+    }
+
+    machine maybe_write_sec(
+        buf: @mutable ScanlineBuffer,
+        x_pos: u64,
+        color: u16,
+        layer_id: u8
+    )
+        requires x_pos < 240u64
+        reaches none
+    {
+        transition buf.sec_layer[x_pos] == LAYER_BACKDROP {
+            true -> write_sec(buf, x_pos, color, layer_id),
+            false -> {}
+        }
+    }
+
+    machine write_sec(
+        buf: @mutable ScanlineBuffer,
+        x_pos: u64,
+        color: u16,
+        layer_id: u8
+    )
+        requires x_pos < 240u64
+        reaches none
+    {
+        buf.sec_color[x_pos] = color;
+        buf.sec_layer[x_pos] = layer_id;
+    }
+}

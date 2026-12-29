@@ -1,0 +1,665 @@
+// Diablo-room facade for `consoles/gba/` (`nostalgia_console_gba`).
+//
+// Exposes a uniform, statically crash-free (`reaches none`, zero `Unsafe`)
+// Game Boy Advance console exterior wired onto:
+//   - `nostalgia_gba_core` (migrated from `CathedralOS/Atlantis`)
+//   - `state/savestate.omg` (`NGBAST01` + legacy `ATLSST01` pre-mutation codec)
+//   - `nostalgia_runtime_machines` (`RationalClock`, `DeterministicHardwareProfile`,
+//     `FrameDescriptor`, `AudioFormat`, `FaultVerdict`, `MachineId`)
+//   - `nostalgia_media_cartridges` (`GbaHeaderInfo` ROM header inspection)
+//   - `silicon_interconnects` (`JoybusCommand`, `MultiLinkBus` for GC+GBA islands)
+
+use {nostalgia_gba_core}/apu.omg as gba_apu;
+use {nostalgia_gba_core}/cartridge.omg as gba_cart;
+use {nostalgia_gba_core}/console.omg as gba_core;
+use {nostalgia_gba_core}/memory_map.omg as gba_mem;
+use {nostalgia_gba_core}/ppu.omg as gba_ppu;
+use {nostalgia_gba_core}/sio.omg as gba_sio;
+use {nostalgia_media_cartridges}/gba_header.omg;
+use {nostalgia_runtime_machines}/audio.omg as rt_audio;
+use {nostalgia_runtime_machines}/clocks.omg as rt_clocks;
+use {nostalgia_runtime_machines}/faults.omg as rt_faults;
+use {nostalgia_runtime_machines}/machines.omg as rt_machines;
+use {nostalgia_runtime_machines}/settings.omg as rt_settings;
+use {nostalgia_runtime_machines}/video.omg as rt_video;
+use {silicon_core}/fault.omg as silicon_fault;
+use {silicon_interconnects}/joybus_wire.omg as joybus;
+use {silicon_interconnects}/serial_link.omg;
+use state/savestate.omg as gba_state;
+
+// ============================================================================
+// Public Hardware Constants & Re-Exported Types
+// ============================================================================
+
+public const GBA_MASTER_CLOCK_HZ: u64 = 16_777_216u64;
+public const GBA_SCREEN_WIDTH: u32 = |gba_ppu|::GBA_SCREEN_WIDTH;
+public const GBA_SCREEN_HEIGHT: u32 = |gba_ppu|::GBA_SCREEN_HEIGHT;
+public const GBA_FRAMEBUFFER_PIXELS: u64 = |gba_ppu|::GBA_FRAMEBUFFER_PIXELS;
+public const GBA_CYCLES_PER_FRAME: u64 = |gba_ppu|::CYCLES_PER_FRAME;
+public const GBA_AUDIO_SAMPLE_RATE_HZ: u32 = |gba_apu|::APU_SAMPLE_RATE_HZ;
+
+public const KEY_A: u16 = |gba_core|::KEY_A;
+public const KEY_B: u16 = |gba_core|::KEY_B;
+public const KEY_SELECT: u16 = |gba_core|::KEY_SELECT;
+public const KEY_START: u16 = |gba_core|::KEY_START;
+public const KEY_RIGHT: u16 = |gba_core|::KEY_RIGHT;
+public const KEY_LEFT: u16 = |gba_core|::KEY_LEFT;
+public const KEY_UP: u16 = |gba_core|::KEY_UP;
+public const KEY_DOWN: u16 = |gba_core|::KEY_DOWN;
+public const KEY_R: u16 = |gba_core|::KEY_R;
+public const KEY_L: u16 = |gba_core|::KEY_L;
+
+public data GbaRamBuffers = |gba_mem|::GbaRamBuffers;
+public data GbaMemoryBacking<'mem> = |gba_mem|::GbaMemoryBacking<'mem>;
+public data GbaExecutionCache = |gba_core|::GbaExecutionCache;
+public data SaveMediaKind = |gba_cart|::SaveMediaKind;
+public data GbaStateFormat = |gba_state|::GbaStateFormat;
+public data GbaStateEncodeResult = |gba_state|::GbaStateEncodeResult;
+public data GbaStateDecodeResult = |gba_state|::GbaStateDecodeResult;
+
+// Simulation-affecting GBA hardware configuration (strictly isolated from any
+// host presentation settings and convertible into `DeterministicHardwareProfile`).
+public data GbaDeterministicProfile [copy] {
+    region: |rt_machines|::Region;
+    hardware_revision: u16;
+    crystal_ppm_trim: i32;
+    initial_rtc_unix_seconds: u64;
+    power_on_ram_seed: u64;
+    deterministic_flags: u32;
+    skip_bios: bool8;
+    tier1_enabled: bool8;
+    fault_policy: |silicon_fault|::FaultPolicy;
+}
+
+public data GbaCartridgeLoadResult [copy] {
+    seated: bool8;
+    rom_size_bytes: u32;
+    save_kind: SaveMediaKind;
+    header: |gba_header|::GbaHeaderInfo;
+}
+
+public data GbaStepOutcome [copy] {
+    disposition: |silicon_fault|::StepDisposition;
+    fault_verdict: |rt_faults|::FaultVerdict;
+    cycles_executed: u64;
+    frame_index: u64;
+}
+
+public data GbaConsole<'mem> {
+    core: |gba_core|::GbaConsole<'mem>;
+    profile: GbaDeterministicProfile;
+    machine_id: |rt_machines|::MachineId;
+    save_kind: SaveMediaKind;
+    rom_size_bytes: u32;
+    rom_loaded: bool8;
+    frame_index: u64;
+    last_fault: |rt_faults|::FaultVerdict;
+}
+
+// ============================================================================
+// Profile, Clock, Video & Audio Descriptors
+// ============================================================================
+
+public machine default_deterministic_profile(
+    skip_bios: bool8
+) -> GbaDeterministicProfile
+    reaches none
+{
+    GbaDeterministicProfile {
+        region: |rt_machines|::Region::NtscU,
+        hardware_revision: 0u16,
+        crystal_ppm_trim: 0i32,
+        initial_rtc_unix_seconds: 946_684_800u64,
+        power_on_ram_seed: 0u64,
+        deterministic_flags: |rt_settings|::PROFILE_FLAG_ALL_MASK,
+        skip_bios: skip_bios,
+        tier1_enabled: true,
+        fault_policy: |silicon_fault|::FaultPolicy::HardwareAuthentic
+    }
+}
+
+public machine to_hardware_profile(
+    profile: @GbaDeterministicProfile
+) -> |rt_settings|::DeterministicHardwareProfile
+    reaches none
+{
+    |rt_settings|::create_hardware_profile(
+        |rt_machines|::ConsoleKind::Gba,
+        profile.region,
+        profile.hardware_revision,
+        profile.crystal_ppm_trim,
+        profile.initial_rtc_unix_seconds,
+        profile.power_on_ram_seed,
+        profile.deterministic_flags
+    )
+}
+
+public machine gba_master_clock(
+    profile: @GbaDeterministicProfile
+) -> |rt_clocks|::RationalClock
+    reaches none
+{
+    |rt_clocks|::apply_crystal_ppm_trim(|rt_clocks|::clock_gba(), profile.crystal_ppm_trim)
+}
+
+public machine gba_video_descriptor(
+    frame_index: u64
+) -> |rt_video|::FrameDescriptor
+    reaches none
+{
+    let base: |rt_video|::FrameDescriptor = |rt_machines|::default_video_descriptor(|rt_machines|::ConsoleKind::Gba);
+    |rt_video|::make_frame_descriptor(base.width, base.height, base.pixel_format, frame_index, base.aspect_num, base.aspect_den)
+}
+
+public machine gba_audio_format(
+) -> |rt_audio|::AudioFormat
+    reaches none
+{
+    |rt_machines|::default_audio_format(|rt_machines|::ConsoleKind::Gba)
+}
+
+// ============================================================================
+// Memory Backing, Construction & Execution Cache Helpers
+// ============================================================================
+
+public machine bind_ram_buffers<'mem>(
+    bios: @'mem [u8],
+    rom: @'mem [u8],
+    buffers: @'mem mutable GbaRamBuffers
+) -> GbaMemoryBacking<'mem>
+    reaches none
+{
+    |gba_mem|::bind_ram_buffers(bios, rom, buffers)
+}
+
+public machine create_execution_cache(
+) -> GbaExecutionCache
+    reaches none
+{
+    |gba_core|::create_gba_execution_cache()
+}
+
+public machine flush_execution_cache<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    cache: @mutable GbaExecutionCache
+)
+    reaches none
+{
+    |gba_core|::flush_execution_cache(@mutable console.core, cache);
+}
+
+public machine invalidate_caches<'mem>(
+    console: @mutable GbaConsole<'mem>
+)
+    reaches none
+{
+    |gba_core|::invalidate_console_caches(@mutable console.core);
+}
+
+public machine set_tier1_enabled<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    enabled: bool8
+)
+    reaches none
+{
+    console.profile.tier1_enabled = enabled;
+    |gba_core|::set_tier1_enabled(@mutable console.core, enabled);
+}
+
+machine clamp_rom_len_u32(
+    rom_len: u64
+) -> u32
+    reaches none
+{
+    transition rom_len > 0x0200_0000u64 {
+        true -> 0x0200_0000u32,
+        false -> (rom_len & 0xFFFF_FFFFu64) as u32
+    }
+}
+
+public machine create_console<'mem>(
+    memory: GbaMemoryBacking<'mem>,
+    profile: GbaDeterministicProfile,
+    machine_id: |rt_machines|::MachineId
+) -> GbaConsole<'mem>
+    reaches none
+{
+    let initial_rom_size: u32 = clamp_rom_len_u32(memory.rom.length);
+    mutable inner: |gba_core|::GbaConsole<'mem> = |gba_core|::create_gba_console(
+        memory,
+        SaveMediaKind::None,
+        initial_rom_size,
+        machine_id.value,
+        profile.fault_policy
+    );
+    |gba_core|::set_tier1_enabled(@mutable inner, profile.tier1_enabled);
+    |gba_core|::init_gba_console(@mutable inner, SaveMediaKind::None, initial_rom_size, profile.skip_bios);
+    GbaConsole {
+        core: inner,
+        profile: profile,
+        machine_id: machine_id,
+        save_kind: SaveMediaKind::None,
+        rom_size_bytes: initial_rom_size,
+        rom_loaded: initial_rom_size > 0u32,
+        frame_index: 0u64,
+        last_fault: |rt_faults|::verdict_none()
+    }
+}
+
+// ============================================================================
+// Cartridge Mounting, Hot-Unplug, Reset & Power Cycle
+// ============================================================================
+
+public machine load_rom_cartridge<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    rom: @'mem [u8],
+    save_kind: SaveMediaKind
+) -> GbaCartridgeLoadResult
+    reaches none
+{
+    let header: |gba_header|::GbaHeaderInfo = |gba_header|::parse_gba_header(rom);
+    let rom_size_bytes: u32 = clamp_rom_len_u32(rom.length);
+    console.core.board.memory.rom = rom;
+    console.save_kind = save_kind;
+    console.rom_size_bytes = rom_size_bytes;
+    console.rom_loaded = rom_size_bytes > 0u32;
+    console.frame_index = 0u64;
+    console.last_fault = |rt_faults|::verdict_none();
+    |gba_core|::init_gba_console(@mutable console.core, save_kind, rom_size_bytes, console.profile.skip_bios);
+    |gba_core|::set_tier1_enabled(@mutable console.core, console.profile.tier1_enabled);
+    |gba_core|::invalidate_console_caches(@mutable console.core);
+    GbaCartridgeLoadResult {
+        seated: console.core.board.cartridge.seated,
+        rom_size_bytes: rom_size_bytes,
+        save_kind: save_kind,
+        header: header
+    }
+}
+
+public machine unplug_cartridge<'mem>(
+    console: @mutable GbaConsole<'mem>
+)
+    reaches none
+{
+    |gba_core|::unplug_gba_cartridge(@mutable console.core);
+    console.rom_loaded = false;
+}
+
+public machine reset_console<'mem>(
+    console: @mutable GbaConsole<'mem>
+)
+    reaches none
+{
+    console.frame_index = 0u64;
+    console.last_fault = |rt_faults|::verdict_none();
+    |gba_core|::init_gba_console(@mutable console.core, console.save_kind, console.rom_size_bytes, console.profile.skip_bios);
+    |gba_core|::set_tier1_enabled(@mutable console.core, console.profile.tier1_enabled);
+    |gba_core|::invalidate_console_caches(@mutable console.core);
+}
+
+machine zero_u8_slice(
+    target: @mutable [u8]
+)
+    reaches none
+{
+    clear_loop(target, 0u64);
+
+    machine clear_loop(
+        target: @mutable [u8],
+        byte_index: u64
+    )
+        requires byte_index <= target.length
+        terminates by target.length - byte_index
+        reaches none
+    {
+        transition byte_index < target.length {
+            false -> {},
+            true -> clear_one(target, byte_index)
+        }
+    }
+
+    machine clear_one(
+        target: @mutable [u8],
+        byte_index: u64
+    )
+        requires byte_index < target.length
+        terminates by target.length - byte_index
+        reaches none
+    {
+        target [byte_index] = 0u8;
+        clear_loop(target, byte_index + 1u64);
+    }
+}
+
+machine zero_u16_slice(
+    target: @mutable [u16]
+)
+    reaches none
+{
+    clear_loop(target, 0u64);
+
+    machine clear_loop(
+        target: @mutable [u16],
+        word_index: u64
+    )
+        requires word_index <= target.length
+        terminates by target.length - word_index
+        reaches none
+    {
+        transition word_index < target.length {
+            false -> {},
+            true -> clear_one(target, word_index)
+        }
+    }
+
+    machine clear_one(
+        target: @mutable [u16],
+        word_index: u64
+    )
+        requires word_index < target.length
+        terminates by target.length - word_index
+        reaches none
+    {
+        target [word_index] = 0u16;
+        clear_loop(target, word_index + 1u64);
+    }
+}
+
+// Cold power cycle: clears all volatile GBA RAM banks and framebuffer while
+// preserving the seated cartridge ROM and battery-backed save RAM.
+public machine power_cycle<'mem>(
+    console: @mutable GbaConsole<'mem>
+)
+    reaches none
+{
+    zero_u8_slice(console.core.board.memory.ewram);
+    zero_u8_slice(console.core.board.memory.iwram);
+    zero_u8_slice(console.core.board.memory.palette_ram);
+    zero_u8_slice(console.core.board.memory.vram);
+    zero_u8_slice(console.core.board.memory.oam);
+    zero_u16_slice(console.core.board.memory.framebuffer);
+    reset_console(console);
+}
+
+// ============================================================================
+// Input, Execution, Video & Audio Facade
+// ============================================================================
+
+public machine set_keypad_mask<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    pressed_mask: u16
+)
+    reaches none
+{
+    |gba_core|::set_keypad_pressed_mask(@mutable console.core, pressed_mask);
+}
+
+machine build_step_outcome<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    cycles_before: u64,
+    disposition: |silicon_fault|::StepDisposition
+) -> GbaStepOutcome
+    reaches none
+{
+    let cycles_after: u64 = console.core.cpu.total_cycles;
+    let cycles_executed: u64 = match cycles_after >= cycles_before {
+        true -> cycles_after - cycles_before,
+        false -> 0u64
+    };
+    let verdict: |rt_faults|::FaultVerdict = match disposition {
+        |silicon_fault|::StepDisposition::GuestHardwareCrash { fault } -> |rt_faults|::verdict_from_silicon_fault(console.machine_id.value, fault),
+        _ -> |rt_faults|::verdict_none()
+    };
+    console.last_fault = verdict;
+    console.frame_index = console.core.board.ppu.frame_count;
+    GbaStepOutcome {
+        disposition: disposition,
+        fault_verdict: verdict,
+        cycles_executed: cycles_executed,
+        frame_index: console.frame_index
+    }
+}
+
+public machine step_cycles<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    cycle_budget: u64,
+    max_steps: u64
+) -> GbaStepOutcome
+    reaches none
+{
+    let cycles_before: u64 = console.core.cpu.total_cycles;
+    let disp: |silicon_fault|::StepDisposition = |gba_core|::run_gba_cycles(@mutable console.core, cycle_budget, max_steps);
+    build_step_outcome(console, cycles_before, disp)
+}
+
+public machine step_cycles_with_cache<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    cache: @mutable GbaExecutionCache,
+    cycle_budget: u64,
+    max_steps: u64
+) -> GbaStepOutcome
+    reaches none
+{
+    let cycles_before: u64 = console.core.cpu.total_cycles;
+    let disp: |silicon_fault|::StepDisposition = |gba_core|::run_gba_cycles_with_cache(@mutable console.core, cache, cycle_budget, max_steps);
+    build_step_outcome(console, cycles_before, disp)
+}
+
+public machine step_frame<'mem>(
+    console: @mutable GbaConsole<'mem>
+) -> GbaStepOutcome
+    reaches none
+{
+    let cycles_before: u64 = console.core.cpu.total_cycles;
+    let disp: |silicon_fault|::StepDisposition = |gba_core|::run_gba_frame(@mutable console.core);
+    build_step_outcome(console, cycles_before, disp)
+}
+
+public machine step_frame_with_cache<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    cache: @mutable GbaExecutionCache
+) -> GbaStepOutcome
+    reaches none
+{
+    let cycles_before: u64 = console.core.cpu.total_cycles;
+    let disp: |silicon_fault|::StepDisposition = |gba_core|::run_gba_frame_with_cache(@mutable console.core, cache);
+    build_step_outcome(console, cycles_before, disp)
+}
+
+public machine pixel_buffer_rgb555<'a, 'mem>(
+    console: @'a GbaConsole<'mem>
+) -> @'a [u16]
+    reaches none
+{
+    @console.core.board.memory.framebuffer[..]
+}
+
+public machine framebuffer_hash<'mem>(
+    console: @GbaConsole<'mem>
+) -> u64
+    reaches none
+{
+    |gba_core|::console_framebuffer_hash(@console.core)
+}
+
+public machine audio_samples<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    out_pcm_i16: @mutable [i16]
+) -> u64
+    ensures result <= out_pcm_i16.length
+    reaches none
+{
+    |gba_core|::drain_console_audio(@mutable console.core, out_pcm_i16)
+}
+
+// ============================================================================
+// JOYBUS & SIO Link Helpers (GameCube <-> GBA Coupled Islands & 4-GBA Link)
+// ============================================================================
+
+public machine joybus_set_contact<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    contact: |serial_link|::ContactState
+)
+    reaches none
+{
+    |gba_core|::console_set_joybus_contact(@mutable console.core, contact);
+}
+
+public machine joybus_exchange<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    command: |joybus|::JoybusCommand,
+    unplug_mid_frame: bool8
+) -> |joybus|::JoybusTransactionResult
+    reaches none
+{
+    |gba_core|::console_joybus_transact(@mutable console.core, command, unplug_mid_frame)
+}
+
+public machine joybus_write_tx<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    word: u32
+)
+    reaches none
+{
+    |gba_sio|::sio_write_joy_trans_word(@mutable console.core.board.sio, word);
+}
+
+public machine joybus_read_rx<'mem>(
+    console: @mutable GbaConsole<'mem>
+) -> u32
+    reaches none
+{
+    |gba_sio|::sio_read_joy_recv_word(@mutable console.core.board.sio)
+}
+
+public machine joybus_status<'mem>(
+    console: @GbaConsole<'mem>
+) -> u8
+    reaches none
+{
+    console.core.board.sio.joybus.joy_stat
+}
+
+public machine sio_attach_link_slot<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    slot_index: u64,
+    peer_console_id: u32,
+    contact: |serial_link|::ContactState
+) -> bool8
+    reaches none
+{
+    |serial_link|::attach_console(@mutable console.core.board.sio.link_bus, slot_index, peer_console_id, contact)
+}
+
+public machine sio_stage_tx_16<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    slot_index: u64,
+    word: u16
+) -> bool8
+    reaches none
+{
+    |serial_link|::stage_multiplayer_tx(@mutable console.core.board.sio.link_bus, slot_index, word)
+}
+
+public machine sio_exchange_multiplayer<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    perturbation: |serial_link|::TransferPerturbation
+) -> |serial_link|::MultiPlayer16ExchangeResult
+    reaches none
+{
+    let res: |serial_link|::MultiPlayer16ExchangeResult = |gba_sio|::sio_exchange_multiplayer_16(
+        @mutable console.core.board.sio,
+        console.core.cpu.total_cycles,
+        perturbation,
+        @mutable console.core.board.interrupts
+    );
+    console.core.board.horizon_invalidated = true;
+    res
+}
+
+public machine sio_exchange_normal_32<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    master_tx: u32,
+    slave_tx: u32,
+    perturbation: |serial_link|::TransferPerturbation
+) -> |serial_link|::Normal32ExchangeResult
+    reaches none
+{
+    let res: |serial_link|::Normal32ExchangeResult = |gba_sio|::sio_exchange_normal_32(
+        @mutable console.core.board.sio,
+        master_tx,
+        slave_tx,
+        console.core.cpu.total_cycles,
+        perturbation,
+        @mutable console.core.board.interrupts
+    );
+    console.core.board.horizon_invalidated = true;
+    res
+}
+
+// ============================================================================
+// Savestate Codec & Deterministic State Hash (`NGBAST01` + Legacy `ATLSST01`)
+// ============================================================================
+
+public machine required_state_bytes<'mem>(
+    console: @GbaConsole<'mem>
+) -> u64
+    reaches none
+{
+    |gba_state|::required_state_bytes(@console.core)
+}
+
+public machine encode_state<'mem>(
+    console: @GbaConsole<'mem>,
+    out_buffer: @mutable [u8]
+) -> GbaStateEncodeResult
+    reaches none
+{
+    |gba_state|::encode_gba_state(@console.core, out_buffer)
+}
+
+public machine encode_state_legacy_atlantis<'mem>(
+    console: @GbaConsole<'mem>,
+    out_buffer: @mutable [u8]
+) -> GbaStateEncodeResult
+    reaches none
+{
+    |gba_state|::encode_gba_state_legacy_atlantis(@console.core, out_buffer)
+}
+
+public machine verify_state_integrity<'mem>(
+    console: @GbaConsole<'mem>,
+    snapshot: @[u8]
+) -> GbaStateDecodeResult
+    reaches none
+{
+    |gba_state|::verify_gba_state_integrity(@console.core, snapshot)
+}
+
+public machine decode_state<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    snapshot: @[u8]
+) -> GbaStateDecodeResult
+    reaches none
+{
+    let decoded: GbaStateDecodeResult = |gba_state|::decode_gba_state(@mutable console.core, snapshot);
+    match decoded {
+        GbaStateDecodeResult::Ok { .. } -> {
+            console.save_kind = console.core.board.cartridge.save_kind;
+            console.rom_size_bytes = console.core.board.cartridge.rom_size_bytes;
+            console.rom_loaded = console.core.board.cartridge.seated;
+            console.frame_index = console.core.board.ppu.frame_count;
+            console.last_fault = |rt_faults|::verdict_none();
+        },
+        _ -> {}
+    };
+    decoded
+}
+
+public machine state_hash<'mem>(
+    console: @GbaConsole<'mem>
+) -> u64
+    reaches none
+{
+    |gba_state|::compute_gba_state_hash(@console.core)
+}

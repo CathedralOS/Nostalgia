@@ -1,0 +1,1720 @@
+// Full Game Boy Advance 32-bit Bus Decoder & Memory Map.
+//
+// Implements `silicon_core::bus::HardwareBus<GbaBoard<'mem>>` over all GBA
+// regions while delegating `0x0400_xxxx` I/O registers to `mmio_dispatch.omg`:
+//   - `0x0000_0000` BIOS (16 KB) with authentic `PC < 0x4000` read-protection latch
+//   - `0x0200_0000` EWRAM (256 KB mirrored) + SMC generation notification
+//   - `0x0300_0000` IWRAM (32 KB mirrored) + SMC generation notification
+//   - `0x0400_0000` I/O MMIO register dispatch via `mmio_dispatch`
+//   - `0x0500_0000` Palette RAM (1 KB mirrored, authentic 8-bit byte-doubling)
+//   - `0x0600_0000` VRAM (96 KB = 64 KB + 32 KB mirrored, authentic 8-bit write behavior)
+//   - `0x0700_0000` OAM (1 KB mirrored, 8-bit writes ignored)
+//   - `0x0800_0000..0x0DFF_FFFF` Game Pak ROM WS0/WS1/WS2 with `WAITCNT` waitstates + EEPROM
+//   - `0x0E00_0000..0x0FFF_FFFF` Game Pak SRAM / NOR Flash
+//   - Open-bus latch on unmapped regions + Software Micro-TLB + transient Tier 1 cache backing.
+
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/code_generation.omg;
+use {silicon_execution}/micro_op.omg;
+use {silicon_execution}/micro_tlb.omg;
+use {silicon_interconnects}/serial_link.omg;
+use apu.omg;
+use cartridge.omg;
+use dma.omg;
+use interrupts.omg;
+use mmio_dispatch.omg as mmio;
+use ppu.omg;
+use sio.omg;
+use timers.omg;
+
+public const BIOS_SIZE: u64 = 16384u64;
+public const EWRAM_SIZE: u64 = 262144u64;
+public const IWRAM_SIZE: u64 = 32768u64;
+public const PALETTE_SIZE: u64 = 1024u64;
+public const VRAM_SIZE: u64 = 98304u64;
+public const OAM_SIZE: u64 = 1024u64;
+public const SAVE_RAM_SIZE: u64 = 131072u64;
+
+public const GBA_TLB_ENTRIES: u64 = 256u64;
+public const REGION_ID_EWRAM: u32 = 2u32;
+public const REGION_ID_IWRAM: u32 = 3u32;
+public const REGION_ID_ROM: u32 = 8u32;
+public const CODE_PAGE_COUNT: u64 = 73u64;
+public const ROM_CODE_PAGE_INDEX: u64 = 72u64;
+
+public const TIER1_BLOCK_CAPACITY: u64 = 512u64;
+public const TIER1_OP_CAPACITY: u64 = 8192u64;
+public const TIER1_TAG_CAPACITY: u64 = 512u64;
+public const TIER1_TRIED_WORDS: u64 = 256u64;
+
+public const KEYINPUT_ALL_RELEASED: u16 = 0x03FFu16;
+public const DEFAULT_BIOS_LATCH: u32 = 0xE129_F000u32;
+
+// Transient Tier 1 execution cache + pre-filter tables. Decoupled out of
+// `GbaConsole` as an explicit side-struct so `GbaConsole` stays lean and fast
+// to copy/snapshot while preserving full Tier 1 performance and epoch safety.
+public data GbaExecutionCache {
+    block_cache: |micro_op|::MicroOpBlockCache<512, 8192>;
+    tier1_pc_tag: [u32; 512];
+    tier1_slot_idx: [u16; 512];
+    tier1_tried_bitmap: [u64; 256];
+    synced_epoch: u64;
+}
+
+public machine create_execution_cache(
+) -> GbaExecutionCache
+    reaches none
+{
+    GbaExecutionCache {
+        block_cache: |micro_op|::create_micro_op_block_cache::<TIER1_BLOCK_CAPACITY, TIER1_OP_CAPACITY>(),
+        synced_epoch: 0u64,
+        ..
+    }
+}
+
+public machine clear_execution_cache_tags(
+    tags: @mutable [u32; 512]
+)
+    reaches none
+{
+    clear_tag_loop(tags, 0u64);
+
+    machine clear_tag_loop(
+        tags: @mutable [u32; 512],
+        idx: u64
+    )
+        requires idx <= TIER1_TAG_CAPACITY
+        terminates by TIER1_TAG_CAPACITY - idx
+        reaches none
+    {
+        transition idx < TIER1_TAG_CAPACITY {
+            false -> {},
+            true -> zero_tag(tags, idx)
+        }
+    }
+
+    machine zero_tag(
+        tags: @mutable [u32; 512],
+        idx: u64
+    )
+        requires idx < TIER1_TAG_CAPACITY
+        terminates by TIER1_TAG_CAPACITY - idx
+        reaches none
+    {
+        tags[idx] = 0u32;
+        clear_tag_loop(tags, idx + 1u64);
+    }
+}
+
+public machine clear_execution_cache_bitmap(
+    bitmap: @mutable [u64; 256]
+)
+    reaches none
+{
+    clear_bm_loop(bitmap, 0u64);
+
+    machine clear_bm_loop(
+        bitmap: @mutable [u64; 256],
+        idx: u64
+    )
+        requires idx <= TIER1_TRIED_WORDS
+        terminates by TIER1_TRIED_WORDS - idx
+        reaches none
+    {
+        transition idx < TIER1_TRIED_WORDS {
+            false -> {},
+            true -> zero_bm(bitmap, idx)
+        }
+    }
+
+    machine zero_bm(
+        bitmap: @mutable [u64; 256],
+        idx: u64
+    )
+        requires idx < TIER1_TRIED_WORDS
+        terminates by TIER1_TRIED_WORDS - idx
+        reaches none
+    {
+        bitmap[idx] = 0u64;
+        clear_bm_loop(bitmap, idx + 1u64);
+    }
+}
+
+public machine reset_execution_cache(
+    cache: @mutable GbaExecutionCache
+)
+    reaches none
+{
+    |micro_op|::flush_block_cache::<TIER1_BLOCK_CAPACITY, TIER1_OP_CAPACITY>(@mutable cache.block_cache);
+    clear_execution_cache_tags(@mutable cache.tier1_pc_tag);
+    clear_execution_cache_bitmap(@mutable cache.tier1_tried_bitmap);
+}
+
+// Full GBA mutable RAM storage struct (plain zero-valid Value type so callers
+// can allocate it directly on OS pages via `pages::allocate_zeroed`).
+public data GbaRamBuffers {
+    ewram: [u8; 262144];
+    iwram: [u8; 32768];
+    palette_ram: [u8; 1024];
+    vram: [u8; 98304];
+    oam: [u8; 1024];
+    save_ram: [u8; 131072];
+    framebuffer: [u16; 38400];
+}
+
+// Non-owning slice view over GBA BIOS, Game Pak ROM, mutable RAM banks, and
+// RGB555 framebuffer. Keeps `GbaBoard<'mem>` and `GbaConsole<'mem>` tiny.
+public data GbaMemoryBacking<'mem> {
+    bios: @'mem [u8];
+    rom: @'mem [u8];
+    ewram: @'mem mutable [u8];
+    iwram: @'mem mutable [u8];
+    palette_ram: @'mem mutable [u8];
+    vram: @'mem mutable [u8];
+    oam: @'mem mutable [u8];
+    save_ram: @'mem mutable [u8];
+    framebuffer: @'mem mutable [u16];
+}
+
+public machine bind_ram_buffers<'mem>(
+    bios: @'mem [u8],
+    rom: @'mem [u8],
+    buffers: @'mem mutable GbaRamBuffers
+) -> GbaMemoryBacking<'mem>
+    reaches none
+{
+    GbaMemoryBacking {
+        bios: bios,
+        rom: rom,
+        ewram: @mutable buffers.ewram[..],
+        iwram: @mutable buffers.iwram[..],
+        palette_ram: @mutable buffers.palette_ram[..],
+        vram: @mutable buffers.vram[..],
+        oam: @mutable buffers.oam[..],
+        save_ram: @mutable buffers.save_ram[..],
+        framebuffer: @mutable buffers.framebuffer[..]
+    }
+}
+
+public data GbaBoard<'mem> {
+    memory: GbaMemoryBacking<'mem>;
+    interrupts: |interrupts|::GbaInterrupts;
+    timers: |timers|::GbaTimers;
+    dma: |dma|::GbaDma;
+    ppu: |ppu|::GbaPpu;
+    apu: |apu|::GbaApu;
+    sio: |sio|::GbaSio;
+    cartridge: |cartridge|::GbaCartridge;
+    micro_tlb: |micro_tlb|::MicroTlb<256>;
+    code_pages: |code_generation|::CodePageTracker<73>;
+    keyinput: u16;
+    keycnt: u16;
+    waitcnt: u16;
+    rom_wait_n16: [u32; 3];
+    rom_wait_s16: [u32; 3];
+    rom_wait_n32: [u32; 3];
+    rom_wait_s32: [u32; 3];
+    sram_wait: u32;
+    bios_latch: u32;
+    open_bus_latch: u32;
+    cpu_pc: u32;
+    dma_cycles_accumulated: u64;
+    horizon_invalidated: bool8;
+    dma_pending_immediate: bool8;
+}
+
+public machine create_gba_board<'mem>(
+    memory: GbaMemoryBacking<'mem>,
+    save_kind: |cartridge|::SaveMediaKind,
+    rom_size_bytes: u32
+) -> GbaBoard<'mem>
+    reaches none
+{
+    GbaBoard {
+        memory: memory,
+        interrupts: |interrupts|::create_interrupts(),
+        timers: |timers|::create_timers(),
+        dma: |dma|::create_dma(),
+        ppu: |ppu|::create_ppu(),
+        apu: |apu|::create_apu(),
+        sio: |sio|::create_sio(0u64, |serial_link|::ContactState::Disconnected),
+        cartridge: |cartridge|::create_cartridge(save_kind, rom_size_bytes, false),
+        micro_tlb: |micro_tlb|::create_micro_tlb::<GBA_TLB_ENTRIES>(),
+        code_pages: |code_generation|::create_code_page_tracker::<CODE_PAGE_COUNT>(),
+        keyinput: KEYINPUT_ALL_RELEASED,
+        keycnt: 0u16,
+        waitcnt: 0u16,
+        rom_wait_n16: [4u32, 4u32, 4u32],
+        rom_wait_s16: [2u32, 4u32, 8u32],
+        rom_wait_n32: [7u32, 9u32, 13u32],
+        rom_wait_s32: [5u32, 9u32, 17u32],
+        sram_wait: 4u32,
+        bios_latch: DEFAULT_BIOS_LATCH,
+        open_bus_latch: 0u32,
+        cpu_pc: 0u32,
+        dma_cycles_accumulated: 0u64,
+        horizon_invalidated: false,
+        dma_pending_immediate: false
+    }
+}
+
+// Invalidate all derived board caches (`MicroTlb`, `CodePageTracker`, waitstate
+// table, and event-horizon marker) without requiring callers to know internal
+// TLB or code-page capacities.
+public machine invalidate_board_caches<'mem>(
+    board: @mutable GbaBoard<'mem>
+)
+    reaches none
+{
+    refresh_waitstate_cache(board);
+    |micro_tlb|::invalidate_all::<GBA_TLB_ENTRIES>(@mutable board.micro_tlb);
+    |code_generation|::invalidate_all_code_pages::<CODE_PAGE_COUNT>(@mutable board.code_pages);
+    board.horizon_invalidated = true;
+}
+
+public machine init_gba_board<'mem>(
+    board: @mutable GbaBoard<'mem>,
+    save_kind: |cartridge|::SaveMediaKind,
+    rom_size_bytes: u32
+)
+    reaches none
+{
+    |interrupts|::init_interrupts(@mutable board.interrupts);
+    |timers|::init_timers(@mutable board.timers);
+    |dma|::init_dma(@mutable board.dma);
+    |ppu|::init_ppu(@mutable board.ppu);
+    |apu|::init_apu(@mutable board.apu);
+    |sio|::init_sio(@mutable board.sio, 0u64, |serial_link|::ContactState::Disconnected);
+    |cartridge|::init_cartridge(@mutable board.cartridge, save_kind, rom_size_bytes, false);
+    board.keyinput = KEYINPUT_ALL_RELEASED;
+    board.keycnt = 0u16;
+    board.waitcnt = 0u16;
+    invalidate_board_caches(board);
+    board.bios_latch = DEFAULT_BIOS_LATCH;
+    board.open_bus_latch = 0u32;
+    board.cpu_pc = 0u32;
+    board.dma_cycles_accumulated = 0u64;
+    board.horizon_invalidated = false;
+    board.dma_pending_immediate = false;
+}
+
+// ============================================================================
+// Safe little-endian byte/halfword/word slice helpers
+// ============================================================================
+
+machine slice_read_u8(
+    bytes: @[u8],
+    offset: u64
+) -> u8
+    reaches none
+{
+    transition offset < bytes.length {
+        true -> bytes[offset],
+        false -> 0u8
+    }
+}
+
+machine slice_write_u8(
+    bytes: @mutable [u8],
+    offset: u64,
+    value: u8
+)
+    reaches none
+{
+    transition offset < bytes.length {
+        true -> store_byte(bytes, offset, value),
+        false -> {}
+    }
+
+    machine store_byte(
+        bytes: @mutable [u8],
+        offset: u64,
+        value: u8
+    )
+        requires offset < bytes.length
+        reaches none
+    {
+        bytes[offset] = value;
+    }
+}
+
+machine slice_read_u16_le(
+    bytes: @[u8],
+    offset: u64
+) -> u16
+    reaches none
+{
+    let aligned: u64 = offset - (offset & 1u64);
+    transition bytes.length >= 2u64 && aligned <= bytes.length - 2u64 {
+        true -> load_half(bytes, aligned),
+        false -> 0u16
+    }
+
+    machine load_half(
+        bytes: @[u8],
+        aligned: u64
+    ) -> u16
+        requires bytes.length >= 2u64 && aligned <= bytes.length - 2u64
+        reaches none
+    {
+        let lo: u16 = bytes[aligned] as u16;
+        let hi: u16 = bytes[aligned + 1u64] as u16;
+        lo | (hi << 8u16)
+    }
+}
+
+machine slice_write_u16_le(
+    bytes: @mutable [u8],
+    offset: u64,
+    value: u16
+)
+    reaches none
+{
+    let aligned: u64 = offset - (offset & 1u64);
+    transition bytes.length >= 2u64 && aligned <= bytes.length - 2u64 {
+        true -> store_half(bytes, aligned, value),
+        false -> {}
+    }
+
+    machine store_half(
+        bytes: @mutable [u8],
+        aligned: u64,
+        value: u16
+    )
+        requires bytes.length >= 2u64 && aligned <= bytes.length - 2u64
+        reaches none
+    {
+        bytes[aligned] = (value & 0xFFu16) as u8;
+        bytes[aligned + 1u64] = ((value >> 8u16) & 0xFFu16) as u8;
+    }
+}
+
+machine slice_read_u32_le(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    reaches none
+{
+    let aligned: u64 = offset - (offset & 3u64);
+    transition bytes.length >= 4u64 && aligned <= bytes.length - 4u64 {
+        true -> load_word(bytes, aligned),
+        false -> 0u32
+    }
+
+    machine load_word(
+        bytes: @[u8],
+        aligned: u64
+    ) -> u32
+        requires bytes.length >= 4u64 && aligned <= bytes.length - 4u64
+        reaches none
+    {
+        let b0: u32 = bytes[aligned] as u32;
+        let b1: u32 = bytes[aligned + 1u64] as u32;
+        let b2: u32 = bytes[aligned + 2u64] as u32;
+        let b3: u32 = bytes[aligned + 3u64] as u32;
+        b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    }
+}
+
+machine slice_write_u32_le(
+    bytes: @mutable [u8],
+    offset: u64,
+    value: u32
+)
+    reaches none
+{
+    let aligned: u64 = offset - (offset & 3u64);
+    transition bytes.length >= 4u64 && aligned <= bytes.length - 4u64 {
+        true -> store_word(bytes, aligned, value),
+        false -> {}
+    }
+
+    machine store_word(
+        bytes: @mutable [u8],
+        aligned: u64,
+        value: u32
+    )
+        requires bytes.length >= 4u64 && aligned <= bytes.length - 4u64
+        reaches none
+    {
+        bytes[aligned] = (value & 0xFFu32) as u8;
+        bytes[aligned + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+        bytes[aligned + 2u64] = ((value >> 16u32) & 0xFFu32) as u8;
+        bytes[aligned + 3u64] = ((value >> 24u32) & 0xFFu32) as u8;
+    }
+}
+
+machine extract_lane_from_word(
+    word: u32,
+    address: u32,
+    width: |bus|::BusWidth
+) -> u32
+    reaches none
+{
+    let byte_shift: u32 = (address & 3u32) << 3u32;
+    let half_shift: u32 = (address & 2u32) << 3u32;
+    transition width {
+        |bus|::BusWidth::Byte8 -> (word >> byte_shift) & 0xFFu32,
+        |bus|::BusWidth::Halfword16 -> (word >> half_shift) & 0xFFFFu32,
+        |bus|::BusWidth::Word32 -> word,
+        |bus|::BusWidth::Doubleword64 -> word
+    }
+}
+
+machine read_from_slice_with_width(
+    bytes: @[u8],
+    offset: u64,
+    width: |bus|::BusWidth
+) -> u32
+    reaches none
+{
+    transition width {
+        |bus|::BusWidth::Byte8 -> read_b(bytes, offset),
+        |bus|::BusWidth::Halfword16 -> read_h(bytes, offset),
+        |bus|::BusWidth::Word32 -> slice_read_u32_le(bytes, offset),
+        |bus|::BusWidth::Doubleword64 -> slice_read_u32_le(bytes, offset)
+    }
+
+    machine read_b(
+        bytes: @[u8],
+        offset: u64
+    ) -> u32
+        reaches none
+    {
+        slice_read_u8(bytes, offset) as u32
+    }
+
+    machine read_h(
+        bytes: @[u8],
+        offset: u64
+    ) -> u32
+        reaches none
+    {
+        slice_read_u16_le(bytes, offset) as u32
+    }
+}
+
+machine write_to_slice_with_width(
+    bytes: @mutable [u8],
+    offset: u64,
+    width: |bus|::BusWidth,
+    value: u32
+)
+    reaches none
+{
+    transition width {
+        |bus|::BusWidth::Byte8 -> slice_write_u8(bytes, offset, (value & 0xFFu32) as u8),
+        |bus|::BusWidth::Halfword16 -> slice_write_u16_le(bytes, offset, (value & 0xFFFFu32) as u16),
+        |bus|::BusWidth::Word32 -> slice_write_u32_le(bytes, offset, value),
+        |bus|::BusWidth::Doubleword64 -> slice_write_u32_le(bytes, offset, value)
+    }
+}
+
+// ============================================================================
+// WAITCNT waitstate calculation
+// ============================================================================
+
+machine decode_first_wait(
+    bits2: u16
+) -> u32
+    reaches none
+{
+    transition bits2 & 3u16 {
+        0u16 -> 4u32,
+        1u16 -> 3u32,
+        2u16 -> 2u32,
+        _ -> 8u32
+    }
+}
+
+public machine rom_wait_cycles(
+    waitcnt: u16,
+    region: u32,
+    width: |bus|::BusWidth,
+    sequential: bool8
+) -> u32
+    reaches none
+{
+    let n_wait: u32 = match region {
+        0x08u32 -> decode_first_wait(waitcnt >> 2u16),
+        0x09u32 -> decode_first_wait(waitcnt >> 2u16),
+        0x0Au32 -> decode_first_wait(waitcnt >> 5u16),
+        0x0Bu32 -> decode_first_wait(waitcnt >> 5u16),
+        _ -> decode_first_wait(waitcnt >> 8u16)
+    };
+    let s_wait: u32 = match region {
+        0x08u32 ->
+            match (waitcnt & 0x0010u16) != 0u16 {
+                true -> 1u32,
+                false -> 2u32
+            },
+        0x09u32 ->
+            match (waitcnt & 0x0010u16) != 0u16 {
+                true -> 1u32,
+                false -> 2u32
+            },
+        0x0Au32 ->
+            match (waitcnt & 0x0080u16) != 0u16 {
+                true -> 1u32,
+                false -> 4u32
+            },
+        0x0Bu32 ->
+            match (waitcnt & 0x0080u16) != 0u16 {
+                true -> 1u32,
+                false -> 4u32
+            },
+        _ ->
+            match (waitcnt & 0x0400u16) != 0u16 {
+                true -> 1u32,
+                false -> 8u32
+            }
+    };
+    let first: u32 = match sequential {
+        true -> s_wait,
+        false -> n_wait
+    };
+    transition width {
+        |bus|::BusWidth::Word32 -> (first +% s_wait) +% 1u32,
+        |bus|::BusWidth::Doubleword64 -> (first +% s_wait) +% 1u32,
+        _ -> first
+    }
+}
+
+public machine sram_wait_cycles(
+    waitcnt: u16
+) -> u32
+    reaches none
+{
+    decode_first_wait(waitcnt)
+}
+
+public machine refresh_waitstate_cache<'mem>(
+    board: @mutable GbaBoard<'mem>
+)
+    reaches none
+{
+    let w: u16 = board.waitcnt;
+    let n0: u32 = decode_first_wait(w >> 2u16);
+    let n1: u32 = decode_first_wait(w >> 5u16);
+    let n2: u32 = decode_first_wait(w >> 8u16);
+    let s0: u32 = match (w & 0x0010u16) != 0u16 {
+        true -> 1u32,
+        false -> 2u32
+    };
+    let s1: u32 = match (w & 0x0080u16) != 0u16 {
+        true -> 1u32,
+        false -> 4u32
+    };
+    let s2: u32 = match (w & 0x0400u16) != 0u16 {
+        true -> 1u32,
+        false -> 8u32
+    };
+    board.rom_wait_n16 = [n0, n1, n2];
+    board.rom_wait_s16 = [s0, s1, s2];
+    board.rom_wait_n32 = [(n0 +% s0) +% 1u32, (n1 +% s1) +% 1u32, (n2 +% s2) +% 1u32];
+    board.rom_wait_s32 = [(s0 +% s0) +% 1u32, (s1 +% s1) +% 1u32, (s2 +% s2) +% 1u32];
+    board.sram_wait = decode_first_wait(w);
+}
+
+public machine cached_rom_wait<'mem>(
+    board: @GbaBoard<'mem>,
+    region: u32,
+    width: |bus|::BusWidth,
+    sequential: bool8
+) -> u32
+    reaches none
+{
+    let ws: u64 = match region {
+        0x08u32 -> 0u64,
+        0x09u32 -> 0u64,
+        0x0Au32 -> 1u64,
+        0x0Bu32 -> 1u64,
+        _ -> 2u64
+    };
+    let is_wide: bool8 = (width == |bus|::BusWidth::Word32) || (width == |bus|::BusWidth::Doubleword64);
+    let wide_wait: u32 = match sequential {
+        true -> board.rom_wait_s32[ws],
+        false -> board.rom_wait_n32[ws]
+    };
+    let narrow_wait: u32 = match sequential {
+        true -> board.rom_wait_s16[ws],
+        false -> board.rom_wait_n16[ws]
+    };
+    transition is_wide {
+        true -> wide_wait,
+        false -> narrow_wait
+    }
+}
+
+// ============================================================================
+// Keypad IRQ check
+// ============================================================================
+
+public machine update_keypad_irq<'mem>(
+    board: @mutable GbaBoard<'mem>
+)
+    reaches none
+{
+    let irq_enabled: bool8 = (board.keycnt & 0x4000u16) != 0u16;
+    transition irq_enabled {
+        false -> {},
+        true -> evaluate_keys(board)
+    }
+
+    machine evaluate_keys(
+        board: @mutable GbaBoard<'mem>
+    )
+        reaches none
+    {
+        let target_mask: u16 = board.keycnt & 0x03FFu16;
+        // KEYINPUT is active-low (0 = pressed); invert to get pressed bitmask.
+        let pressed_mask: u16 = (board.keyinput ^ 0x03FFu16) & 0x03FFu16;
+        let is_and_mode: bool8 = (board.keycnt & 0x8000u16) != 0u16;
+        let triggered: bool8 = match is_and_mode {
+            true -> (target_mask != 0u16) && ((pressed_mask & target_mask) == target_mask),
+            false -> (pressed_mask & target_mask) != 0u16
+        };
+        transition triggered {
+            true -> |interrupts|::request_irq(@mutable board.interrupts, |interrupts|::IRQ_KEYPAD),
+            false -> {}
+        }
+    }
+}
+
+// ============================================================================
+// Core Bus Read / Write Engine (shared by CPU and DMA)
+// ============================================================================
+
+machine is_eeprom_access<'mem>(
+    board: @GbaBoard<'mem>,
+    address: u32
+) -> bool8
+    reaches none
+{
+    let is_eeprom_media: bool8 = (board.cartridge.save_kind == |cartridge|::SaveMediaKind::Eeprom512B) || (board.cartridge.save_kind == |cartridge|::SaveMediaKind::Eeprom8KB)
+        || (board.cartridge.save_kind == |cartridge|::SaveMediaKind::EepromAuto);
+    let in_d_region: bool8 = (address & 0xFF00_0000u32) == 0x0D00_0000u32;
+    let in_window: bool8 = (board.cartridge.rom_size_bytes <= 0x0100_0000u32) || (address >= 0x0DFF_FF00u32);
+    is_eeprom_media && in_d_region && in_window
+}
+
+machine gba_bus_read_raw<'mem>(
+    board: @mutable GbaBoard<'mem>,
+    access: |bus|::BusAccess
+) -> |bus|::BusReadResult
+    reaches none
+{
+    let region: u32 = (access.address >> 24u32) & 0xFFu32;
+    transition region {
+        0x08u32 -> read_rom_ws0_fast(board, access),
+        0x03u32 -> read_iwram_fast(board, access),
+        0x02u32 -> read_ewram_fast(board, access),
+        0x00u32 -> read_bios_region(board, access),
+        0x04u32 -> read_mmio_region(board, access),
+        0x05u32 -> read_palette_region(board, access),
+        0x06u32 -> read_vram_region(board, access),
+        0x07u32 -> read_oam_region(board, access),
+        0x09u32 -> read_rom_ws0_fast(board, access),
+        0x0Au32 -> read_rom_slow(board, region, access),
+        0x0Bu32 -> read_rom_slow(board, region, access),
+        0x0Cu32 -> read_rom_slow(board, region, access),
+        0x0Du32 -> read_rom_slow(board, region, access),
+        0x0Eu32 -> read_save_region(board, access),
+        0x0Fu32 -> read_save_region(board, access),
+        _ -> read_open_bus(board, access)
+    }
+
+    machine read_rom_ws0_fast(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let aligned_offset: u64 = match access.width {
+            |bus|::BusWidth::Halfword16 -> (access.address & 0x01FF_FFFEu32) as u64,
+            |bus|::BusWidth::Byte8 -> (access.address & 0x01FF_FFFFu32) as u64,
+            _ -> (access.address & 0x01FF_FFFCu32) as u64
+        };
+        let gpio_clear: bool8 = (!board.cartridge.gpio.enabled) || ((board.cartridge.gpio.control & 0x0001u16) == 0u16) || (aligned_offset >= 0x0000_0100u64);
+        let can_fast: bool8 = board.cartridge.seated && gpio_clear && (board.memory.rom.length >= 4u64) && (aligned_offset <= board.memory.rom.length - 4u64);
+        transition can_fast {
+            true -> read_rom_ws0_direct(board, aligned_offset, access),
+            false -> read_rom_region(board, 0x08u32, access)
+        }
+    }
+
+    machine read_rom_ws0_direct(
+        board: @mutable GbaBoard<'mem>,
+        rom_offset: u64,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        requires board.memory.rom.length >= 4u64 && rom_offset <= board.memory.rom.length - 4u64
+        reaches none
+    {
+        let rom: @[u8] = board.memory.rom;
+        let val: u32 = match access.width {
+            |bus|::BusWidth::Halfword16 -> (rom[rom_offset] as u32) | ((rom[rom_offset + 1u64] as u32) << 8u32),
+            |bus|::BusWidth::Byte8 -> rom[rom_offset] as u32,
+            _ ->
+                (rom[rom_offset] as u32) | ((rom[rom_offset + 1u64] as u32) << 8u32) | ((rom[rom_offset + 2u64] as u32) << 16u32) | ((rom[rom_offset + 3u64] as u32) << 24u32)
+        };
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 ->
+                match access.sequential {
+                    true -> board.rom_wait_s32[0u64],
+                    false -> board.rom_wait_n32[0u64]
+                },
+            |bus|::BusWidth::Doubleword64 ->
+                match access.sequential {
+                    true -> board.rom_wait_s32[0u64],
+                    false -> board.rom_wait_n32[0u64]
+                },
+            _ ->
+                match access.sequential {
+                    true -> board.rom_wait_s16[0u64],
+                    false -> board.rom_wait_n16[0u64]
+                }
+        };
+        board.open_bus_latch = val;
+        |bus|::ok_read(val, wait)
+    }
+
+    machine read_ewram_fast(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let ew: @[u8] = board.memory.ewram[..];
+        let val: u32 = match ew.length >= 262_144u64 {
+            true -> load_ewram_inline(ew, access.address, access.width),
+            false -> read_from_slice_with_width(ew, (access.address & 0x0003_FFFFu32) as u64, access.width)
+        };
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 5u32,
+            |bus|::BusWidth::Doubleword64 -> 5u32,
+            _ -> 2u32
+        };
+        board.open_bus_latch = val;
+        |bus|::ok_read(val, wait)
+    }
+
+    machine load_ewram_inline(
+        ew: @[u8],
+        address: u32,
+        width: |bus|::BusWidth
+    ) -> u32
+        requires ew.length >= 262_144u64
+        reaches none
+    {
+        let a1: u64 = (address & 0x0003_FFFFu32) as u64;
+        let a2: u64 = (address & 0x0003_FFFEu32) as u64;
+        let a4: u64 = (address & 0x0003_FFFCu32) as u64;
+        transition width {
+            |bus|::BusWidth::Byte8 -> ew[a1] as u32,
+            |bus|::BusWidth::Halfword16 -> (ew[a2] as u32) | ((ew[a2 + 1u64] as u32) << 8u32),
+            _ -> (ew[a4] as u32) | ((ew[a4 + 1u64] as u32) << 8u32) | ((ew[a4 + 2u64] as u32) << 16u32) | ((ew[a4 + 3u64] as u32) << 24u32)
+        }
+    }
+
+    machine read_iwram_fast(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let iw: @[u8] = board.memory.iwram[..];
+        let val: u32 = match iw.length >= 32_768u64 {
+            true -> load_iwram_inline(iw, access.address, access.width),
+            false -> read_from_slice_with_width(iw, (access.address & 0x0000_7FFFu32) as u64, access.width)
+        };
+        board.open_bus_latch = val;
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine load_iwram_inline(
+        iw: @[u8],
+        address: u32,
+        width: |bus|::BusWidth
+    ) -> u32
+        requires iw.length >= 32_768u64
+        reaches none
+    {
+        let a1: u64 = (address & 0x0000_7FFFu32) as u64;
+        let a2: u64 = (address & 0x0000_7FFEu32) as u64;
+        let a4: u64 = (address & 0x0000_7FFCu32) as u64;
+        transition width {
+            |bus|::BusWidth::Byte8 -> iw[a1] as u32,
+            |bus|::BusWidth::Halfword16 -> (iw[a2] as u32) | ((iw[a2 + 1u64] as u32) << 8u32),
+            _ -> (iw[a4] as u32) | ((iw[a4 + 1u64] as u32) << 8u32) | ((iw[a4 + 2u64] as u32) << 16u32) | ((iw[a4 + 3u64] as u32) << 24u32)
+        }
+    }
+
+    machine read_open_bus(
+        board: @GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let val: u32 = extract_lane_from_word(board.open_bus_latch, access.address, access.width);
+        |bus|::BusReadResult {
+            value: val,
+            wait_cycles: 0u32,
+            fault_kind: |fault|::HardwareFaultKind::None,
+            open_bus: true
+        }
+    }
+
+    machine read_bios_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        transition access.address < 0x0000_4000u32 {
+            false -> read_open_bus(board, access),
+            true -> read_bios_protected(board, access)
+        }
+    }
+
+    machine read_bios_protected(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let in_bios_pc: bool8 = board.cpu_pc < 0x0000_4000u32;
+        transition in_bios_pc {
+            true -> read_bios_allowed(board, access),
+            false -> read_bios_latched(board, access)
+        }
+    }
+
+    machine read_bios_allowed(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let word_offset: u64 = (access.address & 0x0000_3FFCu32) as u64;
+        let aligned_word: u32 = slice_read_u32_le(board.memory.bios, word_offset);
+        board.bios_latch = aligned_word;
+        board.open_bus_latch = aligned_word;
+        let val: u32 = extract_lane_from_word(aligned_word, access.address, access.width);
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine read_bios_latched(
+        board: @GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let val: u32 = extract_lane_from_word(board.bios_latch, access.address, access.width);
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine read_mmio_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        transition access.address < 0x0400_0400u32 {
+            false -> read_open_bus(board, access),
+            true -> read_mmio_in_range(board, access)
+        }
+    }
+
+    machine read_mmio_in_range(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let reg_offset: u32 = access.address & 0x03FFu32;
+        mutable view: |mmio|::MmioView = |mmio|::MmioView {
+            ppu: @mutable board.ppu,
+            apu: @mutable board.apu,
+            dma: @mutable board.dma,
+            timers: @mutable board.timers,
+            sio: @mutable board.sio,
+            interrupts: @mutable board.interrupts,
+            keyinput: board.keyinput,
+            keycnt: @mutable board.keycnt,
+            waitcnt: @mutable board.waitcnt,
+            horizon_invalidated: @mutable board.horizon_invalidated
+        };
+        let val: u32 = |mmio|::read_mmio_register(@mutable view, reg_offset, access.width, access.master_cycle);
+        board.open_bus_latch = val;
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine read_palette_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let offset: u64 = (access.address & 0x0000_03FFu32) as u64;
+        let val: u32 = read_from_slice_with_width(board.memory.palette_ram[..], offset, access.width);
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 1u32,
+            |bus|::BusWidth::Doubleword64 -> 1u32,
+            _ -> 0u32
+        };
+        board.open_bus_latch = val;
+        |bus|::ok_read(val, wait)
+    }
+
+    machine read_vram_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let raw_offset: u32 = access.address & 0x0001_FFFFu32;
+        let mirrored: u64 = match raw_offset >= 0x0001_8000u32 {
+            true -> (raw_offset - 0x0000_8000u32) as u64,
+            false -> raw_offset as u64
+        };
+        let val: u32 = read_from_slice_with_width(board.memory.vram[..], mirrored, access.width);
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 1u32,
+            |bus|::BusWidth::Doubleword64 -> 1u32,
+            _ -> 0u32
+        };
+        board.open_bus_latch = val;
+        |bus|::ok_read(val, wait)
+    }
+
+    machine read_oam_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let offset: u64 = (access.address & 0x0000_03FFu32) as u64;
+        let val: u32 = read_from_slice_with_width(board.memory.oam[..], offset, access.width);
+        board.open_bus_latch = val;
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine read_rom_slow(
+        board: @mutable GbaBoard<'mem>,
+        region: u32,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let eeprom_hit: bool8 = is_eeprom_access(board, access.address);
+        transition eeprom_hit {
+            true -> read_eeprom_val(board, region, access),
+            false -> cache_and_read_rom(board, region, access)
+        }
+    }
+
+    machine read_eeprom_val(
+        board: @mutable GbaBoard<'mem>,
+        region: u32,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let bit_val: u32 = |cartridge|::cartridge_read_eeprom_bit(@mutable board.cartridge) as u32;
+        board.horizon_invalidated = board.horizon_invalidated || |cartridge|::cartridge_is_save_busy(@board.cartridge);
+        let wait: u32 = rom_wait_cycles(board.waitcnt, region, access.width, access.sequential);
+        |bus|::ok_read(bit_val, wait)
+    }
+
+    machine cache_and_read_rom(
+        board: @mutable GbaBoard<'mem>,
+        region: u32,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let rom_offset: u32 = access.address & 0x01FF_FFFFu32;
+        let can_cache: bool8 = board.cartridge.seated && (!board.cartridge.gpio.enabled) && ((rom_offset as u64) < board.memory.rom.length);
+        let _cached: bool8 = match can_cache {
+            true -> insert_rom_tlb(board, access.address, rom_offset),
+            false -> false
+        };
+        read_rom_region(board, region, access)
+    }
+
+    machine insert_rom_tlb(
+        board: @mutable GbaBoard<'mem>,
+        virtual_address: u32,
+        rom_offset: u32
+    ) -> bool8
+        reaches none
+    {
+        |micro_tlb|::insert_micro_tlb::<GBA_TLB_ENTRIES>(
+            @mutable board.micro_tlb,
+            |micro_tlb|::virtual_page_of(virtual_address),
+            |micro_tlb|::TLB_PERM_READ | |micro_tlb|::TLB_PERM_EXEC,
+            |micro_tlb|::TlbRegionKind::ReadOnlyRom,
+            REGION_ID_ROM,
+            rom_offset & 0xFFFF_F000u32,
+            2u32
+        );
+        true
+    }
+
+    machine read_rom_region(
+        board: @mutable GbaBoard<'mem>,
+        region: u32,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let rom_offset: u32 = access.address & 0x01FF_FFFFu32;
+        let wait: u32 = cached_rom_wait(board, region, access.width, access.sequential);
+        let seated: bool8 = board.cartridge.seated;
+        let val: u32 = match access.width {
+            |bus|::BusWidth::Byte8 -> read_rom_byte(board, rom_offset),
+            |bus|::BusWidth::Halfword16 -> |cartridge|::cartridge_read_rom_halfword(@board.cartridge, board.memory.rom, rom_offset) as u32,
+            _ -> read_rom_word(board, rom_offset)
+        };
+        board.open_bus_latch = val;
+        |bus|::BusReadResult {
+            value: val,
+            wait_cycles: wait,
+            fault_kind: |fault|::HardwareFaultKind::None,
+            open_bus: !seated
+        }
+    }
+
+    machine read_rom_byte(
+        board: @GbaBoard<'mem>,
+        rom_offset: u32
+    ) -> u32
+        reaches none
+    {
+        let half: u16 = |cartridge|::cartridge_read_rom_halfword(@board.cartridge, board.memory.rom, rom_offset & 0x01FF_FFFEu32);
+        let shift: u16 = match (rom_offset & 1u32) != 0u32 {
+            true -> 8u16,
+            false -> 0u16
+        };
+        ((half >> shift) & 0x00FFu16) as u32
+    }
+
+    machine read_rom_word(
+        board: @GbaBoard<'mem>,
+        rom_offset: u32
+    ) -> u32
+        reaches none
+    {
+        let aligned: u32 = rom_offset & 0x01FF_FFFCu32;
+        let lo: u32 = |cartridge|::cartridge_read_rom_halfword(@board.cartridge, board.memory.rom, aligned) as u32;
+        let hi: u32 = |cartridge|::cartridge_read_rom_halfword(@board.cartridge, board.memory.rom, aligned +% 2u32) as u32;
+        lo | (hi << 16u32)
+    }
+
+    machine read_save_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let offset: u16 = (access.address & 0x0000_FFFFu32) as u16;
+        let byte_val: u32 = |cartridge|::cartridge_read_save_byte(@mutable board.cartridge, board.memory.save_ram[..], offset) as u32;
+        board.horizon_invalidated = board.horizon_invalidated || |cartridge|::cartridge_is_save_busy(@board.cartridge);
+        let wait: u32 = board.sram_wait;
+        let val: u32 = match access.width {
+            |bus|::BusWidth::Byte8 -> byte_val,
+            |bus|::BusWidth::Halfword16 -> byte_val | (byte_val << 8u32),
+            _ -> byte_val | (byte_val << 8u32) | (byte_val << 16u32) | (byte_val << 24u32)
+        };
+        board.open_bus_latch = val;
+        |bus|::BusReadResult {
+            value: val,
+            wait_cycles: wait,
+            fault_kind: |fault|::HardwareFaultKind::None,
+            open_bus: !board.cartridge.seated
+        }
+    }
+}
+
+machine gba_bus_write_raw<'mem>(
+    board: @mutable GbaBoard<'mem>,
+    access: |bus|::BusAccess,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let region: u32 = (access.address >> 24u32) & 0xFFu32;
+    transition region {
+        0x03u32 -> write_iwram(board, access, value),
+        0x02u32 -> write_ewram(board, access, value),
+        0x04u32 -> write_mmio_region(board, access, value),
+        0x06u32 -> write_vram_region(board, access, value),
+        0x05u32 -> write_palette_region(board, access, value),
+        0x07u32 -> write_oam_region(board, access, value),
+        0x00u32 -> |bus|::ok_write(0u32),
+        0x08u32 -> write_rom_region(board, region, access, value),
+        0x09u32 -> write_rom_region(board, region, access, value),
+        0x0Au32 -> write_rom_region(board, region, access, value),
+        0x0Bu32 -> write_rom_region(board, region, access, value),
+        0x0Cu32 -> write_rom_region(board, region, access, value),
+        0x0Du32 -> write_rom_region(board, region, access, value),
+        0x0Eu32 -> write_save_region(board, access, value),
+        0x0Fu32 -> write_save_region(board, access, value),
+        _ -> |bus|::ok_write(0u32)
+    }
+
+    machine write_ewram(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let _stored: bool8 = match board.memory.ewram.length >= 262_144u64 {
+            true -> store_ewram_inline(board.memory.ewram, access.address, access.width, value),
+            false -> store_slice_fallback(board.memory.ewram, (access.address & 0x0003_FFFFu32) as u64, access.width, value)
+        };
+        let page_index: u64 = ((access.address & 0x0003_F000u32) >> 12u32) as u64;
+        _ = |code_generation|::record_code_write::<CODE_PAGE_COUNT>(@mutable board.code_pages, page_index);
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 5u32,
+            |bus|::BusWidth::Doubleword64 -> 5u32,
+            _ -> 2u32
+        };
+        |bus|::ok_write(wait)
+    }
+
+    machine store_ewram_inline(
+        ew: @mutable [u8],
+        address: u32,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        requires ew.length >= 262_144u64
+        reaches none
+    {
+        let a1: u64 = (address & 0x0003_FFFFu32) as u64;
+        let a2: u64 = (address & 0x0003_FFFEu32) as u64;
+        let a4: u64 = (address & 0x0003_FFFCu32) as u64;
+        match width {
+            |bus|::BusWidth::Byte8 -> {
+                ew[a1] = (value & 0xFFu32) as u8;
+            },
+            |bus|::BusWidth::Halfword16 -> {
+                ew[a2] = (value & 0xFFu32) as u8;
+                ew[a2 + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+            },
+            _ -> {
+                ew[a4] = (value & 0xFFu32) as u8;
+                ew[a4 + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+                ew[a4 + 2u64] = ((value >> 16u32) & 0xFFu32) as u8;
+                ew[a4 + 3u64] = ((value >> 24u32) & 0xFFu32) as u8;
+            }
+        };
+        true
+    }
+
+    machine write_iwram(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let _stored: bool8 = match board.memory.iwram.length >= 32_768u64 {
+            true -> store_iwram_inline(board.memory.iwram, access.address, access.width, value),
+            false -> store_slice_fallback(board.memory.iwram, (access.address & 0x0000_7FFFu32) as u64, access.width, value)
+        };
+        let page_index: u64 = 64u64 + (((access.address & 0x0000_7000u32) >> 12u32) as u64);
+        _ = |code_generation|::record_code_write::<CODE_PAGE_COUNT>(@mutable board.code_pages, page_index);
+        |bus|::ok_write(0u32)
+    }
+
+    machine store_iwram_inline(
+        iw: @mutable [u8],
+        address: u32,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        requires iw.length >= 32_768u64
+        reaches none
+    {
+        let a1: u64 = (address & 0x0000_7FFFu32) as u64;
+        let a2: u64 = (address & 0x0000_7FFEu32) as u64;
+        let a4: u64 = (address & 0x0000_7FFCu32) as u64;
+        match width {
+            |bus|::BusWidth::Byte8 -> {
+                iw[a1] = (value & 0xFFu32) as u8;
+            },
+            |bus|::BusWidth::Halfword16 -> {
+                iw[a2] = (value & 0xFFu32) as u8;
+                iw[a2 + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+            },
+            _ -> {
+                iw[a4] = (value & 0xFFu32) as u8;
+                iw[a4 + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+                iw[a4 + 2u64] = ((value >> 16u32) & 0xFFu32) as u8;
+                iw[a4 + 3u64] = ((value >> 24u32) & 0xFFu32) as u8;
+            }
+        };
+        true
+    }
+
+    machine store_slice_fallback(
+        mem: @mutable [u8],
+        offset: u64,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        reaches none
+    {
+        write_to_slice_with_width(mem, offset, width, value);
+        true
+    }
+
+    machine write_mmio_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        transition access.address < 0x0400_0400u32 {
+            false -> |bus|::ok_write(0u32),
+            true -> dispatch_mmio_write(board, access, value)
+        }
+    }
+
+    machine dispatch_mmio_write(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let reg_offset: u32 = access.address & 0x03FFu32;
+        let outcome: |mmio|::MmioWriteOutcome = invoke_mmio_write(board, reg_offset, access.width, value, access.master_cycle);
+        match outcome.waitcnt_changed {
+            true -> refresh_waitstate_cache(board),
+            false -> {}
+        };
+        match outcome.keycnt_changed {
+            true -> update_keypad_irq(board),
+            false -> {}
+        };
+        board.dma_pending_immediate = board.dma_pending_immediate || outcome.dma_immediate;
+        |bus|::ok_write(0u32)
+    }
+
+    machine invoke_mmio_write(
+        board: @mutable GbaBoard<'mem>,
+        reg_offset: u32,
+        width: |bus|::BusWidth,
+        value: u32,
+        master_cycle: u64
+    ) -> |mmio|::MmioWriteOutcome
+        reaches none
+    {
+        mutable view: |mmio|::MmioView = |mmio|::MmioView {
+            ppu: @mutable board.ppu,
+            apu: @mutable board.apu,
+            dma: @mutable board.dma,
+            timers: @mutable board.timers,
+            sio: @mutable board.sio,
+            interrupts: @mutable board.interrupts,
+            keyinput: board.keyinput,
+            keycnt: @mutable board.keycnt,
+            waitcnt: @mutable board.waitcnt,
+            horizon_invalidated: @mutable board.horizon_invalidated
+        };
+        |mmio|::write_mmio_register(@mutable view, reg_offset, width, value, master_cycle)
+    }
+
+    machine write_palette_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let offset: u64 = (access.address & 0x0000_03FFu32) as u64;
+        // Authentic GBA 8-bit palette write duplicates byte across the halfword.
+        let _written: bool8 = match access.width {
+            |bus|::BusWidth::Byte8 -> write_pal_byte_doubled(board.memory.palette_ram, offset, (value & 0xFFu32) as u8),
+            _ -> write_pal_normal(board.memory.palette_ram, offset, access.width, value)
+        };
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 1u32,
+            |bus|::BusWidth::Doubleword64 -> 1u32,
+            _ -> 0u32
+        };
+        |bus|::ok_write(wait)
+    }
+
+    machine write_pal_byte_doubled(
+        pal: @mutable [u8],
+        offset: u64,
+        byte_val: u8
+    ) -> bool8
+        reaches none
+    {
+        let doubled: u16 = (byte_val as u16) | ((byte_val as u16) << 8u16);
+        slice_write_u16_le(pal, offset & 0x03FEu64, doubled);
+        true
+    }
+
+    machine write_pal_normal(
+        pal: @mutable [u8],
+        offset: u64,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        reaches none
+    {
+        write_to_slice_with_width(pal, offset, width, value);
+        true
+    }
+
+    machine write_vram_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let raw_offset: u32 = access.address & 0x0001_FFFFu32;
+        let mirrored: u32 = match raw_offset >= 0x0001_8000u32 {
+            true -> raw_offset - 0x0000_8000u32,
+            false -> raw_offset
+        };
+        let mode: u16 = board.ppu.dispcnt & |ppu|::DISPCNT_MODE_MASK;
+        let obj_boundary: u32 = match mode >= 3u16 {
+            true -> 0x0001_4000u32,
+            false -> 0x0001_0000u32
+        };
+        let _written: bool8 = match access.width {
+            |bus|::BusWidth::Byte8 -> write_vram_byte(board.memory.vram, mirrored, obj_boundary, (value & 0xFFu32) as u8),
+            _ -> write_vram_normal(board.memory.vram, mirrored as u64, access.width, value)
+        };
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 1u32,
+            |bus|::BusWidth::Doubleword64 -> 1u32,
+            _ -> 0u32
+        };
+        |bus|::ok_write(wait)
+    }
+
+    machine write_vram_byte(
+        vram: @mutable [u8],
+        mirrored: u32,
+        obj_boundary: u32,
+        byte_val: u8
+    ) -> bool8
+        reaches none
+    {
+        transition mirrored < obj_boundary {
+            false -> false,
+            true -> store_vram_doubled(vram, mirrored, byte_val)
+        }
+    }
+
+    machine store_vram_doubled(
+        vram: @mutable [u8],
+        mirrored: u32,
+        byte_val: u8
+    ) -> bool8
+        reaches none
+    {
+        let doubled: u16 = (byte_val as u16) | ((byte_val as u16) << 8u16);
+        slice_write_u16_le(vram, (mirrored & 0x0001_FFFEu32) as u64, doubled);
+        true
+    }
+
+    machine write_vram_normal(
+        vram: @mutable [u8],
+        offset: u64,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        reaches none
+    {
+        write_to_slice_with_width(vram, offset, width, value);
+        true
+    }
+
+    machine write_oam_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        // Authentic GBA hardware ignores 8-bit writes to OAM.
+        transition access.width {
+            |bus|::BusWidth::Byte8 -> |bus|::ok_write(0u32),
+            _ -> write_oam_wide(board, access, value)
+        }
+    }
+
+    machine write_oam_wide(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let offset: u64 = (access.address & 0x0000_03FFu32) as u64;
+        write_to_slice_with_width(board.memory.oam, offset, access.width, value);
+        |bus|::ok_write(0u32)
+    }
+
+    machine write_rom_region(
+        board: @mutable GbaBoard<'mem>,
+        region: u32,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let wait: u32 = rom_wait_cycles(board.waitcnt, region, access.width, access.sequential);
+        let eeprom_hit: bool8 = is_eeprom_access(board, access.address);
+        transition eeprom_hit {
+            true -> write_eeprom_bit(board, value, wait),
+            false -> write_rom_gpio(board, access.address & 0x01FF_FFFFu32, value, wait)
+        }
+    }
+
+    machine write_eeprom_bit(
+        board: @mutable GbaBoard<'mem>,
+        value: u32,
+        wait: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |cartridge|::cartridge_write_eeprom_bit(@mutable board.cartridge, board.memory.save_ram, (value & 1u32) as u16);
+        board.horizon_invalidated = board.horizon_invalidated || |cartridge|::cartridge_is_save_busy(@board.cartridge);
+        |bus|::ok_write(wait)
+    }
+
+    machine write_rom_gpio(
+        board: @mutable GbaBoard<'mem>,
+        rom_offset: u32,
+        value: u32,
+        wait: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |cartridge|::cartridge_write_rom_halfword(@mutable board.cartridge, rom_offset, (value & 0xFFFFu32) as u16);
+        |bus|::ok_write(wait)
+    }
+
+    machine write_save_region(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let offset: u16 = (access.address & 0x0000_FFFFu32) as u16;
+        let lane_byte: u8 = match access.width {
+            |bus|::BusWidth::Byte8 -> (value & 0xFFu32) as u8,
+            _ -> (extract_lane_from_word(value, access.address, |bus|::BusWidth::Byte8) & 0xFFu32) as u8
+        };
+        |cartridge|::cartridge_write_save_byte(@mutable board.cartridge, board.memory.save_ram, offset, lane_byte);
+        board.horizon_invalidated = board.horizon_invalidated || |cartridge|::cartridge_is_save_busy(@board.cartridge);
+        |bus|::ok_write(board.sram_wait)
+    }
+}
+
+// ============================================================================
+// Pending DMA Execution Engine (priority 0..3)
+// ============================================================================
+
+public machine service_pending_dma<'mem>(
+    board: @mutable GbaBoard<'mem>,
+    master_cycle: u64
+) -> u64
+    reaches none
+{
+    drain_channels(board, master_cycle, 16u32, 0u64)
+
+    machine drain_channels(
+        board: @mutable GbaBoard<'mem>,
+        master_cycle: u64,
+        budget: u32,
+        cycles_total: u64
+    ) -> u64
+        requires budget <= 16u32
+        terminates by budget
+        reaches none
+    {
+        transition budget == 0u32 {
+            true -> cycles_total,
+            false -> try_pop_channel(board, master_cycle, budget, cycles_total)
+        }
+    }
+
+    machine try_pop_channel(
+        board: @mutable GbaBoard<'mem>,
+        master_cycle: u64,
+        budget: u32,
+        cycles_total: u64
+    ) -> u64
+        requires budget > 0u32 && budget <= 16u32
+        terminates by budget
+        reaches none
+    {
+        let plan: |dma|::DmaTransferPlan = |dma|::take_next_pending_plan(@mutable board.dma);
+        transition plan.active {
+            false -> cycles_total,
+            true -> execute_plan(board, plan, master_cycle, budget, cycles_total)
+        }
+    }
+
+    machine execute_plan(
+        board: @mutable GbaBoard<'mem>,
+        plan: |dma|::DmaTransferPlan,
+        master_cycle: u64,
+        budget: u32,
+        cycles_total: u64
+    ) -> u64
+        requires budget > 0u32 && budget <= 16u32
+        terminates by budget
+        reaches none
+    {
+        match is_eeprom_access(board, plan.dest_address) {
+            true -> |cartridge|::cartridge_configure_eeprom_transfer(@mutable board.cartridge, plan.word_count),
+            false -> {}
+        };
+        let transfer_cycles: u64 = run_dma_words(board, plan, plan.source_address, plan.dest_address, plan.word_count, 0u32, 2u64, master_cycle);
+        board.dma_cycles_accumulated = board.dma_cycles_accumulated +% transfer_cycles;
+        drain_channels(board, master_cycle +% transfer_cycles, budget - 1u32, cycles_total +% transfer_cycles)
+    }
+
+    machine run_dma_words(
+        board: @mutable GbaBoard<'mem>,
+        plan: |dma|::DmaTransferPlan,
+        src_addr: u32,
+        dst_addr: u32,
+        remaining: u32,
+        last_word: u32,
+        cycles_acc: u64,
+        master_cycle: u64
+    ) -> u64
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u32 {
+            true -> commit_plan(board, plan, src_addr, dst_addr, last_word, cycles_acc),
+            false -> transfer_one_word(board, plan, src_addr, dst_addr, remaining, cycles_acc, master_cycle)
+        }
+    }
+
+    machine commit_plan(
+        board: @mutable GbaBoard<'mem>,
+        plan: |dma|::DmaTransferPlan,
+        final_src: u32,
+        final_dst: u32,
+        last_word: u32,
+        cycles_acc: u64
+    ) -> u64
+        reaches none
+    {
+        |dma|::finish_dma_plan(@mutable board.dma, plan, final_src, final_dst, last_word, @mutable board.interrupts);
+        cycles_acc
+    }
+
+    machine transfer_one_word(
+        board: @mutable GbaBoard<'mem>,
+        plan: |dma|::DmaTransferPlan,
+        src_addr: u32,
+        dst_addr: u32,
+        remaining: u32,
+        cycles_acc: u64,
+        master_cycle: u64
+    ) -> u64
+        requires remaining > 0u32
+        terminates by remaining
+        reaches none
+    {
+        let width: |bus|::BusWidth = match plan.is_32bit {
+            true -> |bus|::BusWidth::Word32,
+            false -> |bus|::BusWidth::Halfword16
+        };
+        let step_bytes: u32 = match plan.is_32bit {
+            true -> 4u32,
+            false -> 2u32
+        };
+        let is_seq: bool8 = remaining < plan.word_count;
+        let read_res: |bus|::BusReadResult = gba_bus_read_raw(
+            board,
+            |bus|::BusAccess {
+                address: src_addr,
+                width: width,
+                kind: |bus|::BusAccessKind::DmaRead,
+                privilege: |bus|::BusPrivilege::HardwareMaster,
+                sequential: is_seq,
+                master_cycle: master_cycle
+            }
+        );
+        let write_res: |bus|::BusWriteResult = gba_bus_write_raw(
+            board,
+            |bus|::BusAccess {
+                address: dst_addr,
+                width: width,
+                kind: |bus|::BusAccessKind::DmaWrite,
+                privilege: |bus|::BusPrivilege::HardwareMaster,
+                sequential: is_seq,
+                master_cycle: master_cycle
+            },
+            read_res.value
+        );
+        let step_cycles: u64 = ((read_res.wait_cycles +% write_res.wait_cycles) +% 2u32) as u64;
+        let next_src: u32 = |dma|::step_dma_address(src_addr, plan.src_mode, step_bytes);
+        let next_dst: u32 = |dma|::step_dma_address(dst_addr, plan.dst_mode, step_bytes);
+        run_dma_words(board, plan, next_src, next_dst, remaining - 1u32, read_res.value, cycles_acc +% step_cycles, master_cycle +% step_cycles)
+    }
+}
+
+// ============================================================================
+// Static `silicon_core::bus::HardwareBus<GbaBoard<'mem>>` conformance
+// ============================================================================
+
+public GbaHardwareBus<'mem> satisfies |bus|::HardwareBus<GbaBoard<'mem>> {
+    machine read(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        gba_bus_read_raw(board, access)
+    }
+
+    machine write(
+        board: @mutable GbaBoard<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let res: |bus|::BusWriteResult = gba_bus_write_raw(board, access, value);
+        let _ran_dma: u64 = match board.dma_pending_immediate {
+            true -> run_immediate_dma(board, access.master_cycle),
+            false -> 0u64
+        };
+        res
+
+        machine run_immediate_dma(
+            board: @mutable GbaBoard<'mem>,
+            master_cycle: u64
+        ) -> u64
+            reaches none
+        {
+            board.dma_pending_immediate = false;
+            board.horizon_invalidated = true;
+            service_pending_dma(board, master_cycle)
+        }
+    }
+}
