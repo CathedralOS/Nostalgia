@@ -201,19 +201,19 @@ The [hardware register definitions](https://github.com/xemu-project/xemu/blob/ma
 
 ### NV097 immediate triangles
 
-[Triangle commands](core/nv2a/triangle.omg) use the same color DMA object, zero-origin clip rectangle and pitched A8R8G8B8 target as clears. The guest explicitly selects all four color writes and smooth shading, then sends complete groups of three vertices between BEGIN and END. The command subset follows the [nxdk register definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h) and [xemu immediate vertex handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2616-L2641).
+[Triangle commands](core/nv2a/triangle.omg) use the same color DMA object, zero-origin clip rectangle and pitched A8R8G8B8 target as clears. The guest explicitly selects all four color writes and smooth shading, then sends triangle lists, strips or fans between BEGIN and END. The command subset follows the [nxdk register definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h) and [xemu immediate vertex handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2616-L2641).
 
 | Method | Supported values |
 | --- | --- |
 | `0x0358` SET_COLOR_MASK | `0x01010101` enables all channels |
 | `0x037C` SET_SHADE_MODE | `0x1D01` selects smooth interpolation |
-| `0x17FC` SET_BEGIN_END | 5 begins TRIANGLES, 0 ends |
+| `0x17FC` SET_BEGIN_END | 5 begins TRIANGLES, 6 TRIANGLE_STRIP, 7 TRIANGLE_FAN, 0 ends |
 | `0x156C` SET_DIFFUSE_COLOR4UB or `0x194C` SET_VERTEX_DATA4UB slot 3 | Latch R, G, B, A in low-to-high byte order |
 | `0x1900` SET_VERTEX_DATA2S slot 0 | Signed X in low 16 bits and signed Y in high 16 bits, Z=0 and W=1. Emit a vertex with the latched diffuse color. |
 
 The synthetic pipeline assumes screen-space positions and direct diffuse output. It omits transforms, shader execution, combiner programming, culling, depth, texturing and blending. Integer pixel centers and top-left ownership follow the [Direct3D rasterization convention](https://learn.microsoft.com/en-us/windows/win32/direct3d9/rasterization-rules). Signed edge functions normalize winding. The model interpolates RGBA using integer barycentric weights and rounds each channel to nearest with ties up. Pixel rules, rounding and timing await hardware comparison.
 
-The clipped bounding box must fit writable DMA, RAM and caller backing before the first sample. This conservative check includes uncovered corners. Degenerate and fully clipped primitives produce no stores. The third vertex holds the FIFO head for one eligible tick per bounding-box sample. Unsupported setup, incomplete groups at END and invalid targets retain the failing entry with a diagnostic. [Tests](tests/triangle.omg) check both windings, a shared diagonal, signed clipping, empty primitives, pitch padding and recovery after extending a short DMA object.
+The clipped bounding box must fit writable DMA, RAM and caller backing before the first sample. This conservative check includes uncovered corners. Degenerate and fully clipped primitives produce no stores. Each vertex completing a triangle holds the FIFO head for one eligible tick per bounding-box sample. Unsupported setup, incomplete groups at END and invalid targets retain the failing entry with a diagnostic. [Tests](tests/triangle.omg) check both windings, a shared diagonal, signed clipping, empty primitives, pitch padding and recovery after extending a short DMA object.
 
 ### NV097 vertex arrays
 
@@ -224,11 +224,15 @@ The clipped bounding box must fit writable DMA, RAM and caller backing before th
 | `0x019C` and `0x01A0` SET_CONTEXT_DMA_VERTEX_A/B | Handles for readable linear local DMA objects |
 | `0x1720` and `0x172C` SET_VERTEX_DATA_ARRAY_OFFSET | Bit 31 selects B instead of A. Low 31 bits are a byte offset into the selected object. |
 | `0x1760` and `0x176C` SET_VERTEX_DATA_ARRAY_FORMAT | Bits 31–8 give byte stride, zero repeats one item. Slot 0 takes `0x25` for two signed shorts. Slot 3 takes `0x40` for D3D BGRA bytes or `0x44` for OpenGL RGBA bytes. |
-| `0x1810` DRAW_ARRAYS | First index in the low 24 bits, vertex count minus one in the high byte. Issue inside TRIANGLES. Successive packets may continue an incomplete triangle. |
+| `0x1800` ARRAY_ELEMENT16 | Two unsigned 16-bit indices, low half first |
+| `0x1808` ARRAY_ELEMENT32 | One unsigned 32-bit index |
+| `0x1810` DRAW_ARRAYS | First index in the low 24 bits, vertex count minus one in the high byte. The sequential path currently restricts the last index to 65,535. |
 
-This subset requires both attributes, aligned four-byte reads and strides, and a last index at most 65,535. These are implementation limits. At DRAW_ARRAYS the board resolves both streams and checks their entire ranges against object limits and physical backing before accepting any vertex. Each eligible tick then reads one vertex from live RAM or advances a pending triangle by one sample. The FIFO head stays on the draw until the final vertex and its raster work complete. Timing is deterministic and uncalibrated. Indexed draws, floating-point attributes and programmable transforms remain unsupported.
+Each draw or element operand requires both attributes and aligned four-byte reads and strides. The board checks both streams against DMA limits and physical backing before accepting the operand. If either packed index is invalid, neither vertex is consumed. The full 32-bit index participates in address calculation for ARRAY_ELEMENT32. These [method numbers](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h#L503-L517) and [index ordering](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2514-L2555) also support non-increasing packets. Each eligible tick then reads one vertex from live RAM or advances a pending triangle by one sample. The FIFO head stays on the draw until the final vertex and its raster work complete. Timing is deterministic and uncalibrated. Floating-point attributes and programmable transforms remain unsupported.
 
-The [guest replay](../../apps/xbox_probe/array_guest.omg) draws two triangles from interleaved, padded records through separate DMA contexts. [Board tests](tests/triangle.omg) also cover zero stride, split packets and rejected offsets, ranges and permissions.
+Immediate and DMA submissions share primitive assembly. Lists consume independent triples. [Strips](https://learn.microsoft.com/en-us/windows/win32/direct3d9/triangle-strips) retain two vertices and alternate the corner replaced on each triangle, including degenerate ones. [Fans](https://learn.microsoft.com/en-us/windows/win32/direct3d9/triangle-fans) retain the first vertex as the center. Assembly continues across method boundaries and resets on END. This model rejects END after an incomplete list triple or an initial strip or fan with just one or two vertices.
+
+The [guest replay](../../apps/xbox_probe/array_guest.omg) draws two triangles from interleaved, padded records through separate DMA contexts. The indexed variant draws the same frame using four vertices in a strip. [Board tests](tests/triangle.omg) also cover fan anchoring, degenerate strips, zero stride, split packets and rejected indices, offsets, ranges and permissions.
 
 ## Verification
 
