@@ -39,7 +39,7 @@ At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 
 
 ## Guest-programmed scanout
 
-Use binary stdout redirection, for example in PowerShell 7.4 or later. The commands through `--uv` use built-in guests. The final command accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
+Use binary stdout redirection, for example in PowerShell 7.4 or later. The commands through `--swizzle` use built-in guests. The final command accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
 
 ~~~powershell
 build/xbox-probe/omega-program.exe --bars 400000 > build/xbox-bars.ppm
@@ -53,6 +53,7 @@ build/xbox-probe/omega-program.exe --zclear 691303 > build/xbox-zclear.ppm
 build/xbox-probe/omega-program.exe --arrays 614492 > build/xbox-arrays.ppm
 build/xbox-probe/omega-program.exe --indexed 614492 > build/xbox-indexed.ppm
 build/xbox-probe/omega-program.exe --uv 614516 > build/xbox-uv.ppm
+build/xbox-probe/omega-program.exe --swizzle 614516 > build/xbox-swizzle.ppm
 build/xbox-probe/omega-program.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
 ~~~
 
@@ -79,6 +80,8 @@ The [array guest](array_guest.omg) uses [NV097 DRAW_ARRAYS](../../consoles/xbox/
 The indexed guest draws the same two triangles as a strip with four distinct vertices. It submits indices 2, 1, 3 and 6 through a non-increasing ARRAY_ELEMENT16 packet. The two records skipped between indices 3 and 6 hold off-screen coordinates. After 19 methods the guest halts at 614,492 steps with the same 307,200 independently checked pixels as `--arrays`. One step less emits no frame. The compact test checkpoints in the middle of the second index pair while the first triangle is rasterizing, then restores and splits execution at the last vertex fetch.
 
 The `--uv` guest sends the same strip through [texture coordinate array 9](../../consoles/xbox/README.md#nv097-vertex-arrays) in DMA B, using the 4×4 pitched texture from `--texture` in DMA A. The guest submits 56 words and waits for 31 completed methods. Each of 16 texels covers a 160×120 block. The host verifies every RGB value directly from the block coordinates. At 614,516 steps the guest halts and emits a frame. One step less returns 16 with no image. The 8×4 replay checks raw alpha, padding and display phase and changes the pending fourth UV pair to confirm that the GPU reads the coordinates at fetch time.
+
+The `--swizzle` guest reuses the strip with normalized UVs and an [8×4 Morton-ordered texture](../../consoles/xbox/README.md#nv097-swizzled-textures). The texture occupies the last 128 bytes of DMA A. The guest leaves a mismatched linear rectangle and pitch programmed. The host checks all 307,200 pixels against 32 independently calculated 80×120 color blocks. At 614,516 steps it emits the frame. One step earlier it returns 16 with no image. The compact replay changes the pending bottom-left texel after the checkpoint. A separate guest shortens the DMA range by one byte and stalls before the first textured store.
 
 All seven commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
 
