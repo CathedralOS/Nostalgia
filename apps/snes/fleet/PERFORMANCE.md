@@ -2,6 +2,32 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Repeating a storage loop across display events
+
+During World fields 2851–2960, a counter build of `651dc7e` attributed 20,203,614 master clocks to verified [read-only polling loops](#read-only-polling-loops), about half the active window. It observed 236,218 attempts to recognize those loops. F-Zero fields 1491–1650 had 4,379,798 clocks in verified loops and 286,319 attempts. The horizontal timer was enabled on every sampled F-Zero CPU read and the board dispatched HDMA 35,840 times including initialization.
+
+Once the [field runner](../../../consoles/snes/core/console.omg) verifies a fixed point, it can now repeat whole instruction pairs across active rows when IRQ, HDMA and controller edges cannot intervene. The [sequencer](../../../consoles/snes/core/timing.omg) runs up to each line boundary, charges the 40 refresh clocks and performs normal HBlank work. Repetition stops before line 225, including in overscan. With IRQ or HDMA enabled, the shorter path can cross refresh only when no horizontal timer event can occur before HBlank. It stops before HBlank. Single stepping and `--reference` still run every instruction.
+
+Compared the baseline (A) against this change (F) without counters. One board and one worker ran pinned to logical CPU 6. World headless pairs ran AF, FA, FA, AF. F-Zero headless pairs ran FA, AF. Rendered pairs used the opposite order for each game. Repeat the following with `--render 1` for rendered playback.
+
+~~~sh
+build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 0 tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 1 160 1 --profile 1490 --render 0 tests/snes/fleet/mute_city.sgc f-zero.zip
+~~~
+
+Mean wall milliseconds per active field and mean CPU seconds per process follow. Process CPU includes startup, warm-up and both isolated probes.
+
+| Replay | Full board A / F | Isolated video and clocks A / F | Isolated audio A / F | Process CPU A / F |
+| --- | ---: | ---: | ---: | ---: |
+| Super Mario World (USA), headless | 0.777 / 0.676 | 0.187 / 0.188 | 0.263 / 0.251 | 2.043 / 1.906 |
+| Super Mario World (USA), rendered | 1.370 / 1.286 | 0.797 / 0.792 | 0.258 / 0.254 | 4.324 / 4.156 |
+| F-Zero (USA), headless | 1.157 / 1.131 | 0.218 / 0.213 | 0.298 / 0.290 | 1.266 / 1.227 |
+| F-Zero (USA), rendered | 1.529 / 1.545 | 0.821 / 0.839 | 0.283 / 0.282 | 2.273 / 2.250 |
+
+World ran faster in all eight active windows, averaging 13.0% less time headless and 6.1% less rendered. F-Zero was faster once and slower once in each mode. Its mean time fell 2.3% headless and rose 1.1% rendered. Process CPU fell in eleven pairs and tied in one, totaling 32.547 s on A and 31.203 s on F (4.1% less). The unchanged audio probe also varied by up to 4.6% across group means. Shared-host results include that variation. Sustained fleet performance remains unmeasured.
+
+Every measured slot matched its uninterrupted A `--reference` control through field 2960 or 1650 on PC, master clock, input polls, stereo sample count, cumulative PCM, memory and picture when rendered. [Timing tests](../../../consoles/snes/core/polling_tests.omg) compare 85 pairs with 170 individual CPU steps across three refresh stalls and check both OBJ overflow flags, pixels, clock wrap, watchdog limits and event boundaries.
+
 ## Event-free bus intervals and Mode 7 priority
 
 The [clock sequencer](../../../consoles/snes/core/timing.omg) reuses the CPU read path's event check for writes, idle cycles and DMA. Both clocks still advance on each interval. Refresh, horizontal IRQ, controller deadlines, HBlank, HDMA and line boundaries use the full sequencer. The [Mode 7 compositor](../../../consoles/snes/core/raster/raster.omg) checks BG1 priority before sampling a texel when one screen needs BG1 and neither mosaic nor a layer window affects it. This leaves the higher-priority OBJ sample intact.
@@ -67,7 +93,7 @@ Each replay matched its fixed-length rendered `--reference` on PC, master clock,
 
 ## Read-only polling loops
 
-The [field runner](../../../consoles/snes/core/console.omg) on fixed-map boards uses a repeated PC as a hint to observe two more instructions through Silicon. Repetition requires the whole CPU state and the bus data latch to return to their initial values. Every write and every read outside the quiet storage path cancels observation. DMA, interrupt, controller, arithmetic and cartridge activity can also veto it. The runner advances by whole iterations and charges every instruction to the field budget. The [clock limit](../../../consoles/snes/core/timing.omg) leaves the next hardware edge to the normal sequencer. Single stepping and `--reference` playback never combine instructions.
+The [field runner](../../../consoles/snes/core/console.omg) on fixed-map boards uses a repeated PC as a hint to observe two more instructions through Silicon. Repetition requires the whole CPU state and the bus data latch to return to their initial values. Every write and every read outside the quiet storage path cancels observation. DMA, interrupt, controller, arithmetic and cartridge activity can also veto it. The runner advances by whole iterations and charges every instruction to the field budget. This initial version stopped at the next [clock limit](../../../consoles/snes/core/timing.omg). The [later version](#repeating-a-storage-loop-across-display-events) calls the sequencer for eligible display events inside a verified loop.
 
 [Tests](../../../consoles/snes/core/polling_tests.omg) exercise writes of the same byte, serial reads, register changes, pending transfers, IRQ, refresh, HDMA, the short NTSC line and budget limits. A counter build found zero WAI cycles in either full replay. The measured binaries did not contain counters.
 
