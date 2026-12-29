@@ -308,7 +308,7 @@ Enable and disable use [selectors](https://ps2dev.github.io/ps2sdk/syscallnr_8h_
 
 ### DMA channel programming
 
-The [EE User's Manual v6, sections 5.7–5.9](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) defines the [channel register sets](core/dma/channels.omg). The physical ports and the two privileged aliases accept aligned 32-bit data accesses. VIF0/1, GIF, both IPU directions, SIF2 and both scratchpad channels retain idle CHCR, MADR and QWC. TADR exists on channels 0, 1, 2, 4, 6 and 9. Only 0–2 have ASR0/1. Only 8 and 9 have a 14-bit SADR and force MADR bit 31 clear. Addresses discard the low four bits. The SIF driver owns channels 5 and 6. Channel 2 also accepts normal GIF starts. Setting STR for any other channel faults before changing its state.
+The [EE User's Manual v6, sections 5.7–5.9](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) defines the [channel register sets](core/dma/channels.omg). The physical ports and the two privileged aliases accept aligned 32-bit data accesses. VIF0/1, GIF, both IPU directions, SIF2 and both scratchpad channels retain idle CHCR, MADR and QWC. TADR exists on channels 0, 1, 2, 4, 6 and 9. Only 0–2 have ASR0/1. Only 8 and 9 have a 14-bit SADR and force MADR bit 31 clear. Addresses discard the low four bits. The SIF driver owns channels 5 and 6. Channel 2 accepts normal and source-chain GIF starts. Setting STR for any other channel faults before changing its state.
 
 The SCPH-30000 reset loop writes zero to offsets including 0x80 on VIF0 and 0x30 on fromIPU. As a compatibility choice the board accepts zero clears of absent TADR, ASR and SADR slots within these ten channel blocks. They have no backing storage. Reads, nonzero writes and unrelated holes still fault. Compare the broader [PCSX2 register handling](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Dmac.cpp#L424-L438) and its [fallback write](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/HwWrite.cpp#L249).
 
@@ -355,7 +355,7 @@ In paired runs with matching NVM images, SCPH-39001 and SCPH-70012 reached the t
 
 ### Normal GIF DMA
 
-The [channel 2 driver](core/dma/gif_dma.omg) follows the [EE User's Manual v6, sections 5.2, 5.4 and 5.9](https://studylib.net/doc/25813272/emotion-engine-user-s-manual). At `0x1000A000`, setting D2_CHCR.STR with a nonzero D2_QWC starts a normal transfer to PATH3. The direction is fixed. D2_MADR selects aligned physical EE RAM or, with bit 31 set, the 16 KiB scratchpad. A scratchpad transfer that crosses the end of the bank faults at startup. Active register rewrites, zero-length starts, chain and interleave starts remain unsupported.
+The [channel 2 driver](core/dma/gif_dma.omg) follows the [EE User's Manual v6, sections 5.2, 5.4 and 5.9](https://studylib.net/doc/25813272/emotion-engine-user-s-manual). At `0x1000A000`, setting D2_CHCR.STR with a nonzero D2_QWC starts a normal transfer to PATH3. The direction is fixed. D2_MADR selects aligned physical EE RAM or, with bit 31 set, the 16 KiB scratchpad. A scratchpad transfer that crosses the end of the bank faults at startup. Active register rewrites, zero-length normal starts and interleave starts remain unsupported.
 
 The EE issues at most one DMA grant after a successful instruction on an even tick. DMAE, D_ENABLEW and D_PCR gate channel 2 alongside the SIF channels. GIF gets the first grant when ready. At each 128-byte source boundary, a ready SIF channel gets one competing beat before the next GIF slice. A full FIFO also allows SIF to proceed. This deterministic schedule models the eight-quadword slice boundaries. It omits EE bus stalls, exact hardware arbitration and cycle stealing. Save `dma.gif_yield` with the rest of the DMA, GIF, drawing and memory state for replay.
 
@@ -363,7 +363,29 @@ The EE issues at most one DMA grant after a successful instruction on an even ti
 - A full FIFO holds the source cursor until capacity returns. A rejected PATH3 command stops with `GifDmaUnsupported` before committing that quadword. The trigger instruction has already retired. Inspect D2_MADR and D2_QWC for the pending source. A masked or paused packet may already be buffered when DMA ends. Unsupported queued data still faults on release.
 - A source outside installed RAM or the supplied memory slice clears STR and raises BEIS and CIS2. The offending word does not reach PATH3.
 
-[Guest tests](tests/gif_dma_tests.omg) cover side effects, split execution, FIFO backpressure, unsupported commands, scratchpad bounds, bus errors and competition with SIF. A seeded Amagami direct entry accepted 12 of 15 quadwords including 11 GS writes before stopping at XYZ2 with STR set. Final Fantasy X transferred 17 quadwords, committed 16 GS writes and raised CIS2 before stopping on a chain start (D2_CHCR `0x105`). Both used the SCPH-39001 KERNEL. Drawing and gameplay remain unverified.
+[Guest tests](tests/gif_dma_tests.omg) cover side effects, split execution, FIFO backpressure, unsupported commands, scratchpad bounds, bus errors and competition with SIF. A seeded Amagami direct entry accepted 12 of 15 quadwords including 11 GS writes before stopping at XYZ2 with STR set. Final Fantasy X transferred 17 quadwords, committed 16 GS writes and raised CIS2 before starting a source chain (D2_CHCR `0x105`). Both used the SCPH-39001 KERNEL. Drawing and gameplay remain unverified.
+
+### GIF source chains
+
+The [tag decoder](core/dma/gif_chain.omg) implements channel 2 source-chain transfers starting at D2_TADR with D2_QWC zero. The [EE User's Manual v6, sections 5.2.3, 5.4 and 5.6](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) defines tag control, completion and stack behavior. A tag consumes one grant. Only the payload enters PATH3. A chain may join one GIF packet across several DMA tags or send multiple packets in one tag. A full FIFO holds the next transfer, including a tag read in this conservative schedule.
+
+| Tag | Payload | Next tag |
+| --- | --- | --- |
+| CNT | Inline | After payload |
+| NEXT | Inline | ADDR |
+| REF, REFS | ADDR | After tag |
+| REFE | ADDR | End after payload |
+| CALL | Inline | Push the address after the payload, then branch to ADDR |
+| RET | Inline | Pop the saved address or end after payload if empty |
+| END | Inline | End after payload |
+
+MADR advances for each accepted payload. TADR follows MADR during CNT. END and empty RET retain the original tag address. The [PCSX2 source-chain implementation](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Hw.cpp#L178-L268) also provides a reference for cursor behavior and clearing popped ASR entries. A third CALL terminates without transferring its data and retains TADR and the two saved addresses.
+
+Tag bits 31–16 replace CHCR.TAG. IRQ with TIE set ends the channel after the tagged payload, retaining the next tag pointer. An empty terminal tag completes on the tag grant. Save `dma.gif_chain_end` across budgets. The latch distinguishes an empty RET from a valid pop that leaves the stack empty. Cyclic lists consume grants and stay bounded by the EE execution budget.
+
+D_CTRL stall control is disabled, so REFS follows REF. Tag forwarding, an initial nonzero QWC and scratchpad wrap are unsupported. Unsupported kicks fault before setting STR. A tag requesting priority changes or a payload that would wrap the scratchpad stops before altering the channel. For a `GifDmaUnsupported` stop, QWC zero selects TADR as the rejected tag address. Otherwise MADR addresses the rejected payload. A RAM bus error stops the channel with BEIS and CIS2.
+
+[Chain tests](tests/gif_chain_tests.omg) exercise all eight tags, replay, scratchpad reads, interrupt timing, stack faults, FIFO backpressure, bus errors and a bounded NEXT loop. Final Fantasy X with the SCPH-39001 KERNEL started a chain at `0x01F00000` after its successful normal transfer. The END tag specified ten words. Six reached PATH3 before XYZF2 stopped execution at EE PC `0x002D6480`, with MADR `0x01F00070`, QWC 4 and STR set. CIS2 was already set by the previous normal transfer.
 
 ### SIF DMA
 
@@ -395,7 +417,7 @@ After thread setup, the optional kernel runner can execute [GsGetIMR and GsPutIM
 
 [SetGsCrt](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L9) uses positive selector `0x02` with [interlace, video mode and field/frame arguments](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L326) in `a0`–`a2`. It uses the same checked guest entry as GsPutIMR. The caller's KERNEL code chooses register values. Writes take effect at the EE instruction that issues them, including stores in a return delay slot. A rejected access preserves the suspended frame and any earlier accepted writes. Without a valid routine the syscall remains unsupported.
 
-In seeded direct entry with a local SCPH-39001 KERNEL, Final Fantasy X requested [field mode](https://github.com/ps2dev/ps2sdk/blob/master/ee/graph/include/graph.h#L54-L58) and left SMODE2 at 1. Amagami and Final Fantasy XII requested frame mode and left it at 3. All three used the NTSC line clock. The first two stopped at a GIF DMA start and the third at an unsupported EE instruction. These observations establish register programming only.
+In seeded direct entry with a local SCPH-39001 KERNEL, Final Fantasy X requested [field mode](https://github.com/ps2dev/ps2sdk/blob/master/ee/graph/include/graph.h#L54-L58) and left SMODE2 at 1. Amagami and Final Fantasy XII requested frame mode and left it at 3. All three used the NTSC line clock. The first two issued GIF DMA starts and the third reached an unsupported EE instruction. These observations establish register programming only.
 
 The raw module has no memory-size field. With a recognized table, boot zeroes the gap from its end to the first patch page at physical `0x75000`, if any. The seeded GS, SIF and DECI2 routines gain access to this gap as kernel data. This boundary is a direct-entry assumption. The guest code interprets [register IDs](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/sifdma.h#L26-L42) and accesses RAM or hardware through the EE bus. SMFLAG at `0xB000F230` reads the shared mailbox. Direct entry can spend the entire budget polling a zero flag because the IOP is idle. No IOP-ready bit or reply is synthesized.
 
@@ -420,7 +442,7 @@ The [GIF control block](core/gif.omg) accepts aligned 32-bit data accesses throu
 
 The [EE bus](core/memory_map.omg) accepts the FIFO at the physical address and its two supervisor aliases. A rejected write leaves both the decoder and GS unchanged. GIF reset drops any buffered data and current packet, preserving both VIFs, GS state and line timing. A simultaneous reset and pause restores the initial state, following PCSX2's [control dispatch](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/HwWrite.cpp#L82-L106) and [register reset](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Gif_Unit.h#L523-L552).
 
-This is a synchronous single-path model. An open packet owns PATH3 through EOP, including gaps between CPU writes. A mask requested mid-packet starts holding data at EOP. Pause takes effect immediately. A paused or masked path buffers up to [16 quadwords](https://psi-rockin.github.io/ps2tek/#gifpath3masking). A full queue faults a CPU store and holds a DMA grant. A release drains queued data in order, staging the changes until the entire eligible prefix succeeds. An unsupported queued operation faults the release and leaves the queue intact. Timing within a transfer, other paths, GIF chain DMA, debug registers and interrupts remain open.
+This is a synchronous single-path model. An open packet owns PATH3 through EOP, including gaps between CPU writes. A mask requested mid-packet starts holding data at EOP. Pause takes effect immediately. A paused or masked path buffers up to [16 quadwords](https://psi-rockin.github.io/ps2tek/#gifpath3masking). A full queue faults a CPU store and holds a DMA grant. A release drains queued data in order, staging the changes until the entire eligible prefix succeeds. An unsupported queued operation faults the release and leaves the queue intact. Timing within a transfer, other paths, debug registers and GIF interrupts remain open.
 
 The [decoder](core/gif/path3.omg) follows the [EE User's Manual, sections 7.2–7.4](https://studylib.net/doc/25813272/emotion-engine-user-s-manual). It tracks NLOOP, NREG, descriptor position, EOP and packed Q across calls. PACKED supports PRE, PRIM, RGBA, STQ, UV, TEX0, CLAMP, FOG, A+D and NOP. REGLIST consumes the lower then upper doubleword, treats A+D as NOP, ignores PRE and drops the last half on an odd count. A zero-loop tag outputs no registers. Either unsupported half rejects the entire quadword.
 
