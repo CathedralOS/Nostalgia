@@ -22,3 +22,8 @@ Unified Nostalgia `NTAS0002` binary physical-event & controller input movies (`r
 | `spyro3_antipiracy_title.ntas` | *Spyro: Year of the Dragon* (NTSC-U, S3) | Anti-modchip CD-ROM timing check + 3D Sunrise Spring title |
 | `phantom_menace_spu_irq9.ntas` | *Star Wars: Episode I - The Phantom Menace* (NTSC-U, S3) | SPU IRQ9 rising-edge latching + 320x480i MDEC/XA FMV navigation |
 | `spirit_master_paced_dma2.ntas` | *Spirit Master (Prototype)* (NTSC-J, S3) | Paced DMA2 `DrawSyncCallback` + Timer 1 HBlank + 512x240 3D fighter |
+| `silent_hill_3d_fog.ntas` | *Silent Hill* (NTSC-U, v1.1) | 3D snowy street + fog/dithering + hardware mask-bit + SPU reverb |
+| `chrono_cross_fort_dragonia.ntas` | *Chrono Cross* (NTSC-U, Disc 1) | Opening FMV -> Name Entry -> Fort Dragonia live 3D elevator gameplay |
+| `wipeout3_se_cdda_race.ntas` | *WipEout 3: Special Edition* (PAL, 14 tracks) | 512x240 live 3D racing + Redbook CD-DA multi-track streaming |
+| `mgs_codec_and_swap.ntas` | *Metal Gear Solid* (PAL, Disc 1) | Circle-confirm menu navigation -> 140.85 Codec (`GP1(06h)` 320x240 crop) |
+| `sotn_castle_xa.ntas` | *Castlevania: Symphony of the Night* (PAL) | 2D blending + continuous XA-ADPCM audio inside Dracula's Castle |
