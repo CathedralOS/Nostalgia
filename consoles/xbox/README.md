@@ -25,6 +25,18 @@ The [ROM decoder](core/rom.omg) accepts a 256, 512 or 1024 KiB flash slice paire
 
 The caller owns both immutable byte slices and must supply the same contents on every call, including after restoring a checkpoint. No file handles or ROM bytes are stored in the console. This is a fixed reset-time view. Flash programming, cache behavior and changes to the map during startup are outside the model.
 
+## PCI configuration and x86 I/O
+
+Both execution entry points handle [PCI configuration mechanism 1](https://wiki.osdev.org/PCI#Configuration_Space_Access_Mechanism_#1). The [configuration ports](core/pci.omg) retain a per-console address latch and BAR probe bits in `xbox.config`. Creation and successful direct entry clear both. Include this state when replaying a guest.
+
+* Port `0xCF8` accepts aligned 32-bit reads and writes. The latch keeps enable, bus, device, function and dword offset bits with mask `0x80FFFFFC`.
+* Ports `0xCFC–0xCFF` accept naturally aligned 8-, 16- and 32-bit accesses. Reads select little-endian byte lanes. Disabled cycles and absent functions return all ones for the selected width and ignore writes.
+* The [enumeration table](core/pci_devices.omg) follows the [XboxDevWiki DVT4 PCI dump](https://xboxdevwiki.net/PCI#Devices). This fixed profile uses observations from an already configured debug machine. Retail reset register values are unverified. It exposes the first four header dwords for 13 functions and the bridge bus numbers. Bus 1, device 0, function 0 identifies the NV2A. The two broken functions at `00:00.1` and `00:00.2` are treated as absent. The reported system freeze is unmodeled.
+* Non-bridge BAR reads expose fixed assignments. Writing all address bits high selects the observed size mask for that BAR. Restoring the assigned address ends the probe. An unused BAR reads zero. Probe state never changes physical decoding.
+* Writes targeting only the read-only ID, class/revision or header type are ignored. Relocation, command/status changes, device-specific registers, invalid widths and other unsupported operations return the original Silicon `In` or `Out` exit. Inspect `xbox.config.address` along with the exit. A scalar port instruction has already retired at that point. Continuing an unsupported scalar input requires supplying a value before the next instruction.
+
+The board consumes one budget unit per Silicon step. A supported scalar input updates the accumulator before returning, even on the last step of a call. String input completes its memory store through Silicon. A faulting store preserves the sampled value for retry. Repeated I/O consumes one step per element while only the completed instruction advances retirement-based clocks. Peripheral operation, bridge routing changes and writable chipset configuration remain unimplemented.
+
 ## Linear display reads
 
 Use [scanout](core/scanout.omg) with `xbox.display`, the same RAM, an explicit mode and an output slice of u32 pixels. The mode supplies width and height in pixels, pitch in bytes and one of A1R5G5B5, R5G6B5 or A8R8G8B8. The guest supplies the byte offset by writing PCRTC_START at `0xFD600800`. A successful `render` produces opaque 0xFFRRGGBB pixels in row order, skipping row padding. Invalid dimensions, pitch, backing memory and output bounds leave the output untouched. The mode substitutes for missing firmware display programming. Tiling and video scaling are unimplemented.
@@ -69,6 +81,8 @@ This profile latches a match on a counter increment. Setting the target to the c
 Run `omega build --compare-tests consoles/xbox/build.omg` from the repository root with sibling Silicon available. The tests cover synthetic XBE mapping, bounds and failure handling, split versus uninterrupted x86 execution, and an out-of-range store that must leave RAM unchanged.
 
 [ROM checks](tests/rom.omg) use only generated arrays. A synthetic reset vector jumps from the overlay into flash. Code there reads a word straddling the two regions, writes `0x5577` to low RAM and halts after four retirements. Restoring after the jump and splitting the remaining budget gives the same result and display phase. Another guest reads through a flash mirror boundary, writes through the RAM alias and exercises a faulting ROM write. These tests do not establish firmware or retail boot compatibility.
+
+[PCI checks](tests/pci.omg) include a synthetic reset vector using 32-bit port operations with 16-bit defaults. It selects the host bridge and reads `0x02A510DE`. A direct-entry program reads the NV2A ID `0x02A010DE` with matching split, uninterrupted and replayed execution. Other checks cover absent functions, lane selection, independent BAR probes, unsupported writes, REP INSD and a faulting INS retry after the address latch changes.
 
 A synthetic x86 program writes two RGB565 pixels to RAM, changes the display start register, reads it back and halts. The test checks black before the flip and red and green afterward. Separate tests cover padded rows, failed reads, color expansion and vertical blank acknowledgement.
 
