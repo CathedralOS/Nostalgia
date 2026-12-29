@@ -99,7 +99,7 @@ Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. 
 
 The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. [Silicon](https://github.com/CathedralOS/Silicon/pull/39) handles the SH7750 interrupt controller and three internal-clock TMU channels. The board rejects unclaimed P4 addresses. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
 
-The runner uses [Silicon's paired FMOV port](https://github.com/CathedralOS/Silicon/pull/59) for aligned eight-byte transfers to main RAM and VRAM. The even floating-point register goes at the lower address. Both longwords are checked against the caller's backing before either is written. The [texture window](core/vram.omg) maps consecutive words to different banks, while the framebuffer view maps them contiguously. See the [Dreamcast memory map](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=19) and [VRAM interleaving](https://www.dreamcast.wiki/VRAM). Wave RAM, device registers, TA FIFO and store queues do not accept paired accesses here. [Board tests](tests/board.omg) cover the `0xF40A` store, mirrored RAM, short backing, retry and device rejection.
+The runner uses [Silicon's paired FMOV port](https://github.com/CathedralOS/Silicon/pull/59) for aligned eight-byte transfers to main RAM and VRAM. The even floating-point register goes at the lower address. Both longwords are checked against the caller's backing before either is written. The [texture window](core/vram.omg) maps consecutive words to different banks, while the framebuffer view maps them contiguously. See the [Dreamcast memory map](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=19) and [VRAM interleaving](https://www.dreamcast.wiki/VRAM). Wave RAM, device registers and the TA FIFO do not accept paired accesses here. Silicon handles paired stores into the SH-4 queues before dispatching to the memory bus. [Board tests](tests/board.omg) cover the `0xF40A` store, mirrored RAM, short backing, retry and device rejection.
 
 The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, textured 3D rendering and sound remain outside this model. Reaching a budget only confirms that instructions executed.
 
@@ -245,7 +245,7 @@ Writing `0x80000000` to TA_LIST_INIT snapshots the [TA registers](core/ta.omg) a
 
 `burst(@mutable dc.pvr.ta, physical, bytes)` accepts a complete aligned 32-byte transfer at `0x10000000–0x107FFFFF` or `0x12000000–0x127FFFFF`. The [decoder](core/ta_packets.omg) handles single-volume packed polygons in opaque, translucent and punch-through lists. It accepts vertex types 0, 3 and 4 and preserves floating-point bit patterns. Each triangle result carries three vertices in arrival order, winding parity, a strip-end flag and the polygon state. Unsupported formats and invalid sequences leave the stream unchanged. A caller must consume each result before advancing.
 
-The standalone decoder returns packets without writing VRAM. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip. Scalar writes to the FIFO fault. SH-4 store queue delivery remains unsupported.
+The standalone decoder returns packets without writing VRAM. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip. Scalar writes to the FIFO fault. Store queue bursts to the polygon FIFO are also unsupported.
 
 ### Channel 2 polygon DMA
 
@@ -284,13 +284,23 @@ The [PowerVR register model](core/pvr.omg) initializes the three SDRAM words to 
 
 The console stores 1,024 raw palette entries at `0x005F9000–0x005F9FFC`. Use aligned 32-bit accesses. Changing PAL_RAM_CTRL reinterprets the words in place. `argb(@dc.pvr, index)` decodes ARGB1555, RGB565, ARGB4444 or ARGB8888 to a 32-bit color with alpha. Texture sampling remains unimplemented.
 
-The transfer registers at `0x005F7C00–0x005F7C18` retain aligned addresses, length, direction, trigger and enable state. The write-only range port at `0x005F7C80` records the raw value. Range checks, automatic triggers and SH-4 direct data transfers are pending. An enabled start request faults before moving data or posting any completion.
+The transfer registers at `0x005F7C00–0x005F7C18` retain aligned addresses, length, direction, trigger and enable state. The write-only range port at `0x005F7C80` records the raw value. Range checks, automatic triggers and SH-4 channel 0 DMA are pending. An enabled start request faults before moving data or posting any completion.
 
 ## Video RAM and scanout
 
 Pass a separate zeroed `VRAM_BYTES` (8 MiB) slice to `run_with_vram(@mutable dc, ram, vram, limit)`. Save that slice alongside RAM and the console between runs. The original `run` is a RAM-only entry point and faults on video memory transactions. Loading an executable does not clear either backing store.
 
-The [VRAM decoder](core/vram.omg) stores the two 4 MiB banks in sequence. The physical windows at `0x05000000` and `0x07000000` use this order. Accesses at `0x04000000` and `0x06000000` alternate banks every four bytes. Only the low 8 MiB of each window are mapped. Byte access follows the same lane mapping. The model omits bus contention and store queues.
+### SH-4 store queues
+
+The [SH7750 store queues](https://www.renesas.com/en/document/mah/sh7750-sh7750s-sh7750r-group-users-manual-hardware#page=195) hold two independent 32-byte lines in the CPU snapshot. Guest stores fill the selected line. A `PREF` delivers all eight initialized words together at the physical address selected by Silicon through QACR or the UTLB. A successful transfer retains the line for reuse.
+
+The [burst writer](core/store_burst.omg) supports mirrored main RAM, the Area 1 VRAM views and two [Area 4 direct windows](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=19). The physical addresses `0x11000000–0x117FFFFF` select SB_LMMODE0 and `0x13000000–0x137FFFFF` select SB_LMMODE1. Mode zero uses [64-bit texture order](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=48), alternating banks every word. Mode one uses [32-bit display list order](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=58), with contiguous words.
+
+Short backing, direct paths held in TA or SDRAM reset, polygon and YUV inputs, and other devices fault before any bytes change. The synchronous transfer omits FIFO timing and arbitration and raises no DMA completion. [Guest tests](tests/queues.omg) check a user-mode translated upload, RGB565 scanout, retries, bank order and replay from a filled queue.
+
+### VRAM layout and field output
+
+The [VRAM decoder](core/vram.omg) stores the two 4 MiB banks in sequence. The physical windows at `0x05000000` and `0x07000000` use this order. Accesses at `0x04000000` and `0x06000000` alternate banks every four bytes. Only the low 8 MiB of each window are mapped. Byte access follows the same lane mapping. The model omits bus contention.
 
 Use [scanout](core/scanout.omg) to query `field(@dc.display, dc.retired)` and pass a buffer of at least `width * height` u32 pixels to `render(@dc.display, dc.retired, vram, out)`. This samples one field without advancing guest time. It selects the current field address, respects row pitch and line doubling and returns opaque `0xFFRRGGBB` pixels. Supported inputs are RGB0555, RGB565, packed RGB888 and C888. FB_R_CTRL supplies the low color bits for 16-bit pixels. Disabled output, overlapping rows, short buffers and rectangles that would wrap past VRAM fail without changing output. The snapshot excludes border, host scaling and interlace weaving.
 
