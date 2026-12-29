@@ -307,11 +307,21 @@ Nested calls, negative registered selectors and invalid targets stop with the or
 
 ## GS timing setup
 
-The [GS display registers](core/gs.omg) accept aligned 64-bit stores to physical `0x12000010–0x12000060` at 16-byte intervals and the corresponding supervisor aliases. Checkpoint `ps2.display` and `ps2.timers.line` together.
+The [GS display registers](core/gs.omg) accept aligned 64-bit stores to physical `0x12000000–0x120000A0` at 16-byte intervals and the corresponding supervisor aliases. Checkpoint `ps2.display` and `ps2.timers.line` together.
 
 - SMODE1 selects NTSC (CMOD 2, 18,740 EE ticks per line) or PAL (CMOD 3, 18,872 ticks). Other CMOD values and bits above 36 fault. SINT high holds the line clock. Changing the period, suspending or resuming starts a fresh line after accounting for edges through the write tick. Repeated writes at the same rate preserve phase.
 - SMODE2, SRFSH, SYNCH1, SYNCH2 and SYNCV retain the programmed values. PRST is retained in SMODE1. The model uses nominal line rates without deriving custom timings, simulating PLL lock or generating pixels, fields, VBlank or GS interrupts.
 - CSR at `0x12001000` accepts 32-bit and 64-bit writes of bits 0–4, 8 and 9. RESET clears the display and stops the line clock after accounting for pending edges. EE counters keep their programming and counts. There are no pending GS events or queued draws to acknowledge or flush. Other writes and all GS reads stop on the accessing instruction.
+
+### GS display read circuits
+
+The [scanout sampler](core/scanout.omg) uses PMODE, both DISPFB and DISPLAY pairs and BGCOLOR at `0x120000E0`. The EE programs the same fields as the [PS2SDK privileged register definitions](https://github.com/ps2dev/ps2sdk/blob/master/common/include/gs_privileged.h). Reserved bits must be zero. CSR reset clears the mixer with the timing registers.
+
+Use `sample(@console.display.mixer, local_memory, x, y)` for one progressive raster position. Supply a GS local memory snapshot in native layout, separate from EE RAM. The caller owns this buffer and saves it alongside the display. Coordinates are in output clocks and lines. DX and DY set the origin. A width of DW+1 and height of DH+1 delimit each rectangle. A pixel is repeated MAGH+1 times horizontally and MAGV+1 times vertically. DBX and DBY select the initial source position.
+
+PSMCT32 and PSMCT24 share the [64 by 32 page layout](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/GS/GSTables.cpp). The base is measured in 8 KiB pages and the pitch in 64-pixel units. Page addresses wrap within 4 MiB. A missing sampled word, zero stride or unsupported active format returns an invalid pixel. This also applies to an unsupported CRT mode or a request for pixel alpha from a 24-bit first circuit.
+
+The RGB result uses red in bits 0–7. Circuit one blends over circuit two or the background. The fixed coefficient uses all eight ALP bits. The pixel coefficient doubles stored alpha and saturates at 255, following the [reference compositor](https://github.com/PCSX2/pcsx2/blob/master/bin/resources/shaders/vulkan/merge.glsl). Color components round to nearest after division by 255. This rounding is a model choice. AMOD is retained for output alpha and has no effect on RGB. Interlaced field scheduling, feedback writes, GIF transfer and rasterization remain open. The sampler is independent of the line clock.
 
 [Display tests](tests/gs_tests.omg) check shared HBlank phase, clock changes, suspension, wraparound, reset, fault and retry, and guest loads on either side of a line boundary across split budgets. With Silicon `861052b` and a one-million-step budget, the reset probe reached an unmapped halfword write at `0xBF801472` for 17 of 20 local ROM0 images. The other three stopped on `SWC1` (`0xE7AC00B8`). These are firmware execution boundaries. The synthetic tests establish the HBlank clock behavior independently of those traces.
 
