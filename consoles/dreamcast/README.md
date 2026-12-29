@@ -101,12 +101,17 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 | `0x008` | SOFTRESET retains the low three pins until released. Direct entry starts with the pins released. |
 | `0x040` | VO_BORDER_COL retains the 24-bit color and chroma bit. |
 | `0x044–0x054`, `0x05C–0x064` | Framebuffer read and write formats, field offsets, write stride and read dimensions. |
+| `0x068–0x06C` | Write clip limits are inclusive, with 11-bit X and 10-bit Y coordinates. `inside_clip` rejects inverted ranges. |
 | `0x0A0–0x0A8` | SDRAM refresh, arbitration and configuration retain written words. Memory timing is unchanged. |
 | `0x0D0–0x0E0` | SPG control, horizontal and vertical blank windows, counter limits and sync widths. |
 | `0x0E4` | TEXT_CONTROL retains the written word. For a linear texture with stride selection, `texture_pitch` returns bits 4–0 times 32 in texels. |
 | `0x0E8–0x0F0` | Video output control and start offsets. |
+| `0x0F4` | SCALER_CTL retains the vertical factor, horizontal scale and interlace bits. |
 | `0x108` | PAL_RAM_CTRL selects the palette format with bits 0–1. |
 | `0x10C` | SPG_STATUS reports the vertical count in bits 0–9, field in bit 10, blank in bit 11 and horizontal and vertical sync in bits 12–13. |
+| `0x110` | FB_BURSTCTRL retains the written configuration word. |
+
+Clip and scaler setup affect the renderer's destination. Direct CPU writes to VRAM and framebuffer reads bypass them. No scaling or burst timing is simulated. Direct entry uses scaler `0x400` and burst control `0x90639`.
 
 A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch. The tile accelerator and texture renderer remain unimplemented.
 
