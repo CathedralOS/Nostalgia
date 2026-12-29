@@ -42,7 +42,19 @@ Only plain `syscall` instructions outside delay slots can be handled. The select
 - `0x3D SetupHeap` records the end pointer for the initial thread. A size of -1 selects the stack base. Fixed sizes select `a0 + a1` even if the nominal stack and heap ranges overlap. This call has no allocator or memory clearing side effects.
 - `0x3E EndOfHeap` returns the previously established limit.
 
-This model requires low RAM addresses, 16-byte stack alignment and a nonzero word-aligned argument buffer outside the reserved context. All memory bounds are checked before mutation. Invalid requests, calls in the wrong order, calls in delay slots and unimplemented services return the original exception. There is no scheduling or firmware exception vector.
+Thread and heap setup require low RAM addresses, 16-byte stack alignment and a nonzero word-aligned argument buffer outside the reserved context. All memory bounds are checked before mutation. Invalid startup requests, calls in the wrong order, calls in delay slots and unimplemented services return the original exception. There is no scheduling or firmware exception vector.
+
+### Semaphores
+
+After `SetupThread`, the [single-thread semaphore table](core/semaphores.omg) supports creation, deletion, signaling, immediate waits, polling and status queries. The table has 256 slots and assigns the lowest free ID from 1 through 256. Reinitializing the thread preserves the table. A successful ELF boot clears it.
+
+- `0x40 CreateSema` takes a 24-byte `ee_sema_t` pointer in `a0`. It requires a positive signed maximum and a nonnegative initial count at most that maximum.
+- `0x41 DeleteSema` releases an ID. `0x42 SignalSema` increments the count. The EE can signal beyond the nominal maximum. This model returns an error at the signed 32-bit limit.
+- `0x44 WaitSema` and `0x45 PollSema` consume one available token. An empty poll returns -1. An empty wait leaves the original syscall exception latched because there is no scheduler.
+- `0x47 ReferSemaStatus` writes count, maximum, zero waiters and option into the structure at `a1`. It leaves the initial count and attribute fields untouched.
+- Interrupt selectors `-0x43`, `-0x46`, `-0x48` and `-0x49` perform the corresponding signal, poll, status and delete operations. Positive `0x49` remains reserved.
+
+Operations on existing semaphores take the ID in `a0`. Successful calls return the ID. Invalid IDs, invalid counts and table exhaustion return -1. Descriptor pointers must be word-aligned and fully backed by accessible RAM. Invalid pointers leave the syscall unhandled without partial output.
 
 ## Scope
 
@@ -59,4 +71,4 @@ From the repository root run
 omega build --offline --compare-tests --build-dir build/ps2/tests consoles/ps2/build.omg
 ```
 
-[Boot tests](tests/boot_tests.omg) construct synthetic configuration files and a two-segment ELF in memory. They compare exact instruction and data bytes, BSS, entry PC, untouched sentinel bytes and rejection statuses. [Console tests](tests/console_tests.omg) run hand-encoded programs and check registers, memory, branch delay slots, split budgets, precise faults and restart behavior. [Startup tests](tests/kernel_tests.omg) check memory sentinels, automatic and explicit bounds, exception preservation and split execution against replay. No game or firmware images are needed.
+[Boot tests](tests/boot_tests.omg) construct synthetic configuration files and a two-segment ELF in memory. They compare exact instruction and data bytes, BSS, entry PC, untouched sentinel bytes and rejection statuses. [Console tests](tests/console_tests.omg) run hand-encoded programs and check registers, memory, branch delay slots, split budgets, precise faults and restart behavior. [Startup tests](tests/kernel_tests.omg) check memory sentinels, automatic and explicit bounds, exception preservation and split execution against replay. [Semaphore tests](tests/semaphore_tests.omg) check slot reuse, status bytes, signed results, count balancing, invalid pointers and blocking waits. No game or firmware images are needed.
