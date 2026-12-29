@@ -1,0 +1,390 @@
+// Deterministic `NTAS0002` (`.ntas` v2) movie parser, validator, and
+// `UniverseTime` replayer (`nostalgia tas <movie.ntas> [--rom <path>] [--verify]`).
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/console/console.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {nostalgia_runtime_execution}/universe_time.omg;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_runtime_sessions}/sessions.omg;
+use {nostalgia_runtime_timeline}/checkpoint.omg;
+use {nostalgia_runtime_timeline}/ntas.omg;
+use cli.omg;
+
+const MAX_NTAS_FILE_BYTES: u64 = 1_048_576u64; // 1 MiB
+const DEFAULT_TAIL_FRAME_PS: u64 = 16_666_666_667u64;
+
+machine ntas_error_label(
+    err: |ntas|::NtasDecodeError
+) -> @[u8]
+    reaches none
+{
+    transition err {
+        |ntas|::NtasDecodeError::TruncatedHeader -> "truncated NTAS0002 header",
+        |ntas|::NtasDecodeError::BadMagicOrVersion -> "bad magic or unsupported NTAS version",
+        |ntas|::NtasDecodeError::InvalidStartMode -> "invalid StartMode tag",
+        |ntas|::NtasDecodeError::InvalidCounts -> "invalid section counts",
+        |ntas|::NtasDecodeError::TruncatedBody -> "truncated NTAS0002 body",
+        |ntas|::NtasDecodeError::TrailingBytes -> "unexpected trailing bytes",
+        |ntas|::NtasDecodeError::InvalidProfile -> "invalid DeterministicHardwareProfile",
+        |ntas|::NtasDecodeError::InvalidTopology -> "invalid initial wire/attachment topology",
+        |ntas|::NtasDecodeError::InvalidEvent -> "invalid PhysicalEvent entry",
+        |ntas|::NtasDecodeError::UnsortedEvents -> "PhysicalEvent stream is not canonically sorted",
+        |ntas|::NtasDecodeError::InvalidSavestate -> "invalid embedded NTST0001 savestate",
+        |ntas|::NtasDecodeError::ChecksumMismatch -> "FNV-1a container checksum mismatch"
+    }
+}
+
+machine console_kind_label(
+    kind: |machines|::ConsoleKind
+) -> @[u8]
+    reaches none
+{
+    transition kind {
+        |machines|::ConsoleKind::Nes -> "NES",
+        |machines|::ConsoleKind::Snes -> "SNES",
+        |machines|::ConsoleKind::Genesis -> "Genesis",
+        |machines|::ConsoleKind::N64 -> "N64",
+        |machines|::ConsoleKind::Gba -> "GBA",
+        |machines|::ConsoleKind::Ps1 -> "PS1",
+        |machines|::ConsoleKind::Ps2 -> "PS2",
+        |machines|::ConsoleKind::Dreamcast -> "Dreamcast",
+        |machines|::ConsoleKind::GameCube -> "GameCube",
+        |machines|::ConsoleKind::Wii -> "Wii"
+    }
+}
+
+machine compute_replay_target_time(
+    movie: @|ntas|::NtasMovie
+) -> |universe_time|::UniverseTime
+    reaches none
+{
+    let base_time: |universe_time|::UniverseTime = match movie.event_count > 0u64 {
+        false -> movie.start_time,
+        true -> last_event_time(movie)
+    };
+    |universe_time|::universe_time_add_u64(base_time, DEFAULT_TAIL_FRAME_PS)
+
+    machine last_event_time(
+        movie: @|ntas|::NtasMovie
+    ) -> |universe_time|::UniverseTime
+        requires movie.event_count > 0u64
+        reaches none
+    {
+        let last_idx: u64 = movie.event_count - 1u64;
+        let ev_time: |universe_time|::UniverseTime = |universe_time|::universe_time_from_parts(
+            movie.events[last_idx].timestamp_hi,
+            movie.events[last_idx].timestamp_lo
+        );
+        let is_after_start: bool8 = |universe_time|::universe_time_le(movie.start_time, ev_time);
+        transition is_after_start {
+            true -> ev_time,
+            false -> movie.start_time
+        }
+    }
+}
+
+machine step_until_target(
+    session: @mutable |sessions|::Session,
+    target_time: |universe_time|::UniverseTime,
+    remaining_calls: u64,
+    total_events: u64
+) -> u64
+    terminates by remaining_calls
+    reaches none
+{
+    transition remaining_calls == 0u64 {
+        true -> total_events,
+        false -> step_once(session, target_time, remaining_calls, total_events)
+    }
+
+    machine step_once(
+        session: @mutable |sessions|::Session,
+        target_time: |universe_time|::UniverseTime,
+        remaining_calls: u64,
+        total_events: u64
+    ) -> u64
+        requires remaining_calls > 0u64
+        terminates by remaining_calls
+        reaches none
+    {
+        let res: |sessions|::StepSessionResult = |sessions|::step_session_to(session, target_time);
+        transition res {
+            |sessions|::StepSessionResult::ReachedTarget { events_applied,.. } -> total_events +% events_applied,
+            |sessions|::StepSessionResult::SliceBudgetExhausted { events_applied,.. } ->
+                step_until_target(session, target_time, remaining_calls - 1u64, total_events +% events_applied)
+        }
+    }
+}
+
+public machine run_tas(
+    config: @|cli|::CliConfig
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let movie_path: @[u8] = |cli|::cli_path_view(@config.input_path);
+    let size_res: |cli|::FileSizeResult = blocks? |cli|::query_file_size(movie_path);
+    let valid_size: bool8 = size_res.valid && (size_res.size_bytes > 0u64) && (size_res.size_bytes <= MAX_NTAS_FILE_BYTES);
+    transition valid_size {
+        false -> |cli|::fail_error("NTAS movie file missing, empty, or exceeds 1 MiB limit"),
+        true -> blocks? alloc_movie_bytes(movie_path, size_res.size_bytes, config)
+    }
+
+    machine alloc_movie_bytes(
+        movie_path: @[u8],
+        size_bytes: u64,
+        config: @|cli|::CliConfig
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let alloc_file: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(size_bytes);
+        transition alloc_file {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating buffer for NTAS movie"),
+            |pages|::ZeroedAllocation::Ready { storage } -> blocks? hold_file_buf(movie_path, size_bytes, config, move storage)
+        }
+    }
+
+    machine hold_file_buf(
+        movie_path: @[u8],
+        size_bytes: u64,
+        config: @|cli|::CliConfig,
+        storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable file_buf: |pages|::PageBuffer<u8> = move storage;
+        let file_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable file_buf);
+        let bounded: u64 = match size_bytes <= file_slice.length {
+            true -> size_bytes,
+            false -> file_slice.length
+        };
+        let bytes_read: u64 = blocks? |cli|::read_prefix_from_path(movie_path, @mutable file_slice[0u64..bounded]);
+        let code: i32 = match bytes_read == size_bytes {
+            false -> |cli|::fail_error("failed reading complete NTAS movie file"),
+            true -> alloc_session_and_replay(movie_path, @file_slice[0u64..bytes_read], config)
+        };
+        |pages|::release_plain::<u8>(move file_buf);
+        code
+    }
+
+    machine alloc_session_and_replay(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        config: @|cli|::CliConfig
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let sess_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(size_of::<|sessions|::Session>());
+        transition sess_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating Session for TAS replay"),
+            |pages|::ZeroedAllocation::Ready { storage } -> hold_session_buf(movie_path, movie_bytes, config, move storage)
+        }
+    }
+
+    machine hold_session_buf(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        config: @|cli|::CliConfig,
+        sess_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable sess_buf: |pages|::PageBuffer<u8> = move sess_storage;
+        let sessions_slice: @mutable [|sessions|::Session] = |unsafe|::borrow_slice_mut_at::<|sessions|::Session>(sess_buf.base as u64, 1u64);
+        let code: i32 = dispatch_session_slice(movie_path, movie_bytes, config, sessions_slice);
+        |pages|::release_plain::<u8>(move sess_buf);
+        code
+    }
+
+    machine dispatch_session_slice(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        config: @|cli|::CliConfig,
+        sessions_slice: @mutable [|sessions|::Session]
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        transition sessions_slice.length == 1u64 {
+            true -> alloc_movie_struct(movie_path, movie_bytes, config, @mutable sessions_slice[0u64]),
+            false -> |cli|::fail_error("invalid Session slice")
+        }
+    }
+
+    machine alloc_movie_struct(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        config: @|cli|::CliConfig,
+        session: @mutable |sessions|::Session
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let mov_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(size_of::<|ntas|::NtasMovie>());
+        transition mov_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating NtasMovie struct"),
+            |pages|::ZeroedAllocation::Ready { storage } -> hold_movie_struct(movie_path, movie_bytes, config, session, move storage)
+        }
+    }
+
+    machine hold_movie_struct(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        config: @|cli|::CliConfig,
+        session: @mutable |sessions|::Session,
+        mov_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable mov_buf: |pages|::PageBuffer<u8> = move mov_storage;
+        let movies_slice: @mutable [|ntas|::NtasMovie] = |unsafe|::borrow_slice_mut_at::<|ntas|::NtasMovie>(mov_buf.base as u64, 1u64);
+        let code: i32 = dispatch_movie_slice(movie_path, movie_bytes, config, session, movies_slice);
+        |pages|::release_plain::<u8>(move mov_buf);
+        code
+    }
+
+    machine dispatch_movie_slice(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        config: @|cli|::CliConfig,
+        session: @mutable |sessions|::Session,
+        movies_slice: @mutable [|ntas|::NtasMovie]
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError
+    {
+        transition movies_slice.length == 1u64 {
+            true -> decode_and_replay(movie_path, movie_bytes, config, session, @mutable movies_slice[0u64]),
+            false -> |cli|::fail_error("invalid NtasMovie slice")
+        }
+    }
+
+    machine decode_and_replay(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        config: @|cli|::CliConfig,
+        session: @mutable |sessions|::Session,
+        movie: @mutable |ntas|::NtasMovie
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError
+    {
+        |ntas|::reset_ntas_movie(movie);
+        let outcome: |ntas|::NtasDecodeOutcome = |ntas|::decode_ntas_movie(movie_bytes, movie);
+        transition outcome {
+            |ntas|::NtasDecodeOutcome::Invalid { error } -> report_decode_error(error),
+            |ntas|::NtasDecodeOutcome::Ok { bytes_read } -> replay_decoded(movie_path, bytes_read, config, session, @$movie)
+        }
+    }
+
+    machine report_decode_error(
+        error: |ntas|::NtasDecodeError
+    ) -> i32
+        reaches |proc_auth|::StandardError
+    {
+        let message: @[u8] = ntas_error_label(error);
+        |cli|::fail_error(message)
+    }
+
+    machine replay_decoded(
+        movie_path: @[u8],
+        bytes_read: u64,
+        config: @|cli|::CliConfig,
+        session: @mutable |sessions|::Session,
+        movie: @|ntas|::NtasMovie
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError
+    {
+        mutable scratch_env: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(|universe_time|::universe_time_zero(), 0u64);
+        let load_res: |sessions|::LoadMovieResult = |sessions|::load_session_movie(session, movie, @mutable scratch_env);
+        transition load_res {
+            |sessions|::LoadMovieResult::InvalidSavestate -> |cli|::fail_error("embedded NTST0001 savestate failed verification"),
+            |sessions|::LoadMovieResult::ProfileLimitExceeded -> |cli|::fail_error("movie exceeds Session machine capacity"),
+            |sessions|::LoadMovieResult::Loaded { restored_from_savestate } ->
+                finish_replay(movie_path, bytes_read, config, session, movie, restored_from_savestate)
+        }
+    }
+
+    machine finish_replay(
+        movie_path: @[u8],
+        bytes_read: u64,
+        config: @|cli|::CliConfig,
+        session: @mutable |sessions|::Session,
+        movie: @|ntas|::NtasMovie,
+        restored_from_savestate: bool8
+    ) -> i32
+        reaches |proc_auth|::StandardOutput
+    {
+        let target_time: |universe_time|::UniverseTime = compute_replay_target_time(movie);
+        let events_applied: u64 = step_until_target(session, target_time, 64u64, 0u64);
+        let final_hash: u64 = |sessions|::compute_session_state_hash(@$session);
+        let has_expected: bool8 = movie.expected_final_hash != 0u64;
+        let hash_matches: bool8 = !has_expected || (final_hash == movie.expected_final_hash);
+        let verified_ok: bool8 = (!config.verify) || hash_matches;
+
+        |console|::Console::write_line("=== Nostalgia NTAS0002 Deterministic Replay ===");
+        |console|::Console::write("Movie        : ");
+        |console|::Console::write_line(movie_path);
+        |console|::Console::write("Container    : NTAS0002 (");
+        |cli|::write_dec_u64(bytes_read);
+        |console|::Console::write(" B) | StartMode: ");
+        match restored_from_savestate {
+            true -> |console|::Console::write_line("FromSavestate (NTST0001)"),
+            false -> |console|::Console::write_line("ColdBoot")
+        };
+        |console|::Console::write("Topology     : Machines=");
+        |cli|::write_dec_u64(session.machine_count);
+        match session.machine_count > 0u64 {
+            true -> {
+                |console|::Console::write(" (M0=");
+                |console|::Console::write(console_kind_label(session.machines[0u64].profile.console_kind));
+                |console|::Console::write(")");
+            },
+            false -> {}
+        };
+        |console|::Console::write(" | Wires=");
+        |cli|::write_dec_u64(movie.initial_wire_count);
+        |console|::Console::write(" | Islands=");
+        |cli|::write_dec_u64(session.islands.island_count);
+        |console|::Console::write_line("");
+        match config.has_rom {
+            true -> {
+                |console|::Console::write("Attached ROM : ");
+                |console|::Console::write_line(|cli|::cli_path_view(@config.rom_path));
+            },
+            false -> {}
+        };
+        |console|::Console::write("Events       : ");
+        |cli|::write_dec_u64(events_applied);
+        |console|::Console::write("/");
+        |cli|::write_dec_u64(movie.event_count);
+        |console|::Console::write(" applied | UniverseTime_lo=");
+        |cli|::write_dec_u64(session.universe_time.lo);
+        |console|::Console::write_line(" ps");
+        |console|::Console::write("Final Hash   : ");
+        |cli|::write_hex_u64(final_hash);
+        match has_expected {
+            true -> {
+                |console|::Console::write(" | Expected: ");
+                |cli|::write_hex_u64(movie.expected_final_hash);
+            },
+            false -> {}
+        };
+        |console|::Console::write_line("");
+        |console|::Console::write("Status       : ");
+        match verified_ok {
+            true -> |console|::Console::write_line("PASS"),
+            false -> |console|::Console::write_line("FAIL (final state hash mismatch)")
+        };
+
+        transition verified_ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    }
+}

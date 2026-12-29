@@ -1,0 +1,337 @@
+// Suite 3: 64-resident-machine GameCube Tier 1 parallel fleet benchmark on
+// `host/threading/` (1 OS thread vs 8 OS threads, aggregate MIPS/FPS & 64/64
+// bit-exact per-slot determinism).
+
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/concurrency/wait_wake.omg as wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use {silicon_core}/fault.omg;
+use {nostalgia_host_threading}/worker_pool.omg;
+use {nostalgia_console_gamecube}/console.omg as gc;
+use {nostalgia_console_gamecube}/ppc_cache.omg;
+use suites/single_core.omg as sc;
+
+public const GC_FLEET_SLOTS: u64 = 64u64;
+const GC_FLEET_CYCLES_PER_SLOT: u64 = 1_000_000u64;
+const GC_EQUIV_INSNS_PER_FRAME: u64 = 250_000u64;
+
+public const TASK_GC_INIT: u64 = 10u64;
+public const TASK_GC_STEP: u64 = 11u64;
+public const TASK_GC_HASH: u64 = 12u64;
+
+// Per-instance resident GameCube fleet slot (~450 KiB each, ~29 MiB total for 64 machines).
+data GcFleetSlot {
+    console: |gc|::GameCubeConsole;
+    ppc_cache: |ppc_cache|::PpcExecutionCache;
+    mem1: [u8; 65536];
+    efb: [u8; 4096];
+    ipl: [u8; 4096];
+}
+
+data GcFleetMetrics [copy] {
+    ok: bool8;
+    elapsed_us: u64;
+    aggregate_mips_x100: u64;
+    per_inst_mips_x100: u64;
+    aggregate_eq_fps_x100: u64;
+    verified_slots: u64;
+}
+
+machine gc_slot_aligned_stride(
+) -> u64
+    reaches none
+{
+    let raw_size: u64 = size_of::<GcFleetSlot>();
+    let raw_align: u64 = align_of::<GcFleetSlot>();
+    let rem: u64 = raw_size % raw_align;
+    transition rem == 0u64 {
+        true -> raw_size,
+        false -> raw_size +% (raw_align -% rem)
+    }
+}
+
+machine execute_gc_init(
+    pool: @|pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    item_index: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @mutable [GcFleetSlot] = |unsafe|::borrow_slice_mut_at::<GcFleetSlot>(slot_addr, 1u64);
+    init_one_slot(pool, slots, item_index);
+
+    machine init_one_slot(
+        pool: @|pool_state|::WorkerPoolState,
+        slots: @mutable [GcFleetSlot],
+        item_index: u64
+    )
+        reaches none
+    {
+        match slots.length == 1u64 {
+            true -> init_slot(pool, @mutable slots[0u64], item_index),
+            false -> {}
+        };
+    }
+
+    machine init_slot(
+        pool: @|pool_state|::WorkerPoolState,
+        slot: @mutable GcFleetSlot,
+        item_index: u64
+    )
+        reaches none
+    {
+        slot.console = |gc|::create_gamecube((item_index & 0xFFFF_FFFFu64) as u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        slot.ppc_cache = |ppc_cache|::create_ppc_execution_cache();
+        let seed: u32 = (((item_index +% 1u64) *% 0x0001_0003u64) & 0xFFFF_FFFFu64) as u32;
+        |sc|::seed_ppc_bench_kernel(@mutable slot.console, @mutable slot.mem1[..], seed);
+        _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+    }
+}
+
+machine execute_gc_step(
+    pool: @|pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    cycles_per_slot: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @mutable [GcFleetSlot] = |unsafe|::borrow_slice_mut_at::<GcFleetSlot>(slot_addr, 1u64);
+    step_one_slot(pool, slots, cycles_per_slot);
+
+    machine step_one_slot(
+        pool: @|pool_state|::WorkerPoolState,
+        slots: @mutable [GcFleetSlot],
+        cycles_per_slot: u64
+    )
+        reaches none
+    {
+        match slots.length == 1u64 {
+            true -> step_slot(pool, @mutable slots[0u64], cycles_per_slot),
+            false -> {}
+        };
+    }
+
+    machine step_slot(
+        pool: @|pool_state|::WorkerPoolState,
+        slot: @mutable GcFleetSlot,
+        cycles_per_slot: u64
+    )
+        reaches none
+    {
+        let disp: |fault|::StepDisposition = |gc|::step_gamecube_cycles_with_cache(
+            @mutable slot.console,
+            @mutable slot.mem1[..],
+            @mutable slot.efb[..],
+            @slot.ipl[..],
+            @mutable slot.ppc_cache,
+            cycles_per_slot
+        );
+        let ok: bool8 = (disp in |fault|::StepDisposition::Completed) && (slot.console.cpu.total_cycles >= cycles_per_slot);
+        match ok {
+            true -> {
+                _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+            },
+            false -> {}
+        };
+    }
+}
+
+machine execute_gc_hash(
+    pool: @|pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    item_index: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @[GcFleetSlot] = |unsafe|::borrow_slice_at::<GcFleetSlot>(slot_addr, 1u64);
+    let hashes_addr: u64 = pool.activations_addr.load(NoOrdering);
+    let hash_slot: @mutable [u64] = |unsafe|::borrow_slice_mut_at::<u64>(hashes_addr +% (item_index *% 8u64), 1u64);
+    hash_one(pool, slots, hash_slot);
+
+    machine hash_one(
+        pool: @|pool_state|::WorkerPoolState,
+        slots: @[GcFleetSlot],
+        hash_slot: @mutable [u64]
+    )
+        reaches none
+    {
+        match (slots.length == 1u64) && (hash_slot.length == 1u64) {
+            true -> {
+                hash_slot[0u64] = |sc|::compute_gc_bench_hash(@slots[0u64].console);
+                _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine dispatch_gamecube_task(
+    pool: @|pool_state|::WorkerPoolState,
+    task_kind: u64,
+    item_index: u64,
+    slot_addr: u64,
+    work_arg: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    match {
+        task_kind == TASK_GC_INIT -> execute_gc_init(pool, slot_addr, item_index),
+        task_kind == TASK_GC_STEP -> execute_gc_step(pool, slot_addr, work_arg),
+        task_kind == TASK_GC_HASH -> execute_gc_hash(pool, slot_addr, item_index),
+        _ -> {}
+    };
+}
+
+machine run_gc_fleet_pass(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64,
+    out_hashes: @mutable [u64; 64]
+) -> GcFleetMetrics
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let stride: u64 = gc_slot_aligned_stride();
+    let alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(stride *% GC_FLEET_SLOTS);
+    transition alloc {
+        |pages|::ZeroedAllocation::Failed -> GcFleetMetrics { ok: false, .. },
+        |pages|::ZeroedAllocation::Ready { storage } -> blocks? run_allocated(pool, worker_count, out_hashes, stride, move storage)
+    }
+
+    machine run_allocated(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        out_hashes: @mutable [u64; 64],
+        stride: u64,
+        storage: |pages|::PageBuffer<u8>
+    ) -> GcFleetMetrics
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let base_addr: u64 = storage.base as u64;
+        pool.activations_addr.store(address_of(@out_hashes[0u64]) as u64, Publish);
+        pool.activations_len.store(GC_FLEET_SLOTS, Publish);
+
+        // 1. Initialize all 64 GameCube slots with distinct seeds.
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_GC_INIT, Publish);
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, GC_FLEET_SLOTS, 0u64);
+        let init_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        // 2. Timed deterministic Tier 1 superblock stepping of all 64 GameCube consoles.
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_GC_STEP, Publish);
+        let start_inst: |time|::Instant = |time|::instant_now();
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, GC_FLEET_SLOTS, GC_FLEET_CYCLES_PER_SLOT);
+        let elapsed_us: u64 = |sc|::elapsed_us_nonzero(start_inst);
+        let step_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        // 3. Compute all 64 per-slot deterministic state hashes.
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_GC_HASH, Publish);
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, GC_FLEET_SLOTS, 0u64);
+        let hash_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        |pages|::release_plain::<u8>(move storage);
+        let total_cycles: u64 = GC_FLEET_SLOTS *% GC_FLEET_CYCLES_PER_SLOT;
+        let total_eq_frames: u64 = total_cycles / GC_EQUIV_INSNS_PER_FRAME;
+        let agg_mips: u64 = |sc|::mips_x100(total_cycles, elapsed_us);
+        GcFleetMetrics {
+            ok: (init_ok == GC_FLEET_SLOTS) && (step_ok == GC_FLEET_SLOTS) && (hash_ok == GC_FLEET_SLOTS),
+            elapsed_us: elapsed_us,
+            aggregate_mips_x100: agg_mips,
+            per_inst_mips_x100: agg_mips / GC_FLEET_SLOTS,
+            aggregate_eq_fps_x100: |sc|::fps_x100(total_eq_frames, elapsed_us),
+            verified_slots: step_ok
+        }
+    }
+}
+
+machine count_matching_64(
+    first: @[u64; 64],
+    second: @[u64; 64],
+    slot_index: u64,
+    matched: u64
+) -> u64
+    requires slot_index <= GC_FLEET_SLOTS
+    terminates by GC_FLEET_SLOTS - slot_index
+    reaches none
+{
+    transition slot_index < GC_FLEET_SLOTS {
+        false -> matched,
+        true -> check_one(first, second, slot_index, matched)
+    }
+
+    machine check_one(
+        first: @[u64; 64],
+        second: @[u64; 64],
+        slot_index: u64,
+        matched: u64
+    ) -> u64
+        requires slot_index < GC_FLEET_SLOTS
+        terminates by GC_FLEET_SLOTS - slot_index
+        reaches none
+    {
+        let same: bool8 = (first[slot_index] == second[slot_index]) && (first[slot_index] != 0u64);
+        let next_matched: u64 = match same {
+            true -> matched +% 1u64,
+            false -> matched
+        };
+        count_matching_64(first, second, slot_index + 1u64, next_matched)
+    }
+}
+
+public machine run_gamecube_fleet_suite(
+    pool: @|pool_state|::WorkerPoolState,
+    live_workers: u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    |console|::Console::write_line("=== Suite 3: 64-Resident-Machine GameCube Tier 1 Fleet (1 vs 8 OS Threads) ===");
+    mutable hashes_1t: [u64; 64];
+    mutable hashes_8t: [u64; 64];
+
+    let pass_1t: GcFleetMetrics = blocks? run_gc_fleet_pass(pool, 0u64, @mutable hashes_1t);
+    let pass_8t: GcFleetMetrics = blocks? run_gc_fleet_pass(pool, live_workers, @mutable hashes_8t);
+    let matched: u64 = count_matching_64(@hashes_1t, @hashes_8t, 0u64, 0u64);
+    let distinct_check: bool8 = hashes_1t[0u64] != hashes_1t[63u64];
+
+    |console|::Console::write("  [GC x64, 1M cyc/slot] 1T=");
+    |sc|::write_fixed_x100(pass_1t.aggregate_mips_x100);
+    |console|::Console::write(" MIPS (");
+    |sc|::write_fixed_x100(pass_1t.aggregate_eq_fps_x100);
+    |console|::Console::write(" eqFPS, ");
+    |sc|::write_dec_u64(pass_1t.elapsed_us / 1_000u64);
+    |console|::Console::write(" ms) | 8T=");
+    |sc|::write_fixed_x100(pass_8t.aggregate_mips_x100);
+    |console|::Console::write(" MIPS (");
+    |sc|::write_fixed_x100(pass_8t.aggregate_eq_fps_x100);
+    |console|::Console::write(" eqFPS, ");
+    |sc|::write_dec_u64(pass_8t.elapsed_us / 1_000u64);
+    |console|::Console::write(" ms) | Speedup=");
+    |sc|::write_fixed_x100(|sc|::speedup_x100(pass_1t.elapsed_us, pass_8t.elapsed_us));
+    |console|::Console::write("x | Parity=");
+    |sc|::write_dec_u64(matched);
+    |console|::Console::write("/64 | H0=");
+    |sc|::write_hex_u64(hashes_1t[0u64]);
+    |console|::Console::write(" H63=");
+    |sc|::write_hex_u64(hashes_1t[63u64]);
+    |console|::Console::write_line("");
+
+    let all_ok: bool8 = pass_1t.ok && pass_8t.ok && (matched == GC_FLEET_SLOTS) && distinct_check;
+    |console|::Console::write("  Suite 3 Status: ");
+    match all_ok {
+        true -> |console|::Console::write_line("PASS (64/64 bit-exact, distinct per-slot divergence verified)"),
+        false -> |console|::Console::write_line("FAIL")
+    };
+    all_ok
+}
