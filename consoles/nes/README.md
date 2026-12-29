@@ -28,7 +28,7 @@ GameCom was built as a native Omega NES emulator, hardware verification harness,
 
 ## Restoring a checkpoint
 
-Mount the cartridge before calling `decode_state`. The save carries mutable hardware state and CHR RAM. The console supplies the immutable image, iNES header and trainer. The facade checks the loaded flag, PRG and CHR payload hash, payload length, mapper, variant, memory masks and selected fixed decoder properties before committing state. This catches different boards with identical PRG and CHR bytes. The version 1 format does not carry a complete header or trainer identity. Keep the exact same cartridge file with each recording.
+Mount the cartridge before calling `decode_state`. The save carries mutable hardware state and CHR RAM. The console supplies the immutable image, iNES header and trainer. The facade checks the loaded flag, PRG and CHR payload hash, payload length, mapper, variant, memory masks and selected fixed decoder properties before committing state. This catches different boards with identical PRG and CHR bytes. Version 2 adds a 20-byte trailer containing FNV-1a fingerprints of the 16-byte header and optional 512-byte trainer plus a copy of the profile flags. All three fields participate in the payload checksum and state hash. The trainer fingerprint covers the original cartridge bytes even after a game overwrites trainer RAM. Version 1 remains readable with its original payload and board checks. Keep the exact same cartridge file with each recording because older saves lack the two fingerprints.
 
 ## Validation
 
