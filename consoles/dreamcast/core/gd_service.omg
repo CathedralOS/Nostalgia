@@ -5,6 +5,7 @@ use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {silicon_sh4}/registers.omg as r;
 use {silicon_sh4}/mmu.omg;
 use core/gd_toc.omg;
+use core/gd_read.omg;
 
 const ENTRY: u32 = 0x8C0010F0u32;
 const OFFSET: u64 = 0x10F0u64;
@@ -22,6 +23,15 @@ public data State [copy] {
     area: u32;
     destination: u32;
     toc: |gd_toc|::Table;
+    read: |gd_read|::Request;
+    dma_bytes: u64;
+}
+
+public data Outcome [copy] {
+    case Rejected;
+    case Accepted;
+    case NeedSectors;
+    case DmaComplete;
 }
 
 public data Call [copy] {
@@ -102,11 +112,13 @@ machine check_request(
     let d: u64 = offset(cpu, dst +% 12u32, true);
     transition {
         a <= ram.length && ram.length - a >= 4u64 && b <= ram.length && ram.length - b >= 4u64 && c <= ram.length && ram.length - c >= 4u64 && d <= ram.length && ram.length - d >= 4u64 -> {
-            // No drive error or ATA wait. TOC is returned directly to RAM,
-            // with no user-sector payload transferred by this command.
+            let transferred: u32 = match cpu.r[4] == s.request && s.status == 2u32 && s.command == 17u32 {
+                true -> s.read.count *| 2048u32,
+                false -> 0u32
+            };
             |bytes|::store_u32_le(ram, a, 0u32);
             |bytes|::store_u32_le(ram, b, 0u32);
-            |bytes|::store_u32_le(ram, c, 0u32);
+            |bytes|::store_u32_le(ram, c, transferred);
             |bytes|::store_u32_le(ram, d, 0u32);
             cpu.r[0] = match cpu.r[4] == s.request {
                 true -> s.status,
@@ -119,6 +131,39 @@ machine check_request(
                 false -> {}
             };
             true
+        },
+        _ -> false
+    }
+}
+
+// Resolve all four parameter words independently. Only a validated,
+// non-test request is retained in the one-command queue.
+machine capture_read(
+    s: @mutable State,
+    cpu: @mutable |r|::Cpu,
+    ram: @[u8]
+) -> bool8
+    reaches none {
+    let ptr: u32 = cpu.r[5];
+    let a: u64 = offset(cpu, ptr, false);
+    let b: u64 = offset(cpu, ptr +% 4u32, false);
+    let c: u64 = offset(cpu, ptr +% 8u32, false);
+    let d: u64 = offset(cpu, ptr +% 12u32, false);
+    transition {
+        !s.drive_ready || ptr == 0u32 || ptr > 0xFFFFFFF0u32 -> false,
+        a <= ram.length && ram.length - a >= 4u64 && b <= ram.length && ram.length - b >= 4u64 && c <= ram.length && ram.length - c >= 4u64 && d <= ram.length && ram.length - d >= 4u64 -> {
+            let request: |gd_read|::Request = |gd_read|::Request {
+                fad: |bytes|::load_u32_le(ram, a),
+                count: |bytes|::load_u32_le(ram, b),
+                address: |bytes|::load_u32_le(ram, c)
+            };
+            transition |bytes|::load_u32_le(ram, d) == 0u32 && |gd_read|::valid(@request, @s.toc, ram.length) {
+                false -> false,
+                true -> {
+                    s.read = request;
+                    true
+                }
+            }
         },
         _ -> false
     }
@@ -246,11 +291,12 @@ machine submit(
 ) -> bool8
     reaches none {
     transition {
-        cpu.r[4] != 24u32 && cpu.r[4] != 19u32 -> false,
+        cpu.r[4] != 24u32 && cpu.r[4] != 19u32 && cpu.r[4] != 17u32 -> false,
         s.status != 0u32 -> {
             cpu.r[0] = 0u32;
             true
         },
+        cpu.r[4] == 17u32 && !capture_read(s, cpu, ram) -> false,
         cpu.r[4] == 19u32 && !capture_toc(s, cpu, ram) -> false,
         _ -> {
             s.command = cpu.r[4];
@@ -283,6 +329,7 @@ machine serve(
             s.command = 0u32;
             s.area = 0u32;
             s.destination = 0u32;
+            s.read = |gd_read|::Request { .. };
             true
         },
         !s.initialized -> false,
@@ -308,27 +355,44 @@ public machine invoke(
     s: @mutable State,
     cpu: @mutable |r|::Cpu,
     ram: @mutable [u8],
-    media: bool8
-) -> bool8
+    idle: bool8,
+    first: u32,
+    sectors: @[u8]
+) -> Outcome
     reaches none {
     transition {
-        !s.enabled || cpu.in_slot || (cpu.sr & 0x40000000u32) == 0u32 -> false,
-        cpu.pc != ENTRY && cpu.pc != 0xAC0010F0u32 -> false,
-        ram.length < OFFSET + 8u64 -> false,
+        !s.enabled || cpu.in_slot || (cpu.sr & 0x40000000u32) == 0u32 -> Outcome::Rejected,
+        cpu.pc != ENTRY && cpu.pc != 0xAC0010F0u32 -> Outcome::Rejected,
+        ram.length < OFFSET + 8u64 -> Outcome::Rejected,
         _ -> {
             let tag: u64 = |bytes|::load_u64_le(@ram[..], OFFSET);
             // Data translation can advance URC. A rejected service is
             // retryable, so undo that counter along with refusing output.
             let before: u32 = cpu.mmucr;
-            transition tag == MARKER && serve(s, cpu, ram, media) {
+            let outcome: Outcome = match {
+                tag != MARKER -> Outcome::Rejected,
+                cpu.r[6] == 0u32 && cpu.r[7] == 2u32 && s.command == 17u32 && s.status == 1u32 && idle && s.initialized && s.drive_ready ->
+                    match |gd_read|::transfer(@s.read, @s.toc, ram, first, sectors) {
+                        |gd_read|::Outcome::Rejected -> Outcome::Rejected,
+                        |gd_read|::Outcome::Missing -> Outcome::NeedSectors,
+                        |gd_read|::Outcome::Complete -> {
+                            s.status = 2u32;
+                            s.dma_bytes = s.dma_bytes +% ((s.read.count as u64) *| 2048u64);
+                            Outcome::DmaComplete
+                        }
+                    },
+                serve(s, cpu, ram, idle && sectors.length >= 2048u64) -> Outcome::Accepted,
+                _ -> Outcome::Rejected
+            };
+            transition outcome == Outcome::Accepted || outcome == Outcome::DmaComplete {
                 false -> {
                     cpu.mmucr = before;
-                    false
+                    outcome
                 },
                 true -> {
                     s.calls = s.calls +% 1u64;
                     |r|::advance(cpu);
-                    true
+                    outcome
                 }
             }
         }
