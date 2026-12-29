@@ -34,7 +34,7 @@ With Silicon `6b766ef` and a ten-million-instruction limit, an instrumented rese
 The [memory controller](core/mch.omg) models selected 32-bit registers under physical `0x1000F400` and the supervisor aliases. A successful boot or reset clears pending operations, device IDs and programming history. Include `ps2.memory` in a checkpoint. It contains both the live device chain and any transaction waiting to complete.
 
 - `0x1000F500` accepts the observed cold-start words 1 and `0xFFFFFFFF`. It records the word only. Its meaning is unknown. Reads and other values fault.
-- `D_ENABLER` at `0x1000F520` reports `0x1201` as a fixed reset profile across all input images. No board revision is inferred from a ROM filename. DMA control writes are unimplemented.
+- `D_ENABLER` at `0x1000F520` reports `0x1201` as a fixed reset profile across all input images. No board revision is inferred from a ROM filename. Writes to `D_ENABLEW` are unimplemented.
 - `F400`, `F420`, `F450`, `F460`, `F480`, `F490`, `F4A0` and `F4C0` retain written values for readback. Only `F400` permits a read before its first write, returning zero. `F480` also permits a low halfword read. These latches have no modeled timing or calibration effects. `F410` accepts zero initialization and readback only. Starting its undocumented operation faults.
 - `MCH_RICM` at `0x1000F430` starts serial transactions with bit 31 set and reports that bit as busy. `MCH_DRD` at `0x1000F440` supplies the low 16 data bits for writes and receives serial read results. The previous register contents remain visible until the operation completes. Writes to either serial port while busy fault.
 
@@ -180,6 +180,14 @@ The [interrupt controller](core/intc.omg) models the fifteen [EE interrupt sourc
 After thread setup, the [direct-entry queues](core/intc_handlers.omg) support [AddIntcHandler and RemoveIntcHandler](https://ps2dev.github.io/ps2sdk/kernel_8h_source.html) (`0x10`, `0x11`). A shared pool of 32 entries assigns the lowest available positive ID. This capacity and ID policy are local choices. Zero inserts at the front, minus one appends, and another ID inserts before that handler on the same cause. The model records the callback, argument, flag and global pointer. It accepts only aligned entries in backed user RAM above the reserved MiB. Failure returns minus one. Removal returns zero on success.
 
 Enable and disable use [selectors](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) `0x14` and `0x15`, plus interrupt forms `-0x1A` and `-0x1B`. They change the same mask visible through MMIO and return one only on a change. Unsupported mask indices preserve the syscall exception. The [controller tests](tests/intc_tests.omg) cover the edge latch, MMIO, handler ordering, removal and mask changes. Only timer sources are wired. Pending status does not yet drive COP0, enter an exception or execute queued callbacks.
+
+### DMAC interrupt status
+
+The [DMA interrupt controller](core/dmac.omg) accepts aligned 32-bit accesses to `D_STAT` at `0x1000E010` and the supervisor aliases `0x9000E010` and `0xB000E010`. Each ELF boot or EE reset starts with zero status and enables. Save `console.dma` with the machine when pausing. Reading does not consume an event.
+
+Bits 0–9 record channel ends, bit 13 a stall, bit 14 an empty MFIFO and bit 15 a DMA bus error. Writing one clears a flag. Ones in bits 16–25, 29 and 30 toggle the corresponding enables. Reserved bits read zero and ignore writes. The two operations can share one write.
+
+`channel_end`, `stall` and `mfifo_empty` accept explicit device events. A channel bus error sets both its channel flag and bit 15. `pending` reports the INT1 level independently of INTC. A latched enabled source or a bus error asserts the line. CPU bus faults never generate DMA events. [Tests](tests/dmac_tests.omg) inject events and execute guest loads and stores across split budgets. DMA transfers, channel registers and COP0 interrupt delivery remain unimplemented.
 
 ### Guest handler return
 
