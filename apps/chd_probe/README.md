@@ -23,7 +23,7 @@ Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
 ./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel-rom 'D:\Firmware\ROM0.bin'
 ```
 
-The optional second argument sets a per-run instruction limit. Use one to nine decimal digits in the range 1–100,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state. To check a possible startup wait, compare a short run with the same disc and flags at a higher limit. Compare completed transfers, interrupts and service calls alongside the PC. A limit alone cannot distinguish loading, waiting or rendering. PS2 kernel runs above 10,000,000 also print SIF commands, flags and both channel controls. Direct entry leaves the IOP idle.
+The optional second argument sets a per-run instruction limit. Use one to nine decimal digits in the range 1–100,000,000. Dreamcast runs with `--gdrom` or any of its variants accept up to 200,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state. To check a possible startup wait, compare a short run with the same disc and flags at a higher limit. Compare completed transfers, interrupts and service calls alongside the PC. A limit alone cannot distinguish loading, waiting or rendering. PS2 kernel runs above 10,000,000 also print SIF commands, flags and both channel controls. Direct entry leaves the IOP idle.
 
 For PS2, append `--kernel` after the optional limit to opt into [direct-entry startup services](../../consoles/ps2/README.md). The default runner stops at the first syscall. In service mode an accepted syscall consumes one budget unit. Positive guest handlers installed by SetSyscall execute under the remaining budget. The probe prints the number of completed services and the last completed selector. If a guest handler is still running or faulted, `active` and `target` identify its selector and entry address. The PC and address below identify the current instruction and access. A rejected or unimplemented syscall remains at its original PC. In service mode, the syscall stop line shows the low 32 bits of a0 through a3. A nonzero `handler` field on a syscall exception identifies a registered target whose invocation was refused. Passing the flag for a Dreamcast image is an error.
 
@@ -44,6 +44,15 @@ For Dreamcast, append `--sysinfo` to install an optional [system information rou
 For Dreamcast, `--gdrom` enables the same synthetic system information profile and [GD-ROM services](../../consoles/dreamcast/README.md#optional-gd-rom-services). It reports the number of accepted calls. At an unsupported request the probe also prints R4 through R7 and PR. Use this flag alone after the optional instruction limit. The ordinary and `--sysinfo` modes leave GD-ROM service vectors untouched.
 
 To compare [revision-byte behavior](../../consoles/dreamcast/README.md#optional-revision-byte-reads), replace `--gdrom` with `--gdrom-revisions`. The probe prints the two assumed values when active. Ordinary `--gdrom` keeps the documented register widths. Neither profile establishes the response of a physical console to undocumented reads.
+
+Use `--gdrom-g2apro-zero` to add [assumed zero reads of SB_G2APRO](../../consoles/dreamcast/README.md#optional-g2-protection-register-reads) to the revision-byte profile. All other profiles still reject reads of this write-only register. Compare both with the same instruction budget.
+
+```powershell
+./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 135000000 --gdrom-revisions
+./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 135000000 --gdrom-g2apro-zero
+```
+
+The latter command [samples the final field](dc_field.omg) once without advancing the emulated clock. It reports inactive or unavailable output separately. For a valid field it prints the width, height, first ARGB pixel and number of pixels differing from the first, all in hexadecimal. A count of zero indicates a uniform field at that instant. A nonzero count alone cannot establish gameplay.
 
 The default [empty G2 expansion profile](../../consoles/dreamcast/README.md#empty-expansion-bus) raises the CPU timeout error and assumes zero read data for an unconnected Area 0 expansion target. Writes have no recipient. If this occurs, the probe prints total timeouts, write timeouts, the first and last bus addresses, the final width in bytes and ISTERR at the stop. For a direct comparison use `--gdrom-strict-g2` in place of `--gdrom`. This keeps the same service vectors and stops on the first unmapped expansion access.
 
