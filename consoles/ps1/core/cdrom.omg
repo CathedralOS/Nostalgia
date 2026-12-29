@@ -12,6 +12,7 @@
 // - **Swap Trick Support**: `lid_sensor_jammed_closed` lets TASes physically swap discs while the
 //   console believes the lid never opened!
 
+use cdrom/disc_stream.omg as disc_stream;
 use cdrom/sbi.omg;
 use cdrom/sector.omg;
 use interrupts.omg;
@@ -214,6 +215,57 @@ public machine register_cd_track(
             true -> { cd.track_count = num; },
             false -> {}
         };
+    }
+}
+
+// Register all tracks and total sector count from a mounted CHD v5 disc.
+public machine insert_chd_disc_mount(
+    cd: @mutable Ps1Cdrom,
+    mount: @|disc_stream|::Ps1ChdMount,
+    surface: |peripherals|::DiscSurfaceProfile
+)
+    reaches none
+{
+    let total_sec: u32 = match mount.tracks.total_disc_frames > 0u32 {
+        true -> mount.tracks.total_disc_frames,
+        false -> ((mount.header.total_hunks *% mount.header.frames_per_hunk) & 0xFFFF_FFFFu64) as u32
+    };
+    cd.disc_inserted = total_sec > 0u32;
+    cd.disc_total_sectors = total_sec;
+    cd.surface = surface;
+    cd.disc_swap_events = cd.disc_swap_events +% 1u64;
+    match !surface.lid_sensor_jammed_closed {
+        true -> { cd.shell_was_opened_latch = true; },
+        false -> {}
+    };
+    cd.motor_on = cd.disc_inserted && !cd.lid_open;
+    cd.track_count = 1u8;
+    cd.track_start_lba[0u64] = 0u32;
+    cd.track_is_audio[0u64] = false;
+    let lim: u64 = match mount.tracks.track_count > 32u64 { true -> 32u64, false -> mount.tracks.track_count };
+    copy_chd_tracks(cd, mount, 0u64, lim);
+
+    machine copy_chd_tracks(cd: @mutable Ps1Cdrom, mount: @|disc_stream|::Ps1ChdMount, i: u64, lim: u64)
+        requires lim <= 32u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> copy_one(cd, mount, i, lim)
+        }
+    }
+
+    machine copy_one(cd: @mutable Ps1Cdrom, mount: @|disc_stream|::Ps1ChdMount, i: u64, lim: u64)
+        requires lim <= 32u64 && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        let t_num: u8 = mount.tracks.tracks[i].track_number;
+        let t_lba: u32 = mount.tracks.tracks[i].disc_start_lba;
+        let t_aud: bool8 = mount.tracks.tracks[i].is_audio;
+        register_cd_track(cd, t_num, t_lba, t_aud);
+        copy_chd_tracks(cd, mount, i + 1u64, lim);
     }
 }
 
@@ -1005,29 +1057,33 @@ machine execute_cd_command(
 }
 
 // Cache the 8-byte CD-ROM sector header + subheader (`bytes 12..19`) for `GetlocL`.
-machine cache_sector_hdr(
+machine cache_sector_hdr_stream<'mem>(
     cd: @mutable Ps1Cdrom,
     disc_image: @[u8],
+    chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+    chd_mount: @mutable |disc_stream|::Ps1ChdMount,
     lba: u32
 )
     reaches none
 {
-    |sector|::read_sector_hdr(disc_image, lba, @mutable cd.last_sector_hdr);
+    |disc_stream|::stream_sector_hdr(disc_image, chd_backing, chd_mount, lba, @mutable cd.last_sector_hdr);
     cd.header_valid = true;
 }
 
-// Copy the requested LBA from `disc_image` into the drive's internal `sector_buffer`
-// (staged until the CPU asserts `BFRD=1` on `0x1F801803.0`, without clobbering an active Data FIFO).
-machine load_sector_into_buffer(
+// Copy the requested LBA from `disc_image` (raw BIN or streaming CHD v5) into the drive's
+// internal `sector_buffer` (staged until the CPU asserts `BFRD=1` on `0x1F801803.0`).
+machine load_sector_into_buffer_stream<'mem>(
     cd: @mutable Ps1Cdrom,
     disc_image: @[u8],
+    chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+    chd_mount: @mutable |disc_stream|::Ps1ChdMount,
     lba: u32
 ) -> bool8
     reaches none
 {
-    cache_sector_hdr(cd, disc_image, lba);
+    cache_sector_hdr_stream(cd, disc_image, chd_backing, chd_mount, lba);
     let whole_sector: bool8 = (cd.mode_reg & 0x20u8) != 0u8;
-    let copied: u16 = |sector|::copy_sector_payload(disc_image, lba, whole_sector, @mutable cd.sector_buffer);
+    let copied: u16 = |disc_stream|::stream_copy_sector_payload(disc_image, chd_backing, chd_mount, lba, whole_sector, @mutable cd.sector_buffer);
     let ok: bool8 = match copied > 0u16 {
         true -> {
             cd.sector_length = copied;
@@ -1079,9 +1135,24 @@ public machine sync_cdrom(
 )
     reaches none
 {
+    mutable no_chd: |disc_stream|::Ps1ChdBacking = |disc_stream|::Ps1ChdBacking::None;
+    mutable no_mount: |disc_stream|::Ps1ChdMount = |disc_stream|::create_empty_chd_mount();
+    sync_cdrom_stream(cd, target_master_cycle, disc_image, @mutable no_chd, @mutable no_mount, irqs);
+}
+
+public machine sync_cdrom_stream<'mem>(
+    cd: @mutable Ps1Cdrom,
+    target_master_cycle: u64,
+    disc_image: @[u8],
+    chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+    chd_mount: @mutable |disc_stream|::Ps1ChdMount,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
     transition target_master_cycle > cd.last_sync_cycle {
         false -> {},
-        true -> advance_cd(cd, target_master_cycle - cd.last_sync_cycle, target_master_cycle, disc_image, irqs)
+        true -> advance_cd(cd, target_master_cycle - cd.last_sync_cycle, target_master_cycle, disc_image, chd_backing, chd_mount, irqs)
     }
 
     machine advance_cd(
@@ -1089,6 +1160,8 @@ public machine sync_cdrom(
         elapsed64: u64,
         target_master_cycle: u64,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         irqs: @mutable |interrupts|::Ps1Interrupts
     )
         reaches none
@@ -1106,11 +1179,11 @@ public machine sync_cdrom(
         };
         // Only fire next CD interrupt once the previous IRQ flag has been acknowledged (`irq_flag == 0`).
         match !cd.has_pending_cmd && (cd.irq_flag == 0u8) {
-            true -> step_pending_stage(cd, elapsed, disc_image, irqs),
+            true -> step_pending_stage(cd, elapsed, disc_image, chd_backing, chd_mount, irqs),
             false -> {}
         };
         match !cd.has_pending_cmd && (cd.irq_flag == 0u8) && cd.reading {
-            true -> step_sector_read(cd, elapsed, disc_image, irqs),
+            true -> step_sector_read(cd, elapsed, disc_image, chd_backing, chd_mount, irqs),
             false -> {}
         };
         match !cd.has_pending_cmd && (cd.irq_flag == 0u8) && cd.playing {
@@ -1212,13 +1285,15 @@ public machine sync_cdrom(
         cd: @mutable Ps1Cdrom,
         elapsed: u32,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         irqs: @mutable |interrupts|::Ps1Interrupts
     )
         reaches none
     {
         transition cd.pending_stage {
             PendingCdStage::None -> {},
-            _ -> tick_stage(cd, elapsed, disc_image, irqs)
+            _ -> tick_stage(cd, elapsed, disc_image, chd_backing, chd_mount, irqs)
         }
     }
 
@@ -1226,19 +1301,23 @@ public machine sync_cdrom(
         cd: @mutable Ps1Cdrom,
         elapsed: u32,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         irqs: @mutable |interrupts|::Ps1Interrupts
     )
         reaches none
     {
         match elapsed >= cd.stage_countdown {
             false -> { cd.stage_countdown = cd.stage_countdown - elapsed; },
-            true -> complete_stage(cd, disc_image, irqs)
+            true -> complete_stage(cd, disc_image, chd_backing, chd_mount, irqs)
         };
     }
 
     machine complete_stage(
         cd: @mutable Ps1Cdrom,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         irqs: @mutable |interrupts|::Ps1Interrupts
     )
         reaches none
@@ -1250,7 +1329,7 @@ public machine sync_cdrom(
 
         transition stage {
             PendingCdStage::SecondInt2GetId -> finish_get_id(cd, irqs),
-            PendingCdStage::SecondInt2Seek -> finish_seek(cd, disc_image, irqs),
+            PendingCdStage::SecondInt2Seek -> finish_seek(cd, disc_image, chd_backing, chd_mount, irqs),
             _ -> finish_generic_int2(cd, irqs)
         }
     }
@@ -1258,12 +1337,14 @@ public machine sync_cdrom(
     machine finish_seek(
         cd: @mutable Ps1Cdrom,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         irqs: @mutable |interrupts|::Ps1Interrupts
     )
         reaches none
     {
         cd.seeking = false;
-        cache_sector_hdr(cd, disc_image, cd.current_lba);
+        cache_sector_hdr_stream(cd, disc_image, chd_backing, chd_mount, cd.current_lba);
         push_response(cd, compute_stat_byte(cd));
         trigger_cd_irq(cd, 2u8, irqs);
     }
@@ -1329,19 +1410,23 @@ public machine sync_cdrom(
         cd: @mutable Ps1Cdrom,
         elapsed: u32,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         irqs: @mutable |interrupts|::Ps1Interrupts
     )
         reaches none
     {
         match elapsed >= cd.sector_countdown {
             false -> { cd.sector_countdown = cd.sector_countdown - elapsed; },
-            true -> deliver_sector(cd, disc_image, irqs)
+            true -> deliver_sector(cd, disc_image, chd_backing, chd_mount, irqs)
         };
     }
 
     machine deliver_sector(
         cd: @mutable Ps1Cdrom,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         irqs: @mutable |interrupts|::Ps1Interrupts
     )
         reaches none
@@ -1352,7 +1437,7 @@ public machine sync_cdrom(
 
         transition in_scratch && cd.surface.unreadable_scratch {
             true -> scratch_read_fault(cd, irqs),
-            false -> emit_sector_int1(cd, disc_image, lba, in_scratch, irqs)
+            false -> emit_sector_int1(cd, disc_image, chd_backing, chd_mount, lba, in_scratch, irqs)
         }
     }
 
@@ -1369,6 +1454,8 @@ public machine sync_cdrom(
     machine emit_sector_int1(
         cd: @mutable Ps1Cdrom,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         lba: u32,
         in_scratch: bool8,
         irqs: @mutable |interrupts|::Ps1Interrupts
@@ -1378,23 +1465,26 @@ public machine sync_cdrom(
         // When XA-ADPCM streaming (`mode_reg` bit 6 = 0x40) is active, Mode 2 Real-Time
         // Audio sectors (`submode & 0x44 == 0x44`) route directly to SPU audio and do NOT
         // generate CPU INT1 (while still updating `last_sector_hdr` for `GetlocL`!).
-        let is_xa_audio: bool8 = ((cd.mode_reg & 0x40u8) != 0u8) && |sector|::sector_is_xa_audio(disc_image, lba);
+        let is_xa_audio: bool8 = ((cd.mode_reg & 0x40u8) != 0u8)
+            && |disc_stream|::stream_sector_is_xa_audio(disc_image, chd_backing, chd_mount, lba);
         transition is_xa_audio {
-            true -> consume_xa_audio_sector(cd, disc_image, lba, in_scratch, irqs),
-            false -> load_and_int1(cd, disc_image, lba, in_scratch, irqs)
+            true -> consume_xa_audio_sector(cd, disc_image, chd_backing, chd_mount, lba, in_scratch, irqs),
+            false -> load_and_int1(cd, disc_image, chd_backing, chd_mount, lba, in_scratch, irqs)
         }
     }
 
     machine consume_xa_audio_sector(
         cd: @mutable Ps1Cdrom,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         lba: u32,
         in_scratch: bool8,
         irqs: @mutable |interrupts|::Ps1Interrupts
     )
         reaches none
     {
-        cache_sector_hdr(cd, disc_image, lba);
+        cache_sector_hdr_stream(cd, disc_image, chd_backing, chd_mount, lba);
         cd.current_lba = cd.current_lba +% 1u32;
         cd.xa_sectors_played = cd.xa_sectors_played +% 1u64;
         let auto_pause: bool8 = (cd.mode_reg & 0x02u8) != 0u8;
@@ -1424,13 +1514,15 @@ public machine sync_cdrom(
     machine load_and_int1(
         cd: @mutable Ps1Cdrom,
         disc_image: @[u8],
+        chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+        chd_mount: @mutable |disc_stream|::Ps1ChdMount,
         lba: u32,
         in_scratch: bool8,
         irqs: @mutable |interrupts|::Ps1Interrupts
     )
         reaches none
     {
-        let loaded: bool8 = load_sector_into_buffer(cd, disc_image, lba);
+        let loaded: bool8 = load_sector_into_buffer_stream(cd, disc_image, chd_backing, chd_mount, lba);
         transition loaded {
             false -> end_of_disc(cd, irqs),
             true -> complete_sector_int1(cd, in_scratch, irqs)

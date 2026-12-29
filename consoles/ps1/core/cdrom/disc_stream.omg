@@ -1,0 +1,345 @@
+// Transparent PlayStation 1 Optical Disc Sector Streamer (`reaches none`).
+//
+// Bridges raw 2352-byte `.bin` slices AND compressed MAME `.chd` v5 discs
+// (`nostalgia_media_discs::formats/chd.omg`) behind a single zero-temp-file,
+// zero-overhead-on-BIN interface with a 1-sector hot scratch cache.
+
+use {nostalgia_media_discs}/formats/chd.omg as chd;
+use cdrom/sbi.omg;
+use cdrom/sector.omg;
+
+public const PS1_CHD_MAX_HUNKS: u64 = 49152u64; // Supports up to 87-minute CDs (393,216 frames)
+
+// Caller-allocated backing buffers for streaming compressed `.chd` v5 discs.
+// Kept separate from `Ps1RamBuffers` so headless raw-BIN fleets pay zero extra memory.
+public data Ps1ChdBuffers {
+    map: [|chd|::ChdMapEntry; 49152];
+    cache: [|chd|::ChdHunkCache; 1];
+}
+
+// Optional non-owning mutable slice view of `Ps1ChdBuffers`.
+public data Ps1ChdBacking<'mem> {
+    case None;
+    case Attached(
+        map: @'mem mutable [|chd|::ChdMapEntry],
+        cache: @'mem mutable [|chd|::ChdHunkCache]
+    );
+}
+
+// Per-board mounted CHD metadata + 1-sector hot scratch buffer.
+public data Ps1ChdMount [copy] {
+    active: bool8;
+    header: |chd|::ChdHeader;
+    tracks: |chd|::ChdTrackTable;
+    map_len: u64;
+    scratch_lba: u32;
+    scratch_valid: bool8;
+    scratch: [u8; 2352];
+}
+
+public machine create_empty_chd_mount(
+) -> Ps1ChdMount
+    reaches none
+{
+    Ps1ChdMount {
+        active: false,
+        header: |chd|::ChdHeader { valid: false, .. },
+        tracks: |chd|::ChdTrackTable { track_count: 0u64, total_disc_frames: 0u32, .. },
+        map_len: 0u64,
+        scratch_lba: 0u32,
+        scratch_valid: false,
+        ..
+    }
+}
+
+public machine attach_chd_buffers<'mem>(
+    chd_bufs: @'mem mutable Ps1ChdBuffers
+) -> Ps1ChdBacking<'mem>
+    reaches none
+{
+    Ps1ChdBacking::Attached {
+        map: @mutable chd_bufs.map[..],
+        cache: @mutable chd_bufs.cache[..]
+    }
+}
+
+// Detect and mount a CHD v5 disc image when `disc_image` has `"MComprHD"` magic
+// and `backing` is `Attached`. Leaves `mount.active = false` for raw `.bin` images.
+public machine mount_chd_disc<'mem>(
+    disc_image: @[u8],
+    backing: @mutable Ps1ChdBacking<'mem>,
+    mount: @mutable Ps1ChdMount
+) -> bool8
+    reaches none
+{
+    mount.active = false;
+    mount.scratch_valid = false;
+    mount.map_len = 0u64;
+    let is_chd: bool8 = |chd|::is_chd_magic(disc_image);
+    transition is_chd {
+        false -> false,
+        true -> try_mount_attached(disc_image, backing, mount)
+    }
+
+    machine try_mount_attached(
+        disc_image: @[u8],
+        backing: @mutable Ps1ChdBacking<'mem>,
+        mount: @mutable Ps1ChdMount
+    ) -> bool8
+        reaches none
+    {
+        transition backing {
+            Ps1ChdBacking::None -> false,
+            Ps1ChdBacking::Attached { map, cache } -> decode_mount(disc_image, map, cache, mount)
+        }
+    }
+
+    machine decode_mount(
+        disc_image: @[u8],
+        map: @mutable [|chd|::ChdMapEntry],
+        cache: @mutable [|chd|::ChdHunkCache],
+        mount: @mutable Ps1ChdMount
+    ) -> bool8
+        reaches none
+    {
+        let hdr: |chd|::ChdHeader = |chd|::parse_chd_header(disc_image);
+        let fits: bool8 = hdr.valid && (hdr.total_hunks > 0u64) && (hdr.total_hunks <= map.length) && (cache.length >= 1u64);
+        transition fits {
+            false -> false,
+            true -> finish_mount(disc_image, hdr, map, cache, mount)
+        }
+    }
+
+    machine finish_mount(
+        disc_image: @[u8],
+        hdr: |chd|::ChdHeader,
+        map: @mutable [|chd|::ChdMapEntry],
+        cache: @mutable [|chd|::ChdHunkCache],
+        mount: @mutable Ps1ChdMount
+    ) -> bool8
+        requires cache.length >= 1u64
+        reaches none
+    {
+        let decoded: u64 = |chd|::decode_chd_v5_map(disc_image, @hdr, map);
+        transition decoded == hdr.total_hunks {
+            false -> false,
+            true -> commit_mount(disc_image, hdr, decoded, cache, mount)
+        }
+    }
+
+    machine commit_mount(
+        disc_image: @[u8],
+        hdr: |chd|::ChdHeader,
+        decoded: u64,
+        cache: @mutable [|chd|::ChdHunkCache],
+        mount: @mutable Ps1ChdMount
+    ) -> bool8
+        requires cache.length >= 1u64
+        reaches none
+    {
+        |chd|::reset_chd_cache(@mutable cache[0u64]);
+        mount.header = hdr;
+        mount.tracks = |chd|::parse_chd_tracks(disc_image, @hdr);
+        mount.map_len = decoded;
+        mount.scratch_valid = false;
+        mount.active = true;
+        true
+    }
+}
+
+// Ensure `mount.scratch[0..2352]` holds the raw 2352-byte sector at `lba` when CHD is active.
+// Returns `true` if `mount.scratch` now contains valid sector bytes for `lba`.
+public machine ensure_chd_sector<'mem>(
+    disc_image: @[u8],
+    backing: @mutable Ps1ChdBacking<'mem>,
+    mount: @mutable Ps1ChdMount,
+    lba: u32
+) -> bool8
+    reaches none
+{
+    transition mount.active {
+        false -> false,
+        true -> check_hot(disc_image, backing, mount, lba)
+    }
+
+    machine check_hot(
+        disc_image: @[u8],
+        backing: @mutable Ps1ChdBacking<'mem>,
+        mount: @mutable Ps1ChdMount,
+        lba: u32
+    ) -> bool8
+        reaches none
+    {
+        transition mount.scratch_valid && (mount.scratch_lba == lba) {
+            true -> true,
+            false -> fetch_from_chd(disc_image, backing, mount, lba)
+        }
+    }
+
+    machine fetch_from_chd(
+        disc_image: @[u8],
+        backing: @mutable Ps1ChdBacking<'mem>,
+        mount: @mutable Ps1ChdMount,
+        lba: u32
+    ) -> bool8
+        reaches none
+    {
+        transition backing {
+            Ps1ChdBacking::None -> false,
+            Ps1ChdBacking::Attached { map, cache } -> do_read(disc_image, map, cache, mount, lba)
+        }
+    }
+
+    machine do_read(
+        disc_image: @[u8],
+        map: @mutable [|chd|::ChdMapEntry],
+        cache: @mutable [|chd|::ChdHunkCache],
+        mount: @mutable Ps1ChdMount,
+        lba: u32
+    ) -> bool8
+        reaches none
+    {
+        transition cache.length >= 1u64 {
+            false -> false,
+            true -> read_into_scratch(disc_image, map, cache, mount, lba)
+        }
+    }
+
+    machine read_into_scratch(
+        disc_image: @[u8],
+        map: @mutable [|chd|::ChdMapEntry],
+        cache: @mutable [|chd|::ChdHunkCache],
+        mount: @mutable Ps1ChdMount,
+        lba: u32
+    ) -> bool8
+        requires cache.length >= 1u64
+        reaches none
+    {
+        let ok: bool8 = |chd|::chd_read_sector(
+            disc_image,
+            @mount.header,
+            @mount.tracks,
+            map[..],
+            @mutable cache[0u64],
+            lba,
+            @mutable mount.scratch[..]
+        );
+        mount.scratch_valid = ok;
+        mount.scratch_lba = lba;
+        ok
+    }
+}
+
+// Read 8-byte sector header + subheader (`bytes 12..19`) from either CHD or raw BIN.
+public machine stream_sector_hdr<'mem>(
+    disc_image: @[u8],
+    backing: @mutable Ps1ChdBacking<'mem>,
+    mount: @mutable Ps1ChdMount,
+    lba: u32,
+    out_hdr: @mutable [u8; 8]
+)
+    reaches none
+{
+    match mount.active {
+        false -> |sector|::read_sector_hdr(disc_image, lba, out_hdr),
+        true -> {
+            let ok: bool8 = ensure_chd_sector(disc_image, backing, mount, lba);
+            match ok {
+                true -> |sector|::read_sector_hdr(@mount.scratch[..], 0u32, out_hdr),
+                false -> {}
+            };
+        }
+    };
+}
+
+// Check Mode 2 Real-Time XA Audio submode (`0x44`) from either CHD or raw BIN.
+public machine stream_sector_is_xa_audio<'mem>(
+    disc_image: @[u8],
+    backing: @mutable Ps1ChdBacking<'mem>,
+    mount: @mutable Ps1ChdMount,
+    lba: u32
+) -> bool8
+    reaches none
+{
+    transition mount.active {
+        false -> |sector|::sector_is_xa_audio(disc_image, lba),
+        true -> check_chd_xa(disc_image, backing, mount, lba)
+    }
+
+    machine check_chd_xa(
+        disc_image: @[u8],
+        backing: @mutable Ps1ChdBacking<'mem>,
+        mount: @mutable Ps1ChdMount,
+        lba: u32
+    ) -> bool8
+        reaches none
+    {
+        let ok: bool8 = ensure_chd_sector(disc_image, backing, mount, lba);
+        transition ok {
+            false -> false,
+            true -> |sector|::sector_is_xa_audio(@mount.scratch[..], 0u32)
+        }
+    }
+}
+
+// Copy either 2340-byte whole-sector or 2048-byte Mode 2 Form 1 payload from CHD or raw BIN.
+public machine stream_copy_sector_payload<'mem>(
+    disc_image: @[u8],
+    backing: @mutable Ps1ChdBacking<'mem>,
+    mount: @mutable Ps1ChdMount,
+    lba: u32,
+    whole_sector: bool8,
+    dst_buf: @mutable [u8; 2352]
+) -> u16
+    reaches none
+{
+    transition mount.active {
+        false -> |sector|::copy_sector_payload(disc_image, lba, whole_sector, dst_buf),
+        true -> copy_chd_payload(disc_image, backing, mount, lba, whole_sector, dst_buf)
+    }
+
+    machine copy_chd_payload(
+        disc_image: @[u8],
+        backing: @mutable Ps1ChdBacking<'mem>,
+        mount: @mutable Ps1ChdMount,
+        lba: u32,
+        whole_sector: bool8,
+        dst_buf: @mutable [u8; 2352]
+    ) -> u16
+        reaches none
+    {
+        let ok: bool8 = ensure_chd_sector(disc_image, backing, mount, lba);
+        transition ok {
+            false -> 0u16,
+            true -> |sector|::copy_sector_payload(@mount.scratch[..], 0u32, whole_sector, dst_buf)
+        }
+    }
+}
+
+// Auto-detect PS1 disc region (`'A'` / `'E'` / `'I'`) from Sector 4 on either CHD or raw BIN.
+public machine stream_detect_disc_region<'mem>(
+    disc_image: @[u8],
+    backing: @mutable Ps1ChdBacking<'mem>,
+    mount: @mutable Ps1ChdMount
+) -> u8
+    reaches none
+{
+    transition mount.active {
+        false -> |sbi|::detect_disc_region(disc_image),
+        true -> detect_chd_region(disc_image, backing, mount)
+    }
+
+    machine detect_chd_region(
+        disc_image: @[u8],
+        backing: @mutable Ps1ChdBacking<'mem>,
+        mount: @mutable Ps1ChdMount
+    ) -> u8
+        reaches none
+    {
+        let ok: bool8 = ensure_chd_sector(disc_image, backing, mount, 4u32);
+        transition ok {
+            false -> |sbi|::REGION_NTSC_U,
+            true -> |sbi|::detect_license_sector_region(@mount.scratch[..])
+        }
+    }
+}

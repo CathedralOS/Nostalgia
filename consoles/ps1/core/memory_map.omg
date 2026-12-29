@@ -15,6 +15,7 @@ use {silicon_execution}/micro_tlb.omg;
 use {silicon_memory}/ram_bank.omg;
 use {silicon_mips}/fast_chain.omg as mips_fast;
 use cdrom.omg;
+use cdrom/disc_stream.omg as disc_stream;
 use dma.omg;
 use dma_transfer.omg;
 use gpu.omg;
@@ -49,10 +50,14 @@ public data Ps1RamBuffers {
     tier1_cache: [|mips_fast|::MipsFastCache<8192, 65536>; 1];
 }
 
+public data Ps1ChdBuffers = |disc_stream|::Ps1ChdBuffers;
+public data Ps1ChdBacking<'mem> = |disc_stream|::Ps1ChdBacking<'mem>;
+
 // Non-owning borrowed slice view of all PS1 memory banks and media images.
 public data Ps1MemoryBacking<'mem> {
     bios: @'mem [u8];
     disc_image: @'mem [u8];
+    alt_disc_image: @'mem [u8];
     main_ram: @'mem mutable [u32];
     scratchpad: @'mem mutable [u32];
     vram: @'mem mutable [u16];
@@ -63,6 +68,7 @@ public data Ps1MemoryBacking<'mem> {
     audio_ring: @'mem mutable [i16];
     tty_buf: @'mem mutable [u8];
     tier1_cache: @'mem mutable [|mips_fast|::MipsFastCache<8192, 65536>];
+    chd: |disc_stream|::Ps1ChdBacking<'mem>;
 }
 
 public machine bind_ps1_ram_buffers<'mem>(
@@ -75,6 +81,7 @@ public machine bind_ps1_ram_buffers<'mem>(
     Ps1MemoryBacking {
         bios: bios,
         disc_image: disc_image,
+        alt_disc_image: disc_image,
         main_ram: @mutable buffers.main_ram[..],
         scratchpad: @mutable buffers.scratchpad[..],
         vram: @mutable buffers.vram[..],
@@ -84,12 +91,41 @@ public machine bind_ps1_ram_buffers<'mem>(
         framebuffer: @mutable buffers.framebuffer[..],
         audio_ring: @mutable buffers.audio_ring[..],
         tty_buf: @mutable buffers.tty_buf[..],
-        tier1_cache: @mutable buffers.tier1_cache[..]
+        tier1_cache: @mutable buffers.tier1_cache[..],
+        chd: |disc_stream|::Ps1ChdBacking::None
+    }
+}
+
+public machine bind_ps1_ram_buffers_with_chd<'mem>(
+    bios: @'mem [u8],
+    disc_image: @'mem [u8],
+    buffers: @'mem mutable Ps1RamBuffers,
+    chd_buffers: @'mem mutable Ps1ChdBuffers
+) -> Ps1MemoryBacking<'mem>
+    reaches none
+{
+    Ps1MemoryBacking {
+        bios: bios,
+        disc_image: disc_image,
+        alt_disc_image: disc_image,
+        main_ram: @mutable buffers.main_ram[..],
+        scratchpad: @mutable buffers.scratchpad[..],
+        vram: @mutable buffers.vram[..],
+        spu_ram: @mutable buffers.spu_ram[..],
+        memcard_1: @mutable buffers.memcard_1[..],
+        memcard_2: @mutable buffers.memcard_2[..],
+        framebuffer: @mutable buffers.framebuffer[..],
+        audio_ring: @mutable buffers.audio_ring[..],
+        tty_buf: @mutable buffers.tty_buf[..],
+        tier1_cache: @mutable buffers.tier1_cache[..],
+        chd: |disc_stream|::attach_chd_buffers(chd_buffers)
     }
 }
 
 public data Ps1Board<'mem> {
     memory: Ps1MemoryBacking<'mem>;
+    active_disc_slot: u8; // 0 = memory.disc_image, 1 = memory.alt_disc_image
+    chd_mount: |disc_stream|::Ps1ChdMount;
     interrupts: |interrupts|::Ps1Interrupts;
     timers: |timers|::Ps1Timers;
     dma: |dma|::Ps1Dma;
@@ -118,6 +154,8 @@ public machine create_ps1_board<'mem>(
 {
     Ps1Board {
         memory: memory,
+        active_disc_slot: 0u8,
+        chd_mount: |disc_stream|::create_empty_chd_mount(),
         interrupts: |interrupts|::create_interrupts(),
         timers: |timers|::create_timers(),
         dma: |dma|::create_dma(),
@@ -362,6 +400,99 @@ public machine sync_board_dma_spu<'mem>(
     );
 }
 
+// Return the active mounted disc slice (Disc 0 or alternate Disc 1).
+public machine board_active_disc<'a, 'mem>(
+    board: @'a Ps1Board<'mem>
+) -> @'a [u8]
+    reaches none
+{
+    transition (board.active_disc_slot & 1u8) == 1u8 {
+        true -> board.memory.alt_disc_image[..],
+        false -> board.memory.disc_image[..]
+    }
+}
+
+// Advance CD-ROM controller transparently over raw `.bin` or streaming `.chd` v5.
+public machine sync_board_cdrom<'mem>(
+    board: @mutable Ps1Board<'mem>,
+    target_cycle: u64
+)
+    reaches none
+{
+    match (board.active_disc_slot & 1u8) == 1u8 {
+        true -> |cdrom|::sync_cdrom_stream(
+            @mutable board.cdrom,
+            target_cycle,
+            board.memory.alt_disc_image[..],
+            @mutable board.memory.chd,
+            @mutable board.chd_mount,
+            @mutable board.interrupts
+        ),
+        false -> |cdrom|::sync_cdrom_stream(
+            @mutable board.cdrom,
+            target_cycle,
+            board.memory.disc_image[..],
+            @mutable board.memory.chd,
+            @mutable board.chd_mount,
+            @mutable board.interrupts
+        )
+    };
+}
+
+// Decode any pending XA-ADPCM or Redbook CD-DA sector into the SPU CD-Audio FIFO,
+// streaming cleanly from `.chd` v5 when active or directly from raw `.bin`.
+public machine board_decode_pending_cd_audio<'mem>(
+    board: @mutable Ps1Board<'mem>
+)
+    reaches none
+{
+    let use_alt: bool8 = (board.active_disc_slot & 1u8) == 1u8;
+    match board.cdrom.xa_pending_decode {
+        true -> {
+            board.cdrom.xa_pending_decode = false;
+            match board.chd_mount.active {
+                false -> match use_alt {
+                    true -> |spu|::decode_xa_adpcm_sector(@mutable board.spu, board.memory.alt_disc_image[..], board.cdrom.xa_pending_lba),
+                    false -> |spu|::decode_xa_adpcm_sector(@mutable board.spu, board.memory.disc_image[..], board.cdrom.xa_pending_lba)
+                },
+                true -> {
+                    let ok: bool8 = match use_alt {
+                        true -> |disc_stream|::ensure_chd_sector(board.memory.alt_disc_image[..], @mutable board.memory.chd, @mutable board.chd_mount, board.cdrom.xa_pending_lba),
+                        false -> |disc_stream|::ensure_chd_sector(board.memory.disc_image[..], @mutable board.memory.chd, @mutable board.chd_mount, board.cdrom.xa_pending_lba)
+                    };
+                    match ok {
+                        true -> |spu|::decode_xa_adpcm_sector(@mutable board.spu, @board.chd_mount.scratch[..], 0u32),
+                        false -> {}
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    match board.cdrom.cdda_pending_decode {
+        true -> {
+            board.cdrom.cdda_pending_decode = false;
+            match board.chd_mount.active {
+                false -> match use_alt {
+                    true -> |spu|::decode_cdda_sector(@mutable board.spu, board.memory.alt_disc_image[..], board.cdrom.cdda_pending_lba),
+                    false -> |spu|::decode_cdda_sector(@mutable board.spu, board.memory.disc_image[..], board.cdrom.cdda_pending_lba)
+                },
+                true -> {
+                    let ok: bool8 = match use_alt {
+                        true -> |disc_stream|::ensure_chd_sector(board.memory.alt_disc_image[..], @mutable board.memory.chd, @mutable board.chd_mount, board.cdrom.cdda_pending_lba),
+                        false -> |disc_stream|::ensure_chd_sector(board.memory.disc_image[..], @mutable board.memory.chd, @mutable board.chd_mount, board.cdrom.cdda_pending_lba)
+                    };
+                    match ok {
+                        true -> |spu|::decode_cdda_sector(@mutable board.spu, @board.chd_mount.scratch[..], 0u32),
+                        false -> {}
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
 public Ps1HardwareBus<'mem> satisfies |bus|::HardwareBus<Ps1Board<'mem>> {
     machine read(
         board: @mutable Ps1Board<'mem>,
@@ -506,7 +637,7 @@ public Ps1HardwareBus<'mem> satisfies |bus|::HardwareBus<Ps1Board<'mem>> {
                     (off >= 0x070u32) && (off < 0x074u32) -> {
                         _ = |gpu|::sync_gpu(@mutable board.gpu, cycle, @mutable board.interrupts, @mutable board.timers);
                         |timers|::sync_timers(@mutable board.timers, cycle, @mutable board.interrupts);
-                        |cdrom|::sync_cdrom(@mutable board.cdrom, cycle, board.memory.disc_image[..], @mutable board.interrupts);
+                        sync_board_cdrom(board, cycle);
                         |sio0|::sync_sio0(@mutable board.sio0, cycle, @mutable board.interrupts);
                         match board.dma.spu_dma_active {
                             true -> sync_board_dma_spu(board, cycle),
@@ -528,7 +659,7 @@ public Ps1HardwareBus<'mem> satisfies |bus|::HardwareBus<Ps1Board<'mem>> {
                         |timers|::read_timer_reg(@mutable board.timers, ((off -% 0x100u32) >>% 4u32) as u64, off & 0xFu32)
                     },
                     (off >= 0x800u32) && (off < 0x804u32) -> {
-                        |cdrom|::sync_cdrom(@mutable board.cdrom, cycle, board.memory.disc_image[..], @mutable board.interrupts);
+                        sync_board_cdrom(board, cycle);
                         read_cdrom_mmio(board, off -% 0x800u32, width)
                     },
                     off == 0x810u32 -> {
@@ -689,7 +820,7 @@ public Ps1HardwareBus<'mem> satisfies |bus|::HardwareBus<Ps1Board<'mem>> {
                 (off >= 0x070u32) && (off < 0x074u32) -> {
                     _ = |gpu|::sync_gpu(@mutable board.gpu, cycle, @mutable board.interrupts, @mutable board.timers);
                     |timers|::sync_timers(@mutable board.timers, cycle, @mutable board.interrupts);
-                    |cdrom|::sync_cdrom(@mutable board.cdrom, cycle, board.memory.disc_image[..], @mutable board.interrupts);
+                    sync_board_cdrom(board, cycle);
                     |sio0|::sync_sio0(@mutable board.sio0, cycle, @mutable board.interrupts);
                     match board.dma.spu_dma_active {
                         true -> sync_board_dma_spu(board, cycle),
@@ -721,7 +852,7 @@ public Ps1HardwareBus<'mem> satisfies |bus|::HardwareBus<Ps1Board<'mem>> {
                     |timers|::write_timer_reg(@mutable board.timers, ((off -% 0x100u32) >>% 4u32) as u64, off & 0xFu32, value);
                 },
                 (off >= 0x800u32) && (off < 0x804u32) -> {
-                    |cdrom|::sync_cdrom(@mutable board.cdrom, cycle, board.memory.disc_image[..], @mutable board.interrupts);
+                    sync_board_cdrom(board, cycle);
                     |cdrom|::write_cdrom_reg(@mutable board.cdrom, off -% 0x800u32, (value & 0xFFu32) as u8, @mutable board.interrupts);
                 },
                 off == 0x810u32 -> {
