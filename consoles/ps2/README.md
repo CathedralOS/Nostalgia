@@ -96,6 +96,23 @@ Only plain `syscall` instructions outside delay slots can be handled. The select
 
 Thread and heap setup require low RAM addresses, 16-byte stack alignment and a nonzero word-aligned argument buffer outside the reserved context. All memory bounds are checked before mutation. Invalid startup requests, calls in the wrong order, calls in delay slots and unimplemented services return the original exception. There is no scheduling or firmware exception vector.
 
+### Dormant threads
+
+After `SetupThread`, the [thread table](core/threads.omg) has one running application at priority 0 and ID 1. Slot 0 is reserved for idle. Each successful ELF load resets all slots. Repeating `SetupThread` updates the running descriptor and retains dormant children.
+
+| Service | Direct-entry behavior |
+| --- | --- |
+| `0x20 CreateThread` | Read a 36-byte `ee_thread_t` from `a0`. Copy entry, stack, size, global pointer and initial priority into the lowest free slot from 2 through 255. Return the ID and leave the thread dormant. |
+| `0x21 DeleteThread` | Release only a dormant child named in `a0`. Return its ID. |
+| `±0x2F GetThreadId` | Return the running ID. |
+| `0x30` or `±0x31 ReferThreadStatus` | Resolve `a0 = 0` to the caller. Return 1 for running, 16 for dormant and 0 for a vacant slot. A null `a1` requests the status value alone. |
+
+Entry points must be word aligned. Stacks are 16-byte aligned in both base and size with room for a 0x2A0-byte context. Both ranges must lie in backed user RAM. Priorities span 0 through 127, including priority 0 used by kernel library code. Invalid contents, invalid IDs and table exhaustion return −1. An inaccessible descriptor or status buffer leaves the call stopped at the original syscall without partial output.
+
+For live IDs, nonzero `a1` must address a word-aligned 48-byte `ee_thread_status_t`. The model updates status, stack, size, both priorities, wait type and wakeup count. Other words retain their previous values. [Thread tests](tests/thread_tests.omg) check the byte layout, failed writes, slot reuse and split execution through a guest program.
+
+`0x22 StartThread` remains stopped. Dormant descriptors neither write guest stacks nor contain duplicate processor state. A future cooperative switch needs to initialize a child context on its guest stack, preserve the yielding thread's resume PC and register context, and select the next ready thread in priority order. The console retains the shared heap and machine state.
+
 ### Semaphores
 
 After `SetupThread`, the [single-thread semaphore table](core/semaphores.omg) supports creation, deletion, signaling, immediate waits, polling and status queries. The table has 256 slots and assigns the lowest free ID from 1 through 256. Reinitializing the thread preserves the table. A successful ELF boot clears it.
