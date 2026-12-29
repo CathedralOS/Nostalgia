@@ -16,7 +16,7 @@ Call `reset_ee(@mutable ps2)` and then `run_paired(@mutable ps2, ram, rom, iop, 
 
 The [IOP driver](core/iop/iop.omg) runs Silicon's R3000A from `0xBFC00000` with PRId `0x1F` and Status.BEV set. Both processors fetch from the same immutable ROM0. The [IOP bus](core/iop/memory.omg) maps the 2 MiB IOP RAM at zero and its KSEG0 and KSEG1 aliases. An IOP store at offset `0x3F0` is visible to the EE at `0xBC0003F0`. Both buses use [checked little-endian transfers](core/memory_io.omg). No data is copied between separate images of the shared memory.
 
-One IOP cycle corresponds to eight EE ticks. On coincident events the EE instruction completes, the SIF beat runs if due, then the IOP issues an instruction. The first IOP issue is at tick eight. The next edge advances by eight times Silicon's step cost. This ordering assumes the current zero-wait-state EE bus. It does not model bus contention, cache timing or pipeline overlap. The IOP has idle external interrupt inputs and limited startup MMIO. An unsupported IOP bus transaction latches `IopFault` and preserves the separate EE report. Inspect `ps2.io_processor.cpu.last_fault` and `ps2.io_processor.opcode`.
+One IOP cycle corresponds to eight EE ticks. On coincident events the EE instruction completes, the SIF beat runs if due, then the IOP issues an instruction. The first IOP issue is at tick eight. The next edge advances by eight times Silicon's step cost. This ordering assumes the current zero-wait-state EE bus. It does not model bus contention, cache timing or pipeline overlap. The IOP interrupt controller receives DMA IRQ3. Other IOP interrupt sources remain idle. An unsupported IOP bus transaction latches `IopFault` and preserves the separate EE report. Inspect `ps2.io_processor.cpu.last_fault` and `ps2.io_processor.opcode`.
 
 [Paired tests](tests/iop_tests.omg) execute a shared synthetic ROM. The CPUs select different code using PRId, exchange values in both directions and resume through branch and load delays. Tests also cover memory aliasing, truncated RAM and ROM, ROM writes and a sticky IOP stop.
 
@@ -27,7 +27,7 @@ The [IOP system bus controller](core/iop/control.omg) accepts aligned data words
 - An SBUS control read at `0x1F801450` selects the MIPS IOP (bit 31 clear) in PS2 mode (bit 3 clear). The local idle profile returns zero for the remaining bits. Writes and accesses to `0x1F801454` fault.
 - SSBUSC address and delay/configuration registers at `0x1F801000–0x1F801020` and `0x1F801400–0x1F801420` retain masked writes. Channel 0 mirrors channel 11. The address limits depend on the channel. ADER clears on writing a one. The board does not yet raise external address errors. Common delay retains 18 bits.
 - The MIPS PS2 configuration in the cited hardware notes supplies the initial address and delay fields. Common delay starts at zero. These are deterministic profile choices. Hardware power-on values have not been measured here. Configuration writes do not model wait timing, move ROM0 or implement the attached devices.
-- A word write at `0x1F802070` records the diagnostic pattern, write count and IOP cycle when channel 8 has the standard mapping and sufficient range. No peripheral responds to reads. Inspect `ps2.io_processor.control`.
+- A byte or word write at `0x1F802070` records the diagnostic pattern, width in bytes, write count and IOP cycle when channel 8 has the standard mapping and sufficient range. No peripheral responds to reads. Inspect `ps2.io_processor.control`.
 
 On a local SCPH-39001 paired reset, the IOP reached the SBUS control read at cycle 18, then the boot ROM delay register at cycle 28 and the diagnostic port at cycle 65. The IOP first wrote `0xFFFE0140` at IOP cycle 191, EE tick 1,528.
 
@@ -37,7 +37,19 @@ The [scratchpad](core/iop/scratchpad.omg) stores two independent 1 KiB banks in 
 
 The IOP can read and write aligned bytes, halfwords and words through the low and KSEG0 aliases. The EE bridge only exposes shared IOP main RAM. Control reads, fetches, KSEG1 scratchpad accesses and unplaced banks fault. These limits leave unverified cache and alias behavior explicit. The [synthetic guest](tests/iop_tests.omg) writes the final word in each bank and remaps a bank during a load delay, checking both split and uninterrupted execution.
 
-SCPH-39001 paired reset placed bank 1 at `0x1F800400` and bank 0 at `0x1F800000`. It then stopped at a write to the IOP DMA priority register `0xBF8010F0` at IOP cycle 205, EE tick 1,640. This verifies the firmware's setup writes only.
+SCPH-39001 paired reset placed bank 1 at `0x1F800400` and bank 0 at `0x1F800000`. It first programmed the IOP DMA priority register `0xBF8010F0` at IOP cycle 205, EE tick 1,640. This verifies the firmware's setup writes only.
+
+### IOP DMA and interrupts
+
+The [DMA register file](core/iop/dma_registers.omg) accepts aligned word transactions at the physical, KSEG0 and KSEG1 aliases. Channels 0–12 have MADR, BCR and CHCR. SPU1 and SIF0 also have TADR. The remaining tag counts are available for SPU1, SIF0 and SIF1. The profile starts with DPCR and DPCR2 at `0x07777777`, the three i.Link priority fields at `0x777`, and global gates off. These values give every ordinary channel priority 7 and leave it disabled. The i.Link, USB and CPU fields have no scheduling effect here.
+
+The [controller](core/iop/dma.omg) selects the lowest numeric priority among enabled channels with a start bit and request. Ties rotate down from the previous winner, starting with channel 12. Only the forced channel 6 ordering-table clear (OTC) can currently request the bus. Other channel starts, cache snooping on an active transfer, unsupported tag registers and wrong widths fault. No device response is synthesized.
+
+With DMACEN and the channel enabled, an OTC burst starts at the next IOP edge. While held, each IOP cycle writes one 32-bit backward link into shared RAM instead of issuing an instruction. The final word is `0x00FFFFFF`. A low BCR count of zero selects 65,536 words. A 24-bit aligned cursor and remaining count survive split budgets and suspension. The burst leaves MADR and BCR unchanged. An access outside 2 MiB or a short backing slice stops the transfer with a bus error and no completion. This timing model omits bus startup overhead and EE stalls.
+
+DICR and DICR2 latch individually enabled transfer completions. Their flag bits clear on writes of one. DICR bit 23 and DMACINTEN bit 0 gate the master flag. Bus error overrides both. DMACINTEN bit 1 masks the output without changing the flag. The [IOP interrupt controller](core/iop/interrupts.omg) latches the rising DMA signal in I_STAT bit 3. I_STAT bits clear on writes of zero. I_MASK and I_CTRL gate Silicon's R3000A external interrupt input. Reading I_CTRL disables interrupts and returns the previous enable bit.
+
+The [tests](tests/iop_dma_tests.omg) check register rejection, priority rotation, interrupt masking, pause and resume, address wrap and a guest-triggered OTC burst through interrupt entry. They compare split execution across the three DMA writes with uninterrupted execution. A local paired SCPH-39001 reset issued a diagnostic byte write at IOP cycle 221, then stopped on the unimplemented cache control write at `0xFFFE0130` at cycle 268 (EE tick 2,144). The synthetic guest verifies OTC behavior separately from these early firmware register accesses.
 
 ## Reset I/O and EE serial output
 
