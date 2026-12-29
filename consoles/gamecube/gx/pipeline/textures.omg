@@ -1,0 +1,1337 @@
+// Flipper GX Block-Tiled Texture Unit, 1 MiB TMEM Aliasing & MEM1 Texel Sampler (`reaches none`).
+//
+// Parses authentic GameCube Flipper BP texture registers:
+//   - `TX_SETMODE0`  (`BP 0x80..0x83`, `0xA0..0xA3`) : wrap S/T, filtering
+//   - `TX_SETIMAGE0` (`BP 0x88..0x8B`, `0xA8..0xAB`) : width-1, height-1, format
+//   - `TX_SETIMAGE1` (`BP 0x8C..0x8F`, `0xAC..0xAF`) : TMEM even offset, cache/preload
+//   - `TX_SETIMAGE2` (`BP 0x90..0x93`, `0xB0..0xB3`) : TMEM odd offset
+//   - `TX_SETIMAGE3` (`BP 0x94..0x97`, `0xB4..0xB7`) : MEM1 physical addr >> 5
+//   - `TX_SETTLUT`   (`BP 0x98..0x9B`, `0xB8..0xBB`) : TMEM offset & TLUT format
+//   - `LOADBLOCK0..3`(`BP 0x60..0x63`)               : 1 MiB TMEM preload upload
+//   - `LOADTLUT0/1`  (`BP 0x64`, `0x65`)             : 1 MiB TMEM palette upload
+//
+// Models authentic 1 MiB Flipper TMEM byte-range shadowing so overlapping
+// `LOADTLUT` and `LOADBLOCK` regions produce silicon-accurate palette/texel
+// corruption without ever panicking or exceeding host slice bounds.
+use domains.omg as gc_domains;
+// Authentic GameCube Flipper texture format IDs (`GXTexFmt`).
+public const GX_TF_I4: u32 = 0x0u32;
+public const GX_TF_I8: u32 = 0x1u32;
+public const GX_TF_IA4: u32 = 0x2u32;
+public const GX_TF_IA8: u32 = 0x3u32;
+public const GX_TF_RGB565: u32 = 0x4u32;
+public const GX_TF_RGB5A3: u32 = 0x5u32;
+public const GX_TF_RGBA8: u32 = 0x6u32;
+public const GX_TF_C4: u32 = 0x8u32;
+public const GX_TF_C8: u32 = 0x9u32;
+public const GX_TF_C14X2: u32 = 0xAu32;
+public const GX_TF_CMPR: u32 = 0xEu32;
+
+// Flipper texture wrap modes (`TX_SETMODE0` bits 0..1 / 2..3).
+public const GX_WRAP_CLAMP: u32 = 0u32;
+public const GX_WRAP_REPEAT: u32 = 1u32;
+public const GX_WRAP_MIRROR: u32 = 2u32;
+
+// Flipper TLUT palette entry formats (`TX_SETTLUT` bits 10..11).
+public const GX_TLUT_IA8: u32 = 0u32;
+public const GX_TLUT_RGB565: u32 = 1u32;
+public const GX_TLUT_RGB5A3: u32 = 2u32;
+
+// Flipper 1 MiB TMEM byte mask and tracked region table capacity.
+public const GX_TMEM_SIZE_MASK: u32 = 0x000F_FFFFu32;
+public const GX_TMEM_REGION_CAPACITY: u64 = 16u64;
+
+public data GxTmemRegion [copy] {
+    tmem_start: u32;
+    tmem_end: u32;
+    mem1_addr: u32;
+    is_tlut: bool8;
+}
+
+public data GxTextureMap [copy] {
+    mode0: u32;
+    image0: u32;
+    image1: u32;
+    image2: u32;
+    image3: u32;
+    tlut_reg: u32;
+    tlut_mem1_addr: u32;
+    tlut_alias_start: u32;
+    tlut_alias_end: u32;
+    tlut_alias_mem1: u32;
+    tex_alias_start: u32;
+    tex_alias_end: u32;
+    tex_alias_mem1: u32;
+}
+
+public data GxTextureState [copy] {
+    maps: [GxTextureMap; 8];
+    load_block_mem1: u32;
+    load_block_even: u32;
+    load_block_odd: u32;
+    load_tlut0_addr: u32;
+    tlut_tmem_tags: [u32; 8];
+    tlut_mem1_addrs: [u32; 8];
+    tlut_next_slot: u8;
+    tmem_regions: [GxTmemRegion; 16];
+    tmem_region_count: u8;
+    tmem_write_cursor: u8;
+    tmem_alias_events: u64;
+}
+
+public machine empty_texture_map(
+) -> GxTextureMap
+    reaches none
+{
+    GxTextureMap {
+        mode0: 0u32,
+        image0: 0u32,
+        image1: 0u32,
+        image2: 0u32,
+        image3: 0u32,
+        tlut_reg: 0u32,
+        tlut_mem1_addr: 0u32,
+        tlut_alias_start: 0u32,
+        tlut_alias_end: 0u32,
+        tlut_alias_mem1: 0u32,
+        tex_alias_start: 0u32,
+        tex_alias_end: 0u32,
+        tex_alias_mem1: 0u32
+    }
+}
+
+public machine create_gx_texture_state(
+) -> GxTextureState
+    reaches none
+{
+    GxTextureState {
+        load_block_mem1: 0u32,
+        load_block_even: 0u32,
+        load_block_odd: 0u32,
+        load_tlut0_addr: 0u32,
+        tlut_next_slot: 0u8,
+        tmem_region_count: 0u8,
+        tmem_write_cursor: 0u8,
+        tmem_alias_events: 0u64,
+        ..
+    }
+}
+
+public machine gx_tex_width(
+    tex: GxTextureMap
+) -> u32
+    ensures result >= 1u32 && result <= 1024u32
+    reaches none
+{
+    (tex.image0 & 0x03FFu32) + 1u32
+}
+
+public machine gx_tex_height(
+    tex: GxTextureMap
+) -> u32
+    ensures result >= 1u32 && result <= 1024u32
+    reaches none
+{
+    ((tex.image0 >> 10u32) & 0x03FFu32) + 1u32
+}
+
+public machine gx_tex_format(
+    tex: GxTextureMap
+) -> u32
+    reaches none
+{
+    (tex.image0 >> 20u32) & 0xFu32
+}
+
+public machine gx_tex_phys_addr(
+    tex: GxTextureMap
+) -> u32
+    reaches none
+{
+    (tex.image3 & 0x00FF_FFFFu32) <<% 5u32
+}
+
+machine record_tmem_region(
+    state: @mutable GxTextureState,
+    tmem_start: u32,
+    byte_length: u32,
+    mem1_addr: u32,
+    is_tlut: bool8
+)
+    reaches none
+{
+    let masked_start: u32 = tmem_start & GX_TMEM_SIZE_MASK;
+    let clamped_len: u32 = match byte_length == 0u32 {
+        true -> 32u32,
+        false ->
+            match byte_length > 0x0010_0000u32 {
+                true -> 0x0010_0000u32,
+                false -> byte_length
+            }
+    };
+    let region_end: u32 = masked_start +% clamped_len;
+    let overlaps_prior: bool8 = scan_overlap(@$state, masked_start, region_end, 0u64);
+    state.tmem_alias_events = state.tmem_alias_events +% match overlaps_prior {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let slot: u64 = (state.tmem_write_cursor as u64) & 0xFu64;
+    state.tmem_regions[slot] = GxTmemRegion {
+        tmem_start: masked_start,
+        tmem_end: region_end,
+        mem1_addr: mem1_addr & 0x01FF_FFFFu32,
+        is_tlut: is_tlut
+    };
+    state.tmem_write_cursor = ((slot +% 1u64) & 0xFu64) as u8;
+    let prev_count: u64 = state.tmem_region_count as u64;
+    state.tmem_region_count = match prev_count < GX_TMEM_REGION_CAPACITY {
+        true -> (prev_count + 1u64) as u8,
+        false -> GX_TMEM_REGION_CAPACITY as u8
+    };
+
+    machine scan_overlap(
+        state: @GxTextureState,
+        new_start: u32,
+        new_end: u32,
+        index: u64
+    ) -> bool8
+        requires index <= GX_TMEM_REGION_CAPACITY
+        terminates by GX_TMEM_REGION_CAPACITY - index
+        reaches none
+    {
+        let limit: u64 = match (state.tmem_region_count as u64) <= GX_TMEM_REGION_CAPACITY {
+            true -> state.tmem_region_count as u64,
+            false -> GX_TMEM_REGION_CAPACITY
+        };
+        transition index < limit {
+            false -> false,
+            true -> check_one(state, new_start, new_end, index)
+        }
+    }
+
+    machine check_one(
+        state: @GxTextureState,
+        new_start: u32,
+        new_end: u32,
+        index: u64
+    ) -> bool8
+        requires index < GX_TMEM_REGION_CAPACITY
+        terminates by GX_TMEM_REGION_CAPACITY - index
+        reaches none
+    {
+        let existing: GxTmemRegion = state.tmem_regions[index];
+        let hits: bool8 = (existing.tmem_end > existing.tmem_start) && (new_start < existing.tmem_end) && (new_end > existing.tmem_start);
+        transition hits {
+            true -> true,
+            false -> scan_overlap(state, new_start, new_end, index + 1u64)
+        }
+    }
+}
+
+// Find the newest TMEM region overlapping `[query_start, query_end)` that differs
+// from `primary_mem1` (or the newest region covering `query_start` for preloads).
+machine find_newest_tmem_overlap(
+    state: @GxTextureState,
+    query_start: u32,
+    query_end: u32,
+    primary_mem1: u32,
+    require_diff_mem1: bool8
+) -> GxTmemRegion
+    reaches none
+{
+    let count: u64 = match (state.tmem_region_count as u64) <= GX_TMEM_REGION_CAPACITY {
+        true -> state.tmem_region_count as u64,
+        false -> GX_TMEM_REGION_CAPACITY
+    };
+    scan_back(state, query_start, query_end, primary_mem1, require_diff_mem1, 0u64, count)
+
+    machine scan_back(
+        state: @GxTextureState,
+        q_start: u32,
+        q_end: u32,
+        primary_mem1: u32,
+        require_diff: bool8,
+        step_index: u64,
+        limit: u64
+    ) -> GxTmemRegion
+        requires step_index <= limit && limit <= GX_TMEM_REGION_CAPACITY
+        terminates by limit - step_index
+        reaches none
+    {
+        transition step_index < limit {
+            false -> GxTmemRegion {
+                    tmem_start: 0u32,
+                    tmem_end: 0u32,
+                    mem1_addr: 0u32,
+                    is_tlut: false
+                },
+            true -> inspect_newest(state, q_start, q_end, primary_mem1, require_diff, step_index, limit)
+        }
+    }
+
+    machine inspect_newest(
+        state: @GxTextureState,
+        q_start: u32,
+        q_end: u32,
+        primary_mem1: u32,
+        require_diff: bool8,
+        step_index: u64,
+        limit: u64
+    ) -> GxTmemRegion
+        requires step_index < limit && limit <= GX_TMEM_REGION_CAPACITY
+        terminates by limit - step_index
+        reaches none
+    {
+        let cursor: u64 = state.tmem_write_cursor as u64;
+        let slot: u64 = (cursor +% 15u64 -% step_index) & 0xFu64;
+        let region: GxTmemRegion = state.tmem_regions[slot];
+        let overlaps: bool8 = (region.tmem_end > region.tmem_start) && (q_start < region.tmem_end) && (q_end > region.tmem_start);
+        let mem1_differs: bool8 = (region.mem1_addr != primary_mem1) || (region.tmem_start != q_start);
+        let matched: bool8 = overlaps && ((!require_diff) || mem1_differs);
+        transition matched {
+            true -> region,
+            false -> scan_back(state, q_start, q_end, primary_mem1, require_diff, step_index + 1u64, limit)
+        }
+    }
+}
+
+machine lookup_tlut_addr(
+    state: @GxTextureState,
+    tmem_offset: u32
+) -> u32
+    reaches none
+{
+    scan_slots(state, tmem_offset, 0u64)
+
+    machine scan_slots(
+        state: @GxTextureState,
+        tmem_offset: u32,
+        slot_index: u64
+    ) -> u32
+        requires slot_index <= 8u64
+        terminates by 8u64 - slot_index
+        reaches none
+    {
+        transition slot_index < 8u64 {
+            false -> 0u32,
+            true -> check_slot(state, tmem_offset, slot_index)
+        }
+    }
+
+    machine check_slot(
+        state: @GxTextureState,
+        tmem_offset: u32,
+        slot_index: u64
+    ) -> u32
+        requires slot_index < 8u64
+        terminates by 8u64 - slot_index
+        reaches none
+    {
+        let matches: bool8 = (state.tlut_tmem_tags[slot_index] == tmem_offset) && (state.tlut_mem1_addrs[slot_index] != 0u32);
+        transition matches {
+            true -> state.tlut_mem1_addrs[slot_index],
+            false -> scan_slots(state, tmem_offset, slot_index + 1u64)
+        }
+    }
+}
+
+public machine gx_apply_texture_bp(
+    state: @mutable GxTextureState,
+    reg_id: u8,
+    val24: u32
+)
+    reaches none
+{
+    transition {
+        reg_id == 0x60u8 -> set_load_block0(state, val24),
+        reg_id == 0x61u8 -> set_load_block1(state, val24),
+        reg_id == 0x62u8 -> set_load_block2(state, val24),
+        reg_id == 0x63u8 -> execute_load_block3(state, val24),
+        reg_id == 0x64u8 -> set_load_tlut0(state, val24),
+        reg_id == 0x65u8 -> record_load_tlut1(state, val24),
+        (reg_id >= 0x80u8) && (reg_id <= 0x83u8) -> set_mode0(state, (reg_id - 0x80u8) as u64, val24),
+        (reg_id >= 0xA0u8) && (reg_id <= 0xA3u8) -> set_mode0(state, ((reg_id - 0xA0u8) as u64) +% 4u64, val24),
+        (reg_id >= 0x88u8) && (reg_id <= 0x8Bu8) -> set_image0(state, (reg_id - 0x88u8) as u64, val24),
+        (reg_id >= 0xA8u8) && (reg_id <= 0xABu8) -> set_image0(state, ((reg_id - 0xA8u8) as u64) +% 4u64, val24),
+        (reg_id >= 0x8Cu8) && (reg_id <= 0x8Fu8) -> set_image1(state, (reg_id - 0x8Cu8) as u64, val24),
+        (reg_id >= 0xACu8) && (reg_id <= 0xAFu8) -> set_image1(state, ((reg_id - 0xACu8) as u64) +% 4u64, val24),
+        (reg_id >= 0x90u8) && (reg_id <= 0x93u8) -> set_image2(state, (reg_id - 0x90u8) as u64, val24),
+        (reg_id >= 0xB0u8) && (reg_id <= 0xB3u8) -> set_image2(state, ((reg_id - 0xB0u8) as u64) +% 4u64, val24),
+        (reg_id >= 0x94u8) && (reg_id <= 0x97u8) -> set_image3(state, (reg_id - 0x94u8) as u64, val24),
+        (reg_id >= 0xB4u8) && (reg_id <= 0xB7u8) -> set_image3(state, ((reg_id - 0xB4u8) as u64) +% 4u64, val24),
+        (reg_id >= 0x98u8) && (reg_id <= 0x9Bu8) -> set_tlut(state, (reg_id - 0x98u8) as u64, val24),
+        (reg_id >= 0xB8u8) && (reg_id <= 0xBBu8) -> set_tlut(state, ((reg_id - 0xB8u8) as u64) +% 4u64, val24),
+        _ -> {}
+    }
+
+    machine set_load_block0(
+        state: @mutable GxTextureState,
+        val24: u32
+    )
+        reaches none
+    {
+        state.load_block_mem1 = (val24 & 0x00FF_FFFFu32) <<% 5u32;
+    }
+
+    machine set_load_block1(
+        state: @mutable GxTextureState,
+        val24: u32
+    )
+        reaches none
+    {
+        state.load_block_even = val24 & 0x0000_7FFFu32;
+    }
+
+    machine set_load_block2(
+        state: @mutable GxTextureState,
+        val24: u32
+    )
+        reaches none
+    {
+        state.load_block_odd = val24 & 0x0000_7FFFu32;
+    }
+
+    machine execute_load_block3(
+        state: @mutable GxTextureState,
+        val24: u32
+    )
+        reaches none
+    {
+        let raw_lines: u32 = val24 & 0x7FFFu32;
+        let line_count: u32 = match raw_lines == 0u32 {
+            true -> 1u32,
+            false -> raw_lines
+        };
+        let tmem_byte_start: u32 = (state.load_block_even <<% 5u32) & GX_TMEM_SIZE_MASK;
+        record_tmem_region(state, tmem_byte_start, line_count *% 32u32, state.load_block_mem1, false);
+    }
+
+    machine set_load_tlut0(
+        state: @mutable GxTextureState,
+        val24: u32
+    )
+        reaches none
+    {
+        state.load_tlut0_addr = (val24 & 0x00FF_FFFFu32) <<% 5u32;
+    }
+
+    machine record_load_tlut1(
+        state: @mutable GxTextureState,
+        val24: u32
+    )
+        reaches none
+    {
+        let tmem_offset: u32 = val24 & 0x03FFu32;
+        let raw_count: u32 = (val24 >> 10u32) & 0x07FFu32;
+        let byte_len: u32 = match raw_count == 0u32 {
+            true -> 512u32,
+            false -> raw_count *% 32u32
+        };
+        let tmem_byte_start: u32 = (tmem_offset <<% 9u32) & GX_TMEM_SIZE_MASK;
+        record_tmem_region(state, tmem_byte_start, byte_len, state.load_tlut0_addr, true);
+        let slot: u64 = (state.tlut_next_slot & 0x7u8) as u64;
+        state.tlut_tmem_tags[slot] = tmem_offset;
+        state.tlut_mem1_addrs[slot] = state.load_tlut0_addr;
+        state.tlut_next_slot = ((slot +% 1u64) & 0x7u64) as u8;
+    }
+
+    machine set_mode0(
+        state: @mutable GxTextureState,
+        map_index: u64,
+        val24: u32
+    )
+        reaches none
+    {
+        transition map_index < 8u64 {
+            false -> {},
+            true -> write_mode0(state, map_index, val24)
+        }
+
+        machine write_mode0(
+            state: @mutable GxTextureState,
+            slot: u64,
+            val24: u32
+        )
+            requires slot in |gc_domains|::TexMapIndex
+            reaches none
+        {
+            state.maps[slot].mode0 = val24;
+        }
+    }
+
+    machine set_image0(
+        state: @mutable GxTextureState,
+        map_index: u64,
+        val24: u32
+    )
+        reaches none
+    {
+        transition map_index < 8u64 {
+            false -> {},
+            true -> write_image0(state, map_index, val24)
+        }
+
+        machine write_image0(
+            state: @mutable GxTextureState,
+            slot: u64,
+            val24: u32
+        )
+            requires slot in |gc_domains|::TexMapIndex
+            reaches none
+        {
+            state.maps[slot].image0 = val24;
+        }
+    }
+
+    machine set_image1(
+        state: @mutable GxTextureState,
+        map_index: u64,
+        val24: u32
+    )
+        reaches none
+    {
+        transition map_index < 8u64 {
+            false -> {},
+            true -> write_image1(state, map_index, val24)
+        }
+
+        machine write_image1(
+            state: @mutable GxTextureState,
+            slot: u64,
+            val24: u32
+        )
+            requires slot in |gc_domains|::TexMapIndex
+            reaches none
+        {
+            state.maps[slot].image1 = val24;
+        }
+    }
+
+    machine set_image2(
+        state: @mutable GxTextureState,
+        map_index: u64,
+        val24: u32
+    )
+        reaches none
+    {
+        transition map_index < 8u64 {
+            false -> {},
+            true -> write_image2(state, map_index, val24)
+        }
+
+        machine write_image2(
+            state: @mutable GxTextureState,
+            slot: u64,
+            val24: u32
+        )
+            requires slot in |gc_domains|::TexMapIndex
+            reaches none
+        {
+            state.maps[slot].image2 = val24;
+        }
+    }
+
+    machine set_image3(
+        state: @mutable GxTextureState,
+        map_index: u64,
+        val24: u32
+    )
+        reaches none
+    {
+        transition map_index < 8u64 {
+            false -> {},
+            true -> write_image3(state, map_index, val24)
+        }
+
+        machine write_image3(
+            state: @mutable GxTextureState,
+            slot: u64,
+            val24: u32
+        )
+            requires slot in |gc_domains|::TexMapIndex
+            reaches none
+        {
+            state.maps[slot].image3 = val24;
+        }
+    }
+
+    machine set_tlut(
+        state: @mutable GxTextureState,
+        map_index: u64,
+        val24: u32
+    )
+        reaches none
+    {
+        transition map_index < 8u64 {
+            false -> {},
+            true -> write_tlut(state, map_index, val24)
+        }
+
+        machine write_tlut(
+            state: @mutable GxTextureState,
+            slot: u64,
+            val24: u32
+        )
+            requires slot in |gc_domains|::TexMapIndex
+            reaches none
+        {
+            let tmem_offset: u32 = val24 & 0x03FFu32;
+            state.maps[slot].tlut_reg = val24;
+            state.maps[slot].tlut_mem1_addr = lookup_tlut_addr(@$state, tmem_offset);
+        }
+    }
+}
+
+public machine gx_snapshot_texture_map(
+    state: @GxTextureState,
+    map_index: u32
+) -> GxTextureMap
+    reaches none
+{
+    let slot: u64 = (map_index & 0x7u32) as u64;
+    let raw_map: GxTextureMap = state.maps[slot];
+    let tmem_offset: u32 = raw_map.tlut_reg & 0x03FFu32;
+    let tlut_tmem_start: u32 = (tmem_offset <<% 9u32) & GX_TMEM_SIZE_MASK;
+    let tlut_tmem_end: u32 = tlut_tmem_start +% 512u32;
+    let resolved_tlut: u32 = match raw_map.tlut_mem1_addr != 0u32 {
+        true -> raw_map.tlut_mem1_addr,
+        false -> lookup_tlut_addr(state, tmem_offset)
+    };
+    let tlut_alias: GxTmemRegion = match resolved_tlut != 0u32 {
+        true -> find_newest_tmem_overlap(state, tlut_tmem_start, tlut_tmem_end, resolved_tlut, true),
+        false -> GxTmemRegion {
+                tmem_start: 0u32,
+                tmem_end: 0u32,
+                mem1_addr: 0u32,
+                is_tlut: false
+            }
+    };
+    let is_preloaded: bool8 = ((raw_map.image1 >> 21u32) & 1u32) != 0u32;
+    let tex_tmem_start: u32 = ((raw_map.image1 & 0x7FFFu32) <<% 5u32) & GX_TMEM_SIZE_MASK;
+    let tex_tmem_end: u32 = tex_tmem_start +% 65_536u32;
+    let tex_alias: GxTmemRegion = match is_preloaded {
+        true -> find_newest_tmem_overlap(state, tex_tmem_start, tex_tmem_end, gx_tex_phys_addr(raw_map), false),
+        false -> GxTmemRegion {
+                tmem_start: 0u32,
+                tmem_end: 0u32,
+                mem1_addr: 0u32,
+                is_tlut: false
+            }
+    };
+    GxTextureMap {
+        mode0: raw_map.mode0,
+        image0: raw_map.image0,
+        image1: raw_map.image1,
+        image2: raw_map.image2,
+        image3: raw_map.image3,
+        tlut_reg: raw_map.tlut_reg,
+        tlut_mem1_addr: resolved_tlut,
+        tlut_alias_start: tlut_alias.tmem_start,
+        tlut_alias_end: tlut_alias.tmem_end,
+        tlut_alias_mem1: tlut_alias.mem1_addr,
+        tex_alias_start: tex_alias.tmem_start,
+        tex_alias_end: tex_alias.tmem_end,
+        tex_alias_mem1: tex_alias.mem1_addr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded MEM1 byte/halfword readers & channel expansion helpers
+// ---------------------------------------------------------------------------
+
+machine read_mem1_u8(
+    mem1: @[u8],
+    offset: u64
+) -> u8
+    reaches none
+{
+    transition offset < mem1.length {
+        false -> 0u8,
+        true -> load_u8(mem1, offset)
+    }
+
+    machine load_u8(
+        mem1: @[u8],
+        offset: u64
+    ) -> u8
+        requires offset < mem1.length
+        reaches none
+    {
+        mem1[offset]
+    }
+}
+
+machine read_mem1_be16(
+    mem1: @[u8],
+    offset: u64
+) -> u32
+    reaches none
+{
+    let fits: bool8 = (mem1.length >= 2u64) && (offset <= mem1.length - 2u64);
+    transition fits {
+        false -> 0u32,
+        true -> load_be16(mem1, offset)
+    }
+
+    machine load_be16(
+        mem1: @[u8],
+        offset: u64
+    ) -> u32
+        requires mem1.length >= 2u64 && offset <= mem1.length - 2u64
+        reaches none
+    {
+        ((mem1[offset] as u32) <<% 8u32) | (mem1[offset + 1u64] as u32)
+    }
+}
+
+machine resolve_tex_byte_offset(
+    tex: GxTextureMap,
+    base_addr: u64,
+    relative_byte_offset: u64
+) -> u64
+    reaches none
+{
+    let is_preloaded: bool8 = ((tex.image1 >> 21u32) & 1u32) != 0u32;
+    let has_alias: bool8 = is_preloaded && (tex.tex_alias_end > tex.tex_alias_start);
+    let tex_tmem_base: u32 = ((tex.image1 & 0x7FFFu32) <<% 5u32) & GX_TMEM_SIZE_MASK;
+    let tmem_byte: u32 = (tex_tmem_base +% ((relative_byte_offset & 0xFFFF_FFFFu64) as u32)) & GX_TMEM_SIZE_MASK;
+    let hits_alias: bool8 = has_alias && (tmem_byte >= tex.tex_alias_start) && (tmem_byte < tex.tex_alias_end);
+    transition hits_alias {
+        true -> (tex.tex_alias_mem1 as u64) +% ((tmem_byte -% tex.tex_alias_start) as u64),
+        false -> base_addr +% relative_byte_offset
+    }
+}
+
+machine pack_tex_rgbx(
+    red: u32,
+    green: u32,
+    blue: u32,
+    alpha: u32
+) -> u32
+    reaches none
+{
+    ((red & 0xFFu32) <<% 24u32) | ((green & 0xFFu32) <<% 16u32) | ((blue & 0xFFu32) <<% 8u32) | (alpha & 0xFFu32)
+}
+
+machine expand_5_to_8(
+    val5: u32
+) -> u32
+    reaches none
+{
+    let masked: u32 = val5 & 0x1Fu32;
+    (masked <<% 3u32) | (masked >> 2u32)
+}
+
+machine expand_6_to_8(
+    val6: u32
+) -> u32
+    reaches none
+{
+    let masked: u32 = val6 & 0x3Fu32;
+    (masked <<% 2u32) | (masked >> 4u32)
+}
+
+machine expand_4_to_8(
+    val4: u32
+) -> u32
+    reaches none
+{
+    let masked: u32 = val4 & 0x0Fu32;
+    (masked <<% 4u32) | masked
+}
+
+machine decode_rgb565_to_rgbx(
+    word16: u32
+) -> u32
+    reaches none
+{
+    let red: u32 = expand_5_to_8(word16 >> 11u32);
+    let green: u32 = expand_6_to_8(word16 >> 5u32);
+    let blue: u32 = expand_5_to_8(word16);
+    pack_tex_rgbx(red, green, blue, 0xFFu32)
+}
+
+machine decode_rgb5a3_to_rgbx(
+    word16: u32
+) -> u32
+    reaches none
+{
+    let is_opaque: bool8 = (word16 & 0x8000u32) != 0u32;
+    transition is_opaque {
+        true -> decode_opaque(word16),
+        false -> decode_translucent(word16)
+    }
+
+    machine decode_opaque(
+        word16: u32
+    ) -> u32
+        reaches none
+    {
+        let red: u32 = expand_5_to_8(word16 >> 10u32);
+        let green: u32 = expand_5_to_8(word16 >> 5u32);
+        let blue: u32 = expand_5_to_8(word16);
+        pack_tex_rgbx(red, green, blue, 0xFFu32)
+    }
+
+    machine decode_translucent(
+        word16: u32
+    ) -> u32
+        reaches none
+    {
+        let alpha3: u32 = (word16 >> 12u32) & 0x7u32;
+        let alpha: u32 = (alpha3 <<% 5u32) | (alpha3 <<% 2u32) | (alpha3 >> 1u32);
+        let red: u32 = expand_4_to_8(word16 >> 8u32);
+        let green: u32 = expand_4_to_8(word16 >> 4u32);
+        let blue: u32 = expand_4_to_8(word16);
+        pack_tex_rgbx(red, green, blue, alpha)
+    }
+}
+
+machine decode_tlut_entry(
+    tex: GxTextureMap,
+    mem1: @[u8],
+    tlut_format: u32,
+    palette_index: u32
+) -> u32
+    reaches none
+{
+    let tlut_phys_addr: u32 = tex.tlut_mem1_addr;
+    let tlut_tmem_base: u32 = ((tex.tlut_reg & 0x03FFu32) <<% 9u32) & GX_TMEM_SIZE_MASK;
+    let entry_tmem_byte: u32 = (tlut_tmem_base +% (palette_index *% 2u32)) & GX_TMEM_SIZE_MASK;
+    let hits_alias: bool8 = (tex.tlut_alias_end > tex.tlut_alias_start) && (entry_tmem_byte >= tex.tlut_alias_start) && (entry_tmem_byte < tex.tlut_alias_end);
+    let resolved_off: u64 = match hits_alias {
+        true -> (tex.tlut_alias_mem1 as u64) +% ((entry_tmem_byte -% tex.tlut_alias_start) as u64),
+        false -> (tlut_phys_addr as u64) +% ((palette_index as u64) *% 2u64)
+    };
+    let has_tlut: bool8 = (hits_alias || (tlut_phys_addr != 0u32)) && (resolved_off < mem1.length);
+    transition has_tlut {
+        false -> fallback_gray(palette_index),
+        true -> fetch_palette_entry(mem1, resolved_off, tlut_format)
+    }
+
+    machine fallback_gray(
+        palette_index: u32
+    ) -> u32
+        reaches none
+    {
+        let level: u32 = palette_index & 0xFFu32;
+        pack_tex_rgbx(level, level, level, 0xFFu32)
+    }
+
+    machine fetch_palette_entry(
+        mem1: @[u8],
+        entry_off: u64,
+        tlut_format: u32
+    ) -> u32
+        reaches none
+    {
+        let word16: u32 = read_mem1_be16(mem1, entry_off);
+        transition tlut_format & 0x3u32 {
+            0u32 -> decode_ia8_word(word16),
+            1u32 -> decode_rgb565_to_rgbx(word16),
+            _ -> decode_rgb5a3_to_rgbx(word16)
+        }
+    }
+
+    machine decode_ia8_word(
+        word16: u32
+    ) -> u32
+        reaches none
+    {
+        let alpha: u32 = (word16 >> 8u32) & 0xFFu32;
+        let intensity: u32 = word16 & 0xFFu32;
+        pack_tex_rgbx(intensity, intensity, intensity, alpha)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coordinate wrapping & Flipper block-tiled texel sampling
+// ---------------------------------------------------------------------------
+
+machine wrap_texel_coord(
+    raw_coord: i32,
+    dimension: u32,
+    wrap_mode: u32
+) -> u32
+    requires dimension in |gc_domains|::TexDimension
+    reaches none
+{
+    let dim_i32: i32 = dimension as i32;
+    transition wrap_mode & 0x3u32 {
+        1u32 -> wrap_repeat(raw_coord, dimension),
+        2u32 -> wrap_mirror(raw_coord, dimension),
+        _ -> wrap_clamp(raw_coord, dim_i32, dimension)
+    }
+
+    machine wrap_clamp(
+        coord: i32,
+        dim_i32: i32,
+        dim_u32: u32
+    ) -> u32
+        requires dim_u32 in |gc_domains|::TexDimension
+        reaches none
+    {
+        transition {
+            coord <= 0i32 -> 0u32,
+            coord >= dim_i32 -> dim_u32 - 1u32,
+            _ -> coord as u32
+        }
+    }
+
+    machine wrap_repeat(
+        coord: i32,
+        dim_u32: u32
+    ) -> u32
+        requires dim_u32 in |gc_domains|::TexDimension
+        reaches none
+    {
+        let coord_i64: i64 = coord as i64;
+        let abs_i64: i64 = match coord_i64 < 0i64 {
+            true -> 0i64 - coord_i64,
+            false -> coord_i64
+        };
+        let dim_i64: i64 = dim_u32 as i64;
+        let rem_pos: u32 = (abs_i64 % dim_i64) as u32;
+        transition (coord < 0i32) && (rem_pos > 0u32) {
+            true -> dim_u32 -% rem_pos,
+            false -> rem_pos
+        }
+    }
+
+    machine wrap_mirror(
+        coord: i32,
+        dim_u32: u32
+    ) -> u32
+        requires dim_u32 in |gc_domains|::TexDimension
+        reaches none
+    {
+        let period: u32 = dim_u32 * 2u32;
+        let coord_i64: i64 = coord as i64;
+        let abs_i64: i64 = match coord_i64 < 0i64 {
+            true -> 0i64 - coord_i64,
+            false -> coord_i64
+        };
+        let rem_raw: u32 = (abs_i64 % (period as i64)) as u32;
+        let pos_in_period: u32 = match (coord < 0i32) && (rem_raw > 0u32) {
+            true -> period -% rem_raw,
+            false -> rem_raw
+        };
+        transition pos_in_period < dim_u32 {
+            true -> pos_in_period,
+            false -> (period - 1u32) -% pos_in_period
+        }
+    }
+}
+
+// Decode a single GameCube Flipper tiled texel at integer coordinates `(tex_x, tex_y)`
+// directly from `mem1` (with 1 MiB TMEM preload/TLUT aliasing) for all core formats.
+public machine gx_fetch_texel_xy_mem1(
+    tex: GxTextureMap,
+    mem1: @[u8],
+    tex_x: u32,
+    tex_y: u32
+) -> u32
+    reaches none
+{
+    let width: u32 = gx_tex_width(tex);
+    let height: u32 = gx_tex_height(tex);
+    let base_addr: u64 = (gx_tex_phys_addr(tex) & 0x01FF_FFFFu32) as u64;
+    let is_preloaded: bool8 = (((tex.image1 >> 21u32) & 1u32) != 0u32) && (tex.tex_alias_end > tex.tex_alias_start);
+    let valid: bool8 = (width > 0u32) && (height > 0u32) && (is_preloaded || (base_addr < mem1.length));
+    transition valid {
+        false -> 0xFFFF_FFFFu32,
+        true -> dispatch_format(tex, mem1, base_addr, width, tex_x % width, tex_y % height)
+    }
+
+    machine dispatch_format(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let fmt: u32 = gx_tex_format(tex);
+        transition fmt {
+            0x0u32 -> fetch_i4(tex, mem1, base_addr, width, tx, ty),
+            0x1u32 -> fetch_i8(tex, mem1, base_addr, width, tx, ty),
+            0x2u32 -> fetch_ia4(tex, mem1, base_addr, width, tx, ty),
+            0x3u32 -> fetch_ia8(tex, mem1, base_addr, width, tx, ty),
+            0x4u32 -> fetch_rgb565(tex, mem1, base_addr, width, tx, ty),
+            0x5u32 -> fetch_rgb5a3(tex, mem1, base_addr, width, tx, ty),
+            0x6u32 -> fetch_rgba8(tex, mem1, base_addr, width, tx, ty),
+            0x8u32 -> fetch_c4(tex, mem1, base_addr, width, tx, ty),
+            0x9u32 -> fetch_c8(tex, mem1, base_addr, width, tx, ty),
+            0xEu32 -> fetch_cmpr(tex, mem1, base_addr, width, tx, ty),
+            _ -> fetch_rgb565(tex, mem1, base_addr, width, tx, ty)
+        }
+    }
+
+    machine tile_rel_8x8_4bpp(
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u64
+        reaches none
+    {
+        let tiles_row: u64 = ((width +% 7u32) >> 3u32) as u64;
+        let tile_idx: u64 = ((ty >> 3u32) as u64) *% tiles_row +% ((tx >> 3u32) as u64);
+        (tile_idx *% 32u64) +% (((ty & 0x7u32) as u64) *% 4u64) +% (((tx & 0x7u32) >> 1u32) as u64)
+    }
+
+    machine tile_rel_8x4_8bpp(
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u64
+        reaches none
+    {
+        let tiles_row: u64 = ((width +% 7u32) >> 3u32) as u64;
+        let tile_idx: u64 = ((ty >> 2u32) as u64) *% tiles_row +% ((tx >> 3u32) as u64);
+        (tile_idx *% 32u64) +% (((ty & 0x3u32) as u64) *% 8u64) +% ((tx & 0x7u32) as u64)
+    }
+
+    machine tile_rel_4x4_16bpp(
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u64
+        reaches none
+    {
+        let tiles_row: u64 = ((width +% 3u32) >> 2u32) as u64;
+        let tile_idx: u64 = ((ty >> 2u32) as u64) *% tiles_row +% ((tx >> 2u32) as u64);
+        let pixel_in_tile: u64 = (((ty & 0x3u32) as u64) *% 4u64) +% ((tx & 0x3u32) as u64);
+        (tile_idx *% 32u64) +% (pixel_in_tile *% 2u64)
+    }
+
+    machine fetch_i4(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let byte_offset: u64 = resolve_tex_byte_offset(tex, base_addr, tile_rel_8x8_4bpp(width, tx, ty));
+        let raw_byte: u32 = read_mem1_u8(mem1, byte_offset) as u32;
+        let nibble: u32 = match (tx & 1u32) == 0u32 {
+            true -> (raw_byte >> 4u32) & 0xFu32,
+            false -> raw_byte & 0xFu32
+        };
+        let level: u32 = expand_4_to_8(nibble);
+        pack_tex_rgbx(level, level, level, level)
+    }
+
+    machine fetch_i8(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let byte_offset: u64 = resolve_tex_byte_offset(tex, base_addr, tile_rel_8x4_8bpp(width, tx, ty));
+        let level: u32 = read_mem1_u8(mem1, byte_offset) as u32;
+        pack_tex_rgbx(level, level, level, level)
+    }
+
+    machine fetch_ia4(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let byte_offset: u64 = resolve_tex_byte_offset(tex, base_addr, tile_rel_8x4_8bpp(width, tx, ty));
+        let raw_byte: u32 = read_mem1_u8(mem1, byte_offset) as u32;
+        let alpha: u32 = expand_4_to_8(raw_byte >> 4u32);
+        let level: u32 = expand_4_to_8(raw_byte);
+        pack_tex_rgbx(level, level, level, alpha)
+    }
+
+    machine fetch_ia8(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let byte_offset: u64 = resolve_tex_byte_offset(tex, base_addr, tile_rel_4x4_16bpp(width, tx, ty));
+        let word16: u32 = read_mem1_be16(mem1, byte_offset);
+        let alpha: u32 = (word16 >> 8u32) & 0xFFu32;
+        let level: u32 = word16 & 0xFFu32;
+        pack_tex_rgbx(level, level, level, alpha)
+    }
+
+    machine fetch_rgb565(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let byte_offset: u64 = resolve_tex_byte_offset(tex, base_addr, tile_rel_4x4_16bpp(width, tx, ty));
+        decode_rgb565_to_rgbx(read_mem1_be16(mem1, byte_offset))
+    }
+
+    machine fetch_rgb5a3(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let byte_offset: u64 = resolve_tex_byte_offset(tex, base_addr, tile_rel_4x4_16bpp(width, tx, ty));
+        decode_rgb5a3_to_rgbx(read_mem1_be16(mem1, byte_offset))
+    }
+
+    machine fetch_rgba8(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let tiles_row: u64 = ((width +% 3u32) >> 2u32) as u64;
+        let tile_idx: u64 = ((ty >> 2u32) as u64) *% tiles_row +% ((tx >> 2u32) as u64);
+        let tile_rel: u64 = tile_idx *% 64u64;
+        let pair_off: u64 = ((((ty & 0x3u32) as u64) *% 4u64) +% ((tx & 0x3u32) as u64)) *% 2u64;
+        let ar_word: u32 = read_mem1_be16(mem1, resolve_tex_byte_offset(tex, base_addr, tile_rel +% pair_off));
+        let gb_word: u32 = read_mem1_be16(mem1, resolve_tex_byte_offset(tex, base_addr, tile_rel +% 32u64 +% pair_off));
+        let alpha: u32 = (ar_word >> 8u32) & 0xFFu32;
+        let red: u32 = ar_word & 0xFFu32;
+        let green: u32 = (gb_word >> 8u32) & 0xFFu32;
+        let blue: u32 = gb_word & 0xFFu32;
+        pack_tex_rgbx(red, green, blue, alpha)
+    }
+
+    machine fetch_c4(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let byte_offset: u64 = resolve_tex_byte_offset(tex, base_addr, tile_rel_8x8_4bpp(width, tx, ty));
+        let raw_byte: u32 = read_mem1_u8(mem1, byte_offset) as u32;
+        let pal_idx: u32 = match (tx & 1u32) == 0u32 {
+            true -> (raw_byte >> 4u32) & 0xFu32,
+            false -> raw_byte & 0xFu32
+        };
+        let tlut_fmt: u32 = (tex.tlut_reg >> 10u32) & 0x3u32;
+        decode_tlut_entry(tex, mem1, tlut_fmt, pal_idx)
+    }
+
+    machine fetch_c8(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let byte_offset: u64 = resolve_tex_byte_offset(tex, base_addr, tile_rel_8x4_8bpp(width, tx, ty));
+        let pal_idx: u32 = read_mem1_u8(mem1, byte_offset) as u32;
+        let tlut_fmt: u32 = (tex.tlut_reg >> 10u32) & 0x3u32;
+        decode_tlut_entry(tex, mem1, tlut_fmt, pal_idx)
+    }
+
+    machine fetch_cmpr(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        base_addr: u64,
+        width: u32,
+        tx: u32,
+        ty: u32
+    ) -> u32
+        reaches none
+    {
+        let tiles_row: u64 = ((width +% 7u32) >> 3u32) as u64;
+        let macro_idx: u64 = ((ty >> 3u32) as u64) *% tiles_row +% ((tx >> 3u32) as u64);
+        let sub_idx: u64 = ((((ty & 0x7u32) >> 2u32) *% 2u32) +% ((tx & 0x7u32) >> 2u32)) as u64;
+        let sub_rel: u64 = (macro_idx *% 32u64) +% (sub_idx *% 8u64);
+        let c0_raw: u32 = read_mem1_be16(mem1, resolve_tex_byte_offset(tex, base_addr, sub_rel));
+        let c1_raw: u32 = read_mem1_be16(mem1, resolve_tex_byte_offset(tex, base_addr, sub_rel +% 2u64));
+        let row_bits: u32 = read_mem1_u8(mem1, resolve_tex_byte_offset(tex, base_addr, sub_rel +% 4u64 +% ((ty & 0x3u32) as u64))) as u32;
+        let bit_shift: u32 = 6u32 -% ((tx & 0x3u32) *% 2u32);
+        let code: u32 = (row_bits >>% bit_shift) & 0x3u32;
+
+        let r0: u32 = expand_5_to_8(c0_raw >> 11u32);
+        let g0: u32 = expand_6_to_8(c0_raw >> 5u32);
+        let b0: u32 = expand_5_to_8(c0_raw);
+        let r1: u32 = expand_5_to_8(c1_raw >> 11u32);
+        let g1: u32 = expand_6_to_8(c1_raw >> 5u32);
+        let b1: u32 = expand_5_to_8(c1_raw);
+        let four_color_mode: bool8 = c0_raw > c1_raw;
+
+        transition code {
+            0u32 -> pack_tex_rgbx(r0, g0, b0, 0xFFu32),
+            1u32 -> pack_tex_rgbx(r1, g1, b1, 0xFFu32),
+            2u32 -> blend_code2(r0, g0, b0, r1, g1, b1, four_color_mode),
+            _ -> blend_code3(r0, g0, b0, r1, g1, b1, four_color_mode)
+        }
+
+        machine blend_code2(
+            r0: u32,
+            g0: u32,
+            b0: u32,
+            r1: u32,
+            g1: u32,
+            b1: u32,
+            four_color: bool8
+        ) -> u32
+            reaches none
+        {
+            transition four_color {
+                true -> pack_tex_rgbx((2u32 *% r0 +% r1) / 3u32, (2u32 *% g0 +% g1) / 3u32, (2u32 *% b0 +% b1) / 3u32, 0xFFu32),
+                false -> pack_tex_rgbx((r0 +% r1) >> 1u32, (g0 +% g1) >> 1u32, (b0 +% b1) >> 1u32, 0xFFu32)
+            }
+        }
+
+        machine blend_code3(
+            r0: u32,
+            g0: u32,
+            b0: u32,
+            r1: u32,
+            g1: u32,
+            b1: u32,
+            four_color: bool8
+        ) -> u32
+            reaches none
+        {
+            transition four_color {
+                true -> pack_tex_rgbx((r0 +% 2u32 *% r1) / 3u32, (g0 +% 2u32 *% g1) / 3u32, (b0 +% 2u32 *% b1) / 3u32, 0xFFu32),
+                false -> 0x0000_0000u32
+            }
+        }
+    }
+}
+
+// Sample a Flipper texture map from `mem1` using 16.16 fixed-point texture
+// coordinates (`65536 == 1.0`), optional Setup Unit `SU_SSIZE`/`SU_TSIZE`
+// scaling, optional integer texel-space indirect perturbation `(ind_ds, ind_dt)`,
+// and `TX_SETMODE0` wrap S/T (`CLAMP`, `REPEAT`, `MIRROR`).
+public machine gx_sample_texture_mem1_perturbed(
+    tex: GxTextureMap,
+    mem1: @[u8],
+    u_fixed16: i32,
+    v_fixed16: i32,
+    su_scale_s: u32,
+    su_scale_t: u32,
+    use_su_scale: bool8,
+    ind_delta_s: i32,
+    ind_delta_t: i32
+) -> u32
+    reaches none
+{
+    let width: u32 = gx_tex_width(tex);
+    let height: u32 = gx_tex_height(tex);
+    let is_preloaded: bool8 = (((tex.image1 >> 21u32) & 1u32) != 0u32) && (tex.tex_alias_end > tex.tex_alias_start);
+    let has_data: bool8 = (width > 0u32) && (height > 0u32) && (mem1.length > 0u64) && (is_preloaded || (gx_tex_phys_addr(tex) != 0u32));
+    transition has_data {
+        false -> 0xFFFF_FFFFu32,
+        true -> sample_wrapped(tex, mem1, width, height, u_fixed16, v_fixed16, su_scale_s, su_scale_t, use_su_scale, ind_delta_s, ind_delta_t)
+    }
+
+    machine clamp_tex_i64(
+        value: i64
+    ) -> i32
+        reaches none
+    {
+        let lo_ok: i64 = match value < -1048576i64 {
+            true -> -1048576i64,
+            false -> value
+        };
+        let hi_ok: i64 = match lo_ok > 1048576i64 {
+            true -> 1048576i64,
+            false -> lo_ok
+        };
+        hi_ok as i32
+    }
+
+    machine sample_wrapped(
+        tex: GxTextureMap,
+        mem1: @[u8],
+        width: u32,
+        height: u32,
+        u_fixed16: i32,
+        v_fixed16: i32,
+        su_scale_s: u32,
+        su_scale_t: u32,
+        use_su_scale: bool8,
+        ind_delta_s: i32,
+        ind_delta_t: i32
+    ) -> u32
+        requires width in |gc_domains|::TexDimension && height in |gc_domains|::TexDimension
+        reaches none
+    {
+        let eff_s: u32 = match use_su_scale && (su_scale_s > 0u32) {
+            true -> su_scale_s,
+            false -> width
+        };
+        let eff_t: u32 = match use_su_scale && (su_scale_t > 0u32) {
+            true -> su_scale_t,
+            false -> height
+        };
+        let base_tx: i64 = ((u_fixed16 as i64) *% (eff_s as i64)) >> 16i64;
+        let base_ty: i64 = ((v_fixed16 as i64) *% (eff_t as i64)) >> 16i64;
+        let raw_tx: i32 = clamp_tex_i64(base_tx +% (ind_delta_s as i64));
+        let raw_ty: i32 = clamp_tex_i64(base_ty +% (ind_delta_t as i64));
+        let wrap_s: u32 = tex.mode0 & 0x3u32;
+        let wrap_t: u32 = (tex.mode0 >> 2u32) & 0x3u32;
+        let tx: u32 = wrap_texel_coord(raw_tx, width, wrap_s);
+        let ty: u32 = wrap_texel_coord(raw_ty, height, wrap_t);
+        gx_fetch_texel_xy_mem1(tex, mem1, tx, ty)
+    }
+}
+
+public machine gx_sample_texture_mem1_scaled(
+    tex: GxTextureMap,
+    mem1: @[u8],
+    u_fixed16: i32,
+    v_fixed16: i32,
+    su_scale_s: u32,
+    su_scale_t: u32,
+    use_su_scale: bool8
+) -> u32
+    reaches none
+{
+    gx_sample_texture_mem1_perturbed(tex, mem1, u_fixed16, v_fixed16, su_scale_s, su_scale_t, use_su_scale, 0i32, 0i32)
+}
+
+public machine gx_sample_texture_mem1(
+    tex: GxTextureMap,
+    mem1: @[u8],
+    u_fixed16: i32,
+    v_fixed16: i32
+) -> u32
+    reaches none
+{
+    gx_sample_texture_mem1_perturbed(tex, mem1, u_fixed16, v_fixed16, 0u32, 0u32, false, 0i32, 0i32)
+}

@@ -1,0 +1,939 @@
+// GameCube Flipper Disc Interface (DI: 0x0C00_6000) with Live Disc Sector
+// Streaming, Authentic Optical Drive Commands, Scratch Retry Latency, and
+// Explicit Physical Lid Cover Pin Hooks.
+//
+// Supported real GameCube DVD drive commands in `DICMDBUF0..2`:
+//   - `0xA8` Read Disc Sectors : streams `DILENGTH` bytes from `(DICMDBUF1 << 2)`
+//                                into MEM1 at `(DIMAR & 0x01FF_FFFF)`, models
+//                                scratch zone retry latency, aborts immediately
+//                                on lid open with `DEINT` + `PI_IRQ_DI`.
+//   - `0x12` Inquiry           : writes authentic 32-byte GameCube DVD drive
+//                                inquiry block (`revision=0x2002_0402`,
+//                                `device_code=0x0002`, release date) into MEM1.
+//   - `0xE0` Request Error     : writes drive error sense word into `DIIMMBUF`
+//                                (`0x0000_0000` ready, `0x0102_3A00` cover open).
+//   - `0xAB` Seek / `0xE3` Stop Motor : completes cleanly with `TCINT` + `PI_IRQ_DI`.
+use flipper/pi_mi.omg as flipper_pi_mi;
+
+// ---------------------------------------------------------------------------
+// DI status, cover, and control bitmasks.
+// ---------------------------------------------------------------------------
+public const DI_SR_BRK: u32 = 0x0000_0001u32;
+public const DI_SR_DEINTMSK: u32 = 0x0000_0002u32;
+public const DI_SR_DEINT: u32 = 0x0000_0004u32;
+public const DI_SR_TCINTMSK: u32 = 0x0000_0008u32;
+public const DI_SR_TCINT: u32 = 0x0000_0010u32;
+public const DI_SR_BRKINTMSK: u32 = 0x0000_0020u32;
+public const DI_SR_BRKINT: u32 = 0x0000_0040u32;
+
+public const DI_CVR_OPEN: u32 = 0x0000_0001u32;
+public const DI_CVR_INTMSK: u32 = 0x0000_0002u32;
+public const DI_CVR_INT: u32 = 0x0000_0004u32;
+
+public const DI_CR_TSTART: u32 = 0x0000_0001u32;
+public const DI_CR_DMA: u32 = 0x0000_0002u32;
+public const DI_CR_RW: u32 = 0x0000_0004u32;
+
+// Authentic GameCube DI optical drive command opcodes (top byte of DICMDBUF0).
+public const DI_CMD_INQUIRY: u8 = 0x12u8;
+public const DI_CMD_READ: u8 = 0xA8u8;
+public const DI_CMD_SEEK: u8 = 0xABu8;
+public const DI_CMD_REQUEST_ERROR: u8 = 0xE0u8;
+public const DI_CMD_AUDIO_STREAM: u8 = 0xE1u8;
+public const DI_CMD_REQUEST_AUDIO_STATUS: u8 = 0xE2u8;
+public const DI_CMD_STOP_MOTOR: u8 = 0xE3u8;
+public const DI_CMD_AUDIO_BUFFER_CONFIG: u8 = 0xE4u8;
+
+// Authentic GameCube DVD drive inquiry metadata (32-byte `DVDDriveInfo`).
+public const DI_INQUIRY_REVISION_LEVEL: u16 = 0x0002u16;
+public const DI_INQUIRY_DEVICE_CODE: u16 = 0x0002u16;
+public const DI_INQUIRY_RELEASE_DATE: u32 = 0x2002_0402u32;
+
+// Authentic GameCube DVD drive error sense codes returned by `0xE0`.
+public const DI_ERROR_OK: u32 = 0x0000_0000u32;
+public const DI_ERROR_COVER_OPEN: u32 = 0x0102_3A00u32;
+public const DI_ERROR_INVALID_COMMAND: u32 = 0x0520_0000u32;
+
+// DVD sector geometry and scratch retry latency ticks.
+public const DI_SECTOR_SHIFT: u64 = 11u64;
+public const DI_SCRATCH_RETRY_TICKS: u32 = 3u32;
+
+public data DiState [copy] {
+    sr: u32;
+    cvr: u32;
+    cmdbuf: [u32; 3];
+    mar: u32;
+    length: u32;
+    cr: u32;
+    immbuf: u32;
+    cfg: u32;
+    cover_open: bool8;
+    dma_active: bool8;
+    dma_aborted: bool8;
+    aborted_dma_count: u64;
+    last_error_code: u32;
+    scratch_retry_armed: bool8;
+    pending_retry_ticks: u32;
+    scratch_retries_total: u64;
+    total_bytes_streamed: u64;
+    completed_commands: u64;
+    read_commands_completed: u64;
+    write_count: u64;
+}
+
+public data DiscReadRequest [copy] {
+    case None;
+    case ReadSectors(disc_offset: u64, mem1_offset: u64, byte_length: u32);
+}
+
+public data DiDmaOutcome [copy] {
+    case Idle;
+    case RetryingScratch(remaining_ticks: u32);
+    case CompletedRead(bytes_transferred: u32, disc_offset: u32);
+    case CompletedInquiry(bytes_written: u32);
+    case CompletedErrorStatus(error_code: u32);
+    case CompletedControl(command_byte: u8);
+    case AbortedCoverOpen;
+    case UnknownCommand(command_byte: u8);
+}
+
+public machine create_di_state(
+) -> DiState
+    reaches none
+{
+    DiState {
+        sr: 0u32,
+        cvr: 0u32,
+        mar: 0u32,
+        length: 0u32,
+        cr: 0u32,
+        immbuf: 0u32,
+        cfg: 0x0000_0001u32,
+        cover_open: false,
+        dma_active: false,
+        dma_aborted: false,
+        aborted_dma_count: 0u64,
+        last_error_code: DI_ERROR_OK,
+        scratch_retry_armed: false,
+        pending_retry_ticks: 0u32,
+        scratch_retries_total: 0u64,
+        total_bytes_streamed: 0u64,
+        completed_commands: 0u64,
+        read_commands_completed: 0u64,
+        write_count: 0u64,
+        ..
+    }
+}
+
+machine sync_di_irq(
+    di: @DiState,
+    pi: @mutable |flipper_pi_mi|::PiState
+)
+    reaches none
+{
+    let cvr_irq: bool8 = ((di.cvr & DI_CVR_INT) != 0u32) && ((di.cvr & DI_CVR_INTMSK) != 0u32);
+    let de_irq: bool8 = ((di.sr & DI_SR_DEINT) != 0u32) && ((di.sr & DI_SR_DEINTMSK) != 0u32);
+    let tc_irq: bool8 = ((di.sr & DI_SR_TCINT) != 0u32) && ((di.sr & DI_SR_TCINTMSK) != 0u32);
+    let brk_irq: bool8 = ((di.sr & DI_SR_BRKINT) != 0u32) && ((di.sr & DI_SR_BRKINTMSK) != 0u32);
+    transition cvr_irq || de_irq || tc_irq || brk_irq {
+        true -> |flipper_pi_mi|::pi_assert_irq(pi, |flipper_pi_mi|::PI_IRQ_DI),
+        false -> |flipper_pi_mi|::pi_clear_irq(pi, |flipper_pi_mi|::PI_IRQ_DI)
+    }
+}
+
+// Physical disc lid pin hook: opening the disc cover mid-run sets `DICVR` cover-open
+// + cover-interrupt bits, immediately aborts any active DI DMA, and asserts `PI_IRQ_DI`.
+public machine set_disc_cover_open(
+    di: @mutable DiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    open: bool8
+)
+    reaches none
+{
+    let changed: bool8 = di.cover_open != open;
+    di.cover_open = open;
+    let cleared_open: u32 = di.cvr & (DI_CVR_OPEN ^ 0xFFFF_FFFFu32);
+    let with_open: u32 = match open {
+        true -> cleared_open | DI_CVR_OPEN,
+        false -> cleared_open
+    };
+    let with_int: u32 = match changed || open {
+        true -> with_open | DI_CVR_INT,
+        false -> with_open
+    };
+    di.cvr = with_int;
+
+    let next_err: u32 = match open {
+        true -> DI_ERROR_COVER_OPEN,
+        false -> DI_ERROR_OK
+    };
+    di.last_error_code = next_err;
+
+    let abort_now: bool8 = open && (di.dma_active || ((di.cr & DI_CR_TSTART) != 0u32));
+    maybe_abort_dma(di, abort_now);
+    sync_di_irq(@$di, pi);
+
+    machine maybe_abort_dma(
+        di: @mutable DiState,
+        should_abort: bool8
+    )
+        reaches none
+    {
+        transition should_abort {
+            false -> {},
+            true -> abort_active_dma(di)
+        }
+    }
+
+    machine abort_active_dma(
+        di: @mutable DiState
+    )
+        reaches none
+    {
+        di.dma_active = false;
+        di.dma_aborted = true;
+        di.scratch_retry_armed = false;
+        di.pending_retry_ticks = 0u32;
+        di.aborted_dma_count = di.aborted_dma_count +% 1u64;
+        di.last_error_code = DI_ERROR_COVER_OPEN;
+        di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+        di.sr = di.sr | DI_SR_DEINT;
+    }
+}
+
+public machine di_complete_transfer(
+    di: @mutable DiState,
+    pi: @mutable |flipper_pi_mi|::PiState
+)
+    reaches none
+{
+    di.dma_active = false;
+    di.scratch_retry_armed = false;
+    di.pending_retry_ticks = 0u32;
+    di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+    di.length = 0u32;
+    di.sr = di.sr | DI_SR_TCINT;
+    di.completed_commands = di.completed_commands +% 1u64;
+    sync_di_irq(@$di, pi);
+}
+
+// Service any pending GameCube DI command / DMA transfer in `DICMDBUF0..2`
+// against a caller-owned `mem1` slice and `disc_image` byte slice.
+public machine di_service_disc_dma(
+    di: @mutable DiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    mem1: @mutable [u8],
+    disc_image: @[u8],
+    scratch_start: u32,
+    scratch_end: u32
+) -> DiDmaOutcome
+    reaches none
+{
+    let pending: bool8 = (di.cr & DI_CR_TSTART) != 0u32;
+    transition pending {
+        false -> DiDmaOutcome::Idle,
+        true -> dispatch_command(di, pi, mem1, disc_image, scratch_start, scratch_end)
+    }
+
+    machine dispatch_command(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        mem1: @mutable [u8],
+        disc_image: @[u8],
+        scratch_start: u32,
+        scratch_end: u32
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        let command_byte: u8 = ((di.cmdbuf[0u64] >> 24u32) & 0xFFu32) as u8;
+        transition {
+            command_byte == DI_CMD_REQUEST_ERROR -> handle_request_error(di, pi),
+            command_byte == DI_CMD_INQUIRY -> handle_inquiry(di, pi, mem1),
+            di.cover_open -> abort_for_cover_open(di, pi),
+            command_byte == DI_CMD_READ -> handle_read_sectors(di, pi, mem1, disc_image, scratch_start, scratch_end),
+            (command_byte == DI_CMD_SEEK) || (command_byte == DI_CMD_STOP_MOTOR) || (command_byte == DI_CMD_AUDIO_STREAM) || (command_byte == DI_CMD_REQUEST_AUDIO_STATUS) || (command_byte == DI_CMD_AUDIO_BUFFER_CONFIG) ->
+                handle_control_cmd(di, pi, command_byte),
+            _ -> handle_unknown_cmd(di, pi, command_byte)
+        }
+    }
+
+    machine handle_request_error(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        let status_code: u32 = match di.cover_open {
+            true -> DI_ERROR_COVER_OPEN,
+            false -> di.last_error_code
+        };
+        di.immbuf = status_code;
+        di.dma_active = false;
+        di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+        di.sr = di.sr | DI_SR_TCINT;
+        di.completed_commands = di.completed_commands +% 1u64;
+        sync_di_irq(@$di, pi);
+        DiDmaOutcome::CompletedErrorStatus { error_code: status_code }
+    }
+
+    machine handle_inquiry(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        mem1: @mutable [u8]
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        let target_addr: u64 = (di.mar & 0x01FF_FFFFu32) as u64;
+        let requested_len: u32 = match di.length == 0u32 {
+            true -> 32u32,
+            false ->
+                match di.length < 32u32 {
+                    true -> di.length,
+                    false -> 32u32
+                }
+        };
+        let inquiry_payload: [u8; 32] = [
+            ((DI_INQUIRY_REVISION_LEVEL >> 8u16) & 0xFFu16) as u8,
+            (DI_INQUIRY_REVISION_LEVEL & 0xFFu16) as u8,
+            ((DI_INQUIRY_DEVICE_CODE >> 8u16) & 0xFFu16) as u8,
+            (DI_INQUIRY_DEVICE_CODE & 0xFFu16) as u8,
+            ((DI_INQUIRY_RELEASE_DATE >> 24u32) & 0xFFu32) as u8,
+            ((DI_INQUIRY_RELEASE_DATE >> 16u32) & 0xFFu32) as u8,
+            ((DI_INQUIRY_RELEASE_DATE >> 8u32) & 0xFFu32) as u8,
+            (DI_INQUIRY_RELEASE_DATE & 0xFFu32) as u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8
+        ];
+        let written: u32 = copy_inquiry_bytes(mem1, @inquiry_payload, target_addr, 0u64, requested_len as u64);
+        di.immbuf = DI_INQUIRY_RELEASE_DATE;
+        di.mar = di.mar +% written;
+        di.length = 0u32;
+        di.dma_active = false;
+        di.dma_aborted = false;
+        di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+        di.sr = di.sr | DI_SR_TCINT;
+        di.completed_commands = di.completed_commands +% 1u64;
+        sync_di_irq(@$di, pi);
+        DiDmaOutcome::CompletedInquiry { bytes_written: written }
+    }
+
+    machine copy_inquiry_bytes(
+        mem1: @mutable [u8],
+        payload: @[u8; 32],
+        mem_base: u64,
+        offset: u64,
+        limit: u64
+    ) -> u32
+        requires offset <= limit && limit <= 32u64
+        terminates by limit - offset
+        reaches none
+    {
+        transition offset < limit {
+            false -> (offset & 0xFFFF_FFFFu64) as u32,
+            true -> write_one_inquiry(mem1, payload, mem_base, offset, limit)
+        }
+    }
+
+    machine write_one_inquiry(
+        mem1: @mutable [u8],
+        payload: @[u8; 32],
+        mem_base: u64,
+        offset: u64,
+        limit: u64
+    ) -> u32
+        requires offset < limit && limit <= 32u64
+        terminates by limit - offset
+        reaches none
+    {
+        let dest_index: u64 = mem_base +% offset;
+        transition dest_index < mem1.length {
+            false -> (offset & 0xFFFF_FFFFu64) as u32,
+            true -> store_and_continue(mem1, payload, mem_base, offset, limit, dest_index)
+        }
+
+        machine store_and_continue(
+            mem1: @mutable [u8],
+            payload: @[u8; 32],
+            mem_base: u64,
+            offset: u64,
+            limit: u64,
+            dest_index: u64
+        ) -> u32
+            requires offset < limit && limit <= 32u64 && dest_index < mem1.length
+            terminates by limit - offset
+            reaches none
+        {
+            mem1[dest_index] = payload[offset];
+            copy_inquiry_bytes(mem1, payload, mem_base, offset + 1u64, limit)
+        }
+    }
+
+    machine abort_for_cover_open(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        di.dma_active = false;
+        di.dma_aborted = true;
+        di.scratch_retry_armed = false;
+        di.pending_retry_ticks = 0u32;
+        di.aborted_dma_count = di.aborted_dma_count +% 1u64;
+        di.last_error_code = DI_ERROR_COVER_OPEN;
+        di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+        di.sr = di.sr | DI_SR_DEINT;
+        sync_di_irq(@$di, pi);
+        DiDmaOutcome::AbortedCoverOpen
+    }
+
+    machine handle_read_sectors(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        mem1: @mutable [u8],
+        disc_image: @[u8],
+        scratch_start: u32,
+        scratch_end: u32
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        let disc_offset: u64 = (di.cmdbuf[1u64] as u64) <<% 2u64;
+        let transfer_len: u64 = di.length as u64;
+        let first_sector: u64 = disc_offset >> DI_SECTOR_SHIFT;
+        let end_byte: u64 = match transfer_len > 0u64 {
+            true -> disc_offset +% (transfer_len - 1u64),
+            false -> disc_offset
+        };
+        let last_sector: u64 = end_byte >> DI_SECTOR_SHIFT;
+        let has_scratch_zone: bool8 = (scratch_start < scratch_end) || ((scratch_start > 0u32) && (scratch_start == scratch_end));
+        let hits_scratch: bool8 = has_scratch_zone && (first_sector <= (scratch_end as u64)) && (last_sector >= (scratch_start as u64));
+
+        transition hits_scratch {
+            true -> check_scratch_retry(di, pi, mem1, disc_image, disc_offset, transfer_len),
+            false -> stream_disc_bytes(di, pi, mem1, disc_image, disc_offset, transfer_len)
+        }
+    }
+
+    machine check_scratch_retry(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        mem1: @mutable [u8],
+        disc_image: @[u8],
+        disc_offset: u64,
+        transfer_len: u64
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        transition di.scratch_retry_armed {
+            false -> arm_scratch_retry(di),
+            true -> tick_scratch_retry(di, pi, mem1, disc_image, disc_offset, transfer_len)
+        }
+    }
+
+    machine arm_scratch_retry(
+        di: @mutable DiState
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        di.scratch_retry_armed = true;
+        di.pending_retry_ticks = DI_SCRATCH_RETRY_TICKS;
+        di.scratch_retries_total = di.scratch_retries_total +% 1u64;
+        DiDmaOutcome::RetryingScratch { remaining_ticks: DI_SCRATCH_RETRY_TICKS }
+    }
+
+    machine tick_scratch_retry(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        mem1: @mutable [u8],
+        disc_image: @[u8],
+        disc_offset: u64,
+        transfer_len: u64
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        transition di.pending_retry_ticks > 1u32 {
+            true -> decrement_retry(di),
+            false -> finish_after_retry(di, pi, mem1, disc_image, disc_offset, transfer_len)
+        }
+
+        machine decrement_retry(
+            di: @mutable DiState
+        ) -> DiDmaOutcome
+            reaches none
+        {
+            di.pending_retry_ticks = di.pending_retry_ticks -% 1u32;
+            di.scratch_retries_total = di.scratch_retries_total +% 1u64;
+            DiDmaOutcome::RetryingScratch { remaining_ticks: di.pending_retry_ticks }
+        }
+
+        machine finish_after_retry(
+            di: @mutable DiState,
+            pi: @mutable |flipper_pi_mi|::PiState,
+            mem1: @mutable [u8],
+            disc_image: @[u8],
+            disc_offset: u64,
+            transfer_len: u64
+        ) -> DiDmaOutcome
+            reaches none
+        {
+            di.scratch_retry_armed = false;
+            di.pending_retry_ticks = 0u32;
+            stream_disc_bytes(di, pi, mem1, disc_image, disc_offset, transfer_len)
+        }
+    }
+
+    machine stream_disc_bytes(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        mem1: @mutable [u8],
+        disc_image: @[u8],
+        disc_offset: u64,
+        transfer_len: u64
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        let dest_base: u64 = (di.mar & 0x01FF_FFFFu32) as u64;
+        let copied: u64 = copy_loop(mem1, disc_image, dest_base, disc_offset, transfer_len, 0u64);
+        let copied_u32: u32 = (copied & 0xFFFF_FFFFu64) as u32;
+        di.mar = di.mar +% copied_u32;
+        di.length = di.length -% copied_u32;
+        di.dma_active = false;
+        di.dma_aborted = false;
+        di.last_error_code = DI_ERROR_OK;
+        di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+        di.sr = di.sr | DI_SR_TCINT;
+        di.total_bytes_streamed = di.total_bytes_streamed +% copied;
+        di.completed_commands = di.completed_commands +% 1u64;
+        di.read_commands_completed = di.read_commands_completed +% 1u64;
+        sync_di_irq(@$di, pi);
+        DiDmaOutcome::CompletedRead {
+            bytes_transferred: copied_u32,
+            disc_offset: (disc_offset & 0xFFFF_FFFFu64) as u32
+        }
+    }
+
+    machine copy_loop(
+        mem1: @mutable [u8],
+        disc_image: @[u8],
+        dest_base: u64,
+        disc_base: u64,
+        total_bytes: u64,
+        cursor: u64
+    ) -> u64
+        requires cursor <= total_bytes
+        terminates by total_bytes - cursor
+        reaches none
+    {
+        transition cursor < total_bytes {
+            false -> cursor,
+            true -> copy_one(mem1, disc_image, dest_base, disc_base, total_bytes, cursor)
+        }
+    }
+
+    machine copy_one(
+        mem1: @mutable [u8],
+        disc_image: @[u8],
+        dest_base: u64,
+        disc_base: u64,
+        total_bytes: u64,
+        cursor: u64
+    ) -> u64
+        requires cursor < total_bytes
+        terminates by total_bytes - cursor
+        reaches none
+    {
+        let dest_index: u64 = dest_base +% cursor;
+        transition dest_index < mem1.length {
+            false -> cursor,
+            true -> write_disc_byte(mem1, disc_image, dest_base, disc_base, total_bytes, cursor, dest_index)
+        }
+    }
+
+    machine write_disc_byte(
+        mem1: @mutable [u8],
+        disc_image: @[u8],
+        dest_base: u64,
+        disc_base: u64,
+        total_bytes: u64,
+        cursor: u64,
+        dest_index: u64
+    ) -> u64
+        requires cursor < total_bytes && dest_index < mem1.length
+        terminates by total_bytes - cursor
+        reaches none
+    {
+        let src_index: u64 = disc_base +% cursor;
+        let byte_value: u8 = read_disc_byte(disc_image, src_index);
+        mem1[dest_index] = byte_value;
+        copy_loop(mem1, disc_image, dest_base, disc_base, total_bytes, cursor + 1u64)
+    }
+
+    machine read_disc_byte(
+        disc_image: @[u8],
+        src_index: u64
+    ) -> u8
+        reaches none
+    {
+        transition src_index < disc_image.length {
+            false -> 0u8,
+            true -> load_byte(disc_image, src_index)
+        }
+
+        machine load_byte(
+            disc_image: @[u8],
+            src_index: u64
+        ) -> u8
+            requires src_index < disc_image.length
+            reaches none
+        {
+            disc_image[src_index]
+        }
+    }
+
+    machine handle_control_cmd(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        command_byte: u8
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        di.immbuf = 0u32;
+        di.dma_active = false;
+        di.dma_aborted = false;
+        di.last_error_code = DI_ERROR_OK;
+        di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+        di.sr = di.sr | DI_SR_TCINT;
+        di.completed_commands = di.completed_commands +% 1u64;
+        sync_di_irq(@$di, pi);
+        DiDmaOutcome::CompletedControl { command_byte: command_byte }
+    }
+
+    machine handle_unknown_cmd(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        command_byte: u8
+    ) -> DiDmaOutcome
+        reaches none
+    {
+        di.dma_active = false;
+        di.dma_aborted = true;
+        di.last_error_code = DI_ERROR_INVALID_COMMAND;
+        di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+        di.sr = di.sr | DI_SR_DEINT;
+        sync_di_irq(@$di, pi);
+        DiDmaOutcome::UnknownCommand { command_byte: command_byte }
+    }
+}
+
+// Service non-read DI commands (`0x12` Inquiry, `0xE0` Request Error, `0xAB` Seek,
+// `0xE1`/`0xE2`/`0xE3`/`0xE4` Audio/Motor control) immediately in pure `reaches none`
+// mode, and yield a structured `DiscReadRequest::ReadSectors` whenever Gekko starts
+// a live `0xA8` Read Disc Sectors DMA so a file-backed host runner can stream
+// directly from `.gcm`/`.iso` into MEM1 without buffering the entire 1.4 GiB disc.
+public machine di_poll_or_service_non_read(
+    di: @mutable DiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    mem1: @mutable [u8]
+) -> DiscReadRequest
+    reaches none
+{
+    let pending: bool8 = (di.cr & DI_CR_TSTART) != 0u32;
+    transition pending {
+        false -> DiscReadRequest::None,
+        true -> inspect_pending_command(di, pi, mem1)
+    }
+
+    machine inspect_pending_command(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        mem1: @mutable [u8]
+    ) -> DiscReadRequest
+        reaches none
+    {
+        let command_byte: u8 = ((di.cmdbuf[0u64] >> 24u32) & 0xFFu32) as u8;
+        let is_read_and_closed: bool8 = (command_byte == DI_CMD_READ) && (!di.cover_open);
+        transition is_read_and_closed {
+            true -> build_read_request(@$di),
+            false -> service_non_read_immediately(di, pi, mem1)
+        }
+    }
+
+    machine build_read_request(
+        di: @DiState
+    ) -> DiscReadRequest
+        reaches none
+    {
+        let disc_offset: u64 = (di.cmdbuf[1u64] as u64) <<% 2u64;
+        let mem1_offset: u64 = (di.mar & 0x01FF_FFFFu32) as u64;
+        DiscReadRequest::ReadSectors {
+            disc_offset: disc_offset,
+            mem1_offset: mem1_offset,
+            byte_length: di.length
+        }
+    }
+
+    machine service_non_read_immediately(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        mem1: @mutable [u8]
+    ) -> DiscReadRequest
+        reaches none
+    {
+        let empty_disc: [u8; 1] = [0u8];
+        _ = di_service_disc_dma(di, pi, mem1, @empty_disc[0..0], 0u32, 0u32);
+        DiscReadRequest::None
+    }
+}
+
+// Complete a file-backed `0xA8` Read Disc Sectors transfer after the host has
+// copied `bytes_transferred` bytes from the optical image into MEM1 at `DIMAR`.
+public machine di_finish_external_read(
+    di: @mutable DiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    bytes_transferred: u32
+)
+    reaches none
+{
+    di.mar = di.mar +% bytes_transferred;
+    let next_len: u32 = match bytes_transferred <= di.length {
+        true -> di.length -% bytes_transferred,
+        false -> 0u32
+    };
+    di.length = next_len;
+    di.dma_active = false;
+    di.dma_aborted = false;
+    di.scratch_retry_armed = false;
+    di.pending_retry_ticks = 0u32;
+    di.last_error_code = DI_ERROR_OK;
+    di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+    di.sr = di.sr | DI_SR_TCINT;
+    di.total_bytes_streamed = di.total_bytes_streamed +% (bytes_transferred as u64);
+    di.completed_commands = di.completed_commands +% 1u64;
+    di.read_commands_completed = di.read_commands_completed +% 1u64;
+    sync_di_irq(@$di, pi);
+}
+
+public machine di_read(
+    di: @DiState,
+    offset: u32
+) -> u32
+    reaches none
+{
+    transition offset {
+        0x00u32 -> di.sr,
+        0x04u32 -> di.cvr,
+        0x08u32 -> di.cmdbuf[0u64],
+        0x0Cu32 -> di.cmdbuf[1u64],
+        0x10u32 -> di.cmdbuf[2u64],
+        0x14u32 -> di.mar,
+        0x18u32 -> di.length,
+        0x1Cu32 -> di.cr,
+        0x20u32 -> di.immbuf,
+        0x24u32 -> di.cfg,
+        _ -> 0u32
+    }
+}
+
+public machine di_write(
+    di: @mutable DiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    di.write_count = di.write_count +% 1u64;
+    transition offset {
+        0x00u32 -> write_sr(di, pi, value),
+        0x04u32 -> write_cvr(di, pi, value),
+        0x08u32 -> write_cmd(di, 0u64, value),
+        0x0Cu32 -> write_cmd(di, 1u64, value),
+        0x10u32 -> write_cmd(di, 2u64, value),
+        0x14u32 -> write_mar(di, value),
+        0x18u32 -> write_length(di, value),
+        0x1Cu32 -> write_cr(di, pi, value),
+        0x20u32 -> write_immbuf(di, value),
+        _ -> {}
+    }
+
+    machine write_sr(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        value: u32
+    )
+        reaches none
+    {
+        let w1c_bits: u32 = value & (DI_SR_DEINT | DI_SR_TCINT | DI_SR_BRKINT);
+        let cleared: u32 = di.sr & (w1c_bits ^ 0xFFFF_FFFFu32);
+        let masks: u32 = value & (DI_SR_DEINTMSK | DI_SR_TCINTMSK | DI_SR_BRKINTMSK);
+        let preserved_status: u32 = cleared & (DI_SR_DEINT | DI_SR_TCINT | DI_SR_BRKINT);
+        let brk_requested: bool8 = (value & DI_SR_BRK) != 0u32;
+        let next_sr: u32 = match brk_requested {
+            true -> preserved_status | masks | DI_SR_BRKINT,
+            false -> preserved_status | masks
+        };
+        di.sr = next_sr;
+        maybe_break_dma(di, brk_requested);
+        sync_di_irq(@$di, pi);
+    }
+
+    machine maybe_break_dma(
+        di: @mutable DiState,
+        brk_requested: bool8
+    )
+        reaches none
+    {
+        transition brk_requested {
+            false -> {},
+            true -> clear_dma_on_break(di)
+        }
+    }
+
+    machine clear_dma_on_break(
+        di: @mutable DiState
+    )
+        reaches none
+    {
+        di.dma_active = false;
+        di.scratch_retry_armed = false;
+        di.pending_retry_ticks = 0u32;
+        di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+    }
+
+    machine write_cvr(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        value: u32
+    )
+        reaches none
+    {
+        let clear_int: u32 = value & DI_CVR_INT;
+        let remaining_int: u32 = (di.cvr & DI_CVR_INT) & (clear_int ^ 0xFFFF_FFFFu32);
+        let mask_bit: u32 = value & DI_CVR_INTMSK;
+        let open_bit: u32 = match di.cover_open {
+            true -> DI_CVR_OPEN,
+            false -> 0u32
+        };
+        di.cvr = open_bit | mask_bit | remaining_int;
+        sync_di_irq(@$di, pi);
+    }
+
+    machine write_cmd(
+        di: @mutable DiState,
+        slot: u64,
+        value: u32
+    )
+        requires slot < 3u64
+        reaches none
+    {
+        di.cmdbuf[slot] = value;
+    }
+
+    machine write_mar(
+        di: @mutable DiState,
+        value: u32
+    )
+        reaches none
+    {
+        di.mar = value & 0x03FF_FFE0u32;
+    }
+
+    machine write_length(
+        di: @mutable DiState,
+        value: u32
+    )
+        reaches none
+    {
+        di.length = value & 0x03FF_FFE0u32;
+    }
+
+    machine write_cr(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        value: u32
+    )
+        reaches none
+    {
+        let start_transfer: bool8 = (value & DI_CR_TSTART) != 0u32;
+        let is_dma: bool8 = (value & DI_CR_DMA) != 0u32;
+        di.cr = value & 0x0000_0007u32;
+        transition start_transfer {
+            false -> {},
+            true -> begin_di_transfer(di, pi, is_dma)
+        }
+    }
+
+    machine begin_di_transfer(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        is_dma: bool8
+    )
+        reaches none
+    {
+        let command_byte: u8 = ((di.cmdbuf[0u64] >> 24u32) & 0xFFu32) as u8;
+        let allowed_while_open: bool8 = (command_byte == DI_CMD_REQUEST_ERROR) || (command_byte == DI_CMD_INQUIRY);
+        transition di.cover_open && (!allowed_while_open) {
+            true -> reject_cover_open(di, pi),
+            false -> activate_transfer(di, is_dma)
+        }
+    }
+
+    machine reject_cover_open(
+        di: @mutable DiState,
+        pi: @mutable |flipper_pi_mi|::PiState
+    )
+        reaches none
+    {
+        di.dma_active = false;
+        di.dma_aborted = true;
+        di.scratch_retry_armed = false;
+        di.pending_retry_ticks = 0u32;
+        di.aborted_dma_count = di.aborted_dma_count +% 1u64;
+        di.last_error_code = DI_ERROR_COVER_OPEN;
+        di.cr = di.cr & (DI_CR_TSTART ^ 0xFFFF_FFFFu32);
+        di.sr = di.sr | DI_SR_DEINT;
+        sync_di_irq(@$di, pi);
+    }
+
+    machine activate_transfer(
+        di: @mutable DiState,
+        is_dma: bool8
+    )
+        reaches none
+    {
+        di.dma_aborted = false;
+        di.scratch_retry_armed = false;
+        di.pending_retry_ticks = 0u32;
+        di.dma_active = is_dma;
+    }
+
+    machine write_immbuf(
+        di: @mutable DiState,
+        value: u32
+    )
+        reaches none
+    {
+        di.immbuf = value;
+    }
+}

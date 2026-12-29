@@ -1,0 +1,879 @@
+// Flipper GX Embedded Framebuffer (EFB) CPU Peek/Poke (`0xC800_0000..0xC8FF_FFFF`)
+// and Live EFB Pixel/Z Cache (`reaches none`).
+//
+// Decodes authentic GameCube Flipper EFB CPU addresses:
+//   - `0x0800_0000..0x083F_FFFF` (virtual `0xC800_0000`): EFB Color (`0xAARRGGBB`)
+//   - `0x0840_0000..0x087F_FFFF` (virtual `0xC840_0000`): EFB Depth (`0x00ZZ_ZZZZ`)
+//   - `x = (offset >> 2) & 0x3FF`, `y = (offset >> 12) & 0x3FF`
+//
+// Respects `BP 0x43` (`PE_CONTROL`: `RGB8_Z24`, `RGBA6_Z24`, `RGB565_Z16`, `3e21` Z)
+// and `PE_ALPHA_READ` (`0xCC00_1008`: `00`, `FF`, or live alpha).
+use domains.omg as gc_domains;
+use gx/memory/bp.omg as gx_bp;
+use gx/pipeline/tev.omg as gx_tev;
+
+public const GX_EFB_PEEK_CACHE_SLOTS: u64 = 256u64;
+public const GX_EFB_Z_WINDOW_BIT: u32 = 0x0040_0000u32;
+
+// ---------------------------------------------------------------------------
+// Authentic Flipper PE EFB Formats (`BP 0x43`) & Floating-Point Z (`3e21`/`3e13`)
+// ---------------------------------------------------------------------------
+
+public machine efb_encode_z24_3e21(
+    linear_z24: u32
+) -> u32
+    reaches none
+{
+    let masked_z24: u32 = linear_z24 & |gx_tev|::GX_MAX_Z24;
+    transition {
+        (masked_z24 & 0x80_0000u32) == 0u32 -> (masked_z24 >> 2u32) & 0x1F_FFFFu32,
+        (masked_z24 & 0x40_0000u32) == 0u32 -> (1u32 <<% 21u32) | ((masked_z24 >> 1u32) & 0x1F_FFFFu32),
+        (masked_z24 & 0x20_0000u32) == 0u32 -> (2u32 <<% 21u32) | (masked_z24 & 0x1F_FFFFu32),
+        (masked_z24 & 0x10_0000u32) == 0u32 -> (3u32 <<% 21u32) | ((masked_z24 & 0x0F_FFFFu32) <<% 1u32),
+        (masked_z24 & 0x08_0000u32) == 0u32 -> (4u32 <<% 21u32) | ((masked_z24 & 0x07_FFFFu32) <<% 2u32),
+        (masked_z24 & 0x04_0000u32) == 0u32 -> (5u32 <<% 21u32) | ((masked_z24 & 0x03_FFFFu32) <<% 3u32),
+        (masked_z24 & 0x02_0000u32) == 0u32 -> (6u32 <<% 21u32) | ((masked_z24 & 0x01_FFFFu32) <<% 4u32),
+        _ -> (7u32 <<% 21u32) | ((masked_z24 & 0x01_FFFFu32) <<% 4u32) | 0xFu32
+    }
+}
+
+public machine efb_decode_z24_3e21(
+    float_z24: u32
+) -> u32
+    reaches none
+{
+    let exp: u32 = (float_z24 >> 21u32) & 0x7u32;
+    let mant: u32 = float_z24 & 0x1F_FFFFu32;
+    transition exp {
+        0u32 -> (mant <<% 2u32) & |gx_tev|::GX_MAX_Z24,
+        1u32 -> (0x80_0000u32 | (mant <<% 1u32)) & |gx_tev|::GX_MAX_Z24,
+        2u32 -> (0xC0_0000u32 | mant) & |gx_tev|::GX_MAX_Z24,
+        3u32 -> (0xE0_0000u32 | (mant >> 1u32)) & |gx_tev|::GX_MAX_Z24,
+        4u32 -> (0xF0_0000u32 | (mant >> 2u32)) & |gx_tev|::GX_MAX_Z24,
+        5u32 -> (0xF8_0000u32 | (mant >> 3u32)) & |gx_tev|::GX_MAX_Z24,
+        6u32 -> (0xFC_0000u32 | (mant >> 4u32)) & |gx_tev|::GX_MAX_Z24,
+        _ -> (0xFE_0000u32 | (mant >> 4u32)) & |gx_tev|::GX_MAX_Z24
+    }
+}
+
+public machine efb_quantize_z_by_control(
+    pe_control: u32,
+    linear_z24: u32
+) -> u32
+    reaches none
+{
+    let pixel_fmt: u32 = pe_control & 0x7u32;
+    let z_fmt: u32 = (pe_control >> 3u32) & 0x7u32;
+    let z24: u32 = linear_z24 & |gx_tev|::GX_MAX_Z24;
+    let encoded_3e21: u32 = efb_encode_z24_3e21(z24);
+    transition {
+        pixel_fmt == |gx_tev|::GX_PF_RGB565_Z16 -> quantize_z16(z24, z_fmt),
+        z_fmt != 0u32 -> efb_decode_z24_3e21(encoded_3e21),
+        _ -> z24
+    }
+
+    machine quantize_z16(
+        z24: u32,
+        z_fmt: u32
+    ) -> u32
+        reaches none
+    {
+        let top16: u32 = z24 & 0x00FF_FF00u32;
+        let float_z: u32 = efb_decode_z24_3e21(efb_encode_z24_3e21(z24) & 0x00FF_FF00u32);
+        transition z_fmt != 0u32 {
+            true -> float_z,
+            false -> top16
+        }
+    }
+}
+
+public machine efb_quantize_color_by_control(
+    pe_control: u32,
+    rgbx: u32
+) -> u32
+    reaches none
+{
+    let pixel_fmt: u32 = pe_control & 0x7u32;
+    transition pixel_fmt {
+        1u32 -> quantize_rgba6(rgbx),
+        2u32 -> quantize_rgb565(rgbx),
+        _ -> rgbx
+    }
+
+    machine trunc_6(
+        ch: u32
+    ) -> u8
+        reaches none
+    {
+        let c6: u32 = (ch >> 2u32) & 0x3Fu32;
+        (((c6 <<% 2u32) | (c6 >> 4u32)) & 0xFFu32) as u8
+    }
+
+    machine trunc_5(
+        ch: u32
+    ) -> u8
+        reaches none
+    {
+        let c5: u32 = (ch >> 3u32) & 0x1Fu32;
+        (((c5 <<% 3u32) | (c5 >> 2u32)) & 0xFFu32) as u8
+    }
+
+    machine quantize_rgba6(
+        rgbx: u32
+    ) -> u32
+        reaches none
+    {
+        |gx_tev|::tev_pack_rgbx8888(
+            trunc_6(|gx_tev|::tev_unpack_red(rgbx)),
+            trunc_6(|gx_tev|::tev_unpack_green(rgbx)),
+            trunc_6(|gx_tev|::tev_unpack_blue(rgbx)),
+            trunc_6(|gx_tev|::tev_unpack_alpha(rgbx))
+        )
+    }
+
+    machine quantize_rgb565(
+        rgbx: u32
+    ) -> u32
+        reaches none
+    {
+        |gx_tev|::tev_pack_rgbx8888(
+            trunc_5(|gx_tev|::tev_unpack_red(rgbx)),
+            trunc_6(|gx_tev|::tev_unpack_green(rgbx)),
+            trunc_5(|gx_tev|::tev_unpack_blue(rgbx)),
+            0xFFu8
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EFB Clear & EFB -> XFB Copy Buffer Operations (`BP 0x4F..0x52`)
+// ---------------------------------------------------------------------------
+
+machine fill_u32_slice(
+    buf: @mutable [u32],
+    pixel_index: u64,
+    limit: u64,
+    fill_value: u32
+)
+    requires pixel_index <= limit && limit <= buf.length
+    terminates by limit - pixel_index
+    reaches none
+{
+    transition pixel_index < limit {
+        false -> {},
+        true -> write_and_next(buf, pixel_index, limit, fill_value)
+    }
+
+    machine write_and_next(
+        buf: @mutable [u32],
+        pixel_index: u64,
+        limit: u64,
+        fill_value: u32
+    )
+        requires pixel_index < limit && limit <= buf.length
+        terminates by limit - pixel_index
+        reaches none
+    {
+        buf[pixel_index] = fill_value;
+        fill_u32_slice(buf, pixel_index + 1u64, limit, fill_value);
+    }
+}
+
+public machine efb_clear_buffers(
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    width: u32,
+    height: u32,
+    clear_rgbx: u32,
+    clear_z24: u32
+) -> u64
+    reaches none
+{
+    let pixel_count: u64 = (width as u64) *% (height as u64);
+    let color_limit: u64 = match pixel_count < efb_color.length {
+        true -> pixel_count,
+        false -> efb_color.length
+    };
+    let z_limit: u64 = match pixel_count < efb_z.length {
+        true -> pixel_count,
+        false -> efb_z.length
+    };
+    fill_u32_slice(efb_color, 0u64, color_limit, clear_rgbx);
+    fill_u32_slice(efb_z, 0u64, z_limit, clear_z24 & |gx_tev|::GX_MAX_Z24);
+    color_limit
+}
+
+public machine efb_copy_to_xfb(
+    efb_color: @[u32],
+    xfb_out: @mutable [u32],
+    width: u32,
+    height: u32
+) -> u64
+    reaches none
+{
+    let pixel_count: u64 = (width as u64) *% (height as u64);
+    let min_src: u64 = match pixel_count < efb_color.length {
+        true -> pixel_count,
+        false -> efb_color.length
+    };
+    let copy_limit: u64 = match min_src < xfb_out.length {
+        true -> min_src,
+        false -> xfb_out.length
+    };
+    transition (copy_limit <= efb_color.length) && (copy_limit <= xfb_out.length) {
+        false -> 0u64,
+        true -> run_copy(efb_color, xfb_out, copy_limit)
+    }
+
+    machine run_copy(
+        src: @[u32],
+        dst: @mutable [u32],
+        limit: u64
+    ) -> u64
+        requires limit <= src.length && limit <= dst.length
+        reaches none
+    {
+        copy_loop(src, dst, 0u64, limit);
+        limit
+    }
+
+    machine copy_loop(
+        src: @[u32],
+        dst: @mutable [u32],
+        pixel_index: u64,
+        limit: u64
+    )
+        requires pixel_index <= limit && limit <= src.length && limit <= dst.length
+        terminates by limit - pixel_index
+        reaches none
+    {
+        transition pixel_index < limit {
+            false -> {},
+            true -> copy_one(src, dst, pixel_index, limit)
+        }
+
+        machine copy_one(
+            src: @[u32],
+            dst: @mutable [u32],
+            pixel_index: u64,
+            limit: u64
+        )
+            requires pixel_index < limit && limit <= src.length && limit <= dst.length
+            terminates by limit - pixel_index
+            reaches none
+        {
+            dst[pixel_index] = src[pixel_index];
+            copy_loop(src, dst, pixel_index + 1u64, limit);
+        }
+    }
+}
+
+public machine gx_execute_copy_trigger(
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    xfb_out: @mutable [u32],
+    width: u32,
+    height: u32,
+    clear_rgbx: u32,
+    clear_z24: u32,
+    clear_efb: bool8,
+    copy_to_xfb: bool8
+)
+    reaches none
+{
+    maybe_copy(efb_color, xfb_out, width, height, copy_to_xfb);
+    maybe_clear(efb_color, efb_z, width, height, clear_rgbx, clear_z24, clear_efb);
+
+    machine maybe_copy(
+        efb_color: @mutable [u32],
+        xfb_out: @mutable [u32],
+        width: u32,
+        height: u32,
+        should_copy: bool8
+    )
+        reaches none
+    {
+        transition should_copy {
+            false -> {},
+            true -> do_copy(efb_color, xfb_out, width, height)
+        }
+
+        machine do_copy(
+            efb_color: @mutable [u32],
+            xfb_out: @mutable [u32],
+            width: u32,
+            height: u32
+        )
+            reaches none
+        {
+            _ = efb_copy_to_xfb(@$efb_color, xfb_out, width, height);
+        }
+    }
+
+    machine maybe_clear(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        width: u32,
+        height: u32,
+        clear_rgbx: u32,
+        clear_z24: u32,
+        should_clear: bool8
+    )
+        reaches none
+    {
+        transition should_clear {
+            false -> {},
+            true -> do_clear(efb_color, efb_z, width, height, clear_rgbx, clear_z24)
+        }
+
+        machine do_clear(
+            efb_color: @mutable [u32],
+            efb_z: @mutable [u32],
+            width: u32,
+            height: u32,
+            clear_rgbx: u32,
+            clear_z24: u32
+        )
+            reaches none
+        {
+            _ = efb_clear_buffers(efb_color, efb_z, width, height, clear_rgbx, clear_z24);
+        }
+    }
+}
+
+public data GxEfbPeekCache [copy] {
+    tags: [u32; 256];
+    colors_rgbx: [u32; 256];
+    depths_z24: [u32; 256];
+    bg_color_rgbx: u32;
+    bg_depth_z24: u32;
+    bg_valid: bool8;
+    live_width: u32;
+    live_height: u32;
+    peek_count: u64;
+    poke_count: u64;
+}
+
+public data GxEfbPokeDecoded [copy] {
+    is_z: bool8;
+    coord_x: u16;
+    coord_y: u16;
+    value_internal: u32;
+}
+
+public machine create_gx_efb_peek_cache(
+) -> GxEfbPeekCache
+    reaches none
+{
+    GxEfbPeekCache {
+        bg_color_rgbx: 0x0000_00FFu32,
+        bg_depth_z24: |gx_tev|::GX_MAX_Z24,
+        bg_valid: false,
+        live_width: 640u32,
+        live_height: 480u32,
+        peek_count: 0u64,
+        poke_count: 0u64,
+        ..
+    }
+}
+
+public machine efb_argb_to_rgbx(
+    argb: u32
+) -> u32
+    reaches none
+{
+    let alpha: u32 = (argb >> 24u32) & 0xFFu32;
+    let rgb: u32 = argb & 0x00FF_FFFFu32;
+    (rgb <<% 8u32) | alpha
+}
+
+public machine efb_rgbx_to_argb(
+    rgbx: u32
+) -> u32
+    reaches none
+{
+    let alpha: u32 = rgbx & 0xFFu32;
+    let rgb: u32 = (rgbx >> 8u32) & 0x00FF_FFFFu32;
+    (alpha <<% 24u32) | rgb
+}
+
+public machine efb_apply_alpha_read_argb(
+    pe: @|gx_bp|::PeState,
+    argb: u32
+) -> u32
+    reaches none
+{
+    transition pe.alpha_read_written {
+        false -> argb,
+        true -> apply_mode(pe.alpha_read & 0x3u16, argb)
+    }
+
+    machine apply_mode(
+        mode: u16,
+        argb: u32
+    ) -> u32
+        reaches none
+    {
+        let rgb: u32 = argb & 0x00FF_FFFFu32;
+        transition mode {
+            0u16 -> rgb,
+            1u16 -> 0xFF00_0000u32 | rgb,
+            _ -> argb
+        }
+    }
+}
+
+machine efb_cache_slot(
+    coord_x: u32,
+    coord_y: u32
+) -> u64
+    ensures result < GX_EFB_PEEK_CACHE_SLOTS
+    reaches none
+{
+    (((coord_y *% 37u32) +% coord_x) & 0xFFu32) as u64
+}
+
+machine efb_cache_tag(
+    coord_x: u32,
+    coord_y: u32
+) -> u32
+    reaches none
+{
+    0x8000_0000u32 | ((coord_y & 0x03FFu32) <<% 10u32) | (coord_x & 0x03FFu32)
+}
+
+public machine gx_efb_cache_clear(
+    cache: @mutable GxEfbPeekCache,
+    clear_rgbx: u32,
+    clear_z24: u32
+)
+    reaches none
+{
+    clear_slots(cache, 0u64);
+    cache.bg_color_rgbx = clear_rgbx;
+    cache.bg_depth_z24 = clear_z24 & |gx_tev|::GX_MAX_Z24;
+    cache.bg_valid = true;
+
+    machine clear_slots(
+        cache: @mutable GxEfbPeekCache,
+        slot_idx: u64
+    )
+        requires slot_idx <= GX_EFB_PEEK_CACHE_SLOTS
+        terminates by GX_EFB_PEEK_CACHE_SLOTS - slot_idx
+        reaches none
+    {
+        transition slot_idx < GX_EFB_PEEK_CACHE_SLOTS {
+            false -> {},
+            true -> zero_one(cache, slot_idx)
+        }
+    }
+
+    machine zero_one(
+        cache: @mutable GxEfbPeekCache,
+        slot_idx: u64
+    )
+        requires slot_idx < GX_EFB_PEEK_CACHE_SLOTS
+        terminates by GX_EFB_PEEK_CACHE_SLOTS - slot_idx
+        reaches none
+    {
+        cache.tags[slot_idx] = 0u32;
+        clear_slots(cache, slot_idx + 1u64);
+    }
+}
+
+public machine gx_efb_cache_store_pixel(
+    cache: @mutable GxEfbPeekCache,
+    coord_x: u32,
+    coord_y: u32,
+    color_rgbx: u32,
+    write_color: bool8,
+    depth_z24: u32,
+    write_z: bool8
+)
+    reaches none
+{
+    let slot: u64 = efb_cache_slot(coord_x, coord_y);
+    let tag: u32 = efb_cache_tag(coord_x, coord_y);
+    let prev_hit: bool8 = cache.tags[slot] == tag;
+    let base_color: u32 = match prev_hit {
+        true -> cache.colors_rgbx[slot],
+        false -> cache.bg_color_rgbx
+    };
+    let base_z: u32 = match prev_hit {
+        true -> cache.depths_z24[slot],
+        false -> cache.bg_depth_z24
+    };
+    cache.tags[slot] = tag;
+    cache.colors_rgbx[slot] = match write_color {
+        true -> color_rgbx,
+        false -> base_color
+    };
+    cache.depths_z24[slot] = match write_z {
+        true -> depth_z24 & |gx_tev|::GX_MAX_Z24,
+        false -> base_z
+    };
+}
+
+// Sync a live rasterized `efb_color`/`efb_z` rectangular region into `GxEfbPeekCache`
+// so subsequent Gekko `0xC800_0000` / `0xC840_0000` EFB peeks read exact live pixels!
+public machine gx_efb_sync_box_to_peek_cache(
+    cache: @mutable GxEfbPeekCache,
+    efb_color: @[u32],
+    efb_z: @[u32],
+    width: u32,
+    height: u32,
+    min_x: u16,
+    max_x: u16,
+    min_y: u16,
+    max_y: u16
+)
+    reaches none
+{
+    cache.live_width = width;
+    cache.live_height = height;
+    let w_u64: u64 = width as u64;
+    let h_u64: u64 = height as u64;
+    let x0: u64 = min_x as u64;
+    let y0: u64 = min_y as u64;
+    let x1_raw: u64 = (max_x as u64) +% 1u64;
+    let y1_raw: u64 = (max_y as u64) +% 1u64;
+    let x1: u64 = match x1_raw <= w_u64 {
+        true -> x1_raw,
+        false -> w_u64
+    };
+    let y1: u64 = match y1_raw <= h_u64 {
+        true -> y1_raw,
+        false -> h_u64
+    };
+    let area: u64 = match (x0 < x1) && (y0 < y1) {
+        true -> (x1 - x0) *% (y1 - y0),
+        false -> 0u64
+    };
+    // Sync full small regions (<= 256 pixels) or key corners + center of larger triangles.
+    transition {
+        area == 0u64 -> {},
+        area <= 256u64 -> sync_rows(cache, efb_color, efb_z, w_u64, x0, x1, y0, y1),
+        _ -> sync_samples(cache, efb_color, efb_z, w_u64, x0, x1 - 1u64, y0, y1 - 1u64)
+    }
+
+    machine read_slice_u32(
+        buf: @[u32],
+        index: u64,
+        fallback: u32
+    ) -> u32
+        reaches none
+    {
+        transition index < buf.length {
+            false -> fallback,
+            true -> load_u32(buf, index)
+        }
+
+        machine load_u32(
+            buf: @[u32],
+            index: u64
+        ) -> u32
+            requires index < buf.length
+            reaches none
+        {
+            buf[index]
+        }
+    }
+
+    machine sync_one_xy(
+        cache: @mutable GxEfbPeekCache,
+        efb_color: @[u32],
+        efb_z: @[u32],
+        stride_w: u64,
+        px: u64,
+        py: u64
+    )
+        reaches none
+    {
+        let pixel_index: u64 = (py *% stride_w) +% px;
+        let color_rgbx: u32 = read_slice_u32(efb_color, pixel_index, cache.bg_color_rgbx);
+        let depth_z24: u32 = read_slice_u32(efb_z, pixel_index, cache.bg_depth_z24);
+        gx_efb_cache_store_pixel(cache, (px & 0xFFFFu64) as u32, (py & 0xFFFFu64) as u32, color_rgbx, true, depth_z24, true);
+    }
+
+    machine sync_samples(
+        cache: @mutable GxEfbPeekCache,
+        efb_color: @[u32],
+        efb_z: @[u32],
+        stride_w: u64,
+        x0: u64,
+        x1: u64,
+        y0: u64,
+        y1: u64
+    )
+        reaches none
+    {
+        let cx: u64 = (x0 +% x1) >> 1u64;
+        let cy: u64 = (y0 +% y1) >> 1u64;
+        sync_one_xy(cache, efb_color, efb_z, stride_w, x0, y0);
+        sync_one_xy(cache, efb_color, efb_z, stride_w, x1, y0);
+        sync_one_xy(cache, efb_color, efb_z, stride_w, x0, y1);
+        sync_one_xy(cache, efb_color, efb_z, stride_w, x1, y1);
+        sync_one_xy(cache, efb_color, efb_z, stride_w, cx, cy);
+    }
+
+    machine sync_rows(
+        cache: @mutable GxEfbPeekCache,
+        efb_color: @[u32],
+        efb_z: @[u32],
+        stride_w: u64,
+        x0: u64,
+        x1: u64,
+        cur_y: u64,
+        end_y: u64
+    )
+        requires x0 <= x1 && cur_y <= end_y
+        terminates by end_y - cur_y
+        reaches none
+    {
+        transition cur_y < end_y {
+            false -> {},
+            true -> sync_row_cols(cache, efb_color, efb_z, stride_w, x0, x1, cur_y, end_y)
+        }
+    }
+
+    machine sync_row_cols(
+        cache: @mutable GxEfbPeekCache,
+        efb_color: @[u32],
+        efb_z: @[u32],
+        stride_w: u64,
+        x0: u64,
+        x1: u64,
+        cur_y: u64,
+        end_y: u64
+    )
+        requires x0 <= x1 && cur_y < end_y
+        terminates by end_y - cur_y
+        reaches none
+    {
+        sync_cols(cache, efb_color, efb_z, stride_w, x0, x1, cur_y);
+        sync_rows(cache, efb_color, efb_z, stride_w, x0, x1, cur_y + 1u64, end_y);
+    }
+
+    machine sync_cols(
+        cache: @mutable GxEfbPeekCache,
+        efb_color: @[u32],
+        efb_z: @[u32],
+        stride_w: u64,
+        cur_x: u64,
+        end_x: u64,
+        cur_y: u64
+    )
+        requires cur_x <= end_x
+        terminates by end_x - cur_x
+        reaches none
+    {
+        transition cur_x < end_x {
+            false -> {},
+            true -> step_col(cache, efb_color, efb_z, stride_w, cur_x, end_x, cur_y)
+        }
+    }
+
+    machine step_col(
+        cache: @mutable GxEfbPeekCache,
+        efb_color: @[u32],
+        efb_z: @[u32],
+        stride_w: u64,
+        cur_x: u64,
+        end_x: u64,
+        cur_y: u64
+    )
+        requires cur_x < end_x
+        terminates by end_x - cur_x
+        reaches none
+    {
+        sync_one_xy(cache, efb_color, efb_z, stride_w, cur_x, cur_y);
+        sync_cols(cache, efb_color, efb_z, stride_w, cur_x + 1u64, end_x, cur_y);
+    }
+}
+
+// Handle a Gekko CPU EFB Peek read at `efb_offset` (`address - 0x0800_0000`).
+// Returns a big-endian 32-bit word (`0xAARRGGBB` for Color, `0x00ZZ_ZZZZ` for Depth Z).
+public machine gx_efb_cpu_peek_word(
+    cache: @mutable GxEfbPeekCache,
+    pe: @|gx_bp|::PeState,
+    pe_control: u32,
+    efb_bytes: @[u8],
+    efb_offset: u32
+) -> u32
+    reaches none
+{
+    cache.peek_count = cache.peek_count +% 1u64;
+    let is_z: bool8 = (efb_offset & GX_EFB_Z_WINDOW_BIT) != 0u32;
+    let coord_x: u32 = (efb_offset >> 2u32) & 0x03FFu32;
+    let coord_y: u32 = (efb_offset >> 12u32) & 0x03FFu32;
+    let slot: u64 = efb_cache_slot(coord_x, coord_y);
+    let tag: u32 = efb_cache_tag(coord_x, coord_y);
+    let hit: bool8 = cache.tags[slot] == tag;
+    transition is_z {
+        true -> peek_z(cache, pe_control, slot, hit),
+        false -> peek_color(cache, pe, pe_control, efb_bytes, efb_offset, slot, hit)
+    }
+
+    machine peek_z(
+        cache: @GxEfbPeekCache,
+        pe_control: u32,
+        slot: u64,
+        hit: bool8
+    ) -> u32
+        requires slot < GX_EFB_PEEK_CACHE_SLOTS
+        reaches none
+    {
+        let raw_z: u32 = match hit {
+            true -> cache.depths_z24[slot],
+            false -> cache.bg_depth_z24
+        };
+        efb_quantize_z_by_control(pe_control, raw_z)
+    }
+
+    machine read_efb_be32(
+        efb_bytes: @[u8],
+        byte_off: u64
+    ) -> u32
+        reaches none
+    {
+        let fits: bool8 = (efb_bytes.length >= 4u64) && (byte_off <= efb_bytes.length - 4u64);
+        transition fits {
+            false -> 0u32,
+            true -> load_be32(efb_bytes, byte_off)
+        }
+
+        machine load_be32(
+            efb_bytes: @[u8],
+            byte_off: u64
+        ) -> u32
+            requires efb_bytes.length >= 4u64 && byte_off <= efb_bytes.length - 4u64
+            reaches none
+        {
+            ((efb_bytes[byte_off] as u32) <<% 24u32) | ((efb_bytes[byte_off + 1u64] as u32) <<% 16u32) | ((efb_bytes[byte_off + 2u64] as u32) <<% 8u32) | (efb_bytes[byte_off + 3u64] as u32)
+        }
+    }
+
+    machine peek_color(
+        cache: @GxEfbPeekCache,
+        pe: @|gx_bp|::PeState,
+        pe_control: u32,
+        efb_bytes: @[u8],
+        efb_offset: u32,
+        slot: u64,
+        hit: bool8
+    ) -> u32
+        requires slot < GX_EFB_PEEK_CACHE_SLOTS
+        reaches none
+    {
+        let aligned_off: u64 = (efb_offset & 0x003F_FFFCu32) as u64;
+        let has_raw_slice: bool8 = (efb_bytes.length >= 4u64) && (aligned_off <= efb_bytes.length - 4u64);
+        let raw_rgbx: u32 = match hit {
+            true -> cache.colors_rgbx[slot],
+            false ->
+                match cache.bg_valid {
+                    true -> cache.bg_color_rgbx,
+                    false ->
+                        match has_raw_slice {
+                            true -> efb_argb_to_rgbx(read_efb_be32(efb_bytes, aligned_off)),
+                            false -> 0x0000_00FFu32
+                        }
+                }
+        };
+        let quantized_rgbx: u32 = efb_quantize_color_by_control(pe_control, raw_rgbx);
+        efb_apply_alpha_read_argb(pe, efb_rgbx_to_argb(quantized_rgbx))
+    }
+}
+
+// Handle a Gekko CPU EFB Poke write at `efb_offset` (`address - 0x0800_0000`).
+// Updates `GxEfbPeekCache` (and `efb_bytes` if in bounds) and returns decoded poke coordinates
+// so `FlipperGx` can enqueue a live `efb_color`/`efb_z` update.
+public machine gx_efb_cpu_poke_word(
+    cache: @mutable GxEfbPeekCache,
+    pe_control: u32,
+    efb_bytes: @mutable [u8],
+    efb_offset: u32,
+    word_val: u32
+) -> GxEfbPokeDecoded
+    reaches none
+{
+    cache.poke_count = cache.poke_count +% 1u64;
+    let is_z: bool8 = (efb_offset & GX_EFB_Z_WINDOW_BIT) != 0u32;
+    let coord_x: u32 = (efb_offset >> 2u32) & 0x03FFu32;
+    let coord_y: u32 = (efb_offset >> 12u32) & 0x03FFu32;
+    transition is_z {
+        true -> poke_z(cache, pe_control, coord_x, coord_y, word_val),
+        false -> poke_color(cache, pe_control, efb_bytes, efb_offset, coord_x, coord_y, word_val)
+    }
+
+    machine poke_z(
+        cache: @mutable GxEfbPeekCache,
+        pe_control: u32,
+        coord_x: u32,
+        coord_y: u32,
+        word_val: u32
+    ) -> GxEfbPokeDecoded
+        requires coord_x in |gc_domains|::EfbX && coord_y in |gc_domains|::EfbY
+        reaches none
+    {
+        let quantized_z: u32 = efb_quantize_z_by_control(pe_control, word_val & |gx_tev|::GX_MAX_Z24);
+        gx_efb_cache_store_pixel(cache, coord_x, coord_y, 0u32, false, quantized_z, true);
+        GxEfbPokeDecoded {
+            is_z: true,
+            coord_x: coord_x as u16,
+            coord_y: coord_y as u16,
+            value_internal: quantized_z
+        }
+    }
+
+    machine write_efb_be32(
+        efb_bytes: @mutable [u8],
+        byte_off: u64,
+        word_val: u32
+    )
+        reaches none
+    {
+        let fits: bool8 = (efb_bytes.length >= 4u64) && (byte_off <= efb_bytes.length - 4u64);
+        transition fits {
+            false -> {},
+            true -> store_be32(efb_bytes, byte_off, word_val)
+        }
+
+        machine store_be32(
+            efb_bytes: @mutable [u8],
+            byte_off: u64,
+            word_val: u32
+        )
+            requires efb_bytes.length >= 4u64 && byte_off <= efb_bytes.length - 4u64
+            reaches none
+        {
+            efb_bytes[byte_off] = ((word_val >> 24u32) & 0xFFu32) as u8;
+            efb_bytes[byte_off + 1u64] = ((word_val >> 16u32) & 0xFFu32) as u8;
+            efb_bytes[byte_off + 2u64] = ((word_val >> 8u32) & 0xFFu32) as u8;
+            efb_bytes[byte_off + 3u64] = (word_val & 0xFFu32) as u8;
+        }
+    }
+
+    machine poke_color(
+        cache: @mutable GxEfbPeekCache,
+        pe_control: u32,
+        efb_bytes: @mutable [u8],
+        efb_offset: u32,
+        coord_x: u32,
+        coord_y: u32,
+        word_val: u32
+    ) -> GxEfbPokeDecoded
+        requires coord_x in |gc_domains|::EfbX && coord_y in |gc_domains|::EfbY
+        reaches none
+    {
+        let quantized_rgbx: u32 = efb_quantize_color_by_control(pe_control, efb_argb_to_rgbx(word_val));
+        let quantized_argb: u32 = efb_rgbx_to_argb(quantized_rgbx);
+        write_efb_be32(efb_bytes, (efb_offset & 0x003F_FFFCu32) as u64, quantized_argb);
+        gx_efb_cache_store_pixel(cache, coord_x, coord_y, quantized_rgbx, true, 0u32, false);
+        GxEfbPokeDecoded {
+            is_z: false,
+            coord_x: coord_x as u16,
+            coord_y: coord_y as u16,
+            value_internal: quantized_rgbx
+        }
+    }
+}

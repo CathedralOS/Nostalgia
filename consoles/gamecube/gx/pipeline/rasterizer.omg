@@ -1,0 +1,1038 @@
+// Flipper GX Software Edge-Function Triangle Rasterizer Engine (eaches none).
+//
+// Renders direct, clip-space, and XF-transformed GX primitives into RGBX8888 EFB
+// color and 24-bit Z-buffer slices with interpolated UV/color, 16-stage integer TEV,
+// live MEM1 block-tiled texture sampling, Z-compare, Alpha Test, PE Alpha Blending,
+// and PE_BBOX tracking. Shared types & BP constants live in gx/rasterizer.omg.
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/float/float_operations.omg as float_ops;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {silicon_core}/domains.omg as core_domains;
+use domains.omg as gc_domains;
+use gx/rasterizer.omg as gx_raster_types;
+use gx/memory/efb.omg as gx_efb;
+use gx/pipeline/tev.omg as gx_tev;
+
+// ---------------------------------------------------------------------------
+// Deterministic IEEE-754 f32 bit decoders & legacy direct vertex decoding
+// ---------------------------------------------------------------------------
+
+machine sat_f64_to_i32(
+    value: f64
+) -> i32
+    reaches none
+{
+    let sat_val: i32 in |numeric_policy|::Saturating = |float_ops|::I32::from_f64(value);
+    sat_val as - |numeric_policy|::Saturating
+}
+
+public machine decode_f32_bits_to_screen_i32(
+    bits: u32
+) -> i32
+    reaches none
+{
+    let val64: f64 = |float_ops|::F64::from_f32(|float|::from_bits(bits));
+    let raw_i32: i32 = sat_f64_to_i32(val64);
+    transition {
+        raw_i32 < -16384i32 -> -16384i32,
+        raw_i32 > 16384i32 -> 16384i32,
+        _ -> raw_i32
+    }
+}
+
+public machine decode_f32_bits_to_fixed16(
+    bits: u32
+) -> i32
+    reaches none
+{
+    let val64: f64 = |float_ops|::F64::from_f32(|float|::from_bits(bits));
+    let raw_i32: i32 = sat_f64_to_i32(val64 * 65536.0);
+    transition {
+        raw_i32 < -1048576i32 -> -1048576i32,
+        raw_i32 > 1048576i32 -> 1048576i32,
+        _ -> raw_i32
+    }
+}
+
+public machine decode_f32_bits_to_z24(
+    bits: u32
+) -> u32
+    reaches none
+{
+    let val64: f64 = |float_ops|::F64::from_f32(|float|::from_bits(bits));
+    let sat_z: i32 = sat_f64_to_i32(val64 * 16777215.0);
+    let scaled_z: u32 = match sat_z <= 0i32 {
+        true -> 0u32,
+        false -> (sat_z as u32) & |gx_tev|::GX_MAX_Z24
+    };
+    transition {
+        !(val64 == val64) || (val64 <= 0.0) -> 0u32,
+        val64 >= 1.0 -> |gx_tev|::GX_MAX_Z24,
+        _ -> scaled_z
+    }
+}
+
+public machine decode_vertex_bytes(
+    raw_bytes: @[u8; 16],
+    format: |gx_raster_types|::GxVertexFormat
+) -> |gx_raster_types|::GxVertex
+    reaches none
+{
+    transition format {
+        |gx_raster_types|::GxVertexFormat::DirectS16Z16Rgba8 -> decode_s16_z16(raw_bytes),
+        |gx_raster_types|::GxVertexFormat::DirectS16Z24Rgba8 -> decode_s16_z24(raw_bytes),
+        |gx_raster_types|::GxVertexFormat::DirectF32ScreenRgba8 -> decode_f32_screen(raw_bytes),
+        |gx_raster_types|::GxVertexFormat::DirectF32ClipRgba8 -> decode_f32_clip(raw_bytes)
+    }
+
+    machine read_be16_signed(
+        raw_bytes: @[u8; 16],
+        offset: u64
+    ) -> i32
+        requires offset <= 14u64
+        reaches none
+    {
+        let raw_i32: i32 = ((((raw_bytes[offset] as u32) <<% 8u32) | (raw_bytes[offset + 1u64] as u32)) & 0xFFFFu32) as i32;
+        transition raw_i32 >= 32768i32 {
+            true -> raw_i32 -% 65536i32,
+            false -> raw_i32
+        }
+    }
+
+    machine read_be32(
+        raw_bytes: @[u8; 16],
+        offset: u64
+    ) -> u32
+        requires offset <= 12u64
+        reaches none
+    {
+        ((raw_bytes[offset] as u32) <<% 24u32) | ((raw_bytes[offset + 1u64] as u32) <<% 16u32) | ((raw_bytes[offset + 2u64] as u32) <<% 8u32) | (raw_bytes[offset + 3u64] as u32)
+    }
+
+    machine decode_s16_z16(
+        raw_bytes: @[u8; 16]
+    ) -> |gx_raster_types|::GxVertex
+        reaches none
+    {
+        let z16: u32 = ((raw_bytes[4u64] as u32) <<% 8u32) | (raw_bytes[5u64] as u32);
+        |gx_raster_types|::GxVertex {
+            screen_x: read_be16_signed(raw_bytes, 0u64),
+            screen_y: read_be16_signed(raw_bytes, 2u64),
+            depth_z24: (z16 <<% 8u32) | (z16 >> 8u32),
+            color_rgbx: read_be32(raw_bytes, 6u64),
+            tex_u: 0i32,
+            tex_v: 0i32
+        }
+    }
+
+    machine decode_s16_z24(
+        raw_bytes: @[u8; 16]
+    ) -> |gx_raster_types|::GxVertex
+        reaches none
+    {
+        |gx_raster_types|::GxVertex {
+            screen_x: read_be16_signed(raw_bytes, 0u64),
+            screen_y: read_be16_signed(raw_bytes, 2u64),
+            depth_z24: read_be32(raw_bytes, 4u64) & |gx_tev|::GX_MAX_Z24,
+            color_rgbx: read_be32(raw_bytes, 8u64),
+            tex_u: 0i32,
+            tex_v: 0i32
+        }
+    }
+
+    machine decode_f32_screen(
+        raw_bytes: @[u8; 16]
+    ) -> |gx_raster_types|::GxVertex
+        reaches none
+    {
+        |gx_raster_types|::GxVertex {
+            screen_x: decode_f32_bits_to_screen_i32(read_be32(raw_bytes, 0u64)),
+            screen_y: decode_f32_bits_to_screen_i32(read_be32(raw_bytes, 4u64)),
+            depth_z24: decode_f32_bits_to_z24(read_be32(raw_bytes, 8u64)),
+            color_rgbx: read_be32(raw_bytes, 12u64),
+            tex_u: 0i32,
+            tex_v: 0i32
+        }
+    }
+
+    machine decode_f32_clip(
+        raw_bytes: @[u8; 16]
+    ) -> |gx_raster_types|::GxVertex
+        reaches none
+    {
+        |gx_raster_types|::GxVertex {
+            screen_x: decode_f32_bits_to_fixed16(read_be32(raw_bytes, 0u64)),
+            screen_y: decode_f32_bits_to_fixed16(read_be32(raw_bytes, 4u64)),
+            depth_z24: decode_f32_bits_to_z24(read_be32(raw_bytes, 8u64)),
+            color_rgbx: read_be32(raw_bytes, 12u64),
+            tex_u: 0i32,
+            tex_v: 0i32
+        }
+    }
+}
+
+public machine decode_legacy_vertex_buf(
+    vtx_buf: @[u8; 64],
+    stride: u32,
+    cp_format: |gx_raster_types|::GxVertexFormat
+) -> |gx_raster_types|::GxVertex
+    reaches none
+{
+    let head16: [u8; 16] = [
+        vtx_buf[0u64],
+        vtx_buf[1u64],
+        vtx_buf[2u64],
+        vtx_buf[3u64],
+        vtx_buf[4u64],
+        vtx_buf[5u64],
+        vtx_buf[6u64],
+        vtx_buf[7u64],
+        vtx_buf[8u64],
+        vtx_buf[9u64],
+        vtx_buf[10u64],
+        vtx_buf[11u64],
+        vtx_buf[12u64],
+        vtx_buf[13u64],
+        vtx_buf[14u64],
+        vtx_buf[15u64]
+    ];
+    let f32_choice: |gx_raster_types|::GxVertexFormat = match cp_format {
+        |gx_raster_types|::GxVertexFormat::DirectF32ClipRgba8 -> |gx_raster_types|::GxVertexFormat::DirectF32ClipRgba8,
+        _ -> |gx_raster_types|::GxVertexFormat::DirectF32ScreenRgba8
+    };
+    let fmt: |gx_raster_types|::GxVertexFormat = match stride {
+        10u32 -> |gx_raster_types|::GxVertexFormat::DirectS16Z16Rgba8,
+        12u32 -> |gx_raster_types|::GxVertexFormat::DirectS16Z24Rgba8,
+        _ -> f32_choice
+    };
+    decode_vertex_bytes(@head16, fmt)
+}
+
+// ---------------------------------------------------------------------------
+// Re-exported Flipper TEV / Z-Compare / Blend Wrappers (`gx_tev.omg`)
+// ---------------------------------------------------------------------------
+
+public machine z_test_passes(
+    zmode: u32,
+    incoming_z24: u32,
+    stored_z24: u32
+) -> bool8
+    reaches none
+{
+    |gx_tev|::z_test_passes(zmode, incoming_z24, stored_z24)
+}
+
+public machine apply_tev_stage0(
+    vertex_rgbx: u32,
+    tev: |gx_tev|::GxTevStage0State
+) -> u32
+    reaches none
+{
+    |gx_tev|::apply_tev_stage0(vertex_rgbx, tev)
+}
+
+public machine evaluate_tev_pipeline(
+    ras_rgbx: u32,
+    tex_u: i32,
+    tex_v: i32,
+    pipe: @|gx_tev|::GxTevPipeline,
+    mem1: @[u8]
+) -> u32
+    reaches none
+{
+    |gx_tev|::evaluate_tev_pipeline(ras_rgbx, tex_u, tex_v, pipe, mem1)
+}
+
+// ---------------------------------------------------------------------------
+// EFB clear & EFB -> XFB copy execution (`BP 0x4F..0x52`, delegated to `gx_efb.omg`)
+// ---------------------------------------------------------------------------
+
+public machine efb_clear_buffers(
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    width: u32,
+    height: u32,
+    clear_rgbx: u32,
+    clear_z24: u32
+) -> u64
+    reaches none
+{
+    |gx_efb|::efb_clear_buffers(efb_color, efb_z, width, height, clear_rgbx, clear_z24)
+}
+
+public machine efb_copy_to_xfb(
+    efb_color: @[u32],
+    xfb_out: @mutable [u32],
+    width: u32,
+    height: u32
+) -> u64
+    reaches none
+{
+    |gx_efb|::efb_copy_to_xfb(efb_color, xfb_out, width, height)
+}
+
+public machine gx_execute_copy_trigger(
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    xfb_out: @mutable [u32],
+    width: u32,
+    height: u32,
+    clear_rgbx: u32,
+    clear_z24: u32,
+    clear_efb: bool8,
+    copy_to_xfb: bool8
+)
+    reaches none
+{
+    |gx_efb|::gx_execute_copy_trigger(efb_color, efb_z, xfb_out, width, height, clear_rgbx, clear_z24, clear_efb, copy_to_xfb);
+}
+
+// ---------------------------------------------------------------------------
+// Edge-function triangle rasterizer (with interpolated UV, multi-stage TEV,
+// live MEM1 texture sampling, 24-bit Z-buffer, alpha test & PE alpha blending)
+// ---------------------------------------------------------------------------
+
+machine clamp_coord(
+    value: i32
+) -> i32
+    reaches none
+{
+    transition {
+        value < -16384i32 -> -16384i32,
+        value > 16384i32 -> 16384i32,
+        _ -> value
+    }
+}
+
+machine edge_function(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    px: i64,
+    py: i64
+) -> i64
+    reaches none
+{
+    ((px -% ax) *% (by -% ay)) -% ((py -% ay) *% (bx -% ax))
+}
+
+machine clamp_i64_coord(
+    value: i64
+) -> i32
+    reaches none
+{
+    let above: i64 = match value < -16384i64 {
+        true -> -16384i64,
+        false -> value
+    };
+    let clamped: i64 = match above > 16384i64 {
+        true -> 16384i64,
+        false -> above
+    };
+    clamped as i32
+}
+
+machine transform_clip_vertex(
+    vertex: |gx_raster_types|::GxVertex,
+    width: u32,
+    height: u32
+) -> |gx_raster_types|::GxVertex
+    reaches none
+{
+    let scaled_x: i64 = (((vertex.screen_x as i64) +% 65536i64) *% (width as i64)) / 131072i64;
+    let scaled_y: i64 = ((65536i64 -% (vertex.screen_y as i64)) *% (height as i64)) / 131072i64;
+    |gx_raster_types|::GxVertex {
+        screen_x: clamp_i64_coord(scaled_x),
+        screen_y: clamp_i64_coord(scaled_y),
+        depth_z24: vertex.depth_z24,
+        color_rgbx: vertex.color_rgbx,
+        tex_u: vertex.tex_u,
+        tex_v: vertex.tex_v
+    }
+}
+
+public machine rasterize_triangle(
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    width: u32,
+    height: u32,
+    raw_v0: |gx_raster_types|::GxVertex,
+    raw_v1: |gx_raster_types|::GxVertex,
+    raw_v2: |gx_raster_types|::GxVertex,
+    zmode: u32,
+    tev_stage0: |gx_tev|::GxTevStage0State,
+    clip_space: bool8,
+    stats: @mutable |gx_raster_types|::GxRasterStats
+)
+    reaches none
+{
+    let empty_mem: [u8; 1] = [0u8];
+    let pipe: |gx_tev|::GxTevPipeline = |gx_tev|::stage0_to_tev_pipeline(tev_stage0);
+    rasterize_triangle_textured(efb_color, efb_z, @empty_mem[0..0], width, height, raw_v0, raw_v1, raw_v2, zmode, @pipe, clip_space, stats);
+}
+
+public machine rasterize_triangle_textured(
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    mem1: @[u8],
+    width: u32,
+    height: u32,
+    raw_v0: |gx_raster_types|::GxVertex,
+    raw_v1: |gx_raster_types|::GxVertex,
+    raw_v2: |gx_raster_types|::GxVertex,
+    zmode: u32,
+    tev_pipe: @|gx_tev|::GxTevPipeline,
+    clip_space: bool8,
+    stats: @mutable |gx_raster_types|::GxRasterStats
+)
+    reaches none
+{
+    let valid_dims: bool8 = (width > 0u32) && (height > 0u32) && (width <= 2048u32) && (height <= 2048u32);
+    transition valid_dims {
+        false -> {},
+        true -> prepare_vertices(efb_color, efb_z, mem1, width, height, raw_v0, raw_v1, raw_v2, zmode, tev_pipe, clip_space, stats)
+    }
+
+    machine min_i32(
+        left: i32,
+        right: i32
+    ) -> i32
+        reaches none
+    {
+        transition left < right {
+            true -> left,
+            false -> right
+        }
+    }
+
+    machine max_i32(
+        left: i32,
+        right: i32
+    ) -> i32
+        reaches none
+    {
+        transition left > right {
+            true -> left,
+            false -> right
+        }
+    }
+
+    machine clamp_vtx(
+        vertex: |gx_raster_types|::GxVertex
+    ) -> |gx_raster_types|::GxVertex
+        reaches none
+    {
+        |gx_raster_types|::GxVertex {
+            screen_x: clamp_coord(vertex.screen_x),
+            screen_y: clamp_coord(vertex.screen_y),
+            depth_z24: vertex.depth_z24 & |gx_tev|::GX_MAX_Z24,
+            color_rgbx: vertex.color_rgbx,
+            tex_u: vertex.tex_u,
+            tex_v: vertex.tex_v
+        }
+    }
+
+    machine prepare_vertices(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        width: u32,
+        height: u32,
+        raw_v0: |gx_raster_types|::GxVertex,
+        raw_v1: |gx_raster_types|::GxVertex,
+        raw_v2: |gx_raster_types|::GxVertex,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        clip_space: bool8,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires width in |gc_domains|::RasterDimension && height in |gc_domains|::RasterDimension
+        reaches none
+    {
+        let tv0: |gx_raster_types|::GxVertex = match clip_space {
+            true -> transform_clip_vertex(raw_v0, width, height),
+            false -> raw_v0
+        };
+        let tv1: |gx_raster_types|::GxVertex = match clip_space {
+            true -> transform_clip_vertex(raw_v1, width, height),
+            false -> raw_v1
+        };
+        let tv2: |gx_raster_types|::GxVertex = match clip_space {
+            true -> transform_clip_vertex(raw_v2, width, height),
+            false -> raw_v2
+        };
+        let v0: |gx_raster_types|::GxVertex = clamp_vtx(tv0);
+        let v1: |gx_raster_types|::GxVertex = clamp_vtx(tv1);
+        let v2: |gx_raster_types|::GxVertex = clamp_vtx(tv2);
+        let signed_area: i64 = edge_function(
+            v0.screen_x as i64,
+            v0.screen_y as i64,
+            v1.screen_x as i64,
+            v1.screen_y as i64,
+            v2.screen_x as i64,
+            v2.screen_y as i64
+        );
+        transition {
+            signed_area == 0i64 -> {},
+            signed_area > 0i64 -> clip_and_scan_signed(efb_color, efb_z, mem1, width, height, v0, v1, v2, signed_area, zmode, tev_pipe, stats),
+            _ -> clip_and_scan_signed(efb_color, efb_z, mem1, width, height, v0, v2, v1, 0i64 -% signed_area, zmode, tev_pipe, stats)
+        }
+    }
+
+    machine clip_and_scan_signed(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        width: u32,
+        height: u32,
+        v0: |gx_raster_types|::GxVertex,
+        v1: |gx_raster_types|::GxVertex,
+        v2: |gx_raster_types|::GxVertex,
+        area_i64: i64,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires width in |gc_domains|::RasterDimension && height in |gc_domains|::RasterDimension
+        reaches none
+    {
+        transition area_i64 > 0i64 {
+            false -> {},
+            true -> compute_box(efb_color, efb_z, mem1, width, height, v0, v1, v2, area_i64 as u64, zmode, tev_pipe, stats)
+        }
+
+        machine compute_box(
+            efb_color: @mutable [u32],
+            efb_z: @mutable [u32],
+            mem1: @[u8],
+            width: u32,
+            height: u32,
+            v0: |gx_raster_types|::GxVertex,
+            v1: |gx_raster_types|::GxVertex,
+            v2: |gx_raster_types|::GxVertex,
+            area_u64: u64,
+            zmode: u32,
+            tev_pipe: @|gx_tev|::GxTevPipeline,
+            stats: @mutable |gx_raster_types|::GxRasterStats
+        )
+            requires width in |gc_domains|::RasterDimension && height in |gc_domains|::RasterDimension && area_u64 > 0u64
+            reaches none
+        {
+            let raw_min_x: i32 = min_i32(v0.screen_x, min_i32(v1.screen_x, v2.screen_x));
+            let raw_min_y: i32 = min_i32(v0.screen_y, min_i32(v1.screen_y, v2.screen_y));
+            let raw_max_x: i32 = max_i32(v0.screen_x, max_i32(v1.screen_x, v2.screen_x));
+            let raw_max_y: i32 = max_i32(v0.screen_y, max_i32(v1.screen_y, v2.screen_y));
+            let max_valid_x: i32 = (width - 1u32) as i32;
+            let max_valid_y: i32 = (height - 1u32) as i32;
+            let outside: bool8 = (raw_max_x < 0i32) || (raw_max_y < 0i32) || (raw_min_x > max_valid_x) || (raw_min_y > max_valid_y);
+            let start_x: u64 = match raw_min_x < 0i32 {
+                true -> 0u64,
+                false -> raw_min_x as u64
+            };
+            let start_y: u64 = match raw_min_y < 0i32 {
+                true -> 0u64,
+                false -> raw_min_y as u64
+            };
+            let end_x_incl: u64 = match raw_max_x > max_valid_x {
+                true -> max_valid_x as u64,
+                false ->
+                    match raw_max_x < 0i32 {
+                        true -> 0u64,
+                        false -> raw_max_x as u64
+                    }
+            };
+            let end_y_incl: u64 = match raw_max_y > max_valid_y {
+                true -> max_valid_y as u64,
+                false ->
+                    match raw_max_y < 0i32 {
+                        true -> 0u64,
+                        false -> raw_max_y as u64
+                    }
+            };
+            let end_x: u64 = end_x_incl +% 1u64;
+            let end_y: u64 = end_y_incl +% 1u64;
+            let valid_box: bool8 = (!outside) && (start_x <= end_x) && (start_y <= end_y) && (end_x <= (width as u64)) && (end_y <= (height as u64))
+                && (end_x <= 2048u64) && (end_y <= 2048u64);
+            transition valid_box {
+                false -> {},
+                true -> begin_rows(efb_color, efb_z, mem1, width as u64, start_x, end_x, start_y, end_y, v0, v1, v2, area_u64, zmode, tev_pipe, stats)
+            }
+        }
+    }
+
+    machine begin_rows(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        stride_width: u64,
+        start_x: u64,
+        end_x: u64,
+        start_y: u64,
+        end_y: u64,
+        v0: |gx_raster_types|::GxVertex,
+        v1: |gx_raster_types|::GxVertex,
+        v2: |gx_raster_types|::GxVertex,
+        area_u64: u64,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires start_x <= end_x && start_y <= end_y && end_x <= 2048u64 && end_y <= 2048u64 && area_u64 > 0u64
+        reaches none
+    {
+        stats.triangles_rasterized = stats.triangles_rasterized +% 1u64;
+        scan_rows(efb_color, efb_z, mem1, stride_width, start_x, end_x, start_y, end_y, v0, v1, v2, area_u64, zmode, tev_pipe, stats);
+    }
+
+    machine scan_rows(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        stride_width: u64,
+        start_x: u64,
+        end_x: u64,
+        cur_y: u64,
+        end_y: u64,
+        v0: |gx_raster_types|::GxVertex,
+        v1: |gx_raster_types|::GxVertex,
+        v2: |gx_raster_types|::GxVertex,
+        area_u64: u64,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires start_x <= end_x && cur_y <= end_y && end_x <= 2048u64 && end_y <= 2048u64 && area_u64 > 0u64
+        terminates by end_y - cur_y
+        reaches none
+    {
+        transition cur_y < end_y {
+            false -> {},
+            true -> scan_one_row(efb_color, efb_z, mem1, stride_width, start_x, end_x, cur_y, end_y, v0, v1, v2, area_u64, zmode, tev_pipe, stats)
+        }
+    }
+
+    machine scan_one_row(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        stride_width: u64,
+        start_x: u64,
+        end_x: u64,
+        cur_y: u64,
+        end_y: u64,
+        v0: |gx_raster_types|::GxVertex,
+        v1: |gx_raster_types|::GxVertex,
+        v2: |gx_raster_types|::GxVertex,
+        area_u64: u64,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires start_x <= end_x && cur_y < end_y && end_x <= 2048u64 && end_y <= 2048u64 && area_u64 > 0u64
+        terminates by end_y - cur_y
+        reaches none
+    {
+        scan_cols(efb_color, efb_z, mem1, cur_y *% stride_width, start_x, end_x, cur_y, v0, v1, v2, area_u64, zmode, tev_pipe, stats);
+        scan_rows(efb_color, efb_z, mem1, stride_width, start_x, end_x, cur_y + 1u64, end_y, v0, v1, v2, area_u64, zmode, tev_pipe, stats);
+    }
+
+    machine scan_cols(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        row_offset: u64,
+        cur_x: u64,
+        end_x: u64,
+        cur_y: u64,
+        v0: |gx_raster_types|::GxVertex,
+        v1: |gx_raster_types|::GxVertex,
+        v2: |gx_raster_types|::GxVertex,
+        area_u64: u64,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires cur_x <= end_x && end_x <= 2048u64 && cur_y < 2048u64 && area_u64 > 0u64
+        terminates by end_x - cur_x
+        reaches none
+    {
+        transition cur_x < end_x {
+            false -> {},
+            true -> shade_one_pixel(efb_color, efb_z, mem1, row_offset, cur_x, end_x, cur_y, v0, v1, v2, area_u64, zmode, tev_pipe, stats)
+        }
+    }
+
+    machine shade_one_pixel(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        row_offset: u64,
+        cur_x: u64,
+        end_x: u64,
+        cur_y: u64,
+        v0: |gx_raster_types|::GxVertex,
+        v1: |gx_raster_types|::GxVertex,
+        v2: |gx_raster_types|::GxVertex,
+        area_u64: u64,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires cur_x < end_x && end_x <= 2048u64 && cur_y < 2048u64 && area_u64 > 0u64
+        terminates by end_x - cur_x
+        reaches none
+    {
+        let px: i64 = cur_x as i64;
+        let py: i64 = cur_y as i64;
+        let w0: i64 = edge_function(v1.screen_x as i64, v1.screen_y as i64, v2.screen_x as i64, v2.screen_y as i64, px, py);
+        let w1: i64 = edge_function(v2.screen_x as i64, v2.screen_y as i64, v0.screen_x as i64, v0.screen_y as i64, px, py);
+        let w2: i64 = edge_function(v0.screen_x as i64, v0.screen_y as i64, v1.screen_x as i64, v1.screen_y as i64, px, py);
+        let pixel_index: u64 = row_offset +% cur_x;
+        let can_write: bool8 = (w0 >= 0i64) && (w1 >= 0i64) && (w2 >= 0i64) && (pixel_index < efb_color.length);
+        maybe_commit(efb_color, efb_z, mem1, cur_x, cur_y, pixel_index, can_write, w0, w1, w2, v0, v1, v2, area_u64, zmode, tev_pipe, stats);
+        scan_cols(efb_color, efb_z, mem1, row_offset, cur_x + 1u64, end_x, cur_y, v0, v1, v2, area_u64, zmode, tev_pipe, stats);
+    }
+
+    machine interp_channel(
+        w0: u64,
+        w1: u64,
+        w2: u64,
+        c0: u32,
+        c1: u32,
+        c2: u32,
+        area_u64: u64
+    ) -> u8
+        requires area_u64 in |core_domains|::NonZero
+        reaches none
+    {
+        let ch: u64 = ((w0 *% (c0 as u64)) +% (w1 *% (c1 as u64)) +% (w2 *% (c2 as u64))) / area_u64;
+        transition ch > 255u64 {
+            true -> 255u8,
+            false -> (ch & 0xFFu64) as u8
+        }
+    }
+
+    machine interp_signed_uv(
+        w0: i64,
+        w1: i64,
+        w2: i64,
+        u0: i32,
+        u1: i32,
+        u2: i32,
+        area_i64: i64
+    ) -> i32
+        requires area_i64 > 0i64
+        reaches none
+    {
+        let quot: i64 = ((w0 *% (u0 as i64)) +% (w1 *% (u1 as i64)) +% (w2 *% (u2 as i64))) / area_i64;
+        let lo_ok: i64 = match quot < -1073741824i64 {
+            true -> -1073741824i64,
+            false -> quot
+        };
+        let hi_ok: i64 = match lo_ok > 1073741824i64 {
+            true -> 1073741824i64,
+            false -> lo_ok
+        };
+        hi_ok as i32
+    }
+
+    machine maybe_commit(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        cur_x: u64,
+        cur_y: u64,
+        pixel_index: u64,
+        can_write: bool8,
+        w0: i64,
+        w1: i64,
+        w2: i64,
+        v0: |gx_raster_types|::GxVertex,
+        v1: |gx_raster_types|::GxVertex,
+        v2: |gx_raster_types|::GxVertex,
+        area_u64: u64,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires area_u64 in |core_domains|::NonZero
+        reaches none
+    {
+        transition can_write && (pixel_index < efb_color.length) && (w0 >= 0i64) && (w1 >= 0i64) && (w2 >= 0i64) {
+            false -> {},
+            true -> commit_pixel(efb_color, efb_z, mem1, cur_x, cur_y, pixel_index, w0, w1, w2, v0, v1, v2, area_u64, zmode, tev_pipe, stats)
+        }
+    }
+
+    machine commit_pixel(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        cur_x: u64,
+        cur_y: u64,
+        pixel_index: u64,
+        w0_i64: i64,
+        w1_i64: i64,
+        w2_i64: i64,
+        v0: |gx_raster_types|::GxVertex,
+        v1: |gx_raster_types|::GxVertex,
+        v2: |gx_raster_types|::GxVertex,
+        area_u64: u64,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires pixel_index < efb_color.length && area_u64 > 0u64 && w0_i64 >= 0i64 && w1_i64 >= 0i64 && w2_i64 >= 0i64
+        reaches none
+    {
+        let w0: u64 = w0_i64 as u64;
+        let w1: u64 = w1_i64 as u64;
+        let w2: u64 = w2_i64 as u64;
+        let raw_z24: u32 = ((((w0 *% (v0.depth_z24 as u64)) +% (w1 *% (v1.depth_z24 as u64)) +% (w2 *% (v2.depth_z24 as u64))) / area_u64) & (|gx_tev|::GX_MAX_Z24 as u64)) as u32;
+        let interp_z24: u32 = |gx_efb|::efb_quantize_z_by_control(tev_pipe.pe_control, raw_z24);
+        let z_pass: bool8 = check_z_slot(@$efb_z, pixel_index, zmode, interp_z24);
+        transition z_pass {
+            false -> count_z_reject(stats),
+            true ->
+                shade_and_store(
+                    efb_color,
+                    efb_z,
+                    mem1,
+                    cur_x,
+                    cur_y,
+                    pixel_index,
+                    w0_i64,
+                    w1_i64,
+                    w2_i64,
+                    v0,
+                    v1,
+                    v2,
+                    area_u64,
+                    interp_z24,
+                    zmode,
+                    tev_pipe,
+                    stats
+                )
+        }
+    }
+
+    machine check_z_slot(
+        efb_z: @[u32],
+        pixel_index: u64,
+        zmode: u32,
+        incoming_z24: u32
+    ) -> bool8
+        reaches none
+    {
+        transition pixel_index < efb_z.length {
+            false -> true,
+            true -> test_stored_z(efb_z, pixel_index, zmode, incoming_z24)
+        }
+
+        machine test_stored_z(
+            efb_z: @[u32],
+            pixel_index: u64,
+            zmode: u32,
+            incoming_z24: u32
+        ) -> bool8
+            requires pixel_index < efb_z.length
+            reaches none
+        {
+            |gx_tev|::z_test_passes(zmode, incoming_z24, efb_z[pixel_index])
+        }
+    }
+
+    machine count_z_reject(
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        reaches none
+    {
+        stats.pixels_z_rejected = stats.pixels_z_rejected +% 1u64;
+    }
+
+    machine shade_and_store(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        mem1: @[u8],
+        cur_x: u64,
+        cur_y: u64,
+        pixel_index: u64,
+        w0_i64: i64,
+        w1_i64: i64,
+        w2_i64: i64,
+        v0: |gx_raster_types|::GxVertex,
+        v1: |gx_raster_types|::GxVertex,
+        v2: |gx_raster_types|::GxVertex,
+        area_u64: u64,
+        interp_z24: u32,
+        zmode: u32,
+        tev_pipe: @|gx_tev|::GxTevPipeline,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires pixel_index < efb_color.length && area_u64 > 0u64 && w0_i64 >= 0i64 && w1_i64 >= 0i64 && w2_i64 >= 0i64
+        reaches none
+    {
+        let w0: u64 = w0_i64 as u64;
+        let w1: u64 = w1_i64 as u64;
+        let w2: u64 = w2_i64 as u64;
+        let flat_color: bool8 = (v0.color_rgbx == v1.color_rgbx) && (v1.color_rgbx == v2.color_rgbx);
+        let ras_rgbx: u32 = match flat_color {
+            true -> v0.color_rgbx,
+            false ->
+                |gx_tev|::tev_pack_rgbx8888(
+                    interp_channel(
+                        w0,
+                        w1,
+                        w2,
+                        |gx_tev|::tev_unpack_red(v0.color_rgbx),
+                        |gx_tev|::tev_unpack_red(v1.color_rgbx),
+                        |gx_tev|::tev_unpack_red(v2.color_rgbx),
+                        area_u64
+                    ),
+                    interp_channel(
+                        w0,
+                        w1,
+                        w2,
+                        |gx_tev|::tev_unpack_green(v0.color_rgbx),
+                        |gx_tev|::tev_unpack_green(v1.color_rgbx),
+                        |gx_tev|::tev_unpack_green(v2.color_rgbx),
+                        area_u64
+                    ),
+                    interp_channel(
+                        w0,
+                        w1,
+                        w2,
+                        |gx_tev|::tev_unpack_blue(v0.color_rgbx),
+                        |gx_tev|::tev_unpack_blue(v1.color_rgbx),
+                        |gx_tev|::tev_unpack_blue(v2.color_rgbx),
+                        area_u64
+                    ),
+                    interp_channel(
+                        w0,
+                        w1,
+                        w2,
+                        |gx_tev|::tev_unpack_alpha(v0.color_rgbx),
+                        |gx_tev|::tev_unpack_alpha(v1.color_rgbx),
+                        |gx_tev|::tev_unpack_alpha(v2.color_rgbx),
+                        area_u64
+                    )
+                )
+        };
+        let area_i64: i64 = match area_u64 <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+            true -> area_u64 as i64,
+            false -> 1i64
+        };
+        let interp_u: i32 = interp_signed_uv(w0_i64, w1_i64, w2_i64, v0.tex_u, v1.tex_u, v2.tex_u, area_i64);
+        let interp_v: i32 = interp_signed_uv(w0_i64, w1_i64, w2_i64, v0.tex_v, v1.tex_v, v2.tex_v, area_i64);
+        let shaded_rgbx: u32 = |gx_tev|::evaluate_tev_pipeline_with_z(ras_rgbx, interp_u, interp_v, interp_z24, tev_pipe, mem1);
+        let alpha_ok: bool8 = |gx_tev|::alpha_test_passes(tev_pipe.alpha_comp, |gx_tev|::tev_unpack_alpha(shaded_rgbx));
+        transition alpha_ok {
+            false -> {},
+            true ->
+                write_blended_pixel(efb_color, efb_z, cur_x, cur_y, pixel_index, shaded_rgbx, interp_z24, zmode, tev_pipe.cmode0, tev_pipe.pe_control, stats)
+        }
+    }
+
+    machine write_blended_pixel(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        cur_x: u64,
+        cur_y: u64,
+        pixel_index: u64,
+        shaded_rgbx: u32,
+        interp_z24: u32,
+        zmode: u32,
+        cmode0: u32,
+        pe_control: u32,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        requires pixel_index < efb_color.length
+        reaches none
+    {
+        let blended: u32 = |gx_tev|::blend_efb_pixel(cmode0, shaded_rgbx, efb_color[pixel_index]);
+        let quantized: u32 = |gx_efb|::efb_quantize_color_by_control(pe_control, blended);
+        efb_color[pixel_index] = quantized;
+        stats.pixels_written = stats.pixels_written +% 1u64;
+        let px_u16: u16 = (cur_x & 0xFFFFu64) as u16;
+        let py_u16: u16 = (cur_y & 0xFFFFu64) as u16;
+        stats.bbox_min_x = match (!stats.bbox_updated) || (px_u16 < stats.bbox_min_x) {
+            true -> px_u16,
+            false -> stats.bbox_min_x
+        };
+        stats.bbox_max_x = match (!stats.bbox_updated) || (px_u16 > stats.bbox_max_x) {
+            true -> px_u16,
+            false -> stats.bbox_max_x
+        };
+        stats.bbox_min_y = match (!stats.bbox_updated) || (py_u16 < stats.bbox_min_y) {
+            true -> py_u16,
+            false -> stats.bbox_min_y
+        };
+        stats.bbox_max_y = match (!stats.bbox_updated) || (py_u16 > stats.bbox_max_y) {
+            true -> py_u16,
+            false -> stats.bbox_max_y
+        };
+        stats.bbox_updated = true;
+        let z_update: bool8 = ((zmode & |gx_tev|::BP_ZMODE_TEST_ENABLE) != 0u32) && ((zmode & |gx_tev|::BP_ZMODE_UPDATE_ENABLE) != 0u32);
+        transition z_update && (pixel_index < efb_z.length) {
+            false -> {},
+            true -> store_z(efb_z, pixel_index, interp_z24)
+        }
+
+        machine store_z(
+            efb_z: @mutable [u32],
+            pixel_index: u64,
+            depth_z24: u32
+        )
+            requires pixel_index < efb_z.length
+            reaches none
+        {
+            efb_z[pixel_index] = depth_z24 & |gx_tev|::GX_MAX_Z24;
+        }
+    }
+}
+
+public machine execute_raster_op(
+    op: |gx_raster_types|::GxRasterOp,
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    xfb_out: @mutable [u32],
+    width: u32,
+    height: u32,
+    stats: @mutable |gx_raster_types|::GxRasterStats
+)
+    reaches none
+{
+    stats.ops_executed = stats.ops_executed +% 1u64;
+    transition op {
+        |gx_raster_types|::GxRasterOp::Triangle { vertex_a, vertex_b, vertex_c, zmode, tev_stage0, clip_space } ->
+            rasterize_triangle(efb_color, efb_z, width, height, vertex_a, vertex_b, vertex_c, zmode, tev_stage0, clip_space, stats),
+        |gx_raster_types|::GxRasterOp::EfbCopy { clear_rgbx, clear_z24, clear_efb, copy_to_xfb } ->
+            run_copy_op(efb_color, efb_z, xfb_out, width, height, clear_rgbx, clear_z24, clear_efb, copy_to_xfb, stats)
+    }
+
+    machine run_copy_op(
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        xfb_out: @mutable [u32],
+        width: u32,
+        height: u32,
+        clear_rgbx: u32,
+        clear_z24: u32,
+        clear_efb: bool8,
+        copy_to_xfb: bool8,
+        stats: @mutable |gx_raster_types|::GxRasterStats
+    )
+        reaches none
+    {
+        gx_execute_copy_trigger(efb_color, efb_z, xfb_out, width, height, clear_rgbx, clear_z24, clear_efb, copy_to_xfb);
+        stats.xfb_copies = stats.xfb_copies +% match copy_to_xfb {
+            true -> 1u64,
+            false -> 0u64
+        };
+        stats.efb_clears = stats.efb_clears +% match clear_efb {
+            true -> 1u64,
+            false -> 0u64
+        };
+    }
+}

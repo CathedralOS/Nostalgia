@@ -1,0 +1,1213 @@
+// GameCube Macronix DSP HLE UCode Mailbox Protocol (`HashEctor`, ROM, Zelda
+// Default, Zelda Light, AX, CARD, GBA) and DSP MMIO Write Dispatch (`0x0C00_5000`).
+//
+// Operates on `|dsp|::DspState` in pure `reaches none` mode with an 8-entry
+// DSP->CPU mailbox FIFO ring, authentic `HashEctor` uCode CRC fingerprinting,
+// and full retail mailbox handshakes.
+use domains.omg as gc_domains;
+use flipper_io.omg;
+use dsp/dsp.omg;
+
+// ---------------------------------------------------------------------------
+// DSP->CPU Mailbox FIFO Queue & Authentic UCode Fingerprint (`HashEctor`)
+// ---------------------------------------------------------------------------
+
+public machine dsp_clear_mail_queue(
+    dsp: @mutable |dsp|::DspState
+)
+    reaches none
+{
+    dsp.dsp_to_cpu_pending = false;
+    dsp.dsp_to_cpu_mail = dsp.dsp_to_cpu_mail & 0x7FFF_FFFFu32;
+    dsp.dsp_to_cpu_queued_mail = 0u32;
+    dsp.dsp_to_cpu_queued_valid = false;
+    dsp.mail_queue_head = 0u8;
+    dsp.mail_queue_count = 0u8;
+}
+
+// Push a 32-bit mail word from DSP to CPU into the 8-deep mailbox queue.
+// When the front slot is empty, delivers immediately (raising `DSPINT` if
+// `raise_irq` is true). Otherwise appends to the FIFO ring so `read_dsp_mail_l`
+// promotes each reply in order and raises `DSPINT` on promotion.
+public machine dsp_push_mail_to_cpu(
+    dsp: @mutable |dsp|::DspState,
+    io: @mutable |flipper_io|::FlipperIo,
+    word: u32,
+    raise_irq: bool8
+)
+    reaches none
+{
+    transition dsp.dsp_to_cpu_pending {
+        false -> deliver_front(dsp, io, word, raise_irq),
+        true -> enqueue_tail(dsp, word, raise_irq)
+    }
+
+    machine deliver_front(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        word: u32,
+        raise_irq: bool8
+    )
+        reaches none
+    {
+        dsp.dsp_to_cpu_mail = word | 0x8000_0000u32;
+        dsp.dsp_to_cpu_pending = true;
+        maybe_raise_irq(dsp, io, raise_irq);
+    }
+
+    machine maybe_raise_irq(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        raise_irq: bool8
+    )
+        reaches none
+    {
+        transition raise_irq {
+            false -> {},
+            true -> fire_dsp_irq(dsp, io)
+        }
+
+        machine fire_dsp_irq(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo
+        )
+            reaches none
+        {
+            dsp.csr = dsp.csr | |dsp|::DSP_CSR_DSPINT;
+            |dsp|::dsp_sync_pi_irq(@$dsp, io);
+        }
+    }
+
+    machine enqueue_tail(
+        dsp: @mutable |dsp|::DspState,
+        word: u32,
+        raise_irq: bool8
+    )
+        reaches none
+    {
+        let count_u64: u64 = dsp.mail_queue_count as u64;
+        transition count_u64 < |dsp|::DSP_MAIL_QUEUE_CAPACITY {
+            false -> {},
+            true -> store_tail(dsp, count_u64, word, raise_irq)
+        }
+
+        machine store_tail(
+            dsp: @mutable |dsp|::DspState,
+            count_u64: u64,
+            word: u32,
+            raise_irq: bool8
+        )
+            requires count_u64 < |dsp|::DSP_MAIL_QUEUE_CAPACITY
+            reaches none
+        {
+            let tail_slot: u64 = ((dsp.mail_queue_head as u64) +% count_u64) & 0x7u64;
+            dsp.mail_queue[tail_slot] = word | 0x8000_0000u32;
+            dsp.mail_queue_irq[tail_slot] = raise_irq;
+            dsp.mail_queue_count = ((count_u64 + 1u64) & 0xFFu64) as u8;
+            sync_legacy_queued(dsp, count_u64 == 0u64, word);
+        }
+
+        machine sync_legacy_queued(
+            dsp: @mutable |dsp|::DspState,
+            is_first: bool8,
+            word: u32
+        )
+            reaches none
+        {
+            transition is_first {
+                false -> {},
+                true -> set_legacy(dsp, word)
+            }
+
+            machine set_legacy(
+                dsp: @mutable |dsp|::DspState,
+                word: u32
+            )
+                reaches none
+            {
+                dsp.dsp_to_cpu_queued_mail = word;
+                dsp.dsp_to_cpu_queued_valid = true;
+            }
+        }
+    }
+}
+
+// Compute the canonical GameCube DSP uCode CRC (`HashEctor`) over `byte_len`
+// bytes in `mem1` starting at `phys_addr` to distinguish Zelda Default,
+// Zelda Light, AX, CARD, and GBA uCodes cleanly without game title hacks.
+public machine dsp_hash_ector(
+    mem1: @[u8],
+    phys_addr: u32,
+    byte_len: u32
+) -> u32
+    reaches none
+{
+    let start_offset: u64 = (phys_addr & 0x01FF_FFFFu32) as u64;
+    let clamped_len: u64 = match (byte_len as u64) <= 65536u64 {
+        true -> byte_len as u64,
+        false -> 65536u64
+    };
+    let fits: bool8 = (clamped_len > 0u64) && (clamped_len <= mem1.length) && (start_offset <= mem1.length - clamped_len);
+    transition fits {
+        false -> 0u32,
+        true -> hash_loop(mem1, start_offset, clamped_len, 0u32)
+    }
+
+    machine hash_loop(
+        mem1: @[u8],
+        src_pos: u64,
+        remaining: u64,
+        crc_acc: u32
+    ) -> u32
+        requires remaining <= mem1.length && src_pos <= mem1.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> crc_acc,
+            false -> hash_one(mem1, src_pos, remaining, crc_acc)
+        }
+    }
+
+    machine hash_one(
+        mem1: @[u8],
+        src_pos: u64,
+        remaining: u64,
+        crc_acc: u32
+    ) -> u32
+        requires remaining > 0u64 && remaining <= mem1.length && src_pos <= mem1.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        let mixed: u32 = crc_acc ^ (mem1[src_pos] as u32);
+        let rotated: u32 = (mixed <<% 3u32) | (mixed >> 29u32);
+        hash_loop(mem1, src_pos + 1u64, remaining - 1u64, rotated)
+    }
+}
+
+public machine dsp_classify_ucode_crc(
+    crc: u32
+) -> |dsp|::DspUcodeKind
+    reaches none
+{
+    transition crc {
+        0x65D6_CC6Fu32 -> |dsp|::DspUcodeKind::Card,
+        0xDD7E_72D5u32 -> |dsp|::DspUcodeKind::Gba,
+        0x24B2_2038u32 -> |dsp|::DspUcodeKind::ZeldaLight,
+        0x6BA3_B3EAu32 -> |dsp|::DspUcodeKind::ZeldaLight,
+        0xDF05_9F68u32 -> |dsp|::DspUcodeKind::ZeldaLight,
+        0x4BE6_A5CBu32 -> |dsp|::DspUcodeKind::ZeldaLight,
+        0x42F6_4AC4u32 -> |dsp|::DspUcodeKind::ZeldaLight,
+        0x267F_D05Au32 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        0x56D3_6052u32 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        0x8684_0740u32 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        0x2FCD_F1ECu32 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        0x6CA3_3A6Du32 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        0x6C3F_6F94u32 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        0xD643_001Fu32 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        0xB7EB_9A9Cu32 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        0xEAEB_38CCu32 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        _ -> |dsp|::DspUcodeKind::Ax
+    }
+}
+
+machine dsp_activate_ucode(
+    dsp: @mutable |dsp|::DspState,
+    io: @mutable |flipper_io|::FlipperIo,
+    kind: |dsp|::DspUcodeKind,
+    crc: u32,
+    is_resume: bool8
+)
+    reaches none
+{
+    dsp_clear_mail_queue(dsp);
+    dsp.ucode_kind = kind;
+    dsp.active_ucode_crc = crc;
+    dsp.rom_next_param = 0u32;
+    dsp.upload_setup_active = false;
+    dsp.upload_step = 0u8;
+    dsp.mail_state = |dsp|::DspMailState::Waiting;
+    dsp.zelda_sync_per_frame = (crc == 0x267F_D05Au32) || (crc == 0x56D3_6052u32);
+    dsp.zelda_sync_second_half = false;
+    dsp.zelda_expected_words = 0u16;
+    dsp.zelda_cmd_word_index = 0u8;
+    dsp.zelda_rendering_active = false;
+    dsp.csr = dsp.csr & (|dsp|::DSP_CSR_INIT ^ 0xFFFFu16);
+    dsp.boot_handshake_completed = true;
+    dsp.boot_handshake_count = dsp.boot_handshake_count +% 1u64;
+    transition is_resume {
+        true -> dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_TASK_RESUME, true),
+        false -> emit_initial_ucode_mail(dsp, io, kind)
+    }
+
+    machine emit_initial_ucode_mail(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        kind: |dsp|::DspUcodeKind
+    )
+        reaches none
+    {
+        transition kind {
+            |dsp|::DspUcodeKind::Rom -> dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_ROM_READY, false),
+            |dsp|::DspUcodeKind::ZeldaDefault -> emit_zelda_default_init(dsp, io),
+            |dsp|::DspUcodeKind::ZeldaLight -> dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_ZELDA_LIGHT_READY, false),
+            |dsp|::DspUcodeKind::Ax -> dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_INIT_READY, true),
+            |dsp|::DspUcodeKind::Card -> dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_INIT_READY, true),
+            |dsp|::DspUcodeKind::Gba -> dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_INIT_READY, true)
+        }
+    }
+
+    machine emit_zelda_default_init(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo
+    )
+        reaches none
+    {
+        dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_INIT_READY, true);
+        dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_UCODE_READY, false);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authentic GameCube DSP UCode Mailbox Protocol (`ROM`, `Zelda`, `AX`, `CARD`)
+// ---------------------------------------------------------------------------
+
+machine dsp_handle_ucode_mail(
+    dsp: @mutable |dsp|::DspState,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    mail: u32
+)
+    reaches none
+{
+    transition dsp.upload_setup_active {
+        true -> handle_prepare_boot_ucode(dsp, io, mem1, mail),
+        false -> dispatch_active_ucode(dsp, io, mem1, mail)
+    }
+
+    machine dispatch_active_ucode(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        mail: u32
+    )
+        reaches none
+    {
+        transition dsp.ucode_kind {
+            |dsp|::DspUcodeKind::Rom -> handle_rom_mail(dsp, io, mem1, mail),
+            |dsp|::DspUcodeKind::ZeldaDefault -> handle_zelda_default_mail(dsp, io, mail),
+            |dsp|::DspUcodeKind::ZeldaLight -> handle_zelda_light_mail(dsp, io, mail),
+            |dsp|::DspUcodeKind::Ax -> handle_ax_mail(dsp, io, mail),
+            |dsp|::DspUcodeKind::Card -> handle_card_or_gba_mail(dsp, io),
+            |dsp|::DspUcodeKind::Gba -> handle_card_or_gba_mail(dsp, io)
+        }
+    }
+
+    machine handle_rom_mail(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        mail: u32
+    )
+        reaches none
+    {
+        transition dsp.rom_next_param == 0u32 {
+            true -> receive_rom_tag(dsp, io, mail),
+            false -> receive_rom_param(dsp, io, mem1, mail)
+        }
+
+        machine receive_rom_tag(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            mail: u32
+        )
+            reaches none
+        {
+            let is_boot_tag: bool8 = (mail & 0xFFFF_0000u32) == 0x80F3_0000u32;
+            transition is_boot_tag {
+                true -> latch_rom_tag(dsp, mail),
+                false -> dsp_push_mail_to_cpu(dsp, io, 0xFEEE_0000u32 | (mail & 0xFFFFu32), false)
+            }
+
+            machine latch_rom_tag(
+                dsp: @mutable |dsp|::DspState,
+                tag: u32
+            )
+                reaches none
+            {
+                dsp.rom_next_param = tag;
+            }
+        }
+
+        machine receive_rom_param(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            mem1: @[u8],
+            mail: u32
+        )
+            reaches none
+        {
+            let param_tag: u32 = dsp.rom_next_param;
+            dsp.rom_next_param = 0u32;
+            let low16: u32 = mail & 0xFFFFu32;
+            dsp.boot_iram_addr = match param_tag == |dsp|::DSP_MAIL_BOOT_TASK_MAGIC {
+                true -> mail,
+                false -> dsp.boot_iram_addr
+            };
+            dsp.boot_iram_len = match param_tag == |dsp|::DSP_MAIL_BOOT_IRAM_LEN {
+                true -> low16,
+                false -> dsp.boot_iram_len
+            };
+            dsp.boot_dmem_len = match param_tag == |dsp|::DSP_MAIL_BOOT_DMEM_LEN {
+                true -> low16,
+                false -> dsp.boot_dmem_len
+            };
+            dsp.boot_imem_addr = match param_tag == |dsp|::DSP_MAIL_BOOT_IMEM_ADDR {
+                true -> low16,
+                false -> dsp.boot_imem_addr
+            };
+            transition param_tag == |dsp|::DSP_MAIL_BOOT_START_PC {
+                false -> {},
+                true -> finish_rom_boot(dsp, io, mem1, low16)
+            }
+        }
+
+        machine finish_rom_boot(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            mem1: @[u8],
+            start_pc: u32
+        )
+            reaches none
+        {
+            dsp.boot_start_pc = start_pc;
+            let crc: u32 = dsp_hash_ector(mem1, dsp.boot_iram_addr, dsp.boot_iram_len);
+            let kind: |dsp|::DspUcodeKind = dsp_classify_ucode_crc(crc);
+            dsp_activate_ucode(dsp, io, kind, crc, false);
+        }
+    }
+
+    machine handle_prepare_boot_ucode(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        mail: u32
+    )
+        reaches none
+    {
+        let step_num: u8 = dsp.upload_step;
+        let low16: u32 = mail & 0xFFFFu32;
+        dsp.boot_iram_addr = match step_num == 3u8 {
+            true -> mail,
+            false -> dsp.boot_iram_addr
+        };
+        dsp.boot_iram_len = match step_num == 4u8 {
+            true -> low16,
+            false -> dsp.boot_iram_len
+        };
+        dsp.boot_imem_addr = match step_num == 5u8 {
+            true -> low16,
+            false -> dsp.boot_imem_addr
+        };
+        dsp.boot_start_pc = match step_num == 6u8 {
+            true -> low16,
+            false -> dsp.boot_start_pc
+        };
+        dsp.boot_dmem_len = match step_num == 8u8 {
+            true -> low16,
+            false -> dsp.boot_dmem_len
+        };
+        let next_step: u8 = step_num +% 1u8;
+        dsp.upload_step = next_step;
+        transition next_step >= 10u8 {
+            false -> {},
+            true -> commit_ucode_swap(dsp, io, mem1)
+        }
+
+        machine commit_ucode_swap(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            mem1: @[u8]
+        )
+            reaches none
+        {
+            dsp.upload_setup_active = false;
+            dsp.upload_step = 0u8;
+            let crc: u32 = dsp_hash_ector(mem1, dsp.boot_iram_addr, dsp.boot_iram_len);
+            let is_resuming_prev: bool8 = (crc != 0u32) && (crc == dsp.prev_ucode_crc);
+            transition is_resuming_prev {
+                true -> resume_prev_ucode(dsp, io),
+                false -> switch_to_new_ucode(dsp, io, crc)
+            }
+
+            machine resume_prev_ucode(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo
+            )
+                reaches none
+            {
+                let saved_kind: |dsp|::DspUcodeKind = dsp.prev_ucode_kind;
+                let saved_crc: u32 = dsp.prev_ucode_crc;
+                dsp.prev_ucode_kind = |dsp|::DspUcodeKind::Rom;
+                dsp.prev_ucode_crc = 0u32;
+                dsp_activate_ucode(dsp, io, saved_kind, saved_crc, true);
+            }
+
+            machine switch_to_new_ucode(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo,
+                crc: u32
+            )
+                reaches none
+            {
+                dsp.prev_ucode_kind = dsp.ucode_kind;
+                dsp.prev_ucode_crc = dsp.active_ucode_crc;
+                let next_kind: |dsp|::DspUcodeKind = dsp_classify_ucode_crc(crc);
+                dsp_activate_ucode(dsp, io, next_kind, crc, false);
+            }
+        }
+    }
+
+    machine handle_zelda_default_mail(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        mail: u32
+    )
+        reaches none
+    {
+        transition dsp.mail_state {
+            |dsp|::DspMailState::Waiting -> zelda_waiting(dsp, io, mail),
+            |dsp|::DspMailState::WritingCmd -> zelda_writing_cmd(dsp, io, mail),
+            |dsp|::DspMailState::Rendering -> zelda_rendering_sync(dsp, io, mail),
+            _ -> {}
+        }
+
+        machine zelda_waiting(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            mail: u32
+        )
+            reaches none
+        {
+            let has_msb: bool8 = (mail & 0x8000_0000u32) != 0u32;
+            let low16: u32 = mail & 0xFFFFu32;
+            transition {
+                has_msb -> zelda_task_mail(dsp, io, low16),
+                low16 == 0u32 -> enter_zelda_render_sync(dsp),
+                _ -> begin_zelda_cmd_packet(dsp, low16)
+            }
+
+            machine zelda_task_mail(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo,
+                low16: u32
+            )
+                reaches none
+            {
+                transition {
+                    low16 == 0x0001u32 -> begin_upload(dsp),
+                    low16 == 0x0002u32 -> dsp_activate_ucode(dsp, io, |dsp|::DspUcodeKind::Rom, 0u32, false),
+                    low16 == 0x0003u32 -> {},
+                    _ -> set_halted(dsp)
+                }
+
+                machine begin_upload(
+                    dsp: @mutable |dsp|::DspState
+                )
+                    reaches none
+                {
+                    dsp.upload_setup_active = true;
+                    dsp.upload_step = 0u8;
+                    dsp.mail_state = |dsp|::DspMailState::Waiting;
+                }
+
+                machine set_halted(
+                    dsp: @mutable |dsp|::DspState
+                )
+                    reaches none
+                {
+                    dsp.mail_state = |dsp|::DspMailState::Halted;
+                }
+            }
+
+            machine enter_zelda_render_sync(
+                dsp: @mutable |dsp|::DspState
+            )
+                reaches none
+            {
+                transition dsp.zelda_rendering_active {
+                    true -> switch_to_rendering(dsp),
+                    false -> {}
+                }
+
+                machine switch_to_rendering(
+                    dsp: @mutable |dsp|::DspState
+                )
+                    reaches none
+                {
+                    dsp.mail_state = |dsp|::DspMailState::Rendering;
+                }
+            }
+
+            machine begin_zelda_cmd_packet(
+                dsp: @mutable |dsp|::DspState,
+                word_count: u32
+            )
+                reaches none
+            {
+                dsp.zelda_expected_words = (word_count & 0xFFFFu32) as u16;
+                dsp.zelda_cmd_word_index = 0u8;
+                dsp.mail_state = |dsp|::DspMailState::WritingCmd;
+            }
+        }
+
+        machine zelda_writing_cmd(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            mail: u32
+        )
+            reaches none
+        {
+            let slot: u64 = dsp.zelda_cmd_word_index as u64;
+            store_cmd_word(dsp, slot, mail);
+            dsp.zelda_cmd_word_index = dsp.zelda_cmd_word_index +% 1u8;
+            let remaining: u16 = match dsp.zelda_expected_words > 1u16 {
+                true -> dsp.zelda_expected_words - 1u16,
+                false -> 0u16
+            };
+            dsp.zelda_expected_words = remaining;
+            transition remaining == 0u16 {
+                false -> {},
+                true -> execute_zelda_command(dsp, io)
+            }
+
+            machine store_cmd_word(
+                dsp: @mutable |dsp|::DspState,
+                slot: u64,
+                mail: u32
+            )
+                reaches none
+            {
+                transition slot < 8u64 {
+                    false -> {},
+                    true -> write_slot(dsp, slot, mail)
+                }
+
+                machine write_slot(
+                    dsp: @mutable |dsp|::DspState,
+                    slot: u64,
+                    mail: u32
+                )
+                    requires slot in |gc_domains|::DspMailSlot
+                    reaches none
+                {
+                    dsp.zelda_cmd_words[slot] = mail;
+                }
+            }
+
+            machine execute_zelda_command(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo
+            )
+                reaches none
+            {
+                dsp.mail_state = |dsp|::DspMailState::Waiting;
+                let cmd_mail: u32 = dsp.zelda_cmd_words[0u64];
+                let command_id: u32 = (cmd_mail >> 24u32) & 0x7Fu32;
+                let sync_value: u32 = (cmd_mail >> 16u32) & 0xFFFFu32;
+                let extra_data: u32 = cmd_mail & 0xFFFFu32;
+                transition {
+                    command_id == 0x01u32 -> exec_zelda_setup(dsp, io, sync_value, extra_data),
+                    command_id == 0x02u32 -> exec_zelda_render_start(dsp, io, (cmd_mail >> 16u32) & 0xFFu32),
+                    _ -> send_zelda_standard_ack(dsp, io, sync_value)
+                }
+            }
+
+            machine send_zelda_standard_ack(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo,
+                sync_value: u32
+            )
+                reaches none
+            {
+                dsp.zelda_cmd_ack_count = dsp.zelda_cmd_ack_count +% 1u64;
+                dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_ZELDA_SYNC, true);
+                dsp_push_mail_to_cpu(dsp, io, 0xF355_0000u32 | (sync_value & 0xFFFFu32), false);
+            }
+
+            machine exec_zelda_setup(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo,
+                sync_value: u32,
+                voices_per_frame: u32
+            )
+                reaches none
+            {
+                dsp.zelda_voices_per_frame = voices_per_frame;
+                send_zelda_standard_ack(dsp, io, sync_value);
+            }
+
+            machine exec_zelda_render_start(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo,
+                requested_frames: u32
+            )
+                reaches none
+            {
+                dsp.zelda_req_frames = requested_frames;
+                dsp.zelda_curr_frame = 0u32;
+                dsp.zelda_sync_second_half = false;
+                let needs_sync: bool8 = (requested_frames > 0u32) && (dsp.zelda_voices_per_frame > 0u32);
+                dsp.zelda_rendering_active = needs_sync;
+                transition needs_sync {
+                    true -> {},
+                    false -> complete_empty_render(dsp, io)
+                }
+
+                machine complete_empty_render(
+                    dsp: @mutable |dsp|::DspState,
+                    io: @mutable |flipper_io|::FlipperIo
+                )
+                    reaches none
+                {
+                    dsp.zelda_cmd_ack_count = dsp.zelda_cmd_ack_count +% 1u64;
+                    dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_ZELDA_FRAME_END, true);
+                }
+            }
+        }
+
+        machine zelda_rendering_sync(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            mail: u32
+        )
+            reaches none
+        {
+            transition dsp.zelda_sync_per_frame {
+                true -> step_sync_per_frame(dsp, io),
+                false -> step_sync_per_16_voices(dsp, io, mail)
+            }
+
+            machine step_sync_per_frame(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo
+            )
+                reaches none
+            {
+                let second_half: bool8 = dsp.zelda_sync_second_half;
+                dsp.zelda_sync_second_half = !second_half;
+                transition second_half {
+                    false -> {},
+                    true -> finish_one_zelda_frame(dsp, io)
+                }
+            }
+
+            machine step_sync_per_16_voices(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo,
+                mail: u32
+            )
+                reaches none
+            {
+                let max_voice_id: u32 = (((mail >> 16u32) & 0xFu32) +% 1u32) <<% 4u32;
+                dsp.mail_state = |dsp|::DspMailState::Waiting;
+                transition max_voice_id >= dsp.zelda_voices_per_frame {
+                    false -> {},
+                    true -> finish_one_zelda_frame(dsp, io)
+                }
+            }
+
+            machine finish_one_zelda_frame(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo
+            )
+                reaches none
+            {
+                let frame_sync: u32 = 0xFF00u32 | (dsp.zelda_curr_frame & 0xFFu32);
+                dsp.mail_state = |dsp|::DspMailState::Waiting;
+                dsp.zelda_cmd_ack_count = dsp.zelda_cmd_ack_count +% 1u64;
+                dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_ZELDA_SYNC, true);
+                dsp_push_mail_to_cpu(dsp, io, 0xF355_0000u32 | frame_sync, false);
+                let next_frame: u32 = dsp.zelda_curr_frame +% 1u32;
+                dsp.zelda_curr_frame = next_frame;
+                transition next_frame >= dsp.zelda_req_frames {
+                    false -> {},
+                    true -> finish_all_zelda_frames(dsp, io)
+                }
+
+                machine finish_all_zelda_frames(
+                    dsp: @mutable |dsp|::DspState,
+                    io: @mutable |flipper_io|::FlipperIo
+                )
+                    reaches none
+                {
+                    dsp.zelda_rendering_active = false;
+                    dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_ZELDA_FRAME_END, true);
+                }
+            }
+        }
+    }
+
+    machine handle_zelda_light_mail(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        mail: u32
+    )
+        reaches none
+    {
+        transition dsp.mail_state {
+            |dsp|::DspMailState::Waiting -> light_waiting(dsp, io, mail),
+            |dsp|::DspMailState::WritingCmd -> light_writing_cmd(dsp, io),
+            |dsp|::DspMailState::Rendering -> light_finish_render(dsp, io),
+            _ -> {}
+        }
+
+        machine light_ack(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            sync_hi: u32
+        )
+            reaches none
+        {
+            let handler_addr: u32 = ((2u32 *% (sync_hi & 0x7Fu32)) +% 0x62u32) & 0xFFFFu32;
+            dsp.zelda_cmd_ack_count = dsp.zelda_cmd_ack_count +% 1u64;
+            dsp_push_mail_to_cpu(dsp, io, 0x8000_0000u32 | handler_addr, false);
+        }
+
+        machine light_waiting(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            mail: u32
+        )
+            reaches none
+        {
+            dsp.zelda_cmd_words[0u64] = mail;
+            let command_id: u32 = (mail >> 24u32) & 0x7Fu32;
+            let expected_extra: u16 = match command_id {
+                0x00u32 -> 0u16,
+                0x01u32 -> 4u16,
+                0x02u32 -> 2u16,
+                0x03u32 -> 0u16,
+                0x0Cu32 -> 1u16,
+                _ -> 0u16
+            };
+            transition {
+                expected_extra > 0u16 -> start_light_collect(dsp, expected_extra),
+                command_id == 0x03u32 -> {},
+                _ -> light_ack(dsp, io, command_id)
+            }
+
+            machine start_light_collect(
+                dsp: @mutable |dsp|::DspState,
+                expected_extra: u16
+            )
+                reaches none
+            {
+                dsp.zelda_expected_words = expected_extra;
+                dsp.mail_state = |dsp|::DspMailState::WritingCmd;
+            }
+        }
+
+        machine light_writing_cmd(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo
+        )
+            reaches none
+        {
+            let remaining: u16 = match dsp.zelda_expected_words > 1u16 {
+                true -> dsp.zelda_expected_words - 1u16,
+                false -> 0u16
+            };
+            dsp.zelda_expected_words = remaining;
+            transition remaining == 0u16 {
+                false -> {},
+                true -> finish_light_cmd(dsp, io)
+            }
+
+            machine finish_light_cmd(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo
+            )
+                reaches none
+            {
+                let cmd0: u32 = dsp.zelda_cmd_words[0u64];
+                let command_id: u32 = (cmd0 >> 24u32) & 0x7Fu32;
+                transition command_id == 0x02u32 {
+                    true -> start_light_render(dsp, io),
+                    false -> complete_light_non_render(dsp, io, command_id)
+                }
+            }
+
+            machine start_light_render(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo
+            )
+                reaches none
+            {
+                dsp.mail_state = |dsp|::DspMailState::Rendering;
+                light_ack(dsp, io, 0u32);
+            }
+
+            machine complete_light_non_render(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo,
+                command_id: u32
+            )
+                reaches none
+            {
+                dsp.mail_state = |dsp|::DspMailState::Waiting;
+                light_ack(dsp, io, command_id);
+            }
+        }
+
+        machine light_finish_render(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo
+        )
+            reaches none
+        {
+            dsp.mail_state = |dsp|::DspMailState::Waiting;
+            dsp.csr = dsp.csr | |dsp|::DSP_CSR_DSPINT;
+            |dsp|::dsp_sync_pi_irq(@$dsp, io);
+        }
+    }
+
+    machine handle_ax_mail(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        mail: u32
+    )
+        reaches none
+    {
+        transition dsp.mail_state {
+            |dsp|::DspMailState::Waiting -> ax_wait_cmd_size(dsp, mail),
+            |dsp|::DspMailState::AxWaitCmdAddr -> ax_exec_cmdlist(dsp, io),
+            |dsp|::DspMailState::AxWaitNextTask -> ax_wait_next_task(dsp, io, mail),
+            _ -> ax_wait_cmd_size(dsp, mail)
+        }
+
+        machine ax_wait_cmd_size(
+            dsp: @mutable |dsp|::DspState,
+            mail: u32
+        )
+            reaches none
+        {
+            let is_cmdlist: bool8 = (mail & 0xFFFF_0000u32) == |dsp|::DSP_AX_CMDLIST_MAGIC;
+            transition is_cmdlist {
+                false -> {},
+                true -> latch_ax_size(dsp, (mail & 0xFFFFu32) as u16)
+            }
+
+            machine latch_ax_size(
+                dsp: @mutable |dsp|::DspState,
+                cmdlist_size: u16
+            )
+                reaches none
+            {
+                dsp.ax_cmdlist_size = cmdlist_size;
+                dsp.mail_state = |dsp|::DspMailState::AxWaitCmdAddr;
+            }
+        }
+
+        machine ax_exec_cmdlist(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo
+        )
+            reaches none
+        {
+            dsp.ax_cmdlist_size = 0u16;
+            dsp.ax_yield_count = dsp.ax_yield_count +% 1u64;
+            dsp.mail_state = |dsp|::DspMailState::AxWaitNextTask;
+            dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_TASK_YIELD, true);
+        }
+
+        machine ax_wait_next_task(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            mail: u32
+        )
+            reaches none
+        {
+            let low16: u32 = mail & 0xFFFFu32;
+            transition {
+                low16 == 0x0000u32 -> ax_resume(dsp, io),
+                low16 == 0x0001u32 -> ax_new_ucode(dsp),
+                low16 == 0x0002u32 -> dsp_activate_ucode(dsp, io, |dsp|::DspUcodeKind::Rom, 0u32, false),
+                low16 == 0x0003u32 -> ax_continue(dsp),
+                _ -> {}
+            }
+
+            machine ax_resume(
+                dsp: @mutable |dsp|::DspState,
+                io: @mutable |flipper_io|::FlipperIo
+            )
+                reaches none
+            {
+                dsp.mail_state = |dsp|::DspMailState::Waiting;
+                dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_TASK_RESUME, true);
+            }
+
+            machine ax_new_ucode(
+                dsp: @mutable |dsp|::DspState
+            )
+                reaches none
+            {
+                dsp.upload_setup_active = true;
+                dsp.upload_step = 0u8;
+                dsp.mail_state = |dsp|::DspMailState::Waiting;
+            }
+
+            machine ax_continue(
+                dsp: @mutable |dsp|::DspState
+            )
+                reaches none
+            {
+                dsp.mail_state = |dsp|::DspMailState::Waiting;
+            }
+        }
+    }
+
+    machine handle_card_or_gba_mail(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo
+    )
+        reaches none
+    {
+        dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_TASK_DONE, true);
+        dsp.ucode_kind = |dsp|::DspUcodeKind::Rom;
+        dsp.rom_next_param = 0u32;
+        dsp.mail_state = |dsp|::DspMailState::Waiting;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DSP MMIO (`0x0C00_5000`) 16-bit write dispatch (mailboxes, CSR, ARAM/AI DMA)
+// ---------------------------------------------------------------------------
+
+public machine dsp_write16(
+    dsp: @mutable |dsp|::DspState,
+    io: @mutable |flipper_io|::FlipperIo,
+    offset: u32,
+    value: u16
+)
+    reaches none
+{
+    let empty_mem: [u8; 1] = [0u8];
+    dsp_write16_with_mem1(dsp, io, @empty_mem[0..0], offset, value);
+}
+
+public machine dsp_write16_with_mem1(
+    dsp: @mutable |dsp|::DspState,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    offset: u32,
+    value: u16
+)
+    reaches none
+{
+    dsp.write_count = dsp.write_count +% 1u64;
+    transition offset {
+        0x00u32 -> write_cpu_mail_h(dsp, value),
+        0x02u32 -> write_cpu_mail_l(dsp, io, mem1, value),
+        0x0Au32 -> write_csr(dsp, io, value),
+        _ -> |dsp|::dsp_write16_dma_reg(dsp, io, offset, value)
+    }
+
+    machine write_cpu_mail_h(
+        dsp: @mutable |dsp|::DspState,
+        value: u16
+    )
+        reaches none
+    {
+        dsp.cpu_to_dsp_mail = ((value as u32) <<% 16u32) | (dsp.cpu_to_dsp_mail & 0x0000_FFFFu32);
+    }
+
+    machine write_cpu_mail_l(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        value: u16
+    )
+        reaches none
+    {
+        let raw_mail: u32 = (dsp.cpu_to_dsp_mail & 0xFFFF_0000u32) | (value as u32);
+        dsp.cpu_to_dsp_mail = raw_mail | 0x8000_0000u32;
+        dsp.cpu_to_dsp_pending = true;
+        let no_custom_iram: bool8 = (dsp.core.iram[0u64] == 0u16) && (dsp.core.iram[1u64] == 0u16);
+        let has_mem1: bool8 = mem1.length > 0u64;
+        transition {
+            !no_custom_iram -> {},
+            has_mem1 -> process_live_ucode_mail(dsp, io, mem1, raw_mail),
+            _ -> process_standalone_mail(dsp, io, raw_mail)
+        }
+    }
+
+    machine process_live_ucode_mail(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        raw_mail: u32
+    )
+        reaches none
+    {
+        _ = |dsp|::dsp_consume_cpu_mail(dsp);
+        dsp_handle_ucode_mail(dsp, io, mem1, raw_mail);
+    }
+
+    machine process_standalone_mail(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        raw_mail: u32
+    )
+        reaches none
+    {
+        let is_boot_magic: bool8 = raw_mail == |dsp|::DSP_MAIL_BOOT_TASK_MAGIC;
+        let is_boot_start: bool8 = raw_mail == |dsp|::DSP_MAIL_BOOT_START_PC;
+        let is_boot_tag: bool8 = (raw_mail & 0xFFFF_0000u32) == 0x80F3_0000u32;
+        let in_running_ucode: bool8 = dsp.ucode_kind != |dsp|::DspUcodeKind::Rom;
+        transition {
+            is_boot_magic -> reply_boot_ready(dsp, io),
+            is_boot_start -> complete_standalone_zelda_boot(dsp, io),
+            in_running_ucode -> dispatch_standalone_ucode(dsp, io, raw_mail),
+            is_boot_tag || dsp.boot_handshake_completed -> consume_now(dsp),
+            _ -> {}
+        }
+
+        machine reply_boot_ready(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo
+        )
+            reaches none
+        {
+            _ = |dsp|::dsp_consume_cpu_mail(dsp);
+            |dsp|::dsp_complete_boot_handshake(dsp, io);
+        }
+
+        machine complete_standalone_zelda_boot(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo
+        )
+            reaches none
+        {
+            _ = |dsp|::dsp_consume_cpu_mail(dsp);
+            dsp.ucode_kind = |dsp|::DspUcodeKind::ZeldaDefault;
+            dsp.mail_state = |dsp|::DspMailState::Waiting;
+            dsp_push_mail_to_cpu(dsp, io, |dsp|::DSP_MAIL_UCODE_READY, false);
+        }
+
+        machine dispatch_standalone_ucode(
+            dsp: @mutable |dsp|::DspState,
+            io: @mutable |flipper_io|::FlipperIo,
+            raw_mail: u32
+        )
+            reaches none
+        {
+            let empty_mem: [u8; 1] = [0u8];
+            _ = |dsp|::dsp_consume_cpu_mail(dsp);
+            dsp_handle_ucode_mail(dsp, io, @empty_mem[0..0], raw_mail);
+        }
+
+        machine consume_now(
+            dsp: @mutable |dsp|::DspState
+        )
+            reaches none
+        {
+            _ = |dsp|::dsp_consume_cpu_mail(dsp);
+        }
+    }
+
+    machine write_csr(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        value: u16
+    )
+        reaches none
+    {
+        let prev_init: bool8 = (dsp.csr & |dsp|::DSP_CSR_INIT) != 0u16;
+        let w1c: u16 = value & (|dsp|::DSP_CSR_AIDINT | |dsp|::DSP_CSR_ARINT | |dsp|::DSP_CSR_DSPINT);
+        let kept_int: u16 = (dsp.csr & (|dsp|::DSP_CSR_AIDINT | |dsp|::DSP_CSR_ARINT | |dsp|::DSP_CSR_DSPINT)) & (w1c ^ 0xFFFFu16);
+        let dma_bit: u16 = dsp.csr & |dsp|::DSP_CSR_DSPDMA;
+        let cfg_bits: u16 = value & (|dsp|::DSP_CSR_PIINT | |dsp|::DSP_CSR_HALT | |dsp|::DSP_CSR_AIDINTMSK | |dsp|::DSP_CSR_ARINTMSK | |dsp|::DSP_CSR_DSPINTMSK | |dsp|::DSP_CSR_RESETV | |dsp|::DSP_CSR_INIT);
+        dsp.csr = cfg_bits | kept_int | dma_bit;
+        dsp.core.halted = (value & |dsp|::DSP_CSR_HALT) != 0u16;
+        let reset_pulsed: bool8 = (value & |dsp|::DSP_CSR_RES) != 0u16;
+        let reset_pc: u16 = match (dsp.csr & |dsp|::DSP_CSR_RESETV) != 0u16 {
+            true -> 0x8000u16,
+            false -> 0x0000u16
+        };
+        dsp.core.pc = match reset_pulsed {
+            true -> reset_pc,
+            false -> dsp.core.pc
+        };
+        dsp.core.st_depth = match reset_pulsed {
+            true -> 0u8,
+            false -> dsp.core.st_depth
+        };
+        dsp.core.st0_depth = match reset_pulsed {
+            true -> 0u8,
+            false -> dsp.core.st0_depth
+        };
+        dsp.core.st1_depth = match reset_pulsed {
+            true -> 0u8,
+            false -> dsp.core.st1_depth
+        };
+        dsp.core.st2_depth = match reset_pulsed {
+            true -> 0u8,
+            false -> dsp.core.st2_depth
+        };
+        dsp.core.st3_depth = match reset_pulsed {
+            true -> 0u8,
+            false -> dsp.core.st3_depth
+        };
+
+        let no_custom_iram: bool8 = (dsp.core.iram[0u64] == 0u16) && (dsp.core.iram[1u64] == 0u16);
+        let init_falling_edge: bool8 = prev_init && ((value & |dsp|::DSP_CSR_INIT) == 0u16);
+        let post_rom_mail: bool8 = no_custom_iram && (init_falling_edge || reset_pulsed);
+        maybe_post_rom_ready_mail(dsp, post_rom_mail);
+
+        let explicit_init_run: bool8 = (!prev_init) && ((value & |dsp|::DSP_CSR_INIT) != 0u16) && ((value & |dsp|::DSP_CSR_HALT) == 0u16) && (!reset_pulsed);
+        maybe_init_boot_reply(dsp, io, explicit_init_run);
+        |dsp|::dsp_sync_pi_irq(@$dsp, io);
+    }
+
+    machine maybe_post_rom_ready_mail(
+        dsp: @mutable |dsp|::DspState,
+        should_post: bool8
+    )
+        reaches none
+    {
+        transition should_post {
+            false -> {},
+            true -> post_mail(dsp)
+        }
+
+        machine post_mail(
+            dsp: @mutable |dsp|::DspState
+        )
+            reaches none
+        {
+            dsp_clear_mail_queue(dsp);
+            dsp.ucode_kind = |dsp|::DspUcodeKind::Rom;
+            dsp.rom_next_param = 0u32;
+            dsp.upload_setup_active = false;
+            dsp.upload_step = 0u8;
+            dsp.mail_state = |dsp|::DspMailState::Waiting;
+            dsp.zelda_rendering_active = false;
+            dsp.dsp_to_cpu_mail = |dsp|::DSP_MAIL_ROM_READY;
+            dsp.dsp_to_cpu_pending = true;
+        }
+    }
+
+    machine maybe_init_boot_reply(
+        dsp: @mutable |dsp|::DspState,
+        io: @mutable |flipper_io|::FlipperIo,
+        init_handshake: bool8
+    )
+        reaches none
+    {
+        transition init_handshake {
+            false -> {},
+            true -> |dsp|::dsp_complete_boot_handshake(dsp, io)
+        }
+    }
+}
