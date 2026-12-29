@@ -89,7 +89,7 @@ The [SH7750 serial port](https://github.com/CathedralOS/Silicon/pull/49) advance
 
 ## Holly system bus
 
-[Holly](core/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6954`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. A transfer start faults before any data moves or completion signal is set. The PVR and G2 startup masks retain the low 22 normal and four external source bits. No automatic transfer is scheduled. Two write-only ports at `0x005F68A4` and `0x005F68AC` accept aligned longword zero initialization without a latch. Other values, reads and unimplemented offsets fault.
+[Holly](core/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6954`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. Channel 2 can deliver a [polygon list](#channel-2-polygon-dma). Unsupported launches including sort DMA fault before any data moves or completion signal is set. The PVR and G2 startup masks retain the low 22 normal and four external source bits. No automatic transfer is scheduled. Two write-only ports at `0x005F68A4` and `0x005F68AC` accept aligned longword zero initialization without a latch. Other values, reads and unimplemented offsets fault.
 
 The normal interrupt status includes external and error summaries. Writing ones clears the selected normal and error sources. Each external device must clear its own requests. Maple and AICA DMA completion raise normal bits 12 and 15 respectively.
 
@@ -187,7 +187,7 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 | `0x118` | Y_COEFF retains the written filter coefficient word. Renderer downsampling is unimplemented. |
 | `0x11C` | PT_ALPHA_REF retains an 8-bit punch-through threshold. |
 | `0x124–0x130` | TA object-list and ISP/TSP parameter bases and limits. |
-| `0x134–0x138` | Read-only TA_NEXT_OPB and TA_ITP_CURRENT initial pointers. |
+| `0x134–0x138` | Read-only TA_NEXT_OPB and TA_ITP_CURRENT after initialization or complete DMA output. |
 | `0x13C–0x144` | Global tile clip, object block allocation and list initialization. |
 | `0x164` | TA_NEXT_OPB_INIT sets the start of the extra object blocks. |
 | `0x200–0x3FC` | The fog table has 128 longword slots, each holding two 8-bit endpoint coefficients. |
@@ -200,11 +200,21 @@ The scan generator starts with horizontal and vertical interrupt controls `0x031
 
 ## Tile accelerator input
 
-Writing `0x80000000` to TA_LIST_INIT snapshots the [TA registers](core/ta.omg) and clears the input stream. This profile requires disjoint, ascending storage in 8 MiB VRAM. The first blocks for all enabled lists must fit below TA_NEXT_OPB_INIT. A failed initialization preserves the previous frame. `block_address(@dc.pvr.ta, list, x, y)` locates the first object pointer block for a tile or returns `EMPTY` for a missing block. Current pointers are readable only after initialization and before geometry input.
+Writing `0x80000000` to TA_LIST_INIT snapshots the [TA registers](core/ta.omg) and clears the input stream. This profile requires disjoint, ascending storage in 8 MiB VRAM. The first blocks for all enabled lists must fit below TA_NEXT_OPB_INIT. A failed initialization preserves the previous frame. `block_address(@dc.pvr.ta, list, x, y)` locates the first object pointer block for a tile or returns `EMPTY` for a missing block.
 
 `burst(@mutable dc.pvr.ta, physical, bytes)` accepts a complete aligned 32-byte transfer at `0x10000000–0x107FFFFF` or `0x12000000–0x127FFFFF`. The [decoder](core/ta_packets.omg) handles single-volume packed polygons in opaque, translucent and punch-through lists. It accepts vertex types 0, 3 and 4 and preserves floating-point bit patterns. Each triangle result carries three vertices in arrival order, winding parity, a strip-end flag and the polygon state. Unsupported formats and invalid sequences leave the stream unchanged. A caller must consume each result before advancing.
 
-Store queue and channel 2 DMA delivery remain disconnected. Scalar writes to the FIFO fault. Closing a list records the input boundary only. The TA does not yet bin objects, write parameters to VRAM or signal list completion. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip.
+The standalone decoder returns packets without writing VRAM. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip. Scalar writes to the FIFO fault. SH-4 store queue delivery remains unsupported.
+
+### Channel 2 polygon DMA
+
+The [TA writer](core/ta_output.omg) accepts one complete packed opaque polygon list per initialization. Use an aligned source in the first physical 16 MiB of Area 3. Program SH7750 DMAOR with DDT and DME set, SAR2, DMATCR2 in 32-byte units and CHCR2 `0x12C1` or `0x12C5`. Set SB_C2DSTAT to either polygon aperture and SB_C2DLEN to the matching byte count. Write one to SB_C2DST at `0xA05F6808`. Supply VRAM through the same runner used for rendering.
+
+The writer truncates nonnegative finite screen coordinates for tile selection, uses the inclusive bounding rectangle and discards triangles outside the global tile clip. It stores ISP/TSP parameters and three packed vertices in 15 words. The opaque block of every tile receives an end link. Occupied tiles receive one triangle array pointer before that link. Use PARAM_BASE zero when rendering these lists. The CPU supplies the region array and background separately.
+
+Success advances SAR2, clears DMATCR2 and SB_C2DLEN, sets CHCR2.TE and preserves SB_C2DSTAT. TA_ITP_CURRENT advances by 60 bytes per stored triangle. TA_NEXT_OPB stays at its initial value. Holly normal bits 7 and 19 latch together. The [guest tests](tests/ta_guest.omg) submit 14 bursts, inspect tile bins and pointers, check the overlapping red and green triangles against all 16 expected RGB565 samples and verify split-run replay and retry.
+
+This synchronous model caps input at 257 bursts, 64 retained independent triangles, 40×15 tiles and one contiguous array of up to 16 triangles per tile. It treats the parameter limit as an exclusive bound. Split transfers, additional blocks, textured or shadowed objects, longer strips, negative coordinates and incomplete lists stop before publishing any output. The model omits bus latency, hardware overflow interrupts and partial DMA on error. Rendering has further restrictions below.
 
 ## PowerVR tile and fog setup
 
@@ -219,7 +229,7 @@ The settings are preserved in console snapshots. [Synthetic tests](tests/geometr
 An SH-4 longword write to `0xA05F8014` starts the [renderer](core/render.omg). Supply VRAM through `run_with_vram` or `run_with_sectors`. The CPU can populate the list through the linear 32-bit video memory aperture. The renderer reads the region array from REGION_BASE, absolute object list pointers and PARAM_BASE-relative parameters. The list and framebuffer must have disjoint backing. Validation walks all regions before any writes. A failure leaves VRAM and completion bits unchanged so the caller can retry the same guest instruction.
 
 - A region covers a 32×32 tile. Both header formats are supported, up to 2,048 records ending with the last-region bit. Each tile must clear depth and flush the result. All lists except opaque must have their empty bit set.
-- ISP_BACKGND_T selects a solid background at strip offset zero with skip one. An opaque pointer may be empty, point directly to an end link or select one independent triangle followed by an end link. This profile uses the always depth function and no culling for triangles. It accepts untextured flat color or identical Gouraud colors with source replacement, no fog and no color clamp.
+- ISP_BACKGND_T selects a solid background at strip offset zero with skip one. An opaque pointer may be empty, point directly to an end link or select one contiguous array of 1–16 independent triangles followed by an end link. This profile uses the always depth function and no culling for triangles. It accepts untextured flat color or identical Gouraud colors with source replacement, no fog and no color clamp. The last covering triangle supplies each pixel.
 - The [rasterizer](core/raster.omg) accepts vertex coordinates from 0 through 2048 in exact half-pixel increments. It tests signed edges at the FPU sampling position selected by HALF_OFFSET. Ties use a top-left rule. FB_X_CLIP and FB_Y_CLIP are inclusive. Linear field one writes use FB_W_LINESTRIDE in eight-byte units and pack modes 0, 1, 3, 4, 5 and 6.
 - The supported draw completes synchronously. Holly normal bits 0–2 latch together. Pipeline or SDRAM reset, textured shading, additional objects, multipass, scaling, interlace, 16-bit dithering and render-to-texture remain unsupported. This model does not simulate pipeline latency.
 
