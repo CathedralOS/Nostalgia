@@ -1,0 +1,354 @@
+// Physical `NUS-019` Transfer Pak Bridge (`N64` Joybus Port 1..4 <-> real `consoles/gbc/core` Cartridge).
+//
+// Strictly `reaches none`, zero `Unsafe`, zero HLE shortcuts:
+//   - Registers `PeripheralKind::TransferPak` and `WireKind::JoybusN64TransferPak`
+//     inside `runtime/topology::Topology`.
+//   - Services real 32-byte banked Joybus `0x02`/`0x03` transactions (`0xC000..0xFFFF`
+//     mapped via `tpak_bank[port]` into GB/GBC `0x0000..0xFFFF`) directly against
+//     `nostalgia_gbc_core::memory` (`MBC1`, `MBC2`, `MBC3` + live latchable RTC
+//     `0x08..0x0C`, `MBC5`, and `GbcMemory.sram`).
+//   - Supports live mid-session Game Boy / GBC cartridge removal and hot-swapping,
+//     driving the authentic `NUS-019` `0xB000` cart-changed latch (`0x89` -> `0x81`).
+
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/pif/pif.omg as n64_pif;
+use {nostalgia_runtime_machines}/machines.omg as rt_machines;
+use {nostalgia_runtime_topology}/peripherals.omg as rt_periph;
+use {nostalgia_runtime_topology}/topology.omg as rt_topo;
+use {nostalgia_runtime_topology}/wires.omg as rt_wires;
+
+public data TransferPakBridge [copy] {
+    port_index: u64;
+    cart_inserted: bool8;
+    cart: |gbc_mem|::CartridgeState;
+    reads_serviced: u64;
+    writes_serviced: u64;
+    hot_swaps: u64;
+}
+
+public machine create_transfer_pak_bridge(
+    port_index: u64
+) -> TransferPakBridge
+    reaches none
+{
+    let safe_port: u64 = port_index & 3u64;
+    let empty_rom: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    mutable empty_cart: |gbc_mem|::CartridgeState = |gbc_mem|::detect_cartridge(@empty_rom[..]);
+    empty_cart.cart_present = false;
+    TransferPakBridge {
+        port_index: safe_port,
+        cart_inserted: false,
+        cart: empty_cart,
+        reads_serviced: 0u64,
+        writes_serviced: 0u64,
+        hot_swaps: 0u64
+    }
+}
+
+// Register the physical `NUS-019` Transfer Pak peripheral and Joybus wire inside `Topology`.
+public machine attach_transfer_pak_in_topology(
+    topo: @mutable |rt_topo|::Topology,
+    n64_machine_id: u32,
+    gbc_machine_id: u32,
+    port_index: u8,
+    peripheral_id: u32
+) -> bool8
+    reaches none
+{
+    let att: |rt_periph|::PeripheralAttachment = |rt_periph|::make_peripheral_attachment(
+        peripheral_id,
+        |rt_periph|::PeripheralKind::TransferPak,
+        n64_machine_id,
+        port_index,
+        0u8
+    );
+    let att_ok: bool8 = |rt_topo|::attach_peripheral(topo, att) in |rt_topo|::AttachPeripheralResult::Attached;
+    let wire_res: |rt_topo|::AddWireResult = |rt_topo|::add_link_wire(
+        topo,
+        |rt_wires|::WireKind::JoybusN64TransferPak,
+        |rt_machines|::make_machine_id(n64_machine_id),
+        port_index,
+        |rt_machines|::make_machine_id(gbc_machine_id),
+        0u8,
+        2_000_000u64
+    );
+    let wire_ok: bool8 = wire_res in |rt_topo|::AddWireResult::Added;
+    att_ok && wire_ok
+}
+
+// Insert (or live hot-swap) a real GB/GBC ROM cartridge into the `NUS-019` Transfer Pak.
+public machine insert_gbc_cartridge(
+    bridge: @mutable TransferPakBridge,
+    console: @mutable |n64_core|::N64Console,
+    gbc_mem: @mutable |gbc_mem|::GbcMemory,
+    gbc_rom: @[u8],
+    clear_sram: bool8
+)
+    reaches none
+{
+    |gbc_mem|::reset_memory(gbc_mem, clear_sram);
+    bridge.cart = |gbc_mem|::detect_cartridge(gbc_rom);
+    bridge.cart_inserted = true;
+    bridge.hot_swaps = bridge.hot_swaps +% 1u64;
+    let p: u64 = bridge.port_index & 3u64;
+    match !(console.pif.pak_kind[p] in |n64_pif|::ControllerPakKind::TransferPak) {
+        true -> { _ = |n64_core|::set_controller_pak(console, p, |n64_pif|::ControllerPakKind::TransferPak); },
+        false -> {}
+    };
+    _ = |n64_core|::set_transfer_pak_cart_present(console, p, true);
+}
+
+// Physically pull the GB/GBC cartridge out of the `NUS-019` Transfer Pak slot.
+public machine remove_gbc_cartridge(
+    bridge: @mutable TransferPakBridge,
+    console: @mutable |n64_core|::N64Console
+)
+    reaches none
+{
+    bridge.cart_inserted = false;
+    bridge.cart.cart_present = false;
+    _ = |n64_core|::set_transfer_pak_cart_present(console, bridge.port_index, false);
+}
+
+// Advance the attached GBC cartridge's MBC3 real-time clock by `seconds` (4,194,304 dots/s).
+public machine advance_transfer_pak_rtc_seconds(
+    bridge: @mutable TransferPakBridge,
+    seconds: u32
+)
+    reaches none
+{
+    step_sec(bridge, seconds);
+
+    machine step_sec(
+        b: @mutable TransferPakBridge,
+        rem: u32
+    )
+        terminates by rem
+        reaches none
+    {
+        transition rem > 0u32 {
+            false -> {},
+            true -> tick_one(b, rem)
+        }
+    }
+
+    machine tick_one(
+        b: @mutable TransferPakBridge,
+        rem: u32
+    )
+        requires rem > 0u32
+        terminates by rem
+        reaches none
+    {
+        |gbc_mem|::cart_tick_rtc(@mutable b.cart, |gbc_mem|::DOTS_PER_SECOND);
+        step_sec(b, rem - 1u32);
+    }
+}
+
+// Service one pending 32-byte Transfer Pak Joybus transaction if `console.pif.tpak_pending` is set.
+public machine service_transfer_pak_if_pending(
+    bridge: @mutable TransferPakBridge,
+    console: @mutable |n64_core|::N64Console,
+    gbc_mem: @mutable |gbc_mem|::GbcMemory,
+    gbc_rom: @[u8]
+) -> bool8
+    reaches none
+{
+    let match_port: bool8 = console.pif.tpak_pending && ((console.pif.tpak_port as u64) == bridge.port_index);
+    transition match_port {
+        false -> false,
+        true -> dispatch_tx(bridge, console, gbc_mem, gbc_rom)
+    }
+
+    machine dispatch_tx(
+        b: @mutable TransferPakBridge,
+        c: @mutable |n64_core|::N64Console,
+        gmem: @mutable |gbc_mem|::GbcMemory,
+        grom: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let base_addr: u16 = c.pif.tpak_gb_addr;
+        transition c.pif.tpak_is_write {
+            true -> do_write(b, c, gmem, base_addr),
+            false -> do_read(b, c, gmem, grom, base_addr)
+        }
+    }
+
+    machine do_write(
+        b: @mutable TransferPakBridge,
+        c: @mutable |n64_core|::N64Console,
+        gmem: @mutable |gbc_mem|::GbcMemory,
+        base_addr: u16
+    ) -> bool8
+        reaches none
+    {
+        write_loop(b, c, gmem, base_addr, 0u64);
+        |n64_pif|::pif_complete_tpak_write(@mutable c.pif);
+        b.writes_serviced = b.writes_serviced +% 1u64;
+        true
+    }
+
+    machine write_loop(
+        b: @mutable TransferPakBridge,
+        c: @mutable |n64_core|::N64Console,
+        gmem: @mutable |gbc_mem|::GbcMemory,
+        base_addr: u16,
+        idx: u64
+    )
+        requires idx <= 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        transition idx < 32u64 {
+            false -> {},
+            true -> write_one(b, c, gmem, base_addr, idx)
+        }
+    }
+
+    machine write_one(
+        b: @mutable TransferPakBridge,
+        c: @mutable |n64_core|::N64Console,
+        gmem: @mutable |gbc_mem|::GbcMemory,
+        base_addr: u16,
+        idx: u64
+    )
+        requires idx < 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        let addr: u16 = base_addr +% (idx as u16);
+        let val: u8 = c.pif.tpak_buf[idx];
+        match {
+            addr < 0x8000u16 -> |gbc_mem|::cart_write_rom(@mutable b.cart, addr, val),
+            (addr >= 0xA000u16) && (addr < 0xC000u16) -> |gbc_mem|::cart_write_sram(@mutable b.cart, gmem, addr, val),
+            _ -> {}
+        };
+        write_loop(b, c, gmem, base_addr, idx + 1u64);
+    }
+
+    machine do_read(
+        b: @mutable TransferPakBridge,
+        c: @mutable |n64_core|::N64Console,
+        gmem: @|gbc_mem|::GbcMemory,
+        grom: @[u8],
+        base_addr: u16
+    ) -> bool8
+        reaches none
+    {
+        mutable page: [u8; 32];
+        read_loop(@b.cart, gmem, grom, base_addr, @mutable page, 0u64);
+        |n64_pif|::pif_complete_tpak_read(@mutable c.pif, @page);
+        b.reads_serviced = b.reads_serviced +% 1u64;
+        true
+    }
+
+    machine read_loop(
+        cart: @|gbc_mem|::CartridgeState,
+        gmem: @|gbc_mem|::GbcMemory,
+        grom: @[u8],
+        base_addr: u16,
+        dst: @mutable [u8; 32],
+        idx: u64
+    )
+        requires idx <= 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        transition idx < 32u64 {
+            false -> {},
+            true -> read_one(cart, gmem, grom, base_addr, dst, idx)
+        }
+    }
+
+    machine read_one(
+        cart: @|gbc_mem|::CartridgeState,
+        gmem: @|gbc_mem|::GbcMemory,
+        grom: @[u8],
+        base_addr: u16,
+        dst: @mutable [u8; 32],
+        idx: u64
+    )
+        requires idx < 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        let addr: u16 = base_addr +% (idx as u16);
+        let byte_val: u8 = match {
+            addr < 0x8000u16 -> |gbc_mem|::cart_read_rom(cart, grom, addr),
+            (addr >= 0xA000u16) && (addr < 0xC000u16) -> |gbc_mem|::cart_read_sram(cart, gmem, addr),
+            _ -> 0xFFu8
+        };
+        dst[idx] = byte_val;
+        read_loop(cart, gmem, grom, base_addr, dst, idx + 1u64);
+    }
+}
+
+// Run a coupled N64 + Transfer Pak GBC Cartridge execution slice, automatically
+// servicing every `SI_PIF_ADDR_WR64B` 32-byte GB bus request before the VR4300
+// reads back `SI_PIF_ADDR_RD64B`.
+public machine run_coupled_n64_transfer_pak(
+    console: @mutable |n64_core|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    n64_rom: @[u8],
+    n64_sram: @mutable [u8],
+    bridge: @mutable TransferPakBridge,
+    gbc_mem: @mutable |gbc_mem|::GbcMemory,
+    gbc_rom: @[u8],
+    step_budget: u64
+) -> u64
+    reaches none
+{
+    run_rounds(console, rdram, rdram_hidden, n64_rom, n64_sram, bridge, gbc_mem, gbc_rom, step_budget, 0u64, 64u64)
+
+    machine run_rounds(
+        c: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        nrom: @[u8],
+        nsram: @mutable [u8],
+        b: @mutable TransferPakBridge,
+        gmem: @mutable |gbc_mem|::GbcMemory,
+        grom: @[u8],
+        rem_steps: u64,
+        done_steps: u64,
+        rem_rounds: u64
+    ) -> u64
+        terminates by rem_rounds
+        reaches none
+    {
+        transition (rem_rounds == 0u64) || (rem_steps == 0u64) {
+            true -> done_steps,
+            false -> step_round(c, rdram, hid, nrom, nsram, b, gmem, grom, rem_steps, done_steps, rem_rounds)
+        }
+    }
+
+    machine step_round(
+        c: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        nrom: @[u8],
+        nsram: @mutable [u8],
+        b: @mutable TransferPakBridge,
+        gmem: @mutable |gbc_mem|::GbcMemory,
+        grom: @[u8],
+        rem_steps: u64,
+        done_steps: u64,
+        rem_rounds: u64
+    ) -> u64
+        requires rem_rounds > 0u64
+        terminates by rem_rounds
+        reaches none
+    {
+        let r: |n64_core|::N64FrameRunResult = |n64_core|::run_n64_until_frame(c, rdram, hid, nrom, nsram, rem_steps);
+        let next_done: u64 = done_steps +% r.steps_executed;
+        let next_rem: u64 = match rem_steps >= r.steps_executed { true -> rem_steps - r.steps_executed, false -> 0u64 };
+        let serviced: bool8 = service_transfer_pak_if_pending(b, c, gmem, grom);
+        transition serviced {
+            false -> next_done,
+            true -> run_rounds(c, rdram, hid, nrom, nsram, b, gmem, grom, next_rem, next_done, rem_rounds - 1u64)
+        }
+    }
+}
