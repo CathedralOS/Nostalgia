@@ -1,0 +1,348 @@
+// Nintendo 64 (`NUS-001` / `NUS-CPU-04`) Power Tree, Expansion Bay & Clock Generator.
+//
+// Models the real electrical power distribution and clock tree:
+//   - `NUS-002` Power Supply Brick (120V AC -> +3.3V DC @ 2.7A, +12V DC @ 0.8A) via 6-pin rear edge connector
+//   - Main Power Slide Switch (SW1: OFF / ON) & Reset Tactile Switch (SW2: Released / Pressed -> PIF NMI -> 500ms warm reset)
+//   - Board rails: `+3.3V_DIG`, `+3.3V_RDRAM`, `+1.8V_VTERM` (Rambus termination), `+12V_AV` (AVDC + BU9480F), Red Power LED
+//   - 36-pin Rambus Memory Expansion Bay (`J_EXP`): Absent (unterminated bus -> boot halt!),
+//     `NUS-008` Jumper Pak (4 MiB RDRAM + passive termination), or `NUS-007` Expansion Pak (8 MiB RDRAM + termination)
+//   - `U8 MX8330` Master Clock Generator (14.31818 MHz crystal -> 93.75 MHz VR4300, 62.5 MHz RCP,
+//     250 MHz Rambus channel, 48.6818 MHz NTSC VI DAC, 44.1 kHz BU9480F audio DAC)
+//
+// Uses Fabrica's `{electrical}/contacts.omg` series contact solver directly to evaluate
+// PSU -> Power Switch continuity and Rambus channel termination continuity, AND
+// `{electrical}/power_tree.omg` multi-rail DC/DC + LDO + junction thermal solver
+// (`solve_nus001_power_tree`) for VR4300, RCP, RDRAM 4 MiB vs 8 MiB Expansion Pak,
+// `+1.8V_VTERM` Rambus termination, and `+12V_AV` / `+5V_AV` audio/video rails.
+use {electrical}/contacts.omg;
+use {electrical}/power_tree.omg as pt;
+
+public const SRC_NUS002_PSU: u32 = 6u32;
+public const NUS_RAIL_3V3_DIG: u32 = 0u32;
+public const NUS_RAIL_1V8_VTERM: u32 = 1u32;
+public const NUS_RAIL_12V_AV: u32 = 2u32;
+public const NUS_RAIL_5V_AV: u32 = 3u32;
+
+public const PSU_ABSENT: u32 = 0u32;
+public const PSU_SEATED: u32 = 1u32;
+public const PSU_FAULTY_3V3: u32 = 2u32;
+public const PSU_FAULTY_12V: u32 = 3u32;
+
+public const EXP_ABSENT: u32 = 0u32;
+public const EXP_JUMPER_PAK_NUS008: u32 = 1u32;
+public const EXP_EXPANSION_PAK_NUS007: u32 = 2u32;
+
+// Real NTSC Nintendo 64 clock frequencies (Hz).
+public const XTAL_HZ: u64 = 14318180u64;
+public const VR4300_CLOCK_HZ: u64 = 93750000u64;
+public const RCP_CLOCK_HZ: u64 = 62500000u64;
+public const RDRAM_BUS_HZ: u64 = 250000000u64;
+public const VI_NTSC_DAC_HZ: u64 = 48681812u64;
+public const AI_DAC_DEFAULT_HZ: u64 = 44100u64;
+
+// Nominal rail voltages in millivolts and max current ratings in milliamps.
+public const RAIL_3V3_MV: u32 = 3300u32;
+public const RAIL_1V8_VTERM_MV: u32 = 1800u32;
+public const RAIL_12V_AV_MV: u32 = 12000u32;
+public const PSU_3V3_MAX_MA: u32 = 2700u32;
+public const PSU_12V_MAX_MA: u32 = 800u32;
+
+// Real PIF warm reset pulse takes ~500 ms (30 frames at 60 Hz NTSC).
+public const RESET_NMI_FRAMES: u32 = 30u32;
+
+public data PowerInputs [copy] {
+    psu_state: u32; // PSU_ABSENT / PSU_SEATED / PSU_FAULTY_3V3 / PSU_FAULTY_12V
+    ac_mains_present: bool8; // 120V AC wall mains supplied to NUS-002
+    power_switch_on: bool8; // Front-left slide switch SW1
+    reset_pressed: bool8; // Front-left tactile switch SW2
+    expansion_bay: u32; // EXP_ABSENT / EXP_JUMPER_PAK_NUS008 / EXP_EXPANSION_PAK_NUS007
+    reset_nmi_countdown: u32; // Remaining frames of PIF pre-NMI hold before warm reset
+}
+
+public data ClockTreeState [copy] {
+    crystal_oscillating: bool8;
+    xtal_hz: u64;
+    vr4300_hz: u64;
+    rcp_hz: u64;
+    rdram_hz: u64;
+    vi_dac_hz: u64;
+    ai_dac_hz: u64;
+}
+
+public data PowerRails [copy] {
+    psu_contact: |contacts|::Supply;
+    rambus_contact: |contacts|::Supply;
+    rail_3v3_dig_ok: bool8;
+    rail_3v3_rdram_ok: bool8;
+    rail_1v8_vterm_ok: bool8;
+    rail_12v_av_ok: bool8;
+    rail_3v3_mv: u32;
+    rail_1v8_mv: u32;
+    rail_12v_mv: u32;
+    power_led_lit: bool8;
+    rambus_terminated: bool8;
+    rdram_size_bytes: u64;
+    cpu_reset_n: bool8; // Active-low reset line: true = released (CPU may run), false = held in reset
+    pif_nmi_pending: bool8;
+    fault_code: u32; // 0 = nominal, 1 = no power, 2 = 3.3V fault, 3 = 12V AV fault, 4 = Rambus unterminated, 5 = reset held
+    clocks: ClockTreeState;
+}
+
+public const FAULT_NONE: u32 = 0u32;
+public const FAULT_NO_POWER: u32 = 1u32;
+public const FAULT_PSU_3V3: u32 = 2u32;
+public const FAULT_PSU_12V_AV: u32 = 3u32;
+public const FAULT_RAMBUS_UNTERMINATED: u32 = 4u32;
+public const FAULT_RESET_HELD: u32 = 5u32;
+
+public machine default_power_inputs(
+) -> PowerInputs
+    reaches none
+{
+    PowerInputs {
+        psu_state: PSU_SEATED,
+        ac_mains_present: true,
+        power_switch_on: false,
+        reset_pressed: false,
+        expansion_bay: EXP_EXPANSION_PAK_NUS007,
+        reset_nmi_countdown: 0u32
+    }
+}
+
+public machine solve_power_tree(
+    inputs: @PowerInputs
+) -> PowerRails
+    reaches none
+{
+    // Evaluate 6-pin NUS-002 rear connector + SW1 slide switch via Fabrica series contacts.
+    let psu_contact_code: u32 = match inputs.psu_state == PSU_ABSENT || !inputs.ac_mains_present {
+        true -> |contacts|::ABSENT,
+        false -> |contacts|::SEATED
+    };
+    let sw_path: |contacts|::Supply = |contacts|::start(inputs.power_switch_on);
+    let psu_supply: |contacts|::Supply = |contacts|::cell(sw_path, psu_contact_code);
+
+    let dig_3v3_ok: bool8 = psu_supply.powered && (inputs.psu_state != PSU_FAULTY_3V3);
+    let av_12v_ok: bool8 = psu_supply.powered && (inputs.psu_state != PSU_FAULTY_12V);
+
+    // Evaluate 36-pin J_EXP Rambus channel termination continuity via Fabrica contacts.
+    let exp_contact_code: u32 = match inputs.expansion_bay == EXP_ABSENT {
+        true -> |contacts|::ABSENT,
+        false -> |contacts|::SEATED
+    };
+    let rambus_base: |contacts|::Supply = |contacts|::start(dig_3v3_ok);
+    let rambus_supply: |contacts|::Supply = |contacts|::cell(rambus_base, exp_contact_code);
+
+    let rambus_terminated: bool8 = (inputs.expansion_bay == EXP_JUMPER_PAK_NUS008) || (inputs.expansion_bay == EXP_EXPANSION_PAK_NUS007);
+    let rdram_3v3_ok: bool8 = dig_3v3_ok;
+    let vterm_1v8_ok: bool8 = dig_3v3_ok && rambus_supply.powered;
+
+    let rdram_bytes: u64 = match {
+        inputs.expansion_bay == EXP_EXPANSION_PAK_NUS007 -> 8388608u64,
+        inputs.expansion_bay == EXP_JUMPER_PAK_NUS008 -> 4194304u64,
+        _ -> 0u64
+    };
+
+    // Front red LED is driven directly by +3.3V_DIG (lights even if Jumper Pak is missing!).
+    let led_lit: bool8 = dig_3v3_ok;
+
+    // CPU & RCP only release reset when +3.3V_DIG is valid, Rambus is terminated, and Reset is not held.
+    let reset_released: bool8 = dig_3v3_ok && vterm_1v8_ok && rambus_terminated && !inputs.reset_pressed;
+    let nmi_pending: bool8 = dig_3v3_ok && (inputs.reset_pressed || inputs.reset_nmi_countdown > 0u32);
+
+    let fault: u32 = match {
+        !inputs.power_switch_on || inputs.psu_state == PSU_ABSENT || !inputs.ac_mains_present -> FAULT_NO_POWER,
+        inputs.psu_state == PSU_FAULTY_3V3 -> FAULT_PSU_3V3,
+        !rambus_terminated -> FAULT_RAMBUS_UNTERMINATED,
+        inputs.reset_pressed -> FAULT_RESET_HELD,
+        inputs.psu_state == PSU_FAULTY_12V -> FAULT_PSU_12V_AV,
+        _ -> FAULT_NONE
+    };
+
+    let clk_active: bool8 = dig_3v3_ok;
+    let clocks: ClockTreeState = ClockTreeState {
+        crystal_oscillating: clk_active,
+        xtal_hz: match clk_active {
+            true -> XTAL_HZ,
+            false -> 0u64
+        },
+        vr4300_hz: match reset_released {
+            true -> VR4300_CLOCK_HZ,
+            false -> 0u64
+        },
+        rcp_hz: match reset_released {
+            true -> RCP_CLOCK_HZ,
+            false -> 0u64
+        },
+        rdram_hz: match reset_released {
+            true -> RDRAM_BUS_HZ,
+            false -> 0u64
+        },
+        vi_dac_hz: match clk_active && av_12v_ok {
+            true -> VI_NTSC_DAC_HZ,
+            false -> 0u64
+        },
+        ai_dac_hz: match clk_active && av_12v_ok {
+            true -> AI_DAC_DEFAULT_HZ,
+            false -> 0u64
+        }
+    };
+
+    PowerRails {
+        psu_contact: psu_supply,
+        rambus_contact: rambus_supply,
+        rail_3v3_dig_ok: dig_3v3_ok,
+        rail_3v3_rdram_ok: rdram_3v3_ok,
+        rail_1v8_vterm_ok: vterm_1v8_ok,
+        rail_12v_av_ok: av_12v_ok,
+        rail_3v3_mv: match dig_3v3_ok {
+            true -> RAIL_3V3_MV,
+            false -> 0u32
+        },
+        rail_1v8_mv: match vterm_1v8_ok {
+            true -> RAIL_1V8_VTERM_MV,
+            false -> 0u32
+        },
+        rail_12v_mv: match av_12v_ok {
+            true -> RAIL_12V_AV_MV,
+            false -> 0u32
+        },
+        power_led_lit: led_lit,
+        rambus_terminated: rambus_terminated,
+        rdram_size_bytes: rdram_bytes,
+        cpu_reset_n: reset_released,
+        pif_nmi_pending: nmi_pending,
+        fault_code: fault,
+        clocks: clocks
+    }
+}
+
+// ============================================================================
+// Real Fabrica Multi-Rail Power & Junction Thermal Model (`{electrical}/power_tree.omg`)
+// ============================================================================
+// Models the `NUS-002` PSU feeding 4 regulated `NUS-CPU-04` domains:
+//   - Rail 0 (`NUS_RAIL_3V3_DIG`):   +3.3V Digital & RDRAM Buck (max 2700 mA, 88% eff)
+//   - Rail 1 (`NUS_RAIL_1V8_VTERM`): +1.8V Rambus Termination LDO off +3.3V (max 500 mA)
+//   - Rail 2 (`NUS_RAIL_12V_AV`):    +12.0V Analog Video/Audio Rail (max 800 mA)
+//   - Rail 3 (`NUS_RAIL_5V_AV`):     +5.0V AVDC & Multi-Out LDO off +12V_AV (max 350 mA)
+// Captures realistic thermal dissipation for `U1 VR4300`, `U2 RCP`, `U3/U4` 4 MiB RDRAM,
+// optional `NUS-007` 4 MiB Expansion Pak (8 MiB total), Rambus termination, and AV stage.
+public machine build_nus001_power_model(
+    has_expansion_pak: bool8,
+    high_rdp_load: bool8
+) -> |pt|::PowerTree
+    reaches none
+{
+    let src: |pt|::PowerSource = |pt|::PowerSource {
+        kind: SRC_NUS002_PSU,
+        open_circuit_mv: 12400, // NUS-002 brick nominal +12.4V unloaded, 40 mOhm ESR
+        internal_mohm: 40,
+        capacity_mah: 0u32,
+        min_operating_mv: 10500,
+        usb_attached: false,
+        charge_current_ma: 0
+    };
+    mutable t: |pt|::PowerTree = |pt|::empty_power_tree(src, 250); // 25.0 C room ambient
+
+    // Rail 0: +3.3V Digital & RDRAM synchronous buck (2.7 A max per NUS-002 spec).
+    _ = |pt|::add_rail(
+        @mutable t,
+        |pt|::PowerRail {
+            topology: |pt|::TOPO_BUCK,
+            target_mv: 3300,
+            efficiency_pct: 88u32,
+            max_ma: 2700,
+            enabled: true,
+            parent_rail: -1
+        }
+    );
+    // Rail 1: +1.8V_VTERM Rambus termination LDO cascaded off +3.3V.
+    _ = |pt|::add_rail(
+        @mutable t,
+        |pt|::PowerRail {
+            topology: |pt|::TOPO_LDO,
+            target_mv: 1800,
+            efficiency_pct: 55u32,
+            max_ma: 500,
+            enabled: true,
+            parent_rail: 0
+        }
+    );
+    // Rail 2: +12.0V_AV audio/video output rail (0.8 A max per NUS-002 spec).
+    _ = |pt|::add_rail(
+        @mutable t,
+        |pt|::PowerRail {
+            topology: |pt|::TOPO_LDO,
+            target_mv: 12000,
+            efficiency_pct: 95u32,
+            max_ma: 800,
+            enabled: true,
+            parent_rail: -1
+        }
+    );
+    // Rail 3: +5.0V_AV 7805 linear regulator for AVDC/Multi-Out cascaded off +12V_AV.
+    _ = |pt|::add_rail(
+        @mutable t,
+        |pt|::PowerRail {
+            topology: |pt|::TOPO_LDO,
+            target_mv: 5000,
+            efficiency_pct: 42u32,
+            max_ma: 350,
+            enabled: true,
+            parent_rail: 2
+        }
+    );
+
+    let cpu_ma: i32 = match high_rdp_load {
+        true -> 540,
+        false -> 420
+    };
+    let rcp_ma: i32 = match high_rdp_load {
+        true -> 820,
+        false -> 550
+    };
+    let rdram_base_ma: i32 = match high_rdp_load {
+        true -> 440,
+        false -> 360
+    };
+    let exp_pak_ma: i32 = match has_expansion_pak {
+        true ->
+            match high_rdp_load {
+                true -> 460,
+                false -> 380
+            },
+        false -> 0
+    };
+    let vterm_ma: i32 = match has_expansion_pak {
+        true -> 180,
+        false -> 120
+    };
+
+    // Load 0: U1 NEC VR4300 CPU (93.75 MHz, aluminum thermal block theta_JA = 18.0 C/W).
+    _ = |pt|::add_load(@mutable t, |pt|::PowerLoad { rail_index: NUS_RAIL_3V3_DIG, current_ma: cpu_ma, theta_ja_dc_per_w: 180, max_tj_dc: 850 });
+    // Load 1: U2 SGI Reality Coprocessor RCP (62.5 MHz, thermal block theta_JA = 16.5 C/W).
+    _ = |pt|::add_load(@mutable t, |pt|::PowerLoad { rail_index: NUS_RAIL_3V3_DIG, current_ma: rcp_ma, theta_ja_dc_per_w: 165, max_tj_dc: 850 });
+    // Load 2: U3/U4 Onboard 4 MiB Rambus RDRAM (250 MHz, theta_JA = 22.0 C/W).
+    _ = |pt|::add_load(@mutable t, |pt|::PowerLoad { rail_index: NUS_RAIL_3V3_DIG, current_ma: rdram_base_ma, theta_ja_dc_per_w: 220, max_tj_dc: 850 });
+    // Load 3: J_EXP NUS-007 4 MiB Expansion Pak (compact red heatsink theta_JA = 31.0 C/W).
+    _ = |pt|::add_load(@mutable t, |pt|::PowerLoad { rail_index: NUS_RAIL_3V3_DIG, current_ma: exp_pak_ma, theta_ja_dc_per_w: 310, max_tj_dc: 850 });
+    // Load 4: +1.8V_VTERM Rambus 28-Ohm termination network.
+    _ = |pt|::add_load(@mutable t, |pt|::PowerLoad { rail_index: NUS_RAIL_1V8_VTERM, current_ma: vterm_ma, theta_ja_dc_per_w: 450, max_tj_dc: 850 });
+    // Load 5: U5 PIF-NUS + U8 MX8330 + Game Pak ROM + Joybus controllers (+3.3V).
+    _ = |pt|::add_load(@mutable t, |pt|::PowerLoad { rail_index: NUS_RAIL_3V3_DIG, current_ma: 210, theta_ja_dc_per_w: 350, max_tj_dc: 850 });
+    // Load 6: U9 AVDC / AMP-NUS analog video & BU9480F audio driver (+12V_AV).
+    _ = |pt|::add_load(@mutable t, |pt|::PowerLoad { rail_index: NUS_RAIL_12V_AV, current_ma: 140, theta_ja_dc_per_w: 180, max_tj_dc: 850 });
+    // Load 7: +5.0V AVDC digital & Multi-Out Pin 10 bias (+5V_AV).
+    _ = |pt|::add_load(@mutable t, |pt|::PowerLoad { rail_index: NUS_RAIL_5V_AV, current_ma: 110, theta_ja_dc_per_w: 380, max_tj_dc: 850 });
+    t
+}
+
+public machine solve_nus001_power_tree(
+    has_expansion_pak: bool8,
+    high_rdp_load: bool8
+) -> |pt|::PowerTreeReport
+    reaches none
+{
+    let tree: |pt|::PowerTree = build_nus001_power_model(has_expansion_pak, high_rdp_load);
+    |pt|::solve_power_tree(@tree)
+}
