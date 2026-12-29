@@ -1,0 +1,823 @@
+// Unified multi-console `DesktopSessionManager` for `nostalgia_desktop`.
+//
+// Wraps `runtime/sessions::Session` + ALL 5 Milestone-1 consoles (`NES`, `SNES`,
+// `GBA`, `GameCube`, `Wii`), `host/graphics` RGBA8 pixel conversion, `host/audio`
+// rational resampling + lock-free SPSC ring buffer, `host/input` unified `PadState`,
+// F1-F4 `NTST0001` savestates + whole-universe rewind, and `.ntas` v2 TAS Studio.
+//
+// All core session machines are pure (`reaches none`) so both the native desktop
+// application and automated tests exercise the exact same multi-console engine!
+
+use {nostalgia_console_gamecube}/console.omg as gc_con;
+use {nostalgia_console_gamecube}/dol_loader.omg as gc_dol;
+use {nostalgia_console_gba}/console.omg as gba_con;
+use {nostalgia_console_nes}/console.omg as nes_con;
+use {nostalgia_console_wii}/console.omg as wii_con;
+use {nostalgia_console_wii}/ios/ios.omg as wii_ios;
+use {nostalgia_host_audio}/audio.omg as host_audio;
+use {nostalgia_host_audio}/resampler.omg as host_resample;
+use {nostalgia_host_input}/input.omg as host_input;
+use {nostalgia_host_library}/library.omg as host_lib;
+use {nostalgia_media_cartridges}/zip_reader.omg as zip;
+use {nostalgia_media_discs}/disc.omg as media_disc;
+use {nostalgia_runtime_execution}/universe_time.omg as utime;
+use {nostalgia_runtime_machines}/machines.omg as rt_machines;
+use {nostalgia_runtime_machines}/settings.omg as rt_settings;
+use {nostalgia_runtime_sessions}/sessions.omg as rt_sessions;
+use {nostalgia_snes}/console.omg as snes_con;
+use {silicon_core}/fault.omg as silicon_fault;
+use config/config.omg as cfg;
+use sessions/multi_grid.omg as grid;
+use sessions/savestates.omg as saves;
+use tas/tas.omg as tas_ctrl;
+
+// Standard 60 Hz frame step in picoseconds (`1 / 60 s = 16,666,666,667 ps`).
+public const FRAME_STEP_PICOSECONDS: u64 = 16_666_666_667u64;
+public const GC_VIDEO_WIDTH: u32 = 320u32;
+public const GC_VIDEO_HEIGHT: u32 = 240u32;
+public const GC_FRAME_STEP_BUDGET: u64 = 512u64;
+public const WII_FRAME_STARLET_TICKS: u64 = 128u64;
+
+public data ActiveSessionMode [copy] {
+    case LibraryIdle;
+    case SingleConsole;
+    case MultiConsoleGrid;
+}
+
+public data DesktopSessionManager {
+    session: |rt_sessions|::Session;
+    mode: ActiveSessionMode;
+    primary_console: |rt_machines|::ConsoleKind;
+    running: bool8;
+    paused: bool8;
+    fast_forward: bool8;
+    frame_count: u64;
+    active_title: |host_lib|::FixedText;
+    active_game_id: |cfg|::GameIdKey;
+    grid: |grid|::MultiGridState;
+    savestates: |saves|::SavestateBank;
+    tas: |tas_ctrl|::TasStudioController;
+    pad: |host_input|::PadState;
+    audio_resampler: |host_resample|::RationalResampler;
+    audio_ring: |host_audio|::StereoRingBuffer;
+    audio_frames_pushed: u64;
+    last_disc_format: |media_disc|::DiscFormat;
+}
+
+public machine init_session_manager(
+    mgr: @mutable DesktopSessionManager
+)
+    reaches none
+{
+    |rt_sessions|::init_session(@mutable mgr.session);
+    mgr.mode = ActiveSessionMode::LibraryIdle;
+    mgr.primary_console = |rt_machines|::ConsoleKind::Nes;
+    mgr.running = false;
+    mgr.paused = false;
+    mgr.fast_forward = false;
+    mgr.frame_count = 0u64;
+    mgr.active_title = |host_lib|::fixed_text_empty();
+    mgr.active_game_id = |cfg|::game_id_empty();
+    |grid|::init_multi_grid(@mutable mgr.grid);
+    |saves|::init_savestate_bank(@mutable mgr.savestates);
+    |tas_ctrl|::init_tas_controller(@mutable mgr.tas);
+    mgr.pad = |host_input|::pad_neutral();
+    mgr.audio_resampler = |host_resample|::resampler_new(48_000u64, 48_000u64);
+    |host_audio|::ring_init(@mutable mgr.audio_ring);
+    mgr.audio_frames_pushed = 0u64;
+    mgr.last_disc_format = |media_disc|::DiscFormat::Unknown;
+}
+
+// ---------------------------------------------------------------------------
+// ConsoleFamily <-> ConsoleKind Mapping & Unified PadState Translation
+// ---------------------------------------------------------------------------
+
+public machine console_kind_from_family(
+    family: |host_lib|::ConsoleFamily
+) -> |rt_machines|::ConsoleKind
+    reaches none
+{
+    transition family {
+        |host_lib|::ConsoleFamily::Nes -> |rt_machines|::ConsoleKind::Nes,
+        |host_lib|::ConsoleFamily::Snes -> |rt_machines|::ConsoleKind::Snes,
+        |host_lib|::ConsoleFamily::Gba -> |rt_machines|::ConsoleKind::Gba,
+        |host_lib|::ConsoleFamily::GameCube -> |rt_machines|::ConsoleKind::GameCube,
+        |host_lib|::ConsoleFamily::Wii -> |rt_machines|::ConsoleKind::Wii,
+        _ -> |rt_machines|::ConsoleKind::Nes
+    }
+}
+
+public machine pad_to_nes_buttons(
+    pad: @|host_input|::PadState
+) -> u64
+    reaches none
+{
+    let b: u32 = pad.buttons;
+    let bit_a: u64 = match (b & |host_input|::BTN_A) != 0u32 {
+        true -> 0x01u64,
+        false -> 0u64
+    };
+    let bit_b: u64 = match (b & |host_input|::BTN_B) != 0u32 {
+        true -> 0x02u64,
+        false -> 0u64
+    };
+    let bit_sel: u64 = match (b & |host_input|::BTN_SELECT) != 0u32 {
+        true -> 0x04u64,
+        false -> 0u64
+    };
+    let bit_st: u64 = match (b & |host_input|::BTN_START) != 0u32 {
+        true -> 0x08u64,
+        false -> 0u64
+    };
+    let bit_up: u64 = match (b & |host_input|::BTN_DPAD_UP) != 0u32 {
+        true -> 0x10u64,
+        false -> 0u64
+    };
+    let bit_dn: u64 = match (b & |host_input|::BTN_DPAD_DOWN) != 0u32 {
+        true -> 0x20u64,
+        false -> 0u64
+    };
+    let bit_lt: u64 = match (b & |host_input|::BTN_DPAD_LEFT) != 0u32 {
+        true -> 0x40u64,
+        false -> 0u64
+    };
+    let bit_rt: u64 = match (b & |host_input|::BTN_DPAD_RIGHT) != 0u32 {
+        true -> 0x80u64,
+        false -> 0u64
+    };
+    bit_a | bit_b | bit_sel | bit_st | bit_up | bit_dn | bit_lt | bit_rt
+}
+
+public machine pad_to_snes_buttons(
+    pad: @|host_input|::PadState
+) -> u64
+    reaches none
+{
+    let b: u32 = pad.buttons;
+    let bit_b: u64 = match (b & |host_input|::BTN_B) != 0u32 {
+        true -> 0x8000u64,
+        false -> 0u64
+    };
+    let bit_y: u64 = match (b & |host_input|::BTN_Y) != 0u32 {
+        true -> 0x4000u64,
+        false -> 0u64
+    };
+    let bit_sel: u64 = match (b & |host_input|::BTN_SELECT) != 0u32 {
+        true -> 0x2000u64,
+        false -> 0u64
+    };
+    let bit_st: u64 = match (b & |host_input|::BTN_START) != 0u32 {
+        true -> 0x1000u64,
+        false -> 0u64
+    };
+    let bit_up: u64 = match (b & |host_input|::BTN_DPAD_UP) != 0u32 {
+        true -> 0x0800u64,
+        false -> 0u64
+    };
+    let bit_dn: u64 = match (b & |host_input|::BTN_DPAD_DOWN) != 0u32 {
+        true -> 0x0400u64,
+        false -> 0u64
+    };
+    let bit_lt: u64 = match (b & |host_input|::BTN_DPAD_LEFT) != 0u32 {
+        true -> 0x0200u64,
+        false -> 0u64
+    };
+    let bit_rt: u64 = match (b & |host_input|::BTN_DPAD_RIGHT) != 0u32 {
+        true -> 0x0100u64,
+        false -> 0u64
+    };
+    let bit_a: u64 = match (b & |host_input|::BTN_A) != 0u32 {
+        true -> 0x0080u64,
+        false -> 0u64
+    };
+    let bit_x: u64 = match (b & |host_input|::BTN_X) != 0u32 {
+        true -> 0x0040u64,
+        false -> 0u64
+    };
+    let bit_l: u64 = match (b & |host_input|::BTN_L) != 0u32 {
+        true -> 0x0020u64,
+        false -> 0u64
+    };
+    let bit_r: u64 = match (b & |host_input|::BTN_R) != 0u32 {
+        true -> 0x0010u64,
+        false -> 0u64
+    };
+    bit_b | bit_y | bit_sel | bit_st | bit_up | bit_dn | bit_lt | bit_rt | bit_a | bit_x | bit_l | bit_r
+}
+
+public machine pad_to_gba_keypad(
+    pad: @|host_input|::PadState
+) -> u16
+    reaches none
+{
+    let b: u32 = pad.buttons;
+    let m0: u16 = match (b & |host_input|::BTN_A) != 0u32 {
+        true -> |gba_con|::KEY_A,
+        false -> 0u16
+    };
+    let m1: u16 = match (b & |host_input|::BTN_B) != 0u32 {
+        true -> |gba_con|::KEY_B,
+        false -> 0u16
+    };
+    let m2: u16 = match (b & |host_input|::BTN_SELECT) != 0u32 {
+        true -> |gba_con|::KEY_SELECT,
+        false -> 0u16
+    };
+    let m3: u16 = match (b & |host_input|::BTN_START) != 0u32 {
+        true -> |gba_con|::KEY_START,
+        false -> 0u16
+    };
+    let m4: u16 = match (b & |host_input|::BTN_DPAD_RIGHT) != 0u32 {
+        true -> |gba_con|::KEY_RIGHT,
+        false -> 0u16
+    };
+    let m5: u16 = match (b & |host_input|::BTN_DPAD_LEFT) != 0u32 {
+        true -> |gba_con|::KEY_LEFT,
+        false -> 0u16
+    };
+    let m6: u16 = match (b & |host_input|::BTN_DPAD_UP) != 0u32 {
+        true -> |gba_con|::KEY_UP,
+        false -> 0u16
+    };
+    let m7: u16 = match (b & |host_input|::BTN_DPAD_DOWN) != 0u32 {
+        true -> |gba_con|::KEY_DOWN,
+        false -> 0u16
+    };
+    let m8: u16 = match (b & |host_input|::BTN_R) != 0u32 {
+        true -> |gba_con|::KEY_R,
+        false -> 0u16
+    };
+    let m9: u16 = match (b & |host_input|::BTN_L) != 0u32 {
+        true -> |gba_con|::KEY_L,
+        false -> 0u16
+    };
+    m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7 | m8 | m9
+}
+
+public machine resampler_for_console(
+    kind: |rt_machines|::ConsoleKind
+) -> |host_resample|::RationalResampler
+    reaches none
+{
+    transition kind {
+        |rt_machines|::ConsoleKind::Nes -> |host_resample|::resampler_new(48_000u64, 48_000u64),
+        |rt_machines|::ConsoleKind::Snes -> |host_resample|::resampler_snes_to_48k(),
+        |rt_machines|::ConsoleKind::Gba -> |host_resample|::resampler_gba_to_48k(),
+        |rt_machines|::ConsoleKind::GameCube -> |host_resample|::resampler_gc_to_48k(),
+        |rt_machines|::ConsoleKind::Wii -> |host_resample|::resampler_gc_to_48k(),
+        _ -> |host_resample|::resampler_new(48_000u64, 48_000u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-Console Session Configuration (All 5 Milestone-1 Consoles + .zip)
+// ---------------------------------------------------------------------------
+
+public machine configure_single_console_session(
+    mgr: @mutable DesktopSessionManager,
+    hw_cfg: @|cfg|::HardwareConfigSection,
+    console_kind: |rt_machines|::ConsoleKind,
+    title: @[u8],
+    game_id: |cfg|::GameIdKey
+) -> bool8
+    reaches none
+{
+    let profile: |rt_settings|::DeterministicHardwareProfile = |cfg|::resolve_effective_hardware_profile(
+        hw_cfg,
+        console_kind,
+        @game_id,
+        mgr.tas.profile_locked,
+        @mgr.tas.locked_profile
+    );
+    |rt_sessions|::init_session(@mutable mgr.session);
+    |grid|::init_multi_grid(@mutable mgr.grid);
+    mgr.grid.layout_mode = |grid|::GridLayoutMode::Single1x1;
+    let added: |rt_sessions|::AddMachineResult = |rt_sessions|::add_machine(@mutable mgr.session, profile);
+    let ok: bool8 = match added {
+        |rt_sessions|::AddMachineResult::Added { machine_id } -> {
+            |rt_sessions|::sync_session_islands(@mutable mgr.session);
+            let vid_desc: |rt_machines|::ConsoleKind = console_kind;
+            let width: u32 = match vid_desc {
+                |rt_machines|::ConsoleKind::Nes -> 256u32,
+                |rt_machines|::ConsoleKind::Snes -> 256u32,
+                |rt_machines|::ConsoleKind::Gba -> 240u32,
+                _ -> GC_VIDEO_WIDTH
+            };
+            let height: u32 = match vid_desc {
+                |rt_machines|::ConsoleKind::Nes -> 240u32,
+                |rt_machines|::ConsoleKind::Snes -> 224u32,
+                |rt_machines|::ConsoleKind::Gba -> 160u32,
+                _ -> GC_VIDEO_HEIGHT
+            };
+            _ = |grid|::set_viewport_slot(@mutable mgr.grid, 0u64, console_kind, machine_id, width, height, |grid|::console_short_label(console_kind));
+            mgr.mode = ActiveSessionMode::SingleConsole;
+            mgr.primary_console = console_kind;
+            mgr.running = true;
+            mgr.paused = false;
+            mgr.frame_count = 0u64;
+            mgr.active_title = |host_lib|::fixed_text_from_slice(title);
+            mgr.active_game_id = game_id;
+            mgr.audio_resampler = resampler_for_console(console_kind);
+            |host_audio|::ring_clear(@mgr.audio_ring);
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+// Extract the first cartridge image inside a `.zip` archive (for `.nes`/`.sfc`/`.smc`/`.gba`).
+public machine extract_zip_cartridge(
+    archive_bytes: @[u8],
+    out_rom: @mutable [u8]
+) -> |zip|::ZipExtractResult
+    reaches none
+{
+    let nes_try: |zip|::ZipExtractResult = |zip|::extract_zip_member(archive_bytes, ".nes", out_rom);
+    let res: |zip|::ZipExtractResult = match nes_try.status == |zip|::ZipExtractStatus::Ok {
+        true -> nes_try,
+        false -> {
+            let sfc_try: |zip|::ZipExtractResult = |zip|::extract_zip_member(archive_bytes, ".sfc", out_rom);
+            match sfc_try.status == |zip|::ZipExtractStatus::Ok {
+                true -> sfc_try,
+                false -> {
+                    let smc_try: |zip|::ZipExtractResult = |zip|::extract_zip_member(archive_bytes, ".smc", out_rom);
+                    match smc_try.status == |zip|::ZipExtractStatus::Ok {
+                        true -> smc_try,
+                        false -> |zip|::extract_zip_member(archive_bytes, ".gba", out_rom)
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+// Inspect a GameCube/Wii optical disc header (`.iso`, `.gcm`, `.rvz`, `.wbfs`)
+// or `.dol` executable header into `mgr.last_disc_format`.
+public machine inspect_optical_image(
+    mgr: @mutable DesktopSessionManager,
+    head_bytes: @[u8]
+) -> |media_disc|::DiscFormat
+    reaches none
+{
+    let fmt: |media_disc|::DiscFormat = |media_disc|::detect_disc_format(head_bytes);
+    mgr.last_disc_format = fmt;
+    fmt
+}
+
+// ---------------------------------------------------------------------------
+// Live Mixed 6-Console Grid Session on ONE `UniverseTime`
+// ---------------------------------------------------------------------------
+
+// Register 6 mixed consoles in ONE `runtime/sessions::Session` sharing ONE
+// `UniverseTime` (either All 5 consoles: NES + SNES + 2x GBA + GC + Wii, or
+// NES + SNES + 2x GBA + 2x GC).
+public machine configure_six_console_grid(
+    mgr: @mutable DesktopSessionManager,
+    hw_cfg: @|cfg|::HardwareConfigSection,
+    preset: |grid|::MultiGridPreset,
+    layout: |grid|::GridLayoutMode
+) -> bool8
+    reaches none
+{
+    |rt_sessions|::init_session(@mutable mgr.session);
+    |grid|::init_multi_grid(@mutable mgr.grid);
+    mgr.grid.layout_mode = layout;
+    mgr.grid.preset = preset;
+
+    let p0: |rt_settings|::DeterministicHardwareProfile = |cfg|::get_console_default_profile(hw_cfg, |rt_machines|::ConsoleKind::Nes);
+    let p1: |rt_settings|::DeterministicHardwareProfile = |cfg|::get_console_default_profile(hw_cfg, |rt_machines|::ConsoleKind::Snes);
+    let p2: |rt_settings|::DeterministicHardwareProfile = |cfg|::get_console_default_profile(hw_cfg, |rt_machines|::ConsoleKind::Gba);
+    let p3: |rt_settings|::DeterministicHardwareProfile = |cfg|::get_console_default_profile(hw_cfg, |rt_machines|::ConsoleKind::Gba);
+    let p4: |rt_settings|::DeterministicHardwareProfile = |cfg|::get_console_default_profile(hw_cfg, |rt_machines|::ConsoleKind::GameCube);
+    let sixth_kind: |rt_machines|::ConsoleKind = match preset {
+        |grid|::MultiGridPreset::AllFiveMixed -> |rt_machines|::ConsoleKind::Wii,
+        |grid|::MultiGridPreset::TwoGcMixed -> |rt_machines|::ConsoleKind::GameCube
+    };
+    let p5: |rt_settings|::DeterministicHardwareProfile = |cfg|::get_console_default_profile(hw_cfg, sixth_kind);
+
+    let r0: |rt_sessions|::AddMachineResult = |rt_sessions|::add_machine(@mutable mgr.session, p0);
+    let r1: |rt_sessions|::AddMachineResult = |rt_sessions|::add_machine(@mutable mgr.session, p1);
+    let r2: |rt_sessions|::AddMachineResult = |rt_sessions|::add_machine(@mutable mgr.session, p2);
+    let r3: |rt_sessions|::AddMachineResult = |rt_sessions|::add_machine(@mutable mgr.session, p3);
+    let r4: |rt_sessions|::AddMachineResult = |rt_sessions|::add_machine(@mutable mgr.session, p4);
+    let r5: |rt_sessions|::AddMachineResult = |rt_sessions|::add_machine(@mutable mgr.session, p5);
+
+    let all_ok: bool8 = (r0 in |rt_sessions|::AddMachineResult::Added) && (r1 in |rt_sessions|::AddMachineResult::Added) && (r2 in |rt_sessions|::AddMachineResult::Added)
+        && (r3 in |rt_sessions|::AddMachineResult::Added) && (r4 in |rt_sessions|::AddMachineResult::Added) && (r5 in |rt_sessions|::AddMachineResult::Added);
+
+    match all_ok {
+        true -> {
+            |rt_sessions|::sync_session_islands(@mutable mgr.session);
+            _ = |grid|::set_viewport_slot(@mutable mgr.grid, 0u64, |rt_machines|::ConsoleKind::Nes, 0u32, 256u32, 240u32, "1: NES (2A03)");
+            _ = |grid|::set_viewport_slot(@mutable mgr.grid, 1u64, |rt_machines|::ConsoleKind::Snes, 1u32, 256u32, 224u32, "2: SNES (65816)");
+            _ = |grid|::set_viewport_slot(@mutable mgr.grid, 2u64, |rt_machines|::ConsoleKind::Gba, 2u32, 240u32, 160u32, "3: GBA-A (ARM7)");
+            _ = |grid|::set_viewport_slot(@mutable mgr.grid, 3u64, |rt_machines|::ConsoleKind::Gba, 3u32, 240u32, 160u32, "4: GBA-B (ARM7)");
+            _ = |grid|::set_viewport_slot(@mutable mgr.grid, 4u64, |rt_machines|::ConsoleKind::GameCube, 4u32, GC_VIDEO_WIDTH, GC_VIDEO_HEIGHT, "5: GC (GEKKO)");
+            let sixth_label: @[u8] = match preset {
+                |grid|::MultiGridPreset::AllFiveMixed -> "6: WII (BROADWAY)",
+                |grid|::MultiGridPreset::TwoGcMixed -> "6: GC-B (GEKKO)"
+            };
+            _ = |grid|::set_viewport_slot(@mutable mgr.grid, 5u64, sixth_kind, 5u32, GC_VIDEO_WIDTH, GC_VIDEO_HEIGHT, sixth_label);
+            mgr.mode = ActiveSessionMode::MultiConsoleGrid;
+            mgr.primary_console = |rt_machines|::ConsoleKind::Nes;
+            mgr.running = true;
+            mgr.paused = false;
+            mgr.frame_count = 0u64;
+            mgr.active_title = |host_lib|::fixed_text_from_slice("MULTI-CONSOLE 6-VIEWPORT GRID");
+            mgr.audio_resampler = resampler_for_console(|rt_machines|::ConsoleKind::Nes);
+            |host_audio|::ring_clear(@mgr.audio_ring);
+        },
+        false -> {}
+    };
+    all_ok
+}
+
+// Feed NES mono 16-bit LE PCM bytes into the session's rational resampler + ring buffer.
+machine push_nes_pcm_to_audio(
+    mgr: @mutable DesktopSessionManager,
+    pcm_bytes: @[u8],
+    volume_percent: u8
+)
+    reaches none
+{
+    let sample_count: u64 = pcm_bytes.length / 2u64;
+    let clamped: u64 = match sample_count <= 1024u64 {
+        true -> sample_count,
+        false -> 1024u64
+    };
+    push_loop(mgr, pcm_bytes, clamped, 0u64, volume_percent);
+
+    machine push_loop(
+        mgr: @mutable DesktopSessionManager,
+        pcm_bytes: @[u8],
+        limit: u64,
+        idx: u64,
+        volume_percent: u8
+    )
+        requires idx <= limit
+        terminates by limit - idx
+        reaches none
+    {
+        let b0: u64 = idx *% 2u64;
+        let b1: u64 = b0 +| 1u64;
+        transition (idx < limit) && (b0 < pcm_bytes.length) && (b1 < pcm_bytes.length) {
+            false -> {},
+            true -> push_one(mgr, pcm_bytes, limit, idx, b0, b1, volume_percent)
+        }
+    }
+
+    machine push_one(
+        mgr: @mutable DesktopSessionManager,
+        pcm_bytes: @[u8],
+        limit: u64,
+        idx: u64,
+        b0: u64,
+        b1: u64,
+        volume_percent: u8
+    )
+        requires idx < limit && b0 < pcm_bytes.length && b1 < pcm_bytes.length
+        terminates by limit - idx
+        reaches none
+    {
+        let raw_u16: u16 = (pcm_bytes[b0] as u16) | ((pcm_bytes[b1] as u16) <<% 8u16);
+        let wide: i64 = match raw_u16 >= 32768u16 {
+            true -> (raw_u16 as i64) - 65536i64,
+            false -> raw_u16 as i64
+        };
+        let scaled: i64 = (wide *% (volume_percent as i64)) / 100i64;
+        let sample: i16 = match {
+            scaled < -32768i64 -> -32768i16,
+            scaled > 32767i64 -> 32767i16,
+            _ -> scaled as i16
+        };
+        let pushed: u64 = |host_resample|::resampler_push_frame_to_ring(@mutable mgr.audio_resampler, sample, sample, @mutable mgr.audio_ring);
+        mgr.audio_frames_pushed = mgr.audio_frames_pushed +% pushed;
+        push_loop(mgr, pcm_bytes, limit, idx + 1u64, volume_percent);
+    }
+}
+
+// Feed GBA interleaved stereo i16 PCM frames through the rational 32768->48000 Hz resampler.
+machine push_gba_pcm_to_audio(
+    mgr: @mutable DesktopSessionManager,
+    pcm_samples: @[i16],
+    sample_count: u64,
+    volume_percent: u8
+)
+    reaches none
+{
+    let frame_count: u64 = sample_count / 2u64;
+    let clamped: u64 = match frame_count <= 512u64 {
+        true -> frame_count,
+        false -> 512u64
+    };
+    push_loop(mgr, pcm_samples, clamped, 0u64, volume_percent);
+
+    machine push_loop(
+        mgr: @mutable DesktopSessionManager,
+        pcm_samples: @[i16],
+        limit: u64,
+        idx: u64,
+        volume_percent: u8
+    )
+        requires idx <= limit
+        terminates by limit - idx
+        reaches none
+    {
+        let s0: u64 = idx *% 2u64;
+        let s1: u64 = s0 +| 1u64;
+        transition (idx < limit) && (s0 < pcm_samples.length) && (s1 < pcm_samples.length) {
+            false -> {},
+            true -> push_one(mgr, pcm_samples, limit, idx, s0, s1, volume_percent)
+        }
+    }
+
+    machine push_one(
+        mgr: @mutable DesktopSessionManager,
+        pcm_samples: @[i16],
+        limit: u64,
+        idx: u64,
+        s0: u64,
+        s1: u64,
+        volume_percent: u8
+    )
+        requires idx < limit && s0 < pcm_samples.length && s1 < pcm_samples.length
+        terminates by limit - idx
+        reaches none
+    {
+        let l_scaled: i64 = ((pcm_samples[s0] as i64) *% (volume_percent as i64)) / 100i64;
+        let r_scaled: i64 = ((pcm_samples[s1] as i64) *% (volume_percent as i64)) / 100i64;
+        let l_out: i16 = match {
+            l_scaled < -32768i64 -> -32768i16,
+            l_scaled > 32767i64 -> 32767i16,
+            _ -> l_scaled as i16
+        };
+        let r_out: i16 = match {
+            r_scaled < -32768i64 -> -32768i16,
+            r_scaled > 32767i64 -> 32767i16,
+            _ -> r_scaled as i16
+        };
+        let pushed: u64 = |host_resample|::resampler_push_frame_to_ring(@mutable mgr.audio_resampler, l_out, r_out, @mutable mgr.audio_ring);
+        mgr.audio_frames_pushed = mgr.audio_frames_pushed +% pushed;
+        push_loop(mgr, pcm_samples, limit, idx + 1u64, volume_percent);
+    }
+}
+
+// Synchronize viewport slot cycle telemetry from `Session.machines`.
+machine sync_grid_telemetry_from_session(
+    mgr: @mutable DesktopSessionManager
+)
+    reaches none
+{
+    sync_loop(mgr, 0u64);
+
+    machine sync_loop(
+        mgr: @mutable DesktopSessionManager,
+        slot_idx: u64
+    )
+        requires slot_idx <= |grid|::MAX_GRID_VIEWPORTS
+        terminates by |grid|::MAX_GRID_VIEWPORTS - slot_idx
+        reaches none
+    {
+        transition slot_idx < |grid|::MAX_GRID_VIEWPORTS {
+            false -> {},
+            true -> sync_one(mgr, slot_idx)
+        }
+    }
+
+    machine sync_one(
+        mgr: @mutable DesktopSessionManager,
+        slot_idx: u64
+    )
+        requires slot_idx < |grid|::MAX_GRID_VIEWPORTS
+        terminates by |grid|::MAX_GRID_VIEWPORTS - slot_idx
+        reaches none
+    {
+        let occ: bool8 = mgr.grid.slots[slot_idx].occupied;
+        let mid: u64 = mgr.grid.slots[slot_idx].machine_id as u64;
+        match occ && (mid < mgr.session.machine_count) && (mid < |rt_sessions|::SESSION_MAX_MACHINES) {
+            true -> {
+                mgr.grid.slots[slot_idx].cycles_total = mgr.session.machines[mid].total_cycles;
+                mgr.grid.slots[slot_idx].last_step_cycles = mgr.session.machines[mid].last_step_cycles;
+                mgr.grid.slots[slot_idx].powered_on = mgr.session.machines[mid].power_state == |rt_sessions|::PowerState::Running;
+            },
+            false -> {}
+        };
+        sync_loop(mgr, slot_idx + 1u64);
+    }
+}
+
+// Step ALL 6 mixed consoles together on ONE `UniverseTime` slice (`delta_ps`),
+// advancing NES, SNES, GBA#1, GBA#2, GameCube, and Wii (or GC#2), converting
+// every framebuffer to RGBA8 in `rgba_bank`, and updating audio + telemetry!
+public machine step_six_console_grid_once<'snes_rom, 'gba1, 'gba2>(
+    mgr: @mutable DesktopSessionManager,
+    delta_ps: u64,
+    volume_percent: u8,
+    nes: @mutable |nes_con|::NesConsole,
+    snes: @mutable |snes_con|::SnesConsole<'snes_rom>,
+    gba_a: @mutable |gba_con|::GbaConsole<'gba1>,
+    gba_b: @mutable |gba_con|::GbaConsole<'gba2>,
+    gc: @mutable |gc_con|::GameCubeConsole,
+    gc_mem1: @mutable [u8],
+    gc_efb_raw: @mutable [u8],
+    gc_ipl: @[u8],
+    gc_efb_color: @mutable [u32],
+    gc_efb_z: @mutable [u32],
+    gc_xfb: @mutable [u32],
+    wii: @mutable |wii_con|::WiiConsole,
+    wii_mem1: @mutable [u8],
+    wii_mem2: @mutable [u8],
+    wii_sram: @mutable [u8],
+    wii_boot0: @[u8],
+    rgba_bank: @mutable [u8]
+) -> |rt_sessions|::StepSessionResult
+    reaches none
+{
+    let target_time: |utime|::UniverseTime = |utime|::universe_time_add_u64(mgr.session.universe_time, delta_ps);
+    let step_res: |rt_sessions|::StepSessionResult = |rt_sessions|::step_session_to(@mutable mgr.session, target_time);
+    sync_grid_telemetry_from_session(mgr);
+
+    let nes_btn: u64 = match mgr.grid.focused_viewport == 0u64 {
+        true -> pad_to_nes_buttons(@mgr.pad),
+        false -> 0u64
+    };
+    let snes_btn: u64 = match mgr.grid.focused_viewport == 1u64 {
+        true -> pad_to_snes_buttons(@mgr.pad),
+        false -> 0u64
+    };
+    let gba_a_btn: u16 = match mgr.grid.focused_viewport == 2u64 {
+        true -> pad_to_gba_keypad(@mgr.pad),
+        false -> 0u16
+    };
+    let gba_b_btn: u16 = match mgr.grid.focused_viewport == 3u64 {
+        true -> pad_to_gba_keypad(@mgr.pad),
+        false -> 0u16
+    };
+
+    // Slot 0: NES
+    match nes.cartridge_loaded {
+        true -> {
+            let nes_cycles: u64 = match mgr.grid.slots[0u64].last_step_cycles > 0u64 {
+                true ->
+                    match mgr.grid.slots[0u64].last_step_cycles <= 30_000u64 {
+                        true -> mgr.grid.slots[0u64].last_step_cycles,
+                        false -> 29_780u64
+                    },
+                false -> 2048u64
+            };
+            _ = |nes_con|::step_cycles(nes, nes_cycles, nes_btn);
+            _ = |grid|::update_viewport_from_nes(@mutable mgr.grid, 0u64, |nes_con|::pixel_buffer_indexed8(@$nes), rgba_bank);
+            match mgr.grid.focused_viewport == 0u64 {
+                true -> push_nes_pcm_to_audio(mgr, |nes_con|::audio_samples(@$nes), volume_percent),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    // Slot 1: SNES
+    match snes.cartridge_loaded {
+        true -> {
+            let snes_budget: u64 = match mgr.grid.slots[1u64].last_step_cycles > 0u64 {
+                true ->
+                    match mgr.grid.slots[1u64].last_step_cycles <= 4096u64 {
+                        true -> mgr.grid.slots[1u64].last_step_cycles,
+                        false -> 4096u64
+                    },
+                false -> 1024u64
+            };
+            _ = |snes_con|::step_cycles(snes, snes_budget, snes_btn, 0u64);
+            _ = |grid|::update_viewport_from_rgb555_words(@mutable mgr.grid, 1u64, |snes_con|::picture(@$snes), 256u32, 224u32, rgba_bank);
+        },
+        false -> {}
+    };
+
+    // Slot 2: GBA #1
+    |gba_con|::set_keypad_mask(gba_a, gba_a_btn);
+    _ = |gba_con|::step_cycles(gba_a, 2048u64, 512u64);
+    _ = |grid|::update_viewport_from_rgb555_words(@mutable mgr.grid, 2u64, |gba_con|::pixel_buffer_rgb555(@$gba_a), 240u32, 160u32, rgba_bank);
+    match mgr.grid.focused_viewport == 2u64 {
+        true -> {
+            mutable gba_pcm: [i16; 1024];
+            let drained: u64 = |gba_con|::audio_samples(gba_a, @mutable gba_pcm[..]);
+            push_gba_pcm_to_audio(mgr, @gba_pcm[..], drained, volume_percent);
+        },
+        false -> {}
+    };
+
+    // Slot 3: GBA #2
+    |gba_con|::set_keypad_mask(gba_b, gba_b_btn);
+    _ = |gba_con|::step_cycles(gba_b, 2048u64, 512u64);
+    _ = |grid|::update_viewport_from_rgb555_words(@mutable mgr.grid, 3u64, |gba_con|::pixel_buffer_rgb555(@$gba_b), 240u32, 160u32, rgba_bank);
+
+    // Slot 4: GameCube
+    _ = |gc_con|::run_gamecube_cycles(gc, gc_mem1, gc_efb_raw, gc_ipl, GC_FRAME_STEP_BUDGET);
+    _ = |gc_con|::flush_gamecube_video(gc, gc_efb_color, gc_efb_z, gc_xfb, GC_VIDEO_WIDTH, GC_VIDEO_HEIGHT);
+    _ = |grid|::update_viewport_from_xrgb_u32(@mutable mgr.grid, 4u64, @gc_xfb[..], GC_VIDEO_WIDTH, GC_VIDEO_HEIGHT, rgba_bank);
+
+    // Slot 5: Wii (or GC #2 telemetry)
+    _ = |wii_con|::step_wii_slice(wii, wii_mem1, wii_mem2, wii_sram, wii_boot0, WII_FRAME_STARLET_TICKS);
+    _ = |grid|::update_viewport_from_wii_telemetry(@mutable mgr.grid, 5u64, wii.broadway_steps, wii.starlet_steps, wii.broadway.pc, rgba_bank);
+
+    mgr.frame_count = mgr.frame_count +% 1u64;
+    step_res
+}
+
+// Step a single active console on `UniverseTime` (NES / SNES / GBA / GameCube / Wii).
+public machine step_single_console_once<'snes_rom, 'gba1>(
+    mgr: @mutable DesktopSessionManager,
+    delta_ps: u64,
+    volume_percent: u8,
+    nes: @mutable |nes_con|::NesConsole,
+    snes: @mutable |snes_con|::SnesConsole<'snes_rom>,
+    gba: @mutable |gba_con|::GbaConsole<'gba1>,
+    gc: @mutable |gc_con|::GameCubeConsole,
+    gc_mem1: @mutable [u8],
+    gc_efb_raw: @mutable [u8],
+    gc_ipl: @[u8],
+    gc_efb_color: @mutable [u32],
+    gc_efb_z: @mutable [u32],
+    gc_xfb: @mutable [u32],
+    wii: @mutable |wii_con|::WiiConsole,
+    wii_mem1: @mutable [u8],
+    wii_mem2: @mutable [u8],
+    wii_sram: @mutable [u8],
+    wii_boot0: @[u8],
+    rgba_bank: @mutable [u8]
+) -> |rt_sessions|::StepSessionResult
+    reaches none
+{
+    let target_time: |utime|::UniverseTime = |utime|::universe_time_add_u64(mgr.session.universe_time, delta_ps);
+    let step_res: |rt_sessions|::StepSessionResult = |rt_sessions|::step_session_to(@mutable mgr.session, target_time);
+    sync_grid_telemetry_from_session(mgr);
+
+    match mgr.primary_console {
+        |rt_machines|::ConsoleKind::Nes -> {
+            match nes.cartridge_loaded {
+                true -> {
+                    _ = |nes_con|::step_frame(nes, pad_to_nes_buttons(@mgr.pad));
+                    _ = |grid|::update_viewport_from_nes(@mutable mgr.grid, 0u64, |nes_con|::pixel_buffer_indexed8(@$nes), rgba_bank);
+                    push_nes_pcm_to_audio(mgr, |nes_con|::audio_samples(@$nes), volume_percent);
+                },
+                false -> {}
+            };
+        },
+        |rt_machines|::ConsoleKind::Snes -> {
+            match snes.cartridge_loaded {
+                true -> {
+                    _ = |snes_con|::step_field(snes, pad_to_snes_buttons(@mgr.pad), 0u64);
+                    _ = |grid|::update_viewport_from_rgb555_words(@mutable mgr.grid, 0u64, |snes_con|::picture(@$snes), 256u32, 224u32, rgba_bank);
+                },
+                false -> {}
+            };
+        },
+        |rt_machines|::ConsoleKind::Gba -> {
+            |gba_con|::set_keypad_mask(gba, pad_to_gba_keypad(@mgr.pad));
+            _ = |gba_con|::step_frame(gba);
+            _ = |grid|::update_viewport_from_rgb555_words(@mutable mgr.grid, 0u64, |gba_con|::pixel_buffer_rgb555(@$gba), 240u32, 160u32, rgba_bank);
+            mutable gba_pcm: [i16; 1024];
+            let drained: u64 = |gba_con|::audio_samples(gba, @mutable gba_pcm[..]);
+            push_gba_pcm_to_audio(mgr, @gba_pcm[..], drained, volume_percent);
+        },
+        |rt_machines|::ConsoleKind::GameCube -> {
+            _ = |gc_con|::run_gamecube_cycles(gc, gc_mem1, gc_efb_raw, gc_ipl, GC_FRAME_STEP_BUDGET);
+            _ = |gc_con|::flush_gamecube_video(gc, gc_efb_color, gc_efb_z, gc_xfb, GC_VIDEO_WIDTH, GC_VIDEO_HEIGHT);
+            _ = |grid|::update_viewport_from_xrgb_u32(@mutable mgr.grid, 0u64, @gc_xfb[..], GC_VIDEO_WIDTH, GC_VIDEO_HEIGHT, rgba_bank);
+        },
+        |rt_machines|::ConsoleKind::Wii -> {
+            _ = |wii_con|::step_wii_slice(wii, wii_mem1, wii_mem2, wii_sram, wii_boot0, WII_FRAME_STARLET_TICKS);
+            _ = |grid|::update_viewport_from_wii_telemetry(@mutable mgr.grid, 0u64, wii.broadway_steps, wii.starlet_steps, wii.broadway.pc, rgba_bank);
+        },
+        _ -> {}
+    };
+
+    mgr.frame_count = mgr.frame_count +% 1u64;
+    step_res
+}
+
+// Helper to initialize GameCube with a `.dol` binary loaded into MEM1.
+public machine boot_gamecube_dol(
+    gc: @mutable |gc_con|::GameCubeConsole,
+    mem1: @mutable [u8],
+    dol_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let loaded: |gc_dol|::DolLoadOutcome = |gc_dol|::load_dol_into_mem1(gc, mem1, dol_bytes);
+    loaded in |gc_dol|::DolLoadOutcome::Loaded
+}
+
+// Helper to initialize Wii console with BS2 low-memory globals.
+public machine boot_wii_bs2(
+    wii: @mutable |wii_con|::WiiConsole,
+    ios_state: @mutable |wii_ios|::IosServiceState,
+    mem1: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    $wii = |wii_con|::create_wii_console(0u32, |silicon_fault|::FaultPolicy::HardwareAuthentic);
+    $ios_state = |wii_ios|::create_ios_service_state();
+    |wii_con|::seed_wii_bs2_low_memory(mem1)
+}
