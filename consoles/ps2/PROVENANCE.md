@@ -12,6 +12,8 @@ The fixed path and header limits, overlap rejection and static executable requir
 
 The [PS2SDK IOP register header](https://github.com/ps2dev/ps2sdk/blob/master/common/include/iop_regs.h#L367) specifies a byte at `0xBF803204`. [PCSX2's TOOL configuration](https://github.com/PCSX2/pcsx2/commit/c1d46b1866) identifies the board register. [PS2-native's firmware and PS2Ident analysis](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.1-STATUS.md#L23-L43) distinguishes development hardware from the no-TOOL case and describes the limits of the `0xFF` assumption. We have no direct retail hardware measurement.
 
+[PS2SDK's DEV9 register map](https://github.com/ps2dev/ps2sdk/blob/master/common/include/dev9regs.h#L20-L50) assigns two 16-bit slots at `0xBF801470` and `0xBF801472`, separate from POWER and REV. It gives no bit semantics. [PS2-native's startup observations](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.2-STATUS.md#L19-L24) describe the write sequence, and [its DEV9 notes](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.2-STATUS.md#L68) identify the same uncertainty about effects. Our accepted levels are restricted to the observed pulse, with no emulated peripheral response or inferred power state.
+
 [PS2SDK's serial header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/sio.h#L26-L76) names the UART ports, status bits and FIFO resets. Its [initialization and character routines](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/src/sio.c#L27-L85) show the framing fields, CPU clock divisor, polling for eight queued bytes and byte stores to TXFIFO. The deterministic queue models the resulting frame duration without a separate shift register, receiver or external cable.
 
 ## RDRAM and reset profile

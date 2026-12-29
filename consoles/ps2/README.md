@@ -10,6 +10,8 @@ The reset PC is `0xBFC00000`. ROM0 spans physical `0x1FC00000–0x1FFFFFFF` and 
 
 The byte at physical `0x1F803204` and its KSEG0/KSEG1 aliases identifies an attached TOOL board. This retail profile assumes an absent board returns `0xFF` on a pulled-high bus. The exact byte on retail hardware is unverified. Wider loads, stores, instruction fetches and neighboring addresses remain unmapped. The IOP itself does not run.
 
+The EE can write two [DEV9 halfword registers](core/dev9.omg) through the IOP window and its KSEG0/KSEG1 aliases. Physical `0x1F801470` accepts zero. Physical `0x1F801472` accepts zero or one. A first store establishes a known level. Subsequent changes advance the edge count and record the transaction tick in `ps2.dev9`. Repeating the same level preserves the timestamp. These latches do not drive a simulated expansion device. Reads, other values, other widths and adjacent DEV9 registers fault.
+
 The [EE serial port](core/sio.omg) exposes polling and a transmit-only endpoint under `0x1000F100` and its two supervisor aliases. Use 32-bit accesses to the control registers and a byte store for TXFIFO.
 
 | Offset | Supported behavior |
@@ -23,7 +25,9 @@ The [EE serial port](core/sio.omg) exposes polling and a transmit-only endpoint 
 
 Set LCR bit 5 and a nonzero BGR divisor before transmitting. Each serialized bit consumes `256 × divisor × 4^prescaler` logical EE ticks. A frame includes one start bit, data bits, optional parity and stop bits. Queue depth, phase and the completed-byte ring are part of the console snapshot. `ps2.serial.sent` counts completed bytes. The latest 256 are available by zero-based sequence number in `ps2.serial.history[sequence & 255]`. No host output occurs inside the board. FIFO occupancy at the frame boundary and empty-event behavior are functional assumptions. Unsupported accesses, full-queue writes, reprogramming the line or baud rate mid-frame, and receive FIFO reads fault.
 
-[Reset I/O tests](tests/reset_io_tests.omg) exercise alias and privilege checks, guest polling across a split budget, FIFO overflow and reset, seven-bit data, clock wraparound and access faults. With Silicon `d0c2abb`, 17 of 20 local ROM0 images reached a graphics register store at `0xB2000010`. The other three stopped at an unsupported division instruction. In an instrumented run, SCPH-10000 programmed LCR to `0x20` before that stop. Transmission is verified with synthetic code.
+[Reset I/O tests](tests/reset_io_tests.omg) exercise alias and privilege checks, DEV9 transitions and replay, guest polling across a split budget, FIFO overflow and reset, seven-bit data, clock wraparound and access faults. With Silicon `d0c2abb`, 17 of 20 local ROM0 images reached a graphics register store at `0xB2000010`. The other three stopped at an unsupported division instruction. In an instrumented run, SCPH-10000 programmed LCR to `0x20` before that stop. Synthetic tests verify the completed bytes.
+
+With Silicon `6b766ef` and a ten-million-instruction limit, an instrumented reset probe recorded two transitions on `0x1472` for 17 local ROM0 images. Three showed no pulse. All 20 transmitted 54–66 bytes before stopping on the same unsupported MCH_RICM broadcast write, `0x80460060` at `0xB000F430`, after 4,175,917–5,571,111 instructions. No external serial device was attached.
 
 ## EE memory initialization
 
