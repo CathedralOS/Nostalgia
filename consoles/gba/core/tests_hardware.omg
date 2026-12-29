@@ -14,14 +14,14 @@ use archive/deflate.omg;
 use archive/zip.omg;
 use bios/arm_asm.omg as asm;
 use bios/bios.omg as clean_bios;
-use apu.omg;
-use cartridge.omg;
+use io/apu.omg;
+use io/cartridge.omg;
 use console.omg;
-use dma.omg;
-use gpio_rtc.omg as rtc;
-use input_tape.omg;
-use memory_map.omg;
-use ppu.omg;
+use bus/dma.omg;
+use io/gpio_rtc.omg as rtc;
+use io/input_tape.omg;
+use bus/memory_map.omg;
+use ppu/ppu.omg;
 
 public trait AtlantisHardwareTests {
     machine run()
@@ -502,6 +502,7 @@ machine test_ppu_mode3_affine_mosaic_and_dma_bios_isolation()
     |dma|::write_dma_dad_high(@mutable board.dma, 3u64, 0x0300u16);
     |dma|::write_dma_cnt_l(@mutable board.dma, 3u64, 1u16);
     _ = |dma|::write_dma_cnt_h(@mutable board.dma, 3u64, 0x8400u16); // Enable, Immediate, 32-bit
+    _ = |dma|::tick_dma_startup(@mutable board.dma, 2u64);
     mutable bus: |memory_map|::GbaBus = |memory_map|::GbaBus { memory: backing, board: @mutable board };
     _ = |memory_map|::service_pending_dma(@mutable bus, 100u64);
     assert_hw(read_le32(@st.iwram[..], 0u64) == 0x1122_3344u32);
@@ -680,4 +681,183 @@ machine test_cleanroom_bios_unaligned_lz77_rle_diff()
     assert_hw(read_le32(@st.vram[..], 0x10u64) == 0x5A5A_5A5Au32);
     // Verify WRAM Diff8 output [0x10, 0x15, 0x1A, 0x1F]
     assert_hw(read_le32(@st.ewram[..], 0x10u64) == 0x1F1A_1510u32);
+}
+
+// ============================================================================
+// Test 8: Game Pak Prefetch Buffer, DMA 2-Cycle Startup & Preemption,
+//         Adaptive Mid-Scanline PPU Raster Split, GREENSWAP & Write-Only MMIO
+// ============================================================================
+
+machine test_prefetch_dma_preemption_midscanline_and_greenswap()
+    satisfies AtlantisHardwareTests::run
+    crashes? Trap
+{
+    mutable st: BiosTestStorage = BiosTestStorage { .. };
+    write_le16(@mutable st.rom[..], 0u64, 0x46C0u16);
+    write_le16(@mutable st.rom[..], 2u64, 0x2001u16);
+    write_le16(@mutable st.rom[..], 4u64, 0x3001u16);
+    let backing: |memory_map|::GbaMemoryBacking = |memory_map|::GbaMemoryBacking {
+        bios: st.bios[..],
+        rom: st.rom[..],
+        ewram: @mutable st.ewram[..],
+        iwram: @mutable st.iwram[..],
+        palette_ram: @mutable st.palette[..],
+        vram: @mutable st.vram[..],
+        oam: @mutable st.oam[..],
+        save_ram: @mutable st.save_ram[..],
+        framebuffer: @mutable st.framebuffer[..]
+    };
+    mutable board: |memory_map|::GbaBoard = |memory_map|::create_gba_board(|cartridge|::SaveMediaKind::None, 512u32);
+    mutable bus: |memory_map|::GbaBus = |memory_map|::GbaBus { memory: backing, board: @mutable board };
+
+    // 8a. Game Pak Prefetch Buffer (`WAITCNT` bit 14 = 0x4000, WS0 S=2 -> 3 cycles/halfword)
+    _ = |memory_map|::GbaHardwareBus::write(
+        @mutable bus,
+        |bus|::BusAccess {
+            address: 0x0400_0204u32,
+            width: |bus|::BusWidth::Halfword16,
+            kind: |bus|::BusAccessKind::DataWrite,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: false,
+            master_cycle: 0u64
+        },
+        0x4000u32
+    );
+    // Initial non-sequential ROM fetch at 0x0800_0000 misses prefetch FIFO (cost = 1 + N16 = 5)
+    let f0: |bus|::BusReadResult = |memory_map|::GbaHardwareBus::read(
+        @mutable bus,
+        |bus|::BusAccess {
+            address: 0x0800_0000u32,
+            width: |bus|::BusWidth::Halfword16,
+            kind: |bus|::BusAccessKind::InstructionFetch,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: false,
+            master_cycle: 0u64
+        }
+    );
+    assert_hw(f0.value == 0x46C0u32 && f0.wait_cycles == 4u32);
+    // Perform non-ROM (IWRAM) accesses that supply free cycles so prefetch FIFO fills ahead!
+    let r_iw: |bus|::BusReadResult = |memory_map|::GbaHardwareBus::read(
+        @mutable bus,
+        |bus|::BusAccess {
+            address: 0x0300_0000u32,
+            width: |bus|::BusWidth::Word32,
+            kind: |bus|::BusAccessKind::DataRead,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: false,
+            master_cycle: 5u64
+        }
+    );
+    assert_hw(r_iw.wait_cycles == 0u32);
+    |memory_map|::prefetch_tick_free_cycles(bus.board, 6u32);
+    assert_hw(bus.board.prefetch_count >= 2u8);
+    // Next sequential fetch at 0x0800_0002 hits the prefetch FIFO -> 1 cycle (0 waitstates)!
+    let f1: |bus|::BusReadResult = |memory_map|::GbaHardwareBus::read(
+        @mutable bus,
+        |bus|::BusAccess {
+            address: 0x0800_0002u32,
+            width: |bus|::BusWidth::Halfword16,
+            kind: |bus|::BusAccessKind::InstructionFetch,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: true,
+            master_cycle: 12u64
+        }
+    );
+    assert_hw(f1.value == 0x2001u32 && f1.wait_cycles == 0u32);
+
+    // 8b. Write-only MMIO returns open-bus latch (BG0HOFS = 0x0400_0010)
+    bus.board.open_bus_latch = 0x1357_2468u32;
+    let wo: |bus|::BusReadResult = |memory_map|::GbaHardwareBus::read(
+        @mutable bus,
+        |bus|::BusAccess {
+            address: 0x0400_0010u32,
+            width: |bus|::BusWidth::Word32,
+            kind: |bus|::BusAccessKind::DataRead,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: false,
+            master_cycle: 14u64
+        }
+    );
+    assert_hw(wo.value == 0x1357_2468u32);
+
+    // 8c. Adaptive mid-scanline PPU raster split + GREENSWAP
+    // Set Backdrop color (Palette[0]) = red (0x001F), Mode 0, scanline 0, dot x=120 (line_cycle=480)
+    bus.board.ppu.dispcnt = 0u16;
+    bus.board.ppu.vcount = 0u16;
+    bus.board.ppu.in_hblank = false;
+    bus.board.ppu.rendered_x = 0u16;
+    bus.board.ppu.line_cycle = 0u32;
+    write_le16(bus.memory.palette_ram, 0u64, 0x001Fu16);
+    // Advance mid-HDraw to dot 120 (480 cycles) and mutate Palette[0] -> blue (0x7C00) via bus write!
+    bus.board.ppu.line_cycle = 480u32;
+    bus.board.ppu.last_sync_cycle = 480u64;
+    _ = |memory_map|::GbaHardwareBus::write(
+        @mutable bus,
+        |bus|::BusAccess {
+            address: 0x0500_0000u32,
+            width: |bus|::BusWidth::Halfword16,
+            kind: |bus|::BusAccessKind::DataWrite,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: false,
+            master_cycle: 480u64
+        },
+        0x7C00u32
+    );
+    assert_hw(bus.board.ppu.rendered_x == 120u16);
+    // Finish scanline into HBlank -> renders [120..240) with blue and resets rendered_x to 0
+    _ = |ppu|::sync_ppu(
+        @mutable bus.board.ppu,
+        980u64,
+        bus.memory.palette_ram[..],
+        bus.memory.vram[..],
+        bus.memory.oam[..],
+        bus.memory.framebuffer,
+        @mutable bus.board.interrupts,
+        @mutable bus.board.dma
+    );
+    assert_hw(bus.board.ppu.rendered_x == 0u16);
+    assert_hw(bus.memory.framebuffer[0u64] == 0x001Fu16);
+    assert_hw(bus.memory.framebuffer[119u64] == 0x001Fu16);
+    assert_hw(bus.memory.framebuffer[120u64] == 0x7C00u16);
+    assert_hw(bus.memory.framebuffer[239u64] == 0x7C00u16);
+
+    // GREENSWAP (bit 0 = 1): pixel 0 green (0x03E0), pixel 1 red (0x001F) -> swapped greens!
+    bus.board.ppu.dispcnt = 3u16 | |ppu|::DISPCNT_BG2_ENABLE;
+    bus.board.ppu.greenswap = 1u16;
+    bus.board.ppu.bg2_pa = 0x0100u16;
+    bus.board.ppu.bg2_pd = 0x0100u16;
+    bus.board.ppu.bg2_ref_x = 0i32;
+    bus.board.ppu.bg2_ref_y = 0i32;
+    write_le16(bus.memory.vram, 0u64, 0x03E0u16);
+    write_le16(bus.memory.vram, 2u64, 0x001Fu16);
+    |ppu|::render_scanline(@bus.board.ppu, 0u32, bus.memory.palette_ram[..], bus.memory.vram[..], bus.memory.oam[..], bus.memory.framebuffer);
+    assert_hw(bus.memory.framebuffer[0u64] == 0x0000u16);
+    assert_hw(bus.memory.framebuffer[1u64] == 0x03FFu16);
+
+    // 8d. DMA 2-cycle startup delay & priority ordering (DMA1 preempts/outranks DMA3)
+    write_le32(bus.memory.iwram, 0x100u64, 0xAAAA_1111u32);
+    write_le32(bus.memory.iwram, 0x104u64, 0xBBBB_2222u32);
+    write_le32(bus.memory.iwram, 0x200u64, 0xCCCC_3333u32);
+    |dma|::write_dma_sad_low(@mutable bus.board.dma, 3u64, 0x0100u16);
+    |dma|::write_dma_sad_high(@mutable bus.board.dma, 3u64, 0x0300u16);
+    |dma|::write_dma_dad_low(@mutable bus.board.dma, 3u64, 0x0000u16);
+    |dma|::write_dma_dad_high(@mutable bus.board.dma, 3u64, 0x0200u16);
+    |dma|::write_dma_cnt_l(@mutable bus.board.dma, 3u64, 2u16);
+    _ = |dma|::write_dma_cnt_h(@mutable bus.board.dma, 3u64, 0x8400u16);
+    // 1 cycle is not enough to start DMA3
+    assert_hw(!|dma|::tick_dma_startup(@mutable bus.board.dma, 1u64));
+    assert_hw(!|dma|::has_ready_dma(@bus.board.dma));
+    // Now arm higher-priority DMA1 targeting the same destination word; tick 2 cycles -> DMA1 runs before DMA3!
+    |dma|::write_dma_sad_low(@mutable bus.board.dma, 1u64, 0x0200u16);
+    |dma|::write_dma_sad_high(@mutable bus.board.dma, 1u64, 0x0300u16);
+    |dma|::write_dma_dad_low(@mutable bus.board.dma, 1u64, 0x0010u16);
+    |dma|::write_dma_dad_high(@mutable bus.board.dma, 1u64, 0x0200u16);
+    |dma|::write_dma_cnt_l(@mutable bus.board.dma, 1u64, 1u16);
+    _ = |dma|::write_dma_cnt_h(@mutable bus.board.dma, 1u64, 0x8400u16);
+    assert_hw(|dma|::tick_dma_startup(@mutable bus.board.dma, 2u64));
+    assert_hw(|dma|::has_higher_priority_ready_dma(@bus.board.dma, 3u64));
+    _ = |memory_map|::service_pending_dma(@mutable bus, 1000u64);
+    assert_hw(read_le32(bus.memory.ewram[..], 0x00u64) == 0xAAAA_1111u32);
+    assert_hw(read_le32(bus.memory.ewram[..], 0x04u64) == 0xBBBB_2222u32);
+    assert_hw(read_le32(bus.memory.ewram[..], 0x10u64) == 0xCCCC_3333u32);
 }

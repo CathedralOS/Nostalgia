@@ -37,6 +37,14 @@ For both systems, exit 0 reports a successful load. Read the stop reason to dist
 
 For Dreamcast, append `--sysinfo` to install an optional [system information routine](../../consoles/dreamcast/README.md#optional-system-information) with a fixed synthetic console ID (`TEST0001`) and property bytes (`00000`, ASCII). The probe prints when this profile is active. The default leaves the vector empty. The flag cannot be combined with `--kernel` or used on PS2 images. The routine supplies only SYSINFO initialization and ID lookup. Reaching a later instruction still does not demonstrate gameplay.
 
+For Dreamcast, `--gdrom` enables the same synthetic system information profile and [GD-ROM services](../../consoles/dreamcast/README.md#optional-gd-rom-services). It reports the number of accepted calls. At an unsupported request the probe also prints R4 through R7 and PR. Use this flag alone after the optional instruction limit. The ordinary and `--sysinfo` modes leave GD-ROM service vectors untouched.
+
+The profile mounts a table of contents from CHD track metadata for GETTOC2 and drive status. It requires two low-density tracks starting at FAD 150 for the first, followed by a high-density data track at FAD 45150. Stored pregaps advance the track start and trailing PAD reduces its exclusive end. Alignment frames in CHD storage have no effect on the reported positions. The adapter rejects overlapping tracks, nonzero postgaps and nonzero pregaps without stored frames.
+
+DMAREAD uses the same CHD sector window as the packet interface. A missing window pauses the high-level request at the server call. The probe refills it while preserving the guest instruction budget. If the refill fails, the report identifies the missing sectors. Diagnostics show cumulative bytes copied and the latest DMA request's FAD, count and physical RAM destination. A reported transfer verifies neither firmware boot nor gameplay.
+
+PIOREAD_STREAM_EX also uses the window and may request only part of a sector. The probe reports total PIO bytes separately from the current stream's starting FAD, length in sectors, consumed bytes and pending transfer bytes. A stream in progress can be waiting on the guest's own SH-4 exception handler to install a mapping.
+
 ### Optional PS2 kernel data
 
 Use an explicit instruction limit followed by `--kernel-rom <ROM0>` to run the same services with a local 4 MiB PS2 boot ROM. The probe opens the file read-only and extracts the raw KERNEL module using its ROMDIR. A missing or malformed module fails the load. The reported byte count excludes alignment padding. The probe never loads the module from the network or writes it out.

@@ -1,0 +1,169 @@
+// EE side of SIF. One grant moves at most one tag or one payload
+// quadword. No IOP data is created here.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use core/address.omg;
+use core/dmac.omg;
+use core/sif/fifo.omg;
+use core/sif/registers.omg as regs;
+
+machine stop(
+    channel: @mutable |regs|::Channel,
+    dma: @mutable |dmac|::Controller,
+    index: u32,
+    failed: bool8
+)
+    reaches none {
+    channel.chcr = channel.chcr & 0xFFFFFEFFu32;
+    _ = |dmac|::channel_end(dma, index, failed);
+}
+
+// End conditions take effect only after the final payload beat. A tag
+// with zero QWC can therefore end the chain on its own grant.
+machine finish(
+    channel: @mutable |regs|::Channel,
+    dma: @mutable |dmac|::Controller,
+    index: u32
+)
+    reaches none {
+    let tag: u32 = (channel.chcr >>% 28u32) & 7u32;
+    let irq: bool8 = (channel.chcr & 0x80000080u32) == 0x80000080u32;
+    let end: bool8 = (channel.chcr & |regs|::CHAIN) == 0u32 || tag == 7u32 || (index == 6u32 && tag == 0u32) || irq;
+    match channel.qwc == 0u32 && end {
+        true -> stop(channel, dma, index, false),
+        false -> {}
+    }
+}
+
+machine accept(
+    channel: @mutable |regs|::Channel,
+    header: u64,
+    source: bool8
+) -> |regs|::Reject
+    reaches none {
+    let flags: u32 = (header & 0xFFFFFFFFu64) as u32;
+    let pointer: u32 = ((header >>% 32u64) & 0xFFFFFFF0u64) as u32;
+    let tag: u32 = (flags >>% 28u32) & 7u32;
+    let attached: bool8 = source && (tag == 1u32 || tag == 2u32 || tag == 7u32);
+    let result: |regs|::Reject = match {
+        (flags & 0x0C000000u32) != 0u32 -> |regs|::Reject::Priority,
+        tag > 1u32 && tag != 7u32 && !(source && (tag == 2u32 || tag == 3u32)) -> |regs|::Reject::Tag,
+        _ -> {
+            channel.qwc = flags & 0xFFFFu32;
+            channel.chcr = (channel.chcr & 0xFFFFu32) | (flags & 0xFFFF0000u32);
+            channel.madr = match attached {
+                true -> channel.tadr +% 16u32,
+                false -> pointer
+            };
+            channel.tadr = match {
+                !source || tag == 7u32 -> channel.tadr,
+                tag == 2u32 -> pointer,
+                _ -> channel.tadr +% 16u32
+            };
+            |regs|::Reject::None
+        }
+    };
+    result
+}
+
+machine receive(
+    link: @mutable |regs|::Link,
+    dma: @mutable |dmac|::Controller,
+    ram: @mutable [u8]
+)
+    reaches none {
+    let packet: |fifo|::Quad = |fifo|::peek(@link.incoming);
+    let offset: u64 = link.receive.madr as u64;
+    match {
+        link.receive.qwc == 0u32 -> {
+            link.reject = accept(@mutable link.receive, packet.low, false);
+            match link.reject == |regs|::Reject::None {
+                true -> {
+                    |fifo|::consume(@mutable link.incoming);
+                    finish(@mutable link.receive, dma, 5u32);
+                },
+                false -> {}
+            }
+        },
+        offset >= 0x80000000u64 -> {
+            link.reject = |regs|::Reject::Scratchpad;
+        },
+        offset < |address|::RAM_BYTES && ram.length >= 16u64 && offset <= ram.length - 16u64 -> {
+            |bytes|::store_u64_le(ram, offset, packet.low);
+            |bytes|::store_u64_le(ram, offset + 8u64, packet.high);
+            |fifo|::consume(@mutable link.incoming);
+            link.receive.madr = link.receive.madr +% 16u32;
+            link.receive.qwc = link.receive.qwc -% 1u32;
+            finish(@mutable link.receive, dma, 5u32);
+        },
+        _ -> stop(@mutable link.receive, dma, 5u32, true)
+    }
+}
+
+machine send(
+    link: @mutable |regs|::Link,
+    dma: @mutable |dmac|::Controller,
+    ram: @[u8]
+)
+    reaches none {
+    let header: bool8 = link.send.qwc == 0u32;
+    let forward: bool8 = (link.send.chcr & 0x40u32) != 0u32;
+    let offset: u64 = match header {
+        true -> link.send.tadr as u64,
+        false -> link.send.madr as u64
+    };
+    match {
+        header && forward && link.outgoing.count >= 64u64 -> {},
+        !header && link.outgoing.count > 62u64 -> {},
+        offset >= 0x80000000u64 -> {
+            link.reject = |regs|::Reject::Scratchpad;
+        },
+        offset < |address|::RAM_BYTES && ram.length >= 16u64 && offset <= ram.length - 16u64 -> {
+            let packet: |fifo|::Quad = |fifo|::Quad {
+                low: |bytes|::load_u64_le(ram, offset),
+                high: |bytes|::load_u64_le(ram, offset + 8u64)
+            };
+            match header {
+                true -> {
+                    link.reject = accept(@mutable link.send, packet.low, true);
+                    match link.reject == |regs|::Reject::None && forward {
+                        true -> {
+                            _ = |fifo|::push_half(@mutable link.outgoing, packet.high);
+                        },
+                        false -> {}
+                    }
+                },
+                false -> {
+                    _ = |fifo|::push(@mutable link.outgoing, packet);
+                    link.send.madr = link.send.madr +% 16u32;
+                    link.send.qwc = link.send.qwc -% 1u32;
+                    // CNT advances the next tag pointer with the inline data.
+                    match (link.send.chcr & 0x70000004u32) == 0x10000004u32 {
+                        true -> {
+                            link.send.tadr = link.send.madr;
+                        },
+                        false -> {}
+                    }
+                }
+            };
+            match link.reject == |regs|::Reject::None {
+                true -> finish(@mutable link.send, dma, 6u32),
+                false -> {}
+            }
+        },
+        _ -> stop(@mutable link.send, dma, 6u32, true)
+    }
+}
+
+public machine grant(
+    link: @mutable |regs|::Link,
+    dma: @mutable |dmac|::Controller,
+    ram: @mutable [u8]
+)
+    reaches none {
+    match {
+        link.control == 0u32 || link.reject != |regs|::Reject::None -> {},
+        (link.receive.chcr & |regs|::START) != 0u32 && link.incoming.count >= 2u64 -> receive(link, dma, ram),
+        (link.send.chcr & |regs|::START) != 0u32 -> send(link, dma, @ram[..]),
+        _ -> {}
+    }
+}

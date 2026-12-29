@@ -1,0 +1,399 @@
+// GBA 4-Channel 16-bit Hardware Timers (TM0..TM3).
+//
+// Supports exact prescaler divisions (1, 64, 256, 1024 master cycles), cascade
+// count-up chaining (TM1<-TM0, TM2<-TM1, TM3<-TM2), IRQ-on-overflow, and O(1)
+// lazy catch-up from the master clock timeline.
+
+use bus/interrupts.omg;
+use domains.omg as gba_domains;
+
+public const TIMER_CTRL_PRESCALER_MASK: u16 = 0x0003u16;
+public const TIMER_CTRL_CASCADE: u16 = 0x0004u16;
+public const TIMER_CTRL_IRQ_ENABLE: u16 = 0x0040u16;
+public const TIMER_CTRL_ENABLE: u16 = 0x0080u16;
+public const TIMER_CTRL_VALID_MASK: u16 = 0x00C7u16;
+
+public data GbaTimerChannel [copy] {
+    reload: u16;
+    counter: u16;
+    control: u16;
+    prescaler_remainder: u32;
+}
+
+public data GbaTimers [copy] {
+    channels: [GbaTimerChannel; 4];
+    last_sync_cycle: u64;
+}
+
+public data TimerSyncOutcome [copy] {
+    timer0_overflows: u32;
+    timer1_overflows: u32;
+    total_overflows: u32;
+}
+
+public machine empty_timer_channel(
+) -> GbaTimerChannel
+    reaches none
+{
+    GbaTimerChannel {
+        reload: 0u16,
+        counter: 0u16,
+        control: 0u16,
+        prescaler_remainder: 0u32
+    }
+}
+
+public machine create_timers(
+) -> GbaTimers
+    reaches none
+{
+    let idle: GbaTimerChannel = empty_timer_channel();
+    GbaTimers { channels: [idle, idle, idle, idle], last_sync_cycle: 0u64 }
+}
+
+public machine init_timers(
+    timers: @mutable GbaTimers
+)
+    reaches none
+{
+    let idle: GbaTimerChannel = empty_timer_channel();
+    timers.channels = [idle, idle, idle, idle];
+    timers.last_sync_cycle = 0u64;
+}
+
+public machine timer_prescaler_cycles(
+    control: u16
+) -> u64
+    ensures result > 0u64 && result <= 1024u64
+    reaches none
+{
+    let selector: u16 = control & TIMER_CTRL_PRESCALER_MASK;
+    transition selector {
+        0u16 -> 1u64,
+        1u16 -> 64u64,
+        2u16 -> 256u64,
+        _ -> 1024u64
+    }
+}
+
+machine advance_channel_ticks(
+    channel: @mutable GbaTimerChannel,
+    ticks: u64
+) -> u64
+    reaches none
+{
+    transition ticks == 0u64 {
+        true -> 0u64,
+        false -> step_counter(channel, ticks)
+    }
+
+    machine step_counter(
+        channel: @mutable GbaTimerChannel,
+        ticks: u64
+    ) -> u64
+        reaches none
+    {
+        let current_counter: u64 = channel.counter as u64;
+        let to_first_overflow: u64 = 65536u64 - current_counter;
+        transition ticks < to_first_overflow {
+            true -> increment_without_overflow(channel, current_counter, ticks),
+            false -> compute_overflows(channel, ticks - to_first_overflow)
+        }
+    }
+
+    machine increment_without_overflow(
+        channel: @mutable GbaTimerChannel,
+        current_counter: u64,
+        ticks: u64
+    ) -> u64
+        reaches none
+    {
+        channel.counter = ((current_counter +% ticks) & 0xFFFFu64) as u16;
+        0u64
+    }
+
+    machine compute_overflows(
+        channel: @mutable GbaTimerChannel,
+        remaining_after_first: u64
+    ) -> u64
+        reaches none
+    {
+        let reload_u64: u64 = channel.reload as u64;
+        let period: u64 = 65536u64 - reload_u64;
+        let extra_overflows: u64 = remaining_after_first / period;
+        let remainder: u64 = remaining_after_first % period;
+        channel.counter = ((reload_u64 +% remainder) & 0xFFFFu64) as u16;
+        1u64 +% extra_overflows
+    }
+}
+
+machine sync_single_channel(
+    timers: @mutable GbaTimers,
+    channel_index: u64,
+    delta_cycles: u64,
+    prev_overflows: u64,
+    interrupts: @mutable |interrupts|::GbaInterrupts
+) -> u64
+    requires channel_index in |gba_domains|::TimerIndex
+    reaches none
+{
+    let control: u16 = timers.channels[channel_index].control;
+    let enabled: bool8 = (control & TIMER_CTRL_ENABLE) != 0u16;
+    transition enabled {
+        false -> 0u64,
+        true -> run_enabled_channel(timers, channel_index, control, delta_cycles, prev_overflows, interrupts)
+    }
+
+    machine run_enabled_channel(
+        timers: @mutable GbaTimers,
+        channel_index: u64,
+        control: u16,
+        delta_cycles: u64,
+        prev_overflows: u64,
+        interrupts: @mutable |interrupts|::GbaInterrupts
+    ) -> u64
+        requires channel_index in |gba_domains|::TimerIndex
+        reaches none
+    {
+        let is_cascade: bool8 = (channel_index > 0u64) && ((control & TIMER_CTRL_CASCADE) != 0u16);
+        let ticks: u64 = match is_cascade {
+            true -> prev_overflows,
+            false -> consume_prescaler_ticks(@mutable timers.channels[channel_index], control, delta_cycles)
+        };
+        let overflows: u64 = advance_channel_ticks(@mutable timers.channels[channel_index], ticks);
+        let should_fire_irq: bool8 = (overflows > 0u64) && ((control & TIMER_CTRL_IRQ_ENABLE) != 0u16);
+        transition should_fire_irq {
+            true -> fire_timer_irq(channel_index, overflows, interrupts),
+            false -> overflows
+        }
+    }
+
+    machine consume_prescaler_ticks(
+        channel: @mutable GbaTimerChannel,
+        control: u16,
+        delta_cycles: u64
+    ) -> u64
+        reaches none
+    {
+        let prescaler: u64 = timer_prescaler_cycles(control);
+        let total_sub: u64 = (channel.prescaler_remainder as u64) +% delta_cycles;
+        let ticks: u64 = total_sub / prescaler;
+        channel.prescaler_remainder = ((total_sub % prescaler) & 0xFFFFu64) as u32;
+        ticks
+    }
+
+    machine fire_timer_irq(
+        channel_index: u64,
+        overflows: u64,
+        interrupts: @mutable |interrupts|::GbaInterrupts
+    ) -> u64
+        reaches none
+    {
+        |interrupts|::request_irq(interrupts, |interrupts|::timer_irq_bit(channel_index));
+        overflows
+    }
+}
+
+// Catch up all 4 GBA timers lazily to `target_cycle`, firing IRQs on overflow
+// and returning Timer 0/1 overflow counts for APU Direct Sound FIFO clocking.
+public machine sync_timers(
+    timers: @mutable GbaTimers,
+    target_cycle: u64,
+    interrupts: @mutable |interrupts|::GbaInterrupts
+) -> TimerSyncOutcome
+    reaches none
+{
+    transition target_cycle > timers.last_sync_cycle {
+        false -> TimerSyncOutcome {
+                timer0_overflows: 0u32,
+                timer1_overflows: 0u32,
+                total_overflows: 0u32
+            },
+        true -> catch_up(timers, target_cycle - timers.last_sync_cycle, target_cycle, interrupts)
+    }
+
+    machine catch_up(
+        timers: @mutable GbaTimers,
+        delta_cycles: u64,
+        target_cycle: u64,
+        interrupts: @mutable |interrupts|::GbaInterrupts
+    ) -> TimerSyncOutcome
+        reaches none
+    {
+        timers.last_sync_cycle = target_cycle;
+        let ov0: u64 = sync_single_channel(timers, 0u64, delta_cycles, 0u64, interrupts);
+        let ov1: u64 = sync_single_channel(timers, 1u64, delta_cycles, ov0, interrupts);
+        let ov2: u64 = sync_single_channel(timers, 2u64, delta_cycles, ov1, interrupts);
+        let ov3: u64 = sync_single_channel(timers, 3u64, delta_cycles, ov2, interrupts);
+        let total: u64 = ((ov0 +% ov1) +% ov2) +% ov3;
+        TimerSyncOutcome {
+            timer0_overflows: (ov0 & 0xFFFF_FFFFu64) as u32,
+            timer1_overflows: (ov1 & 0xFFFF_FFFFu64) as u32,
+            total_overflows: (total & 0xFFFF_FFFFu64) as u32
+        }
+    }
+}
+
+public machine read_timer_counter(
+    timers: @GbaTimers,
+    channel_index: u64
+) -> u16
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> read_in_bounds(timers, channel_index),
+        false -> 0u16
+    }
+
+    machine read_in_bounds(
+        timers: @GbaTimers,
+        channel_index: u64
+    ) -> u16
+        requires channel_index in |gba_domains|::TimerIndex
+        reaches none
+    {
+        timers.channels[channel_index].counter
+    }
+}
+
+public machine read_timer_control(
+    timers: @GbaTimers,
+    channel_index: u64
+) -> u16
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> read_in_bounds(timers, channel_index),
+        false -> 0u16
+    }
+
+    machine read_in_bounds(
+        timers: @GbaTimers,
+        channel_index: u64
+    ) -> u16
+        requires channel_index in |gba_domains|::TimerIndex
+        reaches none
+    {
+        timers.channels[channel_index].control
+    }
+}
+
+public machine write_timer_reload(
+    timers: @mutable GbaTimers,
+    channel_index: u64,
+    value: u16
+)
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> write_in_bounds(timers, channel_index, value),
+        false -> {}
+    }
+
+    machine write_in_bounds(
+        timers: @mutable GbaTimers,
+        channel_index: u64,
+        value: u16
+    )
+        requires channel_index in |gba_domains|::TimerIndex
+        reaches none
+    {
+        timers.channels[channel_index].reload = value;
+    }
+}
+
+public machine write_timer_control(
+    timers: @mutable GbaTimers,
+    channel_index: u64,
+    value: u16
+)
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> write_in_bounds(timers, channel_index, value),
+        false -> {}
+    }
+
+    machine write_in_bounds(
+        timers: @mutable GbaTimers,
+        channel_index: u64,
+        value: u16
+    )
+        requires channel_index in |gba_domains|::TimerIndex
+        reaches none
+    {
+        let was_enabled: bool8 = (timers.channels[channel_index].control & TIMER_CTRL_ENABLE) != 0u16;
+        let masked_value: u16 = value & TIMER_CTRL_VALID_MASK;
+        let now_enabled: bool8 = (masked_value & TIMER_CTRL_ENABLE) != 0u16;
+        timers.channels[channel_index].control = masked_value;
+        let rising_edge: bool8 = (!was_enabled) && now_enabled;
+        transition rising_edge {
+            true -> load_on_start(timers, channel_index),
+            false -> {}
+        }
+    }
+
+    machine load_on_start(
+        timers: @mutable GbaTimers,
+        channel_index: u64
+    )
+        requires channel_index in |gba_domains|::TimerIndex
+        reaches none
+    {
+        timers.channels[channel_index].counter = timers.channels[channel_index].reload;
+        timers.channels[channel_index].prescaler_remainder = 0u32;
+    }
+}
+
+// Compute the soonest master cycle at which any non-cascade enabled timer will overflow,
+// or `fallback_cycle` if none is sooner.
+public machine next_timer_overflow_cycle(
+    timers: @GbaTimers,
+    fallback_cycle: u64
+) -> u64
+    reaches none
+{
+    let c0: u64 = channel_overflow_cycle(timers, 0u64, fallback_cycle);
+    let c1: u64 = channel_overflow_cycle(timers, 1u64, c0);
+    let c2: u64 = channel_overflow_cycle(timers, 2u64, c1);
+    channel_overflow_cycle(timers, 3u64, c2)
+
+    machine channel_overflow_cycle(
+        timers: @GbaTimers,
+        channel_index: u64,
+        best_so_far: u64
+    ) -> u64
+        requires channel_index in |gba_domains|::TimerIndex
+        reaches none
+    {
+        let channel: GbaTimerChannel = timers.channels[channel_index];
+        let enabled: bool8 = (channel.control & TIMER_CTRL_ENABLE) != 0u16;
+        let cascade: bool8 = (channel_index > 0u64) && ((channel.control & TIMER_CTRL_CASCADE) != 0u16);
+        transition enabled && (!cascade) {
+            false -> best_so_far,
+            true -> compute_candidate(timers.last_sync_cycle, channel, best_so_far)
+        }
+    }
+
+    machine compute_candidate(
+        base_cycle: u64,
+        channel: GbaTimerChannel,
+        best_so_far: u64
+    ) -> u64
+        reaches none
+    {
+        let prescaler: u64 = timer_prescaler_cycles(channel.control);
+        let ticks_left: u64 = 65536u64 - (channel.counter as u64);
+        let raw_cycles: u64 = ticks_left *% prescaler;
+        let rem: u64 = channel.prescaler_remainder as u64;
+        let cycles_left: u64 = match raw_cycles > rem {
+            true -> raw_cycles - rem,
+            false -> 1u64
+        };
+        let candidate: u64 = base_cycle +% cycles_left;
+        transition candidate < best_so_far {
+            true -> candidate,
+            false -> best_so_far
+        }
+    }
+}

@@ -1,11 +1,14 @@
 // Physical RAM and its high alias, PCRTC scanout, PTIMER and reset ROM.
 use core/rom.omg;
+use core/usb/ohci.omg;
 use core/pci.omg;
 use core/agp.omg;
 use core/lpc_pm.omg;
 use core/scanout.omg;
 use core/crtc.omg;
 use core/ptimer.omg;
+use core/nv2a/pfifo.omg;
+use core/nv2a/nv2a.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
@@ -23,11 +26,13 @@ public data Board<'mem> {
     mmio_fault: MmioFault;
     ram: @'mem mutable [u8];
     config: @'mem mutable |pci|::State;
+    usb: @'mem mutable |ohci|::Host;
     pm: @'mem mutable |lpc_pm|::State;
     flash: @'mem [u8];
     boot: @'mem [u8];
     display: @'mem mutable |scanout|::Display;
     timer: @'mem mutable |ptimer|::Timer;
+    master: @'mem mutable |nv2a|::Master;
 }
 
 machine width_bytes(
@@ -64,13 +69,12 @@ machine describe(
     reaches none {
     let width: u64 = width_bytes(access.width);
     let offset: u64 = location -% 0xFD000000u64;
+    let mask: u64 = 0xFFFFFFFFFFFFFFFFu64 >>% ((8u64 -% width) *% 8u64);
+    let is_decoded: bool8 = decoded(config, access);
     transition {
-        offset > 0x01000000u64 -% width || !decoded(config, access) -> MmioFault::None,
+        offset > 0x01000000u64 -% width || !is_decoded -> MmioFault::None,
         access.kind == |bus|::BusAccessKind::DataRead -> MmioFault::Load { offset: offset, width: width },
-        access.kind == |bus|::BusAccessKind::DataWrite -> {
-            let mask: u64 = 0xFFFFFFFFFFFFFFFFu64 >>% ((8u64 -% width) *% 8u64);
-            MmioFault::Store { offset: offset, width: width, value: value & mask }
-        },
+        access.kind == |bus|::BusAccessKind::DataWrite -> MmioFault::Store { offset: offset, width: width, value: value & mask },
         _ -> MmioFault::None
     }
 }
@@ -141,6 +145,48 @@ machine write_memory(
     }
 }
 
+machine read_fifo<'mem>(
+    board: @mutable Board<'mem>,
+    location: u64
+) -> |bus|::BusReadResult64
+    reaches none {
+    let result: u32 = |pfifo|::read(@board.master.fifo, location);
+    |bus|::ok_read64(result as u64, 0u32)
+}
+
+machine write_fifo<'mem>(
+    board: @mutable Board<'mem>,
+    location: u64,
+    operand: u32
+) -> |bus|::BusWriteResult
+    reaches none {
+    |pfifo|::write(@mutable board.master.fifo, location, operand);
+    |bus|::ok_write(0u32)
+}
+
+machine read_master<'mem>(
+    board: @mutable Board<'mem>,
+    location: u64,
+    tick: u64
+) -> |bus|::BusReadResult64
+    reaches none {
+    |ptimer|::sync(board.timer, tick);
+    let result: u64 = |nv2a|::read(board.master, board.timer, board.display, location);
+    |bus|::ok_read64(result, 0u32)
+}
+
+machine write_master<'mem>(
+    board: @mutable Board<'mem>,
+    location: u64,
+    tick: u64,
+    operand: u32
+) -> |bus|::BusWriteResult
+    reaches none {
+    |ptimer|::sync(board.timer, tick);
+    |nv2a|::write(board.master, board.timer, location, operand);
+    |bus|::ok_write(0u32)
+}
+
 public MainBus<'mem> satisfies |bus|::HardwareBus64<Board<'mem>> {
     machine read64(
         board: @mutable Board<'mem>,
@@ -149,9 +195,13 @@ public MainBus<'mem> satisfies |bus|::HardwareBus64<Board<'mem>> {
         reaches none {
         let location: u64 = |pci|::register_address(@$board.config, access.address);
         let word: bool8 = access.kind == |bus|::BusAccessKind::DataRead && access.width == |bus|::BusWidth::Word32;
+        let fifo_read: bool8 = word && |pfifo|::readable(@board.master.fifo, location) && decoded(@$board.config, access);
+        let master_read: bool8 = word && |nv2a|::mapped(location) && decoded(@$board.config, access);
         transition {
-            // PMC_BOOT_0: xemu's NV2A A03 profile (hw/xbox/nv2a/pmc.c).
-            word && location == 0xFD000000u64 && decoded(@$board.config, access) -> |bus|::ok_read64(0x02A000A3u64, 0u32),
+            fifo_read -> read_fifo(board, location),
+            master_read -> read_master(board, location, access.master_cycle),
+            word && |ohci|::readable(access.address -% |ohci|::BASE) && |pci|::usb_memory(@$board.config) ->
+                |bus|::ok_read64(|ohci|::read(@$board.usb, access.address -% |ohci|::BASE) as u64, 0u32),
             word && |pci|::pbus_header(location) && decoded(@$board.config, access) -> |bus|::ok_read64(|pci|::pbus_read(@$board.config, location) as u64, 0u32),
             access.kind == |bus|::BusAccessKind::DataRead && access.width == |bus|::BusWidth::Byte8 && |crtc|::mapped(@board.display.crtc, location) && decoded(@$board.config, access) ->
                 |bus|::ok_read64(|crtc|::read(@board.display.crtc, location), 0u32),
@@ -182,7 +232,18 @@ public MainBus<'mem> satisfies |bus|::HardwareBus64<Board<'mem>> {
         reaches none {
         let location: u64 = |pci|::register_address(@$board.config, access.address);
         let word: bool8 = access.kind == |bus|::BusAccessKind::DataWrite && access.width == |bus|::BusWidth::Word32;
+        let operand: u32 = (value & 0xFFFFFFFFu64) as u32;
+        let fifo_write: bool8 = word && |pfifo|::accepts(@board.master.fifo, location, operand) && decoded(@$board.config, access);
+        let master_write: bool8 = word && |nv2a|::accepts(location, operand) && decoded(@$board.config, access);
         transition {
+            fifo_write -> write_fifo(board, location, operand),
+            master_write -> write_master(board, location, access.master_cycle, operand),
+            word && |ohci|::readable(access.address -% |ohci|::BASE) && |pci|::usb_memory(@$board.config) -> {
+                transition |ohci|::write(board.usb, access.address -% |ohci|::BASE, (value & 0xFFFFFFFFu64) as u32) {
+                    true -> |bus|::ok_write(0u32),
+                    false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+                }
+            },
             word && location == 0xFD001804u64 && decoded(@$board.config, access) -> {
                 transition |pci|::pbus_command(board.config, (value & 0xFFFFFFFFu64) as u32) {
                     true -> |bus|::ok_write(0u32),

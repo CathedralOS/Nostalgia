@@ -1,0 +1,1348 @@
+// Game Boy Advance PPU Regular Tiled (Mode 0/1) & Bitmap (Modes 3/4/5) Renderers.
+//
+// Renders regular tiled 4bpp/8bpp backgrounds with per-scanline setup hoisting
+// and tile-map entry caching, plus Modes 3/4/5 bitmap scanlines and the direct
+// Mode 4 fast path.
+
+use ppu/ppu_registers.omg as regs;
+use domains.omg as gba_domains;
+
+// Cached per-scanline setup for a regular tiled background.
+data TiledBgLineSetup [copy] {
+    char_base: u64;
+    screen_base: u64;
+    is_8bpp: bool8;
+    screen_size: u16;
+    width_mask: u32;
+    hofs: u32;
+    local_tile_y_row: u64;
+    block_y_offset: u64;
+    raw_py: u64;
+    mosaic_h: u32;
+    layer_id: u8;
+    layer_bit: u8;
+}
+
+public machine composite_tiled_bg_line(
+    ppu: @|regs|::GbaPpu,
+    bg_index: u64,
+    line_y: u32,
+    palette_ram: @[u8],
+    vram: @[u8],
+    buf: @mutable |regs|::ScanlineBuffer
+)
+    requires bg_index < 4u64
+    reaches none
+{
+    composite_tiled_bg_line_opt(ppu, bg_index, line_y, false, true, palette_ram, vram, buf);
+}
+
+public machine composite_tiled_bg_line_opt(
+    ppu: @|regs|::GbaPpu,
+    bg_index: u64,
+    line_y: u32,
+    no_window: bool8,
+    need_sec: bool8,
+    palette_ram: @[u8],
+    vram: @[u8],
+    buf: @mutable |regs|::ScanlineBuffer
+)
+    requires bg_index < 4u64
+    reaches none
+{
+    let bg_cnt: u16 = ppu.bg_cnt[bg_index];
+    let screen_size: u16 = (bg_cnt >> 14u16) & 3u16;
+    let width_mask: u32 = match (screen_size == 1u16) || (screen_size == 3u16) {
+        true -> 511u32,
+        false -> 255u32
+    };
+    let height_mask: u32 = match (screen_size == 2u16) || (screen_size == 3u16) {
+        true -> 511u32,
+        false -> 255u32
+    };
+    let bg_mosaic_en: bool8 = (bg_cnt & 0x0040u16) != 0u16;
+    let mosaic_h: u32 = match bg_mosaic_en {
+        true -> ((ppu.mosaic & 0x000Fu16) as u32) + 1u32,
+        false -> 1u32
+    };
+    let mosaic_v: u32 = match bg_mosaic_en {
+        true -> (((ppu.mosaic >> 4u16) & 0x000Fu16) as u32) + 1u32,
+        false -> 1u32
+    };
+    let eff_line_y: u32 = match mosaic_v > 1u32 {
+        true -> line_y -% (line_y % mosaic_v),
+        false -> line_y
+    };
+    let hofs: u32 = (ppu.bg_hofs[bg_index] & 0x01FFu16) as u32;
+    let vofs: u32 = (ppu.bg_vofs[bg_index] & 0x01FFu16) as u32;
+    let map_y: u32 = (eff_line_y +% vofs) & height_mask;
+    let tile_y: u32 = map_y >> 3u32;
+    let block_y: u32 = tile_y >> 5u32;
+    let block_y_offset: u64 = match screen_size {
+        2u16 -> (block_y as u64) *% 0x0800u64,
+        3u16 -> ((block_y *% 2u32) as u64) *% 0x0800u64,
+        _ -> 0u64
+    };
+    let local_tile_y_row: u64 = ((tile_y & 31u32) as u64) *% 64u64;
+    let layer_id: u8 = bg_index as u8;
+    let layer_bit: u8 = 1u8 <<% layer_id;
+    let setup: TiledBgLineSetup = TiledBgLineSetup {
+        char_base: (((bg_cnt >> 2u16) & 3u16) as u64) *% 0x4000u64,
+        screen_base: (((bg_cnt >> 8u16) & 0x1Fu16) as u64) *% 0x0800u64,
+        is_8bpp: (bg_cnt & 0x0080u16) != 0u16,
+        screen_size: screen_size,
+        width_mask: width_mask,
+        hofs: hofs,
+        local_tile_y_row: local_tile_y_row,
+        block_y_offset: block_y_offset,
+        raw_py: (map_y & 7u32) as u64,
+        mosaic_h: mosaic_h,
+        layer_id: layer_id,
+        layer_bit: layer_bit
+    };
+    let fast_mem: bool8 = (setup.mosaic_h == 1u32) && (vram.length >= 0x10000u64) && (palette_ram.length >= 512u64);
+    let simple_mode: bool8 = no_window && (!need_sec);
+    transition {
+        fast_mem && (!setup.is_8bpp) -> draw_4bpp_spans(@setup, 0u64, simple_mode, palette_ram, vram, buf),
+        fast_mem && setup.is_8bpp -> draw_8bpp_spans(@setup, 0u64, simple_mode, palette_ram, vram, buf),
+        _ -> draw_x(@setup, 0u64, 0xFFFF_FFFFu32, 0u16, palette_ram, vram, buf)
+    }
+
+    machine load_vram_u32(
+        vram: @[u8],
+        off: u64
+    ) -> u32
+        requires vram.length >= 0x10000u64 && off <= 0xFFFCu64
+        reaches none
+    {
+        (vram[off] as u32) | ((vram[off + 1u64] as u32) << 8u32) | ((vram[off + 2u64] as u32) << 16u32) | ((vram[off + 3u64] as u32) << 24u32)
+    }
+
+    // Tile-span 4bpp fast path: loads each tile map entry and 32-bit row word ONCE
+    // per 8-pixel tile span and immediately jumps over transparent (`row_word == 0`) spans.
+    machine draw_4bpp_spans(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        simple_mode: bool8,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= 240u64 && vram.length >= 0x10000u64 && palette_ram.length >= 512u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> step_4bpp_span(setup, x_pos, simple_mode, palette_ram, vram, buf)
+        }
+    }
+
+    machine step_4bpp_span(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        simple_mode: bool8,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos in |gba_domains|::ScreenX && vram.length >= 0x10000u64 && palette_ram.length >= 512u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let map_x: u32 = ((x_pos as u32) +% setup.hofs) & setup.width_mask;
+        let tile_x: u32 = map_x >> 3u32;
+        let raw_start_px: u64 = (map_x & 7u32) as u64;
+        let start_px: u64 = match raw_start_px < 8u64 {
+            true -> raw_start_px,
+            false -> 0u64
+        };
+        let avail: u64 = 8u64 - start_px;
+        let raw_next_x: u64 = x_pos + avail;
+        let next_x: u64 = match raw_next_x < 240u64 {
+            true -> raw_next_x,
+            false -> 240u64
+        };
+        let block_x_offset: u64 = match (setup.screen_size == 1u16) || (setup.screen_size == 3u16) {
+            true -> ((tile_x >> 5u32) as u64) *% 0x0800u64,
+            false -> 0u64
+        };
+        let entry_off: u64 = ((((setup.screen_base +% setup.block_y_offset) +% block_x_offset) +% setup.local_tile_y_row) +% (((tile_x & 31u32) as u64) *% 2u64)) & 0xFFFEu64;
+        let map_entry: u16 = (vram[entry_off] as u16) | ((vram[entry_off + 1u64] as u16) << 8u16);
+        let tile_num: u64 = (map_entry & 0x03FFu16) as u64;
+        let hflip: bool8 = (map_entry & 0x0400u16) != 0u16;
+        let vflip: bool8 = (map_entry & 0x0800u16) != 0u16;
+        let pal_base: u64 = (((map_entry >> 12u16) & 0x0Fu16) as u64) << 4u64;
+        let raw_py: u64 = setup.raw_py & 7u64;
+        let py: u64 = match vflip {
+            true -> 7u64 - raw_py,
+            false -> raw_py
+        };
+        let row_off: u64 = (setup.char_base +% (tile_num *% 32u64)) +% (py *% 4u64);
+        let row_word: u32 = match row_off <= 0xFFFCu64 {
+            true -> load_vram_u32(vram, row_off),
+            false -> 0u32
+        };
+        match {
+            row_word == 0u32 -> {},
+            simple_mode -> run_4bpp_span_simple(setup, x_pos, next_x, start_px, row_word, hflip, pal_base, palette_ram, buf),
+            _ -> run_4bpp_span_full(setup, x_pos, next_x, start_px, row_word, hflip, pal_base, palette_ram, buf)
+        };
+        draw_4bpp_spans(setup, next_x, simple_mode, palette_ram, vram, buf);
+    }
+
+    machine run_4bpp_span_simple(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        end_x: u64,
+        raw_px: u64,
+        row_word: u32,
+        hflip: bool8,
+        pal_base: u64,
+        palette_ram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= end_x && end_x <= 240u64 && palette_ram.length >= 512u64
+        terminates by end_x - x_pos
+        reaches none
+    {
+        transition x_pos < end_x {
+            false -> {},
+            true -> plot_4bpp_simple_px(setup, x_pos, end_x, raw_px, row_word, hflip, pal_base, palette_ram, buf)
+        }
+    }
+
+    machine plot_4bpp_simple_px(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        end_x: u64,
+        raw_px: u64,
+        row_word: u32,
+        hflip: bool8,
+        pal_base: u64,
+        palette_ram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos < end_x && end_x <= 240u64 && palette_ram.length >= 512u64
+        terminates by end_x - x_pos
+        reaches none
+    {
+        let px32: u32 = (raw_px & 7u64) as u32;
+        let px: u32 = match hflip {
+            true -> 7u32 - px32,
+            false -> px32
+        };
+        let nibble: u64 = ((row_word >>% (px << 2u32)) & 0x0Fu32) as u64;
+        match (nibble != 0u64) && (buf.top_layer[x_pos] == |regs|::LAYER_BACKDROP) {
+            true -> {
+                let pal_off: u64 = ((pal_base | nibble) & 0xFFu64) << 1u64;
+                let color: u16 = ((palette_ram[pal_off] as u16) | ((palette_ram[pal_off + 1u64] as u16) << 8u16)) & 0x7FFFu16;
+                buf.top_color[x_pos] = color;
+                buf.top_layer[x_pos] = setup.layer_id;
+                buf.top_semi[x_pos] = 0u8;
+            },
+            false -> {}
+        };
+        run_4bpp_span_simple(setup, x_pos + 1u64, end_x, raw_px +% 1u64, row_word, hflip, pal_base, palette_ram, buf);
+    }
+
+    machine run_4bpp_span_full(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        end_x: u64,
+        raw_px: u64,
+        row_word: u32,
+        hflip: bool8,
+        pal_base: u64,
+        palette_ram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= end_x && end_x <= 240u64 && palette_ram.length >= 512u64
+        terminates by end_x - x_pos
+        reaches none
+    {
+        transition x_pos < end_x {
+            false -> {},
+            true -> plot_4bpp_full_px(setup, x_pos, end_x, raw_px, row_word, hflip, pal_base, palette_ram, buf)
+        }
+    }
+
+    machine plot_4bpp_full_px(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        end_x: u64,
+        raw_px: u64,
+        row_word: u32,
+        hflip: bool8,
+        pal_base: u64,
+        palette_ram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos < end_x && end_x <= 240u64 && palette_ram.length >= 512u64
+        terminates by end_x - x_pos
+        reaches none
+    {
+        let px32: u32 = (raw_px & 7u64) as u32;
+        let px: u32 = match hflip {
+            true -> 7u32 - px32,
+            false -> px32
+        };
+        let nibble: u64 = ((row_word >>% (px << 2u32)) & 0x0Fu32) as u64;
+        let can_plot: bool8 = (nibble != 0u64) && ((buf.win_mask[x_pos] & setup.layer_bit) != 0u8) && (buf.sec_layer[x_pos] == |regs|::LAYER_BACKDROP);
+        match can_plot {
+            true -> commit_fast_bg_px(buf, x_pos, palette_ram, (pal_base | nibble) & 0xFFu64, setup.layer_id),
+            false -> {}
+        };
+        run_4bpp_span_full(setup, x_pos + 1u64, end_x, raw_px +% 1u64, row_word, hflip, pal_base, palette_ram, buf);
+    }
+
+    // Tile-span 8bpp fast path: loads all 8 bytes (`w0`, `w1`) ONCE per tile span
+    // and skips transparent rows (`(w0 | w1) == 0`) in a single step.
+    machine draw_8bpp_spans(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        simple_mode: bool8,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= 240u64 && vram.length >= 0x10000u64 && palette_ram.length >= 512u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> step_8bpp_span(setup, x_pos, simple_mode, palette_ram, vram, buf)
+        }
+    }
+
+    machine step_8bpp_span(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        simple_mode: bool8,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos in |gba_domains|::ScreenX && vram.length >= 0x10000u64 && palette_ram.length >= 512u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let map_x: u32 = ((x_pos as u32) +% setup.hofs) & setup.width_mask;
+        let tile_x: u32 = map_x >> 3u32;
+        let raw_start_px: u64 = (map_x & 7u32) as u64;
+        let start_px: u64 = match raw_start_px < 8u64 {
+            true -> raw_start_px,
+            false -> 0u64
+        };
+        let avail: u64 = 8u64 - start_px;
+        let raw_next_x: u64 = x_pos + avail;
+        let next_x: u64 = match raw_next_x < 240u64 {
+            true -> raw_next_x,
+            false -> 240u64
+        };
+        let block_x_offset: u64 = match (setup.screen_size == 1u16) || (setup.screen_size == 3u16) {
+            true -> ((tile_x >> 5u32) as u64) *% 0x0800u64,
+            false -> 0u64
+        };
+        let entry_off: u64 = ((((setup.screen_base +% setup.block_y_offset) +% block_x_offset) +% setup.local_tile_y_row) +% (((tile_x & 31u32) as u64) *% 2u64)) & 0xFFFEu64;
+        let map_entry: u16 = (vram[entry_off] as u16) | ((vram[entry_off + 1u64] as u16) << 8u16);
+        let tile_num: u64 = (map_entry & 0x03FFu16) as u64;
+        let hflip: bool8 = (map_entry & 0x0400u16) != 0u16;
+        let vflip: bool8 = (map_entry & 0x0800u16) != 0u16;
+        let raw_py: u64 = setup.raw_py & 7u64;
+        let py: u64 = match vflip {
+            true -> 7u64 - raw_py,
+            false -> raw_py
+        };
+        let row_off: u64 = (setup.char_base +% (tile_num *% 64u64)) +% (py *% 8u64);
+        let in_vram: bool8 = row_off <= 0xFFF8u64;
+        let w0: u32 = match in_vram {
+            true -> load_vram_u32(vram, row_off),
+            false -> 0u32
+        };
+        let w1: u32 = match in_vram {
+            true -> load_vram_u32(vram, row_off +% 4u64),
+            false -> 0u32
+        };
+        match {
+            (w0 | w1) == 0u32 -> {},
+            simple_mode -> run_8bpp_span_simple(setup, x_pos, next_x, start_px, w0, w1, hflip, palette_ram, buf),
+            _ -> run_8bpp_span_full(setup, x_pos, next_x, start_px, w0, w1, hflip, palette_ram, buf)
+        };
+        draw_8bpp_spans(setup, next_x, simple_mode, palette_ram, vram, buf);
+    }
+
+    machine run_8bpp_span_simple(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        end_x: u64,
+        raw_px: u64,
+        w0: u32,
+        w1: u32,
+        hflip: bool8,
+        palette_ram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= end_x && end_x <= 240u64 && palette_ram.length >= 512u64
+        terminates by end_x - x_pos
+        reaches none
+    {
+        transition x_pos < end_x {
+            false -> {},
+            true -> plot_8bpp_simple_px(setup, x_pos, end_x, raw_px, w0, w1, hflip, palette_ram, buf)
+        }
+    }
+
+    machine plot_8bpp_simple_px(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        end_x: u64,
+        raw_px: u64,
+        w0: u32,
+        w1: u32,
+        hflip: bool8,
+        palette_ram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos < end_x && end_x <= 240u64 && palette_ram.length >= 512u64
+        terminates by end_x - x_pos
+        reaches none
+    {
+        let px32: u32 = (raw_px & 7u64) as u32;
+        let px: u32 = match hflip {
+            true -> 7u32 - px32,
+            false -> px32
+        };
+        let word: u32 = match px < 4u32 {
+            true -> w0,
+            false -> w1
+        };
+        let cidx: u64 = ((word >>% ((px & 3u32) << 3u32)) & 0xFFu32) as u64;
+        match (cidx != 0u64) && (buf.top_layer[x_pos] == |regs|::LAYER_BACKDROP) {
+            true -> {
+                let pal_off: u64 = cidx << 1u64;
+                let color: u16 = ((palette_ram[pal_off] as u16) | ((palette_ram[pal_off + 1u64] as u16) << 8u16)) & 0x7FFFu16;
+                buf.top_color[x_pos] = color;
+                buf.top_layer[x_pos] = setup.layer_id;
+                buf.top_semi[x_pos] = 0u8;
+            },
+            false -> {}
+        };
+        run_8bpp_span_simple(setup, x_pos + 1u64, end_x, raw_px +% 1u64, w0, w1, hflip, palette_ram, buf);
+    }
+
+    machine run_8bpp_span_full(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        end_x: u64,
+        raw_px: u64,
+        w0: u32,
+        w1: u32,
+        hflip: bool8,
+        palette_ram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= end_x && end_x <= 240u64 && palette_ram.length >= 512u64
+        terminates by end_x - x_pos
+        reaches none
+    {
+        transition x_pos < end_x {
+            false -> {},
+            true -> plot_8bpp_full_px(setup, x_pos, end_x, raw_px, w0, w1, hflip, palette_ram, buf)
+        }
+    }
+
+    machine plot_8bpp_full_px(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        end_x: u64,
+        raw_px: u64,
+        w0: u32,
+        w1: u32,
+        hflip: bool8,
+        palette_ram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos < end_x && end_x <= 240u64 && palette_ram.length >= 512u64
+        terminates by end_x - x_pos
+        reaches none
+    {
+        let px32: u32 = (raw_px & 7u64) as u32;
+        let px: u32 = match hflip {
+            true -> 7u32 - px32,
+            false -> px32
+        };
+        let word: u32 = match px < 4u32 {
+            true -> w0,
+            false -> w1
+        };
+        let cidx: u64 = ((word >>% ((px & 3u32) << 3u32)) & 0xFFu32) as u64;
+        let can_plot: bool8 = (cidx != 0u64) && ((buf.win_mask[x_pos] & setup.layer_bit) != 0u8) && (buf.sec_layer[x_pos] == |regs|::LAYER_BACKDROP);
+        match can_plot {
+            true -> commit_fast_bg_px(buf, x_pos, palette_ram, cidx, setup.layer_id),
+            false -> {}
+        };
+        run_8bpp_span_full(setup, x_pos + 1u64, end_x, raw_px +% 1u64, w0, w1, hflip, palette_ram, buf);
+    }
+
+    machine commit_fast_bg_px(
+        buf: @mutable |regs|::ScanlineBuffer,
+        x_pos: u64,
+        palette_ram: @[u8],
+        pal_idx: u64,
+        layer_id: u8
+    )
+        requires x_pos < 240u64 && pal_idx < 256u64 && palette_ram.length >= 512u64
+        reaches none
+    {
+        let pal_off: u64 = pal_idx << 1u64;
+        let color: u16 = ((palette_ram[pal_off] as u16) | ((palette_ram[pal_off + 1u64] as u16) << 8u16)) & 0x7FFFu16;
+        match buf.top_layer[x_pos] == |regs|::LAYER_BACKDROP {
+            true -> {
+                buf.top_color[x_pos] = color;
+                buf.top_layer[x_pos] = layer_id;
+                buf.top_semi[x_pos] = 0u8;
+            },
+            false -> {
+                buf.sec_color[x_pos] = color;
+                buf.sec_layer[x_pos] = layer_id;
+            }
+        };
+    }
+
+    machine draw_x(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        cached_tile_x: u32,
+        cached_map_entry: u16,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> draw_pixel(setup, x_pos, cached_tile_x, cached_map_entry, palette_ram, vram, buf)
+        }
+    }
+
+    machine draw_pixel(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        cached_tile_x: u32,
+        cached_map_entry: u16,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos in |gba_domains|::ScreenX
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let need_pixel: bool8 = ((buf.win_mask[x_pos] & setup.layer_bit) != 0u8) && (buf.sec_layer[x_pos] == |regs|::LAYER_BACKDROP);
+        transition need_pixel {
+            false -> draw_x(setup, x_pos + 1u64, cached_tile_x, cached_map_entry, palette_ram, vram, buf),
+            true -> sample_and_step(setup, x_pos, cached_tile_x, cached_map_entry, palette_ram, vram, buf)
+        }
+    }
+
+    machine sample_and_step(
+        setup: @TiledBgLineSetup,
+        x_pos: u64,
+        cached_tile_x: u32,
+        cached_map_entry: u16,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos in |gba_domains|::ScreenX
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let raw_x: u32 = x_pos as u32;
+        let eff_x: u32 = match setup.mosaic_h > 1u32 {
+            true -> raw_x -% (raw_x % setup.mosaic_h),
+            false -> raw_x
+        };
+        let map_x: u32 = (eff_x +% setup.hofs) & setup.width_mask;
+        let tile_x: u32 = map_x >> 3u32;
+        let map_entry: u16 = match tile_x == cached_tile_x {
+            true -> cached_map_entry,
+            false -> load_map_entry(setup, tile_x, vram)
+        };
+        let tile_number: u64 = (map_entry & 0x03FFu16) as u64;
+        let hflip: bool8 = (map_entry & 0x0400u16) != 0u16;
+        let vflip: bool8 = (map_entry & 0x0800u16) != 0u16;
+        let pal_bank: u64 = ((map_entry >> 12u16) & 0x0Fu16) as u64;
+        let raw_px: u64 = (map_x & 7u32) as u64;
+        let px: u64 = match hflip {
+            true -> 7u64 - raw_px,
+            false -> raw_px
+        };
+        let raw_py: u64 = setup.raw_py & 7u64;
+        let py: u64 = match vflip {
+            true -> 7u64 - raw_py,
+            false -> raw_py
+        };
+        let color_index: u64 = sample_bg_tile_pixel(vram, setup.char_base, tile_number, px, py, setup.is_8bpp, pal_bank);
+        let _wrote: bool8 = match color_index != 0u64 {
+            true -> plot_bg(buf, x_pos, palette_ram, color_index, setup.layer_id),
+            false -> false
+        };
+        draw_x(setup, x_pos + 1u64, tile_x, map_entry, palette_ram, vram, buf);
+    }
+
+    machine load_map_entry(
+        setup: @TiledBgLineSetup,
+        tile_x: u32,
+        vram: @[u8]
+    ) -> u16
+        reaches none
+    {
+        let block_x_offset: u64 = match (setup.screen_size == 1u16) || (setup.screen_size == 3u16) {
+            true -> ((tile_x >> 5u32) as u64) *% 0x0800u64,
+            false -> 0u64
+        };
+        let local_tile_x_bytes: u64 = ((tile_x & 31u32) as u64) *% 2u64;
+        let entry_offset: u64 = (((setup.screen_base +% setup.block_y_offset) +% block_x_offset) +% (setup.local_tile_y_row +% local_tile_x_bytes)) & 0xFFFFu64;
+        |regs|::read_le_u16_safe(vram, entry_offset)
+    }
+
+    machine sample_bg_tile_pixel(
+        vram: @[u8],
+        char_base: u64,
+        tile_number: u64,
+        px: u64,
+        py: u64,
+        is_8bpp: bool8,
+        pal_bank: u64
+    ) -> u64
+        reaches none
+    {
+        transition is_8bpp {
+            true -> sample_8bpp(vram, char_base, tile_number, px, py),
+            false -> sample_4bpp(vram, char_base, tile_number, px, py, pal_bank)
+        }
+    }
+
+    machine sample_8bpp(
+        vram: @[u8],
+        char_base: u64,
+        tile_number: u64,
+        px: u64,
+        py: u64
+    ) -> u64
+        reaches none
+    {
+        let byte_offset: u64 = ((char_base +% (tile_number *% 64u64)) +% (py *% 8u64)) +% px;
+        transition byte_offset < 0x10000u64 {
+            true -> read_8bpp_byte(vram, byte_offset),
+            false -> 0u64
+        }
+    }
+
+    machine read_8bpp_byte(
+        vram: @[u8],
+        byte_offset: u64
+    ) -> u64
+        reaches none
+    {
+        |regs|::read_u8_safe(vram, byte_offset) as u64
+    }
+
+    machine sample_4bpp(
+        vram: @[u8],
+        char_base: u64,
+        tile_number: u64,
+        px: u64,
+        py: u64,
+        pal_bank: u64
+    ) -> u64
+        reaches none
+    {
+        let byte_offset: u64 = ((char_base +% (tile_number *% 32u64)) +% (py *% 4u64)) +% (px >> 1u64);
+        transition byte_offset < 0x10000u64 {
+            false -> 0u64,
+            true -> decode_4bpp_nibble(vram, byte_offset, px, pal_bank)
+        }
+    }
+
+    machine decode_4bpp_nibble(
+        vram: @[u8],
+        byte_offset: u64,
+        px: u64,
+        pal_bank: u64
+    ) -> u64
+        reaches none
+    {
+        let packed: u8 = |regs|::read_u8_safe(vram, byte_offset);
+        let nibble: u8 = match (px & 1u64) != 0u64 {
+            true -> (packed >> 4u8) & 0x0Fu8,
+            false -> packed & 0x0Fu8
+        };
+        transition nibble == 0u8 {
+            true -> 0u64,
+            false -> (pal_bank *% 16u64) +% (nibble as u64)
+        }
+    }
+
+    machine plot_bg(
+        buf: @mutable |regs|::ScanlineBuffer,
+        x_pos: u64,
+        palette_ram: @[u8],
+        color_index: u64,
+        layer_id: u8
+    ) -> bool8
+        requires x_pos in |gba_domains|::ScreenX
+        reaches none
+    {
+        let color: u16 = |regs|::read_le_u16_safe(palette_ram, color_index *% 2u64) & 0x7FFFu16;
+        |regs|::push_layer_pixel(buf, x_pos, color, layer_id, 0u8);
+        true
+    }
+}
+
+// ============================================================================
+// Bitmap Background Compositors (Modes 3, 4, 5 — Identity Fast Path + Affine)
+// ============================================================================
+
+public machine is_bg2_identity_no_mosaic(
+    ppu: @|regs|::GbaPpu,
+    line_y: u32
+) -> bool8
+    reaches none
+{
+    let bg2_mosaic: bool8 = ((ppu.bg_cnt[2u64] & 0x0040u16) != 0u16) && ((ppu.mosaic & 0x00FFu16) != 0u16);
+    (!bg2_mosaic) && (ppu.bg2_pa == 0x0100u16) && (ppu.bg2_pb == 0u16) && (ppu.bg2_pc == 0u16) && (ppu.bg2_pd == 0x0100u16) && (ppu.bg2_ref_x == 0i32)
+        && (ppu.bg2_ref_y == (((line_y & 0xFFFFu32) as i32) <<% 8i32))
+}
+
+public machine composite_mode3_line(
+    ppu: @|regs|::GbaPpu,
+    line_y: u32,
+    vram: @[u8],
+    buf: @mutable |regs|::ScanlineBuffer
+)
+    reaches none
+{
+    let is_id: bool8 = is_bg2_identity_no_mosaic(ppu, line_y);
+    transition is_id {
+        true -> draw_x((line_y as u64) *% 240u64, 0u64, vram, buf),
+        false -> draw_m3_affine(ppu, line_y, vram, buf)
+    }
+
+    machine draw_m3_affine(
+        ppu: @|regs|::GbaPpu,
+        line_y: u32,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        reaches none
+    {
+        let bg_mosaic_en: bool8 = (ppu.bg_cnt[2u64] & 0x0040u16) != 0u16;
+        let mosaic_h: u32 = match bg_mosaic_en {
+            true -> ((ppu.mosaic & 0x000Fu16) as u32) + 1u32,
+            false -> 1u32
+        };
+        let mosaic_v: u32 = match bg_mosaic_en {
+            true -> (((ppu.mosaic >> 4u16) & 0x000Fu16) as u32) + 1u32,
+            false -> 1u32
+        };
+        let v_back: i32 = match mosaic_v > 1u32 {
+            true -> (line_y % mosaic_v) as i32,
+            false -> 0i32
+        };
+        let pa: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pa);
+        let pb: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pb);
+        let pc: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pc);
+        let pd: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pd);
+        let sx: i32 = ppu.bg2_ref_x -% (pb *% v_back);
+        let sy: i32 = ppu.bg2_ref_y -% (pd *% v_back);
+        loop_aff(pa, pc, sx, sy, sx, sy, mosaic_h, 0u32, 0u64, vram, buf);
+    }
+
+    machine loop_aff(
+        pa: i32,
+        pc: i32,
+        cur_x: i32,
+        cur_y: i32,
+        latched_x: i32,
+        latched_y: i32,
+        mosaic_h: u32,
+        m_rem: u32,
+        x_pos: u64,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> step_aff(pa, pc, cur_x, cur_y, latched_x, latched_y, mosaic_h, m_rem, x_pos, vram, buf)
+        }
+    }
+
+    machine step_aff(
+        pa: i32,
+        pc: i32,
+        cur_x: i32,
+        cur_y: i32,
+        latched_x: i32,
+        latched_y: i32,
+        mosaic_h: u32,
+        m_rem: u32,
+        x_pos: u64,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos in |gba_domains|::ScreenX
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let use_x: i32 = match m_rem == 0u32 {
+            true -> cur_x,
+            false -> latched_x
+        };
+        let use_y: i32 = match m_rem == 0u32 {
+            true -> cur_y,
+            false -> latched_y
+        };
+        let next_rem: u32 = match m_rem == 0u32 {
+            true ->
+                match mosaic_h > 1u32 {
+                    true -> mosaic_h - 1u32,
+                    false -> 0u32
+                },
+            false -> m_rem - 1u32
+        };
+        let visible: bool8 = ((buf.win_mask[x_pos] & 0x04u8) != 0u8) && (buf.sec_layer[x_pos] == |regs|::LAYER_BACKDROP);
+        let tx: i32 = use_x >> 8i32;
+        let ty: i32 = use_y >> 8i32;
+        let in_bounds: bool8 = visible && (tx >= 0i32) && (ty >= 0i32) && (tx < 240i32) && (ty < 160i32);
+        let _w: bool8 = match in_bounds {
+            true -> put_m3(buf, x_pos, |regs|::read_le_u16_safe(vram, (((ty as u64) *% 240u64) +% (tx as u64)) *% 2u64) & 0x7FFFu16),
+            false -> false
+        };
+        loop_aff(pa, pc, cur_x +% pa, cur_y +% pc, use_x, use_y, mosaic_h, next_rem, x_pos + 1u64, vram, buf);
+    }
+
+    machine draw_x(
+        pixel_row_base: u64,
+        x_pos: u64,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> draw_px(pixel_row_base, x_pos, vram, buf)
+        }
+    }
+
+    machine draw_px(
+        pixel_row_base: u64,
+        x_pos: u64,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos in |gba_domains|::ScreenX
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let visible: bool8 = ((buf.win_mask[x_pos] & 0x04u8) != 0u8) && (buf.sec_layer[x_pos] == |regs|::LAYER_BACKDROP);
+        let _w: bool8 = match visible {
+            true -> put_m3(buf, x_pos, |regs|::read_le_u16_safe(vram, (pixel_row_base +% x_pos) *% 2u64) & 0x7FFFu16),
+            false -> false
+        };
+        draw_x(pixel_row_base, x_pos + 1u64, vram, buf);
+    }
+
+    machine put_m3(
+        buf: @mutable |regs|::ScanlineBuffer,
+        x_pos: u64,
+        color: u16
+    ) -> bool8
+        requires x_pos in |gba_domains|::ScreenX
+        reaches none
+    {
+        |regs|::push_layer_pixel(buf, x_pos, color, |regs|::LAYER_BG2, 0u8);
+        true
+    }
+}
+
+public machine composite_mode4_line(
+    ppu: @|regs|::GbaPpu,
+    line_y: u32,
+    palette_ram: @[u8],
+    vram: @[u8],
+    buf: @mutable |regs|::ScanlineBuffer
+)
+    reaches none
+{
+    let frame_base: u64 = match (ppu.dispcnt & |regs|::DISPCNT_FRAME_SELECT) != 0u16 {
+        true -> 0xA000u64,
+        false -> 0u64
+    };
+    let is_id: bool8 = is_bg2_identity_no_mosaic(ppu, line_y);
+    transition is_id {
+        true -> draw_x(frame_base +% ((line_y as u64) *% 240u64), 0u64, palette_ram, vram, buf),
+        false -> draw_m4_affine(ppu, line_y, frame_base, palette_ram, vram, buf)
+    }
+
+    machine draw_m4_affine(
+        ppu: @|regs|::GbaPpu,
+        line_y: u32,
+        frame_base: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        reaches none
+    {
+        let bg_mosaic_en: bool8 = (ppu.bg_cnt[2u64] & 0x0040u16) != 0u16;
+        let mosaic_h: u32 = match bg_mosaic_en {
+            true -> ((ppu.mosaic & 0x000Fu16) as u32) + 1u32,
+            false -> 1u32
+        };
+        let mosaic_v: u32 = match bg_mosaic_en {
+            true -> (((ppu.mosaic >> 4u16) & 0x000Fu16) as u32) + 1u32,
+            false -> 1u32
+        };
+        let v_back: i32 = match mosaic_v > 1u32 {
+            true -> (line_y % mosaic_v) as i32,
+            false -> 0i32
+        };
+        let pa: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pa);
+        let pb: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pb);
+        let pc: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pc);
+        let pd: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pd);
+        let sx: i32 = ppu.bg2_ref_x -% (pb *% v_back);
+        let sy: i32 = ppu.bg2_ref_y -% (pd *% v_back);
+        loop_aff(frame_base, pa, pc, sx, sy, sx, sy, mosaic_h, 0u32, 0u64, palette_ram, vram, buf);
+    }
+
+    machine loop_aff(
+        frame_base: u64,
+        pa: i32,
+        pc: i32,
+        cur_x: i32,
+        cur_y: i32,
+        latched_x: i32,
+        latched_y: i32,
+        mosaic_h: u32,
+        m_rem: u32,
+        x_pos: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> step_aff(frame_base, pa, pc, cur_x, cur_y, latched_x, latched_y, mosaic_h, m_rem, x_pos, palette_ram, vram, buf)
+        }
+    }
+
+    machine step_aff(
+        frame_base: u64,
+        pa: i32,
+        pc: i32,
+        cur_x: i32,
+        cur_y: i32,
+        latched_x: i32,
+        latched_y: i32,
+        mosaic_h: u32,
+        m_rem: u32,
+        x_pos: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos in |gba_domains|::ScreenX
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let use_x: i32 = match m_rem == 0u32 {
+            true -> cur_x,
+            false -> latched_x
+        };
+        let use_y: i32 = match m_rem == 0u32 {
+            true -> cur_y,
+            false -> latched_y
+        };
+        let next_rem: u32 = match m_rem == 0u32 {
+            true ->
+                match mosaic_h > 1u32 {
+                    true -> mosaic_h - 1u32,
+                    false -> 0u32
+                },
+            false -> m_rem - 1u32
+        };
+        let visible: bool8 = ((buf.win_mask[x_pos] & 0x04u8) != 0u8) && (buf.sec_layer[x_pos] == |regs|::LAYER_BACKDROP);
+        let tx: i32 = use_x >> 8i32;
+        let ty: i32 = use_y >> 8i32;
+        let in_bounds: bool8 = visible && (tx >= 0i32) && (ty >= 0i32) && (tx < 240i32) && (ty < 160i32);
+        let _w: bool8 = match in_bounds {
+            true -> sample_m4(frame_base +% ((ty as u64) *% 240u64), tx as u64, x_pos, palette_ram, vram, buf),
+            false -> false
+        };
+        loop_aff(frame_base, pa, pc, cur_x +% pa, cur_y +% pc, use_x, use_y, mosaic_h, next_rem, x_pos + 1u64, palette_ram, vram, buf);
+    }
+
+    machine draw_x(
+        row_base: u64,
+        x_pos: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> draw_px(row_base, x_pos, palette_ram, vram, buf)
+        }
+    }
+
+    machine draw_px(
+        row_base: u64,
+        x_pos: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos in |gba_domains|::ScreenX
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let visible: bool8 = ((buf.win_mask[x_pos] & 0x04u8) != 0u8) && (buf.sec_layer[x_pos] == |regs|::LAYER_BACKDROP);
+        let _w: bool8 = match visible {
+            true -> sample_m4(row_base, x_pos, x_pos, palette_ram, vram, buf),
+            false -> false
+        };
+        draw_x(row_base, x_pos + 1u64, palette_ram, vram, buf);
+    }
+
+    machine sample_m4(
+        row_base: u64,
+        tex_x: u64,
+        screen_x: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        requires screen_x < 240u64
+        reaches none
+    {
+        let pal_index: u8 = |regs|::read_u8_safe(vram, row_base +% tex_x);
+        transition pal_index == 0u8 {
+            true -> false,
+            false -> put_m4(buf, screen_x, palette_ram, pal_index)
+        }
+    }
+
+    machine put_m4(
+        buf: @mutable |regs|::ScanlineBuffer,
+        x_pos: u64,
+        palette_ram: @[u8],
+        pal_index: u8
+    ) -> bool8
+        requires x_pos in |gba_domains|::ScreenX
+        reaches none
+    {
+        let color: u16 = |regs|::read_le_u16_safe(palette_ram, (pal_index as u64) *% 2u64) & 0x7FFFu16;
+        |regs|::push_layer_pixel(buf, x_pos, color, |regs|::LAYER_BG2, 0u8);
+        true
+    }
+}
+
+public machine composite_mode5_line(
+    ppu: @|regs|::GbaPpu,
+    line_y: u32,
+    vram: @[u8],
+    buf: @mutable |regs|::ScanlineBuffer
+)
+    reaches none
+{
+    let is_id: bool8 = is_bg2_identity_no_mosaic(ppu, line_y);
+    transition is_id {
+        true -> draw_m5_identity(ppu, line_y, vram, buf),
+        false -> draw_m5_affine(ppu, line_y, vram, buf)
+    }
+
+    machine draw_m5_identity(
+        ppu: @|regs|::GbaPpu,
+        line_y: u32,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        reaches none
+    {
+        transition line_y < 128u32 {
+            false -> {},
+            true -> draw_row(ppu, line_y, vram, buf)
+        }
+    }
+
+    machine draw_m5_affine(
+        ppu: @|regs|::GbaPpu,
+        line_y: u32,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        reaches none
+    {
+        let frame_base: u64 = match (ppu.dispcnt & |regs|::DISPCNT_FRAME_SELECT) != 0u16 {
+            true -> 0xA000u64,
+            false -> 0u64
+        };
+        let bg_mosaic_en: bool8 = (ppu.bg_cnt[2u64] & 0x0040u16) != 0u16;
+        let mosaic_h: u32 = match bg_mosaic_en {
+            true -> ((ppu.mosaic & 0x000Fu16) as u32) + 1u32,
+            false -> 1u32
+        };
+        let mosaic_v: u32 = match bg_mosaic_en {
+            true -> (((ppu.mosaic >> 4u16) & 0x000Fu16) as u32) + 1u32,
+            false -> 1u32
+        };
+        let v_back: i32 = match mosaic_v > 1u32 {
+            true -> (line_y % mosaic_v) as i32,
+            false -> 0i32
+        };
+        let pa: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pa);
+        let pb: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pb);
+        let pc: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pc);
+        let pd: i32 = |regs|::u16_as_signed_i32(ppu.bg2_pd);
+        let sx: i32 = ppu.bg2_ref_x -% (pb *% v_back);
+        let sy: i32 = ppu.bg2_ref_y -% (pd *% v_back);
+        loop_aff(frame_base, pa, pc, sx, sy, sx, sy, mosaic_h, 0u32, 0u64, vram, buf);
+    }
+
+    machine loop_aff(
+        frame_base: u64,
+        pa: i32,
+        pc: i32,
+        cur_x: i32,
+        cur_y: i32,
+        latched_x: i32,
+        latched_y: i32,
+        mosaic_h: u32,
+        m_rem: u32,
+        x_pos: u64,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> step_aff(frame_base, pa, pc, cur_x, cur_y, latched_x, latched_y, mosaic_h, m_rem, x_pos, vram, buf)
+        }
+    }
+
+    machine step_aff(
+        frame_base: u64,
+        pa: i32,
+        pc: i32,
+        cur_x: i32,
+        cur_y: i32,
+        latched_x: i32,
+        latched_y: i32,
+        mosaic_h: u32,
+        m_rem: u32,
+        x_pos: u64,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos in |gba_domains|::ScreenX
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let use_x: i32 = match m_rem == 0u32 {
+            true -> cur_x,
+            false -> latched_x
+        };
+        let use_y: i32 = match m_rem == 0u32 {
+            true -> cur_y,
+            false -> latched_y
+        };
+        let next_rem: u32 = match m_rem == 0u32 {
+            true ->
+                match mosaic_h > 1u32 {
+                    true -> mosaic_h - 1u32,
+                    false -> 0u32
+                },
+            false -> m_rem - 1u32
+        };
+        let visible: bool8 = ((buf.win_mask[x_pos] & 0x04u8) != 0u8) && (buf.sec_layer[x_pos] == |regs|::LAYER_BACKDROP);
+        let tx: i32 = use_x >> 8i32;
+        let ty: i32 = use_y >> 8i32;
+        let in_bounds: bool8 = visible && (tx >= 0i32) && (ty >= 0i32) && (tx < 160i32) && (ty < 128i32);
+        let _w: bool8 = match in_bounds {
+            true -> put_m5(buf, x_pos, |regs|::read_le_u16_safe(vram, frame_base +% ((((ty as u64) *% 160u64) +% (tx as u64)) *% 2u64)) & 0x7FFFu16),
+            false -> false
+        };
+        loop_aff(frame_base, pa, pc, cur_x +% pa, cur_y +% pc, use_x, use_y, mosaic_h, next_rem, x_pos + 1u64, vram, buf);
+    }
+
+    machine draw_row(
+        ppu: @|regs|::GbaPpu,
+        line_y: u32,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        reaches none
+    {
+        let frame_base: u64 = match (ppu.dispcnt & |regs|::DISPCNT_FRAME_SELECT) != 0u16 {
+            true -> 0xA000u64,
+            false -> 0u64
+        };
+        let src_row_base: u64 = frame_base +% (((line_y as u64) *% 160u64) *% 2u64);
+        draw_x(src_row_base, 0u64, vram, buf);
+    }
+
+    machine draw_x(
+        src_row_base: u64,
+        x_pos: u64,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos <= 160u64
+        terminates by 160u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 160u64 {
+            false -> {},
+            true -> draw_px(src_row_base, x_pos, vram, buf)
+        }
+    }
+
+    machine draw_px(
+        src_row_base: u64,
+        x_pos: u64,
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires x_pos < 160u64
+        terminates by 160u64 - x_pos
+        reaches none
+    {
+        let visible: bool8 = ((buf.win_mask[x_pos] & 0x04u8) != 0u8) && (buf.sec_layer[x_pos] == |regs|::LAYER_BACKDROP);
+        let _w: bool8 = match visible {
+            true -> put_m5(buf, x_pos, |regs|::read_le_u16_safe(vram, src_row_base +% (x_pos *% 2u64)) & 0x7FFFu16),
+            false -> false
+        };
+        draw_x(src_row_base, x_pos + 1u64, vram, buf);
+    }
+
+    machine put_m5(
+        buf: @mutable |regs|::ScanlineBuffer,
+        x_pos: u64,
+        color: u16
+    ) -> bool8
+        requires x_pos in |gba_domains|::ScreenX
+        reaches none
+    {
+        |regs|::push_layer_pixel(buf, x_pos, color, |regs|::LAYER_BG2, 0u8);
+        true
+    }
+}
+
+// Fast direct-to-framebuffer Mode 4 scanline when no windows, no SFX, and no complex OBJs are active.
+public machine render_mode4_direct_fast(
+    ppu: @|regs|::GbaPpu,
+    line_y: u32,
+    backdrop: u16,
+    palette_ram: @[u8],
+    vram: @[u8],
+    framebuffer: @mutable [u16]
+)
+    reaches none
+{
+    let frame_base: u64 = match (ppu.dispcnt & |regs|::DISPCNT_FRAME_SELECT) != 0u16 {
+        true -> 0xA000u64,
+        false -> 0u64
+    };
+    let fb_row_base: u64 = (line_y as u64) *% 240u64;
+    let src_row_base: u64 = frame_base +% fb_row_base;
+    let fast_ok: bool8 = (vram.length >= 240u64) && (src_row_base <= vram.length - 240u64) && (palette_ram.length >= 512u64) && (framebuffer.length >= 240u64)
+        && (fb_row_base <= framebuffer.length - 240u64);
+    transition fast_ok {
+        true -> start_m4_fast(src_row_base, fb_row_base, backdrop, palette_ram, vram, framebuffer),
+        false -> |regs|::fill_scanline_color(framebuffer, line_y, backdrop)
+    }
+
+    machine start_m4_fast(
+        src_row_base: u64,
+        fb_row_base: u64,
+        backdrop: u16,
+        palette_ram: @[u8],
+        vram: @[u8],
+        framebuffer: @mutable [u16]
+    )
+        requires vram.length >= 240u64
+            && src_row_base <= vram.length - 240u64
+            && palette_ram.length >= 512u64
+            && framebuffer.length >= 240u64
+            && fb_row_base <= framebuffer.length - 240u64
+        reaches none
+    {
+        let vram_row: @[u8] = @vram[src_row_base..(src_row_base + 240u64)];
+        let fb_row: @mutable [u16] = @mutable framebuffer[fb_row_base..(fb_row_base + 240u64)];
+        loop_fast(vram_row, fb_row, 0u64, backdrop, palette_ram);
+    }
+
+    machine loop_fast(
+        vram_row: @[u8],
+        fb_row: @mutable [u16],
+        x_pos: u64,
+        backdrop: u16,
+        palette_ram: @[u8]
+    )
+        requires x_pos <= 240u64 && vram_row.length == 240u64 && fb_row.length == 240u64 && palette_ram.length >= 512u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> draw_px(vram_row, fb_row, x_pos, backdrop, palette_ram)
+        }
+    }
+
+    machine draw_px(
+        vram_row: @[u8],
+        fb_row: @mutable [u16],
+        x_pos: u64,
+        backdrop: u16,
+        palette_ram: @[u8]
+    )
+        requires x_pos in |gba_domains|::ScreenX && vram_row.length == 240u64 && fb_row.length == 240u64 && palette_ram.length >= 512u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let idx: u64 = vram_row[x_pos] as u64;
+        let pal_off: u64 = idx * 2u64;
+        let color: u16 = match idx == 0u64 {
+            true -> backdrop,
+            false -> ((palette_ram[pal_off] as u16) | ((palette_ram[pal_off + 1u64] as u16) << 8u16)) & 0x7FFFu16
+        };
+        fb_row[x_pos] = color;
+        loop_fast(vram_row, fb_row, x_pos + 1u64, backdrop, palette_ram);
+    }
+}

@@ -1,0 +1,786 @@
+// GBA 4-Channel DMA Controller (DMA0..DMA3).
+//
+// Models source/destination address control (increment, decrement, fixed,
+// increment+reload), 16-bit and 32-bit transfer widths, repeat mode, start
+// timings (Immediate, VBlank, HBlank, Special/Sound FIFO), priority 0..3,
+// internal latched registers, and IRQ-on-completion.
+
+use bus/interrupts.omg;
+use domains.omg as gba_domains;
+
+public const DMA_CTRL_DEST_MASK: u16 = 0x0060u16;
+public const DMA_CTRL_SRC_MASK: u16 = 0x0180u16;
+public const DMA_CTRL_REPEAT: u16 = 0x0200u16;
+public const DMA_CTRL_32BIT: u16 = 0x0400u16;
+public const DMA_CTRL_GAMEPAK_DRQ: u16 = 0x0800u16;
+public const DMA_CTRL_TIMING_MASK: u16 = 0x3000u16;
+public const DMA_CTRL_IRQ_ENABLE: u16 = 0x4000u16;
+public const DMA_CTRL_ENABLE: u16 = 0x8000u16;
+
+public const DMA_ADDR_INC: u16 = 0u16;
+public const DMA_ADDR_DEC: u16 = 1u16;
+public const DMA_ADDR_FIXED: u16 = 2u16;
+public const DMA_ADDR_INC_RELOAD: u16 = 3u16;
+
+public const DMA_TIMING_IMMEDIATE: u16 = 0u16;
+public const DMA_TIMING_VBLANK: u16 = 1u16;
+public const DMA_TIMING_HBLANK: u16 = 2u16;
+public const DMA_TIMING_SPECIAL: u16 = 3u16;
+
+public data DmaTriggerKind [copy] {
+    case Immediate;
+    case VBlank;
+    case HBlank;
+    case SoundFifoA;
+    case SoundFifoB;
+    case VideoCapture;
+}
+
+public data GbaDmaChannel [copy] {
+    sad: u32;
+    dad: u32;
+    cnt_l: u16;
+    cnt_h: u16;
+    internal_sad: u32;
+    internal_dad: u32;
+    internal_count: u32;
+    pending_trigger: bool8;
+    start_delay: u8;
+    in_progress: bool8;
+    sound_fifo_mode: bool8;
+    last_transferred_word: u32;
+}
+
+public data GbaDma [copy] {
+    channels: [GbaDmaChannel; 4];
+    total_transfers: u64;
+}
+
+// Concrete transfer execution plan popped by the bus layer to execute without
+// aliasing `@mutable GbaBoard` and `@mutable GbaDma`.
+public data DmaTransferPlan [copy] {
+    active: bool8;
+    channel_index: u64;
+    source_address: u32;
+    dest_address: u32;
+    word_count: u32;
+    is_32bit: bool8;
+    src_mode: u16;
+    dst_mode: u16;
+    repeat: bool8;
+    irq_on_complete: bool8;
+    sound_fifo_mode: bool8;
+}
+
+public machine empty_dma_channel(
+) -> GbaDmaChannel
+    reaches none
+{
+    GbaDmaChannel {
+        sad: 0u32,
+        dad: 0u32,
+        cnt_l: 0u16,
+        cnt_h: 0u16,
+        internal_sad: 0u32,
+        internal_dad: 0u32,
+        internal_count: 0u32,
+        pending_trigger: false,
+        start_delay: 0u8,
+        in_progress: false,
+        sound_fifo_mode: false,
+        last_transferred_word: 0u32
+    }
+}
+
+public machine empty_transfer_plan(
+) -> DmaTransferPlan
+    reaches none
+{
+    DmaTransferPlan {
+        active: false,
+        channel_index: 0u64,
+        source_address: 0u32,
+        dest_address: 0u32,
+        word_count: 0u32,
+        is_32bit: false,
+        src_mode: 0u16,
+        dst_mode: 0u16,
+        repeat: false,
+        irq_on_complete: false,
+        sound_fifo_mode: false
+    }
+}
+
+public machine create_dma(
+) -> GbaDma
+    reaches none
+{
+    let idle: GbaDmaChannel = empty_dma_channel();
+    GbaDma { channels: [idle, idle, idle, idle], total_transfers: 0u64 }
+}
+
+public machine init_dma(
+    dma: @mutable GbaDma
+)
+    reaches none
+{
+    let idle: GbaDmaChannel = empty_dma_channel();
+    dma.channels = [idle, idle, idle, idle];
+    dma.total_transfers = 0u64;
+}
+
+machine source_address_mask(
+    channel_index: u64
+) -> u32
+    reaches none
+{
+    transition channel_index == 0u64 {
+        true -> 0x07FF_FFFFu32,
+        false -> 0x0FFF_FFFFu32
+    }
+}
+
+machine dest_address_mask(
+    channel_index: u64
+) -> u32
+    reaches none
+{
+    transition channel_index == 3u64 {
+        true -> 0x0FFF_FFFFu32,
+        false -> 0x07FF_FFFFu32
+    }
+}
+
+machine decoded_word_count(
+    channel_index: u64,
+    cnt_l: u16
+) -> u32
+    reaches none
+{
+    let masked: u32 = match channel_index == 3u64 {
+        true -> cnt_l as u32,
+        false -> (cnt_l as u32) & 0x3FFFu32
+    };
+    let max_count: u32 = match channel_index == 3u64 {
+        true -> 0x10000u32,
+        false -> 0x4000u32
+    };
+    transition masked == 0u32 {
+        true -> max_count,
+        false -> masked
+    }
+}
+
+public machine write_dma_sad_low(
+    dma: @mutable GbaDma,
+    channel_index: u64,
+    low16: u16
+)
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> write_low(dma, channel_index, low16),
+        false -> {}
+    }
+
+    machine write_low(
+        dma: @mutable GbaDma,
+        channel_index: u64,
+        low16: u16
+    )
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        let merged: u32 = (dma.channels[channel_index].sad & 0xFFFF_0000u32) | (low16 as u32);
+        dma.channels[channel_index].sad = merged & source_address_mask(channel_index);
+    }
+}
+
+public machine write_dma_sad_high(
+    dma: @mutable GbaDma,
+    channel_index: u64,
+    high16: u16
+)
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> write_high(dma, channel_index, high16),
+        false -> {}
+    }
+
+    machine write_high(
+        dma: @mutable GbaDma,
+        channel_index: u64,
+        high16: u16
+    )
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        let merged: u32 = (dma.channels[channel_index].sad & 0x0000_FFFFu32) | ((high16 as u32) << 16u32);
+        dma.channels[channel_index].sad = merged & source_address_mask(channel_index);
+    }
+}
+
+public machine write_dma_dad_low(
+    dma: @mutable GbaDma,
+    channel_index: u64,
+    low16: u16
+)
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> write_low(dma, channel_index, low16),
+        false -> {}
+    }
+
+    machine write_low(
+        dma: @mutable GbaDma,
+        channel_index: u64,
+        low16: u16
+    )
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        let merged: u32 = (dma.channels[channel_index].dad & 0xFFFF_0000u32) | (low16 as u32);
+        dma.channels[channel_index].dad = merged & dest_address_mask(channel_index);
+    }
+}
+
+public machine write_dma_dad_high(
+    dma: @mutable GbaDma,
+    channel_index: u64,
+    high16: u16
+)
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> write_high(dma, channel_index, high16),
+        false -> {}
+    }
+
+    machine write_high(
+        dma: @mutable GbaDma,
+        channel_index: u64,
+        high16: u16
+    )
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        let merged: u32 = (dma.channels[channel_index].dad & 0x0000_FFFFu32) | ((high16 as u32) << 16u32);
+        dma.channels[channel_index].dad = merged & dest_address_mask(channel_index);
+    }
+}
+
+public machine write_dma_cnt_l(
+    dma: @mutable GbaDma,
+    channel_index: u64,
+    value: u16
+)
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> write_len(dma, channel_index, value),
+        false -> {}
+    }
+
+    machine write_len(
+        dma: @mutable GbaDma,
+        channel_index: u64,
+        value: u16
+    )
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        dma.channels[channel_index].cnt_l = value;
+    }
+}
+
+// Write `DMAxCNT_H`. Returns `true` if an immediate DMA transfer is now pending.
+public machine write_dma_cnt_h(
+    dma: @mutable GbaDma,
+    channel_index: u64,
+    value: u16
+) -> bool8
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> write_ctrl(dma, channel_index, value),
+        false -> false
+    }
+
+    machine write_ctrl(
+        dma: @mutable GbaDma,
+        channel_index: u64,
+        value: u16
+    ) -> bool8
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        let was_enabled: bool8 = (dma.channels[channel_index].cnt_h & DMA_CTRL_ENABLE) != 0u16;
+        let valid_mask: u16 = match channel_index == 3u64 {
+            true -> 0xFFE0u16,
+            false -> 0xF7E0u16
+        };
+        let masked: u16 = value & valid_mask;
+        dma.channels[channel_index].cnt_h = masked;
+        let now_enabled: bool8 = (masked & DMA_CTRL_ENABLE) != 0u16;
+        let rising_edge: bool8 = (!was_enabled) && now_enabled;
+        transition rising_edge {
+            true -> latch_on_enable(dma, channel_index, masked),
+            false -> clear_if_disabled(dma, channel_index, now_enabled)
+        }
+    }
+
+    machine latch_on_enable(
+        dma: @mutable GbaDma,
+        channel_index: u64,
+        ctrl: u16
+    ) -> bool8
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        let timing: u16 = (ctrl & DMA_CTRL_TIMING_MASK) >> 12u16;
+        let is_sound_fifo: bool8 = (timing == DMA_TIMING_SPECIAL) && ((channel_index == 1u64) || (channel_index == 2u64));
+        let is_32bit: bool8 = is_sound_fifo || ((ctrl & DMA_CTRL_32BIT) != 0u16);
+        let align_mask: u32 = match is_32bit {
+            true -> 0xFFFF_FFFCu32,
+            false -> 0xFFFF_FFFEu32
+        };
+        dma.channels[channel_index].internal_sad = dma.channels[channel_index].sad & align_mask;
+        dma.channels[channel_index].internal_dad = dma.channels[channel_index].dad & align_mask;
+        dma.channels[channel_index].internal_count = match is_sound_fifo {
+            true -> 4u32,
+            false -> decoded_word_count(channel_index, dma.channels[channel_index].cnt_l)
+        };
+        dma.channels[channel_index].sound_fifo_mode = is_sound_fifo;
+        let is_immediate: bool8 = timing == DMA_TIMING_IMMEDIATE;
+        dma.channels[channel_index].pending_trigger = is_immediate;
+        dma.channels[channel_index].start_delay = match is_immediate {
+            true -> 2u8,
+            false -> 0u8
+        };
+        dma.channels[channel_index].in_progress = false;
+        is_immediate
+    }
+
+    machine clear_if_disabled(
+        dma: @mutable GbaDma,
+        channel_index: u64,
+        now_enabled: bool8
+    ) -> bool8
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        transition now_enabled {
+            true -> false,
+            false -> disable_pending(dma, channel_index)
+        }
+    }
+
+    machine disable_pending(
+        dma: @mutable GbaDma,
+        channel_index: u64
+    ) -> bool8
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        dma.channels[channel_index].pending_trigger = false;
+        dma.channels[channel_index].start_delay = 0u8;
+        dma.channels[channel_index].in_progress = false;
+        false
+    }
+}
+
+public machine read_dma_cnt_h(
+    dma: @GbaDma,
+    channel_index: u64
+) -> u16
+    reaches none
+{
+    transition channel_index < 4u64 {
+        true -> read_in_bounds(dma, channel_index),
+        false -> 0u16
+    }
+
+    machine read_in_bounds(
+        dma: @GbaDma,
+        channel_index: u64
+    ) -> u16
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        dma.channels[channel_index].cnt_h
+    }
+}
+
+// Mark enabled channels configured for `trigger` as ready to run.
+public machine trigger_dma_timing(
+    dma: @mutable GbaDma,
+    trigger: DmaTriggerKind
+) -> bool8
+    reaches none
+{
+    let t0: bool8 = maybe_arm_channel(dma, 0u64, trigger);
+    let t1: bool8 = maybe_arm_channel(dma, 1u64, trigger);
+    let t2: bool8 = maybe_arm_channel(dma, 2u64, trigger);
+    let t3: bool8 = maybe_arm_channel(dma, 3u64, trigger);
+    t0 || t1 || t2 || t3
+
+    machine maybe_arm_channel(
+        dma: @mutable GbaDma,
+        channel_index: u64,
+        trigger: DmaTriggerKind
+    ) -> bool8
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        let ctrl: u16 = dma.channels[channel_index].cnt_h;
+        let enabled: bool8 = (ctrl & DMA_CTRL_ENABLE) != 0u16;
+        let timing: u16 = (ctrl & DMA_CTRL_TIMING_MASK) >> 12u16;
+        let matches: bool8 = match trigger {
+            DmaTriggerKind::Immediate -> timing == DMA_TIMING_IMMEDIATE,
+            DmaTriggerKind::VBlank -> timing == DMA_TIMING_VBLANK,
+            DmaTriggerKind::HBlank -> timing == DMA_TIMING_HBLANK,
+            DmaTriggerKind::SoundFifoA ->
+                (timing == DMA_TIMING_SPECIAL) && ((channel_index == 1u64) || (channel_index == 2u64)) && (dma.channels[channel_index].internal_dad == 0x0400_00A0u32),
+            DmaTriggerKind::SoundFifoB ->
+                (timing == DMA_TIMING_SPECIAL) && ((channel_index == 1u64) || (channel_index == 2u64)) && (dma.channels[channel_index].internal_dad == 0x0400_00A4u32),
+            DmaTriggerKind::VideoCapture -> (timing == DMA_TIMING_SPECIAL) && (channel_index == 3u64)
+        };
+        transition enabled && matches {
+            true -> arm_channel(dma, channel_index),
+            false -> false
+        }
+    }
+
+    machine arm_channel(
+        dma: @mutable GbaDma,
+        channel_index: u64
+    ) -> bool8
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        dma.channels[channel_index].pending_trigger = true;
+        dma.channels[channel_index].start_delay = 2u8;
+        true
+    }
+}
+
+public machine disable_dma3_video_capture(
+    dma: @mutable GbaDma
+)
+    reaches none
+{
+    let ctrl: u16 = dma.channels[3u64].cnt_h;
+    let is_vc: bool8 = ((ctrl & DMA_CTRL_ENABLE) != 0u16) && (((ctrl & DMA_CTRL_TIMING_MASK) >> 12u16) == DMA_TIMING_SPECIAL);
+    match is_vc {
+        true -> {
+            dma.channels[3u64].cnt_h = ctrl & (0xFFFFu16 ^ DMA_CTRL_ENABLE);
+            dma.channels[3u64].pending_trigger = false;
+        },
+        false -> {}
+    };
+}
+
+public machine has_pending_dma(
+    dma: @GbaDma
+) -> bool8
+    reaches none
+{
+    dma.channels[0u64].pending_trigger || dma.channels[1u64].pending_trigger || dma.channels[2u64].pending_trigger || dma.channels[3u64].pending_trigger
+}
+
+public machine has_ready_dma(
+    dma: @GbaDma
+) -> bool8
+    reaches none
+{
+    let r0: bool8 = dma.channels[0u64].pending_trigger && (dma.channels[0u64].start_delay == 0u8);
+    let r1: bool8 = dma.channels[1u64].pending_trigger && (dma.channels[1u64].start_delay == 0u8);
+    let r2: bool8 = dma.channels[2u64].pending_trigger && (dma.channels[2u64].start_delay == 0u8);
+    let r3: bool8 = dma.channels[3u64].pending_trigger && (dma.channels[3u64].start_delay == 0u8);
+    r0 || r1 || r2 || r3
+}
+
+public machine has_higher_priority_ready_dma(
+    dma: @GbaDma,
+    current_ch: u64
+) -> bool8
+    reaches none
+{
+    let r0: bool8 = (0u64 < current_ch) && dma.channels[0u64].pending_trigger && (dma.channels[0u64].start_delay == 0u8);
+    let r1: bool8 = (1u64 < current_ch) && dma.channels[1u64].pending_trigger && (dma.channels[1u64].start_delay == 0u8);
+    let r2: bool8 = (2u64 < current_ch) && dma.channels[2u64].pending_trigger && (dma.channels[2u64].start_delay == 0u8);
+    r0 || r1 || r2
+}
+
+// Minimum remaining startup delay (in cycles) among armed DMA channels, or 0 if none waiting.
+public machine min_pending_dma_delay(
+    dma: @GbaDma
+) -> u64
+    reaches none
+{
+    mutable best: u64 = 0u64;
+    let d0: u64 = match dma.channels[0u64].pending_trigger && (dma.channels[0u64].start_delay > 0u8) {
+        true -> dma.channels[0u64].start_delay as u64,
+        false -> 0u64
+    };
+    let d1: u64 = match dma.channels[1u64].pending_trigger && (dma.channels[1u64].start_delay > 0u8) {
+        true -> dma.channels[1u64].start_delay as u64,
+        false -> 0u64
+    };
+    let d2: u64 = match dma.channels[2u64].pending_trigger && (dma.channels[2u64].start_delay > 0u8) {
+        true -> dma.channels[2u64].start_delay as u64,
+        false -> 0u64
+    };
+    let d3: u64 = match dma.channels[3u64].pending_trigger && (dma.channels[3u64].start_delay > 0u8) {
+        true -> dma.channels[3u64].start_delay as u64,
+        false -> 0u64
+    };
+    match d0 > 0u64 {
+        true -> {
+            best = d0;
+        },
+        false -> {}
+    };
+    match (d1 > 0u64) && ((best == 0u64) || (d1 < best)) {
+        true -> {
+            best = d1;
+        },
+        false -> {}
+    };
+    match (d2 > 0u64) && ((best == 0u64) || (d2 < best)) {
+        true -> {
+            best = d2;
+        },
+        false -> {}
+    };
+    match (d3 > 0u64) && ((best == 0u64) || (d3 < best)) {
+        true -> {
+            best = d3;
+        },
+        false -> {}
+    };
+    best
+}
+
+// Advance the authentic 2-cycle DMA startup delay across all 4 channels.
+// Returns `true` if any armed channel has reached `start_delay == 0` and is ready.
+public machine tick_dma_startup(
+    dma: @mutable GbaDma,
+    elapsed_cycles: u64
+) -> bool8
+    reaches none
+{
+    let r0: bool8 = tick_ch(dma, 0u64, elapsed_cycles);
+    let r1: bool8 = tick_ch(dma, 1u64, elapsed_cycles);
+    let r2: bool8 = tick_ch(dma, 2u64, elapsed_cycles);
+    let r3: bool8 = tick_ch(dma, 3u64, elapsed_cycles);
+    r0 || r1 || r2 || r3
+
+    machine tick_ch(
+        dma: @mutable GbaDma,
+        ch: u64,
+        elapsed: u64
+    ) -> bool8
+        requires ch < 4u64
+        reaches none
+    {
+        transition dma.channels[ch].pending_trigger {
+            false -> false,
+            true -> dec_delay(dma, ch, elapsed)
+        }
+    }
+
+    machine dec_delay(
+        dma: @mutable GbaDma,
+        ch: u64,
+        elapsed: u64
+    ) -> bool8
+        requires ch < 4u64
+        reaches none
+    {
+        let cur: u64 = dma.channels[ch].start_delay as u64;
+        let next: u8 = match elapsed >= cur {
+            true -> 0u8,
+            false -> ((cur - elapsed) & 0xFFu64) as u8
+        };
+        dma.channels[ch].start_delay = next;
+        next == 0u8
+    }
+}
+
+// Suspend an in-flight lower-priority DMA transfer mid-burst so a higher-priority
+// DMA channel (`ch < plan.channel_index`) can preempt it and resume seamlessly.
+public machine suspend_dma_plan(
+    dma: @mutable GbaDma,
+    plan: DmaTransferPlan,
+    cur_src: u32,
+    cur_dst: u32,
+    remaining: u32,
+    last_word: u32
+)
+    reaches none
+{
+    transition plan.active && (plan.channel_index < 4u64) {
+        false -> {},
+        true -> save_suspended(dma, plan.channel_index, cur_src, cur_dst, remaining, last_word)
+    }
+
+    machine save_suspended(
+        dma: @mutable GbaDma,
+        ch: u64,
+        cur_src: u32,
+        cur_dst: u32,
+        remaining: u32,
+        last_word: u32
+    )
+        requires ch < 4u64
+        reaches none
+    {
+        dma.channels[ch].internal_sad = cur_src & source_address_mask(ch);
+        dma.channels[ch].internal_dad = cur_dst & dest_address_mask(ch);
+        dma.channels[ch].internal_count = remaining;
+        dma.channels[ch].last_transferred_word = last_word;
+        dma.channels[ch].pending_trigger = true;
+        dma.channels[ch].start_delay = 0u8;
+        dma.channels[ch].in_progress = true;
+    }
+}
+
+// Pop the highest-priority ready DMA transfer plan (DMA0 > DMA1 > DMA2 > DMA3).
+public machine take_next_pending_plan(
+    dma: @mutable GbaDma
+) -> DmaTransferPlan
+    reaches none
+{
+    transition {
+        dma.channels[0u64].pending_trigger && (dma.channels[0u64].start_delay == 0u8) -> build_plan(dma, 0u64),
+        dma.channels[1u64].pending_trigger && (dma.channels[1u64].start_delay == 0u8) -> build_plan(dma, 1u64),
+        dma.channels[2u64].pending_trigger && (dma.channels[2u64].start_delay == 0u8) -> build_plan(dma, 2u64),
+        dma.channels[3u64].pending_trigger && (dma.channels[3u64].start_delay == 0u8) -> build_plan(dma, 3u64),
+        _ -> empty_transfer_plan()
+    }
+
+    machine build_plan(
+        dma: @mutable GbaDma,
+        channel_index: u64
+    ) -> DmaTransferPlan
+        requires channel_index in |gba_domains|::DmaChannel
+        reaches none
+    {
+        dma.channels[channel_index].pending_trigger = false;
+        let was_in_progress: bool8 = dma.channels[channel_index].in_progress;
+        dma.channels[channel_index].in_progress = true;
+        let ctrl: u16 = dma.channels[channel_index].cnt_h;
+        let is_sound_fifo: bool8 = dma.channels[channel_index].sound_fifo_mode;
+        let is_32bit: bool8 = is_sound_fifo || ((ctrl & DMA_CTRL_32BIT) != 0u16);
+        let dst_mode: u16 = match is_sound_fifo {
+            true -> DMA_ADDR_FIXED,
+            false -> (ctrl & DMA_CTRL_DEST_MASK) >> 5u16
+        };
+        let src_mode: u16 = (ctrl & DMA_CTRL_SRC_MASK) >> 7u16;
+        let word_count: u32 = match is_sound_fifo && (!was_in_progress) {
+            true -> 4u32,
+            false -> dma.channels[channel_index].internal_count
+        };
+        DmaTransferPlan {
+            active: true,
+            channel_index: channel_index,
+            source_address: dma.channels[channel_index].internal_sad,
+            dest_address: dma.channels[channel_index].internal_dad,
+            word_count: word_count,
+            is_32bit: is_32bit,
+            src_mode: src_mode,
+            dst_mode: dst_mode,
+            repeat: (ctrl & DMA_CTRL_REPEAT) != 0u16,
+            irq_on_complete: (ctrl & DMA_CTRL_IRQ_ENABLE) != 0u16,
+            sound_fifo_mode: is_sound_fifo
+        }
+    }
+}
+
+// Compute the updated address after one DMA transfer element step.
+public machine step_dma_address(
+    address: u32,
+    mode: u16,
+    step_bytes: u32
+) -> u32
+    reaches none
+{
+    transition mode {
+        0u16 -> address +% step_bytes,
+        1u16 -> address -% step_bytes,
+        3u16 -> address +% step_bytes,
+        _ -> address
+    }
+}
+
+// Commit final DMA register state after the bus executes a `DmaTransferPlan`,
+// updating internal latches, handling Repeat/Reload, disabling non-repeat
+// channels, and asserting the channel's IRQ if enabled.
+public machine finish_dma_plan(
+    dma: @mutable GbaDma,
+    plan: DmaTransferPlan,
+    final_src: u32,
+    final_dst: u32,
+    last_word: u32,
+    interrupts: @mutable |interrupts|::GbaInterrupts
+)
+    reaches none
+{
+    transition plan.active && (plan.channel_index < 4u64) {
+        false -> {},
+        true -> commit_channel(dma, plan, final_src, final_dst, last_word, interrupts)
+    }
+
+    machine commit_channel(
+        dma: @mutable GbaDma,
+        plan: DmaTransferPlan,
+        final_src: u32,
+        final_dst: u32,
+        last_word: u32,
+        interrupts: @mutable |interrupts|::GbaInterrupts
+    )
+        requires plan.channel_index < 4u64
+        reaches none
+    {
+        let ch: u64 = plan.channel_index;
+        dma.channels[ch].in_progress = false;
+        dma.channels[ch].start_delay = 0u8;
+        dma.channels[ch].internal_sad = final_src & source_address_mask(ch);
+        dma.channels[ch].last_transferred_word = last_word;
+        dma.total_transfers = dma.total_transfers +% 1u64;
+
+        let timing: u16 = (dma.channels[ch].cnt_h & DMA_CTRL_TIMING_MASK) >> 12u16;
+        let stays_enabled: bool8 = plan.repeat && (timing != DMA_TIMING_IMMEDIATE);
+
+        let align_mask: u32 = match plan.is_32bit {
+            true -> 0xFFFF_FFFCu32,
+            false -> 0xFFFF_FFFEu32
+        };
+        let next_dad: u32 = match stays_enabled && (plan.dst_mode == DMA_ADDR_INC_RELOAD) && (!plan.sound_fifo_mode) {
+            true -> dma.channels[ch].dad & align_mask,
+            false -> final_dst & dest_address_mask(ch)
+        };
+        dma.channels[ch].internal_dad = next_dad;
+
+        let next_count: u32 = match plan.sound_fifo_mode {
+            true -> 4u32,
+            false -> decoded_word_count(ch, dma.channels[ch].cnt_l)
+        };
+        dma.channels[ch].internal_count = next_count;
+
+        let next_ctrl: u16 = match stays_enabled {
+            true -> dma.channels[ch].cnt_h,
+            false -> dma.channels[ch].cnt_h & (0xFFFFu16 ^ DMA_CTRL_ENABLE)
+        };
+        dma.channels[ch].cnt_h = next_ctrl;
+
+        let irq_bit: u16 = |interrupts|::dma_irq_bit(ch);
+        transition plan.irq_on_complete {
+            true -> |interrupts|::request_irq(interrupts, irq_bit),
+            false -> {}
+        }
+    }
+}

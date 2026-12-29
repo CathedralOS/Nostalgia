@@ -1,0 +1,209 @@
+// Direct-entry EE interrupt queues. IDs are 1-based across causes.
+// Each cause has its own ordered list sharing a fixed slot pool.
+use {silicon_r5900}/registers.omg as r;
+use core/dmac.omg;
+use core/address.omg;
+
+public const END: u64 = 32u64;
+const LAST: u64 = 0xFFFF_FFFFu64;
+const ERROR: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+public data Handler [copy] {
+    used: bool8;
+    cause: u64;
+    target: u64;
+    arg: u64;
+    flag: u64;
+    gp: u64;
+    next: u64;
+}
+
+public data Table [copy] {
+    heads: [u64; 15];
+    slots: [Handler; 32];
+}
+
+machine free_id(
+    table: @Table,
+    i: u64
+) -> u64
+    terminates by END -| i
+    reaches none {
+    transition {
+        i >= END -> 0u64,
+        !table.slots[i].used -> i + 1u64,
+        _ -> free_id(table, i + 1u64)
+    }
+}
+
+// Zero denotes the link at the head. ERROR denotes no such link.
+machine before(
+    table: @Table,
+    previous: u64,
+    current: u64,
+    target: u64,
+    left: u64
+) -> u64
+    terminates by left
+    reaches none {
+    transition {
+        current == target -> previous,
+        left == 0u64 || current == 0u64 || current > END -> ERROR,
+        _ -> before(table, current, table.slots[current - 1u64].next, target, left - 1u64)
+    }
+}
+
+machine link(
+    table: @mutable Table,
+    cause: u64,
+    prev: u64,
+    value: u64
+)
+    reaches none {
+    match {
+        prev == 0u64 && cause < 15u64 -> {
+            table.heads[cause] = value;
+        },
+        prev > 0u64 && prev <= END -> {
+            table.slots[prev - 1u64].next = value;
+        },
+        _ -> {}
+    };
+}
+
+machine insert(
+    table: @mutable Table,
+    cpu: @|r|::Cpu,
+    cause: u64,
+    available: u64
+) -> u64
+    reaches none {
+    let target: u64 = cpu.lo[5] & LAST;
+    let offset: u64 = |address|::ram_offset(target);
+    let next: u64 = cpu.lo[6] & LAST;
+    let id: u64 = free_id(@$table, 0u64);
+    transition {
+        cause >= 15u64 || id == 0u64 || id > END -> ERROR,
+        (target & 3u64) != 0u64 || target >= 0x80000000u64 || offset < 0x100000u64 || offset >= |address|::RAM_BYTES || offset +| 4u64 > available -> ERROR,
+        next > END && next != LAST -> ERROR,
+        _ -> {
+            let head: u64 = table.heads[cause];
+            let successor: u64 = match {
+                next == 0u64 -> head,
+                next == LAST -> 0u64,
+                _ -> next
+            };
+            let prev: u64 = before(@$table, 0u64, head, successor, END);
+            transition prev == ERROR {
+                true -> ERROR,
+                false -> {
+                    table.slots[id - 1u64] = Handler {
+                        used: true,
+                        cause: cause,
+                        target: target,
+                        arg: cpu.lo[7] & LAST,
+                        flag: cpu.lo[8] & LAST,
+                        gp: cpu.lo[28] & LAST,
+                        next: successor
+                    };
+                    link(table, cause, prev, id);
+                    id
+                }
+            }
+        }
+    }
+}
+
+machine remove(
+    table: @mutable Table,
+    cause: u64,
+    id: u64
+) -> u64
+    reaches none {
+    transition {
+        cause >= 15u64 || id == 0u64 || id > END -> ERROR,
+        _ -> {
+            let prev: u64 = before(@$table, 0u64, table.heads[cause], id, END);
+            transition prev == ERROR {
+                true -> ERROR,
+                false -> {
+                    let next: u64 = table.slots[id - 1u64].next;
+                    link(table, cause, prev, next);
+                    table.slots[id - 1u64] = Handler { .. };
+                    0u64
+                }
+            }
+        }
+    }
+}
+
+machine count(
+    table: @Table,
+    cause: u64,
+    index: u64,
+    total: u64
+) -> u64
+    terminates by END -| index
+    reaches none {
+    transition {
+        index >= END -> total,
+        _ -> {
+            let increment: u64 = match table.slots[index].used && table.slots[index].cause == cause {
+                true -> 1u64,
+                false -> 0u64
+            };
+            count(table, cause, index + 1u64, total +| increment)
+        }
+    }
+}
+
+public machine dma_service(
+    op: u64
+) -> bool8
+    reaches none {
+    op == 0x12u64 || op == 0x13u64 || op == 0x16u64 || op == 0x17u64 || op == 0xFFFF_FFE4u64 || op == 0xFFFF_FFE3u64
+}
+
+public machine dispatch(
+    table: @mutable Table,
+    mask: @mutable u32,
+    cpu: @mutable |r|::Cpu,
+    op: u64,
+    available: u64
+) -> bool8
+    reaches none {
+    let cause: u64 = cpu.lo[4] & LAST;
+    let dma: bool8 = dma_service(op);
+    let enable: bool8 = op == 0x14u64 || op == 0xFFFF_FFE6u64 || op == 0x16u64 || op == 0xFFFF_FFE4u64;
+    let disable: bool8 = op == 0x15u64 || op == 0xFFFF_FFE5u64 || op == 0x17u64 || op == 0xFFFF_FFE3u64;
+    let bit: u32 = 1u32 <<% ((cause & 15u64) as u32);
+    let invalid: bool8 = cause >= 15u64 || (dma && (bit & |dmac|::ENABLES) == 0u32);
+    transition {
+        !dma && !enable && !disable && op != 0x10u64 && op != 0x11u64 -> false,
+        (enable || disable) && invalid -> false,
+        _ -> {
+            let result: u64 = match {
+                invalid -> ERROR,
+                op == 0x10u64 || op == 0x12u64 -> insert(table, @$cpu, cause, available),
+                op == 0x11u64 || op == 0x13u64 -> {
+                    let result: u64 = remove(table, cause, cpu.lo[5] & LAST);
+                    match dma && result != ERROR {
+                        true -> count(@$table, cause, 0u64, 0u64),
+                        false -> result
+                    }
+                },
+                _ -> {
+                    match (($mask & bit) != 0u32) == enable {
+                        true -> 0u64,
+                        false -> {
+                            $mask = $mask ^ bit;
+                            1u64
+                        }
+                    }
+                }
+            };
+            |r|::write(cpu, 2u32, result);
+            true
+        }
+    }
+}

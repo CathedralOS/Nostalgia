@@ -8,15 +8,31 @@ Open [the standalone page](../../../site/agb001.html) to start the built-in draw
 
 **Load ROM** and drag-and-drop both accept local `.gba` and `.zip` files. **Settings** holds volume, battery saves, gamepad status, key bindings and shell selection.
 
-**Workbench** slides the tools into the current scene as the handheld separates into layers. The camera keeps your angle, pan and zoom. Search the component list (under **Parts** on small screens) or select a part on the model to see live values and actions. Select **Assemble** and **Bottom** to inspect the switch, headphone jack and volume wheel. The PCB, Fit and Logic tabs share the emulator session. **Console** reassembles the handheld in place. The transition respects the system’s reduced motion setting.
+**Workbench** slides the tools into the current scene as the handheld separates into layers. The camera keeps your angle, pan and zoom. Search the component list (under **Parts** on small screens) or select a part on the model to see live values and actions. Select **Assemble** and **Bottom** to inspect the switch, headphone jack and volume wheel. PCB, Fit, Logic and Power share the emulator session. Power shows the live cartridge bus, waveforms and supply readings. **Console** reassembles the handheld in place. The transition respects the system’s reduced motion setting.
 
 Use [#workbench](../../../site/agb001.html#workbench) to open directly in inspection mode or [#bottom](../../../site/agb001.html#bottom) to see the assembled underside. The layout follows the [hardware manual](https://www.nintendo.com/eu/media/downloads/support_1/game_boy_advance_4/GBA_Manual_UK_DE_FR.pdf#page=3). Component positions are approximate.
+
+### Shared interaction and rendering
+
+[workbench.omg](workbench.omg) runs the emulator and compact workbench. Both hosts share [session state](workbench_state.omg), the [studio commands](studio_input.omg), [live inspector](studio_inspector.omg) and [viewport renderer](studio_views.omg). [motion.omg](motion.omg) drives assembly, part focus, pull-back and LCD zoom from elapsed milliseconds. [layout.omg](layout.omg) fits the handheld and positions the camera as the inspector opens. [scenery.omg](scenery.omg) renders the landscape, wordmark and full-screen LCD. The display clock advances these transitions independently of the emulated frame rate, including while paused.
+
+The macOS host uses [studio.omg](studio.omg) to draw the inspector with Scribe and Illumination and register hit regions alongside its controls. [desktop.omg](desktop.omg) submits the background, opaque and translucent meshes and UI overlay through CathedralOS/Gpu to Metal. Software rendering uses the same camera and component identifiers. Desktop fullscreen fills the client area. Load a cartridge at launch with `--rom FILE.gba` or `--rom FILE.zip`.
+
+The browser uses accessible HTML controls, CSS and the browser fullscreen and file APIs. The native and browser hosts use different font rasterizers and platform controls. The browser also supplies audio, gamepad input, local saves and share links.
 
 ### How Omega reaches the GPU
 
 [wasm.omg](wasm.omg) exports the session, input, `tick`, `paint` and pointers into WebAssembly linear memory. The page calls these exports and reads the mesh, part transforms, camera uniforms and 240 × 160 BGR555 framebuffer through typed arrays. Its JavaScript host uploads the buffers to the browser's WebGPU API and runs WGSL shaders. WebGL2 and software rendering are fallbacks. Fullscreen reads the LCD buffer directly and skips rendering the shell. Keyboard, controller, audio and saves all use the same session across views.
 
 The browser draws the inspector with HTML controls at the display's native text scale. `inspect_refresh` snapshots the current labels, actions and readings. `inspect_text` returns a borrowed UTF-8 address in the high 32 bits and its length in the low 32 bits. `inspect_number` reads selection and control state. `inspect_command` dispatches the same events as the desktop workbench.
+
+### Check shared behavior
+
+Build [view_check_build.omg](view_check_build.omg) for the host, then run the resulting `agb001_view_check` from the repository root. The headless checks cover the workbench button, search, camera focus, all five studio views, the live CPU and VRAM readings and fullscreen. They save `build/agb001_console_check.png` and `build/agb001_studio_check.png` alongside the model snapshots.
+
+The same check swaps two small synthetic cartridges with different instructions at the same address. Each boot advances the console cache epoch so the next cached frame discards decoded instructions from the previous cartridge. The workbench also discards pending PCM on load and suppresses new audio on a CPU fault. Its stereo limiter reduces blocks above a peak of 6,144 or a mean absolute sample value of 1,536 in signed 16-bit PCM. The checks exercise normal samples, sustained noise, recovery and a full-scale transient without opening an audio device.
+
+For a matching browser check, open the page, enter **Workbench**, search for **CPU** and select **CPU AGB (ARM7TDMI)**. Watch the cycle count change. **Pull back** restores the previous camera. With normal motion, 280 ms into the 560 ms opening transition the reveal is 0.875 and separation is 613 out of 1000. The LCD reaches the same eased fraction 215 ms into its 430 ms zoom.
 
 ### Refresh the standalone page
 
@@ -30,7 +46,7 @@ Check the default page, `?gpu=webgl2` and `?gpu=cpu`. In front view, drag right 
 
 ## Targets
 
-- **Standalone Wasm `.html` Workbench** (`wasm_build.omg` -> `wasm32_freestanding`): Live WebGPU PBR 3D AGB-001 console with built-in interactive ARM32 Pixel Painting Studio cartridge, drag-and-drop `.gba` ROM loading, 3D/PCB/Fit/Logic views, exploded & translucent Indigo/Glacier/Spice shells, pivoting D-pad rocker kinematics, and one-click JLCPCB/3MF export.
+- **Standalone Wasm `.html` Workbench** (`wasm_build.omg` -> `wasm32_freestanding`): Live WebGPU PBR 3D AGB-001 console with built-in interactive ARM32 Pixel Painting Studio cartridge, drag-and-drop `.gba` ROM loading, 3D/PCB/Fit/Logic/Power views, exploded & translucent Indigo/Glacier/Spice shells, pivoting D-pad rocker kinematics, and one-click JLCPCB/3MF export.
 - **Native Metal/GPU Desktop App** (`desktop_build.omg`): Hardware-accelerated macOS desktop workbench supporting up to 32 MiB `.gba` ROMs (`--rom FILE.gba`).
 - **Headless Visual Regression Check** (`view_check_build.omg`): Software-rasterized multi-angle PNG verification (`agb001_front_check.png`, `agb001_iso_check.png`, `agb001_rear_check.png`).
 - **Manufacturing Exporter CLI** (`export_build.omg`): Emits complete JLCPCB manufacturing packs (4-layer RS-274X Gerbers, Excellon drill, BOM, CPL, KiCad 8 `.kicad_pcb`, and watertight `.3mf`/`.stl`/`.obj` shells).

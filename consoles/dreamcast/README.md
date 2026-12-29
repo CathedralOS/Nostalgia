@@ -29,7 +29,36 @@ The vector points to a small guest routine. Calls use the SH-4 interpreter, incl
 | 3 | Return `0x8C000068` in R0. The caller must initialize the data first |
 | Other | Stop on a reserved opcode at `0x8C007F2C`, with R7 unchanged |
 
-The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font, flash and GD-ROM firmware calls remain unavailable.
+The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font and flash calls remain unavailable.
+
+### Optional GD-ROM services
+
+After a successful load, [gd_service.install](core/gd_service.omg) accepts `@mutable dc.services` and the RAM slice. It requires blank vector words at offsets `0xBC` and `0xC0` and eight blank bytes at `0x10F0`. The vectors point to `0x8C0010F0`. The board recognizes the complete installed marker on a privileged fetch from that entry or its P2 alias outside a delay slot. An accepted high-level service consumes one guest step. The SH-4 executes the subsequent RTS and delay slot normally. A fresh executable load disables services. Save both RAM and the console for replay.
+
+R6 must be zero. The following R7 selectors operate on one outstanding request.
+
+| Selector | Behavior |
+| --- | --- |
+| 3 | Initialize the request server, clearing the request ID, status and drive-ready flag. |
+| 0 | Submit drive initialization (R4 = 24), GETTOC2 (19), DMAREAD (17) or PIOREAD_STREAM_EX (39). Return a positive request ID in R0, or zero while busy. |
+| 2 | Run the server. A pending command needs caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag. GETTOC2 and DMAREAD report completion only after writing guest RAM. |
+| 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1), complete (2) or streaming (3). A matching completion is consumed once. |
+| 4 | With a mounted table and data sector, write the modeled drive state (standby 2 or busy 0) and GD-ROM type (0x80) at R4. Return zero in R0. Available before server initialization. |
+| 11 | Set the PIO callback address from R4 and its argument from R5. An address of zero disables it. |
+| 12 | Queue a PIO transfer for request R4. R5 points to two words holding a virtual destination and byte count. |
+| 13 | Query the active PIO stream in R4 and write its remaining byte count at R5. |
+
+The four status words hold two error codes, user-sector bytes and ATA wait. A matching DMAREAD reports bytes at completion. A matching PIO stream reports its cumulative bytes. GETTOC2 and both reads require a ready drive and a mounted [track table](core/gd_toc.omg) in `dc.services.toc`. Keep the mounted disc fixed during execution.
+
+For GETTOC2, R5 points to two little-endian words holding the area (0 low density or 1 high density) and output pointer. The server writes 408 bytes. The first 99 words retain the original track numbers, with unused slots filled with ones. Data and audio tracks use control 4 and 0 respectively, ADR 1 and a 24-bit absolute frame address. The final three words describe the first track, last track and exclusive lead-out of that area.
+
+For [DMAREAD](core/gd_read.omg), R5 points to four little-endian words holding the starting FAD, sector count, physical destination and test flag (must be zero). Submission reads the block through the SH-4 MMU and retains a copy. This profile accepts 1–8192 whole 2048-byte sectors within one data track, excluding padding and pregaps. The 32-byte-aligned Area 3 destination must fit in backed RAM without crossing a mirror. The server rechecks both ranges and copies the full payload without translating the physical destination. A short or absent window returns `Stop::NeedSectors`. Supply the range from `requested_sectors` and retry at the same PC. Until the copy succeeds the server leaves RAM, request, DMA byte count and Holly status unchanged.
+
+For [PIOREAD_STREAM_EX](core/gd_stream.omg), R5 points to the starting FAD, number of sectors and seek-ahead field (zero only). The entire range must fit in one data track. The first server call requires the initial sector and sets streaming status. Selector 12 accepts a nonempty byte range up to 1 MiB and within the remaining data. The server then needs every sector touched by the range. A missing window requests a refill before copying. Selectors 12 and 13 return zero on success or -1 for an inactive handle. The server reports processing during a queued copy. The final status check returns streaming once with the full count, followed by complete and then absent.
+
+PIO uses CPU addressing, including byte offsets inside a sector. A deliverable SH-4 write exception preserves the already written prefix and vectors into the guest with the service entry in SPC. RTE resumes at the first unprocessed byte. Once a transfer finishes, an installed callback runs as guest code with its argument in R4 and the caller's PR untouched. This tail call replaces the marker's ordinary return path. PIO does not post a DMA interrupt. [Stream tests](tests/gd_stream.omg) exercise short buffers, rejected requests, cross-sector copies, TLB refill by a guest handler, a guest callback and replay.
+
+Missing media, unimplemented calls or a modified marker leave the service unexecuted. A successful high-level DMAREAD sets Holly normal bit 14 synchronously. This models a completed transfer without synthesizing packet-register programming, an ATA interrupt, firmware timing or optical spin-up. Other streaming commands, test reads, aborts and alternate sector sizes remain unsupported. [Service tests](tests/gd_service.omg) cover the installer, aliases, request replay, cross-page transfers, window refill, track boundaries and rejected calls.
 
 ## Running and replay
 
@@ -42,6 +71,8 @@ Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. 
 | `Unsupported` | Silicon did not implement the opcode at PC. |
 | `SlotIllegal` | A forbidden instruction occupied a delay slot. |
 | `AccessFault` | Inspect `fault` and `address` for the failed bus operation. |
+| `NeedSectors` | Refill the GD-ROM service sector window and retry. |
+| `MapleDmaFault` | A scheduled controller transfer could not run. The report gives the list address and the next CPU PC. |
 
 The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. [Silicon](https://github.com/CathedralOS/Silicon/pull/39) handles the SH7750 interrupt controller and three internal-clock TMU channels. The board rejects unclaimed P4 addresses. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
 
@@ -77,7 +108,11 @@ Unsupported packets, missing sector data and mismatched lengths fault without a 
 
 [Maple](core/maple.omg) exposes four ports in `dc.maple.ports`. Port A starts with a neutral [controller](core/controller.omg). Set another port to `|controller|::neutral()` to connect it. A load retains the pad values and resets the DMA registers. Before an instruction slice, update `pressed` (1 = held), `left` and `right` (trigger levels), and `x` and `y` (128 = center). Use bits 1, 2, 3, 4–7, 9 and 10 for B, A, Start, Up/Down/Left/Right, Y and X respectively. Reapply input at the same retirement boundaries on replay.
 
-The [DMA engine](core/maple_dma.omg) handles manual starts with normal word order. It stages up to 32 descriptors before publishing responses. Table and response addresses must be in backed Area 3 memory within the programmed range. A malformed list faults the start without writing replies or posting completion. The model accepts start and NOP patterns. The pad reports its identity and current condition, including active-low buttons, and absent devices return no response. Identification fields describe a virtual pad. Wire latency, automatic blank-triggered transfers, reversed word order, subdevices and motor feedback are unimplemented. Successful manual transfers complete during the starting instruction.
+The [DMA engine](core/maple_dma.omg) handles manual and hardware starts with normal word order. It stages up to 32 descriptors before publishing responses. Table and response addresses must be in backed Area 3 memory within the programmed range. A malformed list stops without writing replies or posting completion. The model accepts start and NOP patterns. The pad reports its identity and current condition, including active-low buttons, and absent devices return no response. Identification fields describe a virtual pad. Successful manual transfers complete during the starting instruction.
+
+With MDEN and MDTSEL both set, the next programmed SPG V-out edge starts a transfer. The scheduler uses the guest pixel clock and recalculates its deadline after changes to timing or trigger settings. It samples the current controllers and descriptor list at the edge, even at the end of a run. A successful transfer sets Holly normal bit 12 and increments `dc.maple.automatic_transfers`. With MSYS bit 12 clear, each V-out edge can start another transfer. With that bit set, software must write bit 0 to the write-only MSHTCL port at `0x005F6C88` to rearm the trigger. Clearing the latch does not launch a transfer or acknowledge a Holly interrupt.
+
+Nonzero hardware delay, reversed word order or a rejected descriptor list returns `MapleDmaFault` at the trigger boundary. A positive-budget retry reattempts the pending transfer before another instruction. The current model omits wire latency, subdevices, light guns and motor feedback.
 
 ## G2 and wave memory
 
@@ -133,7 +168,7 @@ Clip and scaler setup affect the renderer's destination. Direct CPU writes to VR
 
 A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch.
 
-The scan generator starts with horizontal and vertical interrupt controls `0x031D0000` and `0x00150104`. The comparators run independently of blank windows and framebuffer enable. A V-in, V-out or horizontal match sets Holly normal bit 3, 4 or 5 respectively. The board accounts for elapsed matches before changing timing, accessing Holly or returning a run. Repeated events coalesce until the guest writes ones to ISTNRM. The [display tests](tests/display.omg) cover the edge timestamps, interlaced field parity, acknowledgement and split runs. Interrupt delivery to the SH-4 and automatic Maple starts remain unimplemented.
+The scan generator starts with horizontal and vertical interrupt controls `0x031D0000` and `0x00150104`. The comparators run independently of blank windows and framebuffer enable. A V-in, V-out or horizontal match sets Holly normal bit 3, 4 or 5 respectively. The board accounts for elapsed matches before changing timing, accessing Holly or returning a run. Repeated events coalesce until the guest writes ones to ISTNRM. The [display tests](tests/display.omg) cover the edge timestamps, interlaced field parity, acknowledgement and split runs. The [Maple tests](tests/maple.omg) cover trigger timing, guest clock changes, rearming through an SH-4 page mapping and split-run replay. Interrupt delivery to the SH-4 remains unimplemented.
 
 ## Tile accelerator input
 

@@ -1,0 +1,634 @@
+// Freestanding PlayStation 1 ISO-9660 Filesystem & `SYSTEM.CNF` / `PS-X EXE` Loader (`reaches none`).
+//
+// Reads Mode 2 Form 1 raw CD-ROM `.bin` slices (2352 bytes/sector, 2048-byte user payload
+// at byte offset +24) directly with zero host OS dependencies or heap allocations.
+
+use cdrom/cdrom.omg;
+
+public data IsoVolumeInfo [copy] {
+    valid: bool8;
+    root_lba: u32;
+    root_size: u32;
+    system_id: [u8; 32];
+    volume_id: [u8; 32];
+}
+
+public data IsoFileSpan [copy] {
+    found: bool8;
+    lba: u32;
+    size: u32;
+    is_dir: bool8;
+}
+
+public data IsoPathBuf [copy] {
+    bytes: [u8; 128];
+    length: u64;
+}
+
+public data PsExeHeaderInfo [copy] {
+    valid: bool8;
+    init_pc: u32;
+    init_gp: u32;
+    load_addr: u32;
+    file_size: u32;
+    init_sp: u32;
+}
+
+machine sector_user_offset(lba: u32) -> u64 reaches none {
+    ((lba as u64) *% |cdrom|::RAW_SECTOR_BYTES) +% |cdrom|::MODE2_FORM1_DATA_OFFSET
+}
+
+machine read_sector_u8(disc: @[u8], lba: u32, off: u64) -> u8 reaches none {
+    let base: u64 = sector_user_offset(lba);
+    let idx: u64 = base +% off;
+    transition (off < 2048u64) && (idx < disc.length) {
+        true -> load_b(disc, idx),
+        false -> 0u8
+    }
+
+    machine load_b(d: @[u8], i: u64) -> u8 requires i < d.length reaches none { d[i] }
+}
+
+machine read_sector_u32_le(disc: @[u8], lba: u32, off: u64) -> u32 reaches none {
+    let b0: u32 = read_sector_u8(disc, lba, off) as u32;
+    let b1: u32 = (read_sector_u8(disc, lba, off +% 1u64) as u32) <<% 8u32;
+    let b2: u32 = (read_sector_u8(disc, lba, off +% 2u64) as u32) <<% 16u32;
+    let b3: u32 = (read_sector_u8(disc, lba, off +% 3u64) as u32) <<% 24u32;
+    b0 | b1 | b2 | b3
+}
+
+// Parse Sector 16 ISO-9660 Primary Volume Descriptor (`\x01CD001`).
+public machine read_iso_pvd(
+    disc: @[u8]
+) -> IsoVolumeInfo
+    reaches none
+{
+    let sig_ok: bool8 = (read_sector_u8(disc, 16u32, 0u64) == 1u8)
+        && (read_sector_u8(disc, 16u32, 1u64) == 67u8) // 'C'
+        && (read_sector_u8(disc, 16u32, 2u64) == 68u8) // 'D'
+        && (read_sector_u8(disc, 16u32, 3u64) == 48u8) // '0'
+        && (read_sector_u8(disc, 16u32, 4u64) == 48u8) // '0'
+        && (read_sector_u8(disc, 16u32, 5u64) == 49u8); // '1'
+
+    mutable info: IsoVolumeInfo = IsoVolumeInfo {
+        valid: sig_ok,
+        root_lba: 0u32,
+        root_size: 0u32,
+        ..
+    };
+    match sig_ok {
+        true -> {
+            // Root directory record starts at offset 156; LBA at +2 (158), size at +10 (166).
+            info.root_lba = read_sector_u32_le(disc, 16u32, 158u64);
+            info.root_size = read_sector_u32_le(disc, 16u32, 166u64);
+            copy_id(disc, 8u64, @mutable info.system_id[..], 0u64);
+            copy_id(disc, 40u64, @mutable info.volume_id[..], 0u64);
+        },
+        false -> {}
+    };
+    info
+
+    machine copy_id(disc: @[u8], src_off: u64, dst: @mutable [u8], i: u64)
+        requires dst.length == 32u64 && i <= 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        transition i < 32u64 {
+            false -> {},
+            true -> cp_one(disc, src_off, dst, i)
+        }
+    }
+
+    machine cp_one(disc: @[u8], src_off: u64, dst: @mutable [u8], i: u64)
+        requires dst.length == 32u64 && i < 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        dst[i] = read_sector_u8(disc, 16u32, src_off +% i);
+        copy_id(disc, src_off, dst, i + 1u64);
+    }
+}
+
+machine to_upper(b: u8) -> u8 reaches none {
+    transition (b >= 97u8) && (b <= 122u8) {
+        true -> b -% 32u8,
+        false -> b
+    }
+}
+
+// Compare an ISO-9660 directory record identifier against `target`, stripping optional `;1` suffix.
+machine iso_name_matches(
+    disc: @[u8],
+    lba: u32,
+    id_off: u64,
+    id_len: u64,
+    target: @[u8]
+) -> bool8
+    reaches none
+{
+    let eff_id_len: u64 = strip_semi_disc(disc, lba, id_off, id_len, 0u64);
+    let eff_tgt_len: u64 = strip_semi_slice(target, 0u64);
+    transition eff_id_len == eff_tgt_len {
+        false -> false,
+        true -> cmp_chars(disc, lba, id_off, target, eff_tgt_len, 0u64)
+    }
+
+    machine strip_semi_disc(disc: @[u8], lba: u32, base: u64, len: u64, i: u64) -> u64
+        requires i <= len
+        ensures result <= len
+        terminates by len - i
+        reaches none
+    {
+        transition i < len {
+            false -> len,
+            true -> chk_semi_d(disc, lba, base, len, i)
+        }
+    }
+
+    machine chk_semi_d(disc: @[u8], lba: u32, base: u64, len: u64, i: u64) -> u64
+        requires i < len
+        ensures result <= len
+        terminates by len - i
+        reaches none
+    {
+        let c: u8 = read_sector_u8(disc, lba, base +% i);
+        transition c == 59u8 { // ';'
+            true -> i,
+            false -> strip_semi_disc(disc, lba, base, len, i + 1u64)
+        }
+    }
+
+    machine strip_semi_slice(s: @[u8], i: u64) -> u64
+        requires i <= s.length
+        ensures result <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        transition i < s.length {
+            false -> s.length,
+            true -> chk_semi_s(s, i)
+        }
+    }
+
+    machine chk_semi_s(s: @[u8], i: u64) -> u64
+        requires i < s.length
+        ensures result <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        transition s[i] == 59u8 {
+            true -> i,
+            false -> strip_semi_slice(s, i + 1u64)
+        }
+    }
+
+    machine cmp_chars(disc: @[u8], lba: u32, base: u64, tgt: @[u8], len: u64, i: u64) -> bool8
+        requires len <= tgt.length && i <= len
+        terminates by len - i
+        reaches none
+    {
+        transition i < len {
+            false -> true,
+            true -> cmp_one(disc, lba, base, tgt, len, i)
+        }
+    }
+
+    machine cmp_one(disc: @[u8], lba: u32, base: u64, tgt: @[u8], len: u64, i: u64) -> bool8
+        requires len <= tgt.length && i < len
+        terminates by len - i
+        reaches none
+    {
+        let a: u8 = to_upper(read_sector_u8(disc, lba, base +% i));
+        let b: u8 = to_upper(tgt[i]);
+        transition a == b {
+            false -> false,
+            true -> cmp_chars(disc, lba, base, tgt, len, i + 1u64)
+        }
+    }
+}
+
+// Search an ISO-9660 directory (`dir_lba`, `dir_size`) for an entry named `name`.
+public machine find_iso_entry(
+    disc: @[u8],
+    dir_lba: u32,
+    dir_size: u32,
+    name: @[u8]
+) -> IsoFileSpan
+    reaches none
+{
+    let raw_sectors: u32 = (dir_size +% 2047u32) / 2048u32;
+    let sectors: u64 = match raw_sectors > 32u32 { true -> 32u64, false -> raw_sectors as u64 };
+    scan_sectors(disc, dir_lba, 0u64, sectors, name)
+
+    machine scan_sectors(disc: @[u8], base_lba: u32, s_idx: u64, s_count: u64, name: @[u8]) -> IsoFileSpan
+        requires s_idx <= s_count
+        terminates by s_count - s_idx
+        reaches none
+    {
+        transition s_idx < s_count {
+            false -> IsoFileSpan { found: false, lba: 0u32, size: 0u32, is_dir: false },
+            true -> scan_one_sector(disc, base_lba, s_idx, s_count, name)
+        }
+    }
+
+    machine scan_one_sector(disc: @[u8], base_lba: u32, s_idx: u64, s_count: u64, name: @[u8]) -> IsoFileSpan
+        requires s_idx < s_count
+        terminates by s_count - s_idx
+        reaches none
+    {
+        let lba: u32 = base_lba +% ((s_idx & 0xFFFF_FFFFu64) as u32);
+        let hit: IsoFileSpan = scan_records(disc, lba, 0u64, name, 256u64);
+        transition hit.found {
+            true -> hit,
+            false -> scan_sectors(disc, base_lba, s_idx + 1u64, s_count, name)
+        }
+    }
+
+    machine scan_records(disc: @[u8], lba: u32, off: u64, name: @[u8], budget: u64) -> IsoFileSpan
+        terminates by budget
+        reaches none
+    {
+        transition (budget == 0u64) || (off >= 2048u64) {
+            true -> IsoFileSpan { found: false, lba: 0u32, size: 0u32, is_dir: false },
+            false -> inspect_record(disc, lba, off, name, budget)
+        }
+    }
+
+    machine inspect_record(disc: @[u8], lba: u32, off: u64, name: @[u8], budget: u64) -> IsoFileSpan
+        requires budget > 0u64 && off < 2048u64
+        terminates by budget
+        reaches none
+    {
+        let rec_len: u64 = read_sector_u8(disc, lba, off) as u64;
+        transition (rec_len < 34u64) || (rec_len > 2048u64 - off) {
+            true -> IsoFileSpan { found: false, lba: 0u32, size: 0u32, is_dir: false },
+            false -> check_record_name(disc, lba, off, rec_len, name, budget - 1u64)
+        }
+    }
+
+    machine check_record_name(disc: @[u8], lba: u32, off: u64, rec_len: u64, name: @[u8], next_budget: u64) -> IsoFileSpan
+        requires rec_len >= 34u64 && off < 2048u64 && rec_len <= 2048u64 - off
+        terminates by next_budget
+        reaches none
+    {
+        let id_len: u64 = read_sector_u8(disc, lba, off +% 32u64) as u64;
+        let matched: bool8 = (id_len > 0u64) && (33u64 +% id_len <= rec_len)
+            && iso_name_matches(disc, lba, off +% 33u64, id_len, name);
+        transition matched {
+            true -> build_found_span(disc, lba, off),
+            false -> scan_records(disc, lba, off + rec_len, name, next_budget)
+        }
+    }
+
+    machine build_found_span(disc: @[u8], lba: u32, off: u64) -> IsoFileSpan reaches none {
+        IsoFileSpan {
+            found: true,
+            lba: read_sector_u32_le(disc, lba, off +% 2u64),
+            size: read_sector_u32_le(disc, lba, off +% 10u64),
+            is_dir: (read_sector_u8(disc, lba, off +% 25u64) & 0x02u8) != 0u8
+        }
+    }
+}
+
+// Resolve a `/`- or `\`-separated path inside the ISO-9660 disc image (e.g. `SYSTEM.CNF` or `SUBDIR\SLUS_004.02;1`).
+public machine resolve_iso_path(
+    disc: @[u8],
+    path: @[u8]
+) -> IsoFileSpan
+    reaches none
+{
+    let pvd: IsoVolumeInfo = read_iso_pvd(disc);
+    transition pvd.valid {
+        false -> IsoFileSpan { found: false, lba: 0u32, size: 0u32, is_dir: false },
+        true -> walk_path(disc, pvd.root_lba, pvd.root_size, path, 0u64, 16u64)
+    }
+
+    machine walk_path(disc: @[u8], dir_lba: u32, dir_size: u32, path: @[u8], pos: u64, depth: u64) -> IsoFileSpan
+        requires pos <= path.length
+        terminates by depth
+        reaches none
+    {
+        transition (depth == 0u64) || (pos >= path.length) {
+            true -> IsoFileSpan { found: false, lba: 0u32, size: 0u32, is_dir: false },
+            false -> step_component(disc, dir_lba, dir_size, path, pos, depth)
+        }
+    }
+
+    machine skip_seps(path: @[u8], pos: u64) -> u64
+        requires pos <= path.length
+        ensures result <= path.length
+        terminates by path.length - pos
+        reaches none
+    {
+        transition pos < path.length {
+            false -> pos,
+            true -> chk_sep(path, pos)
+        }
+    }
+
+    machine chk_sep(path: @[u8], pos: u64) -> u64
+        requires pos < path.length
+        ensures result <= path.length
+        terminates by path.length - pos
+        reaches none
+    {
+        let c: u8 = path[pos];
+        transition (c == 47u8) || (c == 92u8) {
+            true -> skip_seps(path, pos + 1u64),
+            false -> pos
+        }
+    }
+
+    machine find_sep(path: @[u8], pos: u64) -> u64
+        requires pos <= path.length
+        ensures result <= path.length
+        terminates by path.length - pos
+        reaches none
+    {
+        transition pos < path.length {
+            false -> path.length,
+            true -> chk_end(path, pos)
+        }
+    }
+
+    machine chk_end(path: @[u8], pos: u64) -> u64
+        requires pos < path.length
+        ensures result <= path.length
+        terminates by path.length - pos
+        reaches none
+    {
+        let c: u8 = path[pos];
+        transition (c == 47u8) || (c == 92u8) {
+            true -> pos,
+            false -> find_sep(path, pos + 1u64)
+        }
+    }
+
+    machine step_component(disc: @[u8], dir_lba: u32, dir_size: u32, path: @[u8], pos: u64, depth: u64) -> IsoFileSpan
+        requires depth > 0u64 && pos <= path.length
+        terminates by depth
+        reaches none
+    {
+        let start: u64 = skip_seps(path, pos);
+        let end: u64 = find_sep(path, start);
+        transition start < end {
+            false -> IsoFileSpan { found: false, lba: 0u32, size: 0u32, is_dir: false },
+            true -> lookup_comp(disc, dir_lba, dir_size, path, start, end, depth - 1u64)
+        }
+    }
+
+    machine lookup_comp(disc: @[u8], dir_lba: u32, dir_size: u32, path: @[u8], start: u64, end: u64, next_depth: u64) -> IsoFileSpan
+        requires start < end && end <= path.length
+        terminates by next_depth
+        reaches none
+    {
+        let span: IsoFileSpan = find_iso_entry(disc, dir_lba, dir_size, @path[start..end]);
+        let rest: u64 = skip_seps(path, end);
+        transition {
+            !span.found -> span,
+            rest >= path.length -> span,
+            span.is_dir -> walk_path(disc, span.lba, span.size, path, rest, next_depth),
+            _ -> IsoFileSpan { found: false, lba: 0u32, size: 0u32, is_dir: false }
+        }
+    }
+}
+
+// Copy up to `dst.length` bytes of an ISO-9660 file starting at `lba` into `dst`.
+public machine read_iso_file_into(
+    disc: @[u8],
+    lba: u32,
+    size: u32,
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let size64: u64 = size as u64;
+    let limit: u64 = match size64 <= dst.length { true -> size64, false -> dst.length };
+    copy_bytes(disc, lba, dst, 0u64, limit);
+    limit
+
+    machine copy_bytes(disc: @[u8], base_lba: u32, dst: @mutable [u8], i: u64, limit: u64)
+        requires i <= limit && limit <= dst.length
+        terminates by limit - i
+        reaches none
+    {
+        transition i < limit {
+            false -> {},
+            true -> copy_one(disc, base_lba, dst, i, limit)
+        }
+    }
+
+    machine copy_one(disc: @[u8], base_lba: u32, dst: @mutable [u8], i: u64, limit: u64)
+        requires i < limit && limit <= dst.length
+        terminates by limit - i
+        reaches none
+    {
+        let sec: u32 = base_lba +% (((i / 2048u64) & 0xFFFF_FFFFu64) as u32);
+        let off: u64 = i % 2048u64;
+        dst[i] = read_sector_u8(disc, sec, off);
+        copy_bytes(disc, base_lba, dst, i + 1u64, limit);
+    }
+}
+
+// Parse `SYSTEM.CNF` (`BOOT = cdrom:\SCUS_944.26;1`) and extract the ISO-9660 executable path.
+public machine parse_system_cnf_boot_path(
+    cnf: @[u8]
+) -> IsoPathBuf
+    reaches none
+{
+    mutable out: IsoPathBuf = IsoPathBuf { length: 0u64, .. };
+    let colon: u64 = find_colon(cnf, 0u64);
+    match (colon < cnf.length) && ((colon + 1u64) < cnf.length) {
+        true -> extract_after_colon(cnf, colon + 1u64, @mutable out),
+        false -> {}
+    };
+    out
+
+    machine find_colon(s: @[u8], i: u64) -> u64
+        requires i <= s.length
+        ensures result <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        transition i < s.length {
+            false -> s.length,
+            true -> chk_colon(s, i)
+        }
+    }
+
+    machine chk_colon(s: @[u8], i: u64) -> u64
+        requires i < s.length
+        ensures result <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        transition s[i] == 58u8 { // ':'
+            true -> i,
+            false -> find_colon(s, i + 1u64)
+        }
+    }
+
+    machine extract_after_colon(s: @[u8], start: u64, out: @mutable IsoPathBuf)
+        requires start <= s.length
+        reaches none
+    {
+        let pos: u64 = skip_ws_slash(s, start);
+        copy_token(s, pos, out, 0u64);
+    }
+
+    machine skip_ws_slash(s: @[u8], i: u64) -> u64
+        requires i <= s.length
+        ensures result <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        transition i < s.length {
+            false -> i,
+            true -> chk_ws(s, i)
+        }
+    }
+
+    machine chk_ws(s: @[u8], i: u64) -> u64
+        requires i < s.length
+        ensures result <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        let c: u8 = s[i];
+        let skip: bool8 = (c == 32u8) || (c == 9u8) || (c == 92u8) || (c == 47u8);
+        transition skip {
+            true -> skip_ws_slash(s, i + 1u64),
+            false -> i
+        }
+    }
+
+    machine copy_token(s: @[u8], idx: u64, out: @mutable IsoPathBuf, dst_i: u64)
+        requires idx <= s.length && dst_i <= 128u64
+        terminates by s.length - idx
+        reaches none
+    {
+        transition (idx < s.length) && (dst_i < 128u64) {
+            false -> finish_tok(out, dst_i),
+            true -> copy_tok_one(s, idx, out, dst_i)
+        }
+    }
+
+    machine finish_tok(out: @mutable IsoPathBuf, dst_i: u64) reaches none {
+        out.length = dst_i;
+    }
+
+    machine copy_tok_one(s: @[u8], idx: u64, out: @mutable IsoPathBuf, dst_i: u64)
+        requires idx < s.length && dst_i < 128u64
+        terminates by s.length - idx
+        reaches none
+    {
+        let c: u8 = s[idx];
+        let stop: bool8 = (c == 13u8) || (c == 10u8) || (c == 32u8) || (c == 9u8) || (c == 0u8);
+        transition stop {
+            true -> finish_tok(out, dst_i),
+            false -> store_tok(s, idx, out, dst_i, c)
+        }
+    }
+
+    machine store_tok(s: @[u8], idx: u64, out: @mutable IsoPathBuf, dst_i: u64, c: u8)
+        requires idx < s.length && dst_i < 128u64
+        terminates by s.length - idx
+        reaches none
+    {
+        out.bytes[dst_i] = c;
+        copy_token(s, idx + 1u64, out, dst_i + 1u64);
+    }
+}
+
+// Stream a `PS-X EXE` directly from ISO-9660 sectors (`exe_lba`) into PS1 Main RAM (`main_ram`),
+// parsing its 2048-byte header (`0x00..0x7FF`) and loading payload sectors (`exe_lba + 1 ..`).
+public machine load_ps_exe_from_iso(
+    disc: @[u8],
+    exe_lba: u32,
+    exe_size: u32,
+    main_ram: @mutable [u32]
+) -> PsExeHeaderInfo
+    reaches none
+{
+    let magic_ok: bool8 = (exe_size >= 2048u32)
+        && (read_sector_u8(disc, exe_lba, 0u64) == 0x50u8) // 'P'
+        && (read_sector_u8(disc, exe_lba, 1u64) == 0x53u8) // 'S'
+        && (read_sector_u8(disc, exe_lba, 2u64) == 0x2Du8) // '-'
+        && (read_sector_u8(disc, exe_lba, 3u64) == 0x58u8) // 'X'
+        && (read_sector_u8(disc, exe_lba, 4u64) == 0x20u8) // ' '
+        && (read_sector_u8(disc, exe_lba, 5u64) == 0x45u8) // 'E'
+        && (read_sector_u8(disc, exe_lba, 6u64) == 0x58u8) // 'X'
+        && (read_sector_u8(disc, exe_lba, 7u64) == 0x45u8); // 'E'
+
+    transition magic_ok {
+        false -> PsExeHeaderInfo { valid: false, init_pc: 0u32, init_gp: 0u32, load_addr: 0u32, file_size: 0u32, init_sp: 0u32 },
+        true -> load_exe_payload(disc, exe_lba, exe_size, main_ram)
+    }
+
+    machine load_exe_payload(disc: @[u8], exe_lba: u32, exe_size: u32, main_ram: @mutable [u32]) -> PsExeHeaderInfo
+        requires exe_size >= 2048u32
+        reaches none
+    {
+        let init_pc: u32 = read_sector_u32_le(disc, exe_lba, 0x10u64);
+        let init_gp: u32 = read_sector_u32_le(disc, exe_lba, 0x14u64);
+        let load_addr: u32 = read_sector_u32_le(disc, exe_lba, 0x18u64);
+        let hdr_size: u32 = read_sector_u32_le(disc, exe_lba, 0x1Cu64);
+        let sp_base: u32 = read_sector_u32_le(disc, exe_lba, 0x30u64);
+        let sp_off: u32 = read_sector_u32_le(disc, exe_lba, 0x34u64);
+        let init_sp: u32 = match sp_base != 0u32 { true -> sp_base +% sp_off, false -> 0x801F_FFF0u32 };
+
+        let avail: u64 = (exe_size - 2048u32) as u64;
+        let req: u64 = hdr_size as u64;
+        let copy_len: u64 = match (req > 0u64) && (req <= avail) { true -> req, false -> avail };
+        let clamped_len: u64 = match copy_len > 2097152u64 { true -> 2097152u64, false -> copy_len };
+        let ram_base: u64 = (load_addr & 0x001F_FFFFu32) as u64;
+
+        stream_into_ram(disc, exe_lba +% 1u32, main_ram, ram_base, 0u64, clamped_len);
+
+        PsExeHeaderInfo {
+            valid: true,
+            init_pc: init_pc,
+            init_gp: init_gp,
+            load_addr: load_addr,
+            file_size: clamped_len as u32,
+            init_sp: init_sp
+        }
+    }
+
+    machine stream_into_ram(disc: @[u8], payload_lba: u32, ram: @mutable [u32], ram_base: u64, idx: u64, limit: u64)
+        requires idx <= limit
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> {},
+            true -> stream_one(disc, payload_lba, ram, ram_base, idx, limit)
+        }
+    }
+
+    machine stream_one(disc: @[u8], payload_lba: u32, ram: @mutable [u32], ram_base: u64, idx: u64, limit: u64)
+        requires idx < limit
+        terminates by limit - idx
+        reaches none
+    {
+        let sec: u32 = payload_lba +% (((idx / 2048u64) & 0xFFFF_FFFFu64) as u32);
+        let off: u64 = idx % 2048u64;
+        let dst: u64 = (ram_base +% idx) & 0x001F_FFFFu64;
+        let widx: u64 = dst >>% 2u64;
+        let sh: u32 = ((dst & 3u64) as u32) *% 8u32;
+        match widx < ram.length {
+            true -> put_ram_b(ram, widx, sh, read_sector_u8(disc, sec, off)),
+            false -> {}
+        };
+        stream_into_ram(disc, payload_lba, ram, ram_base, idx + 1u64, limit);
+    }
+
+    machine put_ram_b(ram: @mutable [u32], widx: u64, sh: u32, val: u8)
+        requires widx < ram.length
+        reaches none
+    {
+        let mask: u32 = (0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32;
+        ram[widx] = (ram[widx] & mask) | ((val as u32) <<% sh);
+    }
+}

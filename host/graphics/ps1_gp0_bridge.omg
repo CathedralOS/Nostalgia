@@ -1,0 +1,545 @@
+// Freestanding PlayStation 1 Raw GP0 Word Stream -> Compute-Silicon Ring Bridge (`reaches none`).
+//
+// Translates any literal PS1 GP0 32-bit word stream (`0x1F801810` / `DMA2` linked-list &
+// block transfers) into `compute_silicon::SiliconCmdRing` packets for Metal/WebGPU execution:
+//   - GP0(01h) Clear CLUT Cache, GP0(02h) FillRect, GP0(80h) VRAM-to-VRAM Copy
+//   - GP0(20h..3Fh) Flat/Gouraud/Textured Triangles & Quads (split into exact 2 tris)
+//   - GP0(40h..5Fh) Flat/Gouraud Lines & Unlimited Streaming Polylines
+//   - GP0(60h..7Fh) Variable/1x1/8x8/16x16 Flat/Textured Rectangles
+//   - GP0(A0h) CPU-to-VRAM Pixel Uploads (chunked safely for arbitrary transfer sizes)
+//   - GP0(E1h..E6h) Draw Environment, TexWindow, Scissor, Offset, Mask Bits
+
+use compute_silicon.omg as cs;
+use ps1_compute_shader.omg as ps1_cs;
+
+public data Ps1Gp0RingEncoder [copy] {
+    in_vram_write: bool8;
+    collecting: bool8;
+    is_polyline: bool8;
+    poly_has_prev: bool8;
+    poly_expect_color: bool8;
+    poly_prev_xy: u32;
+    poly_prev_color: u32;
+    poly_next_color: u32;
+    cmd_buf: [u32; 16];
+    cmd_len: u8;
+    cmd_expected: u8;
+    // Active GP0(A0h) CPU-to-VRAM streaming state
+    xfer_xy_word: u32;
+    xfer_wh_word: u32;
+    xfer_px_done: u32;
+    xfer_rem_pixels: u32;
+    xfer_chunk_open: bool8;
+    xfer_chunk_hdr_idx: u64;
+    xfer_chunk_wcnt_idx: u64;
+    xfer_chunk_words: u32;
+    // Tracked PS1 GPU draw environment (mirrored identically to `consoles/ps1/core/gpu.omg`)
+    clip_left: i32;
+    clip_top: i32;
+    clip_right: i32;
+    clip_bottom: i32;
+    off_x: i32;
+    off_y: i32;
+    tex_depth: u8;
+    tp_x: u8;
+    tp_y: u8;
+    semi_mode: u8;
+    dither: bool8;
+    set_mask: bool8;
+    chk_mask: bool8;
+    tw_mx: u8;
+    tw_my: u8;
+    tw_ox: u8;
+    tw_oy: u8;
+    flip_x: bool8;
+    flip_y: bool8;
+    env_dirty: bool8;
+    words_fed: u64;
+}
+
+public machine create_ps1_gp0_encoder() -> Ps1Gp0RingEncoder reaches none {
+    Ps1Gp0RingEncoder {
+        in_vram_write: false,
+        collecting: false,
+        is_polyline: false,
+        poly_has_prev: false,
+        poly_expect_color: false,
+        poly_prev_xy: 0u32,
+        poly_prev_color: 0u32,
+        poly_next_color: 0u32,
+        cmd_len: 0u8,
+        cmd_expected: 0u8,
+        xfer_xy_word: 0u32,
+        xfer_wh_word: 0u32,
+        xfer_px_done: 0u32,
+        xfer_rem_pixels: 0u32,
+        xfer_chunk_open: false,
+        xfer_chunk_hdr_idx: 0u64,
+        xfer_chunk_wcnt_idx: 0u64,
+        xfer_chunk_words: 0u32,
+        clip_left: 0,
+        clip_top: 0,
+        clip_right: 1023,
+        clip_bottom: 511,
+        off_x: 0,
+        off_y: 0,
+        tex_depth: 0u8,
+        tp_x: 0u8,
+        tp_y: 0u8,
+        semi_mode: 0u8,
+        dither: false,
+        set_mask: false,
+        chk_mask: false,
+        tw_mx: 0u8,
+        tw_my: 0u8,
+        tw_ox: 0u8,
+        tw_oy: 0u8,
+        flip_x: false,
+        flip_y: false,
+        env_dirty: true,
+        words_fed: 0u64,
+        ..
+    }
+}
+
+machine sign_ext_11(v: u32) -> i32 reaches none {
+    let raw: i32 = (v & 0x7FFu32) as i32;
+    transition raw >= 1024 { true -> raw -% 2048, false -> raw }
+}
+
+machine gp0_word_count(op: u8) -> u8 reaches none {
+    let group: u8 = op >>% 5u8;
+    let is_quad: bool8 = (op & 0x08u8) != 0u8;
+    let is_tex: bool8 = (op & 0x04u8) != 0u8;
+    let is_gouraud: bool8 = (op & 0x10u8) != 0u8;
+    let verts: u8 = match is_quad { true -> 4u8, false -> 3u8 };
+    let extra_c: u8 = match is_gouraud { true -> verts - 1u8, false -> 0u8 };
+    let extra_uv: u8 = match is_tex { true -> verts, false -> 0u8 };
+    let poly_w: u8 = 1u8 +% verts +% extra_c +% extra_uv;
+    let is_var: bool8 = ((op >>% 3u8) & 3u8) == 0u8;
+    let rect_w: u8 = 2u8 +% match is_tex { true -> 1u8, false -> 0u8 } +% match is_var { true -> 1u8, false -> 0u8 };
+    let line_w: u8 = match (op & 0x08u8) != 0u8 {
+        true -> 255u8,
+        false -> match is_gouraud { true -> 4u8, false -> 3u8 }
+    };
+    let misc_w: u8 = match op == 0x02u8 { true -> 3u8, false -> 1u8 };
+    transition group {
+        0u8 -> misc_w,
+        1u8 -> poly_w,
+        2u8 -> line_w,
+        3u8 -> rect_w,
+        4u8 -> 4u8,
+        5u8 -> 3u8,
+        6u8 -> 3u8,
+        _ -> 1u8
+    }
+}
+
+machine flush_env_if_dirty(
+    enc: @mutable Ps1Gp0RingEncoder,
+    ring: @mutable |cs|::SiliconCmdRing
+)
+    reaches none
+{
+    match enc.env_dirty {
+        true -> {
+            _ = |ps1_cs|::encode_ps1_set_env(
+                ring,
+                enc.clip_left, enc.clip_top, enc.clip_right, enc.clip_bottom,
+                enc.off_x, enc.off_y,
+                enc.tex_depth, enc.tp_x, enc.tp_y,
+                enc.semi_mode, enc.dither, enc.set_mask, enc.chk_mask,
+                enc.tw_mx, enc.tw_my, enc.tw_ox, enc.tw_oy,
+                enc.flip_x, enc.flip_y
+            );
+            enc.env_dirty = false;
+        },
+        false -> {}
+    };
+}
+
+// Feed one literal 32-bit GP0 word into the compute-silicon ring encoder.
+// Returns `true` if the word was accepted cleanly (caller should dispatch & reset
+// `ring` between commands if `ring.word_count >= 56000 && !enc.in_vram_write`).
+public machine feed_gp0_word_to_ring(
+    enc: @mutable Ps1Gp0RingEncoder,
+    ring: @mutable |cs|::SiliconCmdRing,
+    word: u32
+) -> bool8
+    reaches none
+{
+    enc.words_fed = enc.words_fed +% 1u64;
+    transition {
+        enc.in_vram_write -> feed_vram_data_word(enc, ring, word),
+        enc.collecting -> collect_param(enc, ring, word),
+        _ -> begin_cmd(enc, ring, word)
+    }
+
+    machine open_vram_chunk(enc: @mutable Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing) -> bool8 reaches none {
+        flush_env_if_dirty(enc, ring);
+        enc.xfer_chunk_hdr_idx = ring.word_count;
+        let ok0: bool8 = |cs|::push_cmd_word(ring, |ps1_cs|::pack_header(|ps1_cs|::PS1_GPU_OP_VRAM_WRITE, 0u32, 4u32))
+            && |cs|::push_cmd_word(ring, enc.xfer_xy_word)
+            && |cs|::push_cmd_word(ring, enc.xfer_wh_word)
+            && |cs|::push_cmd_word(ring, enc.xfer_px_done);
+        enc.xfer_chunk_wcnt_idx = ring.word_count;
+        let ok1: bool8 = |cs|::push_cmd_word(ring, 0u32);
+        enc.xfer_chunk_words = 0u32;
+        enc.xfer_chunk_open = true;
+        ok0 && ok1
+    }
+
+    machine patch_vram_hdr(enc: @Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing) reaches none {
+        let hi: u64 = enc.xfer_chunk_hdr_idx;
+        let wi: u64 = enc.xfer_chunk_wcnt_idx;
+        match (hi < |cs|::SILICON_CMD_RING_WORDS) && (wi < |cs|::SILICON_CMD_RING_WORDS) {
+            true -> store_hdr(ring, hi, wi, enc.xfer_chunk_words),
+            false -> {}
+        };
+
+        machine store_hdr(ring: @mutable |cs|::SiliconCmdRing, hi: u64, wi: u64, wc: u32)
+            requires hi < |cs|::SILICON_CMD_RING_WORDS && wi < |cs|::SILICON_CMD_RING_WORDS
+            reaches none
+        {
+            ring.words[hi] = |ps1_cs|::pack_header(|ps1_cs|::PS1_GPU_OP_VRAM_WRITE, 0u32, 4u32 +% wc);
+            ring.words[wi] = wc;
+        }
+    }
+
+    machine feed_vram_data_word(
+        enc: @mutable Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        word: u32
+    ) -> bool8
+        reaches none
+    {
+        let opened_ok: bool8 = match enc.xfer_chunk_open {
+            true -> true,
+            false -> open_vram_chunk(enc, ring)
+        };
+        let ok: bool8 = opened_ok && |cs|::push_cmd_word(ring, word);
+        enc.xfer_chunk_words = enc.xfer_chunk_words +% 1u32;
+        let step_px: u32 = match enc.xfer_rem_pixels >= 2u32 { true -> 2u32, false -> enc.xfer_rem_pixels };
+        enc.xfer_px_done = enc.xfer_px_done +% step_px;
+        enc.xfer_rem_pixels = enc.xfer_rem_pixels - step_px;
+        patch_vram_hdr(enc, ring);
+        match (enc.xfer_rem_pixels == 0u32) || (enc.xfer_chunk_words >= 16384u32) {
+            true -> {
+                |cs|::finish_cmd_packet(ring);
+                enc.xfer_chunk_open = false;
+                match enc.xfer_rem_pixels == 0u32 {
+                    true -> { enc.in_vram_write = false; },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        ok
+    }
+
+    machine begin_cmd(
+        enc: @mutable Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        word: u32
+    ) -> bool8
+        reaches none
+    {
+        let op: u8 = ((word >>% 24u32) & 0xFFu32) as u8;
+        let exp: u8 = gp0_word_count(op);
+        enc.cmd_buf[0u64] = word;
+        enc.cmd_len = 1u8;
+        enc.cmd_expected = exp;
+        enc.is_polyline = ((op >>% 5u8) == 2u8) && ((op & 0x08u8) != 0u8);
+        enc.poly_has_prev = false;
+        enc.poly_expect_color = false;
+        enc.poly_prev_color = word;
+        enc.poly_next_color = word;
+        transition exp <= 1u8 {
+            true -> exec_cmd(enc, ring),
+            false -> start_collecting(enc)
+        }
+    }
+
+    machine start_collecting(enc: @mutable Ps1Gp0RingEncoder) -> bool8 reaches none {
+        enc.collecting = true;
+        true
+    }
+
+    machine collect_param(
+        enc: @mutable Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        word: u32
+    ) -> bool8
+        reaches none
+    {
+        let end_poly: bool8 = enc.is_polyline && enc.poly_has_prev && ((word & 0xF000_F000u32) == 0x5000_5000u32);
+        transition {
+            end_poly -> stop_polyline(enc),
+            enc.is_polyline -> step_polyline(enc, ring, word),
+            _ -> append_word(enc, ring, word)
+        }
+    }
+
+    machine stop_polyline(enc: @mutable Ps1Gp0RingEncoder) -> bool8 reaches none {
+        enc.collecting = false;
+        enc.is_polyline = false;
+        enc.poly_has_prev = false;
+        enc.cmd_len = 0u8;
+        true
+    }
+
+    machine step_polyline(
+        enc: @mutable Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        word: u32
+    ) -> bool8
+        reaches none
+    {
+        let op: u8 = ((enc.cmd_buf[0u64] >>% 24u32) & 0xFFu32) as u8;
+        let gouraud: bool8 = (op & 0x10u8) != 0u8;
+        let semi: bool8 = (op & 0x02u8) != 0u8;
+        let ok: bool8 = match {
+            !enc.poly_has_prev -> {
+                enc.poly_prev_xy = word;
+                enc.poly_prev_color = enc.cmd_buf[0u64];
+                enc.poly_has_prev = true;
+                enc.poly_expect_color = gouraud;
+                true
+            },
+            enc.poly_expect_color -> {
+                enc.poly_next_color = word;
+                enc.poly_expect_color = false;
+                true
+            },
+            _ -> {
+                flush_env_if_dirty(enc, ring);
+                let c1: u32 = match gouraud { true -> enc.poly_next_color, false -> enc.cmd_buf[0u64] };
+                let r: bool8 = |ps1_cs|::encode_ps1_line(ring, enc.poly_prev_xy, enc.poly_prev_color, word, c1, gouraud, semi);
+                enc.poly_prev_xy = word;
+                enc.poly_prev_color = c1;
+                enc.poly_expect_color = gouraud;
+                r
+            }
+        };
+        ok
+    }
+
+    machine append_word(
+        enc: @mutable Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        word: u32
+    ) -> bool8
+        reaches none
+    {
+        let idx: u64 = enc.cmd_len as u64;
+        match idx < 16u64 { true -> store_w(enc, idx, word), false -> {} };
+        enc.cmd_len = enc.cmd_len +% 1u8;
+        transition enc.cmd_len >= enc.cmd_expected {
+            true -> exec_cmd(enc, ring),
+            false -> true
+        }
+
+        machine store_w(enc: @mutable Ps1Gp0RingEncoder, idx: u64, word: u32)
+            requires idx < 16u64
+            reaches none
+        {
+            enc.cmd_buf[idx] = word;
+        }
+    }
+
+    machine safe_w(enc: @Ps1Gp0RingEncoder, idx: u64) -> u32 reaches none {
+        transition idx < 16u64 { true -> load_w(enc, idx), false -> 0u32 }
+        machine load_w(enc: @Ps1Gp0RingEncoder, idx: u64) -> u32 requires idx < 16u64 reaches none { enc.cmd_buf[idx] }
+    }
+
+    machine exec_cmd(
+        enc: @mutable Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing
+    ) -> bool8
+        reaches none
+    {
+        enc.collecting = false;
+        let w0: u32 = enc.cmd_buf[0u64];
+        let op: u8 = ((w0 >>% 24u32) & 0xFFu32) as u8;
+        let group: u8 = op >>% 5u8;
+        transition group {
+            0u8 -> emit_misc(enc, ring, op),
+            1u8 -> emit_poly(enc, ring, op),
+            2u8 -> emit_line(enc, ring, op),
+            3u8 -> emit_rect(enc, ring, op),
+            4u8 -> emit_vram_copy(enc, ring),
+            5u8 -> begin_vram_write(enc, ring),
+            6u8 -> true, // GP0(C0h) VRAM-to-CPU readback does not mutate VRAM
+            _ -> update_env(enc, op, w0)
+        }
+    }
+
+    machine emit_misc(enc: @mutable Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing, op: u8) -> bool8 reaches none {
+        transition op {
+            0x01u8 -> |ps1_cs|::encode_ps1_clear_clut_cache(ring),
+            0x02u8 -> |ps1_cs|::encode_ps1_fill_rect(ring, enc.cmd_buf[0u64], enc.cmd_buf[1u64], enc.cmd_buf[2u64]),
+            _ -> true
+        }
+    }
+
+    machine emit_vram_copy(enc: @mutable Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing) -> bool8 reaches none {
+        flush_env_if_dirty(enc, ring);
+        |ps1_cs|::encode_ps1_vram_copy(ring, enc.cmd_buf[1u64], enc.cmd_buf[2u64], enc.cmd_buf[3u64])
+    }
+
+    machine begin_vram_write(enc: @mutable Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing) -> bool8 reaches none {
+        let xy: u32 = enc.cmd_buf[1u64];
+        let wh: u32 = enc.cmd_buf[2u64];
+        let rw: u32 = wh & 0x3FFu32;
+        let rh: u32 = (wh >>% 16u32) & 0x1FFu32;
+        let w: u32 = match rw == 0u32 { true -> 1024u32, false -> rw };
+        let h: u32 = match rh == 0u32 { true -> 512u32, false -> rh };
+        enc.xfer_xy_word = xy;
+        enc.xfer_wh_word = wh;
+        enc.xfer_px_done = 0u32;
+        enc.xfer_rem_pixels = w *% h;
+        enc.xfer_chunk_open = false;
+        enc.xfer_chunk_words = 0u32;
+        enc.in_vram_write = enc.xfer_rem_pixels > 0u32;
+        transition enc.in_vram_write {
+            true -> open_vram_chunk(enc, ring),
+            false -> true
+        }
+    }
+
+    machine emit_line(enc: @mutable Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing, op: u8) -> bool8 reaches none {
+        flush_env_if_dirty(enc, ring);
+        let gouraud: bool8 = (op & 0x10u8) != 0u8;
+        let semi: bool8 = (op & 0x02u8) != 0u8;
+        let c0: u32 = enc.cmd_buf[0u64];
+        let xy0: u32 = enc.cmd_buf[1u64];
+        let c1: u32 = match gouraud { true -> enc.cmd_buf[2u64], false -> c0 };
+        let xy1: u32 = match gouraud { true -> enc.cmd_buf[3u64], false -> enc.cmd_buf[2u64] };
+        |ps1_cs|::encode_ps1_line(ring, xy0, c0, xy1, c1, gouraud, semi)
+    }
+
+    machine emit_rect(enc: @mutable Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing, op: u8) -> bool8 reaches none {
+        flush_env_if_dirty(enc, ring);
+        let is_tex: bool8 = (op & 0x04u8) != 0u8;
+        let semi: bool8 = (op & 0x02u8) != 0u8;
+        let raw_t: bool8 = (op & 0x01u8) != 0u8;
+        let size_code: u8 = (op >>% 3u8) & 3u8;
+        let xy: u32 = enc.cmd_buf[1u64];
+        let uv_clut: u32 = match is_tex { true -> enc.cmd_buf[2u64], false -> 0u32 };
+        let clut_x: u32 = ((uv_clut >>% 16u32) & 0x3Fu32) *% 16u32;
+        let clut_y: u32 = (uv_clut >>% 22u32) & 0x1FFu32;
+        let clut_xy: u32 = (clut_y <<% 16u32) | clut_x;
+        let wh_word: u32 = match is_tex { true -> enc.cmd_buf[3u64], false -> enc.cmd_buf[2u64] };
+        let w: u32 = match size_code {
+            1u8 -> 1u32,
+            2u8 -> 8u32,
+            3u8 -> 16u32,
+            _ -> wh_word & 0x3FFu32
+        };
+        let h: u32 = match size_code {
+            1u8 -> 1u32,
+            2u8 -> 8u32,
+            3u8 -> 16u32,
+            _ -> (wh_word >>% 16u32) & 0x1FFu32
+        };
+        |ps1_cs|::encode_ps1_rect(ring, xy, (h <<% 16u32) | w, enc.cmd_buf[0u64], uv_clut & 0xFFFFu32, clut_xy, is_tex, semi, raw_t)
+    }
+
+    machine emit_poly(enc: @mutable Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing, op: u8) -> bool8 reaches none {
+        let is_quad: bool8 = (op & 0x08u8) != 0u8;
+        let is_tex: bool8 = (op & 0x04u8) != 0u8;
+        let is_gouraud: bool8 = (op & 0x10u8) != 0u8;
+        let semi: bool8 = (op & 0x02u8) != 0u8;
+        let raw_t: bool8 = (op & 0x01u8) != 0u8;
+
+        let stride: u64 = 1u64 + match is_tex { true -> 1u64, false -> 0u64 } + match is_gouraud { true -> 1u64, false -> 0u64 };
+        let xy0: u32 = safe_w(enc, 1u64);
+        let xy1: u32 = safe_w(enc, 1u64 + stride);
+        let xy2: u32 = safe_w(enc, 1u64 + stride * 2u64);
+        let xy3: u32 = safe_w(enc, 1u64 + stride * 3u64);
+
+        let c0: u32 = enc.cmd_buf[0u64];
+        let c1: u32 = match is_gouraud { true -> safe_w(enc, stride), false -> c0 };
+        let c2: u32 = match is_gouraud { true -> safe_w(enc, stride * 2u64), false -> c0 };
+        let c3: u32 = match is_gouraud { true -> safe_w(enc, stride * 3u64), false -> c0 };
+
+        let uv0_w: u32 = match is_tex { true -> safe_w(enc, 2u64), false -> 0u32 };
+        let uv1_w: u32 = match is_tex { true -> safe_w(enc, 2u64 + stride), false -> 0u32 };
+        let uv2_w: u32 = match is_tex { true -> safe_w(enc, 2u64 + stride * 2u64), false -> 0u32 };
+        let uv3_w: u32 = match is_tex { true -> safe_w(enc, 2u64 + stride * 3u64), false -> 0u32 };
+
+        let clut_x: u32 = ((uv0_w >>% 16u32) & 0x3Fu32) *% 16u32;
+        let clut_y: u32 = (uv0_w >>% 22u32) & 0x1FFu32;
+        let tp_word: u32 = uv1_w >>% 16u32;
+        let tp_x: u32 = match is_tex { true -> tp_word & 0xFu32, false -> enc.tp_x as u32 };
+        let tp_y: u32 = match is_tex { true -> (tp_word >>% 4u32) & 1u32, false -> enc.tp_y as u32 };
+        let t_depth: u8 = match is_tex { true -> ((tp_word >>% 7u32) & 3u32) as u8, false -> enc.tex_depth };
+        match is_tex {
+            true -> {
+                enc.tp_x = tp_x as u8;
+                enc.tp_y = tp_y as u8;
+                enc.semi_mode = ((tp_word >>% 5u32) & 3u32) as u8;
+                enc.tex_depth = t_depth;
+                enc.env_dirty = true;
+            },
+            false -> {}
+        };
+        flush_env_if_dirty(enc, ring);
+        let ok1: bool8 = |ps1_cs|::encode_ps1_tri(
+            ring, xy0, c0, uv0_w & 0xFFFFu32, xy1, c1, uv1_w & 0xFFFFu32, xy2, c2, uv2_w & 0xFFFFu32,
+            t_depth, tp_x, tp_y, clut_x, clut_y, is_tex, is_gouraud, semi, raw_t
+        );
+        let ok2: bool8 = match is_quad {
+            true -> |ps1_cs|::encode_ps1_tri(
+                ring, xy1, c1, uv1_w & 0xFFFFu32, xy2, c2, uv2_w & 0xFFFFu32, xy3, c3, uv3_w & 0xFFFFu32,
+                t_depth, tp_x, tp_y, clut_x, clut_y, is_tex, is_gouraud, semi, raw_t
+            ),
+            false -> true
+        };
+        ok1 && ok2
+    }
+
+    machine update_env(enc: @mutable Ps1Gp0RingEncoder, op: u8, w0: u32) -> bool8 reaches none {
+        match op {
+            0xE1u8 -> {
+                enc.tp_x = (w0 & 0xFu32) as u8;
+                enc.tp_y = ((w0 >>% 4u32) & 1u32) as u8;
+                enc.semi_mode = ((w0 >>% 5u32) & 3u32) as u8;
+                enc.tex_depth = ((w0 >>% 7u32) & 3u32) as u8;
+                enc.dither = ((w0 >>% 9u32) & 1u32) != 0u32;
+                enc.flip_x = ((w0 >>% 12u32) & 1u32) != 0u32;
+                enc.flip_y = ((w0 >>% 13u32) & 1u32) != 0u32;
+                enc.env_dirty = true;
+            },
+            0xE2u8 -> {
+                enc.tw_mx = (w0 & 0x1Fu32) as u8;
+                enc.tw_my = ((w0 >>% 5u32) & 0x1Fu32) as u8;
+                enc.tw_ox = ((w0 >>% 10u32) & 0x1Fu32) as u8;
+                enc.tw_oy = ((w0 >>% 15u32) & 0x1Fu32) as u8;
+                enc.env_dirty = true;
+            },
+            0xE3u8 -> {
+                enc.clip_left = (w0 & 0x3FFu32) as i32;
+                enc.clip_top = ((w0 >>% 10u32) & 0x1FFu32) as i32;
+                enc.env_dirty = true;
+            },
+            0xE4u8 -> {
+                enc.clip_right = (w0 & 0x3FFu32) as i32;
+                enc.clip_bottom = ((w0 >>% 10u32) & 0x1FFu32) as i32;
+                enc.env_dirty = true;
+            },
+            0xE5u8 -> {
+                enc.off_x = sign_ext_11(w0);
+                enc.off_y = sign_ext_11(w0 >>% 11u32);
+                enc.env_dirty = true;
+            },
+            0xE6u8 -> {
+                enc.set_mask = (w0 & 1u32) != 0u32;
+                enc.chk_mask = (w0 & 2u32) != 0u32;
+                enc.env_dirty = true;
+            },
+            _ -> {}
+        };
+        true
+    }
+}

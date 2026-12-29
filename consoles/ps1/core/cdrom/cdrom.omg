@@ -1,0 +1,700 @@
+// PlayStation 1 HC05 CD-ROM Controller (`0x1F801800..0x1F801803`, `reaches none`).
+//
+// Models the real PS1 CD-ROM drive state machine:
+// - Banked 4-register I/O (`INDEX`, Command/Param/Response/Data FIFOs, `HINTMSK`/`HINTSTS`, `HCHPCTL`)
+// - Authentic INT1..INT5 interrupts (INT1 sector ready, INT2 command complete, INT3 first ack,
+//   INT4 end of disc, INT5 read/lid/no-disc error)
+// - **Physical Lid-Open Switch (`ShellOpen` status bit 0x10)**: opening the lid mid-read immediately
+//   spins down the motor, sets `ShellOpen`, aborts active reads with INT5 error, and lets games
+//   detect multi-disc swaps or lid-open glitches deterministically!
+// - **Disc Surface Scratch / Retry Model**: reading an LBA inside `[scratch_lba_start, scratch_lba_end]`
+//   deterministically adds retry latency or triggers an INT5 read error.
+// - **Swap Trick Support**: `lid_sensor_jammed_closed` lets TASes physically swap discs while the
+//   console believes the lid never opened!
+
+use cdrom/disc_stream.omg as disc_stream;
+use cdrom/sbi.omg;
+use bus/interrupts.omg;
+use io/peripherals.omg;
+
+public const RAW_SECTOR_BYTES: u64 = 2352u64;
+public const USER_SECTOR_BYTES: u64 = 2048u64;
+public const MODE2_FORM1_DATA_OFFSET: u64 = 24u64;
+
+// CD-ROM status byte bits (returned by Getstat and command acknowledgements).
+public const CD_STAT_ERROR: u8 = 0x01u8;
+public const CD_STAT_MOTOR_ON: u8 = 0x02u8;
+public const CD_STAT_SEEK_ERROR: u8 = 0x04u8;
+public const CD_STAT_ID_ERROR: u8 = 0x08u8;
+public const CD_STAT_SHELL_OPEN: u8 = 0x10u8;
+public const CD_STAT_READING: u8 = 0x20u8;
+public const CD_STAT_SEEKING: u8 = 0x40u8;
+public const CD_STAT_PLAYING: u8 = 0x80u8;
+
+public data PendingCdStage [copy] {
+    case None;
+    case SecondInt2GetId;
+    case SecondInt2Seek;
+    case SecondInt2Pause;
+    case SecondInt2Stop;
+    case SecondInt2Init;
+    case SecondInt2Reset;
+    case SecondInt2TestVersion;
+    case SecondInt2MotorOn;
+    case ReadSeekStart;
+}
+
+public data Ps1Cdrom [copy] {
+    index_reg: u8;          // 0..3 bank selector
+    param_fifo: [u8; 16];
+    param_count: u8;
+    resp_fifo: [u8; 16];
+    resp_read_pos: u8;
+    resp_count: u8;
+    sector_buffer: [u8; 2352];
+    sector_length: u16;
+    sector_buffered: bool8;
+    data_buffer: [u8; 2352];
+    data_read_pos: u16;
+    data_length: u16;
+    data_ready: bool8;
+    request_reg: u8;        // HCHPCTL (bit 7 = WantData / BFRD)
+    irq_enable: u8;         // HINTMSK (bits 0..4)
+    irq_flag: u8;           // HINTSTS (bits 0..2 = INT code 1..5)
+    mode_reg: u8;           // Setmode (bit 7=double speed, bit 6=XA-ADPCM, bit 5=whole sector 2340B)
+    filter_file: u8;        // Setfilter file number
+    filter_channel: u8;     // Setfilter channel number
+    last_sector_hdr: [u8; 8]; // Cached header+subheader for GetlocL (0x10)
+    header_valid: bool8;    // True once a valid sector header has been read/seeked
+    seek_failed: bool8;     // True after out-of-range SeekL until next valid seek/read/init
+    // Physical drive state
+    disc_inserted: bool8;
+    disc_total_sectors: u32;
+    region_code: u8;        // 'A' (SCEA NTSC-U), 'E' (SCEE PAL), 'I' (SCEI NTSC-J)
+    sbi: |sbi|::SbiTable;   // Optional LibCrypt Q-subchannel protection table
+    track_count: u8;
+    track_start_lba: [u32; 32];
+    track_is_audio: [bool8; 32];
+    lid_open: bool8;
+    shell_was_opened_latch: bool8; // Cleared on Getstat when lid is closed
+    motor_on: bool8;
+    reading: bool8;
+    seeking: bool8;
+    playing: bool8;
+    surface: |peripherals|::DiscSurfaceProfile;
+    // Target and current logical block address (LBA; sector 0 = 00:02:00 MSF)
+    setloc_lba: u32;
+    setloc_pending: bool8;
+    current_lba: u32;
+    // Deterministic timing counters (in 33.8688 MHz CPU master cycles)
+    last_sync_cycle: u64;
+    has_pending_cmd: bool8;
+    pending_cmd: u8;
+    cmd_delay_countdown: u32;
+    pending_stage: PendingCdStage;
+    stage_countdown: u32;
+    sector_countdown: u32;
+    sectors_read: u64;
+    xa_sectors_played: u64;
+    xa_pending_decode: bool8;
+    xa_pending_lba: u32;
+    cdda_sectors_played: u64;
+    cdda_pending_decode: bool8;
+    cdda_pending_lba: u32;
+    last_cmd: u8;
+    cmd_count: u64;
+    cmd_log: [u8; 16];
+    cmd_param_log: [u8; 16];
+    lid_open_events: u64;
+    disc_swap_events: u64;
+    read_error_events: u64;
+}
+
+public machine create_cdrom(
+) -> Ps1Cdrom
+    reaches none
+{
+    Ps1Cdrom {
+        index_reg: 0u8,
+        param_count: 0u8,
+        resp_read_pos: 0u8,
+        resp_count: 0u8,
+        sector_length: 0u16,
+        sector_buffered: false,
+        data_read_pos: 0u16,
+        data_length: 0u16,
+        data_ready: false,
+        request_reg: 0u8,
+        irq_enable: 0x1Fu8,
+        irq_flag: 0u8,
+        mode_reg: 0u8,
+        filter_file: 0u8,
+        filter_channel: 0u8,
+        header_valid: false,
+        seek_failed: false,
+        disc_inserted: false,
+        disc_total_sectors: 0u32,
+        region_code: |sbi|::REGION_NTSC_U,
+        sbi: |sbi|::create_sbi_table(),
+        track_count: 1u8,
+        lid_open: false,
+        shell_was_opened_latch: false,
+        motor_on: false,
+        reading: false,
+        seeking: false,
+        playing: false,
+        surface: |peripherals|::clean_disc_profile(),
+        setloc_lba: 0u32,
+        setloc_pending: false,
+        current_lba: 0u32,
+        last_sync_cycle: 0u64,
+        has_pending_cmd: false,
+        pending_cmd: 0u8,
+        cmd_delay_countdown: 0u32,
+        pending_stage: PendingCdStage::None,
+        stage_countdown: 0u32,
+        sector_countdown: 0u32,
+        sectors_read: 0u64,
+        xa_sectors_played: 0u64,
+        xa_pending_decode: false,
+        xa_pending_lba: 0u32,
+        cdda_sectors_played: 0u64,
+        cdda_pending_decode: false,
+        cdda_pending_lba: 0u32,
+        last_cmd: 0u8,
+        cmd_count: 0u64,
+        lid_open_events: 0u64,
+        disc_swap_events: 0u64,
+        read_error_events: 0u64,
+        ..
+    }
+}
+
+public machine reset_cdrom(
+    cd: @mutable Ps1Cdrom
+)
+    reaches none
+{
+    let had_disc: bool8 = cd.disc_inserted;
+    let total_sec: u32 = cd.disc_total_sectors;
+    let trk_cnt: u8 = cd.track_count;
+    let trk_lba: [u32; 32] = cd.track_start_lba;
+    let trk_aud: [bool8; 32] = cd.track_is_audio;
+    let was_open: bool8 = cd.lid_open;
+    let surf: |peripherals|::DiscSurfaceProfile = cd.surface;
+    $cd = create_cdrom();
+    cd.disc_inserted = had_disc;
+    cd.disc_total_sectors = total_sec;
+    cd.track_count = trk_cnt;
+    cd.track_start_lba = trk_lba;
+    cd.track_is_audio = trk_aud;
+    cd.lid_open = was_open;
+    cd.surface = surf;
+    cd.motor_on = had_disc && !was_open;
+}
+
+// Register a multi-track `.cue` Table-of-Contents entry (1-based `track_num` in 1..32).
+public machine register_cd_track(
+    cd: @mutable Ps1Cdrom,
+    track_num: u8,
+    start_lba: u32,
+    is_audio: bool8
+)
+    reaches none
+{
+    match (track_num >= 1u8) && (track_num <= 32u8) {
+        true -> store_track(cd, (track_num - 1u8) as u64, track_num, start_lba, is_audio),
+        false -> {}
+    };
+
+    machine store_track(cd: @mutable Ps1Cdrom, idx: u64, num: u8, lba: u32, audio: bool8)
+        requires idx < 32u64
+        reaches none
+    {
+        cd.track_start_lba[idx] = lba;
+        cd.track_is_audio[idx] = audio;
+        match num > cd.track_count {
+            true -> { cd.track_count = num; },
+            false -> {}
+        };
+    }
+}
+
+// Register all tracks and total sector count from a mounted CHD v5 disc.
+public machine insert_chd_disc_mount(
+    cd: @mutable Ps1Cdrom,
+    mount: @|disc_stream|::Ps1ChdMount,
+    surface: |peripherals|::DiscSurfaceProfile
+)
+    reaches none
+{
+    let total_sec: u32 = match mount.tracks.total_disc_frames > 0u32 {
+        true -> mount.tracks.total_disc_frames,
+        false -> ((mount.header.total_hunks *% mount.header.frames_per_hunk) & 0xFFFF_FFFFu64) as u32
+    };
+    cd.disc_inserted = total_sec > 0u32;
+    cd.disc_total_sectors = total_sec;
+    cd.seek_failed = false;
+    cd.surface = surface;
+    cd.disc_swap_events = cd.disc_swap_events +% 1u64;
+    match !surface.lid_sensor_jammed_closed {
+        true -> { cd.shell_was_opened_latch = true; },
+        false -> {}
+    };
+    cd.motor_on = cd.disc_inserted && !cd.lid_open;
+    cd.track_count = 1u8;
+    cd.track_start_lba[0u64] = 0u32;
+    cd.track_is_audio[0u64] = false;
+    let lim: u64 = match mount.tracks.track_count > 32u64 { true -> 32u64, false -> mount.tracks.track_count };
+    copy_chd_tracks(cd, mount, 0u64, lim);
+
+    machine copy_chd_tracks(cd: @mutable Ps1Cdrom, mount: @|disc_stream|::Ps1ChdMount, i: u64, lim: u64)
+        requires lim <= 32u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> copy_one(cd, mount, i, lim)
+        }
+    }
+
+    machine copy_one(cd: @mutable Ps1Cdrom, mount: @|disc_stream|::Ps1ChdMount, i: u64, lim: u64)
+        requires lim <= 32u64 && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        let t_num: u8 = mount.tracks.tracks[i].track_number;
+        let t_lba: u32 = mount.tracks.tracks[i].disc_start_lba;
+        let t_aud: bool8 = mount.tracks.tracks[i].is_audio;
+        register_cd_track(cd, t_num, t_lba, t_aud);
+        copy_chd_tracks(cd, mount, i + 1u64, lim);
+    }
+}
+
+// Physical hook: load or swap an optical disc (size in bytes of raw 2352-byte BIN image).
+public machine insert_disc_image(
+    cd: @mutable Ps1Cdrom,
+    disc_size_bytes: u64,
+    surface: |peripherals|::DiscSurfaceProfile
+)
+    reaches none
+{
+    cd.disc_inserted = disc_size_bytes >= RAW_SECTOR_BYTES;
+    let total_sec64: u64 = disc_size_bytes / RAW_SECTOR_BYTES;
+    cd.disc_total_sectors = (total_sec64 & 0xFFFF_FFFFu64) as u32;
+    cd.seek_failed = false;
+    cd.surface = surface;
+    cd.disc_swap_events = cd.disc_swap_events +% 1u64;
+    // Unless the lid sensor is jammed closed (swap trick), swapping marks shell opened.
+    match !surface.lid_sensor_jammed_closed {
+        true -> { cd.shell_was_opened_latch = true; },
+        false -> {}
+    };
+    cd.motor_on = cd.disc_inserted && !cd.lid_open;
+}
+
+// Physical hook: open or close the PlayStation 1 CD lid!
+public machine set_disc_lid_open(
+    cd: @mutable Ps1Cdrom,
+    open: bool8,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    let effective_open: bool8 = open && !cd.surface.lid_sensor_jammed_closed;
+    let was_reading_or_seeking: bool8 = cd.reading || cd.seeking || cd.playing;
+    cd.lid_open = effective_open;
+
+    match effective_open {
+        true -> handle_lid_opened(cd, was_reading_or_seeking, irqs),
+        false -> handle_lid_closed(cd)
+    };
+
+    machine handle_lid_opened(
+        cd: @mutable Ps1Cdrom,
+        was_active: bool8,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        cd.shell_was_opened_latch = true;
+        cd.motor_on = false;
+        cd.reading = false;
+        cd.seeking = false;
+        cd.playing = false;
+        cd.header_valid = false;
+        cd.pending_stage = PendingCdStage::None;
+        cd.lid_open_events = cd.lid_open_events +% 1u64;
+        // Opening the lid during an active read/seek immediately faults with INT5 (error 0x80)!
+        match was_active {
+            true -> push_int5_error(cd, 0x80u8, irqs),
+            false -> {}
+        };
+    }
+
+    machine handle_lid_closed(
+        cd: @mutable Ps1Cdrom
+    )
+        reaches none
+    {
+        cd.motor_on = cd.disc_inserted;
+    }
+}
+
+public machine compute_stat_byte(
+    cd: @Ps1Cdrom
+) -> u8
+    reaches none
+{
+    mutable st: u8 = 0u8;
+    match cd.motor_on { true -> { st = st | CD_STAT_MOTOR_ON; }, false -> {} };
+    match cd.lid_open || cd.shell_was_opened_latch { true -> { st = st | CD_STAT_SHELL_OPEN; }, false -> {} };
+    match cd.reading { true -> { st = st | CD_STAT_READING; }, false -> {} };
+    match cd.seeking { true -> { st = st | CD_STAT_SEEKING; }, false -> {} };
+    match cd.playing { true -> { st = st | CD_STAT_PLAYING; }, false -> {} };
+    st
+}
+
+public machine clear_response_fifo(
+    cd: @mutable Ps1Cdrom
+)
+    reaches none
+{
+    cd.resp_read_pos = 0u8;
+    cd.resp_count = 0u8;
+}
+
+public machine push_response(
+    cd: @mutable Ps1Cdrom,
+    value: u8
+)
+    reaches none
+{
+    let pos: u64 = cd.resp_count as u64;
+    transition pos < 16u64 {
+        true -> store_resp(cd, pos, value),
+        false -> {}
+    }
+
+    machine store_resp(
+        cd: @mutable Ps1Cdrom,
+        pos: u64,
+        value: u8
+    )
+        requires pos < 16u64
+        reaches none
+    {
+        cd.resp_fifo[pos] = value;
+        cd.resp_count = (pos + 1u64) as u8;
+    }
+}
+
+public machine trigger_cd_irq(
+    cd: @mutable Ps1Cdrom,
+    int_code: u8,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    cd.irq_flag = int_code & 0x07u8;
+    let enabled: bool8 = ((cd.irq_enable & 0x07u8) & cd.irq_flag) != 0u8;
+    match enabled {
+        true -> |interrupts|::raise_irq(irqs, |interrupts|::IRQ_CDROM),
+        false -> {}
+    };
+}
+
+public machine push_int5_error(
+    cd: @mutable Ps1Cdrom,
+    err_code: u8,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    clear_response_fifo(cd);
+    push_response(cd, compute_stat_byte(cd) | CD_STAT_ERROR);
+    push_response(cd, err_code);
+    cd.read_error_events = cd.read_error_events +% 1u64;
+    trigger_cd_irq(cd, 5u8, irqs);
+}
+
+public machine pop_param(
+    cd: @Ps1Cdrom,
+    index: u64
+) -> u8
+    reaches none
+{
+    transition (index < 16u64) && (index < (cd.param_count as u64)) {
+        true -> read_p(cd, index),
+        false -> 0u8
+    }
+
+    machine read_p(
+        cd: @Ps1Cdrom,
+        index: u64
+    ) -> u8
+        requires index < 16u64
+        reaches none
+    {
+        cd.param_fifo[index]
+    }
+}
+
+public machine read_cdrom_status_reg(
+    cd: @Ps1Cdrom
+) -> u8
+    reaches none
+{
+    let bank: u8 = cd.index_reg & 3u8;
+    let prm_empty: u8 = match cd.param_count == 0u8 { true -> 0x08u8, false -> 0u8 };
+    let prm_wrdy: u8 = match cd.param_count < 16u8 { true -> 0x10u8, false -> 0u8 };
+    let rsl_rrdy: u8 = match cd.resp_read_pos < cd.resp_count { true -> 0x20u8, false -> 0u8 };
+    let drq_sts: u8 = match cd.data_ready && (cd.data_read_pos < cd.data_length) {
+        true -> 0x40u8,
+        false -> 0u8
+    };
+    let busy_sts: u8 = match cd.has_pending_cmd { true -> 0x80u8, false -> 0u8 };
+    bank | prm_empty | prm_wrdy | rsl_rrdy | drq_sts | busy_sts
+}
+
+public machine read_cdrom_data_byte(
+    cd: @mutable Ps1Cdrom
+) -> u8
+    reaches none
+{
+    let has_data: bool8 = cd.data_ready && (cd.data_read_pos < cd.data_length) && ((cd.data_read_pos as u64) < RAW_SECTOR_BYTES);
+    transition has_data {
+        false -> 0u8,
+        true -> consume_byte(cd, cd.data_read_pos as u64)
+    }
+
+    machine consume_byte(
+        cd: @mutable Ps1Cdrom,
+        pos: u64
+    ) -> u8
+        requires pos < RAW_SECTOR_BYTES
+        reaches none
+    {
+        let b: u8 = cd.data_buffer[pos];
+        cd.data_read_pos = cd.data_read_pos +% 1u16;
+        match cd.data_read_pos >= cd.data_length {
+            true -> { cd.data_ready = false; },
+            false -> {}
+        };
+        b
+    }
+}
+
+public machine read_cdrom_data_word(
+    cd: @mutable Ps1Cdrom
+) -> u32
+    reaches none
+{
+    let b0: u32 = read_cdrom_data_byte(cd) as u32;
+    let b1: u32 = (read_cdrom_data_byte(cd) as u32) <<% 8u32;
+    let b2: u32 = (read_cdrom_data_byte(cd) as u32) <<% 16u32;
+    let b3: u32 = (read_cdrom_data_byte(cd) as u32) <<% 24u32;
+    b0 | b1 | b2 | b3
+}
+
+public machine read_cdrom_reg(
+    cd: @mutable Ps1Cdrom,
+    offset: u32
+) -> u8
+    reaches none
+{
+    let reg: u32 = offset & 3u32;
+    transition reg {
+        0u32 -> read_cdrom_status_reg(cd),
+        1u32 -> pop_response_byte(cd),
+        2u32 -> read_cdrom_data_byte(cd),
+        _ -> read_reg3(cd)
+    }
+
+    machine pop_response_byte(
+        cd: @mutable Ps1Cdrom
+    ) -> u8
+        reaches none
+    {
+        let pos: u64 = cd.resp_read_pos as u64;
+        transition (cd.resp_read_pos < cd.resp_count) && (pos < 16u64) {
+            false -> 0u8,
+            true -> take_resp(cd, pos)
+        }
+
+        machine take_resp(
+            cd: @mutable Ps1Cdrom,
+            pos: u64
+        ) -> u8
+            requires pos < 16u64
+            reaches none
+        {
+            let b: u8 = cd.resp_fifo[pos];
+            cd.resp_read_pos = cd.resp_read_pos +% 1u8;
+            b
+        }
+    }
+
+    machine read_reg3(
+        cd: @Ps1Cdrom
+    ) -> u8
+        reaches none
+    {
+        let bank: u8 = cd.index_reg & 3u8;
+        transition (bank == 0u8) || (bank == 2u8) {
+            true -> cd.irq_enable | 0xE0u8,
+            false -> cd.irq_flag | 0xE0u8
+        }
+    }
+}
+
+public machine write_cdrom_reg(
+    cd: @mutable Ps1Cdrom,
+    offset: u32,
+    value: u8,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    let reg: u32 = offset & 3u32;
+    let bank: u8 = cd.index_reg & 3u8;
+    match reg {
+        0u32 -> { cd.index_reg = value & 3u8; },
+        1u32 -> write_reg1(cd, bank, value, irqs),
+        2u32 -> write_reg2(cd, bank, value, irqs),
+        _ -> write_reg3(cd, bank, value)
+    };
+
+    machine write_reg1(
+        cd: @mutable Ps1Cdrom,
+        bank: u8,
+        value: u8,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        // Authentic HC05 MCU command ACK latency (~45,000 cycles; ~75,000 for Init/Reset)
+        // matching ps1-tests `cdrom/timing` hardware measurements on SCPH-1001.
+        match bank == 0u8 {
+            true -> {
+                cd.has_pending_cmd = true;
+                cd.pending_cmd = value;
+                cd.cmd_delay_countdown = match (value == 0x0Au8) || (value == 0x1Cu8) {
+                    true -> 75_000u32,
+                    false -> 45_000u32
+                };
+            },
+            false -> {} // Sound map / audio volume banks
+        };
+    }
+
+    machine write_reg2(
+        cd: @mutable Ps1Cdrom,
+        bank: u8,
+        value: u8,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        match bank {
+            0u8 -> push_param(cd, value),
+            1u8 -> {
+                let prev_en: bool8 = ((cd.irq_enable & 0x07u8) & cd.irq_flag) != 0u8;
+                cd.irq_enable = value & 0x1Fu8;
+                let now_en: bool8 = ((cd.irq_enable & 0x07u8) & cd.irq_flag) != 0u8;
+                match (!prev_en) && now_en {
+                    true -> |interrupts|::raise_irq(irqs, |interrupts|::IRQ_CDROM),
+                    false -> {}
+                };
+            },
+            _ -> {}
+        };
+    }
+
+    machine push_param(
+        cd: @mutable Ps1Cdrom,
+        value: u8
+    )
+        reaches none
+    {
+        let pos: u64 = cd.param_count as u64;
+        transition pos < 16u64 {
+            true -> store_p(cd, pos, value),
+            false -> {}
+        }
+
+        machine store_p(
+            cd: @mutable Ps1Cdrom,
+            pos: u64,
+            value: u8
+        )
+            requires pos < 16u64
+            reaches none
+        {
+            cd.param_fifo[pos] = value;
+            cd.param_count = (pos + 1u64) as u8;
+        }
+    }
+
+    machine write_reg3(
+        cd: @mutable Ps1Cdrom,
+        bank: u8,
+        value: u8
+    )
+        reaches none
+    {
+        transition bank {
+            0u8 -> write_request(cd, value),
+            1u8 -> write_irq_ack(cd, value),
+            _ -> {}
+        }
+    }
+
+    machine write_request(
+        cd: @mutable Ps1Cdrom,
+        value: u8
+    )
+        reaches none
+    {
+        cd.request_reg = value;
+        let want_data: bool8 = (value & 0x80u8) != 0u8;
+        match want_data {
+            false -> {
+                // BFRD=0 empties/discards the active Data FIFO (never rewinds to byte 0!).
+                cd.data_ready = false;
+                cd.data_read_pos = 0u16;
+                cd.data_length = 0u16;
+            },
+            true -> {
+                // BFRD=1 transfers the buffered sector into the Data FIFO ONLY when the FIFO is empty!
+                // Repeated BFRD=1 writes mid-sector preserve `data_read_pos` (critical for PsyQ StCdInterrupt).
+                match (!cd.data_ready) && cd.sector_buffered {
+                    true -> {
+                        cd.data_buffer = cd.sector_buffer;
+                        cd.data_read_pos = 0u16;
+                        cd.data_length = cd.sector_length;
+                        cd.data_ready = cd.sector_length > 0u16;
+                        cd.sector_buffered = false;
+                    },
+                    false -> {}
+                };
+            }
+        };
+    }
+
+    machine write_irq_ack(
+        cd: @mutable Ps1Cdrom,
+        value: u8
+    )
+        reaches none
+    {
+        // Acknowledge lower 5 bits; bit 6 clears parameter FIFO.
+        cd.irq_flag = cd.irq_flag & ((value & 0x1Fu8) ^ 0xFFu8);
+        match (value & 0x40u8) != 0u8 {
+            true -> { cd.param_count = 0u8; },
+            false -> {}
+        };
+    }
+}
+

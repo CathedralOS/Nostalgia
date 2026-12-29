@@ -1,0 +1,514 @@
+// Detachable GBA Game Pak Cartridge Model.
+//
+// Models Game Pak ROM access, save media (None, SRAM, JEDEC NOR Flash 64KB/128KB
+// via `silicon_memory::flash_nand`, and Serial EEPROM via `silicon_memory::eeprom`),
+// cartridge GPIO pins (RTC / Solar / Tilt / Gyro / Rumble at `0x0800_00C4..C8`),
+// and hot-unplugging (`seated: bool8`) returning authentic open-bus values
+// without ever crashing the host.
+
+use {silicon_memory}/eeprom.omg;
+use {silicon_memory}/flash_nand.omg;
+use io/gpio_rtc.omg as gpio_dev;
+use bus/interrupts.omg;
+
+public const CART_GPIO_DATA_OFFSET: u32 = 0x0000_00C4u32;
+public const CART_GPIO_DIR_OFFSET: u32 = 0x0000_00C6u32;
+public const CART_GPIO_CTRL_OFFSET: u32 = 0x0000_00C8u32;
+
+public data SaveMediaKind [copy] {
+    case None;
+    case Sram;
+    case Flash64;
+    case Flash128;
+    case Eeprom512B;
+    case Eeprom8KB;
+    case EepromAuto;
+}
+
+public data GpioDeviceKind = |gpio_dev|::GpioDeviceKind;
+public data GpioPinState = |gpio_dev|::GpioPinState;
+
+public data GbaCartridge [copy] {
+    seated: bool8;
+    save_kind: SaveMediaKind;
+    flash: |flash_nand|::GbaFlashState;
+    eeprom: |eeprom|::EepromState;
+    gpio: GpioPinState;
+    rom_size_bytes: u32;
+    unplug_count: u32;
+}
+
+public machine create_gpio_state(
+    enabled: bool8
+) -> GpioPinState
+    reaches none
+{
+    let kind: GpioDeviceKind = match enabled {
+        true -> |gpio_dev|::GpioDeviceKind::Rtc,
+        false -> |gpio_dev|::GpioDeviceKind::None
+    };
+    |gpio_dev|::create_gpio_state(enabled, kind)
+}
+
+public machine create_cartridge(
+    save_kind: SaveMediaKind,
+    rom_size_bytes: u32,
+    gpio_enabled: bool8
+) -> GbaCartridge
+    reaches none
+{
+    let flash_state: |flash_nand|::GbaFlashState = match save_kind {
+        SaveMediaKind::Flash128 -> |flash_nand|::create_gba_flash_128k(),
+        _ -> |flash_nand|::create_gba_flash_64k()
+    };
+    let eeprom_size: |eeprom|::EepromSizeKind = match save_kind {
+        SaveMediaKind::Eeprom512B -> |eeprom|::EepromSizeKind::Size512B,
+        SaveMediaKind::Eeprom8KB -> |eeprom|::EepromSizeKind::Size8KB,
+        _ -> |eeprom|::EepromSizeKind::AutoDetect
+    };
+    GbaCartridge {
+        seated: rom_size_bytes > 0u32,
+        save_kind: save_kind,
+        flash: flash_state,
+        eeprom: |eeprom|::create_eeprom(eeprom_size),
+        gpio: create_gpio_state(gpio_enabled),
+        rom_size_bytes: rom_size_bytes,
+        unplug_count: 0u32
+    }
+}
+
+public machine init_cartridge(
+    cart: @mutable GbaCartridge,
+    save_kind: SaveMediaKind,
+    rom_size_bytes: u32,
+    gpio_enabled: bool8
+)
+    reaches none
+{
+    let fresh: GbaCartridge = create_cartridge(save_kind, rom_size_bytes, gpio_enabled);
+    cart.seated = fresh.seated;
+    cart.save_kind = fresh.save_kind;
+    cart.flash = fresh.flash;
+    cart.eeprom = fresh.eeprom;
+    cart.gpio = fresh.gpio;
+    cart.rom_size_bytes = fresh.rom_size_bytes;
+    cart.unplug_count = fresh.unplug_count;
+}
+
+public machine seat_cartridge(
+    cart: @mutable GbaCartridge,
+    rom_size_bytes: u32
+)
+    reaches none
+{
+    cart.seated = true;
+    cart.rom_size_bytes = rom_size_bytes;
+}
+
+public machine reinsert_cartridge(
+    cart: @mutable GbaCartridge
+)
+    reaches none
+{
+    cart.seated = cart.rom_size_bytes > 0u32;
+}
+
+public machine set_cartridge_gpio_device(
+    cart: @mutable GbaCartridge,
+    device_kind: GpioDeviceKind
+)
+    reaches none
+{
+    cart.gpio.enabled = device_kind != |gpio_dev|::GpioDeviceKind::None;
+    cart.gpio.device_kind = device_kind;
+}
+
+public machine set_cartridge_solar_level(
+    cart: @mutable GbaCartridge,
+    solar_level: u8
+)
+    reaches none
+{
+    cart.gpio.solar_level = solar_level;
+}
+
+public machine set_cartridge_gyro_z(
+    cart: @mutable GbaCartridge,
+    gyro_z: u16
+)
+    reaches none
+{
+    cart.gpio.gyro_z = gyro_z & 0x0FFFu16;
+}
+
+// Physically yank the Game Pak mid-run: switches cartridge space to authentic
+// multiplexed open-bus values, interrupts any in-flight NOR Flash charge-pump
+// write/erase, and asserts `IRQ_GAMEPAK`.
+public machine unplug_cartridge(
+    cart: @mutable GbaCartridge,
+    save_storage: @mutable [u8],
+    interrupts: @mutable |interrupts|::GbaInterrupts
+)
+    reaches none
+{
+    cart.seated = false;
+    cart.unplug_count = cart.unplug_count +% 1u32;
+    let is_flash: bool8 = (cart.save_kind == SaveMediaKind::Flash64) || (cart.save_kind == SaveMediaKind::Flash128);
+    let _corrupted: bool8 = match is_flash {
+        true -> |flash_nand|::gba_flash_interrupt_power(@mutable cart.flash, save_storage),
+        false -> false
+    };
+    |interrupts|::request_irq(interrupts, |interrupts|::IRQ_GAMEPAK);
+}
+
+// Authentic GBA multiplexed Game Pak open-bus halfword value for unseated or
+// out-of-range ROM reads: low 16 bits of the halfword address `(offset >> 1)`.
+public machine rom_open_bus_halfword(
+    rom_offset: u32
+) -> u16
+    reaches none
+{
+    ((rom_offset >> 1u32) & 0xFFFFu32) as u16
+}
+
+public machine cartridge_read_rom_halfword(
+    cart: @GbaCartridge,
+    rom: @[u8],
+    rom_offset: u32
+) -> u16
+    reaches none
+{
+    let aligned_offset: u32 = rom_offset & 0x01FF_FFFEu32;
+    transition cart.seated {
+        false -> rom_open_bus_halfword(aligned_offset),
+        true -> check_gpio_or_rom(cart, rom, aligned_offset)
+    }
+
+    machine check_gpio_or_rom(
+        cart: @GbaCartridge,
+        rom: @[u8],
+        aligned_offset: u32
+    ) -> u16
+        reaches none
+    {
+        let gpio_readable: bool8 = cart.gpio.enabled && ((cart.gpio.control & 0x0001u16) != 0u16);
+        let is_gpio_addr: bool8 = (aligned_offset == CART_GPIO_DATA_OFFSET) || (aligned_offset == CART_GPIO_DIR_OFFSET) || (aligned_offset == CART_GPIO_CTRL_OFFSET);
+        transition gpio_readable && is_gpio_addr {
+            true -> read_gpio_reg(cart, aligned_offset),
+            false -> read_rom_bytes(rom, aligned_offset)
+        }
+    }
+
+    machine read_gpio_reg(
+        cart: @GbaCartridge,
+        aligned_offset: u32
+    ) -> u16
+        reaches none
+    {
+        transition aligned_offset {
+            0x0000_00C4u32 -> |gpio_dev|::gpio_read_data(@cart.gpio),
+            0x0000_00C6u32 -> cart.gpio.direction & 0x000Fu16,
+            _ -> cart.gpio.control & 0x0001u16
+        }
+    }
+
+    machine read_rom_bytes(
+        rom: @[u8],
+        aligned_offset: u32
+    ) -> u16
+        reaches none
+    {
+        let idx: u64 = aligned_offset as u64;
+        transition rom.length >= 2u64 && idx <= rom.length - 2u64 {
+            true -> load_halfword(rom, idx),
+            false -> rom_open_bus_halfword(aligned_offset)
+        }
+    }
+
+    machine load_halfword(
+        rom: @[u8],
+        idx: u64
+    ) -> u16
+        requires rom.length >= 2u64 && idx <= rom.length - 2u64
+        reaches none
+    {
+        let lo: u16 = rom[idx] as u16;
+        let hi: u16 = rom[idx + 1u64] as u16;
+        lo | (hi << 8u16)
+    }
+}
+
+public machine cartridge_write_rom_halfword(
+    cart: @mutable GbaCartridge,
+    rom_offset: u32,
+    value: u16
+)
+    reaches none
+{
+    let aligned_offset: u32 = rom_offset & 0x01FF_FFFEu32;
+    let is_gpio_addr: bool8 = (aligned_offset == CART_GPIO_DATA_OFFSET) || (aligned_offset == CART_GPIO_DIR_OFFSET) || (aligned_offset == CART_GPIO_CTRL_OFFSET);
+    transition cart.seated && is_gpio_addr {
+        false -> {},
+        true -> enable_and_write_gpio(cart, aligned_offset, value)
+    }
+
+    machine enable_and_write_gpio(
+        cart: @mutable GbaCartridge,
+        aligned_offset: u32,
+        value: u16
+    )
+        reaches none
+    {
+        // Authentic Game Pak PCBs with RTC/Solar/Gyro/Rumble decode 0x0800_00C4..C8;
+        // auto-activate GPIO when a cartridge writes its GPIO ports.
+        match !cart.gpio.enabled {
+            true -> {
+                cart.gpio.enabled = true;
+                match cart.gpio.device_kind == |gpio_dev|::GpioDeviceKind::None {
+                    true -> {
+                        cart.gpio.device_kind = |gpio_dev|::GpioDeviceKind::Rtc;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        write_gpio_reg(cart, aligned_offset, value);
+    }
+
+    machine write_gpio_reg(
+        cart: @mutable GbaCartridge,
+        aligned_offset: u32,
+        value: u16
+    )
+        reaches none
+    {
+        transition aligned_offset {
+            0x0000_00C4u32 -> |gpio_dev|::gpio_write_data(@mutable cart.gpio, value),
+            0x0000_00C6u32 -> write_gpio_dir(cart, value),
+            0x0000_00C8u32 -> write_gpio_ctrl(cart, value),
+            _ -> {}
+        }
+    }
+
+    machine write_gpio_dir(
+        cart: @mutable GbaCartridge,
+        value: u16
+    )
+        reaches none
+    {
+        cart.gpio.direction = value & 0x000Fu16;
+    }
+
+    machine write_gpio_ctrl(
+        cart: @mutable GbaCartridge,
+        value: u16
+    )
+        reaches none
+    {
+        cart.gpio.control = value & 0x0001u16;
+    }
+}
+
+// Read one byte from Game Pak save region (`0x0E00_0000..0x0EFF_FFFF`).
+public machine cartridge_read_save_byte(
+    cart: @mutable GbaCartridge,
+    save_storage: @[u8],
+    offset: u16
+) -> u8
+    reaches none
+{
+    transition cart.seated {
+        false -> 0xFFu8,
+        true -> dispatch_save_read(cart, save_storage, offset)
+    }
+
+    machine dispatch_save_read(
+        cart: @mutable GbaCartridge,
+        save_storage: @[u8],
+        offset: u16
+    ) -> u8
+        reaches none
+    {
+        transition cart.save_kind {
+            SaveMediaKind::Sram -> read_sram(save_storage, (offset & 0x7FFFu16) as u64),
+            SaveMediaKind::Flash64 -> |flash_nand|::gba_flash_read(@mutable cart.flash, save_storage, offset),
+            SaveMediaKind::Flash128 -> |flash_nand|::gba_flash_read(@mutable cart.flash, save_storage, offset),
+            _ -> 0xFFu8
+        }
+    }
+
+    machine read_sram(
+        save_storage: @[u8],
+        idx: u64
+    ) -> u8
+        reaches none
+    {
+        transition idx < save_storage.length {
+            true -> save_storage[idx],
+            false -> 0xFFu8
+        }
+    }
+}
+
+// Write one byte to Game Pak save region (`0x0E00_0000..0x0EFF_FFFF`).
+public machine cartridge_write_save_byte(
+    cart: @mutable GbaCartridge,
+    save_storage: @mutable [u8],
+    offset: u16,
+    value: u8
+)
+    reaches none
+{
+    transition cart.seated {
+        false -> {},
+        true -> dispatch_save_write(cart, save_storage, offset, value)
+    }
+
+    machine dispatch_save_write(
+        cart: @mutable GbaCartridge,
+        save_storage: @mutable [u8],
+        offset: u16,
+        value: u8
+    )
+        reaches none
+    {
+        transition cart.save_kind {
+            SaveMediaKind::Sram -> write_sram(save_storage, (offset & 0x7FFFu16) as u64, value),
+            SaveMediaKind::Flash64 -> write_flash(cart, save_storage, offset, value),
+            SaveMediaKind::Flash128 -> write_flash(cart, save_storage, offset, value),
+            _ -> {}
+        }
+    }
+
+    machine write_flash(
+        cart: @mutable GbaCartridge,
+        save_storage: @mutable [u8],
+        offset: u16,
+        value: u8
+    )
+        reaches none
+    {
+        |flash_nand|::gba_flash_write(@mutable cart.flash, offset, value);
+        // Commit 0xA0 single-byte programs immediately for back-to-back flash write
+        // compatibility (`jsmolka/gba-tests/save/flash*.gba`), while keeping sector
+        // and chip erase (`0x30`/`0x10`) genuinely asynchronous for status polling.
+        match cart.flash.busy_operation == |flash_nand|::GbaFlashBusyOp::ProgrammingByte {
+            true -> {
+                _ = |flash_nand|::gba_flash_finish_operation(@mutable cart.flash, save_storage);
+            },
+            false -> {}
+        };
+    }
+
+    machine write_sram(
+        save_storage: @mutable [u8],
+        idx: u64,
+        value: u8
+    )
+        reaches none
+    {
+        transition idx < save_storage.length {
+            true -> store_sram_byte(save_storage, idx, value),
+            false -> {}
+        }
+    }
+
+    machine store_sram_byte(
+        save_storage: @mutable [u8],
+        idx: u64,
+        value: u8
+    )
+        requires idx < save_storage.length
+        reaches none
+    {
+        save_storage[idx] = value;
+    }
+}
+
+public machine cartridge_configure_eeprom_transfer(
+    cart: @mutable GbaCartridge,
+    transfer_bit_count: u32
+)
+    reaches none
+{
+    transition cart.seated {
+        false -> {},
+        true -> |eeprom|::eeprom_configure_transfer_length(@mutable cart.eeprom, transfer_bit_count)
+    }
+}
+
+public machine cartridge_is_save_busy(
+    cart: @GbaCartridge
+) -> bool8
+    reaches none
+{
+    let flash_busy: bool8 = ((cart.save_kind == SaveMediaKind::Flash64) || (cart.save_kind == SaveMediaKind::Flash128)) && |flash_nand|::gba_flash_is_busy(@cart.flash);
+    let eeprom_busy: bool8 = ((cart.save_kind == SaveMediaKind::Eeprom512B) || (cart.save_kind == SaveMediaKind::Eeprom8KB) || (cart.save_kind == SaveMediaKind::EepromAuto))
+        && (!|eeprom|::eeprom_is_ready(@cart.eeprom));
+    flash_busy || eeprom_busy
+}
+
+public machine cartridge_read_eeprom_bit(
+    cart: @mutable GbaCartridge
+) -> u16
+    reaches none
+{
+    transition cart.seated {
+        false -> 1u16,
+        true -> read_bit(cart)
+    }
+
+    machine read_bit(
+        cart: @mutable GbaCartridge
+    ) -> u16
+        reaches none
+    {
+        (|eeprom|::eeprom_read_bit(@mutable cart.eeprom) as u16) & 1u16
+    }
+}
+
+public machine cartridge_write_eeprom_bit(
+    cart: @mutable GbaCartridge,
+    save_storage: @mutable [u8],
+    bit_value: u16
+)
+    reaches none
+{
+    transition cart.seated {
+        false -> {},
+        true -> |eeprom|::eeprom_write_bit(@mutable cart.eeprom, save_storage, (bit_value & 1u16) as u8)
+    }
+}
+
+public machine cartridge_advance_cycles(
+    cart: @mutable GbaCartridge,
+    save_storage: @mutable [u8],
+    elapsed_cycles: u32
+)
+    reaches none
+{
+    transition cart.seated {
+        false -> {},
+        true -> tick_media(cart, save_storage, elapsed_cycles)
+    }
+
+    machine tick_media(
+        cart: @mutable GbaCartridge,
+        save_storage: @mutable [u8],
+        elapsed_cycles: u32
+    )
+        reaches none
+    {
+        let is_flash: bool8 = (cart.save_kind == SaveMediaKind::Flash64) || (cart.save_kind == SaveMediaKind::Flash128);
+        let _fl: bool8 = match is_flash {
+            true -> |flash_nand|::gba_flash_advance_cycles(@mutable cart.flash, save_storage, elapsed_cycles),
+            false -> false
+        };
+        |eeprom|::eeprom_advance_cycles(@mutable cart.eeprom, elapsed_cycles);
+        match cart.gpio.enabled {
+            true -> |gpio_dev|::advance_gpio_cycles(@mutable cart.gpio, elapsed_cycles),
+            false -> {}
+        };
+    }
+}

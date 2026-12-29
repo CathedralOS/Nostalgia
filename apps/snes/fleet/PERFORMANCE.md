@@ -2,12 +2,45 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Fixed-cartridge storage reads
+
+Compared the same source at `3dbf236` before and after routing quiet direct-map reads to the storage decoder. Both executables used Silicon `caa1140` and the Windows SDK above. Each paired trial ran a single board pinned to logical CPU 6 with the same tape and field count. These are sums across trials. Process CPU time includes startup. The fleet clock measures the timed fields and can include preemption.
+
+| Output | Trials | Fields per build | CPU seconds before / after | Fleet seconds before / after |
+| --- | ---: | ---: | ---: | ---: |
+| Headless | 5 | 8,860 | 9.016 / 8.641 | 10.254 / 9.554 |
+| Rendered in memory | 5 | 8,860 | 15.422 / 15.031 | 17.022 / 16.888 |
+
+Each mode used Super Mario World (USA) twice for 1,250 fields and once for 2,960, plus F-Zero (USA) twice for 1,700. Swap binary order on the second run of each short trial. Set N to 0 or 1 for the output mode.
+
+~~~sh
+build/snes/fleet/omega-program 1 1250 1 1 --render N tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 1 2960 1 1 --render N tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 1 1700 1 1 --render N tests/snes/fleet/mute_city.sgc f-zero.zip
+build/snes/audit/omega-program 8 path-to-library
+~~~
+
+All ten pairs ended with identical slot reports. CPU time fell by 4.2% headless and 2.5% rendered across these samples. Individual wall times varied in both directions. Shared-host single-board results do not establish fleet capacity. The eight-field library audit completed 760 of 763 archives with no differences against the reference path and no stopped executions. Three rejected inputs (Super 8, Tri-Star and a nested collection) produced exit 3. This short check covers initial execution only.
+
 ## Two-thread wall check
 
 The SDL2 wall ran 32 resident consoles with 32 previews, one repeated image and a two-thread cap including the caller. On the shared Windows host, F-Zero reached 17.339 FPS per preview after 1490 warm-up presentations. All 18 measured batches in the one-second sample missed 60 Hz. The p95 batch was 62.20 ms. The hidden accelerated window includes texture upload and presentation without speaker output. Visible compositor behavior and sustained capacity remain unmeasured in this check.
 
 ```sh
 build/snes/wall/omega-program 32 32 1 --threads 2 --offscreen 1490 tests/snes/fleet/mute_city.sgc game.zip
+```
+
+### Starting at the race checkpoint
+
+With `--offscreen-from 1490` the same two-thread configuration executed 1,490 setup fields instead of 47,680. All 32 consoles then ran 28 fields each, including one untimed presentation. The 27 measured batches averaged 26.736 FPS per preview with a 44.75 ms p95 and 27 missed 60 Hz deadlines. The two runs were made under different host loads. The reduction in setup work is exact. The timing difference does not establish a steady-state speedup.
+
+All 32 reports at field 1518 matched one uninterrupted reference run on frame count, PC, master clock, controller polling, audio count, PCM, memory and picture digests. A second run with four boards, two previews and two games crossed two page changes and matched four reference boards at field 333, including both final pictures. When repeating these checks use the reported final field count, which varies with host load.
+
+```sh
+build/snes/wall/omega-program 32 32 1 --threads 2 --offscreen-from 1490 tests/snes/fleet/mute_city.sgc game.zip
+build/snes/fleet/omega-program 1 1518 1 1 --render 1 --reference tests/snes/fleet/mute_city.sgc game.zip
+build/snes/wall/omega-program 4 2 1 --threads 2 --offscreen-from 4 tests/snes/fleet/mute_city.sgc world.zip game.zip
+build/snes/fleet/omega-program 4 333 1 1 --render 4 --reference tests/snes/fleet/mute_city.sgc world.zip game.zip
 ```
 
 ## Short serial active-play controls

@@ -1,0 +1,453 @@
+// Live Tier 2 Native PowerPC Superblock Dispatch Interface (`reaches none`).
+//
+// Bridges `GameCubeConsole` (`PpcCoreState`) and standalone emitted Tier 2 PowerPC
+// superblock modules (`PpcTier2MemState` / `PpcTier2ExitReason`, matching
+// `{silicon_ppc}/tiers/tier2_mem_preamble.omg` 1:1) through a pure, zero-unsafe-global
+// generic capability trait `Tier2Dispatch<HostContext>`.
+//
+// Supported host bindings:
+//   - Pure-Omega / compiled in-process Tier 2 superblocks (Psi + Native parity tests)
+//   - Native `{system}/loader` dynamic Tier 2 packs in `apps/bench` & `apps/headless`
+//   - `NoOpTier2Dispatch` fallback when no Tier 2 pack is loaded
+//
+// Before every dispatch, verifies:
+//   1. `pc` hit in `PpcTier2Table` AND `expected_code_gen_epoch` matches `CodePageTracker`
+//   2. No active MI memory protection (`allow_mem_blocks`)
+//   3. Linear supervisor DBAT coverage over MEM1 (`dbats_cover_mem1_linearly_public`)
+//   4. Bounded iteration budget strictly within the exact event-horizon `safe_cycle_budget`
+//
+// On `MemoryFallback` or `SmcWriteFallback`, bumps SMC page generation if needed and
+// seamlessly falls back to Tier 1 / Tier 0 at the exact faulting PC and cycle count.
+use {silicon_core}/domains.omg as core_domains;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use core/ppc_cache.omg;
+
+// Exact 1:1 ABI match with `{silicon_ppc}/tiers/tier2_mem_preamble.omg`.
+public data PpcTier2PairedSingle [copy] {
+    ps0: f64;
+    ps1: f64;
+}
+
+public data PpcTier2MemState [copy] {
+    gpr: [u32; 32];
+    fpr: [PpcTier2PairedSingle; 32];
+    gqr: [u32; 8];
+    pc: u32;
+    cr: u32;
+    lr: u32;
+    ctr: u32;
+    xer: u32;
+    fpscr: u32;
+    timebase: u64;
+    dec: u32;
+    total_cycles: u64;
+    code_gen_epoch: u32;
+}
+
+public data PpcTier2ExitReason [copy] {
+    case Completed;
+    case BudgetExhausted;
+    case StaleCodeGen;
+    case MemoryFallback(fault_ea: u32);
+    case SmcWriteFallback(write_ea: u32);
+}
+
+public data PpcTier2InvokeRequest [copy] {
+    slot_index: u64;
+    entry_pc: u32;
+    symbol_handle: u64;
+    expected_code_gen_epoch: u32;
+    code_page_start: u32;
+    code_page_end: u32;
+    iteration_budget: u64;
+}
+
+public data PpcTier2StepResult [copy] {
+    case Executed(cycles_executed: u64);
+    case Fallback;
+}
+
+public trait Tier2Dispatch<HostContext> {
+    machine invoke_superblock(
+        host_context: @mutable HostContext,
+        request: PpcTier2InvokeRequest,
+        tier2_state: @mutable PpcTier2MemState,
+        mem1: @mutable [u8]
+    ) -> PpcTier2ExitReason
+        reaches none;
+}
+
+public data NoOpTier2Context [copy] {
+    unused: u8;
+}
+
+public NoOpTier2Dispatch satisfies Tier2Dispatch<NoOpTier2Context> {
+    machine invoke_superblock(
+        host_context: @mutable NoOpTier2Context,
+        request: PpcTier2InvokeRequest,
+        tier2_state: @mutable PpcTier2MemState,
+        mem1: @mutable [u8]
+    ) -> PpcTier2ExitReason
+        reaches none
+    {
+        PpcTier2ExitReason::StaleCodeGen
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bit-Exact `PpcCoreState` <-> `PpcTier2MemState` State Bridge
+// ---------------------------------------------------------------------------
+
+public machine pack_ppc_core_to_tier2(
+    cpu: @|ppc_regs|::PpcCoreState,
+    code_gen_epoch: u32
+) -> PpcTier2MemState
+    reaches none
+{
+    mutable packed: PpcTier2MemState = PpcTier2MemState {
+        gpr: cpu.gpr,
+        gqr: cpu.gqr,
+        pc: cpu.pc,
+        cr: cpu.cr,
+        lr: cpu.lr,
+        ctr: cpu.ctr,
+        xer: cpu.xer,
+        fpscr: cpu.fpscr,
+        timebase: cpu.timebase,
+        dec: cpu.dec,
+        total_cycles: cpu.total_cycles,
+        code_gen_epoch: code_gen_epoch,
+        ..
+    };
+    copy_fprs_to_tier2(@cpu.fpr, @mutable packed.fpr, 0u64);
+    packed
+
+    machine copy_fprs_to_tier2(
+        source_fprs: @[|ppc_regs|::PairedSingleReg; 32],
+        dest_fprs: @mutable [PpcTier2PairedSingle; 32],
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> copy_one(source_fprs, dest_fprs, reg_index)
+        }
+    }
+
+    machine copy_one(
+        source_fprs: @[|ppc_regs|::PairedSingleReg; 32],
+        dest_fprs: @mutable [PpcTier2PairedSingle; 32],
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        dest_fprs[reg_index] = PpcTier2PairedSingle {
+            ps0: source_fprs[reg_index].ps0,
+            ps1: source_fprs[reg_index].ps1
+        };
+        copy_fprs_to_tier2(source_fprs, dest_fprs, reg_index + 1u64);
+    }
+}
+
+public machine unpack_tier2_to_ppc_core(
+    tier2_state: @PpcTier2MemState,
+    cpu: @mutable |ppc_regs|::PpcCoreState
+)
+    reaches none
+{
+    cpu.gpr = tier2_state.gpr;
+    cpu.gqr = tier2_state.gqr;
+    cpu.pc = tier2_state.pc;
+    cpu.cr = tier2_state.cr;
+    cpu.lr = tier2_state.lr;
+    cpu.ctr = tier2_state.ctr;
+    cpu.xer = tier2_state.xer;
+    cpu.fpscr = tier2_state.fpscr;
+    cpu.timebase = tier2_state.timebase;
+    cpu.dec = tier2_state.dec;
+    cpu.total_cycles = tier2_state.total_cycles;
+    copy_fprs_from_tier2(@tier2_state.fpr, @mutable cpu.fpr, 0u64);
+
+    machine copy_fprs_from_tier2(
+        source_fprs: @[PpcTier2PairedSingle; 32],
+        dest_fprs: @mutable [|ppc_regs|::PairedSingleReg; 32],
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> copy_one(source_fprs, dest_fprs, reg_index)
+        }
+    }
+
+    machine copy_one(
+        source_fprs: @[PpcTier2PairedSingle; 32],
+        dest_fprs: @mutable [|ppc_regs|::PairedSingleReg; 32],
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        dest_fprs[reg_index] = |ppc_regs|::PairedSingleReg {
+            ps0: source_fprs[reg_index].ps0,
+            ps1: source_fprs[reg_index].ps1
+        };
+        copy_fprs_from_tier2(source_fprs, dest_fprs, reg_index + 1u64);
+    }
+}
+
+// Compute the exact safe Tier 2 iteration budget guaranteed to never exceed
+// `safe_cycle_budget`: `prologue_cycles + iteration_budget * body_cycles <= safe_cycle_budget`.
+public machine compute_tier2_iteration_budget(
+    slot: |ppc_cache|::PpcTier2Slot,
+    safe_cycle_budget: u64
+) -> u64
+    reaches none
+{
+    let prologue_u64: u64 = slot.prologue_cycles as u64;
+    let body_u64: u64 = slot.body_cycles as u64;
+    let min_required: u64 = prologue_u64 +% body_u64;
+    let fits_one: bool8 = (body_u64 > 0u64) && (min_required >= prologue_u64) && (safe_cycle_budget >= prologue_u64) && (safe_cycle_budget >= min_required);
+    transition fits_one {
+        false -> 0u64,
+        true -> divide_iterations(slot.is_loop_block, safe_cycle_budget - prologue_u64, body_u64)
+    }
+
+    machine divide_iterations(
+        is_loop_block: bool8,
+        remaining_after_prologue: u64,
+        body_cycles: u64
+    ) -> u64
+        requires body_cycles > 0u64
+        reaches none
+    {
+        transition is_loop_block {
+            false -> 1u64,
+            true -> remaining_after_prologue / body_cycles
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guarded Tier 2 Superblock Dispatch with SMC & Event-Horizon Safety
+// ---------------------------------------------------------------------------
+
+public machine try_execute_ppc_tier2<HostContext, const Dispatch: Tier2Dispatch<HostContext>>(
+    cpu: @mutable |ppc_regs|::PpcCoreState,
+    mem1: @mutable [u8],
+    cache: @mutable |ppc_cache|::PpcExecutionCache,
+    tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+    host_context: @mutable HostContext,
+    safe_cycle_budget: u64,
+    allow_mem_blocks: bool8
+) -> PpcTier2StepResult
+    requires safe_cycle_budget in |core_domains|::NonZero
+    ensures true
+    reaches none
+{
+    transition allow_mem_blocks {
+        false -> PpcTier2StepResult::Fallback,
+        true -> check_slot(cpu, mem1, cache, tier2_table, host_context, safe_cycle_budget)
+    }
+
+    machine check_slot(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        host_context: @mutable HostContext,
+        safe_cycle_budget: u64
+    ) -> PpcTier2StepResult
+        requires safe_cycle_budget in |core_domains|::NonZero
+        reaches none
+    {
+        let lookup: |ppc_cache|::PpcTier2LookupResult = |ppc_cache|::lookup_valid_ppc_tier2_slot(@$tier2_table, @$cache, cpu.pc);
+        transition lookup {
+            |ppc_cache|::PpcTier2LookupResult::Miss -> PpcTier2StepResult::Fallback,
+            |ppc_cache|::PpcTier2LookupResult::Stale { slot_index } -> reject_stale(tier2_table, slot_index),
+            |ppc_cache|::PpcTier2LookupResult::Hit { slot_index, slot } ->
+                verify_dbats_and_budget(cpu, mem1, cache, tier2_table, host_context, slot_index, slot, safe_cycle_budget)
+        }
+    }
+
+    machine reject_stale(
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        slot_index: u64
+    ) -> PpcTier2StepResult
+        reaches none
+    {
+        |ppc_cache|::invalidate_ppc_tier2_slot(tier2_table, slot_index);
+        tier2_table.stale_rejections = tier2_table.stale_rejections +% 1u64;
+        PpcTier2StepResult::Fallback
+    }
+
+    machine verify_dbats_and_budget(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        host_context: @mutable HostContext,
+        slot_index: u64,
+        slot: |ppc_cache|::PpcTier2Slot,
+        safe_cycle_budget: u64
+    ) -> PpcTier2StepResult
+        requires safe_cycle_budget in |core_domains|::NonZero
+        reaches none
+    {
+        let iteration_budget: u64 = compute_tier2_iteration_budget(slot, safe_cycle_budget);
+        let linear_ok: bool8 = (iteration_budget > 0u64) && |ppc_cache|::dbats_cover_mem1_linearly_public(@$cpu, mem1.length);
+        transition linear_ok {
+            false -> PpcTier2StepResult::Fallback,
+            true -> dispatch_native(cpu, mem1, cache, tier2_table, host_context, slot_index, slot, safe_cycle_budget, iteration_budget)
+        }
+    }
+
+    machine dispatch_native(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        host_context: @mutable HostContext,
+        slot_index: u64,
+        slot: |ppc_cache|::PpcTier2Slot,
+        safe_cycle_budget: u64,
+        iteration_budget: u64
+    ) -> PpcTier2StepResult
+        requires safe_cycle_budget in |core_domains|::NonZero && iteration_budget > 0u64
+        reaches none
+    {
+        let has_envelope: bool8 = cache.min_compiled_page <= cache.max_compiled_page;
+        let code_page_start: u32 = match has_envelope {
+            true -> cache.min_compiled_page <<% 12u32,
+            false -> 0u32
+        };
+        let code_page_end: u32 = match has_envelope {
+            true -> (cache.max_compiled_page +% 1u32) <<% 12u32,
+            false -> 0u32
+        };
+        let pre_cycles: u64 = cpu.total_cycles;
+        mutable tier2_state: PpcTier2MemState = pack_ppc_core_to_tier2(@$cpu, slot.expected_code_gen_epoch);
+        let request: PpcTier2InvokeRequest = PpcTier2InvokeRequest {
+            slot_index: slot_index,
+            entry_pc: slot.entry_pc,
+            symbol_handle: slot.symbol_handle,
+            expected_code_gen_epoch: slot.expected_code_gen_epoch,
+            code_page_start: code_page_start,
+            code_page_end: code_page_end,
+            iteration_budget: iteration_budget
+        };
+        let exit_reason: PpcTier2ExitReason = Dispatch::invoke_superblock(host_context, request, @mutable tier2_state, mem1);
+        transition exit_reason {
+            PpcTier2ExitReason::StaleCodeGen -> reject_stale(tier2_table, slot_index),
+            PpcTier2ExitReason::Completed -> commit_tier2_exit(cpu, tier2_table, slot_index, @tier2_state, pre_cycles, safe_cycle_budget, false),
+            PpcTier2ExitReason::BudgetExhausted -> commit_tier2_exit(cpu, tier2_table, slot_index, @tier2_state, pre_cycles, safe_cycle_budget, false),
+            PpcTier2ExitReason::MemoryFallback { .. } -> handle_mem_fallback(cpu, tier2_table, slot_index, @tier2_state, pre_cycles, safe_cycle_budget),
+            PpcTier2ExitReason::SmcWriteFallback { write_ea } ->
+                handle_smc_fallback(cpu, cache, tier2_table, slot_index, @tier2_state, pre_cycles, safe_cycle_budget, write_ea)
+        }
+    }
+
+    machine handle_mem_fallback(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        slot_index: u64,
+        tier2_state: @PpcTier2MemState,
+        pre_cycles: u64,
+        safe_cycle_budget: u64
+    ) -> PpcTier2StepResult
+        requires safe_cycle_budget in |core_domains|::NonZero
+        reaches none
+    {
+        tier2_table.mem_fallbacks = tier2_table.mem_fallbacks +% 1u64;
+        commit_tier2_exit(cpu, tier2_table, slot_index, tier2_state, pre_cycles, safe_cycle_budget, true)
+    }
+
+    machine handle_smc_fallback(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        slot_index: u64,
+        tier2_state: @PpcTier2MemState,
+        pre_cycles: u64,
+        safe_cycle_budget: u64,
+        write_ea: u32
+    ) -> PpcTier2StepResult
+        requires safe_cycle_budget in |core_domains|::NonZero
+        reaches none
+    {
+        let phys_offset: u64 = (write_ea & 0x01FF_FFFFu32) as u64;
+        |ppc_cache|::invalidate_ppc_mem1_range(cache, phys_offset, 8u64);
+        |ppc_cache|::invalidate_ppc_tier2_slot(tier2_table, slot_index);
+        tier2_table.smc_invalidations = tier2_table.smc_invalidations +% 1u64;
+        commit_tier2_exit(cpu, tier2_table, slot_index, tier2_state, pre_cycles, safe_cycle_budget, true)
+    }
+
+    machine record_slot_stats(
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        slot_index: u64,
+        cycles_delta: u64,
+        was_fallback: bool8
+    )
+        reaches none
+    {
+        transition slot_index < |ppc_cache|::PPC_TIER2_SLOT_CAPACITY {
+            false -> {},
+            true -> update_slot(tier2_table, slot_index, cycles_delta, was_fallback)
+        }
+
+        machine update_slot(
+            tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+            slot_index: u64,
+            cycles_delta: u64,
+            was_fallback: bool8
+        )
+            requires slot_index < |ppc_cache|::PPC_TIER2_SLOT_CAPACITY
+            reaches none
+        {
+            tier2_table.slots[slot_index].dispatch_count = tier2_table.slots[slot_index].dispatch_count +% 1u64;
+            tier2_table.slots[slot_index].total_cycles_executed = tier2_table.slots[slot_index].total_cycles_executed +% cycles_delta;
+            tier2_table.slots[slot_index].fallback_count = tier2_table.slots[slot_index].fallback_count +% match was_fallback {
+                true -> 1u64,
+                false -> 0u64
+            };
+        }
+    }
+
+    machine commit_tier2_exit(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        slot_index: u64,
+        tier2_state: @PpcTier2MemState,
+        pre_cycles: u64,
+        safe_cycle_budget: u64,
+        was_fallback: bool8
+    ) -> PpcTier2StepResult
+        requires safe_cycle_budget in |core_domains|::NonZero
+        reaches none
+    {
+        unpack_tier2_to_ppc_core(tier2_state, cpu);
+        let cycles_delta: u64 = cpu.total_cycles -% pre_cycles;
+        let valid_delta: bool8 = (cycles_delta > 0u64) && (cycles_delta <= safe_cycle_budget);
+        match valid_delta {
+            true -> {
+                tier2_table.total_dispatches = tier2_table.total_dispatches +% 1u64;
+                tier2_table.total_cycles_executed = tier2_table.total_cycles_executed +% cycles_delta;
+                record_slot_stats(tier2_table, slot_index, cycles_delta, was_fallback);
+            },
+            false -> {}
+        };
+        transition valid_delta {
+            false -> PpcTier2StepResult::Fallback,
+            true -> PpcTier2StepResult::Executed { cycles_executed: cycles_delta }
+        }
+    }
+}

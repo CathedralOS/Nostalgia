@@ -21,14 +21,14 @@ use {silicon_execution}/code_generation.omg;
 use {silicon_execution}/micro_tlb.omg;
 use {silicon_interconnects}/joybus_wire.omg;
 use {silicon_interconnects}/serial_link.omg;
-use apu.omg;
-use cartridge.omg;
-use dma.omg;
-use interrupts.omg;
-use memory_map.omg;
-use ppu.omg;
-use sio.omg;
-use timers.omg;
+use io/apu.omg;
+use io/cartridge.omg;
+use bus/dma.omg;
+use bus/interrupts.omg;
+use bus/memory_map.omg;
+use ppu/ppu.omg;
+use io/sio.omg;
+use bus/timers.omg;
 
 public const KEY_A: u16 = 0x0001u16;
 public const KEY_B: u16 = 0x0002u16;
@@ -101,6 +101,7 @@ data ChainCtx [copy] {
     rom_thumb_fetch: u64;
     rom_seated: bool8;
     gpio_active: bool8;
+    in_bios: bool8;
     last_fetch_pc: u32;
     last_fetch_thumb: bool8;
 }
@@ -771,10 +772,7 @@ GbaFastDataBus<'mem> satisfies |arm32_sb|::FastDataBus<|memory_map|::GbaBus<'mem
         ) -> u32
             reaches none
         {
-            transition ctx.memory.palette_ram.length >= 1024u64 {
-                true -> store_pal32(ctx, (addr & 0x0000_03FCu32) as u64, value),
-                false -> write_slow_32(ctx, addr, value, master_cycle, privilege)
-            }
+            write_slow_32(ctx, addr, value, master_cycle, privilege)
         }
 
         machine store_pal32(
@@ -961,10 +959,7 @@ GbaFastDataBus<'mem> satisfies |arm32_sb|::FastDataBus<|memory_map|::GbaBus<'mem
         ) -> u32
             reaches none
         {
-            transition ctx.memory.palette_ram.length >= 1024u64 {
-                true -> store_pal16(ctx, (addr & 0x0000_03FEu32) as u64, value),
-                false -> write_slow_16(ctx, addr, value, master_cycle, privilege)
-            }
+            write_slow_16(ctx, addr, value, master_cycle, privilege)
         }
 
         machine store_pal16(
@@ -1519,7 +1514,9 @@ machine sync_peripherals<'mem>(
 
     |cartridge|::cartridge_advance_cycles(@mutable view.bus.board.cartridge, @mutable view.bus.memory.save_ram[..], elapsed_for_cart);
 
-    let need_dma: bool8 = ppu_res.dma_triggered || apu_dma_0 || apu_dma_1 || |dma|::has_pending_dma(@view.bus.board.dma);
+    let dma_ready: bool8 = |dma|::tick_dma_startup(@mutable view.bus.board.dma, elapsed_for_cart as u64);
+    let has_ready: bool8 = |dma|::has_ready_dma(@view.bus.board.dma);
+    let need_dma: bool8 = dma_ready || has_ready;
     transition need_dma {
         false -> {},
         true -> run_triggered_dma(view, target_cycle)
@@ -1550,7 +1547,13 @@ machine next_hardware_horizon<'mem>(
         false -> fallback_cycle
     };
     let after_timers: u64 = |timers|::next_timer_overflow_cycle(@view.bus.board.timers, after_ppu);
-    |event_wheel|::next_horizon::<32u64>(@$view.event_wheel, after_timers)
+    let dma_delay: u64 = |dma|::min_pending_dma_delay(@view.bus.board.dma);
+    let dma_due: u64 = view.cpu.total_cycles +% dma_delay;
+    let after_dma: u64 = match (dma_delay > 0u64) && (dma_due < after_timers) {
+        true -> dma_due,
+        false -> after_timers
+    };
+    |event_wheel|::next_horizon::<32u64>(@$view.event_wheel, after_dma)
 }
 
 machine has_per_scanline_dma(
@@ -1586,8 +1589,12 @@ machine next_halted_horizon<'mem>(
         true -> fallback_cycle,
         false -> frame_cap
     };
-    let fine_ppu: bool8 = ((view.bus.board.ppu.dispstat & (|ppu|::DISPSTAT_HBLANK_IRQ | |ppu|::DISPSTAT_VCOUNT_IRQ)) != 0u16) || has_per_scanline_dma(@view.bus.board.dma)
-        || (view.bus.board.ppu.vcount >= |ppu|::SCANLINES_TOTAL) || (view.bus.board.ppu.line_cycle >= |ppu|::CYCLES_PER_SCANLINE) || (view.bus.board.ppu.last_sync_cycle != view.cpu.total_cycles);
+    let per_line_dma: bool8 = has_per_scanline_dma(@view.bus.board.dma);
+    let pending_dma: bool8 = (view.bus.board.dma.channels[0u64].pending_trigger || view.bus.board.dma.channels[1u64].pending_trigger) || (view.bus.board.dma.channels[2u64].pending_trigger
+        || view.bus.board.dma.channels[3u64].pending_trigger);
+    let fine_ppu: bool8 = ((view.bus.board.ppu.dispstat & (|ppu|::DISPSTAT_HBLANK_IRQ | |ppu|::DISPSTAT_VCOUNT_IRQ)) != 0u16) || per_line_dma
+        || pending_dma || (view.bus.board.ppu.vcount >= |ppu|::SCANLINES_TOTAL) || (view.bus.board.ppu.line_cycle >= |ppu|::CYCLES_PER_SCANLINE)
+        || (view.bus.board.ppu.last_sync_cycle != view.cpu.total_cycles);
     transition fine_ppu {
         true -> next_hardware_horizon(view, capped_fallback),
         false -> compute_coarse(view, capped_fallback)
@@ -1994,7 +2001,8 @@ machine run_view_cycles_with_cache<'mem>(
     {
         let fiq_pending: bool8 = irq_lines.fiq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_F) == 0u32);
         let irq_pending: bool8 = irq_lines.irq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_I) == 0u32);
-        let can_chain: bool8 = (!view.cpu.halted) && (!fiq_pending) && (!irq_pending);
+        let pending_dma: bool8 = |dma|::has_pending_dma(@view.bus.board.dma);
+        let can_chain: bool8 = (!view.cpu.halted) && (!fiq_pending) && (!irq_pending) && (!pending_dma);
         transition can_chain {
             false -> step_tier0_in_batch(view, cache, cp15, horizon, irq_lines, remaining_steps),
             true -> enter_fast_chain(view, cache, cp15, horizon, irq_lines, remaining_steps)
@@ -2014,6 +2022,9 @@ machine run_view_cycles_with_cache<'mem>(
         terminates by remaining_steps
         reaches none
     {
+        let entry_pc: u32 = view.cpu.gpr[15u64];
+        view.bus.board.cpu_pc = entry_pc;
+        view.bus.board.cpu_thumb = |arm_regs|::is_thumb_mode(view.cpu.cpsr);
         mutable ctx: ChainCtx = ChainCtx {
             horizon: horizon,
             rom_gen: |code_generation|::current_page_generation::<73u64>(@view.bus.board.code_pages, |memory_map|::ROM_CODE_PAGE_INDEX),
@@ -2021,7 +2032,8 @@ machine run_view_cycles_with_cache<'mem>(
             rom_thumb_fetch: (view.bus.board.rom_wait_n16[0u64] +% 1u32) as u64,
             rom_seated: view.bus.board.cartridge.seated,
             gpio_active: view.bus.board.cartridge.gpio.enabled && ((view.bus.board.cartridge.gpio.control & 0x0001u16) != 0u16),
-            last_fetch_pc: 0u32,
+            in_bios: (entry_pc >= 0x0000_01A0u32) && (entry_pc < 0x0000_4000u32) && (view.bus.memory.bios.length >= 0x4000u64),
+            last_fetch_pc: 0xFFFF_FFFFu32,
             last_fetch_thumb: false
         };
         let cout: ChainOutcome = chain_fast_blocks(view, cache, @mutable ctx, remaining_steps);
@@ -2057,10 +2069,42 @@ machine run_view_cycles_with_cache<'mem>(
         view.cpu.open_bus_storm_counter = 0u32;
         let fpc: u32 = ctx.last_fetch_pc;
         let fthumb: bool8 = ctx.last_fetch_thumb;
-        ctx.last_fetch_pc = 0u32;
-        transition fpc >= 0x0200_0000u32 {
-            false -> {},
-            true -> refresh_open_bus(view, fpc, fthumb)
+        ctx.last_fetch_pc = 0xFFFF_FFFFu32;
+        transition {
+            (fpc == 0u32) || (fpc == 0xFFFF_FFFFu32) -> {},
+            ctx.in_bios && (fpc >= 0x0000_01A0u32) && (fpc < 0x0000_4000u32) -> set_latch_bios_32(view, (fpc & 0x3FFCu32) as u64),
+            fpc >= 0x0200_0000u32 -> refresh_open_bus(view, fpc, fthumb),
+            _ -> {}
+        }
+
+        machine set_latch_bios_32(
+            view: @mutable GbaRunView<'mem>,
+            off: u64
+        )
+            requires off <= 0x3FFCu64
+            reaches none
+        {
+            let latch_off: u64 = match off <= 0x3FF4u64 {
+                true -> off + 8u64,
+                false -> off
+            };
+            transition view.bus.memory.bios.length >= 0x4000u64 {
+                true -> apply_bios_latch(view, off, latch_off),
+                false -> {}
+            }
+        }
+
+        machine apply_bios_latch(
+            view: @mutable GbaRunView<'mem>,
+            off: u64,
+            latch_off: u64
+        )
+            requires view.bus.memory.bios.length >= 0x4000u64 && off <= 0x3FFCu64 && latch_off <= 0x3FFCu64
+            reaches none
+        {
+            let word: u32 = read_slice_u32_le(view.bus.memory.bios, off);
+            view.bus.board.bios_latch = read_slice_u32_le(view.bus.memory.bios, latch_off);
+            view.bus.board.open_bus_latch = word;
         }
 
         machine refresh_open_bus(
@@ -2235,13 +2279,14 @@ machine run_view_cycles_with_cache<'mem>(
         let pc: u32 = view.cpu.gpr[15u64];
         let is_thumb: bool8 = |arm_regs|::is_thumb_mode(view.cpu.cpsr);
         let region: u32 = pc >> 24u32;
+        let is_bios: bool8 = ctx.in_bios && (!is_thumb) && (pc >= 0x0000_01A0u32) && (pc < 0x0000_4000u32);
         let is_ws0: bool8 = (region == 0x08u32) || (region == 0x09u32);
         let is_iwram: bool8 = region == 0x03u32;
         let is_ewram: bool8 = region == 0x02u32;
         let is_ws12: bool8 = (region >= 0x0Au32) && (region <= 0x0Du32);
         let gpio_blocking: bool8 = ctx.gpio_active && ((pc & 0x01FF_FFFFu32) < 0x100u32);
         let rom_ok: bool8 = (is_ws0 || is_ws12) && ctx.rom_seated && (!gpio_blocking);
-        let eligible: bool8 = rom_ok || is_iwram || is_ewram;
+        let eligible: bool8 = is_bios || ((!ctx.in_bios) && (rom_ok || is_iwram || is_ewram));
         transition {
             !eligible -> ChainOutcome {
                     remaining_steps: remaining_steps,
@@ -2282,7 +2327,7 @@ machine run_view_cycles_with_cache<'mem>(
         let fetch_cycles: u64 = match is_ws0 {
             true -> ctx.rom_arm_fetch,
             false ->
-                match is_iwram {
+                match is_iwram || (region == 0x00u32) {
                     true -> 1u64,
                     false ->
                         match is_ewram {
@@ -2291,7 +2336,7 @@ machine run_view_cycles_with_cache<'mem>(
                         }
                 }
         };
-        let cur_gen: u32 = match is_ws0 {
+        let cur_gen: u32 = match is_ws0 || (region == 0x00u32) {
             true -> ctx.rom_gen,
             false -> |code_generation|::current_page_generation::<73u64>(@view.bus.board.code_pages, page_index)
         };
@@ -2330,6 +2375,7 @@ machine run_view_cycles_with_cache<'mem>(
         };
         mutable arm_buf: ArmLiftBuffer = ArmLiftBuffer { .. };
         let count: u64 = match region {
+            0x00u32 -> extract_arm32_words(view.bus.memory.bios, (pc & 0x3FFCu32) as u64, lift_limit, @mutable arm_buf),
             0x02u32 -> extract_arm32_words(view.bus.memory.ewram[..], (pc & 0x0003_FFFFu32) as u64, lift_limit, @mutable arm_buf),
             0x03u32 -> extract_arm32_words(view.bus.memory.iwram[..], (pc & 0x0000_7FFFu32) as u64, lift_limit, @mutable arm_buf),
             _ -> extract_arm32_words(view.bus.memory.rom, (pc & 0x01FF_FFFFu32) as u64, lift_limit, @mutable arm_buf)
@@ -2894,7 +2940,12 @@ machine run_view_cycles_with_cache<'mem>(
         reaches none
     {
         let word: u32 = read_slice_u32_le(view.bus.memory.bios, off);
-        view.bus.board.bios_latch = word;
+        let latch_off: u64 = match off <= 0x3FF4u64 {
+            true -> off + 8u64,
+            false -> off
+        };
+        let latch_word: u32 = read_slice_u32_le(view.bus.memory.bios, latch_off);
+        view.bus.board.bios_latch = latch_word;
         view.bus.board.open_bus_latch = word;
         view.cpu.open_bus_storm_counter = 0u32;
         |executor|::execute_arm32_instruction::<|memory_map|::GbaBus<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
