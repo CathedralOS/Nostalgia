@@ -179,7 +179,7 @@ The [channel-zero front end](core/nv2a/pgraph.omg) accepts a 4 KiB RAMHT at PRAM
 
 Enable PGRAPH context validity (`CTX_CONTROL = 0x10000`), PGRAPH FIFO access and CACHE1 PULL0 access to drain the cache. The model advances CACHE1 GET by four per completed method, using a 256-position counter over 128 physical slots. [Nouveau advances GET in four-byte steps](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/engine/fifo/nv04.c#L292-L319). The exact wrap point and service rate still need Xbox hardware confirmation.
 
-SET_OBJECT selects a graphics context for one of eight subchannels. ENGINE, PULL1 and the five CTX_CACHE banks expose the binding. The graphics classes are NV062 CONTEXT_SURFACES_2D, NV09F IMAGE_BLIT and the color-clear and immediate triangle subsets of NV097 KELVIN_PRIMITIVE. NV062 methods `0x300` through `0x30C` set the shared surface format, source and destination pitches and offsets. The board retains a stalled entry and records the reason in `xbox.master.fifo.graph.stop` until a dispatch succeeds. This diagnostic belongs to the emulator. No guest interrupt is synthesized. Other classes remain unsupported.
+SET_OBJECT selects a graphics context for one of eight subchannels. ENGINE, PULL1 and the five CTX_CACHE banks expose the binding. The graphics classes are NV062 CONTEXT_SURFACES_2D, NV09F IMAGE_BLIT and the color-clear and triangle subsets of NV097 KELVIN_PRIMITIVE. NV062 methods `0x300` through `0x30C` set the shared surface format, source and destination pitches and offsets. The board retains a stalled entry and records the reason in `xbox.master.fifo.graph.stop` until a dispatch succeeds. This diagnostic belongs to the emulator. No guest interrupt is synthesized. Other classes remain unsupported.
 
 [Pull tests](tests/pull.omg) exercise an x86 guest that submits five methods on subchannel 3 and reads back GET, class, engine and empty status across split execution. Further tests check failed bindings, an unknown method, a blocked full cache and slot reuse across wrap. See the [xemu puller](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pfifo.c#L142-L221), [context cache and NV062 methods](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L649-L758) and [class definitions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L776-L807).
 
@@ -214,6 +214,21 @@ The [hardware register definitions](https://github.com/xemu-project/xemu/blob/ma
 The synthetic pipeline assumes screen-space positions and direct diffuse output. It omits transforms, shader execution, combiner programming, culling, depth, texturing and blending. Integer pixel centers and top-left ownership follow the [Direct3D rasterization convention](https://learn.microsoft.com/en-us/windows/win32/direct3d9/rasterization-rules). Signed edge functions normalize winding. The model interpolates RGBA using integer barycentric weights and rounds each channel to nearest with ties up. Pixel rules, rounding and timing await hardware comparison.
 
 The clipped bounding box must fit writable DMA, RAM and caller backing before the first sample. This conservative check includes uncovered corners. Degenerate and fully clipped primitives produce no stores. The third vertex holds the FIFO head for one eligible tick per bounding-box sample. Unsupported setup, incomplete groups at END and invalid targets retain the failing entry with a diagnostic. [Tests](tests/triangle.omg) check both windings, a shared diagonal, signed clipping, empty primitives, pitch padding and recovery after extending a short DMA object.
+
+### NV097 vertex arrays
+
+[Vertex fetching](core/nv2a/vertex_arrays.omg) feeds the same screen-space triangle pipeline. The supported method fields follow [nxdk](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h#L477-L511) and [NV2A definitions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h). The [xemu method handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2254-L2303) and [vertex formats](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/gl/vertex.c) inform object selection, byte order and stride.
+
+| Method | Supported values |
+| --- | --- |
+| `0x019C` and `0x01A0` SET_CONTEXT_DMA_VERTEX_A/B | Handles for readable linear local DMA objects |
+| `0x1720` and `0x172C` SET_VERTEX_DATA_ARRAY_OFFSET | Bit 31 selects B instead of A. Low 31 bits are a byte offset into the selected object. |
+| `0x1760` and `0x176C` SET_VERTEX_DATA_ARRAY_FORMAT | Bits 31–8 give byte stride, zero repeats one item. Slot 0 takes `0x25` for two signed shorts. Slot 3 takes `0x40` for D3D BGRA bytes or `0x44` for OpenGL RGBA bytes. |
+| `0x1810` DRAW_ARRAYS | First index in the low 24 bits, vertex count minus one in the high byte. Issue inside TRIANGLES. Successive packets may continue an incomplete triangle. |
+
+This subset requires both attributes, aligned four-byte reads and strides, and a last index at most 65,535. These are implementation limits. At DRAW_ARRAYS the board resolves both streams and checks their entire ranges against object limits and physical backing before accepting any vertex. Each eligible tick then reads one vertex from live RAM or advances a pending triangle by one sample. The FIFO head stays on the draw until the final vertex and its raster work complete. Timing is deterministic and uncalibrated. Indexed draws, floating-point attributes and programmable transforms remain unsupported.
+
+The [guest replay](../../apps/xbox_probe/array_guest.omg) draws two triangles from interleaved, padded records through separate DMA contexts. [Board tests](tests/triangle.omg) also cover zero stride, split packets and rejected offsets, ranges and permissions.
 
 ## Verification
 
