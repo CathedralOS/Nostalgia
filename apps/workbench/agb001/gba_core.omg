@@ -11,15 +11,20 @@
 use {nostalgia_gba_core}/io/apu.omg;
 use {nostalgia_gba_core}/bios/bios.omg as clean_bios;
 use {nostalgia_gba_core}/io/cartridge.omg;
+use {nostalgia_gba_core}/io/gpio_rtc.omg;
+use {nostalgia_gba_core}/io/sio.omg;
 use {nostalgia_gba_core}/console.omg as gba_console;
 use {nostalgia_gba_core}/bus/interrupts.omg;
 use {nostalgia_gba_core}/bus/memory_map.omg;
 use {nostalgia_gba_core}/ppu/ppu.omg;
 use {fabrica_design}/socket.omg;
+use {omega}/language/core/collections/slice.omg;
 use {silicon_arm}/registers.omg as arm_regs;
 use {silicon_core}/fault.omg;
 use {silicon_execution}/micro_tlb.omg;
+use {silicon_interconnects}/serial_link.omg;
 use demo_rom.omg as demo;
+use savestate_codec.omg as state_codec;
 
 public const GBA_SCREEN_WIDTH: u32 = |ppu|::GBA_SCREEN_WIDTH;
 public const GBA_SCREEN_HEIGHT: u32 = |ppu|::GBA_SCREEN_HEIGHT;
@@ -103,6 +108,7 @@ public data GbaHost {
     framebuffer_hash: u64;
     fault_count: u32;
     unplug_count: u32;
+    custom_bios: bool8;
     console: |gba_console|::GbaConsoleState;
 }
 
@@ -772,6 +778,7 @@ public machine create_host(
         framebuffer_hash: 0u64,
         fault_count: 0u32,
         unplug_count: 0u32,
+        custom_bios: false,
         console: |gba_console|::create_gba_console_state(|cartridge|::SaveMediaKind::None, 0u32, 0u32, |fault|::FaultPolicy::HaltOnFatalCrash),
         ..
     }
@@ -1158,7 +1165,12 @@ public machine load_rom(
         requires n > 0u64 && n <= mem.rom.length
         reaches none
     {
-        _ = |clean_bios|::generate_cleanroom_gba_bios(@mutable mem.bios[..]);
+        match host.custom_bios {
+            true -> {},
+            false -> {
+                _ = |clean_bios|::generate_cleanroom_gba_bios(@mutable mem.bios[..]);
+            }
+        };
         boot_with_slices(mem.bios[..], @mem.rom[0u64..n], @mutable mem.ram, host)
     }
 }
@@ -1345,4 +1357,232 @@ public machine framebuffer_u16<'a>(
     reaches none
 {
     @mem.ram.framebuffer[..]
+}
+
+// ============================================================================
+// Pillar 4: Savestates (`NGBAST01`), User-Local BIOS, GPIO Peripherals & Link
+// ============================================================================
+
+public machine save_state(
+    mem: @GbaMemory,
+    host: @GbaHost,
+    out: @mutable [u8]
+) -> u32
+    reaches none
+{
+    |state_codec|::encode_gba_state(@host.console, @mem.ram, out)
+}
+
+public machine load_state(
+    mem: @mutable GbaMemory,
+    host: @mutable GbaHost,
+    snapshot: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = |state_codec|::decode_gba_state(@mutable host.console, @mutable mem.ram, snapshot);
+    match ok {
+        true -> {
+            let rom_view: @[u8] = clamp_rom_slice(@mem.rom[..], host.rom_len);
+            sync_host_telemetry(host, rom_view, @mem.ram.framebuffer[..], host.console.cpu.total_cycles, |fault|::StepDisposition::Completed);
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine install_custom_bios(
+    mem: @mutable GbaMemory,
+    host: @mutable GbaHost,
+    bios_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match bios_bytes.length == 16384u64 {
+        false -> false,
+        true -> {
+            _ = |slice|::copy_range::<u8>(bios_bytes, @mutable mem.bios[..], 0u64, 0u64, 16384u64);
+            host.custom_bios = true;
+            reset(mem, host);
+            true
+        }
+    };
+    ok
+}
+
+public machine reset_clean_bios(
+    mem: @mutable GbaMemory,
+    host: @mutable GbaHost
+) -> bool8
+    reaches none
+{
+    _ = |clean_bios|::generate_cleanroom_gba_bios(@mutable mem.bios[..]);
+    host.custom_bios = false;
+    reset(mem, host);
+    true
+}
+
+public machine set_solar_level(
+    host: @mutable GbaHost,
+    level: u32
+)
+    reaches none
+{
+    let clamped: u8 = match level <= 255u32 {
+        true -> level as u8,
+        false -> 255u8
+    };
+    host.console.board.cartridge.gpio.solar_level = clamped;
+    match level > 0u32 {
+        true -> {
+            host.console.board.cartridge.gpio.enabled = true;
+            let k: |gpio_rtc|::GpioDeviceKind = host.console.board.cartridge.gpio.device_kind;
+            match (k == |gpio_rtc|::GpioDeviceKind::None) || (k == |gpio_rtc|::GpioDeviceKind::Rtc) {
+                true -> {
+                    host.console.board.cartridge.gpio.device_kind = |gpio_rtc|::GpioDeviceKind::RtcAndSolar;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine set_gyro_tilt(
+    host: @mutable GbaHost,
+    rate: i32
+)
+    reaches none
+{
+    let clamped: i32 = match {
+        rate < -2048 -> -2048,
+        rate > 2048 -> 2048,
+        _ -> rate
+    };
+    let raw_gyro: i32 = 1728 +% clamped;
+    let adc_gyro: u16 = match raw_gyro < 0 {
+        true -> 0u16,
+        false -> raw_gyro as u16
+    };
+    let raw_tilt: i32 = 928 +% (clamped / 4);
+    let adc_tilt: u16 = match {
+        raw_tilt < 0 -> 0u16,
+        raw_tilt > 1023 -> 1023u16,
+        _ -> raw_tilt as u16
+    };
+    host.console.board.cartridge.gpio.gyro_z = adc_gyro;
+    host.console.board.cartridge.gpio.tilt_x = adc_tilt;
+    match clamped != 0 {
+        true -> {
+            host.console.board.cartridge.gpio.enabled = true;
+            let k: |gpio_rtc|::GpioDeviceKind = host.console.board.cartridge.gpio.device_kind;
+            match (k == |gpio_rtc|::GpioDeviceKind::None) || (k == |gpio_rtc|::GpioDeviceKind::RumbleOnly) {
+                true -> {
+                    host.console.board.cartridge.gpio.device_kind = |gpio_rtc|::GpioDeviceKind::GyroAndRumble;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine get_rumble_active(
+    host: @GbaHost
+) -> u32
+    reaches none
+{
+    transition host.console.board.cartridge.gpio.rumble_active {
+        true -> 1u32,
+        false -> 0u32
+    }
+}
+
+public machine link_set_peer(
+    host: @mutable GbaHost,
+    player_id: u32,
+    connected: u32
+)
+    reaches none
+{
+    let pid: u32 = player_id & 3u32;
+    let slot: u64 = pid as u64;
+    host.console.board.sio.slot_index = slot;
+    let base: u16 = host.console.board.sio.siocnt & 0xFFC3u16;
+    match connected != 0u32 {
+        true -> {
+            let si_bit: u16 = match pid == 0u32 {
+                true -> 0u16,
+                false -> 0x0004u16
+            };
+            let sd_bit: u16 = 0x0008u16;
+            let id_bits: u16 = ((pid as u16) & 3u16) <<% 4u16;
+            host.console.board.sio.siocnt = base | si_bit | sd_bit | id_bits;
+            host.console.board.sio.link_bus.slots[slot].contact = |serial_link|::ContactState::Connected;
+        },
+        false -> {
+            host.console.board.sio.siocnt = base;
+            host.console.board.sio.link_bus.slots[slot].contact = |serial_link|::ContactState::Disconnected;
+        }
+    };
+}
+
+public machine link_poll_tx(
+    host: @GbaHost,
+    last_tx_count: @mutable u64
+) -> u64
+    reaches none
+{
+    let sio: @|sio|::GbaSio = @host.console.board.sio;
+    let is_multi: bool8 = ((sio.rcnt & 0x8000u16) == 0u16) && ((sio.siocnt & 0x3000u16) == 0x2000u16);
+    let start_bit: bool8 = (sio.siocnt & |sio|::SIOCNT_START_BUSY) != 0u16;
+    let new_xfer: bool8 = sio.link_bus.transfer_count != $last_tx_count;
+    let active: bool8 = (is_multi && start_bit) || new_xfer;
+    match active {
+        true -> {
+            $last_tx_count = sio.link_bus.transfer_count;
+        },
+        false -> {}
+    };
+    let send_word: u64 = sio.siomlt_send as u64;
+    transition active {
+        true -> (1u64 << 32u64) | ((sio.siocnt as u64) << 16u64) | send_word,
+        false -> send_word
+    }
+}
+
+public machine link_complete(
+    host: @mutable GbaHost,
+    player_id: u32,
+    d0: u32,
+    d1: u32,
+    d2: u32,
+    d3: u32,
+    last_tx_count: @mutable u64
+)
+    reaches none
+{
+    let pid: u32 = player_id & 3u32;
+    host.console.board.sio.siomulti[0u64] = (d0 & 0xFFFFu32) as u16;
+    host.console.board.sio.siomulti[1u64] = (d1 & 0xFFFFu32) as u16;
+    host.console.board.sio.siomulti[2u64] = (d2 & 0xFFFFu32) as u16;
+    host.console.board.sio.siomulti[3u64] = (d3 & 0xFFFFu32) as u16;
+    host.console.board.sio.slot_index = pid as u64;
+    let si_bit: u16 = match pid == 0u32 {
+        true -> 0u16,
+        false -> 0x0004u16
+    };
+    let sd_bit: u16 = 0x0008u16;
+    let id_bits: u16 = ((pid as u16) & 3u16) <<% 4u16;
+    let cleared: u16 = host.console.board.sio.siocnt & (0xFFFFu16 ^ (|sio|::SIOCNT_START_BUSY | |sio|::SIOCNT_ERROR_FLAG | 0x003Cu16));
+    let updated: u16 = cleared | si_bit | sd_bit | id_bits;
+    host.console.board.sio.siocnt = updated;
+    match (updated & |sio|::SIOCNT_IRQ_ENABLE) != 0u16 {
+        true -> {
+            |interrupts|::request_irq(@mutable host.console.board.interrupts, |interrupts|::IRQ_SIO);
+            host.console.board.horizon_invalidated = true;
+        },
+        false -> {}
+    };
+    $last_tx_count = host.console.board.sio.link_bus.transfer_count;
 }
