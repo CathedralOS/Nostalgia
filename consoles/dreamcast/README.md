@@ -40,8 +40,8 @@ R6 must be zero. The following R7 selectors operate on one outstanding request.
 | Selector | Behavior |
 | --- | --- |
 | 3 | Initialize the request server, clearing the request ID, status and drive-ready flag. |
-| 0 | Submit drive initialization (R4 = 24), GETTOC2 (19), DMAREAD (17) or PIOREAD_STREAM_EX (39). Return a positive request ID in R0, or zero while busy. |
-| 2 | Run the server. A pending command needs caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag. GETTOC2 and DMAREAD report completion only after writing guest RAM. |
+| 0 | Submit drive initialization (R4 = 24), GETTOC2 (19), DMAREAD (17), PIOREAD_STREAM_EX (39) or GET_VERS (40). Return a positive request ID in R0, or zero while busy. |
+| 2 | Run the server. Disc commands need caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag. GETTOC2, DMAREAD and GET_VERS report completion only after writing guest RAM. |
 | 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1), complete (2) or streaming (3). A matching completion is consumed once. |
 | 4 | With a mounted table and data sector, write the modeled drive state (standby 2 or busy 0) and GD-ROM type (0x80) at R4. Return zero in R0. Available before server initialization. |
 | 11 | Set the PIO callback address from R4 and its argument from R5. An address of zero disables it. |
@@ -49,6 +49,8 @@ R6 must be zero. The following R7 selectors operate on one outstanding request.
 | 13 | Query the active PIO stream in R4 and write its remaining byte count at R5. |
 
 The four status words hold two error codes, user-sector bytes and ATA wait. A matching DMAREAD reports bytes at completion. A matching PIO stream reports its cumulative bytes. GETTOC2 and both reads require a ready drive and a mounted [track table](core/gd_toc.omg) in `dc.services.toc`. Keep the mounted disc fixed during execution.
+
+For [GET_VERS](core/gd_version.omg), R5 points to a word holding a byte buffer address. The initialized server captures that address at submission. Selector 2 writes the 27 ASCII bytes of `GDC Version 1.10 1999-03-31` followed by byte `0x02`, without a NUL terminator. This fixed driver profile is independent of mounted media. It reports zero user-sector bytes and issues no DMA interrupt. The destination may be unaligned. A missing, protected or unbacked page leaves the buffer and queued request intact for retry. The [guest tests](tests/gd_service.omg) poll the request before and after completion and place the final byte on a separate page.
 
 For GETTOC2, R5 points to two little-endian words holding the area (0 low density or 1 high density) and output pointer. The server writes 408 bytes. The first 99 words retain the original track numbers, with unused slots filled with ones. Data and audio tracks use control 4 and 0 respectively, ADR 1 and a 24-bit absolute frame address. The final three words describe the first track, last track and exclusive lead-out of that area.
 
