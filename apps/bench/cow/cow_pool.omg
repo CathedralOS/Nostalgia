@@ -1,0 +1,814 @@
+// Shared Read-Only Disc/DOL Boot Template & Per-Instance Private Dirty MEM1
+// Copy-on-Write Pool (`cow_pool.omg`).
+//
+// Owns:
+//   - Immutable `STLCOW01` packed boot template wire format & parser.
+//   - Per-instance private demand-paged MEM1 hydration (`hydrate_instance_from_template`).
+//   - Deterministic FNV-1a architectural state checksum (`compute_instance_checksum`).
+//   - Synthetic PowerPC 750 (Gekko) `.dol` template generator (`build_synthetic_dol_template`).
+//   - Bounded file readers (`read_file_exact_at`, `read_whole_file_bounded`).
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use {system}/filesystem/filesystem.omg;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {nostalgia_console_gamecube}/console.omg as gc_console;
+use {nostalgia_console_gamecube}/dol_loader.omg;
+
+public const TEMPLATE_HEADER_SIZE: u64 = 0x0800u64;
+public const TEMPLATE_DISC_HDR_OFFSET: u64 = 0x0040u64;
+public const TEMPLATE_MAGIC_0: u8 = 0x53u8; // 'S'
+public const TEMPLATE_MAGIC_1: u8 = 0x54u8; // 'T'
+public const TEMPLATE_MAGIC_2: u8 = 0x4Cu8; // 'L'
+public const TEMPLATE_MAGIC_3: u8 = 0x43u8; // 'C'
+public const TEMPLATE_MAGIC_4: u8 = 0x4Fu8; // 'O'
+public const TEMPLATE_MAGIC_5: u8 = 0x57u8; // 'W'
+public const TEMPLATE_MAGIC_6: u8 = 0x30u8; // '0'
+public const TEMPLATE_MAGIC_7: u8 = 0x31u8; // '1'
+
+public const MAX_TEMPLATE_FST_BYTES: u64 = 0x0040_0000u64;
+public const MAX_TEMPLATE_DOL_BYTES: u64 = 0x0100_0000u64;
+public const MAX_TEMPLATE_TOTAL_BYTES: u64 = 0x0148_2000u64;
+const FILE_READ_CHUNK_BYTES: u64 = 0x0001_0000u64;
+const FNV1A_OFFSET_BASIS_64: u64 = 0xCBF2_9CE4_8422_2325u64;
+const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01B3u64;
+
+public data TemplateMetadata [copy] {
+    valid: bool8;
+    bi2_offset: u64;
+    bi2_length: u64;
+    fst_offset: u64;
+    fst_length: u64;
+    dol_offset: u64;
+    dol_length: u64;
+    total_bytes: u64;
+    entry_point: u32;
+    text_bytes: u64;
+    data_bytes: u64;
+    bss_bytes: u64;
+    is_rvz: bool8;
+}
+
+public data TemplateHydrateResult [copy] {
+    loaded: bool8;
+    entry_point: u32;
+    initialized_bytes: u64;
+    touched_pages_estimate: u64;
+}
+
+public machine write_le_u64_checked(
+    buffer: @mutable [u8],
+    offset: u64,
+    value: u64
+)
+    reaches none
+{
+    let fits: bool8 = (buffer.length >= 8u64) && (offset <= buffer.length - 8u64);
+    transition fits {
+        false -> {},
+        true -> store_word(buffer, offset, value)
+    }
+
+    machine store_word(
+        buffer: @mutable [u8],
+        offset: u64,
+        value: u64
+    )
+        requires buffer.length >= 8u64 && offset <= buffer.length - 8u64
+        reaches none
+    {
+        buffer[offset] = (value & 0xFFu64) as u8;
+        buffer[offset + 1u64] = ((value >> 8u64) & 0xFFu64) as u8;
+        buffer[offset + 2u64] = ((value >> 16u64) & 0xFFu64) as u8;
+        buffer[offset + 3u64] = ((value >> 24u64) & 0xFFu64) as u8;
+        buffer[offset + 4u64] = ((value >> 32u64) & 0xFFu64) as u8;
+        buffer[offset + 5u64] = ((value >> 40u64) & 0xFFu64) as u8;
+        buffer[offset + 6u64] = ((value >> 48u64) & 0xFFu64) as u8;
+        buffer[offset + 7u64] = ((value >> 56u64) & 0xFFu64) as u8;
+    }
+}
+
+public machine read_le_u64_checked(
+    buffer: @[u8],
+    offset: u64
+) -> u64
+    reaches none
+{
+    let fits: bool8 = (buffer.length >= 8u64) && (offset <= buffer.length - 8u64);
+    transition fits {
+        false -> 0u64,
+        true -> load_word(buffer, offset)
+    }
+
+    machine load_word(
+        buffer: @[u8],
+        offset: u64
+    ) -> u64
+        requires buffer.length >= 8u64 && offset <= buffer.length - 8u64
+        reaches none
+    {
+        let byte0: u64 = buffer[offset] as u64;
+        let byte1: u64 = (buffer[offset + 1u64] as u64) <<% 8u64;
+        let byte2: u64 = (buffer[offset + 2u64] as u64) <<% 16u64;
+        let byte3: u64 = (buffer[offset + 3u64] as u64) <<% 24u64;
+        let byte4: u64 = (buffer[offset + 4u64] as u64) <<% 32u64;
+        let byte5: u64 = (buffer[offset + 5u64] as u64) <<% 40u64;
+        let byte6: u64 = (buffer[offset + 6u64] as u64) <<% 48u64;
+        let byte7: u64 = (buffer[offset + 7u64] as u64) <<% 56u64;
+        byte0 | byte1 | byte2 | byte3 | byte4 | byte5 | byte6 | byte7
+    }
+}
+
+public machine write_be_u32_checked(
+    buffer: @mutable [u8],
+    offset: u64,
+    word: u32
+)
+    reaches none
+{
+    let fits: bool8 = (buffer.length >= 4u64) && (offset <= buffer.length - 4u64);
+    transition fits {
+        false -> {},
+        true -> store_word(buffer, offset, word)
+    }
+
+    machine store_word(
+        buffer: @mutable [u8],
+        offset: u64,
+        word: u32
+    )
+        requires buffer.length >= 4u64 && offset <= buffer.length - 4u64
+        reaches none
+    {
+        buffer[offset] = ((word >> 24u32) & 0xFFu32) as u8;
+        buffer[offset + 1u64] = ((word >> 16u32) & 0xFFu32) as u8;
+        buffer[offset + 2u64] = ((word >> 8u32) & 0xFFu32) as u8;
+        buffer[offset + 3u64] = (word & 0xFFu32) as u8;
+    }
+}
+
+public machine empty_template_metadata(
+) -> TemplateMetadata
+    reaches none
+{
+    TemplateMetadata {
+        valid: false,
+        bi2_offset: 0u64,
+        bi2_length: 0u64,
+        fst_offset: 0u64,
+        fst_length: 0u64,
+        dol_offset: 0u64,
+        dol_length: 0u64,
+        total_bytes: 0u64,
+        entry_point: 0u32,
+        text_bytes: 0u64,
+        data_bytes: 0u64,
+        bss_bytes: 0u64,
+        is_rvz: false
+    }
+}
+
+public machine parse_template_metadata(
+    template_bytes: @[u8]
+) -> TemplateMetadata
+    reaches none
+{
+    let header_fits: bool8 = template_bytes.length >= TEMPLATE_HEADER_SIZE;
+    transition header_fits {
+        false -> empty_template_metadata(),
+        true -> verify_magic_and_parse(template_bytes)
+    }
+
+    machine verify_magic_and_parse(
+        template_bytes: @[u8]
+    ) -> TemplateMetadata
+        requires template_bytes.length >= TEMPLATE_HEADER_SIZE
+        reaches none
+    {
+        let magic_ok: bool8 = (template_bytes[0u64] == TEMPLATE_MAGIC_0) && (template_bytes[1u64] == TEMPLATE_MAGIC_1) && (template_bytes[2u64] == TEMPLATE_MAGIC_2)
+            && (template_bytes[3u64] == TEMPLATE_MAGIC_3) && (template_bytes[4u64] == TEMPLATE_MAGIC_4) && (template_bytes[5u64] == TEMPLATE_MAGIC_5)
+            && (template_bytes[6u64] == TEMPLATE_MAGIC_6) && (template_bytes[7u64] == TEMPLATE_MAGIC_7);
+        transition magic_ok {
+            false -> empty_template_metadata(),
+            true -> decode_fields(template_bytes)
+        }
+    }
+
+    machine decode_fields(
+        template_bytes: @[u8]
+    ) -> TemplateMetadata
+        requires template_bytes.length >= TEMPLATE_HEADER_SIZE
+        reaches none
+    {
+        let bi2_off: u64 = read_le_u64_checked(template_bytes, 8u64);
+        let bi2_len: u64 = read_le_u64_checked(template_bytes, 16u64);
+        let fst_off: u64 = read_le_u64_checked(template_bytes, 24u64);
+        let fst_len: u64 = read_le_u64_checked(template_bytes, 32u64);
+        let dol_off: u64 = read_le_u64_checked(template_bytes, 40u64);
+        let dol_len: u64 = read_le_u64_checked(template_bytes, 48u64);
+        let entry_raw: u64 = read_le_u64_checked(template_bytes, 56u64);
+        let total_len: u64 = dol_off +% dol_len;
+        let spans_valid: bool8 = (bi2_len <= template_bytes.length) && (bi2_off <= template_bytes.length - bi2_len) && (fst_len <= template_bytes.length)
+            && (fst_off <= template_bytes.length - fst_len) && (dol_len <= template_bytes.length) && (dol_off <= template_bytes.length - dol_len)
+            && (dol_len >= |dol_loader|::DOL_HEADER_SIZE);
+        TemplateMetadata {
+            valid: spans_valid,
+            bi2_offset: bi2_off,
+            bi2_length: bi2_len,
+            fst_offset: fst_off,
+            fst_length: fst_len,
+            dol_offset: dol_off,
+            dol_length: dol_len,
+            total_bytes: total_len,
+            entry_point: (entry_raw & 0xFFFF_FFFFu64) as u32,
+            text_bytes: 0u64,
+            data_bytes: 0u64,
+            bss_bytes: 0u64,
+            is_rvz: false
+        }
+    }
+}
+
+public machine write_template_header_fields(
+    out_buf: @mutable [u8],
+    disc_header_raw: @[u8],
+    bi2_off: u64,
+    bi2_len: u64,
+    fst_off: u64,
+    fst_len: u64,
+    dol_off: u64,
+    dol_len: u64,
+    entry_point: u32
+)
+    requires out_buf.length >= TEMPLATE_HEADER_SIZE && disc_header_raw.length >= |dol_loader|::GC_DISC_HEADER_SIZE
+    reaches none
+{
+    out_buf[0u64] = TEMPLATE_MAGIC_0;
+    out_buf[1u64] = TEMPLATE_MAGIC_1;
+    out_buf[2u64] = TEMPLATE_MAGIC_2;
+    out_buf[3u64] = TEMPLATE_MAGIC_3;
+    out_buf[4u64] = TEMPLATE_MAGIC_4;
+    out_buf[5u64] = TEMPLATE_MAGIC_5;
+    out_buf[6u64] = TEMPLATE_MAGIC_6;
+    out_buf[7u64] = TEMPLATE_MAGIC_7;
+    write_le_u64_checked(out_buf, 8u64, bi2_off);
+    write_le_u64_checked(out_buf, 16u64, bi2_len);
+    write_le_u64_checked(out_buf, 24u64, fst_off);
+    write_le_u64_checked(out_buf, 32u64, fst_len);
+    write_le_u64_checked(out_buf, 40u64, dol_off);
+    write_le_u64_checked(out_buf, 48u64, dol_len);
+    write_le_u64_checked(out_buf, 56u64, entry_point as u64);
+    _ = |slice_ops|::copy_bytes_range(disc_header_raw, out_buf, 0u64, TEMPLATE_DISC_HDR_OFFSET, |dol_loader|::GC_DISC_HEADER_SIZE);
+}
+
+// ---------------------------------------------------------------------------
+// Per-Instance Private MEM1 Hydration from Shared Immutable Template
+// ---------------------------------------------------------------------------
+
+public machine hydrate_instance_from_template(
+    template_bytes: @[u8],
+    console: @mutable |gc_console|::GameCubeConsole,
+    mem1: @mutable [u8]
+) -> TemplateHydrateResult
+    reaches none
+{
+    let meta: TemplateMetadata = parse_template_metadata(template_bytes);
+    transition meta.valid {
+        false -> TemplateHydrateResult {
+                loaded: false,
+                entry_point: 0u32,
+                initialized_bytes: 0u64,
+                touched_pages_estimate: 0u64
+            },
+        true -> parse_and_hydrate(template_bytes, @meta, console, mem1)
+    }
+
+    machine parse_and_hydrate(
+        template_bytes: @[u8],
+        meta: @TemplateMetadata,
+        console: @mutable |gc_console|::GameCubeConsole,
+        mem1: @mutable [u8]
+    ) -> TemplateHydrateResult
+        reaches none
+    {
+        let bounds_ok: bool8 = (template_bytes.length >= TEMPLATE_HEADER_SIZE) && (meta.bi2_length <= template_bytes.length) && (meta.bi2_offset <= template_bytes.length - meta.bi2_length)
+            && (meta.fst_length <= template_bytes.length) && (meta.fst_offset <= template_bytes.length - meta.fst_length) && (meta.dol_length <= template_bytes.length)
+            && (meta.dol_offset <= template_bytes.length - meta.dol_length);
+        transition bounds_ok {
+            false -> TemplateHydrateResult {
+                    loaded: false,
+                    entry_point: 0u32,
+                    initialized_bytes: 0u64,
+                    touched_pages_estimate: 0u64
+                },
+            true -> load_slices(template_bytes, meta, console, mem1)
+        }
+    }
+
+    machine load_slices(
+        template_bytes: @[u8],
+        meta: @TemplateMetadata,
+        console: @mutable |gc_console|::GameCubeConsole,
+        mem1: @mutable [u8]
+    ) -> TemplateHydrateResult
+        requires template_bytes.length >= TEMPLATE_HEADER_SIZE
+            && meta.bi2_length <= template_bytes.length
+            && meta.bi2_offset <= template_bytes.length - meta.bi2_length
+            && meta.fst_length <= template_bytes.length
+            && meta.fst_offset <= template_bytes.length - meta.fst_length
+            && meta.dol_length <= template_bytes.length
+            && meta.dol_offset <= template_bytes.length - meta.dol_length
+        reaches none
+    {
+        let disc_hdr_slice: @[u8] = @template_bytes[64u64..1152u64];
+        let bi2_end: u64 = meta.bi2_offset + meta.bi2_length;
+        let fst_end: u64 = meta.fst_offset + meta.fst_length;
+        let dol_end: u64 = meta.dol_offset + meta.dol_length;
+        let parsed_disc: |dol_loader|::DiscHeaderParseResult = |dol_loader|::parse_disc_header(disc_hdr_slice);
+        transition parsed_disc {
+            |dol_loader|::DiscHeaderParseResult::Ok { header as disc_header } ->
+                apply_boot_load(
+                    @disc_header,
+                    @template_bytes[meta.bi2_offset..bi2_end],
+                    @template_bytes[meta.fst_offset..fst_end],
+                    @template_bytes[meta.dol_offset..dol_end],
+                    console,
+                    mem1
+                ),
+            _ -> TemplateHydrateResult {
+                    loaded: false,
+                    entry_point: 0u32,
+                    initialized_bytes: 0u64,
+                    touched_pages_estimate: 0u64
+                }
+        }
+    }
+
+    machine apply_boot_load(
+        disc_header: @|dol_loader|::GcDiscHeader,
+        bi2_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8],
+        console: @mutable |gc_console|::GameCubeConsole,
+        mem1: @mutable [u8]
+    ) -> TemplateHydrateResult
+        reaches none
+    {
+        let bs2_layout: |dol_loader|::Bs2MemoryLayout = |dol_loader|::load_bi2_and_fst_into_mem1(mem1, disc_header, bi2_bytes, fst_bytes);
+        let dol_outcome: |dol_loader|::DolLoadOutcome = |dol_loader|::load_dol_into_mem1(console, mem1, dol_bytes);
+        transition dol_outcome {
+            |dol_loader|::DolLoadOutcome::Loaded { entry_point, text_bytes_loaded, data_bytes_loaded, bss_bytes_zeroed,.. } ->
+                TemplateHydrateResult {
+                    loaded: true,
+                    entry_point: entry_point,
+                    initialized_bytes: 12_544u64 +% bs2_layout.bi2_bytes_loaded +% bs2_layout.fst_bytes_loaded +% text_bytes_loaded +% data_bytes_loaded +% bss_bytes_zeroed,
+                    touched_pages_estimate: (12_544u64 +% bs2_layout.bi2_bytes_loaded +% bs2_layout.fst_bytes_loaded +% text_bytes_loaded +% data_bytes_loaded +% bss_bytes_zeroed +% 4095u64) / 4096u64
+                },
+            _ -> TemplateHydrateResult {
+                    loaded: false,
+                    entry_point: 0u32,
+                    initialized_bytes: 0u64,
+                    touched_pages_estimate: 0u64
+                }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Architectural Checksum (FNV-1a over Gekko + Flipper + MEM1)
+// ---------------------------------------------------------------------------
+
+public machine compute_instance_checksum(
+    console: @|gc_console|::GameCubeConsole,
+    mem1: @[u8]
+) -> u64
+    reaches none
+{
+    let fnv_basis: u64 = FNV1A_OFFSET_BASIS_64;
+    let hash_after_regs: u64 = mix_gpr_loop(console, 0u64, fnv_basis);
+    let hash_pc: u64 = fnv_mix(hash_after_regs, console.cpu.pc as u64);
+    let hash_lr: u64 = fnv_mix(hash_pc, console.cpu.lr as u64);
+    let hash_ctr: u64 = fnv_mix(hash_lr, console.cpu.ctr as u64);
+    let hash_cr: u64 = fnv_mix(hash_ctr, console.cpu.cr as u64);
+    let hash_xer: u64 = fnv_mix(hash_cr, console.cpu.xer as u64);
+    let hash_msr: u64 = fnv_mix(hash_xer, console.cpu.msr as u64);
+    let hash_cycles: u64 = fnv_mix(hash_msr, console.master_cycle);
+    let hash_vi: u64 = fnv_mix(hash_cycles, console.io.vi.frame_count);
+    let hash_fault: u64 = fnv_mix(
+        hash_vi,
+        match console.has_fatal_fault {
+            true -> 1u64,
+            false -> 0u64
+        }
+    );
+    mix_mem1_samples(mem1, 0u64, hash_fault)
+
+    machine fnv_mix(
+        current_hash: u64,
+        word_value: u64
+    ) -> u64
+        reaches none
+    {
+        (current_hash ^ word_value) *% FNV1A_PRIME_64
+    }
+
+    machine mix_gpr_loop(
+        console: @|gc_console|::GameCubeConsole,
+        reg_index: u64,
+        running_hash: u64
+    ) -> u64
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> running_hash,
+            true -> mix_one_gpr(console, reg_index, running_hash)
+        }
+    }
+
+    machine mix_one_gpr(
+        console: @|gc_console|::GameCubeConsole,
+        reg_index: u64,
+        running_hash: u64
+    ) -> u64
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        mix_gpr_loop(console, reg_index + 1u64, fnv_mix(running_hash, console.cpu.gpr[reg_index] as u64))
+    }
+
+    machine mix_mem1_samples(
+        mem1: @[u8],
+        sample_index: u64,
+        running_hash: u64
+    ) -> u64
+        requires sample_index <= 32u64
+        terminates by 32u64 - sample_index
+        reaches none
+    {
+        transition sample_index < 32u64 {
+            false -> running_hash,
+            true -> mix_one_sample(mem1, sample_index, running_hash)
+        }
+    }
+
+    machine mix_one_sample(
+        mem1: @[u8],
+        sample_index: u64,
+        running_hash: u64
+    ) -> u64
+        requires sample_index < 32u64
+        terminates by 32u64 - sample_index
+        reaches none
+    {
+        let byte_offset: u64 = sample_index *% 128u64;
+        let sample_word: u64 = read_le_u64_checked(mem1, byte_offset);
+        mix_mem1_samples(mem1, sample_index + 1u64, fnv_mix(running_hash, sample_word))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic In-Memory PowerPC 750 DOL Template (for zero-I/O tests & fallback)
+// ---------------------------------------------------------------------------
+
+public machine build_synthetic_dol_template(
+    template_out: @mutable [u8]
+) -> TemplateMetadata
+    reaches none
+{
+    let dol_bytes_needed: u64 = 512u64;
+    let total_needed: u64 = TEMPLATE_HEADER_SIZE +% dol_bytes_needed;
+    transition template_out.length >= total_needed {
+        false -> empty_template_metadata(),
+        true -> emit_synthetic(template_out, dol_bytes_needed)
+    }
+
+    machine emit_synthetic(
+        template_out: @mutable [u8],
+        dol_size: u64
+    ) -> TemplateMetadata
+        requires template_out.length >= TEMPLATE_HEADER_SIZE + 512u64 && dol_size == 512u64
+        reaches none
+    {
+        mutable disc_hdr: [u8; 1088];
+        disc_hdr[0u64] = 71u8;
+        disc_hdr[1u64] = 83u8;
+        disc_hdr[2u64] = 76u8;
+        disc_hdr[3u64] = 69u8;
+        disc_hdr[4u64] = 48u8;
+        disc_hdr[5u64] = 49u8;
+        write_be_u32_checked(@mutable disc_hdr[..], 0x001Cu64, |dol_loader|::GC_DISC_MAGIC);
+        disc_hdr[0x0020u64] = 83u8;
+        disc_hdr[0x0021u64] = 84u8;
+        disc_hdr[0x0022u64] = 76u8;
+        disc_hdr[0x0023u64] = 0u8;
+        write_be_u32_checked(@mutable disc_hdr[..], 0x0420u64, 0x0000_4000u32);
+
+        let entry_pc: u32 = 0x8000_3100u32;
+        write_template_header_fields(
+            template_out,
+            @disc_hdr[..],
+            TEMPLATE_HEADER_SIZE,
+            0u64,
+            TEMPLATE_HEADER_SIZE,
+            0u64,
+            TEMPLATE_HEADER_SIZE,
+            dol_size,
+            entry_pc
+        );
+
+        let dol_base: u64 = TEMPLATE_HEADER_SIZE;
+        write_be_u32_checked(template_out, dol_base +% 0x0000u64, 0x0000_0100u32);
+        write_be_u32_checked(template_out, dol_base +% 0x0048u64, entry_pc);
+        write_be_u32_checked(template_out, dol_base +% 0x0090u64, 64u32);
+        write_be_u32_checked(template_out, dol_base +% 0x00E0u64, entry_pc);
+
+        let code_base: u64 = dol_base +% 0x0100u64;
+        write_be_u32_checked(template_out, code_base +% 0u64, 0x3860_0001u32);
+        write_be_u32_checked(template_out, code_base +% 4u64, 0x3880_0007u32);
+        write_be_u32_checked(template_out, code_base +% 8u64, 0x3CA0_8000u32);
+        write_be_u32_checked(template_out, code_base +% 12u64, 0x60A5_0200u32);
+        write_be_u32_checked(template_out, code_base +% 16u64, 0x38E0_0020u32);
+        write_be_u32_checked(template_out, code_base +% 20u64, 0x7CE9_03A6u32);
+        write_be_u32_checked(template_out, code_base +% 24u64, 0x7C63_2214u32);
+        write_be_u32_checked(template_out, code_base +% 28u64, 0x3884_000Du32);
+        write_be_u32_checked(template_out, code_base +% 32u64, 0x9065_0000u32);
+        write_be_u32_checked(template_out, code_base +% 36u64, 0x38C6_0001u32);
+        write_be_u32_checked(template_out, code_base +% 40u64, 0x4200_FFF0u32);
+        write_be_u32_checked(template_out, code_base +% 44u64, 0x4BFF_FFE4u32);
+
+        TemplateMetadata {
+            valid: true,
+            bi2_offset: TEMPLATE_HEADER_SIZE,
+            bi2_length: 0u64,
+            fst_offset: TEMPLATE_HEADER_SIZE,
+            fst_length: 0u64,
+            dol_offset: TEMPLATE_HEADER_SIZE,
+            dol_length: dol_size,
+            total_bytes: TEMPLATE_HEADER_SIZE +% dol_size,
+            entry_point: entry_pc,
+            text_bytes: 64u64,
+            data_bytes: 0u64,
+            bss_bytes: 0u64,
+            is_rvz: false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded File Read Primitives
+// ---------------------------------------------------------------------------
+
+public machine read_file_exact_at(
+    file: |filesystem|::File,
+    destination: @mutable [u8],
+    byte_count: u64,
+    file_offset: u64
+) -> bool8
+    blocks?
+    terminates?
+    requires byte_count <= destination.length
+    reaches |fs_auth|::FilesystemContentRead
+{
+    blocks? pump(file, destination, 0u64, byte_count, file_offset)
+
+    machine pump(
+        file: |filesystem|::File,
+        destination: @mutable [u8],
+        filled: u64,
+        total: u64,
+        base_offset: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires filled <= total && total <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition filled < total {
+            false -> true,
+            true -> blocks? step_read(file, destination, filled, total, base_offset)
+        }
+    }
+
+    machine step_read(
+        file: |filesystem|::File,
+        destination: @mutable [u8],
+        filled: u64,
+        total: u64,
+        base_offset: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires filled < total && total <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let offset_u64: u64 = base_offset +% filled;
+        transition offset_u64 <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+            false -> false,
+            true -> blocks? issue_read(file, destination, filled, total, base_offset, offset_u64)
+        }
+    }
+
+    machine issue_read(
+        file: |filesystem|::File,
+        destination: @mutable [u8],
+        filled: u64,
+        total: u64,
+        base_offset: u64,
+        offset_u64: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires filled < total && total <= destination.length && offset_u64 <= 0x7FFF_FFFF_FFFF_FFFFu64
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let remaining: u64 = total - filled;
+        let chunk_len: u64 = match remaining > FILE_READ_CHUNK_BYTES {
+            true -> FILE_READ_CHUNK_BYTES,
+            false -> remaining
+        };
+        let chunk_end: u64 = filled + chunk_len;
+        let io_res: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::read_at(
+            file,
+            @mutable destination[filled..chunk_end],
+            chunk_len,
+            offset_u64 as i64
+        );
+        transition io_res {
+            |filesystem|::IoResult::Error { kind } -> blocks? on_error(file, destination, filled, total, base_offset, kind),
+            |filesystem|::IoResult::Ok { count } -> blocks? on_ok(file, destination, filled, total, base_offset, count)
+        }
+    }
+
+    machine on_error(
+        file: |filesystem|::File,
+        destination: @mutable [u8],
+        filled: u64,
+        total: u64,
+        base_offset: u64,
+        kind: |filesystem|::ErrorKind
+    ) -> bool8
+        blocks?
+        terminates?
+        requires filled < total && total <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition kind {
+            |filesystem|::ErrorKind::Interrupted -> blocks? pump(file, destination, filled, total, base_offset),
+            _ -> false
+        }
+    }
+
+    machine on_ok(
+        file: |filesystem|::File,
+        destination: @mutable [u8],
+        filled: u64,
+        total: u64,
+        base_offset: u64,
+        count: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires filled < total && total <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let remaining: u64 = total - filled;
+        transition (count == 0u64) || (count > remaining) {
+            true -> false,
+            false -> blocks? pump(file, destination, filled + count, total, base_offset)
+        }
+    }
+}
+
+public machine read_whole_file_bounded(
+    file_path: @[u8],
+    destination: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    ensures result <= destination.length
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let valid_path: bool8 = (file_path.length > 0u64) && |byte_obs|::no_nul(file_path);
+    transition valid_path {
+        false -> 0u64,
+        true -> blocks? open_file(file_path, destination)
+    }
+
+    machine open_file(
+        file_path: @[u8],
+        destination: @mutable [u8]
+    ) -> u64
+        blocks?
+        terminates?
+        requires |byte_obs|::no_nul(file_path)
+        ensures result <= destination.length
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let options: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
+            read: true,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false
+        };
+        let open_res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(file_path as + |fs_paths|::Path, options);
+        transition open_res {
+            |filesystem|::OpenResult::Error { .. } -> 0u64,
+            |filesystem|::OpenResult::Ok { file } -> blocks? read_and_close_whole(file, destination)
+        }
+    }
+
+    machine read_and_close_whole(
+        file: |filesystem|::File,
+        destination: @mutable [u8]
+    ) -> u64
+        blocks?
+        terminates?
+        ensures result <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let total: u64 = blocks? pump_whole(file, destination, 0u64);
+        _ = blocks? |filesystem|::Filesystem::close(file);
+        total
+    }
+
+    machine pump_whole(
+        file: |filesystem|::File,
+        destination: @mutable [u8],
+        filled: u64
+    ) -> u64
+        blocks?
+        terminates?
+        requires filled <= destination.length
+        ensures result <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition filled < destination.length {
+            false -> filled,
+            true -> blocks? read_more(file, destination, filled)
+        }
+    }
+
+    machine read_more(
+        file: |filesystem|::File,
+        destination: @mutable [u8],
+        filled: u64
+    ) -> u64
+        blocks?
+        terminates?
+        requires filled < destination.length
+        ensures result <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let dest_len: u64 = destination.length;
+        let remaining: u64 = dest_len - filled;
+        let io_res: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::read(file, @mutable destination[filled..dest_len], remaining);
+        transition io_res {
+            |filesystem|::IoResult::Error { kind } -> blocks? on_err(file, destination, filled, kind),
+            |filesystem|::IoResult::Ok { count } -> blocks? on_ok(file, destination, filled, count)
+        }
+    }
+
+    machine on_err(
+        file: |filesystem|::File,
+        destination: @mutable [u8],
+        filled: u64,
+        kind: |filesystem|::ErrorKind
+    ) -> u64
+        blocks?
+        terminates?
+        requires filled < destination.length
+        ensures result <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition kind {
+            |filesystem|::ErrorKind::Interrupted -> blocks? pump_whole(file, destination, filled),
+            _ -> 0u64
+        }
+    }
+
+    machine on_ok(
+        file: |filesystem|::File,
+        destination: @mutable [u8],
+        filled: u64,
+        count: u64
+    ) -> u64
+        blocks?
+        terminates?
+        requires filled < destination.length
+        ensures result <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let remaining: u64 = destination.length - filled;
+        transition {
+            count == 0u64 -> filled,
+            count > remaining -> 0u64,
+            _ -> blocks? pump_whole(file, destination, filled + count)
+        }
+    }
+}

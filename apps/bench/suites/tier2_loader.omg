@@ -1,0 +1,1981 @@
+// Live Tier 2 Native PowerPC Superblock Dynamic Loader & Pack Compiler (`suites/tier2_loader.omg`).
+//
+// Bridges `{nostalgia_console_gamecube}/ppc_cache.omg` + `{nostalgia_console_gamecube}/tier2_host.omg` with
+// real runtime-compiled native shared libraries (`.dll` / `.so` / `.dylib`):
+//   1. Extracts top hot superblocks from `PpcExecutionCache` into a `Tier2PackManifest` (up to 16 slots).
+//   2. Emits standalone `reaches none` Omega modules (`block_0.omg`..`block_<N-1>.omg`),
+//      the C-ABI wrapper (`pack.omg` exporting `nostalgia_tier2_exec`), `build.omg`
+//      (`BuildProduct::SharedLibrary`), and `manifest.txt`.
+//   3. Compiles `nostalgia_tier2_pack.{dll,so,dylib}` live via `{system}/console_process`.
+//   4. Verifies the compiled image with Omega's `{system}/loader` (`open` + `symbol` + `close`)
+//      and binds the zero-copy native entry via `FunctionFieldBinding` across all 6 hosted targets
+//      so `LoadedTier2Dispatch satisfies Tier2Dispatch<LoadedTier2HostContext>` runs in pure
+//      `reaches none` mode — safe to share read-only across all 64 fleet instances & 24 threads!
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/native_execution_authority.omg as native_images;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/memory/c_layout.omg;
+use {omega}/language/core/memory/layout.omg;
+use {omega}/language/core/memory/unsafe.omg as native_trust;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {omega}/language/core/types/reflect.omg;
+use {system}/calling/calling.omg as abi;
+use {system}/calling/platforms/darwin/arm64/calling.omg as darwin_arm64_c;
+use {system}/calling/platforms/darwin/x86_64/calling.omg as darwin_x64_c;
+use {system}/calling/platforms/linux/arm64/calling.omg as linux_arm64_c;
+use {system}/calling/platforms/linux/x86_64/calling.omg as linux_x64_c;
+use {system}/calling/platforms/windows/arm64/calling.omg as win_arm64_c;
+use {system}/calling/platforms/windows/x86_64/calling.omg as win_x64_c;
+use {system}/console_process/console_process.omg as proc;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/loader/loader.omg as sys_loader;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+use {silicon_execution}/micro_op.omg;
+use {silicon_execution}/source_writer.omg as writer;
+use {silicon_ppc}/lifter.omg as ppc_lifter;
+use {nostalgia_console_gamecube}/ppc_cache.omg;
+use {nostalgia_console_gamecube}/tier2_host.omg;
+
+public const TIER2_STATE_WORD_COUNT: u64 = 128u64;
+public const TIER2_PACK_MAX_SLOTS: u64 = 16u64;
+public const TIER2_SOURCE_BUFFER_BYTES: u64 = 0x0008_0000u64;
+
+public const TIER2_EXIT_TAG_COMPLETED: u64 = 0u64;
+public const TIER2_EXIT_TAG_BUDGET_EXHAUSTED: u64 = 1u64;
+public const TIER2_EXIT_TAG_STALE_CODE_GEN: u64 = 2u64;
+public const TIER2_EXIT_TAG_MEMORY_FALLBACK: u64 = 3u64;
+public const TIER2_EXIT_TAG_SMC_WRITE_FALLBACK: u64 = 4u64;
+
+const WIN_LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR_AND_DEFAULT: u32 = 0x0900u32;
+const POSIX_RTLD_NOW_LINUX: i32 = 2i32;
+const POSIX_RTLD_NOW_LOCAL_DARWIN: i32 = 6i32;
+
+const SLOT_WORD_INDEX_SLOT_ID: u64 = 96u64;
+const SLOT_WORD_INDEX_EXPECTED_EPOCH: u64 = 97u64;
+const SLOT_WORD_INDEX_CODE_START: u64 = 98u64;
+const SLOT_WORD_INDEX_CODE_END: u64 = 99u64;
+const SLOT_WORD_INDEX_BUDGET: u64 = 100u64;
+
+const STATE_WORD_INDEX_GPR_BASE: u64 = 0u64;
+const STATE_WORD_INDEX_FPR_BASE: u64 = 16u64;
+const STATE_WORD_INDEX_GQR_BASE: u64 = 80u64;
+const STATE_WORD_INDEX_PC_CR: u64 = 84u64;
+const STATE_WORD_INDEX_LR_CTR: u64 = 85u64;
+const STATE_WORD_INDEX_XER_FPSCR: u64 = 86u64;
+const STATE_WORD_INDEX_DEC_EPOCH: u64 = 87u64;
+const STATE_WORD_INDEX_TIMEBASE: u64 = 88u64;
+const STATE_WORD_INDEX_TOTAL_CYCLES: u64 = 89u64;
+
+// ---------------------------------------------------------------------------
+// Provenance-Checked Dynamic Function Table & 6-Target Calling Policies
+// ---------------------------------------------------------------------------
+
+public data Tier2Entry {
+    target: address;
+}
+
+public data Tier2Symbol = |c_layout|::CLayout<Tier2Entry>;
+
+public domain Tier2Entry::Loaded access |layout|::IssuedBy<|reflect|::callable(Tier2NativeImports::lookup)>;
+
+public boundary trait Tier2NativeImports {
+    machine lookup(
+        image_handle: u64,
+        symbol_name: @[u8; 64]
+    ) -> Tier2Symbol in Tier2Entry::Loaded
+        reaches none;
+
+    machine close_raw(
+        image_handle: u64
+    ) -> i32
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution;
+}
+
+public boundary trait Tier2WindowsLoadImport {
+    machine open_wide(
+        wide_path: @[u16; 2048],
+        reserved_handle: u64,
+        load_flags: u32
+    ) -> u64
+        requires wide_path[2047u64] == 0u16 && reserved_handle == 0u64 && load_flags == WIN_LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR_AND_DEFAULT
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution;
+}
+
+public boundary trait Tier2PosixLoadImport {
+    machine open_utf8(
+        utf8_path: @[u8; 2048],
+        load_flags: i32
+    ) -> u64
+        requires utf8_path[2047u64] == 0u8 && (load_flags == POSIX_RTLD_NOW_LINUX || load_flags == POSIX_RTLD_NOW_LOCAL_DARWIN)
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution;
+}
+
+public boundary trait Tier2WinX64Exec: |abi|::Calling<WinX64Tier2Calling> {
+    machine exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none;
+}
+
+public boundary trait Tier2WinArm64Exec: |abi|::Calling<WinArm64Tier2Calling> {
+    machine exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none;
+}
+
+public boundary trait Tier2LinuxX64Exec: |abi|::Calling<LinuxX64Tier2Calling> {
+    machine exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none;
+}
+
+public boundary trait Tier2LinuxArm64Exec: |abi|::Calling<LinuxArm64Tier2Calling> {
+    machine exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none;
+}
+
+public boundary trait Tier2MacosArm64Exec: |abi|::Calling<MacosArm64Tier2Calling> {
+    machine exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none;
+}
+
+public boundary trait Tier2MacosX64Exec: |abi|::Calling<MacosX64Tier2Calling> {
+    machine exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none;
+}
+
+public boundary trait Tier2ImageOpener {
+    machine open_image(
+        image_path: @[u8]
+    ) -> u64
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution;
+
+    machine close_image(
+        image_handle: u64
+    ) -> bool8
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution;
+
+    machine shared_library_extension(
+        output_buffer: @mutable [u8]
+    ) -> u64
+        ensures result <= output_buffer.length
+        reaches none;
+
+    machine invoke_exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none;
+}
+
+machine ascii_to_utf16_terminated(
+    source_bytes: @[u8],
+    destination_units: @mutable [u16; 2048]
+) -> bool8
+    reaches none
+{
+    let fits_buffer: bool8 = (source_bytes.length > 0u64) && (source_bytes.length < 2047u64);
+    transition fits_buffer {
+        false -> false,
+        true -> copy_units(source_bytes, destination_units, 0u64)
+    }
+
+    machine copy_units(
+        source_bytes: @[u8],
+        destination_units: @mutable [u16; 2048],
+        byte_index: u64
+    ) -> bool8
+        requires source_bytes.length < 2047u64 && byte_index <= source_bytes.length
+        terminates by source_bytes.length - byte_index
+        reaches none
+    {
+        transition byte_index < source_bytes.length {
+            false -> finish_nul(destination_units, byte_index),
+            true -> write_one(source_bytes, destination_units, byte_index)
+        }
+    }
+
+    machine write_one(
+        source_bytes: @[u8],
+        destination_units: @mutable [u16; 2048],
+        byte_index: u64
+    ) -> bool8
+        requires source_bytes.length < 2047u64 && byte_index < source_bytes.length
+        terminates by source_bytes.length - byte_index
+        reaches none
+    {
+        destination_units[byte_index] = source_bytes[byte_index] as u16;
+        copy_units(source_bytes, destination_units, byte_index + 1u64)
+    }
+
+    machine finish_nul(
+        destination_units: @mutable [u16; 2048],
+        end_index: u64
+    ) -> bool8
+        requires end_index < 2047u64
+        reaches none
+    {
+        destination_units[end_index] = 0u16;
+        destination_units[2047u64] = 0u16;
+        true
+    }
+}
+
+machine copy_utf8_terminated_2048(
+    source_bytes: @[u8],
+    destination_bytes: @mutable [u8; 2048]
+) -> bool8
+    reaches none
+{
+    let fits_buffer: bool8 = (source_bytes.length > 0u64) && (source_bytes.length < 2047u64);
+    transition fits_buffer {
+        false -> false,
+        true -> copy_loop(source_bytes, destination_bytes, 0u64)
+    }
+
+    machine copy_loop(
+        source_bytes: @[u8],
+        destination_bytes: @mutable [u8; 2048],
+        byte_index: u64
+    ) -> bool8
+        requires source_bytes.length < 2047u64 && byte_index <= source_bytes.length
+        terminates by source_bytes.length - byte_index
+        reaches none
+    {
+        transition byte_index < source_bytes.length {
+            false -> finish_nul(destination_bytes, byte_index),
+            true -> write_one(source_bytes, destination_bytes, byte_index)
+        }
+    }
+
+    machine write_one(
+        source_bytes: @[u8],
+        destination_bytes: @mutable [u8; 2048],
+        byte_index: u64
+    ) -> bool8
+        requires source_bytes.length < 2047u64 && byte_index < source_bytes.length
+        terminates by source_bytes.length - byte_index
+        reaches none
+    {
+        destination_bytes[byte_index] = source_bytes[byte_index];
+        copy_loop(source_bytes, destination_bytes, byte_index + 1u64)
+    }
+
+    machine finish_nul(
+        destination_bytes: @mutable [u8; 2048],
+        end_index: u64
+    ) -> bool8
+        requires end_index < 2047u64
+        reaches none
+    {
+        destination_bytes[end_index] = 0u8;
+        destination_bytes[2047u64] = 0u8;
+        true
+    }
+}
+
+public WindowsX64Tier2Opener satisfies Tier2ImageOpener {
+    machine open_image(
+        image_path: @[u8]
+    ) -> u64
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        mutable wide_path: [u16; 2048];
+        let encoded_ok: bool8 = ascii_to_utf16_terminated(image_path, @mutable wide_path);
+        wide_path[2047u64] = 0u16;
+        transition encoded_ok {
+            true -> blocks? Tier2WindowsLoadImport::open_wide(@wide_path, 0u64, WIN_LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR_AND_DEFAULT),
+            false -> 0u64
+        }
+    }
+
+    machine close_image(
+        image_handle: u64
+    ) -> bool8
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        let status: i32 = blocks? Tier2NativeImports::close_raw(image_handle);
+        status != 0i32
+    }
+
+    machine shared_library_extension(
+        output_buffer: @mutable [u8]
+    ) -> u64
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        |writer|::append_bytes(output_buffer, 0u64, @".dll" [..])
+    }
+
+    machine invoke_exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none
+    {
+        Tier2WinX64Exec::exec(state_words, mem1, dispatch_entry)
+    }
+}
+
+public WindowsArm64Tier2Opener satisfies Tier2ImageOpener {
+    machine open_image(
+        image_path: @[u8]
+    ) -> u64
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        mutable wide_path: [u16; 2048];
+        let encoded_ok: bool8 = ascii_to_utf16_terminated(image_path, @mutable wide_path);
+        wide_path[2047u64] = 0u16;
+        transition encoded_ok {
+            true -> blocks? Tier2WindowsLoadImport::open_wide(@wide_path, 0u64, WIN_LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR_AND_DEFAULT),
+            false -> 0u64
+        }
+    }
+
+    machine close_image(
+        image_handle: u64
+    ) -> bool8
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        let status: i32 = blocks? Tier2NativeImports::close_raw(image_handle);
+        status != 0i32
+    }
+
+    machine shared_library_extension(
+        output_buffer: @mutable [u8]
+    ) -> u64
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        |writer|::append_bytes(output_buffer, 0u64, @".dll" [..])
+    }
+
+    machine invoke_exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none
+    {
+        Tier2WinArm64Exec::exec(state_words, mem1, dispatch_entry)
+    }
+}
+
+public LinuxX64Tier2Opener satisfies Tier2ImageOpener {
+    machine open_image(
+        image_path: @[u8]
+    ) -> u64
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        mutable native_path: [u8; 2048];
+        let encoded_ok: bool8 = copy_utf8_terminated_2048(image_path, @mutable native_path);
+        native_path[2047u64] = 0u8;
+        transition encoded_ok {
+            true -> blocks? Tier2PosixLoadImport::open_utf8(@native_path, POSIX_RTLD_NOW_LINUX),
+            false -> 0u64
+        }
+    }
+
+    machine close_image(
+        image_handle: u64
+    ) -> bool8
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        let status: i32 = blocks? Tier2NativeImports::close_raw(image_handle);
+        status == 0i32
+    }
+
+    machine shared_library_extension(
+        output_buffer: @mutable [u8]
+    ) -> u64
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        |writer|::append_bytes(output_buffer, 0u64, @".so" [..])
+    }
+
+    machine invoke_exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none
+    {
+        Tier2LinuxX64Exec::exec(state_words, mem1, dispatch_entry)
+    }
+}
+
+public LinuxArm64Tier2Opener satisfies Tier2ImageOpener {
+    machine open_image(
+        image_path: @[u8]
+    ) -> u64
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        mutable native_path: [u8; 2048];
+        let encoded_ok: bool8 = copy_utf8_terminated_2048(image_path, @mutable native_path);
+        native_path[2047u64] = 0u8;
+        transition encoded_ok {
+            true -> blocks? Tier2PosixLoadImport::open_utf8(@native_path, POSIX_RTLD_NOW_LINUX),
+            false -> 0u64
+        }
+    }
+
+    machine close_image(
+        image_handle: u64
+    ) -> bool8
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        let status: i32 = blocks? Tier2NativeImports::close_raw(image_handle);
+        status == 0i32
+    }
+
+    machine shared_library_extension(
+        output_buffer: @mutable [u8]
+    ) -> u64
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        |writer|::append_bytes(output_buffer, 0u64, @".so" [..])
+    }
+
+    machine invoke_exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none
+    {
+        Tier2LinuxArm64Exec::exec(state_words, mem1, dispatch_entry)
+    }
+}
+
+public DarwinArm64Tier2Opener satisfies Tier2ImageOpener {
+    machine open_image(
+        image_path: @[u8]
+    ) -> u64
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        mutable native_path: [u8; 2048];
+        let encoded_ok: bool8 = copy_utf8_terminated_2048(image_path, @mutable native_path);
+        native_path[2047u64] = 0u8;
+        transition encoded_ok {
+            true -> blocks? Tier2PosixLoadImport::open_utf8(@native_path, POSIX_RTLD_NOW_LOCAL_DARWIN),
+            false -> 0u64
+        }
+    }
+
+    machine close_image(
+        image_handle: u64
+    ) -> bool8
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        let status: i32 = blocks? Tier2NativeImports::close_raw(image_handle);
+        status == 0i32
+    }
+
+    machine shared_library_extension(
+        output_buffer: @mutable [u8]
+    ) -> u64
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        |writer|::append_bytes(output_buffer, 0u64, @".dylib" [..])
+    }
+
+    machine invoke_exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none
+    {
+        Tier2MacosArm64Exec::exec(state_words, mem1, dispatch_entry)
+    }
+}
+
+public DarwinX64Tier2Opener satisfies Tier2ImageOpener {
+    machine open_image(
+        image_path: @[u8]
+    ) -> u64
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        mutable native_path: [u8; 2048];
+        let encoded_ok: bool8 = copy_utf8_terminated_2048(image_path, @mutable native_path);
+        native_path[2047u64] = 0u8;
+        transition encoded_ok {
+            true -> blocks? Tier2PosixLoadImport::open_utf8(@native_path, POSIX_RTLD_NOW_LOCAL_DARWIN),
+            false -> 0u64
+        }
+    }
+
+    machine close_image(
+        image_handle: u64
+    ) -> bool8
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        let status: i32 = blocks? Tier2NativeImports::close_raw(image_handle);
+        status == 0i32
+    }
+
+    machine shared_library_extension(
+        output_buffer: @mutable [u8]
+    ) -> u64
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        |writer|::append_bytes(output_buffer, 0u64, @".dylib" [..])
+    }
+
+    machine invoke_exec(
+        state_words: @mutable [u64; 128],
+        mem1: @mutable [u8],
+        dispatch_entry: @Tier2Symbol in Tier2Entry::Loaded
+    ) -> u64
+        reaches none
+    {
+        Tier2MacosX64Exec::exec(state_words, mem1, dispatch_entry)
+    }
+}
+
+// Helper for all 6 CallingPolicy wrappers: drops the trailing `dispatch_entry`
+// formal from C ABI register assignment and marks it `TableArguments::DispatchOnly`.
+machine trim_dispatch_parameter(
+    signature: |abi|::BoundarySignature
+) -> |abi|::BoundarySignature {
+    mutable trimmed: |abi|::BoundarySignature = signature;
+    let has_table_arg: bool8 = (trimmed.parameter_count > 0u64) && (trimmed.native_parameter_count > 0u64);
+    match has_table_arg {
+        true -> {
+            trimmed.parameter_count = trimmed.parameter_count - 1u64;
+            trimmed.native_parameter_count = trimmed.native_parameter_count - 1u64;
+        },
+        false -> {}
+    };
+    trimmed
+}
+
+machine attach_dispatch_only(
+    base_result: |abi|::BoundaryPlanResult,
+    dispatch_identity: u64
+) -> |abi|::BoundaryPlanResult {
+    transition base_result {
+        |abi|::BoundaryPlanResult::Accepted { plan } -> attach(plan, dispatch_identity),
+        |abi|::BoundaryPlanResult::Rejected { reason } -> |abi|::BoundaryPlanResult::Rejected { reason: reason }
+    }
+
+    machine attach(
+        plan: |abi|::BoundaryEntryPlan,
+        dispatch_identity: u64
+    ) -> |abi|::BoundaryPlanResult {
+        mutable updated: |abi|::BoundaryEntryPlan = plan;
+        updated.table_arguments = |abi|::TableArguments::DispatchOnly { parameter: dispatch_identity };
+        |abi|::BoundaryPlanResult::Accepted { plan: updated }
+    }
+}
+
+machine dispatch_table_identity(
+    signature: |abi|::BoundarySignature
+) -> u64 {
+    transition signature.native_parameter_count > 0u64 {
+        true -> read_last(signature),
+        false -> 0u64
+    }
+
+    machine read_last(
+        signature: |abi|::BoundarySignature
+    ) -> u64
+        requires signature.native_parameter_count > 0u64
+    {
+        signature.native_parameters[signature.native_parameter_count - 1u64].identity
+    }
+}
+
+public WinX64Tier2Calling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        let dispatch_id: u64 = dispatch_table_identity(signature);
+        let base_res: |abi|::BoundaryPlanResult = |win_x64_c|::WindowsX86_64CCalling::plan(trim_dispatch_parameter(signature));
+        attach_dispatch_only(base_res, dispatch_id)
+    }
+}
+
+public WinArm64Tier2Calling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        let dispatch_id: u64 = dispatch_table_identity(signature);
+        let base_res: |abi|::BoundaryPlanResult = |win_arm64_c|::WindowsArm64CCalling::plan(trim_dispatch_parameter(signature));
+        attach_dispatch_only(base_res, dispatch_id)
+    }
+}
+
+public LinuxX64Tier2Calling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        let dispatch_id: u64 = dispatch_table_identity(signature);
+        let base_res: |abi|::BoundaryPlanResult = |linux_x64_c|::LinuxX86_64CCalling::plan(trim_dispatch_parameter(signature));
+        attach_dispatch_only(base_res, dispatch_id)
+    }
+}
+
+public LinuxArm64Tier2Calling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        let dispatch_id: u64 = dispatch_table_identity(signature);
+        let base_res: |abi|::BoundaryPlanResult = |linux_arm64_c|::LinuxArm64CCalling::plan(trim_dispatch_parameter(signature));
+        attach_dispatch_only(base_res, dispatch_id)
+    }
+}
+
+public MacosArm64Tier2Calling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        let dispatch_id: u64 = dispatch_table_identity(signature);
+        let base_res: |abi|::BoundaryPlanResult = |darwin_arm64_c|::MacosArm64CCalling::plan(trim_dispatch_parameter(signature));
+        attach_dispatch_only(base_res, dispatch_id)
+    }
+}
+
+public MacosX64Tier2Calling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        let dispatch_id: u64 = dispatch_table_identity(signature);
+        let base_res: |abi|::BoundaryPlanResult = |darwin_x64_c|::MacosX86_64CCalling::plan(trim_dispatch_parameter(signature));
+        attach_dispatch_only(base_res, dispatch_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Flat-Wire State Codec (`[u64; 128]` <-> `PpcTier2MemState`)
+// ---------------------------------------------------------------------------
+
+public machine pack_tier2_state_words(
+    tier2_state: @|tier2_host|::PpcTier2MemState,
+    request: |tier2_host|::PpcTier2InvokeRequest,
+    state_words: @mutable [u64; 128]
+)
+    reaches none
+{
+    pack_gprs(@tier2_state.gpr, state_words, 0u64);
+    pack_fprs(@tier2_state.fpr, state_words, 0u64);
+    pack_gqrs(@tier2_state.gqr, state_words, 0u64);
+    state_words[STATE_WORD_INDEX_PC_CR] = (tier2_state.pc as u64) | ((tier2_state.cr as u64) <<% 32u64);
+    state_words[STATE_WORD_INDEX_LR_CTR] = (tier2_state.lr as u64) | ((tier2_state.ctr as u64) <<% 32u64);
+    state_words[STATE_WORD_INDEX_XER_FPSCR] = (tier2_state.xer as u64) | ((tier2_state.fpscr as u64) <<% 32u64);
+    state_words[STATE_WORD_INDEX_DEC_EPOCH] = (tier2_state.dec as u64) | ((tier2_state.code_gen_epoch as u64) <<% 32u64);
+    state_words[STATE_WORD_INDEX_TIMEBASE] = tier2_state.timebase;
+    state_words[STATE_WORD_INDEX_TOTAL_CYCLES] = tier2_state.total_cycles;
+    state_words[SLOT_WORD_INDEX_SLOT_ID] = request.symbol_handle;
+    state_words[SLOT_WORD_INDEX_EXPECTED_EPOCH] = request.expected_code_gen_epoch as u64;
+    state_words[SLOT_WORD_INDEX_CODE_START] = request.code_page_start as u64;
+    state_words[SLOT_WORD_INDEX_CODE_END] = request.code_page_end as u64;
+    state_words[SLOT_WORD_INDEX_BUDGET] = request.iteration_budget;
+
+    machine pack_gprs(
+        gprs: @[u32; 32],
+        state_words: @mutable [u64; 128],
+        pair_index: u64
+    )
+        requires pair_index <= 16u64
+        terminates by 16u64 - pair_index
+        reaches none
+    {
+        transition pair_index < 16u64 {
+            false -> {},
+            true -> pack_one(gprs, state_words, pair_index)
+        }
+    }
+
+    machine pack_one(
+        gprs: @[u32; 32],
+        state_words: @mutable [u64; 128],
+        pair_index: u64
+    )
+        requires pair_index < 16u64
+        terminates by 16u64 - pair_index
+        reaches none
+    {
+        let low_reg: u64 = pair_index * 2u64;
+        let high_reg: u64 = low_reg + 1u64;
+        state_words[STATE_WORD_INDEX_GPR_BASE + pair_index] = (gprs[low_reg] as u64) | ((gprs[high_reg] as u64) <<% 32u64);
+        pack_gprs(gprs, state_words, pair_index + 1u64);
+    }
+
+    machine pack_fprs(
+        fprs: @[|tier2_host|::PpcTier2PairedSingle; 32],
+        state_words: @mutable [u64; 128],
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> pack_one_fpr(fprs, state_words, reg_index)
+        }
+    }
+
+    machine pack_one_fpr(
+        fprs: @[|tier2_host|::PpcTier2PairedSingle; 32],
+        state_words: @mutable [u64; 128],
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        let word_offset: u64 = STATE_WORD_INDEX_FPR_BASE + (reg_index * 2u64);
+        state_words[word_offset] = |float|::to_bits(fprs[reg_index].ps0);
+        state_words[word_offset + 1u64] = |float|::to_bits(fprs[reg_index].ps1);
+        pack_fprs(fprs, state_words, reg_index + 1u64);
+    }
+
+    machine pack_gqrs(
+        gqrs: @[u32; 8],
+        state_words: @mutable [u64; 128],
+        pair_index: u64
+    )
+        requires pair_index <= 4u64
+        terminates by 4u64 - pair_index
+        reaches none
+    {
+        transition pair_index < 4u64 {
+            false -> {},
+            true -> pack_one_gqr(gqrs, state_words, pair_index)
+        }
+    }
+
+    machine pack_one_gqr(
+        gqrs: @[u32; 8],
+        state_words: @mutable [u64; 128],
+        pair_index: u64
+    )
+        requires pair_index < 4u64
+        terminates by 4u64 - pair_index
+        reaches none
+    {
+        let low_reg: u64 = pair_index * 2u64;
+        let high_reg: u64 = low_reg + 1u64;
+        state_words[STATE_WORD_INDEX_GQR_BASE + pair_index] = (gqrs[low_reg] as u64) | ((gqrs[high_reg] as u64) <<% 32u64);
+        pack_gqrs(gqrs, state_words, pair_index + 1u64);
+    }
+}
+
+public machine unpack_tier2_state_words(
+    state_words: @[u64; 128],
+    tier2_state: @mutable |tier2_host|::PpcTier2MemState
+)
+    reaches none
+{
+    unpack_gprs(state_words, @mutable tier2_state.gpr, 0u64);
+    unpack_fprs(state_words, @mutable tier2_state.fpr, 0u64);
+    unpack_gqrs(state_words, @mutable tier2_state.gqr, 0u64);
+    let pc_cr_word: u64 = state_words[STATE_WORD_INDEX_PC_CR];
+    let lr_ctr_word: u64 = state_words[STATE_WORD_INDEX_LR_CTR];
+    let xer_fpscr_word: u64 = state_words[STATE_WORD_INDEX_XER_FPSCR];
+    let dec_epoch_word: u64 = state_words[STATE_WORD_INDEX_DEC_EPOCH];
+    tier2_state.pc = (pc_cr_word & 0xFFFF_FFFFu64) as u32;
+    tier2_state.cr = ((pc_cr_word >> 32u64) & 0xFFFF_FFFFu64) as u32;
+    tier2_state.lr = (lr_ctr_word & 0xFFFF_FFFFu64) as u32;
+    tier2_state.ctr = ((lr_ctr_word >> 32u64) & 0xFFFF_FFFFu64) as u32;
+    tier2_state.xer = (xer_fpscr_word & 0xFFFF_FFFFu64) as u32;
+    tier2_state.fpscr = ((xer_fpscr_word >> 32u64) & 0xFFFF_FFFFu64) as u32;
+    tier2_state.dec = (dec_epoch_word & 0xFFFF_FFFFu64) as u32;
+    tier2_state.code_gen_epoch = ((dec_epoch_word >> 32u64) & 0xFFFF_FFFFu64) as u32;
+    tier2_state.timebase = state_words[STATE_WORD_INDEX_TIMEBASE];
+    tier2_state.total_cycles = state_words[STATE_WORD_INDEX_TOTAL_CYCLES];
+
+    machine unpack_gprs(
+        state_words: @[u64; 128],
+        gprs: @mutable [u32; 32],
+        pair_index: u64
+    )
+        requires pair_index <= 16u64
+        terminates by 16u64 - pair_index
+        reaches none
+    {
+        transition pair_index < 16u64 {
+            false -> {},
+            true -> unpack_one_gpr(state_words, gprs, pair_index)
+        }
+    }
+
+    machine unpack_one_gpr(
+        state_words: @[u64; 128],
+        gprs: @mutable [u32; 32],
+        pair_index: u64
+    )
+        requires pair_index < 16u64
+        terminates by 16u64 - pair_index
+        reaches none
+    {
+        let packed_word: u64 = state_words[STATE_WORD_INDEX_GPR_BASE + pair_index];
+        let low_reg: u64 = pair_index * 2u64;
+        gprs[low_reg] = (packed_word & 0xFFFF_FFFFu64) as u32;
+        gprs[low_reg + 1u64] = ((packed_word >> 32u64) & 0xFFFF_FFFFu64) as u32;
+        unpack_gprs(state_words, gprs, pair_index + 1u64);
+    }
+
+    machine unpack_fprs(
+        state_words: @[u64; 128],
+        fprs: @mutable [|tier2_host|::PpcTier2PairedSingle; 32],
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> unpack_one_fpr(state_words, fprs, reg_index)
+        }
+    }
+
+    machine unpack_one_fpr(
+        state_words: @[u64; 128],
+        fprs: @mutable [|tier2_host|::PpcTier2PairedSingle; 32],
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        let word_offset: u64 = STATE_WORD_INDEX_FPR_BASE + (reg_index * 2u64);
+        fprs[reg_index] = |tier2_host|::PpcTier2PairedSingle {
+            ps0: |float|::from_bits(state_words[word_offset]),
+            ps1: |float|::from_bits(state_words[word_offset + 1u64])
+        };
+        unpack_fprs(state_words, fprs, reg_index + 1u64);
+    }
+
+    machine unpack_gqrs(
+        state_words: @[u64; 128],
+        gqrs: @mutable [u32; 8],
+        pair_index: u64
+    )
+        requires pair_index <= 4u64
+        terminates by 4u64 - pair_index
+        reaches none
+    {
+        transition pair_index < 4u64 {
+            false -> {},
+            true -> unpack_one_gqr(state_words, gqrs, pair_index)
+        }
+    }
+
+    machine unpack_one_gqr(
+        state_words: @[u64; 128],
+        gqrs: @mutable [u32; 8],
+        pair_index: u64
+    )
+        requires pair_index < 4u64
+        terminates by 4u64 - pair_index
+        reaches none
+    {
+        let packed_word: u64 = state_words[STATE_WORD_INDEX_GQR_BASE + pair_index];
+        let low_reg: u64 = pair_index * 2u64;
+        gqrs[low_reg] = (packed_word & 0xFFFF_FFFFu64) as u32;
+        gqrs[low_reg + 1u64] = ((packed_word >> 32u64) & 0xFFFF_FFFFu64) as u32;
+        unpack_gqrs(state_words, gqrs, pair_index + 1u64);
+    }
+}
+
+public machine encode_tier2_exit_reason(
+    exit_reason: |tier2_host|::PpcTier2ExitReason
+) -> u64
+    reaches none
+{
+    transition exit_reason {
+        |tier2_host|::PpcTier2ExitReason::Completed -> TIER2_EXIT_TAG_COMPLETED <<% 32u64,
+        |tier2_host|::PpcTier2ExitReason::BudgetExhausted -> TIER2_EXIT_TAG_BUDGET_EXHAUSTED <<% 32u64,
+        |tier2_host|::PpcTier2ExitReason::StaleCodeGen -> TIER2_EXIT_TAG_STALE_CODE_GEN <<% 32u64,
+        |tier2_host|::PpcTier2ExitReason::MemoryFallback { fault_ea } -> (TIER2_EXIT_TAG_MEMORY_FALLBACK <<% 32u64) | (fault_ea as u64),
+        |tier2_host|::PpcTier2ExitReason::SmcWriteFallback { write_ea } -> (TIER2_EXIT_TAG_SMC_WRITE_FALLBACK <<% 32u64) | (write_ea as u64)
+    }
+}
+
+public machine decode_tier2_exit_u64(
+    encoded_exit: u64
+) -> |tier2_host|::PpcTier2ExitReason
+    reaches none
+{
+    let exit_tag: u64 = (encoded_exit >> 32u64) & 0xFFFF_FFFFu64;
+    let payload_ea: u32 = (encoded_exit & 0xFFFF_FFFFu64) as u32;
+    transition exit_tag {
+        0u64 -> |tier2_host|::PpcTier2ExitReason::Completed,
+        1u64 -> |tier2_host|::PpcTier2ExitReason::BudgetExhausted,
+        2u64 -> |tier2_host|::PpcTier2ExitReason::StaleCodeGen,
+        3u64 -> |tier2_host|::PpcTier2ExitReason::MemoryFallback { fault_ea: payload_ea },
+        4u64 -> |tier2_host|::PpcTier2ExitReason::SmcWriteFallback { write_ea: payload_ea },
+        _ -> |tier2_host|::PpcTier2ExitReason::StaleCodeGen
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Native `Tier2Dispatch` Implementation (`reaches none`)
+// ---------------------------------------------------------------------------
+
+public data LoadedTier2HostContext {
+    symbol: Tier2Symbol in Tier2Entry::Loaded;
+    active: bool8;
+    invocation_count: u64;
+}
+
+public machine lookup_loaded_tier2_context(
+    dll_handle: u64
+) -> LoadedTier2HostContext
+    reaches none
+{
+    mutable symbol_name: [u8; 64];
+    _ = |writer|::append_bytes(@mutable symbol_name[..], 0u64, @"nostalgia_tier2_exec" [..]);
+    let resolved_symbol: Tier2Symbol in Tier2Entry::Loaded = Tier2NativeImports::lookup(dll_handle, @symbol_name);
+    LoadedTier2HostContext {
+        symbol: move resolved_symbol,
+        active: dll_handle != 0u64,
+        invocation_count: 0u64
+    }
+}
+
+public LoadedTier2Dispatch satisfies |tier2_host|::Tier2Dispatch<LoadedTier2HostContext> {
+    machine invoke_superblock(
+        host_context: @mutable LoadedTier2HostContext,
+        request: |tier2_host|::PpcTier2InvokeRequest,
+        tier2_state: @mutable |tier2_host|::PpcTier2MemState,
+        mem1: @mutable [u8]
+    ) -> |tier2_host|::PpcTier2ExitReason
+        reaches none
+    {
+        transition host_context.active {
+            false -> |tier2_host|::PpcTier2ExitReason::StaleCodeGen,
+            true -> call_native(host_context, request, tier2_state, mem1)
+        }
+
+        machine call_native(
+            host_context: @mutable LoadedTier2HostContext,
+            request: |tier2_host|::PpcTier2InvokeRequest,
+            tier2_state: @mutable |tier2_host|::PpcTier2MemState,
+            mem1: @mutable [u8]
+        ) -> |tier2_host|::PpcTier2ExitReason
+            reaches none
+        {
+            mutable state_words: [u64; 128];
+            pack_tier2_state_words(@$tier2_state, request, @mutable state_words);
+            let encoded_exit: u64 = Tier2ImageOpener::invoke_exec(@mutable state_words, mem1, @host_context.symbol);
+            unpack_tier2_state_words(@state_words, tier2_state);
+            host_context.invocation_count = host_context.invocation_count +% 1u64;
+            decode_tier2_exit_u64(encoded_exit)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hot Superblock Manifest & Pure Pack Source Emitter (`reaches none`)
+// ---------------------------------------------------------------------------
+
+public data Tier2SlotSpec [copy] {
+    entry_pc: u32;
+    physical_page: u32;
+    prologue_cycles: u32;
+    body_cycles: u32;
+    is_loop_block: bool8;
+    slot_id: u64;
+    hit_count: u64;
+    total_ops: u64;
+}
+
+public data Tier2PackManifest [copy] {
+    slot_count: u64;
+    slots: [Tier2SlotSpec; 16];
+}
+
+public data LoadedTier2Library [copy] {
+    valid: bool8;
+    image_handle: u64;
+    loader_verified: bool8;
+    loader_symbol_address: u64;
+}
+
+public machine build_tier2_manifest_from_cache(
+    cache: @|ppc_cache|::PpcExecutionCache,
+    mem1: @[u8],
+    max_slots: u64
+) -> Tier2PackManifest
+    reaches none
+{
+    let capped_slots: u64 = match max_slots <= TIER2_PACK_MAX_SLOTS {
+        true -> max_slots,
+        false -> TIER2_PACK_MAX_SLOTS
+    };
+    mutable entries: [|ppc_cache|::HotSuperblockEntry; 16];
+    let extracted_count: u64 = |ppc_cache|::extract_top_hot_superblock_entries(cache, mem1, @mutable entries[0u64..capped_slots], capped_slots);
+    mutable manifest: Tier2PackManifest = Tier2PackManifest { slot_count: 0u64, .. };
+    collect_slots(cache, @entries, 0u64, extracted_count, @mutable manifest);
+    manifest
+
+    machine collect_slots(
+        cache: @|ppc_cache|::PpcExecutionCache,
+        entries: @[|ppc_cache|::HotSuperblockEntry; 16],
+        entry_index: u64,
+        extracted_count: u64,
+        manifest: @mutable Tier2PackManifest
+    )
+        requires entry_index <= extracted_count && extracted_count <= TIER2_PACK_MAX_SLOTS
+        terminates by extracted_count - entry_index
+        reaches none
+    {
+        transition entry_index < extracted_count {
+            false -> {},
+            true -> inspect_entry(cache, entries, entry_index, extracted_count, manifest)
+        }
+    }
+
+    machine inspect_entry(
+        cache: @|ppc_cache|::PpcExecutionCache,
+        entries: @[|ppc_cache|::HotSuperblockEntry; 16],
+        entry_index: u64,
+        extracted_count: u64,
+        manifest: @mutable Tier2PackManifest
+    )
+        requires entry_index < extracted_count && extracted_count <= TIER2_PACK_MAX_SLOTS
+        terminates by extracted_count - entry_index
+        reaches none
+    {
+        let entry: |ppc_cache|::HotSuperblockEntry = entries[entry_index];
+        let cache_slot: u64 = entry.cache_slot & |ppc_cache|::PPC_TAG_MASK;
+        let header: |micro_op|::DecodedBlockHeader = cache.block_cache.headers[cache_slot];
+        let op_start: u64 = header.op_start;
+        let op_count: u64 = header.op_count;
+        let slot_count_now: u64 = manifest.slot_count;
+        match header.valid && (op_count > 0u64) && (op_start <= |ppc_cache|::PPC_CACHE_OP_CAPACITY) {
+            false -> {},
+            true ->
+                match (op_count <= (|ppc_cache|::PPC_CACHE_OP_CAPACITY - op_start)) && (slot_count_now < TIER2_PACK_MAX_SLOTS) {
+                    false -> {},
+                    true -> append_slot(cache, header, op_start, op_count, slot_count_now, entry, manifest)
+                }
+        };
+        collect_slots(cache, entries, entry_index + 1u64, extracted_count, manifest);
+    }
+
+    machine append_slot(
+        cache: @|ppc_cache|::PpcExecutionCache,
+        header: |micro_op|::DecodedBlockHeader,
+        op_start: u64,
+        op_count: u64,
+        slot_id: u64,
+        entry: |ppc_cache|::HotSuperblockEntry,
+        manifest: @mutable Tier2PackManifest
+    )
+        requires op_count > 0u64
+            && op_start <= |ppc_cache|::PPC_CACHE_OP_CAPACITY
+            && op_count <= |ppc_cache|::PPC_CACHE_OP_CAPACITY - op_start
+            && slot_id < TIER2_PACK_MAX_SLOTS
+        reaches none
+    {
+        let verified_header: |micro_op|::DecodedBlockHeader = |micro_op|::DecodedBlockHeader {
+            valid: header.valid,
+            entry_pc: header.entry_pc,
+            page_index: header.page_index,
+            op_start: op_start,
+            op_count: op_count,
+            cycle_cost: header.cycle_cost,
+            ..
+        };
+        let last_op: |micro_op|::MicroOp = |micro_op|::read_block_op::<|ppc_cache|::PPC_CACHE_BLOCK_CAPACITY, |ppc_cache|::PPC_CACHE_OP_CAPACITY>(
+            @cache.block_cache,
+            verified_header,
+            op_count - 1u64
+        );
+        let loop_start: u64 = last_op.src_reg_b as u64;
+        let is_loop_block: bool8 = (last_op.sub_op == |ppc_lifter|::PPC_SUB_LOOP_BC) && (loop_start < (op_count - 1u64));
+        let prologue_cycles: u32 = match is_loop_block {
+            true -> (loop_start & 0xFFFF_FFFFu64) as u32,
+            false -> 0u32
+        };
+        let straight_cycles: u32 = match header.cycle_cost > 0u32 {
+            true -> header.cycle_cost,
+            false -> (op_count & 0xFFFF_FFFFu64) as u32
+        };
+        let body_cycles: u32 = match is_loop_block {
+            true -> ((op_count - loop_start) & 0xFFFF_FFFFu64) as u32,
+            false -> straight_cycles
+        };
+        manifest.slots[slot_id] = Tier2SlotSpec {
+            entry_pc: entry.entry_pc,
+            physical_page: (header.page_index & 0xFFFF_FFFFu64) as u32,
+            prologue_cycles: prologue_cycles,
+            body_cycles: body_cycles,
+            is_loop_block: is_loop_block,
+            slot_id: slot_id,
+            hit_count: entry.hit_count,
+            total_ops: entry.total_ops
+        };
+        manifest.slot_count = slot_id + 1u64;
+    }
+}
+
+public machine register_manifest_into_tier2_table(
+    manifest: @Tier2PackManifest,
+    table: @mutable |ppc_cache|::PpcTier2Table,
+    cache: @mutable |ppc_cache|::PpcExecutionCache
+) -> u64
+    reaches none
+{
+    let count: u64 = match manifest.slot_count <= TIER2_PACK_MAX_SLOTS {
+        true -> manifest.slot_count,
+        false -> TIER2_PACK_MAX_SLOTS
+    };
+    register_loop(manifest, table, cache, 0u64, count, 0u64)
+
+    machine register_loop(
+        manifest: @Tier2PackManifest,
+        table: @mutable |ppc_cache|::PpcTier2Table,
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        slot_cursor: u64,
+        slot_limit: u64,
+        installed_count: u64
+    ) -> u64
+        requires slot_cursor <= slot_limit && slot_limit <= TIER2_PACK_MAX_SLOTS
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        transition slot_cursor < slot_limit {
+            false -> installed_count,
+            true -> register_one(manifest, table, cache, slot_cursor, slot_limit, installed_count)
+        }
+    }
+
+    machine register_one(
+        manifest: @Tier2PackManifest,
+        table: @mutable |ppc_cache|::PpcTier2Table,
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        slot_cursor: u64,
+        slot_limit: u64,
+        installed_count: u64
+    ) -> u64
+        requires slot_cursor < slot_limit && slot_limit <= TIER2_PACK_MAX_SLOTS
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        let spec: Tier2SlotSpec = manifest.slots[slot_cursor];
+        let added: bool8 = |ppc_cache|::register_ppc_tier2_slot(
+            table,
+            cache,
+            spec.entry_pc,
+            spec.physical_page,
+            spec.prologue_cycles,
+            spec.body_cycles,
+            spec.is_loop_block,
+            spec.slot_id
+        );
+        let next_installed: u64 = installed_count +% match added {
+            true -> 1u64,
+            false -> 0u64
+        };
+        register_loop(manifest, table, cache, slot_cursor + 1u64, slot_limit, next_installed)
+    }
+}
+
+// Emit `pack.omg` exporting `nostalgia_tier2_exec(state_words, mem1) -> u64` dispatching
+// across all `block_0.omg`..`block_<N-1>.omg` superblock modules (`reaches none`).
+public machine emit_pack_wrapper_source(
+    manifest: @Tier2PackManifest,
+    output_buffer: @mutable [u8]
+) -> u64
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let count: u64 = match manifest.slot_count <= TIER2_PACK_MAX_SLOTS {
+        true -> manifest.slot_count,
+        false -> TIER2_PACK_MAX_SLOTS
+    };
+    let after_header: u64 = |writer|::append_bytes(
+        output_buffer,
+        0u64,
+        @"// Auto-generated Starlet Tier 2 Native Superblock Pack Wrapper (reaches none).\nuse {omega}/language/core/float/float.omg;\n" [..]
+    );
+    let after_uses: u64 = emit_block_imports(output_buffer, after_header, 0u64, count);
+    let after_helpers: u64 = emit_slot_runners(output_buffer, after_uses, 0u64, count);
+    let after_entry_head: u64 = |writer|::append_bytes(
+        output_buffer,
+        after_helpers,
+        @"\npublic machine nostalgia_tier2_exec(\n    state_words: @mutable [u64; 128],\n    mem1: @mutable [u8]\n) -> u64\n    reaches none\n{\n    let slot_id: u64 = state_words[96u64];\n    transition slot_id {\n" [..]
+    );
+    let after_arms: u64 = emit_dispatch_arms(output_buffer, after_entry_head, 0u64, count);
+    |writer|::append_bytes(output_buffer, after_arms, @"        _ -> 0x0000_0002_0000_0000u64\n    }\n}\n" [..])
+
+    machine emit_block_imports(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && slot_cursor <= slot_limit
+        ensures result <= output_buffer.length
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        transition slot_cursor < slot_limit {
+            false -> cursor,
+            true -> emit_one_import(output_buffer, cursor, slot_cursor, slot_limit)
+        }
+    }
+
+    machine emit_one_import(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && slot_cursor < slot_limit
+        ensures result <= output_buffer.length
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"use block_" [..]);
+        let c2: u64 = |writer|::append_dec_u64(output_buffer, c1, slot_cursor);
+        let c3: u64 = |writer|::append_bytes(output_buffer, c2, @".omg;\n" [..]);
+        emit_block_imports(output_buffer, c3, slot_cursor + 1u64, slot_limit)
+    }
+
+    machine emit_slot_runners(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && slot_cursor <= slot_limit
+        ensures result <= output_buffer.length
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        transition slot_cursor < slot_limit {
+            false -> cursor,
+            true -> emit_one_runner(output_buffer, cursor, slot_cursor, slot_limit)
+        }
+    }
+
+    machine emit_one_runner(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && slot_cursor < slot_limit
+        ensures result <= output_buffer.length
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        let p0: u64 = |writer|::append_bytes(output_buffer, cursor, @"\nmachine run_slot_" [..]);
+        let p1: u64 = |writer|::append_dec_u64(output_buffer, p0, slot_cursor);
+        let p2: u64 = |writer|::append_bytes(
+            output_buffer,
+            p1,
+            @"(\n    state_words: @mutable [u64; 128],\n    mem1: @mutable [u8]\n) -> u64\n    reaches none\n{\n    mutable cpu: |block_" [..]
+        );
+        let p3: u64 = |writer|::append_dec_u64(output_buffer, p2, slot_cursor);
+        let p4: u64 = |writer|::append_bytes(
+            output_buffer,
+            p3,
+            @"|::PpcTier2MemState;\n    load_gprs(@$state_words, @mutable cpu.gpr, 0u64);\n    load_fprs(@$state_words, @mutable cpu.fpr, 0u64);\n    load_gqrs(@$state_words, @mutable cpu.gqr, 0u64);\n    let pc_cr: u64 = state_words[84u64];\n    let lr_ctr: u64 = state_words[85u64];\n    let xer_fpscr: u64 = state_words[86u64];\n    let dec_epoch: u64 = state_words[87u64];\n    cpu.pc = (pc_cr & 0xFFFF_FFFFu64) as u32;\n    cpu.cr = ((pc_cr >> 32u64) & 0xFFFF_FFFFu64) as u32;\n    cpu.lr = (lr_ctr & 0xFFFF_FFFFu64) as u32;\n    cpu.ctr = ((lr_ctr >> 32u64) & 0xFFFF_FFFFu64) as u32;\n    cpu.xer = (xer_fpscr & 0xFFFF_FFFFu64) as u32;\n    cpu.fpscr = ((xer_fpscr >> 32u64) & 0xFFFF_FFFFu64) as u32;\n    cpu.dec = (dec_epoch & 0xFFFF_FFFFu64) as u32;\n    cpu.code_gen_epoch = ((dec_epoch >> 32u64) & 0xFFFF_FFFFu64) as u32;\n    cpu.timebase = state_words[88u64];\n    cpu.total_cycles = state_words[89u64];\n    let expected_epoch: u32 = (state_words[97u64] & 0xFFFF_FFFFu64) as u32;\n    let code_start: u32 = (state_words[98u64] & 0xFFFF_FFFFu64) as u32;\n    let code_end: u32 = (state_words[99u64] & 0xFFFF_FFFFu64) as u32;\n    let budget: u64 = state_words[100u64];\n    let exit_reason: |block_" [..]
+        );
+        let p5: u64 = |writer|::append_dec_u64(output_buffer, p4, slot_cursor);
+        let p6: u64 = |writer|::append_bytes(output_buffer, p5, @"|::PpcTier2ExitReason = |block_" [..]);
+        let p7: u64 = |writer|::append_dec_u64(output_buffer, p6, slot_cursor);
+        let p8: u64 = |writer|::append_bytes(
+            output_buffer,
+            p7,
+            @"|::execute_mem_superblock(@mutable cpu, mem1, expected_epoch, code_start, code_end, budget);\n    store_gprs(@cpu.gpr, state_words, 0u64);\n    store_fprs(@cpu.fpr, state_words, 0u64);\n    store_gqrs(@cpu.gqr, state_words, 0u64);\n    state_words[84u64] = (cpu.pc as u64) | ((cpu.cr as u64) <<% 32u64);\n    state_words[85u64] = (cpu.lr as u64) | ((cpu.ctr as u64) <<% 32u64);\n    state_words[86u64] = (cpu.xer as u64) | ((cpu.fpscr as u64) <<% 32u64);\n    state_words[87u64] = (cpu.dec as u64) | ((cpu.code_gen_epoch as u64) <<% 32u64);\n    state_words[88u64] = cpu.timebase;\n    state_words[89u64] = cpu.total_cycles;\n    transition exit_reason {\n        |block_" [..]
+        );
+        let p9: u64 = |writer|::append_dec_u64(output_buffer, p8, slot_cursor);
+        let p10: u64 = |writer|::append_bytes(output_buffer, p9, @"|::PpcTier2ExitReason::Completed -> 0x0000_0000_0000_0000u64,\n        |block_" [..]);
+        let p11: u64 = |writer|::append_dec_u64(output_buffer, p10, slot_cursor);
+        let p12: u64 = |writer|::append_bytes(output_buffer, p11, @"|::PpcTier2ExitReason::BudgetExhausted -> 0x0000_0001_0000_0000u64,\n        |block_" [..]);
+        let p13: u64 = |writer|::append_dec_u64(output_buffer, p12, slot_cursor);
+        let p14: u64 = |writer|::append_bytes(output_buffer, p13, @"|::PpcTier2ExitReason::StaleCodeGen -> 0x0000_0002_0000_0000u64,\n        |block_" [..]);
+        let p15: u64 = |writer|::append_dec_u64(output_buffer, p14, slot_cursor);
+        let p16: u64 = |writer|::append_bytes(
+            output_buffer,
+            p15,
+            @"|::PpcTier2ExitReason::MemoryFallback { fault_ea } -> 0x0000_0003_0000_0000u64 | (fault_ea as u64),\n        |block_" [..]
+        );
+        let p17: u64 = |writer|::append_dec_u64(output_buffer, p16, slot_cursor);
+        let p18: u64 = |writer|::append_bytes(
+            output_buffer,
+            p17,
+            @"|::PpcTier2ExitReason::SmcWriteFallback { write_ea } -> 0x0000_0004_0000_0000u64 | (write_ea as u64)\n    }\n\n    machine load_gprs(words: @[u64; 128], gprs: @mutable [u32; 32], pair_index: u64)\n        requires pair_index <= 16u64\n        terminates by 16u64 - pair_index\n        reaches none\n    {\n        transition pair_index < 16u64 { false -> {}, true -> load_one_gpr(words, gprs, pair_index) }\n    }\n    machine load_one_gpr(words: @[u64; 128], gprs: @mutable [u32; 32], pair_index: u64)\n        requires pair_index < 16u64\n        terminates by 16u64 - pair_index\n        reaches none\n    {\n        let packed: u64 = words[pair_index];\n        let reg_low: u64 = pair_index * 2u64;\n        gprs[reg_low] = (packed & 0xFFFF_FFFFu64) as u32;\n        gprs[reg_low + 1u64] = ((packed >> 32u64) & 0xFFFF_FFFFu64) as u32;\n        load_gprs(words, gprs, pair_index + 1u64);\n    }\n    machine store_gprs(gprs: @[u32; 32], words: @mutable [u64; 128], pair_index: u64)\n        requires pair_index <= 16u64\n        terminates by 16u64 - pair_index\n        reaches none\n    {\n        transition pair_index < 16u64 { false -> {}, true -> store_one_gpr(gprs, words, pair_index) }\n    }\n    machine store_one_gpr(gprs: @[u32; 32], words: @mutable [u64; 128], pair_index: u64)\n        requires pair_index < 16u64\n        terminates by 16u64 - pair_index\n        reaches none\n    {\n        let reg_low: u64 = pair_index * 2u64;\n        words[pair_index] = (gprs[reg_low] as u64) | ((gprs[reg_low + 1u64] as u64) <<% 32u64);\n        store_gprs(gprs, words, pair_index + 1u64);\n    }\n    machine load_fprs(words: @[u64; 128], fprs: @mutable [|block_" [..]
+        );
+        let p19: u64 = |writer|::append_dec_u64(output_buffer, p18, slot_cursor);
+        let p20: u64 = |writer|::append_bytes(
+            output_buffer,
+            p19,
+            @"|::PpcPairedSingle; 32], reg_index: u64)\n        requires reg_index <= 32u64\n        terminates by 32u64 - reg_index\n        reaches none\n    {\n        transition reg_index < 32u64 { false -> {}, true -> load_one_fpr(words, fprs, reg_index) }\n    }\n    machine load_one_fpr(words: @[u64; 128], fprs: @mutable [|block_" [..]
+        );
+        let p21: u64 = |writer|::append_dec_u64(output_buffer, p20, slot_cursor);
+        let p22: u64 = |writer|::append_bytes(
+            output_buffer,
+            p21,
+            @"|::PpcPairedSingle; 32], reg_index: u64)\n        requires reg_index < 32u64\n        terminates by 32u64 - reg_index\n        reaches none\n    {\n        let word_offset: u64 = 16u64 + (reg_index * 2u64);\n        fprs[reg_index] = |block_" [..]
+        );
+        let p23: u64 = |writer|::append_dec_u64(output_buffer, p22, slot_cursor);
+        let p24: u64 = |writer|::append_bytes(
+            output_buffer,
+            p23,
+            @"|::PpcPairedSingle { ps0: |float|::from_bits(words[word_offset]), ps1: |float|::from_bits(words[word_offset + 1u64]) };\n        load_fprs(words, fprs, reg_index + 1u64);\n    }\n    machine store_fprs(fprs: @[|block_" [..]
+        );
+        let p25: u64 = |writer|::append_dec_u64(output_buffer, p24, slot_cursor);
+        let p26: u64 = |writer|::append_bytes(
+            output_buffer,
+            p25,
+            @"|::PpcPairedSingle; 32], words: @mutable [u64; 128], reg_index: u64)\n        requires reg_index <= 32u64\n        terminates by 32u64 - reg_index\n        reaches none\n    {\n        transition reg_index < 32u64 { false -> {}, true -> store_one_fpr(fprs, words, reg_index) }\n    }\n    machine store_one_fpr(fprs: @[|block_" [..]
+        );
+        let p27: u64 = |writer|::append_dec_u64(output_buffer, p26, slot_cursor);
+        let p28: u64 = |writer|::append_bytes(
+            output_buffer,
+            p27,
+            @"|::PpcPairedSingle; 32], words: @mutable [u64; 128], reg_index: u64)\n        requires reg_index < 32u64\n        terminates by 32u64 - reg_index\n        reaches none\n    {\n        let word_offset: u64 = 16u64 + (reg_index * 2u64);\n        words[word_offset] = |float|::to_bits(fprs[reg_index].ps0);\n        words[word_offset + 1u64] = |float|::to_bits(fprs[reg_index].ps1);\n        store_fprs(fprs, words, reg_index + 1u64);\n    }\n    machine load_gqrs(words: @[u64; 128], gqrs: @mutable [u32; 8], pair_index: u64)\n        requires pair_index <= 4u64\n        terminates by 4u64 - pair_index\n        reaches none\n    {\n        transition pair_index < 4u64 { false -> {}, true -> load_one_gqr(words, gqrs, pair_index) }\n    }\n    machine load_one_gqr(words: @[u64; 128], gqrs: @mutable [u32; 8], pair_index: u64)\n        requires pair_index < 4u64\n        terminates by 4u64 - pair_index\n        reaches none\n    {\n        let packed: u64 = words[80u64 + pair_index];\n        let reg_low: u64 = pair_index * 2u64;\n        gqrs[reg_low] = (packed & 0xFFFF_FFFFu64) as u32;\n        gqrs[reg_low + 1u64] = ((packed >> 32u64) & 0xFFFF_FFFFu64) as u32;\n        load_gqrs(words, gqrs, pair_index + 1u64);\n    }\n    machine store_gqrs(gqrs: @[u32; 8], words: @mutable [u64; 128], pair_index: u64)\n        requires pair_index <= 4u64\n        terminates by 4u64 - pair_index\n        reaches none\n    {\n        transition pair_index < 4u64 { false -> {}, true -> store_one_gqr(gqrs, words, pair_index) }\n    }\n    machine store_one_gqr(gqrs: @[u32; 8], words: @mutable [u64; 128], pair_index: u64)\n        requires pair_index < 4u64\n        terminates by 4u64 - pair_index\n        reaches none\n    {\n        let reg_low: u64 = pair_index * 2u64;\n        words[80u64 + pair_index] = (gqrs[reg_low] as u64) | ((gqrs[reg_low + 1u64] as u64) <<% 32u64);\n        store_gqrs(gqrs, words, pair_index + 1u64);\n    }\n}\n" [..]
+        );
+        emit_slot_runners(output_buffer, p28, slot_cursor + 1u64, slot_limit)
+    }
+
+    machine emit_dispatch_arms(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && slot_cursor <= slot_limit
+        ensures result <= output_buffer.length
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        transition slot_cursor < slot_limit {
+            false -> cursor,
+            true -> emit_one_arm(output_buffer, cursor, slot_cursor, slot_limit)
+        }
+    }
+
+    machine emit_one_arm(
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && slot_cursor < slot_limit
+        ensures result <= output_buffer.length
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        let c1: u64 = |writer|::append_bytes(output_buffer, cursor, @"        " [..]);
+        let c2: u64 = |writer|::append_dec_u64(output_buffer, c1, slot_cursor);
+        let c3: u64 = |writer|::append_bytes(output_buffer, c2, @"u64 -> run_slot_" [..]);
+        let c4: u64 = |writer|::append_dec_u64(output_buffer, c3, slot_cursor);
+        let c5: u64 = |writer|::append_bytes(output_buffer, c4, @"(state_words, mem1),\n" [..]);
+        emit_dispatch_arms(output_buffer, c5, slot_cursor + 1u64, slot_limit)
+    }
+}
+
+public machine emit_pack_build_source(
+    output_buffer: @mutable [u8]
+) -> u64
+    ensures result <= output_buffer.length
+    reaches none
+{
+    |writer|::append_bytes(
+        output_buffer,
+        0u64,
+        @"use {omega}/language/core/process/external_binding.omg as native;\nuse pack.omg;\n\nmachine build(\n    builder: @mutable BuildPlan\n) {\n    builder.product = BuildProduct::SharedLibrary { name: \"nostalgia_tier2_pack\" };\n    Build::export_native::<|pack|::nostalgia_tier2_exec>(builder, windows_x86_64, |native|::ForeignExport::PeByName { export: \"nostalgia_tier2_exec\", section: \"\" });\n    Build::export_native::<|pack|::nostalgia_tier2_exec>(builder, windows_arm64, |native|::ForeignExport::PeByName { export: \"nostalgia_tier2_exec\", section: \"\" });\n    Build::export_native::<|pack|::nostalgia_tier2_exec>(builder, linux_x86_64, |native|::ForeignExport::ElfVersioned { symbol: \"nostalgia_tier2_exec\", version: \"\", section: \"\" });\n    Build::export_native::<|pack|::nostalgia_tier2_exec>(builder, linux_arm64, |native|::ForeignExport::ElfVersioned { symbol: \"nostalgia_tier2_exec\", version: \"\", section: \"\" });\n    Build::export_native::<|pack|::nostalgia_tier2_exec>(builder, macos_arm64, |native|::ForeignExport::MachOSymbol { symbol: \"_nostalgia_tier2_exec\", section: \"\" });\n    Build::export_native::<|pack|::nostalgia_tier2_exec>(builder, macos_x86_64, |native|::ForeignExport::MachOSymbol { symbol: \"_nostalgia_tier2_exec\", section: \"\" });\n}\n" [..]
+    )
+}
+
+// Emit human-readable & machine-parseable `manifest.txt`:
+// one line per slot: `<slot_id> <entry_pc_dec> <physical_page> <prologue_cycles> <body_cycles> <is_loop_0_or_1>`
+public machine emit_pack_manifest_text(
+    manifest: @Tier2PackManifest,
+    output_buffer: @mutable [u8]
+) -> u64
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let count: u64 = match manifest.slot_count <= TIER2_PACK_MAX_SLOTS {
+        true -> manifest.slot_count,
+        false -> TIER2_PACK_MAX_SLOTS
+    };
+    emit_lines(manifest, output_buffer, 0u64, 0u64, count)
+
+    machine emit_lines(
+        manifest: @Tier2PackManifest,
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && slot_cursor <= slot_limit && slot_limit <= TIER2_PACK_MAX_SLOTS
+        ensures result <= output_buffer.length
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        transition slot_cursor < slot_limit {
+            false -> cursor,
+            true -> emit_one_line(manifest, output_buffer, cursor, slot_cursor, slot_limit)
+        }
+    }
+
+    machine emit_one_line(
+        manifest: @Tier2PackManifest,
+        output_buffer: @mutable [u8],
+        cursor: u64,
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> u64
+        requires cursor <= output_buffer.length && slot_cursor < slot_limit && slot_limit <= TIER2_PACK_MAX_SLOTS
+        ensures result <= output_buffer.length
+        terminates by slot_limit - slot_cursor
+        reaches none
+    {
+        let spec: Tier2SlotSpec = manifest.slots[slot_cursor];
+        let c1: u64 = |writer|::append_dec_u64(output_buffer, cursor, spec.slot_id);
+        let c2: u64 = |writer|::append_bytes(output_buffer, c1, @" " [..]);
+        let c3: u64 = |writer|::append_dec_u64(output_buffer, c2, spec.entry_pc as u64);
+        let c4: u64 = |writer|::append_bytes(output_buffer, c3, @" " [..]);
+        let c5: u64 = |writer|::append_dec_u64(output_buffer, c4, spec.physical_page as u64);
+        let c6: u64 = |writer|::append_bytes(output_buffer, c5, @" " [..]);
+        let c7: u64 = |writer|::append_dec_u64(output_buffer, c6, spec.prologue_cycles as u64);
+        let c8: u64 = |writer|::append_bytes(output_buffer, c7, @" " [..]);
+        let c9: u64 = |writer|::append_dec_u64(output_buffer, c8, spec.body_cycles as u64);
+        let c10: u64 = |writer|::append_bytes(output_buffer, c9, @" " [..]);
+        let loop_digit: u64 = match spec.is_loop_block {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let c11: u64 = |writer|::append_dec_u64(output_buffer, c10, loop_digit);
+        let c12: u64 = |writer|::append_bytes(output_buffer, c11, @"\n" [..]);
+        emit_lines(manifest, output_buffer, c12, slot_cursor + 1u64, slot_limit)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem Emission, Child Compilation & `{system}/loader` Verification
+// ---------------------------------------------------------------------------
+
+machine write_file_at_path(
+    file_path: @[u8],
+    payload: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let path_valid: bool8 = |byte_obs|::no_nul(file_path);
+    transition path_valid {
+        false -> false,
+        true -> blocks? write_checked(file_path, payload)
+    }
+
+    machine write_checked(
+        file_path: @[u8],
+        payload: @[u8]
+    ) -> bool8
+        requires |byte_obs|::no_nul(file_path)
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let checked: @[u8] in |fs_paths|::Path = file_path as + |fs_paths|::Path;
+        let result: |fs|::UnitResult = blocks? |fs|::Filesystem::write_all(checked, payload);
+        transition result {
+            |fs|::UnitResult::Ok -> true,
+            |fs|::UnitResult::Error { .. } -> false
+        }
+    }
+}
+
+public machine ensure_directory_exists(
+    dir_path: @[u8]
+) -> bool8
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let path_valid: bool8 = |byte_obs|::no_nul(dir_path);
+    transition path_valid {
+        false -> false,
+        true -> blocks? create_checked(dir_path)
+    }
+
+    machine create_checked(
+        dir_path: @[u8]
+    ) -> bool8
+        requires |byte_obs|::no_nul(dir_path)
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        let checked: @[u8] in |fs_paths|::Path = dir_path as + |fs_paths|::Path;
+        let result: |fs|::UnitResult = blocks? |fs|::Filesystem::create_dir_all(checked);
+        transition result {
+            |fs|::UnitResult::Ok -> true,
+            |fs|::UnitResult::Error { .. } -> true
+        }
+    }
+}
+
+public machine write_tier2_pack_to_disk(
+    cache: @|ppc_cache|::PpcExecutionCache,
+    manifest: @Tier2PackManifest,
+    pack_directory: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let dir_ok: bool8 = blocks? ensure_directory_exists(pack_directory);
+    let slot_count: u64 = match manifest.slot_count <= TIER2_PACK_MAX_SLOTS {
+        true -> manifest.slot_count,
+        false -> TIER2_PACK_MAX_SLOTS
+    };
+    transition dir_ok && (slot_count > 0u64) {
+        false -> false,
+        true -> blocks? allocate_and_emit(cache, manifest, pack_directory, slot_count)
+    }
+
+    machine allocate_and_emit(
+        cache: @|ppc_cache|::PpcExecutionCache,
+        manifest: @Tier2PackManifest,
+        pack_directory: @[u8],
+        slot_count: u64
+    ) -> bool8
+        requires slot_count > 0u64 && slot_count <= TIER2_PACK_MAX_SLOTS
+        blocks?
+        terminates?
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let alloc_res: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(TIER2_SOURCE_BUFFER_BYTES);
+        transition alloc_res {
+            |pages|::ZeroedAllocation::Failed -> false,
+            |pages|::ZeroedAllocation::Ready { storage } -> blocks? emit_all_files(cache, manifest, pack_directory, slot_count, move storage)
+        }
+    }
+
+    machine emit_all_files(
+        cache: @|ppc_cache|::PpcExecutionCache,
+        manifest: @Tier2PackManifest,
+        pack_directory: @[u8],
+        slot_count: u64,
+        source_storage: |pages|::PageBuffer<u8>
+    ) -> bool8
+        requires slot_count > 0u64 && slot_count <= TIER2_PACK_MAX_SLOTS
+        blocks?
+        terminates?
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable source_buf: |pages|::PageBuffer<u8> = move source_storage;
+        let source_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable source_buf);
+        let blocks_ok: bool8 = blocks? emit_block_files(cache, manifest, pack_directory, source_slice, 0u64, slot_count);
+        let pack_len: u64 = emit_pack_wrapper_source(manifest, source_slice);
+        mutable path_buf: [u8; 1024];
+        let pack_path_len: u64 = join_path(pack_directory, @"pack.omg" [..], @mutable path_buf[..]);
+        let pack_ok: bool8 = blocks_ok && (pack_len > 0u64) && blocks? write_file_at_path(@path_buf[0u64..pack_path_len], @source_slice[0u64..pack_len]);
+
+        let build_len: u64 = emit_pack_build_source(source_slice);
+        let build_path_len: u64 = join_path(pack_directory, @"build.omg" [..], @mutable path_buf[..]);
+        let build_ok: bool8 = pack_ok && (build_len > 0u64) && blocks? write_file_at_path(@path_buf[0u64..build_path_len], @source_slice[0u64..build_len]);
+
+        let manifest_len: u64 = emit_pack_manifest_text(manifest, source_slice);
+        let manifest_path_len: u64 = join_path(pack_directory, @"manifest.txt" [..], @mutable path_buf[..]);
+        let all_ok: bool8 = build_ok && blocks? write_file_at_path(@path_buf[0u64..manifest_path_len], @source_slice[0u64..manifest_len]);
+
+        |pages|::release_plain::<u8>(move source_buf);
+        all_ok
+    }
+
+    machine emit_block_files(
+        cache: @|ppc_cache|::PpcExecutionCache,
+        manifest: @Tier2PackManifest,
+        pack_directory: @[u8],
+        source_slice: @mutable [u8],
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> bool8
+        requires slot_cursor <= slot_limit && slot_limit <= TIER2_PACK_MAX_SLOTS
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        transition slot_cursor < slot_limit {
+            false -> true,
+            true -> blocks? emit_one_block_file(cache, manifest, pack_directory, source_slice, slot_cursor, slot_limit)
+        }
+    }
+
+    machine emit_one_block_file(
+        cache: @|ppc_cache|::PpcExecutionCache,
+        manifest: @Tier2PackManifest,
+        pack_directory: @[u8],
+        source_slice: @mutable [u8],
+        slot_cursor: u64,
+        slot_limit: u64
+    ) -> bool8
+        requires slot_cursor < slot_limit && slot_limit <= TIER2_PACK_MAX_SLOTS
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let entry_pc: u32 = manifest.slots[slot_cursor].entry_pc;
+        let emitted_bytes: u64 = |ppc_cache|::emit_hot_superblock_tier2_module(cache, entry_pc, source_slice);
+        mutable filename_buf: [u8; 64];
+        let fn1: u64 = |writer|::append_bytes(@mutable filename_buf[..], 0u64, @"block_" [..]);
+        let fn2: u64 = |writer|::append_dec_u64(@mutable filename_buf[..], fn1, slot_cursor);
+        let fn_len: u64 = |writer|::append_bytes(@mutable filename_buf[..], fn2, @".omg" [..]);
+        mutable path_buf: [u8; 1024];
+        let path_len: u64 = join_path(pack_directory, @filename_buf[0u64..fn_len], @mutable path_buf[..]);
+        let wrote_ok: bool8 = (emitted_bytes > 0u64) && blocks? write_file_at_path(@path_buf[0u64..path_len], @source_slice[0u64..emitted_bytes]);
+        transition wrote_ok {
+            false -> false,
+            true -> blocks? emit_block_files(cache, manifest, pack_directory, source_slice, slot_cursor + 1u64, slot_limit)
+        }
+    }
+}
+
+public machine join_path(
+    base_dir: @[u8],
+    child_name: @[u8],
+    output_buffer: @mutable [u8]
+) -> u64
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let after_base: u64 = |writer|::append_bytes(output_buffer, 0u64, base_dir);
+    let needs_sep: bool8 = (after_base > 0u64) && (output_buffer[after_base - 1u64] != 0x2Fu8) && (output_buffer[after_base - 1u64] != 0x5Cu8);
+    let after_sep: u64 = match needs_sep {
+        true -> |writer|::append_bytes(output_buffer, after_base, @"/" [..]),
+        false -> after_base
+    };
+    |writer|::append_bytes(output_buffer, after_sep, child_name)
+}
+
+public machine compile_tier2_pack_library(
+    omega_executable: @[u8],
+    omega_library_root: @[u8],
+    pack_directory: @[u8],
+    out_library_path: @mutable [u8]
+) -> u64
+    ensures result <= out_library_path.length
+    blocks?
+    reaches |launch_auth|::ProgramLaunch + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable out_dir_buf: [u8; 1024];
+    let out_dir_len: u64 = join_path(pack_directory, @"out" [..], @mutable out_dir_buf[..]);
+    mutable build_omg_buf: [u8; 1024];
+    let build_omg_len: u64 = join_path(pack_directory, @"build.omg" [..], @mutable build_omg_buf[..]);
+
+    let build_args: [@[u8]; 4] = [
+        @"build" [..],
+        @"--build-dir" [..],
+        @out_dir_buf[0u64..out_dir_len],
+        @build_omg_buf[0u64..build_omg_len]
+    ];
+    mutable env_entry_buf: [u8; 1024];
+    let env_prefix_len: u64 = |writer|::append_bytes(@mutable env_entry_buf[..], 0u64, @"OMEGA_LIBRARY_ROOT=" [..]);
+    let env_total_len: u64 = |writer|::append_bytes(@mutable env_entry_buf[..], env_prefix_len, omega_library_root);
+    let env_with_root: [@[u8]; 1] = [@env_entry_buf[0u64..env_total_len]];
+    let env_empty: [@[u8]; 0] = [];
+    let stdio_cfg: |proc|::StdioConfig = |proc|::StdioConfig {
+        stdin: |proc|::StreamMode::Null,
+        stdout: |proc|::StreamMode::Null,
+        stderr: |proc|::StreamMode::Null
+    };
+    let spawn_outcome: |proc|::SpawnOutcome = match omega_library_root.length > 0u64 {
+        true -> blocks? |proc|::ConsoleProcessService::spawn(omega_executable, @build_args[..], @"" [..], @env_with_root[..], stdio_cfg),
+        false -> blocks? |proc|::ConsoleProcessService::spawn(omega_executable, @build_args[..], @"" [..], @env_empty[..], stdio_cfg)
+    };
+    transition spawn_outcome {
+        |proc|::SpawnOutcome::Error { .. } -> 0u64,
+        |proc|::SpawnOutcome::Ok { child } -> blocks? wait_and_resolve(move child, @out_dir_buf[0u64..out_dir_len], out_library_path)
+    }
+
+    machine wait_and_resolve(
+        child: |proc|::SpawnedChild,
+        out_dir: @[u8],
+        out_library_path: @mutable [u8]
+    ) -> u64
+        ensures result <= out_library_path.length
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        let |proc|::SpawnedChild { process, stdin, stdout, stderr } = move child;
+        _ = |proc|::ConsoleProcessService::close_writer(move stdin);
+        _ = |proc|::ConsoleProcessService::close_reader(move stdout);
+        _ = |proc|::ConsoleProcessService::close_reader(move stderr);
+        let wait_res: |proc|::WaitOutcome = blocks? |proc|::ConsoleProcessService::wait(move process);
+        let compile_ok: bool8 = match wait_res {
+            |proc|::WaitOutcome::Ok { status } ->
+                match status {
+                    |proc|::ExitStatus::Exited { code } -> code == 0u32,
+                    _ -> false
+                },
+            |proc|::WaitOutcome::Error { .. } -> false
+        };
+        transition compile_ok {
+            false -> 0u64,
+            true -> blocks? locate_built_library(out_dir, out_library_path)
+        }
+    }
+
+    machine locate_built_library(
+        out_dir: @[u8],
+        out_library_path: @mutable [u8]
+    ) -> u64
+        ensures result <= out_library_path.length
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable ext_buf: [u8; 16];
+        let ext_len: u64 = Tier2ImageOpener::shared_library_extension(@mutable ext_buf[..]);
+        mutable name_buf: [u8; 64];
+        let base_len: u64 = |writer|::append_bytes(@mutable name_buf[..], 0u64, @"nostalgia_tier2_pack" [..]);
+        let full_name_len: u64 = |writer|::append_bytes(@mutable name_buf[..], base_len, @ext_buf[0u64..ext_len]);
+        let candidate_len: u64 = join_path(out_dir, @name_buf[0u64..full_name_len], out_library_path);
+        let exists_primary: bool8 = blocks? check_path_exists(@out_library_path[0u64..candidate_len]);
+        transition exists_primary {
+            true -> candidate_len,
+            false -> blocks? try_lib_prefix(out_dir, @ext_buf[0u64..ext_len], out_library_path)
+        }
+    }
+
+    machine try_lib_prefix(
+        out_dir: @[u8],
+        ext_slice: @[u8],
+        out_library_path: @mutable [u8]
+    ) -> u64
+        ensures result <= out_library_path.length
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable name_buf: [u8; 64];
+        let base_len: u64 = |writer|::append_bytes(@mutable name_buf[..], 0u64, @"libnostalgia_tier2_pack" [..]);
+        let full_name_len: u64 = |writer|::append_bytes(@mutable name_buf[..], base_len, ext_slice);
+        let candidate_len: u64 = join_path(out_dir, @name_buf[0u64..full_name_len], out_library_path);
+        let exists_lib: bool8 = blocks? check_path_exists(@out_library_path[0u64..candidate_len]);
+        transition exists_lib {
+            true -> candidate_len,
+            false -> 0u64
+        }
+    }
+
+    machine check_path_exists(
+        candidate_path: @[u8]
+    ) -> bool8
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        let path_valid: bool8 = |byte_obs|::no_nul(candidate_path);
+        transition path_valid {
+            false -> false,
+            true -> blocks? exists_checked(candidate_path)
+        }
+
+        machine exists_checked(
+            candidate_path: @[u8]
+        ) -> bool8
+            requires |byte_obs|::no_nul(candidate_path)
+            blocks?
+            reaches |fs_auth|::FilesystemMetadataQuery
+        {
+            let checked: @[u8] in |fs_paths|::Path = candidate_path as + |fs_paths|::Path;
+            blocks? |fs|::Filesystem::exists(checked)
+        }
+    }
+}
+
+machine find_cstr_length(
+    buffer: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= buffer.length
+    ensures result <= buffer.length
+    terminates by buffer.length - cursor
+    reaches none
+{
+    transition cursor < buffer.length {
+        false -> cursor,
+        true -> check_byte(buffer, cursor)
+    }
+
+    machine check_byte(
+        buffer: @[u8],
+        cursor: u64
+    ) -> u64
+        requires cursor < buffer.length
+        ensures result <= buffer.length
+        terminates by buffer.length - cursor
+        reaches none
+    {
+        transition buffer[cursor] == 0u8 {
+            true -> cursor,
+            false -> find_cstr_length(buffer, cursor + 1u64)
+        }
+    }
+}
+
+// Canonicalize `library_path`, verify it live through Omega's `{system}/loader`
+// (`open` + `symbol("nostalgia_tier2_exec")` + `close`), and open the process-wide
+// read-only native handle for zero-copy `FunctionFieldBinding` dispatch.
+public machine verify_and_open_tier2_library(
+    library_path: @[u8]
+) -> LoadedTier2Library
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataQuery + |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+{
+    mutable canonical_buf: [u8; 2048];
+    let resolved_len: u64 = blocks? resolve_absolute_path(library_path, @mutable canonical_buf[..]);
+    let target_slice: @[u8] = match resolved_len > 0u64 {
+        true -> @canonical_buf[0u64..resolved_len],
+        false -> library_path
+    };
+    let start_offset: u64 = match (target_slice.length >= 6u64) && (target_slice[0u64] == 0x5Cu8) && (target_slice[1u64] == 0x5Cu8) && (target_slice[2u64] == 0x3Fu8)
+            && (target_slice[3u64] == 0x5Cu8) {
+        true -> 4u64,
+        false -> 0u64
+    };
+    let clean_path: @[u8] = @target_slice[start_offset..target_slice.length];
+
+    let loader_symbol_addr: u64 = blocks? probe_with_system_loader(clean_path);
+    let image_handle: u64 = blocks? Tier2ImageOpener::open_image(clean_path);
+    LoadedTier2Library {
+        valid: image_handle != 0u64,
+        image_handle: image_handle,
+        loader_verified: loader_symbol_addr != 0u64,
+        loader_symbol_address: loader_symbol_addr
+    }
+
+    machine resolve_absolute_path(
+        raw_path: @[u8],
+        out_buffer: @mutable [u8]
+    ) -> u64
+        ensures result <= out_buffer.length
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        let path_valid: bool8 = |byte_obs|::no_nul(raw_path);
+        transition path_valid {
+            false -> 0u64,
+            true -> blocks? do_canonicalize(raw_path, out_buffer)
+        }
+    }
+
+    machine do_canonicalize(
+        raw_path: @[u8],
+        out_buffer: @mutable [u8]
+    ) -> u64
+        requires |byte_obs|::no_nul(raw_path)
+        ensures result <= out_buffer.length
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        let checked: @[u8] in |fs_paths|::Path = raw_path as + |fs_paths|::Path;
+        let canon_res: |fs|::UnitResult = blocks? |fs|::Filesystem::canonicalize(checked, out_buffer);
+        transition canon_res {
+            |fs|::UnitResult::Ok -> find_cstr_length(@$out_buffer, 0u64),
+            |fs|::UnitResult::Error { .. } -> 0u64
+        }
+    }
+
+    machine probe_with_system_loader(
+        clean_path: @[u8]
+    ) -> u64
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        let path_valid: bool8 = |byte_obs|::no_nul(clean_path);
+        transition path_valid {
+            false -> 0u64,
+            true -> blocks? open_and_query(clean_path)
+        }
+    }
+
+    machine open_and_query(
+        clean_path: @[u8]
+    ) -> u64
+        requires |byte_obs|::no_nul(clean_path)
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        let checked: @[u8] in |fs_paths|::Path = clean_path as + |fs_paths|::Path;
+        let load_result: |sys_loader|::LoadResult = blocks? |sys_loader|::open(checked);
+        transition load_result {
+            |sys_loader|::LoadResult::Error -> 0u64,
+            |sys_loader|::LoadResult::Ok { library } -> blocks? query_and_close(move library)
+        }
+    }
+
+    machine query_and_close(
+        library: |sys_loader|::Library
+    ) -> u64
+        blocks?
+        reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+    {
+        let symbol_addr: u64 = blocks? |sys_loader|::symbol(@library, @"nostalgia_tier2_exec" [..]);
+        _ = blocks? |sys_loader|::close(move library);
+        symbol_addr
+    }
+}
+
+public machine close_tier2_library(
+    loaded: LoadedTier2Library
+) -> bool8
+    blocks?
+    reaches |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution
+{
+    transition loaded.valid && (loaded.image_handle != 0u64) {
+        false -> true,
+        true -> blocks? Tier2ImageOpener::close_image(loaded.image_handle)
+    }
+}
