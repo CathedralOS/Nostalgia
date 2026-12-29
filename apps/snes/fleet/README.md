@@ -55,6 +55,8 @@ build/snes/audit/omega-program 2960 --replay tests/snes/island.sgc world.zip
 build/snes/audit/omega-program 2960 --replay tests/snes/fleet/ground.sgc world.zip
 build/snes/audit/omega-program 5100 --replay tests/snes/gsu/flight.sgc star-fox.zip
 build/snes/audit/omega-program 5100 --replay tests/snes/fleet/coast.sgc star-fox.zip
+build/snes/audit/omega-program 1650 --replay tests/snes/fleet/mute_city.sgc f-zero.zip
+build/snes/fleet/omega-program 1 160 1 --profile 1490 --render 1 tests/snes/fleet/straight.sgc f-zero.zip
 ~~~
 
 The replay audit exits successfully only when one serial reference run and a parallel pair with one screen disconnected finish the requested length and agree. Exit 5 means a mismatch. The reference and optimized displays must also agree on the final image. Run each control with the same image revision. Recorded fingerprints are decimal values for the final picture. They provide repeatable checks on input response and output changes.
@@ -63,8 +65,11 @@ The replay audit exits successfully only when one serial reference run and a par
 |---|---:|---:|---:|---:|
 | World, island | 2960 | 2575 | 4815699565664710401 | 983658830159522312 |
 | Star Fox, flight | 5100 | 4875 | 3990677544940482053 | 17534312850816501696 |
+| F-Zero, Mute City | 1650 | 1557 | 15919469849063354900 | 2692267360631318402 |
 
 The ground tape releases B during the last 26 fields. The coast tape removes the final 118 fields of steering and firing. Both controls changed memory and sound as well as the picture. The original tapes have reviewed gameplay landmarks in [verification](../../../docs/snes/VERIFICATION.md). The additional input comparisons alone cannot establish accuracy.
+
+On F-Zero (USA), the [Mute City tape](../../../tests/snes/fleet/mute_city.sgc) presses Start through the menus, then holds B. The reviewed capture showed READY at field 1400. Right joins B at field 1551. At field 1650 the vehicle had turned and REVERSE appeared. The [straight control](../../../tests/snes/fleet/straight.sgc) keeps B alone and showed 331 km/h facing down the track. The steering tape passed the reference and rendered/headless audit. The straight control used one rendered board. Both reached 1557 polls with different pictures, PCM and memory. See the [horizontal timer comparison](PERFORMANCE.md#horizontal-timer-comparison).
 
 The directory audit also accepts two optional numbers after the directory. Give each invocation a zero-based index and the same partition count. The partition depends on filename bytes. Six partitions covered 763 unique filenames. Across three paths per case, 760 completed 120 fields, the two small images and nested collection were rejected, and no recorded observations disagreed. This test uses neutral input.
 

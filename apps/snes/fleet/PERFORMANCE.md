@@ -100,6 +100,25 @@ Mean full-board time fell 13.5% and isolated raster time fell 18.9% in this acti
 
 At field 2960 all four runs agreed on PC, master clock, 2575 input polls, sample count, PCM, memory and picture. A separate [replay audit](README.md#replaying-inputs) found the same results on a serial reference and a rendered/headless pair, omitting picture for the disconnected slot. The [synthetic scanline digest](../../../tests/snes/raster/README.md#comparing-two-renderers) also matched across 32,768 lines.
 
+### Horizontal timer comparison
+
+An armed horizontal IRQ used to force both halves of every ordinary CPU read through the full timing sequencer. An instrumented F-Zero run at fields 421–470 recorded zero reads on the existing quiet path. [Timing](../../../consoles/snes/core/timing.omg) now tests the programmed edge in the interval from just after the initial beam position through the final clock, including VTIME selection in combined mode. A read crossing the interrupt edge still runs both timing advances. The refresh, HBlank, HDMA, joypad and line boundary guards are unchanged.
+
+Profile the [F-Zero (USA) race](../../../tests/snes/fleet/mute_city.sgc) headless for 160 fields after 1490 fields of warm-up. The tape accelerates and adds Right for the final 100 fields. These fixed-length runs used one worker with affinity set to logical CPU 2. Compare `eaa1c70` (A) with the shared interrupt predicate (B).
+
+~~~sh
+build/snes/fleet/omega-program 1 160 1 --profile 1490 --render 0 tests/snes/fleet/mute_city.sgc f-zero.zip
+~~~
+
+| Order | Full board ms/field, A → B | Isolated audio ms/field, A → B | Isolated raster and clocks ms/field, A → B |
+| --- | ---: | ---: | ---: |
+| A, B | 1.959 → 1.333 | 0.477 → 0.363 | 0.326 → 0.241 |
+| B, A | 1.414 → 1.303 | 0.320 → 0.358 | 0.232 → 0.244 |
+| B, A | 2.187 → 1.876 | 0.512 → 0.505 | 0.358 → 0.357 |
+| A, B | 2.164 → 1.469 | 0.525 → 0.377 | 0.349 → 0.266 |
+
+Full-board time fell in all four pairs, from 1.931 to 1.495 ms/field on average. The 22.6% mean reduction includes substantial background variation. Even the untouched audio probe fell 12.6% on average. The third pair had nearly equal component timings and a 14.2% full-board reduction. These short runs do not predict fleet throughput. All eight slot reports matched at field 1650 on PC, master clock, 1557 controller polls, 878,553 sample pairs, PCM and memory. See the [rendered comparison and steering control](README.md#replaying-inputs).
+
 ## Earlier sustained measurements
 
 Warm up 420 fields, then measure 60 wall seconds. The mix cycles through Super Mario World, Star Fox, F-Zero and Super Metroid. All machines receive the [same input](../../../tests/snes/island.sgc) through warm-up and measurement and release buttons at EOF. These windows can include menus, idle scenes and attract sequences. In particular, a tape for one cartridge does not establish gameplay on its neighbors. The runs below predate the quiet CPU read interval optimization and the added desktop status strip.
