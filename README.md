@@ -19,7 +19,7 @@
 
 | Directory | Question | Contents |
 |---|---|---|
-| `consoles/` | What machine are we emulating? | `nes/`, `snes/`, `n64/`, `gba/`, `gbc/`, `ps1/`, `gamecube/`, `wii/` (Migrated); `ps2/` (loader), `dreamcast/` (direct execution), `genesis/` (Planned) |
+| `consoles/` | What machine are we emulating? | `nes/`, `snes/`, `n64/`, `gba/`, `gbc/`, `ps1/`, `gamecube/`, `wii/` (migrated), `ps2/` (loader), `dreamcast/` (direct execution), [Genesis / Mega Drive](consoles/genesis/README.md) (cartridge reset and instruction probe) |
 | `runtime/` | How do we execute and coordinate machines? | Strict 5-layer DAG: `machines/` -> `topology/` -> `execution/` -> `timeline/` -> `sessions/` |
 | `media/` | What content can we load and interpret? | `cartridges/`, `discs/`, `saves/` |
 | `host/` | How do we interact with the real computer? | `graphics/`, `audio/`, `input/`, `library/`, `threading/`, `web/` |
