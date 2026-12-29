@@ -1,0 +1,1117 @@
+// Layer 4 room entry for `runtime/sessions/`.
+//
+// Unified `Session` coordinator tying `UniverseTime`, up to 1,024 resident
+// machines (rational clocks, power states, coin-cell RTCs advancing even while
+// powered off, fault verdicts), `Topology`, `IslandPartition`, `NtasMovie`
+// playback/recording, and `RewindRing` together.
+
+use {nostalgia_runtime_execution}/island.omg;
+use {nostalgia_runtime_execution}/scheduler.omg;
+use {nostalgia_runtime_execution}/universe_time.omg;
+use {nostalgia_runtime_machines}/clocks.omg;
+use {nostalgia_runtime_machines}/faults.omg;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_runtime_machines}/settings.omg;
+use {nostalgia_runtime_timeline}/checkpoint.omg;
+use {nostalgia_runtime_timeline}/ntas.omg;
+use {nostalgia_runtime_timeline}/rewind.omg;
+use {nostalgia_runtime_topology}/events.omg;
+use {nostalgia_runtime_topology}/peripherals.omg;
+use {nostalgia_runtime_topology}/topology.omg;
+use {nostalgia_runtime_topology}/wires.omg;
+
+public const SESSION_MAX_MACHINES: u64 = 1024u64;
+public const SESSION_MAX_SLICES_PER_STEP: u64 = 256u64;
+
+public data PowerState [copy] {
+    case Off;
+    case Running;
+    case Halted;
+}
+
+public data SessionMode [copy] {
+    case Interactive;
+    case Recording;
+    case Playback;
+}
+
+public data AddMachineResult [copy] {
+    case SessionFull;
+    case InvalidProfile;
+    case Added(machine_id: u32);
+}
+
+public data LoadMovieResult [copy] {
+    case Loaded(restored_from_savestate: bool8);
+    case InvalidSavestate;
+    case ProfileLimitExceeded;
+}
+
+public data StepSessionResult [copy] {
+    case ReachedTarget(slices_executed: u64, events_applied: u64);
+    case SliceBudgetExhausted(slices_executed: u64, events_applied: u64);
+}
+
+public data MachineSlot [copy] {
+    occupied: bool8;
+    machine_id: u32;
+    profile: |settings|::DeterministicHardwareProfile;
+    power_state: PowerState;
+    boot_generation: u32;
+    clock_rate_num: u64;
+    clock_rate_den: u64;
+    total_cycles: u64;
+    remainder_hi: u64;
+    remainder_lo: u64;
+    last_sync_time: |universe_time|::UniverseTime;
+    rtc_unix_seconds: u64;
+    rtc_subsecond_ps: u64;
+    disc_cover_open: bool8;
+    last_input_buttons: u32;
+    last_input_axes: u32;
+    last_fault: |faults|::FaultVerdict;
+    last_step_cycles: u64;
+}
+
+public data Session
+    requires machine_count <= 1024u64
+{
+    universe_time: |universe_time|::UniverseTime;
+    mode: SessionMode;
+    machine_count: u64;
+    machines: [MachineSlot; 1024];
+    topology: |topology|::Topology;
+    islands: |island|::IslandPartition;
+    islands_dirty: bool8;
+    movie: |ntas|::NtasMovie;
+    movie_event_cursor: u64;
+    rewind_ring: |rewind|::RewindRing;
+    processed_event_count: u64;
+    total_slices_executed: u64;
+}
+
+public machine init_session(
+    session: @mutable Session
+)
+    reaches none
+{
+    session.universe_time = |universe_time|::universe_time_zero();
+    session.mode = SessionMode::Interactive;
+    clear_machine_slots(session, 0u64, session.machine_count);
+    session.machine_count = 0u64;
+    |topology|::reset_topology(@mutable session.topology);
+    |island|::rebuild_island_partition(@mutable session.islands, 0u64, @session.topology);
+    session.islands_dirty = false;
+    |ntas|::reset_ntas_movie(@mutable session.movie);
+    session.movie_event_cursor = 0u64;
+    |rewind|::reset_rewind_ring(@mutable session.rewind_ring);
+    session.processed_event_count = 0u64;
+    session.total_slices_executed = 0u64;
+
+    machine clear_machine_slots(
+        session: @mutable Session,
+        slot_index: u64,
+        limit: u64
+    )
+        requires slot_index <= limit && limit <= SESSION_MAX_MACHINES
+        terminates by limit - slot_index
+        reaches none
+    {
+        transition slot_index < limit {
+            false -> {},
+            true -> clear_one_slot(session, slot_index, limit)
+        }
+    }
+
+    machine clear_one_slot(
+        session: @mutable Session,
+        slot_index: u64,
+        limit: u64
+    )
+        requires slot_index < limit && limit <= SESSION_MAX_MACHINES
+        terminates by limit - slot_index
+        reaches none
+    {
+        session.machines[slot_index].occupied = false;
+        session.machines[slot_index].power_state = PowerState::Off;
+        clear_machine_slots(session, slot_index + 1u64, limit);
+    }
+}
+
+public machine add_machine(
+    session: @mutable Session,
+    profile: |settings|::DeterministicHardwareProfile
+) -> AddMachineResult
+    reaches none
+{
+    let profile_valid: bool8 = |settings|::verify_profile_hash(@profile);
+    transition profile_valid {
+        false -> AddMachineResult::InvalidProfile,
+        true -> check_capacity(session, profile)
+    }
+
+    machine check_capacity(
+        session: @mutable Session,
+        profile: |settings|::DeterministicHardwareProfile
+    ) -> AddMachineResult
+        reaches none
+    {
+        transition session.machine_count < SESSION_MAX_MACHINES {
+            false -> AddMachineResult::SessionFull,
+            true -> append_slot(session, profile)
+        }
+    }
+
+    machine append_slot(
+        session: @mutable Session,
+        profile: |settings|::DeterministicHardwareProfile
+    ) -> AddMachineResult
+        requires session.machine_count < SESSION_MAX_MACHINES
+        reaches none
+    {
+        let slot_index: u64 = session.machine_count;
+        let machine_id: u32 = slot_index as u32;
+        let base_clock: |clocks|::RationalClock = |machines|::default_clock_for_console(profile.console_kind, profile.region);
+        let trimmed_clock: |clocks|::RationalClock = |clocks|::apply_crystal_ppm_trim(base_clock, profile.crystal_ppm_trim);
+        session.machines[slot_index] = MachineSlot {
+            occupied: true,
+            machine_id: machine_id,
+            profile: profile,
+            power_state: PowerState::Running,
+            boot_generation: 1u32,
+            clock_rate_num: trimmed_clock.rate_num,
+            clock_rate_den: trimmed_clock.rate_den,
+            total_cycles: 0u64,
+            remainder_hi: 0u64,
+            remainder_lo: 0u64,
+            last_sync_time: session.universe_time,
+            rtc_unix_seconds: profile.initial_rtc_unix_seconds,
+            rtc_subsecond_ps: 0u64,
+            disc_cover_open: false,
+            last_input_buttons: 0u32,
+            last_input_axes: 0u32,
+            last_fault: |faults|::verdict_none(),
+            last_step_cycles: 0u64
+        };
+        session.machine_count = slot_index + 1u64;
+        session.islands_dirty = true;
+        AddMachineResult::Added { machine_id: machine_id }
+    }
+}
+
+public machine sync_session_islands(
+    session: @mutable Session
+)
+    reaches none
+{
+    transition session.islands_dirty {
+        false -> {},
+        true -> rebuild_now(session)
+    }
+
+    machine rebuild_now(
+        session: @mutable Session
+    )
+        reaches none
+    {
+        |island|::rebuild_island_partition(@mutable session.islands, session.machine_count, @session.topology);
+        session.islands_dirty = false;
+    }
+}
+
+public machine attach_session_link_wire(
+    session: @mutable Session,
+    kind: |wires|::WireKind,
+    machine_a: u32,
+    port_a: u8,
+    machine_b: u32,
+    port_b: u8,
+    min_propagation_ps: u64
+) -> |topology|::AddWireResult
+    reaches none
+{
+    let result: |topology|::AddWireResult = |topology|::add_link_wire(
+        @mutable session.topology,
+        kind,
+        |machines|::make_machine_id(machine_a),
+        port_a,
+        |machines|::make_machine_id(machine_b),
+        port_b,
+        min_propagation_ps
+    );
+    let added: bool8 = result in |topology|::AddWireResult::Added;
+    let next_dirty: bool8 = session.islands_dirty || added;
+    session.islands_dirty = next_dirty;
+    result
+}
+
+public machine detach_session_link_wire(
+    session: @mutable Session,
+    wire_id: u32
+) -> bool8
+    reaches none
+{
+    let removed: bool8 = |topology|::remove_link_wire(@mutable session.topology, wire_id);
+    let next_dirty: bool8 = session.islands_dirty || removed;
+    session.islands_dirty = next_dirty;
+    removed
+}
+
+public machine detach_session_wires_between(
+    session: @mutable Session,
+    machine_a: u32,
+    machine_b: u32
+) -> u64
+    reaches none
+{
+    let removed_count: u64 = |topology|::remove_wires_between(@mutable session.topology, machine_a, machine_b);
+    let next_dirty: bool8 = session.islands_dirty || (removed_count > 0u64);
+    session.islands_dirty = next_dirty;
+    removed_count
+}
+
+public machine record_session_event(
+    session: @mutable Session,
+    event: |events|::PhysicalEvent
+) -> bool8
+    reaches none
+{
+    |ntas|::insert_movie_event(@mutable session.movie, event)
+}
+
+public machine apply_session_physical_event(
+    session: @mutable Session,
+    event: |events|::PhysicalEvent
+) -> bool8
+    reaches none
+{
+    let applied: bool8 = dispatch_event(session, event);
+    session.processed_event_count = session.processed_event_count +% 1u64;
+    applied
+
+    machine dispatch_event(
+        session: @mutable Session,
+        event: |events|::PhysicalEvent
+    ) -> bool8
+        reaches none
+    {
+        transition event.kind {
+            |events|::PhysicalEventKind::InputState -> apply_input_state(session, event),
+            |events|::PhysicalEventKind::ControllerPlug -> apply_attach_peripheral(session, event, |peripherals|::PeripheralKind::Controller),
+            |events|::PhysicalEventKind::ControllerUnplug -> |topology|::detach_peripheral(@mutable session.topology, event.peripheral_id),
+            |events|::PhysicalEventKind::MemCardPull -> |topology|::detach_peripheral(@mutable session.topology, event.peripheral_id),
+            |events|::PhysicalEventKind::MemCardInsert -> apply_attach_peripheral(session, event, |peripherals|::PeripheralKind::MemoryCard),
+            |events|::PhysicalEventKind::MemCardMove ->
+                |topology|::move_peripheral(@mutable session.topology, event.peripheral_id, event.secondary_machine_id, event.secondary_port_index),
+            |events|::PhysicalEventKind::DiscCoverOpen -> apply_disc_cover(session, event.machine_id, true),
+            |events|::PhysicalEventKind::DiscCoverClose -> apply_disc_cover(session, event.machine_id, false),
+            |events|::PhysicalEventKind::DiscInsert -> apply_attach_peripheral(session, event, |peripherals|::PeripheralKind::OpticalDisc),
+            |events|::PhysicalEventKind::DiscRemove -> |topology|::detach_peripheral(@mutable session.topology, event.peripheral_id),
+            |events|::PhysicalEventKind::DiscSwap -> apply_swap_peripheral(session, event, |peripherals|::PeripheralKind::OpticalDisc),
+            |events|::PhysicalEventKind::LinkCableAttach -> apply_link_cable_attach(session, event),
+            |events|::PhysicalEventKind::LinkCableDetach -> apply_link_cable_detach(session, event),
+            |events|::PhysicalEventKind::PowerOff -> apply_power_off(session, event.machine_id),
+            |events|::PhysicalEventKind::PowerOn -> apply_power_on(session, event.machine_id),
+            |events|::PhysicalEventKind::HardReset -> apply_hard_reset(session, event.machine_id),
+            |events|::PhysicalEventKind::CartridgeSwap -> apply_swap_peripheral(session, event, |peripherals|::PeripheralKind::Cartridge)
+        }
+    }
+
+    machine apply_input_state(
+        session: @mutable Session,
+        event: |events|::PhysicalEvent
+    ) -> bool8
+        reaches none
+    {
+        let machine_index: u64 = event.machine_id as u64;
+        transition machine_index < session.machine_count {
+            false -> false,
+            true -> store_input(session, machine_index, event.payload_primary, event.payload_secondary)
+        }
+    }
+
+    machine store_input(
+        session: @mutable Session,
+        machine_index: u64,
+        buttons: u32,
+        axes: u32
+    ) -> bool8
+        requires machine_index < SESSION_MAX_MACHINES
+        reaches none
+    {
+        session.machines[machine_index].last_input_buttons = buttons;
+        session.machines[machine_index].last_input_axes = axes;
+        true
+    }
+
+    machine apply_attach_peripheral(
+        session: @mutable Session,
+        event: |events|::PhysicalEvent,
+        kind: |peripherals|::PeripheralKind
+    ) -> bool8
+        reaches none
+    {
+        let attachment: |peripherals|::PeripheralAttachment = |peripherals|::make_peripheral_attachment(
+            event.peripheral_id,
+            kind,
+            event.machine_id,
+            event.port_index,
+            (event.payload_primary & 0xFFu32) as u8
+        );
+        let outcome: |topology|::AttachPeripheralResult = |topology|::attach_peripheral(@mutable session.topology, attachment);
+        outcome in |topology|::AttachPeripheralResult::Attached
+    }
+
+    machine apply_swap_peripheral(
+        session: @mutable Session,
+        event: |events|::PhysicalEvent,
+        kind: |peripherals|::PeripheralKind
+    ) -> bool8
+        reaches none
+    {
+        let _old_removed: bool8 = |topology|::detach_peripheral(@mutable session.topology, event.payload_secondary);
+        apply_attach_peripheral(session, event, kind)
+    }
+
+    machine apply_disc_cover(
+        session: @mutable Session,
+        machine_id: u32,
+        cover_open: bool8
+    ) -> bool8
+        reaches none
+    {
+        let machine_index: u64 = machine_id as u64;
+        transition machine_index < session.machine_count {
+            false -> false,
+            true -> update_cover(session, machine_index, cover_open)
+        }
+    }
+
+    machine update_cover(
+        session: @mutable Session,
+        machine_index: u64,
+        cover_open: bool8
+    ) -> bool8
+        requires machine_index < SESSION_MAX_MACHINES
+        reaches none
+    {
+        session.machines[machine_index].disc_cover_open = cover_open;
+        true
+    }
+
+    machine apply_link_cable_attach(
+        session: @mutable Session,
+        event: |events|::PhysicalEvent
+    ) -> bool8
+        reaches none
+    {
+        let decoded_kind: |wires|::DecodedWireKind = |wires|::wire_kind_from_u8((event.payload_primary & 0xFFu32) as u8);
+        let wire_kind: |wires|::WireKind = match decoded_kind {
+            |wires|::DecodedWireKind::Valid { kind } -> kind,
+            |wires|::DecodedWireKind::Invalid -> |wires|::WireKind::JoybusGcGba
+        };
+        let propagation_ps: u64 = match event.payload_secondary > 0u32 {
+            true -> event.payload_secondary as u64,
+            false -> 500_000u64
+        };
+        let outcome: |topology|::AddWireResult = attach_session_link_wire(
+            session,
+            wire_kind,
+            event.machine_id,
+            event.port_index,
+            event.secondary_machine_id,
+            event.secondary_port_index,
+            propagation_ps
+        );
+        outcome in |topology|::AddWireResult::Added
+    }
+
+    machine apply_link_cable_detach(
+        session: @mutable Session,
+        event: |events|::PhysicalEvent
+    ) -> bool8
+        reaches none
+    {
+        transition event.peripheral_id > 0u32 {
+            true -> detach_session_link_wire(session, event.peripheral_id),
+            false -> detach_between_any(session, event.machine_id, event.secondary_machine_id)
+        }
+
+        machine detach_between_any(
+            session: @mutable Session,
+            machine_a: u32,
+            machine_b: u32
+        ) -> bool8
+            reaches none
+        {
+            let removed_count: u64 = detach_session_wires_between(session, machine_a, machine_b);
+            removed_count > 0u64
+        }
+    }
+
+    machine apply_power_off(
+        session: @mutable Session,
+        machine_id: u32
+    ) -> bool8
+        reaches none
+    {
+        let machine_index: u64 = machine_id as u64;
+        transition machine_index < session.machine_count {
+            false -> false,
+            true -> set_power_off(session, machine_index)
+        }
+    }
+
+    machine set_power_off(
+        session: @mutable Session,
+        machine_index: u64
+    ) -> bool8
+        requires machine_index < SESSION_MAX_MACHINES
+        reaches none
+    {
+        session.machines[machine_index].power_state = PowerState::Off;
+        session.machines[machine_index].last_step_cycles = 0u64;
+        true
+    }
+
+    machine apply_power_on(
+        session: @mutable Session,
+        machine_id: u32
+    ) -> bool8
+        reaches none
+    {
+        let machine_index: u64 = machine_id as u64;
+        transition machine_index < session.machine_count {
+            false -> false,
+            true -> set_power_on(session, machine_index)
+        }
+    }
+
+    machine set_power_on(
+        session: @mutable Session,
+        machine_index: u64
+    ) -> bool8
+        requires machine_index < SESSION_MAX_MACHINES
+        reaches none
+    {
+        let was_off: bool8 = session.machines[machine_index].power_state == PowerState::Off;
+        let next_gen: u32 = match was_off {
+            true -> session.machines[machine_index].boot_generation +% 1u32,
+            false -> session.machines[machine_index].boot_generation
+        };
+        session.machines[machine_index].power_state = PowerState::Running;
+        session.machines[machine_index].boot_generation = next_gen;
+        session.machines[machine_index].remainder_hi = 0u64;
+        session.machines[machine_index].remainder_lo = 0u64;
+        session.machines[machine_index].last_sync_time = session.universe_time;
+        session.machines[machine_index].last_fault = |faults|::verdict_none();
+        true
+    }
+
+    machine apply_hard_reset(
+        session: @mutable Session,
+        machine_id: u32
+    ) -> bool8
+        reaches none
+    {
+        let machine_index: u64 = machine_id as u64;
+        transition machine_index < session.machine_count {
+            false -> false,
+            true -> perform_hard_reset(session, machine_index)
+        }
+    }
+
+    machine perform_hard_reset(
+        session: @mutable Session,
+        machine_index: u64
+    ) -> bool8
+        requires machine_index < SESSION_MAX_MACHINES
+        reaches none
+    {
+        session.machines[machine_index].power_state = PowerState::Running;
+        session.machines[machine_index].boot_generation = session.machines[machine_index].boot_generation +% 1u32;
+        session.machines[machine_index].remainder_hi = 0u64;
+        session.machines[machine_index].remainder_lo = 0u64;
+        session.machines[machine_index].last_sync_time = session.universe_time;
+        session.machines[machine_index].last_fault = |faults|::verdict_none();
+        true
+    }
+}
+
+// Load an `NtasMovie` (`ColdBoot` or `FromSavestate`) into `session`, setting up
+// all machines, initial wires/peripherals, starting `UniverseTime`, and playback cursor.
+public machine load_session_movie(
+    session: @mutable Session,
+    movie: @|ntas|::NtasMovie,
+    scratch_envelope: @mutable |checkpoint|::CheckpointEnvelope
+) -> LoadMovieResult
+    reaches none
+{
+    init_session(session);
+    |ntas|::copy_ntas_movie(@mutable session.movie, movie);
+    session.mode = SessionMode::Playback;
+    session.movie_event_cursor = 0u64;
+
+    transition movie.start_mode {
+        |ntas|::StartMode::ColdBoot -> finish_load(session, movie, movie.start_time, false),
+        |ntas|::StartMode::FromSavestate -> decode_embedded_snapshot(session, movie, scratch_envelope)
+    }
+
+    machine decode_embedded_snapshot(
+        session: @mutable Session,
+        movie: @|ntas|::NtasMovie,
+        scratch_envelope: @mutable |checkpoint|::CheckpointEnvelope
+    ) -> LoadMovieResult
+        reaches none
+    {
+        let decode_outcome: |checkpoint|::CheckpointDecodeOutcome = |checkpoint|::decode_checkpoint_envelope(
+            @movie.savestate_bytes[0u64..movie.savestate_length],
+            scratch_envelope
+        );
+        transition decode_outcome {
+            |checkpoint|::CheckpointDecodeOutcome::Invalid { error } -> LoadMovieResult::InvalidSavestate,
+            |checkpoint|::CheckpointDecodeOutcome::Ok { bytes_read } -> finish_load(session, movie, scratch_envelope.universe_time, true)
+        }
+    }
+
+    machine finish_load(
+        session: @mutable Session,
+        movie: @|ntas|::NtasMovie,
+        initial_time: |universe_time|::UniverseTime,
+        from_savestate: bool8
+    ) -> LoadMovieResult
+        reaches none
+    {
+        session.universe_time = initial_time;
+        let profiles_ok: bool8 = install_profiles(session, movie, 0u64, movie.profile_count);
+        transition profiles_ok {
+            false -> LoadMovieResult::ProfileLimitExceeded,
+            true -> install_topology_and_sync(session, movie, from_savestate)
+        }
+    }
+
+    machine install_profiles(
+        session: @mutable Session,
+        movie: @|ntas|::NtasMovie,
+        profile_index: u64,
+        limit: u64
+    ) -> bool8
+        requires profile_index <= limit && limit <= |ntas|::NTAS_MAX_PROFILES
+        terminates by limit - profile_index
+        reaches none
+    {
+        transition profile_index < limit {
+            false -> true,
+            true -> install_one_profile(session, movie, profile_index, limit)
+        }
+    }
+
+    machine install_one_profile(
+        session: @mutable Session,
+        movie: @|ntas|::NtasMovie,
+        profile_index: u64,
+        limit: u64
+    ) -> bool8
+        requires profile_index < limit && limit <= |ntas|::NTAS_MAX_PROFILES
+        terminates by limit - profile_index
+        reaches none
+    {
+        let added: AddMachineResult = add_machine(session, movie.profiles[profile_index]);
+        transition added {
+            AddMachineResult::Added { machine_id } -> install_profiles(session, movie, profile_index + 1u64, limit),
+            AddMachineResult::SessionFull -> false,
+            AddMachineResult::InvalidProfile -> false
+        }
+    }
+
+    machine install_topology_and_sync(
+        session: @mutable Session,
+        movie: @|ntas|::NtasMovie,
+        from_savestate: bool8
+    ) -> LoadMovieResult
+        reaches none
+    {
+        install_wires(session, movie, 0u64, movie.initial_wire_count);
+        install_attachments(session, movie, 0u64, movie.initial_attachment_count);
+        sync_session_islands(session);
+        LoadMovieResult::Loaded { restored_from_savestate: from_savestate }
+    }
+
+    machine install_wires(
+        session: @mutable Session,
+        movie: @|ntas|::NtasMovie,
+        wire_index: u64,
+        limit: u64
+    )
+        requires wire_index <= limit && limit <= |ntas|::NTAS_MAX_INITIAL_WIRES
+        terminates by limit - wire_index
+        reaches none
+    {
+        transition wire_index < limit {
+            false -> {},
+            true -> install_one_wire(session, movie, wire_index, limit)
+        }
+    }
+
+    machine install_one_wire(
+        session: @mutable Session,
+        movie: @|ntas|::NtasMovie,
+        wire_index: u64,
+        limit: u64
+    )
+        requires wire_index < limit && limit <= |ntas|::NTAS_MAX_INITIAL_WIRES
+        terminates by limit - wire_index
+        reaches none
+    {
+        let spec: |ntas|::NtasWireSpec = movie.initial_wires[wire_index];
+        let _added: |topology|::AddWireResult = attach_session_link_wire(
+            session,
+            spec.kind,
+            spec.machine_a,
+            spec.port_a,
+            spec.machine_b,
+            spec.port_b,
+            spec.min_propagation_ps
+        );
+        install_wires(session, movie, wire_index + 1u64, limit);
+    }
+
+    machine install_attachments(
+        session: @mutable Session,
+        movie: @|ntas|::NtasMovie,
+        attachment_index: u64,
+        limit: u64
+    )
+        requires attachment_index <= limit && limit <= |ntas|::NTAS_MAX_INITIAL_ATTACHMENTS
+        terminates by limit - attachment_index
+        reaches none
+    {
+        transition attachment_index < limit {
+            false -> {},
+            true -> install_one_attachment(session, movie, attachment_index, limit)
+        }
+    }
+
+    machine install_one_attachment(
+        session: @mutable Session,
+        movie: @|ntas|::NtasMovie,
+        attachment_index: u64,
+        limit: u64
+    )
+        requires attachment_index < limit && limit <= |ntas|::NTAS_MAX_INITIAL_ATTACHMENTS
+        terminates by limit - attachment_index
+        reaches none
+    {
+        let _attached: |topology|::AttachPeripheralResult = |topology|::attach_peripheral(
+            @mutable session.topology,
+            movie.initial_attachments[attachment_index]
+        );
+        install_attachments(session, movie, attachment_index + 1u64, limit);
+    }
+}
+
+// Advance every resident machine by `delta_ps`:
+//   1. Coin-cell RTC ticks unconditionally on `UniverseTime` EVEN WHEN `Off`.
+//   2. Rational `ClockAccumulator` steps ONLY while `power_state == Running`.
+machine advance_all_machines_by_ps(
+    session: @mutable Session,
+    delta_ps: u64,
+    end_time: |universe_time|::UniverseTime
+)
+    reaches none
+{
+    advance_loop(session, 0u64, session.machine_count, delta_ps, end_time);
+
+    machine advance_loop(
+        session: @mutable Session,
+        machine_index: u64,
+        limit: u64,
+        delta_ps: u64,
+        end_time: |universe_time|::UniverseTime
+    )
+        requires machine_index <= limit && limit <= SESSION_MAX_MACHINES
+        terminates by limit - machine_index
+        reaches none
+    {
+        transition machine_index < limit {
+            false -> {},
+            true -> advance_one_machine(session, machine_index, limit, delta_ps, end_time)
+        }
+    }
+
+    machine advance_one_machine(
+        session: @mutable Session,
+        machine_index: u64,
+        limit: u64,
+        delta_ps: u64,
+        end_time: |universe_time|::UniverseTime
+    )
+        requires machine_index < limit && limit <= SESSION_MAX_MACHINES
+        terminates by limit - machine_index
+        reaches none
+    {
+        let is_occupied: bool8 = session.machines[machine_index].occupied;
+        match is_occupied {
+            true -> tick_occupied_machine(session, machine_index, delta_ps, end_time),
+            false -> {}
+        };
+        advance_loop(session, machine_index + 1u64, limit, delta_ps, end_time);
+    }
+
+    machine tick_occupied_machine(
+        session: @mutable Session,
+        machine_index: u64,
+        delta_ps: u64,
+        end_time: |universe_time|::UniverseTime
+    )
+        requires machine_index < SESSION_MAX_MACHINES
+        reaches none
+    {
+        // Advance coin-cell RTC unconditionally (even while powered off!).
+        let combined_ps: |universe_time|::U128AddResult = |universe_time|::add_u128_with_carry(
+            |universe_time|::U128Value {
+                hi: 0u64,
+                lo: session.machines[machine_index].rtc_subsecond_ps
+            },
+            |universe_time|::U128Value { hi: 0u64, lo: delta_ps }
+        );
+        let rtc_div: |universe_time|::U128DivMod = |universe_time|::divmod_u129_by_u128(
+            0u64,
+            combined_ps.value,
+            |universe_time|::U128Value { hi: 0u64, lo: |universe_time|::PICOSECONDS_PER_SECOND }
+        );
+        session.machines[machine_index].rtc_unix_seconds = session.machines[machine_index].rtc_unix_seconds +% rtc_div.quotient.lo;
+        session.machines[machine_index].rtc_subsecond_ps = rtc_div.remainder.lo;
+
+        let is_running: bool8 = session.machines[machine_index].power_state == PowerState::Running;
+        transition is_running {
+            true -> step_running_clock(session, machine_index, delta_ps),
+            false -> freeze_halted_clock(session, machine_index, end_time)
+        }
+    }
+
+    machine step_running_clock(
+        session: @mutable Session,
+        machine_index: u64,
+        delta_ps: u64
+    )
+        requires machine_index < SESSION_MAX_MACHINES
+        reaches none
+    {
+        let rate_num: u64 = session.machines[machine_index].clock_rate_num;
+        let rate_den: u64 = session.machines[machine_index].clock_rate_den;
+        transition (rate_num > 0u64) && (rate_den > 0u64) {
+            false -> {},
+            true -> execute_clock_step(session, machine_index, rate_num, rate_den, delta_ps)
+        }
+    }
+
+    machine execute_clock_step(
+        session: @mutable Session,
+        machine_index: u64,
+        rate_num: u64,
+        rate_den: u64,
+        delta_ps: u64
+    )
+        requires machine_index < SESSION_MAX_MACHINES && rate_num > 0u64 && rate_den > 0u64
+        reaches none
+    {
+        mutable accumulator: |universe_time|::ClockAccumulator = |universe_time|::ClockAccumulator {
+            clock: |clocks|::make_rational_clock(rate_num, rate_den),
+            total_cycles: session.machines[machine_index].total_cycles,
+            remainder_hi: session.machines[machine_index].remainder_hi,
+            remainder_lo: session.machines[machine_index].remainder_lo,
+            last_sync_time: session.machines[machine_index].last_sync_time
+        };
+        let step_cycles: u64 = |universe_time|::step_clock_accumulator(@mutable accumulator, delta_ps);
+        session.machines[machine_index].total_cycles = accumulator.total_cycles;
+        session.machines[machine_index].remainder_hi = accumulator.remainder_hi;
+        session.machines[machine_index].remainder_lo = accumulator.remainder_lo;
+        session.machines[machine_index].last_sync_time = accumulator.last_sync_time;
+        session.machines[machine_index].last_step_cycles = step_cycles;
+    }
+
+    machine freeze_halted_clock(
+        session: @mutable Session,
+        machine_index: u64,
+        end_time: |universe_time|::UniverseTime
+    )
+        requires machine_index < SESSION_MAX_MACHINES
+        reaches none
+    {
+        session.machines[machine_index].last_sync_time = end_time;
+        session.machines[machine_index].last_step_cycles = 0u64;
+    }
+}
+
+// Step `session` forward on `UniverseTime` up to `target_time`, clipping cleanly
+// against coupled wire horizons and upcoming playback `PhysicalEvent`s.
+public machine step_session_to(
+    session: @mutable Session,
+    target_time: |universe_time|::UniverseTime
+) -> StepSessionResult
+    reaches none
+{
+    sync_session_islands(session);
+    step_loop(session, target_time, SESSION_MAX_SLICES_PER_STEP, 0u64, 0u64)
+
+    machine step_loop(
+        session: @mutable Session,
+        target_time: |universe_time|::UniverseTime,
+        remaining_slices: u64,
+        slices_done: u64,
+        events_done: u64
+    ) -> StepSessionResult
+        terminates by remaining_slices
+        reaches none
+    {
+        let reached: bool8 = |universe_time|::universe_time_le(target_time, session.universe_time);
+        let due_now: bool8 = has_due_movie_event(session, session.universe_time);
+        transition reached && !due_now {
+            true -> StepSessionResult::ReachedTarget { slices_executed: slices_done, events_applied: events_done },
+            false -> check_budget(session, target_time, remaining_slices, slices_done, events_done)
+        }
+    }
+
+    machine check_budget(
+        session: @mutable Session,
+        target_time: |universe_time|::UniverseTime,
+        remaining_slices: u64,
+        slices_done: u64,
+        events_done: u64
+    ) -> StepSessionResult
+        terminates by remaining_slices
+        reaches none
+    {
+        transition remaining_slices > 0u64 {
+            false -> StepSessionResult::SliceBudgetExhausted { slices_executed: slices_done, events_applied: events_done },
+            true -> run_one_slice(session, target_time, remaining_slices, slices_done, events_done)
+        }
+    }
+
+    machine has_due_movie_event(
+        session: @Session,
+        now_time: |universe_time|::UniverseTime
+    ) -> bool8
+        reaches none
+    {
+        let in_playback: bool8 = (session.mode == SessionMode::Playback) && (session.movie_event_cursor < session.movie.event_count);
+        transition in_playback {
+            false -> false,
+            true -> check_cursor_event(session, now_time, session.movie_event_cursor)
+        }
+    }
+
+    machine check_cursor_event(
+        session: @Session,
+        now_time: |universe_time|::UniverseTime,
+        cursor_index: u64
+    ) -> bool8
+        reaches none
+    {
+        transition cursor_index < |ntas|::NTAS_MAX_EVENTS {
+            false -> false,
+            true -> compare_cursor_time(session, now_time, cursor_index)
+        }
+    }
+
+    machine compare_cursor_time(
+        session: @Session,
+        now_time: |universe_time|::UniverseTime,
+        cursor_index: u64
+    ) -> bool8
+        requires cursor_index < |ntas|::NTAS_MAX_EVENTS
+        reaches none
+    {
+        let next_event: |events|::PhysicalEvent = session.movie.events[cursor_index];
+        let event_time: |universe_time|::UniverseTime = |universe_time|::universe_time_from_parts(next_event.timestamp_hi, next_event.timestamp_lo);
+        |universe_time|::universe_time_le(event_time, now_time)
+    }
+
+    machine run_one_slice(
+        session: @mutable Session,
+        target_time: |universe_time|::UniverseTime,
+        remaining_slices: u64,
+        slices_done: u64,
+        events_done: u64
+    ) -> StepSessionResult
+        requires remaining_slices > 0u64
+        terminates by remaining_slices
+        reaches none
+    {
+        sync_session_islands(session);
+        let horizon_ps: u64 = |island|::shortest_coupled_horizon_ps(@session.islands);
+        let event_limit: u64 = match session.mode == SessionMode::Playback {
+            true -> session.movie.event_count,
+            false -> 0u64
+        };
+        let event_cursor: u64 = match session.mode == SessionMode::Playback {
+            true -> session.movie_event_cursor,
+            false -> 0u64
+        };
+        let slice_plan: |scheduler|::StepSlicePlan = |scheduler|::plan_step_slice(
+            session.universe_time,
+            target_time,
+            @session.movie.events[0u64..event_limit],
+            event_cursor,
+            horizon_ps
+        );
+        match slice_plan.delta_ps > 0u64 {
+            true -> advance_all_machines_by_ps(session, slice_plan.delta_ps, slice_plan.end_time),
+            false -> {}
+        };
+        session.universe_time = slice_plan.end_time;
+        session.total_slices_executed = session.total_slices_executed +% 1u64;
+
+        let drained: u64 = drain_due_movie_events(session, session.universe_time, |ntas|::NTAS_MAX_EVENTS, 0u64);
+        sync_session_islands(session);
+        step_loop(session, target_time, remaining_slices - 1u64, slices_done +% 1u64, events_done +% drained)
+    }
+
+    machine drain_due_movie_events(
+        session: @mutable Session,
+        now_time: |universe_time|::UniverseTime,
+        remaining_events: u64,
+        applied_so_far: u64
+    ) -> u64
+        terminates by remaining_events
+        reaches none
+    {
+        let should_fire: bool8 = (remaining_events > 0u64) && has_due_movie_event(session, now_time);
+        transition should_fire {
+            false -> applied_so_far,
+            true -> fire_one_event(session, now_time, remaining_events, applied_so_far)
+        }
+    }
+
+    machine fire_one_event(
+        session: @mutable Session,
+        now_time: |universe_time|::UniverseTime,
+        remaining_events: u64,
+        applied_so_far: u64
+    ) -> u64
+        requires remaining_events > 0u64
+        terminates by remaining_events
+        reaches none
+    {
+        let cursor_index: u64 = session.movie_event_cursor;
+        transition cursor_index < |ntas|::NTAS_MAX_EVENTS {
+            false -> applied_so_far,
+            true -> apply_and_advance_cursor(session, now_time, cursor_index, remaining_events, applied_so_far)
+        }
+    }
+
+    machine apply_and_advance_cursor(
+        session: @mutable Session,
+        now_time: |universe_time|::UniverseTime,
+        cursor_index: u64,
+        remaining_events: u64,
+        applied_so_far: u64
+    ) -> u64
+        requires cursor_index < |ntas|::NTAS_MAX_EVENTS && remaining_events > 0u64
+        terminates by remaining_events
+        reaches none
+    {
+        let due_event: |events|::PhysicalEvent = session.movie.events[cursor_index];
+        session.movie_event_cursor = cursor_index + 1u64;
+        let _ok: bool8 = apply_session_physical_event(session, due_event);
+        drain_due_movie_events(session, now_time, remaining_events - 1u64, applied_so_far +% 1u64)
+    }
+}
+
+public machine compute_session_state_hash(
+    session: @Session
+) -> u64
+    reaches none
+{
+    let hash_0: u64 = |checkpoint|::fnv1a_hash_u64(|checkpoint|::FNV1A_OFFSET_BASIS_64, session.universe_time.hi);
+    let hash_1: u64 = |checkpoint|::fnv1a_hash_u64(hash_0, session.universe_time.lo);
+    let hash_2: u64 = |checkpoint|::fnv1a_hash_u64(hash_1, session.machine_count);
+    let hash_3: u64 = |checkpoint|::fnv1a_hash_u64(hash_2, |topology|::active_wire_count(@session.topology));
+    let hash_4: u64 = |checkpoint|::fnv1a_hash_u64(hash_3, session.islands.island_count);
+    hash_machines(session, 0u64, session.machine_count, hash_4)
+
+    machine hash_machines(
+        session: @Session,
+        machine_index: u64,
+        limit: u64,
+        hash_state: u64
+    ) -> u64
+        requires machine_index <= limit && limit <= SESSION_MAX_MACHINES
+        terminates by limit - machine_index
+        reaches none
+    {
+        transition machine_index < limit {
+            false -> hash_state,
+            true -> hash_one_machine(session, machine_index, limit, hash_state)
+        }
+    }
+
+    machine hash_one_machine(
+        session: @Session,
+        machine_index: u64,
+        limit: u64,
+        hash_state: u64
+    ) -> u64
+        requires machine_index < limit && limit <= SESSION_MAX_MACHINES
+        terminates by limit - machine_index
+        reaches none
+    {
+        let slot: MachineSlot = session.machines[machine_index];
+        let power_tag: u64 = match slot.power_state {
+            PowerState::Off -> 0u64,
+            PowerState::Running -> 1u64,
+            PowerState::Halted -> 2u64
+        };
+        let cover_tag: u64 = match slot.disc_cover_open {
+            true -> 4u64,
+            false -> 0u64
+        };
+        let mix_profile: u64 = |checkpoint|::fnv1a_hash_u64(hash_state, slot.profile.profile_hash);
+        let mix_cycles: u64 = |checkpoint|::fnv1a_hash_u64(mix_profile, slot.total_cycles);
+        let mix_rem_lo: u64 = |checkpoint|::fnv1a_hash_u64(mix_cycles, slot.remainder_lo);
+        let mix_rtc: u64 = |checkpoint|::fnv1a_hash_u64(mix_rem_lo, slot.rtc_unix_seconds);
+        let mix_input: u64 = |checkpoint|::fnv1a_hash_u64(mix_rtc, (slot.last_input_buttons as u64) | ((slot.last_input_axes as u64) <<% 32u64));
+        let mix_meta: u64 = |checkpoint|::fnv1a_hash_u64(mix_input, ((slot.boot_generation as u64) <<% 8u64) | power_tag | cover_tag);
+        hash_machines(session, machine_index + 1u64, limit, mix_meta)
+    }
+}
+
+public machine capture_session_checkpoint(
+    session: @mutable Session,
+    out_envelope: @mutable |checkpoint|::CheckpointEnvelope,
+    storage_slot: u32
+) -> u64
+    reaches none
+{
+    sync_session_islands(session);
+    let combined_hash: u64 = compute_session_state_hash(session);
+    |checkpoint|::reset_checkpoint_envelope(out_envelope, session.universe_time, combined_hash);
+    let encoded_size: u64 = |checkpoint|::checkpoint_envelope_encoded_size(out_envelope);
+    let encoded_size_u32: u32 = clamp_u64_to_u32(encoded_size);
+    let strategy: |checkpoint|::CheckpointStrategy = match session.machine_count > 0u64 {
+        true -> |checkpoint|::recommend_checkpoint_strategy(session.machines[0].profile.console_kind),
+        false -> |checkpoint|::CheckpointStrategy::FlatByteCopy
+    };
+    |rewind|::push_rewind_checkpoint(@mutable session.rewind_ring, session.universe_time, combined_hash, encoded_size_u32, strategy, storage_slot)
+
+    machine clamp_u64_to_u32(
+        raw_value: u64
+    ) -> u32
+        reaches none
+    {
+        transition raw_value <= 0xFFFF_FFFFu64 {
+            true -> cast_u32(raw_value),
+            false -> 0xFFFF_FFFFu32
+        }
+
+        machine cast_u32(
+            bounded_value: u64
+        ) -> u32
+            requires bounded_value <= 0xFFFF_FFFFu64
+            reaches none
+        {
+            bounded_value as u32
+        }
+    }
+}

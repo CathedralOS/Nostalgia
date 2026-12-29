@@ -1,0 +1,321 @@
+use {nostalgia_runtime_execution}/universe_time.omg;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_runtime_machines}/settings.omg;
+use {nostalgia_runtime_topology}/events.omg;
+use {nostalgia_runtime_topology}/wires.omg;
+use {silicon_memory}/page_store.omg;
+use checkpoint.omg;
+use ntas.omg;
+use rewind.omg;
+use timeline.omg;
+
+public trait RuntimeTimelineTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine assert_true(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine expect_bounded_len(
+    length: u64,
+    min_length: u64,
+    max_length: u64
+) -> u64
+    requires min_length <= max_length
+    ensures result >= min_length && result <= max_length
+    crashes? Trap
+{
+    transition (length >= min_length) && (length <= max_length) {
+        true -> length,
+        false -> fail_bounds()
+    }
+
+    machine fail_bounds(
+    ) -> u64
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data CodecScratch {
+    bytes: [u8; 8192];
+}
+
+data SmallChunkBuf {
+    bytes: [u8; 16];
+}
+
+machine test_checkpoint_strategy_and_cow_page_store()
+    satisfies RuntimeTimelineTests::run
+{
+    assert_true(|checkpoint|::recommend_checkpoint_strategy(|machines|::ConsoleKind::Nes) == |checkpoint|::CheckpointStrategy::FlatByteCopy);
+    assert_true(|checkpoint|::recommend_checkpoint_strategy(|machines|::ConsoleKind::Gba) == |checkpoint|::CheckpointStrategy::FlatByteCopy);
+    assert_true(|checkpoint|::recommend_checkpoint_strategy(|machines|::ConsoleKind::GameCube) == |checkpoint|::CheckpointStrategy::CowPageStore);
+    assert_true(|checkpoint|::recommend_checkpoint_strategy(|machines|::ConsoleKind::Wii) == |checkpoint|::CheckpointStrategy::CowPageStore);
+
+    // Exercise Copy-on-Write page store fork isolation via Silicon/memory.
+    mutable pool: |page_store|::CowPagePool<8> = |page_store|::create_page_pool::<8u64>();
+    mutable live_space: |page_store|::CowAddressSpace<4> = |page_store|::create_address_space::<4u64>();
+    let mapped: |page_store|::PageAllocResult = |page_store|::map_new_page::<8u64, 4u64>(@mutable live_space, @mutable pool, 0u64);
+    assert_true(mapped in |page_store|::PageAllocResult::Allocated);
+    let _write_initial: |page_store|::PageWriteOutcome = |page_store|::space_write_byte::<8u64, 4u64>(@mutable live_space, @mutable pool, 16u64, 0x42u8);
+
+    mutable cow_snap: |checkpoint|::CowCheckpointRef<4> = |checkpoint|::fork_cow_checkpoint::<8u64, 4u64>(
+        0u32,
+        |universe_time|::universe_time_from_ps(500_000u64),
+        @live_space,
+        @mutable pool
+    );
+    // Writing to live space splits page without mutating forked snapshot!
+    let split_outcome: |page_store|::PageWriteOutcome = |page_store|::space_write_byte::<8u64, 4u64>(@mutable live_space, @mutable pool, 16u64, 0x99u8);
+    let did_copy: bool8 = match split_outcome {
+        |page_store|::PageWriteOutcome::Ok { page_id, copied } -> copied,
+        |page_store|::PageWriteOutcome::OutOfRange -> false,
+        |page_store|::PageWriteOutcome::PoolExhausted -> false
+    };
+    assert_true(did_copy);
+
+    let snap_byte: |page_store|::PageReadByteResult = |page_store|::space_read_byte::<8u64, 4u64>(@cow_snap.address_space, @pool, 16u64);
+    let live_byte: |page_store|::PageReadByteResult = |page_store|::space_read_byte::<8u64, 4u64>(@live_space, @pool, 16u64);
+    assert_true(snap_byte == |page_store|::PageReadByteResult::Value { byte: 0x42u8 });
+    assert_true(live_byte == |page_store|::PageReadByteResult::Value { byte: 0x99u8 });
+
+    |checkpoint|::release_cow_checkpoint::<8u64, 4u64>(@mutable cow_snap, @mutable pool);
+    |page_store|::release_address_space::<8u64, 4u64>(@mutable live_space, @mutable pool);
+    assert_true(pool.allocated_count == 0u64);
+}
+
+machine test_ntst0001_envelope_roundtrip_and_tamper_rejection()
+    satisfies RuntimeTimelineTests::run
+{
+    let snap_time: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(2_500_000_000u64);
+    mutable envelope: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(snap_time, 0x1234_5678_9ABC_DEF0u64);
+
+    let nes_slice: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8];
+    let gba_slice: [u8; 6] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8];
+    assert_true(|checkpoint|::append_machine_chunk(
+        @mutable envelope,
+        0u32,
+        |machines|::ConsoleKind::Nes,
+        |checkpoint|::CheckpointStrategy::FlatByteCopy,
+        @nes_slice[..]
+    ));
+    assert_true(|checkpoint|::append_machine_chunk(
+        @mutable envelope,
+        1u32,
+        |machines|::ConsoleKind::Gba,
+        |checkpoint|::CheckpointStrategy::FlatByteCopy,
+        @gba_slice[..]
+    ));
+
+    let wire_payload: [u8; 8] = [0xA1u8, 0xB2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let packet: |wires|::LinkPacket = |wires|::make_link_packet(0u64, 2_500_500_000u64, 0u32, 1u32, 0u8, wire_payload, 2u8);
+    assert_true(|checkpoint|::append_wire_packet(@mutable envelope, packet));
+
+    mutable wire_buf: CodecScratch = CodecScratch { .. };
+    let encoded: |checkpoint|::CheckpointEncodeResult = |checkpoint|::encode_checkpoint_envelope(@envelope, @mutable wire_buf.bytes[..]);
+    let encoded_len_raw: u64 = match encoded {
+        |checkpoint|::CheckpointEncodeResult::Encoded { bytes_written, checksum } -> bytes_written,
+        |checkpoint|::CheckpointEncodeResult::BufferTooSmall { required_bytes } -> 0u64
+    };
+    let encoded_len: u64 = expect_bounded_len(encoded_len_raw, 16u64, 8192u64);
+
+    mutable decoded_env: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(|universe_time|::universe_time_zero(), 0u64);
+    let decode_res: |checkpoint|::CheckpointDecodeOutcome = |checkpoint|::decode_checkpoint_envelope(@wire_buf.bytes[0u64..encoded_len], @mutable decoded_env);
+    assert_true(decode_res in |checkpoint|::CheckpointDecodeOutcome::Ok);
+    assert_true(decoded_env.machine_count == 2u64);
+    assert_true(decoded_env.wire_packet_count == 1u64);
+    assert_true(decoded_env.universe_time.lo == 2_500_000_000u64);
+
+    mutable recovered_chunk: SmallChunkBuf = SmallChunkBuf { .. };
+    let read_len: u64 = |checkpoint|::read_machine_chunk(@decoded_env, 1u64, @mutable recovered_chunk.bytes[..]);
+    assert_true(read_len == 6u64);
+    assert_true(recovered_chunk.bytes[0] == 0x11u8);
+    assert_true(recovered_chunk.bytes[5] == 0x66u8);
+
+    // Flipping a single payload byte must fail with ChecksumMismatch.
+    let tamper_index: u64 = encoded_len - 10u64;
+    wire_buf.bytes[tamper_index] = wire_buf.bytes[tamper_index] ^ 0x80u8;
+    let tampered_res: |checkpoint|::CheckpointDecodeOutcome = |checkpoint|::decode_checkpoint_envelope(@wire_buf.bytes[0u64..encoded_len], @mutable decoded_env);
+    assert_true(tampered_res == |checkpoint|::CheckpointDecodeOutcome::Invalid { error: |checkpoint|::CheckpointDecodeError::ChecksumMismatch });
+}
+
+machine test_ntas0002_cold_boot_and_from_savestate_roundtrip()
+    satisfies RuntimeTimelineTests::run
+{
+    let gc_profile: |settings|::DeterministicHardwareProfile = |settings|::create_hardware_profile(
+        |machines|::ConsoleKind::GameCube,
+        |machines|::Region::NtscU,
+        1u16,
+        0i32,
+        1_700_000_000u64,
+        0xCAFE_BABE_0000_0001u64,
+        |settings|::PROFILE_FLAG_ALL_MASK
+    );
+    let gba_profile: |settings|::DeterministicHardwareProfile = |settings|::create_hardware_profile(
+        |machines|::ConsoleKind::Gba,
+        |machines|::Region::NtscU,
+        0u16,
+        5i32,
+        1_700_000_000u64,
+        0xCAFE_BABE_0000_0002u64,
+        |settings|::PROFILE_FLAG_ALL_MASK
+    );
+
+    // 1. ColdBoot movie with out-of-order insertion verifying automatic canonical sorting.
+    mutable cold_movie: |ntas|::NtasMovie = |ntas|::create_cold_boot_movie();
+    assert_true(|ntas|::add_movie_profile(@mutable cold_movie, gc_profile));
+    assert_true(|ntas|::add_movie_profile(@mutable cold_movie, gba_profile));
+    assert_true(|ntas|::add_movie_initial_wire(
+        @mutable cold_movie,
+        |ntas|::NtasWireSpec {
+            wire_id: 1u32,
+            kind: |wires|::WireKind::JoybusGcGba,
+            machine_a: 0u32,
+            port_a: 0u8,
+            machine_b: 1u32,
+            port_b: 0u8,
+            min_propagation_ps: 500_000u64
+        }
+    ));
+    let late_event: |events|::PhysicalEvent = |events|::make_physical_event(
+        0u64,
+        5_000_000u64,
+        0u16,
+        0u32,
+        0u8,
+        |events|::PhysicalEventKind::PowerOn,
+        0u32,
+        0u8,
+        0u32,
+        0u32,
+        0u32
+    );
+    let early_event: |events|::PhysicalEvent = |events|::make_physical_event(
+        0u64,
+        1_000_000u64,
+        0u16,
+        0u32,
+        0u8,
+        |events|::PhysicalEventKind::PowerOff,
+        0u32,
+        0u8,
+        0u32,
+        0u32,
+        0u32
+    );
+    assert_true(|ntas|::insert_movie_event(@mutable cold_movie, late_event));
+    assert_true(|ntas|::insert_movie_event(@mutable cold_movie, early_event));
+    assert_true(cold_movie.events[0].kind == |events|::PhysicalEventKind::PowerOff);
+    assert_true(cold_movie.events[1].kind == |events|::PhysicalEventKind::PowerOn);
+
+    mutable encode_buf: CodecScratch = CodecScratch { .. };
+    let cold_encoded: |ntas|::NtasEncodeResult = |ntas|::encode_ntas_movie(@cold_movie, @mutable encode_buf.bytes[..]);
+    let cold_len_raw: u64 = match cold_encoded {
+        |ntas|::NtasEncodeResult::Encoded { bytes_written, checksum } -> bytes_written,
+        |ntas|::NtasEncodeResult::BufferTooSmall { required_bytes } -> 0u64,
+        |ntas|::NtasEncodeResult::InvalidMovie -> 0u64
+    };
+    let cold_len: u64 = expect_bounded_len(cold_len_raw, 1u64, 8192u64);
+
+    mutable decoded_movie: |ntas|::NtasMovie = |ntas|::create_cold_boot_movie();
+    let cold_decode_res: |ntas|::NtasDecodeOutcome = |ntas|::decode_ntas_movie(@encode_buf.bytes[0u64..cold_len], @mutable decoded_movie);
+    assert_true(cold_decode_res in |ntas|::NtasDecodeOutcome::Ok);
+    assert_true(decoded_movie.start_mode == |ntas|::StartMode::ColdBoot);
+    assert_true(decoded_movie.profile_count == 2u64);
+    assert_true(decoded_movie.initial_wire_count == 1u64);
+    assert_true(decoded_movie.event_count == 2u64);
+
+    // 2. FromSavestate movie embedding a valid NTST0001 checkpoint.
+    let snap_time: |universe_time|::UniverseTime = |universe_time|::universe_time_from_seconds(3u64);
+    mutable snap_env: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(snap_time, gc_profile.profile_hash);
+    let state_bytes: [u8; 4] = [0x10u8, 0x20u8, 0x30u8, 0x40u8];
+    assert_true(|checkpoint|::append_machine_chunk(
+        @mutable snap_env,
+        0u32,
+        |machines|::ConsoleKind::GameCube,
+        |checkpoint|::CheckpointStrategy::CowPageStore,
+        @state_bytes[..]
+    ));
+
+    mutable snap_buf: CodecScratch = CodecScratch { .. };
+    let snap_enc: |checkpoint|::CheckpointEncodeResult = |checkpoint|::encode_checkpoint_envelope(@snap_env, @mutable snap_buf.bytes[..]);
+    let snap_len_raw: u64 = match snap_enc {
+        |checkpoint|::CheckpointEncodeResult::Encoded { bytes_written, checksum } -> bytes_written,
+        |checkpoint|::CheckpointEncodeResult::BufferTooSmall { required_bytes } -> 0u64
+    };
+    let snap_len: u64 = expect_bounded_len(snap_len_raw, 1u64, 8192u64);
+
+    assert_true(|ntas|::attach_movie_savestate(@mutable cold_movie, @snap_buf.bytes[0u64..snap_len], snap_time));
+    let snap_movie_enc: |ntas|::NtasEncodeResult = |ntas|::encode_ntas_movie(@cold_movie, @mutable encode_buf.bytes[..]);
+    let snap_movie_len_raw: u64 = match snap_movie_enc {
+        |ntas|::NtasEncodeResult::Encoded { bytes_written, checksum } -> bytes_written,
+        |ntas|::NtasEncodeResult::BufferTooSmall { required_bytes } -> 0u64,
+        |ntas|::NtasEncodeResult::InvalidMovie -> 0u64
+    };
+    let snap_movie_len: u64 = expect_bounded_len(snap_movie_len_raw, 1u64, 8192u64);
+
+    let snap_decode_res: |ntas|::NtasDecodeOutcome = |ntas|::decode_ntas_movie(@encode_buf.bytes[0u64..snap_movie_len], @mutable decoded_movie);
+    assert_true(snap_decode_res in |ntas|::NtasDecodeOutcome::Ok);
+    assert_true(decoded_movie.start_mode == |ntas|::StartMode::FromSavestate);
+    assert_true(decoded_movie.savestate_length == snap_len);
+    assert_true(|timeline|::validate_movie_embedded_savestate(@decoded_movie, @mutable snap_env));
+}
+
+machine test_rewind_ring_lookup_and_truncation()
+    satisfies RuntimeTimelineTests::run
+{
+    mutable ring: |rewind|::RewindRing = |rewind|::create_rewind_ring();
+    let _seq_1: u64 = |rewind|::push_rewind_checkpoint(
+        @mutable ring,
+        |universe_time|::universe_time_from_seconds(1u64),
+        0x1111u64,
+        128u32,
+        |checkpoint|::CheckpointStrategy::FlatByteCopy,
+        0u32
+    );
+    let _seq_2: u64 = |rewind|::push_rewind_checkpoint(
+        @mutable ring,
+        |universe_time|::universe_time_from_seconds(2u64),
+        0x2222u64,
+        128u32,
+        |checkpoint|::CheckpointStrategy::FlatByteCopy,
+        1u32
+    );
+    let _seq_3: u64 = |rewind|::push_rewind_checkpoint(
+        @mutable ring,
+        |universe_time|::universe_time_from_seconds(4u64),
+        0x4444u64,
+        128u32,
+        |checkpoint|::CheckpointStrategy::CowPageStore,
+        2u32
+    );
+    assert_true(|timeline|::rewind_entry_count(@ring) == 3u64);
+
+    let found: |rewind|::RewindLookup = |rewind|::find_rewind_entry_at_or_before(@ring, |universe_time|::universe_time_from_seconds(3u64));
+    let matched_second: bool8 = match found {
+        |rewind|::RewindLookup::Empty -> false,
+        |rewind|::RewindLookup::Found { entry } -> entry.state_hash == 0x2222u64
+    };
+    assert_true(matched_second);
+
+    let kept: u64 = |rewind|::truncate_rewind_after(@mutable ring, |universe_time|::universe_time_from_seconds(2u64));
+    assert_true(kept == 2u64);
+    assert_true(ring.count == 2u64);
+}
