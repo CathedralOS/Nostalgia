@@ -12,11 +12,27 @@ Open [the standalone page](../../../site/agb001.html) to start the built-in draw
 
 Use [#workbench](../../../site/agb001.html#workbench) to open directly in inspection mode or [#bottom](../../../site/agb001.html#bottom) to see the assembled underside. The layout follows the [hardware manual](https://www.nintendo.com/eu/media/downloads/support_1/game_boy_advance_4/GBA_Manual_UK_DE_FR.pdf#page=3). Component positions are approximate.
 
+### Shared interaction and rendering
+
+[workbench.omg](workbench.omg) owns the active view, commands, component search, telemetry and inspector snapshot. [motion.omg](motion.omg) drives assembly, part focus, pull-back and LCD zoom from elapsed milliseconds. [layout.omg](layout.omg) fits the handheld and positions the camera as the inspector opens. [scenery.omg](scenery.omg) renders the landscape, wordmark and full-screen LCD. The display clock advances these transitions independently of the emulated frame rate, including while paused.
+
+The macOS host uses [studio.omg](studio.omg) to draw the inspector with Scribe and Illumination and register hit regions alongside its controls. [desktop.omg](desktop.omg) submits the background, opaque and translucent meshes and UI overlay through CathedralOS/Gpu to Metal. Software rendering uses the same camera and component identifiers. Desktop fullscreen fills the client area. Load a cartridge at launch with `--rom FILE.gba` or `--rom FILE.zip`.
+
+The browser uses accessible HTML controls, CSS and the browser fullscreen and file APIs. The native and browser hosts use different font rasterizers and platform controls. The browser also supplies audio, gamepad input, local saves and share links.
+
 ### How Omega reaches the GPU
 
 [wasm.omg](wasm.omg) exports the session, input, `tick`, `paint` and pointers into WebAssembly linear memory. The page calls these exports and reads the mesh, part transforms, camera uniforms and 240 × 160 BGR555 framebuffer through typed arrays. Its JavaScript host uploads the buffers to the browser's WebGPU API and runs WGSL shaders. WebGL2 and software rendering are fallbacks. Fullscreen reads the LCD buffer directly and skips rendering the shell. Keyboard, controller, audio and saves all use the same session across views.
 
 The browser draws the inspector with HTML controls at the display's native text scale. `inspect_refresh` snapshots the current labels, actions and readings. `inspect_text` returns a borrowed UTF-8 address in the high 32 bits and its length in the low 32 bits. `inspect_number` reads selection and control state. `inspect_command` dispatches the same events as the desktop workbench.
+
+### Check shared behavior
+
+Build [view_check_build.omg](view_check_build.omg) for the host, then run the resulting `agb001_view_check` from the repository root. The headless checks cover the workbench button, search, camera focus, all four views, the live CPU reading and fullscreen. They save `build/agb001_console_check.png` and `build/agb001_studio_check.png` alongside the model snapshots.
+
+The same check swaps two small synthetic cartridges with different instructions at the same address. Each boot advances the console cache epoch so the next cached frame discards decoded instructions from the previous cartridge. The workbench also discards pending PCM on load and suppresses new audio on a CPU fault. Its stereo limiter reduces blocks above a peak of 6,144 or a mean absolute sample value of 1,536 in signed 16-bit PCM. The checks exercise normal samples, sustained noise, recovery and a full-scale transient without opening an audio device.
+
+For a matching browser check, open the page, enter **Workbench**, search for **CPU** and select **CPU AGB (ARM7TDMI)**. Watch the cycle count change. **Pull back** restores the previous camera. With normal motion, 280 ms into the 560 ms opening transition the reveal is 0.875 and separation is 613 out of 1000. The LCD reaches the same eased fraction 215 ms into its 430 ms zoom.
 
 ### Refresh the standalone page
 
