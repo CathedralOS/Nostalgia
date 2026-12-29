@@ -2,6 +2,25 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## AxROM bus dispatch
+
+Mapper 7 uses the same [direct bank reads](../../../consoles/nes/core/board.omg) as mappers 0–4. AxROM switches the 32 KiB PRG bank and single-screen nametable on writes. It has no post-read latch, M2 callback or expansion audio. The ordinary write decoder still resolves bus conflicts against the previous bank. Every CPU, PPU and APU clock and input poll still runs. Use `--reference` for the full decoder.
+
+Windows x86-64, Omega 0.1.0, one worker pinned to logical processor 6 on the shared workstation. Run `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes`. A is `411871c`, C adds the AxROM dispatch. Times are mean process CPU milliseconds for all 980 fields including startup. Each order has two adjacent comparisons with reversed order.
+
+| US image | Rendered | Order | A | C | CPU reduction |
+| --- | --- | --- | ---: | ---: | ---: |
+| Wizards & Warriors | No | CAAC | 1945.31 | 1515.63 | 22.1% |
+| Wizards & Warriors | Yes | ACCA | 2296.88 | 1867.19 | 18.7% |
+| Battletoads | No | ACCA | 2156.25 | 1664.06 | 22.8% |
+| Battletoads | Yes | CAAC | 2359.38 | 2023.44 | 14.2% |
+
+The Wizards & Warriors headless profile used `1 120 1 --profile 740 tests/nes/fleet/run.pads --render 0 game.nes` in ACCA order. The mean isolated PPU fell from 0.962 to 0.750 ms per field, bus cadence from 1.599 to 1.277 and the complete board from 2.416 to 1.965. Isolated audio was nearly unchanged at 0.317 and 0.316. The wall timers overlap and include preemption.
+
+Wizards & Warriors matched the baseline and the reference decoder in both modes. All runs reached 29,182,395 cycles, 973 polls, 782,643 samples and PCM digest 10495313918731569405. Rendered runs matched picture digest 15055445612420751791. With `start.pads`, both builds instead produced PCM 12221060333282929159 and picture 8537924405917975439. Battletoads also matched the reference but polled only once, so those timings cover startup.
+
+Contra (U), mapper 2, used the existing direct path in both builds. Slot reports agreed. Headless ACCA averaged 1421.88 ms on A and 1429.69 on C. Rendered CAAC followed by ACCA averaged 1714.84 and 1738.28 ms. These increases of 0.5% and 1.4% are small compared with the spread of the rendered samples. A small cost on previously optimized boards remains possible. These short single-board measurements do not establish gameplay accuracy or sustained fleet throughput.
+
 ## Audio timer and mixer edges
 
 The pulse and triangle oscillators now report a possible DAC change when the timer expires. Each oscillator still runs on every CPU cycle. Length and linear-counter gating can suppress a mixer update without stopping a pulse sequencer. A separate clock fix lets delayed PPUMASK emphasis propagate during NTSC vertical blank. The comparison below includes that fix on both sides.
