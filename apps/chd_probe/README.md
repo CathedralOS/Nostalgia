@@ -16,9 +16,12 @@ omega build --offline --compare-tests --build-dir build/chd-probe apps/chd_probe
 Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
 ./build/chd-probe/omega-program.exe 'D:\Games\title.chd'
 ./build/chd-probe/omega-program.exe 'D:\Games\title.chd' 2000000
+./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel
 ```
 
 The optional second argument sets a per-run instruction limit. Use one to eight decimal digits in the range 1–10,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state.
+
+For PS2, append `--kernel` after the optional limit to opt into [direct-entry startup services](../../consoles/ps2/README.md). The default runner stops at the first syscall. In service mode each handled request consumes one budget unit, reported separately from retired CPU instructions. The probe prints the number of handled services and the last handled selector before reporting the stop. A rejected or unimplemented syscall remains at its original PC. Passing the flag for a Dreamcast image is an error.
 
 The probe uses one read-only handle and one cached hunk per reader. Close the reader before reusing its storage. A missing track, unreadable sector, malformed directory record or unsupported image causes a failed read. Discard the destination buffer after failure.
 
@@ -29,6 +32,8 @@ The probe uses one read-only handle and one cached hunk per reader. Close the re
 For both systems, exit 0 reports a successful load. Read the stop reason to distinguish an instruction limit from an unsupported opcode, exception or bus fault. These are direct-entry diagnostics that skip firmware. Reaching the instruction limit can also mean the CPU is looping.
 
 ## Verification
+
+With Silicon `4cd7ca0` and Nostalgia's [initial startup services](https://github.com/CathedralOS/Nostalgia/pull/25), a local sample of 20 PS2 images at the ten-million-step limit yielded 15 stops at syscall `0x3C` in raw mode. The same 15 reached `0x40` after two serviced calls with `--kernel`. Both Nexus discs and both Burnout discs reached the step limit. Champions of Norrath failed the ELF overlap check. Two independent service runs produced identical stop reports and exit codes.
 
 The [PS2 quadword runner](https://github.com/CathedralOS/Nostalgia/pull/21) with [Silicon c47b31b](https://github.com/CathedralOS/Silicon/commit/c47b31b81b438b9b098d27954ef51af869438a32) produced identical console output and exit codes on two runs of 13 PS2 and 11 Dreamcast game images at both the default and 2,000,000-instruction limits. An audio-only negative control failed inspection in both runs. This checks repeatability of the stop reports only.
 
