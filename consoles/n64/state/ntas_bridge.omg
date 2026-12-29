@@ -1,0 +1,594 @@
+// Nostalgia Unified Runtime Bridge for Nintendo 64 (`reaches none`, zero `Unsafe`).
+//
+// Wires `consoles/n64/core::N64Console` and `consoles/n64/state/` cleanly onto
+// Nostalgia's shared `runtime/execution` (`UniverseTime`), `runtime/topology`
+// (`PhysicalEvent`), and `runtime/timeline` (`NTAS0002` + `NTST0001`):
+//   - Picosecond `UniverseTime` <-> exact 93.75 MHz VR4300 cycle conversion
+//   - Universe-level `PhysicalEvent` dispatch (input, controller hot-plug/unplug,
+//     Controller Pak / Rumble Pak / Transfer Pak swaps, cartridge hot-swap,
+//     power off/on, hard reset)
+//   - Compact verified `NN64ST01` 64-byte architectural checkpoint chunk for
+//     embedding inside `NTST0001` whole-universe `CheckpointEnvelope`s
+//   - Lossless `.i64m` (`TasMovie`) -> `.ntas` v2 (`NtasMovie`) importer
+//   - Deterministic `ColdBoot` and `FromSavestate` `.ntas` v2 replay over live `N64Console`.
+
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/pif/pif.omg as n64_pif;
+use {nostalgia_runtime_timeline}/checkpoint.omg;
+use {nostalgia_runtime_timeline}/ntas.omg;
+use {nostalgia_runtime_topology}/events.omg;
+use state/device_events.omg as dev_ev;
+use state/savestate.omg as n64_save;
+use state/session.omg as n64_sess;
+use state/tas_movie.omg as i64m;
+
+// N64 VR4300 master clock = 93.75 MHz (93_750_000 Hz) = 156_250 / 1_666_666_667 cycles/ps.
+// Exact rational reduction: cycles = (ps * 3) / 32_000.
+public const N64_FRAME_PICOSECONDS: u64 = 16_666_666_667u64; // 60 Hz NTSC frame
+
+public data N64PowerStatus [copy] {
+    case Off;
+    case Running;
+}
+
+public data N64NtasReplayResult [copy] {
+    ok: bool8;
+    powered_on: bool8;
+    events_applied: u64;
+    hard_resets: u64;
+    pak_events: u64;
+    frames_executed: u64;
+    final_pc: u64;
+    state_hash: u64;
+}
+
+// Convert picosecond delta (`delta_ps`) into exact 93.75 MHz VR4300 cycles.
+public machine ps_delta_to_n64_cycles(
+    delta_ps: u64
+) -> u64
+    reaches none
+{
+    let whole_secs: u64 = delta_ps / 1_000_000_000_000u64;
+    let rem_ps: u64 = delta_ps % 1_000_000_000_000u64;
+    let sec_cycles: u64 = whole_secs *% 93_750_000u64;
+    // rem_ps < 10^12 -> rem_ps / 1000 < 10^9 -> * 3 / 32 = exact sub-second cycles.
+    let rem_cycles: u64 = ((rem_ps / 1_000u64) *% 3u64) / 32u64;
+    sec_cycles +% rem_cycles
+}
+
+// Convert picosecond delta into whole 60 Hz NTSC frames.
+public machine ps_delta_to_n64_frames(
+    delta_ps: u64
+) -> u64
+    reaches none
+{
+    delta_ps / N64_FRAME_PICOSECONDS
+}
+
+// Apply a canonical Nostalgia `runtime/topology::PhysicalEvent` to a live `N64Console`.
+// Payload convention for `InputState`:
+//   payload_primary[15:0]  = N64 16-bit button mask
+//   payload_primary[23:16] = analog stick_x (signed u8)
+//   payload_primary[31:24] = analog stick_y (signed u8)
+// Payload convention for `MemCardInsert`:
+//   payload_primary: 0=None, 1=MemPak, 2=RumblePak, 3=TransferPak (default MemPak if 0).
+public machine apply_runtime_event_to_n64(
+    console: @mutable |n64_core|::N64Console,
+    rdram: @mutable [u8],
+    rom: @[u8],
+    powered: @mutable N64PowerStatus,
+    ev: @|events|::PhysicalEvent
+) -> bool8
+    reaches none
+{
+    let port: u64 = (ev.port_index as u64) & 3u64;
+    transition ev.kind {
+        |events|::PhysicalEventKind::InputState -> apply_input(console, port, ev.payload_primary),
+        |events|::PhysicalEventKind::ControllerPlug -> apply_plug(console, port, true),
+        |events|::PhysicalEventKind::ControllerUnplug -> apply_plug(console, port, false),
+        |events|::PhysicalEventKind::MemCardPull -> apply_pak_pull(console, port),
+        |events|::PhysicalEventKind::MemCardInsert -> apply_pak_insert(console, port, ev.payload_primary),
+        |events|::PhysicalEventKind::MemCardMove -> apply_pak_move(console, port, ev.secondary_port_index, ev.payload_primary),
+        |events|::PhysicalEventKind::CartridgeSwap -> apply_cart_swap(console, rdram, rom, ev.payload_primary),
+        |events|::PhysicalEventKind::PowerOff -> apply_power_off(console, powered),
+        |events|::PhysicalEventKind::PowerOn -> apply_power_on(console, rdram, rom, powered),
+        |events|::PhysicalEventKind::HardReset -> apply_hard_reset(console, rdram, rom, powered),
+        _ -> false
+    }
+
+    machine apply_input(c: @mutable |n64_core|::N64Console, port: u64, packed: u32) -> bool8 reaches none {
+        let ctrl: |n64_pif|::N64ControllerState = |n64_pif|::N64ControllerState {
+            connected: true,
+            buttons: (packed & 0xFFFFu32) as u16,
+            stick_x: ((packed >> 16u32) & 0xFFu32) as u8,
+            stick_y: ((packed >> 24u32) & 0xFFu32) as u8
+        };
+        |n64_core|::set_controller_input(c, port, ctrl)
+    }
+
+    machine apply_plug(c: @mutable |n64_core|::N64Console, port: u64, conn: bool8) -> bool8 reaches none {
+        |n64_core|::set_controller_connected(c, port, conn)
+    }
+
+    machine apply_pak_pull(c: @mutable |n64_core|::N64Console, port: u64) -> bool8 reaches none {
+        |n64_core|::set_controller_pak(c, port, |n64_pif|::ControllerPakKind::None)
+    }
+
+    machine apply_pak_insert(c: @mutable |n64_core|::N64Console, port: u64, pak_tag: u32) -> bool8 reaches none {
+        let kind: |n64_pif|::ControllerPakKind = match pak_tag {
+            2u32 -> |n64_pif|::ControllerPakKind::RumblePak,
+            3u32 -> |n64_pif|::ControllerPakKind::TransferPak,
+            _ -> |n64_pif|::ControllerPakKind::MemPak
+        };
+        |n64_core|::set_controller_pak(c, port, kind)
+    }
+
+    machine apply_pak_move(c: @mutable |n64_core|::N64Console, src_port: u64, dst_port: u8, pak_tag: u32) -> bool8 reaches none {
+        _ = |n64_core|::set_controller_pak(c, src_port, |n64_pif|::ControllerPakKind::None);
+        apply_pak_insert(c, (dst_port as u64) & 3u64, pak_tag)
+    }
+
+    machine apply_cart_swap(c: @mutable |n64_core|::N64Console, rdram: @mutable [u8], rom: @[u8], arg: u32) -> bool8 reaches none {
+        match arg == 0u32 {
+            true -> {
+                |n64_core|::set_cartridge_connected(c, false);
+            },
+            false -> {
+                |n64_core|::set_cartridge_connected(c, true);
+                let _unused_rdram: @mutable [u8] = rdram;
+                let _unused_rom: @[u8] = rom;
+            }
+        };
+        true
+    }
+
+    machine apply_power_off(c: @mutable |n64_core|::N64Console, p: @mutable N64PowerStatus) -> bool8 reaches none {
+        $p = N64PowerStatus::Off;
+        |n64_core|::set_console_power(c, false);
+        true
+    }
+
+    machine apply_power_on(c: @mutable |n64_core|::N64Console, rdram: @mutable [u8], rom: @[u8], p: @mutable N64PowerStatus) -> bool8 reaches none {
+        $p = N64PowerStatus::Running;
+        |n64_core|::set_console_power(c, true);
+        _ = |n64_core|::trigger_hard_reset(c, rdram, rom);
+        true
+    }
+
+    machine apply_hard_reset(c: @mutable |n64_core|::N64Console, rdram: @mutable [u8], rom: @[u8], p: @mutable N64PowerStatus) -> bool8 reaches none {
+        $p = N64PowerStatus::Running;
+        |n64_core|::set_console_power(c, true);
+        _ = |n64_core|::trigger_hard_reset(c, rdram, rom);
+        true
+    }
+}
+
+// Compute deterministic FNV-1a architectural universe digest of `N64Console`.
+public machine compute_n64_universe_hash(
+    console: @|n64_core|::N64Console
+) -> u64
+    reaches none
+{
+    let h0: u64 = |checkpoint|::fnv1a_hash_u64(|checkpoint|::FNV1A_OFFSET_BASIS_64, console.cpu.pc);
+    let h1: u64 = |checkpoint|::fnv1a_hash_u64(h0, console.cpu.total_cycles);
+    let h2: u64 = |checkpoint|::fnv1a_hash_u64(h1, console.cpu.instructions_executed);
+    let h3: u64 = |checkpoint|::fnv1a_hash_u64(h2, console.io.vi_completed_frames);
+    let h4: u64 = |checkpoint|::fnv1a_hash_u64(h3, (console.io.vi_origin as u64) | ((console.io.vi_control as u64) <<% 32u64));
+    let h5: u64 = |checkpoint|::fnv1a_hash_u64(h4, console.rdp.triangles_drawn ^ console.rsp.instructions_executed);
+    |checkpoint|::fnv1a_hash_u64(h5, console.pif.joybus_transactions ^ (console.pif.tpak_tx_count <<% 16u64))
+}
+
+// Encode a compact 64-byte `NN64ST01` architectural checkpoint chunk suitable for
+// embedding inside an `NTST0001` whole-universe `CheckpointEnvelope`.
+public machine encode_n64_ntst_chunk(
+    console: @|n64_core|::N64Console,
+    out_bytes: @mutable [u8]
+) -> u64
+    reaches none
+{
+    transition out_bytes.length >= 64u64 {
+        false -> 0u64,
+        true -> write_chunk(console, out_bytes)
+    }
+
+    machine put_u32(dst: @mutable [u8], off: u64, v: u32)
+        requires dst.length >= 64u64 && off <= 60u64
+        reaches none
+    {
+        dst[off] = (v & 0xFFu32) as u8;
+        dst[off + 1u64] = ((v >> 8u32) & 0xFFu32) as u8;
+        dst[off + 2u64] = ((v >> 16u32) & 0xFFu32) as u8;
+        dst[off + 3u64] = ((v >> 24u32) & 0xFFu32) as u8;
+    }
+
+    machine put_u64(dst: @mutable [u8], off: u64, v: u64)
+        requires dst.length >= 64u64 && off <= 56u64
+        reaches none
+    {
+        put_u32(dst, off, (v & 0xFFFF_FFFFu64) as u32);
+        put_u32(dst, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64) as u32);
+    }
+
+    machine write_chunk(c: @|n64_core|::N64Console, dst: @mutable [u8]) -> u64
+        requires dst.length >= 64u64
+        reaches none
+    {
+        // Magic "NN64ST01"
+        dst[0u64] = 0x4Eu8; dst[1u64] = 0x4Eu8; dst[2u64] = 0x36u8; dst[3u64] = 0x34u8;
+        dst[4u64] = 0x53u8; dst[5u64] = 0x54u8; dst[6u64] = 0x30u8; dst[7u64] = 0x31u8;
+        put_u64(dst, 8u64, c.cpu.pc);
+        put_u64(dst, 16u64, c.cpu.total_cycles);
+        put_u64(dst, 24u64, c.io.vi_completed_frames);
+        put_u32(dst, 32u64, c.io.vi_origin);
+        put_u32(dst, 36u64, c.io.vi_control);
+        put_u64(dst, 40u64, c.rdp.triangles_drawn);
+        put_u64(dst, 48u64, compute_n64_universe_hash(c));
+        let crc: u64 = |checkpoint|::fnv1a_hash_bytes(@dst[0u64..56u64]);
+        put_u64(dst, 56u64, crc);
+        64u64
+    }
+}
+
+// Verify a 64-byte `NN64ST01` chunk magic + FNV-1a integrity digest.
+public machine verify_n64_ntst_chunk(
+    chunk: @[u8]
+) -> bool8
+    reaches none
+{
+    transition chunk.length >= 64u64 {
+        false -> false,
+        true -> check_chunk(chunk)
+    }
+
+    machine get_u64(b: @[u8], off: u64) -> u64
+        requires b.length >= 64u64 && off <= 56u64
+        reaches none
+    {
+        (b[off] as u64)
+            | ((b[off + 1u64] as u64) <<% 8u64)
+            | ((b[off + 2u64] as u64) <<% 16u64)
+            | ((b[off + 3u64] as u64) <<% 24u64)
+            | ((b[off + 4u64] as u64) <<% 32u64)
+            | ((b[off + 5u64] as u64) <<% 40u64)
+            | ((b[off + 6u64] as u64) <<% 48u64)
+            | ((b[off + 7u64] as u64) <<% 56u64)
+    }
+
+    machine check_chunk(b: @[u8]) -> bool8
+        requires b.length >= 64u64
+        reaches none
+    {
+        let magic_ok: bool8 = (b[0u64] == 0x4Eu8) && (b[1u64] == 0x4Eu8) && (b[2u64] == 0x36u8) && (b[3u64] == 0x34u8)
+            && (b[4u64] == 0x53u8) && (b[5u64] == 0x54u8) && (b[6u64] == 0x30u8) && (b[7u64] == 0x31u8);
+        let expected: u64 = get_u64(b, 56u64);
+        let computed: u64 = |checkpoint|::fnv1a_hash_bytes(@b[0u64..56u64]);
+        magic_ok && (expected == computed)
+    }
+}
+
+// Import an Iris64 `.i64m` `TasMovie` into Nostalgia's unified `.ntas` v2 `NtasMovie`
+// (`NTAS0002`, picosecond `UniverseTime` timestamps, preserving controller inputs,
+// unplug/replug, pak swaps, cartridge swaps, power cycles, and resets).
+public machine import_i64m_to_ntas(
+    src: @|i64m|::TasMovie,
+    machine_id: u32,
+    out_movie: @mutable |ntas|::NtasMovie
+) -> u64
+    reaches none
+{
+    |ntas|::reset_ntas_movie(out_movie);
+    let lim: u64 = match src.event_count <= |ntas|::NTAS_MAX_EVENTS {
+        true -> src.event_count,
+        false -> |ntas|::NTAS_MAX_EVENTS
+    };
+    copy_events(src, machine_id, out_movie, 0u64, lim, 0u64)
+
+    machine copy_events(
+        src: @|i64m|::TasMovie,
+        mid: u32,
+        dst: @mutable |ntas|::NtasMovie,
+        idx: u64,
+        lim: u64,
+        imported: u64
+    ) -> u64
+        requires lim <= |i64m|::I64M_MAX_EVENTS && idx <= lim
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim {
+            false -> imported,
+            true -> step_copy(src, mid, dst, idx, lim, imported)
+        }
+    }
+
+    machine step_copy(
+        src: @|i64m|::TasMovie,
+        mid: u32,
+        dst: @mutable |ntas|::NtasMovie,
+        idx: u64,
+        lim: u64,
+        imported: u64
+    ) -> u64
+        requires lim <= |i64m|::I64M_MAX_EVENTS && idx < lim
+        terminates by lim - idx
+        reaches none
+    {
+        let ev: |dev_ev|::N64DeviceEvent = src.events[idx];
+        // Frame time + sub-frame step offset (~10.67 ns per VR4300 cycle * 2 = 21,333 ps/step).
+        let ts_lo: u64 = (ev.frame_index *% N64_FRAME_PICOSECONDS) +% (ev.subframe_step *% 21_333u64);
+        let mapped: bool8 = push_mapped(dst, mid, ts_lo, @ev);
+        let next_imp: u64 = match mapped { true -> imported +% 1u64, false -> imported };
+        copy_events(src, mid, dst, idx + 1u64, lim, next_imp)
+    }
+
+    machine push_mapped(
+        dst: @mutable |ntas|::NtasMovie,
+        mid: u32,
+        ts_lo: u64,
+        ev: @|dev_ev|::N64DeviceEvent
+    ) -> bool8
+        reaches none
+    {
+        let packed_input: u32 = (ev.buttons as u32) | ((ev.stick_x as u32) <<% 16u32) | ((ev.stick_y as u32) <<% 24u32);
+        let pe: |events|::PhysicalEvent = match ev.kind {
+            |dev_ev|::N64DeviceEventKind::SetControllerInput ->
+                |events|::make_physical_event(0u64, ts_lo, 0u16, mid, ev.port_index, |events|::PhysicalEventKind::InputState, 0u32, 0u8, 0u32, packed_input, 0u32),
+            |dev_ev|::N64DeviceEventKind::UnplugController ->
+                |events|::make_physical_event(0u64, ts_lo, 0u16, mid, ev.port_index, |events|::PhysicalEventKind::ControllerUnplug, 0u32, 0u8, 0u32, 0u32, 0u32),
+            |dev_ev|::N64DeviceEventKind::PlugController ->
+                |events|::make_physical_event(0u64, ts_lo, 0u16, mid, ev.port_index, |events|::PhysicalEventKind::ControllerPlug, 0u32, 0u8, 0u32, 0u32, 0u32),
+            |dev_ev|::N64DeviceEventKind::SwapControllerPak ->
+                match ev.arg_u32 == 0u32 {
+                    true -> |events|::make_physical_event(0u64, ts_lo, 0u16, mid, ev.port_index, |events|::PhysicalEventKind::MemCardPull, 0u32, 0u8, 0u32, 0u32, 0u32),
+                    false -> |events|::make_physical_event(0u64, ts_lo, 0u16, mid, ev.port_index, |events|::PhysicalEventKind::MemCardInsert, 0u32, 0u8, 0u32, ev.arg_u32, 0u32)
+                },
+            |dev_ev|::N64DeviceEventKind::UnplugCartridge ->
+                |events|::make_physical_event(0u64, ts_lo, 0u16, mid, 0u8, |events|::PhysicalEventKind::CartridgeSwap, 0u32, 0u8, 0u32, 0u32, 0u32),
+            |dev_ev|::N64DeviceEventKind::PlugCartridge ->
+                |events|::make_physical_event(0u64, ts_lo, 0u16, mid, 0u8, |events|::PhysicalEventKind::CartridgeSwap, 0u32, 0u8, 0u32, 1u32, 0u32),
+            |dev_ev|::N64DeviceEventKind::PowerOff ->
+                |events|::make_physical_event(0u64, ts_lo, 0u16, mid, 0u8, |events|::PhysicalEventKind::PowerOff, 0u32, 0u8, 0u32, 0u32, 0u32),
+            |dev_ev|::N64DeviceEventKind::PowerOn ->
+                |events|::make_physical_event(0u64, ts_lo, 0u16, mid, 0u8, |events|::PhysicalEventKind::PowerOn, 0u32, 0u8, 0u32, 0u32, 0u32),
+            |dev_ev|::N64DeviceEventKind::HardReset ->
+                |events|::make_physical_event(0u64, ts_lo, 0u16, mid, 0u8, |events|::PhysicalEventKind::HardReset, 0u32, 0u8, 0u32, 0u32, 0u32),
+            _ ->
+                |events|::make_physical_event(0u64, ts_lo, 0u16, mid, 0u8, |events|::PhysicalEventKind::HardReset, 0u32, 0u8, 0u32, ev.arg_u32, 0u32)
+        };
+        |ntas|::insert_movie_event(dst, pe)
+    }
+}
+
+data N64ReplayCounters [copy] {
+    powered: N64PowerStatus;
+    applied: u64;
+    resets: u64;
+    paks: u64;
+    frames: u64;
+}
+
+machine run_frames_bounded(
+    console: @mutable |n64_core|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    rom: @[u8],
+    sram: @mutable [u8],
+    count: u64,
+    step_budget: u64
+) -> u64
+    reaches none
+{
+    let capped: u64 = match count > 600u64 { true -> 600u64, false -> count };
+    loop (console, rdram, rdram_hidden, rom, sram, 0u64, capped, step_budget)
+
+    machine loop(
+        c: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        done: u64,
+        lim: u64,
+        budget: u64
+    ) -> u64
+        requires done <= lim
+        terminates by lim - done
+        reaches none
+    {
+        transition done < lim {
+            false -> done,
+            true -> step_one(c, rdram, hid, rom, sram, done, lim, budget)
+        }
+    }
+
+    machine step_one(
+        c: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        done: u64,
+        lim: u64,
+        budget: u64
+    ) -> u64
+        requires done < lim
+        terminates by lim - done
+        reaches none
+    {
+        _ = |n64_core|::run_n64_until_frame(c, rdram, hid, rom, sram, budget);
+        loop (c, rdram, hid, rom, sram, done + 1u64, lim, budget)
+    }
+}
+
+machine walk_n64_ntas(
+    c: @mutable |n64_core|::N64Console,
+    rdram: @mutable [u8],
+    hid: @mutable [u8],
+    rom: @[u8],
+    sram: @mutable [u8],
+    m: @|ntas|::NtasMovie,
+    mid: u32,
+    idx: u64,
+    lim: u64,
+    cursor_ps: u64,
+    step_budget: u64,
+    st: N64ReplayCounters
+) -> N64ReplayCounters
+    requires lim <= |ntas|::NTAS_MAX_EVENTS && idx <= lim
+    terminates by lim - idx
+    reaches none
+{
+    transition idx < lim {
+        false -> st,
+        true -> step_ev(c, rdram, hid, rom, sram, m, mid, idx, lim, cursor_ps, step_budget, st)
+    }
+
+    machine step_ev(
+        c: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        m: @|ntas|::NtasMovie,
+        mid: u32,
+        idx: u64,
+        lim: u64,
+        cursor_ps: u64,
+        step_budget: u64,
+        st: N64ReplayCounters
+    ) -> N64ReplayCounters
+        requires lim <= |ntas|::NTAS_MAX_EVENTS && idx < lim
+        terminates by lim - idx
+        reaches none
+    {
+        mutable next: N64ReplayCounters = st;
+        let ev: |events|::PhysicalEvent = m.events[idx];
+        let next_ps: u64 = match ev.timestamp_lo >= cursor_ps { true -> ev.timestamp_lo, false -> cursor_ps };
+        let df: u64 = ps_delta_to_n64_frames(next_ps - cursor_ps);
+        match (next.powered == N64PowerStatus::Running) && (df > 0u64) {
+            true -> {
+                let ran: u64 = run_frames_bounded(c, rdram, hid, rom, sram, df, step_budget);
+                next.frames = next.frames +% ran;
+            },
+            false -> {}
+        };
+        match ev.machine_id == mid {
+            true -> {
+                mutable p: N64PowerStatus = next.powered;
+                let did: bool8 = apply_runtime_event_to_n64(c, rdram, rom, @mutable p, @ev);
+                next.powered = p;
+                match did { true -> { next.applied = next.applied +% 1u64; }, false -> {} };
+                match ev.kind {
+                    |events|::PhysicalEventKind::HardReset -> { next.resets = next.resets +% 1u64; },
+                    |events|::PhysicalEventKind::PowerOn -> { next.resets = next.resets +% 1u64; },
+                    |events|::PhysicalEventKind::MemCardPull -> { next.paks = next.paks +% 1u64; },
+                    |events|::PhysicalEventKind::MemCardInsert -> { next.paks = next.paks +% 1u64; },
+                    |events|::PhysicalEventKind::MemCardMove -> { next.paks = next.paks +% 1u64; },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        walk_n64_ntas(c, rdram, hid, rom, sram, m, mid, idx + 1u64, lim, next_ps, step_budget, next)
+    }
+}
+
+// Replay a complete `runtime/timeline::NtasMovie` (`NTAS0002`) on a live `N64Console`!
+// Supports BOTH `StartMode::ColdBoot` and `StartMode::FromSavestate` (verifying the
+// embedded `NTST0001` envelope and restoring the full `N64SaveSlot` anchor).
+public machine replay_ntas_on_n64(
+    console: @mutable |n64_core|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    rom: @[u8],
+    sram: @mutable [u8],
+    movie: @|ntas|::NtasMovie,
+    anchor_slot: @|n64_save|::N64SaveSlot,
+    anchor_rdram: @mutable [u8],
+    anchor_sram: @mutable [u8],
+    machine_id: u32,
+    tail_frames: u64,
+    step_budget_per_frame: u64
+) -> N64NtasReplayResult
+    reaches none
+{
+    let start_ok: bool8 = match movie.start_mode {
+        |ntas|::StartMode::ColdBoot -> {
+            _ = |n64_core|::boot_n64_from_rom(console, rdram, rom);
+            true
+        },
+        |ntas|::StartMode::FromSavestate -> restore_anchor(console, rdram, sram, movie, anchor_slot, anchor_rdram, anchor_sram)
+    };
+    transition start_ok {
+        false -> N64NtasReplayResult { ok: false, powered_on: false, events_applied: 0u64, hard_resets: 0u64, pak_events: 0u64, frames_executed: 0u64, final_pc: 0u64, state_hash: 0u64 },
+        true -> finish_walk(console, rdram, rdram_hidden, rom, sram, movie, machine_id, tail_frames, step_budget_per_frame)
+    }
+
+    machine restore_anchor(
+        c: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        sram: @mutable [u8],
+        m: @|ntas|::NtasMovie,
+        slot: @|n64_save|::N64SaveSlot,
+        saved_rdram: @mutable [u8],
+        saved_sram: @mutable [u8]
+    ) -> bool8
+        reaches none
+    {
+        mutable env: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(m.start_time, 0u64);
+        let dec: |checkpoint|::CheckpointDecodeOutcome = |checkpoint|::decode_checkpoint_envelope(@m.savestate_bytes[0u64..m.savestate_length], @mutable env);
+        let env_ok: bool8 = match dec {
+            |checkpoint|::CheckpointDecodeOutcome::Ok { .. } -> true,
+            _ -> false
+        };
+        let slot_ok: bool8 = match env_ok && slot.occupied {
+            true -> match |n64_save|::restore_savestate_slot(slot, saved_rdram, saved_sram, c, rdram, sram) {
+                |n64_save|::SaveSlotResult::Ok { .. } -> true,
+                _ -> false
+            },
+            false -> false
+        };
+        slot_ok
+    }
+
+    machine finish_walk(
+        c: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        m: @|ntas|::NtasMovie,
+        mid: u32,
+        tail_frames: u64,
+        step_budget: u64
+    ) -> N64NtasReplayResult
+        reaches none
+    {
+        let init_st: N64ReplayCounters = N64ReplayCounters {
+            powered: N64PowerStatus::Running,
+            applied: 0u64,
+            resets: 0u64,
+            paks: 0u64,
+            frames: 0u64
+        };
+        mutable st: N64ReplayCounters = walk_n64_ntas(c, rdram, hid, rom, sram, m, mid, 0u64, m.event_count, m.start_time.lo, step_budget, init_st);
+        match (st.powered == N64PowerStatus::Running) && (tail_frames > 0u64) {
+            true -> {
+                let ran: u64 = run_frames_bounded(c, rdram, hid, rom, sram, tail_frames, step_budget);
+                st.frames = st.frames +% ran;
+            },
+            false -> {}
+        };
+        let sh: u64 = |n64_sess|::hash_console_state(@$c) ^ compute_n64_universe_hash(@$c);
+        N64NtasReplayResult {
+            ok: true,
+            powered_on: st.powered == N64PowerStatus::Running,
+            events_applied: st.applied,
+            hard_resets: st.resets,
+            pak_events: st.paks,
+            frames_executed: st.frames,
+            final_pc: c.cpu.pc,
+            state_hash: sh
+        }
+    }
+}

@@ -8,6 +8,7 @@ use {nostalgia_console_gamecube}/console.omg as gc;
 use {nostalgia_console_gba}/console.omg as gba;
 use {nostalgia_console_n64}/console.omg as n64;
 use {nostalgia_console_n64}/state/device_events.omg as n64_events;
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
 use {nostalgia_console_ps1}/console.omg as ps1;
 use {nostalgia_console_ps1}/state/world.omg as ps1_world;
 use {nostalgia_console_ps1}/state/topology.omg as ps1_topo;
@@ -17,10 +18,12 @@ use {nostalgia_runtime_execution}/universe_time.omg as utime;
 use {nostalgia_runtime_machines}/machines.omg;
 use {nostalgia_runtime_machines}/settings.omg as rt_settings;
 use {nostalgia_runtime_sessions}/sessions.omg;
+use {nostalgia_runtime_topology}/topology.omg as rt_topo;
 use {silicon_core}/fault.omg as silicon_fault;
 use {silicon_ppc}/registers.omg as ppc_regs;
 use choreography.omg as choreo;
 use integration.omg as env;
+use transfer_pak.omg as tpak;
 
 public trait NostalgiaIntegrationTests {
     machine run()
@@ -286,4 +289,254 @@ machine test_ps1_universe_time_clock_and_physical_lab()
     let processed: u64 = |ps1_world|::step_lab_events(@mutable world, 250u64);
     assert_true(processed == 2u64);
     assert_true(|ps1_world|::compute_world_state_hash(@world) != 0u64);
+}
+
+data CompactGbcRom48K {
+    bytes: [u8; 49152]; // 3 x 16 KiB ROM banks (Bank 0, Bank 1, Bank 2)
+}
+
+// End-to-End Hardware Coupling: Real VR4300 MIPS III program on `N64Console` executes
+// SI DMA Joybus `0x02`/`0x03` transactions over the physical `NUS-019` Transfer Pak
+// wired via `runtime/topology::Topology` to a real `consoles/gbc/core` cartridge:
+//   1. Power ON (`0x8000=0x84`) + status latch (`0xB000` -> `0x89`, clear -> `0x81`)
+//   2. Read real GBC ROM header (`0x0120..0x013F`, containing title `"POKEMON GOLD"`)
+//   3. MBC3 ROM bank switch (`0x2000=2`) and read Bank 2 (`0x4000`)
+//   4. MBC3 SRAM enable (`0x0000=0x0A`) + write 32B save payload to `0xA000` & verify
+//      live `GbcMemory.sram` + read back via Transfer Pak
+//   5. MBC3 live RTC advance + latch (`0x6000=0x00` then `0x01`) + select RTC reg `0x08`
+//      and read exact latched seconds over Joybus
+//   6. Live mid-session GBC cartridge hot-swap (MBC3 -> MBC5), verifying `0xB000`
+//      cart-changed flag (`0x89`) and reading the newly inserted `"MARIO GOLF"` header!
+machine test_n64_transfer_pak_coupled_gbc_mbc3_rtc_and_hotswap()
+    satisfies NostalgiaIntegrationTests::run
+{
+    // 1. Wire N64 (machine 0) <-> GBC Cart (machine 1) via `NUS-019` Transfer Pak in `Topology`.
+    mutable topo: |rt_topo|::Topology = |rt_topo|::create_topology();
+    assert_true(|tpak|::attach_transfer_pak_in_topology(@mutable topo, 0u32, 1u32, 0u8, 700u32));
+    assert_true(|rt_topo|::active_wire_count(@topo) == 1u64);
+
+    // 2. Build a real 3-bank (48 KiB) MBC3 + Timer + Battery + RAM (`0x10`) GBC ROM ("POKEMON GOLD").
+    mutable rom_mbc3: CompactGbcRom48K = CompactGbcRom48K { .. };
+    rom_mbc3.bytes[0x0134] = 0x50u8; // 'P'
+    rom_mbc3.bytes[0x0135] = 0x4Fu8; // 'O'
+    rom_mbc3.bytes[0x0136] = 0x4Bu8; // 'K'
+    rom_mbc3.bytes[0x0137] = 0x45u8; // 'E'
+    rom_mbc3.bytes[0x0143] = 0x80u8; // CGB compatible
+    rom_mbc3.bytes[0x0147] = 0x10u8; // MBC3 + TIMER + RAM + BATTERY
+    rom_mbc3.bytes[0x0149] = 0x03u8; // 32 KiB SRAM (4 banks)
+    // Bank 2 signature at offset 2 * 16384 = 0x8000 (GB addr 0x4000 when bank=2).
+    rom_mbc3.bytes[0x8000] = 0xBEu8;
+    rom_mbc3.bytes[0x8001] = 0xEFu8;
+    rom_mbc3.bytes[0x8002] = 0x22u8;
+
+    // 3. Build a second MBC5 + RAM + Battery (`0x1B`) GBC ROM ("MARIO GOLF") for live hot-swap.
+    mutable rom_mbc5: CompactGbcRom48K = CompactGbcRom48K { .. };
+    rom_mbc5.bytes[0x0134] = 0x4Du8; // 'M'
+    rom_mbc5.bytes[0x0135] = 0x41u8; // 'A'
+    rom_mbc5.bytes[0x0136] = 0x52u8; // 'R'
+    rom_mbc5.bytes[0x0137] = 0x49u8; // 'I'
+    rom_mbc5.bytes[0x0143] = 0xC0u8; // CGB only
+    rom_mbc5.bytes[0x0147] = 0x1Bu8; // MBC5 + RAM + BATTERY
+    rom_mbc5.bytes[0x0149] = 0x03u8; // 32 KiB SRAM
+
+    // 4. Create live `N64Console`, real `GbcMemory`, and `TransferPakBridge` on Port 1.
+    let prof: |n64|::N64DeterministicProfile = |n64|::default_deterministic_profile(true);
+    mutable console: |n64|::N64Console = |n64|::create_console(|machines|::make_machine_id(0u32), prof);
+    mutable rdram: CompactN64Rdram = CompactN64Rdram { .. };
+    mutable hidden: CompactN64Rdram = CompactN64Rdram { .. };
+    mutable n64_rom: CompactN64Rdram = CompactN64Rdram { .. };
+    mutable n64_sram: CompactN64Sram = CompactN64Sram { .. };
+    mutable gbc_storage: |gbc_mem|::GbcMemory = |gbc_mem|::GbcMemory { .. };
+    mutable bridge: |tpak|::TransferPakBridge = |tpak|::create_transfer_pak_bridge(0u64);
+    |tpak|::insert_gbc_cartridge(@mutable bridge, @mutable console, @mutable gbc_storage, @rom_mbc3.bytes[..], true);
+
+    // Helper: run a real VR4300 SI DMA WR64B (RDRAM 0x0400 -> PIF), wait SI_STATUS.DMA_BUSY==0,
+    // then run SI DMA RD64B (PIF -> RDRAM 0x0440), wait SI_STATUS.DMA_BUSY==0!
+    poke32(@mutable rdram.bytes[..], 0x00u64, 0x3C08_A480u32); // LUI  t0, 0xA480 (SI base)
+    poke32(@mutable rdram.bytes[..], 0x04u64, 0x3409_0400u32); // ORI  t1, r0, 0x0400
+    poke32(@mutable rdram.bytes[..], 0x08u64, 0xAD09_0000u32); // SW   t1, 0x00(t0) SI_DRAM_ADDR
+    poke32(@mutable rdram.bytes[..], 0x0Cu64, 0x340A_07C0u32); // ORI  t2, r0, 0x07C0
+    poke32(@mutable rdram.bytes[..], 0x10u64, 0xAD0A_0010u32); // SW   t2, 0x10(t0) SI_PIF_ADDR_WR64B
+    poke32(@mutable rdram.bytes[..], 0x14u64, 0x8D0B_0018u32); // LW   t3, 0x18(t0) poll SI_STATUS
+    poke32(@mutable rdram.bytes[..], 0x18u64, 0x316B_0001u32); // ANDI t3, t3, 1
+    poke32(@mutable rdram.bytes[..], 0x1Cu64, 0x1560_FFFDu32); // BNE  t3, r0, -3 (-> 0x14)
+    poke32(@mutable rdram.bytes[..], 0x20u64, 0x0000_0000u32); // NOP
+    poke32(@mutable rdram.bytes[..], 0x24u64, 0x3409_0440u32); // ORI  t1, r0, 0x0440
+    poke32(@mutable rdram.bytes[..], 0x28u64, 0xAD09_0000u32); // SW   t1, 0x00(t0) SI_DRAM_ADDR
+    poke32(@mutable rdram.bytes[..], 0x2Cu64, 0xAD0A_0004u32); // SW   t2, 0x04(t0) SI_PIF_ADDR_RD64B
+    poke32(@mutable rdram.bytes[..], 0x30u64, 0x8D0B_0018u32); // LW   t3, 0x18(t0) poll SI_STATUS
+    poke32(@mutable rdram.bytes[..], 0x34u64, 0x316B_0001u32); // ANDI t3, t3, 1
+    poke32(@mutable rdram.bytes[..], 0x38u64, 0x1560_FFFDu32); // BNE  t3, r0, -3 (-> 0x30)
+    poke32(@mutable rdram.bytes[..], 0x3Cu64, 0x0000_0000u32); // NOP
+    poke32(@mutable rdram.bytes[..], 0x40u64, 0x0800_0010u32); // J    0x8000_0040 (idle)
+    poke32(@mutable rdram.bytes[..], 0x44u64, 0x0000_0000u32); // NOP
+
+    // Tx 1: Power ON Transfer Pak (write 0x84 to 0x8000).
+    prep_tpak_write(@mutable rdram.bytes[..], 0x8000u16, 0x84u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    assert_true(console.pif.tpak_power[0]);
+
+    // Tx 2: Check status at 0xB000 -> expects 0x89 (power + cart_changed + access), then clear -> 0x81!
+    prep_tpak_read(@mutable rdram.bytes[..], 0xB000u16);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    assert_true(rdram.bytes[0x0440 + 5] == 0x89u8);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xB000u16, 0x01u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_read(@mutable rdram.bytes[..], 0xB000u16);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    assert_true(rdram.bytes[0x0440 + 5] == 0x81u8);
+
+    // Tx 3: Select Transfer Pak bank 0 (`0xA000=0`) and read GBC header 0x0120..0x013F (`0xC120`) -> "POKE" at +0x14!
+    prep_tpak_write(@mutable rdram.bytes[..], 0xA000u16, 0x00u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_read(@mutable rdram.bytes[..], 0xC120u16);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    assert_true(rdram.bytes[0x0440 + 5 + 0x14] == 0x50u8); // 'P'
+    assert_true(rdram.bytes[0x0440 + 5 + 0x15] == 0x4Fu8); // 'O'
+    assert_true(rdram.bytes[0x0440 + 5 + 0x16] == 0x4Bu8); // 'K'
+    assert_true(rdram.bytes[0x0440 + 5 + 0x17] == 0x45u8); // 'E'
+
+    // Tx 4: Write MBC3 ROM bank register `0x2000 = 2` (tpak bank 0, addr `0xE000`),
+    //       switch tpak bank 1 (`0xA000=1` -> GB `0x4000..0x7FFF`), read `0xC000` -> `0xBE, 0xEF, 0x22`!
+    prep_tpak_write(@mutable rdram.bytes[..], 0xE000u16, 0x02u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xA000u16, 0x01u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_read(@mutable rdram.bytes[..], 0xC000u16);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    assert_true(rdram.bytes[0x0440 + 5] == 0xBEu8);
+    assert_true(rdram.bytes[0x0440 + 6] == 0xEFu8);
+    assert_true(rdram.bytes[0x0440 + 7] == 0x22u8);
+
+    // Tx 5: Enable MBC3 SRAM (`0x0000=0x0A`, tpak bank 0 addr `0xC000`), select RAM bank 0 (`0x4000=0`, tpak bank 1 addr `0xC000`),
+    //       switch tpak bank 2 (`0xA000=2` -> GB `0x8000..0xBFFF`), write `0x5A` to GB `0xA000` (tpak `0xE000`) & read back!
+    prep_tpak_write(@mutable rdram.bytes[..], 0xA000u16, 0x00u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xC000u16, 0x0Au8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xA000u16, 0x02u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xE000u16, 0x5Au8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    assert_true(gbc_storage.sram[0] == 0x5Au8);
+    assert_true(gbc_storage.sram[31] == 0x5Au8);
+    prep_tpak_read(@mutable rdram.bytes[..], 0xE000u16);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    assert_true(rdram.bytes[0x0440 + 5] == 0x5Au8);
+
+    // Tx 6: Advance live MBC3 RTC by 37 seconds, latch (`0x6000=0` then `0x6000=1` via tpak bank 1 `0xE000`),
+    //       select RTC seconds register (`0x4000=0x08` via tpak bank 1 `0xC000`), and read `0xA000` (tpak bank 2 `0xE000`) == 37!
+    |tpak|::advance_transfer_pak_rtc_seconds(@mutable bridge, 37u32);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xA000u16, 0x01u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xE000u16, 0x00u8); // GB 0x6000 = 0x00
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xE000u16, 0x01u8); // GB 0x6000 = 0x01 (latches RTC!)
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xC000u16, 0x08u8); // GB 0x4000 = 0x08 (RTC Seconds)
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_write(@mutable rdram.bytes[..], 0xA000u16, 0x02u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    prep_tpak_read(@mutable rdram.bytes[..], 0xE000u16);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc3.bytes[..]);
+    assert_true(rdram.bytes[0x0440 + 5] == 37u8);
+
+    // Tx 7: Live mid-session GBC cartridge hot-swap (pull MBC3 -> insert MBC5 "MARIO GOLF")!
+    |tpak|::remove_gbc_cartridge(@mutable bridge, @mutable console);
+    prep_tpak_read(@mutable rdram.bytes[..], 0xB000u16);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc5.bytes[..]);
+    assert_true(rdram.bytes[0x0440 + 5] == 0x44u8); // No cart inserted!
+
+    |tpak|::insert_gbc_cartridge(@mutable bridge, @mutable console, @mutable gbc_storage, @rom_mbc5.bytes[..], true);
+    prep_tpak_read(@mutable rdram.bytes[..], 0xB000u16);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc5.bytes[..]);
+    assert_true(rdram.bytes[0x0440 + 5] == 0x89u8); // Cart-changed bit re-armed!
+    prep_tpak_write(@mutable rdram.bytes[..], 0xA000u16, 0x00u8);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc5.bytes[..]);
+    prep_tpak_read(@mutable rdram.bytes[..], 0xC120u16);
+    run_si_tx(@mutable console, @mutable rdram.bytes[..], @mutable hidden.bytes[..], @n64_rom.bytes[..], @mutable n64_sram.bytes[..], @mutable bridge, @mutable gbc_storage, @rom_mbc5.bytes[..]);
+    assert_true(rdram.bytes[0x0440 + 5 + 0x14] == 0x4Du8); // 'M'
+    assert_true(rdram.bytes[0x0440 + 5 + 0x15] == 0x41u8); // 'A'
+    assert_true(rdram.bytes[0x0440 + 5 + 0x16] == 0x52u8); // 'R'
+    assert_true(rdram.bytes[0x0440 + 5 + 0x17] == 0x49u8); // 'I'
+    assert_true(bridge.reads_serviced >= 5u64);
+    assert_true(bridge.writes_serviced >= 6u64);
+    assert_true(bridge.hot_swaps == 2u64);
+
+    machine poke32(buf: @mutable [u8], off: u64, w: u32)
+        requires buf.length >= 4096u64 && off <= 4092u64
+        reaches none
+    {
+        buf[off] = ((w >> 24u32) & 0xFFu32) as u8;
+        buf[off + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+        buf[off + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+        buf[off + 3u64] = (w & 0xFFu32) as u8;
+    }
+
+    machine clear_pif_tx(buf: @mutable [u8], i: u64)
+        requires buf.length >= 4096u64 && i <= 64u64
+        terminates by 64u64 - i
+        reaches none
+    {
+        transition i < 64u64 { false -> {}, true -> clr_one(buf, i) }
+        machine clr_one(buf: @mutable [u8], i: u64) requires buf.length >= 4096u64 && i < 64u64 terminates by 64u64 - i reaches none {
+            buf[0x0400u64 + i] = 0u8;
+            clear_pif_tx(buf, i + 1u64);
+        }
+    }
+
+    machine prep_tpak_write(buf: @mutable [u8], pak_addr: u16, fill_byte: u8)
+        requires buf.length >= 4096u64
+        reaches none
+    {
+        clear_pif_tx(buf, 0u64);
+        buf[0x0400] = 35u8; // TX=35 (cmd 0x03 + 2B addr + 32B data)
+        buf[0x0401] = 1u8;  // RX=1 (CRC)
+        buf[0x0402] = 0x03u8;
+        buf[0x0403] = ((pak_addr >> 8u16) & 0xFFu16) as u8;
+        buf[0x0404] = (pak_addr & 0xE0u16) as u8;
+        fill32(buf, fill_byte, 0u64);
+        buf[0x0400 + 38] = 0xFEu8;
+        buf[0x0400 + 63] = 0x01u8;
+
+        machine fill32(b: @mutable [u8], v: u8, k: u64) requires b.length >= 4096u64 && k <= 32u64 terminates by 32u64 - k reaches none {
+            transition k < 32u64 { false -> {}, true -> f1(b, v, k) }
+            machine f1(b: @mutable [u8], v: u8, k: u64) requires b.length >= 4096u64 && k < 32u64 terminates by 32u64 - k reaches none {
+                b[0x0405u64 + k] = v;
+                fill32(b, v, k + 1u64);
+            }
+        }
+    }
+
+    machine prep_tpak_read(buf: @mutable [u8], pak_addr: u16)
+        requires buf.length >= 4096u64
+        reaches none
+    {
+        clear_pif_tx(buf, 0u64);
+        buf[0x0400] = 3u8;  // TX=3 (cmd 0x02 + 2B addr)
+        buf[0x0401] = 33u8; // RX=33 (32B data + CRC)
+        buf[0x0402] = 0x02u8;
+        buf[0x0403] = ((pak_addr >> 8u16) & 0xFFu16) as u8;
+        buf[0x0404] = (pak_addr & 0xE0u16) as u8;
+        buf[0x0400 + 38] = 0xFEu8;
+        buf[0x0400 + 63] = 0x01u8;
+    }
+
+    machine run_si_tx(
+        c: @mutable |n64|::N64Console,
+        rd: @mutable [u8],
+        hid: @mutable [u8],
+        nrom: @[u8],
+        nsram: @mutable [u8],
+        b: @mutable |tpak|::TransferPakBridge,
+        gmem: @mutable |gbc_mem|::GbcMemory,
+        grom: @[u8]
+    )
+        reaches none
+    {
+        c.cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+        c.cpu.in_delay_slot = false;
+        c.cpu.branch_pending = false;
+        _ = |tpak|::run_coupled_n64_transfer_pak(c, rd, hid, nrom, nsram, b, gmem, grom, 8000u64);
+    }
 }
