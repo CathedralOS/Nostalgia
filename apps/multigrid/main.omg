@@ -1,0 +1,2016 @@
+// Pure-Omega 16-Console 4x4 Native GPU Desktop Grid (`atlantis_multigrid`).
+//
+// Runs 16 simultaneous live headful consoles in a 4x4 grid (`--mode gba`,
+// `--mode gbc`, or default `--mode mixed` = 8 live GBA + 8 live GBC),
+// emulating all 16 consoles IN PARALLEL each frame via `{system}/worker_pool`,
+// compositing all 16 live RGB555 framebuffers into a single 1040x798 GPU
+// window surface, and presenting in ONE batched GPU pass per frame.
+
+use gba_demo.omg;
+use pool.omg;
+use render.omg;
+use {nostalgia_gba_core}/archive/zip.omg as gba_zip;
+use {nostalgia_gba_core}/bios/bios.omg as gba_bios;
+use {nostalgia_gba_core}/cartridge.omg;
+use {nostalgia_gba_core}/console.omg as gba_console;
+use {nostalgia_gba_core}/gpio_rtc.omg;
+use {nostalgia_gba_core}/memory_map.omg as gba_mem;
+use {nostalgia_gbc_core}/console.omg as gbc_console;
+use {nostalgia_gbc_core}/demo_rom.omg as gbc_demo;
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/authority/time_authority.omg as time_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/process_exit.omg as proc_exit;
+use {system}/arguments/arguments.omg as args_svc;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/time/time_host.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use {window}/input.omg;
+use {window}/window.omg as win_api;
+
+const MAX_PATH_BYTES: u64 = 1024u64;
+const MAX_ROM_BYTES: u64 = 33_554_432u64;
+const MAX_GBC_ROM_BYTES: u64 = 8_388_608u64;
+
+data GridConfig {
+    mode: u64;
+    rom_path: [u8; 1024];
+    rom_path_len: u64;
+    gbc_rom_path: [u8; 1024];
+    gbc_rom_path_len: u64;
+    bios_path: [u8; 1024];
+    bios_path_len: u64;
+    smoke_frames: u64;
+    skip_bios: bool8;
+    headless_smoke: bool8;
+}
+
+data SmokeStats [copy] {
+    emu_ns: u64;
+    comp_ns: u64;
+    pres_ns: u64;
+    presented_ok: bool8;
+}
+
+// ============================================================================
+// Pure Utility, Formatting & ROM Detection Helpers
+// ============================================================================
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a <= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine slices_eq(
+    a: @[u8],
+    b: @[u8]
+) -> bool8
+    reaches none
+{
+    transition a.length == b.length {
+        false -> false,
+        true -> loop (a, b, 0u64, a.length)
+    }
+
+    machine loop(
+        a: @[u8],
+        b: @[u8],
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires a.length == len && b.length == len && idx <= len
+        terminates by len - idx
+        reaches none
+    {
+        transition idx < len {
+            false -> true,
+            true -> step(a, b, idx, len)
+        }
+    }
+
+    machine step(
+        a: @[u8],
+        b: @[u8],
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires a.length == len && b.length == len && idx < len
+        terminates by len - idx
+        reaches none
+    {
+        transition a[idx] == b[idx] {
+            false -> false,
+            true -> loop (a, b, idx + 1u64, len)
+        }
+    }
+}
+
+machine copy_bounded(
+    dst: @mutable [u8],
+    src: @[u8]
+) -> u64
+    ensures result <= dst.length && result <= src.length
+    reaches none
+{
+    let n: u64 = min_u64(dst.length, src.length);
+    loop (dst, src, 0u64, n);
+    n
+
+    machine loop(
+        dst: @mutable [u8],
+        src: @[u8],
+        idx: u64,
+        n: u64
+    )
+        requires n <= dst.length && n <= src.length && idx <= n
+        terminates by n - idx
+        reaches none
+    {
+        transition idx < n {
+            false -> {},
+            true -> step(dst, src, idx, n)
+        }
+    }
+
+    machine step(
+        dst: @mutable [u8],
+        src: @[u8],
+        idx: u64,
+        n: u64
+    )
+        requires n <= dst.length && n <= src.length && idx < n
+        terminates by n - idx
+        reaches none
+    {
+        dst[idx] = src[idx];
+        loop (dst, src, idx + 1u64, n);
+    }
+}
+
+machine parse_u64_dec(
+    s: @[u8]
+) -> u64
+    reaches none
+{
+    loop (s, 0u64, 0u64)
+
+    machine loop(
+        s: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx <= s.length
+        terminates by s.length - idx
+        reaches none
+    {
+        transition idx < s.length {
+            false -> acc,
+            true -> step(s, idx, acc)
+        }
+    }
+
+    machine step(
+        s: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx < s.length
+        terminates by s.length - idx
+        reaches none
+    {
+        let ch: u8 = s[idx];
+        transition (ch >= 48u8) && (ch <= 57u8) {
+            false -> acc,
+            true -> loop (s, idx + 1u64, (acc *% 10u64) +% ((ch - 48u8) as u64))
+        }
+    }
+}
+
+machine write_u64_dec(
+    val: u64
+)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable digits: [u8; 24];
+    let len: u64 = fmt_digits(val, @mutable digits[..], 0u64);
+    mutable rev: [u8; 24];
+    reverse_digits(@digits[..], @mutable rev[..], 0u64, len);
+    |console|::Console::write(@rev[0u64..len]);
+
+    machine fmt_digits(
+        cur: u64,
+        buf: @mutable [u8],
+        pos: u64
+    ) -> u64
+        requires buf.length >= 24u64 && pos <= 24u64
+        ensures result <= 24u64
+        terminates by 24u64 - pos
+        reaches none
+    {
+        transition {
+            pos == 24u64 -> pos,
+            (cur == 0u64) && (pos > 0u64) -> pos,
+            _ -> write_one(cur, buf, pos)
+        }
+    }
+
+    machine write_one(
+        cur: u64,
+        buf: @mutable [u8],
+        pos: u64
+    ) -> u64
+        requires buf.length >= 24u64 && pos < 24u64
+        ensures result <= 24u64
+        terminates by 24u64 - pos
+        reaches none
+    {
+        buf[pos] = 48u8 +% ((cur % 10u64) as u8);
+        fmt_digits(cur / 10u64, buf, pos + 1u64)
+    }
+
+    machine reverse_digits(
+        src: @[u8],
+        dst: @mutable [u8],
+        idx: u64,
+        len: u64
+    )
+        requires src.length >= 24u64 && dst.length >= 24u64 && len <= 24u64 && idx <= len
+        terminates by len - idx
+        reaches none
+    {
+        transition idx < len {
+            false -> {},
+            true -> step_rev(src, dst, idx, len)
+        }
+    }
+
+    machine step_rev(
+        src: @[u8],
+        dst: @mutable [u8],
+        idx: u64,
+        len: u64
+    )
+        requires src.length >= 24u64 && dst.length >= 24u64 && len <= 24u64 && idx < len
+        terminates by len - idx
+        reaches none
+    {
+        dst[idx] = src[(len - 1u64) - idx];
+        reverse_digits(src, dst, idx + 1u64, len);
+    }
+}
+
+machine write_fixed1(
+    val_x10: u64
+)
+    reaches |proc_auth|::StandardOutput
+{
+    write_u64_dec(val_x10 / 10u64);
+    |console|::Console::write(".");
+    write_u64_dec(val_x10 % 10u64);
+}
+
+machine write_hex_u64(
+    val: u64
+)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable out: [u8; 16];
+    fill_hex(val, @mutable out[..], 0u64);
+    |console|::Console::write("0x");
+    |console|::Console::write(@out[0u64..16u64]);
+
+    machine hex_digit(
+        n: u8
+    ) -> u8
+        reaches none
+    {
+        let d: u8 = n & 0x0Fu8;
+        transition d < 10u8 {
+            true -> 48u8 + d,
+            false -> 55u8 + d
+        }
+    }
+
+    machine fill_hex(
+        val: u64,
+        out: @mutable [u8],
+        idx: u64
+    )
+        requires out.length >= 16u64 && idx <= 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition idx < 16u64 {
+            false -> {},
+            true -> step_hex(val, out, idx)
+        }
+    }
+
+    machine step_hex(
+        val: u64,
+        out: @mutable [u8],
+        idx: u64
+    )
+        requires out.length >= 16u64 && idx < 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        let shift: u64 = (15u64 - idx) *% 4u64;
+        out[idx] = hex_digit(((val >>% shift) & 0x0Fu64) as u8);
+        fill_hex(val, out, idx + 1u64);
+    }
+}
+
+machine write_kv_bool(
+    key: @[u8],
+    val: bool8
+)
+    reaches |proc_auth|::StandardOutput
+{
+    |console|::Console::write(key);
+    |console|::Console::write("=");
+    match val {
+        true -> |console|::Console::write_line("true"),
+        false -> |console|::Console::write_line("false")
+    };
+}
+
+machine ticks_to_ns(
+    elapsed_ticks: u64,
+    tps: u64
+) -> u64
+    reaches none
+{
+    let safe_tps: u64 = match tps == 0u64 {
+        true -> 1_000_000_000u64,
+        false -> tps
+    };
+    transition safe_tps == 1_000_000_000u64 {
+        true -> elapsed_ticks,
+        false -> ((elapsed_ticks / safe_tps) *% 1_000_000_000u64) +% (((elapsed_ticks % safe_tps) *% 1_000_000_000u64) / safe_tps)
+    }
+}
+
+machine detect_save_media(
+    rom: @[u8]
+) -> |cartridge|::SaveMediaKind
+    reaches none
+{
+    scan(rom, 0u64, |cartridge|::SaveMediaKind::None)
+
+    machine matches_tag(
+        rom: @[u8],
+        pos: u64,
+        tag: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        transition (pos <= rom.length) && (tag.length <= rom.length - pos) {
+            false -> false,
+            true -> loop (rom, pos, tag, 0u64)
+        }
+
+        machine loop(
+            rom: @[u8],
+            pos: u64,
+            tag: @[u8],
+            idx: u64
+        ) -> bool8
+            requires pos <= rom.length && tag.length <= rom.length - pos && idx <= tag.length
+            terminates by tag.length - idx
+            reaches none
+        {
+            transition idx < tag.length {
+                false -> true,
+                true -> step(rom, pos, tag, idx)
+            }
+        }
+
+        machine step(
+            rom: @[u8],
+            pos: u64,
+            tag: @[u8],
+            idx: u64
+        ) -> bool8
+            requires pos <= rom.length && tag.length <= rom.length - pos && idx < tag.length
+            terminates by tag.length - idx
+            reaches none
+        {
+            transition rom[pos + idx] == tag[idx] {
+                false -> false,
+                true -> loop (rom, pos, tag, idx + 1u64)
+            }
+        }
+    }
+
+    machine scan(
+        rom: @[u8],
+        pos: u64,
+        found: |cartridge|::SaveMediaKind
+    ) -> |cartridge|::SaveMediaKind
+        requires pos <= rom.length
+        terminates by rom.length - pos
+        reaches none
+    {
+        transition (rom.length < 12u64) || (pos > rom.length - 12u64) {
+            true -> found,
+            false -> step_word(rom, pos, found)
+        }
+    }
+
+    machine step_word(
+        rom: @[u8],
+        pos: u64,
+        found: |cartridge|::SaveMediaKind
+    ) -> |cartridge|::SaveMediaKind
+        requires rom.length >= 12u64 && pos <= rom.length - 12u64
+        terminates by rom.length - pos
+        reaches none
+    {
+        let b: u8 = rom[pos];
+        let next_found: |cartridge|::SaveMediaKind = match b {
+            70u8 ->
+                match matches_tag(rom, pos, "FLASH1M_V") {
+                    true -> |cartridge|::SaveMediaKind::Flash128,
+                    false ->
+                        match matches_tag(rom, pos, "FLASH512_V") || matches_tag(rom, pos, "FLASH_V") {
+                            true -> |cartridge|::SaveMediaKind::Flash64,
+                            false -> found
+                        }
+                },
+            69u8 ->
+                match matches_tag(rom, pos, "EEPROM_V") {
+                    true -> |cartridge|::SaveMediaKind::EepromAuto,
+                    false -> found
+                },
+            83u8 ->
+                match matches_tag(rom, pos, "SRAM_V") || matches_tag(rom, pos, "SRAM_F_V") {
+                    true -> |cartridge|::SaveMediaKind::Sram,
+                    false -> found
+                },
+            _ -> found
+        };
+        let next_pos: u64 = pos + 4u64;
+        transition next_found != |cartridge|::SaveMediaKind::None {
+            true -> next_found,
+            false -> scan(rom, next_pos, found)
+        }
+    }
+}
+
+machine detect_gpio_device(
+    rom: @[u8]
+) -> |gpio_rtc|::GpioDeviceKind
+    reaches none
+{
+    transition rom.length < 0xB0u64 {
+        true -> |gpio_rtc|::GpioDeviceKind::None,
+        false -> inspect_code(rom)
+    }
+
+    machine inspect_code(
+        rom: @[u8]
+    ) -> |gpio_rtc|::GpioDeviceKind
+        requires rom.length >= 0xB0u64
+        reaches none
+    {
+        let c0: u8 = rom[0xACu64];
+        let c1: u8 = rom[0xADu64];
+        let c2: u8 = rom[0xAEu64];
+        let is_poke_rtc: bool8 = ((c0 == 65u8) && (c1 == 88u8) && ((c2 == 86u8) || (c2 == 80u8))) || ((c0 == 66u8) && (c1 == 80u8) && (c2 == 69u8));
+        let is_boktai: bool8 = (c0 == 85u8) && (c1 == 51u8);
+        let is_wario_gyro: bool8 = (c0 == 82u8) && (c1 == 90u8) && (c2 == 87u8);
+        let is_drill: bool8 = (c0 == 86u8) && (c1 == 52u8) && (c2 == 57u8);
+        transition {
+            is_boktai -> |gpio_rtc|::GpioDeviceKind::RtcAndSolar,
+            is_poke_rtc -> |gpio_rtc|::GpioDeviceKind::Rtc,
+            is_wario_gyro -> |gpio_rtc|::GpioDeviceKind::GyroAndRumble,
+            is_drill -> |gpio_rtc|::GpioDeviceKind::RumbleOnly,
+            _ -> |gpio_rtc|::GpioDeviceKind::None
+        }
+    }
+}
+
+machine read_whole_file(
+    path: @[u8],
+    out_buf: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let has_no_nul: bool8 = |byte_obs|::no_nul(path);
+    transition (path.length == 0u64) || (!has_no_nul) {
+        true -> 0u64,
+        false -> blocks? open_and_read(path as + |fs_paths|::Path, out_buf)
+    }
+
+    machine open_and_read(
+        valid_path: @[u8] in |fs_paths|::Path,
+        out_buf: @mutable [u8]
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opts: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
+            read: true,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false
+        };
+        let open_res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(valid_path, opts);
+        transition open_res {
+            |filesystem|::OpenResult::Error { .. } -> 0u64,
+            |filesystem|::OpenResult::Ok { file } -> blocks? read_and_close(file, out_buf)
+        }
+    }
+
+    machine read_and_close(
+        file: |filesystem|::File,
+        out_buf: @mutable [u8]
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let total: u64 = blocks? pump(file, out_buf, 0u64);
+        _ = blocks? |filesystem|::Filesystem::close(file);
+        total
+    }
+
+    machine pump(
+        file: |filesystem|::File,
+        out_buf: @mutable [u8],
+        filled: u64
+    ) -> u64
+        requires filled <= out_buf.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition filled < out_buf.length {
+            false -> filled,
+            true -> blocks? read_chunk(file, out_buf, filled)
+        }
+    }
+
+    machine read_chunk(
+        file: |filesystem|::File,
+        out_buf: @mutable [u8],
+        filled: u64
+    ) -> u64
+        requires filled < out_buf.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let cap: u64 = out_buf.length;
+        let rem: u64 = cap - filled;
+        let io_res: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::read(file, @mutable out_buf[filled..cap], rem);
+        transition io_res {
+            |filesystem|::IoResult::Error { .. } -> filled,
+            |filesystem|::IoResult::Ok { count } -> blocks? advance(file, out_buf, filled, count)
+        }
+    }
+
+    machine advance(
+        file: |filesystem|::File,
+        out_buf: @mutable [u8],
+        filled: u64,
+        count: u64
+    ) -> u64
+        requires filled < out_buf.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition (count == 0u64) || (count > out_buf.length - filled) {
+            true -> filled,
+            false -> blocks? pump(file, out_buf, filled + count)
+        }
+    }
+}
+
+// ============================================================================
+// Window Presentation & Interactive Input Helpers
+// ============================================================================
+
+machine present_surface_checked(
+    window: @mutable |win_api|::Window,
+    surface: @[u32]
+) -> bool8
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit
+{
+    let win_pixels: u64 = (window.width as u64) *% (window.height as u64);
+    transition (win_pixels == |render|::SURFACE_PIXELS) && (|render|::SURFACE_PIXELS <= surface.length) {
+        true -> |win_api|::WindowHost::present(window, @surface[0u64..|render|::SURFACE_PIXELS]),
+        false -> false
+    }
+}
+
+machine f64_to_i32_coord(
+    val: f64
+) -> i32
+    reaches none
+{
+    let out: i32 = match (val == val) && (val >= 0.0) && (val < 16384.0) {
+        true -> {
+            let raw: u32 = |floats|::U32::from_f64(val);
+            match raw < 16384u32 {
+                true -> raw as i32,
+                false -> -1i32
+            }
+        },
+        false -> -1i32
+    };
+    out
+}
+
+machine update_bit_u16(
+    mask: u16,
+    bit: u16,
+    pressed: bool8
+) -> u16
+    reaches none
+{
+    transition pressed {
+        true -> mask | bit,
+        false -> mask & (bit ^ 0xFFFFu16)
+    }
+}
+
+machine update_bit_u8(
+    mask: u8,
+    bit: u8,
+    pressed: bool8
+) -> u8
+    reaches none
+{
+    transition pressed {
+        true -> mask | bit,
+        false -> mask & (bit ^ 0xFFu8)
+    }
+}
+
+data InteractiveFlags [copy] {
+    quit: bool8;
+    paused: bool8;
+}
+
+machine poll_interactive_events(
+    window: @mutable |win_api|::Window,
+    ctx: @mutable |pool|::GridSharedContext,
+    flags: @mutable InteractiveFlags
+)
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit
+{
+    pump(window, ctx, flags, 64u32);
+
+    machine pump(
+        window: @mutable |win_api|::Window,
+        ctx: @mutable |pool|::GridSharedContext,
+        flags: @mutable InteractiveFlags,
+        budget: u32
+    )
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit
+    {
+        transition (budget == 0u32) || flags.quit {
+            true -> {},
+            false -> step_one(window, ctx, flags, budget)
+        }
+    }
+
+    machine step_one(
+        window: @mutable |win_api|::Window,
+        ctx: @mutable |pool|::GridSharedContext,
+        flags: @mutable InteractiveFlags,
+        budget: u32
+    )
+        requires budget > 0u32
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit
+    {
+        mutable ev: |win_api|::Event;
+        let has_ev: bool8 = |win_api|::WindowHost::poll(window, @mutable ev);
+        transition !has_ev {
+            true -> {},
+            false -> handle_and_continue(window, ctx, flags, @ev, budget)
+        }
+    }
+
+    machine handle_and_continue(
+        window: @mutable |win_api|::Window,
+        ctx: @mutable |pool|::GridSharedContext,
+        flags: @mutable InteractiveFlags,
+        ev: @|win_api|::Event,
+        budget: u32
+    )
+        requires budget > 0u32
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit
+    {
+        let kind: u32 = ev.kind;
+        match {
+            (kind == |win_api|::CLOSE_REQUESTED) || (kind == |win_api|::DISCONNECTED) -> {
+                flags.quit = true;
+            },
+            kind == |input|::KEY -> {
+                apply_key(ctx, flags, ev.input.physical, ev.input.pressed);
+            },
+            (kind == |input|::BUTTON) && ev.input.pressed && (ev.input.button == |input|::LEFT) -> {
+                let cx: i32 = f64_to_i32_coord(ev.input.horizontal);
+                let cy: i32 = f64_to_i32_coord(ev.input.vertical);
+                let hit: u64 = |render|::hit_test_cell(cx, cy);
+                match hit < |pool|::GRID_CELLS {
+                    true -> {
+                        ctx.focused_cell = hit;
+                    },
+                    false -> {}
+                };
+            },
+            _ -> {}
+        };
+        pump(window, ctx, flags, budget - 1u32);
+    }
+
+    machine apply_key(
+        ctx: @mutable |pool|::GridSharedContext,
+        flags: @mutable InteractiveFlags,
+        phys: u32,
+        pressed: bool8
+    )
+        reaches none
+    {
+        match phys {
+            41u32 ->
+                match pressed {
+                    true -> {
+                        flags.quit = true;
+                    },
+                    false -> {}
+                },
+            44u32 ->
+                match pressed {
+                    true -> {
+                        flags.paused = !flags.paused;
+                    },
+                    false -> {}
+                },
+            29u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_A, pressed);
+                ctx.focused_gbc_mask = update_bit_u8(ctx.focused_gbc_mask, |gbc_console|::KEY_A, pressed);
+            },
+            27u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_B, pressed);
+                ctx.focused_gbc_mask = update_bit_u8(ctx.focused_gbc_mask, |gbc_console|::KEY_B, pressed);
+            },
+            40u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_START, pressed);
+                ctx.focused_gbc_mask = update_bit_u8(ctx.focused_gbc_mask, |gbc_console|::KEY_START, pressed);
+            },
+            42u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_SELECT, pressed);
+                ctx.focused_gbc_mask = update_bit_u8(ctx.focused_gbc_mask, |gbc_console|::KEY_SELECT, pressed);
+            },
+            4u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_L, pressed);
+            },
+            22u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_R, pressed);
+            },
+            82u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_UP, pressed);
+                ctx.focused_gbc_mask = update_bit_u8(ctx.focused_gbc_mask, |gbc_console|::KEY_UP, pressed);
+            },
+            81u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_DOWN, pressed);
+                ctx.focused_gbc_mask = update_bit_u8(ctx.focused_gbc_mask, |gbc_console|::KEY_DOWN, pressed);
+            },
+            80u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_LEFT, pressed);
+                ctx.focused_gbc_mask = update_bit_u8(ctx.focused_gbc_mask, |gbc_console|::KEY_LEFT, pressed);
+            },
+            79u32 -> {
+                ctx.focused_gba_mask = update_bit_u16(ctx.focused_gba_mask, |gba_console|::KEY_RIGHT, pressed);
+                ctx.focused_gbc_mask = update_bit_u8(ctx.focused_gbc_mask, |gbc_console|::KEY_RIGHT, pressed);
+            },
+            _ -> {}
+        };
+    }
+}
+
+// ============================================================================
+// Telemetry Summary Helper
+// ============================================================================
+
+data GridSummary [copy] {
+    cells_nonzero: u64;
+    cells_dynamic: u64;
+    cells_crashed: u64;
+    xor_fb_hash: u64;
+}
+
+machine summarize_cells(
+    telemetry: @[|pool|::CellTelemetry]
+) -> GridSummary
+    reaches none
+{
+    let lim: u64 = min_u64(|pool|::GRID_CELLS, telemetry.length);
+    loop (telemetry, 0u64, lim, 0u64, 0u64, 0u64, 0u64)
+
+    machine loop(
+        telemetry: @[|pool|::CellTelemetry],
+        idx: u64,
+        lim: u64,
+        nz: u64,
+        dyn: u64,
+        cr: u64,
+        acc: u64
+    ) -> GridSummary
+        requires lim <= telemetry.length && idx <= lim
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim {
+            false -> GridSummary {
+                    cells_nonzero: nz,
+                    cells_dynamic: dyn,
+                    cells_crashed: cr,
+                    xor_fb_hash: acc
+                },
+            true -> step(telemetry, idx, lim, nz, dyn, cr, acc)
+        }
+    }
+
+    machine step(
+        telemetry: @[|pool|::CellTelemetry],
+        idx: u64,
+        lim: u64,
+        nz: u64,
+        dyn: u64,
+        cr: u64,
+        acc: u64
+    ) -> GridSummary
+        requires lim <= telemetry.length && idx < lim
+        terminates by lim - idx
+        reaches none
+    {
+        let t: |pool|::CellTelemetry = telemetry[idx];
+        let inc_nz: u64 = match ((t.nonzero_pixels > 0u64) && (t.fb_hash != 0u64)) || (t.first_nonzero_hash != 0u64) {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let inc_dyn: u64 = match t.hash_changes > 0u64 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let inc_cr: u64 = match t.crashed != 0u64 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let rot: u64 = (acc <<% 1u64) | (acc >> 63u64);
+        let salt: u64 = (idx +% 1u64) *% 0x9E37_79B9_7F4A_7C15u64;
+        let mixed: u64 = (t.fb_hash ^ salt) *% 0xBF58_476D_1CE4_E5B9u64;
+        let next_acc: u64 = rot ^ mixed;
+        loop (telemetry, idx + 1u64, lim, nz +% inc_nz, dyn +% inc_dyn, cr +% inc_cr, next_acc)
+    }
+}
+
+// ============================================================================
+// Headful 16-Console Runner (`--smoke-test <N>` and Live Interactive Mode)
+// ============================================================================
+
+machine run_multigrid(
+    config: @GridConfig,
+    gba_bios_view: @[u8],
+    gba_rom_view: @[u8],
+    gbc_rom_view: @[u8],
+    is_gba_demo: bool8
+) -> i32
+    blocks?
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |time_host|::TimeHost + |core_wait|::WaitWake
+{
+    let save_kind: |cartridge|::SaveMediaKind = detect_save_media(gba_rom_view);
+    let gpio_dev: |gpio_rtc|::GpioDeviceKind = detect_gpio_device(gba_rom_view);
+    let tps: u64 = |time_host|::TimeHost::monotonic_ticks_per_second();
+
+    let rc: i32 = match |pages|::allocate_zeroed::<u32>(|render|::SURFACE_PIXELS) {
+        |pages|::ZeroedAllocation::<u32>::Failed -> {
+            |stderr|::ErrorConsole::write_line("atlantis_multigrid: failed to allocate GPU surface");
+            1i32
+        },
+        |pages|::ZeroedAllocation::<u32>::Ready { storage as surf_st } -> {
+            mutable surf_pages: |pages|::PageBuffer<u32> = move surf_st;
+            let rc1: i32 = match |pages|::allocate_zeroed::<|gba_mem|::GbaRamBuffers>(|pool|::GRID_CELLS) {
+                |pages|::ZeroedAllocation::<|gba_mem|::GbaRamBuffers>::Failed -> {
+                    |stderr|::ErrorConsole::write_line("atlantis_multigrid: failed to allocate 16x GbaRamBuffers");
+                    1i32
+                },
+                |pages|::ZeroedAllocation::<|gba_mem|::GbaRamBuffers>::Ready { storage as gba_st } -> {
+                    mutable gba_pages: |pages|::PageBuffer<|gba_mem|::GbaRamBuffers> = move gba_st;
+                    let rc2: i32 = match |pages|::allocate_zeroed::<|gbc_mem|::GbcMemory>(|pool|::GRID_CELLS) {
+                        |pages|::ZeroedAllocation::<|gbc_mem|::GbcMemory>::Failed -> {
+                            |stderr|::ErrorConsole::write_line("atlantis_multigrid: failed to allocate 16x GbcMemory");
+                            1i32
+                        },
+                        |pages|::ZeroedAllocation::<|gbc_mem|::GbcMemory>::Ready { storage as gbc_st } -> {
+                            mutable gbc_pages: |pages|::PageBuffer<|gbc_mem|::GbcMemory> = move gbc_st;
+                            let rc3: i32 = match |pages|::allocate_zeroed::<|pool|::CellTelemetry>(|pool|::GRID_CELLS) {
+                                |pages|::ZeroedAllocation::<|pool|::CellTelemetry>::Failed -> 1i32,
+                                |pages|::ZeroedAllocation::<|pool|::CellTelemetry>::Ready { storage as tel_st } -> {
+                                    mutable tel_pages: |pages|::PageBuffer<|pool|::CellTelemetry> = move tel_st;
+                                    let surface: @mutable [u32] = |pages|::as_mut_slice::<u32>(@mutable surf_pages);
+                                    let gba_rams: @mutable [|gba_mem|::GbaRamBuffers] = |pages|::as_mut_slice::<|gba_mem|::GbaRamBuffers>(@mutable gba_pages);
+                                    let gbc_mems: @mutable [|gbc_mem|::GbcMemory] = |pages|::as_mut_slice::<|gbc_mem|::GbcMemory>(@mutable gbc_pages);
+                                    let telemetry: @mutable [|pool|::CellTelemetry] = |pages|::as_mut_slice::<|pool|::CellTelemetry>(@mutable tel_pages);
+                                    let rc_exec: i32 = match (surface.length >= |render|::SURFACE_PIXELS) && (gba_rams.length >= |pool|::GRID_CELLS)
+                                            && (gbc_mems.length >= |pool|::GRID_CELLS) && (telemetry.length >= |pool|::GRID_CELLS) && (gba_rom_view.length > 0u64)
+                                            && (gba_bios_view.length > 0u64) && (gbc_rom_view.length > 0u64) {
+                                        false -> 1i32,
+                                        true ->
+                                            blocks? run_with_backing(
+                                                config,
+                                                tps,
+                                                gba_bios_view,
+                                                gba_rom_view,
+                                                gbc_rom_view,
+                                                save_kind,
+                                                gpio_dev,
+                                                is_gba_demo,
+                                                surface,
+                                                gba_rams,
+                                                gbc_mems,
+                                                telemetry
+                                            )
+                                    };
+                                    |pages|::release_plain::<|pool|::CellTelemetry>(move tel_pages);
+                                    rc_exec
+                                }
+                            };
+                            |pages|::release_plain::<|gbc_mem|::GbcMemory>(move gbc_pages);
+                            rc3
+                        }
+                    };
+                    |pages|::release_plain::<|gba_mem|::GbaRamBuffers>(move gba_pages);
+                    rc2
+                }
+            };
+            |pages|::release_plain::<u32>(move surf_pages);
+            rc1
+        }
+    };
+    rc
+
+    machine run_with_backing(
+        config: @GridConfig,
+        tps: u64,
+        gba_bios_view: @[u8],
+        gba_rom_view: @[u8],
+        gbc_rom_view: @[u8],
+        save_kind: |cartridge|::SaveMediaKind,
+        gpio_dev: |gpio_rtc|::GpioDeviceKind,
+        is_gba_demo: bool8,
+        surface: @mutable [u32],
+        gba_rams: @mutable [|gba_mem|::GbaRamBuffers],
+        gbc_mems: @mutable [|gbc_mem|::GbcMemory],
+        telemetry: @mutable [|pool|::CellTelemetry]
+    ) -> i32
+        requires surface.length >= |render|::SURFACE_PIXELS
+            && gba_rams.length >= |pool|::GRID_CELLS
+            && gbc_mems.length >= |pool|::GRID_CELLS
+            && telemetry.length >= |pool|::GRID_CELLS
+            && gba_rom_view.length > 0u64
+            && gba_bios_view.length > 0u64
+            && gbc_rom_view.length > 0u64
+        blocks?
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        |render|::init_static_chrome(surface);
+
+        mutable ctx: |pool|::GridSharedContext = |pool|::GridSharedContext {
+            mode: config.mode,
+            gba_rom_addr: address_of(@gba_rom_view[0u64]) as u64,
+            gba_rom_len: gba_rom_view.length,
+            gba_bios_addr: address_of(@gba_bios_view[0u64]) as u64,
+            gba_bios_len: gba_bios_view.length,
+            gbc_rom_addr: address_of(@gbc_rom_view[0u64]) as u64,
+            gbc_rom_len: gbc_rom_view.length,
+            gba_rams_addr: address_of(@gba_rams[0u64]) as u64,
+            gba_rams_len: gba_rams.length,
+            gbc_mems_addr: address_of(@gbc_mems[0u64]) as u64,
+            gbc_mems_len: gbc_mems.length,
+            telemetry_addr: address_of(@telemetry[0u64]) as u64,
+            telemetry_len: telemetry.length,
+            save_kind_id: |pool|::encode_save_kind(save_kind),
+            gpio_dev_id: |pool|::encode_gpio_dev(gpio_dev),
+            skip_bios: config.skip_bios,
+            is_gba_demo: is_gba_demo,
+            focused_cell: 0u64,
+            focused_gba_mask: 0u16,
+            focused_gbc_mask: 0u8
+        };
+
+        mutable pool_val: |pool_state|::WorkerPoolState;
+        |pool|::initialize(@mutable pool_val);
+        let handles: |pool_state|::WorkerPoolHandles = blocks? |pool|::start_grid_workers(@pool_val, address_of(@ctx) as u64);
+        let live_workers: u64 = handles.worker_count;
+
+        let rc: i32 = match config.smoke_frames > 0u64 {
+            true -> blocks? run_smoke_loop(config, tps, @pool_val, live_workers, @ctx, surface, @$gba_rams, @$gbc_mems, @$telemetry),
+            false -> blocks? run_interactive_loop(config, tps, @pool_val, live_workers, @mutable ctx, surface, @$gba_rams, @$gbc_mems, @$telemetry)
+        };
+
+        blocks? |pool|::shutdown_and_join(@pool_val, move handles);
+        rc
+    }
+
+    machine run_smoke_loop(
+        config: @GridConfig,
+        tps: u64,
+        pool_val: @|pool_state|::WorkerPoolState,
+        live_workers: u64,
+        ctx: @|pool|::GridSharedContext,
+        surface: @mutable [u32],
+        gba_rams: @[|gba_mem|::GbaRamBuffers],
+        gbc_mems: @[|gbc_mem|::GbcMemory],
+        telemetry: @[|pool|::CellTelemetry]
+    ) -> i32
+        requires surface.length >= |render|::SURFACE_PIXELS
+        blocks?
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        mutable window: |win_api|::Window;
+        window.minimum_width = |render|::SURFACE_W;
+        window.minimum_height = |render|::SURFACE_H;
+        mutable win_opened: bool8 = false;
+        mutable win_shown: bool8 = false;
+        mutable win_closed: bool8 = false;
+
+        match !config.headless_smoke {
+            true -> {
+                let bounds: |win_api|::WindowBounds = |win_api|::WindowBounds {
+                    left: 40i32,
+                    top: 30i32,
+                    width: |render|::SURFACE_W,
+                    height: |render|::SURFACE_H
+                };
+                win_opened = |win_api|::WindowHost::open_hidden(@mutable window, "Atlantis 4x4 Multi-Console GPU Grid", bounds);
+                match win_opened {
+                    true -> {
+                        win_shown = |win_api|::WindowHost::show(@mutable window);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+
+        // Retail GBA cartridges often hold a static ~2s Nintendo/publisher splash
+        // before transitioning to their animated title screen; advance 60 unmeasured
+        // boot frames before the timed window smoke test so every cell animates live.
+        let warmup_frames: u64 = match !ctx.is_gba_demo && (config.mode != |pool|::MODE_GBC) {
+            true -> 60u64,
+            false -> 0u64
+        };
+        blocks? smoke_warmup_loop(pool_val, live_workers, 0u64, warmup_frames);
+
+        mutable stats: SmokeStats = SmokeStats {
+            emu_ns: 0u64,
+            comp_ns: 0u64,
+            pres_ns: 0u64,
+            presented_ok: true
+        };
+        let t_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+        blocks? smoke_frames_loop(
+            config,
+            tps,
+            pool_val,
+            live_workers,
+            ctx,
+            @mutable window,
+            win_opened,
+            surface,
+            gba_rams,
+            gbc_mems,
+            telemetry,
+            t_start,
+            0u64,
+            config.smoke_frames,
+            @mutable stats
+        );
+        let t_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+
+        match win_opened {
+            true -> {
+                |win_api|::WindowHost::close(@mutable window);
+                win_closed = window.backend == 0u32;
+            },
+            false -> {}
+        };
+
+        let total_ns: u64 = ticks_to_ns(t_end -| t_start, tps);
+        let raw_total_us: u64 = total_ns / 1000u64;
+        let safe_us: u64 = match raw_total_us > 0u64 {
+            true -> raw_total_us,
+            false -> 1u64
+        };
+        let wall_fps_x10: u64 = (config.smoke_frames *% 10_000_000u64) / safe_us;
+        let agg_fps_x10: u64 = (config.smoke_frames *% |pool|::GRID_CELLS *% 10_000_000u64) / safe_us;
+        let emu_comp_ns: u64 = stats.emu_ns +% stats.comp_ns;
+        let raw_ec_us: u64 = emu_comp_ns / 1000u64;
+        let safe_ec_us: u64 = match raw_ec_us > 0u64 {
+            true -> raw_ec_us,
+            false -> 1u64
+        };
+        let ec_wall_fps_x10: u64 = (config.smoke_frames *% 10_000_000u64) / safe_ec_us;
+        let ec_agg_fps_x10: u64 = (config.smoke_frames *% |pool|::GRID_CELLS *% 10_000_000u64) / safe_ec_us;
+        let safe_frames: u64 = match config.smoke_frames == 0u64 {
+            true -> 1u64,
+            false -> config.smoke_frames
+        };
+        let avg_frame_ms_x10: u64 = (total_ns / safe_frames) / 100_000u64;
+
+        let summary: GridSummary = summarize_cells(telemetry);
+        let surf_view: @[u32] = @surface[0u64..|render|::SURFACE_PIXELS];
+        let surf_nz: u64 = |render|::count_nonzero_surface_pixels(surf_view);
+        let surf_hash: u64 = |render|::hash_surface_pixels(surf_view);
+        let mode_str: @[u8] = match config.mode {
+            1u64 -> "gba",
+            2u64 -> "gbc",
+            _ -> "mixed"
+        };
+        let win_ok: bool8 = config.headless_smoke || (win_opened && win_shown && stats.presented_ok && win_closed);
+        let smoke_ok: bool8 = win_ok && (summary.cells_nonzero == |pool|::GRID_CELLS) && (summary.cells_dynamic == |pool|::GRID_CELLS) && (summary.cells_crashed == 0u64)
+            && (surf_nz > 0u64);
+
+        |console|::Console::write_line("=== Atlantis 4x4 Multi-Console GPU Grid Smoke Test ===");
+        |console|::Console::write("mode=");
+        |console|::Console::write_line(mode_str);
+        |console|::Console::write("warmup_frames=");
+        write_u64_dec(warmup_frames);
+        |console|::Console::write_line("");
+        |console|::Console::write("frames=");
+        write_u64_dec(config.smoke_frames);
+        |console|::Console::write_line("");
+        |console|::Console::write("cells=");
+        write_u64_dec(|pool|::GRID_CELLS);
+        |console|::Console::write_line("");
+        |console|::Console::write("workers=");
+        write_u64_dec(live_workers);
+        |console|::Console::write_line("");
+        |console|::Console::write("hw_threads=");
+        write_u64_dec(|pool|::hardware_concurrency());
+        |console|::Console::write_line("");
+        |console|::Console::write("elapsed_ms=");
+        write_fixed1(total_ns / 100_000u64);
+        |console|::Console::write_line("");
+        |console|::Console::write("emulation_ms=");
+        write_fixed1(stats.emu_ns / 100_000u64);
+        |console|::Console::write_line("");
+        |console|::Console::write("composite_ms=");
+        write_fixed1(stats.comp_ns / 100_000u64);
+        |console|::Console::write_line("");
+        |console|::Console::write("present_ms=");
+        write_fixed1(stats.pres_ns / 100_000u64);
+        |console|::Console::write_line("");
+        |console|::Console::write("avg_frame_ms=");
+        write_fixed1(avg_frame_ms_x10);
+        |console|::Console::write_line("");
+        |console|::Console::write("headful_16_wall_fps=");
+        write_fixed1(wall_fps_x10);
+        |console|::Console::write_line("");
+        |console|::Console::write("headful_16_aggregate_fps=");
+        write_fixed1(agg_fps_x10);
+        |console|::Console::write_line("");
+        |console|::Console::write("emu_composite_wall_fps=");
+        write_fixed1(ec_wall_fps_x10);
+        |console|::Console::write_line("");
+        |console|::Console::write("emu_composite_aggregate_fps=");
+        write_fixed1(ec_agg_fps_x10);
+        |console|::Console::write_line("");
+        |console|::Console::write("cells_nonzero=");
+        write_u64_dec(summary.cells_nonzero);
+        |console|::Console::write("/");
+        write_u64_dec(|pool|::GRID_CELLS);
+        |console|::Console::write_line("");
+        |console|::Console::write("cells_dynamic=");
+        write_u64_dec(summary.cells_dynamic);
+        |console|::Console::write("/");
+        write_u64_dec(|pool|::GRID_CELLS);
+        |console|::Console::write_line("");
+        |console|::Console::write("cells_crashed=");
+        write_u64_dec(summary.cells_crashed);
+        |console|::Console::write_line("");
+        |console|::Console::write("surface_nonzero_pixels=");
+        write_u64_dec(surf_nz);
+        |console|::Console::write_line("");
+        |console|::Console::write("surface_hash=");
+        write_hex_u64(surf_hash);
+        |console|::Console::write_line("");
+        |console|::Console::write("xor_fb_hash=");
+        write_hex_u64(summary.xor_fb_hash);
+        |console|::Console::write_line("");
+        write_kv_bool("window_opened", win_opened);
+        write_kv_bool("window_shown", win_shown);
+        write_kv_bool("window_presented", stats.presented_ok && win_opened);
+        write_kv_bool("window_closed", win_closed);
+        write_kv_bool("smoke_ok", smoke_ok);
+
+        transition smoke_ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    }
+
+    machine smoke_warmup_loop(
+        pool_val: @|pool_state|::WorkerPoolState,
+        live_workers: u64,
+        frame_idx: u64,
+        remaining: u64
+    )
+        terminates?
+        blocks?
+        reaches |core_wait|::WaitWake
+    {
+        transition remaining == 0u64 {
+            true -> {},
+            false -> blocks? step_warmup(pool_val, live_workers, frame_idx, remaining)
+        }
+    }
+
+    machine step_warmup(
+        pool_val: @|pool_state|::WorkerPoolState,
+        live_workers: u64,
+        frame_idx: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64
+        terminates?
+        blocks?
+        reaches |core_wait|::WaitWake
+    {
+        blocks? |pool|::dispatch_tasks(pool_val, live_workers, frame_idx);
+        blocks? smoke_warmup_loop(pool_val, live_workers, frame_idx +% 1u64, remaining - 1u64);
+    }
+
+    machine smoke_frames_loop(
+        config: @GridConfig,
+        tps: u64,
+        pool_val: @|pool_state|::WorkerPoolState,
+        live_workers: u64,
+        ctx: @|pool|::GridSharedContext,
+        window: @mutable |win_api|::Window,
+        win_opened: bool8,
+        surface: @mutable [u32],
+        gba_rams: @[|gba_mem|::GbaRamBuffers],
+        gbc_mems: @[|gbc_mem|::GbcMemory],
+        telemetry: @[|pool|::CellTelemetry],
+        t_start: u64,
+        frame_idx: u64,
+        remaining: u64,
+        stats: @mutable SmokeStats
+    )
+        requires surface.length >= |render|::SURFACE_PIXELS
+        terminates?
+        blocks?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        transition remaining == 0u64 {
+            true -> {},
+            false ->
+                blocks? step_smoke_frame(
+                    config,
+                    tps,
+                    pool_val,
+                    live_workers,
+                    ctx,
+                    window,
+                    win_opened,
+                    surface,
+                    gba_rams,
+                    gbc_mems,
+                    telemetry,
+                    t_start,
+                    frame_idx,
+                    remaining,
+                    stats
+                )
+        }
+    }
+
+    machine step_smoke_frame(
+        config: @GridConfig,
+        tps: u64,
+        pool_val: @|pool_state|::WorkerPoolState,
+        live_workers: u64,
+        ctx: @|pool|::GridSharedContext,
+        window: @mutable |win_api|::Window,
+        win_opened: bool8,
+        surface: @mutable [u32],
+        gba_rams: @[|gba_mem|::GbaRamBuffers],
+        gbc_mems: @[|gbc_mem|::GbcMemory],
+        telemetry: @[|pool|::CellTelemetry],
+        t_start: u64,
+        frame_idx: u64,
+        remaining: u64,
+        stats: @mutable SmokeStats
+    )
+        requires surface.length >= |render|::SURFACE_PIXELS && remaining > 0u64
+        terminates?
+        blocks?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        let t0: u64 = |time_host|::TimeHost::monotonic_ticks();
+        blocks? |pool|::dispatch_tasks(pool_val, live_workers, frame_idx);
+        let t1: u64 = |time_host|::TimeHost::monotonic_ticks();
+        stats.emu_ns = stats.emu_ns +% ticks_to_ns(t1 -| t0, tps);
+
+        let done_frames: u64 = frame_idx +% 1u64;
+        let raw_us: u64 = ticks_to_ns(t1 -| t_start, tps) / 1000u64;
+        let elapsed_so_far_us: u64 = match raw_us > 0u64 {
+            true -> raw_us,
+            false -> 1u64
+        };
+        let wall_fps_x10: u64 = (done_frames *% 10_000_000u64) / elapsed_so_far_us;
+        let agg_fps_x10: u64 = (done_frames *% |pool|::GRID_CELLS *% 10_000_000u64) / elapsed_so_far_us;
+
+        |render|::render_multigrid_frame(
+            surface,
+            config.mode,
+            ctx.focused_cell,
+            done_frames,
+            wall_fps_x10,
+            agg_fps_x10,
+            live_workers,
+            gba_rams,
+            gbc_mems,
+            telemetry
+        );
+        let t2: u64 = |time_host|::TimeHost::monotonic_ticks();
+        stats.comp_ns = stats.comp_ns +% ticks_to_ns(t2 -| t1, tps);
+
+        match win_opened {
+            true -> {
+                let p_ok: bool8 = present_surface_checked(window, @$surface);
+                match !p_ok {
+                    true -> {
+                        stats.presented_ok = false;
+                    },
+                    false -> {}
+                };
+                mutable ev: |win_api|::Event;
+                _ = |win_api|::WindowHost::poll(window, @mutable ev);
+            },
+            false -> {}
+        };
+        let t3: u64 = |time_host|::TimeHost::monotonic_ticks();
+        stats.pres_ns = stats.pres_ns +% ticks_to_ns(t3 -| t2, tps);
+
+        blocks? smoke_frames_loop(
+            config,
+            tps,
+            pool_val,
+            live_workers,
+            ctx,
+            window,
+            win_opened,
+            surface,
+            gba_rams,
+            gbc_mems,
+            telemetry,
+            t_start,
+            done_frames,
+            remaining - 1u64,
+            stats
+        );
+    }
+
+    machine run_interactive_loop(
+        config: @GridConfig,
+        tps: u64,
+        pool_val: @|pool_state|::WorkerPoolState,
+        live_workers: u64,
+        ctx: @mutable |pool|::GridSharedContext,
+        surface: @mutable [u32],
+        gba_rams: @[|gba_mem|::GbaRamBuffers],
+        gbc_mems: @[|gbc_mem|::GbcMemory],
+        telemetry: @[|pool|::CellTelemetry]
+    ) -> i32
+        requires surface.length >= |render|::SURFACE_PIXELS
+        blocks?
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        mutable window: |win_api|::Window;
+        window.minimum_width = |render|::SURFACE_W;
+        window.minimum_height = |render|::SURFACE_H;
+        let bounds: |win_api|::WindowBounds = |win_api|::WindowBounds {
+            left: 40i32,
+            top: 30i32,
+            width: |render|::SURFACE_W,
+            height: |render|::SURFACE_H
+        };
+        let opened: bool8 = |win_api|::WindowHost::open_hidden(@mutable window, "Atlantis 4x4 Multi-Console GPU Grid", bounds);
+        let rc: i32 = match !opened {
+            true -> {
+                |stderr|::ErrorConsole::write_line("atlantis_multigrid: failed to open native window");
+                1i32
+            },
+            false -> {
+                _ = |win_api|::WindowHost::show(@mutable window);
+                mutable flags: InteractiveFlags = InteractiveFlags { quit: false, paused: false };
+                let now: u64 = |time_host|::TimeHost::monotonic_ticks();
+                blocks? interactive_tick(
+                    config,
+                    tps,
+                    pool_val,
+                    live_workers,
+                    ctx,
+                    @mutable window,
+                    @mutable flags,
+                    surface,
+                    gba_rams,
+                    gbc_mems,
+                    telemetry,
+                    0u64,
+                    now,
+                    0u64,
+                    600u64,
+                    9600u64
+                );
+                |win_api|::WindowHost::close(@mutable window);
+                0i32
+            }
+        };
+        rc
+    }
+
+    machine interactive_tick(
+        config: @GridConfig,
+        tps: u64,
+        pool_val: @|pool_state|::WorkerPoolState,
+        live_workers: u64,
+        ctx: @mutable |pool|::GridSharedContext,
+        window: @mutable |win_api|::Window,
+        flags: @mutable InteractiveFlags,
+        surface: @mutable [u32],
+        gba_rams: @[|gba_mem|::GbaRamBuffers],
+        gbc_mems: @[|gbc_mem|::GbcMemory],
+        telemetry: @[|pool|::CellTelemetry],
+        frame_count: u64,
+        fps_start_ticks: u64,
+        fps_win_frames: u64,
+        wall_fps_x10: u64,
+        agg_fps_x10: u64
+    )
+        requires surface.length >= |render|::SURFACE_PIXELS
+        blocks?
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        poll_interactive_events(window, ctx, flags);
+        transition flags.quit {
+            true -> {},
+            false ->
+                blocks? step_interactive(
+                    config,
+                    tps,
+                    pool_val,
+                    live_workers,
+                    ctx,
+                    window,
+                    flags,
+                    surface,
+                    gba_rams,
+                    gbc_mems,
+                    telemetry,
+                    frame_count,
+                    fps_start_ticks,
+                    fps_win_frames,
+                    wall_fps_x10,
+                    agg_fps_x10
+                )
+        }
+    }
+
+    machine step_interactive(
+        config: @GridConfig,
+        tps: u64,
+        pool_val: @|pool_state|::WorkerPoolState,
+        live_workers: u64,
+        ctx: @mutable |pool|::GridSharedContext,
+        window: @mutable |win_api|::Window,
+        flags: @mutable InteractiveFlags,
+        surface: @mutable [u32],
+        gba_rams: @[|gba_mem|::GbaRamBuffers],
+        gbc_mems: @[|gbc_mem|::GbcMemory],
+        telemetry: @[|pool|::CellTelemetry],
+        frame_count: u64,
+        fps_start_ticks: u64,
+        fps_win_frames: u64,
+        wall_fps_x10: u64,
+        agg_fps_x10: u64
+    )
+        requires surface.length >= |render|::SURFACE_PIXELS
+        blocks?
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        let next_fc: u64 = match flags.paused {
+            true -> frame_count,
+            false -> {
+                blocks? |pool|::dispatch_tasks(pool_val, live_workers, frame_count);
+                frame_count +% 1u64
+            }
+        };
+        |render|::render_multigrid_frame(
+            surface,
+            config.mode,
+            ctx.focused_cell,
+            next_fc,
+            wall_fps_x10,
+            agg_fps_x10,
+            live_workers,
+            gba_rams,
+            gbc_mems,
+            telemetry
+        );
+        _ = present_surface_checked(window, @$surface);
+
+        let now: u64 = |time_host|::TimeHost::monotonic_ticks();
+        let win_ns: u64 = ticks_to_ns(now -| fps_start_ticks, tps);
+        let next_wf: u64 = fps_win_frames +% 1u64;
+        let roll: bool8 = win_ns >= 500_000_000u64;
+        let raw_win_us: u64 = win_ns / 1000u64;
+        let safe_us: u64 = match raw_win_us > 0u64 {
+            true -> raw_win_us,
+            false -> 1u64
+        };
+        let new_wall: u64 = match roll {
+            true -> (next_wf *% 10_000_000u64) / safe_us,
+            false -> wall_fps_x10
+        };
+        let new_agg: u64 = match roll {
+            true -> (next_wf *% |pool|::GRID_CELLS *% 10_000_000u64) / safe_us,
+            false -> agg_fps_x10
+        };
+        let new_start: u64 = match roll {
+            true -> now,
+            false -> fps_start_ticks
+        };
+        let new_wf: u64 = match roll {
+            true -> 0u64,
+            false -> next_wf
+        };
+
+        blocks? interactive_tick(
+            config,
+            tps,
+            pool_val,
+            live_workers,
+            ctx,
+            window,
+            flags,
+            surface,
+            gba_rams,
+            gbc_mems,
+            telemetry,
+            next_fc,
+            new_start,
+            new_wf,
+            new_wall,
+            new_agg
+        );
+    }
+}
+
+// ============================================================================
+// CLI Parser & Application Entry Point
+// ============================================================================
+
+machine parse_args(
+    config: @mutable GridConfig
+) -> bool8
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+{
+    loop (config, 1u64)
+
+    machine loop(
+        config: @mutable GridConfig,
+        idx: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        mutable buf: [u8; 1024];
+        let res: |args_svc|::ArgumentRead = |args_svc|::ProcessArgumentReader::read_argument(idx, @mutable buf[..]);
+        transition res {
+            |args_svc|::ArgumentRead::End -> true,
+            |args_svc|::ArgumentRead::Ok { length } -> dispatch_len(config, idx, @buf[..], length),
+            _ -> false
+        }
+    }
+
+    machine dispatch_len(
+        config: @mutable GridConfig,
+        idx: u64,
+        buf: @[u8],
+        length: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        let clamped: u64 = min_u64(length, buf.length);
+        dispatch(config, idx, @buf[0u64..clamped])
+    }
+
+    machine dispatch(
+        config: @mutable GridConfig,
+        idx: u64,
+        arg: @[u8]
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        let is_mode: bool8 = slices_eq(arg, "--mode");
+        let is_rom: bool8 = slices_eq(arg, "--rom");
+        let is_gbc_rom: bool8 = slices_eq(arg, "--gbc-rom");
+        let is_bios: bool8 = slices_eq(arg, "--bios");
+        let is_smoke: bool8 = slices_eq(arg, "--smoke-test");
+        let is_skip: bool8 = slices_eq(arg, "--skip-bios");
+        let is_use_bios: bool8 = slices_eq(arg, "--use-bios");
+        let is_headless: bool8 = slices_eq(arg, "--headless-smoke");
+        transition {
+            is_mode -> read_mode(config, idx),
+            is_rom -> read_path(config, idx, 1u8),
+            is_gbc_rom -> read_path(config, idx, 2u8),
+            is_bios -> read_path(config, idx, 3u8),
+            is_smoke -> read_smoke(config, idx),
+            is_skip -> set_flag(config, idx, 1u8),
+            is_use_bios -> set_flag(config, idx, 2u8),
+            is_headless -> set_flag(config, idx, 3u8),
+            _ -> false
+        }
+    }
+
+    machine set_flag(
+        config: @mutable GridConfig,
+        idx: u64,
+        which: u8
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        match which {
+            1u8 -> {
+                config.skip_bios = true;
+            },
+            2u8 -> {
+                config.skip_bios = false;
+            },
+            _ -> {
+                config.headless_smoke = true;
+            }
+        };
+        loop (config, idx +| 1u64)
+    }
+
+    machine read_mode(
+        config: @mutable GridConfig,
+        idx: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        let next_i: u64 = idx +| 1u64;
+        mutable tmp: [u8; 64];
+        let res: |args_svc|::ArgumentRead = |args_svc|::ProcessArgumentReader::read_argument(next_i, @mutable tmp[..]);
+        transition res {
+            |args_svc|::ArgumentRead::Ok { length } -> apply_mode_len(config, next_i, @tmp[..], length),
+            _ -> false
+        }
+    }
+
+    machine apply_mode_len(
+        config: @mutable GridConfig,
+        val_idx: u64,
+        tmp: @[u8],
+        length: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        let clamped: u64 = min_u64(length, tmp.length);
+        apply_mode(config, val_idx, @tmp[0u64..clamped])
+    }
+
+    machine apply_mode(
+        config: @mutable GridConfig,
+        val_idx: u64,
+        val: @[u8]
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        let is_gba: bool8 = slices_eq(val, "gba");
+        let is_gbc: bool8 = slices_eq(val, "gbc");
+        let is_mixed: bool8 = slices_eq(val, "mixed");
+        match is_gba {
+            true -> {
+                config.mode = |pool|::MODE_GBA;
+            },
+            false ->
+                match is_gbc {
+                    true -> {
+                        config.mode = |pool|::MODE_GBC;
+                    },
+                    false -> {
+                        config.mode = |pool|::MODE_MIXED;
+                    }
+                }
+        };
+        transition is_gba || is_gbc || is_mixed {
+            true -> loop (config, val_idx +| 1u64),
+            false -> false
+        }
+    }
+
+    machine read_path(
+        config: @mutable GridConfig,
+        idx: u64,
+        which: u8
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        let next_i: u64 = idx +| 1u64;
+        mutable tmp: [u8; 1024];
+        let res: |args_svc|::ArgumentRead = |args_svc|::ProcessArgumentReader::read_argument(next_i, @mutable tmp[..]);
+        transition res {
+            |args_svc|::ArgumentRead::Ok { length } -> store_path_len(config, next_i, which, @tmp[..], length),
+            _ -> false
+        }
+    }
+
+    machine store_path_len(
+        config: @mutable GridConfig,
+        val_idx: u64,
+        which: u8,
+        tmp: @[u8],
+        length: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        let clamped: u64 = min_u64(length, tmp.length);
+        store_path(config, val_idx, which, @tmp[0u64..clamped])
+    }
+
+    machine store_path(
+        config: @mutable GridConfig,
+        val_idx: u64,
+        which: u8,
+        val: @[u8]
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        match which {
+            1u8 -> {
+                config.rom_path_len = copy_bounded(@mutable config.rom_path[..], val);
+            },
+            2u8 -> {
+                config.gbc_rom_path_len = copy_bounded(@mutable config.gbc_rom_path[..], val);
+            },
+            _ -> {
+                config.bios_path_len = copy_bounded(@mutable config.bios_path[..], val);
+            }
+        };
+        loop (config, val_idx +| 1u64)
+    }
+
+    machine read_smoke(
+        config: @mutable GridConfig,
+        idx: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        let next_i: u64 = idx +| 1u64;
+        mutable tmp: [u8; 64];
+        let res: |args_svc|::ArgumentRead = |args_svc|::ProcessArgumentReader::read_argument(next_i, @mutable tmp[..]);
+        transition res {
+            |args_svc|::ArgumentRead::Ok { length } -> store_smoke_len(config, next_i, @tmp[..], length),
+            _ -> false
+        }
+    }
+
+    machine store_smoke_len(
+        config: @mutable GridConfig,
+        val_idx: u64,
+        tmp: @[u8],
+        length: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        let clamped: u64 = min_u64(length, tmp.length);
+        config.smoke_frames = parse_u64_dec(@tmp[0u64..clamped]);
+        loop (config, val_idx +| 1u64)
+    }
+}
+
+machine run_app(
+    config: @GridConfig
+) -> i32
+    blocks?
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |time_host|::TimeHost + |core_wait|::WaitWake
+{
+    let exit_code: i32 = match |pages|::allocate_bytes(|gba_mem|::BIOS_SIZE) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> 1i32,
+        |pages|::ZeroedAllocation::<u8>::Ready { storage as b_st } -> {
+            mutable bios_pages: |pages|::PageBuffer<u8> = move b_st;
+            let _blen: u64 = match config.bios_path_len > 0u64 {
+                true ->
+                    blocks? read_whole_file(
+                        @config.bios_path[0u64..min_u64(config.bios_path_len, MAX_PATH_BYTES)],
+                        |pages|::as_mut_slice::<u8>(@mutable bios_pages)
+                    ),
+                false -> |gba_bios|::generate_cleanroom_gba_bios(|pages|::as_mut_slice::<u8>(@mutable bios_pages))
+            };
+            let bios_ro: @[u8] = |pages|::as_slice::<u8>(@bios_pages);
+            let bios_view: @[u8] = @bios_ro[0u64..min_u64(|gba_mem|::BIOS_SIZE, bios_ro.length)];
+
+            let rc_raw: i32 = match |pages|::allocate_bytes(MAX_ROM_BYTES) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> 1i32,
+                |pages|::ZeroedAllocation::<u8>::Ready { storage as r_st } -> {
+                    mutable raw_pages: |pages|::PageBuffer<u8> = move r_st;
+                    let rc_ext: i32 = match |pages|::allocate_bytes(MAX_ROM_BYTES) {
+                        |pages|::ZeroedAllocation::<u8>::Failed -> 1i32,
+                        |pages|::ZeroedAllocation::<u8>::Ready { storage as e_st } -> {
+                            mutable ext_pages: |pages|::PageBuffer<u8> = move e_st;
+                            let rc_gbc: i32 = match |pages|::allocate_bytes(MAX_GBC_ROM_BYTES) {
+                                |pages|::ZeroedAllocation::<u8>::Failed -> 1i32,
+                                |pages|::ZeroedAllocation::<u8>::Ready { storage as gbc_st } -> {
+                                    mutable gbc_pages: |pages|::PageBuffer<u8> = move gbc_st;
+                                    let gbc_len: u64 = match config.gbc_rom_path_len > 0u64 {
+                                        true ->
+                                            blocks? read_whole_file(
+                                                @config.gbc_rom_path[0u64..min_u64(config.gbc_rom_path_len, MAX_PATH_BYTES)],
+                                                |pages|::as_mut_slice::<u8>(@mutable gbc_pages)
+                                            ),
+                                        false -> |gbc_demo|::build_demo_rom(|pages|::as_mut_slice::<u8>(@mutable gbc_pages))
+                                    };
+                                    let gbc_ro: @[u8] = |pages|::as_slice::<u8>(@gbc_pages);
+                                    let gbc_view: @[u8] = @gbc_ro[0u64..min_u64(gbc_len, gbc_ro.length)];
+                                    let rc_inner: i32 = blocks? load_gba_and_run(config, bios_view, @mutable raw_pages, @mutable ext_pages, gbc_view);
+                                    |pages|::release_plain::<u8>(move gbc_pages);
+                                    rc_inner
+                                }
+                            };
+                            |pages|::release_plain::<u8>(move ext_pages);
+                            rc_gbc
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move raw_pages);
+                    rc_ext
+                }
+            };
+            |pages|::release_plain::<u8>(move bios_pages);
+            rc_raw
+        }
+    };
+    exit_code
+
+    machine load_gba_and_run(
+        config: @GridConfig,
+        bios_view: @[u8],
+        raw_pages: @mutable |pages|::PageBuffer<u8>,
+        ext_pages: @mutable |pages|::PageBuffer<u8>,
+        gbc_view: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        transition config.rom_path_len == 0u64 {
+            true -> blocks? run_demo_gba(config, bios_view, ext_pages, gbc_view),
+            false -> blocks? run_file_gba(config, bios_view, raw_pages, ext_pages, gbc_view)
+        }
+    }
+
+    machine run_demo_gba(
+        config: @GridConfig,
+        bios_view: @[u8],
+        ext_pages: @mutable |pages|::PageBuffer<u8>,
+        gbc_view: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        let demo_len: u64 = |gba_demo|::build_gba_demo_rom(|pages|::as_mut_slice::<u8>(ext_pages));
+        let ext_ro: @[u8] = |pages|::as_slice::<u8>(ext_pages);
+        let demo_view: @[u8] = @ext_ro[0u64..min_u64(demo_len, ext_ro.length)];
+        blocks? run_multigrid(config, bios_view, demo_view, gbc_view, true)
+    }
+
+    machine run_file_gba(
+        config: @GridConfig,
+        bios_view: @[u8],
+        raw_pages: @mutable |pages|::PageBuffer<u8>,
+        ext_pages: @mutable |pages|::PageBuffer<u8>,
+        gbc_view: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |time_host|::TimeHost + |core_wait|::WaitWake
+    {
+        let rpath: @[u8] = @config.rom_path[0u64..min_u64(config.rom_path_len, MAX_PATH_BYTES)];
+        let read_len: u64 = blocks? read_whole_file(rpath, |pages|::as_mut_slice::<u8>(raw_pages));
+        let raw_ro: @[u8] = |pages|::as_slice::<u8>(raw_pages);
+        let raw_view: @[u8] = @raw_ro[0u64..min_u64(read_len, raw_ro.length)];
+        let rc: i32 = match read_len == 0u64 {
+            true -> {
+                |stderr|::ErrorConsole::write_line("atlantis_multigrid: failed to read --rom");
+                1i32
+            },
+            false ->
+                match |gba_zip|::is_zip_archive(raw_view) {
+                    false -> blocks? run_multigrid(config, bios_view, raw_view, gbc_view, false),
+                    true -> {
+                        let zres: |gba_zip|::ZipExtractResult = |gba_zip|::extract_gba_from_zip(raw_view, |pages|::as_mut_slice::<u8>(ext_pages));
+                        match zres.status == |gba_zip|::ZIP_OK {
+                            false -> {
+                                |stderr|::ErrorConsole::write_line("atlantis_multigrid: failed to extract .gba from --rom zip");
+                                1i32
+                            },
+                            true -> {
+                                let ext_ro: @[u8] = |pages|::as_slice::<u8>(ext_pages);
+                                let ext_view: @[u8] = @ext_ro[0u64..min_u64(zres.bytes_written, ext_ro.length)];
+                                blocks? run_multigrid(config, bios_view, ext_view, gbc_view, false)
+                            }
+                        }
+                    }
+                }
+        };
+        rc
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |time_host|::TimeHost + |core_wait|::WaitWake
+{
+    mutable config: GridConfig = GridConfig {
+        mode: |pool|::MODE_MIXED,
+        rom_path_len: 0u64,
+        gbc_rom_path_len: 0u64,
+        bios_path_len: 0u64,
+        smoke_frames: 0u64,
+        skip_bios: true,
+        headless_smoke: false,
+        ..
+    };
+    let ok: bool8 = parse_args(@mutable config);
+    let rc: i32 = match ok {
+        false -> {
+            |stderr|::ErrorConsole::write_line("usage: atlantis_multigrid [--mode mixed|gba|gbc] [--rom <path.zip|.gba>] [--gbc-rom <path.gbc>] [--bios <path>] [--skip-bios|--use-bios] [--smoke-test <frames>] [--headless-smoke]");
+            2i32
+        },
+        true -> blocks? run_app(@config)
+    };
+    |proc_exit|::ProcessExit::exit_process(rc);
+}

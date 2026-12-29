@@ -1,0 +1,1001 @@
+// Persistent 16-Cell Multi-Console Worker Pool built directly on
+// `{system}/worker_pool` (`WorkerPoolState`, `hardware_concurrency`,
+// `initialize`, `wait_idle`, `shutdown_and_join`) and `{system}/wait_wake`.
+//
+// Spawns 16 dedicated resident OS threads (each with a 4 MiB stack). Each
+// worker `w` (`0..16`) permanently owns Cell `w`'s live `GbaConsole` +
+// `GbaExecutionCache` (or `GbcConsole`) across all frames with zero state
+// serialization and zero Tier-1 cache flushes.
+
+use {nostalgia_gba_core}/cartridge.omg;
+use {nostalgia_gba_core}/console.omg as gba_console;
+use {nostalgia_gba_core}/gpio_rtc.omg;
+use {nostalgia_gba_core}/memory_map.omg;
+use {nostalgia_gbc_core}/console.omg as gbc_console;
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
+use {omega}/language/core/memory/unsafe.omg as native_borrow;
+use {silicon_core}/fault.omg;
+use {system}/thread/thread.omg;
+use {system}/wait_wake/wait_wake.omg as system_wait_wake;
+use {system}/worker_pool/worker_pool.omg;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+
+const WORKER_STACK_BYTES: u64 = 4_194_304u64;
+
+public const GRID_CELLS: u64 = 16u64;
+public const MODE_MIXED: u64 = 0u64;
+public const MODE_GBA: u64 = 1u64;
+public const MODE_GBC: u64 = 2u64;
+
+public data CellTelemetry [copy] {
+    is_gbc: u64;
+    fb_hash: u64;
+    first_nonzero_hash: u64;
+    hash_changes: u64;
+    nonzero_pixels: u64;
+    frames_done: u64;
+    crashed: u64;
+}
+
+public data GridSharedContext {
+    mode: u64;
+    gba_rom_addr: u64;
+    gba_rom_len: u64;
+    gba_bios_addr: u64;
+    gba_bios_len: u64;
+    gbc_rom_addr: u64;
+    gbc_rom_len: u64;
+    gba_rams_addr: u64;
+    gba_rams_len: u64;
+    gbc_mems_addr: u64;
+    gbc_mems_len: u64;
+    telemetry_addr: u64;
+    telemetry_len: u64;
+    save_kind_id: u64;
+    gpio_dev_id: u64;
+    skip_bios: bool8;
+    is_gba_demo: bool8;
+    focused_cell: u64;
+    focused_gba_mask: u16;
+    focused_gbc_mask: u8;
+}
+
+public boundary trait GridThreadEntry {
+    machine run(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u64
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?;
+}
+
+public boundary trait GridThreadIo {
+    machine pthread_attr_init(
+        attr: @mutable [u64; 16]
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_attr_setstacksize(
+        attr: @mutable [u64; 16],
+        stack_size: u64
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_attr_destroy(
+        attr: @mutable [u64; 16]
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_create<const Entry: GridThreadEntry::run>(
+        thread_out: @mutable u64,
+        attributes: @[u64; 16],
+        native callback start_routine from Entry,
+        argument: @|pool_state|::WorkerPoolState
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+}
+
+public machine hardware_concurrency(
+) -> u64
+    reaches |core_wait|::WaitWake
+{
+    |worker_pool|::hardware_concurrency()
+}
+
+public machine initialize(
+    pool: @mutable |pool_state|::WorkerPoolState
+)
+    reaches none
+{
+    |worker_pool|::initialize(pool);
+}
+
+public machine shutdown_and_join(
+    pool: @|pool_state|::WorkerPoolState,
+    handles: |pool_state|::WorkerPoolHandles
+)
+    reaches |core_wait|::WaitWake
+    blocks?
+    terminates?
+{
+    blocks? |worker_pool|::shutdown_and_join(pool, move handles);
+}
+
+public machine cell_is_gbc(
+    mode: u64,
+    cell: u64
+) -> bool8
+    reaches none
+{
+    transition mode {
+        1u64 -> false,
+        2u64 -> true,
+        _ -> cell >= 8u64
+    }
+}
+
+public machine encode_save_kind(
+    kind: |cartridge|::SaveMediaKind
+) -> u64
+    reaches none
+{
+    transition kind {
+        |cartridge|::SaveMediaKind::None -> 0u64,
+        |cartridge|::SaveMediaKind::Sram -> 1u64,
+        |cartridge|::SaveMediaKind::Flash64 -> 2u64,
+        |cartridge|::SaveMediaKind::Flash128 -> 3u64,
+        |cartridge|::SaveMediaKind::Eeprom512B -> 4u64,
+        |cartridge|::SaveMediaKind::Eeprom8KB -> 5u64,
+        |cartridge|::SaveMediaKind::EepromAuto -> 6u64
+    }
+}
+
+machine decode_save_kind(
+    id: u64
+) -> |cartridge|::SaveMediaKind
+    reaches none
+{
+    transition id {
+        1u64 -> |cartridge|::SaveMediaKind::Sram,
+        2u64 -> |cartridge|::SaveMediaKind::Flash64,
+        3u64 -> |cartridge|::SaveMediaKind::Flash128,
+        4u64 -> |cartridge|::SaveMediaKind::Eeprom512B,
+        5u64 -> |cartridge|::SaveMediaKind::Eeprom8KB,
+        6u64 -> |cartridge|::SaveMediaKind::EepromAuto,
+        _ -> |cartridge|::SaveMediaKind::None
+    }
+}
+
+public machine encode_gpio_dev(
+    dev: |gpio_rtc|::GpioDeviceKind
+) -> u64
+    reaches none
+{
+    transition dev {
+        |gpio_rtc|::GpioDeviceKind::None -> 0u64,
+        |gpio_rtc|::GpioDeviceKind::Rtc -> 1u64,
+        |gpio_rtc|::GpioDeviceKind::RtcAndSolar -> 2u64,
+        |gpio_rtc|::GpioDeviceKind::GyroAndRumble -> 3u64,
+        |gpio_rtc|::GpioDeviceKind::RumbleOnly -> 4u64
+    }
+}
+
+machine decode_gpio_dev(
+    id: u64
+) -> |gpio_rtc|::GpioDeviceKind
+    reaches none
+{
+    transition id {
+        1u64 -> |gpio_rtc|::GpioDeviceKind::Rtc,
+        2u64 -> |gpio_rtc|::GpioDeviceKind::RtcAndSolar,
+        3u64 -> |gpio_rtc|::GpioDeviceKind::GyroAndRumble,
+        4u64 -> |gpio_rtc|::GpioDeviceKind::RumbleOnly,
+        _ -> |gpio_rtc|::GpioDeviceKind::None
+    }
+}
+
+machine fill_byte(
+    buf: @mutable [u8],
+    val: u8
+)
+    reaches none
+{
+    loop (buf, 0u64, val);
+
+    machine loop(
+        buf: @mutable [u8],
+        idx: u64,
+        val: u8
+    )
+        requires idx <= buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        transition idx < buf.length {
+            false -> {},
+            true -> step(buf, idx, val)
+        }
+    }
+
+    machine step(
+        buf: @mutable [u8],
+        idx: u64,
+        val: u8
+    )
+        requires idx < buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        buf[idx] = val;
+        loop (buf, idx + 1u64, val);
+    }
+}
+
+machine count_nonzero_u16(
+    fb: @[u16]
+) -> u64
+    reaches none
+{
+    loop (fb, 0u64, 0u64)
+
+    machine loop(
+        fb: @[u16],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx <= fb.length
+        terminates by fb.length - idx
+        reaches none
+    {
+        transition idx < fb.length {
+            false -> acc,
+            true -> step(fb, idx, acc)
+        }
+    }
+
+    machine step(
+        fb: @[u16],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx < fb.length
+        terminates by fb.length - idx
+        reaches none
+    {
+        let inc: u64 = match fb[idx] != 0u16 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        loop (fb, idx + 1u64, acc +% inc)
+    }
+}
+
+machine record_telemetry(
+    slot: @mutable CellTelemetry,
+    is_gbc: bool8,
+    new_hash: u64,
+    nz_pixels: u64,
+    crashed: bool8
+)
+    reaches none
+{
+    slot.is_gbc = match is_gbc {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let prev_hash: u64 = slot.fb_hash;
+    match (slot.frames_done > 0u64) && (new_hash != prev_hash) {
+        true -> {
+            slot.hash_changes = slot.hash_changes +% 1u64;
+        },
+        false -> {}
+    };
+    match (slot.first_nonzero_hash == 0u64) && (nz_pixels > 0u64) && (new_hash != 0u64) {
+        true -> {
+            slot.first_nonzero_hash = new_hash;
+        },
+        false -> {}
+    };
+    slot.fb_hash = new_hash;
+    slot.nonzero_pixels = nz_pixels;
+    slot.frames_done = slot.frames_done +% 1u64;
+    match crashed {
+        true -> {
+            slot.crashed = 1u64;
+        },
+        false -> {}
+    };
+}
+
+machine demo_gba_keypad(
+    cell: u64,
+    frame_idx: u64
+) -> u16
+    reaches none
+{
+    let phase: u64 = ((frame_idx >> 4u64) +% cell) & 3u64;
+    let dpad: u16 = match phase {
+        0u64 -> |gba_console|::KEY_RIGHT,
+        1u64 -> |gba_console|::KEY_DOWN,
+        2u64 -> |gba_console|::KEY_LEFT,
+        _ -> |gba_console|::KEY_UP
+    };
+    let btn: u16 = match ((frame_idx +% cell) & 31u64) < 8u64 {
+        true -> |gba_console|::KEY_A,
+        false -> 0u16
+    };
+    dpad | btn
+}
+
+machine demo_gbc_keypad(
+    cell: u64,
+    frame_idx: u64
+) -> u8
+    reaches none
+{
+    let phase: u64 = ((frame_idx >> 4u64) +% cell) & 3u64;
+    let dpad: u8 = match phase {
+        0u64 -> |gbc_console|::KEY_RIGHT,
+        1u64 -> |gbc_console|::KEY_DOWN,
+        2u64 -> |gbc_console|::KEY_LEFT,
+        _ -> |gbc_console|::KEY_UP
+    };
+    let btn: u8 = match ((frame_idx +% (cell *% 3u64)) & 31u64) == 0u64 {
+        true -> |gbc_console|::KEY_A,
+        false -> 0u8
+    };
+    dpad | btn
+}
+
+public GridWorkerEntry satisfies GridThreadEntry {
+    machine run(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u64
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        _ = |thread|::set_current_thread_high_priority();
+        let worker_id: u64 = pool.next_worker_id.fetch_add(1u64, ReceivePublish);
+        let ctx_addr: u64 = |worker_pool|::load_slot_arg(pool, 0u64, 0u64);
+        let ctx: @GridSharedContext = |native_borrow|::borrow_at::<GridSharedContext>(ctx_addr as address);
+        let is_gbc: bool8 = cell_is_gbc(ctx.mode, worker_id);
+        let _started: u64 = pool.started_workers.fetch_add(1u64, ReceivePublish);
+        let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.started_workers);
+        match worker_id < GRID_CELLS {
+            false -> {},
+            true ->
+                match is_gbc {
+                    true -> blocks? run_gbc_worker(pool, worker_id, ctx),
+                    false -> blocks? run_gba_worker(pool, worker_id, ctx)
+                }
+        };
+        0u64
+    }
+}
+
+machine run_gba_worker(
+    pool: @|pool_state|::WorkerPoolState,
+    cell: u64,
+    ctx: @GridSharedContext
+)
+    reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    blocks?
+    terminates?
+{
+    let gba_rams: @mutable [|memory_map|::GbaRamBuffers] = |native_borrow|::borrow_slice_mut_at::<|memory_map|::GbaRamBuffers>(
+        ctx.gba_rams_addr,
+        ctx.gba_rams_len
+    );
+    let telemetry: @mutable [CellTelemetry] = |native_borrow|::borrow_slice_mut_at::<CellTelemetry>(ctx.telemetry_addr, ctx.telemetry_len);
+    let gba_rom: @[u8] = |native_borrow|::borrow_slice_at::<u8>(ctx.gba_rom_addr, ctx.gba_rom_len);
+    let gba_bios: @[u8] = |native_borrow|::borrow_slice_at::<u8>(ctx.gba_bios_addr, ctx.gba_bios_len);
+    transition cell < gba_rams.length {
+        false -> blocks? idle_until_shutdown(pool, 0u64),
+        true -> blocks? check_telem(pool, cell, ctx, @mutable gba_rams[cell], telemetry, gba_bios, gba_rom)
+    }
+
+    machine check_telem(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        telemetry: @mutable [CellTelemetry],
+        bios: @[u8],
+        rom: @[u8]
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        transition cell < telemetry.length {
+            false -> blocks? idle_until_shutdown(pool, 0u64),
+            true -> blocks? boot_and_loop(pool, cell, ctx, ram, @mutable telemetry[cell], bios, rom)
+        }
+    }
+
+    machine boot_and_loop(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        telem: @mutable CellTelemetry,
+        bios: @[u8],
+        rom: @[u8]
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let save_kind: |cartridge|::SaveMediaKind = decode_save_kind(ctx.save_kind_id);
+        let gpio_dev: |gpio_rtc|::GpioDeviceKind = decode_gpio_dev(ctx.gpio_dev_id);
+        fill_byte(@mutable ram.ewram[..], 0u8);
+        fill_byte(@mutable ram.iwram[..], 0u8);
+        fill_byte(@mutable ram.palette_ram[..], 0u8);
+        fill_byte(@mutable ram.vram[..], 0u8);
+        fill_byte(@mutable ram.oam[..], 0u8);
+        let blank_ff: bool8 = (save_kind == |cartridge|::SaveMediaKind::Flash64) || (save_kind == |cartridge|::SaveMediaKind::Flash128) || (save_kind == |cartridge|::SaveMediaKind::Eeprom512B)
+            || (save_kind == |cartridge|::SaveMediaKind::Eeprom8KB) || (save_kind == |cartridge|::SaveMediaKind::EepromAuto);
+        let save_init: u8 = match blank_ff {
+            true -> 0xFFu8,
+            false -> 0x00u8
+        };
+        fill_byte(@mutable ram.save_ram[..], save_init);
+
+        let rom_size_u32: u32 = (rom.length & 0xFFFF_FFFFu64) as u32;
+        mutable cache: |memory_map|::GbaExecutionCache = |memory_map|::create_execution_cache();
+        let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios, rom, ram);
+        mutable console: |gba_console|::GbaConsole = |gba_console|::create_gba_console(
+            backing,
+            save_kind,
+            rom_size_u32,
+            (cell & 0xFFFF_FFFFu64) as u32,
+            |fault|::FaultPolicy::HaltOnFatalCrash
+        );
+        |gba_console|::init_gba_console(@mutable console, save_kind, rom_size_u32, ctx.skip_bios);
+        |gba_console|::set_tier1_enabled(@mutable console, true);
+        match gpio_dev != |gpio_rtc|::GpioDeviceKind::None {
+            true -> |cartridge|::set_cartridge_gpio_device(@mutable console.board.cartridge, gpio_dev),
+            false -> {}
+        };
+        telem.is_gbc = 0u64;
+        telem.fb_hash = 0u64;
+        telem.first_nonzero_hash = 0u64;
+        telem.hash_changes = 0u64;
+        telem.nonzero_pixels = 0u64;
+        telem.frames_done = 0u64;
+        telem.crashed = 0u64;
+        blocks? await_frame(pool, cell, ctx, @mutable console, @mutable cache, telem, 0u64);
+    }
+
+    machine await_frame<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telem: @mutable CellTelemetry,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let current_epoch: u64 = pool.epoch.load(Receive);
+        transition current_epoch == seen_epoch {
+            true -> blocks? check_stop_or_park(pool, cell, ctx, console, cache, telem, seen_epoch),
+            false -> blocks? check_stop_or_step(pool, cell, ctx, console, cache, telem, current_epoch)
+        }
+    }
+
+    machine check_stop_or_park<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telem: @mutable CellTelemetry,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? park(pool, cell, ctx, console, cache, telem, seen_epoch)
+        }
+    }
+
+    machine park<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telem: @mutable CellTelemetry,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        blocks? await_frame(pool, cell, ctx, console, cache, telem, seen_epoch);
+    }
+
+    machine check_stop_or_step<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telem: @mutable CellTelemetry,
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? step_one(pool, cell, ctx, console, cache, telem, current_epoch)
+        }
+    }
+
+    machine step_one<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telem: @mutable CellTelemetry,
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let frame_idx: u64 = pool.task_arg.load(Receive);
+        let key_mask: u16 = match ctx.focused_cell == cell {
+            true ->
+                match ctx.focused_gba_mask != 0u16 {
+                    true -> ctx.focused_gba_mask,
+                    false ->
+                        match ctx.is_gba_demo {
+                            true -> demo_gba_keypad(cell, frame_idx),
+                            false -> 0u16
+                        }
+                },
+            false ->
+                match ctx.is_gba_demo {
+                    true -> demo_gba_keypad(cell, frame_idx),
+                    false -> 0u16
+                }
+        };
+        |gba_console|::set_keypad_pressed_mask(console, key_mask);
+        let disp: |fault|::StepDisposition = |gba_console|::run_gba_frame_with_cache(console, cache);
+        let crashed: bool8 = match disp {
+            |fault|::StepDisposition::Completed -> false,
+            _ -> true
+        };
+        let h: u64 = |gba_console|::console_framebuffer_hash(@$console);
+        let nz: u64 = count_nonzero_u16(console.board.memory.framebuffer[..]);
+        record_telemetry(telem, false, h, nz, crashed);
+
+        let prev_active: u64 = pool.active_workers.fetch_sub(1u64, ReceivePublish);
+        transition prev_active == 1u64 {
+            true -> blocks? wake_coord(pool, cell, ctx, console, cache, telem, current_epoch),
+            false -> blocks? await_frame(pool, cell, ctx, console, cache, telem, current_epoch)
+        }
+    }
+
+    machine wake_coord<'m>(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        telem: @mutable CellTelemetry,
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.active_workers);
+        blocks? await_frame(pool, cell, ctx, console, cache, telem, current_epoch);
+    }
+}
+
+machine run_gbc_worker(
+    pool: @|pool_state|::WorkerPoolState,
+    cell: u64,
+    ctx: @GridSharedContext
+)
+    reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    blocks?
+    terminates?
+{
+    let gbc_mems: @mutable [|gbc_mem|::GbcMemory] = |native_borrow|::borrow_slice_mut_at::<|gbc_mem|::GbcMemory>(ctx.gbc_mems_addr, ctx.gbc_mems_len);
+    let telemetry: @mutable [CellTelemetry] = |native_borrow|::borrow_slice_mut_at::<CellTelemetry>(ctx.telemetry_addr, ctx.telemetry_len);
+    let gbc_rom: @[u8] = |native_borrow|::borrow_slice_at::<u8>(ctx.gbc_rom_addr, ctx.gbc_rom_len);
+    transition cell < gbc_mems.length {
+        false -> blocks? idle_until_shutdown(pool, 0u64),
+        true -> blocks? check_telem(pool, cell, ctx, @mutable gbc_mems[cell], telemetry, gbc_rom)
+    }
+
+    machine check_telem(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telemetry: @mutable [CellTelemetry],
+        rom: @[u8]
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        transition cell < telemetry.length {
+            false -> blocks? idle_until_shutdown(pool, 0u64),
+            true -> blocks? boot_and_loop(pool, cell, ctx, mem, @mutable telemetry[cell], rom)
+        }
+    }
+
+    machine boot_and_loop(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telem: @mutable CellTelemetry,
+        rom: @[u8]
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        mutable console: |gbc_console|::GbcConsole;
+        |gbc_console|::boot_cgb(@mutable console, mem, rom);
+        telem.is_gbc = 1u64;
+        telem.fb_hash = 0u64;
+        telem.first_nonzero_hash = 0u64;
+        telem.hash_changes = 0u64;
+        telem.nonzero_pixels = 0u64;
+        telem.frames_done = 0u64;
+        telem.crashed = 0u64;
+        blocks? await_frame(pool, cell, ctx, @mutable console, mem, telem, rom, 0u64);
+    }
+
+    machine await_frame(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let current_epoch: u64 = pool.epoch.load(Receive);
+        transition current_epoch == seen_epoch {
+            true -> blocks? check_stop_or_park(pool, cell, ctx, console, mem, telem, rom, seen_epoch),
+            false -> blocks? check_stop_or_step(pool, cell, ctx, console, mem, telem, rom, current_epoch)
+        }
+    }
+
+    machine check_stop_or_park(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? park(pool, cell, ctx, console, mem, telem, rom, seen_epoch)
+        }
+    }
+
+    machine park(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        blocks? await_frame(pool, cell, ctx, console, mem, telem, rom, seen_epoch);
+    }
+
+    machine check_stop_or_step(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> {},
+            false -> blocks? step_one(pool, cell, ctx, console, mem, telem, rom, current_epoch)
+        }
+    }
+
+    machine step_one(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let frame_idx: u64 = pool.task_arg.load(Receive);
+        let pad_mask: u8 = match ctx.focused_cell == cell {
+            true ->
+                match ctx.focused_gbc_mask != 0u8 {
+                    true -> ctx.focused_gbc_mask,
+                    false -> demo_gbc_keypad(cell, frame_idx)
+                },
+            false -> demo_gbc_keypad(cell, frame_idx)
+        };
+        |gbc_console|::set_keypad(console, pad_mask);
+        _ = |gbc_console|::step_frame(console, mem, rom);
+        let h: u64 = |gbc_console|::framebuffer_hash(@$mem);
+        let nz: u64 = count_nonzero_u16(@mem.framebuffer[..]);
+        record_telemetry(telem, true, h, nz, false);
+
+        let prev_active: u64 = pool.active_workers.fetch_sub(1u64, ReceivePublish);
+        transition prev_active == 1u64 {
+            true -> blocks? wake_coord(pool, cell, ctx, console, mem, telem, rom, current_epoch),
+            false -> blocks? await_frame(pool, cell, ctx, console, mem, telem, rom, current_epoch)
+        }
+    }
+
+    machine wake_coord(
+        pool: @|pool_state|::WorkerPoolState,
+        cell: u64,
+        ctx: @GridSharedContext,
+        console: @mutable |gbc_console|::GbcConsole,
+        mem: @mutable |gbc_mem|::GbcMemory,
+        telem: @mutable CellTelemetry,
+        rom: @[u8],
+        current_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.active_workers);
+        blocks? await_frame(pool, cell, ctx, console, mem, telem, rom, current_epoch);
+    }
+}
+
+machine idle_until_shutdown(
+    pool: @|pool_state|::WorkerPoolState,
+    seen_epoch: u64
+)
+    reaches |core_wait|::WaitWake
+    blocks?
+    terminates?
+{
+    let stopping: u64 = pool.shutdown.load(Receive);
+    transition stopping != 0u64 {
+        true -> {},
+        false -> blocks? wait_next(pool, seen_epoch)
+    }
+
+    machine wait_next(
+        pool: @|pool_state|::WorkerPoolState,
+        seen_epoch: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        let cur: u64 = pool.epoch.load(Receive);
+        blocks? idle_until_shutdown(pool, cur);
+    }
+}
+
+public machine start_grid_workers(
+    pool: @|pool_state|::WorkerPoolState,
+    ctx_addr: u64
+) -> |pool_state|::WorkerPoolHandles
+    reaches |core_wait|::WaitWake
+    blocks?
+    terminates?
+{
+    |worker_pool|::store_slot_arg(pool, 0u64, 0u64, ctx_addr);
+    mutable out: |pool_state|::WorkerPoolHandles;
+    zero_handles(@mutable out, 0u64, 64u64);
+    out.worker_count = 0u64;
+    mutable attr: [u64; 16] = [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64
+    ];
+    _ = GridThreadIo::pthread_attr_init(@mutable attr);
+    _ = GridThreadIo::pthread_attr_setstacksize(@mutable attr, WORKER_STACK_BYTES);
+    let started: u64 = spawn_loop(pool, @attr, @mutable out, 0u64, GRID_CELLS);
+    _ = GridThreadIo::pthread_attr_destroy(@mutable attr);
+    out.worker_count = started;
+    blocks? wait_started(pool, started);
+    out
+
+    machine zero_handles(
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64
+    )
+        requires index <= 64u64, remaining <= 64u64, index + remaining == 64u64
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 {
+            true -> zero_one(output, index, remaining),
+            false -> {}
+        }
+    }
+
+    machine zero_one(
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64
+    )
+        requires index < 64u64, remaining <= 64u64, remaining > 0u64, index + remaining == 64u64
+        terminates by remaining
+        reaches none
+    {
+        output.handles[index] = 0u64;
+        zero_handles(output, index + 1u64, remaining - 1u64);
+    }
+
+    machine spawn_loop(
+        pool: @|pool_state|::WorkerPoolState,
+        attr: @[u64; 16],
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64
+    ) -> u64
+        requires index <= 64u64, remaining <= 64u64
+        terminates by remaining
+        reaches |core_wait|::WaitWake
+    {
+        transition remaining > 0u64 && index < 64u64 {
+            true -> spawn_one(pool, attr, output, index, remaining),
+            false -> index
+        }
+    }
+
+    machine spawn_one(
+        pool: @|pool_state|::WorkerPoolState,
+        attr: @[u64; 16],
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64
+    ) -> u64
+        requires index < 64u64, remaining <= 64u64, remaining > 0u64
+        terminates by remaining
+        reaches |core_wait|::WaitWake
+    {
+        mutable handle: u64 = 0u64;
+        let status: i32 = GridThreadIo::pthread_create::<GridWorkerEntry::run>(@mutable handle, attr, pool);
+        let ok: bool8 = (status == 0i32) && (handle != 0u64);
+        transition ok {
+            false -> index,
+            true -> store_and_next(pool, attr, output, index, remaining, handle)
+        }
+    }
+
+    machine store_and_next(
+        pool: @|pool_state|::WorkerPoolState,
+        attr: @[u64; 16],
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64,
+        handle: u64
+    ) -> u64
+        requires index < 64u64, remaining <= 64u64, remaining > 0u64
+        terminates by remaining
+        reaches |core_wait|::WaitWake
+    {
+        output.handles[index] = handle;
+        spawn_loop(pool, attr, output, index + 1u64, remaining - 1u64)
+    }
+
+    machine wait_started(
+        pool: @|pool_state|::WorkerPoolState,
+        expected: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let seen: u64 = pool.started_workers.load(Receive);
+        transition seen >= expected {
+            true -> {},
+            false -> blocks? park_started(pool, expected, seen)
+        }
+    }
+
+    machine park_started(
+        pool: @|pool_state|::WorkerPoolState,
+        expected: u64,
+        seen: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.started_workers, seen);
+        blocks? wait_started(pool, expected);
+    }
+}
+
+public machine dispatch_tasks(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64,
+    frame_index: u64
+)
+    reaches |core_wait|::WaitWake
+    blocks?
+    terminates?
+{
+    transition worker_count == 0u64 {
+        true -> {},
+        false -> blocks? run_frame_batch(pool, worker_count, frame_index)
+    }
+
+    machine run_frame_batch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        frame_idx: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        blocks? |worker_pool|::wait_idle(pool);
+        pool.task_kind.store(2u64, Publish);
+        pool.task_arg.store(frame_idx, Publish);
+        pool.active_workers.store(worker_count, Publish);
+        let _prev: u64 = pool.epoch.fetch_add(1u64, ReceivePublish);
+        let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_all(@pool.epoch);
+        blocks? |worker_pool|::wait_idle(pool);
+    }
+}

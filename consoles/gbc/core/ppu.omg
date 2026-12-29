@@ -1,0 +1,1032 @@
+// Hardware-accurate Game Boy / Game Boy Color (CGB-001) PPU.
+//
+// 160x144 RGB555 (`R | (G << 5) | (B << 10)`), exact 456 dots/scanline x 154
+// scanlines = 70,224 dots/frame:
+//   - Mode 2 (OAM Scan):  dots   0..79  (80 dots)
+//   - Mode 3 (Drawing):   dots  80..251 (172 dots)
+//   - Mode 0 (HBlank):    dots 252..455 (204 dots)
+//   - Mode 1 (VBlank):    lines 144..153 (4,560 dots)
+// Supports STAT IRQ blocking (rising-edge trigger), CGB VRAM bank 0/1 (`VBK`),
+// BG/OBJ 8x4 RGB555 palettes (`BCPS`/`BCPD`, `OCPS`/`OCPD` with auto-increment),
+// BG tile attributes (palette, bank, X/Y flip, BG-over-OBJ priority), Window
+// internal line counter, and 40 OAM sprites (10/scanline limit, 8x8 & 8x16,
+// CGB OAM-index vs DMG X-coordinate priority).
+
+use memory.omg;
+
+public const DOTS_PER_LINE: u16 = 456u16;
+public const VISIBLE_LINES: u8 = 144u8;
+public const TOTAL_LINES: u8 = 154u8;
+public const DOTS_PER_FRAME: u32 = 70224u32;
+
+public const MODE_HBLANK: u8 = 0u8;
+public const MODE_VBLANK: u8 = 1u8;
+public const MODE_OAM: u8 = 2u8;
+public const MODE_DRAW: u8 = 3u8;
+
+public const PPU_EVT_VBLANK_IRQ: u8 = 0x01u8;
+public const PPU_EVT_STAT_IRQ: u8 = 0x02u8;
+public const PPU_EVT_ENTER_HBLANK: u8 = 0x04u8;
+public const PPU_EVT_FRAME_DONE: u8 = 0x08u8;
+
+public data PpuState [copy] {
+    lcdc: u8;
+    stat: u8;
+    scy: u8;
+    scx: u8;
+    ly: u8;
+    lyc: u8;
+    bgp: u8;
+    obp0: u8;
+    obp1: u8;
+    wy: u8;
+    wx: u8;
+    vbk: u8;
+    bcps: u8;
+    ocps: u8;
+    opri: u8;
+    dot: u16;
+    mode: u8;
+    win_line: u8;
+    stat_irq_line: bool8;
+    cgb_mode: bool8;
+    frame_count: u64;
+    vblank_irq_count: u64;
+    frame_ready: bool8;
+}
+
+public machine reset_ppu(
+    cgb_mode: bool8
+) -> PpuState
+    reaches none
+{
+    PpuState {
+        lcdc: 0x91u8,
+        stat: 0x85u8,
+        scy: 0u8,
+        scx: 0u8,
+        ly: 0u8,
+        lyc: 0u8,
+        bgp: 0xFCu8,
+        obp0: 0xFFu8,
+        obp1: 0xFFu8,
+        wy: 0u8,
+        wx: 0u8,
+        vbk: 0u8,
+        bcps: 0u8,
+        ocps: 0u8,
+        opri: match cgb_mode {
+            true -> 0u8,
+            false -> 1u8
+        },
+        dot: 0u16,
+        mode: MODE_OAM,
+        win_line: 0u8,
+        stat_irq_line: false,
+        cgb_mode: cgb_mode,
+        frame_count: 0u64,
+        vblank_irq_count: 0u64,
+        frame_ready: false
+    }
+}
+
+public machine ppu_read_stat(
+    ppu: @PpuState
+) -> u8
+    reaches none
+{
+    let lcd_on: bool8 = (ppu.lcdc & 0x80u8) != 0u8;
+    let lyc_flag: u8 = match ppu.ly == ppu.lyc {
+        true -> 0x04u8,
+        false -> 0x00u8
+    };
+    let mode_bits: u8 = match lcd_on {
+        true -> ppu.mode & 0x03u8,
+        false -> 0x00u8
+    };
+    0x80u8 | (ppu.stat & 0x78u8) | lyc_flag | mode_bits
+}
+
+public machine ppu_update_stat_irq(
+    ppu: @mutable PpuState
+) -> u8
+    reaches none
+{
+    let lcd_on: bool8 = (ppu.lcdc & 0x80u8) != 0u8;
+    let new_line: bool8 = match lcd_on {
+        false -> false,
+        true -> {
+            let lyc_hit: bool8 = ((ppu.stat & 0x40u8) != 0u8) && (ppu.ly == ppu.lyc);
+            let m2_hit: bool8 = ((ppu.stat & 0x20u8) != 0u8) && (ppu.mode == MODE_OAM);
+            let m1_hit: bool8 = ((ppu.stat & 0x10u8) != 0u8) && (ppu.mode == MODE_VBLANK);
+            let m0_hit: bool8 = ((ppu.stat & 0x08u8) != 0u8) && (ppu.mode == MODE_HBLANK);
+            lyc_hit || m2_hit || m1_hit || m0_hit
+        }
+    };
+    let rising: bool8 = (!ppu.stat_irq_line) && new_line;
+    ppu.stat_irq_line = new_line;
+    transition rising {
+        true -> PPU_EVT_STAT_IRQ,
+        false -> 0u8
+    }
+}
+
+public machine ppu_write_lcdc(
+    ppu: @mutable PpuState,
+    val: u8
+) -> u8
+    reaches none
+{
+    let was_on: bool8 = (ppu.lcdc & 0x80u8) != 0u8;
+    let now_on: bool8 = (val & 0x80u8) != 0u8;
+    ppu.lcdc = val;
+    match was_on && (!now_on) {
+        true -> {
+            ppu.ly = 0u8;
+            ppu.dot = 0u16;
+            ppu.mode = MODE_HBLANK;
+            ppu.win_line = 0u8;
+            ppu.stat_irq_line = false;
+        },
+        false -> {}
+    };
+    match (!was_on) && now_on {
+        true -> {
+            ppu.ly = 0u8;
+            ppu.dot = 0u16;
+            ppu.mode = MODE_OAM;
+            ppu.win_line = 0u8;
+        },
+        false -> {}
+    };
+    ppu_update_stat_irq(ppu)
+}
+
+public machine ppu_write_stat(
+    ppu: @mutable PpuState,
+    val: u8
+) -> u8
+    reaches none
+{
+    ppu.stat = (ppu.stat & 0x07u8) | (val & 0x78u8);
+    ppu_update_stat_irq(ppu)
+}
+
+public machine ppu_write_lyc(
+    ppu: @mutable PpuState,
+    val: u8
+) -> u8
+    reaches none
+{
+    ppu.lyc = val;
+    ppu_update_stat_irq(ppu)
+}
+
+public machine ppu_read_bcpd(
+    ppu: @PpuState,
+    mem: @|memory|::GbcMemory
+) -> u8
+    reaches none
+{
+    let idx: u64 = (ppu.bcps & 0x3Fu8) as u64;
+    |memory|::read_slice_u8(@mem.bg_cram[..], idx)
+}
+
+public machine ppu_write_bcpd(
+    ppu: @mutable PpuState,
+    mem: @mutable |memory|::GbcMemory,
+    val: u8
+)
+    reaches none
+{
+    let idx: u64 = (ppu.bcps & 0x3Fu8) as u64;
+    |memory|::write_slice_u8(@mutable mem.bg_cram[..], idx, val);
+    match (ppu.bcps & 0x80u8) != 0u8 {
+        true -> {
+            ppu.bcps = 0x80u8 | ((ppu.bcps +% 1u8) & 0x3Fu8);
+        },
+        false -> {}
+    };
+}
+
+public machine ppu_read_ocpd(
+    ppu: @PpuState,
+    mem: @|memory|::GbcMemory
+) -> u8
+    reaches none
+{
+    let idx: u64 = (ppu.ocps & 0x3Fu8) as u64;
+    |memory|::read_slice_u8(@mem.obj_cram[..], idx)
+}
+
+public machine ppu_write_ocpd(
+    ppu: @mutable PpuState,
+    mem: @mutable |memory|::GbcMemory,
+    val: u8
+)
+    reaches none
+{
+    let idx: u64 = (ppu.ocps & 0x3Fu8) as u64;
+    |memory|::write_slice_u8(@mutable mem.obj_cram[..], idx, val);
+    match (ppu.ocps & 0x80u8) != 0u8 {
+        true -> {
+            ppu.ocps = 0x80u8 | ((ppu.ocps +% 1u8) & 0x3Fu8);
+        },
+        false -> {}
+    };
+}
+
+machine read_cram_color(
+    cram: @[u8],
+    pal: u8,
+    color_idx: u8
+) -> u16
+    reaches none
+{
+    let off: u64 = (((pal & 0x07u8) as u64) * 8u64) +% (((color_idx & 0x03u8) as u64) * 2u64);
+    let lo: u16 = |memory|::read_slice_u8(cram, off) as u16;
+    let hi: u16 = |memory|::read_slice_u8(cram, off +% 1u64) as u16;
+    (lo | (hi <<% 8u16)) & 0x7FFFu16
+}
+
+machine map_dmg_shade(
+    pal_reg: u8,
+    color_idx: u8
+) -> u8
+    reaches none
+{
+    transition color_idx & 0x03u8 {
+        0u8 -> pal_reg & 0x03u8,
+        1u8 -> (pal_reg >> 2u8) & 0x03u8,
+        2u8 -> (pal_reg >> 4u8) & 0x03u8,
+        _ -> (pal_reg >> 6u8) & 0x03u8
+    }
+}
+
+machine fetch_tile_data_offset(
+    lcdc: u8,
+    tile_id: u8,
+    row_in_tile: u8
+) -> u64
+    reaches none
+{
+    let tile_addr: u64 = match (lcdc & 0x10u8) != 0u8 {
+        true -> (tile_id as u64) * 16u64,
+        false ->
+            match tile_id < 128u8 {
+                true -> 0x1000u64 +% ((tile_id as u64) * 16u64),
+                false -> 0x0800u64 +% (((tile_id -% 128u8) as u64) * 16u64)
+            }
+    };
+    tile_addr +% ((row_in_tile & 0x07u8) as u64) * 2u64
+}
+
+machine decode_tile_pixel(
+    vram: @[u8],
+    bank: u8,
+    row_offset: u64,
+    bit_idx: u8
+) -> u8
+    reaches none
+{
+    let base: u64 = ((bank & 0x01u8) as u64) *% 8192u64 +% row_offset;
+    let lo_byte: u8 = |memory|::read_slice_u8(vram, base);
+    let hi_byte: u8 = |memory|::read_slice_u8(vram, base +% 1u64);
+    let shift: u8 = bit_idx & 7u8;
+    let b0: u8 = (lo_byte >> shift) & 0x01u8;
+    let b1: u8 = (hi_byte >> shift) & 0x01u8;
+    b0 | (b1 <<% 1u8)
+}
+
+machine render_bg_pixels(
+    ppu: @PpuState,
+    mem: @|memory|::GbcMemory,
+    bg_color_idx: @mutable [u8; 160],
+    bg_prio: @mutable [bool8; 160],
+    line_rgb: @mutable [u16; 160]
+) -> bool8
+    reaches none
+{
+    let ly: u8 = ppu.ly;
+    let cgb: bool8 = ppu.cgb_mode;
+    let bg_master: bool8 = (ppu.lcdc & 0x01u8) != 0u8;
+    let bg_map_base: u64 = match (ppu.lcdc & 0x08u8) != 0u8 {
+        true -> 0x1C00u64,
+        false -> 0x1800u64
+    };
+    let win_map_base: u64 = match (ppu.lcdc & 0x40u8) != 0u8 {
+        true -> 0x1C00u64,
+        false -> 0x1800u64
+    };
+    let win_enabled: bool8 = ((ppu.lcdc & 0x20u8) != 0u8) && (cgb || bg_master) && (ly >= ppu.wy) && (ppu.wx <= 166u8);
+    let win_x_start: i32 = (ppu.wx as i32) -% 7i32;
+
+    step(ppu, mem, bg_color_idx, bg_prio, line_rgb, ly, cgb, bg_master, bg_map_base, win_map_base, win_enabled, win_x_start, 0u32, false)
+
+    machine step(
+        ppu: @PpuState,
+        mem: @|memory|::GbcMemory,
+        bg_color_idx: @mutable [u8; 160],
+        bg_prio: @mutable [bool8; 160],
+        line_rgb: @mutable [u16; 160],
+        ly: u8,
+        cgb: bool8,
+        bg_master: bool8,
+        bg_map_base: u64,
+        win_map_base: u64,
+        win_enabled: bool8,
+        win_x_start: i32,
+        x: u32,
+        win_used: bool8
+    ) -> bool8
+        requires x <= 160u32
+        terminates by 160u32 - x
+        reaches none
+    {
+        transition x < 160u32 {
+            false -> win_used,
+            true -> body(ppu, mem, bg_color_idx, bg_prio, line_rgb, ly, cgb, bg_master, bg_map_base, win_map_base, win_enabled, win_x_start, x, win_used)
+        }
+    }
+
+    machine body(
+        ppu: @PpuState,
+        mem: @|memory|::GbcMemory,
+        bg_color_idx: @mutable [u8; 160],
+        bg_prio: @mutable [bool8; 160],
+        line_rgb: @mutable [u16; 160],
+        ly: u8,
+        cgb: bool8,
+        bg_master: bool8,
+        bg_map_base: u64,
+        win_map_base: u64,
+        win_enabled: bool8,
+        win_x_start: i32,
+        x: u32,
+        win_used: bool8
+    ) -> bool8
+        requires x < 160u32
+        terminates by 160u32 - x
+        reaches none
+    {
+        let in_win: bool8 = win_enabled && ((x as i32) >= win_x_start);
+        let next_win_used: bool8 = match (!cgb) && (!bg_master) {
+            true -> {
+                let dmg_c0: u8 = map_dmg_shade(ppu.bgp, 0u8);
+                line_rgb[x as u64] = read_cram_color(@mem.bg_cram[..], 0u8, dmg_c0);
+                bg_color_idx[x as u64] = 0u8;
+                bg_prio[x as u64] = false;
+                win_used
+            },
+            false -> {
+                let map_x: u8 = match in_win {
+                    true -> (((x as i32) -% win_x_start) & 0xFFi32) as u8,
+                    false -> ((x & 0xFFu32) as u8) +% ppu.scx
+                };
+                let map_y: u8 = match in_win {
+                    true -> ppu.win_line,
+                    false -> ly +% ppu.scy
+                };
+                let tile_col: u64 = ((map_x >> 3u8) & 0x1Fu8) as u64;
+                let tile_row: u64 = ((map_y >> 3u8) & 0x1Fu8) as u64;
+                let map_base: u64 = match in_win {
+                    true -> win_map_base,
+                    false -> bg_map_base
+                };
+                let map_off: u64 = map_base +% (tile_row * 32u64) +% tile_col;
+                let tile_id: u8 = |memory|::read_slice_u8(@mem.vram[..], map_off);
+                let attr: u8 = match cgb {
+                    true -> |memory|::read_slice_u8(@mem.vram[..], 8192u64 +% map_off),
+                    false -> 0u8
+                };
+                let tile_bank: u8 = match cgb {
+                    true -> (attr >> 3u8) & 0x01u8,
+                    false -> 0u8
+                };
+                let pal_num: u8 = attr & 0x07u8;
+                let x_flip: bool8 = (attr & 0x20u8) != 0u8;
+                let y_flip: bool8 = (attr & 0x40u8) != 0u8;
+                let row_raw: u8 = map_y & 0x07u8;
+                let row_eff: u8 = match y_flip {
+                    true -> 7u8 -% row_raw,
+                    false -> row_raw
+                };
+                let col_raw: u8 = map_x & 0x07u8;
+                let bit_idx: u8 = match x_flip {
+                    true -> col_raw,
+                    false -> 7u8 -% col_raw
+                };
+                let data_off: u64 = fetch_tile_data_offset(ppu.lcdc, tile_id, row_eff);
+                let color_idx: u8 = decode_tile_pixel(@mem.vram[..], tile_bank, data_off, bit_idx);
+                bg_color_idx[x as u64] = color_idx;
+                bg_prio[x as u64] = cgb && ((attr & 0x80u8) != 0u8);
+                line_rgb[x as u64] = match cgb {
+                    true -> read_cram_color(@mem.bg_cram[..], pal_num, color_idx),
+                    false -> {
+                        let shade: u8 = map_dmg_shade(ppu.bgp, color_idx);
+                        read_cram_color(@mem.bg_cram[..], 0u8, shade)
+                    }
+                };
+                win_used || in_win
+            }
+        };
+        step(ppu, mem, bg_color_idx, bg_prio, line_rgb, ly, cgb, bg_master, bg_map_base, win_map_base, win_enabled, win_x_start, x + 1u32, next_win_used)
+    }
+}
+
+machine select_scanline_sprites(
+    mem: @|memory|::GbcMemory,
+    ly: u8,
+    obj_h: i32,
+    sel_idx: @mutable [u8; 10],
+    sel_x: @mutable [u8; 10]
+) -> u32
+    reaches none
+{
+    scan(mem, ly, obj_h, sel_idx, sel_x, 0u32, 0u32)
+
+    machine scan(
+        mem: @|memory|::GbcMemory,
+        ly: u8,
+        obj_h: i32,
+        sel_idx: @mutable [u8; 10],
+        sel_x: @mutable [u8; 10],
+        oi: u32,
+        count: u32
+    ) -> u32
+        requires oi <= 40u32
+        terminates by 40u32 - oi
+        reaches none
+    {
+        transition (oi < 40u32) && (count < 10u32) {
+            false -> count,
+            true -> check_one(mem, ly, obj_h, sel_idx, sel_x, oi, count)
+        }
+    }
+
+    machine check_one(
+        mem: @|memory|::GbcMemory,
+        ly: u8,
+        obj_h: i32,
+        sel_idx: @mutable [u8; 10],
+        sel_x: @mutable [u8; 10],
+        oi: u32,
+        count: u32
+    ) -> u32
+        requires oi < 40u32 && count < 10u32
+        terminates by 40u32 - oi
+        reaches none
+    {
+        let base: u64 = (oi as u64) * 4u64;
+        let sy_raw: u8 = |memory|::read_slice_u8(@mem.oam[..], base);
+        let sx_raw: u8 = |memory|::read_slice_u8(@mem.oam[..], base +% 1u64);
+        let sy: i32 = (sy_raw as i32) -% 16i32;
+        let ly_i: i32 = ly as i32;
+        let next_count: u32 = match (ly_i >= sy) && (ly_i < (sy +% obj_h)) {
+            true -> {
+                sel_idx[count as u64] = oi as u8;
+                sel_x[count as u64] = sx_raw;
+                count + 1u32
+            },
+            false -> count
+        };
+        scan(mem, ly, obj_h, sel_idx, sel_x, oi + 1u32, next_count)
+    }
+}
+
+machine sort_sprites_dmg(
+    sel_idx: @mutable [u8; 10],
+    sel_x: @mutable [u8; 10],
+    count: u32
+)
+    requires count <= 10u32
+    reaches none
+{
+    match count > 1u32 {
+        true -> outer(sel_idx, sel_x, count, 1u32),
+        false -> {}
+    };
+
+    machine shift_down(
+        sel_idx: @mutable [u8; 10],
+        sel_x: @mutable [u8; 10],
+        j: u32,
+        key_x: u8
+    ) -> u32
+        requires j < 10u32
+        terminates by j
+        reaches none
+    {
+        transition j > 0u32 {
+            false -> j,
+            true -> shift_body(sel_idx, sel_x, j, key_x)
+        }
+    }
+
+    machine shift_body(
+        sel_idx: @mutable [u8; 10],
+        sel_x: @mutable [u8; 10],
+        j: u32,
+        key_x: u8
+    ) -> u32
+        requires j > 0u32 && j < 10u32
+        terminates by j
+        reaches none
+    {
+        let prev_x: u8 = sel_x[(j - 1u32) as u64];
+        let out: u32 = match prev_x > key_x {
+            true -> {
+                sel_idx[j as u64] = sel_idx[(j - 1u32) as u64];
+                sel_x[j as u64] = prev_x;
+                shift_down(sel_idx, sel_x, j - 1u32, key_x)
+            },
+            false -> j
+        };
+        out
+    }
+
+    machine outer(
+        sel_idx: @mutable [u8; 10],
+        sel_x: @mutable [u8; 10],
+        count: u32,
+        i: u32
+    )
+        requires count <= 10u32 && i <= count
+        terminates by count - i
+        reaches none
+    {
+        transition i < count {
+            false -> {},
+            true -> outer_body(sel_idx, sel_x, count, i)
+        }
+    }
+
+    machine outer_body(
+        sel_idx: @mutable [u8; 10],
+        sel_x: @mutable [u8; 10],
+        count: u32,
+        i: u32
+    )
+        requires count <= 10u32 && i < count
+        terminates by count - i
+        reaches none
+    {
+        let key_idx: u8 = sel_idx[i as u64];
+        let key_x: u8 = sel_x[i as u64];
+        let dst: u32 = shift_down(sel_idx, sel_x, i, key_x);
+        match dst < 10u32 {
+            true -> {
+                sel_idx[dst as u64] = key_idx;
+                sel_x[dst as u64] = key_x;
+            },
+            false -> {}
+        };
+        outer(sel_idx, sel_x, count, i + 1u32);
+    }
+}
+
+machine draw_sprite_pixels(
+    ppu: @PpuState,
+    mem: @|memory|::GbcMemory,
+    bg_color_idx: @[u8; 160],
+    bg_prio: @[bool8; 160],
+    obj_drawn: @mutable [bool8; 160],
+    line_rgb: @mutable [u16; 160],
+    sx: i32,
+    flags: u8,
+    obj_bank: u8,
+    data_off: u64
+)
+    reaches none
+{
+    let cgb: bool8 = ppu.cgb_mode;
+    let bg_master: bool8 = (ppu.lcdc & 0x01u8) != 0u8;
+    let x_flip: bool8 = (flags & 0x20u8) != 0u8;
+    let behind_bg: bool8 = (flags & 0x80u8) != 0u8;
+    let obj_pal: u8 = flags & 0x07u8;
+
+    step(ppu, mem, bg_color_idx, bg_prio, obj_drawn, line_rgb, sx, flags, obj_bank, data_off, cgb, bg_master, x_flip, behind_bg, obj_pal, 0u32);
+
+    machine step(
+        ppu: @PpuState,
+        mem: @|memory|::GbcMemory,
+        bg_color_idx: @[u8; 160],
+        bg_prio: @[bool8; 160],
+        obj_drawn: @mutable [bool8; 160],
+        line_rgb: @mutable [u16; 160],
+        sx: i32,
+        flags: u8,
+        obj_bank: u8,
+        data_off: u64,
+        cgb: bool8,
+        bg_master: bool8,
+        x_flip: bool8,
+        behind_bg: bool8,
+        obj_pal: u8,
+        px: u32
+    )
+        requires px <= 8u32
+        terminates by 8u32 - px
+        reaches none
+    {
+        transition px < 8u32 {
+            false -> {},
+            true -> body(ppu, mem, bg_color_idx, bg_prio, obj_drawn, line_rgb, sx, flags, obj_bank, data_off, cgb, bg_master, x_flip, behind_bg, obj_pal, px)
+        }
+    }
+
+    machine body(
+        ppu: @PpuState,
+        mem: @|memory|::GbcMemory,
+        bg_color_idx: @[u8; 160],
+        bg_prio: @[bool8; 160],
+        obj_drawn: @mutable [bool8; 160],
+        line_rgb: @mutable [u16; 160],
+        sx: i32,
+        flags: u8,
+        obj_bank: u8,
+        data_off: u64,
+        cgb: bool8,
+        bg_master: bool8,
+        x_flip: bool8,
+        behind_bg: bool8,
+        obj_pal: u8,
+        px: u32
+    )
+        requires px < 8u32
+        terminates by 8u32 - px
+        reaches none
+    {
+        let screen_x: i32 = sx +% (px as i32);
+        match (screen_x >= 0i32) && (screen_x < 160i32) {
+            true -> {
+                let ux: u64 = screen_x as u64;
+                let bit_idx: u8 = match x_flip {
+                    true -> px as u8,
+                    false -> 7u8 -% (px as u8)
+                };
+                let color_idx: u8 = decode_tile_pixel(@mem.vram[..], obj_bank, data_off, bit_idx);
+                match (color_idx != 0u8) && (!obj_drawn[ux]) {
+                    true -> {
+                        obj_drawn[ux] = true;
+                        let bg_opaque: bool8 = bg_color_idx[ux] != 0u8;
+                        let occluded: bool8 = match cgb {
+                            true -> bg_master && bg_opaque && (bg_prio[ux] || behind_bg),
+                            false -> bg_opaque && behind_bg
+                        };
+                        match !occluded {
+                            true -> {
+                                line_rgb[ux] = match cgb {
+                                    true -> read_cram_color(@mem.obj_cram[..], obj_pal, color_idx),
+                                    false -> {
+                                        let dmg_pal_idx: u8 = match (flags & 0x10u8) != 0u8 {
+                                            true -> 1u8,
+                                            false -> 0u8
+                                        };
+                                        let reg: u8 = match dmg_pal_idx == 1u8 {
+                                            true -> ppu.obp1,
+                                            false -> ppu.obp0
+                                        };
+                                        let shade: u8 = map_dmg_shade(reg, color_idx);
+                                        read_cram_color(@mem.obj_cram[..], dmg_pal_idx, shade)
+                                    }
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        step(ppu, mem, bg_color_idx, bg_prio, obj_drawn, line_rgb, sx, flags, obj_bank, data_off, cgb, bg_master, x_flip, behind_bg, obj_pal, px + 1u32);
+    }
+}
+
+machine draw_selected_sprites(
+    ppu: @PpuState,
+    mem: @|memory|::GbcMemory,
+    bg_color_idx: @[u8; 160],
+    bg_prio: @[bool8; 160],
+    obj_drawn: @mutable [bool8; 160],
+    line_rgb: @mutable [u16; 160],
+    sel_idx: @[u8; 10],
+    count: u32,
+    obj_h: i32
+)
+    requires count <= 10u32
+    reaches none
+{
+    step(ppu, mem, bg_color_idx, bg_prio, obj_drawn, line_rgb, sel_idx, count, obj_h, 0u32);
+
+    machine step(
+        ppu: @PpuState,
+        mem: @|memory|::GbcMemory,
+        bg_color_idx: @[u8; 160],
+        bg_prio: @[bool8; 160],
+        obj_drawn: @mutable [bool8; 160],
+        line_rgb: @mutable [u16; 160],
+        sel_idx: @[u8; 10],
+        count: u32,
+        obj_h: i32,
+        si: u32
+    )
+        requires count <= 10u32 && si <= count
+        terminates by count - si
+        reaches none
+    {
+        transition si < count {
+            false -> {},
+            true -> body(ppu, mem, bg_color_idx, bg_prio, obj_drawn, line_rgb, sel_idx, count, obj_h, si)
+        }
+    }
+
+    machine body(
+        ppu: @PpuState,
+        mem: @|memory|::GbcMemory,
+        bg_color_idx: @[u8; 160],
+        bg_prio: @[bool8; 160],
+        obj_drawn: @mutable [bool8; 160],
+        line_rgb: @mutable [u16; 160],
+        sel_idx: @[u8; 10],
+        count: u32,
+        obj_h: i32,
+        si: u32
+    )
+        requires count <= 10u32 && si < count
+        terminates by count - si
+        reaches none
+    {
+        let oam_slot: u64 = (sel_idx[si as u64] as u64) *% 4u64;
+        let sy_raw: u8 = |memory|::read_slice_u8(@mem.oam[..], oam_slot);
+        let sx_raw: u8 = |memory|::read_slice_u8(@mem.oam[..], oam_slot +% 1u64);
+        let tile_raw: u8 = |memory|::read_slice_u8(@mem.oam[..], oam_slot +% 2u64);
+        let flags: u8 = |memory|::read_slice_u8(@mem.oam[..], oam_slot +% 3u64);
+
+        let sy: i32 = (sy_raw as i32) -% 16i32;
+        let sx: i32 = (sx_raw as i32) -% 8i32;
+        let y_flip: bool8 = (flags & 0x40u8) != 0u8;
+        let obj_bank: u8 = match ppu.cgb_mode {
+            true -> (flags >> 3u8) & 0x01u8,
+            false -> 0u8
+        };
+        let row_raw: i32 = (ppu.ly as i32) -% sy;
+        let row_eff: u32 = match y_flip {
+            true -> (((obj_h -% 1i32) -% row_raw) & 0x0Fi32) as u32,
+            false -> (row_raw & 0x0Fi32) as u32
+        };
+        let tile_idx: u8 = match obj_h == 16i32 {
+            true -> (tile_raw & 0xFEu8) +% (((row_eff >> 3u32) & 1u32) as u8),
+            false -> tile_raw
+        };
+        let data_off: u64 = ((tile_idx as u64) *% 16u64) +% (((row_eff & 7u32) as u64) *% 2u64);
+        draw_sprite_pixels(ppu, mem, bg_color_idx, bg_prio, obj_drawn, line_rgb, sx, flags, obj_bank, data_off);
+        step(ppu, mem, bg_color_idx, bg_prio, obj_drawn, line_rgb, sel_idx, count, obj_h, si + 1u32);
+    }
+}
+
+machine flush_scanline(
+    mem: @mutable |memory|::GbcMemory,
+    fb_row: u64,
+    line_rgb: @[u16; 160]
+)
+    reaches none
+{
+    step(mem, fb_row, line_rgb, 0u64);
+
+    machine step(
+        mem: @mutable |memory|::GbcMemory,
+        fb_row: u64,
+        line_rgb: @[u16; 160],
+        fx: u64
+    )
+        requires fx <= 160u64
+        terminates by 160u64 - fx
+        reaches none
+    {
+        transition fx < 160u64 {
+            false -> {},
+            true -> body(mem, fb_row, line_rgb, fx)
+        }
+    }
+
+    machine body(
+        mem: @mutable |memory|::GbcMemory,
+        fb_row: u64,
+        line_rgb: @[u16; 160],
+        fx: u64
+    )
+        requires fx < 160u64
+        terminates by 160u64 - fx
+        reaches none
+    {
+        |memory|::write_slice_u16(@mutable mem.framebuffer[..], fb_row +% fx, line_rgb[fx]);
+        step(mem, fb_row, line_rgb, fx + 1u64);
+    }
+}
+
+machine render_scanline(
+    ppu: @mutable PpuState,
+    mem: @mutable |memory|::GbcMemory
+)
+    reaches none
+{
+    let fb_row: u64 = (ppu.ly as u64) * 160u64;
+    mutable bg_color_idx: [u8; 160];
+    mutable bg_prio: [bool8; 160];
+    mutable line_rgb: [u16; 160];
+
+    let win_used: bool8 = render_bg_pixels(ppu, mem, @mutable bg_color_idx, @mutable bg_prio, @mutable line_rgb);
+    match win_used {
+        true -> {
+            ppu.win_line = ppu.win_line +% 1u8;
+        },
+        false -> {}
+    };
+
+    let obj_enable: bool8 = (ppu.lcdc & 0x02u8) != 0u8;
+    match obj_enable {
+        true -> {
+            let obj_h: i32 = match (ppu.lcdc & 0x04u8) != 0u8 {
+                true -> 16i32,
+                false -> 8i32
+            };
+            mutable sel_idx: [u8; 10];
+            mutable sel_x: [u8; 10];
+            let raw_count: u32 = select_scanline_sprites(mem, ppu.ly, obj_h, @mutable sel_idx, @mutable sel_x);
+            let sel_count: u32 = match raw_count <= 10u32 {
+                true -> raw_count,
+                false -> 10u32
+            };
+            let dmg_obj_prio: bool8 = (!ppu.cgb_mode) || ((ppu.opri & 0x01u8) != 0u8);
+            match dmg_obj_prio {
+                true -> sort_sprites_dmg(@mutable sel_idx, @mutable sel_x, sel_count),
+                false -> {}
+            };
+            mutable obj_drawn: [bool8; 160];
+            draw_selected_sprites(ppu, mem, @bg_color_idx, @bg_prio, @mutable obj_drawn, @mutable line_rgb, @sel_idx, sel_count, obj_h);
+        },
+        false -> {}
+    };
+
+    flush_scanline(mem, fb_row, @line_rgb);
+}
+
+public machine ppu_step(
+    ppu: @mutable PpuState,
+    mem: @mutable |memory|::GbcMemory,
+    dots: u32
+) -> u8
+    reaches none
+{
+    let lcd_on: bool8 = (ppu.lcdc & 0x80u8) != 0u8;
+    transition !lcd_on {
+        true -> 0u8,
+        false -> advance(ppu, mem, dots, 0u8)
+    }
+
+    machine advance(
+        ppu: @mutable PpuState,
+        mem: @mutable |memory|::GbcMemory,
+        rem: u32,
+        events: u8
+    ) -> u8
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u32 {
+            true -> events,
+            false -> body(ppu, mem, rem, events)
+        }
+    }
+
+    machine body(
+        ppu: @mutable PpuState,
+        mem: @mutable |memory|::GbcMemory,
+        rem: u32,
+        events: u8
+    ) -> u8
+        requires rem > 0u32
+        terminates by rem
+        reaches none
+    {
+        let cur_dot: u16 = ppu.dot;
+        let target_dot: u16 = match ppu.ly < VISIBLE_LINES {
+            true ->
+                match {
+                    cur_dot < 80u16 -> 80u16,
+                    cur_dot < 252u16 -> 252u16,
+                    _ -> DOTS_PER_LINE
+                },
+            false -> DOTS_PER_LINE
+        };
+        let raw_to_target: u32 = match target_dot > cur_dot {
+            true -> (target_dot - cur_dot) as u32,
+            false -> 1u32
+        };
+        let step_d: u32 = match rem < raw_to_target {
+            true -> rem,
+            false -> raw_to_target
+        };
+        ppu.dot = ppu.dot +% ((step_d & 0xFFFFu32) as u16);
+        mutable ev: u8 = events;
+
+        match ppu.ly < VISIBLE_LINES {
+            true -> {
+                match (ppu.dot == 80u16) && (ppu.mode == MODE_OAM) {
+                    true -> {
+                        ppu.mode = MODE_DRAW;
+                        ev = ev | ppu_update_stat_irq(ppu);
+                    },
+                    false -> {}
+                };
+                match (ppu.dot == 252u16) && (ppu.mode == MODE_DRAW) {
+                    true -> {
+                        render_scanline(ppu, mem);
+                        ppu.mode = MODE_HBLANK;
+                        ev = ev | PPU_EVT_ENTER_HBLANK;
+                        ev = ev | ppu_update_stat_irq(ppu);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+
+        match ppu.dot >= DOTS_PER_LINE {
+            true -> {
+                ppu.dot = ppu.dot -% DOTS_PER_LINE;
+                ppu.ly = ppu.ly +% 1u8;
+                match ppu.ly == VISIBLE_LINES {
+                    true -> {
+                        ppu.mode = MODE_VBLANK;
+                        ppu.frame_count = ppu.frame_count +% 1u64;
+                        ppu.vblank_irq_count = ppu.vblank_irq_count +% 1u64;
+                        ppu.frame_ready = true;
+                        ev = ev | PPU_EVT_VBLANK_IRQ | PPU_EVT_FRAME_DONE;
+                    },
+                    false -> {
+                        match ppu.ly >= TOTAL_LINES {
+                            true -> {
+                                ppu.ly = 0u8;
+                                ppu.win_line = 0u8;
+                                ppu.mode = MODE_OAM;
+                            },
+                            false -> {
+                                match ppu.ly < VISIBLE_LINES {
+                                    true -> {
+                                        ppu.mode = MODE_OAM;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    }
+                };
+                ev = ev | ppu_update_stat_irq(ppu);
+            },
+            false -> {}
+        };
+
+        advance(ppu, mem, rem - step_d, ev)
+    }
+}
+
+public machine framebuffer_hash(
+    mem: @|memory|::GbcMemory
+) -> u64
+    reaches none
+{
+    step(mem, 0u64, 0xCBF2_9CE4_8422_2325u64)
+
+    machine step(
+        mem: @|memory|::GbcMemory,
+        i: u64,
+        h: u64
+    ) -> u64
+        requires i <= |memory|::FRAMEBUFFER_PIXELS
+        terminates by |memory|::FRAMEBUFFER_PIXELS - i
+        reaches none
+    {
+        transition i < |memory|::FRAMEBUFFER_PIXELS {
+            false -> h,
+            true -> body(mem, i, h)
+        }
+    }
+
+    machine body(
+        mem: @|memory|::GbcMemory,
+        i: u64,
+        h: u64
+    ) -> u64
+        requires i < |memory|::FRAMEBUFFER_PIXELS
+        terminates by |memory|::FRAMEBUFFER_PIXELS - i
+        reaches none
+    {
+        let px: u16 = |memory|::read_slice_u16(@mem.framebuffer[..], i);
+        let h1: u64 = (h ^ ((px & 0xFFu16) as u64)) *% 0x0000_0100_0000_01B3u64;
+        let h2: u64 = (h1 ^ (((px >> 8u16) & 0xFFu16) as u64)) *% 0x0000_0100_0000_01B3u64;
+        step(mem, i + 1u64, h2)
+    }
+}

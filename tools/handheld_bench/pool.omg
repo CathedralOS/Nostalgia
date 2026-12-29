@@ -1,0 +1,511 @@
+// Multi-core worker pool built directly on `{system}/worker_pool`
+// (`WorkerPoolState`, `hardware_concurrency`, `initialize`, `wait_idle`,
+// `shutdown_and_join`) and `{system}/wait_wake` (`AtomicWaitWake`).
+//
+// Each resident OS worker thread is spawned with a 4 MiB stack and owns a
+// persistent Tier-1 `GbaExecutionCache`, while all 128 console RAM/state arrays
+// reside in OS virtual memory pages (`pages::allocate_zeroed`).
+
+use {nostalgia_gba_core}/memory_map.omg;
+use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
+use {omega}/language/core/memory/unsafe.omg as native_borrow;
+use {system}/thread/thread.omg;
+use {system}/wait_wake/wait_wake.omg as system_wait_wake;
+use {system}/worker_pool/worker_pool.omg;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+
+const WORKER_STACK_BYTES: u64 = 4_194_304u64;
+
+public boundary trait BenchWorkerTask {
+    machine run(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        ticket: u64,
+        task_arg: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        terminates?;
+}
+
+public boundary trait BenchThreadEntry {
+    machine run(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u64
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?;
+}
+
+public boundary trait BenchThreadIo {
+    machine pthread_attr_init(
+        attr: @mutable [u64; 16]
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_attr_setstacksize(
+        attr: @mutable [u64; 16],
+        stack_size: u64
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_attr_destroy(
+        attr: @mutable [u64; 16]
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_create<const Entry: BenchThreadEntry::run>(
+        thread_out: @mutable u64,
+        attributes: @[u64; 16],
+        native callback start_routine from Entry,
+        argument: @|pool_state|::WorkerPoolState
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+}
+
+public machine hardware_concurrency(
+) -> u64
+    reaches |core_wait|::WaitWake
+{
+    |worker_pool|::hardware_concurrency()
+}
+
+public machine initialize(
+    pool: @mutable |pool_state|::WorkerPoolState
+)
+    reaches none
+{
+    |worker_pool|::initialize(pool);
+}
+
+public machine shutdown_and_join(
+    pool: @|pool_state|::WorkerPoolState,
+    handles: |pool_state|::WorkerPoolHandles
+)
+    reaches |core_wait|::WaitWake
+    blocks?
+    terminates?
+{
+    blocks? |worker_pool|::shutdown_and_join(pool, move handles);
+}
+
+machine mark_worker_state(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_id: u64,
+    new_state: u64
+)
+    reaches none
+{
+    transition worker_id < 64u64 {
+        true -> write(pool, worker_id, new_state),
+        false -> {}
+    }
+
+    machine write(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        new_state: u64
+    )
+        requires worker_id < 64u64
+        reaches none
+    {
+        let slot: @|pool_state|::WorkerSlot = @pool.slots[worker_id];
+        slot.state.store(new_state, Publish);
+    }
+}
+
+machine record_completed(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_id: u64
+)
+    reaches none
+{
+    transition worker_id < 64u64 {
+        true -> bump(pool, worker_id),
+        false -> {}
+    }
+
+    machine bump(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64
+    )
+        requires worker_id < 64u64
+        reaches none
+    {
+        let slot: @|pool_state|::WorkerSlot = @pool.slots[worker_id];
+        let _prev: u64 = slot.completed.fetch_add(1u64, NoOrdering);
+    }
+}
+
+public BenchWorkerEntry satisfies BenchThreadEntry {
+    machine run(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u64
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        _ = |thread|::set_current_thread_high_priority();
+        mutable worker_cache: |memory_map|::GbaExecutionCache = |memory_map|::create_execution_cache();
+        blocks? run_task_loop(pool, @mutable worker_cache);
+        0u64
+    }
+}
+
+machine run_task_loop(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_cache: @mutable |memory_map|::GbaExecutionCache
+)
+    reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+    blocks?
+    terminates?
+{
+    let worker_id: u64 = pool.next_worker_id.fetch_add(1u64, ReceivePublish);
+    mark_worker_state(pool, worker_id, 1u64);
+    let _started: u64 = pool.started_workers.fetch_add(1u64, ReceivePublish);
+    let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.started_workers);
+    blocks? await_epoch(pool, worker_id, 0u64, worker_cache);
+
+    machine await_epoch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        seen_epoch: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let current_epoch: u64 = pool.epoch.load(Receive);
+        transition current_epoch == seen_epoch {
+            true -> blocks? check_shutdown_or_park(pool, worker_id, seen_epoch, worker_cache),
+            false -> blocks? check_shutdown_or_run(pool, worker_id, current_epoch, worker_cache)
+        }
+    }
+
+    machine check_shutdown_or_park(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        seen_epoch: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> mark_worker_state(pool, worker_id, 2u64),
+            false -> blocks? park_on_epoch(pool, worker_id, seen_epoch, worker_cache)
+        }
+    }
+
+    machine park_on_epoch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        seen_epoch: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        blocks? await_epoch(pool, worker_id, seen_epoch, worker_cache);
+    }
+
+    machine check_shutdown_or_run(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        current_epoch: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition stopping != 0u64 {
+            true -> mark_worker_state(pool, worker_id, 2u64),
+            false -> blocks? run_batch(pool, worker_id, current_epoch, worker_cache)
+        }
+    }
+
+    machine run_batch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        current_epoch: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let limit: u64 = pool.ticket_limit.load(Receive);
+        let argument: u64 = pool.task_arg.load(Receive);
+        blocks? claim_tickets(pool, worker_id, current_epoch, limit, argument, worker_cache);
+    }
+
+    machine claim_tickets(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        current_epoch: u64,
+        limit: u64,
+        argument: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let ticket: u64 = pool.next_ticket.fetch_add(1u64, ReceivePublish);
+        transition ticket < limit {
+            true -> blocks? do_ticket(pool, worker_id, current_epoch, limit, argument, ticket, worker_cache),
+            false -> blocks? finish_batch(pool, worker_id, current_epoch, worker_cache)
+        }
+    }
+
+    machine do_ticket(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        current_epoch: u64,
+        limit: u64,
+        argument: u64,
+        ticket: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        BenchWorkerTask::run(pool, worker_id, ticket, argument, worker_cache);
+        record_completed(pool, worker_id);
+        blocks? claim_tickets(pool, worker_id, current_epoch, limit, argument, worker_cache);
+    }
+
+    machine finish_batch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        current_epoch: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let previous_active: u64 = pool.active_workers.fetch_sub(1u64, ReceivePublish);
+        transition previous_active == 1u64 {
+            true -> blocks? wake_coordinator(pool, worker_id, current_epoch, worker_cache),
+            false -> blocks? await_epoch(pool, worker_id, current_epoch, worker_cache)
+        }
+    }
+
+    machine wake_coordinator(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        current_epoch: u64,
+        worker_cache: @mutable |memory_map|::GbaExecutionCache
+    )
+        reaches |core_wait|::WaitWake + |native_borrow|::RawMemoryRead + |native_borrow|::RawMemoryWrite
+        blocks?
+        terminates?
+    {
+        let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_one(@pool.active_workers);
+        blocks? await_epoch(pool, worker_id, current_epoch, worker_cache);
+    }
+}
+
+public machine start_tasks(
+    pool: @|pool_state|::WorkerPoolState,
+    requested_workers: u64
+) -> |pool_state|::WorkerPoolHandles
+    reaches |core_wait|::WaitWake
+    blocks?
+    terminates?
+{
+    let target_count: u64 = clamp_workers(requested_workers);
+    mutable out: |pool_state|::WorkerPoolHandles;
+    zero_handles(@mutable out, 0u64, 64u64);
+    out.worker_count = 0u64;
+    mutable attr: [u64; 16] = [
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64
+    ];
+    _ = BenchThreadIo::pthread_attr_init(@mutable attr);
+    _ = BenchThreadIo::pthread_attr_setstacksize(@mutable attr, WORKER_STACK_BYTES);
+    let started: u64 = spawn_loop(pool, @attr, @mutable out, 0u64, target_count);
+    _ = BenchThreadIo::pthread_attr_destroy(@mutable attr);
+    out.worker_count = started;
+    blocks? wait_started(pool, started);
+    out
+
+    machine clamp_workers(
+        count: u64
+    ) -> u64
+        ensures result >= 1u64 && result <= 64u64
+        reaches none
+    {
+        transition count == 0u64 {
+            true -> 1u64,
+            false -> clamp_upper(count)
+        }
+    }
+
+    machine clamp_upper(
+        count: u64
+    ) -> u64
+        requires count >= 1u64
+        ensures result >= 1u64 && result <= 64u64
+        reaches none
+    {
+        transition count > 64u64 {
+            true -> 64u64,
+            false -> count
+        }
+    }
+
+    machine zero_handles(
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64
+    )
+        requires index <= 64u64, remaining <= 64u64, index + remaining == 64u64
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 {
+            true -> zero_one(output, index, remaining),
+            false -> {}
+        }
+    }
+
+    machine zero_one(
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64
+    )
+        requires index < 64u64, remaining <= 64u64, remaining > 0u64, index + remaining == 64u64
+        terminates by remaining
+        reaches none
+    {
+        output.handles[index] = 0u64;
+        zero_handles(output, index + 1u64, remaining - 1u64);
+    }
+
+    machine spawn_loop(
+        pool: @|pool_state|::WorkerPoolState,
+        attr: @[u64; 16],
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64
+    ) -> u64
+        requires index <= 64u64, remaining <= 64u64
+        terminates by remaining
+        reaches |core_wait|::WaitWake
+    {
+        transition remaining > 0u64 && index < 64u64 {
+            true -> spawn_one(pool, attr, output, index, remaining),
+            false -> index
+        }
+    }
+
+    machine spawn_one(
+        pool: @|pool_state|::WorkerPoolState,
+        attr: @[u64; 16],
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64
+    ) -> u64
+        requires index < 64u64, remaining <= 64u64, remaining > 0u64
+        terminates by remaining
+        reaches |core_wait|::WaitWake
+    {
+        mutable handle: u64 = 0u64;
+        let status: i32 = BenchThreadIo::pthread_create::<BenchWorkerEntry::run>(@mutable handle, attr, pool);
+        let ok: bool8 = (status == 0i32) && (handle != 0u64);
+        transition ok {
+            false -> index,
+            true -> store_and_next(pool, attr, output, index, remaining, handle)
+        }
+    }
+
+    machine store_and_next(
+        pool: @|pool_state|::WorkerPoolState,
+        attr: @[u64; 16],
+        output: @mutable |pool_state|::WorkerPoolHandles,
+        index: u64,
+        remaining: u64,
+        handle: u64
+    ) -> u64
+        requires index < 64u64, remaining <= 64u64, remaining > 0u64
+        terminates by remaining
+        reaches |core_wait|::WaitWake
+    {
+        output.handles[index] = handle;
+        spawn_loop(pool, attr, output, index + 1u64, remaining - 1u64)
+    }
+
+    machine wait_started(
+        pool: @|pool_state|::WorkerPoolState,
+        expected: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let seen: u64 = pool.started_workers.load(Receive);
+        transition seen >= expected {
+            true -> {},
+            false -> blocks? park_started(pool, expected, seen)
+        }
+    }
+
+    machine park_started(
+        pool: @|pool_state|::WorkerPoolState,
+        expected: u64,
+        seen: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        let _outcome: |core_wait|::WaitOutcome = blocks? |system_wait_wake|::AtomicWaitWake::wait(@pool.started_workers, seen);
+        blocks? wait_started(pool, expected);
+    }
+}
+
+public machine dispatch_tasks(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64,
+    ticket_count: u64,
+    task_arg: u64
+)
+    reaches |core_wait|::WaitWake
+    blocks?
+    terminates?
+{
+    transition worker_count == 0u64 || ticket_count == 0u64 {
+        true -> {},
+        false -> blocks? run_batch(pool, worker_count, ticket_count, task_arg)
+    }
+
+    machine run_batch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        ticket_count: u64,
+        task_argument: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+        terminates?
+    {
+        blocks? |worker_pool|::wait_idle(pool);
+        pool.task_kind.store(2u64, Publish);
+        pool.task_arg.store(task_argument, Publish);
+        pool.next_ticket.store(0u64, Publish);
+        pool.ticket_limit.store(ticket_count, Publish);
+        pool.active_workers.store(worker_count, Publish);
+        let _previous_epoch: u64 = pool.epoch.fetch_add(1u64, ReceivePublish);
+        let _woke: |core_wait|::WakeCount = |system_wait_wake|::AtomicWaitWake::wake_all(@pool.epoch);
+        blocks? |worker_pool|::wait_idle(pool);
+    }
+}

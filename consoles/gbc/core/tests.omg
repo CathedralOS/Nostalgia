@@ -1,0 +1,656 @@
+// Comprehensive Psi == Native hardware verification suite for `atlantis_core_gbc`:
+//   1. Clean-room 32 KiB CGB demo ROM boot, multi-color RGB555 rendering,
+//      VBlank IRQ, live audio, and interactive D-pad/A button response
+//   2. CGB double-speed (`KEY1` + `STOP`), `SVBK` WRAM banks 1..7, `VBK` VRAM banks 0..1
+//   3. CGB General-Purpose DMA (GDMA) and HBlank DMA (HDMA, 16 bytes/scanline)
+//   4. MBC1, MBC3 (+ RTC rollover & latch), and MBC5 cartridge banking
+//   5. Timers (`DIV`/`TIMA`/`TMA`/`TAC`), Joypad (`P1`), Serial (`SB`/`SC`),
+//      CGB Infrared (`RP`), and 4-channel APU synthesis
+//   6. Hardware perturbations (cartridge hot-unplug/reinsert, audio volume mute)
+//      and bit-exact determinism (`framebuffer_hash` & `audio_hash`).
+
+use {silicon_sm83}/bus.omg as sm83_bus;
+use apu.omg;
+use console.omg;
+use demo_rom.omg;
+use memory.omg;
+use ppu.omg;
+use timers_io.omg;
+
+public trait CoreGbcTests {
+    machine run()
+        crashes? Trap;
+}
+
+data SmallTestRom {
+    bytes: [u8; 32768];
+}
+
+data BankedTestRom {
+    bytes: [u8; 65536];
+}
+
+machine assert_ok(
+    cond: bool8
+)
+    crashes? Trap
+{
+    match cond {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+machine write_header_cgb(
+    rom: @mutable [u8],
+    cart_type: u8,
+    rom_size_code: u8,
+    ram_size_code: u8
+)
+    reaches none
+{
+    |memory|::write_slice_u8(rom, 0x0100u64, 0x00u8);
+    |memory|::write_slice_u8(rom, 0x0101u64, 0xC3u8);
+    |memory|::write_slice_u8(rom, 0x0102u64, 0x50u8);
+    |memory|::write_slice_u8(rom, 0x0103u64, 0x01u8);
+    |memory|::write_slice_u8(rom, 0x0143u64, 0xC0u8);
+    |memory|::write_slice_u8(rom, 0x0147u64, cart_type);
+    |memory|::write_slice_u8(rom, 0x0148u64, rom_size_code);
+    |memory|::write_slice_u8(rom, 0x0149u64, ram_size_code);
+}
+
+machine copy_prog(
+    rom: @mutable [u8],
+    dst: u64,
+    src: @[u8],
+    i: u64
+)
+    requires i <= src.length
+    terminates by src.length - i
+    reaches none
+{
+    transition i < src.length {
+        false -> {},
+        true -> body(rom, dst, src, i)
+    }
+
+    machine body(
+        rom: @mutable [u8],
+        dst: u64,
+        src: @[u8],
+        i: u64
+    )
+        requires i < src.length
+        terminates by src.length - i
+        reaches none
+    {
+        |memory|::write_slice_u8(rom, dst +% i, src[i]);
+        copy_prog(rom, dst, src, i + 1u64);
+    }
+}
+
+machine compute_checksum(
+    rom: @[u8],
+    ha: u64,
+    csum: u8
+) -> u8
+    requires ha <= 0x014Du64
+    terminates by 0x014Du64 - ha
+    reaches none
+{
+    transition ha <= 0x014Cu64 {
+        false -> csum,
+        true -> body(rom, ha, csum)
+    }
+
+    machine body(
+        rom: @[u8],
+        ha: u64,
+        csum: u8
+    ) -> u8
+        requires ha <= 0x014Cu64
+        terminates by 0x014Du64 - ha
+        reaches none
+    {
+        let b: u8 = |memory|::read_slice_u8(rom, ha);
+        compute_checksum(rom, ha + 1u64, csum -% b -% 1u8)
+    }
+}
+
+machine contains_color(
+    seen: @[u16; 32],
+    count: u32,
+    px: u16,
+    j: u32
+) -> bool8
+    requires count <= 32u32 && j <= count
+    terminates by count - j
+    reaches none
+{
+    transition j < count {
+        false -> false,
+        true -> check_one(seen, count, px, j)
+    }
+
+    machine check_one(
+        seen: @[u16; 32],
+        count: u32,
+        px: u16,
+        j: u32
+    ) -> bool8
+        requires count <= 32u32 && j < count
+        terminates by count - j
+        reaches none
+    {
+        transition seen[j as u64] == px {
+            true -> true,
+            false -> contains_color(seen, count, px, j + 1u32)
+        }
+    }
+}
+
+machine count_distinct_colors(
+    mem: @|memory|::GbcMemory
+) -> u32
+    reaches none
+{
+    mutable seen: [u16; 32];
+    scan(mem, @mutable seen, 0u64, 0u32)
+
+    machine scan(
+        mem: @|memory|::GbcMemory,
+        seen: @mutable [u16; 32],
+        i: u64,
+        count: u32
+    ) -> u32
+        requires i <= |memory|::FRAMEBUFFER_PIXELS && count <= 32u32
+        terminates by |memory|::FRAMEBUFFER_PIXELS - i
+        reaches none
+    {
+        transition (i < |memory|::FRAMEBUFFER_PIXELS) && (count < 32u32) {
+            false -> count,
+            true -> body(mem, seen, i, count)
+        }
+    }
+
+    machine body(
+        mem: @|memory|::GbcMemory,
+        seen: @mutable [u16; 32],
+        i: u64,
+        count: u32
+    ) -> u32
+        requires i < |memory|::FRAMEBUFFER_PIXELS && count < 32u32
+        terminates by |memory|::FRAMEBUFFER_PIXELS - i
+        reaches none
+    {
+        let px: u16 = |memory|::read_slice_u16(@mem.framebuffer[..], i);
+        let next_count: u32 = match contains_color(seen, count, px, 0u32) {
+            true -> count,
+            false -> {
+                seen[count as u64] = px;
+                count + 1u32
+            }
+        };
+        let next_i: u64 = match i + 7u64 < |memory|::FRAMEBUFFER_PIXELS {
+            true -> i + 7u64,
+            false -> |memory|::FRAMEBUFFER_PIXELS
+        };
+        scan(mem, seen, next_i, next_count)
+    }
+}
+
+machine has_nonzero_audio(
+    mem: @|memory|::GbcMemory,
+    limit: u64,
+    i: u64
+) -> bool8
+    requires i <= limit
+    terminates by limit - i
+    reaches none
+{
+    transition i < limit {
+        false -> false,
+        true -> check_one(mem, limit, i)
+    }
+
+    machine check_one(
+        mem: @|memory|::GbcMemory,
+        limit: u64,
+        i: u64
+    ) -> bool8
+        requires i < limit
+        terminates by limit - i
+        reaches none
+    {
+        let s: i16 = |memory|::read_slice_i16(@mem.audio_pcm[..], i);
+        transition s != 0i16 {
+            true -> true,
+            false -> has_nonzero_audio(mem, limit, i + 1u64)
+        }
+    }
+}
+
+machine run_frames(
+    con: @mutable |console|::GbcConsole,
+    mem: @mutable |memory|::GbcMemory,
+    rom: @[u8],
+    rem: u32
+)
+    terminates by rem
+    crashes? Trap
+{
+    transition rem == 0u32 {
+        true -> {},
+        false -> body(con, mem, rom, rem)
+    }
+
+    machine body(
+        con: @mutable |console|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        rem: u32
+    )
+        requires rem > 0u32
+        terminates by rem
+        crashes? Trap
+    {
+        let dots: u64 = |console|::step_frame(con, mem, rom);
+        assert_ok(dots >= (|ppu|::DOTS_PER_FRAME as u64));
+        run_frames(con, mem, rom, rem - 1u32);
+    }
+}
+
+machine run_until_wram_eq(
+    con: @mutable |console|::GbcConsole,
+    mem: @mutable |memory|::GbcMemory,
+    rom: @[u8],
+    wram_off: u64,
+    target: u8,
+    rem: u32
+)
+    terminates by rem
+    reaches none
+{
+    transition rem == 0u32 {
+        true -> {},
+        false -> body(con, mem, rom, wram_off, target, rem)
+    }
+
+    machine body(
+        con: @mutable |console|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        wram_off: u64,
+        target: u8,
+        rem: u32
+    )
+        requires rem > 0u32
+        terminates by rem
+        reaches none
+    {
+        _ = |console|::step_instruction(con, mem, rom);
+        let v: u8 = |memory|::read_slice_u8(@mem.wram[..], wram_off);
+        transition v == target {
+            true -> {},
+            false -> run_until_wram_eq(con, mem, rom, wram_off, target, rem - 1u32)
+        }
+    }
+}
+
+machine verify_vram_pattern(
+    mem: @|memory|::GbcMemory,
+    i: u64
+)
+    requires i <= 64u64
+    terminates by 64u64 - i
+    crashes? Trap
+{
+    transition i < 64u64 {
+        false -> {},
+        true -> body(mem, i)
+    }
+
+    machine body(
+        mem: @|memory|::GbcMemory,
+        i: u64
+    )
+        requires i < 64u64
+        terminates by 64u64 - i
+        crashes? Trap
+    {
+        let expected: u8 = (0x10u64 +% i) as u8;
+        assert_ok(|memory|::read_slice_u8(@mem.vram[..], 0x0100u64 +% i) == expected);
+        assert_ok(|memory|::read_slice_u8(@mem.vram[..], 0x0200u64 +% i) == expected);
+        verify_vram_pattern(mem, i + 1u64);
+    }
+}
+
+machine step_serial_cycles(
+    io: @mutable |timers_io|::TimersIoState,
+    rem: u32,
+    acc: u8
+) -> u8
+    terminates by rem
+    reaches none
+{
+    transition rem == 0u32 {
+        true -> acc,
+        false -> body(io, rem, acc)
+    }
+
+    machine body(
+        io: @mutable |timers_io|::TimersIoState,
+        rem: u32,
+        acc: u8
+    ) -> u8
+        requires rem > 0u32
+        terminates by rem
+        reaches none
+    {
+        let irq: u8 = |timers_io|::io_step_cpu_cycles(io, 4u32, true);
+        step_serial_cycles(io, rem - 1u32, acc | irq)
+    }
+}
+
+// Test 1: Clean-room 32 KiB CGB demo ROM boot, multi-palette RGB555 rendering,
+// VBlank IRQ, audio output, and interactive D-pad/A input response.
+machine test_clean_room_demo_rom_boots_and_renders_cgb_color()
+    satisfies CoreGbcTests::run
+{
+    mutable rom_store: SmallTestRom;
+    let built: u64 = |demo_rom|::build_demo_rom(@mutable rom_store.bytes[..]);
+    assert_ok(built == |demo_rom|::DEMO_ROM_BYTES);
+    assert_ok(|memory|::read_slice_u8(@rom_store.bytes[..], 0x0143u64) == 0xC0u8);
+
+    let csum: u8 = compute_checksum(@rom_store.bytes[..], 0x0134u64, 0u8);
+    assert_ok(|memory|::read_slice_u8(@rom_store.bytes[..], 0x014Du64) == csum);
+
+    mutable mem: |memory|::GbcMemory;
+    mutable con: |console|::GbcConsole;
+    |console|::boot_cgb(@mutable con, @mutable mem, @rom_store.bytes[..]);
+    assert_ok(con.cgb_mode);
+    assert_ok(con.cpu.a == 0x11u8);
+
+    run_frames(@mutable con, @mutable mem, @rom_store.bytes[..], 4u32);
+
+    assert_ok(con.ppu.vblank_irq_count >= 3u64);
+    assert_ok(count_distinct_colors(@mem) >= 12u32);
+    assert_ok(has_nonzero_audio(@mem, con.apu.pcm_write_pos as u64, 0u64));
+
+    let hash_before: u64 = |console|::framebuffer_hash(@mem);
+    assert_ok(hash_before != 0u64);
+    let oam_x_before: u8 = |memory|::read_slice_u8(@mem.oam[..], 1u64);
+    assert_ok(oam_x_before == 84u8);
+
+    // Press D-pad Right + A button -> verify sprite moves right, palette cycles, framebuffer changes
+    |console|::set_keypad(@mutable con, |console|::KEY_RIGHT | |console|::KEY_A);
+    run_frames(@mutable con, @mutable mem, @rom_store.bytes[..], 2u32);
+
+    let oam_x_after: u8 = |memory|::read_slice_u8(@mem.oam[..], 1u64);
+    let oam_attr_after: u8 = |memory|::read_slice_u8(@mem.oam[..], 3u64);
+    let hash_after: u64 = |console|::framebuffer_hash(@mem);
+    assert_ok(oam_x_after > oam_x_before);
+    assert_ok((oam_attr_after & 0x03u8) == 1u8);
+    assert_ok(hash_after != hash_before);
+}
+
+// Test 2: CGB double-speed (`KEY1` + `STOP`), `SVBK` WRAM banks 1..7, `VBK` VRAM banks 0..1.
+machine test_cgb_double_speed_and_wram_vram_banking()
+    satisfies CoreGbcTests::run
+{
+    mutable rom_store: SmallTestRom;
+    write_header_cgb(@mutable rom_store.bytes[..], 0x00u8, 0x00u8, 0x00u8);
+
+    let prog: [u8; 80] = [
+        0x06u8, 0x01u8, 0x21u8, 0x00u8, 0xD0u8, 0x78u8, 0xE0u8, 0x70u8, 0xF6u8, 0xA0u8, 0x77u8, 0x04u8, 0x78u8, 0xFEu8, 0x08u8, 0x20u8, 0xF4u8, 0xAFu8, 0xE0u8,
+        0x4Fu8, 0x3Eu8, 0x33u8, 0xEAu8, 0x00u8, 0x80u8, 0x3Eu8, 0x01u8, 0xE0u8, 0x4Fu8, 0x3Eu8, 0xCCu8, 0xEAu8, 0x00u8, 0x80u8, 0x3Eu8, 0x01u8, 0xE0u8, 0x4Du8,
+        0x10u8, 0x00u8, 0xF0u8, 0x4Du8, 0x47u8, 0xAFu8, 0xE0u8, 0x4Fu8, 0xFAu8, 0x00u8, 0x80u8, 0x4Fu8, 0x3Eu8, 0x01u8, 0xE0u8, 0x4Fu8, 0xFAu8, 0x00u8, 0x80u8,
+        0x57u8, 0x3Eu8, 0x07u8, 0xE0u8, 0x70u8, 0xFAu8, 0x00u8, 0xD0u8, 0x5Fu8, 0xAFu8, 0xE0u8, 0x70u8, 0xFAu8, 0x00u8, 0xD0u8, 0x67u8, 0x3Eu8, 0x5Au8, 0xEAu8,
+        0x00u8, 0xC0u8, 0x18u8, 0xFEu8
+    ];
+    copy_prog(@mutable rom_store.bytes[..], 0x0150u64, @prog[..], 0u64);
+
+    mutable mem: |memory|::GbcMemory;
+    mutable con: |console|::GbcConsole;
+    |console|::boot_cgb(@mutable con, @mutable mem, @rom_store.bytes[..]);
+    assert_ok(!con.io.double_speed);
+
+    run_until_wram_eq(@mutable con, @mutable mem, @rom_store.bytes[..], 0u64, 0x5Au8, 300u32);
+
+    assert_ok(|memory|::read_slice_u8(@mem.wram[..], 0u64) == 0x5Au8);
+    assert_ok(con.io.double_speed);
+    assert_ok(!con.cpu.stopped);
+    assert_ok((con.cpu.b & 0x81u8) == 0x80u8);
+    assert_ok(con.cpu.c == 0x33u8);
+    assert_ok(con.cpu.d == 0xCCu8);
+    assert_ok(con.cpu.e == 0xA7u8);
+    assert_ok(con.cpu.h == 0xA1u8);
+
+    // Verify 2 dots per M-cycle in double-speed mode
+    let dots_before: u64 = con.total_dots;
+    let m_before: u64 = con.total_m_cycles;
+    let m_step: u32 = |console|::step_instruction(@mutable con, @mutable mem, @rom_store.bytes[..]);
+    assert_ok((con.total_m_cycles -% m_before) == (m_step as u64));
+    assert_ok((con.total_dots -% dots_before) == ((m_step as u64) * 2u64));
+}
+
+// Test 3: CGB General-Purpose DMA (GDMA) and HBlank DMA (HDMA, 16 bytes/HBlank).
+machine test_cgb_gdma_and_hdma()
+    satisfies CoreGbcTests::run
+{
+    mutable rom_store: SmallTestRom;
+    write_header_cgb(@mutable rom_store.bytes[..], 0x00u8, 0x00u8, 0x00u8);
+
+    let prog: [u8; 67] = [
+        0x21u8, 0x00u8, 0xC0u8, 0x06u8, 64u8, 0x3Eu8, 0x10u8, 0x22u8, 0x3Cu8, 0x05u8, 0x20u8, 0xFBu8, 0x3Eu8, 0xC0u8, 0xE0u8, 0x51u8, 0xAFu8, 0xE0u8, 0x52u8,
+        0x3Eu8, 0x01u8, 0xE0u8, 0x53u8, 0xAFu8, 0xE0u8, 0x54u8, 0x3Eu8, 0x03u8, 0xE0u8, 0x55u8, 0xF0u8, 0x55u8, 0x47u8, 0x3Eu8, 0xC0u8, 0xE0u8, 0x51u8, 0xAFu8,
+        0xE0u8, 0x52u8, 0x3Eu8, 0x02u8, 0xE0u8, 0x53u8, 0xAFu8, 0xE0u8, 0x54u8, 0x3Eu8, 0x83u8, 0xE0u8, 0x55u8, 0xF0u8, 0x55u8, 0x4Fu8, 0xF0u8, 0x55u8, 0xFEu8,
+        0xFFu8, 0x20u8, 0xFAu8, 0x3Eu8, 0x77u8, 0xEAu8, 0x00u8, 0xC1u8, 0x18u8, 0xFEu8
+    ];
+    copy_prog(@mutable rom_store.bytes[..], 0x0150u64, @prog[..], 0u64);
+
+    mutable mem: |memory|::GbcMemory;
+    mutable con: |console|::GbcConsole;
+    |console|::boot_cgb(@mutable con, @mutable mem, @rom_store.bytes[..]);
+
+    run_until_wram_eq(@mutable con, @mutable mem, @rom_store.bytes[..], 0x0100u64, 0x77u8, 1000u32);
+
+    assert_ok(|memory|::read_slice_u8(@mem.wram[..], 0x0100u64) == 0x77u8);
+    assert_ok(con.cpu.b == 0xFFu8);
+    assert_ok((con.cpu.c & 0x80u8) == 0x00u8);
+    assert_ok(!con.io.hdma_active);
+    verify_vram_pattern(@mem, 0u64);
+}
+
+// Test 4: MBC1, MBC3 (+ RTC rollover & latch), and MBC5 cartridge banking.
+machine test_mbc1_mbc3_rtc_and_mbc5_banking()
+    satisfies CoreGbcTests::run
+{
+    mutable rom_store: BankedTestRom;
+    |memory|::write_slice_u8(@mutable rom_store.bytes[..], 0x0000u64, 0xB0u8);
+    |memory|::write_slice_u8(@mutable rom_store.bytes[..], 0x4000u64, 0xB1u8);
+    |memory|::write_slice_u8(@mutable rom_store.bytes[..], 0x8000u64, 0xB2u8);
+    |memory|::write_slice_u8(@mutable rom_store.bytes[..], 0xC000u64, 0xB3u8);
+
+    mutable mem: |memory|::GbcMemory;
+
+    // --- MBC1 ---
+    write_header_cgb(@mutable rom_store.bytes[..], 0x03u8, 0x01u8, 0x03u8);
+    mutable mbc1: |memory|::CartridgeState = |memory|::detect_cartridge(@rom_store.bytes[..]);
+    assert_ok(mbc1.mbc_type == |memory|::MBC_1);
+    assert_ok(|memory|::cart_read_rom(@mbc1, @rom_store.bytes[..], 0x4000u16) == 0xB1u8);
+    |memory|::cart_write_rom(@mutable mbc1, 0x2000u16, 0x00u8);
+    assert_ok(|memory|::cart_read_rom(@mbc1, @rom_store.bytes[..], 0x4000u16) == 0xB1u8);
+    |memory|::cart_write_rom(@mutable mbc1, 0x2000u16, 0x02u8);
+    assert_ok(|memory|::cart_read_rom(@mbc1, @rom_store.bytes[..], 0x4000u16) == 0xB2u8);
+    |memory|::cart_write_rom(@mutable mbc1, 0x2000u16, 0x03u8);
+    assert_ok(|memory|::cart_read_rom(@mbc1, @rom_store.bytes[..], 0x4000u16) == 0xB3u8);
+    assert_ok(|memory|::cart_read_sram(@mbc1, @mem, 0xA000u16) == 0xFFu8);
+    |memory|::cart_write_rom(@mutable mbc1, 0x0000u16, 0x0Au8);
+    |memory|::cart_write_sram(@mutable mbc1, @mutable mem, 0xA000u16, 0x42u8);
+    assert_ok(|memory|::cart_read_sram(@mbc1, @mem, 0xA000u16) == 0x42u8);
+    |memory|::cart_write_rom(@mutable mbc1, 0x0000u16, 0x00u8);
+    assert_ok(|memory|::cart_read_sram(@mbc1, @mem, 0xA000u16) == 0xFFu8);
+
+    // --- MBC3 + RTC ---
+    write_header_cgb(@mutable rom_store.bytes[..], 0x10u8, 0x01u8, 0x03u8);
+    mutable mbc3: |memory|::CartridgeState = |memory|::detect_cartridge(@rom_store.bytes[..]);
+    assert_ok(mbc3.mbc_type == |memory|::MBC_3);
+    assert_ok(mbc3.has_rtc);
+    |memory|::cart_write_rom(@mutable mbc3, 0x2000u16, 0x03u8);
+    assert_ok(|memory|::cart_read_rom(@mbc3, @rom_store.bytes[..], 0x4000u16) == 0xB3u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x0000u16, 0x0Au8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x00u8);
+    |memory|::cart_write_sram(@mutable mbc3, @mutable mem, 0xA005u16, 0x11u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x01u8);
+    |memory|::cart_write_sram(@mutable mbc3, @mutable mem, 0xA005u16, 0x22u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x00u8);
+    assert_ok(|memory|::cart_read_sram(@mbc3, @mem, 0xA005u16) == 0x11u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x01u8);
+    assert_ok(|memory|::cart_read_sram(@mbc3, @mem, 0xA005u16) == 0x22u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x08u8);
+    |memory|::cart_write_sram(@mutable mbc3, @mutable mem, 0xA000u16, 59u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x09u8);
+    |memory|::cart_write_sram(@mutable mbc3, @mutable mem, 0xA000u16, 59u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x0Au8);
+    |memory|::cart_write_sram(@mutable mbc3, @mutable mem, 0xA000u16, 23u8);
+    |memory|::cart_tick_rtc(@mutable mbc3, |memory|::DOTS_PER_SECOND);
+    |memory|::cart_write_rom(@mutable mbc3, 0x6000u16, 0x00u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x6000u16, 0x01u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x08u8);
+    assert_ok(|memory|::cart_read_sram(@mbc3, @mem, 0xA000u16) == 0u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x09u8);
+    assert_ok(|memory|::cart_read_sram(@mbc3, @mem, 0xA000u16) == 0u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x0Au8);
+    assert_ok(|memory|::cart_read_sram(@mbc3, @mem, 0xA000u16) == 0u8);
+    |memory|::cart_write_rom(@mutable mbc3, 0x4000u16, 0x0Bu8);
+    assert_ok(|memory|::cart_read_sram(@mbc3, @mem, 0xA000u16) == 1u8);
+
+    // --- MBC5 ---
+    write_header_cgb(@mutable rom_store.bytes[..], 0x1Bu8, 0x01u8, 0x03u8);
+    mutable mbc5: |memory|::CartridgeState = |memory|::detect_cartridge(@rom_store.bytes[..]);
+    assert_ok(mbc5.mbc_type == |memory|::MBC_5);
+    |memory|::cart_write_rom(@mutable mbc5, 0x2000u16, 0x00u8);
+    assert_ok(|memory|::cart_read_rom(@mbc5, @rom_store.bytes[..], 0x4000u16) == 0xB0u8);
+    |memory|::cart_write_rom(@mutable mbc5, 0x2000u16, 0x02u8);
+    assert_ok(|memory|::cart_read_rom(@mbc5, @rom_store.bytes[..], 0x4000u16) == 0xB2u8);
+}
+
+// Test 5: Timers (`DIV`/`TIMA`/`TMA`/`TAC`), Joypad (`P1`), Serial (`SB`/`SC`),
+// CGB IR (`RP`), and APU Pulse + Wave + Noise synthesis.
+machine test_timers_joypad_serial_ir_and_apu()
+    satisfies CoreGbcTests::run
+{
+    mutable io: |timers_io|::TimersIoState = |timers_io|::reset_timers_io();
+
+    // 1. Timer DIV/TIMA overflow + IRQ_TIMER
+    _ = |timers_io|::io_write_div(@mutable io);
+    assert_ok(|timers_io|::io_read_div(@io) == 0u8);
+    io.tma = 0x80u8;
+    io.tima = 0xFEu8;
+    _ = |timers_io|::io_write_tac(@mutable io, 0x05u8);
+    let t_irqs: u8 = |timers_io|::io_step_cpu_cycles(@mutable io, 32u32, true);
+    assert_ok((t_irqs & |sm83_bus|::IRQ_TIMER) != 0u8);
+    assert_ok(io.tima == 0x80u8);
+
+    // 2. Joypad P1 active-low matrix + Joypad IRQ
+    _ = |timers_io|::io_write_joyp(@mutable io, 0x20u8);
+    let j_irq: u8 = |timers_io|::io_set_keypad(@mutable io, |timers_io|::KEY_RIGHT | |timers_io|::KEY_A);
+    assert_ok((j_irq & |sm83_bus|::IRQ_JOYPAD) != 0u8);
+    assert_ok((|timers_io|::io_read_joyp(@io) & 0x0Fu8) == 0x0Eu8);
+    _ = |timers_io|::io_write_joyp(@mutable io, 0x10u8);
+    assert_ok((|timers_io|::io_read_joyp(@io) & 0x0Fu8) == 0x0Eu8);
+
+    // 3. Serial transfer SB/SC + IRQ_SERIAL
+    io.sb = 0xA5u8;
+    |timers_io|::io_write_sc(@mutable io, 0x81u8, true);
+    let ser_irqs: u8 = step_serial_cycles(@mutable io, 1200u32, 0u8);
+    assert_ok((ser_irqs & |sm83_bus|::IRQ_SERIAL) != 0u8);
+    assert_ok((io.sc & 0x80u8) == 0u8);
+    assert_ok(io.serial_tx_count == 1u32);
+    assert_ok(io.serial_last_tx == 0xA5u8);
+
+    // 4. CGB Infrared port RP (0xFF56)
+    |timers_io|::io_write_rp(@mutable io, 0xC1u8, true);
+    assert_ok((|timers_io|::io_read_rp(@io, true) & 0x02u8) == 0x00u8);
+    |timers_io|::io_write_rp(@mutable io, 0xC0u8, true);
+    assert_ok((|timers_io|::io_read_rp(@io, true) & 0x02u8) == 0x02u8);
+
+    // 5. 4-channel APU: Pulse 1 + Wave 3 + Noise 4 synthesis
+    mutable mem: |memory|::GbcMemory;
+    mutable apu: |apu|::ApuState = |apu|::reset_apu();
+    |apu|::apu_begin_frame(@mutable apu, @mutable mem);
+    |apu|::apu_write(@mutable apu, 0xFF26u16, 0x80u8);
+    |apu|::apu_write(@mutable apu, 0xFF24u16, 0x77u8);
+    |apu|::apu_write(@mutable apu, 0xFF25u16, 0xFFu8);
+    |apu|::apu_write(@mutable apu, 0xFF11u16, 0x80u8);
+    |apu|::apu_write(@mutable apu, 0xFF12u16, 0xF0u8);
+    |apu|::apu_write(@mutable apu, 0xFF13u16, 0x00u8);
+    |apu|::apu_write(@mutable apu, 0xFF14u16, 0x86u8);
+    |apu|::apu_write(@mutable apu, 0xFF30u16, 0xF0u8);
+    |apu|::apu_write(@mutable apu, 0xFF1Au16, 0x80u8);
+    |apu|::apu_write(@mutable apu, 0xFF1Cu16, 0x20u8);
+    |apu|::apu_write(@mutable apu, 0xFF1Du16, 0x00u8);
+    |apu|::apu_write(@mutable apu, 0xFF1Eu16, 0x86u8);
+    |apu|::apu_write(@mutable apu, 0xFF21u16, 0xA0u8);
+    |apu|::apu_write(@mutable apu, 0xFF22u16, 0x31u8);
+    |apu|::apu_write(@mutable apu, 0xFF23u16, 0x80u8);
+
+    let nr52_status: u8 = |apu|::apu_read(@apu, 0xFF26u16);
+    assert_ok((nr52_status & 0x8Du8) == 0x8Du8);
+    |apu|::apu_step(@mutable apu, @mutable mem, |ppu|::DOTS_PER_FRAME);
+    assert_ok(apu.pcm_write_pos >= 1000u32);
+    assert_ok(has_nonzero_audio(@mem, apu.pcm_write_pos as u64, 0u64));
+}
+
+// Test 6: Hardware perturbations (cartridge hot-unplug/reinsert, audio volume mute)
+// and bit-exact determinism across two independent runs.
+machine test_hardware_perturbations_unplug_volume_and_determinism()
+    satisfies CoreGbcTests::run
+{
+    mutable rom_store: SmallTestRom;
+    _ = |demo_rom|::build_demo_rom(@mutable rom_store.bytes[..]);
+
+    mutable mem1: |memory|::GbcMemory;
+    mutable con1: |console|::GbcConsole;
+    |console|::boot_cgb(@mutable con1, @mutable mem1, @rom_store.bytes[..]);
+
+    // 1. Cartridge hot-unplug returns 0xFF open-bus; reinsert restores ROM
+    assert_ok(|console|::bus_peek_byte(@con1, @mem1, @rom_store.bytes[..], 0x0101u16) == 0xC3u8);
+    |console|::set_cartridge_present(@mutable con1, false);
+    assert_ok(|console|::bus_peek_byte(@con1, @mem1, @rom_store.bytes[..], 0x0101u16) == 0xFFu8);
+    |console|::set_cartridge_present(@mutable con1, true);
+    assert_ok(|console|::bus_peek_byte(@con1, @mem1, @rom_store.bytes[..], 0x0101u16) == 0xC3u8);
+
+    // 2. Audio mute perturbation zeroes every PCM sample; unmute restores sound
+    |console|::set_audio_volume(@mutable con1, 0u8);
+    _ = |console|::step_frame(@mutable con1, @mutable mem1, @rom_store.bytes[..]);
+    assert_ok(!has_nonzero_audio(@mem1, |memory|::AUDIO_PCM_SAMPLES, 0u64));
+    |console|::set_audio_volume(@mutable con1, 255u8);
+    _ = |console|::step_frame(@mutable con1, @mutable mem1, @rom_store.bytes[..]);
+    assert_ok(has_nonzero_audio(@mem1, con1.apu.pcm_write_pos as u64, 0u64));
+
+    // 3. Bit-exact determinism across two clean independent runs
+    |console|::boot_cgb(@mutable con1, @mutable mem1, @rom_store.bytes[..]);
+    _ = |console|::step_frame(@mutable con1, @mutable mem1, @rom_store.bytes[..]);
+    |console|::set_keypad(@mutable con1, |console|::KEY_LEFT | |console|::KEY_B);
+    _ = |console|::step_frame(@mutable con1, @mutable mem1, @rom_store.bytes[..]);
+    _ = |console|::step_frame(@mutable con1, @mutable mem1, @rom_store.bytes[..]);
+    let fb_hash_1: u64 = |console|::framebuffer_hash(@mem1);
+    let au_hash_1: u64 = |console|::audio_hash(@mem1);
+
+    mutable mem2: |memory|::GbcMemory;
+    mutable con2: |console|::GbcConsole;
+    |console|::boot_cgb(@mutable con2, @mutable mem2, @rom_store.bytes[..]);
+    _ = |console|::step_frame(@mutable con2, @mutable mem2, @rom_store.bytes[..]);
+    |console|::set_keypad(@mutable con2, |console|::KEY_LEFT | |console|::KEY_B);
+    _ = |console|::step_frame(@mutable con2, @mutable mem2, @rom_store.bytes[..]);
+    _ = |console|::step_frame(@mutable con2, @mutable mem2, @rom_store.bytes[..]);
+    let fb_hash_2: u64 = |console|::framebuffer_hash(@mem2);
+    let au_hash_2: u64 = |console|::audio_hash(@mem2);
+
+    assert_ok(fb_hash_1 == fb_hash_2);
+    assert_ok(au_hash_1 == au_hash_2);
+}
