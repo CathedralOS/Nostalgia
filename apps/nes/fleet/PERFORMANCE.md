@@ -79,6 +79,23 @@ One board, one thread, one-field barriers. Alternate A, B, B, A in the same sess
 
 The decoder and timing comparisons used headless output. Use `--reference` immediately after the optional render selection to compare the full reference path against all enabled optimizations. Individual changes above were measured while introducing them. The [initial measurements](README.md) give additional context.
 
+### CPU reads and mapper clocks
+
+On CPU reads from mirrored RAM and from PRG on mappers 0–4, skip the register and cartridge side-effect checks that cannot apply to these addresses. Keep PRG bank and pin decoding, both bus latches and the complete cycle. DMA still decodes its external and internal addresses separately. Mappers 0–4 also skip the per-cycle cartridge callback and expansion audio dispatch. Their APU, mixer and PPU clocks still run, including the deferred NTSC edge and MMC3 PPU address events. `--reference` selects the original dispatch.
+
+With `1 120 1 --profile 740 tests/nes/fleet/run.pads --render 0 contra.nes` at `fcab13a`, one probe spent 2.11 ms per field on the board, 1.34 ms on isolated bus cadence, 0.77 ms on isolated video and 0.31 ms on isolated audio. Cadence includes video and audio. These are overlapping wall times from a shared host.
+
+For the paired CPU measurements, run `1 910 1 --run 1 tests/nes/fleet/run.pads --render N contra.nes` in one process per sample, pinned to logical processor 6. Use the same Omega 0.1.0 dc282c62 Windows x86-64 build settings and the same MOS CPU sources for A (`fcab13a`) and B (the new dispatch). Each cell reports process CPU milliseconds per field, including launch overhead. The second group reverses the order. Each mean uses four runs per build.
+
+| Render count | A B B A | B A A B | Mean A | Mean B | CPU reduction |
+|---|---|---|---:|---:|---:|
+| 0 | 1.923 1.803 1.734 1.975 | 2.009 2.232 1.923 1.734 | 2.013 | 1.820 | 9.6% |
+| 1 | 2.387 2.078 2.146 2.370 | 2.095 2.455 2.421 2.043 | 2.408 | 2.090 | 13.2% |
+
+Complete slot reports matched between builds in each mode. The rendered replay also agreed with `--reference`. Both modes reached PC 49239 after 27,097,758 CPU cycles, 893 polls and 726,735 samples. The Start-only control ended at PC 49245 with different RAM and PCM on both builds. Early slot comparisons also agreed for Super Mario Bros. 3 (480 fields, headless), Kirby’s Adventure (360, rendered) and Castlevania III (320 and 600, rendered). These short checks cover single-board CPU cost and replay agreement. Sustained fleet throughput and compatibility need separate tests.
+
+The headless samples overlap. The largest measured gain was in rendered Contra. The MMC5 cartridge in Castlevania III still uses the general cartridge and audio paths. One 320-field pair cost 4.3% more CPU with the change and a 600-field A B B A group averaged 2.8% less. Those observations do not establish a speedup for that mapper.
+
 ### Background data dots and late scanline work
 
 With stable NTSC rendering, each full visible line has 34 groups of eight background dots. Phases 2, 4 and 6 only shift the planes. Bypassing fetch dispatch at these phases removes 102 calls per fully rendered line. The settled-dot path also handles dots 255–336, including the last two pixels, 64 sprite fetch dots and 16 background prefetch dots. It still clocks one dot at a time. PAL, a connected gun or receiver, and pending port writes continue through the reference path.
