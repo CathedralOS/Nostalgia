@@ -14,6 +14,8 @@ A report includes retired instructions, the next PC (or faulting PC), last opcod
 
 In paired mode `iop_biu` and `iop_dram` show the IOP's cache and DRAM configuration words when execution stops. The board retains those words for readback while keeping the installed memory size and bus timing fixed. See [IOP memory configuration](../../consoles/ps2/README.md#iop-memory-configuration).
 
+In paired mode `cdvd_count` counts accepted [CD/DVD port](../../consoles/ps2/README.md#cdvd-startup-with-an-empty-tray) transactions. Once nonzero, `cdvd_cycle` reports the last access time in IOP cycles, `cdvd_address` gives its physical register, and `cdvd_read` or `cdvd_write` gives the byte. `cdvd_reads` counts consecutive reads of this register among CD/DVD accesses. Writes reset this count. A faulting command byte store also reports `cdvd_attempt` separately from the last accepted transaction. Compare counts between budgets to check for repeated polling.
+
 The report includes the completed serial byte count (`serial_sent`). For a faulting SW to a memory controller RICM alias it also decodes the pending serial operation, register index and target device or broadcast. The [decoder](policy.omg) reads the source register of the stopped instruction. It does not print the data register or serial contents. Repeated stops at the same address can represent distinct setup operations. The fields describe the attempted operation, which may have failed because of timing, an unsupported setting or an unknown register.
 
 | Exit | Meaning |
