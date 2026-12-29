@@ -15,9 +15,9 @@ Hardware-faithful, statically crash-free (`reaches none`) SNES / Super Famicom c
 
 ## Mid-frame checkpoints
 
-The binary codec writes version 2 with the same `NSNSST01` magic. It appends the 256 OBJ pixels already fetched for the next scanline after the variable SRAM prefix. That line is part of the live state hash. Altering OAM or VRAM after fetch must not change what the next line displays. Each save grows by 2,048 bytes and still fits the published buffer bounds.
+The binary codec writes version 3 with the same `NSNSST01` magic. It keeps the fetched OBJ line from version 2 and adds 16 bytes for the mounted image length and FNV-1a fingerprint. The console computes these once per successful mount over the entire borrowed slice, including any copier prefix. A different image, a changed mount status or a direct decoder incompatible with the board fails before CPU or RAM changes. The image identity participates in the live state hash. The existing buffer bounds still apply.
 
-Version 1 remains readable. Its missing OBJ line is cleared on load, so one line of sprites may be absent when resuming mid-frame. Previous framebuffer contents and already emitted PCM are outside this checkpoint. Cartridge coprocessor state is still incomplete. See [the restore test](tests/tests.omg) for the two supported layouts and rejection of mismatched lengths before any live state changes.
+Versions 1 and 2 remain readable with the same mount status. They have no image identity, so callers must supply the original cartridge. Version 1 also lacks the fetched OBJ line. It clears on load and may leave one line of sprites missing mid-frame. Previous framebuffer contents and already emitted PCM are outside this checkpoint. Cartridge coprocessor state remains incomplete. See [the restore tests](tests/tests.omg) for layout, wrong-cartridge and replay checks.
 
 ## Hardware Clocks & Regions
 
