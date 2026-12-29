@@ -1,15 +1,22 @@
+use core/intc.omg;
+use core/intc_handlers.omg as queues;
 // Single-thread startup services for direct ELF entry. No host interaction.
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {silicon_r5900}/registers.omg as r;
 use core/address.omg;
 use core/handler.omg as guest;
+use core/installed.omg;
 use core/semaphores.omg;
+use core/threads.omg;
 
 const AUTO: u64 = 0xFFFF_FFFFu64;
-const CONTEXT_BYTES: u64 = 0x2A0u64;
+const CONTEXT_BYTES: u64 = |threads|::CONTEXT_BYTES;
 const AUTO_TOP: u64 = |address|::RAM_BYTES - 0x1000u64;
 
 public data State [copy] {
+    table_offset: u64;
+    intc12_slot: u64;
+    intc12_handler: u32;
     thread_ready: bool8;
     stack_base: u64;
     stack_top: u64;
@@ -19,7 +26,10 @@ public data State [copy] {
     heap_ready: bool8;
     heap_base: u64;
     heap_end: u64;
+    threads: |threads|::Table;
     semas: |semaphores|::Table;
+    interrupts: |intc|::Controller;
+    queues: |queues|::Table;
     handlers: [u32; 256];
     frame: |guest|::Frame;
 }
@@ -76,9 +86,24 @@ machine setup_thread(
         _ -> {
             // Direct entry supplies no command line. argc and argv[0] are zero.
             |bytes|::store_u64_le(ram, next.args, 0u64);
+            next.threads = state.threads;
+            |threads|::setup(
+                @mutable next.threads,
+                (next.stack_base & 0xFFFF_FFFFu64) as u32,
+                (arg(@$cpu, 6u32) & 0xFFFF_FFFFu64) as u32,
+                (next.global_pointer & 0xFFFF_FFFFu64) as u32
+            );
             next.semas = state.semas;
+            next.interrupts = state.interrupts;
+            next.queues = state.queues;
             next.handlers = state.handlers;
+            next.table_offset = state.table_offset;
+            next.intc12_slot = state.intc12_slot;
+            next.intc12_handler = state.intc12_handler;
             $state = next;
+            // The direct-entry application profile permits CP0 use in
+            // user mode. Keep the privilege, interrupt and exception bits.
+            cpu.cp0.status = cpu.cp0.status | 0x1000_0000u32;
             // The startup code moves v0 to sp itself.
             |r|::write(cpu, 2u32, next.stack_top -| CONTEXT_BYTES);
             true
@@ -129,22 +154,62 @@ public machine handler(
     }
 }
 
-// SetSyscall is void. Keep the guest address verbatim, with no host pointer
-// translation or privilege changes. The first MiB is reserved for the
-// firmware kernel, which direct entry does not install.
+// PS2SDK GetSyscallHandler locates the EE table via the vector at
+// 0x800002F0. Accept only LUI k0 / LW k0,disp(k0) in the copied image.
+// A signed LW displacement may point below the LUI base.
+public machine syscall_table(
+    seed: @[u8]
+) -> u64
+    reaches none {
+    transition seed.length < 0x300u64 {
+        true -> 0u64,
+        false -> {
+            let upper: u32 = |bytes|::load_u32_le(seed, 0x2F0u64);
+            let lower: u32 = |bytes|::load_u32_le(seed, 0x2F8u64);
+            let disp: u32 = (lower & 0xFFFFu32) ^ 0x8000u32;
+            let addr: u32 = ((upper <<% 16u32) +% disp) -% 0x8000u32;
+            let offset: u64 = (addr -% 0x80000000u32) as u64;
+            transition {
+                upper >>% 16u32 != 0x3C1Au32 || lower >>% 16u32 != 0x8F5Au32 -> 0u64,
+                (offset & 3u64) != 0u64 || offset < 0x300u64 || offset +| 1024u64 > seed.length -> 0u64,
+                _ -> offset
+            }
+        }
+    }
+}
+
+// SetSyscall is void. Mirror the guest address so kernel-mode handlers
+// searching their own slot see the same value as the dispatcher.
 machine set_syscall(
     state: @mutable State,
     cpu: @|r|::Cpu,
-    available: u64
+    patches: @|installed|::Map,
+    ram: @mutable [u8]
 ) -> bool8
     reaches none {
     let index: u64 = arg(cpu, 4u32);
     let target: u64 = arg(cpu, 5u32);
+    let slot: u64 = state.table_offset +| (index *| 4u64);
     transition {
-        index == 0u64 || index >= 256u64 -> false,
-        !|guest|::valid_target(target, cpu.supervisor, available) -> false,
+        index == 0u64 || (index >= 256u64 && index != 0x12Cu64) -> false,
+        index == 0x12Cu64 && state.table_offset != 0u64 && state.intc12_slot != slot -> false,
+        !|guest|::valid_target(target, cpu.supervisor, patches, ram.length) -> false,
+        state.table_offset != 0u64 && (ram.length < 4u64 || slot > ram.length - 4u64) -> false,
         _ -> {
-            state.handlers[index] = (target & 0xFFFF_FFFFu64) as u32;
+            match state.table_offset != 0u64 && ram.length >= 4u64 && slot <= ram.length - 4u64 {
+                true -> |bytes|::store_u32_le(ram, slot, (target & 0xFFFF_FFFFu64) as u32),
+                false -> {}
+            };
+            // PS2SDK also installs the timer 3 interrupt handler using
+            // table-relative slot 0x12C. It is not a callable syscall.
+            match index < 256u64 {
+                true -> {
+                    state.handlers[index] = (target & 0xFFFF_FFFFu64) as u32;
+                },
+                false -> {
+                    state.intc12_handler = (target & 0xFFFF_FFFFu64) as u32;
+                }
+            };
             true
         }
     }
@@ -158,6 +223,17 @@ public machine dispatch(
     ram: @mutable [u8]
 ) -> u32
     reaches none {
+    mutable patches: |installed|::Map;
+    dispatch_installed(state, cpu, ram, @patches)
+}
+
+public machine dispatch_installed(
+    state: @mutable State,
+    cpu: @mutable |r|::Cpu,
+    ram: @mutable [u8],
+    patches: @|installed|::Map
+) -> u32
+    reaches none {
     let service: u64 = arg(@$cpu, 3u32);
     let target: u32 = handler(@$state, service);
     let handled: bool8 = match {
@@ -165,16 +241,23 @@ public machine dispatch(
         state.frame.selector != 0u32 || target != 0u32 -> false,
         service == 0x3Cu64 -> setup_thread(state, cpu, ram),
         !state.thread_ready || state.stack_top > ram.length -> false,
+        service == 0x10u64 || service == 0x11u64 || service == 0x14u64 || service == 0x15u64 || service == 0xFFFFFFE6u64 || service == 0xFFFFFFE5u64 ->
+            |queues|::dispatch(@mutable state.queues, @mutable state.interrupts, cpu, service, ram.length),
+        (service >= 0x20u64 && service <= 0x31u64) || service == 0xFFFF_FFD1u64 || service == 0xFFFF_FFCFu64 ->
+            |threads|::dispatch(@mutable state.threads, cpu, ram, service),
         service == 0x3Du64 -> setup_heap(state, cpu, ram.length),
         service == 0x3Eu64 && state.heap_ready && state.heap_end <= ram.length -> {
             |r|::write(cpu, 2u32, state.heap_end);
             true
         },
-        service == 0x74u64 -> set_syscall(state, @$cpu, ram.length),
+        // Unified RAM is already coherent. The supported FlushCache modes
+        // have no additional work or return value on this board.
+        service == 0x64u64 -> arg(@$cpu, 4u32) == 0u64 || arg(@$cpu, 4u32) == 2u64,
+        service == 0x74u64 -> set_syscall(state, @$cpu, patches, ram),
         _ -> |semaphores|::dispatch(@mutable state.semas, cpu, ram, service)
     };
     transition {
-        target != 0u32 && state.thread_ready && state.stack_top <= ram.length -> |guest|::enter(@mutable state.frame, cpu, service, target, ram.length),
+        target != 0u32 && state.thread_ready && state.stack_top <= ram.length -> |guest|::enter(@mutable state.frame, cpu, service, target, patches, ram.length),
         handled -> {
             |r|::advance(cpu);
             (service & 0xFFFF_FFFFu64) as u32

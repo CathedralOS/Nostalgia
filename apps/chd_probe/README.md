@@ -18,6 +18,7 @@ Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
 ./build/chd-probe/omega-program.exe 'D:\Games\title.chd' 2000000
 ./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 10000000 --sysinfo
 ./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel
+./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel-rom 'D:\Firmware\ROM0.bin'
 ```
 
 The optional second argument sets a per-run instruction limit. Use one to eight decimal digits in the range 1–10,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state.
@@ -33,6 +34,12 @@ The probe uses one read-only handle and one cached hunk per reader. Close the re
 For both systems, exit 0 reports a successful load. Read the stop reason to distinguish an instruction limit from an unsupported opcode, exception or bus fault. These are direct-entry diagnostics that skip firmware. Reaching the instruction limit can also mean the CPU is looping.
 
 For Dreamcast, append `--sysinfo` to install an optional [system information routine](../../consoles/dreamcast/README.md#optional-system-information) with a fixed synthetic console ID (`TEST0001`) and property bytes (`00000`, ASCII). The probe prints when this profile is active. The default leaves the vector empty. The flag cannot be combined with `--kernel` or used on PS2 images. The routine supplies only SYSINFO initialization and ID lookup. Reaching a later instruction still does not demonstrate gameplay.
+
+### Optional PS2 kernel data
+
+Use an explicit instruction limit followed by `--kernel-rom <ROM0>` to run the same services with a local 4 MiB PS2 boot ROM. The probe opens the file read-only and extracts the raw KERNEL module using its ROMDIR. A missing or malformed module fails the load. The reported byte count excludes alignment padding. The probe never loads the module from the network or writes it out.
+
+This is still direct ELF entry. The board copies kernel data to low EE RAM and mirrors SetSyscall into a recognized table. The CPU does not execute the firmware reset path, initialize other kernel variables or start the IOP. The first MiB must be free of ELF segments. Keep ROMs and reports local.
 
 ## Verification
 

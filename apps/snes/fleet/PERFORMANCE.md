@@ -100,6 +100,27 @@ Mean full-board time fell 13.5% and isolated raster time fell 18.9% in this acti
 
 At field 2960 all four runs agreed on PC, master clock, 2575 input polls, sample count, PCM, memory and picture. A separate [replay audit](README.md#replaying-inputs) found the same results on a serial reference and a rendered/headless pair, omitting picture for the disconnected slot. The [synthetic scanline digest](../../../tests/snes/raster/README.md#comparing-two-renderers) also matched across 32,768 lines.
 
+### Mode 7 during the Mute City race
+
+A temporary counter in the live renderer counted 28,320 enabled Mode 7 BG1 rows and no Mode 7 BG2 rows among 35,840 lit rows during F-Zero fields 1491–1650. That window sampled 7,249,920 Mode 7 dots. The [affine transform](../../../consoles/snes/core/raster/affine.omg) now prepares the fixed terms once for each participating layer on each line. Both timed binaries ran without the counters.
+
+Run the [Mute City tape](../../../tests/snes/fleet/mute_city.sgc) and the USA image with one worker on logical CPU 2. Alternate the baseline at `caa3ca6` (A) and the new renderer (C). Each entry is the mean wall time per field in milliseconds over 160 fields after warm-up.
+
+~~~sh
+build/snes/fleet/omega-program 1 160 1 --profile 1490 --render 1 tests/snes/fleet/mute_city.sgc "F-Zero (USA).zip"
+~~~
+
+| Run order | Full A | Full C | Isolated audio A | Isolated audio C |
+|---|---:|---:|---:|---:|
+| A then C | 3.376 | 2.438 | 0.512 | 0.433 |
+| C then A | 3.244 | 2.554 | 0.496 | 0.439 |
+| C then A | 2.838 | 2.695 | 0.427 | 0.458 |
+| A then C | 3.488 | 3.293 | 0.515 | 0.543 |
+
+Full-board time fell in all four pairs, averaging 3.236 to 2.745 ms per field (15.2%). Unchanged audio varied too, averaging 3.9% faster on C. The raster-only probe omits the live writes that change display modes during the race. These measurements cover one active scene on a shared host. Headless runs already skip composition, and sustained fleet performance needs a separate test.
+
+All eight runs agreed on PC 59502, master clock 589653918, 1557 polls, 878553 audio pairs and the PCM, memory and picture digests at field 1650. A fixed-length rendered `--reference` run with C matched those results. A headless run matched all available fields with picture omitted. The [synthetic scanline comparison](../../../tests/snes/raster/README.md#comparing-two-renderers) matched byte for byte across all 32,768 lines.
+
 ### Horizontal timer comparison
 
 An armed horizontal IRQ used to force both halves of every ordinary CPU read through the full timing sequencer. An instrumented F-Zero run at fields 421–470 recorded zero reads on the existing quiet path. [Timing](../../../consoles/snes/core/timing.omg) now tests the programmed edge in the interval from just after the initial beam position through the final clock, including VTIME selection in combined mode. A read crossing the interrupt edge still runs both timing advances. The refresh, HBlank, HDMA, joypad and line boundary guards are unchanged.

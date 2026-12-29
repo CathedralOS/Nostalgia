@@ -1,6 +1,7 @@
 // Physical RAM and its high alias, PCRTC scanout, PTIMER and reset ROM.
 use core/rom.omg;
 use core/pci.omg;
+use core/agp.omg;
 use core/lpc_pm.omg;
 use core/scanout.omg;
 use core/ptimer.omg;
@@ -10,7 +11,15 @@ use {silicon_core}/fault.omg;
 
 public const RAM_BYTES: u64 = |scanout|::RAM_BYTES;
 
+// A diagnostic for the current run only. Never used to satisfy a bus access.
+public data MmioFault [copy] {
+    case None;
+    case Load(offset: u64, width: u64);
+    case Store(offset: u64, width: u64, value: u64);
+}
+
 public data Board<'mem> {
+    mmio_fault: MmioFault;
     ram: @'mem mutable [u8];
     config: @'mem mutable |pci|::State;
     pm: @'mem mutable |lpc_pm|::State;
@@ -20,12 +29,58 @@ public data Board<'mem> {
     timer: @'mem mutable |ptimer|::Timer;
 }
 
-machine ram_address(
-    config: @|pci|::State,
-    p: u64
+machine width_bytes(
+    width: |bus|::BusWidth
 ) -> u64
     reaches none {
-    transition p >= 0xF000_0000u64 && p < 0xF400_0000u64 && |pci|::nv2a_memory(config) {
+    transition width {
+        |bus|::BusWidth::Byte8 -> 1u64,
+        |bus|::BusWidth::Halfword16 -> 2u64,
+        |bus|::BusWidth::Word32 -> 4u64,
+        |bus|::BusWidth::Doubleword64 -> 8u64
+    }
+}
+
+// Unaligned transfers can span two 1 MiB routing units. Require every
+// byte to be forwarded before a write can change the shared RAM.
+machine decoded(
+    config: @|pci|::State,
+    access: |bus|::BusAccess64
+) -> bool8
+    reaches none {
+    let extra: u64 = width_bytes(access.width) -% 1u64;
+    |pci|::nv2a_memory(config) && |agp|::forwards(@config.bridge, access.address) && |agp|::forwards(@config.bridge, access.address +| extra)
+}
+
+// register_address returns zero outside the live BAR and during a sizing
+// probe. Only report a complete forwarded CPU data transfer inside BAR0.
+machine describe(
+    config: @|pci|::State,
+    location: u64,
+    access: |bus|::BusAccess64,
+    value: u64
+) -> MmioFault
+    reaches none {
+    let width: u64 = width_bytes(access.width);
+    let offset: u64 = location -% 0xFD000000u64;
+    transition {
+        offset > 0x01000000u64 -% width || !decoded(config, access) -> MmioFault::None,
+        access.kind == |bus|::BusAccessKind::DataRead -> MmioFault::Load { offset: offset, width: width },
+        access.kind == |bus|::BusAccessKind::DataWrite -> {
+            let mask: u64 = 0xFFFFFFFFFFFFFFFFu64 >>% ((8u64 -% width) *% 8u64);
+            MmioFault::Store { offset: offset, width: width, value: value & mask }
+        },
+        _ -> MmioFault::None
+    }
+}
+
+machine ram_address(
+    config: @|pci|::State,
+    access: |bus|::BusAccess64
+) -> u64
+    reaches none {
+    let p: u64 = access.address;
+    transition p >= 0xF000_0000u64 && p < 0xF400_0000u64 && decoded(config, access) {
         true -> p - 0xF000_0000u64,
         false -> p
     }
@@ -37,7 +92,7 @@ machine read_memory(
     access: |bus|::BusAccess64
 ) -> |bus|::BusReadResult64
     reaches none {
-    let p: u64 = ram_address(config, access.address);
+    let p: u64 = ram_address(config, access);
     let error: |fault|::HardwareFaultKind = match access.kind == |bus|::BusAccessKind::InstructionFetch {
         true -> |fault|::HardwareFaultKind::UnmappedInstructionFetch,
         false -> |fault|::HardwareFaultKind::UnmappedRead
@@ -61,7 +116,7 @@ machine write_memory(
     value: u64
 ) -> |bus|::BusWriteResult
     reaches none {
-    let p: u64 = ram_address(config, access.address);
+    let p: u64 = ram_address(config, access);
     transition {
         p >= RAM_BYTES || p >= ram.length -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
         access.width == |bus|::BusWidth::Byte8 -> {
@@ -91,16 +146,28 @@ public MainBus<'mem> satisfies |bus|::HardwareBus64<Board<'mem>> {
         access: |bus|::BusAccess64
     ) -> |bus|::BusReadResult64
         reaches none {
+        let location: u64 = |pci|::register_address(@$board.config, access.address);
         let word: bool8 = access.kind == |bus|::BusAccessKind::DataRead && access.width == |bus|::BusWidth::Word32;
         transition {
-            word && |scanout|::mapped(access.address) && |pci|::nv2a_memory(@$board.config) ->
-                |bus|::ok_read64(|scanout|::read(board.display, access.address), 0u32),
-            word && |ptimer|::mapped(access.address) && |pci|::nv2a_memory(@$board.config) -> {
+            // PMC_BOOT_0: xemu's NV2A A03 profile (hw/xbox/nv2a/pmc.c).
+            word && location == 0xFD000000u64 && decoded(@$board.config, access) -> |bus|::ok_read64(0x02A000A3u64, 0u32),
+            word && |pci|::pbus_header(location) && decoded(@$board.config, access) -> |bus|::ok_read64(|pci|::pbus_read(@$board.config, location) as u64, 0u32),
+            word && |scanout|::mapped(location) && decoded(@$board.config, access) -> |bus|::ok_read64(|scanout|::read(board.display, location), 0u32),
+            word && |ptimer|::mapped(location) && decoded(@$board.config, access) -> {
                 |ptimer|::sync(board.timer, access.master_cycle);
-                |bus|::ok_read64(|ptimer|::read(board.timer, access.address), 0u32)
+                |bus|::ok_read64(|ptimer|::read(board.timer, location), 0u32)
             },
             access.address >= |rom|::BASE -> |rom|::read(board.flash, board.boot, access),
-            _ -> read_memory(@$board.config, board.ram, access)
+            _ -> {
+                let response: |bus|::BusReadResult64 = read_memory(@$board.config, board.ram, access);
+                match response.fault_kind == |fault|::HardwareFaultKind::UnmappedRead {
+                    true -> {
+                        board.mmio_fault = describe(@$board.config, location, access, 0u64);
+                    },
+                    false -> {}
+                };
+                response
+            }
         }
     }
 
@@ -110,20 +177,36 @@ public MainBus<'mem> satisfies |bus|::HardwareBus64<Board<'mem>> {
         value: u64
     ) -> |bus|::BusWriteResult
         reaches none {
+        let location: u64 = |pci|::register_address(@$board.config, access.address);
         let word: bool8 = access.kind == |bus|::BusAccessKind::DataWrite && access.width == |bus|::BusWidth::Word32;
         transition {
-            word && |scanout|::mapped(access.address) && |pci|::nv2a_memory(@$board.config) -> {
-                |scanout|::write(board.display, access.address, value);
-                |bus|::ok_write(0u32)
-            },
-            word && |ptimer|::mapped(access.address) && |pci|::nv2a_memory(@$board.config) -> {
-                |ptimer|::sync(board.timer, access.master_cycle);
-                transition |ptimer|::write(board.timer, access.address, value) {
+            word && location == 0xFD001804u64 && decoded(@$board.config, access) -> {
+                transition |pci|::pbus_command(board.config, (value & 0xFFFFFFFFu64) as u32) {
                     true -> |bus|::ok_write(0u32),
                     false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
                 }
             },
-            _ -> write_memory(@$board.config, board.ram, access, value)
+            word && |scanout|::mapped(location) && decoded(@$board.config, access) -> {
+                |scanout|::write(board.display, location, value);
+                |bus|::ok_write(0u32)
+            },
+            word && |ptimer|::mapped(location) && decoded(@$board.config, access) -> {
+                |ptimer|::sync(board.timer, access.master_cycle);
+                transition |ptimer|::write(board.timer, location, value) {
+                    true -> |bus|::ok_write(0u32),
+                    false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+                }
+            },
+            _ -> {
+                let response: |bus|::BusWriteResult = write_memory(@$board.config, board.ram, access, value);
+                match response.fault_kind == |fault|::HardwareFaultKind::UnmappedWrite {
+                    true -> {
+                        board.mmio_fault = describe(@$board.config, location, access, value);
+                    },
+                    false -> {}
+                };
+                response
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-# Original Xbox preload and reset probe
+# Original Xbox preload, homebrew and reset probe
 
 Build from the repository root with sibling Silicon available. Pass one extracted XISO whose game partition begins at offset zero.
 
@@ -11,6 +11,29 @@ The probe opens the image read-only. It reads one volume descriptor, up to 4 MiB
 
 The [board](../../consoles/xbox/README.md) validates every section before writing to the 64 MiB guest RAM window. It copies the headers and preloaded sections, clears their uninitialized tails and leaves deferred regions untouched. Both byte counts exclude the headers. XISO mode releases RAM after mapping and never runs guest code.
 
+## Standalone homebrew
+
+Run the [built-in two-section sample](sample.omg) without a disc or firmware. For your own standalone XBE, use the virtual entry address from your linker map or symbols. Substitute your own address for the example below.
+
+~~~powershell
+build/xbox-probe/omega-program.exe --demo 12
+build/xbox-probe/omega-program.exe --homebrew 'path/to/program.xbe' 0x11010 100000
+~~~
+
+The file-backed command requires both an explicit entry and a positive step limit up to 10,000,000. Each number accepts decimal or a `0x` prefix with at most ten characters total. The probe never recovers or guesses an entry from the XBE. It opens the file read-only with a 64 MiB cap. [Guest startup](../../consoles/xbox/console.omg) requires a file-backed executable byte in a preloaded section. It validates the complete image including deferred reservations against the space below the stack.
+
+The guest runs in Silicon’s x86 interpreter with a fresh 64 MiB RAM allocation, flat 32-bit addressing and a zeroed 64 KiB stack at the top of RAM. ESP starts at `0x04000000`. The guest receives no arguments or return address. There is no host native launch, Xbox kernel service, import binding, TLS initialization, on-demand loading or attached disc. Use a freestanding program with an explicit HLT endpoint. Ordinary SDK applications requiring kernel startup will encounter missing services. The stack reservation prevents image overlap on load. Runtime memory accesses use the ordinary board map without page guards.
+
+The sample pushes a color, calls a drawing routine, writes two pixels into zero-fill memory, updates PCRTC_START, returns, restores ESP and reads back the display address. The probe checks the stack and two A8R8G8B8 scanout values after HLT. Expected output at 12 steps is
+
+~~~text
+Xbox guest entry=69648 stack_top=67108864 loaded=2 deferred=0 copied_bytes=74 zeroed_bytes=8118
+limit=12 retired=12 pc=69668 esp=67108864 eax=73744 display_start=73744 halted
+pixel0=4294934528 pixel1=4278223103
+~~~
+
+At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 16. Each budget unit is one Silicon step. A repeated string instruction may take several steps to retire. Diagnostics show the final PC, ESP, EAX, display start and retirement count. For faults they include the address, vector, port or opcode when Silicon provides it. A halt alone makes no claim about gameplay, successful initialization or picture accuracy.
+
 ## Firmware reset
 
 ```powershell
@@ -18,6 +41,8 @@ build/xbox-probe/omega-program.exe --reset 'path/to/flash.bin' 'path/to/boot.bin
 ```
 
 The reset mode opens just these two files for reading. The board expects a 256, 512 or 1024 KiB flash followed by a 512-byte boot ROM. Size checks cannot verify the contents. The interpreter starts at the [reset mapping](../../consoles/xbox/README.md) with 64 MiB of fresh zeroed guest RAM. It has a fixed budget of 100,000 instruction steps and stops on the first CPU exit. The output reports the retired count and stop reason. For PCI configuration data exits, the report also identifies the selected bus, device, function and byte offset, including the port lane. Numbers are decimal.
+
+For reset and direct guest runs, a bus fault on an unmapped NV2A data transfer through a live BAR0 adds `nv2a=load` or `nv2a=store`, `bar0_offset` and `width` in bytes. Only a store includes the width-limited CPU operand in `value`. Instruction fetches, disabled or unforwarded windows, BAR sizing probes and unrelated memory faults retain the ordinary address report. The diagnostic never completes a transfer.
 
 This path ignores disks and does not attach a host port device. A successful exit means the probe generated a report. No firmware, hard drive or game files are part of this application.
 
@@ -34,9 +59,9 @@ Successful runs write these two lines to standard output. Failures write a diagn
 
 | Exit | Meaning |
 | ---: | --- |
-| 0 | Preload mapping completed or reset produced a report |
+| 0 | Preload mapping completed, reset produced a report or guest reached HLT |
 | 1 | Open, metadata or read failure |
-| 2 | Expected one input path |
+| 2 | Missing or invalid arguments |
 | 3 | Invalid or truncated volume |
 | 4 | Malformed or oversized root, directory in place of a file, or invalid extent |
 | 5 | No root `default.xbe` |
@@ -45,13 +70,17 @@ Successful runs write these two lines to standard output. Failures write a diagn
 | 8 | Invalid header or section table |
 | 9 | Invalid section range |
 | 10 | Virtual byte ranges overlap |
-| 11 | Image falls outside guest RAM |
+| 11 | Image falls outside guest RAM or overlaps the reserved stack |
 | 12 | More than 256 sections |
 | 13 | Reset ROM size mismatch |
+| 14 | Entry is outside preloaded, executable file bytes |
+| 15 | CPU fault, unhandled I/O, interrupt or unsupported instruction |
+| 16 | Guest step limit reached before HLT |
+| 17 | Built-in sample halted with incorrect stack or scanout |
 
 ## Regression checks
 
-The app build above compares native and Psi results on [a synthetic game partition](tests.omg), malformed mappings and input limits. Its 516-byte executable ends exactly at the partition boundary. It loads one section, defers one, copies four bytes and clears twelve. Check the shared reader separately for large file offsets, truncated tables and invalid directory entries.
+The app tests checkpoint the sample inside its call and replay the remainder in split windows. They verify the saved return address, argument, restored stack, display pixels and retirement count. A second synthetic guest faults on the first byte beyond RAM. The app build above compares native and Psi results on [a synthetic game partition](tests.omg), malformed mappings and input limits. Its 516-byte executable ends exactly at the partition boundary. It loads one section, defers one, copies four bytes and clears twelve. Check the shared reader separately for large file offsets, truncated tables and invalid directory entries.
 
 ```powershell
 omega build --offline --compare-tests --build-dir build/probe-io media/probe_io/build.omg

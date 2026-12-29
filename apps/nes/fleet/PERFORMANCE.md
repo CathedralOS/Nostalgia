@@ -99,6 +99,37 @@ One board, one thread, one-field barriers. Alternate A, B, B, A in the same sess
 
 The decoder and timing comparisons used headless output. Use `--reference` immediately after the optional render selection to compare the full reference path against all enabled optimizations. Individual changes above were measured while introducing them. The [initial measurements](README.md) give additional context.
 
+### Shared sprite and background phases
+
+During settled NTSC rendering, [the PPU](../../../consoles/nes/core/video/ppu.omg) now selects the phase once for dots 65–254. Odd dots read primary OAM and initiate a background fetch. Even dots compare the sprite row and reload the background planes on phase zero. Every dot still shifts the planes. Delayed writes, interrupted copying, PAL and the reference path keep the general sequence. [Video tests](../../../consoles/nes/core/tests/video_tests.omg) check the same eight background dots during secondary clear and sprite evaluation, including MMC3 address edges and all four bytes of a selected sprite.
+
+Compare `e5c372c` (A) to the shared phase path (C) on one worker pinned to logical processor 6. A separate experiment (B) reused an eligibility check between the first two dots of an NTSC instruction cycle. It showed no reliable improvement and was discarded. Use the [run tape](../../../tests/nes/fleet/run.pads) and N = 0 for headless or 1 for rendered.
+
+~~~sh
+build/nes/fleet/omega-program 1 980 1 --run 1 tests/nes/fleet/run.pads --render N "Contra (U).nes"
+build/nes/fleet/omega-program 1 480 1 --run 1 tests/nes/fleet/run.pads --render 1 "Super Mario Bros 3 (U).nes"
+build/nes/fleet/omega-program 1 240 1 --profile 740 tests/nes/fleet/run.pads --render N "Contra (U).nes"
+~~~
+
+| Fixed work | Order | A CPU ms/field | C CPU ms/field | A wall ms/field | C wall ms/field |
+|---|---|---:|---:|---:|---:|
+| Contra headless | CAAC ACCA | 1.806 | 1.822 | 1.873 | 2.252 |
+| Contra rendered | ACCA CAAC | 2.156 | 2.057 | 2.206 | 2.102 |
+| Super Mario Bros. 3 rendered | ACCA | 2.100 | 2.002 | 2.142 | 2.064 |
+
+CPU means include process startup. Fixed-work wall times cover the fleet run from power-on. Rendered CPU and wall time fell in every pair for both games. The headless mean includes one C run taking 3.520 seconds of wall time and 2.078 seconds of process CPU for 980 fields. The other seven headless runs took 1.716–1.935 seconds of wall time. These results do not establish a fixed-work headless improvement.
+
+The following active window uses the profiler's timers for Contra fields 741–980. Headless order was ACCA CAAC and rendered order was CAAC ACCA.
+
+| Active output | Full A / C ms | Isolated PPU A / C ms | Isolated APU A / C ms |
+|---|---:|---:|---:|
+| Headless | 2.111 / 1.966 | 0.937 / 0.805 | 0.330 / 0.321 |
+| Rendered | 2.511 / 2.581 | 1.215 / 1.170 | 0.322 / 0.337 |
+
+Active headless wall time fell 6.85% on average. Active rendered wall time rose 2.8% with the unchanged audio probe up 4.7%, so the rendered scene result is inconclusive. These short shared-host measurements cannot establish fleet throughput.
+
+Final slot reports matched within each mode, including the rendered Contra reference, 963 polls, 29,182,394 cycles, 782,643 samples and all RAM, memory, PCM and picture digests. Separate checks matched Super Mario Bros. 3 at 480 rendered fields and Castlevania III at 1,170 headless fields.
+
 ### NTSC instruction clocks
 
 [Clocking](../../../consoles/nes/core/clocking.omg) takes a shorter path for NTSC instruction cycles before scanline 241 when no controller output or audio IRQ clear is pending. Both paths sample interrupt lines between the first two PPU dots. The next bus access or instruction end completes the third dot and the mapper and audio clocks. [Board tests](../../../consoles/nes/core/tests/board_tests.omg) cover a write crossing into vertical blank, NMI latency and delayed strobes. DMA, PAL and `--reference` use the general path.

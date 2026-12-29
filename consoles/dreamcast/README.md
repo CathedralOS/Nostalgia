@@ -43,6 +43,8 @@ Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. 
 
 The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. [Silicon](https://github.com/CathedralOS/Silicon/pull/39) handles the SH7750 interrupt controller and three internal-clock TMU channels. The board rejects unclaimed P4 addresses. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
 
+The runner uses [Silicon's paired FMOV port](https://github.com/CathedralOS/Silicon/pull/59) for aligned eight-byte transfers to main RAM and VRAM. The even floating-point register goes at the lower address. Both longwords are checked against the caller's backing before either is written. The [texture window](core/vram.omg) maps consecutive words to different banks, while the framebuffer view maps them contiguously. See the [Dreamcast memory map](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=19) and [VRAM interleaving](https://www.dreamcast.wiki/VRAM). Wave RAM, device registers, TA FIFO and store queues do not accept paired accesses here. [Board tests](tests/board.omg) cover the `0xF40A` store, mirrored RAM, short backing, retry and device rejection.
+
 The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, 3D rendering and sound remain outside this model. Reaching a budget only confirms that instructions executed.
 
 The [SH7750 serial port](https://github.com/CathedralOS/Silicon/pull/49) advances alongside the TMU every fourth retirement. The peripheral clock phase and FIFOs survive split runs. Completed transmissions update `cpu.scif.sent` and `cpu.scif.last`. The default link has no connected peer.
@@ -93,16 +95,23 @@ On an access fault, `requested_sectors(@dc, report)` may identify a candidate da
 
 ## PowerVR display registers
 
-The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and PowerVR scan interrupt controls remain unmapped.
+The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands remain unmapped.
 
 | Offsets | Model |
 | --- | --- |
 | `0x000–0x004` | ID and revision are read-only and return `0x17FD11DB` and `0x11`. Writes fault. |
 | `0x008` | SOFTRESET retains the low three pins until released. Direct entry starts with the pins released. |
+| `0x020`, `0x02C–0x030` | PARAM_BASE and REGION_BASE retain 24-bit byte addresses aligned to 1 MiB and 8 bytes respectively. SPAN_SORT_CFG retains bits 0, 8 and 16. |
 | `0x040` | VO_BORDER_COL retains the 24-bit color and chroma bit. |
 | `0x044–0x054`, `0x05C–0x064` | Framebuffer read and write formats, field offsets, write stride and read dimensions. |
 | `0x068–0x06C` | Write clip limits are inclusive, with 11-bit X and 10-bit Y coordinates. `inside_clip` rejects inverted ranges. |
+| `0x074–0x08C` | Shadow scale, culling, parameter configuration, pixel sample offset, perpendicular comparison value, background depth and background tag. Floating-point values retain the submitted bits. |
+| `0x098` | ISP_FEED_CFG retains the two cache fields, discard control and screen-wide pre-sort bit. |
 | `0x0A0–0x0A8` | SDRAM refresh, arbitration and configuration retain written words. Memory timing is unchanged. |
+| `0x0B0–0x0C0` | Two 24-bit fog colors, a 16-bit density and two 32-bit clamp colors. |
+| `0x0C4` | SPG_TRIGGER_POS retains two 10-bit counts. No external trigger is generated. |
+| `0x0C8` | SPG_HBLANK_INT selects the horizontal count in bits 16–25. Mode 0 matches the vertical count in bits 0–9. Mode 2 matches each horizontal line. Modes 1 and 3 fault. |
+| `0x0CC` | SPG_VBLANK_INT compares the vertical count with bits 0–9 for V-in and 16–25 for V-out. |
 | `0x0D0–0x0E0` | SPG control, horizontal and vertical blank windows, counter limits and sync widths. |
 | `0x0E4` | TEXT_CONTROL retains the written word. For a linear texture with stride selection, `texture_pitch` returns bits 4–0 times 32 in texels. |
 | `0x0E8–0x0F0` | Video output control and start offsets. |
@@ -110,14 +119,41 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 | `0x108` | PAL_RAM_CTRL selects the palette format with bits 0–1. |
 | `0x10C` | SPG_STATUS reports the vertical count in bits 0–9, field in bit 10, blank in bit 11 and horizontal and vertical sync in bits 12–13. |
 | `0x110` | FB_BURSTCTRL retains the written configuration word. |
+| `0x118` | Y_COEFF retains the written filter coefficient word. Renderer downsampling is unimplemented. |
+| `0x11C` | PT_ALPHA_REF retains an 8-bit punch-through threshold. |
+| `0x124–0x130` | TA object-list and ISP/TSP parameter bases and limits. |
+| `0x134–0x138` | Read-only TA_NEXT_OPB and TA_ITP_CURRENT initial pointers. |
+| `0x13C–0x144` | Global tile clip, object block allocation and list initialization. |
+| `0x164` | TA_NEXT_OPB_INIT sets the start of the extra object blocks. |
+| `0x200–0x3FC` | The fog table has 128 longword slots, each holding two 8-bit endpoint coefficients. |
 
 Clip and scaler setup affect the renderer's destination. Direct CPU writes to VRAM and framebuffer reads bypass them. No scaling or burst timing is simulated. Direct entry uses scaler `0x400` and burst control `0x90639`.
 
-A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch. The tile accelerator and texture renderer remain unimplemented.
+A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch.
+
+The scan generator starts with horizontal and vertical interrupt controls `0x031D0000` and `0x00150104`. The comparators run independently of blank windows and framebuffer enable. A V-in, V-out or horizontal match sets Holly normal bit 3, 4 or 5 respectively. The board accounts for elapsed matches before changing timing, accessing Holly or returning a run. Repeated events coalesce until the guest writes ones to ISTNRM. The [display tests](tests/display.omg) cover the edge timestamps, interlaced field parity, acknowledgement and split runs. Interrupt delivery to the SH-4 and automatic Maple starts remain unimplemented.
+
+## Tile accelerator input
+
+Writing `0x80000000` to TA_LIST_INIT snapshots the [TA registers](core/ta.omg) and clears the input stream. This profile requires disjoint, ascending storage in 8 MiB VRAM. The first blocks for all enabled lists must fit below TA_NEXT_OPB_INIT. A failed initialization preserves the previous frame. `block_address(@dc.pvr.ta, list, x, y)` locates the first object pointer block for a tile or returns `EMPTY` for a missing block. Current pointers are readable only after initialization and before geometry input.
+
+`burst(@mutable dc.pvr.ta, physical, bytes)` accepts a complete aligned 32-byte transfer at `0x10000000–0x107FFFFF` or `0x12000000–0x127FFFFF`. The [decoder](core/ta_packets.omg) handles single-volume packed polygons in opaque, translucent and punch-through lists. It accepts vertex types 0, 3 and 4 and preserves floating-point bit patterns. Each triangle result carries three vertices in arrival order, winding parity, a strip-end flag and the polygon state. Unsupported formats and invalid sequences leave the stream unchanged. A caller must consume each result before advancing.
+
+Store queue and channel 2 DMA delivery remain disconnected. Scalar writes to the FIFO fault. Closing a list records the input boundary only. There is no object binning, parameter writeback, rendering, list interrupt or completion signal. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip.
+
+## PowerVR tile and fog setup
+
+The [ISP setup](core/isp.omg) starts with FPU_PARAM_CFG `0x0007DF77`, HALF_OFFSET 7, ISP_FEED_CFG `0x00402000` and PT_ALPHA_REF 255. Pass a region control word to `tile(@dc.pvr.isp, control)` to decode pixel coordinates, depth clear, last-region flag and sort mode. Type 1 uses five words per region and the screen-wide sort bit. Setting FPU_PARAM_CFG bit 21 selects a six-word type 2 region with a punch-through list and a per-region sort bit. `punch_through(@dc.pvr.isp, alpha)` accepts alpha at or above the reference.
+
+For a nonnegative finite binary32 reciprocal depth, [fog](core/fog.omg) exposes `coefficient(@dc.pvr.fog, z_bits)`. It scales depth with the programmed mantissa and signed exponent, clamps the lookup, and interpolates the two coefficients from a single table entry. The functional model uses all remaining fractional bits and rounds to the nearest integer with ties upward. Hardware interpolation precision is unverified.
+
+The settings are preserved in console snapshots. The helpers do not traverse object lists or draw pixels. STARTRENDER still faults and no render-complete event is generated. [Synthetic tests](tests/geometry.omg) cover aliased SH-4 accesses, split execution, register masks, sort selection, punch-through boundaries and fog interpolation.
+
+With Silicon `971e2d8`, four local CHDs previously stopped at `0xA05F8098` were checked using `chd_probe <path> 10000000 --sysinfo`. 102 Dalmatians (UK), 4 Wheel Thunder (USA) and Dead or Alive 2 (USA) reached the instruction limit. Quake III Arena (USA) stopped at PC `0x8C024608` on unsupported opcode `0xF40A`. These checks establish progress beyond register setup. They do not establish drawing or gameplay.
 
 ## Palette and PowerVR transfer setup
 
-The [PowerVR register model](core/pvr.omg) initializes the three SDRAM words to `0x20`, `0x1F` and `0x15F28997`. These defaults and full-word readback are model choices. Asserting reset pins does not clear VRAM, palette or display timing. There are no in-flight tile or rendering operations to cancel in this implementation.
+The [PowerVR register model](core/pvr.omg) initializes the three SDRAM words to `0x20`, `0x1F` and `0x15F28997`. These defaults and full-word readback are model choices. Reset bit 0 cancels TA input and prevents initialization while asserted. It leaves the setup registers, VRAM, palette and display timing intact.
 
 The console stores 1,024 raw palette entries at `0x005F9000–0x005F9FFC`. Use aligned 32-bit accesses. Changing PAL_RAM_CTRL reinterprets the words in place. `argb(@dc.pvr, index)` decodes ARGB1555, RGB565, ARGB4444 or ARGB8888 to a 32-bit color with alpha. Texture sampling remains unimplemented.
 
