@@ -95,10 +95,19 @@ public machine run_pending_dma(
         reaches none
     {
         // First service immediate channels 2..6 (GPU, CDROM, SPU, PIO, OTC),
-        // then interleave streaming MDEC channels 0 (in) and 1 (out) with FIFO backpressure.
+        // then arm cycle-paced streaming MDEC channels 0 (in) and 1 (out) so
+        // DecDCTin/DecDCTout return cleanly before DMA1 IRQ3 completes.
         let c_imm: u64 = run_channels(dma, gpu, cdrom, spu, irqs, code_pages, main_ram, vram, spu_ram, 2u64, 0u64);
-        let c_mdec: u64 = service_mdec_pair(dma, mdec, irqs, code_pages, main_ram, 256u64, 0u64);
-        c_imm +% c_mdec
+        let mdec_ready: bool8 = (((dma.pending_mask & 1u8) != 0u8) && mdec.enable_dma_in)
+            || (((dma.pending_mask & 2u8) != 0u8) && mdec.enable_dma_out);
+        match mdec_ready && (!dma.mdec_dma_active) {
+            true -> {
+                dma.mdec_dma_active = true;
+                dma.mdec_dma_next_cycle = 0u64;
+            },
+            false -> {}
+        };
+        c_imm
     }
 
     machine run_channels(
@@ -233,48 +242,6 @@ public machine run_pending_dma(
         let c: u64 = run_dma_spu(dma, spu, irqs, code_pages, main_ram, spu_ram);
         |dma|::finish_channel_transfer(dma, 4u64, irqs);
         c
-    }
-
-    // Interleave MDEC_IN (DMA0) and MDEC_OUT (DMA1) with ring-buffer backpressure so
-    // full-frame DecDCTin transfers stream cleanly across multiple DecDCTout vertical strips.
-    machine service_mdec_pair(
-        dma: @mutable |dma|::Ps1Dma,
-        mdec: @mutable |mdec|::Ps1Mdec,
-        irqs: @mutable |interrupts|::Ps1Interrupts,
-        code_pages: @mutable |code_generation|::CodePageTracker<512>,
-        main_ram: @mutable [u32],
-        rounds: u64,
-        cycles_acc: u64
-    ) -> u64
-        terminates by rounds
-        reaches none
-    {
-        transition rounds == 0u64 {
-            true -> cycles_acc,
-            false -> mdec_round(dma, mdec, irqs, code_pages, main_ram, rounds, cycles_acc)
-        }
-    }
-
-    machine mdec_round(
-        dma: @mutable |dma|::Ps1Dma,
-        mdec: @mutable |mdec|::Ps1Mdec,
-        irqs: @mutable |interrupts|::Ps1Interrupts,
-        code_pages: @mutable |code_generation|::CodePageTracker<512>,
-        main_ram: @mutable [u32],
-        rounds: u64,
-        cycles_acc: u64
-    ) -> u64
-        requires rounds > 0u64
-        terminates by rounds
-        reaches none
-    {
-        let in_moved: u64 = pump_dma_mdec_in(dma, mdec, irqs, main_ram);
-        let out_moved: u64 = pump_dma_mdec_out(dma, mdec, irqs, code_pages, main_ram);
-        let moved: u64 = in_moved +% out_moved;
-        transition moved == 0u64 {
-            true -> cycles_acc,
-            false -> service_mdec_pair(dma, mdec, irqs, code_pages, main_ram, rounds - 1u64, cycles_acc +% moved)
-        }
     }
 
     // Channel 6 (OTC): writes reverse-linked ordering table terminated by 0x00FF_FFFF.
@@ -622,24 +589,97 @@ public machine run_pending_dma(
         };
         spu_dma_loop(spu, irqs, code_pages, main_ram, spu_ram, (addr +% 4u32) & 0x001F_FFFCu32, remaining - 1u64, to_ram);
     }
+}
 
-    // Channel 0 (Main RAM -> MDEC) with ring-buffer backpressure (< 3800 words).
-    machine pump_dma_mdec_in(
+// Advance paced MDEC DMA0/DMA1 in lockstep with CPU master cycles (~512 CPU cycles
+// per decoded macroblock burst so DecDCTin/DecDCTout return cleanly before DMA1 IRQ3!).
+public machine sync_dma_mdec(
+    dma: @mutable |dma|::Ps1Dma,
+    mdec: @mutable |mdec|::Ps1Mdec,
+    irqs: @mutable |interrupts|::Ps1Interrupts,
+    code_pages: @mutable |code_generation|::CodePageTracker<512>,
+    main_ram: @mutable [u32],
+    target_cycle: u64
+)
+    reaches none
+{
+    transition dma.mdec_dma_active {
+        false -> {},
+        true -> step_mdec_bursts(dma, mdec, irqs, code_pages, main_ram, target_cycle, 64u64)
+    }
+
+    machine step_mdec_bursts(
         dma: @mutable |dma|::Ps1Dma,
         mdec: @mutable |mdec|::Ps1Mdec,
         irqs: @mutable |interrupts|::Ps1Interrupts,
-        main_ram: @[u32]
-    ) -> u64
+        code_pages: @mutable |code_generation|::CodePageTracker<512>,
+        main_ram: @mutable [u32],
+        target_cycle: u64,
+        budget: u64
+    )
+        terminates by budget
         reaches none
     {
-        let active: bool8 = ((dma.pending_mask & 1u8) != 0u8) && mdec.enable_dma_in;
-        transition active {
-            false -> 0u64,
-            true -> feed_in_budget(dma, mdec, irqs, main_ram, 65536u64, 0u64)
+        transition (budget == 0u64) || (!dma.mdec_dma_active) {
+            true -> {},
+            false -> check_mdec_tick(dma, mdec, irqs, code_pages, main_ram, target_cycle, budget)
         }
     }
 
-    machine feed_in_budget(
+    machine check_mdec_tick(
+        dma: @mutable |dma|::Ps1Dma,
+        mdec: @mutable |mdec|::Ps1Mdec,
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        code_pages: @mutable |code_generation|::CodePageTracker<512>,
+        main_ram: @mutable [u32],
+        target_cycle: u64,
+        budget: u64
+    )
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let armed_next: u64 = match dma.mdec_dma_next_cycle == 0u64 {
+            true -> target_cycle +% 512u64,
+            false -> dma.mdec_dma_next_cycle
+        };
+        dma.mdec_dma_next_cycle = armed_next;
+        transition target_cycle < armed_next {
+            true -> {},
+            false -> run_one_mdec_burst(dma, mdec, irqs, code_pages, main_ram, target_cycle, budget)
+        }
+    }
+
+    machine run_one_mdec_burst(
+        dma: @mutable |dma|::Ps1Dma,
+        mdec: @mutable |mdec|::Ps1Mdec,
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        code_pages: @mutable |code_generation|::CodePageTracker<512>,
+        main_ram: @mutable [u32],
+        target_cycle: u64,
+        budget: u64
+    )
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let in_moved: u64 = pump_mdec_in_step(dma, mdec, irqs, main_ram, 256u64, 0u64);
+        let out_moved: u64 = pump_mdec_out_step(dma, mdec, irqs, code_pages, main_ram, 256u64, 0u64);
+        let moved: u64 = in_moved +% out_moved;
+        dma.mdec_dma_next_cycle = dma.mdec_dma_next_cycle +% 512u64;
+        let still_work: bool8 = (moved > 0u64) && ((((dma.pending_mask & 1u8) != 0u8) && mdec.enable_dma_in)
+            || (((dma.pending_mask & 2u8) != 0u8) && mdec.enable_dma_out));
+        match !still_work {
+            true -> {
+                dma.mdec_dma_active = false;
+                dma.mdec_dma_next_cycle = 0u64;
+            },
+            false -> {}
+        };
+        step_mdec_bursts(dma, mdec, irqs, code_pages, main_ram, target_cycle, budget - 1u64);
+    }
+
+    machine pump_mdec_in_step(
         dma: @mutable |dma|::Ps1Dma,
         mdec: @mutable |mdec|::Ps1Mdec,
         irqs: @mutable |interrupts|::Ps1Interrupts,
@@ -650,15 +690,16 @@ public machine run_pending_dma(
         terminates by budget
         reaches none
     {
+        let active: bool8 = ((dma.pending_mask & 1u8) != 0u8) && mdec.enable_dma_in;
         let rem: u32 = dma.channels[0u64].remaining_words;
-        let has_room: bool8 = mdec.out_count < 3800u32;
-        transition (budget > 0u64) && (rem > 0u32) && has_room {
-            true -> feed_in_one(dma, mdec, irqs, main_ram, budget, moved),
-            false -> finalize_in(dma, irqs, rem, moved)
+        let has_room: bool8 = mdec.out_count < 384u32;
+        transition active && (budget > 0u64) && (rem > 0u32) && has_room {
+            true -> feed_mdec_one(dma, mdec, irqs, main_ram, budget, moved),
+            false -> done_mdec_in(dma, irqs, active, rem, moved)
         }
     }
 
-    machine feed_in_one(
+    machine feed_mdec_one(
         dma: @mutable |dma|::Ps1Dma,
         mdec: @mutable |mdec|::Ps1Mdec,
         irqs: @mutable |interrupts|::Ps1Interrupts,
@@ -675,42 +716,26 @@ public machine run_pending_dma(
         |mdec|::write_mdec_command(mdec, w);
         dma.channels[0u64].madr = (addr +% 4u32) & 0x001F_FFFCu32;
         dma.channels[0u64].remaining_words = dma.channels[0u64].remaining_words -% 1u32;
-        feed_in_budget(dma, mdec, irqs, main_ram, budget - 1u64, moved +% 1u64)
+        pump_mdec_in_step(dma, mdec, irqs, main_ram, budget - 1u64, moved +% 1u64)
     }
 
-    machine finalize_in(
+    machine done_mdec_in(
         dma: @mutable |dma|::Ps1Dma,
         irqs: @mutable |interrupts|::Ps1Interrupts,
+        active: bool8,
         rem: u32,
         moved: u64
     ) -> u64
         reaches none
     {
-        match rem == 0u32 {
+        match active && (rem == 0u32) {
             true -> { |dma|::finish_channel_transfer(dma, 0u64, irqs); },
             false -> {}
         };
         moved
     }
 
-    // Channel 1 (MDEC -> Main RAM): drains decoded words and defers completion until full slice is filled.
-    machine pump_dma_mdec_out(
-        dma: @mutable |dma|::Ps1Dma,
-        mdec: @mutable |mdec|::Ps1Mdec,
-        irqs: @mutable |interrupts|::Ps1Interrupts,
-        code_pages: @mutable |code_generation|::CodePageTracker<512>,
-        main_ram: @mutable [u32]
-    ) -> u64
-        reaches none
-    {
-        let active: bool8 = ((dma.pending_mask & 2u8) != 0u8) && mdec.enable_dma_out;
-        transition active {
-            false -> 0u64,
-            true -> drain_out_budget(dma, mdec, irqs, code_pages, main_ram, 65536u64, 0u64)
-        }
-    }
-
-    machine drain_out_budget(
+    machine pump_mdec_out_step(
         dma: @mutable |dma|::Ps1Dma,
         mdec: @mutable |mdec|::Ps1Mdec,
         irqs: @mutable |interrupts|::Ps1Interrupts,
@@ -722,15 +747,16 @@ public machine run_pending_dma(
         terminates by budget
         reaches none
     {
+        let active: bool8 = ((dma.pending_mask & 2u8) != 0u8) && mdec.enable_dma_out;
         let rem: u32 = dma.channels[1u64].remaining_words;
         let has_data: bool8 = mdec.out_count > 0u32;
-        transition (budget > 0u64) && (rem > 0u32) && has_data {
-            true -> drain_out_one(dma, mdec, irqs, code_pages, main_ram, budget, moved),
-            false -> finalize_out(dma, irqs, rem, moved)
+        transition active && (budget > 0u64) && (rem > 0u32) && has_data {
+            true -> drain_mdec_one(dma, mdec, irqs, code_pages, main_ram, budget, moved),
+            false -> done_mdec_out(dma, irqs, active, rem, moved)
         }
     }
 
-    machine drain_out_one(
+    machine drain_mdec_one(
         dma: @mutable |dma|::Ps1Dma,
         mdec: @mutable |mdec|::Ps1Mdec,
         irqs: @mutable |interrupts|::Ps1Interrupts,
@@ -748,18 +774,19 @@ public machine run_pending_dma(
         write_ram_u32(main_ram, code_pages, addr, w);
         dma.channels[1u64].madr = (addr +% 4u32) & 0x001F_FFFCu32;
         dma.channels[1u64].remaining_words = dma.channels[1u64].remaining_words -% 1u32;
-        drain_out_budget(dma, mdec, irqs, code_pages, main_ram, budget - 1u64, moved +% 1u64)
+        pump_mdec_out_step(dma, mdec, irqs, code_pages, main_ram, budget - 1u64, moved +% 1u64)
     }
 
-    machine finalize_out(
+    machine done_mdec_out(
         dma: @mutable |dma|::Ps1Dma,
         irqs: @mutable |interrupts|::Ps1Interrupts,
+        active: bool8,
         rem: u32,
         moved: u64
     ) -> u64
         reaches none
     {
-        match rem == 0u32 {
+        match active && (rem == 0u32) {
             true -> { |dma|::finish_channel_transfer(dma, 1u64, irqs); },
             false -> {}
         };

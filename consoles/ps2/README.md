@@ -105,15 +105,15 @@ After `SetupThread`, the [thread table](core/threads.omg) has one running applic
 | `0x20 CreateThread` | Read a 36-byte `ee_thread_t` from `a0`. Copy entry, stack, size, global pointer and initial priority into the lowest free slot from 2 through 255. Return the ID and leave the thread dormant. |
 | `0x21 DeleteThread` | Release only a dormant child named in `a0`. Return its ID. |
 | `±0x2F GetThreadId` | Return the running ID. |
-| `0x30` or `±0x31 ReferThreadStatus` | Resolve `a0 = 0` to the caller. Return 1 for running, 2 for ready, 16 for dormant and 0 for a vacant slot. A null `a1` requests the status value alone. |
+| `0x30` or `±0x31 ReferThreadStatus` | Resolve `a0 = 0` to the caller. Return 1 for running, 2 for ready, 4 for waiting, 16 for dormant and 0 for a vacant slot. A null `a1` requests the status value alone. |
 
 Entry points must be word aligned. Stacks are 16-byte aligned in both base and size with room for a 0x2A0-byte context. Both ranges must lie in backed user RAM. Priorities span 0 through 127, including priority 0 used by kernel library code. Invalid contents, invalid IDs and table exhaustion return −1. An inaccessible descriptor or status buffer leaves the call stopped at the original syscall without partial output.
 
-For live IDs, nonzero `a1` must address a word-aligned 48-byte `ee_thread_status_t`. The model updates status, stack, size, both priorities, wait type and wakeup count. Other words retain their previous values. [Thread tests](tests/thread_tests.omg) check the byte layout, failed writes, slot reuse and split execution through a guest program.
+For live IDs, nonzero `a1` must address a word-aligned 48-byte `ee_thread_status_t`. The model updates status, stack, size, both priorities, wait type and wakeup count. Threads waiting on a semaphore report wait type 2 and its ID at offset 0x28. Other words retain their previous values. [Thread tests](tests/thread_tests.omg) check the byte layout, failed writes, slot reuse and split execution through a guest program.
 
 ### Cooperative scheduling
 
-The [scheduler](core/scheduler.omg) supports positive user-mode calls after thread setup. The [ready queue](core/ready_queue.omg) lists the running thread first, followed by ready threads. Smaller priority numbers run first. Equal priorities retain FIFO order.
+The [scheduler](core/scheduler.omg) supports positive user-mode calls after thread setup. The [ready queue](core/ready_queue.omg) contains the running thread and its runnable peers. Smaller priority numbers run first. Equal priorities retain FIFO order. An interrupt-form signal can leave a higher-priority thread at the head until the next rescheduling call.
 
 - `0x22 StartThread` starts dormant child `a0` with argument `a1`. The caller receives the child ID when it runs again. A higher-priority child takes over immediately. A peer waits behind the caller.
 - `0x29 ChangeThreadPriority` moves a runnable thread to the tail of priority `a1` and returns its old priority. ID zero selects the caller.
@@ -122,19 +122,28 @@ The [scheduler](core/scheduler.omg) supports positive user-mode calls after thre
 
 A new child receives a [guest frame](core/thread_context.omg) at stack top minus `0x2A0`. Its initial SP and FP equal top minus `0x20`. GP comes from the descriptor and RA from the root supplied to `SetupThread`. A yielding thread saves its register frame at SP minus `0x2A0` and resumes after the syscall. CP0, the shared heap, memory and hardware clocks remain global. Switches add no time beyond the ordinary service charge.
 
-The model checks guest backing, alignment, physical alias overlap between live stacks, entry and resume addresses, and the incoming SP before committing a switch. Seeded sessions exclude the reserved first MiB. Repeating `SetupThread` requires the main thread with no ready peers. Privileged scheduling, interrupt rescheduling and blocking waits remain unsupported. [Scheduler tests](tests/scheduler_tests.omg) cover guest return through the root, mid-delay-slot replay, ready order, stack images, restart, cleanup and atomic rejection.
+The model checks guest backing, alignment, physical alias overlap between live stacks, entry and resume addresses, and the incoming SP before committing a switch. Seeded sessions exclude the reserved first MiB. Repeating `SetupThread` requires the main thread with no ready or waiting peers. Privileged scheduling and interrupt dispatch remain unsupported. [Scheduler tests](tests/scheduler_tests.omg) cover guest return through the root, mid-delay-slot replay, ready order, stack images, restart, cleanup and atomic rejection.
 
 ### Semaphores
 
-After `SetupThread`, the [shared semaphore table](core/semaphores.omg) supports creation, deletion, signaling, immediate waits, polling and status queries. The table has 256 slots and assigns the lowest free ID from 1 through 256. Reinitializing the thread preserves the table. A successful ELF boot clears it.
+After `SetupThread`, the [shared semaphore table](core/semaphores.omg) supports creation, deletion, signaling, waits, polling and status queries. The table has 256 slots and assigns the lowest free ID from 1 through 256. Reinitializing the thread preserves the table. A successful ELF boot clears it.
 
 - `0x40 CreateSema` takes a 24-byte `ee_sema_t` pointer in `a0`. It requires a positive signed maximum and a nonnegative initial count at most that maximum.
-- `0x41 DeleteSema` releases an ID. `0x42 SignalSema` increments the count. The EE can signal beyond the nominal maximum. This model returns an error at the signed 32-bit limit.
-- `0x44 WaitSema` and `0x45 PollSema` consume one available token. An empty poll returns -1. An empty wait leaves the original syscall exception latched because semaphore wait queues are unimplemented.
-- `0x47 ReferSemaStatus` writes count, maximum, zero waiters and option into the structure at `a1`. It leaves the initial count and attribute fields untouched.
+- `0x41 DeleteSema` cancels all waits on the semaphore with −1, releases its ID and reschedules when waiters were present.
+- `0x42 SignalSema` hands the token to the oldest waiter on that semaphore and reschedules. Without waiters it increments the count, even past the nominal maximum, up to the signed 32-bit limit.
+- `0x44 WaitSema` and `0x45 PollSema` consume one available token. An empty poll returns −1. An empty wait saves the caller and selects the highest-priority runnable peer. If no peer exists the syscall remains stopped.
+- `0x47 ReferSemaStatus` writes count, maximum, waiter count and option into the structure at `a1`. It leaves the initial count and attribute fields untouched.
 - Interrupt selectors `-0x43`, `-0x46`, `-0x48` and `-0x49` perform the corresponding signal, poll, status and delete operations. Positive `0x49` remains reserved.
 
-Operations on existing semaphores take the ID in `a0`. Successful calls return the ID. Invalid IDs, invalid counts and table exhaustion return -1. Descriptor pointers must be word-aligned and fully backed by accessible RAM. Invalid pointers leave the syscall unhandled without partial output.
+Operations on existing semaphores take the ID in `a0`. Successful calls return the ID except that `iSignalSema` returns −2 when it releases a waiter. Interrupt forms defer switching. Invalid IDs, invalid counts and table exhaustion return −1. Descriptor pointers must be word-aligned and fully backed by accessible RAM. Invalid pointers leave the syscall unhandled without partial output.
+
+The [wait queue](core/semaphore_wait.omg) records blocked thread IDs in arrival order. A queued wait counts as a completed service only when signaled or cancelled. Its result is written to the saved guest frame. The releasing syscall is reported as `last_service`. [Guest tests](tests/wait_tests.omg) cover split execution, FIFO selection with different priorities, direct handoff, saved return values and cancellation after failed frame validation.
+
+### OSD settings
+
+After thread setup, `0x4B GetOsdConfigParam` writes a little-endian four-byte settings word at `a0`. `0x4A SetOsdConfigParam` reads the same format and retains all bits for this session. Both calls leave `v0` untouched and require a nonzero, word-aligned pointer to accessible RAM outside any seeded kernel region.
+
+Each successful ELF boot starts with `console.state.osd_word = 0x00012010`. This selects OSD version 1, English in both language fields, 4:3, RGB, digital audio enabled, UTC and zero PS1 driver flags. Set the field after ELF boot and before the first `run_with_kernel` to reproduce a different profile. The profile is independent of host settings and firmware region. No NVRAM persistence, early Japanese kernel variations, extended ConfigParam2 calls or changes to display output are modeled.
 
 ### Guest syscall registration
 

@@ -42,6 +42,7 @@ public data PendingCdStage [copy] {
     case SecondInt2Reset;
     case SecondInt2TestVersion;
     case SecondInt2MotorOn;
+    case ReadSeekStart;
 }
 
 public data Ps1Cdrom [copy] {
@@ -66,6 +67,7 @@ public data Ps1Cdrom [copy] {
     filter_channel: u8;     // Setfilter channel number
     last_sector_hdr: [u8; 8]; // Cached header+subheader for GetlocL (0x10)
     header_valid: bool8;    // True once a valid sector header has been read/seeked
+    seek_failed: bool8;     // True after out-of-range SeekL until next valid seek/read/init
     // Physical drive state
     disc_inserted: bool8;
     disc_total_sectors: u32;
@@ -130,6 +132,7 @@ public machine create_cdrom(
         filter_file: 0u8,
         filter_channel: 0u8,
         header_valid: false,
+        seek_failed: false,
         disc_inserted: false,
         disc_total_sectors: 0u32,
         region_code: |sbi|::REGION_NTSC_U,
@@ -232,6 +235,7 @@ public machine insert_chd_disc_mount(
     };
     cd.disc_inserted = total_sec > 0u32;
     cd.disc_total_sectors = total_sec;
+    cd.seek_failed = false;
     cd.surface = surface;
     cd.disc_swap_events = cd.disc_swap_events +% 1u64;
     match !surface.lid_sensor_jammed_closed {
@@ -280,6 +284,7 @@ public machine insert_disc_image(
     cd.disc_inserted = disc_size_bytes >= RAW_SECTOR_BYTES;
     let total_sec64: u64 = disc_size_bytes / RAW_SECTOR_BYTES;
     cd.disc_total_sectors = (total_sec64 & 0xFFFF_FFFFu64) as u32;
+    cd.seek_failed = false;
     cd.surface = surface;
     cd.disc_swap_events = cd.disc_swap_events +% 1u64;
     // Unless the lid sensor is jammed closed (swap trick), swapping marks shell opened.
@@ -574,13 +579,16 @@ public machine write_cdrom_reg(
     )
         reaches none
     {
-        // Authentic HC05 latency: latch command with BUSYSTS=1 and emit INT3 asynchronously in `sync_cdrom`
-        // so PsyQ `libcd` / SCPH BIOS finish setting up their pending-command state before IRQ2 arrives.
+        // Authentic HC05 MCU command ACK latency (~45,000 cycles; ~75,000 for Init/Reset)
+        // matching ps1-tests `cdrom/timing` hardware measurements on SCPH-1001.
         match bank == 0u8 {
             true -> {
                 cd.has_pending_cmd = true;
                 cd.pending_cmd = value;
-                cd.cmd_delay_countdown = 2000u32;
+                cd.cmd_delay_countdown = match (value == 0x0Au8) || (value == 0x1Cu8) {
+                    true -> 75_000u32,
+                    false -> 45_000u32
+                };
             },
             false -> {} // Sound map / audio volume banks
         };
@@ -796,11 +804,25 @@ machine execute_cd_command(
         trigger_cd_irq(cd, 3u8, irqs);
     }
 
+    machine push_seek_error_int5(
+        cd: @mutable Ps1Cdrom,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        clear_response_fifo(cd);
+        push_response(cd, CD_STAT_SEEK_ERROR);
+        push_response(cd, 0x04u8);
+        cd.read_error_events = cd.read_error_events +% 1u64;
+        trigger_cd_irq(cd, 5u8, irqs);
+    }
+
     machine cmd_getloc_l(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
         cd.param_count = 0u8;
-        transition cd.header_valid {
-            false -> push_int5_error(cd, 0x80u8, irqs),
-            true -> respond_hdr(cd, irqs)
+        transition {
+            cd.seek_failed -> push_seek_error_int5(cd, irqs),
+            !cd.header_valid -> push_int5_error(cd, 0x80u8, irqs),
+            _ -> respond_hdr(cd, irqs)
         }
 
         machine respond_hdr(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
@@ -855,18 +877,41 @@ machine execute_cd_command(
         }
 
         machine start_reading(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
+            let need_seek: bool8 = cd.setloc_pending || (!cd.reading);
+            let old_lba: u32 = cd.current_lba;
             match cd.setloc_pending {
                 true -> { cd.current_lba = cd.setloc_lba; cd.setloc_pending = false; },
                 false -> {}
             };
+            let delta_lba: u32 = match cd.current_lba >= old_lba {
+                true -> cd.current_lba -% old_lba,
+                false -> old_lba -% cd.current_lba
+            };
+            // Authentic PS1 KSM-440ACM optical sled seek latency: ~300k cycles short seek,
+            // scaling linearly with track distance (~32 cycles/sector, capped at ~10M cycles).
+            let raw_seek: u32 = 300_000u32 +% (delta_lba *% 32u32);
+            let seek_cycles: u32 = match raw_seek > 10_000_000u32 { true -> 10_000_000u32, false -> raw_seek };
+            cd.seek_failed = false;
             cd.motor_on = true;
-            cd.reading = true;
-            cd.seeking = false;
             let double_speed: bool8 = (cd.mode_reg & 0x80u8) != 0u8;
             let base_lat: u32 = cd.surface.read_latency_cycles;
             cd.sector_countdown = match double_speed {
                 true -> base_lat >>% 1u32,
                 false -> base_lat
+            };
+            match need_seek {
+                true -> {
+                    // Authentic PS1 drive state: ReadN/ReadS seeks to target LBA first (GetStat = 0x42),
+                    // then transitions seamlessly into continuous Reading (0x22) for sector delivery!
+                    cd.seeking = true;
+                    cd.reading = false;
+                    cd.pending_stage = PendingCdStage::ReadSeekStart;
+                    cd.stage_countdown = seek_cycles;
+                },
+                false -> {
+                    cd.seeking = false;
+                    cd.reading = true;
+                }
             };
             push_response(cd, compute_stat_byte(cd));
             trigger_cd_irq(cd, 3u8, irqs);
@@ -875,16 +920,29 @@ machine execute_cd_command(
 
     machine cmd_seek(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
         cd.param_count = 0u8;
-        match cd.setloc_pending {
-            true -> { cd.current_lba = cd.setloc_lba; cd.setloc_pending = false; },
-            false -> {}
-        };
-        cd.reading = false;
-        cd.seeking = true;
-        push_response(cd, compute_stat_byte(cd));
-        trigger_cd_irq(cd, 3u8, irqs);
-        cd.pending_stage = PendingCdStage::SecondInt2Seek;
-        cd.stage_countdown = 12000u32;
+        transition cd.lid_open || !cd.disc_inserted {
+            true -> seek_no_disc(cd, irqs),
+            false -> start_seek(cd, irqs)
+        }
+
+        machine seek_no_disc(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
+            cd.header_valid = false;
+            push_int5_error(cd, 0x80u8, irqs);
+        }
+
+        machine start_seek(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
+            match cd.setloc_pending {
+                true -> { cd.current_lba = cd.setloc_lba; cd.setloc_pending = false; },
+                false -> {}
+            };
+            cd.reading = false;
+            cd.playing = false;
+            cd.seeking = true;
+            push_response(cd, compute_stat_byte(cd));
+            trigger_cd_irq(cd, 3u8, irqs);
+            cd.pending_stage = PendingCdStage::SecondInt2Seek;
+            cd.stage_countdown = 300_000u32;
+        }
     }
 
     machine cmd_pause(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
@@ -893,10 +951,10 @@ machine execute_cd_command(
         cd.reading = false;
         cd.seeking = false;
         cd.playing = false;
-        cd.header_valid = false;
+        // Real PS1 hardware preserves `header_valid` across Pause (verified by ps1-tests `cdrom/getloc`).
         trigger_cd_irq(cd, 3u8, irqs);
         cd.pending_stage = PendingCdStage::SecondInt2Pause;
-        cd.stage_countdown = 8000u32;
+        cd.stage_countdown = 1_010_000u32;
     }
 
     machine cmd_stop(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
@@ -909,7 +967,7 @@ machine execute_cd_command(
         cd.header_valid = false;
         trigger_cd_irq(cd, 3u8, irqs);
         cd.pending_stage = PendingCdStage::SecondInt2Stop;
-        cd.stage_countdown = 8000u32;
+        cd.stage_countdown = 1_010_000u32;
     }
 
     machine cmd_motor_on(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
@@ -918,7 +976,7 @@ machine execute_cd_command(
         cd.motor_on = cd.disc_inserted && !cd.lid_open;
         trigger_cd_irq(cd, 3u8, irqs);
         cd.pending_stage = PendingCdStage::SecondInt2MotorOn;
-        cd.stage_countdown = 12000u32;
+        cd.stage_countdown = 400_000u32;
     }
 
     machine cmd_init(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
@@ -928,10 +986,12 @@ machine execute_cd_command(
         cd.reading = false;
         cd.seeking = false;
         cd.playing = false;
-        cd.header_valid = false;
+        // Real PS1 hardware preserves `header_valid` across `Init` once a sector has been decoded
+        // (verified by ps1-tests `cdrom/getloc`: fails after initial power-on Init, succeeds after Read+Init!).
+        cd.seek_failed = false;
         trigger_cd_irq(cd, 3u8, irqs);
         cd.pending_stage = PendingCdStage::SecondInt2Init;
-        cd.stage_countdown = 12000u32;
+        cd.stage_countdown = 476_000u32;
     }
 
     machine cmd_get_id(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
@@ -939,7 +999,7 @@ machine execute_cd_command(
         push_response(cd, compute_stat_byte(cd));
         trigger_cd_irq(cd, 3u8, irqs);
         cd.pending_stage = PendingCdStage::SecondInt2GetId;
-        cd.stage_countdown = 18000u32;
+        cd.stage_countdown = 30_000u32;
     }
 
     machine cmd_get_tn(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
@@ -978,22 +1038,29 @@ machine execute_cd_command(
 
     machine cmd_getloc_p(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
         cd.param_count = 0u8;
-        let sbi_hit: |sbi|::SbiLookup = |sbi|::lookup_sbi_lba(@cd.sbi, cd.current_lba);
-        match sbi_hit {
-            |sbi|::SbiLookup::Hit { entry } -> {
-                // LibCrypt `.sbi` Q-subchannel override: `[TNO, IDX, RMIN, RSEC, RFRM, AMIN, ASEC, AFRM]`
-                push_response(cd, entry.q[1u64]);
-                push_response(cd, entry.q[2u64]);
-                push_response(cd, entry.q[3u64]);
-                push_response(cd, entry.q[4u64]);
-                push_response(cd, entry.q[5u64]);
-                push_response(cd, entry.q[7u64]);
-                push_response(cd, entry.q[8u64]);
-                push_response(cd, entry.q[9u64]);
-                trigger_cd_irq(cd, 3u8, irqs);
-            },
-            |sbi|::SbiLookup::Miss -> emit_normal_getloc_p(cd, irqs)
-        };
+        transition cd.seek_failed {
+            true -> push_seek_error_int5(cd, irqs),
+            false -> lookup_or_emit_getloc_p(cd, irqs)
+        }
+
+        machine lookup_or_emit_getloc_p(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
+            let sbi_hit: |sbi|::SbiLookup = |sbi|::lookup_sbi_lba(@cd.sbi, cd.current_lba);
+            match sbi_hit {
+                |sbi|::SbiLookup::Hit { entry } -> {
+                    // LibCrypt `.sbi` Q-subchannel override: `[TNO, IDX, RMIN, RSEC, RFRM, AMIN, ASEC, AFRM]`
+                    push_response(cd, entry.q[1u64]);
+                    push_response(cd, entry.q[2u64]);
+                    push_response(cd, entry.q[3u64]);
+                    push_response(cd, entry.q[4u64]);
+                    push_response(cd, entry.q[5u64]);
+                    push_response(cd, entry.q[7u64]);
+                    push_response(cd, entry.q[8u64]);
+                    push_response(cd, entry.q[9u64]);
+                    trigger_cd_irq(cd, 3u8, irqs);
+                },
+                |sbi|::SbiLookup::Miss -> emit_normal_getloc_p(cd, irqs)
+            };
+        }
 
         machine emit_normal_getloc_p(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
             let trk_idx: u64 = |sector|::find_active_track_index(@cd.track_start_lba, cd.track_count, cd.current_lba);
@@ -1328,10 +1395,20 @@ public machine sync_cdrom_stream<'mem>(
         clear_response_fifo(cd);
 
         transition stage {
+            PendingCdStage::ReadSeekStart -> finish_read_seek_start(cd),
             PendingCdStage::SecondInt2GetId -> finish_get_id(cd, irqs),
             PendingCdStage::SecondInt2Seek -> finish_seek(cd, disc_image, chd_backing, chd_mount, irqs),
             _ -> finish_generic_int2(cd, irqs)
         }
+    }
+
+    machine finish_read_seek_start(
+        cd: @mutable Ps1Cdrom
+    )
+        reaches none
+    {
+        cd.seeking = false;
+        cd.reading = cd.disc_inserted && !cd.lid_open;
     }
 
     machine finish_seek(
@@ -1344,9 +1421,34 @@ public machine sync_cdrom_stream<'mem>(
         reaches none
     {
         cd.seeking = false;
-        cache_sector_hdr_stream(cd, disc_image, chd_backing, chd_mount, cd.current_lba);
-        push_response(cd, compute_stat_byte(cd));
-        trigger_cd_irq(cd, 2u8, irqs);
+        transition cd.current_lba >= cd.disc_total_sectors {
+            true -> seek_oob_fault(cd, irqs),
+            false -> seek_ok_int2(cd, disc_image, chd_backing, chd_mount, irqs)
+        }
+
+        machine seek_oob_fault(cd: @mutable Ps1Cdrom, irqs: @mutable |interrupts|::Ps1Interrupts) reaches none {
+            cd.header_valid = false;
+            cd.seek_failed = true;
+            push_response(cd, CD_STAT_SEEK_ERROR);
+            push_response(cd, 0x04u8);
+            cd.read_error_events = cd.read_error_events +% 1u64;
+            trigger_cd_irq(cd, 5u8, irqs);
+        }
+
+        machine seek_ok_int2(
+            cd: @mutable Ps1Cdrom,
+            disc_image: @[u8],
+            chd_backing: @mutable |disc_stream|::Ps1ChdBacking<'mem>,
+            chd_mount: @mutable |disc_stream|::Ps1ChdMount,
+            irqs: @mutable |interrupts|::Ps1Interrupts
+        )
+            reaches none
+        {
+            cd.seek_failed = false;
+            cache_sector_hdr_stream(cd, disc_image, chd_backing, chd_mount, cd.current_lba);
+            push_response(cd, compute_stat_byte(cd));
+            trigger_cd_irq(cd, 2u8, irqs);
+        }
     }
 
     machine finish_generic_int2(

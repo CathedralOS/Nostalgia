@@ -40,11 +40,17 @@ The runnable ordering follows [PS2tek](https://psi-rockin.github.io/ps2tek/#bios
 
 New frames use a zeroed image, reset FCR31, the [StartThread argument](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1941-L1964) and the guest's setup root as the return address. These initial values, strict stack checks and rejection when no successor exists are compatibility choices. The model omits interrupt context saves, asynchronous scheduling and BIOS cycle accounting.
 
+## OSD settings
+
+PS2SDK defines the [selector numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L87-L88), [void call signatures](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L403-L404), [packed ConfigParam fields](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/osd_config.h#L73-L92) and [guest read/modify/write use](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/src/osd_config.c#L191-L248). [Play! GetOsdConfigParam](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2693-L2706) provides a second example of the four-byte transfer. The initial settings and session lifetime are choices of this direct-entry model.
+
 ## Semaphores
 
 The [PS2SDK kernel header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L181-L189) defines the descriptor layout and a 256-object limit. The [syscall numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L77-L86) identify interrupt variants, and the [EE syscall table](https://www.psdevwiki.com/ps2/EE_Syscalls) distinguishes reserved positive 0x49 from negative iDeleteSema. The [PS2SDK semaphore documentation](https://akuhak.github.io/ps2sdk-doxy/ee/group__libkernel.html) describes the different outcomes of an empty wait and an empty poll.
 
-Return IDs, error values and the status fields written follow [Play! semaphore services](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2522-L2691). The behavior of signals past `max_count` agrees with [PS2 developer observations](https://www.psx-place.com/threads/newlib-porting-challenges.26821/page-2). First-free allocation, rejection of invalid initial counts, and the signed overflow guard are explicit model choices. Interrupt delivery, queues of semaphore waiters and preemption remain outside this model.
+Return IDs, error values and the status fields written generally follow [Play! semaphore services](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2522-L2691). The behavior of signals past `max_count` agrees with [PS2 developer observations](https://www.psx-place.com/threads/newlib-porting-challenges.26821/page-2). First-free allocation, rejection of invalid initial counts and the signed overflow guard are explicit model choices.
+
+[Play! waiter handling](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1121-L1212) informs FIFO selection and updating saved return values on release or cancellation. For `iSignalSema` the model follows [PS2tek](https://israpps.github.io/ps2tek/PS2/BIOS/EE_Syscalls.html) on deferred rescheduling and the −2 wake result. [PS2SDK](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L211-L230) defines wait type 2 and the wait ID field. Deferring interrupt-form deletion and leaving a wait stopped without a runnable peer are profile choices. Interrupt delivery and suspended waiters remain unimplemented.
 
 ## Guest syscall registration
 

@@ -13,6 +13,12 @@ Hardware-faithful, statically crash-free (`reaches none`) SNES / Super Famicom c
 | [hardware/](hardware/) | Cartridge edge/slot pin model, external RGB monitor receiver, Fabrica `.fab` circuits, and SHVC-CPU-01 / SNS-001 EDA models (`nostalgia_snes_hardware`) |
 | [tests/tests.omg](tests/tests.omg) | Room-level Psi + native `--compare-tests` covering profile hashing, cartridge loading, cycle/field stepping, warm reset vs. cold power cycle, savestate round-trips, and corruption rejection |
 
+## Mid-frame checkpoints
+
+The binary codec writes version 2 with the same `NSNSST01` magic. It appends the 256 OBJ pixels already fetched for the next scanline after the variable SRAM prefix. That line is part of the live state hash. Altering OAM or VRAM after fetch must not change what the next line displays. Each save grows by 2,048 bytes and still fits the published buffer bounds.
+
+Version 1 remains readable. Its missing OBJ line is cleared on load, so one line of sprites may be absent when resuming mid-frame. Previous framebuffer contents and already emitted PCM are outside this checkpoint. Cartridge coprocessor state is still incomplete. See [the restore test](tests/tests.omg) for the two supported layouts and rejection of mismatched lengths before any live state changes.
+
 ## Hardware Clocks & Regions
 
 | Region | Master Clock (`rate_num / rate_den` Hz) | Video Standard |

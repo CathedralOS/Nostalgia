@@ -34,6 +34,21 @@ pixel0=4294934528 pixel1=4278223103
 
 At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 16. Each budget unit is one Silicon step. A repeated string instruction may take several steps to retire. Diagnostics show the final PC, ESP, EAX, display start and retirement count. For faults they include the address, vector, port or opcode when Silicon provides it. A halt alone makes no claim about gameplay, successful initialization or picture accuracy.
 
+## Guest-programmed scanout
+
+Use binary stdout redirection, for example in PowerShell 7.4 or later. The first command runs a built-in [x86 color bars guest](bars.omg). The second accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
+
+~~~powershell
+build/xbox-probe/omega-program.exe --bars 400000 > build/xbox-bars.ppm
+build/xbox-probe/omega-program.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
+~~~
+
+The guest programs the [CRTC, pixel format and framebuffer address](../../consoles/xbox/README.md#linear-display-reads). It uses repeated x86 stores into the high RAM alias to draw eight fading bars at 640×480 with 16 bytes of padding per row. The host verifies the mode and all 307,200 pixels against an independent RGB calculation before emitting the picture. The app tests also replay the same instructions on an 8×4 image and check the pixels, padding, step count and display phase.
+
+The full guest reaches HLT at 335,064 steps and 31,704 retired instructions. Each repeated store takes one step per pixel. At one fewer step the probe exits with code 16 and writes no pixels. The complete PPM is 921,615 bytes including its header.
+
+Both commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. Only `--bars` applies the pattern check. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. This tests CPU drawing and linear scanout. It requires no 3D engine, kernel or firmware.
+
 ## Firmware reset
 
 ```powershell
@@ -77,6 +92,8 @@ Successful runs write these two lines to standard output. Failures write a diagn
 | 15 | CPU fault, unhandled I/O, interrupt or unsupported instruction |
 | 16 | Guest step limit reached before HLT |
 | 17 | Built-in sample halted with incorrect stack or scanout |
+| 18 | Unsupported or invalid programmed display |
+| 19 | Frame row write failed |
 
 ## Regression checks
 
