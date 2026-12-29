@@ -5,8 +5,10 @@
 // buffer directly to WebGPU WGSL `ps1_vram_scanout` (with automatic WebGL2 fallback).
 
 use {nostalgia_console_ps1}/console.omg as ps1_con;
+use {nostalgia_host_graphics}/compute_silicon.omg as cs;
 use {nostalgia_host_graphics}/gpu_present.omg as gpres;
 use {nostalgia_host_graphics}/ps1_compute_shader.omg as ps1_cs;
+use {nostalgia_host_graphics}/ps1_gp0_bridge.omg as gp0_br;
 use {nostalgia_ps1_core}/bios_hle.omg as ps1_hle;
 use {nostalgia_ps1_core}/cdrom/cdrom.omg as ps1_cd;
 use {nostalgia_ps1_core}/bus/dma.omg as ps1_dma;
@@ -23,7 +25,12 @@ use {silicon_execution}/code_generation.omg as code_gen;
 use {silicon_mips}/registers.omg as mips_regs;
 
 public const WEB_BIOS_CAP: u64 = 524_288u64;
-public const WEB_ROM_CAP: u64 = 16_777_216u64; // 16 MiB drag-and-drop buffer
+public const WEB_DISC_CAP: u64 = 786_432_000u64; // 750 MiB dynamic WASM linear-memory disc arena
+public const WEB_SBI_CAP: u64 = 16_384u64;
+
+public data WebDiscStorage {
+    bytes: [u8; 786432000];
+}
 
 public data WebPs1Regs {
     valid: bool8;
@@ -53,11 +60,15 @@ public data Ps1WebSession {
     ram: |ps1_con|::Ps1RamBuffers;
     chd: |ps1_con|::Ps1ChdBuffers;
     bios_buf: [u8; 524288];
-    rom_buf: [u8; 16777216];
+    sbi_buf: [u8; 16384];
     pcm_out: [i16; 2048];
     pcm_frames_ready: u32;
     bios_len: u64;
     rom_len: u64;
+    sbi_len: u64;
+    cue_track_count: u8;
+    cue_start_lba: [u32; 32];
+    cue_is_audio: [bool8; 32];
     has_user_rom: bool8;
     frames: u64;
     pad_buttons: u16;
@@ -66,7 +77,10 @@ public data Ps1WebSession {
     pad_rx: u8;
     pad_ry: u8;
     pad_analog: bool8;
+    pgxp_enabled: bool8;
     last_vram_hash: u64;
+    gp0_enc: |gp0_br|::Ps1Gp0RingEncoder;
+    cmd_ring: |cs|::SiliconCmdRing;
     regs: WebPs1Regs;
 }
 
@@ -75,14 +89,43 @@ public machine session_bytes() -> u64 reaches none {
 }
 
 public machine bios_buf_cap() -> u32 reaches none { WEB_BIOS_CAP as u32 }
-public machine rom_buf_cap() -> u32 reaches none { WEB_ROM_CAP as u32 }
+public machine rom_buf_cap() -> u32 reaches none { WEB_DISC_CAP as u32 }
+public machine sbi_buf_cap() -> u32 reaches none { WEB_SBI_CAP as u32 }
 
 public machine bios_buf_ptr(s: @mutable Ps1WebSession) -> u32 reaches none {
     (address_of(@mutable s.bios_buf[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
 }
 
-public machine rom_buf_ptr(s: @mutable Ps1WebSession) -> u32 reaches none {
-    (address_of(@mutable s.rom_buf[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
+public machine sbi_buf_ptr(s: @mutable Ps1WebSession) -> u32 reaches none {
+    (address_of(@mutable s.sbi_buf[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
+}
+
+public machine clear_cue_tracks(s: @mutable Ps1WebSession) reaches none {
+    s.cue_track_count = 0u8;
+    s.sbi_len = 0u64;
+}
+
+public machine add_cue_track(s: @mutable Ps1WebSession, start_lba: u32, is_audio: u32) -> u32 reaches none {
+    let idx: u64 = s.cue_track_count as u64;
+    transition idx < 32u64 {
+        false -> 0u32,
+        true -> store_t(s, idx, start_lba, is_audio != 0u32)
+    }
+
+    machine store_t(s: @mutable Ps1WebSession, idx: u64, lba: u32, audio: bool8) -> u32
+        requires idx < 32u64
+        reaches none
+    {
+        s.cue_start_lba[idx] = lba;
+        s.cue_is_audio[idx] = audio;
+        s.cue_track_count = (idx + 1u64) as u8;
+        1u32
+    }
+}
+
+public machine set_sbi_len(s: @mutable Ps1WebSession, len: u32) -> u32 reaches none {
+    s.sbi_len = match (len as u64) <= WEB_SBI_CAP { true -> len as u64, false -> WEB_SBI_CAP };
+    1u32
 }
 
 public machine vram_ptr(s: @Ps1WebSession) -> u32 reaches none {
@@ -95,6 +138,23 @@ public machine fb_ptr(s: @Ps1WebSession) -> u32 reaches none {
 
 public machine pcm_ptr(s: @Ps1WebSession) -> u32 reaches none {
     (address_of(@s.pcm_out[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
+}
+
+public machine cmd_ring_ptr(s: @Ps1WebSession) -> u32 reaches none {
+    (address_of(@s.cmd_ring.words[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
+}
+
+public machine cmd_ring_words(s: @Ps1WebSession) -> u32 reaches none {
+    (s.cmd_ring.word_count & 0xFFFF_FFFFu64) as u32
+}
+
+public machine mode24(s: @Ps1WebSession) -> u32 reaches none {
+    transition (s.regs.gpu.display_mode & 0x10u8) != 0u8 { true -> 1u32, false -> 0u32 }
+}
+
+public machine set_pgxp(s: @mutable Ps1WebSession, on: u32) -> u32 reaches none {
+    s.pgxp_enabled = on != 0u32;
+    transition s.pgxp_enabled { true -> 1u32, false -> 0u32 }
 }
 
 public machine pcm_frames(s: @Ps1WebSession) -> u32 reaches none { s.pcm_frames_ready }
@@ -292,7 +352,45 @@ machine hash_vram_fnv1a(vram: @[u16]) -> u64 reaches none {
     }
 }
 
-public machine boot(s: @mutable Ps1WebSession) reaches none {
+machine apply_web_cue_tracks<'m>(
+    con: @mutable |ps1_con|::Ps1Console<'m>,
+    track_count: u8,
+    start_lba: @[u32; 32],
+    is_audio: @[bool8; 32],
+    i: u64
+)
+    requires i <= 32u64
+    terminates by 32u64 - i
+    reaches none
+{
+    let lim: u64 = match (track_count as u64) <= 32u64 { true -> track_count as u64, false -> 32u64 };
+    match (i == 0u64) && (lim > 0u64) {
+        true -> { con.board.cdrom.track_count = lim as u8; },
+        false -> {}
+    };
+    transition i < lim {
+        false -> {},
+        true -> step_ct(con, track_count, start_lba, is_audio, i)
+    }
+
+    machine step_ct<'m>(
+        con: @mutable |ps1_con|::Ps1Console<'m>,
+        track_count: u8,
+        start_lba: @[u32; 32],
+        is_audio: @[bool8; 32],
+        i: u64
+    )
+        requires i < 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        con.board.cdrom.track_start_lba[i] = start_lba[i];
+        con.board.cdrom.track_is_audio[i] = is_audio[i];
+        apply_web_cue_tracks(con, track_count, start_lba, is_audio, i + 1u64);
+    }
+}
+
+public machine boot(s: @mutable Ps1WebSession, disc: @WebDiscStorage) reaches none {
     s.frames = 0u64;
     s.pcm_frames_ready = 0u32;
     s.pad_buttons = 0u16;
@@ -300,13 +398,14 @@ public machine boot(s: @mutable Ps1WebSession) reaches none {
     s.pad_analog = false;
 
     let blen: u64 = match s.bios_len <= WEB_BIOS_CAP { true -> s.bios_len, false -> WEB_BIOS_CAP };
-    let rlen: u64 = match s.rom_len <= WEB_ROM_CAP { true -> s.rom_len, false -> WEB_ROM_CAP };
-    let has_exe: bool8 = s.has_user_rom && is_psx_exe(@s.rom_buf[0u64..rlen]);
+    let rlen: u64 = match s.rom_len <= WEB_DISC_CAP { true -> s.rom_len, false -> WEB_DISC_CAP };
+    let slen: u64 = match s.sbi_len <= WEB_SBI_CAP { true -> s.sbi_len, false -> WEB_SBI_CAP };
+    let has_exe: bool8 = s.has_user_rom && is_psx_exe(@disc.bytes[0u64..rlen]);
     let disc_len: u64 = match s.has_user_rom && !has_exe { true -> rlen, false -> 0u64 };
 
     let backing: |ps1_con|::Ps1MemoryBacking = |ps1_con|::bind_ram_buffers_with_chd(
         @s.bios_buf[0u64..blen],
-        @s.rom_buf[0u64..disc_len],
+        @disc.bytes[0u64..disc_len],
         @mutable s.ram,
         @mutable s.chd
     );
@@ -314,10 +413,23 @@ public machine boot(s: @mutable Ps1WebSession) reaches none {
     con.tier1_enabled = true;
     match {
         has_exe && (blen >= 65536u64) -> {
-            _ = |ps1_con|::boot_bios_then_sideload_exe(@mutable con, @s.rom_buf[0u64..rlen], 20_000_000u64);
+            _ = |ps1_con|::boot_bios_then_sideload_exe(@mutable con, @disc.bytes[0u64..rlen], 20_000_000u64);
         },
         has_exe -> {
-            _ = |ps1_con|::load_ps_exe(@mutable con, @s.rom_buf[0u64..rlen]);
+            _ = |ps1_con|::load_ps_exe(@mutable con, @disc.bytes[0u64..rlen]);
+        },
+        s.has_user_rom && (disc_len > 0u64) -> {
+            |ps1_con|::swap_disc_image(@mutable con, @disc.bytes[0u64..disc_len]);
+            |ps1_con|::reset_console(@mutable con);
+            apply_web_cue_tracks(@mutable con, s.cue_track_count, @s.cue_start_lba, @s.cue_is_audio, 0u64);
+            match slen >= 4u64 {
+                true -> { _ = |ps1_con|::load_sbi_bytes(@mutable con, @s.sbi_buf[0u64..slen]); },
+                false -> {}
+            };
+            match blen < 65536u64 {
+                true -> { _ = |ps1_con|::boot_disc_via_hle(@mutable con); },
+                false -> {}
+            };
         },
         !s.has_user_rom && (blen < 65536u64) -> {
             install_builtin_mips_demo(@mutable con.board.memory.main_ram[..]);
@@ -328,23 +440,25 @@ public machine boot(s: @mutable Ps1WebSession) reaches none {
         _ -> {}
     };
     |ps1_con|::flush_caches(@mutable con);
+    s.gp0_enc = |gp0_br|::create_ps1_gp0_encoder();
+    |cs|::reset_cmd_ring(@mutable s.cmd_ring);
     capture_regs(@mutable s.regs, @con);
 }
 
-public machine reset(s: @mutable Ps1WebSession) reaches none {
-    boot(s);
+public machine reset(s: @mutable Ps1WebSession, disc: @WebDiscStorage) reaches none {
+    boot(s, disc);
 }
 
-public machine load_bios(s: @mutable Ps1WebSession, len: u32) -> u32 reaches none {
+public machine load_bios(s: @mutable Ps1WebSession, disc: @WebDiscStorage, len: u32) -> u32 reaches none {
     s.bios_len = match (len as u64) <= WEB_BIOS_CAP { true -> len as u64, false -> WEB_BIOS_CAP };
-    boot(s);
+    boot(s, disc);
     1u32
 }
 
-public machine load_rom(s: @mutable Ps1WebSession, len: u32) -> u32 reaches none {
-    s.rom_len = match (len as u64) <= WEB_ROM_CAP { true -> len as u64, false -> WEB_ROM_CAP };
+public machine load_rom(s: @mutable Ps1WebSession, disc: @WebDiscStorage, len: u32) -> u32 reaches none {
+    s.rom_len = match (len as u64) <= WEB_DISC_CAP { true -> len as u64, false -> WEB_DISC_CAP };
     s.has_user_rom = s.rom_len > 0u64;
-    boot(s);
+    boot(s, disc);
     1u32
 }
 
@@ -377,24 +491,75 @@ public machine toggle_memcard(s: @mutable Ps1WebSession) -> u32 reaches none {
     transition s.regs.sio0.memcards[0u64].present { true -> 1u32, false -> 0u32 }
 }
 
-public machine step_frame(s: @mutable Ps1WebSession) -> u32 reaches none {
-    match !s.regs.valid { true -> boot(s), false -> {} };
+public machine step_frame(s: @mutable Ps1WebSession, disc: @WebDiscStorage) -> u32 reaches none {
+    match !s.regs.valid { true -> boot(s, disc), false -> {} };
     let blen: u64 = match s.bios_len <= WEB_BIOS_CAP { true -> s.bios_len, false -> WEB_BIOS_CAP };
-    let rlen: u64 = match s.rom_len <= WEB_ROM_CAP { true -> s.rom_len, false -> WEB_ROM_CAP };
-    let has_exe: bool8 = s.has_user_rom && is_psx_exe(@s.rom_buf[0u64..rlen]);
+    let rlen: u64 = match s.rom_len <= WEB_DISC_CAP { true -> s.rom_len, false -> WEB_DISC_CAP };
+    let has_exe: bool8 = s.has_user_rom && is_psx_exe(@disc.bytes[0u64..rlen]);
     let disc_len: u64 = match s.has_user_rom && !has_exe { true -> rlen, false -> 0u64 };
 
     let backing: |ps1_con|::Ps1MemoryBacking = |ps1_con|::bind_ram_buffers_with_chd(
         @s.bios_buf[0u64..blen],
-        @s.rom_buf[0u64..disc_len],
+        @disc.bytes[0u64..disc_len],
         @mutable s.ram,
         @mutable s.chd
     );
     mutable con: |ps1_con|::Ps1Console = |ps1_con|::create_console(backing, 0u32, |silicon_fault|::FaultPolicy::HardwareAuthentic);
     restore_regs(@s.regs, @mutable con);
     con.tier1_enabled = true;
+    con.gte.pgxp_enabled = s.pgxp_enabled;
+    |ps1_gte|::clear_pgxp_cache(@mutable con.gte);
+
+    // Sync initial GPU draw environment into the GP0 ring encoder before stepping the frame.
+    s.gp0_enc.clip_left = con.board.gpu.draw_area_left;
+    s.gp0_enc.clip_top = con.board.gpu.draw_area_top;
+    s.gp0_enc.clip_right = con.board.gpu.draw_area_right;
+    s.gp0_enc.clip_bottom = con.board.gpu.draw_area_bottom;
+    s.gp0_enc.off_x = con.board.gpu.draw_offset_x;
+    s.gp0_enc.off_y = con.board.gpu.draw_offset_y;
+    s.gp0_enc.tex_depth = con.board.gpu.tex_depth;
+    s.gp0_enc.tp_x = (con.board.gpu.tex_page_x & 0xFFu16) as u8;
+    s.gp0_enc.tp_y = (con.board.gpu.tex_page_y & 0xFFu16) as u8;
+    s.gp0_enc.semi_mode = con.board.gpu.semi_trans_mode;
+    s.gp0_enc.dither = con.board.gpu.dither_enable;
+    s.gp0_enc.set_mask = con.board.gpu.set_mask_bit;
+    s.gp0_enc.chk_mask = con.board.gpu.check_mask_bit;
+    s.gp0_enc.tw_mx = con.board.gpu.tex_window_mask_x;
+    s.gp0_enc.tw_my = con.board.gpu.tex_window_mask_y;
+    s.gp0_enc.tw_ox = con.board.gpu.tex_window_off_x;
+    s.gp0_enc.tw_oy = con.board.gpu.tex_window_off_y;
+    s.gp0_enc.flip_x = con.board.gpu.tex_rect_flip_x;
+    s.gp0_enc.flip_y = con.board.gpu.tex_rect_flip_y;
+    s.gp0_enc.env_dirty = true;
+    s.gp0_enc.skip_vram_uploads = true;
+    |cs|::reset_cmd_ring(@mutable s.cmd_ring);
+
     |ps1_con|::set_pad1_dualshock(@mutable con, s.pad_buttons, s.pad_lx, s.pad_ly, s.pad_rx, s.pad_ry, s.pad_analog);
+    con.board.gpu.gp0_trace_len = 0u32;
+    con.board.gpu.gp0_trace_enabled = true;
     _ = |ps1_con|::step_frame(@mutable con);
+    con.board.gpu.gp0_trace_enabled = false;
+
+    // Encode this frame's literal GP0 word stream (+ optional PGXP sub-pixel vertices)
+    // into `s.cmd_ring` BEFORE `scanout` reuses `con.board.memory.framebuffer`!
+    let n_gp0: u64 = match (con.board.gpu.gp0_trace_len as u64) <= con.board.memory.framebuffer.length {
+        true -> con.board.gpu.gp0_trace_len as u64,
+        false -> con.board.memory.framebuffer.length
+    };
+    encode_frame_gp0(
+        @mutable s.gp0_enc,
+        @mutable s.cmd_ring,
+        con.board.memory.framebuffer[..],
+        0u64,
+        n_gp0,
+        @con.gte.pgxp_keys[..],
+        @con.gte.pgxp_entry_gen[..],
+        @con.gte.pgxp_fx[..],
+        @con.gte.pgxp_fy[..],
+        con.gte.pgxp_gen,
+        s.pgxp_enabled
+    );
+
     _ = |ps1_con|::scanout(@mutable con);
     let nf: u64 = |ps1_con|::drain_audio_pcm(@mutable con, @mutable s.pcm_out[..]);
     s.pcm_frames_ready = (nf & 0xFFFFu64) as u32;
@@ -405,4 +570,38 @@ public machine step_frame(s: @mutable Ps1WebSession) -> u32 reaches none {
         false -> {}
     };
     1u32
+
+    machine encode_frame_gp0(
+        enc: @mutable |gp0_br|::Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        trace: @[u32],
+        i: u64,
+        lim: u64,
+        pkeys: @[u32], pgens: @[u32], pfx: @[i32], pfy: @[i32], pgen: u32, pon: bool8
+    )
+        requires lim <= trace.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition (i < lim) && (ring.word_count < 60000u64) {
+            false -> {},
+            true -> step_g(enc, ring, trace, i, lim, pkeys, pgens, pfx, pfy, pgen, pon)
+        }
+
+        machine step_g(
+            enc: @mutable |gp0_br|::Ps1Gp0RingEncoder,
+            ring: @mutable |cs|::SiliconCmdRing,
+            trace: @[u32],
+            i: u64,
+            lim: u64,
+            pkeys: @[u32], pgens: @[u32], pfx: @[i32], pfy: @[i32], pgen: u32, pon: bool8
+        )
+            requires lim <= trace.length && i < lim
+            terminates by lim - i
+            reaches none
+        {
+            _ = |gp0_br|::feed_gp0_word_to_ring_pgxp(enc, ring, trace[i], pkeys, pgens, pfx, pfy, pgen, pon);
+            encode_frame_gp0(enc, ring, trace, i + 1u64, lim, pkeys, pgens, pfx, pfy, pgen, pon);
+        }
+    }
 }

@@ -21,7 +21,7 @@ Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
 ./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel-rom 'D:\Firmware\ROM0.bin'
 ```
 
-The optional second argument sets a per-run instruction limit. Use one to eight decimal digits in the range 1–10,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state.
+The optional second argument sets a per-run instruction limit. Use one to nine decimal digits in the range 1–100,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state. To check a possible startup wait, compare a short run with the same disc and flags at a higher limit. Compare completed transfers, interrupts and service calls alongside the PC. A limit alone cannot distinguish loading, waiting or rendering. PS2 kernel runs above 10,000,000 also print SIF commands, flags and both channel controls. Direct entry leaves the IOP idle.
 
 For PS2, append `--kernel` after the optional limit to opt into [direct-entry startup services](../../consoles/ps2/README.md). The default runner stops at the first syscall. In service mode an accepted syscall consumes one budget unit. Positive guest handlers installed by SetSyscall execute under the remaining budget. The probe prints the number of completed services and the last completed selector. If a guest handler is still running or faulted, `active` and `target` identify its selector and entry address. The PC and address below identify the current instruction and access. A rejected or unimplemented syscall remains at its original PC. In service mode, the syscall stop line shows the low 32 bits of a0 through a3. A nonzero `handler` field on a syscall exception identifies a registered target whose invocation was refused. Passing the flag for a Dreamcast image is an error.
 
@@ -48,6 +48,8 @@ The profile mounts a table of contents from CHD track metadata for GETTOC2 and d
 DMAREAD uses the same CHD sector window as the packet interface. A missing window pauses the high-level request at the server call. The probe refills it while preserving the guest instruction budget. If the refill fails, the report identifies the missing sectors. Diagnostics show cumulative bytes copied and the latest DMA request's FAD, count and physical RAM destination. A reported transfer verifies neither firmware boot nor gameplay.
 
 PIOREAD_STREAM_EX also uses the window and may request only part of a sector. The probe reports total PIO bytes separately from the current stream's starting FAD, length in sectors, consumed bytes and pending transfer bytes. A stream in progress can be waiting on the guest's own SH-4 exception handler to install a mapping.
+
+When Dreamcast execution stops on an unsupported `0xFxxx` instruction, the probe prints the SH-4 floating-point control register (FPSCR), communication register (FPUL) and exception event register (EXPEVT). Use FPSCR to distinguish single and double precision. EXPEVT can describe an earlier exception. The probe reads these registers without retrying the instruction.
 
 ### Optional PS2 kernel data
 

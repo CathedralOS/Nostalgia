@@ -1,0 +1,412 @@
+// Live PlayStation 1 Level 2 Compute-Silicon GPU Coordinator for `nostalgia_desktop`.
+//
+// Bridges `consoles/ps1` GP0 word streams + opt-in HD-only PGXP sub-pixel vertex coords
+// into `host/graphics` (`Ps1Gp0RingEncoder` + `SiliconCmdRing`) and dispatches them on
+// Apple Silicon Metal (`GpuPresentHost::exec_ps1_l2_ring`) at 1x (bit-exact), 2x HD, or
+// 4x HD while keeping the canonical 1 MiB 1x VRAM authoritative for CPU readbacks,
+// CLUT aliasing, and memory-corruption glitches — plus live differential verification!
+
+use {omega}/language/core/memory/unsafe.omg;
+use {nostalgia_console_ps1}/console.omg as ps1_con;
+use {nostalgia_ps1_core}/io/gte.omg as ps1_gte;
+use {nostalgia_host_graphics}/compute_silicon.omg as cs;
+use {nostalgia_host_graphics}/ps1_gp0_bridge.omg as gp0_br;
+use gpu_present_host.omg as gpu_host;
+use sessions/multi_grid.omg as grid;
+
+public data Ps1L2Arena {
+    vram_shadow: [u16; 524288];
+    ring: |cs|::SiliconCmdRing;
+    enc: |gp0_br|::Ps1Gp0RingEncoder;
+}
+
+machine copy_vram_u16(dst: @mutable [u16], src: @[u16], i: u64, lim: u64)
+    requires lim <= dst.length && lim <= src.length && i <= lim
+    terminates by lim - i
+    reaches none
+{
+    transition i < lim {
+        false -> {},
+        true -> step_c(dst, src, i, lim)
+    }
+
+    machine step_c(dst: @mutable [u16], src: @[u16], i: u64, lim: u64)
+        requires lim <= dst.length && lim <= src.length && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        dst[i] = src[i];
+        copy_vram_u16(dst, src, i + 1u64, lim);
+    }
+}
+
+machine sync_encoder_from_ps1<'m>(
+    enc: @mutable |gp0_br|::Ps1Gp0RingEncoder,
+    ps1: @|ps1_con|::Ps1Console<'m>
+)
+    reaches none
+{
+    $enc = |gp0_br|::create_ps1_gp0_encoder();
+    enc.clip_left = ps1.board.gpu.draw_area_left;
+    enc.clip_top = ps1.board.gpu.draw_area_top;
+    enc.clip_right = ps1.board.gpu.draw_area_right;
+    enc.clip_bottom = ps1.board.gpu.draw_area_bottom;
+    enc.off_x = ps1.board.gpu.draw_offset_x;
+    enc.off_y = ps1.board.gpu.draw_offset_y;
+    enc.tex_depth = ps1.board.gpu.tex_depth;
+    enc.tp_x = (ps1.board.gpu.tex_page_x & 0xFFu16) as u8;
+    enc.tp_y = (ps1.board.gpu.tex_page_y & 0xFFu16) as u8;
+    enc.semi_mode = ps1.board.gpu.semi_trans_mode;
+    enc.dither = ps1.board.gpu.dither_enable;
+    enc.set_mask = ps1.board.gpu.set_mask_bit;
+    enc.chk_mask = ps1.board.gpu.check_mask_bit;
+    enc.tw_mx = ps1.board.gpu.tex_window_mask_x;
+    enc.tw_my = ps1.board.gpu.tex_window_mask_y;
+    enc.tw_ox = ps1.board.gpu.tex_window_off_x;
+    enc.tw_oy = ps1.board.gpu.tex_window_off_y;
+    enc.flip_x = ps1.board.gpu.tex_rect_flip_x;
+    enc.flip_y = ps1.board.gpu.tex_rect_flip_y;
+    enc.env_dirty = true;
+}
+
+// Step `ps1` by one full frame with GP0 word tracing + optional HD-only PGXP enabled,
+// execute the exact GP0 command stream on Apple Metal Level 2 Compute-Silicon at
+// `scale` (`1x` bit-exact / `2x` HD / `4x` HD), optionally run live differential
+// parity verification (`FNV-1a(VRAM_cpu) == FNV-1a(VRAM_gpu)`), and write the
+// rendered RGBA8 frame directly into `rgba_bank` slot `slot_idx`.
+//
+// Returns `true` if Metal L2 rendered the slot cleanly (caller falls back to CPU
+// scanout only if Metal is unavailable on non-macOS hosts).
+public machine step_and_render_ps1_metal_l2<'m>(
+    gpu_state: @mutable |gpu_host|::GpuPresentState,
+    arena: @mutable Ps1L2Arena,
+    ps1: @mutable |ps1_con|::Ps1Console<'m>,
+    slot_idx: u64,
+    mgrid: @mutable |grid|::MultiGridState,
+    rgba_bank: @mutable [u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let use_l2: bool8 = gpu_state.ready
+        && gpu_state.ps1_compute.ready
+        && !(gpu_state.ps1_renderer in |gpu_host|::Ps1RendererMode::Cpu1x)
+        && (slot_idx < |grid|::MAX_GRID_VIEWPORTS);
+    transition !use_l2 {
+        true -> false,
+        false -> exec_l2(gpu_state, arena, ps1, slot_idx, mgrid, rgba_bank)
+    }
+
+    machine exec_l2<'n>(
+        gpu_state: @mutable |gpu_host|::GpuPresentState,
+        arena: @mutable Ps1L2Arena,
+        ps1: @mutable |ps1_con|::Ps1Console<'n>,
+        slot_idx: u64,
+        mgrid: @mutable |grid|::MultiGridState,
+        rgba_bank: @mutable [u8]
+    ) -> bool8
+        requires slot_idx < |grid|::MAX_GRID_VIEWPORTS
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let scale: u32 = |gpu_host|::ps1_renderer_scale(gpu_state.ps1_renderer);
+        let need_1x_gpu: bool8 = gpu_state.ps1_diff_verify || (scale == 1u32);
+
+        // Only snapshot pre-frame 1 MiB VRAM when running canonical 1x Metal L2 proof/exec!
+        match need_1x_gpu {
+            true -> {
+                let vlim: u64 = match ps1.board.memory.vram.length < arena.vram_shadow.length {
+                    true -> ps1.board.memory.vram.length,
+                    false -> arena.vram_shadow.length
+                };
+                copy_vram_u16(@mutable arena.vram_shadow[..], ps1.board.memory.vram[..], 0u64, vlim);
+                ps1.board.gpu.clut_cache_tag = 0xFFFF_FFFFu32;
+                ps1.board.gpu.clut_cache_is_8bit = false;
+            },
+            false -> {}
+        };
+        sync_encoder_from_ps1(@mutable arena.enc, @$ps1);
+        let pre_enc: |gp0_br|::Ps1Gp0RingEncoder = arena.enc;
+        |cs|::reset_cmd_ring(@mutable arena.ring);
+
+        // Enable opt-in HD-only PGXP sub-pixel vertex capture (zero effect on 1x VRAM!)
+        ps1.gte.pgxp_enabled = gpu_state.ps1_pgxp;
+        |ps1_gte|::clear_pgxp_cache(@mutable ps1.gte);
+
+        // Step one full PS1 frame with literal GP0 word tracing active!
+        ps1.board.gpu.gp0_trace_len = 0u32;
+        ps1.board.gpu.gp0_trace_enabled = true;
+        _ = |ps1_con|::step_frame(ps1);
+        ps1.board.gpu.gp0_trace_enabled = false;
+
+        let n_gp0: u64 = match (ps1.board.gpu.gp0_trace_len as u64) <= ps1.board.memory.framebuffer.length {
+            true -> ps1.board.gpu.gp0_trace_len as u64,
+            false -> ps1.board.memory.framebuffer.length
+        };
+        let disp_x: u32 = ps1.board.gpu.display_vram_x as u32;
+        let disp_y: u32 = ps1.board.gpu.display_vram_y as u32;
+        let disp_w: u32 = |ps1_con|::display_width(@$ps1);
+        let disp_h: u32 = |ps1_con|::display_height(@$ps1);
+        let mode24: bool8 = (ps1.board.gpu.display_mode & 0x10u8) != 0u8;
+        let pgxp_bit: u32 = match gpu_state.ps1_pgxp { true -> 1u32, false -> 0u32 };
+
+        let slot_off: u64 = slot_idx *% |grid|::VIEWPORT_RGBA_STRIDE_BYTES;
+        let slot_end: u64 = slot_off +% |grid|::VIEWPORT_RGBA_STRIDE_BYTES;
+
+        // 1. Canonical 1x Metal L2 proof/exec pass (when MetalL2_1x or --diff-verify is active)
+        let ok_1x: bool8 = match need_1x_gpu {
+            false -> true,
+            true -> replay_frame_gp0_1x(
+                gpu_state,
+                @mutable arena.enc,
+                @mutable arena.ring,
+                @mutable arena.vram_shadow[..],
+                ps1.board.memory.framebuffer[..],
+                0u64,
+                n_gp0,
+                @ps1.gte.pgxp_keys[..],
+                @ps1.gte.pgxp_entry_gen[..],
+                @ps1.gte.pgxp_fx[..],
+                @ps1.gte.pgxp_fy[..],
+                ps1.gte.pgxp_gen,
+                gpu_state.ps1_pgxp,
+                disp_x, disp_y, disp_w, disp_h, mode24, pgxp_bit, 0u64
+            )
+        };
+
+        // Live Differential Verify Debug Mode: assert 0 pixel diffs between CPU silicon & Metal GPU!
+        match ok_1x && gpu_state.ps1_diff_verify {
+            true -> {
+                let d: |cs|::SiliconDiffResult = |cs|::verify_vram_parity_u16(ps1.board.memory.vram[..], @arena.vram_shadow[..]);
+                gpu_state.ps1_last_diffs = d.diff_count;
+            },
+            false -> {}
+        };
+
+        // 2. Fast 2D-parallel Metal HD pass across ALL Apple Silicon GPU cores (when scale > 1),
+        //    or direct 1x Metal readback (when scale == 1)!
+        let packed_wh: u64 = match ok_1x && (slot_end <= rgba_bank.length) {
+            false -> 0u64,
+            true -> match scale > 1u32 {
+                false -> |gpu_host|::readback_ps1_l2_surface_rgba(
+                    @$gpu_state,
+                    disp_w, disp_h,
+                    |grid|::VIEWPORT_MAX_WIDTH, |grid|::VIEWPORT_MAX_HEIGHT,
+                    @mutable rgba_bank[slot_off..slot_end]
+                ),
+                true -> {
+                    match need_1x_gpu {
+                        true -> {
+                            arena.enc = pre_enc;
+                            |cs|::reset_cmd_ring(@mutable arena.ring);
+                        },
+                        false -> {}
+                    };
+                    arena.enc.skip_vram_uploads = true;
+                    replay_frame_gp0_hd(
+                        gpu_state,
+                        slot_idx,
+                        @mutable arena.enc,
+                        @mutable arena.ring,
+                        ps1.board.memory.vram[..],
+                        ps1.board.memory.framebuffer[..],
+                        0u64,
+                        n_gp0,
+                        @ps1.gte.pgxp_keys[..],
+                        @ps1.gte.pgxp_entry_gen[..],
+                        @ps1.gte.pgxp_fx[..],
+                        @ps1.gte.pgxp_fy[..],
+                        ps1.gte.pgxp_gen,
+                        gpu_state.ps1_pgxp,
+                        scale, disp_x, disp_y, disp_w, disp_h, mode24, pgxp_bit,
+                        @mutable rgba_bank[slot_off..slot_end],
+                        0u64
+                    )
+                }
+            }
+        };
+        let out_w: u32 = ((packed_wh >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+        let out_h: u32 = (packed_wh & 0xFFFF_FFFFu64) as u32;
+        let copied: bool8 = (out_w > 0u32) && (out_h > 0u32);
+        match copied {
+            true -> {
+                mgrid.slots[slot_idx].frame_width = out_w;
+                mgrid.slots[slot_idx].frame_height = out_h;
+                mgrid.slots[slot_idx].rgba_bytes_len = (out_w as u64) *% (out_h as u64) *% 4u64;
+                mgrid.slots[slot_idx].frames_rendered = mgrid.slots[slot_idx].frames_rendered +% 1u64;
+            },
+            false -> {}
+        };
+        copied
+    }
+
+    machine replay_frame_gp0_1x(
+        gpu_state: @mutable |gpu_host|::GpuPresentState,
+        enc: @mutable |gp0_br|::Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        vram_gpu: @mutable [u16],
+        trace: @[u32],
+        i: u64,
+        lim: u64,
+        pkeys: @[u32], pgens: @[u32], pfx: @[i32], pfy: @[i32], pgen: u32, pon: bool8,
+        disp_x: u32, disp_y: u32, disp_w: u32, disp_h: u32, mode24: bool8, pgxp_bit: u32,
+        chunk_idx: u64
+    ) -> bool8
+        requires lim <= trace.length && i <= lim
+        terminates by lim - i
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition i < lim {
+            false -> finish_1x(gpu_state, ring, vram_gpu, disp_x, disp_y, disp_w, disp_h, mode24, pgxp_bit, chunk_idx),
+            true -> step_1x(
+                gpu_state, enc, ring, vram_gpu, trace, i, lim,
+                pkeys, pgens, pfx, pfy, pgen, pon,
+                disp_x, disp_y, disp_w, disp_h, mode24, pgxp_bit, chunk_idx
+            )
+        }
+
+        machine finish_1x(
+            gpu_state: @mutable |gpu_host|::GpuPresentState,
+            ring: @mutable |cs|::SiliconCmdRing,
+            vram_gpu: @mutable [u16],
+            disp_x: u32, disp_y: u32, disp_w: u32, disp_h: u32, mode24: bool8, pgxp_bit: u32,
+            chunk_idx: u64
+        ) -> bool8
+            reaches |unsafe|::ForeignCodeExecution
+        {
+            let flags: u32 = pgxp_bit | match chunk_idx > 0u64 { true -> 2u32, false -> 0u32 };
+            |gpu_host|::exec_ps1_l2_compute(
+                gpu_state, vram_gpu, @$ring, 1u32, disp_x, disp_y, disp_w, disp_h, mode24, flags, chunk_idx == 0u64
+            )
+        }
+
+        machine step_1x(
+            gpu_state: @mutable |gpu_host|::GpuPresentState,
+            enc: @mutable |gp0_br|::Ps1Gp0RingEncoder,
+            ring: @mutable |cs|::SiliconCmdRing,
+            vram_gpu: @mutable [u16],
+            trace: @[u32],
+            i: u64,
+            lim: u64,
+            pkeys: @[u32], pgens: @[u32], pfx: @[i32], pfy: @[i32], pgen: u32, pon: bool8,
+            disp_x: u32, disp_y: u32, disp_w: u32, disp_h: u32, mode24: bool8, pgxp_bit: u32,
+            chunk_idx: u64
+        ) -> bool8
+            requires lim <= trace.length && i < lim
+            terminates by lim - i
+            reaches |unsafe|::ForeignCodeExecution
+        {
+            let need_flush: bool8 = (ring.word_count >= 40000u64) && (!enc.xfer_chunk_open) && (!enc.collecting);
+            let next_chunk: u64 = match need_flush { true -> chunk_idx +% 1u64, false -> chunk_idx };
+            let ok_flush: bool8 = match need_flush {
+                true -> {
+                    let flags: u32 = pgxp_bit | match chunk_idx > 0u64 { true -> 2u32, false -> 0u32 };
+                    let ok: bool8 = |gpu_host|::exec_ps1_l2_compute(
+                        gpu_state, vram_gpu, @$ring, 1u32, disp_x, disp_y, disp_w, disp_h, mode24, flags, chunk_idx == 0u64
+                    );
+                    |cs|::reset_cmd_ring(ring);
+                    enc.env_dirty = true;
+                    ok
+                },
+                false -> true
+            };
+            _ = |gp0_br|::feed_gp0_word_to_ring_pgxp(enc, ring, trace[i], pkeys, pgens, pfx, pfy, pgen, pon);
+            transition ok_flush {
+                false -> false,
+                true -> replay_frame_gp0_1x(
+                    gpu_state, enc, ring, vram_gpu, trace, i + 1u64, lim,
+                    pkeys, pgens, pfx, pfy, pgen, pon,
+                    disp_x, disp_y, disp_w, disp_h, mode24, pgxp_bit, next_chunk
+                )
+            }
+        }
+    }
+
+    machine replay_frame_gp0_hd(
+        gpu_state: @mutable |gpu_host|::GpuPresentState,
+        slot_idx: u64,
+        enc: @mutable |gp0_br|::Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        vram_canon: @[u16],
+        trace: @[u32],
+        i: u64,
+        lim: u64,
+        pkeys: @[u32], pgens: @[u32], pfx: @[i32], pfy: @[i32], pgen: u32, pon: bool8,
+        scale: u32, disp_x: u32, disp_y: u32, disp_w: u32, disp_h: u32, mode24: bool8, pgxp_bit: u32,
+        dst_rgba: @mutable [u8],
+        chunk_idx: u64
+    ) -> u64
+        requires lim <= trace.length && i <= lim
+        terminates by lim - i
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition i < lim {
+            false -> finish_hd(gpu_state, slot_idx, ring, vram_canon, scale, disp_x, disp_y, disp_w, disp_h, mode24, pgxp_bit, dst_rgba, chunk_idx),
+            true -> step_hd(
+                gpu_state, slot_idx, enc, ring, vram_canon, trace, i, lim,
+                pkeys, pgens, pfx, pfy, pgen, pon,
+                scale, disp_x, disp_y, disp_w, disp_h, mode24, pgxp_bit, dst_rgba, chunk_idx
+            )
+        }
+
+        machine finish_hd(
+            gpu_state: @mutable |gpu_host|::GpuPresentState,
+            slot_idx: u64,
+            ring: @mutable |cs|::SiliconCmdRing,
+            vram_canon: @[u16],
+            scale: u32, disp_x: u32, disp_y: u32, disp_w: u32, disp_h: u32, mode24: bool8, pgxp_bit: u32,
+            dst_rgba: @mutable [u8],
+            chunk_idx: u64
+        ) -> u64
+            reaches |unsafe|::ForeignCodeExecution
+        {
+            let flags: u32 = pgxp_bit | match chunk_idx > 0u64 { true -> 10u32, false -> 0u32 };
+            |gpu_host|::exec_ps1_l2_hd_tiled_rgba(
+                gpu_state, slot_idx, vram_canon, @$ring, scale, disp_x, disp_y, disp_w, disp_h,
+                |grid|::VIEWPORT_MAX_WIDTH, |grid|::VIEWPORT_MAX_HEIGHT, mode24, flags, dst_rgba, true
+            )
+        }
+
+        machine step_hd(
+            gpu_state: @mutable |gpu_host|::GpuPresentState,
+            slot_idx: u64,
+            enc: @mutable |gp0_br|::Ps1Gp0RingEncoder,
+            ring: @mutable |cs|::SiliconCmdRing,
+            vram_canon: @[u16],
+            trace: @[u32],
+            i: u64,
+            lim: u64,
+            pkeys: @[u32], pgens: @[u32], pfx: @[i32], pfy: @[i32], pgen: u32, pon: bool8,
+            scale: u32, disp_x: u32, disp_y: u32, disp_w: u32, disp_h: u32, mode24: bool8, pgxp_bit: u32,
+            dst_rgba: @mutable [u8],
+            chunk_idx: u64
+        ) -> u64
+            requires lim <= trace.length && i < lim
+            terminates by lim - i
+            reaches |unsafe|::ForeignCodeExecution
+        {
+            let need_flush: bool8 = (ring.word_count >= 40000u64) && (!enc.xfer_chunk_open) && (!enc.collecting);
+            let next_chunk: u64 = match need_flush { true -> chunk_idx +% 1u64, false -> chunk_idx };
+            let ok_flush: bool8 = match need_flush {
+                true -> {
+                    let flags: u32 = pgxp_bit | match chunk_idx > 0u64 { true -> 10u32, false -> 0u32 };
+                    let wh: u64 = |gpu_host|::exec_ps1_l2_hd_tiled_rgba(
+                        gpu_state, slot_idx, vram_canon, @$ring, scale, disp_x, disp_y, disp_w, disp_h,
+                        |grid|::VIEWPORT_MAX_WIDTH, |grid|::VIEWPORT_MAX_HEIGHT, mode24, flags, dst_rgba, false
+                    );
+                    |cs|::reset_cmd_ring(ring);
+                    enc.env_dirty = true;
+                    wh != 0u64
+                },
+                false -> true
+            };
+            _ = |gp0_br|::feed_gp0_word_to_ring_pgxp(enc, ring, trace[i], pkeys, pgens, pfx, pfy, pgen, pon);
+            transition ok_flush {
+                false -> 0u64,
+                true -> replay_frame_gp0_hd(
+                    gpu_state, slot_idx, enc, ring, vram_canon, trace, i + 1u64, lim,
+                    pkeys, pgens, pfx, pfy, pgen, pon,
+                    scale, disp_x, disp_y, disp_w, disp_h, mode24, pgxp_bit, dst_rgba, next_chunk
+                )
+            }
+        }
+    }
+}

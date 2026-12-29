@@ -6,10 +6,10 @@ Start the Emotion Engine at its reset vector using a supplied local firmware fil
 omega build --offline --compare-tests --build-dir build/ps2-rom apps/ps2_rom_probe/build.omg
 build/ps2-rom/omega-program path/to/ROM0.bin 1000000
 build/ps2-rom/omega-program path/to/ROM0.bin 1000000 --paired
-build/ps2-rom/omega-program path/to/ROM0.bin 10000000 --paired --nvm path/to/matching.NVM
+build/ps2-rom/omega-program path/to/ROM0.bin 30000000 --paired --nvm path/to/matching.NVM
 ```
 
-The default instruction limit is 100,000. The accepted range is 1 to 10,000,000. Supply a raw 4 MiB ROM0. The [input checks](policy.omg) look for adjacent RESET and ROMDIR records, the RESET extent and a bounded directory length. This is a format check. It cannot establish authenticity, correct region or complete contents.
+The default instruction limit is 100,000. The accepted range is 1 to 10,000,000 with the EE alone and 1 to 100,000,000 with `--paired`. Supply a raw 4 MiB ROM0. The [input checks](policy.omg) look for adjacent RESET and ROMDIR records, the RESET extent and a bounded directory length. This is a format check. It cannot establish authenticity, correct region or complete contents.
 
 A report includes retired instructions, the next PC (or faulting PC), last opcode, access address and reason for stopping. A budget stop only describes how much execution was requested. A bus fault can indicate a missing device. The board runs the EE with modeled memory, serial, timer, display setup and DEV9 registers. By default the IOP stays idle. Add `--paired` after an explicit instruction limit to execute the IOP from the same ROM0 at one IOP cycle per eight EE ticks. The additional fields show IOP cycles, PC, last fetched opcode and fault address. An IOP bus fault stops both processors. Disc access, rendering and direct-entry services remain absent. See [PS2 board](../../consoles/ps2/README.md) for the memory contract.
 
@@ -20,6 +20,39 @@ In paired mode `iop_biu` and `iop_dram` show the IOP's cache and DRAM configurat
 In paired mode `cdvd_count` counts accepted [CD/DVD port](../../consoles/ps2/README.md#cdvd-startup-with-an-empty-tray) transactions. Once nonzero, `cdvd_cycle` reports the last access time in IOP cycles, `cdvd_address` gives its physical register, and `cdvd_read` or `cdvd_write` gives the byte. Result-port data appears as `cdvd_read=result` to keep configuration bytes out of reports. `cdvd_reads` counts consecutive reads of this register among CD/DVD accesses. Writes reset this count. A faulting command byte store also reports `cdvd_attempt` separately from the last accepted transaction. Compare counts between budgets to check for repeated polling.
 
 The report includes the completed serial byte count (`serial_sent`). For a faulting SW to a memory controller RICM alias it also decodes the pending serial operation, register index and target device or broadcast. The [decoder](policy.omg) reads the source register of the stopped instruction. It does not print the data register or serial contents. Repeated stops at the same address can represent distinct setup operations. The fields describe the attempted operation, which may have failed because of timing, an unsupported setting or an unknown register.
+
+## Long paired runs
+
+For a requested budget above ten million instructions, [the probe](progress.omg) advances the same CPUs and memory in slices of up to ten million instructions. After execution it prints one `checkpoint` line per completed intermediate slice, followed by the usual `EE reset` summary. There are at most nine checkpoints. The final slice appears only in the summary, including when a guest fault occurs exactly at a slice boundary. Shorter runs retain the single-line format.
+
+Each checkpoint shows cumulative retired EE instructions, both PCs, IOP cycles and completed serial bytes. Long runs also show these fields at each checkpoint and on the final line.
+
+| Field | Meaning |
+| --- | --- |
+| `msflag`, `smflag` | [SIF requests](../../consoles/ps2/README.md#sif-messages-and-flags) from the EE and IOP. Bit 16 is the hardware initialization flag. |
+| `dpcr2` | IOP DMA priority and enable bits. Bits 11 and 15 enable SIF channels 9 and 10. |
+| `chcr9`, `chcr10` | Channel controls. Bit 24 requests transfer. |
+
+These are snapshots. A transient request can be acknowledged between samples. Reading a flag at zero cannot distinguish an idle device from an already acknowledged request. No status sample consumes guest registers or creates a response.
+
+## Interpreting slow firmware progress
+
+Independent 30-million-instruction runs on the PS2 board at `13aa6a6` with Silicon `899df78` and matching local NVM files produced the following samples. The IOP issued 1,250,000 cycles per ten million EE instructions. At every sample DPCR2 read `0x0777FF77` and both SIF channel controls and flag words were clear.
+
+| Firmware | Retired | EE PC | IOP PC | Serial bytes sent |
+| --- | ---: | --- | --- | ---: |
+| SCPH-39001 USA 1.60 | 10,000,000 | `0x9FC42940` | `0x000040A8` | 68 |
+| SCPH-39001 USA 1.60 | 20,000,000 | `0x9FC42930` | `0x000040A8` | 68 |
+| SCPH-39001 USA 1.60 | 30,000,000 | `0x800134A8` | `0x000040A8` | 177 |
+| SCPH-70012 USA 2.00 | 10,000,000 | `0x9FC42940` | `0x000040AC` | 68 |
+| SCPH-70012 USA 2.00 | 20,000,000 | `0x9FC42930` | `0x000040AC` | 68 |
+| SCPH-70012 USA 2.00 | 30,000,000 | `0x800136C0` | `0x000040AC` | 177 |
+
+A separate local instruction trace of SCPH-39001 with Silicon `0402fa4` identified a Count delay at `0x9FC42930`. The EE sampled CP0 Count every seven instructions, comparing the elapsed count to `0x00DC8000`. At instruction 10,000,004 the delta was `0x00386B0F`, placing the first passing comparison around instruction 20,753,271. The IOP repeatedly read MSFLAG at `0xBD000020` with I_CTRL accesses around the reads, consistent with [SIFMAN's initialization wait](https://github.com/ps2dev/ps2sdk/blob/88b94d2e9f33ac94eaa78cff827dcd7b7502bb8c/iop/system/sifman/src/sifman.c#L113-L140). At 30 million the EE polled serial FIFO occupancy at `0xB000F130`.
+
+A separate 100-million budget on SCPH-39001 reproduced the 30-million sample, then stopped after 32,952,267 retired instructions on a halfword write to `0xBA000008` at `0x8000D3D8`. These runs establish firmware execution through a delay. Neither completed SIF synchronization nor firmware boot has been demonstrated.
+
+## Exit codes
 
 | Exit | Meaning |
 | --- | --- |
