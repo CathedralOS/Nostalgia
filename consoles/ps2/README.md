@@ -116,6 +116,12 @@ The EE and IOP can both read the TOOL board ID byte at physical `0x1F803204` and
 
 The EE can write two [DEV9 halfword registers](core/dev9.omg) through the IOP window and its KSEG0/KSEG1 aliases. Physical `0x1F801470` accepts zero. Physical `0x1F801472` accepts zero or one. A first store establishes a known level. Subsequent changes advance the edge count and record the transaction tick in `ps2.dev9`. Repeating the same level preserves the timestamp. These latches do not drive a simulated expansion device. Reads, other values, other widths and adjacent DEV9 registers fault.
 
+The [EE video encoder interface](core/dve.omg) exposes two independent halfword latches, `ps2.dve.r04` and `ps2.dve.r08`. They occupy physical `0x1A000004` and `0x1A000008`, with the same values visible through KSEG0 and KSEG1. Supervisor aliases enforce the normal EE privilege checks. Each halfword store replaces one latch with the low 16 bits of the source register. Both latches reset to zero and persist across execution slices.
+
+This profile follows PCSX2's [mapping](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Memory.cpp#L391-L395), [halfword read and write behavior](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Memory.cpp#L239-L316) and [reset values](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Memory.cpp#L1063-L1069). The field meanings are unknown. These writes never start a transfer, indicate readiness, change power or affect the IOP's separate EECONF strobe. Other widths, instruction fetches, offset mirrors and neighboring registers fault. [Guest tests](tests/reset_io_tests.omg) exercise signed and unsigned loads, aliasing, reset, privilege, fault isolation and split execution.
+
+In a paired SCPH-39001 reset with matching local NVM, the EE wrote `0xBA000008` after 32,952,267 retired instructions, then `0xBA000004` after 32,952,270. With both latches enabled the next stop was a word store to `0x10003000` at PC `0x8000D414` after 32,956,634 instructions. A local diagnostic observed `r08 = 3` and `r04 = 1` at that stop. This shows the firmware's setup sequence only.
+
 The [EE serial port](core/sio.omg) exposes polling and a transmit-only endpoint under `0x1000F100` and its two supervisor aliases. Use 32-bit accesses to the control registers and a byte store for TXFIFO.
 
 | Offset | Supported behavior |
