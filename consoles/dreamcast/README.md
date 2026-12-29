@@ -31,6 +31,8 @@ The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 
 
 The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, 3D rendering and sound remain outside this model. Reaching a budget only confirms that instructions executed.
 
+The [SH7750 serial port](https://github.com/CathedralOS/Silicon/pull/49) advances alongside the TMU every fourth retirement. The peripheral clock phase and FIFOs survive split runs. Completed transmissions update `cpu.scif.sent` and `cpu.scif.last`. The default link has no connected peer.
+
 ## Holly system bus
 
 [Holly](core/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6954`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. A transfer start faults before any data moves or completion signal is set. The PVR and G2 startup masks retain the low 22 normal and four external source bits. No automatic transfer is scheduled. Two write-only ports at `0x005F68A4` and `0x005F68AC` accept aligned longword zero initialization without a latch. Other values, reads and unimplemented offsets fault.
