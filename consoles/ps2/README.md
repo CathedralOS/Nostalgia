@@ -250,6 +250,21 @@ The local callback profile suspends the thread's registers, uses the same reserv
 
 Interrupt-form DMAC mask operations, idle SIF0 rearm and iSignalSema without a waiter can run inside the callback. Unsupported or overridden services stop at the syscall. Raw execution of an active callback returns KernelRequired. INTC callbacks, nested interrupts, scheduling on interrupt return, the extended third argument of AddDmacHandler2 and BIOS exception vector execution are outside this profile. [DMA handler tests](tests/dma_handler_tests.omg) cover a real SIF0 transfer from a synthetic producer, chain cancellation, split execution, status gates and precise faults.
 
+### SIF messages and flags
+
+The [mailbox](core/sif/mailbox.omg) is shared by both processors. It maps the four word registers in the [EE and IOP memory maps](https://psi-rockin.github.io/ps2tek/) at the physical addresses below and their KSEG0 and KSEG1 aliases.
+
+| Word | EE | IOP | Sender |
+| --- | --- | --- | --- |
+| MSCOM | 0x1000F200 | 0x1D000000 | EE |
+| SMCOM | 0x1000F210 | 0x1D000010 | IOP |
+| MSFLAG | 0x1000F220 | 0x1D000020 | EE |
+| SMFLAG | 0x1000F230 | 0x1D000030 | IOP |
+
+Both processors can read all four words. Each sender replaces its message and sets bits by writing ones to its flag word. The receiver acknowledges bits by writing ones to that same word. A receiver write to the message is ignored in this model. Other widths and instruction fetches fault. Control at offset 0x40 is outside the model. See [IOP startup](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/sifman/src/sifman.c), [EE flag writes](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/HwWrite.cpp) and [IOP flag writes](https://github.com/PSI-Rockin/DobieStation/blob/master/src/core/emulator.cpp). Reset and ELF entry clear all four words. Preserve `sif.mailbox` with the console.
+
+[Paired tests](tests/mailbox_tests.omg) execute guest instructions on both CPUs. On coincident ticks an IOP read sees the EE write and an EE read sees the value before the IOP write. The transactions have no transport delay. An idle IOP never advances a handshake.
+
 ### SIF DMA
 
 The [SIF driver](core/sif/sif.omg) links EE channels 5 and 6 to bounded, caller-driven IOP queues. Cold reset clears `D_CTRL.DMAE`. Direct ELF entry starts with DMAE set, matching the enabled state normally needed by application DMA. This is a profile choice. The board does not run a firmware initialization sequence to derive it. `D_CTRL` at `0x1000E000` accepts zero or one. With DMAE clear, channels retain their state and receive no grants.
@@ -270,7 +285,7 @@ In the optional kernel, `sceSifSetDChain` (0x78) and its interrupt form (-0x78) 
 
 After thread setup, the optional kernel runner can execute [sceSifSetReg and sceSifGetReg](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L155-L158) (positive selectors `0x79` and `0x7A`). With a recognized table and no override, the runner reads the current entry from RAM and enters the guest routine on the reserved stack. The entry must point to a complete aligned KSEG0 word at a nonzero offset inside the module. Every instruction fetch in this frame must stay within the supplied KSEG0 image. Nested calls are refused.
 
-The raw module has no memory-size field. With a recognized table, boot zeroes the gap from its end to the first patch page at physical `0x75000`, if any. Only the seeded routines gain access to this gap as kernel data. This boundary is a direct-entry assumption. The guest code interprets [register IDs](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/sifdma.h#L26-L42) and accesses RAM or hardware through the EE bus. An unimplemented SMFLAG read at `0xB000F230` still faults. No IOP-ready bit or reply is synthesized.
+The raw module has no memory-size field. With a recognized table, boot zeroes the gap from its end to the first patch page at physical `0x75000`, if any. Only the seeded routines gain access to this gap as kernel data. This boundary is a direct-entry assumption. The guest code interprets [register IDs](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/sifdma.h#L26-L42) and accesses RAM or hardware through the EE bus. SMFLAG at `0xB000F230` reads the shared mailbox. Direct entry can spend the entire budget polling a zero flag because the IOP is idle. No IOP-ready bit or reply is synthesized.
 
 [Seed tests](tests/seed_tests.omg) execute synthetic routines with guest-defined results, split a call across its return delay slot and check the data and instruction boundaries. Preserve `state.frame.seeded` with the suspended caller.
 
