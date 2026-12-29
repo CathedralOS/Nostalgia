@@ -84,11 +84,16 @@ omega build --offline --build-dir build/snes/wall apps/snes/wall/build.omg
 build/snes/wall/omega-program 32 32 0 game-a.zip game-b.sfc
 build/snes/wall/omega-program 128 32 360 game-a.zip
 build/snes/wall/omega-program 32 32 1 --threads 2 --offscreen 2 tests/snes/fleet/mute_city.sgc game-a.zip
+build/snes/wall/omega-program 32 32 1 --threads 2 --offscreen-from 1490 tests/snes/fleet/mute_city.sgc game-a.zip
 ```
 
 To open the directory browser, replace the image arguments with `--library DIRECTORY`. Jump by initial letter, move with the arrows or page keys, mark a set with Space and press Enter. With an empty set, Enter runs the highlighted item. Click the bracket column to toggle a mark, double-click a name to launch or use Play. The set repeats in directory sort order. Individual ZIP archives use the same loader as the CLI.
 
-Run `build/snes/wall/omega-program 2 2 0 --check IMAGE` to exercise input routing, focus, preview switching, checkpoint restore, fork replay, single and group steps, and reset. Supply just one cartridge so both slots can fork. The check feeds keyboard and mouse events into the same decoder as the window and verifies browser navigation, selection and the button latch. It does not exercise hardware gamepads or speaker output.
+Run `build/snes/wall/omega-program 2 2 0 --check IMAGE` to exercise input routing, focus, preview switching, checkpoint restore, fork replay, single and group steps, reset and one-field checkpoint distribution. Supply just one cartridge so both slots can fork. The check feeds keyboard and mouse events into the same decoder as the window and verifies browser navigation, selection and the button latch. It does not exercise hardware gamepads or speaker output.
+
+To start a hidden timed run deep in a movie, use `--offscreen-from FIELD MOVIE.sgc IMAGE ...`. FIELD must be positive. The wall plays through FIELD once per image argument before SDL startup and restores the remaining boards from those checkpoints in image order. The movie position, clocks, controller state and audio digest continue on each board. The first full presentation on all boards warms the display. Timing begins with field FIELD + 2 and includes normal page changes, texture uploads and presentation. Playback continues forward without rewinding.
+
+`warmup_board_fields` counts the setup work. `presented` and `work` start after setup and include the one untimed presentation. Compare each final slot line with the fleet CLI at `from_field + presented` fields using the same tape and images with `--reference`. Only boards displaying pixels on the last field report a picture. Keep using `--offscreen` to run the entire introduction through the display loop.
 
 For a hidden accelerated window without speaker output, replace `--bench` with `--offscreen`. The same render loop runs, but the compositor may treat a hidden window differently. For a timed presentation run, pass `INSTANCES VISIBLE SECONDS --bench WARMUP MOVIE.sgc IMAGE ...`. A page change every 120 presentations exercises the transition between visible and headless execution. Escape cancels a measurement. Use the ordinary limit form below for interactive sessions.
 
