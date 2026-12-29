@@ -45,6 +45,8 @@ For Dreamcast, `--gdrom` enables the same synthetic system information profile a
 
 To compare [revision-byte behavior](../../consoles/dreamcast/README.md#optional-revision-byte-reads), replace `--gdrom` with `--gdrom-revisions`. The probe prints the two assumed values when active. Ordinary `--gdrom` keeps the documented register widths. Neither profile establishes the response of a physical console to undocumented reads.
 
+The Dreamcast [ARM7DI sound CPU](../../consoles/dreamcast/README.md#aica-sound-cpu) starts after a guest reset and release sequence. When active the probe prints its steps, cycles and PC. On an ARM fault the direct-entry line gives the SH-4 resume PC followed by the ARM opcode, fault address and ARM PC. For a baseline with the same revision and SB_G2APRO assumptions but no ARM execution, use `--gdrom-g2apro-zero-noarm`.
+
 Use `--gdrom-g2apro-zero` to add [assumed zero reads of SB_G2APRO](../../consoles/dreamcast/README.md#optional-g2-protection-register-reads) to the revision-byte profile. All other profiles still reject reads of this write-only register. Compare both with the same instruction budget.
 
 ```powershell

@@ -172,7 +172,17 @@ SB_ADST reads one while a transfer is pending. Read the current device address, 
 
 The AICA FIFO starts empty. To model an unavailable receiver, set `board.system.aica_fifo_busy` at a guest clock boundary. This raises SB_FFST bit zero and prevents transfer. Returning to empty or releasing suspension restarts a full burst interval. Save the console, RAM and wave contents together. Missing backing at a due edge returns `WaveDmaFault`. Retry with the restored backing to finish that burst before the next instruction. [Guest tests](tests/wave.omg) cover status polling, partial progress, pin changes, suspension, cancellation, retry and replay.
 
-This timing model excludes G2 arbitration, wait states, ARM execution and sound synthesis. The receiver stays ready unless the caller drives the pin. Illegal DMA programming stops explicitly without modeling all hardware error interrupts.
+This timing model excludes G2 arbitration, wait states and sound synthesis. The receiver stays ready unless the caller drives the pin. Illegal DMA programming stops explicitly without modeling all hardware error interrupts.
+
+### AICA sound CPU
+
+A direct executable starts with ARM reset deasserted and no resident sound program. The [sound processor](core/aica.omg) starts only after the guest asserts reset and then releases it through bit 0 of `0x00702C00`. The first assertion resets the CPU state and clears its step counter, fractional clock and cycle debt. Repeated writes of the same level do not restart execution. A reset preserves wave memory. Set `dc.aica.disabled = true` before loading to retain the latch-only behavior. Loading preserves this flag while starting a new machine.
+
+The Silicon ARM7DI starts at ARM address zero. Its 24-bit [bus](https://github.com/flyinghead/flycast/blob/master/core/hw/arm7/arm_mem.h#L10-L42) maps the low 8 MiB to four mirrors of the same caller-owned 2 MiB sound RAM that the SH-4 sees at `0x00800000`. The ARM accepts little-endian byte and word data, with word fetches only. [KallistiOS](https://github.com/KallistiOS/KallistiOS/blob/master/kernel/arch/dreamcast/sound/arm/aica.h) addresses registers at ARM `0x00800000`. This profile reads the existing reset and mode lanes at offset `0x2C00`. Unsupported MMIO and missing backing stop the console as `SoundCpuFault`. The report retains the SH-4 resume PC, faulting ARM opcode and failed address. Inspect `dc.aica.fault` for the CPU-specific record. The stop persists until reload. A transfer earlier in the same ARM instruction can already have reached the bus.
+
+The [nominal audio clock](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=32) is modeled as 22,579,200 Hz. From the release boundary the phase increases by 1,764 per subsequent SH-4 tick, consuming 15,625 for one ARM cycle. The first instruction issues nine ticks after release. A step makes its bus effects visible on issue and consumes its remaining CPU-reported cycles before another issue. Maple and G2 transfers due on a boundary precede the ARM, including on the last tick of a slice. A failed transfer defers that boundary until retry. The cycle ratio is deterministic. [Actual throughput](https://iamsh4.github.io/dc-manatee/hardware.html) depends on arbitration, synthesis and DSP activity. IRQ and FIQ inputs remain inactive in this profile.
+
+Save the entire console, including `dc.control` and `dc.aica`, together with RAM, VRAM and wave memory. [Guest tests](tests/aica.omg) exercise ARM code uploaded by the SH-4, a two-way word and byte exchange, reset, instruction debt, split execution, disabled execution and precise stops. Sound CPU progress alone does not establish audio or gameplay.
 
 ### AICA real-time clock
 
@@ -198,7 +208,7 @@ Set `board.modem` using `Profile` from `core/modem.omg`. The selection survives 
 
 The [connector](core/cable.omg) defaults to VGA. Call `connect(@mutable dc, |cable|::Cable::Rgb)` or select `Composite` to change it. Pins 8 and 9 on SH-4 port A report VGA (0), RGB (2) or composite (3) when read as inputs. A successful direct load preserves the connector, sets the display mode latch to the cable code and clears the ARM reset request. The initial scan geometry remains VGA until guest software programs it.
 
-A later connector change affects the pins only. Guest software can copy the sensed code into bits 8 and 9 of `0xA0702C00`. A byte write at offset one updates the full mode byte. Bit zero of the low byte latches the ARM reset request. Aligned 16- and 32-bit accesses combine the two lanes. Upper bits read as zero. The model records these outputs for replay. It does not execute the sound processor, generate audio or simulate an analog encoder.
+A later connector change affects the pins only. Guest software can copy the sensed code into bits 8 and 9 of `0xA0702C00`. A byte write at offset one updates the full mode byte. Bit zero of the low byte latches the ARM reset request. Aligned 16- and 32-bit accesses combine the two lanes. Upper bits read as zero. The model records these outputs for replay. The [sound processor](#aica-sound-cpu) observes this latch. Audio synthesis and an analog encoder remain outside this model.
 
 ## Supplying missing sectors
 
