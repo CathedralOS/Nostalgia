@@ -6,5 +6,8 @@ Original Omega integration for Nostalgia. The CPU implementation lives in [Silic
 - [Boot process](https://dreamcast.wiki/Boot_process) describes RAM placement and execution of the initial program.
 - [System memory map](https://mc.pp.se/dc/memory.html) lists Area 3 and the 16 MiB main RAM size.
 - [KallistiOS address space](https://kos-docs.dreamcast.wiki/group__memory.html) describes SH7750 region aliases.
+- [Dreamcast/Dev.Box System Architecture](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=135) gives the Holly address map on pages 99–101 and the display timings and framebuffer controls on pages 135–136.
+- [Holly register bit fields](https://git.idk.st/bilbo/dreamcast/commit/0d8bda28fec36bccead1049937d32b7688cde75f?show-outdated=&style=unified&whitespace=ignore-eol) identify SPG_STATUS bits and framebuffer masks.
+- [DreamHAL display clock notes](https://github.com/sega-dreamcast/dreamhal/blob/master/startup/startup_support.c) describe the FB_R_CTRL pixel clock selection. [KallistiOS video mode setup](https://github.com/KallistiOS/KallistiOS/blob/master/kernel/arch/dreamcast/hardware/video.c) illustrates the read dimensions and per-field pitch.
 
 Tests use synthetic instruction bytes and metadata. No game code or system firmware is included.

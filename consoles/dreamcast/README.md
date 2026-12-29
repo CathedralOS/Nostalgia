@@ -29,7 +29,23 @@ Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. 
 
 The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. [Silicon](https://github.com/CathedralOS/Silicon/pull/39) handles the SH7750 interrupt controller and three internal-clock TMU channels. The board rejects unclaimed P4 addresses. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
 
-The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. There is no cycle-accurate scheduling, firmware execution, graphics, sound, controller input or GD-ROM command processing yet. Reaching a budget only confirms that instructions executed.
+The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, rendering, sound, controller input and GD-ROM command processing remain outside this model. Reaching a budget only confirms that instructions executed.
+
+## PowerVR display registers
+
+The [display bus](core/display_bus.omg) accepts aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and interrupt control registers remain unmapped.
+
+| Offsets | Model |
+| --- | --- |
+| `0x040` | VO_BORDER_COL retains the 24-bit color and chroma bit. |
+| `0x044–0x054`, `0x05C–0x064` | Framebuffer read and write formats, field offsets, write stride and read dimensions. |
+| `0x0D0–0x0E0` | SPG control, horizontal and vertical blank windows, counter limits and sync widths. |
+| `0x0E8–0x0F0` | Video output control and start offsets. |
+| `0x10C` | SPG_STATUS reports the vertical count in bits 0–9, field in bit 10, blank in bit 11 and horizontal and vertical sync in bits 12–13. |
+
+A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch. VRAM access and pixel presentation remain future work.
+
+SPG_STATUS samples the transaction timestamp. The model keeps the fractional pixel phase when switching between 27 and 13.5 MHz. Interlace counts two vertical steps per horizontal line and alternates the field after each vertical wrap. Timing writes take effect immediately, interpreting elapsed pixel time against the new geometry. Sync pulses begin at counter zero and blank windows include their start and exclude their end. These are functional assumptions. Edge polarity at the pins, analog equalization, hardware latch timing during live mode changes and delivery of scan interrupts are unverified.
 
 ## Verification
 
@@ -37,4 +53,4 @@ The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamca
 omega build --offline --compare-tests --build-dir build/dreamcast consoles/dreamcast/build.omg
 ```
 
-[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics and timer reads across a divided clock boundary. These tests do not establish a retail boot or playable game.
+[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics and timer reads across a divided clock boundary. [Display tests](tests/display.omg) check a guest polling loop, border readback, rejected transactions, field layout, clock changes, fractional scanline boundaries and replay. These tests do not establish a retail boot or playable game.
