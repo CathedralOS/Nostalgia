@@ -16,6 +16,7 @@ omega build --offline --compare-tests --build-dir build/chd-probe apps/chd_probe
 Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
 ./build/chd-probe/omega-program.exe 'D:\Games\title.chd'
 ./build/chd-probe/omega-program.exe 'D:\Games\title.chd' 2000000
+./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 10000000 --sysinfo
 ./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel
 ```
 
@@ -30,6 +31,8 @@ The probe uses one read-only handle and one cached hunk per reader. Close the re
 - Limits include 64 KiB hunks, 2048-byte cooked or 2448-byte CD units, CHGD or CHT2 track metadata, a primary descriptor at session sector 16, 16 MiB directories, 8 KiB configurations and 32 MiB boot files. Only contiguous files are supported. This physical LBA reader does not model CD audio playback, virtual pregaps, subchannel timing, Joliet or UDF.
 
 For both systems, exit 0 reports a successful load. Read the stop reason to distinguish an instruction limit from an unsupported opcode, exception or bus fault. These are direct-entry diagnostics that skip firmware. Reaching the instruction limit can also mean the CPU is looping.
+
+For Dreamcast, append `--sysinfo` to install an optional [system information routine](../../consoles/dreamcast/README.md#optional-system-information) with a fixed synthetic console ID (`TEST0001`) and property bytes (`00000`, ASCII). The probe prints when this profile is active. The default leaves the vector empty. The flag cannot be combined with `--kernel` or used on PS2 images. The routine supplies only SYSINFO initialization and ID lookup. Reaching a later instruction still does not demonstrate gameplay.
 
 ## Verification
 

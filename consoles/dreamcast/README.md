@@ -15,6 +15,20 @@ let loaded: bool8 = |console|::load(@mutable dc, ram, executable);
 
 A successful load copies the file to RAM offset `0x10000`, sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. VBR and GBR start at `0x8C000000` so the guest can install exception handlers in low RAM. These are direct-entry settings. No BIOS vectors or handlers are installed by the loader. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the file extent retain their old contents, so clear RAM before a cold start.
 
+### Optional system information
+
+For direct-entry software that calls the system information vector, [sysinfo.install](core/sysinfo.omg) takes a writable RAM slice and a 13-byte factory profile. Supply the eight ID bytes followed by the five property bytes. Call it after loading the executable and before running. It requires a blank vector at `0x8C0000B0` and 68 blank bytes at `0x8C007F00`. A short profile, occupied range or short RAM fails without writing.
+
+The vector points to a small guest routine. Calls use the SH-4 interpreter, including branch slots, ordinary RAM writes and instruction accounting. A snapshot in the middle of a call needs no extra state beyond the CPU, console and memory. Software can replace the vector.
+
+| R7 | Result |
+| --- | --- |
+| 0 | Copy the profile into `0x8C000068–0x8C000074`, clear the remaining bytes through `0x8C00007F` and return zero in R0 |
+| 3 | Return `0x8C000068` in R0. The caller must initialize the data first |
+| Other | Stop on a reserved opcode at `0x8C007F2C`, with R7 unchanged |
+
+The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font, flash and GD-ROM firmware calls remain unavailable.
+
 ## Running and replay
 
 Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. A zero budget on a loaded console performs no fetch. The report records the instructions retired by that call and the current PC. The console also maintains the total retired count. Save both the console value and RAM to resume, including midway through a branch and delay-slot pair.
