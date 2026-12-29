@@ -10,7 +10,11 @@ Open [the standalone page](../../../site/agb001.html) to start the built-in draw
 
 Open **Settings → States and devices** for quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
 
-**Workbench** slides the tools into the current scene as the handheld separates into layers. The camera keeps your angle, pan and zoom. Search the component list (under **Parts** on small screens) or select a part on the model to see live values and actions. Select **Assemble** and **Bottom** to inspect the switch, headphone jack and volume wheel. PCB, Fit, Logic and Power share the emulator session. Power shows the live cartridge bus, waveforms and supply readings. **Console** reassembles the handheld in place. The transition respects the system’s reduced motion setting.
+**Workbench** opens an angled view of the running handheld. Search the component list (under **Parts** on small screens), fold a group with its arrow, or select a part to fly in and inspect its live readings. The activity graph shows cartridge ROM reads normalized to 100 ms. **Pull back** returns to the overview. The screen stays aligned through 75% on **Explode**. Slide farther to separate the lens and LCD, or choose **Assemble** and **Bottom** to inspect the power switch, headphone jack and volume wheel.
+
+**Pause** or the keyboard’s **Pause/Break** key toggles emulation. **Step** advances a single frame. Space works in search and on keyboard-focused controls. It has no global shortcut.
+
+PCB, Fit, Logic and Power share the emulator session. Power shows the live cartridge bus, waveforms and supply readings. **Console** reassembles the handheld and restores the original camera. The transition respects the system’s reduced motion setting.
 
 Use [#workbench](../../../site/agb001.html#workbench) to open directly in inspection mode or [#bottom](../../../site/agb001.html#bottom) to see the assembled underside. The layout follows the [hardware manual](https://www.nintendo.com/eu/media/downloads/support_1/game_boy_advance_4/GBA_Manual_UK_DE_FR.pdf#page=3). Component positions are approximate.
 
