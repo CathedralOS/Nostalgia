@@ -1,0 +1,802 @@
+// Single-Pass Retail Disc Loader (`disc_template.omg`).
+//
+// Opens a retail GameCube `.iso`/`.gcm`/`.rvz`/`.wia` image ONCE, extracts the
+// `0x440` header, `bi2.bin`, `FST`, and `main.dol` into a packed read-only
+// `STLCOW01` template buffer, and closes the file immediately so all 64 worker
+// instances share one immutable template in memory.
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {system}/filesystem/filesystem.omg;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+use {nostalgia_media_discs}/disc.omg;
+use {nostalgia_media_discs}/rvz.omg;
+use {nostalgia_media_discs}/zstd.omg;
+use {nostalgia_console_gamecube}/dol_loader.omg;
+use cow/cow_pool.omg;
+use cow/rvz_reader.omg;
+
+data RvzWorkspaceHeap {
+    raw: [u8; 262_144];
+    grp: [u8; 4_194_304];
+    comp: [u8; 4_194_304];
+    packed: [u8; 2_097_152];
+    chunk: [u8; 2_097_152];
+    lit: [u8; 131_072];
+}
+
+machine pack_template_from_stream(
+    reader: @mutable |rvz_reader|::DiscReaderState,
+    raw_entries: @[u8],
+    group_entries: @[u8],
+    comp_buf: @mutable [u8],
+    packed_buf: @mutable [u8],
+    chunk_buf: @mutable [u8],
+    lit_buf: @mutable [u8],
+    zstd_state: @mutable |zstd|::ZstdDecoderState,
+    template_out: @mutable [u8]
+) -> |cow_pool|::TemplateMetadata
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead
+{
+    transition template_out.length >= |cow_pool|::TEMPLATE_HEADER_SIZE +% |dol_loader|::GC_BI2_SIZE_BYTES {
+        false -> |cow_pool|::empty_template_metadata(),
+        true -> blocks? read_header(reader, raw_entries, group_entries, comp_buf, packed_buf, chunk_buf, lit_buf, zstd_state, template_out)
+    }
+
+    machine read_header(
+        reader: @mutable |rvz_reader|::DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        requires template_out.length >= |cow_pool|::TEMPLATE_HEADER_SIZE + |dol_loader|::GC_BI2_SIZE_BYTES
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        mutable disc_hdr_raw: [u8; 1088];
+        let hdr_ok: bool8 = blocks? |rvz_reader|::read_virtual_disc_exact(
+            reader,
+            raw_entries,
+            group_entries,
+            comp_buf,
+            packed_buf,
+            chunk_buf,
+            lit_buf,
+            zstd_state,
+            @mutable disc_hdr_raw[..],
+            |dol_loader|::GC_DISC_HEADER_SIZE,
+            0u64
+        );
+        let parsed_disc: |dol_loader|::DiscHeaderParseResult = match hdr_ok {
+            false -> |dol_loader|::DiscHeaderParseResult::TruncatedHeader,
+            true -> |dol_loader|::parse_disc_header(@disc_hdr_raw[..])
+        };
+        transition parsed_disc {
+            |dol_loader|::DiscHeaderParseResult::Ok { header as disc_header } ->
+                blocks? read_sections(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    @disc_hdr_raw[..],
+                    @disc_header,
+                    template_out
+                ),
+            _ -> |cow_pool|::empty_template_metadata()
+        }
+    }
+
+    machine read_sections(
+        reader: @mutable |rvz_reader|::DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        disc_hdr_raw: @[u8],
+        disc_header: @|dol_loader|::GcDiscHeader,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        requires template_out.length >= |cow_pool|::TEMPLATE_HEADER_SIZE + |dol_loader|::GC_BI2_SIZE_BYTES
+            && disc_hdr_raw.length >= |dol_loader|::GC_DISC_HEADER_SIZE
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let bi2_off: u64 = |cow_pool|::TEMPLATE_HEADER_SIZE;
+        let bi2_end: u64 = bi2_off + |dol_loader|::GC_BI2_SIZE_BYTES;
+        let bi2_ok: bool8 = blocks? |rvz_reader|::read_virtual_disc_exact(
+            reader,
+            raw_entries,
+            group_entries,
+            comp_buf,
+            packed_buf,
+            chunk_buf,
+            lit_buf,
+            zstd_state,
+            @mutable template_out[bi2_off..bi2_end],
+            |dol_loader|::GC_BI2_SIZE_BYTES,
+            |dol_loader|::GC_BI2_DISC_OFFSET
+        );
+        let bi2_len: u64 = match bi2_ok {
+            true -> |dol_loader|::GC_BI2_SIZE_BYTES,
+            false -> 0u64
+        };
+        let raw_fst_len: u64 = disc_header.fst_size as u64;
+        let fst_len: u64 = match raw_fst_len <= |cow_pool|::MAX_TEMPLATE_FST_BYTES {
+            true -> raw_fst_len,
+            false -> |cow_pool|::MAX_TEMPLATE_FST_BYTES
+        };
+        let fst_off: u64 = bi2_off +% bi2_len;
+        let fst_fits: bool8 = (fst_len <= template_out.length) && (fst_off <= template_out.length - fst_len);
+        let actual_fst_len: u64 = match fst_fits && (fst_len > 0u64) {
+            false -> 0u64,
+            true ->
+                blocks? read_fst_span(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    disc_header.fst_offset as u64,
+                    template_out,
+                    fst_off,
+                    fst_len
+                )
+        };
+
+        mutable dol_hdr_bytes: [u8; 256];
+        let dol_disc_off: u64 = disc_header.dol_offset as u64;
+        let dol_hdr_ok: bool8 = blocks? |rvz_reader|::read_virtual_disc_exact(
+            reader,
+            raw_entries,
+            group_entries,
+            comp_buf,
+            packed_buf,
+            chunk_buf,
+            lit_buf,
+            zstd_state,
+            @mutable dol_hdr_bytes[..],
+            |dol_loader|::DOL_HEADER_SIZE,
+            dol_disc_off
+        );
+        let parsed_dol: |dol_loader|::DolParseResult = match dol_hdr_ok {
+            false -> |dol_loader|::DolParseResult::TruncatedHeader,
+            true -> |dol_loader|::parse_dol_header(@dol_hdr_bytes[..])
+        };
+        transition parsed_dol {
+            |dol_loader|::DolParseResult::Ok { header as dol_header } ->
+                blocks? read_dol_body(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    disc_hdr_raw,
+                    bi2_off,
+                    bi2_len,
+                    fst_off,
+                    actual_fst_len,
+                    dol_disc_off,
+                    @dol_header,
+                    template_out
+                ),
+            _ -> |cow_pool|::empty_template_metadata()
+        }
+    }
+
+    machine read_fst_span(
+        reader: @mutable |rvz_reader|::DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        disc_fst_off: u64,
+        template_out: @mutable [u8],
+        fst_off: u64,
+        fst_len: u64
+    ) -> u64
+        blocks?
+        terminates?
+        requires fst_len <= template_out.length && fst_off <= template_out.length - fst_len
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let fst_end: u64 = fst_off + fst_len;
+        let ok: bool8 = blocks? |rvz_reader|::read_virtual_disc_exact(
+            reader,
+            raw_entries,
+            group_entries,
+            comp_buf,
+            packed_buf,
+            chunk_buf,
+            lit_buf,
+            zstd_state,
+            @mutable template_out[fst_off..fst_end],
+            fst_len,
+            disc_fst_off
+        );
+        transition ok {
+            true -> fst_len,
+            false -> 0u64
+        }
+    }
+
+    machine read_dol_body(
+        reader: @mutable |rvz_reader|::DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        disc_hdr_raw: @[u8],
+        bi2_off: u64,
+        bi2_len: u64,
+        fst_off: u64,
+        fst_len: u64,
+        dol_disc_off: u64,
+        dol_header: @|dol_loader|::DolHeader,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        requires template_out.length >= |cow_pool|::TEMPLATE_HEADER_SIZE && disc_hdr_raw.length >= |dol_loader|::GC_DISC_HEADER_SIZE
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let dol_len: u64 = |dol_loader|::compute_dol_image_size(dol_header);
+        let dol_off: u64 = fst_off +% fst_len;
+        let dol_fits: bool8 = (dol_len >= |dol_loader|::DOL_HEADER_SIZE) && (dol_len <= |cow_pool|::MAX_TEMPLATE_DOL_BYTES) && (dol_len <= template_out.length)
+            && (dol_off <= template_out.length - dol_len);
+        transition dol_fits {
+            false -> |cow_pool|::empty_template_metadata(),
+            true ->
+                blocks? finish_dol_pack(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    disc_hdr_raw,
+                    bi2_off,
+                    bi2_len,
+                    fst_off,
+                    fst_len,
+                    dol_disc_off,
+                    dol_off,
+                    dol_len,
+                    dol_header.entry_point,
+                    dol_header.bss_size as u64,
+                    template_out
+                )
+        }
+    }
+
+    machine finish_dol_pack(
+        reader: @mutable |rvz_reader|::DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        disc_hdr_raw: @[u8],
+        bi2_off: u64,
+        bi2_len: u64,
+        fst_off: u64,
+        fst_len: u64,
+        dol_disc_off: u64,
+        dol_off: u64,
+        dol_len: u64,
+        entry_point: u32,
+        bss_bytes: u64,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        requires template_out.length >= |cow_pool|::TEMPLATE_HEADER_SIZE
+            && disc_hdr_raw.length >= |dol_loader|::GC_DISC_HEADER_SIZE
+            && dol_len <= template_out.length
+            && dol_off <= template_out.length - dol_len
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let dol_end: u64 = dol_off + dol_len;
+        let ok: bool8 = blocks? |rvz_reader|::read_virtual_disc_exact(
+            reader,
+            raw_entries,
+            group_entries,
+            comp_buf,
+            packed_buf,
+            chunk_buf,
+            lit_buf,
+            zstd_state,
+            @mutable template_out[dol_off..dol_end],
+            dol_len,
+            dol_disc_off
+        );
+        transition ok {
+            false -> |cow_pool|::empty_template_metadata(),
+            true -> emit_meta(disc_hdr_raw, bi2_off, bi2_len, fst_off, fst_len, dol_off, dol_len, entry_point, bss_bytes, reader.is_rvz, template_out)
+        }
+    }
+
+    machine emit_meta(
+        disc_hdr_raw: @[u8],
+        bi2_off: u64,
+        bi2_len: u64,
+        fst_off: u64,
+        fst_len: u64,
+        dol_off: u64,
+        dol_len: u64,
+        entry_point: u32,
+        bss_bytes: u64,
+        is_rvz: bool8,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        requires template_out.length >= |cow_pool|::TEMPLATE_HEADER_SIZE && disc_hdr_raw.length >= |dol_loader|::GC_DISC_HEADER_SIZE
+        reaches none
+    {
+        |cow_pool|::write_template_header_fields(template_out, disc_hdr_raw, bi2_off, bi2_len, fst_off, fst_len, dol_off, dol_len, entry_point);
+        |cow_pool|::TemplateMetadata {
+            valid: true,
+            bi2_offset: bi2_off,
+            bi2_length: bi2_len,
+            fst_offset: fst_off,
+            fst_length: fst_len,
+            dol_offset: dol_off,
+            dol_length: dol_len,
+            total_bytes: dol_off +% dol_len,
+            entry_point: entry_point,
+            text_bytes: dol_len,
+            data_bytes: 0u64,
+            bss_bytes: bss_bytes,
+            is_rvz: is_rvz
+        }
+    }
+}
+
+public machine load_shared_disc_template(
+    disc_path: @[u8],
+    template_out: @mutable [u8]
+) -> |cow_pool|::TemplateMetadata
+    blocks?
+    terminates?
+    reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let valid_path: bool8 = (disc_path.length > 0u64) && |byte_obs|::no_nul(disc_path);
+    transition valid_path {
+        false -> |cow_pool|::empty_template_metadata(),
+        true -> blocks? open_disc(disc_path, template_out)
+    }
+
+    machine open_disc(
+        disc_path: @[u8],
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        requires |byte_obs|::no_nul(disc_path)
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let options: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
+            read: true,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false
+        };
+        let open_res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(disc_path as + |fs_paths|::Path, options);
+        transition open_res {
+            |filesystem|::OpenResult::Error { .. } -> |cow_pool|::empty_template_metadata(),
+            |filesystem|::OpenResult::Ok { file } -> blocks? read_and_close(file, template_out)
+        }
+    }
+
+    machine read_and_close(
+        file: |filesystem|::File,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        mutable probe_bytes: [u8; 512];
+        let probe_ok: bool8 = blocks? |cow_pool|::read_file_exact_at(file, @mutable probe_bytes[..], 512u64, 0u64);
+        let format: |disc|::DiscFormat = match probe_ok {
+            false -> |disc|::DiscFormat::Unknown,
+            true -> |disc|::detect_disc_format(@probe_bytes[..])
+        };
+        let result: |cow_pool|::TemplateMetadata = match format {
+            |disc|::DiscFormat::RawGameCube -> blocks? load_raw_disc(file, template_out),
+            |disc|::DiscFormat::Rvz -> blocks? load_rvz_disc(file, @probe_bytes[..], template_out),
+            |disc|::DiscFormat::Wia -> blocks? load_rvz_disc(file, @probe_bytes[..], template_out),
+            _ -> |cow_pool|::empty_template_metadata()
+        };
+        _ = blocks? |filesystem|::Filesystem::close(file);
+        result
+    }
+
+    machine load_raw_disc(
+        file: |filesystem|::File,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let empty_slice: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+        mutable scratch_comp: [u8; 4];
+        mutable scratch_packed: [u8; 4];
+        mutable scratch_chunk: [u8; 4];
+        mutable scratch_lit: [u8; 4];
+        mutable zstd_state: |zstd|::ZstdDecoderState = |zstd|::create_zstd_decoder_state();
+        mutable reader: |rvz_reader|::DiscReaderState = |rvz_reader|::DiscReaderState {
+            file: file,
+            is_rvz: false,
+            file_header: |rvz|::WiaFileHeader {
+                is_rvz: false,
+                magic: 0u32,
+                version: 0u32,
+                version_compatible: 0u32,
+                header_2_size: 0u32,
+                iso_file_size: 0u64,
+                wia_file_size: 0u64,
+                ..
+            },
+            disc_header: |rvz|::WiaDiscHeader {
+                disc_type: 0u32,
+                compression: |rvz|::WiaCompressionType::None,
+                compression_level: 0i32,
+                chunk_size: 0u32,
+                number_of_partition_entries: 0u32,
+                partition_entry_size: 0u32,
+                partition_entries_offset: 0u64,
+                number_of_raw_data_entries: 0u32,
+                raw_data_entries_offset: 0u64,
+                raw_data_entries_size: 0u32,
+                number_of_group_entries: 0u32,
+                group_entries_offset: 0u64,
+                group_entries_size: 0u32,
+                compressor_data_size: 0u8,
+                ..
+            },
+            has_cached_chunk: false,
+            cached_file_offset: 0u64,
+            cached_group_offset: 0u64,
+            cached_data_size: 0u32,
+            cached_chunk_size: 0u64
+        };
+        blocks? pack_template_from_stream(
+            @mutable reader,
+            @empty_slice[0..0],
+            @empty_slice[0..0],
+            @mutable scratch_comp[..],
+            @mutable scratch_packed[..],
+            @mutable scratch_chunk[..],
+            @mutable scratch_lit[..],
+            @mutable zstd_state,
+            template_out
+        )
+    }
+
+    machine load_rvz_disc(
+        file: |filesystem|::File,
+        probe_bytes: @[u8],
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        let h1_res: |rvz|::RvzHeader1Result = |rvz|::parse_rvz_header_1(probe_bytes, true);
+        transition h1_res {
+            |rvz|::RvzHeader1Result::Ok { header as file_header } -> blocks? parse_h2(file, probe_bytes, @file_header, template_out),
+            _ -> |cow_pool|::empty_template_metadata()
+        }
+    }
+
+    machine parse_h2(
+        file: |filesystem|::File,
+        probe_bytes: @[u8],
+        file_header: @|rvz|::WiaFileHeader,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        let h2_end: u64 = |rvz|::WIA_HEADER_1_SIZE +% (file_header.header_2_size as u64);
+        transition (h2_end >= |rvz|::WIA_HEADER_1_SIZE) && (h2_end <= probe_bytes.length) {
+            false -> |cow_pool|::empty_template_metadata(),
+            true -> blocks? check_h2(file, @probe_bytes[|rvz|::WIA_HEADER_1_SIZE..h2_end], file_header, template_out)
+        }
+    }
+
+    machine check_h2(
+        file: |filesystem|::File,
+        h2_slice: @[u8],
+        file_header: @|rvz|::WiaFileHeader,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        let h2_res: |rvz|::RvzHeader2Result = |rvz|::parse_rvz_header_2(file_header, h2_slice, true);
+        transition h2_res {
+            |rvz|::RvzHeader2Result::Ok { header as disc_header } -> blocks? alloc_rvz_workspace(file, file_header, @disc_header, template_out),
+            _ -> |cow_pool|::empty_template_metadata()
+        }
+    }
+
+    machine alloc_rvz_workspace(
+        file: |filesystem|::File,
+        file_header: @|rvz|::WiaFileHeader,
+        disc_header: @|rvz|::WiaDiscHeader,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        let raw_bytes: u64 = (disc_header.number_of_raw_data_entries as u64) *% |rvz|::WIA_RAW_DATA_ENTRY_SIZE;
+        let grp_entry_sz: u64 = match file_header.is_rvz {
+            true -> |rvz|::RVZ_GROUP_ENTRY_SIZE,
+            false -> |rvz|::WIA_GROUP_ENTRY_SIZE
+        };
+        let grp_bytes: u64 = (disc_header.number_of_group_entries as u64) *% grp_entry_sz;
+        let chunk_sz: u64 = disc_header.chunk_size as u64;
+        let dims_ok: bool8 = (raw_bytes > 0u64) && (raw_bytes <= 262_144u64) && (grp_bytes > 0u64) && (grp_bytes <= 4_194_304u64) && (chunk_sz > 0u64)
+            && (chunk_sz <= 2_097_152u64) && ((disc_header.raw_data_entries_size as u64) <= 4_194_304u64) && ((disc_header.group_entries_size as u64) <= 4_194_304u64);
+        transition dims_ok {
+            false -> |cow_pool|::empty_template_metadata(),
+            true -> blocks? alloc_ws_heap(file, file_header, disc_header, raw_bytes, grp_bytes, template_out)
+        }
+    }
+
+    machine alloc_ws_heap(
+        file: |filesystem|::File,
+        file_header: @|rvz|::WiaFileHeader,
+        disc_header: @|rvz|::WiaDiscHeader,
+        raw_bytes: u64,
+        grp_bytes: u64,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        let alloc_ws: |pages|::ZeroedAllocation<RvzWorkspaceHeap> = |pages|::allocate_zeroed::<RvzWorkspaceHeap>(1u64);
+        transition alloc_ws {
+            |pages|::ZeroedAllocation::Failed -> |cow_pool|::empty_template_metadata(),
+            |pages|::ZeroedAllocation::Ready { storage as ws_storage } ->
+                blocks? run_rvz_ws(file, file_header, disc_header, raw_bytes, grp_bytes, move ws_storage, template_out)
+        }
+    }
+
+    machine run_rvz_ws(
+        file: |filesystem|::File,
+        file_header: @|rvz|::WiaFileHeader,
+        disc_header: @|rvz|::WiaDiscHeader,
+        raw_bytes: u64,
+        grp_bytes: u64,
+        ws_storage: |pages|::PageBuffer<RvzWorkspaceHeap>,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        mutable ws_buf: |pages|::PageBuffer<RvzWorkspaceHeap> = move ws_storage;
+        let ws_slice: @mutable [RvzWorkspaceHeap] = |pages|::as_mut_slice::<RvzWorkspaceHeap>(@mutable ws_buf);
+        let meta: |cow_pool|::TemplateMetadata = match ws_slice.length >= 1u64 {
+            false -> |cow_pool|::empty_template_metadata(),
+            true -> blocks? unpack_ws_fields(file, file_header, disc_header, raw_bytes, grp_bytes, @mutable ws_slice[0u64], template_out)
+        };
+        |pages|::release_plain::<RvzWorkspaceHeap>(move ws_buf);
+        meta
+    }
+
+    machine unpack_ws_fields(
+        file: |filesystem|::File,
+        file_header: @|rvz|::WiaFileHeader,
+        disc_header: @|rvz|::WiaDiscHeader,
+        raw_bytes: u64,
+        grp_bytes: u64,
+        ws: @mutable RvzWorkspaceHeap,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        blocks? decode_rvz_and_pack(
+            file,
+            file_header,
+            disc_header,
+            raw_bytes,
+            grp_bytes,
+            @mutable ws.raw[..],
+            @mutable ws.grp[..],
+            @mutable ws.comp[..],
+            @mutable ws.packed[..],
+            @mutable ws.chunk[..],
+            @mutable ws.lit[..],
+            template_out
+        )
+    }
+
+    machine decode_rvz_and_pack(
+        file: |filesystem|::File,
+        file_header: @|rvz|::WiaFileHeader,
+        disc_header: @|rvz|::WiaDiscHeader,
+        raw_bytes: u64,
+        grp_bytes: u64,
+        raw_slice: @mutable [u8],
+        grp_slice: @mutable [u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let raw_comp_len: u64 = disc_header.raw_data_entries_size as u64;
+        let grp_comp_len: u64 = disc_header.group_entries_size as u64;
+        let fits: bool8 = (raw_bytes <= raw_slice.length) && (grp_bytes <= grp_slice.length) && (raw_comp_len <= comp_slice.length) && (grp_comp_len <= comp_slice.length);
+        transition fits {
+            false -> |cow_pool|::empty_template_metadata(),
+            true ->
+                blocks? finish_decode_tables(
+                    file,
+                    file_header,
+                    disc_header,
+                    raw_bytes,
+                    grp_bytes,
+                    raw_comp_len,
+                    grp_comp_len,
+                    raw_slice,
+                    grp_slice,
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice,
+                    template_out
+                )
+        }
+    }
+
+    machine finish_decode_tables(
+        file: |filesystem|::File,
+        file_header: @|rvz|::WiaFileHeader,
+        disc_header: @|rvz|::WiaDiscHeader,
+        raw_bytes: u64,
+        grp_bytes: u64,
+        raw_comp_len: u64,
+        grp_comp_len: u64,
+        raw_slice: @mutable [u8],
+        grp_slice: @mutable [u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        requires raw_bytes <= raw_slice.length && grp_bytes <= grp_slice.length && raw_comp_len <= comp_slice.length && grp_comp_len <= comp_slice.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        mutable zstd_state: |zstd|::ZstdDecoderState = |zstd|::create_zstd_decoder_state();
+        let ok_raw_read: bool8 = blocks? |cow_pool|::read_file_exact_at(file, comp_slice, raw_comp_len, disc_header.raw_data_entries_offset);
+        let raw_dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decompress_payload(
+            @comp_slice[0..raw_comp_len],
+            disc_header.compression,
+            raw_bytes,
+            @mutable raw_slice[0..raw_bytes],
+            lit_slice,
+            @mutable zstd_state
+        );
+        let ok_grp_read: bool8 = blocks? |cow_pool|::read_file_exact_at(file, comp_slice, grp_comp_len, disc_header.group_entries_offset);
+        let grp_dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decompress_payload(
+            @comp_slice[0..grp_comp_len],
+            disc_header.compression,
+            grp_bytes,
+            @mutable grp_slice[0..grp_bytes],
+            lit_slice,
+            @mutable zstd_state
+        );
+        let tables_ok: bool8 = ok_raw_read && ok_grp_read && (raw_dec in |rvz|::RvzDecodeResult::Ok) && (grp_dec in |rvz|::RvzDecodeResult::Ok);
+        transition tables_ok {
+            false -> |cow_pool|::empty_template_metadata(),
+            true ->
+                blocks? enter_rvz_pack(
+                    file,
+                    file_header,
+                    disc_header,
+                    @raw_slice[0..raw_bytes],
+                    @grp_slice[0..grp_bytes],
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice,
+                    @mutable zstd_state,
+                    template_out
+                )
+        }
+    }
+
+    machine enter_rvz_pack(
+        file: |filesystem|::File,
+        file_header: @|rvz|::WiaFileHeader,
+        disc_header: @|rvz|::WiaDiscHeader,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        template_out: @mutable [u8]
+    ) -> |cow_pool|::TemplateMetadata
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        mutable reader: |rvz_reader|::DiscReaderState = |rvz_reader|::DiscReaderState {
+            file: file,
+            is_rvz: true,
+            file_header: $file_header,
+            disc_header: $disc_header,
+            has_cached_chunk: false,
+            cached_file_offset: 0u64,
+            cached_group_offset: 0u64,
+            cached_data_size: 0u32,
+            cached_chunk_size: 0u64
+        };
+        blocks? pack_template_from_stream(
+            @mutable reader,
+            raw_entries,
+            group_entries,
+            comp_slice,
+            packed_slice,
+            chunk_slice,
+            lit_slice,
+            zstd_state,
+            template_out
+        )
+    }
+}
