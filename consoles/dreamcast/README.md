@@ -1,0 +1,40 @@
+# Dreamcast direct executable runner
+
+The `nostalgia_console_dreamcast` package executes a caller-provided little-endian SH-4 image from system RAM. It uses the [Silicon SH-4 interpreter](https://github.com/CathedralOS/Silicon/tree/main/processors/sh4) and the static Silicon hardware bus. All state and memory remain under caller control.
+
+## Loading
+
+1. Read the high-density boot sector at LBA 45000 and pass the user-data payload to [boot.parse](boot.omg). This checks the hardware identifier and reads the 16-byte filename at offset `0x60`. When `valid` is true, use the first `length` bytes of `filename` for lookup. Space or NUL padding is accepted. Unsupported paths, empty names and truncated fields are rejected. For a disc with a different session layout, locate the boot sector using its track metadata.
+2. Obtain the named executable from the disc filesystem. Supply an executable image that can run directly. The caller is responsible for the optical container and filesystem.
+3. Allocate and zero `RAM_BYTES` bytes (16 MiB). Pass this same slice to [console.load and console.run](console.omg). The caller may use a shorter backing for tests. Unbacked RAM produces a fault. The optional bootstrap area starts at `0x8C008000` and stays untouched by the loader.
+
+```omega
+mutable dc: |console|::Console = |console|::create();
+let loaded: bool8 = |console|::load(@mutable dc, ram, executable);
+```
+
+A successful load copies the file to RAM offset `0x10000`, sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. These are explicit direct-entry settings. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the file extent retain their old contents, so clear RAM before a cold start.
+
+## Running and replay
+
+Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. A zero budget on a loaded console performs no fetch. The report records the instructions retired by that call and the current PC. The console also maintains the total retired count. Save both the console value and RAM to resume, including midway through a branch and delay-slot pair.
+
+| Stop | Meaning |
+| --- | --- |
+| `Budget` | The requested instruction count retired. |
+| `NoImage` | No executable has been loaded. |
+| `Unsupported` | Silicon did not implement the opcode at PC. |
+| `SlotIllegal` | A forbidden instruction occupied a delay slot. |
+| `AccessFault` | Inspect `fault` and `address` for the failed bus operation. |
+
+The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. P4 on-chip space and other peripheral regions are unmapped. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
+
+The published rate is the nominal 200 MHz CPU frequency. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. There is no cycle-accurate scheduling, firmware execution, graphics, sound, controller input or GD-ROM command processing yet. Reaching a budget only confirms that instructions executed.
+
+## Verification
+
+```sh
+omega build --offline --compare-tests --build-dir build/dreamcast consoles/dreamcast/build.omg
+```
+
+[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry and stop diagnostics. These tests do not establish a retail boot or playable game.
