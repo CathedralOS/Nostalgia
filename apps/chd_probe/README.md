@@ -64,6 +64,10 @@ PIOREAD_STREAM_EX also uses the window and may request only part of a sector. Th
 
 When Dreamcast execution stops on an unsupported `0xFxxx` instruction, the probe prints the SH-4 floating-point control register (FPSCR), communication register (FPUL) and exception event register (EXPEVT). Use FPSCR to distinguish single and double precision. EXPEVT can describe an earlier exception. The probe reads these registers without retrying the instruction.
 
+### PS2 drawing diagnostics
+
+Every PS2 direct-entry run supplies 4 MiB of initially zero GS local memory to the [flat sprite path](../../consoles/ps2/README.md#flat-sprites-and-local-memory). When rendering starts, the probe reports completed sprites and covered pixels since the last GS reset. Pixels include any partial sprite and can include clears of already-zero memory. These counters do not measure distinct framebuffer changes or prove that a game displayed a frame. The probe releases the GS memory after reporting.
+
 ### Optional PS2 kernel data
 
 Use an explicit instruction limit followed by `--kernel-rom <ROM0>` to run the same services with a local 4 MiB PS2 boot ROM. The probe opens the file read-only and extracts the raw KERNEL module using its ROMDIR. A missing or malformed module fails the load. The reported byte count excludes alignment padding. The probe never loads the module from the network or writes it out.
