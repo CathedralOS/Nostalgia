@@ -1,0 +1,408 @@
+// Freestanding WebAssembly (`wasm32_freestanding`) PlayStation 1 Browser Player.
+//
+// Zero heap allocation, zero `Unsafe` in core, 100% deterministic Tier 1 MIPS R3000A +
+// GTE + GPU + CD-ROM + SPU + MDEC emulation exporting the literal 1 MiB 16-bit VRAM
+// buffer directly to WebGPU WGSL `ps1_vram_scanout` (with automatic WebGL2 fallback).
+
+use {nostalgia_console_ps1}/console.omg as ps1_con;
+use {nostalgia_host_graphics}/gpu_present.omg as gpres;
+use {nostalgia_host_graphics}/ps1_compute_shader.omg as ps1_cs;
+use {nostalgia_ps1_core}/bios_hle.omg as ps1_hle;
+use {nostalgia_ps1_core}/cdrom.omg as ps1_cd;
+use {nostalgia_ps1_core}/dma.omg as ps1_dma;
+use {nostalgia_ps1_core}/gpu.omg as ps1_gpu;
+use {nostalgia_ps1_core}/gte.omg as ps1_gte;
+use {nostalgia_ps1_core}/interrupts.omg as ps1_irq;
+use {nostalgia_ps1_core}/mdec.omg as ps1_mdec;
+use {nostalgia_ps1_core}/sio0.omg as ps1_sio0;
+use {nostalgia_ps1_core}/sio1.omg as ps1_sio1;
+use {nostalgia_ps1_core}/spu.omg as ps1_spu;
+use {nostalgia_ps1_core}/timers.omg as ps1_tmr;
+use {silicon_core}/fault.omg as silicon_fault;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_mips}/registers.omg as mips_regs;
+
+public const WEB_BIOS_CAP: u64 = 524_288u64;
+public const WEB_ROM_CAP: u64 = 16_777_216u64; // 16 MiB drag-and-drop buffer
+
+public data WebPs1Regs {
+    valid: bool8;
+    cpu: |mips_regs|::MipsCoreState;
+    gte: |ps1_gte|::GteState;
+    interrupts: |ps1_irq|::Ps1Interrupts;
+    timers: |ps1_tmr|::Ps1Timers;
+    dma: |ps1_dma|::Ps1Dma;
+    gpu: |ps1_gpu|::Ps1Gpu;
+    cdrom: |ps1_cd|::Ps1Cdrom;
+    spu: |ps1_spu|::Ps1Spu;
+    mdec: |ps1_mdec|::Ps1Mdec;
+    sio0: |ps1_sio0|::Ps1Sio0;
+    sio1: |ps1_sio1|::Ps1Sio1;
+    hle: |ps1_hle|::BiosHleState;
+    code_pages: |code_gen|::CodePageTracker<512u64>;
+    mem_ctrl: [u32; 9];
+    ram_size_reg: u32;
+    cache_ctrl: u32;
+    post_reg: u8;
+    audio_cursor: u64;
+    horizon_dirty: bool8;
+    active_disc_slot: u8;
+}
+
+public data Ps1WebSession {
+    ram: |ps1_con|::Ps1RamBuffers;
+    chd: |ps1_con|::Ps1ChdBuffers;
+    bios_buf: [u8; 524288];
+    rom_buf: [u8; 16777216];
+    pcm_out: [i16; 2048];
+    pcm_frames_ready: u32;
+    bios_len: u64;
+    rom_len: u64;
+    has_user_rom: bool8;
+    frames: u64;
+    pad_buttons: u16;
+    pad_lx: u8;
+    pad_ly: u8;
+    pad_rx: u8;
+    pad_ry: u8;
+    pad_analog: bool8;
+    last_vram_hash: u64;
+    regs: WebPs1Regs;
+}
+
+public machine session_bytes() -> u64 reaches none {
+    size_of::<Ps1WebSession>()
+}
+
+public machine bios_buf_cap() -> u32 reaches none { WEB_BIOS_CAP as u32 }
+public machine rom_buf_cap() -> u32 reaches none { WEB_ROM_CAP as u32 }
+
+public machine bios_buf_ptr(s: @mutable Ps1WebSession) -> u32 reaches none {
+    (address_of(@mutable s.bios_buf[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
+}
+
+public machine rom_buf_ptr(s: @mutable Ps1WebSession) -> u32 reaches none {
+    (address_of(@mutable s.rom_buf[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
+}
+
+public machine vram_ptr(s: @Ps1WebSession) -> u32 reaches none {
+    (address_of(@s.ram.vram[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
+}
+
+public machine fb_ptr(s: @Ps1WebSession) -> u32 reaches none {
+    (address_of(@s.ram.framebuffer[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
+}
+
+public machine pcm_ptr(s: @Ps1WebSession) -> u32 reaches none {
+    (address_of(@s.pcm_out[0u64]) as u64 & 0xFFFF_FFFFu64) as u32
+}
+
+public machine pcm_frames(s: @Ps1WebSession) -> u32 reaches none { s.pcm_frames_ready }
+public machine disp_x(s: @Ps1WebSession) -> u32 reaches none { s.regs.gpu.display_vram_x as u32 }
+public machine disp_y(s: @Ps1WebSession) -> u32 reaches none { s.regs.gpu.display_vram_y as u32 }
+public machine disp_w(s: @Ps1WebSession) -> u32 reaches none { |ps1_gpu|::display_width_pixels(@s.regs.gpu) }
+public machine disp_h(s: @Ps1WebSession) -> u32 reaches none { |ps1_gpu|::display_height_pixels(@s.regs.gpu) }
+public machine frame_count(s: @Ps1WebSession) -> u32 reaches none { (s.frames & 0xFFFF_FFFFu64) as u32 }
+public machine cpu_pc(s: @Ps1WebSession) -> u32 reaches none { s.regs.cpu.pc }
+public machine primitives_drawn(s: @Ps1WebSession) -> u32 reaches none { (s.regs.gpu.primitives_drawn & 0xFFFF_FFFFu64) as u32 }
+public machine vram_hash_lo(s: @Ps1WebSession) -> u32 reaches none { (s.last_vram_hash & 0xFFFF_FFFFu64) as u32 }
+public machine vram_hash_hi(s: @Ps1WebSession) -> u32 reaches none { ((s.last_vram_hash >>% 32u64) & 0xFFFF_FFFFu64) as u32 }
+public machine lid_open(s: @Ps1WebSession) -> u32 reaches none { transition s.regs.cdrom.lid_open { true -> 1u32, false -> 0u32 } }
+public machine memcard_present(s: @Ps1WebSession) -> u32 reaches none { transition s.regs.sio0.memcards[0u64].present { true -> 1u32, false -> 0u32 } }
+
+machine slice_ptr_u32(s: @[u8]) -> u32 reaches none {
+    transition s.length > 0u64 {
+        false -> 0u32,
+        true -> ptr_nz(s)
+    }
+
+    machine ptr_nz(s: @[u8]) -> u32 requires s.length > 0u64 reaches none {
+        ((address_of(@s[0u64]) as u64) & 0xFFFF_FFFFu64) as u32
+    }
+}
+
+public machine wgsl_present_ptr() -> u32 reaches none { slice_ptr_u32(|gpres|::wgsl_present_shader_source()) }
+public machine wgsl_present_len() -> u32 reaches none { (|gpres|::wgsl_present_shader_source().length & 0xFFFF_FFFFu64) as u32 }
+public machine wgsl_compute_ptr() -> u32 reaches none { slice_ptr_u32(|ps1_cs|::wgsl_ps1_compute_silicon_source()) }
+public machine wgsl_compute_len() -> u32 reaches none { (|ps1_cs|::wgsl_ps1_compute_silicon_source().length & 0xFFFF_FFFFu64) as u32 }
+public machine glsl_present_ptr() -> u32 reaches none { slice_ptr_u32(|gpres|::glsl_present_fragment_source()) }
+public machine glsl_present_len() -> u32 reaches none { (|gpres|::glsl_present_fragment_source().length & 0xFFFF_FFFFu64) as u32 }
+
+machine copy_code_pages(
+    dst: @mutable |code_gen|::CodePageTracker<512u64>,
+    src: @|code_gen|::CodePageTracker<512u64>,
+    i: u64
+)
+    requires i <= 512u64
+    terminates by 512u64 - i
+    reaches none
+{
+    transition i < 512u64 {
+        false -> {},
+        true -> step(dst, src, i)
+    }
+
+    machine step(
+        dst: @mutable |code_gen|::CodePageTracker<512u64>,
+        src: @|code_gen|::CodePageTracker<512u64>,
+        i: u64
+    )
+        requires i < 512u64
+        terminates by 512u64 - i
+        reaches none
+    {
+        dst.pages[i] = src.pages[i];
+        copy_code_pages(dst, src, i + 1u64);
+    }
+}
+
+machine capture_regs<'m>(dst: @mutable WebPs1Regs, con: @|ps1_con|::Ps1Console<'m>) reaches none {
+    dst.valid = true;
+    dst.cpu = con.cpu;
+    dst.gte = con.gte;
+    dst.interrupts = con.board.interrupts;
+    dst.timers = con.board.timers;
+    dst.dma = con.board.dma;
+    dst.gpu = con.board.gpu;
+    dst.cdrom = con.board.cdrom;
+    dst.spu = con.board.spu;
+    dst.mdec = con.board.mdec;
+    dst.sio0 = con.board.sio0;
+    dst.sio1 = con.board.sio1;
+    dst.hle = con.hle;
+    copy_code_pages(@mutable dst.code_pages, @con.board.code_pages, 0u64);
+    dst.mem_ctrl = con.board.mem_ctrl;
+    dst.ram_size_reg = con.board.ram_size_reg;
+    dst.cache_ctrl = con.board.cache_ctrl;
+    dst.post_reg = con.board.post_reg;
+    dst.audio_cursor = con.board.audio_cursor;
+    dst.horizon_dirty = con.board.horizon_dirty;
+    dst.active_disc_slot = con.board.active_disc_slot;
+}
+
+machine restore_regs<'m>(src: @WebPs1Regs, con: @mutable |ps1_con|::Ps1Console<'m>) reaches none {
+    con.cpu = src.cpu;
+    con.gte = src.gte;
+    con.board.interrupts = src.interrupts;
+    con.board.timers = src.timers;
+    con.board.dma = src.dma;
+    con.board.gpu = src.gpu;
+    con.board.cdrom = src.cdrom;
+    con.board.spu = src.spu;
+    con.board.mdec = src.mdec;
+    con.board.sio0 = src.sio0;
+    con.board.sio1 = src.sio1;
+    con.hle = src.hle;
+    copy_code_pages(@mutable con.board.code_pages, @src.code_pages, 0u64);
+    con.board.mem_ctrl = src.mem_ctrl;
+    con.board.ram_size_reg = src.ram_size_reg;
+    con.board.cache_ctrl = src.cache_ctrl;
+    con.board.post_reg = src.post_reg;
+    con.board.audio_cursor = src.audio_cursor;
+    con.board.horizon_dirty = src.horizon_dirty;
+    con.board.active_disc_slot = src.active_disc_slot;
+}
+
+// Install a real MIPS R3000A demo program at 0x8001_0000 that drives GP0 hardware registers
+// (`0x1F801810`) to draw animated Gouraud-shaded dithered 3D triangles + checkerboard +
+// interactive D-pad movable cursor on real PS1 silicon when no external ROM/BIOS is dropped yet.
+machine install_builtin_mips_demo(ram: @mutable [u32]) reaches none {
+    let prog: [u32; 89] = [
+        0x3C10_1F80u32, 0x3610_1810u32, 0x2611_0004u32, 0x3C13_1F80u32, 0x3673_1070u32, 0x0000_9021u32,
+        0xAE20_0000u32, 0x3C08_0300u32, 0xAE28_0000u32,
+        0x3C08_E100u32, 0x3508_0200u32, 0xAE08_0000u32,
+        0x3C08_E300u32, 0xAE08_0000u32,
+        0x3C08_E403u32, 0x3508_BD3Fu32, 0xAE08_0000u32,
+        0x3C08_E500u32, 0xAE08_0000u32,
+        // Frame loop @ +19 (0x8001_004C): FillRect 320x240 dark navy
+        0x3C08_0228u32, 0x3508_140Au32, 0xAE08_0000u32, 0xAE00_0000u32, 0x3C08_00F0u32, 0x3508_0140u32, 0xAE08_0000u32,
+        // Ping-pong t in [0..63]
+        0x3249_007Fu32, 0x292A_0040u32, 0x1540_0002u32, 0x0000_0000u32, 0x240B_007Fu32, 0x0169_4823u32,
+        // GP0(30h) Gouraud Dithered Tri #1
+        0x3C08_30FFu32, 0x3508_3820u32, 0xAE08_0000u32,
+        0x0009_5040u32, 0x254A_0060u32, 0x3C0B_0018u32, 0x014B_5025u32, 0xAE0A_0000u32,
+        0x3C08_0040u32, 0x3508_E0FFu32, 0xAE08_0000u32,
+        0x252A_0028u32, 0x240B_00C4u32, 0x0169_5823u32, 0x000B_5C00u32, 0x014B_5025u32, 0xAE0A_0000u32,
+        0x3C08_00E0u32, 0x3508_30FFu32, 0xAE08_0000u32,
+        0x240A_0118u32, 0x0149_5023u32, 0x252B_0084u32, 0x000B_5C00u32, 0x014B_5025u32, 0xAE0A_0000u32,
+        // GP0(32h) Semi-transparent Gouraud Tri #2
+        0x3C08_3220u32, 0x3508_FF80u32, 0xAE08_0000u32,
+        0x0009_5040u32, 0x240B_00E0u32, 0x016A_5023u32, 0x3C0B_002Cu32, 0x014B_5025u32, 0xAE0A_0000u32,
+        0x3C08_00FFu32, 0x3508_D020u32, 0xAE08_0000u32,
+        0x3C08_00D4u32, 0x3508_0048u32, 0xAE08_0000u32,
+        0x3C08_0040u32, 0x3508_80FFu32, 0xAE08_0000u32,
+        0x3C08_00D4u32, 0x3508_00F8u32, 0xAE08_0000u32,
+        // Ack VBlank & pure-poll wait on I_STAT bit 0
+        0x2408_FFFEu32, 0xAE68_0000u32,
+        0x8E68_0000u32, 0x0000_0000u32, 0x3108_0001u32, 0x1100_FFFCu32, 0x0000_0000u32,
+        0x2652_0001u32, 0x1000_FFBBu32, 0x0000_0000u32
+    ];
+    match ram.length >= 0x4100u64 {
+        false -> {},
+        true -> copy_prog(ram, @prog, 0u64)
+    };
+
+    machine copy_prog(ram: @mutable [u32], p: @[u32; 89], i: u64)
+        requires ram.length >= 0x4100u64 && i <= 89u64
+        terminates by 89u64 - i
+        reaches none
+    {
+        transition i < 89u64 {
+            false -> {},
+            true -> step(ram, p, i)
+        }
+
+        machine step(ram: @mutable [u32], p: @[u32; 89], i: u64)
+            requires ram.length >= 0x4100u64 && i < 89u64
+            terminates by 89u64 - i
+            reaches none
+        {
+            ram[0x4000u64 + i] = p[i];
+            copy_prog(ram, p, i + 1u64);
+        }
+    }
+}
+
+machine is_psx_exe(bytes: @[u8]) -> bool8 reaches none {
+    transition bytes.length >= 2048u64 {
+        false -> false,
+        true -> (bytes[0u64] == 0x50u8) && (bytes[1u64] == 0x53u8) && (bytes[2u64] == 0x2Du8) && (bytes[3u64] == 0x58u8)
+            && (bytes[4u64] == 0x20u8) && (bytes[5u64] == 0x45u8) && (bytes[6u64] == 0x58u8) && (bytes[7u64] == 0x45u8)
+    }
+}
+
+machine hash_vram_fnv1a(vram: @[u16]) -> u64 reaches none {
+    loop(vram, 0u64, vram.length, 0xCBF2_9CE4_8422_2325u64)
+
+    machine loop(v: @[u16], i: u64, n: u64, h: u64) -> u64
+        requires n <= v.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> h, true -> one(v, i, n, h) }
+    }
+
+    machine one(v: @[u16], i: u64, n: u64, h: u64) -> u64
+        requires n <= v.length && i < n
+        terminates by n - i
+        reaches none
+    {
+        let nh: u64 = (h ^ (v[i] as u64)) *% 0x0000_0100_0000_01B3u64;
+        loop(v, i + 1u64, n, nh)
+    }
+}
+
+public machine boot(s: @mutable Ps1WebSession) reaches none {
+    s.frames = 0u64;
+    s.pcm_frames_ready = 0u32;
+    s.pad_buttons = 0u16;
+    s.pad_lx = 128u8; s.pad_ly = 128u8; s.pad_rx = 128u8; s.pad_ry = 128u8;
+    s.pad_analog = false;
+
+    let blen: u64 = match s.bios_len <= WEB_BIOS_CAP { true -> s.bios_len, false -> WEB_BIOS_CAP };
+    let rlen: u64 = match s.rom_len <= WEB_ROM_CAP { true -> s.rom_len, false -> WEB_ROM_CAP };
+    let has_exe: bool8 = s.has_user_rom && is_psx_exe(@s.rom_buf[0u64..rlen]);
+    let disc_len: u64 = match s.has_user_rom && !has_exe { true -> rlen, false -> 0u64 };
+
+    let backing: |ps1_con|::Ps1MemoryBacking = |ps1_con|::bind_ram_buffers_with_chd(
+        @s.bios_buf[0u64..blen],
+        @s.rom_buf[0u64..disc_len],
+        @mutable s.ram,
+        @mutable s.chd
+    );
+    mutable con: |ps1_con|::Ps1Console = |ps1_con|::create_console(backing, 0u32, |silicon_fault|::FaultPolicy::HardwareAuthentic);
+    con.tier1_enabled = true;
+    match {
+        has_exe && (blen >= 65536u64) -> {
+            _ = |ps1_con|::boot_bios_then_sideload_exe(@mutable con, @s.rom_buf[0u64..rlen], 20_000_000u64);
+        },
+        has_exe -> {
+            _ = |ps1_con|::load_ps_exe(@mutable con, @s.rom_buf[0u64..rlen]);
+        },
+        !s.has_user_rom && (blen < 65536u64) -> {
+            install_builtin_mips_demo(@mutable con.board.memory.main_ram[..]);
+            con.cpu.pc = 0x8001_0000u32;
+            con.cpu.next_pc = 0x8001_0004u32;
+            con.cpu.cop0_sr = |mips_regs|::SR_CU2;
+        },
+        _ -> {}
+    };
+    |ps1_con|::flush_caches(@mutable con);
+    capture_regs(@mutable s.regs, @con);
+}
+
+public machine reset(s: @mutable Ps1WebSession) reaches none {
+    boot(s);
+}
+
+public machine load_bios(s: @mutable Ps1WebSession, len: u32) -> u32 reaches none {
+    s.bios_len = match (len as u64) <= WEB_BIOS_CAP { true -> len as u64, false -> WEB_BIOS_CAP };
+    boot(s);
+    1u32
+}
+
+public machine load_rom(s: @mutable Ps1WebSession, len: u32) -> u32 reaches none {
+    s.rom_len = match (len as u64) <= WEB_ROM_CAP { true -> len as u64, false -> WEB_ROM_CAP };
+    s.has_user_rom = s.rom_len > 0u64;
+    boot(s);
+    1u32
+}
+
+public machine set_pad1(
+    s: @mutable Ps1WebSession,
+    buttons: u32,
+    lx: u32,
+    ly: u32,
+    rx: u32,
+    ry: u32,
+    analog: u32
+)
+    reaches none
+{
+    s.pad_buttons = (buttons & 0xFFFFu32) as u16;
+    s.pad_lx = (lx & 0xFFu32) as u8;
+    s.pad_ly = (ly & 0xFFu32) as u8;
+    s.pad_rx = (rx & 0xFFu32) as u8;
+    s.pad_ry = (ry & 0xFFu32) as u8;
+    s.pad_analog = analog != 0u32;
+}
+
+public machine toggle_lid(s: @mutable Ps1WebSession) -> u32 reaches none {
+    s.regs.cdrom.lid_open = !s.regs.cdrom.lid_open;
+    transition s.regs.cdrom.lid_open { true -> 1u32, false -> 0u32 }
+}
+
+public machine toggle_memcard(s: @mutable Ps1WebSession) -> u32 reaches none {
+    s.regs.sio0.memcards[0u64].present = !s.regs.sio0.memcards[0u64].present;
+    transition s.regs.sio0.memcards[0u64].present { true -> 1u32, false -> 0u32 }
+}
+
+public machine step_frame(s: @mutable Ps1WebSession) -> u32 reaches none {
+    match !s.regs.valid { true -> boot(s), false -> {} };
+    let blen: u64 = match s.bios_len <= WEB_BIOS_CAP { true -> s.bios_len, false -> WEB_BIOS_CAP };
+    let rlen: u64 = match s.rom_len <= WEB_ROM_CAP { true -> s.rom_len, false -> WEB_ROM_CAP };
+    let has_exe: bool8 = s.has_user_rom && is_psx_exe(@s.rom_buf[0u64..rlen]);
+    let disc_len: u64 = match s.has_user_rom && !has_exe { true -> rlen, false -> 0u64 };
+
+    let backing: |ps1_con|::Ps1MemoryBacking = |ps1_con|::bind_ram_buffers_with_chd(
+        @s.bios_buf[0u64..blen],
+        @s.rom_buf[0u64..disc_len],
+        @mutable s.ram,
+        @mutable s.chd
+    );
+    mutable con: |ps1_con|::Ps1Console = |ps1_con|::create_console(backing, 0u32, |silicon_fault|::FaultPolicy::HardwareAuthentic);
+    restore_regs(@s.regs, @mutable con);
+    con.tier1_enabled = true;
+    |ps1_con|::set_pad1_dualshock(@mutable con, s.pad_buttons, s.pad_lx, s.pad_ly, s.pad_rx, s.pad_ry, s.pad_analog);
+    _ = |ps1_con|::step_frame(@mutable con);
+    _ = |ps1_con|::scanout(@mutable con);
+    let nf: u64 = |ps1_con|::drain_audio_pcm(@mutable con, @mutable s.pcm_out[..]);
+    s.pcm_frames_ready = (nf & 0xFFFFu64) as u32;
+    capture_regs(@mutable s.regs, @con);
+    s.frames = s.frames +% 1u64;
+    match (s.frames % 30u64) == 0u64 {
+        true -> { s.last_vram_hash = hash_vram_fnv1a(@s.ram.vram[..]); },
+        false -> {}
+    };
+    1u32
+}

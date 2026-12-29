@@ -31,9 +31,17 @@ The probe uses one read-only handle and one cached hunk per reader. Close the re
 - Dreamcast GD-ROMs use the high-density volume at LBA 45016. Read the IP.BIN header at LBA 45000, look up the named file, then enter the [Dreamcast board](../../consoles/dreamcast/README.md) with 16 MiB of fresh RAM, 8 MiB of video RAM and 2 MiB of wave memory for the requested SH-4 instruction limit. The [sector adapter](gd_media.omg) stages a 16 MiB window outside the console. It starts with the boot sector at FAD 45150. When an incomplete PIO packet or G1 DMA request needs additional data, it subtracts the 150-frame lead-in and fetches whole 2048-byte sectors from the mounted data tracks. Each retry resumes the pending access under the original retirement limit. A failed read, unsupported track, out-of-range request or repeated fault with the same resident data returns the guest stop without posting completion. Use current [Silicon](https://github.com/CathedralOS/Silicon) beside Nostalgia.
 - Limits include 64 KiB hunks, 2048-byte cooked or 2448-byte CD units, CHGD or CHT2 track metadata, a primary descriptor at session sector 16, 16 MiB directories, 8 KiB configurations and 32 MiB boot files. Only contiguous files are supported. This physical LBA reader does not model CD audio playback, virtual pregaps, subchannel timing, Joliet or UDF.
 
+When the Dreamcast IP.BIN peripheral field identifies Windows CE, the probe reports the separate leading sector at `0x8CE01000` and enters the following code at `0x8C010000`. The raw file name does not select this layout.
+
 For both systems, exit 0 reports a successful load. Read the stop reason to distinguish an instruction limit from an unsupported opcode, exception or bus fault. These are direct-entry diagnostics that skip firmware. Reaching the instruction limit can also mean the CPU is looping.
 
 For Dreamcast, append `--sysinfo` to install an optional [system information routine](../../consoles/dreamcast/README.md#optional-system-information) with a fixed synthetic console ID (`TEST0001`) and property bytes (`00000`, ASCII). The probe prints when this profile is active. The default leaves the vector empty. The flag cannot be combined with `--kernel` or used on PS2 images. The routine supplies only SYSINFO initialization and ID lookup. Reaching a later instruction still does not demonstrate gameplay.
+
+For Dreamcast, `--gdrom` enables the same synthetic system information profile and [GD-ROM services](../../consoles/dreamcast/README.md#optional-gd-rom-services). It reports the number of accepted calls. At an unsupported request the probe also prints R4 through R7 and PR. Use this flag alone after the optional instruction limit. The ordinary and `--sysinfo` modes leave GD-ROM service vectors untouched.
+
+The profile mounts a table of contents from CHD track metadata for GETTOC2 and drive status. It requires two low-density tracks starting at FAD 150 for the first, followed by a high-density data track at FAD 45150. Stored pregaps advance the track start and trailing PAD reduces its exclusive end. Alignment frames in CHD storage have no effect on the reported positions. The adapter rejects overlapping tracks, nonzero postgaps and nonzero pregaps without stored frames.
+
+DMAREAD uses the same CHD sector window as the packet interface. A missing window pauses the high-level request at the server call. The probe refills it while preserving the guest instruction budget. If the refill fails, the report identifies the missing sectors. Diagnostics show cumulative bytes copied and the latest DMA request's FAD, count and physical RAM destination. A reported transfer verifies neither firmware boot nor gameplay.
 
 ### Optional PS2 kernel data
 
@@ -42,6 +50,8 @@ Use an explicit instruction limit followed by `--kernel-rom <ROM0>` to run the s
 This is still direct ELF entry. The board copies kernel data to low EE RAM and mirrors SetSyscall into a recognized table. The CPU does not execute the firmware reset path, initialize other kernel variables or start the IOP. The first MiB must be free of ELF segments. Keep ROMs and reports local.
 
 ## Verification
+
+Ten Windows CE discs in a 150-disc Dreamcast sample previously faulted at address `0x18` on the first instruction, interpreting data as opcode `0x1AD6`. With split loading and Silicon `8aafb61`, two runs of these ten discs with `10000000 --sysinfo` produced identical stop reports and exit codes. Nine reached an unsupported translation-enable write at `0xFF000010` after 16,026–22,187 instructions. One reached an unsupported zero instruction at `0xAC0010F0` after 15 instructions. An ordinary GD-ROM control retained its previous stop. This covers initial instruction execution only.
 
 With [guest syscall registration](https://github.com/CathedralOS/Nostalgia/pull/35), a 10,000,000-step `--kernel` probe stopped at selector `0x83` for Ape Escape 2, Area 51 and Contra: Shattered Soldier. The registered targets were `0x003A54C8`, `0x003B12B0` and `0x005EF520` respectively. Crash Twinsanity stopped earlier at SetupThread with the automatic stack address and zero size. The rejection preserves the original syscall state.
 

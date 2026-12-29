@@ -5,15 +5,17 @@ The `nostalgia_console_dreamcast` package executes a caller-provided little-endi
 ## Loading
 
 1. Read the high-density boot sector at LBA 45000 and pass the user-data payload to [boot.parse](boot.omg). This checks the hardware identifier and reads the 16-byte filename at offset `0x60`. When `valid` is true, use the first `length` bytes of `filename` for lookup. Space or NUL padding is accepted. Unsupported paths, empty names and truncated fields are rejected. For a disc with a different session layout, locate the boot sector using its track metadata.
-2. Obtain the named executable from the disc filesystem. Supply an executable image that can run directly. The caller is responsible for the optical container and filesystem.
-3. Allocate and zero `RAM_BYTES` bytes (16 MiB). Pass this same slice to [console.load and console.run](console.omg). The caller may use a shorter backing for tests. Unbacked RAM produces a fault. The optional bootstrap area starts at `0x8C008000` and stays untouched by the loader.
+2. Obtain the complete named boot file from the disc filesystem. The caller is responsible for the optical container and filesystem.
+3. Allocate and zero `RAM_BYTES` bytes (16 MiB). Pass this same slice to [console.load_gd and console.run](console.omg). The caller may use a shorter backing for tests. Unbacked RAM produces a fault. The optional bootstrap area starts at `0x8C008000` and stays untouched by the loader.
 
 ```omega
 mutable dc: |console|::Console = |console|::create();
-let loaded: bool8 = |console|::load(@mutable dc, ram, executable);
+let loaded: bool8 = |console|::load_gd(@mutable dc, ram, file, header.windows_ce);
 ```
 
-A successful load copies the file to RAM offset `0x10000`, sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. VBR and GBR start at `0x8C000000` so the guest can install exception handlers in low RAM. These are direct-entry settings. No BIOS vectors or handlers are installed by the loader. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the file extent retain their old contents, so clear RAM before a cold start.
+The GD-ROM loader checks the Windows CE flag in IP.BIN's peripheral field. When set, it places the first 2048 bytes at `0x8CE01000` and the remaining executable at `0x8C010000`. Both ranges must fit, be disjoint and include at least one full instruction at entry. The filename has no effect on this decision. Ordinary GD-ROM files and raw images passed to `console.load` start at `0x8C010000` with no separate data sector.
+
+A successful load sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. VBR and GBR start at `0x8C000000` so the guest can install exception handlers in low RAM. These are direct-entry settings. No BIOS vectors or handlers are installed by the loader. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the loaded ranges retain their old contents, so clear RAM before a cold start.
 
 ### Optional system information
 
@@ -27,7 +29,29 @@ The vector points to a small guest routine. Calls use the SH-4 interpreter, incl
 | 3 | Return `0x8C000068` in R0. The caller must initialize the data first |
 | Other | Stop on a reserved opcode at `0x8C007F2C`, with R7 unchanged |
 
-The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font, flash and GD-ROM firmware calls remain unavailable.
+The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font and flash calls remain unavailable.
+
+### Optional GD-ROM services
+
+After a successful load, [gd_service.install](core/gd_service.omg) accepts `@mutable dc.services` and the RAM slice. It requires blank vector words at offsets `0xBC` and `0xC0` and eight blank bytes at `0x10F0`. The vectors point to `0x8C0010F0`. The board recognizes the complete installed marker on a privileged fetch from that entry or its P2 alias outside a delay slot. An accepted high-level service consumes one guest step. The SH-4 executes the subsequent RTS and delay slot normally. A fresh executable load disables services. Save both RAM and the console for replay.
+
+R6 must be zero. The following R7 selectors operate on one outstanding request.
+
+| Selector | Behavior |
+| --- | --- |
+| 3 | Initialize the request server, clearing the request ID, status and drive-ready flag. |
+| 0 | Submit drive initialization (R4 = 24), GETTOC2 (19) or DMAREAD (17). Return a positive request ID in R0, or zero while busy. |
+| 2 | Run the server. A pending command needs caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag. GETTOC2 and DMAREAD report completion only after writing guest RAM. |
+| 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1) or complete (2). A matching completion is consumed once. |
+| 4 | With a mounted table and data sector, write the modeled drive state (standby 2 or busy 0) and GD-ROM type (0x80) at R4. Return zero in R0. Available before server initialization. |
+
+The four status words hold two error codes, user-sector bytes and ATA wait. The byte count is nonzero only for a matching completed DMAREAD. GETTOC2 and DMAREAD require a ready drive and a mounted [track table](core/gd_toc.omg) in `dc.services.toc`. Keep the mounted disc fixed during execution.
+
+For GETTOC2, R5 points to two little-endian words holding the area (0 low density or 1 high density) and output pointer. The server writes 408 bytes. The first 99 words retain the original track numbers, with unused slots filled with ones. Data and audio tracks use control 4 and 0 respectively, ADR 1 and a 24-bit absolute frame address. The final three words describe the first track, last track and exclusive lead-out of that area.
+
+For [DMAREAD](core/gd_read.omg), R5 points to four little-endian words holding the starting FAD, sector count, physical destination and test flag (must be zero). Submission reads the block through the SH-4 MMU and retains a copy. This profile accepts 1–8192 whole 2048-byte sectors within one data track, excluding padding and pregaps. The 32-byte-aligned Area 3 destination must fit in backed RAM without crossing a mirror. The server rechecks both ranges and copies the full payload without translating the physical destination. A short or absent window returns `Stop::NeedSectors`. Supply the range from `requested_sectors` and retry at the same PC. Until the copy succeeds the server leaves RAM, request, DMA byte count and Holly status unchanged.
+
+CPU-written outputs use the current SH-4 mapping for each aligned word. Missing media on a pending operation, invalid output, unimplemented calls or a modified marker leave the service unexecuted. The guest can retry at the same PC. A successful high-level DMAREAD sets Holly normal bit 14 synchronously. This models a completed transfer without synthesizing packet-register programming, an ATA interrupt, firmware timing or optical spin-up. Streaming reads, test reads and alternate sector sizes remain unsupported. [Service tests](tests/gd_service.omg) cover the installer, aliases, request replay, cross-page transfers, window refill, track boundaries and rejected calls.
 
 ## Running and replay
 

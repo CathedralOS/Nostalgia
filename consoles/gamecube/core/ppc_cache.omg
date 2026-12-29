@@ -1,0 +1,1966 @@
+// PowerPC 750 (Gekko) Tier 1 Counted-Loop Superblock Execution Cache (`PpcExecutionCache`).
+//
+// Decoupled side-struct kept outside `GameCubeConsole` so `GameCubeConsole` remains
+// compact and snapshot-friendly. Wraps `silicon_execution::micro_op::MicroOpBlockCache`,
+// `silicon_execution::code_generation::CodePageTracker` (6,144 x 4 KiB MEM1 pages),
+// a direct-mapped `pc -> slot` tag table with pure-ALU vs MEM1/FPU/PS classification,
+// and a 16,384-bit `tried_bitmap` rejection gate so non-looping PCs fall back to Tier 0
+// in O(1) without repeated lift attempts.
+//
+// Dispatches pure-ALU loops via `|ppc_lifter|::execute_ppc_superblock` (safe even with
+// MI protection active) and MEM1 + FPU + Paired-Singles loops via
+// `|ppc_lifter|::execute_ppc_mem_superblock` directly against `mem1` with linear DBAT
+// validation, compiled-page-envelope SMC write trapping, and safe event-horizon budgets.
+//
+// All machines are statically crash-free (`reaches none`) and preserve 100% bit-exact
+// architectural parity with the Tier 0 Gekko interpreter.
+use {silicon_core}/domains.omg as core_domains;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_execution}/micro_op.omg;
+use {silicon_ppc}/lifter.omg as ppc_lifter;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use domains.omg as gc_domains;
+
+public const PPC_CACHE_BLOCK_CAPACITY: u64 = 8192u64;
+public const PPC_CACHE_OP_CAPACITY: u64 = 131072u64;
+public const PPC_CODE_PAGE_COUNT: u64 = 6144u64;
+public const PPC_TAG_MASK: u64 = 0x1FFFu64;
+public const PPC_TRIED_WORDS: u64 = 256u64;
+public const PPC_TRIED_BIT_MASK: u64 = 0x3FFFu64;
+public const PPC_MAX_LIFT_OPS: u64 = 64u64;
+public const PPC_MAX_SUPERBLOCK_STEPS: u64 = 262_144u64;
+public const PPC_TIER2_SLOT_CAPACITY: u64 = 128u64;
+public const PPC_TIER2_SLOT_MASK: u64 = 0x007Fu64;
+const PPC_MEM1_SIZE_U32: u32 = 0x0180_0000u32;
+const PPC_MEM1_CHUNK_BYTES: u64 = 0x0080_0000u64;
+
+public data HotPcProfiler {
+    tier1_block_hits: [u64; 8192];
+    tier1_block_ops: [u64; 8192];
+    tier1_block_pcs: [u32; 8192];
+    total_dispatches: u64;
+}
+
+public data HotSuperblockEntry [copy] {
+    entry_pc: u32;
+    cache_slot: u64;
+    hit_count: u64;
+    total_ops: u64;
+    is_mem_block: bool8;
+}
+
+public data PpcTier2Slot [copy] {
+    valid: bool8;
+    entry_pc: u32;
+    physical_page: u32;
+    expected_code_gen_epoch: u32;
+    prologue_cycles: u32;
+    body_cycles: u32;
+    is_loop_block: bool8;
+    symbol_handle: u64;
+    dispatch_count: u64;
+    total_cycles_executed: u64;
+    fallback_count: u64;
+}
+
+public data PpcTier2Table {
+    slots: [PpcTier2Slot; 128];
+    registered_count: u64;
+    total_dispatches: u64;
+    total_cycles_executed: u64;
+    smc_invalidations: u64;
+    mem_fallbacks: u64;
+    stale_rejections: u64;
+}
+
+public data PpcTier2LookupResult [copy] {
+    case Miss;
+    case Stale(slot_index: u64);
+    case Hit(slot_index: u64, slot: PpcTier2Slot);
+}
+
+public data PpcExecutionCache {
+    block_cache: |micro_op|::MicroOpBlockCache<8192, 131072>;
+    code_pages: |code_gen|::CodePageTracker<6144>;
+    pc_tags: [u32; 8192];
+    slot_indices: [u16; 8192];
+    slot_is_mem: [bool8; 8192];
+    slot_is_fp: [bool8; 8192];
+    tried_bitmap: [u64; 256];
+    profiler: HotPcProfiler;
+    min_compiled_page: u32;
+    max_compiled_page: u32;
+    blocks_lifted: u64;
+    mem_blocks_lifted: u64;
+    blocks_executed: u64;
+    mem_blocks_executed: u64;
+    ops_executed: u64;
+    mem_ops_executed: u64;
+    smc_invalidations: u64;
+    cache_flushes: u64;
+}
+
+public data PpcTier1StepResult [copy] {
+    case Executed(ops_executed: u64);
+    case Fallback;
+}
+
+data LinearPcTranslation [copy] {
+    case Unmapped;
+    case Mapped(physical_address: u32);
+}
+
+data PpcChainEnv [copy] {
+    ibats_linear: bool8;
+    mem_fast_ok: bool8;
+    fp_enabled: bool8;
+    mem1_limit_ea: u32;
+}
+
+data SingleBlockChainStep [copy] {
+    case Continue(ops_executed: u64);
+    case Stop(ops_executed: u64);
+}
+
+data PpcLookupKey [copy] {
+    entry_pc: u32;
+    tag_slot: u64;
+    word_index: u64;
+    bit_mask: u64;
+}
+
+data PpcLiftWordBuffer {
+    words: [u32; 64];
+}
+
+public machine create_ppc_execution_cache(
+) -> PpcExecutionCache
+    reaches none
+{
+    PpcExecutionCache {
+        block_cache: |micro_op|::create_micro_op_block_cache::<PPC_CACHE_BLOCK_CAPACITY, PPC_CACHE_OP_CAPACITY>(),
+        code_pages: |code_gen|::create_code_page_tracker::<PPC_CODE_PAGE_COUNT>(),
+        min_compiled_page: 0xFFFF_FFFFu32,
+        max_compiled_page: 0u32,
+        blocks_lifted: 0u64,
+        mem_blocks_lifted: 0u64,
+        blocks_executed: 0u64,
+        mem_blocks_executed: 0u64,
+        ops_executed: 0u64,
+        mem_ops_executed: 0u64,
+        smc_invalidations: 0u64,
+        cache_flushes: 0u64,
+        ..
+    }
+}
+
+// O(1) pre-horizon rejection gate: returns `true` when `entry_pc` is unaligned,
+// zero, or already rejected in `tried_bitmap` (and not a direct tag hit).
+public machine is_ppc_pc_fast_rejected(
+    cache: @PpcExecutionCache,
+    entry_pc: u32
+) -> bool8
+    reaches none
+{
+    let aligned: bool8 = (entry_pc != 0u32) && ((entry_pc & 0x3u32) == 0u32);
+    let pc_word_index: u64 = (entry_pc >> 2u32) as u64;
+    let primary_slot: u64 = |micro_op|::block_slot_index::<PPC_CACHE_BLOCK_CAPACITY>(entry_pc, |ppc_lifter|::PPC_ISA_MODE);
+    let alt_slot: u64 = |micro_op|::secondary_slot_index::<PPC_CACHE_BLOCK_CAPACITY>(primary_slot);
+    let bit_index: u64 = pc_word_index & PPC_TRIED_BIT_MASK;
+    let word_index: u64 = bit_index >> 6u64;
+    let bit_mask: u64 = 1u64 <<% (bit_index & 0x3Fu64);
+    let tag_hit: bool8 = (cache.pc_tags[primary_slot] == entry_pc) || (cache.pc_tags[alt_slot] == entry_pc);
+    let rejected: bool8 = (cache.tried_bitmap[word_index] & bit_mask) != 0u64;
+    (!aligned) || ((!tag_hit) && rejected)
+}
+
+machine clear_pc_tags(
+    tags: @mutable [u32; 8192]
+)
+    reaches none
+{
+    step(tags, 0u64)
+
+    machine step(
+        tags: @mutable [u32; 8192],
+        slot_index: u64
+    )
+        requires slot_index <= PPC_CACHE_BLOCK_CAPACITY
+        terminates by PPC_CACHE_BLOCK_CAPACITY - slot_index
+        reaches none
+    {
+        transition slot_index < PPC_CACHE_BLOCK_CAPACITY {
+            false -> {},
+            true -> write_next(tags, slot_index)
+        }
+    }
+
+    machine write_next(
+        tags: @mutable [u32; 8192],
+        slot_index: u64
+    )
+        requires slot_index in |gc_domains|::PpcCacheSlot
+        terminates by PPC_CACHE_BLOCK_CAPACITY - slot_index
+        reaches none
+    {
+        tags[slot_index] = 0u32;
+        step(tags, slot_index + 1u64);
+    }
+}
+
+machine clear_tried_bitmap(
+    bitmap: @mutable [u64; 256]
+)
+    reaches none
+{
+    step(bitmap, 0u64)
+
+    machine step(
+        bitmap: @mutable [u64; 256],
+        word_index: u64
+    )
+        requires word_index <= PPC_TRIED_WORDS
+        terminates by PPC_TRIED_WORDS - word_index
+        reaches none
+    {
+        transition word_index < PPC_TRIED_WORDS {
+            false -> {},
+            true -> write_next(bitmap, word_index)
+        }
+    }
+
+    machine write_next(
+        bitmap: @mutable [u64; 256],
+        word_index: u64
+    )
+        requires word_index in |gc_domains|::PpcTriedWord
+        terminates by PPC_TRIED_WORDS - word_index
+        reaches none
+    {
+        bitmap[word_index] = 0u64;
+        step(bitmap, word_index + 1u64);
+    }
+}
+
+public machine create_hot_pc_profiler(
+) -> HotPcProfiler
+    reaches none
+{
+    HotPcProfiler { total_dispatches: 0u64, .. }
+}
+
+machine clear_hot_pc_profiler(
+    profiler: @mutable HotPcProfiler
+)
+    reaches none
+{
+    step(profiler, 0u64);
+    profiler.total_dispatches = 0u64;
+
+    machine step(
+        profiler: @mutable HotPcProfiler,
+        slot_index: u64
+    )
+        requires slot_index <= PPC_CACHE_BLOCK_CAPACITY
+        terminates by PPC_CACHE_BLOCK_CAPACITY - slot_index
+        reaches none
+    {
+        transition slot_index < PPC_CACHE_BLOCK_CAPACITY {
+            false -> {},
+            true -> clear_one(profiler, slot_index)
+        }
+    }
+
+    machine clear_one(
+        profiler: @mutable HotPcProfiler,
+        slot_index: u64
+    )
+        requires slot_index in |gc_domains|::PpcCacheSlot
+        terminates by PPC_CACHE_BLOCK_CAPACITY - slot_index
+        reaches none
+    {
+        profiler.tier1_block_hits[slot_index] = 0u64;
+        profiler.tier1_block_ops[slot_index] = 0u64;
+        profiler.tier1_block_pcs[slot_index] = 0u32;
+        step(profiler, slot_index + 1u64);
+    }
+}
+
+public machine reset_ppc_execution_cache(
+    cache: @mutable PpcExecutionCache
+)
+    reaches none
+{
+    |micro_op|::flush_block_cache::<PPC_CACHE_BLOCK_CAPACITY, PPC_CACHE_OP_CAPACITY>(@mutable cache.block_cache);
+    |code_gen|::invalidate_all_code_pages::<PPC_CODE_PAGE_COUNT>(@mutable cache.code_pages);
+    clear_pc_tags(@mutable cache.pc_tags);
+    clear_tried_bitmap(@mutable cache.tried_bitmap);
+    clear_hot_pc_profiler(@mutable cache.profiler);
+    cache.min_compiled_page = 0xFFFF_FFFFu32;
+    cache.max_compiled_page = 0u32;
+    cache.cache_flushes = cache.cache_flushes +% 1u64;
+}
+
+public machine invalidate_ppc_code_page(
+    cache: @mutable PpcExecutionCache,
+    page_index: u64
+) -> bool8
+    reaches none
+{
+    let hit: bool8 = match page_index < PPC_CODE_PAGE_COUNT {
+        false -> false,
+        true -> invalidate_one(cache, page_index)
+    };
+    hit
+
+    machine invalidate_one(
+        cache: @mutable PpcExecutionCache,
+        page_index: u64
+    ) -> bool8
+        requires page_index in |gc_domains|::Mem1PageIndex
+        reaches none
+    {
+        let has_code: bool8 = |code_gen|::page_has_compiled_code::<PPC_CODE_PAGE_COUNT>(@cache.code_pages, page_index);
+        match has_code {
+            false -> {},
+            true -> {
+                _ = |code_gen|::record_code_write::<PPC_CODE_PAGE_COUNT>(@mutable cache.code_pages, page_index);
+                cache.smc_invalidations = cache.smc_invalidations +% 1u64;
+                clear_tried_bitmap(@mutable cache.tried_bitmap);
+            }
+        };
+        has_code
+    }
+}
+
+public machine invalidate_ppc_page_range(
+    cache: @mutable PpcExecutionCache,
+    first_page: u32,
+    last_page: u32
+)
+    reaches none
+{
+    let start_page: u64 = first_page as u64;
+    let raw_end: u64 = last_page as u64;
+    let clamped_end: u64 = match raw_end < PPC_CODE_PAGE_COUNT {
+        true -> raw_end,
+        false -> PPC_CODE_PAGE_COUNT - 1u64
+    };
+    let any_hit: bool8 = match (first_page <= last_page) && (start_page < PPC_CODE_PAGE_COUNT) {
+        false -> false,
+        true -> scan_pages(cache, start_page, clamped_end + 1u64, false)
+    };
+    match any_hit {
+        true -> {
+            clear_tried_bitmap(@mutable cache.tried_bitmap);
+        },
+        false -> {}
+    };
+
+    machine scan_pages(
+        cache: @mutable PpcExecutionCache,
+        current_page: u64,
+        end_exclusive: u64,
+        any_hit: bool8
+    ) -> bool8
+        requires current_page <= end_exclusive && end_exclusive <= PPC_CODE_PAGE_COUNT
+        terminates by end_exclusive - current_page
+        reaches none
+    {
+        transition current_page < end_exclusive {
+            false -> any_hit,
+            true -> bump_if_code(cache, current_page, end_exclusive, any_hit)
+        }
+    }
+
+    machine bump_if_code(
+        cache: @mutable PpcExecutionCache,
+        current_page: u64,
+        end_exclusive: u64,
+        any_hit: bool8
+    ) -> bool8
+        requires current_page < end_exclusive && end_exclusive <= PPC_CODE_PAGE_COUNT
+        terminates by end_exclusive - current_page
+        reaches none
+    {
+        let has_code: bool8 = |code_gen|::page_has_compiled_code::<PPC_CODE_PAGE_COUNT>(@cache.code_pages, current_page);
+        let next_hit: bool8 = match has_code {
+            true -> {
+                _ = |code_gen|::record_code_write::<PPC_CODE_PAGE_COUNT>(@mutable cache.code_pages, current_page);
+                cache.smc_invalidations = cache.smc_invalidations +% 1u64;
+                true
+            },
+            false -> any_hit
+        };
+        scan_pages(cache, current_page + 1u64, end_exclusive, next_hit)
+    }
+}
+
+public machine invalidate_ppc_mem1_range(
+    cache: @mutable PpcExecutionCache,
+    mem1_offset: u64,
+    byte_length: u64
+)
+    reaches none
+{
+    let mem1_limit: u64 = PPC_MEM1_SIZE_U32 as u64;
+    match (byte_length > 0u64) && (mem1_offset < mem1_limit) {
+        false -> {},
+        true -> {
+            let raw_last_byte: u64 = mem1_offset +% (byte_length - 1u64);
+            let clamped_last_byte: u64 = match (raw_last_byte >= mem1_offset) && (raw_last_byte < mem1_limit) {
+                true -> raw_last_byte,
+                false -> mem1_limit - 1u64
+            };
+            invalidate_ppc_page_range(cache, ((mem1_offset >> 12u64) & 0xFFFF_FFFFu64) as u32, ((clamped_last_byte >> 12u64) & 0xFFFF_FFFFu64) as u32);
+            clear_tried_bitmap(@mutable cache.tried_bitmap);
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Linear MEM1 IBAT/DBAT Translation, Word Extraction & Loop Pre-Scan
+// ---------------------------------------------------------------------------
+
+machine resolve_linear_mem1_pc(
+    cpu: @|ppc_regs|::PpcCoreState,
+    effective_pc: u32
+) -> LinearPcTranslation
+    reaches none
+{
+    let ir_enabled: bool8 = |ppc_regs|::msr_ir_enabled(cpu.msr);
+    let is_user: bool8 = |ppc_regs|::msr_pr_user(cpu.msr);
+    let bat_count: u64 = |ppc_regs|::active_bat_count(cpu);
+    transition {
+        !ir_enabled && (effective_pc < PPC_MEM1_SIZE_U32) -> LinearPcTranslation::Mapped { physical_address: effective_pc },
+        !ir_enabled -> LinearPcTranslation::Unmapped,
+        is_user -> LinearPcTranslation::Unmapped,
+        _ -> search_ibats(cpu, effective_pc, 0u64, bat_count)
+    }
+
+    machine search_ibats(
+        cpu: @|ppc_regs|::PpcCoreState,
+        effective_pc: u32,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> LinearPcTranslation
+        requires slot_index <= bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        transition slot_index < bat_limit {
+            false -> LinearPcTranslation::Unmapped,
+            true -> inspect_ibat(cpu, effective_pc, slot_index, bat_limit)
+        }
+    }
+
+    machine inspect_ibat(
+        cpu: @|ppc_regs|::PpcCoreState,
+        effective_pc: u32,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> LinearPcTranslation
+        requires slot_index < bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        let bat: |ppc_regs|::BatRegister = cpu.ibat[slot_index];
+        let supervisor_valid: bool8 = (bat.upper & 0x0000_0002u32) != 0u32;
+        let block_length: u32 = (bat.upper >> 2u32) & 0x07FFu32;
+        let upper_mask: u32 = ((block_length ^ 0x07FFu32) <<% 17u32) | 0xF000_0000u32;
+        let matches: bool8 = supervisor_valid && ((effective_pc & upper_mask) == (bat.upper & upper_mask));
+        let protection_bits: u32 = bat.lower & 0x3u32;
+        let physical_address: u32 = (bat.lower & upper_mask) | (effective_pc & (upper_mask ^ 0xFFFF_FFFFu32));
+        transition {
+            !matches -> search_ibats(cpu, effective_pc, slot_index + 1u64, bat_limit),
+            (protection_bits != 0u32) && (physical_address < PPC_MEM1_SIZE_U32) -> LinearPcTranslation::Mapped { physical_address: physical_address },
+            _ -> LinearPcTranslation::Unmapped
+        }
+    }
+}
+
+// Verify that supervisor DBATs map `[0x8000_0000, 0x8000_0000 + min(mem1_len, 24 MiB))`
+// linearly (`phys == ea - 0x8000_0000`) with full RW (`PP == 2`) and zero non-linear
+// or read-only shadowing BATs, matching `execute_ppc_mem_superblock`'s flat MEM1 model.
+machine dbats_cover_mem1_linearly(
+    cpu: @|ppc_regs|::PpcCoreState,
+    mem1_length: u64
+) -> bool8
+    reaches none
+{
+    let dr_enabled: bool8 = |ppc_regs|::msr_dr_enabled(cpu.msr);
+    let is_user: bool8 = |ppc_regs|::msr_pr_user(cpu.msr);
+    let bat_count: u64 = |ppc_regs|::active_bat_count(cpu);
+    let mem1_cap: u64 = PPC_MEM1_SIZE_U32 as u64;
+    let covered_len: u64 = match mem1_length < mem1_cap {
+        true -> mem1_length,
+        false -> mem1_cap
+    };
+    let mode_ok: bool8 = dr_enabled && (!is_user) && (covered_len > 0u64);
+    transition mode_ok {
+        false -> false,
+        true -> verify_dbat_coverage(cpu, covered_len, bat_count)
+    }
+
+    machine verify_dbat_coverage(
+        cpu: @|ppc_regs|::PpcCoreState,
+        covered_len: u64,
+        bat_count: u64
+    ) -> bool8
+        requires covered_len > 0u64 && covered_len <= 0x0180_0000u64 && bat_count <= 8u64
+        reaches none
+    {
+        let no_shadow: bool8 = all_overlapping_dbats_linear_rw(cpu, 0u64, bat_count);
+        let chunk0_len: u64 = match covered_len < PPC_MEM1_CHUNK_BYTES {
+            true -> covered_len,
+            false -> PPC_MEM1_CHUNK_BYTES
+        };
+        let covers0: bool8 = no_shadow && dbat_covers_span(cpu, 0x8000_0000u32, chunk0_len, 0u64, bat_count);
+        let covers1: bool8 = match covers0 && (covered_len > PPC_MEM1_CHUNK_BYTES) {
+            false -> covers0,
+            true ->
+                dbat_covers_span(
+                    cpu,
+                    0x8080_0000u32,
+                    match (covered_len - PPC_MEM1_CHUNK_BYTES) < PPC_MEM1_CHUNK_BYTES {
+                        true -> covered_len - PPC_MEM1_CHUNK_BYTES,
+                        false -> PPC_MEM1_CHUNK_BYTES
+                    },
+                    0u64,
+                    bat_count
+                )
+        };
+        transition covers1 && (covered_len >(PPC_MEM1_CHUNK_BYTES *% 2u64)) {
+            false -> covers1,
+            true -> dbat_covers_span(cpu, 0x8100_0000u32, covered_len - (PPC_MEM1_CHUNK_BYTES *% 2u64), 0u64, bat_count)
+        }
+    }
+
+    machine all_overlapping_dbats_linear_rw(
+        cpu: @|ppc_regs|::PpcCoreState,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index <= bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        transition slot_index < bat_limit {
+            false -> true,
+            true -> check_one_shadow(cpu, slot_index, bat_limit)
+        }
+    }
+
+    machine check_one_shadow(
+        cpu: @|ppc_regs|::PpcCoreState,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index < bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        let bat: |ppc_regs|::BatRegister = cpu.dbat[slot_index];
+        let supervisor_valid: bool8 = (bat.upper & 0x0000_0002u32) != 0u32;
+        let block_length: u32 = (bat.upper >> 2u32) & 0x07FFu32;
+        let upper_mask: u32 = ((block_length ^ 0x07FFu32) <<% 17u32) | 0xF000_0000u32;
+        let bepi: u32 = bat.upper & upper_mask;
+        let brpn: u32 = bat.lower & upper_mask;
+        let bat_size: u64 = ((block_length as u64) +% 1u64) <<% 17u64;
+        let bepi_u64: u64 = bepi as u64;
+        let bat_end: u64 = bepi_u64 +% bat_size;
+        let overlaps_mem1: bool8 = supervisor_valid && (bepi_u64 < 0x8180_0000u64) && (bat_end > 0x8000_0000u64);
+        let linear_rw: bool8 = ((bat.lower & 0x3u32) == 2u32) && ((bepi & 0xE000_0000u32) == 0x8000_0000u32) && ((bepi -% 0x8000_0000u32) == brpn);
+        transition (!overlaps_mem1) || linear_rw {
+            false -> false,
+            true -> all_overlapping_dbats_linear_rw(cpu, slot_index + 1u64, bat_limit)
+        }
+    }
+
+    machine dbat_covers_span(
+        cpu: @|ppc_regs|::PpcCoreState,
+        span_start_ea: u32,
+        span_bytes: u64,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index <= bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        transition slot_index < bat_limit {
+            false -> false,
+            true -> inspect_cover(cpu, span_start_ea, span_bytes, slot_index, bat_limit)
+        }
+    }
+
+    machine inspect_cover(
+        cpu: @|ppc_regs|::PpcCoreState,
+        span_start_ea: u32,
+        span_bytes: u64,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index < bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        let bat: |ppc_regs|::BatRegister = cpu.dbat[slot_index];
+        let supervisor_valid: bool8 = (bat.upper & 0x0000_0002u32) != 0u32;
+        let block_length: u32 = (bat.upper >> 2u32) & 0x07FFu32;
+        let upper_mask: u32 = ((block_length ^ 0x07FFu32) <<% 17u32) | 0xF000_0000u32;
+        let bepi: u32 = bat.upper & upper_mask;
+        let brpn: u32 = bat.lower & upper_mask;
+        let bat_size: u64 = ((block_length as u64) +% 1u64) <<% 17u64;
+        let bepi_u64: u64 = bepi as u64;
+        let span_start_u64: u64 = span_start_ea as u64;
+        let span_end_u64: u64 = span_start_u64 +% span_bytes;
+        let linear_rw: bool8 = supervisor_valid && ((bat.lower & 0x3u32) == 2u32) && ((bepi & 0xE000_0000u32) == 0x8000_0000u32) && ((bepi -% 0x8000_0000u32) == brpn);
+        let covers: bool8 = linear_rw && (bepi_u64 <= span_start_u64) && ((bepi_u64 +% bat_size) >= span_end_u64);
+        transition covers {
+            true -> true,
+            false -> dbat_covers_span(cpu, span_start_ea, span_bytes, slot_index + 1u64, bat_limit)
+        }
+    }
+}
+
+// Verify that supervisor IBATs map `[0x8000_0000, 0x8000_0000 + min(mem1_len, 24 MiB))`
+// linearly (`phys == ea - 0x8000_0000`) with executable protection (`PP != 0`) and
+// zero non-linear shadowing IBATs so block-to-block chaining translates PCs in O(1).
+machine ibats_cover_mem1_linearly(
+    cpu: @|ppc_regs|::PpcCoreState,
+    mem1_length: u64
+) -> bool8
+    reaches none
+{
+    let ir_enabled: bool8 = |ppc_regs|::msr_ir_enabled(cpu.msr);
+    let is_user: bool8 = |ppc_regs|::msr_pr_user(cpu.msr);
+    let bat_count: u64 = |ppc_regs|::active_bat_count(cpu);
+    let mem1_cap: u64 = PPC_MEM1_SIZE_U32 as u64;
+    let covered_len: u64 = match mem1_length < mem1_cap {
+        true -> mem1_length,
+        false -> mem1_cap
+    };
+    let mode_ok: bool8 = ir_enabled && (!is_user) && (covered_len > 0u64);
+    transition mode_ok {
+        false -> false,
+        true -> verify_ibat_coverage(cpu, covered_len, bat_count)
+    }
+
+    machine verify_ibat_coverage(
+        cpu: @|ppc_regs|::PpcCoreState,
+        covered_len: u64,
+        bat_count: u64
+    ) -> bool8
+        requires covered_len > 0u64 && covered_len <= 0x0180_0000u64 && bat_count <= 8u64
+        reaches none
+    {
+        let no_shadow: bool8 = all_overlapping_ibats_linear_exec(cpu, 0u64, bat_count);
+        let chunk0_len: u64 = match covered_len < PPC_MEM1_CHUNK_BYTES {
+            true -> covered_len,
+            false -> PPC_MEM1_CHUNK_BYTES
+        };
+        let covers0: bool8 = no_shadow && ibat_covers_span(cpu, 0x8000_0000u32, chunk0_len, 0u64, bat_count);
+        let covers1: bool8 = match covers0 && (covered_len > PPC_MEM1_CHUNK_BYTES) {
+            false -> covers0,
+            true ->
+                ibat_covers_span(
+                    cpu,
+                    0x8080_0000u32,
+                    match (covered_len - PPC_MEM1_CHUNK_BYTES) < PPC_MEM1_CHUNK_BYTES {
+                        true -> covered_len - PPC_MEM1_CHUNK_BYTES,
+                        false -> PPC_MEM1_CHUNK_BYTES
+                    },
+                    0u64,
+                    bat_count
+                )
+        };
+        transition covers1 && (covered_len >(PPC_MEM1_CHUNK_BYTES *% 2u64)) {
+            false -> covers1,
+            true -> ibat_covers_span(cpu, 0x8100_0000u32, covered_len - (PPC_MEM1_CHUNK_BYTES *% 2u64), 0u64, bat_count)
+        }
+    }
+
+    machine all_overlapping_ibats_linear_exec(
+        cpu: @|ppc_regs|::PpcCoreState,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index <= bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        transition slot_index < bat_limit {
+            false -> true,
+            true -> check_one_shadow(cpu, slot_index, bat_limit)
+        }
+    }
+
+    machine check_one_shadow(
+        cpu: @|ppc_regs|::PpcCoreState,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index < bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        let bat: |ppc_regs|::BatRegister = cpu.ibat[slot_index];
+        let supervisor_valid: bool8 = (bat.upper & 0x0000_0002u32) != 0u32;
+        let block_length: u32 = (bat.upper >> 2u32) & 0x07FFu32;
+        let upper_mask: u32 = ((block_length ^ 0x07FFu32) <<% 17u32) | 0xF000_0000u32;
+        let bepi: u32 = bat.upper & upper_mask;
+        let brpn: u32 = bat.lower & upper_mask;
+        let bat_size: u64 = ((block_length as u64) +% 1u64) <<% 17u64;
+        let bepi_u64: u64 = bepi as u64;
+        let bat_end: u64 = bepi_u64 +% bat_size;
+        let overlaps_mem1: bool8 = supervisor_valid && (bepi_u64 < 0x8180_0000u64) && (bat_end > 0x8000_0000u64);
+        let linear_exec: bool8 = ((bat.lower & 0x3u32) != 0u32) && ((bepi & 0xE000_0000u32) == 0x8000_0000u32) && ((bepi -% 0x8000_0000u32) == brpn);
+        transition (!overlaps_mem1) || linear_exec {
+            false -> false,
+            true -> all_overlapping_ibats_linear_exec(cpu, slot_index + 1u64, bat_limit)
+        }
+    }
+
+    machine ibat_covers_span(
+        cpu: @|ppc_regs|::PpcCoreState,
+        span_start_ea: u32,
+        span_bytes: u64,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index <= bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        transition slot_index < bat_limit {
+            false -> false,
+            true -> inspect_cover(cpu, span_start_ea, span_bytes, slot_index, bat_limit)
+        }
+    }
+
+    machine inspect_cover(
+        cpu: @|ppc_regs|::PpcCoreState,
+        span_start_ea: u32,
+        span_bytes: u64,
+        slot_index: u64,
+        bat_limit: u64
+    ) -> bool8
+        requires slot_index < bat_limit && bat_limit <= 8u64
+        terminates by bat_limit - slot_index
+        reaches none
+    {
+        let bat: |ppc_regs|::BatRegister = cpu.ibat[slot_index];
+        let supervisor_valid: bool8 = (bat.upper & 0x0000_0002u32) != 0u32;
+        let block_length: u32 = (bat.upper >> 2u32) & 0x07FFu32;
+        let upper_mask: u32 = ((block_length ^ 0x07FFu32) <<% 17u32) | 0xF000_0000u32;
+        let bepi: u32 = bat.upper & upper_mask;
+        let brpn: u32 = bat.lower & upper_mask;
+        let bat_size: u64 = ((block_length as u64) +% 1u64) <<% 17u64;
+        let bepi_u64: u64 = bepi as u64;
+        let span_start_u64: u64 = span_start_ea as u64;
+        let span_end_u64: u64 = span_start_u64 +% span_bytes;
+        let linear_exec: bool8 = supervisor_valid && ((bat.lower & 0x3u32) != 0u32) && ((bepi & 0xE000_0000u32) == 0x8000_0000u32) && ((bepi -% 0x8000_0000u32) == brpn);
+        let covers: bool8 = linear_exec && (bepi_u64 <= span_start_u64) && ((bepi_u64 +% bat_size) >= span_end_u64);
+        transition covers {
+            true -> true,
+            false -> ibat_covers_span(cpu, span_start_ea, span_bytes, slot_index + 1u64, bat_limit)
+        }
+    }
+}
+
+machine extract_ppc_be32_words(
+    mem1: @[u8],
+    start_offset: u64,
+    max_words: u64,
+    out_buf: @mutable PpcLiftWordBuffer
+) -> u64
+    requires max_words <= PPC_MAX_LIFT_OPS
+    ensures result <= PPC_MAX_LIFT_OPS
+    reaches none
+{
+    fill_words(mem1, start_offset, 0u64, max_words, out_buf)
+
+    machine fill_words(
+        mem1: @[u8],
+        base_offset: u64,
+        word_index: u64,
+        limit: u64,
+        out_buf: @mutable PpcLiftWordBuffer
+    ) -> u64
+        requires word_index <= limit && limit <= PPC_MAX_LIFT_OPS
+        ensures result <= PPC_MAX_LIFT_OPS
+        terminates by limit - word_index
+        reaches none
+    {
+        let byte_offset: u64 = base_offset +% (word_index *% 4u64);
+        let can_read: bool8 = (word_index < limit) && (mem1.length >= 4u64) && (byte_offset <= mem1.length - 4u64);
+        transition can_read {
+            false -> word_index,
+            true -> load_and_next(mem1, base_offset, byte_offset, word_index, limit, out_buf)
+        }
+    }
+
+    machine load_and_next(
+        mem1: @[u8],
+        base_offset: u64,
+        byte_offset: u64,
+        word_index: u64,
+        limit: u64,
+        out_buf: @mutable PpcLiftWordBuffer
+    ) -> u64
+        requires word_index < limit && limit <= PPC_MAX_LIFT_OPS && mem1.length >= 4u64 && byte_offset <= mem1.length - 4u64
+        ensures result <= PPC_MAX_LIFT_OPS
+        terminates by limit - word_index
+        reaches none
+    {
+        out_buf.words[word_index] = ((mem1[byte_offset] as u32) <<% 24u32) | ((mem1[byte_offset + 1u64] as u32) <<% 16u32) | ((mem1[byte_offset + 2u64] as u32) <<% 8u32) | (mem1[byte_offset + 3u64] as u32);
+        fill_words(mem1, base_offset, word_index + 1u64, limit, out_buf)
+    }
+}
+
+machine block_uses_mem_op(
+    cache: @PpcExecutionCache,
+    slot_index: u64
+) -> bool8
+    requires slot_index in |gc_domains|::PpcCacheSlot
+    reaches none
+{
+    let header: |micro_op|::DecodedBlockHeader = cache.block_cache.headers[slot_index];
+    let valid_header: bool8 = header.valid && (header.op_count > 0u64) && (header.op_start <= PPC_CACHE_OP_CAPACITY) && (header.op_count <= PPC_CACHE_OP_CAPACITY - header.op_start);
+    transition valid_header {
+        false -> false,
+        true -> scan_ops(cache, header, 0u64)
+    }
+
+    machine scan_ops(
+        cache: @PpcExecutionCache,
+        header: |micro_op|::DecodedBlockHeader,
+        op_cursor: u64
+    ) -> bool8
+        requires header.op_start <= PPC_CACHE_OP_CAPACITY && header.op_count <= PPC_CACHE_OP_CAPACITY - header.op_start && op_cursor <= header.op_count
+        terminates by header.op_count - op_cursor
+        reaches none
+    {
+        transition op_cursor < header.op_count {
+            false -> false,
+            true -> check_one_op(cache, header, op_cursor)
+        }
+    }
+
+    machine check_one_op(
+        cache: @PpcExecutionCache,
+        header: |micro_op|::DecodedBlockHeader,
+        op_cursor: u64
+    ) -> bool8
+        requires header.op_start <= PPC_CACHE_OP_CAPACITY && header.op_count <= PPC_CACHE_OP_CAPACITY - header.op_start && op_cursor < header.op_count
+        terminates by header.op_count - op_cursor
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<PPC_CACHE_BLOCK_CAPACITY, PPC_CACHE_OP_CAPACITY>(@cache.block_cache, header, op_cursor);
+        let is_mem_op: bool8 = |ppc_lifter|::is_ppc_mem_sub_op(op.sub_op);
+        transition is_mem_op {
+            true -> true,
+            false -> scan_ops(cache, header, op_cursor + 1u64)
+        }
+    }
+}
+
+machine block_uses_fp_op(
+    cache: @PpcExecutionCache,
+    slot_index: u64
+) -> bool8
+    requires slot_index in |gc_domains|::PpcCacheSlot
+    reaches none
+{
+    let header: |micro_op|::DecodedBlockHeader = cache.block_cache.headers[slot_index];
+    let valid_header: bool8 = header.valid && (header.op_count > 0u64) && (header.op_start <= PPC_CACHE_OP_CAPACITY) && (header.op_count <= PPC_CACHE_OP_CAPACITY - header.op_start);
+    transition valid_header {
+        false -> false,
+        true -> scan_ops(cache, header, 0u64)
+    }
+
+    machine scan_ops(
+        cache: @PpcExecutionCache,
+        header: |micro_op|::DecodedBlockHeader,
+        op_cursor: u64
+    ) -> bool8
+        requires header.op_start <= PPC_CACHE_OP_CAPACITY && header.op_count <= PPC_CACHE_OP_CAPACITY - header.op_start && op_cursor <= header.op_count
+        terminates by header.op_count - op_cursor
+        reaches none
+    {
+        transition op_cursor < header.op_count {
+            false -> false,
+            true -> check_one_op(cache, header, op_cursor)
+        }
+    }
+
+    machine check_one_op(
+        cache: @PpcExecutionCache,
+        header: |micro_op|::DecodedBlockHeader,
+        op_cursor: u64
+    ) -> bool8
+        requires header.op_start <= PPC_CACHE_OP_CAPACITY && header.op_count <= PPC_CACHE_OP_CAPACITY - header.op_start && op_cursor < header.op_count
+        terminates by header.op_count - op_cursor
+        reaches none
+    {
+        let op: |micro_op|::MicroOp = |micro_op|::read_block_op::<PPC_CACHE_BLOCK_CAPACITY, PPC_CACHE_OP_CAPACITY>(@cache.block_cache, header, op_cursor);
+        let is_fp_mem: bool8 = ((op.sub_op >= 54u16) && (op.sub_op <= 57u16)) || (op.sub_op == 97u16) || (op.sub_op == 98u16);
+        let is_fp_op: bool8 = |ppc_lifter|::is_ppc_fp_sub_op(op.sub_op) || is_fp_mem;
+        transition is_fp_op {
+            true -> true,
+            false -> scan_ops(cache, header, op_cursor + 1u64)
+        }
+    }
+}
+
+machine update_compiled_page_envelope(
+    cache: @mutable PpcExecutionCache,
+    page_index: u64
+)
+    requires page_index in |gc_domains|::Mem1PageIndex
+    reaches none
+{
+    let page_u32: u32 = (page_index & 0xFFFF_FFFFu64) as u32;
+    cache.min_compiled_page = match page_u32 < cache.min_compiled_page {
+        true -> page_u32,
+        false -> cache.min_compiled_page
+    };
+    cache.max_compiled_page = match page_u32 > cache.max_compiled_page {
+        true -> page_u32,
+        false -> cache.max_compiled_page
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 Chained Basic-Block & Superblock Lookup, Lift, Execution & Chaining
+// ---------------------------------------------------------------------------
+
+public machine try_execute_ppc_tier1(
+    cpu: @mutable |ppc_regs|::PpcCoreState,
+    mem1: @mutable [u8],
+    cache: @mutable PpcExecutionCache,
+    step_budget: u64,
+    allow_mem_blocks: bool8
+) -> PpcTier1StepResult
+    reaches none
+{
+    transition step_budget == 0u64 {
+        true -> PpcTier1StepResult::Fallback,
+        false -> enter_chain(cpu, mem1, cache, step_budget, allow_mem_blocks)
+    }
+
+    machine enter_chain(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        step_budget: u64,
+        allow_mem_blocks: bool8
+    ) -> PpcTier1StepResult
+        requires step_budget in |core_domains|::NonZero
+        reaches none
+    {
+        let mem1_cap: u64 = PPC_MEM1_SIZE_U32 as u64;
+        let covered_len: u64 = match mem1.length < mem1_cap {
+            true -> mem1.length,
+            false -> mem1_cap
+        };
+        let env: PpcChainEnv = PpcChainEnv {
+            ibats_linear: ibats_cover_mem1_linearly(@$cpu, mem1.length),
+            mem_fast_ok: allow_mem_blocks && dbats_cover_mem1_linearly(@$cpu, mem1.length),
+            fp_enabled: (cpu.msr & |ppc_regs|::MSR_FP) != 0u32,
+            mem1_limit_ea: 0x8000_0000u32 +% ((covered_len & 0xFFFF_FFFFu64) as u32)
+        };
+        chain_loop(cpu, mem1, cache, env, 0u64, step_budget)
+    }
+
+    machine finish_chain(
+        total_ops: u64
+    ) -> PpcTier1StepResult
+        reaches none
+    {
+        transition total_ops > 0u64 {
+            true -> PpcTier1StepResult::Executed { ops_executed: total_ops },
+            false -> PpcTier1StepResult::Fallback
+        }
+    }
+
+    machine chain_loop(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        total_ops: u64,
+        remaining_budget: u64
+    ) -> PpcTier1StepResult
+        terminates by remaining_budget
+        reaches none
+    {
+        transition remaining_budget == 0u64 {
+            true -> finish_chain(total_ops),
+            false -> step_and_chain(cpu, mem1, cache, env, total_ops, remaining_budget)
+        }
+    }
+
+    machine step_and_chain(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        total_ops: u64,
+        remaining_budget: u64
+    ) -> PpcTier1StepResult
+        requires remaining_budget in |core_domains|::NonZero
+        terminates by remaining_budget
+        reaches none
+    {
+        let step_res: SingleBlockChainStep = run_one_chained_block(cpu, mem1, cache, env, remaining_budget);
+        transition step_res {
+            SingleBlockChainStep::Stop { ops_executed } -> finish_chain(total_ops +% ops_executed),
+            SingleBlockChainStep::Continue { ops_executed } -> continue_if_progress(cpu, mem1, cache, env, total_ops, remaining_budget, ops_executed)
+        }
+
+        machine continue_if_progress(
+            cpu: @mutable |ppc_regs|::PpcCoreState,
+            mem1: @mutable [u8],
+            cache: @mutable PpcExecutionCache,
+            env: PpcChainEnv,
+            total_ops: u64,
+            remaining_budget: u64,
+            ops_executed: u64
+        ) -> PpcTier1StepResult
+            requires remaining_budget in |core_domains|::NonZero
+            terminates by remaining_budget
+            reaches none
+        {
+            transition (ops_executed > 0u64) && (ops_executed <= remaining_budget) {
+                false -> finish_chain(total_ops),
+                true -> advance_chain(cpu, mem1, cache, env, total_ops, remaining_budget, ops_executed)
+            }
+
+            machine advance_chain(
+                cpu: @mutable |ppc_regs|::PpcCoreState,
+                mem1: @mutable [u8],
+                cache: @mutable PpcExecutionCache,
+                env: PpcChainEnv,
+                total_ops: u64,
+                remaining_budget: u64,
+                ops_executed: u64
+            ) -> PpcTier1StepResult
+                requires ops_executed > 0u64 && ops_executed <= remaining_budget
+                terminates by remaining_budget
+                reaches none
+            {
+                chain_loop(cpu, mem1, cache, env, total_ops +% ops_executed, remaining_budget - ops_executed)
+            }
+        }
+    }
+
+    machine run_one_chained_block(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero
+        reaches none
+    {
+        let entry_pc: u32 = cpu.pc;
+        let aligned: bool8 = (entry_pc != 0u32) && ((entry_pc & 0x3u32) == 0u32);
+        let pc_word_index: u64 = (entry_pc >> 2u32) as u64;
+        let primary_slot: u64 = |micro_op|::block_slot_index::<PPC_CACHE_BLOCK_CAPACITY>(entry_pc, |ppc_lifter|::PPC_ISA_MODE);
+        let alt_slot: u64 = |micro_op|::secondary_slot_index::<PPC_CACHE_BLOCK_CAPACITY>(primary_slot);
+        let primary_hit: bool8 = aligned && (cache.pc_tags[primary_slot] == entry_pc);
+        let alt_hit: bool8 = aligned && (cache.pc_tags[alt_slot] == entry_pc);
+        let tag_hit: bool8 = primary_hit || alt_hit;
+        let tag_slot: u64 = match alt_hit && (!primary_hit) {
+            true -> alt_slot,
+            false -> primary_slot
+        };
+        let bit_index: u64 = pc_word_index & PPC_TRIED_BIT_MASK;
+        let word_index: u64 = bit_index >> 6u64;
+        let bit_mask: u64 = 1u64 <<% (bit_index & 0x3Fu64);
+        let key: PpcLookupKey = PpcLookupKey {
+            entry_pc: entry_pc,
+            tag_slot: tag_slot,
+            word_index: word_index,
+            bit_mask: bit_mask
+        };
+        let rejected: bool8 = (cache.tried_bitmap[word_index] & bit_mask) != 0u64;
+        let fast_mem1_pc: bool8 = env.ibats_linear && (entry_pc >= 0x8000_0000u32) && (entry_pc < env.mem1_limit_ea);
+        let translated: LinearPcTranslation = match aligned && (tag_hit || !rejected) {
+            false -> LinearPcTranslation::Unmapped,
+            true ->
+                match fast_mem1_pc {
+                    true -> LinearPcTranslation::Mapped { physical_address: entry_pc -% 0x8000_0000u32 },
+                    false -> resolve_linear_mem1_pc(@$cpu, entry_pc)
+                }
+        };
+        transition translated {
+            LinearPcTranslation::Unmapped -> SingleBlockChainStep::Stop { ops_executed: 0u64 },
+            LinearPcTranslation::Mapped { physical_address } -> dispatch_mapped_block(cpu, mem1, cache, env, key, physical_address, tag_hit, remaining_budget)
+        }
+    }
+
+    machine dispatch_mapped_block(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        key: PpcLookupKey,
+        physical_address: u32,
+        tag_hit: bool8,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero && key.tag_slot in |gc_domains|::PpcCacheSlot && key.word_index in |gc_domains|::PpcTriedWord
+        reaches none
+    {
+        transition tag_hit {
+            true -> run_hit_or_relift(cpu, mem1, cache, env, key, physical_address, remaining_budget),
+            false -> lift_at_physical(cpu, mem1, cache, env, key, physical_address, remaining_budget)
+        }
+    }
+
+    machine run_hit_or_relift(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        key: PpcLookupKey,
+        physical_address: u32,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero && key.tag_slot in |gc_domains|::PpcCacheSlot && key.word_index in |gc_domains|::PpcTriedWord
+        reaches none
+    {
+        let page_index: u64 = ((physical_address >> 12u32) & 0xFFFFu32) as u64;
+        let slot_index: u64 = (cache.slot_indices[key.tag_slot] as u64) & PPC_TAG_MASK;
+        let uses_mem: bool8 = cache.slot_is_mem[key.tag_slot];
+        let uses_fp: bool8 = cache.slot_is_fp[key.tag_slot];
+        let header: |micro_op|::DecodedBlockHeader = cache.block_cache.headers[slot_index];
+        let header_matches: bool8 = header.valid && (header.entry_pc == key.entry_pc) && (header.isa_mode == |ppc_lifter|::PPC_ISA_MODE) && (header.page_index == page_index);
+        let can_run: bool8 = ((!uses_mem) || env.mem_fast_ok) && ((!uses_fp) || env.fp_enabled);
+        transition {
+            !header_matches -> lift_at_physical(cpu, mem1, cache, env, key, physical_address, remaining_budget),
+            !can_run -> SingleBlockChainStep::Stop { ops_executed: 0u64 },
+            _ -> run_cached_block(cpu, mem1, cache, env, key, physical_address, header, uses_mem || uses_fp, remaining_budget)
+        }
+    }
+
+    machine run_cached_block(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        key: PpcLookupKey,
+        physical_address: u32,
+        header: |micro_op|::DecodedBlockHeader,
+        counts_as_mem: bool8,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero && key.tag_slot in |gc_domains|::PpcCacheSlot && key.word_index in |gc_domains|::PpcTriedWord
+        reaches none
+    {
+        let has_envelope: bool8 = cache.min_compiled_page <= cache.max_compiled_page;
+        let code_page_start: u32 = match has_envelope {
+            true -> cache.min_compiled_page <<% 12u32,
+            false -> 0u32
+        };
+        let code_page_end: u32 = match has_envelope {
+            true -> (cache.max_compiled_page +% 1u32) <<% 12u32,
+            false -> 0u32
+        };
+        let exec_res: |ppc_lifter|::PpcMemExecResult = |ppc_lifter|::execute_ppc_mem_superblock::<PPC_CACHE_BLOCK_CAPACITY, PPC_CACHE_OP_CAPACITY, PPC_CODE_PAGE_COUNT>(
+            @cache.block_cache,
+            @cache.code_pages,
+            header,
+            cpu,
+            mem1,
+            code_page_start,
+            code_page_end,
+            remaining_budget
+        );
+        transition exec_res {
+            |ppc_lifter|::PpcMemExecResult::Executed { ops_executed,.. } ->
+                finish_executed(cache, key.tag_slot, key.entry_pc, counts_as_mem, ops_executed, remaining_budget),
+            |ppc_lifter|::PpcMemExecResult::MemoryFallback { ops_executed,.. } ->
+                finish_partial(cache, key.tag_slot, key.entry_pc, counts_as_mem, ops_executed, remaining_budget),
+            |ppc_lifter|::PpcMemExecResult::SmcWriteFallback { ops_executed,.. } ->
+                finish_partial(cache, key.tag_slot, key.entry_pc, counts_as_mem, ops_executed, remaining_budget),
+            _ -> lift_at_physical(cpu, mem1, cache, env, key, physical_address, remaining_budget)
+        }
+    }
+
+    machine lift_at_physical(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        key: PpcLookupKey,
+        physical_address: u32,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero && key.tag_slot in |gc_domains|::PpcCacheSlot && key.word_index in |gc_domains|::PpcTriedWord
+        reaches none
+    {
+        match cache.pc_tags[key.tag_slot] == key.entry_pc {
+            true -> {
+                cache.pc_tags[key.tag_slot] = 0u32;
+            },
+            false -> {}
+        };
+        let phys_offset: u64 = physical_address as u64;
+        let page_index: u64 = (physical_address >> 12u32) as u64;
+        let page_in_bounds: bool8 = (page_index < PPC_CODE_PAGE_COUNT) && (mem1.length >= 4u64) && (phys_offset <= mem1.length - 4u64);
+        transition page_in_bounds {
+            false -> SingleBlockChainStep::Stop { ops_executed: 0u64 },
+            true -> lift_page_slice(cpu, mem1, cache, env, key, phys_offset, page_index, remaining_budget)
+        }
+    }
+
+    machine lift_page_slice(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        key: PpcLookupKey,
+        phys_offset: u64,
+        page_index: u64,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero
+            && page_index in |gc_domains|::Mem1PageIndex
+            && key.tag_slot in |gc_domains|::PpcCacheSlot
+            && key.word_index in |gc_domains|::PpcTriedWord
+        reaches none
+    {
+        let page_words_left: u64 = (4096u64 - (phys_offset & 0x0FFFu64)) >> 2u64;
+        let lift_limit: u64 = match page_words_left > PPC_MAX_LIFT_OPS {
+            true -> PPC_MAX_LIFT_OPS,
+            false -> page_words_left
+        };
+        mutable word_buf: PpcLiftWordBuffer = PpcLiftWordBuffer { .. };
+        let extracted: u64 = extract_ppc_be32_words(@mem1[..], phys_offset, lift_limit, @mutable word_buf);
+        let lift_res: |ppc_lifter|::PpcLiftResult = |ppc_lifter|::lift_ppc_chained_block::<PPC_CACHE_BLOCK_CAPACITY, PPC_CACHE_OP_CAPACITY, PPC_CODE_PAGE_COUNT>(
+            @mutable cache.block_cache,
+            @mutable cache.code_pages,
+            @word_buf.words[0u64..extracted],
+            key.entry_pc,
+            page_index,
+            extracted
+        );
+        transition lift_res {
+            |ppc_lifter|::PpcLiftResult::Lifted { slot_index, op_count,.. } ->
+                promote_if_valid(cpu, mem1, cache, env, key, page_index, slot_index, op_count, remaining_budget),
+            |ppc_lifter|::PpcLiftResult::EmptyBlock { .. } -> reject_pc(cache, key),
+            |ppc_lifter|::PpcLiftResult::CacheFull -> flush_blocks_and_stop(cache)
+        }
+    }
+
+    machine promote_if_valid(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        key: PpcLookupKey,
+        page_index: u64,
+        slot_index: u64,
+        op_count: u64,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero
+            && page_index in |gc_domains|::Mem1PageIndex
+            && key.tag_slot in |gc_domains|::PpcCacheSlot
+            && key.word_index in |gc_domains|::PpcTriedWord
+        reaches none
+    {
+        transition (op_count >= 1u64) && (slot_index < PPC_CACHE_BLOCK_CAPACITY) {
+            false -> reject_pc(cache, key),
+            true -> promote_and_run(cpu, mem1, cache, env, key, page_index, slot_index, remaining_budget)
+        }
+    }
+
+    machine promote_and_run(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        env: PpcChainEnv,
+        key: PpcLookupKey,
+        page_index: u64,
+        slot_index: u64,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero
+            && page_index in |gc_domains|::Mem1PageIndex
+            && key.tag_slot in |gc_domains|::PpcCacheSlot
+            && key.word_index in |gc_domains|::PpcTriedWord
+            && slot_index in |gc_domains|::PpcCacheSlot
+        reaches none
+    {
+        let uses_mem: bool8 = block_uses_mem_op(@$cache, slot_index);
+        let uses_fp: bool8 = block_uses_fp_op(@$cache, slot_index);
+        let counts_as_mem: bool8 = uses_mem || uses_fp;
+        cache.pc_tags[slot_index] = key.entry_pc;
+        cache.slot_indices[slot_index] = (slot_index & 0xFFFFu64) as u16;
+        cache.slot_is_mem[slot_index] = uses_mem;
+        cache.slot_is_fp[slot_index] = uses_fp;
+        update_compiled_page_envelope(cache, page_index);
+        cache.blocks_lifted = cache.blocks_lifted +% 1u64;
+        cache.mem_blocks_lifted = cache.mem_blocks_lifted +% match counts_as_mem {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let header: |micro_op|::DecodedBlockHeader = cache.block_cache.headers[slot_index];
+        let can_run: bool8 = ((!uses_mem) || env.mem_fast_ok) && ((!uses_fp) || env.fp_enabled);
+        let promoted_key: PpcLookupKey = PpcLookupKey {
+            entry_pc: key.entry_pc,
+            tag_slot: slot_index,
+            word_index: key.word_index,
+            bit_mask: key.bit_mask
+        };
+        transition can_run {
+            false -> SingleBlockChainStep::Stop { ops_executed: 0u64 },
+            true -> run_promoted_block(cpu, mem1, cache, promoted_key, header, counts_as_mem, remaining_budget)
+        }
+    }
+
+    machine run_promoted_block(
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        mem1: @mutable [u8],
+        cache: @mutable PpcExecutionCache,
+        key: PpcLookupKey,
+        header: |micro_op|::DecodedBlockHeader,
+        counts_as_mem: bool8,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero && key.tag_slot in |gc_domains|::PpcCacheSlot
+        reaches none
+    {
+        let has_envelope: bool8 = cache.min_compiled_page <= cache.max_compiled_page;
+        let code_page_start: u32 = match has_envelope {
+            true -> cache.min_compiled_page <<% 12u32,
+            false -> 0u32
+        };
+        let code_page_end: u32 = match has_envelope {
+            true -> (cache.max_compiled_page +% 1u32) <<% 12u32,
+            false -> 0u32
+        };
+        let exec_res: |ppc_lifter|::PpcMemExecResult = |ppc_lifter|::execute_ppc_mem_superblock::<PPC_CACHE_BLOCK_CAPACITY, PPC_CACHE_OP_CAPACITY, PPC_CODE_PAGE_COUNT>(
+            @cache.block_cache,
+            @cache.code_pages,
+            header,
+            cpu,
+            mem1,
+            code_page_start,
+            code_page_end,
+            remaining_budget
+        );
+        transition exec_res {
+            |ppc_lifter|::PpcMemExecResult::Executed { ops_executed,.. } ->
+                finish_executed(cache, key.tag_slot, key.entry_pc, counts_as_mem, ops_executed, remaining_budget),
+            |ppc_lifter|::PpcMemExecResult::MemoryFallback { ops_executed,.. } ->
+                finish_partial(cache, key.tag_slot, key.entry_pc, counts_as_mem, ops_executed, remaining_budget),
+            |ppc_lifter|::PpcMemExecResult::SmcWriteFallback { ops_executed,.. } ->
+                finish_partial(cache, key.tag_slot, key.entry_pc, counts_as_mem, ops_executed, remaining_budget),
+            _ -> SingleBlockChainStep::Stop { ops_executed: 0u64 }
+        }
+    }
+
+    machine record_block_stats(
+        cache: @mutable PpcExecutionCache,
+        tag_slot: u64,
+        entry_pc: u32,
+        counts_as_mem: bool8,
+        ops_executed: u64
+    )
+        requires tag_slot in |gc_domains|::PpcCacheSlot
+        reaches none
+    {
+        cache.blocks_executed = cache.blocks_executed +% 1u64;
+        cache.ops_executed = cache.ops_executed +% ops_executed;
+        match counts_as_mem {
+            true -> {
+                cache.mem_blocks_executed = cache.mem_blocks_executed +% 1u64;
+                cache.mem_ops_executed = cache.mem_ops_executed +% ops_executed;
+            },
+            false -> {}
+        };
+        cache.profiler.tier1_block_pcs[tag_slot] = entry_pc;
+        cache.profiler.tier1_block_hits[tag_slot] = cache.profiler.tier1_block_hits[tag_slot] +% 1u64;
+        cache.profiler.tier1_block_ops[tag_slot] = cache.profiler.tier1_block_ops[tag_slot] +% ops_executed;
+        cache.profiler.total_dispatches = cache.profiler.total_dispatches +% 1u64;
+    }
+
+    machine finish_executed(
+        cache: @mutable PpcExecutionCache,
+        tag_slot: u64,
+        entry_pc: u32,
+        counts_as_mem: bool8,
+        ops_executed: u64,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero && tag_slot in |gc_domains|::PpcCacheSlot
+        reaches none
+    {
+        let valid_progress: bool8 = (ops_executed > 0u64) && (ops_executed <= remaining_budget);
+        match valid_progress {
+            true -> record_block_stats(cache, tag_slot, entry_pc, counts_as_mem, ops_executed),
+            false -> {}
+        };
+        transition valid_progress {
+            false -> SingleBlockChainStep::Stop { ops_executed: 0u64 },
+            true -> SingleBlockChainStep::Continue { ops_executed: ops_executed }
+        }
+    }
+
+    machine finish_partial(
+        cache: @mutable PpcExecutionCache,
+        tag_slot: u64,
+        entry_pc: u32,
+        counts_as_mem: bool8,
+        ops_executed: u64,
+        remaining_budget: u64
+    ) -> SingleBlockChainStep
+        requires remaining_budget in |core_domains|::NonZero && tag_slot in |gc_domains|::PpcCacheSlot
+        reaches none
+    {
+        let has_partial: bool8 = (ops_executed > 0u64) && (ops_executed <= remaining_budget);
+        match has_partial {
+            true -> record_block_stats(cache, tag_slot, entry_pc, counts_as_mem, ops_executed),
+            false -> {}
+        };
+        transition has_partial {
+            true -> SingleBlockChainStep::Stop { ops_executed: ops_executed },
+            false -> SingleBlockChainStep::Stop { ops_executed: 0u64 }
+        }
+    }
+
+    machine reject_pc(
+        cache: @mutable PpcExecutionCache,
+        key: PpcLookupKey
+    ) -> SingleBlockChainStep
+        requires key.word_index in |gc_domains|::PpcTriedWord
+        reaches none
+    {
+        cache.tried_bitmap[key.word_index] = cache.tried_bitmap[key.word_index] | key.bit_mask;
+        SingleBlockChainStep::Stop { ops_executed: 0u64 }
+    }
+
+    machine flush_blocks_and_stop(
+        cache: @mutable PpcExecutionCache
+    ) -> SingleBlockChainStep
+        reaches none
+    {
+        |micro_op|::flush_block_cache::<PPC_CACHE_BLOCK_CAPACITY, PPC_CACHE_OP_CAPACITY>(@mutable cache.block_cache);
+        |code_gen|::invalidate_all_code_pages::<PPC_CODE_PAGE_COUNT>(@mutable cache.code_pages);
+        clear_pc_tags(@mutable cache.pc_tags);
+        cache.min_compiled_page = 0xFFFF_FFFFu32;
+        cache.max_compiled_page = 0u32;
+        cache.cache_flushes = cache.cache_flushes +% 1u64;
+        SingleBlockChainStep::Stop { ops_executed: 0u64 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Linear DBAT / Code-Page Helpers for Tier 2 Native Dispatch
+// ---------------------------------------------------------------------------
+
+public machine dbats_cover_mem1_linearly_public(
+    cpu: @|ppc_regs|::PpcCoreState,
+    mem1_length: u64
+) -> bool8
+    reaches none
+{
+    dbats_cover_mem1_linearly(cpu, mem1_length)
+}
+
+// Resolve `effective_pc` to its 4 KiB physical MEM1 page index (`0..6143`),
+// or `0xFFFF_FFFFu32` when unmapped or outside MEM1.
+public machine resolve_ppc_linear_mem1_page(
+    cpu: @|ppc_regs|::PpcCoreState,
+    effective_pc: u32
+) -> u32
+    reaches none
+{
+    let translated: LinearPcTranslation = resolve_linear_mem1_pc(cpu, effective_pc);
+    transition translated {
+        LinearPcTranslation::Unmapped -> 0xFFFF_FFFFu32,
+        LinearPcTranslation::Mapped { physical_address } -> physical_address >> 12u32
+    }
+}
+
+public machine read_ppc_code_page_generation(
+    cache: @PpcExecutionCache,
+    page_index: u64
+) -> u32
+    reaches none
+{
+    transition page_index < PPC_CODE_PAGE_COUNT {
+        false -> 0u32,
+        true -> load_gen(cache, page_index)
+    }
+
+    machine load_gen(
+        cache: @PpcExecutionCache,
+        page_index: u64
+    ) -> u32
+        requires page_index in |gc_domains|::Mem1PageIndex
+        reaches none
+    {
+        |code_gen|::current_page_generation::<PPC_CODE_PAGE_COUNT>(@cache.code_pages, page_index)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hot-PC Profiler Extraction & Tier 2 Omega Source Emitter Bridge
+// ---------------------------------------------------------------------------
+
+// Extract up to `max_count` hottest active Tier 1 superblock entries ordered
+// descending by `tier1_block_ops` (breaking ties by `tier1_block_hits`, then slot).
+public machine extract_top_hot_superblock_entries(
+    cache: @PpcExecutionCache,
+    mem1: @[u8],
+    out_entries: @mutable [HotSuperblockEntry],
+    max_count: u64
+) -> u64
+    ensures result <= out_entries.length
+    reaches none
+{
+    let target_count: u64 = match max_count < out_entries.length {
+        true -> max_count,
+        false -> out_entries.length
+    };
+    mutable selected_bitmap: [bool8; 8192];
+    pick_next(cache, mem1.length, @mutable selected_bitmap, out_entries, 0u64, target_count)
+
+    machine is_slot_eligible(
+        cache: @PpcExecutionCache,
+        mem1_length: u64,
+        selected_bitmap: @[bool8; 8192],
+        slot_index: u64
+    ) -> bool8
+        requires slot_index in |gc_domains|::PpcCacheSlot
+        reaches none
+    {
+        let entry_pc: u32 = cache.pc_tags[slot_index];
+        let block_slot: u64 = (cache.slot_indices[slot_index] as u64) & PPC_TAG_MASK;
+        let header: |micro_op|::DecodedBlockHeader = cache.block_cache.headers[block_slot];
+        let phys_page_bytes: u64 = header.page_index <<% 12u64;
+        let mem1_covers_page: bool8 = phys_page_bytes < mem1_length;
+        (!selected_bitmap[slot_index]) && (entry_pc != 0u32) && (cache.profiler.tier1_block_hits[slot_index] > 0u64) && header.valid && (header.entry_pc == entry_pc)
+            && mem1_covers_page
+    }
+
+    machine find_best_slot(
+        cache: @PpcExecutionCache,
+        mem1_length: u64,
+        selected_bitmap: @[bool8; 8192],
+        slot_cursor: u64,
+        best_found: bool8,
+        best_slot: u64,
+        best_ops: u64,
+        best_hits: u64
+    ) -> u64
+        requires slot_cursor <= PPC_CACHE_BLOCK_CAPACITY && best_slot <= PPC_CACHE_BLOCK_CAPACITY
+        ensures result <= PPC_CACHE_BLOCK_CAPACITY
+        terminates by PPC_CACHE_BLOCK_CAPACITY - slot_cursor
+        reaches none
+    {
+        let fallback_slot: u64 = match best_found {
+            true -> best_slot,
+            false -> PPC_CACHE_BLOCK_CAPACITY
+        };
+        transition slot_cursor < PPC_CACHE_BLOCK_CAPACITY {
+            false -> fallback_slot,
+            true -> inspect_slot(cache, mem1_length, selected_bitmap, slot_cursor, best_found, best_slot, best_ops, best_hits)
+        }
+    }
+
+    machine inspect_slot(
+        cache: @PpcExecutionCache,
+        mem1_length: u64,
+        selected_bitmap: @[bool8; 8192],
+        slot_cursor: u64,
+        best_found: bool8,
+        best_slot: u64,
+        best_ops: u64,
+        best_hits: u64
+    ) -> u64
+        requires (slot_cursor in |gc_domains|::PpcCacheSlot) && best_slot <= PPC_CACHE_BLOCK_CAPACITY
+        ensures result <= PPC_CACHE_BLOCK_CAPACITY
+        terminates by PPC_CACHE_BLOCK_CAPACITY - slot_cursor
+        reaches none
+    {
+        let eligible: bool8 = is_slot_eligible(cache, mem1_length, selected_bitmap, slot_cursor);
+        let slot_ops: u64 = cache.profiler.tier1_block_ops[slot_cursor];
+        let slot_hits: u64 = cache.profiler.tier1_block_hits[slot_cursor];
+        let beats_best: bool8 = eligible && ((!best_found) || (slot_ops > best_ops) || ((slot_ops == best_ops) && (slot_hits > best_hits)));
+        let next_found: bool8 = best_found || beats_best;
+        let next_slot: u64 = match beats_best {
+            true -> slot_cursor,
+            false -> best_slot
+        };
+        let next_ops: u64 = match beats_best {
+            true -> slot_ops,
+            false -> best_ops
+        };
+        let next_hits: u64 = match beats_best {
+            true -> slot_hits,
+            false -> best_hits
+        };
+        find_best_slot(cache, mem1_length, selected_bitmap, slot_cursor + 1u64, next_found, next_slot, next_ops, next_hits)
+    }
+
+    machine pick_next(
+        cache: @PpcExecutionCache,
+        mem1_length: u64,
+        selected_bitmap: @mutable [bool8; 8192],
+        out_entries: @mutable [HotSuperblockEntry],
+        written_count: u64,
+        target_count: u64
+    ) -> u64
+        requires written_count <= target_count && target_count <= out_entries.length
+        ensures result <= out_entries.length
+        terminates by target_count - written_count
+        reaches none
+    {
+        transition written_count < target_count {
+            false -> written_count,
+            true -> select_one(cache, mem1_length, selected_bitmap, out_entries, written_count, target_count)
+        }
+    }
+
+    machine select_one(
+        cache: @PpcExecutionCache,
+        mem1_length: u64,
+        selected_bitmap: @mutable [bool8; 8192],
+        out_entries: @mutable [HotSuperblockEntry],
+        written_count: u64,
+        target_count: u64
+    ) -> u64
+        requires written_count < target_count && target_count <= out_entries.length
+        ensures result <= out_entries.length
+        terminates by target_count - written_count
+        reaches none
+    {
+        let chosen_slot: u64 = find_best_slot(cache, mem1_length, @$selected_bitmap, 0u64, false, 0u64, 0u64, 0u64);
+        transition chosen_slot < PPC_CACHE_BLOCK_CAPACITY {
+            false -> written_count,
+            true -> record_chosen(cache, mem1_length, selected_bitmap, out_entries, written_count, target_count, chosen_slot)
+        }
+    }
+
+    machine record_chosen(
+        cache: @PpcExecutionCache,
+        mem1_length: u64,
+        selected_bitmap: @mutable [bool8; 8192],
+        out_entries: @mutable [HotSuperblockEntry],
+        written_count: u64,
+        target_count: u64,
+        chosen_slot: u64
+    ) -> u64
+        requires written_count < target_count && target_count <= out_entries.length && chosen_slot in |gc_domains|::PpcCacheSlot
+        ensures result <= out_entries.length
+        terminates by target_count - written_count
+        reaches none
+    {
+        selected_bitmap[chosen_slot] = true;
+        let block_slot: u64 = (cache.slot_indices[chosen_slot] as u64) & PPC_TAG_MASK;
+        out_entries[written_count] = HotSuperblockEntry {
+            entry_pc: cache.pc_tags[chosen_slot],
+            cache_slot: block_slot,
+            hit_count: cache.profiler.tier1_block_hits[chosen_slot],
+            total_ops: cache.profiler.tier1_block_ops[chosen_slot],
+            is_mem_block: cache.slot_is_mem[chosen_slot]
+        };
+        pick_next(cache, mem1_length, selected_bitmap, out_entries, written_count + 1u64, target_count)
+    }
+}
+
+// Extract the top `max_count` hottest lifted PowerPC superblock entry PCs into `out_pcs`
+// so `starlet_headless`, `starlet_bench`, or `starlet_desktop` can emit compiled native
+// Tier 2 superblock packs via `emit_hot_superblock_tier2_module`.
+public machine extract_top_hot_superblocks(
+    cache: @PpcExecutionCache,
+    mem1: @[u8],
+    out_pcs: @mutable [u32],
+    max_count: u64
+) -> u64
+    ensures result <= out_pcs.length
+    reaches none
+{
+    let clamped_cap: u64 = match max_count < out_pcs.length {
+        true -> max_count,
+        false -> out_pcs.length
+    };
+    let final_cap: u64 = match clamped_cap < 64u64 {
+        true -> clamped_cap,
+        false -> 64u64
+    };
+    mutable entries: [HotSuperblockEntry; 64];
+    let extracted: u64 = extract_top_hot_superblock_entries(cache, mem1, @mutable entries[0u64..final_cap], final_cap);
+    copy_pcs(@entries, out_pcs, 0u64, extracted);
+    extracted
+
+    machine copy_pcs(
+        entries: @[HotSuperblockEntry; 64],
+        out_pcs: @mutable [u32],
+        entry_index: u64,
+        extracted_count: u64
+    )
+        requires entry_index <= extracted_count && extracted_count <= 64u64 && extracted_count <= out_pcs.length
+        terminates by extracted_count - entry_index
+        reaches none
+    {
+        transition entry_index < extracted_count {
+            false -> {},
+            true -> copy_one(entries, out_pcs, entry_index, extracted_count)
+        }
+    }
+
+    machine copy_one(
+        entries: @[HotSuperblockEntry; 64],
+        out_pcs: @mutable [u32],
+        entry_index: u64,
+        extracted_count: u64
+    )
+        requires entry_index < extracted_count && extracted_count <= 64u64 && extracted_count <= out_pcs.length
+        terminates by extracted_count - entry_index
+        reaches none
+    {
+        out_pcs[entry_index] = entries[entry_index].entry_pc;
+        copy_pcs(entries, out_pcs, entry_index + 1u64, extracted_count);
+    }
+}
+
+// Emit standalone, proven-equal (`reaches none`) Tier 2 Omega source for a cached
+// hot PowerPC superblock via `{silicon_ppc}/lifter.omg::emit_ppc_mem_superblock_omega_module`.
+public machine emit_hot_superblock_tier2_module(
+    cache: @PpcExecutionCache,
+    entry_pc: u32,
+    output_buffer: @mutable [u8]
+) -> u64
+    ensures result <= output_buffer.length
+    reaches none
+{
+    let primary_slot: u64 = |micro_op|::block_slot_index::<PPC_CACHE_BLOCK_CAPACITY>(entry_pc, |ppc_lifter|::PPC_ISA_MODE);
+    let alt_slot: u64 = |micro_op|::secondary_slot_index::<PPC_CACHE_BLOCK_CAPACITY>(primary_slot);
+    let primary_hit: bool8 = (entry_pc != 0u32) && (cache.pc_tags[primary_slot] == entry_pc);
+    let alt_hit: bool8 = (entry_pc != 0u32) && (cache.pc_tags[alt_slot] == entry_pc);
+    let tag_slot: u64 = match alt_hit && (!primary_hit) {
+        true -> alt_slot,
+        false -> primary_slot
+    };
+    let tag_hit: bool8 = primary_hit || alt_hit;
+    transition tag_hit {
+        false -> 0u64,
+        true -> emit_from_slot(cache, tag_slot, output_buffer)
+    }
+
+    machine emit_from_slot(
+        cache: @PpcExecutionCache,
+        tag_slot: u64,
+        output_buffer: @mutable [u8]
+    ) -> u64
+        requires tag_slot in |gc_domains|::PpcCacheSlot
+        ensures result <= output_buffer.length
+        reaches none
+    {
+        let block_slot: u64 = (cache.slot_indices[tag_slot] as u64) & PPC_TAG_MASK;
+        |ppc_lifter|::emit_ppc_mem_superblock_omega_module::<PPC_CACHE_BLOCK_CAPACITY, PPC_CACHE_OP_CAPACITY>(@cache.block_cache, block_slot, output_buffer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 Native Superblock Descriptor Table & SMC Epoch Validator
+// ---------------------------------------------------------------------------
+
+public machine create_ppc_tier2_table(
+) -> PpcTier2Table
+    reaches none
+{
+    PpcTier2Table {
+        registered_count: 0u64,
+        total_dispatches: 0u64,
+        total_cycles_executed: 0u64,
+        smc_invalidations: 0u64,
+        mem_fallbacks: 0u64,
+        stale_rejections: 0u64,
+        ..
+    }
+}
+
+public machine reset_ppc_tier2_table(
+    table: @mutable PpcTier2Table
+)
+    reaches none
+{
+    clear_slots(table, 0u64);
+    table.registered_count = 0u64;
+
+    machine clear_slots(
+        table: @mutable PpcTier2Table,
+        slot_index: u64
+    )
+        requires slot_index <= PPC_TIER2_SLOT_CAPACITY
+        terminates by PPC_TIER2_SLOT_CAPACITY - slot_index
+        reaches none
+    {
+        transition slot_index < PPC_TIER2_SLOT_CAPACITY {
+            false -> {},
+            true -> clear_one(table, slot_index)
+        }
+    }
+
+    machine clear_one(
+        table: @mutable PpcTier2Table,
+        slot_index: u64
+    )
+        requires slot_index < PPC_TIER2_SLOT_CAPACITY
+        terminates by PPC_TIER2_SLOT_CAPACITY - slot_index
+        reaches none
+    {
+        table.slots[slot_index].valid = false;
+        table.slots[slot_index].entry_pc = 0u32;
+        clear_slots(table, slot_index + 1u64);
+    }
+}
+
+// Register a compiled Tier 2 PowerPC superblock for `entry_pc` on `physical_page`,
+// recording the current `CodePageTracker` SMC epoch and widening the compiled-page
+// envelope so both Tier 0 and Tier 1/2 stores trap self-modifying writes cleanly.
+public machine register_ppc_tier2_slot(
+    table: @mutable PpcTier2Table,
+    cache: @mutable PpcExecutionCache,
+    entry_pc: u32,
+    physical_page: u32,
+    prologue_cycles: u32,
+    body_cycles: u32,
+    is_loop_block: bool8,
+    symbol_handle: u64
+) -> bool8
+    reaches none
+{
+    let page_index: u64 = physical_page as u64;
+    let params_ok: bool8 = (entry_pc != 0u32) && ((entry_pc & 0x3u32) == 0u32) && (page_index < PPC_CODE_PAGE_COUNT) && (body_cycles > 0u32);
+    transition params_ok {
+        false -> false,
+        true -> install_slot(table, cache, entry_pc, page_index, prologue_cycles, body_cycles, is_loop_block, symbol_handle)
+    }
+
+    machine install_slot(
+        table: @mutable PpcTier2Table,
+        cache: @mutable PpcExecutionCache,
+        entry_pc: u32,
+        page_index: u64,
+        prologue_cycles: u32,
+        body_cycles: u32,
+        is_loop_block: bool8,
+        symbol_handle: u64
+    ) -> bool8
+        requires page_index in |gc_domains|::Mem1PageIndex
+        reaches none
+    {
+        let epoch: u32 = |code_gen|::mark_page_compiled::<PPC_CODE_PAGE_COUNT>(@mutable cache.code_pages, page_index);
+        update_compiled_page_envelope(cache, page_index);
+        let slot_index: u64 = ((entry_pc >> 2u32) as u64) & PPC_TIER2_SLOT_MASK;
+        let was_valid: bool8 = table.slots[slot_index].valid;
+        table.slots[slot_index] = PpcTier2Slot {
+            valid: true,
+            entry_pc: entry_pc,
+            physical_page: (page_index & 0xFFFF_FFFFu64) as u32,
+            expected_code_gen_epoch: epoch,
+            prologue_cycles: prologue_cycles,
+            body_cycles: body_cycles,
+            is_loop_block: is_loop_block,
+            symbol_handle: symbol_handle,
+            dispatch_count: 0u64,
+            total_cycles_executed: 0u64,
+            fallback_count: 0u64
+        };
+        table.registered_count = table.registered_count +% match was_valid {
+            true -> 0u64,
+            false -> 1u64
+        };
+        true
+    }
+}
+
+// Look up `entry_pc` in `PpcTier2Table` and verify that its `expected_code_gen_epoch`
+// still matches `CodePageTracker` (SMC safety!). Returns `Stale` if the page was
+// overwritten since compilation so the caller can invalidate the slot immediately.
+public machine lookup_valid_ppc_tier2_slot(
+    table: @PpcTier2Table,
+    cache: @PpcExecutionCache,
+    entry_pc: u32
+) -> PpcTier2LookupResult
+    reaches none
+{
+    let aligned: bool8 = (entry_pc != 0u32) && ((entry_pc & 0x3u32) == 0u32);
+    let slot_index: u64 = ((entry_pc >> 2u32) as u64) & PPC_TIER2_SLOT_MASK;
+    let slot: PpcTier2Slot = table.slots[slot_index];
+    let pc_match: bool8 = aligned && slot.valid && (slot.entry_pc == entry_pc);
+    transition pc_match {
+        false -> PpcTier2LookupResult::Miss,
+        true -> verify_epoch(cache, slot_index, slot)
+    }
+
+    machine verify_epoch(
+        cache: @PpcExecutionCache,
+        slot_index: u64,
+        slot: PpcTier2Slot
+    ) -> PpcTier2LookupResult
+        requires slot_index < PPC_TIER2_SLOT_CAPACITY
+        reaches none
+    {
+        let page_index: u64 = slot.physical_page as u64;
+        transition page_index < PPC_CODE_PAGE_COUNT {
+            false -> PpcTier2LookupResult::Stale { slot_index: slot_index },
+            true -> check_tracker(cache, slot_index, slot, page_index)
+        }
+    }
+
+    machine check_tracker(
+        cache: @PpcExecutionCache,
+        slot_index: u64,
+        slot: PpcTier2Slot,
+        page_index: u64
+    ) -> PpcTier2LookupResult
+        requires slot_index < PPC_TIER2_SLOT_CAPACITY && page_index in |gc_domains|::Mem1PageIndex
+        reaches none
+    {
+        let epoch_valid: bool8 = |code_gen|::is_generation_current::<PPC_CODE_PAGE_COUNT>(@cache.code_pages, page_index, slot.expected_code_gen_epoch);
+        transition epoch_valid {
+            true -> PpcTier2LookupResult::Hit { slot_index: slot_index, slot: slot },
+            false -> PpcTier2LookupResult::Stale { slot_index: slot_index }
+        }
+    }
+}
+
+public machine invalidate_ppc_tier2_slot(
+    table: @mutable PpcTier2Table,
+    slot_index: u64
+)
+    reaches none
+{
+    transition slot_index < PPC_TIER2_SLOT_CAPACITY {
+        false -> {},
+        true -> clear_one(table, slot_index)
+    }
+
+    machine clear_one(
+        table: @mutable PpcTier2Table,
+        slot_index: u64
+    )
+        requires slot_index < PPC_TIER2_SLOT_CAPACITY
+        reaches none
+    {
+        let was_valid: bool8 = table.slots[slot_index].valid;
+        table.slots[slot_index].valid = false;
+        table.registered_count = match was_valid && (table.registered_count > 0u64) {
+            true -> table.registered_count - 1u64,
+            false -> table.registered_count
+        };
+    }
+}

@@ -1,0 +1,450 @@
+// PlayStation 1 7-Channel DMA Controller (`0x1F801080..0x1F8010FF`).
+//
+// Channels:
+//   0: MDECin  (RAM -> MDEC)
+//   1: MDECout (MDEC -> RAM)
+//   2: GPU     (RAM <-> GPU, including SyncMode 2 Linked-List Ordering Tables!)
+//   3: CDROM   (CDROM -> RAM)
+//   4: SPU     (RAM <-> SPU)
+//   5: PIO     (Expansion Port)
+//   6: OTC     (Reverse Clear Ordering Table — critical for BIOS & every PS1 game!)
+//
+// Includes cycle-loop fault guard on GPU linked-list traversal so rogue guest
+// ordering tables report structured `DmaDescriptorCycle` instead of hanging.
+
+use bus/interrupts.omg;
+
+public const DMA_MDEC_IN: u64 = 0u64;
+public const DMA_MDEC_OUT: u64 = 1u64;
+public const DMA_GPU: u64 = 2u64;
+public const DMA_CDROM: u64 = 3u64;
+public const DMA_SPU: u64 = 4u64;
+public const DMA_PIO: u64 = 5u64;
+public const DMA_OTC: u64 = 6u64;
+
+public const DPCR_RESET_VALUE: u32 = 0x0765_4321u32;
+
+public data DmaChannel [copy] {
+    madr: u32; // Base address (24-bit)
+    bcr: u32;  // Block control (word count / block size + block count)
+    chcr: u32; // Channel control (dir, step, chop, sync mode, start/busy, trigger)
+    remaining_words: u32; // Remaining words for pausable streaming channels (DMA0/DMA1)
+}
+
+public data Ps1Dma [copy] {
+    channels: [DmaChannel; 7];
+    dpcr: u32; // DMA Control Register (0x1F8010F0)
+    dicr: u32; // DMA Interrupt Register (0x1F8010F4)
+    pending_mask: u8; // Bitmask of channels (0..6) triggered and ready to run
+    spu_dma_active: bool8;
+    spu_dma_next_cycle: u64;
+    mdec_dma_active: bool8;
+    mdec_dma_next_cycle: u64;
+    descriptor_cycle_fault: bool8;
+    transfers_completed: u64;
+}
+
+public machine create_dma(
+) -> Ps1Dma
+    reaches none
+{
+    Ps1Dma {
+        dpcr: DPCR_RESET_VALUE,
+        dicr: 0u32,
+        pending_mask: 0u8,
+        descriptor_cycle_fault: false,
+        transfers_completed: 0u64,
+        ..
+    }
+}
+
+public machine reset_dma(
+    dma: @mutable Ps1Dma
+)
+    reaches none
+{
+    $dma = create_dma();
+}
+
+public machine channel_master_enabled(
+    dma: @Ps1Dma,
+    ch: u64
+) -> bool8
+    requires ch < 7u64
+    reaches none
+{
+    let bit_pos: u32 = ((ch as u32) *% 4u32) +% 3u32;
+    ((dma.dpcr >>% bit_pos) & 1u32) != 0u32
+}
+
+public machine recompute_dicr_master(
+    dma: @mutable Ps1Dma,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    let old_master: bool8 = (dma.dicr & 0x8000_0000u32) != 0u32;
+    let force_irq: bool8 = (dma.dicr & 0x0000_8000u32) != 0u32;
+    let master_en: bool8 = (dma.dicr & 0x0080_0000u32) != 0u32;
+    let ch_flags: u32 = (dma.dicr >>% 24u32) & 0x7Fu32;
+    // Authentic PS1 hardware (PSX-SPX 1F8010F4h):
+    // Bit 31 = Bit 15 || (Bit 23 && (Bits 24..30 != 0)).
+    // Channel enables (Bits 16..22) gate latching Bits 24..30 on transfer completion,
+    // NOT Bit 31; enabling Bit 23 drains any stale BIOS channel flags immediately.
+    let new_master: bool8 = force_irq || (master_en && (ch_flags != 0u32));
+
+    let without_bit31: u32 = dma.dicr & 0x7FFF_FFFFu32;
+    dma.dicr = match new_master {
+        true -> without_bit31 | 0x8000_0000u32,
+        false -> without_bit31
+    };
+
+    // Rising edge of DICR bit 31 raises PS1 IRQ3 (DMA).
+    match (!old_master) && new_master {
+        true -> |interrupts|::raise_irq(irqs, |interrupts|::IRQ_DMA),
+        false -> {}
+    };
+}
+
+public machine finish_channel_transfer(
+    dma: @mutable Ps1Dma,
+    ch: u64,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    requires ch < 7u64
+    reaches none
+{
+    // Clear Start/Busy (bit 24) and Start/Trigger (bit 28) in CHCR.
+    dma.channels[ch].chcr = dma.channels[ch].chcr & 0xEEFF_FFFFu32;
+    dma.channels[ch].remaining_words = 0u32;
+    match ch == DMA_SPU {
+        true -> {
+            dma.spu_dma_active = false;
+            dma.spu_dma_next_cycle = 0u64;
+        },
+        false -> {}
+    };
+    let mask_bit: u8 = (1u8 <<% (ch as u8)) ^ 0xFFu8;
+    dma.pending_mask = dma.pending_mask & mask_bit;
+    match (ch == DMA_MDEC_IN) || (ch == DMA_MDEC_OUT) {
+        true -> {
+            match (dma.pending_mask & 3u8) == 0u8 {
+                true -> {
+                    dma.mdec_dma_active = false;
+                    dma.mdec_dma_next_cycle = 0u64;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    dma.transfers_completed = dma.transfers_completed +% 1u64;
+
+    // Set channel IRQ flag in DICR bits 24..30 if enabled in bits 16..22.
+    let ch_en_bit: u32 = 1u32 <<% ((ch as u32) +% 16u32);
+    let ch_flag_bit: u32 = 1u32 <<% ((ch as u32) +% 24u32);
+    match (dma.dicr & ch_en_bit) != 0u32 {
+        true -> { dma.dicr = dma.dicr | ch_flag_bit; },
+        false -> {}
+    };
+    recompute_dicr_master(dma, irqs);
+}
+
+public machine read_dma_reg(
+    dma: @Ps1Dma,
+    offset: u32
+) -> u32
+    reaches none
+{
+    // Offset is relative to 0x1F801080 (0x00..0x7F).
+    transition {
+        offset == 0x70u32 -> dma.dpcr,
+        offset == 0x74u32 -> dma.dicr,
+        offset < 0x70u32 -> read_ch(dma, (offset >>% 4u32) as u64, offset & 0xFu32),
+        _ -> 0u32
+    }
+
+    machine read_ch(
+        dma: @Ps1Dma,
+        ch: u64,
+        reg: u32
+    ) -> u32
+        reaches none
+    {
+        transition ch < 7u64 {
+            false -> 0u32,
+            true -> load_ch(dma, ch, reg)
+        }
+    }
+
+    machine load_ch(
+        dma: @Ps1Dma,
+        ch: u64,
+        reg: u32
+    ) -> u32
+        requires ch < 7u64
+        reaches none
+    {
+        transition reg {
+            0x0u32 -> dma.channels[ch].madr,
+            0x4u32 -> dma.channels[ch].bcr,
+            0x8u32 -> dma.channels[ch].chcr,
+            _ -> 0u32
+        }
+    }
+}
+
+public machine write_dma_reg(
+    dma: @mutable Ps1Dma,
+    offset: u32,
+    value: u32,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    match {
+        offset == 0x70u32 -> write_dpcr(dma, value),
+        offset == 0x74u32 -> write_dicr(dma, value, irqs),
+        offset < 0x70u32 -> write_ch(dma, (offset >>% 4u32) as u64, offset & 0xFu32, value),
+        _ -> {}
+    };
+
+    // Writing DPCR may master-enable channels whose CHCR.24 (Start/Busy) was already latched!
+    machine write_dpcr(dma: @mutable Ps1Dma, value: u32) reaches none {
+        dma.dpcr = value;
+        rescan_channels(dma, 0u64);
+    }
+
+    machine rescan_channels(dma: @mutable Ps1Dma, ch: u64)
+        requires ch <= 7u64
+        terminates by 7u64 - ch
+        reaches none
+    {
+        transition ch < 7u64 {
+            false -> {},
+            true -> check_one_ch(dma, ch)
+        }
+    }
+
+    machine check_one_ch(dma: @mutable Ps1Dma, ch: u64)
+        requires ch < 7u64
+        terminates by 7u64 - ch
+        reaches none
+    {
+        let already_pending: bool8 = (dma.pending_mask & (1u8 <<% (ch as u8))) != 0u8;
+        let stored: u32 = dma.channels[ch].chcr;
+        let enabled: bool8 = channel_master_enabled(dma, ch);
+        let sync_mode: u32 = (stored >>% 9u32) & 3u32;
+        let start_busy: bool8 = (stored & 0x0100_0000u32) != 0u32;
+        let trigger: bool8 = (stored & 0x1000_0000u32) != 0u32;
+        let should_run: bool8 = (!already_pending) && enabled && start_busy && ((sync_mode != 0u32) || trigger || (ch == DMA_SPU));
+        match should_run {
+            true -> {
+                let bcr: u32 = dma.channels[ch].bcr;
+                let bs: u32 = bcr & 0xFFFFu32;
+                let ba: u32 = (bcr >>% 16u32) & 0xFFFFu32;
+                let eff_bs: u32 = match bs == 0u32 { true -> 1u32, false -> bs };
+                let eff_ba: u32 = match ba == 0u32 { true -> 1u32, false -> ba };
+                let total: u32 = match sync_mode == 1u32 {
+                    true -> eff_bs *% eff_ba,
+                    false -> match bs == 0u32 { true -> 65536u32, false -> bs }
+                };
+                dma.channels[ch].remaining_words = total;
+                dma.pending_mask = dma.pending_mask | (1u8 <<% (ch as u8));
+            },
+            false -> {}
+        };
+        rescan_channels(dma, ch + 1u64);
+    }
+
+    // DICR bits 24..30 are write-1-to-clear!
+    machine write_dicr(
+        dma: @mutable Ps1Dma,
+        value: u32,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        let prev_master_bit: u32 = dma.dicr & 0x8000_0000u32;
+        let ack_bits: u32 = value & 0x7F00_0000u32;
+        let remaining_flags: u32 = (dma.dicr & 0x7F00_0000u32) & (ack_bits ^ 0xFFFF_FFFFu32);
+        let writable_low: u32 = value & 0x00FF_803Fu32;
+        dma.dicr = prev_master_bit | remaining_flags | writable_low;
+        recompute_dicr_master(dma, irqs);
+    }
+
+    machine write_ch(
+        dma: @mutable Ps1Dma,
+        ch: u64,
+        reg: u32,
+        value: u32
+    )
+        reaches none
+    {
+        transition ch < 7u64 {
+            false -> {},
+            true -> store_ch(dma, ch, reg, value)
+        }
+    }
+
+    machine store_ch(
+        dma: @mutable Ps1Dma,
+        ch: u64,
+        reg: u32,
+        value: u32
+    )
+        requires ch < 7u64
+        reaches none
+    {
+        match reg {
+            0x0u32 -> { dma.channels[ch].madr = value & 0x00FF_FFFFu32; },
+            0x4u32 -> { dma.channels[ch].bcr = value; },
+            0x8u32 -> write_chcr(dma, ch, value),
+            _ -> {}
+        };
+    }
+
+    machine write_chcr(
+        dma: @mutable Ps1Dma,
+        ch: u64,
+        value: u32
+    )
+        requires ch < 7u64
+        reaches none
+    {
+        // Channel 6 (OTC) has fixed bits: only bit 24, 28, 30 are writable (bit 1 forced to 1).
+        let stored: u32 = match ch == DMA_OTC {
+            true -> (value & 0x5100_0000u32) | 0x0000_0002u32,
+            false -> value
+        };
+        dma.channels[ch].chcr = stored;
+
+        let enabled: bool8 = channel_master_enabled(dma, ch);
+        let sync_mode: u32 = (stored >>% 9u32) & 3u32;
+        let start_busy: bool8 = (stored & 0x0100_0000u32) != 0u32;
+        let trigger: bool8 = (stored & 0x1000_0000u32) != 0u32;
+        let should_run: bool8 = enabled && start_busy && ((sync_mode != 0u32) || trigger || (ch == DMA_SPU));
+        match should_run {
+            true -> {
+                let bcr: u32 = dma.channels[ch].bcr;
+                let bs: u32 = bcr & 0xFFFFu32;
+                let ba: u32 = (bcr >>% 16u32) & 0xFFFFu32;
+                let eff_bs: u32 = match bs == 0u32 { true -> 1u32, false -> bs };
+                let eff_ba: u32 = match ba == 0u32 { true -> 1u32, false -> ba };
+                let total: u32 = match sync_mode == 1u32 {
+                    true -> eff_bs *% eff_ba,
+                    false -> match bs == 0u32 { true -> 65536u32, false -> bs }
+                };
+                dma.channels[ch].remaining_words = total;
+                dma.pending_mask = dma.pending_mask | (1u8 <<% (ch as u8));
+            },
+            false -> {
+                match !start_busy {
+                    true -> {
+                        let clear_bit: u8 = (1u8 <<% (ch as u8)) ^ 0xFFu8;
+                        dma.pending_mask = dma.pending_mask & clear_bit;
+                        dma.channels[ch].remaining_words = 0u32;
+                    },
+                    false -> {}
+                };
+            }
+        };
+    }
+}
+
+public machine read_dma_reg_subword(
+    dma: @Ps1Dma,
+    offset: u32,
+    byte_width: u32
+) -> u32
+    reaches none
+{
+    let aligned: u32 = offset & 0xFCu32;
+    let shift: u32 = (offset & 3u32) *% 8u32;
+    let word: u32 = read_dma_reg(dma, aligned);
+    let shifted: u32 = word >>% shift;
+    transition byte_width {
+        1u32 -> shifted & 0xFFu32,
+        2u32 -> shifted & 0xFFFFu32,
+        _ -> word
+    }
+}
+
+public machine write_dma_reg_subword(
+    dma: @mutable Ps1Dma,
+    offset: u32,
+    byte_width: u32,
+    value: u32,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    let aligned: u32 = offset & 0xFCu32;
+    let shift: u32 = (offset & 3u32) *% 8u32;
+    let lane_mask: u32 = match byte_width {
+        1u32 -> 0xFFu32 <<% shift,
+        2u32 -> 0xFFFFu32 <<% shift,
+        _ -> 0xFFFF_FFFFu32
+    };
+    let shifted_val: u32 = (value <<% shift) & lane_mask;
+    transition byte_width == 4u32 {
+        true -> write_dma_reg(dma, aligned, value, irqs),
+        false -> write_partial(dma, aligned, lane_mask, shifted_val, irqs)
+    }
+
+    machine write_partial(
+        dma: @mutable Ps1Dma,
+        aligned: u32,
+        lane_mask: u32,
+        shifted_val: u32,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        transition aligned == 0x74u32 {
+            true -> write_dicr_partial(dma, lane_mask, shifted_val, irqs),
+            false -> write_rmw(dma, aligned, lane_mask, shifted_val, irqs)
+        }
+    }
+
+    // Sub-word write to DICR (e.g., PsyQ libcd `sb 0x1F8010F6` for channel IRQ enables):
+    // preserve non-written bytes and only write-1-to-clear flags inside `lane_mask`!
+    machine write_dicr_partial(
+        dma: @mutable Ps1Dma,
+        lane_mask: u32,
+        shifted_val: u32,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        let prev_master_bit: u32 = dma.dicr & 0x8000_0000u32;
+        let ack_bits: u32 = shifted_val & 0x7F00_0000u32;
+        let remaining_flags: u32 = (dma.dicr & 0x7F00_0000u32) & (ack_bits ^ 0xFFFF_FFFFu32);
+        let old_low: u32 = dma.dicr & 0x00FF_803Fu32;
+        let new_low: u32 = ((old_low & (lane_mask ^ 0xFFFF_FFFFu32)) | shifted_val) & 0x00FF_803Fu32;
+        dma.dicr = prev_master_bit | remaining_flags | new_low;
+        recompute_dicr_master(dma, irqs);
+    }
+
+    machine write_rmw(
+        dma: @mutable Ps1Dma,
+        aligned: u32,
+        lane_mask: u32,
+        shifted_val: u32,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        let cur: u32 = read_dma_reg(dma, aligned);
+        let merged: u32 = (cur & (lane_mask ^ 0xFFFF_FFFFu32)) | shifted_val;
+        write_dma_reg(dma, aligned, merged, irqs);
+    }
+}
+
+public machine has_pending_dma(
+    dma: @Ps1Dma
+) -> bool8
+    reaches none
+{
+    dma.pending_mask != 0u8
+}

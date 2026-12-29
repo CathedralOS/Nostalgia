@@ -26,6 +26,10 @@ GameCom was built as a native Omega NES emulator, hardware verification harness,
 - **Cartridges (`core/cartridge/`)**: iNES & NES 2.0 decoding up to 2 MiB PRG+CHR, NROM, MMC1/SxROM/NES-EVENT, UxROM, CNROM, MMC3/MMC6/TxROM/TQROM, MMC5, AxROM, MMC2/MMC4, Bandai FCG (X24C01/24C02 serial EEPROM), Front Fareast Magic Card, Namco 129/163/175/340, Konami VRC1/VRC2/VRC4/VRC6, Sunsoft-3/4/FME-7, RAMBO-1, G101, multicarts, and Vs. UniSystem / PlayChoice-10 boards.
 - **Savestates (`state/`)**: Atomic, crash-free (`reaches none`) flat binary `NNESST01` snapshots (32-byte header with FNV-1a payload integrity digest + CPU + board state + populated CHR-RAM slice) built for flat byte-copy checkpoint rings.
 
+## Restoring a checkpoint
+
+Mount the cartridge before calling `decode_state`. The save carries mutable hardware state and CHR RAM. The console supplies the immutable image, iNES header and trainer. The facade checks the loaded flag, PRG and CHR payload hash, payload length, mapper, variant, memory masks and selected fixed decoder properties before committing state. This catches different boards with identical PRG and CHR bytes. The version 1 format does not carry a complete header or trainer identity. Keep the exact same cartridge file with each recording.
+
 ## Validation
 
 ```powershell

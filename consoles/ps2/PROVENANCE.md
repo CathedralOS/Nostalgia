@@ -34,11 +34,23 @@ The automatic 4 KiB reserve, fixed and automatic heap end calculations, and empt
 
 The direct-entry model follows Play! for [creation and deletion results](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1880-L1940) and [status-only queries, vacant slots and selective output](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2142-L2222). First-free ID allocation, main ID 1, rejecting small stacks and requiring backed user addresses are model choices. These behaviors have not been measured on physical hardware.
 
-## Single-thread semaphores
+## Cooperative scheduling
+
+The runnable ordering follows [PS2tek](https://psi-rockin.github.io/ps2tek/#bioseethreading) and [Play! queue manipulation](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2042-L2098). The [Play! context structure](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.h#L151-L167) and [save, restore and reset routines](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1013-L1100) inform the 0x2A0-byte frame. GPR slots use 16-byte strides. The zero slot contains SA, and slots 26 and 27 hold the two HI and LO pairs. K0/K1 remain kernel scratch. FPRs start at 0x200. For FCR31 this profile uses Play!'s offset 0x280, which differs from the 0x04 offset in PS2tek. Floating ACC follows at 0x284. The local overflow flag and resume PC live in the thread descriptor.
+
+New frames use a zeroed image, reset FCR31, the [StartThread argument](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1941-L1964) and the guest's setup root as the return address. These initial values, strict stack checks and rejection when no successor exists are compatibility choices. The model omits interrupt context saves, asynchronous scheduling and BIOS cycle accounting.
+
+## OSD settings
+
+PS2SDK defines the [selector numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L87-L88), [void call signatures](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L403-L404), [packed ConfigParam fields](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/osd_config.h#L73-L92) and [guest read/modify/write use](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/src/osd_config.c#L191-L248). [Play! GetOsdConfigParam](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2693-L2706) provides a second example of the four-byte transfer. The initial settings and session lifetime are choices of this direct-entry model.
+
+## Semaphores
 
 The [PS2SDK kernel header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L181-L189) defines the descriptor layout and a 256-object limit. The [syscall numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L77-L86) identify interrupt variants, and the [EE syscall table](https://www.psdevwiki.com/ps2/EE_Syscalls) distinguishes reserved positive 0x49 from negative iDeleteSema. The [PS2SDK semaphore documentation](https://akuhak.github.io/ps2sdk-doxy/ee/group__libkernel.html) describes the different outcomes of an empty wait and an empty poll.
 
-Return IDs, error values and the status fields written follow [Play! semaphore services](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2522-L2691). The behavior of signals past `max_count` agrees with [PS2 developer observations](https://www.psx-place.com/threads/newlib-porting-challenges.26821/page-2). First-free allocation, rejection of invalid initial counts, and the signed overflow guard are explicit model choices. Interrupt delivery, thread queues and preemption remain outside this model.
+Return IDs, error values and the status fields written generally follow [Play! semaphore services](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2522-L2691). The behavior of signals past `max_count` agrees with [PS2 developer observations](https://www.psx-place.com/threads/newlib-porting-challenges.26821/page-2). First-free allocation, rejection of invalid initial counts and the signed overflow guard are explicit model choices.
+
+[Play! waiter handling](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1121-L1212) informs FIFO selection and updating saved return values on release or cancellation. For `iSignalSema` the model follows [PS2tek](https://israpps.github.io/ps2tek/PS2/BIOS/EE_Syscalls.html) on deferred rescheduling and the −2 wake result. [PS2SDK](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L211-L230) defines wait type 2 and the wait ID field. Deferring interrupt-form deletion and leaving a wait stopped without a runnable peer are profile choices. Interrupt delivery and suspended waiters remain unimplemented.
 
 ## Guest syscall registration
 
@@ -57,6 +69,14 @@ This direct-entry model restricts registration to nonzero indices below 256 and 
 [PS2SDK's GS register map](https://github.com/ps2dev/ps2sdk/blob/master/common/include/gs_privileged.h#L11-L44) and [field packing macros](https://github.com/ps2dev/ps2sdk/blob/master/common/include/gs_privileged.h#L102-L132) identify the timing registers. [PCSX2's GS layouts](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/GS/GSRegs.h#L395-L463) supply the 37-bit SMODE1 profile and NTSC/PAL CMOD encodings. The [SMODE1 field notes](https://docs.rs/playstation2/latest/playstation2/gs_privileged/smode1/index.html) identify the PCRTC and PLL controls.
 
 [PS2tek's EE timer timings](https://psi-rockin.github.io/ps2tek/#eetimers) give the nominal BUSCLK cycles per line. [PS2-native's reset observations](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.2-STATUS.md#L13-L27) and [timing profile](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.2-STATUS.md#L50-L66) provide a comparison point for the setup sequence and SINT hold. Phase restart, handling of CSR RESET and the absence of PLL settling delay are assumptions of this model.
+
+## Guest TLB service installation
+
+PS2SDK's [InitTLBFunctions](https://ps2dev.github.io/ps2sdk/tlbfunc_8c_source.html) and [entry table](https://ps2dev.github.io/ps2sdk/tlbsrc_8c_source.html) identify the copy destination, registration sequence and service lookup. The 4 KiB tracking granularity follows the existing alarm model. The guest provides every installed byte. The direct-entry test uses an independent two-instruction return routine to check publication, execution and invalidation.
+
+## DMAC interrupt status
+
+The [EE User's Manual, DMAC interrupt conditions and D_STAT](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) specifies the paired channel and BUSERR flags, write-one semantics and INT1 equation. [PS2tek register fields](https://israpps.github.io/ps2tek/PS2/DMAC/IO.html) and [interrupt behavior](https://israpps.github.io/ps2tek/PS2/DMAC/Interrupts.html) confirm that BUSERR has no mask. [PS2SDK register addresses](https://ps2dev.github.io/ps2sdk/ee__regs_8h.html) identify D_STAT and the separate D5_CHCR.
 
 ## EE timers
 

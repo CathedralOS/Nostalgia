@@ -1,0 +1,1437 @@
+// Game Boy Advance PPU OAM / OBJ Sprite Rasterizer.
+//
+// Implements all 128 OAM entries: 4bpp/8bpp tiles, all shapes/sizes (8x8..64x64),
+// H/V flip, 1D/2D VRAM mapping, affine rotation/scaling sprites (normal and
+// double-size bounding box), OBJ Window mask, semi-transparent OBJs, priority
+// compositing, and the direct-to-framebuffer fast overlay for simple Mode 4 lines.
+
+use ppu/ppu_registers.omg as regs;
+use domains.omg as gba_domains;
+
+public machine obj_width_pixels(
+    shape: u16,
+    size: u16
+) -> u32
+    ensures result > 0u32 && result <= 64u32
+    reaches none
+{
+    let key: u16 = ((shape & 3u16) << 2u16) | (size & 3u16);
+    transition key {
+        0u16 -> 8u32,
+        1u16 -> 16u32,
+        2u16 -> 32u32,
+        3u16 -> 64u32,
+        4u16 -> 16u32,
+        5u16 -> 32u32,
+        6u16 -> 32u32,
+        7u16 -> 64u32,
+        8u16 -> 8u32,
+        9u16 -> 8u32,
+        10u16 -> 16u32,
+        11u16 -> 32u32,
+        _ -> 8u32
+    }
+}
+
+public machine obj_height_pixels(
+    shape: u16,
+    size: u16
+) -> u32
+    ensures result > 0u32 && result <= 64u32
+    reaches none
+{
+    let key: u16 = ((shape & 3u16) << 2u16) | (size & 3u16);
+    transition key {
+        0u16 -> 8u32,
+        1u16 -> 16u32,
+        2u16 -> 32u32,
+        3u16 -> 64u32,
+        4u16 -> 8u32,
+        5u16 -> 8u32,
+        6u16 -> 16u32,
+        7u16 -> 32u32,
+        8u16 -> 16u32,
+        9u16 -> 32u32,
+        10u16 -> 32u32,
+        11u16 -> 64u32,
+        _ -> 8u32
+    }
+}
+
+machine sample_obj_color_index(
+    vram: @[u8],
+    vram_tile_base: u64,
+    px: u64,
+    py: u64,
+    is_8bpp: bool8,
+    pal_bank: u64
+) -> u64
+    reaches none
+{
+    transition is_8bpp {
+        true -> read_8bpp_obj(vram, vram_tile_base, px, py),
+        false -> read_4bpp_obj(vram, vram_tile_base, px, py, pal_bank)
+    }
+
+    machine read_8bpp_obj(
+        vram: @[u8],
+        vram_tile_base: u64,
+        px: u64,
+        py: u64
+    ) -> u64
+        reaches none
+    {
+        |regs|::read_u8_safe(vram, (vram_tile_base +% (py *% 8u64)) +% px) as u64
+    }
+
+    machine read_4bpp_obj(
+        vram: @[u8],
+        vram_tile_base: u64,
+        px: u64,
+        py: u64,
+        pal_bank: u64
+    ) -> u64
+        reaches none
+    {
+        let packed: u8 = |regs|::read_u8_safe(vram, (vram_tile_base +% (py *% 4u64)) +% (px >> 1u64));
+        let nibble: u8 = match (px & 1u64) != 0u64 {
+            true -> (packed >> 4u8) & 0x0Fu8,
+            false -> packed & 0x0Fu8
+        };
+        transition nibble == 0u8 {
+            true -> 0u64,
+            false -> (pal_bank *% 16u64) +% (nibble as u64)
+        }
+    }
+}
+
+public machine rasterize_objs_to_line_buffer(
+    ppu: @|regs|::GbaPpu,
+    line_y: u32,
+    palette_ram: @[u8],
+    vram: @[u8],
+    oam: @[u8],
+    buf: @mutable |regs|::ScanlineBuffer
+)
+    reaches none
+{
+    let obj_enabled: bool8 = (ppu.dispcnt & |regs|::DISPCNT_OBJ_ENABLE) != 0u16;
+    let is_bitmap_mode: bool8 = (ppu.dispcnt & |regs|::DISPCNT_MODE_MASK) >= 3u16;
+    let is_1d: bool8 = (ppu.dispcnt & |regs|::DISPCNT_OBJ_1D_MAPPING) != 0u16;
+    let obj_mosaic_h: u32 = (((ppu.mosaic >> 8u16) & 0x000Fu16) as u32) + 1u32;
+    let obj_mosaic_v: u32 = (((ppu.mosaic >> 12u16) & 0x000Fu16) as u32) + 1u32;
+    transition obj_enabled {
+        false -> {},
+        true -> run_obj_pass(line_y, is_1d, is_bitmap_mode, obj_mosaic_h, obj_mosaic_v, palette_ram, vram, oam, buf)
+    }
+
+    machine run_obj_pass(
+        line_y: u32,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        obj_mosaic_h: u32,
+        obj_mosaic_v: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        reaches none
+    {
+        match oam.length >= 1024u64 {
+            true -> scan_oam_fast(line_y, 0u32, is_1d, is_bitmap_mode, obj_mosaic_v, palette_ram, vram, oam, buf),
+            false -> scan_oam(line_y, 0u32, is_1d, is_bitmap_mode, obj_mosaic_v, palette_ram, vram, oam, buf)
+        };
+        transition (obj_mosaic_h > 1u32) && buf.has_any_obj {
+            true -> apply_obj_h_mosaic(buf, obj_mosaic_h, 0u64, 0u32, 0u16, 0u8, 0u8, 0u8),
+            false -> {}
+        }
+    }
+
+    machine scan_oam_fast(
+        line_y: u32,
+        oam_index: u32,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        obj_mosaic_v: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires oam_index <= 128u32 && oam.length >= 1024u64
+        terminates by 128u32 - oam_index
+        reaches none
+    {
+        transition oam_index < 128u32 {
+            false -> {},
+            true -> eval_sprite_fast(line_y, oam_index, is_1d, is_bitmap_mode, obj_mosaic_v, palette_ram, vram, oam, buf)
+        }
+    }
+
+    machine eval_sprite_fast(
+        line_y: u32,
+        oam_index: u32,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        obj_mosaic_v: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires oam_index < 128u32 && oam.length >= 1024u64
+        terminates by 128u32 - oam_index
+        reaches none
+    {
+        let entry_base: u64 = (oam_index as u64) * 8u64;
+        let hi0: u8 = oam[entry_base + 1u64];
+        let obj_mode_flags: u8 = hi0 & 3u8;
+        match obj_mode_flags == 2u8 {
+            true -> {},
+            false -> {
+                let attr0: u16 = (oam[entry_base] as u16) | ((hi0 as u16) << 8u16);
+                _ = draw_active_sprite(line_y, attr0, entry_base, obj_mode_flags as u16, is_1d, is_bitmap_mode, obj_mosaic_v, palette_ram, vram, oam, buf);
+            }
+        };
+        scan_oam_fast(line_y, oam_index + 1u32, is_1d, is_bitmap_mode, obj_mosaic_v, palette_ram, vram, oam, buf);
+    }
+
+    machine apply_obj_h_mosaic(
+        buf: @mutable |regs|::ScanlineBuffer,
+        mosaic_h: u32,
+        x_pos: u64,
+        rem: u32,
+        hold_color: u16,
+        hold_prio: u8,
+        hold_semi: u8,
+        hold_valid: u8
+    )
+        requires x_pos <= 240u64 && mosaic_h > 1u32
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> step_obj_h_mosaic(buf, mosaic_h, x_pos, rem, hold_color, hold_prio, hold_semi, hold_valid)
+        }
+    }
+
+    machine step_obj_h_mosaic(
+        buf: @mutable |regs|::ScanlineBuffer,
+        mosaic_h: u32,
+        x_pos: u64,
+        rem: u32,
+        hold_color: u16,
+        hold_prio: u8,
+        hold_semi: u8,
+        hold_valid: u8
+    )
+        requires x_pos in |gba_domains|::ScreenX && mosaic_h > 1u32
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let is_start: bool8 = rem == 0u32;
+        let next_rem: u32 = match is_start {
+            true -> mosaic_h - 1u32,
+            false -> rem - 1u32
+        };
+        let next_c: u16 = match is_start {
+            true -> buf.obj_color[x_pos],
+            false -> hold_color
+        };
+        let next_p: u8 = match is_start {
+            true -> buf.obj_prio[x_pos],
+            false -> hold_prio
+        };
+        let next_s: u8 = match is_start {
+            true -> buf.obj_semi[x_pos],
+            false -> hold_semi
+        };
+        let next_v: u8 = match is_start {
+            true -> buf.obj_valid[x_pos],
+            false -> hold_valid
+        };
+        let stretch: bool8 = (!is_start) && (buf.obj_mosaic[x_pos] != 0u8);
+        match stretch {
+            true -> {
+                buf.obj_color[x_pos] = hold_color;
+                buf.obj_prio[x_pos] = hold_prio;
+                buf.obj_semi[x_pos] = hold_semi;
+                buf.obj_valid[x_pos] = hold_valid;
+            },
+            false -> {}
+        };
+        apply_obj_h_mosaic(buf, mosaic_h, x_pos + 1u64, next_rem, next_c, next_p, next_s, next_v);
+    }
+
+    // Scan OAM 0 -> 127 so lower OAM index automatically wins ties at equal priority.
+    machine scan_oam(
+        line_y: u32,
+        oam_index: u32,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        obj_mosaic_v: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires oam_index <= 128u32
+        terminates by 128u32 - oam_index
+        reaches none
+    {
+        transition oam_index < 128u32 {
+            false -> {},
+            true -> eval_sprite(line_y, oam_index, is_1d, is_bitmap_mode, obj_mosaic_v, palette_ram, vram, oam, buf)
+        }
+    }
+
+    machine eval_sprite(
+        line_y: u32,
+        oam_index: u32,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        obj_mosaic_v: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires oam_index < 128u32
+        terminates by 128u32 - oam_index
+        reaches none
+    {
+        let entry_base: u64 = (oam_index as u64) *% 8u64;
+        let attr0: u16 = |regs|::read_le_u16_safe(oam, entry_base);
+        let obj_mode_flags: u16 = (attr0 >> 8u16) & 3u16;
+        // `obj_mode_flags == 2` is disabled non-affine OBJ; skip immediately.
+        let _drawn: bool8 = match obj_mode_flags == 2u16 {
+            true -> false,
+            false -> draw_active_sprite(line_y, attr0, entry_base, obj_mode_flags, is_1d, is_bitmap_mode, obj_mosaic_v, palette_ram, vram, oam, buf)
+        };
+        scan_oam(line_y, oam_index + 1u32, is_1d, is_bitmap_mode, obj_mosaic_v, palette_ram, vram, oam, buf);
+    }
+
+    machine draw_active_sprite(
+        line_y: u32,
+        attr0: u16,
+        entry_base: u64,
+        obj_mode_flags: u16,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        obj_mosaic_v: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        reaches none
+    {
+        let gfx_mode: u16 = (attr0 >> 10u16) & 3u16;
+        transition gfx_mode == 3u16 {
+            true -> false,
+            false -> dispatch_sprite_kind(line_y, attr0, entry_base, obj_mode_flags, gfx_mode, is_1d, is_bitmap_mode, obj_mosaic_v, palette_ram, vram, oam, buf)
+        }
+    }
+
+    machine dispatch_sprite_kind(
+        line_y: u32,
+        attr0: u16,
+        entry_base: u64,
+        obj_mode_flags: u16,
+        gfx_mode: u16,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        obj_mosaic_v: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        reaches none
+    {
+        let attr1: u16 = |regs|::read_le_u16_safe(oam, entry_base +% 2u64);
+        let attr2: u16 = |regs|::read_le_u16_safe(oam, entry_base +% 4u64);
+        let shape: u16 = (attr0 >> 14u16) & 3u16;
+        let size: u16 = (attr1 >> 14u16) & 3u16;
+        let width: u32 = obj_width_pixels(shape, size);
+        let height: u32 = obj_height_pixels(shape, size);
+        let obj_mosaic: bool8 = (attr0 & 0x1000u16) != 0u16;
+        let gfx_flags: u16 = match obj_mosaic {
+            true -> gfx_mode | 4u16,
+            false -> gfx_mode
+        };
+        let eff_line_y: u32 = match obj_mosaic && (obj_mosaic_v > 1u32) {
+            true -> line_y -% (line_y % obj_mosaic_v),
+            false -> line_y
+        };
+        let is_affine: bool8 = (obj_mode_flags & 1u16) != 0u16;
+        transition is_affine {
+            false -> draw_regular_obj(eff_line_y, width, height, attr0, attr1, attr2, gfx_flags, is_1d, is_bitmap_mode, palette_ram, vram, buf),
+            true ->
+                draw_affine_obj(
+                    eff_line_y,
+                    width,
+                    height,
+                    (obj_mode_flags & 2u16) != 0u16,
+                    attr0,
+                    attr1,
+                    attr2,
+                    gfx_flags,
+                    is_1d,
+                    is_bitmap_mode,
+                    palette_ram,
+                    vram,
+                    oam,
+                    buf
+                )
+        }
+    }
+
+    machine commit_obj_pixel(
+        buf: @mutable |regs|::ScanlineBuffer,
+        screen_x: u64,
+        palette_ram: @[u8],
+        pal_offset: u64,
+        prio: u8,
+        gfx_mode: u16
+    )
+        requires screen_x < 240u64
+        reaches none
+    {
+        let mode_only: u16 = gfx_mode & 3u16;
+        let is_mosaic: u8 = match (gfx_mode & 4u16) != 0u16 {
+            true -> 1u8,
+            false -> 0u8
+        };
+        transition mode_only == 2u16 {
+            true -> mark_objwin(buf, screen_x),
+            false -> maybe_store_obj(buf, screen_x, palette_ram, pal_offset, prio, mode_only == 1u16, is_mosaic)
+        }
+
+        machine mark_objwin(
+            buf: @mutable |regs|::ScanlineBuffer,
+            screen_x: u64
+        )
+            requires screen_x < 240u64
+            reaches none
+        {
+            buf.obj_win[screen_x] = 1u8;
+        }
+
+        machine maybe_store_obj(
+            buf: @mutable |regs|::ScanlineBuffer,
+            screen_x: u64,
+            palette_ram: @[u8],
+            pal_offset: u64,
+            prio: u8,
+            is_semi: bool8,
+            is_mosaic: u8
+        )
+            requires screen_x < 240u64
+            reaches none
+        {
+            let should_write: bool8 = (buf.obj_valid[screen_x] == 0u8) || (prio < buf.obj_prio[screen_x]);
+            transition should_write {
+                false -> {},
+                true -> store_obj(buf, screen_x, palette_ram, pal_offset, prio, is_semi, is_mosaic)
+            }
+        }
+
+        machine store_obj(
+            buf: @mutable |regs|::ScanlineBuffer,
+            screen_x: u64,
+            palette_ram: @[u8],
+            pal_offset: u64,
+            prio: u8,
+            is_semi: bool8,
+            is_mosaic: u8
+        )
+            requires screen_x < 240u64
+            reaches none
+        {
+            let color: u16 = |regs|::read_le_u16_safe(palette_ram, 0x200u64 +% (pal_offset *% 2u64)) & 0x7FFFu16;
+            buf.obj_color[screen_x] = color;
+            buf.obj_prio[screen_x] = prio;
+            let semi_flag: u8 = match is_semi {
+                true -> 1u8,
+                false -> 0u8
+            };
+            buf.obj_semi[screen_x] = semi_flag;
+            buf.obj_valid[screen_x] = 1u8;
+            buf.obj_mosaic[screen_x] = is_mosaic;
+            buf.has_any_obj = true;
+            buf.has_semi_obj = buf.has_semi_obj || is_semi;
+            buf.obj_prio_mask = buf.obj_prio_mask | (1u8 <<% (prio & 3u8));
+        }
+    }
+
+    machine draw_regular_obj(
+        line_y: u32,
+        width: u32,
+        height: u32,
+        attr0: u16,
+        attr1: u16,
+        attr2: u16,
+        gfx_mode: u16,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        requires width <= 64u32 && height <= 64u32
+        reaches none
+    {
+        let raw_y: u32 = (attr0 & 0x00FFu16) as u32;
+        let local_y: u32 = (line_y -% raw_y) & 0xFFu32;
+        transition local_y < height {
+            false -> false,
+            true -> draw_regular_row(local_y, width, height, attr0, attr1, attr2, gfx_mode, is_1d, is_bitmap_mode, palette_ram, vram, buf)
+        }
+    }
+
+    machine draw_regular_row(
+        local_y: u32,
+        width: u32,
+        height: u32,
+        attr0: u16,
+        attr1: u16,
+        attr2: u16,
+        gfx_mode: u16,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        requires width <= 64u32 && local_y < height
+        reaches none
+    {
+        let raw_x: u32 = (attr1 & 0x01FFu16) as u32;
+        let hflip: bool8 = (attr1 & 0x1000u16) != 0u16;
+        let vflip: bool8 = (attr1 & 0x2000u16) != 0u16;
+        let is_8bpp: bool8 = (attr0 & 0x2000u16) != 0u16;
+        let raw_tile: u32 = (attr2 & 0x03FFu16) as u32;
+        let base_tile: u32 = match is_8bpp && (!is_1d) {
+            true -> raw_tile & 0x03FEu32,
+            false -> raw_tile
+        };
+        let prio: u8 = ((attr2 >> 10u16) & 3u16) as u8;
+        let pal_bank: u64 = ((attr2 >> 12u16) & 0x0Fu16) as u64;
+        let sample_y: u32 = match vflip {
+            true -> (height - 1u32) - local_y,
+            false -> local_y
+        };
+        let tile_row: u32 = sample_y >> 3u32;
+        let py: u64 = (sample_y & 7u32) as u64;
+        let tiles_per_row: u32 = match is_1d {
+            true -> width >> 3u32,
+            false ->
+                match is_8bpp {
+                    true -> 16u32,
+                    false -> 32u32
+                }
+        };
+        let tile_step: u32 = match is_8bpp {
+            true -> 2u32,
+            false -> 1u32
+        };
+        let row_tile_base: u32 = base_tile +% ((tile_row *% tiles_per_row) *% tile_step);
+        draw_reg_px(raw_x, width, hflip, is_8bpp, is_bitmap_mode, row_tile_base, tile_step, py, prio, pal_bank, gfx_mode, 0u32, palette_ram, vram, buf);
+        true
+    }
+
+    machine draw_reg_px(
+        raw_x: u32,
+        width: u32,
+        hflip: bool8,
+        is_8bpp: bool8,
+        is_bitmap_mode: bool8,
+        row_tile_base: u32,
+        tile_step: u32,
+        py: u64,
+        prio: u8,
+        pal_bank: u64,
+        gfx_mode: u16,
+        local_x: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires local_x <= width && width <= 64u32
+        terminates by width - local_x
+        reaches none
+    {
+        transition local_x < width {
+            false -> {},
+            true ->
+                plot_reg_px(
+                    raw_x,
+                    width,
+                    hflip,
+                    is_8bpp,
+                    is_bitmap_mode,
+                    row_tile_base,
+                    tile_step,
+                    py,
+                    prio,
+                    pal_bank,
+                    gfx_mode,
+                    local_x,
+                    palette_ram,
+                    vram,
+                    buf
+                )
+        }
+    }
+
+    machine plot_reg_px(
+        raw_x: u32,
+        width: u32,
+        hflip: bool8,
+        is_8bpp: bool8,
+        is_bitmap_mode: bool8,
+        row_tile_base: u32,
+        tile_step: u32,
+        py: u64,
+        prio: u8,
+        pal_bank: u64,
+        gfx_mode: u16,
+        local_x: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires local_x < width && width <= 64u32
+        terminates by width - local_x
+        reaches none
+    {
+        let screen_x: u32 = (raw_x +% local_x) & 0x1FFu32;
+        let _done: bool8 = match screen_x < |regs|::GBA_SCREEN_WIDTH {
+            true ->
+                sample_and_commit_reg(
+                    screen_x as u64,
+                    width,
+                    local_x,
+                    hflip,
+                    is_8bpp,
+                    is_bitmap_mode,
+                    row_tile_base,
+                    tile_step,
+                    py,
+                    prio,
+                    pal_bank,
+                    gfx_mode,
+                    palette_ram,
+                    vram,
+                    buf
+                ),
+            false -> false
+        };
+        draw_reg_px(
+            raw_x,
+            width,
+            hflip,
+            is_8bpp,
+            is_bitmap_mode,
+            row_tile_base,
+            tile_step,
+            py,
+            prio,
+            pal_bank,
+            gfx_mode,
+            local_x + 1u32,
+            palette_ram,
+            vram,
+            buf
+        );
+    }
+
+    machine sample_and_commit_reg(
+        screen_x: u64,
+        width: u32,
+        local_x: u32,
+        hflip: bool8,
+        is_8bpp: bool8,
+        is_bitmap_mode: bool8,
+        row_tile_base: u32,
+        tile_step: u32,
+        py: u64,
+        prio: u8,
+        pal_bank: u64,
+        gfx_mode: u16,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        requires screen_x < 240u64 && local_x < width
+        reaches none
+    {
+        let sample_x: u32 = match hflip {
+            true -> (width - 1u32) - local_x,
+            false -> local_x
+        };
+        let tile_col: u32 = sample_x >> 3u32;
+        let tile_index: u32 = (row_tile_base +% (tile_col *% tile_step)) & 0x3FFu32;
+        let bitmap_blocked: bool8 = is_bitmap_mode && (tile_index < 512u32);
+        transition bitmap_blocked {
+            true -> false,
+            false -> finish_reg_sample(screen_x, tile_index, (sample_x & 7u32) as u64, py, is_8bpp, pal_bank, prio, gfx_mode, palette_ram, vram, buf)
+        }
+    }
+
+    machine finish_reg_sample(
+        screen_x: u64,
+        tile_index: u32,
+        px: u64,
+        py: u64,
+        is_8bpp: bool8,
+        pal_bank: u64,
+        prio: u8,
+        gfx_mode: u16,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        requires screen_x < 240u64
+        reaches none
+    {
+        let vram_tile_base: u64 = 0x10000u64 +% ((tile_index as u64) *% 32u64);
+        let pal_offset: u64 = sample_obj_color_index(vram, vram_tile_base, px, py, is_8bpp, pal_bank);
+        transition pal_offset == 0u64 {
+            true -> false,
+            false -> do_commit(buf, screen_x, palette_ram, pal_offset, prio, gfx_mode)
+        }
+
+        machine do_commit(
+            buf: @mutable |regs|::ScanlineBuffer,
+            screen_x: u64,
+            palette_ram: @[u8],
+            pal_offset: u64,
+            prio: u8,
+            gfx_mode: u16
+        ) -> bool8
+            requires screen_x < 240u64
+            reaches none
+        {
+            commit_obj_pixel(buf, screen_x, palette_ram, pal_offset, prio, gfx_mode);
+            true
+        }
+    }
+
+    machine draw_affine_obj(
+        line_y: u32,
+        width: u32,
+        height: u32,
+        double_size: bool8,
+        attr0: u16,
+        attr1: u16,
+        attr2: u16,
+        gfx_mode: u16,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        requires width <= 64u32 && height <= 64u32
+        reaches none
+    {
+        let bound_w: u32 = match double_size {
+            true -> width *% 2u32,
+            false -> width
+        };
+        let bound_h: u32 = match double_size {
+            true -> height *% 2u32,
+            false -> height
+        };
+        let raw_y: u32 = (attr0 & 0x00FFu16) as u32;
+        let local_y: u32 = (line_y -% raw_y) & 0xFFu32;
+        transition local_y < bound_h {
+            false -> false,
+            true -> draw_affine_row(local_y, width, height, bound_w, bound_h, attr0, attr1, attr2, gfx_mode, is_1d, is_bitmap_mode, palette_ram, vram, oam, buf)
+        }
+    }
+
+    machine draw_affine_row(
+        local_y: u32,
+        width: u32,
+        height: u32,
+        bound_w: u32,
+        bound_h: u32,
+        attr0: u16,
+        attr1: u16,
+        attr2: u16,
+        gfx_mode: u16,
+        is_1d: bool8,
+        is_bitmap_mode: bool8,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        requires bound_w <= 128u32 && width <= 64u32 && height <= 64u32
+        reaches none
+    {
+        let raw_x: u32 = (attr1 & 0x01FFu16) as u32;
+        let param_group: u64 = ((attr1 >> 9u16) & 0x1Fu16) as u64;
+        let mat_base: u64 = param_group *% 32u64;
+        let pa: i32 = |regs|::u16_as_signed_i32(|regs|::read_le_u16_safe(oam, mat_base +% 6u64));
+        let pb: i32 = |regs|::u16_as_signed_i32(|regs|::read_le_u16_safe(oam, mat_base +% 14u64));
+        let pc: i32 = |regs|::u16_as_signed_i32(|regs|::read_le_u16_safe(oam, mat_base +% 22u64));
+        let pd: i32 = |regs|::u16_as_signed_i32(|regs|::read_le_u16_safe(oam, mat_base +% 30u64));
+        let half_bw: i32 = (bound_w >> 1u32) as i32;
+        let half_bh: i32 = (bound_h >> 1u32) as i32;
+        let dy: i32 = ((local_y & 0xFFu32) as i32) -% half_bh;
+        let start_dx: i32 = 0i32 -% half_bw;
+        let start_tx: i32 = (((width >> 1u32) as i32) <<% 8i32) +% ((pa *% start_dx) +% (pb *% dy));
+        let start_ty: i32 = (((height >> 1u32) as i32) <<% 8i32) +% ((pc *% start_dx) +% (pd *% dy));
+        let is_8bpp: bool8 = (attr0 & 0x2000u16) != 0u16;
+        let raw_tile: u32 = (attr2 & 0x03FFu16) as u32;
+        let base_tile: u32 = match is_8bpp && (!is_1d) {
+            true -> raw_tile & 0x03FEu32,
+            false -> raw_tile
+        };
+        let prio: u8 = ((attr2 >> 10u16) & 3u16) as u8;
+        let pal_bank: u64 = ((attr2 >> 12u16) & 0x0Fu16) as u64;
+        let tiles_per_row: u32 = match is_1d {
+            true -> width >> 3u32,
+            false ->
+                match is_8bpp {
+                    true -> 16u32,
+                    false -> 32u32
+                }
+        };
+        let tile_step: u32 = match is_8bpp {
+            true -> 2u32,
+            false -> 1u32
+        };
+        draw_aff_px(
+            raw_x,
+            width,
+            height,
+            bound_w,
+            pa,
+            pc,
+            start_tx,
+            start_ty,
+            is_8bpp,
+            is_bitmap_mode,
+            base_tile,
+            tiles_per_row,
+            tile_step,
+            prio,
+            pal_bank,
+            gfx_mode,
+            0u32,
+            palette_ram,
+            vram,
+            buf
+        );
+        true
+    }
+
+    machine draw_aff_px(
+        raw_x: u32,
+        width: u32,
+        height: u32,
+        bound_w: u32,
+        pa: i32,
+        pc: i32,
+        cur_tx: i32,
+        cur_ty: i32,
+        is_8bpp: bool8,
+        is_bitmap_mode: bool8,
+        base_tile: u32,
+        tiles_per_row: u32,
+        tile_step: u32,
+        prio: u8,
+        pal_bank: u64,
+        gfx_mode: u16,
+        local_x: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires local_x <= bound_w && bound_w <= 128u32
+        terminates by bound_w - local_x
+        reaches none
+    {
+        transition local_x < bound_w {
+            false -> {},
+            true ->
+                plot_aff_px(
+                    raw_x,
+                    width,
+                    height,
+                    bound_w,
+                    pa,
+                    pc,
+                    cur_tx,
+                    cur_ty,
+                    is_8bpp,
+                    is_bitmap_mode,
+                    base_tile,
+                    tiles_per_row,
+                    tile_step,
+                    prio,
+                    pal_bank,
+                    gfx_mode,
+                    local_x,
+                    palette_ram,
+                    vram,
+                    buf
+                )
+        }
+    }
+
+    machine plot_aff_px(
+        raw_x: u32,
+        width: u32,
+        height: u32,
+        bound_w: u32,
+        pa: i32,
+        pc: i32,
+        cur_tx: i32,
+        cur_ty: i32,
+        is_8bpp: bool8,
+        is_bitmap_mode: bool8,
+        base_tile: u32,
+        tiles_per_row: u32,
+        tile_step: u32,
+        prio: u8,
+        pal_bank: u64,
+        gfx_mode: u16,
+        local_x: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    )
+        requires local_x < bound_w && bound_w <= 128u32
+        terminates by bound_w - local_x
+        reaches none
+    {
+        let screen_x: u32 = (raw_x +% local_x) & 0x1FFu32;
+        let tex_x: i32 = cur_tx >> 8i32;
+        let tex_y: i32 = cur_ty >> 8i32;
+        let in_bounds: bool8 = (screen_x < |regs|::GBA_SCREEN_WIDTH) && (tex_x >= 0i32) && (tex_y >= 0i32) && ((tex_x as u32) < width) && ((tex_y as u32) < height);
+        let _plotted: bool8 = match in_bounds {
+            true ->
+                sample_aff_obj(
+                    screen_x as u64,
+                    tex_x as u32,
+                    tex_y as u32,
+                    is_8bpp,
+                    is_bitmap_mode,
+                    base_tile,
+                    tiles_per_row,
+                    tile_step,
+                    prio,
+                    pal_bank,
+                    gfx_mode,
+                    palette_ram,
+                    vram,
+                    buf
+                ),
+            false -> false
+        };
+        draw_aff_px(
+            raw_x,
+            width,
+            height,
+            bound_w,
+            pa,
+            pc,
+            cur_tx +% pa,
+            cur_ty +% pc,
+            is_8bpp,
+            is_bitmap_mode,
+            base_tile,
+            tiles_per_row,
+            tile_step,
+            prio,
+            pal_bank,
+            gfx_mode,
+            local_x + 1u32,
+            palette_ram,
+            vram,
+            buf
+        );
+    }
+
+    machine sample_aff_obj(
+        screen_x: u64,
+        tex_x: u32,
+        tex_y: u32,
+        is_8bpp: bool8,
+        is_bitmap_mode: bool8,
+        base_tile: u32,
+        tiles_per_row: u32,
+        tile_step: u32,
+        prio: u8,
+        pal_bank: u64,
+        gfx_mode: u16,
+        palette_ram: @[u8],
+        vram: @[u8],
+        buf: @mutable |regs|::ScanlineBuffer
+    ) -> bool8
+        requires screen_x < 240u64
+        reaches none
+    {
+        let tile_col: u32 = tex_x >> 3u32;
+        let tile_row: u32 = tex_y >> 3u32;
+        let tile_index: u32 = ((base_tile +% ((tile_row *% tiles_per_row) *% tile_step)) +% (tile_col *% tile_step)) & 0x3FFu32;
+        let bitmap_blocked: bool8 = is_bitmap_mode && (tile_index < 512u32);
+        transition bitmap_blocked {
+            true -> false,
+            false ->
+                finish_reg_sample(screen_x, tile_index, (tex_x & 7u32) as u64, (tex_y & 7u32) as u64, is_8bpp, pal_bank, prio, gfx_mode, palette_ram, vram, buf)
+        }
+    }
+}
+
+// Composite OBJ pixels matching `target_prio` into the front-to-back ScanlineBuffer.
+public machine composite_obj_priority(
+    buf: @mutable |regs|::ScanlineBuffer,
+    target_prio: u8
+)
+    reaches none
+{
+    let prio_bit: u8 = 1u8 <<% (target_prio & 3u8);
+    transition buf.has_any_obj && ((buf.obj_prio_mask & prio_bit) != 0u8) {
+        false -> {},
+        true -> step_x(buf, target_prio, 0u64)
+    }
+
+    machine step_x(
+        buf: @mutable |regs|::ScanlineBuffer,
+        target_prio: u8,
+        x_pos: u64
+    )
+        requires x_pos <= 240u64
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        transition x_pos < 240u64 {
+            false -> {},
+            true -> check_x(buf, target_prio, x_pos)
+        }
+    }
+
+    machine check_x(
+        buf: @mutable |regs|::ScanlineBuffer,
+        target_prio: u8,
+        x_pos: u64
+    )
+        requires x_pos in |gba_domains|::ScreenX
+        terminates by 240u64 - x_pos
+        reaches none
+    {
+        let visible: bool8 = (buf.obj_valid[x_pos] != 0u8) && (buf.obj_prio[x_pos] == target_prio) && ((buf.win_mask[x_pos] & 0x10u8) != 0u8);
+        let _pushed: bool8 = match visible {
+            true -> push_obj(buf, x_pos),
+            false -> false
+        };
+        step_x(buf, target_prio, x_pos + 1u64);
+    }
+
+    machine push_obj(
+        buf: @mutable |regs|::ScanlineBuffer,
+        x_pos: u64
+    ) -> bool8
+        requires x_pos in |gba_domains|::ScreenX
+        reaches none
+    {
+        |regs|::push_layer_pixel(buf, x_pos, buf.obj_color[x_pos], |regs|::LAYER_OBJ, buf.obj_semi[x_pos]);
+        true
+    }
+}
+
+// Classify OAM entries intersecting `line_y` for Mode 4 direct fast path:
+//   0 = no active sprites intersect `line_y`
+//   1 = only regular, non-semi-transparent sprites with `prio <= bg2_prio`
+//   2 = complex sprite present (affine, semi-transparent, OBJ window, or `prio > bg2_prio`)
+public machine classify_oam_for_mode4(
+    line_y: u32,
+    bg2_prio: u8,
+    oam: @[u8]
+) -> u8
+    reaches none
+{
+    transition oam.length >= 1024u64 {
+        false -> 2u8,
+        true -> scan_oam_fast(line_y, bg2_prio, oam, 0u64, 0u8)
+    }
+
+    machine scan_oam_fast(
+        line_y: u32,
+        bg2_prio: u8,
+        oam: @[u8],
+        idx: u64,
+        best_class: u8
+    ) -> u8
+        requires oam.length >= 1024u64 && idx <= 128u64
+        terminates by 128u64 - idx
+        reaches none
+    {
+        transition idx < 128u64 {
+            false -> best_class,
+            true -> check_one(line_y, bg2_prio, oam, idx, best_class)
+        }
+    }
+
+    machine check_one(
+        line_y: u32,
+        bg2_prio: u8,
+        oam: @[u8],
+        idx: u64,
+        best_class: u8
+    ) -> u8
+        requires oam.length >= 1024u64 && idx < 128u64
+        terminates by 128u64 - idx
+        reaches none
+    {
+        let base: u64 = idx * 8u64;
+        let attr0_hi: u8 = oam[base + 1u64];
+        let mode_bits: u8 = attr0_hi & 3u8;
+        transition mode_bits == 2u8 {
+            true -> scan_oam_fast(line_y, bg2_prio, oam, idx + 1u64, best_class),
+            false -> check_y_bounds(line_y, bg2_prio, oam, idx, base, attr0_hi, mode_bits, best_class)
+        }
+    }
+
+    machine check_y_bounds(
+        line_y: u32,
+        bg2_prio: u8,
+        oam: @[u8],
+        idx: u64,
+        base: u64,
+        attr0_hi: u8,
+        mode_bits: u8,
+        best_class: u8
+    ) -> u8
+        requires oam.length >= 1024u64 && idx < 128u64 && base == idx * 8u64
+        terminates by 128u64 - idx
+        reaches none
+    {
+        let raw_y: u32 = oam[base] as u32;
+        let shape: u16 = ((attr0_hi >> 6u8) & 3u8) as u16;
+        let size: u16 = ((oam[base + 3u64] >> 6u8) & 3u8) as u16;
+        let base_h: u32 = obj_height_pixels(shape, size);
+        let bound_h: u32 = match mode_bits == 3u8 {
+            true -> base_h *% 2u32,
+            false -> base_h
+        };
+        let local_y: u32 = (line_y -% raw_y) & 0xFFu32;
+        transition local_y < bound_h {
+            false -> scan_oam_fast(line_y, bg2_prio, oam, idx + 1u64, best_class),
+            true -> classify_hit(line_y, bg2_prio, oam, idx, base, attr0_hi, mode_bits)
+        }
+    }
+
+    machine classify_hit(
+        line_y: u32,
+        bg2_prio: u8,
+        oam: @[u8],
+        idx: u64,
+        base: u64,
+        attr0_hi: u8,
+        mode_bits: u8
+    ) -> u8
+        requires oam.length >= 1024u64 && idx < 128u64 && base == idx * 8u64
+        terminates by 128u64 - idx
+        reaches none
+    {
+        let gfx_mode: u8 = (attr0_hi >> 2u8) & 3u8;
+        let prio: u8 = (oam[base + 5u64] >> 2u8) & 3u8;
+        let is_complex: bool8 = (mode_bits != 0u8) || (gfx_mode != 0u8) || (prio > bg2_prio);
+        transition is_complex {
+            true -> 2u8,
+            false -> scan_oam_fast(line_y, bg2_prio, oam, idx + 1u64, 1u8)
+        }
+    }
+}
+
+// Fast direct-to-framebuffer regular OBJ overlay for Mode 4 lines with no
+// windows, no SFX, and no affine/semi-transparent/behind-BG2 sprites.
+public machine render_simple_objs_direct(
+    ppu: @|regs|::GbaPpu,
+    line_y: u32,
+    palette_ram: @[u8],
+    vram: @[u8],
+    oam: @[u8],
+    framebuffer: @mutable [u16]
+)
+    reaches none
+{
+    let is_1d: bool8 = (ppu.dispcnt & |regs|::DISPCNT_OBJ_1D_MAPPING) != 0u16;
+    let fb_row_base: u64 = (line_y as u64) *% 240u64;
+    // Draw priority 3 -> 0, and within each priority draw OAM 127 -> 0.
+    draw_prio_direct(line_y, 3u8, is_1d, fb_row_base, palette_ram, vram, oam, framebuffer);
+    draw_prio_direct(line_y, 2u8, is_1d, fb_row_base, palette_ram, vram, oam, framebuffer);
+    draw_prio_direct(line_y, 1u8, is_1d, fb_row_base, palette_ram, vram, oam, framebuffer);
+    draw_prio_direct(line_y, 0u8, is_1d, fb_row_base, palette_ram, vram, oam, framebuffer);
+
+    machine draw_prio_direct(
+        line_y: u32,
+        target_prio: u8,
+        is_1d: bool8,
+        fb_row_base: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        framebuffer: @mutable [u16]
+    )
+        reaches none
+    {
+        transition oam.length >= 1024u64 {
+            false -> {},
+            true -> scan_rev(line_y, target_prio, 128u64, is_1d, fb_row_base, palette_ram, vram, oam, framebuffer)
+        }
+    }
+
+    machine scan_rev(
+        line_y: u32,
+        target_prio: u8,
+        remaining: u64,
+        is_1d: bool8,
+        fb_row_base: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        framebuffer: @mutable [u16]
+    )
+        requires oam.length >= 1024u64 && remaining <= 128u64
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> {},
+            false -> check_sprite(line_y, target_prio, remaining - 1u64, is_1d, fb_row_base, palette_ram, vram, oam, framebuffer)
+        }
+    }
+
+    machine check_sprite(
+        line_y: u32,
+        target_prio: u8,
+        idx: u64,
+        is_1d: bool8,
+        fb_row_base: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        framebuffer: @mutable [u16]
+    )
+        requires oam.length >= 1024u64 && idx < 128u64
+        terminates by idx + 1u64
+        reaches none
+    {
+        let base: u64 = idx * 8u64;
+        let attr0_hi: u8 = oam[base + 1u64];
+        let prio: u8 = (oam[base + 5u64] >> 2u8) & 3u8;
+        let eligible: bool8 = ((attr0_hi & 3u8) == 0u8) && (prio == target_prio);
+        let _d: bool8 = match eligible {
+            true -> draw_one_direct(line_y, base, attr0_hi, is_1d, fb_row_base, palette_ram, vram, oam, framebuffer),
+            false -> false
+        };
+        scan_rev(line_y, target_prio, idx, is_1d, fb_row_base, palette_ram, vram, oam, framebuffer);
+    }
+
+    machine draw_one_direct(
+        line_y: u32,
+        base: u64,
+        attr0_hi: u8,
+        is_1d: bool8,
+        fb_row_base: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        oam: @[u8],
+        framebuffer: @mutable [u16]
+    ) -> bool8
+        requires oam.length >= 1024u64 && base <= 1016u64
+        reaches none
+    {
+        let raw_y: u32 = oam[base] as u32;
+        let shape: u16 = ((attr0_hi >> 6u8) & 3u8) as u16;
+        let attr1: u16 = (oam[base + 2u64] as u16) | ((oam[base + 3u64] as u16) << 8u16);
+        let size: u16 = (attr1 >> 14u16) & 3u16;
+        let height: u32 = obj_height_pixels(shape, size);
+        let local_y: u32 = (line_y -% raw_y) & 0xFFu32;
+        let width: u32 = obj_width_pixels(shape, size);
+        let attr2: u16 = (oam[base + 4u64] as u16) | ((oam[base + 5u64] as u16) << 8u16);
+        transition local_y < height {
+            false -> false,
+            true -> draw_row_direct(local_y, width, height, attr0_hi, attr1, attr2, is_1d, fb_row_base, palette_ram, vram, framebuffer)
+        }
+    }
+
+    machine draw_row_direct(
+        local_y: u32,
+        width: u32,
+        height: u32,
+        attr0_hi: u8,
+        attr1: u16,
+        attr2: u16,
+        is_1d: bool8,
+        fb_row_base: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        framebuffer: @mutable [u16]
+    ) -> bool8
+        requires width <= 64u32 && local_y < height
+        reaches none
+    {
+        let raw_x: u32 = (attr1 & 0x01FFu16) as u32;
+        let hflip: bool8 = (attr1 & 0x1000u16) != 0u16;
+        let vflip: bool8 = (attr1 & 0x2000u16) != 0u16;
+        let is_8bpp: bool8 = (attr0_hi & 0x20u8) != 0u8;
+        let raw_tile: u32 = (attr2 & 0x03FFu16) as u32;
+        let base_tile: u32 = match is_8bpp && (!is_1d) {
+            true -> raw_tile & 0x03FEu32,
+            false -> raw_tile
+        };
+        let pal_bank: u64 = ((attr2 >> 12u16) & 0x0Fu16) as u64;
+        let sample_y: u32 = match vflip {
+            true -> (height - 1u32) - local_y,
+            false -> local_y
+        };
+        let tile_row: u32 = sample_y >> 3u32;
+        let py: u64 = (sample_y & 7u32) as u64;
+        let tiles_per_row: u32 = match is_1d {
+            true -> width >> 3u32,
+            false ->
+                match is_8bpp {
+                    true -> 16u32,
+                    false -> 32u32
+                }
+        };
+        let tile_step: u32 = match is_8bpp {
+            true -> 2u32,
+            false -> 1u32
+        };
+        let row_tile_base: u32 = base_tile +% ((tile_row *% tiles_per_row) *% tile_step);
+        px_loop(raw_x, width, hflip, is_8bpp, row_tile_base, tile_step, py, pal_bank, fb_row_base, 0u32, palette_ram, vram, framebuffer);
+        true
+    }
+
+    machine px_loop(
+        raw_x: u32,
+        width: u32,
+        hflip: bool8,
+        is_8bpp: bool8,
+        row_tile_base: u32,
+        tile_step: u32,
+        py: u64,
+        pal_bank: u64,
+        fb_row_base: u64,
+        local_x: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        framebuffer: @mutable [u16]
+    )
+        requires local_x <= width && width <= 64u32
+        terminates by width - local_x
+        reaches none
+    {
+        transition local_x < width {
+            false -> {},
+            true -> plot_px(raw_x, width, hflip, is_8bpp, row_tile_base, tile_step, py, pal_bank, fb_row_base, local_x, palette_ram, vram, framebuffer)
+        }
+    }
+
+    machine plot_px(
+        raw_x: u32,
+        width: u32,
+        hflip: bool8,
+        is_8bpp: bool8,
+        row_tile_base: u32,
+        tile_step: u32,
+        py: u64,
+        pal_bank: u64,
+        fb_row_base: u64,
+        local_x: u32,
+        palette_ram: @[u8],
+        vram: @[u8],
+        framebuffer: @mutable [u16]
+    )
+        requires local_x < width && width <= 64u32
+        terminates by width - local_x
+        reaches none
+    {
+        let screen_x: u32 = (raw_x +% local_x) & 0x1FFu32;
+        let _w: bool8 = match screen_x < |regs|::GBA_SCREEN_WIDTH {
+            true ->
+                put_direct_obj_px(screen_x, width, local_x, hflip, is_8bpp, row_tile_base, tile_step, py, pal_bank, fb_row_base, palette_ram, vram, framebuffer),
+            false -> false
+        };
+        px_loop(raw_x, width, hflip, is_8bpp, row_tile_base, tile_step, py, pal_bank, fb_row_base, local_x + 1u32, palette_ram, vram, framebuffer);
+    }
+
+    machine put_direct_obj_px(
+        screen_x: u32,
+        width: u32,
+        local_x: u32,
+        hflip: bool8,
+        is_8bpp: bool8,
+        row_tile_base: u32,
+        tile_step: u32,
+        py: u64,
+        pal_bank: u64,
+        fb_row_base: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        framebuffer: @mutable [u16]
+    ) -> bool8
+        requires local_x < width
+        reaches none
+    {
+        let sample_x: u32 = match hflip {
+            true -> (width - 1u32) - local_x,
+            false -> local_x
+        };
+        let tile_index: u32 = (row_tile_base +% ((sample_x >> 3u32) *% tile_step)) & 0x3FFu32;
+        // Bitmap modes (3-5) only allow OBJ tile indices >= 512.
+        transition tile_index < 512u32 {
+            true -> false,
+            false -> sample_and_store(screen_x, tile_index, (sample_x & 7u32) as u64, py, is_8bpp, pal_bank, fb_row_base, palette_ram, vram, framebuffer)
+        }
+    }
+
+    machine sample_and_store(
+        screen_x: u32,
+        tile_index: u32,
+        px: u64,
+        py: u64,
+        is_8bpp: bool8,
+        pal_bank: u64,
+        fb_row_base: u64,
+        palette_ram: @[u8],
+        vram: @[u8],
+        framebuffer: @mutable [u16]
+    ) -> bool8
+        reaches none
+    {
+        let vram_tile_base: u64 = 0x10000u64 +% ((tile_index as u64) *% 32u64);
+        let pal_offset: u64 = sample_obj_color_index(vram, vram_tile_base, px, py, is_8bpp, pal_bank);
+        transition pal_offset == 0u64 {
+            true -> false,
+            false -> write_direct_color(framebuffer, palette_ram, fb_row_base +% (screen_x as u64), pal_offset)
+        }
+    }
+
+    machine write_direct_color(
+        framebuffer: @mutable [u16],
+        palette_ram: @[u8],
+        pixel_index: u64,
+        pal_offset: u64
+    ) -> bool8
+        reaches none
+    {
+        let color: u16 = |regs|::read_le_u16_safe(palette_ram, 0x200u64 +% (pal_offset *% 2u64)) & 0x7FFFu16;
+        |regs|::write_pixel_safe(framebuffer, pixel_index, color);
+        true
+    }
+}

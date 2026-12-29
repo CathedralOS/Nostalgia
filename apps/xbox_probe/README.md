@@ -1,11 +1,14 @@
 # Original Xbox preload, homebrew and reset probe
 
-Build from the repository root with sibling Silicon available. Pass one extracted XISO whose game partition begins at offset zero.
+Build from the repository root with sibling Silicon available. Pass an extracted XISO whose game partition begins at offset zero.
 
 ```powershell
 omega build --offline --compare-tests --build-dir build/xbox-probe apps/xbox_probe/build.omg
 build/xbox-probe/omega-program.exe 'path/to/game.iso'
+build/xbox-probe/omega-program.exe --split 'path/to/game.1.iso' 'path/to/game.2.iso'
 ```
+
+Use `--split` for exactly two nonempty parts of the same partition in order. The reader uses the first file's length as the boundary and resolves descriptor, root table and executable reads across it. It neither scans for siblings nor joins the files on disk. Preloading validates only the ranges read. It cannot establish that the remaining assets are intact.
 
 The probe opens the image read-only. It reads one volume descriptor, up to 4 MiB of root directory data and up to 64 MiB for `default.xbe`. It frees the directory buffer before reading the payload. The [shared reader](../../media/probe_io/xiso.omg) uses 64-bit offsets and reads in chunks of at most 64 KiB. It also powers the [header-only inspector](../../media/xbox/README.md).
 
@@ -34,6 +37,21 @@ pixel0=4294934528 pixel1=4278223103
 
 At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 16. Each budget unit is one Silicon step. A repeated string instruction may take several steps to retire. Diagnostics show the final PC, ESP, EAX, display start and retirement count. For faults they include the address, vector, port or opcode when Silicon provides it. A halt alone makes no claim about gameplay, successful initialization or picture accuracy.
 
+## Guest-programmed scanout
+
+Use binary stdout redirection, for example in PowerShell 7.4 or later. The first command runs a built-in [x86 color bars guest](bars.omg). The second accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
+
+~~~powershell
+build/xbox-probe/omega-program.exe --bars 400000 > build/xbox-bars.ppm
+build/xbox-probe/omega-program.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
+~~~
+
+The guest programs the [CRTC, pixel format and framebuffer address](../../consoles/xbox/README.md#linear-display-reads). It uses repeated x86 stores into the high RAM alias to draw eight fading bars at 640×480 with 16 bytes of padding per row. The host verifies the mode and all 307,200 pixels against an independent RGB calculation before emitting the picture. The app tests also replay the same instructions on an 8×4 image and check the pixels, padding, step count and display phase.
+
+The full guest reaches HLT at 335,064 steps and 31,704 retired instructions. Each repeated store takes one step per pixel. At one fewer step the probe exits with code 16 and writes no pixels. The complete PPM is 921,615 bytes including its header.
+
+Both commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. Only `--bars` applies the pattern check. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. This tests CPU drawing and linear scanout. It requires no 3D engine, kernel or firmware.
+
 ## Firmware reset
 
 ```powershell
@@ -41,6 +59,8 @@ build/xbox-probe/omega-program.exe --reset 'path/to/flash.bin' 'path/to/boot.bin
 ```
 
 The reset mode opens just these two files for reading. The board expects a 256, 512 or 1024 KiB flash followed by a 512-byte boot ROM. Size checks cannot verify the contents. The interpreter starts at the [reset mapping](../../consoles/xbox/README.md) with 64 MiB of fresh zeroed guest RAM. It has a fixed budget of 100,000 instruction steps and stops on the first CPU exit. The output reports the retired count and stop reason. For PCI configuration data exits, the report also identifies the selected bus, device, function and byte offset, including the port lane. Numbers are decimal.
+
+For reset and direct guest runs, a bus fault on an unmapped NV2A data transfer through a live BAR0 adds `nv2a=load` or `nv2a=store`, `bar0_offset` and `width` in bytes. Only a store includes the width-limited CPU operand in `value`. Instruction fetches, disabled or unforwarded windows, BAR sizing probes and unrelated memory faults retain the ordinary address report. The diagnostic never completes a transfer.
 
 This path ignores disks and does not attach a host port device. A successful exit means the probe generated a report. No firmware, hard drive or game files are part of this application.
 
@@ -75,6 +95,8 @@ Successful runs write these two lines to standard output. Failures write a diagn
 | 15 | CPU fault, unhandled I/O, interrupt or unsupported instruction |
 | 16 | Guest step limit reached before HLT |
 | 17 | Built-in sample halted with incorrect stack or scanout |
+| 18 | Unsupported or invalid programmed display |
+| 19 | Frame row write failed |
 
 ## Regression checks
 
