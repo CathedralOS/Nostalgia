@@ -1,0 +1,305 @@
+// Pure-Omega manufacturing export CLI for the Nintendo 64 (`NUS-001` / `NUS-CPU-04` / `NUS-01A-01`).
+//
+// Validates Fabrica's full 7-gate `run_linked_device_audit` (`netlist`, `drc`, `connectivity`,
+// `interconnect`, `pcba_parity`, `apertures`, `dfm`) with 0 errors, then writes into OUTPUT_DIR:
+//   - `nus_cpu_04_gerbers.zip` (13-file 4-layer JLCPCB/PCBWay Gerber + Excellon + BOM + CPL)
+//   - `nus_01a_01_gerbers.zip` (11-file 2-layer Game Pak Gerber + Excellon + BOM + CPL)
+//   - `nus_cpu_04.kicad_pcb`   (lossless KiCad 8 4-layer PCB)
+//   - `nus_01a_01.kicad_pcb`   (lossless KiCad 8 2-layer cartridge PCB)
+//   - `nus001_print_plate.3mf` (auto-nested multi-part ZIP32 `.3mf` build plate)
+//   - `nus001_shell.stl`       (verified IEEE-754 binary `.stl`)
+//   - `nus001_shell.obj`       (Wavefront `.obj` in mm)
+//   - `nus_cpu_04_bom.csv` & `nus_cpu_04_cpl.csv`
+//   - `nus_01a_01_bom.csv` & `nus_01a_01_cpl.csv`
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {fabrica_design}/device_audit.omg as audit;
+use {fabrica_pcb}/interconnect.omg as ic;
+use {fabrica_pcb}/netlist_bind.omg as nb;
+use {geometry}/dfm_print.omg as dfm;
+use {geometry}/loft.omg;
+use {fabrica_manufacturing}/fab_pack.omg;
+use {fabrica_manufacturing}/stl.omg;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/gerber.omg;
+use {fabrica_pcb}/kicad.omg;
+use {nostalgia_console_n64_hardware}/board/nus_fabrica_pcb.omg as nus_pcb;
+use {nostalgia_console_n64_hardware}/manufacturing/exports.omg as mfr;
+use {nostalgia_console_n64_hardware}/manufacturing/nus_cad.omg;
+
+const EXPORT_BUF_CAP: u64 = 1_572_864u64;
+
+machine write_u64(
+    n: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable buf: [u8; 20];
+    let start: u64 = fmt(@mutable buf[..], 20u64, n);
+    match start < 20u64 {
+        true -> |console|::Console::write(@buf[start..]),
+        false -> {}
+    };
+
+    machine fmt(
+        out: @mutable [u8],
+        end: u64,
+        v: u64
+    ) -> u64
+        terminates by end
+    {
+        let ok: bool8 = end > 0u64 && end <= out.length;
+        match ok {
+            true -> {
+                out[end - 1u64] = (48u64 + v % 10u64) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> out.length,
+            v < 10u64 -> end - 1u64,
+            _ -> fmt(out, end - 1u64, v / 10u64)
+        }
+    }
+}
+
+machine join_path(
+    dir: @[u8],
+    name: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    let need_slash: bool8 = dir.length > 0u64 && dir[dir.length - 1u64] != 47u8;
+    let extra: u64 = match need_slash {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let total: u64 = dir.length +| extra +| name.length;
+    let ok: bool8 = dir.length > 0u64 && total <= out.length && dir.length <= out.length;
+    match ok {
+        true -> {
+            _ = |slice|::copy_range::<u8>(dir, out, 0u64, 0u64, dir.length);
+            match need_slash && dir.length < out.length {
+                true -> {
+                    out[dir.length] = 47u8;
+                },
+                false -> {}
+            };
+            _ = |slice|::copy_range::<u8>(name, out, 0u64, dir.length +| extra, name.length);
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> total,
+        false -> 0u64
+    }
+}
+
+machine save_file(
+    dir: @[u8],
+    name: @[u8],
+    data: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable path: [u8; 4096];
+    let plen: u64 = join_path(dir, name, @mutable path[..]);
+    let safe_plen: u64 = match plen <= path.length {
+        true -> plen,
+        false -> 0u64
+    };
+    let target: @[u8] = @path[..safe_plen];
+    let ok: bool8 = match target.length > 0u64 && |bytes|::no_nul(target) {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::write_all(target as + |paths|::Path, data) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine run_full_nus001_audit(
+    mb: @|pcb|::Board,
+    cart: @|pcb|::Board
+) -> |audit|::DeviceAuditReport
+    reaches none
+{
+    let link: |ic|::BoardLink = |nus_pcb|::nus_cartridge_link();
+    let spec: |nb|::SchematicSpec = |nus_pcb|::build_nus_cpu04_schematic_spec();
+    mutable bodies: [|audit|::PlacedBody3d; 96];
+    let body_n: u64 = |audit|::placed_bodies_from_board(mb, @mutable bodies[..]) as u64;
+    let safe_body_n: u64 = match body_n <= bodies.length {
+        true -> body_n,
+        false -> 0u64
+    };
+    let conns: [|audit|::EdgeConnectorSpec; 6] = [
+        |audit|::EdgeConnectorSpec { refdes_hash: |audit|::hash_refdes("J_P1"), face: |audit|::FACE_FRONT, cx_um: 46000, cy_um: 17000, width_um: 14000, height_um: 10000 },
+        |audit|::EdgeConnectorSpec { refdes_hash: |audit|::hash_refdes("J_P2"), face: |audit|::FACE_FRONT, cx_um: 88000, cy_um: 17000, width_um: 14000, height_um: 10000 },
+        |audit|::EdgeConnectorSpec { refdes_hash: |audit|::hash_refdes("J_P3"), face: |audit|::FACE_FRONT, cx_um: 130000, cy_um: 17000, width_um: 14000, height_um: 10000 },
+        |audit|::EdgeConnectorSpec { refdes_hash: |audit|::hash_refdes("J_P4"), face: |audit|::FACE_FRONT, cx_um: 172000, cy_um: 17000, width_um: 14000, height_um: 10000 },
+        |audit|::EdgeConnectorSpec { refdes_hash: |audit|::hash_refdes("J_AV"), face: |audit|::FACE_BACK, cx_um: 136000, cy_um: 22000, width_um: 16000, height_um: 9000 },
+        |audit|::EdgeConnectorSpec { refdes_hash: |audit|::hash_refdes("J_PWR"), face: |audit|::FACE_BACK, cx_um: 54000, cy_um: 22000, width_um: 18000, height_um: 11000 }
+    ];
+    let apertures: [|audit|::ShellApertureSpec; 6] = [
+        |audit|::ShellApertureSpec { refdes_hash: |audit|::hash_refdes("J_P1"), face: |audit|::FACE_FRONT, cx_um: 46000, cy_um: 17000, width_um: 16000, height_um: 12000 },
+        |audit|::ShellApertureSpec { refdes_hash: |audit|::hash_refdes("J_P2"), face: |audit|::FACE_FRONT, cx_um: 88000, cy_um: 17000, width_um: 16000, height_um: 12000 },
+        |audit|::ShellApertureSpec { refdes_hash: |audit|::hash_refdes("J_P3"), face: |audit|::FACE_FRONT, cx_um: 130000, cy_um: 17000, width_um: 16000, height_um: 12000 },
+        |audit|::ShellApertureSpec { refdes_hash: |audit|::hash_refdes("J_P4"), face: |audit|::FACE_FRONT, cx_um: 172000, cy_um: 17000, width_um: 16000, height_um: 12000 },
+        |audit|::ShellApertureSpec { refdes_hash: |audit|::hash_refdes("J_AV"), face: |audit|::FACE_BACK, cx_um: 136000, cy_um: 22000, width_um: 18000, height_um: 11000 },
+        |audit|::ShellApertureSpec { refdes_hash: |audit|::hash_refdes("J_PWR"), face: |audit|::FACE_BACK, cx_um: 54000, cy_um: 22000, width_um: 20000, height_um: 13000 }
+    ];
+    mutable verts: [|loft|::LoftVertex; 256];
+    mutable indices: [u32; 768];
+    mutable cur: |loft|::MeshCursor = |loft|::MeshCursor { .. };
+    _ = |nus_cad|::append_nus001_lower_shell_mesh(@mutable verts[..], @mutable indices[..], @mutable cur);
+
+    |audit|::run_linked_device_audit(
+        mb,
+        @spec,
+        cart,
+        @link,
+        @bodies[0..safe_body_n],
+        @conns[..],
+        @apertures[..],
+        @verts[..],
+        cur.vcount,
+        @indices[..],
+        cur.icount,
+        |dfm|::fdm_rules()
+    )
+}
+
+machine run_export(
+    dir: @[u8],
+    out_buf: @mutable [u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let dir_ok: bool8 = dir.length > 0u64 && |bytes|::no_nul(dir);
+    let mk_ok: bool8 = match dir_ok {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::create_dir_all(dir as + |paths|::Path) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+    let mb: |pcb|::Board = |nus_pcb|::build_nus_cpu04_board();
+    let cart: |pcb|::Board = |nus_pcb|::build_nus01_cartridge_board();
+    let rep: |audit|::DeviceAuditReport = run_full_nus001_audit(@mb, @cart);
+    let audit_ok: bool8 = |audit|::device_audit_passed(rep);
+
+    let code: i32 = match {
+        !mk_ok -> {
+            |err|::ErrorConsole::write_line("nus001-export: failed to create output directory");
+            1i32
+        },
+        !audit_ok -> {
+            |err|::ErrorConsole::write_line("nus001-export: 7-gate run_linked_device_audit FAILED");
+            3i32
+        },
+        _ -> {
+            let n_mg: u64 = |fab_pack|::write_gerber_zip(@mb, out_buf);
+            let w_mg: bool8 = n_mg > 0u64 && n_mg <= out_buf.length && blocks? save_file(dir, "nus_cpu_04_gerbers.zip", @out_buf[..n_mg]);
+
+            let n_cg: u64 = |fab_pack|::write_gerber_zip(@cart, out_buf);
+            let w_cg: bool8 = n_cg > 0u64 && n_cg <= out_buf.length && blocks? save_file(dir, "nus_01a_01_gerbers.zip", @out_buf[..n_cg]);
+
+            let n_mk: u64 = |kicad|::emit_kicad_pcb(@mb, out_buf);
+            let w_mk: bool8 = n_mk > 0u64 && n_mk <= out_buf.length && blocks? save_file(dir, "nus_cpu_04.kicad_pcb", @out_buf[..n_mk]);
+
+            let n_ck: u64 = |kicad|::emit_kicad_pcb(@cart, out_buf);
+            let w_ck: bool8 = n_ck > 0u64 && n_ck <= out_buf.length && blocks? save_file(dir, "nus_01a_01.kicad_pcb", @out_buf[..n_ck]);
+
+            let n_plate: u64 = |mfr|::export_nus001_plate_3mf(out_buf);
+            let w_plate: bool8 = n_plate > 0u64 && n_plate <= out_buf.length && blocks? save_file(dir, "nus001_print_plate.3mf", @out_buf[..n_plate]);
+
+            let n_stl: u64 = |mfr|::export_nus001_shell_stl(out_buf);
+            let w_stl: bool8 = n_stl > 0u64 && n_stl <= out_buf.length && |stl|::verify_binary_stl(@out_buf[..n_stl]) && blocks? save_file(
+                dir,
+                "nus001_shell.stl",
+                @out_buf[..n_stl]
+            );
+
+            let n_obj: u64 = |mfr|::export_nus001_shell_obj(out_buf);
+            let w_obj: bool8 = n_obj > 0u64 && n_obj <= out_buf.length && blocks? save_file(dir, "nus001_shell.obj", @out_buf[..n_obj]);
+
+            let n_mbom: u64 = |gerber|::write_jlcpcb_bom(@mb, out_buf);
+            let w_mbom: bool8 = n_mbom > 0u64 && n_mbom <= out_buf.length && blocks? save_file(dir, "nus_cpu_04_bom.csv", @out_buf[..n_mbom]);
+
+            let n_mcpl: u64 = |gerber|::write_cpl(@mb, out_buf);
+            let w_mcpl: bool8 = n_mcpl > 0u64 && n_mcpl <= out_buf.length && blocks? save_file(dir, "nus_cpu_04_cpl.csv", @out_buf[..n_mcpl]);
+
+            let n_cbom: u64 = |gerber|::write_jlcpcb_bom(@cart, out_buf);
+            let w_cbom: bool8 = n_cbom > 0u64 && n_cbom <= out_buf.length && blocks? save_file(dir, "nus_01a_01_bom.csv", @out_buf[..n_cbom]);
+
+            let n_ccpl: u64 = |gerber|::write_cpl(@cart, out_buf);
+            let w_ccpl: bool8 = n_ccpl > 0u64 && n_ccpl <= out_buf.length && blocks? save_file(dir, "nus_01a_01_cpl.csv", @out_buf[..n_ccpl]);
+
+            let all_ok: bool8 = w_mg && w_cg && w_mk && w_ck && w_plate && w_stl && w_obj && w_mbom && w_mcpl && w_cbom && w_ccpl;
+            match all_ok {
+                true -> {
+                    |console|::Console::write("NUS-001 7-gate audit PASSED (0 errors). Exported manufacturing pack (NUS-CPU-04 ZIP: ");
+                    write_u64(n_mg);
+                    |console|::Console::write(" B, NUS-01A-01 ZIP: ");
+                    write_u64(n_cg);
+                    |console|::Console::write(" B, KiCad MB: ");
+                    write_u64(n_mk);
+                    |console|::Console::write(" B, Plate 3MF: ");
+                    write_u64(n_plate);
+                    |console|::Console::write(" B, Shell STL: ");
+                    write_u64(n_stl);
+                    |console|::Console::write_line(" B)");
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("nus001-export: failed to write one or more manufacturing outputs");
+                    4i32
+                }
+            }
+        }
+    };
+    code
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable dir: [u8; 4096];
+    let arg: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(1u64, @mutable dir[..]);
+    let code: i32 = match arg {
+        |argv|::ArgumentRead::Ok { length } if length > 0u64 && length <= dir.length ->
+            match |pages|::allocate_zeroed::<u8>(EXPORT_BUF_CAP) {
+                |pages|::ZeroedAllocation::Failed -> 1i32,
+                |pages|::ZeroedAllocation::Ready { storage as buf } -> {
+                    mutable store: |pages|::PageBuffer<u8> = move buf;
+                    let slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable store);
+                    let rc: i32 = blocks? run_export(@dir[..length], slice);
+                    |pages|::release_plain::<u8>(move store);
+                    rc
+                }
+            },
+        _ -> {
+            |err|::ErrorConsole::write_line("usage: nus001_export OUTPUT_DIR");
+            2i32
+        }
+    };
+    |exit|::ProcessExit::exit_process(code);
+}
