@@ -1,0 +1,233 @@
+// Host threading room entry: cross-platform OS thread spawning (`CreateThread` on
+// Windows x86_64/arm64, `pthread_create` on Linux/macOS x86_64/arm64) wired directly
+// to `worker_pool::listen`.
+use {omega}/language/core/concurrency/wait_wake.omg as wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/wait_wake/wait_wake.omg as parking;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use worker_pool.omg;
+
+const WORKER_STACK_BYTES: u64 = 4_194_304u64; // 4 MiB stack reservation per worker
+const WIN_STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000u32;
+
+public boundary trait WinThreadCallback {
+    machine run(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u32
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite;
+}
+
+public WinWorkerEntry satisfies WinThreadCallback {
+    machine run(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u32
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        blocks? |worker_pool|::listen(pool);
+        0u32
+    }
+}
+
+public boundary trait PosixThreadCallback {
+    machine run(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite;
+}
+
+public PosixWorkerEntry satisfies PosixThreadCallback {
+    machine run(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        blocks? |worker_pool|::listen(pool);
+        0u64
+    }
+}
+
+public boundary trait OsThreadApi {
+    machine create_win_thread<const Entry: WinThreadCallback::run>(
+        security_attributes: u64,
+        stack_size: u64,
+        native callback entry from Entry,
+        pool: @|pool_state|::WorkerPoolState,
+        creation_flags: u32,
+        thread_id_out: @mutable u32
+    ) -> u64
+        reaches |wait|::WaitWake;
+
+    machine create_posix_thread<const Entry: PosixThreadCallback::run>(
+        thread_handle_out: @mutable u64,
+        attributes: u64,
+        native callback entry from Entry,
+        pool: @|pool_state|::WorkerPoolState
+    ) -> i32
+        reaches |wait|::WaitWake;
+}
+
+public boundary trait OsThreadSpawner {
+    machine spawn(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u64
+        reaches |wait|::WaitWake;
+}
+
+public WindowsThreadSpawner satisfies OsThreadSpawner {
+    machine spawn(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u64
+        reaches |wait|::WaitWake
+    {
+        mutable thread_id: u32 = 0u32;
+        OsThreadApi::create_win_thread::<WinWorkerEntry::run>(0u64, WORKER_STACK_BYTES, pool, WIN_STACK_SIZE_PARAM_IS_A_RESERVATION, @mutable thread_id)
+    }
+}
+
+public PosixThreadSpawner satisfies OsThreadSpawner {
+    machine spawn(
+        pool: @|pool_state|::WorkerPoolState
+    ) -> u64
+        reaches |wait|::WaitWake
+    {
+        mutable thread_handle: u64 = 0u64;
+        let status: i32 = OsThreadApi::create_posix_thread::<PosixWorkerEntry::run>(@mutable thread_handle, 0u64, pool);
+        transition status == 0i32 {
+            true -> thread_handle,
+            false -> 0u64
+        }
+    }
+}
+
+// Spawn up to `requested_workers` (clamped to `0..=64`) OS worker threads and wait
+// until all spawned workers have registered in `pool.started_workers`.
+public machine start_workers(
+    pool: @|pool_state|::WorkerPoolState,
+    requested_workers: u64
+) -> |pool_state|::WorkerPoolHandles
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake
+{
+    let target_count: u64 = match requested_workers <= |worker_pool|::MAX_POOL_WORKERS {
+        true -> requested_workers,
+        false -> |worker_pool|::MAX_POOL_WORKERS
+    };
+    mutable handles: |pool_state|::WorkerPoolHandles;
+    zero_handles(@mutable handles, 0u64);
+    handles.worker_count = 0u64;
+    let spawned: u64 = spawn_loop(pool, @mutable handles, 0u64, target_count);
+    handles.worker_count = spawned;
+    blocks? wait_started(pool, spawned);
+    handles
+
+    machine zero_handles(
+        handles: @mutable |pool_state|::WorkerPoolHandles,
+        slot_index: u64
+    )
+        requires slot_index <= 64u64
+        terminates by 64u64 - slot_index
+        reaches none
+    {
+        transition slot_index < 64u64 {
+            false -> {},
+            true -> clear_one(handles, slot_index)
+        }
+    }
+
+    machine clear_one(
+        handles: @mutable |pool_state|::WorkerPoolHandles,
+        slot_index: u64
+    )
+        requires slot_index < 64u64
+        terminates by 64u64 - slot_index
+        reaches none
+    {
+        handles.handles[slot_index] = 0u64;
+        zero_handles(handles, slot_index + 1u64)
+    }
+
+    machine spawn_loop(
+        pool: @|pool_state|::WorkerPoolState,
+        handles: @mutable |pool_state|::WorkerPoolHandles,
+        spawned: u64,
+        target_count: u64
+    ) -> u64
+        requires target_count <= 64u64 && spawned <= target_count
+        terminates by target_count - spawned
+        reaches |wait|::WaitWake
+    {
+        transition spawned < target_count {
+            false -> spawned,
+            true -> spawn_one(pool, handles, spawned, target_count)
+        }
+    }
+
+    machine spawn_one(
+        pool: @|pool_state|::WorkerPoolState,
+        handles: @mutable |pool_state|::WorkerPoolHandles,
+        spawned: u64,
+        target_count: u64
+    ) -> u64
+        requires target_count <= 64u64 && spawned < target_count
+        terminates by target_count - spawned
+        reaches |wait|::WaitWake
+    {
+        let os_handle: u64 = OsThreadSpawner::spawn(pool);
+        transition os_handle == 0u64 {
+            true -> spawned,
+            false -> record_and_next(pool, handles, spawned, target_count, os_handle)
+        }
+    }
+
+    machine record_and_next(
+        pool: @|pool_state|::WorkerPoolState,
+        handles: @mutable |pool_state|::WorkerPoolHandles,
+        spawned: u64,
+        target_count: u64,
+        os_handle: u64
+    ) -> u64
+        requires target_count <= 64u64 && spawned < target_count
+        terminates by target_count - spawned
+        reaches |wait|::WaitWake
+    {
+        handles.handles[spawned] = os_handle;
+        spawn_loop(pool, handles, spawned + 1u64, target_count)
+    }
+
+    machine wait_started(
+        pool: @|pool_state|::WorkerPoolState,
+        expected: u64
+    )
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake
+    {
+        let seen: u64 = pool.started_workers.load(Receive);
+        transition seen >= expected {
+            true -> {},
+            false -> blocks? park_started(pool, expected, seen)
+        }
+    }
+
+    machine park_started(
+        pool: @|pool_state|::WorkerPoolState,
+        expected: u64,
+        seen: u64
+    )
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake
+    {
+        _ = blocks? |parking|::AtomicWaitWake::wait(@pool.started_workers, seen);
+        blocks? wait_started(pool, expected)
+    }
+}

@@ -1,0 +1,553 @@
+// Wii Backup File System (`.wbfs`) container parser and sparse LBA translator.
+//
+// Matches Dolphin's `WbfsBlob` specification:
+//   - Big-endian `WBFS` magic (`0x5742_4653`), `hd_sector_count`, `hd_sector_shift`,
+//     `wbfs_sector_shift`, and 500-byte disc slot occupancy table.
+//   - Per-disc header (`256` bytes) + big-endian `u16` WLBA table mapping virtual
+//     Wii disc clusters to physical WBFS sectors (with entry `0` representing a
+//     scrubbed/unallocated zero-filled sector).
+//
+// All routines are statically crash-free (`reaches none`).
+
+use iso.omg;
+
+public const WBFS_MAGIC: u32 = 0x5742_4653u32;
+public const WBFS_HEADER_SIZE: u64 = 512u64;
+public const WBFS_DISC_TABLE_OFFSET: u64 = 12u64;
+public const WBFS_DISC_TABLE_LENGTH: u64 = 500u64;
+
+public const WII_SECTOR_SIZE: u64 = 0x8000u64;
+public const WII_DUAL_LAYER_SECTOR_COUNT: u64 = 286_864u64;
+public const WII_VIRTUAL_DISC_SIZE: u64 = WII_DUAL_LAYER_SECTOR_COUNT * WII_SECTOR_SIZE;
+public const WII_WBFS_DISC_HEADER_SIZE: u64 = 256u64;
+
+public data WbfsHeader [copy] {
+    hd_sector_count: u32;
+    hd_sector_shift: u8;
+    wbfs_sector_shift: u8;
+    hd_sector_size: u64;
+    wbfs_sector_size: u64;
+    total_file_size: u64;
+    wbfs_sector_count: u64;
+    blocks_per_disc: u64;
+    disc_info_size: u64;
+    active_disc_count: u32;
+    first_active_slot: u32;
+}
+
+public data WbfsHeaderParseResult [copy] {
+    case Ok(header: WbfsHeader);
+    case TruncatedHeader;
+    case InvalidMagic(found_magic: u32);
+    case InvalidSectorShift;
+    case SectorTooSmall;
+    case NoActiveDisc;
+}
+
+public data WbfsDiscLayout [copy] {
+    slot_index: u32;
+    disc_header_file_offset: u64;
+    wlba_table_file_offset: u64;
+    wlba_table_byte_size: u64;
+    blocks_per_disc: u64;
+    virtual_disc_size: u64;
+}
+
+public data WbfsReadSpan [copy] {
+    case Physical(file_offset: u64, byte_count: u64, wbfs_block: u16);
+    case SparseZero(byte_count: u64);
+    case OutOfBounds;
+}
+
+machine align_up_u64(
+    value: u64,
+    alignment: u64
+) -> u64
+    requires alignment > 0u64
+    reaches none
+{
+    let remainder: u64 = value % alignment;
+    transition remainder == 0u64 {
+        true -> value,
+        false -> value +% (alignment - remainder)
+    }
+}
+
+public machine parse_wbfs_header(
+    header_bytes: @[u8]
+) -> WbfsHeaderParseResult
+    reaches none
+{
+    transition header_bytes.length >= WBFS_HEADER_SIZE {
+        false -> WbfsHeaderParseResult::TruncatedHeader,
+        true -> check_magic(header_bytes)
+    }
+
+    machine check_magic(
+        header_bytes: @[u8]
+    ) -> WbfsHeaderParseResult
+        requires header_bytes.length >= WBFS_HEADER_SIZE
+        reaches none
+    {
+        let found_magic: u32 = |iso|::read_be_u32(header_bytes, 0u64);
+        transition found_magic == WBFS_MAGIC {
+            false -> WbfsHeaderParseResult::InvalidMagic { found_magic: found_magic },
+            true -> check_shifts(header_bytes)
+        }
+    }
+
+    machine check_shifts(
+        header_bytes: @[u8]
+    ) -> WbfsHeaderParseResult
+        requires header_bytes.length >= WBFS_HEADER_SIZE
+        reaches none
+    {
+        let hd_sector_count: u32 = |iso|::read_be_u32(header_bytes, 4u64);
+        let hd_sector_shift: u8 = header_bytes[8u64];
+        let wbfs_sector_shift: u8 = header_bytes[9u64];
+        let shifts_valid: bool8 = (hd_sector_shift >= 9u8) && (hd_sector_shift <= 24u8) && (wbfs_sector_shift >= 15u8) && (wbfs_sector_shift <= 30u8);
+        transition shifts_valid {
+            false -> WbfsHeaderParseResult::InvalidSectorShift,
+            true -> compute_geometry(header_bytes, hd_sector_count, hd_sector_shift, wbfs_sector_shift)
+        }
+    }
+
+    machine compute_geometry(
+        header_bytes: @[u8],
+        hd_sector_count: u32,
+        hd_sector_shift: u8,
+        wbfs_sector_shift: u8
+    ) -> WbfsHeaderParseResult
+        requires header_bytes.length >= WBFS_HEADER_SIZE
+            && hd_sector_shift >= 9u8
+            && hd_sector_shift <= 24u8
+            && wbfs_sector_shift >= 15u8
+            && wbfs_sector_shift <= 30u8
+        reaches none
+    {
+        let hd_sector_size: u64 = 1u64 << (hd_sector_shift as u64);
+        let wbfs_sector_size: u64 = 1u64 << (wbfs_sector_shift as u64);
+        transition (wbfs_sector_size >= WII_SECTOR_SIZE) && (hd_sector_size > 0u64) {
+            false -> WbfsHeaderParseResult::SectorTooSmall,
+            true -> scan_disc_table(header_bytes, hd_sector_count, hd_sector_shift, wbfs_sector_shift, hd_sector_size, wbfs_sector_size)
+        }
+    }
+
+    machine scan_disc_table(
+        header_bytes: @[u8],
+        hd_sector_count: u32,
+        hd_sector_shift: u8,
+        wbfs_sector_shift: u8,
+        hd_sector_size: u64,
+        wbfs_sector_size: u64
+    ) -> WbfsHeaderParseResult
+        requires header_bytes.length >= WBFS_HEADER_SIZE && hd_sector_size > 0u64 && wbfs_sector_size >= WII_SECTOR_SIZE
+        reaches none
+    {
+        let total_file_size: u64 = (hd_sector_count as u64) *% hd_sector_size;
+        let wbfs_sector_count: u64 = total_file_size / wbfs_sector_size;
+        let blocks_per_disc: u64 = (WII_VIRTUAL_DISC_SIZE +% (wbfs_sector_size - 1u64)) / wbfs_sector_size;
+        let raw_disc_info_size: u64 = WII_WBFS_DISC_HEADER_SIZE +% (blocks_per_disc *% 2u64);
+        let disc_info_size: u64 = align_up_u64(raw_disc_info_size, hd_sector_size);
+        let scan_count: u32 = count_active_slots(header_bytes, 0u64, 0u32);
+        let first_slot: u32 = find_first_active_slot(header_bytes, 0u64);
+        transition scan_count > 0u32 {
+            false -> WbfsHeaderParseResult::NoActiveDisc,
+            true ->
+                WbfsHeaderParseResult::Ok {
+                    header: WbfsHeader {
+                        hd_sector_count: hd_sector_count,
+                        hd_sector_shift: hd_sector_shift,
+                        wbfs_sector_shift: wbfs_sector_shift,
+                        hd_sector_size: hd_sector_size,
+                        wbfs_sector_size: wbfs_sector_size,
+                        total_file_size: total_file_size,
+                        wbfs_sector_count: wbfs_sector_count,
+                        blocks_per_disc: blocks_per_disc,
+                        disc_info_size: disc_info_size,
+                        active_disc_count: scan_count,
+                        first_active_slot: first_slot
+                    }
+                }
+        }
+    }
+
+    machine count_active_slots(
+        header_bytes: @[u8],
+        slot_index: u64,
+        active_count: u32
+    ) -> u32
+        requires header_bytes.length >= WBFS_HEADER_SIZE && slot_index <= WBFS_DISC_TABLE_LENGTH
+        terminates by WBFS_DISC_TABLE_LENGTH - slot_index
+        reaches none
+    {
+        transition slot_index < WBFS_DISC_TABLE_LENGTH {
+            false -> active_count,
+            true -> step_count(header_bytes, slot_index, active_count)
+        }
+    }
+
+    machine step_count(
+        header_bytes: @[u8],
+        slot_index: u64,
+        active_count: u32
+    ) -> u32
+        requires header_bytes.length >= WBFS_HEADER_SIZE && slot_index < WBFS_DISC_TABLE_LENGTH
+        terminates by WBFS_DISC_TABLE_LENGTH - slot_index
+        reaches none
+    {
+        let next_count: u32 = match header_bytes[WBFS_DISC_TABLE_OFFSET + slot_index] != 0u8 {
+            true -> active_count +% 1u32,
+            false -> active_count
+        };
+        count_active_slots(header_bytes, slot_index + 1u64, next_count)
+    }
+
+    machine find_first_active_slot(
+        header_bytes: @[u8],
+        slot_index: u64
+    ) -> u32
+        requires header_bytes.length >= WBFS_HEADER_SIZE && slot_index <= WBFS_DISC_TABLE_LENGTH
+        terminates by WBFS_DISC_TABLE_LENGTH - slot_index
+        reaches none
+    {
+        transition slot_index < WBFS_DISC_TABLE_LENGTH {
+            false -> 0u32,
+            true -> inspect_slot(header_bytes, slot_index)
+        }
+    }
+
+    machine inspect_slot(
+        header_bytes: @[u8],
+        slot_index: u64
+    ) -> u32
+        requires header_bytes.length >= WBFS_HEADER_SIZE && slot_index < WBFS_DISC_TABLE_LENGTH
+        terminates by WBFS_DISC_TABLE_LENGTH - slot_index
+        reaches none
+    {
+        transition header_bytes[WBFS_DISC_TABLE_OFFSET + slot_index] != 0u8 {
+            true -> slot_index as u32,
+            false -> find_first_active_slot(header_bytes, slot_index + 1u64)
+        }
+    }
+}
+
+public machine wbfs_disc_layout(
+    header: @WbfsHeader,
+    slot_index: u32
+) -> WbfsDiscLayout
+    reaches none
+{
+    let disc_header_file_offset: u64 = header.hd_sector_size +% ((slot_index as u64) *% header.disc_info_size);
+    let wlba_table_file_offset: u64 = disc_header_file_offset +% WII_WBFS_DISC_HEADER_SIZE;
+    let wlba_table_byte_size: u64 = header.blocks_per_disc *% 2u64;
+    WbfsDiscLayout {
+        slot_index: slot_index,
+        disc_header_file_offset: disc_header_file_offset,
+        wlba_table_file_offset: wlba_table_file_offset,
+        wlba_table_byte_size: wlba_table_byte_size,
+        blocks_per_disc: header.blocks_per_disc,
+        virtual_disc_size: WII_VIRTUAL_DISC_SIZE
+    }
+}
+
+public machine wbfs_read_wlba_entry(
+    wlba_bytes: @[u8],
+    block_index: u64
+) -> u16
+    reaches none
+{
+    let byte_offset: u64 = block_index *% 2u64;
+    let valid: bool8 = (block_index <= 0x7FFF_FFFFu64) && (wlba_bytes.length >= 2u64) && (byte_offset <= wlba_bytes.length - 2u64);
+    transition valid {
+        false -> 0u16,
+        true -> |iso|::read_be_u16(wlba_bytes, byte_offset)
+    }
+}
+
+public machine wbfs_translate_offset(
+    header: @WbfsHeader,
+    wlba_bytes: @[u8],
+    virtual_offset: u64,
+    requested_bytes: u64
+) -> WbfsReadSpan
+    reaches none
+{
+    let shift_valid: bool8 = (header.wbfs_sector_shift >= 15u8) && (header.wbfs_sector_shift <= 30u8);
+    let in_disc: bool8 = (requested_bytes > 0u64) && (virtual_offset < WII_VIRTUAL_DISC_SIZE) && (header.wbfs_sector_size >= WII_SECTOR_SIZE);
+    transition shift_valid && in_disc {
+        false -> WbfsReadSpan::OutOfBounds,
+        true -> resolve_cluster(header, wlba_bytes, virtual_offset, requested_bytes)
+    }
+
+    machine resolve_cluster(
+        header: @WbfsHeader,
+        wlba_bytes: @[u8],
+        virtual_offset: u64,
+        requested_bytes: u64
+    ) -> WbfsReadSpan
+        requires header.wbfs_sector_shift >= 15u8
+            && header.wbfs_sector_shift <= 30u8
+            && header.wbfs_sector_size >= WII_SECTOR_SIZE
+            && virtual_offset < WII_VIRTUAL_DISC_SIZE
+        reaches none
+    {
+        let shift_u64: u64 = header.wbfs_sector_shift as u64;
+        let cluster_index: u64 = virtual_offset >> shift_u64;
+        let cluster_mask: u64 = header.wbfs_sector_size - 1u64;
+        let cluster_offset: u64 = virtual_offset & cluster_mask;
+        let bytes_to_sector_end: u64 = header.wbfs_sector_size - cluster_offset;
+        let bytes_to_disc_end: u64 = WII_VIRTUAL_DISC_SIZE - virtual_offset;
+        let clamped_sector: u64 = match requested_bytes < bytes_to_sector_end {
+            true -> requested_bytes,
+            false -> bytes_to_sector_end
+        };
+        let span_bytes: u64 = match clamped_sector < bytes_to_disc_end {
+            true -> clamped_sector,
+            false -> bytes_to_disc_end
+        };
+        let valid_cluster: bool8 = (cluster_index < header.blocks_per_disc) && ((cluster_index *% 2u64) +% 2u64 <= wlba_bytes.length);
+        transition valid_cluster {
+            false -> WbfsReadSpan::OutOfBounds,
+            true -> map_wlba(header, wlba_bytes, cluster_index, cluster_offset, span_bytes)
+        }
+    }
+
+    machine map_wlba(
+        header: @WbfsHeader,
+        wlba_bytes: @[u8],
+        cluster_index: u64,
+        cluster_offset: u64,
+        span_bytes: u64
+    ) -> WbfsReadSpan
+        reaches none
+    {
+        let wbfs_block: u16 = wbfs_read_wlba_entry(wlba_bytes, cluster_index);
+        transition wbfs_block == 0u16 {
+            true -> WbfsReadSpan::SparseZero { byte_count: span_bytes },
+            false -> finish_physical(header, wbfs_block, cluster_offset, span_bytes)
+        }
+    }
+
+    machine finish_physical(
+        header: @WbfsHeader,
+        wbfs_block: u16,
+        cluster_offset: u64,
+        span_bytes: u64
+    ) -> WbfsReadSpan
+        reaches none
+    {
+        let file_offset: u64 = ((wbfs_block as u64) *% header.wbfs_sector_size) +% cluster_offset;
+        let end_offset: u64 = file_offset +% span_bytes;
+        let in_file: bool8 = (end_offset >= file_offset) && (end_offset <= header.total_file_size);
+        transition in_file {
+            false -> WbfsReadSpan::OutOfBounds,
+            true -> WbfsReadSpan::Physical {
+                    file_offset: file_offset,
+                    byte_count: span_bytes,
+                    wbfs_block: wbfs_block
+                }
+        }
+    }
+}
+
+public machine wbfs_read_from_buffer(
+    header: @WbfsHeader,
+    wbfs_bytes: @[u8],
+    wlba_bytes: @[u8],
+    virtual_offset: u64,
+    destination: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    read_loop(header, wbfs_bytes, wlba_bytes, virtual_offset, destination, 0u64)
+
+    machine read_loop(
+        header: @WbfsHeader,
+        wbfs_bytes: @[u8],
+        wlba_bytes: @[u8],
+        current_virtual: u64,
+        destination: @mutable [u8],
+        written: u64
+    ) -> bool8
+        requires written <= destination.length
+        terminates by destination.length - written
+        reaches none
+    {
+        transition written < destination.length {
+            false -> true,
+            true -> read_span(header, wbfs_bytes, wlba_bytes, current_virtual, destination, written)
+        }
+    }
+
+    machine read_span(
+        header: @WbfsHeader,
+        wbfs_bytes: @[u8],
+        wlba_bytes: @[u8],
+        current_virtual: u64,
+        destination: @mutable [u8],
+        written: u64
+    ) -> bool8
+        requires written < destination.length
+        terminates by destination.length - written
+        reaches none
+    {
+        let remaining: u64 = destination.length - written;
+        let span: WbfsReadSpan = wbfs_translate_offset(header, wlba_bytes, current_virtual, remaining);
+        transition span {
+            WbfsReadSpan::OutOfBounds -> false,
+            WbfsReadSpan::SparseZero { byte_count } -> fill_zero_span(header, wbfs_bytes, wlba_bytes, current_virtual, destination, written, byte_count),
+            WbfsReadSpan::Physical { file_offset, byte_count,.. } ->
+                copy_physical_span(header, wbfs_bytes, wlba_bytes, current_virtual, destination, written, file_offset, byte_count)
+        }
+    }
+
+    machine fill_zero_span(
+        header: @WbfsHeader,
+        wbfs_bytes: @[u8],
+        wlba_bytes: @[u8],
+        current_virtual: u64,
+        destination: @mutable [u8],
+        written: u64,
+        byte_count: u64
+    ) -> bool8
+        requires written < destination.length
+        terminates by destination.length - written
+        reaches none
+    {
+        let remaining: u64 = destination.length - written;
+        transition (byte_count > 0u64) && (byte_count <= remaining) {
+            false -> false,
+            true -> do_zero_and_continue(header, wbfs_bytes, wlba_bytes, current_virtual, destination, written, byte_count)
+        }
+    }
+
+    machine do_zero_and_continue(
+        header: @WbfsHeader,
+        wbfs_bytes: @[u8],
+        wlba_bytes: @[u8],
+        current_virtual: u64,
+        destination: @mutable [u8],
+        written: u64,
+        byte_count: u64
+    ) -> bool8
+        requires written < destination.length && byte_count > 0u64 && byte_count <= destination.length - written
+        terminates by destination.length - written
+        reaches none
+    {
+        zero_range(destination, written, byte_count);
+        read_loop(header, wbfs_bytes, wlba_bytes, current_virtual +% byte_count, destination, written + byte_count)
+    }
+
+    machine copy_physical_span(
+        header: @WbfsHeader,
+        wbfs_bytes: @[u8],
+        wlba_bytes: @[u8],
+        current_virtual: u64,
+        destination: @mutable [u8],
+        written: u64,
+        file_offset: u64,
+        byte_count: u64
+    ) -> bool8
+        requires written < destination.length
+        terminates by destination.length - written
+        reaches none
+    {
+        let remaining: u64 = destination.length - written;
+        let dst_ok: bool8 = (byte_count > 0u64) && (byte_count <= remaining);
+        let src_ok: bool8 = (byte_count <= wbfs_bytes.length) && (file_offset <= wbfs_bytes.length - byte_count);
+        transition dst_ok && src_ok {
+            false -> false,
+            true -> do_copy_and_continue(header, wbfs_bytes, wlba_bytes, current_virtual, destination, written, file_offset, byte_count)
+        }
+    }
+
+    machine do_copy_and_continue(
+        header: @WbfsHeader,
+        wbfs_bytes: @[u8],
+        wlba_bytes: @[u8],
+        current_virtual: u64,
+        destination: @mutable [u8],
+        written: u64,
+        file_offset: u64,
+        byte_count: u64
+    ) -> bool8
+        requires written < destination.length
+            && byte_count > 0u64
+            && byte_count <= destination.length - written
+            && byte_count <= wbfs_bytes.length
+            && file_offset <= wbfs_bytes.length - byte_count
+        terminates by destination.length - written
+        reaches none
+    {
+        copy_range(wbfs_bytes, file_offset, destination, written, byte_count);
+        read_loop(header, wbfs_bytes, wlba_bytes, current_virtual +% byte_count, destination, written + byte_count)
+    }
+
+    machine zero_range(
+        destination: @mutable [u8],
+        dst_pos: u64,
+        remaining: u64
+    )
+        requires remaining <= destination.length && dst_pos <= destination.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 {
+            false -> {},
+            true -> zero_one(destination, dst_pos, remaining)
+        }
+    }
+
+    machine zero_one(
+        destination: @mutable [u8],
+        dst_pos: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64 && remaining <= destination.length && dst_pos <= destination.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        destination[dst_pos] = 0u8;
+        zero_range(destination, dst_pos + 1u64, remaining - 1u64);
+    }
+
+    machine copy_range(
+        source: @[u8],
+        src_pos: u64,
+        destination: @mutable [u8],
+        dst_pos: u64,
+        remaining: u64
+    )
+        requires remaining <= source.length
+            && src_pos <= source.length - remaining
+            && remaining <= destination.length
+            && dst_pos <= destination.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 {
+            false -> {},
+            true -> copy_one(source, src_pos, destination, dst_pos, remaining)
+        }
+    }
+
+    machine copy_one(
+        source: @[u8],
+        src_pos: u64,
+        destination: @mutable [u8],
+        dst_pos: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64
+            && remaining <= source.length
+            && src_pos <= source.length - remaining
+            && remaining <= destination.length
+            && dst_pos <= destination.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        destination[dst_pos] = source[src_pos];
+        copy_range(source, src_pos + 1u64, destination, dst_pos + 1u64, remaining - 1u64);
+    }
+}

@@ -1,0 +1,559 @@
+// Connected-component `ClockIsland` union-find partitioner over active `LinkWire`s.
+//
+// Supports up to 1,024 resident machine slots:
+//   - Single-machine components with no active wires are tagged `ISLAND_INDEPENDENT`
+//     for lock-free parallel scheduling across OS worker threads.
+//   - Multi-machine coupled components are tagged `ISLAND_COUPLED` with
+//     `horizon_ps = min(wire.min_propagation_ps)` across all active edges in the island.
+
+use {nostalgia_runtime_topology}/topology.omg;
+use {nostalgia_runtime_topology}/wires.omg;
+
+public const MAX_RESIDENT_MACHINES: u64 = 1024u64;
+public const ISLAND_INDEPENDENT: u8 = 0u8;
+public const ISLAND_COUPLED: u8 = 1u8;
+public const UNASSIGNED_ISLAND: u32 = 0xFFFF_FFFFu32;
+
+public data ClockIsland [copy] {
+    island_id: u32;
+    kind_tag: u8;
+    root_machine_index: u32;
+    member_count: u32;
+    active_wire_count: u32;
+    horizon_ps: u64;
+}
+
+public data IslandPartition
+    requires machine_count <= 1024u64 && island_count <= 1024u64
+{
+    machine_count: u64;
+    parent: [u32; 1024];
+    root_to_island: [u32; 1024];
+    machine_to_island: [u32; 1024];
+    island_count: u64;
+    independent_island_count: u64;
+    coupled_island_count: u64;
+    islands: [ClockIsland; 1024];
+}
+
+public machine create_empty_island_partition(
+) -> IslandPartition
+    reaches none
+{
+    IslandPartition {
+        machine_count: 0u64,
+        island_count: 0u64,
+        independent_island_count: 0u64,
+        coupled_island_count: 0u64,
+        ..
+    }
+}
+
+machine find_component_root(
+    partition: @IslandPartition,
+    start_node: u32
+) -> u32
+    reaches none
+{
+    walk_parent(partition, start_node, MAX_RESIDENT_MACHINES)
+
+    machine walk_parent(
+        partition: @IslandPartition,
+        current_node: u32,
+        remaining_steps: u64
+    ) -> u32
+        terminates by remaining_steps
+        reaches none
+    {
+        let current_index: u64 = current_node as u64;
+        let can_step: bool8 = (remaining_steps > 0u64) && (current_index < MAX_RESIDENT_MACHINES);
+        transition can_step {
+            false -> current_node,
+            true -> inspect_parent(partition, current_node, current_index, remaining_steps)
+        }
+    }
+
+    machine inspect_parent(
+        partition: @IslandPartition,
+        current_node: u32,
+        current_index: u64,
+        remaining_steps: u64
+    ) -> u32
+        requires current_index < MAX_RESIDENT_MACHINES && remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let parent_node: u32 = partition.parent[current_index];
+        transition parent_node == current_node {
+            true -> current_node,
+            false -> walk_parent(partition, parent_node, remaining_steps - 1u64)
+        }
+    }
+}
+
+// Rebuild `partition` in place for `machine_count` resident machines connected by
+// active wires in `topology`.
+public machine rebuild_island_partition(
+    partition: @mutable IslandPartition,
+    machine_count: u64,
+    topology: @|topology|::Topology
+)
+    reaches none
+{
+    let clamped_count: u64 = match machine_count <= MAX_RESIDENT_MACHINES {
+        true -> machine_count,
+        false -> MAX_RESIDENT_MACHINES
+    };
+    partition.machine_count = clamped_count;
+    partition.island_count = 0u64;
+    partition.independent_island_count = 0u64;
+    partition.coupled_island_count = 0u64;
+
+    init_nodes(partition, 0u64, clamped_count);
+    union_active_wires(partition, topology, 0u64, topology.wire_count, clamped_count);
+    compress_roots(partition, 0u64, clamped_count);
+    assign_islands(partition, 0u64, clamped_count);
+    apply_wire_horizons(partition, topology, 0u64, topology.wire_count, clamped_count);
+    tally_island_kinds(partition, 0u64, partition.island_count);
+
+    machine init_nodes(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        limit: u64
+    )
+        requires slot_index <= limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - slot_index
+        reaches none
+    {
+        transition slot_index < limit {
+            false -> {},
+            true -> init_one_node(partition, slot_index, limit)
+        }
+    }
+
+    machine init_one_node(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        limit: u64
+    )
+        requires slot_index < limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - slot_index
+        reaches none
+    {
+        partition.parent[slot_index] = slot_index as u32;
+        partition.root_to_island[slot_index] = UNASSIGNED_ISLAND;
+        partition.machine_to_island[slot_index] = UNASSIGNED_ISLAND;
+        init_nodes(partition, slot_index + 1u64, limit);
+    }
+
+    machine union_active_wires(
+        partition: @mutable IslandPartition,
+        topology: @|topology|::Topology,
+        wire_index: u64,
+        wire_limit: u64,
+        machine_limit: u64
+    )
+        requires wire_index <= wire_limit && wire_limit <= |topology|::TOPOLOGY_MAX_WIRES && machine_limit <= MAX_RESIDENT_MACHINES
+        terminates by wire_limit - wire_index
+        reaches none
+    {
+        transition wire_index < wire_limit {
+            false -> {},
+            true -> union_one_wire(partition, topology, wire_index, wire_limit, machine_limit)
+        }
+    }
+
+    machine union_one_wire(
+        partition: @mutable IslandPartition,
+        topology: @|topology|::Topology,
+        wire_index: u64,
+        wire_limit: u64,
+        machine_limit: u64
+    )
+        requires wire_index < wire_limit && wire_limit <= |topology|::TOPOLOGY_MAX_WIRES && machine_limit <= MAX_RESIDENT_MACHINES
+        terminates by wire_limit - wire_index
+        reaches none
+    {
+        let current_wire: |wires|::LinkWire = topology.wires[wire_index];
+        let valid_endpoints: bool8 = current_wire.active && ((current_wire.machine_a as u64) < machine_limit) && ((current_wire.machine_b as u64) < machine_limit);
+        match valid_endpoints {
+            true -> merge_endpoints(partition, current_wire.machine_a, current_wire.machine_b),
+            false -> {}
+        };
+        union_active_wires(partition, topology, wire_index + 1u64, wire_limit, machine_limit);
+    }
+
+    machine merge_endpoints(
+        partition: @mutable IslandPartition,
+        machine_a: u32,
+        machine_b: u32
+    )
+        reaches none
+    {
+        let root_a: u32 = find_component_root(partition, machine_a);
+        let root_b: u32 = find_component_root(partition, machine_b);
+        let canonical_root: u32 = match root_a <= root_b {
+            true -> root_a,
+            false -> root_b
+        };
+        let attached_root: u32 = match root_a <= root_b {
+            true -> root_b,
+            false -> root_a
+        };
+        let attached_index: u64 = attached_root as u64;
+        transition (root_a != root_b) && (attached_index < MAX_RESIDENT_MACHINES) {
+            false -> {},
+            true -> write_parent(partition, attached_index, canonical_root)
+        }
+    }
+
+    machine write_parent(
+        partition: @mutable IslandPartition,
+        child_index: u64,
+        canonical_root: u32
+    )
+        requires child_index < MAX_RESIDENT_MACHINES
+        reaches none
+    {
+        partition.parent[child_index] = canonical_root;
+    }
+
+    machine compress_roots(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        limit: u64
+    )
+        requires slot_index <= limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - slot_index
+        reaches none
+    {
+        transition slot_index < limit {
+            false -> {},
+            true -> compress_one(partition, slot_index, limit)
+        }
+    }
+
+    machine compress_one(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        limit: u64
+    )
+        requires slot_index < limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - slot_index
+        reaches none
+    {
+        let root_node: u32 = find_component_root(partition, slot_index as u32);
+        partition.parent[slot_index] = root_node;
+        compress_roots(partition, slot_index + 1u64, limit);
+    }
+
+    machine assign_islands(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        limit: u64
+    )
+        requires slot_index <= limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - slot_index
+        reaches none
+    {
+        transition slot_index < limit {
+            false -> {},
+            true -> assign_one_machine(partition, slot_index, limit)
+        }
+    }
+
+    machine assign_one_machine(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        limit: u64
+    )
+        requires slot_index < limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - slot_index
+        reaches none
+    {
+        let root_node: u32 = partition.parent[slot_index];
+        let root_index: u64 = root_node as u64;
+        match root_index < MAX_RESIDENT_MACHINES {
+            true -> bind_machine_to_root_island(partition, slot_index, root_node, root_index),
+            false -> {}
+        };
+        assign_islands(partition, slot_index + 1u64, limit);
+    }
+
+    machine bind_machine_to_root_island(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        root_node: u32,
+        root_index: u64
+    )
+        requires slot_index < MAX_RESIDENT_MACHINES && root_index < MAX_RESIDENT_MACHINES
+        reaches none
+    {
+        let existing_id: u32 = partition.root_to_island[root_index];
+        transition existing_id == UNASSIGNED_ISLAND {
+            true -> create_island_for_root(partition, slot_index, root_node, root_index),
+            false -> join_existing_island(partition, slot_index, existing_id)
+        }
+    }
+
+    machine create_island_for_root(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        root_node: u32,
+        root_index: u64
+    )
+        requires slot_index < MAX_RESIDENT_MACHINES && root_index < MAX_RESIDENT_MACHINES
+        reaches none
+    {
+        transition partition.island_count < MAX_RESIDENT_MACHINES {
+            false -> {},
+            true -> store_new_island(partition, slot_index, root_node, root_index)
+        }
+    }
+
+    machine store_new_island(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        root_node: u32,
+        root_index: u64
+    )
+        requires slot_index < MAX_RESIDENT_MACHINES && root_index < MAX_RESIDENT_MACHINES && partition.island_count < MAX_RESIDENT_MACHINES
+        reaches none
+    {
+        let new_island_index: u64 = partition.island_count;
+        let new_island_id: u32 = new_island_index as u32;
+        partition.islands[new_island_index] = ClockIsland {
+            island_id: new_island_id,
+            kind_tag: ISLAND_INDEPENDENT,
+            root_machine_index: root_node,
+            member_count: 1u32,
+            active_wire_count: 0u32,
+            horizon_ps: 0u64
+        };
+        partition.root_to_island[root_index] = new_island_id;
+        partition.machine_to_island[slot_index] = new_island_id;
+        partition.island_count = new_island_index + 1u64;
+    }
+
+    machine join_existing_island(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        existing_id: u32
+    )
+        requires slot_index < MAX_RESIDENT_MACHINES
+        reaches none
+    {
+        let island_index: u64 = existing_id as u64;
+        transition island_index < MAX_RESIDENT_MACHINES {
+            false -> {},
+            true -> increment_island_members(partition, slot_index, existing_id, island_index)
+        }
+    }
+
+    machine increment_island_members(
+        partition: @mutable IslandPartition,
+        slot_index: u64,
+        existing_id: u32,
+        island_index: u64
+    )
+        requires slot_index < MAX_RESIDENT_MACHINES && island_index < MAX_RESIDENT_MACHINES
+        reaches none
+    {
+        partition.machine_to_island[slot_index] = existing_id;
+        partition.islands[island_index].member_count = partition.islands[island_index].member_count +% 1u32;
+        partition.islands[island_index].kind_tag = ISLAND_COUPLED;
+    }
+
+    machine apply_wire_horizons(
+        partition: @mutable IslandPartition,
+        topology: @|topology|::Topology,
+        wire_index: u64,
+        wire_limit: u64,
+        machine_limit: u64
+    )
+        requires wire_index <= wire_limit && wire_limit <= |topology|::TOPOLOGY_MAX_WIRES && machine_limit <= MAX_RESIDENT_MACHINES
+        terminates by wire_limit - wire_index
+        reaches none
+    {
+        transition wire_index < wire_limit {
+            false -> {},
+            true -> process_wire_horizon(partition, topology, wire_index, wire_limit, machine_limit)
+        }
+    }
+
+    machine process_wire_horizon(
+        partition: @mutable IslandPartition,
+        topology: @|topology|::Topology,
+        wire_index: u64,
+        wire_limit: u64,
+        machine_limit: u64
+    )
+        requires wire_index < wire_limit && wire_limit <= |topology|::TOPOLOGY_MAX_WIRES && machine_limit <= MAX_RESIDENT_MACHINES
+        terminates by wire_limit - wire_index
+        reaches none
+    {
+        let current_wire: |wires|::LinkWire = topology.wires[wire_index];
+        let valid_wire: bool8 = current_wire.active && ((current_wire.machine_a as u64) < machine_limit) && ((current_wire.machine_b as u64) < machine_limit);
+        match valid_wire {
+            true -> update_island_horizon(partition, current_wire.machine_a as u64, current_wire.min_propagation_ps),
+            false -> {}
+        };
+        apply_wire_horizons(partition, topology, wire_index + 1u64, wire_limit, machine_limit);
+    }
+
+    machine update_island_horizon(
+        partition: @mutable IslandPartition,
+        endpoint_index: u64,
+        wire_propagation_ps: u64
+    )
+        reaches none
+    {
+        transition endpoint_index < MAX_RESIDENT_MACHINES {
+            false -> {},
+            true -> apply_to_mapped_island(partition, endpoint_index, wire_propagation_ps)
+        }
+    }
+
+    machine apply_to_mapped_island(
+        partition: @mutable IslandPartition,
+        endpoint_index: u64,
+        wire_propagation_ps: u64
+    )
+        requires endpoint_index < MAX_RESIDENT_MACHINES
+        reaches none
+    {
+        let island_index: u64 = partition.machine_to_island[endpoint_index] as u64;
+        transition island_index < MAX_RESIDENT_MACHINES {
+            false -> {},
+            true -> record_wire_on_island(partition, island_index, wire_propagation_ps)
+        }
+    }
+
+    machine record_wire_on_island(
+        partition: @mutable IslandPartition,
+        island_index: u64,
+        wire_propagation_ps: u64
+    )
+        requires island_index < MAX_RESIDENT_MACHINES
+        reaches none
+    {
+        let prior_wires: u32 = partition.islands[island_index].active_wire_count;
+        let current_horizon: u64 = partition.islands[island_index].horizon_ps;
+        let next_horizon: u64 = match (prior_wires == 0u32) || (wire_propagation_ps < current_horizon) {
+            true -> wire_propagation_ps,
+            false -> current_horizon
+        };
+        partition.islands[island_index].active_wire_count = prior_wires +% 1u32;
+        partition.islands[island_index].horizon_ps = next_horizon;
+        partition.islands[island_index].kind_tag = ISLAND_COUPLED;
+    }
+
+    machine tally_island_kinds(
+        partition: @mutable IslandPartition,
+        island_index: u64,
+        limit: u64
+    )
+        requires island_index <= limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - island_index
+        reaches none
+    {
+        transition island_index < limit {
+            false -> {},
+            true -> tally_one(partition, island_index, limit)
+        }
+    }
+
+    machine tally_one(
+        partition: @mutable IslandPartition,
+        island_index: u64,
+        limit: u64
+    )
+        requires island_index < limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - island_index
+        reaches none
+    {
+        let is_coupled: bool8 = partition.islands[island_index].kind_tag == ISLAND_COUPLED;
+        let next_independent: u64 = match is_coupled {
+            true -> partition.independent_island_count,
+            false -> partition.independent_island_count +% 1u64
+        };
+        let next_coupled: u64 = match is_coupled {
+            true -> partition.coupled_island_count +% 1u64,
+            false -> partition.coupled_island_count
+        };
+        partition.independent_island_count = next_independent;
+        partition.coupled_island_count = next_coupled;
+        tally_island_kinds(partition, island_index + 1u64, limit);
+    }
+}
+
+public machine island_id_for_machine(
+    partition: @IslandPartition,
+    machine_index: u64
+) -> u32
+    reaches none
+{
+    transition machine_index < partition.machine_count {
+        false -> UNASSIGNED_ISLAND,
+        true -> read_mapping(partition, machine_index)
+    }
+
+    machine read_mapping(
+        partition: @IslandPartition,
+        machine_index: u64
+    ) -> u32
+        requires machine_index < MAX_RESIDENT_MACHINES
+        reaches none
+    {
+        partition.machine_to_island[machine_index]
+    }
+}
+
+// Returns the minimum `horizon_ps` across all `ISLAND_COUPLED` islands, or
+// `0u64` if every resident machine is in an independent island.
+public machine shortest_coupled_horizon_ps(
+    partition: @IslandPartition
+) -> u64
+    reaches none
+{
+    scan_islands(partition, 0u64, partition.island_count, 0u64)
+
+    machine scan_islands(
+        partition: @IslandPartition,
+        island_index: u64,
+        limit: u64,
+        best_horizon: u64
+    ) -> u64
+        requires island_index <= limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - island_index
+        reaches none
+    {
+        transition island_index < limit {
+            false -> best_horizon,
+            true -> inspect_island(partition, island_index, limit, best_horizon)
+        }
+    }
+
+    machine inspect_island(
+        partition: @IslandPartition,
+        island_index: u64,
+        limit: u64,
+        best_horizon: u64
+    ) -> u64
+        requires island_index < limit && limit <= MAX_RESIDENT_MACHINES
+        terminates by limit - island_index
+        reaches none
+    {
+        let current_island: ClockIsland = partition.islands[island_index];
+        let qualifies: bool8 = (current_island.kind_tag == ISLAND_COUPLED) && (current_island.horizon_ps > 0u64);
+        let next_best: u64 = match qualifies {
+            false -> best_horizon,
+            true ->
+                match (best_horizon == 0u64) || (current_island.horizon_ps < best_horizon) {
+                    true -> current_island.horizon_ps,
+                    false -> best_horizon
+                }
+        };
+        scan_islands(partition, island_index + 1u64, limit, next_best)
+    }
+}

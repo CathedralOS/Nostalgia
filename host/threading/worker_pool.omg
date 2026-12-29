@@ -1,0 +1,273 @@
+// Generalized lock-free ticket-draining worker pool state and dispatch loop.
+//
+// Consuming console fleets (NES, SNES, GBA, GameCube, Wii) implement `WorkerDispatch`
+// and select their provider in their app `build.omg`. All OS thread creation,
+// parking (`AtomicWaitWake`), epoch handshaking, and deterministic thread join
+// are shared here with zero per-console duplication.
+use {omega}/language/core/concurrency/wait_wake.omg as wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/wait_wake/wait_wake.omg as parking;
+use {system}/worker_pool/worker_pool.omg as sys_pool;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+
+public const MAX_POOL_WORKERS: u64 = 64u64;
+
+// Consuming fleets provide one concrete implementation of `WorkerDispatch` to
+// process disjoint ticket `item_index` in `[0, item_count)` inside an epoch.
+public boundary trait WorkerDispatch {
+    machine execute_item(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        item_index: u64,
+        base_address: u64,
+        item_stride: u64,
+        work_arg: u64
+    )
+        terminates?
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite;
+}
+
+public machine hardware_concurrency(
+) -> u64
+    reaches |wait|::WaitWake
+{
+    |sys_pool|::hardware_concurrency()
+}
+
+public machine initialize(
+    pool: @mutable |pool_state|::WorkerPoolState
+)
+    reaches none
+{
+    |sys_pool|::initialize(pool);
+}
+
+public machine wait_idle(
+    pool: @|pool_state|::WorkerPoolState
+)
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake
+{
+    blocks? |sys_pool|::wait_idle(pool);
+}
+
+// Signal shutdown, wake all parked OS workers, and deterministically join every thread handle.
+public machine shutdown_and_join(
+    pool: @|pool_state|::WorkerPoolState,
+    handles: |pool_state|::WorkerPoolHandles
+)
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake
+{
+    blocks? |sys_pool|::shutdown_and_join(pool, move handles);
+}
+
+// Drain remaining work tickets for the current epoch on the calling thread.
+public machine drain(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_id: u64
+)
+    terminates?
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let item_index: u64 = pool.next_ticket.fetch_add(1u64, ReceivePublish);
+    let total_items: u64 = pool.ticket_limit.load(NoOrdering);
+    transition item_index < total_items {
+        false -> {},
+        true -> run_ticket(pool, worker_id, item_index)
+    }
+
+    machine run_ticket(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        item_index: u64
+    )
+        terminates?
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let base_address: u64 = pool.output_addr.load(NoOrdering);
+        let item_stride: u64 = pool.output_len.load(NoOrdering);
+        let work_arg: u64 = pool.task_arg.load(NoOrdering);
+        WorkerDispatch::execute_item(pool, worker_id, item_index, base_address, item_stride, work_arg);
+        record_completion(pool, worker_id);
+        drain(pool, worker_id)
+    }
+
+    machine record_completion(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64
+    )
+        reaches none
+    {
+        transition worker_id < MAX_POOL_WORKERS {
+            false -> {},
+            true -> bump_slot(pool, worker_id)
+        }
+    }
+
+    machine bump_slot(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64
+    )
+        requires worker_id < MAX_POOL_WORKERS
+        reaches none
+    {
+        let slot: @|pool_state|::WorkerSlot = @pool.slots[worker_id];
+        _ = slot.completed.fetch_add(1u64, NoOrdering);
+    }
+}
+
+// Resident OS worker thread loop: registers startup, parks on `epoch`, drains
+// each published batch, and exits cleanly when `shutdown != 0`.
+public machine listen(
+    pool: @|pool_state|::WorkerPoolState
+)
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let worker_id: u64 = pool.next_worker_id.fetch_add(1u64, ReceivePublish);
+    _ = pool.started_workers.fetch_add(1u64, ReceivePublish);
+    _ = |parking|::AtomicWaitWake::wake_one(@pool.started_workers);
+    blocks? await_epoch(pool, worker_id, 0u64);
+
+    machine await_epoch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        seen_epoch: u64
+    )
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let current_epoch: u64 = pool.epoch.load(Receive);
+        let stopping: u64 = pool.shutdown.load(Receive);
+        transition {
+            stopping != 0u64 -> {},
+            current_epoch == seen_epoch -> blocks? park_on_epoch(pool, worker_id, seen_epoch),
+            _ -> blocks? run_epoch(pool, worker_id, current_epoch)
+        }
+    }
+
+    machine park_on_epoch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        seen_epoch: u64
+    )
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        _ = blocks? |parking|::AtomicWaitWake::wait(@pool.epoch, seen_epoch);
+        blocks? await_epoch(pool, worker_id, seen_epoch)
+    }
+
+    machine run_epoch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        current_epoch: u64
+    )
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        drain(pool, worker_id);
+        let before_sub: u64 = pool.active_workers.fetch_sub(1u64, ReceivePublish);
+        match before_sub == 1u64 {
+            true -> {
+                _ = |parking|::AtomicWaitWake::wake_one(@pool.active_workers);
+            },
+            false -> {}
+        };
+        blocks? await_epoch(pool, worker_id, current_epoch)
+    }
+}
+
+// Publish a raw-buffer work epoch (`item_count` disjoint elements of `item_stride`
+// bytes starting at `base_address`), wake all `worker_count` OS threads, help drain
+// tickets on the coordinator thread, and block until the release/acquire barrier completes.
+public machine dispatch_raw(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64,
+    base_address: u64,
+    item_stride: u64,
+    item_count: u64,
+    work_arg: u64
+)
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    transition item_count == 0u64 {
+        true -> {},
+        false -> blocks? run_dispatch(pool, worker_count, base_address, item_stride, item_count, work_arg)
+    }
+
+    machine run_dispatch(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        base_address: u64,
+        item_stride: u64,
+        item_count: u64,
+        work_arg: u64
+    )
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        blocks? |sys_pool|::wait_idle(pool);
+        pool.output_addr.store(base_address, Publish);
+        pool.output_len.store(item_stride, Publish);
+        pool.ticket_limit.store(item_count, Publish);
+        pool.task_arg.store(work_arg, Publish);
+        pool.next_ticket.store(0u64, Publish);
+        pool.active_workers.store(worker_count, Publish);
+        _ = pool.epoch.fetch_add(1u64, ReceivePublish);
+        match worker_count != 0u64 {
+            true -> {
+                _ = |parking|::AtomicWaitWake::wake_all(@pool.epoch);
+            },
+            false -> {}
+        };
+        drain(pool, worker_count);
+        blocks? |sys_pool|::wait_idle(pool);
+        pool.output_addr.store(0u64, Publish);
+        pool.output_len.store(0u64, Publish);
+    }
+}
+
+// Type-safe slice dispatch wrapper: computes `base_address` and `size_of::<Item>()`
+// and keeps `items` exclusively borrowed across the synchronous epoch barrier.
+public machine dispatch_slice<Item>(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64,
+    items: @mutable [Item],
+    work_arg: u64
+)
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    transition items.length == 0u64 {
+        true -> {},
+        false -> blocks? dispatch_non_empty(pool, worker_count, items, work_arg)
+    }
+
+    machine dispatch_non_empty<Elem>(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        items: @mutable [Elem],
+        work_arg: u64
+    )
+        requires items.length > 0u64
+        blocks?
+        terminates?
+        reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let base_address: u64 = address_of(@items[0u64]) as u64;
+        let item_stride: u64 = size_of::<Elem>();
+        blocks? dispatch_raw(pool, worker_count, base_address, item_stride, items.length, work_arg);
+    }
+}

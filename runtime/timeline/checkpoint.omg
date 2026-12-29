@@ -1,0 +1,1293 @@
+// Tiered checkpoint strategy (`FlatByteCopy` vs `CowPageStore`) and fail-closed
+// `NTST0001` whole-universe checkpoint envelope binary codec.
+//
+// Console-owned state codecs serialize their own slices into the envelope via
+// `append_machine_chunk` and recover them via `read_machine_chunk`.
+
+use {nostalgia_runtime_execution}/universe_time.omg;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_runtime_topology}/wires.omg;
+use {silicon_memory}/page_store.omg;
+
+public const FNV1A_OFFSET_BASIS_64: u64 = 0xCBF2_9CE4_8422_2325u64;
+public const FNV1A_PRIME_64: u64 = 0x0000_0100_0000_01B3u64;
+
+public const NTST_FORMAT_VERSION: u32 = 1u32;
+public const CHECKPOINT_MAX_MACHINES: u64 = 64u64;
+public const CHECKPOINT_MAX_WIRE_PACKETS: u64 = 32u64;
+public const CHECKPOINT_MAX_PAYLOAD_BYTES: u64 = 4096u64;
+
+public const NTST_HEADER_BYTES: u64 = 56u64;
+public const NTST_CHUNK_ENTRY_BYTES: u64 = 24u64;
+public const NTST_WIRE_PACKET_BYTES: u64 = 36u64;
+public const NTST_TRAILER_BYTES: u64 = 8u64;
+
+public data CodecCursor [copy] {
+    offset: u64;
+    overflowed: bool8;
+}
+
+public data ReadByteResult [copy] {
+    value: u8;
+    ok: bool8;
+}
+
+public data ReadU16Result [copy] {
+    value: u16;
+    ok: bool8;
+}
+
+public data ReadU32Result [copy] {
+    value: u32;
+    ok: bool8;
+}
+
+public data ReadU64Result [copy] {
+    value: u64;
+    ok: bool8;
+}
+
+public data CheckpointStrategy [copy] {
+    case FlatByteCopy;
+    case CowPageStore;
+}
+
+public data DecodedCheckpointStrategy [copy] {
+    case Invalid;
+    case Valid(strategy: CheckpointStrategy);
+}
+
+public data CowCheckpointRef<const PageSlots: u64> [copy] {
+    machine_id: u32;
+    universe_time: |universe_time|::UniverseTime;
+    address_space: |page_store|::CowAddressSpace<PageSlots>;
+}
+
+public data MachineChunkDescriptor [copy] {
+    machine_id: u32;
+    console_kind: |machines|::ConsoleKind;
+    strategy: CheckpointStrategy;
+    chunk_offset: u64;
+    chunk_length: u64;
+}
+
+public data CheckpointEnvelope
+    requires machine_count <= 64u64 && wire_packet_count <= 32u64 && payload_length <= 4096u64
+{
+    version: u32;
+    universe_time: |universe_time|::UniverseTime;
+    profile_hash: u64;
+    machine_count: u64;
+    chunks: [MachineChunkDescriptor; 64];
+    wire_packet_count: u64;
+    wire_packets: [|wires|::LinkPacket; 32];
+    payload_length: u64;
+    payload: [u8; 4096];
+    checksum: u64;
+}
+
+public data CheckpointEncodeResult [copy] {
+    case BufferTooSmall(required_bytes: u64);
+    case Encoded(bytes_written: u64, checksum: u64);
+}
+
+public data CheckpointDecodeError [copy] {
+    case TruncatedHeader;
+    case BadMagicOrVersion;
+    case InvalidCounts;
+    case TruncatedBody;
+    case TrailingBytes;
+    case InvalidFieldEncoding;
+    case ChecksumMismatch;
+}
+
+public data CheckpointDecodeOutcome [copy] {
+    case Ok(bytes_read: u64);
+    case Invalid(error: CheckpointDecodeError);
+}
+
+// ---------------------------------------------------------------------------
+// Crash-free FNV-1a and little-endian binary cursor primitives
+// ---------------------------------------------------------------------------
+
+public machine create_codec_cursor(
+) -> CodecCursor
+    reaches none
+{
+    CodecCursor { offset: 0u64, overflowed: false }
+}
+
+public machine fnv1a_step_byte(
+    hash_state: u64,
+    byte_value: u8
+) -> u64
+    reaches none
+{
+    (hash_state ^ (byte_value as u64)) *% FNV1A_PRIME_64
+}
+
+public machine fnv1a_hash_u64(
+    hash_state: u64,
+    word_value: u64
+) -> u64
+    reaches none
+{
+    let step_0: u64 = fnv1a_step_byte(hash_state, (word_value & 0xFFu64) as u8);
+    let step_1: u64 = fnv1a_step_byte(step_0, ((word_value >> 8u64) & 0xFFu64) as u8);
+    let step_2: u64 = fnv1a_step_byte(step_1, ((word_value >> 16u64) & 0xFFu64) as u8);
+    let step_3: u64 = fnv1a_step_byte(step_2, ((word_value >> 24u64) & 0xFFu64) as u8);
+    let step_4: u64 = fnv1a_step_byte(step_3, ((word_value >> 32u64) & 0xFFu64) as u8);
+    let step_5: u64 = fnv1a_step_byte(step_4, ((word_value >> 40u64) & 0xFFu64) as u8);
+    let step_6: u64 = fnv1a_step_byte(step_5, ((word_value >> 48u64) & 0xFFu64) as u8);
+    fnv1a_step_byte(step_6, ((word_value >> 56u64) & 0xFFu64) as u8)
+}
+
+public machine fnv1a_hash_bytes(
+    bytes: @[u8]
+) -> u64
+    reaches none
+{
+    hash_loop(bytes, 0u64, FNV1A_OFFSET_BASIS_64)
+
+    machine hash_loop(
+        bytes: @[u8],
+        byte_index: u64,
+        hash_state: u64
+    ) -> u64
+        requires byte_index <= bytes.length
+        terminates by bytes.length - byte_index
+        reaches none
+    {
+        transition byte_index < bytes.length {
+            false -> hash_state,
+            true -> hash_one(bytes, byte_index, hash_state)
+        }
+    }
+
+    machine hash_one(
+        bytes: @[u8],
+        byte_index: u64,
+        hash_state: u64
+    ) -> u64
+        requires byte_index < bytes.length
+        terminates by bytes.length - byte_index
+        reaches none
+    {
+        hash_loop(bytes, byte_index + 1u64, fnv1a_step_byte(hash_state, bytes[byte_index]))
+    }
+}
+
+public machine write_u8(
+    cursor: @mutable CodecCursor,
+    output: @mutable [u8],
+    value: u8
+)
+    reaches none
+{
+    let can_write: bool8 = !cursor.overflowed && (cursor.offset < output.length);
+    transition can_write {
+        false -> mark_overflow(cursor),
+        true -> store_byte(cursor, output, value)
+    }
+
+    machine mark_overflow(
+        cursor: @mutable CodecCursor
+    )
+        reaches none
+    {
+        cursor.overflowed = true;
+    }
+
+    machine store_byte(
+        cursor: @mutable CodecCursor,
+        output: @mutable [u8],
+        value: u8
+    )
+        requires cursor.offset < output.length
+        reaches none
+    {
+        output[cursor.offset] = value;
+        cursor.offset = cursor.offset + 1u64;
+    }
+}
+
+public machine write_u16_le(
+    cursor: @mutable CodecCursor,
+    output: @mutable [u8],
+    value: u16
+)
+    reaches none
+{
+    write_u8(cursor, output, (value & 0x00FFu16) as u8);
+    write_u8(cursor, output, ((value >> 8u16) & 0x00FFu16) as u8);
+}
+
+public machine write_u32_le(
+    cursor: @mutable CodecCursor,
+    output: @mutable [u8],
+    value: u32
+)
+    reaches none
+{
+    write_u8(cursor, output, (value & 0x0000_00FFu32) as u8);
+    write_u8(cursor, output, ((value >> 8u32) & 0x0000_00FFu32) as u8);
+    write_u8(cursor, output, ((value >> 16u32) & 0x0000_00FFu32) as u8);
+    write_u8(cursor, output, ((value >> 24u32) & 0x0000_00FFu32) as u8);
+}
+
+public machine write_u64_le(
+    cursor: @mutable CodecCursor,
+    output: @mutable [u8],
+    value: u64
+)
+    reaches none
+{
+    write_u32_le(cursor, output, (value & 0x0000_0000_FFFF_FFFFu64) as u32);
+    write_u32_le(cursor, output, ((value >> 32u64) & 0x0000_0000_FFFF_FFFFu64) as u32);
+}
+
+public machine read_u8(
+    cursor: @mutable CodecCursor,
+    input: @[u8]
+) -> ReadByteResult
+    reaches none
+{
+    let can_read: bool8 = !cursor.overflowed && (cursor.offset < input.length);
+    transition can_read {
+        false -> fail_read(cursor),
+        true -> take_byte(cursor, input)
+    }
+
+    machine fail_read(
+        cursor: @mutable CodecCursor
+    ) -> ReadByteResult
+        reaches none
+    {
+        cursor.overflowed = true;
+        ReadByteResult { value: 0u8, ok: false }
+    }
+
+    machine take_byte(
+        cursor: @mutable CodecCursor,
+        input: @[u8]
+    ) -> ReadByteResult
+        requires cursor.offset < input.length
+        reaches none
+    {
+        let byte_value: u8 = input[cursor.offset];
+        cursor.offset = cursor.offset + 1u64;
+        ReadByteResult { value: byte_value, ok: true }
+    }
+}
+
+public machine read_u16_le(
+    cursor: @mutable CodecCursor,
+    input: @[u8]
+) -> ReadU16Result
+    reaches none
+{
+    let low_byte: ReadByteResult = read_u8(cursor, input);
+    let high_byte: ReadByteResult = read_u8(cursor, input);
+    let ok: bool8 = low_byte.ok && high_byte.ok;
+    let combined: u16 = (low_byte.value as u16) | ((high_byte.value as u16) <<% 8u16);
+    ReadU16Result { value: combined, ok: ok }
+}
+
+public machine read_u32_le(
+    cursor: @mutable CodecCursor,
+    input: @[u8]
+) -> ReadU32Result
+    reaches none
+{
+    let byte_0: ReadByteResult = read_u8(cursor, input);
+    let byte_1: ReadByteResult = read_u8(cursor, input);
+    let byte_2: ReadByteResult = read_u8(cursor, input);
+    let byte_3: ReadByteResult = read_u8(cursor, input);
+    let ok: bool8 = byte_0.ok && byte_1.ok && byte_2.ok && byte_3.ok;
+    let combined: u32 = (byte_0.value as u32) | ((byte_1.value as u32) <<% 8u32) | ((byte_2.value as u32) <<% 16u32) | ((byte_3.value as u32) <<% 24u32);
+    ReadU32Result { value: combined, ok: ok }
+}
+
+public machine read_u64_le(
+    cursor: @mutable CodecCursor,
+    input: @[u8]
+) -> ReadU64Result
+    reaches none
+{
+    let low_word: ReadU32Result = read_u32_le(cursor, input);
+    let high_word: ReadU32Result = read_u32_le(cursor, input);
+    let ok: bool8 = low_word.ok && high_word.ok;
+    let combined: u64 = (low_word.value as u64) | ((high_word.value as u64) <<% 32u64);
+    ReadU64Result { value: combined, ok: ok }
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint strategy selection & CoW PageStore integration
+// ---------------------------------------------------------------------------
+
+public machine recommend_checkpoint_strategy(
+    console_kind: |machines|::ConsoleKind
+) -> CheckpointStrategy
+    reaches none
+{
+    transition console_kind {
+        |machines|::ConsoleKind::Nes -> CheckpointStrategy::FlatByteCopy,
+        |machines|::ConsoleKind::Snes -> CheckpointStrategy::FlatByteCopy,
+        |machines|::ConsoleKind::Genesis -> CheckpointStrategy::FlatByteCopy,
+        |machines|::ConsoleKind::Gba -> CheckpointStrategy::FlatByteCopy,
+        |machines|::ConsoleKind::N64 -> CheckpointStrategy::CowPageStore,
+        |machines|::ConsoleKind::Ps1 -> CheckpointStrategy::CowPageStore,
+        |machines|::ConsoleKind::Ps2 -> CheckpointStrategy::CowPageStore,
+        |machines|::ConsoleKind::Dreamcast -> CheckpointStrategy::CowPageStore,
+        |machines|::ConsoleKind::GameCube -> CheckpointStrategy::CowPageStore,
+        |machines|::ConsoleKind::Wii -> CheckpointStrategy::CowPageStore
+    }
+}
+
+public machine checkpoint_strategy_to_u8(
+    strategy: CheckpointStrategy
+) -> u8
+    reaches none
+{
+    transition strategy {
+        CheckpointStrategy::FlatByteCopy -> 0u8,
+        CheckpointStrategy::CowPageStore -> 1u8
+    }
+}
+
+public machine checkpoint_strategy_from_u8(
+    raw_tag: u8
+) -> DecodedCheckpointStrategy
+    reaches none
+{
+    transition raw_tag {
+        0u8 -> DecodedCheckpointStrategy::Valid { strategy: CheckpointStrategy::FlatByteCopy },
+        1u8 -> DecodedCheckpointStrategy::Valid { strategy: CheckpointStrategy::CowPageStore },
+        _ -> DecodedCheckpointStrategy::Invalid
+    }
+}
+
+public machine fork_cow_checkpoint<const PoolCapacity: u64, const PageSlots: u64>(
+    machine_id: u32,
+    timestamp: |universe_time|::UniverseTime,
+    live_space: @|page_store|::CowAddressSpace<PageSlots>,
+    page_pool: @mutable |page_store|::CowPagePool<PoolCapacity>
+) -> CowCheckpointRef<PageSlots>
+    reaches none
+{
+    let forked_space: |page_store|::CowAddressSpace<PageSlots> = |page_store|::fork_address_space::<PoolCapacity, PageSlots>(live_space, page_pool);
+    CowCheckpointRef {
+        machine_id: machine_id,
+        universe_time: timestamp,
+        address_space: forked_space
+    }
+}
+
+public machine release_cow_checkpoint<const PoolCapacity: u64, const PageSlots: u64>(
+    checkpoint_ref: @mutable CowCheckpointRef<PageSlots>,
+    page_pool: @mutable |page_store|::CowPagePool<PoolCapacity>
+)
+    reaches none
+{
+    |page_store|::release_address_space::<PoolCapacity, PageSlots>(@mutable checkpoint_ref.address_space, page_pool);
+}
+
+// ---------------------------------------------------------------------------
+// NTST0001 CheckpointEnvelope construction & binary codec
+// ---------------------------------------------------------------------------
+
+public machine create_checkpoint_envelope(
+    timestamp: |universe_time|::UniverseTime,
+    profile_hash: u64
+) -> CheckpointEnvelope
+    reaches none
+{
+    CheckpointEnvelope {
+        version: NTST_FORMAT_VERSION,
+        universe_time: timestamp,
+        profile_hash: profile_hash,
+        machine_count: 0u64,
+        wire_packet_count: 0u64,
+        payload_length: 0u64,
+        checksum: 0u64,
+        ..
+    }
+}
+
+public machine reset_checkpoint_envelope(
+    envelope: @mutable CheckpointEnvelope,
+    timestamp: |universe_time|::UniverseTime,
+    profile_hash: u64
+)
+    reaches none
+{
+    envelope.version = NTST_FORMAT_VERSION;
+    envelope.universe_time = timestamp;
+    envelope.profile_hash = profile_hash;
+    envelope.machine_count = 0u64;
+    envelope.wire_packet_count = 0u64;
+    envelope.payload_length = 0u64;
+    envelope.checksum = 0u64;
+}
+
+public machine append_machine_chunk(
+    envelope: @mutable CheckpointEnvelope,
+    machine_id: u32,
+    console_kind: |machines|::ConsoleKind,
+    strategy: CheckpointStrategy,
+    chunk_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let room_for_chunk: bool8 = (envelope.machine_count < CHECKPOINT_MAX_MACHINES) && (chunk_bytes.length <= (CHECKPOINT_MAX_PAYLOAD_BYTES - envelope.payload_length));
+    transition room_for_chunk {
+        false -> false,
+        true -> store_chunk(envelope, machine_id, console_kind, strategy, chunk_bytes)
+    }
+
+    machine store_chunk(
+        envelope: @mutable CheckpointEnvelope,
+        machine_id: u32,
+        console_kind: |machines|::ConsoleKind,
+        strategy: CheckpointStrategy,
+        chunk_bytes: @[u8]
+    ) -> bool8
+        requires envelope.machine_count < CHECKPOINT_MAX_MACHINES && chunk_bytes.length <= (CHECKPOINT_MAX_PAYLOAD_BYTES - envelope.payload_length)
+        reaches none
+    {
+        let start_offset: u64 = envelope.payload_length;
+        copy_chunk_bytes(envelope, chunk_bytes, start_offset, 0u64);
+        let chunk_slot: u64 = envelope.machine_count;
+        envelope.chunks[chunk_slot] = MachineChunkDescriptor {
+            machine_id: machine_id,
+            console_kind: console_kind,
+            strategy: strategy,
+            chunk_offset: start_offset,
+            chunk_length: chunk_bytes.length
+        };
+        envelope.machine_count = chunk_slot + 1u64;
+        envelope.payload_length = start_offset + chunk_bytes.length;
+        true
+    }
+
+    machine copy_chunk_bytes(
+        envelope: @mutable CheckpointEnvelope,
+        chunk_bytes: @[u8],
+        base_offset: u64,
+        byte_index: u64
+    )
+        requires base_offset <= CHECKPOINT_MAX_PAYLOAD_BYTES
+            && chunk_bytes.length <= (CHECKPOINT_MAX_PAYLOAD_BYTES - base_offset)
+            && byte_index <= chunk_bytes.length
+        terminates by chunk_bytes.length - byte_index
+        reaches none
+    {
+        transition byte_index < chunk_bytes.length {
+            false -> {},
+            true -> copy_one_byte(envelope, chunk_bytes, base_offset, byte_index)
+        }
+    }
+
+    machine copy_one_byte(
+        envelope: @mutable CheckpointEnvelope,
+        chunk_bytes: @[u8],
+        base_offset: u64,
+        byte_index: u64
+    )
+        requires base_offset <= CHECKPOINT_MAX_PAYLOAD_BYTES
+            && chunk_bytes.length <= (CHECKPOINT_MAX_PAYLOAD_BYTES - base_offset)
+            && byte_index < chunk_bytes.length
+        terminates by chunk_bytes.length - byte_index
+        reaches none
+    {
+        envelope.payload[base_offset + byte_index] = chunk_bytes[byte_index];
+        copy_chunk_bytes(envelope, chunk_bytes, base_offset, byte_index + 1u64);
+    }
+}
+
+public machine append_wire_packet(
+    envelope: @mutable CheckpointEnvelope,
+    packet: |wires|::LinkPacket
+) -> bool8
+    reaches none
+{
+    transition envelope.wire_packet_count < CHECKPOINT_MAX_WIRE_PACKETS {
+        false -> false,
+        true -> store_packet(envelope, packet)
+    }
+
+    machine store_packet(
+        envelope: @mutable CheckpointEnvelope,
+        packet: |wires|::LinkPacket
+    ) -> bool8
+        requires envelope.wire_packet_count < CHECKPOINT_MAX_WIRE_PACKETS
+        reaches none
+    {
+        let packet_slot: u64 = envelope.wire_packet_count;
+        envelope.wire_packets[packet_slot] = packet;
+        envelope.wire_packet_count = packet_slot + 1u64;
+        true
+    }
+}
+
+public machine read_machine_chunk(
+    envelope: @CheckpointEnvelope,
+    chunk_index: u64,
+    destination: @mutable [u8]
+) -> u64
+    reaches none
+{
+    transition chunk_index < envelope.machine_count {
+        false -> 0u64,
+        true -> validate_bounds(envelope, chunk_index, destination)
+    }
+
+    machine validate_bounds(
+        envelope: @CheckpointEnvelope,
+        chunk_index: u64,
+        destination: @mutable [u8]
+    ) -> u64
+        requires chunk_index < CHECKPOINT_MAX_MACHINES
+        reaches none
+    {
+        let desc: MachineChunkDescriptor = envelope.chunks[chunk_index];
+        let offset_valid: bool8 = (desc.chunk_offset <= envelope.payload_length) && (desc.chunk_offset <= CHECKPOINT_MAX_PAYLOAD_BYTES);
+        transition offset_valid {
+            false -> 0u64,
+            true -> check_length(envelope, desc.chunk_offset, desc.chunk_length, destination)
+        }
+    }
+
+    machine check_length(
+        envelope: @CheckpointEnvelope,
+        base_offset: u64,
+        length: u64,
+        destination: @mutable [u8]
+    ) -> u64
+        requires base_offset <= envelope.payload_length && base_offset <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        reaches none
+    {
+        let length_valid: bool8 = (length <= (envelope.payload_length - base_offset)) && (length <= (CHECKPOINT_MAX_PAYLOAD_BYTES - base_offset))
+            && (length <= destination.length);
+        transition length_valid {
+            false -> 0u64,
+            true -> copy_out(envelope, base_offset, length, destination, 0u64)
+        }
+    }
+
+    machine copy_out(
+        envelope: @CheckpointEnvelope,
+        base_offset: u64,
+        length: u64,
+        destination: @mutable [u8],
+        byte_index: u64
+    ) -> u64
+        requires byte_index <= length
+            && base_offset <= CHECKPOINT_MAX_PAYLOAD_BYTES
+            && length <= (CHECKPOINT_MAX_PAYLOAD_BYTES - base_offset)
+            && length <= destination.length
+        terminates by length - byte_index
+        reaches none
+    {
+        transition byte_index < length {
+            false -> length,
+            true -> copy_out_byte(envelope, base_offset, length, destination, byte_index)
+        }
+    }
+
+    machine copy_out_byte(
+        envelope: @CheckpointEnvelope,
+        base_offset: u64,
+        length: u64,
+        destination: @mutable [u8],
+        byte_index: u64
+    ) -> u64
+        requires byte_index < length
+            && base_offset <= CHECKPOINT_MAX_PAYLOAD_BYTES
+            && length <= (CHECKPOINT_MAX_PAYLOAD_BYTES - base_offset)
+            && length <= destination.length
+        terminates by length - byte_index
+        reaches none
+    {
+        destination[byte_index] = envelope.payload[base_offset + byte_index];
+        copy_out(envelope, base_offset, length, destination, byte_index + 1u64)
+    }
+}
+
+public machine checkpoint_envelope_encoded_size(
+    envelope: @CheckpointEnvelope
+) -> u64
+    reaches none
+{
+    let chunks_bytes: u64 = envelope.machine_count *% NTST_CHUNK_ENTRY_BYTES;
+    let packets_bytes: u64 = envelope.wire_packet_count *% NTST_WIRE_PACKET_BYTES;
+    NTST_HEADER_BYTES +% chunks_bytes +% packets_bytes +% envelope.payload_length +% NTST_TRAILER_BYTES
+}
+
+public machine encode_checkpoint_envelope(
+    envelope: @CheckpointEnvelope,
+    output: @mutable [u8]
+) -> CheckpointEncodeResult
+    reaches none
+{
+    let required_bytes: u64 = checkpoint_envelope_encoded_size(envelope);
+    transition (output.length >= required_bytes) && (required_bytes >= (NTST_HEADER_BYTES +% NTST_TRAILER_BYTES)) {
+        false -> CheckpointEncodeResult::BufferTooSmall { required_bytes: required_bytes },
+        true -> serialize_envelope(envelope, output, required_bytes)
+    }
+
+    machine serialize_envelope(
+        envelope: @CheckpointEnvelope,
+        output: @mutable [u8],
+        required_bytes: u64
+    ) -> CheckpointEncodeResult
+        requires output.length >= required_bytes && required_bytes >= (NTST_HEADER_BYTES + NTST_TRAILER_BYTES)
+        reaches none
+    {
+        mutable cursor: CodecCursor = create_codec_cursor();
+        // Magic "NTST0001"
+        write_u8(@mutable cursor, output, 0x4Eu8);
+        write_u8(@mutable cursor, output, 0x54u8);
+        write_u8(@mutable cursor, output, 0x53u8);
+        write_u8(@mutable cursor, output, 0x54u8);
+        write_u8(@mutable cursor, output, 0x30u8);
+        write_u8(@mutable cursor, output, 0x30u8);
+        write_u8(@mutable cursor, output, 0x30u8);
+        write_u8(@mutable cursor, output, 0x31u8);
+
+        write_u32_le(@mutable cursor, output, NTST_FORMAT_VERSION);
+        write_u32_le(@mutable cursor, output, 0u32);
+        write_u64_le(@mutable cursor, output, envelope.universe_time.hi);
+        write_u64_le(@mutable cursor, output, envelope.universe_time.lo);
+        write_u64_le(@mutable cursor, output, envelope.profile_hash);
+        write_u32_le(@mutable cursor, output, envelope.machine_count as u32);
+        write_u32_le(@mutable cursor, output, envelope.wire_packet_count as u32);
+        write_u64_le(@mutable cursor, output, envelope.payload_length);
+
+        write_chunks(envelope, @mutable cursor, output, 0u64, envelope.machine_count);
+        write_packets(envelope, @mutable cursor, output, 0u64, envelope.wire_packet_count);
+        write_payload_bytes(envelope, @mutable cursor, output, 0u64, envelope.payload_length);
+
+        let hash_limit: u64 = required_bytes - NTST_TRAILER_BYTES;
+        let computed_checksum: u64 = fnv1a_hash_bytes(@output[0u64..hash_limit]);
+        write_u64_le(@mutable cursor, output, computed_checksum);
+        CheckpointEncodeResult::Encoded { bytes_written: required_bytes, checksum: computed_checksum }
+    }
+
+    machine write_chunks(
+        envelope: @CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        output: @mutable [u8],
+        chunk_index: u64,
+        limit: u64
+    )
+        requires chunk_index <= limit && limit <= CHECKPOINT_MAX_MACHINES
+        terminates by limit - chunk_index
+        reaches none
+    {
+        transition chunk_index < limit {
+            false -> {},
+            true -> write_one_chunk(envelope, cursor, output, chunk_index, limit)
+        }
+    }
+
+    machine write_one_chunk(
+        envelope: @CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        output: @mutable [u8],
+        chunk_index: u64,
+        limit: u64
+    )
+        requires chunk_index < limit && limit <= CHECKPOINT_MAX_MACHINES
+        terminates by limit - chunk_index
+        reaches none
+    {
+        let desc: MachineChunkDescriptor = envelope.chunks[chunk_index];
+        write_u32_le(cursor, output, desc.machine_id);
+        write_u8(cursor, output, |machines|::console_kind_to_u8(desc.console_kind));
+        write_u8(cursor, output, checkpoint_strategy_to_u8(desc.strategy));
+        write_u16_le(cursor, output, 0u16);
+        write_u64_le(cursor, output, desc.chunk_offset);
+        write_u64_le(cursor, output, desc.chunk_length);
+        write_chunks(envelope, cursor, output, chunk_index + 1u64, limit);
+    }
+
+    machine write_packets(
+        envelope: @CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        output: @mutable [u8],
+        packet_index: u64,
+        limit: u64
+    )
+        requires packet_index <= limit && limit <= CHECKPOINT_MAX_WIRE_PACKETS
+        terminates by limit - packet_index
+        reaches none
+    {
+        transition packet_index < limit {
+            false -> {},
+            true -> write_one_packet(envelope, cursor, output, packet_index, limit)
+        }
+    }
+
+    machine write_one_packet(
+        envelope: @CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        output: @mutable [u8],
+        packet_index: u64,
+        limit: u64
+    )
+        requires packet_index < limit && limit <= CHECKPOINT_MAX_WIRE_PACKETS
+        terminates by limit - packet_index
+        reaches none
+    {
+        let packet: |wires|::LinkPacket = envelope.wire_packets[packet_index];
+        write_u64_le(cursor, output, packet.deliver_at_hi);
+        write_u64_le(cursor, output, packet.deliver_at_lo);
+        write_u32_le(cursor, output, packet.source_machine);
+        write_u32_le(cursor, output, packet.target_machine);
+        write_u8(cursor, output, packet.port_index);
+        write_u8(cursor, output, packet.payload_length);
+        write_u16_le(cursor, output, 0u16);
+        write_u8(cursor, output, packet.payload[0]);
+        write_u8(cursor, output, packet.payload[1]);
+        write_u8(cursor, output, packet.payload[2]);
+        write_u8(cursor, output, packet.payload[3]);
+        write_u8(cursor, output, packet.payload[4]);
+        write_u8(cursor, output, packet.payload[5]);
+        write_u8(cursor, output, packet.payload[6]);
+        write_u8(cursor, output, packet.payload[7]);
+        write_packets(envelope, cursor, output, packet_index + 1u64, limit);
+    }
+
+    machine write_payload_bytes(
+        envelope: @CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        output: @mutable [u8],
+        byte_index: u64,
+        limit: u64
+    )
+        requires byte_index <= limit && limit <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        terminates by limit - byte_index
+        reaches none
+    {
+        transition byte_index < limit {
+            false -> {},
+            true -> write_one_payload_byte(envelope, cursor, output, byte_index, limit)
+        }
+    }
+
+    machine write_one_payload_byte(
+        envelope: @CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        output: @mutable [u8],
+        byte_index: u64,
+        limit: u64
+    )
+        requires byte_index < limit && limit <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        terminates by limit - byte_index
+        reaches none
+    {
+        write_u8(cursor, output, envelope.payload[byte_index]);
+        write_payload_bytes(envelope, cursor, output, byte_index + 1u64, limit);
+    }
+}
+
+public machine has_ntst_magic(
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    transition input.length >= 8u64 {
+        false -> false,
+        true -> check_magic_bytes(input)
+    }
+
+    machine check_magic_bytes(
+        input: @[u8]
+    ) -> bool8
+        requires input.length >= 8u64
+        reaches none
+    {
+        (input[0] == 0x4Eu8) && (input[1] == 0x54u8) && (input[2] == 0x53u8) && (input[3] == 0x54u8) && (input[4] == 0x30u8) && (input[5] == 0x30u8)
+            && (input[6] == 0x30u8) && (input[7] == 0x31u8)
+    }
+}
+
+public machine decode_checkpoint_envelope(
+    input: @[u8],
+    out_envelope: @mutable CheckpointEnvelope
+) -> CheckpointDecodeOutcome
+    reaches none
+{
+    transition input.length >= (NTST_HEADER_BYTES +% NTST_TRAILER_BYTES) {
+        false -> CheckpointDecodeOutcome::Invalid { error: CheckpointDecodeError::TruncatedHeader },
+        true -> parse_header(input, out_envelope)
+    }
+
+    machine parse_header(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope
+    ) -> CheckpointDecodeOutcome
+        requires input.length >= (NTST_HEADER_BYTES + NTST_TRAILER_BYTES)
+        reaches none
+    {
+        let magic_ok: bool8 = has_ntst_magic(input);
+        transition magic_ok {
+            false -> CheckpointDecodeOutcome::Invalid { error: CheckpointDecodeError::BadMagicOrVersion },
+            true -> read_header_fields(input, out_envelope)
+        }
+    }
+
+    machine read_header_fields(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope
+    ) -> CheckpointDecodeOutcome
+        requires input.length >= (NTST_HEADER_BYTES + NTST_TRAILER_BYTES)
+        reaches none
+    {
+        mutable cursor: CodecCursor = CodecCursor { offset: 8u64, overflowed: false };
+        let version_res: ReadU32Result = read_u32_le(@mutable cursor, input);
+        let reserved_res: ReadU32Result = read_u32_le(@mutable cursor, input);
+        let time_hi_res: ReadU64Result = read_u64_le(@mutable cursor, input);
+        let time_lo_res: ReadU64Result = read_u64_le(@mutable cursor, input);
+        let profile_hash_res: ReadU64Result = read_u64_le(@mutable cursor, input);
+        let machine_count_res: ReadU32Result = read_u32_le(@mutable cursor, input);
+        let wire_count_res: ReadU32Result = read_u32_le(@mutable cursor, input);
+        let payload_len_res: ReadU64Result = read_u64_le(@mutable cursor, input);
+
+        let header_ok: bool8 = !cursor.overflowed && (version_res.value == NTST_FORMAT_VERSION) && (reserved_res.value == 0u32);
+        let parsed_timestamp: |universe_time|::UniverseTime = |universe_time|::universe_time_from_parts(time_hi_res.value, time_lo_res.value);
+        transition header_ok {
+            false -> CheckpointDecodeOutcome::Invalid { error: CheckpointDecodeError::BadMagicOrVersion },
+            true ->
+                validate_counts_and_checksum(
+                    input,
+                    out_envelope,
+                    @mutable cursor,
+                    parsed_timestamp,
+                    profile_hash_res.value,
+                    machine_count_res.value as u64,
+                    wire_count_res.value as u64,
+                    payload_len_res.value
+                )
+        }
+    }
+
+    machine validate_counts_and_checksum(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        timestamp: |universe_time|::UniverseTime,
+        profile_hash: u64,
+        machine_count: u64,
+        wire_packet_count: u64,
+        payload_length: u64
+    ) -> CheckpointDecodeOutcome
+        requires input.length >= (NTST_HEADER_BYTES + NTST_TRAILER_BYTES)
+        reaches none
+    {
+        let counts_ok: bool8 = (machine_count <= CHECKPOINT_MAX_MACHINES) && (wire_packet_count <= CHECKPOINT_MAX_WIRE_PACKETS) && (payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES);
+        transition counts_ok {
+            false -> CheckpointDecodeOutcome::Invalid { error: CheckpointDecodeError::InvalidCounts },
+            true -> check_total_length(input, out_envelope, cursor, timestamp, profile_hash, machine_count, wire_packet_count, payload_length)
+        }
+    }
+
+    machine check_total_length(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        timestamp: |universe_time|::UniverseTime,
+        profile_hash: u64,
+        machine_count: u64,
+        wire_packet_count: u64,
+        payload_length: u64
+    ) -> CheckpointDecodeOutcome
+        requires machine_count <= CHECKPOINT_MAX_MACHINES
+            && wire_packet_count <= CHECKPOINT_MAX_WIRE_PACKETS
+            && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+            && input.length >= (NTST_HEADER_BYTES + NTST_TRAILER_BYTES)
+        reaches none
+    {
+        let expected_bytes: u64 = NTST_HEADER_BYTES +% (machine_count *% NTST_CHUNK_ENTRY_BYTES) +% (wire_packet_count *% NTST_WIRE_PACKET_BYTES) +% payload_length +% NTST_TRAILER_BYTES;
+        transition input.length < expected_bytes {
+            true -> CheckpointDecodeOutcome::Invalid { error: CheckpointDecodeError::TruncatedBody },
+            false -> check_exact_length(input, out_envelope, cursor, timestamp, profile_hash, machine_count, wire_packet_count, payload_length, expected_bytes)
+        }
+    }
+
+    machine check_exact_length(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        timestamp: |universe_time|::UniverseTime,
+        profile_hash: u64,
+        machine_count: u64,
+        wire_packet_count: u64,
+        payload_length: u64,
+        expected_bytes: u64
+    ) -> CheckpointDecodeOutcome
+        requires machine_count <= CHECKPOINT_MAX_MACHINES
+            && wire_packet_count <= CHECKPOINT_MAX_WIRE_PACKETS
+            && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+            && input.length >= expected_bytes
+            && expected_bytes >= (NTST_HEADER_BYTES + NTST_TRAILER_BYTES)
+        reaches none
+    {
+        transition input.length > expected_bytes {
+            true -> CheckpointDecodeOutcome::Invalid { error: CheckpointDecodeError::TrailingBytes },
+            false -> decode_body(input, out_envelope, cursor, timestamp, profile_hash, machine_count, wire_packet_count, payload_length, expected_bytes)
+        }
+    }
+
+    machine decode_body(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        timestamp: |universe_time|::UniverseTime,
+        profile_hash: u64,
+        machine_count: u64,
+        wire_packet_count: u64,
+        payload_length: u64,
+        expected_bytes: u64
+    ) -> CheckpointDecodeOutcome
+        requires machine_count <= CHECKPOINT_MAX_MACHINES
+            && wire_packet_count <= CHECKPOINT_MAX_WIRE_PACKETS
+            && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+            && input.length == expected_bytes
+            && expected_bytes >= (NTST_HEADER_BYTES + NTST_TRAILER_BYTES)
+        reaches none
+    {
+        reset_checkpoint_envelope(out_envelope, timestamp, profile_hash);
+        let chunks_ok: bool8 = read_chunks(input, out_envelope, cursor, 0u64, machine_count, payload_length);
+        let packets_ok: bool8 = match chunks_ok {
+            true -> read_packets(input, out_envelope, cursor, 0u64, wire_packet_count),
+            false -> false
+        };
+        let payload_ok: bool8 = match packets_ok {
+            true -> read_payload(input, out_envelope, cursor, 0u64, payload_length),
+            false -> false
+        };
+        transition payload_ok {
+            false -> CheckpointDecodeOutcome::Invalid { error: CheckpointDecodeError::InvalidFieldEncoding },
+            true -> verify_trailer(input, out_envelope, cursor, machine_count, wire_packet_count, payload_length, expected_bytes)
+        }
+    }
+
+    machine read_chunks(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        chunk_index: u64,
+        limit: u64,
+        payload_length: u64
+    ) -> bool8
+        requires chunk_index <= limit && limit <= CHECKPOINT_MAX_MACHINES && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        terminates by limit - chunk_index
+        reaches none
+    {
+        transition chunk_index < limit {
+            false -> true,
+            true -> read_one_chunk(input, out_envelope, cursor, chunk_index, limit, payload_length)
+        }
+    }
+
+    machine read_one_chunk(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        chunk_index: u64,
+        limit: u64,
+        payload_length: u64
+    ) -> bool8
+        requires chunk_index < limit && limit <= CHECKPOINT_MAX_MACHINES && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        terminates by limit - chunk_index
+        reaches none
+    {
+        let machine_id_res: ReadU32Result = read_u32_le(cursor, input);
+        let kind_res: ReadByteResult = read_u8(cursor, input);
+        let strategy_res: ReadByteResult = read_u8(cursor, input);
+        let reserved_res: ReadU16Result = read_u16_le(cursor, input);
+        let offset_res: ReadU64Result = read_u64_le(cursor, input);
+        let length_res: ReadU64Result = read_u64_le(cursor, input);
+
+        let decoded_kind: |machines|::DecodedConsoleKind = |machines|::console_kind_from_u8(kind_res.value);
+        let decoded_strategy: DecodedCheckpointStrategy = checkpoint_strategy_from_u8(strategy_res.value);
+
+        let slice_ok: bool8 = !cursor.overflowed && (reserved_res.value == 0u16) && (offset_res.value <= payload_length) && (length_res.value <= (payload_length - offset_res.value));
+
+        transition slice_ok {
+            false -> false,
+            true ->
+                store_decoded_chunk(
+                    input,
+                    out_envelope,
+                    cursor,
+                    chunk_index,
+                    limit,
+                    payload_length,
+                    machine_id_res.value,
+                    decoded_kind,
+                    decoded_strategy,
+                    offset_res.value,
+                    length_res.value
+                )
+        }
+    }
+
+    machine store_decoded_chunk(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        chunk_index: u64,
+        limit: u64,
+        payload_length: u64,
+        machine_id: u32,
+        decoded_kind: |machines|::DecodedConsoleKind,
+        decoded_strategy: DecodedCheckpointStrategy,
+        chunk_offset: u64,
+        chunk_length: u64
+    ) -> bool8
+        requires chunk_index < limit && limit <= CHECKPOINT_MAX_MACHINES && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        terminates by limit - chunk_index
+        reaches none
+    {
+        transition decoded_kind {
+            |machines|::DecodedConsoleKind::Invalid -> false,
+            |machines|::DecodedConsoleKind::Valid { kind } ->
+                finish_chunk(input, out_envelope, cursor, chunk_index, limit, payload_length, machine_id, kind, decoded_strategy, chunk_offset, chunk_length)
+        }
+    }
+
+    machine finish_chunk(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        chunk_index: u64,
+        limit: u64,
+        payload_length: u64,
+        machine_id: u32,
+        console_kind: |machines|::ConsoleKind,
+        decoded_strategy: DecodedCheckpointStrategy,
+        chunk_offset: u64,
+        chunk_length: u64
+    ) -> bool8
+        requires chunk_index < limit && limit <= CHECKPOINT_MAX_MACHINES && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        terminates by limit - chunk_index
+        reaches none
+    {
+        transition decoded_strategy {
+            DecodedCheckpointStrategy::Invalid -> false,
+            DecodedCheckpointStrategy::Valid { strategy } ->
+                commit_chunk(input, out_envelope, cursor, chunk_index, limit, payload_length, machine_id, console_kind, strategy, chunk_offset, chunk_length)
+        }
+    }
+
+    machine commit_chunk(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        chunk_index: u64,
+        limit: u64,
+        payload_length: u64,
+        machine_id: u32,
+        console_kind: |machines|::ConsoleKind,
+        strategy: CheckpointStrategy,
+        chunk_offset: u64,
+        chunk_length: u64
+    ) -> bool8
+        requires chunk_index < limit && limit <= CHECKPOINT_MAX_MACHINES && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        terminates by limit - chunk_index
+        reaches none
+    {
+        out_envelope.chunks[chunk_index] = MachineChunkDescriptor {
+            machine_id: machine_id,
+            console_kind: console_kind,
+            strategy: strategy,
+            chunk_offset: chunk_offset,
+            chunk_length: chunk_length
+        };
+        read_chunks(input, out_envelope, cursor, chunk_index + 1u64, limit, payload_length)
+    }
+
+    machine read_packets(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        packet_index: u64,
+        limit: u64
+    ) -> bool8
+        requires packet_index <= limit && limit <= CHECKPOINT_MAX_WIRE_PACKETS
+        terminates by limit - packet_index
+        reaches none
+    {
+        transition packet_index < limit {
+            false -> true,
+            true -> read_one_packet(input, out_envelope, cursor, packet_index, limit)
+        }
+    }
+
+    machine read_one_packet(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        packet_index: u64,
+        limit: u64
+    ) -> bool8
+        requires packet_index < limit && limit <= CHECKPOINT_MAX_WIRE_PACKETS
+        terminates by limit - packet_index
+        reaches none
+    {
+        let deliver_hi: ReadU64Result = read_u64_le(cursor, input);
+        let deliver_lo: ReadU64Result = read_u64_le(cursor, input);
+        let source_res: ReadU32Result = read_u32_le(cursor, input);
+        let target_res: ReadU32Result = read_u32_le(cursor, input);
+        let port_res: ReadByteResult = read_u8(cursor, input);
+        let payload_len_res: ReadByteResult = read_u8(cursor, input);
+        let reserved_res: ReadU16Result = read_u16_le(cursor, input);
+        let byte_0: ReadByteResult = read_u8(cursor, input);
+        let byte_1: ReadByteResult = read_u8(cursor, input);
+        let byte_2: ReadByteResult = read_u8(cursor, input);
+        let byte_3: ReadByteResult = read_u8(cursor, input);
+        let byte_4: ReadByteResult = read_u8(cursor, input);
+        let byte_5: ReadByteResult = read_u8(cursor, input);
+        let byte_6: ReadByteResult = read_u8(cursor, input);
+        let byte_7: ReadByteResult = read_u8(cursor, input);
+
+        let packet_valid: bool8 = !cursor.overflowed && (reserved_res.value == 0u16) && (payload_len_res.value <= |wires|::WIRE_PACKET_MAX_PAYLOAD);
+        transition packet_valid {
+            false -> false,
+            true ->
+                store_packet(
+                    input,
+                    out_envelope,
+                    cursor,
+                    packet_index,
+                    limit,
+                    deliver_hi.value,
+                    deliver_lo.value,
+                    source_res.value,
+                    target_res.value,
+                    port_res.value,
+                    payload_len_res.value,
+                    [
+                        byte_0.value,
+                        byte_1.value,
+                        byte_2.value,
+                        byte_3.value,
+                        byte_4.value,
+                        byte_5.value,
+                        byte_6.value,
+                        byte_7.value
+                    ]
+                )
+        }
+    }
+
+    machine store_packet(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        packet_index: u64,
+        limit: u64,
+        deliver_hi: u64,
+        deliver_lo: u64,
+        source_machine: u32,
+        target_machine: u32,
+        port_index: u8,
+        payload_length: u8,
+        payload_bytes: [u8; 8]
+    ) -> bool8
+        requires packet_index < limit && limit <= CHECKPOINT_MAX_WIRE_PACKETS && payload_length <= 8u8
+        terminates by limit - packet_index
+        reaches none
+    {
+        out_envelope.wire_packets[packet_index] = |wires|::make_link_packet(
+            deliver_hi,
+            deliver_lo,
+            source_machine,
+            target_machine,
+            port_index,
+            payload_bytes,
+            payload_length
+        );
+        read_packets(input, out_envelope, cursor, packet_index + 1u64, limit)
+    }
+
+    machine read_payload(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        byte_index: u64,
+        limit: u64
+    ) -> bool8
+        requires byte_index <= limit && limit <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        terminates by limit - byte_index
+        reaches none
+    {
+        transition byte_index < limit {
+            false -> !cursor.overflowed,
+            true -> read_one_payload_byte(input, out_envelope, cursor, byte_index, limit)
+        }
+    }
+
+    machine read_one_payload_byte(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        byte_index: u64,
+        limit: u64
+    ) -> bool8
+        requires byte_index < limit && limit <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        terminates by limit - byte_index
+        reaches none
+    {
+        let byte_res: ReadByteResult = read_u8(cursor, input);
+        out_envelope.payload[byte_index] = byte_res.value;
+        read_payload(input, out_envelope, cursor, byte_index + 1u64, limit)
+    }
+
+    machine verify_trailer(
+        input: @[u8],
+        out_envelope: @mutable CheckpointEnvelope,
+        cursor: @mutable CodecCursor,
+        machine_count: u64,
+        wire_packet_count: u64,
+        payload_length: u64,
+        expected_bytes: u64
+    ) -> CheckpointDecodeOutcome
+        requires machine_count <= CHECKPOINT_MAX_MACHINES
+            && wire_packet_count <= CHECKPOINT_MAX_WIRE_PACKETS
+            && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+            && input.length == expected_bytes
+            && expected_bytes >= (NTST_HEADER_BYTES + NTST_TRAILER_BYTES)
+        reaches none
+    {
+        let stored_checksum_res: ReadU64Result = read_u64_le(cursor, input);
+        let hash_limit: u64 = expected_bytes - NTST_TRAILER_BYTES;
+        let computed_checksum: u64 = fnv1a_hash_bytes(@input[0u64..hash_limit]);
+        let checksum_matches: bool8 = !cursor.overflowed && stored_checksum_res.ok && (stored_checksum_res.value == computed_checksum);
+        transition checksum_matches {
+            false -> CheckpointDecodeOutcome::Invalid { error: CheckpointDecodeError::ChecksumMismatch },
+            true -> commit_envelope(out_envelope, machine_count, wire_packet_count, payload_length, computed_checksum, expected_bytes)
+        }
+    }
+
+    machine commit_envelope(
+        out_envelope: @mutable CheckpointEnvelope,
+        machine_count: u64,
+        wire_packet_count: u64,
+        payload_length: u64,
+        verified_checksum: u64,
+        expected_bytes: u64
+    ) -> CheckpointDecodeOutcome
+        requires machine_count <= CHECKPOINT_MAX_MACHINES && wire_packet_count <= CHECKPOINT_MAX_WIRE_PACKETS && payload_length <= CHECKPOINT_MAX_PAYLOAD_BYTES
+        reaches none
+    {
+        out_envelope.machine_count = machine_count;
+        out_envelope.wire_packet_count = wire_packet_count;
+        out_envelope.payload_length = payload_length;
+        out_envelope.checksum = verified_checksum;
+        CheckpointDecodeOutcome::Ok { bytes_read: expected_bytes }
+    }
+}
