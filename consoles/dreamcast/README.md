@@ -40,11 +40,14 @@ R6 must be zero. The following R7 selectors operate on one outstanding request.
 | Selector | Behavior |
 | --- | --- |
 | 3 | Initialize the request server, clearing the request ID, status and drive-ready flag. |
-| 0 | Submit drive initialization (R4 = 24). Return a positive request ID in R0, or zero while busy. |
-| 2 | Run the server. A pending drive initialization waits for a caller-supplied data sector and idle packet interface before setting drive ready and completing. |
+| 0 | Submit drive initialization (R4 = 24) or GETTOC2 (R4 = 19). Return a positive request ID in R0, or zero while busy. |
+| 2 | Run the server. A pending command needs a caller-supplied data sector and idle packet interface. Initialization sets the drive-ready flag. GETTOC2 writes the requested table before reporting completion. |
 | 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1) or complete (2). A matching completion is consumed once. |
+| 4 | With a mounted table and data sector, write the modeled drive state (standby 2 or busy 0) and GD-ROM type (0x80) at R4. Return zero in R0. Available before server initialization. |
 
-The four words report zero errors, bytes and ATA wait for initialization. The service checks each aligned output word through the current SH-4 mapping before writing any bytes. Missing media on a pending operation, invalid output, unimplemented calls or a modified marker leave the service unexecuted. The guest can retry at the same PC. [Service tests](tests/gd_service.omg) cover the installer, aliases, request replay, a cross-page result buffer and rejected calls. Firmware execution timing, optical spin-up and automatic device interrupts are outside this model.
+The four status words report zero errors, user-sector bytes and ATA wait for these two commands. GETTOC2 requires a ready drive and a mounted [track table](core/gd_toc.omg) in `dc.services.toc`. At submission R5 points to two little-endian words holding the area (0 low density or 1 high density) and output pointer. The server writes 408 bytes. The first 99 words retain the original track numbers, with unused slots filled with ones. Data and audio tracks use control 4 and 0 respectively, ADR 1 and a 24-bit absolute frame address. The final three words describe the first track, last track and exclusive lead-out of that area. Keep the mounted disc fixed during execution.
+
+The service checks each aligned output word through the current SH-4 mapping before writing any bytes. Missing media on a pending operation, invalid output, unimplemented calls or a modified marker leave the service unexecuted. The guest can retry at the same PC. [Service tests](tests/gd_service.omg) cover the installer, aliases, request replay, cross-page transfers, track boundaries and rejected calls. Firmware execution timing, optical spin-up and automatic device interrupts are outside this model.
 
 ## Running and replay
 
