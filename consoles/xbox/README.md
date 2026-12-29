@@ -47,6 +47,8 @@ The board consumes one budget unit per Silicon step. A supported scalar input up
 
 ## AGP bridge and NV2A registers
 
+The [PBUS configuration window](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pbus.c#L23-L60) mirrors NV2A identity, command/status and class/revision at BAR0 offsets [`0x1800`, `0x1804` and `0x1808`](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L73-L79). Use aligned dword accesses. The mirror acts directly on the GPU and leaves the PCI address latch intact. Only command/status accepts stores. This model applies the same writable-bit masks and write-one-to-clear rules as the PCI port path. Disabling GPU memory access through PBUS also disables subsequent PBUS transactions until PCI restores decoding. The bridge and BAR gates still apply. Other PBUS offsets including `0x10B0` relative to BAR0 remain unsupported.
+
 The [AGP bridge](core/agp.omg) at bus 0 device 30 accepts byte, word and dword writes to three standard Type 1 registers. The initial values come from the [DVT4 profile](https://xboxdevwiki.net/PCI#Devices). Routing follows [xemu PCI bus selection](https://github.com/xemu-project/xemu/blob/master/hw/pci/pci.c#L1986-L2045) and [bridge memory decoding](https://github.com/xemu-project/xemu/blob/master/hw/pci/pci_bridge.c#L82-L149).
 
 * `0x18` holds primary, secondary and subordinate bus numbers and the secondary latency byte. Only the configured secondary bus can address the NV2A, provided it is nonzero and within the subordinate limit. There are no additional downstream bridges. Bus 0 remains local. Latency is stored without timing effects.
