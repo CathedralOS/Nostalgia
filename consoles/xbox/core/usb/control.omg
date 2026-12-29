@@ -1,0 +1,243 @@
+// OpenHCI 1.0a sections 4.2-4.4. One full-speed EP0 control ED,
+// at most eight general TDs, each with a one-page data span.
+use core/usb/pad.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public data Problem [copy] {
+    case None;
+    case Address;
+    case Endpoint;
+    case Chain;
+    case Buffer;
+}
+
+public data Queue [copy] {
+    pad: |pad|::Device;
+    problem: Problem;
+    done: u32;
+    delay: u32;
+}
+
+public machine region(
+    ram: @[u8],
+    p: u64,
+    n: u64
+) -> bool8
+    reaches none {
+    p +| n <= ram.length && p +| n <= 0x4000000u64
+}
+
+machine load(
+    ram: @[u8],
+    p: u64
+) -> u32
+    reaches none {
+    transition ram.length >= 4u64 && p <= ram.length - 4u64 && p <= 0x3FFFFFCu64 {
+        true -> |bytes|::load_u32_le(ram, p),
+        false -> 0u32
+    }
+}
+
+machine store(
+    ram: @mutable [u8],
+    p: u64,
+    value: u32
+)
+    reaches none {
+    match ram.length >= 4u64 && p <= ram.length - 4u64 && p <= 0x3FFFFFCu64 {
+        true -> {
+            |bytes|::store_u32_le(ram, p, value);
+        },
+        false -> {}
+    };
+}
+
+data Response [copy] {
+    cc: u32;
+    count: u64;
+}
+
+machine packet(
+    d: @mutable |pad|::Device,
+    ram: @mutable [u8],
+    dir: u32,
+    p: u64,
+    size: u64
+) -> Response
+    reaches none {
+    transition {
+        dir == 0u32 && size == 8u64 -> {
+            |pad|::setup(d, load(@ram[..], p), load(@ram[..], p +% 4u64));
+            Response { count: 8u64, .. }
+        },
+        dir == 2u32 && d.phase == |pad|::Phase::DataIn && size > 0u64 -> {
+            let left: u64 = d.length -| d.sent;
+            let n: u64 = match left < size {
+                true -> left,
+                false -> size
+            };
+            _ = |slice|::copy_bytes_range(@d.reply[..], ram, d.sent, p, n);
+            d.sent = d.sent +| n;
+            match d.sent == d.length {
+                true -> {
+                    d.phase = |pad|::Phase::StatusOut;
+                },
+                false -> {}
+            };
+            Response { count: n, .. }
+        },
+        dir == 2u32 && d.phase == |pad|::Phase::StatusIn && size == 0u64 -> {
+            d.address = d.pending_address;
+            d.configuration = d.pending_configuration;
+            d.phase = |pad|::Phase::Idle;
+            Response { .. }
+        },
+        dir == 1u32 && d.phase == |pad|::Phase::StatusOut && size == 0u64 -> {
+            d.phase = |pad|::Phase::Idle;
+            Response { .. }
+        },
+        _ -> Response { cc: 4u32, .. } // STALL
+    }
+}
+
+machine retire(
+    q: @mutable Queue,
+    ram: @mutable [u8],
+    ed: u64,
+    head: u32,
+    td: u32,
+    next: u32,
+    flags: u32,
+    cbp: u32,
+    size: u64,
+    response: Response
+) -> u32
+    reaches none {
+    let short: bool8 = response.count < size;
+    let cc: u32 = match {
+        response.cc != 0u32 -> response.cc,
+        short && (flags & 0x40000u32) == 0u32 -> 9u32, // data underrun
+        _ -> 0u32
+    };
+    let remain: u32 = match short {
+        true -> cbp +% ((response.count & 0xFFFu64) as u32),
+        false -> 0u32
+    };
+    // Eight-byte packets. A short multiple of eight terminates with a ZLP.
+    let packets: u64 = match {
+        response.cc != 0u32 -> 0u64,
+        short || size == 0u64 -> response.count / 8u64 +% 1u64,
+        _ -> (response.count +% 7u64) / 8u64
+    };
+    let initial: u32 = match (flags & 0x02000000u32) != 0u32 {
+        true -> (flags >> 24u64) & 1u32,
+        false -> (head >> 1u64) & 1u32
+    };
+    let toggle: u32 = initial ^ ((packets & 1u64) as u32);
+    let halted: u32 = match cc == 0u32 {
+        true -> 0u32,
+        false -> 1u32
+    };
+    let updated: u32 = next | (toggle <<% 1u64) | halted;
+    let delay: u32 = (flags >> 21u64) & 7u32;
+    match {
+        halted != 0u32 -> {
+            q.delay = 0u32;
+        },
+        delay < q.delay -> {
+            q.delay = delay;
+        },
+        _ -> {}
+    };
+    store(ram, td as u64, (flags & 0x00FFFFFFu32) | ((toggle | 2u32) <<% 24u64) | (cc <<% 28u64));
+    store(ram, (td as u64) +% 4u64, remain);
+    store(ram, (td as u64) +% 8u64, q.done);
+    q.done = td;
+    store(ram, ed +% 8u64, updated);
+    updated
+}
+
+machine chain(
+    q: @mutable Queue,
+    ram: @mutable [u8],
+    ed: u64,
+    address: u32,
+    online: bool8,
+    head: u32,
+    tail: u32,
+    left: u64
+)
+    terminates by left
+    reaches none {
+    let td: u32 = head & 0xFFFFFFF0u32;
+    let at: u64 = td as u64;
+    transition {
+        td == tail || (head & 1u32) != 0u32 -> {},
+        left == 0u64 || td == 0u32 || at == ed -> {
+            q.problem = Problem::Chain;
+        },
+        !region(@ram[..], at, 16u64) -> {
+            q.problem = Problem::Address;
+        },
+        _ -> {
+            let flags: u32 = load(@ram[..], at);
+            let cbp: u32 = load(@ram[..], at +% 4u64);
+            let next: u32 = load(@ram[..], at +% 8u64) & 0xFFFFFFF0u32;
+            let end: u32 = load(@ram[..], at +% 12u64);
+            let p: u64 = cbp as u64;
+            let size: u64 = match cbp == 0u32 {
+                true -> 0u64,
+                false -> ((end as u64) +% 1u64) -| p
+            };
+            let dir: u32 = (flags >> 19u64) & 3u32;
+            transition {
+                next == td || (flags >> 29u64) != 7u32 || dir == 3u32 -> {
+                    q.problem = Problem::Chain;
+                },
+                cbp != 0u32 && (size == 0u64 || ((cbp ^ end) >> 12u64) != 0u32 || !region(@ram[..], p, size)) -> {
+                    q.problem = Problem::Buffer;
+                },
+                _ -> {
+                    let r: Response = match online && q.pad.address == address {
+                        true -> packet(@mutable q.pad, ram, dir, p, size),
+                        false -> Response { cc: 5u32, .. } // device not responding
+                    };
+                    let updated: u32 = retire(q, ram, ed, head, td, next, flags, cbp, size, r);
+                    chain(q, ram, ed, address, online, updated, tail, left - 1u64)
+                }
+            }
+        }
+    }
+}
+
+public machine submit(
+    q: @mutable Queue,
+    ram: @mutable [u8],
+    ed: u64,
+    online: bool8
+)
+    reaches none {
+    transition {
+        ed == 0u64 -> {},
+        !region(@ram[..], ed, 16u64) -> {
+            q.problem = Problem::Address;
+        },
+        _ -> {
+            let flags: u32 = load(@ram[..], ed);
+            let tail: u32 = load(@ram[..], ed +% 4u64) & 0xFFFFFFF0u32;
+            let head: u32 = load(@ram[..], ed +% 8u64);
+            let next: u32 = load(@ram[..], ed +% 12u64) & 0xFFFFFFF0u32;
+            transition {
+                next != 0u32 -> {
+                    q.problem = Problem::Endpoint;
+                },
+                (flags & 0x4000u32) != 0u32 || (head & 1u32) != 0u32 -> {},
+                (flags & 0x07FFFF80u32) != 0x00080000u32 -> {
+                    q.problem = Problem::Endpoint;
+                },
+                _ -> chain(q, ram, ed, flags & 127u32, online, head, tail, 8u64)
+            }
+        }
+    }
+}
