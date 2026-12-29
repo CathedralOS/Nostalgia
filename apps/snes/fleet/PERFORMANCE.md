@@ -60,6 +60,27 @@ build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 1 tests/snes/isla
 
 Mean full-board wall time fell 22% and isolated raster time fell 28% in this short comparison. The host was shared, and neither the headless path nor sustained fleet scaling was measured here. All four runs agreed at field 2960 on PC, master clock, polls, sample count, PCM, memory and picture. The [32,768-line synthetic comparison](../../../tests/snes/raster/README.md#comparing-two-renderers) reproduced the recorded 27,244,544-byte stream digest.
 
+### Narrow color output comparison
+
+World’s island replay reached field 2851 with CGWSEL `$02` and CGADSUB `$20`. In this configuration only a backdrop sample can require sub-screen addition. The [output stage](../../../consoles/snes/core/raster/output.omg) handles opaque samples directly on full-brightness narrow lines with no color window effects and no math on BG or OBJ layers. A transparent main sample with a missing sub pixel uses a fallback computed once per line.
+
+Compare `fcab13a` (A) and this change (B) with one worker, one rendered board and process affinity set to logical CPU 2. Each row measures the same 110 fields. Process CPU includes the 2850-field warm-up.
+
+~~~sh
+build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 1 tests/snes/island.sgc world.zip
+~~~
+
+| Order | Full board ms/field | Isolated raster and clocks ms/field | Isolated audio ms/field | Process CPU seconds |
+|---|---:|---:|---:|---:|
+| A | 2.167 | 1.185 | 0.311 | 7.750 |
+| B | 1.865 | 0.951 | 0.285 | 5.516 |
+| B | 1.892 | 0.933 | 0.297 | 5.203 |
+| A | 2.175 | 1.138 | 0.293 | 4.875 |
+
+Mean full-board time fell 13.5% and isolated raster time fell 18.9% in this active window. Even the untouched audio probe varied and whole-process cost fluctuated across runs. These short shared-host measurements do not establish a sustained rate at 32 or 128 boards. The headless path already omits composition.
+
+At field 2960 all four runs agreed on PC, master clock, 2575 input polls, sample count, PCM, memory and picture. A separate [replay audit](README.md#replaying-inputs) found the same results on a serial reference and a rendered/headless pair, omitting picture for the disconnected slot. The [synthetic scanline digest](../../../tests/snes/raster/README.md#comparing-two-renderers) also matched across 32,768 lines.
+
 ## Earlier sustained measurements
 
 Warm up 420 fields, then measure 60 wall seconds. The mix cycles through Super Mario World, Star Fox, F-Zero and Super Metroid. All machines receive the [same input](../../../tests/snes/island.sgc) through warm-up and measurement and release buttons at EOF. These windows can include menus, idle scenes and attract sequences. In particular, a tape for one cartridge does not establish gameplay on its neighbors. The runs below predate the quiet CPU read interval optimization and the added desktop status strip.
