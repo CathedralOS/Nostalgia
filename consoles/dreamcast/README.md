@@ -5,15 +5,17 @@ The `nostalgia_console_dreamcast` package executes a caller-provided little-endi
 ## Loading
 
 1. Read the high-density boot sector at LBA 45000 and pass the user-data payload to [boot.parse](boot.omg). This checks the hardware identifier and reads the 16-byte filename at offset `0x60`. When `valid` is true, use the first `length` bytes of `filename` for lookup. Space or NUL padding is accepted. Unsupported paths, empty names and truncated fields are rejected. For a disc with a different session layout, locate the boot sector using its track metadata.
-2. Obtain the named executable from the disc filesystem. Supply an executable image that can run directly. The caller is responsible for the optical container and filesystem.
-3. Allocate and zero `RAM_BYTES` bytes (16 MiB). Pass this same slice to [console.load and console.run](console.omg). The caller may use a shorter backing for tests. Unbacked RAM produces a fault. The optional bootstrap area starts at `0x8C008000` and stays untouched by the loader.
+2. Obtain the complete named boot file from the disc filesystem. The caller is responsible for the optical container and filesystem.
+3. Allocate and zero `RAM_BYTES` bytes (16 MiB). Pass this same slice to [console.load_gd and console.run](console.omg). The caller may use a shorter backing for tests. Unbacked RAM produces a fault. The optional bootstrap area starts at `0x8C008000` and stays untouched by the loader.
 
 ```omega
 mutable dc: |console|::Console = |console|::create();
-let loaded: bool8 = |console|::load(@mutable dc, ram, executable);
+let loaded: bool8 = |console|::load_gd(@mutable dc, ram, file, header.windows_ce);
 ```
 
-A successful load copies the file to RAM offset `0x10000`, sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. VBR and GBR start at `0x8C000000` so the guest can install exception handlers in low RAM. These are direct-entry settings. No BIOS vectors or handlers are installed by the loader. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the file extent retain their old contents, so clear RAM before a cold start.
+The GD-ROM loader checks the Windows CE flag in IP.BIN's peripheral field. When set, it places the first 2048 bytes at `0x8CE01000` and the remaining executable at `0x8C010000`. Both ranges must fit, be disjoint and include at least one full instruction at entry. The filename has no effect on this decision. Ordinary GD-ROM files and raw images passed to `console.load` start at `0x8C010000` with no separate data sector.
+
+A successful load sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. VBR and GBR start at `0x8C000000` so the guest can install exception handlers in low RAM. These are direct-entry settings. No BIOS vectors or handlers are installed by the loader. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the loaded ranges retain their old contents, so clear RAM before a cold start.
 
 ### Optional system information
 
