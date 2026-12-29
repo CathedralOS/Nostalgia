@@ -12,6 +12,12 @@ The fixed path and header limits, overlap rejection and static executable requir
 
 [PS2tek](https://psi-rockin.github.io/ps2tek/) describes the separate IOP memory map, shared ROM0, reset vector, PRId branch and nominal 36.864 MHz IOP clock. [PCSX2 reset](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/R3000A.cpp#L35-L40) supplies a comparison for the initial IOP PRId (0x1F) and Status (0x00400000). The board uses Silicon's existing R3000A with its null COP2 binding and bus-fault stop policy. Same-tick event ordering, the first issue at tick eight and unimplemented MMIO faulting are local execution choices.
 
+## IOP startup control
+
+[PS2SDK IOP registers](https://github.com/ps2dev/ps2sdk/blob/master/common/include/iop_regs.h#L439-L445) describe the MIPS versus PowerPC bit at `0x1F801450`. [TIMRMAN](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/timrman/src/timrman.c#L154-L172) tests bit 3 for PS1 mode and [UDNL](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/udnl/src/udnl.c#L423-L443) uses it during bootstrap. [SBUS signalling](https://github.com/ps2dev/ps2sdk/blob/master/common/sbus/src/iop_sbus.c#L39-L48) shows that writes can cause external effects, so they remain unsupported.
+
+[Wisi's SSBUSC hardware notes](https://gist.github.com/uyjulian/f3220a7f55110f05c3664cb40f64b02c#file-ssbusc_20180106-txt) document the MIPS PS2 address limits, channel 0 mirror, configuration values, writable fields and ADER semantics. [PS2SDK SSBUSC](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/ssbusc/src/ssbusc.c) independently identifies delay, base and common registers. The cited PS2-mode defaults are used as a starting profile because values before firmware setup are uncertain. [THREADMAN](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/threadman/src/thcommon.c#L447-L450) writes a diagnostic pattern to `0xBF802070`. Only that write transaction is recorded. The physical output device is unknown.
+
 ## Reset I/O and EE serial
 
 The [PS2SDK IOP register header](https://github.com/ps2dev/ps2sdk/blob/master/common/include/iop_regs.h#L367) specifies a byte at `0xBF803204`. [PCSX2's TOOL configuration](https://github.com/PCSX2/pcsx2/commit/c1d46b1866) identifies the board register. [PS2-native's firmware and PS2Ident analysis](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.1-STATUS.md#L23-L43) distinguishes development hardware from the no-TOOL case and describes the limits of the `0xFF` assumption. We have no direct retail hardware measurement.

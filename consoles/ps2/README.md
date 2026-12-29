@@ -16,11 +16,20 @@ Call `reset_ee(@mutable ps2)` and then `run_paired(@mutable ps2, ram, rom, iop, 
 
 The [IOP driver](core/iop/iop.omg) runs Silicon's R3000A from `0xBFC00000` with PRId `0x1F` and Status.BEV set. Both processors fetch from the same immutable ROM0. The [IOP bus](core/iop/memory.omg) maps the 2 MiB IOP RAM at zero and its KSEG0 and KSEG1 aliases. An IOP store at offset `0x3F0` is visible to the EE at `0xBC0003F0`. Both buses use [checked little-endian transfers](core/memory_io.omg). No data is copied between separate images of the shared memory.
 
-One IOP cycle corresponds to eight EE ticks. On coincident events the EE instruction completes, the SIF beat runs if due, then the IOP issues an instruction. The first IOP issue is at tick eight. The next edge advances by eight times Silicon's step cost. This ordering assumes the current zero-wait-state EE bus. It does not model bus contention, cache timing or pipeline overlap. The IOP has idle external interrupt inputs and no modeled MMIO devices. An unsupported IOP bus transaction latches `IopFault` and preserves the separate EE report. Inspect `ps2.io_processor.cpu.last_fault` and `ps2.io_processor.opcode`.
+One IOP cycle corresponds to eight EE ticks. On coincident events the EE instruction completes, the SIF beat runs if due, then the IOP issues an instruction. The first IOP issue is at tick eight. The next edge advances by eight times Silicon's step cost. This ordering assumes the current zero-wait-state EE bus. It does not model bus contention, cache timing or pipeline overlap. The IOP has idle external interrupt inputs and limited startup MMIO. An unsupported IOP bus transaction latches `IopFault` and preserves the separate EE report. Inspect `ps2.io_processor.cpu.last_fault` and `ps2.io_processor.opcode`.
 
 [Paired tests](tests/iop_tests.omg) execute a shared synthetic ROM. The CPUs select different code using PRId, exchange values in both directions and resume through branch and load delays. Tests also cover memory aliasing, truncated RAM and ROM, ROM writes and a sticky IOP stop.
 
-For a local SCPH-39001 ROM0 using Silicon `cb06d94`, an EE budget of 143 reached 17 IOP cycles. At tick 144 the IOP attempted a word read at `0xBF801450` from PC `0xBFC02040`. This is an unimplemented IOP device access. No reply was supplied.
+### IOP startup bus registers
+
+The [IOP system bus controller](core/iop/control.omg) accepts aligned data words through physical, KSEG0 and KSEG1 aliases. Silicon enforces user-mode access restrictions.
+
+- An SBUS control read at `0x1F801450` selects the MIPS IOP (bit 31 clear) in PS2 mode (bit 3 clear). The local idle profile returns zero for the remaining bits. Writes and accesses to `0x1F801454` fault.
+- SSBUSC address and delay/configuration registers at `0x1F801000–0x1F801020` and `0x1F801400–0x1F801420` retain masked writes. Channel 0 mirrors channel 11. The address limits depend on the channel. ADER clears on writing a one. The board does not yet raise external address errors. Common delay retains 18 bits.
+- The MIPS PS2 configuration in the cited hardware notes supplies the initial address and delay fields. Common delay starts at zero. These are deterministic profile choices. Hardware power-on values have not been measured here. Configuration writes do not model wait timing, move ROM0 or implement the attached devices.
+- A word write at `0x1F802070` records the diagnostic pattern, write count and IOP cycle when channel 8 has the standard mapping and sufficient range. No peripheral responds to reads. Inspect `ps2.io_processor.control`.
+
+On a local SCPH-39001 paired reset, the IOP reached the SBUS control read at cycle 18, then the boot ROM delay register at cycle 28 and the diagnostic port at cycle 65. With all three accesses modeled it stopped on an unimplemented write to `0xFFFE0140` at IOP cycle 191, EE tick 1,528. This is early reset execution.
 
 ## Reset I/O and EE serial output
 
