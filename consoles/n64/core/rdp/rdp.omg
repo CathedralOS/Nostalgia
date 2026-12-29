@@ -1,0 +1,453 @@
+// Nintendo 64 Reality Display Processor (RDP) Entry Point & Command Dispatcher.
+//
+// Coordinates modular RDP hardware stages:
+//   - `rdp/state.omg`    — `RdpState`, `RdpTile`, DP MMIO registers, RDRAM/color helpers
+//   - `rdp/tmem.omg`     — TMEM loads (`Load_Block`/`Load_Tile`/`Load_TLUT`) & 3-point bilerp
+//   - `rdp/combiner.omg` — 9-bit signed 1/2-cycle Color Combiner, NOISE, Convert & Key
+//   - `rdp/blender.omg`  — 2-cycle programmable Blender, 4-mode dz Z-buffer & pixel commit
+//   - `rdp/rects.omg`    — `Fill_Rectangle`, `Texture_Rectangle`, `Texture_Rectangle_Flip`
+//   - `rdp/triangle.omg` — 8-sample coverage edge walker, `tc_div`, perspective span rasterizer
+
+use rcp/rcp.omg as rcp_io;
+use rdp/registers.omg;
+use rdp/tmem.omg;
+use rdp/rects.omg;
+use rdp/triangle.omg;
+
+public const DP_STATUS_XBUS_DMEM_DMA: u32 = |registers|::DP_STATUS_XBUS_DMEM_DMA;
+public const DP_STATUS_FREEZE: u32 = |registers|::DP_STATUS_FREEZE;
+public const DP_STATUS_FLUSH: u32 = |registers|::DP_STATUS_FLUSH;
+public const DP_STATUS_START_VALID: u32 = |registers|::DP_STATUS_START_VALID;
+public const DP_STATUS_END_VALID: u32 = |registers|::DP_STATUS_END_VALID;
+
+public data RdpTile = |registers|::RdpTile;
+public data RdpState = |registers|::RdpState;
+
+public machine create_rdp_state() -> RdpState
+    reaches none
+{
+    |registers|::create_rdp_state()
+}
+
+public machine read_dp(
+    rdp: @RdpState,
+    offset: u32
+) -> u32
+    reaches none
+{
+    |registers|::read_dp(rdp, offset)
+}
+
+public machine write_dp(
+    rdp: @mutable RdpState,
+    io: @mutable |rcp_io|::RcpIoState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096],
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    transition offset & 0x1Cu32 {
+        0x00u32 -> write_dp_start(rdp, value),
+        0x04u32 -> write_dp_end(rdp, io, rdram, hidden, dmem, value),
+        0x0Cu32 -> write_dp_status(rdp, io, rdram, hidden, dmem, value),
+        _ -> {}
+    }
+
+    machine write_dp_start(
+        rdp: @mutable RdpState,
+        value: u32
+    )
+        reaches none
+    {
+        let start_already_valid: bool8 = (rdp.dp_status & DP_STATUS_START_VALID) != 0u32;
+        transition start_already_valid {
+            true -> {},
+            false -> set_start(rdp, value)
+        }
+
+        machine set_start(
+            rdp: @mutable RdpState,
+            value: u32
+        )
+            reaches none
+        {
+            rdp.dp_start = value & 0x00FF_FFF8u32;
+            rdp.dp_status = rdp.dp_status | DP_STATUS_START_VALID;
+        }
+    }
+
+    machine write_dp_end(
+        rdp: @mutable RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        dmem: @[u8; 4096],
+        value: u32
+    )
+        reaches none
+    {
+        rdp.dp_end = value & 0x00FF_FFF8u32;
+        let has_start: bool8 = (rdp.dp_status & DP_STATUS_START_VALID) != 0u32;
+        maybe_latch_start(rdp, has_start);
+        process_rdp_commands(rdp, io, rdram, hidden, dmem);
+
+        machine maybe_latch_start(
+            rdp: @mutable RdpState,
+            has_start: bool8
+        )
+            reaches none
+        {
+            transition has_start {
+                false -> {},
+                true -> latch_start(rdp)
+            }
+        }
+
+        machine latch_start(
+            rdp: @mutable RdpState
+        )
+            reaches none
+        {
+            rdp.dp_current = rdp.dp_start;
+            rdp.dp_status = rdp.dp_status & (DP_STATUS_START_VALID ^ 0xFFFF_FFFFu32);
+        }
+    }
+
+    machine write_dp_status(
+        rdp: @mutable RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        dmem: @[u8; 4096],
+        value: u32
+    )
+        reaches none
+    {
+        mutable st: u32 = rdp.dp_status;
+        st = apply_pair(st, value, 0x0001u32, 0x0002u32, DP_STATUS_XBUS_DMEM_DMA);
+        st = apply_pair(st, value, 0x0004u32, 0x0008u32, DP_STATUS_FREEZE);
+        st = apply_pair(st, value, 0x0010u32, 0x0020u32, DP_STATUS_FLUSH);
+        rdp.dp_status = st;
+        let reset_clock: bool8 = (value & 0x0200u32) != 0u32;
+        maybe_reset_clock(rdp, reset_clock);
+        let unfrozen: bool8 = (st & DP_STATUS_FREEZE) == 0u32;
+        transition unfrozen && (rdp.dp_current < rdp.dp_end) {
+            true -> process_rdp_commands(rdp, io, rdram, hidden, dmem),
+            false -> {}
+        }
+
+        machine apply_pair(
+            cur: u32,
+            v: u32,
+            clr_mask: u32,
+            set_mask: u32,
+            bit: u32
+        ) -> u32
+            reaches none
+        {
+            let c: u32 = match (v & clr_mask) != 0u32 {
+                true -> cur & (bit ^ 0xFFFF_FFFFu32),
+                false -> cur
+            };
+            let s: u32 = match (v & set_mask) != 0u32 {
+                true -> c | bit,
+                false -> c
+            };
+            s
+        }
+
+        machine maybe_reset_clock(
+            rdp: @mutable RdpState,
+            do_reset: bool8
+        )
+            reaches none
+        {
+            transition do_reset {
+                false -> {},
+                true -> zero_clk(rdp)
+            }
+
+            machine zero_clk(rdp: @mutable RdpState) reaches none { rdp.dp_clock = 0u32; }
+        }
+    }
+}
+
+public machine process_rdp_commands(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |rcp_io|::RcpIoState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096]
+)
+    reaches none
+{
+    let frozen: bool8 = (rdp.dp_status & DP_STATUS_FREEZE) != 0u32;
+    transition frozen {
+        true -> {},
+        false -> run_cmd_loop(rdp, io, rdram, hidden, dmem, 8192u64)
+    }
+
+    machine run_cmd_loop(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        dmem: @[u8; 4096],
+        budget: u64
+    )
+        terminates by budget
+        reaches none
+    {
+        let has_more: bool8 = (budget > 0u64) && (rdp.dp_current < rdp.dp_end);
+        transition has_more {
+            false -> {},
+            true -> execute_next_cmd(rdp, io, rdram, hidden, dmem, budget)
+        }
+    }
+
+    machine execute_next_cmd(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        dmem: @[u8; 4096],
+        budget: u64
+    )
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let use_xbus: bool8 = (rdp.dp_status & DP_STATUS_XBUS_DMEM_DMA) != 0u32;
+        let cmd_addr: u32 = rdp.dp_current;
+        let word0: u64 = |registers|::read_cmd_word64(rdram, dmem, use_xbus, cmd_addr);
+        let cmd_id: u32 = ((word0 >> 56u64) & 0x3Fu64) as u32;
+        let word_len: u32 = |registers|::command_word_length(cmd_id);
+        let byte_len: u32 = word_len *% 8u32;
+
+        // Wait until full command is present before dp_end.
+        let available: u32 = rdp.dp_end -% cmd_addr;
+        transition available < byte_len {
+            true -> {},
+            false -> dispatch_and_advance(rdp, io, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id, word0, byte_len, budget)
+        }
+    }
+
+    machine dispatch_and_advance(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        dmem: @[u8; 4096],
+        use_xbus: bool8,
+        cmd_addr: u32,
+        cmd_id: u32,
+        word0: u64,
+        byte_len: u32,
+        budget: u64
+    )
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        dispatch_rdp_cmd(rdp, io, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id, word0);
+        rdp.dp_current = cmd_addr +% byte_len;
+        rdp.commands_processed = rdp.commands_processed +% 1u64;
+        rdp.dp_clock = rdp.dp_clock +% 16u32;
+        run_cmd_loop(rdp, io, rdram, hidden, dmem, budget - 1u64);
+    }
+
+    machine dispatch_rdp_cmd(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        dmem: @[u8; 4096],
+        use_xbus: bool8,
+        cmd_addr: u32,
+        cmd_id: u32,
+        word0: u64
+    )
+        reaches none
+    {
+        transition cmd_id {
+            0x08u32 -> |triangle|::exec_triangle(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id),
+            0x09u32 -> |triangle|::exec_triangle(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id),
+            0x0Au32 -> |triangle|::exec_triangle(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id),
+            0x0Bu32 -> |triangle|::exec_triangle(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id),
+            0x0Cu32 -> |triangle|::exec_triangle(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id),
+            0x0Du32 -> |triangle|::exec_triangle(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id),
+            0x0Eu32 -> |triangle|::exec_triangle(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id),
+            0x0Fu32 -> |triangle|::exec_triangle(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, cmd_id),
+            0x24u32 -> do_tex_rect(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, word0, false),
+            0x25u32 -> do_tex_rect(rdp, rdram, hidden, dmem, use_xbus, cmd_addr, word0, true),
+            0x29u32 -> do_sync_full(rdp, io),
+            0x2Au32 -> do_set_key_gb(rdp, word0),
+            0x2Bu32 -> do_set_key_r(rdp, word0),
+            0x2Cu32 -> do_set_convert(rdp, word0),
+            0x2Du32 -> do_set_scissor(rdp, word0),
+            0x2Eu32 -> do_set_prim_depth(rdp, word0),
+            0x2Fu32 -> do_set_other_modes(rdp, word0),
+            0x30u32 -> |tmem|::exec_load_tlut(rdp, rdram, word0),
+            0x32u32 -> do_set_tile_size(rdp, word0),
+            0x33u32 -> |tmem|::exec_load_block(rdp, rdram, word0),
+            0x34u32 -> |tmem|::exec_load_tile(rdp, rdram, word0),
+            0x35u32 -> do_set_tile(rdp, word0),
+            0x36u32 -> |rects|::exec_fill_rectangle(rdp, rdram, hidden, word0),
+            0x37u32 -> do_set_fill_color(rdp, word0),
+            0x38u32 -> do_set_fog_color(rdp, word0),
+            0x39u32 -> do_set_blend_color(rdp, word0),
+            0x3Au32 -> do_set_prim_color(rdp, word0),
+            0x3Bu32 -> do_set_env_color(rdp, word0),
+            0x3Cu32 -> do_set_combine(rdp, word0),
+            0x3Du32 -> do_set_tex_image(rdp, word0),
+            0x3Eu32 -> do_set_z_image(rdp, word0),
+            0x3Fu32 -> do_set_color_image(rdp, word0),
+            _ -> {}
+        }
+    }
+
+    machine do_tex_rect(
+        rdp: @mutable |registers|::RdpState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        dmem: @[u8; 4096],
+        use_xbus: bool8,
+        cmd_addr: u32,
+        word0: u64,
+        flipped: bool8
+    )
+        reaches none
+    {
+        let word1: u64 = |registers|::read_cmd_word64(rdram, dmem, use_xbus, cmd_addr +% 8u32);
+        |rects|::exec_texture_rectangle(rdp, rdram, hidden, word0, word1, flipped);
+    }
+
+    machine do_sync_full(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState
+    )
+        reaches none
+    {
+        rdp.sync_full_count = rdp.sync_full_count +% 1u64;
+        |rcp_io|::mi_set_interrupt(io, |rcp_io|::MI_INTR_DP);
+    }
+
+    machine do_set_key_gb(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.key_center_g = ((w >> 24u64) & 0xFFu64) as u8;
+        rdp.key_scale_g = ((w >> 16u64) & 0xFFu64) as u8;
+        rdp.key_center_b = ((w >> 8u64) & 0xFFu64) as u8;
+        rdp.key_scale_b = (w & 0xFFu64) as u8;
+    }
+
+    machine do_set_key_r(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.key_center_r = ((w >> 8u64) & 0xFFu64) as u8;
+        rdp.key_scale_r = (w & 0xFFu64) as u8;
+    }
+
+    machine do_set_convert(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.k4 = ((w >> 9u64) & 0xFFu64) as u8;
+        rdp.k5 = (w & 0xFFu64) as u8;
+    }
+
+    machine do_set_scissor(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.scissor_xh = ((w >> 44u64) & 0xFFFu64) as u32;
+        rdp.scissor_yh = ((w >> 32u64) & 0xFFFu64) as u32;
+        rdp.scissor_xl = ((w >> 12u64) & 0xFFFu64) as u32;
+        rdp.scissor_yl = (w & 0xFFFu64) as u32;
+    }
+
+    machine do_set_prim_depth(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.prim_depth_z = ((w >> 16u64) & 0x7FFFu64) as u16;
+        rdp.prim_depth_dz = (w & 0xFFFFu64) as u16;
+    }
+
+    machine do_set_other_modes(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.other_modes_hi = ((w >> 32u64) & 0x00FF_FFFFu64) as u32;
+        rdp.other_modes_lo = (w & 0xFFFF_FFFFu64) as u32;
+    }
+
+    machine do_set_tile(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        let idx: u64 = (w >> 24u64) & 7u64;
+        let prev: |registers|::RdpTile = rdp.tiles[idx];
+        rdp.tiles[idx] = |registers|::RdpTile {
+            format: ((w >> 53u64) & 7u64) as u8,
+            size: ((w >> 51u64) & 3u64) as u8,
+            line: ((w >> 41u64) & 0x1FFu64) as u16,
+            tmem_addr: ((w >> 32u64) & 0x1FFu64) as u16,
+            palette: ((w >> 20u64) & 0x0Fu64) as u8,
+            clamp_t: ((w >> 19u64) & 1u64) != 0u64,
+            mirror_t: ((w >> 18u64) & 1u64) != 0u64,
+            mask_t: ((w >> 14u64) & 0x0Fu64) as u8,
+            shift_t: ((w >> 10u64) & 0x0Fu64) as u8,
+            clamp_s: ((w >> 9u64) & 1u64) != 0u64,
+            mirror_s: ((w >> 8u64) & 1u64) != 0u64,
+            mask_s: ((w >> 4u64) & 0x0Fu64) as u8,
+            shift_s: (w & 0x0Fu64) as u8,
+            sl: prev.sl,
+            tl: prev.tl,
+            sh: prev.sh,
+            th: prev.th
+        };
+    }
+
+    machine do_set_tile_size(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        let idx: u64 = (w >> 24u64) & 7u64;
+        let prev: |registers|::RdpTile = rdp.tiles[idx];
+        rdp.tiles[idx] = |registers|::RdpTile {
+            format: prev.format,
+            size: prev.size,
+            line: prev.line,
+            tmem_addr: prev.tmem_addr,
+            palette: prev.palette,
+            clamp_t: prev.clamp_t,
+            mirror_t: prev.mirror_t,
+            mask_t: prev.mask_t,
+            shift_t: prev.shift_t,
+            clamp_s: prev.clamp_s,
+            mirror_s: prev.mirror_s,
+            mask_s: prev.mask_s,
+            shift_s: prev.shift_s,
+            sl: ((w >> 44u64) & 0xFFFu64) as u16,
+            tl: ((w >> 32u64) & 0xFFFu64) as u16,
+            sh: ((w >> 12u64) & 0xFFFu64) as u16,
+            th: (w & 0xFFFu64) as u16
+        };
+    }
+
+    machine do_set_fill_color(rdp: @mutable |registers|::RdpState, w: u64) reaches none { rdp.fill_color = (w & 0xFFFF_FFFFu64) as u32; }
+    machine do_set_fog_color(rdp: @mutable |registers|::RdpState, w: u64) reaches none { rdp.fog_color = (w & 0xFFFF_FFFFu64) as u32; }
+    machine do_set_blend_color(rdp: @mutable |registers|::RdpState, w: u64) reaches none { rdp.blend_color = (w & 0xFFFF_FFFFu64) as u32; }
+    machine do_set_env_color(rdp: @mutable |registers|::RdpState, w: u64) reaches none { rdp.env_color = (w & 0xFFFF_FFFFu64) as u32; }
+
+    machine do_set_prim_color(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.prim_min_level = ((w >> 40u64) & 0x1Fu64) as u8;
+        rdp.prim_lod_frac = ((w >> 32u64) & 0xFFu64) as u8;
+        rdp.prim_color = (w & 0xFFFF_FFFFu64) as u32;
+    }
+
+    machine do_set_combine(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.combine_hi = ((w >> 32u64) & 0x00FF_FFFFu64) as u32;
+        rdp.combine_lo = (w & 0xFFFF_FFFFu64) as u32;
+    }
+
+    machine do_set_tex_image(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.tex_format = ((w >> 53u64) & 7u64) as u8;
+        rdp.tex_size = ((w >> 51u64) & 3u64) as u8;
+        rdp.tex_width = (((w >> 32u64) & 0x3FFu64) as u32) +% 1u32;
+        rdp.tex_addr = (w & 0x00FF_FFFFu64) as u32;
+    }
+
+    machine do_set_z_image(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.z_addr = (w & 0x00FF_FFFFu64) as u32;
+    }
+
+    machine do_set_color_image(rdp: @mutable |registers|::RdpState, w: u64) reaches none {
+        rdp.color_format = ((w >> 53u64) & 7u64) as u8;
+        rdp.color_size = ((w >> 51u64) & 3u64) as u8;
+        rdp.color_width = (((w >> 32u64) & 0x3FFu64) as u32) +% 1u32;
+        rdp.color_addr = (w & 0x00FF_FFFFu64) as u32;
+    }
+}

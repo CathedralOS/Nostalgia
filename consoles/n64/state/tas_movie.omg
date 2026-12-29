@@ -1,0 +1,652 @@
+// Deterministic Iris64 Binary TAS Movie Format (`"I64M\0\0\0\1"`) & Subframe-Exact
+// Playback / Recording Engine (`reaches none`).
+//
+// Supports arbitrary frame-aligned AND mid-frame (`subframe_step > 0`) device-state
+// events (controller inputs, ripping out / re-plugging controllers, MemPak/RumblePak
+// hot-swaps, contact bounce, EEPROM changes, cartridge pull, soft/hard resets,
+// power cycles), rerecord tracking, and deterministic end-of-movie sync verification.
+use {silicon_core}/fault.omg;
+use {nostalgia_n64_core}/console.omg;
+use {nostalgia_n64_core}/pif/pif.omg;
+use state/device_events.omg;
+use state/session.omg;
+
+public const I64M_MAX_EVENTS: u64 = 1024u64;
+public const I64M_HEADER_BYTES: u64 = 48u64;
+public const I64M_EVENT_BYTES: u64 = 24u64;
+public const I64M_MAX_ENCODED_BYTES: u64 = 24624u64; // 48 + 1024 * 24
+
+public data TasMovie
+    requires event_count <= 1024u64
+{
+    rom_crc32: u32;
+    total_frames: u64;
+    rerecord_count: u64;
+    expected_final_hash: u64;
+    flags: u32;
+    initial_port_mask: u8; // bit 0..3 = initial connected controllers
+    initial_eeprom_kind: u8;
+    event_count: u64;
+    events: [|device_events|::N64DeviceEvent; 1024];
+}
+
+public data TasEncodeResult [copy] {
+    case BufferTooSmall(required_bytes: u64);
+    case Encoded(bytes_written: u64);
+}
+
+public data TasDecodeError [copy] {
+    case TruncatedHeader;
+    case BadMagicOrVersion;
+    case TooManyEvents;
+    case TruncatedBody;
+    case InvalidEventTag;
+}
+
+public data TasDecodeResult {
+    case Invalid(error: TasDecodeError);
+    case Valid(movie: TasMovie);
+}
+
+public data TasMode [copy] {
+    case Stopped;
+    case Playing;
+    case Recording;
+    case Finished;
+}
+
+public data TasPlayer [copy] {
+    mode: TasMode;
+    current_frame: u64;
+    events_applied: u64;
+    rerecord_count: u64;
+    last_state_hash: u64;
+    hash_matched: bool8;
+}
+
+public machine create_tas_movie(
+    rom_crc32: u32,
+    total_frames: u64,
+    initial_port_mask: u8,
+    initial_eeprom_kind: |pif|::EepromKind
+) -> TasMovie
+    reaches none
+{
+    TasMovie {
+        rom_crc32: rom_crc32,
+        total_frames: total_frames,
+        rerecord_count: 0u64,
+        expected_final_hash: 0u64,
+        flags: 0u32,
+        initial_port_mask: initial_port_mask,
+        initial_eeprom_kind: (|device_events|::eeprom_kind_to_u32(initial_eeprom_kind) & 0xFFu32) as u8,
+        event_count: 0u64,
+        ..
+    }
+}
+
+public machine create_tas_player(
+    mode: TasMode
+) -> TasPlayer
+    reaches none
+{
+    TasPlayer {
+        mode: mode,
+        current_frame: 0u64,
+        events_applied: 0u64,
+        rerecord_count: 0u64,
+        last_state_hash: 0u64,
+        hash_matched: false
+    }
+}
+
+public machine movie_push_event(
+    movie: @mutable TasMovie,
+    ev: |device_events|::N64DeviceEvent
+) -> bool8
+    reaches none
+{
+    transition movie.event_count < I64M_MAX_EVENTS {
+        false -> false,
+        true -> append_ev(movie, ev)
+    }
+
+    machine append_ev(movie: @mutable TasMovie, ev: |device_events|::N64DeviceEvent) -> bool8
+        requires movie.event_count < I64M_MAX_EVENTS
+        reaches none
+    {
+        let idx: u64 = movie.event_count;
+        movie.events[idx] = ev;
+        movie.event_count = idx + 1u64;
+        movie.total_frames = match (ev.frame_index +% 1u64) > movie.total_frames {
+            true -> ev.frame_index +% 1u64,
+            false -> movie.total_frames
+        };
+        true
+    }
+}
+
+// Configure initial console hardware topology specified in the TAS movie header.
+public machine apply_movie_initial_devices(
+    console: @mutable |console|::N64Console,
+    movie: @TasMovie
+)
+    reaches none
+{
+    _ = |console|::set_controller_connected(console, 0u64, (movie.initial_port_mask & 0x01u8) != 0u8);
+    _ = |console|::set_controller_connected(console, 1u64, (movie.initial_port_mask & 0x02u8) != 0u8);
+    _ = |console|::set_controller_connected(console, 2u64, (movie.initial_port_mask & 0x04u8) != 0u8);
+    _ = |console|::set_controller_connected(console, 3u64, (movie.initial_port_mask & 0x08u8) != 0u8);
+    |console|::set_eeprom_kind(console, |device_events|::eeprom_kind_from_u32(movie.initial_eeprom_kind as u32));
+}
+
+// Execute one full TAS frame with exact subframe device-event splitting.
+public machine tas_step_frame(
+    player: @mutable TasPlayer,
+    movie: @TasMovie,
+    console: @mutable |console|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    rom: @[u8],
+    sram: @mutable [u8],
+    max_steps: u64
+) -> |console|::N64FrameRunResult
+    reaches none
+{
+    let frame: u64 = player.current_frame;
+    let is_playing: bool8 = player.mode in TasMode::Playing;
+    maybe_apply_frame_boundary(player, movie, console, rdram, rom, frame, is_playing);
+
+    // Check if there are any mid-frame (subframe_step > 0) events scheduled for this frame.
+    let has_sub: bool8 = is_playing && frame_has_subframe_events(movie, frame);
+    let run_res: |console|::N64FrameRunResult = match has_sub {
+        true -> run_with_subframe_events(player, movie, console, rdram, rdram_hidden, rom, sram, frame, max_steps),
+        false -> |console|::run_n64_until_frame(console, rdram, rdram_hidden, rom, sram, max_steps)
+    };
+
+    player.current_frame = frame +% 1u64;
+    player.last_state_hash = |session|::hash_console_state(@$console);
+    maybe_finish_movie(player, movie, is_playing);
+    run_res
+
+    machine maybe_apply_frame_boundary(
+        player: @mutable TasPlayer,
+        movie: @TasMovie,
+        console: @mutable |console|::N64Console,
+        rdram: @mutable [u8],
+        rom: @[u8],
+        frame: u64,
+        active: bool8
+    )
+        reaches none
+    {
+        transition active {
+            false -> {},
+            true -> apply_matching(player, movie, console, rdram, rom, frame, 0u64, 0u64, movie.event_count)
+        }
+    }
+
+    machine apply_matching(
+        player: @mutable TasPlayer,
+        movie: @TasMovie,
+        console: @mutable |console|::N64Console,
+        rdram: @mutable [u8],
+        rom: @[u8],
+        frame: u64,
+        substep: u64,
+        idx: u64,
+        limit: u64
+    )
+        requires idx <= limit && limit <= 1024u64 && limit == movie.event_count
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> {},
+            true -> check_ev(player, movie, console, rdram, rom, frame, substep, idx, limit)
+        }
+    }
+
+    machine check_ev(
+        player: @mutable TasPlayer,
+        movie: @TasMovie,
+        console: @mutable |console|::N64Console,
+        rdram: @mutable [u8],
+        rom: @[u8],
+        frame: u64,
+        substep: u64,
+        idx: u64,
+        limit: u64
+    )
+        requires idx < limit && limit <= 1024u64 && limit == movie.event_count
+        terminates by limit - idx
+        reaches none
+    {
+        let ev: |device_events|::N64DeviceEvent = movie.events[idx];
+        let hit: bool8 = (ev.frame_index == frame) && (ev.subframe_step == substep);
+        maybe_fire(player, console, rdram, rom, ev, hit);
+        apply_matching(player, movie, console, rdram, rom, frame, substep, idx + 1u64, limit);
+    }
+
+    machine maybe_fire(
+        player: @mutable TasPlayer,
+        console: @mutable |console|::N64Console,
+        rdram: @mutable [u8],
+        rom: @[u8],
+        ev: |device_events|::N64DeviceEvent,
+        hit: bool8
+    )
+        reaches none
+    {
+        transition hit {
+            false -> {},
+            true -> fire_one(player, console, rdram, rom, ev)
+        }
+
+        machine fire_one(
+            player: @mutable TasPlayer,
+            console: @mutable |console|::N64Console,
+            rdram: @mutable [u8],
+            rom: @[u8],
+            ev: |device_events|::N64DeviceEvent
+        )
+            reaches none
+        {
+            |device_events|::apply_device_event(console, rdram, rom, ev);
+            player.events_applied = player.events_applied +% 1u64;
+        }
+    }
+
+    machine frame_has_subframe_events(
+        movie: @TasMovie,
+        frame: u64
+    ) -> bool8
+        reaches none
+    {
+        scan_sub(movie, frame, 0u64, movie.event_count)
+
+        machine scan_sub(movie: @TasMovie, frame: u64, idx: u64, limit: u64) -> bool8
+            requires idx <= limit && limit <= 1024u64 && limit == movie.event_count
+            terminates by limit - idx
+            reaches none
+        {
+            transition idx < limit {
+                false -> false,
+                true -> check_sub(movie, frame, idx, limit)
+            }
+        }
+
+        machine check_sub(movie: @TasMovie, frame: u64, idx: u64, limit: u64) -> bool8
+            requires idx < limit && limit <= 1024u64 && limit == movie.event_count
+            terminates by limit - idx
+            reaches none
+        {
+            let ev: |device_events|::N64DeviceEvent = movie.events[idx];
+            transition (ev.frame_index == frame) && (ev.subframe_step > 0u64) {
+                true -> true,
+                false -> scan_sub(movie, frame, idx + 1u64, limit)
+            }
+        }
+    }
+
+    // Find the smallest subframe_step > after_step on `frame`, or 0 if none remain.
+    machine next_subframe_step(
+        movie: @TasMovie,
+        frame: u64,
+        after_step: u64
+    ) -> u64
+        reaches none
+    {
+        find_min(movie, frame, after_step, 0u64, movie.event_count, 0u64)
+
+        machine find_min(movie: @TasMovie, frame: u64, after_step: u64, idx: u64, limit: u64, best: u64) -> u64
+            requires idx <= limit && limit <= 1024u64 && limit == movie.event_count
+            terminates by limit - idx
+            reaches none
+        {
+            transition idx < limit {
+                false -> best,
+                true -> check_min(movie, frame, after_step, idx, limit, best)
+            }
+        }
+
+        machine check_min(movie: @TasMovie, frame: u64, after_step: u64, idx: u64, limit: u64, best: u64) -> u64
+            requires idx < limit && limit <= 1024u64 && limit == movie.event_count
+            terminates by limit - idx
+            reaches none
+        {
+            let ev: |device_events|::N64DeviceEvent = movie.events[idx];
+            let cand: u64 = ev.subframe_step;
+            let eligible: bool8 = (ev.frame_index == frame) && (cand > after_step);
+            let next_best: u64 = match eligible {
+                false -> best,
+                true ->
+                    match (best == 0u64) || (cand < best) {
+                        true -> cand,
+                        false -> best
+                    }
+            };
+            find_min(movie, frame, after_step, idx + 1u64, limit, next_best)
+        }
+    }
+
+    // Split frame execution at each mid-frame event step so hardware perturbations
+    // fire at the exact VR4300 step count within the frame!
+    machine run_with_subframe_events(
+        player: @mutable TasPlayer,
+        movie: @TasMovie,
+        console: @mutable |console|::N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        frame: u64,
+        max_steps: u64
+    ) -> |console|::N64FrameRunResult
+        reaches none
+    {
+        split_loop(player, movie, console, rdram, rdram_hidden, rom, sram, frame, 0u64, max_steps, 64u32)
+
+        machine split_loop(
+            player: @mutable TasPlayer,
+            movie: @TasMovie,
+            console: @mutable |console|::N64Console,
+            rdram: @mutable [u8],
+            rdram_hidden: @mutable [u8],
+            rom: @[u8],
+            sram: @mutable [u8],
+            frame: u64,
+            done: u64,
+            max_steps: u64,
+            max_splits: u32
+        ) -> |console|::N64FrameRunResult
+            requires done <= max_steps
+            terminates by max_splits
+            reaches none
+        {
+            let rem: u64 = max_steps - done;
+            let next_sub: u64 = next_subframe_step(movie, frame, done);
+            let can_split: bool8 = (max_splits > 0u32) && (next_sub > done) && (next_sub <= max_steps);
+            transition can_split {
+                false -> |console|::run_n64_until_frame(console, rdram, rdram_hidden, rom, sram, rem),
+                true -> run_segment(player, movie, console, rdram, rdram_hidden, rom, sram, frame, done, next_sub, max_steps, max_splits)
+            }
+        }
+
+        machine run_segment(
+            player: @mutable TasPlayer,
+            movie: @TasMovie,
+            console: @mutable |console|::N64Console,
+            rdram: @mutable [u8],
+            rdram_hidden: @mutable [u8],
+            rom: @[u8],
+            sram: @mutable [u8],
+            frame: u64,
+            done: u64,
+            target_step: u64,
+            max_steps: u64,
+            max_splits: u32
+        ) -> |console|::N64FrameRunResult
+            requires done < target_step && target_step <= max_steps && max_splits > 0u32
+            terminates by max_splits
+            reaches none
+        {
+            let seg_len: u64 = target_step - done;
+            let seg: |console|::N64FrameRunResult = |console|::run_n64_until_frame(console, rdram, rdram_hidden, rom, sram, seg_len);
+            let stopped: bool8 = seg.frame_completed || !(seg.disposition in |fault|::StepDisposition::Completed);
+            // Fire all events scheduled at `target_step`!
+            apply_matching(player, movie, console, rdram, rom, frame, target_step, 0u64, movie.event_count);
+            transition stopped {
+                true -> seg,
+                false -> split_loop(player, movie, console, rdram, rdram_hidden, rom, sram, frame, target_step, max_steps, max_splits - 1u32)
+            }
+        }
+    }
+
+    machine maybe_finish_movie(
+        player: @mutable TasPlayer,
+        movie: @TasMovie,
+        was_playing: bool8
+    )
+        reaches none
+    {
+        transition was_playing && (player.current_frame >= movie.total_frames) {
+            false -> {},
+            true -> mark_finished(player, movie)
+        }
+
+        machine mark_finished(player: @mutable TasPlayer, movie: @TasMovie) reaches none {
+            player.mode = TasMode::Finished;
+            player.hash_matched = (movie.expected_final_hash == 0u64) || (player.last_state_hash == movie.expected_final_hash);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strictly Validated Binary Codec (`"I64M\0\0\0\1"`)
+// ---------------------------------------------------------------------------
+
+machine wr_u8(buf: @mutable [u8], off: u64, v: u8) reaches none {
+    transition off < buf.length {
+        false -> {},
+        true -> put_b(buf, off, v)
+    }
+
+    machine put_b(buf: @mutable [u8], off: u64, v: u8) requires off < buf.length reaches none { buf[off] = v; }
+}
+
+machine wr_u16_le(buf: @mutable [u8], off: u64, v: u16) reaches none {
+    wr_u8(buf, off, (v & 0xFFu16) as u8);
+    wr_u8(buf, off +% 1u64, ((v >> 8u16) & 0xFFu16) as u8);
+}
+
+machine wr_u32_le(buf: @mutable [u8], off: u64, v: u32) reaches none {
+    wr_u8(buf, off, (v & 0xFFu32) as u8);
+    wr_u8(buf, off +% 1u64, ((v >> 8u32) & 0xFFu32) as u8);
+    wr_u8(buf, off +% 2u64, ((v >> 16u32) & 0xFFu32) as u8);
+    wr_u8(buf, off +% 3u64, ((v >> 24u32) & 0xFFu32) as u8);
+}
+
+machine wr_u64_le(buf: @mutable [u8], off: u64, v: u64) reaches none {
+    wr_u32_le(buf, off, (v & 0xFFFF_FFFFu64) as u32);
+    wr_u32_le(buf, off +% 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64) as u32);
+}
+
+machine rd_u8(buf: @[u8], off: u64) -> u8 reaches none {
+    transition off < buf.length {
+        false -> 0u8,
+        true -> get_b(buf, off)
+    }
+
+    machine get_b(buf: @[u8], off: u64) -> u8 requires off < buf.length reaches none { buf[off] }
+}
+
+machine rd_u16_le(buf: @[u8], off: u64) -> u16 reaches none {
+    (rd_u8(buf, off) as u16) | ((rd_u8(buf, off +% 1u64) as u16) <<% 8u16)
+}
+
+machine rd_u32_le(buf: @[u8], off: u64) -> u32 reaches none {
+    (rd_u8(buf, off) as u32)
+        | ((rd_u8(buf, off +% 1u64) as u32) <<% 8u32)
+        | ((rd_u8(buf, off +% 2u64) as u32) <<% 16u32)
+        | ((rd_u8(buf, off +% 3u64) as u32) <<% 24u32)
+}
+
+machine rd_u64_le(buf: @[u8], off: u64) -> u64 reaches none {
+    (rd_u32_le(buf, off) as u64) | ((rd_u32_le(buf, off +% 4u64) as u64) <<% 32u64)
+}
+
+public machine encode_tas_movie(
+    movie: @TasMovie,
+    out_buf: @mutable [u8]
+) -> TasEncodeResult
+    reaches none
+{
+    let req: u64 = I64M_HEADER_BYTES + (movie.event_count * I64M_EVENT_BYTES);
+    transition out_buf.length < req {
+        true -> TasEncodeResult::BufferTooSmall { required_bytes: req },
+        false -> write_movie(movie, out_buf, req)
+    }
+
+    machine write_movie(movie: @TasMovie, out_buf: @mutable [u8], req: u64) -> TasEncodeResult reaches none {
+        // Magic: "I64M\0\0\0\1"
+        wr_u8(out_buf, 0u64, 73u8);  // I
+        wr_u8(out_buf, 1u64, 54u8);  // 6
+        wr_u8(out_buf, 2u64, 52u8);  // 4
+        wr_u8(out_buf, 3u64, 77u8);  // M
+        wr_u8(out_buf, 4u64, 0u8);
+        wr_u8(out_buf, 5u64, 0u8);
+        wr_u8(out_buf, 6u64, 0u8);
+        wr_u8(out_buf, 7u64, 1u8);
+        wr_u32_le(out_buf, 8u64, movie.rom_crc32);
+        wr_u32_le(out_buf, 12u64, movie.flags);
+        wr_u64_le(out_buf, 16u64, movie.total_frames);
+        wr_u64_le(out_buf, 24u64, movie.rerecord_count);
+        wr_u64_le(out_buf, 32u64, movie.expected_final_hash);
+        wr_u32_le(out_buf, 40u64, (movie.event_count & 0xFFFF_FFFFu64) as u32);
+        wr_u8(out_buf, 44u64, movie.initial_port_mask);
+        wr_u8(out_buf, 45u64, movie.initial_eeprom_kind);
+        wr_u16_le(out_buf, 46u64, 0u16);
+        write_events(movie, out_buf, 0u64, movie.event_count);
+        TasEncodeResult::Encoded { bytes_written: req }
+    }
+
+    machine write_events(movie: @TasMovie, out_buf: @mutable [u8], idx: u64, limit: u64)
+        requires idx <= limit && limit <= 1024u64 && limit == movie.event_count
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> {},
+            true -> write_one_ev(movie, out_buf, idx, limit)
+        }
+    }
+
+    machine write_one_ev(movie: @TasMovie, out_buf: @mutable [u8], idx: u64, limit: u64)
+        requires idx < limit && limit <= 1024u64 && limit == movie.event_count
+        terminates by limit - idx
+        reaches none
+    {
+        let ev: |device_events|::N64DeviceEvent = movie.events[idx];
+        let base: u64 = I64M_HEADER_BYTES +% (idx *% I64M_EVENT_BYTES);
+        wr_u64_le(out_buf, base, ev.frame_index);
+        wr_u32_le(out_buf, base +% 8u64, (ev.subframe_step & 0xFFFF_FFFFu64) as u32);
+        wr_u8(out_buf, base +% 12u64, |device_events|::event_kind_to_u8(ev.kind));
+        wr_u8(out_buf, base +% 13u64, ev.port_index);
+        wr_u16_le(out_buf, base +% 14u64, ev.buttons);
+        wr_u8(out_buf, base +% 16u64, ev.stick_x);
+        wr_u8(out_buf, base +% 17u64, ev.stick_y);
+        wr_u16_le(out_buf, base +% 18u64, 0u16);
+        wr_u32_le(out_buf, base +% 20u64, ev.arg_u32);
+        write_events(movie, out_buf, idx + 1u64, limit);
+    }
+}
+
+public machine decode_tas_movie(
+    bytes: @[u8]
+) -> TasDecodeResult
+    reaches none
+{
+    transition bytes.length < I64M_HEADER_BYTES {
+        true -> TasDecodeResult::Invalid { error: TasDecodeError::TruncatedHeader },
+        false -> check_magic(bytes)
+    }
+
+    machine check_magic(bytes: @[u8]) -> TasDecodeResult reaches none {
+        let ok: bool8 = (rd_u8(bytes, 0u64) == 73u8)
+            && (rd_u8(bytes, 1u64) == 54u8)
+            && (rd_u8(bytes, 2u64) == 52u8)
+            && (rd_u8(bytes, 3u64) == 77u8)
+            && (rd_u8(bytes, 4u64) == 0u8)
+            && (rd_u8(bytes, 5u64) == 0u8)
+            && (rd_u8(bytes, 6u64) == 0u8)
+            && (rd_u8(bytes, 7u64) == 1u8);
+        transition ok {
+            false -> TasDecodeResult::Invalid { error: TasDecodeError::BadMagicOrVersion },
+            true -> parse_body(bytes)
+        }
+    }
+
+    machine parse_body(bytes: @[u8]) -> TasDecodeResult reaches none {
+        let ev_count: u64 = rd_u32_le(bytes, 40u64) as u64;
+        let needed: u64 = I64M_HEADER_BYTES +% (ev_count *% I64M_EVENT_BYTES);
+        transition {
+            ev_count > I64M_MAX_EVENTS -> TasDecodeResult::Invalid { error: TasDecodeError::TooManyEvents },
+            bytes.length < needed -> TasDecodeResult::Invalid { error: TasDecodeError::TruncatedBody },
+            _ -> load_events(bytes, ev_count)
+        }
+    }
+
+    machine load_events(bytes: @[u8], ev_count: u64) -> TasDecodeResult
+        requires ev_count <= I64M_MAX_EVENTS
+        reaches none
+    {
+        mutable movie: TasMovie = TasMovie {
+            rom_crc32: rd_u32_le(bytes, 8u64),
+            flags: rd_u32_le(bytes, 12u64),
+            total_frames: rd_u64_le(bytes, 16u64),
+            rerecord_count: rd_u64_le(bytes, 24u64),
+            expected_final_hash: rd_u64_le(bytes, 32u64),
+            initial_port_mask: rd_u8(bytes, 44u64),
+            initial_eeprom_kind: rd_u8(bytes, 45u64),
+            event_count: 0u64,
+            ..
+        };
+        let ok: bool8 = read_ev_loop(bytes, @mutable movie, 0u64, ev_count);
+        transition ok {
+            false -> TasDecodeResult::Invalid { error: TasDecodeError::InvalidEventTag },
+            true -> TasDecodeResult::Valid { movie: move movie }
+        }
+    }
+
+    machine read_ev_loop(bytes: @[u8], movie: @mutable TasMovie, idx: u64, limit: u64) -> bool8
+        requires idx <= limit && limit <= I64M_MAX_EVENTS && movie.event_count == idx
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> true,
+            true -> read_one_ev(bytes, movie, idx, limit)
+        }
+    }
+
+    machine read_one_ev(bytes: @[u8], movie: @mutable TasMovie, idx: u64, limit: u64) -> bool8
+        requires idx < limit && limit <= I64M_MAX_EVENTS && movie.event_count == idx
+        terminates by limit - idx
+        reaches none
+    {
+        let base: u64 = I64M_HEADER_BYTES +% (idx *% I64M_EVENT_BYTES);
+        let tag: u8 = rd_u8(bytes, base +% 12u64);
+        let decoded: |device_events|::DecodedEventKind = |device_events|::event_kind_from_u8(tag);
+        transition decoded {
+            |device_events|::DecodedEventKind::Invalid -> false,
+            |device_events|::DecodedEventKind::Valid { kind } -> push_and_next(bytes, movie, base, kind, idx, limit)
+        }
+    }
+
+    machine push_and_next(
+        bytes: @[u8],
+        movie: @mutable TasMovie,
+        base: u64,
+        kind: |device_events|::N64DeviceEventKind,
+        idx: u64,
+        limit: u64
+    ) -> bool8
+        requires idx < limit && limit <= I64M_MAX_EVENTS && movie.event_count == idx
+        terminates by limit - idx
+        reaches none
+    {
+        movie.events[idx] = |device_events|::N64DeviceEvent {
+            frame_index: rd_u64_le(bytes, base),
+            subframe_step: rd_u32_le(bytes, base +% 8u64) as u64,
+            kind: kind,
+            port_index: rd_u8(bytes, base +% 13u64),
+            buttons: rd_u16_le(bytes, base +% 14u64),
+            stick_x: rd_u8(bytes, base +% 16u64),
+            stick_y: rd_u8(bytes, base +% 17u64),
+            arg_u32: rd_u32_le(bytes, base +% 20u64)
+        };
+        movie.event_count = idx + 1u64;
+        read_ev_loop(bytes, movie, idx + 1u64, limit)
+    }
+}

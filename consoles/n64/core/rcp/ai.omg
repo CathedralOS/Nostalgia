@@ -1,0 +1,448 @@
+// Nintendo 64 Audio Interface (AI) 2-Slot DMA FIFO & 16.16 Linear PCM Resampler.
+use rcp/registers.omg;
+
+public machine read_ai(
+    io: @|registers|::RcpIoState,
+    offset: u32
+) -> u32
+    reaches none
+{
+    // Authentic hardware AI_LEN (0x0450_0004): returns the LIVE remaining bytes in the active
+    // DMA buffer (8-byte aligned), counting down as samples stream to the DAC.
+    let head_len: u32 = compute_live_ai_len(io);
+    transition offset & 0x1Cu32 {
+        0x04u32 -> head_len,
+        0x0Cu32 -> compute_ai_status(io),
+        _ -> 0u32
+    }
+
+    machine compute_live_ai_len(io: @|registers|::RcpIoState) -> u32 reaches none {
+        transition (io.ai_fifo_count == 0u32) || (io.ai_cycles_remaining == 0u64) {
+            true -> 0u32,
+            false -> calc_rem(io)
+        }
+        machine calc_rem(io: @|registers|::RcpIoState) -> u32 reaches none {
+            let ticks_per_sample: u64 = (((io.ai_dacrate +% 1u32) as u64) *% 93750000u64) / 48681812u64;
+            let tps: u64 = match ticks_per_sample > 0u64 { true -> ticks_per_sample, false -> 1u64 };
+            let rem_bytes: u64 = (io.ai_cycles_remaining / tps) *% 4u64;
+            let clamped: u32 = match rem_bytes > (io.ai_fifo_len[0] as u64) {
+                true -> io.ai_fifo_len[0],
+                false -> (rem_bytes & 0x0003_FFF8u64) as u32
+            };
+            clamped
+        }
+    }
+
+    machine compute_ai_status(
+        io: @|registers|::RcpIoState
+    ) -> u32
+        reaches none
+    {
+        let busy: u32 = match io.ai_fifo_count >= 1u32 {
+            true -> 0x4000_0000u32,
+            false -> 0u32
+        };
+        let full: u32 = match io.ai_fifo_count >= 2u32 {
+            true -> 0x8000_0001u32,
+            false -> 0u32
+        };
+        busy | full
+    }
+}
+
+public machine write_ai(
+    io: @mutable |registers|::RcpIoState,
+    rdram: @mutable [u8],
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    transition offset & 0x1Cu32 {
+        0x00u32 -> set_ai_addr(io, value),
+        0x04u32 -> enqueue_ai_dma(io, rdram, value),
+        0x08u32 -> set_ai_control(io, value),
+        0x0Cu32 -> |registers|::mi_clear_interrupt(io, |registers|::MI_INTR_AI),
+        0x10u32 -> set_ai_dacrate(io, value),
+        0x14u32 -> set_ai_bitrate(io, value),
+        _ -> {}
+    }
+
+    machine set_ai_addr(io: @mutable |registers|::RcpIoState, v: u32) reaches none { io.ai_dram_addr = v & 0x00FF_FFF8u32; }
+    machine set_ai_control(io: @mutable |registers|::RcpIoState, v: u32) reaches none { io.ai_control = v & 1u32; }
+    machine set_ai_dacrate(io: @mutable |registers|::RcpIoState, v: u32) reaches none {
+        io.ai_dacrate = v & 0x3FFFu32;
+        let denom: u32 = io.ai_dacrate +% 1u32;
+        let rate: u32 = match denom > 0u32 {
+            true -> 48681812u32 / denom,
+            false -> 44100u32
+        };
+        io.ai_sample_rate_hz = match {
+            rate < 8000u32 -> 8000u32,
+            rate > 96000u32 -> 96000u32,
+            _ -> rate
+        };
+    }
+    machine set_ai_bitrate(io: @mutable |registers|::RcpIoState, v: u32) reaches none { io.ai_bitrate = v & 0xFu32; }
+
+    machine u16_to_i16_bits(v: u16) -> i16 reaches none {
+        transition v >= 32768u16 {
+            true -> ((v as i32) - 65536i32) as i16,
+            false -> v as i16
+        }
+    }
+
+    machine read_rdram_be16_s(rdram: @mutable [u8], off: u64) -> i16 reaches none {
+        let ok: bool8 = (rdram.length >= 2u64) && (off <= rdram.length - 2u64);
+        transition ok {
+            false -> 0i16,
+            true -> load_s(rdram, off)
+        }
+
+        machine load_s(rdram: @mutable [u8], off: u64) -> i16
+            requires rdram.length >= 2u64 && off <= rdram.length - 2u64
+            reaches none
+        {
+            let raw: u16 = ((rdram[off] as u16) <<% 8u16) | (rdram[off + 1u64] as u16);
+            u16_to_i16_bits(raw)
+        }
+    }
+
+    machine push_pcm_stereo_frame(io: @mutable |registers|::RcpIoState, left: i16, right: i16) reaches none {
+        transition io.ai_pcm_count <= 16382u64 {
+            false -> {},
+            true -> store_pair(io, left, right)
+        }
+
+        machine store_pair(io: @mutable |registers|::RcpIoState, left: i16, right: i16)
+            requires io.ai_pcm_count <= 16382u64
+            reaches none
+        {
+            let w0: u64 = io.ai_pcm_write & 16383u64;
+            let w1: u64 = (io.ai_pcm_write +% 1u64) & 16383u64;
+            io.ai_pcm_ring[w0] = left;
+            io.ai_pcm_ring[w1] = right;
+            io.ai_pcm_write = (io.ai_pcm_write +% 2u64) & 16383u64;
+            io.ai_pcm_count = io.ai_pcm_count + 2u64;
+        }
+    }
+
+    // Continuous-phase 16.16 fixed-point linear resampler to 44,100 Hz stereo PCM.
+    // Preserves fractional source phase (`ai_resample_phase`) and previous boundary samples
+    // (`ai_prev_l`, `ai_prev_r`) across DMA transfers so consecutive buffers join seamlessly
+    // with zero boundary clicks and exact pitch across all AI_DACRATE frequencies.
+    machine capture_ai_audio(io: @mutable |registers|::RcpIoState, rdram: @mutable [u8], dram_addr: u32, len: u32) reaches none {
+        let in_frames_raw: u64 = (len >> 2u32) as u64;
+        let in_frames: u64 = match in_frames_raw > 16384u64 {
+            true -> 16384u64,
+            false -> in_frames_raw
+        };
+        // Single-division exact 16.16 step: (48,681,812 / (dacrate + 1)) / 44,100
+        // avoids double integer truncation pitch drift across all N64 AI_DACRATE rates.
+        let dac_div: u64 = ((io.ai_dacrate +% 1u32) as u64) *% 44100u64;
+        let step_fp: u64 = match dac_div > 0u64 {
+            true -> (48681812u64 <<% 16u64) / dac_div,
+            false -> (32000u64 <<% 16u64) / 44100u64
+        };
+        let step_clamped: u64 = match {
+            step_fp < 11888u64 -> 11888u64,   // >= 8 kHz
+            step_fp > 142661u64 -> 142661u64, // <= 96 kHz
+            _ -> step_fp
+        };
+        let can_capture: bool8 = (io.ai_control != 0u32) && (in_frames > 0u64) && (step_clamped > 0u64);
+        transition can_capture {
+            false -> {},
+            true -> run_resample(io, rdram, (dram_addr & 0x007F_FFF8u32) as u64, in_frames, step_clamped)
+        }
+
+        machine run_resample(
+            io: @mutable |registers|::RcpIoState,
+            rdram: @mutable [u8],
+            base: u64,
+            in_frames: u64,
+            step_fp: u64
+        )
+            requires in_frames > 0u64 && step_fp > 0u64
+            reaches none
+        {
+            let prev_l: i16 = io.ai_prev_l;
+            let prev_r: i16 = io.ai_prev_r;
+            let limit_fp: u64 = in_frames <<% 16u64;
+            let start_phase: u64 = match io.ai_resample_phase < limit_fp {
+                true -> io.ai_resample_phase,
+                false -> io.ai_resample_phase & 0xFFFFu64
+            };
+            let end_phase: u64 = resample_loop(io, rdram, base, in_frames, limit_fp, step_fp, prev_l, prev_r, start_phase, 8192u32);
+            io.ai_resample_phase = match end_phase >= limit_fp {
+                true -> end_phase - limit_fp,
+                false -> 0u64
+            };
+            let last_off: u64 = base +% ((in_frames - 1u64) *% 4u64);
+            io.ai_prev_l = read_rdram_be16_s(rdram, last_off);
+            io.ai_prev_r = read_rdram_be16_s(rdram, last_off +% 2u64);
+        }
+
+        machine lerp_i16(s0: i16, s1: i16, frac16: i32) -> i16 reaches none {
+            let a: i32 = s0 as i32;
+            let b: i32 = s1 as i32;
+            let diff: i32 = b -% a;
+            let val: i32 = a +% ((diff *% frac16) / 65536i32);
+            transition {
+                val > 32767i32 -> 32767i16,
+                val < -32768i32 -> -32768i16,
+                _ -> val as i16
+            }
+        }
+
+        machine resample_loop(
+            io: @mutable |registers|::RcpIoState,
+            rdram: @mutable [u8],
+            base: u64,
+            in_frames: u64,
+            limit_fp: u64,
+            step_fp: u64,
+            prev_l: i16,
+            prev_r: i16,
+            pos_fp: u64,
+            budget: u32
+        ) -> u64
+            requires in_frames > 0u64
+            terminates by budget
+            reaches none
+        {
+            transition (pos_fp < limit_fp) && (budget > 0u32) {
+                false -> pos_fp,
+                true -> step_sample(io, rdram, base, in_frames, limit_fp, step_fp, prev_l, prev_r, pos_fp, budget)
+            }
+        }
+
+        machine step_sample(
+            io: @mutable |registers|::RcpIoState,
+            rdram: @mutable [u8],
+            base: u64,
+            in_frames: u64,
+            limit_fp: u64,
+            step_fp: u64,
+            prev_l: i16,
+            prev_r: i16,
+            pos_fp: u64,
+            budget: u32
+        ) -> u64
+            requires in_frames > 0u64 && budget > 0u32
+            terminates by budget
+            reaches none
+        {
+            let idx_raw: u64 = pos_fp >> 16u64;
+            let idx: u64 = match idx_raw < in_frames { true -> idx_raw, false -> in_frames - 1u64 };
+            let frac: i32 = (pos_fp & 0xFFFFu64) as i32;
+            let off1: u64 = base +% (idx *% 4u64);
+            let l1: i16 = read_rdram_be16_s(rdram, off1);
+            let r1: i16 = read_rdram_be16_s(rdram, off1 +% 2u64);
+            let l0: i16 = match idx == 0u64 {
+                true -> prev_l,
+                false -> read_rdram_be16_s(rdram, base +% ((idx - 1u64) *% 4u64))
+            };
+            let r0: i16 = match idx == 0u64 {
+                true -> prev_r,
+                false -> read_rdram_be16_s(rdram, base +% ((idx - 1u64) *% 4u64) +% 2u64)
+            };
+            push_pcm_stereo_frame(io, lerp_i16(l0, l1, frac), lerp_i16(r0, r1, frac));
+            resample_loop(io, rdram, base, in_frames, limit_fp, step_fp, prev_l, prev_r, pos_fp +% step_fp, budget - 1u32)
+        }
+    }
+
+    machine enqueue_ai_dma(
+        io: @mutable |registers|::RcpIoState,
+        rdram: @mutable [u8],
+        value: u32
+    )
+        reaches none
+    {
+        let len: u32 = value & 0x0003_FFF8u32;
+        io.ai_len = len;
+        transition (len > 0u32) && (io.ai_fifo_count < 2u32) {
+            false -> {},
+            true -> push_fifo(io, rdram, len)
+        }
+    }
+
+    machine push_fifo(
+        io: @mutable |registers|::RcpIoState,
+        rdram: @mutable [u8],
+        len: u32
+    )
+        reaches none
+    {
+        let slot: u64 = (io.ai_fifo_count & 1u32) as u64;
+        io.ai_fifo_addr[slot] = io.ai_dram_addr;
+        io.ai_fifo_len[slot] = len;
+        io.ai_dma_count = io.ai_dma_count +% 1u64;
+        capture_ai_audio(io, rdram, io.ai_dram_addr, len);
+        let was_empty: bool8 = io.ai_fifo_count == 0u32;
+        io.ai_fifo_count = io.ai_fifo_count +% 1u32;
+        transition was_empty {
+            false -> {},
+            true -> start_head(io, len)
+        }
+    }
+
+    machine start_head(
+        io: @mutable |registers|::RcpIoState,
+        len: u32
+    )
+        reaches none
+    {
+        // Exact NTSC playback duration in VR4300 cycles: (len / 4 samples) * (dacrate + 1) * (93.75MHz / 48.681812MHz).
+        let samples: u64 = (len >> 2u32) as u64;
+        let ticks_per_sample: u64 = (((io.ai_dacrate +% 1u32) as u64) *% 93750000u64) / 48681812u64;
+        let duration: u64 = samples *% ticks_per_sample;
+        io.ai_cycles_remaining = match duration > 0u64 {
+            true -> duration,
+            false -> 1000u64
+        };
+        |registers|::mi_set_interrupt(io, |registers|::MI_INTR_AI);
+    }
+}
+
+public machine sync_ai_to_cycle(
+    io: @mutable |registers|::RcpIoState,
+    master_cycle: u64
+)
+    reaches none
+{
+    transition master_cycle <= io.ai_last_sync_cycle {
+        true -> {},
+        false -> advance_ai(io, master_cycle)
+    }
+
+    machine advance_ai(
+        io: @mutable |registers|::RcpIoState,
+        master_cycle: u64
+    )
+        requires master_cycle > io.ai_last_sync_cycle
+        reaches none
+    {
+        let delta: u64 = master_cycle - io.ai_last_sync_cycle;
+        io.ai_last_sync_cycle = master_cycle;
+        transition io.ai_fifo_count > 0u32 {
+            false -> {},
+            true -> consume_ai_cycles(io, delta)
+        }
+    }
+
+    machine consume_ai_cycles(
+        io: @mutable |registers|::RcpIoState,
+        delta: u64
+    )
+        reaches none
+    {
+        transition delta < io.ai_cycles_remaining {
+            true -> dec_remaining(io, delta),
+            false -> complete_head(io)
+        }
+    }
+
+    machine dec_remaining(
+        io: @mutable |registers|::RcpIoState,
+        delta: u64
+    )
+        requires delta < io.ai_cycles_remaining
+        reaches none
+    {
+        io.ai_cycles_remaining = io.ai_cycles_remaining - delta;
+    }
+
+    machine complete_head(
+        io: @mutable |registers|::RcpIoState
+    )
+        reaches none
+    {
+        transition io.ai_fifo_count >= 2u32 {
+            true -> promote_second(io),
+            false -> empty_fifo(io)
+        }
+    }
+
+    machine promote_second(
+        io: @mutable |registers|::RcpIoState
+    )
+        reaches none
+    {
+        io.ai_fifo_addr[0] = io.ai_fifo_addr[1];
+        io.ai_fifo_len[0] = io.ai_fifo_len[1];
+        io.ai_fifo_count = 1u32;
+        let samples: u64 = (io.ai_fifo_len[0] >> 2u32) as u64;
+        let ticks_per_sample: u64 = (((io.ai_dacrate +% 1u32) as u64) *% 93750000u64) / 48681812u64;
+        let duration: u64 = samples *% ticks_per_sample;
+        io.ai_cycles_remaining = match duration > 0u64 {
+            true -> duration,
+            false -> 1000u64
+        };
+        |registers|::mi_set_interrupt(io, |registers|::MI_INTR_AI);
+    }
+
+    machine empty_fifo(
+        io: @mutable |registers|::RcpIoState
+    )
+        reaches none
+    {
+        io.ai_fifo_count = 0u32;
+        io.ai_cycles_remaining = 0u64;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PI (0x0460_0000..0x0460_0033) + Cartridge ROM / SRAM DMA
+// ---------------------------------------------------------------------------
+
+// from the pure `reaches none` AI ring buffer. Returns the number of i16 samples written.
+public machine drain_ai_pcm(
+    io: @mutable |registers|::RcpIoState,
+    out_samples: @mutable [i16]
+) -> u64
+    reaches none
+{
+    let avail: u64 = match io.ai_pcm_count <= 16384u64 {
+        true -> io.ai_pcm_count,
+        false -> 16384u64
+    };
+    let to_copy: u64 = match avail < out_samples.length {
+        true -> avail,
+        false -> out_samples.length
+    };
+    drain_loop(io, out_samples, 0u64, to_copy);
+    to_copy
+
+    machine drain_loop(
+        io: @mutable |registers|::RcpIoState,
+        out_samples: @mutable [i16],
+        idx: u64,
+        limit: u64
+    )
+        requires idx <= limit && limit <= out_samples.length
+        terminates by limit - idx
+        reaches none
+    {
+        transition (idx < limit) && (io.ai_pcm_count > 0u64) {
+            false -> {},
+            true -> take_one(io, out_samples, idx, limit)
+        }
+    }
+
+    machine take_one(
+        io: @mutable |registers|::RcpIoState,
+        out_samples: @mutable [i16],
+        idx: u64,
+        limit: u64
+    )
+        requires idx < limit && limit <= out_samples.length && io.ai_pcm_count > 0u64
+        terminates by limit - idx
+        reaches none
+    {
+        let r_idx: u64 = io.ai_pcm_read & 16383u64;
+        out_samples[idx] = io.ai_pcm_ring[r_idx];
+        io.ai_pcm_read = (io.ai_pcm_read +% 1u64) & 16383u64;
+        io.ai_pcm_count = io.ai_pcm_count - 1u64;
+        drain_loop(io, out_samples, idx + 1u64, limit);
+    }
+}

@@ -1,0 +1,1237 @@
+// Verification suite for `iris64_n64`: PI DMA, MI IRQ -> VR4300 IP2, PIF/Joybus/EEPROM,
+// LLE RSP (SU + 128-bit VU), LLE RDP (FillRect + Triangle + Combiner + SyncFull), and VI scanout.
+use {silicon_core}/fault.omg;
+use {silicon_mips}/vr4300_registers.omg as registers;
+use rcp/rcp.omg as rcp_io;
+use pif/pif.omg;
+use rsp/rsp.omg;
+use rdp/rdp.omg;
+use console.omg;
+
+public trait Iris64N64Tests {
+    machine run()
+        crashes? Trap;
+}
+
+machine assert_true(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine poke_be32_slice(
+    buf: @mutable [u8],
+    off: u64,
+    word: u32
+)
+    reaches none
+{
+    let ok: bool8 = (buf.length >= 4u64) && (off <= buf.length - 4u64);
+    transition ok {
+        false -> {},
+        true -> store_w(buf, off, word)
+    }
+
+    machine store_w(buf: @mutable [u8], off: u64, word: u32)
+        requires buf.length >= 4u64 && off <= buf.length - 4u64
+        reaches none
+    {
+        buf[off] = ((word >> 24u32) & 0xFFu32) as u8;
+        buf[off + 1u64] = ((word >> 16u32) & 0xFFu32) as u8;
+        buf[off + 2u64] = ((word >> 8u32) & 0xFFu32) as u8;
+        buf[off + 3u64] = (word & 0xFFu32) as u8;
+    }
+}
+
+data TestMem8K {
+    rdram: [u8; 8192];
+    hidden: [u8; 1024];
+    rom: [u8; 8192];
+    sram: [u8; 256];
+}
+
+data TestMem4K {
+    dmem: [u8; 4096];
+    rdram: [u8; 4096];
+    hidden: [u8; 512];
+    rgba: [u8; 4800];
+}
+
+// Test 1: VR4300 executes from SP DMEM, triggers PI DMA from Cart ROM -> RDRAM,
+// receives MI_INTR_PI on VR4300 IP2, and reads the DMA'd word back.
+machine test_pi_dma_and_mi_interrupt_routing()
+    satisfies Iris64N64Tests::run
+{
+    mutable n64: |console|::N64Console = |console|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable mem: TestMem8K = TestMem8K { .. };
+
+    // Put a magic signature in ROM at 0x1000..0x1003.
+    poke_be32_slice(@mutable mem.rom[..], 0x1000u64, 0x1234_5678u32);
+    // Standard Z64 header magic at 0x0000.
+    poke_be32_slice(@mutable mem.rom[..], 0x0000u64, 0x8037_1240u32);
+
+    // Program at ROM[0x40..] (copied into SP DMEM at 0xA400_0040 by boot_n64_from_rom):
+    //   Enable MI_MASK PI (bit 9 = 0x200 at 0xA430_000C)
+    //   PI_DRAM_ADDR (0xA460_0000) = 0x0000_0400
+    //   PI_CART_ADDR (0xA460_0004) = 0x1000_1000
+    //   PI_WR_LEN    (0xA460_000C) = 3 (copy 4 bytes)
+    //   LW r5, 0x0400(r0) via KSEG0 (0x8000_0400)
+    poke_be32_slice(@mutable mem.rom[..], 0x40u64, 0x3C08_A430u32); // LUI   t0, 0xA430 (MI)
+    poke_be32_slice(@mutable mem.rom[..], 0x44u64, 0x3409_0200u32); // ORI   t1, r0, 0x0200 (SET_PI)
+    poke_be32_slice(@mutable mem.rom[..], 0x48u64, 0xAD09_000Cu32); // SW    t1, 0x0C(t0)
+    poke_be32_slice(@mutable mem.rom[..], 0x4Cu64, 0x3C0A_A460u32); // LUI   t2, 0xA460 (PI)
+    poke_be32_slice(@mutable mem.rom[..], 0x50u64, 0x340B_0400u32); // ORI   t3, r0, 0x0400
+    poke_be32_slice(@mutable mem.rom[..], 0x54u64, 0xAD4B_0000u32); // SW    t3, 0x00(t2) (PI_DRAM_ADDR)
+    poke_be32_slice(@mutable mem.rom[..], 0x58u64, 0x3C0C_1000u32); // LUI   t4, 0x1000
+    poke_be32_slice(@mutable mem.rom[..], 0x5Cu64, 0x358C_1000u32); // ORI   t4, t4, 0x1000
+    poke_be32_slice(@mutable mem.rom[..], 0x60u64, 0xAD4C_0004u32); // SW    t4, 0x04(t2) (PI_CART_ADDR)
+    poke_be32_slice(@mutable mem.rom[..], 0x64u64, 0x340D_0003u32); // ORI   t5, r0, 3
+    poke_be32_slice(@mutable mem.rom[..], 0x68u64, 0xAD4D_000Cu32); // SW    t5, 0x0C(t2) (PI_WR_LEN -> DMA!)
+    poke_be32_slice(@mutable mem.rom[..], 0x6Cu64, 0x3C0E_8000u32); // LUI   t6, 0x8000
+    poke_be32_slice(@mutable mem.rom[..], 0x70u64, 0x8DC5_0400u32); // LW    a1, 0x0400(t6)
+
+    _ = |console|::boot_n64_from_rom(@mutable n64, @mutable mem.rdram[..], @mem.rom[..]);
+    // Step 13 instructions: DMA starts on step 11 (DMA_BUSY=1), then step 200 NOPs so DMA completes.
+    let res: |console|::N64FrameRunResult = |console|::run_n64_until_frame(@mutable n64, @mutable mem.rdram[..], @mutable mem.hidden[..], @mem.rom[..], @mutable mem.sram[..], 13u64);
+    assert_true(res.steps_executed == 13u64);
+    assert_true((|rcp_io|::read_pi(@n64.io, 0x10u32) & 0x01u32) != 0u32); // DMA_BUSY while transfer in flight
+    _ = |console|::run_n64_until_frame(@mutable n64, @mutable mem.rdram[..], @mutable mem.hidden[..], @mem.rom[..], @mutable mem.sram[..], 200u64);
+
+    assert_true(|registers|::read_gpr(@n64.cpu, 5u32) == 0x1234_5678u64);
+    assert_true((|rcp_io|::read_pi(@n64.io, 0x10u32) & 0x01u32) == 0u32); // DMA_BUSY cleared on completion
+    assert_true((n64.io.mi_intr & |rcp_io|::MI_INTR_PI) != 0u32);
+    assert_true((|registers|::cop0_cause(@n64.cpu) & |registers|::CAUSE_IP2) != 0u32);
+}
+
+// Test 2: PIF Joybus controller state readout + EEPROM write/read roundtrip.
+machine test_pif_joybus_controller_and_eeprom()
+    satisfies Iris64N64Tests::run
+{
+    mutable pif: |pif|::PifState = |pif|::create_pif_state(|pif|::CicChip::Cic6102, false);
+    pif.controllers[0] = |pif|::N64ControllerState {
+        connected: true,
+        buttons: 0x9000u16, // A + Start
+        stick_x: 0x40u8,
+        stick_y: 0xC0u8
+    };
+
+    // Channel 0: TX=1 (cmd 0x01 = Read Controller State), RX=4.
+    pif.ram[0] = 0x01u8;
+    pif.ram[1] = 0x04u8;
+    pif.ram[2] = 0x01u8;
+    pif.ram[7] = 0xFEu8;
+    pif.ram[63] = 0x01u8;
+    |pif|::process_pif_write(@mutable pif);
+
+    assert_true(pif.ram[3] == 0x90u8);
+    assert_true(pif.ram[4] == 0x00u8);
+    assert_true(pif.ram[5] == 0x40u8);
+    assert_true(pif.ram[6] == 0xC0u8);
+    assert_true(pif.ram[63] == 0x00u8);
+
+    // Test EEPROM write on channel 4 (skip channels 0..3 with 0x00), then read back.
+    pif.ram[0] = 0x00u8;
+    pif.ram[1] = 0x00u8;
+    pif.ram[2] = 0x00u8;
+    pif.ram[3] = 0x00u8;
+    pif.ram[4] = 0x0Au8; // TX=10 (cmd 0x05 + block + 8 data bytes)
+    pif.ram[5] = 0x01u8; // RX=1
+    pif.ram[6] = 0x05u8; // Write EEPROM
+    pif.ram[7] = 0x02u8; // Block 2
+    pif.ram[8] = 0xCAu8;
+    pif.ram[9] = 0xFEu8;
+    pif.ram[17] = 0xFEu8;
+    pif.ram[63] = 0x01u8;
+    |pif|::process_pif_write(@mutable pif);
+
+    // Read block 2 back.
+    pif.ram[4] = 0x02u8; // TX=2 (cmd 0x04 + block)
+    pif.ram[5] = 0x08u8; // RX=8
+    pif.ram[6] = 0x04u8; // Read EEPROM
+    pif.ram[7] = 0x02u8;
+    pif.ram[16] = 0xFEu8;
+    pif.ram[63] = 0x01u8;
+    |pif|::process_pif_write(@mutable pif);
+
+    assert_true(pif.ram[8] == 0xCAu8);
+    assert_true(pif.ram[9] == 0xFEu8);
+}
+
+// Test 3: LLE RSP executes real Scalar + 128-bit Vector Unit microcode (LQV, VADD, SQV, BREAK)
+// and raises MI_INTR_SP.
+machine test_lle_rsp_vector_microcode_and_break()
+    satisfies Iris64N64Tests::run
+{
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    mutable mem: TestMem4K = TestMem4K { .. };
+
+    // Seed two 128-bit vectors in DMEM at 0x0000 and 0x0010 (lane 0: 1000 + 2500 = 3500, lane 1: 30000 + 10000 -> clamped 32767!).
+    rsp.dmem[0] = 0x03u8;
+    rsp.dmem[1] = 0xE8u8; // 1000
+    rsp.dmem[2] = 0x75u8;
+    rsp.dmem[3] = 0x30u8; // 30000
+
+    rsp.dmem[16] = 0x09u8;
+    rsp.dmem[17] = 0xC4u8; // 2500
+    rsp.dmem[18] = 0x27u8;
+    rsp.dmem[19] = 0x10u8; // 10000
+
+    // IMEM microcode:
+    //   0x00: LQV  v1[0], 0x00(r0)       -> 0xC801_2000
+    //   0x04: LQV  v2[0], 0x10(r0)       -> 0xC802_2001 (off7=1 << 4 = 16)
+    //   0x08: VADD v3, v1, v2            -> 0x4A02_08D0 (op=0x12, bit25=1, e=0, vt=2, vs=1, vd=3, funct=0x10)
+    //   0x0C: SQV  v3[0], 0x20(r0)       -> 0xE803_2002 (off7=2 << 4 = 32)
+    //   0x10: BREAK                      -> 0x0000_000D
+    poke_imem32(@mutable rsp, 0u64, 0xC801_2000u32);
+    poke_imem32(@mutable rsp, 4u64, 0xC802_2001u32);
+    poke_imem32(@mutable rsp, 8u64, 0x4A02_08D0u32);
+    poke_imem32(@mutable rsp, 12u64, 0xE803_2002u32);
+    poke_imem32(@mutable rsp, 16u64, 0x0000_000Du32);
+
+    // Clear HALT and set INTR_ON_BREAK via SP_STATUS write (bit 0 = clear halt, bit 8 = set intr_on_break).
+    |rsp|::write_sp_reg(@mutable rsp, @mutable io, @mutable mem.rdram[..], 0x10u32, 0x0101u32);
+    let ran: u64 = |rsp|::run_rsp_steps(@mutable rsp, @mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], 16u64);
+
+    assert_true(ran == 5u64);
+    assert_true(|rsp|::rsp_is_halted(@rsp));
+    assert_true((io.mi_intr & |rcp_io|::MI_INTR_SP) != 0u32);
+    let lane0: u16 = ((rsp.dmem[32] as u16) <<% 8u16) | (rsp.dmem[33] as u16);
+    let lane1: u16 = ((rsp.dmem[34] as u16) <<% 8u16) | (rsp.dmem[35] as u16);
+    assert_true(lane0 == 3500u16);
+    assert_true(lane1 == 32767u16);
+
+    machine poke_imem32(rsp: @mutable |rsp|::RspState, off: u64, w: u32) requires off <= 4092u64 reaches none {
+        rsp.imem[off] = ((w >> 24u32) & 0xFFu32) as u8;
+        rsp.imem[off + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+        rsp.imem[off + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+        rsp.imem[off + 3u64] = (w & 0xFFu32) as u8;
+    }
+}
+
+// Test 4: LLE RDP processes real 64-bit DP command list (SetColorImage, SetScissor,
+// SetOtherModes(Fill), SetFillColor(Red RGBA5551), FillRectangle, SyncFull -> MI_INTR_DP)
+// and VI scans out exact RGBA8 pixels!
+machine test_lle_rdp_fill_rect_sync_full_and_vi_scanout()
+    satisfies Iris64N64Tests::run
+{
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    mutable mem: TestMem4K = TestMem4K { .. };
+
+    // Command list in RDRAM at 0x0000:
+    //   0x00: Set_Color_Image (RGBA, 16-bit size=2, width=16 -> encoded 15, addr=0x0400)
+    //         word0 = (0x3F << 56) | (0 << 53) | (2 << 51) | (15 << 32) | 0x0000_0400
+    poke_be32_slice(@mutable mem.rdram[..], 0u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 4u64, 0x0000_0400u32);
+    //   0x08: Set_Scissor (0, 0) .. (16, 16) in 10.2 fixed -> x1=64, y1=64
+    poke_be32_slice(@mutable mem.rdram[..], 8u64, 0xED00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 12u64, 0x0004_0040u32);
+    //   0x10: Set_Other_Modes (cycle_type = 3 Fill -> bits 53..52 = 3 -> 0x0030_0000 in hi)
+    poke_be32_slice(@mutable mem.rdram[..], 16u64, 0xEF30_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 20u64, 0x0000_0000u32);
+    //   0x18: Set_Fill_Color (pure Red RGBA5551 = 0xF801 packed twice: 0xF801_F801)
+    poke_be32_slice(@mutable mem.rdram[..], 24u64, 0xF700_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 28u64, 0xF801_F801u32);
+    //   0x20: Fill_Rectangle (xh=2, yh=2) .. (xl=5, yl=5) in 10.2 fixed -> xl=20, yl=20, xh=8, yh=8
+    poke_be32_slice(@mutable mem.rdram[..], 32u64, 0xF601_4014u32);
+    poke_be32_slice(@mutable mem.rdram[..], 36u64, 0x0000_8008u32);
+    //   0x28: Sync_Full (0x29 -> raises MI_INTR_DP!)
+    poke_be32_slice(@mutable mem.rdram[..], 40u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 44u64, 0x0000_0000u32);
+
+    // Trigger DP execution via DP_START=0x0000, DP_END=0x0030.
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @mem.dmem, 0x00u32, 0x0000u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @mem.dmem, 0x04u32, 0x0030u32);
+
+    assert_true(rdp.sync_full_count == 1u64);
+    assert_true((io.mi_intr & |rcp_io|::MI_INTR_DP) != 0u32);
+
+    // Configure authentic NTSC VI registers: 16bpp at origin 0x0400, width 16,
+    // H_START=108..748 (640), V_START=37..517 (480), point mode (aa_mode=3),
+    // X_SCALE=64 & Y_SCALE=128 -> exact 1:1 scanout into 40x30 RGBA8!
+    |rcp_io|::write_vi(@mutable io, 0x00u32, 0x0000_0302u32);
+    |rcp_io|::write_vi(@mutable io, 0x04u32, 0x0000_0400u32);
+    |rcp_io|::write_vi(@mutable io, 0x08u32, 16u32);
+    |rcp_io|::write_vi(@mutable io, 0x24u32, (108u32 <<% 16u32) | 748u32);
+    |rcp_io|::write_vi(@mutable io, 0x28u32, (37u32 <<% 16u32) | 517u32);
+    |rcp_io|::write_vi(@mutable io, 0x30u32, 64u32);
+    |rcp_io|::write_vi(@mutable io, 0x34u32, 128u32);
+
+    let ok: bool8 = |rcp_io|::scanout_vi_rgba8(@io, @mem.rdram[..], @mem.hidden[..], @mutable mem.rgba[..], 40u64, 30u64);
+    assert_true(ok);
+
+    // Pixel (3, 3) is inside the red rectangle -> RGBA(255, 0, 0, 255).
+    let p_in: u64 = ((3u64 * 40u64) + 3u64) * 4u64;
+    assert_true(mem.rgba[p_in] == 255u8);
+    assert_true(mem.rgba[p_in + 1u64] == 0u8);
+    assert_true(mem.rgba[p_in + 2u64] == 0u8);
+    assert_true(mem.rgba[p_in + 3u64] == 255u8);
+
+    // Pixel (0, 0) is outside -> RGBA(0, 0, 0, 255).
+    assert_true(mem.rgba[0] == 0u8);
+    assert_true(mem.rgba[1] == 0u8);
+    assert_true(mem.rgba[2] == 0u8);
+
+    // Verify authentic Fill-mode 9th-bit RDRAM coverage: red pixel 0xF801 set hidden2 = 3 (cvg = 7)!
+    let red_off: u64 = 0x0400u64 + (((3u64 * 16u64) + 3u64) * 2u64);
+    assert_true(|rcp_io|::read_rdram_hidden2(@mem.hidden[..], red_off) == 3u8);
+}
+
+// 5. Macronix 128 KiB FlashRAM state machine + cartridge game-ID save hardware auto-detection.
+machine test_flashram_and_save_hardware_detection()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    io.flash_enabled = true;
+
+    // 1. Silicon ID command (0xE100_0000) returns Macronix MX29L1100 ID 0x1111_8001.
+    |rcp_io|::write_flashram_command(@mutable io, @mutable mem.sram[..], 0xE100_0000u32);
+    assert_true(|rcp_io|::read_flashram_status(@io) == 0x1111_8001u32);
+
+    // 2. Sector erase (0x4B00_0000 + 0xD200_0000) fills FlashRAM sector with 0xFF.
+    |rcp_io|::write_flashram_command(@mutable io, @mutable mem.sram[..], 0x4B00_0000u32);
+    |rcp_io|::write_flashram_command(@mutable io, @mutable mem.sram[..], 0xD200_0000u32);
+    assert_true(mem.sram[0] == 0xFFu8);
+    assert_true(mem.sram[127] == 0xFFu8);
+
+    // 3. Page write (0xB400_0000 -> fill write buffer -> 0xA500_0001 page 1 -> 0xD200_0000 commit).
+    |rcp_io|::write_flashram_command(@mutable io, @mutable mem.sram[..], 0xB400_0000u32);
+    io.flash_write_buf[0] = 0x5Au8;
+    io.flash_write_buf[1] = 0xA5u8;
+    |rcp_io|::write_flashram_command(@mutable io, @mutable mem.sram[..], 0xA500_0001u32);
+    |rcp_io|::write_flashram_command(@mutable io, @mutable mem.sram[..], 0xD200_0000u32);
+    assert_true(mem.sram[128] == 0x5Au8);
+    assert_true(mem.sram[129] == 0xA5u8);
+
+    // 4. Cartridge save-type auto-detection from ROM[0x3B..0x3D].
+    mem.rom[0x3B] = 78u8; mem.rom[0x3C] = 90u8; mem.rom[0x3D] = 83u8; // "NZS" Majora's Mask -> FlashRAM
+    assert_true(|console|::detect_save_hardware_from_rom(@mem.rom[..]) in |console|::SaveHardwareKind::FlashRam128K);
+    mem.rom[0x3B] = 78u8; mem.rom[0x3C] = 68u8; mem.rom[0x3D] = 79u8; // "NDO" Donkey Kong 64 -> EEPROM 16K
+    assert_true(|console|::detect_save_hardware_from_rom(@mem.rom[..]) in |console|::SaveHardwareKind::Eeprom16K);
+    mem.rom[0x3B] = 67u8; mem.rom[0x3C] = 90u8; mem.rom[0x3D] = 76u8; // "CZL" Ocarina of Time -> SRAM 32K
+    assert_true(|console|::detect_save_hardware_from_rom(@mem.rom[..]) in |console|::SaveHardwareKind::Sram32K);
+    mem.rom[0x3B] = 78u8; mem.rom[0x3C] = 83u8; mem.rom[0x3D] = 77u8; // "NSM" Super Mario 64 -> EEPROM 4K
+    assert_true(|console|::detect_save_hardware_from_rom(@mem.rom[..]) in |console|::SaveHardwareKind::Eeprom4K);
+}
+
+// 6. Authentic PIF-NUS `SI_PIF_ADDR_RD64B` live Joybus re-polling (libultra `osContStartReadData`).
+machine test_pif_rd64b_live_joybus_repoll()
+    satisfies Iris64N64Tests::run
+{
+    mutable pif: |pif|::PifState = |pif|::create_pif_state(|pif|::CicChip::Cic6102, false);
+    // Configure channel 0 with cmd 0x01 (Read Controller State): TX=1, RX=4, cmd=0x01, end=0xFE, ctrl=0x01.
+    pif.ram[0] = 0x01u8;
+    pif.ram[1] = 0x04u8;
+    pif.ram[2] = 0x01u8;
+    pif.ram[7] = 0xFEu8;
+    pif.ram[63] = 0x01u8;
+    |pif|::process_pif_write(@mutable pif);
+    // First RD64B immediately after WR64B consumes `just_configured`.
+    |pif|::process_pif_read(@mutable pif);
+    assert_true(pif.ram[3] == 0x00u8);
+
+    // Now press START (0x1000) + Stick X = +80 WITHOUT a new WR64B (exact libultra behavior!).
+    pif.controllers[0].buttons = 0x1000u16;
+    pif.controllers[0].stick_x = 80u8;
+    |pif|::process_pif_read(@mutable pif);
+    assert_true((pif.ram[1] & 0x80u8) == 0u8);
+    assert_true(pif.ram[3] == 0x10u8);
+    assert_true(pif.ram[4] == 0x00u8);
+    assert_true(pif.ram[5] == 80u8);
+
+    // Rip out controller -> RD64B sets 0x80 no-response; re-plug -> RD64B clears 0x80 and reads fresh buttons!
+    pif.controllers[0].connected = false;
+    |pif|::process_pif_read(@mutable pif);
+    assert_true((pif.ram[1] & 0x80u8) != 0u8);
+
+    pif.controllers[0].connected = true;
+    pif.controllers[0].buttons = 0x8000u16;
+    |pif|::process_pif_read(@mutable pif);
+    assert_true((pif.ram[1] & 0x80u8) == 0u8);
+    assert_true(pif.ram[3] == 0x80u8);
+}
+
+// 7. LLE RDP RGBA32 split-bank TMEM Load_Tile + Texture_Rectangle_Flip (0x25) axis swap.
+machine test_rdp_rgba32_split_tmem_and_flipped_rect()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+
+    // 2x1 RGBA32 texture at RDRAM 0x0000:
+    //   texel (0,0) = Red   (0xF8, 0x00, 0x00, 0xFF)
+    //   texel (1,0) = Blue  (0x00, 0x00, 0xF8, 0xFF)
+    mem.rdram[0] = 0xF8u8; mem.rdram[1] = 0x00u8; mem.rdram[2] = 0x00u8; mem.rdram[3] = 0xFFu8;
+    mem.rdram[4] = 0x00u8; mem.rdram[5] = 0x00u8; mem.rdram[6] = 0xF8u8; mem.rdram[7] = 0xFFu8;
+
+    // 16x16 RGBA16 color image at RDRAM 0x0400, command list at RDRAM 0x0200.
+    // 0: Set_Color_Image (RGBA16, width=16, addr=0x0400)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0200u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0204u64, 0x0000_0400u32);
+    // 1: Set_Texture_Image (RGBA32: fmt=0, size=3 -> 0x18, width=2 -> 1, addr=0x0000)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0208u64, 0xFD18_0001u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x020Cu64, 0x0000_0000u32);
+    // 2: Set_Tile (tile 0: fmt=0, size=3, line=1, tmem=0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0210u64, 0xF518_0200u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0214u64, 0x0000_0000u32);
+    // 3: Load_Tile (tile 0: sl=0, tl=0, sh=1<<2=4, th=0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0218u64, 0xF400_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x021Cu64, 4u32 <<% 12u32);
+    // 4: Set_Tile_Size (tile 0: sl=0, tl=0, sh=1<<2=4, th=0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0220u64, 0xF200_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0224u64, 4u32 <<% 12u32);
+    // 5: Set_Other_Modes (COPY mode = cycle_type 2 -> hi bit 21 = 0x0020_0000)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0228u64, 0xEF20_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x022Cu64, 0x0000_0000u32);
+    // 6+7: Texture_Rectangle_Flip (0x25): x=0..0 (1px wide), y=0..1 (2px tall)
+    //      s_start=0, t_start=0, dsdx=4<<10 (0x1000 -> Copy mode /4 = 0x0400 -> Y steps S by +1), dtdy=0
+    //      So pixel (0,0) gets texel (S=0,T=0) = Red, and pixel (0,1) gets texel (S=1,T=0) = Blue!
+    poke_be32_slice(@mutable mem.rdram[..], 0x0230u64, 0x2500_0004u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0234u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0238u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x023Cu64, 0x1000_0000u32);
+    // 8: Sync_Full
+    poke_be32_slice(@mutable mem.rdram[..], 0x0240u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0244u64, 0x0000_0000u32);
+
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x00u32, 0x0000_0200u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x04u32, 0x0000_0248u32);
+
+    // Verify RGBA32 split-bank TMEM stored R=0xF8 in low bank and B=0xF8 in upper bank (+0x800)!
+    assert_true(rdp.tmem[0] == 0xF8u8);
+    assert_true(rdp.tmem[0x802] == 0xF8u8);
+
+    // Verify pixel (0,0) = RGBA5551 Red (0xF801) and pixel (0,1) = RGBA5551 Blue (0x003F)!
+    let p00: u16 = ((mem.rdram[0x0400] as u16) <<% 8u16) | (mem.rdram[0x0401] as u16);
+    let p01: u16 = ((mem.rdram[0x0420] as u16) <<% 8u16) | (mem.rdram[0x0421] as u16);
+    assert_true(p00 == 0xF801u16);
+    assert_true(p01 == 0x003Fu16);
+}
+
+data AudioOutBuf32 {
+    samples: [i16; 32];
+}
+
+// 8. Smooth linear-interpolated AI audio resampling (22,050 Hz -> 44,100 Hz) with cross-DMA continuity.
+machine test_ai_linear_resampling_and_timing()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    // Configure AI for 22,050 Hz (48,681,812 / 22050 - 1 = 2207) and enable DMA.
+    |rcp_io|::write_ai(@mutable io, @mutable mem.rdram[..], 0x10u32, 2207u32);
+    |rcp_io|::write_ai(@mutable io, @mutable mem.rdram[..], 0x08u32, 1u32);
+
+    // 4 stereo frames (16 bytes) at RDRAM 0x0100: Left = 1000, 2000, 3000, 4000; Right = -1000, -2000, -3000, -4000.
+    poke_be32_slice(@mutable mem.rdram[..], 0x0100u64, (1000u32 <<% 16u32) | (0xFFFF_FC18u32 & 0xFFFFu32));
+    poke_be32_slice(@mutable mem.rdram[..], 0x0104u64, (2000u32 <<% 16u32) | (0xFFFF_F830u32 & 0xFFFFu32));
+    poke_be32_slice(@mutable mem.rdram[..], 0x0108u64, (3000u32 <<% 16u32) | (0xFFFF_F448u32 & 0xFFFFu32));
+    poke_be32_slice(@mutable mem.rdram[..], 0x010Cu64, (4000u32 <<% 16u32) | (0xFFFF_F060u32 & 0xFFFFu32));
+
+    |rcp_io|::write_ai(@mutable io, @mutable mem.rdram[..], 0x00u32, 0x0000_0100u32);
+    |rcp_io|::write_ai(@mutable io, @mutable mem.rdram[..], 0x04u32, 16u32);
+
+    mutable out: AudioOutBuf32 = AudioOutBuf32 { .. };
+    let drained: u64 = |rcp_io|::drain_ai_pcm(@mutable io, @mutable out.samples[..]);
+    // 4 input frames @ 22,047 Hz -> 8 or 9 stereo output frames (16..18 i16 samples) @ 44,100 Hz
+    // with continuous 16.16 phase carried seamlessly into the next DMA!
+    assert_true((drained == 16u64) || (drained == 18u64));
+    // Output frame 1 (idx=0, frac=~0.5) interpolates smoothly between prev_l=0 and sample[0]=1000 -> ~500!
+    assert_true((out.samples[2] >= 490i16) && (out.samples[2] <= 510i16));
+    // Output frame 3 (idx=1, frac=~0.5) interpolates smoothly between sample[0]=1000 and sample[1]=2000 -> ~1500!
+    assert_true((out.samples[6] >= 1490i16) && (out.samples[6] <= 1510i16));
+    // Persistent end-of-DMA sample preserved for click-free next buffer!
+    assert_true(io.ai_prev_l == 4000i16);
+    assert_true(io.ai_prev_r == -4000i16);
+    // Live AI_LEN countdown: reading AI_LEN immediately returns 16, and drops after advancing cycles!
+    let len0: u32 = |rcp_io|::read_ai(@io, 0x04u32);
+    assert_true(len0 == 16u32);
+    |rcp_io|::sync_ai_to_cycle(@mutable io, 9000u64);
+    let len1: u32 = |rcp_io|::read_ai(@io, 0x04u32);
+    assert_true(len1 < len0);
+}
+
+// 9. RSP STV + LTV 8x8 matrix transpose (used by n64_jpeg hardware IDCT microcode).
+machine test_rsp_stv_ltv_8x8_transpose()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+
+    // Populate v16..v23 with M[r][c] = (r + 1) * 16 + (c + 1).
+    fill_mat(@mutable rsp, 0u64);
+    // Emit Nintendo n64_jpeg exact 16-instruction transpose into IMEM:
+    //   STV v16[2*k], +k(r0) for k = 0..7
+    //   LTV v24[(-2*k)&15], +k(r0) for k = 0..7
+    //   BREAK
+    emit_transpose(@mutable rsp, 0u32);
+    poke_imem32(@mutable rsp, 64u64, 0x0000_000Du32); // BREAK
+
+    |rsp|::write_sp_pc(@mutable rsp, 0u32);
+    |rsp|::write_sp_reg(@mutable rsp, @mutable io, @mutable mem.rdram[..], 0x10u32, 0x0001u32); // clear HALT
+    let steps: u64 = |rsp|::run_rsp_steps(@mutable rsp, @mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], 32u64);
+    assert_true(steps == 17u64);
+    // Verify v24..v31 == M^T across every single (r, c) entry!
+    assert_true(verify_transpose(@rsp, 0u64));
+
+    machine fill_mat(rsp: @mutable |rsp|::RspState, idx: u64)
+        requires idx <= 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        transition idx < 64u64 {
+            false -> {},
+            true -> set_one(rsp, idx)
+        }
+        machine set_one(rsp: @mutable |rsp|::RspState, idx: u64)
+            requires idx < 64u64
+            terminates by 64u64 - idx
+            reaches none
+        {
+            let r: u64 = idx >> 3u64;
+            let c: u64 = idx & 7u64;
+            rsp.vpr[128u64 + idx] = (((r + 1u64) * 16u64) + (c + 1u64)) as u16;
+            fill_mat(rsp, idx + 1u64);
+        }
+    }
+
+    machine poke_imem32(rsp: @mutable |rsp|::RspState, off: u64, w: u32)
+        requires off <= 4092u64
+        reaches none
+    {
+        rsp.imem[off] = ((w >> 24u32) & 0xFFu32) as u8;
+        rsp.imem[off + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+        rsp.imem[off + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+        rsp.imem[off + 3u64] = (w & 0xFFu32) as u8;
+    }
+
+    machine emit_transpose(rsp: @mutable |rsp|::RspState, k: u32)
+        requires k <= 8u32
+        terminates by 8u32 - k
+        reaches none
+    {
+        transition k < 8u32 {
+            false -> {},
+            true -> emit_one(rsp, k)
+        }
+        machine emit_one(rsp: @mutable |rsp|::RspState, k: u32)
+            requires k < 8u32
+            terminates by 8u32 - k
+            reaches none
+        {
+            let stv_e: u32 = (k <<% 1u32) & 0x0Fu32;
+            let ltv_e: u32 = (16u32 -% (k <<% 1u32)) & 0x0Fu32;
+            // SWC2 (0x3A), base=0, vt=16, subop=0x0B (STV), elem=stv_e, off=k
+            let stv_w: u32 = (0x3Au32 <<% 26u32) | (16u32 <<% 16u32) | (0x0Bu32 <<% 11u32) | (stv_e <<% 7u32) | k;
+            // LWC2 (0x32), base=0, vt=24, subop=0x0B (LTV), elem=ltv_e, off=k
+            let ltv_w: u32 = (0x32u32 <<% 26u32) | (24u32 <<% 16u32) | (0x0Bu32 <<% 11u32) | (ltv_e <<% 7u32) | k;
+            poke_imem32(rsp, (k as u64) * 4u64, stv_w);
+            poke_imem32(rsp, 32u64 + ((k as u64) * 4u64), ltv_w);
+            emit_transpose(rsp, k + 1u32);
+        }
+    }
+
+    machine verify_transpose(rsp: @|rsp|::RspState, idx: u64) -> bool8
+        requires idx <= 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        transition idx < 64u64 {
+            false -> true,
+            true -> chk_one(rsp, idx)
+        }
+        machine chk_one(rsp: @|rsp|::RspState, idx: u64) -> bool8
+            requires idx < 64u64
+            terminates by 64u64 - idx
+            reaches none
+        {
+            let r: u64 = idx >> 3u64;
+            let c: u64 = idx & 7u64;
+            // Transposed: v[24 + r][c] == M[c][r] == (c + 1) * 16 + (r + 1)
+            let expected: u16 = (((c + 1u64) * 16u64) + (r + 1u64)) as u16;
+            transition rsp.vpr[192u64 + idx] == expected {
+                false -> false,
+                true -> verify_transpose(rsp, idx + 1u64)
+            }
+        }
+    }
+}
+
+// 10. RDP `cvg_x_alpha` (G_RM_AA_ZB_TEX_EDGE) discards alpha=0 pixels without clobbering background or Z.
+machine test_rdp_cvg_x_alpha_cutout()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+
+    // Pre-fill framebuffer pixel (0,0) at 0x0400 with bright green (0x07C1) and pixel (1,0) with 0x07C1.
+    mem.rdram[0x0400] = 0x07u8; mem.rdram[0x0401] = 0xC1u8;
+    mem.rdram[0x0402] = 0x07u8; mem.rdram[0x0403] = 0xC1u8;
+    // Texture at 0x0000 (2x1 RGBA5551): texel 0 = transparent black (0x0000), texel 1 = opaque red (0xF801).
+    mem.rdram[0] = 0x00u8; mem.rdram[1] = 0x00u8;
+    mem.rdram[2] = 0xF8u8; mem.rdram[3] = 0x01u8;
+
+    // 0: Set_Color_Image (RGBA16, width=16, addr=0x0400)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0200u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0204u64, 0x0000_0400u32);
+    // 1: Set_Scissor (0,0)-(16,16)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0208u64, 0xED00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x020Cu64, 0x0004_0040u32);
+    // 2: Set_Texture_Image (RGBA16, width=2, addr=0x0000)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0210u64, 0xFD10_0001u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0214u64, 0x0000_0000u32);
+    // 3: Set_Tile (tile=0, RGBA16, line=1, tmem=0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0218u64, 0xF510_0200u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x021Cu64, 0x0000_0000u32);
+    // 4: Load_Tile (tile=0, sl=0, tl=0, sh=1, th=0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0220u64, 0xF400_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0224u64, 4u32 <<% 12u32);
+    // 5: Set_Tile_Size (tile=0, sl=0, tl=0, sh=1, th=0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0228u64, 0xF200_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x022Cu64, 4u32 <<% 12u32);
+    // 6: Set_Combine = TEXEL0 color + TEXEL0 alpha (a=0,b=0,c=0,d=TEX0 -> hi=0x00FFFFFF, lo=0xFFFDF6FB -> simplified: d0=1, ad0=1)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0230u64, 0xFCFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0234u64, 0xFFFC_F279u32);
+    // 7: Set_Other_Modes = 1-Cycle (0x000000), cvg_x_alpha=1 (bit 12 = 0x1000), alpha_compare=0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0238u64, 0xEF00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x023Cu64, 0x0000_1000u32);
+    // 8+9: Texture_Rectangle (0x24): x=0..2, y=0..1, s=0, t=0, dsdx=0x0400 (1.0), dtdy=0x0400 (1.0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0240u64, 0x2400_8004u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0244u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0248u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x024Cu64, 0x0400_0400u32);
+    // 10: Sync_Full
+    poke_be32_slice(@mutable mem.rdram[..], 0x0250u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0254u64, 0x0000_0000u32);
+
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x00u32, 0x0000_0200u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x04u32, 0x0000_0258u32);
+
+    let p0: u16 = ((mem.rdram[0x0400] as u16) <<% 8u16) | (mem.rdram[0x0401] as u16);
+    let p1: u16 = ((mem.rdram[0x0402] as u16) <<% 8u16) | (mem.rdram[0x0403] as u16);
+    // Texel 0 (alpha=0) was discarded by cvg_x_alpha -> green background 0x07C1 preserved!
+    assert_true(p0 == 0x07C1u16);
+    // Texel 1 (alpha=255) passed -> opaque red 0xF801 written!
+    assert_true(p1 == 0xF801u16);
+}
+
+// 11. RDP Load_TLUT with non-zero `tl` (Rareware packed texture+palette addressing, e.g. GoldenEye 007).
+machine test_rdp_load_tlut_with_nonzero_tl()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+
+    // Set_Texture_Image with width=1, addr=0x0000:
+    // Palette entry 0 sits at texel index (tl=100 * width=1 + sl=20) = 120 -> byte offset 240 (0xF0)!
+    // Place distinctive RGBA5551 colors at 0x00F0 (0xF801 Red) and 0x00F2 (0x07C1 Green).
+    mem.rdram[0x00F0] = 0xF8u8; mem.rdram[0x00F1] = 0x01u8;
+    mem.rdram[0x00F2] = 0x07u8; mem.rdram[0x00F3] = 0xC1u8;
+
+    // 0: Set_Texture_Image (CI, 16-bit, width=1 -> field=0, addr=0x0000)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0200u64, 0xFD50_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0204u64, 0x0000_0000u32);
+    // 1: Set_Tile (tile=7, tmem=0x100 -> byte 0x800, line=1)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0208u64, 0xF500_0300u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x020Cu64, 0x0700_0000u32);
+    // 2: Load_TLUT (tile=7, sl=20 (<<2 = 80 = 0x050), tl=100 (<<2 = 400 = 0x190), sh=21 (0x054), th=100 (0x190))
+    poke_be32_slice(@mutable mem.rdram[..], 0x0210u64, 0xF005_0190u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0214u64, 0x0705_4190u32);
+    // 3: Sync_Full
+    poke_be32_slice(@mutable mem.rdram[..], 0x0218u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x021Cu64, 0x0000_0000u32);
+
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x00u32, 0x0000_0200u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x04u32, 0x0000_0220u32);
+
+    // Verify TLUT entry 0 at TMEM 0x800..0x807 got 0xF801 replicated 4x, and entry 1 at 0x808..0x80F got 0x07C1!
+    assert_true((rdp.tmem[0x800] == 0xF8u8) && (rdp.tmem[0x801] == 0x01u8));
+    assert_true((rdp.tmem[0x806] == 0xF8u8) && (rdp.tmem[0x807] == 0x01u8));
+    assert_true((rdp.tmem[0x808] == 0x07u8) && (rdp.tmem[0x809] == 0xC1u8));
+    assert_true((rdp.tmem[0x80E] == 0x07u8) && (rdp.tmem[0x80F] == 0xC1u8));
+}
+
+// 12. Authentic VI blanking (osViBlack: VI_V_START=0) and 9-bit RDRAM VI Divot filter.
+machine test_vi_blanking_and_divot_filter()
+    satisfies Iris64N64Tests::run
+{
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    mutable mem: TestMem4K = TestMem4K { .. };
+
+    // Put non-zero data at 0x027E (simulating executable MIPS code during osViBlack(TRUE))!
+    mem.rdram[0x027E] = 0xF8u8; mem.rdram[0x027F] = 0x01u8;
+    mem.rgba[0] = 0xAAu8; mem.rgba[1] = 0xBBu8; mem.rgba[2] = 0xCCu8;
+
+    // Configure VI_CONTROL=0x13016 (16bpp enabled), VI_ORIGIN=0x27F, VI_V_START=0 (osViBlack!).
+    |rcp_io|::write_vi(@mutable io, 0x00u32, 0x0001_3016u32);
+    |rcp_io|::write_vi(@mutable io, 0x04u32, 0x0000_027Fu32);
+    |rcp_io|::write_vi(@mutable io, 0x08u32, 320u32);
+    |rcp_io|::write_vi(@mutable io, 0x24u32, (108u32 <<% 16u32) | 748u32);
+    |rcp_io|::write_vi(@mutable io, 0x28u32, 0u32); // empty vertical window -> BLANK!
+    |rcp_io|::write_vi(@mutable io, 0x30u32, 0x0200u32);
+    |rcp_io|::write_vi(@mutable io, 0x34u32, 0x0400u32);
+
+    let active: bool8 = |rcp_io|::scanout_vi_rgba8(@io, @mem.rdram[..], @mem.hidden[..], @mutable mem.rgba[..], 40u64, 30u64);
+    assert_true(!active);
+    // Output must be blanked to pure opaque black (0, 0, 0, 255), never rainbow code static!
+    assert_true(mem.rgba[0] == 0u8);
+    assert_true(mem.rgba[1] == 0u8);
+    assert_true(mem.rgba[2] == 0u8);
+    assert_true(mem.rgba[3] == 255u8);
+
+    // Now test hardware Divot Filter: row 2 has solid white (255,255,255, cvg=7) at x=2 and x=4,
+    // with a 1-pixel partial-coverage black pinhole (0,0,0, cvg=2) at x=3.
+    let row2: u64 = 0x0400u64 + (2u64 * 16u64 * 2u64);
+    mem.rdram[row2 + 4u64] = 0xFFu8; mem.rdram[row2 + 5u64] = 0xFFu8; // x=2: white, bit0=1
+    |rcp_io|::write_rdram_hidden2(@mutable mem.hidden[..], row2 + 4u64, 3u8); // cvg=7
+    mem.rdram[row2 + 6u64] = 0x00u8; mem.rdram[row2 + 7u64] = 0x00u8; // x=3: black pinhole, bit0=0
+    |rcp_io|::write_rdram_hidden2(@mutable mem.hidden[..], row2 + 6u64, 2u8); // cvg=2 (<7!)
+    mem.rdram[row2 + 8u64] = 0xFFu8; mem.rdram[row2 + 9u64] = 0xFFu8; // x=4: white, bit0=1
+    |rcp_io|::write_rdram_hidden2(@mutable mem.hidden[..], row2 + 8u64, 3u8); // cvg=7
+
+    // Also verify CPU-drawn 1-pixel vertical stroke with bit0=1 and untouched rdram_hidden
+    // defaults to authentic RI 9th-bit HIGH (h2=3 -> cvg=7) so VI Divot does NOT erase crisp fonts!
+    let row4: u64 = 0x0400u64 + (4u64 * 16u64 * 2u64);
+    mem.rdram[row4 + 4u64] = 0x00u8; mem.rdram[row4 + 5u64] = 0x01u8; // x=2: black, bit0=1 (cvg=7)
+    mem.rdram[row4 + 6u64] = 0xFFu8; mem.rdram[row4 + 7u64] = 0xFFu8; // x=3: 1px white stem, bit0=1 (cvg=7)
+    mem.rdram[row4 + 8u64] = 0x00u8; mem.rdram[row4 + 9u64] = 0x01u8; // x=4: black, bit0=1 (cvg=7)
+
+    // Enable VI 16bpp + divot_en (bit 4 = 0x10) + aa_mode=2 (resample/no AA so we isolate divot filter!).
+    |rcp_io|::write_vi(@mutable io, 0x00u32, 0x0000_0212u32);
+    |rcp_io|::write_vi(@mutable io, 0x04u32, 0x0000_0400u32);
+    |rcp_io|::write_vi(@mutable io, 0x08u32, 16u32);
+    |rcp_io|::write_vi(@mutable io, 0x24u32, (108u32 <<% 16u32) | 748u32);
+    |rcp_io|::write_vi(@mutable io, 0x28u32, (37u32 <<% 16u32) | 517u32);
+    |rcp_io|::write_vi(@mutable io, 0x30u32, 64u32);
+    |rcp_io|::write_vi(@mutable io, 0x34u32, 128u32);
+
+    let ok2: bool8 = |rcp_io|::scanout_vi_rgba8(@io, @mem.rdram[..], @mem.hidden[..], @mutable mem.rgba[..], 40u64, 30u64);
+    assert_true(ok2);
+    // Divot median3(255, 0, 255) = 255 fills the 1-pixel pinhole crack cleanly!
+    let p_crack: u64 = ((2u64 * 40u64) + 3u64) * 4u64;
+    assert_true(mem.rgba[p_crack] == 255u8);
+    assert_true(mem.rgba[p_crack + 1u64] == 255u8);
+    assert_true(mem.rgba[p_crack + 2u64] == 255u8);
+    // CPU-drawn 1-pixel vertical font stem on row 4 x=3 must remain solid white (255, 255, 255)!
+    let p_stem: u64 = ((4u64 * 40u64) + 3u64) * 4u64;
+    assert_true(mem.rgba[p_stem] == 255u8);
+    assert_true(mem.rgba[p_stem + 1u64] == 255u8);
+    assert_true(mem.rgba[p_stem + 2u64] == 255u8);
+}
+
+// 13. Hardware RDP `shift_s` + 3-point barycentric bilinear filter (`G_TF_BILERP`).
+machine test_rdp_shift_and_3point_bilerp()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+
+    // 2x1 RGBA5551 texture at 0x0000: texel 0 = pure black (0x0001), texel 1 = pure white (0xFFFF).
+    mem.rdram[0] = 0x00u8; mem.rdram[1] = 0x01u8;
+    mem.rdram[2] = 0xFFu8; mem.rdram[3] = 0xFFu8;
+
+    // 0: Set_Color_Image (RGBA16, width=16, addr=0x0400)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0200u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0204u64, 0x0000_0400u32);
+    // 1: Set_Scissor (0,0)-(16,16)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0208u64, 0xED00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x020Cu64, 0x0004_0040u32);
+    // 2: Set_Texture_Image (RGBA16, width=2, addr=0x0000)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0210u64, 0xFD10_0001u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0214u64, 0x0000_0000u32);
+    // 3: Set_Tile (tile=0, RGBA16, line=1, tmem=0, shift_s=1 (>>1), clamp_s=1, clamp_t=1)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0218u64, 0xF510_0200u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x021Cu64, 0x0008_0201u32);
+    // 4: Load_Tile (tile=0, sl=0, tl=0, sh=1, th=0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0220u64, 0xF400_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0224u64, 4u32 <<% 12u32);
+    // 5: Set_Tile_Size (tile=0, sl=0, tl=0, sh=1, th=0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0228u64, 0xF200_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x022Cu64, 4u32 <<% 12u32);
+    // 6: Set_Combine = TEXEL0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0230u64, 0xFCFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0234u64, 0xFFFC_F279u32);
+    // 7: Set_Other_Modes = 1-Cycle, G_TF_BILERP (bits 13:12 of hi = 2 -> 0x0000_2000)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0238u64, 0xEF00_2000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x023Cu64, 0x0000_0000u32);
+    // 8+9: Texture_Rectangle x=0..1, y=0..1, s_start=1.0 (0x0020 in S10.5 -> shifted >>1 by shift_s=1 to 0.5 -> 50% gray!)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0240u64, 0x2400_4004u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0244u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0248u64, 0x0020_0000u32); // s=1.0 (0x0020), t=0.0 (0x0000)
+    poke_be32_slice(@mutable mem.rdram[..], 0x024Cu64, 0x0400_0400u32);
+    // 10: Sync_Full
+    poke_be32_slice(@mutable mem.rdram[..], 0x0250u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0254u64, 0x0000_0000u32);
+
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x00u32, 0x0000_0200u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x04u32, 0x0000_0258u32);
+
+    // Expect mid-gray (~128 -> r5=16, g5=16, b5=16) from 50/50 3-point bilerp between 0 and 255!
+    let px: u16 = ((mem.rdram[0x0400] as u16) <<% 8u16) | (mem.rdram[0x0401] as u16);
+    let r5: u16 = (px >> 11u16) & 0x1Fu16;
+    let g5: u16 = (px >> 6u16) & 0x1Fu16;
+    let b5: u16 = (px >> 1u16) & 0x1Fu16;
+    assert_true((r5 >= 15u16) && (r5 <= 17u16));
+    assert_true((g5 >= 15u16) && (g5 <= 17u16));
+    assert_true((b5 >= 15u16) && (b5 <= 17u16));
+}
+
+// 14. Programmable 2-cycle RDP Blender (Cycle 0 FOG + Cycle 1 additive G_RM_ADD) & ZMODE_DEC decal depth test.
+machine test_rdp_2cycle_blender_fog_and_zmode_dec()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+
+    // Pre-fill color pixel (0,0) at 0x0400 with dark green (r=0, g=128, b=0 -> 0x0401)
+    // and Z pixel (0,0) at 0x0800 with z14=0x0400 (0x1000 << 2 = 0x1000, dz=16 -> enc=4 -> hi2=1, lo2=0 -> raw16=0x1001).
+    mem.rdram[0x0400] = 0x04u8; mem.rdram[0x0401] = 0x01u8;
+    |rcp_io|::write_rdram_hidden2(@mutable mem.hidden[..], 0x0400u64, 3u8);
+    mem.rdram[0x0800] = 0x10u8; mem.rdram[0x0801] = 0x01u8; // z14=0x0400 -> z18=0x10000, dz_hi2=1 -> enc=4 (dz=16 -> tol=128)
+    |rcp_io|::write_rdram_hidden2(@mutable mem.hidden[..], 0x0800u64, 0u8);
+    // Pixel (1,0) has cleared max Z (0xFFFC -> z18=0x3FFFF) -> ZMODE_DEC must reject floating decals!
+    mem.rdram[0x0402] = 0x04u8; mem.rdram[0x0403] = 0x01u8;
+    mem.rdram[0x0802] = 0xFFu8; mem.rdram[0x0803] = 0xFCu8;
+
+    // 0: Set_Color_Image (RGBA16, width=16, addr=0x0400)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0200u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0204u64, 0x0000_0400u32);
+    // 1: Set_Z_Image (addr=0x0800)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0208u64, 0xFE00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x020Cu64, 0x0000_0800u32);
+    // 2: Set_Scissor (0,0)-(16,16)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0210u64, 0xED00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0214u64, 0x0004_0040u32);
+    // 3: Set_Prim_Color = pure red (255, 0, 0, 128) -> combiner outputs PRIM (red, alpha=128)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0218u64, 0xFA00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x021Cu64, 0xFF00_0080u32);
+    // 4: Set_Fog_Color = pure blue (0, 0, 255, 128) -> fog_alpha=128 (50% fog mix!)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0220u64, 0xF800_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0224u64, 0x0000_FF80u32);
+    // 5: Set_Prim_Depth = z=0x2008 (z18 = 0x10040, slightly BEHIND 0x10000 by 64 <= dz_tol 128 -> ZMODE_DEC passes!), dz=16
+    poke_be32_slice(@mutable mem.rdram[..], 0x0228u64, 0xEE00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x022Cu64, 0x2008_0010u32);
+    // 6: Set_Combine = PRIM in cycle 0, COMBINED in cycle 1
+    //    sub_a_r0=0, mul_r0=0, add_r0=3(PRIM), add_a0=3(PRIM); sub_a_r1=0, mul_r1=0, add_r1=0(COMB), add_a1=0(COMB)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0230u64, 0xFC00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0234u64, 0x0001_8600u32);
+    // 7: Set_Other_Modes:
+    //    hi = 2-cycle (1 << 20 = 0x0010_0000)
+    //    lo = Cycle0: P=FOG(3), A=FOG_A(1), M=IN(0), B=1MA(0) -> (3<<30)|(1<<26) = 0xC400_0000
+    //         Cycle1: P=IN(0), A=IN(0), M=MEM(1), B=1(2) [additive!] -> (1<<20)|(2<<16) = 0x0012_0000
+    //         flags: force_blend(0x4000) | ZMODE_DEC(3<<10=0x0C00) | im_rd(0x40) | z_cmp(0x10) | z_src_prim(0x04) = 0x4C54
+    poke_be32_slice(@mutable mem.rdram[..], 0x0238u64, 0xEF10_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x023Cu64, 0xC412_4C54u32);
+    // 8: Fill_Rectangle (2-cycle combined fill!) over x=0..2, y=0..1 -> xl=2 (8), yl=1 (4), xh=0, yh=0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0240u64, 0xF600_8004u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0244u64, 0x0000_0000u32);
+    // 9: Sync_Full
+    poke_be32_slice(@mutable mem.rdram[..], 0x0248u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x024Cu64, 0x0000_0000u32);
+
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x00u32, 0x0000_0200u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x04u32, 0x0000_0250u32);
+
+    // Pixel (0,0): ZMODE_DEC passed (within dz_tol!), Cycle 0 mixed 50% blue fog + 50% red -> (128, 0, 128),
+    // Cycle 1 additive (in_a=128 -> *0.5) + mem green (0, 128, 0) -> (~64, ~128, ~64)!
+    let p0: u16 = ((mem.rdram[0x0400] as u16) <<% 8u16) | (mem.rdram[0x0401] as u16);
+    let r5: u16 = (p0 >> 11u16) & 0x1Fu16;
+    let g5: u16 = (p0 >> 6u16) & 0x1Fu16;
+    let b5: u16 = (p0 >> 1u16) & 0x1Fu16;
+    assert_true((r5 >= 6u16) && (r5 <= 10u16));
+    assert_true((g5 >= 14u16) && (g5 <= 18u16));
+    assert_true((b5 >= 6u16) && (b5 <= 10u16));
+
+    // Pixel (1,0): had max Z (sky), so ZMODE_DEC rejected it -> original dark green 0x0401 preserved!
+    let p1: u16 = ((mem.rdram[0x0402] as u16) <<% 8u16) | (mem.rdram[0x0403] as u16);
+    assert_true(p1 == 0x0401u16);
+}
+
+// 15. RDP 9-bit Color Combiner `NOISE`, `Set_Convert` (K4/K5), and 9-bit overflow wraparound (384..511 -> 0).
+machine test_rdp_9bit_combiner_noise_and_convert()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+
+    // 0: Set_Color_Image (RGBA16, width=16, addr=0x0400)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0200u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0204u64, 0x0000_0400u32);
+    // 1: Set_Scissor (0,0)-(16,16)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0208u64, 0xED00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x020Cu64, 0x0004_0040u32);
+    // 2: Set_Convert (0x2C): k4=0x40 (64), k5=0x80 (128) -> (k4 << 9) | k5 = 0x8080
+    poke_be32_slice(@mutable mem.rdram[..], 0x0210u64, 0xEC00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0214u64, 0x0000_8080u32);
+    // 3: Set_Prim_Color = (255, 255, 255, 255)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0218u64, 0xFA00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x021Cu64, 0xFFFF_FFFFu32);
+    // 4: Set_Combine: (NOISE(7) - 0(15)) * 1(PRIM=3) + 0(7) -> outputs per-pixel NOISE!
+    //    sub_a_r0=7 (<<20 = 0x700000), mul_r0=3 (<<15 = 0x18000) -> hi=0x00718000
+    //    sub_b_r0=15 (<<28 = 0xF0000000), add_r0=7 (<<15 = 0x38000) -> lo=0xF0038000
+    poke_be32_slice(@mutable mem.rdram[..], 0x0220u64, 0xFC71_8000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0224u64, 0xF003_8000u32);
+    // 5: Set_Other_Modes = 1-Cycle
+    poke_be32_slice(@mutable mem.rdram[..], 0x0228u64, 0xEF00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x022Cu64, 0x0000_0000u32);
+    // 6: Fill_Rectangle over x=0..8, y=0..1 (8 pixels of NOISE)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0230u64, 0xF602_0004u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0234u64, 0x0000_0000u32);
+    // 7: Sync_Full
+    poke_be32_slice(@mutable mem.rdram[..], 0x0238u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x023Cu64, 0x0000_0000u32);
+
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x00u32, 0x0000_0200u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x04u32, 0x0000_0240u32);
+
+    assert_true(rdp.k4 == 0x40u8);
+    assert_true(rdp.k5 == 0x80u8);
+    // Verify NOISE varies across pixels (not constant 128!).
+    let p0: u16 = ((mem.rdram[0x0400] as u16) <<% 8u16) | (mem.rdram[0x0401] as u16);
+    let p1: u16 = ((mem.rdram[0x0402] as u16) <<% 8u16) | (mem.rdram[0x0403] as u16);
+    let p2: u16 = ((mem.rdram[0x0404] as u16) <<% 8u16) | (mem.rdram[0x0405] as u16);
+    assert_true((p0 != p1) || (p1 != p2));
+}
+
+// 16. Authentic RDP RGBA32 Load_Block `dxt` (per 4-texel/16B step + odd `^ 4`),
+//     10.2 fractional `Texture_Rectangle` bounds, and `yh & ~3` triangle edgewalker.
+machine test_rdp_rgba32_load_block_10_2_rect_and_yh_edgewalker()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+
+    // 8x2 RGBA32 texture at 0x0000 (64 bytes):
+    //   row 0 (y=0): all pure RED (255, 0, 0, 255)
+    //   row 1 (y=1): texel (0,1)=GREEN (0,255,0,255), texel (1,1)=BLUE (0,0,255,255), rest=WHITE
+    //   With width=8 RGBA32: 8 texels * 4B / 8B = 4 RDRAM qwords/row -> CALC_DXT(8, 4) = 2048/4 = 512 (0x200).
+    poke_be32_slice(@mutable mem.rdram[..], 0x0000u64, 0xFF00_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0004u64, 0xFF00_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0008u64, 0xFF00_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x000Cu64, 0xFF00_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0010u64, 0xFF00_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0014u64, 0xFF00_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0018u64, 0xFF00_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x001Cu64, 0xFF00_00FFu32);
+    // Row 1:
+    poke_be32_slice(@mutable mem.rdram[..], 0x0020u64, 0x00FF_00FFu32); // (0,1) GREEN
+    poke_be32_slice(@mutable mem.rdram[..], 0x0024u64, 0x0000_FFFFu32); // (1,1) BLUE
+    poke_be32_slice(@mutable mem.rdram[..], 0x0028u64, 0xFFFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x002Cu64, 0xFFFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0030u64, 0xFFFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0034u64, 0xFFFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0038u64, 0xFFFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x003Cu64, 0xFFFF_FFFFu32);
+
+    // 0: Set_Color_Image (RGBA16, width=16, addr=0x0400)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0200u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0204u64, 0x0000_0400u32);
+    // 1: Set_Scissor (0,0)-(16,16)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0208u64, 0xED00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x020Cu64, 0x0004_0040u32);
+    // 2: Set_Texture_Image (RGBA32: fmt=0, size=3 -> 0x18, width=8 -> 7, addr=0x0000)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0210u64, 0xFD18_0007u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0214u64, 0x0000_0000u32);
+    // 3: Set_Tile (tile=0, RGBA32: fmt=0, size=3 -> 0x18, line=2 (<<9=0x400), tmem=0, clamp_s/t=1)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0218u64, 0xF518_0400u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x021Cu64, 0x0008_0200u32);
+    // 4: Load_Block (tile=0, sl=0, tl=0, sh=15 (16 texels), dxt=0x200)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0220u64, 0xF300_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0224u64, (15u32 <<% 12u32) | 0x200u32);
+    // 5: Set_Tile_Size (tile=0, sl=0, tl=0, sh=7<<2=28, th=1<<2=4)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0228u64, 0xF200_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x022Cu64, (28u32 <<% 12u32) | 4u32);
+    // 6: Set_Combine = TEXEL0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0230u64, 0xFCFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0234u64, 0xFFFC_F279u32);
+    // 7: Set_Other_Modes = 1-Cycle, Point sampling
+    poke_be32_slice(@mutable mem.rdram[..], 0x0238u64, 0xEF00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x023Cu64, 0x0000_0000u32);
+    // 8+9: Texture_Rectangle with fractional 10.2 xl=15 (3.75 -> covers x=0..3!) and yl=7 (1.75 -> covers y=0..1!)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0240u64, 0x2400_F007u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0244u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0248u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x024Cu64, 0x0400_0400u32);
+    // 10: Sync_Full
+    poke_be32_slice(@mutable mem.rdram[..], 0x0250u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0254u64, 0x0000_0000u32);
+
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x00u32, 0x0000_0200u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x04u32, 0x0000_0258u32);
+
+    // Row 0 x=3 (covered ONLY because 10.2 xl=3.75 includes x=3!) must be RED (0xF801)!
+    let p_r0x3: u16 = ((mem.rdram[0x0406] as u16) <<% 8u16) | (mem.rdram[0x0407] as u16);
+    assert_true((p_r0x3 & 0xFFFEu16) == 0xF800u16);
+    // Row 1 (odd line!) x=0 must be GREEN (0x07C0), x=1 must be BLUE (0x003E), x=3 must be WHITE (0xFFFE)!
+    let row1: u64 = 0x0400u64 + (16u64 * 2u64);
+    let p_r1x0: u16 = ((mem.rdram[row1] as u16) <<% 8u16) | (mem.rdram[row1 + 1u64] as u16);
+    let p_r1x1: u16 = ((mem.rdram[row1 + 2u64] as u16) <<% 8u16) | (mem.rdram[row1 + 3u64] as u16);
+    let p_r1x3: u16 = ((mem.rdram[row1 + 6u64] as u16) <<% 8u16) | (mem.rdram[row1 + 7u64] as u16);
+    assert_true((p_r1x0 & 0xFFFEu16) == 0x07C0u16);
+    assert_true((p_r1x1 & 0xFFFEu16) == 0x003Eu16);
+    assert_true((p_r1x3 & 0xFFFEu16) == 0xFFFEu16);
+}
+
+// Test 17: Authentic NUS-020 VRU Microphone Joybus protocol (0x0001 ID, 0x09 status,
+// 0x0A/0x0D read/write with CRC-8) AND RCP PI CPU write-latch + IO_BUSY behavior.
+machine test_pif_vru_microphone_and_pi_write_latch()
+    satisfies Iris64N64Tests::run
+{
+    mutable pif: |pif|::PifState = |pif|::create_pif_state(|pif|::CicChip::Cic6102, false);
+    |pif|::pif_set_vru_port(@mutable pif, 3u8);
+    |pif|::pif_inject_vru_word(@mutable pif, 0x002Au16);
+
+    // Skip channels 0..2, query ID (0x00) on channel 3 (Port 4 VRU).
+    pif.ram[0] = 0x00u8;
+    pif.ram[1] = 0x00u8;
+    pif.ram[2] = 0x00u8;
+    pif.ram[3] = 0x01u8; // TX=1
+    pif.ram[4] = 0x03u8; // RX=3
+    pif.ram[5] = 0x00u8; // cmd 0x00 (Info)
+    pif.ram[9] = 0xFEu8;
+    pif.ram[63] = 0x01u8;
+    |pif|::process_pif_write(@mutable pif);
+    assert_true((pif.ram[4] & 0x80u8) == 0u8); // VRU responded!
+    assert_true(pif.ram[6] == 0x00u8);
+    assert_true(pif.ram[7] == 0x01u8); // NUS-020 VRU Joybus ID = 0x0001!
+    assert_true(pif.ram[8] == 0x00u8);
+
+    // Read 36 bytes from VRU (cmd 0x09) -> word 0x002A in bytes 0..1 + valid CRC-8.
+    pif.ram[3] = 0x03u8; // TX=3
+    pif.ram[4] = 0x25u8; // RX=37 (36B + CRC)
+    pif.ram[5] = 0x09u8;
+    pif.ram[6] = 0x00u8;
+    pif.ram[7] = 0x00u8;
+    pif.ram[45] = 0xFEu8;
+    pif.ram[63] = 0x01u8;
+    |pif|::process_pif_write(@mutable pif);
+    assert_true(pif.ram[8] == 0x2Au8);
+    assert_true(pif.ram[9] == 0x00u8);
+
+    // Verify RCP PI CPU write-to-ROM latch + IO_BUSY behavior (used by A Bug's Life / Toy Story 2):
+    //   SW $t1, 0($t0) to 0xB000_0000 (latches 0xB08D_1801) -> LW $a0, 0($t0) immediately returns 0xB08D_1801!
+    mutable n64: |console|::N64Console = |console|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable mem: TestMem8K = TestMem8K { .. };
+    poke_be32_slice(@mutable mem.rom[..], 0x0000u64, 0x8037_1240u32);
+    poke_be32_slice(@mutable mem.rom[..], 0x40u64, 0x3C08_B000u32); // LUI t0, 0xB000
+    poke_be32_slice(@mutable mem.rom[..], 0x44u64, 0x3C09_B08Du32); // LUI t1, 0xB08D
+    poke_be32_slice(@mutable mem.rom[..], 0x48u64, 0x3529_1801u32); // ORI t1, t1, 0x1801
+    poke_be32_slice(@mutable mem.rom[..], 0x4Cu64, 0xAD09_0000u32); // SW  t1, 0(t0) -> latches 0xB08D_1801
+    poke_be32_slice(@mutable mem.rom[..], 0x50u64, 0x8D04_0000u32); // LW  a0, 0(t0) -> reads latch!
+    poke_be32_slice(@mutable mem.rom[..], 0x54u64, 0x8D05_0000u32); // LW  a1, 0(t0) -> latch cleared, reads ROM 0x8037_1240!
+    _ = |console|::boot_n64_from_rom(@mutable n64, @mutable mem.rdram[..], @mem.rom[..]);
+    _ = |console|::run_n64_until_frame(@mutable n64, @mutable mem.rdram[..], @mutable mem.hidden[..], @mem.rom[..], @mutable mem.sram[..], 6u64);
+    assert_true((|registers|::read_gpr(@n64.cpu, 4u32) & 0xFFFF_FFFFu64) == 0xB08D_1801u64);
+    assert_true((|registers|::read_gpr(@n64.cpu, 5u32) & 0xFFFF_FFFFu64) == 0x8037_1240u64);
+}
+
+// Test 18: Non-AA (`aa_en == 0`) 2-triangle translucent quad must use hardware `cvg_bit`
+// (subpixel sample 0) so shared diagonal edges are drawn by EXACTLY ONE triangle —
+// zero double-blended diagonal seam (e.g., Banjo-Kazooie sun-flare quad).
+machine test_rdp_non_aa_diagonal_quad_no_double_blend()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+
+    // 0: Set_Color_Image (RGBA16, width=16, addr=0x0400)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0200u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0204u64, 0x0000_0400u32);
+    // 1: Set_Scissor (0,0)-(16,16)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0208u64, 0xED00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x020Cu64, 0x0004_0040u32);
+    // 2: Fill_Rectangle dark blue (0,0,128 -> RGB5551 = 0x0021) across 16x16 in FILL mode
+    poke_be32_slice(@mutable mem.rdram[..], 0x0210u64, 0xEF30_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0214u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0218u64, 0xF700_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x021Cu64, 0x0021_0021u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0220u64, 0xF603_C03Cu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0224u64, 0x0000_0000u32);
+    // 3: Set_Prim_Color = (255, 255, 255, 128) (50% white)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0228u64, 0xFA00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x022Cu64, 0xFFFF_FF80u32);
+    // 4: Set_Combine = PRIMITIVE color & PRIMITIVE alpha (subA=0,subB=0,mul=0,add=PRIM=3)
+    //    hi: a0=15,c0=31,aa0=7,ac0=7,a1=15,c1=31 -> 0x00FF_FFFF; lo: b0=15,b1=15,aa1=7,ac1=7,d0=3,ab0=7,ad0=3,d1=3,ab1=7,ad1=3
+    poke_be32_slice(@mutable mem.rdram[..], 0x0230u64, 0xFCFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0234u64, 0xFFFD_F6FBu32);
+    // 5: Set_Other_Modes = 1-Cycle, aa_en=0, force_blend=1, im_rd=1, cvg_dest=FULL(2), IN*IN_A + MEM*(1-IN_A)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0238u64, 0xEF00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x023Cu64, 0x0040_4240u32);
+    // 6: Upper-right triangle (cmd 0x08, lft=0, yh=0, ym=0, yl=64, xh=16<<16, dxh=0, xl=0, dxl=1<<16)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0240u64, 0xC800_0040u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0244u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0248u64, 0x0000_0000u32); // xl = 0
+    poke_be32_slice(@mutable mem.rdram[..], 0x024Cu64, 0x0001_0000u32); // dxl = +1.0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0250u64, 0x0010_0000u32); // xh = 16.0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0254u64, 0x0000_0000u32); // dxh = 0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0258u64, 0x0010_0000u32); // xm = 16.0
+    poke_be32_slice(@mutable mem.rdram[..], 0x025Cu64, 0x0000_0000u32); // dxm = 0
+    // 7: Lower-left triangle (cmd 0x08, lft=0, yh=0, ym=64, yl=64, xh=0, dxh=1<<16, xm=0, dxm=0)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0260u64, 0xC800_0040u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0264u64, 0x0040_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0268u64, 0x0000_0000u32); // xl = 0
+    poke_be32_slice(@mutable mem.rdram[..], 0x026Cu64, 0x0000_0000u32); // dxl = 0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0270u64, 0x0000_0000u32); // xh = 0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0274u64, 0x0001_0000u32); // dxh = +1.0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0278u64, 0x0000_0000u32); // xm = 0
+    poke_be32_slice(@mutable mem.rdram[..], 0x027Cu64, 0x0000_0000u32); // dxm = 0
+    // 8: Sync_Full
+    poke_be32_slice(@mutable mem.rdram[..], 0x0280u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0284u64, 0x0000_0000u32);
+
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x00u32, 0x0000_0200u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x04u32, 0x0000_0288u32);
+
+    // Reference interior pixel (2, 12) must be single-blended (~128, 128, 192), NOT dark blue!
+    let off_ref: u64 = 0x0400u64 + ((12u64 * 16u64) + 2u64) * 2u64;
+    let p_ref: u16 = ((mem.rdram[off_ref] as u16) <<% 8u16) | (mem.rdram[off_ref + 1u64] as u16);
+    assert_true((p_ref & 0xFFFEu16) != 0x0020u16);
+    // Every pixel along the shared diagonal (y=1..14, x=y) must EXACTLY match p_ref (no double-blend, no gap)!
+    let d3: u64 = 0x0400u64 + ((3u64 * 16u64) + 3u64) * 2u64;
+    let d7: u64 = 0x0400u64 + ((7u64 * 16u64) + 7u64) * 2u64;
+    let d11: u64 = 0x0400u64 + ((11u64 * 16u64) + 11u64) * 2u64;
+    let p_d3: u16 = ((mem.rdram[d3] as u16) <<% 8u16) | (mem.rdram[d3 + 1u64] as u16);
+    let p_d7: u16 = ((mem.rdram[d7] as u16) <<% 8u16) | (mem.rdram[d7 + 1u64] as u16);
+    let p_d11: u16 = ((mem.rdram[d11] as u16) <<% 8u16) | (mem.rdram[d11 + 1u64] as u16);
+    assert_true((p_d3 & 0xFFFEu16) == (p_ref & 0xFFFEu16));
+    assert_true((p_d7 & 0xFFFEu16) == (p_ref & 0xFFFEu16));
+    assert_true((p_d11 & 0xFFFEu16) == (p_ref & 0xFFFEu16));
+}
+
+// Test 19: Authentic RDP `ZMODE_INTER` overflow rejection (prevents rear steep triangles
+// like Mario's mustache/eyes from poking through foreground surfaces) AND `CVG_DST_CLAMP`
+// silhouette coverage storage (`cvg - 1` when `!blend_en`, accumulating on AA edge blend).
+machine test_rdp_zmode_inter_overflow_and_cvg_dst_clamp()
+    satisfies Iris64N64Tests::run
+{
+    mutable mem: TestMem8K = TestMem8K { .. };
+    mutable rdp: |rdp|::RdpState = |rdp|::create_rdp_state();
+    mutable rsp: |rsp|::RspState = |rsp|::create_rsp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+
+    // 0: Set_Color_Image (RGBA16, width=16, addr=0x0400) & Set_Z_Image (addr=0x0800)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0200u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0204u64, 0x0000_0400u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0208u64, 0xFE00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x020Cu64, 0x0000_0800u32);
+    // 1: Set_Scissor (0,0)-(16,16)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0210u64, 0xED00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0214u64, 0x0004_0040u32);
+    // 2: Clear Z-buffer (at 0x0800) to 0xFFFC and Color-buffer (at 0x0400) to sky 0x003F (blue, cvg=7)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0218u64, 0xEF30_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x021Cu64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0220u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0224u64, 0x0000_0800u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0228u64, 0xF700_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x022Cu64, 0xFFFC_FFFCu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0230u64, 0xF603_C03Cu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0234u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0238u64, 0xFF10_000Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x023Cu64, 0x0000_0400u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0240u64, 0xF700_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0244u64, 0x003F_003Fu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0248u64, 0xF603_C03Cu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x024Cu64, 0x0000_0000u32);
+    // 3: Set_Combine = PRIMITIVE
+    poke_be32_slice(@mutable mem.rdram[..], 0x0250u64, 0xFCFF_FFFFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0254u64, 0xFFFD_F6FBu32);
+    // 4: Set_Other_Modes = 1-Cycle G_RM_AA_ZB_OPA_INTER (om_lo = 0x0044_2478)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0258u64, 0xEF00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x025Cu64, 0x0044_2478u32);
+    // 5: Foreground GREEN triangle (cmd 0x09 = Z-buffered, x=2..6, y=2..6, z=0x7D00_0000)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0260u64, 0xFA00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0264u64, 0x00FF_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0268u64, 0xC980_0018u32); // lft=1, yl=24 (y=6)
+    poke_be32_slice(@mutable mem.rdram[..], 0x026Cu64, 0x0018_0008u32); // ym=24, yh=8 (y=2)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0270u64, 0x0006_0000u32); // xl=6.0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0274u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0278u64, 0x0002_0000u32); // xh=2.0
+    poke_be32_slice(@mutable mem.rdram[..], 0x027Cu64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0280u64, 0x0006_0000u32); // xm=6.0
+    poke_be32_slice(@mutable mem.rdram[..], 0x0284u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0288u64, 0x7D00_0000u32); // z=256000 (front)
+    poke_be32_slice(@mutable mem.rdram[..], 0x028Cu64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0290u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0294u64, 0x0000_0000u32);
+    // 6: Rear BLACK triangle (cmd 0x09, x=2..6, y=2..6, z=0x7D20_0000 = 256512 BEHIND front, huge dzdx!)
+    poke_be32_slice(@mutable mem.rdram[..], 0x0298u64, 0xFA00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x029Cu64, 0x0000_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02A0u64, 0xC980_0018u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02A4u64, 0x0018_0008u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02A8u64, 0x0006_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02ACu64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02B0u64, 0x0002_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02B4u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02B8u64, 0x0006_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02BCu64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02C0u64, 0x7D20_0000u32); // z=256512 (behind!)
+    poke_be32_slice(@mutable mem.rdram[..], 0x02C4u64, 0x0010_0000u32); // dzdx=+16 (large dz tolerance!)
+    poke_be32_slice(@mutable mem.rdram[..], 0x02C8u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02CCu64, 0x0100_0000u32); // dzdy=+256 (huge dz_tol!)
+    // 7: Part B — Foreground RED silhouette edge at x=8.25..12.0 (y=8..10) over sky (old_cvg=7):
+    //    At x=8, subpixels qx=32..35 with lq=33 -> covers 6 of 8 samples (cvg_count=6) -> CVG_DST_CLAMP stores new_cvg=5!
+    poke_be32_slice(@mutable mem.rdram[..], 0x02D0u64, 0xFA00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02D4u64, 0xFF00_00FFu32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02D8u64, 0xC980_0028u32); // lft=1, yl=40 (y=10)
+    poke_be32_slice(@mutable mem.rdram[..], 0x02DCu64, 0x0028_0020u32); // ym=40, yh=32 (y=8)
+    poke_be32_slice(@mutable mem.rdram[..], 0x02E0u64, 0x000C_0000u32); // xl=12.0
+    poke_be32_slice(@mutable mem.rdram[..], 0x02E4u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02E8u64, 0x0008_4000u32); // xh=8.25 (lq=33)
+    poke_be32_slice(@mutable mem.rdram[..], 0x02ECu64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02F0u64, 0x000C_0000u32); // xm=12.0
+    poke_be32_slice(@mutable mem.rdram[..], 0x02F4u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02F8u64, 0x7D00_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x02FCu64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0300u64, 0x0000_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x0304u64, 0x0000_0000u32);
+    // 8: Sync_Full
+    poke_be32_slice(@mutable mem.rdram[..], 0x0308u64, 0xE900_0000u32);
+    poke_be32_slice(@mutable mem.rdram[..], 0x030Cu64, 0x0000_0000u32);
+
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x00u32, 0x0000_0200u32);
+    |rdp|::write_dp(@mutable rdp, @mutable io, @mutable mem.rdram[..], @mutable mem.hidden[..], @rsp.dmem, 0x04u32, 0x0000_0310u32);
+
+    // Part A: (4, 4) MUST remain pure GREEN (0x07C0), NOT overwritten by rear black ZMODE_INTER triangle!
+    let off_a: u64 = 0x0400u64 + ((4u64 * 16u64) + 4u64) * 2u64;
+    let p_a: u16 = ((mem.rdram[off_a] as u16) <<% 8u16) | (mem.rdram[off_a + 1u64] as u16);
+    assert_true((p_a & 0xFFFEu16) == 0x07C0u16);
+
+    // Part B: (8, 8) RED silhouette edge (cvg_count=6) over sky (old_cvg=7) MUST store new_cvg=5 (6-1), NOT 7!
+    let off_b: u64 = 0x0400u64 + ((8u64 * 16u64) + 8u64) * 2u64;
+    let p_b: u16 = ((mem.rdram[off_b] as u16) <<% 8u16) | (mem.rdram[off_b + 1u64] as u16);
+    let cvg_b: u8 = ((((p_b & 1u16) as u8) <<% 2u8) | |rcp_io|::read_rdram_hidden2(@mem.hidden[..], off_b)) & 7u8;
+    assert_true((p_b & 0xFFFEu16) == 0xF800u16);
+    assert_true(cvg_b == 5u8);
+}
