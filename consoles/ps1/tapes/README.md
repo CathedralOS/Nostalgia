@@ -18,3 +18,7 @@ Unified Nostalgia `NTAS0002` binary physical-event & controller input movies (`r
 | `pepsiman_jp_swap_trick.ntas` | *Pepsiman* (NTSC-J) | Japanese region boot + physical lid-sensor jam swap-trick sequence |
 | `physical_swap_and_yank.ntas` | Any disc / built-in demo | Physical swap-trick lid jam, lid open/close, and Memory Card 1 hot-unplug |
 | `bios_memcard_manager.ntas` | BIOS shell | Navigates SCPH BIOS Memory Card Manager |
+| `spyro2_title_and_start.ntas` | *Spyro 2: Ripto's Rage!* (NTSC-U, S3) | Full 3D Autumn Plains title (`512x240`) + Start/Cross entry |
+| `spyro3_antipiracy_title.ntas` | *Spyro: Year of the Dragon* (NTSC-U, S3) | Anti-modchip CD-ROM timing check + 3D Sunrise Spring title |
+| `phantom_menace_spu_irq9.ntas` | *Star Wars: Episode I - The Phantom Menace* (NTSC-U, S3) | SPU IRQ9 rising-edge latching + 320x480i MDEC/XA FMV navigation |
+| `spirit_master_paced_dma2.ntas` | *Spirit Master (Prototype)* (NTSC-J, S3) | Paced DMA2 `DrawSyncCallback` + Timer 1 HBlank + 512x240 3D fighter |
