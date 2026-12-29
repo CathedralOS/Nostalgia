@@ -1,0 +1,1205 @@
+// RFC 8878 Zstandard bitstream readers (forward & reverse LSB-first) and
+// Finite State Entropy (FSE) NCount header parser, DTable builder, and
+// Predefined / RLE / Compressed FSE table loaders.
+//
+// All routines are statically crash-free (`reaches none`).
+
+use zstd/tables.omg;
+
+public data ForwardBitReader [copy] {
+    bit_offset: u64;
+    total_bits: u64;
+}
+
+public data ReverseBitReader [copy] {
+    bits_remaining: u64;
+}
+
+public data ReverseBitInitResult [copy] {
+    case Ok(reader: ReverseBitReader);
+    case Invalid;
+}
+
+public data ReadBitsResult [copy] {
+    value: u32;
+    ok: bool8;
+}
+
+public data FseNCountResult [copy] {
+    case Ok(accuracy_log: u32, symbol_count: u64, bytes_consumed: u64);
+    case Error(kind: |tables|::ZstdCoreError);
+}
+
+public data FseTableLoadResult [copy] {
+    case Ok(accuracy_log: u32, bytes_consumed: u64);
+    case Error(kind: |tables|::ZstdCoreError);
+}
+
+// ---------------------------------------------------------------------------
+// Forward LSB-first bitstream reader (for FSE NCount headers)
+// ---------------------------------------------------------------------------
+
+public machine fwd_peek_bits(
+    reader: @ForwardBitReader,
+    input: @[u8],
+    bit_count: u32
+) -> u32
+    requires bit_count <= 24u32
+    reaches none
+{
+    peek_loop(input, reader.bit_offset, 0u32, bit_count, 0u32)
+
+    machine peek_loop(
+        input: @[u8],
+        bit_pos: u64,
+        collected: u32,
+        remaining: u32,
+        accumulator: u32
+    ) -> u32
+        requires remaining <= 24u32
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u32 {
+            true -> accumulator,
+            false -> take_chunk(input, bit_pos, collected, remaining, accumulator)
+        }
+    }
+
+    machine take_chunk(
+        input: @[u8],
+        bit_pos: u64,
+        collected: u32,
+        remaining: u32,
+        accumulator: u32
+    ) -> u32
+        requires remaining > 0u32 && remaining <= 24u32
+        terminates by remaining
+        reaches none
+    {
+        let byte_index: u64 = bit_pos >> 3u64;
+        let bit_in_byte: u32 = (bit_pos & 7u64) as u32;
+        let avail_in_byte: u32 = 8u32 - bit_in_byte;
+        let take: u32 = match remaining < avail_in_byte {
+            true -> remaining,
+            false -> avail_in_byte
+        };
+        let byte_value: u32 = read_byte_or_zero(input, byte_index);
+        let mask: u32 = (1u32 <<% take) -% 1u32;
+        let chunk: u32 = (byte_value >> bit_in_byte) & mask;
+        let next_acc: u32 = accumulator | (chunk <<% collected);
+        peek_loop(input, bit_pos +% (take as u64), collected +% take, remaining - take, next_acc)
+    }
+
+    machine read_byte_or_zero(
+        input: @[u8],
+        byte_index: u64
+    ) -> u32
+        reaches none
+    {
+        transition byte_index < input.length {
+            false -> 0u32,
+            true -> load_byte(input, byte_index)
+        }
+
+        machine load_byte(
+            input: @[u8],
+            byte_index: u64
+        ) -> u32
+            requires byte_index < input.length
+            reaches none
+        {
+            input[byte_index] as u32
+        }
+    }
+}
+
+public machine fwd_consume_bits(
+    reader: @mutable ForwardBitReader,
+    bit_count: u32
+) -> bool8
+    reaches none
+{
+    let delta: u64 = bit_count as u64;
+    let next_pos: u64 = reader.bit_offset +% delta;
+    let valid: bool8 = (next_pos >= reader.bit_offset) && (next_pos <= reader.total_bits);
+    transition valid {
+        false -> false,
+        true -> advance(reader, next_pos)
+    }
+
+    machine advance(
+        reader: @mutable ForwardBitReader,
+        next_pos: u64
+    ) -> bool8
+        reaches none
+    {
+        reader.bit_offset = next_pos;
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reverse MSB-first bitstream reader (for Huffman and FSE streams)
+// ---------------------------------------------------------------------------
+
+public machine init_reverse_bit_reader(
+    stream: @[u8]
+) -> ReverseBitInitResult
+    reaches none
+{
+    transition stream.length == 0u64 {
+        true -> ReverseBitInitResult::Invalid,
+        false -> inspect_last_byte(stream)
+    }
+
+    machine inspect_last_byte(
+        stream: @[u8]
+    ) -> ReverseBitInitResult
+        requires stream.length > 0u64
+        reaches none
+    {
+        let last_byte: u8 = stream[stream.length - 1u64];
+        transition last_byte == 0u8 {
+            true -> ReverseBitInitResult::Invalid,
+            false -> compute_total(stream.length, last_byte)
+        }
+    }
+
+    machine compute_total(
+        stream_length: u64,
+        last_byte: u8
+    ) -> ReverseBitInitResult
+        requires stream_length > 0u64
+        reaches none
+    {
+        let sentinel_bit: u32 = |tables|::highest_bit_u32(last_byte as u32);
+        let total_bits: u64 = ((stream_length - 1u64) *% 8u64) +% (sentinel_bit as u64);
+        ReverseBitInitResult::Ok { reader: ReverseBitReader { bits_remaining: total_bits } }
+    }
+}
+
+public machine rev_read_exact_bits(
+    stream: @[u8],
+    bit_end: u64,
+    bit_count: u32
+) -> u32
+    requires bit_count <= 32u32 && (bit_count as u64) <= bit_end && bit_end <= stream.length *% 8u64
+    reaches none
+{
+    read_loop(stream, bit_end, bit_count, 0u32)
+
+    machine read_loop(
+        stream: @[u8],
+        current_end: u64,
+        remaining: u32,
+        accumulator: u32
+    ) -> u32
+        requires remaining <= 32u32
+        terminates by remaining
+        reaches none
+    {
+        transition (remaining == 0u32) || (current_end == 0u64) {
+            true -> accumulator,
+            false -> take_chunk(stream, current_end, remaining, accumulator)
+        }
+    }
+
+    machine take_chunk(
+        stream: @[u8],
+        current_end: u64,
+        remaining: u32,
+        accumulator: u32
+    ) -> u32
+        requires remaining > 0u32 && remaining <= 32u32 && current_end > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let top_bit_index: u64 = current_end - 1u64;
+        let byte_index: u64 = top_bit_index >> 3u64;
+        let avail_in_byte: u32 = ((top_bit_index & 7u64) as u32) + 1u32;
+        let take: u32 = match remaining < avail_in_byte {
+            true -> remaining,
+            false -> avail_in_byte
+        };
+        let shift: u32 = avail_in_byte - take;
+        let mask: u32 = (1u32 <<% take) -% 1u32;
+        let byte_value: u32 = load_checked_byte(stream, byte_index);
+        let chunk: u32 = (byte_value >> shift) & mask;
+        let next_acc: u32 = (accumulator <<% take) | chunk;
+        let take_u64: u64 = take as u64;
+        let next_end: u64 = match take_u64 <= current_end {
+            true -> current_end - take_u64,
+            false -> 0u64
+        };
+        read_loop(stream, next_end, remaining - take, next_acc)
+    }
+
+    machine load_checked_byte(
+        stream: @[u8],
+        byte_index: u64
+    ) -> u32
+        reaches none
+    {
+        transition byte_index < stream.length {
+            false -> 0u32,
+            true -> load_byte(stream, byte_index)
+        }
+
+        machine load_byte(
+            stream: @[u8],
+            byte_index: u64
+        ) -> u32
+            requires byte_index < stream.length
+            reaches none
+        {
+            stream[byte_index] as u32
+        }
+    }
+}
+
+public machine rev_read_bits(
+    reader: @mutable ReverseBitReader,
+    stream: @[u8],
+    bit_count: u32
+) -> ReadBitsResult
+    requires bit_count <= 32u32
+    reaches none
+{
+    let count_u64: u64 = bit_count as u64;
+    let stream_bits: u64 = stream.length *% 8u64;
+    let valid: bool8 = (count_u64 <= reader.bits_remaining) && (reader.bits_remaining <= stream_bits);
+    transition valid {
+        false -> ReadBitsResult { value: 0u32, ok: false },
+        true -> take_bits(reader, stream, bit_count, count_u64)
+    }
+
+    machine take_bits(
+        reader: @mutable ReverseBitReader,
+        stream: @[u8],
+        bit_count: u32,
+        count_u64: u64
+    ) -> ReadBitsResult
+        requires bit_count <= 32u32 && count_u64 == (bit_count as u64) && count_u64 <= reader.bits_remaining && reader.bits_remaining <= stream.length *% 8u64
+        reaches none
+    {
+        let value: u32 = rev_read_exact_bits(stream, reader.bits_remaining, bit_count);
+        reader.bits_remaining = reader.bits_remaining - count_u64;
+        ReadBitsResult { value: value, ok: true }
+    }
+}
+
+public machine rev_peek_huffman_bits(
+    reader: @ReverseBitReader,
+    stream: @[u8],
+    max_bits: u32
+) -> u32
+    requires max_bits > 0u32 && max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+    reaches none
+{
+    let stream_bits: u64 = stream.length *% 8u64;
+    let clamped_end: u64 = match reader.bits_remaining <= stream_bits {
+        true -> reader.bits_remaining,
+        false -> stream_bits
+    };
+    let take_u64: u64 = match (max_bits as u64) <= clamped_end {
+        true -> max_bits as u64,
+        false -> clamped_end
+    };
+    let take: u32 = take_u64 as u32;
+    let pad: u32 = max_bits - take;
+    let raw_bits: u32 = rev_read_exact_bits(stream, clamped_end, take);
+    raw_bits <<% pad
+}
+
+// ---------------------------------------------------------------------------
+// FSE NCount header parser & DTable builder (RFC 8878 §4.1.1)
+// ---------------------------------------------------------------------------
+
+data RescaledThreshold [copy] {
+    threshold: u32;
+    bit_count: u32;
+}
+
+machine rescale_ncount_threshold(
+    remaining: u32,
+    threshold: u32,
+    bit_count: u32
+) -> RescaledThreshold
+    requires bit_count >= 1u32 && bit_count <= 16u32
+    ensures result.bit_count >= 1u32 && result.bit_count <= 16u32
+    terminates by bit_count
+    reaches none
+{
+    let should_shrink: bool8 = (remaining < threshold) && (bit_count > 1u32);
+    transition should_shrink {
+        false -> RescaledThreshold { threshold: threshold, bit_count: bit_count },
+        true -> rescale_ncount_threshold(remaining, threshold >> 1u32, bit_count - 1u32)
+    }
+}
+
+data SkipZeroResult [copy] {
+    next_symbol: u64;
+    ok: bool8;
+}
+
+machine skip_fse_zero_runs(
+    input: @[u8],
+    reader: @mutable ForwardBitReader,
+    symbol_limit: u64,
+    symbol_index: u64
+) -> SkipZeroResult
+    requires symbol_limit <= 64u64 && symbol_index <= symbol_limit
+    ensures result.next_symbol <= symbol_limit && result.next_symbol >= symbol_index
+    terminates by symbol_limit - symbol_index
+    reaches none
+{
+    let repeat_code: u32 = fwd_peek_bits(reader, input, 2u32) & 3u32;
+    let ok: bool8 = fwd_consume_bits(reader, 2u32);
+    transition ok && (repeat_code == 3u32) {
+        true -> step_three(input, reader, symbol_limit, symbol_index),
+        false -> finish_small(ok, repeat_code, symbol_limit, symbol_index)
+    }
+
+    machine step_three(
+        input: @[u8],
+        reader: @mutable ForwardBitReader,
+        symbol_limit: u64,
+        symbol_index: u64
+    ) -> SkipZeroResult
+        requires symbol_limit <= 64u64 && symbol_index <= symbol_limit
+        ensures result.next_symbol <= symbol_limit && result.next_symbol >= symbol_index
+        terminates by symbol_limit - symbol_index
+        reaches none
+    {
+        transition (symbol_limit - symbol_index) > 3u64 {
+            false -> SkipZeroResult { next_symbol: symbol_index, ok: false },
+            true -> skip_fse_zero_runs(input, reader, symbol_limit, symbol_index + 3u64)
+        }
+    }
+
+    machine finish_small(
+        ok: bool8,
+        repeat_code: u32,
+        symbol_limit: u64,
+        symbol_index: u64
+    ) -> SkipZeroResult
+        requires symbol_limit <= 64u64 && symbol_index <= symbol_limit
+        ensures result.next_symbol <= symbol_limit && result.next_symbol >= symbol_index
+        reaches none
+    {
+        let delta: u64 = repeat_code as u64;
+        let fits: bool8 = ok && (delta <= (symbol_limit - symbol_index));
+        transition fits {
+            false -> SkipZeroResult { next_symbol: symbol_index, ok: false },
+            true -> SkipZeroResult { next_symbol: symbol_index + delta, ok: true }
+        }
+    }
+}
+
+public machine decode_fse_ncount(
+    input: @[u8],
+    max_symbol: u64,
+    max_log: u32,
+    norm_out: @mutable [i16; 64]
+) -> FseNCountResult
+    requires max_symbol < 64u64 && max_log >= 5u32 && max_log <= 9u32
+    reaches none
+{
+    zero_norm(norm_out, 0u64);
+    transition input.length == 0u64 {
+        true -> FseNCountResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+        false -> begin_decode(input, max_symbol + 1u64, max_log, norm_out)
+    }
+
+    machine zero_norm(
+        norm_out: @mutable [i16; 64],
+        index: u64
+    )
+        requires index <= 64u64
+        terminates by 64u64 - index
+        reaches none
+    {
+        transition index < 64u64 {
+            false -> {},
+            true -> clear_one(norm_out, index)
+        }
+    }
+
+    machine clear_one(
+        norm_out: @mutable [i16; 64],
+        index: u64
+    )
+        requires index < 64u64
+        terminates by 64u64 - index
+        reaches none
+    {
+        norm_out[index] = 0i16;
+        zero_norm(norm_out, index + 1u64);
+    }
+
+    machine begin_decode(
+        input: @[u8],
+        symbol_limit: u64,
+        max_log: u32,
+        norm_out: @mutable [i16; 64]
+    ) -> FseNCountResult
+        requires input.length > 0u64 && symbol_limit <= 64u64 && max_log >= 5u32 && max_log <= 9u32
+        reaches none
+    {
+        mutable reader: ForwardBitReader = ForwardBitReader { bit_offset: 0u64, total_bits: input.length *% 8u64 };
+        let raw_log: u32 = fwd_peek_bits(@reader, input, 4u32) & 0x0Fu32;
+        let consumed_log: bool8 = fwd_consume_bits(@mutable reader, 4u32);
+        let accuracy_log: u32 = raw_log + 5u32;
+        transition consumed_log && (accuracy_log >= 5u32) && (accuracy_log <= max_log) && (accuracy_log <= 9u32) {
+            false -> FseNCountResult::Error { kind: |tables|::ZstdCoreError::CorruptFseHeader },
+            true -> run_ncount_loop(input, @mutable reader, symbol_limit, accuracy_log, norm_out)
+        }
+    }
+
+    machine run_ncount_loop(
+        input: @[u8],
+        reader: @mutable ForwardBitReader,
+        symbol_limit: u64,
+        accuracy_log: u32,
+        norm_out: @mutable [i16; 64]
+    ) -> FseNCountResult
+        requires symbol_limit <= 64u64 && accuracy_log >= 5u32 && accuracy_log <= 9u32
+        reaches none
+    {
+        let table_size: u32 = 1u32 << accuracy_log;
+        ncount_step(input, reader, symbol_limit, accuracy_log, norm_out, 0u64, table_size + 1u32, table_size, accuracy_log + 1u32, false)
+    }
+
+    machine ncount_step(
+        input: @[u8],
+        reader: @mutable ForwardBitReader,
+        symbol_limit: u64,
+        accuracy_log: u32,
+        norm_out: @mutable [i16; 64],
+        symbol_index: u64,
+        remaining: u32,
+        threshold: u32,
+        bit_count: u32,
+        previous_was_zero: bool8
+    ) -> FseNCountResult
+        requires symbol_limit <= 64u64 && symbol_index <= symbol_limit && bit_count >= 1u32 && bit_count <= 16u32
+        terminates by symbol_limit - symbol_index
+        reaches none
+    {
+        transition (remaining > 1u32) && (symbol_index < symbol_limit) {
+            false -> finish_ncount(reader, accuracy_log, symbol_index, remaining),
+            true -> handle_zero_repeat(input, reader, symbol_limit, accuracy_log, norm_out, symbol_index, remaining, threshold, bit_count, previous_was_zero)
+        }
+    }
+
+    machine finish_ncount(
+        reader: @ForwardBitReader,
+        accuracy_log: u32,
+        symbol_count: u64,
+        remaining: u32
+    ) -> FseNCountResult
+        reaches none
+    {
+        let bytes_consumed: u64 = (reader.bit_offset +% 7u64) >> 3u64;
+        transition remaining == 1u32 {
+            false -> FseNCountResult::Error { kind: |tables|::ZstdCoreError::CorruptFseHeader },
+            true -> FseNCountResult::Ok {
+                    accuracy_log: accuracy_log,
+                    symbol_count: symbol_count,
+                    bytes_consumed: bytes_consumed
+                }
+        }
+    }
+
+    machine handle_zero_repeat(
+        input: @[u8],
+        reader: @mutable ForwardBitReader,
+        symbol_limit: u64,
+        accuracy_log: u32,
+        norm_out: @mutable [i16; 64],
+        symbol_index: u64,
+        remaining: u32,
+        threshold: u32,
+        bit_count: u32,
+        previous_was_zero: bool8
+    ) -> FseNCountResult
+        requires symbol_limit <= 64u64 && symbol_index < symbol_limit && bit_count >= 1u32 && bit_count <= 16u32
+        terminates by symbol_limit - symbol_index
+        reaches none
+    {
+        transition previous_was_zero {
+            false -> decode_symbol_count(input, reader, symbol_limit, accuracy_log, norm_out, symbol_index, remaining, threshold, bit_count),
+            true -> run_zero_skip(input, reader, symbol_limit, accuracy_log, norm_out, symbol_index, remaining, threshold, bit_count)
+        }
+    }
+
+    machine run_zero_skip(
+        input: @[u8],
+        reader: @mutable ForwardBitReader,
+        symbol_limit: u64,
+        accuracy_log: u32,
+        norm_out: @mutable [i16; 64],
+        symbol_index: u64,
+        remaining: u32,
+        threshold: u32,
+        bit_count: u32
+    ) -> FseNCountResult
+        requires symbol_limit <= 64u64 && symbol_index < symbol_limit && bit_count >= 1u32 && bit_count <= 16u32
+        terminates by symbol_limit - symbol_index
+        reaches none
+    {
+        let skipped: SkipZeroResult = skip_fse_zero_runs(input, reader, symbol_limit, symbol_index);
+        transition skipped.ok && (skipped.next_symbol < symbol_limit) {
+            false -> FseNCountResult::Error { kind: |tables|::ZstdCoreError::CorruptFseHeader },
+            true -> decode_symbol_count(input, reader, symbol_limit, accuracy_log, norm_out, skipped.next_symbol, remaining, threshold, bit_count)
+        }
+    }
+
+    machine decode_symbol_count(
+        input: @[u8],
+        reader: @mutable ForwardBitReader,
+        symbol_limit: u64,
+        accuracy_log: u32,
+        norm_out: @mutable [i16; 64],
+        symbol_index: u64,
+        remaining: u32,
+        threshold: u32,
+        bit_count: u32
+    ) -> FseNCountResult
+        requires symbol_limit <= 64u64 && symbol_index < symbol_limit && bit_count >= 1u32 && bit_count <= 16u32
+        terminates by symbol_limit - symbol_index
+        reaches none
+    {
+        let max_val: u32 = ((2u32 *% threshold) -% 1u32) -% remaining;
+        let small_bits: u32 = bit_count - 1u32;
+        let small_val: u32 = fwd_peek_bits(reader, input, small_bits);
+        let is_small: bool8 = small_val < max_val;
+        let large_raw: u32 = fwd_peek_bits(reader, input, bit_count);
+        let large_val: u32 = match large_raw >= threshold {
+            true -> large_raw -% max_val,
+            false -> large_raw
+        };
+        let raw_count: u32 = match is_small {
+            true -> small_val,
+            false -> large_val
+        };
+        let bits_to_consume: u32 = match is_small {
+            true -> small_bits,
+            false -> bit_count
+        };
+        let consumed_ok: bool8 = fwd_consume_bits(reader, bits_to_consume);
+        let valid_raw: bool8 = consumed_ok && (raw_count <= 2048u32);
+        transition valid_raw {
+            false -> FseNCountResult::Error { kind: |tables|::ZstdCoreError::CorruptFseHeader },
+            true -> check_and_store_count(input, reader, symbol_limit, accuracy_log, norm_out, symbol_index, raw_count, remaining, threshold, bit_count)
+        }
+    }
+
+    machine check_and_store_count(
+        input: @[u8],
+        reader: @mutable ForwardBitReader,
+        symbol_limit: u64,
+        accuracy_log: u32,
+        norm_out: @mutable [i16; 64],
+        symbol_index: u64,
+        raw_count: u32,
+        remaining: u32,
+        threshold: u32,
+        bit_count: u32
+    ) -> FseNCountResult
+        requires symbol_limit <= 64u64 && symbol_index < symbol_limit && raw_count <= 2048u32 && bit_count >= 1u32 && bit_count <= 16u32
+        terminates by symbol_limit - symbol_index
+        reaches none
+    {
+        let count_i16: i16 = (raw_count as i16) -% 1i16;
+        let abs_count: u32 = match raw_count == 0u32 {
+            true -> 1u32,
+            false -> raw_count - 1u32
+        };
+        transition abs_count < remaining {
+            false -> FseNCountResult::Error { kind: |tables|::ZstdCoreError::CorruptFseHeader },
+            true -> store_and_rescale(input, reader, symbol_limit, accuracy_log, norm_out, symbol_index, count_i16, remaining - abs_count, threshold, bit_count)
+        }
+    }
+
+    machine store_and_rescale(
+        input: @[u8],
+        reader: @mutable ForwardBitReader,
+        symbol_limit: u64,
+        accuracy_log: u32,
+        norm_out: @mutable [i16; 64],
+        symbol_index: u64,
+        count_value: i16,
+        next_remaining: u32,
+        threshold: u32,
+        bit_count: u32
+    ) -> FseNCountResult
+        requires symbol_limit <= 64u64 && symbol_index < symbol_limit && bit_count >= 1u32 && bit_count <= 16u32
+        terminates by symbol_limit - symbol_index
+        reaches none
+    {
+        norm_out[symbol_index] = count_value;
+        let rescaled: RescaledThreshold = rescale_ncount_threshold(next_remaining, threshold, bit_count);
+        ncount_step(
+            input,
+            reader,
+            symbol_limit,
+            accuracy_log,
+            norm_out,
+            symbol_index + 1u64,
+            next_remaining,
+            rescaled.threshold,
+            rescaled.bit_count,
+            count_value == 0i16
+        )
+    }
+}
+
+public machine build_fse_table(
+    norm: @[i16; 64],
+    symbol_count: u64,
+    accuracy_log: u32,
+    table: @mutable [|tables|::FseEntry]
+) -> bool8
+    requires symbol_count <= 64u64 && accuracy_log <= 9u32
+    reaches none
+{
+    let table_size: u64 = 1u64 << (accuracy_log as u64);
+    transition (table_size <= table.length) && (table_size <= 512u64) {
+        false -> false,
+        true -> construct_table(norm, symbol_count, accuracy_log, table_size, table)
+    }
+
+    machine construct_table(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        accuracy_log: u32,
+        table_size: u64,
+        table: @mutable [|tables|::FseEntry]
+    ) -> bool8
+        requires symbol_count <= 64u64 && accuracy_log <= 9u32 && table_size > 0u64 && table_size <= 512u64 && table_size <= table.length
+        reaches none
+    {
+        mutable symbols: [u8; 512];
+        mutable symbol_next: [u16; 64];
+        let total_weight: u64 = sum_weights(norm, symbol_count, 0u64, 0u64);
+        transition total_weight == table_size {
+            false -> false,
+            true -> fill_and_spread(norm, symbol_count, accuracy_log, table_size, @mutable symbols, @mutable symbol_next, table)
+        }
+    }
+
+    machine sum_weights(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        index: u64,
+        accumulator: u64
+    ) -> u64
+        requires symbol_count <= 64u64 && index <= symbol_count
+        terminates by symbol_count - index
+        reaches none
+    {
+        transition index < symbol_count {
+            false -> accumulator,
+            true -> add_one_weight(norm, symbol_count, index, accumulator)
+        }
+    }
+
+    machine add_one_weight(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        index: u64,
+        accumulator: u64
+    ) -> u64
+        requires symbol_count <= 64u64 && index < symbol_count
+        terminates by symbol_count - index
+        reaches none
+    {
+        let value: i16 = norm[index];
+        let contribution: u64 = match value < 0i16 {
+            true -> 1u64,
+            false -> value as u64
+        };
+        sum_weights(norm, symbol_count, index + 1u64, accumulator +% contribution)
+    }
+
+    machine fill_and_spread(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        accuracy_log: u32,
+        table_size: u64,
+        symbols: @mutable [u8; 512],
+        symbol_next: @mutable [u16; 64],
+        table: @mutable [|tables|::FseEntry]
+    ) -> bool8
+        requires symbol_count <= 64u64 && accuracy_log <= 9u32 && table_size > 0u64 && table_size <= 512u64 && table_size <= table.length
+        reaches none
+    {
+        let high_count: u64 = place_low_probs(norm, symbol_count, table_size, symbols, symbol_next, 0u64, 0u64);
+        let spread_limit: u64 = table_size - high_count;
+        let step: u64 = (table_size >> 1u64) +% (table_size >> 3u64) +% 3u64;
+        let table_mask: u64 = table_size - 1u64;
+        let final_pos: u64 = spread_symbols(norm, symbol_count, table_size, spread_limit, step, table_mask, symbols, 0u64, 0u64);
+        transition final_pos == 0u64 {
+            false -> false,
+            true -> populate_entries(accuracy_log, table_size, @symbols[..], symbol_next, table, 0u64)
+        }
+    }
+
+    machine place_low_probs(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        table_size: u64,
+        symbols: @mutable [u8; 512],
+        symbol_next: @mutable [u16; 64],
+        symbol_index: u64,
+        placed_high: u64
+    ) -> u64
+        requires symbol_count <= 64u64 && symbol_index <= symbol_count && table_size <= 512u64 && placed_high <= table_size
+        ensures result <= table_size
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        transition symbol_index < symbol_count {
+            false -> placed_high,
+            true -> place_one_prob(norm, symbol_count, table_size, symbols, symbol_next, symbol_index, placed_high)
+        }
+    }
+
+    machine place_one_prob(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        table_size: u64,
+        symbols: @mutable [u8; 512],
+        symbol_next: @mutable [u16; 64],
+        symbol_index: u64,
+        placed_high: u64
+    ) -> u64
+        requires symbol_count <= 64u64 && symbol_index < symbol_count && table_size <= 512u64 && placed_high <= table_size
+        ensures result <= table_size
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        let value: i16 = norm[symbol_index];
+        transition (value == -1i16) && (placed_high < table_size) {
+            true -> store_low_prob(norm, symbol_count, table_size, symbols, symbol_next, symbol_index, placed_high),
+            false -> store_regular_next(norm, symbol_count, table_size, symbols, symbol_next, symbol_index, placed_high, value)
+        }
+    }
+
+    machine store_low_prob(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        table_size: u64,
+        symbols: @mutable [u8; 512],
+        symbol_next: @mutable [u16; 64],
+        symbol_index: u64,
+        placed_high: u64
+    ) -> u64
+        requires symbol_count <= 64u64 && symbol_index < symbol_count && table_size <= 512u64 && placed_high < table_size
+        ensures result <= table_size
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        let slot: u64 = (table_size - 1u64) - placed_high;
+        symbols[slot] = symbol_index as u8;
+        symbol_next[symbol_index] = 1u16;
+        place_low_probs(norm, symbol_count, table_size, symbols, symbol_next, symbol_index + 1u64, placed_high + 1u64)
+    }
+
+    machine store_regular_next(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        table_size: u64,
+        symbols: @mutable [u8; 512],
+        symbol_next: @mutable [u16; 64],
+        symbol_index: u64,
+        placed_high: u64,
+        value: i16
+    ) -> u64
+        requires symbol_count <= 64u64 && symbol_index < symbol_count && table_size <= 512u64 && placed_high <= table_size
+        ensures result <= table_size
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        let next_val: u16 = match value > 0i16 {
+            true -> value as u16,
+            false -> 0u16
+        };
+        symbol_next[symbol_index] = next_val;
+        place_low_probs(norm, symbol_count, table_size, symbols, symbol_next, symbol_index + 1u64, placed_high)
+    }
+
+    machine spread_symbols(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        table_size: u64,
+        spread_limit: u64,
+        step: u64,
+        table_mask: u64,
+        symbols: @mutable [u8; 512],
+        symbol_index: u64,
+        position: u64
+    ) -> u64
+        requires symbol_count <= 64u64 && symbol_index <= symbol_count && table_size <= 512u64 && spread_limit <= table_size
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        transition symbol_index < symbol_count {
+            false -> position,
+            true -> spread_one_symbol(norm, symbol_count, table_size, spread_limit, step, table_mask, symbols, symbol_index, position)
+        }
+    }
+
+    machine spread_one_symbol(
+        norm: @[i16; 64],
+        symbol_count: u64,
+        table_size: u64,
+        spread_limit: u64,
+        step: u64,
+        table_mask: u64,
+        symbols: @mutable [u8; 512],
+        symbol_index: u64,
+        position: u64
+    ) -> u64
+        requires symbol_count <= 64u64 && symbol_index < symbol_count && table_size <= 512u64 && spread_limit <= table_size
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        let count_raw: i16 = norm[symbol_index];
+        let count: u64 = match count_raw > 0i16 {
+            true -> count_raw as u64,
+            false -> 0u64
+        };
+        let next_pos: u64 = spread_occurrences(symbol_index as u8, count, table_size, spread_limit, step, table_mask, symbols, position);
+        spread_symbols(norm, symbol_count, table_size, spread_limit, step, table_mask, symbols, symbol_index + 1u64, next_pos)
+    }
+
+    machine spread_occurrences(
+        symbol_byte: u8,
+        remaining: u64,
+        table_size: u64,
+        spread_limit: u64,
+        step: u64,
+        table_mask: u64,
+        symbols: @mutable [u8; 512],
+        position: u64
+    ) -> u64
+        requires table_size <= 512u64 && spread_limit <= table_size
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> position,
+            false -> place_occurrence(symbol_byte, remaining, table_size, spread_limit, step, table_mask, symbols, position)
+        }
+    }
+
+    machine place_occurrence(
+        symbol_byte: u8,
+        remaining: u64,
+        table_size: u64,
+        spread_limit: u64,
+        step: u64,
+        table_mask: u64,
+        symbols: @mutable [u8; 512],
+        position: u64
+    ) -> u64
+        requires remaining > 0u64 && table_size <= 512u64 && spread_limit <= table_size
+        terminates by remaining
+        reaches none
+    {
+        let safe_position: u64 = position & 0x01FFu64;
+        symbols[safe_position] = symbol_byte;
+        let stepped: u64 = (position +% step) & table_mask;
+        let valid_pos: u64 = skip_high_slots(stepped, spread_limit, step, table_mask, table_size);
+        spread_occurrences(symbol_byte, remaining - 1u64, table_size, spread_limit, step, table_mask, symbols, valid_pos)
+    }
+
+    machine skip_high_slots(
+        position: u64,
+        spread_limit: u64,
+        step: u64,
+        table_mask: u64,
+        fuel: u64
+    ) -> u64
+        terminates by fuel
+        reaches none
+    {
+        transition (fuel == 0u64) || (position < spread_limit) {
+            true -> position,
+            false -> skip_high_slots((position +% step) & table_mask, spread_limit, step, table_mask, fuel - 1u64)
+        }
+    }
+
+    machine populate_entries(
+        accuracy_log: u32,
+        table_size: u64,
+        symbols: @[u8],
+        symbol_next: @mutable [u16; 64],
+        table: @mutable [|tables|::FseEntry],
+        state_index: u64
+    ) -> bool8
+        requires accuracy_log <= 9u32 && table_size <= 512u64 && table_size <= symbols.length && table_size <= table.length && state_index <= table_size
+        terminates by table_size - state_index
+        reaches none
+    {
+        transition state_index < table_size {
+            false -> true,
+            true -> populate_one(accuracy_log, table_size, symbols, symbol_next, table, state_index)
+        }
+    }
+
+    machine populate_one(
+        accuracy_log: u32,
+        table_size: u64,
+        symbols: @[u8],
+        symbol_next: @mutable [u16; 64],
+        table: @mutable [|tables|::FseEntry],
+        state_index: u64
+    ) -> bool8
+        requires accuracy_log <= 9u32 && table_size <= 512u64 && table_size <= symbols.length && table_size <= table.length && state_index < table_size
+        terminates by table_size - state_index
+        reaches none
+    {
+        let symbol_byte: u8 = symbols[state_index];
+        let symbol_slot: u64 = (symbol_byte as u64) & 0x3Fu64;
+        let next_state: u32 = symbol_next[symbol_slot] as u32;
+        symbol_next[symbol_slot] = ((next_state +% 1u32) & 0xFFFFu32) as u16;
+        let high_bit: u32 = |tables|::highest_bit_u32(next_state);
+        let num_bits: u32 = match high_bit <= accuracy_log {
+            true -> accuracy_log - high_bit,
+            false -> 0u32
+        };
+        let baseline: u32 = ((next_state <<% num_bits) -% (table_size as u32)) & 0xFFFFu32;
+        table[state_index] = |tables|::FseEntry {
+            symbol: symbol_byte,
+            num_bits: num_bits as u8,
+            baseline: baseline as u16
+        };
+        populate_entries(accuracy_log, table_size, symbols, symbol_next, table, state_index + 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sequence symbol table loaders (Predefined / RLE / FSE / Repeat)
+// ---------------------------------------------------------------------------
+
+public machine load_rle_fse_table(
+    input: @[u8],
+    max_symbol: u32,
+    table: @mutable [|tables|::FseEntry]
+) -> FseTableLoadResult
+    requires table.length >= 1u64
+    reaches none
+{
+    transition input.length == 0u64 {
+        true -> FseTableLoadResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+        false -> store_single(input, max_symbol, table)
+    }
+
+    machine store_single(
+        input: @[u8],
+        max_symbol: u32,
+        table: @mutable [|tables|::FseEntry]
+    ) -> FseTableLoadResult
+        requires input.length > 0u64 && table.length >= 1u64
+        reaches none
+    {
+        let symbol_byte: u8 = input[0u64];
+        transition (symbol_byte as u32) <= max_symbol {
+            false -> FseTableLoadResult::Error { kind: |tables|::ZstdCoreError::InvalidSequenceCode },
+            true -> finish_rle(symbol_byte, table)
+        }
+    }
+
+    machine finish_rle(
+        symbol_byte: u8,
+        table: @mutable [|tables|::FseEntry]
+    ) -> FseTableLoadResult
+        requires table.length >= 1u64
+        reaches none
+    {
+        table[0u64] = |tables|::FseEntry { symbol: symbol_byte, num_bits: 0u8, baseline: 0u16 };
+        FseTableLoadResult::Ok { accuracy_log: 0u32, bytes_consumed: 1u64 }
+    }
+}
+
+public machine load_compressed_fse_table(
+    input: @[u8],
+    max_symbol: u64,
+    max_log: u32,
+    table: @mutable [|tables|::FseEntry]
+) -> FseTableLoadResult
+    requires max_symbol < 64u64 && max_log >= 5u32 && max_log <= 9u32
+    reaches none
+{
+    mutable norm: [i16; 64];
+    let ncount_res: FseNCountResult = decode_fse_ncount(input, max_symbol, max_log, @mutable norm);
+    transition ncount_res {
+        FseNCountResult::Error { kind } -> FseTableLoadResult::Error { kind: kind },
+        FseNCountResult::Ok { accuracy_log, symbol_count, bytes_consumed } -> finish_build(@norm, accuracy_log, symbol_count, bytes_consumed, table)
+    }
+
+    machine finish_build(
+        norm: @[i16; 64],
+        accuracy_log: u32,
+        symbol_count: u64,
+        bytes_consumed: u64,
+        table: @mutable [|tables|::FseEntry]
+    ) -> FseTableLoadResult
+        reaches none
+    {
+        transition (symbol_count <= 64u64) && (accuracy_log <= 9u32) {
+            false -> FseTableLoadResult::Error { kind: |tables|::ZstdCoreError::CorruptFseTable },
+            true -> run_build(norm, accuracy_log, symbol_count, bytes_consumed, table)
+        }
+    }
+
+    machine run_build(
+        norm: @[i16; 64],
+        accuracy_log: u32,
+        symbol_count: u64,
+        bytes_consumed: u64,
+        table: @mutable [|tables|::FseEntry]
+    ) -> FseTableLoadResult
+        requires symbol_count <= 64u64 && accuracy_log <= 9u32
+        reaches none
+    {
+        let built: bool8 = build_fse_table(norm, symbol_count, accuracy_log, table);
+        transition built {
+            false -> FseTableLoadResult::Error { kind: |tables|::ZstdCoreError::CorruptFseTable },
+            true -> FseTableLoadResult::Ok { accuracy_log: accuracy_log, bytes_consumed: bytes_consumed }
+        }
+    }
+}
+
+public machine load_predefined_ll(
+    table: @mutable [|tables|::FseEntry]
+) -> FseTableLoadResult
+    reaches none
+{
+    mutable norm: [i16; 64];
+    fill_ll(@mutable norm, 0u64);
+    let built: bool8 = build_fse_table(@norm, |tables|::ZSTD_LL_SYMBOL_COUNT, |tables|::ZSTD_LL_PREDEFINED_LOG, table);
+    transition built {
+        false -> FseTableLoadResult::Error { kind: |tables|::ZstdCoreError::CorruptFseTable },
+        true -> FseTableLoadResult::Ok {
+                accuracy_log: |tables|::ZSTD_LL_PREDEFINED_LOG,
+                bytes_consumed: 0u64
+            }
+    }
+
+    machine fill_ll(
+        norm: @mutable [i16; 64],
+        index: u64
+    )
+        requires index <= |tables|::ZSTD_LL_SYMBOL_COUNT
+        terminates by |tables|::ZSTD_LL_SYMBOL_COUNT - index
+        reaches none
+    {
+        transition index < |tables|::ZSTD_LL_SYMBOL_COUNT {
+            false -> {},
+            true -> write_ll(norm, index)
+        }
+    }
+
+    machine write_ll(
+        norm: @mutable [i16; 64],
+        index: u64
+    )
+        requires index < |tables|::ZSTD_LL_SYMBOL_COUNT
+        terminates by |tables|::ZSTD_LL_SYMBOL_COUNT - index
+        reaches none
+    {
+        norm[index] = |tables|::ll_predefined_norm(index);
+        fill_ll(norm, index + 1u64);
+    }
+}
+
+public machine load_predefined_of(
+    table: @mutable [|tables|::FseEntry]
+) -> FseTableLoadResult
+    reaches none
+{
+    mutable norm: [i16; 64];
+    fill_of(@mutable norm, 0u64);
+    let built: bool8 = build_fse_table(@norm, |tables|::ZSTD_OF_PREDEFINED_SYMBOL_COUNT, |tables|::ZSTD_OF_PREDEFINED_LOG, table);
+    transition built {
+        false -> FseTableLoadResult::Error { kind: |tables|::ZstdCoreError::CorruptFseTable },
+        true -> FseTableLoadResult::Ok {
+                accuracy_log: |tables|::ZSTD_OF_PREDEFINED_LOG,
+                bytes_consumed: 0u64
+            }
+    }
+
+    machine fill_of(
+        norm: @mutable [i16; 64],
+        index: u64
+    )
+        requires index <= |tables|::ZSTD_OF_PREDEFINED_SYMBOL_COUNT
+        terminates by |tables|::ZSTD_OF_PREDEFINED_SYMBOL_COUNT - index
+        reaches none
+    {
+        transition index < |tables|::ZSTD_OF_PREDEFINED_SYMBOL_COUNT {
+            false -> {},
+            true -> write_of(norm, index)
+        }
+    }
+
+    machine write_of(
+        norm: @mutable [i16; 64],
+        index: u64
+    )
+        requires index < |tables|::ZSTD_OF_PREDEFINED_SYMBOL_COUNT
+        terminates by |tables|::ZSTD_OF_PREDEFINED_SYMBOL_COUNT - index
+        reaches none
+    {
+        norm[index] = |tables|::of_predefined_norm(index);
+        fill_of(norm, index + 1u64);
+    }
+}
+
+public machine load_predefined_ml(
+    table: @mutable [|tables|::FseEntry]
+) -> FseTableLoadResult
+    reaches none
+{
+    mutable norm: [i16; 64];
+    fill_ml(@mutable norm, 0u64);
+    let built: bool8 = build_fse_table(@norm, |tables|::ZSTD_ML_SYMBOL_COUNT, |tables|::ZSTD_ML_PREDEFINED_LOG, table);
+    transition built {
+        false -> FseTableLoadResult::Error { kind: |tables|::ZstdCoreError::CorruptFseTable },
+        true -> FseTableLoadResult::Ok {
+                accuracy_log: |tables|::ZSTD_ML_PREDEFINED_LOG,
+                bytes_consumed: 0u64
+            }
+    }
+
+    machine fill_ml(
+        norm: @mutable [i16; 64],
+        index: u64
+    )
+        requires index <= |tables|::ZSTD_ML_SYMBOL_COUNT
+        terminates by |tables|::ZSTD_ML_SYMBOL_COUNT - index
+        reaches none
+    {
+        transition index < |tables|::ZSTD_ML_SYMBOL_COUNT {
+            false -> {},
+            true -> write_ml(norm, index)
+        }
+    }
+
+    machine write_ml(
+        norm: @mutable [i16; 64],
+        index: u64
+    )
+        requires index < |tables|::ZSTD_ML_SYMBOL_COUNT
+        terminates by |tables|::ZSTD_ML_SYMBOL_COUNT - index
+        reaches none
+    {
+        norm[index] = |tables|::ml_predefined_norm(index);
+        fill_ml(norm, index + 1u64);
+    }
+}

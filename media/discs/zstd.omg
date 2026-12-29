@@ -1,0 +1,870 @@
+// Pure-Omega, statically crash-free (`reaches none`) RFC 8878 Zstandard frame
+// decompressor -- entry point and frame/block orchestrator.
+//
+// Pipeline modules:
+//   - `zstd/tables.omg`    -- predefined FSE distributions, code tables, XXH64, shared state
+//   - `zstd/fse.omg`       -- forward/reverse bitstreams, FSE NCount parser & DTable builders
+//   - `zstd/huffman.omg`   -- Huffman weight decoding, canonical DTable, 1/4-stream literals
+//   - `zstd/sequences.omg` -- sequence FSE modes, repeat-offset state machine, window copy
+//   - `zstd.omg` (here)    -- frame header parser, block loop, XXH64 verify, public API
+//
+// Zero dynamic heap allocation: callers provide `output`, `literals_scratch`
+// (up to 128 KiB for compressed blocks), and a reusable `ZstdDecoderState`.
+
+use iso.omg;
+use zstd/tables.omg;
+use zstd/huffman.omg;
+use zstd/sequences.omg;
+
+public const ZSTD_FRAME_MAGIC: u32 = |tables|::ZSTD_FRAME_MAGIC;
+public const ZSTD_SKIPPABLE_MAGIC_MASK: u32 = |tables|::ZSTD_SKIPPABLE_MAGIC_MASK;
+public const ZSTD_SKIPPABLE_MAGIC_BASE: u32 = |tables|::ZSTD_SKIPPABLE_MAGIC_BASE;
+
+public const ZSTD_MAX_BLOCK_SIZE: u64 = |tables|::ZSTD_MAX_BLOCK_SIZE;
+public const ZSTD_MAX_HUFFMAN_LOG: u32 = |tables|::ZSTD_MAX_HUFFMAN_LOG;
+public const ZSTD_HUFFMAN_TABLE_SIZE: u64 = |tables|::ZSTD_HUFFMAN_TABLE_SIZE;
+public const ZSTD_MAX_LL_LOG: u32 = |tables|::ZSTD_MAX_LL_LOG;
+public const ZSTD_MAX_OF_LOG: u32 = |tables|::ZSTD_MAX_OF_LOG;
+public const ZSTD_MAX_ML_LOG: u32 = |tables|::ZSTD_MAX_ML_LOG;
+public const ZSTD_MAX_WEIGHT_FSE_LOG: u32 = |tables|::ZSTD_MAX_WEIGHT_FSE_LOG;
+
+public data ZstdError [copy] {
+    case TruncatedInput;
+    case InvalidMagic;
+    case ReservedBitSet;
+    case UnsupportedDictionary;
+    case OutputBufferTooSmall;
+    case LiteralsScratchTooSmall;
+    case InvalidBlockType;
+    case InvalidLiteralsHeader;
+    case CorruptHuffmanTree;
+    case MissingPreviousHuffmanTable;
+    case InvalidHuffmanStream;
+    case InvalidSequenceModes;
+    case MissingPreviousFseTable;
+    case CorruptFseHeader;
+    case CorruptFseTable;
+    case InvalidSequenceCode;
+    case CorruptBitstream;
+    case InvalidOffset;
+    case LiteralUnderflow;
+    case ContentSizeMismatch;
+    case ChecksumMismatch;
+}
+
+public data ZstdDecompressResult [copy] {
+    case Ok(bytes_written: u64, bytes_consumed: u64);
+    case Error(kind: ZstdError);
+}
+
+public data FseEntry = |tables|::FseEntry;
+public data HuffmanEntry = |tables|::HuffmanEntry;
+public data ZstdDecoderState = |tables|::ZstdDecoderState;
+
+public machine create_zstd_decoder_state(
+) -> ZstdDecoderState
+    reaches none
+{
+    |tables|::ZstdDecoderState { .. }
+}
+
+machine map_core_error(
+    kind: |tables|::ZstdCoreError
+) -> ZstdError
+    reaches none
+{
+    transition kind {
+        |tables|::ZstdCoreError::TruncatedInput -> ZstdError::TruncatedInput,
+        |tables|::ZstdCoreError::InvalidMagic -> ZstdError::InvalidMagic,
+        |tables|::ZstdCoreError::ReservedBitSet -> ZstdError::ReservedBitSet,
+        |tables|::ZstdCoreError::UnsupportedDictionary -> ZstdError::UnsupportedDictionary,
+        |tables|::ZstdCoreError::OutputBufferTooSmall -> ZstdError::OutputBufferTooSmall,
+        |tables|::ZstdCoreError::LiteralsScratchTooSmall -> ZstdError::LiteralsScratchTooSmall,
+        |tables|::ZstdCoreError::InvalidBlockType -> ZstdError::InvalidBlockType,
+        |tables|::ZstdCoreError::InvalidLiteralsHeader -> ZstdError::InvalidLiteralsHeader,
+        |tables|::ZstdCoreError::CorruptHuffmanTree -> ZstdError::CorruptHuffmanTree,
+        |tables|::ZstdCoreError::MissingPreviousHuffmanTable -> ZstdError::MissingPreviousHuffmanTable,
+        |tables|::ZstdCoreError::InvalidHuffmanStream -> ZstdError::InvalidHuffmanStream,
+        |tables|::ZstdCoreError::InvalidSequenceModes -> ZstdError::InvalidSequenceModes,
+        |tables|::ZstdCoreError::MissingPreviousFseTable -> ZstdError::MissingPreviousFseTable,
+        |tables|::ZstdCoreError::CorruptFseHeader -> ZstdError::CorruptFseHeader,
+        |tables|::ZstdCoreError::CorruptFseTable -> ZstdError::CorruptFseTable,
+        |tables|::ZstdCoreError::InvalidSequenceCode -> ZstdError::InvalidSequenceCode,
+        |tables|::ZstdCoreError::CorruptBitstream -> ZstdError::CorruptBitstream,
+        |tables|::ZstdCoreError::InvalidOffset -> ZstdError::InvalidOffset,
+        |tables|::ZstdCoreError::LiteralUnderflow -> ZstdError::LiteralUnderflow,
+        |tables|::ZstdCoreError::ContentSizeMismatch -> ZstdError::ContentSizeMismatch,
+        |tables|::ZstdCoreError::ChecksumMismatch -> ZstdError::ChecksumMismatch
+    }
+}
+
+machine reset_frame_state(
+    state: @mutable ZstdDecoderState
+)
+    reaches none
+{
+    state.has_huffman = false;
+    state.huffman_max_bits = 0u32;
+    state.has_ll = false;
+    state.ll_log = 0u32;
+    state.has_of = false;
+    state.of_log = 0u32;
+    state.has_ml = false;
+    state.ml_log = 0u32;
+    state.repeat_offsets[0u64] = 1u32;
+    state.repeat_offsets[1u64] = 4u32;
+    state.repeat_offsets[2u64] = 8u32;
+}
+
+data FrameHeader [copy] {
+    header_bytes: u64;
+    has_content_size: bool8;
+    content_size: u64;
+    has_checksum: bool8;
+    window_size: u64;
+}
+
+data FrameHeaderResult [copy] {
+    case Ok(header: FrameHeader);
+    case Error(kind: ZstdError);
+}
+
+data BlockDecodeResult [copy] {
+    case Ok(next_input_pos: u64, next_output_pos: u64, last_block: bool8);
+    case Error(kind: ZstdError);
+}
+
+// ---------------------------------------------------------------------------
+// Frame header parser, block decoder, and public entry points
+// ---------------------------------------------------------------------------
+
+machine parse_frame_header(
+    input: @[u8]
+) -> FrameHeaderResult
+    reaches none
+{
+    transition input.length >= 5u64 {
+        false -> FrameHeaderResult::Error { kind: ZstdError::TruncatedInput },
+        true -> inspect_descriptor(input)
+    }
+
+    machine inspect_descriptor(
+        input: @[u8]
+    ) -> FrameHeaderResult
+        requires input.length >= 5u64
+        reaches none
+    {
+        let magic: u32 = |iso|::read_le_u32(input, 0u64);
+        let fhd: u8 = input[4u64];
+        let reserved_bit: u8 = (fhd >> 3u8) & 1u8;
+        transition magic == ZSTD_FRAME_MAGIC {
+            false -> FrameHeaderResult::Error { kind: ZstdError::InvalidMagic },
+            true -> check_reserved(input, fhd, reserved_bit)
+        }
+    }
+
+    machine check_reserved(
+        input: @[u8],
+        fhd: u8,
+        reserved_bit: u8
+    ) -> FrameHeaderResult
+        requires input.length >= 5u64
+        reaches none
+    {
+        transition reserved_bit == 0u8 {
+            false -> FrameHeaderResult::Error { kind: ZstdError::ReservedBitSet },
+            true -> parse_optional_fields(input, fhd)
+        }
+    }
+
+    machine parse_optional_fields(
+        input: @[u8],
+        fhd: u8
+    ) -> FrameHeaderResult
+        requires input.length >= 5u64
+        reaches none
+    {
+        let fcs_flag: u8 = (fhd >> 6u8) & 3u8;
+        let single_segment: bool8 = ((fhd >> 5u8) & 1u8) != 0u8;
+        let has_checksum: bool8 = ((fhd >> 2u8) & 1u8) != 0u8;
+        let dict_id_flag: u8 = fhd & 3u8;
+        let window_bytes: u64 = match single_segment {
+            true -> 0u64,
+            false -> 1u64
+        };
+        let dict_bytes: u64 = match dict_id_flag {
+            0u8 -> 0u64,
+            1u8 -> 1u64,
+            2u8 -> 2u64,
+            _ -> 4u64
+        };
+        let fcs_bytes: u64 = match fcs_flag {
+            0u8 ->
+                match single_segment {
+                    true -> 1u64,
+                    false -> 0u64
+                },
+            1u8 -> 2u64,
+            2u8 -> 4u64,
+            _ -> 8u64
+        };
+        let total_header: u64 = 5u64 + window_bytes + dict_bytes + fcs_bytes;
+        transition total_header <= input.length {
+            false -> FrameHeaderResult::Error { kind: ZstdError::TruncatedInput },
+            true -> decode_fields(input, single_segment, has_checksum, dict_bytes, fcs_flag, fcs_bytes, window_bytes, total_header)
+        }
+    }
+
+    machine decode_fields(
+        input: @[u8],
+        single_segment: bool8,
+        has_checksum: bool8,
+        dict_bytes: u64,
+        fcs_flag: u8,
+        fcs_bytes: u64,
+        window_bytes: u64,
+        total_header: u64
+    ) -> FrameHeaderResult
+        requires total_header <= input.length && total_header >= 5u64 && window_bytes <= 1u64 && dict_bytes <= 4u64
+        reaches none
+    {
+        let dict_offset: u64 = 5u64 + window_bytes;
+        let dict_id: u32 = match dict_bytes {
+            0u64 -> 0u32,
+            1u64 -> load_byte_u32(input, dict_offset),
+            2u64 -> |iso|::read_le_u16(input, dict_offset) as u32,
+            _ -> |iso|::read_le_u32(input, dict_offset)
+        };
+        transition dict_id == 0u32 {
+            false -> FrameHeaderResult::Error { kind: ZstdError::UnsupportedDictionary },
+            true -> finish_header(input, single_segment, has_checksum, fcs_flag, fcs_bytes, dict_offset + dict_bytes, total_header)
+        }
+    }
+
+    machine load_byte_u32(
+        input: @[u8],
+        offset: u64
+    ) -> u32
+        ensures result <= 255u32
+        reaches none
+    {
+        transition offset < input.length {
+            false -> 0u32,
+            true -> load_it(input, offset)
+        }
+
+        machine load_it(
+            input: @[u8],
+            offset: u64
+        ) -> u32
+            requires offset < input.length
+            ensures result <= 255u32
+            reaches none
+        {
+            input[offset] as u32
+        }
+    }
+
+    machine finish_header(
+        input: @[u8],
+        single_segment: bool8,
+        has_checksum: bool8,
+        fcs_flag: u8,
+        fcs_bytes: u64,
+        fcs_offset: u64,
+        total_header: u64
+    ) -> FrameHeaderResult
+        requires total_header <= input.length && total_header >= 5u64
+        reaches none
+    {
+        let content_size: u64 = match fcs_bytes {
+            0u64 -> 0u64,
+            1u64 -> load_byte_u32(input, fcs_offset) as u64,
+            2u64 -> (|iso|::read_le_u16(input, fcs_offset) as u64) +% 256u64,
+            4u64 -> |iso|::read_le_u32(input, fcs_offset) as u64,
+            _ -> |iso|::read_le_u64(input, fcs_offset)
+        };
+        let window_size: u64 = match single_segment {
+            true -> content_size,
+            false -> decode_window_descriptor(load_byte_u32(input, 5u64) as u8)
+        };
+        FrameHeaderResult::Ok {
+            header: FrameHeader {
+                header_bytes: total_header,
+                has_content_size: fcs_bytes > 0u64,
+                content_size: content_size,
+                has_checksum: has_checksum,
+                window_size: window_size
+            }
+        }
+    }
+
+    machine decode_window_descriptor(
+        wd: u8
+    ) -> u64
+        reaches none
+    {
+        let exponent: u64 = (wd >> 3u8) as u64;
+        let mantissa: u64 = (wd & 7u8) as u64;
+        let window_log: u64 = 10u64 + exponent;
+        let base: u64 = 1u64 <<% window_log;
+        base +% ((base >> 3u64) *% mantissa)
+    }
+}
+
+machine decode_single_block(
+    input: @[u8],
+    input_pos: u64,
+    output: @mutable [u8],
+    frame_start_output: u64,
+    output_pos: u64,
+    literals_scratch: @mutable [u8],
+    state: @mutable ZstdDecoderState
+) -> BlockDecodeResult
+    requires input_pos <= input.length && frame_start_output <= output_pos && output_pos <= output.length
+    reaches none
+{
+    transition (input.length >= 3u64) && (input_pos <= input.length - 3u64) {
+        false -> BlockDecodeResult::Error { kind: ZstdError::TruncatedInput },
+        true -> parse_block_header(input, input_pos, output, frame_start_output, output_pos, literals_scratch, state)
+    }
+
+    machine parse_block_header(
+        input: @[u8],
+        input_pos: u64,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> BlockDecodeResult
+        requires input.length >= 3u64 && input_pos <= input.length - 3u64 && frame_start_output <= output_pos && output_pos <= output.length
+        reaches none
+    {
+        let b0: u32 = input[input_pos] as u32;
+        let b1: u32 = input[input_pos + 1u64] as u32;
+        let b2: u32 = input[input_pos + 2u64] as u32;
+        let header24: u32 = b0 | (b1 <<% 8u32) | (b2 <<% 16u32);
+        let last_block: bool8 = (header24 & 1u32) != 0u32;
+        let block_type: u32 = (header24 >> 1u32) & 3u32;
+        let block_size: u64 = (header24 >> 3u32) as u64;
+        let payload_pos: u64 = input_pos + 3u64;
+        transition block_type {
+            0u32 -> decode_raw_block(input, payload_pos, block_size, last_block, output, output_pos),
+            1u32 -> decode_rle_block(input, payload_pos, block_size, last_block, output, output_pos),
+            2u32 -> decode_compressed_block(input, payload_pos, block_size, last_block, output, frame_start_output, output_pos, literals_scratch, state),
+            _ -> BlockDecodeResult::Error { kind: ZstdError::InvalidBlockType }
+        }
+    }
+
+    machine decode_raw_block(
+        input: @[u8],
+        payload_pos: u64,
+        block_size: u64,
+        last_block: bool8,
+        output: @mutable [u8],
+        output_pos: u64
+    ) -> BlockDecodeResult
+        requires payload_pos <= input.length && output_pos <= output.length
+        reaches none
+    {
+        let in_ok: bool8 = block_size <= (input.length - payload_pos);
+        let out_ok: bool8 = block_size <= (output.length - output_pos);
+        transition in_ok && out_ok {
+            false -> choose_block_error(in_ok),
+            true -> copy_raw_block(input, payload_pos, block_size, last_block, output, output_pos)
+        }
+    }
+
+    machine choose_block_error(
+        in_ok: bool8
+    ) -> BlockDecodeResult
+        reaches none
+    {
+        transition in_ok {
+            false -> BlockDecodeResult::Error { kind: ZstdError::TruncatedInput },
+            true -> BlockDecodeResult::Error { kind: ZstdError::OutputBufferTooSmall }
+        }
+    }
+
+    machine copy_raw_block(
+        input: @[u8],
+        payload_pos: u64,
+        block_size: u64,
+        last_block: bool8,
+        output: @mutable [u8],
+        output_pos: u64
+    ) -> BlockDecodeResult
+        requires payload_pos <= input.length
+            && block_size <= input.length - payload_pos
+            && output_pos <= output.length
+            && block_size <= output.length - output_pos
+        reaches none
+    {
+        |tables|::copy_bytes_bounded(input, payload_pos, output, output_pos, block_size);
+        BlockDecodeResult::Ok {
+            next_input_pos: payload_pos + block_size,
+            next_output_pos: output_pos + block_size,
+            last_block: last_block
+        }
+    }
+
+    machine decode_rle_block(
+        input: @[u8],
+        payload_pos: u64,
+        block_size: u64,
+        last_block: bool8,
+        output: @mutable [u8],
+        output_pos: u64
+    ) -> BlockDecodeResult
+        requires payload_pos <= input.length && output_pos <= output.length
+        reaches none
+    {
+        let in_ok: bool8 = payload_pos < input.length;
+        let out_ok: bool8 = block_size <= (output.length - output_pos);
+        transition in_ok && out_ok {
+            false -> choose_block_error(in_ok),
+            true -> fill_rle_block(input, payload_pos, block_size, last_block, output, output_pos)
+        }
+    }
+
+    machine fill_rle_block(
+        input: @[u8],
+        payload_pos: u64,
+        block_size: u64,
+        last_block: bool8,
+        output: @mutable [u8],
+        output_pos: u64
+    ) -> BlockDecodeResult
+        requires payload_pos < input.length && output_pos <= output.length && block_size <= output.length - output_pos
+        reaches none
+    {
+        let rle_byte: u8 = input[payload_pos];
+        |tables|::fill_bytes_bounded(output, output_pos, block_size, rle_byte);
+        BlockDecodeResult::Ok {
+            next_input_pos: payload_pos + 1u64,
+            next_output_pos: output_pos + block_size,
+            last_block: last_block
+        }
+    }
+
+    machine decode_compressed_block(
+        input: @[u8],
+        payload_pos: u64,
+        block_size: u64,
+        last_block: bool8,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> BlockDecodeResult
+        requires payload_pos <= input.length && frame_start_output <= output_pos && output_pos <= output.length
+        reaches none
+    {
+        transition (block_size <= ZSTD_MAX_BLOCK_SIZE) && (block_size <= (input.length - payload_pos)) {
+            false -> BlockDecodeResult::Error { kind: ZstdError::TruncatedInput },
+            true -> run_compressed_block(input, payload_pos, block_size, last_block, output, frame_start_output, output_pos, literals_scratch, state)
+        }
+    }
+
+    machine run_compressed_block(
+        input: @[u8],
+        payload_pos: u64,
+        block_size: u64,
+        last_block: bool8,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> BlockDecodeResult
+        requires payload_pos <= input.length && block_size <= input.length - payload_pos && frame_start_output <= output_pos && output_pos <= output.length
+        reaches none
+    {
+        let block_end: u64 = payload_pos + block_size;
+        let block_slice: @[u8] = @input[payload_pos..block_end];
+        let lit_res: |huffman|::LiteralsDecodeResult = |huffman|::decode_literals_section(block_slice, literals_scratch, state);
+        transition lit_res {
+            |huffman|::LiteralsDecodeResult::Error { kind } -> block_error_from_core(kind),
+            |huffman|::LiteralsDecodeResult::Ok { literals_length, bytes_consumed } ->
+                run_sequences(
+                    block_slice,
+                    block_end,
+                    last_block,
+                    literals_length,
+                    bytes_consumed,
+                    literals_scratch,
+                    output,
+                    frame_start_output,
+                    output_pos,
+                    state
+                )
+        }
+    }
+
+    machine run_sequences(
+        block_slice: @[u8],
+        block_end: u64,
+        last_block: bool8,
+        literals_length: u64,
+        lit_bytes_consumed: u64,
+        literals_scratch: @mutable [u8],
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64,
+        state: @mutable ZstdDecoderState
+    ) -> BlockDecodeResult
+        requires frame_start_output <= output_pos && output_pos <= output.length
+        reaches none
+    {
+        let valid_slices: bool8 = (lit_bytes_consumed <= block_slice.length) && (literals_length <= literals_scratch.length);
+        transition valid_slices {
+            false -> BlockDecodeResult::Error { kind: ZstdError::InvalidLiteralsHeader },
+            true ->
+                exec_sequences(
+                    block_slice,
+                    block_end,
+                    last_block,
+                    literals_length,
+                    lit_bytes_consumed,
+                    literals_scratch,
+                    output,
+                    frame_start_output,
+                    output_pos,
+                    state
+                )
+        }
+    }
+
+    machine exec_sequences(
+        block_slice: @[u8],
+        block_end: u64,
+        last_block: bool8,
+        literals_length: u64,
+        lit_bytes_consumed: u64,
+        literals_scratch: @mutable [u8],
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64,
+        state: @mutable ZstdDecoderState
+    ) -> BlockDecodeResult
+        requires lit_bytes_consumed <= block_slice.length
+            && literals_length <= literals_scratch.length
+            && frame_start_output <= output_pos
+            && output_pos <= output.length
+        reaches none
+    {
+        let seq_res: |sequences|::SequenceExecResult = |sequences|::decode_and_execute_sequences(
+            @block_slice[lit_bytes_consumed..block_slice.length],
+            @literals_scratch[0..literals_length],
+            output,
+            frame_start_output,
+            output_pos,
+            state
+        );
+        transition seq_res {
+            |sequences|::SequenceExecResult::Error { kind } -> block_error_from_core(kind),
+            |sequences|::SequenceExecResult::Ok { next_output_pos } ->
+                BlockDecodeResult::Ok {
+                    next_input_pos: block_end,
+                    next_output_pos: next_output_pos,
+                    last_block: last_block
+                }
+        }
+    }
+
+    machine block_error_from_core(
+        kind: |tables|::ZstdCoreError
+    ) -> BlockDecodeResult
+        reaches none
+    {
+        BlockDecodeResult::Error { kind: map_core_error(kind) }
+    }
+}
+
+public machine zstd_decompress_frame(
+    input: @[u8],
+    output: @mutable [u8],
+    literals_scratch: @mutable [u8],
+    state: @mutable ZstdDecoderState
+) -> ZstdDecompressResult
+    reaches none
+{
+    skip_and_decode(input, 0u64, output, 0u64, literals_scratch, state)
+
+    machine skip_and_decode(
+        input: @[u8],
+        input_pos: u64,
+        output: @mutable [u8],
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && output_pos <= output.length
+        terminates by input.length - input_pos
+        reaches none
+    {
+        transition (input.length - input_pos) >= 4u64 {
+            false -> ZstdDecompressResult::Error { kind: ZstdError::TruncatedInput },
+            true -> check_magic(input, input_pos, output, output_pos, literals_scratch, state)
+        }
+    }
+
+    machine check_magic(
+        input: @[u8],
+        input_pos: u64,
+        output: @mutable [u8],
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && (input.length - input_pos) >= 4u64 && output_pos <= output.length
+        terminates by input.length - input_pos
+        reaches none
+    {
+        let magic: u32 = |iso|::read_le_u32(input, input_pos);
+        let is_skippable: bool8 = (magic & ZSTD_SKIPPABLE_MAGIC_MASK) == ZSTD_SKIPPABLE_MAGIC_BASE;
+        transition is_skippable {
+            true -> skip_frame(input, input_pos, output, output_pos, literals_scratch, state),
+            false -> decode_zstd_frame(input, input_pos, output, output_pos, literals_scratch, state)
+        }
+    }
+
+    machine skip_frame(
+        input: @[u8],
+        input_pos: u64,
+        output: @mutable [u8],
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && output_pos <= output.length
+        terminates by input.length - input_pos
+        reaches none
+    {
+        transition (input.length >= 8u64) && (input_pos <= input.length - 8u64) {
+            false -> ZstdDecompressResult::Error { kind: ZstdError::TruncatedInput },
+            true -> advance_skippable(input, input_pos, output, output_pos, literals_scratch, state)
+        }
+    }
+
+    machine advance_skippable(
+        input: @[u8],
+        input_pos: u64,
+        output: @mutable [u8],
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> ZstdDecompressResult
+        requires input.length >= 8u64 && input_pos <= input.length - 8u64 && output_pos <= output.length
+        terminates by input.length - input_pos
+        reaches none
+    {
+        let payload_len: u64 = |iso|::read_le_u32(input, input_pos + 4u64) as u64;
+        let skip_total: u64 = 8u64 +% payload_len;
+        let valid_skip: bool8 = (skip_total >= 8u64) && (skip_total <= (input.length - input_pos));
+        transition valid_skip {
+            false -> ZstdDecompressResult::Error { kind: ZstdError::TruncatedInput },
+            true -> skip_and_decode(input, input_pos + skip_total, output, output_pos, literals_scratch, state)
+        }
+    }
+
+    machine decode_zstd_frame(
+        input: @[u8],
+        input_pos: u64,
+        output: @mutable [u8],
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && output_pos <= output.length
+        reaches none
+    {
+        reset_frame_state(state);
+        let header_res: FrameHeaderResult = parse_frame_header(@input[input_pos..input.length]);
+        transition header_res {
+            FrameHeaderResult::Error { kind } -> ZstdDecompressResult::Error { kind: kind },
+            FrameHeaderResult::Ok { header } -> start_blocks(input, input_pos, header, output, output_pos, literals_scratch, state)
+        }
+    }
+
+    machine start_blocks(
+        input: @[u8],
+        input_pos: u64,
+        header: FrameHeader,
+        output: @mutable [u8],
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && output_pos <= output.length
+        reaches none
+    {
+        let header_ok: bool8 = header.header_bytes <= (input.length - input_pos);
+        let size_ok: bool8 = !header.has_content_size || (header.content_size <= (output.length - output_pos));
+        transition header_ok && size_ok {
+            false -> choose_header_error(header_ok),
+            true -> block_loop(input, input_pos + header.header_bytes, header, output, output_pos, output_pos, literals_scratch, state)
+        }
+    }
+
+    machine choose_header_error(
+        header_ok: bool8
+    ) -> ZstdDecompressResult
+        reaches none
+    {
+        transition header_ok {
+            false -> ZstdDecompressResult::Error { kind: ZstdError::TruncatedInput },
+            true -> ZstdDecompressResult::Error { kind: ZstdError::OutputBufferTooSmall }
+        }
+    }
+
+    machine block_loop(
+        input: @[u8],
+        input_pos: u64,
+        header: FrameHeader,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && frame_start_output <= output_pos && output_pos <= output.length
+        terminates by input.length - input_pos
+        reaches none
+    {
+        let block_res: BlockDecodeResult = decode_single_block(input, input_pos, output, frame_start_output, output_pos, literals_scratch, state);
+        transition block_res {
+            BlockDecodeResult::Error { kind } -> ZstdDecompressResult::Error { kind: kind },
+            BlockDecodeResult::Ok { next_input_pos, next_output_pos, last_block } ->
+                after_block(input, input_pos, next_input_pos, header, output, frame_start_output, next_output_pos, last_block, literals_scratch, state)
+        }
+    }
+
+    machine after_block(
+        input: @[u8],
+        prev_input_pos: u64,
+        next_input_pos: u64,
+        header: FrameHeader,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        next_output_pos: u64,
+        last_block: bool8,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> ZstdDecompressResult
+        requires prev_input_pos <= input.length
+        terminates by input.length - prev_input_pos
+        reaches none
+    {
+        let progress_ok: bool8 = (next_input_pos > prev_input_pos) && (next_input_pos <= input.length) && (next_output_pos >= frame_start_output)
+            && (next_output_pos <= output.length);
+        transition progress_ok {
+            false -> ZstdDecompressResult::Error { kind: ZstdError::CorruptBitstream },
+            true -> continue_or_finalize(input, next_input_pos, header, output, frame_start_output, next_output_pos, last_block, literals_scratch, state)
+        }
+    }
+
+    machine continue_or_finalize(
+        input: @[u8],
+        next_input_pos: u64,
+        header: FrameHeader,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        next_output_pos: u64,
+        last_block: bool8,
+        literals_scratch: @mutable [u8],
+        state: @mutable ZstdDecoderState
+    ) -> ZstdDecompressResult
+        requires next_input_pos <= input.length && frame_start_output <= next_output_pos && next_output_pos <= output.length
+        terminates by input.length - next_input_pos
+        reaches none
+    {
+        transition last_block {
+            false -> block_loop(input, next_input_pos, header, output, frame_start_output, next_output_pos, literals_scratch, state),
+            true -> finalize_frame(input, next_input_pos, header, output, frame_start_output, next_output_pos)
+        }
+    }
+
+    machine finalize_frame(
+        input: @[u8],
+        input_pos: u64,
+        header: FrameHeader,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && frame_start_output <= output_pos && output_pos <= output.length
+        reaches none
+    {
+        let produced: u64 = output_pos - frame_start_output;
+        let size_matches: bool8 = !header.has_content_size || (produced == header.content_size);
+        transition size_matches {
+            false -> ZstdDecompressResult::Error { kind: ZstdError::ContentSizeMismatch },
+            true -> verify_checksum(input, input_pos, header.has_checksum, output, frame_start_output, output_pos)
+        }
+    }
+
+    machine verify_checksum(
+        input: @[u8],
+        input_pos: u64,
+        has_checksum: bool8,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && frame_start_output <= output_pos && output_pos <= output.length
+        reaches none
+    {
+        transition has_checksum {
+            false -> ZstdDecompressResult::Ok { bytes_written: output_pos, bytes_consumed: input_pos },
+            true -> check_xxh64(input, input_pos, output, frame_start_output, output_pos)
+        }
+    }
+
+    machine check_xxh64(
+        input: @[u8],
+        input_pos: u64,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && frame_start_output <= output_pos && output_pos <= output.length
+        reaches none
+    {
+        transition (input.length - input_pos) >= 4u64 {
+            false -> ZstdDecompressResult::Error { kind: ZstdError::TruncatedInput },
+            true -> compare_xxh64(input, input_pos, output, frame_start_output, output_pos)
+        }
+    }
+
+    machine compare_xxh64(
+        input: @[u8],
+        input_pos: u64,
+        output: @mutable [u8],
+        frame_start_output: u64,
+        output_pos: u64
+    ) -> ZstdDecompressResult
+        requires input_pos <= input.length && (input.length - input_pos) >= 4u64 && frame_start_output <= output_pos && output_pos <= output.length
+        reaches none
+    {
+        let expected: u32 = |iso|::read_le_u32(input, input_pos);
+        let computed: u32 = (|tables|::xxh64_seed_zero(@output[frame_start_output..output_pos]) & 0xFFFF_FFFFu64) as u32;
+        transition expected == computed {
+            false -> ZstdDecompressResult::Error { kind: ZstdError::ChecksumMismatch },
+            true -> ZstdDecompressResult::Ok { bytes_written: output_pos, bytes_consumed: input_pos + 4u64 }
+        }
+    }
+}
+
+public machine zstd_decompress(
+    input: @[u8],
+    output: @mutable [u8],
+    literals_scratch: @mutable [u8]
+) -> ZstdDecompressResult
+    reaches none
+{
+    mutable state: ZstdDecoderState = create_zstd_decoder_state();
+    zstd_decompress_frame(input, output, literals_scratch, @mutable state)
+}

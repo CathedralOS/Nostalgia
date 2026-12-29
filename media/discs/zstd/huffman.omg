@@ -1,0 +1,1203 @@
+// RFC 8878 Zstandard Huffman weight decoding (direct 4-bit & FSE-compressed),
+// canonical Huffman DTable construction, and 1-stream / 4-stream / Raw / RLE /
+// Treeless literals section decompression.
+//
+// All routines are statically crash-free (`reaches none`).
+
+use iso.omg;
+use zstd/tables.omg;
+use zstd/fse.omg;
+
+public data LiteralsDecodeResult [copy] {
+    case Ok(literals_length: u64, bytes_consumed: u64);
+    case Error(kind: |tables|::ZstdCoreError);
+}
+
+public data HuffmanTreeResult [copy] {
+    case Ok(bytes_consumed: u64);
+    case Error(kind: |tables|::ZstdCoreError);
+}
+
+// ---------------------------------------------------------------------------
+// Huffman tree description parser, DTable builder, and stream decoder
+// ---------------------------------------------------------------------------
+
+public machine decode_huffman_tree(
+    input: @[u8],
+    state: @mutable |tables|::ZstdDecoderState
+) -> HuffmanTreeResult
+    reaches none
+{
+    transition input.length == 0u64 {
+        true -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+        false -> dispatch_header(input, state)
+    }
+
+    machine dispatch_header(
+        input: @[u8],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires input.length > 0u64
+        reaches none
+    {
+        let header_byte: u8 = input[0u64];
+        mutable weights: [u8; 256];
+        transition header_byte >= 128u8 {
+            true -> parse_direct_weights(input, header_byte, @mutable weights, state),
+            false -> parse_fse_weights(input, header_byte as u64, @mutable weights, state)
+        }
+    }
+
+    machine parse_direct_weights(
+        input: @[u8],
+        header_byte: u8,
+        weights: @mutable [u8; 256],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires input.length > 0u64 && header_byte >= 128u8
+        reaches none
+    {
+        let num_weights: u64 = (header_byte - 127u8) as u64;
+        let payload_bytes: u64 = (num_weights + 1u64) >> 1u64;
+        let total_bytes: u64 = 1u64 + payload_bytes;
+        transition total_bytes <= input.length {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+            true -> unpack_nibbles_and_build(input, num_weights, total_bytes, weights, state)
+        }
+    }
+
+    machine unpack_nibbles_and_build(
+        input: @[u8],
+        num_weights: u64,
+        total_bytes: u64,
+        weights: @mutable [u8; 256],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires num_weights <= 255u64 && total_bytes <= input.length
+        reaches none
+    {
+        unpack_loop(input, num_weights, weights, 0u64);
+        finish_huffman_table(weights, num_weights, total_bytes, state)
+    }
+
+    machine unpack_loop(
+        input: @[u8],
+        num_weights: u64,
+        weights: @mutable [u8; 256],
+        weight_index: u64
+    )
+        requires num_weights <= 255u64 && weight_index <= num_weights
+        terminates by num_weights - weight_index
+        reaches none
+    {
+        transition weight_index < num_weights {
+            false -> {},
+            true -> unpack_one(input, num_weights, weights, weight_index)
+        }
+    }
+
+    machine unpack_one(
+        input: @[u8],
+        num_weights: u64,
+        weights: @mutable [u8; 256],
+        weight_index: u64
+    )
+        requires num_weights <= 255u64 && weight_index < num_weights
+        terminates by num_weights - weight_index
+        reaches none
+    {
+        let byte_offset: u64 = 1u64 + (weight_index >> 1u64);
+        let packed: u8 = read_byte_safe(input, byte_offset);
+        let nibble: u8 = match (weight_index & 1u64) == 0u64 {
+            true -> packed >> 4u8,
+            false -> packed & 0x0Fu8
+        };
+        weights[weight_index] = nibble;
+        unpack_loop(input, num_weights, weights, weight_index + 1u64);
+    }
+
+    machine read_byte_safe(
+        input: @[u8],
+        offset: u64
+    ) -> u8
+        reaches none
+    {
+        transition offset < input.length {
+            false -> 0u8,
+            true -> load_byte(input, offset)
+        }
+
+        machine load_byte(
+            input: @[u8],
+            offset: u64
+        ) -> u8
+            requires offset < input.length
+            reaches none
+        {
+            input[offset]
+        }
+    }
+
+    machine parse_fse_weights(
+        input: @[u8],
+        fse_byte_size: u64,
+        weights: @mutable [u8; 256],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires input.length > 0u64 && fse_byte_size < 128u64
+        reaches none
+    {
+        let total_bytes: u64 = 1u64 + fse_byte_size;
+        transition (fse_byte_size > 0u64) && (total_bytes <= input.length) {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            true -> decode_weight_fse_stream(@input[1..total_bytes], total_bytes, weights, state)
+        }
+    }
+
+    machine decode_weight_fse_stream(
+        fse_payload: @[u8],
+        total_bytes: u64,
+        weights: @mutable [u8; 256],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        reaches none
+    {
+        mutable norm: [i16; 64];
+        let ncount_res: |fse|::FseNCountResult = |fse|::decode_fse_ncount(fse_payload, 12u64, |tables|::ZSTD_MAX_WEIGHT_FSE_LOG, @mutable norm);
+        transition ncount_res {
+            |fse|::FseNCountResult::Error { kind } -> HuffmanTreeResult::Error { kind: kind },
+            |fse|::FseNCountResult::Ok { accuracy_log, symbol_count, bytes_consumed } ->
+                run_two_state_fse(fse_payload, total_bytes, @norm, accuracy_log, symbol_count, bytes_consumed, weights, state)
+        }
+    }
+
+    machine run_two_state_fse(
+        fse_payload: @[u8],
+        total_bytes: u64,
+        norm: @[i16; 64],
+        accuracy_log: u32,
+        symbol_count: u64,
+        header_bytes: u64,
+        weights: @mutable [u8; 256],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        reaches none
+    {
+        let bounds_ok: bool8 = (accuracy_log <= |tables|::ZSTD_MAX_WEIGHT_FSE_LOG) && (symbol_count <= 64u64) && (header_bytes < fse_payload.length);
+        transition bounds_ok {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            true -> build_and_decode_weights(fse_payload, total_bytes, norm, accuracy_log, symbol_count, header_bytes, weights, state)
+        }
+    }
+
+    machine build_and_decode_weights(
+        fse_payload: @[u8],
+        total_bytes: u64,
+        norm: @[i16; 64],
+        accuracy_log: u32,
+        symbol_count: u64,
+        header_bytes: u64,
+        weights: @mutable [u8; 256],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires accuracy_log <= |tables|::ZSTD_MAX_WEIGHT_FSE_LOG && symbol_count <= 64u64 && header_bytes < fse_payload.length
+        reaches none
+    {
+        mutable weight_fse: [|tables|::FseEntry; 64];
+        let built: bool8 = |fse|::build_fse_table(norm, symbol_count, accuracy_log, @mutable weight_fse[..]);
+        let bitstream: @[u8] = @fse_payload[header_bytes..fse_payload.length];
+        let init_res: |fse|::ReverseBitInitResult = |fse|::init_reverse_bit_reader(bitstream);
+        transition built {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            true -> start_interleaved(init_res, bitstream, total_bytes, @weight_fse, accuracy_log, weights, state)
+        }
+    }
+
+    machine start_interleaved(
+        init_res: |fse|::ReverseBitInitResult,
+        bitstream: @[u8],
+        total_bytes: u64,
+        weight_fse: @[|tables|::FseEntry; 64],
+        accuracy_log: u32,
+        weights: @mutable [u8; 256],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires accuracy_log <= |tables|::ZSTD_MAX_WEIGHT_FSE_LOG
+        reaches none
+    {
+        transition init_res {
+            |fse|::ReverseBitInitResult::Invalid -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            |fse|::ReverseBitInitResult::Ok { reader } -> init_two_states(reader, bitstream, total_bytes, weight_fse, accuracy_log, weights, state)
+        }
+    }
+
+    machine init_two_states(
+        reader_value: |fse|::ReverseBitReader,
+        bitstream: @[u8],
+        total_bytes: u64,
+        weight_fse: @[|tables|::FseEntry; 64],
+        accuracy_log: u32,
+        weights: @mutable [u8; 256],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires accuracy_log <= |tables|::ZSTD_MAX_WEIGHT_FSE_LOG
+        reaches none
+    {
+        mutable reader: |fse|::ReverseBitReader = reader_value;
+        let state1_res: |fse|::ReadBitsResult = |fse|::rev_read_bits(@mutable reader, bitstream, accuracy_log);
+        let state2_res: |fse|::ReadBitsResult = |fse|::rev_read_bits(@mutable reader, bitstream, accuracy_log);
+        transition state1_res.ok && state2_res.ok {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            true -> interleaved_step1(@mutable reader, bitstream, total_bytes, weight_fse, state1_res.value, state2_res.value, weights, 0u64, state)
+        }
+    }
+
+    machine interleaved_step1(
+        reader: @mutable |fse|::ReverseBitReader,
+        bitstream: @[u8],
+        total_bytes: u64,
+        weight_fse: @[|tables|::FseEntry; 64],
+        state1: u32,
+        state2: u32,
+        weights: @mutable [u8; 256],
+        count: u64,
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires count <= 255u64
+        terminates by 255u64 - count
+        reaches none
+    {
+        transition count < 253u64 {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            true -> emit_state1(reader, bitstream, total_bytes, weight_fse, state1, state2, weights, count, state)
+        }
+    }
+
+    machine emit_state1(
+        reader: @mutable |fse|::ReverseBitReader,
+        bitstream: @[u8],
+        total_bytes: u64,
+        weight_fse: @[|tables|::FseEntry; 64],
+        state1: u32,
+        state2: u32,
+        weights: @mutable [u8; 256],
+        count: u64,
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires count < 253u64
+        terminates by 255u64 - count
+        reaches none
+    {
+        let entry1: |tables|::FseEntry = weight_fse[(state1 & 0x3Fu32) as u64];
+        weights[count] = entry1.symbol;
+        let bits1: u32 = entry1.num_bits as u32;
+        let can_update1: bool8 = (bits1 <= 32u32) && ((bits1 as u64) <= reader.bits_remaining);
+        transition can_update1 {
+            false -> finish_with_other(weight_fse, state2, weights, count + 1u64, total_bytes, state),
+            true -> update_state1_and_emit2(reader, bitstream, total_bytes, weight_fse, entry1, bits1, state2, weights, count + 1u64, state)
+        }
+    }
+
+    machine update_state1_and_emit2(
+        reader: @mutable |fse|::ReverseBitReader,
+        bitstream: @[u8],
+        total_bytes: u64,
+        weight_fse: @[|tables|::FseEntry; 64],
+        entry1: |tables|::FseEntry,
+        bits1: u32,
+        state2: u32,
+        weights: @mutable [u8; 256],
+        count: u64,
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires bits1 <= 32u32 && count < 254u64
+        terminates by 255u64 - count
+        reaches none
+    {
+        let add1: |fse|::ReadBitsResult = |fse|::rev_read_bits(reader, bitstream, bits1);
+        let next_state1: u32 = (entry1.baseline as u32) +% add1.value;
+        let entry2: |tables|::FseEntry = weight_fse[(state2 & 0x3Fu32) as u64];
+        weights[count] = entry2.symbol;
+        let bits2: u32 = entry2.num_bits as u32;
+        let can_update2: bool8 = add1.ok && (bits2 <= 32u32) && ((bits2 as u64) <= reader.bits_remaining);
+        transition can_update2 {
+            false -> finish_with_other(weight_fse, next_state1, weights, count + 1u64, total_bytes, state),
+            true -> update_state2_and_loop(reader, bitstream, total_bytes, weight_fse, next_state1, entry2, bits2, weights, count + 1u64, state)
+        }
+    }
+
+    machine update_state2_and_loop(
+        reader: @mutable |fse|::ReverseBitReader,
+        bitstream: @[u8],
+        total_bytes: u64,
+        weight_fse: @[|tables|::FseEntry; 64],
+        next_state1: u32,
+        entry2: |tables|::FseEntry,
+        bits2: u32,
+        weights: @mutable [u8; 256],
+        count: u64,
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires bits2 <= 32u32 && count <= 255u64
+        terminates by 255u64 - count
+        reaches none
+    {
+        let add2: |fse|::ReadBitsResult = |fse|::rev_read_bits(reader, bitstream, bits2);
+        let next_state2: u32 = (entry2.baseline as u32) +% add2.value;
+        transition add2.ok {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            true -> interleaved_step1(reader, bitstream, total_bytes, weight_fse, next_state1, next_state2, weights, count, state)
+        }
+    }
+
+    machine finish_with_other(
+        weight_fse: @[|tables|::FseEntry; 64],
+        other_state: u32,
+        weights: @mutable [u8; 256],
+        count: u64,
+        total_bytes: u64,
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires count < 255u64
+        reaches none
+    {
+        let other_entry: |tables|::FseEntry = weight_fse[(other_state & 0x3Fu32) as u64];
+        weights[count] = other_entry.symbol;
+        finish_huffman_table(weights, count + 1u64, total_bytes, state)
+    }
+
+    machine finish_huffman_table(
+        weights: @mutable [u8; 256],
+        explicit_count: u64,
+        total_bytes: u64,
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires explicit_count <= 255u64
+        reaches none
+    {
+        let weight_sum: u32 = sum_weight_powers(@weights[..], explicit_count, 0u64, 0u32);
+        let valid_sum: bool8 = (explicit_count > 0u64) && (weight_sum > 0u32) && (weight_sum < 2048u32);
+        transition valid_sum {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            true -> compute_last_weight_and_build(weights, explicit_count, weight_sum, total_bytes, state)
+        }
+    }
+
+    machine sum_weight_powers(
+        weights: @[u8],
+        count: u64,
+        index: u64,
+        accumulator: u32
+    ) -> u32
+        requires count <= weights.length && index <= count
+        terminates by count - index
+        reaches none
+    {
+        transition index < count {
+            false -> accumulator,
+            true -> add_power(weights, count, index, accumulator)
+        }
+    }
+
+    machine add_power(
+        weights: @[u8],
+        count: u64,
+        index: u64,
+        accumulator: u32
+    ) -> u32
+        requires count <= weights.length && index < count
+        terminates by count - index
+        reaches none
+    {
+        let weight_value: u32 = weights[index] as u32;
+        transition weight_value > |tables|::ZSTD_MAX_HUFFMAN_LOG {
+            true -> 0xFFFFu32,
+            false -> accumulate_power(weights, count, index, accumulator, weight_value)
+        }
+    }
+
+    machine accumulate_power(
+        weights: @[u8],
+        count: u64,
+        index: u64,
+        accumulator: u32,
+        weight_value: u32
+    ) -> u32
+        requires count <= weights.length && index < count && weight_value <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+        terminates by count - index
+        reaches none
+    {
+        let power: u32 = match weight_value == 0u32 {
+            true -> 0u32,
+            false -> 1u32 << (weight_value - 1u32)
+        };
+        sum_weight_powers(weights, count, index + 1u64, accumulator +% power)
+    }
+
+    machine compute_last_weight_and_build(
+        weights: @mutable [u8; 256],
+        explicit_count: u64,
+        weight_sum: u32,
+        total_bytes: u64,
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires explicit_count <= 255u64 && weight_sum > 0u32 && weight_sum < 2048u32
+        reaches none
+    {
+        let max_bits: u32 = |tables|::highest_bit_u32(weight_sum) + 1u32;
+        let valid_max: bool8 = (max_bits > 0u32) && (max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG);
+        transition valid_max {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            true -> finish_table_entries(weights, explicit_count, weight_sum, max_bits, total_bytes, state)
+        }
+    }
+
+    machine finish_table_entries(
+        weights: @mutable [u8; 256],
+        explicit_count: u64,
+        weight_sum: u32,
+        max_bits: u32,
+        total_bytes: u64,
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires explicit_count <= 255u64 && max_bits > 0u32 && max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+        reaches none
+    {
+        let total_power: u32 = 1u32 << max_bits;
+        let leftover: u32 = total_power -% weight_sum;
+        let is_power_of_two: bool8 = (leftover > 0u32) && ((leftover & (leftover - 1u32)) == 0u32);
+        transition is_power_of_two {
+            false -> HuffmanTreeResult::Error { kind: |tables|::ZstdCoreError::CorruptHuffmanTree },
+            true -> populate_huffman_dtable(weights, explicit_count, leftover, max_bits, total_bytes, state)
+        }
+    }
+
+    machine populate_huffman_dtable(
+        weights: @mutable [u8; 256],
+        explicit_count: u64,
+        leftover: u32,
+        max_bits: u32,
+        total_bytes: u64,
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> HuffmanTreeResult
+        requires explicit_count <= 255u64 && leftover > 0u32 && max_bits > 0u32 && max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+        reaches none
+    {
+        let last_weight: u32 = (|tables|::highest_bit_u32(leftover) + 1u32) & 0xFFu32;
+        weights[explicit_count] = last_weight as u8;
+        let symbol_count: u64 = explicit_count + 1u64;
+        mutable rank_count: [u32; 16];
+        count_ranks(@weights[..], symbol_count, @mutable rank_count, 0u64);
+        mutable rank_start: [u32; 16];
+        compute_rank_starts(@rank_count, @mutable rank_start, 1u64, 0u32);
+        fill_dtable(@weights[..], symbol_count, max_bits, @mutable rank_start, state, 0u64);
+        state.huffman_max_bits = max_bits;
+        state.has_huffman = true;
+        HuffmanTreeResult::Ok { bytes_consumed: total_bytes }
+    }
+
+    machine count_ranks(
+        weights: @[u8],
+        symbol_count: u64,
+        rank_count: @mutable [u32; 16],
+        symbol_index: u64
+    )
+        requires symbol_count <= weights.length && symbol_index <= symbol_count
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        transition symbol_index < symbol_count {
+            false -> {},
+            true -> bump_rank(weights, symbol_count, rank_count, symbol_index)
+        }
+    }
+
+    machine bump_rank(
+        weights: @[u8],
+        symbol_count: u64,
+        rank_count: @mutable [u32; 16],
+        symbol_index: u64
+    )
+        requires symbol_count <= weights.length && symbol_index < symbol_count
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        let symbol_weight: u64 = (weights[symbol_index] as u64) & 0x0Fu64;
+        rank_count[symbol_weight] = rank_count[symbol_weight] +% 1u32;
+        count_ranks(weights, symbol_count, rank_count, symbol_index + 1u64);
+    }
+
+    machine compute_rank_starts(
+        rank_count: @[u32; 16],
+        rank_start: @mutable [u32; 16],
+        weight_index: u64,
+        running_offset: u32
+    )
+        requires weight_index >= 1u64 && weight_index <= 12u64
+        terminates by 12u64 - weight_index
+        reaches none
+    {
+        transition weight_index < 12u64 {
+            false -> {},
+            true -> step_rank_start(rank_count, rank_start, weight_index, running_offset)
+        }
+    }
+
+    machine step_rank_start(
+        rank_count: @[u32; 16],
+        rank_start: @mutable [u32; 16],
+        weight_index: u64,
+        running_offset: u32
+    )
+        requires weight_index >= 1u64 && weight_index < 12u64
+        terminates by 12u64 - weight_index
+        reaches none
+    {
+        rank_start[weight_index] = running_offset;
+        let width: u32 = 1u32 << ((weight_index - 1u64) as u32);
+        let next_offset: u32 = running_offset +% (rank_count[weight_index] *% width);
+        compute_rank_starts(rank_count, rank_start, weight_index + 1u64, next_offset);
+    }
+
+    machine fill_dtable(
+        weights: @[u8],
+        symbol_count: u64,
+        max_bits: u32,
+        rank_start: @mutable [u32; 16],
+        state: @mutable |tables|::ZstdDecoderState,
+        symbol_index: u64
+    )
+        requires symbol_count <= 256u64 && symbol_count <= weights.length && symbol_index <= symbol_count && max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        transition symbol_index < symbol_count {
+            false -> {},
+            true -> fill_symbol_slots(weights, symbol_count, max_bits, rank_start, state, symbol_index)
+        }
+    }
+
+    machine fill_symbol_slots(
+        weights: @[u8],
+        symbol_count: u64,
+        max_bits: u32,
+        rank_start: @mutable [u32; 16],
+        state: @mutable |tables|::ZstdDecoderState,
+        symbol_index: u64
+    )
+        requires symbol_count <= 256u64 && symbol_count <= weights.length && symbol_index < symbol_count && max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        let weight_value: u32 = weights[symbol_index] as u32;
+        transition (weight_value == 0u32) || (weight_value > max_bits) {
+            true -> fill_dtable(weights, symbol_count, max_bits, rank_start, state, symbol_index + 1u64),
+            false -> write_symbol_span(weights, symbol_count, max_bits, rank_start, state, symbol_index, weight_value)
+        }
+    }
+
+    machine write_symbol_span(
+        weights: @[u8],
+        symbol_count: u64,
+        max_bits: u32,
+        rank_start: @mutable [u32; 16],
+        state: @mutable |tables|::ZstdDecoderState,
+        symbol_index: u64,
+        weight_value: u32
+    )
+        requires symbol_count <= 256u64
+            && symbol_count <= weights.length
+            && symbol_index < symbol_count
+            && max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+            && weight_value > 0u32
+            && weight_value <= max_bits
+        terminates by symbol_count - symbol_index
+        reaches none
+    {
+        let width: u32 = 1u32 << (weight_value - 1u32);
+        let start_slot: u32 = rank_start[weight_value as u64];
+        rank_start[weight_value as u64] = start_slot +% width;
+        let num_bits: u8 = ((max_bits + 1u32) - weight_value) as u8;
+        let entry: |tables|::HuffmanEntry = |tables|::HuffmanEntry { symbol: symbol_index as u8, num_bits: num_bits };
+        write_slots(state, entry, start_slot as u64, width as u64);
+        fill_dtable(weights, symbol_count, max_bits, rank_start, state, symbol_index + 1u64);
+    }
+
+    machine write_slots(
+        state: @mutable |tables|::ZstdDecoderState,
+        entry: |tables|::HuffmanEntry,
+        slot_index: u64,
+        remaining: u64
+    )
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> {},
+            false -> store_slot(state, entry, slot_index, remaining)
+        }
+    }
+
+    machine store_slot(
+        state: @mutable |tables|::ZstdDecoderState,
+        entry: |tables|::HuffmanEntry,
+        slot_index: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let safe_slot: u64 = slot_index & 0x07FFu64;
+        state.huffman_table[safe_slot] = entry;
+        write_slots(state, entry, slot_index +% 1u64, remaining - 1u64);
+    }
+}
+
+public machine decode_huffman_stream(
+    stream: @[u8],
+    state: @|tables|::ZstdDecoderState,
+    destination: @mutable [u8],
+    dst_offset: u64,
+    expected_bytes: u64
+) -> bool8
+    requires expected_bytes <= destination.length && dst_offset <= destination.length - expected_bytes
+    reaches none
+{
+    let valid_state: bool8 = state.has_huffman && (state.huffman_max_bits > 0u32) && (state.huffman_max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG);
+    let init_res: |fse|::ReverseBitInitResult = |fse|::init_reverse_bit_reader(stream);
+    transition valid_state {
+        false -> false,
+        true -> start_stream(init_res, stream, state, destination, dst_offset, expected_bytes)
+    }
+
+    machine start_stream(
+        init_res: |fse|::ReverseBitInitResult,
+        stream: @[u8],
+        state: @|tables|::ZstdDecoderState,
+        destination: @mutable [u8],
+        dst_offset: u64,
+        expected_bytes: u64
+    ) -> bool8
+        requires state.huffman_max_bits > 0u32
+            && state.huffman_max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+            && expected_bytes <= destination.length
+            && dst_offset <= destination.length - expected_bytes
+        reaches none
+    {
+        transition init_res {
+            |fse|::ReverseBitInitResult::Invalid -> false,
+            |fse|::ReverseBitInitResult::Ok { reader } -> decode_loop(reader, stream, state, destination, dst_offset, expected_bytes)
+        }
+    }
+
+    machine decode_loop(
+        reader_value: |fse|::ReverseBitReader,
+        stream: @[u8],
+        state: @|tables|::ZstdDecoderState,
+        destination: @mutable [u8],
+        dst_pos: u64,
+        remaining: u64
+    ) -> bool8
+        requires state.huffman_max_bits > 0u32
+            && state.huffman_max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+            && remaining <= destination.length
+            && dst_pos <= destination.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> reader_value.bits_remaining == 0u64,
+            false -> decode_one(reader_value, stream, state, destination, dst_pos, remaining)
+        }
+    }
+
+    machine decode_one(
+        reader_value: |fse|::ReverseBitReader,
+        stream: @[u8],
+        state: @|tables|::ZstdDecoderState,
+        destination: @mutable [u8],
+        dst_pos: u64,
+        remaining: u64
+    ) -> bool8
+        requires state.huffman_max_bits > 0u32
+            && state.huffman_max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+            && remaining > 0u64
+            && remaining <= destination.length
+            && dst_pos <= destination.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        let peek_index: u32 = |fse|::rev_peek_huffman_bits(@reader_value, stream, state.huffman_max_bits);
+        let entry: |tables|::HuffmanEntry = state.huffman_table[(peek_index & 0x07FFu32) as u64];
+        let num_bits: u64 = entry.num_bits as u64;
+        let bits_ok: bool8 = (num_bits > 0u64) && (num_bits <= reader_value.bits_remaining);
+        transition bits_ok {
+            false -> false,
+            true -> store_and_continue(reader_value, num_bits, entry.symbol, stream, state, destination, dst_pos, remaining)
+        }
+    }
+
+    machine store_and_continue(
+        reader_value: |fse|::ReverseBitReader,
+        num_bits: u64,
+        symbol: u8,
+        stream: @[u8],
+        state: @|tables|::ZstdDecoderState,
+        destination: @mutable [u8],
+        dst_pos: u64,
+        remaining: u64
+    ) -> bool8
+        requires state.huffman_max_bits > 0u32
+            && state.huffman_max_bits <= |tables|::ZSTD_MAX_HUFFMAN_LOG
+            && num_bits <= reader_value.bits_remaining
+            && remaining > 0u64
+            && remaining <= destination.length
+            && dst_pos <= destination.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        destination[dst_pos] = symbol;
+        let next_reader: |fse|::ReverseBitReader = |fse|::ReverseBitReader { bits_remaining: reader_value.bits_remaining - num_bits };
+        decode_loop(next_reader, stream, state, destination, dst_pos + 1u64, remaining - 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compressed block -> Literals section decoder (RFC 8878 §3.1.1.3.1)
+// ---------------------------------------------------------------------------
+
+public machine decode_literals_section(
+    block_bytes: @[u8],
+    literals_scratch: @mutable [u8],
+    state: @mutable |tables|::ZstdDecoderState
+) -> LiteralsDecodeResult
+    reaches none
+{
+    transition block_bytes.length == 0u64 {
+        true -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+        false -> dispatch_lit_type(block_bytes, literals_scratch, state)
+    }
+
+    machine dispatch_lit_type(
+        block_bytes: @[u8],
+        literals_scratch: @mutable [u8],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires block_bytes.length > 0u64
+        reaches none
+    {
+        let byte0: u8 = block_bytes[0u64];
+        let lit_type: u8 = byte0 & 3u8;
+        let size_format: u8 = (byte0 >> 2u8) & 3u8;
+        transition lit_type <= 1u8 {
+            true -> decode_raw_or_rle(block_bytes, lit_type, size_format, literals_scratch),
+            false -> decode_compressed_or_treeless(block_bytes, lit_type, size_format, literals_scratch, state)
+        }
+    }
+
+    machine decode_raw_or_rle(
+        block_bytes: @[u8],
+        lit_type: u8,
+        size_format: u8,
+        literals_scratch: @mutable [u8]
+    ) -> LiteralsDecodeResult
+        requires block_bytes.length > 0u64
+        reaches none
+    {
+        let header_size: u64 = match size_format {
+            1u8 -> 2u64,
+            3u8 -> 3u64,
+            _ -> 1u64
+        };
+        transition header_size <= block_bytes.length {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+            true -> parse_raw_rle_size(block_bytes, lit_type, size_format, header_size, literals_scratch)
+        }
+    }
+
+    machine parse_raw_rle_size(
+        block_bytes: @[u8],
+        lit_type: u8,
+        size_format: u8,
+        header_size: u64,
+        literals_scratch: @mutable [u8]
+    ) -> LiteralsDecodeResult
+        requires header_size <= block_bytes.length && block_bytes.length > 0u64
+        reaches none
+    {
+        let byte0: u64 = block_bytes[0u64] as u64;
+        let regen_size: u64 = match size_format {
+            1u8 -> (byte0 >> 4u64) | ((load_safe(block_bytes, 1u64) as u64) <<% 4u64),
+            3u8 -> (byte0 >> 4u64) | ((load_safe(block_bytes, 1u64) as u64) <<% 4u64) | ((load_safe(block_bytes, 2u64) as u64) <<% 12u64),
+            _ -> byte0 >> 3u64
+        };
+        transition regen_size <= literals_scratch.length {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::LiteralsScratchTooSmall },
+            true -> execute_raw_or_rle(block_bytes, lit_type, header_size, regen_size, literals_scratch)
+        }
+    }
+
+    machine load_safe(
+        bytes: @[u8],
+        index: u64
+    ) -> u8
+        reaches none
+    {
+        transition index < bytes.length {
+            false -> 0u8,
+            true -> get_byte(bytes, index)
+        }
+
+        machine get_byte(
+            bytes: @[u8],
+            index: u64
+        ) -> u8
+            requires index < bytes.length
+            reaches none
+        {
+            bytes[index]
+        }
+    }
+
+    machine execute_raw_or_rle(
+        block_bytes: @[u8],
+        lit_type: u8,
+        header_size: u64,
+        regen_size: u64,
+        literals_scratch: @mutable [u8]
+    ) -> LiteralsDecodeResult
+        requires header_size <= block_bytes.length && regen_size <= literals_scratch.length
+        reaches none
+    {
+        transition lit_type == 0u8 {
+            true -> copy_raw_literals(block_bytes, header_size, regen_size, literals_scratch),
+            false -> fill_rle_literals(block_bytes, header_size, regen_size, literals_scratch)
+        }
+    }
+
+    machine copy_raw_literals(
+        block_bytes: @[u8],
+        header_size: u64,
+        regen_size: u64,
+        literals_scratch: @mutable [u8]
+    ) -> LiteralsDecodeResult
+        requires header_size <= block_bytes.length && regen_size <= literals_scratch.length
+        reaches none
+    {
+        let available: u64 = block_bytes.length - header_size;
+        transition regen_size <= available {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+            true -> do_copy_raw(block_bytes, header_size, regen_size, literals_scratch)
+        }
+    }
+
+    machine do_copy_raw(
+        block_bytes: @[u8],
+        header_size: u64,
+        regen_size: u64,
+        literals_scratch: @mutable [u8]
+    ) -> LiteralsDecodeResult
+        requires header_size <= block_bytes.length && regen_size <= block_bytes.length - header_size && regen_size <= literals_scratch.length
+        reaches none
+    {
+        |tables|::copy_bytes_bounded(block_bytes, header_size, literals_scratch, 0u64, regen_size);
+        LiteralsDecodeResult::Ok {
+            literals_length: regen_size,
+            bytes_consumed: header_size + regen_size
+        }
+    }
+
+    machine fill_rle_literals(
+        block_bytes: @[u8],
+        header_size: u64,
+        regen_size: u64,
+        literals_scratch: @mutable [u8]
+    ) -> LiteralsDecodeResult
+        requires header_size <= block_bytes.length && regen_size <= literals_scratch.length
+        reaches none
+    {
+        transition header_size < block_bytes.length {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+            true -> do_fill_rle(block_bytes, header_size, regen_size, literals_scratch)
+        }
+    }
+
+    machine do_fill_rle(
+        block_bytes: @[u8],
+        header_size: u64,
+        regen_size: u64,
+        literals_scratch: @mutable [u8]
+    ) -> LiteralsDecodeResult
+        requires header_size < block_bytes.length && regen_size <= literals_scratch.length
+        reaches none
+    {
+        let rle_byte: u8 = block_bytes[header_size];
+        |tables|::fill_bytes_bounded(literals_scratch, 0u64, regen_size, rle_byte);
+        LiteralsDecodeResult::Ok {
+            literals_length: regen_size,
+            bytes_consumed: header_size + 1u64
+        }
+    }
+
+    machine decode_compressed_or_treeless(
+        block_bytes: @[u8],
+        lit_type: u8,
+        size_format: u8,
+        literals_scratch: @mutable [u8],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires block_bytes.length > 0u64
+        reaches none
+    {
+        let header_size: u64 = match size_format {
+            0u8 -> 3u64,
+            1u8 -> 3u64,
+            2u8 -> 4u64,
+            _ -> 5u64
+        };
+        transition header_size <= block_bytes.length {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+            true -> parse_compressed_sizes(block_bytes, lit_type, size_format, header_size, literals_scratch, state)
+        }
+    }
+
+    machine parse_compressed_sizes(
+        block_bytes: @[u8],
+        lit_type: u8,
+        size_format: u8,
+        header_size: u64,
+        literals_scratch: @mutable [u8],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires header_size <= block_bytes.length && block_bytes.length > 0u64
+        reaches none
+    {
+        let h0: u64 = block_bytes[0u64] as u64;
+        let h1: u64 = load_safe(block_bytes, 1u64) as u64;
+        let h2: u64 = load_safe(block_bytes, 2u64) as u64;
+        let h3: u64 = load_safe(block_bytes, 3u64) as u64;
+        let h4: u64 = load_safe(block_bytes, 4u64) as u64;
+        let header40: u64 = h0 | (h1 <<% 8u64) | (h2 <<% 16u64) | (h3 <<% 24u64) | (h4 <<% 32u64);
+        let regen_size: u64 = match size_format {
+            0u8 -> (header40 >> 4u64) & 0x3FFu64,
+            1u8 -> (header40 >> 4u64) & 0x3FFu64,
+            2u8 -> (header40 >> 4u64) & 0x3FFFu64,
+            _ -> (header40 >> 4u64) & 0x3FFFFu64
+        };
+        let comp_size: u64 = match size_format {
+            0u8 -> (header40 >> 14u64) & 0x3FFu64,
+            1u8 -> (header40 >> 14u64) & 0x3FFu64,
+            2u8 -> (header40 >> 18u64) & 0x3FFFu64,
+            _ -> (header40 >> 22u64) & 0x3FFFFu64
+        };
+        let four_streams: bool8 = size_format != 0u8;
+        let payload_fits: bool8 = comp_size <= (block_bytes.length - header_size);
+        let scratch_fits: bool8 = regen_size <= literals_scratch.length;
+        transition payload_fits && scratch_fits {
+            false -> choose_lit_error(payload_fits),
+            true -> decode_huffman_payload(block_bytes, header_size, comp_size, regen_size, lit_type, four_streams, literals_scratch, state)
+        }
+    }
+
+    machine choose_lit_error(
+        payload_fits: bool8
+    ) -> LiteralsDecodeResult
+        reaches none
+    {
+        transition payload_fits {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::TruncatedInput },
+            true -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::LiteralsScratchTooSmall }
+        }
+    }
+
+    machine decode_huffman_payload(
+        block_bytes: @[u8],
+        header_size: u64,
+        comp_size: u64,
+        regen_size: u64,
+        lit_type: u8,
+        four_streams: bool8,
+        literals_scratch: @mutable [u8],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires header_size <= block_bytes.length && comp_size <= block_bytes.length - header_size && regen_size <= literals_scratch.length
+        reaches none
+    {
+        let payload_end: u64 = header_size + comp_size;
+        let payload: @[u8] = @block_bytes[header_size..payload_end];
+        transition lit_type == 2u8 {
+            true -> parse_tree_then_streams(payload, payload_end, regen_size, four_streams, literals_scratch, state),
+            false -> reuse_tree_then_streams(payload, payload_end, regen_size, four_streams, literals_scratch, state)
+        }
+    }
+
+    machine parse_tree_then_streams(
+        payload: @[u8],
+        total_consumed: u64,
+        regen_size: u64,
+        four_streams: bool8,
+        literals_scratch: @mutable [u8],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires regen_size <= literals_scratch.length
+        reaches none
+    {
+        let tree_res: HuffmanTreeResult = decode_huffman_tree(payload, state);
+        transition tree_res {
+            HuffmanTreeResult::Error { kind } -> LiteralsDecodeResult::Error { kind: kind },
+            HuffmanTreeResult::Ok { bytes_consumed } ->
+                run_huffman_streams(payload, bytes_consumed, total_consumed, regen_size, four_streams, literals_scratch, state)
+        }
+    }
+
+    machine reuse_tree_then_streams(
+        payload: @[u8],
+        total_consumed: u64,
+        regen_size: u64,
+        four_streams: bool8,
+        literals_scratch: @mutable [u8],
+        state: @mutable |tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires regen_size <= literals_scratch.length
+        reaches none
+    {
+        transition state.has_huffman {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::MissingPreviousHuffmanTable },
+            true -> run_huffman_streams(payload, 0u64, total_consumed, regen_size, four_streams, literals_scratch, state)
+        }
+    }
+
+    machine run_huffman_streams(
+        payload: @[u8],
+        stream_offset: u64,
+        total_consumed: u64,
+        regen_size: u64,
+        four_streams: bool8,
+        literals_scratch: @mutable [u8],
+        state: @|tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires regen_size <= literals_scratch.length
+        reaches none
+    {
+        transition stream_offset <= payload.length {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::InvalidHuffmanStream },
+            true -> dispatch_stream_count(@payload[stream_offset..payload.length], total_consumed, regen_size, four_streams, literals_scratch, state)
+        }
+    }
+
+    machine dispatch_stream_count(
+        streams_bytes: @[u8],
+        total_consumed: u64,
+        regen_size: u64,
+        four_streams: bool8,
+        literals_scratch: @mutable [u8],
+        state: @|tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires regen_size <= literals_scratch.length
+        reaches none
+    {
+        transition four_streams {
+            false -> decode_single_stream(streams_bytes, total_consumed, regen_size, literals_scratch, state),
+            true -> decode_four_streams(streams_bytes, total_consumed, regen_size, literals_scratch, state)
+        }
+    }
+
+    machine decode_single_stream(
+        stream_bytes: @[u8],
+        total_consumed: u64,
+        regen_size: u64,
+        literals_scratch: @mutable [u8],
+        state: @|tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires regen_size <= literals_scratch.length
+        reaches none
+    {
+        let ok: bool8 = decode_huffman_stream(stream_bytes, state, literals_scratch, 0u64, regen_size);
+        transition ok {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::InvalidHuffmanStream },
+            true -> LiteralsDecodeResult::Ok { literals_length: regen_size, bytes_consumed: total_consumed }
+        }
+    }
+
+    machine decode_four_streams(
+        streams_bytes: @[u8],
+        total_consumed: u64,
+        regen_size: u64,
+        literals_scratch: @mutable [u8],
+        state: @|tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires regen_size <= literals_scratch.length
+        reaches none
+    {
+        transition (streams_bytes.length >= 6u64) && (regen_size >= 6u64) {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::InvalidHuffmanStream },
+            true -> parse_jump_table(streams_bytes, total_consumed, regen_size, literals_scratch, state)
+        }
+    }
+
+    machine parse_jump_table(
+        streams_bytes: @[u8],
+        total_consumed: u64,
+        regen_size: u64,
+        literals_scratch: @mutable [u8],
+        state: @|tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires streams_bytes.length >= 6u64 && regen_size >= 6u64 && regen_size <= literals_scratch.length
+        reaches none
+    {
+        let size1: u64 = |iso|::read_le_u16(streams_bytes, 0u64) as u64;
+        let size2: u64 = |iso|::read_le_u16(streams_bytes, 2u64) as u64;
+        let size3: u64 = |iso|::read_le_u16(streams_bytes, 4u64) as u64;
+        let end1: u64 = 6u64 +% size1;
+        let end2: u64 = end1 +% size2;
+        let end3: u64 = end2 +% size3;
+        let out_chunk: u64 = (regen_size +% 3u64) >> 2u64;
+        let out_two: u64 = out_chunk *% 2u64;
+        let out_three: u64 = out_chunk *% 3u64;
+        let out_last: u64 = regen_size -% out_three;
+        let streams_ok: bool8 = (end1 >= 6u64) && (end2 >= end1) && (end3 >= end2) && (end3 <= streams_bytes.length);
+        let outputs_ok: bool8 = (out_three <= regen_size) && (out_chunk <= literals_scratch.length) && (out_chunk <= literals_scratch.length - out_chunk)
+            && (out_two <= literals_scratch.length - out_chunk) && (out_last <= literals_scratch.length) && (out_three <= literals_scratch.length - out_last);
+        transition streams_ok && outputs_ok {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::InvalidHuffmanStream },
+            true ->
+                decode_all_four(streams_bytes, total_consumed, regen_size, end1, end2, end3, out_chunk, out_two, out_three, out_last, literals_scratch, state)
+        }
+    }
+
+    machine decode_all_four(
+        streams_bytes: @[u8],
+        total_consumed: u64,
+        regen_size: u64,
+        end1: u64,
+        end2: u64,
+        end3: u64,
+        out_chunk: u64,
+        out_two: u64,
+        out_three: u64,
+        out_last: u64,
+        literals_scratch: @mutable [u8],
+        state: @|tables|::ZstdDecoderState
+    ) -> LiteralsDecodeResult
+        requires 6u64 <= end1
+            && end1 <= end2
+            && end2 <= end3
+            && end3 <= streams_bytes.length
+            && out_chunk <= literals_scratch.length
+            && out_chunk <= literals_scratch.length - out_chunk
+            && out_two <= literals_scratch.length - out_chunk
+            && out_last <= literals_scratch.length
+            && out_three <= literals_scratch.length - out_last
+        reaches none
+    {
+        let ok1: bool8 = decode_huffman_stream(@streams_bytes[6..end1], state, literals_scratch, 0u64, out_chunk);
+        let ok2: bool8 = decode_huffman_stream(@streams_bytes[end1..end2], state, literals_scratch, out_chunk, out_chunk);
+        let ok3: bool8 = decode_huffman_stream(@streams_bytes[end2..end3], state, literals_scratch, out_two, out_chunk);
+        let ok4: bool8 = decode_huffman_stream(@streams_bytes[end3..streams_bytes.length], state, literals_scratch, out_three, out_last);
+        transition ok1 && ok2 && ok3 && ok4 {
+            false -> LiteralsDecodeResult::Error { kind: |tables|::ZstdCoreError::InvalidHuffmanStream },
+            true -> LiteralsDecodeResult::Ok { literals_length: regen_size, bytes_consumed: total_consumed }
+        }
+    }
+}
