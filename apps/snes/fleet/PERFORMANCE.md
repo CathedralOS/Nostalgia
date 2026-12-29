@@ -41,6 +41,25 @@ The [probe](../boards/cost.omg) copies pre-field state outside each measured spa
 
 World shows substantial composition work with pixels connected. Headless throughput still pays for audio, bus traffic and timing. A 20-thread target of 7,680 fps allows only 2.60 ms of worker time per board under ideal scheduling. Mean World barrier time was 17.05 ms against 16.67 ms, with p99 almost twice the budget. The fixed-work results below show the gains from direct decoding and batching CPU reads between observable timing edges. Star Fox also pays for GSU execution and synchronization. Its 20.46 ms mean barrier already exceeds budget before display upload, even with no cable simulation. Removing the receiver or changing the GPU alone cannot recover that time.
 
+### Indexed background row comparison
+
+An active Super Mario World field at line 112 had BGMODE 01, TM/TS 15/02 and TMW/TSW 15/02. The [row compositor](../../../consoles/snes/core/raster/indexed.omg) checks whether a window can mask any dots before taking the indexed path. Merely checking for unset screen mask bits missed this workload.
+
+Compare the baseline at `d728905` (A) with row composition and constant window handling (B). Use the same worker affinity for both binaries. The Windows run pinned the process to logical CPU 2. The timings below cover 110 fields after warm-up. Process CPU time covers the whole run including warm-up and probes.
+
+~~~sh
+build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 1 tests/snes/island.sgc world.sfc
+~~~
+
+| Order | Full board ms/field | Isolated raster and clocks ms/field | Process CPU seconds |
+|---|---:|---:|---:|
+| A | 3.992 | 2.347 | 10.000 |
+| B | 2.976 | 1.646 | 8.781 |
+| B | 3.024 | 1.638 | 8.516 |
+| A | 3.707 | 2.229 | 9.531 |
+
+Mean full-board wall time fell 22% and isolated raster time fell 28% in this short comparison. The host was shared, and neither the headless path nor sustained fleet scaling was measured here. All four runs agreed at field 2960 on PC, master clock, polls, sample count, PCM, memory and picture. The [32,768-line synthetic comparison](../../../tests/snes/raster/README.md#comparing-two-renderers) reproduced the recorded 27,244,544-byte stream digest.
+
 ## Earlier sustained measurements
 
 Warm up 420 fields, then measure 60 wall seconds. The mix cycles through Super Mario World, Star Fox, F-Zero and Super Metroid. All machines receive the [same input](../../../tests/snes/island.sgc) through warm-up and measurement and release buttons at EOF. These windows can include menus, idle scenes and attract sequences. In particular, a tape for one cartridge does not establish gameplay on its neighbors. The runs below predate the quiet CPU read interval optimization and the added desktop status strip.
