@@ -40,9 +40,15 @@ The [memory controller](core/mch.omg) models selected 32-bit registers under phy
 
 The [two-device RDRAM chain](core/rdram.omg) models serial pin initialization, SETR, CLRR, SETF and register transactions. A broadcast INIT write can turn off both serial repeaters. Assigning a new serial ID to the first visible device at ID 31 and enabling its repeater exposes the next device. With both assigned, an INIT read at ID 31 returns zero. Repeated reads of the data port never advance enumeration. Configuration registers 0x23 and 0x24 identify the selected profile. The independently writable DEVID and a subset of timing and test registers retain their programmed fields. Undefined reads, invalid fields, ambiguous responses and unsupported commands fault.
 
+Power-state exit timing registers retain their values per device. NAPX (`0x45`) accepts two nonzero five-bit phases in serial clocks with DQS set in bit 10. PDNXA (`0x46`) accepts 1–31 units of 64 serial clocks. PDNXB (`0x47`) accepts 1–7 units of 256 serial clocks. Bits outside those fields fault. A broadcast updates only the devices reachable at the start of the transaction. Reads require one selected device and a programmed value. These settings do not yet control a sleep or wake transition.
+
+TPARM (`0x48`) accepts tCAS and tCLS of two cycles each and a delay of three to five cycles. SKIP (`0x4B`) accepts zero for automatic mode. Reading SKIP faults because the model has no physical autoskip measurement. These settings do not change EE memory access latency.
+
 The functional model budgets one microsecond per serial clock. A 16-clock control operation takes 4,719 logical EE ticks and a 64-clock register operation takes 18,875, rounded up. SETR needs another 16-clock gap before CLRR. These are deterministic timing assumptions. The model does not simulate physical calibration or gate RAM access on firmware setup.
 
 [Controller tests](tests/mch_tests.omg) verify device numbering, delayed data publication, register bounds, reset spacing, tick wraparound and replay through an in-flight operation. Earlier ROM0 checks with Silicon `47c7fdd` observed both accepted F500 values. Five of six images reached an unmapped byte read at `0xBF803204`, and one stopped on an unsupported instruction. These runs did not reach the serial registers.
+
+With Silicon `6b766ef`, a ten-million-instruction reset probe and an instrumented copy confirmed the next serial writes at `0xB000F430`. SCPH-50009 stopped after 5,683,652 instructions on TEST78 (`0x804E0060`, data 4). SCPH-10000 stopped after 4,706,317 instructions on current control A (`0x80430060`, data `0x40`). Both are unsupported writes.
 
 ## Direct ELF entry
 
