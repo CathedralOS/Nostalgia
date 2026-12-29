@@ -1,0 +1,1216 @@
+// Pure-Omega dependency DAG validator for `CathedralOS/Nostalgia`.
+//
+// Walks the repository, inspects every `build.omg` / `*_build.omg`, resolves
+// `Source::Path { location: "..." }` edges, and fails non-zero if any forbidden
+// dependency edge or disallowed `enable_unsafe` declaration from
+// `docs/dependency-rules.md` exists.
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+
+const MAX_DIR_QUEUE: u64 = 256u64;
+const PATH_STRIDE: u64 = 256u64;
+const MAX_SEGMENTS: u64 = 32u64;
+
+data Pillar [copy] {
+    case Other;
+    case External;
+    case Runtime;
+    case Media;
+    case Console;
+    case Host;
+    case Apps;
+    case Tests;
+    case Tools;
+}
+
+data SmallName [copy] {
+    bytes: [u8; 64];
+    length: u64;
+}
+
+data PackageClass [copy] {
+    pillar: Pillar;
+    runtime_layer: u8;
+    console_name: SmallName;
+    is_console_hardware: bool8;
+    is_console_core: bool8;
+    is_apps_workbench: bool8;
+}
+
+data PathBuf [copy] {
+    bytes: [u8; 256];
+    length: u64;
+}
+
+data ScanStats [copy] {
+    files_checked: u64;
+    edges_checked: u64;
+    violations: u64;
+}
+
+machine pillar_id(
+    pillar: Pillar
+) -> u8
+    reaches none
+{
+    transition pillar {
+        Pillar::Other -> 0u8,
+        Pillar::External -> 1u8,
+        Pillar::Runtime -> 2u8,
+        Pillar::Media -> 3u8,
+        Pillar::Console -> 4u8,
+        Pillar::Host -> 5u8,
+        Pillar::Apps -> 6u8,
+        Pillar::Tests -> 7u8,
+        Pillar::Tools -> 8u8
+    }
+}
+
+machine pillar_eq(
+    first: Pillar,
+    second: Pillar
+) -> bool8
+    reaches none
+{
+    pillar_id(first) == pillar_id(second)
+}
+
+machine bytes_eq(
+    first: @[u8],
+    second: @[u8]
+) -> bool8
+    reaches none
+{
+    transition first.length == second.length {
+        false -> false,
+        true -> cmp_loop(first, second, 0u64)
+    }
+
+    machine cmp_loop(
+        first: @[u8],
+        second: @[u8],
+        byte_index: u64
+    ) -> bool8
+        requires first.length == second.length && byte_index <= first.length
+        terminates by first.length - byte_index
+        reaches none
+    {
+        transition byte_index < first.length {
+            false -> true,
+            true -> cmp_one(first, second, byte_index)
+        }
+    }
+
+    machine cmp_one(
+        first: @[u8],
+        second: @[u8],
+        byte_index: u64
+    ) -> bool8
+        requires first.length == second.length && byte_index < first.length
+        terminates by first.length - byte_index
+        reaches none
+    {
+        transition first[byte_index] == second[byte_index] {
+            false -> false,
+            true -> cmp_loop(first, second, byte_index + 1u64)
+        }
+    }
+}
+
+machine ends_with(
+    haystack: @[u8],
+    suffix: @[u8]
+) -> bool8
+    reaches none
+{
+    transition suffix.length <= haystack.length {
+        false -> false,
+        true -> bytes_eq(@haystack[(haystack.length - suffix.length)..haystack.length], suffix)
+    }
+}
+
+machine find_subslice(
+    haystack: @[u8],
+    hay_len: u64,
+    needle: @[u8],
+    start_pos: u64
+) -> u64
+    requires hay_len <= haystack.length && start_pos <= hay_len
+    ensures result >= start_pos && result <= hay_len
+    terminates by hay_len - start_pos
+    reaches none
+{
+    let has_room: bool8 = (start_pos < hay_len) && (needle.length > 0u64) && (needle.length <= (hay_len - start_pos));
+    let matched: bool8 = has_room && bytes_eq(@haystack[start_pos..(start_pos + needle.length)], needle);
+    transition {
+        matched -> start_pos,
+        !has_room -> hay_len,
+        _ -> find_subslice(haystack, hay_len, needle, start_pos + 1u64)
+    }
+}
+
+machine find_byte(
+    haystack: @[u8],
+    hay_len: u64,
+    target_byte: u8,
+    start_pos: u64
+) -> u64
+    requires hay_len <= haystack.length && start_pos <= hay_len
+    ensures result >= start_pos && result <= hay_len
+    terminates by hay_len - start_pos
+    reaches none
+{
+    transition start_pos < hay_len {
+        false -> hay_len,
+        true -> inspect_byte(haystack, hay_len, target_byte, start_pos)
+    }
+
+    machine inspect_byte(
+        haystack: @[u8],
+        hay_len: u64,
+        target_byte: u8,
+        start_pos: u64
+    ) -> u64
+        requires hay_len <= haystack.length && start_pos < hay_len
+        ensures result >= start_pos && result <= hay_len
+        terminates by hay_len - start_pos
+        reaches none
+    {
+        transition haystack[start_pos] == target_byte {
+            true -> start_pos,
+            false -> find_byte(haystack, hay_len, target_byte, start_pos + 1u64)
+        }
+    }
+}
+
+machine small_name_from(
+    source: @[u8]
+) -> SmallName
+    reaches none
+{
+    mutable out: SmallName;
+    zero_loop(@mutable out, 0u64);
+    let copy_len: u64 = match source.length <= 64u64 {
+        true -> source.length,
+        false -> 64u64
+    };
+    copy_loop(@mutable out, source, copy_len, 0u64);
+    out.length = copy_len;
+    out
+
+    machine zero_loop(
+        out: @mutable SmallName,
+        byte_index: u64
+    )
+        requires byte_index <= 64u64
+        terminates by 64u64 - byte_index
+        reaches none
+    {
+        transition byte_index < 64u64 {
+            false -> {},
+            true -> clear_one(out, byte_index)
+        }
+    }
+
+    machine clear_one(
+        out: @mutable SmallName,
+        byte_index: u64
+    )
+        requires byte_index < 64u64
+        terminates by 64u64 - byte_index
+        reaches none
+    {
+        out.bytes[byte_index] = 0u8;
+        zero_loop(out, byte_index + 1u64)
+    }
+
+    machine copy_loop(
+        out: @mutable SmallName,
+        source: @[u8],
+        limit: u64,
+        byte_index: u64
+    )
+        requires limit <= 64u64 && limit <= source.length && byte_index <= limit
+        terminates by limit - byte_index
+        reaches none
+    {
+        transition byte_index < limit {
+            false -> {},
+            true -> copy_one(out, source, limit, byte_index)
+        }
+    }
+
+    machine copy_one(
+        out: @mutable SmallName,
+        source: @[u8],
+        limit: u64,
+        byte_index: u64
+    )
+        requires limit <= 64u64 && limit <= source.length && byte_index < limit
+        terminates by limit - byte_index
+        reaches none
+    {
+        out.bytes[byte_index] = source[byte_index];
+        copy_loop(out, source, limit, byte_index + 1u64)
+    }
+}
+
+machine small_name_view<'name>(
+    name: @'name SmallName
+) -> @'name [u8]
+    reaches none
+{
+    let safe_len: u64 = match name.length <= 64u64 {
+        true -> name.length,
+        false -> 64u64
+    };
+    @name.bytes[0u64..safe_len]
+}
+
+machine path_buf_empty(
+) -> PathBuf
+    reaches none
+{
+    mutable out: PathBuf;
+    out.length = 0u64;
+    zero_loop(@mutable out, 0u64);
+    out
+
+    machine zero_loop(
+        out: @mutable PathBuf,
+        byte_index: u64
+    )
+        requires byte_index <= 256u64
+        terminates by 256u64 - byte_index
+        reaches none
+    {
+        transition byte_index < 256u64 {
+            false -> {},
+            true -> clear_one(out, byte_index)
+        }
+    }
+
+    machine clear_one(
+        out: @mutable PathBuf,
+        byte_index: u64
+    )
+        requires byte_index < 256u64
+        terminates by 256u64 - byte_index
+        reaches none
+    {
+        out.bytes[byte_index] = 0u8;
+        zero_loop(out, byte_index + 1u64)
+    }
+}
+
+machine path_buf_append(
+    path: @mutable PathBuf,
+    suffix: @[u8]
+)
+    reaches none
+{
+    append_loop(path, suffix, 0u64);
+
+    machine append_loop(
+        path: @mutable PathBuf,
+        suffix: @[u8],
+        byte_index: u64
+    )
+        requires byte_index <= suffix.length
+        terminates by suffix.length - byte_index
+        reaches none
+    {
+        transition (byte_index < suffix.length) && (path.length < 256u64) {
+            false -> {},
+            true -> append_one(path, suffix, byte_index)
+        }
+    }
+
+    machine append_one(
+        path: @mutable PathBuf,
+        suffix: @[u8],
+        byte_index: u64
+    )
+        requires byte_index < suffix.length && path.length < 256u64
+        terminates by suffix.length - byte_index
+        reaches none
+    {
+        let raw_byte: u8 = suffix[byte_index];
+        let normalized_byte: u8 = match raw_byte == 0x5Cu8 {
+            true -> 0x2Fu8,
+            false -> raw_byte
+        };
+        path.bytes[path.length] = normalized_byte;
+        path.length = path.length + 1u64;
+        append_loop(path, suffix, byte_index + 1u64)
+    }
+}
+
+machine path_buf_view<'path>(
+    path: @'path PathBuf
+) -> @'path [u8]
+    reaches none
+{
+    let safe_len: u64 = match path.length <= 256u64 {
+        true -> path.length,
+        false -> 256u64
+    };
+    @path.bytes[0u64..safe_len]
+}
+
+machine join_rel_path(
+    parent_dir: @[u8],
+    child_name: @[u8]
+) -> PathBuf
+    reaches none
+{
+    mutable combined: PathBuf = path_buf_empty();
+    let is_dot: bool8 = bytes_eq(parent_dir, ".") || (parent_dir.length == 0u64);
+    match is_dot {
+        true -> path_buf_append(@mutable combined, child_name),
+        false -> {
+            path_buf_append(@mutable combined, parent_dir);
+            path_buf_append(@mutable combined, "/");
+            path_buf_append(@mutable combined, child_name);
+        }
+    };
+    combined
+}
+
+// Resolve `raw_dep` relative to `base_dir` (e.g. `host/threading` + `../../runtime/machines` -> `runtime/machines`).
+// Sets `escaped_root = true` when `..` climbs above the repository root (e.g. `../Silicon`).
+data ResolvedPath [copy] {
+    normalized: PathBuf;
+    escaped_root: bool8;
+}
+
+machine resolve_relative_path(
+    base_dir: @[u8],
+    raw_dep: @[u8]
+) -> ResolvedPath
+    reaches none
+{
+    mutable segments: [SmallName; 32];
+    mutable depth: u64 = 0u64;
+    mutable escaped: bool8 = false;
+    push_path_segments(@mutable segments, @mutable depth, @mutable escaped, base_dir, 0u64);
+    push_path_segments(@mutable segments, @mutable depth, @mutable escaped, raw_dep, 0u64);
+
+    mutable joined: PathBuf = path_buf_empty();
+    let safe_depth: u64 = match depth <= MAX_SEGMENTS {
+        true -> depth,
+        false -> MAX_SEGMENTS
+    };
+    rebuild_path(@segments, safe_depth, 0u64, @mutable joined);
+    ResolvedPath { normalized: joined, escaped_root: escaped }
+
+    machine push_path_segments(
+        segments: @mutable [SmallName; 32],
+        depth: @mutable u64,
+        escaped: @mutable bool8,
+        text: @[u8],
+        cursor: u64
+    )
+        requires cursor <= text.length
+        terminates by text.length - cursor
+        reaches none
+    {
+        transition cursor < text.length {
+            false -> {},
+            true -> step_segment(segments, depth, escaped, text, cursor)
+        }
+    }
+
+    machine step_segment(
+        segments: @mutable [SmallName; 32],
+        depth: @mutable u64,
+        escaped: @mutable bool8,
+        text: @[u8],
+        cursor: u64
+    )
+        requires cursor < text.length
+        terminates by text.length - cursor
+        reaches none
+    {
+        let sep_pos: u64 = find_next_sep(text, cursor);
+        let segment: @[u8] = @text[cursor..sep_pos];
+        apply_segment(segments, depth, escaped, segment);
+        let next_cursor: u64 = match sep_pos < text.length {
+            true -> sep_pos + 1u64,
+            false -> text.length
+        };
+        push_path_segments(segments, depth, escaped, text, next_cursor)
+    }
+
+    machine find_next_sep(
+        text: @[u8],
+        pos: u64
+    ) -> u64
+        requires pos <= text.length
+        ensures result >= pos && result <= text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        transition pos < text.length {
+            false -> text.length,
+            true -> check_sep(text, pos)
+        }
+    }
+
+    machine check_sep(
+        text: @[u8],
+        pos: u64
+    ) -> u64
+        requires pos < text.length
+        ensures result >= pos && result <= text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        let ch: u8 = text[pos];
+        transition (ch == 0x2Fu8) || (ch == 0x5Cu8) {
+            true -> pos,
+            false -> find_next_sep(text, pos + 1u64)
+        }
+    }
+
+    machine apply_segment(
+        segments: @mutable [SmallName; 32],
+        depth: @mutable u64,
+        escaped: @mutable bool8,
+        segment: @[u8]
+    )
+        reaches none
+    {
+        match {
+            (segment.length == 0u64) || bytes_eq(segment, ".") -> {},
+            bytes_eq(segment, "..") -> {
+                match $depth > 0u64 {
+                    true -> {
+                        $depth = $depth - 1u64;
+                    },
+                    false -> {
+                        $escaped = true;
+                    }
+                };
+            },
+            $depth < MAX_SEGMENTS -> {
+                segments[$depth] = small_name_from(segment);
+                $depth = $depth + 1u64;
+            },
+            _ -> {}
+        };
+    }
+
+    machine rebuild_path(
+        segments: @[SmallName; 32],
+        depth: u64,
+        index: u64,
+        out: @mutable PathBuf
+    )
+        requires depth <= MAX_SEGMENTS && index <= depth
+        terminates by depth - index
+        reaches none
+    {
+        transition index < depth {
+            false -> {},
+            true -> append_seg(segments, depth, index, out)
+        }
+    }
+
+    machine append_seg(
+        segments: @[SmallName; 32],
+        depth: u64,
+        index: u64,
+        out: @mutable PathBuf
+    )
+        requires depth <= MAX_SEGMENTS && index < depth
+        terminates by depth - index
+        reaches none
+    {
+        match index > 0u64 {
+            true -> path_buf_append(out, "/"),
+            false -> {}
+        };
+        path_buf_append(out, small_name_view(@segments[index]));
+        rebuild_path(segments, depth, index + 1u64, out)
+    }
+}
+
+// Extract segment `target_index` (0-based) from a `/`-separated normalized path.
+machine get_segment(
+    path: @[u8],
+    target_index: u64
+) -> SmallName
+    reaches none
+{
+    scan_seg(path, 0u64, 0u64, target_index)
+
+    machine scan_seg(
+        path: @[u8],
+        cursor: u64,
+        current_index: u64,
+        target_index: u64
+    ) -> SmallName
+        requires cursor <= path.length
+        terminates by path.length - cursor
+        reaches none
+    {
+        transition cursor < path.length {
+            false -> small_name_from(""),
+            true -> step_seg(path, cursor, current_index, target_index)
+        }
+    }
+
+    machine step_seg(
+        path: @[u8],
+        cursor: u64,
+        current_index: u64,
+        target_index: u64
+    ) -> SmallName
+        requires cursor < path.length
+        terminates by path.length - cursor
+        reaches none
+    {
+        let sep_pos: u64 = find_byte(path, path.length, 0x2Fu8, cursor);
+        let next_cursor: u64 = match sep_pos < path.length {
+            true -> sep_pos + 1u64,
+            false -> path.length
+        };
+        transition current_index == target_index {
+            true -> small_name_from(@path[cursor..sep_pos]),
+            false -> scan_seg(path, next_cursor, current_index +% 1u64, target_index)
+        }
+    }
+}
+
+machine classify_package(
+    rel_dir: @[u8],
+    escaped_root: bool8
+) -> PackageClass
+    reaches none
+{
+    let empty_name: SmallName = small_name_from("");
+    transition escaped_root {
+        true ->
+            PackageClass {
+                pillar: Pillar::External,
+                runtime_layer: 255u8,
+                console_name: empty_name,
+                is_console_hardware: false,
+                is_console_core: false,
+                is_apps_workbench: false
+            },
+        false -> classify_internal(rel_dir)
+    }
+
+    machine classify_internal(
+        rel_dir: @[u8]
+    ) -> PackageClass
+        reaches none
+    {
+        let seg0: SmallName = get_segment(rel_dir, 0u64);
+        let seg1: SmallName = get_segment(rel_dir, 1u64);
+        let seg2: SmallName = get_segment(rel_dir, 2u64);
+        let s0: @[u8] = small_name_view(@seg0);
+        let s1: @[u8] = small_name_view(@seg1);
+        let s2: @[u8] = small_name_view(@seg2);
+        let pillar: Pillar = match {
+            bytes_eq(s0, "runtime") -> Pillar::Runtime,
+            bytes_eq(s0, "media") -> Pillar::Media,
+            bytes_eq(s0, "consoles") -> Pillar::Console,
+            bytes_eq(s0, "host") -> Pillar::Host,
+            bytes_eq(s0, "apps") -> Pillar::Apps,
+            bytes_eq(s0, "tests") -> Pillar::Tests,
+            bytes_eq(s0, "tools") -> Pillar::Tools,
+            _ -> Pillar::Other
+        };
+        let rt_layer: u8 = match pillar_eq(pillar, Pillar::Runtime) {
+            false -> 255u8,
+            true ->
+                match {
+                    bytes_eq(s1, "machines") -> 0u8,
+                    bytes_eq(s1, "topology") -> 1u8,
+                    bytes_eq(s1, "execution") -> 2u8,
+                    bytes_eq(s1, "timeline") -> 3u8,
+                    bytes_eq(s1, "sessions") -> 4u8,
+                    _ -> 255u8
+                }
+        };
+        let console_name: SmallName = match pillar_eq(pillar, Pillar::Console) {
+            true -> seg1,
+            false -> small_name_from("")
+        };
+        PackageClass {
+            pillar: pillar,
+            runtime_layer: rt_layer,
+            console_name: console_name,
+            is_console_hardware: pillar_eq(pillar, Pillar::Console) && bytes_eq(s2, "hardware"),
+            is_console_core: pillar_eq(pillar, Pillar::Console) && bytes_eq(s2, "core"),
+            is_apps_workbench: pillar_eq(pillar, Pillar::Apps) && bytes_eq(s1, "workbench")
+        }
+    }
+}
+
+machine report_violation(
+    rule_name: @[u8],
+    source_file: @[u8],
+    target_path: @[u8],
+    stats: @mutable ScanStats
+)
+    reaches |process|::StandardError
+{
+    stats.violations = stats.violations +% 1u64;
+    |stderr|::ErrorConsole::write("VIOLATION [");
+    |stderr|::ErrorConsole::write(rule_name);
+    |stderr|::ErrorConsole::write("]: ");
+    |stderr|::ErrorConsole::write(source_file);
+    |stderr|::ErrorConsole::write(" -> ");
+    |stderr|::ErrorConsole::write_line(target_path);
+}
+
+machine check_dependency_edge(
+    source_file: @[u8],
+    source_dir: @[u8],
+    source_class: @PackageClass,
+    target_dir: @[u8],
+    target_class: @PackageClass,
+    stats: @mutable ScanStats
+)
+    reaches |process|::StandardError
+{
+    stats.edges_checked = stats.edges_checked +% 1u64;
+
+    // Rule 1: runtime/ NEVER imports consoles/, host/, or apps/
+    match pillar_eq(source_class.pillar, Pillar::Runtime) && (pillar_eq(target_class.pillar, Pillar::Console) || pillar_eq(target_class.pillar, Pillar::Host)
+            || pillar_eq(target_class.pillar, Pillar::Apps)) {
+        true -> report_violation("Rule 1: runtime cannot import consoles/host/apps", source_file, target_dir, stats),
+        false -> {}
+    };
+
+    // Rule 2: media/ NEVER imports consoles/, host/, or apps/
+    match pillar_eq(source_class.pillar, Pillar::Media) && (pillar_eq(target_class.pillar, Pillar::Console) || pillar_eq(target_class.pillar, Pillar::Host)
+            || pillar_eq(target_class.pillar, Pillar::Apps)) {
+        true -> report_violation("Rule 2: media cannot import consoles/host/apps", source_file, target_dir, stats),
+        false -> {}
+    };
+
+    // Rule 3a: consoles/*/hardware/ NEVER imports apps/workbench/
+    match source_class.is_console_hardware && target_class.is_apps_workbench {
+        true -> report_violation("Rule 3: consoles/*/hardware cannot import apps/workbench", source_file, target_dir, stats),
+        false -> {}
+    };
+
+    // Rule 3b: consoles/<A>/ NEVER imports apps/ or host/
+    match pillar_eq(source_class.pillar, Pillar::Console) && (pillar_eq(target_class.pillar, Pillar::Apps) || pillar_eq(target_class.pillar, Pillar::Host)) {
+        true -> report_violation("Rule 3: consoles cannot import apps/host", source_file, target_dir, stats),
+        false -> {}
+    };
+
+    // Rule 3c: cross-console imports forbidden except wii -> gamecube
+    let same_console: bool8 = bytes_eq(small_name_view(@source_class.console_name), small_name_view(@target_class.console_name));
+    let wii_to_gc: bool8 = bytes_eq(small_name_view(@source_class.console_name), "wii") && bytes_eq(small_name_view(@target_class.console_name), "gamecube");
+    match pillar_eq(source_class.pillar, Pillar::Console) && pillar_eq(target_class.pillar, Pillar::Console) && !same_console && !wii_to_gc {
+        true -> report_violation("Rule 3: forbidden cross-console import", source_file, target_dir, stats),
+        false -> {}
+    };
+
+    // Rule 4: host/ NEVER imports consoles/ or apps/
+    match pillar_eq(source_class.pillar, Pillar::Host) && (pillar_eq(target_class.pillar, Pillar::Console) || pillar_eq(target_class.pillar, Pillar::Apps)) {
+        true -> report_violation("Rule 4: host cannot import consoles/apps", source_file, target_dir, stats),
+        false -> {}
+    };
+
+    // Rule 5: Strict 5-layer acyclic DAG inside runtime/
+    let same_dir: bool8 = bytes_eq(source_dir, target_dir);
+    let both_layered: bool8 = (source_class.runtime_layer <= 4u8) && (target_class.runtime_layer <= 4u8);
+    match pillar_eq(source_class.pillar, Pillar::Runtime) && pillar_eq(target_class.pillar, Pillar::Runtime) && !same_dir && both_layered && (target_class.runtime_layer >= source_class.runtime_layer) {
+        true -> report_violation("Rule 5: reverse or lateral edge inside runtime/ DAG", source_file, target_dir, stats),
+        false -> {}
+    };
+}
+
+// Inspect the loaded text of one `build.omg` file for Rule 6 (`enable_unsafe`)
+// and every `Source::Path { location: "..." }` dependency edge.
+machine inspect_build_file(
+    source_file: @[u8],
+    source_dir: @[u8],
+    contents: @[u8],
+    content_len: u64,
+    stats: @mutable ScanStats
+)
+    requires content_len <= contents.length
+    reaches |process|::StandardError
+{
+    stats.files_checked = stats.files_checked +% 1u64;
+    let source_class: PackageClass = classify_package(source_dir, false);
+
+    // Rule 6: Zero Unsafe / ForeignCodeExecution in runtime/ or consoles/*/core/
+    let unsafe_forbidden: bool8 = pillar_eq(source_class.pillar, Pillar::Runtime) || source_class.is_console_core;
+    let has_unsafe: bool8 = (find_subslice(contents, content_len, "enable_unsafe", 0u64) < content_len) || (find_subslice(
+        contents,
+        content_len,
+        "ForeignCodeExecution",
+        0u64
+    ) < content_len);
+    match unsafe_forbidden && has_unsafe {
+        true -> report_violation("Rule 6: Unsafe/ForeignCodeExecution forbidden in runtime or console core", source_file, "enable_unsafe", stats),
+        false -> {}
+    };
+
+    scan_path_deps(source_file, source_dir, @source_class, contents, content_len, 0u64, stats);
+
+    machine scan_path_deps(
+        source_file: @[u8],
+        source_dir: @[u8],
+        source_class: @PackageClass,
+        contents: @[u8],
+        content_len: u64,
+        cursor: u64,
+        stats: @mutable ScanStats
+    )
+        requires content_len <= contents.length && cursor <= content_len
+        terminates by content_len - cursor
+        reaches |process|::StandardError
+    {
+        let marker: @[u8] = "Source::Path";
+        let found: u64 = find_subslice(contents, content_len, marker, cursor);
+        transition found < content_len {
+            false -> {},
+            true -> parse_dep(source_file, source_dir, source_class, contents, content_len, found, stats)
+        }
+    }
+
+    machine parse_dep(
+        source_file: @[u8],
+        source_dir: @[u8],
+        source_class: @PackageClass,
+        contents: @[u8],
+        content_len: u64,
+        found_pos: u64,
+        stats: @mutable ScanStats
+    )
+        requires content_len <= contents.length && found_pos < content_len
+        terminates by content_len - found_pos
+        reaches |process|::StandardError
+    {
+        let after_marker: u64 = match (found_pos +| 12u64) <= content_len {
+            true -> found_pos +| 12u64,
+            false -> content_len
+        };
+        let open_quote: u64 = find_byte(contents, content_len, 0x22u8, after_marker);
+        let after_open: u64 = match open_quote < content_len {
+            true -> open_quote + 1u64,
+            false -> content_len
+        };
+        let close_quote: u64 = find_byte(contents, content_len, 0x22u8, after_open);
+        match (open_quote < content_len) && (close_quote < content_len) && (after_open <= close_quote) {
+            true -> {
+                let raw_dep: @[u8] = @contents[after_open..close_quote];
+                let resolved: ResolvedPath = resolve_relative_path(source_dir, raw_dep);
+                let target_dir: @[u8] = path_buf_view(@resolved.normalized);
+                let target_class: PackageClass = classify_package(target_dir, resolved.escaped_root);
+                check_dependency_edge(source_file, source_dir, source_class, target_dir, @target_class, stats);
+            },
+            false -> {}
+        };
+        let min_next: u64 = found_pos + 1u64;
+        let next_cursor: u64 = match (close_quote < content_len) && ((close_quote + 1u64) > found_pos) {
+            true -> close_quote + 1u64,
+            false -> min_next
+        };
+        scan_path_deps(source_file, source_dir, source_class, contents, content_len, next_cursor, stats)
+    }
+}
+
+machine should_skip_dir(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    bytes_eq(name, ".") || bytes_eq(name, "..") || bytes_eq(name, ".git") || bytes_eq(name, ".agents") || bytes_eq(name, "build") || bytes_eq(name, "target")
+        || bytes_eq(name, "omega-build") || bytes_eq(name, "node_modules")
+}
+
+machine is_build_manifest(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    bytes_eq(name, "build.omg") || ends_with(name, "_build.omg")
+}
+
+machine store_queue_path(
+    queue_bytes: @mutable [u8],
+    queue_lens: @mutable [u64; 256],
+    slot_index: u64,
+    path: @[u8]
+)
+    requires slot_index < MAX_DIR_QUEUE
+    reaches none
+{
+    let base: u64 = slot_index *% PATH_STRIDE;
+    let copy_len: u64 = match path.length <= PATH_STRIDE {
+        true -> path.length,
+        false -> PATH_STRIDE
+    };
+    copy_loop(queue_bytes, base, path, copy_len, 0u64);
+    queue_lens[slot_index] = copy_len;
+
+    machine copy_loop(
+        dst: @mutable [u8],
+        base: u64,
+        src: @[u8],
+        limit: u64,
+        byte_index: u64
+    )
+        requires limit <= src.length && byte_index <= limit
+        terminates by limit - byte_index
+        reaches none
+    {
+        transition byte_index < limit {
+            false -> {},
+            true -> copy_one(dst, base, src, limit, byte_index)
+        }
+    }
+
+    machine copy_one(
+        dst: @mutable [u8],
+        base: u64,
+        src: @[u8],
+        limit: u64,
+        byte_index: u64
+    )
+        requires limit <= src.length && byte_index < limit
+        terminates by limit - byte_index
+        reaches none
+    {
+        let dst_idx: u64 = base +% byte_index;
+        match dst_idx < dst.length {
+            true -> {
+                dst[dst_idx] = src[byte_index];
+            },
+            false -> {}
+        };
+        copy_loop(dst, base, src, limit, byte_index + 1u64)
+    }
+}
+
+machine load_queue_path(
+    queue_bytes: @[u8],
+    queue_lens: @[u64; 256],
+    slot_index: u64
+) -> PathBuf
+    requires slot_index < MAX_DIR_QUEUE
+    reaches none
+{
+    let base: u64 = slot_index *% PATH_STRIDE;
+    let raw_len: u64 = queue_lens[slot_index];
+    let clamped_len: u64 = match raw_len <= PATH_STRIDE {
+        true -> raw_len,
+        false -> PATH_STRIDE
+    };
+    mutable out: PathBuf = path_buf_empty();
+    let end_idx: u64 = base +% clamped_len;
+    match end_idx <= queue_bytes.length && end_idx >= base {
+        true -> path_buf_append(@mutable out, @queue_bytes[base..end_idx]),
+        false -> {}
+    };
+    out
+}
+
+machine read_and_check_file(
+    file_path: @[u8],
+    dir_path: @[u8],
+    file_buf: @mutable [u8],
+    stats: @mutable ScanStats
+)
+    blocks?
+    terminates?
+    reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let safe_path: bool8 = (file_path.length > 0u64) && |byte_obs|::no_nul(file_path);
+    match safe_path {
+        false -> {},
+        true -> {
+            match blocks? |fs|::Filesystem::read_all(file_path as + |fs_paths|::Path, file_buf, file_buf.length) {
+                |fs|::IoResult::Ok { count } -> {
+                    let clamped: u64 = match count <= file_buf.length {
+                        true -> count,
+                        false -> file_buf.length
+                    };
+                    inspect_build_file(file_path, dir_path, @file_buf[..], clamped, stats);
+                },
+                _ -> {}
+            };
+        }
+    };
+}
+
+machine walk_directory(
+    dir_path: @[u8],
+    queue_bytes: @mutable [u8],
+    queue_lens: @mutable [u64; 256],
+    queue_tail: @mutable u64,
+    file_buf: @mutable [u8],
+    stats: @mutable ScanStats
+)
+    blocks?
+    terminates?
+    reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
+{
+    let safe_dir: bool8 = (dir_path.length > 0u64) && |byte_obs|::no_nul(dir_path);
+    match safe_dir {
+        false -> {},
+        true -> {
+            match blocks? |fs|::Filesystem::open_dir(dir_path as + |fs_paths|::Path) {
+                |fs|::OpenDirResult::Error { .. } -> {},
+                |fs|::OpenDirResult::Ok { directory } -> {
+                    mutable cursor: |fs|::ReadDir = move directory;
+                    blocks? drain_entries(dir_path, @mutable cursor, queue_bytes, queue_lens, queue_tail, file_buf, stats);
+                    _ = blocks? |fs|::Filesystem::close_dir(move cursor);
+                }
+            };
+        }
+    };
+
+    machine drain_entries(
+        dir_path: @[u8],
+        cursor: @mutable |fs|::ReadDir,
+        queue_bytes: @mutable [u8],
+        queue_lens: @mutable [u64; 256],
+        queue_tail: @mutable u64,
+        file_buf: @mutable [u8],
+        stats: @mutable ScanStats
+    )
+        blocks?
+        terminates?
+        reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
+    {
+        let next_res: |fs|::DirEntryResult = blocks? |fs|::Filesystem::read_dir_next(cursor);
+        transition next_res {
+            |fs|::DirEntryResult::Error { .. } -> {},
+            |fs|::DirEntryResult::End -> {},
+            |fs|::DirEntryResult::Ok { entry } -> blocks? handle_entry(dir_path, cursor, entry, queue_bytes, queue_lens, queue_tail, file_buf, stats)
+        }
+    }
+
+    machine handle_entry(
+        dir_path: @[u8],
+        cursor: @mutable |fs|::ReadDir,
+        entry: |fs|::DirEntry,
+        queue_bytes: @mutable [u8],
+        queue_lens: @mutable [u64; 256],
+        queue_tail: @mutable u64,
+        file_buf: @mutable [u8],
+        stats: @mutable ScanStats
+    )
+        blocks?
+        terminates?
+        reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
+    {
+        let name_len: u64 = match entry.name_len <= 765u64 {
+            true -> entry.name_len,
+            false -> 765u64
+        };
+        let entry_name: @[u8] = @entry.name[0u64..name_len];
+        let joined: PathBuf = join_rel_path(dir_path, entry_name);
+        let child_path: @[u8] = path_buf_view(@joined);
+        match {
+            entry.is_dir && !should_skip_dir(entry_name) && ($queue_tail < MAX_DIR_QUEUE) -> {
+                store_queue_path(queue_bytes, queue_lens, $queue_tail, child_path);
+                $queue_tail = $queue_tail + 1u64;
+            },
+            entry.is_file && is_build_manifest(entry_name) -> {
+                blocks? read_and_check_file(child_path, dir_path, file_buf, stats);
+            },
+            _ -> {}
+        };
+        blocks? drain_entries(dir_path, cursor, queue_bytes, queue_lens, queue_tail, file_buf, stats)
+    }
+}
+
+machine write_dec_u64(
+    value: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable digits: [u8; 20];
+    let count: u64 = match value == 0u64 {
+        true -> {
+            digits[0u64] = 0x30u8;
+            1u64
+        },
+        false -> extract_rev(value, @mutable digits, 0u64)
+    };
+    mutable formatted: [u8; 20];
+    reverse_copy(@digits, count, @mutable formatted, 0u64);
+    |console|::Console::write(@formatted[0u64..count]);
+
+    machine extract_rev(
+        remaining: u64,
+        digits: @mutable [u8; 20],
+        count: u64
+    ) -> u64
+        requires count <= 20u64
+        ensures result <= 20u64
+        terminates by 20u64 - count
+        reaches none
+    {
+        transition (remaining > 0u64) && (count < 20u64) {
+            false -> count,
+            true -> push_one(remaining, digits, count)
+        }
+    }
+
+    machine push_one(
+        remaining: u64,
+        digits: @mutable [u8; 20],
+        count: u64
+    ) -> u64
+        requires remaining > 0u64 && count < 20u64
+        ensures result <= 20u64
+        terminates by 20u64 - count
+        reaches none
+    {
+        digits[count] = ((0x30u64 +% (remaining % 10u64)) & 0xFFu64) as u8;
+        extract_rev(remaining / 10u64, digits, count + 1u64)
+    }
+
+    machine reverse_copy(
+        digits: @[u8; 20],
+        count: u64,
+        out: @mutable [u8; 20],
+        index: u64
+    )
+        requires count <= 20u64 && index <= count
+        terminates by count - index
+        reaches none
+    {
+        transition index < count {
+            false -> {},
+            true -> copy_one(digits, count, out, index)
+        }
+    }
+
+    machine copy_one(
+        digits: @[u8; 20],
+        count: u64,
+        out: @mutable [u8; 20],
+        index: u64
+    )
+        requires count <= 20u64 && index < count
+        terminates by count - index
+        reaches none
+    {
+        out[index] = digits[(count - 1u64) - index];
+        reverse_copy(digits, count, out, index + 1u64)
+    }
+}
+
+machine run_check(
+    queue_bytes: @mutable [u8],
+    file_buf: @mutable [u8]
+) -> ScanStats
+    blocks?
+    terminates?
+    reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
+{
+    mutable queue_lens: [u64; 256];
+    zero_lens(@mutable queue_lens, 0u64);
+    store_queue_path(queue_bytes, @mutable queue_lens, 0u64, ".");
+    mutable queue_tail: u64 = 1u64;
+    mutable stats: ScanStats = ScanStats { files_checked: 0u64, edges_checked: 0u64, violations: 0u64 };
+    blocks? bfs_loop(queue_bytes, @mutable queue_lens, 0u64, @mutable queue_tail, file_buf, @mutable stats);
+    stats
+
+    machine zero_lens(
+        lens: @mutable [u64; 256],
+        index: u64
+    )
+        requires index <= MAX_DIR_QUEUE
+        terminates by MAX_DIR_QUEUE - index
+        reaches none
+    {
+        transition index < MAX_DIR_QUEUE {
+            false -> {},
+            true -> clear_one(lens, index)
+        }
+    }
+
+    machine clear_one(
+        lens: @mutable [u64; 256],
+        index: u64
+    )
+        requires index < MAX_DIR_QUEUE
+        terminates by MAX_DIR_QUEUE - index
+        reaches none
+    {
+        lens[index] = 0u64;
+        zero_lens(lens, index + 1u64)
+    }
+
+    machine bfs_loop(
+        queue_bytes: @mutable [u8],
+        queue_lens: @mutable [u64; 256],
+        queue_head: u64,
+        queue_tail: @mutable u64,
+        file_buf: @mutable [u8],
+        stats: @mutable ScanStats
+    )
+        blocks?
+        terminates?
+        reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
+    {
+        transition (queue_head < $queue_tail) && (queue_head < MAX_DIR_QUEUE) {
+            false -> {},
+            true -> blocks? visit_next(queue_bytes, queue_lens, queue_head, queue_tail, file_buf, stats)
+        }
+    }
+
+    machine visit_next(
+        queue_bytes: @mutable [u8],
+        queue_lens: @mutable [u64; 256],
+        queue_head: u64,
+        queue_tail: @mutable u64,
+        file_buf: @mutable [u8],
+        stats: @mutable ScanStats
+    )
+        requires queue_head < MAX_DIR_QUEUE
+        blocks?
+        terminates?
+        reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
+    {
+        let current_dir: PathBuf = load_queue_path(@queue_bytes[..], queue_lens, queue_head);
+        blocks? walk_directory(path_buf_view(@current_dir), queue_bytes, queue_lens, queue_tail, file_buf, stats);
+        blocks? bfs_loop(queue_bytes, queue_lens, queue_head + 1u64, queue_tail, file_buf, stats)
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
+{
+    mutable queue_bytes: [u8; 65536];
+    mutable file_buf: [u8; 32768];
+    let stats: ScanStats = blocks? run_check(@mutable queue_bytes[..], @mutable file_buf[..]);
+    |console|::Console::write("boundary_check: scanned ");
+    write_dec_u64(stats.files_checked);
+    |console|::Console::write(" build manifests, ");
+    write_dec_u64(stats.edges_checked);
+    |console|::Console::write(" path edges, ");
+    write_dec_u64(stats.violations);
+    |console|::Console::write_line(" violations");
+    |exit|::ProcessExit::exit_process(
+        match stats.violations == 0u64 {
+            true -> 0i32,
+            false -> 1i32
+        }
+    );
+}
