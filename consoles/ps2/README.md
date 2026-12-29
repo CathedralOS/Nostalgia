@@ -32,12 +32,24 @@ A successful load resets the CPU, counters and 16 KiB scratchpad. A rejected ima
 - `Unsupported`, `Exception` and `AccessFault` stop at the failed instruction and latch until the next successful load. Inspect `pc`, `in_slot`, `opcode`, `address`, `epc`, `cause` and `fault`. The address refers to the data access when applicable. A failed fetch has no opcode and reports zero.
 - `retired` and `ticks` accumulate since boot. One attempted instruction consumes one logical tick plus bus waits. The RAM bus currently adds zero waits. `clock()` exposes the nominal EE frequency. The current execution model does not predict real hardware timing.
 
+## Optional startup services
+
+`run` always reports a syscall exception. Use `run_with_kernel(console, ram, budget)` from the start to enable a small [single-thread startup model](core/kernel.omg). Both entry points preserve a latched stop. Each handled call consumes one attempt and one tick plus bus waits. The report counts completed CPU instructions in `retired` and handled calls separately in `services`. `last_service` records the last handled selector or zero if none.
+
+Only plain `syscall` instructions outside delay slots can be handled. The selector is the low 32 bits of `v1`. Return values go into `v0`.
+
+- `0x3C SetupThread` records the supplied global pointer, root function and stack. An automatic stack (`a1 = -1`) ends 4 KiB below the top of 32 MiB RAM. An explicit stack ends at `a1 + a2`. The return value leaves 0x2A0 bytes for context at the top. Guest code moves that value into `sp`. With no launch arguments, the service writes zero to `argc` and `argv[0]` at `a3`. A successful setup resets the heap state.
+- `0x3D SetupHeap` records the end pointer for the initial thread. A size of -1 selects the stack base. Fixed sizes select `a0 + a1` even if the nominal stack and heap ranges overlap. This call has no allocator or memory clearing side effects.
+- `0x3E EndOfHeap` returns the previously established limit.
+
+This model requires low RAM addresses, 16-byte stack alignment and a nonzero word-aligned argument buffer outside the reserved context. All memory bounds are checked before mutation. Invalid requests, calls in the wrong order, calls in delay slots and unimplemented services return the original exception. There is no scheduling or firmware exception vector.
+
 ## Scope
 
 - The parser accepts the first line-leading `BOOT2` assignment with a case-insensitive key and `cdrom0:` or `cdrom:` device. It supports printable ASCII paths without whitespace or quotes up to 255 bytes, normalizes separators to `/`, and rejects dot components and empty internal components. It ignores PS1 `BOOT` directives.
 - The loader supports static little-endian ELF32 MIPS executables with up to 128 program headers. It uses virtual addresses, checks alignment and extent, and rejects unmapped addresses and dynamic linking. Overlaps are rejected except for entirely zero-filled segments with the same physical base. Each such segment passes independent validation and counts toward the reported total. The loader clears their combined span once. The PC must be word-aligned with an entire instruction in an executable file-backed segment.
 - The [EE bus](core/memory_map.omg) shares the loader's [RAM map](core/address.omg) and handles aligned little-endian byte, halfword, word and doubleword transfers. It checks the entire backing range before writes. User access to kernel aliases faults. The scratchpad is a separate window at `0x70000000`.
-- The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board admits these operations only when the entire span fits in RAM or scratchpad. There is no BIOS, kernel, TLB or cache simulation, peripheral I/O, graphics or audio. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
+- The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board admits these operations only when the entire span fits in RAM or scratchpad. There is no BIOS, full kernel, TLB or cache simulation, peripheral I/O, graphics or audio. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
 
 ## Verification
 
@@ -47,4 +59,4 @@ From the repository root run
 omega build --offline --compare-tests --build-dir build/ps2/tests consoles/ps2/build.omg
 ```
 
-[Boot tests](tests/boot_tests.omg) construct synthetic configuration files and a two-segment ELF in memory. They compare exact instruction and data bytes, BSS, entry PC, untouched sentinel bytes and rejection statuses. [Console tests](tests/console_tests.omg) run hand-encoded programs and check registers, memory, branch delay slots, split budgets, precise faults and restart behavior. No game or firmware images are needed.
+[Boot tests](tests/boot_tests.omg) construct synthetic configuration files and a two-segment ELF in memory. They compare exact instruction and data bytes, BSS, entry PC, untouched sentinel bytes and rejection statuses. [Console tests](tests/console_tests.omg) run hand-encoded programs and check registers, memory, branch delay slots, split budgets, precise faults and restart behavior. [Startup tests](tests/kernel_tests.omg) check memory sentinels, automatic and explicit bounds, exception preservation and split execution against replay. No game or firmware images are needed.
