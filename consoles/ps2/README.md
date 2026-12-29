@@ -126,7 +126,17 @@ Following [PS2SDK's table lookup](https://ps2dev.github.io/ps2sdk/getkernel_8c_s
 
 [Alarm initialization](https://ps2dev.github.io/ps2sdk/alarm_8c_source.html) installs guest code at physical `0x76000` and EENULL data at `0x82000`. The board permits scalar stores from a handler into one 4 KiB page at each destination. The [installation map](core/installed.omg) tracks written bytes independently of RAM. Reads require coverage of the whole transfer. Only complete words written on the first page can be registered and fetched as handler instructions. These pages are available even without a kernel seed. The guest supplies the code and all arguments. Quadword transfers to unseeded installation pages remain unsupported. A fresh ELF boot clears the map. Save it with the board for replay.
 
-SetSyscall also accepts `0x12C` to record the INTC 12 interrupt vector, mirroring the value when the seeded table has room. This slot is never dispatched as a syscall. Raising and delivering the interrupt are outside this model.
+SetSyscall also accepts `0x12C` to record the INTC 12 interrupt vector, mirroring the value when the seeded table has room. This slot is never dispatched as a syscall. Calling the vector on an interrupt remains unimplemented.
+
+### EE interrupts
+
+The [interrupt controller](core/intc.omg) models the fifteen [EE interrupt sources](https://psi-rockin.github.io/ps2tek/#eeinterrupts). Aligned 32-bit accesses use `0x1000F000` for STAT and `0x1000F010` for MASK, or their supervisor aliases. A one in STAT acknowledges that source. A one in MASK toggles the corresponding enable. Timer 0 through timer 3 feed bits 9 through 12. Status latches independently of the mask. Clearing a timer's mode flag and acknowledging STAT are separate operations. The counters and remembered edges survive budget boundaries.
+
+After thread setup, the [direct-entry queues](core/intc_handlers.omg) support [AddIntcHandler and RemoveIntcHandler](https://ps2dev.github.io/ps2sdk/kernel_8h_source.html) (`0x10`, `0x11`). A shared pool of 32 entries assigns the lowest available positive ID. This capacity and ID policy are local choices. Zero inserts at the front, minus one appends, and another ID inserts before that handler on the same cause. The model records the callback, argument, flag and global pointer. It accepts only aligned entries in backed user RAM above the reserved MiB. Failure returns minus one. Removal returns zero on success.
+
+Enable and disable use [selectors](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) `0x14` and `0x15`, plus interrupt forms `-0x1A` and `-0x1B`. They change the same mask visible through MMIO and return one only on a change. Unsupported mask indices preserve the syscall exception. The [controller tests](tests/intc_tests.omg) cover the edge latch, MMIO, handler ordering, removal and mask changes. Only timer sources are wired. Pending status does not yet drive COP0, enter an exception or execute queued callbacks.
+
+### Guest handler return
 
 A branch to the synthetic return address `0x800F7FF0` completes the call only after its delay instruction retires. The trampoline restores the saved caller state, leaves the guest's other register changes including `v0` intact, and resumes at the instruction following the syscall. No synthetic instruction retires. Faults and budget stops preserve the pending frame in `state.frame`. Save it with the rest of the console and RAM for replay. Resuming a paused handler with raw `run` returns `KernelRequired` without latching or advancing. Continue with `run_with_kernel`.
 
@@ -149,7 +159,7 @@ The [GS display registers](core/gs.omg) accept aligned 64-bit stores to physical
 The model uses the runner's logical ticks as EE cycles. BUSCLK, BUSCLK/16 and BUSCLK/256 thus advance a counter every 2, 32 or 512 ticks. Dividers share the absolute clock phase. Each MMIO access samples the timer at the bus transaction tick. Returning from a run also synchronizes counters to the reported tick, including when a fault ends the run. Splitting an instruction budget does not reset the phase.
 
 - COUNT wraps at 16 bits. Zero-return mode clears it on equality with COMP. Writing a compare value at or below the current count waits for wrap.
-- Compare and overflow flags latch when the corresponding interrupt enable is set. Writing a one clears that flag. The per-channel edge counts advance only on a fresh latch. Interrupt routing and delivery are not implemented.
+- Compare and overflow flags latch when the corresponding interrupt enable is set. Writing a one clears that flag. The per-channel edge counts advance only on a fresh latch. The controller latches these edges on INTC accesses and at each execution boundary.
 - `capture_sbus` latches both HOLD registers at a supplied SBUS event. There is no autonomous SBUS source yet.
 - Selecting HBlank before a supported GS mode is programmed, video gating, register holes and unsupported widths stop on the original MMIO instruction. Inspect `ps2.timers.reject` and `ps2.timers.rejected_mode` for details. Failed writes leave the addressed register unchanged.
 
