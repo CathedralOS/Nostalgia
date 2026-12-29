@@ -15,3 +15,9 @@ Windows adds `.exe`. In a clean checkout the manifest totals should match. The t
 Directory slots are reused as traversal proceeds. A scan fails on more than 512 pending directories, paths exceeding the 256-byte buffer, manifests over 128 KiB or unreadable inputs. The parser is a literal text scanner, so review computed dependencies manually.
 
 Run `python tools/boundary_check/test_scan.py build/boundary/nostalgia_boundary_check.exe` to exercise coverage and error reporting with temporary manifests. Omit the suffix on Unix.
+
+## Source review
+
+From the root run `python tools/boundary_check/review.py . ../Silicon` with Python 3.10 or newer. Omit the second path if only Nostalgia is checked out. This reads tracked and non-ignored untracked files from each Git root.
+
+The check fails on single-letter imports in console, runtime and processor source and on broken inline links to local Markdown or Omega files. Links outside a checkout are skipped. It also reports the five files with the most single-letter locals and folders with more than eight source entries. Review those results in context. Instruction and device catalogs can be flat. Tests, fixtures and physical board models are excluded from the naming and folder counts.
