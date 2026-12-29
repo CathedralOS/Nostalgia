@@ -122,6 +122,12 @@ Provide 2 MiB of caller-owned wave memory alongside RAM and VRAM by calling `run
 
 The [G2 controller](core/g2.omg) retains four channels of 32-byte aligned address and length settings. Channel zero supports both directions of CPU-initiated transfer between backed Area 3 RAM and wave memory within the configured address range. Transfers complete at the instruction boundary. A one-shot transfer clears enable. Completion sets Holly normal bit 15. Unsupported endpoints, enabled expansion channel starts, suspension, automatic triggers, zero lengths and invalid ranges stop a requested transfer without partial copies or completion. The model omits DMA bus latency, hardware error signaling, concurrent transfers, sound CPU execution and audio output.
 
+### Modem identification
+
+The [modem slot](core/modem.omg) exposes an identification window at physical `0x00600000–0x006003FF` through the SH-4 address aliases. Byte reads select one of two fields by address bit 2. At offset 0 the region is 2 for the default `Rockwell336Us` profile and 1 for `Rockwell336Japan`. At offset 4 the high nibble identifies Rockwell and the low nibble selects 33.6 kbps, giving `0x10`. This pair repeats every eight bytes. The board never selects a profile based on the disc.
+
+Set `board.modem` using `Profile` from `core/modem.omg`. The selection survives loading a new executable and is part of each snapshot. `Profile::Unmapped` retains strict bus faults for the entire slot. Wider accesses, fetches, writes and controller accesses from offset `0x400` remain unsupported. The [G2 tests](tests/g2.omg) check guest reads through aliases, profile changes, replay, privilege and bus faults. There is no modem protocol, line state, expansion device or networking.
+
 ## Video connector
 
 The [connector](core/cable.omg) defaults to VGA. Call `connect(@mutable dc, |cable|::Cable::Rgb)` or select `Composite` to change it. Pins 8 and 9 on SH-4 port A report VGA (0), RGB (2) or composite (3) when read as inputs. A successful direct load preserves the connector, sets the display mode latch to the cable code and clears the ARM reset request. The initial scan geometry remains VGA until guest software programs it.
