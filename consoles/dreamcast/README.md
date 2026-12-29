@@ -13,7 +13,7 @@ mutable dc: |console|::Console = |console|::create();
 let loaded: bool8 = |console|::load(@mutable dc, ram, executable);
 ```
 
-A successful load copies the file to RAM offset `0x10000`, sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. These are explicit direct-entry settings. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the file extent retain their old contents, so clear RAM before a cold start.
+A successful load copies the file to RAM offset `0x10000`, sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. VBR and GBR start at `0x8C000000` so the guest can install exception handlers in low RAM. These are direct-entry settings. No BIOS vectors or handlers are installed by the loader. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the file extent retain their old contents, so clear RAM before a cold start.
 
 ## Running and replay
 
