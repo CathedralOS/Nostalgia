@@ -24,6 +24,14 @@ The fixed path and header limits, overlap rejection and static executable requir
 
 The register descriptions are provisional. The low and KSEG0 aliases follow the [PSX scratchpad convention](https://psx-spx.consoledev.net/memorymap/#memory-map). Restricting placements to distinct, aligned blocks inside that range, preserving data on remap, starting detached with cleared bytes and rejecting uncached accesses are conservative model choices. PS2 hardware behavior beyond the observed startup mappings remains unverified.
 
+## IOP DMA and interrupts
+
+[Wisi's IOP DMAC notes](https://gist.github.com/uyjulian/f3220a7f55110f05c3664cb40f64b02c#file-iop_dmac-txt) describe channel-specific masks, tag-count addresses, arbitration, DICR flags, interrupt gating and suspension. [PS2tek](https://psi-rockin.github.io/ps2tek/) gives the IOP DMA and interrupt register maps, including the I_CTRL read side effect. [PS2SDK DMACMAN](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/dmacman/src/dmacman.c#L454-L456) supplies the priority profile. [INTRMAN](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/intrman/src/intrman.c#L578-L688) acknowledges flags and toggles the master interrupt gate.
+
+The [PSX DMA reference](https://psx-spx.consoledev.net/dmachannels/) describes OTC burst controls, retained start address, address wrap and the IRQ3 edge latch. [DuckStation's OTC transfer](https://github.com/stenzek/duckstation/blob/master/src/core/dma.cpp#L819) provides a comparison for the reverse links and terminator. These legacy behaviors, the reset gates and the one-word grant cadence are explicit emulation choices pending direct PS2 hardware measurements. The board routes the interrupt to Silicon's R3000A external pin (Cause.IP2).
+
+The local paired SCPH-39001 firmware issued an SB at `0xBF802070` after DMA setup. The diagnostic capture records the observed byte on this port. No hardware output or readback has been inferred.
+
 ## Reset I/O and EE serial
 
 The [PS2SDK IOP register header](https://github.com/ps2dev/ps2sdk/blob/master/common/include/iop_regs.h#L367) specifies a byte at `0xBF803204`. [PCSX2's TOOL configuration](https://github.com/PCSX2/pcsx2/commit/c1d46b1866) identifies the board register. [PS2-native's firmware and PS2Ident analysis](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.1-STATUS.md#L23-L43) distinguishes development hardware from the no-TOOL case and describes the limits of the `0xFF` assumption. We have no direct retail hardware measurement.
