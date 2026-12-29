@@ -83,7 +83,7 @@ The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 
 
 The runner uses [Silicon's paired FMOV port](https://github.com/CathedralOS/Silicon/pull/59) for aligned eight-byte transfers to main RAM and VRAM. The even floating-point register goes at the lower address. Both longwords are checked against the caller's backing before either is written. The [texture window](core/vram.omg) maps consecutive words to different banks, while the framebuffer view maps them contiguously. See the [Dreamcast memory map](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=19) and [VRAM interleaving](https://www.dreamcast.wiki/VRAM). Wave RAM, device registers, TA FIFO and store queues do not accept paired accesses here. [Board tests](tests/board.omg) cover the `0xF40A` store, mirrored RAM, short backing, retry and device rejection.
 
-The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, 3D rendering and sound remain outside this model. Reaching a budget only confirms that instructions executed.
+The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, textured 3D rendering and sound remain outside this model. Reaching a budget only confirms that instructions executed.
 
 The [SH7750 serial port](https://github.com/CathedralOS/Silicon/pull/49) advances alongside the TMU every fourth retirement. The peripheral clock phase and FIFOs survive split runs. Completed transmissions update `cpu.scif.sent` and `cpu.scif.last`. The default link has no connected peer.
 
@@ -159,13 +159,14 @@ On an access fault, `requested_sectors(@dc, report)` may identify a candidate da
 
 ## PowerVR display registers
 
-The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands remain unmapped.
+The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation.
 
 | Offsets | Model |
 | --- | --- |
 | `0x000–0x004` | ID and revision are read-only and return `0x17FD11DB` and `0x11`. Writes fault. |
 | `0x008` | SOFTRESET retains the low three pins until released. Direct entry starts with the pins released. |
-| `0x020`, `0x02C–0x030` | PARAM_BASE and REGION_BASE retain 24-bit byte addresses aligned to 1 MiB and 8 bytes respectively. SPAN_SORT_CFG retains bits 0, 8 and 16. |
+| `0x014` | STARTRENDER writes execute the supported [display list](#drawing-from-a-core-display-list) in VRAM. Reads fault. |
+| `0x020`, `0x02C–0x030` | PARAM_BASE and REGION_BASE retain 24-bit byte addresses aligned to 1 MiB and 4 bytes respectively. SPAN_SORT_CFG retains bits 0, 8 and 16. |
 | `0x040` | VO_BORDER_COL retains the 24-bit color and chroma bit. |
 | `0x044–0x054`, `0x05C–0x064` | Framebuffer read and write formats, field offsets, write stride and read dimensions. |
 | `0x068–0x06C` | Write clip limits are inclusive, with 11-bit X and 10-bit Y coordinates. `inside_clip` rejects inverted ranges. |
@@ -203,7 +204,7 @@ Writing `0x80000000` to TA_LIST_INIT snapshots the [TA registers](core/ta.omg) a
 
 `burst(@mutable dc.pvr.ta, physical, bytes)` accepts a complete aligned 32-byte transfer at `0x10000000–0x107FFFFF` or `0x12000000–0x127FFFFF`. The [decoder](core/ta_packets.omg) handles single-volume packed polygons in opaque, translucent and punch-through lists. It accepts vertex types 0, 3 and 4 and preserves floating-point bit patterns. Each triangle result carries three vertices in arrival order, winding parity, a strip-end flag and the polygon state. Unsupported formats and invalid sequences leave the stream unchanged. A caller must consume each result before advancing.
 
-Store queue and channel 2 DMA delivery remain disconnected. Scalar writes to the FIFO fault. Closing a list records the input boundary only. There is no object binning, parameter writeback, rendering, list interrupt or completion signal. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip.
+Store queue and channel 2 DMA delivery remain disconnected. Scalar writes to the FIFO fault. Closing a list records the input boundary only. The TA does not yet bin objects, write parameters to VRAM or signal list completion. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip.
 
 ## PowerVR tile and fog setup
 
@@ -211,7 +212,18 @@ The [ISP setup](core/isp.omg) starts with FPU_PARAM_CFG `0x0007DF77`, HALF_OFFSE
 
 For a nonnegative finite binary32 reciprocal depth, [fog](core/fog.omg) exposes `coefficient(@dc.pvr.fog, z_bits)`. It scales depth with the programmed mantissa and signed exponent, clamps the lookup, and interpolates the two coefficients from a single table entry. The functional model uses all remaining fractional bits and rounds to the nearest integer with ties upward. Hardware interpolation precision is unverified.
 
-The settings are preserved in console snapshots. The helpers do not traverse object lists or draw pixels. STARTRENDER still faults and no render-complete event is generated. [Synthetic tests](tests/geometry.omg) cover aliased SH-4 accesses, split execution, register masks, sort selection, punch-through boundaries and fog interpolation.
+The settings are preserved in console snapshots. [Synthetic tests](tests/geometry.omg) cover aliased SH-4 accesses, split execution, register masks, sort selection, punch-through boundaries and fog interpolation.
+
+### Drawing from a CORE display list
+
+An SH-4 longword write to `0xA05F8014` starts the [renderer](core/render.omg). Supply VRAM through `run_with_vram` or `run_with_sectors`. The CPU can populate the list through the linear 32-bit video memory aperture. The renderer reads the region array from REGION_BASE, absolute object list pointers and PARAM_BASE-relative parameters. The list and framebuffer must have disjoint backing. Validation walks all regions before any writes. A failure leaves VRAM and completion bits unchanged so the caller can retry the same guest instruction.
+
+- A region covers a 32×32 tile. Both header formats are supported, up to 2,048 records ending with the last-region bit. Each tile must clear depth and flush the result. All lists except opaque must have their empty bit set.
+- ISP_BACKGND_T selects a solid background at strip offset zero with skip one. An opaque pointer may be empty, point directly to an end link or select one independent triangle followed by an end link. This profile uses the always depth function and no culling for triangles. It accepts untextured flat color or identical Gouraud colors with source replacement, no fog and no color clamp.
+- The [rasterizer](core/raster.omg) accepts vertex coordinates from 0 through 2048 in exact half-pixel increments. It tests signed edges at the FPU sampling position selected by HALF_OFFSET. Ties use a top-left rule. FB_X_CLIP and FB_Y_CLIP are inclusive. Linear field one writes use FB_W_LINESTRIDE in eight-byte units and pack modes 0, 1, 3, 4, 5 and 6.
+- The supported draw completes synchronously. Holly normal bits 0–2 latch together. Pipeline or SDRAM reset, textured shading, additional objects, multipass, scaling, interlace, 16-bit dithering and render-to-texture remain unsupported. This model does not simulate pipeline latency.
+
+The [guest tests](tests/render.omg) issue 49 SH-4 writes to build and launch a scene, read the completion flags, check all 16 raw RGB565 pixels and sample scanout. They also test a two-tile RGB888 surface, replay, clipping, malformed lists and short backing. These tests use synthetic display lists. Retail gameplay remains unverified.
 
 With Silicon `971e2d8`, four local CHDs previously stopped at `0xA05F8098` were checked using `chd_probe <path> 10000000 --sysinfo`. 102 Dalmatians (UK), 4 Wheel Thunder (USA) and Dead or Alive 2 (USA) reached the instruction limit. Quake III Arena (USA) stopped at PC `0x8C024608` on unsupported opcode `0xF40A`. These checks establish progress beyond register setup. They do not establish drawing or gameplay.
 
