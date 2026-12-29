@@ -16,6 +16,7 @@ omega build --offline --compare-tests --build-dir build/chd-probe apps/chd_probe
 Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
 ./build/chd-probe/omega-program.exe 'D:\Games\title.chd'
 ./build/chd-probe/omega-program.exe 'D:\Games\title.chd' 2000000
+./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 10000000 --sysinfo
 ./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel
 ```
 
@@ -26,10 +27,12 @@ For PS2, append `--kernel` after the optional limit to opt into [direct-entry st
 The probe uses one read-only handle and one cached hunk per reader. Close the reader before reusing its storage. A missing track, unreadable sector, malformed directory record or unsupported image causes a failed read. Discard the destination buffer after failure. Diagnostics identify the failed stage, including opening or decoding track metadata, finding the expected ISO root, reading the boot path and locating the executable. A missing root can indicate a different track layout. It does not establish image corruption.
 
 - PS2 discs use the root `SYSTEM.CNF` and its `BOOT2` path. The [ELF loader](../../consoles/ps2/README.md) validates the complete file before writing to 32 MiB of fresh RAM. The first PC is the mapped entry point. The board then attempts the requested number of R5900 instructions. Inspect the separate stop PC, opcode, branch slot, exception fields and syscall register when present. This requires a sibling [Silicon checkout with quadword support](https://github.com/CathedralOS/Silicon/pull/34).
-- Dreamcast GD-ROMs use the high-density volume at LBA 45016. Read the IP.BIN header at LBA 45000, look up the named file, then enter the [Dreamcast board](../../consoles/dreamcast/README.md) with 16 MiB of fresh RAM, 8 MiB of video RAM and 2 MiB of wave memory for the requested SH-4 instruction limit. Use [Silicon with SH-4 support](https://github.com/CathedralOS/Silicon/pull/42) beside Nostalgia.
+- Dreamcast GD-ROMs use the high-density volume at LBA 45016. Read the IP.BIN header at LBA 45000, look up the named file, then enter the [Dreamcast board](../../consoles/dreamcast/README.md) with 16 MiB of fresh RAM, 8 MiB of video RAM and 2 MiB of wave memory for the requested SH-4 instruction limit. The [sector adapter](gd_media.omg) stages a 16 MiB window outside the console. It starts with the boot sector at FAD 45150. When an incomplete PIO packet or G1 DMA request needs additional data, it subtracts the 150-frame lead-in and fetches whole 2048-byte sectors from the mounted data tracks. Each retry resumes the pending access under the original retirement limit. A failed read, unsupported track, out-of-range request or repeated fault with the same resident data returns the guest stop without posting completion. Use current [Silicon](https://github.com/CathedralOS/Silicon) beside Nostalgia.
 - Limits include 64 KiB hunks, 2048-byte cooked or 2448-byte CD units, CHGD or CHT2 track metadata, a primary descriptor at session sector 16, 16 MiB directories, 8 KiB configurations and 32 MiB boot files. Only contiguous files are supported. This physical LBA reader does not model CD audio playback, virtual pregaps, subchannel timing, Joliet or UDF.
 
 For both systems, exit 0 reports a successful load. Read the stop reason to distinguish an instruction limit from an unsupported opcode, exception or bus fault. These are direct-entry diagnostics that skip firmware. Reaching the instruction limit can also mean the CPU is looping.
+
+For Dreamcast, append `--sysinfo` to install an optional [system information routine](../../consoles/dreamcast/README.md#optional-system-information) with a fixed synthetic console ID (`TEST0001`) and property bytes (`00000`, ASCII). The probe prints when this profile is active. The default leaves the vector empty. The flag cannot be combined with `--kernel` or used on PS2 images. The routine supplies only SYSINFO initialization and ID lookup. Reaching a later instruction still does not demonstrate gameplay.
 
 ## Verification
 

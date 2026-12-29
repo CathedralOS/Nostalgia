@@ -8,6 +8,18 @@ Original Omega implementation and synthetic tests for Nostalgia. Instruction exe
 
 The fixed path and header limits, overlap rejection and static executable requirements are restrictions of this implementation.
 
+## Reset I/O and EE serial
+
+The [PS2SDK IOP register header](https://github.com/ps2dev/ps2sdk/blob/master/common/include/iop_regs.h#L367) specifies a byte at `0xBF803204`. [PCSX2's TOOL configuration](https://github.com/PCSX2/pcsx2/commit/c1d46b1866) identifies the board register. [PS2-native's firmware and PS2Ident analysis](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.1-STATUS.md#L23-L43) distinguishes development hardware from the no-TOOL case and describes the limits of the `0xFF` assumption. We have no direct retail hardware measurement.
+
+[PS2SDK's serial header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/sio.h#L26-L76) names the UART ports, status bits and FIFO resets. Its [initialization and character routines](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/src/sio.c#L27-L85) show the framing fields, CPU clock divisor, polling for eight queued bytes and byte stores to TXFIFO. The deterministic queue models the resulting frame duration without a separate shift register, receiver or external cable.
+
+## RDRAM and reset profile
+
+[PS2tek's RDRAM notes](https://israpps.github.io/ps2tek/PS2/EE/RDRAM_Init.html) and [PCSX2 hardware reads](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/HwRead.cpp#L136-L172) document the two-device profile and configuration replies `0x0D0D` and `0x0090`. [PCSX2 hardware reset](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Hw.cpp#L35-L36) supplies the fixed D_ENABLER value. [Hardware revision reports](https://www.psx-place.com/threads/request-im-collecting-info-about-ps2-consoles-revisions.23276/page-3) describe variation in this value and the two observed F500 writes. The profile does not identify the actual hardware associated with a ROM.
+
+The [Direct RDRAM datasheet, InitDev](https://retrocdn.net/images/6/68/Direct_RDRAM_datasheet.pdf#page=28) describes assignment through repeaters. [Elpida's later serial packet and register tables](https://datasheet.octopart.com/EDR2518ABSE-8C-E-Elpida-datasheet-182244612.pdf#page=34) give the packet lengths and reset sequence. These describe related parts. We use a five-bit ID and the later CLRR encoding. [The PS2-native serial notes](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.3-STATUS.md) and [observed boot sequence](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.5-STATUS.md) cross-check EE field placement, latch accesses and the hypothesis that broadcast SOP 0xE configures the SIO pins. The [Intel controller datasheet](https://dtsheet.com/doc/657107/intel-298020-002) describes this pin setup separately from device reset. The EE opcode mapping, control latches, timing, preservation of programmed fields across SETR, and zero result for a missing INIT/31 target are compatibility assumptions pending hardware verification.
+
 ## Direct-entry startup model
 
 [PS2SDK startup code](https://ps2dev.github.io/ps2sdk/ee_2startup_2src_2crt0_8c_source.html) shows the argument registers, the guest move into `sp` and the call to `SetupHeap`. Its [linker defaults](https://github.com/ps2dev/ps2sdk/blob/master/ee/startup/src/linkfile) use -1 for the automatic stack address and heap size. The [EE syscall table](https://www.psdevwiki.com/ps2/EE_Syscalls) identifies selectors 0x3C through 0x3E.

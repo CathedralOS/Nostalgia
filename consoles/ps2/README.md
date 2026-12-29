@@ -6,6 +6,40 @@ The [ROM0 probe](../../apps/ps2_rom_probe/README.md) exercises an EE firmware re
 
 The reset PC is `0xBFC00000`. ROM0 spans physical `0x1FC00000–0x1FFFFFFF` and the corresponding KSEG0 and KSEG1 aliases. Stores fault. Calls use no host clock, synthetic syscall services or file I/O. Reset does not run an IOP, initialize a disc or populate the separate direct-entry kernel.
 
+## Reset I/O and EE serial output
+
+The byte at physical `0x1F803204` and its KSEG0/KSEG1 aliases identifies an attached TOOL board. This retail profile assumes an absent board returns `0xFF` on a pulled-high bus. The exact byte on retail hardware is unverified. Wider loads, stores, instruction fetches and neighboring addresses remain unmapped. The IOP itself does not run.
+
+The [EE serial port](core/sio.omg) exposes polling and a transmit-only endpoint under `0x1000F100` and its two supervisor aliases. Use 32-bit accesses to the control registers and a byte store for TXFIFO.
+
+| Offset | Supported behavior |
+| --- | --- |
+| 0x00 LCR | CPU clock selection and 7/8 data bits, one/two stop bits and parity configuration. |
+| 0x10 LSR, 0x20 IER | Clear line status with no receiver. Interrupt enables must stay zero. |
+| 0x30 ISR | Bits 12–15 give the transmit queue length. Bit 1 latches when the queue drains. Writing one to bit 1 or queuing a new byte clears the latch. |
+| 0x40 FCR | Bits 0 and 2 together discard pending transmission and hold the transmit FIFO in reset. Previously completed bytes remain available. |
+| 0x50 BGR | Low byte sets the divisor and bits 8–9 set the power-of-four prescaler. |
+| 0x80 TXFIFO | Eight transmit slots. The oldest byte remains counted until its frame completes. |
+
+Set LCR bit 5 and a nonzero BGR divisor before transmitting. Each serialized bit consumes `256 × divisor × 4^prescaler` logical EE ticks. A frame includes one start bit, data bits, optional parity and stop bits. Queue depth, phase and the completed-byte ring are part of the console snapshot. `ps2.serial.sent` counts completed bytes. The latest 256 are available by zero-based sequence number in `ps2.serial.history[sequence & 255]`. No host output occurs inside the board. FIFO occupancy at the frame boundary and empty-event behavior are functional assumptions. Unsupported accesses, full-queue writes, reprogramming the line or baud rate mid-frame, and receive FIFO reads fault.
+
+[Reset I/O tests](tests/reset_io_tests.omg) exercise alias and privilege checks, guest polling across a split budget, FIFO overflow and reset, seven-bit data, clock wraparound and access faults. With Silicon `d0c2abb`, 17 of 20 local ROM0 images reached a graphics register store at `0xB2000010`. The other three stopped at an unsupported division instruction. In an instrumented run, SCPH-10000 programmed LCR to `0x20` before that stop. Transmission is verified with synthetic code.
+
+## EE memory initialization
+
+The [memory controller](core/mch.omg) models selected 32-bit registers under physical `0x1000F400` and the supervisor aliases. A successful boot or reset clears pending operations, device IDs and programming history. Include `ps2.memory` in a checkpoint. It contains both the live device chain and any transaction waiting to complete.
+
+- `0x1000F500` accepts the observed cold-start words 1 and `0xFFFFFFFF`. It records the word only. Its meaning is unknown. Reads and other values fault.
+- `D_ENABLER` at `0x1000F520` reports `0x1201` as a fixed reset profile across all input images. No board revision is inferred from a ROM filename. DMA control writes are unimplemented.
+- `F400`, `F420`, `F450`, `F460`, `F480`, `F490`, `F4A0` and `F4C0` retain written values for readback. Only `F400` permits a read before its first write, returning zero. `F480` also permits a low halfword read. These latches have no modeled timing or calibration effects. `F410` accepts zero initialization and readback only. Starting its undocumented operation faults.
+- `MCH_RICM` at `0x1000F430` starts serial transactions with bit 31 set and reports that bit as busy. `MCH_DRD` at `0x1000F440` supplies the low 16 data bits for writes and receives serial read results. The previous register contents remain visible until the operation completes. Writes to either serial port while busy fault.
+
+The [two-device RDRAM chain](core/rdram.omg) models serial pin initialization, SETR, CLRR, SETF and register transactions. A broadcast INIT write can turn off both serial repeaters. Assigning a new serial ID to the first visible device at ID 31 and enabling its repeater exposes the next device. With both assigned, an INIT read at ID 31 returns zero. Repeated reads of the data port never advance enumeration. Configuration registers 0x23 and 0x24 identify the selected profile. The independently writable DEVID and a subset of timing and test registers retain their programmed fields. Undefined reads, invalid fields, ambiguous responses and unsupported commands fault.
+
+The functional model budgets one microsecond per serial clock. A 16-clock control operation takes 4,719 logical EE ticks and a 64-clock register operation takes 18,875, rounded up. SETR needs another 16-clock gap before CLRR. These are deterministic timing assumptions. The model does not simulate physical calibration or gate RAM access on firmware setup.
+
+[Controller tests](tests/mch_tests.omg) verify device numbering, delayed data publication, register bounds, reset spacing, tick wraparound and replay through an in-flight operation. Earlier ROM0 checks with Silicon `47c7fdd` observed both accepted F500 values. Five of six images reached an unmapped byte read at `0xBF803204`, and one stopped on an unsupported instruction. These runs did not reach the serial registers.
+
 ## Direct ELF entry
 
 The `nostalgia_console_ps2` package resolves the game executable named in a PS2 disc configuration and maps a validated executable into caller-owned Emotion Engine RAM. The caller supplies both files. No filesystem access or system clock is required.

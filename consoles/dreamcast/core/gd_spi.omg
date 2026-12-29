@@ -1,0 +1,263 @@
+// Sega Packet Interface. The medium is a caller-supplied FAD-indexed
+// window of whole 2048-byte user sectors. No filesystem or host clock.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use core/holly.omg;
+
+public data Phase [copy] {
+    case Idle;
+    case Packet;
+    case Dma;
+    case Pio;
+}
+
+public data Drive [copy] {
+    phase: Phase;
+    words: [u32; 6];
+    received: u32;
+    features: u32;
+    select: u32;
+    count: u32;
+    sector_count: u32;
+    mode: u32;
+    fad: u32;
+    sectors: u32;
+    cursor: u32;
+    interrupt: bool8;
+    masked: bool8;
+}
+
+public machine mapped(
+    address: u32
+) -> bool8
+    reaches none {
+    address < 0xE0000000u32 && (address & 0x1FFFFF00u32) == 0x005F7000u32
+}
+
+machine signal(
+    d: @mutable Drive,
+    system: @mutable |holly|::SystemBus,
+    pending: bool8
+)
+    reaches none {
+    d.interrupt = pending;
+    let line: u32 = match pending && !d.masked {
+        true -> 1u32,
+        false -> 0u32
+    };
+    system.pending.external = (system.pending.external & 0xFFFFFFFEu32) | line;
+}
+
+public machine complete(
+    d: @mutable Drive,
+    system: @mutable |holly|::SystemBus
+)
+    reaches none {
+    d.phase = Phase::Idle;
+    d.count = 0u32;
+    signal(d, system, true);
+}
+
+// An absent or incomplete window is retryable. A packet identifies FADs,
+// never raw byte offsets into a caller's file or container.
+public machine source(
+    d: @Drive,
+    first: u32,
+    bytes: u64
+) -> u64
+    reaches none {
+    let start: u64 = ((d.fad as u64) -% (first as u64)) *% 2048u64;
+    transition {
+        d.fad < first || d.sectors == 0u32 || bytes % 2048u64 != 0u64 -> bytes,
+        start +| (d.sectors as u64) *| 2048u64 > bytes -> bytes,
+        _ -> start
+    }
+}
+
+public machine packet_fad(
+    d: @Drive
+) -> u32
+    reaches none {
+    ((d.words[1] & 255u32) <<% 16u32) | (d.words[1] & 0xFF00u32) | (d.words[2] & 255u32)
+}
+
+machine receive(
+    d: @mutable Drive,
+    system: @mutable |holly|::SystemBus,
+    word: u32,
+    first: u32,
+    size: u64
+) -> bool8
+    reaches none {
+    // Reject unsupported final words without consuming the last packet word.
+    transition {
+        d.phase != Phase::Packet -> false,
+        d.received < 5u32 -> {
+            d.words[d.received as u64] = word;
+            d.received = d.received +| 1u32;
+            true
+        },
+        _ -> {
+            let fad: u32 = packet_fad(@$d);
+            let sectors: u32 = ((d.words[4] & 255u32) <<% 16u32) | (d.words[4] & 0xFF00u32) | (word & 255u32);
+            transition {
+                d.words[0] == 0u32 && size >= 2048u64 && size % 2048u64 == 0u64 && (d.words[1] | d.words[2] | d.words[3] | d.words[4] | word) == 0u32 -> {
+                    d.received = 6u32;
+                    complete(d, system);
+                    true
+                },
+                d.words[0] != 0x2030u32 || (d.words[2] & 0xFF00u32) != 0u32 || d.words[3] != 0u32 || (word & 0xFF00u32) != 0u32 -> false,
+                sectors == 0u32 || fad +| sectors > 0x1000000u32 || d.features > 1u32 -> false,
+                d.features == 0u32 && (fad < first || ((fad as u64) -| (first as u64)) >= size / 2048u64 || size % 2048u64 != 0u64) -> false,
+                d.features == 0u32 && (sectors != 1u32 || (d.count != 0u32 && d.count < 2048u32)) -> false,
+                _ -> {
+                    d.words[5] = word;
+                    d.received = 6u32;
+                    d.fad = fad;
+                    d.sectors = sectors;
+                    d.cursor = 0u32;
+                    match d.features == 1u32 {
+                        true -> {
+                            d.phase = Phase::Dma;
+                        },
+                        false -> {
+                            d.phase = Phase::Pio;
+                            d.count = 2048u32;
+                            signal(d, system, true);
+                        }
+                    };
+                    true
+                }
+            }
+        }
+    }
+}
+
+machine status(
+    d: @Drive
+) -> u32
+    reaches none {
+    transition d.phase {
+        Phase::Idle -> 0x50u32,
+        Phase::Packet -> 0x58u32,
+        Phase::Pio -> 0x58u32,
+        Phase::Dma -> 0x80u32
+    }
+}
+
+public machine read(
+    d: @mutable Drive,
+    system: @mutable |holly|::SystemBus,
+    first: u32,
+    sectors: @[u8],
+    access: |bus|::BusAccess
+) -> |bus|::BusReadResult
+    reaches none {
+    let port: u32 = access.address & 255u32;
+    let invalid: |bus|::BusReadResult = |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0u32, 0u32);
+    transition {
+        access.kind == |bus|::BusAccessKind::InstructionFetch -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedInstructionFetch, 0u32, 0u32),
+        access.kind != |bus|::BusAccessKind::DataRead -> invalid,
+        port == 0x80u32 && access.width == |bus|::BusWidth::Halfword16 && d.phase == Phase::Pio -> {
+            let start: u64 = source(@$d, first, sectors.length);
+            let pos: u64 = start +| (d.cursor as u64);
+            let next: u64 = pos +| 1u64;
+            transition pos < sectors.length && next < sectors.length && d.cursor <= 2046u32 {
+                true -> {
+                    let word: u32 = (sectors[pos] as u32) | ((sectors[next] as u32) <<% 8u32);
+                    d.cursor = d.cursor +| 2u32;
+                    match d.cursor == 2048u32 {
+                        true -> {
+                            complete(d, system);
+                        },
+                        false -> {}
+                    };
+                    |bus|::ok_read(word, 0u32)
+                },
+                false -> invalid
+            }
+        },
+        access.width != |bus|::BusWidth::Byte8 -> invalid,
+        port == 0x18u32 -> |bus|::ok_read(status(@$d), 0u32),
+        port == 0x9Cu32 -> {
+            signal(d, system, false);
+            |bus|::ok_read(status(@$d), 0u32)
+        },
+        port == 0x84u32 -> |bus|::ok_read(0u32, 0u32),
+        port == 0x88u32 -> {
+            let reason: u32 = match d.phase {
+                Phase::Idle -> 3u32,
+                Phase::Packet -> 1u32,
+                _ -> 2u32
+            };
+            |bus|::ok_read(reason, 0u32)
+        },
+        port == 0x8Cu32 && sectors.length >= 2048u64 && sectors.length % 2048u64 == 0u64 -> |bus|::ok_read(0x82u32, 0u32),
+        port == 0x90u32 -> |bus|::ok_read(d.count & 255u32, 0u32),
+        port == 0x94u32 -> |bus|::ok_read(d.count >>% 8u32, 0u32),
+        port == 0x98u32 -> |bus|::ok_read(d.select, 0u32),
+        _ -> invalid
+    }
+}
+
+public machine write(
+    d: @mutable Drive,
+    system: @mutable |holly|::SystemBus,
+    first: u32,
+    size: u64,
+    access: |bus|::BusAccess,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none {
+    let port: u32 = access.address & 255u32;
+    let b: u32 = value & 255u32;
+    let ok: bool8 = match {
+        access.kind != |bus|::BusAccessKind::DataWrite -> false,
+        port == 0x80u32 && access.width == |bus|::BusWidth::Halfword16 -> receive(d, system, value & 65535u32, first, size),
+        access.width != |bus|::BusWidth::Byte8 -> false,
+        port == 0x18u32 && (b & 4u32) == 0u32 -> {
+            d.masked = (b & 2u32) != 0u32;
+            let pending: bool8 = d.interrupt;
+            signal(d, system, pending);
+            true
+        },
+        d.phase != Phase::Idle -> false,
+        port == 0x84u32 -> {
+            d.features = b;
+            true
+        },
+        port == 0x88u32 -> {
+            d.sector_count = b;
+            true
+        },
+        port == 0x8Cu32 && b == 0u32 -> true,
+        port == 0x90u32 -> {
+            d.count = (d.count & 0xFF00u32) | b;
+            true
+        },
+        port == 0x94u32 -> {
+            d.count = (d.count & 255u32) | (b <<% 8u32);
+            true
+        },
+        port == 0x98u32 && (b & 16u32) == 0u32 -> {
+            d.select = b;
+            true
+        },
+        port == 0x9Cu32 && b == 0xA0u32 -> {
+            d.phase = Phase::Packet;
+            d.received = 0u32;
+            signal(d, system, false);
+            true
+        },
+        port == 0x9Cu32 && b == 0xEFu32 && d.features == 3u32 && d.sector_count == 0x22u32 -> {
+            d.mode = d.sector_count;
+            complete(d, system);
+            true
+        },
+        _ -> false
+    };
+    transition ok {
+        true -> |bus|::ok_write(0u32),
+        false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}

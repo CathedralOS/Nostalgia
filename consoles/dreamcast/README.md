@@ -13,7 +13,21 @@ mutable dc: |console|::Console = |console|::create();
 let loaded: bool8 = |console|::load(@mutable dc, ram, executable);
 ```
 
-A successful load copies the file to RAM offset `0x10000`, sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. These are explicit direct-entry settings. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the file extent retain their old contents, so clear RAM before a cold start.
+A successful load copies the file to RAM offset `0x10000`, sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. VBR and GBR start at `0x8C000000` so the guest can install exception handlers in low RAM. These are direct-entry settings. No BIOS vectors or handlers are installed by the loader. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the file extent retain their old contents, so clear RAM before a cold start.
+
+### Optional system information
+
+For direct-entry software that calls the system information vector, [sysinfo.install](core/sysinfo.omg) takes a writable RAM slice and a 13-byte factory profile. Supply the eight ID bytes followed by the five property bytes. Call it after loading the executable and before running. It requires a blank vector at `0x8C0000B0` and 68 blank bytes at `0x8C007F00`. A short profile, occupied range or short RAM fails without writing.
+
+The vector points to a small guest routine. Calls use the SH-4 interpreter, including branch slots, ordinary RAM writes and instruction accounting. A snapshot in the middle of a call needs no extra state beyond the CPU, console and memory. Software can replace the vector.
+
+| R7 | Result |
+| --- | --- |
+| 0 | Copy the profile into `0x8C000068–0x8C000074`, clear the remaining bytes through `0x8C00007F` and return zero in R0 |
+| 3 | Return `0x8C000068` in R0. The caller must initialize the data first |
+| Other | Stop on a reserved opcode at `0x8C007F2C`, with R7 unchanged |
+
+The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font, flash and GD-ROM firmware calls remain unavailable.
 
 ## Running and replay
 
@@ -29,13 +43,31 @@ Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. 
 
 The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. [Silicon](https://github.com/CathedralOS/Silicon/pull/39) handles the SH7750 interrupt controller and three internal-clock TMU channels. The board rejects unclaimed P4 addresses. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
 
-The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, 3D rendering, sound and GD-ROM command processing remain outside this model. Reaching a budget only confirms that instructions executed.
+The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, 3D rendering and sound remain outside this model. Reaching a budget only confirms that instructions executed.
+
+The [SH7750 serial port](https://github.com/CathedralOS/Silicon/pull/49) advances alongside the TMU every fourth retirement. The peripheral clock phase and FIFOs survive split runs. Completed transmissions update `cpu.scif.sent` and `cpu.scif.last`. The default link has no connected peer.
 
 ## Holly system bus
 
 [Holly](core/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6954`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. A transfer start faults before any data moves or completion signal is set. The PVR and G2 startup masks retain the low 22 normal and four external source bits. No automatic transfer is scheduled. Two write-only ports at `0x005F68A4` and `0x005F68AC` accept aligned longword zero initialization without a latch. Other values, reads and unimplemented offsets fault.
 
 The normal interrupt status includes external and error summaries. Writing ones clears the selected normal and error sources. Each external device must clear its own requests. `priority(@dc.system)` reports the highest enabled pending level (6, 4, 2 or idle 0). Maple and AICA DMA completion raise normal bits 12 and 15 respectively. Delivery to the SH-4 interrupt inputs is pending.
+
+## GD-ROM and G1 transfers
+
+[GD DMA](core/gdrom.omg) accepts aligned 32-bit register accesses through the physical, P1 and P2 mappings. `GDSTAR`, `GDLEN`, `GDDIR`, `GDEN` and `GDST` are at offsets 0x04, 0x08, 0x0C, 0x14 and 0x18 from `0x005F7400`. The idle start/status port at `0xA05F7418` accepts byte polling and starts as well. Setting start while disabled has no effect. A write to `0x005F74B8` with upper half 0x8843 programs the allowed system memory range. The initial range excludes all RAM. An illegal Area 3 start address clears enable and sets Holly error bit 12. Timing ports retain their settings without simulating bus delays.
+
+The [packet interface](core/gd_spi.omg) uses byte task registers and a 16-bit data port. Write PACKET (0xA0) at `0x005F709C` followed by six little-endian words at `0x005F7080`. CD_READ (0x30, 0x20) addresses whole 2048-byte user sectors by frame address (FAD). The start and sector count are 24-bit big-endian fields inside the packet. Set Features bit zero for DMA or clear it for single-sector PIO. TEST_UNIT_READY accepts a supplied sector window. SET FEATURES can record multiword DMA mode 2. No backing data is inferred from a successful executable load.
+
+```omega
+let report: |console|::Report = |console|::run_with_sectors(@mutable dc, ram, pixels, sound, first_fad, sectors, limit);
+```
+
+Supply a read-only slice of whole contiguous user sectors starting at `first_fad`. For example, a window starting at LBA 45000 has first FAD 45150. Keep the same data available on replay. The ordinary run functions supply no sectors. A DMA packet records `dc.gd.drive.fad` and `dc.gd.drive.sectors`. If the start instruction faults due to missing data, provide a covering window and retry from that PC. For PIO, missing data faults the last packet word or the data read. The host owns file handles, sector decoding and caching.
+
+An enabled direction-one DMA requires a matching complete packet and length, and a single backed, permitted Area 3 destination. An accepted transfer copies the data at the start instruction, advances the address and byte counters at 0xF4 and 0xF8, leaves enable set and raises Holly normal bit 14. GDST reads idle at instruction boundaries. Transfer latency, concurrent DMA, partial copies on overruns, texture and wave targets are unimplemented. The drive raises external bit zero for PIO data readiness and command completion. Status acknowledges the drive request, alternate status at `0x005F7018` leaves it pending, and Holly normal completion is acknowledged separately.
+
+Unsupported packets, missing sector data and mismatched lengths fault without a completion signal. The direct-entry profile uses a ready idle drive, a standby GD data medium when backed, immediate command transitions and no mechanical timing. TOC, audio, sense responses, device reset, raw-sector formats and BIOS calls remain unimplemented.
 
 ## Maple controllers
 
@@ -54,6 +86,10 @@ The [G2 controller](core/g2.omg) retains four channels of 32-byte aligned addres
 The [connector](core/cable.omg) defaults to VGA. Call `connect(@mutable dc, |cable|::Cable::Rgb)` or select `Composite` to change it. Pins 8 and 9 on SH-4 port A report VGA (0), RGB (2) or composite (3) when read as inputs. A successful direct load preserves the connector, sets the display mode latch to the cable code and clears the ARM reset request. The initial scan geometry remains VGA until guest software programs it.
 
 A later connector change affects the pins only. Guest software can copy the sensed code into bits 8 and 9 of `0xA0702C00`. A byte write at offset one updates the full mode byte. Bit zero of the low byte latches the ARM reset request. Aligned 16- and 32-bit accesses combine the two lanes. Upper bits read as zero. The model records these outputs for replay. It does not execute the sound processor, generate audio or simulate an analog encoder.
+
+## Supplying missing sectors
+
+On an access fault, `requested_sectors(@dc, report)` may identify a candidate data window at a pending DMA start or final PIO packet word. A zero count means the host should stop. Supply the complete range to `run_with_sectors` and retry only if the range was missing. Keep the window alive for subsequent PIO reads. The retry checks the packet, target range and actual store again. Host reads never advance the guest clock.
 
 ## PowerVR display registers
 
@@ -92,4 +128,4 @@ SPG_STATUS samples the transaction timestamp. The model keeps the fractional pix
 omega build --offline --compare-tests --build-dir build/dreamcast consoles/dreamcast/build.omg
 ```
 
-[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics timer reads across a divided clock boundary, DMA programming and rejection, interrupt priority and acknowledgement, cable sensing and independent control byte writes. [Display tests](tests/display.omg) check a guest polling loop, border readback, rejected transactions, field layout, clock changes, fractional scanline boundaries and replay. [Video tests](tests/video.omg) execute an SH-4 framebuffer store and display setup, check the resulting pixels, and exercise both memory layouts, rejected transactions, row padding, line doubling and field selection. [Maple tests](tests/maple.omg) check a guest-issued list, input changes, active-low encoding, disconnected ports, split execution and retry after a rejected list. [G2 tests](tests/g2.omg) check guest-programmed wave transfers, control bits, readback, split execution, invalid ranges and retry. These tests do not establish a retail boot or playable game.
+[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics timer reads across a divided clock boundary, DMA programming and rejection, interrupt priority and acknowledgement, cable sensing and independent control byte writes. [Display tests](tests/display.omg) check a guest polling loop, border readback, rejected transactions, field layout, clock changes, fractional scanline boundaries and replay. [Video tests](tests/video.omg) execute an SH-4 framebuffer store and display setup, check the resulting pixels, and exercise both memory layouts, rejected transactions, row padding, line doubling and field selection. [Maple tests](tests/maple.omg) check a guest-issued list, input changes, active-low encoding, disconnected ports, split execution and retry after a rejected list. [G2 tests](tests/g2.omg) check guest-programmed wave transfers, control bits, readback, split execution, invalid ranges and retry. [GD-ROM tests](tests/gdrom.omg) execute a guest DMA setup, retry with supplied data, replay a split packet, sample interrupt lines and check PIO word boundaries with a synthetic final-word checkpoint. They also cover missing bytes, invalid setup, opaque packets and protected destinations. These tests do not establish a retail boot or playable game.
