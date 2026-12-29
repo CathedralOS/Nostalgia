@@ -1,12 +1,16 @@
 # PS2 boot media and board references
 
-Original Omega implementation and synthetic tests for Nostalgia. Instruction execution comes from the sibling Silicon package `silicon_r5900`. The console uses the nominal EE clock from [runtime/machines](../../runtime/machines/clocks.omg).
+Original Omega implementation and synthetic tests for Nostalgia. Instruction execution comes from the sibling Silicon packages `silicon_r5900` and `silicon_mips`. The console uses the nominal EE clock from [runtime/machines](../../runtime/machines/clocks.omg).
 
 - The [ELF file header](https://gabi.xinuos.com/elf/02-eheader.html) and [program loading](https://gabi.xinuos.com/elf/07-pheader.html) specification describe ELF32 layout, segment alignment, initialization and zero filling.
 - [PS2tek](https://psi-rockin.github.io/ps2tek/) describes the Emotion Engine virtual and physical memory map, reset vector, RESET extent and ROMDIR format. [PS2tek memory maps](https://israpps.github.io/ps2tek/PS2/memory_maps.html) identify the shared 4 MiB ROM0 window.
 - [PCSX2 CDVD implementation notes](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/CDVD/CDVD.cpp) record observed BIOS handling of `BOOT2` filename versions. The loader uses this behavior for the boot path only.
 
 The fixed path and header limits, overlap rejection and static executable requirements are restrictions of this implementation.
+
+## Paired reset
+
+[PS2tek](https://psi-rockin.github.io/ps2tek/) describes the separate IOP memory map, shared ROM0, reset vector, PRId branch and nominal 36.864 MHz IOP clock. [PCSX2 reset](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/R3000A.cpp#L35-L40) supplies a comparison for the initial IOP PRId (0x1F) and Status (0x00400000). The board uses Silicon's existing R3000A with its null COP2 binding and bus-fault stop policy. Same-tick event ordering, the first issue at tick eight and unimplemented MMIO faulting are local execution choices.
 
 ## Reset I/O and EE serial
 

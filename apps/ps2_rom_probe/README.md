@@ -5,11 +5,12 @@ Start the Emotion Engine at its reset vector using a supplied local firmware fil
 ```sh
 omega build --offline --compare-tests --build-dir build/ps2-rom apps/ps2_rom_probe/build.omg
 build/ps2-rom/omega-program path/to/ROM0.bin 1000000
+build/ps2-rom/omega-program path/to/ROM0.bin 1000000 --paired
 ```
 
 The default instruction limit is 100,000. The accepted range is 1 to 10,000,000. Supply a raw 4 MiB ROM0. The [input checks](policy.omg) look for adjacent RESET and ROMDIR records, the RESET extent and a bounded directory length. This is a format check. It cannot establish authenticity, correct region or complete contents.
 
-A report includes retired instructions, the next PC (or faulting PC), last opcode, access address and reason for stopping. A budget stop only describes how much execution was requested. A bus fault can indicate a missing device. The board runs the EE with modeled memory, serial, timer, display setup and DEV9 registers. IOP execution, disc access, graphics rendering and direct-entry services are absent in this mode. See [PS2 board](../../consoles/ps2/README.md) for the memory contract.
+A report includes retired instructions, the next PC (or faulting PC), last opcode, access address and reason for stopping. A budget stop only describes how much execution was requested. A bus fault can indicate a missing device. The board runs the EE with modeled memory, serial, timer, display setup and DEV9 registers. By default the IOP stays idle. Add `--paired` after an explicit instruction limit to execute the IOP from the same ROM0 at one IOP cycle per eight EE ticks. The additional fields show IOP cycles, PC, last fetched opcode and fault address. An IOP bus fault stops both processors. Disc access, rendering and direct-entry services remain absent. See [PS2 board](../../consoles/ps2/README.md) for the memory contract.
 
 The report includes the completed serial byte count (`serial_sent`). For a faulting SW to a memory controller RICM alias it also decodes the pending serial operation, register index and target device or broadcast. The [decoder](policy.omg) reads the source register of the stopped instruction. It does not print the data register or serial contents. Repeated stops at the same address can represent distinct setup operations. The fields describe the attempted operation, which may have failed because of timing, an unsupported setting or an unknown register.
 

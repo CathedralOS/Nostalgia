@@ -4,15 +4,27 @@
 
 The [ROM0 probe](../../apps/ps2_rom_probe/README.md) exercises an EE firmware reset independently of the direct ELF loader. Call `reset_ee(@mutable ps2)` and then `run_with_rom(@mutable ps2, ram, rom, budget)`. Supply fresh zeroed RAM for a cold boot. Keep the same RAM and immutable 4 MiB ROM across slices. The board allows short ROM backing for [synthetic tests](tests/rom_tests.omg) and faults on every unbacked access.
 
-The reset PC is `0xBFC00000`. ROM0 spans physical `0x1FC00000–0x1FFFFFFF` and the corresponding KSEG0 and KSEG1 aliases. Stores fault. Calls use no host clock, synthetic syscall services or file I/O. Reset does not run an IOP, initialize a disc or populate the separate direct-entry kernel.
+The reset PC is `0xBFC00000`. ROM0 spans physical `0x1FC00000–0x1FFFFFFF` and the corresponding KSEG0 and KSEG1 aliases. Stores fault. Calls use no host clock, synthetic syscall services or file I/O. The EE-only mode leaves the IOP idle. Neither reset mode initializes a disc or populates the direct-entry kernel.
 
 For an EE reset with the shared IOP RAM window attached, use `run_with_iop_ram(@mutable ps2, ram, rom, iop, budget)`. Supply separate zeroed 32 MiB EE RAM and 2 MiB IOP RAM and preserve both across calls. [The EE memory map](https://psi-rockin.github.io/ps2tek/#memorymap) exposes the IOP bytes at `0x1C000000–0x1C1FFFFF`. KSEG0 and KSEG1 aliases begin at `0x9C000000` and `0xBC000000` and require kernel access. The current bridge supports aligned 8-, 16- and 32-bit data transfers only. EE fetches from that window, wide transfers, unbacked bytes, and accesses with the bridge detached fault. The original `run_with_rom` leaves the bridge detached. No IOP boot data is prefilled.
 
 With the window detached, an SCPH-39001 ROM0 reset stopped at a word read from `0xBC0003F0` after 6,297,658 EE instructions. Attaching zeroed IOP RAM reached the ten-million-instruction budget at `0x9FC42944` with 68 serial bytes sent. This establishes access to the mapped word. The IOP had not executed any instructions.
 
+## Paired EE and IOP reset
+
+Call `reset_ee(@mutable ps2)` and then `run_paired(@mutable ps2, ram, rom, iop, budget)` from tick zero. Preserve the console and both caller-owned RAM buffers between budgets. A late attempt to start the IOP after advancing the EE alone returns `IopUnavailable` without advancing either processor. The EE-only calls continue to leave the IOP idle.
+
+The [IOP driver](core/iop/iop.omg) runs Silicon's R3000A from `0xBFC00000` with PRId `0x1F` and Status.BEV set. Both processors fetch from the same immutable ROM0. The [IOP bus](core/iop/memory.omg) maps the 2 MiB IOP RAM at zero and its KSEG0 and KSEG1 aliases. An IOP store at offset `0x3F0` is visible to the EE at `0xBC0003F0`. Both buses use [checked little-endian transfers](core/memory_io.omg). No data is copied between separate images of the shared memory.
+
+One IOP cycle corresponds to eight EE ticks. On coincident events the EE instruction completes, the SIF beat runs if due, then the IOP issues an instruction. The first IOP issue is at tick eight. The next edge advances by eight times Silicon's step cost. This ordering assumes the current zero-wait-state EE bus. It does not model bus contention, cache timing or pipeline overlap. The IOP has idle external interrupt inputs and no modeled MMIO devices. An unsupported IOP bus transaction latches `IopFault` and preserves the separate EE report. Inspect `ps2.io_processor.cpu.last_fault` and `ps2.io_processor.opcode`.
+
+[Paired tests](tests/iop_tests.omg) execute a shared synthetic ROM. The CPUs select different code using PRId, exchange values in both directions and resume through branch and load delays. Tests also cover memory aliasing, truncated RAM and ROM, ROM writes and a sticky IOP stop.
+
+For a local SCPH-39001 ROM0 using Silicon `cb06d94`, an EE budget of 143 reached 17 IOP cycles. At tick 144 the IOP attempted a word read at `0xBF801450` from PC `0xBFC02040`. This is an unimplemented IOP device access. No reply was supplied.
+
 ## Reset I/O and EE serial output
 
-The byte at physical `0x1F803204` and its KSEG0/KSEG1 aliases identifies an attached TOOL board. This retail profile assumes an absent board returns `0xFF` on a pulled-high bus. The exact byte on retail hardware is unverified. Wider loads, stores, instruction fetches and neighboring addresses remain unmapped. The IOP itself does not run.
+The byte at physical `0x1F803204` and its KSEG0/KSEG1 aliases identifies an attached TOOL board. This retail profile assumes an absent board returns `0xFF` on a pulled-high bus. The exact byte on retail hardware is unverified. Wider loads, stores, instruction fetches and neighboring addresses remain unmapped. This EE-side response does not imply an IOP-side implementation.
 
 The EE can write two [DEV9 halfword registers](core/dev9.omg) through the IOP window and its KSEG0/KSEG1 aliases. Physical `0x1F801470` accepts zero. Physical `0x1F801472` accepts zero or one. A first store establishes a known level. Subsequent changes advance the edge count and record the transaction tick in `ps2.dev9`. Repeating the same level preserves the timestamp. These latches do not drive a simulated expansion device. Reads, other values, other widths and adjacent DEV9 registers fault.
 
