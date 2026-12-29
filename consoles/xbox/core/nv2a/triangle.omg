@@ -3,6 +3,7 @@
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use core/scanout.omg;
 use core/nv2a/clear.omg;
+use core/nv2a/depth.omg;
 use core/nv2a/vertex_arrays.omg as arrays;
 
 public data Failure [copy] {
@@ -11,12 +12,14 @@ public data Failure [copy] {
     case Pipeline;
     case Array(detail: |arrays|::Failure);
     case Surface;
+    case Depth;
     case Extent;
 }
 
 public data Vertex [copy] {
     column: i64;
     row: i64;
+    z: u64;
     rgba: u32;
 }
 
@@ -25,6 +28,7 @@ public data Work [copy] {
     second: Vertex;
     third: Vertex;
     area: u64;
+    zeta: |depth|::Target;
     base: u64;
     pitch: u64;
     column: u64;
@@ -36,6 +40,9 @@ public data Work [copy] {
 
 public data State [copy] {
     smooth: bool8;
+    depth: |depth|::Control;
+    pending_xy: bool8;
+    xy: u32;
     write_all: bool8;
     active: bool8;
     primitive: u32;
@@ -128,11 +135,17 @@ machine prepare(
     let target: |clear|::Target = |clear|::resolve(surface, ramin);
     let pitch: u64 = surface.pitch as u64;
     let end: u64 = target.base +| (bottom -| 1u64) *| pitch +| right *| 4u64;
+    let zeta: |depth|::Target = match
+    state.depth.enabled {
+        true -> |depth|::resolve(surface, state.depth, ramin, right, bottom, target.base, end, length), false -> |depth|::Target { .. }
+    }
+    ;
     let result: Failure = match {
         !target.valid || surface.format == 0u32 || surface.width == 0u32 || surface.height == 0u32 || pitch < (surface.width as u64) *| 4u64 || ((pitch | target.base) & 3u64) != 0u64 ->
             Failure::Surface,
         area == 0i64 || left >= right || top >= bottom -> Failure::None,
         end > target.end || end > length || end > |scanout|::RAM_BYTES -> Failure::Extent,
+        state.depth.enabled && !zeta.valid -> Failure::Depth,
         _ -> {
             mutable work: Work = Work {
                 first: first,
@@ -140,6 +153,7 @@ machine prepare(
                 third: third,
                 area: (area & 0x7FFFFFFFFFFFFFFFi64) as u64,
                 base: target.base,
+                zeta: zeta,
                 pitch: pitch,
                 left: left,
                 column: left,
@@ -190,10 +204,21 @@ public machine advance(
     let third: i64 = edge(work.first, work.second, column, row);
     let covered: bool8 = inside(work.second, work.third, first) && inside(work.third, work.first, second) && inside(work.first, work.second, third);
     let address: u64 = work.base +| work.row *| work.pitch +| work.column *| 4u64;
+    let z_address: u64 = work.zeta.base +| work.row *| work.zeta.pitch +| work.column *| 2u64;
     let result: Failure = match {
+        work.zeta.control.enabled && (ram.length < 2u64 || z_address > ram.length - 2u64) -> Failure::Depth,
         work.area == 0u64 || ram.length < 4u64 || address > ram.length - 4u64 -> Failure::Extent,
         _ -> {
-            match covered && first >= 0i64 && second >= 0i64 && third >= 0i64 {
+            let visible: bool8 = match {
+                !covered || first < 0i64 || second < 0i64 || third < 0i64 -> false,
+                !work.zeta.control.enabled -> true,
+                _ -> {
+                    let sum: u64 = (first as u64) *% work.first.z +% (second as u64) *% work.second.z +% (third as u64) *% work.third.z;
+                    let incoming: u64 = (sum +% (work.area >> 1u64)) / work.area;
+                    |depth|::test(work.zeta.control, ram, z_address, incoming)
+                }
+            };
+            match visible {
                 true -> {
                     let red: u32 = channel(@$work, first as u64, second as u64, third as u64, 0u64);
                     let green: u32 = channel(@$work, first as u64, second as u64, third as u64, 8u64);
@@ -230,12 +255,13 @@ machine submit(
     ramin: @[u32; 1024],
     length: u64,
     point: u32,
+    z: u64,
     rgba: u32
 ) -> Failure
     reaches none {
     let column: i64 = coordinate(point);
     let row: i64 = coordinate(point >> 16u64);
-    let vertex: Vertex = Vertex { column: column, row: row, rgba: rgba };
+    let vertex: Vertex = Vertex { column: column, row: row, z: z, rgba: rgba };
     transition {
         state.count == 0u32 -> {
             state.first = vertex;
@@ -295,11 +321,14 @@ public machine issue(
     mutable result: Failure = Failure::None;
     let draw: bool8 = method == 0x1800u32 || method == 0x1808u32 || method == 0x1810u32;
     match {
+        state.pending_xy && method != 0x1984u32 -> {
+            result = Failure::Sequence;
+        },
         state.arrays.remaining != 0u64 -> {
             let sample: |arrays|::Sample = |arrays|::fetch(@state.arrays, ram);
             match sample.valid {
                 true -> {
-                    result = submit(state, surface, ramin, ram.length, sample.point, sample.rgba);
+                    result = submit(state, surface, ramin, ram.length, sample.point, 0u64, sample.rgba);
                     match result in Failure::None {
                         true -> |arrays|::consume(@mutable state.arrays),
                         false -> {}
@@ -323,8 +352,25 @@ public machine issue(
             state.diffuse = operand;
             state.colored = true;
         },
+        method == 0x1980u32 && state.active && state.colored -> {
+            state.xy = operand;
+            state.pending_xy = true;
+        },
+        method == 0x1984u32 && state.pending_xy -> {
+            // Positions are signed short pairs. The current screen-space
+            // pipeline only accepts nonnegative window Z and unit W.
+            match (operand & 0xFFFF8000u32) == 0x10000u32 {
+                false -> {
+                    result = Failure::Pipeline;
+                },
+                true -> {
+                    result = submit(state, surface, ramin, ram.length, state.xy, (operand & 32767u32) as u64, state.diffuse);
+                    state.pending_xy = !(result in Failure::None);
+                }
+            };
+        },
         method == 0x1900u32 && state.active && state.colored -> {
-            result = submit(state, surface, ramin, ram.length, operand, state.diffuse);
+            result = submit(state, surface, ramin, ram.length, operand, 0u64, state.diffuse);
         },
         method == 0x17FCu32 && operand == 0u32 && state.active && (state.count == 0u32 || state.connected) -> {
             state.count = 0u32;
@@ -335,13 +381,22 @@ public machine issue(
         state.active -> {
             result = Failure::Sequence;
         },
+        method == 0x30Cu32 && operand <= 1u32 -> {
+            state.depth.enabled = operand != 0u32;
+        },
+        method == 0x35Cu32 && operand <= 1u32 -> {
+            state.depth.write = operand != 0u32;
+        },
+        method == 0x354u32 && operand >= 0x200u32 && operand <= 0x207u32 -> {
+            state.depth.function = operand;
+        },
         method == 0x358u32 && operand == 0x01010101u32 -> {
             state.write_all = true;
         },
         method == 0x37Cu32 && operand == 0x1D01u32 -> {
             state.smooth = true;
         },
-        method == 0x17FCu32 && operand >= 5u32 && operand <= 7u32 && state.smooth && state.write_all -> {
+        method == 0x17FCu32 && operand >= 5u32 && operand <= 7u32 && state.smooth && state.write_all && (!state.depth.enabled || state.depth.function != 0u32) -> {
             state.primitive = operand;
             state.active = true;
         },
