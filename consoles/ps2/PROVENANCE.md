@@ -74,6 +74,10 @@ This direct-entry model restricts registration to nonzero indices below 256 and 
 
 PS2SDK's [InitTLBFunctions](https://ps2dev.github.io/ps2sdk/tlbfunc_8c_source.html) and [entry table](https://ps2dev.github.io/ps2sdk/tlbsrc_8c_source.html) identify the copy destination, registration sequence and service lookup. The 4 KiB tracking granularity follows the existing alarm model. The guest provides every installed byte. The direct-entry test uses an independent two-instruction return routine to check publication, execution and invalidation.
 
+## DMAC interrupt status
+
+The [EE User's Manual, DMAC interrupt conditions and D_STAT](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) specifies the paired channel and BUSERR flags, write-one semantics and INT1 equation. [PS2tek register fields](https://israpps.github.io/ps2tek/PS2/DMAC/IO.html) and [interrupt behavior](https://israpps.github.io/ps2tek/PS2/DMAC/Interrupts.html) confirm that BUSERR has no mask. [PS2SDK register addresses](https://ps2dev.github.io/ps2sdk/ee__regs_8h.html) identify D_STAT and the separate D5_CHCR.
+
 ## EE timers
 
 [PS2tek, EE timers](https://psi-rockin.github.io/ps2tek/#eetimers) describes the channels, clock sources, bit fields, SBUS capture and edge-triggered interrupts. The [PS2SDK EE registers](https://github.com/ps2dev/ps2sdk/blob/master/common/include/ee_regs.h#L207) use 32-bit accesses. The direct-entry initial compare value follows [PCSX2 counter initialization](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Counters.cpp#L160-L169). Its [event handling](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Counters.cpp#L640-L677) and [register writes](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Counters.cpp#L831-L890) provide comparison points for enable-dependent latches, phase and late targets. The EE-cycle interpretation of the instruction budget is an approximation specific to this runner.
