@@ -99,10 +99,14 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 | --- | --- |
 | `0x000–0x004` | ID and revision are read-only and return `0x17FD11DB` and `0x11`. Writes fault. |
 | `0x008` | SOFTRESET retains the low three pins until released. Direct entry starts with the pins released. |
+| `0x020`, `0x02C–0x030` | PARAM_BASE and REGION_BASE retain 24-bit byte addresses aligned to 1 MiB and 8 bytes respectively. SPAN_SORT_CFG retains bits 0, 8 and 16. |
 | `0x040` | VO_BORDER_COL retains the 24-bit color and chroma bit. |
 | `0x044–0x054`, `0x05C–0x064` | Framebuffer read and write formats, field offsets, write stride and read dimensions. |
 | `0x068–0x06C` | Write clip limits are inclusive, with 11-bit X and 10-bit Y coordinates. `inside_clip` rejects inverted ranges. |
+| `0x074–0x08C` | Shadow scale, culling, parameter configuration, pixel sample offset, perpendicular comparison value, background depth and background tag. Floating-point values retain the submitted bits. |
+| `0x098` | ISP_FEED_CFG retains the two cache fields, discard control and screen-wide pre-sort bit. |
 | `0x0A0–0x0A8` | SDRAM refresh, arbitration and configuration retain written words. Memory timing is unchanged. |
+| `0x0B0–0x0C0` | Two 24-bit fog colors, a 16-bit density and two 32-bit clamp colors. |
 | `0x0D0–0x0E0` | SPG control, horizontal and vertical blank windows, counter limits and sync widths. |
 | `0x0E4` | TEXT_CONTROL retains the written word. For a linear texture with stride selection, `texture_pitch` returns bits 4–0 times 32 in texels. |
 | `0x0E8–0x0F0` | Video output control and start offsets. |
@@ -110,10 +114,22 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 | `0x108` | PAL_RAM_CTRL selects the palette format with bits 0–1. |
 | `0x10C` | SPG_STATUS reports the vertical count in bits 0–9, field in bit 10, blank in bit 11 and horizontal and vertical sync in bits 12–13. |
 | `0x110` | FB_BURSTCTRL retains the written configuration word. |
+| `0x11C` | PT_ALPHA_REF retains an 8-bit punch-through threshold. |
+| `0x200–0x3FC` | The fog table has 128 longword slots, each holding two 8-bit endpoint coefficients. |
 
 Clip and scaler setup affect the renderer's destination. Direct CPU writes to VRAM and framebuffer reads bypass them. No scaling or burst timing is simulated. Direct entry uses scaler `0x400` and burst control `0x90639`.
 
 A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch. The tile accelerator and texture renderer remain unimplemented.
+
+## PowerVR tile and fog setup
+
+The [ISP setup](core/isp.omg) starts with FPU_PARAM_CFG `0x0007DF77`, HALF_OFFSET 7, ISP_FEED_CFG `0x00402000` and PT_ALPHA_REF 255. Pass a region control word to `tile(@dc.pvr.isp, control)` to decode pixel coordinates, depth clear, last-region flag and sort mode. Type 1 uses five words per region and the screen-wide sort bit. Setting FPU_PARAM_CFG bit 21 selects a six-word type 2 region with a punch-through list and a per-region sort bit. `punch_through(@dc.pvr.isp, alpha)` accepts alpha at or above the reference.
+
+For a nonnegative finite binary32 reciprocal depth, [fog](core/fog.omg) exposes `coefficient(@dc.pvr.fog, z_bits)`. It scales depth with the programmed mantissa and signed exponent, clamps the lookup, and interpolates the two coefficients from a single table entry. The functional model uses all remaining fractional bits and rounds to the nearest integer with ties upward. Hardware interpolation precision is unverified.
+
+The settings are preserved in console snapshots. The helpers do not traverse object lists or draw pixels. STARTRENDER still faults and no render-complete event is generated. [Synthetic tests](tests/geometry.omg) cover aliased SH-4 accesses, split execution, register masks, sort selection, punch-through boundaries and fog interpolation.
+
+With Silicon `971e2d8`, four local CHDs previously stopped at `0xA05F8098` were checked using `chd_probe <path> 10000000 --sysinfo`. 102 Dalmatians (UK), 4 Wheel Thunder (USA) and Dead or Alive 2 (USA) reached the instruction limit. Quake III Arena (USA) stopped at PC `0x8C024608` on unsupported opcode `0xF40A`. These checks establish progress beyond register setup. They do not establish drawing or gameplay.
 
 ## Palette and PowerVR transfer setup
 
