@@ -163,6 +163,16 @@ The board starts with [xemu’s 233,333,324 Hz NVCLK](https://github.com/xemu-pr
 
 This profile latches a match on a counter increment. Setting the target to the current value waits for a full low-word wrap. A ratio change restarts the divider and preserves the core clock phase. DIV zero or MUL above DIV raises a bus fault without changing the ratio. These programming edge cases are emulator choices pending hardware verification. Interrupt delivery to the CPU is unimplemented.
 
+## NV2A DMA submission
+
+[PFIFO](core/nv2a/pfifo.omg) services channel 0 through aligned 32-bit accesses behind the existing PCI and bridge decode. The guest writes a linear local-memory DMA object into the first 4 KiB of PRAMIN, selects its 16-byte instance, enables DMA mode and both push gates, then publishes a byte offset through USER DMA_PUT. CACHE1 exposes up to 128 method/data pairs, including its upper aliases. DMA_GET is a byte offset in the selected object. Partial packets wait for more input. A full cache blocks further fetches.
+
+The pusher accepts incrementing and repeated methods, both jump encodings and one-level calls. Every fetch checks the object’s inclusive limit, the 64 MiB physical range and caller backing. Invalid DMA suspends the pusher with error 6, also used here for unsupported descriptor formats. Read DMA_STATE and DMA_PUSH to diagnose a stop. Unsupported MMIO such as enabling the puller remains a bus fault. The scheduling model allows one word after each retired guest instruction before USB service. Idle elapse does not consume commands. Save the console and RAM together to resume in the middle of a packet.
+
+[Submission tests](tests/fifo.omg) include a guest that writes its own packet, extends PUT midway and reads back the exact incremented method, payload and GET through MMIO after a checkpoint. Other checks exercise aliased entries, backpressure, a self-jump, subroutines and malformed DMA. The puller, graphics object dispatch, PFIFO interrupts, asynchronous GPU clocks and rendering from commands remain open.
+
+References include the [Envytools cache layout](https://github.com/envytools/envytools/blob/master/rnndb/fifo/nv4_pfifo.xml#L315-L495), [nxdk descriptor setup](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/pbkit.c#L1028-L1062), [xemu object addressing](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L59-L86) and [xemu push-buffer decoding](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pfifo.c#L235-L420).
+
 ## Verification
 
 Run `omega build --compare-tests consoles/xbox/build.omg` from the repository root with sibling Silicon available. The tests cover synthetic XBE mapping, bounds and failure handling, split versus uninterrupted x86 execution, and an out-of-range store that must leave RAM unchanged.
