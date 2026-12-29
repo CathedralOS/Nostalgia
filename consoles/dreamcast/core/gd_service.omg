@@ -4,6 +4,7 @@
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {silicon_sh4}/registers.omg as r;
 use {silicon_sh4}/mmu.omg;
+use core/gd_toc.omg;
 
 const ENTRY: u32 = 0x8C0010F0u32;
 const OFFSET: u64 = 0x10F0u64;
@@ -17,6 +18,10 @@ public data State [copy] {
     calls: u64;
     request: u32;
     status: u32;
+    command: u32;
+    area: u32;
+    destination: u32;
+    toc: |gd_toc|::Table;
 }
 
 public data Call [copy] {
@@ -97,7 +102,8 @@ machine check_request(
     let d: u64 = offset(cpu, dst +% 12u32, true);
     transition {
         a <= ram.length && ram.length - a >= 4u64 && b <= ram.length && ram.length - b >= 4u64 && c <= ram.length && ram.length - c >= 4u64 && d <= ram.length && ram.length - d >= 4u64 -> {
-            // INIT has no payload. No error, transferred bytes or ATA wait.
+            // No drive error or ATA wait. TOC is returned directly to RAM,
+            // with no user-sector payload transferred by this command.
             |bytes|::store_u32_le(ram, a, 0u32);
             |bytes|::store_u32_le(ram, b, 0u32);
             |bytes|::store_u32_le(ram, c, 0u32);
@@ -118,18 +124,136 @@ machine check_request(
     }
 }
 
+machine capture_toc(
+    s: @mutable State,
+    cpu: @mutable |r|::Cpu,
+    ram: @[u8]
+) -> bool8
+    reaches none {
+    let ptr: u32 = cpu.r[5];
+    let a: u64 = offset(cpu, ptr, false);
+    let b: u64 = offset(cpu, ptr +% 4u32, false);
+    transition {
+        !s.drive_ready || !|gd_toc|::ready(@s.toc) || ptr == 0u32 -> false,
+        a <= ram.length && ram.length - a >= 4u64 && b <= ram.length && ram.length - b >= 4u64 -> {
+            let area: u32 = |bytes|::load_u32_le(ram, a);
+            let dst: u32 = |bytes|::load_u32_le(ram, b);
+            transition area <= 1u32 && dst != 0u32 && (dst & 3u32) == 0u32 && dst <= 0xFFFFFE68u32 {
+                false -> false,
+                true -> {
+                    s.area = area;
+                    s.destination = dst;
+                    true
+                }
+            }
+        },
+        _ -> false
+    }
+}
+
+// Resolve all 102 output words once before writing. A rejected second
+// page leaves the first page and the queued command available for retry.
+machine output_toc(
+    s: @State,
+    cpu: @mutable |r|::Cpu,
+    ram: @mutable [u8]
+) -> bool8
+    reaches none {
+    mutable offsets: [u64; 102];
+    transition |gd_toc|::ready(@s.toc) && resolve(cpu, @mutable offsets, ram.length, s.destination, 0u64) {
+        false -> false,
+        true -> commit(s, @offsets, ram, 0u64)
+    }
+
+    machine resolve(
+        cpu: @mutable |r|::Cpu,
+        offsets: @mutable [u64; 102],
+        length: u64,
+        dst: u32,
+        i: u64
+    ) -> bool8
+        requires i <= 102u64
+        terminates by 102u64 -| i
+        reaches none {
+        transition i < 102u64 {
+            false -> true,
+            true -> {
+                let at: u64 = offset(cpu, dst, true);
+                offsets[i] = at;
+                transition at <= length && length - at >= 4u64 {
+                    true -> resolve(cpu, offsets, length, dst +% 4u32, i + 1u64),
+                    false -> false
+                }
+            }
+        }
+    }
+
+    machine commit(
+        s: @State,
+        offsets: @[u64; 102],
+        ram: @mutable [u8],
+        i: u64
+    ) -> bool8
+        requires i <= 102u64
+        terminates by 102u64 -| i
+        reaches none {
+        transition i < 102u64 {
+            false -> true,
+            true -> {
+                let at: u64 = offsets[i];
+                transition at <= ram.length && ram.length - at >= 4u64 {
+                    true -> {
+                        |bytes|::store_u32_le(ram, at, |gd_toc|::word(@s.toc, s.area, i));
+                        commit(s, offsets, ram, i + 1u64)
+                    },
+                    false -> false
+                }
+            }
+        }
+    }
+}
+
+machine drive_status(
+    s: @State,
+    cpu: @mutable |r|::Cpu,
+    ram: @mutable [u8]
+) -> bool8
+    reaches none {
+    let dst: u32 = cpu.r[4];
+    let a: u64 = offset(cpu, dst, true);
+    let b: u64 = offset(cpu, dst +% 4u32, true);
+    transition {
+        !|gd_toc|::ready(@s.toc) || dst == 0u32 -> false,
+        a <= ram.length && ram.length - a >= 4u64 && b <= ram.length && ram.length - b >= 4u64 -> {
+            // Standby with mounted GD media, or busy during a queued operation.
+            let status: u32 = match s.status == 1u32 {
+                true -> 0u32,
+                false -> 2u32
+            };
+            |bytes|::store_u32_le(ram, a, status);
+            |bytes|::store_u32_le(ram, b, 0x80u32);
+            cpu.r[0] = 0u32;
+            true
+        },
+        _ -> false
+    }
+}
+
 machine submit(
     s: @mutable State,
-    cpu: @mutable |r|::Cpu
+    cpu: @mutable |r|::Cpu,
+    ram: @[u8]
 ) -> bool8
     reaches none {
     transition {
-        cpu.r[4] != 24u32 -> false,
+        cpu.r[4] != 24u32 && cpu.r[4] != 19u32 -> false,
         s.status != 0u32 -> {
             cpu.r[0] = 0u32;
             true
         },
+        cpu.r[4] == 19u32 && !capture_toc(s, cpu, ram) -> false,
         _ -> {
+            s.command = cpu.r[4];
             s.request = match s.request >= 0xFFFFFFFEu32 {
                 true -> 1u32,
                 false -> s.request +% 1u32
@@ -150,18 +274,26 @@ machine serve(
     reaches none {
     transition {
         cpu.r[6] != 0u32 -> false,
+        cpu.r[7] == 4u32 && media -> drive_status(s, cpu, ram),
         cpu.r[7] == 3u32 -> {
             s.initialized = true;
             s.drive_ready = false;
             s.request = 0u32;
             s.status = 0u32;
+            s.command = 0u32;
+            s.area = 0u32;
+            s.destination = 0u32;
             true
         },
         !s.initialized -> false,
-        cpu.r[7] == 0u32 -> submit(s, cpu),
+        cpu.r[7] == 0u32 -> submit(s, cpu, @ram[..]),
         cpu.r[7] == 1u32 -> check_request(s, cpu, ram),
         cpu.r[7] == 2u32 && s.status != 1u32 -> true,
-        cpu.r[7] == 2u32 && media -> {
+        cpu.r[7] == 2u32 && media && s.command == 19u32 && output_toc(s, cpu, ram) -> {
+            s.status = 2u32;
+            true
+        },
+        cpu.r[7] == 2u32 && media && s.command == 24u32 -> {
             // Process the pending drive initialization only when a
             // complete sector is actually supplied by the board.
             s.drive_ready = true;

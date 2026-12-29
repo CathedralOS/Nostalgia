@@ -39,6 +39,8 @@ For Dreamcast, append `--sysinfo` to install an optional [system information rou
 
 For Dreamcast, `--gdrom` enables the same synthetic system information profile and [GD-ROM services](../../consoles/dreamcast/README.md#optional-gd-rom-services). It reports the number of accepted calls. At an unsupported request the probe also prints R4 through R7 and PR. Use this flag alone after the optional instruction limit. The ordinary and `--sysinfo` modes leave GD-ROM service vectors untouched.
 
+The profile mounts a table of contents from CHD track metadata for GETTOC2 and drive status. It requires two low-density tracks starting at FAD 150 for the first, followed by a high-density data track at FAD 45150. Stored pregaps advance the track start and trailing PAD reduces its exclusive end. Alignment frames in CHD storage have no effect on the reported positions. The adapter rejects overlapping tracks, nonzero postgaps and nonzero pregaps without stored frames.
+
 ### Optional PS2 kernel data
 
 Use an explicit instruction limit followed by `--kernel-rom <ROM0>` to run the same services with a local 4 MiB PS2 boot ROM. The probe opens the file read-only and extracts the raw KERNEL module using its ROMDIR. A missing or malformed module fails the load. The reported byte count excludes alignment padding. The probe never loads the module from the network or writes it out.
