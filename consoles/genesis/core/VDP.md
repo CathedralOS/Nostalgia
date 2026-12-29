@@ -7,6 +7,15 @@ changes the low address and code bits immediately. A status read cancels
 the pending second word and keeps those changes. The high address latch
 survives a data transfer even when the 16-bit address wraps.
 
+The [bus](memory.omg) performs one port transfer per byte access. Reads
+select the high byte at even addresses and the low byte at odd addresses.
+For instance, `BTST #3,$C00005` samples the blanking flag and cancels a
+partial command. Both lanes of a byte write carry the same byte. VRAM
+auto-increment applies once per transfer. The six undriven high bits of
+the status word still read as zero. See the Genesis Plus GX references
+for [byte reads](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L1339-L1367)
+and [byte writes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L1434-L1447).
+
 Mode 5 uses 64 KiB of VRAM, 64 color words and 40 vertical scroll words per
 console. Register 15 sets the byte increment for each accepted data word.
 Odd VRAM writes swap bytes. VRAM reads align down. CRAM and VSRAM retain
@@ -32,7 +41,7 @@ model omits bus stalls, sprite flags, rendering and open
 bus on the upper status bits. Register writes latch settings for later use.
 
 Unsupported accesses surface as bus faults for the caller to diagnose.
-Examples include byte transfers, instruction fetches, HV counters, Mode 4
+Examples include instruction fetches, HV counters, Mode 4
 data, register numbers above 10 before Mode 5, register numbers above 23,
 128 KiB mode, interlace, memory DMA, VRAM copy, unimplemented transfer codes,
 direction mismatches and VSRAM slots above 39. These stops mark emulator
