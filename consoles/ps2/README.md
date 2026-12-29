@@ -6,6 +6,10 @@ The [ROM0 probe](../../apps/ps2_rom_probe/README.md) exercises an EE firmware re
 
 The reset PC is `0xBFC00000`. ROM0 spans physical `0x1FC00000–0x1FFFFFFF` and the corresponding KSEG0 and KSEG1 aliases. Stores fault. Calls use no host clock, synthetic syscall services or file I/O. Reset does not run an IOP, initialize a disc or populate the separate direct-entry kernel.
 
+For an EE reset with the shared IOP RAM window attached, use `run_with_iop_ram(@mutable ps2, ram, rom, iop, budget)`. Supply separate zeroed 32 MiB EE RAM and 2 MiB IOP RAM and preserve both across calls. [The EE memory map](https://psi-rockin.github.io/ps2tek/#memorymap) exposes the IOP bytes at `0x1C000000–0x1C1FFFFF`. KSEG0 and KSEG1 aliases begin at `0x9C000000` and `0xBC000000` and require kernel access. The current bridge supports aligned 8-, 16- and 32-bit data transfers only. EE fetches from that window, wide transfers, unbacked bytes, and accesses with the bridge detached fault. The original `run_with_rom` leaves the bridge detached. No IOP boot data is prefilled.
+
+With the window detached, an SCPH-39001 ROM0 reset stopped at a word read from `0xBC0003F0` after 6,297,658 EE instructions. Attaching zeroed IOP RAM reached the ten-million-instruction budget at `0x9FC42944` with 68 serial bytes sent. This establishes access to the mapped word. The IOP had not executed any instructions.
+
 ## Reset I/O and EE serial output
 
 The byte at physical `0x1F803204` and its KSEG0/KSEG1 aliases identifies an attached TOOL board. This retail profile assumes an absent board returns `0xFF` on a pulled-high bus. The exact byte on retail hardware is unverified. Wider loads, stores, instruction fetches and neighboring addresses remain unmapped. The IOP itself does not run.
