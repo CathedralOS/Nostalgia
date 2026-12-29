@@ -130,7 +130,7 @@ The [scheduler](core/scheduler.omg) supports positive user-mode calls after thre
 
 A new child receives a [guest frame](core/thread_context.omg) at stack top minus `0x2A0`. Its initial SP and FP equal top minus `0x20`. GP comes from the descriptor and RA from the root supplied to `SetupThread`. A yielding thread saves its register frame at SP minus `0x2A0` and resumes after the syscall. CP0, the shared heap, memory and hardware clocks remain global. Switches add no time beyond the ordinary service charge.
 
-The model checks guest backing, alignment, physical alias overlap between live stacks, entry and resume addresses, and the incoming SP before committing a switch. Seeded sessions exclude the reserved first MiB. Repeating `SetupThread` requires the main thread with no ready or waiting peers. Privileged scheduling and interrupt dispatch remain unsupported. [Scheduler tests](tests/scheduler_tests.omg) cover guest return through the root, mid-delay-slot replay, ready order, stack images, restart, cleanup and atomic rejection.
+The model checks guest backing, alignment, physical alias overlap between live stacks, entry and resume addresses, and the incoming SP before committing a switch. Seeded sessions exclude the reserved first MiB. Repeating `SetupThread` requires the main thread with no ready or waiting peers. Privileged scheduling remains unsupported. [Scheduler tests](tests/scheduler_tests.omg) cover guest return through the root, mid-delay-slot replay, ready order, stack images, restart, cleanup and atomic rejection.
 
 ### Semaphores
 
@@ -179,7 +179,7 @@ SetSyscall also accepts `0x12C` to record the INTC 12 interrupt vector, mirrorin
 
 The [interrupt controller](core/intc.omg) models the fifteen [EE interrupt sources](https://psi-rockin.github.io/ps2tek/#eeinterrupts). Aligned 32-bit accesses use `0x1000F000` for STAT and `0x1000F010` for MASK, or their supervisor aliases. A one in STAT acknowledges that source. A one in MASK toggles the corresponding enable. Timer 0 through timer 3 feed bits 9 through 12. Status latches independently of the mask. Clearing a timer's mode flag and acknowledging STAT are separate operations. The counters and remembered edges survive budget boundaries.
 
-After thread setup, the [direct-entry queues](core/intc_handlers.omg) support [AddIntcHandler and RemoveIntcHandler](https://ps2dev.github.io/ps2sdk/kernel_8h_source.html) (`0x10`, `0x11`). A shared pool of 32 entries assigns the lowest available positive ID. This capacity and ID policy are local choices. Zero inserts at the front, minus one appends, and another ID inserts before that handler on the same cause. The model records the callback, argument, flag and global pointer. It accepts only aligned entries in backed user RAM above the reserved MiB. Failure returns minus one. Removal returns zero on success.
+After thread setup, the [direct-entry queues](core/interrupts/interrupts.omg) support [AddIntcHandler and RemoveIntcHandler](https://ps2dev.github.io/ps2sdk/kernel_8h_source.html) (`0x10`, `0x11`). A shared pool of 32 entries assigns the lowest available positive ID. This capacity and ID policy are local choices. Zero inserts at the front, minus one appends, and another ID inserts before that handler on the same cause. The model records the callback, argument, flag and global pointer. It accepts only aligned entries in backed user RAM above the reserved MiB. Failure returns minus one. Removal returns zero on success.
 
 Enable and disable use [selectors](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) `0x14` and `0x15`, plus interrupt forms `-0x1A` and `-0x1B`. They change the same mask visible through MMIO and return one only on a change. Unsupported mask indices preserve the syscall exception. The [controller tests](tests/intc_tests.omg) cover the edge latch, MMIO, handler ordering, removal and mask changes. Only timer sources are wired. Pending status does not yet drive COP0, enter an exception or execute queued callbacks.
 
@@ -190,6 +190,16 @@ The [DMA interrupt controller](core/dmac.omg) accepts aligned 32-bit accesses to
 Bits 0–9 record channel ends, bit 13 a stall, bit 14 an empty MFIFO and bit 15 a DMA bus error. Writing one clears a flag. Ones in bits 16–25, 29 and 30 toggle the corresponding enables. Reserved bits read zero and ignore writes. The two operations can share one write.
 
 `channel_end`, `stall` and `mfifo_empty` accept explicit device events. A channel bus error sets both its channel flag and bit 15. `pending` reports the INT1 level independently of INTC. A latched enabled source or a bus error asserts the line. CPU bus faults never generate DMA events. [Tests](tests/dmac_tests.omg) inject events and execute guest loads and stores across split budgets. SIF transfers signal channels 5 and 6. COP0 interrupt delivery remains unimplemented.
+
+### Direct-entry DMAC handlers
+
+After SetupThread, `AddDmacHandler` (0x12) and `RemoveDmacHandler` (0x13) use a separate 32-entry queue pool. Registration checks user RAM and ordering as for INTC. Removal returns the remaining number for the cause. Invalid registrations or removals return minus one. Channels 0–9, stall (13) and empty (14) share the exact enables exposed by D_STAT. `_EnableDmac` and `_DisableDmac` (0x16 and 0x17, interrupt forms −0x1C and −0x1D) return one on change and zero otherwise. Invalid mask requests preserve the syscall exception. None of these calls clear a pending event.
+
+Only `run_with_kernel` delivers [guest DMA callbacks](core/interrupts/delivery.omg). Delivery requires a user-mode thread, Status.IE, EIE and IM1 set, EXL and ERL clear, and a masked-in pending cause. The runner waits through delay slots and existing kernel frames. It defers on BUSERR, competing enabled INTC requests and a missing handler for the highest numbered pending cause. It acknowledges only the selected flag before the first callback. A new event on that channel remains latched. Direct entry leaves the guest's interrupt enables alone.
+
+The local callback profile suspends the thread's registers, uses the same reserved stack as a syscall handler, sets EXL and supplies the cause in a0, saved argument in a1 and saved gp. Return through the local marker `0x800F7FE0` takes effect after a successful delay instruction. A negative signed 32-bit v0 ends the chain early. The thread resumes with its original Status and registers. CPU-wide clock and TLB changes and guest RAM survive. Save `console.state.dma_frame` alongside the device and kernel state. Actual callback instructions consume the normal budget. Entry and exit add no firmware cycle cost.
+
+Interrupt-form DMAC mask operations, idle SIF0 rearm and iSignalSema without a waiter can run inside the callback. Unsupported or overridden services stop at the syscall. Raw execution of an active callback returns KernelRequired. INTC callbacks, nested interrupts, scheduling on interrupt return, the extended third argument of AddDmacHandler2 and BIOS exception vector execution are outside this profile. [DMA handler tests](tests/dma_handler_tests.omg) cover a real SIF0 transfer from a synthetic producer, chain cancellation, split execution, status gates and precise faults.
 
 ### SIF DMA
 
@@ -211,7 +221,7 @@ In the optional kernel, `sceSifSetDChain` (0x78) and its interrupt form (-0x78) 
 
 A branch to the synthetic return address `0x800F7FF0` completes the call only after its delay instruction retires. The trampoline restores the saved caller state, leaves the guest's other register changes including `v0` intact, and resumes at the instruction following the syscall. No synthetic instruction retires. Faults and budget stops preserve the pending frame in `state.frame`. Save it with the rest of the console and RAM for replay. Resuming a paused handler with raw `run` returns `KernelRequired` without latching or advancing. Continue with `run_with_kernel`.
 
-Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. Guest handlers cannot reschedule. There is no BIOS exception frame, interrupt dispatch or implementation of firmware-resident functions.
+Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. Guest handlers cannot reschedule. There is no BIOS exception frame or implementation of firmware-resident functions.
 
 ## GS timing setup
 
