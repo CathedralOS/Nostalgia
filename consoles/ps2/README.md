@@ -31,6 +31,16 @@ The [IOP system bus controller](core/iop/control.omg) accepts aligned data words
 
 On a local SCPH-39001 paired reset, the IOP reached the SBUS control read at cycle 18, then the boot ROM delay register at cycle 28 and the diagnostic port at cycle 65. The IOP first wrote `0xFFFE0140` at IOP cycle 191, EE tick 1,528.
 
+### IOP memory configuration
+
+[PS2SDK cache maintenance](https://github.com/ps2dev/ps2sdk/blob/88b94d2e9f33ac94eaa78cff827dcd7b7502bb8c/iop/system/loadcore/src/loadcore.c#L1439-L1476) saves, programs and restores the CPU-local BIU configuration at `0xFFFE0130`. This address accepts supervisor word accesses only and has no physical alias. Silicon handles the CPU's isolated reads and writes under Status.IsC. An isolated store changes the internal cache array without touching IOP RAM. Ordinary instruction fetches still use coherent memory.
+
+The DRAM configuration register at `0x1F801060` accepts aligned words at the physical address and both kernel aliases. The [controller](core/iop/control.omg) starts both settings at zero and retains all 32 bits for readback. Save `cache_control` and `ram_config` with the controller. Readback masks and power-on values are model assumptions. The [related PS1 register map](https://psx-spx.consoledev.net/memorycontrol/) does not establish PS2 bit meanings. The two MiB installed memory, alias rules and wait states stay fixed.
+
+[Guest tests](tests/iop_tests.omg) check split execution through a pending load and an isolated store, restoration of the saved word, aliases, permissions, rejected widths and reset. The paired [ROM probe](../../apps/ps2_rom_probe/README.md) exposes both settings.
+
+In a local sample of 20 paired ROM0 resets the first BIU write occurred at cycle 226 or 268. The next DRAM configuration write occurred at cycle 1,712 or 1,754. All 20 eventually displayed BIU `0x0001EDD8` and DRAM `0x8000283D` at the subsequent SBUS control store between cycles 45,736 and 47,195. The sampled values come from guest stores. They are never preset.
+
 ### IOP scratchpad
 
 The [scratchpad](core/iop/scratchpad.omg) stores two independent 1 KiB banks in `ps2.io_processor.scratch`. Reset clears both banks and leaves them unmapped. Supervisor word stores to `0xFFFE0140` place bank 1 and stores to `0xFFFE0144` place bank 0. The local profile accepts distinct bases at `0x1F7FFC00`, `0x1F800000` and `0x1F800400`. Remapping preserves the bank's contents. A rejected store leaves both mappings and all data unchanged.
@@ -49,7 +59,7 @@ With DMACEN and the channel enabled, an OTC burst starts at the next IOP edge. W
 
 DICR and DICR2 latch individually enabled transfer completions. Their flag bits clear on writes of one. DICR bit 23 and DMACINTEN bit 0 gate the master flag. Bus error overrides both. DMACINTEN bit 1 masks the output without changing the flag. The [IOP interrupt controller](core/iop/interrupts.omg) latches the rising DMA signal in I_STAT bit 3. I_STAT bits clear on writes of zero. I_MASK and I_CTRL gate Silicon's R3000A external interrupt input. Reading I_CTRL disables interrupts and returns the previous enable bit.
 
-The [tests](tests/iop_dma_tests.omg) check register rejection, priority rotation, interrupt masking, pause and resume, address wrap and a guest-triggered OTC burst through interrupt entry. They compare split execution across the three DMA writes with uninterrupted execution. A local paired SCPH-39001 reset issued a diagnostic byte write at IOP cycle 221, then stopped on the unimplemented cache control write at `0xFFFE0130` at cycle 268 (EE tick 2,144). The synthetic guest verifies OTC behavior separately from these early firmware register accesses.
+The [tests](tests/iop_dma_tests.omg) check register rejection, priority rotation, interrupt masking, pause and resume, address wrap and a guest-triggered OTC burst through interrupt entry. They compare split execution across the three DMA writes with uninterrupted execution. A local paired SCPH-39001 reset issued a diagnostic byte write at IOP cycle 221, then reached the cache control write at `0xFFFE0130` at cycle 268 (EE tick 2,144). The synthetic guest verifies OTC behavior separately from these early firmware register accesses.
 
 ## Reset I/O and EE serial output
 

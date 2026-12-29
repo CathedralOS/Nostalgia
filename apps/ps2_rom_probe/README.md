@@ -12,6 +12,8 @@ The default instruction limit is 100,000. The accepted range is 1 to 10,000,000.
 
 A report includes retired instructions, the next PC (or faulting PC), last opcode, access address and reason for stopping. A budget stop only describes how much execution was requested. A bus fault can indicate a missing device. The board runs the EE with modeled memory, serial, timer, display setup and DEV9 registers. By default the IOP stays idle. Add `--paired` after an explicit instruction limit to execute the IOP from the same ROM0 at one IOP cycle per eight EE ticks. The additional fields show IOP cycles, PC, last fetched opcode and fault address. An IOP bus fault stops both processors. Disc access, rendering and direct-entry services remain absent. See [PS2 board](../../consoles/ps2/README.md) for the memory contract.
 
+In paired mode `iop_biu` and `iop_dram` show the IOP's cache and DRAM configuration words when execution stops. The board retains those words for readback while keeping the installed memory size and bus timing fixed. See [IOP memory configuration](../../consoles/ps2/README.md#iop-memory-configuration).
+
 The report includes the completed serial byte count (`serial_sent`). For a faulting SW to a memory controller RICM alias it also decodes the pending serial operation, register index and target device or broadcast. The [decoder](policy.omg) reads the source register of the stopped instruction. It does not print the data register or serial contents. Repeated stops at the same address can represent distinct setup operations. The fields describe the attempted operation, which may have failed because of timing, an unsupported setting or an unknown register.
 
 | Exit | Meaning |
