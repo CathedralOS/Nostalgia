@@ -33,6 +33,8 @@ The probe uses one read-only handle and one cached hunk per reader. Close the re
 
 When the Dreamcast IP.BIN peripheral field identifies Windows CE, the probe reports the separate leading sector at `0x8CE01000` and enters the following code at `0x8C010000`. The raw file name does not select this layout.
 
+Dreamcast reports include the number of accepted external interrupts, the currently asserted IRL mask, SH-4 INTEVT and SR, the raw pending normal sources and the union of enabled normal sources at levels 2, 4 and 6. An accepted interrupt counts even if fetching its handler faults. INTEVT can also reflect an internal interrupt or a guest write. These diagnostics identify interrupt activity without treating a budget stop as a failure.
+
 For both systems, exit 0 reports a successful load. Read the stop reason to distinguish an instruction limit from an unsupported opcode, exception or bus fault. These are direct-entry diagnostics that skip firmware. Reaching the instruction limit can also mean the CPU is looping.
 
 For Dreamcast, append `--sysinfo` to install an optional [system information routine](../../consoles/dreamcast/README.md#optional-system-information) with a fixed synthetic console ID (`TEST0001`) and property bytes (`00000`, ASCII). The probe prints when this profile is active. The default leaves the vector empty. The flag cannot be combined with `--kernel` or used on PS2 images. The routine supplies only SYSINFO initialization and ID lookup. Reaching a later instruction still does not demonstrate gameplay.
