@@ -31,9 +31,15 @@ The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 
 
 The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. Cycle-accurate scheduling, firmware execution, rendering, sound, controller input and GD-ROM command processing remain outside this model. Reaching a budget only confirms that instructions executed.
 
+## Holly system bus
+
+[Holly](core/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6938`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. A transfer start faults before any data moves or completion signal is set. Unimplemented offsets also fault.
+
+The normal interrupt status includes external and error summaries. Writing ones clears the selected normal and error sources. Each external device must clear its own requests. `priority(@dc.system)` reports the highest enabled pending level (6, 4, 2 or idle 0). Device event generation and delivery to the SH-4 interrupt inputs are pending.
+
 ## PowerVR display registers
 
-The [display bus](core/display_bus.omg) accepts aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and interrupt control registers remain unmapped.
+The [display bus](core/display_bus.omg) accepts aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and PowerVR scan interrupt controls remain unmapped.
 
 | Offsets | Model |
 | --- | --- |
@@ -53,4 +59,4 @@ SPG_STATUS samples the transaction timestamp. The model keeps the fractional pix
 omega build --offline --compare-tests --build-dir build/dreamcast consoles/dreamcast/build.omg
 ```
 
-[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics and timer reads across a divided clock boundary. [Display tests](tests/display.omg) check a guest polling loop, border readback, rejected transactions, field layout, clock changes, fractional scanline boundaries and replay. These tests do not establish a retail boot or playable game.
+[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics timer reads across a divided clock boundary, DMA programming and rejection, interrupt priority and acknowledgement. [Display tests](tests/display.omg) check a guest polling loop, border readback, rejected transactions, field layout, clock changes, fractional scanline boundaries and replay. These tests do not establish a retail boot or playable game.
