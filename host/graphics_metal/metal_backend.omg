@@ -217,6 +217,12 @@ public data MetalPresenter [copy] {
     slot_w: [u32; 16];
     slot_h: [u32; 16];
     slot_bpr: [u32; 16];
+    slot_is_rgba: [bool8; 16];
+    full_buf: MetalSharedBuffer;
+    full_tex: u64;
+    full_w: u32;
+    full_h: u32;
+    full_bpr: u32;
     uniform_buf: MetalSharedBuffer;
     frames_presented: u64;
 }
@@ -675,6 +681,17 @@ public machine init_metal_presenter(
         };
         // Pre-allocate 16 shared-memory BGRA8 textures (640x480 each — fits PS1/N64/GC/GBA/SNES/NES!).
         alloc_slots(ctx, @mutable out, 0u64);
+        // Pre-allocate full-window surface texture (up to 1920x1200 BGRA8) for desktop/multigrid direct GPU present!
+        let fw: u32 = match { surface_w == 0u32 -> 1280u32, surface_w > 1920u32 -> 1920u32, _ -> surface_w };
+        let fh: u32 = match { surface_h == 0u32 -> 720u32, surface_h > 1200u32 -> 1200u32, _ -> surface_h };
+        mutable fbuf: MetalSharedBuffer;
+        mutable fbpr: u32 = 0u32;
+        let ftex: u64 = create_bgra_texture_on_buffer(ctx, fw, fh, @mutable fbuf, @mutable fbpr);
+        out.full_buf = fbuf;
+        out.full_tex = ftex;
+        out.full_w = fw;
+        out.full_h = fh;
+        out.full_bpr = fbpr;
         out
     }
 
@@ -727,6 +744,317 @@ public machine init_metal_presenter(
         pres.slot_h[i] = 480u32;
         pres.slot_bpr[i] = bpr;
         alloc_slots(ctx, pres, i + 1u64);
+    }
+}
+
+public machine resize_metal_presenter(
+    ctx: @MetalContext,
+    pres: @mutable MetalPresenter,
+    new_w: u32,
+    new_h: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = ctx.ready && pres.ready && (new_w > 0u32) && (new_h > 0u32) && (new_w <= 1920u32) && (new_h <= 1200u32);
+    transition ok {
+        false -> false,
+        true -> do_resize(ctx, pres, new_w, new_h)
+    }
+
+    machine do_resize(ctx: @MetalContext, pres: @mutable MetalPresenter, new_w: u32, new_h: u32) -> bool8
+        requires new_w > 0u32 && new_h > 0u32 && new_w <= 1920u32 && new_h <= 1200u32
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        match pres.metal_layer != 0u64 {
+            true -> MacMetalObjC::msg_set_cgsize(pres.metal_layer, sel("setDrawableSize:"), new_w as f64, new_h as f64),
+            false -> {}
+        };
+        pres.surface_w = new_w;
+        pres.surface_h = new_h;
+        match (new_w != pres.full_w) || (new_h != pres.full_h) {
+            true -> {
+                mutable fbuf: MetalSharedBuffer;
+                mutable fbpr: u32 = 0u32;
+                let ftex: u64 = create_bgra_texture_on_buffer(ctx, new_w, new_h, @mutable fbuf, @mutable fbpr);
+                match ftex != 0u64 {
+                    true -> {
+                        pres.full_buf = fbuf;
+                        pres.full_tex = ftex;
+                        pres.full_w = new_w;
+                        pres.full_h = new_h;
+                        pres.full_bpr = fbpr;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        true
+    }
+}
+
+// Present a full-window `0x00RRGGBB` / BGRA8 surface from a raw pixel pointer directly onto
+// `CAMetalLayer` (or offscreen RT) — avoids unsized slices across `boundary trait` seams.
+public machine present_metal_surface_bgra_ptr(
+    ctx: @MetalContext,
+    pres: @mutable MetalPresenter,
+    src_base: u64,
+    pixel_len: u64,
+    w: u32,
+    h: u32,
+    filter_mode: |gpres|::DisplayFilterMode,
+    wait_gpu: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = ctx.ready && pres.ready && (pres.full_tex != 0u64) && (src_base != 0u64) && (w > 0u32) && (h > 0u32) && (w <= 1920u32) && (h <= 1200u32);
+    transition ok {
+        false -> false,
+        true -> check_and_present_ptr(ctx, pres, src_base, pixel_len, w, h, filter_mode, wait_gpu)
+    }
+
+    machine check_and_present_ptr(
+        ctx: @MetalContext,
+        pres: @mutable MetalPresenter,
+        src_base: u64,
+        pixel_len: u64,
+        w: u32,
+        h: u32,
+        filter_mode: |gpres|::DisplayFilterMode,
+        wait_gpu: bool8
+    ) -> bool8
+        requires w > 0u32 && h > 0u32 && w <= 1920u32 && h <= 1200u32
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        match (w != pres.full_w) || (h != pres.full_h) {
+            true -> { _ = resize_metal_presenter(ctx, pres, w, h); },
+            false -> {}
+        };
+        let need: u64 = (w as u64) * (h as u64);
+        let ready_copy: bool8 = (pres.full_buf.contents != 0u64) && (pres.full_tex != 0u64) && (need <= pixel_len) && (w == pres.full_w) && (h == pres.full_h);
+        transition ready_copy {
+            false -> false,
+            true -> upload_and_draw_ptr(ctx, pres, src_base, w, h, filter_mode, wait_gpu)
+        }
+    }
+
+    machine upload_and_draw_ptr(
+        ctx: @MetalContext,
+        pres: @mutable MetalPresenter,
+        src_base: u64,
+        w: u32,
+        h: u32,
+        filter_mode: |gpres|::DisplayFilterMode,
+        wait_gpu: bool8
+    ) -> bool8
+        requires w > 0u32 && h > 0u32 && w <= 1920u32 && h <= 1200u32
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let dst_base: u64 = pres.full_buf.contents;
+        let row_bytes: u64 = (w as u64) * 4u64;
+        let bpr: u64 = pres.full_bpr as u64;
+        copy_rows_ptr(dst_base, bpr, src_base, row_bytes, 0u64, h as u64);
+
+        let pool: u64 = MacMetalObjC::autorelease_pool_push();
+        let drawable: u64 = match pres.metal_layer != 0u64 {
+            true -> MacMetalObjC::msg0(pres.metal_layer, ctx.sel_next_drawable),
+            false -> 0u64
+        };
+        let target_tex: u64 = match drawable != 0u64 {
+            true -> MacMetalObjC::msg0(drawable, ctx.sel_drawable_texture),
+            false -> pres.offscreen_tex
+        };
+        let presented: bool8 = match target_tex == 0u64 {
+            true -> false,
+            false -> {
+                let rp: u64 = MacMetalObjC::msg0(ctx.cls_render_pass_desc, ctx.sel_render_pass_desc);
+                let atts: u64 = MacMetalObjC::msg0(rp, ctx.sel_color_attachments);
+                let att0: u64 = MacMetalObjC::msg1(atts, ctx.sel_obj_at_idx, 0u64);
+                MacMetalObjC::msg_void1(att0, ctx.sel_set_texture, target_tex);
+                MacMetalObjC::msg_void1(att0, ctx.sel_set_load_action, 2u64);
+                MacMetalObjC::msg_void1(att0, ctx.sel_set_store_action, 1u64);
+                MacMetalObjC::msg_set_clear_color(att0, ctx.sel_set_clear_color, 0.043, 0.055, 0.078, 1.0);
+                let cb: u64 = MacMetalObjC::msg0(ctx.queue, ctx.sel_command_buffer);
+                let enc: u64 = MacMetalObjC::msg1(cb, ctx.sel_render_encoder, rp);
+                MacMetalObjC::msg_void1(enc, ctx.sel_set_render_pso, pres.pso);
+                let f4: [f32; 4] = [-1.0f32, 1.0f32, 1.0f32, -1.0f32];
+                let u3: [u32; 3] = [w, h, |gpres|::filter_mode_id(filter_mode)];
+                let f1: [f32; 1] = [0.22f32];
+                _ = MacMetalObjC::memcpy_raw(pres.uniform_buf.contents, address_of(@f4[0u64]) as u64, 16u64);
+                _ = MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% 16u64, address_of(@u3[0u64]) as u64, 12u64);
+                _ = MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% 28u64, address_of(@f1[0u64]) as u64, 4u64);
+                MacMetalObjC::msg_void3(enc, ctx.sel_set_vert_buffer, pres.uniform_buf.handle, 0u64, 0u64);
+                MacMetalObjC::msg_void3(enc, ctx.sel_set_frag_buffer, pres.uniform_buf.handle, 0u64, 0u64);
+                MacMetalObjC::msg_void2(enc, ctx.sel_set_frag_tex, pres.full_tex, 0u64);
+                MacMetalObjC::msg_void3(enc, ctx.sel_draw_prims, 4u64, 0u64, 4u64);
+                MacMetalObjC::msg_void0(enc, ctx.sel_end_encoding);
+                match drawable != 0u64 {
+                    true -> MacMetalObjC::msg_void1(cb, ctx.sel_present_drawable, drawable),
+                    false -> {}
+                };
+                MacMetalObjC::msg_void0(cb, ctx.sel_commit);
+                match wait_gpu {
+                    true -> MacMetalObjC::msg_void0(cb, ctx.sel_wait_completed),
+                    false -> {}
+                };
+                pres.frames_presented = pres.frames_presented +% 1u64;
+                true
+            }
+        };
+        MacMetalObjC::autorelease_pool_pop(pool);
+        presented
+    }
+
+    machine copy_rows_ptr(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y <= h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition y < h {
+            false -> {},
+            true -> step_rp(dst_base, bpr, src_base, row_bytes, y, h)
+        }
+    }
+
+    machine step_rp(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y < h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        _ = MacMetalObjC::memcpy_raw(dst_base +% (y *% bpr), src_base +% (y *% row_bytes), row_bytes);
+        copy_rows_ptr(dst_base, bpr, src_base, row_bytes, y + 1u64, h);
+    }
+}
+
+// Present a full-window `0x00RRGGBB` / BGRA8 surface directly onto `CAMetalLayer` (or offscreen RT)
+// with zero CoreGraphics CPU blitting and optional GPU CRT Scanline / EPX-2x shader!
+public machine present_metal_surface_bgra(
+    ctx: @MetalContext,
+    pres: @mutable MetalPresenter,
+    pixels: @[u32],
+    w: u32,
+    h: u32,
+    filter_mode: |gpres|::DisplayFilterMode,
+    wait_gpu: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = ctx.ready && pres.ready && (pres.full_tex != 0u64) && (w > 0u32) && (h > 0u32) && (w <= 1920u32) && (h <= 1200u32);
+    transition ok {
+        false -> false,
+        true -> check_and_present(ctx, pres, pixels, w, h, filter_mode, wait_gpu)
+    }
+
+    machine check_and_present(
+        ctx: @MetalContext,
+        pres: @mutable MetalPresenter,
+        pixels: @[u32],
+        w: u32,
+        h: u32,
+        filter_mode: |gpres|::DisplayFilterMode,
+        wait_gpu: bool8
+    ) -> bool8
+        requires w > 0u32 && h > 0u32 && w <= 1920u32 && h <= 1200u32
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        match (w != pres.full_w) || (h != pres.full_h) {
+            true -> { _ = resize_metal_presenter(ctx, pres, w, h); },
+            false -> {}
+        };
+        let need: u64 = (w as u64) * (h as u64);
+        let ready_copy: bool8 = (pres.full_buf.contents != 0u64) && (pres.full_tex != 0u64) && (pixels.length > 0u64) && (need <= pixels.length) && (w == pres.full_w) && (h == pres.full_h);
+        transition ready_copy {
+            false -> false,
+            true -> upload_and_draw(ctx, pres, pixels, w, h, filter_mode, wait_gpu)
+        }
+    }
+
+    machine upload_and_draw(
+        ctx: @MetalContext,
+        pres: @mutable MetalPresenter,
+        pixels: @[u32],
+        w: u32,
+        h: u32,
+        filter_mode: |gpres|::DisplayFilterMode,
+        wait_gpu: bool8
+    ) -> bool8
+        requires w > 0u32 && h > 0u32 && w <= 1920u32 && h <= 1200u32 && pixels.length > 0u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let src_base: u64 = address_of(@pixels[0u64]) as u64;
+        let dst_base: u64 = pres.full_buf.contents;
+        let row_bytes: u64 = (w as u64) * 4u64;
+        let bpr: u64 = pres.full_bpr as u64;
+        copy_rows(dst_base, bpr, src_base, row_bytes, 0u64, h as u64);
+
+        let pool: u64 = MacMetalObjC::autorelease_pool_push();
+        let drawable: u64 = match pres.metal_layer != 0u64 {
+            true -> MacMetalObjC::msg0(pres.metal_layer, ctx.sel_next_drawable),
+            false -> 0u64
+        };
+        let target_tex: u64 = match drawable != 0u64 {
+            true -> MacMetalObjC::msg0(drawable, ctx.sel_drawable_texture),
+            false -> pres.offscreen_tex
+        };
+        let presented: bool8 = match target_tex == 0u64 {
+            true -> false,
+            false -> {
+                let rp: u64 = MacMetalObjC::msg0(ctx.cls_render_pass_desc, ctx.sel_render_pass_desc);
+                let atts: u64 = MacMetalObjC::msg0(rp, ctx.sel_color_attachments);
+                let att0: u64 = MacMetalObjC::msg1(atts, ctx.sel_obj_at_idx, 0u64);
+                MacMetalObjC::msg_void1(att0, ctx.sel_set_texture, target_tex);
+                MacMetalObjC::msg_void1(att0, ctx.sel_set_load_action, 2u64);
+                MacMetalObjC::msg_void1(att0, ctx.sel_set_store_action, 1u64);
+                MacMetalObjC::msg_set_clear_color(att0, ctx.sel_set_clear_color, 0.043, 0.055, 0.078, 1.0);
+                let cb: u64 = MacMetalObjC::msg0(ctx.queue, ctx.sel_command_buffer);
+                let enc: u64 = MacMetalObjC::msg1(cb, ctx.sel_render_encoder, rp);
+                MacMetalObjC::msg_void1(enc, ctx.sel_set_render_pso, pres.pso);
+                let f4: [f32; 4] = [-1.0f32, 1.0f32, 1.0f32, -1.0f32];
+                let u3: [u32; 3] = [w, h, |gpres|::filter_mode_id(filter_mode)];
+                let f1: [f32; 1] = [0.22f32];
+                _ = MacMetalObjC::memcpy_raw(pres.uniform_buf.contents, address_of(@f4[0u64]) as u64, 16u64);
+                _ = MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% 16u64, address_of(@u3[0u64]) as u64, 12u64);
+                _ = MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% 28u64, address_of(@f1[0u64]) as u64, 4u64);
+                MacMetalObjC::msg_void3(enc, ctx.sel_set_vert_buffer, pres.uniform_buf.handle, 0u64, 0u64);
+                MacMetalObjC::msg_void3(enc, ctx.sel_set_frag_buffer, pres.uniform_buf.handle, 0u64, 0u64);
+                MacMetalObjC::msg_void2(enc, ctx.sel_set_frag_tex, pres.full_tex, 0u64);
+                MacMetalObjC::msg_void3(enc, ctx.sel_draw_prims, 4u64, 0u64, 4u64);
+                MacMetalObjC::msg_void0(enc, ctx.sel_end_encoding);
+                match drawable != 0u64 {
+                    true -> MacMetalObjC::msg_void1(cb, ctx.sel_present_drawable, drawable),
+                    false -> {}
+                };
+                MacMetalObjC::msg_void0(cb, ctx.sel_commit);
+                match wait_gpu {
+                    true -> MacMetalObjC::msg_void0(cb, ctx.sel_wait_completed),
+                    false -> {}
+                };
+                pres.frames_presented = pres.frames_presented +% 1u64;
+                true
+            }
+        };
+        MacMetalObjC::autorelease_pool_pop(pool);
+        presented
+    }
+
+    machine copy_rows(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y <= h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition y < h {
+            false -> {},
+            true -> step_r(dst_base, bpr, src_base, row_bytes, y, h)
+        }
+    }
+
+    machine step_r(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y < h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        _ = MacMetalObjC::memcpy_raw(dst_base +% (y *% bpr), src_base +% (y *% row_bytes), row_bytes);
+        copy_rows(dst_base, bpr, src_base, row_bytes, y + 1u64, h);
     }
 }
 
@@ -919,7 +1247,8 @@ public machine present_metal_frame(
                 let u_off: u64 = i *% 64u64;
                 // Write PresentUniforms (32 bytes) into slot slice of uniform_buf
                 let f4: [f32; 4] = [x0, y0, x1, y1];
-                let u3: [u32; 3] = [vp.src_w, vp.src_h, |gpres|::filter_mode_id(desc.filter_mode)];
+                let swiz: u32 = match pres.slot_is_rgba[i] { true -> 256u32, false -> 0u32 };
+                let u3: [u32; 3] = [vp.src_w, vp.src_h, |gpres|::filter_mode_id(desc.filter_mode) | swiz];
                 let f1: [f32; 1] = [scan];
                 _ = MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% u_off, address_of(@f4[0u64]) as u64, 16u64);
                 _ = MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% u_off +% 16u64, address_of(@u3[0u64]) as u64, 12u64);
