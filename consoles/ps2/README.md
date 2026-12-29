@@ -56,6 +56,14 @@ After `SetupThread`, the [single-thread semaphore table](core/semaphores.omg) su
 
 Operations on existing semaphores take the ID in `a0`. Successful calls return the ID. Invalid IDs, invalid counts and table exhaustion return -1. Descriptor pointers must be word-aligned and fully backed by accessible RAM. Invalid pointers leave the syscall unhandled without partial output.
 
+### Guest syscall registration
+
+`0x74 SetSyscall` takes a slot in `a0` and a guest handler address in `a1`. The opt-in runner records or replaces that slot after thread setup and leaves `v0` untouched. Each console owns its table. A successful ELF boot clears it.
+
+Direct entry accepts slots 1 through 255 and word-aligned targets with a complete instruction in accessible, backed EE RAM above the reserved first MiB. Null targets, unsupported indices, inaccessible kernel aliases and incomplete targets leave the syscall exception and previous registration intact.
+
+When a syscall selects a registered slot, execution stops at the calling instruction with `RunStatus::Exception`. The report's `blocked_handler` contains the registered guest address. No built-in service runs for that slot. There is no emulated firmware trampoline for entering or returning from a guest handler. The raw runner never processes registrations.
+
 ## Scope
 
 - The parser accepts the first line-leading `BOOT2` assignment with a case-insensitive key and `cdrom0:` or `cdrom:` device. It supports printable ASCII paths without whitespace or quotes up to 255 bytes, normalizes separators to `/`, and rejects dot components and empty internal components. It ignores PS1 `BOOT` directives.
