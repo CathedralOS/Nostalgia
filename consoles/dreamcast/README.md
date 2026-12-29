@@ -71,6 +71,10 @@ The [connector](core/cable.omg) defaults to VGA. Call `connect(@mutable dc, |cab
 
 A later connector change affects the pins only. Guest software can copy the sensed code into bits 8 and 9 of `0xA0702C00`. A byte write at offset one updates the full mode byte. Bit zero of the low byte latches the ARM reset request. Aligned 16- and 32-bit accesses combine the two lanes. Upper bits read as zero. The model records these outputs for replay. It does not execute the sound processor, generate audio or simulate an analog encoder.
 
+## Supplying missing sectors
+
+On an access fault, `requested_sectors(@dc, report)` may identify a candidate data window at a pending DMA start or final PIO packet word. A zero count means the host should stop. Supply the complete range to `run_with_sectors` and retry only if the range was missing. Keep the window alive for subsequent PIO reads. The retry checks the packet, target range and actual store again. Host reads never advance the guest clock.
+
 ## PowerVR display registers
 
 The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and PowerVR scan interrupt controls remain unmapped.
