@@ -112,6 +112,8 @@ Operations on existing semaphores take the ID in `a0`. Successful calls return t
 
 [FlushCache](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) (`0x64`) accepts operations 0 and 2 after thread setup. Instruction fetch and data access share coherent RAM, so the call leaves the memory and return register unchanged. Other modes still stop.
 
+On successful SetupThread, the direct-entry profile sets only [Status.CU0](https://studylib.net/doc/28989088/ee-insns) to permit application CP0 transfers. This is a startup profile choice based on guest use of MFC0 after registration. It preserves the guest's privilege, exception and interrupt bits. Kernel aliases remain inaccessible to user-mode loads. Reset, raw ELF boot and rejected setup leave the bit alone.
+
 `0x74 SetSyscall` takes a slot in `a0` and a guest handler address in `a1`. The opt-in runner records or replaces that slot after thread setup and leaves `v0` untouched. Each console owns its table. A successful ELF boot clears it.
 
 Direct entry accepts slots 1 through 255 and word-aligned targets with a complete instruction in accessible, backed EE RAM above the reserved first MiB. Null targets, unsupported indices, inaccessible kernel aliases and incomplete targets leave the syscall exception and previous registration intact.
