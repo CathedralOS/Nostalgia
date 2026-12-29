@@ -8,6 +8,8 @@ Pure, statically crash-free (`reaches none`, zero `Unsafe`) Game Boy Advance (`C
 
 Follow [the fast data bus](bus/fast_data.omg) for cached ARM and Thumb transfers. Its fallback goes through [the ordinary memory map](bus/memory_map.omg).
 
+For owned RAM buffers, the [AGB-001](../../../apps/workbench/agb001/gba_core.omg) and [AGS-101](../../../apps/workbench/ags101/gba_core.omg) bridges share [one NGBAST01 codec](savestate/buffers.omg). For a slice-backed console use [savestate.omg](savestate.omg).
+
 ## Module Catalog
 
 | Module | Responsibility |
