@@ -6,7 +6,7 @@ Original Omega implementation and synthetic tests for Nostalgia. Instruction exe
 - [PS2tek](https://psi-rockin.github.io/ps2tek/) describes the Emotion Engine virtual and physical memory map, reset vector, RESET extent and ROMDIR format. [PS2tek memory maps](https://israpps.github.io/ps2tek/PS2/memory_maps.html) identify the shared 4 MiB ROM0 window.
 - [PCSX2 CDVD implementation notes](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/CDVD/CDVD.cpp) record observed BIOS handling of `BOOT2` filename versions. The loader uses this behavior for the boot path only.
 
-The fixed path and header limits, overlap rejection and static executable requirements are restrictions of this implementation.
+[PS2SDK LOADFILE](https://github.com/ps2dev/ps2sdk/blob/88b94d2e9f33ac94eaa78cff827dcd7b7502bb8c/iop/system/loadfile/src/eeelfloader.c#L272-L404) orders file-backed loads by source offset and sends their bytes to the virtual destination. The PS2 boot profile retains stricter bounds, permission, 16-byte alignment and entry protection for overlays. Clearing BSS before transfers gives deterministic results on reused backing. The fixed path and header limits and static executable requirements are implementation restrictions.
 
 ## Paired reset
 
