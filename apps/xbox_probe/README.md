@@ -17,7 +17,7 @@ The [board](../../consoles/xbox/README.md) validates every section before writin
 build/xbox-probe/omega-program.exe --reset 'path/to/flash.bin' 'path/to/boot.bin'
 ```
 
-The reset mode opens just these two files for reading. The board expects a 256, 512 or 1024 KiB flash followed by a 512-byte boot ROM. Size checks cannot verify the contents. The interpreter starts at the [reset mapping](../../consoles/xbox/README.md) with 64 MiB of fresh zeroed guest RAM. It has a fixed budget of 100,000 instruction steps and stops on the first CPU exit. The output reports the retired count and stop reason. Port numbers and bus fault addresses are decimal.
+The reset mode opens just these two files for reading. The board expects a 256, 512 or 1024 KiB flash followed by a 512-byte boot ROM. Size checks cannot verify the contents. The interpreter starts at the [reset mapping](../../consoles/xbox/README.md) with 64 MiB of fresh zeroed guest RAM. It has a fixed budget of 100,000 instruction steps and stops on the first CPU exit. The output reports the retired count and stop reason. For PCI configuration data exits, the report also identifies the selected bus, device, function and byte offset, including the port lane. Numbers are decimal.
 
 This path ignores disks and does not attach a host port device. A successful exit means the probe generated a report. No firmware, hard drive or game files are part of this application.
 
