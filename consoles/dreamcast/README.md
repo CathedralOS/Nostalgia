@@ -37,6 +37,12 @@ The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamca
 
 The normal interrupt status includes external and error summaries. Writing ones clears the selected normal and error sources. Each external device must clear its own requests. `priority(@dc.system)` reports the highest enabled pending level (6, 4, 2 or idle 0). Device event generation and delivery to the SH-4 interrupt inputs are pending.
 
+## Video connector
+
+The [connector](core/cable.omg) defaults to VGA. Call `connect(@mutable dc, |cable|::Cable::Rgb)` or select `Composite` to change it. Pins 8 and 9 on SH-4 port A report VGA (0), RGB (2) or composite (3) when read as inputs. A successful direct load preserves the connector, sets the display mode latch to the cable code and clears the ARM reset request. The initial scan geometry remains VGA until guest software programs it.
+
+A later connector change affects the pins only. Guest software can copy the sensed code into bits 8 and 9 of `0xA0702C00`. A byte write at offset one updates the full mode byte. Bit zero of the low byte latches the ARM reset request. Aligned 16- and 32-bit accesses combine the two lanes. Upper bits read as zero. The model records these outputs for replay. It does not execute the sound processor, generate audio or simulate an analog encoder.
+
 ## PowerVR display registers
 
 The [display bus](core/display_bus.omg) accepts aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and PowerVR scan interrupt controls remain unmapped.
@@ -59,4 +65,4 @@ SPG_STATUS samples the transaction timestamp. The model keeps the fractional pix
 omega build --offline --compare-tests --build-dir build/dreamcast consoles/dreamcast/build.omg
 ```
 
-[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics timer reads across a divided clock boundary, DMA programming and rejection, interrupt priority and acknowledgement. [Display tests](tests/display.omg) check a guest polling loop, border readback, rejected transactions, field layout, clock changes, fractional scanline boundaries and replay. These tests do not establish a retail boot or playable game.
+[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics timer reads across a divided clock boundary, DMA programming and rejection, interrupt priority and acknowledgement, cable sensing and independent control byte writes. [Display tests](tests/display.omg) check a guest polling loop, border readback, rejected transactions, field layout, clock changes, fractional scanline boundaries and replay. These tests do not establish a retail boot or playable game.
