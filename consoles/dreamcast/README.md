@@ -64,6 +64,8 @@ Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. 
 | `Unsupported` | Silicon did not implement the opcode at PC. |
 | `SlotIllegal` | A forbidden instruction occupied a delay slot. |
 | `AccessFault` | Inspect `fault` and `address` for the failed bus operation. |
+| `NeedSectors` | Refill the GD-ROM service sector window and retry. |
+| `MapleDmaFault` | A scheduled controller transfer could not run. The report gives the list address and the next CPU PC. |
 
 The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. [Silicon](https://github.com/CathedralOS/Silicon/pull/39) handles the SH7750 interrupt controller and three internal-clock TMU channels. The board rejects unclaimed P4 addresses. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
 
@@ -99,7 +101,11 @@ Unsupported packets, missing sector data and mismatched lengths fault without a 
 
 [Maple](core/maple.omg) exposes four ports in `dc.maple.ports`. Port A starts with a neutral [controller](core/controller.omg). Set another port to `|controller|::neutral()` to connect it. A load retains the pad values and resets the DMA registers. Before an instruction slice, update `pressed` (1 = held), `left` and `right` (trigger levels), and `x` and `y` (128 = center). Use bits 1, 2, 3, 4–7, 9 and 10 for B, A, Start, Up/Down/Left/Right, Y and X respectively. Reapply input at the same retirement boundaries on replay.
 
-The [DMA engine](core/maple_dma.omg) handles manual starts with normal word order. It stages up to 32 descriptors before publishing responses. Table and response addresses must be in backed Area 3 memory within the programmed range. A malformed list faults the start without writing replies or posting completion. The model accepts start and NOP patterns. The pad reports its identity and current condition, including active-low buttons, and absent devices return no response. Identification fields describe a virtual pad. Wire latency, automatic blank-triggered transfers, reversed word order, subdevices and motor feedback are unimplemented. Successful manual transfers complete during the starting instruction.
+The [DMA engine](core/maple_dma.omg) handles manual and hardware starts with normal word order. It stages up to 32 descriptors before publishing responses. Table and response addresses must be in backed Area 3 memory within the programmed range. A malformed list stops without writing replies or posting completion. The model accepts start and NOP patterns. The pad reports its identity and current condition, including active-low buttons, and absent devices return no response. Identification fields describe a virtual pad. Successful manual transfers complete during the starting instruction.
+
+With MDEN and MDTSEL both set, the next programmed SPG V-out edge starts a transfer. The scheduler uses the guest pixel clock and recalculates its deadline after changes to timing or trigger settings. It samples the current controllers and descriptor list at the edge, even at the end of a run. A successful transfer sets Holly normal bit 12 and increments `dc.maple.automatic_transfers`. With MSYS bit 12 clear, each V-out edge can start another transfer. With that bit set, software must write bit 0 to the write-only MSHTCL port at `0x005F6C88` to rearm the trigger. Clearing the latch does not launch a transfer or acknowledge a Holly interrupt.
+
+Nonzero hardware delay, reversed word order or a rejected descriptor list returns `MapleDmaFault` at the trigger boundary. A positive-budget retry reattempts the pending transfer before another instruction. The current model omits wire latency, subdevices, light guns and motor feedback.
 
 ## G2 and wave memory
 
@@ -155,7 +161,7 @@ Clip and scaler setup affect the renderer's destination. Direct CPU writes to VR
 
 A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch.
 
-The scan generator starts with horizontal and vertical interrupt controls `0x031D0000` and `0x00150104`. The comparators run independently of blank windows and framebuffer enable. A V-in, V-out or horizontal match sets Holly normal bit 3, 4 or 5 respectively. The board accounts for elapsed matches before changing timing, accessing Holly or returning a run. Repeated events coalesce until the guest writes ones to ISTNRM. The [display tests](tests/display.omg) cover the edge timestamps, interlaced field parity, acknowledgement and split runs. Interrupt delivery to the SH-4 and automatic Maple starts remain unimplemented.
+The scan generator starts with horizontal and vertical interrupt controls `0x031D0000` and `0x00150104`. The comparators run independently of blank windows and framebuffer enable. A V-in, V-out or horizontal match sets Holly normal bit 3, 4 or 5 respectively. The board accounts for elapsed matches before changing timing, accessing Holly or returning a run. Repeated events coalesce until the guest writes ones to ISTNRM. The [display tests](tests/display.omg) cover the edge timestamps, interlaced field parity, acknowledgement and split runs. The [Maple tests](tests/maple.omg) cover trigger timing, guest clock changes, rearming through an SH-4 page mapping and split-run replay. Interrupt delivery to the SH-4 remains unimplemented.
 
 ## Tile accelerator input
 
