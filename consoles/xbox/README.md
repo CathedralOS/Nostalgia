@@ -193,11 +193,19 @@ After the initial SIZE check the scheduler copies one pixel per eligible guest r
 
 ### NV097 color clears
 
-[Clear commands](core/nv2a/clear.omg) support subchannel 0, a zero-origin surface, pitched single-sample A8R8G8B8 and linear local DMA. Bind the graphics object, select the color DMA handle with `0x194` and set clip dimensions, format, pitch and offset at `0x200` through `0x210`. Accepted format words are `0x118` and `0x128`. Depth and stencil clears remain unsupported.
+[Clear commands](core/nv2a/clear.omg) support subchannel 0, a zero-origin surface, pitched single-sample A8R8G8B8 and linear local DMA. Bind the graphics object, select the color DMA handle with `0x194` and set clip dimensions, format, pitch and offset at `0x200` through `0x210`. Accepted format words are `0x118` and `0x128` for color and only `0x118` for a [Z16 clear](#nv097-z16-clears).
 
 The model takes 12-bit inclusive minima and maxima at `0x1D98` and `0x1D9C`, intersects the rectangle with the programmed surface and reads the clear color at `0x1D90`. CLEAR_SURFACE (`0x1D94`) selects red, green, blue and alpha independently with bits 4–7. Enabled channels replace the corresponding destination bytes. The complete clipped extent must fit the writable DMA object, physical RAM and caller backing before the first pixel changes. An entirely clipped rectangle consumes the method without a store. Inverted rectangles and unsupported operations stall with a diagnostic. The board holds CLEAR_SURFACE at the head and writes one pixel per eligible retirement. The timing and clip model still need physical Xbox validation.
 
 The [hardware register definitions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L830-L870), [nxdk clear masks](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h#L637-L647) and [xemu clear path](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/gl/draw.c#L25-L105) inform this subset. [Board tests](tests/clear.omg) check exact masked bytes, the last legal pixel, out-of-bounds rejection, disabled channels and empty intersections. The [guest probe](../../apps/xbox_probe/clear_guest.omg) programs an entire frame through PFIFO. No vertex processing, shaders, texture sampling or triangle rasterization is involved.
+
+### NV097 Z16 clears
+
+`SET_ZSTENCIL_CLEAR_VALUE` (`0x1D8C`) latches a 32-bit word. For Z16, bit 0 of CLEAR_SURFACE writes its low 16 bits to the Z plane at every selected pixel. The same 12-bit inclusive rectangle and clipping apply to both planes. This write uses the clear mask independently of the draw-time depth test and write mask. Bits 4–7 can request color channels in the same command. Stencil, Z24S8 depth, unrecognized mask bits and empty masks stall the command.
+
+A depth-only clear needs a writable linear Z DMA object at `0x0198`, byte pitch in the upper half of `0x020C` and a byte offset at `0x0214`. The color object and pitch may be absent. For a combined clear both selected ranges must pass alignment, bounds and conservative non-overlap checks before any store. The model counts one eligible tick per pixel even with both planes selected. A checkpoint preserves both pitch cursors. On resume each pixel must still fit the supplied RAM before either write.
+
+This follows [nxdk clear methods and masks](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h#L637-L648), [xemu Z16 value extraction](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2906-L2924) and [xemu clear masks and scissor](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/gl/draw.c#L33-L99). The [probe](../../apps/xbox_probe/depth_guest.omg) clears part of an interpolated Z plane between draws. Physical Xbox timing and clip behavior remain unverified.
 
 ### NV097 immediate triangles
 
@@ -226,7 +234,7 @@ The [depth unit](core/nv2a/depth.omg) compares screen-space integer Z with a lit
 | `0x035C` SET_DEPTH_MASK | 1 writes passing depth values. 0 keeps the previous depth. Failed comparisons leave both planes untouched. |
 | `0x1980`, `0x1984` SET_VERTEX_DATA4S slot 0 | Two consecutive signed-short pairs, XY followed by ZW. The second word submits the vertex with the latched diffuse color. |
 
-The [nxdk method definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h), [xemu register fields](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L851-L870) and [xemu inline short handler](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2642-L2654) establish encodings. This model assumes already transformed coordinates, W=1 and nonnegative signed-short Z. XY-only vertices still supply Z=0. Interpolation uses the same integer weights and rounding as color. Z24S8, floating depth, perspective, negative Z, stencil, depth clears and hardware rounding validation remain open. The [depth guest](../../apps/xbox_probe/depth_guest.omg) establishes its first plane with ALWAYS, then draws an oppositely wound triangle using LESS.
+The [nxdk method definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h), [xemu register fields](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L851-L870) and [xemu inline short handler](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2642-L2654) establish encodings. This model assumes already transformed coordinates, W=1 and nonnegative signed-short Z. XY-only vertices still supply Z=0. Interpolation uses the same integer weights and rounding as color. Z24S8, floating depth, perspective, negative Z, stencil and hardware rounding validation remain open. The [depth guest](../../apps/xbox_probe/depth_guest.omg) establishes its first plane with ALWAYS, then draws an oppositely wound triangle using LESS.
 
 ### NV097 vertex arrays
 
