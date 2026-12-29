@@ -23,7 +23,7 @@ Each `step` checks the [video interrupt lines](core/VDP.md#interrupts) against t
 * The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. Serial I/O, six-button phases and electrical settling are unmodeled.
 * A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent save codec and whole-session replay remain open.
 
-The [Mode 5 video ports](core/VDP.md) support register and video memory transfers, clocked VRAM fills and approximate beam status. The [background renderer](core/PLANES.md) reads a VDP snapshot and returns one row of plane A, plane B and window pixels with palette and priority information. The [sprite renderer](core/SPRITES.md) composes the linked sprite list over that row and reports per-line limits and collisions. Memory DMA, VRAM copy, Z80 execution and FM synthesis remain unimplemented. No gameplay or real-time throughput has been verified.
+The [Mode 5 video ports](core/VDP.md) support register and video memory transfers, memory DMA, clocked VRAM fills and approximate beam status. The [background renderer](core/PLANES.md) reads a VDP snapshot and returns one row of plane A, plane B and window pixels with palette and priority information. The [sprite renderer](core/SPRITES.md) composes the linked sprite list over that row and reports per-line limits and collisions. VRAM copy, Z80 execution and FM synthesis remain unimplemented. No gameplay or real-time throughput has been verified.
 
 ## Frame stepping
 
@@ -33,7 +33,7 @@ Pass 240 caller-owned rows for rendering or an empty slice to skip composition. 
 
 The renderer samples the VDP at the instruction boundary closing a row. A change within a line affects that entire row. Sprite collisions do not feed back into CPU-visible status. This is a scanline approximation, with no dot timing or host presentation.
 
-[Boundary tests](tests/raster.omg) cover both output paths, a palette change between calls, wrap, a CPU stop and the last PAL row. The [full-frame check](../../tests/genesis_raster/main.omg) compares a split rendered run with uninterrupted headless execution. It verifies every pixel of a synthetic two-color loop against the instruction schedule.
+[Boundary tests](tests/raster.omg) cover both output paths, a palette change between calls, wrap, a CPU stop and the last PAL row. The [full-frame check](../../tests/genesis_raster/main.omg) compares a split rendered run with uninterrupted headless execution. It verifies every pixel of a synthetic two-color loop against the instruction schedule. A 65,536-word DMA also compares one instruction step with a transfer split across three frame boundaries.
 
 ~~~sh
 omega build --offline --build-dir build/genesis_raster tests/genesis_raster/build.omg

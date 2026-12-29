@@ -34,16 +34,16 @@ Each line lasts 3420 master clocks. Bit 2 is high during clocks 280–859
 in H32 or 228–871 in H40. Frame lengths are 262 and 313 lines respectively
 for NTSC and PAL.
 
-The board samples the beam at instruction start and advances once per
-instruction. CPU reset preserves VDP state and advances the beam by the new
-reset cycles. Transfers commit immediately, so FIFO empty stays set. This
-model omits bus stalls, sprite flags, rendering and open
-bus on the upper status bits. Register writes latch settings for later use.
+The board samples the beam at instruction boundaries. Interrupt entry and
+external DMA advance the beam and PSG during CPU waits. CPU reset preserves
+VDP state and advances the beam by the reset cycles. Ordinary data transfers
+commit immediately, so FIFO empty stays set. FIFO stalls, live sprite flags
+and open bus on the upper status bits remain unmodeled.
 
 Unsupported accesses surface as bus faults for the caller to diagnose.
 Examples include instruction fetches, HV counters, Mode 4
 data, register numbers above 10 before Mode 5, register numbers above 23,
-128 KiB mode, interlace, memory DMA, VRAM copy, unimplemented transfer codes,
+128 KiB mode, interlace, VRAM copy, unimplemented transfer codes,
 direction mismatches and VSRAM slots above 39. These stops mark emulator
 limits. They do not assert that physical hardware raises an exception.
 
@@ -69,6 +69,36 @@ reference for [vertical timing](https://github.com/ekeeke/Genesis-Plus-GX/blob/m
 [blanking](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/system.c#L465-L505),
 [line counting](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/system.c#L573-L652)
 and [acknowledgment](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1483-L1522).
+
+## Memory DMA
+
+Enable Mode 5 and DMA in register 1. With register 23 bit 7 clear, a write
+command with CD5 set targets VRAM, CRAM or VSRAM. The [transfer](transfer.omg)
+reads aligned words from linear ROM or mirrored work RAM. Registers 21–23
+give the 23-bit word address. Incrementing only registers 21–22 wraps the
+source within its 128 KiB bank. Length zero means 65,536 words. Each word
+uses the ordinary data path, including lane swaps, palette masks and stride.
+Unbacked sources and invalid targets stop before committing the failing word.
+
+A guest command arms the transfer. At the next nonempty instruction budget
+the VDP owns the bus before the CPU samples interrupt levels. Each
+[stall](../console.omg) clocks the beam and PSG to a transfer or row boundary.
+No instruction retires during this interval. [Frame stepping](../raster.omg)
+can return on a wrap with words outstanding. Fractional credit, source,
+length and destination persist in the checkpoint.
+
+| Destination | H32 active | H32 blank | H40 active | H40 blank |
+| --- | ---: | ---: | ---: | ---: |
+| VRAM words per line | 8 | 83 | 9 | 102 |
+| CRAM or VSRAM words per line | 16 | 161 | 18 | 198 |
+
+These rates follow [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L628-L664),
+including its blanking refresh adjustment. See [Plutiedev](https://plutiedev.com/dma-transfer)
+for bank wrapping. The model distributes work uniformly over each line
+and rounds time up to a CPU clock, carrying unused credit. Exact slot
+positions, mid-instruction bus handoff and cartridge wait states are open.
+[Tests](../tests/transfer.omg) cover command issue, checkpoints, bank wrap,
+narrow memories, first faults and a change of rate at frame wrap.
 
 ## VRAM fill
 
