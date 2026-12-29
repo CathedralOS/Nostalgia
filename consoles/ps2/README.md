@@ -139,6 +139,12 @@ Operations on existing semaphores take the ID in `a0`. Successful calls return t
 
 The [wait queue](core/semaphore_wait.omg) records blocked thread IDs in arrival order. A queued wait counts as a completed service only when signaled or cancelled. Its result is written to the saved guest frame. The releasing syscall is reported as `last_service`. [Guest tests](tests/wait_tests.omg) cover split execution, FIFO selection with different priorities, direct handoff, saved return values and cancellation after failed frame validation.
 
+### OSD settings
+
+After thread setup, `0x4B GetOsdConfigParam` writes a little-endian four-byte settings word at `a0`. `0x4A SetOsdConfigParam` reads the same format and retains all bits for this session. Both calls leave `v0` untouched and require a nonzero, word-aligned pointer to accessible RAM outside any seeded kernel region.
+
+Each successful ELF boot starts with `console.state.osd_word = 0x00012010`. This selects OSD version 1, English in both language fields, 4:3, RGB, digital audio enabled, UTC and zero PS1 driver flags. Set the field after ELF boot and before the first `run_with_kernel` to reproduce a different profile. The profile is independent of host settings and firmware region. No NVRAM persistence, early Japanese kernel variations, extended ConfigParam2 calls or changes to display output are modeled.
+
 ### Guest syscall registration
 
 [FlushCache](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) (`0x64`) accepts operations 0 and 2 after thread setup. Instruction fetch and data access share coherent RAM, so the call leaves the memory and return register unchanged. Other modes still stop.
