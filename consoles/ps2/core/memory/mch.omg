@@ -1,0 +1,168 @@
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use core/memory/rdram.omg;
+
+// Functional serial clock profile. Rounded up at 294.912 MHz with one
+// microsecond per serial clock. Register transactions occupy four packets.
+public const CONTROL_TICKS: u64 = 4719u64;
+public const REGISTER_TICKS: u64 = 18875u64;
+
+public data Controller [copy] {
+    f500: u32;
+    f410_started: u64;
+    ricm: u32;
+    drd: u32;
+    chain: |rdram|::Chain;
+    next_chain: |rdram|::Chain;
+    next_data: u32;
+    started: u64;
+    duration: u64;
+    reset_at: u64;
+    controls: [u32; 13];
+    written: [bool8; 13];
+}
+
+// Complete serial operations only once the board clock reaches the final
+// packet. Repeated polls before that point leave both data and chain intact.
+public machine sync(
+    m: @mutable Controller,
+    tick: u64
+)
+    reaches none {
+    // F410 has its own busy bit. One control interval is a timing
+    // assumption for the observed start/poll sequence on early ROMs.
+    match m.controls[1] == 0x80000000u32 && tick -% m.f410_started >= CONTROL_TICKS {
+        true -> {
+            m.controls[1] = 0u32;
+        },
+        false -> {}
+    };
+    match m.duration != 0u64 && tick -% m.started >= m.duration {
+        true -> {
+            m.chain = m.next_chain;
+            m.drd = m.next_data;
+            m.ricm = m.ricm & 0x7FFFFFFFu32;
+            match m.chain.reset {
+                true -> {
+                    m.reset_at = m.started +% m.duration;
+                },
+                false -> {}
+            };
+            m.duration = 0u64;
+        },
+        false -> {}
+    };
+}
+
+machine start(
+    m: @mutable Controller,
+    tick: u64,
+    value: u32
+) -> bool8
+    reaches none {
+    let op: u32 = (value >>% 6u32) & 15u32;
+    mutable chain: |rdram|::Chain = m.chain;
+    mutable data: u32 = m.drd;
+    transition {
+        m.duration != 0u64 -> false,
+        m.chain.reset && (op != 11u32 || tick -% m.reset_at < CONTROL_TICKS) -> false,
+        !|rdram|::command(@mutable chain, value, @mutable data) -> false,
+        _ -> {
+            m.ricm = value;
+            m.started = tick;
+            m.duration = match op <= 1u32 {
+                true -> REGISTER_TICKS,
+                false -> CONTROL_TICKS
+            };
+            m.next_chain = chain;
+            m.next_data = data;
+            true
+        }
+    }
+}
+
+public machine mapped(
+    address: u64
+) -> bool8
+    reaches none {
+    let base: u64 = address & 0xFFFF_FFFF_FFFF_FE00u64;
+    let reg: u64 = address & 0xFFFu64;
+    (base == 0x1000_F400u64 || base == 0x9000_F400u64 || base == 0xB000_F400u64) && reg != 0x520u64 && reg != 0x590u64
+}
+
+machine latch(
+    reg: u64
+) -> bool8
+    reaches none {
+    reg == 0x400u64 || reg == 0x410u64 || reg == 0x420u64 || reg == 0x450u64 || reg == 0x460u64 || reg == 0x480u64 || reg == 0x490u64 || reg == 0x4A0u64
+        || reg == 0x4C0u64
+}
+
+public machine read(
+    m: @mutable Controller,
+    access: |bus|::BusAccess64
+) -> |bus|::BusReadResult64
+    reaches none {
+    let reg: u64 = access.address & 0xFFFu64;
+    let i: u64 = (reg >>% 4u64) & 15u64;
+    sync(m, access.master_cycle);
+    let bad: |bus|::BusReadResult64 = |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32);
+    transition {
+        access.width != |bus|::BusWidth::Word32 && !(access.width == |bus|::BusWidth::Halfword16 && reg == 0x480u64) -> bad,
+        reg == 0x430u64 -> |bus|::ok_read64(m.ricm as u64, 0u32),
+        reg == 0x440u64 -> |bus|::ok_read64(m.drd as u64, 0u32),
+        latch(reg) && i < 13u64 && (m.written[i] || reg == 0x400u64) -> {
+            let mask: u32 = match access.width == |bus|::BusWidth::Halfword16 {
+                true -> 65535u32,
+                false -> 0xFFFFFFFFu32
+            };
+            |bus|::ok_read64((m.controls[i] & mask) as u64, 0u32)
+        },
+        _ -> bad
+    }
+}
+
+public machine write(
+    m: @mutable Controller,
+    access: |bus|::BusAccess64,
+    data: u64
+) -> |bus|::BusWriteResult
+    reaches none {
+    let reg: u64 = access.address & 0xFFFu64;
+    let i: u64 = (reg >>% 4u64) & 15u64;
+    let value: u32 = (data & 0xFFFFFFFFu64) as u32;
+    sync(m, access.master_cycle);
+    let ok: bool8 = match {
+        access.width != |bus|::BusWidth::Word32 -> false,
+        reg == 0x430u64 -> start(m, access.master_cycle, value),
+        reg == 0x440u64 && m.duration == 0u64 -> {
+            m.drd = value;
+            true
+        },
+        // Only documented reset writes, no inferred status or side effect.
+        reg == 0x500u64 && (value == 1u32 || value == 0xFFFFFFFFu32) -> {
+            m.f500 = value;
+            true
+        },
+        reg == 0x410u64 && m.controls[1] == 0x80000000u32 -> false,
+        reg == 0x410u64 && value == 0x80000000u32 -> {
+            m.f410_started = access.master_cycle;
+            m.controls[1] = value;
+            m.written[1] = true;
+            true
+        },
+        // Bit 31 clear is ordinary control readback. Do not infer other
+        // start commands from a write combining busy with control bits.
+        reg == 0x410u64 && (value & 0x80000000u32) != 0u32 -> false,
+        latch(reg) && i < 13u64 -> {
+            m.controls[i] = value;
+            m.written[i] = true;
+            true
+        },
+        _ -> false
+    };
+    transition ok {
+        true -> |bus|::ok_write(0u32),
+        false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}

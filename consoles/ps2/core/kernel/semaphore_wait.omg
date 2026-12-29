@@ -1,0 +1,165 @@
+// Each thread can wait on at most one semaphore. A single bounded FIFO
+// filtered by semaphore ID preserves arrival order without per-ID arrays.
+use {silicon_r5900}/registers.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use core/memory/address.omg;
+use core/kernel/threads.omg;
+use core/kernel/ready_queue.omg as queue;
+use core/kernel/scheduler.omg;
+
+public machine count(
+    table: @|threads|::Table,
+    id: u64
+) -> u32
+    reaches none {
+    tally(table, id, 0u64, 0u32)
+
+    machine tally(
+        src: @|threads|::Table,
+        sema: u64,
+        i: u64,
+        total: u32
+    ) -> u32
+        terminates by 256u64 -| i
+        reaches none {
+        transition {
+            i >= 256u64 || i >= src.waiting.count -> total,
+            (src.slots[src.waiting.ids[i] as u64].wait_id as u64) == sema -> tally(src, sema, i + 1u64, total +% 1u32),
+            _ -> tally(src, sema, i + 1u64, total)
+        }
+    }
+}
+
+public machine park(
+    table: @mutable |threads|::Table,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    id: u64,
+    root: u64
+) -> bool8
+    reaches none {
+    let old: u64 = table.current;
+    let tail: u64 = table.waiting.count;
+    transition {
+        old == 0u64 || old >= 256u64 || table.ready.count < 2u64 || tail >= 254u64 -> false,
+        _ -> {
+            let next: |threads|::RunList = |queue|::order(@$table, old, 128u32);
+            // Preserve the old v0 until a release resolves this wait.
+            let pending: u64 = cpu.lo[2];
+            transition |scheduler|::reschedule(table, cpu, ram, @next, 0x44u64, pending, root) {
+                false -> false,
+                true -> {
+                    table.waiting.ids[tail] = (old & 255u64) as u8;
+                    table.waiting.count = tail + 1u64;
+                    table.slots[old].status = |threads|::WAIT;
+                    table.slots[old].wait_id = (id & 0xFFFF_FFFFu64) as u32;
+                    true
+                }
+            }
+        }
+    }
+}
+
+data Plan [copy] {
+    ready: |threads|::RunList;
+    waiting: |threads|::RunList;
+    wake: |threads|::RunList;
+}
+
+machine plan(
+    dst: @mutable Plan,
+    table: @|threads|::Table,
+    ram: @[u8],
+    id: u64,
+    all: bool8,
+    i: u64
+) -> bool8
+    terminates by 256u64 -| i
+    reaches none {
+    transition {
+        i >= table.waiting.count -> dst.wake.count > 0u64,
+        i >= 256u64 || dst.waiting.count >= 256u64 || dst.wake.count >= 256u64 -> false,
+        _ -> {
+            let index: u64 = table.waiting.ids[i] as u64;
+            let item: |threads|::Entry = table.slots[index];
+            transition {
+                index == 0u64 || item.status != |threads|::WAIT -> false,
+                (item.wait_id as u64) != id || (!all && dst.wake.count != 0u64) -> {
+                    dst.waiting.ids[dst.waiting.count] = table.waiting.ids[i];
+                    dst.waiting.count = dst.waiting.count +% 1u64;
+                    plan(dst, table, ram, id, all, i + 1u64)
+                },
+                !|scheduler|::resumable(table, @item, ram) -> false,
+                _ -> {
+                    dst.wake.ids[dst.wake.count] = table.waiting.ids[i];
+                    dst.wake.count = dst.wake.count +% 1u64;
+                    dst.ready = |queue|::place(table, @dst.ready, index, item.priority);
+                    plan(dst, table, ram, id, all, i + 1u64)
+                }
+            }
+        }
+    }
+}
+
+// All frames are preflighted before the scheduler commits a switch. Patch
+// each suspended v0 in RAM, including that of an immediately resumed peer.
+machine deliver(
+    table: @mutable |threads|::Table,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    list: @|threads|::RunList,
+    value: u64,
+    i: u64
+)
+    terminates by 256u64 -| i
+    reaches none {
+    transition i < list.count && i < 256u64 {
+        false -> {},
+        true -> {
+            let index: u64 = list.ids[i] as u64;
+            let pos: u64 = |address|::ram_offset(table.slots[index].frame as u64);
+            match ram.length >= 40u64 && pos <= ram.length - 40u64 {
+                true -> |bytes|::store_u64_le(ram, pos + 32u64, value),
+                false -> {}
+            };
+            table.slots[index].wait_id = 0u32;
+            match index == table.current {
+                true -> |registers|::write(cpu, 2u32, value),
+                false -> {
+                    table.slots[index].status = |threads|::READY;
+                }
+            };
+            deliver(table, cpu, ram, list, value, i + 1u64)
+        }
+    }
+}
+
+public machine release(
+    table: @mutable |threads|::Table,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    id: u64,
+    op: u64,
+    root: u64
+) -> bool8
+    reaches none {
+    let cancelled: bool8 = op == 0x41u64 || op == 0x49u64;
+    let result: u64 = match op == 0x43u64 {
+        true -> 0xFFFF_FFFF_FFFF_FFFEu64,
+        false -> id
+    };
+    let value: u64 = match cancelled {
+        true -> 0xFFFF_FFFF_FFFF_FFFFu64,
+        false -> id
+    };
+    mutable next: Plan = Plan { ready: table.ready, .. };
+    transition {
+        !plan(@mutable next, @$table, @ram[..], id, cancelled, 0u64) -> false,
+        !|scheduler|::reschedule(table, cpu, ram, @next.ready, op, result, root) -> false,
+        _ -> {
+            table.waiting = next.waiting;
+            deliver(table, cpu, ram, @next.wake, value, 0u64);
+            true
+        }
+    }
+}
