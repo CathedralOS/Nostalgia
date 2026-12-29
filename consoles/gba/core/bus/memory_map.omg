@@ -243,6 +243,12 @@ public data GbaBoard {
     open_bus_latch: u32;
     cpu_pc: u32;
     cpu_thumb: bool8;
+    prefetch_head: u32;
+    prefetch_tail: u32;
+    prefetch_count: u8;
+    prefetch_active: bool8;
+    prefetch_countdown: u32;
+    prefetch_region: u32;
     dma_cycles_accumulated: u64;
     horizon_invalidated: bool8;
     dma_pending_immediate: bool8;
@@ -281,9 +287,268 @@ public machine create_gba_board(
         open_bus_latch: 0u32,
         cpu_pc: 0u32,
         cpu_thumb: false,
+        prefetch_head: 0u32,
+        prefetch_tail: 0u32,
+        prefetch_count: 0u8,
+        prefetch_active: false,
+        prefetch_countdown: 0u32,
+        prefetch_region: 0u32,
         dma_cycles_accumulated: 0u64,
         horizon_invalidated: false,
         dma_pending_immediate: false
+    }
+}
+
+public machine prefetch_reset(
+    board: @mutable GbaBoard
+)
+    reaches none
+{
+    board.prefetch_head = 0u32;
+    board.prefetch_tail = 0u32;
+    board.prefetch_count = 0u8;
+    board.prefetch_active = false;
+    board.prefetch_countdown = 0u32;
+    board.prefetch_region = 0u32;
+}
+
+public machine prefetch_enabled(
+    board: @GbaBoard
+) -> bool8
+    reaches none
+{
+    (board.waitcnt & 0x4000u16) != 0u16
+}
+
+// Advance the 8x16-bit Game Pak Prefetch Buffer during free (non-ROM / internal) cycles.
+public machine prefetch_tick_free_cycles(
+    board: @mutable GbaBoard,
+    free_cycles: u32
+)
+    reaches none
+{
+    let active: bool8 = prefetch_enabled(board) && board.prefetch_active && (board.prefetch_count < 8u8) && (free_cycles > 0u32);
+    transition active {
+        false -> {},
+        true -> step_fill(board, free_cycles, 8u8)
+    }
+
+    machine step_fill(
+        board: @mutable GbaBoard,
+        rem_cycles: u32,
+        budget: u8
+    )
+        terminates by budget
+        reaches none
+    {
+        let keep: bool8 = (budget > 0u8) && (rem_cycles > 0u32) && (board.prefetch_count < 8u8);
+        transition keep {
+            false -> {},
+            true -> consume_step(board, rem_cycles, budget)
+        }
+    }
+
+    machine consume_step(
+        board: @mutable GbaBoard,
+        rem_cycles: u32,
+        budget: u8
+    )
+        requires budget > 0u8 && rem_cycles > 0u32 && board.prefetch_count < 8u8
+        terminates by budget
+        reaches none
+    {
+        let ws: u64 = match board.prefetch_region < 3u32 {
+            true -> board.prefetch_region as u64,
+            false -> 0u64
+        };
+        let step_cost: u32 = board.rom_wait_s16[ws] +% 1u32;
+        let cd: u32 = match board.prefetch_countdown == 0u32 {
+            true -> step_cost,
+            false -> board.prefetch_countdown
+        };
+        transition rem_cycles < cd {
+            true -> partial_tick(board, cd - rem_cycles),
+            false -> push_halfword(board, rem_cycles - cd, step_cost, budget)
+        }
+    }
+
+    machine partial_tick(
+        board: @mutable GbaBoard,
+        next_cd: u32
+    )
+        reaches none
+    {
+        board.prefetch_countdown = next_cd;
+    }
+
+    machine push_halfword(
+        board: @mutable GbaBoard,
+        leftover: u32,
+        step_cost: u32,
+        budget: u8
+    )
+        requires budget > 0u8 && board.prefetch_count < 8u8
+        terminates by budget
+        reaches none
+    {
+        board.prefetch_tail = board.prefetch_tail +% 2u32;
+        board.prefetch_count = board.prefetch_count +% 1u8;
+        board.prefetch_countdown = step_cost;
+        step_fill(board, leftover, budget - 1u8);
+    }
+}
+
+// Cancel active prefetch on ROM data/DMA access or branch miss; returns the authentic
+// 1-cycle ROM bus turnaround penalty if a prefetch halfword was on its final cycle.
+public machine prefetch_cancel_with_penalty(
+    board: @mutable GbaBoard
+) -> u32
+    reaches none
+{
+    let penalty: u32 = match prefetch_enabled(board) && board.prefetch_active && (board.prefetch_count < 8u8) && (board.prefetch_countdown == 1u32) {
+        true -> 1u32,
+        false -> 0u32
+    };
+    prefetch_reset(board);
+    penalty
+}
+
+machine prefetch_on_rom_fetch(
+    board: @mutable GbaBoard,
+    address: u32,
+    width: |bus|::BusWidth,
+    ws: u64,
+    base_wait: u32
+) -> u32
+    requires ws < 3u64
+    reaches none
+{
+    let pf_en: bool8 = prefetch_enabled(board);
+    transition pf_en {
+        false -> base_wait,
+        true -> eval_prefetch(board, address, width, ws, base_wait)
+    }
+
+    machine eval_prefetch(
+        board: @mutable GbaBoard,
+        address: u32,
+        width: |bus|::BusWidth,
+        ws: u64,
+        base_wait: u32
+    ) -> u32
+        requires ws < 3u64
+        reaches none
+    {
+        let need: u8 = match (width == |bus|::BusWidth::Word32) || (width == |bus|::BusWidth::Doubleword64) {
+            true -> 2u8,
+            false -> 1u8
+        };
+        let aligned_addr: u32 = match need == 2u8 {
+            true -> address & 0xFFFF_FFFCu32,
+            false -> address & 0xFFFF_FFFEu32
+        };
+        let fetch_bytes: u32 = (need as u32) <<% 1u32;
+        let step_cost: u32 = board.rom_wait_s16[ws] +% 1u32;
+        let is_seq_head: bool8 = board.prefetch_active && (aligned_addr == board.prefetch_head);
+        transition is_seq_head {
+            true -> handle_hit(board, aligned_addr, need, fetch_bytes, step_cost),
+            false -> handle_miss(board, aligned_addr, fetch_bytes, ws, step_cost, base_wait)
+        }
+    }
+
+    machine handle_hit(
+        board: @mutable GbaBoard,
+        aligned_addr: u32,
+        need: u8,
+        fetch_bytes: u32,
+        step_cost: u32
+    ) -> u32
+        reaches none
+    {
+        let cnt: u8 = board.prefetch_count;
+        transition {
+            cnt >= need -> hit_full(board, aligned_addr, need, fetch_bytes, cnt),
+            (need == 2u8) && (cnt == 1u8) -> hit_partial(board, aligned_addr, step_cost),
+            _ -> hit_empty(board, aligned_addr, need, fetch_bytes, step_cost)
+        }
+    }
+
+    machine hit_full(
+        board: @mutable GbaBoard,
+        aligned_addr: u32,
+        need: u8,
+        fetch_bytes: u32,
+        cnt: u8
+    ) -> u32
+        requires cnt >= need
+        reaches none
+    {
+        board.prefetch_head = aligned_addr +% fetch_bytes;
+        board.prefetch_count = cnt - need;
+        0u32
+    }
+
+    machine hit_partial(
+        board: @mutable GbaBoard,
+        aligned_addr: u32,
+        step_cost: u32
+    ) -> u32
+        reaches none
+    {
+        let rem_wait: u32 = match board.prefetch_countdown > 1u32 {
+            true -> board.prefetch_countdown - 1u32,
+            false -> 0u32
+        };
+        board.prefetch_head = aligned_addr +% 4u32;
+        board.prefetch_tail = board.prefetch_head;
+        board.prefetch_count = 0u8;
+        board.prefetch_countdown = step_cost;
+        rem_wait
+    }
+
+    machine hit_empty(
+        board: @mutable GbaBoard,
+        aligned_addr: u32,
+        need: u8,
+        fetch_bytes: u32,
+        step_cost: u32
+    ) -> u32
+        reaches none
+    {
+        let first_rem: u32 = match board.prefetch_countdown > 1u32 {
+            true -> board.prefetch_countdown - 1u32,
+            false -> 0u32
+        };
+        let second_cost: u32 = match need == 2u8 {
+            true -> step_cost,
+            false -> 0u32
+        };
+        board.prefetch_head = aligned_addr +% fetch_bytes;
+        board.prefetch_tail = board.prefetch_head;
+        board.prefetch_count = 0u8;
+        board.prefetch_countdown = step_cost;
+        first_rem +% second_cost
+    }
+
+    machine handle_miss(
+        board: @mutable GbaBoard,
+        aligned_addr: u32,
+        fetch_bytes: u32,
+        ws: u64,
+        step_cost: u32,
+        base_wait: u32
+    ) -> u32
+        requires ws < 3u64
+        reaches none
+    {
+        let pen: u32 = prefetch_cancel_with_penalty(board);
+        board.prefetch_active = true;
+        board.prefetch_region = (ws & 3u64) as u32;
+        board.prefetch_head = aligned_addr +% fetch_bytes;
+        board.prefetch_tail = board.prefetch_head;
+        board.prefetch_count = 0u8;
+        board.prefetch_countdown = step_cost;
+        base_wait +% pen
     }
 }
 
@@ -296,6 +561,7 @@ public machine invalidate_board_caches(
     reaches none
 {
     refresh_waitstate_cache(board);
+    prefetch_reset(board);
     |micro_tlb|::invalidate_all::<GBA_TLB_ENTRIES>(@mutable board.micro_tlb);
     |code_generation|::invalidate_all_code_pages::<CODE_PAGE_COUNT>(@mutable board.code_pages);
     board.horizon_invalidated = true;
@@ -788,7 +1054,7 @@ machine gba_bus_read_raw<'mem>(
             _ ->
                 (rom[rom_offset] as u32) | ((rom[rom_offset + 1u64] as u32) << 8u32) | ((rom[rom_offset + 2u64] as u32) << 16u32) | ((rom[rom_offset + 3u64] as u32) << 24u32)
         };
-        let wait: u32 = match access.width {
+        let wait_raw: u32 = match access.width {
             |bus|::BusWidth::Word32 ->
                 match access.sequential {
                     true -> ctx.board.rom_wait_s32[0u64],
@@ -804,6 +1070,10 @@ machine gba_bus_read_raw<'mem>(
                     true -> ctx.board.rom_wait_s16[0u64],
                     false -> ctx.board.rom_wait_n16[0u64]
                 }
+        };
+        let wait: u32 = match access.kind == |bus|::BusAccessKind::InstructionFetch {
+            true -> prefetch_on_rom_fetch(ctx.board, access.address, access.width, 0u64, wait_raw),
+            false -> wait_raw +% prefetch_cancel_with_penalty(ctx.board)
         };
         ctx.board.open_bus_latch = val;
         |bus|::ok_read(val, wait)
@@ -825,6 +1095,7 @@ machine gba_bus_read_raw<'mem>(
             |bus|::BusWidth::Doubleword64 -> 5u32,
             _ -> 2u32
         };
+        prefetch_tick_free_cycles(ctx.board, wait +% 1u32);
         ctx.board.open_bus_latch = val;
         |bus|::ok_read(val, wait)
     }
@@ -858,6 +1129,7 @@ machine gba_bus_read_raw<'mem>(
             true -> load_iwram_inline(iw, access.address, access.width),
             false -> read_from_slice_with_width(iw, (access.address & 0x0000_7FFFu32) as u64, access.width)
         };
+        prefetch_tick_free_cycles(ctx.board, 1u32);
         ctx.board.open_bus_latch = val;
         |bus|::ok_read(val, 0u32)
     }
@@ -1032,7 +1304,20 @@ machine gba_bus_read_raw<'mem>(
     {
         let word_offset: u64 = (access.address & 0x0000_3FFCu32) as u64;
         let aligned_word: u32 = slice_read_u32_le(ctx.memory.bios, word_offset);
-        ctx.board.bios_latch = aligned_word;
+        // Authentic ARM7TDMI 3-stage pipeline BIOS latch: when executing an
+        // instruction inside BIOS (`< 0x4000`), the pipeline has prefetched
+        // `PC + 8` (ARM) or `PC + 4` (Thumb), so the BIOS read-protection latch
+        // captures that prefetched word when leaving BIOS (reset/SWI/IRQ).
+        let is_fetch: bool8 = access.kind == |bus|::BusAccessKind::InstructionFetch;
+        let prefetch_delta: u32 = match ctx.board.cpu_thumb {
+            true -> 4u32,
+            false -> 8u32
+        };
+        let latch_word: u32 = match is_fetch {
+            true -> slice_read_u32_le(ctx.memory.bios, ((access.address +% prefetch_delta) & 0x0000_3FFCu32) as u64),
+            false -> aligned_word
+        };
+        ctx.board.bios_latch = latch_word;
         ctx.board.open_bus_latch = aligned_word;
         let val: u32 = extract_lane_from_word(aligned_word, access.address, access.width);
         |bus|::ok_read(val, 0u32)
@@ -1048,15 +1333,33 @@ machine gba_bus_read_raw<'mem>(
         |bus|::ok_read(val, 0u32)
     }
 
+    machine is_unreadable_mmio(
+        reg_offset: u32,
+        width: |bus|::BusWidth
+    ) -> bool8
+        reaches none
+    {
+        let a2: u32 = reg_offset & 0x03FEu32;
+        let pure_wo_half: bool8 = ((a2 >= 0x010u32) && (a2 <= 0x046u32)) || (a2 == 0x04Cu32) || (a2 == 0x04Eu32) || (a2 == 0x054u32) || ((a2 >= 0x056u32)
+            && (a2 <= 0x05Eu32)) || ((a2 >= 0x0A0u32) && (a2 <= 0x0B6u32)) || ((a2 >= 0x0BCu32) && (a2 <= 0x0C2u32)) || ((a2 >= 0x0C8u32) && (a2 <= 0x0CEu32))
+            || ((a2 >= 0x0D4u32) && (a2 <= 0x0DAu32)) || ((a2 >= 0x0E0u32) && (a2 <= 0x0FEu32)) || (a2 == 0x154u32) || (a2 == 0x156u32);
+        let is_word: bool8 = (width == |bus|::BusWidth::Word32) || (width == |bus|::BusWidth::Doubleword64);
+        let dma_cnt_word_ok: bool8 = is_word && ((a2 == 0x0B8u32) || (a2 == 0x0C4u32) || (a2 == 0x0D0u32) || (a2 == 0x0DCu32));
+        pure_wo_half && (!dma_cnt_word_ok)
+    }
+
     machine read_mmio_region(
         ctx: @mutable GbaBus<'mem>,
         access: |bus|::BusAccess
     ) -> |bus|::BusReadResult
         reaches none
     {
-        transition access.address < 0x0400_0400u32 {
-            false -> read_open_bus(ctx, access),
-            true -> read_mmio_in_range(ctx, access)
+        let reg_offset: u32 = access.address & 0x03FFu32;
+        let unreadable: bool8 = is_unreadable_mmio(reg_offset, access.width);
+        transition {
+            access.address >= 0x0400_0400u32 -> read_open_bus(ctx, access),
+            unreadable -> read_open_bus(ctx, access),
+            _ -> read_mmio_in_range(ctx, access)
         }
     }
 
@@ -1205,7 +1508,18 @@ machine gba_bus_read_raw<'mem>(
         reaches none
     {
         let rom_offset: u32 = access.address & 0x01FF_FFFFu32;
-        let wait: u32 = cached_rom_wait(@$ctx.board, region, access.width, access.sequential);
+        let wait_raw: u32 = cached_rom_wait(@$ctx.board, region, access.width, access.sequential);
+        let ws: u64 = match region {
+            0x08u32 -> 0u64,
+            0x09u32 -> 0u64,
+            0x0Au32 -> 1u64,
+            0x0Bu32 -> 1u64,
+            _ -> 2u64
+        };
+        let wait: u32 = match access.kind == |bus|::BusAccessKind::InstructionFetch {
+            true -> prefetch_on_rom_fetch(ctx.board, access.address, access.width, ws, wait_raw),
+            false -> wait_raw +% prefetch_cancel_with_penalty(ctx.board)
+        };
         let seated: bool8 = ctx.board.cartridge.seated;
         let val: u32 = match access.width {
             |bus|::BusWidth::Byte8 -> read_rom_byte(ctx, rom_offset),
@@ -1270,6 +1584,64 @@ machine gba_bus_read_raw<'mem>(
             fault_kind: |fault|::HardwareFaultKind::None,
             open_bus: !ctx.board.cartridge.seated
         }
+    }
+}
+
+// Adaptive mid-scanline PPU raster flush: stays completely idle on normal
+// scanlines (`vcount >= 160` or `in_hblank` or `dot_x <= rendered_x`), and
+// automatically flushes `[rendered_x .. dot_x)` with the PREVIOUS PPU/palette
+// state whenever a game mutates visual PPU registers or Palette RAM mid-HDraw.
+machine flush_mid_scanline_if_visible<'mem>(
+    ctx: @mutable GbaBus<'mem>,
+    master_cycle: u64
+)
+    reaches none
+{
+    let visible_hdraw: bool8 = (ctx.board.ppu.vcount < |ppu|::SCANLINES_VISIBLE) && (!ctx.board.ppu.in_hblank);
+    transition visible_hdraw {
+        false -> {},
+        true -> maybe_flush_span(ctx, master_cycle)
+    }
+
+    machine maybe_flush_span(
+        ctx: @mutable GbaBus<'mem>,
+        master_cycle: u64
+    )
+        reaches none
+    {
+        let elapsed: u32 = match master_cycle > ctx.board.ppu.last_sync_cycle {
+            true -> ((master_cycle - ctx.board.ppu.last_sync_cycle) & 0xFFFF_FFFFu64) as u32,
+            false -> 0u32
+        };
+        let cur_line_cyc: u32 = ctx.board.ppu.line_cycle +% elapsed;
+        let raw_dot_x: u32 = match cur_line_cyc >= |ppu|::CYCLES_VISIBLE_SCANLINE {
+            true -> 240u32,
+            false -> cur_line_cyc >> 2u32
+        };
+        let dot_x: u16 = (raw_dot_x & 0xFFFFu32) as u16;
+        transition dot_x > ctx.board.ppu.rendered_x {
+            false -> {},
+            true -> do_flush(ctx, dot_x)
+        }
+    }
+
+    machine do_flush(
+        ctx: @mutable GbaBus<'mem>,
+        dot_x: u16
+    )
+        reaches none
+    {
+        |ppu|::render_scanline_span(
+            @ctx.board.ppu,
+            ctx.board.ppu.vcount as u32,
+            ctx.board.ppu.rendered_x,
+            dot_x,
+            ctx.memory.palette_ram[..],
+            ctx.memory.vram[..],
+            ctx.memory.oam[..],
+            @mutable ctx.memory.framebuffer[..]
+        );
+        ctx.board.ppu.rendered_x = dot_x;
     }
 }
 
@@ -1430,9 +1802,15 @@ machine gba_bus_write_raw<'mem>(
         reaches none
     {
         let reg_offset: u32 = access.address & 0x03FFu32;
+        let is_visual_ppu_reg: bool8 = (reg_offset <= 0x056u32) && (reg_offset != 0x004u32) && (reg_offset != 0x005u32) && (reg_offset != 0x006u32)
+            && (reg_offset != 0x007u32);
+        match is_visual_ppu_reg {
+            true -> flush_mid_scanline_if_visible(ctx, access.master_cycle),
+            false -> {}
+        };
         let outcome: |mmio|::MmioWriteOutcome = invoke_mmio_write(ctx, reg_offset, access.width, value, access.master_cycle);
         match outcome.waitcnt_changed {
-            true -> refresh_waitstate_cache(ctx.board),
+            true -> apply_waitcnt_update(ctx.board),
             false -> {}
         };
         match outcome.keycnt_changed {
@@ -1440,7 +1818,21 @@ machine gba_bus_write_raw<'mem>(
             false -> {}
         };
         ctx.board.dma_pending_immediate = ctx.board.dma_pending_immediate || outcome.dma_immediate;
+        prefetch_tick_free_cycles(ctx.board, 1u32);
         |bus|::ok_write(0u32)
+    }
+
+    machine apply_waitcnt_update(
+        board: @mutable GbaBoard
+    )
+        reaches none
+    {
+        refresh_waitstate_cache(board);
+        let pf_on: bool8 = prefetch_enabled(board);
+        match !pf_on {
+            true -> prefetch_reset(board),
+            false -> {}
+        };
     }
 
     machine invoke_mmio_write(
@@ -1474,6 +1866,7 @@ machine gba_bus_write_raw<'mem>(
     ) -> |bus|::BusWriteResult
         reaches none
     {
+        flush_mid_scanline_if_visible(ctx, access.master_cycle);
         let offset: u64 = (access.address & 0x0000_03FFu32) as u64;
         // Authentic GBA 8-bit palette write duplicates byte across the halfword.
         let _written: bool8 = match access.width {
@@ -1746,9 +2139,11 @@ public machine service_pending_dma<'mem>(
     ) -> u64
         reaches none
     {
+        let timers_active: bool8 = (((ctx.board.timers.channels[0u64].control | ctx.board.timers.channels[1u64].control) | (ctx.board.timers.channels[2u64].control | ctx.board.timers.channels[3u64].control)) & |timers|::TIMER_CTRL_ENABLE) != 0u16;
+        let preemptable: bool8 = (plan.channel_index > 0u64) && timers_active;
         let inc_src: bool8 = plan.src_mode == |dma|::DMA_ADDR_INC;
         let inc_dst: bool8 = (plan.dst_mode == |dma|::DMA_ADDR_INC) || (plan.dst_mode == |dma|::DMA_ADDR_INC_RELOAD);
-        let eligible: bool8 = inc_src && inc_dst && (plan.word_count >= 4u32);
+        let eligible: bool8 = (!preemptable) && inc_src && inc_dst && (plan.word_count >= 4u32);
         transition eligible {
             false -> 0u64,
             true -> dispatch_bulk_regions(ctx, plan)
@@ -2298,7 +2693,65 @@ public machine service_pending_dma<'mem>(
         let step_cycles: u64 = ((read_res.wait_cycles +% write_res.wait_cycles) +% 2u32) as u64;
         let next_src: u32 = |dma|::step_dma_address(src_addr, plan.src_mode, step_bytes);
         let next_dst: u32 = |dma|::step_dma_address(dst_addr, plan.dst_mode, step_bytes);
-        run_dma_words(ctx, plan, next_src, next_dst, remaining - 1u32, next_latch, cycles_acc +% step_cycles, master_cycle +% step_cycles)
+        let next_rem: u32 = remaining - 1u32;
+        let next_cyc_acc: u64 = cycles_acc +% step_cycles;
+        let next_master: u64 = master_cycle +% step_cycles;
+        let preempted: bool8 = match (next_rem > 0u32) && (plan.channel_index > 0u64) {
+            true -> check_mid_burst_preemption(ctx, plan, next_src, next_dst, next_rem, next_latch, step_cycles, next_master),
+            false -> false
+        };
+        transition preempted {
+            true -> next_cyc_acc,
+            false -> run_dma_words(ctx, plan, next_src, next_dst, next_rem, next_latch, next_cyc_acc, next_master)
+        }
+    }
+
+    // Authentic GBA DMA priority preemption: if a Timer 0/1 overflow triggers
+    // Sound FIFO DMA1/DMA2 (or any higher-priority channel `ch < plan.channel_index`
+    // becomes ready) during a multi-word burst, suspend the lower-priority channel
+    // at its exact mid-burst state so `drain_channels` immediately services the
+    // higher-priority channel and then resumes this channel seamlessly.
+    machine check_mid_burst_preemption(
+        ctx: @mutable GbaBus<'mem>,
+        plan: |dma|::DmaTransferPlan,
+        next_src: u32,
+        next_dst: u32,
+        next_rem: u32,
+        next_latch: u32,
+        step_cycles: u64,
+        next_master: u64
+    ) -> bool8
+        reaches none
+    {
+        let timers_active: bool8 = (((ctx.board.timers.channels[0u64].control | ctx.board.timers.channels[1u64].control) | (ctx.board.timers.channels[2u64].control | ctx.board.timers.channels[3u64].control)) & |timers|::TIMER_CTRL_ENABLE) != 0u16;
+        match timers_active {
+            true -> sync_preempt_timers(ctx, next_master),
+            false -> {}
+        };
+        _ = |dma|::tick_dma_startup(@mutable ctx.board.dma, step_cycles);
+        let higher_ready: bool8 = |dma|::has_higher_priority_ready_dma(@ctx.board.dma, plan.channel_index);
+        match higher_ready {
+            true -> |dma|::suspend_dma_plan(@mutable ctx.board.dma, plan, next_src, next_dst, next_rem, next_latch),
+            false -> {}
+        };
+        higher_ready
+    }
+
+    machine sync_preempt_timers(
+        ctx: @mutable GbaBus<'mem>,
+        next_master: u64
+    )
+        reaches none
+    {
+        let t_out: |timers|::TimerSyncOutcome = |timers|::sync_timers(@mutable ctx.board.timers, next_master, @mutable ctx.board.interrupts);
+        let _d0: bool8 = match t_out.timer0_overflows != 0u32 {
+            true -> |apu|::on_timer_overflow(@mutable ctx.board.apu, 0u64, t_out.timer0_overflows, @mutable ctx.board.dma),
+            false -> false
+        };
+        let _d1: bool8 = match t_out.timer1_overflows != 0u32 {
+            true -> |apu|::on_timer_overflow(@mutable ctx.board.apu, 1u64, t_out.timer1_overflows, @mutable ctx.board.dma),
+            false -> false
+        };
     }
 }
 
@@ -2324,22 +2777,14 @@ public GbaHardwareBus<'mem> satisfies |bus|::HardwareBus<GbaBus<'mem>> {
         reaches none
     {
         let res: |bus|::BusWriteResult = gba_bus_write_raw(ctx, access, value);
-        let _ran_dma: u64 = match ctx.board.dma_pending_immediate {
-            true -> run_immediate_dma(ctx, access.master_cycle),
-            false -> 0u64
+        match ctx.board.dma_pending_immediate {
+            true -> {
+                ctx.board.dma_pending_immediate = false;
+                ctx.board.horizon_invalidated = true;
+            },
+            false -> {}
         };
         res
-
-        machine run_immediate_dma(
-            ctx: @mutable GbaBus<'mem>,
-            master_cycle: u64
-        ) -> u64
-            reaches none
-        {
-            ctx.board.dma_pending_immediate = false;
-            ctx.board.horizon_invalidated = true;
-            service_pending_dma(ctx, master_cycle)
-        }
     }
 }
 
