@@ -1,0 +1,633 @@
+// Automatic atomic on-disk save persistence for Nintendo 64 cartridges & peripherals,
+// plus live `NUS-019` Transfer Pak GB/GBC cartridge + `.sav` docking in `nostalgia_desktop`.
+//
+// Supported N64 non-volatile media (stored atomically via `.tmp` + `Filesystem::rename`):
+//   - Cartridge EEPROM 4K  (512 bytes,     `.eep`)
+//   - Cartridge EEPROM 16K (2,048 bytes,   `.eep`)
+//   - Cartridge SRAM       (32,768 bytes,  `.sra`)
+//   - Cartridge FlashRAM   (131,072 bytes, `.fla`)
+//   - Controller Pak P1    (32,768 bytes,  `.mpk`)
+//   - Transfer Pak GB/GBC  (up to 32 KiB,  `.sav`)
+
+use {nostalgia_console_n64}/console.omg as n64_con;
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/pif/pif.omg as n64_pif;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use desktop_io.omg as dio;
+
+public const N64_SAVE_PATH_CAPACITY: u64 = 512u64;
+public const N64_EEPROM_4K_BYTES: u64 = 512u64;
+public const N64_EEPROM_16K_BYTES: u64 = 2048u64;
+public const N64_SRAM_32K_BYTES: u64 = 32768u64;
+public const N64_FLASH_128K_BYTES: u64 = 131072u64;
+public const N64_MEMPAK_32K_BYTES: u64 = 32768u64;
+public const GBC_TPAK_MAX_ROM_BYTES: u64 = 4_194_304u64;
+public const GBC_TPAK_SRAM_BYTES: u64 = 32768u64;
+
+const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01B3u64;
+
+public data SavePathBuf [copy] {
+    bytes: [u8; 512];
+    length: u64;
+}
+
+public data N64SaveTracker [copy] {
+    active: bool8;
+    save_kind: |n64_core|::SaveHardwareKind;
+    cart_path: SavePathBuf;
+    mempak_path: SavePathBuf;
+    cart_digest: u64;
+    mempak_digest: u64;
+    flush_count: u64;
+    loaded_cart_bytes: u64;
+    loaded_mempak_bytes: u64;
+}
+
+public data N64TransferPakHost [copy] {
+    port_index: u64;
+    cart_inserted: bool8;
+    cart: |gbc_mem|::CartridgeState;
+    rom_len: u64;
+    sav_path: SavePathBuf;
+    sram_digest: u64;
+    reads_serviced: u64;
+    writes_serviced: u64;
+    sav_flushes: u64;
+}
+
+public machine empty_save_path() -> SavePathBuf reaches none {
+    SavePathBuf { length: 0u64, .. }
+}
+
+public machine save_path_view<'path>(path_buf: @'path SavePathBuf) -> @'path [u8] reaches none {
+    let safe_len: u64 = |dio|::min_u64(path_buf.length, N64_SAVE_PATH_CAPACITY);
+    @path_buf.bytes[0u64..safe_len]
+}
+
+public machine empty_n64_save_tracker() -> N64SaveTracker reaches none {
+    N64SaveTracker {
+        active: false,
+        save_kind: |n64_core|::SaveHardwareKind::Eeprom4K,
+        cart_path: empty_save_path(),
+        mempak_path: empty_save_path(),
+        cart_digest: 0u64,
+        mempak_digest: 0u64,
+        flush_count: 0u64,
+        loaded_cart_bytes: 0u64,
+        loaded_mempak_bytes: 0u64
+    }
+}
+
+public machine empty_n64_transfer_pak_host(port_index: u64) -> N64TransferPakHost reaches none {
+    let empty_rom: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    mutable cart_state: |gbc_mem|::CartridgeState = |gbc_mem|::detect_cartridge(@empty_rom[..]);
+    cart_state.cart_present = false;
+    N64TransferPakHost {
+        port_index: port_index & 3u64,
+        cart_inserted: false,
+        cart: cart_state,
+        rom_len: 0u64,
+        sav_path: empty_save_path(),
+        sram_digest: 0u64,
+        reads_serviced: 0u64,
+        writes_serviced: 0u64,
+        sav_flushes: 0u64
+    }
+}
+
+public machine fnv1a_slice(data: @[u8], max_bytes: u64) -> u64 reaches none {
+    let limit: u64 = |dio|::min_u64(data.length, max_bytes);
+    hash_loop(data, 0u64, limit, FNV_OFFSET_BASIS)
+
+    machine hash_loop(buf: @[u8], index: u64, limit: u64, acc: u64) -> u64
+        requires index <= limit && limit <= buf.length
+        terminates by limit - index
+        reaches none
+    {
+        let active: bool8 = index < limit;
+        let next_acc: u64 = match index < limit {
+            true -> (acc ^ (buf[index] as u64)) *% FNV_PRIME,
+            false -> acc
+        };
+        transition active {
+            false -> next_acc,
+            true -> hash_loop(buf, index + 1u64, limit, next_acc)
+        }
+    }
+}
+
+public machine save_kind_extension(save_kind: |n64_core|::SaveHardwareKind) -> @[u8] reaches none {
+    transition save_kind {
+        |n64_core|::SaveHardwareKind::Eeprom4K -> ".eep",
+        |n64_core|::SaveHardwareKind::Eeprom16K -> ".eep",
+        |n64_core|::SaveHardwareKind::Sram32K -> ".sra",
+        |n64_core|::SaveHardwareKind::FlashRam128K -> ".fla"
+    }
+}
+
+public machine save_kind_byte_length(save_kind: |n64_core|::SaveHardwareKind) -> u64 reaches none {
+    transition save_kind {
+        |n64_core|::SaveHardwareKind::Eeprom4K -> N64_EEPROM_4K_BYTES,
+        |n64_core|::SaveHardwareKind::Eeprom16K -> N64_EEPROM_16K_BYTES,
+        |n64_core|::SaveHardwareKind::Sram32K -> N64_SRAM_32K_BYTES,
+        |n64_core|::SaveHardwareKind::FlashRam128K -> N64_FLASH_128K_BYTES
+    }
+}
+
+// Derive a clean save path next to `settings_path`'s directory:
+//   `<config_dir>/<prefix><sanitized_rom_stem><extension>`
+public machine derive_n64_save_path(
+    settings_path: @[u8],
+    rom_path: @[u8],
+    prefix: @[u8],
+    extension: @[u8]
+) -> SavePathBuf
+    reaches none
+{
+    mutable out: SavePathBuf = empty_save_path();
+    let dir_end: u64 = find_last_slash(settings_path, settings_path.length);
+    let cursor0: u64 = match dir_end > 0u64 {
+        true -> |dio|::append_bytes_bounded(@mutable out.bytes[..], 0u64, @settings_path[0u64..dir_end]),
+        false -> 0u64
+    };
+    let cursor1: u64 = |dio|::append_bytes_bounded(@mutable out.bytes[..], cursor0, prefix);
+    let rom_slash: u64 = find_last_slash(rom_path, rom_path.length);
+    let base_name: @[u8] = @rom_path[rom_slash..rom_path.length];
+    let dot_pos: u64 = find_last_dot(base_name, base_name.length);
+    let stem: @[u8] = match dot_pos > 0u64 {
+        true -> @base_name[0u64..dot_pos],
+        false -> base_name
+    };
+    let cursor2: u64 = append_sanitized_stem(@mutable out.bytes[..], cursor1, stem, 0u64);
+    let cursor3: u64 = match cursor2 == cursor1 {
+        true -> |dio|::append_bytes_bounded(@mutable out.bytes[..], cursor2, "game"),
+        false -> cursor2
+    };
+    let cursor4: u64 = |dio|::append_bytes_bounded(@mutable out.bytes[..], cursor3, extension);
+    out.length = cursor4;
+    out
+
+    machine find_last_slash(path: @[u8], remaining: u64) -> u64
+        requires remaining <= path.length
+        ensures result <= path.length
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> 0u64,
+            false -> check_slash(path, remaining)
+        }
+
+        machine check_slash(path: @[u8], remaining: u64) -> u64
+            requires remaining > 0u64 && remaining <= path.length
+            ensures result <= path.length
+            terminates by remaining
+            reaches none
+        {
+            let ch: u8 = path[remaining - 1u64];
+            transition (ch == 47u8) || (ch == 92u8) {
+                true -> remaining,
+                false -> find_last_slash(path, remaining - 1u64)
+            }
+        }
+    }
+
+    machine find_last_dot(name: @[u8], remaining: u64) -> u64
+        requires remaining <= name.length
+        ensures result <= name.length
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> 0u64,
+            false -> check_dot(name, remaining)
+        }
+
+        machine check_dot(name: @[u8], remaining: u64) -> u64
+            requires remaining > 0u64 && remaining <= name.length
+            ensures result <= name.length
+            terminates by remaining
+            reaches none
+        {
+            let ch: u8 = name[remaining - 1u64];
+            transition ch == 46u8 {
+                true -> remaining - 1u64,
+                false -> find_last_dot(name, remaining - 1u64)
+            }
+        }
+    }
+
+    machine append_sanitized_stem(dst: @mutable [u8], cursor: u64, stem: @[u8], idx: u64) -> u64
+        requires cursor <= dst.length && idx <= stem.length
+        ensures result <= dst.length
+        terminates by stem.length - idx
+        reaches none
+    {
+        let room: bool8 = (idx < stem.length) && (cursor < dst.length) && (cursor < 440u64);
+        let next_cursor: u64 = match (idx < stem.length) && (cursor < dst.length) && (cursor < 440u64) {
+            false -> cursor,
+            true -> {
+                let raw: u8 = stem[idx];
+                let is_alnum: bool8 = ((raw >= 48u8) && (raw <= 57u8))
+                    || ((raw >= 65u8) && (raw <= 90u8))
+                    || ((raw >= 97u8) && (raw <= 122u8))
+                    || (raw == 45u8)
+                    || (raw == 95u8);
+                dst[cursor] = match is_alnum { true -> raw, false -> 95u8 };
+                cursor + 1u64
+            }
+        };
+        transition room {
+            false -> next_cursor,
+            true -> append_sanitized_stem(dst, next_cursor, stem, idx + 1u64)
+        }
+    }
+}
+
+// Configure save paths for a booted N64 ROM and automatically load existing `.eep`/`.sra`/`.fla` + `.mpk` saves.
+public machine init_and_load_n64_saves(
+    tracker: @mutable N64SaveTracker,
+    settings_path: @[u8],
+    rom_path: @[u8],
+    rom_bytes: @[u8],
+    n64: @mutable |n64_con|::N64Console,
+    sram: @mutable [u8]
+)
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let save_kind: |n64_core|::SaveHardwareKind = |n64_core|::detect_save_hardware_from_rom(rom_bytes);
+    let cart_ext: @[u8] = save_kind_extension(save_kind);
+    let cart_len: u64 = save_kind_byte_length(save_kind);
+
+    tracker.active = true;
+    tracker.save_kind = save_kind;
+    tracker.cart_path = match cart_len > 0u64 {
+        true -> derive_n64_save_path(settings_path, rom_path, "n64_", cart_ext),
+        false -> empty_save_path()
+    };
+    tracker.mempak_path = derive_n64_save_path(settings_path, rom_path, "n64_", "_p1.mpk");
+    tracker.flush_count = 0u64;
+    tracker.loaded_cart_bytes = 0u64;
+    tracker.loaded_mempak_bytes = 0u64;
+
+    match save_kind {
+        |n64_core|::SaveHardwareKind::Eeprom4K -> {
+            let loaded: u64 = blocks? |dio|::read_whole_file_into(save_path_view(@tracker.cart_path), @mutable n64.pif.eeprom[0u64..N64_EEPROM_4K_BYTES], N64_EEPROM_4K_BYTES);
+            tracker.loaded_cart_bytes = loaded;
+        },
+        |n64_core|::SaveHardwareKind::Eeprom16K -> {
+            let loaded: u64 = blocks? |dio|::read_whole_file_into(save_path_view(@tracker.cart_path), @mutable n64.pif.eeprom[0u64..N64_EEPROM_16K_BYTES], N64_EEPROM_16K_BYTES);
+            tracker.loaded_cart_bytes = loaded;
+        },
+        |n64_core|::SaveHardwareKind::Sram32K -> {
+            let safe_len: u64 = |dio|::min_u64(N64_SRAM_32K_BYTES, sram.length);
+            let loaded: u64 = blocks? |dio|::read_whole_file_into(save_path_view(@tracker.cart_path), @mutable sram[0u64..safe_len], safe_len);
+            tracker.loaded_cart_bytes = loaded;
+        },
+        |n64_core|::SaveHardwareKind::FlashRam128K -> {
+            let safe_len: u64 = |dio|::min_u64(N64_FLASH_128K_BYTES, sram.length);
+            let loaded: u64 = blocks? |dio|::read_whole_file_into(save_path_view(@tracker.cart_path), @mutable sram[0u64..safe_len], safe_len);
+            tracker.loaded_cart_bytes = loaded;
+        }
+    };
+
+    let mpk_loaded: u64 = blocks? |dio|::read_whole_file_into(save_path_view(@tracker.mempak_path), @mutable n64.pif.mempak[0u64..N64_MEMPAK_32K_BYTES], N64_MEMPAK_32K_BYTES);
+    tracker.loaded_mempak_bytes = mpk_loaded;
+
+    tracker.cart_digest = compute_cart_digest(save_kind, @$n64, @$sram);
+    tracker.mempak_digest = fnv1a_slice(@n64.pif.mempak[..], N64_MEMPAK_32K_BYTES);
+}
+
+machine compute_cart_digest(
+    save_kind: |n64_core|::SaveHardwareKind,
+    n64: @|n64_con|::N64Console,
+    sram: @[u8]
+) -> u64
+    reaches none
+{
+    transition save_kind {
+        |n64_core|::SaveHardwareKind::Eeprom4K -> fnv1a_slice(@n64.pif.eeprom[..], N64_EEPROM_4K_BYTES),
+        |n64_core|::SaveHardwareKind::Eeprom16K -> fnv1a_slice(@n64.pif.eeprom[..], N64_EEPROM_16K_BYTES),
+        |n64_core|::SaveHardwareKind::Sram32K -> fnv1a_slice(sram, N64_SRAM_32K_BYTES),
+        |n64_core|::SaveHardwareKind::FlashRam128K -> fnv1a_slice(sram, N64_FLASH_128K_BYTES)
+    }
+}
+
+// Atomically flush any modified cartridge save (`.eep`/`.sra`/`.fla`) and Controller Pak (`.mpk`) to disk.
+public machine flush_n64_saves_if_dirty(
+    tracker: @mutable N64SaveTracker,
+    n64: @|n64_con|::N64Console,
+    sram: @[u8],
+    force_write: bool8
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    transition !tracker.active {
+        true -> false,
+        false -> blocks? do_flush(tracker, n64, sram, force_write)
+    }
+
+    machine do_flush(
+        tracker: @mutable N64SaveTracker,
+        n64: @|n64_con|::N64Console,
+        sram: @[u8],
+        force_write: bool8
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable wrote_any: bool8 = false;
+        let now_cart: u64 = compute_cart_digest(tracker.save_kind, n64, sram);
+        let cart_dirty: bool8 = (tracker.cart_path.length > 0u64) && (force_write || (now_cart != tracker.cart_digest));
+        match cart_dirty {
+            false -> {},
+            true -> {
+                let cart_ok: bool8 = match tracker.save_kind {
+                    |n64_core|::SaveHardwareKind::Eeprom4K ->
+                        blocks? |dio|::write_whole_file_atomic(save_path_view(@tracker.cart_path), @n64.pif.eeprom[0u64..N64_EEPROM_4K_BYTES]),
+                    |n64_core|::SaveHardwareKind::Eeprom16K ->
+                        blocks? |dio|::write_whole_file_atomic(save_path_view(@tracker.cart_path), @n64.pif.eeprom[0u64..N64_EEPROM_16K_BYTES]),
+                    |n64_core|::SaveHardwareKind::Sram32K -> {
+                        let safe_len: u64 = |dio|::min_u64(N64_SRAM_32K_BYTES, sram.length);
+                        blocks? |dio|::write_whole_file_atomic(save_path_view(@tracker.cart_path), @sram[0u64..safe_len])
+                    },
+                    |n64_core|::SaveHardwareKind::FlashRam128K -> {
+                        let safe_len: u64 = |dio|::min_u64(N64_FLASH_128K_BYTES, sram.length);
+                        blocks? |dio|::write_whole_file_atomic(save_path_view(@tracker.cart_path), @sram[0u64..safe_len])
+                    }
+                };
+                match cart_ok {
+                    true -> {
+                        tracker.cart_digest = now_cart;
+                        tracker.flush_count = tracker.flush_count +% 1u64;
+                        wrote_any = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+
+        let now_mpk: u64 = fnv1a_slice(@n64.pif.mempak[..], N64_MEMPAK_32K_BYTES);
+        let mpk_dirty: bool8 = (tracker.mempak_path.length > 0u64) && (force_write || (now_mpk != tracker.mempak_digest));
+        match mpk_dirty {
+            false -> {},
+            true -> {
+                let mpk_ok: bool8 = blocks? |dio|::write_whole_file_atomic(save_path_view(@tracker.mempak_path), @n64.pif.mempak[0u64..N64_MEMPAK_32K_BYTES]);
+                match mpk_ok {
+                    true -> {
+                        tracker.mempak_digest = now_mpk;
+                        tracker.flush_count = tracker.flush_count +% 1u64;
+                        wrote_any = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        wrote_any
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live NUS-019 Transfer Pak Desktop Host (`.gb`/`.gbc` ROM + `.sav` docking)
+// ---------------------------------------------------------------------------
+
+public machine dock_transfer_pak_from_disk(
+    host: @mutable N64TransferPakHost,
+    n64: @mutable |n64_con|::N64Console,
+    gbc_mem: @mutable |gbc_mem|::GbcMemory,
+    gbc_rom_buf: @mutable [u8],
+    gb_rom_path: @[u8],
+    gb_sav_path: @[u8],
+    settings_path: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let rom_len: u64 = blocks? |dio|::read_whole_file_into(gb_rom_path, gbc_rom_buf, gbc_rom_buf.length);
+    transition rom_len < 32768u64 {
+        true -> false,
+        false -> blocks? mount_loaded(host, n64, gbc_mem, gbc_rom_buf, rom_len, gb_rom_path, gb_sav_path, settings_path)
+    }
+
+    machine mount_loaded(
+        host: @mutable N64TransferPakHost,
+        n64: @mutable |n64_con|::N64Console,
+        gbc_mem: @mutable |gbc_mem|::GbcMemory,
+        gbc_rom_buf: @mutable [u8],
+        rom_len: u64,
+        gb_rom_path: @[u8],
+        gb_sav_path: @[u8],
+        settings_path: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let safe_rom_len: u64 = |dio|::min_u64(rom_len, gbc_rom_buf.length);
+        |gbc_mem|::reset_memory(gbc_mem, true);
+        host.cart = |gbc_mem|::detect_cartridge(@gbc_rom_buf[0u64..safe_rom_len]);
+        host.rom_len = safe_rom_len;
+        host.cart_inserted = true;
+
+        host.sav_path = match gb_sav_path.length > 0u64 {
+            true -> {
+                mutable explicit_path: SavePathBuf = empty_save_path();
+                explicit_path.length = |dio|::append_bytes_bounded(@mutable explicit_path.bytes[..], 0u64, gb_sav_path);
+                explicit_path
+            },
+            false -> derive_n64_save_path(settings_path, gb_rom_path, "tpak_", ".sav")
+        };
+
+        let safe_sram_len: u64 = |dio|::min_u64(GBC_TPAK_SRAM_BYTES, gbc_mem.sram.length);
+        _ = blocks? |dio|::read_whole_file_into(save_path_view(@host.sav_path), @mutable gbc_mem.sram[0u64..safe_sram_len], safe_sram_len);
+        host.sram_digest = fnv1a_slice(@gbc_mem.sram[..], safe_sram_len);
+
+        let port: u64 = host.port_index & 3u64;
+        _ = |n64_con|::set_controller_pak(n64, port, |n64_pif|::ControllerPakKind::TransferPak);
+        _ = |n64_con|::set_transfer_pak_cart_present(n64, port, true);
+        true
+    }
+}
+
+public machine dock_transfer_pak_from_slices(
+    host: @mutable N64TransferPakHost,
+    n64: @mutable |n64_con|::N64Console,
+    gbc_mem: @mutable |gbc_mem|::GbcMemory,
+    gbc_rom: @[u8],
+    initial_sram: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match gbc_rom.length < 32768u64 {
+        true -> false,
+        false -> {
+            |gbc_mem|::reset_memory(gbc_mem, true);
+            _ = |dio|::copy_bytes_bounded(@mutable gbc_mem.sram[..], initial_sram);
+            host.cart = |gbc_mem|::detect_cartridge(gbc_rom);
+            host.rom_len = gbc_rom.length;
+            host.cart_inserted = true;
+            host.sram_digest = fnv1a_slice(@gbc_mem.sram[..], |dio|::min_u64(GBC_TPAK_SRAM_BYTES, gbc_mem.sram.length));
+            let port: u64 = host.port_index & 3u64;
+            _ = |n64_con|::set_controller_pak(n64, port, |n64_pif|::ControllerPakKind::TransferPak);
+            _ = |n64_con|::set_transfer_pak_cart_present(n64, port, true);
+            true
+        }
+    };
+    ok
+}
+
+public machine service_desktop_transfer_pak(
+    host: @mutable N64TransferPakHost,
+    n64: @mutable |n64_con|::N64Console,
+    gbc_mem: @mutable |gbc_mem|::GbcMemory,
+    gbc_rom: @[u8]
+) -> bool8
+    reaches none
+{
+    let ready: bool8 = host.cart_inserted && n64.pif.tpak_pending && ((n64.pif.tpak_port as u64) == host.port_index);
+    transition ready {
+        false -> false,
+        true -> dispatch_tx(host, n64, gbc_mem, gbc_rom)
+    }
+
+    machine dispatch_tx(
+        host: @mutable N64TransferPakHost,
+        n64: @mutable |n64_con|::N64Console,
+        gbc_mem: @mutable |gbc_mem|::GbcMemory,
+        gbc_rom: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let base_addr: u16 = n64.pif.tpak_gb_addr;
+        transition n64.pif.tpak_is_write {
+            true -> do_write(host, n64, gbc_mem, base_addr),
+            false -> do_read(host, n64, gbc_mem, gbc_rom, base_addr)
+        }
+    }
+
+    machine do_write(
+        host: @mutable N64TransferPakHost,
+        n64: @mutable |n64_con|::N64Console,
+        gbc_mem: @mutable |gbc_mem|::GbcMemory,
+        base_addr: u16
+    ) -> bool8
+        reaches none
+    {
+        write_bytes(host, n64, gbc_mem, base_addr, 0u64);
+        |n64_pif|::pif_complete_tpak_write(@mutable n64.pif);
+        host.writes_serviced = host.writes_serviced +% 1u64;
+        true
+    }
+
+    machine write_bytes(
+        host: @mutable N64TransferPakHost,
+        n64: @mutable |n64_con|::N64Console,
+        gbc_mem: @mutable |gbc_mem|::GbcMemory,
+        base_addr: u16,
+        offset: u64
+    )
+        requires offset <= 32u64
+        terminates by 32u64 - offset
+        reaches none
+    {
+        match offset < 32u64 {
+            false -> {},
+            true -> {
+                let addr: u16 = base_addr +% (offset as u16);
+                let byte_val: u8 = n64.pif.tpak_buf[offset];
+                match {
+                    addr < 0x8000u16 -> |gbc_mem|::cart_write_rom(@mutable host.cart, addr, byte_val),
+                    (addr >= 0xA000u16) && (addr < 0xC000u16) -> |gbc_mem|::cart_write_sram(@mutable host.cart, gbc_mem, addr, byte_val),
+                    _ -> {}
+                };
+            }
+        };
+        transition offset < 32u64 {
+            false -> {},
+            true -> write_bytes(host, n64, gbc_mem, base_addr, offset + 1u64)
+        }
+    }
+
+    machine do_read(
+        host: @mutable N64TransferPakHost,
+        n64: @mutable |n64_con|::N64Console,
+        gbc_mem: @|gbc_mem|::GbcMemory,
+        gbc_rom: @[u8],
+        base_addr: u16
+    ) -> bool8
+        reaches none
+    {
+        mutable page: [u8; 32];
+        read_bytes(@host.cart, gbc_mem, gbc_rom, base_addr, @mutable page, 0u64);
+        |n64_pif|::pif_complete_tpak_read(@mutable n64.pif, @page);
+        host.reads_serviced = host.reads_serviced +% 1u64;
+        true
+    }
+
+    machine read_bytes(
+        cart: @|gbc_mem|::CartridgeState,
+        gbc_mem: @|gbc_mem|::GbcMemory,
+        gbc_rom: @[u8],
+        base_addr: u16,
+        dst: @mutable [u8; 32],
+        offset: u64
+    )
+        requires offset <= 32u64
+        terminates by 32u64 - offset
+        reaches none
+    {
+        match offset < 32u64 {
+            false -> {},
+            true -> {
+                let addr: u16 = base_addr +% (offset as u16);
+                let byte_val: u8 = match {
+                    addr < 0x8000u16 -> |gbc_mem|::cart_read_rom(cart, gbc_rom, addr),
+                    (addr >= 0xA000u16) && (addr < 0xC000u16) -> |gbc_mem|::cart_read_sram(cart, gbc_mem, addr),
+                    _ -> 0xFFu8
+                };
+                dst[offset] = byte_val;
+            }
+        };
+        transition offset < 32u64 {
+            false -> {},
+            true -> read_bytes(cart, gbc_mem, gbc_rom, base_addr, dst, offset + 1u64)
+        }
+    }
+}
+
+public machine flush_transfer_pak_sav_if_dirty(
+    host: @mutable N64TransferPakHost,
+    gbc_mem: @|gbc_mem|::GbcMemory,
+    force_write: bool8
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let safe_len: u64 = |dio|::min_u64(GBC_TPAK_SRAM_BYTES, gbc_mem.sram.length);
+    let now_digest: u64 = fnv1a_slice(@gbc_mem.sram[..], safe_len);
+    let dirty: bool8 = host.cart_inserted && (host.sav_path.length > 0u64) && (force_write || (now_digest != host.sram_digest));
+    let wrote_ok: bool8 = match !dirty {
+        true -> false,
+        false -> {
+            let wrote: bool8 = blocks? |dio|::write_whole_file_atomic(save_path_view(@host.sav_path), @gbc_mem.sram[0u64..safe_len]);
+            match wrote {
+                true -> {
+                    host.sram_digest = now_digest;
+                    host.sav_flushes = host.sav_flushes +% 1u64;
+                },
+                false -> {}
+            };
+            wrote
+        }
+    };
+    wrote_ok
+}
