@@ -97,9 +97,13 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 
 | Offsets | Model |
 | --- | --- |
+| `0x000–0x004` | ID and revision are read-only and return `0x17FD11DB` and `0x11`. Writes fault. |
+| `0x008` | SOFTRESET retains the low three pins until released. Direct entry starts with the pins released. |
 | `0x040` | VO_BORDER_COL retains the 24-bit color and chroma bit. |
 | `0x044–0x054`, `0x05C–0x064` | Framebuffer read and write formats, field offsets, write stride and read dimensions. |
+| `0x0A0–0x0A8` | SDRAM refresh, arbitration and configuration retain written words. Memory timing is unchanged. |
 | `0x0D0–0x0E0` | SPG control, horizontal and vertical blank windows, counter limits and sync widths. |
+| `0x0E4` | TEXT_CONTROL retains the written word. For a linear texture with stride selection, `texture_pitch` returns bits 4–0 times 32 in texels. |
 | `0x0E8–0x0F0` | Video output control and start offsets. |
 | `0x108` | PAL_RAM_CTRL selects the palette format with bits 0–1. |
 | `0x10C` | SPG_STATUS reports the vertical count in bits 0–9, field in bit 10, blank in bit 11 and horizontal and vertical sync in bits 12–13. |
@@ -107,6 +111,8 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch. The tile accelerator and texture renderer remain unimplemented.
 
 ## Palette and PowerVR transfer setup
+
+The [PowerVR register model](core/pvr.omg) initializes the three SDRAM words to `0x20`, `0x1F` and `0x15F28997`. These defaults and full-word readback are model choices. Asserting reset pins does not clear VRAM, palette or display timing. There are no in-flight tile or rendering operations to cancel in this implementation.
 
 The console stores 1,024 raw palette entries at `0x005F9000–0x005F9FFC`. Use aligned 32-bit accesses. Changing PAL_RAM_CTRL reinterprets the words in place. `argb(@dc.pvr, index)` decodes ARGB1555, RGB565, ARGB4444 or ARGB8888 to a 32-bit color with alpha. Texture sampling remains unimplemented.
 
