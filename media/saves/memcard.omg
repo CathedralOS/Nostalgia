@@ -1,0 +1,1485 @@
+// GameCube Memory Card (`.raw` 59/251/1019/2043-block images + `.gci`
+// header/block layout & import/export) with Authentic Nintendo `MC_CHECKSUM`
+// (`reaches none`).
+//
+// 100% binary-compatible with `CathedralOS/Starlet` (`apps/desktop/memcard/`):
+//   - Block 0: Card header (`0x000..0x1FB`) + `MC_CHECKSUM` (`0x1FC..0x1FF`).
+//   - Blocks 1 & 2: Mirrored 127-slot directory blocks (`0x1FFA` update counter,
+//     `0x1FFC..0x1FFF` `MC_CHECKSUM`).
+//   - Blocks 3 & 4: Mirrored FAT blocks (`0x0000..0x0003` `MC_CHECKSUM`,
+//     `0x0004` update counter, `0x0006` free blocks, `0x0008` last allocated,
+//     `0x000A..` block allocation chain starting at user block 5).
+//   - Standalone `.gci`: 64-byte directory entry header + `block_count * 8192` bytes.
+
+public const MC_BLOCK_BYTES: u64 = 8_192u64;
+public const MC_SYSTEM_BLOCKS: u64 = 5u64;
+public const MC_DIR_ENTRY_BYTES: u64 = 64u64;
+public const MC_DIR_MAX_ENTRIES: u64 = 127u64;
+public const MC_GCI_HEADER_BYTES: u64 = 64u64;
+public const MC_DISPLAY_MAX_ENTRIES: u64 = 16u64;
+
+public const MC_SIZE_59_BYTES: u64 = 524_288u64;
+public const MC_SIZE_251_BYTES: u64 = 2_097_152u64;
+public const MC_SIZE_1019_BYTES: u64 = 8_388_608u64;
+public const MC_SIZE_2043_BYTES: u64 = 16_777_216u64;
+
+public const MC_FAT_FREE: u16 = 0x0000u16;
+public const MC_FAT_EOF: u16 = 0xFFFFu16;
+
+public data McChecksumPair [copy] {
+    checksum_add: u16;
+    checksum_inv: u16;
+}
+
+public data GciHeaderInfo [copy] {
+    valid: bool8;
+    game_code: [u8; 4];
+    maker_code: [u8; 2];
+    banner_flags: u8;
+    filename: [u8; 32];
+    filename_len: u64;
+    timestamp: u32;
+    icon_address: u32;
+    icon_format: u16;
+    icon_speed: u16;
+    permissions: u8;
+    copy_counter: u8;
+    first_block: u16;
+    block_count: u16;
+    comment_address: u32;
+    expected_total_bytes: u64;
+}
+
+public data MemCardFileEntry [copy] {
+    dir_slot: u64;
+    game_code: [u8; 4];
+    maker_code: [u8; 2];
+    filename: [u8; 32];
+    filename_len: u64;
+    comment: [u8; 32];
+    comment_len: u64;
+    timestamp: u32;
+    first_block: u16;
+    block_count: u16;
+    fat_chain_valid: bool8;
+}
+
+public data MemCardSummary [copy] {
+    valid_image: bool8;
+    header_checksum_ok: bool8;
+    dir_checksum_ok: bool8;
+    fat_checksum_ok: bool8;
+    size_mbits: u16;
+    total_user_blocks: u16;
+    free_blocks: u16;
+    active_dir_block: u32;
+    active_fat_block: u32;
+    entry_count: u64;
+    entries: [MemCardFileEntry; 16];
+}
+
+public data GciTransferStatus [copy] {
+    case Ok;
+    case InvalidCardImage;
+    case InvalidGciImage;
+    case SlotNotFound;
+    case DirectoryFull;
+    case InsufficientFreeBlocks;
+    case BufferTooSmall;
+    case CorruptFatChain;
+}
+
+public data GciTransferResult [copy] {
+    status: GciTransferStatus;
+    bytes_transferred: u64;
+    blocks_transferred: u16;
+    dir_slot: u64;
+    first_block: u16;
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level Big-Endian & Bounded Slice Helpers (`reaches none`)
+// ---------------------------------------------------------------------------
+
+machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    ensures result <= left && result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+public machine read_be16(
+    bytes: @[u8],
+    offset: u64
+) -> u16
+    reaches none
+{
+    transition (bytes.length >= 2u64) && (offset <= bytes.length - 2u64) {
+        false -> 0u16,
+        true -> load_pair(bytes, offset)
+    }
+
+    machine load_pair(
+        bytes: @[u8],
+        offset: u64
+    ) -> u16
+        requires bytes.length >= 2u64 && offset <= bytes.length - 2u64
+        reaches none
+    {
+        ((bytes[offset] as u16) <<% 8u16) | (bytes[offset + 1u64] as u16)
+    }
+}
+
+public machine read_be32(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    reaches none
+{
+    let hi: u32 = read_be16(bytes, offset) as u32;
+    let lo: u32 = read_be16(bytes, offset +% 2u64) as u32;
+    (hi <<% 16u32) | lo
+}
+
+public machine write_be16(
+    bytes: @mutable [u8],
+    offset: u64,
+    value: u16
+)
+    reaches none
+{
+    match (bytes.length >= 2u64) && (offset <= bytes.length - 2u64) {
+        true -> store_pair(bytes, offset, value),
+        false -> {}
+    };
+
+    machine store_pair(
+        bytes: @mutable [u8],
+        offset: u64,
+        value: u16
+    )
+        requires bytes.length >= 2u64 && offset <= bytes.length - 2u64
+        reaches none
+    {
+        bytes[offset] = ((value >> 8u16) & 0xFFu16) as u8;
+        bytes[offset + 1u64] = (value & 0xFFu16) as u8;
+    }
+}
+
+public machine copy_slice_range(
+    destination: @mutable [u8],
+    dst_offset: u64,
+    source: @[u8],
+    src_offset: u64,
+    count: u64
+)
+    reaches none
+{
+    let in_bounds: bool8 = (dst_offset <= destination.length) && (src_offset <= source.length);
+    transition in_bounds {
+        false -> {},
+        true -> start_copy(destination, dst_offset, source, src_offset, count)
+    }
+
+    machine start_copy(
+        destination: @mutable [u8],
+        dst_offset: u64,
+        source: @[u8],
+        src_offset: u64,
+        count: u64
+    )
+        requires dst_offset <= destination.length && src_offset <= source.length
+        reaches none
+    {
+        let dst_avail: u64 = destination.length - dst_offset;
+        let src_avail: u64 = source.length - src_offset;
+        let both_avail: u64 = min_u64(dst_avail, src_avail);
+        let total: u64 = min_u64(count, both_avail);
+        transition (total <= dst_avail) && (total <= src_avail) {
+            false -> {},
+            true -> step(destination, dst_offset, source, src_offset, 0u64, total)
+        }
+    }
+
+    machine step(
+        destination: @mutable [u8],
+        dst_offset: u64,
+        source: @[u8],
+        src_offset: u64,
+        byte_index: u64,
+        total: u64
+    )
+        requires dst_offset <= destination.length
+            && total <= destination.length - dst_offset
+            && src_offset <= source.length
+            && total <= source.length - src_offset
+            && byte_index <= total
+        terminates by total - byte_index
+        reaches none
+    {
+        transition byte_index < total {
+            false -> {},
+            true -> copy_one(destination, dst_offset, source, src_offset, byte_index, total)
+        }
+    }
+
+    machine copy_one(
+        destination: @mutable [u8],
+        dst_offset: u64,
+        source: @[u8],
+        src_offset: u64,
+        byte_index: u64,
+        total: u64
+    )
+        requires dst_offset <= destination.length
+            && total <= destination.length - dst_offset
+            && src_offset <= source.length
+            && total <= source.length - src_offset
+            && byte_index < total
+        terminates by total - byte_index
+        reaches none
+    {
+        destination[dst_offset + byte_index] = source[src_offset + byte_index];
+        step(destination, dst_offset, source, src_offset, byte_index + 1u64, total);
+    }
+}
+
+public machine copy_within_slice(
+    buffer: @mutable [u8],
+    dst_offset: u64,
+    src_offset: u64,
+    count: u64
+)
+    reaches none
+{
+    let in_bounds: bool8 = (dst_offset <= buffer.length) && (src_offset <= buffer.length);
+    transition in_bounds {
+        false -> {},
+        true -> start_copy(buffer, dst_offset, src_offset, count)
+    }
+
+    machine start_copy(
+        buffer: @mutable [u8],
+        dst_offset: u64,
+        src_offset: u64,
+        count: u64
+    )
+        requires dst_offset <= buffer.length && src_offset <= buffer.length
+        reaches none
+    {
+        let dst_avail: u64 = buffer.length - dst_offset;
+        let src_avail: u64 = buffer.length - src_offset;
+        let both_avail: u64 = min_u64(dst_avail, src_avail);
+        let total: u64 = min_u64(count, both_avail);
+        transition (total <= dst_avail) && (total <= src_avail) {
+            false -> {},
+            true -> step(buffer, dst_offset, src_offset, 0u64, total)
+        }
+    }
+
+    machine step(
+        buffer: @mutable [u8],
+        dst_offset: u64,
+        src_offset: u64,
+        byte_index: u64,
+        total: u64
+    )
+        requires dst_offset <= buffer.length
+            && total <= buffer.length - dst_offset
+            && src_offset <= buffer.length
+            && total <= buffer.length - src_offset
+            && byte_index <= total
+        terminates by total - byte_index
+        reaches none
+    {
+        transition byte_index < total {
+            false -> {},
+            true -> copy_one(buffer, dst_offset, src_offset, byte_index, total)
+        }
+    }
+
+    machine copy_one(
+        buffer: @mutable [u8],
+        dst_offset: u64,
+        src_offset: u64,
+        byte_index: u64,
+        total: u64
+    )
+        requires dst_offset <= buffer.length
+            && total <= buffer.length - dst_offset
+            && src_offset <= buffer.length
+            && total <= buffer.length - src_offset
+            && byte_index < total
+        terminates by total - byte_index
+        reaches none
+    {
+        let byte_val: u8 = buffer[src_offset + byte_index];
+        buffer[dst_offset + byte_index] = byte_val;
+        step(buffer, dst_offset, src_offset, byte_index + 1u64, total);
+    }
+}
+
+public machine fill_byte_range(
+    destination: @mutable [u8],
+    offset: u64,
+    count: u64,
+    fill_value: u8
+)
+    reaches none
+{
+    transition offset <= destination.length {
+        false -> {},
+        true -> start_fill(destination, offset, count, fill_value)
+    }
+
+    machine start_fill(
+        destination: @mutable [u8],
+        offset: u64,
+        count: u64,
+        fill_value: u8
+    )
+        requires offset <= destination.length
+        reaches none
+    {
+        let total: u64 = min_u64(count, destination.length - offset);
+        step(destination, offset, 0u64, total, fill_value)
+    }
+
+    machine step(
+        destination: @mutable [u8],
+        offset: u64,
+        byte_index: u64,
+        total: u64,
+        fill_value: u8
+    )
+        requires offset <= destination.length && total <= destination.length - offset && byte_index <= total
+        terminates by total - byte_index
+        reaches none
+    {
+        transition byte_index < total {
+            false -> {},
+            true -> put_one(destination, offset, byte_index, total, fill_value)
+        }
+    }
+
+    machine put_one(
+        destination: @mutable [u8],
+        offset: u64,
+        byte_index: u64,
+        total: u64,
+        fill_value: u8
+    )
+        requires offset <= destination.length && total <= destination.length - offset && byte_index < total
+        terminates by total - byte_index
+        reaches none
+    {
+        destination[offset + byte_index] = fill_value;
+        step(destination, offset, byte_index + 1u64, total, fill_value);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authentic Nintendo GameCube `MC_CHECKSUM` (`reaches none`)
+// ---------------------------------------------------------------------------
+
+public machine compute_mc_checksum(
+    bytes: @[u8]
+) -> McChecksumPair
+    reaches none
+{
+    step(bytes, 0u64, 0u16, 0u16)
+
+    machine step(
+        bytes: @[u8],
+        byte_pos: u64,
+        sum_add: u16,
+        sum_inv: u16
+    ) -> McChecksumPair
+        requires byte_pos <= bytes.length
+        terminates by bytes.length - byte_pos
+        reaches none
+    {
+        let has_pair: bool8 = (bytes.length >= 2u64) && (byte_pos <= bytes.length - 2u64);
+        transition has_pair {
+            false -> finalize(sum_add, sum_inv),
+            true -> add_one(bytes, byte_pos, sum_add, sum_inv)
+        }
+    }
+
+    machine add_one(
+        bytes: @[u8],
+        byte_pos: u64,
+        sum_add: u16,
+        sum_inv: u16
+    ) -> McChecksumPair
+        requires bytes.length >= 2u64 && byte_pos <= bytes.length - 2u64
+        terminates by bytes.length - byte_pos
+        reaches none
+    {
+        let hi_byte: u16 = bytes[byte_pos] as u16;
+        let lo_byte: u16 = bytes[byte_pos + 1u64] as u16;
+        let word_val: u16 = (hi_byte <<% 8u16) | lo_byte;
+        step(bytes, byte_pos + 2u64, sum_add +% word_val, sum_inv +% (word_val ^ 0xFFFFu16))
+    }
+
+    machine finalize(
+        sum_add: u16,
+        sum_inv: u16
+    ) -> McChecksumPair
+        reaches none
+    {
+        let norm_add: u16 = match sum_add == 0xFFFFu16 {
+            true -> 0u16,
+            false -> sum_add
+        };
+        let norm_inv: u16 = match sum_inv == 0xFFFFu16 {
+            true -> 0u16,
+            false -> sum_inv
+        };
+        McChecksumPair { checksum_add: norm_add, checksum_inv: norm_inv }
+    }
+}
+
+public machine verify_header_checksum(
+    card_raw: @[u8]
+) -> bool8
+    reaches none
+{
+    transition card_raw.length >= MC_BLOCK_BYTES {
+        false -> false,
+        true -> check_hdr(card_raw)
+    }
+
+    machine check_hdr(
+        card_raw: @[u8]
+    ) -> bool8
+        requires card_raw.length >= MC_BLOCK_BYTES
+        reaches none
+    {
+        let computed: McChecksumPair = compute_mc_checksum(@card_raw[0u64..0x01FCu64]);
+        let stored_add: u16 = read_be16(card_raw, 0x01FCu64);
+        let stored_inv: u16 = read_be16(card_raw, 0x01FEu64);
+        (computed.checksum_add == stored_add) && (computed.checksum_inv == stored_inv)
+    }
+}
+
+public machine verify_dir_block_checksum(
+    card_raw: @[u8],
+    block_index: u64
+) -> bool8
+    reaches none
+{
+    let base: u64 = block_index *% MC_BLOCK_BYTES;
+    transition (card_raw.length >= MC_BLOCK_BYTES) && (base <= card_raw.length - MC_BLOCK_BYTES) {
+        false -> false,
+        true -> check_dir(card_raw, base)
+    }
+
+    machine check_dir(
+        card_raw: @[u8],
+        base: u64
+    ) -> bool8
+        requires card_raw.length >= MC_BLOCK_BYTES && base <= card_raw.length - MC_BLOCK_BYTES
+        reaches none
+    {
+        let computed: McChecksumPair = compute_mc_checksum(@card_raw[base..base + 0x1FFCu64]);
+        let stored_add: u16 = read_be16(card_raw, base + 0x1FFCu64);
+        let stored_inv: u16 = read_be16(card_raw, base + 0x1FFEu64);
+        (computed.checksum_add == stored_add) && (computed.checksum_inv == stored_inv)
+    }
+}
+
+public machine verify_fat_block_checksum(
+    card_raw: @[u8],
+    block_index: u64
+) -> bool8
+    reaches none
+{
+    let base: u64 = block_index *% MC_BLOCK_BYTES;
+    transition (card_raw.length >= MC_BLOCK_BYTES) && (base <= card_raw.length - MC_BLOCK_BYTES) {
+        false -> false,
+        true -> check_fat(card_raw, base)
+    }
+
+    machine check_fat(
+        card_raw: @[u8],
+        base: u64
+    ) -> bool8
+        requires card_raw.length >= MC_BLOCK_BYTES && base <= card_raw.length - MC_BLOCK_BYTES
+        reaches none
+    {
+        let computed: McChecksumPair = compute_mc_checksum(@card_raw[base + 4u64..base + MC_BLOCK_BYTES]);
+        let stored_add: u16 = read_be16(card_raw, base);
+        let stored_inv: u16 = read_be16(card_raw, base + 2u64);
+        (computed.checksum_add == stored_add) && (computed.checksum_inv == stored_inv)
+    }
+}
+
+public machine update_dir_block_checksums(
+    card_raw: @mutable [u8],
+    block_index: u64
+)
+    reaches none
+{
+    let base: u64 = block_index *% MC_BLOCK_BYTES;
+    match (card_raw.length >= MC_BLOCK_BYTES) && (base <= card_raw.length - MC_BLOCK_BYTES) {
+        true -> write_csum(card_raw, base),
+        false -> {}
+    };
+
+    machine write_csum(
+        card_raw: @mutable [u8],
+        base: u64
+    )
+        requires card_raw.length >= MC_BLOCK_BYTES && base <= card_raw.length - MC_BLOCK_BYTES
+        reaches none
+    {
+        let pair: McChecksumPair = compute_mc_checksum(@card_raw[base..base + 0x1FFCu64]);
+        write_be16(card_raw, base + 0x1FFCu64, pair.checksum_add);
+        write_be16(card_raw, base + 0x1FFEu64, pair.checksum_inv);
+    }
+}
+
+public machine update_fat_block_checksums(
+    card_raw: @mutable [u8],
+    block_index: u64
+)
+    reaches none
+{
+    let base: u64 = block_index *% MC_BLOCK_BYTES;
+    match (card_raw.length >= MC_BLOCK_BYTES) && (base <= card_raw.length - MC_BLOCK_BYTES) {
+        true -> write_csum(card_raw, base),
+        false -> {}
+    };
+
+    machine write_csum(
+        card_raw: @mutable [u8],
+        base: u64
+    )
+        requires card_raw.length >= MC_BLOCK_BYTES && base <= card_raw.length - MC_BLOCK_BYTES
+        reaches none
+    {
+        let pair: McChecksumPair = compute_mc_checksum(@card_raw[base + 4u64..base + MC_BLOCK_BYTES]);
+        write_be16(card_raw, base, pair.checksum_add);
+        write_be16(card_raw, base + 2u64, pair.checksum_inv);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Card Geometry, `.raw` Formatting, & `.gci` Header Parser
+// ---------------------------------------------------------------------------
+
+public machine card_total_blocks_from_bytes(
+    byte_length: u64
+) -> u64
+    reaches none
+{
+    byte_length / MC_BLOCK_BYTES
+}
+
+public machine card_mbits_from_total_blocks(
+    total_blocks: u64
+) -> u16
+    reaches none
+{
+    transition {
+        total_blocks >= 2048u64 -> 128u16,
+        total_blocks >= 1024u64 -> 64u16,
+        total_blocks >= 256u64 -> 16u16,
+        _ -> 4u16
+    }
+}
+
+public machine is_valid_memcard_raw_size(
+    byte_length: u64
+) -> bool8
+    reaches none
+{
+    (byte_length == MC_SIZE_59_BYTES) || (byte_length == MC_SIZE_251_BYTES) || (byte_length == MC_SIZE_1019_BYTES) || (byte_length == MC_SIZE_2043_BYTES)
+}
+
+machine extract_cstr_bounded(
+    source: @[u8],
+    src_offset: u64,
+    max_len: u64,
+    destination: @mutable [u8]
+) -> u64
+    ensures result <= destination.length
+    reaches none
+{
+    let limit: u64 = min_u64(max_len, destination.length);
+    step(source, src_offset, 0u64, limit, destination)
+
+    machine step(
+        source: @[u8],
+        src_offset: u64,
+        byte_index: u64,
+        limit: u64,
+        destination: @mutable [u8]
+    ) -> u64
+        requires limit <= destination.length && byte_index <= limit
+        ensures result <= destination.length
+        terminates by limit - byte_index
+        reaches none
+    {
+        transition (byte_index < limit) && ((src_offset +% byte_index) < source.length) {
+            false -> byte_index,
+            true -> check_char(source, src_offset, byte_index, limit, destination)
+        }
+    }
+
+    machine check_char(
+        source: @[u8],
+        src_offset: u64,
+        byte_index: u64,
+        limit: u64,
+        destination: @mutable [u8]
+    ) -> u64
+        requires limit <= destination.length && byte_index < limit && (src_offset +% byte_index) < source.length
+        ensures result <= destination.length
+        terminates by limit - byte_index
+        reaches none
+    {
+        let current_byte: u8 = source[src_offset +% byte_index];
+        transition (current_byte == 0u8) || (current_byte == 0xFFu8) {
+            true -> byte_index,
+            false -> store_and_next(source, src_offset, byte_index, limit, current_byte, destination)
+        }
+    }
+
+    machine store_and_next(
+        source: @[u8],
+        src_offset: u64,
+        byte_index: u64,
+        limit: u64,
+        current_byte: u8,
+        destination: @mutable [u8]
+    ) -> u64
+        requires limit <= destination.length && byte_index < limit
+        ensures result <= destination.length
+        terminates by limit - byte_index
+        reaches none
+    {
+        destination[byte_index] = current_byte;
+        step(source, src_offset, byte_index + 1u64, limit, destination)
+    }
+}
+
+public machine parse_gci_header(
+    gci_bytes: @[u8]
+) -> GciHeaderInfo
+    reaches none
+{
+    transition gci_bytes.length >= MC_GCI_HEADER_BYTES {
+        false -> GciHeaderInfo { valid: false, .. },
+        true -> decode_gci(gci_bytes)
+    }
+
+    machine decode_gci(
+        gci_bytes: @[u8]
+    ) -> GciHeaderInfo
+        requires gci_bytes.length >= MC_GCI_HEADER_BYTES
+        reaches none
+    {
+        let block_count: u16 = read_be16(gci_bytes, 0x38u64);
+        let expected_total: u64 = MC_GCI_HEADER_BYTES +% ((block_count as u64) *% MC_BLOCK_BYTES);
+        let lead_valid: bool8 = (gci_bytes[0u64] != 0x00u8) && (gci_bytes[0u64] != 0xFFu8);
+        let valid: bool8 = lead_valid && (block_count > 0u16) && (gci_bytes.length == expected_total);
+
+        mutable filename: [u8; 32];
+        let filename_len: u64 = extract_cstr_bounded(gci_bytes, 0x08u64, 32u64, @mutable filename[..]);
+        let game_code: [u8; 4] = [
+            gci_bytes[0u64],
+            gci_bytes[1u64],
+            gci_bytes[2u64],
+            gci_bytes[3u64]
+        ];
+        let maker_code: [u8; 2] = [gci_bytes[4u64], gci_bytes[5u64]];
+
+        GciHeaderInfo {
+            valid: valid,
+            game_code: game_code,
+            maker_code: maker_code,
+            banner_flags: gci_bytes[7u64],
+            filename: filename,
+            filename_len: filename_len,
+            timestamp: read_be32(gci_bytes, 0x28u64),
+            icon_address: read_be32(gci_bytes, 0x2Cu64),
+            icon_format: read_be16(gci_bytes, 0x30u64),
+            icon_speed: read_be16(gci_bytes, 0x32u64),
+            permissions: gci_bytes[0x34u64],
+            copy_counter: gci_bytes[0x35u64],
+            first_block: read_be16(gci_bytes, 0x36u64),
+            block_count: block_count,
+            comment_address: read_be32(gci_bytes, 0x3Cu64),
+            expected_total_bytes: expected_total
+        }
+    }
+}
+
+public machine format_raw_memcard(
+    card_raw: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let total_blocks: u64 = card_total_blocks_from_bytes(card_raw.length);
+    transition (total_blocks >= 8u64) && (card_raw.length >= 40_960u64) {
+        false -> false,
+        true -> write_formatted_card(card_raw, total_blocks)
+    }
+
+    machine write_formatted_card(
+        card_raw: @mutable [u8],
+        total_blocks: u64
+    ) -> bool8
+        requires total_blocks >= 8u64 && card_raw.length >= 40_960u64
+        reaches none
+    {
+        fill_byte_range(card_raw, 0u64, card_raw.length, 0x00u8);
+        let user_blocks: u16 = ((total_blocks - MC_SYSTEM_BLOCKS) & 0xFFFFu64) as u16;
+        let mbits: u16 = card_mbits_from_total_blocks(total_blocks);
+
+        // Block 0: Header (`0x000..0x1FB`) + Checksums (`0x1FC..0x1FF`).
+        copy_slice_range(card_raw, 0u64, "NOSTALGIAMC1", 0u64, 12u64);
+        write_be16(card_raw, 0x0022u64, mbits);
+        write_be16(card_raw, 0x0024u64, 0u16);
+        let hdr_pair: McChecksumPair = compute_mc_checksum(@card_raw[0u64..0x01FCu64]);
+        write_be16(card_raw, 0x01FCu64, hdr_pair.checksum_add);
+        write_be16(card_raw, 0x01FEu64, hdr_pair.checksum_inv);
+
+        // Blocks 1 & 2: Directory blocks (all 127 slots filled with 0xFF = free).
+        fill_byte_range(card_raw, MC_BLOCK_BYTES, MC_DIR_MAX_ENTRIES * MC_DIR_ENTRY_BYTES, 0xFFu8);
+        write_be16(card_raw, MC_BLOCK_BYTES + 0x1FFAu64, 1u16);
+        update_dir_block_checksums(card_raw, 1u64);
+        copy_within_slice(card_raw, MC_BLOCK_BYTES * 2u64, MC_BLOCK_BYTES, MC_BLOCK_BYTES);
+
+        // Blocks 3 & 4: FAT blocks (`free_blocks = user_blocks`, `last_alloc = 4`).
+        let fat1_base: u64 = MC_BLOCK_BYTES * 3u64;
+        write_be16(card_raw, fat1_base + 4u64, 1u16);
+        write_be16(card_raw, fat1_base + 6u64, user_blocks);
+        write_be16(card_raw, fat1_base + 8u64, 4u16);
+        update_fat_block_checksums(card_raw, 3u64);
+        copy_within_slice(card_raw, MC_BLOCK_BYTES * 4u64, fat1_base, MC_BLOCK_BYTES);
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active Directory/FAT Selection, Parsing, `.gci` Export/Import, & Deletion
+// ---------------------------------------------------------------------------
+
+machine select_active_dir_block(
+    card_raw: @[u8]
+) -> u64
+    reaches none
+{
+    let ok1: bool8 = verify_dir_block_checksum(card_raw, 1u64);
+    let ok2: bool8 = verify_dir_block_checksum(card_raw, 2u64);
+    let cnt1: u16 = read_be16(card_raw, MC_BLOCK_BYTES +% 0x1FFAu64);
+    let cnt2: u16 = read_be16(card_raw, (MC_BLOCK_BYTES *% 2u64) +% 0x1FFAu64);
+    transition {
+        ok1 && ok2 && (cnt2 > cnt1) -> 2u64,
+        ok1 -> 1u64,
+        ok2 -> 2u64,
+        _ -> 1u64
+    }
+}
+
+machine select_active_fat_block(
+    card_raw: @[u8]
+) -> u64
+    reaches none
+{
+    let ok3: bool8 = verify_fat_block_checksum(card_raw, 3u64);
+    let ok4: bool8 = verify_fat_block_checksum(card_raw, 4u64);
+    let cnt3: u16 = read_be16(card_raw, (MC_BLOCK_BYTES *% 3u64) +% 4u64);
+    let cnt4: u16 = read_be16(card_raw, (MC_BLOCK_BYTES *% 4u64) +% 4u64);
+    transition {
+        ok3 && ok4 && (cnt4 > cnt3) -> 4u64,
+        ok3 -> 3u64,
+        ok4 -> 4u64,
+        _ -> 3u64
+    }
+}
+
+machine read_fat_next(
+    card_raw: @[u8],
+    fat_block: u64,
+    block_num: u16
+) -> u16
+    reaches none
+{
+    transition block_num >= 5u16 {
+        false -> MC_FAT_FREE,
+        true -> read_entry(card_raw, fat_block, block_num)
+    }
+
+    machine read_entry(
+        card_raw: @[u8],
+        fat_block: u64,
+        block_num: u16
+    ) -> u16
+        requires block_num >= 5u16
+        reaches none
+    {
+        let entry_offset: u64 = (fat_block *% MC_BLOCK_BYTES) +% 0x000Au64 +% (((block_num - 5u16) as u64) *% 2u64);
+        read_be16(card_raw, entry_offset)
+    }
+}
+
+machine write_fat_next(
+    card_raw: @mutable [u8],
+    fat_block: u64,
+    block_num: u16,
+    next_val: u16
+)
+    reaches none
+{
+    match block_num >= 5u16 {
+        true -> {
+            let entry_offset: u64 = (fat_block *% MC_BLOCK_BYTES) +% 0x000Au64 +% (((block_num - 5u16) as u64) *% 2u64);
+            write_be16(card_raw, entry_offset, next_val);
+        },
+        false -> {}
+    };
+}
+
+machine validate_fat_chain(
+    card_raw: @[u8],
+    fat_block: u64,
+    total_blocks: u64,
+    first_block: u16,
+    expected_count: u16
+) -> bool8
+    reaches none
+{
+    transition (expected_count == 0u16) || ((first_block as u64) < MC_SYSTEM_BLOCKS) || ((first_block as u64) >= total_blocks) {
+        true -> false,
+        false -> walk(card_raw, fat_block, total_blocks, first_block, expected_count as u64)
+    }
+
+    machine walk(
+        card_raw: @[u8],
+        fat_block: u64,
+        total_blocks: u64,
+        cur_block: u16,
+        remaining: u64
+    ) -> bool8
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let valid_cur: bool8 = ((cur_block as u64) >= MC_SYSTEM_BLOCKS) && ((cur_block as u64) < total_blocks);
+        let next_blk: u16 = read_fat_next(card_raw, fat_block, cur_block);
+        transition {
+            !valid_cur -> false,
+            remaining == 1u64 -> next_blk == MC_FAT_EOF,
+            (next_blk == MC_FAT_EOF) || (next_blk == MC_FAT_FREE) -> false,
+            _ -> walk(card_raw, fat_block, total_blocks, next_blk, remaining - 1u64)
+        }
+    }
+}
+
+public machine empty_memcard_summary(
+) -> MemCardSummary
+    reaches none
+{
+    MemCardSummary {
+        valid_image: false,
+        header_checksum_ok: false,
+        dir_checksum_ok: false,
+        fat_checksum_ok: false,
+        size_mbits: 4u16,
+        total_user_blocks: 59u16,
+        free_blocks: 59u16,
+        active_dir_block: 1u32,
+        active_fat_block: 3u32,
+        entry_count: 0u64,
+        ..
+    }
+}
+
+public machine parse_memcard_directory(
+    card_raw: @[u8],
+    out_summary: @mutable MemCardSummary
+) -> bool8
+    reaches none
+{
+    $out_summary = empty_memcard_summary();
+    let total_blocks: u64 = card_total_blocks_from_bytes(card_raw.length);
+    transition (total_blocks >= 8u64) && (card_raw.length >= 40_960u64) {
+        false -> false,
+        true -> parse_valid(card_raw, total_blocks, out_summary)
+    }
+
+    machine parse_valid(
+        card_raw: @[u8],
+        total_blocks: u64,
+        out_summary: @mutable MemCardSummary
+    ) -> bool8
+        requires total_blocks >= 8u64 && card_raw.length >= 40_960u64
+        reaches none
+    {
+        let hdr_ok: bool8 = verify_header_checksum(card_raw);
+        let dir_blk: u64 = select_active_dir_block(card_raw);
+        let fat_blk: u64 = select_active_fat_block(card_raw);
+        let dir_ok: bool8 = verify_dir_block_checksum(card_raw, dir_blk);
+        let fat_ok: bool8 = verify_fat_block_checksum(card_raw, fat_blk);
+
+        out_summary.valid_image = true;
+        out_summary.header_checksum_ok = hdr_ok;
+        out_summary.dir_checksum_ok = dir_ok;
+        out_summary.fat_checksum_ok = fat_ok;
+        out_summary.size_mbits = read_be16(card_raw, 0x0022u64);
+        out_summary.total_user_blocks = ((total_blocks - MC_SYSTEM_BLOCKS) & 0xFFFFu64) as u16;
+        out_summary.free_blocks = read_be16(card_raw, (fat_blk *% MC_BLOCK_BYTES) +% 6u64);
+        out_summary.active_dir_block = (dir_blk & 0xFFFF_FFFFu64) as u32;
+        out_summary.active_fat_block = (fat_blk & 0xFFFF_FFFFu64) as u32;
+        scan_dir(card_raw, dir_blk, fat_blk, total_blocks, 0u64, out_summary);
+        hdr_ok && dir_ok && fat_ok
+    }
+
+    machine scan_dir(
+        card_raw: @[u8],
+        dir_blk: u64,
+        fat_blk: u64,
+        total_blocks: u64,
+        slot_idx: u64,
+        out_summary: @mutable MemCardSummary
+    )
+        requires slot_idx <= MC_DIR_MAX_ENTRIES
+        terminates by MC_DIR_MAX_ENTRIES - slot_idx
+        reaches none
+    {
+        transition (slot_idx < MC_DIR_MAX_ENTRIES) && (out_summary.entry_count < MC_DISPLAY_MAX_ENTRIES) {
+            false -> {},
+            true -> inspect_slot(card_raw, dir_blk, fat_blk, total_blocks, slot_idx, out_summary)
+        }
+    }
+
+    machine inspect_slot(
+        card_raw: @[u8],
+        dir_blk: u64,
+        fat_blk: u64,
+        total_blocks: u64,
+        slot_idx: u64,
+        out_summary: @mutable MemCardSummary
+    )
+        requires slot_idx < MC_DIR_MAX_ENTRIES && out_summary.entry_count < MC_DISPLAY_MAX_ENTRIES
+        terminates by MC_DIR_MAX_ENTRIES - slot_idx
+        reaches none
+    {
+        let entry_off: u64 = (dir_blk *% MC_BLOCK_BYTES) +% (slot_idx *% MC_DIR_ENTRY_BYTES);
+        let first_byte: u8 = match entry_off < card_raw.length {
+            true -> card_raw[entry_off],
+            false -> 0xFFu8
+        };
+        match first_byte != 0xFFu8 {
+            true -> {
+                let dst_idx: u64 = out_summary.entry_count;
+                mutable parsed: MemCardFileEntry = MemCardFileEntry {
+                    dir_slot: slot_idx,
+                    filename_len: 0u64,
+                    comment_len: 0u64,
+                    timestamp: read_be32(card_raw, entry_off +% 0x28u64),
+                    first_block: read_be16(card_raw, entry_off +% 0x36u64),
+                    block_count: read_be16(card_raw, entry_off +% 0x38u64),
+                    fat_chain_valid: false,
+                    ..
+                };
+                copy_slice_range(@mutable parsed.game_code[..], 0u64, card_raw, entry_off, 4u64);
+                copy_slice_range(@mutable parsed.maker_code[..], 0u64, card_raw, entry_off +% 4u64, 2u64);
+                parsed.filename_len = extract_cstr_bounded(card_raw, entry_off +% 8u64, 32u64, @mutable parsed.filename[..]);
+                parsed.fat_chain_valid = validate_fat_chain(card_raw, fat_blk, total_blocks, parsed.first_block, parsed.block_count);
+                let comment_rel: u64 = read_be32(card_raw, entry_off +% 0x3Cu64) as u64;
+                let data_base: u64 = (parsed.first_block as u64) *% MC_BLOCK_BYTES;
+                match (comment_rel < MC_BLOCK_BYTES) && ((data_base +% comment_rel) < card_raw.length) {
+                    true -> {
+                        parsed.comment_len = extract_cstr_bounded(card_raw, data_base +% comment_rel, 32u64, @mutable parsed.comment[..]);
+                    },
+                    false -> {}
+                };
+                out_summary.entries[dst_idx] = parsed;
+                out_summary.entry_count = dst_idx + 1u64;
+            },
+            false -> {}
+        };
+        scan_dir(card_raw, dir_blk, fat_blk, total_blocks, slot_idx + 1u64, out_summary);
+    }
+}
+
+machine gci_error(
+    status: GciTransferStatus,
+    dir_slot: u64,
+    blocks_transferred: u16,
+    first_block: u16
+) -> GciTransferResult
+    reaches none
+{
+    GciTransferResult {
+        status: status,
+        bytes_transferred: 0u64,
+        blocks_transferred: blocks_transferred,
+        dir_slot: dir_slot,
+        first_block: first_block
+    }
+}
+
+public machine export_gci_from_raw(
+    card_raw: @[u8],
+    dir_slot: u64,
+    gci_out: @mutable [u8]
+) -> GciTransferResult
+    reaches none
+{
+    let total_blocks: u64 = card_total_blocks_from_bytes(card_raw.length);
+    transition (total_blocks >= 8u64) && (dir_slot < MC_DIR_MAX_ENTRIES) {
+        false -> gci_error(GciTransferStatus::InvalidCardImage, dir_slot, 0u16, 0u16),
+        true -> do_export(card_raw, total_blocks, dir_slot, gci_out)
+    }
+
+    machine do_export(
+        card_raw: @[u8],
+        total_blocks: u64,
+        dir_slot: u64,
+        gci_out: @mutable [u8]
+    ) -> GciTransferResult
+        requires total_blocks >= 8u64 && dir_slot < MC_DIR_MAX_ENTRIES
+        reaches none
+    {
+        let dir_blk: u64 = select_active_dir_block(card_raw);
+        let fat_blk: u64 = select_active_fat_block(card_raw);
+        let entry_off: u64 = (dir_blk *% MC_BLOCK_BYTES) +% (dir_slot *% MC_DIR_ENTRY_BYTES);
+        let lead: u8 = match entry_off < card_raw.length {
+            true -> card_raw[entry_off],
+            false -> 0xFFu8
+        };
+        let first_blk: u16 = read_be16(card_raw, entry_off +% 0x36u64);
+        let blk_cnt: u16 = read_be16(card_raw, entry_off +% 0x38u64);
+        let required_bytes: u64 = MC_GCI_HEADER_BYTES +% ((blk_cnt as u64) *% MC_BLOCK_BYTES);
+        let chain_ok: bool8 = validate_fat_chain(card_raw, fat_blk, total_blocks, first_blk, blk_cnt);
+        transition {
+            lead == 0xFFu8 -> gci_error(GciTransferStatus::SlotNotFound, dir_slot, 0u16, 0u16),
+            !chain_ok -> gci_error(GciTransferStatus::CorruptFatChain, dir_slot, 0u16, first_blk),
+            gci_out.length < required_bytes -> gci_error(GciTransferStatus::BufferTooSmall, dir_slot, blk_cnt, first_blk),
+            _ -> copy_export(card_raw, fat_blk, entry_off, dir_slot, first_blk, blk_cnt, required_bytes, gci_out)
+        }
+    }
+
+    machine copy_export(
+        card_raw: @[u8],
+        fat_blk: u64,
+        entry_off: u64,
+        dir_slot: u64,
+        first_blk: u16,
+        blk_cnt: u16,
+        required_bytes: u64,
+        gci_out: @mutable [u8]
+    ) -> GciTransferResult
+        reaches none
+    {
+        copy_slice_range(gci_out, 0u64, card_raw, entry_off, MC_GCI_HEADER_BYTES);
+        copy_chain(card_raw, fat_blk, first_blk, 0u64, blk_cnt as u64, gci_out);
+        GciTransferResult {
+            status: GciTransferStatus::Ok,
+            bytes_transferred: required_bytes,
+            blocks_transferred: blk_cnt,
+            dir_slot: dir_slot,
+            first_block: first_blk
+        }
+    }
+
+    machine copy_chain(
+        card_raw: @[u8],
+        fat_blk: u64,
+        cur_blk: u16,
+        copied: u64,
+        total_cnt: u64,
+        gci_out: @mutable [u8]
+    )
+        requires copied <= total_cnt
+        terminates by total_cnt - copied
+        reaches none
+    {
+        transition copied < total_cnt {
+            false -> {},
+            true -> copy_one_block(card_raw, fat_blk, cur_blk, copied, total_cnt, gci_out)
+        }
+    }
+
+    machine copy_one_block(
+        card_raw: @[u8],
+        fat_blk: u64,
+        cur_blk: u16,
+        copied: u64,
+        total_cnt: u64,
+        gci_out: @mutable [u8]
+    )
+        requires copied < total_cnt
+        terminates by total_cnt - copied
+        reaches none
+    {
+        let src_off: u64 = (cur_blk as u64) *% MC_BLOCK_BYTES;
+        let dst_off: u64 = MC_GCI_HEADER_BYTES +% (copied *% MC_BLOCK_BYTES);
+        copy_slice_range(gci_out, dst_off, card_raw, src_off, MC_BLOCK_BYTES);
+        let next_blk: u16 = read_fat_next(card_raw, fat_blk, cur_blk);
+        copy_chain(card_raw, fat_blk, next_blk, copied + 1u64, total_cnt, gci_out);
+    }
+}
+
+public machine import_gci_into_raw(
+    card_raw: @mutable [u8],
+    gci_bytes: @[u8]
+) -> GciTransferResult
+    reaches none
+{
+    let total_blocks: u64 = card_total_blocks_from_bytes(card_raw.length);
+    transition (total_blocks >= 8u64) && (gci_bytes.length >= MC_GCI_HEADER_BYTES + MC_BLOCK_BYTES) {
+        false -> gci_error(GciTransferStatus::InvalidGciImage, 0u64, 0u16, 0u16),
+        true -> do_import(card_raw, total_blocks, gci_bytes)
+    }
+
+    machine find_free_dir_slot(
+        card_raw: @[u8],
+        dir_blk: u64,
+        slot_idx: u64
+    ) -> u64
+        requires slot_idx <= MC_DIR_MAX_ENTRIES
+        ensures result <= MC_DIR_MAX_ENTRIES
+        terminates by MC_DIR_MAX_ENTRIES - slot_idx
+        reaches none
+    {
+        transition slot_idx < MC_DIR_MAX_ENTRIES {
+            false -> MC_DIR_MAX_ENTRIES,
+            true -> check_slot(card_raw, dir_blk, slot_idx)
+        }
+    }
+
+    machine check_slot(
+        card_raw: @[u8],
+        dir_blk: u64,
+        slot_idx: u64
+    ) -> u64
+        requires slot_idx < MC_DIR_MAX_ENTRIES
+        ensures result <= MC_DIR_MAX_ENTRIES
+        terminates by MC_DIR_MAX_ENTRIES - slot_idx
+        reaches none
+    {
+        let entry_offset: u64 = (dir_blk *% MC_BLOCK_BYTES) +% (slot_idx *% MC_DIR_ENTRY_BYTES);
+        let lead: u8 = match entry_offset < card_raw.length {
+            true -> card_raw[entry_offset],
+            false -> 0u8
+        };
+        transition lead == 0xFFu8 {
+            true -> slot_idx,
+            false -> find_free_dir_slot(card_raw, dir_blk, slot_idx + 1u64)
+        }
+    }
+
+    machine find_next_free_block(
+        card_raw: @[u8],
+        fat_blk: u64,
+        cur_blk: u64,
+        total_blocks: u64
+    ) -> u64
+        requires cur_blk <= total_blocks
+        ensures result <= total_blocks
+        terminates by total_blocks - cur_blk
+        reaches none
+    {
+        transition cur_blk < total_blocks {
+            false -> total_blocks,
+            true -> check_blk(card_raw, fat_blk, cur_blk, total_blocks)
+        }
+    }
+
+    machine check_blk(
+        card_raw: @[u8],
+        fat_blk: u64,
+        cur_blk: u64,
+        total_blocks: u64
+    ) -> u64
+        requires cur_blk < total_blocks
+        ensures result <= total_blocks
+        terminates by total_blocks - cur_blk
+        reaches none
+    {
+        let fat_entry: u16 = read_fat_next(card_raw, fat_blk, (cur_blk & 0xFFFFu64) as u16);
+        transition fat_entry == MC_FAT_FREE {
+            true -> cur_blk,
+            false -> find_next_free_block(card_raw, fat_blk, cur_blk + 1u64, total_blocks)
+        }
+    }
+
+    machine do_import(
+        card_raw: @mutable [u8],
+        total_blocks: u64,
+        gci_bytes: @[u8]
+    ) -> GciTransferResult
+        requires total_blocks >= 8u64 && gci_bytes.length >= MC_GCI_HEADER_BYTES + MC_BLOCK_BYTES
+        reaches none
+    {
+        let blk_cnt: u16 = read_be16(gci_bytes, 0x38u64);
+        let expected_size: u64 = MC_GCI_HEADER_BYTES +% ((blk_cnt as u64) *% MC_BLOCK_BYTES);
+        let dir_blk: u64 = select_active_dir_block(@$card_raw);
+        let fat_blk: u64 = select_active_fat_block(@$card_raw);
+        let free_slot: u64 = find_free_dir_slot(@$card_raw, dir_blk, 0u64);
+        let free_blks: u16 = read_be16(@$card_raw, (fat_blk *% MC_BLOCK_BYTES) +% 6u64);
+        transition {
+            (blk_cnt == 0u16) || (gci_bytes.length != expected_size) -> gci_error(GciTransferStatus::InvalidGciImage, 0u64, 0u16, 0u16),
+            free_slot >= MC_DIR_MAX_ENTRIES -> gci_error(GciTransferStatus::DirectoryFull, 0u64, 0u16, 0u16),
+            free_blks < blk_cnt -> gci_error(GciTransferStatus::InsufficientFreeBlocks, 0u64, 0u16, 0u16),
+            _ -> write_imported_file(card_raw, total_blocks, dir_blk, fat_blk, free_slot, free_blks, blk_cnt, gci_bytes)
+        }
+    }
+
+    machine write_imported_file(
+        card_raw: @mutable [u8],
+        total_blocks: u64,
+        dir_blk: u64,
+        fat_blk: u64,
+        free_slot: u64,
+        free_blks: u16,
+        blk_cnt: u16,
+        gci_bytes: @[u8]
+    ) -> GciTransferResult
+        requires total_blocks >= 8u64 && free_slot < MC_DIR_MAX_ENTRIES && blk_cnt > 0u16 && free_blks >= blk_cnt
+        reaches none
+    {
+        let first_free: u64 = find_next_free_block(@$card_raw, fat_blk, MC_SYSTEM_BLOCKS, total_blocks);
+        transition first_free >= total_blocks {
+            true -> gci_error(GciTransferStatus::InsufficientFreeBlocks, free_slot, 0u16, 0u16),
+            false -> commit_import(card_raw, total_blocks, dir_blk, fat_blk, free_slot, free_blks, blk_cnt, (first_free & 0xFFFFu64) as u16, gci_bytes)
+        }
+    }
+
+    machine commit_import(
+        card_raw: @mutable [u8],
+        total_blocks: u64,
+        dir_blk: u64,
+        fat_blk: u64,
+        free_slot: u64,
+        free_blks: u16,
+        blk_cnt: u16,
+        first_blk: u16,
+        gci_bytes: @[u8]
+    ) -> GciTransferResult
+        requires total_blocks >= 8u64 && free_slot < MC_DIR_MAX_ENTRIES && blk_cnt > 0u16 && free_blks >= blk_cnt
+        reaches none
+    {
+        let last_blk: u16 = alloc_and_copy_chain(card_raw, total_blocks, fat_blk, first_blk, 0u64, blk_cnt as u64, gci_bytes);
+        let dir_base: u64 = dir_blk *% MC_BLOCK_BYTES;
+        let entry_off: u64 = dir_base +% (free_slot *% MC_DIR_ENTRY_BYTES);
+        copy_slice_range(card_raw, entry_off, gci_bytes, 0u64, MC_GCI_HEADER_BYTES);
+        write_be16(card_raw, entry_off +% 0x36u64, first_blk);
+        write_be16(card_raw, entry_off +% 0x38u64, blk_cnt);
+
+        let next_dir_cnt: u16 = read_be16(@$card_raw, dir_base +% 0x1FFAu64) +% 1u16;
+        write_be16(card_raw, dir_base +% 0x1FFAu64, next_dir_cnt);
+        update_dir_block_checksums(card_raw, dir_blk);
+        let backup_dir_blk: u64 = match dir_blk == 1u64 {
+            true -> 2u64,
+            false -> 1u64
+        };
+        copy_within_slice(card_raw, backup_dir_blk *% MC_BLOCK_BYTES, dir_base, MC_BLOCK_BYTES);
+
+        let fat_base: u64 = fat_blk *% MC_BLOCK_BYTES;
+        let next_fat_cnt: u16 = read_be16(@$card_raw, fat_base +% 4u64) +% 1u16;
+        write_be16(card_raw, fat_base +% 4u64, next_fat_cnt);
+        write_be16(card_raw, fat_base +% 6u64, free_blks - blk_cnt);
+        write_be16(card_raw, fat_base +% 8u64, last_blk);
+        update_fat_block_checksums(card_raw, fat_blk);
+        let backup_fat_blk: u64 = match fat_blk == 3u64 {
+            true -> 4u64,
+            false -> 3u64
+        };
+        copy_within_slice(card_raw, backup_fat_blk *% MC_BLOCK_BYTES, fat_base, MC_BLOCK_BYTES);
+
+        GciTransferResult {
+            status: GciTransferStatus::Ok,
+            bytes_transferred: MC_GCI_HEADER_BYTES +% ((blk_cnt as u64) *% MC_BLOCK_BYTES),
+            blocks_transferred: blk_cnt,
+            dir_slot: free_slot,
+            first_block: first_blk
+        }
+    }
+
+    machine alloc_and_copy_chain(
+        card_raw: @mutable [u8],
+        total_blocks: u64,
+        fat_blk: u64,
+        cur_blk: u16,
+        written: u64,
+        total_cnt: u64,
+        gci_bytes: @[u8]
+    ) -> u16
+        requires written < total_cnt
+        terminates by total_cnt - written
+        reaches none
+    {
+        let src_off: u64 = MC_GCI_HEADER_BYTES +% (written *% MC_BLOCK_BYTES);
+        let dst_off: u64 = (cur_blk as u64) *% MC_BLOCK_BYTES;
+        copy_slice_range(card_raw, dst_off, gci_bytes, src_off, MC_BLOCK_BYTES);
+        write_fat_next(card_raw, fat_blk, cur_blk, MC_FAT_EOF);
+        transition (written + 1u64) < total_cnt {
+            false -> cur_blk,
+            true -> link_next(card_raw, total_blocks, fat_blk, cur_blk, written + 1u64, total_cnt, gci_bytes)
+        }
+    }
+
+    machine link_next(
+        card_raw: @mutable [u8],
+        total_blocks: u64,
+        fat_blk: u64,
+        prev_blk: u16,
+        written: u64,
+        total_cnt: u64,
+        gci_bytes: @[u8]
+    ) -> u16
+        requires written < total_cnt
+        terminates by total_cnt - written
+        reaches none
+    {
+        let search_start: u64 = min_u64((prev_blk as u64) +% 1u64, total_blocks);
+        let next_free: u64 = find_next_free_block(@$card_raw, fat_blk, search_start, total_blocks);
+        transition next_free < total_blocks {
+            false -> prev_blk,
+            true -> link_and_copy(card_raw, total_blocks, fat_blk, prev_blk, (next_free & 0xFFFFu64) as u16, written, total_cnt, gci_bytes)
+        }
+    }
+
+    machine link_and_copy(
+        card_raw: @mutable [u8],
+        total_blocks: u64,
+        fat_blk: u64,
+        prev_blk: u16,
+        next_u16: u16,
+        written: u64,
+        total_cnt: u64,
+        gci_bytes: @[u8]
+    ) -> u16
+        requires written < total_cnt
+        terminates by total_cnt - written
+        reaches none
+    {
+        write_fat_next(card_raw, fat_blk, prev_blk, next_u16);
+        alloc_and_copy_chain(card_raw, total_blocks, fat_blk, next_u16, written, total_cnt, gci_bytes)
+    }
+}
+
+public machine delete_memcard_entry(
+    card_raw: @mutable [u8],
+    dir_slot: u64
+) -> bool8
+    reaches none
+{
+    let total_blocks: u64 = card_total_blocks_from_bytes(card_raw.length);
+    transition (total_blocks >= 8u64) && (dir_slot < MC_DIR_MAX_ENTRIES) {
+        false -> false,
+        true -> remove_slot(card_raw, total_blocks, dir_slot)
+    }
+
+    machine remove_slot(
+        card_raw: @mutable [u8],
+        total_blocks: u64,
+        dir_slot: u64
+    ) -> bool8
+        requires total_blocks >= 8u64 && dir_slot < MC_DIR_MAX_ENTRIES
+        reaches none
+    {
+        let dir_blk: u64 = select_active_dir_block(@$card_raw);
+        let fat_blk: u64 = select_active_fat_block(@$card_raw);
+        let dir_base: u64 = dir_blk *% MC_BLOCK_BYTES;
+        let entry_off: u64 = dir_base +% (dir_slot *% MC_DIR_ENTRY_BYTES);
+        let lead: u8 = match entry_off < card_raw.length {
+            true -> card_raw[entry_off],
+            false -> 0xFFu8
+        };
+        transition lead == 0xFFu8 {
+            true -> false,
+            false -> free_and_commit(card_raw, total_blocks, dir_blk, fat_blk, dir_base, entry_off)
+        }
+    }
+
+    machine free_and_commit(
+        card_raw: @mutable [u8],
+        total_blocks: u64,
+        dir_blk: u64,
+        fat_blk: u64,
+        dir_base: u64,
+        entry_off: u64
+    ) -> bool8
+        reaches none
+    {
+        let first_blk: u16 = read_be16(@$card_raw, entry_off +% 0x36u64);
+        let blk_cnt: u16 = read_be16(@$card_raw, entry_off +% 0x38u64);
+        let freed: u16 = free_chain(card_raw, fat_blk, total_blocks, first_blk, blk_cnt as u64, 0u16);
+        fill_byte_range(card_raw, entry_off, MC_DIR_ENTRY_BYTES, 0xFFu8);
+        let next_dir_cnt: u16 = read_be16(@$card_raw, dir_base +% 0x1FFAu64) +% 1u16;
+        write_be16(card_raw, dir_base +% 0x1FFAu64, next_dir_cnt);
+        update_dir_block_checksums(card_raw, dir_blk);
+        let backup_dir_blk: u64 = match dir_blk == 1u64 {
+            true -> 2u64,
+            false -> 1u64
+        };
+        copy_within_slice(card_raw, backup_dir_blk *% MC_BLOCK_BYTES, dir_base, MC_BLOCK_BYTES);
+
+        let fat_base: u64 = fat_blk *% MC_BLOCK_BYTES;
+        let cur_free: u16 = read_be16(@$card_raw, fat_base +% 6u64);
+        let next_fat_cnt: u16 = read_be16(@$card_raw, fat_base +% 4u64) +% 1u16;
+        write_be16(card_raw, fat_base +% 4u64, next_fat_cnt);
+        write_be16(card_raw, fat_base +% 6u64, cur_free +% freed);
+        update_fat_block_checksums(card_raw, fat_blk);
+        let backup_fat_blk: u64 = match fat_blk == 3u64 {
+            true -> 4u64,
+            false -> 3u64
+        };
+        copy_within_slice(card_raw, backup_fat_blk *% MC_BLOCK_BYTES, fat_base, MC_BLOCK_BYTES);
+        true
+    }
+
+    machine free_chain(
+        card_raw: @mutable [u8],
+        fat_blk: u64,
+        total_blocks: u64,
+        cur_blk: u16,
+        remaining: u64,
+        freed: u16
+    ) -> u16
+        terminates by remaining
+        reaches none
+    {
+        let valid_cur: bool8 = (remaining > 0u64) && ((cur_blk as u64) >= MC_SYSTEM_BLOCKS) && ((cur_blk as u64) < total_blocks);
+        transition valid_cur {
+            false -> freed,
+            true -> free_one(card_raw, fat_blk, total_blocks, cur_blk, remaining, freed)
+        }
+    }
+
+    machine free_one(
+        card_raw: @mutable [u8],
+        fat_blk: u64,
+        total_blocks: u64,
+        cur_blk: u16,
+        remaining: u64,
+        freed: u16
+    ) -> u16
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let next_blk: u16 = read_fat_next(@$card_raw, fat_blk, cur_blk);
+        write_fat_next(card_raw, fat_blk, cur_blk, MC_FAT_FREE);
+        let is_end: bool8 = (next_blk == MC_FAT_EOF) || (next_blk == MC_FAT_FREE);
+        transition is_end {
+            true -> freed +% 1u16,
+            false -> free_chain(card_raw, fat_blk, total_blocks, next_blk, remaining - 1u64, freed +% 1u16)
+        }
+    }
+}

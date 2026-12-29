@@ -1,0 +1,1055 @@
+// Dolphin RVZ v1 / WIA v1 container parser and chunk decompressor -- entry point.
+//
+// Implements Dolphin's `WiaAndRvz.md` / `WIABlob` specification:
+//   - `wia_file_head_t` (0x48 bytes) with SHA-1 verification
+//   - `wia_disc_t` (0xDC bytes) including embedded 0x80-byte disc header
+//   - `wia_raw_data_t` (0x18 bytes) and `rvz_group_t` (0x0C bytes) / `wia_group_t` (0x08 bytes)
+//   - Table & chunk decompression via None (0), Purge (1), and pure-Omega Zstandard (5)
+//   - Delegates SHA-1, Lagged Fibonacci PRNG (`k=521, j=32`), RVZ packing, and WIA Purge
+//     to `rvz/lfg.omg` while preserving all public container & LFG entry points here.
+//
+// All routines are statically crash-free (`reaches none`).
+
+use iso.omg;
+use zstd.omg;
+use rvz/lfg.omg;
+
+public const WIA_MAGIC: u32 = 0x5749_4101u32;
+public const RVZ_MAGIC: u32 = 0x5256_5A01u32;
+
+public const WIA_HEADER_1_SIZE: u64 = 0x48u64;
+public const WIA_HEADER_2_MIN_SIZE: u64 = 0xD5u64;
+public const WIA_HEADER_2_FULL_SIZE: u64 = 0xDCu64;
+public const WIA_DISC_HEADER_SIZE: u64 = 0x80u64;
+public const WIA_RAW_DATA_ENTRY_SIZE: u64 = 0x18u64;
+public const WIA_GROUP_ENTRY_SIZE: u64 = 0x08u64;
+public const RVZ_GROUP_ENTRY_SIZE: u64 = 0x0Cu64;
+public const WIA_SECTOR_SIZE: u64 = 0x8000u64;
+public const WIA_GROUP_TOTAL_SIZE: u64 = 0x0020_0000u64;
+
+public const LFG_SEED_WORDS: u64 = 17u64;
+public const LFG_SEED_BYTES: u64 = 68u64;
+public const LFG_K: u64 = 521u64;
+public const LFG_J: u64 = 32u64;
+public const LFG_BLOCK_BYTES: u64 = 2084u64;
+
+public data WiaCompressionType [copy] {
+    case None;
+    case Purge;
+    case Bzip2;
+    case Lzma;
+    case Lzma2;
+    case Zstd;
+}
+
+public data WiaFileHeader [copy] {
+    is_rvz: bool8;
+    magic: u32;
+    version: u32;
+    version_compatible: u32;
+    header_2_size: u32;
+    header_2_hash: [u8; 20];
+    iso_file_size: u64;
+    wia_file_size: u64;
+    header_1_hash: [u8; 20];
+}
+
+public data WiaDiscHeader [copy] {
+    disc_type: u32;
+    compression: WiaCompressionType;
+    compression_level: i32;
+    chunk_size: u32;
+    disc_header: [u8; 128];
+    number_of_partition_entries: u32;
+    partition_entry_size: u32;
+    partition_entries_offset: u64;
+    partition_entries_hash: [u8; 20];
+    number_of_raw_data_entries: u32;
+    raw_data_entries_offset: u64;
+    raw_data_entries_size: u32;
+    number_of_group_entries: u32;
+    group_entries_offset: u64;
+    group_entries_size: u32;
+    compressor_data_size: u8;
+    compressor_data: [u8; 7];
+}
+
+public data WiaRawDataEntry [copy] {
+    data_offset: u64;
+    data_size: u64;
+    group_index: u32;
+    number_of_groups: u32;
+}
+
+public data RvzGroupEntry [copy] {
+    data_file_offset: u64;
+    data_size: u32;
+    is_compressed: bool8;
+    rvz_packed_size: u32;
+}
+
+public data RvzHeader1Result [copy] {
+    case Ok(header: WiaFileHeader);
+    case TruncatedHeader;
+    case InvalidMagic(found_magic: u32);
+    case UnsupportedVersion;
+    case InvalidHeader2Size;
+    case HashMismatch;
+}
+
+public data RvzHeader2Result [copy] {
+    case Ok(header: WiaDiscHeader);
+    case TruncatedHeader;
+    case InvalidCompression(raw_code: u32);
+    case InvalidChunkSize(chunk_size: u32);
+    case InvalidCompressorData;
+    case HashMismatch;
+}
+
+public data RvzError [copy] {
+    case TruncatedInput;
+    case OutputBufferTooSmall;
+    case ScratchBufferTooSmall;
+    case UnsupportedCompression;
+    case ZstdFailed(kind: |zstd|::ZstdError);
+    case CorruptPurgeStream;
+    case PurgeHashMismatch;
+    case CorruptRvzPacking;
+    case SizeMismatch;
+    case OffsetOutOfRange;
+    case MissingGroupEntry;
+}
+
+public data RvzDecodeResult [copy] {
+    case Ok(bytes_written: u64);
+    case Error(kind: RvzError);
+}
+
+public data RvzChunkLocation [copy] {
+    case InDiscHeader(header_offset: u64, available_bytes: u64);
+    case InGroupChunk(group: RvzGroupEntry, group_offset_in_data: u64, offset_in_chunk: u64, chunk_decompressed_size: u64, available_bytes: u64);
+    case OutOfRange;
+}
+
+public data RvzLfgState = |lfg|::RvzLfgState;
+
+public machine create_lfg_state(
+) -> RvzLfgState
+    reaches none
+{
+    |lfg|::create_lfg_state()
+}
+
+public machine sha1_digest(
+    input: @[u8]
+) -> [u8; 20]
+    reaches none
+{
+    |lfg|::sha1_digest(input)
+}
+
+public machine lfg_set_seed(
+    state: @mutable RvzLfgState,
+    seed_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    |lfg|::lfg_set_seed(state, seed_bytes)
+}
+
+public machine lfg_forward_bytes(
+    state: @mutable RvzLfgState,
+    byte_count: u64
+)
+    reaches none
+{
+    |lfg|::lfg_forward_bytes(state, byte_count);
+}
+
+public machine lfg_fill_bytes(
+    state: @mutable RvzLfgState,
+    destination: @mutable [u8],
+    dst_offset: u64,
+    byte_count: u64
+)
+    requires byte_count <= destination.length && dst_offset <= destination.length - byte_count
+    reaches none
+{
+    |lfg|::lfg_fill_bytes(state, destination, dst_offset, byte_count);
+}
+
+machine map_lfg_decode_result(
+    res: |lfg|::RvzLfgDecodeResult
+) -> RvzDecodeResult
+    reaches none
+{
+    transition res {
+        |lfg|::RvzLfgDecodeResult::Ok { bytes_written } -> RvzDecodeResult::Ok { bytes_written: bytes_written },
+        |lfg|::RvzLfgDecodeResult::Error { kind } -> map_lfg_error(kind)
+    }
+
+    machine map_lfg_error(
+        kind: |lfg|::RvzLfgError
+    ) -> RvzDecodeResult
+        reaches none
+    {
+        transition kind {
+            |lfg|::RvzLfgError::OutputBufferTooSmall -> RvzDecodeResult::Error { kind: RvzError::OutputBufferTooSmall },
+            |lfg|::RvzLfgError::CorruptPurgeStream -> RvzDecodeResult::Error { kind: RvzError::CorruptPurgeStream },
+            |lfg|::RvzLfgError::PurgeHashMismatch -> RvzDecodeResult::Error { kind: RvzError::PurgeHashMismatch },
+            |lfg|::RvzLfgError::CorruptRvzPacking -> RvzDecodeResult::Error { kind: RvzError::CorruptRvzPacking },
+            |lfg|::RvzLfgError::SizeMismatch -> RvzDecodeResult::Error { kind: RvzError::SizeMismatch }
+        }
+    }
+}
+
+public machine rvz_unpack_chunk(
+    packed: @[u8],
+    data_offset: u64,
+    output: @mutable [u8],
+    expected_size: u64
+) -> RvzDecodeResult
+    reaches none
+{
+    let res: |lfg|::RvzLfgDecodeResult = |lfg|::rvz_unpack_chunk(packed, data_offset, output, expected_size);
+    map_lfg_decode_result(res)
+}
+
+public machine wia_decompress_purge(
+    input: @[u8],
+    output: @mutable [u8],
+    expected_size: u64,
+    verify_hash: bool8
+) -> RvzDecodeResult
+    reaches none
+{
+    let res: |lfg|::RvzLfgDecodeResult = |lfg|::wia_decompress_purge(input, output, expected_size, verify_hash);
+    map_lfg_decode_result(res)
+}
+
+machine u32_bits_to_i32(
+    raw: u32
+) -> i32
+    reaches none
+{
+    transition raw < 0x8000_0000u32 {
+        true -> raw as i32,
+        false -> (-2147483647i32 -% 1i32) +% ((raw - 0x8000_0000u32) as i32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header 1 (`wia_file_head_t`) & Header 2 (`wia_disc_t`) parsers
+// ---------------------------------------------------------------------------
+
+public machine parse_rvz_header_1(
+    bytes: @[u8],
+    verify_sha1: bool8
+) -> RvzHeader1Result
+    reaches none
+{
+    transition bytes.length >= WIA_HEADER_1_SIZE {
+        false -> RvzHeader1Result::TruncatedHeader,
+        true -> inspect_magic(bytes, verify_sha1)
+    }
+
+    machine inspect_magic(
+        bytes: @[u8],
+        verify_sha1: bool8
+    ) -> RvzHeader1Result
+        requires bytes.length >= WIA_HEADER_1_SIZE
+        reaches none
+    {
+        let magic: u32 = |iso|::read_be_u32(bytes, 0u64);
+        let is_rvz: bool8 = magic == RVZ_MAGIC;
+        let is_wia: bool8 = magic == WIA_MAGIC;
+        transition is_rvz || is_wia {
+            false -> RvzHeader1Result::InvalidMagic { found_magic: magic },
+            true -> check_version(bytes, magic, is_rvz, verify_sha1)
+        }
+    }
+
+    machine check_version(
+        bytes: @[u8],
+        magic: u32,
+        is_rvz: bool8,
+        verify_sha1: bool8
+    ) -> RvzHeader1Result
+        requires bytes.length >= WIA_HEADER_1_SIZE
+        reaches none
+    {
+        let version: u32 = |iso|::read_be_u32(bytes, 4u64);
+        let version_compatible: u32 = |iso|::read_be_u32(bytes, 8u64);
+        let reader_version: u32 = 0x0100_0000u32;
+        let min_read_compat: u32 = match is_rvz {
+            true -> 0x0003_0000u32,
+            false -> 0x0008_0000u32
+        };
+        let version_ok: bool8 = (reader_version >= version_compatible) && (version >= min_read_compat);
+        transition version_ok {
+            false -> RvzHeader1Result::UnsupportedVersion,
+            true -> check_header2_size(bytes, magic, is_rvz, version, version_compatible, verify_sha1)
+        }
+    }
+
+    machine check_header2_size(
+        bytes: @[u8],
+        magic: u32,
+        is_rvz: bool8,
+        version: u32,
+        version_compatible: u32,
+        verify_sha1: bool8
+    ) -> RvzHeader1Result
+        requires bytes.length >= WIA_HEADER_1_SIZE
+        reaches none
+    {
+        let header_2_size: u32 = |iso|::read_be_u32(bytes, 12u64);
+        transition (header_2_size as u64) >= WIA_HEADER_2_MIN_SIZE {
+            false -> RvzHeader1Result::InvalidHeader2Size,
+            true -> verify_and_build(bytes, magic, is_rvz, version, version_compatible, header_2_size, verify_sha1)
+        }
+    }
+
+    machine verify_and_build(
+        bytes: @[u8],
+        magic: u32,
+        is_rvz: bool8,
+        version: u32,
+        version_compatible: u32,
+        header_2_size: u32,
+        verify_sha1: bool8
+    ) -> RvzHeader1Result
+        requires bytes.length >= WIA_HEADER_1_SIZE
+        reaches none
+    {
+        let header_2_hash: [u8; 20] = |lfg|::copy_digest20(bytes, 16u64);
+        let iso_file_size: u64 = |iso|::read_be_u64(bytes, 36u64);
+        let wia_file_size: u64 = |iso|::read_be_u64(bytes, 44u64);
+        let header_1_hash: [u8; 20] = |lfg|::copy_digest20(bytes, 52u64);
+        let actual_hash: [u8; 20] = sha1_digest(@bytes[0..52]);
+        let hash_ok: bool8 = !verify_sha1 || |lfg|::digests_equal(@header_1_hash, @actual_hash);
+        transition hash_ok {
+            false -> RvzHeader1Result::HashMismatch,
+            true ->
+                RvzHeader1Result::Ok {
+                    header: WiaFileHeader {
+                        is_rvz: is_rvz,
+                        magic: magic,
+                        version: version,
+                        version_compatible: version_compatible,
+                        header_2_size: header_2_size,
+                        header_2_hash: header_2_hash,
+                        iso_file_size: iso_file_size,
+                        wia_file_size: wia_file_size,
+                        header_1_hash: header_1_hash
+                    }
+                }
+        }
+    }
+}
+
+public machine parse_rvz_header_2(
+    header_1: @WiaFileHeader,
+    header_2_bytes: @[u8],
+    verify_sha1: bool8
+) -> RvzHeader2Result
+    reaches none
+{
+    let expected_size: u64 = header_1.header_2_size as u64;
+    let size_ok: bool8 = (expected_size >= WIA_HEADER_2_MIN_SIZE) && (header_2_bytes.length >= expected_size);
+    transition size_ok {
+        false -> RvzHeader2Result::TruncatedHeader,
+        true -> check_hash(header_1, @header_2_bytes[0..expected_size], verify_sha1)
+    }
+
+    machine check_hash(
+        header_1: @WiaFileHeader,
+        slice: @[u8],
+        verify_sha1: bool8
+    ) -> RvzHeader2Result
+        requires slice.length >= WIA_HEADER_2_MIN_SIZE
+        reaches none
+    {
+        let actual_hash: [u8; 20] = sha1_digest(slice);
+        let hash_ok: bool8 = !verify_sha1 || |lfg|::digests_equal(@header_1.header_2_hash, @actual_hash);
+        transition hash_ok {
+            false -> RvzHeader2Result::HashMismatch,
+            true -> decode_header_2(header_1, slice)
+        }
+    }
+
+    machine decode_header_2(
+        header_1: @WiaFileHeader,
+        slice: @[u8]
+    ) -> RvzHeader2Result
+        requires slice.length >= WIA_HEADER_2_MIN_SIZE
+        reaches none
+    {
+        let disc_type: u32 = |iso|::read_be_u32(slice, 0x00u64);
+        let raw_comp: u32 = |iso|::read_be_u32(slice, 0x04u64);
+        let comp_level: i32 = u32_bits_to_i32(|iso|::read_be_u32(slice, 0x08u64));
+        let chunk_size: u32 = |iso|::read_be_u32(slice, 0x0Cu64);
+        let comp_valid: bool8 = match header_1.is_rvz {
+            true -> (raw_comp <= 5u32) && (raw_comp != 1u32),
+            false -> raw_comp <= 4u32
+        };
+        transition comp_valid {
+            false -> RvzHeader2Result::InvalidCompression { raw_code: raw_comp },
+            true -> validate_chunk_and_build(header_1, slice, disc_type, raw_comp, comp_level, chunk_size)
+        }
+    }
+
+    machine validate_chunk_and_build(
+        header_1: @WiaFileHeader,
+        slice: @[u8],
+        disc_type: u32,
+        raw_comp: u32,
+        comp_level: i32,
+        chunk_size: u32
+    ) -> RvzHeader2Result
+        requires slice.length >= WIA_HEADER_2_MIN_SIZE
+        reaches none
+    {
+        let is_pow2: bool8 = (chunk_size > 0u32) && ((chunk_size & (chunk_size - 1u32)) == 0u32);
+        let rvz_small_ok: bool8 = header_1.is_rvz && (chunk_size >= 0x8000u32) && is_pow2;
+        let group_mult_ok: bool8 = (chunk_size > 0u32) && (((chunk_size as u64) % WIA_GROUP_TOTAL_SIZE) == 0u64);
+        transition rvz_small_ok || group_mult_ok {
+            false -> RvzHeader2Result::InvalidChunkSize { chunk_size: chunk_size },
+            true -> validate_compressor_data(slice, disc_type, raw_comp, comp_level, chunk_size)
+        }
+    }
+
+    machine validate_compressor_data(
+        slice: @[u8],
+        disc_type: u32,
+        raw_comp: u32,
+        comp_level: i32,
+        chunk_size: u32
+    ) -> RvzHeader2Result
+        requires slice.length >= WIA_HEADER_2_MIN_SIZE
+        reaches none
+    {
+        let comp_data_size: u8 = slice[0xD4u64];
+        let comp_size_u64: u64 = comp_data_size as u64;
+        let data_ok: bool8 = (comp_size_u64 <= 7u64) && ((WIA_HEADER_2_MIN_SIZE + comp_size_u64) <= slice.length);
+        transition data_ok {
+            false -> RvzHeader2Result::InvalidCompressorData,
+            true -> build_disc_header(slice, disc_type, raw_comp, comp_level, chunk_size, comp_data_size)
+        }
+    }
+
+    machine build_disc_header(
+        slice: @[u8],
+        disc_type: u32,
+        raw_comp: u32,
+        comp_level: i32,
+        chunk_size: u32,
+        comp_data_size: u8
+    ) -> RvzHeader2Result
+        requires slice.length >= WIA_HEADER_2_MIN_SIZE
+        reaches none
+    {
+        let compression: WiaCompressionType = match raw_comp {
+            0u32 -> WiaCompressionType::None,
+            1u32 -> WiaCompressionType::Purge,
+            2u32 -> WiaCompressionType::Bzip2,
+            3u32 -> WiaCompressionType::Lzma,
+            4u32 -> WiaCompressionType::Lzma2,
+            _ -> WiaCompressionType::Zstd
+        };
+        mutable disc_header: [u8; 128];
+        copy_dhead(slice, @mutable disc_header, 0u64);
+        let part_hash: [u8; 20] = |lfg|::copy_digest20(slice, 0xA0u64);
+        mutable comp_data: [u8; 7];
+        copy_comp_data(slice, comp_data_size as u64, @mutable comp_data, 0u64);
+
+        RvzHeader2Result::Ok {
+            header: WiaDiscHeader {
+                disc_type: disc_type,
+                compression: compression,
+                compression_level: comp_level,
+                chunk_size: chunk_size,
+                disc_header: disc_header,
+                number_of_partition_entries: |iso|::read_be_u32(slice, 0x90u64),
+                partition_entry_size: |iso|::read_be_u32(slice, 0x94u64),
+                partition_entries_offset: |iso|::read_be_u64(slice, 0x98u64),
+                partition_entries_hash: part_hash,
+                number_of_raw_data_entries: |iso|::read_be_u32(slice, 0xB4u64),
+                raw_data_entries_offset: |iso|::read_be_u64(slice, 0xB8u64),
+                raw_data_entries_size: |iso|::read_be_u32(slice, 0xC0u64),
+                number_of_group_entries: |iso|::read_be_u32(slice, 0xC4u64),
+                group_entries_offset: |iso|::read_be_u64(slice, 0xC8u64),
+                group_entries_size: |iso|::read_be_u32(slice, 0xD0u64),
+                compressor_data_size: comp_data_size,
+                compressor_data: comp_data
+            }
+        }
+    }
+
+    machine copy_dhead(
+        slice: @[u8],
+        destination: @mutable [u8; 128],
+        index: u64
+    )
+        requires slice.length >= WIA_HEADER_2_MIN_SIZE && index <= 128u64
+        terminates by 128u64 - index
+        reaches none
+    {
+        transition index < 128u64 {
+            false -> {},
+            true -> copy_dhead_one(slice, destination, index)
+        }
+    }
+
+    machine copy_dhead_one(
+        slice: @[u8],
+        destination: @mutable [u8; 128],
+        index: u64
+    )
+        requires slice.length >= WIA_HEADER_2_MIN_SIZE && index < 128u64
+        terminates by 128u64 - index
+        reaches none
+    {
+        destination[index] = slice[0x10u64 + index];
+        copy_dhead(slice, destination, index + 1u64);
+    }
+
+    machine copy_comp_data(
+        slice: @[u8],
+        count: u64,
+        destination: @mutable [u8; 7],
+        index: u64
+    )
+        requires index <= 7u64
+        terminates by 7u64 - index
+        reaches none
+    {
+        transition (index < 7u64) && (index < count) {
+            false -> {},
+            true -> copy_comp_one(slice, count, destination, index)
+        }
+    }
+
+    machine copy_comp_one(
+        slice: @[u8],
+        count: u64,
+        destination: @mutable [u8; 7],
+        index: u64
+    )
+        requires index < 7u64
+        terminates by 7u64 - index
+        reaches none
+    {
+        let src_offset: u64 = 0xD5u64 + index;
+        let value: u8 = load_safe(slice, src_offset);
+        destination[index] = value;
+        copy_comp_data(slice, count, destination, index + 1u64);
+    }
+
+    machine load_safe(
+        slice: @[u8],
+        offset: u64
+    ) -> u8
+        reaches none
+    {
+        transition offset < slice.length {
+            false -> 0u8,
+            true -> get_byte(slice, offset)
+        }
+
+        machine get_byte(
+            slice: @[u8],
+            offset: u64
+        ) -> u8
+            requires offset < slice.length
+            reaches none
+        {
+            slice[offset]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GameCube / Wii Lagged Fibonacci PRNG (k = 521, j = 32, f = xor)
+// ---------------------------------------------------------------------------
+
+public machine rvz_decompress_payload(
+    compressed: @[u8],
+    compression: WiaCompressionType,
+    expected_size: u64,
+    output: @mutable [u8],
+    literals_scratch: @mutable [u8],
+    zstd_state: @mutable |zstd|::ZstdDecoderState
+) -> RvzDecodeResult
+    reaches none
+{
+    transition expected_size <= output.length {
+        false -> RvzDecodeResult::Error { kind: RvzError::OutputBufferTooSmall },
+        true -> dispatch_codec(compressed, compression, expected_size, output, literals_scratch, zstd_state)
+    }
+
+    machine dispatch_codec(
+        compressed: @[u8],
+        compression: WiaCompressionType,
+        expected_size: u64,
+        output: @mutable [u8],
+        literals_scratch: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> RvzDecodeResult
+        requires expected_size <= output.length
+        reaches none
+    {
+        transition compression {
+            WiaCompressionType::None -> decode_none(compressed, expected_size, output),
+            WiaCompressionType::Purge -> wia_decompress_purge(compressed, output, expected_size, true),
+            WiaCompressionType::Zstd -> decode_zstd(compressed, expected_size, output, literals_scratch, zstd_state),
+            _ -> RvzDecodeResult::Error { kind: RvzError::UnsupportedCompression }
+        }
+    }
+
+    machine decode_none(
+        compressed: @[u8],
+        expected_size: u64,
+        output: @mutable [u8]
+    ) -> RvzDecodeResult
+        requires expected_size <= output.length
+        reaches none
+    {
+        transition compressed.length == expected_size {
+            false -> RvzDecodeResult::Error { kind: RvzError::SizeMismatch },
+            true -> copy_none(compressed, expected_size, output)
+        }
+    }
+
+    machine copy_none(
+        compressed: @[u8],
+        expected_size: u64,
+        output: @mutable [u8]
+    ) -> RvzDecodeResult
+        requires compressed.length == expected_size && expected_size <= output.length
+        reaches none
+    {
+        |lfg|::copy_slice_bounded(compressed, 0u64, output, 0u64, expected_size);
+        RvzDecodeResult::Ok { bytes_written: expected_size }
+    }
+
+    machine decode_zstd(
+        compressed: @[u8],
+        expected_size: u64,
+        output: @mutable [u8],
+        literals_scratch: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> RvzDecodeResult
+        requires expected_size <= output.length
+        reaches none
+    {
+        let res: |zstd|::ZstdDecompressResult = |zstd|::zstd_decompress_frame(compressed, @mutable output[0..expected_size], literals_scratch, zstd_state);
+        transition res {
+            |zstd|::ZstdDecompressResult::Error { kind } -> RvzDecodeResult::Error { kind: RvzError::ZstdFailed { kind: kind } },
+            |zstd|::ZstdDecompressResult::Ok { bytes_written,.. } -> verify_zstd_size(bytes_written, expected_size)
+        }
+    }
+
+    machine verify_zstd_size(
+        bytes_written: u64,
+        expected_size: u64
+    ) -> RvzDecodeResult
+        reaches none
+    {
+        transition bytes_written == expected_size {
+            false -> RvzDecodeResult::Error { kind: RvzError::SizeMismatch },
+            true -> RvzDecodeResult::Ok { bytes_written: bytes_written }
+        }
+    }
+}
+
+public machine rvz_read_raw_data_entry(
+    raw_entries_bytes: @[u8],
+    entry_index: u32
+) -> WiaRawDataEntry
+    reaches none
+{
+    let byte_offset: u64 = (entry_index as u64) *% WIA_RAW_DATA_ENTRY_SIZE;
+    let valid: bool8 = (raw_entries_bytes.length >= WIA_RAW_DATA_ENTRY_SIZE) && (byte_offset <= raw_entries_bytes.length - WIA_RAW_DATA_ENTRY_SIZE);
+    transition valid {
+        false -> WiaRawDataEntry {
+                data_offset: 0u64,
+                data_size: 0u64,
+                group_index: 0u32,
+                number_of_groups: 0u32
+            },
+        true -> decode_raw_entry(raw_entries_bytes, byte_offset)
+    }
+
+    machine decode_raw_entry(
+        raw_entries_bytes: @[u8],
+        byte_offset: u64
+    ) -> WiaRawDataEntry
+        requires raw_entries_bytes.length >= WIA_RAW_DATA_ENTRY_SIZE && byte_offset <= raw_entries_bytes.length - WIA_RAW_DATA_ENTRY_SIZE
+        reaches none
+    {
+        WiaRawDataEntry {
+            data_offset: |iso|::read_be_u64(raw_entries_bytes, byte_offset),
+            data_size: |iso|::read_be_u64(raw_entries_bytes, byte_offset + 8u64),
+            group_index: |iso|::read_be_u32(raw_entries_bytes, byte_offset + 16u64),
+            number_of_groups: |iso|::read_be_u32(raw_entries_bytes, byte_offset + 20u64)
+        }
+    }
+}
+
+public machine rvz_read_group_entry(
+    group_entries_bytes: @[u8],
+    is_rvz: bool8,
+    group_index: u32
+) -> RvzGroupEntry
+    reaches none
+{
+    let entry_size: u64 = match is_rvz {
+        true -> RVZ_GROUP_ENTRY_SIZE,
+        false -> WIA_GROUP_ENTRY_SIZE
+    };
+    let byte_offset: u64 = (group_index as u64) *% entry_size;
+    let valid: bool8 = (group_entries_bytes.length >= entry_size) && (byte_offset <= group_entries_bytes.length - entry_size);
+    transition valid {
+        false -> RvzGroupEntry {
+                data_file_offset: 0u64,
+                data_size: 0u32,
+                is_compressed: false,
+                rvz_packed_size: 0u32
+            },
+        true -> decode_group(group_entries_bytes, is_rvz, byte_offset)
+    }
+
+    machine decode_group(
+        group_entries_bytes: @[u8],
+        is_rvz: bool8,
+        byte_offset: u64
+    ) -> RvzGroupEntry
+        reaches none
+    {
+        let off4: u64 = |iso|::read_be_u32(group_entries_bytes, byte_offset) as u64;
+        let raw_size: u32 = |iso|::read_be_u32(group_entries_bytes, byte_offset +% 4u64);
+        let is_compressed: bool8 = match is_rvz {
+            true -> (raw_size & 0x8000_0000u32) != 0u32,
+            false -> true
+        };
+        let clean_size: u32 = match is_rvz {
+            true -> raw_size & 0x7FFF_FFFFu32,
+            false -> raw_size
+        };
+        let packed_size: u32 = match is_rvz {
+            true -> |iso|::read_be_u32(group_entries_bytes, byte_offset +% 8u64),
+            false -> 0u32
+        };
+        RvzGroupEntry {
+            data_file_offset: off4 <<% 2u64,
+            data_size: clean_size,
+            is_compressed: is_compressed,
+            rvz_packed_size: packed_size
+        }
+    }
+}
+
+public machine rvz_locate_raw_chunk(
+    file_header: @WiaFileHeader,
+    disc_header: @WiaDiscHeader,
+    raw_entries_bytes: @[u8],
+    group_entries_bytes: @[u8],
+    disc_offset: u64
+) -> RvzChunkLocation
+    reaches none
+{
+    transition disc_offset < file_header.iso_file_size {
+        false -> RvzChunkLocation::OutOfRange,
+        true -> check_embedded_header(file_header, disc_header, raw_entries_bytes, group_entries_bytes, disc_offset)
+    }
+
+    machine check_embedded_header(
+        file_header: @WiaFileHeader,
+        disc_header: @WiaDiscHeader,
+        raw_entries_bytes: @[u8],
+        group_entries_bytes: @[u8],
+        disc_offset: u64
+    ) -> RvzChunkLocation
+        reaches none
+    {
+        transition disc_offset < WIA_DISC_HEADER_SIZE {
+            true -> RvzChunkLocation::InDiscHeader {
+                    header_offset: disc_offset,
+                    available_bytes: WIA_DISC_HEADER_SIZE - disc_offset
+                },
+            false -> search_raw_entries(file_header, disc_header, raw_entries_bytes, group_entries_bytes, disc_offset, 0u32)
+        }
+    }
+
+    machine search_raw_entries(
+        file_header: @WiaFileHeader,
+        disc_header: @WiaDiscHeader,
+        raw_entries_bytes: @[u8],
+        group_entries_bytes: @[u8],
+        disc_offset: u64,
+        entry_index: u32
+    ) -> RvzChunkLocation
+        requires entry_index <= disc_header.number_of_raw_data_entries
+        terminates by disc_header.number_of_raw_data_entries - entry_index
+        reaches none
+    {
+        transition entry_index < disc_header.number_of_raw_data_entries {
+            false -> RvzChunkLocation::OutOfRange,
+            true -> inspect_raw_entry(file_header, disc_header, raw_entries_bytes, group_entries_bytes, disc_offset, entry_index)
+        }
+    }
+
+    machine inspect_raw_entry(
+        file_header: @WiaFileHeader,
+        disc_header: @WiaDiscHeader,
+        raw_entries_bytes: @[u8],
+        group_entries_bytes: @[u8],
+        disc_offset: u64,
+        entry_index: u32
+    ) -> RvzChunkLocation
+        requires entry_index < disc_header.number_of_raw_data_entries
+        terminates by disc_header.number_of_raw_data_entries - entry_index
+        reaches none
+    {
+        let raw_entry: WiaRawDataEntry = rvz_read_raw_data_entry(raw_entries_bytes, entry_index);
+        let entry_end: u64 = raw_entry.data_offset +% raw_entry.data_size;
+        let matches: bool8 = (raw_entry.data_size > 0u64) && (entry_end >= raw_entry.data_offset) && (disc_offset >= raw_entry.data_offset) && (disc_offset < entry_end);
+        transition matches {
+            false -> search_raw_entries(file_header, disc_header, raw_entries_bytes, group_entries_bytes, disc_offset, entry_index + 1u32),
+            true -> compute_chunk_location(file_header, disc_header, raw_entry, group_entries_bytes, disc_offset)
+        }
+    }
+
+    machine compute_chunk_location(
+        file_header: @WiaFileHeader,
+        disc_header: @WiaDiscHeader,
+        raw_entry: WiaRawDataEntry,
+        group_entries_bytes: @[u8],
+        disc_offset: u64
+    ) -> RvzChunkLocation
+        reaches none
+    {
+        let chunk_size: u64 = disc_header.chunk_size as u64;
+        transition chunk_size > 0u64 {
+            false -> RvzChunkLocation::OutOfRange,
+            true -> resolve_group(file_header, disc_header, raw_entry, group_entries_bytes, disc_offset, chunk_size)
+        }
+    }
+
+    machine resolve_group(
+        file_header: @WiaFileHeader,
+        disc_header: @WiaDiscHeader,
+        raw_entry: WiaRawDataEntry,
+        group_entries_bytes: @[u8],
+        disc_offset: u64,
+        chunk_size: u64
+    ) -> RvzChunkLocation
+        requires chunk_size > 0u64
+        reaches none
+    {
+        // Per `WiaAndRvz.md` / `WIABlob.cpp`: round raw_data_off down to 32 KiB
+        // sector boundary and add skipped prefix to raw_data_size.
+        let skipped_data: u64 = raw_entry.data_offset % WIA_SECTOR_SIZE;
+        let aligned_offset: u64 = raw_entry.data_offset -% skipped_data;
+        let aligned_size: u64 = raw_entry.data_size +% skipped_data;
+        let relative_offset: u64 = disc_offset -% aligned_offset;
+        let local_group: u64 = relative_offset / chunk_size;
+        let total_group: u64 = (raw_entry.group_index as u64) +% local_group;
+        let group_valid: bool8 = (aligned_offset <= disc_offset) && (local_group < (raw_entry.number_of_groups as u64)) && (total_group < (disc_header.number_of_group_entries as u64))
+            && (total_group <= 0xFFFF_FFFFu64);
+        transition group_valid {
+            false -> RvzChunkLocation::OutOfRange,
+            true -> finish_location(file_header, group_entries_bytes, aligned_size, relative_offset, local_group, total_group, chunk_size)
+        }
+    }
+
+    machine finish_location(
+        file_header: @WiaFileHeader,
+        group_entries_bytes: @[u8],
+        aligned_size: u64,
+        relative_offset: u64,
+        local_group: u64,
+        total_group: u64,
+        chunk_size: u64
+    ) -> RvzChunkLocation
+        requires total_group <= 0xFFFF_FFFFu64
+        reaches none
+    {
+        let group_offset_in_data: u64 = local_group *% chunk_size;
+        let offset_in_chunk: u64 = relative_offset -% group_offset_in_data;
+        let remaining_in_entry: u64 = aligned_size -% group_offset_in_data;
+        let chunk_decompressed_size: u64 = match chunk_size < remaining_in_entry {
+            true -> chunk_size,
+            false -> remaining_in_entry
+        };
+        let available_bytes: u64 = chunk_decompressed_size -% offset_in_chunk;
+        let group: RvzGroupEntry = rvz_read_group_entry(group_entries_bytes, file_header.is_rvz, total_group as u32);
+        RvzChunkLocation::InGroupChunk {
+            group: group,
+            group_offset_in_data: group_offset_in_data,
+            offset_in_chunk: offset_in_chunk,
+            chunk_decompressed_size: chunk_decompressed_size,
+            available_bytes: available_bytes
+        }
+    }
+}
+
+public machine rvz_decode_raw_chunk(
+    compressed_chunk: @[u8],
+    group: @RvzGroupEntry,
+    disc_compression: WiaCompressionType,
+    group_offset_in_data: u64,
+    chunk_decompressed_size: u64,
+    output: @mutable [u8],
+    packed_scratch: @mutable [u8],
+    literals_scratch: @mutable [u8],
+    zstd_state: @mutable |zstd|::ZstdDecoderState
+) -> RvzDecodeResult
+    reaches none
+{
+    transition chunk_decompressed_size <= output.length {
+        false -> RvzDecodeResult::Error { kind: RvzError::OutputBufferTooSmall },
+        true ->
+            dispatch_zero_or_data(
+                compressed_chunk,
+                group,
+                disc_compression,
+                group_offset_in_data,
+                chunk_decompressed_size,
+                output,
+                packed_scratch,
+                literals_scratch,
+                zstd_state
+            )
+    }
+
+    machine dispatch_zero_or_data(
+        compressed_chunk: @[u8],
+        group: @RvzGroupEntry,
+        disc_compression: WiaCompressionType,
+        group_offset_in_data: u64,
+        chunk_decompressed_size: u64,
+        output: @mutable [u8],
+        packed_scratch: @mutable [u8],
+        literals_scratch: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> RvzDecodeResult
+        requires chunk_decompressed_size <= output.length
+        reaches none
+    {
+        transition group.data_size == 0u32 {
+            true -> fill_zero_chunk(output, chunk_decompressed_size),
+            false ->
+                decode_nonzero_chunk(
+                    compressed_chunk,
+                    group,
+                    disc_compression,
+                    group_offset_in_data,
+                    chunk_decompressed_size,
+                    output,
+                    packed_scratch,
+                    literals_scratch,
+                    zstd_state
+                )
+        }
+    }
+
+    machine fill_zero_chunk(
+        output: @mutable [u8],
+        chunk_decompressed_size: u64
+    ) -> RvzDecodeResult
+        requires chunk_decompressed_size <= output.length
+        reaches none
+    {
+        |lfg|::zero_slice_bounded(output, 0u64, chunk_decompressed_size);
+        RvzDecodeResult::Ok { bytes_written: chunk_decompressed_size }
+    }
+
+    machine decode_nonzero_chunk(
+        compressed_chunk: @[u8],
+        group: @RvzGroupEntry,
+        disc_compression: WiaCompressionType,
+        group_offset_in_data: u64,
+        chunk_decompressed_size: u64,
+        output: @mutable [u8],
+        packed_scratch: @mutable [u8],
+        literals_scratch: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> RvzDecodeResult
+        requires chunk_decompressed_size <= output.length
+        reaches none
+    {
+        let effective_codec: WiaCompressionType = match group.is_compressed {
+            true -> disc_compression,
+            false -> WiaCompressionType::None
+        };
+        transition group.rvz_packed_size == 0u32 {
+            true -> rvz_decompress_payload(compressed_chunk, effective_codec, chunk_decompressed_size, output, literals_scratch, zstd_state),
+            false ->
+                decompress_then_unpack(
+                    compressed_chunk,
+                    effective_codec,
+                    group.rvz_packed_size as u64,
+                    group_offset_in_data,
+                    chunk_decompressed_size,
+                    output,
+                    packed_scratch,
+                    literals_scratch,
+                    zstd_state
+                )
+        }
+    }
+
+    machine decompress_then_unpack(
+        compressed_chunk: @[u8],
+        effective_codec: WiaCompressionType,
+        packed_size: u64,
+        group_offset_in_data: u64,
+        chunk_decompressed_size: u64,
+        output: @mutable [u8],
+        packed_scratch: @mutable [u8],
+        literals_scratch: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> RvzDecodeResult
+        requires chunk_decompressed_size <= output.length
+        reaches none
+    {
+        transition packed_size <= packed_scratch.length {
+            false -> RvzDecodeResult::Error { kind: RvzError::ScratchBufferTooSmall },
+            true ->
+                run_packed_pipeline(
+                    compressed_chunk,
+                    effective_codec,
+                    packed_size,
+                    group_offset_in_data,
+                    chunk_decompressed_size,
+                    output,
+                    packed_scratch,
+                    literals_scratch,
+                    zstd_state
+                )
+        }
+    }
+
+    machine run_packed_pipeline(
+        compressed_chunk: @[u8],
+        effective_codec: WiaCompressionType,
+        packed_size: u64,
+        group_offset_in_data: u64,
+        chunk_decompressed_size: u64,
+        output: @mutable [u8],
+        packed_scratch: @mutable [u8],
+        literals_scratch: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> RvzDecodeResult
+        requires packed_size <= packed_scratch.length && chunk_decompressed_size <= output.length
+        reaches none
+    {
+        let decomp_res: RvzDecodeResult = rvz_decompress_payload(compressed_chunk, effective_codec, packed_size, packed_scratch, literals_scratch, zstd_state);
+        transition decomp_res {
+            RvzDecodeResult::Error { kind } -> RvzDecodeResult::Error { kind: kind },
+            RvzDecodeResult::Ok { .. } -> rvz_unpack_chunk(@packed_scratch[0..packed_size], group_offset_in_data, output, chunk_decompressed_size)
+        }
+    }
+}
