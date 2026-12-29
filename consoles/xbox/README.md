@@ -193,7 +193,7 @@ After the initial SIZE check the scheduler copies one pixel per eligible guest r
 
 ### NV097 color clears
 
-[Clear commands](core/nv2a/clear.omg) support subchannel 0, a zero-origin surface, pitched single-sample A8R8G8B8 and linear local DMA. Bind the graphics object, select the color DMA handle with `0x194` and set clip dimensions, format, pitch and offset at `0x200` through `0x210`. Accepted format words are `0x118` and `0x128`. Depth and stencil writes remain unsupported.
+[Clear commands](core/nv2a/clear.omg) support subchannel 0, a zero-origin surface, pitched single-sample A8R8G8B8 and linear local DMA. Bind the graphics object, select the color DMA handle with `0x194` and set clip dimensions, format, pitch and offset at `0x200` through `0x210`. Accepted format words are `0x118` and `0x128`. Depth and stencil clears remain unsupported.
 
 The model takes 12-bit inclusive minima and maxima at `0x1D98` and `0x1D9C`, intersects the rectangle with the programmed surface and reads the clear color at `0x1D90`. CLEAR_SURFACE (`0x1D94`) selects red, green, blue and alpha independently with bits 4–7. Enabled channels replace the corresponding destination bytes. The complete clipped extent must fit the writable DMA object, physical RAM and caller backing before the first pixel changes. An entirely clipped rectangle consumes the method without a store. Inverted rectangles and unsupported operations stall with a diagnostic. The board holds CLEAR_SURFACE at the head and writes one pixel per eligible retirement. The timing and clip model still need physical Xbox validation.
 
@@ -211,9 +211,22 @@ The [hardware register definitions](https://github.com/xemu-project/xemu/blob/ma
 | `0x156C` SET_DIFFUSE_COLOR4UB or `0x194C` SET_VERTEX_DATA4UB slot 3 | Latch R, G, B, A in low-to-high byte order |
 | `0x1900` SET_VERTEX_DATA2S slot 0 | Signed X in low 16 bits and signed Y in high 16 bits, Z=0 and W=1. Emit a vertex with the latched diffuse color. |
 
-The synthetic pipeline assumes screen-space positions and direct diffuse output. It omits transforms, shader execution, combiner programming, culling, depth, texturing and blending. Integer pixel centers and top-left ownership follow the [Direct3D rasterization convention](https://learn.microsoft.com/en-us/windows/win32/direct3d9/rasterization-rules). Signed edge functions normalize winding. The model interpolates RGBA using integer barycentric weights and rounds each channel to nearest with ties up. Pixel rules, rounding and timing await hardware comparison.
+The synthetic pipeline assumes screen-space positions and direct diffuse output. It omits transforms, shader execution, combiner programming, culling, texturing and blending. Integer pixel centers and top-left ownership follow the [Direct3D rasterization convention](https://learn.microsoft.com/en-us/windows/win32/direct3d9/rasterization-rules). Signed edge functions normalize winding. The model interpolates RGBA using integer barycentric weights and rounds each channel to nearest with ties up. Pixel rules, rounding and timing await hardware comparison.
 
 The clipped bounding box must fit writable DMA, RAM and caller backing before the first sample. This conservative check includes uncovered corners. Degenerate and fully clipped primitives produce no stores. Each vertex completing a triangle holds the FIFO head for one eligible tick per bounding-box sample. Unsupported setup, incomplete groups at END and invalid targets retain the failing entry with a diagnostic. [Tests](tests/triangle.omg) check both windings, a shared diagonal, signed clipping, empty primitives, pitch padding and recovery after extending a short DMA object.
+
+### NV097 Z16 depth tests
+
+The [depth unit](core/nv2a/depth.omg) compares screen-space integer Z with a little-endian 16-bit value for each covered sample. Use a read/write linear DMA object at `SET_CONTEXT_DMA_ZETA` (`0x0198`), format `0x118`, byte pitch in the upper half of `0x020C` and a 28-bit byte offset at `0x0214`. The draw validates both planes against RAM and their DMA limits before the first sample. The depth range must be two-byte aligned and disjoint from the color range within the conservative clipped bounds. Changing the DMA limit can unblock a stalled vertex without resubmitting its XY pair.
+
+| Method | Supported values |
+| --- | --- |
+| `0x030C` SET_DEPTH_TEST_ENABLE | 0 bypasses both depth reads and writes. 1 enables comparison. |
+| `0x0354` SET_DEPTH_FUNC | `0x200` through `0x207` select NEVER, LESS, EQUAL, LEQUAL, GREATER, NOTEQUAL, GEQUAL and ALWAYS in order. Set explicitly before enabling a draw. |
+| `0x035C` SET_DEPTH_MASK | 1 writes passing depth values. 0 keeps the previous depth. Failed comparisons leave both planes untouched. |
+| `0x1980`, `0x1984` SET_VERTEX_DATA4S slot 0 | Two consecutive signed-short pairs, XY followed by ZW. The second word submits the vertex with the latched diffuse color. |
+
+The [nxdk method definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h), [xemu register fields](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L851-L870) and [xemu inline short handler](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2642-L2654) establish encodings. This model assumes already transformed coordinates, W=1 and nonnegative signed-short Z. XY-only vertices still supply Z=0. Interpolation uses the same integer weights and rounding as color. Z24S8, floating depth, perspective, negative Z, stencil, depth clears and hardware rounding validation remain open. The [depth guest](../../apps/xbox_probe/depth_guest.omg) establishes its first plane with ALWAYS, then draws an oppositely wound triangle using LESS.
 
 ### NV097 vertex arrays
 
