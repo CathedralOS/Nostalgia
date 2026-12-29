@@ -86,7 +86,7 @@ A successful load resets the CPU, counters and 16 KiB scratchpad. A rejected ima
 
 ## Optional startup services
 
-`run` always reports a syscall exception. Use `run_with_kernel(console, ram, budget)` from the start to enable a small [single-thread startup model](core/kernel.omg). Both entry points preserve a latched stop. Each accepted syscall consumes one attempt and one tick plus bus waits. Guest handler instructions have their own ordinary costs. The report counts retired CPU instructions in `retired` and completed calls separately in `services`. `last_service` records the last completed selector or zero if none.
+`run` always reports a syscall exception. Use `run_with_kernel(console, ram, budget)` from the start to enable [direct-entry services](core/kernel.omg). Both entry points preserve a latched stop. Each accepted syscall consumes one attempt and one tick plus bus waits. Guest handler instructions have their own ordinary costs. The report counts retired CPU instructions in `retired` and completed calls separately in `services`. `last_service` records the last completed selector or zero if none.
 
 Only plain `syscall` instructions outside delay slots can be handled. The selector is the low 32 bits of `v1`. Return values go into `v0`.
 
@@ -94,9 +94,9 @@ Only plain `syscall` instructions outside delay slots can be handled. The select
 - `0x3D SetupHeap` records the end pointer for the initial thread. A size of -1 selects the stack base. Fixed sizes select `a0 + a1` even if the nominal stack and heap ranges overlap. This call has no allocator or memory clearing side effects.
 - `0x3E EndOfHeap` returns the previously established limit.
 
-Thread and heap setup require low RAM addresses, 16-byte stack alignment and a nonzero word-aligned argument buffer outside the reserved context. All memory bounds are checked before mutation. Invalid startup requests, calls in the wrong order, calls in delay slots and unimplemented services return the original exception. There is no scheduling or firmware exception vector.
+Thread and heap setup require low RAM addresses, 16-byte stack alignment and a nonzero word-aligned argument buffer outside the reserved context. All memory bounds are checked before mutation. Invalid startup requests, calls in the wrong order, calls in delay slots and unimplemented services return the original exception.
 
-### Dormant threads
+### Thread descriptors
 
 After `SetupThread`, the [thread table](core/threads.omg) has one running application at priority 0 and ID 1. Slot 0 is reserved for idle. Each successful ELF load resets all slots. Repeating `SetupThread` updates the running descriptor and retains dormant children.
 
@@ -105,21 +105,32 @@ After `SetupThread`, the [thread table](core/threads.omg) has one running applic
 | `0x20 CreateThread` | Read a 36-byte `ee_thread_t` from `a0`. Copy entry, stack, size, global pointer and initial priority into the lowest free slot from 2 through 255. Return the ID and leave the thread dormant. |
 | `0x21 DeleteThread` | Release only a dormant child named in `a0`. Return its ID. |
 | `±0x2F GetThreadId` | Return the running ID. |
-| `0x30` or `±0x31 ReferThreadStatus` | Resolve `a0 = 0` to the caller. Return 1 for running, 16 for dormant and 0 for a vacant slot. A null `a1` requests the status value alone. |
+| `0x30` or `±0x31 ReferThreadStatus` | Resolve `a0 = 0` to the caller. Return 1 for running, 2 for ready, 16 for dormant and 0 for a vacant slot. A null `a1` requests the status value alone. |
 
 Entry points must be word aligned. Stacks are 16-byte aligned in both base and size with room for a 0x2A0-byte context. Both ranges must lie in backed user RAM. Priorities span 0 through 127, including priority 0 used by kernel library code. Invalid contents, invalid IDs and table exhaustion return −1. An inaccessible descriptor or status buffer leaves the call stopped at the original syscall without partial output.
 
 For live IDs, nonzero `a1` must address a word-aligned 48-byte `ee_thread_status_t`. The model updates status, stack, size, both priorities, wait type and wakeup count. Other words retain their previous values. [Thread tests](tests/thread_tests.omg) check the byte layout, failed writes, slot reuse and split execution through a guest program.
 
-`0x22 StartThread` remains stopped. Dormant descriptors neither write guest stacks nor contain duplicate processor state. A future cooperative switch needs to initialize a child context on its guest stack, preserve the yielding thread's resume PC and register context, and select the next ready thread in priority order. The console retains the shared heap and machine state.
+### Cooperative scheduling
+
+The [scheduler](core/scheduler.omg) supports positive user-mode calls after thread setup. The [ready queue](core/ready_queue.omg) lists the running thread first, followed by ready threads. Smaller priority numbers run first. Equal priorities retain FIFO order.
+
+- `0x22 StartThread` starts dormant child `a0` with argument `a1`. The caller receives the child ID when it runs again. A higher-priority child takes over immediately. A peer waits behind the caller.
+- `0x29 ChangeThreadPriority` moves a runnable thread to the tail of priority `a1` and returns its old priority. ID zero selects the caller.
+- `0x2B RotateThreadReadyQueue` moves the first thread at priority `a0` to the back of that priority and returns the priority.
+- `0x23 ExitThread` resets the caller to dormant. `0x24 ExitDeleteThread` clears its slot. Both require a runnable successor. The model has no idle thread.
+
+A new child receives a [guest frame](core/thread_context.omg) at stack top minus `0x2A0`. Its initial SP and FP equal top minus `0x20`. GP comes from the descriptor and RA from the root supplied to `SetupThread`. A yielding thread saves its register frame at SP minus `0x2A0` and resumes after the syscall. CP0, the shared heap, memory and hardware clocks remain global. Switches add no time beyond the ordinary service charge.
+
+The model checks guest backing, alignment, physical alias overlap between live stacks, entry and resume addresses, and the incoming SP before committing a switch. Seeded sessions exclude the reserved first MiB. Repeating `SetupThread` requires the main thread with no ready peers. Privileged scheduling, interrupt rescheduling and blocking waits remain unsupported. [Scheduler tests](tests/scheduler_tests.omg) cover guest return through the root, mid-delay-slot replay, ready order, stack images, restart, cleanup and atomic rejection.
 
 ### Semaphores
 
-After `SetupThread`, the [single-thread semaphore table](core/semaphores.omg) supports creation, deletion, signaling, immediate waits, polling and status queries. The table has 256 slots and assigns the lowest free ID from 1 through 256. Reinitializing the thread preserves the table. A successful ELF boot clears it.
+After `SetupThread`, the [shared semaphore table](core/semaphores.omg) supports creation, deletion, signaling, immediate waits, polling and status queries. The table has 256 slots and assigns the lowest free ID from 1 through 256. Reinitializing the thread preserves the table. A successful ELF boot clears it.
 
 - `0x40 CreateSema` takes a 24-byte `ee_sema_t` pointer in `a0`. It requires a positive signed maximum and a nonnegative initial count at most that maximum.
 - `0x41 DeleteSema` releases an ID. `0x42 SignalSema` increments the count. The EE can signal beyond the nominal maximum. This model returns an error at the signed 32-bit limit.
-- `0x44 WaitSema` and `0x45 PollSema` consume one available token. An empty poll returns -1. An empty wait leaves the original syscall exception latched because there is no scheduler.
+- `0x44 WaitSema` and `0x45 PollSema` consume one available token. An empty poll returns -1. An empty wait leaves the original syscall exception latched because semaphore wait queues are unimplemented.
 - `0x47 ReferSemaStatus` writes count, maximum, zero waiters and option into the structure at `a1`. It leaves the initial count and attribute fields untouched.
 - Interrupt selectors `-0x43`, `-0x46`, `-0x48` and `-0x49` perform the corresponding signal, poll, status and delete operations. Positive `0x49` remains reserved.
 
@@ -159,7 +170,7 @@ Enable and disable use [selectors](https://ps2dev.github.io/ps2sdk/syscallnr_8h_
 
 A branch to the synthetic return address `0x800F7FF0` completes the call only after its delay instruction retires. The trampoline restores the saved caller state, leaves the guest's other register changes including `v0` intact, and resumes at the instruction following the syscall. No synthetic instruction retires. Faults and budget stops preserve the pending frame in `state.frame`. Save it with the rest of the console and RAM for replay. Resuming a paused handler with raw `run` returns `KernelRequired` without latching or advancing. Continue with `run_with_kernel`.
 
-Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. There is no scheduling, BIOS exception frame, interrupt dispatch or implementation of firmware-resident functions.
+Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. Guest handlers cannot reschedule. There is no BIOS exception frame, interrupt dispatch or implementation of firmware-resident functions.
 
 ## GS timing setup
 

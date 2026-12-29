@@ -34,11 +34,17 @@ The automatic 4 KiB reserve, fixed and automatic heap end calculations, and empt
 
 The direct-entry model follows Play! for [creation and deletion results](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1880-L1940) and [status-only queries, vacant slots and selective output](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2142-L2222). First-free ID allocation, main ID 1, rejecting small stacks and requiring backed user addresses are model choices. These behaviors have not been measured on physical hardware.
 
-## Single-thread semaphores
+## Cooperative scheduling
+
+The runnable ordering follows [PS2tek](https://psi-rockin.github.io/ps2tek/#bioseethreading) and [Play! queue manipulation](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2042-L2098). The [Play! context structure](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.h#L151-L167) and [save, restore and reset routines](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1013-L1100) inform the 0x2A0-byte frame. GPR slots use 16-byte strides. The zero slot contains SA, and slots 26 and 27 hold the two HI and LO pairs. K0/K1 remain kernel scratch. FPRs start at 0x200. For FCR31 this profile uses Play!'s offset 0x280, which differs from the 0x04 offset in PS2tek. Floating ACC follows at 0x284. The local overflow flag and resume PC live in the thread descriptor.
+
+New frames use a zeroed image, reset FCR31, the [StartThread argument](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1941-L1964) and the guest's setup root as the return address. These initial values, strict stack checks and rejection when no successor exists are compatibility choices. The model omits interrupt context saves, asynchronous scheduling and BIOS cycle accounting.
+
+## Semaphores
 
 The [PS2SDK kernel header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L181-L189) defines the descriptor layout and a 256-object limit. The [syscall numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L77-L86) identify interrupt variants, and the [EE syscall table](https://www.psdevwiki.com/ps2/EE_Syscalls) distinguishes reserved positive 0x49 from negative iDeleteSema. The [PS2SDK semaphore documentation](https://akuhak.github.io/ps2sdk-doxy/ee/group__libkernel.html) describes the different outcomes of an empty wait and an empty poll.
 
-Return IDs, error values and the status fields written follow [Play! semaphore services](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2522-L2691). The behavior of signals past `max_count` agrees with [PS2 developer observations](https://www.psx-place.com/threads/newlib-porting-challenges.26821/page-2). First-free allocation, rejection of invalid initial counts, and the signed overflow guard are explicit model choices. Interrupt delivery, thread queues and preemption remain outside this model.
+Return IDs, error values and the status fields written follow [Play! semaphore services](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2522-L2691). The behavior of signals past `max_count` agrees with [PS2 developer observations](https://www.psx-place.com/threads/newlib-porting-challenges.26821/page-2). First-free allocation, rejection of invalid initial counts, and the signed overflow guard are explicit model choices. Interrupt delivery, queues of semaphore waiters and preemption remain outside this model.
 
 ## Guest syscall registration
 
