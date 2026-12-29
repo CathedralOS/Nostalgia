@@ -13,7 +13,18 @@ public const N64_AUDIO_RATE_HZ: u64 = 44_100u64;
 public const PS1_AUDIO_RATE_HZ: u64 = 44_100u64;
 public const GC_AUDIO_RATE_HZ: u64 = 48_000u64;
 
+// Exact integer refresh rates (num / den Hz) for mismatched console vs 60 Hz host pacing.
+public const NES_REFRESH_NUM: u64 = 39_375_000u64; // 60.098813897 Hz
+public const NES_REFRESH_DEN: u64 = 655_171u64;
+public const GBA_REFRESH_NUM: u64 = 16_777_216u64; // 59.727500570 Hz
+public const GBA_REFRESH_DEN: u64 = 280_896u64;
+public const NTSC_60000_1001_NUM: u64 = 60_000u64; // 59.940059940 Hz (SNES, GameCube, Wii)
+public const NTSC_60000_1001_DEN: u64 = 1_001u64;
+public const DRC_DEFAULT_MAX_SKEW_PPM: u64 = 5_000u64; // +/- 0.5% smooth pitch-inaudible rate lock
+
 public data RationalResampler [copy] {
+    base_step_num: u64;
+    base_step_den: u64;
     step_num: u64;
     step_den: u64;
     phase_acc: u64;
@@ -70,9 +81,13 @@ public machine resampler_new(
         true -> 1u64,
         false -> divisor
     };
+    let reduced_num: u64 = safe_in / safe_div;
+    let reduced_den: u64 = safe_out / safe_div;
     RationalResampler {
-        step_num: safe_in / safe_div,
-        step_den: safe_out / safe_div,
+        base_step_num: reduced_num,
+        base_step_den: reduced_den,
+        step_num: reduced_num,
+        step_den: reduced_den,
         phase_acc: 0u64,
         prev_left: 0i16,
         prev_right: 0i16,
@@ -80,6 +95,171 @@ public machine resampler_new(
         input_frames_consumed: 0u64,
         output_frames_emitted: 0u64
     }
+}
+
+// Create a click-free 60 Hz host-paced resampler adjusted for a console's exact
+// hardware refresh rate (`console_fps_num / console_fps_den` Hz), preventing
+// cumulative ring underruns/overruns when pacing NES (60.10 Hz), GBA (59.73 Hz),
+// or SNES/GameCube (59.94 Hz) at a 60.00 Hz host display clock.
+public machine resampler_for_console_refresh_60hz(
+    input_audio_hz: u64,
+    console_fps_num: u64,
+    console_fps_den: u64
+) -> RationalResampler
+    reaches none
+{
+    let safe_audio: u64 = match input_audio_hz == 0u64 {
+        true -> HOST_AUDIO_RATE_HZ,
+        false -> input_audio_hz
+    };
+    let safe_num: u64 = match console_fps_num == 0u64 {
+        true -> 60u64,
+        false -> console_fps_num
+    };
+    let safe_den: u64 = match console_fps_den == 0u64 {
+        true -> 1u64,
+        false -> console_fps_den
+    };
+    // Exact input-per-host-frame / output-per-host-frame = (audio_hz * 60 * fps_den) / (48000 * fps_num).
+    // Reduce before scaling so intermediate products never exceed 10^9 (keeping lerp safe).
+    let g_audio_host: u64 = gcd_u64(safe_audio, HOST_AUDIO_RATE_HZ);
+    let safe_g1: u64 = match g_audio_host == 0u64 {
+        true -> 1u64,
+        false -> g_audio_host
+    };
+    let a_red: u64 = safe_audio / safe_g1;
+    let h_red: u64 = HOST_AUDIO_RATE_HZ / safe_g1;
+    let raw_num: u64 = (a_red *% 60u64) *% safe_den;
+    let raw_den: u64 = h_red *% safe_num;
+    let g_final: u64 = gcd_u64(raw_num, raw_den);
+    let safe_gf: u64 = match g_final == 0u64 {
+        true -> 1u64,
+        false -> g_final
+    };
+    let mut_num: u64 = raw_num / safe_gf;
+    let mut_den: u64 = raw_den / safe_gf;
+    // Scale down to <= 1_000_000 denominator so interpolation & DRC math stay strictly bounded.
+    let scale_shift: u64 = match {
+        mut_den > 100_000_000u64 -> 1000u64,
+        mut_den > 10_000_000u64 -> 100u64,
+        mut_den > 1_000_000u64 -> 10u64,
+        _ -> 1u64
+    };
+    let bounded_num: u64 = match (mut_num / scale_shift) == 0u64 {
+        true -> 1u64,
+        false -> mut_num / scale_shift
+    };
+    let bounded_den: u64 = match (mut_den / scale_shift) == 0u64 {
+        true -> 1u64,
+        false -> mut_den / scale_shift
+    };
+    resampler_new(bounded_num, bounded_den)
+}
+
+public machine resampler_nes_60hz(
+) -> RationalResampler
+    reaches none
+{
+    resampler_for_console_refresh_60hz(NES_AUDIO_RATE_HZ, NES_REFRESH_NUM, NES_REFRESH_DEN)
+}
+
+public machine resampler_gba_60hz(
+) -> RationalResampler
+    reaches none
+{
+    resampler_for_console_refresh_60hz(GBA_AUDIO_RATE_HZ, GBA_REFRESH_NUM, GBA_REFRESH_DEN)
+}
+
+public machine resampler_snes_60hz(
+) -> RationalResampler
+    reaches none
+{
+    resampler_for_console_refresh_60hz(SNES_AUDIO_RATE_HZ, NTSC_60000_1001_NUM, NTSC_60000_1001_DEN)
+}
+
+public machine resampler_gc_60hz(
+) -> RationalResampler
+    reaches none
+{
+    resampler_for_console_refresh_60hz(GC_AUDIO_RATE_HZ, NTSC_60000_1001_NUM, NTSC_60000_1001_DEN)
+}
+
+// Smooth proportional Dynamic Rate Control (DRC): nudges the active rational
+// output rate by up to +/- `max_skew_ppm` (e.g. 5000 ppm = +/- 0.5%) to lock
+// `StereoRingBuffer` fill level smoothly around `target_fill_frames` without clicks.
+public machine resampler_apply_drc(
+    resampler: @mutable RationalResampler,
+    ring_fill_frames: u64,
+    target_fill_frames: u64,
+    max_skew_ppm: u64
+)
+    reaches none
+{
+    let safe_target: u64 = match target_fill_frames == 0u64 {
+        true -> 1u64,
+        false -> target_fill_frames
+    };
+    let clamped_max_ppm: u64 = match max_skew_ppm > 20_000u64 {
+        true -> 20_000u64,
+        false -> max_skew_ppm
+    };
+    let base_num: u64 = match resampler.base_step_num == 0u64 {
+        true -> 1u64,
+        false -> resampler.base_step_num
+    };
+    let base_den: u64 = match resampler.base_step_den == 0u64 {
+        true -> 1u64,
+        false -> resampler.base_step_den
+    };
+    // Normalize base ratio to a fixed 100,000-scale denominator so +/- ppm skew is exact and bounded.
+    let norm_den: u64 = 100_000u64;
+    let base_scaled_num: u64 = (base_num *% norm_den) / base_den;
+    let safe_base_num: u64 = match base_scaled_num == 0u64 {
+        true -> 1u64,
+        false -> base_scaled_num
+    };
+
+    // If ring_fill > target: speed up consumption (increase step_num -> emit slightly fewer frames).
+    // If ring_fill < target: slow consumption (decrease step_num -> emit slightly more frames).
+    let delta_ppm: u64 = match ring_fill_frames >= safe_target {
+        true -> {
+            let excess: u64 = ring_fill_frames - safe_target;
+            let raw: u64 = (excess *% clamped_max_ppm) / safe_target;
+            match raw > clamped_max_ppm {
+                true -> clamped_max_ppm,
+                false -> raw
+            }
+        },
+        false -> {
+            let deficit: u64 = safe_target - ring_fill_frames;
+            let raw: u64 = (deficit *% clamped_max_ppm) / safe_target;
+            match raw > clamped_max_ppm {
+                true -> clamped_max_ppm,
+                false -> raw
+            }
+        }
+    };
+    let factor_ppm: u64 = match ring_fill_frames >= safe_target {
+        true -> 1_000_000u64 +% delta_ppm,
+        false -> 1_000_000u64 -| delta_ppm
+    };
+    let next_num: u64 = (safe_base_num *% factor_ppm) / 1_000_000u64;
+    let safe_next_num: u64 = match next_num == 0u64 {
+        true -> 1u64,
+        false -> next_num
+    };
+    // Preserve fractional phase continuity across rate change.
+    let old_den: u64 = match resampler.step_den == 0u64 {
+        true -> 1u64,
+        false -> resampler.step_den
+    };
+    let clamped_phase: u64 = match resampler.phase_acc < old_den {
+        true -> (resampler.phase_acc *% norm_den) / old_den,
+        false -> 0u64
+    };
+    resampler.step_num = safe_next_num;
+    resampler.step_den = norm_den;
+    resampler.phase_acc = clamped_phase;
 }
 
 public machine resampler_nes_to_48k(
