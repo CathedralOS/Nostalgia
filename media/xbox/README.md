@@ -1,0 +1,21 @@
+# Original Xbox media
+
+[inspect_xiso](xbox.omg) accepts a byte slice starting at the original Xbox game partition of an extracted XISO. On success it returns the location of `default.xbe`, its image layout, and the count of sections marked executable. Failures identify the volume, root lookup or executable stage.
+
+For a file-backed image, a host can read just the following regions.
+
+1. Read one 2,048-byte sector at byte 65,536. Pass it and the full image length to [parse_volume](xdvdfs.omg).
+2. Read the returned root extent and pass that exact slice and the full image length to `lookup_default_xbe`. Require a `File` result. For other assets use `lookup` once per path component, passing the contents of each returned directory. Names use ASCII case folding. The lookup validates the traversed nodes and the selected extent.
+3. Pass at least the first 376 bytes of the XBE and its directory entry's file size to [inspect](xbe.omg). If it returns `NeedBytes`, extend the prefix to the requested size within host resource limits and retry. `parse_section` exposes each record by zero-based index. It distinguishes the virtual address and size from the file offset and raw length.
+
+The parsers use 64-bit partition offsets and reuse the shared [little-endian readers](../discs/iso.omg). They perform structural checks only. Extraction, complete filesystem validation, executable authentication, memory loading and execution are outside this package.
+
+## Verification
+
+From the repository root run `omega build --offline --build-dir build/xbox --compare-tests media/xbox/build.omg`. [Synthetic tests](tests.omg) cover a complete memory-backed image, a root beyond 4 GiB, case-insensitive lookup, branch ordering, directory cycles, out-of-range extents, malformed section tables, exact end boundaries and uninitialized data. Retail compatibility has not been verified.
+
+## Format references
+
+- [XboxDevWiki volume descriptor](https://xboxdevwiki.net/XDVDFS)
+- [XboxDev extract-xiso directory layout and link interpretation](https://github.com/XboxDev/extract-xiso/blob/master/extract-xiso.c)
+- [XboxDev nxdk image and section structures](https://github.com/XboxDev/nxdk/blob/master/tools/cxbe/Xbe.h)
