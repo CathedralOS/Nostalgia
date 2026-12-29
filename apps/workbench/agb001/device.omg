@@ -1,0 +1,789 @@
+// Authentic AGB-001 GBA handheld simulation bridge combining:
+// - Electrical power network (2xAA cells, slide switch, 3.3V regulator, power LED,
+//   10 keypad pull-ups) solved via both `network.omg` and `dc_solver.omg`
+// - Real `CathedralOS/Atlantis` + `CathedralOS/Silicon` ARM7TDMI + GBA PPU/DMA/Timers/Keypad
+// - Built-in interactive ARM32 GBA demo ROM + arbitrary `.gba` ROM loading (16 MiB in Wasm,
+//   up to 32 MiB slice-backed on native desktop)
+// - Live 32-pin Cartridge Bus Snapshot (`CartBusSnapshot`), PCB net highlight mask,
+//   and 64-entry logic analyzer waveform ring buffer.
+use {nostalgia_gba_core}/cartridge.omg;
+use {nostalgia_gba_core}/memory_map.omg;
+use {nostalgia_gba_core}/ppu.omg;
+use {electrical}/dc_solver.omg;
+use {electrical}/network.omg;
+use {fabrica_rendering}/kinematics.omg as kin;
+use {fabrica_inspector}/cart_bus_view.omg as cart_bus;
+use gba_core.omg as gba;
+use demo_rom.omg as demo;
+
+public const SCREEN_W: u32 = |gba|::GBA_SCREEN_WIDTH;
+public const SCREEN_H: u32 = |gba|::GBA_SCREEN_HEIGHT;
+public const VRAM_PIXELS: u64 = |gba|::GBA_FRAMEBUFFER_PIXELS;
+public const MAX_ROM_BYTES: u32 = 16777216u32;
+public const WAVEFORM_LEN: u32 = 64u32;
+
+// Shell finish styles (AGB-001 iconic finishes).
+public const SHELL_INDIGO: u32 = 0u32;
+public const SHELL_GLACIER: u32 = 1u32;
+public const SHELL_SPICE: u32 = 2u32;
+
+// Loaded ROM source identifiers.
+public const ROM_BUILTIN_DEMO: u32 = 0u32;
+public const ROM_EXTERNAL: u32 = 1u32;
+
+public data WaveformSample [copy] {
+    power_good: bool8;
+    reset: bool8;
+    dispcnt_en: bool8;
+    vblank: bool8;
+    dma_active: bool8;
+    key_a: bool8;
+    vcount: u32;
+    pc: u32;
+}
+
+public data HandheldDevice {
+    gba: |gba|::GbaHost;
+    cell_a: u32;
+    cell_b: u32;
+    power_switch: bool8;
+    cartridge_inserted: bool8;
+    battery_door_open: bool8;
+    shell_style: u32;
+    pressed_buttons: u32;
+    rom_preset: u32;
+    power: |network|::HandheldPower;
+    dc_solution: |dc_solver|::DcSolution;
+    net_high_mask: u64;
+    waveform: [WaveformSample; 64];
+    waveform_head: u32;
+    waveform_count: u32;
+    last_dma_transfers: u64;
+    dma_active_last: bool8;
+}
+
+machine bit_if(
+    cond: bool8,
+    net_id: u32
+) -> u64 {
+    transition cond && net_id < 64u32 {
+        true -> 1u64 << (net_id as u64),
+        false -> 0u64
+    }
+}
+
+machine zero_u16_buf(
+    buf: @mutable [u16],
+    idx: u64
+)
+    terminates by buf.length -| idx
+{
+    let active: bool8 = idx < buf.length;
+    match active {
+        true -> {
+            buf[idx] = 0u16;
+        },
+        false -> {}
+    };
+    transition active {
+        true -> zero_u16_buf(buf, idx + 1u64),
+        false -> {}
+    }
+}
+
+machine compute_net_mask(
+    dev: @HandheldDevice
+) -> u64 {
+    let pack_ok: bool8 = dev.cell_a == |network|::SEATED && dev.cell_b == |network|::SEATED;
+    let pgood: bool8 = dev.power.rail.power_good;
+    let active: bool8 = pgood && dev.cartridge_inserted;
+    let lcd_on: bool8 = active && lcd_enabled(dev);
+    let keys_hi: u32 = dev.power.keyinput;
+    mutable mask: u64 = match active {
+        true -> dev.gba.net_high_mask,
+        false -> 0u64
+    };
+    mask = mask | bit_if(pack_ok, 1u32);
+    mask = mask | bit_if(pack_ok && dev.power_switch, 2u32);
+    mask = mask | bit_if(pgood, 3u32);
+    mask = mask | bit_if(pgood, 5u32);
+    mask = mask | bit_if(dev.power.rail.led_brightness > 0u32, 6u32);
+    mask = mask | bit_if(active, 7u32);
+    mask = mask | bit_if(active && dev.dma_active_last, 8u32);
+    mask = mask | bit_if(active, 9u32);
+    mask = mask | bit_if(lcd_on, 10u32);
+    mask = mask | bit_if(lcd_on, 11u32);
+    mask = mask | bit_if(lcd_on && !vblank(dev), 12u32);
+    mask = mask | bit_if(active && vblank(dev), 13u32);
+    mask = mask | bit_if(active, 14u32);
+    mask = mask | bit_if(active, 15u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_A) != 0u32, 16u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_B) != 0u32, 17u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_SELECT) != 0u32, 18u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_START) != 0u32, 19u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_RIGHT) != 0u32, 20u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_LEFT) != 0u32, 21u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_UP) != 0u32, 22u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_DOWN) != 0u32, 23u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_R) != 0u32, 24u32);
+    mask = mask | bit_if((keys_hi & |network|::KEY_L) != 0u32, 25u32);
+    mask = mask | bit_if(active, 26u32);
+    mask
+}
+
+public machine refresh_electrical(
+    dev: @mutable HandheldDevice
+) {
+    let ca: |network|::BatteryCell = |network|::aa_cell(dev.cell_a);
+    let cb: |network|::BatteryCell = |network|::aa_cell(dev.cell_b);
+    let cfg: |network|::HandheldConfig = |network|::handheld_defaults();
+    dev.power = |network|::solve_handheld(ca, cb, dev.power_switch, dev.pressed_buttons, cfg);
+    let dc_nw: |dc_solver|::DcNetwork = |dc_solver|::build_handheld_dc(ca, cb, dev.power_switch, dev.pressed_buttons);
+    dev.dc_solution = |dc_solver|::solve_dc(@dc_nw, 48u32);
+    dev.net_high_mask = compute_net_mask(@$dev);
+}
+
+machine push_waveform(
+    dev: @mutable HandheldDevice
+) {
+    let idx: u64 = (dev.waveform_head % WAVEFORM_LEN) as u64;
+    let pgood: bool8 = dev.power.rail.power_good;
+    let rst: bool8 = !pgood || !dev.cartridge_inserted;
+    dev.waveform[idx] = WaveformSample {
+        power_good: pgood,
+        reset: rst,
+        dispcnt_en: display_active(@$dev),
+        vblank: vblank(@$dev),
+        dma_active: dev.dma_active_last,
+        key_a: (dev.pressed_buttons & |network|::KEY_A) != 0u32,
+        vcount: vcount(@$dev),
+        pc: cpu_pc(@$dev)
+    };
+    dev.waveform_head = (dev.waveform_head +| 1u32) % WAVEFORM_LEN;
+    match dev.waveform_count < WAVEFORM_LEN {
+        true -> {
+            dev.waveform_count = dev.waveform_count +| 1u32;
+        },
+        false -> {}
+    };
+}
+
+// ============================================================================
+// Slice-backed Engine (used for up to 32 MiB desktop ROMs & unit tests)
+// ============================================================================
+
+public machine boot_default_with_slices(
+    bios: @[u8],
+    rom: @mutable [u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    dev: @mutable HandheldDevice
+) -> bool8 {
+    dev.gba = |gba|::create_host();
+    dev.cell_a = |network|::SEATED;
+    dev.cell_b = |network|::SEATED;
+    dev.power_switch = true;
+    dev.cartridge_inserted = true;
+    dev.battery_door_open = false;
+    dev.shell_style = SHELL_INDIGO;
+    dev.pressed_buttons = 0u32;
+    dev.rom_preset = ROM_BUILTIN_DEMO;
+    dev.waveform_head = 0u32;
+    dev.waveform_count = 0u32;
+    dev.last_dma_transfers = 0u64;
+    dev.dma_active_last = false;
+
+    let rom_len: u32 = |demo|::build_demo_rom(rom);
+    let n: u64 = rom_len as u64;
+    let bounded: u64 = match n <= rom.length {
+        true -> n,
+        false -> rom.length
+    };
+    let ok: bool8 = |gba|::boot_with_slices(bios, @rom[0u64..bounded], ram, vram_screen, @mutable dev.gba);
+    refresh_electrical(dev);
+    match ok {
+        true -> {
+            _ = step_frame_with_slices(bios, @rom[0u64..bounded], ram, vram_screen, dev);
+            _ = step_frame_with_slices(bios, @rom[0u64..bounded], ram, vram_screen, dev);
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine load_rom_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    dev: @mutable HandheldDevice
+) -> bool8 {
+    dev.gba = |gba|::create_host();
+    dev.cartridge_inserted = true;
+    dev.rom_preset = ROM_EXTERNAL;
+    dev.waveform_head = 0u32;
+    dev.waveform_count = 0u32;
+    dev.last_dma_transfers = 0u64;
+    dev.dma_active_last = false;
+
+    let ok: bool8 = |gba|::boot_with_slices(bios, rom, ram, vram_screen, @mutable dev.gba);
+    refresh_electrical(dev);
+    match ok && dev.power.rail.power_good {
+        true -> {
+            _ = step_frame_with_slices(bios, rom, ram, vram_screen, dev);
+            _ = step_frame_with_slices(bios, rom, ram, vram_screen, dev);
+        },
+        false -> {
+            |gba|::set_power_with_slices(bios, rom, ram, vram_screen, @mutable dev.gba, false);
+            push_waveform(dev);
+        }
+    };
+    ok
+}
+
+public machine step_frame_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    dev: @mutable HandheldDevice
+) -> bool8 {
+    refresh_electrical(dev);
+    let pgood: bool8 = dev.power.rail.power_good;
+    match pgood != dev.gba.powered {
+        true -> |gba|::set_power_with_slices(bios, rom, ram, vram_screen, @mutable dev.gba, pgood),
+        false -> {}
+    };
+    let active: bool8 = pgood && dev.cartridge_inserted;
+    let stepped: bool8 = match active {
+        true -> {
+            let core_btns: u32 = |kin|::sanitize_dpad_socd(
+                dev.pressed_buttons,
+                |network|::KEY_UP,
+                |network|::KEY_DOWN,
+                |network|::KEY_LEFT,
+                |network|::KEY_RIGHT
+            );
+            |gba|::set_buttons(@mutable dev.gba, (core_btns & 0x03FFu32) as u16);
+            let prev_dma: u64 = dev.gba.dma.total_transfers;
+            let ok: bool8 = |gba|::step_frame_with_slices(bios, rom, ram, vram_screen, @mutable dev.gba);
+            dev.dma_active_last = dev.gba.dma.total_transfers > prev_dma;
+            dev.last_dma_transfers = dev.gba.dma.total_transfers;
+            ok
+        },
+        false -> {
+            dev.dma_active_last = false;
+            match !pgood {
+                true -> {},
+                false -> zero_u16_buf(vram_screen, 0u64)
+            };
+            false
+        }
+    };
+    dev.net_high_mask = compute_net_mask(@$dev);
+    push_waveform(dev);
+    stepped
+}
+
+public machine step_frame_cached_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    exec_cache: @mutable |memory_map|::GbaExecutionCache,
+    dev: @mutable HandheldDevice
+) -> bool8 {
+    refresh_electrical(dev);
+    let pgood: bool8 = dev.power.rail.power_good;
+    match pgood != dev.gba.powered {
+        true -> |gba|::set_power_with_slices(bios, rom, ram, vram_screen, @mutable dev.gba, pgood),
+        false -> {}
+    };
+    let active: bool8 = pgood && dev.cartridge_inserted;
+    let stepped: bool8 = match active {
+        true -> {
+            let core_btns: u32 = |kin|::sanitize_dpad_socd(
+                dev.pressed_buttons,
+                |network|::KEY_UP,
+                |network|::KEY_DOWN,
+                |network|::KEY_LEFT,
+                |network|::KEY_RIGHT
+            );
+            |gba|::set_buttons(@mutable dev.gba, (core_btns & 0x03FFu32) as u16);
+            let prev_dma: u64 = dev.gba.dma.total_transfers;
+            let ok: bool8 = |gba|::step_frame_cached_with_slices(bios, rom, ram, vram_screen, exec_cache, @mutable dev.gba);
+            dev.dma_active_last = dev.gba.dma.total_transfers > prev_dma;
+            dev.last_dma_transfers = dev.gba.dma.total_transfers;
+            ok
+        },
+        false -> {
+            dev.dma_active_last = false;
+            match !pgood {
+                true -> {},
+                false -> zero_u16_buf(vram_screen, 0u64)
+            };
+            false
+        }
+    };
+    dev.net_high_mask = compute_net_mask(@$dev);
+    push_waveform(dev);
+    stepped
+}
+
+// ============================================================================
+// High-Level `GbaMemory` + `HandheldDevice` Public API
+// ============================================================================
+
+public machine boot_default(
+    mem: @mutable |gba|::GbaMemory,
+    dev: @mutable HandheldDevice
+) -> bool8 {
+    dev.gba = |gba|::create_host();
+    dev.cell_a = |network|::SEATED;
+    dev.cell_b = |network|::SEATED;
+    dev.power_switch = true;
+    dev.cartridge_inserted = true;
+    dev.battery_door_open = false;
+    dev.shell_style = SHELL_INDIGO;
+    dev.pressed_buttons = 0u32;
+    dev.rom_preset = ROM_BUILTIN_DEMO;
+    dev.waveform_head = 0u32;
+    dev.waveform_count = 0u32;
+    dev.last_dma_transfers = 0u64;
+    dev.dma_active_last = false;
+
+    |gba|::init_default(mem, @mutable dev.gba);
+    refresh_electrical(dev);
+    _ = step_frame(mem, dev);
+    _ = step_frame(mem, dev);
+    dev.gba.rom_len > 0u32
+}
+
+// Boot any `.gba` ROM already written into `mem.rom[0..rom_len]` (up to 16 MiB).
+public machine load_rom(
+    mem: @mutable |gba|::GbaMemory,
+    dev: @mutable HandheldDevice,
+    rom_len: u32
+) -> bool8 {
+    dev.gba = |gba|::create_host();
+    dev.cartridge_inserted = true;
+    dev.rom_preset = ROM_EXTERNAL;
+    dev.waveform_head = 0u32;
+    dev.waveform_count = 0u32;
+    dev.last_dma_transfers = 0u64;
+    dev.dma_active_last = false;
+
+    let ok: bool8 = |gba|::load_rom(mem, @mutable dev.gba, rom_len);
+    refresh_electrical(dev);
+    match ok && dev.power.rail.power_good {
+        true -> {
+            _ = step_frame(mem, dev);
+            _ = step_frame(mem, dev);
+        },
+        false -> {
+            |gba|::set_power(mem, @mutable dev.gba, false);
+            push_waveform(dev);
+        }
+    };
+    ok
+}
+
+public machine step_frame_cached(
+    mem: @mutable |gba|::GbaMemory,
+    exec_cache: @mutable |memory_map|::GbaExecutionCache,
+    dev: @mutable HandheldDevice
+) -> bool8 {
+    refresh_electrical(dev);
+    let pgood: bool8 = dev.power.rail.power_good;
+    match pgood != dev.gba.powered {
+        true -> |gba|::set_power(mem, @mutable dev.gba, pgood),
+        false -> {}
+    };
+    let active: bool8 = pgood && dev.cartridge_inserted;
+    let stepped: bool8 = match active {
+        true -> {
+            let core_btns: u32 = |kin|::sanitize_dpad_socd(
+                dev.pressed_buttons,
+                |network|::KEY_UP,
+                |network|::KEY_DOWN,
+                |network|::KEY_LEFT,
+                |network|::KEY_RIGHT
+            );
+            |gba|::set_buttons(@mutable dev.gba, (core_btns & 0x03FFu32) as u16);
+            let prev_dma: u64 = dev.gba.dma.total_transfers;
+            let ok: bool8 = |gba|::step_frame(mem, exec_cache, @mutable dev.gba);
+            dev.dma_active_last = dev.gba.dma.total_transfers > prev_dma;
+            dev.last_dma_transfers = dev.gba.dma.total_transfers;
+            ok
+        },
+        false -> {
+            dev.dma_active_last = false;
+            match !pgood {
+                true -> {},
+                false -> zero_u16_buf(@mutable mem.vram_screen[..], 0u64)
+            };
+            false
+        }
+    };
+    dev.net_high_mask = compute_net_mask(@$dev);
+    push_waveform(dev);
+    stepped
+}
+
+public machine step_frame(
+    mem: @mutable |gba|::GbaMemory,
+    dev: @mutable HandheldDevice
+) -> bool8 {
+    step_frame_with_slices(mem.bios[..], mem.rom[..], @mutable mem.ram, @mutable mem.vram_screen[..], dev)
+}
+
+public machine set_buttons(
+    dev: @mutable HandheldDevice,
+    mask: u32
+) {
+    dev.pressed_buttons = mask & |network|::KEY_MASK;
+    |gba|::set_buttons(@mutable dev.gba, (dev.pressed_buttons & 0x03FFu32) as u16);
+    refresh_electrical(dev);
+}
+
+public machine press_button(
+    dev: @mutable HandheldDevice,
+    key_bit: u32,
+    down: bool8
+) {
+    let k: u32 = key_bit & |network|::KEY_MASK;
+    dev.pressed_buttons = match down {
+        true -> dev.pressed_buttons | k,
+        false -> dev.pressed_buttons & (|network|::KEY_MASK ^ k)
+    };
+    |gba|::set_buttons(@mutable dev.gba, (dev.pressed_buttons & 0x03FFu32) as u16);
+    refresh_electrical(dev);
+}
+
+machine next_cell_state(
+    state: u32
+) -> u32 {
+    transition state {
+        1u32 -> |network|::ABSENT,
+        0u32 -> |network|::REVERSED,
+        _ -> |network|::SEATED
+    }
+}
+
+public machine toggle_power(
+    mem: @mutable |gba|::GbaMemory,
+    dev: @mutable HandheldDevice
+) {
+    dev.power_switch = !dev.power_switch;
+    refresh_electrical(dev);
+    |gba|::set_power(mem, @mutable dev.gba, dev.power.rail.power_good);
+    match dev.power.rail.power_good && dev.cartridge_inserted {
+        true -> |gba|::set_buttons(@mutable dev.gba, (dev.pressed_buttons & 0x03FFu32) as u16),
+        false -> {
+            dev.dma_active_last = false;
+        }
+    };
+    dev.net_high_mask = compute_net_mask(@$dev);
+    push_waveform(dev);
+}
+
+public machine cycle_cell_a(
+    mem: @mutable |gba|::GbaMemory,
+    dev: @mutable HandheldDevice
+) {
+    dev.cell_a = next_cell_state(dev.cell_a);
+    refresh_electrical(dev);
+    |gba|::set_power(mem, @mutable dev.gba, dev.power.rail.power_good);
+    match !dev.power.rail.power_good {
+        true -> {
+            dev.dma_active_last = false;
+        },
+        false -> {}
+    };
+    dev.net_high_mask = compute_net_mask(@$dev);
+    push_waveform(dev);
+}
+
+public machine cycle_cell_b(
+    mem: @mutable |gba|::GbaMemory,
+    dev: @mutable HandheldDevice
+) {
+    dev.cell_b = next_cell_state(dev.cell_b);
+    refresh_electrical(dev);
+    |gba|::set_power(mem, @mutable dev.gba, dev.power.rail.power_good);
+    match !dev.power.rail.power_good {
+        true -> {
+            dev.dma_active_last = false;
+        },
+        false -> {}
+    };
+    dev.net_high_mask = compute_net_mask(@$dev);
+    push_waveform(dev);
+}
+
+public machine toggle_cartridge(
+    mem: @mutable |gba|::GbaMemory,
+    dev: @mutable HandheldDevice
+) {
+    dev.cartridge_inserted = !dev.cartridge_inserted;
+    refresh_electrical(dev);
+    |gba|::set_cartridge(mem, @mutable dev.gba, dev.cartridge_inserted);
+    match dev.cartridge_inserted {
+        true ->
+            match dev.power.rail.power_good {
+                true -> |gba|::reset(mem, @mutable dev.gba),
+                false -> {}
+            },
+        false -> {
+            zero_u16_buf(@mutable mem.vram_screen[..], 0u64);
+            dev.dma_active_last = false;
+        }
+    };
+    dev.net_high_mask = compute_net_mask(@$dev);
+    push_waveform(dev);
+}
+
+public machine toggle_battery_door(
+    dev: @mutable HandheldDevice
+) {
+    dev.battery_door_open = !dev.battery_door_open;
+}
+
+public machine cycle_shell_style(
+    dev: @mutable HandheldDevice
+) {
+    dev.shell_style = match dev.shell_style {
+        0u32 -> SHELL_GLACIER,
+        1u32 -> SHELL_SPICE,
+        _ -> SHELL_INDIGO
+    };
+}
+
+// ============================================================================
+// Live Hardware Telemetry, CartBusSnapshot & ARM7TDMI Accessors
+// ============================================================================
+
+public machine power_good(
+    dev: @HandheldDevice
+) -> bool8 {
+    dev.power.rail.power_good
+}
+
+public machine in_reset(
+    dev: @HandheldDevice
+) -> bool8 {
+    !dev.power.rail.power_good || !dev.cartridge_inserted
+}
+
+public machine lcd_enabled(
+    dev: @HandheldDevice
+) -> bool8 {
+    let dc: u16 = dev.gba.regs.dispcnt;
+    dc != 0u16 && (dc & |ppu|::DISPCNT_FORCED_BLANK) == 0u16
+}
+
+public machine display_active(
+    dev: @HandheldDevice
+) -> bool8 {
+    dev.power.rail.power_good && dev.cartridge_inserted && lcd_enabled(dev)
+}
+
+public machine cpu_reg(
+    dev: @HandheldDevice,
+    index: u32
+) -> u32 {
+    |gba|::read_register(@dev.gba, index)
+}
+
+public machine cpu_pc(
+    dev: @HandheldDevice
+) -> u32 {
+    dev.gba.regs.pc
+}
+
+public machine cpsr(
+    dev: @HandheldDevice
+) -> u32 {
+    dev.gba.regs.cpsr
+}
+
+public machine dispcnt(
+    dev: @HandheldDevice
+) -> u16 {
+    dev.gba.regs.dispcnt
+}
+
+public machine dispstat(
+    dev: @HandheldDevice
+) -> u16 {
+    dev.gba.regs.dispstat
+}
+
+public machine vcount(
+    dev: @HandheldDevice
+) -> u32 {
+    dev.gba.regs.vcount as u32
+}
+
+public machine vblank(
+    dev: @HandheldDevice
+) -> bool8 {
+    (dev.gba.regs.dispstat & |ppu|::DISPSTAT_VBLANK_FLAG) != 0u16
+}
+
+public machine keyinput(
+    dev: @HandheldDevice
+) -> u16 {
+    dev.gba.regs.keyinput
+}
+
+public machine ie(
+    dev: @HandheldDevice
+) -> u16 {
+    dev.gba.regs.ie
+}
+
+public machine if_reg(
+    dev: @HandheldDevice
+) -> u16 {
+    dev.gba.regs.if_reg
+}
+
+public machine ime(
+    dev: @HandheldDevice
+) -> u16 {
+    dev.gba.regs.ime
+}
+
+public machine cpu_fault(
+    dev: @HandheldDevice
+) -> bool8 {
+    dev.gba.fault_count > 0u32
+}
+
+public machine frame_count(
+    dev: @HandheldDevice
+) -> u64 {
+    dev.gba.frame_count
+}
+
+public machine total_cycles(
+    dev: @HandheldDevice
+) -> u64 {
+    dev.gba.total_cycles
+}
+
+public machine rom_len(
+    dev: @HandheldDevice
+) -> u32 {
+    dev.gba.rom_len
+}
+
+public machine save_kind(
+    dev: @HandheldDevice
+) -> |cartridge|::SaveMediaKind {
+    dev.gba.save_kind
+}
+
+public machine cart_save_code(
+    dev: @HandheldDevice
+) -> u32 {
+    |gba|::save_kind_code(dev.gba.save_kind)
+}
+
+public machine has_rtc(
+    dev: @HandheldDevice
+) -> bool8 {
+    dev.gba.has_rtc
+}
+
+public machine rom_title_slice<'a>(
+    dev: @'a HandheldDevice
+) -> @'a [u8] {
+    let n: u64 = match (dev.gba.rom_title_len as u64) <= dev.gba.rom_title.length {
+        true -> dev.gba.rom_title_len as u64,
+        false -> dev.gba.rom_title.length
+    };
+    @dev.gba.rom_title[..n]
+}
+
+public machine game_code_slice<'a>(
+    dev: @'a HandheldDevice
+) -> @'a [u8] {
+    let n: u64 = match (dev.gba.game_code_len as u64) <= dev.gba.game_code.length {
+        true -> dev.gba.game_code_len as u64,
+        false -> dev.gba.game_code.length
+    };
+    @dev.gba.game_code[..n]
+}
+
+public machine cart_bus_snapshot(
+    dev: @HandheldDevice
+) -> |cart_bus|::CartBusSnapshot {
+    let pgood: bool8 = dev.power.rail.power_good;
+    let seated: bool8 = dev.cartridge_inserted;
+    let active: bool8 = pgood && seated;
+    let vdd_mv: i32 = match pgood {
+        true -> (dev.power.rail.rail_mv & 0x7FFF_FFFFu32) as i32,
+        false -> 0
+    };
+    let irq_pending: bool8 = (dev.gba.regs.if_reg & 0x2000u16) != 0u16;
+    |cart_bus|::CartBusSnapshot {
+        cart_seated: seated,
+        gbc_mode_switch: false,
+        vdd_mv: vdd_mv,
+        rom_addr: dev.gba.last_rom_addr,
+        rom_data: dev.gba.last_rom_data,
+        cs_n: !active,
+        cs2_n: !(active && dev.gba.save_writes > 0u64),
+        rd_n: !active,
+        wr_n: true,
+        irq_n: !irq_pending,
+        phi_hz: match active {
+            true -> 4194304u32,
+            false -> 0u32
+        },
+        save_kind: cart_save_code(dev),
+        has_rtc: dev.gba.has_rtc,
+        rom_size_bytes: dev.gba.rom_len,
+        rom_reads: dev.gba.rom_reads,
+        save_writes: dev.gba.save_writes
+    }
+}
+
+public machine vram_pixel(
+    mem: @|gba|::GbaMemory,
+    dev: @HandheldDevice,
+    x: u32,
+    y: u32
+) -> u16 {
+    let valid: bool8 = x < SCREEN_W && y < SCREEN_H && display_active(dev);
+    let idx: u64 = (y as u64) *| (SCREEN_W as u64) +| (x as u64);
+    transition valid && idx < mem.vram_screen.length {
+        true -> mem.vram_screen[idx] & 0x7FFFu16,
+        false -> 0u16
+    }
+}
+
+public machine framebuffer_u16<'a>(
+    mem: @'a |gba|::GbaMemory
+) -> @'a [u16] {
+    |gba|::framebuffer_u16(mem)
+}
+
+public machine waveform_sample(
+    dev: @HandheldDevice,
+    index: u32
+) -> WaveformSample {
+    let count: u32 = dev.waveform_count;
+    let valid: bool8 = index < count && count <= WAVEFORM_LEN;
+    let start: u32 = match count < WAVEFORM_LEN {
+        true -> 0u32,
+        false -> dev.waveform_head
+    };
+    let slot: u64 = ((start +| index) % WAVEFORM_LEN) as u64;
+    transition valid && slot < dev.waveform.length {
+        true -> dev.waveform[slot],
+        false -> WaveformSample { .. }
+    }
+}

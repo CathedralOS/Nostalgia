@@ -72,7 +72,9 @@ public data GbaApu [copy] {
     soundcnt_h: u16;
     soundcnt_x: u16;
     soundbias: u16;
-    wave_ram: [u8; 16];
+    // Dual-bank 32-byte Wave RAM (2 x 16-byte banks; SOUND3CNT_L bit 6 selects playback bank,
+    // CPU accesses opposite bank, bit 5 selects 32-step vs 64-step 2-bank playback).
+    wave_ram: [u8; 32];
     fifo_a: DirectSoundFifo;
     fifo_b: DirectSoundFifo;
     ch1: PsgSquareState;
@@ -87,6 +89,11 @@ public data GbaApu [copy] {
     audio_write_frame: u32;
     audio_frame_count: u32;
     total_samples_generated: u64;
+    // Physical GBA hardware volume wheel (0..255, 255 = 100%) and per-channel
+    // mute mask (bit 0..3 = PSG1..4, bit 4 = FIFO A, bit 5 = FIFO B, bit 7 = master mute).
+    hardware_volume: u8;
+    channel_mute_mask: u8;
+    audio_pcm_hash: u64;
 }
 
 public machine create_fifo(
@@ -229,8 +236,64 @@ public machine create_apu(
         ch2: create_square_state(),
         ch3: create_wave_state(),
         ch4: create_noise_state(),
+        hardware_volume: 255u8,
+        channel_mute_mask: 0u8,
+        audio_pcm_hash: 0xCBF2_9CE4_8422_2325u64,
         ..
     }
+}
+
+public machine read_wave_ram_halfword(
+    apu: @GbaApu,
+    wave_offset: u64
+) -> u16
+    requires wave_offset <= 14u64
+    reaches none
+{
+    // CPU always accesses the bank NOT currently selected for playback (`bit 6 ^ 1`).
+    let cpu_bank_base: u64 = match (apu.sound3cnt_l & 0x0040u16) != 0u16 {
+        true -> 0u64,
+        false -> 16u64
+    };
+    let idx: u64 = cpu_bank_base + wave_offset;
+    let lo: u16 = apu.wave_ram[idx] as u16;
+    let hi: u16 = apu.wave_ram[idx + 1u64] as u16;
+    lo | (hi << 8u16)
+}
+
+public machine write_wave_ram_halfword(
+    apu: @mutable GbaApu,
+    wave_offset: u64,
+    value: u16
+)
+    requires wave_offset <= 14u64
+    reaches none
+{
+    let cpu_bank_base: u64 = match (apu.sound3cnt_l & 0x0040u16) != 0u16 {
+        true -> 0u64,
+        false -> 16u64
+    };
+    let idx: u64 = cpu_bank_base + wave_offset;
+    apu.wave_ram[idx] = (value & 0xFFu16) as u8;
+    apu.wave_ram[idx + 1u64] = ((value >> 8u16) & 0xFFu16) as u8;
+}
+
+public machine set_hardware_volume(
+    apu: @mutable GbaApu,
+    level: u8
+)
+    reaches none
+{
+    apu.hardware_volume = level;
+}
+
+public machine set_channel_mute_mask(
+    apu: @mutable GbaApu,
+    mask: u8
+)
+    reaches none
+{
+    apu.channel_mute_mask = mask;
 }
 
 public machine init_apu(
@@ -267,6 +330,9 @@ public machine init_apu(
     apu.audio_write_frame = 0u32;
     apu.audio_frame_count = 0u32;
     apu.total_samples_generated = 0u64;
+    apu.hardware_volume = 255u8;
+    apu.channel_mute_mask = 0u8;
+    apu.audio_pcm_hash = 0xCBF2_9CE4_8422_2325u64;
 }
 
 machine update_soundcnt_x_status(
@@ -914,28 +980,42 @@ machine step_psg_wave(
     cnt_l: u16,
     cnt_h: u16,
     cnt_x: u16,
-    wave_ram: @[u8; 16]
+    wave_ram: @[u8; 32]
 ) -> i32
     reaches none
 {
     let active: bool8 = ch.enabled && ((cnt_l & 0x0080u16) != 0u16);
     transition active {
         false -> 0i32,
-        true -> advance_and_sample(ch, cnt_h, cnt_x, wave_ram)
+        true -> advance_and_sample(ch, cnt_l, cnt_h, cnt_x, wave_ram)
     }
 
     machine advance_and_sample(
         ch: @mutable PsgWaveState,
+        cnt_l: u16,
         cnt_h: u16,
         cnt_x: u16,
-        wave_ram: @[u8; 16]
+        wave_ram: @[u8; 32]
     ) -> i32
         reaches none
     {
         let period: i32 = wave_period_cycles(cnt_x & 0x07FFu16);
         let next_t: i32 = ch.freq_timer -% 512i32;
-        advance_timer(ch, next_t, period, 64u32);
-        let idx: u64 = ((ch.sample_index >> 1u8) & 15u8) as u64;
+        let dual_bank: bool8 = (cnt_l & 0x0020u16) != 0u16;
+        let index_mask: u8 = match dual_bank {
+            true -> 63u8,
+            false -> 31u8
+        };
+        advance_timer(ch, next_t, period, index_mask, 64u32);
+        let start_bank: u64 = match (cnt_l & 0x0040u16) != 0u16 {
+            true -> 16u64,
+            false -> 0u64
+        };
+        let raw_byte: u64 = ((ch.sample_index >> 1u8) & 31u8) as u64;
+        let idx: u64 = match dual_bank {
+            true -> (start_bank +% raw_byte) & 31u64,
+            false -> start_bank + (raw_byte & 15u64)
+        };
         let byte_val: u8 = wave_ram[idx];
         let nibble: i32 = match (ch.sample_index & 1u8) == 0u8 {
             true -> ((byte_val >> 4u8) & 0x0Fu8) as i32,
@@ -968,6 +1048,7 @@ machine step_psg_wave(
         ch: @mutable PsgWaveState,
         timer_val: i32,
         period: i32,
+        index_mask: u8,
         budget: u32
     )
         terminates by budget
@@ -975,7 +1056,7 @@ machine step_psg_wave(
     {
         transition (timer_val > 0i32) || (budget == 0u32) {
             true -> store_timer(ch, timer_val),
-            false -> wrap_once(ch, timer_val +% period, period, budget - 1u32)
+            false -> wrap_once(ch, timer_val +% period, period, index_mask, budget - 1u32)
         }
     }
 
@@ -992,13 +1073,14 @@ machine step_psg_wave(
         ch: @mutable PsgWaveState,
         next_t: i32,
         period: i32,
+        index_mask: u8,
         next_budget: u32
     )
         terminates by next_budget
         reaches none
     {
-        ch.sample_index = (ch.sample_index +% 1u8) & 31u8;
-        advance_timer(ch, next_t, period, next_budget);
+        ch.sample_index = (ch.sample_index +% 1u8) & index_mask;
+        advance_timer(ch, next_t, period, index_mask, next_budget);
     }
 }
 
@@ -1346,13 +1428,30 @@ machine clamp_i32_to_i16(
     }
 }
 
+machine scale_by_hardware_volume(
+    sample: i16,
+    volume: u8,
+    master_muted: bool8
+) -> i16
+    reaches none
+{
+    transition {
+        master_muted || (volume == 0u8) -> 0i16,
+        volume == 255u8 -> sample,
+        _ -> (((sample as i32) *% (volume as i32)) >> 8i32) as i16
+    }
+}
+
 machine push_stereo_frame(
     apu: @mutable GbaApu,
-    left: i16,
-    right: i16
+    raw_left: i16,
+    raw_right: i16
 )
     reaches none
 {
+    let master_muted: bool8 = (apu.channel_mute_mask & 0x80u8) != 0u8;
+    let left: i16 = scale_by_hardware_volume(raw_left, apu.hardware_volume, master_muted);
+    let right: i16 = scale_by_hardware_volume(raw_right, apu.hardware_volume, master_muted);
     let w_idx: u64 = ((apu.audio_write_frame & AUDIO_RING_FRAME_MASK) as u64) * 2u64;
     apu.audio_ring[w_idx] = left;
     apu.audio_ring[w_idx + 1u64] = right;
@@ -1366,6 +1465,8 @@ machine push_stereo_frame(
         true -> AUDIO_RING_FRAMES as u32,
         false -> apu.audio_frame_count +% 1u32
     };
+    let packed: u64 = (((left as i32) & 0xFFFFi32) as u64) | ((((right as i32) & 0xFFFFi32) as u64) << 16u64);
+    apu.audio_pcm_hash = (apu.audio_pcm_hash ^ packed) *% 0x0000_0100_0000_01B3u64;
     apu.total_samples_generated = apu.total_samples_generated +% 1u64;
 }
 
@@ -1396,8 +1497,16 @@ machine synthesize_one_stereo_frame(
         let sc_h: u16 = apu.soundcnt_h;
 
         // Direct Sound FIFO A & B: signed 8-bit PCM (-128..+127) with 50%/100% volume & L/R routing.
-        let raw_a: i32 = u8_as_signed_i32(apu.fifo_a.current_sample);
-        let raw_b: i32 = u8_as_signed_i32(apu.fifo_b.current_sample);
+        let mute_a: bool8 = (apu.channel_mute_mask & 0x10u8) != 0u8;
+        let mute_b: bool8 = (apu.channel_mute_mask & 0x20u8) != 0u8;
+        let raw_a: i32 = match mute_a {
+            true -> 0i32,
+            false -> u8_as_signed_i32(apu.fifo_a.current_sample)
+        };
+        let raw_b: i32 = match mute_b {
+            true -> 0i32,
+            false -> u8_as_signed_i32(apu.fifo_b.current_sample)
+        };
         let scaled_a: i32 = match (sc_h & 0x0004u16) != 0u16 {
             true -> raw_a *% 64i32,
             false -> raw_a *% 32i32
@@ -1447,19 +1556,19 @@ machine synthesize_one_stereo_frame(
     )
         reaches none
     {
-        let s1: i32 = match apu.ch1.enabled {
+        let s1: i32 = match apu.ch1.enabled && ((apu.channel_mute_mask & 0x01u8) == 0u8) {
             true -> step_psg_square(@mutable apu.ch1, apu.sound1cnt_h, apu.sound1cnt_x),
             false -> 0i32
         };
-        let s2: i32 = match apu.ch2.enabled {
+        let s2: i32 = match apu.ch2.enabled && ((apu.channel_mute_mask & 0x02u8) == 0u8) {
             true -> step_psg_square(@mutable apu.ch2, apu.sound2cnt_l, apu.sound2cnt_h),
             false -> 0i32
         };
-        let s3: i32 = match apu.ch3.enabled {
+        let s3: i32 = match apu.ch3.enabled && ((apu.channel_mute_mask & 0x04u8) == 0u8) {
             true -> step_psg_wave(@mutable apu.ch3, apu.sound3cnt_l, apu.sound3cnt_h, apu.sound3cnt_x, @apu.wave_ram),
             false -> 0i32
         };
-        let s4: i32 = match apu.ch4.enabled {
+        let s4: i32 = match apu.ch4.enabled && ((apu.channel_mute_mask & 0x08u8) == 0u8) {
             true -> step_psg_noise(@mutable apu.ch4, apu.sound4cnt_h),
             false -> 0i32
         };

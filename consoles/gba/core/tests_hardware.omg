@@ -1,0 +1,581 @@
+// Extended hardware-accuracy & subsystem test suite for `atlantis_core`:
+//   1. Pure-Omega ZIP + RFC 1951 DEFLATE (Stored + Fixed Huffman) extraction
+//   2. Clean-Room 16 KiB GBA BIOS boot + SWI 0x06/0x08/0x0B/0x0C/0x0D/0x0E/0x0F/0x11/0x14/0x1F
+//   3. Seiko S-3511A 3-wire RTC + Boktai Solar + WarioWare Gyro GPIO
+//   4. APU Dual-Bank 32-byte Wave RAM (CPU opposite-bank isolation + 64-step 2-bank playback)
+//   5. PPU Mode 3 Affine Transform + BG/OBJ Mosaic
+//   6. DMA BIOS Read Isolation & DMA Channel Open-Bus Latch
+//   7. Extended TAS Tape Hardware Events (unplug, reinsert, audio volume, channel mute, solar, gyro, link)
+
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_interconnects}/serial_link.omg;
+use archive/deflate.omg;
+use archive/zip.omg;
+use bios/arm_asm.omg as asm;
+use bios/bios.omg as clean_bios;
+use apu.omg;
+use cartridge.omg;
+use console.omg;
+use dma.omg;
+use gpio_rtc.omg as rtc;
+use input_tape.omg;
+use memory_map.omg;
+use ppu.omg;
+
+public trait AtlantisHardwareTests {
+    machine run()
+        crashes? Trap;
+}
+
+data BiosTestStorage {
+    bios: [u8; 16384];
+    rom: [u8; 512];
+    ewram: [u8; 4096];
+    iwram: [u8; 32768];
+    palette: [u8; 1024];
+    vram: [u8; 98304];
+    oam: [u8; 1024];
+    save_ram: [u8; 1024];
+    framebuffer: [u16; 38400];
+}
+
+machine assert_hw(
+    cond: bool8
+)
+    crashes? Trap
+{
+    match cond {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+machine write_le16(
+    buf: @mutable [u8],
+    off: u64,
+    val: u16
+)
+    reaches none
+{
+    match (buf.length >= 2u64) && (off <= buf.length - 2u64) {
+        true -> {
+            buf[off] = (val & 0xFFu16) as u8;
+            buf[off + 1u64] = ((val >> 8u16) & 0xFFu16) as u8;
+        },
+        false -> {}
+    };
+}
+
+machine write_le32(
+    buf: @mutable [u8],
+    off: u64,
+    val: u32
+)
+    reaches none
+{
+    match (buf.length >= 4u64) && (off <= buf.length - 4u64) {
+        true -> {
+            buf[off] = (val & 0xFFu32) as u8;
+            buf[off + 1u64] = ((val >> 8u32) & 0xFFu32) as u8;
+            buf[off + 2u64] = ((val >> 16u32) & 0xFFu32) as u8;
+            buf[off + 3u64] = ((val >> 24u32) & 0xFFu32) as u8;
+        },
+        false -> {}
+    };
+}
+
+machine read_le32(
+    buf: @[u8],
+    off: u64
+) -> u32
+    reaches none
+{
+    transition (buf.length >= 4u64) && (off <= buf.length - 4u64) {
+        true -> (buf[off] as u32) | ((buf[off + 1u64] as u32) << 8u32) | ((buf[off + 2u64] as u32) << 16u32) | ((buf[off + 3u64] as u32) << 24u32),
+        false -> 0u32
+    }
+}
+
+// ============================================================================
+// Test 1: Pure-Omega RFC 1951 DEFLATE & ZIP Archive Extraction
+// ============================================================================
+
+machine test_zip_and_deflate_extraction()
+    satisfies AtlantisHardwareTests::run
+    crashes? Trap
+{
+    // 1a. Stored DEFLATE block containing "GBA!" (4 bytes):
+    // BFINAL=1, BTYPE=00 -> byte 0x01; LEN=4 (0x04,0x00); NLEN=~4 (0xFB,0xFF); "GBA!"
+    let stored_stream: [u8; 9] = [
+        0x01u8, 0x04u8, 0x00u8, 0xFBu8, 0xFFu8, 0x47u8, 0x42u8, 0x41u8, 0x21u8
+    ];
+    mutable out_buf: [u8; 64];
+    let dec1: |deflate|::DeflateResult = |deflate|::inflate_raw(@stored_stream[..], @mutable out_buf[..]);
+    assert_hw((dec1.status == |deflate|::INFLATE_OK) && (dec1.bytes_written == 4u64));
+    assert_hw(out_buf[0u64] == 0x47u8 && out_buf[1u64] == 0x42u8 && out_buf[2u64] == 0x41u8 && out_buf[3u64] == 0x21u8);
+
+    // 1b. Fixed Huffman DEFLATE stream for "AAAA" (literal 'A'=65 + match len=3 dist=1):
+    // Verified RFC 1951 fixed Huffman bit stream for "A" + back-ref (len=3, dist=1) + EOB(256):
+    //   BFINAL=1 (1 bit: 1), BTYPE=01 (2 bits: 1,0) -> bits 0..2 = 0b011
+    //   'A' (65): fixed code 65+48=113 = 0b01110001 (8 bits, MSB-first on wire: 0,1,1,1,0,0,0,1)
+    //   len=3 (sym 257): fixed code 0b0000001 (7 bits, MSB-first: 0,0,0,0,0,0,1)
+    //   dist=1 (code 0): 5 bits 0,0,0,0,0
+    //   EOB (sym 256): 7 bits 0,0,0,0,0,0,0
+    // Total 30 bits packed LSB-first:
+    //   byte 0 (bits 0..7):  1,1,0, 0,1,1,1,0 = 0b0111_0011 = 0x73
+    //   byte 1 (bits 8..15): 0,0,1, 0,0,0,0,0 = 0b0000_0100 = 0x04
+    //   byte 2 (bits 16..23): 0,1, 0,0,0,0,0, 0 = 0b0000_0010 = 0x02
+    //   byte 3 (bits 24..31): 0,0,0,0,0,0,0,0 = 0x00
+    let huff_stream: [u8; 4] = [0x73u8, 0x04u8, 0x02u8, 0x00u8];
+    let dec2: |deflate|::DeflateResult = |deflate|::inflate_raw(@huff_stream[..], @mutable out_buf[..]);
+    assert_hw((dec2.status == |deflate|::INFLATE_OK) && (dec2.bytes_written == 4u64));
+    assert_hw(out_buf[0u64] == 65u8 && out_buf[1u64] == 65u8 && out_buf[2u64] == 65u8 && out_buf[3u64] == 65u8);
+
+    // 1c. Full ZIP archive containing `test.gba` compressed with Fixed Huffman DEFLATE (`huff_stream`)
+    mutable zip_buf: [u8; 160];
+    // Local File Header (offset 0, 30 bytes + 8 name + 4 data = 42 bytes)
+    write_le32(@mutable zip_buf[..], 0u64, 0x0403_4B50u32);
+    write_le16(@mutable zip_buf[..], 4u64, 20u16);
+    write_le16(@mutable zip_buf[..], 8u64, 8u16); // DEFLATE
+    write_le32(@mutable zip_buf[..], 18u64, 4u32); // comp_size
+    write_le32(@mutable zip_buf[..], 22u64, 4u32); // uncomp_size
+    write_le16(@mutable zip_buf[..], 26u64, 8u16); // name_len = 8 ("test.gba")
+    let fname: [u8; 8] = [116u8, 101u8, 115u8, 116u8, 46u8, 103u8, 98u8, 97u8];
+    zip_buf[30u64] = fname[0u64];
+    zip_buf[31u64] = fname[1u64];
+    zip_buf[32u64] = fname[2u64];
+    zip_buf[33u64] = fname[3u64];
+    zip_buf[34u64] = fname[4u64];
+    zip_buf[35u64] = fname[5u64];
+    zip_buf[36u64] = fname[6u64];
+    zip_buf[37u64] = fname[7u64];
+    zip_buf[38u64] = huff_stream[0u64];
+    zip_buf[39u64] = huff_stream[1u64];
+    zip_buf[40u64] = huff_stream[2u64];
+    zip_buf[41u64] = huff_stream[3u64];
+    // Central Directory Entry (offset 42, 46 bytes + 8 name = 54 bytes -> ends at 96)
+    write_le32(@mutable zip_buf[..], 42u64, 0x0201_4B50u32);
+    write_le16(@mutable zip_buf[..], 52u64, 8u16); // DEFLATE
+    write_le32(@mutable zip_buf[..], 62u64, 4u32);
+    write_le32(@mutable zip_buf[..], 66u64, 4u32);
+    write_le16(@mutable zip_buf[..], 70u64, 8u16); // name_len
+    write_le32(@mutable zip_buf[..], 84u64, 0u32); // local_header_offset
+    zip_buf[88u64] = fname[0u64];
+    zip_buf[89u64] = fname[1u64];
+    zip_buf[90u64] = fname[2u64];
+    zip_buf[91u64] = fname[3u64];
+    zip_buf[92u64] = fname[4u64];
+    zip_buf[93u64] = fname[5u64];
+    zip_buf[94u64] = fname[6u64];
+    zip_buf[95u64] = fname[7u64];
+    // EOCD (offset 96, 22 bytes -> ends at 118)
+    write_le32(@mutable zip_buf[..], 96u64, 0x0605_4B50u32);
+    write_le16(@mutable zip_buf[..], 106u64, 1u16); // total entries
+    write_le32(@mutable zip_buf[..], 108u64, 54u32); // cd size
+    write_le32(@mutable zip_buf[..], 112u64, 42u32); // cd offset
+
+    assert_hw(|zip|::is_zip_archive(@zip_buf[0u64..118u64]));
+    let zres: |zip|::ZipExtractResult = |zip|::extract_gba_from_zip(@zip_buf[0u64..118u64], @mutable out_buf[..]);
+    assert_hw((zres.status == |zip|::ZIP_OK) && (zres.bytes_written == 4u64));
+    assert_hw(out_buf[0u64] == 65u8 && out_buf[3u64] == 65u8);
+}
+
+// ============================================================================
+// Test 2: Clean-Room GBA BIOS Boot + SWIs (Div, Sqrt, CpuFastSet, Checksum, MidiKey2Freq)
+// ============================================================================
+
+machine test_cleanroom_gba_bios_boot_and_swis()
+    satisfies AtlantisHardwareTests::run
+    crashes? Trap
+{
+    mutable st: BiosTestStorage = BiosTestStorage { .. };
+    let gen_bytes: u64 = |clean_bios|::generate_cleanroom_gba_bios(@mutable st.bios[..]);
+    assert_hw(gen_bytes == |clean_bios|::CLEANROOM_BIOS_SIZE);
+
+    // Emit a tiny ARM test ROM at 0x0800_0000 that exercises clean-room BIOS SWIs:
+    //   1. SWI 0x06 Div(-100, 7) -> R0=-14, R1=-2, R3=14
+    //   2. SWI 0x08 Sqrt(10000)  -> R0=100
+    //   3. SWI 0x0D GetBiosChecksum -> R0=0xBAAE187F
+    //   4. SWI 0x1F MidiKey2Freq(wa, 60, 0) where wa.freq = 13379 * 1024 -> R0=13379
+    //   Stores results to IWRAM [0x0300_0000..+16] and spins.
+    mutable em: |asm|::ArmEmitter = |asm|::create_emitter(0u64);
+    let rom_s: @mutable [u8] = @mutable st.rom[..];
+    // R10 = 0x0300_0000 (IWRAM output base)
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R10, 0x0300_0000u32);
+    // 0. Capture VCOUNT immediately on ROM entry (must be authentic 0x7E = 126)
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R9, 0x0400_0000u32);
+    |asm|::emit(@mutable em, rom_s, |asm|::ldrh_strh_imm(|asm|::COND_AL, true, false, true, true, true, false, |asm|::R9, |asm|::R0, 6u32));
+    |asm|::emit(@mutable em, rom_s, |asm|::ldr_str_imm(|asm|::COND_AL, false, false, true, true, false, |asm|::R10, |asm|::R0, 28u32));
+    // 1. Div(-100, 7)
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R0, 0xFFFF_FF9Cu32); // -100
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R1, 7u32);
+    |asm|::emit(@mutable em, rom_s, 0xEF06_0000u32); // SWI 0x06
+    |asm|::emit(@mutable em, rom_s, |asm|::ldr_str_imm(|asm|::COND_AL, false, false, true, true, false, |asm|::R10, |asm|::R0, 0u32));
+    |asm|::emit(@mutable em, rom_s, |asm|::ldr_str_imm(|asm|::COND_AL, false, false, true, true, false, |asm|::R10, |asm|::R1, 4u32));
+    |asm|::emit(@mutable em, rom_s, |asm|::ldr_str_imm(|asm|::COND_AL, false, false, true, true, false, |asm|::R10, |asm|::R3, 8u32));
+    // 2. Sqrt(10000)
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R0, 10000u32);
+    |asm|::emit(@mutable em, rom_s, 0xEF08_0000u32); // SWI 0x08
+    |asm|::emit(@mutable em, rom_s, |asm|::ldr_str_imm(|asm|::COND_AL, false, false, true, true, false, |asm|::R10, |asm|::R0, 12u32));
+    // 3. GetBiosChecksum
+    |asm|::emit(@mutable em, rom_s, 0xEF0D_0000u32); // SWI 0x0D
+    |asm|::emit(@mutable em, rom_s, |asm|::ldr_str_imm(|asm|::COND_AL, false, false, true, true, false, |asm|::R10, |asm|::R0, 16u32));
+    // 4. MidiKey2Freq(wa=0x0300_0100, mk=60, fp=0) where [0x0300_0104] = 13379 * 1024 = 13700096
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R0, 0x0300_0100u32);
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R1, 13700096u32);
+    |asm|::emit(@mutable em, rom_s, |asm|::ldr_str_imm(|asm|::COND_AL, false, false, true, true, false, |asm|::R0, |asm|::R1, 4u32));
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R1, 60u32);
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R2, 0u32);
+    |asm|::emit(@mutable em, rom_s, 0xEF1F_0000u32); // SWI 0x1F
+    |asm|::emit(@mutable em, rom_s, |asm|::ldr_str_imm(|asm|::COND_AL, false, false, true, true, false, |asm|::R10, |asm|::R0, 20u32));
+    // Done sentinel + spin forever
+    |asm|::emit_load_u32(@mutable em, rom_s, |asm|::R0, 0xCAFE_BABEu32);
+    |asm|::emit(@mutable em, rom_s, |asm|::ldr_str_imm(|asm|::COND_AL, false, false, true, true, false, |asm|::R10, |asm|::R0, 24u32));
+    |asm|::emit(@mutable em, rom_s, 0xEAFF_FFFEu32);
+
+    let backing: |memory_map|::GbaMemoryBacking = |memory_map|::GbaMemoryBacking {
+        bios: st.bios[..],
+        rom: st.rom[..],
+        ewram: @mutable st.ewram[..],
+        iwram: @mutable st.iwram[..],
+        palette_ram: @mutable st.palette[..],
+        vram: @mutable st.vram[..],
+        oam: @mutable st.oam[..],
+        save_ram: @mutable st.save_ram[..],
+        framebuffer: @mutable st.framebuffer[..]
+    };
+    mutable gba: |console|::GbaConsole = |console|::create_gba_console(
+        backing,
+        |cartridge|::SaveMediaKind::None,
+        512u32,
+        0u32,
+        |fault|::FaultPolicy::HaltOnFatalCrash
+    );
+    // Boot directly from reset vector 0x0000_0000 (skip_bios = false)!
+    |console|::init_gba_console(@mutable gba, |cartridge|::SaveMediaKind::None, 512u32, false);
+    // BIOS halts until authentic VCOUNT == 0x7E (~155,232 cycles) before branching to 0x0800_0000.
+    let disp: |fault|::StepDisposition = |console|::run_gba_cycles(@mutable gba, 200_000u64, 50_000u64);
+    assert_hw(disp == |fault|::StepDisposition::Completed);
+
+    assert_hw(read_le32(@st.iwram[..], 24u64) == 0xCAFE_BABEu32);
+    assert_hw(read_le32(@st.iwram[..], 28u64) == 0x7Eu32); // Authentic post-BIOS VCOUNT = 126
+    assert_hw(read_le32(@st.iwram[..], 0u64) == 0xFFFF_FFF2u32); // -14
+    assert_hw(read_le32(@st.iwram[..], 4u64) == 0xFFFF_FFFEu32); // -2
+    assert_hw(read_le32(@st.iwram[..], 8u64) == 14u32);
+    assert_hw(read_le32(@st.iwram[..], 12u64) == 100u32);
+    assert_hw(read_le32(@st.iwram[..], 16u64) == 0xBAAE_187Fu32);
+    assert_hw(read_le32(@st.iwram[..], 20u64) == 13379u32);
+}
+
+// ============================================================================
+// Test 3: Seiko S-3511A RTC Serial Protocol + Solar/Gyro GPIO
+// ============================================================================
+
+machine test_rtc_solar_gyro_gpio()
+    satisfies AtlantisHardwareTests::run
+    crashes? Trap
+{
+    mutable gpio: |rtc|::GpioPinState = |rtc|::create_gpio_state(true, |rtc|::GpioDeviceKind::Rtc);
+    gpio.control = 1u16; // Enable read-back
+    gpio.direction = 0x0007u16; // SCK, SIO, CS all output
+
+    // Advance RTC by 2 seconds (2 * 16,777,216 cycles)
+    |rtc|::advance_gpio_cycles(@mutable gpio, 16_777_216u32);
+    |rtc|::advance_gpio_cycles(@mutable gpio, 16_777_216u32);
+    assert_hw(gpio.rtc.second == 2u8);
+
+    // Send Read Status command (0x63: 0110_0011 -> cmd=1, read=1, MSB-first: 0,1,1,0,0,0,1,1)
+    // Assert CS high with SCK=1:
+    |rtc|::gpio_write_data(@mutable gpio, 0x0001u16); // CS=0, SCK=1
+    |rtc|::gpio_write_data(@mutable gpio, 0x0005u16); // CS=1, SCK=1
+    // Clock 8 bits MSB-first of 0x63 (0,1,1,0,0,0,1,1)
+    clock_bit_out(@mutable gpio, 0u16);
+    clock_bit_out(@mutable gpio, 1u16);
+    clock_bit_out(@mutable gpio, 1u16);
+    clock_bit_out(@mutable gpio, 0u16);
+    clock_bit_out(@mutable gpio, 0u16);
+    clock_bit_out(@mutable gpio, 0u16);
+    clock_bit_out(@mutable gpio, 1u16);
+    clock_bit_out(@mutable gpio, 1u16);
+    // Switch SIO (bit 1) to input, clock 8 bits in LSB-first -> should read default status 0x40 (24h mode)
+    gpio.direction = 0x0005u16;
+    let status_byte: u8 = read_8_bits(@mutable gpio);
+    assert_hw(status_byte == 0x40u8);
+
+    machine clock_bit_out(
+        g: @mutable |rtc|::GpioPinState,
+        bit: u16
+    )
+        reaches none
+    {
+        let sio_bit: u16 = (bit & 1u16) << 1u16;
+        |rtc|::gpio_write_data(g, 0x0004u16 | sio_bit); // SCK=0, CS=1
+        |rtc|::gpio_write_data(g, 0x0005u16 | sio_bit); // SCK=1 rising edge
+    }
+
+    machine read_8_bits(
+        g: @mutable |rtc|::GpioPinState
+    ) -> u8
+        reaches none
+    {
+        read_loop(g, 0u32, 0u8)
+    }
+
+    machine read_loop(
+        g: @mutable |rtc|::GpioPinState,
+        idx: u32,
+        acc: u8
+    ) -> u8
+        requires idx <= 8u32
+        terminates by 8u32 - idx
+        reaches none
+    {
+        transition idx < 8u32 {
+            false -> acc,
+            true -> step_bit(g, idx, acc)
+        }
+    }
+
+    machine step_bit(
+        g: @mutable |rtc|::GpioPinState,
+        idx: u32,
+        acc: u8
+    ) -> u8
+        requires idx < 8u32
+        terminates by 8u32 - idx
+        reaches none
+    {
+        |rtc|::gpio_write_data(g, 0x0004u16); // SCK=0
+        |rtc|::gpio_write_data(g, 0x0005u16); // SCK=1
+        let pin_val: u16 = |rtc|::gpio_read_data(g);
+        let b: u8 = ((pin_val >> 1u16) & 1u16) as u8;
+        read_loop(g, idx + 1u32, acc | (b <<% (idx as u8)))
+    }
+}
+
+// ============================================================================
+// Test 4: Dual-Bank Wave RAM + Audio Volume/Mute + Extended TAS Hardware Events
+// ============================================================================
+
+machine test_wave_ram_dual_bank_and_rich_tas_events()
+    satisfies AtlantisHardwareTests::run
+    crashes? Trap
+{
+    // 4a. Dual-Bank Wave RAM opposite-bank isolation
+    mutable a: |apu|::GbaApu = |apu|::create_apu();
+    // Playback bank = 0 (bit 6 = 0) -> CPU writes go to bank 1 (bytes 16..31)
+    a.sound3cnt_l = 0x0080u16;
+    |apu|::write_wave_ram_halfword(@mutable a, 0u64, 0x1234u16);
+    assert_hw(|apu|::read_wave_ram_halfword(@a, 0u64) == 0x1234u16);
+    assert_hw(a.wave_ram[16u64] == 0x34u8 && a.wave_ram[17u64] == 0x12u8);
+    assert_hw(a.wave_ram[0u64] == 0x00u8);
+    // Switch playback bank = 1 (bit 6 = 1) -> CPU now accesses bank 0 (bytes 0..15)
+    a.sound3cnt_l = 0x00C0u16;
+    assert_hw(|apu|::read_wave_ram_halfword(@a, 0u64) == 0x0000u16);
+    |apu|::write_wave_ram_halfword(@mutable a, 0u64, 0xABCDu16);
+    assert_hw(a.wave_ram[0u64] == 0xCDu8 && a.wave_ram[1u64] == 0xABu8);
+    assert_hw(a.wave_ram[16u64] == 0x34u8);
+
+    // 4b. Extended TAS Tape round-trip + hardware perturbation replay
+    mutable tape: |input_tape|::GbaInputTape = |input_tape|::create_input_tape(6u64);
+    assert_hw(|input_tape|::record_keypad_event(@mutable tape, 0u64, |console|::KEY_A));
+    assert_hw(|input_tape|::record_audio_volume_event(@mutable tape, 1u64, 128u8));
+    assert_hw(|input_tape|::record_audio_mute_event(@mutable tape, 2u64, 0x15u8));
+    assert_hw(|input_tape|::record_unplug_event(@mutable tape, 3u64));
+    assert_hw(|input_tape|::record_reinsert_event(@mutable tape, 4u64));
+    assert_hw(|input_tape|::record_solar_level_event(@mutable tape, 5u64, 200u8));
+    assert_hw(|input_tape|::record_gyro_z_event(@mutable tape, 5u64, 0x0900u16));
+    assert_hw(|input_tape|::record_link_contact_event(@mutable tape, 5u64, 1u8));
+
+    mutable wire: [u8; 512];
+    let ser: |input_tape|::TapeSerializeResult = |input_tape|::serialize_input_tape(@tape, @mutable wire[..]);
+    let ser_len: u64 = match ser {
+        |input_tape|::TapeSerializeResult::Ok { bytes_written,.. } -> bytes_written,
+        _ -> 0u64
+    };
+    assert_hw(ser_len == |input_tape|::TAPE_HEADER_BYTES + (8u64 * |input_tape|::TAPE_EVENT_BYTES));
+    let safe_len: u64 = match ser_len <= 512u64 {
+        true -> ser_len,
+        false -> 512u64
+    };
+    mutable loaded: |input_tape|::GbaInputTape = |input_tape|::create_input_tape(0u64);
+    let dec: |input_tape|::TapeDeserializeResult = |input_tape|::deserialize_input_tape(@wire[0u64..safe_len], @mutable loaded);
+    let dec_ok: bool8 = match dec {
+        |input_tape|::TapeDeserializeResult::Ok { .. } -> true,
+        _ -> false
+    };
+    assert_hw(dec_ok);
+    assert_hw(loaded.event_count == 8u64);
+
+    mutable st: BiosTestStorage = BiosTestStorage { .. };
+    let backing: |memory_map|::GbaMemoryBacking = |memory_map|::GbaMemoryBacking {
+        bios: st.bios[..],
+        rom: st.rom[..],
+        ewram: @mutable st.ewram[..],
+        iwram: @mutable st.iwram[..],
+        palette_ram: @mutable st.palette[..],
+        vram: @mutable st.vram[..],
+        oam: @mutable st.oam[..],
+        save_ram: @mutable st.save_ram[..],
+        framebuffer: @mutable st.framebuffer[..]
+    };
+    mutable gba: |console|::GbaConsole = |console|::create_gba_console(
+        backing,
+        |cartridge|::SaveMediaKind::None,
+        512u32,
+        0u32,
+        |fault|::FaultPolicy::HaltOnFatalCrash
+    );
+    |console|::init_gba_console(@mutable gba, |cartridge|::SaveMediaKind::None, 512u32, true);
+
+    assert_hw(|input_tape|::apply_tape_events_for_frame(@mutable gba, @loaded, 1u64) == 1u64);
+    assert_hw(gba.board.apu.hardware_volume == 128u8);
+    assert_hw(|input_tape|::apply_tape_events_for_frame(@mutable gba, @loaded, 2u64) == 1u64);
+    assert_hw(gba.board.apu.channel_mute_mask == 0x15u8);
+    assert_hw(|input_tape|::apply_tape_events_for_frame(@mutable gba, @loaded, 3u64) == 1u64);
+    assert_hw(!gba.board.cartridge.seated);
+    assert_hw(|input_tape|::apply_tape_events_for_frame(@mutable gba, @loaded, 4u64) == 1u64);
+    assert_hw(gba.board.cartridge.seated);
+    assert_hw(|input_tape|::apply_tape_events_for_frame(@mutable gba, @loaded, 5u64) == 3u64);
+    assert_hw(gba.board.cartridge.gpio.solar_level == 200u8);
+    assert_hw(gba.board.cartridge.gpio.gyro_z == 0x0900u16);
+    assert_hw(gba.board.sio.joybus.contact == |serial_link|::ContactState::Connected);
+}
+
+// ============================================================================
+// Test 5: PPU Mode 3 Affine Scaling & BG Mosaic + DMA BIOS Isolation
+// ============================================================================
+
+machine test_ppu_mode3_affine_mosaic_and_dma_bios_isolation()
+    satisfies AtlantisHardwareTests::run
+    crashes? Trap
+{
+    mutable st: BiosTestStorage = BiosTestStorage { .. };
+    // Put a red pixel (0x001F) at Mode 3 (0, 0) and green (0x03E0) at (1, 0)
+    write_le16(@mutable st.vram[..], 0u64, 0x001Fu16);
+    write_le16(@mutable st.vram[..], 2u64, 0x03E0u16);
+
+    mutable p: |ppu|::GbaPpu = |ppu|::create_ppu();
+    p.dispcnt = 3u16 | |ppu|::DISPCNT_BG2_ENABLE; // Mode 3 + BG2
+    p.bg_cnt[2u64] = 0x0040u16; // Enable BG2 mosaic
+    p.bg2_pa = 0x0080u16; // 0.5x step (2x zoom horizontally!)
+    p.bg2_pd = 0x0100u16;
+    p.bg2_ref_x = 0i32;
+    p.bg2_ref_y = 0i32;
+    p.mosaic = 0x0000u16; // No mosaic yet -> x=0,1 sample tex_x=0 (red); x=2,3 sample tex_x=1 (green)
+    |ppu|::render_scanline(@p, 0u32, @st.palette[..], @st.vram[..], @st.oam[..], @mutable st.framebuffer[..]);
+    assert_hw(st.framebuffer[0u64] == 0x001Fu16);
+    assert_hw(st.framebuffer[1u64] == 0x001Fu16);
+    assert_hw(st.framebuffer[2u64] == 0x03E0u16);
+    assert_hw(st.framebuffer[3u64] == 0x03E0u16);
+
+    // Now enable 4-pixel horizontal mosaic (`mosaic = 0x0003`) -> x=0..3 all hold x=0 (red)
+    p.mosaic = 0x0003u16;
+    |ppu|::render_scanline(@p, 0u32, @st.palette[..], @st.vram[..], @st.oam[..], @mutable st.framebuffer[..]);
+    assert_hw(st.framebuffer[0u64] == 0x001Fu16);
+    assert_hw(st.framebuffer[2u64] == 0x001Fu16);
+    assert_hw(st.framebuffer[3u64] == 0x001Fu16);
+
+    // DMA BIOS isolation: put secret 0xDEADBEEF in BIOS[0..4], seed DMA3 latch with 0x11223344,
+    // even with cpu_pc == 0x0000_0000, DMA3 from 0x0000_0000 -> IWRAM[0] MUST transfer 0x11223344, NEVER BIOS!
+    write_le32(@mutable st.bios[..], 0u64, 0xDEAD_BEEFu32);
+    let backing: |memory_map|::GbaMemoryBacking = |memory_map|::GbaMemoryBacking {
+        bios: st.bios[..],
+        rom: st.rom[..],
+        ewram: @mutable st.ewram[..],
+        iwram: @mutable st.iwram[..],
+        palette_ram: @mutable st.palette[..],
+        vram: @mutable st.vram[..],
+        oam: @mutable st.oam[..],
+        save_ram: @mutable st.save_ram[..],
+        framebuffer: @mutable st.framebuffer[..]
+    };
+    mutable board: |memory_map|::GbaBoard = |memory_map|::create_gba_board(backing, |cartridge|::SaveMediaKind::None, 512u32);
+    board.cpu_pc = 0x0000_0000u32;
+    board.dma.channels[3u64].last_transferred_word = 0x1122_3344u32;
+    |dma|::write_dma_sad_low(@mutable board.dma, 3u64, 0x0000u16);
+    |dma|::write_dma_sad_high(@mutable board.dma, 3u64, 0x0000u16);
+    |dma|::write_dma_dad_low(@mutable board.dma, 3u64, 0x0000u16);
+    |dma|::write_dma_dad_high(@mutable board.dma, 3u64, 0x0300u16);
+    |dma|::write_dma_cnt_l(@mutable board.dma, 3u64, 1u16);
+    _ = |dma|::write_dma_cnt_h(@mutable board.dma, 3u64, 0x8400u16); // Enable, Immediate, 32-bit
+    _ = |memory_map|::service_pending_dma(@mutable board, 100u64);
+    assert_hw(read_le32(@st.iwram[..], 0u64) == 0x1122_3344u32);
+}
+
+// ============================================================================
+// Test 6: Mode 4 Affine Screen-X Mapping, Thumb 16-bit Open-Bus Prefetch & DMA3 Video Capture
+// ============================================================================
+
+machine test_mode4_affine_open_bus_and_video_capture_dma()
+    satisfies AtlantisHardwareTests::run
+    crashes? Trap
+{
+    mutable st: BiosTestStorage = BiosTestStorage { .. };
+
+    // 6a. Mode 4 affine downscale (PA = 0x0200 = 2.0x step):
+    // Texture pixels (0,0)=pal1 (red), (2,0)=pal2 (green), (4,0)=pal3 (blue)
+    // MUST land at screen x = 0, 1, 2 (NEVER x = 0, 2, 4 leaving black stripes!).
+    write_le16(@mutable st.palette[..], 2u64, 0x001Fu16);
+    write_le16(@mutable st.palette[..], 4u64, 0x03E0u16);
+    write_le16(@mutable st.palette[..], 6u64, 0x7C00u16);
+    st.vram[0u64] = 1u8;
+    st.vram[2u64] = 2u8;
+    st.vram[4u64] = 3u8;
+
+    mutable p: |ppu|::GbaPpu = |ppu|::create_ppu();
+    p.dispcnt = 4u16 | |ppu|::DISPCNT_BG2_ENABLE; // Mode 4 + BG2
+    p.bg2_pa = 0x0200u16;
+    p.bg2_pd = 0x0100u16;
+    p.bg2_ref_x = 0i32;
+    p.bg2_ref_y = 0i32;
+    |ppu|::render_scanline(@p, 0u32, @st.palette[..], @st.vram[..], @st.oam[..], @mutable st.framebuffer[..]);
+    assert_hw(st.framebuffer[0u64] == 0x001Fu16);
+    assert_hw(st.framebuffer[1u64] == 0x03E0u16);
+    assert_hw(st.framebuffer[2u64] == 0x7C00u16);
+    assert_hw(st.framebuffer[3u64] == 0x0000u16);
+    assert_hw(st.framebuffer[4u64] == 0x0000u16);
+
+    // 6b. ARM7TDMI Thumb 16-bit bus open-bus prefetch returns (half[PC+4] << 16) | half[PC+4].
+    // Put halfword 0x2180 at ROM offset 0x0004 (PC = 0x0800_0000 -> PC + 4 = 0x0800_0004).
+    write_le16(@mutable st.rom[..], 4u64, 0x2180u16);
+    let backing: |memory_map|::GbaMemoryBacking = |memory_map|::GbaMemoryBacking {
+        bios: st.bios[..],
+        rom: st.rom[..],
+        ewram: @mutable st.ewram[..],
+        iwram: @mutable st.iwram[..],
+        palette_ram: @mutable st.palette[..],
+        vram: @mutable st.vram[..],
+        oam: @mutable st.oam[..],
+        save_ram: @mutable st.save_ram[..],
+        framebuffer: @mutable st.framebuffer[..]
+    };
+    mutable board: |memory_map|::GbaBoard = |memory_map|::create_gba_board(backing, |cartridge|::SaveMediaKind::None, 512u32);
+    board.cpu_pc = 0x0800_0000u32;
+    board.cpu_thumb = true;
+    let ob_res: |bus|::BusReadResult = |memory_map|::GbaHardwareBus::read(
+        @mutable board,
+        |bus|::BusAccess {
+            address: 0x0100_0000u32,
+            width: |bus|::BusWidth::Word32,
+            kind: |bus|::BusAccessKind::DataRead,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            sequential: false,
+            master_cycle: 0u64
+        }
+    );
+    assert_hw(ob_res.value == 0x2180_2180u32);
+
+    // 6c. DMA3 Video Capture timing (timing == 3): triggers on scanlines 2..161 and auto-disables at 162.
+    |dma|::write_dma_cnt_l(@mutable board.dma, 3u64, 1u16);
+    _ = |dma|::write_dma_cnt_h(@mutable board.dma, 3u64, 0xB400u16); // Enable, Special (Video Capture), Repeat, 32-bit
+    assert_hw((board.dma.channels[3u64].cnt_h & |dma|::DMA_CTRL_ENABLE) != 0u16);
+    assert_hw(!board.dma.channels[3u64].pending_trigger);
+    let triggered_vc: bool8 = |dma|::trigger_dma_timing(@mutable board.dma, |dma|::DmaTriggerKind::VideoCapture);
+    assert_hw(triggered_vc && board.dma.channels[3u64].pending_trigger);
+    |dma|::disable_dma3_video_capture(@mutable board.dma);
+    assert_hw((board.dma.channels[3u64].cnt_h & |dma|::DMA_CTRL_ENABLE) == 0u16);
+}

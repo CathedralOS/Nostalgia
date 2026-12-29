@@ -8,9 +8,11 @@
 
 use {silicon_arm}/arm7tdmi.omg;
 use {silicon_arm}/cp15_mmu.omg;
+use {silicon_arm}/exec_thumb.omg;
 use {silicon_arm}/executor.omg;
 use {silicon_arm}/lifter.omg as arm_lifter;
 use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_arm}/thumb_superblock.omg as thumb_sb;
 use {silicon_core}/bus.omg;
 use {silicon_core}/event_wheel.omg;
 use {silicon_core}/fault.omg;
@@ -181,6 +183,7 @@ public machine init_gba_console<'mem>(
         reaches none
     {
         console.board.cpu_pc = console.cpu.gpr[15u64];
+        console.board.cpu_thumb = |arm_regs|::is_thumb_mode(console.cpu.cpsr);
     }
 
     machine apply_post_bios_state(
@@ -201,6 +204,7 @@ public machine init_gba_console<'mem>(
         console.board.interrupts.postflg = 1u8;
         console.board.bios_latch = |memory_map|::DEFAULT_BIOS_LATCH;
         console.board.cpu_pc = 0x0800_0000u32;
+        console.board.cpu_thumb = false;
     }
 }
 
@@ -225,6 +229,53 @@ public machine unplug_gba_cartridge<'mem>(
     |micro_tlb|::invalidate_all::<|memory_map|::GBA_TLB_ENTRIES>(@mutable console.board.micro_tlb);
     _ = |code_generation|::record_code_write::<|memory_map|::CODE_PAGE_COUNT>(@mutable console.board.code_pages, |memory_map|::ROM_CODE_PAGE_INDEX);
     console.board.horizon_invalidated = true;
+}
+
+public machine reinsert_gba_cartridge<'mem>(
+    console: @mutable GbaConsole<'mem>
+)
+    reaches none
+{
+    |cartridge|::reinsert_cartridge(@mutable console.board.cartridge);
+    |micro_tlb|::invalidate_all::<|memory_map|::GBA_TLB_ENTRIES>(@mutable console.board.micro_tlb);
+    _ = |code_generation|::record_code_write::<|memory_map|::CODE_PAGE_COUNT>(@mutable console.board.code_pages, |memory_map|::ROM_CODE_PAGE_INDEX);
+    console.board.horizon_invalidated = true;
+}
+
+public machine set_audio_volume<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    level: u8
+)
+    reaches none
+{
+    |apu|::set_hardware_volume(@mutable console.board.apu, level);
+}
+
+public machine set_audio_mute_mask<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    mask: u8
+)
+    reaches none
+{
+    |apu|::set_channel_mute_mask(@mutable console.board.apu, mask);
+}
+
+public machine set_cartridge_solar_level<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    solar_level: u8
+)
+    reaches none
+{
+    |cartridge|::set_cartridge_solar_level(@mutable console.board.cartridge, solar_level);
+}
+
+public machine set_cartridge_gyro_z<'mem>(
+    console: @mutable GbaConsole<'mem>,
+    gyro_z: u16
+)
+    reaches none
+{
+    |cartridge|::set_cartridge_gyro_z(@mutable console.board.cartridge, gyro_z);
 }
 
 public machine console_set_joybus_contact<'mem>(
@@ -259,6 +310,14 @@ public machine console_framebuffer_hash<'mem>(
     reaches none
 {
     |ppu|::hash_framebuffer(console.board.memory.framebuffer[..])
+}
+
+public machine console_audio_hash<'mem>(
+    console: @GbaConsole<'mem>
+) -> u64
+    reaches none
+{
+    console.board.apu.audio_pcm_hash
 }
 
 public machine drain_console_audio<'mem>(
@@ -1007,6 +1066,7 @@ public machine step_gba_instruction<'mem>(
     reaches none
 {
     console.board.cpu_pc = console.cpu.gpr[15u64];
+    console.board.cpu_thumb = |arm_regs|::is_thumb_mode(console.cpu.cpsr);
     let in_low_power: bool8 = |interrupts|::is_halted_or_stopped(@console.board.interrupts);
     transition in_low_power {
         true -> step_low_power_halt(console),
@@ -1136,7 +1196,7 @@ public machine run_gba_cycles_with_cache<'mem>(
         };
         let next_cycle: u64 = match clamped > console.cpu.total_cycles {
             true -> clamped,
-            false -> target_cycle
+            false -> console.cpu.total_cycles +% 1u64
         };
         console.cpu.total_cycles = next_cycle;
         sync_peripherals(console);
@@ -1232,14 +1292,165 @@ public machine run_gba_cycles_with_cache<'mem>(
         reaches none
     {
         let pc: u32 = console.cpu.gpr[15u64];
+        let is_thumb: bool8 = |arm_regs|::is_thumb_mode(console.cpu.cpsr);
         console.board.cpu_pc = pc;
-        // Single-bit rejection gate: rejected Tier 0 PCs exit immediately with one
-        // L1 bitmap load, avoiding `tier1_pc_tag` and headroom work on cold PCs.
+        console.board.cpu_thumb = is_thumb;
+        let fiq_pending: bool8 = irq_lines.fiq_asserted && ((console.cpu.cpsr & |arm_regs|::CPSR_F) == 0u32);
+        let irq_pending: bool8 = irq_lines.irq_asserted && ((console.cpu.cpsr & |arm_regs|::CPSR_I) == 0u32);
+        let can_fast_thumb: bool8 = is_thumb && (pc >= 0x0200_0000u32) && (!console.cpu.halted) && (!fiq_pending) && (!irq_pending);
         let bit_idx: u64 = ((pc >> 1u32) as u64) & TIER1_TRIED_BIT_MASK;
-        let maybe_tier1: bool8 = (pc >= 0x0200_0000u32) && ((cache.tier1_tried_bitmap[bit_idx >> 6u64] & (1u64 <<% (bit_idx & 63u64))) == 0u64);
-        transition maybe_tier1 {
+        let maybe_arm_tier1: bool8 = (!is_thumb) && (pc >= 0x0200_0000u32) && ((cache.tier1_tried_bitmap[bit_idx >> 6u64] & (1u64 <<% (bit_idx & 63u64))) == 0u64);
+        transition {
+            can_fast_thumb -> try_thumb_fast_then_tier0(console, cache, cp15, pc & 0xFFFF_FFFEu32, horizon, irq_lines, remaining_steps),
+            maybe_arm_tier1 -> try_tier1_then_tier0(console, cache, cp15, horizon, irq_lines, remaining_steps),
+            _ -> step_tier0_in_batch(console, cache, cp15, horizon, irq_lines, remaining_steps)
+        }
+    }
+
+    machine try_thumb_fast_then_tier0(
+        console: @mutable GbaConsole<'mem>,
+        cache: @mutable GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        pc: u32,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> BatchStepOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        let region: u32 = (pc >> 24u32) & 0xFFu32;
+        let gpio_blocking: bool8 = console.board.cartridge.gpio.enabled && ((console.board.cartridge.gpio.control & 0x0001u16) != 0u16) && ((pc & 0x01FF_FFFFu32) < 0x100u32);
+        let rom_ok: bool8 = (region >= 0x08u32) && (region <= 0x0Du32) && console.board.cartridge.seated && (!gpio_blocking);
+        let ram_ok: bool8 = (region == 0x02u32) || (region == 0x03u32);
+        transition rom_ok || ram_ok {
             false -> step_tier0_in_batch(console, cache, cp15, horizon, irq_lines, remaining_steps),
-            true -> try_tier1_then_tier0(console, cache, cp15, horizon, irq_lines, remaining_steps)
+            true -> dispatch_thumb_fast(console, cache, cp15, pc, region, horizon, irq_lines, remaining_steps)
+        }
+    }
+
+    machine dispatch_thumb_fast(
+        console: @mutable GbaConsole<'mem>,
+        cache: @mutable GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        pc: u32,
+        region: u32,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> BatchStepOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        let slot_idx: u64 = ((pc >> 1u32) as u64) & 1023u64;
+        let page_index: u64 = match region {
+            0x02u32 -> ((pc & 0x0003_FFFFu32) >> 12u32) as u64,
+            0x03u32 -> 64u64 + (((pc & 0x0000_7FFFu32) >> 12u32) as u64),
+            _ -> |memory_map|::ROM_CODE_PAGE_INDEX
+        };
+        let fetch_cycles: u64 = match region {
+            0x03u32 -> 1u64,
+            0x02u32 -> 3u64,
+            _ -> (|memory_map|::cached_rom_wait(@console.board, region, |bus|::BusWidth::Halfword16, false) +% 1u32) as u64
+        };
+        let cur_gen: u32 = |code_generation|::current_page_generation::<73u64>(@console.board.code_pages, page_index);
+        let blk_valid: bool8 = cache.thumb_cache.blocks[slot_idx].valid && (cache.thumb_cache.blocks[slot_idx].entry_pc == pc) && (cache.thumb_cache.blocks[slot_idx].expected_gen == cur_gen);
+        let ready: bool8 = match blk_valid {
+            true -> true,
+            false -> lift_thumb_fast_slot(console, cache, pc, region, page_index, slot_idx)
+        };
+        transition ready {
+            false -> step_tier0_in_batch(console, cache, cp15, horizon, irq_lines, remaining_steps),
+            true -> run_thumb_fast_slot(console, cache, cp15, slot_idx, fetch_cycles, horizon, irq_lines, remaining_steps)
+        }
+    }
+
+    machine lift_thumb_fast_slot(
+        console: @mutable GbaConsole<'mem>,
+        cache: @mutable GbaExecutionCache,
+        pc: u32,
+        region: u32,
+        page_index: u64,
+        slot_idx: u64
+    ) -> bool8
+        requires page_index < 73u64 && slot_idx < 1024u64
+        reaches none
+    {
+        let page_bytes_left: u64 = 4096u64 - ((pc & 0x0FFFu32) as u64);
+        let max_in_page: u64 = page_bytes_left >> 1u64;
+        let lift_limit: u64 = match max_in_page > 32u64 {
+            true -> 32u64,
+            false -> max_in_page
+        };
+        mutable thumb_buf: ThumbLiftBuffer = ThumbLiftBuffer { .. };
+        let count: u64 = match region {
+            0x02u32 -> extract_thumb16_halfwords(console.board.memory.ewram[..], (pc & 0x0003_FFFFu32) as u64, lift_limit, @mutable thumb_buf),
+            0x03u32 -> extract_thumb16_halfwords(console.board.memory.iwram[..], (pc & 0x0000_7FFFu32) as u64, lift_limit, @mutable thumb_buf),
+            _ -> extract_thumb16_halfwords(console.board.memory.rom, (pc & 0x01FF_FFFFu32) as u64, lift_limit, @mutable thumb_buf)
+        };
+        |thumb_sb|::lift_thumb_fast_block::<1024u64, 73u64>(
+            @mutable cache.thumb_cache,
+            @mutable console.board.code_pages,
+            @thumb_buf.halfwords[0u64..count],
+            pc,
+            page_index,
+            slot_idx
+        )
+    }
+
+    machine run_thumb_fast_slot(
+        console: @mutable GbaConsole<'mem>,
+        cache: @mutable GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        slot_idx: u64,
+        fetch_cycles: u64,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> BatchStepOutcome
+        requires slot_idx < 1024u64 && remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        let max_ops: u64 = match remaining_steps > 512u64 {
+            true -> 512u64,
+            false -> remaining_steps
+        };
+        let block_in_ram: bool8 = (cache.thumb_cache.blocks[slot_idx].page_index as u64) != |memory_map|::ROM_CODE_PAGE_INDEX;
+        let out: |thumb_sb|::ThumbExecOutcome = |thumb_sb|::execute_thumb_fast_block::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>, 1024u64>(
+            @mutable cache.thumb_cache,
+            @mutable console.board,
+            @mutable console.cpu,
+            slot_idx,
+            fetch_cycles,
+            horizon,
+            max_ops,
+            block_in_ram,
+            0x0200_0000u32
+        );
+        console.board.cpu_pc = console.cpu.gpr[15u64];
+        console.cpu.open_bus_storm_counter = 0u32;
+        match out.ops_executed > 0u64 {
+            true -> {
+                console.tier1_blocks_executed = console.tier1_blocks_executed +% 1u64;
+                console.tier1_ops_executed = console.tier1_ops_executed +% out.ops_executed;
+            },
+            false -> {}
+        };
+        let consumed: u64 = match out.ops_executed > remaining_steps {
+            true -> remaining_steps,
+            false -> out.ops_executed
+        };
+        let next_rem: u64 = remaining_steps - consumed;
+        transition {
+            out.ops_executed == 0u64 -> step_tier0_in_batch(console, cache, cp15, horizon, irq_lines, remaining_steps),
+            out.need_tier0_step && (next_rem > 0u64) -> step_tier0_in_batch(console, cache, cp15, horizon, irq_lines, next_rem),
+            _ -> run_tight_batch(console, cache, cp15, horizon, irq_lines, next_rem)
         }
     }
 
@@ -1301,13 +1512,14 @@ public machine run_gba_cycles_with_cache<'mem>(
         terminates by remaining_steps
         reaches none
     {
-        let disp: |fault|::StepDisposition = |executor|::step_core::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
-            @mutable console.cpu,
-            cp15,
-            false,
-            @mutable console.board,
-            irq_lines
-        );
+        let fiq_pending: bool8 = irq_lines.fiq_asserted && ((console.cpu.cpsr & |arm_regs|::CPSR_F) == 0u32);
+        let irq_pending: bool8 = irq_lines.irq_asserted && ((console.cpu.cpsr & |arm_regs|::CPSR_I) == 0u32);
+        let can_direct: bool8 = (!console.cpu.halted) && (!fiq_pending) && (!irq_pending);
+        let disp: |fault|::StepDisposition = match can_direct {
+            true -> step_direct_fetch(console, cp15, irq_lines),
+            false -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        };
         transition disp {
             |fault|::StepDisposition::Completed -> run_tight_batch(console, cache, cp15, horizon, irq_lines, remaining_steps - 1u64),
             |fault|::StepDisposition::EventBoundary ->
@@ -1326,6 +1538,353 @@ public machine run_gba_cycles_with_cache<'mem>(
                     disposition: |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
                 }
         }
+    }
+
+    machine step_direct_fetch(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let pc: u32 = console.cpu.gpr[15u64];
+        let region: u32 = (pc >> 24u32) & 0xFFu32;
+        let is_thumb: bool8 = |arm_regs|::is_thumb_mode(console.cpu.cpsr);
+        transition is_thumb {
+            true -> fetch_thumb_direct(console, cp15, irq_lines, pc & 0xFFFF_FFFEu32, region),
+            false -> fetch_arm_direct(console, cp15, irq_lines, pc & 0xFFFF_FFFCu32, region)
+        }
+    }
+
+    machine fetch_thumb_direct(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32,
+        region: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition region {
+            0x08u32 -> fetch_thumb_rom(console, cp15, irq_lines, addr),
+            0x09u32 -> fetch_thumb_rom(console, cp15, irq_lines, addr),
+            0x03u32 -> fetch_thumb_iwram(console, cp15, irq_lines, addr),
+            0x02u32 -> fetch_thumb_ewram(console, cp15, irq_lines, addr),
+            _ -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        }
+    }
+
+    machine fetch_thumb_rom(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x01FF_FFFEu32) as u64;
+        let gpio_ok: bool8 = (!console.board.cartridge.gpio.enabled) || ((console.board.cartridge.gpio.control & 0x0001u16) == 0u16) || (off >= 0x100u64);
+        let rom_len: u64 = console.board.memory.rom.length;
+        transition console.board.cartridge.seated && gpio_ok && (rom_len >= 2u64) && (off <= rom_len - 2u64) {
+            true -> exec_thumb_rom_fast(console, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        }
+    }
+
+    machine read_slice_u16_le(
+        mem: @[u8],
+        off: u64
+    ) -> u32
+        requires mem.length >= 2u64 && off <= mem.length - 2u64
+        reaches none
+    {
+        let lo: u32 = mem[off] as u32;
+        let hi: u32 = mem[off + 1u64] as u32;
+        lo | (hi << 8u32)
+    }
+
+    machine read_slice_u32_le(
+        mem: @[u8],
+        off: u64
+    ) -> u32
+        requires mem.length >= 4u64 && off <= mem.length - 4u64
+        reaches none
+    {
+        let b0: u32 = mem[off] as u32;
+        let b1: u32 = mem[off + 1u64] as u32;
+        let b2: u32 = mem[off + 2u64] as u32;
+        let b3: u32 = mem[off + 3u64] as u32;
+        b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    }
+
+    machine exec_thumb_rom_fast(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires console.board.memory.rom.length >= 2u64 && off <= console.board.memory.rom.length - 2u64
+        reaches none
+    {
+        let insn32: u32 = read_slice_u16_le(console.board.memory.rom, off);
+        console.board.open_bus_latch = insn32;
+        console.cpu.open_bus_storm_counter = 0u32;
+        let wait: u32 = console.board.rom_wait_n16[0u64] +% 1u32;
+        |exec_thumb|::execute_thumb16_instruction::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            @mutable console.cpu,
+            cp15,
+            false,
+            @mutable console.board,
+            (insn32 & 0xFFFFu32) as u16,
+            wait
+        )
+    }
+
+    machine fetch_thumb_iwram(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x0000_7FFEu32) as u64;
+        transition console.board.memory.iwram.length >= 32_768u64 {
+            true -> exec_thumb_iwram_fast(console, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        }
+    }
+
+    machine exec_thumb_iwram_fast(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires console.board.memory.iwram.length >= 32_768u64 && off <= 32_766u64
+        reaches none
+    {
+        let insn32: u32 = read_slice_u16_le(console.board.memory.iwram[..], off);
+        console.board.open_bus_latch = insn32;
+        console.cpu.open_bus_storm_counter = 0u32;
+        |exec_thumb|::execute_thumb16_instruction::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            @mutable console.cpu,
+            cp15,
+            false,
+            @mutable console.board,
+            (insn32 & 0xFFFFu32) as u16,
+            1u32
+        )
+    }
+
+    machine fetch_thumb_ewram(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x0003_FFFEu32) as u64;
+        transition console.board.memory.ewram.length >= 262_144u64 {
+            true -> exec_thumb_ewram_fast(console, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        }
+    }
+
+    machine exec_thumb_ewram_fast(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires console.board.memory.ewram.length >= 262_144u64 && off <= 262_142u64
+        reaches none
+    {
+        let insn32: u32 = read_slice_u16_le(console.board.memory.ewram[..], off);
+        console.board.open_bus_latch = insn32;
+        console.cpu.open_bus_storm_counter = 0u32;
+        |exec_thumb|::execute_thumb16_instruction::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            @mutable console.cpu,
+            cp15,
+            false,
+            @mutable console.board,
+            (insn32 & 0xFFFFu32) as u16,
+            3u32
+        )
+    }
+
+    machine fetch_arm_direct(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32,
+        region: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition region {
+            0x03u32 -> fetch_arm_iwram(console, cp15, irq_lines, addr),
+            0x08u32 -> fetch_arm_rom(console, cp15, irq_lines, addr),
+            0x09u32 -> fetch_arm_rom(console, cp15, irq_lines, addr),
+            0x00u32 -> fetch_arm_bios(console, cp15, irq_lines, addr),
+            0x02u32 -> fetch_arm_ewram(console, cp15, irq_lines, addr),
+            _ -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        }
+    }
+
+    machine fetch_arm_iwram(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x0000_7FFCu32) as u64;
+        transition console.board.memory.iwram.length >= 32_768u64 {
+            true -> exec_arm_iwram_fast(console, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        }
+    }
+
+    machine exec_arm_iwram_fast(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires console.board.memory.iwram.length >= 32_768u64 && off <= 32_764u64
+        reaches none
+    {
+        let word: u32 = read_slice_u32_le(console.board.memory.iwram[..], off);
+        console.board.open_bus_latch = word;
+        console.cpu.open_bus_storm_counter = 0u32;
+        |executor|::execute_arm32_instruction::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            @mutable console.cpu,
+            cp15,
+            false,
+            @mutable console.board,
+            word,
+            1u32
+        )
+    }
+
+    machine fetch_arm_rom(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x01FF_FFFCu32) as u64;
+        let gpio_ok: bool8 = (!console.board.cartridge.gpio.enabled) || ((console.board.cartridge.gpio.control & 0x0001u16) == 0u16) || (off >= 0x100u64);
+        let rom_len: u64 = console.board.memory.rom.length;
+        transition console.board.cartridge.seated && gpio_ok && (rom_len >= 4u64) && (off <= rom_len - 4u64) {
+            true -> exec_arm_rom_fast(console, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        }
+    }
+
+    machine exec_arm_rom_fast(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires console.board.memory.rom.length >= 4u64 && off <= console.board.memory.rom.length - 4u64
+        reaches none
+    {
+        let word: u32 = read_slice_u32_le(console.board.memory.rom, off);
+        console.board.open_bus_latch = word;
+        console.cpu.open_bus_storm_counter = 0u32;
+        let wait: u32 = console.board.rom_wait_n32[0u64] +% 1u32;
+        |executor|::execute_arm32_instruction::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            @mutable console.cpu,
+            cp15,
+            false,
+            @mutable console.board,
+            word,
+            wait
+        )
+    }
+
+    machine fetch_arm_bios(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x00FF_FFFCu32) as u64;
+        transition (off <= 0x3FFCu64) && (console.board.memory.bios.length >= 0x4000u64) {
+            true -> exec_arm_bios_fast(console, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        }
+    }
+
+    machine exec_arm_bios_fast(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires console.board.memory.bios.length >= 0x4000u64 && off <= 0x3FFCu64
+        reaches none
+    {
+        let word: u32 = read_slice_u32_le(console.board.memory.bios, off);
+        console.board.bios_latch = word;
+        console.board.open_bus_latch = word;
+        console.cpu.open_bus_storm_counter = 0u32;
+        |executor|::execute_arm32_instruction::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            @mutable console.cpu,
+            cp15,
+            false,
+            @mutable console.board,
+            word,
+            1u32
+        )
+    }
+
+    machine fetch_arm_ewram(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x0003_FFFCu32) as u64;
+        transition console.board.memory.ewram.length >= 262_144u64 {
+            true -> exec_arm_ewram_fast(console, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBoard<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(@mutable console.cpu, cp15, false, @mutable console.board, irq_lines)
+        }
+    }
+
+    machine exec_arm_ewram_fast(
+        console: @mutable GbaConsole<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires console.board.memory.ewram.length >= 262_144u64 && off <= 262_140u64
+        reaches none
+    {
+        let word: u32 = read_slice_u32_le(console.board.memory.ewram[..], off);
+        console.board.open_bus_latch = word;
+        console.cpu.open_bus_storm_counter = 0u32;
+        |executor|::execute_arm32_instruction::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            @mutable console.cpu,
+            cp15,
+            false,
+            @mutable console.board,
+            word,
+            6u32
+        )
     }
 }
 
@@ -1418,7 +1977,7 @@ public machine run_gba_cycles<'mem>(
         };
         let next_cycle: u64 = match clamped > console.cpu.total_cycles {
             true -> clamped,
-            false -> target_cycle
+            false -> console.cpu.total_cycles +% 1u64
         };
         console.cpu.total_cycles = next_cycle;
         sync_peripherals(console);
@@ -1510,6 +2069,7 @@ public machine run_gba_cycles<'mem>(
         reaches none
     {
         console.board.cpu_pc = console.cpu.gpr[15u64];
+        console.board.cpu_thumb = |arm_regs|::is_thumb_mode(console.cpu.cpsr);
         let disp: |fault|::StepDisposition = |executor|::step_core::<|memory_map|::GbaBoard<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
             @mutable console.cpu,
             cp15,

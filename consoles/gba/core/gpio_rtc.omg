@@ -1,0 +1,611 @@
+// GBA Cartridge GPIO Peripherals (`0x0800_00C4..0x0800_00C8`, `reaches none`).
+//
+// Models authentic Nintendo Game Pak PCB GPIO devices wired to the 4-bit
+// bidirectional GPIO port:
+//   - Seiko S-3511A Real-Time Clock (Pokemon Ruby/Sapphire/Emerald, Boktai, etc.)
+//     with deterministic 16,777,216 Hz BCD timekeeping and 3-wire serial state machine
+//   - Boktai Solar Sensor counter (CLK / RST / DOUT against `solar_level`)
+//   - WarioWare: Twisted! Gyro ADC & Rumble motor actuator
+//   - Cartridge GPIO device kind auto-detection & TAS sensor overrides
+
+public const GBA_MASTER_HZ: u32 = 16_777_216u32;
+
+public data GpioDeviceKind [copy] {
+    case None;
+    case Rtc;
+    case RtcAndSolar;
+    case GyroAndRumble;
+    case RumbleOnly;
+}
+
+public data RtcPhase [copy] {
+    case Idle;
+    case Command;
+    case ReadData;
+    case WriteData;
+}
+
+public data RtcState [copy] {
+    phase: RtcPhase;
+    prev_sck: bool8;
+    prev_cs: bool8;
+    bit_index: u8;
+    byte_index: u8;
+    byte_count: u8;
+    current_byte: u8;
+    command: u8;
+    sio_out: bool8;
+    status: u8;
+    // BCD Date/Time: year(00..99), month(01..12), day(01..31), dow(00..06), hour(00..23), min(00..59), sec(00..59)
+    year: u8;
+    month: u8;
+    day: u8;
+    day_of_week: u8;
+    hour: u8;
+    minute: u8;
+    second: u8;
+    cycle_accum: u32;
+    data_buf: [u8; 8];
+}
+
+public data GpioPinState [copy] {
+    enabled: bool8;
+    device_kind: GpioDeviceKind;
+    data_reg: u16;
+    direction: u16;
+    control: u16;
+    rumble_active: bool8;
+    solar_level: u8;
+    solar_counter: u8;
+    solar_prev_clk: bool8;
+    tilt_x: u16;
+    tilt_y: u16;
+    gyro_z: u16;
+    gyro_shift: u16;
+    gyro_prev_clk: bool8;
+    rtc: RtcState;
+}
+
+public machine create_rtc_state(
+) -> RtcState
+    reaches none
+{
+    RtcState {
+        phase: RtcPhase::Idle,
+        prev_sck: false,
+        prev_cs: false,
+        bit_index: 0u8,
+        byte_index: 0u8,
+        byte_count: 0u8,
+        current_byte: 0u8,
+        command: 0u8,
+        sio_out: false,
+        status: 0x40u8,
+        year: 0x26u8,
+        month: 0x01u8,
+        day: 0x01u8,
+        day_of_week: 0x04u8,
+        hour: 0x12u8,
+        minute: 0x00u8,
+        second: 0x00u8,
+        cycle_accum: 0u32,
+        data_buf: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    }
+}
+
+public machine create_gpio_state(
+    enabled: bool8,
+    device_kind: GpioDeviceKind
+) -> GpioPinState
+    reaches none
+{
+    GpioPinState {
+        enabled: enabled,
+        device_kind: device_kind,
+        data_reg: 0u16,
+        direction: 0u16,
+        control: 0u16,
+        rumble_active: false,
+        solar_level: 128u8,
+        solar_counter: 0u8,
+        solar_prev_clk: false,
+        tilt_x: 0x03A0u16,
+        tilt_y: 0x03A0u16,
+        gyro_z: 0x06C0u16,
+        gyro_shift: 0u16,
+        gyro_prev_clk: false,
+        rtc: create_rtc_state()
+    }
+}
+
+// ============================================================================
+// BCD Helpers & Deterministic 16.777216 MHz RTC Tick
+// ============================================================================
+
+machine bcd_to_u8(
+    bcd: u8
+) -> u8
+    reaches none
+{
+    let hi: u8 = (bcd >> 4u8) & 0x0Fu8;
+    let lo: u8 = bcd & 0x0Fu8;
+    (hi *% 10u8) +% lo
+}
+
+machine u8_to_bcd(
+    val: u8
+) -> u8
+    reaches none
+{
+    let clamped: u8 = match val > 99u8 {
+        true -> 99u8,
+        false -> val
+    };
+    let tens: u8 = clamped / 10u8;
+    let ones: u8 = clamped % 10u8;
+    (tens <<% 4u8) | ones
+}
+
+machine days_in_month(
+    month: u8,
+    year: u8
+) -> u8
+    reaches none
+{
+    let feb_days: u8 = match (year & 3u8) == 0u8 {
+        true -> 29u8,
+        false -> 28u8
+    };
+    transition month {
+        2u8 -> feb_days,
+        4u8 -> 30u8,
+        6u8 -> 30u8,
+        9u8 -> 30u8,
+        11u8 -> 30u8,
+        _ -> 31u8
+    }
+}
+
+machine advance_rtc_one_second(
+    rtc: @mutable RtcState
+)
+    reaches none
+{
+    let sec: u8 = bcd_to_u8(rtc.second) +% 1u8;
+    match sec < 60u8 {
+        true -> {
+            rtc.second = u8_to_bcd(sec);
+        },
+        false -> {
+            rtc.second = 0u8;
+            let min: u8 = bcd_to_u8(rtc.minute) +% 1u8;
+            match min < 60u8 {
+                true -> {
+                    rtc.minute = u8_to_bcd(min);
+                },
+                false -> {
+                    rtc.minute = 0u8;
+                    let hr: u8 = bcd_to_u8(rtc.hour) +% 1u8;
+                    match hr < 24u8 {
+                        true -> {
+                            rtc.hour = u8_to_bcd(hr);
+                        },
+                        false -> {
+                            rtc.hour = 0u8;
+                            rtc.day_of_week = (rtc.day_of_week +% 1u8) % 7u8;
+                            let yr: u8 = bcd_to_u8(rtc.year);
+                            let mo: u8 = bcd_to_u8(rtc.month);
+                            let dy: u8 = bcd_to_u8(rtc.day) +% 1u8;
+                            let max_d: u8 = days_in_month(mo, yr);
+                            match dy <= max_d {
+                                true -> {
+                                    rtc.day = u8_to_bcd(dy);
+                                },
+                                false -> {
+                                    rtc.day = 1u8;
+                                    let next_mo: u8 = mo +% 1u8;
+                                    match next_mo <= 12u8 {
+                                        true -> {
+                                            rtc.month = u8_to_bcd(next_mo);
+                                        },
+                                        false -> {
+                                            rtc.month = 1u8;
+                                            rtc.year = u8_to_bcd((yr +% 1u8) % 100u8);
+                                        }
+                                    };
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+
+public machine advance_gpio_cycles(
+    gpio: @mutable GpioPinState,
+    elapsed_cycles: u32
+)
+    reaches none
+{
+    let next_acc: u32 = gpio.rtc.cycle_accum +% elapsed_cycles;
+    match next_acc >= GBA_MASTER_HZ {
+        false -> {
+            gpio.rtc.cycle_accum = next_acc;
+        },
+        true -> {
+            gpio.rtc.cycle_accum = next_acc - GBA_MASTER_HZ;
+            advance_rtc_one_second(@mutable gpio.rtc);
+        }
+    };
+}
+
+// ============================================================================
+// Seiko S-3511A 3-Wire Serial State Machine
+// ============================================================================
+
+machine reverse_u8_bits(
+    v: u8
+) -> u8
+    reaches none
+{
+    let b0: u8 = (v & 0x01u8) <<% 7u8;
+    let b1: u8 = (v & 0x02u8) <<% 5u8;
+    let b2: u8 = (v & 0x04u8) <<% 3u8;
+    let b3: u8 = (v & 0x08u8) <<% 1u8;
+    let b4: u8 = (v & 0x10u8) >> 1u8;
+    let b5: u8 = (v & 0x20u8) >> 3u8;
+    let b6: u8 = (v & 0x40u8) >> 5u8;
+    let b7: u8 = (v & 0x80u8) >> 7u8;
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+machine begin_rtc_command(
+    rtc: @mutable RtcState,
+    raw_cmd: u8
+)
+    reaches none
+{
+    // S-3511A command starts with nibble 0x6 (MSB-first -> high nibble 0x6; if
+    // shifted LSB-first by a game, low nibble is 0x6 and we reverse the byte).
+    let cmd: u8 = match (raw_cmd & 0x0Fu8) == 0x06u8 {
+        true -> reverse_u8_bits(raw_cmd),
+        false -> raw_cmd
+    };
+    rtc.command = cmd;
+    rtc.bit_index = 0u8;
+    rtc.byte_index = 0u8;
+    rtc.current_byte = 0u8;
+    let code: u8 = (cmd >> 1u8) & 0x07u8;
+    let is_read: bool8 = (cmd & 0x01u8) != 0u8;
+    match code {
+        0u8 -> {
+            // Reset command (0x60 / 0x61)
+            rtc.status = 0x40u8;
+            rtc.phase = RtcPhase::Idle;
+        },
+        1u8 -> {
+            // Status register (0x62 write / 0x63 read): 1 byte
+            rtc.byte_count = 1u8;
+            match is_read {
+                true -> {
+                    rtc.data_buf[0u64] = rtc.status;
+                    rtc.sio_out = (rtc.status & 1u8) != 0u8;
+                    rtc.phase = RtcPhase::ReadData;
+                },
+                false -> {
+                    rtc.phase = RtcPhase::WriteData;
+                }
+            };
+        },
+        2u8 -> {
+            // Date & Time (0x64 write / 0x65 read): 7 bytes
+            rtc.byte_count = 7u8;
+            match is_read {
+                true -> {
+                    rtc.data_buf[0u64] = rtc.year;
+                    rtc.data_buf[1u64] = rtc.month;
+                    rtc.data_buf[2u64] = rtc.day;
+                    rtc.data_buf[3u64] = rtc.day_of_week;
+                    rtc.data_buf[4u64] = rtc.hour;
+                    rtc.data_buf[5u64] = rtc.minute;
+                    rtc.data_buf[6u64] = rtc.second;
+                    rtc.sio_out = (rtc.year & 1u8) != 0u8;
+                    rtc.phase = RtcPhase::ReadData;
+                },
+                false -> {
+                    rtc.phase = RtcPhase::WriteData;
+                }
+            };
+        },
+        3u8 -> {
+            // Time only (0x66 write / 0x67 read): 3 bytes
+            rtc.byte_count = 3u8;
+            match is_read {
+                true -> {
+                    rtc.data_buf[0u64] = rtc.hour;
+                    rtc.data_buf[1u64] = rtc.minute;
+                    rtc.data_buf[2u64] = rtc.second;
+                    rtc.sio_out = (rtc.hour & 1u8) != 0u8;
+                    rtc.phase = RtcPhase::ReadData;
+                },
+                false -> {
+                    rtc.phase = RtcPhase::WriteData;
+                }
+            };
+        },
+        _ -> {
+            rtc.phase = RtcPhase::Idle;
+        }
+    };
+}
+
+machine commit_rtc_write(
+    rtc: @mutable RtcState
+)
+    reaches none
+{
+    let code: u8 = (rtc.command >> 1u8) & 0x07u8;
+    match code {
+        1u8 -> {
+            rtc.status = (rtc.status & 0x80u8) | (rtc.data_buf[0u64] & 0x7Eu8);
+        },
+        2u8 -> {
+            rtc.year = rtc.data_buf[0u64];
+            rtc.month = rtc.data_buf[1u64] & 0x1Fu8;
+            rtc.day = rtc.data_buf[2u64] & 0x3Fu8;
+            rtc.day_of_week = rtc.data_buf[3u64] & 0x07u8;
+            rtc.hour = rtc.data_buf[4u64] & 0x3Fu8;
+            rtc.minute = rtc.data_buf[5u64] & 0x7Fu8;
+            rtc.second = rtc.data_buf[6u64] & 0x7Fu8;
+        },
+        3u8 -> {
+            rtc.hour = rtc.data_buf[0u64] & 0x3Fu8;
+            rtc.minute = rtc.data_buf[1u64] & 0x7Fu8;
+            rtc.second = rtc.data_buf[2u64] & 0x7Fu8;
+        },
+        _ -> {}
+    };
+}
+
+machine step_rtc_pins(
+    rtc: @mutable RtcState,
+    sck: bool8,
+    sio_in: bool8,
+    cs: bool8
+)
+    reaches none
+{
+    let cs_rising: bool8 = (!rtc.prev_cs) && cs;
+    let sck_rising: bool8 = (!rtc.prev_sck) && sck;
+    let sck_falling: bool8 = rtc.prev_sck && (!sck);
+    rtc.prev_cs = cs;
+    rtc.prev_sck = sck;
+
+    match {
+        !cs -> {
+            rtc.phase = RtcPhase::Idle;
+            rtc.bit_index = 0u8;
+            rtc.byte_index = 0u8;
+            rtc.sio_out = false;
+        },
+        cs_rising -> {
+            rtc.phase = RtcPhase::Command;
+            rtc.bit_index = 0u8;
+            rtc.byte_index = 0u8;
+            rtc.current_byte = 0u8;
+            rtc.sio_out = false;
+        },
+        sck_rising -> on_sck_rise(rtc, sio_in),
+        sck_falling -> on_sck_fall(rtc),
+        _ -> {}
+    };
+
+    machine on_sck_rise(
+        rtc: @mutable RtcState,
+        sio_in: bool8
+    )
+        reaches none
+    {
+        let bit_u8: u8 = match sio_in {
+            true -> 1u8,
+            false -> 0u8
+        };
+        match rtc.phase {
+            RtcPhase::Command -> {
+                let shifted: u8 = (rtc.current_byte <<% 1u8) | bit_u8;
+                rtc.current_byte = shifted;
+                rtc.bit_index = rtc.bit_index +% 1u8;
+                match rtc.bit_index >= 8u8 {
+                    true -> begin_rtc_command(rtc, shifted),
+                    false -> {}
+                };
+            },
+            RtcPhase::WriteData -> {
+                let shift: u8 = rtc.bit_index & 7u8;
+                let updated: u8 = rtc.current_byte | (bit_u8 <<% shift);
+                rtc.current_byte = updated;
+                rtc.bit_index = rtc.bit_index +% 1u8;
+                match rtc.bit_index >= 8u8 {
+                    true -> finish_write_byte(rtc, updated),
+                    false -> {}
+                };
+            },
+            RtcPhase::ReadData -> {},
+            RtcPhase::Idle -> {}
+        };
+    }
+
+    machine finish_write_byte(
+        rtc: @mutable RtcState,
+        completed_byte: u8
+    )
+        reaches none
+    {
+        let slot: u64 = (rtc.byte_index & 7u8) as u64;
+        rtc.data_buf[slot] = completed_byte;
+        rtc.bit_index = 0u8;
+        rtc.current_byte = 0u8;
+        rtc.byte_index = rtc.byte_index +% 1u8;
+        match rtc.byte_index >= rtc.byte_count {
+            true -> {
+                commit_rtc_write(rtc);
+                rtc.phase = RtcPhase::Idle;
+            },
+            false -> {}
+        };
+    }
+
+    machine on_sck_fall(
+        rtc: @mutable RtcState
+    )
+        reaches none
+    {
+        // Authentic Seiko S-3511A timing: during ReadData, the RTC drives the next
+        // output bit onto SIO on the falling edge of SCK and holds it stable across
+        // the subsequent rising edge where the GBA samples `0x0800_00C4`.
+        match rtc.phase == RtcPhase::ReadData {
+            true -> {
+                update_read_sio_out(rtc);
+                rtc.bit_index = rtc.bit_index +% 1u8;
+                match rtc.bit_index >= 8u8 {
+                    true -> {
+                        rtc.bit_index = 0u8;
+                        rtc.byte_index = rtc.byte_index +% 1u8;
+                        match rtc.byte_index >= rtc.byte_count {
+                            true -> {
+                                rtc.phase = RtcPhase::Idle;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine update_read_sio_out(
+        rtc: @mutable RtcState
+    )
+        reaches none
+    {
+        let slot: u64 = (rtc.byte_index & 7u8) as u64;
+        let shift: u8 = rtc.bit_index & 7u8;
+        let cur: u8 = rtc.data_buf[slot];
+        rtc.sio_out = ((cur >> shift) & 1u8) != 0u8;
+    }
+}
+
+// ============================================================================
+// Public GPIO Port Read / Write Interface (`0x0800_00C4..C8`)
+// ============================================================================
+
+public machine gpio_write_data(
+    gpio: @mutable GpioPinState,
+    value: u16
+)
+    reaches none
+{
+    let out_mask: u16 = gpio.direction & 0x000Fu16;
+    let kept_in: u16 = gpio.data_reg & (0x000Fu16 ^ out_mask);
+    let written_out: u16 = value & out_mask;
+    let pins: u16 = kept_in | written_out;
+    gpio.data_reg = pins;
+
+    // Auto-enable RTC GPIO if a game actively drives GPIO pins even when device_kind was None.
+    match gpio.device_kind == GpioDeviceKind::None {
+        true -> {
+            gpio.device_kind = GpioDeviceKind::Rtc;
+        },
+        false -> {}
+    };
+
+    let pin0: bool8 = (pins & 0x0001u16) != 0u16;
+    let pin1: bool8 = (pins & 0x0002u16) != 0u16;
+    let pin2: bool8 = (pins & 0x0004u16) != 0u16;
+    let pin3: bool8 = (pins & 0x0008u16) != 0u16;
+
+    // Rumble motor on bit 3 (WarioWare Twisted / Drill Dozer).
+    gpio.rumble_active = ((out_mask & 0x0008u16) != 0u16) && pin3;
+
+    // Clock S-3511A RTC on pin0=SCK, pin1=SIO, pin2=CS.
+    match (gpio.device_kind == GpioDeviceKind::Rtc) || (gpio.device_kind == GpioDeviceKind::RtcAndSolar) {
+        true -> step_rtc_pins(@mutable gpio.rtc, pin0, pin1, pin2),
+        false -> {}
+    };
+
+    // Boktai Solar Sensor (pin0=CLK, pin1=RST, pin2=CS -> pin3=DOUT).
+    match gpio.device_kind == GpioDeviceKind::RtcAndSolar {
+        true -> {
+            match pin1 {
+                true -> {
+                    gpio.solar_counter = 0u8;
+                },
+                false -> {
+                    match (!gpio.solar_prev_clk) && pin0 {
+                        true -> {
+                            match gpio.solar_counter < 255u8 {
+                                true -> {
+                                    gpio.solar_counter = gpio.solar_counter + 1u8;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            gpio.solar_prev_clk = pin0;
+        },
+        false -> {}
+    };
+
+    // WarioWare Twisted Gyro ADC (pin0=CLK, pin1=START -> pin2=DOUT).
+    match gpio.device_kind == GpioDeviceKind::GyroAndRumble {
+        true -> {
+            match pin1 {
+                true -> {
+                    gpio.gyro_shift = gpio.gyro_z & 0x0FFFu16;
+                },
+                false -> {
+                    match (!gpio.gyro_prev_clk) && pin0 {
+                        true -> {
+                            gpio.gyro_shift = (gpio.gyro_shift <<% 1u16) & 0x0FFFu16;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            gpio.gyro_prev_clk = pin0;
+        },
+        false -> {}
+    };
+}
+
+public machine gpio_read_data(
+    gpio: @GpioPinState
+) -> u16
+    reaches none
+{
+    let out_mask: u16 = gpio.direction & 0x000Fu16;
+    let in_mask: u16 = 0x000Fu16 ^ out_mask;
+    let driven: u16 = gpio.data_reg & out_mask;
+    let rtc_bit1: u16 = match gpio.rtc.sio_out {
+        true -> 0x0002u16,
+        false -> 0u16
+    };
+    let solar_threshold: u8 = 255u8 - gpio.solar_level;
+    let solar_bit3: u16 = match (gpio.device_kind == GpioDeviceKind::RtcAndSolar) && (gpio.solar_counter >= solar_threshold) {
+        true -> 0x0008u16,
+        false -> 0u16
+    };
+    let gyro_bit2: u16 = match (gpio.device_kind == GpioDeviceKind::GyroAndRumble) && ((gpio.gyro_shift & 0x0800u16) != 0u16) {
+        true -> 0x0004u16,
+        false -> 0u16
+    };
+    let input_pins: u16 = (rtc_bit1 | solar_bit3 | gyro_bit2) & in_mask;
+    driven | input_pins
+}

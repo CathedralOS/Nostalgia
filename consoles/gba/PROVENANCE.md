@@ -1,9 +1,9 @@
 # Provenance: `consoles/gba`
 
 - **Source Repository**: `CathedralOS/Atlantis`
-- **Source Commit**: `df9997b` (`feat(core,desktop,headless): align frame VCOUNT boundary, wire .gtas TAS & 59.73 FPS pacing in desktop, and modularize headless (#7)`)
-- **Migration Target**: `CathedralOS/Nostalgia` — `consoles/gba/` (`nostalgia_console_gba` & `nostalgia_gba_core`)
-- **Silicon Foundation**: Sibling `CathedralOS/Silicon` (`core`, `memory`, `execution`, `interconnects`, `processors/arm`)
+- **Source Commit**: `435ac38` (synced upstream from initial `df9997b` migration; includes clean-room GBA BIOS, Seiko S-3511A RTC / Solar / Gyro GPIO, dual-bank Wave RAM, packed-u64 Thumb16 superblock cache, `AGB-CPU-01` 4-layer PCB, and OEM `AGB-001` CAD + Pixel Painter workbench)
+- **Migration Target**: `CathedralOS/Nostalgia` — `consoles/gba/` (`nostalgia_console_gba`, `nostalgia_gba_core`, `nostalgia_console_gba_hardware`) & `apps/workbench/agb001/`
+- **Silicon / Fabrica Foundations**: Sibling `CathedralOS/Silicon` (`core`, `memory`, `execution`, `interconnects`, `processors/arm`) and `CathedralOS/Fabrica@8148d50`
 
 ## Migrated Files (`consoles/gba/core/`)
 

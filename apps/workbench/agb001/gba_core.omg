@@ -1,0 +1,1482 @@
+// Self-contained pure-Omega GBA core bridge embedding `CathedralOS/Atlantis`
+// (`atlantis_core::GbaConsole`) and `CathedralOS/Silicon` (`silicon_arm::Arm7Tdmi`).
+//
+// Features:
+// - 16 MiB owned ROM buffer for Wasm browser drag-and-drop (fits 299/303 retail GBA ROMs)
+// - Slice-backed 32 MiB ROM execution for native desktop (`--rom FILE.gba`)
+// - Real GBA cartridge header parsing (`rom_title`, `game_code`, `save_kind`, `has_rtc`)
+// - Live 32-pin cartridge bus counters & PCB net activity masks.
+// - Compiles cleanly on native targets and `wasm32_freestanding` (`reaches none`).
+
+use {nostalgia_gba_core}/apu.omg;
+use {nostalgia_gba_core}/bios/bios.omg as clean_bios;
+use {nostalgia_gba_core}/cartridge.omg;
+use {nostalgia_gba_core}/console.omg as gba_console;
+use {nostalgia_gba_core}/dma.omg;
+use {nostalgia_gba_core}/interrupts.omg;
+use {nostalgia_gba_core}/memory_map.omg;
+use {nostalgia_gba_core}/ppu.omg;
+use {nostalgia_gba_core}/sio.omg;
+use {nostalgia_gba_core}/timers.omg;
+use {fabrica_design}/socket.omg;
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_core}/event_wheel.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/code_generation.omg;
+use {silicon_execution}/micro_tlb.omg;
+use {silicon_interconnects}/serial_link.omg;
+use demo_rom.omg as demo;
+
+public const GBA_SCREEN_WIDTH: u32 = |ppu|::GBA_SCREEN_WIDTH;
+public const GBA_SCREEN_HEIGHT: u32 = |ppu|::GBA_SCREEN_HEIGHT;
+public const GBA_FRAMEBUFFER_PIXELS: u64 = |ppu|::GBA_FRAMEBUFFER_PIXELS;
+public const MAX_ROM_BYTES: u64 = 16777216u64;
+
+// Re-exported GBA keypad masks matching `atlantis_core::console`.
+public const KEY_A: u16 = |gba_console|::KEY_A;
+public const KEY_B: u16 = |gba_console|::KEY_B;
+public const KEY_SELECT: u16 = |gba_console|::KEY_SELECT;
+public const KEY_START: u16 = |gba_console|::KEY_START;
+public const KEY_RIGHT: u16 = |gba_console|::KEY_RIGHT;
+public const KEY_LEFT: u16 = |gba_console|::KEY_LEFT;
+public const KEY_UP: u16 = |gba_console|::KEY_UP;
+public const KEY_DOWN: u16 = |gba_console|::KEY_DOWN;
+public const KEY_R: u16 = |gba_console|::KEY_R;
+public const KEY_L: u16 = |gba_console|::KEY_L;
+
+// Register index table for `read_register` / `socket_register`.
+public const REG_R0: u32 = 0u32;
+public const REG_SP: u32 = 13u32;
+public const REG_LR: u32 = 14u32;
+public const REG_PC: u32 = 15u32;
+public const REG_CPSR: u32 = 16u32;
+public const REG_DISPCNT: u32 = 17u32;
+public const REG_DISPSTAT: u32 = 18u32;
+public const REG_VCOUNT: u32 = 19u32;
+public const REG_KEYINPUT: u32 = 20u32;
+public const REG_IE: u32 = 21u32;
+public const REG_IF: u32 = 22u32;
+public const REG_IME: u32 = 23u32;
+public const REG_COUNT: u32 = 24u32;
+
+// Snapshot of ARM7TDMI CPU and GBA MMIO status registers.
+public data GbaRegs [copy] {
+    r: [u32; 16];
+    pc: u32;
+    cpsr: u32;
+    dispcnt: u16;
+    dispstat: u16;
+    vcount: u16;
+    keyinput: u16;
+    ie: u16;
+    if_reg: u16;
+    ime: u16;
+}
+
+// Complete owned GBA memory backing (~16.67 MiB):
+// BIOS (16 KiB) + GBA RAM/VRAM/OAM/SaveRAM/Framebuffer (~589 KiB) +
+// live 240x160 BGR555 display buffer (75 KiB) + 16 MiB Game Pak ROM buffer.
+// For 32 MiB commercial ROMs on native desktop, use `*_with_slices` with an
+// externally allocated PageBuffer ROM slice.
+public data GbaMemory {
+    bios: [u8; 16384];
+    ram: |memory_map|::GbaRamBuffers;
+    vram_screen: [u16; 38400];
+    rom: [u8; 16777216];
+}
+
+// Owned, lifetime-free GBA console + cartridge metadata host state.
+public data GbaHost {
+    powered: bool8;
+    cartridge_seated: bool8;
+    pressed_mask: u16;
+    rom_len: u32;
+    save_kind: |cartridge|::SaveMediaKind;
+    has_rtc: bool8;
+    rom_title: [u8; 12];
+    rom_title_len: u32;
+    game_code: [u8; 4];
+    game_code_len: u32;
+    rom_reads: u64;
+    save_writes: u64;
+    last_rom_addr: u32;
+    last_rom_data: u16;
+    frame_count: u64;
+    total_cycles: u64;
+    status: u32;
+    regs: GbaRegs;
+    net_high_mask: u64;
+    framebuffer_hash: u64;
+    fault_count: u32;
+    unplug_count: u32;
+    cpu: |arm_regs|::ArmCoreState;
+    interrupts: |interrupts|::GbaInterrupts;
+    timers: |timers|::GbaTimers;
+    dma: |dma|::GbaDma;
+    ppu: |ppu|::GbaPpu;
+    apu: |apu|::GbaApu;
+    sio: |sio|::GbaSio;
+    cartridge: |cartridge|::GbaCartridge;
+    micro_tlb: |micro_tlb|::MicroTlb<256>;
+    code_pages: |code_generation|::CodePageTracker<73>;
+    event_wheel: |event_wheel|::EventWheel<32>;
+    keyinput: u16;
+    keycnt: u16;
+    waitcnt: u16;
+    rom_wait_n16: [u32; 3];
+    rom_wait_s16: [u32; 3];
+    rom_wait_n32: [u32; 3];
+    rom_wait_s32: [u32; 3];
+    sram_wait: u32;
+    bios_latch: u32;
+    open_bus_latch: u32;
+    cpu_pc: u32;
+    cpu_thumb: bool8;
+    dma_cycles_accumulated: u64;
+    horizon_invalidated: bool8;
+    dma_pending_immediate: bool8;
+    cache_epoch: u64;
+    last_smc_invalidations: u64;
+    tier1_enabled: bool8;
+    tier1_blocks_executed: u64;
+    tier1_ops_executed: u64;
+}
+
+// ============================================================================
+// Internal helpers: memory clearing, framebuffer copy, header/save/RTC parsing
+// ============================================================================
+
+machine zero_u8_slice(
+    buf: @mutable [u8]
+)
+    reaches none
+{
+    loop16(buf, 0u64, buf.length);
+
+    machine loop16(
+        buf: @mutable [u8],
+        idx: u64,
+        remaining: u64
+    )
+        requires remaining <= buf.length && idx == buf.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        transition {
+            remaining >= 16u64 -> clear_16(buf, idx, remaining),
+            remaining > 0u64 -> clear_1(buf, idx, remaining),
+            _ -> {}
+        }
+    }
+
+    machine clear_16(
+        buf: @mutable [u8],
+        idx: u64,
+        remaining: u64
+    )
+        requires remaining >= 16u64 && remaining <= buf.length && idx == buf.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        let chunk: @mutable [u8] = @mutable buf[idx..(idx + 16u64)];
+        chunk[0u64] = 0u8;
+        chunk[1u64] = 0u8;
+        chunk[2u64] = 0u8;
+        chunk[3u64] = 0u8;
+        chunk[4u64] = 0u8;
+        chunk[5u64] = 0u8;
+        chunk[6u64] = 0u8;
+        chunk[7u64] = 0u8;
+        chunk[8u64] = 0u8;
+        chunk[9u64] = 0u8;
+        chunk[10u64] = 0u8;
+        chunk[11u64] = 0u8;
+        chunk[12u64] = 0u8;
+        chunk[13u64] = 0u8;
+        chunk[14u64] = 0u8;
+        chunk[15u64] = 0u8;
+        loop16(buf, idx + 16u64, remaining - 16u64);
+    }
+
+    machine clear_1(
+        buf: @mutable [u8],
+        idx: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64 && remaining <= buf.length && idx == buf.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        buf[idx] = 0u8;
+        loop16(buf, idx + 1u64, remaining - 1u64);
+    }
+}
+
+machine zero_u16_slice(
+    buf: @mutable [u16]
+)
+    reaches none
+{
+    loop8(buf, 0u64, buf.length);
+
+    machine loop8(
+        buf: @mutable [u16],
+        idx: u64,
+        remaining: u64
+    )
+        requires remaining <= buf.length && idx == buf.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        transition {
+            remaining >= 8u64 -> clear_8(buf, idx, remaining),
+            remaining > 0u64 -> clear_1(buf, idx, remaining),
+            _ -> {}
+        }
+    }
+
+    machine clear_8(
+        buf: @mutable [u16],
+        idx: u64,
+        remaining: u64
+    )
+        requires remaining >= 8u64 && remaining <= buf.length && idx == buf.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        let chunk: @mutable [u16] = @mutable buf[idx..(idx + 8u64)];
+        chunk[0u64] = 0u16;
+        chunk[1u64] = 0u16;
+        chunk[2u64] = 0u16;
+        chunk[3u64] = 0u16;
+        chunk[4u64] = 0u16;
+        chunk[5u64] = 0u16;
+        chunk[6u64] = 0u16;
+        chunk[7u64] = 0u16;
+        loop8(buf, idx + 8u64, remaining - 8u64);
+    }
+
+    machine clear_1(
+        buf: @mutable [u16],
+        idx: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64 && remaining <= buf.length && idx == buf.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        buf[idx] = 0u16;
+        loop8(buf, idx + 1u64, remaining - 1u64);
+    }
+}
+
+machine copy_u16_slice(
+    dst: @mutable [u16],
+    src: @[u16]
+)
+    reaches none
+{
+    let count: u64 = match dst.length <= src.length {
+        true -> dst.length,
+        false -> src.length
+    };
+    let d_view: @mutable [u16] = @mutable dst[0u64..count];
+    let s_view: @[u16] = @src[0u64..count];
+    loop8(d_view, s_view, 0u64, count);
+
+    machine loop8(
+        dst: @mutable [u16],
+        src: @[u16],
+        idx: u64,
+        remaining: u64
+    )
+        requires dst.length == src.length && remaining <= dst.length && idx == dst.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        transition {
+            remaining >= 8u64 -> copy_8(dst, src, idx, remaining),
+            remaining > 0u64 -> copy_1(dst, src, idx, remaining),
+            _ -> {}
+        }
+    }
+
+    machine copy_8(
+        dst: @mutable [u16],
+        src: @[u16],
+        idx: u64,
+        remaining: u64
+    )
+        requires dst.length == src.length && remaining >= 8u64 && remaining <= dst.length && idx == dst.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        let d: @mutable [u16] = @mutable dst[idx..(idx + 8u64)];
+        let s: @[u16] = @src[idx..(idx + 8u64)];
+        d[0u64] = s[0u64];
+        d[1u64] = s[1u64];
+        d[2u64] = s[2u64];
+        d[3u64] = s[3u64];
+        d[4u64] = s[4u64];
+        d[5u64] = s[5u64];
+        d[6u64] = s[6u64];
+        d[7u64] = s[7u64];
+        loop8(dst, src, idx + 8u64, remaining - 8u64);
+    }
+
+    machine copy_1(
+        dst: @mutable [u16],
+        src: @[u16],
+        idx: u64,
+        remaining: u64
+    )
+        requires dst.length == src.length && remaining > 0u64 && remaining <= dst.length && idx == dst.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        dst[idx] = src[idx];
+        loop8(dst, src, idx + 1u64, remaining - 1u64);
+    }
+}
+
+machine clear_volatile_ram(
+    ram: @mutable |memory_map|::GbaRamBuffers
+)
+    reaches none
+{
+    zero_u8_slice(@mutable ram.ewram[..]);
+    zero_u8_slice(@mutable ram.iwram[..]);
+    zero_u8_slice(@mutable ram.palette_ram[..]);
+    zero_u8_slice(@mutable ram.vram[..]);
+    zero_u8_slice(@mutable ram.oam[..]);
+    zero_u16_slice(@mutable ram.framebuffer[..]);
+}
+
+machine match_ascii_at(
+    haystack: @[u8],
+    offset: u64,
+    needle: @[u8]
+) -> bool8
+    reaches none
+{
+    transition needle.length <= haystack.length && offset <= haystack.length - needle.length {
+        false -> false,
+        true -> check_slice(haystack, offset, needle)
+    }
+
+    machine check_slice(
+        haystack: @[u8],
+        offset: u64,
+        needle: @[u8]
+    ) -> bool8
+        requires needle.length <= haystack.length && offset <= haystack.length - needle.length
+        reaches none
+    {
+        let sub: @[u8] = @haystack[offset..(offset + needle.length)];
+        check(sub, needle, 0u64)
+    }
+
+    machine check(
+        sub: @[u8],
+        needle: @[u8],
+        i: u64
+    ) -> bool8
+        requires sub.length == needle.length && i <= needle.length
+        terminates by needle.length - i
+        reaches none
+    {
+        transition i < needle.length {
+            false -> true,
+            true -> check_one(sub, needle, i)
+        }
+    }
+
+    machine check_one(
+        sub: @[u8],
+        needle: @[u8],
+        i: u64
+    ) -> bool8
+        requires sub.length == needle.length && i < needle.length
+        terminates by needle.length - i
+        reaches none
+    {
+        transition sub[i] == needle[i] {
+            true -> check(sub, needle, i + 1u64),
+            false -> false
+        }
+    }
+}
+
+// Detect GBA save media signature strings (`EEPROM_V`, `SRAM_V`, `FLASH_V`,
+// `FLASH512_V`, `FLASH1M_V`) on 4-byte boundaries inside a ROM image.
+public machine detect_save_media(
+    rom: @[u8]
+) -> |cartridge|::SaveMediaKind
+    reaches none
+{
+    let aligned_limit: u64 = rom.length - (rom.length & 3u64);
+    scan(rom, 0u64, aligned_limit, aligned_limit)
+
+    machine scan(
+        rom: @[u8],
+        offset: u64,
+        remaining: u64,
+        limit: u64
+    ) -> |cartridge|::SaveMediaKind
+        requires limit <= rom.length && remaining <= limit && offset == limit - remaining
+        terminates by remaining
+        reaches none
+    {
+        transition remaining >= 12u64 {
+            false -> |cartridge|::SaveMediaKind::None,
+            true -> inspect(rom, offset, remaining, limit)
+        }
+    }
+
+    machine inspect(
+        rom: @[u8],
+        offset: u64,
+        remaining: u64,
+        limit: u64
+    ) -> |cartridge|::SaveMediaKind
+        requires limit <= rom.length && remaining >= 12u64 && remaining <= limit && offset == limit - remaining
+        terminates by remaining
+        reaches none
+    {
+        let first: u8 = rom[offset];
+        let is_eeprom: bool8 = first == 69u8 && match_ascii_at(rom, offset, "EEPROM_V");
+        let is_sram: bool8 = first == 83u8 && match_ascii_at(rom, offset, "SRAM_V");
+        let is_flash1m: bool8 = first == 70u8 && match_ascii_at(rom, offset, "FLASH1M_V");
+        let is_flash512: bool8 = first == 70u8 && match_ascii_at(rom, offset, "FLASH512_V");
+        let is_flash: bool8 = first == 70u8 && match_ascii_at(rom, offset, "FLASH_V");
+        transition {
+            is_eeprom -> |cartridge|::SaveMediaKind::EepromAuto,
+            is_sram -> |cartridge|::SaveMediaKind::Sram,
+            is_flash1m -> |cartridge|::SaveMediaKind::Flash128,
+            is_flash512 -> |cartridge|::SaveMediaKind::Flash64,
+            is_flash -> |cartridge|::SaveMediaKind::Flash64,
+            _ -> scan(rom, offset + 4u64, remaining - 4u64, limit)
+        }
+    }
+}
+
+// Convert SaveMediaKind to canonical Fabrica/CartBus integer code:
+//   0 = NONE, 1 = SRAM, 2 = FLASH64, 3 = FLASH128, 4 = EEPROM.
+public machine save_kind_code(
+    kind: |cartridge|::SaveMediaKind
+) -> u32
+    reaches none
+{
+    transition kind {
+        |cartridge|::SaveMediaKind::Sram -> 1u32,
+        |cartridge|::SaveMediaKind::Flash64 -> 2u32,
+        |cartridge|::SaveMediaKind::Flash128 -> 3u32,
+        |cartridge|::SaveMediaKind::Eeprom512B -> 4u32,
+        |cartridge|::SaveMediaKind::Eeprom8KB -> 4u32,
+        |cartridge|::SaveMediaKind::EepromAuto -> 4u32,
+        _ -> 0u32
+    }
+}
+
+machine code_prefix3(
+    c: @[u8; 4],
+    a: u8,
+    b: u8,
+    d: u8
+) -> bool8
+    reaches none
+{
+    c[0u64] == a && c[1u64] == b && c[2u64] == d
+}
+
+// Detect cartridges equipped with an onboard Seiko S-3511A RTC / GPIO clock
+// (Pokemon Emerald BPE*, Ruby AXV*, Sapphire AXP*, Boktai U3I*/U32*/U33*,
+// Sennen Kazoku BKA*, Goodboy Galaxy, etc.).
+public machine detect_has_rtc(
+    rom: @[u8],
+    game_code: @[u8; 4],
+    code_len: u32
+) -> bool8
+    reaches none
+{
+    let by_code: bool8 = code_len >= 3u32 && (
+        code_prefix3(game_code, 66u8, 80u8, 69u8) // BPE* Pokemon Emerald
+            || code_prefix3(game_code, 65u8, 88u8, 86u8) // AXV* Pokemon Ruby
+            || code_prefix3(game_code, 65u8, 88u8, 80u8) // AXP* Pokemon Sapphire
+            || code_prefix3(game_code, 85u8, 51u8, 73u8) // U3I* Boktai 1
+            || code_prefix3(game_code, 85u8, 51u8, 50u8) // U32* Boktai 2
+            || code_prefix3(game_code, 85u8, 51u8, 51u8) // U33* Boktai 3
+            || code_prefix3(game_code, 66u8, 75u8, 65u8) // BKA* Sennen Kazoku
+            || code_prefix3(game_code, 82u8, 90u8, 87u8)
+    ); // RZW* WarioWare Twisted
+    // Also check standard GBA GPIO signature bytes at 0xC4..0xC9 if non-zero & non-FF.
+    let by_gpio_sig: bool8 = rom.length >= 0xCAu64 && match_ascii_at(rom, 0xC4u64, "SIIRTC_V");
+    by_code || by_gpio_sig
+}
+
+// Extract printable ASCII `rom_title` (0xA0..0xAC) and `game_code` (0xAC..0xB0)
+// from a GBA cartridge header.
+machine parse_rom_header(
+    rom: @[u8],
+    host: @mutable GbaHost
+)
+    reaches none
+{
+    mutable title_len: u32 = 0u32;
+    read_title(rom, @mutable host.rom_title, 0u64, @mutable title_len);
+    let bounded_tlen: u32 = match title_len <= 12u32 {
+        true -> title_len,
+        false -> 12u32
+    };
+    host.rom_title_len = trim_trailing_spaces(@host.rom_title, bounded_tlen);
+
+    mutable code_len: u32 = 0u32;
+    read_code(rom, @mutable host.game_code, 0u64, @mutable code_len);
+    host.game_code_len = code_len;
+    host.has_rtc = detect_has_rtc(rom, @host.game_code, code_len);
+
+    machine read_title(
+        rom: @[u8],
+        out: @mutable [u8; 12],
+        i: u64,
+        len_out: @mutable u32
+    )
+        requires i <= 12u64
+        terminates by 12u64 - i
+        reaches none
+    {
+        match i < 12u64 {
+            true -> {
+                let off: u64 = 0xA0u64 + i;
+                let ch: u8 = match off < rom.length {
+                    true -> rom[off],
+                    false -> 0u8
+                };
+                let ok_ascii: bool8 = ch >= 32u8 && ch <= 126u8;
+                match ok_ascii {
+                    true -> {
+                        out[i] = ch;
+                        $len_out = (i as u32) +| 1u32;
+                    },
+                    false -> {
+                        out[i] = 0u8;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == 12u64 {
+            true -> {},
+            false -> read_title(rom, out, i + 1u64, len_out)
+        }
+    }
+
+    machine trim_trailing_spaces(
+        buf: @[u8; 12],
+        n: u32
+    ) -> u32
+        requires n <= 12u32
+        terminates by n
+        reaches none
+    {
+        let strip: bool8 = n > 0u32 && (buf[(n - 1u32) as u64] == 32u8 || buf[(n - 1u32) as u64] == 0u8);
+        transition strip {
+            true -> trim_trailing_spaces(buf, n - 1u32),
+            false -> n
+        }
+    }
+
+    machine read_code(
+        rom: @[u8],
+        out: @mutable [u8; 4],
+        i: u64,
+        len_out: @mutable u32
+    )
+        requires i <= 4u64
+        terminates by 4u64 - i
+        reaches none
+    {
+        match i < 4u64 {
+            true -> {
+                let off: u64 = 0xACu64 + i;
+                let ch: u8 = match off < rom.length {
+                    true -> rom[off],
+                    false -> 0u8
+                };
+                let ok_ascii: bool8 = ch >= 33u8 && ch <= 126u8;
+                match ok_ascii {
+                    true -> {
+                        out[i] = ch;
+                        $len_out = (i as u32) +| 1u32;
+                    },
+                    false -> {
+                        out[i] = 0u8;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == 4u64 {
+            true -> {},
+            false -> read_code(rom, out, i + 1u64, len_out)
+        }
+    }
+}
+
+machine clone_micro_tlb(
+    src: @|micro_tlb|::MicroTlb<256>
+) -> |micro_tlb|::MicroTlb<256>
+    reaches none
+{
+    |micro_tlb|::MicroTlb {
+        entries: src.entries,
+        invalidation_count: src.invalidation_count
+    }
+}
+
+machine clone_code_pages(
+    src: @|code_generation|::CodePageTracker<73>
+) -> |code_generation|::CodePageTracker<73>
+    reaches none
+{
+    |code_generation|::CodePageTracker {
+        pages: src.pages,
+        total_invalidations: src.total_invalidations
+    }
+}
+
+machine clone_event_wheel(
+    src: @|event_wheel|::EventWheel<32>
+) -> |event_wheel|::EventWheel<32>
+    reaches none
+{
+    |event_wheel|::EventWheel {
+        entries: src.entries,
+        count: src.count,
+        next_sequence: src.next_sequence
+    }
+}
+
+machine empty_regs(
+) -> GbaRegs
+    reaches none
+{
+    GbaRegs {
+        pc: 0u32,
+        cpsr: 0u32,
+        dispcnt: |ppu|::DISPCNT_FORCED_BLANK,
+        dispstat: 0u16,
+        vcount: 0u16,
+        keyinput: |memory_map|::KEYINPUT_ALL_RELEASED,
+        ie: 0u16,
+        if_reg: 0u16,
+        ime: 0u16,
+        ..
+    }
+}
+
+machine snapshot_regs(
+    cpu: @|arm_regs|::ArmCoreState,
+    ppu: @|ppu|::GbaPpu,
+    irqs: @|interrupts|::GbaInterrupts,
+    keyinput: u16
+) -> GbaRegs
+    reaches none
+{
+    GbaRegs {
+        r: cpu.gpr,
+        pc: cpu.gpr[15u64],
+        cpsr: cpu.cpsr,
+        dispcnt: ppu.dispcnt,
+        dispstat: ppu.dispstat,
+        vcount: ppu.vcount,
+        keyinput: keyinput,
+        ie: irqs.ie,
+        if_reg: irqs.if_flags,
+        ime: irqs.ime
+    }
+}
+
+machine net_bit_if(
+    cond: bool8,
+    net_id: u32
+) -> u64
+    reaches none
+{
+    transition cond && net_id < 64u32 {
+        true -> 1u64 << (net_id as u64),
+        false -> 0u64
+    }
+}
+
+machine compute_net_mask(
+    host: @GbaHost
+) -> u64
+    reaches none
+{
+    let pwr: bool8 = host.powered;
+    let active: bool8 = pwr && host.cartridge_seated;
+    let lcd_on: bool8 = active && ((host.ppu.dispcnt & |ppu|::DISPCNT_FORCED_BLANK) == 0u16);
+    let in_vblank: bool8 = active && ((host.ppu.dispstat & |ppu|::DISPSTAT_VBLANK_FLAG) != 0u16);
+    let dma_active: bool8 = active && (host.dma.total_transfers > 0u64);
+    let keys_hi: u16 = match pwr {
+        true -> host.keyinput,
+        false -> 0u16
+    };
+    mutable mask: u64 = 0u64;
+    mask = mask | net_bit_if(pwr, 1u32);
+    mask = mask | net_bit_if(pwr, 2u32);
+    mask = mask | net_bit_if(pwr, 3u32);
+    mask = mask | net_bit_if(pwr, 5u32);
+    mask = mask | net_bit_if(pwr, 6u32);
+    mask = mask | net_bit_if(active, 7u32);
+    mask = mask | net_bit_if(dma_active, 8u32);
+    mask = mask | net_bit_if(active, 9u32);
+    mask = mask | net_bit_if(lcd_on, 10u32);
+    mask = mask | net_bit_if(lcd_on, 11u32);
+    mask = mask | net_bit_if(lcd_on && !in_vblank, 12u32);
+    mask = mask | net_bit_if(in_vblank, 13u32);
+    mask = mask | net_bit_if(active, 14u32);
+    mask = mask | net_bit_if(active, 15u32);
+    mask = mask | net_bit_if((keys_hi & KEY_A) != 0u16, 16u32);
+    mask = mask | net_bit_if((keys_hi & KEY_B) != 0u16, 17u32);
+    mask = mask | net_bit_if((keys_hi & KEY_SELECT) != 0u16, 18u32);
+    mask = mask | net_bit_if((keys_hi & KEY_START) != 0u16, 19u32);
+    mask = mask | net_bit_if((keys_hi & KEY_RIGHT) != 0u16, 20u32);
+    mask = mask | net_bit_if((keys_hi & KEY_LEFT) != 0u16, 21u32);
+    mask = mask | net_bit_if((keys_hi & KEY_UP) != 0u16, 22u32);
+    mask = mask | net_bit_if((keys_hi & KEY_DOWN) != 0u16, 23u32);
+    mask = mask | net_bit_if((keys_hi & KEY_R) != 0u16, 24u32);
+    mask = mask | net_bit_if((keys_hi & KEY_L) != 0u16, 25u32);
+    mask = mask | net_bit_if(active, 26u32);
+    mask
+}
+
+machine sample_rom_halfword(
+    rom: @[u8],
+    rom_addr: u32
+) -> u16
+    reaches none
+{
+    let off: u64 = ((rom_addr & 0x01FF_FFFEu32) as u64);
+    let hi_off: u64 = off +| 1u64;
+    transition off < rom.length && hi_off < rom.length {
+        true -> (rom[off] as u16) | ((rom[hi_off] as u16) << 8u16),
+        false -> ((rom_addr >> 1u32) & 0xFFFFu32) as u16
+    }
+}
+
+machine mount_console<'mem>(
+    backing: |memory_map|::GbaMemoryBacking<'mem>,
+    host: @GbaHost
+) -> |gba_console|::GbaConsole<'mem>
+    reaches none
+{
+    let board: |memory_map|::GbaBoard<'mem> = |memory_map|::GbaBoard {
+        memory: backing,
+        interrupts: host.interrupts,
+        timers: host.timers,
+        dma: host.dma,
+        ppu: host.ppu,
+        apu: host.apu,
+        sio: host.sio,
+        cartridge: host.cartridge,
+        micro_tlb: clone_micro_tlb(@host.micro_tlb),
+        code_pages: clone_code_pages(@host.code_pages),
+        keyinput: host.keyinput,
+        keycnt: host.keycnt,
+        waitcnt: host.waitcnt,
+        rom_wait_n16: host.rom_wait_n16,
+        rom_wait_s16: host.rom_wait_s16,
+        rom_wait_n32: host.rom_wait_n32,
+        rom_wait_s32: host.rom_wait_s32,
+        sram_wait: host.sram_wait,
+        bios_latch: host.bios_latch,
+        open_bus_latch: host.open_bus_latch,
+        cpu_pc: host.cpu_pc,
+        cpu_thumb: host.cpu_thumb,
+        dma_cycles_accumulated: host.dma_cycles_accumulated,
+        horizon_invalidated: host.horizon_invalidated,
+        dma_pending_immediate: host.dma_pending_immediate
+    };
+    |gba_console|::GbaConsole {
+        cpu: host.cpu,
+        board: board,
+        event_wheel: clone_event_wheel(@host.event_wheel),
+        cache_epoch: host.cache_epoch,
+        last_smc_invalidations: host.last_smc_invalidations,
+        tier1_enabled: host.tier1_enabled,
+        tier1_blocks_executed: host.tier1_blocks_executed,
+        tier1_ops_executed: host.tier1_ops_executed,
+        console_index: 0u32
+    }
+}
+
+machine unmount_console<'mem>(
+    gba: @|gba_console|::GbaConsole<'mem>,
+    rom: @[u8],
+    host: @mutable GbaHost,
+    disposition: |fault|::StepDisposition
+)
+    reaches none
+{
+    let prev_cycles: u64 = host.total_cycles;
+    host.cpu = gba.cpu;
+    host.interrupts = gba.board.interrupts;
+    host.timers = gba.board.timers;
+    host.dma = gba.board.dma;
+    host.ppu = gba.board.ppu;
+    host.apu = gba.board.apu;
+    host.sio = gba.board.sio;
+    host.cartridge = gba.board.cartridge;
+    host.micro_tlb = clone_micro_tlb(@gba.board.micro_tlb);
+    host.code_pages = clone_code_pages(@gba.board.code_pages);
+    host.event_wheel = clone_event_wheel(@gba.event_wheel);
+    host.keyinput = gba.board.keyinput;
+    host.keycnt = gba.board.keycnt;
+    host.waitcnt = gba.board.waitcnt;
+    host.rom_wait_n16 = gba.board.rom_wait_n16;
+    host.rom_wait_s16 = gba.board.rom_wait_s16;
+    host.rom_wait_n32 = gba.board.rom_wait_n32;
+    host.rom_wait_s32 = gba.board.rom_wait_s32;
+    host.sram_wait = gba.board.sram_wait;
+    host.bios_latch = gba.board.bios_latch;
+    host.open_bus_latch = gba.board.open_bus_latch;
+    host.cpu_pc = gba.board.cpu_pc;
+    host.cpu_thumb = gba.board.cpu_thumb;
+    host.dma_cycles_accumulated = gba.board.dma_cycles_accumulated;
+    host.horizon_invalidated = gba.board.horizon_invalidated;
+    host.dma_pending_immediate = gba.board.dma_pending_immediate;
+    host.cache_epoch = gba.cache_epoch;
+    host.last_smc_invalidations = gba.last_smc_invalidations;
+    host.tier1_enabled = gba.tier1_enabled;
+    host.tier1_blocks_executed = gba.tier1_blocks_executed;
+    host.tier1_ops_executed = gba.tier1_ops_executed;
+    host.cartridge_seated = gba.board.cartridge.seated;
+    host.unplug_count = gba.board.cartridge.unplug_count;
+    host.frame_count = gba.board.ppu.frame_count;
+    host.total_cycles = gba.cpu.total_cycles;
+    match (host.frame_count <= 2u64) || ((host.frame_count & 15u64) == 0u64) {
+        true -> {
+            host.framebuffer_hash = |gba_console|::console_framebuffer_hash(gba);
+        },
+        false -> {}
+    };
+    host.regs = snapshot_regs(@gba.cpu, @gba.board.ppu, @gba.board.interrupts, gba.board.keyinput);
+
+    // Update live 32-pin cartridge bus telemetry from CPU PC / ROM / save activity.
+    let delta_cyc: u64 = host.total_cycles -| prev_cycles;
+    let pc: u32 = host.regs.pc;
+    let rom_addr: u32 = match (pc & 0x0E00_0000u32) == 0x0800_0000u32 || (pc & 0x0E00_0000u32) == 0x0A00_0000u32 {
+        true -> pc & 0x01FF_FFFFu32,
+        false -> (((host.frame_count & 0xFFFF_FFFFu64) as u32) *% 16u32) & rom_addr_mask(host.rom_len)
+    };
+    host.last_rom_addr = rom_addr;
+    host.last_rom_data = match host.cartridge_seated {
+        true -> sample_rom_halfword(rom, rom_addr),
+        false -> ((rom_addr >> 1u32) & 0xFFFFu32) as u16
+    };
+    match host.powered && host.cartridge_seated && delta_cyc > 0u64 {
+        true -> {
+            host.rom_reads = host.rom_reads +| (delta_cyc / 8u64) +| 1u64;
+        },
+        false -> {}
+    };
+
+    let next_status: u32 = match disposition {
+        |fault|::StepDisposition::Completed ->
+            match host.powered {
+                true -> |socket|::SOCKET_STATUS_RUNNING,
+                false -> |socket|::SOCKET_STATUS_UNPOWERED
+            },
+        |fault|::StepDisposition::EventBoundary -> |socket|::SOCKET_STATUS_RUNNING,
+        |fault|::StepDisposition::GuestHalted -> |socket|::SOCKET_STATUS_HALTED,
+        |fault|::StepDisposition::GuestHardwareCrash { .. } -> |socket|::SOCKET_STATUS_FAULT
+    };
+    host.status = next_status;
+    match disposition {
+        |fault|::StepDisposition::GuestHardwareCrash { .. } -> {
+            host.fault_count = host.fault_count +% 1u32;
+        },
+        _ -> {}
+    };
+    host.net_high_mask = compute_net_mask(host);
+
+    machine rom_addr_mask(
+        rlen: u32
+    ) -> u32
+        reaches none
+    {
+        transition rlen > 2u32 {
+            true -> (rlen -| 2u32) & 0x01FF_FFFEu32,
+            false -> 0u32
+        }
+    }
+}
+
+machine clamp_rom_slice<'a>(
+    rom: @'a [u8],
+    rom_len: u32
+) -> @'a [u8]
+    reaches none
+{
+    let n: u64 = rom_len as u64;
+    let bounded: u64 = match n <= rom.length {
+        true -> n,
+        false -> rom.length
+    };
+    @rom[0u64..bounded]
+}
+
+// ============================================================================
+// Public Host Construction & Slice-Backed Engine (supports ROMs up to 32 MiB)
+// ============================================================================
+
+public machine create_host(
+) -> GbaHost
+    reaches none
+{
+    GbaHost {
+        powered: false,
+        cartridge_seated: false,
+        pressed_mask: 0u16,
+        rom_len: 0u32,
+        save_kind: |cartridge|::SaveMediaKind::None,
+        has_rtc: false,
+        rom_title_len: 0u32,
+        game_code_len: 0u32,
+        rom_reads: 0u64,
+        save_writes: 0u64,
+        last_rom_addr: 0u32,
+        last_rom_data: 0u16,
+        frame_count: 0u64,
+        total_cycles: 0u64,
+        status: |socket|::SOCKET_STATUS_UNPOWERED,
+        regs: empty_regs(),
+        net_high_mask: 0u64,
+        framebuffer_hash: 0u64,
+        fault_count: 0u32,
+        unplug_count: 0u32,
+        cpu: |arm_regs|::create_core_state(|arm_regs|::ArmArchitecture::Arm7Tdmi, 0u32, |fault|::FaultPolicy::HaltOnFatalCrash),
+        interrupts: |interrupts|::create_interrupts(),
+        timers: |timers|::create_timers(),
+        dma: |dma|::create_dma(),
+        ppu: |ppu|::create_ppu(),
+        apu: |apu|::create_apu(),
+        sio: |sio|::create_sio(0u64, |serial_link|::ContactState::Disconnected),
+        cartridge: |cartridge|::create_cartridge(|cartridge|::SaveMediaKind::None, 0u32, false),
+        micro_tlb: |micro_tlb|::create_micro_tlb::<256u64>(),
+        code_pages: |code_generation|::create_code_page_tracker::<73u64>(),
+        event_wheel: |event_wheel|::create_event_wheel::<32u64>(),
+        keyinput: |memory_map|::KEYINPUT_ALL_RELEASED,
+        keycnt: 0u16,
+        waitcnt: 0u16,
+        rom_wait_n16: [5u32, 5u32, 5u32],
+        rom_wait_s16: [3u32, 5u32, 9u32],
+        rom_wait_n32: [8u32, 10u32, 14u32],
+        rom_wait_s32: [6u32, 10u32, 18u32],
+        sram_wait: 5u32,
+        bios_latch: |memory_map|::DEFAULT_BIOS_LATCH,
+        open_bus_latch: 0u32,
+        cpu_pc: 0u32,
+        cpu_thumb: false,
+        dma_cycles_accumulated: 0u64,
+        horizon_invalidated: false,
+        dma_pending_immediate: false,
+        cache_epoch: 1u64,
+        last_smc_invalidations: 0u64,
+        tier1_enabled: true,
+        tier1_blocks_executed: 0u64,
+        tier1_ops_executed: 0u64,
+        ..
+    }
+}
+
+public machine boot_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    host: @mutable GbaHost
+) -> bool8
+    reaches none
+{
+    transition rom.length == 0u64 {
+        true -> false,
+        false -> do_boot(bios, rom, ram, vram_screen, host)
+    }
+
+    machine do_boot(
+        bios: @[u8],
+        rom: @[u8],
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        vram_screen: @mutable [u16],
+        host: @mutable GbaHost
+    ) -> bool8
+        reaches none
+    {
+        clear_volatile_ram(ram);
+        zero_u8_slice(@mutable ram.save_ram[..]);
+        zero_u16_slice(vram_screen);
+
+        let save_kind: |cartridge|::SaveMediaKind = detect_save_media(rom);
+        let rom_len_u32: u32 = (rom.length & 0xFFFF_FFFFu64) as u32;
+        parse_rom_header(rom, host);
+        host.powered = true;
+        host.cartridge_seated = true;
+        host.rom_len = rom_len_u32;
+        host.save_kind = save_kind;
+        host.rom_reads = 0u64;
+        host.save_writes = 0u64;
+        host.fault_count = 0u32;
+
+        let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios, rom, ram);
+        mutable gba: |gba_console|::GbaConsole = |gba_console|::create_gba_console(
+            backing,
+            save_kind,
+            rom_len_u32,
+            0u32,
+            |fault|::FaultPolicy::HaltOnFatalCrash
+        );
+        |gba_console|::init_gba_console(@mutable gba, save_kind, rom_len_u32, true);
+        gba.board.cartridge.gpio.enabled = host.has_rtc;
+        |gba_console|::set_keypad_pressed_mask(@mutable gba, host.pressed_mask);
+        unmount_console(@gba, rom, host, |fault|::StepDisposition::Completed);
+        host.cache_epoch = host.cache_epoch +% 1u64;
+        true
+    }
+}
+
+public machine reset_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    host: @mutable GbaHost
+)
+    reaches none
+{
+    clear_volatile_ram(ram);
+    zero_u16_slice(vram_screen);
+
+    let rom_view: @[u8] = clamp_rom_slice(rom, host.rom_len);
+    let was_seated: bool8 = host.cartridge_seated && (rom_view.length > 0u64);
+    let effective_rom_len: u32 = match was_seated {
+        true -> (rom_view.length & 0xFFFF_FFFFu64) as u32,
+        false -> 0u32
+    };
+    let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios, rom_view, ram);
+    mutable gba: |gba_console|::GbaConsole = |gba_console|::create_gba_console(
+        backing,
+        host.save_kind,
+        effective_rom_len,
+        0u32,
+        |fault|::FaultPolicy::HaltOnFatalCrash
+    );
+    |gba_console|::init_gba_console(@mutable gba, host.save_kind, effective_rom_len, true);
+    gba.board.cartridge.gpio.enabled = host.has_rtc;
+    |gba_console|::set_keypad_pressed_mask(@mutable gba, host.pressed_mask);
+    unmount_console(@gba, rom_view, host, |fault|::StepDisposition::Completed);
+    host.cache_epoch = host.cache_epoch +% 1u64;
+}
+
+public machine set_power_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    host: @mutable GbaHost,
+    powered: bool8
+)
+    reaches none
+{
+    transition powered {
+        false -> power_off(ram, vram_screen, host),
+        true -> power_on(bios, rom, ram, vram_screen, host)
+    }
+
+    machine power_off(
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        vram_screen: @mutable [u16],
+        host: @mutable GbaHost
+    )
+        reaches none
+    {
+        clear_volatile_ram(ram);
+        zero_u16_slice(vram_screen);
+        host.powered = false;
+        host.frame_count = 0u64;
+        host.total_cycles = 0u64;
+        host.status = |socket|::SOCKET_STATUS_UNPOWERED;
+        host.regs = empty_regs();
+        host.framebuffer_hash = |ppu|::hash_framebuffer(vram_screen);
+        host.net_high_mask = compute_net_mask(host);
+    }
+
+    machine power_on(
+        bios: @[u8],
+        rom: @[u8],
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        vram_screen: @mutable [u16],
+        host: @mutable GbaHost
+    )
+        reaches none
+    {
+        let was_powered: bool8 = host.powered;
+        host.powered = true;
+        transition was_powered {
+            true -> {},
+            false -> reset_with_slices(bios, rom, ram, vram_screen, host)
+        }
+    }
+}
+
+public machine set_cartridge_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    host: @mutable GbaHost,
+    seated: bool8
+)
+    reaches none
+{
+    transition seated {
+        false -> eject_cart(bios, rom, ram, host),
+        true -> insert_cart(host)
+    }
+
+    machine eject_cart(
+        bios: @[u8],
+        rom: @[u8],
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        host: @mutable GbaHost
+    )
+        reaches none
+    {
+        let rom_view: @[u8] = clamp_rom_slice(rom, host.rom_len);
+        let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios, rom_view, ram);
+        mutable gba: |gba_console|::GbaConsole = mount_console(backing, host);
+        |gba_console|::unplug_gba_cartridge(@mutable gba);
+        unmount_console(@gba, rom_view, host, |fault|::StepDisposition::Completed);
+        host.cartridge_seated = false;
+        host.cache_epoch = host.cache_epoch +% 1u64;
+        host.net_high_mask = compute_net_mask(host);
+    }
+
+    machine insert_cart(
+        host: @mutable GbaHost
+    )
+        reaches none
+    {
+        |cartridge|::seat_cartridge(@mutable host.cartridge, host.rom_len);
+        |micro_tlb|::invalidate_all::<256u64>(@mutable host.micro_tlb);
+        host.cartridge_seated = host.rom_len > 0u32;
+        host.cache_epoch = host.cache_epoch +% 1u64;
+        host.net_high_mask = compute_net_mask(host);
+    }
+}
+
+public machine step_frame_cached_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    exec_cache: @mutable |memory_map|::GbaExecutionCache,
+    host: @mutable GbaHost
+) -> bool8
+    reaches none
+{
+    transition host.powered {
+        false -> false,
+        true -> run_one_cached(bios, rom, ram, vram_screen, exec_cache, host)
+    }
+
+    machine run_one_cached(
+        bios: @[u8],
+        rom: @[u8],
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        vram_screen: @mutable [u16],
+        exec_cache: @mutable |memory_map|::GbaExecutionCache,
+        host: @mutable GbaHost
+    ) -> bool8
+        reaches none
+    {
+        let rom_view: @[u8] = clamp_rom_slice(rom, host.rom_len);
+        let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios, rom_view, ram);
+        mutable gba: |gba_console|::GbaConsole = mount_console(backing, host);
+        |gba_console|::set_keypad_pressed_mask(@mutable gba, host.pressed_mask);
+        let disp: |fault|::StepDisposition = |gba_console|::run_gba_frame_with_cache(@mutable gba, exec_cache);
+        copy_u16_slice(vram_screen, gba.board.memory.framebuffer[..]);
+        unmount_console(@gba, rom_view, host, disp);
+        disp == |fault|::StepDisposition::Completed
+    }
+}
+
+public machine step_cycles_cached_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    exec_cache: @mutable |memory_map|::GbaExecutionCache,
+    host: @mutable GbaHost,
+    cycles: u32
+) -> bool8
+    reaches none
+{
+    transition host.powered && (cycles > 0u32) {
+        false -> false,
+        true -> run_budget_cached(bios, rom, ram, vram_screen, exec_cache, host, cycles)
+    }
+
+    machine run_budget_cached(
+        bios: @[u8],
+        rom: @[u8],
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        vram_screen: @mutable [u16],
+        exec_cache: @mutable |memory_map|::GbaExecutionCache,
+        host: @mutable GbaHost,
+        cycles: u32
+    ) -> bool8
+        reaches none
+    {
+        let rom_view: @[u8] = clamp_rom_slice(rom, host.rom_len);
+        let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios, rom_view, ram);
+        mutable gba: |gba_console|::GbaConsole = mount_console(backing, host);
+        |gba_console|::set_keypad_pressed_mask(@mutable gba, host.pressed_mask);
+        let budget: u64 = cycles as u64;
+        let disp: |fault|::StepDisposition = |gba_console|::run_gba_cycles_with_cache(@mutable gba, exec_cache, budget, budget);
+        copy_u16_slice(vram_screen, gba.board.memory.framebuffer[..]);
+        unmount_console(@gba, rom_view, host, disp);
+        disp == |fault|::StepDisposition::Completed
+    }
+}
+
+public machine step_frame_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    host: @mutable GbaHost
+) -> bool8
+    reaches none
+{
+    transition host.powered {
+        false -> false,
+        true -> run_one(bios, rom, ram, vram_screen, host)
+    }
+
+    machine run_one(
+        bios: @[u8],
+        rom: @[u8],
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        vram_screen: @mutable [u16],
+        host: @mutable GbaHost
+    ) -> bool8
+        reaches none
+    {
+        let rom_view: @[u8] = clamp_rom_slice(rom, host.rom_len);
+        let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios, rom_view, ram);
+        mutable gba: |gba_console|::GbaConsole = mount_console(backing, host);
+        |gba_console|::set_keypad_pressed_mask(@mutable gba, host.pressed_mask);
+        let disp: |fault|::StepDisposition = |gba_console|::run_gba_frame(@mutable gba);
+        copy_u16_slice(vram_screen, gba.board.memory.framebuffer[..]);
+        unmount_console(@gba, rom_view, host, disp);
+        disp == |fault|::StepDisposition::Completed
+    }
+}
+
+public machine step_cycles_with_slices(
+    bios: @[u8],
+    rom: @[u8],
+    ram: @mutable |memory_map|::GbaRamBuffers,
+    vram_screen: @mutable [u16],
+    host: @mutable GbaHost,
+    cycles: u32
+) -> bool8
+    reaches none
+{
+    transition host.powered && (cycles > 0u32) {
+        false -> false,
+        true -> run_budget(bios, rom, ram, vram_screen, host, cycles)
+    }
+
+    machine run_budget(
+        bios: @[u8],
+        rom: @[u8],
+        ram: @mutable |memory_map|::GbaRamBuffers,
+        vram_screen: @mutable [u16],
+        host: @mutable GbaHost,
+        cycles: u32
+    ) -> bool8
+        reaches none
+    {
+        let rom_view: @[u8] = clamp_rom_slice(rom, host.rom_len);
+        let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios, rom_view, ram);
+        mutable gba: |gba_console|::GbaConsole = mount_console(backing, host);
+        |gba_console|::set_keypad_pressed_mask(@mutable gba, host.pressed_mask);
+        let budget: u64 = cycles as u64;
+        let disp: |fault|::StepDisposition = |gba_console|::run_gba_cycles(@mutable gba, budget, budget);
+        copy_u16_slice(vram_screen, gba.board.memory.framebuffer[..]);
+        unmount_console(@gba, rom_view, host, disp);
+        disp == |fault|::StepDisposition::Completed
+    }
+}
+
+// ============================================================================
+// High-Level `GbaMemory` + `GbaHost` Public API
+// ============================================================================
+
+public machine init_default(
+    mem: @mutable GbaMemory,
+    host: @mutable GbaHost
+)
+    reaches none
+{
+    let rom_bytes: u32 = |demo|::build_demo_rom(@mutable mem.rom[..]);
+    _ = load_rom(mem, host, rom_bytes);
+}
+
+public machine load_rom(
+    mem: @mutable GbaMemory,
+    host: @mutable GbaHost,
+    rom_len: u32
+) -> bool8
+    reaches none
+{
+    let n: u64 = rom_len as u64;
+    transition n > 0u64 && n <= mem.rom.length {
+        false -> false,
+        true -> boot_loaded(mem, host, n)
+    }
+
+    machine boot_loaded(
+        mem: @mutable GbaMemory,
+        host: @mutable GbaHost,
+        n: u64
+    ) -> bool8
+        requires n > 0u64 && n <= mem.rom.length
+        reaches none
+    {
+        _ = |clean_bios|::generate_cleanroom_gba_bios(@mutable mem.bios[..]);
+        boot_with_slices(mem.bios[..], @mem.rom[0u64..n], @mutable mem.ram, @mutable mem.vram_screen[..], host)
+    }
+}
+
+public machine reset(
+    mem: @mutable GbaMemory,
+    host: @mutable GbaHost
+)
+    reaches none
+{
+    reset_with_slices(mem.bios[..], mem.rom[..], @mutable mem.ram, @mutable mem.vram_screen[..], host);
+}
+
+public machine set_power(
+    mem: @mutable GbaMemory,
+    host: @mutable GbaHost,
+    powered: bool8
+)
+    reaches none
+{
+    set_power_with_slices(mem.bios[..], mem.rom[..], @mutable mem.ram, @mutable mem.vram_screen[..], host, powered);
+}
+
+public machine set_cartridge(
+    mem: @mutable GbaMemory,
+    host: @mutable GbaHost,
+    seated: bool8
+)
+    reaches none
+{
+    set_cartridge_with_slices(mem.bios[..], mem.rom[..], @mutable mem.ram, host, seated);
+}
+
+public machine set_buttons(
+    host: @mutable GbaHost,
+    pressed_mask: u16
+)
+    reaches none
+{
+    let masked: u16 = pressed_mask & 0x03FFu16;
+    host.pressed_mask = masked;
+    host.keyinput = (masked ^ 0x03FFu16) & 0x03FFu16;
+    host.regs.keyinput = host.keyinput;
+    host.net_high_mask = compute_net_mask(host);
+}
+
+public machine step_frame(
+    mem: @mutable GbaMemory,
+    exec_cache: @mutable |memory_map|::GbaExecutionCache,
+    host: @mutable GbaHost
+) -> bool8
+    reaches none
+{
+    step_frame_cached_with_slices(mem.bios[..], mem.rom[..], @mutable mem.ram, @mutable mem.vram_screen[..], exec_cache, host)
+}
+
+public machine step_cycles(
+    mem: @mutable GbaMemory,
+    exec_cache: @mutable |memory_map|::GbaExecutionCache,
+    host: @mutable GbaHost,
+    cycles: u32
+) -> bool8
+    reaches none
+{
+    step_cycles_cached_with_slices(mem.bios[..], mem.rom[..], @mutable mem.ram, @mutable mem.vram_screen[..], exec_cache, host, cycles)
+}
+
+public machine read_register(
+    host: @GbaHost,
+    index: u32
+) -> u32
+    reaches none
+{
+    transition {
+        index < 16u32 -> host.regs.r[index as u64],
+        index == REG_CPSR -> host.regs.cpsr,
+        index == REG_DISPCNT -> host.regs.dispcnt as u32,
+        index == REG_DISPSTAT -> host.regs.dispstat as u32,
+        index == REG_VCOUNT -> host.regs.vcount as u32,
+        index == REG_KEYINPUT -> host.regs.keyinput as u32,
+        index == REG_IE -> host.regs.ie as u32,
+        index == REG_IF -> host.regs.if_reg as u32,
+        index == REG_IME -> host.regs.ime as u32,
+        _ -> 0u32
+    }
+}
+
+public machine socket_state(
+    host: @GbaHost
+) -> |socket|::SocketState
+    reaches none
+{
+    |socket|::SocketState {
+        status: host.status,
+        cycles_elapsed: host.total_cycles,
+        frame_count: host.frame_count,
+        pc: host.regs.pc,
+        irq_pending: host.regs.if_reg as u32,
+        powered: host.powered
+    }
+}
+
+public machine socket_register(
+    host: @GbaHost,
+    index: u32
+) -> |socket|::SocketRegister
+    reaches none
+{
+    |socket|::SocketRegister {
+        id: index,
+        value: read_register(host, index),
+        valid: index < REG_COUNT
+    }
+}
+
+public machine framebuffer_u16<'a>(
+    mem: @'a GbaMemory
+) -> @'a [u16]
+    reaches none
+{
+    @mem.vram_screen[..]
+}
