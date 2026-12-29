@@ -1,0 +1,705 @@
+// GameCube Macronix 16-bit DSP LLE ISA Execution Engine (`reaches none`).
+//
+// Executes genuine 16-bit Macronix DSP instructions over `|dsp_lle|::DspCoreRegs`:
+//   - 40-bit MAC (`MUL`, `MAC`, `MADD`, `MSUB`, `MOVP`) respecting `SR[AM]`
+//   - 40-bit ALU & shifts (`ADD`, `SUB`, `AND`, `OR`, `XOR`, `LSL`, `LSR`, `ASR`, `CLR`)
+//   - Zero-overhead hardware loops (`LOOP`, `BLOOP`, `LOOPI`, `BLOOPI`) via `ST0`/`ST2`/`ST3`
+//   - Circular-wrapped memory ops (`LRR`, `LRRI`, `LRRD`, `LRRN`, `SRR`, `SRRI`, `SRRD`, `SRRN`)
+//   - Direct memory/I/O (`LRI`, `LR`, `SR`, `MRR`) & conditional flow (`JMP`, `CALL`, `RET`, `HALT`)
+use domains.omg as gc_domains;
+use dsp/lle.omg as dsp_lle;
+
+machine sign_extend_40(
+    val40: u64
+) -> i64
+    reaches none
+{
+    let masked: u64 = val40 & |dsp_lle|::DSP_ACC_MASK_40;
+    transition (masked & 0x0080_0000_0000u64) != 0u64 {
+        true -> (masked as i64) -% 0x0100_0000_0000i64,
+        false -> masked as i64
+    }
+}
+
+machine sign_extend_16(
+    val16: u16
+) -> i64
+    ensures result >= -32768i64 && result <= 32767i64
+    reaches none
+{
+    let raw: i64 = (val16 as u64) as i64;
+    transition val16 >= 0x8000u16 {
+        true -> raw -% 65536i64,
+        false -> raw
+    }
+}
+
+machine update_alu_flags(
+    core: @mutable |dsp_lle|::DspCoreRegs,
+    result_40: u64,
+    carry_out: bool8,
+    overflow_out: bool8
+)
+    reaches none
+{
+    let masked: u64 = result_40 & |dsp_lle|::DSP_ACC_MASK_40;
+    let zero_bit: u16 = match masked == 0u64 {
+        true -> |dsp_lle|::DSP_SR_ZERO,
+        false -> 0u16
+    };
+    let sign_bit: u16 = match (masked & 0x0080_0000_0000u64) != 0u64 {
+        true -> |dsp_lle|::DSP_SR_SIGN,
+        false -> 0u16
+    };
+    let carry_bit: u16 = match carry_out {
+        true -> |dsp_lle|::DSP_SR_CARRY,
+        false -> 0u16
+    };
+    let ovf_bit: u16 = match overflow_out {
+        true -> |dsp_lle|::DSP_SR_OVERFLOW,
+        false -> 0u16
+    };
+    let preserved: u16 = core.sr & ((|dsp_lle|::DSP_SR_CARRY | |dsp_lle|::DSP_SR_OVERFLOW | |dsp_lle|::DSP_SR_ZERO | |dsp_lle|::DSP_SR_SIGN) ^ 0xFFFFu16);
+    core.sr = preserved | zero_bit | sign_bit | carry_bit | ovf_bit;
+}
+
+machine eval_dsp_condition(
+    sr: u16,
+    cc: u16
+) -> bool8
+    reaches none
+{
+    let carry: bool8 = (sr & |dsp_lle|::DSP_SR_CARRY) != 0u16;
+    let ovf: bool8 = (sr & |dsp_lle|::DSP_SR_OVERFLOW) != 0u16;
+    let zero: bool8 = (sr & |dsp_lle|::DSP_SR_ZERO) != 0u16;
+    let sign: bool8 = (sr & |dsp_lle|::DSP_SR_SIGN) != 0u16;
+    let lt: bool8 = sign != ovf;
+    transition cc & 0xFu16 {
+        0x0u16 -> !lt,
+        0x1u16 -> lt,
+        0x2u16 -> (!lt) && (!zero),
+        0x3u16 -> lt || zero,
+        0x4u16 -> !zero,
+        0x5u16 -> zero,
+        0x6u16 -> !carry,
+        0x7u16 -> carry,
+        0xAu16 -> ovf,
+        0xBu16 -> !ovf,
+        _ -> true
+    }
+}
+
+// Compute signed 16x16->40-bit Macronix product respecting `SR[AM]` (`0`=fractional `<<1`, `1`=integer).
+machine compute_mac_product(
+    core: @|dsp_lle|::DspCoreRegs,
+    ax0_hi: bool8,
+    ax1_hi: bool8
+) -> u64
+    reaches none
+{
+    let a_u16: u16 = match ax0_hi {
+        true -> ((core.ax0 >> 16u32) & 0xFFFFu32) as u16,
+        false -> (core.ax0 & 0xFFFFu32) as u16
+    };
+    let b_u16: u16 = match ax1_hi {
+        true -> ((core.ax1 >> 16u32) & 0xFFFFu32) as u16,
+        false -> (core.ax1 & 0xFFFFu32) as u16
+    };
+    let raw_prod: i64 = sign_extend_16(a_u16) *% sign_extend_16(b_u16);
+    let is_int_mode: bool8 = (core.sr & |dsp_lle|::DSP_SR_AM_INT_MUL) != 0u16;
+    let scaled: i64 = match is_int_mode {
+        true -> raw_prod,
+        false -> raw_prod <<% 1i64
+    };
+    (scaled & 0x00FF_FFFF_FFFFi64) as u64
+}
+
+// Check hardware loop stacks `ST2` (end PC) & `ST3` (counter) after executing an instruction.
+machine finish_lle_step(
+    core: @mutable |dsp_lle|::DspCoreRegs,
+    executed_pc: u16,
+    default_next_pc: u16
+) -> bool8
+    reaches none
+{
+    let has_loop: bool8 = (core.st2_depth > 0u8) && (core.st3_depth > 0u8) && (core.st0_depth > 0u8);
+    let end_pc: u16 = |dsp_lle|::peek_stack16(@core.st2, core.st2_depth);
+    let hit_loop_end: bool8 = has_loop && (executed_pc == end_pc);
+    let final_pc: u16 = match hit_loop_end {
+        true -> advance_hw_loop(core, default_next_pc),
+        false -> default_next_pc
+    };
+    core.pc = final_pc;
+    core.cycles_executed = core.cycles_executed +% 1u64;
+    core.instructions_executed = core.instructions_executed +% 1u64;
+    true
+
+    machine advance_hw_loop(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        default_next_pc: u16
+    ) -> u16
+        reaches none
+    {
+        let remaining: u16 = |dsp_lle|::pop_stack16(@core.st3, @mutable core.st3_depth);
+        let next_rem: u16 = match remaining > 0u16 {
+            true -> remaining - 1u16,
+            false -> 0u16
+        };
+        transition next_rem > 0u16 {
+            true -> repeat_loop(core, next_rem),
+            false -> exit_loop(core, default_next_pc)
+        }
+
+        machine repeat_loop(
+            core: @mutable |dsp_lle|::DspCoreRegs,
+            next_rem: u16
+        ) -> u16
+            reaches none
+        {
+            |dsp_lle|::push_stack16(@mutable core.st3, @mutable core.st3_depth, next_rem);
+            |dsp_lle|::peek_stack16(@core.st0, core.st0_depth)
+        }
+
+        machine exit_loop(
+            core: @mutable |dsp_lle|::DspCoreRegs,
+            default_next_pc: u16
+        ) -> u16
+            reaches none
+        {
+            _ = |dsp_lle|::pop_stack16(@core.st0, @mutable core.st0_depth);
+            _ = |dsp_lle|::pop_stack16(@core.st2, @mutable core.st2_depth);
+            |dsp_lle|::sync_legacy_st0(core);
+            default_next_pc
+        }
+    }
+}
+
+// Execute one 16-bit Macronix DSP LLE instruction from `core.iram[core.pc & 0x0FFF]`.
+public machine dsp_core_step_instruction(
+    core: @mutable |dsp_lle|::DspCoreRegs,
+    aram: @[u8]
+) -> bool8
+    reaches none
+{
+    let exec_pc: u16 = core.pc;
+    let fetch_idx: u64 = (exec_pc & 0x0FFFu16) as u64;
+    let imm_idx: u64 = ((exec_pc +% 1u16) & 0x0FFFu16) as u64;
+    let opcode: u16 = core.iram[fetch_idx];
+    let imm16: u16 = core.iram[imm_idx];
+    let next_pc: u16 = exec_pc +% 1u16;
+
+    let is_loop: bool8 = (opcode & 0xFFE0u16) == |dsp_lle|::DSP_OP_LOOP_BASE;
+    let is_bloop: bool8 = (opcode & 0xFFE0u16) == |dsp_lle|::DSP_OP_BLOOP_BASE;
+    let is_lri: bool8 = (opcode & 0xFFE0u16) == |dsp_lle|::DSP_OP_LRI_BASE;
+    let is_lr: bool8 = (opcode & 0xFFE0u16) == |dsp_lle|::DSP_OP_LR_BASE;
+    let is_sr: bool8 = (opcode & 0xFFE0u16) == |dsp_lle|::DSP_OP_SR_BASE;
+    let is_jmp: bool8 = (opcode & 0xFFF0u16) == 0x0290u16;
+    let is_call: bool8 = (opcode & 0xFFF0u16) == 0x02B0u16;
+    let is_ret: bool8 = (opcode & 0xFFF0u16) == 0x02D0u16;
+    let is_loopi: bool8 = (opcode & 0xFF00u16) == |dsp_lle|::DSP_OP_LOOPI_BASE;
+    let is_bloopi: bool8 = (opcode & 0xFF00u16) == |dsp_lle|::DSP_OP_BLOOPI_BASE;
+    let is_shift: bool8 = (opcode >= 0x1400u16) && (opcode < 0x1580u16);
+    let is_lrr_family: bool8 = (opcode >= 0x1800u16) && (opcode < 0x1A00u16);
+    let is_srr_family: bool8 = (opcode >= 0x1A00u16) && (opcode < 0x1C00u16);
+    let is_mrr: bool8 = (opcode >= 0x1C00u16) && (opcode < 0x2000u16);
+    let is_logic_reg: bool8 = (opcode >= 0x3000u16) && (opcode < 0x3C00u16);
+    let is_mul: bool8 = (opcode & 0xF800u16) == |dsp_lle|::DSP_OP_MUL_BASE;
+    let is_mac: bool8 = (opcode & 0xF000u16) == |dsp_lle|::DSP_OP_MAC_BASE;
+    let is_madd: bool8 = (opcode & 0xFE00u16) == |dsp_lle|::DSP_OP_MADD_BASE;
+    let is_msub: bool8 = (opcode & 0xFE00u16) == |dsp_lle|::DSP_OP_MSUB_BASE;
+
+    let loop_reg_val: u16 = |dsp_lle|::dsp_core_read_reg(@$core, (opcode & 0x1Fu16) as u8);
+
+    transition {
+        opcode == |dsp_lle|::DSP_OP_NOP -> finish_lle_step(core, exec_pc, next_pc),
+        opcode == |dsp_lle|::DSP_OP_HALT -> exec_halt(core, exec_pc, next_pc),
+        is_loop -> exec_loop_setup(core, exec_pc, loop_reg_val, next_pc, next_pc),
+        is_bloop -> exec_loop_setup(core, exec_pc, loop_reg_val, exec_pc +% 2u16, imm16),
+        is_loopi -> exec_loop_setup(core, exec_pc, opcode & 0x00FFu16, next_pc, next_pc),
+        is_bloopi -> exec_loop_setup(core, exec_pc, opcode & 0x00FFu16, exec_pc +% 2u16, imm16),
+        is_lri -> exec_lri(core, exec_pc, (opcode & 0x1Fu16) as u8, imm16),
+        is_lr -> exec_lr(core, aram, exec_pc, (opcode & 0x1Fu16) as u8, imm16),
+        is_sr -> exec_sr(core, exec_pc, (opcode & 0x1Fu16) as u8, imm16),
+        is_lrr_family -> exec_lrr_family(core, aram, exec_pc, opcode),
+        is_srr_family -> exec_srr_family(core, exec_pc, opcode),
+        is_mrr -> exec_mrr(core, exec_pc, ((opcode >> 5u16) & 0x1Fu16) as u8, (opcode & 0x1Fu16) as u8),
+        is_shift -> exec_shift(core, exec_pc, opcode),
+        is_logic_reg -> exec_logic_reg(core, exec_pc, opcode),
+        opcode == |dsp_lle|::DSP_OP_ADD_AC0 -> exec_add_sub(core, exec_pc, true, false),
+        opcode == |dsp_lle|::DSP_OP_ADD_AC1 -> exec_add_sub(core, exec_pc, false, false),
+        opcode == |dsp_lle|::DSP_OP_SUB_AC0 -> exec_add_sub(core, exec_pc, true, true),
+        opcode == |dsp_lle|::DSP_OP_SUB_AC1 -> exec_add_sub(core, exec_pc, false, true),
+        opcode == |dsp_lle|::DSP_OP_MOVP_AC0 -> exec_movp(core, exec_pc, true),
+        opcode == |dsp_lle|::DSP_OP_MOVP_AC1 -> exec_movp(core, exec_pc, false),
+        opcode == |dsp_lle|::DSP_OP_CLR_AC0 -> exec_clr(core, exec_pc, true),
+        opcode == |dsp_lle|::DSP_OP_CLR_AC1 -> exec_clr(core, exec_pc, false),
+        is_mul -> exec_mul(core, exec_pc, opcode),
+        is_mac -> exec_mac(core, exec_pc, opcode),
+        is_madd -> exec_madd_msub(core, exec_pc, opcode, false),
+        is_msub -> exec_madd_msub(core, exec_pc, opcode, true),
+        is_jmp -> exec_jmp(core, exec_pc, opcode & 0xFu16, imm16),
+        is_call -> exec_call(core, exec_pc, opcode & 0xFu16, imm16),
+        is_ret -> exec_ret(core, exec_pc, opcode & 0xFu16),
+        _ -> finish_lle_step(core, exec_pc, next_pc)
+    }
+
+    machine exec_halt(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        next_pc: u16
+    ) -> bool8
+        reaches none
+    {
+        core.halted = true;
+        finish_lle_step(core, exec_pc, next_pc)
+    }
+
+    machine exec_loop_setup(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        count: u16,
+        body_start: u16,
+        body_end: u16
+    ) -> bool8
+        reaches none
+    {
+        transition count == 0u16 {
+            true -> finish_lle_step(core, exec_pc, body_end +% 1u16),
+            false -> push_loop_stacks(core, exec_pc, count, body_start, body_end)
+        }
+
+        machine push_loop_stacks(
+            core: @mutable |dsp_lle|::DspCoreRegs,
+            exec_pc: u16,
+            count: u16,
+            body_start: u16,
+            body_end: u16
+        ) -> bool8
+            reaches none
+        {
+            |dsp_lle|::push_stack16(@mutable core.st0, @mutable core.st0_depth, body_start);
+            |dsp_lle|::push_stack16(@mutable core.st2, @mutable core.st2_depth, body_end);
+            |dsp_lle|::push_stack16(@mutable core.st3, @mutable core.st3_depth, count);
+            |dsp_lle|::sync_legacy_st0(core);
+            finish_lle_step(core, exec_pc, body_start)
+        }
+    }
+
+    machine exec_lri(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        reg_id: u8,
+        imm16: u16
+    ) -> bool8
+        reaches none
+    {
+        |dsp_lle|::dsp_core_write_reg(core, reg_id, imm16);
+        finish_lle_step(core, exec_pc, exec_pc +% 2u16)
+    }
+
+    machine exec_lr(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        aram: @[u8],
+        exec_pc: u16,
+        reg_id: u8,
+        dmem_address: u16
+    ) -> bool8
+        reaches none
+    {
+        let loaded_word: u16 = |dsp_lle|::dsp_read_dmem_or_io(core, aram, dmem_address);
+        |dsp_lle|::dsp_core_write_reg(core, reg_id, loaded_word);
+        finish_lle_step(core, exec_pc, exec_pc +% 2u16)
+    }
+
+    machine exec_sr(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        reg_id: u8,
+        dmem_address: u16
+    ) -> bool8
+        reaches none
+    {
+        let stored_word: u16 = |dsp_lle|::dsp_core_read_reg(@$core, reg_id);
+        |dsp_lle|::dsp_write_dmem_or_io(core, dmem_address, stored_word);
+        finish_lle_step(core, exec_pc, exec_pc +% 2u16)
+    }
+
+    machine post_update_ar(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        ar_index: u64,
+        mode: u16
+    )
+        requires ar_index in |gc_domains|::DspArIndex
+        reaches none
+    {
+        let current_ar: u16 = core.ar[ar_index];
+        let current_wr: u16 = core.wr[ar_index];
+        let current_ix: i32 = sign_extend_16(core.ix[ar_index]) as i32;
+        let next_ar: u16 = match mode {
+            1u16 -> |dsp_lle|::dsp_ar_modify(current_ar, current_wr, -1i32),
+            2u16 -> |dsp_lle|::dsp_ar_modify(current_ar, current_wr, 1i32),
+            3u16 -> |dsp_lle|::dsp_ar_modify(current_ar, current_wr, current_ix),
+            _ -> current_ar
+        };
+        core.ar[ar_index] = next_ar;
+    }
+
+    machine exec_lrr_family(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        aram: @[u8],
+        exec_pc: u16,
+        opcode: u16
+    ) -> bool8
+        reaches none
+    {
+        let mode: u16 = (opcode >> 7u16) & 0x3u16;
+        let ar_index: u64 = ((opcode >> 5u16) & 0x3u16) as u64;
+        let reg_id: u8 = (opcode & 0x1Fu16) as u8;
+        let dmem_address: u16 = core.ar[ar_index];
+        let loaded_word: u16 = |dsp_lle|::dsp_read_dmem_or_io(core, aram, dmem_address);
+        |dsp_lle|::dsp_core_write_reg(core, reg_id, loaded_word);
+        post_update_ar(core, ar_index, mode);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_srr_family(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        opcode: u16
+    ) -> bool8
+        reaches none
+    {
+        let mode: u16 = (opcode >> 7u16) & 0x3u16;
+        let ar_index: u64 = ((opcode >> 5u16) & 0x3u16) as u64;
+        let reg_id: u8 = (opcode & 0x1Fu16) as u8;
+        let dmem_address: u16 = core.ar[ar_index];
+        let stored_word: u16 = |dsp_lle|::dsp_core_read_reg(@$core, reg_id);
+        |dsp_lle|::dsp_write_dmem_or_io(core, dmem_address, stored_word);
+        post_update_ar(core, ar_index, mode);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_mrr(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        dst_reg: u8,
+        src_reg: u8
+    ) -> bool8
+        reaches none
+    {
+        let register_word: u16 = |dsp_lle|::dsp_core_read_reg(@$core, src_reg);
+        |dsp_lle|::dsp_core_write_reg(core, dst_reg, register_word);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_shift(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        opcode: u16
+    ) -> bool8
+        reaches none
+    {
+        let shift_kind: u16 = (opcode >> 7u16) & 0x3u16;
+        let is_ac1: bool8 = (opcode & 0x0040u16) != 0u16;
+        let shift_amount: u64 = (opcode & 0x003Fu16) as u64;
+        let source_accumulator: u64 = match is_ac1 {
+            true -> core.ac1 & |dsp_lle|::DSP_ACC_MASK_40,
+            false -> core.ac0 & |dsp_lle|::DSP_ACC_MASK_40
+        };
+        let clamped_shift: u64 = match shift_amount >= 40u64 {
+            true -> 40u64,
+            false -> shift_amount
+        };
+        let res_lsl: u64 = match clamped_shift >= 40u64 {
+            true -> 0u64,
+            false -> (source_accumulator <<% clamped_shift) & |dsp_lle|::DSP_ACC_MASK_40
+        };
+        let res_lsr: u64 = match clamped_shift >= 40u64 {
+            true -> 0u64,
+            false -> (source_accumulator >>% clamped_shift) & |dsp_lle|::DSP_ACC_MASK_40
+        };
+        let signed_source: i64 = sign_extend_40(source_accumulator);
+        let res_asr: u64 = match clamped_shift >= 40u64 {
+            true ->
+                match signed_source < 0i64 {
+                    true -> |dsp_lle|::DSP_ACC_MASK_40,
+                    false -> 0u64
+                },
+            false -> ((signed_source >>(clamped_shift as i64)) & 0x00FF_FFFF_FFFFi64) as u64
+        };
+        let next_val: u64 = match shift_kind {
+            0u16 -> res_lsl,
+            1u16 -> res_lsr,
+            _ -> res_asr
+        };
+        core.ac0 = match is_ac1 {
+            false -> next_val,
+            true -> core.ac0
+        };
+        core.ac1 = match is_ac1 {
+            true -> next_val,
+            false -> core.ac1
+        };
+        update_alu_flags(core, next_val, false, false);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_logic_reg(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        opcode: u16
+    ) -> bool8
+        reaches none
+    {
+        let op_kind: u16 = (opcode >> 10u16) & 0x3u16;
+        let is_ac1: bool8 = ((opcode >> 8u16) & 1u16) != 0u16;
+        let is_ax1: bool8 = ((opcode >> 9u16) & 1u16) != 0u16;
+        let acc: u64 = match is_ac1 {
+            true -> core.ac1,
+            false -> core.ac0
+        };
+        let mid: u64 = (acc >> 16u64) & 0xFFFFu64;
+        let ax_hi: u64 = match is_ax1 {
+            true -> ((core.ax1 >> 16u32) & 0xFFFFu32) as u64,
+            false -> ((core.ax0 >> 16u32) & 0xFFFFu32) as u64
+        };
+        let res_mid: u64 = match op_kind {
+            0u16 -> mid ^ ax_hi,
+            1u16 -> mid & ax_hi,
+            _ -> mid | ax_hi
+        };
+        let next_val: u64 = ((acc & 0x00FF_0000_FFFFu64) | (res_mid <<% 16u64)) & |dsp_lle|::DSP_ACC_MASK_40;
+        core.ac0 = match is_ac1 {
+            false -> next_val,
+            true -> core.ac0
+        };
+        core.ac1 = match is_ac1 {
+            true -> next_val,
+            false -> core.ac1
+        };
+        update_alu_flags(core, next_val, false, false);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_add_sub(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        target_ac0: bool8,
+        is_sub: bool8
+    ) -> bool8
+        reaches none
+    {
+        let left: u64 = match target_ac0 || (!is_sub) {
+            true -> core.ac0 & |dsp_lle|::DSP_ACC_MASK_40,
+            false -> core.ac1 & |dsp_lle|::DSP_ACC_MASK_40
+        };
+        let right: u64 = match target_ac0 || (!is_sub) {
+            true -> core.ac1 & |dsp_lle|::DSP_ACC_MASK_40,
+            false -> core.ac0 & |dsp_lle|::DSP_ACC_MASK_40
+        };
+        let raw_sum: u64 = left +% right;
+        let next_val: u64 = match is_sub {
+            true -> (left -% right) & |dsp_lle|::DSP_ACC_MASK_40,
+            false -> raw_sum & |dsp_lle|::DSP_ACC_MASK_40
+        };
+        let carry: bool8 = match is_sub {
+            true -> left >= right,
+            false -> raw_sum > |dsp_lle|::DSP_ACC_MASK_40
+        };
+        core.ac0 = match target_ac0 {
+            true -> next_val,
+            false -> core.ac0
+        };
+        core.ac1 = match target_ac0 {
+            false -> next_val,
+            true -> core.ac1
+        };
+        update_alu_flags(core, next_val, carry, false);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_movp(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        target_ac0: bool8
+    ) -> bool8
+        reaches none
+    {
+        let product_value: u64 = core.prod & |dsp_lle|::DSP_ACC_MASK_40;
+        core.ac0 = match target_ac0 {
+            true -> product_value,
+            false -> core.ac0
+        };
+        core.ac1 = match target_ac0 {
+            false -> product_value,
+            true -> core.ac1
+        };
+        update_alu_flags(core, product_value, false, false);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_clr(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        target_ac0: bool8
+    ) -> bool8
+        reaches none
+    {
+        core.ac0 = match target_ac0 {
+            true -> 0u64,
+            false -> core.ac0
+        };
+        core.ac1 = match target_ac0 {
+            false -> 0u64,
+            true -> core.ac1
+        };
+        update_alu_flags(core, 0u64, false, false);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_mul(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        opcode: u16
+    ) -> bool8
+        reaches none
+    {
+        let ax0_hi: bool8 = ((opcode >> 10u16) & 1u16) != 0u16;
+        let ax1_hi: bool8 = ((opcode >> 9u16) & 1u16) != 0u16;
+        core.prod = compute_mac_product(@$core, ax0_hi, ax1_hi);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_mac(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        opcode: u16
+    ) -> bool8
+        reaches none
+    {
+        let is_ac1: bool8 = ((opcode >> 8u16) & 1u16) != 0u16;
+        let ax0_hi: bool8 = ((opcode >> 10u16) & 1u16) != 0u16;
+        let ax1_hi: bool8 = ((opcode >> 9u16) & 1u16) != 0u16;
+        let product: u64 = compute_mac_product(@$core, ax0_hi, ax1_hi);
+        let prev: u64 = match is_ac1 {
+            true -> core.ac1 & |dsp_lle|::DSP_ACC_MASK_40,
+            false -> core.ac0 & |dsp_lle|::DSP_ACC_MASK_40
+        };
+        let sum_raw: u64 = prev +% product;
+        let next_val: u64 = sum_raw & |dsp_lle|::DSP_ACC_MASK_40;
+        core.prod = product;
+        core.ac0 = match is_ac1 {
+            false -> next_val,
+            true -> core.ac0
+        };
+        core.ac1 = match is_ac1 {
+            true -> next_val,
+            false -> core.ac1
+        };
+        update_alu_flags(core, next_val, sum_raw > |dsp_lle|::DSP_ACC_MASK_40, false);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_madd_msub(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        opcode: u16,
+        is_sub: bool8
+    ) -> bool8
+        reaches none
+    {
+        let is_ac1: bool8 = ((opcode >> 8u16) & 1u16) != 0u16;
+        let ax0_hi: bool8 = ((opcode >> 7u16) & 1u16) != 0u16;
+        let ax1_hi: bool8 = ((opcode >> 6u16) & 1u16) != 0u16;
+        let product: u64 = compute_mac_product(@$core, ax0_hi, ax1_hi);
+        let prev: u64 = match is_ac1 {
+            true -> core.ac1 & |dsp_lle|::DSP_ACC_MASK_40,
+            false -> core.ac0 & |dsp_lle|::DSP_ACC_MASK_40
+        };
+        let next_val: u64 = match is_sub {
+            true -> (prev -% product) & |dsp_lle|::DSP_ACC_MASK_40,
+            false -> (prev +% product) & |dsp_lle|::DSP_ACC_MASK_40
+        };
+        let carry: bool8 = match is_sub {
+            true -> prev >= product,
+            false -> (prev +% product) > |dsp_lle|::DSP_ACC_MASK_40
+        };
+        core.ac0 = match is_ac1 {
+            false -> next_val,
+            true -> core.ac0
+        };
+        core.ac1 = match is_ac1 {
+            true -> next_val,
+            false -> core.ac1
+        };
+        update_alu_flags(core, next_val, carry, false);
+        finish_lle_step(core, exec_pc, exec_pc +% 1u16)
+    }
+
+    machine exec_jmp(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        cc: u16,
+        target: u16
+    ) -> bool8
+        reaches none
+    {
+        let next: u16 = match eval_dsp_condition(core.sr, cc) {
+            true -> target,
+            false -> exec_pc +% 2u16
+        };
+        finish_lle_step(core, exec_pc, next)
+    }
+
+    machine exec_call(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        cc: u16,
+        target: u16
+    ) -> bool8
+        reaches none
+    {
+        let taken: bool8 = eval_dsp_condition(core.sr, cc);
+        transition taken {
+            false -> finish_lle_step(core, exec_pc, exec_pc +% 2u16),
+            true -> do_call(core, exec_pc, target)
+        }
+
+        machine do_call(
+            core: @mutable |dsp_lle|::DspCoreRegs,
+            exec_pc: u16,
+            target: u16
+        ) -> bool8
+            reaches none
+        {
+            |dsp_lle|::push_stack16(@mutable core.st0, @mutable core.st0_depth, exec_pc +% 2u16);
+            |dsp_lle|::sync_legacy_st0(core);
+            finish_lle_step(core, exec_pc, target)
+        }
+    }
+
+    machine exec_ret(
+        core: @mutable |dsp_lle|::DspCoreRegs,
+        exec_pc: u16,
+        cc: u16
+    ) -> bool8
+        reaches none
+    {
+        let taken: bool8 = eval_dsp_condition(core.sr, cc) && (core.st0_depth > 0u8);
+        transition taken {
+            false -> finish_lle_step(core, exec_pc, exec_pc +% 1u16),
+            true -> do_ret(core, exec_pc)
+        }
+
+        machine do_ret(
+            core: @mutable |dsp_lle|::DspCoreRegs,
+            exec_pc: u16
+        ) -> bool8
+            reaches none
+        {
+            let ret_pc: u16 = |dsp_lle|::pop_stack16(@core.st0, @mutable core.st0_depth);
+            |dsp_lle|::sync_legacy_st0(core);
+            finish_lle_step(core, exec_pc, ret_pc)
+        }
+    }
+}

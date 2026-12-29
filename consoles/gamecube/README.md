@@ -1,0 +1,33 @@
+# `consoles/gamecube` — Nintendo GameCube (Gekko + Flipper) Console Package
+
+Pure-Omega GameCube (`nostalgia_console_gamecube`) hardware core implementing the IBM Gekko PowerPC 750CXe CPU, live Tier 1 ALU + MEM1/FPU/Paired-Singles superblock cache, Hot-PC Profiler + live Tier 2 native superblock dispatch (`Tier 2 -> Tier 1 -> Tier 0`), ArtX/ATI Flipper Northbridge/GPU/MMIO subsystems, Macronix 16-bit DSP (LLE + HLE uCode mailbox), Memory Card EXI peripheral, BS2/`main.dol` disc loader, and full `SGCST001` binary savestate + `SGCDLT01` dirty-page CoW delta codec.
+
+All core silicon machines outside `tests/` are total (`reaches none`, zero `crashes?`, zero `Unsafe`) and verified for bit-exact native/Psi agreement via `omega build --compare-tests consoles/gamecube/build.omg`.
+
+## Directory Layout & Entry Points
+
+| Path | Role |
+| --- | --- |
+| [`console.omg`](console.omg) | Top-level `GameCubeConsole` facade: `create_gamecube`, `step_gamecube`, `step_gamecube_quantum_with_cache`, `step_gamecube_cycles_with_cache`, `step_gamecube_quantum_with_tier2`, `step_gamecube_cycles_with_tier2`, `poll_pending_disc_read`, `complete_external_disc_read`, and GX video flushes. |
+| [`domains.omg`](domains.omg) | Refined GameCube hardware domains (`Mem1Offset`, `Mem1PageIndex`, `PpcCacheSlot`, `EfbX`, `EfbY`, `TevStageIndex`, `TexMapIndex`, `ExiChannel`, `SiChannel`, `DspRegIndex`, etc.). |
+| [`ppc_cache.omg`](ppc_cache.omg) | Decoupled Tier 1 PowerPC 750 superblock cache (`PpcExecutionCache`) running both pure-ALU (`execute_ppc_superblock`) and MEM1 + FPU + Paired-Singles (`execute_ppc_mem_superblock`) loops, embedded `HotPcProfiler` (`extract_top_hot_superblocks`, `emit_hot_superblock_tier2_module`), and SMC-validated `PpcTier2Table` / `PpcTier2Slot` metadata table. |
+| [`tier2_host.omg`](tier2_host.omg) | Pure `reaches none` Tier 2 native superblock dispatch bridge: exact `PpcTier2MemState` / `PpcTier2ExitReason` ABI matching `{silicon_ppc}/tiers/tier2_mem_emitter.omg`, `Tier2Dispatch<HostContext>` capability trait, event-horizon iteration budgeting, and guarded `try_execute_ppc_tier2` with SMC epoch validation and seamless fallback. |
+| [`savestate.omg`](savestate.omg) | Full `SGCST001` binary savestate container (`save_gamecube_savestate`, `restore_gamecube_savestate`, `save_gamecube_console_only`, `restore_gamecube_console_only`) with FNV-1a integrity verification, atomic staged restore, `PpcExecutionCache` invalidation, and `SGCDLT01` dirty-page CoW delta snapshots (`capture_mem1_dirty_pages`, `restore_mem1_dirty_pages`). |
+| [`savestate_codec.omg`](savestate_codec.omg) | Zero-run RLE stream codec and fail-closed architectural field serializers/deserializers for Gekko CPU, Flipper PI/MI/VI/AI/DI/SI/EXI/MemCard/IPL, GX, DSP LLE+uCode, EventWheel, and fault state. |
+| [`memory_map.omg`](memory_map.omg) | Gekko physical bus decoder (`MEM1`, `EFB`, Flipper MMIO, 16 KiB Locked L1 Data Cache wrap aliasing, IPL ROM) and Micro-TLB integration. |
+| [`dol_loader.omg`](dol_loader.omg) | GameCube disc header (`0xC2339F3D`) parser, BS2 low-memory / `bi2.bin` / FST initializer, and `main.dol` section/BSS loader. |
+| [`memcard.omg`](memcard.omg) | EXI Macronix Memory Card serial protocol state machine + IPL RTC/SRAM. |
+| [`flipper_io.omg`](flipper_io.omg) | Aggregate `FlipperIo` board facade composing [`flipper/`](flipper/README.md). |
+| [`flipper/`](flipper/README.md) | Flipper Northbridge I/O blocks: [`pi_mi.omg`](flipper/pi_mi.omg), [`vi_ai.omg`](flipper/vi_ai.omg), [`di.omg`](flipper/di.omg), [`si_exi.omg`](flipper/si_exi.omg). |
+| [`gx/`](gx/README.md) | Flipper GX 3D subsystem facade ([`gx.omg`](gx/gx.omg), public [`rasterizer.omg`](gx/rasterizer.omg) contract) split into two rooms: [`gx/pipeline/`](gx/pipeline/README.md) (`xf.omg`, `xf_light.omg`, `rasterizer.omg`, `tev.omg`, `textures.omg`) and [`gx/memory/`](gx/memory/README.md) (`bp.omg`, `efb.omg`, `flush.omg`, `gather_pipe.omg`). |
+| [`dsp/`](dsp/README.md) | Macronix 16-bit DSP: [`dsp.omg`](dsp/dsp.omg), [`lle.omg`](dsp/lle.omg), [`lle_exec.omg`](dsp/lle_exec.omg), [`ucode.omg`](dsp/ucode.omg). |
+| [`hardware/`](hardware/README.md) | Physical `DOL-001` Fabrica hardware package (`nostalgia_console_gamecube_hardware`): Flipper `.fab` RTL circuits, 4-layer `DOL-CPU-01` + `DOL-CTRL-01` + `DOL-ODD-01` PCBs, sculptural enclosure + internals CAD, `DOL-002` multi-rail power/thermal model, and 1:1 PBR 3D sculpted CAD mesh (`dol_sculpt.omg`, `dol_mesh.omg`). |
+| [`tests/`](tests/tests.omg) | Deterministic Psi + Native verification suites: [`tests/tests.omg`](tests/tests.omg) and [`tests/glitch_tests.omg`](tests/glitch_tests.omg). |
+| [`build.omg`](build.omg) | Package build and test plan (`StarletGameCubeTests::run` and `StarletGameCubeGlitchTests::run`). |
+
+## Verification
+
+```powershell
+omega build --compare-tests consoles/gamecube/build.omg
+omega --check consoles/gamecube/hardware/build.omg
+```

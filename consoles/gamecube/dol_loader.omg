@@ -1,0 +1,1159 @@
+// Authentic Nintendo GameCube optical disc header (`0x0000..0x0440`) and
+// executable `.dol` binary loader (`0x0000..0x0100` header + 7 text / 11 data
+// sections + BSS zeroing + standard Gekko BAT & register initialization).
+//
+// All routines are statically crash-free (`reaches none`) and prove every slice
+// and MEM1 offset bound before reading or writing memory.
+
+use {omega}/language/core/collections/slice.omg;
+use {silicon_ppc}/registers.omg;
+use console.omg;
+use flipper/vi_ai.omg as flipper_vi_ai;
+
+public const GC_DISC_MAGIC: u32 = 0xC233_9F3Du32;
+public const GC_DISC_HEADER_SIZE: u64 = 0x0440u64;
+public const GC_DISC_TITLE_MAX_BYTES: u64 = 64u64;
+
+public const DOL_HEADER_SIZE: u64 = 0x0100u64;
+public const DOL_TEXT_SECTION_COUNT: u64 = 7u64;
+public const DOL_DATA_SECTION_COUNT: u64 = 11u64;
+
+// Standard GameCube BS2 IPL post-boot CPU state for `main.dol` entry.
+public const GC_MEM1_SIZE_BYTES: u32 = 0x0180_0000u32;
+public const GC_ARAM_SIZE_BYTES: u32 = 0x0100_0000u32;
+public const GC_DEFAULT_STACK_POINTER: u32 = 0x8170_0000u32;
+public const GC_DEFAULT_BOOT_MSR: u32 = 0x0000_2032u32;
+public const GC_BS2_BOOT_MAGIC: u32 = 0x0D15_EA5Eu32;
+public const GC_BS2_BOOT_VERSION: u32 = 0x0000_0001u32;
+public const GC_CONSOLE_TYPE_RETAIL_HW1: u32 = 0x0000_0001u32;
+public const GC_BUS_CLOCK_HZ: u32 = 162_000_000u32;
+public const GC_CPU_CLOCK_HZ: u32 = 486_000_000u32;
+public const GC_BI2_DISC_OFFSET: u64 = 0x0440u64;
+public const GC_BI2_SIZE_BYTES: u64 = 0x2000u64;
+public const GC_BI2_LOAD_ADDR: u32 = 0x817F_E000u32;
+public const GC_TV_MODE_NTSC: u32 = 0u32;
+public const GC_TV_MODE_PAL: u32 = 1u32;
+public const GC_DEFAULT_HID0: u32 = 0x0011_C464u32;
+public const GC_DEFAULT_HID1: u32 = 0x8000_0000u32;
+public const GC_DEFAULT_HID2: u32 = 0xE000_0000u32;
+public const GC_INITIAL_DECREMENTER: u32 = 0x7FFF_FFFFu32;
+public const GC_PPC_RFI_OPCODE: u32 = 0x4C00_0064u32;
+
+// Standard Gekko 256 MiB BAT mappings (BL = 0x7FF, Vs = 1, PP = RW):
+//   - IBAT0 / DBAT0: 0x8000_0000..0x8FFF_FFFF -> 0x0000_0000 (cached MEM1)
+//   - DBAT1:         0xC000_0000..0xCFFF_FFFF -> 0x0000_0000 (uncached MEM1 / EFB / Flipper MMIO)
+public const GC_BAT0_UPPER: u32 = 0x8000_1FFEu32;
+public const GC_BAT0_LOWER: u32 = 0x0000_0002u32;
+public const GC_DBAT1_UPPER: u32 = 0xC000_1FFEu32;
+public const GC_DBAT1_LOWER: u32 = 0x0000_002Au32;
+
+public data GcDiscHeader [copy] {
+    game_id: [u8; 6];
+    maker_code: [u8; 2];
+    disc_id: u8;
+    version: u8;
+    audio_streaming: u8;
+    stream_buffer_size: u8;
+    magic: u32;
+    title: [u8; 64];
+    title_length: u64;
+    debug_monitor_offset: u32;
+    debug_monitor_load_address: u32;
+    dol_offset: u32;
+    fst_offset: u32;
+    fst_size: u32;
+    fst_max_size: u32;
+    user_position: u32;
+    user_length: u32;
+}
+
+public data DiscHeaderParseResult [copy] {
+    case Ok(header: GcDiscHeader);
+    case TruncatedHeader;
+    case InvalidMagic(found_magic: u32);
+}
+
+public data DolSection [copy] {
+    file_offset: u32;
+    load_address: u32;
+    size: u32;
+}
+
+public data DolHeader [copy] {
+    text_sections: [DolSection; 7];
+    data_sections: [DolSection; 11];
+    bss_address: u32;
+    bss_size: u32;
+    entry_point: u32;
+}
+
+public data DolParseResult [copy] {
+    case Ok(header: DolHeader);
+    case TruncatedHeader;
+    case InvalidEntryPoint(entry_point: u32);
+}
+
+public data DolLoadOutcome [copy] {
+    case Loaded(entry_point: u32, text_bytes_loaded: u64, data_bytes_loaded: u64, bss_bytes_zeroed: u64, active_section_count: u32);
+    case TruncatedDolHeader;
+    case InvalidEntryPoint(entry_point: u32);
+    case SectionOutOfDolBounds(section_index: u32);
+    case SectionOutOfMem1Bounds(section_index: u32);
+    case BssOutOfMem1Bounds;
+}
+
+public data Bs2MemoryLayout [copy] {
+    arena_hi: u32;
+    fst_load_addr: u32;
+    fst_max_length: u32;
+    bi2_load_addr: u32;
+    tv_mode: u32;
+    bi2_bytes_loaded: u64;
+    fst_bytes_loaded: u64;
+}
+
+data Mem1AddressLookup [copy] {
+    case Invalid;
+    case Physical(offset: u64);
+}
+
+data SectionCopyAccumulator [copy] {
+    case Ok(bytes_copied: u64, active_sections: u32);
+    case OutOfDolBounds(section_index: u32);
+    case OutOfMem1Bounds(section_index: u32);
+}
+
+// ---------------------------------------------------------------------------
+// Proved-bounds big-endian helpers
+// ---------------------------------------------------------------------------
+
+machine read_be_u32_checked(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    reaches none
+{
+    let in_bounds: bool8 = (bytes.length >= 4u64) && (offset <= bytes.length - 4u64);
+    transition in_bounds {
+        false -> 0u32,
+        true -> load_be_u32(bytes, offset)
+    }
+
+    machine load_be_u32(
+        bytes: @[u8],
+        offset: u64
+    ) -> u32
+        requires bytes.length >= 4u64 && offset <= bytes.length - 4u64
+        reaches none
+    {
+        let byte0: u32 = (bytes[offset] as u32) <<% 24u32;
+        let byte1: u32 = (bytes[offset + 1u64] as u32) <<% 16u32;
+        let byte2: u32 = (bytes[offset + 2u64] as u32) <<% 8u32;
+        let byte3: u32 = bytes[offset + 3u64] as u32;
+        byte0 | byte1 | byte2 | byte3
+    }
+}
+
+machine write_be_u32_checked(
+    bytes: @mutable [u8],
+    offset: u64,
+    word: u32
+)
+    reaches none
+{
+    let in_bounds: bool8 = (bytes.length >= 4u64) && (offset <= bytes.length - 4u64);
+    transition in_bounds {
+        false -> {},
+        true -> store_be_u32(bytes, offset, word)
+    }
+
+    machine store_be_u32(
+        bytes: @mutable [u8],
+        offset: u64,
+        word: u32
+    )
+        requires bytes.length >= 4u64 && offset <= bytes.length - 4u64
+        reaches none
+    {
+        bytes[offset] = ((word >> 24u32) & 0xFFu32) as u8;
+        bytes[offset + 1u64] = ((word >> 16u32) & 0xFFu32) as u8;
+        bytes[offset + 2u64] = ((word >> 8u32) & 0xFFu32) as u8;
+        bytes[offset + 3u64] = (word & 0xFFu32) as u8;
+    }
+}
+
+// Convert a GameCube cached (`0x8000_0000..0x817F_FFFF`), uncached
+// (`0xC000_0000..0xC17F_FFFF`), or physical (`0x0000_0000..0x017F_FFFF`)
+// MEM1 address into a physical byte offset within `0x0000_0000..0x017F_FFFF`.
+machine virtual_to_mem1_physical(
+    virtual_address: u32
+) -> Mem1AddressLookup
+    reaches none
+{
+    let masked_region: u32 = virtual_address & 0xE000_0000u32;
+    let valid_window: bool8 = (masked_region == 0x8000_0000u32) || (masked_region == 0xC000_0000u32) || (masked_region == 0x0000_0000u32);
+    let physical: u32 = virtual_address & 0x1FFF_FFFFu32;
+    transition valid_window && (physical < GC_MEM1_SIZE_BYTES) {
+        false -> Mem1AddressLookup::Invalid,
+        true -> Mem1AddressLookup::Physical { offset: physical as u64 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GameCube Optical Disc Header Parser (`0x0000..0x0440`)
+// ---------------------------------------------------------------------------
+
+public machine parse_disc_header(
+    disc_bytes: @[u8]
+) -> DiscHeaderParseResult
+    reaches none
+{
+    transition disc_bytes.length >= GC_DISC_HEADER_SIZE {
+        false -> DiscHeaderParseResult::TruncatedHeader,
+        true -> validate_magic(disc_bytes)
+    }
+
+    machine validate_magic(
+        disc_bytes: @[u8]
+    ) -> DiscHeaderParseResult
+        requires disc_bytes.length >= GC_DISC_HEADER_SIZE
+        reaches none
+    {
+        let found_magic: u32 = read_be_u32_checked(disc_bytes, 0x001Cu64);
+        transition found_magic == GC_DISC_MAGIC {
+            false -> DiscHeaderParseResult::InvalidMagic { found_magic: found_magic },
+            true -> decode_header_fields(disc_bytes, found_magic)
+        }
+    }
+
+    machine decode_header_fields(
+        disc_bytes: @[u8],
+        magic: u32
+    ) -> DiscHeaderParseResult
+        requires disc_bytes.length >= GC_DISC_HEADER_SIZE
+        reaches none
+    {
+        let game_id: [u8; 6] = [
+            disc_bytes[0u64],
+            disc_bytes[1u64],
+            disc_bytes[2u64],
+            disc_bytes[3u64],
+            disc_bytes[4u64],
+            disc_bytes[5u64]
+        ];
+        let maker_code: [u8; 2] = [disc_bytes[4u64], disc_bytes[5u64]];
+        mutable title: [u8; 64];
+        let title_length: u64 = copy_title_bytes(disc_bytes, @mutable title, 0u64);
+        DiscHeaderParseResult::Ok {
+            header: GcDiscHeader {
+                game_id: game_id,
+                maker_code: maker_code,
+                disc_id: disc_bytes[6u64],
+                version: disc_bytes[7u64],
+                audio_streaming: disc_bytes[8u64],
+                stream_buffer_size: disc_bytes[9u64],
+                magic: magic,
+                title: title,
+                title_length: title_length,
+                debug_monitor_offset: read_be_u32_checked(disc_bytes, 0x0400u64),
+                debug_monitor_load_address: read_be_u32_checked(disc_bytes, 0x0404u64),
+                dol_offset: read_be_u32_checked(disc_bytes, 0x0420u64),
+                fst_offset: read_be_u32_checked(disc_bytes, 0x0424u64),
+                fst_size: read_be_u32_checked(disc_bytes, 0x0428u64),
+                fst_max_size: read_be_u32_checked(disc_bytes, 0x042Cu64),
+                user_position: read_be_u32_checked(disc_bytes, 0x0438u64),
+                user_length: read_be_u32_checked(disc_bytes, 0x043Cu64)
+            }
+        }
+    }
+
+    machine copy_title_bytes(
+        disc_bytes: @[u8],
+        destination: @mutable [u8; 64],
+        char_index: u64
+    ) -> u64
+        requires disc_bytes.length >= GC_DISC_HEADER_SIZE && char_index <= GC_DISC_TITLE_MAX_BYTES
+        terminates by GC_DISC_TITLE_MAX_BYTES - char_index
+        reaches none
+    {
+        transition char_index < GC_DISC_TITLE_MAX_BYTES {
+            false -> char_index,
+            true -> inspect_title_byte(disc_bytes, destination, char_index)
+        }
+    }
+
+    machine inspect_title_byte(
+        disc_bytes: @[u8],
+        destination: @mutable [u8; 64],
+        char_index: u64
+    ) -> u64
+        requires disc_bytes.length >= GC_DISC_HEADER_SIZE && char_index < GC_DISC_TITLE_MAX_BYTES
+        terminates by GC_DISC_TITLE_MAX_BYTES - char_index
+        reaches none
+    {
+        let byte_value: u8 = disc_bytes[0x0020u64 + char_index];
+        transition byte_value == 0u8 {
+            true -> char_index,
+            false -> store_title_byte(disc_bytes, destination, char_index, byte_value)
+        }
+    }
+
+    machine store_title_byte(
+        disc_bytes: @[u8],
+        destination: @mutable [u8; 64],
+        char_index: u64,
+        byte_value: u8
+    ) -> u64
+        requires disc_bytes.length >= GC_DISC_HEADER_SIZE && char_index < GC_DISC_TITLE_MAX_BYTES
+        terminates by GC_DISC_TITLE_MAX_BYTES - char_index
+        reaches none
+    {
+        destination[char_index] = byte_value;
+        copy_title_bytes(disc_bytes, destination, char_index + 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GameCube `.dol` Binary Header Parser (`0x0000..0x0100`)
+// ---------------------------------------------------------------------------
+
+public machine parse_dol_header(
+    dol_bytes: @[u8]
+) -> DolParseResult
+    reaches none
+{
+    transition dol_bytes.length >= DOL_HEADER_SIZE {
+        false -> DolParseResult::TruncatedHeader,
+        true -> decode_dol(dol_bytes)
+    }
+
+    machine decode_dol(
+        dol_bytes: @[u8]
+    ) -> DolParseResult
+        requires dol_bytes.length >= DOL_HEADER_SIZE
+        reaches none
+    {
+        let entry_point: u32 = read_be_u32_checked(dol_bytes, 0x00E0u64);
+        let entry_lookup: Mem1AddressLookup = virtual_to_mem1_physical(entry_point);
+        transition entry_lookup {
+            Mem1AddressLookup::Invalid -> DolParseResult::InvalidEntryPoint { entry_point: entry_point },
+            Mem1AddressLookup::Physical { .. } -> populate_sections(dol_bytes, entry_point)
+        }
+    }
+
+    machine populate_sections(
+        dol_bytes: @[u8],
+        entry_point: u32
+    ) -> DolParseResult
+        requires dol_bytes.length >= DOL_HEADER_SIZE
+        reaches none
+    {
+        let empty_section: DolSection = DolSection { file_offset: 0u32, load_address: 0u32, size: 0u32 };
+        mutable text_sections: [DolSection; 7] = [
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section
+        ];
+        mutable data_sections: [DolSection; 11] = [
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section,
+            empty_section
+        ];
+        fill_text_sections(dol_bytes, @mutable text_sections, 0u64);
+        fill_data_sections(dol_bytes, @mutable data_sections, 0u64);
+        let bss_address: u32 = read_be_u32_checked(dol_bytes, 0x00D8u64);
+        let bss_size: u32 = read_be_u32_checked(dol_bytes, 0x00DCu64);
+        DolParseResult::Ok {
+            header: DolHeader {
+                text_sections: text_sections,
+                data_sections: data_sections,
+                bss_address: bss_address,
+                bss_size: bss_size,
+                entry_point: entry_point
+            }
+        }
+    }
+
+    machine fill_text_sections(
+        dol_bytes: @[u8],
+        sections: @mutable [DolSection; 7],
+        section_index: u64
+    )
+        requires dol_bytes.length >= DOL_HEADER_SIZE && section_index <= DOL_TEXT_SECTION_COUNT
+        terminates by DOL_TEXT_SECTION_COUNT - section_index
+        reaches none
+    {
+        transition section_index < DOL_TEXT_SECTION_COUNT {
+            false -> {},
+            true -> read_text_section(dol_bytes, sections, section_index)
+        }
+    }
+
+    machine read_text_section(
+        dol_bytes: @[u8],
+        sections: @mutable [DolSection; 7],
+        section_index: u64
+    )
+        requires dol_bytes.length >= DOL_HEADER_SIZE && section_index < DOL_TEXT_SECTION_COUNT
+        terminates by DOL_TEXT_SECTION_COUNT - section_index
+        reaches none
+    {
+        let word_offset: u64 = section_index * 4u64;
+        sections[section_index] = DolSection {
+            file_offset: read_be_u32_checked(dol_bytes, word_offset),
+            load_address: read_be_u32_checked(dol_bytes, 0x0048u64 + word_offset),
+            size: read_be_u32_checked(dol_bytes, 0x0090u64 + word_offset)
+        };
+        fill_text_sections(dol_bytes, sections, section_index + 1u64);
+    }
+
+    machine fill_data_sections(
+        dol_bytes: @[u8],
+        sections: @mutable [DolSection; 11],
+        section_index: u64
+    )
+        requires dol_bytes.length >= DOL_HEADER_SIZE && section_index <= DOL_DATA_SECTION_COUNT
+        terminates by DOL_DATA_SECTION_COUNT - section_index
+        reaches none
+    {
+        transition section_index < DOL_DATA_SECTION_COUNT {
+            false -> {},
+            true -> read_data_section(dol_bytes, sections, section_index)
+        }
+    }
+
+    machine read_data_section(
+        dol_bytes: @[u8],
+        sections: @mutable [DolSection; 11],
+        section_index: u64
+    )
+        requires dol_bytes.length >= DOL_HEADER_SIZE && section_index < DOL_DATA_SECTION_COUNT
+        terminates by DOL_DATA_SECTION_COUNT - section_index
+        reaches none
+    {
+        let word_offset: u64 = section_index * 4u64;
+        sections[section_index] = DolSection {
+            file_offset: read_be_u32_checked(dol_bytes, 0x001Cu64 + word_offset),
+            load_address: read_be_u32_checked(dol_bytes, 0x0064u64 + word_offset),
+            size: read_be_u32_checked(dol_bytes, 0x00ACu64 + word_offset)
+        };
+        fill_data_sections(dol_bytes, sections, section_index + 1u64);
+    }
+}
+
+// Compute the exact byte span required to read a complete `.dol` image from
+// disc starting at `dol_offset` (at least `DOL_HEADER_SIZE` bytes).
+public machine compute_dol_image_size(
+    header: @DolHeader
+) -> u64
+    reaches none
+{
+    let after_text: u64 = scan_text(header, 0u64, DOL_HEADER_SIZE);
+    scan_data(header, 0u64, after_text)
+
+    machine max_section_end(
+        current_max: u64,
+        section: DolSection
+    ) -> u64
+        reaches none
+    {
+        let section_end: u64 = (section.file_offset as u64) +% (section.size as u64);
+        transition (section.size > 0u32) && (section_end > current_max) {
+            true -> section_end,
+            false -> current_max
+        }
+    }
+
+    machine scan_text(
+        header: @DolHeader,
+        section_index: u64,
+        running_max: u64
+    ) -> u64
+        requires section_index <= DOL_TEXT_SECTION_COUNT
+        terminates by DOL_TEXT_SECTION_COUNT - section_index
+        reaches none
+    {
+        transition section_index < DOL_TEXT_SECTION_COUNT {
+            false -> running_max,
+            true -> step_text(header, section_index, running_max)
+        }
+    }
+
+    machine step_text(
+        header: @DolHeader,
+        section_index: u64,
+        running_max: u64
+    ) -> u64
+        requires section_index < DOL_TEXT_SECTION_COUNT
+        terminates by DOL_TEXT_SECTION_COUNT - section_index
+        reaches none
+    {
+        let next_max: u64 = max_section_end(running_max, header.text_sections[section_index]);
+        scan_text(header, section_index + 1u64, next_max)
+    }
+
+    machine scan_data(
+        header: @DolHeader,
+        section_index: u64,
+        running_max: u64
+    ) -> u64
+        requires section_index <= DOL_DATA_SECTION_COUNT
+        terminates by DOL_DATA_SECTION_COUNT - section_index
+        reaches none
+    {
+        transition section_index < DOL_DATA_SECTION_COUNT {
+            false -> running_max,
+            true -> step_data(header, section_index, running_max)
+        }
+    }
+
+    machine step_data(
+        header: @DolHeader,
+        section_index: u64,
+        running_max: u64
+    ) -> u64
+        requires section_index < DOL_DATA_SECTION_COUNT
+        terminates by DOL_DATA_SECTION_COUNT - section_index
+        reaches none
+    {
+        let next_max: u64 = max_section_end(running_max, header.data_sections[section_index]);
+        scan_data(header, section_index + 1u64, next_max)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard BS2 Low-Memory Global Seeding (`0x8000_0000..0x8000_0100`),
+// `bi2.bin` (`0x0440`, `0x2000` B), and FST Placement in Top of MEM1.
+// ---------------------------------------------------------------------------
+
+public machine detect_tv_mode(
+    disc_header: @GcDiscHeader
+) -> u32
+    reaches none
+{
+    // Region byte at GameID[3]: 'P' (0x50) -> PAL (1); 'E'/'J'/other -> NTSC (0).
+    transition disc_header.game_id[3u64] == 0x50u8 {
+        true -> GC_TV_MODE_PAL,
+        false -> GC_TV_MODE_NTSC
+    }
+}
+
+public machine compute_bs2_memory_layout(
+    disc_header: @GcDiscHeader
+) -> Bs2MemoryLayout
+    reaches none
+{
+    let fst_max_raw: u32 = match disc_header.fst_max_size >= disc_header.fst_size {
+        true -> disc_header.fst_max_size,
+        false -> disc_header.fst_size
+    };
+    let clamped_fst: u32 = match fst_max_raw <= 0x0080_0000u32 {
+        true -> fst_max_raw,
+        false -> 0x0080_0000u32
+    };
+    let aligned_fst: u32 = (clamped_fst +% 0x1Fu32) & 0xFFFF_FFE0u32;
+    let bi2_load_addr: u32 = GC_BI2_LOAD_ADDR;
+    let fst_load_addr: u32 = (bi2_load_addr -% aligned_fst) & 0xFFFF_FFE0u32;
+    Bs2MemoryLayout {
+        arena_hi: fst_load_addr,
+        fst_load_addr: fst_load_addr,
+        fst_max_length: clamped_fst,
+        bi2_load_addr: bi2_load_addr,
+        tv_mode: detect_tv_mode(disc_header),
+        bi2_bytes_loaded: 0u64,
+        fst_bytes_loaded: 0u64
+    }
+}
+
+machine seed_bs2_low_memory_with_layout(
+    mem1: @mutable [u8],
+    disc_header: @GcDiscHeader,
+    layout: @Bs2MemoryLayout
+)
+    reaches none
+{
+    copy_id(mem1, disc_header, 0u64);
+    write_u8_checked(mem1, 6u64, disc_header.disc_id);
+    write_u8_checked(mem1, 7u64, disc_header.version);
+    write_u8_checked(mem1, 8u64, disc_header.audio_streaming);
+    write_u8_checked(mem1, 9u64, disc_header.stream_buffer_size);
+    write_be_u32_checked(mem1, 0x001Cu64, disc_header.magic);
+
+    // Authentic retail GameCube BS2 IPL OS low-memory globals (`0x8000_0020..0x8000_0100`).
+    write_be_u32_checked(mem1, 0x0020u64, GC_BS2_BOOT_MAGIC);
+    write_be_u32_checked(mem1, 0x0024u64, GC_BS2_BOOT_VERSION);
+    write_be_u32_checked(mem1, 0x0028u64, GC_MEM1_SIZE_BYTES);
+    write_be_u32_checked(mem1, 0x002Cu64, GC_CONSOLE_TYPE_RETAIL_HW1);
+    write_be_u32_checked(mem1, 0x0030u64, 0u32); // ArenaLo: initialized by __start from _stack_end
+    write_be_u32_checked(mem1, 0x0034u64, layout.arena_hi);
+    write_be_u32_checked(mem1, 0x0038u64, layout.fst_load_addr);
+    write_be_u32_checked(mem1, 0x003Cu64, layout.fst_max_length);
+    write_be_u32_checked(mem1, 0x00CCu64, layout.tv_mode);
+    write_be_u32_checked(mem1, 0x00D0u64, GC_ARAM_SIZE_BYTES);
+    write_be_u32_checked(mem1, 0x00ECu64, 0x8180_0000u32);
+    write_be_u32_checked(mem1, 0x00F0u64, GC_MEM1_SIZE_BYTES);
+    write_be_u32_checked(mem1, 0x00F4u64, layout.bi2_load_addr);
+    write_be_u32_checked(mem1, 0x00F8u64, GC_BUS_CLOCK_HZ);
+    write_be_u32_checked(mem1, 0x00FCu64, GC_CPU_CLOCK_HZ);
+
+    // Default BS2 `rfi` stubs at DSI/FPU/Syscall vectors until OSInit installs real handlers.
+    write_be_u32_checked(mem1, 0x0300u64, GC_PPC_RFI_OPCODE);
+    write_be_u32_checked(mem1, 0x0800u64, GC_PPC_RFI_OPCODE);
+    write_be_u32_checked(mem1, 0x0C00u64, GC_PPC_RFI_OPCODE);
+
+    // Initial boot timebase snapshot at `0x8000_30D8` (used by `OSGetTime` / `__OSInitSystem`).
+    write_be_u32_checked(mem1, 0x30D8u64, 0x0000_0000u32);
+    write_be_u32_checked(mem1, 0x30DCu64, 0x0269_FB20u32);
+
+    machine write_u8_checked(
+        bytes: @mutable [u8],
+        offset: u64,
+        value: u8
+    )
+        reaches none
+    {
+        transition offset < bytes.length {
+            false -> {},
+            true -> store_byte(bytes, offset, value)
+        }
+
+        machine store_byte(
+            bytes: @mutable [u8],
+            offset: u64,
+            value: u8
+        )
+            requires offset < bytes.length
+            reaches none
+        {
+            bytes[offset] = value;
+        }
+    }
+
+    machine copy_id(
+        mem1: @mutable [u8],
+        disc_header: @GcDiscHeader,
+        byte_index: u64
+    )
+        requires byte_index <= 6u64
+        terminates by 6u64 - byte_index
+        reaches none
+    {
+        transition byte_index < 6u64 {
+            false -> {},
+            true -> copy_one(mem1, disc_header, byte_index)
+        }
+    }
+
+    machine copy_one(
+        mem1: @mutable [u8],
+        disc_header: @GcDiscHeader,
+        byte_index: u64
+    )
+        requires byte_index < 6u64
+        terminates by 6u64 - byte_index
+        reaches none
+    {
+        write_u8_checked(mem1, byte_index, disc_header.game_id[byte_index]);
+        copy_id(mem1, disc_header, byte_index + 1u64);
+    }
+}
+
+public machine seed_bs2_low_memory(
+    mem1: @mutable [u8],
+    disc_header: @GcDiscHeader
+)
+    reaches none
+{
+    let layout: Bs2MemoryLayout = compute_bs2_memory_layout(disc_header);
+    seed_bs2_low_memory_with_layout(mem1, disc_header, @layout);
+}
+
+// Copy authentic `bi2.bin` (`0x0440`, `0x2000` bytes) and the disc FST
+// (`disc_header.fst_offset`, `disc_header.fst_size`) into the top of MEM1 and
+// seed all BS2 low-memory OS globals (`0x8000_0000..0x8000_0100`).
+public machine load_bi2_and_fst_into_mem1(
+    mem1: @mutable [u8],
+    disc_header: @GcDiscHeader,
+    bi2_bytes: @[u8],
+    fst_bytes: @[u8]
+) -> Bs2MemoryLayout
+    reaches none
+{
+    let base_layout: Bs2MemoryLayout = compute_bs2_memory_layout(disc_header);
+    let bi2_phys: u64 = (base_layout.bi2_load_addr & 0x01FF_FFFFu32) as u64;
+    let bi2_limit: u64 = match bi2_bytes.length <= GC_BI2_SIZE_BYTES {
+        true -> bi2_bytes.length,
+        false -> GC_BI2_SIZE_BYTES
+    };
+    let bi2_loaded: u64 = copy_bounded_into_mem1(bi2_bytes, mem1, bi2_phys, bi2_limit);
+
+    let fst_phys: u64 = (base_layout.fst_load_addr & 0x01FF_FFFFu32) as u64;
+    let fst_cap: u64 = base_layout.fst_max_length as u64;
+    let fst_limit: u64 = match fst_bytes.length <= fst_cap {
+        true -> fst_bytes.length,
+        false -> fst_cap
+    };
+    let fst_loaded: u64 = copy_bounded_into_mem1(fst_bytes, mem1, fst_phys, fst_limit);
+
+    let final_layout: Bs2MemoryLayout = Bs2MemoryLayout {
+        arena_hi: base_layout.arena_hi,
+        fst_load_addr: base_layout.fst_load_addr,
+        fst_max_length: base_layout.fst_max_length,
+        bi2_load_addr: base_layout.bi2_load_addr,
+        tv_mode: base_layout.tv_mode,
+        bi2_bytes_loaded: bi2_loaded,
+        fst_bytes_loaded: fst_loaded
+    };
+    seed_bs2_low_memory_with_layout(mem1, disc_header, @final_layout);
+    final_layout
+
+    machine copy_bounded_into_mem1(
+        source: @[u8],
+        destination: @mutable [u8],
+        dst_offset: u64,
+        requested: u64
+    ) -> u64
+        reaches none
+    {
+        let fits: bool8 = (requested <= source.length) && (requested <= destination.length) && (dst_offset <= destination.length - requested);
+        transition fits {
+            false -> 0u64,
+            true -> do_copy(source, destination, dst_offset, requested)
+        }
+
+        machine do_copy(
+            source: @[u8],
+            destination: @mutable [u8],
+            dst_offset: u64,
+            requested: u64
+        ) -> u64
+            requires requested <= source.length && requested <= destination.length && dst_offset <= destination.length - requested
+            reaches none
+        {
+            copy_byte_range(source, 0u64, destination, dst_offset, requested);
+            requested
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DOL Loading into MEM1 + Standard Gekko BAT / Register Initialization
+// ---------------------------------------------------------------------------
+
+machine copy_byte_range(
+    source: @[u8],
+    source_offset: u64,
+    destination: @mutable [u8],
+    destination_offset: u64,
+    byte_count: u64
+)
+    requires byte_count <= source.length, source_offset <= source.length - byte_count, byte_count <= destination.length, destination_offset <= destination.length - byte_count
+    reaches none
+{
+    _ = |slice|::copy_range::<u8>(source, destination, source_offset, destination_offset, byte_count);
+}
+
+machine zero_byte_range(
+    destination: @mutable [u8],
+    destination_offset: u64,
+    byte_count: u64
+)
+    requires byte_count <= destination.length, destination_offset <= destination.length - byte_count
+    reaches none
+{
+    mutable zero_block: [u8; 4096];
+    let limit: u64 = destination_offset + byte_count;
+    zero_chunks(@zero_block[..], destination, destination_offset, limit)
+
+    machine zero_chunks(
+        zeros: @[u8],
+        destination: @mutable [u8],
+        dst_pos: u64,
+        limit: u64
+    )
+        requires zeros.length == 4096u64, limit <= destination.length, dst_pos <= limit
+        terminates by limit - dst_pos
+        reaches none
+    {
+        transition dst_pos < limit {
+            false -> {},
+            true -> zero_one_chunk(zeros, destination, dst_pos, limit)
+        }
+    }
+
+    machine zero_one_chunk(
+        zeros: @[u8],
+        destination: @mutable [u8],
+        dst_pos: u64,
+        limit: u64
+    )
+        requires zeros.length == 4096u64, limit <= destination.length, dst_pos < limit
+        terminates by limit - dst_pos
+        reaches none
+    {
+        let remaining: u64 = limit - dst_pos;
+        let chunk: u64 = match remaining <= 4096u64 {
+            true -> remaining,
+            false -> 4096u64
+        };
+        _ = |slice|::copy_range::<u8>(zeros, destination, 0u64, dst_pos, chunk);
+        zero_chunks(zeros, destination, dst_pos + chunk, limit);
+    }
+}
+
+machine load_single_section(
+    dol_bytes: @[u8],
+    mem1: @mutable [u8],
+    section: DolSection,
+    report_index: u32,
+    bytes_so_far: u64,
+    active_so_far: u32
+) -> SectionCopyAccumulator
+    reaches none
+{
+    transition section.size == 0u32 {
+        true -> SectionCopyAccumulator::Ok { bytes_copied: bytes_so_far, active_sections: active_so_far },
+        false -> validate_and_copy(dol_bytes, mem1, section, report_index, bytes_so_far, active_so_far)
+    }
+
+    machine validate_and_copy(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        section: DolSection,
+        report_index: u32,
+        bytes_so_far: u64,
+        active_so_far: u32
+    ) -> SectionCopyAccumulator
+        reaches none
+    {
+        let src_offset: u64 = section.file_offset as u64;
+        let byte_count: u64 = section.size as u64;
+        let src_ok: bool8 = (byte_count <= dol_bytes.length) && (src_offset <= dol_bytes.length - byte_count);
+        transition src_ok {
+            false -> SectionCopyAccumulator::OutOfDolBounds { section_index: report_index },
+            true -> check_mem1_destination(dol_bytes, mem1, src_offset, section.load_address, byte_count, report_index, bytes_so_far, active_so_far)
+        }
+    }
+
+    machine check_mem1_destination(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        src_offset: u64,
+        load_address: u32,
+        byte_count: u64,
+        report_index: u32,
+        bytes_so_far: u64,
+        active_so_far: u32
+    ) -> SectionCopyAccumulator
+        requires byte_count <= dol_bytes.length && src_offset <= dol_bytes.length - byte_count
+        reaches none
+    {
+        let lookup: Mem1AddressLookup = virtual_to_mem1_physical(load_address);
+        transition lookup {
+            Mem1AddressLookup::Invalid -> SectionCopyAccumulator::OutOfMem1Bounds { section_index: report_index },
+            Mem1AddressLookup::Physical { offset } -> copy_into_mem1(dol_bytes, mem1, src_offset, offset, byte_count, report_index, bytes_so_far, active_so_far)
+        }
+    }
+
+    machine copy_into_mem1(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        src_offset: u64,
+        dst_offset: u64,
+        byte_count: u64,
+        report_index: u32,
+        bytes_so_far: u64,
+        active_so_far: u32
+    ) -> SectionCopyAccumulator
+        requires byte_count <= dol_bytes.length && src_offset <= dol_bytes.length - byte_count
+        reaches none
+    {
+        let dst_ok: bool8 = (byte_count <= mem1.length) && (dst_offset <= mem1.length - byte_count);
+        transition dst_ok {
+            false -> SectionCopyAccumulator::OutOfMem1Bounds { section_index: report_index },
+            true -> perform_copy(dol_bytes, mem1, src_offset, dst_offset, byte_count, bytes_so_far, active_so_far)
+        }
+    }
+
+    machine perform_copy(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        src_offset: u64,
+        dst_offset: u64,
+        byte_count: u64,
+        bytes_so_far: u64,
+        active_so_far: u32
+    ) -> SectionCopyAccumulator
+        requires byte_count <= dol_bytes.length
+            && src_offset <= dol_bytes.length - byte_count
+            && byte_count <= mem1.length
+            && dst_offset <= mem1.length - byte_count
+        reaches none
+    {
+        copy_byte_range(dol_bytes, src_offset, mem1, dst_offset, byte_count);
+        SectionCopyAccumulator::Ok {
+            bytes_copied: bytes_so_far +% byte_count,
+            active_sections: active_so_far +% 1u32
+        }
+    }
+}
+
+// Parse a `.dol` image, copy all active text & data sections into MEM1 (masking
+// `0x8000_0000` -> physical MEM1 with statically proved bounds), zero BSS, and
+// configure Gekko IBAT0/DBAT0 (256 MiB cached RW), DBAT1 (256 MiB uncached/MMIO),
+// `PC = entry_point`, `SP (r1) = 0x8170_0000`, and `MSR = 0x0000_2032` (FP+IR+DR+RI).
+public machine load_dol_into_mem1(
+    console: @mutable |console|::GameCubeConsole,
+    mem1: @mutable [u8],
+    dol_bytes: @[u8]
+) -> DolLoadOutcome
+    reaches none
+{
+    let parsed: DolParseResult = parse_dol_header(dol_bytes);
+    transition parsed {
+        DolParseResult::TruncatedHeader -> DolLoadOutcome::TruncatedDolHeader,
+        DolParseResult::InvalidEntryPoint { entry_point } -> DolLoadOutcome::InvalidEntryPoint { entry_point: entry_point },
+        DolParseResult::Ok { header } -> load_parsed_dol(console, mem1, dol_bytes, @header)
+    }
+
+    machine load_parsed_dol(
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        dol_bytes: @[u8],
+        header: @DolHeader
+    ) -> DolLoadOutcome
+        reaches none
+    {
+        // Authentic GameCube `.dol` layout: the BSS span (`bss_address..bss_address+bss_size`)
+        // frequently envelops `.sdata` and `.sdata2` sections emitted by Metrowerks CodeWarrior.
+        // Zero the BSS span FIRST so initialized `.sdata`/`.sdata2` data sections copied next
+        // are preserved intact.
+        transition header.bss_size == 0u32 {
+            true -> load_text_phase(console, mem1, dol_bytes, header, 0u64),
+            false -> validate_and_zero_bss(console, mem1, dol_bytes, header)
+        }
+    }
+
+    machine validate_and_zero_bss(
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        dol_bytes: @[u8],
+        header: @DolHeader
+    ) -> DolLoadOutcome
+        reaches none
+    {
+        let lookup: Mem1AddressLookup = virtual_to_mem1_physical(header.bss_address);
+        transition lookup {
+            Mem1AddressLookup::Invalid -> DolLoadOutcome::BssOutOfMem1Bounds,
+            Mem1AddressLookup::Physical { offset } -> check_bss_extent(console, mem1, dol_bytes, header, offset, header.bss_size as u64)
+        }
+    }
+
+    machine check_bss_extent(
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        dol_bytes: @[u8],
+        header: @DolHeader,
+        bss_offset: u64,
+        bss_count: u64
+    ) -> DolLoadOutcome
+        reaches none
+    {
+        let fits: bool8 = (bss_count <= mem1.length) && (bss_offset <= mem1.length - bss_count);
+        transition fits {
+            false -> DolLoadOutcome::BssOutOfMem1Bounds,
+            true -> clear_bss_then_load_sections(console, mem1, dol_bytes, header, bss_offset, bss_count)
+        }
+    }
+
+    machine clear_bss_then_load_sections(
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        dol_bytes: @[u8],
+        header: @DolHeader,
+        bss_offset: u64,
+        bss_count: u64
+    ) -> DolLoadOutcome
+        requires bss_count <= mem1.length && bss_offset <= mem1.length - bss_count
+        reaches none
+    {
+        zero_byte_range(mem1, bss_offset, bss_count);
+        load_text_phase(console, mem1, dol_bytes, header, bss_count)
+    }
+
+    machine load_text_phase(
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        dol_bytes: @[u8],
+        header: @DolHeader,
+        bss_bytes: u64
+    ) -> DolLoadOutcome
+        reaches none
+    {
+        let text_res: SectionCopyAccumulator = copy_all_text(dol_bytes, mem1, header, 0u64, 0u64, 0u32);
+        transition text_res {
+            SectionCopyAccumulator::OutOfDolBounds { section_index } -> DolLoadOutcome::SectionOutOfDolBounds { section_index: section_index },
+            SectionCopyAccumulator::OutOfMem1Bounds { section_index } -> DolLoadOutcome::SectionOutOfMem1Bounds { section_index: section_index },
+            SectionCopyAccumulator::Ok { bytes_copied, active_sections } ->
+                load_data_phase(console, mem1, dol_bytes, header, bytes_copied, active_sections, bss_bytes)
+        }
+    }
+
+    machine copy_all_text(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        header: @DolHeader,
+        section_index: u64,
+        bytes_so_far: u64,
+        active_so_far: u32
+    ) -> SectionCopyAccumulator
+        requires section_index <= DOL_TEXT_SECTION_COUNT
+        terminates by DOL_TEXT_SECTION_COUNT - section_index
+        reaches none
+    {
+        transition section_index < DOL_TEXT_SECTION_COUNT {
+            false -> SectionCopyAccumulator::Ok { bytes_copied: bytes_so_far, active_sections: active_so_far },
+            true -> step_text_section(dol_bytes, mem1, header, section_index, bytes_so_far, active_so_far)
+        }
+    }
+
+    machine step_text_section(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        header: @DolHeader,
+        section_index: u64,
+        bytes_so_far: u64,
+        active_so_far: u32
+    ) -> SectionCopyAccumulator
+        requires section_index < DOL_TEXT_SECTION_COUNT
+        terminates by DOL_TEXT_SECTION_COUNT - section_index
+        reaches none
+    {
+        let one_res: SectionCopyAccumulator = load_single_section(
+            dol_bytes,
+            mem1,
+            header.text_sections[section_index],
+            section_index as u32,
+            bytes_so_far,
+            active_so_far
+        );
+        transition one_res {
+            SectionCopyAccumulator::OutOfDolBounds { section_index as bad } -> SectionCopyAccumulator::OutOfDolBounds { section_index: bad },
+            SectionCopyAccumulator::OutOfMem1Bounds { section_index as bad } -> SectionCopyAccumulator::OutOfMem1Bounds { section_index: bad },
+            SectionCopyAccumulator::Ok { bytes_copied, active_sections } ->
+                copy_all_text(dol_bytes, mem1, header, section_index + 1u64, bytes_copied, active_sections)
+        }
+    }
+
+    machine load_data_phase(
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        dol_bytes: @[u8],
+        header: @DolHeader,
+        text_bytes: u64,
+        text_active_count: u32,
+        bss_bytes: u64
+    ) -> DolLoadOutcome
+        reaches none
+    {
+        let data_res: SectionCopyAccumulator = copy_all_data(dol_bytes, mem1, header, 0u64, 0u64, text_active_count);
+        transition data_res {
+            SectionCopyAccumulator::OutOfDolBounds { section_index } -> DolLoadOutcome::SectionOutOfDolBounds { section_index: section_index },
+            SectionCopyAccumulator::OutOfMem1Bounds { section_index } -> DolLoadOutcome::SectionOutOfMem1Bounds { section_index: section_index },
+            SectionCopyAccumulator::Ok { bytes_copied, active_sections } ->
+                configure_gekko_for_entry(console, mem1, header.entry_point, text_bytes, bytes_copied, bss_bytes, active_sections)
+        }
+    }
+
+    machine copy_all_data(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        header: @DolHeader,
+        section_index: u64,
+        bytes_so_far: u64,
+        active_so_far: u32
+    ) -> SectionCopyAccumulator
+        requires section_index <= DOL_DATA_SECTION_COUNT
+        terminates by DOL_DATA_SECTION_COUNT - section_index
+        reaches none
+    {
+        transition section_index < DOL_DATA_SECTION_COUNT {
+            false -> SectionCopyAccumulator::Ok { bytes_copied: bytes_so_far, active_sections: active_so_far },
+            true -> step_data_section(dol_bytes, mem1, header, section_index, bytes_so_far, active_so_far)
+        }
+    }
+
+    machine step_data_section(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        header: @DolHeader,
+        section_index: u64,
+        bytes_so_far: u64,
+        active_so_far: u32
+    ) -> SectionCopyAccumulator
+        requires section_index < DOL_DATA_SECTION_COUNT
+        terminates by DOL_DATA_SECTION_COUNT - section_index
+        reaches none
+    {
+        let report_index: u32 = (DOL_TEXT_SECTION_COUNT + section_index) as u32;
+        let one_res: SectionCopyAccumulator = load_single_section(
+            dol_bytes,
+            mem1,
+            header.data_sections[section_index],
+            report_index,
+            bytes_so_far,
+            active_so_far
+        );
+        transition one_res {
+            SectionCopyAccumulator::OutOfDolBounds { section_index as bad } -> SectionCopyAccumulator::OutOfDolBounds { section_index: bad },
+            SectionCopyAccumulator::OutOfMem1Bounds { section_index as bad } -> SectionCopyAccumulator::OutOfMem1Bounds { section_index: bad },
+            SectionCopyAccumulator::Ok { bytes_copied, active_sections } ->
+                copy_all_data(dol_bytes, mem1, header, section_index + 1u64, bytes_copied, active_sections)
+        }
+    }
+
+    machine configure_gekko_for_entry(
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        entry_point: u32,
+        text_bytes: u64,
+        data_bytes: u64,
+        bss_bytes: u64,
+        active_sections: u32
+    ) -> DolLoadOutcome
+        reaches none
+    {
+        let tv_mode: u32 = read_be_u32_checked(@$mem1, 0x00CCu64);
+        |console|::reset_gamecube(console, entry_point, GC_DEFAULT_BOOT_MSR);
+        // Apply authentic BS2 IPL Flipper VI preset matching `0x8000_00CC` (`tv_mode`:
+        // 0 = NTSC with VI_DCR=0x0001, 1 = PAL with VI_DCR=0x0101, DI0=263/430, DI1=1/1).
+        |flipper_vi_ai|::vi_apply_bs2_preset(@mutable console.io.vi, tv_mode);
+        console.cpu.gpr[1u64] = GC_DEFAULT_STACK_POINTER;
+        console.cpu.dec = GC_INITIAL_DECREMENTER;
+        console.cpu.hid0 = GC_DEFAULT_HID0;
+        console.cpu.hid1 = GC_DEFAULT_HID1;
+        console.cpu.hid2 = GC_DEFAULT_HID2;
+        console.cpu.ibat[0u64] = |registers|::BatRegister { upper: GC_BAT0_UPPER, lower: GC_BAT0_LOWER };
+        console.cpu.dbat[0u64] = |registers|::BatRegister { upper: GC_BAT0_UPPER, lower: GC_BAT0_LOWER };
+        console.cpu.dbat[1u64] = |registers|::BatRegister { upper: GC_DBAT1_UPPER, lower: GC_DBAT1_LOWER };
+        DolLoadOutcome::Loaded {
+            entry_point: entry_point,
+            text_bytes_loaded: text_bytes,
+            data_bytes_loaded: data_bytes,
+            bss_bytes_zeroed: bss_bytes,
+            active_section_count: active_sections
+        }
+    }
+}

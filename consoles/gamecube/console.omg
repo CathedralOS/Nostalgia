@@ -1,0 +1,1444 @@
+// Nintendo GameCube Console assembly (`GameCubeConsole`).
+//
+// Combines `silicon_ppc` Gekko CPU, `silicon_execution::MicroTlb<64>`,
+// `FlipperIo`, `FlipperGx`, `DspState`, and `silicon_core::EventWheel<32>` into
+// a compact, snapshot-friendly, statically crash-free (`reaches none`) console
+// state whose large MEM1 / EFB / IPL memories are passed by bounded slice.
+use {silicon_core}/domains.omg as core_domains;
+use {silicon_core}/event_wheel.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/micro_tlb.omg;
+use {silicon_interconnects}/serial_link.omg;
+use {silicon_ppc}/registers.omg;
+use {silicon_ppc}/gekko_broadway.omg;
+use flipper/di.omg as flipper_di;
+use flipper_io.omg;
+use gx/gx.omg as flipper_gx;
+use flipper/vi_ai.omg as flipper_vi_ai;
+use gx/memory/flush.omg as gx_flush;
+use gx/rasterizer.omg as gx_rasterizer;
+use dsp/dsp.omg;
+use memory_map.omg;
+use ppc_cache.omg;
+use tier2_host.omg;
+
+// Deterministic GameCube EventWheel event kinds.
+public const GC_EVENT_DISC_COVER_OPEN: u32 = 1u32;
+public const GC_EVENT_DISC_COVER_CLOSE: u32 = 2u32;
+public const GC_EVENT_EXI_DEVICE_REMOVE: u32 = 3u32;
+public const GC_EVENT_EXI_DEVICE_INSERT: u32 = 4u32;
+public const GC_EVENT_DI_DMA_COMPLETE: u32 = 5u32;
+
+public data GameCubeConsole {
+    cpu: |registers|::PpcCoreState;
+    tlb: |micro_tlb|::MicroTlb<64>;
+    io: |flipper_io|::FlipperIo;
+    gx: |flipper_gx|::FlipperGx;
+    dsp: |dsp|::DspState;
+    locked_cache: [u8; 16384];
+    events: |event_wheel|::EventWheel<32>;
+    console_index: u32;
+    master_cycle: u64;
+    external_irq_count: u64;
+    dec_irq_pending: bool8;
+    dec_irq_count: u64;
+    vi_irq_count: u64;
+    di_irq_count: u64;
+    dsp_irq_count: u64;
+    exi_irq_count: u64;
+    si_irq_count: u64;
+    pe_irq_count: u64;
+    tlb_fast_hits: u64;
+    tlb_slow_misses: u64;
+    last_fault: |fault|::GuestHardwareFault;
+    has_fatal_fault: bool8;
+}
+
+public machine create_gamecube(
+    console_index: u32,
+    fault_policy: |fault|::FaultPolicy
+) -> GameCubeConsole
+    reaches none
+{
+    GameCubeConsole {
+        cpu: |gekko_broadway|::create_gekko(console_index, fault_policy),
+        tlb: |micro_tlb|::create_micro_tlb::<64u64>(),
+        io: |flipper_io|::create_flipper_io(),
+        gx: |flipper_gx|::create_flipper_gx(),
+        dsp: |dsp|::create_dsp_state(),
+        events: |event_wheel|::create_event_wheel::<32u64>(),
+        console_index: console_index,
+        master_cycle: 0u64,
+        external_irq_count: 0u64,
+        dec_irq_pending: false,
+        dec_irq_count: 0u64,
+        vi_irq_count: 0u64,
+        di_irq_count: 0u64,
+        dsp_irq_count: 0u64,
+        exi_irq_count: 0u64,
+        si_irq_count: 0u64,
+        pe_irq_count: 0u64,
+        tlb_fast_hits: 0u64,
+        tlb_slow_misses: 0u64,
+        last_fault: |fault|::no_fault(),
+        has_fatal_fault: false,
+        ..
+    }
+}
+
+machine zero_locked_cache(
+    locked_cache: @mutable [u8; 16384],
+    byte_index: u64
+)
+    requires byte_index <= 16_384u64
+    terminates by 16_384u64 - byte_index
+    reaches none
+{
+    transition byte_index < 16_384u64 {
+        false -> {},
+        true -> clear_one(locked_cache, byte_index)
+    }
+
+    machine clear_one(
+        locked_cache: @mutable [u8; 16384],
+        byte_index: u64
+    )
+        requires byte_index < 16_384u64
+        terminates by 16_384u64 - byte_index
+        reaches none
+    {
+        locked_cache[byte_index] = 0u8;
+        zero_locked_cache(locked_cache, byte_index + 1u64);
+    }
+}
+
+public machine reset_gamecube(
+    console: @mutable GameCubeConsole,
+    entry_pc: u32,
+    initial_msr: u32
+)
+    reaches none
+{
+    |gekko_broadway|::reset_ppc(@mutable console.cpu, entry_pc, initial_msr);
+    // Authentic PPC 750CXe hardware reset leaves DEC at 0xFFFF_FFFF (MSB already 1)
+    // so the first cycle does not spuriously cross 0 -> 0xFFFF_FFFF.
+    console.cpu.dec = 0xFFFF_FFFFu32;
+    |micro_tlb|::invalidate_all::<64u64>(@mutable console.tlb);
+    console.io = |flipper_io|::create_flipper_io();
+    console.gx = |flipper_gx|::create_flipper_gx();
+    console.dsp = |dsp|::create_dsp_state();
+    zero_locked_cache(@mutable console.locked_cache, 0u64);
+    console.events = |event_wheel|::create_event_wheel::<32u64>();
+    console.master_cycle = 0u64;
+    console.external_irq_count = 0u64;
+    console.dec_irq_pending = false;
+    console.dec_irq_count = 0u64;
+    console.vi_irq_count = 0u64;
+    console.di_irq_count = 0u64;
+    console.dsp_irq_count = 0u64;
+    console.exi_irq_count = 0u64;
+    console.si_irq_count = 0u64;
+    console.pe_irq_count = 0u64;
+    console.tlb_fast_hits = 0u64;
+    console.tlb_slow_misses = 0u64;
+    console.last_fault = |fault|::no_fault();
+    console.has_fatal_fault = false;
+}
+
+// Physical pin hook: open or close the GameCube disc lid.
+public machine set_disc_cover_open(
+    console: @mutable GameCubeConsole,
+    open: bool8
+)
+    reaches none
+{
+    |flipper_io|::set_disc_cover_open(@mutable console.io, open);
+}
+
+// Physical pin hook: insert or yank a Memory Card / EXI device on a channel slot.
+public machine set_exi_device_present(
+    console: @mutable GameCubeConsole,
+    channel_index: u64,
+    device_index: u64,
+    present: bool8
+) -> bool8
+    reaches none
+{
+    |flipper_io|::set_exi_device_present(@mutable console.io, channel_index, device_index, present)
+}
+
+// Physical pin hook: plug, unplug, or bounce a JOYBUS cable on SI channel 0..3.
+public machine set_joybus_contact(
+    console: @mutable GameCubeConsole,
+    channel_index: u64,
+    contact: |serial_link|::ContactState
+) -> bool8
+    reaches none
+{
+    |flipper_io|::si_set_channel_contact(@mutable console.io, channel_index, contact)
+}
+
+public machine schedule_console_event(
+    console: @mutable GameCubeConsole,
+    trigger_cycle: u64,
+    event_kind: u32,
+    payload_primary: u64,
+    payload_secondary: u64
+) -> bool8
+    reaches none
+{
+    |event_wheel|::schedule_event::<32u64>(@mutable console.events, trigger_cycle, console.console_index, event_kind, payload_primary, payload_secondary)
+}
+
+machine process_due_events(
+    console: @mutable GameCubeConsole,
+    remaining_budget: u64
+)
+    terminates by remaining_budget
+    reaches none
+{
+    transition remaining_budget > 0u64 {
+        false -> {},
+        true -> pop_one(console, remaining_budget)
+    }
+
+    machine pop_one(
+        console: @mutable GameCubeConsole,
+        remaining_budget: u64
+    )
+        requires remaining_budget in |core_domains|::NonZero
+        terminates by remaining_budget
+        reaches none
+    {
+        let popped: |event_wheel|::PopEventResult = |event_wheel|::pop_due_event::<32u64>(@mutable console.events, console.master_cycle);
+        transition popped {
+            |event_wheel|::PopEventResult::Empty -> {},
+            |event_wheel|::PopEventResult::Event { entry } -> apply_and_continue(console, entry, remaining_budget - 1u64)
+        }
+    }
+
+    machine apply_and_continue(
+        console: @mutable GameCubeConsole,
+        entry: |event_wheel|::ScheduledEvent,
+        next_budget: u64
+    )
+        terminates by next_budget
+        reaches none
+    {
+        dispatch_event(console, entry);
+        process_due_events(console, next_budget);
+    }
+
+    machine dispatch_event(
+        console: @mutable GameCubeConsole,
+        entry: |event_wheel|::ScheduledEvent
+    )
+        reaches none
+    {
+        transition {
+            entry.event_kind == GC_EVENT_DISC_COVER_OPEN -> |flipper_io|::set_disc_cover_open(@mutable console.io, true),
+            entry.event_kind == GC_EVENT_DISC_COVER_CLOSE -> |flipper_io|::set_disc_cover_open(@mutable console.io, false),
+            entry.event_kind == GC_EVENT_EXI_DEVICE_REMOVE -> apply_exi_event(console, entry.payload_primary, entry.payload_secondary, false),
+            entry.event_kind == GC_EVENT_EXI_DEVICE_INSERT -> apply_exi_event(console, entry.payload_primary, entry.payload_secondary, true),
+            entry.event_kind == GC_EVENT_DI_DMA_COMPLETE -> |flipper_io|::di_complete_transfer(@mutable console.io),
+            _ -> {}
+        }
+    }
+
+    machine apply_exi_event(
+        console: @mutable GameCubeConsole,
+        channel_index: u64,
+        device_index: u64,
+        present: bool8
+    )
+        reaches none
+    {
+        _ = |flipper_io|::set_exi_device_present(@mutable console.io, channel_index, device_index, present);
+    }
+}
+
+// Step the GameCube console by one Gekko instruction / interrupt boundary.
+public machine step_gamecube(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8]
+) -> |fault|::StepDisposition
+    reaches none
+{
+    transition console.cpu.halted {
+        true -> |fault|::StepDisposition::GuestHalted,
+        false -> run_active_step(console, mem1, efb, ipl)
+    }
+
+    machine run_active_step(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8]
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        process_due_events(console, 32u64);
+        _ = |flipper_io|::sync_vi_to_cycle(@mutable console.io, console.master_cycle);
+        _ = |flipper_io|::sync_ai_to_cycle(@mutable console.io, console.master_cycle);
+
+        let ee_enabled: bool8 = |registers|::msr_ee_enabled(console.cpu.msr);
+        let irq_ready: bool8 = |flipper_io|::pi_irq_pending(@console.io) && ee_enabled;
+        let dec_ready: bool8 = console.dec_irq_pending && ee_enabled;
+        transition {
+            irq_ready -> deliver_external_irq(console),
+            dec_ready -> deliver_decrementer_irq(console),
+            _ -> execute_gekko_instruction(console, mem1, efb, ipl)
+        }
+    }
+
+    machine deliver_external_irq(
+        console: @mutable GameCubeConsole
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let active_irqs: u32 = console.io.pi.int_cause & console.io.pi.int_mask;
+        console.vi_irq_count = console.vi_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_VI) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.di_irq_count = console.di_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_DI) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.dsp_irq_count = console.dsp_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_DSP) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.exi_irq_count = console.exi_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_EXI) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.si_irq_count = console.si_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_SI) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.pe_irq_count = console.pe_irq_count +% match (active_irqs & (|flipper_io|::PI_IRQ_PE_TOKEN | |flipper_io|::PI_IRQ_PE_FINISH)) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.cpu.total_cycles = console.cpu.total_cycles +% 1u64;
+        console.master_cycle = console.cpu.total_cycles;
+        console.external_irq_count = console.external_irq_count +% 1u64;
+        |gekko_broadway|::raise_ppc_exception(@mutable console.cpu, |registers|::VECTOR_EXTERNAL, |fault|::HardwareFaultKind::None, console.cpu.pc, 0u32)
+    }
+
+    machine deliver_decrementer_irq(
+        console: @mutable GameCubeConsole
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.dec_irq_pending = false;
+        console.dec_irq_count = console.dec_irq_count +% 1u64;
+        console.cpu.total_cycles = console.cpu.total_cycles +% 1u64;
+        console.master_cycle = console.cpu.total_cycles;
+        |gekko_broadway|::raise_ppc_exception(@mutable console.cpu, |registers|::VECTOR_DECREMENTER, |fault|::HardwareFaultKind::None, console.cpu.pc, 0u32)
+    }
+
+    machine execute_gekko_instruction(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8]
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let prev_dec_msb: bool8 = (console.cpu.dec & 0x8000_0000u32) != 0u32;
+        let step_outcome: |fault|::StepDisposition = run_with_bus(console, mem1, efb, ipl);
+        let next_dec_msb: bool8 = (console.cpu.dec & 0x8000_0000u32) != 0u32;
+        let dec_crossed_zero: bool8 = (!prev_dec_msb) && next_dec_msb;
+        let next_dec_pending: bool8 = match dec_crossed_zero {
+            true -> true,
+            false ->
+                match next_dec_msb {
+                    true -> console.dec_irq_pending,
+                    false -> false
+                }
+        };
+        console.dec_irq_pending = next_dec_pending;
+        console.master_cycle = console.cpu.total_cycles;
+        |dsp|::dsp_step_cycles(@mutable console.dsp, 1u64);
+        |dsp|::dsp_step_audio_dma(@mutable console.dsp, @mutable console.io, 1u32);
+        check_post_step_faults(console, step_outcome)
+    }
+
+    machine run_with_bus<'mem>(
+        console: @'mem mutable GameCubeConsole,
+        mem1: @'mem mutable [u8],
+        efb: @'mem mutable [u8],
+        ipl: @'mem [u8]
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.gx.gather_pipe_enabled = (console.cpu.hid2 & 0x4000_0000u32) != 0u32;
+        mutable bus_ctx: |memory_map|::GameCubeBusContext<'mem> = |memory_map|::GameCubeBusContext {
+            tlb: @mutable console.tlb,
+            io: @mutable console.io,
+            gx: @mutable console.gx,
+            dsp: @mutable console.dsp,
+            locked_cache: @mutable console.locked_cache[..],
+            mem1: mem1,
+            efb: efb,
+            ipl: ipl,
+            tlb_fast_hits: 0u64,
+            tlb_slow_misses: 0u64,
+            mem1_write_min_page: 0xFFFF_FFFFu32,
+            mem1_write_max_page: 0u32
+        };
+        let outcome: |fault|::StepDisposition = |gekko_broadway|::step_ppc::<|memory_map|::GameCubeBusContext<'mem>, |memory_map|::GameCubeBus<'mem>>(
+            @mutable console.cpu,
+            @mutable bus_ctx
+        );
+        console.tlb_fast_hits = console.tlb_fast_hits +% bus_ctx.tlb_fast_hits;
+        console.tlb_slow_misses = console.tlb_slow_misses +% bus_ctx.tlb_slow_misses;
+        outcome
+    }
+
+    machine check_post_step_faults(
+        console: @mutable GameCubeConsole,
+        step_outcome: |fault|::StepDisposition
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition console.gx.desync_fault_pending {
+            true -> handle_gx_desync_fault(console, step_outcome),
+            false -> inspect_cpu_outcome(console, step_outcome)
+        }
+    }
+
+    machine handle_gx_desync_fault(
+        console: @mutable GameCubeConsole,
+        step_outcome: |fault|::StepDisposition
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.gx.desync_fault_pending = false;
+        let gx_fault: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(
+            console.master_cycle,
+            console.console_index,
+            |fault|::FaultDomain::GraphicsFifo,
+            |fault|::HardwareFaultKind::GraphicsFifoDesync,
+            console.cpu.pc,
+            0x0C00_8000u32,
+            console.cpu.msr,
+            console.gx.last_bad_opcode
+        );
+        console.last_fault = gx_fault;
+        let should_halt: bool8 = |fault|::should_halt_session(console.cpu.fault_policy, |fault|::FaultSeverity::FatalSiliconCrash);
+        transition should_halt {
+            true -> halt_for_gx_crash(console, gx_fault),
+            false -> step_outcome
+        }
+    }
+
+    machine halt_for_gx_crash(
+        console: @mutable GameCubeConsole,
+        gx_fault: |fault|::GuestHardwareFault
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.cpu.halted = true;
+        console.has_fatal_fault = true;
+        |fault|::StepDisposition::GuestHardwareCrash { fault: gx_fault }
+    }
+
+    machine inspect_cpu_outcome(
+        console: @mutable GameCubeConsole,
+        step_outcome: |fault|::StepDisposition
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition step_outcome {
+            |fault|::StepDisposition::GuestHardwareCrash { fault } -> record_cpu_crash(console, fault),
+            other -> other
+        }
+    }
+
+    machine record_cpu_crash(
+        console: @mutable GameCubeConsole,
+        fault: |fault|::GuestHardwareFault
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.last_fault = fault;
+        console.has_fatal_fault = true;
+        |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
+    }
+}
+
+public machine run_gamecube_cycles(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8],
+    cycle_budget: u64
+) -> |fault|::StepDisposition
+    terminates by cycle_budget
+    reaches none
+{
+    transition cycle_budget > 0u64 {
+        false -> |fault|::StepDisposition::Completed,
+        true -> step_once(console, mem1, efb, ipl, cycle_budget)
+    }
+
+    machine step_once(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        remaining: u64
+    ) -> |fault|::StepDisposition
+        requires remaining in |core_domains|::NonZero
+        terminates by remaining
+        reaches none
+    {
+        let outcome: |fault|::StepDisposition = step_gamecube(console, mem1, efb, ipl);
+        transition outcome {
+            |fault|::StepDisposition::Completed -> run_gamecube_cycles(console, mem1, efb, ipl, remaining - 1u64),
+            other -> other
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 Counted-Loop Superblock Execution with Event-Horizon Guard & SMC Safety
+// ---------------------------------------------------------------------------
+
+public data GameCubeQuantumResult [copy] {
+    disposition: |fault|::StepDisposition;
+    cycles_executed: u64;
+    used_tier1: bool8;
+}
+
+machine min_u64_horizon(
+    left: u64,
+    right: u64
+) -> u64
+    ensures result <= left && result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+// Compute the exact safe Tier 1 / Tier 2 step budget before the next scheduled EventWheel
+// edge, VI display interrupt / frame rollover, AI sample interrupt, DSP AIDMA
+// block boundary, or PowerPC Decrementer MSB transition (`0 -> 0xFFFF_FFFF` or
+// `0x8000_0000 -> 0x7FFF_FFFF`).
+public machine compute_safe_superblock_budget(
+    console: @GameCubeConsole,
+    max_cycles: u64
+) -> u64
+    ensures result <= max_cycles
+    reaches none
+{
+    let ee_enabled: bool8 = |registers|::msr_ee_enabled(console.cpu.msr);
+    let irq_ready: bool8 = |flipper_io|::pi_irq_pending(@console.io) && ee_enabled;
+    let dec_ready: bool8 = console.dec_irq_pending && ee_enabled;
+    let di_pending: bool8 = console.io.di.dma_active || ((console.io.di.cr & |flipper_io|::DI_CR_TSTART) != 0u32);
+    let io_clear: bool8 = (!console.cpu.halted) && (!irq_ready) && (!dec_ready) && (!di_pending) && (!console.dsp.ar_dma_pending) && (!console.gx.desync_fault_pending);
+    transition io_clear {
+        false -> 0u64,
+        true -> compute_tier1_step_budget(console, max_cycles)
+    }
+}
+
+// Commit an externally executed Tier 2 superblock's cycle count (e.g. a browser
+// WebAssembly Tier 2 compiled loop) with bit-exact DEC, master_cycle, VI, AI,
+// and DSP synchronization identical to `finish_tier1_batch`.
+public machine commit_external_superblock_cycles(
+    console: @mutable GameCubeConsole,
+    prev_dec_msb: bool8,
+    cycles_executed: u64
+)
+    reaches none
+{
+    console.cpu.total_cycles = console.cpu.total_cycles +% cycles_executed;
+    console.cpu.timebase = console.cpu.timebase +% cycles_executed;
+    console.cpu.dec = console.cpu.dec -% ((cycles_executed & 0xFFFF_FFFFu64) as u32);
+    let next_dec_msb: bool8 = (console.cpu.dec & 0x8000_0000u32) != 0u32;
+    let dec_crossed_zero: bool8 = (!prev_dec_msb) && next_dec_msb;
+    console.dec_irq_pending = match dec_crossed_zero {
+        true -> true,
+        false ->
+            match next_dec_msb {
+                true -> console.dec_irq_pending,
+                false -> false
+            }
+    };
+    console.master_cycle = console.cpu.total_cycles;
+    let last_step_cycle: u64 = match console.master_cycle > 0u64 {
+        true -> console.master_cycle - 1u64,
+        false -> 0u64
+    };
+    _ = |flipper_io|::sync_vi_to_cycle(@mutable console.io, last_step_cycle);
+    _ = |flipper_io|::sync_ai_to_cycle(@mutable console.io, last_step_cycle);
+    |dsp|::dsp_step_cycles(@mutable console.dsp, cycles_executed);
+    |dsp|::dsp_step_audio_dma(@mutable console.dsp, @mutable console.io, (cycles_executed & 0xFFFF_FFFFu64) as u32);
+}
+
+machine compute_tier1_step_budget(
+    console: @GameCubeConsole,
+    max_cycles: u64
+) -> u64
+    ensures result <= max_cycles
+    reaches none
+{
+    let capped_max: u64 = min_u64_horizon(max_cycles, |ppc_cache|::PPC_MAX_SUPERBLOCK_STEPS);
+    let event_target: u64 = |event_wheel|::next_horizon::<32u64>(@console.events, console.master_cycle +% capped_max);
+    let event_budget: u64 = match event_target > console.master_cycle {
+        true -> min_u64_horizon(capped_max, event_target - console.master_cycle),
+        false -> 0u64
+    };
+    let vi_budget: u64 = |flipper_vi_ai|::vi_next_event_cycles(@console.io.vi);
+    let ai_budget: u64 = |flipper_vi_ai|::ai_next_event_cycles(@console.io.ai);
+    let dsp_budget: u64 = |dsp|::dsp_next_audio_dma_cycles(@console.dsp);
+    let dec_low31: u64 = (console.cpu.dec & 0x7FFF_FFFFu32) as u64;
+    let dec_budget: u64 = dec_low31 + 1u64;
+    let after_vi: u64 = min_u64_horizon(event_budget, vi_budget);
+    let after_ai: u64 = min_u64_horizon(after_vi, ai_budget);
+    let after_dsp: u64 = min_u64_horizon(after_ai, dsp_budget);
+    let after_dec: u64 = min_u64_horizon(after_dsp, dec_budget);
+    min_u64_horizon(after_dec, max_cycles)
+}
+
+// Execute one Tier 1 superblock (up to `min(max_cycles, safe_event_horizon)`)
+// or fall back to one SMC-tracked Tier 0 Gekko instruction / interrupt step.
+// Guarantees `1 <= cycles_executed <= max_cycles` whenever `max_cycles > 0`
+// and `disposition == StepDisposition::Completed`.
+public machine step_gamecube_quantum_with_cache(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8],
+    cache: @mutable |ppc_cache|::PpcExecutionCache,
+    max_cycles: u64
+) -> GameCubeQuantumResult
+    ensures result.cycles_executed <= max_cycles
+    reaches none
+{
+    transition {
+        max_cycles == 0u64 -> GameCubeQuantumResult {
+                disposition: |fault|::StepDisposition::Completed,
+                cycles_executed: 0u64,
+                used_tier1: false
+            },
+        console.cpu.halted -> GameCubeQuantumResult {
+                disposition: |fault|::StepDisposition::GuestHalted,
+                cycles_executed: 0u64,
+                used_tier1: false
+            },
+        _ -> run_active_quantum(console, mem1, efb, ipl, cache, max_cycles)
+    }
+
+    machine run_active_quantum(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        max_cycles: u64
+    ) -> GameCubeQuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        process_due_events(console, 32u64);
+        _ = |flipper_io|::sync_vi_to_cycle(@mutable console.io, console.master_cycle);
+        _ = |flipper_io|::sync_ai_to_cycle(@mutable console.io, console.master_cycle);
+
+        let ee_enabled: bool8 = |registers|::msr_ee_enabled(console.cpu.msr);
+        let irq_ready: bool8 = |flipper_io|::pi_irq_pending(@console.io) && ee_enabled;
+        let dec_ready: bool8 = console.dec_irq_pending && ee_enabled;
+        transition {
+            irq_ready -> deliver_external_irq_q(console, max_cycles),
+            dec_ready -> deliver_decrementer_irq_q(console, max_cycles),
+            _ -> try_tier1_or_tier0(console, mem1, efb, ipl, cache, max_cycles)
+        }
+    }
+
+    machine deliver_external_irq_q(
+        console: @mutable GameCubeConsole,
+        max_cycles: u64
+    ) -> GameCubeQuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        let active_irqs: u32 = console.io.pi.int_cause & console.io.pi.int_mask;
+        console.vi_irq_count = console.vi_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_VI) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.di_irq_count = console.di_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_DI) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.dsp_irq_count = console.dsp_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_DSP) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.exi_irq_count = console.exi_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_EXI) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.si_irq_count = console.si_irq_count +% match (active_irqs & |flipper_io|::PI_IRQ_SI) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.pe_irq_count = console.pe_irq_count +% match (active_irqs & (|flipper_io|::PI_IRQ_PE_TOKEN | |flipper_io|::PI_IRQ_PE_FINISH)) != 0u32 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        console.cpu.total_cycles = console.cpu.total_cycles +% 1u64;
+        console.master_cycle = console.cpu.total_cycles;
+        console.external_irq_count = console.external_irq_count +% 1u64;
+        let outcome: |fault|::StepDisposition = |gekko_broadway|::raise_ppc_exception(
+            @mutable console.cpu,
+            |registers|::VECTOR_EXTERNAL,
+            |fault|::HardwareFaultKind::None,
+            console.cpu.pc,
+            0u32
+        );
+        GameCubeQuantumResult {
+            disposition: outcome,
+            cycles_executed: 1u64,
+            used_tier1: false
+        }
+    }
+
+    machine deliver_decrementer_irq_q(
+        console: @mutable GameCubeConsole,
+        max_cycles: u64
+    ) -> GameCubeQuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        console.dec_irq_pending = false;
+        console.dec_irq_count = console.dec_irq_count +% 1u64;
+        console.cpu.total_cycles = console.cpu.total_cycles +% 1u64;
+        console.master_cycle = console.cpu.total_cycles;
+        let outcome: |fault|::StepDisposition = |gekko_broadway|::raise_ppc_exception(
+            @mutable console.cpu,
+            |registers|::VECTOR_DECREMENTER,
+            |fault|::HardwareFaultKind::None,
+            console.cpu.pc,
+            0u32
+        );
+        GameCubeQuantumResult {
+            disposition: outcome,
+            cycles_executed: 1u64,
+            used_tier1: false
+        }
+    }
+
+    machine try_tier1_or_tier0(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        max_cycles: u64
+    ) -> GameCubeQuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        let fast_rejected: bool8 = |ppc_cache|::is_ppc_pc_fast_rejected(@$cache, console.cpu.pc);
+        transition fast_rejected {
+            true -> run_tier0_tracked(console, mem1, efb, ipl, cache, max_cycles),
+            false -> compute_budget_and_try_tier1(console, mem1, efb, ipl, cache, max_cycles)
+        }
+    }
+
+    machine compute_budget_and_try_tier1(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        max_cycles: u64
+    ) -> GameCubeQuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        let di_pending: bool8 = console.io.di.dma_active || ((console.io.di.cr & |flipper_io|::DI_CR_TSTART) != 0u32);
+        let io_clear: bool8 = (!di_pending) && (!console.dsp.ar_dma_pending) && (!console.gx.desync_fault_pending);
+        let safe_budget: u64 = match io_clear {
+            true -> compute_tier1_step_budget(@$console, max_cycles),
+            false -> 0u64
+        };
+        transition safe_budget > 0u64 {
+            false -> run_tier0_tracked(console, mem1, efb, ipl, cache, max_cycles),
+            true -> attempt_tier1(console, mem1, efb, ipl, cache, max_cycles, safe_budget)
+        }
+    }
+
+    machine attempt_tier1(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        max_cycles: u64,
+        safe_budget: u64
+    ) -> GameCubeQuantumResult
+        requires max_cycles in |core_domains|::NonZero && safe_budget > 0u64 && safe_budget <= max_cycles
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        let prev_dec_msb: bool8 = (console.cpu.dec & 0x8000_0000u32) != 0u32;
+        let allow_mem_blocks: bool8 = !|flipper_io|::mi_has_active_protection(@console.io);
+        let tier1_res: |ppc_cache|::PpcTier1StepResult = |ppc_cache|::try_execute_ppc_tier1(@mutable console.cpu, mem1, cache, safe_budget, allow_mem_blocks);
+        transition tier1_res {
+            |ppc_cache|::PpcTier1StepResult::Fallback -> run_tier0_tracked(console, mem1, efb, ipl, cache, max_cycles),
+            |ppc_cache|::PpcTier1StepResult::Executed { ops_executed } -> finish_tier1_batch(console, prev_dec_msb, ops_executed, max_cycles)
+        }
+    }
+
+    machine finish_tier1_batch(
+        console: @mutable GameCubeConsole,
+        prev_dec_msb: bool8,
+        ops_executed: u64,
+        max_cycles: u64
+    ) -> GameCubeQuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        let clamped_ops: u64 = min_u64_horizon(ops_executed, max_cycles);
+        let next_dec_msb: bool8 = (console.cpu.dec & 0x8000_0000u32) != 0u32;
+        let dec_crossed_zero: bool8 = (!prev_dec_msb) && next_dec_msb;
+        console.dec_irq_pending = match dec_crossed_zero {
+            true -> true,
+            false ->
+                match next_dec_msb {
+                    true -> console.dec_irq_pending,
+                    false -> false
+                }
+        };
+        console.master_cycle = console.cpu.total_cycles;
+        // Catch VI/AI clocks up to `master_cycle - 1` (identical to the last
+        // Tier 0 step's pre-step sync) so stopping on any cycle budget yields
+        // 100% bit-exact VI/AI/PI state.
+        let last_step_cycle: u64 = match console.master_cycle > 0u64 {
+            true -> console.master_cycle - 1u64,
+            false -> 0u64
+        };
+        _ = |flipper_io|::sync_vi_to_cycle(@mutable console.io, last_step_cycle);
+        _ = |flipper_io|::sync_ai_to_cycle(@mutable console.io, last_step_cycle);
+        |dsp|::dsp_step_cycles(@mutable console.dsp, clamped_ops);
+        |dsp|::dsp_step_audio_dma(@mutable console.dsp, @mutable console.io, (clamped_ops & 0xFFFF_FFFFu64) as u32);
+        GameCubeQuantumResult {
+            disposition: |fault|::StepDisposition::Completed,
+            cycles_executed: clamped_ops,
+            used_tier1: true
+        }
+    }
+
+    machine run_tier0_tracked(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        max_cycles: u64
+    ) -> GameCubeQuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        let prev_dec_msb: bool8 = (console.cpu.dec & 0x8000_0000u32) != 0u32;
+        let step_outcome: |fault|::StepDisposition = run_bus_with_smc_tracking(console, mem1, efb, ipl, cache);
+        let next_dec_msb: bool8 = (console.cpu.dec & 0x8000_0000u32) != 0u32;
+        let dec_crossed_zero: bool8 = (!prev_dec_msb) && next_dec_msb;
+        console.dec_irq_pending = match dec_crossed_zero {
+            true -> true,
+            false ->
+                match next_dec_msb {
+                    true -> console.dec_irq_pending,
+                    false -> false
+                }
+        };
+        console.master_cycle = console.cpu.total_cycles;
+        |dsp|::dsp_step_cycles(@mutable console.dsp, 1u64);
+        |dsp|::dsp_step_audio_dma(@mutable console.dsp, @mutable console.io, 1u32);
+        let final_outcome: |fault|::StepDisposition = check_post_step_faults_q(console, step_outcome);
+        GameCubeQuantumResult {
+            disposition: final_outcome,
+            cycles_executed: 1u64,
+            used_tier1: false
+        }
+    }
+
+    machine run_bus_with_smc_tracking<'mem>(
+        console: @'mem mutable GameCubeConsole,
+        mem1: @'mem mutable [u8],
+        efb: @'mem mutable [u8],
+        ipl: @'mem [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.gx.gather_pipe_enabled = (console.cpu.hid2 & 0x4000_0000u32) != 0u32;
+        mutable bus_ctx: |memory_map|::GameCubeBusContext<'mem> = |memory_map|::GameCubeBusContext {
+            tlb: @mutable console.tlb,
+            io: @mutable console.io,
+            gx: @mutable console.gx,
+            dsp: @mutable console.dsp,
+            locked_cache: @mutable console.locked_cache[..],
+            mem1: mem1,
+            efb: efb,
+            ipl: ipl,
+            tlb_fast_hits: 0u64,
+            tlb_slow_misses: 0u64,
+            mem1_write_min_page: 0xFFFF_FFFFu32,
+            mem1_write_max_page: 0u32
+        };
+        let outcome: |fault|::StepDisposition = |gekko_broadway|::step_ppc::<|memory_map|::GameCubeBusContext<'mem>, |memory_map|::GameCubeBus<'mem>>(
+            @mutable console.cpu,
+            @mutable bus_ctx
+        );
+        console.tlb_fast_hits = console.tlb_fast_hits +% bus_ctx.tlb_fast_hits;
+        console.tlb_slow_misses = console.tlb_slow_misses +% bus_ctx.tlb_slow_misses;
+        match bus_ctx.mem1_write_min_page <= bus_ctx.mem1_write_max_page {
+            true -> |ppc_cache|::invalidate_ppc_page_range(cache, bus_ctx.mem1_write_min_page, bus_ctx.mem1_write_max_page),
+            false -> {}
+        };
+        outcome
+    }
+
+    machine check_post_step_faults_q(
+        console: @mutable GameCubeConsole,
+        step_outcome: |fault|::StepDisposition
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition console.gx.desync_fault_pending {
+            true -> handle_gx_desync_q(console, step_outcome),
+            false -> inspect_cpu_outcome_q(console, step_outcome)
+        }
+    }
+
+    machine handle_gx_desync_q(
+        console: @mutable GameCubeConsole,
+        step_outcome: |fault|::StepDisposition
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.gx.desync_fault_pending = false;
+        let gx_fault: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(
+            console.master_cycle,
+            console.console_index,
+            |fault|::FaultDomain::GraphicsFifo,
+            |fault|::HardwareFaultKind::GraphicsFifoDesync,
+            console.cpu.pc,
+            0x0C00_8000u32,
+            console.cpu.msr,
+            console.gx.last_bad_opcode
+        );
+        console.last_fault = gx_fault;
+        let should_halt: bool8 = |fault|::should_halt_session(console.cpu.fault_policy, |fault|::FaultSeverity::FatalSiliconCrash);
+        transition should_halt {
+            true -> halt_for_gx_q(console, gx_fault),
+            false -> step_outcome
+        }
+    }
+
+    machine halt_for_gx_q(
+        console: @mutable GameCubeConsole,
+        gx_fault: |fault|::GuestHardwareFault
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.cpu.halted = true;
+        console.has_fatal_fault = true;
+        |fault|::StepDisposition::GuestHardwareCrash { fault: gx_fault }
+    }
+
+    machine inspect_cpu_outcome_q(
+        console: @mutable GameCubeConsole,
+        step_outcome: |fault|::StepDisposition
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition step_outcome {
+            |fault|::StepDisposition::GuestHardwareCrash { fault } -> record_cpu_crash_q(console, fault),
+            other -> other
+        }
+    }
+
+    machine record_cpu_crash_q(
+        console: @mutable GameCubeConsole,
+        fault: |fault|::GuestHardwareFault
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.last_fault = fault;
+        console.has_fatal_fault = true;
+        |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
+    }
+}
+
+// Execute up to `max_cycles` Gekko cycles using the SMC-guarded Tier 1
+// counted-loop superblock cache (`PpcExecutionCache`), falling back to Tier 0
+// cleanly at every I/O, interrupt, or non-lifted instruction boundary.
+public machine step_gamecube_cycles_with_cache(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8],
+    cache: @mutable |ppc_cache|::PpcExecutionCache,
+    max_cycles: u64
+) -> |fault|::StepDisposition
+    terminates by max_cycles
+    reaches none
+{
+    transition max_cycles > 0u64 {
+        false -> |fault|::StepDisposition::Completed,
+        true -> step_quantum(console, mem1, efb, ipl, cache, max_cycles)
+    }
+
+    machine step_quantum(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        remaining: u64
+    ) -> |fault|::StepDisposition
+        requires remaining in |core_domains|::NonZero
+        terminates by remaining
+        reaches none
+    {
+        let quantum: GameCubeQuantumResult = step_gamecube_quantum_with_cache(console, mem1, efb, ipl, cache, remaining);
+        let consumed: u64 = match quantum.cycles_executed > 0u64 {
+            true -> quantum.cycles_executed,
+            false -> 1u64
+        };
+        transition quantum.disposition {
+            |fault|::StepDisposition::Completed -> step_gamecube_cycles_with_cache(console, mem1, efb, ipl, cache, remaining - consumed),
+            other -> other
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Tier 2 Native Superblock Dispatch (`Tier 2 -> Tier 1 -> Tier 0`)
+// ---------------------------------------------------------------------------
+
+public data GameCubeTier2QuantumResult [copy] {
+    disposition: |fault|::StepDisposition;
+    cycles_executed: u64;
+    used_tier2: bool8;
+    used_tier1: bool8;
+}
+
+// Execute one quantum preferring a verified Tier 2 native superblock in
+// `tier2_table` (guarded by SMC `CodePageTracker` epoch, linear DBATs, MI
+// protection absence, and exact event-horizon budget), seamlessly falling back
+// to Tier 1 (`PpcExecutionCache`) and Tier 0 Gekko interpreter on any miss,
+// non-MEM1 access, or self-modifying write.
+public machine step_gamecube_quantum_with_tier2<HostContext, const Dispatch: |tier2_host|::Tier2Dispatch<HostContext>>(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8],
+    cache: @mutable |ppc_cache|::PpcExecutionCache,
+    tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+    host_context: @mutable HostContext,
+    max_cycles: u64
+) -> GameCubeTier2QuantumResult
+    ensures result.cycles_executed <= max_cycles
+    reaches none
+{
+    transition {
+        max_cycles == 0u64 ->
+            GameCubeTier2QuantumResult {
+                disposition: |fault|::StepDisposition::Completed,
+                cycles_executed: 0u64,
+                used_tier2: false,
+                used_tier1: false
+            },
+        console.cpu.halted ->
+            GameCubeTier2QuantumResult {
+                disposition: |fault|::StepDisposition::GuestHalted,
+                cycles_executed: 0u64,
+                used_tier2: false,
+                used_tier1: false
+            },
+        _ -> run_active_tier2_quantum(console, mem1, efb, ipl, cache, tier2_table, host_context, max_cycles)
+    }
+
+    machine run_active_tier2_quantum(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        host_context: @mutable HostContext,
+        max_cycles: u64
+    ) -> GameCubeTier2QuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        process_due_events(console, 32u64);
+        _ = |flipper_io|::sync_vi_to_cycle(@mutable console.io, console.master_cycle);
+        _ = |flipper_io|::sync_ai_to_cycle(@mutable console.io, console.master_cycle);
+
+        let ee_enabled: bool8 = |registers|::msr_ee_enabled(console.cpu.msr);
+        let irq_pending: bool8 = (|flipper_io|::pi_irq_pending(@console.io) || console.dec_irq_pending) && ee_enabled;
+        let di_pending: bool8 = console.io.di.dma_active || ((console.io.di.cr & |flipper_io|::DI_CR_TSTART) != 0u32);
+        let io_clear: bool8 = (!irq_pending) && (!di_pending) && (!console.dsp.ar_dma_pending) && (!console.gx.desync_fault_pending);
+        let safe_budget: u64 = match io_clear && (tier2_table.registered_count > 0u64) {
+            true -> compute_tier1_step_budget(@$console, max_cycles),
+            false -> 0u64
+        };
+        transition safe_budget > 0u64 {
+            false -> fallback_to_tier1_or_tier0(console, mem1, efb, ipl, cache, max_cycles),
+            true -> attempt_tier2(console, mem1, efb, ipl, cache, tier2_table, host_context, max_cycles, safe_budget)
+        }
+    }
+
+    machine attempt_tier2(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        host_context: @mutable HostContext,
+        max_cycles: u64,
+        safe_budget: u64
+    ) -> GameCubeTier2QuantumResult
+        requires max_cycles in |core_domains|::NonZero && safe_budget > 0u64 && safe_budget <= max_cycles
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        let prev_dec_msb: bool8 = (console.cpu.dec & 0x8000_0000u32) != 0u32;
+        let allow_mem_blocks: bool8 = !|flipper_io|::mi_has_active_protection(@console.io);
+        let tier2_res: |tier2_host|::PpcTier2StepResult = |tier2_host|::try_execute_ppc_tier2::<HostContext, Dispatch>(
+            @mutable console.cpu,
+            mem1,
+            cache,
+            tier2_table,
+            host_context,
+            safe_budget,
+            allow_mem_blocks
+        );
+        transition tier2_res {
+            |tier2_host|::PpcTier2StepResult::Fallback -> fallback_to_tier1_or_tier0(console, mem1, efb, ipl, cache, max_cycles),
+            |tier2_host|::PpcTier2StepResult::Executed { cycles_executed } -> finish_tier2_batch(console, prev_dec_msb, cycles_executed, max_cycles)
+        }
+    }
+
+    machine finish_tier2_batch(
+        console: @mutable GameCubeConsole,
+        prev_dec_msb: bool8,
+        cycles_executed: u64,
+        max_cycles: u64
+    ) -> GameCubeTier2QuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        let clamped_cycles: u64 = min_u64_horizon(cycles_executed, max_cycles);
+        let next_dec_msb: bool8 = (console.cpu.dec & 0x8000_0000u32) != 0u32;
+        let dec_crossed_zero: bool8 = (!prev_dec_msb) && next_dec_msb;
+        console.dec_irq_pending = match dec_crossed_zero {
+            true -> true,
+            false ->
+                match next_dec_msb {
+                    true -> console.dec_irq_pending,
+                    false -> false
+                }
+        };
+        console.master_cycle = console.cpu.total_cycles;
+        let last_step_cycle: u64 = match console.master_cycle > 0u64 {
+            true -> console.master_cycle - 1u64,
+            false -> 0u64
+        };
+        _ = |flipper_io|::sync_vi_to_cycle(@mutable console.io, last_step_cycle);
+        _ = |flipper_io|::sync_ai_to_cycle(@mutable console.io, last_step_cycle);
+        |dsp|::dsp_step_cycles(@mutable console.dsp, clamped_cycles);
+        |dsp|::dsp_step_audio_dma(@mutable console.dsp, @mutable console.io, (clamped_cycles & 0xFFFF_FFFFu64) as u32);
+        GameCubeTier2QuantumResult {
+            disposition: |fault|::StepDisposition::Completed,
+            cycles_executed: clamped_cycles,
+            used_tier2: true,
+            used_tier1: false
+        }
+    }
+
+    machine fallback_to_tier1_or_tier0(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        max_cycles: u64
+    ) -> GameCubeTier2QuantumResult
+        requires max_cycles in |core_domains|::NonZero
+        ensures result.cycles_executed <= max_cycles
+        reaches none
+    {
+        let lower_quantum: GameCubeQuantumResult = step_gamecube_quantum_with_cache(console, mem1, efb, ipl, cache, max_cycles);
+        GameCubeTier2QuantumResult {
+            disposition: lower_quantum.disposition,
+            cycles_executed: lower_quantum.cycles_executed,
+            used_tier2: false,
+            used_tier1: lower_quantum.used_tier1
+        }
+    }
+}
+
+// Execute up to `max_cycles` Gekko cycles with live Tier 2 native dispatch
+// (`Tier 2 -> Tier 1 -> Tier 0`), guaranteeing 100% bit-exact parity with
+// Tier 0 & Tier 1 across FPU/MEM1 loops, interrupts, and self-modifying writes.
+public machine step_gamecube_cycles_with_tier2<HostContext, const Dispatch: |tier2_host|::Tier2Dispatch<HostContext>>(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8],
+    cache: @mutable |ppc_cache|::PpcExecutionCache,
+    tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+    host_context: @mutable HostContext,
+    max_cycles: u64
+) -> |fault|::StepDisposition
+    terminates by max_cycles
+    reaches none
+{
+    transition max_cycles > 0u64 {
+        false -> |fault|::StepDisposition::Completed,
+        true -> step_quantum(console, mem1, efb, ipl, cache, tier2_table, host_context, max_cycles)
+    }
+
+    machine step_quantum(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        tier2_table: @mutable |ppc_cache|::PpcTier2Table,
+        host_context: @mutable HostContext,
+        remaining_cycles: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_cycles in |core_domains|::NonZero
+        terminates by remaining_cycles
+        reaches none
+    {
+        let quantum: GameCubeTier2QuantumResult = step_gamecube_quantum_with_tier2::<HostContext, Dispatch>(
+            console,
+            mem1,
+            efb,
+            ipl,
+            cache,
+            tier2_table,
+            host_context,
+            remaining_cycles
+        );
+        let consumed: u64 = match quantum.cycles_executed > 0u64 {
+            true -> quantum.cycles_executed,
+            false -> 1u64
+        };
+        transition quantum.disposition {
+            |fault|::StepDisposition::Completed -> step_gamecube_cycles_with_tier2::<HostContext,
+            Dispatch>(console, mem1, efb, ipl, cache, tier2_table, host_context, remaining_cycles - consumed), other -> other
+        }
+    }
+}
+
+// Flush any queued Flipper GX GP FIFO draw calls and EFB->XFB copy triggers
+// into caller-provided RGBX8888 EFB/XFB slices and optional 24-bit Z-buffer slice.
+public machine flush_gamecube_video(
+    console: @mutable GameCubeConsole,
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    xfb_out: @mutable [u32],
+    width: u32,
+    height: u32
+) -> |gx_rasterizer|::GxRasterStats
+    reaches none
+{
+    |gx_flush|::gx_flush_to_framebuffer(@mutable console.gx, efb_color, efb_z, xfb_out, width, height)
+}
+
+// Flush queued Flipper GX draw calls and `BP 0x52` EFB->XFB copy triggers
+// directly into `mem1` at each trigger's programmed `BP 0x4B` XFB physical
+// address encoded as authentic BT.601 YUYV 4:2:2 scanlines.
+public machine flush_gamecube_gx_to_mem1(
+    console: @mutable GameCubeConsole,
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    mem1: @mutable [u8],
+    efb_width: u32,
+    efb_height: u32
+) -> |gx_rasterizer|::GxRasterStats
+    reaches none
+{
+    |gx_flush|::gx_flush_to_mem1_xfb(@mutable console.gx, efb_color, efb_z, mem1, efb_width, efb_height)
+}
+
+// Step the GameCube console by one cycle and flush any completed GX draw calls
+// or EFB->XFB copy triggers into the caller's framebuffer slices.
+public machine step_gamecube_with_framebuffer(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8],
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    xfb_out: @mutable [u32],
+    width: u32,
+    height: u32
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let outcome: |fault|::StepDisposition = step_gamecube(console, mem1, efb, ipl);
+    _ = flush_gamecube_video(console, efb_color, efb_z, xfb_out, width, height);
+    outcome
+}
+
+// Run the GameCube console for up to `cycle_budget` steps while continuously
+// rasterizing GP FIFO commands into the caller's RGBX8888 framebuffer + Z-buffer.
+public machine run_gamecube_cycles_with_framebuffer(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8],
+    efb_color: @mutable [u32],
+    efb_z: @mutable [u32],
+    xfb_out: @mutable [u32],
+    width: u32,
+    height: u32,
+    cycle_budget: u64
+) -> |fault|::StepDisposition
+    terminates by cycle_budget
+    reaches none
+{
+    transition cycle_budget > 0u64 {
+        false -> |fault|::StepDisposition::Completed,
+        true -> step_once(console, mem1, efb, ipl, efb_color, efb_z, xfb_out, width, height, cycle_budget)
+    }
+
+    machine step_once(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        xfb_out: @mutable [u32],
+        width: u32,
+        height: u32,
+        remaining: u64
+    ) -> |fault|::StepDisposition
+        requires remaining in |core_domains|::NonZero
+        terminates by remaining
+        reaches none
+    {
+        let outcome: |fault|::StepDisposition = step_gamecube_with_framebuffer(console, mem1, efb, ipl, efb_color, efb_z, xfb_out, width, height);
+        transition outcome {
+            |fault|::StepDisposition::Completed ->
+                run_gamecube_cycles_with_framebuffer(console, mem1, efb, ipl, efb_color, efb_z, xfb_out, width, height, remaining - 1u64),
+            other -> other
+        }
+    }
+}
+
+// Poll for a pending DI command after stepping: services non-read commands
+// (`0x12` Inquiry, `0xE0` Request Error, `0xAB` Seek, `0xE1..0xE4` Audio/Motor)
+// immediately in pure `reaches none` mode and yields `DiscReadRequest::ReadSectors`
+// for live file-backed `0xA8` Read Disc Sectors streaming.
+public machine poll_pending_disc_read(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8]
+) -> |flipper_di|::DiscReadRequest
+    reaches none
+{
+    |flipper_io|::di_poll_or_service_non_read(@mutable console.io, mem1)
+}
+
+// Complete a file-backed `0xA8` Read Disc Sectors transfer after the host has
+// copied `bytes_transferred` bytes from the optical image into `mem1`.
+public machine complete_external_disc_read(
+    console: @mutable GameCubeConsole,
+    bytes_transferred: u32
+)
+    reaches none
+{
+    |flipper_io|::di_finish_external_read(@mutable console.io, bytes_transferred);
+}
+
+// Step the GameCube console by one cycle and service any pending Flipper DI
+// command or live disc sector DMA transfer directly from `disc_image` into `mem1`.
+public machine step_gamecube_with_disc(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8],
+    disc_image: @[u8],
+    scratch_start: u32,
+    scratch_end: u32
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let outcome: |fault|::StepDisposition = step_gamecube(console, mem1, efb, ipl);
+    _ = |flipper_io|::di_service_disc_dma(@mutable console.io, mem1, disc_image, scratch_start, scratch_end);
+    outcome
+}
+
+// Run the GameCube console for up to `cycle_budget` steps while servicing live
+// `DVDRead` / `Inquiry` / `RequestError` DI commands against `disc_image`.
+public machine run_gamecube_cycles_with_disc(
+    console: @mutable GameCubeConsole,
+    mem1: @mutable [u8],
+    efb: @mutable [u8],
+    ipl: @[u8],
+    disc_image: @[u8],
+    scratch_start: u32,
+    scratch_end: u32,
+    cycle_budget: u64
+) -> |fault|::StepDisposition
+    terminates by cycle_budget
+    reaches none
+{
+    transition cycle_budget > 0u64 {
+        false -> |fault|::StepDisposition::Completed,
+        true -> step_once(console, mem1, efb, ipl, disc_image, scratch_start, scratch_end, cycle_budget)
+    }
+
+    machine step_once(
+        console: @mutable GameCubeConsole,
+        mem1: @mutable [u8],
+        efb: @mutable [u8],
+        ipl: @[u8],
+        disc_image: @[u8],
+        scratch_start: u32,
+        scratch_end: u32,
+        remaining: u64
+    ) -> |fault|::StepDisposition
+        requires remaining in |core_domains|::NonZero
+        terminates by remaining
+        reaches none
+    {
+        let outcome: |fault|::StepDisposition = step_gamecube_with_disc(console, mem1, efb, ipl, disc_image, scratch_start, scratch_end);
+        transition outcome {
+            |fault|::StepDisposition::Completed ->
+                run_gamecube_cycles_with_disc(console, mem1, efb, ipl, disc_image, scratch_start, scratch_end, remaining - 1u64),
+            other -> other
+        }
+    }
+}

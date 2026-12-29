@@ -1,0 +1,983 @@
+// GameCube Hardware Glitch & Exact Silicon Fidelity Verification Suite.
+//
+// Proves that authentic Nintendo GameCube bad-behavior and glitch mechanics
+// emerge naturally from hardware fidelity without special-case hacks:
+//   1. `test_glitch_overlapping_xfb_and_uninit_mem1_corruption`:
+//      Overlapping EFB->XFB copies + tight stride + uninitialized MEM1 reads
+//      produce deterministic corrupted scanlines cleanly with 0 host crashes.
+//   2. `test_glitch_tmem_tlut_aliasing_corruption`:
+//      Overlapping 1 MiB Flipper TMEM `LOADTLUT`/`LOADBLOCK` regions produce
+//      silicon-accurate partial palette & preloaded-texel corruption.
+//   3. `test_glitch_efb_cpu_peek_poke_and_bbox`:
+//      Real Gekko CPU EFB Peek/Poke (`0xC800_0000` color / `0xC840_0000` Z),
+//      `PE_BBOX` (`0xCC00_1010..1016`), `RGBA6_Z24` 6-bit precision truncation,
+//      `3e21` 24-bit floating-point Z roundtrip, and `PE_ALPHA_READ`.
+//   4. `test_glitch_gather_pipe_partial_burst_and_gp_desync`:
+//      32-byte Gekko Store Gather Pipe (`0xCC00_8000`) partial-burst buffering,
+//      exact overflow remainder retention, and corrupt GP opcode desync.
+//   5. `test_glitch_smc_ace_buffer_overflow_payload_execution`:
+//      Guest writes new PowerPC ACE payload over MEM1, executes `dcbst` + `sync`
+//      + `icbi` + `isync`, invalidates `PpcExecutionCache`, and jumps into the
+//      payload with 100% Tier 0 == Tier 1 parity.
+//   6. `test_glitch_locked_cache_aliasing_and_open_bus`:
+//      Locked L1 Data Cache (`0xE000_0000`) 16 KiB wrap aliasing + unmapped
+//      physical bus reads returning deterministic open-bus / `UnmappedRead`.
+//   7. `test_glitch_dsp_lle_mac_loop_and_gx_indtex_copytex`:
+//      Real 16-bit Macronix DSP LLE (`BLOOPI` + 40-bit `MAC` + circular `AR`/`WR`
+//      + Accelerator ARAM read + mailbox), `INDTEX` bump perturbation, 16-stage
+//      TEV + swap table + fog, XF 8-light lighting + dual texcoord, and
+//      `GXCopyTex` (`BP 0x52` bit 14 == 0) EFB->MEM1 tiled roundtrip.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_ppc}/registers.omg;
+use console.omg;
+use dol_loader.omg;
+use dsp/dsp.omg;
+use dsp/lle.omg as dsp_lle;
+use gx/gx.omg as flipper_gx;
+use flipper_io.omg;
+use flipper/vi_ai.omg as flipper_vi_ai;
+use gx/memory/bp.omg as gx_bp;
+use gx/memory/efb.omg as gx_efb;
+use gx/memory/flush.omg as gx_flush;
+use gx/rasterizer.omg as gx_rasterizer;
+use gx/pipeline/tev.omg as gx_tev;
+use gx/pipeline/textures.omg as gx_textures;
+use gx/pipeline/xf.omg as gx_xf;
+use gx/pipeline/xf_light.omg as gx_xf_light;
+use memory_map.omg;
+use ppc_cache.omg;
+
+public trait StarletGameCubeGlitchTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine assert_true(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine make_bus_access(
+    address: u32,
+    width: |bus|::BusWidth,
+    is_write: bool8
+) -> |bus|::BusAccess
+    reaches none
+{
+    |bus|::BusAccess {
+        address: address,
+        width: width,
+        kind: match is_write {
+            true -> |bus|::BusAccessKind::DataWrite,
+            false -> |bus|::BusAccessKind::DataRead
+        },
+        privilege: |bus|::BusPrivilege::Supervisor,
+        sequential: false,
+        master_cycle: 1u64
+    }
+}
+
+machine write_be16_slice(
+    bytes: @mutable [u8],
+    offset: u64,
+    value: u16
+)
+    crashes? Trap
+{
+    let in_bounds: bool8 = (bytes.length >= 2u64) && (offset <= bytes.length - 2u64);
+    transition in_bounds {
+        true -> store_half(bytes, offset, value),
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+
+    machine store_half(
+        bytes: @mutable [u8],
+        offset: u64,
+        value: u16
+    )
+        requires bytes.length >= 2u64 && offset <= bytes.length - 2u64
+        reaches none
+    {
+        bytes[offset] = ((value >> 8u16) & 0xFFu16) as u8;
+        bytes[offset + 1u64] = (value & 0xFFu16) as u8;
+    }
+}
+
+machine write_be32_slice(
+    bytes: @mutable [u8],
+    offset: u64,
+    value: u32
+)
+    crashes? Trap
+{
+    let in_bounds: bool8 = (bytes.length >= 4u64) && (offset <= bytes.length - 4u64);
+    transition in_bounds {
+        true -> store_word(bytes, offset, value),
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+
+    machine store_word(
+        bytes: @mutable [u8],
+        offset: u64,
+        value: u32
+    )
+        requires bytes.length >= 4u64 && offset <= bytes.length - 4u64
+        reaches none
+    {
+        bytes[offset] = ((value >> 24u32) & 0xFFu32) as u8;
+        bytes[offset + 1u64] = ((value >> 16u32) & 0xFFu32) as u8;
+        bytes[offset + 2u64] = ((value >> 8u32) & 0xFFu32) as u8;
+        bytes[offset + 3u64] = (value & 0xFFu32) as u8;
+    }
+}
+
+machine read_be32_slice(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    crashes? Trap
+{
+    let in_bounds: bool8 = (bytes.length >= 4u64) && (offset <= bytes.length - 4u64);
+    transition in_bounds {
+        true -> load_word(bytes, offset),
+        false -> fail()
+    }
+
+    machine fail(
+    ) -> u32
+        crashes Trap
+    {
+        crash Trap;
+    }
+
+    machine load_word(
+        bytes: @[u8],
+        offset: u64
+    ) -> u32
+        requires bytes.length >= 4u64 && offset <= bytes.length - 4u64
+        reaches none
+    {
+        ((bytes[offset] as u32) <<% 24u32) | ((bytes[offset + 1u64] as u32) <<% 16u32) | ((bytes[offset + 2u64] as u32) <<% 8u32) | (bytes[offset + 3u64] as u32)
+    }
+}
+
+machine emit_bp_cmd(
+    gx: @mutable |flipper_gx|::FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    reg_id: u8,
+    val24: u32
+)
+    crashes? Trap
+{
+    let payload: u32 = ((reg_id as u32) <<% 24u32) | (val24 & 0x00FF_FFFFu32);
+    let r0: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_byte_with_mem1(gx, io, mem1, |flipper_gx|::GX_CMD_LOAD_BP_REG);
+    assert_true(!r0.desynced);
+    let r1: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_word_be_with_mem1(gx, io, mem1, payload);
+    assert_true(!r1.desynced);
+}
+
+machine emit_direct_s16_z24_vertex(
+    gx: @mutable |flipper_gx|::FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    pos_x: i32,
+    pos_y: i32,
+    depth_z24: u32,
+    color_rgbx: u32
+)
+    crashes? Trap
+{
+    let sx_u16: u16 = ((pos_x & 0xFFFFi32) as u32) as u16;
+    let sy_u16: u16 = ((pos_y & 0xFFFFi32) as u32) as u16;
+    let r0: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_half_be_with_mem1(gx, io, mem1, sx_u16);
+    let r1: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_half_be_with_mem1(gx, io, mem1, sy_u16);
+    let r2: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_word_be_with_mem1(gx, io, mem1, depth_z24 & |gx_tev|::GX_MAX_Z24);
+    let r3: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_word_be_with_mem1(gx, io, mem1, color_rgbx);
+    assert_true((!r0.desynced) && (!r1.desynced) && (!r2.desynced) && (!r3.desynced));
+}
+
+machine fill_uninit_pattern(
+    mem: @mutable [u8],
+    cursor: u64
+)
+    requires cursor <= mem.length
+    terminates by mem.length - cursor
+    reaches none
+{
+    transition cursor < mem.length {
+        false -> {},
+        true -> step_fill(mem, cursor)
+    }
+
+    machine step_fill(
+        mem: @mutable [u8],
+        cursor: u64
+    )
+        requires cursor < mem.length
+        terminates by mem.length - cursor
+        reaches none
+    {
+        let pat_byte: u8 = match (cursor & 3u64) {
+            0u64 -> 0xDEu8,
+            1u64 -> 0xADu8,
+            2u64 -> 0xBEu8,
+            _ -> 0xEFu8
+        };
+        mem[cursor] = pat_byte;
+        fill_uninit_pattern(mem, cursor + 1u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Glitch Test 1: Overlapping EFB->XFB Copy & Uninitialized MEM1 Corruption
+// ---------------------------------------------------------------------------
+machine test_glitch_overlapping_xfb_and_uninit_mem1_corruption()
+    satisfies StarletGameCubeGlitchTests::run
+{
+    mutable gx: |flipper_gx|::FlipperGx = |flipper_gx|::create_flipper_gx();
+    mutable io: |flipper_io|::FlipperIo = |flipper_io|::create_flipper_io();
+    mutable mem1: [u8; 4096];
+    mutable efb_color: [u32; 128];
+    mutable efb_z: [u32; 128];
+    mutable xfb_clean_rgb: [u8; 384];
+    mutable xfb_glitch_rgb: [u8; 384];
+
+    // Seed MEM1 with deterministic uninitialized memory pattern (`DE AD BE EF`).
+    fill_uninit_pattern(@mutable mem1[..], 0u64);
+    _ = |gx_efb|::efb_clear_buffers(@mutable efb_color[..], @mutable efb_z[..], 16u32, 8u32, 0xFF20_40FFu32, |gx_tev|::GX_MAX_Z24);
+
+    // Draw a bright green triangle covering the left half of the 16x8 EFB.
+    |flipper_gx|::gx_configure_vertex_format(@mutable gx, |gx_rasterizer|::GxVertexFormat::DirectS16Z24Rgba8);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_ZMODE, 0u32);
+    emit_bp_cmd(
+        @mutable gx,
+        @mutable io,
+        @mem1[..],
+        |gx_rasterizer|::BP_REG_TEV_COLOR_ENV_0,
+        |gx_rasterizer|::encode_tev_color_env(|gx_tev|::GX_CC_ZERO, |gx_tev|::GX_CC_ZERO, |gx_tev|::GX_CC_ZERO, |gx_tev|::GX_CC_RASC, false)
+    );
+    _ = |flipper_gx|::gx_ingest_byte_with_mem1(@mutable gx, @mutable io, @mem1[..], |flipper_gx|::GX_DRAW_TRIANGLES);
+    _ = |flipper_gx|::gx_ingest_half_be_with_mem1(@mutable gx, @mutable io, @mem1[..], 3u16);
+    emit_direct_s16_z24_vertex(@mutable gx, @mutable io, @mem1[..], 0i32, 0i32, 0x0010_0000u32, 0x10FF_20FFu32);
+    emit_direct_s16_z24_vertex(@mutable gx, @mutable io, @mem1[..], 9i32, 0i32, 0x0010_0000u32, 0x10FF_20FFu32);
+    emit_direct_s16_z24_vertex(@mutable gx, @mutable io, @mem1[..], 0i32, 7i32, 0x0010_0000u32, 0x10FF_20FFu32);
+
+    // Copy 1: Clean 16x8 EFB->XFB at MEM1 `0x0040` with normal stride `32` bytes (`BP 0x4D = 2`).
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_SRC_WH, (7u32 <<% 10u32) | 15u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_DST_ADDR, 0x0040u32 >> 5u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_DST_STRIDE, 2u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_EXECUTE, |gx_rasterizer|::BP_COPY_EXEC_TO_XFB);
+    _ = |gx_flush|::gx_flush_to_mem1_xfb(@mutable gx, @mutable efb_color[..], @mutable efb_z[..], @mutable mem1[..], 16u32, 8u32);
+    let clean_hash: u64 = |flipper_vi_ai|::convert_xfb_yuyv_to_rgb888_strided(@mem1[..], 0x0040u32, 16u32, 8u32, 32u32, @mutable xfb_clean_rgb[..]);
+
+    // Copy 2: Overlapping XFB at `0x0050` (mid-scanline!) with overlapping tight stride `16` (`BP 0x4D = 1`)
+    // so each row overwrites the tail of the prior row!
+    // Copy 3: OOB-straddling copy starting at `0x0F80` (near end of 4 KiB MEM1 slice) -> clamps cleanly without host crash!
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_DST_ADDR, 0x0060u32 >> 5u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_DST_STRIDE, 1u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_EXECUTE, |gx_rasterizer|::BP_COPY_EXEC_TO_XFB);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_DST_ADDR, 0x0F80u32 >> 5u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_DST_STRIDE, 2u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_EXECUTE, |gx_rasterizer|::BP_COPY_EXEC_TO_XFB);
+    _ = |gx_flush|::gx_flush_to_mem1_xfb(@mutable gx, @mutable efb_color[..], @mutable efb_z[..], @mutable mem1[..], 16u32, 8u32);
+
+    assert_true(gx.xfb_copies_completed == 3u64);
+    let glitch_hash: u64 = |flipper_vi_ai|::convert_xfb_yuyv_to_rgb888_strided(@mem1[..], 0x0040u32, 16u32, 8u32, 32u32, @mutable xfb_glitch_rgb[..]);
+    assert_true(clean_hash != 0u64);
+    assert_true(glitch_hash != 0u64);
+    // Overlapping copy deterministically corrupts scanlines relative to the clean XFB.
+    assert_true(glitch_hash != clean_hash);
+    // Uninitialized MEM1 bytes outside the written regions remain deterministic (`0xDEADBEEF`).
+    assert_true(read_be32_slice(@mem1[..], 0x0000u64) == 0xDEAD_BEEFu32);
+    assert_true(read_be32_slice(@mem1[..], 0x0400u64) == 0xDEAD_BEEFu32);
+    // Reading an XFB straight out of uninitialized MEM1 also produces deterministic corrupted pixels with 0 crashes.
+    let uninit_hash: u64 = |flipper_vi_ai|::convert_xfb_yuyv_to_rgb888_strided(@mem1[..], 0x0400u32, 16u32, 8u32, 32u32, @mutable xfb_glitch_rgb[..]);
+    assert_true(uninit_hash != 0u64);
+}
+
+// ---------------------------------------------------------------------------
+// Glitch Test 2: 1 MiB Flipper TMEM & TLUT Aliasing Corruption
+// ---------------------------------------------------------------------------
+machine test_glitch_tmem_tlut_aliasing_corruption()
+    satisfies StarletGameCubeGlitchTests::run
+{
+    mutable tex_state: |gx_textures|::GxTextureState = |gx_textures|::create_gx_texture_state();
+    mutable mem1: [u8; 4096];
+
+    // C4 4x4 texture at MEM1 `0x0100`:
+    //   Row 0 (pixels 0..3): palette index 0 (nibble 0x0)
+    //   Row 1 (pixels 0..3): palette index 10 (nibble 0xA)
+    mem1[0x0100u64] = 0x00u8;
+    mem1[0x0101u64] = 0x00u8;
+    mem1[0x0104u64] = 0xAAu8;
+    mem1[0x0105u64] = 0xAAu8;
+
+    // Palette A at MEM1 `0x0200` (16 RGB565 entries = 32 bytes): all bright RED (`0xF800`).
+    fill_palette_rgb565(@mutable mem1[..], 0x0200u64, 0xF800u16, 0u64);
+    // Palette B / texture data at MEM1 `0x0300` (32 bytes): all bright CYAN (`0x07FF`).
+    fill_palette_rgb565(@mutable mem1[..], 0x0300u64, 0x07FFu16, 0u64);
+
+    // Upload Palette A (`0x0200`) into TMEM `0x0000` (16 entries = 32 bytes -> TMEM `0x0000..0x001F`).
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x64u8, 0x0200u32 >> 5u32);
+    // LOADTLUT1: tmem_off[0..9] = 0, count[10..20] = 1 (1 * 16 entries = 32 bytes).
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x65u8, (1u32 <<% 10u32) | 0u32);
+
+    // Configure Map 0 as 4x4 `C4` (`GX_TF_C4 = 8`) pointing at MEM1 `0x0100`, TLUT at TMEM `0x0000` (`RGB565`).
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x80u8, 0u32);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x88u8, (|gx_textures|::GX_TF_C4 <<% 20u32) | (3u32 <<% 10u32) | 3u32);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x94u8, 0x0100u32 >> 5u32);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x98u8, (|gx_textures|::GX_TLUT_RGB565 <<% 10u32) | 0u32);
+
+    // Clean sample before aliasing: both row 0 (idx 0) and row 1 (idx 10) are bright RED.
+    let map_clean: |gx_textures|::GxTextureMap = |gx_textures|::gx_snapshot_texture_map(@tex_state, 0u32);
+    let clean_row0: u32 = |gx_textures|::gx_sample_texture_mem1(map_clean, @mem1[..], 0i32, 0i32);
+    let clean_row1: u32 = |gx_textures|::gx_sample_texture_mem1(map_clean, @mem1[..], 0i32, 16384i32);
+    assert_true(|gx_tev|::tev_unpack_red(clean_row0) >= 248u32);
+    assert_true(|gx_tev|::tev_unpack_blue(clean_row0) == 0u32);
+    assert_true(|gx_tev|::tev_unpack_red(clean_row1) >= 248u32);
+    assert_true(|gx_tev|::tev_unpack_blue(clean_row1) == 0u32);
+
+    // Test with C8 texture + 64-byte TLUT (`count = 2`, 32 entries = TMEM `0x0000..0x003F`) aliased at TMEM `0x0020` (`slot 1`)!
+    // C8 8x4 texture at MEM1 `0x0140`: row 0 = index 2 (TMEM byte 4), row 1 = index 20 (TMEM byte 40 >= 32 -> inside alias!).
+    mem1[0x0140u64] = 2u8;
+    mem1[0x0148u64] = 20u8;
+    fill_palette_rgb565(@mutable mem1[..], 0x0200u64, 0xF800u16, 0u64);
+    fill_palette_rgb565(@mutable mem1[..], 0x0220u64, 0xF800u16, 0u64);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x64u8, 0x0200u32 >> 5u32);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x65u8, (2u32 <<% 10u32) | 0u32);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x88u8, (|gx_textures|::GX_TF_C8 <<% 20u32) | (3u32 <<% 10u32) | 7u32);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x94u8, 0x0140u32 >> 5u32);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x98u8, (|gx_textures|::GX_TLUT_RGB565 <<% 10u32) | 0u32);
+
+    // Overwrite TMEM slot 1 (`0x0020..0x003F`, palette entries `16..31`) via `LOADBLOCK` (`BP 0x60..0x63`) from MEM1 `0x0300` (CYAN)!
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x60u8, 0x0300u32 >> 5u32);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x61u8, 1u32);
+    _ = |gx_textures|::gx_apply_texture_bp(@mutable tex_state, 0x63u8, 1u32);
+
+    assert_true(tex_state.tmem_alias_events >= 1u64);
+    let map_aliased: |gx_textures|::GxTextureMap = |gx_textures|::gx_snapshot_texture_map(@tex_state, 0u32);
+    // Entry 2 (TMEM byte `0x04` < `0x20`) stays RED!
+    let aliased_row0: u32 = |gx_textures|::gx_sample_texture_mem1(map_aliased, @mem1[..], 0i32, 0i32);
+    // Entry 20 (TMEM byte `0x28` inside `0x20..0x3F`) is corrupted to CYAN (`R=0, G>=248, B>=248`)!
+    let aliased_row1: u32 = |gx_textures|::gx_sample_texture_mem1(map_aliased, @mem1[..], 0i32, 16384i32);
+    assert_true(|gx_tev|::tev_unpack_red(aliased_row0) >= 248u32);
+    assert_true(|gx_tev|::tev_unpack_blue(aliased_row0) == 0u32);
+    assert_true(|gx_tev|::tev_unpack_red(aliased_row1) == 0u32);
+    assert_true(|gx_tev|::tev_unpack_green(aliased_row1) >= 248u32);
+    assert_true(|gx_tev|::tev_unpack_blue(aliased_row1) >= 248u32);
+
+    machine fill_palette_rgb565(
+        mem: @mutable [u8],
+        base: u64,
+        color565: u16,
+        entry_idx: u64
+    )
+        requires entry_idx <= 16u64
+        terminates by 16u64 - entry_idx
+        crashes? Trap
+    {
+        transition entry_idx < 16u64 {
+            false -> {},
+            true -> write_one(mem, base, color565, entry_idx)
+        }
+
+        machine write_one(
+            mem: @mutable [u8],
+            base: u64,
+            color565: u16,
+            entry_idx: u64
+        )
+            requires entry_idx < 16u64
+            terminates by 16u64 - entry_idx
+            crashes? Trap
+        {
+            write_be16_slice(mem, base +% (entry_idx *% 2u64), color565);
+            fill_palette_rgb565(mem, base, color565, entry_idx + 1u64);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Glitch Test 3: CPU EFB Peek/Poke (`0xC800_0000`), `PE_BBOX`, `RGBA6_Z24` & `3e21` Z
+// ---------------------------------------------------------------------------
+machine test_glitch_efb_cpu_peek_poke_and_bbox()
+    satisfies StarletGameCubeGlitchTests::run
+{
+    // 1) Verify authentic 24-bit floating-point Z (`3e21`) monotonicity and far-plane precision.
+    let enc_near: u32 = |gx_efb|::efb_encode_z24_3e21(0x0010_0000u32);
+    let enc_mid: u32 = |gx_efb|::efb_encode_z24_3e21(0x0090_0000u32);
+    let enc_far0: u32 = |gx_efb|::efb_encode_z24_3e21(0x00D0_1234u32);
+    let enc_far1: u32 = |gx_efb|::efb_encode_z24_3e21(0x00D0_1235u32);
+    assert_true((enc_near < enc_mid) && (enc_mid < enc_far0) && (enc_far0 < enc_far1));
+    assert_true(|gx_efb|::efb_decode_z24_3e21(enc_far0) == 0x00D0_1234u32);
+    assert_true(|gx_efb|::efb_decode_z24_3e21(enc_far1) == 0x00D0_1235u32);
+
+    // 2) Set up live console + `RGBA6_Z24` (`BP 0x43 = 1`) + float Z (`z_fmt = 1`, `PE_CONTROL = 0x09`).
+    mutable gc: |console|::GameCubeConsole = |console|::create_gamecube(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable mem1: [u8; 4096];
+    mutable efb_bytes: [u8; 256];
+    mutable ipl: [u8; 64];
+    mutable efb_color: [u32; 256];
+    mutable efb_z: [u32; 256];
+    mutable xfb_out: [u32; 256];
+    _ = |gx_efb|::efb_clear_buffers(@mutable efb_color[..], @mutable efb_z[..], 16u32, 16u32, 0x0000_00FFu32, |gx_tev|::GX_MAX_Z24);
+
+    |flipper_gx|::gx_configure_vertex_format(@mutable gc.gx, |gx_rasterizer|::GxVertexFormat::DirectS16Z24Rgba8);
+    emit_bp_cmd(@mutable gc.gx, @mutable gc.io, @mem1[..], |gx_rasterizer|::BP_REG_PE_CONTROL, 0x0000_0009u32);
+    emit_bp_cmd(@mutable gc.gx, @mutable gc.io, @mem1[..], |gx_rasterizer|::BP_REG_ZMODE, |gx_rasterizer|::encode_zmode(true, |gx_tev|::GX_ZCOMP_LEQUAL, true));
+    emit_bp_cmd(
+        @mutable gc.gx,
+        @mutable gc.io,
+        @mem1[..],
+        |gx_rasterizer|::BP_REG_TEV_COLOR_ENV_0,
+        |gx_rasterizer|::encode_tev_color_env(|gx_tev|::GX_CC_ZERO, |gx_tev|::GX_CC_ZERO, |gx_tev|::GX_CC_ZERO, |gx_tev|::GX_CC_RASC, false)
+    );
+
+    // Render triangle spanning x in [4..10], y in [2..8] with non-6-bit-aligned color `0xF1_B1_71_FD` and depth `0x00D0_1234`.
+    _ = |flipper_gx|::gx_ingest_byte_with_mem1(@mutable gc.gx, @mutable gc.io, @mem1[..], |flipper_gx|::GX_DRAW_TRIANGLES);
+    _ = |flipper_gx|::gx_ingest_half_be_with_mem1(@mutable gc.gx, @mutable gc.io, @mem1[..], 3u16);
+    emit_direct_s16_z24_vertex(@mutable gc.gx, @mutable gc.io, @mem1[..], 4i32, 2i32, 0x00D0_1234u32, 0xF1B1_71FDu32);
+    emit_direct_s16_z24_vertex(@mutable gc.gx, @mutable gc.io, @mem1[..], 10i32, 2i32, 0x00D0_1234u32, 0xF1B1_71FDu32);
+    emit_direct_s16_z24_vertex(@mutable gc.gx, @mutable gc.io, @mem1[..], 4i32, 8i32, 0x00D0_1234u32, 0xF1B1_71FDu32);
+
+    let stats: |gx_rasterizer|::GxRasterStats = |gx_flush|::gx_flush_to_framebuffer(
+        @mutable gc.gx,
+        @mutable efb_color[..],
+        @mutable efb_z[..],
+        @mutable xfb_out[..],
+        16u32,
+        16u32
+    );
+    assert_true(stats.pixels_written > 0u64);
+
+    // 3) Verify Hardware Bounding Box (`PE_BBOX`, `0xCC00_1010..1016` -> PE offsets `0x10..0x16`).
+    assert_true(|flipper_gx|::pe_read16(@gc.gx, 0x10u32) == 4u16);
+    assert_true(|flipper_gx|::pe_read16(@gc.gx, 0x12u32) == 10u16);
+    assert_true(|flipper_gx|::pe_read16(@gc.gx, 0x14u32) == 2u16);
+    assert_true(|flipper_gx|::pe_read16(@gc.gx, 0x16u32) == 8u16);
+
+    // 4) Verify `RGBA6_Z24` exact 6-bit precision truncation at `(5, 3)`:
+    //    `0xF1 >> 2 = 0x3C -> (0x3C << 2) | (0x3C >> 4) = 0xF3`!
+    //    `0xB1 >> 2 = 0x2C -> 0xB2`, `0x71 >> 2 = 0x1C -> 0x71`, `0xFD >> 2 = 0x3F -> 0xFF`.
+    let expected_rgbx: u32 = 0xF3B2_71FFu32;
+    let px_idx: u64 = (3u64 *% 16u64) +% 5u64;
+    assert_true(efb_color[px_idx] == expected_rgbx);
+    assert_true(efb_z[px_idx] == 0x00D0_1234u32);
+
+    // 5) Real Gekko CPU EFB Peek & Poke via `GameCubeBusContext` (`0x0800_0000` Color & `0x0840_0000` Z)!
+    mutable bus_ctx: |memory_map|::GameCubeBusContext = |memory_map|::GameCubeBusContext {
+        io: @mutable gc.io,
+        gx: @mutable gc.gx,
+        dsp: @mutable gc.dsp,
+        tlb: @mutable gc.tlb,
+        locked_cache: @mutable gc.locked_cache[..],
+        mem1: @mutable mem1[..],
+        efb: @mutable efb_bytes[..],
+        ipl: @ipl[..],
+        tlb_fast_hits: 0u64,
+        tlb_slow_misses: 0u64,
+        mem1_write_min_page: 0xFFFF_FFFFu32,
+        mem1_write_max_page: 0u32
+    };
+    let color_addr_5_3: u32 = |memory_map|::PHYS_EFB_BASE | (3u32 <<% 12u32) | (5u32 <<% 2u32);
+    let depth_addr_5_3: u32 = |memory_map|::PHYS_EFB_BASE | |gx_efb|::GX_EFB_Z_WINDOW_BIT | (3u32 <<% 12u32) | (5u32 <<% 2u32);
+    let peek_col: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(@mutable bus_ctx, make_bus_access(color_addr_5_3, |bus|::BusWidth::Word32, false));
+    let peek_z: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(@mutable bus_ctx, make_bus_access(depth_addr_5_3, |bus|::BusWidth::Word32, false));
+    assert_true(peek_col.fault_kind == |fault|::HardwareFaultKind::None);
+    assert_true(peek_z.fault_kind == |fault|::HardwareFaultKind::None);
+    // Flipper EFB Color Peek returns ARGB (`0xFF_F3_B2_71`).
+    assert_true(peek_col.value == 0xFFF3_B271u32);
+    assert_true(peek_z.value == 0x00D0_1234u32);
+
+    // Check `PE_ALPHA_READ` (`0x0C00_1008`): mode 0 forces alpha = `0x00` on CPU color peek!
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_1008u32, |bus|::BusWidth::Halfword16, true), 0x0000u32);
+    let peek_zero_alpha: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(
+        @mutable bus_ctx,
+        make_bus_access(color_addr_5_3, |bus|::BusWidth::Word32, false)
+    );
+    assert_true(peek_zero_alpha.value == 0x00F3_B271u32);
+    // Mode 2 forces alpha = `0xFF`.
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_1008u32, |bus|::BusWidth::Halfword16, true), 0x0002u32);
+
+    // CPU EFB Poke Color + Depth at `(1, 1)` -> flush -> observe in live EFB slices & subsequent peek!
+    let poke_col_addr: u32 = |memory_map|::PHYS_EFB_BASE | (1u32 <<% 12u32) | (1u32 <<% 2u32);
+    let poke_z_addr: u32 = |memory_map|::PHYS_EFB_BASE | |gx_efb|::GX_EFB_Z_WINDOW_BIT | (1u32 <<% 12u32) | (1u32 <<% 2u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(poke_col_addr, |bus|::BusWidth::Word32, true), 0xFF40_80C0u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(poke_z_addr, |bus|::BusWidth::Word32, true), 0x00C5_4321u32);
+    let poke_read_col: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(@mutable bus_ctx, make_bus_access(poke_col_addr, |bus|::BusWidth::Word32, false));
+    let poke_read_z: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(@mutable bus_ctx, make_bus_access(poke_z_addr, |bus|::BusWidth::Word32, false));
+    assert_true(poke_read_col.value == 0xFF41_82C3u32);
+    assert_true(poke_read_z.value == 0x00C5_4321u32);
+
+    _ = |gx_flush|::gx_flush_to_framebuffer(@mutable gc.gx, @mutable efb_color[..], @mutable efb_z[..], @mutable xfb_out[..], 16u32, 16u32);
+    assert_true(efb_color[17u64] == 0x4182_C3FFu32);
+    assert_true(efb_z[17u64] == 0x00C5_4321u32);
+}
+
+// ---------------------------------------------------------------------------
+// Glitch Test 4: 32-Byte Gekko Store Gather Pipe Partial Burst & GP Desync
+// ---------------------------------------------------------------------------
+machine test_glitch_gather_pipe_partial_burst_and_gp_desync()
+    satisfies StarletGameCubeGlitchTests::run
+{
+    mutable gc: |console|::GameCubeConsole = |console|::create_gamecube(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable mem1: [u8; 512];
+    mutable efb_bytes: [u8; 64];
+    mutable ipl: [u8; 64];
+
+    // Enable Gekko Store Gather Pipe (`HID2[WPE] = 0x4000_0000`).
+    gc.cpu.hid2 = 0x4000_0000u32;
+    |flipper_gx|::gx_set_gather_pipe_enabled(@mutable gc.gx, true);
+
+    mutable bus_ctx: |memory_map|::GameCubeBusContext = |memory_map|::GameCubeBusContext {
+        io: @mutable gc.io,
+        gx: @mutable gc.gx,
+        dsp: @mutable gc.dsp,
+        tlb: @mutable gc.tlb,
+        locked_cache: @mutable gc.locked_cache[..],
+        mem1: @mutable mem1[..],
+        efb: @mutable efb_bytes[..],
+        ipl: @ipl[..],
+        tlb_fast_hits: 0u64,
+        tlb_slow_misses: 0u64,
+        mem1_write_min_page: 0xFFFF_FFFFu32,
+        mem1_write_max_page: 0u32
+    };
+
+    // 1) Write 29 bytes (< 32 bytes): 3 NOPs + BP 0x47 (PE_TOKEN_ID = 0x1234) + 21 NOPs.
+    //    `0x00, 0x00, 0x00, 0x61`, `0x47, 0x00, 0x12, 0x34`, then 5x u32 + 1x u8 = 29 bytes!
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0061u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x4700_1234u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Byte8, true), 0x00u32);
+    // Partial writes (< 32 bytes) MUST buffer without prematurely draining!
+    assert_true(bus_ctx.gx.gather_pipe_len == 29u32);
+    assert_true(bus_ctx.gx.gather_pipe_bursts_flushed == 0u64);
+    assert_true(bus_ctx.gx.commands_executed == 0u64);
+    assert_true(bus_ctx.gx.pe.token == 0u16);
+
+    // 2) Single 4-byte write crosses the 32-byte boundary (29 + 4 = 33 bytes):
+    //    First 3 bytes (`0x00, 0x00, 0x00`) complete burst 1 and flush 32 bytes;
+    //    4th byte (`0x55`) overflows into `gather_pipe_buf[0]` with `gather_pipe_len == 1`!
+    let overflow_res: |bus|::BusWriteResult = |memory_map|::GameCubeBus::write(
+        @mutable bus_ctx,
+        make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true),
+        0x0000_0055u32
+    );
+    assert_true(overflow_res.fault_kind == |fault|::HardwareFaultKind::None);
+    assert_true(bus_ctx.gx.gather_pipe_bursts_flushed == 1u64);
+    assert_true(bus_ctx.gx.gather_pipe_len == 1u32);
+    assert_true(bus_ctx.gx.pe.token == 0x1234u16);
+    assert_true(!bus_ctx.gx.fifo_desync_detected);
+
+    // 3) Write 31 more bytes (7x u32 + 1x u16 + 1x u8) to flush burst 2 starting with corrupt opcode `0x55`!
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Word32, true), 0x0000_0000u32);
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Halfword16, true), 0x0000u32);
+    let desync_res: |bus|::BusWriteResult = |memory_map|::GameCubeBus::write(
+        @mutable bus_ctx,
+        make_bus_access(0x0C00_8000u32, |bus|::BusWidth::Byte8, true),
+        0x00u32
+    );
+    assert_true(desync_res.fault_kind == |fault|::HardwareFaultKind::None);
+    assert_true(gc.gx.gather_pipe_bursts_flushed == 2u64);
+    assert_true(gc.gx.gather_pipe_len == 0u32);
+    assert_true(gc.gx.fifo_desync_detected);
+    assert_true(gc.gx.desync_fault_pending);
+    assert_true(gc.gx.last_bad_opcode == 0x55u32);
+    assert_true(gc.gx.illegal_command_count >= 1u64);
+}
+
+data AceBufs {
+    mem1: [u8; 4096];
+    efb: [u8; 64];
+    ipl: [u8; 64];
+}
+
+// ---------------------------------------------------------------------------
+// Glitch Test 5: Guest SMC / Arbitrary Code Execution (ACE) Buffer-Overflow Payload
+// ---------------------------------------------------------------------------
+machine test_glitch_smc_ace_buffer_overflow_payload_execution()
+    satisfies StarletGameCubeGlitchTests::run
+{
+    mutable gc_tier0: |console|::GameCubeConsole = |console|::create_gamecube(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable gc_tier1: |console|::GameCubeConsole = |console|::create_gamecube(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable bufs_t0: AceBufs = AceBufs { .. };
+    mutable bufs_t1: AceBufs = AceBufs { .. };
+    mutable cache: |ppc_cache|::PpcExecutionCache = |ppc_cache|::create_ppc_execution_cache();
+
+    // Configure both consoles identically at `0x8000_0100` (real-mode / direct 0x8000_0000 map).
+    // Registers hold the 4-instruction ACE payload words to inject at `r10 = 0x8000_0200`:
+    //   r20 = `lis r3, 0xCAFE`        (0x3C60_CAFE)
+    //   r21 = `ori r3, r3, 0xBABE`    (0x6063_BABE)
+    //   r22 = `addi r4, r4, 7`        (0x3884_0007)
+    //   r23 = `blr`                   (0x4E80_0020)
+    seed_ace_cpu(@mutable gc_tier0);
+    seed_ace_cpu(@mutable gc_tier1);
+    seed_ace_mem(@mutable bufs_t0.mem1[..]);
+    seed_ace_mem(@mutable bufs_t1.mem1[..]);
+
+    // Step 22 cycles:
+    //   1. `bl 0x8000_0200` (1) -> original counted loop: 4x (`addi r3, r3, 1`; `bdnz -4`) = 8 + `blr` (1) -> lifted & cached in Tier 1!
+    //   2. 4x `stw` overwrite `0x8000_0200..0x8000_020C` with brand-new ACE payload (4)
+    //   3. `dcbst r0, r10` (1), `sync` (1), `icbi r0, r10` (1), `isync` (1)
+    //   4. `bl 0x8000_0200` (1) -> jumps into newly written ACE payload:
+    //      `lis r3, 0xCAFE` (1), `ori r3, r3, 0xBABE` (1), `addi r4, r4, 7` (1), `blr` (1)!
+    //   Total = 1 + 8 + 1 + 4 + 4 + 1 + 4 = 23 cycles!
+    let res_t0: |fault|::StepDisposition = |console|::run_gamecube_cycles(
+        @mutable gc_tier0,
+        @mutable bufs_t0.mem1[..],
+        @mutable bufs_t0.efb[..],
+        @bufs_t0.ipl[..],
+        23u64
+    );
+    let res_t1: |fault|::StepDisposition = |console|::step_gamecube_cycles_with_cache(
+        @mutable gc_tier1,
+        @mutable bufs_t1.mem1[..],
+        @mutable bufs_t1.efb[..],
+        @bufs_t1.ipl[..],
+        @mutable cache,
+        23u64
+    );
+
+    assert_true(res_t0 in |fault|::StepDisposition::Completed);
+    assert_true(res_t1 in |fault|::StepDisposition::Completed);
+    assert_true(cache.blocks_lifted >= 1u64);
+    assert_true(cache.smc_invalidations >= 1u64);
+    assert_true(|registers|::read_gpr(@gc_tier0.cpu, 3u32) == 0xCAFE_BABEu32);
+    assert_true(|registers|::read_gpr(@gc_tier0.cpu, 4u32) == 7u32);
+    assert_true(|registers|::read_gpr(@gc_tier1.cpu, 3u32) == 0xCAFE_BABEu32);
+    assert_true(|registers|::read_gpr(@gc_tier1.cpu, 4u32) == 7u32);
+    assert_true(gc_tier0.cpu.pc == gc_tier1.cpu.pc);
+    assert_true(gc_tier0.cpu.lr == gc_tier1.cpu.lr);
+    assert_true(gc_tier0.cpu.total_cycles == gc_tier1.cpu.total_cycles);
+    assert_gprs_match(@gc_tier0, @gc_tier1, 0u32);
+
+    machine seed_ace_cpu(
+        gc: @mutable |console|::GameCubeConsole
+    )
+        reaches none
+    {
+        let msr_val: u32 = |registers|::MSR_IR | |registers|::MSR_DR;
+        |console|::reset_gamecube(gc, 0x8000_0100u32, msr_val);
+        let bat0: |registers|::BatRegister = |registers|::BatRegister {
+            upper: |dol_loader|::GC_BAT0_UPPER,
+            lower: |dol_loader|::GC_BAT0_LOWER
+        };
+        gc.cpu.ibat[0u64] = bat0;
+        gc.cpu.dbat[0u64] = bat0;
+        gc.cpu.ctr = 4u32;
+        |registers|::write_gpr(@mutable gc.cpu, 10u32, 0x8000_0200u32);
+        |registers|::write_gpr(@mutable gc.cpu, 20u32, 0x3C60_CAFEu32);
+        |registers|::write_gpr(@mutable gc.cpu, 21u32, 0x6063_BABEu32);
+        |registers|::write_gpr(@mutable gc.cpu, 22u32, 0x3884_0007u32);
+        |registers|::write_gpr(@mutable gc.cpu, 23u32, 0x4E80_0020u32);
+    }
+
+    machine seed_ace_mem(
+        mem1: @mutable [u8]
+    )
+        crashes? Trap
+    {
+        // Main driver at `0x8000_0100`:
+        write_be32_slice(mem1, 0x0100u64, 0x4800_0101u32); // bl +0x100 -> 0x8000_0200
+        write_be32_slice(mem1, 0x0104u64, 0x928A_0000u32); // stw r20, 0(r10)
+        write_be32_slice(mem1, 0x0108u64, 0x92AA_0004u32); // stw r21, 4(r10)
+        write_be32_slice(mem1, 0x010Cu64, 0x92CA_0008u32); // stw r22, 8(r10)
+        write_be32_slice(mem1, 0x0110u64, 0x92EA_000Cu32); // stw r23, 12(r10)
+        write_be32_slice(mem1, 0x0114u64, 0x7C00_506Cu32); // dcbst r0, r10
+        write_be32_slice(mem1, 0x0118u64, 0x7C00_04ACu32); // sync
+        write_be32_slice(mem1, 0x011Cu64, 0x7C00_57ACu32); // icbi r0, r10
+        write_be32_slice(mem1, 0x0120u64, 0x4C00_012Cu32); // isync
+        write_be32_slice(mem1, 0x0124u64, 0x4800_00DDu32); // bl +0xDC -> 0x8000_0200
+        write_be32_slice(mem1, 0x0128u64, 0x6000_0000u32); // nop
+        // Initial benign counted-loop function at `0x8000_0200` (gets lifted to Tier 1, then overwritten by ACE payload):
+        write_be32_slice(mem1, 0x0200u64, 0x3863_0001u32); // addi r3, r3, 1
+        write_be32_slice(mem1, 0x0204u64, 0x4200_FFFCu32); // bdnz -4
+        write_be32_slice(mem1, 0x0208u64, 0x4E80_0020u32); // blr
+    }
+
+    machine assert_gprs_match(
+        left: @|console|::GameCubeConsole,
+        right: @|console|::GameCubeConsole,
+        reg_idx: u32
+    )
+        requires reg_idx <= 32u32
+        terminates by 32u32 - reg_idx
+        crashes? Trap
+    {
+        transition reg_idx < 32u32 {
+            false -> {},
+            true -> check_one(left, right, reg_idx)
+        }
+
+        machine check_one(
+            left: @|console|::GameCubeConsole,
+            right: @|console|::GameCubeConsole,
+            reg_idx: u32
+        )
+            requires reg_idx < 32u32
+            terminates by 32u32 - reg_idx
+            crashes? Trap
+        {
+            assert_true(|registers|::read_gpr(@left.cpu, reg_idx) == |registers|::read_gpr(@right.cpu, reg_idx));
+            assert_gprs_match(left, right, reg_idx + 1u32);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Glitch Test 6: Locked L1 Data Cache (`0xE000_0000`) 16 KiB Aliasing & Open Bus
+// ---------------------------------------------------------------------------
+machine test_glitch_locked_cache_aliasing_and_open_bus()
+    satisfies StarletGameCubeGlitchTests::run
+{
+    mutable gc: |console|::GameCubeConsole = |console|::create_gamecube(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable mem1: [u8; 512];
+    mutable efb_bytes: [u8; 64];
+    mutable ipl: [u8; 64];
+
+    mutable bus_ctx: |memory_map|::GameCubeBusContext = |memory_map|::GameCubeBusContext {
+        io: @mutable gc.io,
+        gx: @mutable gc.gx,
+        dsp: @mutable gc.dsp,
+        tlb: @mutable gc.tlb,
+        locked_cache: @mutable gc.locked_cache[..],
+        mem1: @mutable mem1[..],
+        efb: @mutable efb_bytes[..],
+        ipl: @ipl[..],
+        tlb_fast_hits: 0u64,
+        tlb_slow_misses: 0u64,
+        mem1_write_min_page: 0xFFFF_FFFFu32,
+        mem1_write_max_page: 0u32
+    };
+
+    // 1) Locked L1 Data Cache (`0xE000_0000`) 16 KiB wrap aliasing (`0x0020`, `0x4020`, `0x8020`, `0xC020`).
+    let w0: |bus|::BusWriteResult = |memory_map|::GameCubeBus::write(
+        @mutable bus_ctx,
+        make_bus_access(0xE000_0020u32, |bus|::BusWidth::Word32, true),
+        0x1234_5678u32
+    );
+    assert_true(w0.fault_kind == |fault|::HardwareFaultKind::None);
+    let r_alias1: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(@mutable bus_ctx, make_bus_access(0xE000_4020u32, |bus|::BusWidth::Word32, false));
+    let r_alias2: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(@mutable bus_ctx, make_bus_access(0xE001_C020u32, |bus|::BusWidth::Word32, false));
+    assert_true((r_alias1.fault_kind == |fault|::HardwareFaultKind::None) && (r_alias1.value == 0x1234_5678u32));
+    assert_true((r_alias2.fault_kind == |fault|::HardwareFaultKind::None) && (r_alias2.value == 0x1234_5678u32));
+
+    // Overwrite via upper alias -> base reflects the aliased write immediately.
+    _ = |memory_map|::GameCubeBus::write(@mutable bus_ctx, make_bus_access(0xE000_C020u32, |bus|::BusWidth::Word32, true), 0x9ABC_DEF0u32);
+    let r_base: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(@mutable bus_ctx, make_bus_access(0xE000_0020u32, |bus|::BusWidth::Word32, false));
+    assert_true((r_base.fault_kind == |fault|::HardwareFaultKind::None) && (r_base.value == 0x9ABC_DEF0u32));
+
+    // 2) Unmapped physical bus reads & writes produce deterministic `UnmappedRead`/`UnmappedWrite` with 0 crashes.
+    let ob_read0: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(@mutable bus_ctx, make_bus_access(0x1000_0000u32, |bus|::BusWidth::Word32, false));
+    let ob_read1: |bus|::BusReadResult = |memory_map|::GameCubeBus::read(@mutable bus_ctx, make_bus_access(0x0A00_1234u32, |bus|::BusWidth::Word32, false));
+    let ob_write: |bus|::BusWriteResult = |memory_map|::GameCubeBus::write(
+        @mutable bus_ctx,
+        make_bus_access(0x1000_0000u32, |bus|::BusWidth::Word32, true),
+        0xDEAD_C0DEu32
+    );
+    assert_true((ob_read0.fault_kind == |fault|::HardwareFaultKind::UnmappedRead) && (ob_read0.value == 0u32));
+    assert_true((ob_read1.fault_kind == |fault|::HardwareFaultKind::UnmappedRead) && (ob_read1.value == 0u32));
+    assert_true(ob_write.fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
+}
+
+// ---------------------------------------------------------------------------
+// Glitch Test 7: 16-bit Macronix DSP LLE (`BLOOPI` + `MAC` + Accelerator)
+//                + `INDTEX` Bump Perturbation + XF Lighting + `GXCopyTex`
+// ---------------------------------------------------------------------------
+machine test_glitch_dsp_lle_mac_loop_and_gx_indtex_copytex()
+    satisfies StarletGameCubeGlitchTests::run
+{
+    // ---- Part A: Real 16-bit Macronix DSP LLE (`BLOOPI`, circular `AR`/`WR`, 40-bit `MAC`, ARAM Accelerator, Mailbox) ----
+    mutable dsp_state: |dsp|::DspState = |dsp|::create_dsp_state();
+    mutable aram: [u8; 64];
+    // ARAM 16-bit samples at word indices 0..3: `[3, 5, 7, 11]`.
+    write_be16_slice(@mutable aram[..], 0u64, 3u16);
+    write_be16_slice(@mutable aram[..], 2u64, 5u16);
+    write_be16_slice(@mutable aram[..], 4u64, 7u16);
+    write_be16_slice(@mutable aram[..], 6u64, 11u16);
+
+    // DRAM circular weights at `0x0000..0x0001`: `[10, 20]`, wrapped by `WR0 = 1` (modulus 2 -> 10, 20, 10, 20!).
+    let dram_words: [u16; 3] = [10u16, 20u16, 999u16];
+    _ = |dsp|::dsp_load_dram(@mutable dsp_state, 0u16, @dram_words[..]);
+
+    // Assemble Macronix DSP LLE program at IRAM `0x0000..`:
+    //   0x00: LRI SR, DSP_SR_AM_INT_MUL (integer 16x16->40 MAC)
+    //   0x02: LRI AR0, 0x0000
+    //   0x04: LRI WR0, 0x0001           (2-word circular buffer)
+    //   0x06: LRI AX0.L, 0x0003         (ACEA_LO = 3)
+    //   0x08: SR  @0xFFD7, AX0.L        (ACEA = 3)
+    //   0x0A: CLR AC0
+    //   0x0B: BLOOPI #4, 0x0010         (body = 0x0D..0x10, 4 iterations!)
+    //   0x0D: LRRI AX0.H, @AR0          (loads circular DRAM[0], DRAM[1], DRAM[0], DRAM[1]!)
+    //   0x0E: LR   AX1.H, @0xFFDD       (Accelerator ARAM read: 3, 5, 7, 11!)
+    //   0x10: MAC  AX0.H, AX1.H, AC0    (AC0 += 10*3 + 20*5 + 10*7 + 20*11 = 420!)
+    //   0x11: SR   @0xFFFD, AC0.L       (Send low 16 bits = 420 to DSP->CPU mailbox!)
+    //   0x13: HALT
+    let iram_words: [u16; 20] = [
+        |dsp_lle|::DSP_OP_LRI_BASE | (|dsp_lle|::DSP_REG_SR as u16),
+        |dsp_lle|::DSP_SR_AM_INT_MUL,
+        |dsp_lle|::DSP_OP_LRI_BASE | (|dsp_lle|::DSP_REG_AR0 as u16),
+        0x0000u16,
+        |dsp_lle|::DSP_OP_LRI_BASE | (|dsp_lle|::DSP_REG_WR0 as u16),
+        0x0001u16,
+        |dsp_lle|::DSP_OP_LRI_BASE | (|dsp_lle|::DSP_REG_AX0_L as u16),
+        0x0003u16,
+        |dsp_lle|::DSP_OP_SR_BASE | (|dsp_lle|::DSP_REG_AX0_L as u16),
+        0xFFD7u16,
+        |dsp_lle|::DSP_OP_CLR_AC0,
+        |dsp_lle|::DSP_OP_BLOOPI_BASE | 4u16,
+        0x0010u16,
+        |dsp_lle|::DSP_OP_LRRI_BASE | (|dsp_lle|::DSP_REG_AX0_H as u16),
+        |dsp_lle|::DSP_OP_LR_BASE | (|dsp_lle|::DSP_REG_AX1_H as u16),
+        0xFFDDu16,
+        |dsp_lle|::DSP_OP_MAC_BASE | 0x0600u16,
+        |dsp_lle|::DSP_OP_SR_BASE | (|dsp_lle|::DSP_REG_AC0_L as u16),
+        0xFFFDu16,
+        |dsp_lle|::DSP_OP_HALT
+    ];
+    _ = |dsp|::dsp_load_iram(@mutable dsp_state, 0u16, @iram_words[..]);
+
+    dsp_state.core.pc = 0x0000u16;
+    dsp_state.core.halted = false;
+    dsp_state.csr = dsp_state.csr & (|dsp|::DSP_CSR_HALT ^ 0xFFFFu16);
+    |dsp|::dsp_step_cycles_with_aram(@mutable dsp_state, @aram[..], 40u64);
+
+    assert_true(dsp_state.core.halted);
+    assert_true(dsp_state.core.ac0 == 420u64);
+    assert_true(dsp_state.core.ar[0u64] == 0u16);
+    assert_true((dsp_state.core.st0_depth == 0u8) && (dsp_state.core.st2_depth == 0u8) && (dsp_state.core.st3_depth == 0u8));
+    assert_true((dsp_state.dsp_to_cpu_mail & 0xFFFFu32) == 420u32);
+    assert_true(dsp_state.dsp_to_cpu_pending);
+
+    // ---- Part B: XF 8-Light Hardware Lighting & Dual Texcoord Matrix ----
+    mutable xf_state: |gx_xf|::GxXfState = |gx_xf|::create_gx_xf_state();
+    // Light 0 at `(0, 0, 10)` with bright RED color (`0xFF00_00FF`), dist_k0 = 1.0 (`0x3F80_0000`), cos_a0 = 1.0.
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x0603u16, 0xFF00_00FFu32);
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x0604u16, 0x3F80_0000u32);
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x0607u16, 0x3F80_0000u32);
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x060Cu16, 0x4120_0000u32); // pos_z = 10.0
+    // Material 0 = white, Ambient 0 = black (`0x0000_00FF`), ColorCtrl 0: lighting enabled (bit 1) + light 0 mask (bit 2) + diffuse clamp (bit 7).
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x100Au16, 0x0000_00FFu32);
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x100Cu16, 0xFFFF_FFFFu32);
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x100Eu16, 0x0000_0086u32);
+    let lit_col: u32 = |gx_xf_light|::gx_eval_xf_channel_lighting(@xf_state.lighting, 0u64, true, 0xFFFF_FFFFu32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    assert_true(|gx_tev|::tev_unpack_red(lit_col) >= 240u32);
+    assert_true(|gx_tev|::tev_unpack_green(lit_col) == 0u32);
+    assert_true(|gx_tev|::tev_unpack_blue(lit_col) == 0u32);
+
+    // Dual texcoord matrix (`XF 0x0500..0x050B`): scale S by 2.0, T by 3.0.
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x0500u16, 0x4000_0000u32); // 2.0
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x0505u16, 0x4040_0000u32); // 3.0
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x1012u16, 1u32);
+    |gx_xf|::gx_write_xf_word(@mutable xf_state, 0x1050u16, 0u32);
+    let dual_uv: |gx_xf_light|::GxTexPair = |gx_xf_light|::gx_apply_dual_tex_matrix(@xf_state.lighting, 1.5, 2.0, 1.0);
+    assert_true((dual_uv.coord_s > 2.9) && (dual_uv.coord_s < 3.1));
+    assert_true((dual_uv.coord_t > 5.9) && (dual_uv.coord_t < 6.1));
+
+    // ---- Part C: `GXCopyTex` (`BP 0x52` bit 14 == 0) + `INDTEX` Indirect Texture Perturbation + Swap Table + Fog ----
+    mutable gx: |flipper_gx|::FlipperGx = |flipper_gx|::create_flipper_gx();
+    mutable io: |flipper_io|::FlipperIo = |flipper_io|::create_flipper_io();
+    mutable mem1: [u8; 4096];
+    mutable efb_color: [u32; 64];
+    mutable efb_z: [u32; 64];
+
+    // Fill 4x4 EFB: `(0,0)` = BLUE (`0x1020_F0FF`), `(2,0)` = GOLD (`0xFFD0_10FF`), others = BLUE.
+    _ = |gx_efb|::efb_clear_buffers(@mutable efb_color[..], @mutable efb_z[..], 4u32, 4u32, 0x1020_F0FFu32, |gx_tev|::GX_MAX_Z24);
+    efb_color[2u64] = 0xFFD0_10FFu32;
+
+    // Issue real `GXCopyTex` (`BP 0x52` bit 14 == 0, format `RGBA8` = 6 in bits 4..6 -> `6 << 4 = 0x60`) into MEM1 `0x0400`!
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_SRC_XY, 0u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_SRC_WH, (3u32 <<% 10u32) | 3u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_DST_ADDR, 0x0400u32 >> 5u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_EXECUTE, 0x0000_0060u32);
+    _ = |gx_flush|::gx_flush_to_mem1_xfb(@mutable gx, @mutable efb_color[..], @mutable efb_z[..], @mutable mem1[..], 4u32, 4u32);
+    assert_true(gx.tex_copies_completed == 1u64);
+
+    // Also copy a 4x4 indirect bump map (`RGBA8`) into MEM1 `0x0500` where Alpha (`S` delta) = `2` (`0x0000_0002`)!
+    _ = |gx_efb|::efb_clear_buffers(@mutable efb_color[..], @mutable efb_z[..], 4u32, 4u32, 0x0000_0002u32, |gx_tev|::GX_MAX_Z24);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_DST_ADDR, 0x0500u32 >> 5u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_COPY_EXECUTE, 0x0000_0060u32);
+    _ = |gx_flush|::gx_flush_to_mem1_xfb(@mutable gx, @mutable efb_color[..], @mutable efb_z[..], @mutable mem1[..], 4u32, 4u32);
+    assert_true(gx.tex_copies_completed == 2u64);
+
+    // Bind Map 0 = copied main texture (`0x0400`, 4x4 `RGBA8`) and Map 1 = copied indirect bump map (`0x0500`, 4x4 `RGBA8`).
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0x80u8, 0u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0x88u8, (|gx_textures|::GX_TF_RGBA8 <<% 20u32) | (3u32 <<% 10u32) | 3u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0x94u8, 0x0400u32 >> 5u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0x81u8, 0u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0x89u8, (|gx_textures|::GX_TF_RGBA8 <<% 20u32) | (3u32 <<% 10u32) | 3u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0x95u8, 0x0500u32 >> 5u32);
+
+    // Verify `GXCopyTex` roundtrip directly at `(0,0)` (BLUE) and `(2,0)` (GOLD).
+    // Note: `u_fixed16 = 32768` = `0.5 * width(4) = 2`!
+    let copied_map0: |gx_textures|::GxTextureMap = |gx_textures|::gx_snapshot_texture_map(@gx.bp.textures, 0u32);
+    assert_true(|gx_textures|::gx_sample_texture_mem1(copied_map0, @mem1[..], 0i32, 0i32) == 0x1020_F0FFu32);
+    assert_true(|gx_textures|::gx_sample_texture_mem1(copied_map0, @mem1[..], 32768i32, 0i32) == 0xFFD0_10FFu32);
+
+    // Configure TEV Stage 0 to sample Map 0 perturbed by Indirect Stage 0 (Map 1, Matrix 0 = identity 1.0 -> `ma = 512`, `scale_exp = 18` so `512 * 2 >> 9 = +2` texels!):
+    // `BP 0x27` (`IREF`): ind stage 0 uses texmap 1 (`0x0000_0001`).
+    // `BP 0x06` (`IND_MTXA_0`): `ma = 512` (bits 0..10), `mb = 0`, `scale_lo = 2` (bits 22..23) -> `scale_exp = 18` (`0b010010`: lo=2, mid=0, hi=1).
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_RAS1_IREF, 0x0000_0001u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0x06u8, (2u32 <<% 22u32) | 512u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0x07u8, 0u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0x08u8, 1u32 <<% 22u32);
+    // `BP 0x10` (`IND_CMD_0`): ind_stage=0, fmt=0 (8-bit), bias=0, mtx=1 (matrix 0 -> bits 9..12 = 1 -> `0x0200`).
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_IND_CMD_0, 0x0000_0200u32);
+    // `BP 0x28` (`TREF_0`): enable texmap 0 (`bit 6 = 0x40`).
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], |gx_rasterizer|::BP_REG_TREF_0, 0x0000_0040u32);
+    // `BP 0xC0`: output `TEXC` directly.
+    emit_bp_cmd(
+        @mutable gx,
+        @mutable io,
+        @mem1[..],
+        |gx_rasterizer|::BP_REG_TEV_COLOR_ENV_0,
+        |gx_rasterizer|::encode_tev_color_env(|gx_tev|::GX_CC_ZERO, |gx_tev|::GX_CC_ZERO, |gx_tev|::GX_CC_ZERO, |gx_tev|::GX_CC_TEXC, false)
+    );
+    // `BP 0xF6`/`0xF7` Swap Table 0 = identity; Swap Table 1 (`BP 0xF8`/`0xF9`) swaps R<->B (`R=2, G=1` -> `0x06`, `B=0, A=3` -> `0x0C`).
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0xF8u8, 0x0000_0006u32);
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0xF9u8, 0x0000_000Cu32);
+    // `BP 0xC1` (`ALPHA_ENV_0`): `tswap = 1` (bits 2..3 = `0x04`) so perturbed GOLD (`0xFFD0_10FF`) becomes R<->B swapped (`0x10D0_FFFF`)!
+    emit_bp_cmd(@mutable gx, @mutable io, @mem1[..], 0xC1u8, 0x0000_0004u32);
+
+    let pipe_ind: |gx_tev|::GxTevPipeline = |gx_bp|::gx_snapshot_tev_pipeline(@gx.bp);
+    // Sampling `(u=0, v=0)` perturbs by `INDTEX (+2, 0)` -> hits `(2,0)` GOLD (`0xFFD0_10FF`) -> Swap Table 1 swaps R<->B -> `0x10D0_FFFF`!
+    let ind_swapped: u32 = |gx_tev|::evaluate_tev_pipeline(0xFFFF_FFFFu32, 0i32, 0i32, @pipe_ind, @mem1[..]);
+    assert_true(ind_swapped == 0x10D0_FFFFu32);
+}

@@ -1,0 +1,1343 @@
+// Flipper Graphics Processor (CP, 32-Byte Gekko Store Gather Pipe FIFO,
+// Display Lists 0x40, XF 3D Pipeline, Texture Unit, TEV/BP, EFB Peek/Poke & PE).
+//
+// Ingests big-endian GX command streams written to the GP Gather Pipe (`0x0C00_8000`)
+// either directly (`WPE=0`) or through the authentic 32-byte Gekko Store Gather Pipe
+// burst FIFO (`WPE=1`), executes `GX 0x40` MEM1 Display Lists (bounded depth=1),
+// decodes direct and `GX_INDEX8`/`GX_INDEX16` MEM1 vertex arrays through the XF
+// pipeline, captures BP texture/TEV/PE state into a compact 16-slot pipeline pool,
+// tracks CPU EFB Peek/Poke (`0xC800_0000`/`0xC840_0000`), fires PE Token & Finish
+// interrupts, and latches malformed streams as `GraphicsFifoDesync` (`reaches none`).
+use {silicon_core}/fault.omg;
+use domains.omg as gc_domains;
+use flipper_io.omg;
+use gx/memory/bp.omg as gx_bp;
+use gx/memory/efb.omg as gx_efb;
+use gx/pipeline/tev.omg as gx_tev;
+use gx/rasterizer.omg as gx_rasterizer;
+use gx/pipeline/xf.omg as gx_xf;
+use gx/pipeline/rasterizer.omg as gx_raster_pipeline;
+
+// Authentic Flipper GX FIFO command opcodes.
+public const GX_CMD_NOP: u8 = 0x00u8;
+public const GX_CMD_LOAD_CP_REG: u8 = 0x08u8;
+public const GX_CMD_LOAD_XF_REG: u8 = 0x10u8;
+public const GX_CMD_LOAD_INDX_A: u8 = 0x20u8;
+public const GX_CMD_LOAD_INDX_B: u8 = 0x28u8;
+public const GX_CMD_LOAD_INDX_C: u8 = 0x30u8;
+public const GX_CMD_LOAD_INDX_D: u8 = 0x38u8;
+public const GX_CMD_CALL_DL: u8 = 0x40u8;
+public const GX_CMD_INVAL_VTX_CACHE: u8 = 0x48u8;
+public const GX_CMD_LOAD_BP_REG: u8 = 0x61u8;
+
+// Primitive draw command bases (low 3 bits select VAT 0..7).
+public const GX_DRAW_QUADS: u8 = 0x80u8;
+public const GX_DRAW_QUADS_2: u8 = 0x88u8;
+public const GX_DRAW_TRIANGLES: u8 = 0x90u8;
+public const GX_DRAW_TRIANGLESTRIP: u8 = 0x98u8;
+public const GX_DRAW_TRIANGLEFAN: u8 = 0xA0u8;
+public const GX_DRAW_LINES: u8 = 0xA8u8;
+public const GX_DRAW_LINESTRIP: u8 = 0xB0u8;
+public const GX_DRAW_POINTS: u8 = 0xB8u8;
+
+// BP register IDs for PE Token / Finish triggers.
+public const BP_REG_PE_FINISH: u8 = 0x45u8;
+public const BP_REG_PE_TOKEN_ID: u8 = 0x47u8;
+public const BP_REG_PE_TOKEN_INT: u8 = 0x48u8;
+
+// PE_SR (`0x0C00_100A`) and CP_STATUS (`0x0C00_0000`) bitmasks.
+public const PE_SR_TOKEN_EN: u16 = 0x0001u16;
+public const PE_SR_FINISH_EN: u16 = 0x0002u16;
+public const PE_SR_TOKEN_STATUS: u16 = 0x0004u16;
+public const PE_SR_FINISH_STATUS: u16 = 0x0008u16;
+public const CP_STATUS_OVERFLOW: u16 = 0x0001u16;
+public const CP_STATUS_UNDERFLOW: u16 = 0x0002u16;
+public const CP_STATUS_GP_IDLE: u16 = 0x0004u16;
+public const CP_STATUS_CP_IDLE: u16 = 0x0008u16;
+public const CP_STATUS_BP_INT: u16 = 0x0010u16;
+
+public const GX_MAX_XF_TRANSFER_WORDS: u32 = 16u32;
+public const GX_MAX_DISPLAY_LIST_BYTES: u64 = 65_536u64;
+public const GX_RASTER_QUEUE_CAPACITY: u64 = 256u64;
+public const GX_GATHER_PIPE_BURST_BYTES: u32 = 32u32;
+public const GX_GATHER_PIPE_CAPACITY: u32 = 64u32;
+public const GX_QUEUED_OP_EMPTY: u8 = 0u8;
+public const GX_QUEUED_OP_TRIANGLE: u8 = 1u8;
+public const GX_QUEUED_OP_EFB_COPY: u8 = 2u8;
+public const GX_QUEUED_OP_EFB_POKE_COLOR: u8 = 3u8;
+public const GX_QUEUED_OP_EFB_POKE_Z: u8 = 4u8;
+
+public data GxQueuedOp [copy] {
+    op_kind: u8;
+    tev_pipe_slot: u8;
+    copy_tex_fmt: u8;
+    copy_is_z: bool8;
+    copy_src_x: u16;
+    copy_src_y: u16;
+    vertex_a: |gx_rasterizer|::GxVertex;
+    vertex_b: |gx_rasterizer|::GxVertex;
+    vertex_c: |gx_rasterizer|::GxVertex;
+    zmode: u32;
+    clip_space: bool8;
+    clear_rgbx: u32;
+    clear_z24: u32;
+    clear_efb: bool8;
+    copy_to_xfb: bool8;
+    xfb_phys_addr: u32;
+    copy_width: u32;
+    copy_height: u32;
+    xfb_stride_bytes: u32;
+    copy_y_scale: u32;
+}
+
+public data GxParserPhase [copy] {
+    case ExpectOpcode;
+    case CollectPayload;
+    case CollectXfHeader;
+    case CollectXfWords;
+    case CollectDrawCount;
+    case CollectDrawVertices;
+    case Desynced;
+}
+
+public data GxIngestResult [copy] {
+    fault_kind: |fault|::HardwareFaultKind;
+    domain: |fault|::FaultDomain;
+    commands_completed: u32;
+    desynced: bool8;
+}
+
+public data FlipperGx [copy] {
+    cp: |gx_bp|::CpState;
+    cp_arrays: |gx_xf|::GxCpArrays;
+    xf: |gx_xf|::GxXfState;
+    bp: |gx_bp|::GxBpState;
+    pe: |gx_bp|::PeState;
+    efb_peek: |gx_efb|::GxEfbPeekCache;
+    xf_regs: [u32; 64];
+    tev_pipe_pool: [|gx_tev|::GxTevPipeline; 16];
+    tev_pipe_count: u8;
+    tev_pipe_last_gen: u32;
+    gather_pipe_buf: [u8; 64];
+    gather_pipe_len: u32;
+    gather_pipe_bursts_flushed: u64;
+    gather_pipe_enabled: bool8;
+    parser_phase: GxParserPhase;
+    current_opcode: u8;
+    payload_buf: [u8; 8];
+    payload_collected: u32;
+    payload_needed: u32;
+    xf_base_addr: u16;
+    xf_words_remaining: u32;
+    draw_vertices_remaining: u32;
+    draw_bytes_remaining: u32;
+    draw_vertex_buf: [u8; 64];
+    draw_vertex_byte_pos: u32;
+    draw_prim_base: u8;
+    draw_vat_index: u8;
+    draw_prim_vertices: [|gx_rasterizer|::GxVertex; 4];
+    draw_prim_vertex_count: u32;
+    draw_strip_flip: bool8;
+    pending_dl_valid: bool8;
+    pending_dl_addr: u32;
+    pending_dl_size: u32;
+    display_lists_executed: u64;
+    raster_ops: [GxQueuedOp; 256];
+    raster_op_count: u64;
+    raster_ops_dropped: u64;
+    triangles_queued: u64;
+    efb_copies_queued: u64;
+    efb_clears_queued: u64;
+    xfb_copies_completed: u64;
+    tex_copies_completed: u64;
+    last_xfb_copy_addr: u32;
+    last_xfb_copy_width: u32;
+    last_xfb_copy_height: u32;
+    draw_active_stride: u32;
+    commands_executed: u64;
+    draw_calls_executed: u64;
+    vertices_submitted: u64;
+    bytes_ingested: u64;
+    cp_write_count: u64;
+    pe_write_count: u64;
+    illegal_command_count: u64;
+    fifo_desync_detected: bool8;
+    desync_fault_pending: bool8;
+    last_bad_opcode: u32;
+}
+
+public machine create_flipper_gx(
+) -> FlipperGx
+    reaches none
+{
+    FlipperGx {
+        cp: |gx_bp|::CpState {
+            status: CP_STATUS_GP_IDLE | CP_STATUS_CP_IDLE,
+            vertex_stride_bytes: 12u32,
+            vertex_format: |gx_rasterizer|::GxVertexFormat::DirectS16Z24Rgba8,
+            ..
+        },
+        cp_arrays: |gx_xf|::create_gx_cp_arrays(),
+        xf: |gx_xf|::create_gx_xf_state(),
+        bp: |gx_bp|::create_gx_bp_state(),
+        pe: |gx_bp|::PeState { bbox_left: 640u16, bbox_top: 480u16, .. },
+        efb_peek: |gx_efb|::create_gx_efb_peek_cache(),
+        parser_phase: GxParserPhase::ExpectOpcode,
+        draw_active_stride: 12u32,
+        ..
+    }
+}
+
+public machine gx_configure_vertex_format(
+    gx: @mutable FlipperGx,
+    format: |gx_rasterizer|::GxVertexFormat
+)
+    reaches none
+{
+    |gx_bp|::gx_configure_cp_vertex_format(@mutable gx.cp, format);
+}
+
+public machine gx_set_tev_const_color(
+    gx: @mutable FlipperGx,
+    rgbx: u32
+)
+    reaches none
+{
+    |gx_bp|::gx_bp_set_const_color(@mutable gx.bp, rgbx);
+}
+
+public machine gx_set_gather_pipe_enabled(
+    gx: @mutable FlipperGx,
+    enabled: bool8
+)
+    reaches none
+{
+    gx.gather_pipe_enabled = enabled;
+}
+
+public machine gx_reset_gather_pipe(
+    gx: @mutable FlipperGx
+)
+    reaches none
+{
+    gx.gather_pipe_len = 0u32;
+}
+
+public machine gx_clear_desync(
+    gx: @mutable FlipperGx
+)
+    reaches none
+{
+    gx.parser_phase = GxParserPhase::ExpectOpcode;
+    gx.payload_collected = 0u32;
+    gx.payload_needed = 0u32;
+    gx.xf_words_remaining = 0u32;
+    gx.draw_vertices_remaining = 0u32;
+    gx.draw_bytes_remaining = 0u32;
+    gx.pending_dl_valid = false;
+    gx.fifo_desync_detected = false;
+    gx.desync_fault_pending = false;
+}
+
+public machine cp_read16(
+    gx: @FlipperGx,
+    offset: u32
+) -> u16
+    reaches none
+{
+    |gx_bp|::cp_read16_state(@gx.cp, offset)
+}
+
+public machine pe_read16(
+    gx: @FlipperGx,
+    offset: u32
+) -> u16
+    reaches none
+{
+    |gx_bp|::pe_read16_state(@gx.pe, offset)
+}
+
+public machine cp_write16(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    offset: u32,
+    value: u16
+)
+    reaches none
+{
+    gx.cp_write_count = gx.cp_write_count +% 1u64;
+    |gx_bp|::cp_write16_state(@mutable gx.cp, io, offset, value);
+}
+
+public machine pe_write16(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    offset: u32,
+    value: u16
+)
+    reaches none
+{
+    gx.pe_write_count = gx.pe_write_count +% 1u64;
+    |gx_bp|::pe_write16_state(@mutable gx.pe, io, offset, value);
+}
+
+// ---------------------------------------------------------------------------
+// CPU EFB Peek/Poke Bus Bridge (`0xC800_0000` Color / `0xC840_0000` Depth Z)
+// ---------------------------------------------------------------------------
+
+public machine gx_efb_cpu_read_word(
+    gx: @mutable FlipperGx,
+    efb_bytes: @[u8],
+    efb_offset: u32
+) -> u32
+    reaches none
+{
+    let pe_ctrl: u32 = gx.bp.regs[|gx_rasterizer|::BP_REG_PE_CONTROL as u64];
+    |gx_efb|::gx_efb_cpu_peek_word(@mutable gx.efb_peek, @gx.pe, pe_ctrl, efb_bytes, efb_offset)
+}
+
+public machine gx_efb_cpu_write_word(
+    gx: @mutable FlipperGx,
+    efb_bytes: @mutable [u8],
+    efb_offset: u32,
+    word_val: u32
+)
+    reaches none
+{
+    let pe_ctrl: u32 = gx.bp.regs[|gx_rasterizer|::BP_REG_PE_CONTROL as u64];
+    let decoded: |gx_efb|::GxEfbPokeDecoded = |gx_efb|::gx_efb_cpu_poke_word(@mutable gx.efb_peek, pe_ctrl, efb_bytes, efb_offset, word_val);
+    let kind: u8 = match decoded.is_z {
+        true -> GX_QUEUED_OP_EFB_POKE_Z,
+        false -> GX_QUEUED_OP_EFB_POKE_COLOR
+    };
+    let op: GxQueuedOp = GxQueuedOp {
+        op_kind: kind,
+        copy_is_z: decoded.is_z,
+        copy_src_x: decoded.coord_x,
+        copy_src_y: decoded.coord_y,
+        clear_rgbx: decoded.value_internal,
+        clear_z24: decoded.value_internal,
+        copy_y_scale: 256u32,
+        ..
+    };
+    enqueue_raster_op(gx, op);
+}
+
+// ---------------------------------------------------------------------------
+// Raster queue, 16-Slot TEV Pool & TEV/BP/CP register application
+// ---------------------------------------------------------------------------
+
+machine is_draw_primitive_opcode(
+    opcode: u8
+) -> bool8
+    reaches none
+{
+    let base: u8 = opcode & 0xF8u8;
+    (base == GX_DRAW_QUADS) || (base == GX_DRAW_QUADS_2) || (base == GX_DRAW_TRIANGLES) || (base == GX_DRAW_TRIANGLESTRIP) || (base == GX_DRAW_TRIANGLEFAN)
+        || (base == GX_DRAW_LINES) || (base == GX_DRAW_LINESTRIP) || (base == GX_DRAW_POINTS)
+}
+
+machine enqueue_raster_op(
+    gx: @mutable FlipperGx,
+    op: GxQueuedOp
+)
+    reaches none
+{
+    let slot: u64 = gx.raster_op_count;
+    transition slot < GX_RASTER_QUEUE_CAPACITY {
+        true -> push_slot(gx, slot, op),
+        false -> record_drop(gx)
+    }
+
+    machine push_slot(
+        gx: @mutable FlipperGx,
+        slot: u64,
+        op: GxQueuedOp
+    )
+        requires slot < GX_RASTER_QUEUE_CAPACITY
+        reaches none
+    {
+        gx.raster_ops[slot] = op;
+        gx.raster_op_count = slot + 1u64;
+    }
+
+    machine record_drop(
+        gx: @mutable FlipperGx
+    )
+        reaches none
+    {
+        gx.raster_ops_dropped = gx.raster_ops_dropped +% 1u64;
+    }
+}
+
+machine acquire_tev_pipe_slot(
+    gx: @mutable FlipperGx
+) -> u8
+    reaches none
+{
+    let count: u64 = gx.tev_pipe_count as u64;
+    let can_reuse: bool8 = (count > 0u64) && (gx.tev_pipe_last_gen == gx.bp.tev_generation);
+    transition can_reuse {
+        true -> ((count - 1u64) & 0xFu64) as u8,
+        false -> alloc_snapshot(gx, count)
+    }
+
+    machine alloc_snapshot(
+        gx: @mutable FlipperGx,
+        count: u64
+    ) -> u8
+        reaches none
+    {
+        let slot: u64 = match count < 16u64 {
+            true -> count,
+            false -> 15u64
+        };
+        gx.tev_pipe_pool[slot] = |gx_bp|::gx_snapshot_tev_pipeline(@gx.bp);
+        gx.tev_pipe_last_gen = gx.bp.tev_generation;
+        gx.tev_pipe_count = match count < 16u64 {
+            true -> (count + 1u64) as u8,
+            false -> 16u8
+        };
+        slot as u8
+    }
+}
+
+machine enqueue_triangle_op(
+    gx: @mutable FlipperGx,
+    vertex_a: |gx_rasterizer|::GxVertex,
+    vertex_b: |gx_rasterizer|::GxVertex,
+    vertex_c: |gx_rasterizer|::GxVertex,
+    clip_space: bool8
+)
+    reaches none
+{
+    let pipe_slot: u8 = acquire_tev_pipe_slot(gx);
+    let op: GxQueuedOp = GxQueuedOp {
+        op_kind: GX_QUEUED_OP_TRIANGLE,
+        tev_pipe_slot: pipe_slot,
+        vertex_a: vertex_a,
+        vertex_b: vertex_b,
+        vertex_c: vertex_c,
+        zmode: gx.bp.regs[|gx_rasterizer|::BP_REG_ZMODE as u64],
+        clip_space: clip_space,
+        copy_y_scale: 256u32,
+        ..
+    };
+    enqueue_raster_op(gx, op);
+    gx.triangles_queued = gx.triangles_queued +% 1u64;
+}
+
+machine apply_bp_register(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    reg_id: u8,
+    raw_val24: u32
+)
+    reaches none
+{
+    let val24: u32 = |gx_bp|::gx_apply_bp_state(@mutable gx.bp, reg_id, raw_val24);
+    |gx_bp|::pe_apply_bp_token_finish(@mutable gx.pe, @mutable gx.cp, io, reg_id, val24);
+    transition reg_id == |gx_rasterizer|::BP_REG_COPY_EXECUTE {
+        true -> trigger_efb_copy_execute(gx, val24),
+        false -> {}
+    }
+
+    machine trigger_efb_copy_execute(
+        gx: @mutable FlipperGx,
+        val24: u32
+    )
+        reaches none
+    {
+        let clear_rgbx: u32 = |gx_rasterizer|::clear_color_from_bp(
+            gx.bp.regs[|gx_rasterizer|::BP_REG_COPY_CLEAR_AR as u64],
+            gx.bp.regs[|gx_rasterizer|::BP_REG_COPY_CLEAR_GB as u64]
+        );
+        let clear_z24: u32 = gx.bp.regs[|gx_rasterizer|::BP_REG_COPY_CLEAR_Z as u64] & |gx_rasterizer|::GX_MAX_Z24;
+        let clear_efb: bool8 = (val24 & |gx_rasterizer|::BP_COPY_EXEC_CLEAR_EFB) != 0u32;
+        let copy_to_xfb: bool8 = (val24 & |gx_rasterizer|::BP_COPY_EXEC_TO_XFB) != 0u32;
+        let src_xy_reg: u32 = gx.bp.regs[|gx_rasterizer|::BP_REG_COPY_SRC_XY as u64];
+        let src_wh_reg: u32 = gx.bp.regs[|gx_rasterizer|::BP_REG_COPY_SRC_WH as u64];
+        let op: GxQueuedOp = GxQueuedOp {
+            op_kind: GX_QUEUED_OP_EFB_COPY,
+            copy_tex_fmt: ((val24 >> 4u32) & 0x7u32) as u8,
+            copy_is_z: (val24 & |gx_rasterizer|::BP_COPY_EXEC_Z_COPY) != 0u32,
+            copy_src_x: (src_xy_reg & 0x03FFu32) as u16,
+            copy_src_y: ((src_xy_reg >> 10u32) & 0x03FFu32) as u16,
+            clear_rgbx: clear_rgbx,
+            clear_z24: clear_z24,
+            clear_efb: clear_efb,
+            copy_to_xfb: copy_to_xfb,
+            xfb_phys_addr: (gx.bp.regs[|gx_rasterizer|::BP_REG_COPY_DST_ADDR as u64] & 0x00FF_FFFFu32) <<% 5u32,
+            copy_width: (src_wh_reg & 0x03FFu32) +% 1u32,
+            copy_height: ((src_wh_reg >> 10u32) & 0x03FFu32) +% 1u32,
+            xfb_stride_bytes: (gx.bp.regs[|gx_rasterizer|::BP_REG_COPY_DST_STRIDE as u64] & 0x03FFu32) <<% 5u32,
+            copy_y_scale: gx.bp.regs[|gx_rasterizer|::BP_REG_COPY_Y_SCALE as u64] & 0x01FFu32,
+            ..
+        };
+        enqueue_raster_op(gx, op);
+        gx.efb_copies_queued = gx.efb_copies_queued +% match copy_to_xfb {
+            true -> 1u64,
+            false -> 0u64
+        };
+        gx.efb_clears_queued = gx.efb_clears_queued +% match clear_efb {
+            true -> 1u64,
+            false -> 0u64
+        };
+    }
+}
+
+public machine compute_cp_vertex_stride(
+    cp: @|gx_bp|::CpState,
+    vat_index: u64
+) -> u32
+    requires vat_index in |gc_domains|::VatIndex
+    reaches none
+{
+    |gx_xf|::compute_vcd_vat_vertex_stride(
+        cp.vcd_lo[0u64],
+        cp.vcd_hi[0u64],
+        cp.vat_a[vat_index],
+        cp.vat_b[vat_index],
+        cp.vat_c[vat_index],
+        cp.vertex_stride_bytes
+    )
+}
+
+// ---------------------------------------------------------------------------
+// GP FIFO Parser, `GX 0x40` Display Lists & `LOAD_INDX`
+// ---------------------------------------------------------------------------
+
+machine flag_fifo_desync(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    bad_opcode: u32
+) -> GxIngestResult
+    reaches none
+{
+    gx.parser_phase = GxParserPhase::Desynced;
+    gx.fifo_desync_detected = true;
+    gx.desync_fault_pending = true;
+    gx.illegal_command_count = gx.illegal_command_count +% 1u64;
+    gx.last_bad_opcode = bad_opcode;
+    gx.cp.status = gx.cp.status | CP_STATUS_OVERFLOW;
+    |flipper_io|::assert_pi_irq(io, |flipper_io|::PI_IRQ_ERROR);
+    GxIngestResult {
+        fault_kind: |fault|::HardwareFaultKind::GraphicsFifoDesync,
+        domain: |fault|::FaultDomain::GraphicsFifo,
+        commands_completed: 0u32,
+        desynced: true
+    }
+}
+
+machine ok_gx_ingest(
+    completed: u32
+) -> GxIngestResult
+    reaches none
+{
+    GxIngestResult {
+        fault_kind: |fault|::HardwareFaultKind::None,
+        domain: |fault|::FaultDomain::GraphicsFifo,
+        commands_completed: completed,
+        desynced: false
+    }
+}
+
+machine gx_ingest_byte_inner(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    byte_value: u8,
+    allow_dl: bool8
+) -> GxIngestResult
+    reaches none
+{
+    gx.bytes_ingested = gx.bytes_ingested +% 1u64;
+    transition gx.parser_phase {
+        GxParserPhase::Desynced -> flag_fifo_desync(gx, io, byte_value as u32),
+        GxParserPhase::ExpectOpcode -> handle_opcode_byte(gx, io, byte_value),
+        GxParserPhase::CollectPayload -> handle_payload_byte(gx, io, mem1, byte_value, allow_dl),
+        GxParserPhase::CollectXfHeader -> handle_xf_header_byte(gx, io, byte_value),
+        GxParserPhase::CollectXfWords -> handle_xf_word_byte(gx, byte_value),
+        GxParserPhase::CollectDrawCount -> handle_draw_count_byte(gx, byte_value),
+        GxParserPhase::CollectDrawVertices -> handle_draw_vertex_byte(gx, mem1, byte_value)
+    }
+
+    machine store_payload_byte(
+        gx: @mutable FlipperGx,
+        index: u32,
+        byte_value: u8
+    )
+        reaches none
+    {
+        let slot: u64 = index as u64;
+        transition slot < 8u64 {
+            false -> {},
+            true -> wr_p(gx, slot, byte_value)
+        }
+
+        machine wr_p(
+            gx: @mutable FlipperGx,
+            slot: u64,
+            byte_value: u8
+        )
+            requires slot < 8u64
+            reaches none
+        {
+            gx.payload_buf[slot] = byte_value;
+        }
+    }
+
+    machine handle_opcode_byte(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        opcode: u8
+    ) -> GxIngestResult
+        reaches none
+    {
+        gx.current_opcode = opcode;
+        gx.payload_collected = 0u32;
+        let is_draw_op: bool8 = is_draw_primitive_opcode(opcode);
+        transition is_draw_op {
+            true -> start_draw_header(gx),
+            false -> dispatch_non_draw(gx, io, opcode)
+        }
+    }
+
+    machine start_draw_header(
+        gx: @mutable FlipperGx
+    ) -> GxIngestResult
+        reaches none
+    {
+        gx.parser_phase = GxParserPhase::CollectDrawCount;
+        gx.payload_needed = 2u32;
+        ok_gx_ingest(0u32)
+    }
+
+    machine dispatch_non_draw(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        opcode: u8
+    ) -> GxIngestResult
+        reaches none
+    {
+        transition {
+            (opcode == GX_CMD_NOP) || (opcode == GX_CMD_INVAL_VTX_CACHE) -> complete_zero_byte(gx),
+            opcode == GX_CMD_LOAD_CP_REG -> expect_payload(gx, 5u32),
+            (opcode == GX_CMD_LOAD_BP_REG) || (opcode == GX_CMD_LOAD_INDX_A) || (opcode == GX_CMD_LOAD_INDX_B) || (opcode == GX_CMD_LOAD_INDX_C) || (opcode == GX_CMD_LOAD_INDX_D) ->
+                expect_payload(gx, 4u32),
+            opcode == GX_CMD_CALL_DL -> expect_payload(gx, 8u32),
+            opcode == GX_CMD_LOAD_XF_REG -> start_xf_header(gx),
+            _ -> flag_fifo_desync(gx, io, opcode as u32)
+        }
+    }
+
+    machine complete_zero_byte(
+        gx: @mutable FlipperGx
+    ) -> GxIngestResult
+        reaches none
+    {
+        gx.commands_executed = gx.commands_executed +% 1u64;
+        gx.parser_phase = GxParserPhase::ExpectOpcode;
+        ok_gx_ingest(1u32)
+    }
+
+    machine expect_payload(
+        gx: @mutable FlipperGx,
+        needed: u32
+    ) -> GxIngestResult
+        reaches none
+    {
+        gx.parser_phase = GxParserPhase::CollectPayload;
+        gx.payload_needed = needed;
+        ok_gx_ingest(0u32)
+    }
+
+    machine start_xf_header(
+        gx: @mutable FlipperGx
+    ) -> GxIngestResult
+        reaches none
+    {
+        gx.parser_phase = GxParserPhase::CollectXfHeader;
+        gx.payload_needed = 4u32;
+        ok_gx_ingest(0u32)
+    }
+
+    machine handle_payload_byte(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        byte_value: u8,
+        allow_dl: bool8
+    ) -> GxIngestResult
+        reaches none
+    {
+        store_payload_byte(gx, gx.payload_collected, byte_value);
+        gx.payload_collected = gx.payload_collected +% 1u32;
+        transition gx.payload_collected >= gx.payload_needed {
+            false -> ok_gx_ingest(0u32),
+            true -> commit_fixed_payload(gx, io, mem1, allow_dl)
+        }
+    }
+
+    machine commit_fixed_payload(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        allow_dl: bool8
+    ) -> GxIngestResult
+        reaches none
+    {
+        let opcode: u8 = gx.current_opcode;
+        let b0: u32 = gx.payload_buf[0u64] as u32;
+        let b1: u32 = gx.payload_buf[1u64] as u32;
+        let b2: u32 = gx.payload_buf[2u64] as u32;
+        let b3: u32 = gx.payload_buf[3u64] as u32;
+        let b4: u32 = gx.payload_buf[4u64] as u32;
+        let b5: u32 = gx.payload_buf[5u64] as u32;
+        let b6: u32 = gx.payload_buf[6u64] as u32;
+        let b7: u32 = gx.payload_buf[7u64] as u32;
+        gx.parser_phase = GxParserPhase::ExpectOpcode;
+        gx.payload_collected = 0u32;
+        gx.commands_executed = gx.commands_executed +% 1u64;
+        transition {
+            opcode == GX_CMD_LOAD_BP_REG -> finish_bp(gx, io, gx.payload_buf[0u64], (b1 <<% 16u32) | (b2 <<% 8u32) | b3),
+            opcode == GX_CMD_LOAD_CP_REG -> finish_cp(gx, gx.payload_buf[0u64], (b1 <<% 24u32) | (b2 <<% 16u32) | (b3 <<% 8u32) | b4),
+            opcode == GX_CMD_LOAD_INDX_A -> finish_indx(gx, mem1, 12u64, (b0 <<% 8u32) | b1, (b2 <<% 8u32) | b3),
+            opcode == GX_CMD_LOAD_INDX_B -> finish_indx(gx, mem1, 13u64, (b0 <<% 8u32) | b1, (b2 <<% 8u32) | b3),
+            opcode == GX_CMD_LOAD_INDX_C -> finish_indx(gx, mem1, 14u64, (b0 <<% 8u32) | b1, (b2 <<% 8u32) | b3),
+            opcode == GX_CMD_LOAD_INDX_D -> finish_indx(gx, mem1, 15u64, (b0 <<% 8u32) | b1, (b2 <<% 8u32) | b3),
+            opcode == GX_CMD_CALL_DL ->
+                finish_call_dl(gx, allow_dl, (b0 <<% 24u32) | (b1 <<% 16u32) | (b2 <<% 8u32) | b3, (b4 <<% 24u32) | (b5 <<% 16u32) | (b6 <<% 8u32) | b7),
+            _ -> ok_gx_ingest(1u32)
+        }
+
+        machine finish_bp(
+            gx: @mutable FlipperGx,
+            io: @mutable |flipper_io|::FlipperIo,
+            reg_id: u8,
+            val24: u32
+        ) -> GxIngestResult
+            reaches none
+        {
+            apply_bp_register(gx, io, reg_id, val24);
+            ok_gx_ingest(1u32)
+        }
+
+        machine finish_cp(
+            gx: @mutable FlipperGx,
+            reg_id: u8,
+            value: u32
+        ) -> GxIngestResult
+            reaches none
+        {
+            |gx_xf|::gx_apply_cp_array_reg(@mutable gx.cp_arrays, reg_id, value);
+            |gx_bp|::gx_apply_cp_vcd_vat(@mutable gx.cp, reg_id, value);
+            ok_gx_ingest(1u32)
+        }
+
+        machine finish_indx(
+            gx: @mutable FlipperGx,
+            mem1: @[u8],
+            slot: u64,
+            idx: u32,
+            len_addr: u32
+        ) -> GxIngestResult
+            requires slot in |gc_domains|::TevStageIndex
+            reaches none
+        {
+            |gx_xf|::gx_apply_load_indx(@gx.cp_arrays, @mutable gx.xf, mem1, slot, idx, len_addr);
+            ok_gx_ingest(1u32)
+        }
+
+        machine finish_call_dl(
+            gx: @mutable FlipperGx,
+            allow_dl: bool8,
+            dl_addr: u32,
+            dl_size: u32
+        ) -> GxIngestResult
+            reaches none
+        {
+            gx.pending_dl_valid = allow_dl && (dl_size > 0u32);
+            gx.pending_dl_addr = dl_addr & 0x01FF_FFFFu32;
+            gx.pending_dl_size = dl_size;
+            ok_gx_ingest(1u32)
+        }
+    }
+
+    machine handle_xf_header_byte(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        byte_value: u8
+    ) -> GxIngestResult
+        reaches none
+    {
+        store_payload_byte(gx, gx.payload_collected, byte_value);
+        gx.payload_collected = gx.payload_collected +% 1u32;
+        transition gx.payload_collected >= 4u32 {
+            false -> ok_gx_ingest(0u32),
+            true -> begin_xf_words(gx, io)
+        }
+    }
+
+    machine begin_xf_words(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo
+    ) -> GxIngestResult
+        reaches none
+    {
+        let word_count: u32 = (((gx.payload_buf[0u64] as u32) <<% 8u32) | (gx.payload_buf[1u64] as u32)) +% 1u32;
+        let base_addr: u16 = ((((gx.payload_buf[2u64] as u32) <<% 8u32) | (gx.payload_buf[3u64] as u32)) & 0xFFFFu32) as u16;
+        transition word_count > GX_MAX_XF_TRANSFER_WORDS {
+            true -> flag_fifo_desync(gx, io, (GX_CMD_LOAD_XF_REG as u32) | (word_count <<% 8u32)),
+            false -> setup_xf(gx, base_addr, word_count)
+        }
+
+        machine setup_xf(
+            gx: @mutable FlipperGx,
+            base_addr: u16,
+            word_count: u32
+        ) -> GxIngestResult
+            reaches none
+        {
+            gx.xf_base_addr = base_addr;
+            gx.xf_words_remaining = word_count;
+            gx.payload_collected = 0u32;
+            gx.payload_needed = 4u32;
+            gx.parser_phase = GxParserPhase::CollectXfWords;
+            ok_gx_ingest(0u32)
+        }
+    }
+
+    machine handle_xf_word_byte(
+        gx: @mutable FlipperGx,
+        byte_value: u8
+    ) -> GxIngestResult
+        reaches none
+    {
+        store_payload_byte(gx, gx.payload_collected, byte_value);
+        gx.payload_collected = gx.payload_collected +% 1u32;
+        transition gx.payload_collected >= 4u32 {
+            false -> ok_gx_ingest(0u32),
+            true -> commit_xf_word(gx)
+        }
+    }
+
+    machine commit_xf_word(
+        gx: @mutable FlipperGx
+    ) -> GxIngestResult
+        reaches none
+    {
+        let word_val: u32 = ((gx.payload_buf[0u64] as u32) <<% 24u32) | ((gx.payload_buf[1u64] as u32) <<% 16u32) | ((gx.payload_buf[2u64] as u32) <<% 8u32) | (gx.payload_buf[3u64] as u32);
+        let target_addr: u16 = gx.xf_base_addr;
+        |gx_xf|::gx_write_xf_word(@mutable gx.xf, target_addr, word_val);
+        gx.xf_regs[(target_addr & 0x3Fu16) as u64] = word_val;
+        gx.xf_base_addr = target_addr +% 1u16;
+        gx.payload_collected = 0u32;
+        let remaining: u32 = match gx.xf_words_remaining > 0u32 {
+            true -> gx.xf_words_remaining - 1u32,
+            false -> 0u32
+        };
+        gx.xf_words_remaining = remaining;
+        transition remaining == 0u32 {
+            true -> finish_xf(gx),
+            false -> ok_gx_ingest(0u32)
+        }
+
+        machine finish_xf(
+            gx: @mutable FlipperGx
+        ) -> GxIngestResult
+            reaches none
+        {
+            gx.parser_phase = GxParserPhase::ExpectOpcode;
+            gx.commands_executed = gx.commands_executed +% 1u64;
+            ok_gx_ingest(1u32)
+        }
+    }
+
+    machine handle_draw_count_byte(
+        gx: @mutable FlipperGx,
+        byte_value: u8
+    ) -> GxIngestResult
+        reaches none
+    {
+        store_payload_byte(gx, gx.payload_collected, byte_value);
+        gx.payload_collected = gx.payload_collected +% 1u32;
+        transition gx.payload_collected >= 2u32 {
+            false -> ok_gx_ingest(0u32),
+            true -> start_draw_vertices(gx)
+        }
+    }
+
+    machine start_draw_vertices(
+        gx: @mutable FlipperGx
+    ) -> GxIngestResult
+        reaches none
+    {
+        let vertex_count: u32 = ((gx.payload_buf[0u64] as u32) <<% 8u32) | (gx.payload_buf[1u64] as u32);
+        let vat_index: u64 = (gx.current_opcode & 0x07u8) as u64;
+        let stride: u32 = compute_cp_vertex_stride(@gx.cp, vat_index);
+        let total_bytes: u32 = vertex_count *% stride;
+        gx.draw_active_stride = stride;
+        gx.draw_vat_index = vat_index as u8;
+        gx.draw_vertices_remaining = vertex_count;
+        gx.draw_bytes_remaining = total_bytes;
+        gx.draw_vertex_byte_pos = 0u32;
+        let raw_base: u8 = gx.current_opcode & 0xF8u8;
+        gx.draw_prim_base = match raw_base == GX_DRAW_QUADS_2 {
+            true -> GX_DRAW_QUADS,
+            false -> raw_base
+        };
+        gx.draw_prim_vertex_count = 0u32;
+        gx.draw_strip_flip = false;
+        gx.payload_collected = 0u32;
+        transition total_bytes == 0u32 {
+            true -> finish_empty_draw(gx),
+            false -> enter_vertex_stream(gx)
+        }
+
+        machine finish_empty_draw(
+            gx: @mutable FlipperGx
+        ) -> GxIngestResult
+            reaches none
+        {
+            gx.parser_phase = GxParserPhase::ExpectOpcode;
+            gx.commands_executed = gx.commands_executed +% 1u64;
+            gx.draw_calls_executed = gx.draw_calls_executed +% 1u64;
+            ok_gx_ingest(1u32)
+        }
+
+        machine enter_vertex_stream(
+            gx: @mutable FlipperGx
+        ) -> GxIngestResult
+            reaches none
+        {
+            gx.parser_phase = GxParserPhase::CollectDrawVertices;
+            ok_gx_ingest(0u32)
+        }
+    }
+
+    machine handle_draw_vertex_byte(
+        gx: @mutable FlipperGx,
+        mem1: @[u8],
+        byte_value: u8
+    ) -> GxIngestResult
+        reaches none
+    {
+        let stride: u32 = match gx.draw_active_stride > 0u32 {
+            true -> gx.draw_active_stride,
+            false -> 1u32
+        };
+        store_vbyte(gx, gx.draw_vertex_byte_pos as u64, byte_value);
+        let next_pos: u32 = gx.draw_vertex_byte_pos +% 1u32;
+        let completed_vertex: bool8 = next_pos >= stride;
+        gx.draw_vertex_byte_pos = match completed_vertex {
+            true -> 0u32,
+            false -> next_pos
+        };
+        match completed_vertex {
+            true -> decode_and_push(gx, mem1, stride),
+            false -> {}
+        };
+        let remaining: u32 = match gx.draw_bytes_remaining > 0u32 {
+            true -> gx.draw_bytes_remaining - 1u32,
+            false -> 0u32
+        };
+        gx.draw_bytes_remaining = remaining;
+        transition remaining == 0u32 {
+            false -> ok_gx_ingest(0u32),
+            true -> complete_draw_call(gx)
+        }
+
+        machine store_vbyte(
+            gx: @mutable FlipperGx,
+            slot: u64,
+            byte_value: u8
+        )
+            reaches none
+        {
+            transition slot < 64u64 {
+                false -> {},
+                true -> wr_vb(gx, slot, byte_value)
+            }
+
+            machine wr_vb(
+                gx: @mutable FlipperGx,
+                slot: u64,
+                byte_value: u8
+            )
+                requires slot < 64u64
+                reaches none
+            {
+                gx.draw_vertex_buf[slot] = byte_value;
+            }
+        }
+
+        machine buffer_prim_vertex(
+            gx: @mutable FlipperGx,
+            count: u32,
+            vtx: |gx_rasterizer|::GxVertex
+        )
+            reaches none
+        {
+            let slot: u64 = count as u64;
+            transition slot < 4u64 {
+                false -> {},
+                true -> wr_pv(gx, slot, count, vtx)
+            }
+
+            machine wr_pv(
+                gx: @mutable FlipperGx,
+                slot: u64,
+                count: u32,
+                vtx: |gx_rasterizer|::GxVertex
+            )
+                requires slot < 4u64
+                reaches none
+            {
+                gx.draw_prim_vertices[slot] = vtx;
+                gx.draw_prim_vertex_count = count +% 1u32;
+            }
+        }
+
+        machine decode_and_push(
+            gx: @mutable FlipperGx,
+            mem1: @[u8],
+            stride: u32
+        )
+            reaches none
+        {
+            let vcd_lo: u32 = gx.cp.vcd_lo[0u64];
+            let vcd_hi: u32 = gx.cp.vcd_hi[0u64];
+            let has_vcd: bool8 = (vcd_lo != 0u32) || (vcd_hi != 0u32);
+            let vat_slot: u64 = (gx.draw_vat_index & 0x7u8) as u64;
+            let vertex: |gx_rasterizer|::GxVertex = match has_vcd {
+                true ->
+                    |gx_xf|::gx_decode_cp_vertex_with_mem1(
+                        @gx.draw_vertex_buf,
+                        vcd_lo,
+                        vcd_hi,
+                        gx.cp.vat_a[vat_slot],
+                        @gx.cp_arrays,
+                        @gx.xf,
+                        gx.bp.regs[|gx_rasterizer|::BP_REG_SCISSOR_OFFSET as u64],
+                        mem1
+                    ),
+                false -> |gx_raster_pipeline|::decode_legacy_vertex_buf(@gx.draw_vertex_buf, stride, gx.cp.vertex_format)
+            };
+            let clip_space: bool8 = (!has_vcd) && (gx.cp.vertex_format == |gx_rasterizer|::GxVertexFormat::DirectF32ClipRgba8) && (stride == 16u32);
+            let prim: u8 = gx.draw_prim_base;
+            let is_supported: bool8 = (prim == GX_DRAW_TRIANGLES) || (prim == GX_DRAW_QUADS) || (prim == GX_DRAW_TRIANGLESTRIP) || (prim == GX_DRAW_TRIANGLEFAN);
+            transition is_supported {
+                false -> {},
+                true -> push_prim_vertex(gx, prim, vertex, clip_space)
+            }
+        }
+
+        machine push_prim_vertex(
+            gx: @mutable FlipperGx,
+            prim: u8,
+            vtx: |gx_rasterizer|::GxVertex,
+            clip_space: bool8
+        )
+            reaches none
+        {
+            let count: u32 = gx.draw_prim_vertex_count;
+            let needed: u32 = match prim == GX_DRAW_QUADS {
+                true -> 3u32,
+                false -> 2u32
+            };
+            transition count < needed {
+                true -> buffer_prim_vertex(gx, count, vtx),
+                false -> emit_prim(gx, prim, vtx, clip_space)
+            }
+
+            machine emit_prim(
+                gx: @mutable FlipperGx,
+                prim: u8,
+                vtx: |gx_rasterizer|::GxVertex,
+                clip_space: bool8
+            )
+                reaches none
+            {
+                let v0: |gx_rasterizer|::GxVertex = gx.draw_prim_vertices[0u64];
+                let v1: |gx_rasterizer|::GxVertex = gx.draw_prim_vertices[1u64];
+                let v2: |gx_rasterizer|::GxVertex = gx.draw_prim_vertices[2u64];
+                let flip: bool8 = gx.draw_strip_flip;
+                let tri_a: |gx_rasterizer|::GxVertex = match (prim == GX_DRAW_TRIANGLESTRIP) && flip {
+                    true -> v1,
+                    false -> v0
+                };
+                let tri_b: |gx_rasterizer|::GxVertex = match (prim == GX_DRAW_TRIANGLESTRIP) && flip {
+                    true -> v0,
+                    false -> v1
+                };
+                let tri_c: |gx_rasterizer|::GxVertex = match prim == GX_DRAW_QUADS {
+                    true -> v2,
+                    false -> vtx
+                };
+                enqueue_triangle_op(gx, tri_a, tri_b, tri_c, clip_space);
+                transition prim == GX_DRAW_QUADS {
+                    true -> finish_quad(gx, v0, v2, vtx, clip_space),
+                    false -> update_prim_state(gx, prim, v1, vtx, flip)
+                }
+
+                machine finish_quad(
+                    gx: @mutable FlipperGx,
+                    v0: |gx_rasterizer|::GxVertex,
+                    v2: |gx_rasterizer|::GxVertex,
+                    vtx: |gx_rasterizer|::GxVertex,
+                    clip_space: bool8
+                )
+                    reaches none
+                {
+                    enqueue_triangle_op(gx, v0, v2, vtx, clip_space);
+                    gx.draw_prim_vertex_count = 0u32;
+                }
+
+                machine update_prim_state(
+                    gx: @mutable FlipperGx,
+                    prim: u8,
+                    v1: |gx_rasterizer|::GxVertex,
+                    vtx: |gx_rasterizer|::GxVertex,
+                    flip: bool8
+                )
+                    reaches none
+                {
+                    gx.draw_strip_flip = match prim == GX_DRAW_TRIANGLESTRIP {
+                        true -> !flip,
+                        false -> flip
+                    };
+                    gx.draw_prim_vertices[0u64] = match prim == GX_DRAW_TRIANGLESTRIP {
+                        true -> v1,
+                        false -> gx.draw_prim_vertices[0u64]
+                    };
+                    gx.draw_prim_vertices[1u64] = match (prim == GX_DRAW_TRIANGLESTRIP) || (prim == GX_DRAW_TRIANGLEFAN) {
+                        true -> vtx,
+                        false -> gx.draw_prim_vertices[1u64]
+                    };
+                    gx.draw_prim_vertex_count = match prim == GX_DRAW_TRIANGLES {
+                        true -> 0u32,
+                        false -> gx.draw_prim_vertex_count
+                    };
+                }
+            }
+        }
+
+        machine complete_draw_call(
+            gx: @mutable FlipperGx
+        ) -> GxIngestResult
+            reaches none
+        {
+            gx.parser_phase = GxParserPhase::ExpectOpcode;
+            gx.commands_executed = gx.commands_executed +% 1u64;
+            gx.draw_calls_executed = gx.draw_calls_executed +% 1u64;
+            gx.vertices_submitted = gx.vertices_submitted +% (gx.draw_vertices_remaining as u64);
+            gx.draw_vertices_remaining = 0u32;
+            gx.draw_prim_vertex_count = 0u32;
+            ok_gx_ingest(1u32)
+        }
+    }
+}
+
+machine execute_pending_display_list(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8]
+) -> u32
+    reaches none
+{
+    let dl_addr: u64 = gx.pending_dl_addr as u64;
+    let raw_size: u64 = gx.pending_dl_size as u64;
+    gx.pending_dl_valid = false;
+    let clamped_size: u64 = match raw_size <= GX_MAX_DISPLAY_LIST_BYTES {
+        true -> raw_size,
+        false -> GX_MAX_DISPLAY_LIST_BYTES
+    };
+    let in_bounds: bool8 = (clamped_size > 0u64) && (clamped_size <= mem1.length) && (dl_addr <= mem1.length - clamped_size);
+    gx.display_lists_executed = gx.display_lists_executed +% match in_bounds {
+        true -> 1u64,
+        false -> 0u64
+    };
+    transition in_bounds {
+        false -> 0u32,
+        true -> dl_loop(gx, io, mem1, dl_addr, clamped_size, 0u32)
+    }
+
+    machine dl_loop(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        pos: u64,
+        remaining: u64,
+        completed: u32
+    ) -> u32
+        requires remaining <= mem1.length && pos <= mem1.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> completed,
+            false -> step_dl_byte(gx, io, mem1, pos, remaining, completed)
+        }
+    }
+
+    machine step_dl_byte(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        pos: u64,
+        remaining: u64,
+        completed: u32
+    ) -> u32
+        requires remaining > 0u64 && remaining <= mem1.length && pos <= mem1.length - remaining
+        terminates by remaining
+        reaches none
+    {
+        let res: GxIngestResult = gx_ingest_byte_inner(gx, io, mem1, mem1[pos], false);
+        let next_done: u32 = completed +% res.commands_completed;
+        transition res.desynced {
+            true -> next_done,
+            false -> dl_loop(gx, io, mem1, pos + 1u64, remaining - 1u64, next_done)
+        }
+    }
+}
+
+public machine gx_ingest_byte_with_mem1(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    byte_value: u8
+) -> GxIngestResult
+    reaches none
+{
+    let res: GxIngestResult = gx_ingest_byte_inner(gx, io, mem1, byte_value, true);
+    transition gx.pending_dl_valid && (!res.desynced) {
+        false -> res,
+        true -> run_and_merge(gx, io, mem1, res)
+    }
+
+    machine run_and_merge(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        base_res: GxIngestResult
+    ) -> GxIngestResult
+        reaches none
+    {
+        let dl_cmds: u32 = execute_pending_display_list(gx, io, mem1);
+        GxIngestResult {
+            fault_kind: base_res.fault_kind,
+            domain: base_res.domain,
+            commands_completed: base_res.commands_completed +% dl_cmds,
+            desynced: gx.fifo_desync_detected
+        }
+    }
+}
+
+machine gx_ingest_slice_with_mem1(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    bytes: @[u8],
+    cursor: u64,
+    completed: u32
+) -> GxIngestResult
+    requires cursor <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    transition cursor < bytes.length {
+        false -> ok_gx_ingest(completed),
+        true -> step_slice(gx, io, mem1, bytes, cursor, completed)
+    }
+
+    machine step_slice(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        bytes: @[u8],
+        cursor: u64,
+        completed: u32
+    ) -> GxIngestResult
+        requires cursor < bytes.length
+        terminates by bytes.length - cursor
+        reaches none
+    {
+        let res: GxIngestResult = gx_ingest_byte_with_mem1(gx, io, mem1, bytes[cursor]);
+        let next_done: u32 = completed +% res.commands_completed;
+        transition res.desynced {
+            true -> GxIngestResult {
+                    fault_kind: res.fault_kind,
+                    domain: res.domain,
+                    commands_completed: next_done,
+                    desynced: true
+                },
+            false -> gx_ingest_slice_with_mem1(gx, io, mem1, bytes, cursor + 1u64, next_done)
+        }
+    }
+}
+
+public machine gx_ingest_half_be_with_mem1(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    half_value: u16
+) -> GxIngestResult
+    reaches none
+{
+    let raw: [u8; 2] = [
+        ((half_value >> 8u16) & 0xFFu16) as u8,
+        (half_value & 0xFFu16) as u8
+    ];
+    gx_ingest_slice_with_mem1(gx, io, mem1, @raw[..], 0u64, 0u32)
+}
+
+public machine gx_ingest_word_be_with_mem1(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    word_value: u32
+) -> GxIngestResult
+    reaches none
+{
+    let raw: [u8; 4] = [
+        ((word_value >> 24u32) & 0xFFu32) as u8,
+        ((word_value >> 16u32) & 0xFFu32) as u8,
+        ((word_value >> 8u32) & 0xFFu32) as u8,
+        (word_value & 0xFFu32) as u8
+    ];
+    gx_ingest_slice_with_mem1(gx, io, mem1, @raw[..], 0u64, 0u32)
+}
+
+public machine gx_ingest_byte(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    byte_value: u8
+) -> GxIngestResult
+    reaches none
+{
+    let empty_mem: [u8; 1] = [0u8];
+    gx_ingest_byte_with_mem1(gx, io, @empty_mem[0..0], byte_value)
+}
+
+public machine gx_ingest_half_be(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    half_value: u16
+) -> GxIngestResult
+    reaches none
+{
+    let empty_mem: [u8; 1] = [0u8];
+    gx_ingest_half_be_with_mem1(gx, io, @empty_mem[0..0], half_value)
+}
+
+public machine gx_ingest_word_be(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    word_value: u32
+) -> GxIngestResult
+    reaches none
+{
+    let empty_mem: [u8; 1] = [0u8];
+    gx_ingest_word_be_with_mem1(gx, io, @empty_mem[0..0], word_value)
+}

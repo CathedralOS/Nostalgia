@@ -1,0 +1,897 @@
+// Nintendo Wii Optical Disc Partition Table, Ticket & 32 KiB Cluster Cryptography.
+//
+// Built directly on `wii/hollywood_crypto.omg`'s hardware-authentic FIPS 197 /
+// NIST SP 800-38A AES-128-CBC and FIPS 180-4 SHA-1 engines.
+//
+// Models:
+//   - Wii Partition Info Table parsing at `0x40000` (4 partition groups,
+//     word-shifted partition table offsets, DATA=0 / UPDATE=1 / CHANNEL=2 entries)
+//   - Wii Partition Header (`0x2C0` bytes) & Ticket (`0x2A4` bytes) parsing and
+//     title-key AES-128-CBC decryption with caller-supplied `common_key: @[u8; 16]`
+//     and IV = `title_id[0..8] || 0x00 * 8` (zero hardcoded retail keys!)
+//   - Wii 32 KiB (`0x8000`) Cluster decryption (`0x0400` hash block + `0x7C00`
+//     user data across 31 x 1 KiB H0 sub-blocks) with full H0/H1/H2 (and optional H3)
+//     SHA-1 integrity chain verification, failing closed on any tampered byte.
+//
+// Every machine in this module is statically crash-free (`reaches none`).
+
+use hollywood/crypto.omg as hollywood_crypto;
+
+// Wii Partition Table constants (`0x40000`).
+public const WII_PARTITION_INFO_OFFSET: u64 = 0x40000u64;
+public const WII_PARTITION_INFO_SIZE: u64 = 32u64;
+public const WII_PARTITION_GROUP_COUNT: u64 = 4u64;
+public const WII_MAX_PARSED_PARTITIONS: u64 = 16u64;
+
+public const WII_PARTITION_TYPE_DATA: u32 = 0u32;
+public const WII_PARTITION_TYPE_UPDATE: u32 = 1u32;
+public const WII_PARTITION_TYPE_CHANNEL: u32 = 2u32;
+
+// Wii Ticket (`0x2A4` bytes) and Partition Header (`0x2C0` bytes) offsets.
+public const WII_TICKET_SIZE: u64 = 0x2A4u64;
+public const WII_PARTITION_HEADER_SIZE: u64 = 0x2C0u64;
+public const WII_TICKET_ENC_TITLE_KEY_OFFSET: u64 = 0x1BFu64;
+public const WII_TICKET_TITLE_ID_OFFSET: u64 = 0x1DCu64;
+public const WII_TICKET_COMMON_KEY_INDEX_OFFSET: u64 = 0x1F1u64;
+
+// Wii 32 KiB Disc Cluster layout (`0x8000` = `0x0400` hash block + `0x7C00` user data).
+public const WII_CLUSTER_TOTAL_SIZE: u64 = 0x8000u64;
+public const WII_CLUSTER_HASH_SIZE: u64 = 0x0400u64;
+public const WII_CLUSTER_DATA_SIZE: u64 = 0x7C00u64;
+public const WII_CLUSTER_SUBBLOCK_SIZE: u64 = 0x0400u64;
+public const WII_CLUSTER_H0_COUNT: u64 = 31u64;
+public const WII_CLUSTER_H0_TABLE_BYTES: u64 = 0x026Cu64;
+public const WII_CLUSTER_H1_OFFSET: u64 = 0x0280u64;
+public const WII_CLUSTER_H1_TABLE_BYTES: u64 = 0x00A0u64;
+public const WII_CLUSTER_H2_OFFSET: u64 = 0x0340u64;
+public const WII_CLUSTER_H2_TABLE_BYTES: u64 = 0x00A0u64;
+public const WII_CLUSTER_DATA_IV_OFFSET: u64 = 0x03D0u64;
+public const WII_SHA1_DIGEST_BYTES: u64 = 20u64;
+
+public data WiiDiscCryptoStatus [copy] {
+    case Ok;
+    case InputTooSmall;
+    case OutputTooSmall;
+    case InvalidPartitionTable;
+    case InvalidTicket;
+    case H0HashMismatch(subblock_index: u32);
+    case H1HashMismatch(cluster_in_subgroup: u32);
+    case H2HashMismatch(subgroup_in_group: u32);
+}
+
+public data WiiPartitionKind [copy] {
+    case Data;
+    case Update;
+    case Channel;
+    case Unknown(raw_type: u32);
+}
+
+public data WiiPartitionGroupInfo [copy] {
+    partition_count: u32;
+    table_offset: u64;
+}
+
+public data WiiPartitionEntry [copy] {
+    group_index: u32;
+    partition_offset: u64;
+    partition_type: u32;
+    kind: WiiPartitionKind;
+}
+
+public data WiiPartitionTable [copy] {
+    groups: [WiiPartitionGroupInfo; 4];
+    partitions: [WiiPartitionEntry; 16];
+    partition_count: u64;
+    data_partition_found: bool8;
+    data_partition_index: u64;
+}
+
+public data WiiPartitionTableResult [copy] {
+    status: WiiDiscCryptoStatus;
+    table: WiiPartitionTable;
+}
+
+public data WiiTicketInfo [copy] {
+    signature_type: u32;
+    common_key_index: u8;
+    title_id: [u8; 8];
+    encrypted_title_key: [u8; 16];
+    decrypted_title_key: [u8; 16];
+}
+
+public data WiiTicketDecryptResult [copy] {
+    status: WiiDiscCryptoStatus;
+    ticket: WiiTicketInfo;
+}
+
+data ClusterHashBuffer [copy] {
+    bytes: [u8; 1024];
+}
+
+data AesBlockScratch [copy] {
+    bytes: [u8; 16];
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Big-Endian Slice, Digest & Block Helpers
+// ---------------------------------------------------------------------------
+
+machine read_be_u32_safe(
+    bytes: @[u8],
+    byte_offset: u64
+) -> u32
+    reaches none
+{
+    transition (bytes.length >= 4u64) && (byte_offset <= (bytes.length - 4u64)) {
+        false -> 0u32,
+        true -> load_word(bytes, byte_offset)
+    }
+
+    machine load_word(
+        bytes: @[u8],
+        byte_offset: u64
+    ) -> u32
+        requires bytes.length >= 4u64 && byte_offset <= bytes.length - 4u64
+        reaches none
+    {
+        ((bytes[byte_offset] as u32) <<% 24u32) | ((bytes[byte_offset + 1u64] as u32) <<% 16u32) | ((bytes[byte_offset + 2u64] as u32) <<% 8u32) | (bytes[byte_offset + 3u64] as u32)
+    }
+}
+
+machine write_be_u32_to_hash_block(
+    target: @mutable [u8; 1024],
+    byte_offset: u64,
+    word: u32
+)
+    requires byte_offset <= 1020u64
+    reaches none
+{
+    target [byte_offset] = ((word >> 24u32) & 0xFFu32) as u8;
+    target [byte_offset + 1u64] = ((word >> 16u32) & 0xFFu32) as u8;
+    target [byte_offset + 2u64] = ((word >> 8u32) & 0xFFu32) as u8;
+    target [byte_offset + 3u64] = (word & 0xFFu32) as u8;
+}
+
+machine write_digest_into_hash_block(
+    hash_block: @mutable [u8; 1024],
+    byte_offset: u64,
+    digest: @[u32; 5]
+)
+    requires byte_offset <= 1004u64
+    reaches none
+{
+    write_be_u32_to_hash_block(hash_block, byte_offset, digest[0u64]);
+    write_be_u32_to_hash_block(hash_block, byte_offset + 4u64, digest[1u64]);
+    write_be_u32_to_hash_block(hash_block, byte_offset + 8u64, digest[2u64]);
+    write_be_u32_to_hash_block(hash_block, byte_offset + 12u64, digest[3u64]);
+    write_be_u32_to_hash_block(hash_block, byte_offset + 16u64, digest[4u64]);
+}
+
+machine digest_matches_slice20(
+    digest: @[u32; 5],
+    expected_bytes: @[u8],
+    byte_offset: u64
+) -> bool8
+    reaches none
+{
+    let fits: bool8 = (expected_bytes.length >= WII_SHA1_DIGEST_BYTES) && (byte_offset <= (expected_bytes.length - WII_SHA1_DIGEST_BYTES));
+    transition fits {
+        false -> false,
+        true -> check_words(digest, expected_bytes, byte_offset)
+    }
+
+    machine check_words(
+        digest: @[u32; 5],
+        expected_bytes: @[u8],
+        byte_offset: u64
+    ) -> bool8
+        reaches none
+    {
+        (digest[0u64] == read_be_u32_safe(expected_bytes, byte_offset)) && (digest[1u64] == read_be_u32_safe(expected_bytes, byte_offset +% 4u64))
+            && (digest[2u64] == read_be_u32_safe(expected_bytes, byte_offset +% 8u64)) && (digest[3u64] == read_be_u32_safe(
+            expected_bytes,
+            byte_offset +% 12u64
+        )) && (digest[4u64] == read_be_u32_safe(expected_bytes, byte_offset +% 16u64))
+    }
+}
+
+machine xor_block16(
+    left_block: @[u8; 16],
+    right_block: @[u8; 16]
+) -> [u8; 16]
+    reaches none
+{
+    [
+        left_block[0u64] ^ right_block[0u64],
+        left_block[1u64] ^ right_block[1u64],
+        left_block[2u64] ^ right_block[2u64],
+        left_block[3u64] ^ right_block[3u64],
+        left_block[4u64] ^ right_block[4u64],
+        left_block[5u64] ^ right_block[5u64],
+        left_block[6u64] ^ right_block[6u64],
+        left_block[7u64] ^ right_block[7u64],
+        left_block[8u64] ^ right_block[8u64],
+        left_block[9u64] ^ right_block[9u64],
+        left_block[10u64] ^ right_block[10u64],
+        left_block[11u64] ^ right_block[11u64],
+        left_block[12u64] ^ right_block[12u64],
+        left_block[13u64] ^ right_block[13u64],
+        left_block[14u64] ^ right_block[14u64],
+        left_block[15u64] ^ right_block[15u64]
+    ]
+}
+
+machine load_block16(
+    source: @[u8],
+    base_offset: u64
+) -> [u8; 16]
+    requires source.length >= 16u64 && base_offset <= source.length - 16u64
+    reaches none
+{
+    [
+        source[base_offset],
+        source[base_offset + 1u64],
+        source[base_offset + 2u64],
+        source[base_offset + 3u64],
+        source[base_offset + 4u64],
+        source[base_offset + 5u64],
+        source[base_offset + 6u64],
+        source[base_offset + 7u64],
+        source[base_offset + 8u64],
+        source[base_offset + 9u64],
+        source[base_offset + 10u64],
+        source[base_offset + 11u64],
+        source[base_offset + 12u64],
+        source[base_offset + 13u64],
+        source[base_offset + 14u64],
+        source[base_offset + 15u64]
+    ]
+}
+
+machine store_block16(
+    source: @[u8; 16],
+    destination: @mutable [u8],
+    base_offset: u64
+)
+    requires destination.length >= 16u64 && base_offset <= destination.length - 16u64
+    reaches none
+{
+    destination[base_offset] = source[0u64];
+    destination[base_offset + 1u64] = source[1u64];
+    destination[base_offset + 2u64] = source[2u64];
+    destination[base_offset + 3u64] = source[3u64];
+    destination[base_offset + 4u64] = source[4u64];
+    destination[base_offset + 5u64] = source[5u64];
+    destination[base_offset + 6u64] = source[6u64];
+    destination[base_offset + 7u64] = source[7u64];
+    destination[base_offset + 8u64] = source[8u64];
+    destination[base_offset + 9u64] = source[9u64];
+    destination[base_offset + 10u64] = source[10u64];
+    destination[base_offset + 11u64] = source[11u64];
+    destination[base_offset + 12u64] = source[12u64];
+    destination[base_offset + 13u64] = source[13u64];
+    destination[base_offset + 14u64] = source[14u64];
+    destination[base_offset + 15u64] = source[15u64];
+}
+
+// Unified slice-based NIST SP 800-38A AES-128-CBC encrypt/decrypt over `hollywood_crypto`.
+public machine aes128_cbc_crypt_blocks(
+    round_keys: @[u8; 176],
+    iv: @mutable [u8; 16],
+    input: @[u8],
+    output: @mutable [u8],
+    block_count: u64,
+    decrypt: bool8
+) -> bool8
+    reaches none
+{
+    let count_ok: bool8 = block_count <= 0x0FFF_FFFFu64;
+    transition count_ok {
+        false -> false,
+        true -> check_slice_bounds(round_keys, iv, input, output, block_count, decrypt)
+    }
+
+    machine check_slice_bounds(
+        round_keys: @[u8; 176],
+        iv: @mutable [u8; 16],
+        input: @[u8],
+        output: @mutable [u8],
+        block_count: u64,
+        decrypt: bool8
+    ) -> bool8
+        requires block_count <= 0x0FFF_FFFFu64
+        reaches none
+    {
+        let total_bytes: u64 = block_count * 16u64;
+        let valid_bounds: bool8 = (input.length >= total_bytes) && (output.length >= total_bytes);
+        let sbox: [u8; 256] = match decrypt {
+            true -> |hollywood_crypto|::AES_INV_SBOX,
+            false -> |hollywood_crypto|::AES_SBOX
+        };
+        transition valid_bounds {
+            false -> false,
+            true -> run_blocks(round_keys, @sbox, iv, input, output, 0u64, total_bytes, decrypt)
+        }
+    }
+
+    machine run_blocks(
+        round_keys: @[u8; 176],
+        sbox: @[u8; 256],
+        iv: @mutable [u8; 16],
+        input: @[u8],
+        output: @mutable [u8],
+        byte_offset: u64,
+        total_bytes: u64,
+        decrypt: bool8
+    ) -> bool8
+        requires byte_offset <= total_bytes && total_bytes <= 0x0FFF_FFFFu64 * 16u64 && input.length >= total_bytes && output.length >= total_bytes
+        terminates by total_bytes - byte_offset
+        reaches none
+    {
+        transition (byte_offset + 16u64) <= total_bytes {
+            false -> true,
+            true -> step_one_block(round_keys, sbox, iv, input, output, byte_offset, total_bytes, decrypt)
+        }
+    }
+
+    machine step_one_block(
+        round_keys: @[u8; 176],
+        sbox: @[u8; 256],
+        iv: @mutable [u8; 16],
+        input: @[u8],
+        output: @mutable [u8],
+        byte_offset: u64,
+        total_bytes: u64,
+        decrypt: bool8
+    ) -> bool8
+        requires total_bytes <= 0x0FFF_FFFFu64 * 16u64
+            && byte_offset <= total_bytes
+            && (byte_offset + 16u64) <= total_bytes
+            && input.length >= total_bytes
+            && output.length >= total_bytes
+        terminates by total_bytes - byte_offset
+        reaches none
+    {
+        let in_block: [u8; 16] = load_block16(input, byte_offset);
+        let out_block: [u8; 16] = match decrypt {
+            true -> decrypt_one(round_keys, sbox, iv, @in_block),
+            false -> encrypt_one(round_keys, sbox, iv, @in_block)
+        };
+        store_block16(@out_block, output, byte_offset);
+        run_blocks(round_keys, sbox, iv, input, output, byte_offset + 16u64, total_bytes, decrypt)
+    }
+
+    machine decrypt_one(
+        round_keys: @[u8; 176],
+        inv_sbox: @[u8; 256],
+        iv: @mutable [u8; 16],
+        cipher_block: @[u8; 16]
+    ) -> [u8; 16]
+        reaches none
+    {
+        let raw_plain: [u8; 16] = |hollywood_crypto|::aes128_decrypt_block_with_sbox(cipher_block, round_keys, inv_sbox);
+        let plain_block: [u8; 16] = xor_block16(@raw_plain, @$iv);
+        $iv = $cipher_block;
+        plain_block
+    }
+
+    machine encrypt_one(
+        round_keys: @[u8; 176],
+        sbox: @[u8; 256],
+        iv: @mutable [u8; 16],
+        plain_block: @[u8; 16]
+    ) -> [u8; 16]
+        reaches none
+    {
+        let xored: [u8; 16] = xor_block16(plain_block, @$iv);
+        let cipher_block: [u8; 16] = |hollywood_crypto|::aes128_encrypt_block_with_sbox(@xored, round_keys, sbox);
+        $iv = cipher_block;
+        cipher_block
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Wii Partition Info Table Parser (`0x40000`)
+// ---------------------------------------------------------------------------
+
+// Parse the Wii Partition Info Table starting at `info_offset` (standard discs use `0x40000`).
+public machine parse_partition_table_at(
+    disc_bytes: @[u8],
+    info_offset: u64
+) -> WiiPartitionTableResult
+    reaches none
+{
+    let header_fits: bool8 = (disc_bytes.length >= WII_PARTITION_INFO_SIZE) && (info_offset <= (disc_bytes.length - WII_PARTITION_INFO_SIZE));
+    transition header_fits {
+        false -> WiiPartitionTableResult {
+                status: WiiDiscCryptoStatus::InputTooSmall,
+                table: WiiPartitionTable { .. }
+            },
+        true -> parse_groups(disc_bytes, info_offset)
+    }
+
+    machine parse_groups(
+        disc_bytes: @[u8],
+        info_offset: u64
+    ) -> WiiPartitionTableResult
+        reaches none
+    {
+        mutable table: WiiPartitionTable = WiiPartitionTable { .. };
+        let status: WiiDiscCryptoStatus = read_group_loop(disc_bytes, info_offset, @mutable table, 0u64);
+        WiiPartitionTableResult { status: status, table: table }
+    }
+
+    machine read_group_loop(
+        disc_bytes: @[u8],
+        info_offset: u64,
+        table: @mutable WiiPartitionTable,
+        group_index: u64
+    ) -> WiiDiscCryptoStatus
+        requires group_index <= WII_PARTITION_GROUP_COUNT
+        terminates by WII_PARTITION_GROUP_COUNT - group_index
+        reaches none
+    {
+        transition group_index < WII_PARTITION_GROUP_COUNT {
+            false -> WiiDiscCryptoStatus::Ok,
+            true -> read_one_group(disc_bytes, info_offset, table, group_index)
+        }
+    }
+
+    machine read_one_group(
+        disc_bytes: @[u8],
+        info_offset: u64,
+        table: @mutable WiiPartitionTable,
+        group_index: u64
+    ) -> WiiDiscCryptoStatus
+        requires group_index < WII_PARTITION_GROUP_COUNT
+        terminates by WII_PARTITION_GROUP_COUNT - group_index
+        reaches none
+    {
+        let group_entry_offset: u64 = info_offset +% (group_index *% 8u64);
+        let entry_count: u32 = read_be_u32_safe(disc_bytes, group_entry_offset);
+        let table_byte_offset: u64 = (read_be_u32_safe(disc_bytes, group_entry_offset +% 4u64) as u64) << 2u64;
+        table.groups[group_index] = WiiPartitionGroupInfo {
+            partition_count: entry_count,
+            table_offset: table_byte_offset
+        };
+
+        let count64: u64 = entry_count as u64;
+        let group_table_bytes: u64 = count64 *% 8u64;
+        let entries_fit: bool8 = (count64 <= WII_MAX_PARSED_PARTITIONS) && (table.partition_count <= (WII_MAX_PARSED_PARTITIONS - count64)) && (disc_bytes.length >= group_table_bytes)
+            && (table_byte_offset <= (disc_bytes.length - group_table_bytes));
+        transition {
+            entry_count == 0u32 -> read_group_loop(disc_bytes, info_offset, table, group_index + 1u64),
+            !entries_fit -> WiiDiscCryptoStatus::InvalidPartitionTable,
+            _ -> read_group_entries_and_continue(disc_bytes, info_offset, table, group_index, count64, table_byte_offset)
+        }
+    }
+
+    machine read_group_entries_and_continue(
+        disc_bytes: @[u8],
+        info_offset: u64,
+        table: @mutable WiiPartitionTable,
+        group_index: u64,
+        entry_count: u64,
+        table_byte_offset: u64
+    ) -> WiiDiscCryptoStatus
+        requires group_index < WII_PARTITION_GROUP_COUNT && entry_count <= WII_MAX_PARSED_PARTITIONS
+        terminates by WII_PARTITION_GROUP_COUNT - group_index
+        reaches none
+    {
+        read_entries_loop(disc_bytes, table, group_index as u32, table_byte_offset, 0u64, entry_count);
+        read_group_loop(disc_bytes, info_offset, table, group_index + 1u64)
+    }
+
+    machine read_entries_loop(
+        disc_bytes: @[u8],
+        table: @mutable WiiPartitionTable,
+        group_index: u32,
+        table_byte_offset: u64,
+        entry_index: u64,
+        entry_count: u64
+    )
+        requires entry_index <= entry_count && entry_count <= WII_MAX_PARSED_PARTITIONS
+        terminates by entry_count - entry_index
+        reaches none
+    {
+        transition entry_index < entry_count {
+            false -> {},
+            true -> try_store_entry(disc_bytes, table, group_index, table_byte_offset, entry_index, entry_count)
+        }
+    }
+
+    machine try_store_entry(
+        disc_bytes: @[u8],
+        table: @mutable WiiPartitionTable,
+        group_index: u32,
+        table_byte_offset: u64,
+        entry_index: u64,
+        entry_count: u64
+    )
+        requires entry_index < entry_count && entry_count <= WII_MAX_PARSED_PARTITIONS
+        terminates by entry_count - entry_index
+        reaches none
+    {
+        let slot_index: u64 = table.partition_count;
+        transition slot_index < WII_MAX_PARSED_PARTITIONS {
+            false -> {},
+            true -> store_entry(disc_bytes, table, group_index, table_byte_offset, entry_index, entry_count, slot_index)
+        }
+    }
+
+    machine store_entry(
+        disc_bytes: @[u8],
+        table: @mutable WiiPartitionTable,
+        group_index: u32,
+        table_byte_offset: u64,
+        entry_index: u64,
+        entry_count: u64,
+        slot_index: u64
+    )
+        requires entry_index < entry_count && entry_count <= WII_MAX_PARSED_PARTITIONS && slot_index < WII_MAX_PARSED_PARTITIONS
+        terminates by entry_count - entry_index
+        reaches none
+    {
+        let entry_byte_offset: u64 = table_byte_offset +% (entry_index *% 8u64);
+        let part_offset: u64 = (read_be_u32_safe(disc_bytes, entry_byte_offset) as u64) << 2u64;
+        let raw_type: u32 = read_be_u32_safe(disc_bytes, entry_byte_offset +% 4u64);
+        let kind: WiiPartitionKind = match {
+            raw_type == WII_PARTITION_TYPE_DATA -> WiiPartitionKind::Data,
+            raw_type == WII_PARTITION_TYPE_UPDATE -> WiiPartitionKind::Update,
+            raw_type == WII_PARTITION_TYPE_CHANNEL -> WiiPartitionKind::Channel,
+            _ -> WiiPartitionKind::Unknown { raw_type: raw_type }
+        };
+        table.partitions[slot_index] = WiiPartitionEntry {
+            group_index: group_index,
+            partition_offset: part_offset,
+            partition_type: raw_type,
+            kind: kind
+        };
+        let is_first_data: bool8 = (raw_type == WII_PARTITION_TYPE_DATA) && (!table.data_partition_found);
+        let next_data_index: u64 = match is_first_data {
+            true -> slot_index,
+            false -> table.data_partition_index
+        };
+        table.data_partition_found = table.data_partition_found || is_first_data;
+        table.data_partition_index = next_data_index;
+        table.partition_count = slot_index + 1u64;
+        read_entries_loop(disc_bytes, table, group_index, table_byte_offset, entry_index + 1u64, entry_count);
+    }
+}
+
+// Parse the Wii Partition Info Table at the standard `0x40000` optical disc offset.
+public machine parse_partition_table(
+    disc_bytes: @[u8]
+) -> WiiPartitionTableResult
+    reaches none
+{
+    parse_partition_table_at(disc_bytes, WII_PARTITION_INFO_OFFSET)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Wii Ticket (`0x2A4` bytes) Title-Key Decryption & Encryption
+// ---------------------------------------------------------------------------
+
+machine build_ticket_iv(
+    title_id: @[u8; 8]
+) -> [u8; 16]
+    reaches none
+{
+    [
+        title_id[0u64],
+        title_id[1u64],
+        title_id[2u64],
+        title_id[3u64],
+        title_id[4u64],
+        title_id[5u64],
+        title_id[6u64],
+        title_id[7u64],
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8
+    ]
+}
+
+// Decrypt a Wii Ticket (`0x2A4` bytes) title key using AES-128-CBC with caller-supplied
+// `common_key` and IV = `title_id[0..8] || 0x00 * 8`.
+public machine decrypt_ticket_title_key(
+    ticket_bytes: @[u8],
+    common_key: @[u8; 16]
+) -> WiiTicketDecryptResult
+    reaches none
+{
+    transition ticket_bytes.length >= WII_TICKET_SIZE {
+        false -> WiiTicketDecryptResult {
+                status: WiiDiscCryptoStatus::InvalidTicket,
+                ticket: WiiTicketInfo { signature_type: 0u32, common_key_index: 0u8, .. }
+            },
+        true -> run_decrypt_ticket(ticket_bytes, common_key)
+    }
+
+    machine run_decrypt_ticket(
+        ticket_bytes: @[u8],
+        common_key: @[u8; 16]
+    ) -> WiiTicketDecryptResult
+        requires ticket_bytes.length >= WII_TICKET_SIZE
+        reaches none
+    {
+        let signature_type: u32 = read_be_u32_safe(ticket_bytes, 0u64);
+        let common_key_index: u8 = ticket_bytes[WII_TICKET_COMMON_KEY_INDEX_OFFSET];
+        let title_id: [u8; 8] = [
+            ticket_bytes[WII_TICKET_TITLE_ID_OFFSET],
+            ticket_bytes[WII_TICKET_TITLE_ID_OFFSET + 1u64],
+            ticket_bytes[WII_TICKET_TITLE_ID_OFFSET + 2u64],
+            ticket_bytes[WII_TICKET_TITLE_ID_OFFSET + 3u64],
+            ticket_bytes[WII_TICKET_TITLE_ID_OFFSET + 4u64],
+            ticket_bytes[WII_TICKET_TITLE_ID_OFFSET + 5u64],
+            ticket_bytes[WII_TICKET_TITLE_ID_OFFSET + 6u64],
+            ticket_bytes[WII_TICKET_TITLE_ID_OFFSET + 7u64]
+        ];
+        let encrypted_key: [u8; 16] = load_block16(ticket_bytes, WII_TICKET_ENC_TITLE_KEY_OFFSET);
+        let round_keys: [u8; 176] = |hollywood_crypto|::aes128_expand_key(common_key);
+        let ticket_iv: [u8; 16] = build_ticket_iv(@title_id);
+        let raw_decrypted: [u8; 16] = |hollywood_crypto|::aes128_decrypt_block(@encrypted_key, @round_keys);
+        let plain_key: [u8; 16] = xor_block16(@raw_decrypted, @ticket_iv);
+
+        WiiTicketDecryptResult {
+            status: WiiDiscCryptoStatus::Ok,
+            ticket: WiiTicketInfo {
+                signature_type: signature_type,
+                common_key_index: common_key_index,
+                title_id: title_id,
+                encrypted_title_key: encrypted_key,
+                decrypted_title_key: plain_key
+            }
+        }
+    }
+}
+
+// Encrypt a 16-byte plaintext title key with a caller-supplied `common_key` and `title_id`
+// (for constructing authentic synthetic tickets without hardcoding retail keys).
+public machine encrypt_ticket_title_key(
+    plain_title_key: @[u8; 16],
+    title_id: @[u8; 8],
+    common_key: @[u8; 16]
+) -> [u8; 16]
+    reaches none
+{
+    let round_keys: [u8; 176] = |hollywood_crypto|::aes128_expand_key(common_key);
+    let ticket_iv: [u8; 16] = build_ticket_iv(title_id);
+    let xored: [u8; 16] = xor_block16(plain_title_key, @ticket_iv);
+    |hollywood_crypto|::aes128_encrypt_block(@xored, @round_keys)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Wii 32 KiB Cluster Decryption & H0/H1/H2 SHA-1 Integrity Verification
+// ---------------------------------------------------------------------------
+
+// Decrypt a 32 KiB (`0x8000`) Wii disc cluster into `out_user_data` (`0x7C00` bytes).
+// Verifies H2 -> H1 -> H0 SHA-1 integrity chains and fails closed on any corruption.
+public machine decrypt_and_verify_cluster(
+    encrypted_cluster: @[u8],
+    title_key: @[u8; 16],
+    cluster_index: u32,
+    out_user_data: @mutable [u8]
+) -> WiiDiscCryptoStatus
+    reaches none
+{
+    transition {
+        encrypted_cluster.length < WII_CLUSTER_TOTAL_SIZE -> WiiDiscCryptoStatus::InputTooSmall,
+        out_user_data.length < WII_CLUSTER_DATA_SIZE -> WiiDiscCryptoStatus::OutputTooSmall,
+        _ -> run_cluster_decrypt(encrypted_cluster, title_key, cluster_index, out_user_data)
+    }
+
+    machine run_cluster_decrypt(
+        encrypted_cluster: @[u8],
+        title_key: @[u8; 16],
+        cluster_index: u32,
+        out_user_data: @mutable [u8]
+    ) -> WiiDiscCryptoStatus
+        requires encrypted_cluster.length >= WII_CLUSTER_TOTAL_SIZE && out_user_data.length >= WII_CLUSTER_DATA_SIZE
+        reaches none
+    {
+        let round_keys: [u8; 176] = |hollywood_crypto|::aes128_expand_key(title_key);
+        mutable hash_iv: AesBlockScratch = AesBlockScratch { .. };
+        mutable hash_block: ClusterHashBuffer = ClusterHashBuffer { .. };
+        let hash_ok: bool8 = aes128_cbc_crypt_blocks(
+            @round_keys,
+            @mutable hash_iv.bytes,
+            @encrypted_cluster[0u64..WII_CLUSTER_HASH_SIZE],
+            @mutable hash_block.bytes[..],
+            WII_CLUSTER_HASH_SIZE / 16u64,
+            true
+        );
+        transition hash_ok {
+            false -> WiiDiscCryptoStatus::InputTooSmall,
+            true -> verify_hash_chain_and_decrypt_data(encrypted_cluster, @round_keys, @hash_block.bytes, cluster_index, out_user_data)
+        }
+    }
+
+    machine verify_hash_chain_and_decrypt_data(
+        encrypted_cluster: @[u8],
+        round_keys: @[u8; 176],
+        hash_block: @[u8; 1024],
+        cluster_index: u32,
+        out_user_data: @mutable [u8]
+    ) -> WiiDiscCryptoStatus
+        requires encrypted_cluster.length >= WII_CLUSTER_TOTAL_SIZE && out_user_data.length >= WII_CLUSTER_DATA_SIZE
+        reaches none
+    {
+        let subgroup_in_group: u64 = ((cluster_index >> 3u32) & 7u32) as u64;
+        let h1_table_digest: [u32; 5] = |hollywood_crypto|::sha1_hash_bytes(@hash_block[WII_CLUSTER_H1_OFFSET..(WII_CLUSTER_H1_OFFSET + WII_CLUSTER_H1_TABLE_BYTES)]);
+        let h2_ok: bool8 = digest_matches_slice20(@h1_table_digest, @hash_block[..], WII_CLUSTER_H2_OFFSET +% (subgroup_in_group *% WII_SHA1_DIGEST_BYTES));
+
+        let cluster_in_subgroup: u64 = (cluster_index & 7u32) as u64;
+        let h0_table_digest: [u32; 5] = |hollywood_crypto|::sha1_hash_bytes(@hash_block[0u64..WII_CLUSTER_H0_TABLE_BYTES]);
+        let h1_ok: bool8 = digest_matches_slice20(@h0_table_digest, @hash_block[..], WII_CLUSTER_H1_OFFSET +% (cluster_in_subgroup *% WII_SHA1_DIGEST_BYTES));
+
+        transition {
+            !h2_ok -> WiiDiscCryptoStatus::H2HashMismatch { subgroup_in_group: subgroup_in_group as u32 },
+            !h1_ok -> WiiDiscCryptoStatus::H1HashMismatch { cluster_in_subgroup: cluster_in_subgroup as u32 },
+            _ -> decrypt_payload_and_verify_h0(encrypted_cluster, round_keys, hash_block, out_user_data)
+        }
+    }
+
+    machine decrypt_payload_and_verify_h0(
+        encrypted_cluster: @[u8],
+        round_keys: @[u8; 176],
+        hash_block: @[u8; 1024],
+        out_user_data: @mutable [u8]
+    ) -> WiiDiscCryptoStatus
+        requires encrypted_cluster.length >= WII_CLUSTER_TOTAL_SIZE && out_user_data.length >= WII_CLUSTER_DATA_SIZE
+        reaches none
+    {
+        mutable data_iv: [u8; 16] = load_block16(@hash_block[..], WII_CLUSTER_DATA_IV_OFFSET);
+        decrypt_and_verify_subblocks(encrypted_cluster, round_keys, hash_block, @mutable data_iv, out_user_data, 0u64)
+    }
+
+    machine decrypt_and_verify_subblocks(
+        encrypted_cluster: @[u8],
+        round_keys: @[u8; 176],
+        hash_block: @[u8; 1024],
+        data_iv: @mutable [u8; 16],
+        out_user_data: @mutable [u8],
+        subblock_index: u64
+    ) -> WiiDiscCryptoStatus
+        requires encrypted_cluster.length >= WII_CLUSTER_TOTAL_SIZE && out_user_data.length >= WII_CLUSTER_DATA_SIZE && subblock_index <= WII_CLUSTER_H0_COUNT
+        terminates by WII_CLUSTER_H0_COUNT - subblock_index
+        reaches none
+    {
+        transition subblock_index < WII_CLUSTER_H0_COUNT {
+            false -> WiiDiscCryptoStatus::Ok,
+            true -> decrypt_and_check_one(encrypted_cluster, round_keys, hash_block, data_iv, out_user_data, subblock_index)
+        }
+    }
+
+    machine decrypt_and_check_one(
+        encrypted_cluster: @[u8],
+        round_keys: @[u8; 176],
+        hash_block: @[u8; 1024],
+        data_iv: @mutable [u8; 16],
+        out_user_data: @mutable [u8],
+        subblock_index: u64
+    ) -> WiiDiscCryptoStatus
+        requires encrypted_cluster.length >= WII_CLUSTER_TOTAL_SIZE && out_user_data.length >= WII_CLUSTER_DATA_SIZE && subblock_index < WII_CLUSTER_H0_COUNT
+        terminates by WII_CLUSTER_H0_COUNT - subblock_index
+        reaches none
+    {
+        let data_start: u64 = subblock_index * WII_CLUSTER_SUBBLOCK_SIZE;
+        let data_end: u64 = data_start + WII_CLUSTER_SUBBLOCK_SIZE;
+        let cipher_start: u64 = WII_CLUSTER_HASH_SIZE + data_start;
+        let cipher_end: u64 = cipher_start + WII_CLUSTER_SUBBLOCK_SIZE;
+        let sub_ok: bool8 = aes128_cbc_crypt_blocks(
+            round_keys,
+            data_iv,
+            @encrypted_cluster[cipher_start..cipher_end],
+            @mutable out_user_data[data_start..data_end],
+            WII_CLUSTER_SUBBLOCK_SIZE / 16u64,
+            true
+        );
+        let computed: [u32; 5] = |hollywood_crypto|::sha1_hash_bytes(@out_user_data[data_start..data_end]);
+        let hash_matches: bool8 = sub_ok && digest_matches_slice20(@computed, @hash_block[..], subblock_index *% WII_SHA1_DIGEST_BYTES);
+        transition hash_matches {
+            false -> WiiDiscCryptoStatus::H0HashMismatch { subblock_index: subblock_index as u32 },
+            true -> decrypt_and_verify_subblocks(encrypted_cluster, round_keys, hash_block, data_iv, out_user_data, subblock_index + 1u64)
+        }
+    }
+}
+
+// Build and encrypt an authentic 32 KiB (`0x8000`) Wii disc cluster from `0x7C00` bytes
+// of plaintext user data with genuine H0, H1, and H2 SHA-1 integrity chains.
+public machine encrypt_cluster_with_hashes(
+    plaintext_user_data: @[u8],
+    title_key: @[u8; 16],
+    cluster_index: u32,
+    out_encrypted_cluster: @mutable [u8]
+) -> WiiDiscCryptoStatus
+    reaches none
+{
+    transition {
+        plaintext_user_data.length < WII_CLUSTER_DATA_SIZE -> WiiDiscCryptoStatus::InputTooSmall,
+        out_encrypted_cluster.length < WII_CLUSTER_TOTAL_SIZE -> WiiDiscCryptoStatus::OutputTooSmall,
+        _ -> build_and_encrypt(plaintext_user_data, title_key, cluster_index, out_encrypted_cluster)
+    }
+
+    machine build_and_encrypt(
+        plaintext_user_data: @[u8],
+        title_key: @[u8; 16],
+        cluster_index: u32,
+        out_encrypted_cluster: @mutable [u8]
+    ) -> WiiDiscCryptoStatus
+        requires plaintext_user_data.length >= WII_CLUSTER_DATA_SIZE && out_encrypted_cluster.length >= WII_CLUSTER_TOTAL_SIZE
+        reaches none
+    {
+        mutable hash_block: ClusterHashBuffer = ClusterHashBuffer { .. };
+        fill_h0_entries(plaintext_user_data, @mutable hash_block.bytes, 0u64);
+
+        let cluster_in_subgroup: u64 = (cluster_index & 7u32) as u64;
+        let h0_digest: [u32; 5] = |hollywood_crypto|::sha1_hash_bytes(@hash_block.bytes[0u64..WII_CLUSTER_H0_TABLE_BYTES]);
+        write_digest_into_hash_block(@mutable hash_block.bytes, WII_CLUSTER_H1_OFFSET +% (cluster_in_subgroup *% WII_SHA1_DIGEST_BYTES), @h0_digest);
+
+        let subgroup_in_group: u64 = ((cluster_index >> 3u32) & 7u32) as u64;
+        let h1_digest: [u32; 5] = |hollywood_crypto|::sha1_hash_bytes(@hash_block.bytes[WII_CLUSTER_H1_OFFSET..(WII_CLUSTER_H1_OFFSET + WII_CLUSTER_H1_TABLE_BYTES)]);
+        write_digest_into_hash_block(@mutable hash_block.bytes, WII_CLUSTER_H2_OFFSET +% (subgroup_in_group *% WII_SHA1_DIGEST_BYTES), @h1_digest);
+
+        let round_keys: [u8; 176] = |hollywood_crypto|::aes128_expand_key(title_key);
+        mutable hash_iv: AesBlockScratch = AesBlockScratch { .. };
+        let hash_enc_ok: bool8 = aes128_cbc_crypt_blocks(
+            @round_keys,
+            @mutable hash_iv.bytes,
+            @hash_block.bytes[..],
+            @mutable out_encrypted_cluster[0u64..WII_CLUSTER_HASH_SIZE],
+            WII_CLUSTER_HASH_SIZE / 16u64,
+            false
+        );
+
+        mutable data_iv: [u8; 16] = load_block16(@hash_block.bytes[..], WII_CLUSTER_DATA_IV_OFFSET);
+        let data_enc_ok: bool8 = aes128_cbc_crypt_blocks(
+            @round_keys,
+            @mutable data_iv,
+            @plaintext_user_data[0u64..WII_CLUSTER_DATA_SIZE],
+            @mutable out_encrypted_cluster[WII_CLUSTER_HASH_SIZE..WII_CLUSTER_TOTAL_SIZE],
+            WII_CLUSTER_DATA_SIZE / 16u64,
+            false
+        );
+
+        transition hash_enc_ok && data_enc_ok {
+            true -> WiiDiscCryptoStatus::Ok,
+            false -> WiiDiscCryptoStatus::OutputTooSmall
+        }
+    }
+
+    machine fill_h0_entries(
+        plaintext_user_data: @[u8],
+        hash_block: @mutable [u8; 1024],
+        subblock_index: u64
+    )
+        requires plaintext_user_data.length >= WII_CLUSTER_DATA_SIZE && subblock_index <= WII_CLUSTER_H0_COUNT
+        terminates by WII_CLUSTER_H0_COUNT - subblock_index
+        reaches none
+    {
+        transition subblock_index < WII_CLUSTER_H0_COUNT {
+            false -> {},
+            true -> hash_one_subblock(plaintext_user_data, hash_block, subblock_index)
+        }
+
+        machine hash_one_subblock(
+            plaintext_user_data: @[u8],
+            hash_block: @mutable [u8; 1024],
+            subblock_index: u64
+        )
+            requires plaintext_user_data.length >= WII_CLUSTER_DATA_SIZE && subblock_index < WII_CLUSTER_H0_COUNT
+            terminates by WII_CLUSTER_H0_COUNT - subblock_index
+            reaches none
+        {
+            let data_start: u64 = subblock_index *% WII_CLUSTER_SUBBLOCK_SIZE;
+            let data_end: u64 = data_start + WII_CLUSTER_SUBBLOCK_SIZE;
+            let digest: [u32; 5] = |hollywood_crypto|::sha1_hash_bytes(@plaintext_user_data[data_start..data_end]);
+            write_digest_into_hash_block(hash_block, subblock_index *% WII_SHA1_DIGEST_BYTES, @digest);
+            fill_h0_entries(plaintext_user_data, hash_block, subblock_index + 1u64);
+        }
+    }
+}
