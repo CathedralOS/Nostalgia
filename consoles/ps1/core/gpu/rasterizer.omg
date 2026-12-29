@@ -1,0 +1,1045 @@
+// PlayStation 1 GPU Primitive Rasterizer (`reaches none`).
+//
+// Implements hardware-accurate flat, Gouraud, and textured (4/8/15-bit CLUT)
+// triangles, rectangles/sprites, and flat/Gouraud lines & streaming polylines
+// clipped strictly to the active GP0 drawing area.
+
+use gpu/vram.omg;
+
+public machine sign_extend_11(
+    raw: u32
+) -> i32
+    reaches none
+{
+    let masked: u32 = raw & 0x7FFu32;
+    transition masked >= 1024u32 {
+        true -> (masked as i32) - 2048,
+        false -> masked as i32
+    }
+}
+
+public machine edge_cross(
+    ax: i32,
+    ay: i32,
+    bx: i32,
+    by: i32,
+    px: i32,
+    py: i32
+) -> i64
+    reaches none
+{
+    let dx1: i64 = (bx as i64) -% (ax as i64);
+    let dy1: i64 = (py as i64) -% (ay as i64);
+    let dy2: i64 = (by as i64) -% (ay as i64);
+    let dx2: i64 = (px as i64) -% (ax as i64);
+    (dx1 *% dy1) -% (dy2 *% dx2)
+}
+
+const TRI_BAYER: [i32; 16] = [
+    -4, 0, -3, 1,
+    2, -2, 3, -1,
+    -3, 1, -4, 0,
+    3, -1, 2, -2
+];
+
+data TriSetup [copy] {
+    dw0_dx: i64;
+    dw1_dx: i64;
+    dw2_dx: i64;
+    dw0_dy: i64;
+    dw1_dy: i64;
+    dw2_dy: i64;
+    b0: i64;
+    b1: i64;
+    b2: i64;
+    // 20.12 fixed-point per-pixel horizontal & vertical gradients (authentic PS1 GPU precision)
+    dr_dx: i64; dr_dy: i64;
+    dg_dx: i64; dg_dy: i64;
+    db_dx: i64; db_dy: i64;
+    du_dx: i64; du_dy: i64;
+    dv_dx: i64; dv_dy: i64;
+    r_flat: u32; g_flat: u32; b_flat: u32;
+    flat_px15: u16;
+    fast_flat_px15: u16;
+    mask_or: u16;
+    // Fast span specialization code:
+    // 1 = flat opaque, 2 = gouraud opaque, 3 = textured opaque (non-semi, non-check-mask), 0 = general
+    fast_kind: u8;
+    dither_en: bool8;
+    textured: bool8;
+    gouraud: bool8;
+    semi_trans: bool8;
+    raw_tex: bool8;
+    tex_depth: u8;
+    tp_x: u32;
+    tp_y: u32;
+    clut_x: u32;
+    clut_y: u32;
+    // Precomputed texture window masks & VRAM bases (eliminates per-pixel shifts)
+    tw_inv_mx: u32;
+    tw_inv_my: u32;
+    tw_ox: u32;
+    tw_oy: u32;
+    tex_base_x: u32;
+    tex_base_y: u32;
+    clut_row_base: u64;
+}
+
+// Rasterize one triangle (flat, Gouraud, and/or textured with CLUT) bounded strictly to draw clip!
+// Uses exact incremental integer edge-function stepping and convex scanline early-exit.
+public machine rasterize_triangle(
+    gpu: @|vram|::GpuDrawContext,
+    vram: @mutable [u16],
+    x0: i32, y0: i32, c0: u32, u0: i32, v0: i32,
+    x1: i32, y1: i32, c1: u32, u1: i32, v1: i32,
+    x2: i32, y2: i32, c2: u32, u2: i32, v2: i32,
+    textured: bool8,
+    gouraud: bool8,
+    semi_trans: bool8,
+    raw_tex: bool8,
+    tex_depth: u8,
+    tp_x: u32,
+    tp_y: u32,
+    clut_x: u32,
+    clut_y: u32
+)
+    reaches none
+{
+    let area: i64 = edge_cross(x0, y0, x1, y1, x2, y2);
+    transition area == 0 {
+        true -> {},
+        false -> rasterize_nonzero(
+            gpu, vram,
+            x0, y0, c0, u0, v0,
+            x1, y1, c1, u1, v1,
+            x2, y2, c2, u2, v2,
+            area, textured, gouraud, semi_trans, raw_tex, tex_depth, tp_x, tp_y, clut_x, clut_y
+        )
+    }
+
+    machine min3(a: i32, b: i32, c: i32) -> i32 reaches none {
+        let ab: i32 = match a < b { true -> a, false -> b };
+        transition ab < c { true -> ab, false -> c }
+    }
+
+    machine max3(a: i32, b: i32, c: i32) -> i32 reaches none {
+        let ab: i32 = match a > b { true -> a, false -> b };
+        transition ab > c { true -> ab, false -> c }
+    }
+
+    machine clamp_i32(v: i32, lo: i32, hi: i32) -> i32 reaches none {
+        transition {
+            v < lo -> lo,
+            v > hi -> hi,
+            _ -> v
+        }
+    }
+
+    machine rasterize_nonzero(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        x0: i32, y0: i32, c0: u32, u0: i32, v0: i32,
+        x1: i32, y1: i32, c1: u32, u1: i32, v1: i32,
+        x2: i32, y2: i32, c2: u32, u2: i32, v2: i32,
+        area: i64,
+        textured: bool8,
+        gouraud: bool8,
+        semi_trans: bool8,
+        raw_tex: bool8,
+        tex_depth: u8,
+        tp_x: u32,
+        tp_y: u32,
+        clut_x: u32,
+        clut_y: u32
+    )
+        requires area != 0
+        reaches none
+    {
+        // PS1 hardware rejects triangles wider than 1023 or taller than 511.
+        let min_x_raw: i32 = min3(x0, x1, x2);
+        let max_x_raw: i32 = max3(x0, x1, x2);
+        let min_y_raw: i32 = min3(y0, y1, y2);
+        let max_y_raw: i32 = max3(y0, y1, y2);
+        let span_x: i64 = (max_x_raw as i64) -% (min_x_raw as i64);
+        let span_y: i64 = (max_y_raw as i64) -% (min_y_raw as i64);
+        let too_big: bool8 = (span_x >= 1024) || (span_y >= 512) || (span_x < 0) || (span_y < 0);
+        let c_min_x: i32 = clamp_i32(min_x_raw, gpu.draw_area_left, gpu.draw_area_right);
+        let c_max_x: i32 = clamp_i32(max_x_raw, gpu.draw_area_left, gpu.draw_area_right);
+        let c_min_y: i32 = clamp_i32(min_y_raw, gpu.draw_area_top, gpu.draw_area_bottom);
+        let c_max_y: i32 = clamp_i32(max_y_raw, gpu.draw_area_top, gpu.draw_area_bottom);
+        transition too_big {
+            true -> {},
+            false -> run_bbox(
+                gpu, vram,
+                x0, y0, c0, u0, v0,
+                x1, y1, c1, u1, v1,
+                x2, y2, c2, u2, v2,
+                area,
+                c_min_x, c_max_x, c_min_y, c_max_y,
+                textured, gouraud, semi_trans, raw_tex, tex_depth, tp_x, tp_y, clut_x, clut_y
+            )
+        }
+    }
+
+    machine run_bbox(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        x0: i32, y0: i32, c0: u32, u0: i32, v0: i32,
+        x1: i32, y1: i32, c1: u32, u1: i32, v1: i32,
+        x2: i32, y2: i32, c2: u32, u2: i32, v2: i32,
+        area: i64,
+        min_x: i32, max_x: i32, min_y: i32, max_y: i32,
+        textured: bool8, gouraud: bool8, semi_trans: bool8, raw_tex: bool8,
+        tex_depth: u8, tp_x: u32, tp_y: u32, clut_x: u32, clut_y: u32
+    )
+        requires area != 0
+        reaches none
+    {
+        let area_pos: bool8 = area > 0;
+        let abs_area: u64 = match area_pos {
+            true -> area as u64,
+            false -> match area > -9223372036854775807 {
+                true -> (0 - area) as u64,
+                false -> 1u64
+            }
+        };
+        let valid_box: bool8 = (abs_area > 0u64) && (min_x <= max_x) && (min_y <= max_y) && (min_x >= 0) && (max_x < 1024) && (min_y >= 0) && (max_y < 512);
+        transition valid_box {
+            false -> {},
+            true -> orient_and_scan(
+                gpu, vram,
+                x0, y0, c0, u0, v0,
+                x1, y1, c1, u1, v1,
+                x2, y2, c2, u2, v2,
+                area_pos, abs_area, min_x, max_x, min_y, max_y,
+                textured, gouraud, semi_trans, raw_tex, tex_depth, tp_x, tp_y, clut_x, clut_y
+            )
+        }
+    }
+
+    // Orient vertices so edge_cross(v0, v1, v2) > 0 (clockwise in Y-down VRAM) for exact top-left fill rule.
+    machine orient_and_scan(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        x0: i32, y0: i32, c0: u32, u0: i32, v0: i32,
+        x1: i32, y1: i32, c1: u32, u1: i32, v1: i32,
+        x2: i32, y2: i32, c2: u32, u2: i32, v2: i32,
+        area_pos: bool8, abs_area: u64,
+        min_x: i32, max_x: i32, min_y: i32, max_y: i32,
+        textured: bool8, gouraud: bool8, semi_trans: bool8, raw_tex: bool8,
+        tex_depth: u8, tp_x: u32, tp_y: u32, clut_x: u32, clut_y: u32
+    )
+        requires abs_area > 0u64 && min_x >= 0 && min_x <= max_x && max_x < 1024 && min_y >= 0 && min_y <= max_y && max_y < 512
+        reaches none
+    {
+        transition area_pos {
+            true -> setup_and_scan(
+                gpu, vram,
+                x0, y0, c0, u0, v0,
+                x1, y1, c1, u1, v1,
+                x2, y2, c2, u2, v2,
+                abs_area, min_x, max_x, min_y, max_y,
+                textured, gouraud, semi_trans, raw_tex, tex_depth, tp_x, tp_y, clut_x, clut_y
+            ),
+            false -> setup_and_scan(
+                gpu, vram,
+                x0, y0, c0, u0, v0,
+                x2, y2, c2, u2, v2,
+                x1, y1, c1, u1, v1,
+                abs_area, min_x, max_x, min_y, max_y,
+                textured, gouraud, semi_trans, raw_tex, tex_depth, tp_x, tp_y, clut_x, clut_y
+            )
+        }
+    }
+
+    machine edge_bias(ax: i32, ay: i32, bx: i32, by: i32) -> i64 reaches none {
+        // PS1 top-left fill rule (clockwise in Y-down screen space):
+        // Left edges go UP (by < ay), top edges go RIGHT (by == ay && bx > ax).
+        let is_top_left: bool8 = (by < ay) || ((by == ay) && (bx > ax));
+        transition is_top_left { true -> 0, false -> -1 }
+    }
+
+    machine setup_and_scan(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        x0: i32, y0: i32, c0: u32, u0: i32, v0: i32,
+        x1: i32, y1: i32, c1: u32, u1: i32, v1: i32,
+        x2: i32, y2: i32, c2: u32, u2: i32, v2: i32,
+        abs_area: u64,
+        min_x: i32, max_x: i32, min_y: i32, max_y: i32,
+        textured: bool8, gouraud: bool8, semi_trans: bool8, raw_tex: bool8,
+        tex_depth: u8, tp_x: u32, tp_y: u32, clut_x: u32, clut_y: u32
+    )
+        requires abs_area > 0u64 && min_x >= 0 && min_x <= max_x && max_x < 1024 && min_y >= 0 && min_y <= max_y && max_y < 512
+        reaches none
+    {
+        let area_i64: i64 = match abs_area <= 0x7FFF_FFFF_FFFF_FFFFu64 { true -> abs_area as i64, false -> 1 };
+        let dw0_dx: i64 = (y1 as i64) -% (y2 as i64);
+        let dw1_dx: i64 = (y2 as i64) -% (y0 as i64);
+        let dw2_dx: i64 = (y0 as i64) -% (y1 as i64);
+        let dw0_dy: i64 = (x2 as i64) -% (x1 as i64);
+        let dw1_dy: i64 = (x0 as i64) -% (x2 as i64);
+        let dw2_dy: i64 = (x1 as i64) -% (x0 as i64);
+
+        let r0: i64 = (c0 & 0xFFu32) as i64;
+        let g0: i64 = ((c0 >>% 8u32) & 0xFFu32) as i64;
+        let b0_c: i64 = ((c0 >>% 16u32) & 0xFFu32) as i64;
+        let r1: i64 = (c1 & 0xFFu32) as i64;
+        let g1: i64 = ((c1 >>% 8u32) & 0xFFu32) as i64;
+        let b1_c: i64 = ((c1 >>% 16u32) & 0xFFu32) as i64;
+        let r2: i64 = (c2 & 0xFFu32) as i64;
+        let g2: i64 = ((c2 >>% 8u32) & 0xFFu32) as i64;
+        let b2_c: i64 = ((c2 >>% 16u32) & 0xFFu32) as i64;
+        let iu0: i64 = (u0 & 0xFF) as i64;
+        let iv0: i64 = (v0 & 0xFF) as i64;
+        let iu1: i64 = (u1 & 0xFF) as i64;
+        let iv1: i64 = (v1 & 0xFF) as i64;
+        let iu2: i64 = (u2 & 0xFF) as i64;
+        let iv2: i64 = (v2 & 0xFF) as i64;
+
+        let flat_px15: u16 = |vram|::rgb24_to_bgr555(c0);
+        let mask_or: u16 = match gpu.set_mask_bit { true -> 0x8000u16, false -> 0u16 };
+        let can_fast_vram: bool8 = !semi_trans && !gpu.check_mask_bit && (vram.length >= 524288u64);
+        let fast_kind: u8 = match can_fast_vram {
+            false -> 0u8,
+            true -> match {
+                textured -> 3u8,
+                gouraud -> 2u8,
+                _ -> 1u8
+            }
+        };
+        let mx: u32 = (gpu.tex_window_mask_x as u32) *% 8u32;
+        let my: u32 = (gpu.tex_window_mask_y as u32) *% 8u32;
+        let tri: TriSetup = TriSetup {
+            dw0_dx: dw0_dx, dw1_dx: dw1_dx, dw2_dx: dw2_dx,
+            dw0_dy: dw0_dy, dw1_dy: dw1_dy, dw2_dy: dw2_dy,
+            b0: edge_bias(x1, y1, x2, y2),
+            b1: edge_bias(x2, y2, x0, y0),
+            b2: edge_bias(x0, y0, x1, y1),
+            dr_dx: match gouraud { true -> ((dw0_dx *% r0 +% dw1_dx *% r1 +% dw2_dx *% r2) *% 4096) / area_i64, false -> 0 },
+            dr_dy: match gouraud { true -> ((dw0_dy *% r0 +% dw1_dy *% r1 +% dw2_dy *% r2) *% 4096) / area_i64, false -> 0 },
+            dg_dx: match gouraud { true -> ((dw0_dx *% g0 +% dw1_dx *% g1 +% dw2_dx *% g2) *% 4096) / area_i64, false -> 0 },
+            dg_dy: match gouraud { true -> ((dw0_dy *% g0 +% dw1_dy *% g1 +% dw2_dy *% g2) *% 4096) / area_i64, false -> 0 },
+            db_dx: match gouraud { true -> ((dw0_dx *% b0_c +% dw1_dx *% b1_c +% dw2_dx *% b2_c) *% 4096) / area_i64, false -> 0 },
+            db_dy: match gouraud { true -> ((dw0_dy *% b0_c +% dw1_dy *% b1_c +% dw2_dy *% b2_c) *% 4096) / area_i64, false -> 0 },
+            du_dx: match textured { true -> ((dw0_dx *% iu0 +% dw1_dx *% iu1 +% dw2_dx *% iu2) *% 4096) / area_i64, false -> 0 },
+            du_dy: match textured { true -> ((dw0_dy *% iu0 +% dw1_dy *% iu1 +% dw2_dy *% iu2) *% 4096) / area_i64, false -> 0 },
+            dv_dx: match textured { true -> ((dw0_dx *% iv0 +% dw1_dx *% iv1 +% dw2_dx *% iv2) *% 4096) / area_i64, false -> 0 },
+            dv_dy: match textured { true -> ((dw0_dy *% iv0 +% dw1_dy *% iv1 +% dw2_dy *% iv2) *% 4096) / area_i64, false -> 0 },
+            r_flat: (c0 & 0xFFu32),
+            g_flat: ((c0 >>% 8u32) & 0xFFu32),
+            b_flat: ((c0 >>% 16u32) & 0xFFu32),
+            flat_px15: flat_px15,
+            fast_flat_px15: flat_px15 | mask_or,
+            mask_or: mask_or,
+            fast_kind: fast_kind,
+            dither_en: gpu.dither_enable,
+            textured: textured,
+            gouraud: gouraud,
+            semi_trans: semi_trans,
+            raw_tex: raw_tex,
+            tex_depth: tex_depth,
+            tp_x: tp_x,
+            tp_y: tp_y,
+            clut_x: clut_x,
+            clut_y: clut_y,
+            tw_inv_mx: (~mx) & 0xFFu32,
+            tw_inv_my: (~my) & 0xFFu32,
+            tw_ox: ((gpu.tex_window_off_x & gpu.tex_window_mask_x) as u32) *% 8u32,
+            tw_oy: ((gpu.tex_window_off_y & gpu.tex_window_mask_y) as u32) *% 8u32,
+            tex_base_x: tp_x *% 64u32,
+            tex_base_y: tp_y *% 256u32,
+            clut_row_base: ((clut_y & 511u32) as u64) <<% 10u64
+        };
+        let w0_init: i64 = edge_cross(x1, y1, x2, y2, min_x, min_y);
+        let w1_init: i64 = edge_cross(x2, y2, x0, y0, min_x, min_y);
+        let w2_init: i64 = edge_cross(x0, y0, x1, y1, min_x, min_y);
+        let ox: i64 = (min_x as i64) -% (x0 as i64);
+        let oy: i64 = (min_y as i64) -% (y0 as i64);
+        let r_init: i64 = match gouraud { true -> (r0 *% 4096) +% 2048 +% (ox *% tri.dr_dx) +% (oy *% tri.dr_dy), false -> r0 *% 4096 };
+        let g_init: i64 = match gouraud { true -> (g0 *% 4096) +% 2048 +% (ox *% tri.dg_dx) +% (oy *% tri.dg_dy), false -> g0 *% 4096 };
+        let b_init: i64 = match gouraud { true -> (b0_c *% 4096) +% 2048 +% (ox *% tri.db_dx) +% (oy *% tri.db_dy), false -> b0_c *% 4096 };
+        let u_init: i64 = match textured { true -> (iu0 *% 4096) +% 2048 +% (ox *% tri.du_dx) +% (oy *% tri.du_dy), false -> 0 };
+        let v_init: i64 = match textured { true -> (iv0 *% 4096) +% 2048 +% (ox *% tri.dv_dx) +% (oy *% tri.dv_dy), false -> 0 };
+        scan_rows(gpu, vram, @tri, min_x, max_x, min_y, max_y, w0_init, w1_init, w2_init, r_init, g_init, b_init, u_init, v_init);
+    }
+
+    machine scan_rows(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        min_x: i32, max_x: i32, py: i32, max_y: i32,
+        w0_row: i64, w1_row: i64, w2_row: i64,
+        r_row: i64, g_row: i64, b_row: i64, u_row: i64, v_row: i64
+    )
+        requires min_x >= 0 && min_x <= max_x && max_x < 1024 && py >= 0 && py <= max_y + 1 && max_y < 512
+        terminates by max_y + 1 - py
+        reaches none
+    {
+        transition py <= max_y {
+            false -> {},
+            true -> do_row(gpu, vram, tri, min_x, max_x, py, max_y, w0_row, w1_row, w2_row, r_row, g_row, b_row, u_row, v_row)
+        }
+    }
+
+    // Exact O(1) per-row edge interval clipping: solves `w + b + dw_dx * dx >= 0`
+    // for all 3 edges ONCE per scanline (100% mathematically identical to per-pixel edge tests!).
+    machine clip_edge_lo(w_plus_b: i64, dw_dx: i64, cur_lo: i32, cur_hi: i32) -> i32
+        requires cur_hi >= 0 && cur_hi < 1024
+        reaches none
+    {
+        let out: i32 = match {
+            (dw_dx > 0) && (w_plus_b < 0) -> {
+                let req: i64 = (((0 -% w_plus_b) +% dw_dx) -% 1) / dw_dx;
+                let req32: i32 = match { req < 0 -> 0, req > 1024 -> 1025, _ -> req as i32 };
+                match req32 > cur_lo { true -> req32, false -> cur_lo }
+            },
+            (dw_dx <= 0) && (w_plus_b < 0) -> cur_hi + 1,
+            _ -> cur_lo
+        };
+        out
+    }
+
+    machine clip_edge_hi(w_plus_b: i64, dw_dx: i64, cur_hi: i32) -> i32 reaches none {
+        let out: i32 = match (dw_dx < 0) && (w_plus_b >= 0) {
+            false -> cur_hi,
+            true -> {
+                let neg_d: i64 = 0 -% dw_dx;
+                let lim: i64 = match neg_d > 0 { true -> w_plus_b / neg_d, false -> 1024 };
+                let lim32: i32 = match lim > 1024 { true -> 1024, false -> lim as i32 };
+                match lim32 < cur_hi { true -> lim32, false -> cur_hi }
+            }
+        };
+        out
+    }
+
+    machine do_row(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        min_x: i32, max_x: i32, py: i32, max_y: i32,
+        w0_row: i64, w1_row: i64, w2_row: i64,
+        r_row: i64, g_row: i64, b_row: i64, u_row: i64, v_row: i64
+    )
+        requires min_x >= 0 && min_x <= max_x && max_x < 1024 && py >= 0 && py <= max_y && max_y < 512
+        terminates by max_y + 1 - py
+        reaches none
+    {
+        let width_m1: i32 = max_x - min_x;
+        let wb0: i64 = w0_row +% tri.b0;
+        let wb1: i64 = w1_row +% tri.b1;
+        let wb2: i64 = w2_row +% tri.b2;
+        let lo0: i32 = clip_edge_lo(wb0, tri.dw0_dx, 0, width_m1);
+        let lo1: i32 = clip_edge_lo(wb1, tri.dw1_dx, lo0, width_m1);
+        let dx_lo: i32 = clip_edge_lo(wb2, tri.dw2_dx, lo1, width_m1);
+        let hi0: i32 = clip_edge_hi(wb0, tri.dw0_dx, width_m1);
+        let hi1: i32 = clip_edge_hi(wb1, tri.dw1_dx, hi0);
+        let dx_hi: i32 = clip_edge_hi(wb2, tri.dw2_dx, hi1);
+
+        let x_start: i32 = min_x +% dx_lo;
+        let x_end: i32 = min_x +% dx_hi;
+        match (dx_lo >= 0) && (dx_lo <= dx_hi) && (dx_hi <= width_m1) && (x_start >= 0) && (x_start <= x_end) && (x_end < 1024) {
+            true -> dispatch_span(gpu, vram, tri, x_start, x_end, py, dx_lo as i64, r_row, g_row, b_row, u_row, v_row),
+            false -> {}
+        };
+        scan_rows(
+            gpu, vram, tri, min_x, max_x, py + 1, max_y,
+            w0_row +% tri.dw0_dy,
+            w1_row +% tri.dw1_dy,
+            w2_row +% tri.dw2_dy,
+            r_row +% tri.dr_dy,
+            g_row +% tri.dg_dy,
+            b_row +% tri.db_dy,
+            u_row +% tri.du_dy,
+            v_row +% tri.dv_dy
+        );
+    }
+
+    machine dispatch_span(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        x_start: i32, x_end: i32, py: i32,
+        dx0: i64,
+        r_row: i64, g_row: i64, b_row: i64, u_row: i64, v_row: i64
+    )
+        requires x_start >= 0 && x_start <= x_end && x_end < 1024 && py >= 0 && py < 512
+        reaches none
+    {
+        let rf0: i64 = r_row +% (dx0 *% tri.dr_dx);
+        let gf0: i64 = g_row +% (dx0 *% tri.dg_dx);
+        let bf0: i64 = b_row +% (dx0 *% tri.db_dx);
+        let uf0: i64 = u_row +% (dx0 *% tri.du_dx);
+        let vf0: i64 = v_row +% (dx0 *% tri.dv_dx);
+        let row_base: u64 = (py as u64) * 1024u64;
+        let drow: u64 = (((py as u32) & 3u32) as u64) * 4u64;
+        match (vram.length >= 524288u64) && (tri.fast_kind != 0u8) {
+            false -> span_general(gpu, vram, tri, x_start, x_end, py, rf0, gf0, bf0, uf0, vf0),
+            true -> match tri.fast_kind {
+                1u8 -> span_flat_opaque(vram, row_base, x_start, x_end, tri.fast_flat_px15),
+                2u8 -> span_gouraud_opaque(vram, tri, row_base, drow, x_start, x_end, rf0, gf0, bf0),
+                _ -> span_textured_opaque(vram, tri, row_base, drow, x_start, x_end, rf0, gf0, bf0, uf0, vf0)
+            }
+        };
+    }
+
+    // Fast Path 1: Opaque Flat Span (1 VRAM store/px, zero calls!)
+    machine span_flat_opaque(
+        vram: @mutable [u16],
+        row_base: u64,
+        px: i32, x_end: i32,
+        px15: u16
+    )
+        requires vram.length >= 524288u64 && row_base <= 523264u64 && px >= 0 && px <= x_end + 1 && x_end < 1024
+        terminates by x_end + 1 - px
+        reaches none
+    {
+        transition px <= x_end {
+            false -> {},
+            true -> step_flat(vram, row_base, px, x_end, px15)
+        }
+    }
+
+    machine step_flat(
+        vram: @mutable [u16],
+        row_base: u64,
+        px: i32, x_end: i32,
+        px15: u16
+    )
+        requires vram.length >= 524288u64 && row_base <= 523264u64 && px >= 0 && px <= x_end && x_end < 1024
+        terminates by x_end + 1 - px
+        reaches none
+    {
+        vram[row_base + (px as u64)] = px15;
+        span_flat_opaque(vram, row_base, px + 1, x_end, px15);
+    }
+
+    // Fast Path 2: Opaque Gouraud Span (inline 4x4 Bayer LUT + direct VRAM store, ZERO calls!)
+    machine span_gouraud_opaque(
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        row_base: u64,
+        drow: u64,
+        px: i32, x_end: i32,
+        rf: i64, gf: i64, bf: i64
+    )
+        requires vram.length >= 524288u64 && row_base <= 523264u64 && drow <= 12u64 && px >= 0 && px <= x_end + 1 && x_end < 1024
+        terminates by x_end + 1 - px
+        reaches none
+    {
+        transition px <= x_end {
+            false -> {},
+            true -> step_gouraud(vram, tri, row_base, drow, px, x_end, rf, gf, bf)
+        }
+    }
+
+    machine step_gouraud(
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        row_base: u64,
+        drow: u64,
+        px: i32, x_end: i32,
+        rf: i64, gf: i64, bf: i64
+    )
+        requires vram.length >= 524288u64 && row_base <= 523264u64 && drow <= 12u64 && px >= 0 && px <= x_end && x_end < 1024
+        terminates by x_end + 1 - px
+        reaches none
+    {
+        let d: i32 = match tri.dither_en {
+            true -> TRI_BAYER[(drow +% (((px as u32) & 3u32) as u64)) & 15u64],
+            false -> 0
+        };
+        let rs: i64 = rf >> 12;
+        let r8: i32 = match { rs <= 0 -> 0, rs >= 255 -> 255, _ -> rs as i32 } +% d;
+        let rc: u16 = match { r8 <= 0 -> 0u16, r8 >= 255 -> 31u16, _ -> (((r8 as u32) >>% 3u32) & 0x1Fu32) as u16 };
+        let gs: i64 = gf >> 12;
+        let g8: i32 = match { gs <= 0 -> 0, gs >= 255 -> 255, _ -> gs as i32 } +% d;
+        let gc: u16 = match { g8 <= 0 -> 0u16, g8 >= 255 -> 31u16, _ -> (((g8 as u32) >>% 3u32) & 0x1Fu32) as u16 };
+        let bs: i64 = bf >> 12;
+        let b8: i32 = match { bs <= 0 -> 0, bs >= 255 -> 255, _ -> bs as i32 } +% d;
+        let bc: u16 = match { b8 <= 0 -> 0u16, b8 >= 255 -> 31u16, _ -> (((b8 as u32) >>% 3u32) & 0x1Fu32) as u16 };
+        vram[row_base + (px as u64)] = rc | (gc <<% 5u16) | (bc <<% 10u16) | tri.mask_or;
+        span_gouraud_opaque(vram, tri, row_base, drow, px + 1, x_end, rf +% tri.dr_dx, gf +% tri.dg_dx, bf +% tri.db_dx);
+    }
+
+    // Fast Path 3: Opaque Textured Span (inline 4/8/15-bit CLUT + modulation + direct VRAM store!)
+    machine span_textured_opaque(
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        row_base: u64,
+        drow: u64,
+        px: i32, x_end: i32,
+        rf: i64, gf: i64, bf: i64, uf: i64, vf: i64
+    )
+        requires vram.length >= 524288u64 && row_base <= 523264u64 && drow <= 12u64 && px >= 0 && px <= x_end + 1 && x_end < 1024
+        terminates by x_end + 1 - px
+        reaches none
+    {
+        transition px <= x_end {
+            false -> {},
+            true -> step_tex(vram, tri, row_base, drow, px, x_end, rf, gf, bf, uf, vf)
+        }
+    }
+
+    machine step_tex(
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        row_base: u64,
+        drow: u64,
+        px: i32, x_end: i32,
+        rf: i64, gf: i64, bf: i64, uf: i64, vf: i64
+    )
+        requires vram.length >= 524288u64 && row_base <= 523264u64 && drow <= 12u64 && px >= 0 && px <= x_end && x_end < 1024
+        terminates by x_end + 1 - px
+        reaches none
+    {
+        let u: u32 = ((((uf >> 12) & 0xFF) as u32) & tri.tw_inv_mx) | tri.tw_ox;
+        let v: u32 = ((((vf >> 12) & 0xFF) as u32) & tri.tw_inv_my) | tri.tw_oy;
+        let ty: u64 = (((tri.tex_base_y +% v) & 511u32) as u64) * 1024u64;
+        let depth: u8 = tri.tex_depth & 3u8;
+        let texel: u16 = match depth {
+            0u8 -> {
+                let tx: u64 = ((tri.tex_base_x +% (u >>% 2u32)) & 1023u32) as u64;
+                let word: u16 = vram[(ty +% tx) & 0x7FFFFu64];
+                let idx: u32 = ((word >>% (((u & 3u32) *% 4u32) as u16)) & 0xFu16) as u32;
+                vram[(tri.clut_row_base +% (((tri.clut_x +% idx) & 1023u32) as u64)) & 0x7FFFFu64]
+            },
+            1u8 -> {
+                let tx: u64 = ((tri.tex_base_x +% (u >>% 1u32)) & 1023u32) as u64;
+                let word: u16 = vram[(ty +% tx) & 0x7FFFFu64];
+                let idx: u32 = ((word >>% (((u & 1u32) *% 8u32) as u16)) & 0xFFu16) as u32;
+                vram[(tri.clut_row_base +% (((tri.clut_x +% idx) & 1023u32) as u64)) & 0x7FFFFu64]
+            },
+            _ -> vram[(ty +% (((tri.tex_base_x +% u) & 1023u32) as u64)) & 0x7FFFFu64]
+        };
+        match texel != 0u16 {
+            true -> {
+                let out_c: u16 = match tri.raw_tex {
+                    true -> texel,
+                    false -> {
+                        let r: u32 = match tri.gouraud { false -> tri.r_flat, true -> clamp_fp8(rf) };
+                        let g: u32 = match tri.gouraud { false -> tri.g_flat, true -> clamp_fp8(gf) };
+                        let b: u32 = match tri.gouraud { false -> tri.b_flat, true -> clamp_fp8(bf) };
+                        let tr: u32 = ((texel & 0x1Fu16) as u32) <<% 3u32;
+                        let tg: u32 = (((texel >>% 5u16) & 0x1Fu16) as u32) <<% 3u32;
+                        let tb: u32 = (((texel >>% 10u16) & 0x1Fu16) as u32) <<% 3u32;
+                        let mr8: u32 = (tr *% r) >>% 7u32;
+                        let mg8: u32 = (tg *% g) >>% 7u32;
+                        let mb8: u32 = (tb *% b) >>% 7u32;
+                        let cr: i32 = match mr8 > 255u32 { true -> 255, false -> mr8 as i32 };
+                        let cg: i32 = match mg8 > 255u32 { true -> 255, false -> mg8 as i32 };
+                        let cb: i32 = match mb8 > 255u32 { true -> 255, false -> mb8 as i32 };
+                        let d: i32 = match tri.dither_en { true -> TRI_BAYER[(drow +% (((px as u32) & 3u32) as u64)) & 15u64], false -> 0 };
+                        let r_d: i32 = cr +% d;
+                        let g_d: i32 = cg +% d;
+                        let b_d: i32 = cb +% d;
+                        let mr: u16 = match { r_d <= 0 -> 0u16, r_d >= 255 -> 31u16, _ -> (((r_d as u32) >>% 3u32) & 0x1Fu32) as u16 };
+                        let mg: u16 = match { g_d <= 0 -> 0u16, g_d >= 255 -> 31u16, _ -> (((g_d as u32) >>% 3u32) & 0x1Fu32) as u16 };
+                        let mb: u16 = match { b_d <= 0 -> 0u16, b_d >= 255 -> 31u16, _ -> (((b_d as u32) >>% 3u32) & 0x1Fu32) as u16 };
+                        mr | (mg <<% 5u16) | (mb <<% 10u16) | (texel & 0x8000u16)
+                    }
+                };
+                vram[row_base + (px as u64)] = out_c | tri.mask_or;
+            },
+            false -> {}
+        };
+        span_textured_opaque(
+            vram, tri, row_base, drow, px + 1, x_end,
+            rf +% tri.dr_dx, gf +% tri.dg_dx, bf +% tri.db_dx, uf +% tri.du_dx, vf +% tri.dv_dx
+        );
+    }
+
+    // General Span Path (semi-transparency or check-mask-bit active)
+    machine span_general(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        px: i32, x_end: i32, py: i32,
+        rf: i64, gf: i64, bf: i64, uf: i64, vf: i64
+    )
+        requires px >= 0 && px <= x_end + 1 && x_end < 1024 && py >= 0 && py < 512
+        terminates by x_end + 1 - px
+        reaches none
+    {
+        transition px <= x_end {
+            false -> {},
+            true -> step_general(gpu, vram, tri, px, x_end, py, rf, gf, bf, uf, vf)
+        }
+    }
+
+    machine step_general(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        px: i32, x_end: i32, py: i32,
+        rf: i64, gf: i64, bf: i64, uf: i64, vf: i64
+    )
+        requires px >= 0 && px <= x_end && x_end < 1024 && py >= 0 && py < 512
+        terminates by x_end + 1 - px
+        reaches none
+    {
+        shade_pixel(gpu, vram, tri, px, py, rf, gf, bf, uf, vf);
+        span_general(
+            gpu, vram, tri, px + 1, x_end, py,
+            rf +% tri.dr_dx, gf +% tri.dg_dx, bf +% tri.db_dx, uf +% tri.du_dx, vf +% tri.dv_dx
+        );
+    }
+
+    machine clamp_fp8(v_fp: i64) -> u32 reaches none {
+        let s: i64 = v_fp >> 12;
+        transition {
+            s <= 0 -> 0u32,
+            s >= 255 -> 255u32,
+            _ -> s as u32
+        }
+    }
+
+    machine shade_pixel(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        px: i32, py: i32,
+        rf: i64, gf: i64, bf: i64, uf: i64, vf: i64
+    )
+        requires px >= 0 && px < 1024 && py >= 0 && py < 512
+        reaches none
+    {
+        transition !tri.textured && !tri.gouraud {
+            true -> |vram|::plot_pixel_clipped(gpu, vram, px as u32, py as u32, tri.flat_px15, tri.semi_trans),
+            false -> shade_general(gpu, vram, tri, px, py, rf, gf, bf, uf, vf)
+        }
+    }
+
+    machine shade_general(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        px: i32, py: i32,
+        rf: i64, gf: i64, bf: i64, uf: i64, vf: i64
+    )
+        requires px >= 0 && px < 1024 && py >= 0 && py < 512
+        reaches none
+    {
+        let r: u32 = match tri.gouraud { false -> tri.r_flat, true -> clamp_fp8(rf) };
+        let g: u32 = match tri.gouraud { false -> tri.g_flat, true -> clamp_fp8(gf) };
+        let b: u32 = match tri.gouraud { false -> tri.b_flat, true -> clamp_fp8(bf) };
+
+        transition tri.textured {
+            false -> plot_untextured(gpu, vram, px, py, r, g, b, tri.semi_trans),
+            true -> plot_textured(gpu, vram, tri, px, py, uf, vf, r, g, b)
+        }
+    }
+
+    machine plot_untextured(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        px: i32, py: i32,
+        r: u32, g: u32, b: u32,
+        semi_trans: bool8
+    )
+        requires px >= 0 && px < 1024 && py >= 0 && py < 512
+        reaches none
+    {
+        let d: i32 = match gpu.dither_enable { true -> |vram|::dither_offset(px, py), false -> 0 };
+        let rc: u16 = |vram|::clamp_dither_5(r, d);
+        let gc: u16 = |vram|::clamp_dither_5(g, d);
+        let bc: u16 = |vram|::clamp_dither_5(b, d);
+        let px15: u16 = rc | (gc <<% 5u16) | (bc <<% 10u16);
+        |vram|::plot_pixel_clipped(gpu, vram, px as u32, py as u32, px15, semi_trans);
+    }
+
+    machine plot_textured(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        tri: @TriSetup,
+        px: i32, py: i32,
+        uf: i64, vf: i64,
+        r: u32, g: u32, b: u32
+    )
+        requires px >= 0 && px < 1024 && py >= 0 && py < 512
+        reaches none
+    {
+        let u: u32 = ((uf >> 12) & 0xFF) as u32;
+        let v: u32 = ((vf >> 12) & 0xFF) as u32;
+        let texel: u16 = |vram|::sample_texel(gpu, vram, tri.tex_depth, tri.tp_x, tri.tp_y, tri.clut_x, tri.clut_y, u, v);
+        transition texel == 0u16 {
+            true -> {},
+            false -> apply_texel(gpu, vram, px, py, texel, r, g, b, tri.semi_trans, tri.raw_tex)
+        }
+    }
+
+    machine apply_texel(
+        gpu: @|vram|::GpuDrawContext,
+        vram: @mutable [u16],
+        px: i32, py: i32,
+        texel: u16,
+        r: u32, g: u32, b: u32,
+        semi_trans: bool8, raw_tex: bool8
+    )
+        requires px >= 0 && px < 1024 && py >= 0 && py < 512
+        reaches none
+    {
+        let stp: bool8 = (texel & 0x8000u16) != 0u16;
+        let final_c: u16 = match raw_tex {
+            true -> texel,
+            false -> modulate_texel(gpu, px, py, texel, r, g, b)
+        };
+        |vram|::plot_pixel_clipped(gpu, vram, px as u32, py as u32, final_c, semi_trans && stp);
+    }
+
+    machine modulate_texel(gpu: @|vram|::GpuDrawContext, px: i32, py: i32, texel: u16, r: u32, g: u32, b: u32) -> u16 reaches none {
+        let tr: u32 = ((texel & 0x1Fu16) as u32) <<% 3u32;
+        let tg: u32 = (((texel >>% 5u16) & 0x1Fu16) as u32) <<% 3u32;
+        let tb: u32 = (((texel >>% 10u16) & 0x1Fu16) as u32) <<% 3u32;
+        let mr8: u32 = (tr *% (r & 0xFFu32)) >>% 7u32;
+        let mg8: u32 = (tg *% (g & 0xFFu32)) >>% 7u32;
+        let mb8: u32 = (tb *% (b & 0xFFu32)) >>% 7u32;
+        let cr: u32 = match mr8 > 255u32 { true -> 255u32, false -> mr8 };
+        let cg: u32 = match mg8 > 255u32 { true -> 255u32, false -> mg8 };
+        let cb: u32 = match mb8 > 255u32 { true -> 255u32, false -> mb8 };
+        let d: i32 = match gpu.dither_enable { true -> |vram|::dither_offset(px, py), false -> 0 };
+        let mr: u16 = |vram|::clamp_dither_5(cr, d);
+        let mg: u16 = |vram|::clamp_dither_5(cg, d);
+        let mb: u16 = |vram|::clamp_dither_5(cb, d);
+        mr | (mg <<% 5u16) | (mb <<% 10u16) | (texel & 0x8000u16)
+    }
+}
+
+// Rasterize a GP0 rectangle / sprite (60h..7Fh).
+public machine draw_rectangle(
+    gpu: @|vram|::GpuDrawContext,
+    vram: @mutable [u16],
+    x: i32, y: i32, w: i32, h: i32,
+    color24: u32,
+    u0: u32, v0: u32,
+    clut_x: u32, clut_y: u32,
+    textured: bool8, semi_trans: bool8, raw_tex: bool8
+)
+    reaches none
+{
+    let clamped_w: i32 = match w > 1024 { true -> 1024, false -> w };
+    let clamped_h: i32 = match h > 512 { true -> 512, false -> h };
+    transition (clamped_w > 0) && (clamped_h > 0) {
+        false -> {},
+        true -> row_loop(gpu, vram, x, y, clamped_w, clamped_h, 0, color24, u0, v0, clut_x, clut_y, textured, semi_trans, raw_tex)
+    }
+
+    machine row_loop(
+        gpu: @|vram|::GpuDrawContext, vram: @mutable [u16],
+        x: i32, y: i32, w: i32, h: i32, dy: i32,
+        color24: u32, u0: u32, v0: u32, clut_x: u32, clut_y: u32,
+        textured: bool8, semi_trans: bool8, raw_tex: bool8
+    )
+        requires dy >= 0 && dy <= h && h <= 512 && w > 0 && w <= 1024
+        terminates by h - dy
+        reaches none
+    {
+        transition dy < h {
+            false -> {},
+            true -> do_rect_row(gpu, vram, x, y, w, h, dy, color24, u0, v0, clut_x, clut_y, textured, semi_trans, raw_tex)
+        }
+    }
+
+    machine do_rect_row(
+        gpu: @|vram|::GpuDrawContext, vram: @mutable [u16],
+        x: i32, y: i32, w: i32, h: i32, dy: i32,
+        color24: u32, u0: u32, v0: u32, clut_x: u32, clut_y: u32,
+        textured: bool8, semi_trans: bool8, raw_tex: bool8
+    )
+        requires dy >= 0 && dy < h && h <= 512 && w > 0 && w <= 1024
+        terminates by h - dy
+        reaches none
+    {
+        let vv: u32 = match gpu.tex_rect_flip_y {
+            true -> (v0 -% (dy as u32)) & 0xFFu32,
+            false -> (v0 +% (dy as u32)) & 0xFFu32
+        };
+        col_loop(gpu, vram, x, y +% dy, w, 0, color24, u0, vv, clut_x, clut_y, textured, semi_trans, raw_tex);
+        row_loop(gpu, vram, x, y, w, h, dy + 1, color24, u0, v0, clut_x, clut_y, textured, semi_trans, raw_tex);
+    }
+
+    machine col_loop(
+        gpu: @|vram|::GpuDrawContext, vram: @mutable [u16],
+        x: i32, py: i32, w: i32, dx: i32,
+        color24: u32, u0: u32, vv: u32, clut_x: u32, clut_y: u32,
+        textured: bool8, semi_trans: bool8, raw_tex: bool8
+    )
+        requires dx >= 0 && dx <= w && w <= 1024
+        terminates by w - dx
+        reaches none
+    {
+        transition dx < w {
+            false -> {},
+            true -> do_rect_px(gpu, vram, x, py, w, dx, color24, u0, vv, clut_x, clut_y, textured, semi_trans, raw_tex)
+        }
+    }
+
+    machine do_rect_px(
+        gpu: @|vram|::GpuDrawContext, vram: @mutable [u16],
+        x: i32, py: i32, w: i32, dx: i32,
+        color24: u32, u0: u32, vv: u32, clut_x: u32, clut_y: u32,
+        textured: bool8, semi_trans: bool8, raw_tex: bool8
+    )
+        requires dx >= 0 && dx < w && w <= 1024
+        terminates by w - dx
+        reaches none
+    {
+        let uu: u32 = match gpu.tex_rect_flip_x {
+            true -> (u0 +% 1u32 -% (dx as u32)) & 0xFFu32,
+            false -> (u0 +% (dx as u32)) & 0xFFu32
+        };
+        match textured {
+            false -> |vram|::plot_pixel(gpu, vram, x +% dx, py, |vram|::rgb24_to_bgr555(color24), semi_trans),
+            true -> plot_rect_tex(gpu, vram, x +% dx, py, color24, uu, vv, clut_x, clut_y, semi_trans, raw_tex)
+        };
+        col_loop(gpu, vram, x, py, w, dx + 1, color24, u0, vv, clut_x, clut_y, textured, semi_trans, raw_tex);
+    }
+
+    machine plot_rect_tex(
+        gpu: @|vram|::GpuDrawContext, vram: @mutable [u16],
+        px: i32, py: i32, color24: u32, u: u32, v: u32,
+        clut_x: u32, clut_y: u32, semi_trans: bool8, raw_tex: bool8
+    )
+        reaches none
+    {
+        let texel: u16 = |vram|::sample_texel(gpu, vram, gpu.tex_depth, gpu.tex_page_x as u32, gpu.tex_page_y as u32, clut_x, clut_y, u, v);
+        transition texel == 0u16 {
+            true -> {},
+            false -> emit_rect_texel(gpu, vram, px, py, texel, color24, semi_trans, raw_tex)
+        }
+
+        machine emit_rect_texel(
+            gpu: @|vram|::GpuDrawContext, vram: @mutable [u16],
+            px: i32, py: i32, texel: u16, color24: u32,
+            semi_trans: bool8, raw_tex: bool8
+        )
+            reaches none
+        {
+            let final_px: u16 = match raw_tex {
+                true -> texel,
+                false -> modulate_rect_texel(texel, color24)
+            };
+            |vram|::plot_pixel(gpu, vram, px, py, final_px, semi_trans && ((texel & 0x8000u16) != 0u16));
+        }
+
+        machine modulate_rect_texel(texel: u16, color24: u32) -> u16 reaches none {
+            let tr: u32 = (texel & 0x1Fu16) as u32;
+            let tg: u32 = ((texel >>% 5u16) & 0x1Fu16) as u32;
+            let tb: u32 = ((texel >>% 10u16) & 0x1Fu16) as u32;
+            let cr: u32 = color24 & 0xFFu32;
+            let cg: u32 = (color24 >>% 8u32) & 0xFFu32;
+            let cb: u32 = (color24 >>% 16u32) & 0xFFu32;
+            let mr_raw: u32 = (tr *% cr) >>% 7u32;
+            let mg_raw: u32 = (tg *% cg) >>% 7u32;
+            let mb_raw: u32 = (tb *% cb) >>% 7u32;
+            let mr: u16 = match mr_raw > 31u32 { true -> 31u16, false -> mr_raw as u16 };
+            let mg: u16 = match mg_raw > 31u32 { true -> 31u16, false -> mg_raw as u16 };
+            let mb: u16 = match mb_raw > 31u32 { true -> 31u16, false -> mb_raw as u16 };
+            mr | (mg <<% 5u16) | (mb <<% 10u16) | (texel & 0x8000u16)
+        }
+    }
+}
+
+// Authentic PS1 4x4 Bayer ordered dithering offset (-4..+3) and 5-bit clamp.
+
+public machine draw_line_segment(
+    gpu: @|vram|::GpuDrawContext,
+    vram: @mutable [u16],
+    xy0: u32,
+    c0: u32,
+    xy1: u32,
+    c1: u32,
+    gouraud: bool8,
+    semi_trans: bool8
+)
+    reaches none
+{
+    let x0: i32 = sign_extend_11(xy0) +% gpu.draw_offset_x;
+    let y0: i32 = sign_extend_11(xy0 >>% 16u32) +% gpu.draw_offset_y;
+    let x1: i32 = sign_extend_11(xy1) +% gpu.draw_offset_x;
+    let y1: i32 = sign_extend_11(xy1 >>% 16u32) +% gpu.draw_offset_y;
+    let dx: i32 = x1 -% x0;
+    let dy: i32 = y1 -% y0;
+    let adx: i32 = match dx < 0 { true -> 0 -% dx, false -> dx };
+    let ady: i32 = match dy < 0 { true -> 0 -% dy, false -> dy };
+    // Authentic PS1 hardware span rejection: |dx| >= 1024 or |dy| >= 512.
+    let steps: i32 = match adx >= ady { true -> adx, false -> ady };
+    let in_span: bool8 = (adx >= 0) && (adx < 1024) && (ady >= 0) && (ady < 512) && (steps >= 0) && (steps < 1024);
+    transition in_span {
+        false -> {},
+        true -> step_line(gpu, vram, x0, y0, dx, dy, c0, c1, gouraud, semi_trans, steps)
+    }
+
+    machine step_line(
+        gpu: @|vram|::GpuDrawContext, vram: @mutable [u16],
+        x0: i32, y0: i32, dx: i32, dy: i32,
+        c0: u32, c1: u32,
+        gouraud: bool8, semi_trans: bool8, steps: i32
+    )
+        requires steps >= 0 && steps < 1024
+        reaches none
+    {
+        // Authentic PS1 GPU 32.32 fixed-point midpoint-rounded DDA with negative-slope tie bias.
+        let r0: i64 = (c0 & 0xFFu32) as i64;
+        let g0: i64 = ((c0 >>% 8u32) & 0xFFu32) as i64;
+        let b0: i64 = ((c0 >>% 16u32) & 0xFFu32) as i64;
+        let r1: i64 = (c1 & 0xFFu32) as i64;
+        let g1: i64 = ((c1 >>% 8u32) & 0xFFu32) as i64;
+        let b1: i64 = ((c1 >>% 16u32) & 0xFFu32) as i64;
+        let half: i64 = 2147483648; // 1 << 31
+        let s64: i64 = match steps == 0 { true -> 1, false -> steps as i64 };
+        let x_step: i64 = match steps == 0 { true -> 0, false -> ((dx as i64) <<% 32) / s64 };
+        let y_step: i64 = match steps == 0 { true -> 0, false -> ((dy as i64) <<% 32) / s64 };
+        let r_step: i64 = match (!gouraud) || (steps == 0) { true -> 0, false -> ((r1 -% r0) <<% 32) / s64 };
+        let g_step: i64 = match (!gouraud) || (steps == 0) { true -> 0, false -> ((g1 -% g0) <<% 32) / s64 };
+        let b_step: i64 = match (!gouraud) || (steps == 0) { true -> 0, false -> ((b1 -% b0) <<% 32) / s64 };
+        let x_init: i64 = ((x0 as i64) <<% 32) +% half -% match dx < 0 { true -> 1, false -> 0 };
+        let y_init: i64 = ((y0 as i64) <<% 32) +% half -% match dy < 0 { true -> 1, false -> 0 };
+        let r_init: i64 = (r0 <<% 32) +% half;
+        let g_init: i64 = (g0 <<% 32) +% half;
+        let b_init: i64 = (b0 <<% 32) +% half;
+        let total: i32 = steps + 1;
+        line_loop(gpu, vram, x_init, y_init, x_step, y_step, r_init, g_init, b_init, r_step, g_step, b_step, semi_trans, 0, total);
+    }
+
+    machine line_loop(
+        gpu: @|vram|::GpuDrawContext, vram: @mutable [u16],
+        xf: i64, yf: i64, xs: i64, ys: i64,
+        rf: i64, gf: i64, bf: i64, rs: i64, gs: i64, bs: i64,
+        semi_trans: bool8,
+        i: i32, total: i32
+    )
+        requires i >= 0 && i <= total && total <= 1024
+        terminates by total - i
+        reaches none
+    {
+        transition i < total {
+            false -> {},
+            true -> plot_line_pt(gpu, vram, xf, yf, xs, ys, rf, gf, bf, rs, gs, bs, semi_trans, i, total)
+        }
+    }
+
+    machine plot_line_pt(
+        gpu: @|vram|::GpuDrawContext, vram: @mutable [u16],
+        xf: i64, yf: i64, xs: i64, ys: i64,
+        rf: i64, gf: i64, bf: i64, rs: i64, gs: i64, bs: i64,
+        semi_trans: bool8,
+        i: i32, total: i32
+    )
+        requires i >= 0 && i < total && total <= 1024
+        terminates by total - i
+        reaches none
+    {
+        let px: i32 = (xf >> 32) as i32;
+        let py: i32 = (yf >> 32) as i32;
+        let rr: u32 = ((rf >> 32) & 0xFF) as u32;
+        let gg: u32 = ((gf >> 32) & 0xFF) as u32;
+        let bb: u32 = ((bf >> 32) & 0xFF) as u32;
+        let d: i32 = match gpu.dither_enable { true -> |vram|::dither_offset(px, py), false -> 0 };
+        let px15: u16 = |vram|::clamp_dither_5(rr, d) | (|vram|::clamp_dither_5(gg, d) <<% 5u16) | (|vram|::clamp_dither_5(bb, d) <<% 10u16);
+        |vram|::plot_pixel(gpu, vram, px, py, px15, semi_trans);
+        line_loop(gpu, vram, xf +% xs, yf +% ys, xs, ys, rf +% rs, gf +% gs, bf +% bs, rs, gs, bs, semi_trans, i + 1, total);
+    }
+}
+
+// Fill rectangle in VRAM (GP0 02h — ignores draw clip and offset, 16-pixel aligned X/W).

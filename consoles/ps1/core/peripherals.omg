@@ -1,0 +1,670 @@
+// Detached PlayStation 1 Physical Peripherals (`reaches none`).
+//
+// Models physical devices outside the motherboard so they can be hot-unplugged,
+// swapped between ports or consoles, or yanked mid-write with hardware-authentic
+// consequences:
+// - Controllers: Digital Pad (0x41), DualShock Analog (0x73 + config mode + rumble),
+//   PlayStation Mouse (0x12), and Multitap (4-port mux).
+// - 128 KB PS1 Memory Card: 1024 x 128-byte sectors, fresh-insert flag bit (0x08),
+//   read/write/get-id serial protocol, XOR checksum, and genuine partial-sector
+//   corruption if physically yanked mid-write!
+// - Optical Disc: Mode 2 Form 1/2 & CD-DA sector geometry, TOC, and physical
+//   surface scratch / latency / retry fault model.
+
+// PS1 Digital Pad button bits (active-low on wire: 0 = pressed, 1 = released).
+public const PAD_SELECT: u16 = 0x0001u16;
+public const PAD_L3: u16 = 0x0002u16;
+public const PAD_R3: u16 = 0x0004u16;
+public const PAD_START: u16 = 0x0008u16;
+public const PAD_UP: u16 = 0x0010u16;
+public const PAD_RIGHT: u16 = 0x0020u16;
+public const PAD_DOWN: u16 = 0x0040u16;
+public const PAD_LEFT: u16 = 0x0080u16;
+public const PAD_L2: u16 = 0x0100u16;
+public const PAD_R2: u16 = 0x0200u16;
+public const PAD_L1: u16 = 0x0400u16;
+public const PAD_R1: u16 = 0x0800u16;
+public const PAD_TRIANGLE: u16 = 0x1000u16;
+public const PAD_CIRCLE: u16 = 0x2000u16;
+public const PAD_CROSS: u16 = 0x4000u16;
+public const PAD_SQUARE: u16 = 0x8000u16;
+
+public const MEMCARD_SIZE_BYTES: u64 = 131072u64; // 128 KiB = 1024 x 128 B
+public const MEMCARD_SECTOR_SIZE: u64 = 128u64;
+public const MEMCARD_SECTOR_COUNT: u64 = 1024u64;
+
+public data ControllerDeviceKind [copy] {
+    case None;
+    case DigitalPad;
+    case DualShockAnalog;
+    case Mouse;
+    case Multitap;
+}
+
+public data Ps1ControllerState [copy] {
+    kind: ControllerDeviceKind;
+    // Active-high mask of currently pressed buttons (inverted to active-low on wire).
+    buttons_pressed: u16;
+    rx: u8;
+    ry: u8;
+    lx: u8;
+    ly: u8;
+    analog_mode: bool8;
+    config_mode: bool8;
+    rumble_small: u8;
+    rumble_large: u8;
+    // Per-transaction state machine (byte index within active `/SEL` frame).
+    tx_stage: u8;
+    active_cmd: u8;
+    ack_pending: bool8;
+}
+
+public data MemCardPhase [copy] {
+    case Idle;
+    case CmdWait;
+    case ReadId1;
+    case ReadId2;
+    case ReadMsb;
+    case ReadLsb;
+    case ReadAck1;
+    case ReadAck2;
+    case ReadEchoMsb;
+    case ReadEchoLsb;
+    case ReadData;
+    case ReadChecksum;
+    case ReadEnd;
+    case WriteId1;
+    case WriteId2;
+    case WriteMsb;
+    case WriteLsb;
+    case WriteData;
+    case WriteChecksum;
+    case WriteAck1;
+    case WriteAck2;
+    case WriteEnd;
+    case IdBytes;
+}
+
+public data Ps1MemoryCardState [copy] {
+    present: bool8;
+    // Bit 3 (0x08): fresh-insert / directory-not-read-yet flag (cleared on first successful write).
+    flag_byte: u8;
+    phase: MemCardPhase;
+    sector_msb: u8;
+    sector_lsb: u8;
+    sector_index: u16;
+    byte_cursor: u16;
+    running_xor: u8;
+    write_status: u8;
+    write_in_progress: bool8;
+    corrupted_by_hot_unplug: bool8;
+    corrupted_sector: u16;
+    bytes_written_before_yank: u16;
+    writes_completed: u64;
+    ack_pending: bool8;
+}
+
+public data SerialByteExchange [copy] {
+    rx_byte: u8;
+    ack_asserted: bool8;
+}
+
+public data DiscSurfaceProfile [copy] {
+    read_latency_cycles: u32;
+    seek_cycles_per_sector: u32;
+    scratch_lba_start: u32;
+    scratch_lba_end: u32;
+    scratch_retry_limit: u32;
+    unreadable_scratch: bool8;
+    lid_sensor_jammed_closed: bool8; // Models the classic PS1 "swap trick" spring/matchstick!
+}
+
+public machine create_controller(
+    kind: ControllerDeviceKind
+) -> Ps1ControllerState
+    reaches none
+{
+    Ps1ControllerState {
+        kind: kind,
+        buttons_pressed: 0u16,
+        rx: 0x80u8,
+        ry: 0x80u8,
+        lx: 0x80u8,
+        ly: 0x80u8,
+        analog_mode: kind == ControllerDeviceKind::DualShockAnalog,
+        config_mode: false,
+        rumble_small: 0u8,
+        rumble_large: 0u8,
+        tx_stage: 0u8,
+        active_cmd: 0u8,
+        ack_pending: false
+    }
+}
+
+public machine reset_controller_transaction(
+    pad: @mutable Ps1ControllerState
+)
+    reaches none
+{
+    pad.tx_stage = 0u8;
+    pad.active_cmd = 0u8;
+    pad.ack_pending = false;
+}
+
+// Shift one command/response byte with a PS1 controller over SIO0.
+public machine controller_exchange_byte(
+    pad: @mutable Ps1ControllerState,
+    tx_byte: u8
+) -> SerialByteExchange
+    reaches none
+{
+    transition pad.kind {
+        ControllerDeviceKind::None -> SerialByteExchange { rx_byte: 0xFFu8, ack_asserted: false },
+        _ -> step_pad_protocol(pad, tx_byte)
+    }
+
+    machine step_pad_protocol(
+        pad: @mutable Ps1ControllerState,
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        let stage: u8 = pad.tx_stage;
+        let active_low_buttons: u16 = pad.buttons_pressed ^ 0xFFFFu16;
+        let btn_lo: u8 = (active_low_buttons & 0xFFu16) as u8;
+        let btn_hi: u8 = ((active_low_buttons >>% 8u16) & 0xFFu16) as u8;
+        let is_analog: bool8 = (pad.kind == ControllerDeviceKind::DualShockAnalog) && pad.analog_mode;
+        let id_lo: u8 = match pad.config_mode {
+            true -> 0xF3u8,
+            false -> match pad.kind {
+                ControllerDeviceKind::Mouse -> 0x12u8,
+                ControllerDeviceKind::DualShockAnalog -> match is_analog {
+                    true -> 0x73u8,
+                    false -> 0x41u8
+                },
+                _ -> 0x41u8
+            }
+        };
+        let last_stage: u8 = match is_analog || pad.config_mode {
+            true -> 8u8,
+            false -> 4u8
+        };
+
+        transition stage {
+            0u8 -> handle_addr(pad, tx_byte),
+            1u8 -> handle_cmd(pad, tx_byte, id_lo),
+            2u8 -> emit_reply(pad, 0x5Au8, true, 3u8),
+            3u8 -> emit_data3(pad, tx_byte, btn_lo, last_stage),
+            4u8 -> emit_data4(pad, tx_byte, btn_hi, last_stage),
+            5u8 -> emit_reply(pad, pad.rx, true, 6u8),
+            6u8 -> emit_reply(pad, pad.ry, true, 7u8),
+            7u8 -> emit_reply(pad, pad.lx, true, 8u8),
+            8u8 -> emit_reply(pad, pad.ly, false, 9u8),
+            _ -> SerialByteExchange { rx_byte: 0xFFu8, ack_asserted: false }
+        }
+    }
+
+    machine handle_addr(
+        pad: @mutable Ps1ControllerState,
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        transition tx_byte == 0x01u8 {
+            true -> emit_reply(pad, 0xFFu8, true, 1u8),
+            false -> SerialByteExchange { rx_byte: 0xFFu8, ack_asserted: false }
+        }
+    }
+
+    machine handle_cmd(
+        pad: @mutable Ps1ControllerState,
+        tx_byte: u8,
+        id_lo: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        pad.active_cmd = tx_byte;
+        let is_dualshock: bool8 = pad.kind == ControllerDeviceKind::DualShockAnalog;
+        let recognized: bool8 = (tx_byte == 0x42u8)
+            || (is_dualshock && ((tx_byte == 0x43u8) || (tx_byte == 0x44u8) || (tx_byte == 0x4Du8)));
+        transition recognized {
+            true -> emit_reply(pad, id_lo, true, 2u8),
+            false -> SerialByteExchange { rx_byte: 0xFFu8, ack_asserted: false }
+        }
+    }
+
+    machine emit_data3(
+        pad: @mutable Ps1ControllerState,
+        tx_byte: u8,
+        btn_lo: u8,
+        last_stage: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        match pad.active_cmd == 0x43u8 {
+            true -> { pad.config_mode = tx_byte != 0u8; },
+            false -> {}
+        };
+        match pad.active_cmd == 0x42u8 {
+            true -> { pad.rumble_small = tx_byte; },
+            false -> {}
+        };
+        emit_reply(pad, btn_lo, 3u8 < last_stage, 4u8)
+    }
+
+    machine emit_data4(
+        pad: @mutable Ps1ControllerState,
+        tx_byte: u8,
+        btn_hi: u8,
+        last_stage: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        match pad.active_cmd == 0x42u8 {
+            true -> { pad.rumble_large = tx_byte; },
+            false -> {}
+        };
+        emit_reply(pad, btn_hi, 4u8 < last_stage, 5u8)
+    }
+
+    machine emit_reply(
+        pad: @mutable Ps1ControllerState,
+        rx_byte: u8,
+        ack: bool8,
+        next_stage: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        pad.tx_stage = next_stage;
+        pad.ack_pending = ack;
+        SerialByteExchange { rx_byte: rx_byte, ack_asserted: ack }
+    }
+}
+
+public machine create_memory_card(
+    present: bool8
+) -> Ps1MemoryCardState
+    reaches none
+{
+    Ps1MemoryCardState {
+        present: present,
+        flag_byte: 0x08u8, // Bit 3 set until first write after insertion
+        phase: MemCardPhase::Idle,
+        sector_msb: 0u8,
+        sector_lsb: 0u8,
+        sector_index: 0u16,
+        byte_cursor: 0u16,
+        running_xor: 0u8,
+        write_status: 0x47u8, // 'G' = Good
+        write_in_progress: false,
+        corrupted_by_hot_unplug: false,
+        corrupted_sector: 0u16,
+        bytes_written_before_yank: 0u16,
+        writes_completed: 0u64,
+        ack_pending: false
+    }
+}
+
+public machine reset_memcard_transaction(
+    card: @mutable Ps1MemoryCardState
+)
+    reaches none
+{
+    card.phase = MemCardPhase::Idle;
+    card.ack_pending = false;
+    card.write_in_progress = false;
+}
+
+// Physically plug a Memory Card into the slot (sets authentic fresh-insert flag bit 0x08).
+public machine plug_memory_card(
+    card: @mutable Ps1MemoryCardState
+)
+    reaches none
+{
+    card.present = true;
+    card.flag_byte = card.flag_byte | 0x08u8;
+    card.phase = MemCardPhase::Idle;
+    card.write_in_progress = false;
+    card.ack_pending = false;
+}
+
+// Physically yank a Memory Card out of its slot!
+// If a sector write (`0x57` 'W') is currently streaming bytes into flash, the
+// bytes written so far remain on the card while the remaining bytes are NOT
+// updated (leaving a genuine torn/corrupted sector) and `corrupted_by_hot_unplug`
+// latches `true`.
+public machine hot_unplug_memory_card(
+    card: @mutable Ps1MemoryCardState
+) -> bool8
+    reaches none
+{
+    let was_writing: bool8 = card.present && card.write_in_progress;
+    card.present = false;
+    card.ack_pending = false;
+    card.phase = MemCardPhase::Idle;
+    card.write_in_progress = false;
+    transition was_writing {
+        false -> false,
+        true -> record_torn_write(card)
+    }
+
+    machine record_torn_write(
+        card: @mutable Ps1MemoryCardState
+    ) -> bool8
+        reaches none
+    {
+        card.corrupted_by_hot_unplug = true;
+        card.corrupted_sector = card.sector_index;
+        card.bytes_written_before_yank = card.byte_cursor;
+        true
+    }
+}
+
+// Shift one byte through a PS1 128 KB Memory Card backed by `storage[0..131072]`.
+public machine memcard_exchange_byte(
+    card: @mutable Ps1MemoryCardState,
+    storage: @mutable [u8],
+    tx_byte: u8
+) -> SerialByteExchange
+    reaches none
+{
+    transition card.present {
+        false -> SerialByteExchange { rx_byte: 0xFFu8, ack_asserted: false },
+        true -> step_card(card, storage, tx_byte)
+    }
+
+    machine step_card(
+        card: @mutable Ps1MemoryCardState,
+        storage: @mutable [u8],
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        transition card.phase {
+            MemCardPhase::Idle -> on_idle(card, tx_byte),
+            MemCardPhase::CmdWait -> on_cmd(card, tx_byte),
+            MemCardPhase::ReadId1 -> emit(card, 0x5Au8, true, MemCardPhase::ReadId2),
+            MemCardPhase::ReadId2 -> emit(card, 0x5Du8, true, MemCardPhase::ReadMsb),
+            MemCardPhase::ReadMsb -> on_read_msb(card, tx_byte),
+            MemCardPhase::ReadLsb -> on_read_lsb(card, tx_byte),
+            MemCardPhase::ReadAck1 -> emit(card, 0x5Cu8, true, MemCardPhase::ReadAck2),
+            MemCardPhase::ReadAck2 -> emit(card, 0x5Du8, true, MemCardPhase::ReadEchoMsb),
+            MemCardPhase::ReadEchoMsb -> emit(card, card.sector_msb, true, MemCardPhase::ReadEchoLsb),
+            MemCardPhase::ReadEchoLsb -> emit(card, card.sector_lsb, true, MemCardPhase::ReadData),
+            MemCardPhase::ReadData -> on_read_data(card, storage),
+            MemCardPhase::ReadChecksum -> emit(card, card.running_xor, true, MemCardPhase::ReadEnd),
+            MemCardPhase::ReadEnd -> emit(card, 0x47u8, false, MemCardPhase::Idle),
+            MemCardPhase::WriteId1 -> emit(card, 0x5Au8, true, MemCardPhase::WriteId2),
+            MemCardPhase::WriteId2 -> emit(card, 0x5Du8, true, MemCardPhase::WriteMsb),
+            MemCardPhase::WriteMsb -> on_write_msb(card, tx_byte),
+            MemCardPhase::WriteLsb -> on_write_lsb(card, tx_byte),
+            MemCardPhase::WriteData -> on_write_data(card, storage, tx_byte),
+            MemCardPhase::WriteChecksum -> on_write_checksum(card, tx_byte),
+            MemCardPhase::WriteAck1 -> emit(card, 0x5Cu8, true, MemCardPhase::WriteAck2),
+            MemCardPhase::WriteAck2 -> emit(card, 0x5Du8, true, MemCardPhase::WriteEnd),
+            MemCardPhase::WriteEnd -> on_write_end(card),
+            MemCardPhase::IdBytes -> on_id_bytes(card)
+        }
+    }
+
+    machine emit(
+        card: @mutable Ps1MemoryCardState,
+        rx_byte: u8,
+        ack: bool8,
+        next_phase: MemCardPhase
+    ) -> SerialByteExchange
+        reaches none
+    {
+        card.phase = next_phase;
+        card.ack_pending = ack;
+        SerialByteExchange { rx_byte: rx_byte, ack_asserted: ack }
+    }
+
+    machine on_idle(
+        card: @mutable Ps1MemoryCardState,
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        transition tx_byte == 0x81u8 {
+            true -> emit(card, 0xFFu8, true, MemCardPhase::CmdWait),
+            false -> SerialByteExchange { rx_byte: 0xFFu8, ack_asserted: false }
+        }
+    }
+
+    machine on_cmd(
+        card: @mutable Ps1MemoryCardState,
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        let flag: u8 = card.flag_byte;
+        transition tx_byte {
+            0x52u8 -> emit(card, flag, true, MemCardPhase::ReadId1),  // 'R' Read 128B sector
+            0x57u8 -> emit(card, flag, true, MemCardPhase::WriteId1), // 'W' Write 128B sector
+            0x53u8 -> start_id(card, flag),                            // 'S' Get Memory Card ID
+            _ -> emit(card, flag, false, MemCardPhase::Idle)
+        }
+
+        machine start_id(
+            card: @mutable Ps1MemoryCardState,
+            flag: u8
+        ) -> SerialByteExchange
+            reaches none
+        {
+            card.byte_cursor = 0u16;
+            emit(card, flag, true, MemCardPhase::IdBytes)
+        }
+    }
+
+    machine on_read_msb(
+        card: @mutable Ps1MemoryCardState,
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        card.sector_msb = tx_byte;
+        emit(card, 0x00u8, true, MemCardPhase::ReadLsb)
+    }
+
+    machine on_read_lsb(
+        card: @mutable Ps1MemoryCardState,
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        card.sector_lsb = tx_byte;
+        let idx: u16 = (((card.sector_msb as u16) <<% 8u16) | (tx_byte as u16)) & 0x03FFu16;
+        card.sector_index = idx;
+        card.byte_cursor = 0u16;
+        card.running_xor = card.sector_msb ^ tx_byte;
+        emit(card, 0x00u8, true, MemCardPhase::ReadAck1)
+    }
+
+    machine on_read_data(
+        card: @mutable Ps1MemoryCardState,
+        storage: @[u8]
+    ) -> SerialByteExchange
+        reaches none
+    {
+        let offset: u64 = ((card.sector_index as u64) *% MEMCARD_SECTOR_SIZE) +% (card.byte_cursor as u64);
+        let byte_val: u8 = read_storage_byte(storage, offset);
+        card.running_xor = card.running_xor ^ byte_val;
+        let next_cursor: u16 = card.byte_cursor +% 1u16;
+        card.byte_cursor = next_cursor;
+        let next_phase: MemCardPhase = match next_cursor >= 128u16 {
+            true -> MemCardPhase::ReadChecksum,
+            false -> MemCardPhase::ReadData
+        };
+        emit(card, byte_val, true, next_phase)
+    }
+
+    machine on_write_msb(
+        card: @mutable Ps1MemoryCardState,
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        card.sector_msb = tx_byte;
+        card.write_in_progress = true;
+        emit(card, 0x00u8, true, MemCardPhase::WriteLsb)
+    }
+
+    machine on_write_lsb(
+        card: @mutable Ps1MemoryCardState,
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        card.sector_lsb = tx_byte;
+        let raw_sector: u16 = ((card.sector_msb as u16) <<% 8u16) | (tx_byte as u16);
+        card.sector_index = raw_sector & 0x03FFu16;
+        card.byte_cursor = 0u16;
+        card.running_xor = card.sector_msb ^ tx_byte;
+        card.write_status = match raw_sector < 1024u16 {
+            true -> 0x47u8,  // 'G' Good
+            false -> 0xFFu8  // Invalid sector number
+        };
+        emit(card, 0x00u8, true, MemCardPhase::WriteData)
+    }
+
+    machine on_write_data(
+        card: @mutable Ps1MemoryCardState,
+        storage: @mutable [u8],
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        let offset: u64 = ((card.sector_index as u64) *% MEMCARD_SECTOR_SIZE) +% (card.byte_cursor as u64);
+        match card.write_status == 0x47u8 {
+            true -> write_storage_byte(storage, offset, tx_byte),
+            false -> {}
+        };
+        card.running_xor = card.running_xor ^ tx_byte;
+        let next_cursor: u16 = card.byte_cursor +% 1u16;
+        card.byte_cursor = next_cursor;
+        let next_phase: MemCardPhase = match next_cursor >= 128u16 {
+            true -> MemCardPhase::WriteChecksum,
+            false -> MemCardPhase::WriteData
+        };
+        emit(card, 0x00u8, true, next_phase)
+    }
+
+    machine on_write_checksum(
+        card: @mutable Ps1MemoryCardState,
+        tx_byte: u8
+    ) -> SerialByteExchange
+        reaches none
+    {
+        let bad_xor: bool8 = (card.write_status == 0x47u8) && (tx_byte != card.running_xor);
+        match bad_xor {
+            true -> { card.write_status = 0x4Eu8; }, // 'N' Bad checksum
+            false -> {}
+        };
+        emit(card, 0x00u8, true, MemCardPhase::WriteAck1)
+    }
+
+    machine on_write_end(
+        card: @mutable Ps1MemoryCardState
+    ) -> SerialByteExchange
+        reaches none
+    {
+        let status: u8 = card.write_status;
+        card.write_in_progress = false;
+        match status == 0x47u8 {
+            true -> commit_write_flags(card),
+            false -> {}
+        };
+        emit(card, status, false, MemCardPhase::Idle)
+
+        machine commit_write_flags(
+            card: @mutable Ps1MemoryCardState
+        )
+            reaches none
+        {
+            // Successful write clears fresh-insert bit 3 (0x08).
+            card.flag_byte = card.flag_byte & 0xF7u8;
+            card.writes_completed = card.writes_completed +% 1u64;
+        }
+    }
+
+    machine on_id_bytes(
+        card: @mutable Ps1MemoryCardState
+    ) -> SerialByteExchange
+        reaches none
+    {
+        let c: u16 = card.byte_cursor;
+        card.byte_cursor = c +% 1u16;
+        transition c {
+            0u16 -> emit(card, 0x5Au8, true, MemCardPhase::IdBytes),
+            1u16 -> emit(card, 0x5Du8, true, MemCardPhase::IdBytes),
+            2u16 -> emit(card, 0x5Cu8, true, MemCardPhase::IdBytes),
+            3u16 -> emit(card, 0x5Du8, true, MemCardPhase::IdBytes),
+            4u16 -> emit(card, 0x04u8, true, MemCardPhase::IdBytes),
+            5u16 -> emit(card, 0x00u8, true, MemCardPhase::IdBytes),
+            6u16 -> emit(card, 0x00u8, true, MemCardPhase::IdBytes),
+            _ -> emit(card, 0x80u8, false, MemCardPhase::Idle)
+        }
+    }
+
+    machine read_storage_byte(
+        storage: @[u8],
+        offset: u64
+    ) -> u8
+        reaches none
+    {
+        transition offset < storage.length {
+            true -> read_safe(storage, offset),
+            false -> 0xFFu8
+        }
+
+        machine read_safe(
+            storage: @[u8],
+            offset: u64
+        ) -> u8
+            requires offset < storage.length
+            reaches none
+        {
+            storage[offset]
+        }
+    }
+
+    machine write_storage_byte(
+        storage: @mutable [u8],
+        offset: u64,
+        value: u8
+    )
+        reaches none
+    {
+        transition offset < storage.length {
+            true -> write_safe(storage, offset, value),
+            false -> {}
+        }
+
+        machine write_safe(
+            storage: @mutable [u8],
+            offset: u64,
+            value: u8
+        )
+            requires offset < storage.length
+            reaches none
+        {
+            storage[offset] = value;
+        }
+    }
+}
+
+public machine clean_disc_profile(
+) -> DiscSurfaceProfile
+    reaches none
+{
+    DiscSurfaceProfile {
+        read_latency_cycles: 451584u32, // ~75 sectors/sec @ 1x (~451,584 cycles per sector; 2x halves this)
+        seek_cycles_per_sector: 64u32,
+        scratch_lba_start: 0u32,
+        scratch_lba_end: 0u32,
+        scratch_retry_limit: 0u32,
+        unreadable_scratch: false,
+        lid_sensor_jammed_closed: false
+    }
+}

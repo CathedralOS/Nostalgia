@@ -1,0 +1,1314 @@
+// PlayStation 1 Geometry Transformation Engine (GTE / COP2, `reaches none`).
+//
+// Implements `silicon_mips::cop2::Coprocessor2<GteState>` with all 32 data
+// registers, 32 control registers, authentic fixed-point saturation/FLAG
+// reporting, UNR hardware division, and the full PS1 3D command set:
+//   RTPS (0x01), NCLIP (0x06), OP (0x0C), DPCS (0x10), INTPL (0x11),
+//   MVMVA (0x12), NCDS (0x13), CDP (0x14), NCDT (0x16), NCCS (0x1B),
+//   CC (0x1C), NCS (0x1E), NCT (0x20), SQR (0x28), DCPL (0x29), DPCT (0x2A),
+//   AVSZ3 (0x2D), AVSZ4 (0x2E), RTPT (0x30), GPF (0x3D), GPL (0x3E), NCCT (0x3F).
+
+use {silicon_mips}/cop2.omg;
+use bits.omg;
+
+public data GteState [copy] {
+    // 32 Data registers (vxy0..vxy2, vz0..vz2, rgbc, otz, ir0..ir3, sxy0..sxy2, sz0..sz3, rgb0..rgb2, mac0..mac3, lzcs, lzcr)
+    vxy: [u32; 3];
+    vz: [i16; 3];
+    rgbc: u32;
+    otz: u16;
+    ir: [i16; 4];      // ir[0] = IR0, ir[1..3] = IR1..IR3
+    sxy: [u32; 3];     // 3-entry screen XY FIFO (SXY0, SXY1, SXY2)
+    sz: [u16; 4];      // 4-entry screen Z FIFO (SZ0, SZ1, SZ2, SZ3)
+    rgb_fifo: [u32; 3];// 3-entry color FIFO (RGB0, RGB1, RGB2)
+    res1: u32;
+    mac: [i32; 4];     // mac[0] = MAC0, mac[1..3] = MAC1..MAC3
+    lzcs: i32;
+    lzcr: i32;
+
+    // 32 Control registers (Rotation/Light/Color matrices, translations, projection, fog, FLAG)
+    rt: [i16; 9];      // Rotation matrix 3x3
+    trx: i32;
+    try_val: i32;
+    trz: i32;
+    llm: [i16; 9];     // Light source matrix 3x3
+    rbk: i32;
+    gbk: i32;
+    bbk: i32;
+    lcm: [i16; 9];     // Light color matrix 3x3
+    rfc: i32;
+    gfc: i32;
+    bfc: i32;
+    ofx: i32;
+    ofy: i32;
+    h: u16;
+    dqa: i16;
+    dqb: i32;
+    zsf3: i16;
+    zsf4: i16;
+    flag: u32;
+    commands_executed: u64;
+}
+
+public machine create_gte(
+) -> GteState
+    reaches none
+{
+    GteState { commands_executed: 0u64, .. }
+}
+
+public machine reset_gte(
+    gte: @mutable GteState
+)
+    reaches none
+{
+    $gte = create_gte();
+}
+
+// Pack two i16 coordinates `(x, y)` into one 32-bit GTE XY register.
+machine pack_xy(
+    x: i16,
+    y: i16
+) -> u32
+    reaches none
+{
+    let lo: u32 = |bits|::i16_to_u16(x) as u32;
+    let hi: u32 = (|bits|::i16_to_u16(y) as u32) <<% 16u32;
+    lo | hi
+}
+
+machine unpack_x(
+    xy: u32
+) -> i16
+    reaches none
+{
+    |bits|::u16_to_i16((xy & 0xFFFFu32) as u16)
+}
+
+machine unpack_y(
+    xy: u32
+) -> i16
+    reaches none
+{
+    |bits|::u16_to_i16(((xy >>% 16u32) & 0xFFFFu32) as u16)
+}
+
+// Compute leading bit count (LZCR) for `lzcs` (matches R3000A GTE hardware).
+machine count_leading_same_bits(
+    val: u32
+) -> i32
+    reaches none
+{
+    let target_bit: u32 = (val >>% 31u32) & 1u32;
+    scan_bits(val, target_bit, 0u32)
+
+    machine scan_bits(
+        val: u32,
+        target_bit: u32,
+        index: u32
+    ) -> i32
+        requires index <= 32u32
+        terminates by 32u32 - index
+        reaches none
+    {
+        transition index < 32u32 {
+            false -> 32,
+            true -> check_bit(val, target_bit, index)
+        }
+    }
+
+    machine check_bit(
+        val: u32,
+        target_bit: u32,
+        index: u32
+    ) -> i32
+        requires index < 32u32
+        terminates by 32u32 - index
+        reaches none
+    {
+        let bit: u32 = (val >>% (31u32 - index)) & 1u32;
+        transition bit == target_bit {
+            true -> scan_bits(val, target_bit, index + 1u32),
+            false -> index as i32
+        }
+    }
+}
+
+// Hardware UNR 257-entry Newton-Raphson division matching real PS1 GTE silicon bit-for-bit.
+machine gte_unr_divide(
+    gte: @mutable GteState,
+    h: u16,
+    sz3: u16
+) -> u32
+    reaches none
+{
+    let h_u64: u64 = h as u64;
+    let sz_u64: u64 = sz3 as u64;
+    transition sz_u64 <= (h_u64 / 2u64) {
+        true -> overflow_div(gte),
+        false -> compute_unr(h_u64, sz_u64)
+    }
+
+    machine overflow_div(
+        gte: @mutable GteState
+    ) -> u32
+        reaches none
+    {
+        gte.flag = gte.flag | 0x0002_0000u32; // Bit 17: Divide overflow
+        0x0001_FFFFu32
+    }
+
+    machine clz16(val: u64, bit: u32) -> u32
+        requires bit <= 16u32
+        terminates by 16u32 - bit
+        reaches none
+    {
+        transition bit < 16u32 {
+            false -> 16u32,
+            true -> check_b(val, bit)
+        }
+    }
+
+    machine check_b(val: u64, bit: u32) -> u32
+        requires bit < 16u32
+        terminates by 16u32 - bit
+        reaches none
+    {
+        let mask: u64 = 1u64 <<% ((15u32 - bit) as u64);
+        transition (val & mask) != 0u64 {
+            true -> bit,
+            false -> clz16(val, bit + 1u32)
+        }
+    }
+
+    machine compute_unr(
+        h_u64: u64,
+        sz_u64: u64
+    ) -> u32
+        reaches none
+    {
+        transition sz_u64 > 0u64 {
+            false -> 0x0001_FFFFu32,
+            true -> run_unr(h_u64, sz_u64)
+        }
+    }
+
+    machine run_unr(
+        h_u64: u64,
+        sz_u64: u64
+    ) -> u32
+        requires sz_u64 > 0u64
+        reaches none
+    {
+        let z: u64 = clz16(sz_u64, 0u32) as u64;
+        let n: u64 = h_u64 <<% z;
+        let d: u64 = sz_u64 <<% z;
+        let idx: u64 = (((d & 0x7FFFu64) +% 0x40u64) >>% 7u64) & 0x1FFu64;
+        // Closed-form exact PS1 silicon UNR table (0..256):
+        // unr[i] = max(0, (0x40000 / (i + 0x100) + 1) / 2 - 0x101)
+        let denom: u64 = idx + 0x100u64;
+        let raw_entry: u64 = ((0x40000u64 / denom) +% 1u64) >>% 1u64;
+        let tbl: u64 = match raw_entry > 0x101u64 {
+            true -> raw_entry -% 0x101u64,
+            false -> 0u64
+        };
+        let u: u64 = tbl +% 0x101u64;
+        let d_inv: u64 = (0x200_0080u64 -% (d *% u)) >>% 8u64;
+        let r: u64 = (0x000_0080u64 +% (d_inv *% u)) >>% 8u64;
+        let q: u64 = ((n *% r) +% 0x8000u64) >>% 16u64;
+        transition q > 0x0001_FFFFu64 {
+            true -> 0x0001_FFFFu32,
+            false -> q as u32
+        }
+    }
+}
+
+machine clamp_i64_to_i16(
+    gte: @mutable GteState,
+    val: i64,
+    min_val: i64,
+    max_val: i64,
+    flag_bit: u32
+) -> i16
+    requires min_val >= -32768 && max_val <= 32767 && min_val <= max_val
+    reaches none
+{
+    transition {
+        val < min_val -> set_flag_and_return(gte, min_val as i16, flag_bit),
+        val > max_val -> set_flag_and_return(gte, max_val as i16, flag_bit),
+        _ -> val as i16
+    }
+
+    machine set_flag_and_return(
+        gte: @mutable GteState,
+        clamped: i16,
+        flag_bit: u32
+    ) -> i16
+        reaches none
+    {
+        gte.flag = gte.flag | flag_bit;
+        clamped
+    }
+}
+
+machine clamp_u8_color(
+    gte: @mutable GteState,
+    val: i64,
+    flag_bit: u32
+) -> u8
+    reaches none
+{
+    transition {
+        val < 0 -> set_flag_u8(gte, 0u8, flag_bit),
+        val > 255 -> set_flag_u8(gte, 255u8, flag_bit),
+        _ -> val as u8
+    }
+
+    machine set_flag_u8(
+        gte: @mutable GteState,
+        clamped: u8,
+        flag_bit: u32
+    ) -> u8
+        reaches none
+    {
+        gte.flag = gte.flag | flag_bit;
+        clamped
+    }
+}
+
+// Sign-extend 44-bit MAC intermediate and flag 44-bit signed overflow.
+machine check_mac_44(
+    gte: @mutable GteState,
+    idx: u64,
+    val: i64
+) -> i64
+    requires idx >= 1u64 && idx <= 3u64
+    reaches none
+{
+    let pos_bit: u32 = match idx {
+        1u64 -> 0x4000_0000u32,
+        2u64 -> 0x2000_0000u32,
+        _ -> 0x1000_0000u32
+    };
+    let neg_bit: u32 = match idx {
+        1u64 -> 0x0800_0000u32,
+        2u64 -> 0x0400_0000u32,
+        _ -> 0x0200_0000u32
+    };
+    match val > 0x7FF_FFFF_FFFF {
+        true -> { gte.flag = gte.flag | pos_bit; },
+        false -> {}
+    };
+    match val < -0x800_0000_0000 {
+        true -> { gte.flag = gte.flag | neg_bit; },
+        false -> {}
+    };
+    // Sign-extend low 44 bits back to i64 (matching PS1 44-bit accumulator wrap).
+    let low44: i64 = val & 0x0000_0FFF_FFFF_FFFF;
+    transition low44 >= 0x0000_0800_0000_0000 {
+        true -> low44 -% 0x0000_1000_0000_0000,
+        false -> low44
+    }
+}
+
+machine set_mac_123(
+    gte: @mutable GteState,
+    idx: u64,
+    val: i64,
+    sf: u32
+) -> i32
+    requires idx >= 1u64 && idx <= 3u64
+    reaches none
+{
+    let acc: i64 = check_mac_44(gte, idx, val);
+    let shifted: i64 = match sf != 0u32 {
+        true -> acc >> 12,
+        false -> acc
+    };
+    let res: i32 = |bits|::i64_trunc_i32(shifted);
+    gte.mac[idx] = res;
+    res
+}
+
+machine clamp_i64_silent(
+    val: i64,
+    min_val: i64,
+    max_val: i64
+) -> i16
+    requires min_val >= -32768 && max_val <= 32767 && min_val <= max_val
+    reaches none
+{
+    transition {
+        val < min_val -> min_val as i16,
+        val > max_val -> max_val as i16,
+        _ -> val as i16
+    }
+}
+
+machine set_ir_123(
+    gte: @mutable GteState,
+    idx: u64,
+    val: i64,
+    lm: bool8
+) -> i16
+    requires idx >= 1u64 && idx <= 3u64
+    reaches none
+{
+    let min_v: i64 = match lm {
+        true -> 0,
+        false -> -32768
+    };
+    let flag_bit: u32 = match idx {
+        1u64 -> 0x0100_0000u32,
+        2u64 -> 0x0080_0000u32,
+        _ -> 0x0040_0000u32
+    };
+    let clamped: i16 = clamp_i64_to_i16(gte, val, min_v, 32767, flag_bit);
+    gte.ir[idx] = clamped;
+    clamped
+}
+
+machine set_mac0(
+    gte: @mutable GteState,
+    val: i64
+) -> i32
+    reaches none
+{
+    match val > 0x7FFF_FFFF {
+        true -> { gte.flag = gte.flag | 0x0001_0000u32; },
+        false -> {}
+    };
+    match val < -0x8000_0000 {
+        true -> { gte.flag = gte.flag | 0x0000_8000u32; },
+        false -> {}
+    };
+    let res: i32 = |bits|::i64_trunc_i32(val);
+    gte.mac[0u64] = res;
+    res
+}
+
+machine push_sz(
+    gte: @mutable GteState,
+    val: i64
+)
+    reaches none
+{
+    let clamped: u16 = match val < 0 {
+        true -> set_sz_flag(gte, 0u16),
+        false -> match val > 65535 {
+            true -> set_sz_flag(gte, 65535u16),
+            false -> val as u16
+        }
+    };
+    gte.sz[0u64] = gte.sz[1u64];
+    gte.sz[1u64] = gte.sz[2u64];
+    gte.sz[2u64] = gte.sz[3u64];
+    gte.sz[3u64] = clamped;
+
+    machine set_sz_flag(
+        gte: @mutable GteState,
+        v: u16
+    ) -> u16
+        reaches none
+    {
+        gte.flag = gte.flag | 0x0004_0000u32; // Bit 18: SZ3/OTZ saturated
+        v
+    }
+}
+
+machine push_sxy(
+    gte: @mutable GteState,
+    sx_val: i64,
+    sy_val: i64
+)
+    reaches none
+{
+    let sx: i16 = clamp_i64_to_i16(gte, sx_val, -1024, 1023, 0x0000_4000u32);
+    let sy: i16 = clamp_i64_to_i16(gte, sy_val, -1024, 1023, 0x0000_2000u32);
+    gte.sxy[0u64] = gte.sxy[1u64];
+    gte.sxy[1u64] = gte.sxy[2u64];
+    gte.sxy[2u64] = pack_xy(sx, sy);
+}
+
+machine push_rgb_from_mac(
+    gte: @mutable GteState
+)
+    reaches none
+{
+    let r: u8 = clamp_u8_color(gte, (gte.mac[1u64] >> 4) as i64, 0x0020_0000u32);
+    let g: u8 = clamp_u8_color(gte, (gte.mac[2u64] >> 4) as i64, 0x0010_0000u32);
+    let b: u8 = clamp_u8_color(gte, (gte.mac[3u64] >> 4) as i64, 0x0008_0000u32);
+    let c: u32 = gte.rgbc & 0xFF00_0000u32;
+    let packed: u32 = (r as u32) | ((g as u32) <<% 8u32) | ((b as u32) <<% 16u32) | c;
+    gte.rgb_fifo[0u64] = gte.rgb_fifo[1u64];
+    gte.rgb_fifo[1u64] = gte.rgb_fifo[2u64];
+    gte.rgb_fifo[2u64] = packed;
+}
+
+machine finalize_flag_error_bit(
+    gte: @mutable GteState
+)
+    reaches none
+{
+    // Bit 31 (Error Summary) is set if any of bits 30..23 or 18..13 are set.
+    let err: bool8 = (gte.flag & 0x7F87_E000u32) != 0u32;
+    gte.flag = match err {
+        true -> gte.flag | 0x8000_0000u32,
+        false -> gte.flag & 0x7FFF_FFFFu32
+    };
+}
+
+// Perspective transform a single vertex `v_idx` (0..2); optionally compute depth cueing `IR0`.
+machine transform_vertex(
+    gte: @mutable GteState,
+    v_idx: u64,
+    sf: u32,
+    lm: bool8,
+    do_depth_cue: bool8
+)
+    requires v_idx < 3u64
+    reaches none
+{
+    let vx: i64 = unpack_x(gte.vxy[v_idx]) as i64;
+    let vy: i64 = unpack_y(gte.vxy[v_idx]) as i64;
+    let vz: i64 = gte.vz[v_idx] as i64;
+
+    let rx0: i64 = check_mac_44(gte, 1u64, ((gte.trx as i64) *% 4096) +% (gte.rt[0u64] as i64) *% vx);
+    let rx1: i64 = check_mac_44(gte, 1u64, rx0 +% (gte.rt[1u64] as i64) *% vy);
+    let rx: i64 = check_mac_44(gte, 1u64, rx1 +% (gte.rt[2u64] as i64) *% vz);
+
+    let ry0: i64 = check_mac_44(gte, 2u64, ((gte.try_val as i64) *% 4096) +% (gte.rt[3u64] as i64) *% vx);
+    let ry1: i64 = check_mac_44(gte, 2u64, ry0 +% (gte.rt[4u64] as i64) *% vy);
+    let ry: i64 = check_mac_44(gte, 2u64, ry1 +% (gte.rt[5u64] as i64) *% vz);
+
+    let rz0: i64 = check_mac_44(gte, 3u64, ((gte.trz as i64) *% 4096) +% (gte.rt[6u64] as i64) *% vx);
+    let rz1: i64 = check_mac_44(gte, 3u64, rz0 +% (gte.rt[7u64] as i64) *% vy);
+    let rz: i64 = check_mac_44(gte, 3u64, rz1 +% (gte.rt[8u64] as i64) *% vz);
+
+    let m1: i32 = set_mac_123(gte, 1u64, rx, sf);
+    let m2: i32 = set_mac_123(gte, 2u64, ry, sf);
+    let m3: i32 = set_mac_123(gte, 3u64, rz, sf);
+
+    let ir1: i16 = set_ir_123(gte, 1u64, m1 as i64, lm);
+    let ir2: i16 = set_ir_123(gte, 2u64, m2 as i64, lm);
+    // Authentic RTPS/RTPT hardware quirk: FLAG bit 22 (IR3 sat) checks unshifted `rz >> 12` against [-32768, 32767],
+    // while IR3 value clamps `m3` with `lm` without re-setting FLAG bit 22.
+    let rz_shift12: i64 = rz >> 12;
+    match (rz_shift12 < -32768) || (rz_shift12 > 32767) {
+        true -> { gte.flag = gte.flag | 0x0040_0000u32; },
+        false -> {}
+    };
+    let ir3_min: i64 = match lm { true -> 0, false -> -32768 };
+    gte.ir[3u64] = clamp_i64_silent(m3 as i64, ir3_min, 32767);
+
+    push_sz(gte, rz_shift12);
+    let div_res: i64 = gte_unr_divide(gte, gte.h, gte.sz[3u64]) as i64;
+    let sx_mac: i64 = div_res *% (ir1 as i64) +% (gte.ofx as i64);
+    let sy_mac: i64 = div_res *% (ir2 as i64) +% (gte.ofy as i64);
+    _ = set_mac0(gte, sx_mac);
+    _ = set_mac0(gte, sy_mac);
+    push_sxy(gte, sx_mac >> 16, sy_mac >> 16);
+
+    match do_depth_cue {
+        true -> apply_depth_cue(gte, div_res),
+        false -> {}
+    };
+
+    machine apply_depth_cue(
+        gte: @mutable GteState,
+        div_res: i64
+    )
+        reaches none
+    {
+        let p_val: i64 = div_res *% (gte.dqa as i64) +% (gte.dqb as i64);
+        _ = set_mac0(gte, p_val);
+        gte.ir[0u64] = clamp_i64_to_i16(gte, p_val >> 12, 0, 4096, 0x0000_1000u32);
+    }
+}
+
+// Compute lighting color for normal `v_idx` (`NCS`/`NCCS`/`NCDS` helper).
+machine light_normal(
+    gte: @mutable GteState,
+    v_idx: u64,
+    sf: u32,
+    lm: bool8,
+    multiply_rgbc: bool8,
+    depth_cue: bool8
+)
+    requires v_idx < 3u64
+    reaches none
+{
+    let vx: i64 = unpack_x(gte.vxy[v_idx]) as i64;
+    let vy: i64 = unpack_y(gte.vxy[v_idx]) as i64;
+    let vz: i64 = gte.vz[v_idx] as i64;
+
+    let l1a: i64 = check_mac_44(gte, 1u64, (gte.llm[0u64] as i64) *% vx +% (gte.llm[1u64] as i64) *% vy);
+    let l1: i64 = check_mac_44(gte, 1u64, l1a +% (gte.llm[2u64] as i64) *% vz);
+    let l2a: i64 = check_mac_44(gte, 2u64, (gte.llm[3u64] as i64) *% vx +% (gte.llm[4u64] as i64) *% vy);
+    let l2: i64 = check_mac_44(gte, 2u64, l2a +% (gte.llm[5u64] as i64) *% vz);
+    let l3a: i64 = check_mac_44(gte, 3u64, (gte.llm[6u64] as i64) *% vx +% (gte.llm[7u64] as i64) *% vy);
+    let l3: i64 = check_mac_44(gte, 3u64, l3a +% (gte.llm[8u64] as i64) *% vz);
+    let ir1: i64 = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, l1, sf) as i64, lm) as i64;
+    let ir2: i64 = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, l2, sf) as i64, lm) as i64;
+    let ir3: i64 = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, l3, sf) as i64, lm) as i64;
+
+    let c1a: i64 = check_mac_44(gte, 1u64, ((gte.rbk as i64) *% 4096) +% (gte.lcm[0u64] as i64) *% ir1);
+    let c1b: i64 = check_mac_44(gte, 1u64, c1a +% (gte.lcm[1u64] as i64) *% ir2);
+    let c1: i64 = check_mac_44(gte, 1u64, c1b +% (gte.lcm[2u64] as i64) *% ir3);
+    let c2a: i64 = check_mac_44(gte, 2u64, ((gte.gbk as i64) *% 4096) +% (gte.lcm[3u64] as i64) *% ir1);
+    let c2b: i64 = check_mac_44(gte, 2u64, c2a +% (gte.lcm[4u64] as i64) *% ir2);
+    let c2: i64 = check_mac_44(gte, 2u64, c2b +% (gte.lcm[5u64] as i64) *% ir3);
+    let c3a: i64 = check_mac_44(gte, 3u64, ((gte.bbk as i64) *% 4096) +% (gte.lcm[6u64] as i64) *% ir1);
+    let c3b: i64 = check_mac_44(gte, 3u64, c3a +% (gte.lcm[7u64] as i64) *% ir2);
+    let c3: i64 = check_mac_44(gte, 3u64, c3b +% (gte.lcm[8u64] as i64) *% ir3);
+    let cir1: i64 = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, c1, sf) as i64, lm) as i64;
+    let cir2: i64 = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, c2, sf) as i64, lm) as i64;
+    let cir3: i64 = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, c3, sf) as i64, lm) as i64;
+
+    match multiply_rgbc {
+        true -> apply_rgbc(gte, cir1, cir2, cir3, sf, lm, depth_cue),
+        false -> push_rgb_from_mac(gte)
+    };
+
+    machine apply_rgbc(
+        gte: @mutable GteState,
+        cir1: i64,
+        cir2: i64,
+        cir3: i64,
+        sf: u32,
+        lm: bool8,
+        depth_cue: bool8
+    )
+        reaches none
+    {
+        let r_in: i64 = ((gte.rgbc & 0xFFu32) as i64) << 4;
+        let g_in: i64 = (((gte.rgbc >>% 8u32) & 0xFFu32) as i64) << 4;
+        let b_in: i64 = (((gte.rgbc >>% 16u32) & 0xFFu32) as i64) << 4;
+        let mr: i64 = r_in *% cir1;
+        let mg: i64 = g_in *% cir2;
+        let mb: i64 = b_in *% cir3;
+        match depth_cue {
+            true -> apply_far_color_lerp(gte, mr, mg, mb, sf, lm),
+            false -> finish_nccs(gte, mr, mg, mb, sf, lm)
+        };
+    }
+
+    machine finish_nccs(
+        gte: @mutable GteState,
+        mr: i64,
+        mg: i64,
+        mb: i64,
+        sf: u32,
+        lm: bool8
+    )
+        reaches none
+    {
+        let m1: i32 = set_mac_123(gte, 1u64, mr, sf);
+        let m2: i32 = set_mac_123(gte, 2u64, mg, sf);
+        let m3: i32 = set_mac_123(gte, 3u64, mb, sf);
+        _ = set_ir_123(gte, 1u64, m1 as i64, lm);
+        _ = set_ir_123(gte, 2u64, m2 as i64, lm);
+        _ = set_ir_123(gte, 3u64, m3 as i64, lm);
+        push_rgb_from_mac(gte);
+    }
+
+    machine apply_far_color_lerp(
+        gte: @mutable GteState,
+        mr: i64,
+        mg: i64,
+        mb: i64,
+        sf: u32,
+        lm: bool8
+    )
+        reaches none
+    {
+        let dr: i64 = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, ((gte.rfc as i64) *% 4096) -% mr, sf) as i64, false) as i64;
+        let dg: i64 = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, ((gte.gfc as i64) *% 4096) -% mg, sf) as i64, false) as i64;
+        let db: i64 = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, ((gte.bfc as i64) *% 4096) -% mb, sf) as i64, false) as i64;
+        let ir0: i64 = gte.ir[0u64] as i64;
+        let fr: i32 = set_mac_123(gte, 1u64, mr +% ir0 *% dr, sf);
+        let fg: i32 = set_mac_123(gte, 2u64, mg +% ir0 *% dg, sf);
+        let fb: i32 = set_mac_123(gte, 3u64, mb +% ir0 *% db, sf);
+        _ = set_ir_123(gte, 1u64, fr as i64, lm);
+        _ = set_ir_123(gte, 2u64, fg as i64, lm);
+        _ = set_ir_123(gte, 3u64, fb as i64, lm);
+        push_rgb_from_mac(gte);
+    }
+}
+
+public Ps1GteCop2 satisfies |cop2|::Coprocessor2<GteState> {
+    machine read_data(
+        cop2: @mutable GteState,
+        reg_index: u32
+    ) -> u32
+        reaches none
+    {
+        let idx: u32 = reg_index & 31u32;
+        let h_sext: u32 = |bits|::i32_to_u32(|bits|::u16_to_i16(cop2.h) as i32);
+        transition idx {
+            0u32 -> cop2.vxy[0u64],
+            1u32 -> |bits|::i32_to_u32(cop2.vz[0u64] as i32),
+            2u32 -> cop2.vxy[1u64],
+            3u32 -> |bits|::i32_to_u32(cop2.vz[1u64] as i32),
+            4u32 -> cop2.vxy[2u64],
+            5u32 -> |bits|::i32_to_u32(cop2.vz[2u64] as i32),
+            6u32 -> cop2.rgbc,
+            7u32 -> cop2.otz as u32,
+            8u32 -> |bits|::i32_to_u32(cop2.ir[0u64] as i32),
+            9u32 -> |bits|::i32_to_u32(cop2.ir[1u64] as i32),
+            10u32 -> |bits|::i32_to_u32(cop2.ir[2u64] as i32),
+            11u32 -> |bits|::i32_to_u32(cop2.ir[3u64] as i32),
+            12u32 -> cop2.sxy[0u64],
+            13u32 -> cop2.sxy[1u64],
+            14u32 -> cop2.sxy[2u64],
+            15u32 -> cop2.sxy[2u64], // SXYP mirrors SXY2 on read
+            16u32 -> cop2.sz[0u64] as u32,
+            17u32 -> cop2.sz[1u64] as u32,
+            18u32 -> cop2.sz[2u64] as u32,
+            19u32 -> cop2.sz[3u64] as u32,
+            20u32 -> cop2.rgb_fifo[0u64],
+            21u32 -> cop2.rgb_fifo[1u64],
+            22u32 -> cop2.rgb_fifo[2u64],
+            23u32 -> cop2.res1,
+            24u32 -> |bits|::i32_to_u32(cop2.mac[0u64]),
+            25u32 -> |bits|::i32_to_u32(cop2.mac[1u64]),
+            26u32 -> |bits|::i32_to_u32(cop2.mac[2u64]),
+            27u32 -> |bits|::i32_to_u32(cop2.mac[3u64]),
+            28u32 -> pack_irgb(cop2),
+            29u32 -> pack_irgb(cop2),
+            30u32 -> |bits|::i32_to_u32(cop2.lzcs),
+            _ -> |bits|::i32_to_u32(cop2.lzcr)
+        }
+
+        machine pack_irgb(
+            gte: @GteState
+        ) -> u32
+            reaches none
+        {
+            let r: u32 = clamp_5bit((gte.ir[1u64] as i32) >> 7);
+            let g: u32 = clamp_5bit((gte.ir[2u64] as i32) >> 7);
+            let b: u32 = clamp_5bit((gte.ir[3u64] as i32) >> 7);
+            r | (g <<% 5u32) | (b <<% 10u32)
+        }
+
+        machine clamp_5bit(
+            v: i32
+        ) -> u32
+            reaches none
+        {
+            transition {
+                v < 0 -> 0u32,
+                v > 31 -> 31u32,
+                _ -> v as u32
+            }
+        }
+    }
+
+    machine write_data(
+        cop2: @mutable GteState,
+        reg_index: u32,
+        value: u32
+    )
+        reaches none
+    {
+        let idx: u32 = reg_index & 31u32;
+        match idx {
+            0u32 -> { cop2.vxy[0u64] = value; },
+            1u32 -> { cop2.vz[0u64] = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            2u32 -> { cop2.vxy[1u64] = value; },
+            3u32 -> { cop2.vz[1u64] = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            4u32 -> { cop2.vxy[2u64] = value; },
+            5u32 -> { cop2.vz[2u64] = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            6u32 -> { cop2.rgbc = value; },
+            7u32 -> { cop2.otz = (value & 0xFFFFu32) as u16; },
+            8u32 -> { cop2.ir[0u64] = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            9u32 -> { cop2.ir[1u64] = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            10u32 -> { cop2.ir[2u64] = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            11u32 -> { cop2.ir[3u64] = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            12u32 -> { cop2.sxy[0u64] = value; },
+            13u32 -> { cop2.sxy[1u64] = value; },
+            14u32 -> { cop2.sxy[2u64] = value; },
+            15u32 -> push_sxyp(cop2, value),
+            16u32 -> { cop2.sz[0u64] = (value & 0xFFFFu32) as u16; },
+            17u32 -> { cop2.sz[1u64] = (value & 0xFFFFu32) as u16; },
+            18u32 -> { cop2.sz[2u64] = (value & 0xFFFFu32) as u16; },
+            19u32 -> { cop2.sz[3u64] = (value & 0xFFFFu32) as u16; },
+            20u32 -> { cop2.rgb_fifo[0u64] = value; },
+            21u32 -> { cop2.rgb_fifo[1u64] = value; },
+            22u32 -> { cop2.rgb_fifo[2u64] = value; },
+            23u32 -> { cop2.res1 = value; },
+            24u32 -> { cop2.mac[0u64] = |bits|::u32_to_i32(value); },
+            25u32 -> { cop2.mac[1u64] = |bits|::u32_to_i32(value); },
+            26u32 -> { cop2.mac[2u64] = |bits|::u32_to_i32(value); },
+            27u32 -> { cop2.mac[3u64] = |bits|::u32_to_i32(value); },
+            28u32 -> write_irgb(cop2, value),
+            30u32 -> write_lzcs(cop2, value),
+            _ -> {}
+        };
+
+        machine push_sxyp(
+            gte: @mutable GteState,
+            value: u32
+        )
+            reaches none
+        {
+            gte.sxy[0u64] = gte.sxy[1u64];
+            gte.sxy[1u64] = gte.sxy[2u64];
+            gte.sxy[2u64] = value;
+        }
+
+        machine write_irgb(
+            gte: @mutable GteState,
+            value: u32
+        )
+            reaches none
+        {
+            gte.ir[1u64] = ((value & 0x1Fu32) *% 128u32) as i16;
+            gte.ir[2u64] = (((value >>% 5u32) & 0x1Fu32) *% 128u32) as i16;
+            gte.ir[3u64] = (((value >>% 10u32) & 0x1Fu32) *% 128u32) as i16;
+        }
+
+        machine write_lzcs(
+            gte: @mutable GteState,
+            value: u32
+        )
+            reaches none
+        {
+            gte.lzcs = |bits|::u32_to_i32(value);
+            gte.lzcr = count_leading_same_bits(value);
+        }
+    }
+
+    machine read_control(
+        cop2: @mutable GteState,
+        reg_index: u32
+    ) -> u32
+        reaches none
+    {
+        let idx: u32 = reg_index & 31u32;
+        let h_sext: u32 = |bits|::i32_to_u32(|bits|::u16_to_i16(cop2.h) as i32);
+        transition idx {
+            0u32 -> pack_xy(cop2.rt[0u64], cop2.rt[1u64]),
+            1u32 -> pack_xy(cop2.rt[2u64], cop2.rt[3u64]),
+            2u32 -> pack_xy(cop2.rt[4u64], cop2.rt[5u64]),
+            3u32 -> pack_xy(cop2.rt[6u64], cop2.rt[7u64]),
+            4u32 -> |bits|::i32_to_u32(cop2.rt[8u64] as i32),
+            5u32 -> |bits|::i32_to_u32(cop2.trx),
+            6u32 -> |bits|::i32_to_u32(cop2.try_val),
+            7u32 -> |bits|::i32_to_u32(cop2.trz),
+            8u32 -> pack_xy(cop2.llm[0u64], cop2.llm[1u64]),
+            9u32 -> pack_xy(cop2.llm[2u64], cop2.llm[3u64]),
+            10u32 -> pack_xy(cop2.llm[4u64], cop2.llm[5u64]),
+            11u32 -> pack_xy(cop2.llm[6u64], cop2.llm[7u64]),
+            12u32 -> |bits|::i32_to_u32(cop2.llm[8u64] as i32),
+            13u32 -> |bits|::i32_to_u32(cop2.rbk),
+            14u32 -> |bits|::i32_to_u32(cop2.gbk),
+            15u32 -> |bits|::i32_to_u32(cop2.bbk),
+            16u32 -> pack_xy(cop2.lcm[0u64], cop2.lcm[1u64]),
+            17u32 -> pack_xy(cop2.lcm[2u64], cop2.lcm[3u64]),
+            18u32 -> pack_xy(cop2.lcm[4u64], cop2.lcm[5u64]),
+            19u32 -> pack_xy(cop2.lcm[6u64], cop2.lcm[7u64]),
+            20u32 -> |bits|::i32_to_u32(cop2.lcm[8u64] as i32),
+            21u32 -> |bits|::i32_to_u32(cop2.rfc),
+            22u32 -> |bits|::i32_to_u32(cop2.gfc),
+            23u32 -> |bits|::i32_to_u32(cop2.bfc),
+            24u32 -> |bits|::i32_to_u32(cop2.ofx),
+            25u32 -> |bits|::i32_to_u32(cop2.ofy),
+            26u32 -> h_sext,
+            27u32 -> |bits|::i32_to_u32(cop2.dqa as i32),
+            28u32 -> |bits|::i32_to_u32(cop2.dqb),
+            29u32 -> |bits|::i32_to_u32(cop2.zsf3 as i32),
+            30u32 -> |bits|::i32_to_u32(cop2.zsf4 as i32),
+            _ -> cop2.flag
+        }
+    }
+
+    machine write_control(
+        cop2: @mutable GteState,
+        reg_index: u32,
+        value: u32
+    )
+        reaches none
+    {
+        let idx: u32 = reg_index & 31u32;
+        match idx {
+            0u32 -> { cop2.rt[0u64] = unpack_x(value); cop2.rt[1u64] = unpack_y(value); },
+            1u32 -> { cop2.rt[2u64] = unpack_x(value); cop2.rt[3u64] = unpack_y(value); },
+            2u32 -> { cop2.rt[4u64] = unpack_x(value); cop2.rt[5u64] = unpack_y(value); },
+            3u32 -> { cop2.rt[6u64] = unpack_x(value); cop2.rt[7u64] = unpack_y(value); },
+            4u32 -> { cop2.rt[8u64] = unpack_x(value); },
+            5u32 -> { cop2.trx = |bits|::u32_to_i32(value); },
+            6u32 -> { cop2.try_val = |bits|::u32_to_i32(value); },
+            7u32 -> { cop2.trz = |bits|::u32_to_i32(value); },
+            8u32 -> { cop2.llm[0u64] = unpack_x(value); cop2.llm[1u64] = unpack_y(value); },
+            9u32 -> { cop2.llm[2u64] = unpack_x(value); cop2.llm[3u64] = unpack_y(value); },
+            10u32 -> { cop2.llm[4u64] = unpack_x(value); cop2.llm[5u64] = unpack_y(value); },
+            11u32 -> { cop2.llm[6u64] = unpack_x(value); cop2.llm[7u64] = unpack_y(value); },
+            12u32 -> { cop2.llm[8u64] = unpack_x(value); },
+            13u32 -> { cop2.rbk = |bits|::u32_to_i32(value); },
+            14u32 -> { cop2.gbk = |bits|::u32_to_i32(value); },
+            15u32 -> { cop2.bbk = |bits|::u32_to_i32(value); },
+            16u32 -> { cop2.lcm[0u64] = unpack_x(value); cop2.lcm[1u64] = unpack_y(value); },
+            17u32 -> { cop2.lcm[2u64] = unpack_x(value); cop2.lcm[3u64] = unpack_y(value); },
+            18u32 -> { cop2.lcm[4u64] = unpack_x(value); cop2.lcm[5u64] = unpack_y(value); },
+            19u32 -> { cop2.lcm[6u64] = unpack_x(value); cop2.lcm[7u64] = unpack_y(value); },
+            20u32 -> { cop2.lcm[8u64] = unpack_x(value); },
+            21u32 -> { cop2.rfc = |bits|::u32_to_i32(value); },
+            22u32 -> { cop2.gfc = |bits|::u32_to_i32(value); },
+            23u32 -> { cop2.bfc = |bits|::u32_to_i32(value); },
+            24u32 -> { cop2.ofx = |bits|::u32_to_i32(value); },
+            25u32 -> { cop2.ofy = |bits|::u32_to_i32(value); },
+            26u32 -> { cop2.h = (value & 0xFFFFu32) as u16; },
+            27u32 -> { cop2.dqa = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            28u32 -> { cop2.dqb = |bits|::u32_to_i32(value); },
+            29u32 -> { cop2.zsf3 = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            30u32 -> { cop2.zsf4 = |bits|::u16_to_i16((value & 0xFFFFu32) as u16); },
+            _ -> write_flag(cop2, value)
+        };
+
+        machine write_flag(
+            gte: @mutable GteState,
+            value: u32
+        )
+            reaches none
+        {
+            gte.flag = value & 0x7FFF_F000u32;
+            finalize_flag_error_bit(gte);
+        }
+    }
+
+    machine execute_command(
+        cop2: @mutable GteState,
+        command_word: u32
+    ) -> u32
+        reaches none
+    {
+        cop2.flag = 0u32;
+        cop2.commands_executed = cop2.commands_executed +% 1u64;
+        let opcode: u32 = command_word & 0x3Fu32;
+        let sf: u32 = (command_word >>% 19u32) & 1u32;
+        let lm: bool8 = ((command_word >>% 10u32) & 1u32) != 0u32;
+        let cycles: u32 = dispatch_cmd(cop2, opcode, command_word, sf, lm);
+        finalize_flag_error_bit(cop2);
+        cycles
+
+        machine dispatch_cmd(
+            gte: @mutable GteState,
+            opcode: u32,
+            cmd: u32,
+            sf: u32,
+            lm: bool8
+        ) -> u32
+            reaches none
+        {
+            transition opcode {
+                0x01u32 -> cmd_rtps(gte, sf, lm),
+                0x06u32 -> cmd_nclip(gte),
+                0x0Cu32 -> cmd_op(gte, sf, lm),
+                0x10u32 -> cmd_dpcs(gte, sf, lm, false),
+                0x11u32 -> cmd_intpl(gte, sf, lm),
+                0x12u32 -> cmd_mvmva(gte, cmd, sf, lm),
+                0x13u32 -> cmd_ncds(gte, sf, lm),
+                0x14u32 -> cmd_cdp(gte, sf, lm),
+                0x16u32 -> cmd_ncdt(gte, sf, lm),
+                0x1Bu32 -> cmd_nccs(gte, sf, lm),
+                0x1Cu32 -> cmd_cc(gte, sf, lm),
+                0x1Eu32 -> cmd_ncs(gte, sf, lm),
+                0x20u32 -> cmd_nct(gte, sf, lm),
+                0x28u32 -> cmd_sqr(gte, sf, lm),
+                0x29u32 -> cmd_dcpl(gte, sf, lm),
+                0x2Au32 -> cmd_dpct(gte, sf, lm),
+                0x2Du32 -> cmd_avsz3(gte),
+                0x2Eu32 -> cmd_avsz4(gte),
+                0x30u32 -> cmd_rtpt(gte, sf, lm),
+                0x3Du32 -> cmd_gpf(gte, sf, lm),
+                0x3Eu32 -> cmd_gpl(gte, sf, lm),
+                0x3Fu32 -> cmd_ncct(gte, sf, lm),
+                _ -> 1u32
+            }
+        }
+
+        machine cmd_rtps(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            transform_vertex(gte, 0u64, sf, lm, true);
+            15u32
+        }
+
+        machine cmd_rtpt(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            transform_vertex(gte, 0u64, sf, lm, false);
+            transform_vertex(gte, 1u64, sf, lm, false);
+            transform_vertex(gte, 2u64, sf, lm, true);
+            23u32
+        }
+
+        machine cmd_nclip(gte: @mutable GteState) -> u32 reaches none {
+            let sx0: i64 = unpack_x(gte.sxy[0u64]) as i64;
+            let sy0: i64 = unpack_y(gte.sxy[0u64]) as i64;
+            let sx1: i64 = unpack_x(gte.sxy[1u64]) as i64;
+            let sy1: i64 = unpack_y(gte.sxy[1u64]) as i64;
+            let sx2: i64 = unpack_x(gte.sxy[2u64]) as i64;
+            let sy2: i64 = unpack_y(gte.sxy[2u64]) as i64;
+            let area: i64 = sx0 *% (sy1 -% sy2) +% sx1 *% (sy2 -% sy0) +% sx2 *% (sy0 -% sy1);
+            _ = set_mac0(gte, area);
+            8u32
+        }
+
+        machine cmd_op(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            let d1: i64 = gte.rt[0u64] as i64;
+            let d2: i64 = gte.rt[4u64] as i64;
+            let d3: i64 = gte.rt[8u64] as i64;
+            let ir1: i64 = gte.ir[1u64] as i64;
+            let ir2: i64 = gte.ir[2u64] as i64;
+            let ir3: i64 = gte.ir[3u64] as i64;
+            let m1: i32 = set_mac_123(gte, 1u64, d2 *% ir3 -% d3 *% ir2, sf);
+            let m2: i32 = set_mac_123(gte, 2u64, d3 *% ir1 -% d1 *% ir3, sf);
+            let m3: i32 = set_mac_123(gte, 3u64, d1 *% ir2 -% d2 *% ir1, sf);
+            _ = set_ir_123(gte, 1u64, m1 as i64, lm);
+            _ = set_ir_123(gte, 2u64, m2 as i64, lm);
+            _ = set_ir_123(gte, 3u64, m3 as i64, lm);
+            6u32
+        }
+
+        machine cmd_avsz3(gte: @mutable GteState) -> u32 reaches none {
+            let sum: i64 = (gte.zsf3 as i64) *% ((gte.sz[1u64] as i64) +% (gte.sz[2u64] as i64) +% (gte.sz[3u64] as i64));
+            _ = set_mac0(gte, sum);
+            let otz_val: i64 = sum >> 12;
+            gte.otz = match otz_val < 0 {
+                true -> set_otz_flag(gte, 0u16),
+                false -> match otz_val > 65535 {
+                    true -> set_otz_flag(gte, 65535u16),
+                    false -> otz_val as u16
+                }
+            };
+            5u32
+        }
+
+        machine cmd_avsz4(gte: @mutable GteState) -> u32 reaches none {
+            let sum: i64 = (gte.zsf4 as i64) *% ((gte.sz[0u64] as i64) +% (gte.sz[1u64] as i64) +% (gte.sz[2u64] as i64) +% (gte.sz[3u64] as i64));
+            _ = set_mac0(gte, sum);
+            let otz_val: i64 = sum >> 12;
+            gte.otz = match otz_val < 0 {
+                true -> set_otz_flag(gte, 0u16),
+                false -> match otz_val > 65535 {
+                    true -> set_otz_flag(gte, 65535u16),
+                    false -> otz_val as u16
+                }
+            };
+            6u32
+        }
+
+        machine set_otz_flag(gte: @mutable GteState, val: u16) -> u16 reaches none {
+            gte.flag = gte.flag | 0x0004_0000u32;
+            val
+        }
+
+        machine cmd_sqr(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            let ir1: i64 = gte.ir[1u64] as i64;
+            let ir2: i64 = gte.ir[2u64] as i64;
+            let ir3: i64 = gte.ir[3u64] as i64;
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, ir1 *% ir1, sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, ir2 *% ir2, sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, ir3 *% ir3, sf) as i64, lm);
+            5u32
+        }
+
+        machine cmd_gpf(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            let ir0: i64 = gte.ir[0u64] as i64;
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, ir0 *% (gte.ir[1u64] as i64), sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, ir0 *% (gte.ir[2u64] as i64), sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, ir0 *% (gte.ir[3u64] as i64), sf) as i64, lm);
+            push_rgb_from_mac(gte);
+            5u32
+        }
+
+        machine cmd_gpl(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            let ir0: i64 = gte.ir[0u64] as i64;
+            let scale: i64 = match sf != 0u32 { true -> 4096, false -> 1 };
+            let m1: i64 = (gte.mac[1u64] as i64) *% scale +% ir0 *% (gte.ir[1u64] as i64);
+            let m2: i64 = (gte.mac[2u64] as i64) *% scale +% ir0 *% (gte.ir[2u64] as i64);
+            let m3: i64 = (gte.mac[3u64] as i64) *% scale +% ir0 *% (gte.ir[3u64] as i64);
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, m1, sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, m2, sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, m3, sf) as i64, lm);
+            push_rgb_from_mac(gte);
+            5u32
+        }
+
+        machine cmd_dpcs(gte: @mutable GteState, sf: u32, lm: bool8, use_fifo0: bool8) -> u32 reaches none {
+            let src: u32 = match use_fifo0 { true -> gte.rgb_fifo[0u64], false -> gte.rgbc };
+            let r: i64 = ((src & 0xFFu32) as i64) << 16;
+            let g: i64 = (((src >>% 8u32) & 0xFFu32) as i64) << 16;
+            let b: i64 = (((src >>% 16u32) & 0xFFu32) as i64) << 16;
+            let dr: i64 = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, ((gte.rfc as i64) *% 4096) -% r, sf) as i64, false) as i64;
+            let dg: i64 = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, ((gte.gfc as i64) *% 4096) -% g, sf) as i64, false) as i64;
+            let db: i64 = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, ((gte.bfc as i64) *% 4096) -% b, sf) as i64, false) as i64;
+            let ir0: i64 = gte.ir[0u64] as i64;
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, r +% ir0 *% dr, sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, g +% ir0 *% dg, sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, b +% ir0 *% db, sf) as i64, lm);
+            push_rgb_from_mac(gte);
+            8u32
+        }
+
+        machine cmd_dpct(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            _ = cmd_dpcs(gte, sf, lm, true);
+            _ = cmd_dpcs(gte, sf, lm, true);
+            _ = cmd_dpcs(gte, sf, lm, true);
+            17u32
+        }
+
+        machine cmd_intpl(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            let r: i64 = (gte.ir[1u64] as i64) *% 4096;
+            let g: i64 = (gte.ir[2u64] as i64) *% 4096;
+            let b: i64 = (gte.ir[3u64] as i64) *% 4096;
+            let dr: i64 = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, ((gte.rfc as i64) *% 4096) -% r, sf) as i64, false) as i64;
+            let dg: i64 = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, ((gte.gfc as i64) *% 4096) -% g, sf) as i64, false) as i64;
+            let db: i64 = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, ((gte.bfc as i64) *% 4096) -% b, sf) as i64, false) as i64;
+            let ir0: i64 = gte.ir[0u64] as i64;
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, r +% ir0 *% dr, sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, g +% ir0 *% dg, sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, b +% ir0 *% db, sf) as i64, lm);
+            push_rgb_from_mac(gte);
+            8u32
+        }
+
+        machine cmd_mvmva(gte: @mutable GteState, cmd: u32, sf: u32, lm: bool8) -> u32 reaches none {
+            let mx: u32 = (cmd >>% 17u32) & 3u32;
+            let mv: u32 = (cmd >>% 15u32) & 3u32;
+            let cv: u32 = (cmd >>% 13u32) & 3u32;
+            let vx: i64 = match mv {
+                0u32 -> unpack_x(gte.vxy[0u64]) as i64,
+                1u32 -> unpack_x(gte.vxy[1u64]) as i64,
+                2u32 -> unpack_x(gte.vxy[2u64]) as i64,
+                _ -> gte.ir[1u64] as i64
+            };
+            let vy: i64 = match mv {
+                0u32 -> unpack_y(gte.vxy[0u64]) as i64,
+                1u32 -> unpack_y(gte.vxy[1u64]) as i64,
+                2u32 -> unpack_y(gte.vxy[2u64]) as i64,
+                _ -> gte.ir[2u64] as i64
+            };
+            let vz: i64 = match mv {
+                0u32 -> gte.vz[0u64] as i64,
+                1u32 -> gte.vz[1u64] as i64,
+                2u32 -> gte.vz[2u64] as i64,
+                _ -> gte.ir[3u64] as i64
+            };
+            let tx: i64 = match cv {
+                0u32 -> (gte.trx as i64) *% 4096,
+                1u32 -> (gte.rbk as i64) *% 4096,
+                2u32 -> (gte.rfc as i64) *% 4096,
+                _ -> 0
+            };
+            let ty: i64 = match cv {
+                0u32 -> (gte.try_val as i64) *% 4096,
+                1u32 -> (gte.gbk as i64) *% 4096,
+                2u32 -> (gte.gfc as i64) *% 4096,
+                _ -> 0
+            };
+            let tz: i64 = match cv {
+                0u32 -> (gte.trz as i64) *% 4096,
+                1u32 -> (gte.bbk as i64) *% 4096,
+                2u32 -> (gte.bfc as i64) *% 4096,
+                _ -> 0
+            };
+            let m00: i64 = select_mat(gte, mx, 0u64);
+            let m01: i64 = select_mat(gte, mx, 1u64);
+            let m02: i64 = select_mat(gte, mx, 2u64);
+            let m10: i64 = select_mat(gte, mx, 3u64);
+            let m11: i64 = select_mat(gte, mx, 4u64);
+            let m12: i64 = select_mat(gte, mx, 5u64);
+            let m20: i64 = select_mat(gte, mx, 6u64);
+            let m21: i64 = select_mat(gte, mx, 7u64);
+            let m22: i64 = select_mat(gte, mx, 8u64);
+
+            transition cv == 2u32 {
+                true -> finish_mvmva_fc_bug(gte, tx, ty, tz, m00, m01, m02, m10, m11, m12, m20, m21, m22, vx, vy, vz, sf, lm),
+                false -> finish_mvmva_normal(gte, tx, ty, tz, m00, m01, m02, m10, m11, m12, m20, m21, m22, vx, vy, vz, sf, lm)
+            }
+        }
+
+        machine finish_mvmva_normal(
+            gte: @mutable GteState,
+            tx: i64, ty: i64, tz: i64,
+            m00: i64, m01: i64, m02: i64,
+            m10: i64, m11: i64, m12: i64,
+            m20: i64, m21: i64, m22: i64,
+            vx: i64, vy: i64, vz: i64,
+            sf: u32, lm: bool8
+        ) -> u32 reaches none {
+            let r1a: i64 = check_mac_44(gte, 1u64, tx +% m00 *% vx);
+            let r1b: i64 = check_mac_44(gte, 1u64, r1a +% m01 *% vy);
+            let r1: i64 = check_mac_44(gte, 1u64, r1b +% m02 *% vz);
+            let r2a: i64 = check_mac_44(gte, 2u64, ty +% m10 *% vx);
+            let r2b: i64 = check_mac_44(gte, 2u64, r2a +% m11 *% vy);
+            let r2: i64 = check_mac_44(gte, 2u64, r2b +% m12 *% vz);
+            let r3a: i64 = check_mac_44(gte, 3u64, tz +% m20 *% vx);
+            let r3b: i64 = check_mac_44(gte, 3u64, r3a +% m21 *% vy);
+            let r3: i64 = check_mac_44(gte, 3u64, r3b +% m22 *% vz);
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, r1, sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, r2, sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, r3, sf) as i64, lm);
+            8u32
+        }
+
+        // Authentic PS1 GTE MVMVA cv==2 (Far Color) hardware bug:
+        // First checks overflow/IR saturation on (FC<<12) + col0*vx with lm=false,
+        // then discards it and computes MAC/IR from ONLY col1*vy + col2*vz.
+        machine finish_mvmva_fc_bug(
+            gte: @mutable GteState,
+            tx: i64, ty: i64, tz: i64,
+            m00: i64, m01: i64, m02: i64,
+            m10: i64, m11: i64, m12: i64,
+            m20: i64, m21: i64, m22: i64,
+            vx: i64, vy: i64, vz: i64,
+            sf: u32, lm: bool8
+        ) -> u32 reaches none {
+            let p1: i64 = check_mac_44(gte, 1u64, tx +% m00 *% vx);
+            let p2: i64 = check_mac_44(gte, 2u64, ty +% m10 *% vx);
+            let p3: i64 = check_mac_44(gte, 3u64, tz +% m20 *% vx);
+            let s1: i64 = match sf != 0u32 { true -> p1 >> 12, false -> p1 };
+            let s2: i64 = match sf != 0u32 { true -> p2 >> 12, false -> p2 };
+            let s3: i64 = match sf != 0u32 { true -> p3 >> 12, false -> p3 };
+            _ = set_ir_123(gte, 1u64, s1, false);
+            _ = set_ir_123(gte, 2u64, s2, false);
+            _ = set_ir_123(gte, 3u64, s3, false);
+
+            let r1: i64 = check_mac_44(gte, 1u64, m01 *% vy +% m02 *% vz);
+            let r2: i64 = check_mac_44(gte, 2u64, m11 *% vy +% m12 *% vz);
+            let r3: i64 = check_mac_44(gte, 3u64, m21 *% vy +% m22 *% vz);
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, r1, sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, r2, sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, r3, sf) as i64, lm);
+            8u32
+        }
+
+        machine select_mat(gte: @GteState, mx: u32, idx: u64) -> i64
+            requires idx < 9u64
+            reaches none
+        {
+            let r_scaled: i64 = ((gte.rgbc & 0xFFu32) as i64) << 4;
+            let bogus: i64 = match idx {
+                0u64 -> 0 - r_scaled,
+                1u64 -> r_scaled,
+                2u64 -> gte.ir[0u64] as i64,
+                3u64 -> gte.rt[2u64] as i64,
+                4u64 -> gte.rt[2u64] as i64,
+                5u64 -> gte.rt[2u64] as i64,
+                _ -> gte.rt[4u64] as i64
+            };
+            transition mx {
+                0u32 -> gte.rt[idx] as i64,
+                1u32 -> gte.llm[idx] as i64,
+                2u32 -> gte.lcm[idx] as i64,
+                _ -> bogus
+            }
+        }
+
+        machine cmd_cc(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            let ir1: i64 = gte.ir[1u64] as i64;
+            let ir2: i64 = gte.ir[2u64] as i64;
+            let ir3: i64 = gte.ir[3u64] as i64;
+            let c1a: i64 = check_mac_44(gte, 1u64, ((gte.rbk as i64) *% 4096) +% (gte.lcm[0u64] as i64) *% ir1);
+            let c1b: i64 = check_mac_44(gte, 1u64, c1a +% (gte.lcm[1u64] as i64) *% ir2);
+            let c1: i64 = check_mac_44(gte, 1u64, c1b +% (gte.lcm[2u64] as i64) *% ir3);
+            let c2a: i64 = check_mac_44(gte, 2u64, ((gte.gbk as i64) *% 4096) +% (gte.lcm[3u64] as i64) *% ir1);
+            let c2b: i64 = check_mac_44(gte, 2u64, c2a +% (gte.lcm[4u64] as i64) *% ir2);
+            let c2: i64 = check_mac_44(gte, 2u64, c2b +% (gte.lcm[5u64] as i64) *% ir3);
+            let c3a: i64 = check_mac_44(gte, 3u64, ((gte.bbk as i64) *% 4096) +% (gte.lcm[6u64] as i64) *% ir1);
+            let c3b: i64 = check_mac_44(gte, 3u64, c3a +% (gte.lcm[7u64] as i64) *% ir2);
+            let c3: i64 = check_mac_44(gte, 3u64, c3b +% (gte.lcm[8u64] as i64) *% ir3);
+            let cir1: i64 = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, c1, sf) as i64, lm) as i64;
+            let cir2: i64 = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, c2, sf) as i64, lm) as i64;
+            let cir3: i64 = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, c3, sf) as i64, lm) as i64;
+            let r_in: i64 = ((gte.rgbc & 0xFFu32) as i64) << 4;
+            let g_in: i64 = (((gte.rgbc >>% 8u32) & 0xFFu32) as i64) << 4;
+            let b_in: i64 = (((gte.rgbc >>% 16u32) & 0xFFu32) as i64) << 4;
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, r_in *% cir1, sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, g_in *% cir2, sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, b_in *% cir3, sf) as i64, lm);
+            push_rgb_from_mac(gte);
+            11u32
+        }
+
+        machine cmd_cdp(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            let ir1: i64 = gte.ir[1u64] as i64;
+            let ir2: i64 = gte.ir[2u64] as i64;
+            let ir3: i64 = gte.ir[3u64] as i64;
+            let c1a: i64 = check_mac_44(gte, 1u64, ((gte.rbk as i64) *% 4096) +% (gte.lcm[0u64] as i64) *% ir1);
+            let c1b: i64 = check_mac_44(gte, 1u64, c1a +% (gte.lcm[1u64] as i64) *% ir2);
+            let c1: i64 = check_mac_44(gte, 1u64, c1b +% (gte.lcm[2u64] as i64) *% ir3);
+            let c2a: i64 = check_mac_44(gte, 2u64, ((gte.gbk as i64) *% 4096) +% (gte.lcm[3u64] as i64) *% ir1);
+            let c2b: i64 = check_mac_44(gte, 2u64, c2a +% (gte.lcm[4u64] as i64) *% ir2);
+            let c2: i64 = check_mac_44(gte, 2u64, c2b +% (gte.lcm[5u64] as i64) *% ir3);
+            let c3a: i64 = check_mac_44(gte, 3u64, ((gte.bbk as i64) *% 4096) +% (gte.lcm[6u64] as i64) *% ir1);
+            let c3b: i64 = check_mac_44(gte, 3u64, c3a +% (gte.lcm[7u64] as i64) *% ir2);
+            let c3: i64 = check_mac_44(gte, 3u64, c3b +% (gte.lcm[8u64] as i64) *% ir3);
+            let cir1: i64 = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, c1, sf) as i64, lm) as i64;
+            let cir2: i64 = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, c2, sf) as i64, lm) as i64;
+            let cir3: i64 = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, c3, sf) as i64, lm) as i64;
+            let mr: i64 = (((gte.rgbc & 0xFFu32) as i64) << 4) *% cir1;
+            let mg: i64 = ((((gte.rgbc >>% 8u32) & 0xFFu32) as i64) << 4) *% cir2;
+            let mb: i64 = ((((gte.rgbc >>% 16u32) & 0xFFu32) as i64) << 4) *% cir3;
+            let dr: i64 = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, ((gte.rfc as i64) *% 4096) -% mr, sf) as i64, false) as i64;
+            let dg: i64 = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, ((gte.gfc as i64) *% 4096) -% mg, sf) as i64, false) as i64;
+            let db: i64 = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, ((gte.bfc as i64) *% 4096) -% mb, sf) as i64, false) as i64;
+            let ir0: i64 = gte.ir[0u64] as i64;
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, mr +% ir0 *% dr, sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, mg +% ir0 *% dg, sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, mb +% ir0 *% db, sf) as i64, lm);
+            push_rgb_from_mac(gte);
+            13u32
+        }
+
+        machine cmd_dcpl(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            let mr: i64 = (((gte.rgbc & 0xFFu32) as i64) << 4) *% (gte.ir[1u64] as i64);
+            let mg: i64 = ((((gte.rgbc >>% 8u32) & 0xFFu32) as i64) << 4) *% (gte.ir[2u64] as i64);
+            let mb: i64 = ((((gte.rgbc >>% 16u32) & 0xFFu32) as i64) << 4) *% (gte.ir[3u64] as i64);
+            let dr: i64 = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, ((gte.rfc as i64) *% 4096) -% mr, sf) as i64, false) as i64;
+            let dg: i64 = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, ((gte.gfc as i64) *% 4096) -% mg, sf) as i64, false) as i64;
+            let db: i64 = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, ((gte.bfc as i64) *% 4096) -% mb, sf) as i64, false) as i64;
+            let ir0: i64 = gte.ir[0u64] as i64;
+            _ = set_ir_123(gte, 1u64, set_mac_123(gte, 1u64, mr +% ir0 *% dr, sf) as i64, lm);
+            _ = set_ir_123(gte, 2u64, set_mac_123(gte, 2u64, mg +% ir0 *% dg, sf) as i64, lm);
+            _ = set_ir_123(gte, 3u64, set_mac_123(gte, 3u64, mb +% ir0 *% db, sf) as i64, lm);
+            push_rgb_from_mac(gte);
+            8u32
+        }
+
+        machine cmd_ncs(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            light_normal(gte, 0u64, sf, lm, false, false);
+            14u32
+        }
+
+        machine cmd_nct(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            light_normal(gte, 0u64, sf, lm, false, false);
+            light_normal(gte, 1u64, sf, lm, false, false);
+            light_normal(gte, 2u64, sf, lm, false, false);
+            30u32
+        }
+
+        machine cmd_nccs(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            light_normal(gte, 0u64, sf, lm, true, false);
+            17u32
+        }
+
+        machine cmd_ncct(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            light_normal(gte, 0u64, sf, lm, true, false);
+            light_normal(gte, 1u64, sf, lm, true, false);
+            light_normal(gte, 2u64, sf, lm, true, false);
+            39u32
+        }
+
+        machine cmd_ncds(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            light_normal(gte, 0u64, sf, lm, true, true);
+            19u32
+        }
+
+        machine cmd_ncdt(gte: @mutable GteState, sf: u32, lm: bool8) -> u32 reaches none {
+            light_normal(gte, 0u64, sf, lm, true, true);
+            light_normal(gte, 1u64, sf, lm, true, true);
+            light_normal(gte, 2u64, sf, lm, true, true);
+            44u32
+        }
+    }
+}

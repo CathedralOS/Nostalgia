@@ -1,0 +1,1066 @@
+// PlayStation 1 Sound Processing Unit (SPU @ 0x1F801C00..0x1F801FFF, `reaches none`).
+//
+// Models all 24 BRR/ADPCM voices, 512 KB Sound RAM transfer FIFO/DMA interface,
+// volume/ADSR/key-on/key-off/pitch-mod/reverb registers, SPUCNT/SPUSTAT timing,
+// and deterministic 44.1 kHz stereo PCM sample generation (768 CPU cycles/sample).
+
+use bits.omg;
+use interrupts.omg;
+use spu/adpcm.omg;
+use spu/reverb.omg;
+
+public const SPU_RAM_SIZE: u64 = 524288u64; // 512 KiB
+public const SPU_CYCLES_PER_SAMPLE: u64 = 768u64; // 33.8688 MHz / 44,100 Hz = 768 exact!
+
+public data SpuVoice [copy] {
+    vol_left: i16;
+    vol_right: i16;
+    vol_sweep_l: |reverb|::SpuVolumeSweep;
+    vol_sweep_r: |reverb|::SpuVolumeSweep;
+    pitch: u16;
+    start_addr: u16;
+    adsr_lo: u16;
+    adsr_hi: u16;
+    adsr_vol: i16;
+    repeat_addr: u16;
+    // Active playback state
+    active: bool8;
+    adsr_phase: u8;     // 0=Attack, 1=Decay, 2=Sustain, 3=Release
+    adsr_counter: u32;  // Countdown ticks until next ADSR volume step
+    current_addr: u32;
+    pitch_counter: u32;
+    prev_sample1: i32;
+    prev_sample2: i32;
+    decoded_block: [i16; 28];
+    block_sample_index: u8;
+    block_loaded: bool8;
+    // 4-tap Gaussian interpolation sample history (`hist0`=oldest .. `hist3`=newest)
+    hist0: i16;
+    hist1: i16;
+    hist2: i16;
+    hist3: i16;
+}
+
+public data Ps1Spu [copy] {
+    voices: [SpuVoice; 24];
+    main_vol_left: i16;
+    main_vol_right: i16;
+    main_vol_sweep_l: |reverb|::SpuVolumeSweep;
+    main_vol_sweep_r: |reverb|::SpuVolumeSweep;
+    reverb_vol_left: i16;
+    reverb_vol_right: i16;
+    reverb: |reverb|::SpuReverbState;
+    key_on: u32;
+    key_off: u32;
+    pitch_mod_on: u32;
+    noise_on: u32;
+    reverb_on: u32;
+    endx_flags: u32;
+    active_voice_mask: u32;
+    reverb_work_addr: u16;
+    irq_addr: u16;
+    transfer_addr_reg: u16;
+    transfer_cursor: u32;
+    transfer_ctrl: u16;
+    spucnt: u16;
+    spustat: u16;
+    cd_vol_left: i16;
+    cd_vol_right: i16;
+    ext_vol_left: i16;
+    ext_vol_right: i16;
+    last_sync_cycle: u64;
+    cycle_accum: u64;
+    capture_cursor: u32; // 0x000..0x3FE (2 bytes/sample, wraps every 512 samples = 11.6ms)
+    // XA-ADPCM / CD-Audio decoded stereo FIFO (2048 stereo frames @ 44.1 kHz)
+    cd_audio: |adpcm|::CdAudioFifo;
+    // Hardware 16-bit LFSR Noise Generator state
+    noise_level: i16;
+    noise_timer: u32;
+    prev_voice_out: i32;
+    samples_generated: u64;
+    last_sample_left: i16;
+    last_sample_right: i16;
+}
+
+public machine create_spu(
+) -> Ps1Spu
+    reaches none
+{
+    Ps1Spu {
+        transfer_ctrl: 0x0004u16,
+        main_vol_sweep_l: |reverb|::create_volume_sweep(),
+        main_vol_sweep_r: |reverb|::create_volume_sweep(),
+        reverb: |reverb|::create_reverb_state(),
+        last_sync_cycle: 0u64,
+        cycle_accum: 0u64,
+        capture_cursor: 0u32,
+        cd_audio: |adpcm|::create_cd_audio_fifo(),
+        noise_level: 1,
+        noise_timer: 0u32,
+        prev_voice_out: 0,
+        samples_generated: 0u64,
+        ..
+    }
+}
+
+public machine reset_spu(
+    spu: @mutable Ps1Spu
+)
+    reaches none
+{
+    $spu = create_spu();
+}
+
+public machine write_spu_ram_halfword(
+    spu: @mutable Ps1Spu,
+    spu_ram: @mutable [u8],
+    halfword: u16,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    let addr: u64 = (spu.transfer_cursor & 0x0007_FFFEu32) as u64;
+    match (spu_ram.length >= 2u64) && (addr <= spu_ram.length - 2u64) {
+        true -> store_hw(spu_ram, addr, halfword),
+        false -> {}
+    };
+    let irq_byte_addr: u32 = (spu.irq_addr as u32) *% 8u32;
+    let irq_enabled: bool8 = (spu.spucnt & 0x0040u16) != 0u16;
+    match irq_enabled && ((addr as u32) == irq_byte_addr) {
+        true -> fire_spu_irq(spu, irqs),
+        false -> {}
+    };
+    spu.transfer_cursor = (spu.transfer_cursor +% 2u32) & 0x0007_FFFEu32;
+
+    machine store_hw(
+        ram: @mutable [u8],
+        offset: u64,
+        val: u16
+    )
+        requires ram.length >= 2u64 && offset <= ram.length - 2u64
+        reaches none
+    {
+        ram[offset] = (val & 0xFFu16) as u8;
+        ram[offset + 1u64] = ((val >>% 8u16) & 0xFFu16) as u8;
+    }
+
+    machine fire_spu_irq(
+        spu: @mutable Ps1Spu,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        spu.spustat = spu.spustat | 0x0040u16;
+        |interrupts|::raise_irq(irqs, |interrupts|::IRQ_SPU);
+    }
+}
+
+public machine read_spu_ram_halfword(
+    spu: @mutable Ps1Spu,
+    spu_ram: @[u8]
+) -> u16
+    reaches none
+{
+    let addr: u64 = (spu.transfer_cursor & 0x0007_FFFEu32) as u64;
+    let val: u16 = match (spu_ram.length >= 2u64) && (addr <= spu_ram.length - 2u64) {
+        true -> load_hw(spu_ram, addr),
+        false -> 0u16
+    };
+    spu.transfer_cursor = (spu.transfer_cursor +% 2u32) & 0x0007_FFFEu32;
+    val
+
+    machine load_hw(
+        ram: @[u8],
+        offset: u64
+    ) -> u16
+        requires ram.length >= 2u64 && offset <= ram.length - 2u64
+        reaches none
+    {
+        (ram[offset] as u16) | ((ram[offset + 1u64] as u16) <<% 8u16)
+    }
+}
+
+public machine read_spu_reg16(
+    spu: @Ps1Spu,
+    offset: u32
+) -> u16
+    reaches none
+{
+    // Offset relative to 0x1F801C00 (0x000..0x3FE)
+    transition offset < 0x180u32 {
+        true -> read_voice_reg(spu, (offset >>% 4u32) as u64, offset & 0xFu32),
+        false -> read_control_reg(spu, offset)
+    }
+
+    machine read_voice_reg(
+        spu: @Ps1Spu,
+        v: u64,
+        reg: u32
+    ) -> u16
+        reaches none
+    {
+        transition v < 24u64 {
+            false -> 0u16,
+            true -> load_voice(spu, v, reg)
+        }
+    }
+
+    machine load_voice(
+        spu: @Ps1Spu,
+        v: u64,
+        reg: u32
+    ) -> u16
+        requires v < 24u64
+        reaches none
+    {
+        transition reg {
+            0x0u32 -> |bits|::i16_to_u16(spu.voices[v].vol_left),
+            0x2u32 -> |bits|::i16_to_u16(spu.voices[v].vol_right),
+            0x4u32 -> spu.voices[v].pitch,
+            0x6u32 -> spu.voices[v].start_addr,
+            0x8u32 -> spu.voices[v].adsr_lo,
+            0xAu32 -> spu.voices[v].adsr_hi,
+            0xCu32 -> |bits|::i16_to_u16(spu.voices[v].adsr_vol),
+            0xEu32 -> spu.voices[v].repeat_addr,
+            _ -> 0u16
+        }
+    }
+
+    machine read_control_reg(
+        spu: @Ps1Spu,
+        offset: u32
+    ) -> u16
+        reaches none
+    {
+        transition offset {
+            0x180u32 -> |bits|::i16_to_u16(spu.main_vol_left),
+            0x182u32 -> |bits|::i16_to_u16(spu.main_vol_right),
+            0x184u32 -> |bits|::i16_to_u16(spu.reverb_vol_left),
+            0x186u32 -> |bits|::i16_to_u16(spu.reverb_vol_right),
+            0x188u32 -> (spu.key_on & 0xFFFFu32) as u16,
+            0x18Au32 -> ((spu.key_on >>% 16u32) & 0xFFu32) as u16,
+            0x18Cu32 -> (spu.key_off & 0xFFFFu32) as u16,
+            0x18Eu32 -> ((spu.key_off >>% 16u32) & 0xFFu32) as u16,
+            0x190u32 -> (spu.pitch_mod_on & 0xFFFFu32) as u16,
+            0x192u32 -> ((spu.pitch_mod_on >>% 16u32) & 0xFFu32) as u16,
+            0x194u32 -> (spu.noise_on & 0xFFFFu32) as u16,
+            0x196u32 -> ((spu.noise_on >>% 16u32) & 0xFFu32) as u16,
+            0x198u32 -> (spu.reverb_on & 0xFFFFu32) as u16,
+            0x19Au32 -> ((spu.reverb_on >>% 16u32) & 0xFFu32) as u16,
+            0x19Cu32 -> (spu.endx_flags & 0xFFFFu32) as u16,
+            0x19Eu32 -> ((spu.endx_flags >>% 16u32) & 0xFFu32) as u16,
+            0x1A2u32 -> spu.reverb_work_addr,
+            0x1A4u32 -> spu.irq_addr,
+            0x1A6u32 -> spu.transfer_addr_reg,
+            0x1AAu32 -> spu.spucnt,
+            0x1ACu32 -> spu.transfer_ctrl,
+            0x1AEu32 -> spu.spustat,
+            0x1B0u32 -> |bits|::i16_to_u16(spu.cd_vol_left),
+            0x1B2u32 -> |bits|::i16_to_u16(spu.cd_vol_right),
+            0x1B4u32 -> |bits|::i16_to_u16(spu.ext_vol_left),
+            0x1B6u32 -> |bits|::i16_to_u16(spu.ext_vol_right),
+            0x1B8u32 -> |bits|::i16_to_u16(spu.main_vol_sweep_l.current),
+            0x1BAu32 -> |bits|::i16_to_u16(spu.main_vol_sweep_r.current),
+            _ -> read_reverb_or_zero(spu, offset)
+        }
+    }
+
+    machine read_reverb_or_zero(spu: @Ps1Spu, offset: u32) -> u16 reaches none {
+        transition (offset >= 0x1C0u32) && (offset < 0x200u32) {
+            true -> |reverb|::read_reverb_reg(@spu.reverb, ((offset -% 0x1C0u32) >>% 1u32) as u64),
+            false -> 0u16
+        }
+    }
+}
+
+public machine write_spu_reg16(
+    spu: @mutable Ps1Spu,
+    offset: u32,
+    value: u16,
+    spu_ram: @mutable [u8],
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    transition offset < 0x180u32 {
+        true -> write_voice_reg(spu, (offset >>% 4u32) as u64, offset & 0xFu32, value),
+        false -> write_control_reg(spu, offset, value, spu_ram, irqs)
+    }
+
+    machine write_voice_reg(
+        spu: @mutable Ps1Spu,
+        v: u64,
+        reg: u32,
+        value: u16
+    )
+        reaches none
+    {
+        transition v < 24u64 {
+            false -> {},
+            true -> store_voice(spu, v, reg, value)
+        }
+    }
+
+    machine store_voice(
+        spu: @mutable Ps1Spu,
+        v: u64,
+        reg: u32,
+        value: u16
+    )
+        requires v < 24u64
+        reaches none
+    {
+        match reg {
+            0x0u32 -> { spu.voices[v].vol_left = |bits|::u16_to_i16(value); |reverb|::write_volume_sweep(@mutable spu.voices[v].vol_sweep_l, value); },
+            0x2u32 -> { spu.voices[v].vol_right = |bits|::u16_to_i16(value); |reverb|::write_volume_sweep(@mutable spu.voices[v].vol_sweep_r, value); },
+            0x4u32 -> { spu.voices[v].pitch = value; },
+            0x6u32 -> { spu.voices[v].start_addr = value; },
+            0x8u32 -> { spu.voices[v].adsr_lo = value; },
+            0xAu32 -> { spu.voices[v].adsr_hi = value; },
+            0xCu32 -> { spu.voices[v].adsr_vol = |bits|::u16_to_i16(value); },
+            0xEu32 -> { spu.voices[v].repeat_addr = value; },
+            _ -> {}
+        };
+    }
+
+    machine key_on_mask(
+        spu: @mutable Ps1Spu,
+        mask: u32
+    )
+        reaches none
+    {
+        trigger_voices(spu, mask, 0u64);
+
+        machine trigger_voices(
+            spu: @mutable Ps1Spu,
+            mask: u32,
+            idx: u64
+        )
+            requires idx <= 24u64
+            terminates by 24u64 - idx
+            reaches none
+        {
+            transition idx < 24u64 {
+                false -> {},
+                true -> check_one(spu, mask, idx)
+            }
+        }
+
+        machine check_one(
+            spu: @mutable Ps1Spu,
+            mask: u32,
+            idx: u64
+        )
+            requires idx < 24u64
+            terminates by 24u64 - idx
+            reaches none
+        {
+            let bit: u32 = 1u32 <<% (idx as u32);
+            match (mask & bit) != 0u32 {
+                true -> start_voice(spu, idx, bit),
+                false -> {}
+            };
+            trigger_voices(spu, mask, idx + 1u64);
+        }
+
+        machine start_voice(
+            spu: @mutable Ps1Spu,
+            idx: u64,
+            bit: u32
+        )
+            requires idx < 24u64
+            reaches none
+        {
+            spu.voices[idx].active = true;
+            spu.voices[idx].adsr_phase = 0u8; // Attack
+            spu.voices[idx].adsr_counter = 0u32;
+            spu.voices[idx].adsr_vol = 0;
+            spu.voices[idx].current_addr = (spu.voices[idx].start_addr as u32) *% 8u32;
+            spu.voices[idx].pitch_counter = 0u32;
+            spu.voices[idx].prev_sample1 = 0;
+            spu.voices[idx].prev_sample2 = 0;
+            spu.voices[idx].block_loaded = false;
+            spu.voices[idx].block_sample_index = 0u8;
+            spu.voices[idx].hist0 = 0;
+            spu.voices[idx].hist1 = 0;
+            spu.voices[idx].hist2 = 0;
+            spu.voices[idx].hist3 = 0;
+            spu.endx_flags = spu.endx_flags & (bit ^ 0xFFFF_FFFFu32);
+        }
+    }
+
+    machine key_off_mask(
+        spu: @mutable Ps1Spu,
+        mask: u32
+    )
+        reaches none
+    {
+        stop_voices(spu, mask, 0u64);
+
+        machine stop_voices(
+            spu: @mutable Ps1Spu,
+            mask: u32,
+            idx: u64
+        )
+            requires idx <= 24u64
+            terminates by 24u64 - idx
+            reaches none
+        {
+            transition idx < 24u64 {
+                false -> {},
+                true -> check_stop(spu, mask, idx)
+            }
+        }
+
+        machine check_stop(
+            spu: @mutable Ps1Spu,
+            mask: u32,
+            idx: u64
+        )
+            requires idx < 24u64
+            terminates by 24u64 - idx
+            reaches none
+        {
+            let bit: u32 = 1u32 <<% (idx as u32);
+            match ((mask & bit) != 0u32) && spu.voices[idx].active {
+                true -> {
+                    // Enter Release phase (smooth hardware fade-out to 0).
+                    spu.voices[idx].adsr_phase = 3u8;
+                    spu.voices[idx].adsr_counter = 0u32;
+                },
+                false -> {}
+            };
+            stop_voices(spu, mask, idx + 1u64);
+        }
+    }
+
+    machine write_control_reg(
+        spu: @mutable Ps1Spu,
+        offset: u32,
+        value: u16,
+        spu_ram: @mutable [u8],
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        match offset {
+            0x180u32 -> { spu.main_vol_left = |bits|::u16_to_i16(value); |reverb|::write_volume_sweep(@mutable spu.main_vol_sweep_l, value); },
+            0x182u32 -> { spu.main_vol_right = |bits|::u16_to_i16(value); |reverb|::write_volume_sweep(@mutable spu.main_vol_sweep_r, value); },
+            0x184u32 -> { spu.reverb_vol_left = |bits|::u16_to_i16(value); },
+            0x186u32 -> { spu.reverb_vol_right = |bits|::u16_to_i16(value); },
+            0x188u32 -> { spu.key_on = (spu.key_on & 0xFFFF_0000u32) | (value as u32); spu.active_voice_mask = spu.active_voice_mask | (value as u32); key_on_mask(spu, value as u32); },
+            0x18Au32 -> { let hi: u32 = ((value & 0xFFu16) as u32) <<% 16u32; spu.key_on = (spu.key_on & 0x0000_FFFFu32) | hi; spu.active_voice_mask = spu.active_voice_mask | hi; key_on_mask(spu, hi); },
+            0x18Cu32 -> { spu.key_off = (spu.key_off & 0xFFFF_0000u32) | (value as u32); key_off_mask(spu, value as u32); },
+            0x18Eu32 -> { let hi: u32 = ((value & 0xFFu16) as u32) <<% 16u32; spu.key_off = (spu.key_off & 0x0000_FFFFu32) | hi; key_off_mask(spu, hi); },
+            0x190u32 -> { spu.pitch_mod_on = (spu.pitch_mod_on & 0xFFFF_0000u32) | (value as u32); },
+            0x192u32 -> { spu.pitch_mod_on = (spu.pitch_mod_on & 0x0000_FFFFu32) | (((value & 0xFFu16) as u32) <<% 16u32); },
+            0x194u32 -> { spu.noise_on = (spu.noise_on & 0xFFFF_0000u32) | (value as u32); },
+            0x196u32 -> { spu.noise_on = (spu.noise_on & 0x0000_FFFFu32) | (((value & 0xFFu16) as u32) <<% 16u32); },
+            0x198u32 -> { spu.reverb_on = (spu.reverb_on & 0xFFFF_0000u32) | (value as u32); },
+            0x19Au32 -> { spu.reverb_on = (spu.reverb_on & 0x0000_FFFFu32) | (((value & 0xFFu16) as u32) <<% 16u32); },
+            0x1A2u32 -> { spu.reverb_work_addr = value; |reverb|::reset_reverb_cursor(@mutable spu.reverb); },
+            0x1A4u32 -> { spu.irq_addr = value; },
+            0x1A6u32 -> { spu.transfer_addr_reg = value; spu.transfer_cursor = (value as u32) *% 8u32; },
+            0x1A8u32 -> write_spu_ram_halfword(spu, spu_ram, value, irqs),
+            0x1AAu32 -> write_spucnt(spu, value),
+            0x1ACu32 -> { spu.transfer_ctrl = value; },
+            0x1B0u32 -> { spu.cd_vol_left = |bits|::u16_to_i16(value); },
+            0x1B2u32 -> { spu.cd_vol_right = |bits|::u16_to_i16(value); },
+            0x1B4u32 -> { spu.ext_vol_left = |bits|::u16_to_i16(value); },
+            0x1B6u32 -> { spu.ext_vol_right = |bits|::u16_to_i16(value); },
+            _ -> match (offset >= 0x1C0u32) && (offset < 0x200u32) {
+                true -> |reverb|::write_reverb_reg(@mutable spu.reverb, ((offset -% 0x1C0u32) >>% 1u32) as u64, value),
+                false -> {}
+            }
+        };
+    }
+
+    machine write_spucnt(
+        spu: @mutable Ps1Spu,
+        value: u16
+    )
+        reaches none
+    {
+        spu.spucnt = value;
+        // SPUSTAT bits 0..5 mirror SPUCNT bits 0..5 (BIOS polls SPUSTAT after writing SPUCNT!).
+        let prev_irq: u16 = match (value & 0x0040u16) == 0u16 {
+            true -> 0u16,
+            false -> spu.spustat & 0x0040u16
+        };
+        let dma_rw_req: u16 = match ((value >>% 4u16) & 3u16) >= 2u16 {
+            true -> 0x0080u16,
+            false -> 0u16
+        };
+        spu.spustat = (value & 0x003Fu16) | prev_irq | dma_rw_req;
+    }
+}
+
+// Decode one 16-byte PS1 ADPCM block (28 16-bit PCM samples) into voice buffer.
+
+machine decode_adpcm_block(
+    voice: @mutable SpuVoice,
+    spu_ram: @[u8]
+) -> u8
+    reaches none
+{
+    let flags: u8 = |adpcm|::decode_brr_block(spu_ram, voice.current_addr, @mutable voice.decoded_block[..], @mutable voice.prev_sample1, @mutable voice.prev_sample2);
+    voice.block_loaded = true;
+    voice.block_sample_index = 0u8;
+    flags
+}
+
+public machine decode_xa_adpcm_sector(
+    spu: @mutable Ps1Spu,
+    disc_image: @[u8],
+    lba: u32
+)
+    reaches none
+{
+    |adpcm|::decode_xa_adpcm_sector(@mutable spu.cd_audio, disc_image, lba);
+}
+
+public machine decode_cdda_sector(
+    spu: @mutable Ps1Spu,
+    disc_image: @[u8],
+    lba: u32
+)
+    reaches none
+{
+    |adpcm|::decode_cdda_sector(@mutable spu.cd_audio, disc_image, lba);
+}
+
+public machine sync_spu(
+    spu: @mutable Ps1Spu,
+    target_master_cycle: u64,
+    spu_ram: @mutable [u8],
+    audio_out: @mutable [i16],
+    audio_cursor: @mutable u64,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
+    transition target_master_cycle > spu.last_sync_cycle {
+        false -> {},
+        true -> step_spu(spu, target_master_cycle - spu.last_sync_cycle, target_master_cycle, spu_ram, audio_out, audio_cursor, irqs)
+    }
+
+    machine step_spu(
+        spu: @mutable Ps1Spu,
+        elapsed: u64,
+        target_master_cycle: u64,
+        spu_ram: @mutable [u8],
+        audio_out: @mutable [i16],
+        audio_cursor: @mutable u64,
+        irqs: @mutable |interrupts|::Ps1Interrupts
+    )
+        reaches none
+    {
+        spu.last_sync_cycle = target_master_cycle;
+        let total: u64 = spu.cycle_accum +% elapsed;
+        let sample_count: u64 = total / SPU_CYCLES_PER_SAMPLE;
+        spu.cycle_accum = total % SPU_CYCLES_PER_SAMPLE;
+        let bounded: u64 = match sample_count > 1024u64 { true -> 1024u64, false -> sample_count };
+        generate_samples(spu, spu_ram, audio_out, audio_cursor, irqs, bounded);
+    }
+
+    machine generate_samples(
+        spu: @mutable Ps1Spu,
+        spu_ram: @mutable [u8],
+        audio_out: @mutable [i16],
+        audio_cursor: @mutable u64,
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        remaining: u64
+    )
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 {
+            false -> {},
+            true -> step_one_sample(spu, spu_ram, audio_out, audio_cursor, irqs, remaining)
+        }
+    }
+
+    machine step_one_sample(
+        spu: @mutable Ps1Spu,
+        spu_ram: @mutable [u8],
+        audio_out: @mutable [i16],
+        audio_cursor: @mutable u64,
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        remaining: u64
+    )
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        mutable mix_l: i32 = 0;
+        mutable mix_r: i32 = 0;
+        mutable rev_in_l: i32 = 0;
+        mutable rev_in_r: i32 = 0;
+        step_noise_generator(spu);
+        match (spu.main_vol_sweep_l.raw_reg & 0x8000u16) != 0u16 { true -> |reverb|::step_volume_sweep(@mutable spu.main_vol_sweep_l), false -> {} };
+        match (spu.main_vol_sweep_r.raw_reg & 0x8000u16) != 0u16 { true -> |reverb|::step_volume_sweep(@mutable spu.main_vol_sweep_r), false -> {} };
+        spu.prev_voice_out = 0;
+        let enabled: bool8 = (spu.spucnt & 0x8000u16) != 0u16;
+        let unmuted: bool8 = (spu.spucnt & 0x4000u16) != 0u16;
+        match enabled && unmuted && (spu.active_voice_mask != 0u32) {
+            true -> mix_voices(spu, spu_ram, irqs, 0u64, spu.active_voice_mask, @mutable mix_l, @mutable mix_r, @mutable rev_in_l, @mutable rev_in_r),
+            false -> {}
+        };
+        // Mix decoded CD-Audio / XA-ADPCM stereo samples when `SPUCNT.bit0` (CD Audio Enable) is set.
+        let cd_audio_en: bool8 = (spu.spucnt & 0x0001u16) != 0u16;
+        let cd_rev_en: bool8 = (spu.spucnt & 0x0004u16) != 0u16;
+        match enabled && unmuted && cd_audio_en && (spu.cd_audio.cd_audio_count > 0u32) {
+            true -> pop_and_mix_cd(spu, cd_rev_en, @mutable mix_l, @mutable mix_r, @mutable rev_in_l, @mutable rev_in_r),
+            false -> {}
+        };
+        // Run PS1 22.05 kHz hardware reverb DSP when reverb output or SPU RAM writes are active.
+        let rev_wr_en: bool8 = (spu.spucnt & 0x0080u16) != 0u16;
+        let rev_active: bool8 = enabled && (rev_wr_en || (spu.reverb_vol_left != 0) || (spu.reverb_vol_right != 0));
+        match rev_active {
+            true -> |reverb|::step_reverb_sample(@mutable spu.reverb, spu_ram, spu.reverb_work_addr, rev_wr_en, rev_in_l, rev_in_r),
+            false -> {}
+        };
+        let wet_l: i64 = match enabled && unmuted {
+            true -> ((spu.reverb.out_l as i64) *% (spu.reverb_vol_left as i64)) >> 15,
+            false -> 0
+        };
+        let wet_r: i64 = match enabled && unmuted {
+            true -> ((spu.reverb.out_r as i64) *% (spu.reverb_vol_right as i64)) >> 15,
+            false -> 0
+        };
+        let eff_mv_l: i16 = spu.main_vol_sweep_l.current;
+        let eff_mv_r: i16 = spu.main_vol_sweep_r.current;
+        let mv_l: i64 = match (spu.main_vol_sweep_l.raw_reg == 0u16) { true -> 0x7FFF, false -> eff_mv_l as i64 };
+        let mv_r: i64 = match (spu.main_vol_sweep_r.raw_reg == 0u16) { true -> 0x7FFF, false -> eff_mv_r as i64 };
+        let scaled_l: i64 = (((mix_l as i64) *% mv_l) >> 15) +% wet_l;
+        let scaled_r: i64 = (((mix_r as i64) *% mv_r) >> 15) +% wet_r;
+        let out_l: i16 = clamp_i16(scaled_l);
+        let out_r: i16 = clamp_i16(scaled_r);
+        spu.last_sample_left = out_l;
+        spu.last_sample_right = out_r;
+        spu.samples_generated = spu.samples_generated +% 1u64;
+
+        // SPU Capture Buffers (`0x0000..0x03FF` CD-L, `0x0400..0x07FF` CD-R,
+        // `0x0800..0x0BFF` Voice1, `0x0C00..0x0FFF` Voice3) advance 2 bytes/sample at 44.1 kHz
+        // and trigger SPU IRQ9 whenever `irq_addr * 8` matches any capture buffer address!
+        let cap: u32 = spu.capture_cursor;
+        let next_cap: u32 = (cap +% 2u32) & 0x03FEu32;
+        spu.capture_cursor = next_cap;
+        let half_flag: u16 = match (next_cap & 0x0200u32) != 0u32 { true -> 0x0800u16, false -> 0u16 };
+        spu.spustat = (spu.spustat & 0xF7FFu16) | half_flag;
+
+        let irq_en: bool8 = (spu.spucnt & 0x0040u16) != 0u16;
+        let irq_byte_addr: u32 = (spu.irq_addr as u32) *% 8u32;
+        let cap_hit: bool8 = irq_en && (irq_byte_addr < 0x1000u32) && ((irq_byte_addr & 0x03FEu32) == cap);
+        match cap_hit {
+            true -> {
+                spu.spustat = spu.spustat | 0x0040u16;
+                |interrupts|::raise_irq(irqs, |interrupts|::IRQ_SPU);
+            },
+            false -> {}
+        };
+
+        let cur: u64 = $audio_cursor;
+        match audio_out.length >= 2u64 {
+            true -> {
+                let wrapped: u64 = match cur <= audio_out.length - 2u64 { true -> cur, false -> 0u64 };
+                write_stereo_pair(audio_out, wrapped, out_l, out_r, audio_cursor);
+            },
+            false -> {}
+        };
+        generate_samples(spu, spu_ram, audio_out, audio_cursor, irqs, remaining - 1u64);
+    }
+
+    machine write_stereo_pair(
+        audio_out: @mutable [i16],
+        cur: u64,
+        l: i16,
+        r: i16,
+        audio_cursor: @mutable u64
+    )
+        requires audio_out.length >= 2u64 && cur <= audio_out.length - 2u64
+        reaches none
+    {
+        audio_out[cur] = l;
+        audio_out[cur + 1u64] = r;
+        $audio_cursor = cur + 2u64;
+    }
+
+    machine pop_and_mix_cd(spu: @mutable Ps1Spu, cd_rev_en: bool8, mix_l: @mutable i32, mix_r: @mutable i32, rev_in_l: @mutable i32, rev_in_r: @mutable i32) reaches none {
+        let ridx: u64 = (spu.cd_audio.cd_audio_read & 2047u32) as u64;
+        let cl: i64 = spu.cd_audio.cd_audio_l[ridx] as i64;
+        let cr: i64 = spu.cd_audio.cd_audio_r[ridx] as i64;
+        spu.cd_audio.cd_audio_read = (spu.cd_audio.cd_audio_read +% 1u32) & 2047u32;
+        spu.cd_audio.cd_audio_count = spu.cd_audio.cd_audio_count -% 1u32;
+        let cvl: i64 = match spu.cd_vol_left == 0 { true -> 0x4000, false -> spu.cd_vol_left as i64 };
+        let cvr: i64 = match spu.cd_vol_right == 0 { true -> 0x4000, false -> spu.cd_vol_right as i64 };
+        let add_l: i32 = ((cl *% cvl) >> 15) as i32;
+        let add_r: i32 = ((cr *% cvr) >> 15) as i32;
+        $mix_l = $mix_l +% add_l;
+        $mix_r = $mix_r +% add_r;
+        match cd_rev_en {
+            true -> {
+                $rev_in_l = $rev_in_l +% add_l;
+                $rev_in_r = $rev_in_r +% add_r;
+            },
+            false -> {}
+        };
+    }
+
+    machine clamp_i16(v: i64) -> i16 reaches none {
+        transition {
+            v < -32768 -> -32768,
+            v > 32767 -> 32767,
+            _ -> v as i16
+        }
+    }
+
+    // Authentic PS1 SPU 16-bit LFSR Noise Generator stepped per 44.1 kHz sample.
+    machine step_noise_generator(spu: @mutable Ps1Spu) reaches none {
+        let shift: u32 = ((spu.spucnt >>% 10u16) & 0xFu16) as u32;
+        let step_sel: u32 = ((spu.spucnt >>% 8u16) & 3u16) as u32;
+        let step_inc: u32 = 4u32 +% step_sel;
+        let next_t: u32 = spu.noise_timer +% step_inc;
+        let threshold: u32 = 0x20000u32 >>% shift;
+        let eff_thresh: u32 = match threshold == 0u32 { true -> 1u32, false -> threshold };
+        match next_t >= eff_thresh {
+            false -> { spu.noise_timer = next_t; },
+            true -> {
+                spu.noise_timer = next_t -% eff_thresh;
+                let lv: u16 = |bits|::i16_to_u16(spu.noise_level);
+                let parity: u16 = ((lv >>% 15u16) ^ (lv >>% 12u16) ^ (lv >>% 11u16) ^ (lv >>% 10u16) ^ 1u16) & 1u16;
+                spu.noise_level = |bits|::u16_to_i16((lv <<% 1u16) | parity);
+            }
+        };
+    }
+
+    machine mix_voices(
+        spu: @mutable Ps1Spu,
+        spu_ram: @[u8],
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        idx: u64,
+        rem_mask: u32,
+        mix_l: @mutable i32,
+        mix_r: @mutable i32,
+        rev_in_l: @mutable i32,
+        rev_in_r: @mutable i32
+    )
+        requires idx <= 24u64
+        terminates by 24u64 - idx
+        reaches none
+    {
+        transition (idx < 24u64) && (rem_mask != 0u32) {
+            false -> {},
+            true -> step_voice(spu, spu_ram, irqs, idx, rem_mask, mix_l, mix_r, rev_in_l, rev_in_r)
+        }
+    }
+
+    machine step_voice(
+        spu: @mutable Ps1Spu,
+        spu_ram: @[u8],
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        idx: u64,
+        rem_mask: u32,
+        mix_l: @mutable i32,
+        mix_r: @mutable i32,
+        rev_in_l: @mutable i32,
+        rev_in_r: @mutable i32
+    )
+        requires idx < 24u64
+        terminates by 24u64 - idx
+        reaches none
+    {
+        match (rem_mask & 1u32) != 0u32 {
+            true -> sample_active_voice(spu, idx, spu_ram, irqs, mix_l, mix_r, rev_in_l, rev_in_r),
+            false -> { spu.prev_voice_out = 0; }
+        };
+        mix_voices(spu, spu_ram, irqs, idx + 1u64, rem_mask >>% 1u32, mix_l, mix_r, rev_in_l, rev_in_r);
+    }
+
+    // Authentic PS1 SPU ADSR envelope generator (Attack -> Decay -> Sustain -> Release).
+    machine step_voice_adsr(
+        spu: @mutable Ps1Spu,
+        idx: u64
+    )
+        requires idx < 24u64
+        reaches none
+    {
+        let phase: u8 = spu.voices[idx].adsr_phase;
+        let lo: u16 = spu.voices[idx].adsr_lo;
+        let hi: u16 = spu.voices[idx].adsr_hi;
+        let cur_vol: i32 = spu.voices[idx].adsr_vol as i32;
+
+        // Decode shift, base step, direction, and exponential flag for current phase.
+        let shift: u32 = match phase {
+            0u8 -> ((lo >>% 10u16) & 0x1Fu16) as u32,
+            1u8 -> (((lo >>% 4u16) & 0x0Fu16) as u32) <<% 2u32,
+            2u8 -> ((hi >>% 8u16) & 0x1Fu16) as u32,
+            _ -> (hi & 0x1Fu16) as u32
+        };
+        let eff_shift: u32 = match phase == 1u8 {
+            true -> ((lo >>% 4u16) & 0x0Fu16) as u32,
+            false -> shift
+        };
+        let decreasing: bool8 = match phase {
+            0u8 -> false,
+            1u8 -> true,
+            2u8 -> (hi & 0x4000u16) != 0u16,
+            _ -> true
+        };
+        let exp_mode: bool8 = match phase {
+            0u8 -> (lo & 0x8000u16) != 0u16,
+            1u8 -> true,
+            2u8 -> (hi & 0x8000u16) != 0u16,
+            _ -> (hi & 0x0020u16) != 0u16
+        };
+        let raw_step_code: i32 = match phase {
+            0u8 -> 7 -% (((lo >>% 8u16) & 3u16) as i32),
+            1u8 -> -8,
+            2u8 -> match decreasing {
+                true -> -8 +% (((hi >>% 6u16) & 3u16) as i32),
+                false -> 7 -% (((hi >>% 6u16) & 3u16) as i32)
+            },
+            _ -> -8
+        };
+
+        // Compute cycle interval and step magnitude per PS1 SPU ADSR rules.
+        let base_cycles: u32 = match eff_shift > 11u32 {
+            true -> 1u32 <<% (eff_shift - 11u32),
+            false -> 1u32
+        };
+        let cycles_exp: u32 = match exp_mode && !decreasing && (cur_vol > 0x6000) {
+            true -> base_cycles *% 4u32,
+            false -> base_cycles
+        };
+        let step_scaled: i32 = match eff_shift < 11u32 {
+            true -> raw_step_code <<% ((11u32 - eff_shift) as i32),
+            false -> raw_step_code
+        };
+        let delta: i32 = match exp_mode && decreasing {
+            true -> (step_scaled *% cur_vol) >> 15,
+            false -> step_scaled
+        };
+
+        let cnt: u32 = spu.voices[idx].adsr_counter;
+        match cnt > 0u32 {
+            true -> { spu.voices[idx].adsr_counter = cnt - 1u32; },
+            false -> {
+                spu.voices[idx].adsr_counter = match cycles_exp > 0u32 { true -> cycles_exp - 1u32, false -> 0u32 };
+                let eff_delta: i32 = match (delta == 0) && decreasing && (cur_vol > 0) { true -> -1, false -> delta };
+                let next_raw: i32 = cur_vol +% eff_delta;
+                let clamped: i32 = match {
+                    next_raw < 0 -> 0,
+                    next_raw > 0x7FFF -> 0x7FFF,
+                    _ -> next_raw
+                };
+                spu.voices[idx].adsr_vol = clamped as i16;
+
+                let sustain_lvl: i32 = ((((lo & 0x0Fu16) as i32) +% 1) *% 0x800);
+                let sustain_target: i32 = match sustain_lvl > 0x7FFF { true -> 0x7FFF, false -> sustain_lvl };
+                match phase {
+                    0u8 -> {
+                        match clamped >= 0x7FFF { true -> { spu.voices[idx].adsr_phase = 1u8; }, false -> {} };
+                    },
+                    1u8 -> {
+                        match clamped <= sustain_target { true -> { spu.voices[idx].adsr_phase = 2u8; }, false -> {} };
+                    },
+                    3u8 -> {
+                        match clamped <= 0 {
+                            true -> {
+                                spu.voices[idx].active = false;
+                                spu.active_voice_mask = spu.active_voice_mask & (~(1u32 <<% (idx as u32)));
+                            },
+                            false -> {}
+                        };
+                    },
+                    _ -> {}
+                };
+            }
+        };
+    }
+
+    // Division-free 4-tap Gaussian / cubic B-spline pitch interpolator (`frac8` in 0..255).
+    // Uses exact reciprocal multiply (`* 2731 >> 23` = `/ 3072`, zero hardware divides!).
+    machine gaussian_interp(h0: i16, h1: i16, h2: i16, h3: i16, frac8: u32) -> i16 reaches none {
+        let u: i64 = (frac8 & 0xFFu32) as i64;
+        let v: i64 = 256 - u;
+        let u2: i64 = u *% u;
+        let u3: i64 = u2 *% u;
+        let k0: i64 = ((v *% v *% v) *% 2731) >> 23;
+        let k3: i64 = (u3 *% 2731) >> 23;
+        let k1: i64 = ((67108864 -% (1536 *% u2) +% (3 *% u3)) *% 2731) >> 23;
+        let k2: i64 = 32768 -% k0 -% k1 -% k3;
+        let sum: i64 = ((h0 as i64) *% k0 +% (h1 as i64) *% k1 +% (h2 as i64) *% k2 +% (h3 as i64) *% k3) >> 15;
+        clamp_i16(sum)
+    }
+
+    machine advance_voice_history(
+        spu: @mutable Ps1Spu,
+        idx: u64,
+        spu_ram: @[u8],
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        steps: u32
+    )
+        requires idx < 24u64 && steps <= 4u32
+        terminates by steps
+        reaches none
+    {
+        transition steps > 0u32 {
+            false -> {},
+            true -> push_hist_step(spu, idx, spu_ram, irqs, steps)
+        }
+    }
+
+    machine push_hist_step(
+        spu: @mutable Ps1Spu,
+        idx: u64,
+        spu_ram: @[u8],
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        steps: u32
+    )
+        requires idx < 24u64 && steps > 0u32 && steps <= 4u32
+        terminates by steps
+        reaches none
+    {
+        match !spu.voices[idx].block_loaded {
+            true -> load_next_block(spu, spu_ram, irqs, idx),
+            false -> {}
+        };
+        let raw_si: u64 = spu.voices[idx].block_sample_index as u64;
+        let si: u64 = match raw_si < 28u64 { true -> raw_si, false -> 0u64 };
+        let s: i16 = spu.voices[idx].decoded_block[si];
+        spu.voices[idx].hist0 = spu.voices[idx].hist1;
+        spu.voices[idx].hist1 = spu.voices[idx].hist2;
+        spu.voices[idx].hist2 = spu.voices[idx].hist3;
+        spu.voices[idx].hist3 = s;
+        let next_si: u8 = spu.voices[idx].block_sample_index +% 1u8;
+        match next_si >= 28u8 {
+            true -> { spu.voices[idx].block_sample_index = 0u8; spu.voices[idx].block_loaded = false; },
+            false -> { spu.voices[idx].block_sample_index = next_si; }
+        };
+        advance_voice_history(spu, idx, spu_ram, irqs, steps - 1u32);
+    }
+
+    machine sample_active_voice(
+        spu: @mutable Ps1Spu,
+        idx: u64,
+        spu_ram: @[u8],
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        mix_l: @mutable i32,
+        mix_r: @mutable i32,
+        rev_in_l: @mutable i32,
+        rev_in_r: @mutable i32
+    )
+        requires idx < 24u64
+        reaches none
+    {
+        step_voice_adsr(spu, idx);
+        match (spu.voices[idx].vol_sweep_l.raw_reg & 0x8000u16) != 0u16 { true -> |reverb|::step_volume_sweep(@mutable spu.voices[idx].vol_sweep_l), false -> {} };
+        match (spu.voices[idx].vol_sweep_r.raw_reg & 0x8000u16) != 0u16 { true -> |reverb|::step_volume_sweep(@mutable spu.voices[idx].vol_sweep_r), false -> {} };
+        match !spu.voices[idx].block_loaded {
+            true -> load_next_block(spu, spu_ram, irqs, idx),
+            false -> {}
+        };
+        let vbit: u32 = 1u32 <<% (idx as u32);
+        let use_noise: bool8 = (spu.noise_on & vbit) != 0u32;
+        let frac8: u32 = (spu.voices[idx].pitch_counter >>% 4u32) & 0xFFu32;
+        let raw_i16: i16 = match use_noise {
+            true -> spu.noise_level,
+            false -> gaussian_interp(
+                spu.voices[idx].hist0,
+                spu.voices[idx].hist1,
+                spu.voices[idx].hist2,
+                spu.voices[idx].hist3,
+                frac8
+            )
+        };
+        let raw_sample: i64 = raw_i16 as i64;
+        let prev_out: i64 = spu.prev_voice_out as i64;
+        let env_i16: i16 = clamp_i16((raw_sample *% (spu.voices[idx].adsr_vol as i64)) >> 15);
+        let env_sample: i64 = env_i16 as i64;
+        spu.prev_voice_out = env_i16 as i32;
+        let vl: i64 = spu.voices[idx].vol_sweep_l.current as i64;
+        let vr: i64 = spu.voices[idx].vol_sweep_r.current as i64;
+        let add_l: i32 = (clamp_i16((env_sample *% vl) >> 15)) as i32;
+        let add_r: i32 = (clamp_i16((env_sample *% vr) >> 15)) as i32;
+        $mix_l = $mix_l +% add_l;
+        $mix_r = $mix_r +% add_r;
+        match (spu.reverb_on & vbit) != 0u32 {
+            true -> {
+                $rev_in_l = $rev_in_l +% add_l;
+                $rev_in_r = $rev_in_r +% add_r;
+            },
+            false -> {}
+        };
+
+        // Voice pitch modulation from previous voice output when `pitch_mod_on` bit is set.
+        let base_pitch: i64 = spu.voices[idx].pitch as i64;
+        let pmod_en: bool8 = (idx > 0u64) && ((spu.pitch_mod_on & vbit) != 0u32);
+        let mod_step: i64 = match pmod_en {
+            true -> (base_pitch *% (prev_out +% 0x8000)) >> 15,
+            false -> base_pitch
+        };
+        let step: u32 = match {
+            mod_step <= 0 -> 0u32,
+            mod_step > 0x4000 -> 0x4000u32,
+            _ -> mod_step as u32
+        };
+        let next_pc: u32 = spu.voices[idx].pitch_counter +% step;
+        let adv_raw: u32 = next_pc >>% 12u32;
+        let adv_clamped: u32 = match adv_raw > 4u32 { true -> 4u32, false -> adv_raw };
+        spu.voices[idx].pitch_counter = next_pc & 0x0FFFu32;
+        advance_voice_history(spu, idx, spu_ram, irqs, adv_clamped);
+    }
+
+    machine load_next_block(
+        spu: @mutable Ps1Spu,
+        spu_ram: @[u8],
+        irqs: @mutable |interrupts|::Ps1Interrupts,
+        idx: u64
+    )
+        requires idx < 24u64
+        reaches none
+    {
+        // Voice ADPCM IRQ9 check: fires if `SPUCNT.6` is enabled and block address hits `irq_addr * 8`.
+        let cur_blk: u32 = spu.voices[idx].current_addr & 0x0007_FFF0u32;
+        let irq_byte_addr: u32 = (spu.irq_addr as u32) *% 8u32;
+        let voice_irq_hit: bool8 = ((spu.spucnt & 0x0040u16) != 0u16)
+            && (irq_byte_addr >= cur_blk) && (irq_byte_addr < (cur_blk +% 16u32));
+        match voice_irq_hit {
+            true -> {
+                spu.spustat = spu.spustat | 0x0040u16;
+                |interrupts|::raise_irq(irqs, |interrupts|::IRQ_SPU);
+            },
+            false -> {}
+        };
+        let flags: u8 = decode_adpcm_block(@mutable spu.voices[idx], spu_ram);
+        match (flags & 0x04u8) != 0u8 {
+            true -> { spu.voices[idx].repeat_addr = ((spu.voices[idx].current_addr >>% 3u32) & 0xFFFFu32) as u16; },
+            false -> {}
+        };
+        spu.voices[idx].current_addr = (spu.voices[idx].current_addr +% 16u32) & 0x0007_FFF0u32;
+        match (flags & 0x01u8) != 0u8 {
+            true -> handle_loop_end(spu, idx, (flags & 0x02u8) != 0u8),
+            false -> {}
+        };
+    }
+
+    machine handle_loop_end(
+        spu: @mutable Ps1Spu,
+        idx: u64,
+        loop_repeat: bool8
+    )
+        requires idx < 24u64
+        reaches none
+    {
+        spu.endx_flags = spu.endx_flags | (1u32 <<% (idx as u32));
+        match loop_repeat {
+            true -> { spu.voices[idx].current_addr = (spu.voices[idx].repeat_addr as u32) *% 8u32; },
+            false -> {
+                spu.voices[idx].active = false;
+                spu.voices[idx].adsr_vol = 0;
+                spu.active_voice_mask = spu.active_voice_mask & (~(1u32 <<% (idx as u32)));
+            }
+        };
+    }
+}

@@ -1,0 +1,298 @@
+// Physical Sony KSM-440ACM Optical Drive Mechanics (SCPH-1001).
+//
+// Models CLV spindle rotation (200..530 RPM @ 1x, 400..1060 RPM @ 2x) with
+// spin-up / spin-down inertia, disc rotation angle in millidegrees, radial
+// laser sled tracking (23,000..58,000 um from live CD-ROM LBA), 780 nm laser
+// diode emission safety state, top-lid hinge angle (0..85 deg), and the
+// shell-open microswitch (respecting the classic swap-trick jam).
+
+use {nostalgia_ps1_core}/cdrom.omg;
+
+public const DISC_INNER_RADIUS_UM: u32 = 23000u32; // 23.0 mm inner program area (LBA 0)
+public const DISC_OUTER_RADIUS_UM: u32 = 58000u32; // 58.0 mm outer edge (~74 min)
+public const DISC_MAX_SECTORS: u32 = 333000u32; // 74 min * 60 s * 75 sectors/s
+
+public const CLV_1X_MIN_RPM_X10: u32 = 2000u32; // 200.0 RPM at outer radius (1x)
+public const CLV_1X_MAX_RPM_X10: u32 = 5300u32; // 530.0 RPM at inner radius (1x)
+public const CLV_2X_MIN_RPM_X10: u32 = 4000u32; // 400.0 RPM at outer radius (2x)
+public const CLV_2X_MAX_RPM_X10: u32 = 10600u32; // 1060.0 RPM at inner radius (2x)
+
+public const LID_CLOSED_DEG: u32 = 0u32;
+public const LID_OPEN_DEG: u32 = 85u32;
+public const LASER_WAVELENGTH_NM: u32 = 780u32;
+
+// Per-frame (60 Hz) mechanical slew limits.
+const SPINDLE_ACCEL_STEP_X10: u32 = 950u32; // ~95 RPM/frame motor torque
+const SPINDLE_DECEL_STEP_X10: u32 = 750u32; // ~75 RPM/frame electro-braking/drag
+const SLED_SLEW_UM_PER_FRAME: u32 = 3500u32; // 3.5 mm/frame coarse seek speed
+const LID_HINGE_DEG_PER_FRAME: u32 = 17u32; // 0 -> 85 deg in 5 frames (~83 ms)
+
+public data LaserDiodeState [copy] {
+    case Off;
+    case StandbyFocus;
+    case EmittingRead;
+    case SafetyParked;
+}
+
+public data Ksm440DriveState [copy] {
+    spindle_rpm_x10: u32;
+    target_rpm_x10: u32;
+    disc_angle_mdeg: u32; // 0..359999 millidegrees
+    sled_radius_um: u32; // 23000..58000 um
+    target_sled_radius_um: u32;
+    laser_state: LaserDiodeState;
+    laser_power_uw: u32; // Microwatts (0 when parked/off, 180 standby, 450 read)
+    lid_hinge_deg: u32; // 0..85 degrees
+    lid_target_deg: u32; // 0 (closed) or 85 (open)
+    lid_physically_open: bool8;
+    shell_switch_open: bool8; // lid_physically_open && !swap_trick_jammed
+    swap_trick_jammed: bool8;
+    double_speed: bool8;
+    disc_present: bool8;
+    motor_powered: bool8;
+    frames_stepped: u64;
+}
+
+public machine create_ksm440_drive(
+) -> Ksm440DriveState
+    reaches none
+{
+    Ksm440DriveState {
+        spindle_rpm_x10: 0u32,
+        target_rpm_x10: 0u32,
+        disc_angle_mdeg: 0u32,
+        sled_radius_um: DISC_INNER_RADIUS_UM,
+        target_sled_radius_um: DISC_INNER_RADIUS_UM,
+        laser_state: LaserDiodeState::Off,
+        laser_power_uw: 0u32,
+        lid_hinge_deg: LID_CLOSED_DEG,
+        lid_target_deg: LID_CLOSED_DEG,
+        lid_physically_open: false,
+        shell_switch_open: false,
+        swap_trick_jammed: false,
+        double_speed: false,
+        disc_present: false,
+        motor_powered: false,
+        frames_stepped: 0u64
+    }
+}
+
+// Integer square root via binary search (deterministic across Psi and native).
+machine isqrt_u64(
+    n: u64
+) -> u64
+    reaches none
+{
+    search(n, 0u64, 100000u64, 18u32)
+
+    machine search(
+        target: u64,
+        lo: u64,
+        hi: u64,
+        steps: u32
+    ) -> u64
+        terminates by steps
+        reaches none
+    {
+        transition (steps == 0u32) || (lo >= hi) {
+            true -> lo,
+            false -> probe(target, lo, hi, steps - 1u32)
+        }
+    }
+
+    machine probe(
+        target: u64,
+        lo: u64,
+        hi: u64,
+        next_steps: u32
+    ) -> u64
+        terminates by next_steps
+        reaches none
+    {
+        let mid: u64 = lo +% ((hi -% lo +% 1u64) >>% 1u64);
+        let sq: u64 = mid *% mid;
+        transition sq <= target {
+            true -> search(target, mid, hi, next_steps),
+            false -> search(target, lo, mid -% 1u64, next_steps)
+        }
+    }
+}
+
+// Map CD-ROM LBA to physical radial position in micrometers (`23000..58000` um)
+// using constant-track-pitch spiral area geometry: r = sqrt(r0^2 + (r1^2 - r0^2) * lba / max).
+public machine lba_to_radius_um(
+    lba: u32
+) -> u32
+    reaches none
+{
+    let clamped_lba: u64 = match lba > DISC_MAX_SECTORS {
+        true -> DISC_MAX_SECTORS as u64,
+        false -> lba as u64
+    };
+    let r0_sq: u64 = (DISC_INNER_RADIUS_UM as u64) *% (DISC_INNER_RADIUS_UM as u64);
+    let r1_sq: u64 = (DISC_OUTER_RADIUS_UM as u64) *% (DISC_OUTER_RADIUS_UM as u64);
+    let span_sq: u64 = r1_sq -% r0_sq;
+    let r_sq: u64 = r0_sq +% ((span_sq *% clamped_lba) / (DISC_MAX_SECTORS as u64));
+    let r64: u64 = isqrt_u64(r_sq);
+    let clamped64: u64 = match {
+        r64 < (DISC_INNER_RADIUS_UM as u64) -> DISC_INNER_RADIUS_UM as u64,
+        r64 >(DISC_OUTER_RADIUS_UM as u64) -> DISC_OUTER_RADIUS_UM as u64,
+        _ -> r64
+    };
+    clamped64 as u32
+}
+
+// Authentic CLV angular velocity in tenths of RPM (`2000..5300` @ 1x, `4000..10600` @ 2x).
+public machine clv_target_rpm_x10(
+    radius_um: u32,
+    double_speed: bool8
+) -> u32
+    reaches none
+{
+    let r: u64 = match {
+        radius_um < DISC_INNER_RADIUS_UM -> DISC_INNER_RADIUS_UM as u64,
+        radius_um > DISC_OUTER_RADIUS_UM -> DISC_OUTER_RADIUS_UM as u64,
+        _ -> radius_um as u64
+    };
+    // Exact hyperbolic CLV interpolation matching 530.0 RPM at 23 mm and 200.0 RPM at 58 mm.
+    let num: u64 = 3300u64 *% (58000u64 -% r) *% 23000u64;
+    let den: u64 = 35000u64 *% r;
+    let rpm64: u64 = (CLV_1X_MIN_RPM_X10 as u64) +% (num / den);
+    let clamped64: u64 = match {
+        rpm64 < (CLV_1X_MIN_RPM_X10 as u64) -> CLV_1X_MIN_RPM_X10 as u64,
+        rpm64 >(CLV_1X_MAX_RPM_X10 as u64) -> CLV_1X_MAX_RPM_X10 as u64,
+        _ -> rpm64
+    };
+    let clamped_1x: u32 = clamped64 as u32;
+    transition double_speed {
+        true -> clamped_1x *% 2u32,
+        false -> clamped_1x
+    }
+}
+
+machine slew_toward(
+    current: u32,
+    target: u32,
+    up_step: u32,
+    down_step: u32
+) -> u32
+    reaches none
+{
+    let out: u32 = match {
+        current < target -> {
+            let diff: u32 = target -% current;
+            match diff <= up_step {
+                true -> target,
+                false -> current +% up_step
+            }
+        },
+        current > target -> {
+            let diff: u32 = current -% target;
+            match diff <= down_step {
+                true -> target,
+                false -> current -% down_step
+            }
+        },
+        _ -> current
+    };
+    out
+}
+
+public machine set_drive_lid_open(
+    drive: @mutable Ksm440DriveState,
+    open: bool8
+)
+    reaches none
+{
+    drive.lid_physically_open = open;
+    drive.lid_target_deg = match open {
+        true -> LID_OPEN_DEG,
+        false -> LID_CLOSED_DEG
+    };
+    drive.shell_switch_open = open && !drive.swap_trick_jammed;
+    match drive.shell_switch_open {
+        true -> {
+            drive.laser_state = LaserDiodeState::SafetyParked;
+            drive.laser_power_uw = 0u32;
+            drive.target_rpm_x10 = 0u32;
+        },
+        false -> {}
+    };
+}
+
+public machine set_drive_swap_trick_jam(
+    drive: @mutable Ksm440DriveState,
+    jammed: bool8
+)
+    reaches none
+{
+    drive.swap_trick_jammed = jammed;
+    drive.shell_switch_open = drive.lid_physically_open && !jammed;
+}
+
+public machine laser_state_code(
+    state: LaserDiodeState
+) -> u32
+    reaches none
+{
+    transition state {
+        LaserDiodeState::Off -> 0u32,
+        LaserDiodeState::StandbyFocus -> 1u32,
+        LaserDiodeState::EmittingRead -> 2u32,
+        LaserDiodeState::SafetyParked -> 3u32
+    }
+}
+
+// Advance KSM-440ACM physical spindle, disc angle, laser sled, lid hinge, and safety interlock by 1 NTSC frame (1/60 s).
+public machine step_ksm440_frame(
+    drive: @mutable Ksm440DriveState,
+    cdrom: @|cdrom|::Ps1Cdrom,
+    motor_rail_powered: bool8
+)
+    reaches none
+{
+    drive.motor_powered = motor_rail_powered;
+    drive.disc_present = cdrom.disc_inserted;
+    drive.double_speed = (cdrom.mode_reg & 0x80u8) != 0u8;
+    drive.swap_trick_jammed = cdrom.surface.lid_sensor_jammed_closed;
+    drive.shell_switch_open = drive.lid_physically_open && !drive.swap_trick_jammed;
+
+    // Move mechanical lid hinge smoothly toward open (85 deg) or closed (0 deg).
+    drive.lid_hinge_deg = slew_toward(drive.lid_hinge_deg, drive.lid_target_deg, LID_HINGE_DEG_PER_FRAME, LID_HINGE_DEG_PER_FRAME);
+
+    let can_spin: bool8 = motor_rail_powered && cdrom.disc_inserted && cdrom.motor_on && !drive.shell_switch_open;
+    let active_optical: bool8 = can_spin && (cdrom.reading || cdrom.seeking || cdrom.playing);
+
+    // Track laser sled toward the current LBA when active, or return to inner home track when parked.
+    drive.target_sled_radius_um = match can_spin {
+        true -> lba_to_radius_um(cdrom.current_lba),
+        false -> DISC_INNER_RADIUS_UM
+    };
+    drive.sled_radius_um = slew_toward(drive.sled_radius_um, drive.target_sled_radius_um, SLED_SLEW_UM_PER_FRAME, SLED_SLEW_UM_PER_FRAME);
+
+    // Compute CLV target RPM and integrate spindle inertia.
+    drive.target_rpm_x10 = match can_spin {
+        true -> clv_target_rpm_x10(drive.sled_radius_um, drive.double_speed),
+        false -> 0u32
+    };
+    drive.spindle_rpm_x10 = slew_toward(drive.spindle_rpm_x10, drive.target_rpm_x10, SPINDLE_ACCEL_STEP_X10, SPINDLE_DECEL_STEP_X10);
+
+    // Integrate disc rotation angle: at 60 Hz, 1 RPM = 100 millidegrees/frame -> rpm_x10 * 10 mdeg/frame.
+    let delta_mdeg: u32 = drive.spindle_rpm_x10 *% 10u32;
+    drive.disc_angle_mdeg = (drive.disc_angle_mdeg +% delta_mdeg) % 360000u32;
+
+    // Update 780 nm laser diode emission state (strictly parked when shell switch opens!).
+    drive.laser_state = match {
+        !motor_rail_powered -> LaserDiodeState::Off,
+        drive.shell_switch_open -> LaserDiodeState::SafetyParked,
+        active_optical -> LaserDiodeState::EmittingRead,
+        can_spin -> LaserDiodeState::StandbyFocus,
+        _ -> LaserDiodeState::Off
+    };
+    drive.laser_power_uw = match drive.laser_state {
+        LaserDiodeState::EmittingRead -> 450u32,
+        LaserDiodeState::StandbyFocus -> 180u32,
+        _ -> 0u32
+    };
+    drive.frames_stepped = drive.frames_stepped +% 1u64;
+}

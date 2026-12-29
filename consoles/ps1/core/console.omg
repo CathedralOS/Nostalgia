@@ -1,0 +1,1178 @@
+// Top-level PlayStation 1 Console (`Ps1Console<'mem>`, `reaches none`).
+//
+// Wires `silicon_mips::MipsCoreState` (R3000A), `gte::GteState` (COP2),
+// `Ps1Board<'mem>` (full PS1 memory map + GPU, CD-ROM, SPU, MDEC, DMA, Timers,
+// Interrupts, SIO0, SIO1, Micro-TLB, SMC tracker), and `silicon_core::EventWheel`
+// into a deterministic, statically crash-free PS1 console engine with direct
+// physical hardware manipulation hooks (disc lid, disc swap, memory card yank,
+// controller hot-swap, link cable) and PS-EXE sideloading.
+
+use {silicon_core}/event_wheel.omg;
+use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_interconnects}/serial_link.omg;
+use {silicon_memory}/ram_bank.omg;
+use {silicon_mips}/fast_chain.omg as mips_fast;
+use {silicon_mips}/r3000a.omg;
+use {silicon_mips}/registers.omg as mips_regs;
+use bios_hle.omg;
+use cdrom.omg;
+use cdrom/sbi.omg;
+use dma.omg;
+use gpu.omg;
+use gte.omg;
+use interrupts.omg;
+use iso9660.omg;
+use memory_map.omg;
+use peripherals.omg;
+use sio0.omg;
+use sio1.omg;
+use spu.omg;
+use timers.omg;
+
+public const PS1_EVENT_DISC_LID_OPEN: u32 = 1u32;
+public const PS1_EVENT_DISC_LID_CLOSE: u32 = 2u32;
+public const PS1_EVENT_MEMCARD_UNPLUG: u32 = 3u32;
+public const PS1_EVENT_MEMCARD_PLUG: u32 = 4u32;
+public const PS1_EVENT_SET_PAD_INPUT: u32 = 5u32;
+
+public data Ps1Console<'mem> {
+    cpu: |mips_regs|::MipsCoreState;
+    gte: |gte|::GteState;
+    board: |memory_map|::Ps1Board<'mem>;
+    hle: |bios_hle|::BiosHleState;
+    event_wheel: |event_wheel|::EventWheel<64>;
+    console_index: u32;
+    last_fault: |fault|::GuestHardwareFault;
+    has_fatal_fault: bool8;
+    // Captured BIOS TTY stdout length (stored in `board.memory.tty_buf`, up to 64 KiB)
+    tty_len: u32;
+    // Tier 1 SMC-guarded Compact 8-Byte MIPS R3000A + BIOS ROM Block Cache lives in
+    // `board.memory.tier1_cache[0]` (OS PageBuffer-backed so `Ps1Console<'mem>` stays tiny).
+    tier1_enabled: bool8;
+    tier1_blocks_executed: u64;
+    tier1_ops_executed: u64;
+    tier1_ff_cycles: u64;
+    tier1_chain_calls: u64;
+    tier0_ops_executed: u64;
+}
+
+public machine create_ps1_console<'mem>(
+    memory: |memory_map|::Ps1MemoryBacking<'mem>,
+    console_index: u32,
+    fault_policy: |fault|::FaultPolicy
+) -> Ps1Console<'mem>
+    reaches none
+{
+    let disc_len: u64 = memory.disc_image.length;
+    let bios_region: u8 = |sbi|::detect_bios_region(memory.bios[..]);
+    let disc_region: u8 = match disc_len >= 9600u64 {
+        true -> |sbi|::detect_disc_region(memory.disc_image[..]),
+        false -> bios_region
+    };
+    mutable board: |memory_map|::Ps1Board<'mem> = |memory_map|::create_ps1_board(memory);
+    let eff_region: u8 = match bios_region != |sbi|::REGION_NTSC_U {
+        true -> bios_region,
+        false -> disc_region
+    };
+    board.cdrom.region_code = eff_region;
+    match eff_region == |sbi|::REGION_PAL {
+        true -> { board.gpu.display_mode = board.gpu.display_mode | 0x08u8; },
+        false -> {}
+    };
+    match disc_len >= |cdrom|::RAW_SECTOR_BYTES {
+        true -> |cdrom|::insert_disc_image(@mutable board.cdrom, disc_len, |peripherals|::clean_disc_profile()),
+        false -> {}
+    };
+    // Clear initial shell_was_opened_latch when console boots with disc already seated.
+    board.cdrom.shell_was_opened_latch = false;
+
+    Ps1Console {
+        cpu: |r3000a|::create_r3000a(console_index, fault_policy),
+        gte: |gte|::create_gte(),
+        board: board,
+        hle: |bios_hle|::create_bios_hle(),
+        event_wheel: |event_wheel|::create_event_wheel::<64u64>(),
+        console_index: console_index,
+        last_fault: |fault|::no_fault(),
+        has_fatal_fault: false,
+        tty_len: 0u32,
+        tier1_enabled: false,
+        tier1_blocks_executed: 0u64,
+        tier1_ops_executed: 0u64,
+        tier1_ff_cycles: 0u64,
+        tier1_chain_calls: 0u64,
+        tier0_ops_executed: 0u64,
+        ..
+    }
+}
+
+public machine reset_ps1_console<'mem>(
+    console: @mutable Ps1Console<'mem>
+)
+    reaches none
+{
+    |r3000a|::reset_r3000a(@mutable console.cpu);
+    |gte|::reset_gte(@mutable console.gte);
+    |memory_map|::reset_ps1_board(@mutable console.board);
+    console.hle = |bios_hle|::create_bios_hle();
+    console.event_wheel = |event_wheel|::create_event_wheel::<64u64>();
+    console.last_fault = |fault|::no_fault();
+    console.has_fatal_fault = false;
+    console.tty_len = 0u32;
+    |mips_fast|::flush_mips_fast_cache_slice::<8192u64, 65536u64>(@mutable console.board.memory.tier1_cache[..]);
+    console.tier1_blocks_executed = 0u64;
+    console.tier1_ops_executed = 0u64;
+    console.tier1_ff_cycles = 0u64;
+    console.tier1_chain_calls = 0u64;
+    console.tier0_ops_executed = 0u64;
+}
+
+// Flush Tier 1 micro-op cache & SMC page generations (used after save-state restore).
+public machine console_flush_caches<'mem>(
+    console: @mutable Ps1Console<'mem>
+)
+    reaches none
+{
+    |mips_fast|::flush_mips_fast_cache_slice::<8192u64, 65536u64>(@mutable console.board.memory.tier1_cache[..]);
+    |code_gen|::invalidate_all_code_pages::<512u64>(@mutable console.board.code_pages);
+}
+
+// Sideload a standard `PS-X EXE` executable image (`exe_bytes`) directly into
+// Main RAM and set PC, GP, and SP according to its 2048-byte header.
+// Returns `true` if `exe_bytes` has a valid `"PS-X EXE"` signature and fits in RAM.
+public machine sideload_ps_exe<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    exe_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    transition exe_bytes.length < 2048u64 {
+        true -> false,
+        false -> check_magic_and_load(console, exe_bytes)
+    }
+
+    machine check_magic_and_load(
+        console: @mutable Ps1Console<'mem>,
+        exe: @[u8]
+    ) -> bool8
+        requires exe.length >= 2048u64
+        reaches none
+    {
+        let magic_ok: bool8 = (exe[0u64] == 0x50u8) && (exe[1u64] == 0x53u8) && (exe[2u64] == 0x2Du8) && (exe[3u64] == 0x58u8)
+            && (exe[4u64] == 0x20u8) && (exe[5u64] == 0x45u8) && (exe[6u64] == 0x58u8) && (exe[7u64] == 0x45u8);
+        transition magic_ok {
+            false -> false,
+            true -> load_payload(console, exe)
+        }
+    }
+
+    machine load_payload(
+        console: @mutable Ps1Console<'mem>,
+        exe: @[u8]
+    ) -> bool8
+        requires exe.length >= 2048u64
+        reaches none
+    {
+        let init_pc: u32 = |ram_bank|::read_u32_le(exe, 0x10u64);
+        let init_gp: u32 = |ram_bank|::read_u32_le(exe, 0x14u64);
+        let load_addr: u32 = |ram_bank|::read_u32_le(exe, 0x18u64);
+        let file_size: u64 = |ram_bank|::read_u32_le(exe, 0x1Cu64) as u64;
+        let bss_addr: u32 = |ram_bank|::read_u32_le(exe, 0x28u64);
+        let bss_size: u64 = |ram_bank|::read_u32_le(exe, 0x2Cu64) as u64;
+        let init_sp_base: u32 = |ram_bank|::read_u32_le(exe, 0x30u64);
+        let init_sp_off: u32 = |ram_bank|::read_u32_le(exe, 0x34u64);
+
+        let avail: u64 = exe.length - 2048u64;
+        let copy_len: u64 = match file_size <= avail { true -> file_size, false -> avail };
+        let ram_base: u64 = (load_addr & 0x001F_FFFFu32) as u64;
+        copy_to_ram(@mutable console.board.memory.main_ram[..], exe, ram_base, 0u64, copy_len);
+        let bss_clamped: u64 = match bss_size > 2097152u64 { true -> 2097152u64, false -> bss_size };
+        match (bss_addr != 0u32) && (bss_clamped > 0u64) {
+            true -> zero_bss(@mutable console.board.memory.main_ram[..], (bss_addr & 0x001F_FFFFu32) as u64, 0u64, bss_clamped),
+            false -> {}
+        };
+
+        console.cpu.pc = init_pc;
+        console.cpu.next_pc = init_pc +% 4u32;
+        console.cpu.in_delay_slot = false;
+        console.cpu.load_delay_reg = 0u8;
+        console.cpu.cop0_sr = (console.cpu.cop0_sr & (~0x0040_0000u32)) | |mips_regs|::SR_CU2; // Keep IRQ state, BEV=0, GTE enabled
+        |mips_regs|::write_gpr(@mutable console.cpu, 28u32, init_gp);
+        let sp_val: u32 = match init_sp_base != 0u32 {
+            true -> init_sp_base +% init_sp_off,
+            false -> 0x801F_FFF0u32
+        };
+        |mips_regs|::write_gpr(@mutable console.cpu, 29u32, sp_val);
+        |mips_regs|::write_gpr(@mutable console.cpu, 30u32, sp_val);
+        true
+    }
+
+    machine zero_bss(
+        ram: @mutable [u32],
+        ram_base: u64,
+        cursor: u64,
+        limit: u64
+    )
+        requires cursor <= limit
+        terminates by limit - cursor
+        reaches none
+    {
+        transition cursor < limit {
+            false -> {},
+            true -> zero_one(ram, ram_base, cursor, limit)
+        }
+    }
+
+    machine zero_one(
+        ram: @mutable [u32],
+        ram_base: u64,
+        cursor: u64,
+        limit: u64
+    )
+        requires cursor < limit
+        terminates by limit - cursor
+        reaches none
+    {
+        let dst: u64 = (ram_base +% cursor) & 0x001F_FFFFu64;
+        let widx: u64 = dst >>% 2u64;
+        let sh: u32 = ((dst & 3u64) as u32) *% 8u32;
+        match widx < ram.length {
+            true -> store_b(ram, widx, sh, 0u8),
+            false -> {}
+        };
+        zero_bss(ram, ram_base, cursor + 1u64, limit);
+    }
+
+    machine copy_to_ram(
+        ram: @mutable [u32],
+        exe: @[u8],
+        ram_base: u64,
+        cursor: u64,
+        limit: u64
+    )
+        requires cursor <= limit && exe.length >= 2048u64 && limit <= (exe.length - 2048u64)
+        terminates by limit - cursor
+        reaches none
+    {
+        transition cursor < limit {
+            false -> {},
+            true -> copy_one_byte(ram, exe, ram_base, cursor, limit)
+        }
+    }
+
+    machine copy_one_byte(
+        ram: @mutable [u32],
+        exe: @[u8],
+        ram_base: u64,
+        cursor: u64,
+        limit: u64
+    )
+        requires cursor < limit && exe.length >= 2048u64 && limit <= (exe.length - 2048u64)
+        terminates by limit - cursor
+        reaches none
+    {
+        let dst: u64 = (ram_base +% cursor) & 0x001F_FFFFu64;
+        let widx: u64 = dst >>% 2u64;
+        let sh: u32 = ((dst & 3u64) as u32) *% 8u32;
+        match widx < ram.length {
+            true -> store_b(ram, widx, sh, exe[2048u64 + cursor]),
+            false -> {}
+        };
+        copy_to_ram(ram, exe, ram_base, cursor + 1u64, limit);
+    }
+
+    machine store_b(ram: @mutable [u32], widx: u64, sh: u32, val: u8)
+        requires widx < ram.length
+        reaches none
+    {
+        let mask: u32 = (0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32;
+        ram[widx] = (ram[widx] & mask) | ((val as u32) <<% sh);
+    }
+}
+
+// Boot a commercial PS1 CD-ROM directly via clean-room ISO-9660 `SYSTEM.CNF` + BIOS HLE
+// when no external `SCPH*.BIN` BIOS dump is supplied.
+public machine boot_disc_via_hle<'mem>(
+    console: @mutable Ps1Console<'mem>
+) -> bool8
+    reaches none
+{
+    let cnf_span: |iso9660|::IsoFileSpan = |iso9660|::resolve_iso_path(console.board.memory.disc_image[..], "SYSTEM.CNF");
+    transition cnf_span.found {
+        false -> false,
+        true -> load_from_cnf(console, cnf_span)
+    }
+
+    machine load_from_cnf(console: @mutable Ps1Console<'mem>, cnf_span: |iso9660|::IsoFileSpan) -> bool8 reaches none {
+        mutable cnf_buf: [u8; 512];
+        let cnf_len: u64 = |iso9660|::read_iso_file_into(console.board.memory.disc_image[..], cnf_span.lba, cnf_span.size, @mutable cnf_buf[..]);
+        let boot_path: |iso9660|::IsoPathBuf = |iso9660|::parse_system_cnf_boot_path(@cnf_buf[..cnf_len]);
+        transition (boot_path.length > 0u64) && (boot_path.length <= 128u64) {
+            false -> false,
+            true -> load_boot_exe(console, @boot_path)
+        }
+    }
+
+    machine load_boot_exe(console: @mutable Ps1Console<'mem>, boot_path: @|iso9660|::IsoPathBuf) -> bool8
+        requires boot_path.length > 0u64 && boot_path.length <= 128u64
+        reaches none
+    {
+        let exe_span: |iso9660|::IsoFileSpan = |iso9660|::resolve_iso_path(console.board.memory.disc_image[..], @boot_path.bytes[..boot_path.length]);
+        transition exe_span.found {
+            false -> false,
+            true -> finish_hle_boot(console, boot_path, exe_span)
+        }
+    }
+
+    machine finish_hle_boot(console: @mutable Ps1Console<'mem>, boot_path: @|iso9660|::IsoPathBuf, exe_span: |iso9660|::IsoFileSpan) -> bool8
+        requires boot_path.length <= 128u64
+        reaches none
+    {
+        let info: |iso9660|::PsExeHeaderInfo = |iso9660|::load_ps_exe_from_iso(
+            console.board.memory.disc_image[..],
+            exe_span.lba,
+            exe_span.size,
+            @mutable console.board.memory.main_ram[..]
+        );
+        transition info.valid {
+            false -> false,
+            true -> activate_hle(console, boot_path, info)
+        }
+    }
+
+    machine activate_hle(console: @mutable Ps1Console<'mem>, boot_path: @|iso9660|::IsoPathBuf, info: |iso9660|::PsExeHeaderInfo) -> bool8
+        requires boot_path.length <= 128u64
+        reaches none
+    {
+        |bios_hle|::install_hle_ram_vectors(@mutable console.hle, @mutable console.board.memory.main_ram[..]);
+        let nlen: u64 = match boot_path.length <= 64u64 { true -> boot_path.length, false -> 64u64 };
+        copy_name(@boot_path.bytes[..], @mutable console.hle.boot_exe_name[..], nlen, 0u64);
+        console.hle.boot_exe_name_len = nlen;
+
+        // Pre-initialize GPU and CD-ROM just as the Sony BIOS shell does before launching an EXE.
+        console.board.gpu.display_disabled = false;
+        console.board.cdrom.shell_was_opened_latch = false;
+        console.board.cdrom.motor_on = true;
+
+        console.cpu.pc = info.init_pc;
+        console.cpu.next_pc = info.init_pc +% 4u32;
+        console.cpu.in_delay_slot = false;
+        console.cpu.load_delay_reg = 0u8;
+        // Kernel mode, GTE enabled (CU2), BEV=0 (RAM exception vectors), IM2+IEc enabled
+        console.cpu.cop0_sr = |mips_regs|::SR_CU2 | 0x0401u32;
+        |mips_regs|::write_gpr(@mutable console.cpu, 28u32, info.init_gp);
+        |mips_regs|::write_gpr(@mutable console.cpu, 29u32, info.init_sp);
+        |mips_regs|::write_gpr(@mutable console.cpu, 30u32, info.init_sp);
+        true
+    }
+
+    machine copy_name(src: @[u8], dst: @mutable [u8], len: u64, i: u64)
+        requires len <= src.length && len <= dst.length && i <= len
+        terminates by len - i
+        reaches none
+    {
+        transition i < len {
+            false -> {},
+            true -> cp_n(src, dst, len, i)
+        }
+    }
+
+    machine cp_n(src: @[u8], dst: @mutable [u8], len: u64, i: u64)
+        requires len <= src.length && len <= dst.length && i < len
+        terminates by len - i
+        reaches none
+    {
+        dst[i] = src[i];
+        copy_name(src, dst, len, i + 1u64);
+    }
+}
+
+// --- Physical Hardware Pin Hooks ---
+
+public machine console_set_disc_lid_open<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    open: bool8
+)
+    reaches none
+{
+    |cdrom|::set_disc_lid_open(@mutable console.board.cdrom, open, @mutable console.board.interrupts);
+}
+
+public machine console_swap_disc_surface<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    disc_size_bytes: u64,
+    surface: |peripherals|::DiscSurfaceProfile
+)
+    reaches none
+{
+    |cdrom|::insert_disc_image(@mutable console.board.cdrom, disc_size_bytes, surface);
+}
+
+// True mid-session live multi-disc swap (zero console/CPU/RAM/GPU/SPU reset!):
+// opens lid if needed, swaps mounted disc backing slice + TOC + region, and closes lid cleanly.
+public machine console_swap_disc_image<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    new_disc_image: @'mem [u8],
+    surface: |peripherals|::DiscSurfaceProfile
+)
+    reaches none
+{
+    match !console.board.cdrom.lid_open {
+        true -> |cdrom|::set_disc_lid_open(@mutable console.board.cdrom, true, @mutable console.board.interrupts),
+        false -> {}
+    };
+    console.board.memory.disc_image = new_disc_image;
+    console.board.cdrom.track_count = 1u8;
+    console.board.cdrom.track_start_lba[0u64] = 0u32;
+    console.board.cdrom.track_is_audio[0u64] = false;
+    console.board.cdrom.sbi = |sbi|::create_sbi_table();
+    match new_disc_image.length >= 9600u64 {
+        true -> { console.board.cdrom.region_code = |sbi|::detect_disc_region(new_disc_image); },
+        false -> {}
+    };
+    |cdrom|::insert_disc_image(@mutable console.board.cdrom, new_disc_image.length, surface);
+    |cdrom|::set_disc_lid_open(@mutable console.board.cdrom, false, @mutable console.board.interrupts);
+}
+
+// Load a redump `.sbi` LibCrypt Q-subchannel file onto the active CD-ROM drive.
+public machine console_load_sbi_bytes<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    sbi_bytes: @[u8]
+) -> u32
+    reaches none
+{
+    console.board.cdrom.sbi = |sbi|::parse_sbi_bytes(sbi_bytes);
+    console.board.cdrom.sbi.count
+}
+
+// Override active console region (`'A'` NTSC-U, `'E'` PAL 50 Hz, `'I'` NTSC-J).
+public machine console_set_region<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    region_code: u8
+)
+    reaches none
+{
+    console.board.cdrom.region_code = region_code;
+    match region_code == |sbi|::REGION_PAL {
+        true -> { console.board.gpu.display_mode = console.board.gpu.display_mode | 0x08u8; },
+        false -> { console.board.gpu.display_mode = console.board.gpu.display_mode & 0xF7u8; }
+    };
+}
+
+public machine console_hot_unplug_memcard<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    slot_index: u64
+) -> bool8
+    reaches none
+{
+    |sio0|::hot_unplug_memcard_slot(@mutable console.board.sio0, slot_index)
+}
+
+public machine console_plug_memcard<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    slot_index: u64,
+    contact: |serial_link|::ContactState
+) -> bool8
+    reaches none
+{
+    |sio0|::plug_memcard_slot(@mutable console.board.sio0, slot_index, contact)
+}
+
+public machine console_set_controller<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    port_index: u64,
+    kind: |peripherals|::ControllerDeviceKind,
+    contact: |serial_link|::ContactState
+) -> bool8
+    reaches none
+{
+    |sio0|::set_controller_contact(@mutable console.board.sio0, port_index, kind, contact)
+}
+
+public machine console_set_pad_buttons<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    port_index: u64,
+    pressed_mask: u16
+)
+    reaches none
+{
+    |sio0|::set_pad_buttons(@mutable console.board.sio0, port_index, pressed_mask);
+}
+
+public machine console_set_link_contact<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    contact: |serial_link|::ContactState
+)
+    reaches none
+{
+    |sio1|::set_link_contact(@mutable console.board.sio1, contact);
+}
+
+public machine schedule_console_event<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    trigger_cycle: u64,
+    event_kind: u32,
+    payload_primary: u64,
+    payload_secondary: u64
+) -> bool8
+    reaches none
+{
+    |event_wheel|::schedule_event::<64u64>(
+        @mutable console.event_wheel,
+        trigger_cycle,
+        console.console_index,
+        event_kind,
+        payload_primary,
+        payload_secondary
+    )
+}
+
+public machine console_scanout<'mem>(
+    console: @mutable Ps1Console<'mem>
+) -> u32
+    reaches none
+{
+    let w: u32 = |gpu|::display_width_pixels(@console.board.gpu);
+    let h: u32 = |gpu|::display_height_pixels(@console.board.gpu);
+    |gpu|::scanout_framebuffer_rgb32(@console.board.gpu, console.board.memory.vram[..], @mutable console.board.memory.framebuffer[..], w, h);
+    (w <<% 16u32) | (h & 0xFFFFu32)
+}
+
+public machine console_scanout_and_hash<'mem>(
+    console: @mutable Ps1Console<'mem>
+) -> u64
+    reaches none
+{
+    let w: u32 = |gpu|::display_width_pixels(@console.board.gpu);
+    let h: u32 = |gpu|::display_height_pixels(@console.board.gpu);
+    |gpu|::scanout_framebuffer_rgb32(@console.board.gpu, console.board.memory.vram[..], @mutable console.board.memory.framebuffer[..], w, h);
+    |gpu|::hash_framebuffer_rgb32(console.board.memory.framebuffer[..], (w as u64) *% (h as u64))
+}
+
+machine process_due_console_events<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    budget: u64
+)
+    terminates by budget
+    reaches none
+{
+    transition budget > 0u64 {
+        false -> {},
+        true -> pop_one(console, budget)
+    }
+
+    machine pop_one(console: @mutable Ps1Console<'mem>, budget: u64)
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let popped: |event_wheel|::PopEventResult = |event_wheel|::pop_due_event::<64u64>(@mutable console.event_wheel, console.cpu.total_cycles);
+        transition popped {
+            |event_wheel|::PopEventResult::Empty -> {},
+            |event_wheel|::PopEventResult::Event { entry } -> apply_and_continue(console, entry, budget - 1u64)
+        }
+    }
+
+    machine apply_and_continue(console: @mutable Ps1Console<'mem>, entry: |event_wheel|::ScheduledEvent, next_budget: u64)
+        terminates by next_budget
+        reaches none
+    {
+        match {
+            entry.event_kind == PS1_EVENT_DISC_LID_OPEN -> console_set_disc_lid_open(console, true),
+            entry.event_kind == PS1_EVENT_DISC_LID_CLOSE -> console_set_disc_lid_open(console, false),
+            entry.event_kind == PS1_EVENT_MEMCARD_UNPLUG -> { _ = console_hot_unplug_memcard(console, entry.payload_primary); },
+            entry.event_kind == PS1_EVENT_MEMCARD_PLUG -> { _ = console_plug_memcard(console, entry.payload_primary, |serial_link|::ContactState::Connected); },
+            entry.event_kind == PS1_EVENT_SET_PAD_INPUT -> console_set_pad_buttons(console, entry.payload_primary, (entry.payload_secondary & 0xFFFFu64) as u16),
+            _ -> {}
+        };
+        process_due_console_events(console, next_budget);
+    }
+}
+
+// Intercept standard PS1 BIOS `putchar` kernel calls (`A(3Ch)` / `B(3Dh)`) into TTY buffer for debugging.
+machine observe_bios_tty<'mem>(
+    console: @mutable Ps1Console<'mem>
+)
+    reaches none
+{
+    let masked_pc: u32 = console.cpu.pc & 0x1FFF_FFFFu32;
+    let fn_id: u32 = |mips_regs|::read_gpr(@console.cpu, 9u32); // $t1
+    let is_putchar: bool8 = ((masked_pc == 0x0000_00A0u32) && (fn_id == 0x3Cu32))
+        || ((masked_pc == 0x0000_00B0u32) && (fn_id == 0x3Du32));
+    match is_putchar {
+        true -> append_tty_char(console, (|mips_regs|::read_gpr(@console.cpu, 4u32) & 0xFFu32) as u8),
+        false -> {}
+    };
+
+    machine append_tty_char(console: @mutable Ps1Console<'mem>, ch: u8) reaches none {
+        let pos: u64 = console.tty_len as u64;
+        match (pos < 65536u64) && (pos < console.board.memory.tty_buf.length) {
+            true -> store_tty(console, pos, ch),
+            false -> {}
+        };
+    }
+
+    machine store_tty(console: @mutable Ps1Console<'mem>, pos: u64, ch: u8)
+        requires pos < 65536u64 && pos < console.board.memory.tty_buf.length
+        reaches none
+    {
+        console.board.memory.tty_buf[pos] = ch;
+        console.tty_len = (pos + 1u64) as u32;
+    }
+}
+
+// Boot the mounted PS1 BIOS (OpenBIOS or SCPH ROM) until the standard shell entry hook
+// (`PC == 0x8003_0000`), clear BIOS boot TTY noise, and inject `exe_bytes` into Main RAM
+// with a fully initialized PS1 kernel (`A0`/`B0`/`C0` tables, `printf`, IRQs, heap).
+public machine boot_bios_then_sideload_exe<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    exe_bytes: @[u8],
+    max_steps: u64
+) -> bool8
+    reaches none
+{
+    let reached_shell: bool8 = step_until_shell(console, max_steps, 0u32);
+    sync_peripherals(console);
+    transition reached_shell {
+        false -> false,
+        true -> inject_after_shell(console, exe_bytes)
+    }
+
+    machine inject_after_shell(console: @mutable Ps1Console<'mem>, exe_bytes: @[u8]) -> bool8 reaches none {
+        console.tty_len = 0u32;
+        sideload_ps_exe(console, exe_bytes)
+    }
+
+    machine step_until_shell(console: @mutable Ps1Console<'mem>, remaining: u64, since_sync: u32) -> bool8
+        terminates by remaining
+        reaches none
+    {
+        transition (console.cpu.pc == 0x8003_0000u32) || (remaining == 0u64) || console.has_fatal_fault {
+            true -> console.cpu.pc == 0x8003_0000u32,
+            false -> step_one_boot(console, remaining, since_sync)
+        }
+    }
+
+    machine step_one_boot(console: @mutable Ps1Console<'mem>, remaining: u64, since_sync: u32) -> bool8
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let irqs: |pins|::InterruptLines = |interrupts|::interrupt_lines(@console.board.interrupts);
+        let stopped: bool8 = |r3000a|::step_r3000a_fast::<|memory_map|::Ps1Board<'mem>, |memory_map|::Ps1HardwareBus<'mem>, |gte|::GteState, |gte|::Ps1GteCop2>(
+            @mutable console.cpu,
+            @mutable console.board,
+            @mutable console.gte,
+            irqs
+        );
+        let next_ctr: u32 = since_sync +% 1u32;
+        let do_sync: bool8 = (next_ctr >= 256u32) || (console.board.dma_cycles_accumulated > 0u64);
+        match do_sync {
+            true -> sync_peripherals(console),
+            false -> {}
+        };
+        let reset_ctr: u32 = match do_sync { true -> 0u32, false -> next_ctr };
+        transition stopped {
+            true -> false,
+            false -> step_until_shell(console, remaining - 1u64, reset_ctr)
+        }
+    }
+}
+
+// Catch up GPU, Timers, CD-ROM, SPU, and SIO0 to `console.cpu.total_cycles`.
+machine sync_peripherals<'mem>(
+    console: @mutable Ps1Console<'mem>
+)
+    reaches none
+{
+    let dma_cycles: u64 = console.board.dma_cycles_accumulated;
+    console.board.dma_cycles_accumulated = 0u64;
+    console.cpu.total_cycles = console.cpu.total_cycles +% dma_cycles;
+
+    let target: u64 = console.cpu.total_cycles;
+    _ = |gpu|::sync_gpu(@mutable console.board.gpu, target, @mutable console.board.interrupts, @mutable console.board.timers);
+    |timers|::sync_timers(@mutable console.board.timers, target, @mutable console.board.interrupts);
+    |cdrom|::sync_cdrom(@mutable console.board.cdrom, target, console.board.memory.disc_image[..], @mutable console.board.interrupts);
+    match console.board.cdrom.xa_pending_decode {
+        true -> {
+            console.board.cdrom.xa_pending_decode = false;
+            |spu|::decode_xa_adpcm_sector(@mutable console.board.spu, console.board.memory.disc_image[..], console.board.cdrom.xa_pending_lba);
+        },
+        false -> {}
+    };
+    match console.board.cdrom.cdda_pending_decode {
+        true -> {
+            console.board.cdrom.cdda_pending_decode = false;
+            |spu|::decode_cdda_sector(@mutable console.board.spu, console.board.memory.disc_image[..], console.board.cdrom.cdda_pending_lba);
+        },
+        false -> {}
+    };
+    |spu|::sync_spu(@mutable console.board.spu, target, @mutable console.board.memory.spu_ram[..], @mutable console.board.memory.audio_ring[..], @mutable console.board.audio_cursor, @mutable console.board.interrupts);
+    |memory_map|::sync_board_dma_spu(@mutable console.board, target);
+    |sio0|::sync_sio0(@mutable console.board.sio0, target, @mutable console.board.interrupts);
+}
+
+// Execute one R3000A instruction and catch up motherboard peripherals.
+public machine step_ps1_instruction<'mem>(
+    console: @mutable Ps1Console<'mem>
+) -> |fault|::StepDisposition
+    reaches none
+{
+    process_due_console_events(console, 16u64);
+    observe_bios_tty(console);
+    let hle_handled: bool8 = |bios_hle|::try_handle_hle_trap(@mutable console.hle, @mutable console.cpu, @mutable console.board);
+    let irqs: |pins|::InterruptLines = |interrupts|::interrupt_lines(@console.board.interrupts);
+    let disp: |fault|::StepDisposition = match hle_handled {
+        true -> |fault|::StepDisposition::Completed,
+        false -> |r3000a|::step_r3000a::<|memory_map|::Ps1Board<'mem>, |memory_map|::Ps1HardwareBus<'mem>, |gte|::GteState, |gte|::Ps1GteCop2>(
+            @mutable console.cpu,
+            @mutable console.board,
+            @mutable console.gte,
+            irqs
+        )
+    };
+    sync_peripherals(console);
+
+    // Check for fatal DMA descriptor cycle loops reported by GPU OT DMA.
+    transition console.board.dma.descriptor_cycle_fault {
+        true -> handle_dma_cycle_fault(console),
+        false -> inspect_disp(console, disp)
+    }
+
+    machine handle_dma_cycle_fault(console: @mutable Ps1Console<'mem>) -> |fault|::StepDisposition reaches none {
+        console.board.dma.descriptor_cycle_fault = false;
+        let info: |fault|::GuestHardwareFault = |fault|::make_fatal_fault(
+            console.cpu.total_cycles,
+            console.console_index,
+            |fault|::FaultDomain::DmaController,
+            |fault|::HardwareFaultKind::DmaDescriptorCycle,
+            console.cpu.pc,
+            console.board.dma.channels[2u64].madr,
+            console.cpu.cop0_sr,
+            0u32
+        );
+        console.last_fault = info;
+        let halt: bool8 = |fault|::should_halt_session(console.cpu.fault_policy, |fault|::FaultSeverity::FatalSiliconCrash);
+        transition halt {
+            true -> halt_dma_crash(console, info),
+            false -> |fault|::StepDisposition::Completed
+        }
+
+        machine halt_dma_crash(console: @mutable Ps1Console<'mem>, info: |fault|::GuestHardwareFault) -> |fault|::StepDisposition reaches none {
+            console.cpu.halted = true;
+            console.has_fatal_fault = true;
+            |fault|::StepDisposition::GuestHardwareCrash { fault: info }
+        }
+    }
+
+    machine inspect_disp(console: @mutable Ps1Console<'mem>, disp: |fault|::StepDisposition) -> |fault|::StepDisposition reaches none {
+        transition disp {
+            |fault|::StepDisposition::GuestHardwareCrash { fault } -> record_crash(console, fault),
+            other -> other
+        }
+
+        machine record_crash(console: @mutable Ps1Console<'mem>, fault: |fault|::GuestHardwareFault) -> |fault|::StepDisposition reaches none {
+            console.last_fault = fault;
+            console.has_fatal_fault = true;
+            |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
+        }
+    }
+}
+
+// Compute exact next master cycle where any hardware peripheral or scheduled
+// EventWheel entry can raise an interrupt or alter CPU-visible state.
+machine next_hardware_horizon<'mem>(
+    console: @Ps1Console<'mem>,
+    target_cycle: u64
+) -> u64
+    reaches none
+{
+    let h0: u64 = match console.event_wheel.count > 0u64 {
+        true -> |event_wheel|::next_horizon::<64u64>(@console.event_wheel, target_cycle),
+        false -> target_cycle
+    };
+    let h_gpu: u64 = |gpu|::next_gpu_event_cycle(@console.board.gpu, @console.board.timers);
+    let h1: u64 = match h_gpu < h0 { true -> h_gpu, false -> h0 };
+    let h_tmr: u64 = |timers|::next_timer_event_cycle(@console.board.timers);
+    let h2: u64 = match h_tmr < h1 { true -> h_tmr, false -> h1 };
+    let h_cd: u64 = |cdrom|::next_cdrom_event_cycle(@console.board.cdrom);
+    let h3: u64 = match h_cd < h2 { true -> h_cd, false -> h2 };
+    let h_sio: u64 = |sio0|::next_sio0_event_cycle(@console.board.sio0);
+    let h4: u64 = match h_sio < h3 { true -> h_sio, false -> h3 };
+    let spu_irq9_en: bool8 = (console.board.spu.spucnt & 0x0040u16) != 0u16;
+    let h_spu: u64 = match spu_irq9_en {
+        true -> console.board.spu.last_sync_cycle +% |spu|::SPU_CYCLES_PER_SAMPLE,
+        false -> h4
+    };
+    let h5: u64 = match h_spu < h4 { true -> h_spu, false -> h4 };
+    let h_spudma: u64 = match console.board.dma.spu_dma_active {
+        true -> match console.board.dma.spu_dma_next_cycle > 0u64 {
+            true -> console.board.dma.spu_dma_next_cycle,
+            false -> console.cpu.total_cycles +% 1u64
+        },
+        false -> h5
+    };
+    let h6: u64 = match h_spudma < h5 { true -> h_spudma, false -> h5 };
+    transition h6 <= console.cpu.total_cycles {
+        true -> console.cpu.total_cycles +% 1u64,
+        false -> h6
+    }
+}
+
+// Fast peripheral sync for mid-frame horizon wakes: defers SPU audio mixing until
+// frame-end, SPU IRQ9, XA/CD-DA decode, or SPU MMIO/DMA4 access (100% bit-exact!).
+machine sync_horizon_peripherals<'mem>(
+    console: @mutable Ps1Console<'mem>
+)
+    reaches none
+{
+    let dma_cycles: u64 = console.board.dma_cycles_accumulated;
+    console.board.dma_cycles_accumulated = 0u64;
+    console.cpu.total_cycles = console.cpu.total_cycles +% dma_cycles;
+
+    let target: u64 = console.cpu.total_cycles;
+    _ = |gpu|::sync_gpu(@mutable console.board.gpu, target, @mutable console.board.interrupts, @mutable console.board.timers);
+    |timers|::sync_timers(@mutable console.board.timers, target, @mutable console.board.interrupts);
+    |cdrom|::sync_cdrom(@mutable console.board.cdrom, target, console.board.memory.disc_image[..], @mutable console.board.interrupts);
+    match console.board.cdrom.xa_pending_decode {
+        true -> {
+            console.board.cdrom.xa_pending_decode = false;
+            |spu|::decode_xa_adpcm_sector(@mutable console.board.spu, console.board.memory.disc_image[..], console.board.cdrom.xa_pending_lba);
+        },
+        false -> {}
+    };
+    match console.board.cdrom.cdda_pending_decode {
+        true -> {
+            console.board.cdrom.cdda_pending_decode = false;
+            |spu|::decode_cdda_sector(@mutable console.board.spu, console.board.memory.disc_image[..], console.board.cdrom.cdda_pending_lba);
+        },
+        false -> {}
+    };
+    let need_spu_now: bool8 = (console.board.spu.spucnt & 0x0040u16) != 0u16;
+    match need_spu_now {
+        true -> {
+            |spu|::sync_spu(@mutable console.board.spu, target, @mutable console.board.memory.spu_ram[..], @mutable console.board.memory.audio_ring[..], @mutable console.board.audio_cursor, @mutable console.board.interrupts);
+        },
+        false -> {}
+    };
+    match console.board.dma.spu_dma_active {
+        true -> |memory_map|::sync_board_dma_spu(@mutable console.board, target),
+        false -> {}
+    };
+    |sio0|::sync_sio0(@mutable console.board.sio0, target, @mutable console.board.interrupts);
+}
+
+// Run the PS1 console for `cycle_budget` master cycles using exact next-event
+// horizon scheduling (GPU VBlank/HBlank, Timers, CD-ROM, SIO0, SPU IRQ9, EventWheel)
+// and zero-copy chained Tier 1 execution with provably bit-exact idle-poll fast-forward.
+public machine run_ps1_cycles<'mem>(
+    console: @mutable Ps1Console<'mem>,
+    cycle_budget: u64,
+    max_steps: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let target_cycle: u64 = console.cpu.total_cycles +% cycle_budget;
+    console.board.horizon_dirty = true;
+    run_loop(console, target_cycle, max_steps, 0u64)
+
+    machine run_loop(
+        console: @mutable Ps1Console<'mem>,
+        target_cycle: u64,
+        remaining_steps: u64,
+        cached_horizon: u64
+    ) -> |fault|::StepDisposition
+        terminates by remaining_steps
+        reaches none
+    {
+        transition (remaining_steps == 0u64) || (console.cpu.total_cycles >= target_cycle) {
+            true -> finish_batch(console),
+            false -> step_fast(console, target_cycle, remaining_steps, cached_horizon)
+        }
+    }
+
+    machine finish_batch(console: @mutable Ps1Console<'mem>) -> |fault|::StepDisposition reaches none {
+        process_due_console_events(console, 16u64);
+        sync_peripherals(console);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine step_fast(
+        console: @mutable Ps1Console<'mem>,
+        target_cycle: u64,
+        remaining_steps: u64,
+        cached_horizon: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let has_ev: bool8 = console.event_wheel.count > 0u64;
+        let due_event: bool8 = match has_ev {
+            true -> console.cpu.total_cycles >= |event_wheel|::next_horizon::<64u64>(@console.event_wheel, target_cycle),
+            false -> false
+        };
+        match due_event {
+            true -> {
+                process_due_console_events(console, 16u64);
+                console.board.horizon_dirty = true;
+            },
+            false -> {}
+        };
+        // Fast guard: all BIOS TTY & HLE kernel vectors live in page 0 (`0x0000_0000..0x0000_00FF`).
+        let in_kernel_page: bool8 = (console.cpu.pc & 0x1FFF_FF00u32) == 0u32;
+        let hle_handled: bool8 = match in_kernel_page {
+            true -> {
+                observe_bios_tty(console);
+                |bios_hle|::try_handle_hle_trap(@mutable console.hle, @mutable console.cpu, @mutable console.board)
+            },
+            false -> false
+        };
+        let irqs: |pins|::InterruptLines = |interrupts|::interrupt_lines(@console.board.interrupts);
+        let need_recompute: bool8 = (cached_horizon == 0u64) || console.board.horizon_dirty || (console.cpu.total_cycles >= cached_horizon);
+        let horizon: u64 = match need_recompute {
+            true -> {
+                console.board.horizon_dirty = false;
+                next_hardware_horizon(console, target_cycle)
+            },
+            false -> cached_horizon
+        };
+        let step_budget: u64 = match remaining_steps > 65536u64 { true -> 65536u64, false -> remaining_steps };
+        let tier1_ops: u64 = match !hle_handled && console.tier1_enabled && (step_budget >= 1u64) {
+            true -> try_run_tier1_chain(console, irqs, horizon, step_budget),
+            false -> 0u64
+        };
+        let need_tier0: bool8 = !hle_handled && (tier1_ops == 0u64);
+        match need_tier0 {
+            true -> { console.tier0_ops_executed = console.tier0_ops_executed +% 1u64; },
+            false -> {}
+        };
+        let stopped: bool8 = match !need_tier0 {
+            true -> false,
+            false -> |r3000a|::step_r3000a_fast::<|memory_map|::Ps1Board<'mem>, |memory_map|::Ps1HardwareBus<'mem>, |gte|::GteState, |gte|::Ps1GteCop2>(
+                @mutable console.cpu,
+                @mutable console.board,
+                @mutable console.gte,
+                irqs
+            )
+        };
+
+        let ops_adv_u64: u64 = match tier1_ops > 0u64 {
+            true -> tier1_ops,
+            false -> 1u64
+        };
+        let hit_horizon: bool8 = console.cpu.total_cycles >= horizon;
+        let should_sync: bool8 = hit_horizon || (console.board.dma_cycles_accumulated > 0u64) || due_event || console.board.sio0.just_armed;
+        match should_sync {
+            true -> {
+                sync_horizon_peripherals(console);
+                console.board.horizon_dirty = true;
+            },
+            false -> {}
+        };
+        let next_rem: u64 = match ops_adv_u64 <= remaining_steps { true -> remaining_steps - ops_adv_u64, false -> 0u64 };
+        let next_h: u64 = match should_sync || console.board.horizon_dirty { true -> 0u64, false -> horizon };
+
+        transition stopped {
+            false -> run_loop(console, target_cycle, next_rem, next_h),
+            true -> finish_early(console)
+        }
+
+        // Chain consecutive SMC-guarded full-block Tier 1 MIPS basic blocks in one
+        // zero-copy scalar loop (`execute_mips_full_chain`), lifting on miss and re-entering!
+        machine try_run_tier1_chain(
+            console: @mutable Ps1Console<'mem>,
+            irqs: |pins|::InterruptLines,
+            target_cycle: u64,
+            ops_budget: u64
+        ) -> u64
+            reaches none
+        {
+            let cpu_ok: bool8 = !console.cpu.halted && !console.cpu.in_delay_slot
+                && !|mips_regs|::is_cache_isolated(@console.cpu);
+            let ip2: u32 = match irqs.irq_asserted { true -> |mips_regs|::CAUSE_IP2, false -> 0u32 };
+            let pending_ip: u32 = (console.cpu.cop0_cause & |mips_regs|::CAUSE_IP_SW_MASK) | ip2;
+            let irq_pending: bool8 = ((console.cpu.cop0_sr & |mips_regs|::SR_IEC) != 0u32)
+                && ((pending_ip & console.cpu.cop0_sr & |mips_regs|::SR_IM_MASK) != 0u32);
+            transition cpu_ok && !irq_pending {
+                false -> 0u64,
+                true -> run_chain_or_lift(console, target_cycle, ops_budget, 0u64, 8u64)
+            }
+        }
+
+        // Build exact read-only MMIO snapshot valid from `console.cpu.total_cycles`
+        // up to the next scanline/VBlank/horizon deadline (100% bit-exact with Tier 0!).
+        machine build_mmio_snapshot(console: @Ps1Console<'mem>) -> |mips_fast|::FastMmioSnapshot reaches none {
+            let now: u64 = console.cpu.total_cycles;
+            let pal: bool8 = |gpu|::is_pal_mode(@console.board.gpu);
+            let cyc_per_line: u64 = match pal { true -> |gpu|::PAL_CYCLES_PER_SCANLINE, false -> |gpu|::NTSC_CYCLES_PER_SCANLINE };
+            let total_lines: u32 = match pal { true -> |gpu|::PAL_SCANLINES_PER_FRAME, false -> |gpu|::NTSC_SCANLINES_PER_FRAME };
+            let vblank_line: u32 = match pal { true -> |gpu|::PAL_VBLANK_START_LINE, false -> |gpu|::NTSC_VBLANK_START_LINE };
+            let elapsed: u64 = match now >= console.board.gpu.last_sync_cycle { true -> now - console.board.gpu.last_sync_cycle, false -> 0u64 };
+            let total_cyc: u64 = console.board.gpu.scanline_cycle_accum +% elapsed;
+            let lines: u64 = total_cyc / cyc_per_line;
+            let rem_accum: u64 = total_cyc % cyc_per_line;
+            let cur_l: u32 = console.board.gpu.current_scanline;
+            let eff_l: u32 = cur_l +% ((lines & 0xFFFFu64) as u32);
+            let same_phase: bool8 = (lines < (total_lines as u64))
+                && (eff_l < total_lines)
+                && ((cur_l < vblank_line) == (eff_l < vblank_line));
+            let vres480_i: bool8 = (console.board.gpu.display_mode & 0x24u8) == 0x24u8;
+            let active_odd: bool8 = match vres480_i {
+                true -> console.board.gpu.interlace_odd_field,
+                false -> (eff_l & 1u32) != 0u32
+            };
+            let bit31: bool8 = (eff_l < vblank_line) && active_odd;
+            let gs_base: u32 = |gpu|::read_gpustat(@console.board.gpu) & 0x7FFF_FFFFu32;
+            let gs_val: u32 = match bit31 { true -> gs_base | 0x8000_0000u32, false -> gs_base };
+            let gs_lines: u64 = match eff_l >= vblank_line {
+                true -> (total_lines -| eff_l) as u64,
+                false -> match vres480_i {
+                    true -> (vblank_line -| eff_l) as u64,
+                    false -> 1u64
+                }
+            };
+            let gs_raw_rem: u64 = gs_lines *% cyc_per_line;
+            let gs_budget: u64 = match same_phase && (gs_raw_rem > rem_accum) {
+                true -> gs_raw_rem - rem_accum,
+                false -> 0u64
+            };
+
+            // HBlank-clocked Timer 1 counter (`0x1F80_1110`): exact when synced with GPU & no wrap/IRQ!
+            let t1_mode: u16 = console.board.timers.channels[1u64].mode;
+            let t1_src: u16 = (t1_mode >>% 8u16) & 3u16;
+            let t1_hblank: bool8 = ((t1_src == 1u16) || (t1_src == 3u16))
+                && !console.board.timers.channels[1u64].paused
+                && ((t1_mode & 0x0001u16) == 0u16)
+                && (console.board.timers.last_sync_cycle == console.board.gpu.last_sync_cycle);
+            let t1_reset_tgt: bool8 = (t1_mode & 0x0008u16) != 0u16;
+            let t1_tgt: u64 = console.board.timers.channels[1u64].target as u64;
+            let t1_period: u64 = match t1_reset_tgt {
+                true -> match t1_tgt < 0xFFFFu64 { true -> t1_tgt +% 1u64, false -> 0x1_0000u64 },
+                false -> 0x1_0000u64
+            };
+            let t1_new: u64 = (console.board.timers.channels[1u64].counter as u64) +% lines;
+            let t1_safe: bool8 = same_phase && t1_hblank && (t1_new < t1_period) && (t1_new < 0xFFFFu64) && (cyc_per_line > rem_accum);
+            let t1_budget: u64 = match t1_safe { true -> cyc_per_line - rem_accum, false -> 0u64 };
+
+            |mips_fast|::FastMmioSnapshot {
+                gpustat: gs_val,
+                gpustat_budget: gs_budget,
+                i_stat: |interrupts|::read_i_stat(@console.board.interrupts),
+                i_mask: |interrupts|::read_i_mask(@console.board.interrupts),
+                t1_counter: (t1_new & 0xFFFFu64) as u32,
+                t1_budget: t1_budget,
+                dma_valid: !console.board.dma.spu_dma_active,
+                d2_chcr: console.board.dma.channels[2u64].chcr,
+                d3_chcr: console.board.dma.channels[3u64].chcr,
+                d4_chcr: console.board.dma.channels[4u64].chcr,
+                d6_chcr: console.board.dma.channels[6u64].chcr,
+                dpcr: console.board.dma.dpcr,
+                dicr: |dma|::read_dma_reg_subword(@console.board.dma, 0x74u32, 4u32)
+            }
+        }
+
+        machine run_chain_or_lift(
+            console: @mutable Ps1Console<'mem>,
+            target_cycle: u64,
+            ops_budget: u64,
+            ops_done: u64,
+            lift_retries: u64
+        ) -> u64
+            terminates by lift_retries
+            reaches none
+        {
+            let mmio_snap: |mips_fast|::FastMmioSnapshot = build_mmio_snapshot(console);
+            let res: |mips_fast|::FastChainResult = |mips_fast|::execute_mips_fast_chain_slice::<8192u64, 65536u64, 512u64, |gte|::GteState, |gte|::Ps1GteCop2>(
+                console.board.memory.tier1_cache[..],
+                @mutable console.board.code_pages,
+                @mutable console.cpu,
+                @mutable console.gte,
+                @mutable console.board.memory.main_ram[..],
+                @mutable console.board.memory.scratchpad[..],
+                console.board.memory.bios[..],
+                mmio_snap,
+                target_cycle,
+                ops_budget,
+                !console.hle.enabled
+            );
+            console.tier1_blocks_executed = console.tier1_blocks_executed +% res.blocks_executed;
+            console.tier1_ops_executed = console.tier1_ops_executed +% res.ops_executed;
+            console.tier1_ff_cycles = console.tier1_ff_cycles +% res.ff_cycles;
+            console.tier1_chain_calls = console.tier1_chain_calls +% 1u64;
+            let total_done: u64 = ops_done +% res.ops_executed;
+            let rem_budget: u64 = match res.ops_executed <= ops_budget { true -> ops_budget - res.ops_executed, false -> 0u64 };
+            let can_lift: bool8 = res.need_lift && (rem_budget > 0u64) && (lift_retries > 0u64);
+            transition can_lift {
+                false -> total_done,
+                true -> lift_then_resume(console, target_cycle, rem_budget, total_done, lift_retries - 1u64)
+            }
+        }
+
+        machine lift_then_resume(
+            console: @mutable Ps1Console<'mem>,
+            target_cycle: u64,
+            ops_budget: u64,
+            ops_done: u64,
+            next_retries: u64
+        ) -> u64
+            terminates by next_retries
+            reaches none
+        {
+            let pc: u32 = console.cpu.pc;
+            let lift: |mips_fast|::FastLiftResult = |mips_fast|::lift_mips_fast_block_slice::<8192u64, 65536u64, 512u64>(
+                @mutable console.board.memory.tier1_cache[..],
+                @mutable console.board.code_pages,
+                console.board.memory.main_ram[..],
+                console.board.memory.bios[..],
+                pc,
+                !console.hle.enabled
+            );
+            transition lift {
+                |mips_fast|::FastLiftResult::Lifted { .. } -> run_chain_or_lift(console, target_cycle, ops_budget, ops_done, next_retries),
+                |mips_fast|::FastLiftResult::CacheFull -> flush_and_resume(console, target_cycle, ops_budget, ops_done, next_retries),
+                |mips_fast|::FastLiftResult::Empty -> ops_done
+            }
+        }
+
+        machine flush_and_resume(
+            console: @mutable Ps1Console<'mem>,
+            target_cycle: u64,
+            ops_budget: u64,
+            ops_done: u64,
+            next_retries: u64
+        ) -> u64
+            terminates by next_retries
+            reaches none
+        {
+            |mips_fast|::flush_mips_fast_cache_slice::<8192u64, 65536u64>(@mutable console.board.memory.tier1_cache[..]);
+            |code_gen|::invalidate_all_code_pages::<512u64>(@mutable console.board.code_pages);
+            ops_done
+        }
+
+        machine finish_early(console: @mutable Ps1Console<'mem>) -> |fault|::StepDisposition reaches none {
+            sync_peripherals(console);
+            let disp: |fault|::StepDisposition = |r3000a|::cpu_stopped_disposition(@console.cpu);
+            match console.cpu.has_fatal_fault {
+                true -> {
+                    console.last_fault = console.cpu.last_fault;
+                    console.has_fatal_fault = true;
+                },
+                false -> {}
+            };
+            disp
+        }
+    }
+}
+
+// Run one complete video frame (564,661 cycles NTSC 60 Hz or 678,240 cycles PAL 50 Hz).
+public machine run_ps1_frame<'mem>(
+    console: @mutable Ps1Console<'mem>
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let cyc: u64 = |gpu|::cycles_per_frame(@console.board.gpu);
+    run_ps1_cycles(console, cyc, cyc)
+}

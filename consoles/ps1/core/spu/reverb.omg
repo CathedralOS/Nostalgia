@@ -1,0 +1,415 @@
+// PlayStation 1 SPU Hardware Reverb Processor (`0x1F801DC0..0x1F801DFF`, `reaches none`).
+//
+// Implements the authentic 32-register PS1 SPU reverb DSP operating at 22,050 Hz
+// directly inside the circular SPU RAM work area `[mBASE*8 .. 0x7FFFF]`:
+//   - Same-side reflections (`mLSAME` / `mRSAME` with `vIIR` / `vWALL`)
+//   - Different-side cross reflections (`mLDIFF` / `mRDIFF`)
+//   - 4-tap Comb Filter early echo (`mLCOMB1..4` / `mRCOMB1..4` with `vCOMB1..4`)
+//   - 2-stage All-Pass Filter diffusion (`mLAPF1..2` / `mRAPF1..2` with `dAPF1..2`, `vAPF1..2`)
+//   - Authentic `SPUCNT.bit7` Reverb Master Enable gating SPU RAM writes while still outputting wet audio.
+//   - Hardware Voice & Main Volume Sweep envelope helper (linear/exponential inc/dec).
+
+use bits.omg;
+
+public data SpuReverbState [copy] {
+    regs: [u16; 32];       // 0x1F801DC0..0x1F801DFF (32 halfword registers)
+    buffer_offset: u32;    // Current byte offset inside circular reverb work area
+    sample_toggle: bool8;  // Toggles at 44.1 kHz -> runs DSP at 22.05 kHz
+    prev_in_l: i32;        // Previous 44.1 kHz reverb input L (2-tap box anti-alias filter)
+    prev_in_r: i32;        // Previous 44.1 kHz reverb input R
+    out_l: i16;            // Current wet reverb output L
+    out_r: i16;            // Current wet reverb output R
+}
+
+public data SpuVolumeSweep [copy] {
+    raw_reg: u16;          // Written 16-bit volume register (bit 15 = sweep mode)
+    current: i16;          // Current effective signed 16-bit volume (-0x8000..+0x7FFF)
+    counter: u32;          // Countdown ticks until next sweep step
+}
+
+public machine create_reverb_state(
+) -> SpuReverbState
+    reaches none
+{
+    SpuReverbState {
+        buffer_offset: 0u32,
+        sample_toggle: false,
+        prev_in_l: 0,
+        prev_in_r: 0,
+        out_l: 0,
+        out_r: 0,
+        ..
+    }
+}
+
+public machine create_volume_sweep(
+) -> SpuVolumeSweep
+    reaches none
+{
+    SpuVolumeSweep {
+        raw_reg: 0u16,
+        current: 0,
+        counter: 0u32
+    }
+}
+
+// Write a 16-bit SPU voice/main volume register:
+//   - bit 15 == 0: immediate signed 15-bit volume (`(val << 1)` as i16)
+//   - bit 15 == 1: hardware sweep mode (preserves `current` and resets step countdown)
+public machine write_volume_sweep(
+    sw: @mutable SpuVolumeSweep,
+    value: u16
+)
+    reaches none
+{
+    sw.raw_reg = value;
+    let is_sweep: bool8 = (value & 0x8000u16) != 0u16;
+    match is_sweep {
+        false -> {
+            // 15-bit signed immediate volume shifted left by 1 into full 16-bit signed range.
+            sw.current = |bits|::u16_to_i16(value <<% 1u16);
+            sw.counter = 0u32;
+        },
+        true -> {
+            sw.counter = 0u32;
+        }
+    };
+}
+
+// Step a hardware volume sweep by one 44.1 kHz SPU sample tick.
+public machine step_volume_sweep(
+    sw: @mutable SpuVolumeSweep
+)
+    reaches none
+{
+    let is_sweep: bool8 = (sw.raw_reg & 0x8000u16) != 0u16;
+    transition is_sweep {
+        false -> {},
+        true -> advance_sweep(sw)
+    }
+
+    machine advance_sweep(sw: @mutable SpuVolumeSweep) reaches none {
+        let reg: u16 = sw.raw_reg;
+        let exp_mode: bool8 = (reg & 0x4000u16) != 0u16;
+        let decreasing: bool8 = (reg & 0x2000u16) != 0u16;
+        let shift: u32 = ((reg >>% 2u16) & 0x1Fu16) as u32;
+        let step_bits: i32 = (reg & 3u16) as i32;
+        let raw_step: i32 = match decreasing {
+            true -> -8 +% step_bits,
+            false -> 7 -% step_bits
+        };
+        let cur: i32 = sw.current as i32;
+        let base_cycles: u32 = match shift > 11u32 {
+            true -> 1u32 <<% (shift - 11u32),
+            false -> 1u32
+        };
+        let eff_cycles: u32 = match exp_mode && !decreasing && (cur > 0x6000) {
+            true -> base_cycles *% 4u32,
+            false -> base_cycles
+        };
+        let scaled_step: i32 = match shift < 11u32 {
+            true -> raw_step <<% ((11u32 - shift) as i32),
+            false -> raw_step
+        };
+        let delta: i32 = match exp_mode && decreasing {
+            true -> (scaled_step *% cur) >> 15,
+            false -> scaled_step
+        };
+
+        match sw.counter > 0u32 {
+            true -> { sw.counter = sw.counter - 1u32; },
+            false -> {
+                sw.counter = match eff_cycles > 0u32 { true -> eff_cycles - 1u32, false -> 0u32 };
+                let eff_d: i32 = match (delta == 0) && decreasing && (cur > 0) { true -> -1, false -> delta };
+                let next_v: i32 = cur +% eff_d;
+                let clamped: i32 = match {
+                    next_v < 0 -> 0,
+                    next_v > 0x7FFF -> 0x7FFF,
+                    _ -> next_v
+                };
+                sw.current = clamped as i16;
+            }
+        };
+    }
+}
+
+public machine read_reverb_reg(
+    rev: @SpuReverbState,
+    index: u64
+) -> u16
+    reaches none
+{
+    transition index < 32u64 {
+        true -> load_reg(rev, index),
+        false -> 0u16
+    }
+
+    machine load_reg(rev: @SpuReverbState, idx: u64) -> u16
+        requires idx < 32u64
+        reaches none
+    {
+        rev.regs[idx]
+    }
+}
+
+public machine write_reverb_reg(
+    rev: @mutable SpuReverbState,
+    index: u64,
+    value: u16
+)
+    reaches none
+{
+    transition index < 32u64 {
+        true -> store_reg(rev, index, value),
+        false -> {}
+    }
+
+    machine store_reg(rev: @mutable SpuReverbState, idx: u64, value: u16)
+        requires idx < 32u64
+        reaches none
+    {
+        rev.regs[idx] = value;
+    }
+}
+
+public machine reset_reverb_cursor(
+    rev: @mutable SpuReverbState
+)
+    reaches none
+{
+    rev.buffer_offset = 0u32;
+}
+
+machine clamp16(v: i64) -> i16 reaches none {
+    transition {
+        v < -32768 -> -32768,
+        v > 32767 -> 32767,
+        _ -> v as i16
+    }
+}
+
+machine reg_i64(rev: @SpuReverbState, idx: u64) -> i64
+    requires idx < 32u64
+    reaches none
+{
+    |bits|::u16_to_i16(rev.regs[idx]) as i64
+}
+
+machine reg_addr_bytes(rev: @SpuReverbState, idx: u64) -> u32
+    requires idx < 32u64
+    reaches none
+{
+    (rev.regs[idx] as u32) *% 8u32
+}
+
+// Compute circular byte address inside `[base_byte .. 0x80000)` aligned to 2 bytes.
+machine wrap_reverb_addr(
+    base_byte: u32,
+    area_size: u32,
+    cur_off: u32,
+    rel_bytes: u32
+) -> u64
+    requires area_size >= 2u32
+    reaches none
+{
+    let wrapped: u32 = ((cur_off +% rel_bytes) % area_size) & 0xFFFF_FFFEu32;
+    ((base_byte +% wrapped) & 0x0007_FFFEu32) as u64
+}
+
+machine read_spu_i16(
+    spu_ram: @[u8],
+    addr: u64
+) -> i64
+    reaches none
+{
+    transition (spu_ram.length >= 2u64) && (addr <= spu_ram.length - 2u64) {
+        true -> load_i16(spu_ram, addr),
+        false -> 0
+    }
+
+    machine load_i16(ram: @[u8], off: u64) -> i64
+        requires ram.length >= 2u64 && off <= ram.length - 2u64
+        reaches none
+    {
+        let u: u16 = (ram[off] as u16) | ((ram[off + 1u64] as u16) <<% 8u16);
+        |bits|::u16_to_i16(u) as i64
+    }
+}
+
+machine write_spu_i16(
+    spu_ram: @mutable [u8],
+    addr: u64,
+    val: i16,
+    write_en: bool8
+)
+    reaches none
+{
+    transition write_en && (spu_ram.length >= 2u64) && (addr <= spu_ram.length - 2u64) {
+        true -> store_i16(spu_ram, addr, val),
+        false -> {}
+    }
+
+    machine store_i16(ram: @mutable [u8], off: u64, val: i16)
+        requires ram.length >= 2u64 && off <= ram.length - 2u64
+        reaches none
+    {
+        let u: u16 = |bits|::i16_to_u16(val);
+        ram[off] = (u & 0xFFu16) as u8;
+        ram[off + 1u64] = ((u >>% 8u16) & 0xFFu16) as u8;
+    }
+}
+
+// Process one 44.1 kHz sample pair through the PS1 22.05 kHz hardware reverb DSP.
+// Reads & writes SPU RAM work area starting at `reverb_work_addr * 8` up to `0x7FFFF`.
+public machine step_reverb_sample(
+    rev: @mutable SpuReverbState,
+    spu_ram: @mutable [u8],
+    reverb_work_addr: u16,
+    write_enable: bool8,
+    in_l: i32,
+    in_r: i32
+)
+    reaches none
+{
+    let run_now: bool8 = rev.sample_toggle;
+    rev.sample_toggle = !run_now;
+    match run_now {
+        false -> {
+            rev.prev_in_l = in_l;
+            rev.prev_in_r = in_r;
+        },
+        true -> run_dsp_22khz(rev, spu_ram, reverb_work_addr, write_enable, (rev.prev_in_l +% in_l) >> 1, (rev.prev_in_r +% in_r) >> 1)
+    };
+
+    machine run_dsp_22khz(
+        rev: @mutable SpuReverbState,
+        spu_ram: @mutable [u8],
+        reverb_work_addr: u16,
+        write_enable: bool8,
+        lin_raw: i32,
+        rin_raw: i32
+    )
+        reaches none
+    {
+        let base_byte: u32 = ((reverb_work_addr as u32) *% 8u32) & 0x0007_FFFEu32;
+        match base_byte < 0x0007_FFFCu32 {
+            false -> {
+                rev.out_l = 0;
+                rev.out_r = 0;
+            },
+            true -> execute_reverb_pipeline(rev, spu_ram, base_byte, 0x0008_0000u32 - base_byte, write_enable, lin_raw, rin_raw)
+        };
+    }
+
+    machine execute_reverb_pipeline(
+        rev: @mutable SpuReverbState,
+        spu_ram: @mutable [u8],
+        base: u32,
+        area: u32,
+        wr: bool8,
+        lin_raw: i32,
+        rin_raw: i32
+    )
+        requires area >= 4u32
+        reaches none
+    {
+        let cur: u32 = rev.buffer_offset % area;
+
+        // Input gain scaling
+        let v_lin: i64 = reg_i64(rev, 30u64);
+        let v_rin: i64 = reg_i64(rev, 31u64);
+        let lin: i64 = ((lin_raw as i64) *% v_lin) >> 15;
+        let rin: i64 = ((rin_raw as i64) *% v_rin) >> 15;
+
+        let v_iir: i64 = reg_i64(rev, 2u64);
+        let v_wall: i64 = reg_i64(rev, 7u64);
+        let v_comb1: i64 = reg_i64(rev, 3u64);
+        let v_comb2: i64 = reg_i64(rev, 4u64);
+        let v_comb3: i64 = reg_i64(rev, 5u64);
+        let v_comb4: i64 = reg_i64(rev, 6u64);
+        let v_apf1: i64 = reg_i64(rev, 8u64);
+        let v_apf2: i64 = reg_i64(rev, 9u64);
+
+        // 1. Same-side reflections: [mLSAME] = (Lin + [dLSAME]*vWALL - [mLSAME-2])*vIIR + [mLSAME-2]
+        let m_lsame: u32 = reg_addr_bytes(rev, 10u64);
+        let m_rsame: u32 = reg_addr_bytes(rev, 11u64);
+        let d_lsame: u32 = reg_addr_bytes(rev, 16u64);
+        let d_rsame: u32 = reg_addr_bytes(rev, 17u64);
+
+        let prev_lsame: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_lsame -% 2u32));
+        let tap_dlsame: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, d_lsame));
+        let new_lsame: i16 = clamp16((((lin +% ((tap_dlsame *% v_wall) >> 15) -% prev_lsame) *% v_iir) >> 15) +% prev_lsame);
+        write_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_lsame), new_lsame, wr);
+
+        let prev_rsame: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_rsame -% 2u32));
+        let tap_drsame: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, d_rsame));
+        let new_rsame: i16 = clamp16((((rin +% ((tap_drsame *% v_wall) >> 15) -% prev_rsame) *% v_iir) >> 15) +% prev_rsame);
+        write_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_rsame), new_rsame, wr);
+
+        // 2. Different-side reflections: [mLDIFF] = (Lin + [dRDIFF]*vWALL - [mLDIFF-2])*vIIR + [mLDIFF-2]
+        let m_ldiff: u32 = reg_addr_bytes(rev, 18u64);
+        let m_rdiff: u32 = reg_addr_bytes(rev, 19u64);
+        let d_ldiff: u32 = reg_addr_bytes(rev, 24u64);
+        let d_rdiff: u32 = reg_addr_bytes(rev, 25u64);
+
+        let prev_ldiff: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_ldiff -% 2u32));
+        let tap_drdiff: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, d_rdiff));
+        let new_ldiff: i16 = clamp16((((lin +% ((tap_drdiff *% v_wall) >> 15) -% prev_ldiff) *% v_iir) >> 15) +% prev_ldiff);
+        write_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_ldiff), new_ldiff, wr);
+
+        let prev_rdiff: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_rdiff -% 2u32));
+        let tap_dldiff: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, d_ldiff));
+        let new_rdiff: i16 = clamp16((((rin +% ((tap_dldiff *% v_wall) >> 15) -% prev_rdiff) *% v_iir) >> 15) +% prev_rdiff);
+        write_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_rdiff), new_rdiff, wr);
+
+        // 3. 4-tap Early Echo Comb Filter
+        let lc1: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, reg_addr_bytes(rev, 12u64)));
+        let lc2: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, reg_addr_bytes(rev, 14u64)));
+        let lc3: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, reg_addr_bytes(rev, 20u64)));
+        let lc4: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, reg_addr_bytes(rev, 22u64)));
+        let out_comb_l: i64 = clamp16(
+            ((v_comb1 *% lc1) >> 15) +% ((v_comb2 *% lc2) >> 15) +% ((v_comb3 *% lc3) >> 15) +% ((v_comb4 *% lc4) >> 15)
+        ) as i64;
+
+        let rc1: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, reg_addr_bytes(rev, 13u64)));
+        let rc2: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, reg_addr_bytes(rev, 15u64)));
+        let rc3: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, reg_addr_bytes(rev, 21u64)));
+        let rc4: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, reg_addr_bytes(rev, 23u64)));
+        let out_comb_r: i64 = clamp16(
+            ((v_comb1 *% rc1) >> 15) +% ((v_comb2 *% rc2) >> 15) +% ((v_comb3 *% rc3) >> 15) +% ((v_comb4 *% rc4) >> 15)
+        ) as i64;
+
+        // 4. All-Pass Filter 1
+        let d_apf1: u32 = reg_addr_bytes(rev, 0u64);
+        let m_lapf1: u32 = reg_addr_bytes(rev, 26u64);
+        let m_rapf1: u32 = reg_addr_bytes(rev, 27u64);
+
+        let tap_lapf1: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_lapf1 -% d_apf1));
+        let acc_lapf1: i16 = clamp16(out_comb_l -% ((v_apf1 *% tap_lapf1) >> 15));
+        write_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_lapf1), acc_lapf1, wr);
+        let out_apf1_l: i64 = clamp16(tap_lapf1 +% (((acc_lapf1 as i64) *% v_apf1) >> 15)) as i64;
+
+        let tap_rapf1: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_rapf1 -% d_apf1));
+        let acc_rapf1: i16 = clamp16(out_comb_r -% ((v_apf1 *% tap_rapf1) >> 15));
+        write_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_rapf1), acc_rapf1, wr);
+        let out_apf1_r: i64 = clamp16(tap_rapf1 +% (((acc_rapf1 as i64) *% v_apf1) >> 15)) as i64;
+
+        // 5. All-Pass Filter 2
+        let d_apf2: u32 = reg_addr_bytes(rev, 1u64);
+        let m_lapf2: u32 = reg_addr_bytes(rev, 28u64);
+        let m_rapf2: u32 = reg_addr_bytes(rev, 29u64);
+
+        let tap_lapf2: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_lapf2 -% d_apf2));
+        let acc_lapf2: i16 = clamp16(out_apf1_l -% ((v_apf2 *% tap_lapf2) >> 15));
+        write_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_lapf2), acc_lapf2, wr);
+        rev.out_l = clamp16(tap_lapf2 +% (((acc_lapf2 as i64) *% v_apf2) >> 15));
+
+        let tap_rapf2: i64 = read_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_rapf2 -% d_apf2));
+        let acc_rapf2: i16 = clamp16(out_apf1_r -% ((v_apf2 *% tap_rapf2) >> 15));
+        write_spu_i16(spu_ram, wrap_reverb_addr(base, area, cur, m_rapf2), acc_rapf2, wr);
+        rev.out_r = clamp16(tap_rapf2 +% (((acc_rapf2 as i64) *% v_apf2) >> 15));
+
+        // Advance circular buffer pointer by 2 bytes (1 halfword @ 22.05 kHz).
+        rev.buffer_offset = (cur +% 2u32) % area;
+    }
+}

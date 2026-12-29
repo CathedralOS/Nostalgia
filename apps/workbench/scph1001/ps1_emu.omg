@@ -1,0 +1,518 @@
+// Live Freestanding `yaroze_core` PlayStation 1 Emulator Bridge for the Fabrica
+// SCPH-1001 Studio Workbench (`reaches none`, zero heap allocation, Wasm32-ready).
+//
+// Supports HTML5 drag-and-drop of:
+//   - Standard PS-X Executables (`"PS-X EXE"` magic: `.exe` / `.psx`)
+//   - Compact PS1 ISO-9660 disc images (`.bin` / `.iso` up to 16 MiB)
+//   - Uncompressed (Store method 0) `.zip` archives wrapping a `.exe` / `.bin` / `.iso`
+//
+// Runs real MIPS R3000A + GTE + GPU + CD-ROM + SPU + Pad emulation via `yaroze_core`
+// and scans out live PS1 VRAM directly into the 3D curved CRT (`160x120` BGR555).
+use {silicon_core}/fault.omg;
+use {silicon_mips}/r3000a.omg;
+use {silicon_mips}/registers.omg as mips_regs;
+use {nostalgia_ps1_core}/bios_hle.omg;
+use {nostalgia_ps1_core}/cdrom.omg;
+use {nostalgia_ps1_core}/console.omg as ps1_console;
+use {nostalgia_ps1_core}/dma.omg;
+use {nostalgia_ps1_core}/gpu.omg;
+use {nostalgia_ps1_core}/gte.omg;
+use {nostalgia_ps1_core}/interrupts.omg;
+use {nostalgia_ps1_core}/mdec.omg;
+use {nostalgia_ps1_core}/memory_map.omg;
+use {nostalgia_ps1_core}/peripherals.omg;
+use {nostalgia_ps1_core}/sio0.omg;
+use {nostalgia_ps1_core}/sio1.omg;
+use {nostalgia_ps1_core}/spu.omg;
+use {nostalgia_ps1_core}/timers.omg;
+use {nostalgia_console_ps1_hardware}/ps1_cables_crt.omg as cc;
+
+// 16 MiB in-memory ROM/disc drop buffer inside Wasm linear memory.
+public const ROM_BUF_CAP: u64 = 16777216u64;
+
+public data EmuBuffers {
+    ps1_ram: |memory_map|::Ps1RamBuffers;
+    rom_buf: [u8; 16777216];
+}
+
+// Lifetime-free register & peripheral snapshot so `Ps1RamBuffers` stays in place
+// with ZERO RAM copying between 60 Hz `tick()` frames!
+public data EmuRegs {
+    valid: bool8;
+    cpu: |mips_regs|::MipsCoreState;
+    gte: |gte|::GteState;
+    interrupts: |interrupts|::Ps1Interrupts;
+    timers: |timers|::Ps1Timers;
+    dma: |dma|::Ps1Dma;
+    gpu: |gpu|::Ps1Gpu;
+    cdrom: |cdrom|::Ps1Cdrom;
+    spu: |spu|::Ps1Spu;
+    mdec: |mdec|::Ps1Mdec;
+    sio0: |sio0|::Ps1Sio0;
+    sio1: |sio1|::Ps1Sio1;
+    hle: |bios_hle|::BiosHleState;
+    mem_ctrl: [u32; 9];
+    ram_size_reg: u32;
+    cache_ctrl: u32;
+    post_reg: u8;
+    audio_cursor: u64;
+}
+
+public data EmuSession {
+    active: bool8;
+    is_exe: bool8;
+    load_failed: bool8;
+    rom_offset: u64;
+    rom_len: u64;
+    frames: u64;
+    pad1_mask: u16;
+    regs: EmuRegs;
+}
+
+public machine create_emu_session(
+) -> EmuSession
+    reaches none
+{
+    EmuSession {
+        active: false,
+        is_exe: false,
+        load_failed: false,
+        rom_offset: 0u64,
+        rom_len: 0u64,
+        frames: 0u64,
+        pad1_mask: 0u16,
+        regs: EmuRegs {
+            valid: false,
+            cpu: |r3000a|::create_r3000a(0u32, |fault|::FaultPolicy::HaltOnFatalCrash),
+            gte: |gte|::create_gte(),
+            interrupts: |interrupts|::create_interrupts(),
+            timers: |timers|::create_timers(),
+            dma: |dma|::create_dma(),
+            gpu: |gpu|::create_gpu(),
+            cdrom: |cdrom|::create_cdrom(),
+            spu: |spu|::create_spu(),
+            mdec: |mdec|::create_mdec(),
+            sio0: |sio0|::create_sio0(),
+            sio1: |sio1|::create_sio1(),
+            hle: |bios_hle|::create_bios_hle(),
+            mem_ctrl: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+            ram_size_reg: 0u32,
+            cache_ctrl: 0u32,
+            post_reg: 0u8,
+            audio_cursor: 0u64
+        }
+    }
+}
+
+machine capture_regs<'mem>(
+    dst: @mutable EmuRegs,
+    ps1: @|ps1_console|::Ps1Console<'mem>
+)
+    reaches none
+{
+    dst.valid = true;
+    dst.cpu = ps1.cpu;
+    dst.gte = ps1.gte;
+    dst.interrupts = ps1.board.interrupts;
+    dst.timers = ps1.board.timers;
+    dst.dma = ps1.board.dma;
+    dst.gpu = ps1.board.gpu;
+    dst.cdrom = ps1.board.cdrom;
+    dst.spu = ps1.board.spu;
+    dst.mdec = ps1.board.mdec;
+    dst.sio0 = ps1.board.sio0;
+    dst.sio1 = ps1.board.sio1;
+    dst.hle = ps1.hle;
+    dst.mem_ctrl = ps1.board.mem_ctrl;
+    dst.ram_size_reg = ps1.board.ram_size_reg;
+    dst.cache_ctrl = ps1.board.cache_ctrl;
+    dst.post_reg = ps1.board.post_reg;
+    dst.audio_cursor = ps1.board.audio_cursor;
+}
+
+machine restore_regs<'mem>(
+    src: @EmuRegs,
+    ps1: @mutable |ps1_console|::Ps1Console<'mem>
+)
+    reaches none
+{
+    ps1.cpu = src.cpu;
+    ps1.gte = src.gte;
+    ps1.board.interrupts = src.interrupts;
+    ps1.board.timers = src.timers;
+    ps1.board.dma = src.dma;
+    ps1.board.gpu = src.gpu;
+    ps1.board.cdrom = src.cdrom;
+    ps1.board.spu = src.spu;
+    ps1.board.mdec = src.mdec;
+    ps1.board.sio0 = src.sio0;
+    ps1.board.sio1 = src.sio1;
+    ps1.hle = src.hle;
+    ps1.board.mem_ctrl = src.mem_ctrl;
+    ps1.board.ram_size_reg = src.ram_size_reg;
+    ps1.board.cache_ctrl = src.cache_ctrl;
+    ps1.board.post_reg = src.post_reg;
+    ps1.board.audio_cursor = src.audio_cursor;
+}
+
+machine byte_at(buf: @[u8], idx: u64) -> u8 reaches none {
+    transition idx < buf.length { true -> buf[idx], false -> 0u8 }
+}
+
+machine read_le16(buf: @[u8], off: u64) -> u64
+    reaches none
+{
+    (byte_at(buf, off) as u64) | ((byte_at(buf, off +| 1u64) as u64) <<% 8u64)
+}
+
+machine read_le32(buf: @[u8], off: u64) -> u64
+    reaches none
+{
+    (byte_at(buf, off) as u64)
+        | ((byte_at(buf, off +| 1u64) as u64) <<% 8u64)
+        | ((byte_at(buf, off +| 2u64) as u64) <<% 16u64)
+        | ((byte_at(buf, off +| 3u64) as u64) <<% 24u64)
+}
+
+machine has_ps_exe_magic(buf: @[u8], off: u64, len: u64) -> bool8
+    reaches none
+{
+    (len >= 2048u64)
+        && (byte_at(buf, off) == 0x50u8) && (byte_at(buf, off +| 1u64) == 0x53u8)
+        && (byte_at(buf, off +| 2u64) == 0x2Du8) && (byte_at(buf, off +| 3u64) == 0x58u8)
+        && (byte_at(buf, off +| 4u64) == 0x20u8) && (byte_at(buf, off +| 5u64) == 0x45u8)
+        && (byte_at(buf, off +| 6u64) == 0x58u8) && (byte_at(buf, off +| 7u64) == 0x45u8)
+}
+
+// Unwrap an uncompressed (Store method 0) `.zip` entry if present; otherwise return `(0, raw_len)`.
+data PayloadSpan [copy] {
+    offset: u64;
+    length: u64;
+}
+
+machine unwrap_stored_zip(buf: @[u8], raw_len: u64) -> PayloadSpan
+    reaches none
+{
+    let clamped: u64 = match raw_len <= buf.length { true -> raw_len, false -> buf.length };
+    let is_zip: bool8 = (clamped >= 30u64) && (buf[0u64] == 0x50u8) && (buf[1u64] == 0x4Bu8) && (buf[2u64] == 0x03u8) && (buf[3u64] == 0x04u8);
+    transition is_zip {
+        false -> PayloadSpan { offset: 0u64, length: clamped },
+        true -> inspect_zip(buf, clamped)
+    }
+
+    machine inspect_zip(b: @[u8], n: u64) -> PayloadSpan
+        requires n >= 30u64 && n <= b.length
+        reaches none
+    {
+        let method: u64 = read_le16(b, 8u64);
+        let comp_sz: u64 = read_le32(b, 18u64);
+        let fname_len: u64 = read_le16(b, 26u64);
+        let extra_len: u64 = read_le16(b, 28u64);
+        let data_off: u64 = 30u64 +| fname_len +| extra_len;
+        let ok: bool8 = (method == 0u64) && (comp_sz >= 2048u64) && (data_off <= n) && (comp_sz <= n - data_off);
+        transition ok {
+            true -> PayloadSpan { offset: data_off, length: comp_sz },
+            false -> PayloadSpan { offset: 0u64, length: n }
+        }
+    }
+}
+
+// Downsample live PS1 GPU VRAM display region into the 160x120 BGR555 CRT texture!
+// PS1 15-bit VRAM is ALREADY native BGR555 (`R=0..4, G=5..9, B=10..14`), matching WebGPU `MAT_SCREEN`!
+public machine scanout_vram_to_crt(
+    gpu: @|gpu|::Ps1Gpu,
+    vram: @[u16],
+    out_bgr555: @mutable [u16]
+)
+    reaches none
+{
+    let ok: bool8 = (vram.length >= 524288u64) && (out_bgr555.length >= |cc|::CRT_SCR_PIXELS);
+    match ok {
+        true -> {
+            let disp_w: u64 = match gpu.display_mode & 0x43u8 {
+                0x00u8 -> 256u64,
+                0x01u8 -> 320u64,
+                0x02u8 -> 512u64,
+                0x03u8 -> 640u64,
+                _ -> 368u64
+            };
+            let is_interlaced_480: bool8 = (gpu.display_mode & 0x24u8) == 0x24u8;
+            let disp_h: u64 = match is_interlaced_480 { true -> 480u64, false -> 240u64 };
+            let is_24bit: bool8 = (gpu.display_mode & 0x10u8) != 0u8;
+            let vx0: u64 = (gpu.display_vram_x as u64) & 1023u64;
+            let vy0: u64 = (gpu.display_vram_y as u64) & 511u64;
+            row_loop(vram, out_bgr555, gpu.display_disabled, is_24bit, vx0, vy0, disp_w, disp_h, 0u64);
+        },
+        false -> {}
+    };
+
+    machine row_loop(
+        vram: @[u16],
+        out: @mutable [u16],
+        disabled: bool8,
+        is_24: bool8,
+        vx0: u64,
+        vy0: u64,
+        dw: u64,
+        dh: u64,
+        y: u64
+    )
+        requires vram.length >= 524288u64 && out.length >= 19200u64 && y <= 120u64
+        terminates by 120u64 - y
+        reaches none
+    {
+        match y < 120u64 {
+            true -> col_loop(vram, out, disabled, is_24, vx0, vy0, dw, dh, y, 0u64),
+            false -> {}
+        };
+        transition y == 120u64 {
+            true -> {},
+            false -> row_loop(vram, out, disabled, is_24, vx0, vy0, dw, dh, y + 1u64)
+        }
+    }
+
+    machine col_loop(
+        vram: @[u16],
+        out: @mutable [u16],
+        disabled: bool8,
+        is_24: bool8,
+        vx0: u64,
+        vy0: u64,
+        dw: u64,
+        dh: u64,
+        y: u64,
+        x: u64
+    )
+        requires vram.length >= 524288u64 && out.length >= 19200u64 && y < 120u64 && x <= 160u64
+        terminates by 160u64 - x
+        reaches none
+    {
+        match x < 160u64 {
+            true -> {
+                let px: u16 = match disabled {
+                    true -> 0u16,
+                    false -> sample_vram_px(vram, is_24, vx0, vy0, dw, dh, x, y)
+                };
+                out[y * 160u64 + x] = px;
+            },
+            false -> {}
+        };
+        transition x == 160u64 {
+            true -> {},
+            false -> col_loop(vram, out, disabled, is_24, vx0, vy0, dw, dh, y, x + 1u64)
+        }
+    }
+
+    machine sample_vram_px(
+        vram: @[u16],
+        is_24: bool8,
+        vx0: u64,
+        vy0: u64,
+        dw: u64,
+        dh: u64,
+        x: u64,
+        y: u64
+    ) -> u16
+        requires vram.length >= 524288u64 && x < 160u64 && y < 120u64
+        reaches none
+    {
+        let sy: u64 = (vy0 +% ((y *% dh) / 120u64)) & 511u64;
+        let sx_rel: u64 = (x *% dw) / 160u64;
+        let px: u16 = match !is_24 {
+            true -> {
+                let sx: u64 = (vx0 +% sx_rel) & 1023u64;
+                vram[(sy * 1024u64) + sx] & 0x7FFFu16
+            },
+            false -> {
+                // 24-bit RGB888 mode: 3 bytes per pixel packed into 16-bit VRAM halfwords.
+                let byte_off: u64 = sx_rel *% 3u64;
+                let hw_off: u64 = byte_off >>% 1u64;
+                let hx0: u64 = (vx0 +% hw_off) & 1023u64;
+                let hx1: u64 = (vx0 +% hw_off +% 1u64) & 1023u64;
+                let w0: u32 = vram[(sy * 1024u64) + hx0] as u32;
+                let w1: u32 = vram[(sy * 1024u64) + hx1] as u32;
+                let odd: bool8 = (byte_off & 1u64) != 0u64;
+                let r8: u32 = match odd { true -> (w0 >>% 8u32) & 0xFFu32, false -> w0 & 0xFFu32 };
+                let g8: u32 = match odd { true -> w1 & 0xFFu32, false -> (w0 >>% 8u32) & 0xFFu32 };
+                let b8: u32 = match odd { true -> (w1 >>% 8u32) & 0xFFu32, false -> w1 & 0xFFu32 };
+                |cc|::pack_bgr555(r8, g8, b8)
+            }
+        };
+        px
+    }
+}
+
+// Clear Main RAM & VRAM cleanly before booting a newly dropped game.
+machine zero_ps1_ram(ram: @mutable |memory_map|::Ps1RamBuffers)
+    reaches none
+{
+    z_u32(@mutable ram.main_ram[..], 0u64);
+    z_u32(@mutable ram.scratchpad[..], 0u64);
+    z_u16(@mutable ram.vram[..], 0u64);
+
+    machine z_u32(dst: @mutable [u32], i: u64)
+        requires i <= dst.length
+        terminates by dst.length - i
+        reaches none
+    {
+        match i < dst.length {
+            true -> { dst[i] = 0u32; },
+            false -> {}
+        };
+        transition i == dst.length {
+            true -> {},
+            false -> z_u32(dst, i + 1u64)
+        }
+    }
+
+    machine z_u16(dst: @mutable [u16], i: u64)
+        requires i <= dst.length
+        terminates by dst.length - i
+        reaches none
+    {
+        match i < dst.length {
+            true -> { dst[i] = 0u16; },
+            false -> {}
+        };
+        transition i == dst.length {
+            true -> {},
+            false -> z_u16(dst, i + 1u64)
+        }
+    }
+}
+
+// Load a dropped PS-X `.exe`, `.bin`, `.iso`, or uncompressed `.zip` from `bufs.rom_buf[..raw_len]`
+// and boot it live on `yaroze_core`!
+public machine load_dropped_rom(
+    emu: @mutable EmuSession,
+    bufs: @mutable EmuBuffers,
+    raw_len: u64,
+    screen_out: @mutable [u16]
+) -> bool8
+    reaches none
+{
+    let span: PayloadSpan = unwrap_stored_zip(@bufs.rom_buf[..], raw_len);
+    let end_off: u64 = span.offset +| span.length;
+    let valid_span: bool8 = (span.length >= 2048u64) && (span.offset <= end_off) && (end_off <= bufs.rom_buf.length);
+    let is_exe: bool8 = valid_span && has_ps_exe_magic(@bufs.rom_buf[..], span.offset, span.length);
+
+    let ok: bool8 = match !valid_span {
+        true -> false,
+        false -> {
+            zero_ps1_ram(@mutable bufs.ps1_ram);
+            let empty_bios: [u8; 0] = [];
+            let payload: @[u8] = @bufs.rom_buf[span.offset..end_off];
+            let disc_sl: @[u8] = match is_exe {
+                true -> @empty_bios[..],
+                false -> payload
+            };
+            mutable ps1: |ps1_console|::Ps1Console = |ps1_console|::create_ps1_console(
+                |memory_map|::bind_ps1_ram_buffers(@empty_bios[..], disc_sl, @mutable bufs.ps1_ram),
+                0u32,
+                |fault|::FaultPolicy::HaltOnFatalCrash
+            );
+            ps1.tier1_enabled = true;
+            let booted: bool8 = match is_exe {
+                true -> {
+                    |bios_hle|::install_hle_ram_vectors(@mutable ps1.hle, @mutable ps1.board.memory.main_ram[..]);
+                    ps1.board.gpu.display_disabled = false;
+                    |ps1_console|::sideload_ps_exe(@mutable ps1, payload)
+                },
+                false -> |ps1_console|::boot_disc_via_hle(@mutable ps1)
+            };
+            match booted {
+                true -> {
+                    _ = |ps1_console|::run_ps1_frame(@mutable ps1);
+                    _ = |ps1_console|::run_ps1_frame(@mutable ps1);
+                    scanout_vram_to_crt(@ps1.board.gpu, ps1.board.memory.vram[..], screen_out);
+                    capture_regs(@mutable emu.regs, @ps1);
+                },
+                false -> {}
+            };
+            booted
+        }
+    };
+
+    emu.active = ok;
+    emu.is_exe = ok && is_exe;
+    emu.load_failed = !ok;
+    emu.rom_offset = match ok { true -> span.offset, false -> 0u64 };
+    emu.rom_len = match ok { true -> span.length, false -> 0u64 };
+    emu.frames = match ok { true -> 2u64, false -> 0u64 };
+    emu.pad1_mask = 0u16;
+    ok
+}
+
+// Advance live `yaroze_core` emulation by 1 video frame (60 Hz) and scan out real VRAM onto the 3D CRT!
+public machine step_emu_frame(
+    emu: @mutable EmuSession,
+    bufs: @mutable EmuBuffers,
+    screen_out: @mutable [u16]
+) -> bool8
+    reaches none
+{
+    let end_off: u64 = emu.rom_offset +| emu.rom_len;
+    let can_step: bool8 = emu.active && emu.regs.valid && (emu.rom_offset <= end_off) && (end_off <= bufs.rom_buf.length);
+    match can_step {
+        true -> {
+            let empty_bios: [u8; 0] = [];
+            let disc_sl: @[u8] = match emu.is_exe {
+                true -> @empty_bios[..],
+                false -> @bufs.rom_buf[emu.rom_offset..end_off]
+            };
+            mutable ps1: |ps1_console|::Ps1Console = |ps1_console|::create_ps1_console(
+                |memory_map|::bind_ps1_ram_buffers(@empty_bios[..], disc_sl, @mutable bufs.ps1_ram),
+                0u32,
+                |fault|::FaultPolicy::HaltOnFatalCrash
+            );
+            restore_regs(@emu.regs, @mutable ps1);
+            ps1.tier1_enabled = true;
+            // Apply live keyboard controller input (active-low PS1 Digital Pad bitmask!).
+            |ps1_console|::console_set_pad_buttons(@mutable ps1, 0u64, emu.pad1_mask ^ 0xFFFFu16);
+            ps1.board.audio_cursor = 0u64;
+            _ = |ps1_console|::run_ps1_frame(@mutable ps1);
+            scanout_vram_to_crt(@ps1.board.gpu, ps1.board.memory.vram[..], screen_out);
+            capture_regs(@mutable emu.regs, @ps1);
+            emu.frames = emu.frames +% 1u64;
+        },
+        false -> {}
+    };
+    can_step
+}
+
+// Map browser `mapKey` codes (Arrows=37..40, Z=90, X=88, A=65, S=83, Q=81, E=69, Enter=13, Shift=16)
+// directly to PS1 Controller Port 1 buttons when a game is running!
+public machine handle_emu_key(
+    emu: @mutable EmuSession,
+    code: u32,
+    pressed: bool8
+) -> bool8
+    reaches none
+{
+    let bit: u16 = match code {
+        38u32 -> |peripherals|::PAD_UP,       // ArrowUp
+        40u32 -> |peripherals|::PAD_DOWN,     // ArrowDown
+        37u32 -> |peripherals|::PAD_LEFT,     // ArrowLeft
+        39u32 -> |peripherals|::PAD_RIGHT,    // ArrowRight
+        90u32 -> |peripherals|::PAD_CROSS,    // Z
+        88u32 -> |peripherals|::PAD_CIRCLE,   // X
+        65u32 -> |peripherals|::PAD_SQUARE,   // A
+        83u32 -> |peripherals|::PAD_TRIANGLE, // S
+        81u32 -> |peripherals|::PAD_L1,       // Q
+        69u32 -> |peripherals|::PAD_R1,       // E
+        13u32 -> |peripherals|::PAD_START,    // Enter
+        16u32 -> |peripherals|::PAD_SELECT,   // Shift
+        _ -> 0u16
+    };
+    let consumed: bool8 = emu.active && (bit != 0u16);
+    match consumed {
+        true -> {
+            emu.pad1_mask = match pressed {
+                true -> emu.pad1_mask | bit,
+                false -> emu.pad1_mask & (bit ^ 0xFFFFu16)
+            };
+        },
+        false -> {}
+    };
+    consumed
+}

@@ -1,0 +1,1093 @@
+// Clean-Room PlayStation 1 BIOS Kernel HLE (`reaches none`).
+//
+// Activated only when no external `SCPH*.BIN` BIOS image is supplied.
+// Installs standard PS1 RAM kernel vectors (`0x80000080`, `0x000000A0`, `0x000000B0`,
+// `0x000000C0`, plus HLE callback return trampoline `0x800000E0`) and intercepts
+// A0/B0/C0/SYSCALL/IRQ calls, including full register-saving guest callback dispatch
+// for `SysEnqIntRP` IRQ chains and `OpenEvent` callback events!
+
+use {silicon_mips}/cop0.omg;
+use {silicon_mips}/registers.omg as mips_regs;
+use bits.omg;
+use interrupts.omg;
+use memory_map.omg;
+
+public const MAX_HLE_EVENTS: u64 = 32u64;
+public const HLE_IRQ_RETURN_ADDR: u32 = 0x8000_00E0u32;
+
+public data HleEvent [copy] {
+    allocated: bool8;
+    enabled: bool8;
+    occurred: bool8;
+    class_id: u32;
+    spec: u32;
+    mode: u32; // 0x1000 = callback, 0x2000 = poll
+    handler_pc: u32;
+}
+
+public data HleSavedContext [copy] {
+    active: bool8;
+    gpr: [u32; 32];
+    hi: u32;
+    lo: u32;
+    epc: u32;
+    sr: u32;
+    pending_irq_mask: u16;
+    chain_prio: u32;
+    chain_node_ptr: u32;
+    chain_stage: u8; // 0=call func1, 1=call func2
+    event_scan_idx: u64;
+}
+
+public data BiosHleState [copy] {
+    enabled: bool8;
+    events: [HleEvent; 32];
+    saved_ctx: HleSavedContext;
+    heap_base: u32;
+    heap_cursor: u32;
+    heap_end: u32;
+    pad_buf1: u32;
+    pad_buf2: u32;
+    pad_started: bool8;
+    card_started: bool8;
+    entry_int_buf: u32;
+    irq_chain_heads: [u32; 4];
+    rcnt_auto_ack: [bool8; 4];
+    pad_auto_ack: bool8;
+    // Boot metadata from SYSTEM.CNF
+    boot_exe_name: [u8; 64];
+    boot_exe_name_len: u64;
+    // Call trace ring (first 16 BIOS calls for diagnostics)
+    trace_kind: [u8; 16]; // 1=A0, 2=B0, 3=C0, 4=SYS
+    trace_fn: [u32; 16];
+    trace_ra: [u32; 16];
+    trace_len: u64;
+    // Telemetry
+    a0_calls: u64;
+    b0_calls: u64;
+    c0_calls: u64;
+    syscalls: u64;
+    irqs_serviced: u64;
+    callbacks_dispatched: u64;
+}
+
+public machine create_bios_hle(
+) -> BiosHleState
+    reaches none
+{
+    BiosHleState {
+        enabled: false,
+        heap_base: 0x8010_0000u32,
+        heap_cursor: 0x8010_0000u32,
+        heap_end: 0x801E_0000u32,
+        pad_buf1: 0u32,
+        pad_buf2: 0u32,
+        pad_started: false,
+        card_started: false,
+        entry_int_buf: 0u32,
+        pad_auto_ack: true,
+        boot_exe_name_len: 0u64,
+        trace_len: 0u64,
+        a0_calls: 0u64,
+        b0_calls: 0u64,
+        c0_calls: 0u64,
+        syscalls: 0u64,
+        irqs_serviced: 0u64,
+        callbacks_dispatched: 0u64,
+        ..
+    }
+}
+
+// Install clean-room MIPS R3000A kernel return stubs at 0x80, 0xA0, 0xB0, 0xC0, 0xE0 in Main RAM,
+// plus populated A0/B0/C0 table mirrors so games reading GetB0Table()/GetC0Table() get valid trampolines!
+public machine install_hle_ram_vectors(
+    hle: @mutable BiosHleState,
+    main_ram: @mutable [u32]
+)
+    reaches none
+{
+    hle.enabled = true;
+    // General Exception Vector @ 0x0000_0080: jr $k0; rfe
+    write_ram32(main_ram, 0x0000_0080u64, 0x0340_0008u32);
+    write_ram32(main_ram, 0x0000_0084u64, 0x4200_0010u32);
+    // A0 / B0 / C0 / E0 kernel vectors: jr $ra; nop
+    write_ram32(main_ram, 0x0000_00A0u64, 0x03E0_0008u32);
+    write_ram32(main_ram, 0x0000_00A4u64, 0x0000_0000u32);
+    write_ram32(main_ram, 0x0000_00B0u64, 0x03E0_0008u32);
+    write_ram32(main_ram, 0x0000_00B4u64, 0x0000_0000u32);
+    write_ram32(main_ram, 0x0000_00C0u64, 0x03E0_0008u32);
+    write_ram32(main_ram, 0x0000_00C4u64, 0x0000_0000u32);
+    write_ram32(main_ram, 0x0000_00E0u64, 0x03E0_0008u32);
+    write_ram32(main_ram, 0x0000_00E4u64, 0x0000_0000u32);
+    // Minimal TCB/EvCB descriptor pointers at 0x0108..0x0128
+    write_ram32(main_ram, 0x0000_0108u64, 0x8000_1000u32);
+    write_ram32(main_ram, 0x0000_010Cu64, 0x0000_0100u32);
+    write_ram32(main_ram, 0x0000_0110u64, 0x8000_1200u32);
+    write_ram32(main_ram, 0x0000_0114u64, 0x0000_0400u32);
+    // Populate A0/B0/C0 table mirrors at 0x0200, 0x0600, 0x0800 pointing to safe `jr $ra` stubs!
+    // (Stubs live at 0x0000_0A00..0x0000_1B7F: `addiu $t1, $zero, fn; j 0xA0/B0/C0; nop`)
+    fill_table_stubs(main_ram, 0x0200u64, 0x0A00u64, 0x0800_0028u32, 0u64, 128u64); // j 0x000000A0
+    fill_table_stubs(main_ram, 0x0600u64, 0x1400u64, 0x0800_002Cu32, 0u64, 96u64);  // j 0x000000B0
+    fill_table_stubs(main_ram, 0x0800u64, 0x1A00u64, 0x0800_0030u32, 0u64, 32u64);  // j 0x000000C0
+    // PsyQ PadInitDirect / libpad BIOS-patcher compatibility:
+    // Late PsyQ games compute `B0[0x5B] + 0x0884` and `B0[0x5B] + 0x0894` (0x1844 + 0x884 / 0x894)
+    // and jump directly to those internal BIOS pad helpers. Provide clean `jr $ra; nop` returns!
+    write_ram32(main_ram, 0x0000_20C8u64, 0x03E0_0008u32);
+    write_ram32(main_ram, 0x0000_20CCu64, 0x0000_0000u32);
+    write_ram32(main_ram, 0x0000_20D8u64, 0x03E0_0008u32);
+    write_ram32(main_ram, 0x0000_20DCu64, 0x0000_0000u32);
+
+    machine fill_table_stubs(ram: @mutable [u32], tbl_base: u64, stub_base: u64, j_insn: u32, idx: u64, count: u64)
+        requires idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> write_one_stub(ram, tbl_base, stub_base, j_insn, idx, count)
+        }
+    }
+
+    machine write_one_stub(ram: @mutable [u32], tbl_base: u64, stub_base: u64, j_insn: u32, idx: u64, count: u64)
+        requires idx < count
+        terminates by count - idx
+        reaches none
+    {
+        let stub_addr: u64 = stub_base +% (idx *% 12u64);
+        write_ram32(ram, tbl_base +% (idx *% 4u64), 0x8000_0000u32 | ((stub_addr & 0xFFFF_FFFFu64) as u32));
+        // addiu $t1, $zero, idx; j 0xA0/B0/C0; nop
+        write_ram32(ram, stub_addr, 0x2409_0000u32 | ((idx & 0xFFFFu64) as u32));
+        write_ram32(ram, stub_addr +% 4u64, j_insn);
+        write_ram32(ram, stub_addr +% 8u64, 0x0000_0000u32);
+        fill_table_stubs(ram, tbl_base, stub_base, j_insn, idx + 1u64, count);
+    }
+}
+
+machine write_ram32(ram: @mutable [u32], addr: u64, val: u32) reaches none {
+    let widx: u64 = (addr & 0x001F_FFFCu64) >>% 2u64;
+    match widx < ram.length {
+        true -> st32(ram, widx, val),
+        false -> {}
+    };
+
+    machine st32(r: @mutable [u32], i: u64, v: u32) requires i < r.length reaches none { r[i] = v; }
+}
+
+machine read_ram32(ram: @[u32], vaddr: u32) -> u32 reaches none {
+    let widx: u64 = ((vaddr & 0x001F_FFFCu32) >>% 2u32) as u64;
+    transition widx < ram.length {
+        true -> ld32(ram, widx),
+        false -> 0u32
+    }
+
+    machine ld32(r: @[u32], i: u64) -> u32 requires i < r.length reaches none { r[i] }
+}
+
+machine read_ram8(ram: @[u32], vaddr: u32) -> u8 reaches none {
+    let widx: u64 = ((vaddr & 0x001F_FFFCu32) >>% 2u32) as u64;
+    let sh: u32 = (vaddr & 3u32) *% 8u32;
+    transition widx < ram.length {
+        true -> ld(ram, widx, sh),
+        false -> 0u8
+    }
+
+    machine ld(r: @[u32], i: u64, sh: u32) -> u8 requires i < r.length reaches none { ((r[i] >>% sh) & 0xFFu32) as u8 }
+}
+
+machine write_ram8(ram: @mutable [u32], vaddr: u32, val: u8) reaches none {
+    let widx: u64 = ((vaddr & 0x001F_FFFCu32) >>% 2u32) as u64;
+    let sh: u32 = (vaddr & 3u32) *% 8u32;
+    match widx < ram.length {
+        true -> st(ram, widx, sh, val),
+        false -> {}
+    };
+
+    machine st(r: @mutable [u32], i: u64, sh: u32, v: u8) requires i < r.length reaches none {
+        let mask: u32 = (0xFFu32 <<% sh) ^ 0xFFFF_FFFFu32;
+        r[i] = (r[i] & mask) | ((v as u32) <<% sh);
+    }
+}
+
+machine record_trace(hle: @mutable BiosHleState, kind: u8, fn_id: u32, ra: u32) reaches none {
+    let pos: u64 = hle.trace_len;
+    match pos < 16u64 {
+        true -> put_t(hle, pos, kind, fn_id, ra),
+        false -> {}
+    };
+
+    machine put_t(hle: @mutable BiosHleState, pos: u64, kind: u8, fn_id: u32, ra: u32)
+        requires pos < 16u64
+        reaches none
+    {
+        hle.trace_kind[pos] = kind;
+        hle.trace_fn[pos] = fn_id;
+        hle.trace_ra[pos] = ra;
+        hle.trace_len = pos + 1u64;
+    }
+}
+
+// Check if `cpu.pc` is at an HLE kernel entry point (`0x80000080`, `0xA0`, `0xB0`, `0xC0`, `0x800000E0`).
+public machine try_handle_hle_trap<'mem>(
+    hle: @mutable BiosHleState,
+    cpu: @mutable |mips_regs|::MipsCoreState,
+    board: @mutable |memory_map|::Ps1Board<'mem>
+) -> bool8
+    reaches none
+{
+    transition hle.enabled {
+        false -> false,
+        true -> check_vector(hle, cpu, board)
+    }
+
+    machine check_vector(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @mutable |memory_map|::Ps1Board<'mem>
+    ) -> bool8
+        reaches none
+    {
+        let pc: u32 = cpu.pc;
+        let masked: u32 = pc & 0x1FFF_FFFFu32;
+        transition {
+            pc == 0x8000_0080u32 -> handle_exception_vector(hle, cpu, board),
+            pc == HLE_IRQ_RETURN_ADDR -> handle_irq_callback_return(hle, cpu, board),
+            masked == 0x0000_00A0u32 -> handle_a0_call(hle, cpu, board),
+            masked == 0x0000_00B0u32 -> handle_b0_call(hle, cpu, board),
+            masked == 0x0000_00C0u32 -> handle_c0_call(hle, cpu, board),
+            _ -> false
+        }
+    }
+
+    machine return_to_ra(cpu: @mutable |mips_regs|::MipsCoreState) reaches none {
+        let ra: u32 = |mips_regs|::read_gpr(cpu, 31u32);
+        cpu.pc = ra;
+        cpu.next_pc = ra +% 4u32;
+        cpu.in_delay_slot = false;
+        cpu.load_delay_reg = 0u8;
+        cpu.total_cycles = cpu.total_cycles +% 16u64;
+    }
+
+    machine return_from_exception(cpu: @mutable |mips_regs|::MipsCoreState, target_pc: u32) reaches none {
+        |cop0|::execute_rfe(cpu);
+        cpu.pc = target_pc;
+        cpu.next_pc = target_pc +% 4u32;
+        cpu.in_delay_slot = false;
+        cpu.load_delay_reg = 0u8;
+        cpu.total_cycles = cpu.total_cycles +% 24u64;
+    }
+
+    machine save_cpu_context(hle: @mutable BiosHleState, cpu: @|mips_regs|::MipsCoreState, pending: u16) reaches none {
+        hle.saved_ctx.active = true;
+        hle.saved_ctx.gpr = cpu.gpr;
+        hle.saved_ctx.hi = cpu.hi;
+        hle.saved_ctx.lo = cpu.lo;
+        hle.saved_ctx.epc = cpu.cop0_epc;
+        hle.saved_ctx.sr = cpu.cop0_sr;
+        hle.saved_ctx.pending_irq_mask = pending;
+        hle.saved_ctx.chain_prio = 0u32;
+        hle.saved_ctx.chain_node_ptr = hle.irq_chain_heads[0u64];
+        hle.saved_ctx.chain_stage = 0u8;
+        hle.saved_ctx.event_scan_idx = 0u64;
+    }
+
+    machine restore_and_rfe(hle: @mutable BiosHleState, cpu: @mutable |mips_regs|::MipsCoreState, board: @mutable |memory_map|::Ps1Board<'mem>) reaches none {
+        // Acknowledge any remaining unacknowledged IRQ bits from this dispatch so guest cannot livelock.
+        board.interrupts.i_stat = board.interrupts.i_stat & (~hle.saved_ctx.pending_irq_mask);
+        cpu.gpr = hle.saved_ctx.gpr;
+        cpu.hi = hle.saved_ctx.hi;
+        cpu.lo = hle.saved_ctx.lo;
+        cpu.cop0_sr = hle.saved_ctx.sr;
+        let epc: u32 = hle.saved_ctx.epc;
+        hle.saved_ctx.active = false;
+        return_from_exception(cpu, epc);
+    }
+
+    machine launch_entry_int_hook(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @|memory_map|::Ps1Board<'mem>,
+        buf: u32
+    ) -> bool8
+        reaches none
+    {
+        let ram: @[u32] = @board.memory.main_ram[..];
+        let target_pc: u32 = read_ram32(ram, buf);
+        transition target_pc >= 0x8000_0000u32 {
+            false -> false,
+            true -> load_jmp_buf_and_jump(hle, cpu, ram, buf, target_pc)
+        }
+    }
+
+    machine load_jmp_buf_and_jump(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        ram: @[u32],
+        buf: u32,
+        target_pc: u32
+    ) -> bool8
+        reaches none
+    {
+        |mips_regs|::write_gpr(cpu, 29u32, read_ram32(ram, buf +% 4u32));  // sp
+        |mips_regs|::write_gpr(cpu, 30u32, read_ram32(ram, buf +% 8u32));  // fp
+        |mips_regs|::write_gpr(cpu, 16u32, read_ram32(ram, buf +% 12u32)); // s0
+        |mips_regs|::write_gpr(cpu, 17u32, read_ram32(ram, buf +% 16u32)); // s1
+        |mips_regs|::write_gpr(cpu, 18u32, read_ram32(ram, buf +% 20u32)); // s2
+        |mips_regs|::write_gpr(cpu, 19u32, read_ram32(ram, buf +% 24u32)); // s3
+        |mips_regs|::write_gpr(cpu, 20u32, read_ram32(ram, buf +% 28u32)); // s4
+        |mips_regs|::write_gpr(cpu, 21u32, read_ram32(ram, buf +% 32u32)); // s5
+        |mips_regs|::write_gpr(cpu, 22u32, read_ram32(ram, buf +% 36u32)); // s6
+        |mips_regs|::write_gpr(cpu, 23u32, read_ram32(ram, buf +% 40u32)); // s7
+        |mips_regs|::write_gpr(cpu, 28u32, read_ram32(ram, buf +% 44u32)); // gp
+        |mips_regs|::write_gpr(cpu, 2u32, 1u32);                           // $v0 = 1
+        |mips_regs|::write_gpr(cpu, 31u32, HLE_IRQ_RETURN_ADDR);
+        cpu.pc = target_pc;
+        cpu.next_pc = target_pc +% 4u32;
+        cpu.in_delay_slot = false;
+        cpu.load_delay_reg = 0u8;
+        hle.callbacks_dispatched = hle.callbacks_dispatched +% 1u64;
+        true
+    }
+
+    // Dispatch the next guest IRQ hook (`HookEntryInt`), IRQ chain node (`SysEnqIntRP`),
+    // or `OpenEvent` callback; when complete, restore saved CPU registers and execute RFE!
+    machine dispatch_next_irq_callback(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @mutable |memory_map|::Ps1Board<'mem>
+    )
+        reaches none
+    {
+        let launched_chain: bool8 = try_launch_chain_step(hle, cpu, board, 16u64);
+        match launched_chain {
+            true -> {},
+            false -> {
+                let launched_ev: bool8 = try_launch_event_callback(hle, cpu, 32u64);
+                match launched_ev {
+                    true -> {},
+                    false -> restore_and_rfe(hle, cpu, board)
+                };
+            }
+        };
+    }
+
+    machine enter_guest_callback(cpu: @mutable |mips_regs|::MipsCoreState, fn_pc: u32) reaches none {
+        // Run callback on dedicated HLE kernel interrupt stack with interrupts disabled (IEc=0)
+        // and `$ra = HLE_IRQ_RETURN_ADDR` so returning jumps right back into our trampoline!
+        |mips_regs|::write_gpr(cpu, 29u32, 0x8000_DF00u32);
+        |mips_regs|::write_gpr(cpu, 31u32, HLE_IRQ_RETURN_ADDR);
+        cpu.pc = fn_pc;
+        cpu.next_pc = fn_pc +% 4u32;
+        cpu.in_delay_slot = false;
+        cpu.load_delay_reg = 0u8;
+    }
+
+    machine try_launch_chain_step(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @|memory_map|::Ps1Board<'mem>,
+        budget: u64
+    ) -> bool8
+        terminates by budget
+        reaches none
+    {
+        transition (budget == 0u64) || (hle.saved_ctx.chain_prio >= 4u32) {
+            true -> false,
+            false -> inspect_chain_node(hle, cpu, board, budget)
+        }
+    }
+
+    machine inspect_chain_node(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @|memory_map|::Ps1Board<'mem>,
+        budget: u64
+    ) -> bool8
+        requires budget > 0u64 && hle.saved_ctx.chain_prio < 4u32
+        terminates by budget
+        reaches none
+    {
+        let node: u32 = hle.saved_ctx.chain_node_ptr;
+        transition node == 0u32 {
+            true -> advance_chain_prio(hle, cpu, board, budget - 1u64),
+            false -> call_chain_node(hle, cpu, board, node, budget - 1u64)
+        }
+    }
+
+    machine advance_chain_prio(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @|memory_map|::Ps1Board<'mem>,
+        next_budget: u64
+    ) -> bool8
+        terminates by next_budget
+        reaches none
+    {
+        let next_p: u32 = hle.saved_ctx.chain_prio +% 1u32;
+        hle.saved_ctx.chain_prio = next_p;
+        hle.saved_ctx.chain_stage = 0u8;
+        hle.saved_ctx.chain_node_ptr = match next_p < 4u32 {
+            true -> load_head(hle, next_p as u64),
+            false -> 0u32
+        };
+        try_launch_chain_step(hle, cpu, board, next_budget)
+    }
+
+    machine load_head(hle: @BiosHleState, p: u64) -> u32 requires p < 4u64 reaches none {
+        hle.irq_chain_heads[p]
+    }
+
+    machine call_chain_node(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @|memory_map|::Ps1Board<'mem>,
+        node: u32,
+        next_budget: u64
+    ) -> bool8
+        terminates by next_budget
+        reaches none
+    {
+        // PS1 SysEnqIntRP node layout: +0=next, +4=func2, +8=func1
+        let next_ptr: u32 = read_ram32(board.memory.main_ram, node);
+        let func2: u32 = read_ram32(board.memory.main_ram, node +% 4u32);
+        let func1: u32 = read_ram32(board.memory.main_ram, node +% 8u32);
+        let stage: u8 = hle.saved_ctx.chain_stage;
+        transition {
+            (stage == 0u8) && (func1 >= 0x8000_0000u32) -> launch_f1(hle, cpu, func1),
+            (stage == 0u8) && (func2 >= 0x8000_0000u32) -> launch_f2(hle, cpu, next_ptr, func2),
+            (stage == 1u8) && (func2 >= 0x8000_0000u32) -> launch_f2(hle, cpu, next_ptr, func2),
+            _ -> skip_node(hle, cpu, board, next_ptr, next_budget)
+        }
+    }
+
+    machine launch_f1(hle: @mutable BiosHleState, cpu: @mutable |mips_regs|::MipsCoreState, fn_pc: u32) -> bool8 reaches none {
+        hle.saved_ctx.chain_stage = 1u8;
+        hle.callbacks_dispatched = hle.callbacks_dispatched +% 1u64;
+        enter_guest_callback(cpu, fn_pc);
+        true
+    }
+
+    machine launch_f2(hle: @mutable BiosHleState, cpu: @mutable |mips_regs|::MipsCoreState, next_ptr: u32, fn_pc: u32) -> bool8 reaches none {
+        hle.saved_ctx.chain_node_ptr = next_ptr;
+        hle.saved_ctx.chain_stage = 0u8;
+        hle.callbacks_dispatched = hle.callbacks_dispatched +% 1u64;
+        enter_guest_callback(cpu, fn_pc);
+        true
+    }
+
+    machine skip_node(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @|memory_map|::Ps1Board<'mem>,
+        next_ptr: u32,
+        next_budget: u64
+    ) -> bool8
+        terminates by next_budget
+        reaches none
+    {
+        hle.saved_ctx.chain_node_ptr = next_ptr;
+        hle.saved_ctx.chain_stage = 0u8;
+        try_launch_chain_step(hle, cpu, board, next_budget)
+    }
+
+    machine try_launch_event_callback(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        budget: u64
+    ) -> bool8
+        terminates by budget
+        reaches none
+    {
+        let idx: u64 = hle.saved_ctx.event_scan_idx;
+        transition (budget == 0u64) || (idx >= MAX_HLE_EVENTS) {
+            true -> false,
+            false -> check_ev_cb(hle, cpu, idx, budget - 1u64)
+        }
+    }
+
+    machine check_ev_cb(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        idx: u64,
+        next_budget: u64
+    ) -> bool8
+        requires idx < MAX_HLE_EVENTS
+        terminates by next_budget
+        reaches none
+    {
+        hle.saved_ctx.event_scan_idx = idx + 1u64;
+        let ev: HleEvent = hle.events[idx];
+        let fire: bool8 = ev.allocated && ev.enabled && ev.occurred && (ev.mode == 0x1000u32) && (ev.handler_pc >= 0x8000_0000u32);
+        transition fire {
+            true -> launch_ev(hle, cpu, idx, ev.handler_pc),
+            false -> try_launch_event_callback(hle, cpu, next_budget)
+        }
+    }
+
+    machine launch_ev(hle: @mutable BiosHleState, cpu: @mutable |mips_regs|::MipsCoreState, idx: u64, fn_pc: u32) -> bool8
+        requires idx < MAX_HLE_EVENTS
+        reaches none
+    {
+        hle.events[idx].occurred = false;
+        hle.callbacks_dispatched = hle.callbacks_dispatched +% 1u64;
+        enter_guest_callback(cpu, fn_pc);
+        true
+    }
+
+    machine handle_irq_callback_return(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @mutable |memory_map|::Ps1Board<'mem>
+    ) -> bool8
+        reaches none
+    {
+        match hle.saved_ctx.active {
+            false -> return_to_ra(cpu),
+            true -> {
+                // If we just finished stage 1 (func1) and it returned $v0 == 0, skip func2!
+                let ret_v0: u32 = |mips_regs|::read_gpr(cpu, 2u32);
+                match (hle.saved_ctx.chain_stage == 1u8) && (ret_v0 == 0u32) && (hle.saved_ctx.chain_node_ptr != 0u32) {
+                    true -> {
+                        let next_ptr: u32 = read_ram32(board.memory.main_ram, hle.saved_ctx.chain_node_ptr);
+                        hle.saved_ctx.chain_node_ptr = next_ptr;
+                        hle.saved_ctx.chain_stage = 0u8;
+                    },
+                    false -> {}
+                };
+                dispatch_next_irq_callback(hle, cpu, board);
+            }
+        };
+        true
+    }
+
+    machine handle_exception_vector(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @mutable |memory_map|::Ps1Board<'mem>
+    ) -> bool8
+        reaches none
+    {
+        let exc_code: u32 = (cpu.cop0_cause >>% 2u32) & 0x1Fu32;
+        let epc: u32 = cpu.cop0_epc;
+        match exc_code {
+            // 0 = Hardware Interrupt (IP2)
+            0u32 -> {
+                hle.irqs_serviced = hle.irqs_serviced +% 1u64;
+                let pending: u16 = board.interrupts.i_stat & board.interrupts.i_mask;
+                deliver_irq_events(hle, board, pending);
+                match !hle.saved_ctx.active {
+                    true -> {
+                        save_cpu_context(hle, cpu, pending);
+                        let hooked: bool8 = match hle.entry_int_buf != 0u32 {
+                            true -> launch_entry_int_hook(hle, cpu, board, hle.entry_int_buf),
+                            false -> false
+                        };
+                        match hooked {
+                            true -> {},
+                            false -> dispatch_next_irq_callback(hle, cpu, board)
+                        };
+                    },
+                    false -> {
+                        board.interrupts.i_stat = board.interrupts.i_stat & (~pending);
+                        return_from_exception(cpu, epc);
+                    }
+                };
+            },
+            // 8 = SYSCALL
+            8u32 -> {
+                hle.syscalls = hle.syscalls +% 1u64;
+                let fn_num: u32 = |mips_regs|::read_gpr(cpu, 4u32);
+                record_trace(hle, 4u8, fn_num, epc);
+                match fn_num {
+                    1u32 -> {
+                        // EnterCriticalSection: clear IEp in SR so RFE returns with IEc=0
+                        let was_en: u32 = match (cpu.cop0_sr & 0x04u32) != 0u32 { true -> 1u32, false -> 0u32 };
+                        cpu.cop0_sr = cpu.cop0_sr & (~0x04u32);
+                        |mips_regs|::write_gpr(cpu, 2u32, was_en);
+                    },
+                    2u32 -> {
+                        // ExitCriticalSection: set IEp in SR so RFE returns with IEc=1
+                        cpu.cop0_sr = cpu.cop0_sr | 0x04u32;
+                    },
+                    _ -> {}
+                };
+                return_from_exception(cpu, epc +% 4u32);
+            },
+            _ -> return_from_exception(cpu, epc +% 4u32)
+        };
+        true
+    }
+
+    machine deliver_irq_events(
+        hle: @mutable BiosHleState,
+        board: @mutable |memory_map|::Ps1Board<'mem>,
+        pending: u16
+    )
+        reaches none
+    {
+        match (pending & (1u16 <<% |interrupts|::IRQ_VBLANK)) != 0u16 {
+            true -> {
+                mark_events_occurred(hle, 0xF200_0003u32, 0u64);
+                update_hle_pad_buffers(hle, board);
+            },
+            false -> {}
+        };
+        match (pending & (1u16 <<% |interrupts|::IRQ_CDROM)) != 0u16 {
+            true -> mark_events_occurred(hle, 0xF000_0003u32, 0u64),
+            false -> {}
+        };
+        match (pending & (1u16 <<% |interrupts|::IRQ_DMA)) != 0u16 {
+            true -> mark_events_occurred(hle, 0xF000_0009u32, 0u64),
+            false -> {}
+        };
+        match (pending & (1u16 <<% |interrupts|::IRQ_TMR0)) != 0u16 {
+            true -> mark_events_occurred(hle, 0xF200_0000u32, 0u64),
+            false -> {}
+        };
+        match (pending & (1u16 <<% |interrupts|::IRQ_TMR1)) != 0u16 {
+            true -> mark_events_occurred(hle, 0xF200_0001u32, 0u64),
+            false -> {}
+        };
+        match (pending & (1u16 <<% |interrupts|::IRQ_TMR2)) != 0u16 {
+            true -> mark_events_occurred(hle, 0xF200_0002u32, 0u64),
+            false -> {}
+        };
+    }
+
+    machine update_hle_pad_buffers(
+        hle: @BiosHleState,
+        board: @mutable |memory_map|::Ps1Board<'mem>
+    )
+        reaches none
+    {
+        match hle.pad_started && (hle.pad_buf1 != 0u32) {
+            true -> {
+                let active_low: u16 = board.sio0.pads[0u64].buttons_pressed ^ 0xFFFFu16;
+                write_ram8(board.memory.main_ram, hle.pad_buf1, 0x00u8);
+                write_ram8(board.memory.main_ram, hle.pad_buf1 +% 1u32, 0x41u8);
+                write_ram8(board.memory.main_ram, hle.pad_buf1 +% 2u32, (active_low & 0xFFu16) as u8);
+                write_ram8(board.memory.main_ram, hle.pad_buf1 +% 3u32, ((active_low >>% 8u16) & 0xFFu16) as u8);
+            },
+            false -> {}
+        };
+    }
+
+    machine mark_events_occurred(hle: @mutable BiosHleState, class_id: u32, idx: u64)
+        requires idx <= MAX_HLE_EVENTS
+        terminates by MAX_HLE_EVENTS - idx
+        reaches none
+    {
+        transition idx < MAX_HLE_EVENTS {
+            false -> {},
+            true -> mark_one(hle, class_id, idx)
+        }
+    }
+
+    machine mark_one(hle: @mutable BiosHleState, class_id: u32, idx: u64)
+        requires idx < MAX_HLE_EVENTS
+        terminates by MAX_HLE_EVENTS - idx
+        reaches none
+    {
+        match hle.events[idx].allocated && hle.events[idx].enabled && (hle.events[idx].class_id == class_id) {
+            true -> { hle.events[idx].occurred = true; },
+            false -> {}
+        };
+        mark_events_occurred(hle, class_id, idx + 1u64);
+    }
+
+    machine handle_a0_call(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @mutable |memory_map|::Ps1Board<'mem>
+    ) -> bool8
+        reaches none
+    {
+        let fn_id: u32 = |mips_regs|::read_gpr(cpu, 9u32);
+        let ra: u32 = |mips_regs|::read_gpr(cpu, 31u32);
+        let a0: u32 = |mips_regs|::read_gpr(cpu, 4u32);
+        let a1: u32 = |mips_regs|::read_gpr(cpu, 5u32);
+        let a2: u32 = |mips_regs|::read_gpr(cpu, 6u32);
+        hle.a0_calls = hle.a0_calls +% 1u64;
+        record_trace(hle, 1u8, fn_id, ra);
+
+        match fn_id {
+            0x13u32 -> { // setjmp(jmp_buf) -> saves ra,sp,fp,s0..s7,gp and returns 0!
+                let base: u64 = (a0 & 0x001F_FFFCu32) as u64;
+                let ram: @mutable [u32] = @mutable board.memory.main_ram[..];
+                write_ram32(ram, base, ra);
+                write_ram32(ram, base +% 4u64, |mips_regs|::read_gpr(cpu, 29u32));
+                write_ram32(ram, base +% 8u64, |mips_regs|::read_gpr(cpu, 30u32));
+                write_ram32(ram, base +% 12u64, |mips_regs|::read_gpr(cpu, 16u32));
+                write_ram32(ram, base +% 16u64, |mips_regs|::read_gpr(cpu, 17u32));
+                write_ram32(ram, base +% 20u64, |mips_regs|::read_gpr(cpu, 18u32));
+                write_ram32(ram, base +% 24u64, |mips_regs|::read_gpr(cpu, 19u32));
+                write_ram32(ram, base +% 28u64, |mips_regs|::read_gpr(cpu, 20u32));
+                write_ram32(ram, base +% 32u64, |mips_regs|::read_gpr(cpu, 21u32));
+                write_ram32(ram, base +% 36u64, |mips_regs|::read_gpr(cpu, 22u32));
+                write_ram32(ram, base +% 40u64, |mips_regs|::read_gpr(cpu, 23u32));
+                write_ram32(ram, base +% 44u64, |mips_regs|::read_gpr(cpu, 28u32));
+                |mips_regs|::write_gpr(cpu, 2u32, 0u32);
+            },
+            0x14u32 -> { // longjmp(jmp_buf, val)
+                let ram: @[u32] = @board.memory.main_ram[..];
+                let jmp_ra: u32 = read_ram32(ram, a0);
+                |mips_regs|::write_gpr(cpu, 29u32, read_ram32(ram, a0 +% 4u32));
+                |mips_regs|::write_gpr(cpu, 30u32, read_ram32(ram, a0 +% 8u32));
+                |mips_regs|::write_gpr(cpu, 16u32, read_ram32(ram, a0 +% 12u32));
+                |mips_regs|::write_gpr(cpu, 17u32, read_ram32(ram, a0 +% 16u32));
+                |mips_regs|::write_gpr(cpu, 18u32, read_ram32(ram, a0 +% 20u32));
+                |mips_regs|::write_gpr(cpu, 19u32, read_ram32(ram, a0 +% 24u32));
+                |mips_regs|::write_gpr(cpu, 20u32, read_ram32(ram, a0 +% 28u32));
+                |mips_regs|::write_gpr(cpu, 21u32, read_ram32(ram, a0 +% 32u32));
+                |mips_regs|::write_gpr(cpu, 22u32, read_ram32(ram, a0 +% 36u32));
+                |mips_regs|::write_gpr(cpu, 23u32, read_ram32(ram, a0 +% 40u32));
+                |mips_regs|::write_gpr(cpu, 28u32, read_ram32(ram, a0 +% 44u32));
+                |mips_regs|::write_gpr(cpu, 31u32, jmp_ra);
+                |mips_regs|::write_gpr(cpu, 2u32, match a1 == 0u32 { true -> 1u32, false -> a1 });
+            },
+            0x17u32 -> {
+                let res: i32 = hle_strcmp(board.memory.main_ram, a0, a1, 4096u64);
+                |mips_regs|::write_gpr(cpu, 2u32, |bits|::i32_to_u32(res));
+            },
+            0x18u32 -> {
+                let lim: u64 = match (a2 as u64) > 4096u64 { true -> 4096u64, false -> a2 as u64 };
+                let res: i32 = hle_strcmp(board.memory.main_ram, a0, a1, lim);
+                |mips_regs|::write_gpr(cpu, 2u32, |bits|::i32_to_u32(res));
+            },
+            0x19u32 -> {
+                hle_strcpy(board.memory.main_ram, a0, a1, 4096u64);
+                |mips_regs|::write_gpr(cpu, 2u32, a0);
+            },
+            0x1Au32 -> {
+                let lim: u64 = match (a2 as u64) > 4096u64 { true -> 4096u64, false -> a2 as u64 };
+                hle_strcpy(board.memory.main_ram, a0, a1, lim);
+                |mips_regs|::write_gpr(cpu, 2u32, a0);
+            },
+            0x1Bu32 -> {
+                let n: u32 = hle_strlen(board.memory.main_ram, a0, 0u32, 4096u64);
+                |mips_regs|::write_gpr(cpu, 2u32, n);
+            },
+            0x27u32 -> {
+                let lim: u64 = match (a2 as u64) > 262144u64 { true -> 262144u64, false -> a2 as u64 };
+                hle_memcpy(board.memory.main_ram, a1, a0, lim);
+            },
+            0x28u32 -> {
+                let lim: u64 = match (a1 as u64) > 262144u64 { true -> 262144u64, false -> a1 as u64 };
+                hle_memset(board.memory.main_ram, a0, 0u8, lim);
+            },
+            0x2Au32 -> {
+                let lim: u64 = match (a2 as u64) > 262144u64 { true -> 262144u64, false -> a2 as u64 };
+                hle_memcpy(board.memory.main_ram, a0, a1, lim);
+                |mips_regs|::write_gpr(cpu, 2u32, a0);
+            },
+            0x2Bu32 -> {
+                let lim: u64 = match (a2 as u64) > 262144u64 { true -> 262144u64, false -> a2 as u64 };
+                hle_memset(board.memory.main_ram, a0, (a1 & 0xFFu32) as u8, lim);
+                |mips_regs|::write_gpr(cpu, 2u32, a0);
+            },
+            0x2Cu32 -> {
+                let lim: u64 = match (a2 as u64) > 262144u64 { true -> 262144u64, false -> a2 as u64 };
+                hle_memcpy(board.memory.main_ram, a0, a1, lim);
+                |mips_regs|::write_gpr(cpu, 2u32, a0);
+            },
+            0x33u32 -> {
+                let aligned: u32 = (a0 +% 7u32) & (~7u32);
+                let ptr: u32 = match (aligned > 0u32) && (hle.heap_cursor <= hle.heap_end) && (aligned <= (hle.heap_end -% hle.heap_cursor)) {
+                    true -> {
+                        let p: u32 = hle.heap_cursor;
+                        hle.heap_cursor = p +% aligned;
+                        p
+                    },
+                    false -> 0u32
+                };
+                |mips_regs|::write_gpr(cpu, 2u32, ptr);
+            },
+            0x39u32 -> {
+                hle.heap_base = a0;
+                hle.heap_cursor = a0;
+                hle.heap_end = a0 +% a1;
+            },
+            0x44u32 -> {}, // FlushCache
+            0x54u32 -> { |mips_regs|::write_gpr(cpu, 2u32, 1u32); },
+            0x56u32 -> { |mips_regs|::write_gpr(cpu, 2u32, 0x8000_0800u32); }, // GetC0Table
+            0x57u32 -> { |mips_regs|::write_gpr(cpu, 2u32, 0x8000_0600u32); }, // GetB0Table
+            0x9Fu32 -> { board.ram_size_reg = 0x0000_0B88u32; },
+            _ -> { |mips_regs|::write_gpr(cpu, 2u32, 1u32); }
+        };
+        return_to_ra(cpu);
+        true
+    }
+
+    machine handle_b0_call(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @mutable |memory_map|::Ps1Board<'mem>
+    ) -> bool8
+        reaches none
+    {
+        let fn_id: u32 = |mips_regs|::read_gpr(cpu, 9u32);
+        let ra: u32 = |mips_regs|::read_gpr(cpu, 31u32);
+        let a0: u32 = |mips_regs|::read_gpr(cpu, 4u32);
+        let a1: u32 = |mips_regs|::read_gpr(cpu, 5u32);
+        let a2: u32 = |mips_regs|::read_gpr(cpu, 6u32);
+        let a3: u32 = |mips_regs|::read_gpr(cpu, 7u32);
+        hle.b0_calls = hle.b0_calls +% 1u64;
+        record_trace(hle, 2u8, fn_id, ra);
+
+        match fn_id {
+            0x07u32 -> mark_events_occurred(hle, a0, 0u64),
+            0x08u32 -> {
+                let handle: u32 = alloc_event(hle, a0, a1, a2, a3, 0u64);
+                |mips_regs|::write_gpr(cpu, 2u32, handle);
+            },
+            0x09u32 -> {
+                let idx: u64 = (a0 & 0x1Fu32) as u64;
+                hle.events[idx].allocated = false;
+                |mips_regs|::write_gpr(cpu, 2u32, 1u32);
+            },
+            0x0Au32 -> {
+                let idx: u64 = (a0 & 0x1Fu32) as u64;
+                hle.events[idx].occurred = false;
+                |mips_regs|::write_gpr(cpu, 2u32, 1u32);
+            },
+            0x0Bu32 -> {
+                let idx: u64 = (a0 & 0x1Fu32) as u64;
+                let was: bool8 = hle.events[idx].allocated && hle.events[idx].occurred;
+                hle.events[idx].occurred = false;
+                |mips_regs|::write_gpr(cpu, 2u32, match was { true -> 1u32, false -> 0u32 });
+            },
+            0x0Cu32 -> {
+                let idx: u64 = (a0 & 0x1Fu32) as u64;
+                hle.events[idx].enabled = true;
+                |mips_regs|::write_gpr(cpu, 2u32, 1u32);
+            },
+            0x0Du32 -> {
+                let idx: u64 = (a0 & 0x1Fu32) as u64;
+                hle.events[idx].enabled = false;
+                |mips_regs|::write_gpr(cpu, 2u32, 1u32);
+            },
+            0x12u32 -> {
+                hle.pad_buf1 = a0;
+                hle.pad_buf2 = a2;
+                |mips_regs|::write_gpr(cpu, 2u32, 1u32);
+            },
+            0x13u32 -> {
+                hle.pad_started = true;
+                update_hle_pad_buffers(hle, board);
+                |mips_regs|::write_gpr(cpu, 2u32, 1u32);
+            },
+            0x14u32 -> { hle.pad_started = false; },
+            0x17u32 -> {
+                match hle.saved_ctx.active {
+                    true -> restore_and_rfe(hle, cpu, board),
+                    false -> return_from_exception(cpu, cpu.cop0_epc)
+                };
+            },
+            0x18u32 -> { hle.entry_int_buf = 0u32; },
+            0x19u32 -> { hle.entry_int_buf = a0; },
+            0x35u32 -> { |mips_regs|::write_gpr(cpu, 2u32, a2); }, // write(fd, buf, len) -> len
+            0x4Au32 -> { hle.card_started = false; |mips_regs|::write_gpr(cpu, 2u32, 1u32); },
+            0x4Bu32 -> { hle.card_started = true; |mips_regs|::write_gpr(cpu, 2u32, 1u32); },
+            0x4Cu32 -> { hle.card_started = false; |mips_regs|::write_gpr(cpu, 2u32, 1u32); },
+            0x56u32 -> { |mips_regs|::write_gpr(cpu, 2u32, 0x8000_0800u32); }, // GetC0Table
+            0x57u32 -> { |mips_regs|::write_gpr(cpu, 2u32, 0x8000_0600u32); }, // GetB0Table
+            0x5Bu32 -> {
+                let old: u32 = match hle.pad_auto_ack { true -> 1u32, false -> 0u32 };
+                hle.pad_auto_ack = a0 != 0u32;
+                |mips_regs|::write_gpr(cpu, 2u32, old);
+            },
+            _ -> { |mips_regs|::write_gpr(cpu, 2u32, 1u32); }
+        };
+        match fn_id != 0x17u32 {
+            true -> return_to_ra(cpu),
+            false -> {}
+        };
+        true
+    }
+
+    machine alloc_event(hle: @mutable BiosHleState, class_id: u32, spec: u32, mode: u32, handler: u32, idx: u64) -> u32
+        requires idx <= MAX_HLE_EVENTS
+        terminates by MAX_HLE_EVENTS - idx
+        reaches none
+    {
+        transition idx < MAX_HLE_EVENTS {
+            false -> 0xFFFF_FFFFu32,
+            true -> try_slot(hle, class_id, spec, mode, handler, idx)
+        }
+    }
+
+    machine try_slot(hle: @mutable BiosHleState, class_id: u32, spec: u32, mode: u32, handler: u32, idx: u64) -> u32
+        requires idx < MAX_HLE_EVENTS
+        terminates by MAX_HLE_EVENTS - idx
+        reaches none
+    {
+        transition !hle.events[idx].allocated {
+            false -> alloc_event(hle, class_id, spec, mode, handler, idx + 1u64),
+            true -> init_slot(hle, class_id, spec, mode, handler, idx)
+        }
+    }
+
+    machine init_slot(hle: @mutable BiosHleState, class_id: u32, spec: u32, mode: u32, handler: u32, idx: u64) -> u32
+        requires idx < MAX_HLE_EVENTS
+        reaches none
+    {
+        hle.events[idx] = HleEvent {
+            allocated: true,
+            enabled: false,
+            occurred: false,
+            class_id: class_id,
+            spec: spec,
+            mode: mode,
+            handler_pc: handler
+        };
+        0xF100_0000u32 | (idx as u32)
+    }
+
+    machine handle_c0_call(
+        hle: @mutable BiosHleState,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        board: @mutable |memory_map|::Ps1Board<'mem>
+    ) -> bool8
+        reaches none
+    {
+        let fn_id: u32 = |mips_regs|::read_gpr(cpu, 9u32);
+        let ra: u32 = |mips_regs|::read_gpr(cpu, 31u32);
+        let a0: u32 = |mips_regs|::read_gpr(cpu, 4u32);
+        let a1: u32 = |mips_regs|::read_gpr(cpu, 5u32);
+        hle.c0_calls = hle.c0_calls +% 1u64;
+        record_trace(hle, 3u8, fn_id, ra);
+
+        match fn_id {
+            0x02u32 -> { // SysEnqIntRP(priority, struc) -> prepend to chain!
+                let p: u64 = (a0 & 3u32) as u64;
+                let old_head: u32 = hle.irq_chain_heads[p];
+                write_ram32(board.memory.main_ram, (a1 & 0x001F_FFFCu32) as u64, old_head);
+                hle.irq_chain_heads[p] = a1;
+                |mips_regs|::write_gpr(cpu, 2u32, 1u32);
+            },
+            0x03u32 -> { // SysDeqIntRP(priority, struc)
+                let p: u64 = (a0 & 3u32) as u64;
+                let next_p: u32 = read_ram32(board.memory.main_ram, a1);
+                match hle.irq_chain_heads[p] == a1 {
+                    true -> { hle.irq_chain_heads[p] = next_p; },
+                    false -> {}
+                };
+                |mips_regs|::write_gpr(cpu, 2u32, 1u32);
+            },
+            0x0Au32 -> { // ChangeClearRCnt(t, flag)
+                let t: u64 = (a0 & 3u32) as u64;
+                let old: u32 = match hle.rcnt_auto_ack[t] { true -> 1u32, false -> 0u32 };
+                hle.rcnt_auto_ack[t] = a1 != 0u32;
+                |mips_regs|::write_gpr(cpu, 2u32, old);
+            },
+            _ -> { |mips_regs|::write_gpr(cpu, 2u32, 1u32); }
+        };
+        return_to_ra(cpu);
+        true
+    }
+
+    machine hle_strlen(ram: @[u32], ptr: u32, acc: u32, budget: u64) -> u32
+        terminates by budget
+        reaches none
+    {
+        transition budget > 0u64 {
+            false -> acc,
+            true -> chk_z(ram, ptr, acc, budget)
+        }
+    }
+
+    machine chk_z(ram: @[u32], ptr: u32, acc: u32, budget: u64) -> u32
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let ch: u8 = read_ram8(ram, ptr +% acc);
+        transition ch == 0u8 {
+            true -> acc,
+            false -> hle_strlen(ram, ptr, acc +% 1u32, budget - 1u64)
+        }
+    }
+
+    machine hle_strcmp(ram: @[u32], a: u32, b: u32, budget: u64) -> i32
+        terminates by budget
+        reaches none
+    {
+        transition budget > 0u64 {
+            false -> 0,
+            true -> cmp_step(ram, a, b, budget)
+        }
+    }
+
+    machine cmp_step(ram: @[u32], a: u32, b: u32, budget: u64) -> i32
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let ca: u8 = read_ram8(ram, a);
+        let cb: u8 = read_ram8(ram, b);
+        transition (ca != cb) || (ca == 0u8) {
+            true -> (ca as i32) -% (cb as i32),
+            false -> hle_strcmp(ram, a +% 1u32, b +% 1u32, budget - 1u64)
+        }
+    }
+
+    machine hle_strcpy(ram: @mutable [u32], dst: u32, src: u32, budget: u64)
+        terminates by budget
+        reaches none
+    {
+        transition budget > 0u64 {
+            false -> {},
+            true -> cp_c(ram, dst, src, budget)
+        }
+    }
+
+    machine cp_c(ram: @mutable [u32], dst: u32, src: u32, budget: u64)
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let c: u8 = read_ram8(ram, src);
+        write_ram8(ram, dst, c);
+        transition c == 0u8 {
+            true -> {},
+            false -> hle_strcpy(ram, dst +% 1u32, src +% 1u32, budget - 1u64)
+        }
+    }
+
+    machine hle_memcpy(ram: @mutable [u32], dst: u32, src: u32, rem: u64)
+        terminates by rem
+        reaches none
+    {
+        transition rem > 0u64 {
+            false -> {},
+            true -> cp_m(ram, dst, src, rem)
+        }
+    }
+
+    machine cp_m(ram: @mutable [u32], dst: u32, src: u32, rem: u64)
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        write_ram8(ram, dst, read_ram8(ram, src));
+        hle_memcpy(ram, dst +% 1u32, src +% 1u32, rem - 1u64);
+    }
+
+    machine hle_memset(ram: @mutable [u32], dst: u32, val: u8, rem: u64)
+        terminates by rem
+        reaches none
+    {
+        transition rem > 0u64 {
+            false -> {},
+            true -> set_m(ram, dst, val, rem)
+        }
+    }
+
+    machine set_m(ram: @mutable [u32], dst: u32, val: u8, rem: u64)
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        write_ram8(ram, dst, val);
+        hle_memset(ram, dst +% 1u32, val, rem - 1u64);
+    }
+}

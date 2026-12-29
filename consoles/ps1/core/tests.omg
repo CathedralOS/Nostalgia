@@ -1,0 +1,711 @@
+// Verification suite for `yaroze_core` PlayStation 1 silicon.
+//
+// Exercises:
+//   1. End-to-end R3000A + Bus + GPU GP0 fill & Gouraud triangle rasterization + scanout hash
+//   2. GTE COP2 RTPS/NCLIP/AVSZ3 3D projection math
+//   3. DMA Channel 6 OTC reverse ordering table + DMA Channel 2 GPU linked-list + cycle-loop fault guard
+//   4. CD-ROM physical lid-open mid-read INT5 fault, scratch retry delay, and swap trick
+//   5. SIO0 Memory Card sector write & authentic mid-write hot-unplug partial-sector corruption
+//   6. SIO1 2-console PlayStation Link Cable byte exchange & hot-disconnect
+
+use {silicon_core}/fault.omg;
+use {silicon_interconnects}/serial_link.omg;
+use bits.omg;
+use cdrom.omg;
+use cdrom/sbi.omg;
+use console.omg;
+use dma.omg;
+use gpu.omg;
+use gte.omg;
+use interrupts.omg;
+use iso9660.omg;
+use mdec.omg;
+use memory_map.omg;
+use peripherals.omg;
+use sio0.omg;
+use sio1.omg;
+use spu.omg;
+use timers.omg;
+
+public trait YarozeCoreTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine assert_true(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+public machine test_gte_projection_and_nclip(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    mutable g: |gte|::GteState = |gte|::create_gte();
+    // Identity rotation matrix (4096 = 1.0 in 1.3.12 fixed point), TRX=0, TRY=0, TRZ=256
+    |gte|::Ps1GteCop2::write_control(@mutable g, 0u32, 0x0000_1000u32); // RT11=4096, RT12=0
+    |gte|::Ps1GteCop2::write_control(@mutable g, 1u32, 0x0000_0000u32); // RT13=0, RT21=0
+    |gte|::Ps1GteCop2::write_control(@mutable g, 2u32, 0x0000_1000u32); // RT22=4096, RT23=0
+    |gte|::Ps1GteCop2::write_control(@mutable g, 3u32, 0x0000_0000u32); // RT31=0, RT32=0
+    |gte|::Ps1GteCop2::write_control(@mutable g, 4u32, 0x0000_1000u32); // RT33=4096
+    |gte|::Ps1GteCop2::write_control(@mutable g, 5u32, 0u32);           // TRX=0
+    |gte|::Ps1GteCop2::write_control(@mutable g, 6u32, 0u32);           // TRY=0
+    |gte|::Ps1GteCop2::write_control(@mutable g, 7u32, 256u32);         // TRZ=256
+    |gte|::Ps1GteCop2::write_control(@mutable g, 24u32, 160u32 <<% 16u32); // OFX = 160.0
+    |gte|::Ps1GteCop2::write_control(@mutable g, 25u32, 120u32 <<% 16u32); // OFY = 120.0
+    |gte|::Ps1GteCop2::write_control(@mutable g, 26u32, 256u32);         // H = 256
+
+    // Vertex 0: (32, -16, 0) -> with TRZ=256, H=256 -> SX = 160 + 32 = 192, SY = 120 - 16 = 104
+    |gte|::Ps1GteCop2::write_data(@mutable g, 0u32, (0xFFF0u32 <<% 16u32) | 32u32);
+    |gte|::Ps1GteCop2::write_data(@mutable g, 1u32, 0u32);
+
+    // Execute RTPS with sf=1 (bit 19)
+    let cycles: u32 = |gte|::Ps1GteCop2::execute_command(@mutable g, (1u32 <<% 19u32) | 0x01u32);
+    assert_true(cycles == 15u32);
+    let sxy2: u32 = |gte|::Ps1GteCop2::read_data(@mutable g, 14u32);
+    let sx: i16 = |bits|::u16_to_i16((sxy2 & 0xFFFFu32) as u16);
+    let sy: i16 = |bits|::u16_to_i16(((sxy2 >>% 16u32) & 0xFFFFu32) as u16);
+    assert_true(sx == 192);
+    assert_true(sy == 104);
+    assert_true(|gte|::Ps1GteCop2::read_data(@mutable g, 19u32) == 256u32);
+
+    // Push 3 screen vertices forming a triangle: (0,0), (10,0), (0,10) -> NCLIP area = 100
+    |gte|::Ps1GteCop2::write_data(@mutable g, 12u32, 0u32);
+    |gte|::Ps1GteCop2::write_data(@mutable g, 13u32, 10u32);
+    |gte|::Ps1GteCop2::write_data(@mutable g, 14u32, 10u32 <<% 16u32);
+    _ = |gte|::Ps1GteCop2::execute_command(@mutable g, 0x06u32);
+    assert_true(|gte|::Ps1GteCop2::read_data(@mutable g, 24u32) == 100u32);
+}
+
+public machine test_gpu_raster_and_dma_otc_linked_list(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    mutable bios: [u8; 64];
+    mutable disc: [u8; 64];
+    mutable bufs: |memory_map|::Ps1RamBuffers;
+    let backing: |memory_map|::Ps1MemoryBacking = |memory_map|::bind_ps1_ram_buffers(@bios[..], @disc[..], @mutable bufs);
+    mutable console: |console|::Ps1Console = |console|::create_ps1_console(backing, 0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+
+    // Enable display (GP1 03h param 0) and set 320x240 mode (GP1 08h param 1).
+    |gpu|::write_gp1(@mutable console.board.gpu, 0x0300_0000u32);
+    |gpu|::write_gp1(@mutable console.board.gpu, 0x0800_0001u32);
+
+    // Build a 1-node GPU Linked-List packet at RAM 0x001000:
+    // Header: 4 words, end-of-list (0x04FF_FFFF), drawing a red triangle (GP0 20h)
+    |memory_map|::write_main_ram_u32(@mutable console.board, 0x001000u32, 0x04FF_FFFFu32);
+    |memory_map|::write_main_ram_u32(@mutable console.board, 0x001004u32, 0x2000_00FFu32); // Flat red
+    |memory_map|::write_main_ram_u32(@mutable console.board, 0x001008u32, (10u32 <<% 16u32) | 10u32);
+    |memory_map|::write_main_ram_u32(@mutable console.board, 0x00100Cu32, (10u32 <<% 16u32) | 50u32);
+    |memory_map|::write_main_ram_u32(@mutable console.board, 0x001010u32, (50u32 <<% 16u32) | 10u32);
+
+    // Enable DMA Ch2 (GPU, bit 11) and Ch6 (OTC, bit 27) in DPCR (0x70).
+    |dma|::write_dma_reg(@mutable console.board.dma, 0x70u32, 0x0F65_4B21u32, @mutable console.board.interrupts);
+
+    // Trigger DMA Ch2 Linked-List (SyncMode 2, RAM->GPU, Start/Busy = 0x0100_0401)
+    |dma|::write_dma_reg(@mutable console.board.dma, 0x20u32, 0x001000u32, @mutable console.board.interrupts);
+    |dma|::write_dma_reg(@mutable console.board.dma, 0x28u32, 0x0100_0401u32, @mutable console.board.interrupts);
+    let dma_words: u64 = |memory_map|::service_pending_dma(@mutable console.board);
+    assert_true(dma_words == 5u64);
+    assert_true(console.board.gpu.primitives_drawn == 1u64);
+
+    // Scan out and check pixel (15, 15) inside the triangle is bright red (0x00FF_0000)!
+    let hash1: u64 = |console|::console_scanout_and_hash(@mutable console);
+    assert_true(hash1 != 0u64);
+    let fb_idx: u64 = 15u64 * 320u64 + 15u64;
+    let px_inside: u32 = read_fb_px(console.board.memory.framebuffer[..], fb_idx);
+    assert_true(px_inside == 0x00FF_0000u32);
+
+    // Verify DMA Ch6 OTC reverse clear ordering table (4 entries at 0x200C -> 0x2008 -> 0x2004 -> 0x2000=END)
+    |dma|::write_dma_reg(@mutable console.board.dma, 0x60u32, 0x00200Cu32, @mutable console.board.interrupts);
+    |dma|::write_dma_reg(@mutable console.board.dma, 0x64u32, 4u32, @mutable console.board.interrupts);
+    |dma|::write_dma_reg(@mutable console.board.dma, 0x68u32, 0x1100_0002u32, @mutable console.board.interrupts);
+    _ = |memory_map|::service_pending_dma(@mutable console.board);
+    assert_true(|memory_map|::read_main_ram_u32(@console.board, 0x00200Cu32) == 0x0000_2008u32);
+    assert_true(|memory_map|::read_main_ram_u32(@console.board, 0x002000u32) == 0x00FF_FFFFu32);
+
+    machine read_fb_px(fb: @[u32], idx: u64) -> u32 reaches none {
+        transition idx < fb.length {
+            true -> load_fb(fb, idx),
+            false -> 0u32
+        }
+
+        machine load_fb(fb: @[u32], idx: u64) -> u32
+            requires idx < fb.length
+            reaches none
+        {
+            fb[idx]
+        }
+    }
+}
+
+public machine test_cdrom_lid_open_mid_read_and_swap_trick(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    mutable cd: |cdrom|::Ps1Cdrom = |cdrom|::create_cdrom();
+    mutable irqs: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+    mutable fake_disc: [u8; 4704]; // 2 raw 2352-byte sectors
+    fake_disc[24u64] = 0x5Au8;
+    fake_disc[25u64] = 0xA5u8;
+
+    |cdrom|::insert_disc_image(@mutable cd, 4704u64, |peripherals|::clean_disc_profile());
+    // Clear initial shell latch via Getstat (0x01)
+    |cdrom|::write_cdrom_reg(@mutable cd, 1u32, 0x01u8, @mutable irqs);
+    |cdrom|::sync_cdrom(@mutable cd, 4000u64, fake_disc[..], @mutable irqs);
+    |cdrom|::write_cdrom_reg(@mutable cd, 0u32, 1u8, @mutable irqs);
+    |cdrom|::write_cdrom_reg(@mutable cd, 3u32, 0x1Fu8, @mutable irqs);
+    |cdrom|::write_cdrom_reg(@mutable cd, 0u32, 0u8, @mutable irqs);
+
+    // Start ReadN (0x06)
+    |cdrom|::write_cdrom_reg(@mutable cd, 1u32, 0x06u8, @mutable irqs);
+    |cdrom|::sync_cdrom(@mutable cd, 8000u64, fake_disc[..], @mutable irqs);
+    assert_true(cd.reading);
+    // Ack INT3
+    |cdrom|::write_cdrom_reg(@mutable cd, 0u32, 1u8, @mutable irqs);
+    |cdrom|::write_cdrom_reg(@mutable cd, 3u32, 0x1Fu8, @mutable irqs);
+
+    // Physically pop open the disc lid mid-read! Must stop motor & fire INT5 error!
+    |cdrom|::set_disc_lid_open(@mutable cd, true, @mutable irqs);
+    assert_true(cd.lid_open);
+    assert_true(!cd.reading);
+    assert_true(!cd.motor_on);
+    assert_true(cd.irq_flag == 5u8);
+    assert_true((|cdrom|::compute_stat_byte(@cd) & |cdrom|::CD_STAT_SHELL_OPEN) != 0u8);
+
+    // Now test the classic "swap trick": lid sensor jammed closed lets disc swap happen invisibly!
+    |cdrom|::set_disc_lid_open(@mutable cd, false, @mutable irqs);
+    mutable jammed_surface: |peripherals|::DiscSurfaceProfile = |peripherals|::clean_disc_profile();
+    jammed_surface.lid_sensor_jammed_closed = true;
+    |cdrom|::insert_disc_image(@mutable cd, 4704u64, jammed_surface);
+    cd.shell_was_opened_latch = false;
+    |cdrom|::set_disc_lid_open(@mutable cd, true, @mutable irqs);
+    assert_true(!cd.lid_open);
+}
+
+public machine test_memcard_mid_write_hot_unplug_corruption(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    mutable sio: |sio0|::Ps1Sio0 = |sio0|::create_sio0();
+    mutable irqs: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+    mutable mc1: [u8; 131072];
+    mutable mc2: [u8; 131072];
+
+    // Pre-fill sector 1 with 0xAA.
+    mc1[128u64] = 0xAAu8;
+    mc1[129u64] = 0xAAu8;
+    mc1[130u64] = 0xAAu8;
+
+    // Select Slot 1 (TXEN | SEL = 0x0003) and begin a 'W' (0x57) write to sector 0x0001.
+    |sio0|::write_sio0_reg(@mutable sio, 0xAu32, 0x0003u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs);
+    |sio0|::write_sio0_reg(@mutable sio, 0x0u32, 0x81u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs); // Addr
+    |sio0|::write_sio0_reg(@mutable sio, 0x0u32, 0x57u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs); // 'W'
+    |sio0|::write_sio0_reg(@mutable sio, 0x0u32, 0x00u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs); // ID1 (0x5A)
+    assert_true((|sio0|::read_sio0_reg(@mutable sio, 0x0u32) & 0xFFu32) == 0x5Au32);
+    |sio0|::write_sio0_reg(@mutable sio, 0x0u32, 0x00u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs); // ID2 (0x5D)
+    assert_true((|sio0|::read_sio0_reg(@mutable sio, 0x0u32) & 0xFFu32) == 0x5Du32);
+    |sio0|::write_sio0_reg(@mutable sio, 0x0u32, 0x00u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs); // MSB
+    |sio0|::write_sio0_reg(@mutable sio, 0x0u32, 0x01u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs); // LSB
+    // Stream only 2 of 128 bytes (0x11, 0x22) into sector 1...
+    |sio0|::write_sio0_reg(@mutable sio, 0x0u32, 0x11u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs);
+    |sio0|::write_sio0_reg(@mutable sio, 0x0u32, 0x22u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs);
+    assert_true(sio.memcards[0u64].write_in_progress);
+
+    // RIP OUT THE MEMORY CARD MID-WRITE!
+    let corrupted: bool8 = |sio0|::hot_unplug_memcard_slot(@mutable sio, 0u64);
+    assert_true(corrupted);
+    assert_true(sio.memcards[0u64].corrupted_by_hot_unplug);
+    assert_true(sio.memcards[0u64].corrupted_sector == 1u16);
+    assert_true(sio.memcards[0u64].bytes_written_before_yank == 2u16);
+    // Authentic torn sector: first 2 bytes are new (0x11, 0x22), byte 2 is STILL old (0xAA)!
+    assert_true(mc1[128u64] == 0x11u8);
+    assert_true(mc1[129u64] == 0x22u8);
+    assert_true(mc1[130u64] == 0xAAu8);
+
+    // Subsequent byte shift returns open-bus 0xFF and drops /ACK!
+    |sio0|::write_sio0_reg(@mutable sio, 0x0u32, 0x33u32, @mutable mc1[..], @mutable mc2[..], @mutable irqs);
+    assert_true((|sio0|::read_sio0_reg(@mutable sio, 0x0u32) & 0xFFu32) == 0xFFu32);
+    assert_true(!sio.ack_input_level);
+
+    // Verify authentic SIO0 async `/ACK` IRQ7 timing (does NOT fire at 0 cycles, fires after ~520 cycles)
+    // AND verify standard DigitalPad (`0x41`) rejects DualShock `0x43` config-mode probes (PsyQ libpad).
+    mutable pad_sio: |sio0|::Ps1Sio0 = |sio0|::create_sio0();
+    mutable pad_irqs: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+    |sio0|::set_pad_buttons(@mutable pad_sio, 0u64, |peripherals|::PAD_START | |peripherals|::PAD_CROSS);
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0xAu32, 0x1003u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0x0u32, 0x01u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    assert_true((pad_irqs.i_stat & (1u16 <<% 7u16)) == 0u16);
+    |sio0|::sync_sio0(@mutable pad_sio, 1000u64, @mutable pad_irqs);
+    |sio0|::sync_sio0(@mutable pad_sio, 1600u64, @mutable pad_irqs);
+    assert_true((pad_irqs.i_stat & (1u16 <<% 7u16)) != 0u16);
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0x0u32, 0x42u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    assert_true((|sio0|::read_sio0_reg(@mutable pad_sio, 0x0u32) & 0xFFu32) == 0x41u32);
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0x0u32, 0x00u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    assert_true((|sio0|::read_sio0_reg(@mutable pad_sio, 0x0u32) & 0xFFu32) == 0x5Au32);
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0x0u32, 0x00u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    assert_true((|sio0|::read_sio0_reg(@mutable pad_sio, 0x0u32) & 0xFFu32) == (0xFFu32 ^ 0x08u32));
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0x0u32, 0x00u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    assert_true((|sio0|::read_sio0_reg(@mutable pad_sio, 0x0u32) & 0xFFu32) == (0xFFu32 ^ 0x40u32));
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0xAu32, 0x0000u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0xAu32, 0x1003u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0x0u32, 0x01u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    |sio0|::write_sio0_reg(@mutable pad_sio, 0x0u32, 0x43u32, @mutable mc1[..], @mutable mc2[..], @mutable pad_irqs);
+    assert_true((|sio0|::read_sio0_reg(@mutable pad_sio, 0x0u32) & 0xFFu32) == 0xFFu32);
+    assert_true(!pad_sio.pads[0u64].config_mode);
+}
+
+public machine test_sio1_link_cable_exchange(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    mutable sio_a: |sio1|::Ps1Sio1 = |sio1|::create_sio1();
+    mutable sio_b: |sio1|::Ps1Sio1 = |sio1|::create_sio1();
+    mutable irq_a: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+    mutable irq_b: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+
+    |sio1|::set_link_contact(@mutable sio_a, |serial_link|::ContactState::Connected);
+    |sio1|::set_link_contact(@mutable sio_b, |serial_link|::ContactState::Connected);
+    |sio1|::write_sio1_reg(@mutable sio_b, 0xAu32, 0x0800u32); // Enable RX IRQ on Console B
+    |sio1|::write_sio1_reg(@mutable sio_a, 0x0u32, 0x42u32);   // Console A sends 0x42
+
+    let transferred: bool8 = |sio1|::transfer_link_cable(@mutable sio_a, @mutable irq_a, @mutable sio_b, @mutable irq_b);
+    assert_true(transferred);
+    assert_true(|sio1|::read_sio1_reg(@mutable sio_b, 0x0u32) == 0x42u32);
+    assert_true((irq_b.i_stat & |interrupts|::IRQ_SIO1) != 0u16);
+}
+
+public machine test_mdec_idct_and_iso_cnf_parser(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    // 1. Verify SYSTEM.CNF parser extracts the exact PS1 executable path.
+    let cnf: @[u8] = "BOOT = cdrom:\\SCUS_944.26;1\r\nTCB = 4\r\nEVENT = 10\r\n";
+    let parsed: |iso9660|::IsoPathBuf = |iso9660|::parse_system_cnf_boot_path(cnf);
+    assert_true(parsed.length == 13u64);
+    assert_true((parsed.bytes[0u64] == 83u8) && (parsed.bytes[1u64] == 67u8) && (parsed.bytes[4u64] == 95u8));
+
+    // 2. Verify MDEC SetQuant + SetScale + DecodeMacroblock produces 128 RGB15 output words.
+    mutable m: |mdec|::Ps1Mdec = |mdec|::create_mdec();
+    |mdec|::write_mdec_command(@mutable m, 0x4000_0001u32); // SetQuantTable (Y + UV = 32 words)
+    send_const_words(@mutable m, 0x0101_0101u32, 32u64);
+    |mdec|::write_mdec_command(@mutable m, 0x6000_0000u32); // SetScaleTable (32 words)
+    send_const_words(@mutable m, 0x2000_2000u32, 32u64);
+    // Decode 1 macroblock (6 blocks: Cr, Cb, Y0..Y3), each with DC=32 + EOB (0xFE00) -> 6 words!
+    |mdec|::write_mdec_command(@mutable m, 0x3800_0006u32); // 15-bit output, 6 param words
+    send_const_words(@mutable m, 0xFE00_0420u32, 6u64);
+    assert_true(m.blocks_decoded == 1u64);
+    assert_true(m.out_count == 128u32);
+
+    machine send_const_words(m: @mutable |mdec|::Ps1Mdec, w: u32, rem: u64)
+        terminates by rem
+        reaches none
+    {
+        transition rem > 0u64 {
+            false -> {},
+            true -> step_w(m, w, rem)
+        }
+    }
+
+    machine step_w(m: @mutable |mdec|::Ps1Mdec, w: u32, rem: u64)
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        |mdec|::write_mdec_command(m, w);
+        send_const_words(m, w, rem - 1u64);
+    }
+}
+
+public machine test_spu_gaussian_noise_and_multitrack_cdda(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    // 1. Multi-track CD-ROM TOC (`GetTN`, `GetTD`) and Redbook CD-DA Play streaming -> SPU FIFO.
+    mutable cd: |cdrom|::Ps1Cdrom = |cdrom|::create_cdrom();
+    mutable spu: |spu|::Ps1Spu = |spu|::create_spu();
+    mutable irqs: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+    mutable disc: [u8; 4704]; // 2 raw 2352-byte sectors (Track 1 @ LBA 0, Track 2 Audio @ LBA 1)
+    // Put a non-zero 16-bit PCM stereo sample (L=+16384=0x4000, R=-16384=0xC000) in Track 2 (LBA 1).
+    disc[2352u64] = 0x00u8;
+    disc[2353u64] = 0x40u8;
+    disc[2354u64] = 0x00u8;
+    disc[2355u64] = 0xC0u8;
+
+    |cdrom|::insert_disc_image(@mutable cd, 4704u64, |peripherals|::clean_disc_profile());
+    cd.shell_was_opened_latch = false;
+    |cdrom|::register_cd_track(@mutable cd, 1u8, 0u32, false);
+    |cdrom|::register_cd_track(@mutable cd, 2u8, 1u32, true);
+
+    // GetTN (0x13) must report Track 1 .. Track 2.
+    |cdrom|::write_cdrom_reg(@mutable cd, 1u32, 0x13u8, @mutable irqs);
+    |cdrom|::sync_cdrom(@mutable cd, 4000u64, disc[..], @mutable irqs);
+    _ = |cdrom|::read_cdrom_reg(@mutable cd, 1u32); // stat
+    let first_trk: u8 = |cdrom|::read_cdrom_reg(@mutable cd, 1u32);
+    let last_trk: u8 = |cdrom|::read_cdrom_reg(@mutable cd, 1u32);
+    assert_true((first_trk == 0x01u8) && (last_trk == 0x02u8));
+
+    // Ack INT3, then Play Track 2 (0x03 with param 0x02).
+    |cdrom|::write_cdrom_reg(@mutable cd, 0u32, 1u8, @mutable irqs);
+    |cdrom|::write_cdrom_reg(@mutable cd, 3u32, 0x1Fu8, @mutable irqs);
+    |cdrom|::write_cdrom_reg(@mutable cd, 0u32, 0u8, @mutable irqs);
+    |cdrom|::write_cdrom_reg(@mutable cd, 2u32, 0x02u8, @mutable irqs);
+    |cdrom|::write_cdrom_reg(@mutable cd, 1u32, 0x03u8, @mutable irqs);
+    |cdrom|::sync_cdrom(@mutable cd, 8000u64, disc[..], @mutable irqs);
+    assert_true(cd.playing && (cd.current_lba == 1u32));
+    |cdrom|::write_cdrom_reg(@mutable cd, 0u32, 1u8, @mutable irqs);
+    |cdrom|::write_cdrom_reg(@mutable cd, 3u32, 0x1Fu8, @mutable irqs);
+    // Advance 500,000 cycles (> 1 Redbook sector @ 451,584 cycles) -> triggers CD-DA decode!
+    |cdrom|::sync_cdrom(@mutable cd, 508000u64, disc[..], @mutable irqs);
+    assert_true(cd.cdda_pending_decode && (cd.cdda_pending_lba == 1u32));
+
+    |spu|::decode_cdda_sector(@mutable spu, disc[..], cd.cdda_pending_lba);
+    assert_true(spu.cd_audio.cd_audio_count == 588u32);
+    assert_true((spu.cd_audio.cd_audio_l[0u64] == 16384) && (spu.cd_audio.cd_audio_r[0u64] == -16384));
+
+    // 2. Verify SPU 44.1 kHz mixing with CD Audio enabled + Noise Generator advances non-zero output.
+    mutable spu_ram: [u8; 64];
+    mutable audio_out: [i16; 16];
+    mutable cur: u64 = 0u64;
+    |spu|::write_spu_reg16(@mutable spu, 0x1AAu32, 0xC001u16, @mutable spu_ram[..], @mutable irqs); // SPU Enable + Unmute + CD Audio
+    |spu|::sync_spu(@mutable spu, 768u64 * 4u64, @mutable spu_ram[..], @mutable audio_out[..], @mutable cur, @mutable irqs);
+    assert_true(cur == 8u64);
+    assert_true((audio_out[0u64] > 0) && (audio_out[1u64] < 0));
+}
+
+public machine test_dma_subword_dicr_and_dpcr_rescan(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    mutable d: |dma|::Ps1Dma = |dma|::create_dma();
+    mutable irqs: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+
+    // Verify 8-bit sub-word write to DICR byte 2 (0x1F8010F6 -> offset 0x76) sets DMA3 IRQ enable
+    // and master enable without clobbering pending W1C flag bits in byte 3.
+    |dma|::write_dma_reg_subword(@mutable d, 0x76u32, 1u32, 0x88u32, @mutable irqs); // bit 23 (master) + bit 19 (ch3)
+    assert_true(|dma|::read_dma_reg_subword(@d, 0x76u32, 1u32) == 0x88u32);
+    assert_true((d.dicr & 0x00FF_0000u32) == 0x0088_0000u32);
+
+    // Finish channel 3 transfer -> sets DICR bit 27 flag and raises IRQ3.
+    |dma|::finish_channel_transfer(@mutable d, 3u64, @mutable irqs);
+    assert_true((d.dicr & 0x8800_0000u32) == 0x8800_0000u32);
+    assert_true((irqs.i_stat & (1u16 <<% 3u16)) != 0u16);
+
+    // Another byte write to byte 2 (offset 0x76) must NOT clear byte 3 W1C flag bit 27!
+    |dma|::write_dma_reg_subword(@mutable d, 0x76u32, 1u32, 0x80u32, @mutable irqs);
+    assert_true((d.dicr & 0x0800_0000u32) == 0x0800_0000u32);
+
+    // Authentic PS1 DICR bit 31 = bit15 || (bit23 && (bits24..30 != 0)):
+    // ResetCallback writes 0x0000_0000 (bit23=0 -> bit31 drops to 0, bit27 stays latched);
+    // then enabling bit23 with only ch4 (0x0090_0000, ch3 disabled) MUST raise bit31 & IRQ3!
+    |dma|::write_dma_reg(@mutable d, 0x74u32, 0x0000_0000u32, @mutable irqs);
+    assert_true((d.dicr & 0x8800_0000u32) == 0x0800_0000u32);
+    |interrupts|::write_i_stat(@mutable irqs, 0x0000u32);
+    |dma|::write_dma_reg(@mutable d, 0x74u32, 0x0090_0000u32, @mutable irqs);
+    assert_true((d.dicr & 0x8800_0000u32) == 0x8800_0000u32);
+    assert_true((irqs.i_stat & (1u16 <<% 3u16)) != 0u16);
+
+    // Byte write to byte 3 (offset 0x77) with bit 3 (0x08) acknowledges bit 27 and drops bit 31.
+    |dma|::write_dma_reg_subword(@mutable d, 0x77u32, 1u32, 0x08u32, @mutable irqs);
+    assert_true((d.dicr & 0x8800_0000u32) == 0u32);
+
+    // Latch CHCR.24 on channel 2 while DPCR bit 11 is disabled, then enable via DPCR subword write.
+    |dma|::write_dma_reg(@mutable d, 0x70u32, 0x0765_4321u32, @mutable irqs); // ch2 bit 11 = 0
+    |dma|::write_dma_reg(@mutable d, 0x20u32, 0x0001_0000u32, @mutable irqs);
+    |dma|::write_dma_reg(@mutable d, 0x24u32, 0x0001_0004u32, @mutable irqs);
+    |dma|::write_dma_reg(@mutable d, 0x28u32, 0x0100_0401u32, @mutable irqs); // SyncMode 2, Start/Busy
+    assert_true((d.pending_mask & 4u8) == 0u8);
+    |dma|::write_dma_reg_subword(@mutable d, 0x71u32, 1u32, 0x4Bu32, @mutable irqs); // sets bit 11!
+    assert_true((d.pending_mask & 4u8) != 0u8);
+}
+
+public machine test_gpu_lines_and_mdec_idct_unity_gain(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    mutable g: |gpu|::Ps1Gpu = |gpu|::create_gpu();
+    mutable irqs: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+    mutable vram: [u16; 524288];
+    // Configure drawing clip (0,0)..(63,63)
+    |gpu|::write_gp0(@mutable g, 0xE300_0000u32, @mutable vram[..], @mutable irqs);
+    |gpu|::write_gp0(@mutable g, 0xE400_FC3Fu32, @mutable vram[..], @mutable irqs);
+    |gpu|::write_gp0(@mutable g, 0xE500_0000u32, @mutable vram[..], @mutable irqs);
+
+    // GP0 0x48: Flat monochrome polyline from (2,2) -> (10,2) -> (10,10), pure red (0x0000FF), terminated by 0x5555_5555.
+    |gpu|::write_gp0(@mutable g, 0x4800_00FFu32, @mutable vram[..], @mutable irqs);
+    |gpu|::write_gp0(@mutable g, (2u32 <<% 16u32) | 2u32, @mutable vram[..], @mutable irqs);
+    |gpu|::write_gp0(@mutable g, (2u32 <<% 16u32) | 10u32, @mutable vram[..], @mutable irqs);
+    |gpu|::write_gp0(@mutable g, (10u32 <<% 16u32) | 10u32, @mutable vram[..], @mutable irqs);
+    |gpu|::write_gp0(@mutable g, 0x5555_5555u32, @mutable vram[..], @mutable irqs);
+    assert_true(g.primitives_drawn == 2u64);
+    assert_true((vram[2u64 * 1024u64 + 6u64] & 0x1Fu16) == 31u16);
+    assert_true((vram[6u64 * 1024u64 + 10u64] & 0x1Fu16) == 31u16);
+
+    // MDEC unity-gain IDCT check: standard PS1 DC scale 0x5A82 (23170 = 2^16 / sqrt(8)),
+    // qt0 = 2, dc_raw = 256 -> dc_val = 512 -> Y = 512 / 8 = +64 (unsigned pixel = 128 + 64 = 192!).
+    mutable m: |mdec|::Ps1Mdec = |mdec|::create_mdec();
+    // Upload quant table (luma + chroma = all 2s)
+    |mdec|::write_mdec_command(@mutable m, 0x4000_0001u32);
+    fill_quant(@mutable m, 0u32);
+    // Upload scale table (all 0x5A82 = 23170)
+    |mdec|::write_mdec_command(@mutable m, 0x6000_0000u32);
+    fill_scale(@mutable m, 0u32);
+    // Decode 1 macroblock (15-bit unsigned, depth=3, 6 blocks of DC-only + EOB = 12 halfwords = 6 words):
+    // Cr=0, Cb=0, Y0..Y3 = (q=1, dc=256 => 0x0500), EOB = 0xFE00
+    |mdec|::write_mdec_command(@mutable m, 0x3800_0006u32);
+    |mdec|::write_mdec_command(@mutable m, 0xFE00_0400u32); // Cr DC=0, EOB
+    |mdec|::write_mdec_command(@mutable m, 0xFE00_0400u32); // Cb DC=0, EOB
+    |mdec|::write_mdec_command(@mutable m, 0xFE00_0500u32); // Y0 DC=+256, EOB
+    |mdec|::write_mdec_command(@mutable m, 0xFE00_0500u32); // Y1 DC=+256, EOB
+    |mdec|::write_mdec_command(@mutable m, 0xFE00_0500u32); // Y2 DC=+256, EOB
+    |mdec|::write_mdec_command(@mutable m, 0xFE00_0500u32); // Y3 DC=+256, EOB
+    assert_true(m.blocks_decoded == 1u64);
+    assert_true(m.out_count == 128u32);
+    let px_word: u32 = |mdec|::read_mdec_data(@mutable m);
+    // Expected RGB = (192,192,192) -> 5-bit channel = 192 >> 3 = 24 (NOT 31 saturated!)
+    let r5: u32 = px_word & 0x1Fu32;
+    let g5: u32 = (px_word >>% 5u32) & 0x1Fu32;
+    let b5: u32 = (px_word >>% 10u32) & 0x1Fu32;
+    assert_true((r5 == 24u32) && (g5 == 24u32) && (b5 == 24u32));
+
+    machine fill_quant(m: @mutable |mdec|::Ps1Mdec, i: u32)
+        requires i <= 32u32
+        terminates by 32u32 - i
+        reaches none
+    {
+        transition i < 32u32 {
+            false -> {},
+            true -> write_q_one(m, i)
+        }
+    }
+
+    machine write_q_one(m: @mutable |mdec|::Ps1Mdec, i: u32)
+        requires i < 32u32
+        terminates by 32u32 - i
+        reaches none
+    {
+        |mdec|::write_mdec_command(m, 0x0202_0202u32);
+        fill_quant(m, i + 1u32);
+    }
+
+    machine fill_scale(m: @mutable |mdec|::Ps1Mdec, i: u32)
+        requires i <= 32u32
+        terminates by 32u32 - i
+        reaches none
+    {
+        transition i < 32u32 {
+            false -> {},
+            true -> write_s_one(m, i)
+        }
+    }
+
+    machine write_s_one(m: @mutable |mdec|::Ps1Mdec, i: u32)
+        requires i < 32u32
+        terminates by 32u32 - i
+        reaches none
+    {
+        |mdec|::write_mdec_command(m, 0x5A82_5A82u32);
+        fill_scale(m, i + 1u32);
+    }
+}
+
+public machine test_spu_hardware_reverb_and_volume_sweep(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    mutable spu: |spu|::Ps1Spu = |spu|::create_spu();
+    mutable irqs: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+    mutable spu_ram: [u8; 524288];
+    mutable audio_out: [i16; 64];
+    mutable cur: u64 = 0u64;
+
+    // Program Sony "Room" reverb parameters into 0x1F801DC0..0x1F801DFF (SPU offsets 0x1C0..0x1FE)
+    |spu|::write_spu_reg16(@mutable spu, 0x1A2u32, 0xFC00u16, @mutable spu_ram[..], @mutable irqs); // mBASE = 0x7E000 (8 KiB work area)
+    |spu|::write_spu_reg16(@mutable spu, 0x1C0u32, 0x0004u16, @mutable spu_ram[..], @mutable irqs); // dAPF1
+    |spu|::write_spu_reg16(@mutable spu, 0x1C2u32, 0x0002u16, @mutable spu_ram[..], @mutable irqs); // dAPF2
+    |spu|::write_spu_reg16(@mutable spu, 0x1C4u32, 0x7000u16, @mutable spu_ram[..], @mutable irqs); // vIIR
+    |spu|::write_spu_reg16(@mutable spu, 0x1C6u32, 0x6000u16, @mutable spu_ram[..], @mutable irqs); // vCOMB1
+    |spu|::write_spu_reg16(@mutable spu, 0x1CEu32, 0x4000u16, @mutable spu_ram[..], @mutable irqs); // vWALL
+    |spu|::write_spu_reg16(@mutable spu, 0x1D0u32, 0x4000u16, @mutable spu_ram[..], @mutable irqs); // vAPF1
+    |spu|::write_spu_reg16(@mutable spu, 0x1D2u32, 0x4000u16, @mutable spu_ram[..], @mutable irqs); // vAPF2
+    |spu|::write_spu_reg16(@mutable spu, 0x1D4u32, 0x0020u16, @mutable spu_ram[..], @mutable irqs); // mLSAME
+    |spu|::write_spu_reg16(@mutable spu, 0x1D6u32, 0x0040u16, @mutable spu_ram[..], @mutable irqs); // mRSAME
+    |spu|::write_spu_reg16(@mutable spu, 0x1D8u32, 0x0020u16, @mutable spu_ram[..], @mutable irqs); // mLCOMB1 == mLSAME (immediate reflection tap!)
+    |spu|::write_spu_reg16(@mutable spu, 0x1DAu32, 0x0040u16, @mutable spu_ram[..], @mutable irqs); // mRCOMB1 == mRSAME
+    |spu|::write_spu_reg16(@mutable spu, 0x1F4u32, 0x0080u16, @mutable spu_ram[..], @mutable irqs); // mLAPF1
+    |spu|::write_spu_reg16(@mutable spu, 0x1F6u32, 0x00A0u16, @mutable spu_ram[..], @mutable irqs); // mRAPF1
+    |spu|::write_spu_reg16(@mutable spu, 0x1F8u32, 0x00C0u16, @mutable spu_ram[..], @mutable irqs); // mLAPF2
+    |spu|::write_spu_reg16(@mutable spu, 0x1FAu32, 0x00E0u16, @mutable spu_ram[..], @mutable irqs); // mRAPF2
+    |spu|::write_spu_reg16(@mutable spu, 0x1FCu32, 0x7FFFu16, @mutable spu_ram[..], @mutable irqs); // vLIN
+    |spu|::write_spu_reg16(@mutable spu, 0x1FEu32, 0x7FFFu16, @mutable spu_ram[..], @mutable irqs); // vRIN
+    |spu|::write_spu_reg16(@mutable spu, 0x184u32, 0x4000u16, @mutable spu_ram[..], @mutable irqs); // reverb_vol_left
+    |spu|::write_spu_reg16(@mutable spu, 0x186u32, 0x4000u16, @mutable spu_ram[..], @mutable irqs); // reverb_vol_right
+    assert_true(|spu|::read_spu_reg16(@spu, 0x1C4u32) == 0x7000u16);
+
+    // Enable SPU + Unmute + Reverb Master Write (bit 7) + CD Audio (bit 0) + CD Reverb (bit 2), plus Main Volume Sweep (increase!).
+    |spu|::write_spu_reg16(@mutable spu, 0x180u32, 0x0100u16, @mutable spu_ram[..], @mutable irqs); // start low
+    |spu|::write_spu_reg16(@mutable spu, 0x180u32, 0x8004u16, @mutable spu_ram[..], @mutable irqs); // linear sweep UP!
+    |spu|::write_spu_reg16(@mutable spu, 0x182u32, 0x3FFFu16, @mutable spu_ram[..], @mutable irqs);
+    |spu|::write_spu_reg16(@mutable spu, 0x1AAu32, 0xC085u16, @mutable spu_ram[..], @mutable irqs);
+
+    // Push a stereo impulse into CD-Audio FIFO routed into hardware reverb
+    spu.cd_audio.cd_audio_l[0u64] = 20000; spu.cd_audio.cd_audio_r[0u64] = -20000;
+    spu.cd_audio.cd_audio_l[1u64] = 20000; spu.cd_audio.cd_audio_r[1u64] = -20000;
+    spu.cd_audio.cd_audio_l[2u64] = 20000; spu.cd_audio.cd_audio_r[2u64] = -20000;
+    spu.cd_audio.cd_audio_l[3u64] = 20000; spu.cd_audio.cd_audio_r[3u64] = -20000;
+    spu.cd_audio.cd_audio_count = 4u32;
+
+    |spu|::sync_spu(@mutable spu, 768u64 * 16u64, @mutable spu_ram[..], @mutable audio_out[..], @mutable cur, @mutable irqs);
+    // Verify hardware volume sweep ramped MainVolCurL upward from initial 0x0200!
+    assert_true(spu.main_vol_sweep_l.current > 0x0200);
+    // Verify reverb DSP wrote wet reflections into SPU RAM work area [0x7E000..0x7FFFF] and produced wet output!
+    let wet_word_l: u16 = (spu_ram[0x7E100u64] as u16) | ((spu_ram[0x7E101u64] as u16) <<% 8u16);
+    assert_true(wet_word_l != 0u16);
+    assert_true((spu.reverb.out_l != 0) || (spu.reverb.out_r != 0));
+}
+
+public machine test_pal_timing_libcrypt_sbi_and_live_disc_swap(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    // 1. Verify PAL 50 Hz / 314-line GPU timing (VBlank fires at line 288, frame wraps at 314 = 678,240 cycles).
+    mutable g: |gpu|::Ps1Gpu = |gpu|::create_gpu();
+    mutable irqs: |interrupts|::Ps1Interrupts = |interrupts|::create_interrupts();
+    mutable tmrs: |timers|::Ps1Timers = |timers|::create_timers();
+    |gpu|::write_gp1(@mutable g, 0x0800_0008u32); // GP1(08h) bit 3 = PAL
+    assert_true(|gpu|::is_pal_mode(@g));
+    assert_true(|gpu|::cycles_per_frame(@g) == |gpu|::PAL_CYCLES_PER_FRAME);
+    // At 240 NTSC lines (~518,400 cyc), PAL must NOT have fired VBlank yet!
+    let vb_early: bool8 = |gpu|::sync_gpu(@mutable g, 240u64 * 2160u64, @mutable irqs, @mutable tmrs);
+    assert_true(!vb_early && (g.frame_count == 0u64));
+    // At 314 PAL lines (678,240 cyc), PAL fires VBlank at line 288 and wraps frame_count to 1!
+    let vb_full: bool8 = |gpu|::sync_gpu(@mutable g, |gpu|::PAL_CYCLES_PER_FRAME, @mutable irqs, @mutable tmrs);
+    assert_true(vb_full && (g.frame_count == 1u64) && (g.current_scanline == 0u32));
+
+    // 2. Verify LibCrypt `.sbi` Q-subchannel parsing and `GetlocP` override + SCEE region detection.
+    mutable sbi_raw: [u8; 18];
+    sbi_raw[0u64] = 83u8; sbi_raw[1u64] = 66u8; sbi_raw[2u64] = 73u8; sbi_raw[3u64] = 0u8; // "SBI\0"
+    // MSF = 00:02:16 (BCD 0x00, 0x02, 0x16 -> abs 166 -> LBA 16), type 1 (10-byte Q)
+    sbi_raw[4u64] = 0x00u8; sbi_raw[5u64] = 0x02u8; sbi_raw[6u64] = 0x16u8; sbi_raw[7u64] = 1u8;
+    sbi_raw[8u64] = 0x41u8; sbi_raw[9u64] = 0x01u8; sbi_raw[10u64] = 0x01u8;
+    sbi_raw[11u64] = 0x00u8; sbi_raw[12u64] = 0x00u8; sbi_raw[13u64] = 0x99u8; // Corrupted LibCrypt RFRM!
+    sbi_raw[14u64] = 0x00u8; sbi_raw[15u64] = 0x00u8; sbi_raw[16u64] = 0x02u8; sbi_raw[17u64] = 0x99u8;
+
+    mutable cd: |cdrom|::Ps1Cdrom = |cdrom|::create_cdrom();
+    cd.sbi = |sbi|::parse_sbi_bytes(@sbi_raw[..]);
+    assert_true(cd.sbi.count == 1u32);
+    cd.current_lba = 16u32;
+    cd.region_code = |sbi|::REGION_PAL;
+    cd.disc_inserted = true;
+    // Issue GetlocP (0x11) and verify corrupted LibCrypt Q bytes (`0x99`) are returned verbatim!
+    |cdrom|::write_cdrom_reg(@mutable cd, 1u32, 0x11u8, @mutable irqs);
+    mutable empty_disc: [u8; 4];
+    |cdrom|::sync_cdrom(@mutable cd, 4000u64, @empty_disc[..], @mutable irqs);
+    let _tno: u8 = |cdrom|::read_cdrom_reg(@mutable cd, 1u32);
+    let _idx: u8 = |cdrom|::read_cdrom_reg(@mutable cd, 1u32);
+    let _rm: u8 = |cdrom|::read_cdrom_reg(@mutable cd, 1u32);
+    let _rs: u8 = |cdrom|::read_cdrom_reg(@mutable cd, 1u32);
+    let rf: u8 = |cdrom|::read_cdrom_reg(@mutable cd, 1u32);
+    assert_true(rf == 0x99u8);
+
+    // 3. Verify Sector 4 multi-region detection (Europe -> 'E', Inc. -> 'I', America -> 'A').
+    mutable disc1: [u8; 40000];
+    mutable disc2: [u8; 40000];
+    // Disc 1: Europe license at Sector 4 (9432), marker 0xD1 at Sector 16 payload (16*2352 + 24 = 37656)
+    disc1[9440u64] = 69u8; disc1[9441u64] = 117u8; disc1[9442u64] = 114u8; disc1[9443u64] = 111u8; disc1[9444u64] = 112u8; disc1[9445u64] = 101u8;
+    disc1[37656u64] = 0xD1u8;
+    // Disc 2: Japan ("Inc.") license at Sector 4, marker 0xD2 at Sector 16 payload
+    disc2[9440u64] = 73u8; disc2[9441u64] = 110u8; disc2[9442u64] = 99u8; disc2[9443u64] = 46u8;
+    disc2[37656u64] = 0xD2u8;
+    assert_true(|sbi|::detect_disc_region(@disc1[..]) == |sbi|::REGION_PAL);
+    assert_true(|sbi|::detect_disc_region(@disc2[..]) == |sbi|::REGION_NTSC_J);
+
+    // 4. Verify true mid-session live disc swap WITHOUT resetting Main RAM / CPU state!
+    mutable buffers: |memory_map|::Ps1RamBuffers;
+    mutable bios: [u8; 16];
+    let backing: |memory_map|::Ps1MemoryBacking = |memory_map|::bind_ps1_ram_buffers(@bios[..], @disc1[..], @mutable buffers);
+    mutable ps1: |console|::Ps1Console = |console|::create_ps1_console(backing, 0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    assert_true(ps1.board.cdrom.region_code == |sbi|::REGION_PAL);
+    assert_true(|gpu|::is_pal_mode(@ps1.board.gpu));
+    // Stamp sentinel in Main RAM to prove live swap does NOT reset RAM!
+    |memory_map|::write_main_ram_u32(@mutable ps1.board, 0x0001_0000u32, 0xCAFE_BABEu32);
+    // Live swap to Disc 2!
+    |console|::console_swap_disc_image(@mutable ps1, @disc2[..], |peripherals|::clean_disc_profile());
+    assert_true(|memory_map|::read_main_ram_u32(@ps1.board, 0x0001_0000u32) == 0xCAFE_BABEu32);
+    assert_true(ps1.board.cdrom.region_code == |sbi|::REGION_NTSC_J);
+    assert_true(ps1.board.cdrom.disc_swap_events >= 1u64);
+    assert_true(ps1.board.cdrom.lid_open_events >= 1u64);
+    assert_true(!ps1.board.cdrom.lid_open);
+    let swapped_len_ok: bool8 = ps1.board.memory.disc_image.length > 37656u64;
+    assert_true(swapped_len_ok);
+    let marker: u8 = match ps1.board.memory.disc_image.length > 37656u64 {
+        true -> read_marker(ps1.board.memory.disc_image[..]),
+        false -> 0u8
+    };
+    assert_true(marker == 0xD2u8);
+
+    machine read_marker(d: @[u8]) -> u8
+        requires d.length > 37656u64
+        reaches none
+    {
+        d[37656u64]
+    }
+}
+
+public machine test_gpu_epx_upscaler_2x_and_4x(
+)
+    satisfies YarozeCoreTests::run
+    crashes? Trap
+{
+    // 4x4 diagonal edge pattern: top-left & bottom-right red (0xFF0000), others black
+    // Row 0: [R, B, B, B]
+    // Row 1: [B, R, B, B]
+    // Row 2: [B, B, R, B]
+    // Row 3: [B, B, B, R]
+    mutable src: [u32; 16];
+    let red: u32 = 0x00FF_0000u32;
+    let blue: u32 = 0x0000_00FFu32;
+    src[0u64] = red;  src[1u64] = blue; src[2u64] = blue; src[3u64] = blue;
+    src[4u64] = blue; src[5u64] = red;  src[6u64] = blue; src[7u64] = blue;
+    src[8u64] = blue; src[9u64] = blue; src[10u64] = red; src[11u64] = blue;
+    src[12u64] = blue; src[13u64] = blue; src[14u64] = blue; src[15u64] = red;
+
+    mutable out2: [u32; 64];  // 8x8 (2x)
+    mutable out4: [u32; 256]; // 16x16 (4x)
+    assert_true(|gpu|::upscale_rgb32_epx_2x(@src[..], 4u32, 4u32, @mutable out2[..]));
+    assert_true(|gpu|::upscale_rgb32_epx_2x(@out2[..], 8u32, 8u32, @mutable out4[..]));
+
+    // At pixel (1,0) = blue: top=blue, left=red, right=blue, bottom=red -> bottom-left corner smoothed to red!
+    // Pixel (1,0) maps to 2x block x=2..3, y=0..1 -> bottom-left is (2, 1) = idx 1*8 + 2 = 10.
+    assert_true(out2[0u64] == red);
+    assert_true(out2[10u64] == red); // EPX diagonal smoothing verified!
+    assert_true(out2[3u64] == blue); // Non-diagonal corner stays crisp blue
+    assert_true(out4[0u64] == red);
+    assert_true(out4[255u64] == red);
+}
+
+
+

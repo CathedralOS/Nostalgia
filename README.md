@@ -19,7 +19,7 @@
 
 | Directory | Question | Contents |
 |---|---|---|
-| `consoles/` | What machine are we emulating? | `nes/`, `snes/`, `n64/`, `gba/`, `gamecube/`, `wii/` (Migrated); `genesis/`, `ps1/`, `dreamcast/`, `ps2/` (Planned) |
+| `consoles/` | What machine are we emulating? | `nes/`, `snes/`, `n64/`, `gba/`, `gbc/`, `ps1/`, `gamecube/`, `wii/` (Migrated); `genesis/`, `dreamcast/`, `ps2/` (Planned) |
 | `runtime/` | How do we execute and coordinate machines? | Strict 5-layer DAG: `machines/` -> `topology/` -> `execution/` -> `timeline/` -> `sessions/` |
 | `media/` | What content can we load and interpret? | `cartridges/`, `discs/`, `saves/` |
 | `host/` | How do we interact with the real computer? | `graphics/`, `audio/`, `input/`, `library/`, `threading/`, `web/` |
@@ -45,4 +45,5 @@ Each console room preserves its exact source repository and import commit in `co
 - `consoles/snes/` — from `CathedralOS/SuperGameCom`
 - `consoles/n64/` — from `CathedralOS/Iris64`
 - `consoles/gba/` — from `CathedralOS/Atlantis`
+- `consoles/ps1/` — from `CathedralOS/Yaroze`
 - `consoles/gamecube/` & `consoles/wii/` — from `CathedralOS/Starlet`

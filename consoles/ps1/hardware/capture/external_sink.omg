@@ -1,0 +1,626 @@
+// External CRT / Monitor & Stereo Audio Receiver Capture Sink.
+//
+// Samples video strictly off the Sony 12-pin AV Multi-Out cable pins (compatible
+// with Fabrica's 15-bit BGR555 raster semantics + packed 0x00RRGGBB RGB32 +
+// deterministic FNV-1a capture hash) and stereo PCM audio off the Left / Right
+// RCA cable pins. Unplugging video blanks the captured frame to all-black
+// without touching internal GPU VRAM; unplugging one RCA pin silences only
+// that audio channel.
+
+use {fabrica_session}/raster.omg;
+use {silicon_interconnects}/serial_link.omg;
+use {nostalgia_ps1_core}/gpu.omg;
+use board/pu8.omg;
+use cables/av_multiout.omg;
+
+public const SINK_RGB32_CAPACITY: u64 = 307200u64; // Up to 640 x 480 full NTSC hi-res interlaced buffer
+public const SINK_BGR555_CAPACITY: u64 = 65536u64; // Matches Fabrica `session/raster.omg` 65536 limit
+public const SINK_AUDIO_CAPACITY: u64 = 2048u64; // Up to 2048 stereo frames per capture window
+
+public const FNV1A_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64;
+public const FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3u64;
+
+public data ExternalMonitorSink {
+    width: u32;
+    height: u32;
+    sync_locked: bool8;
+    signal_degraded: bool8;
+    captured_frames: u64;
+    video_fnv1a_hash: u64;
+    non_black_pixels: u64;
+    rgb32_pixels: [u32; 307200];
+    bgr555_raster: [u16; 65536];
+    audio_left: [i16; 2048];
+    audio_right: [i16; 2048];
+    audio_sample_count: u32;
+    audio_left_peak: u16;
+    audio_right_peak: u16;
+    audio_left_energy: u64;
+    audio_right_energy: u64;
+    last_was_blank: bool8;
+    last_blank_pixels: u64;
+    last_blank_hash: u64;
+}
+
+public machine create_external_sink(
+) -> ExternalMonitorSink
+    reaches none
+{
+    ExternalMonitorSink {
+        width: 320u32,
+        height: 240u32,
+        sync_locked: false,
+        signal_degraded: false,
+        captured_frames: 0u64,
+        video_fnv1a_hash: FNV1A_OFFSET_BASIS,
+        non_black_pixels: 0u64,
+        audio_sample_count: 0u32,
+        audio_left_peak: 0u16,
+        audio_right_peak: 0u16,
+        audio_left_energy: 0u64,
+        audio_right_energy: 0u64,
+        last_was_blank: false,
+        last_blank_pixels: 0u64,
+        last_blank_hash: FNV1A_OFFSET_BASIS,
+        ..
+    }
+}
+
+// Descriptor matching Fabrica's `session/raster.omg` BGR555 raster pin mapping.
+public machine fabrica_raster_descriptor(
+    color_sig: u64,
+    x_sig: u64,
+    y_sig: u64,
+    enable_sig: u64,
+    width: u64,
+    height: u64
+) -> |raster|::Pins
+    reaches none
+{
+    |raster|::Pins {
+        color: color_sig,
+        x: x_sig,
+        y: y_sig,
+        enable: enable_sig,
+        width: width,
+        height: height
+    }
+}
+
+// Convert 0x00RRGGBB into Fabrica's 15-bit BGR555 color value (0..32767).
+public machine rgb32_to_bgr555(
+    rgb: u32
+) -> u16
+    reaches none
+{
+    let r5: u16 = ((rgb >>% 19u32) & 0x1Fu32) as u16;
+    let g5: u16 = ((rgb >>% 11u32) & 0x1Fu32) as u16;
+    let b5: u16 = ((rgb >>% 3u32) & 0x1Fu32) as u16;
+    r5 | (g5 <<% 5u16) | (b5 <<% 10u16)
+}
+
+// Compute the FNV-1a hash of `pixel_count` all-black (`0x0000_0000`) pixels.
+public machine all_black_frame_hash(
+    pixel_count: u64
+) -> u64
+    reaches none
+{
+    step_zero(pixel_count, FNV1A_OFFSET_BASIS)
+
+    machine step_zero(
+        remaining: u64,
+        acc: u64
+    ) -> u64
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> acc,
+            false -> step_zero(remaining - 1u64, acc *% FNV1A_PRIME)
+        }
+    }
+}
+
+machine expand_bgr555_rgb32(
+    px: u16
+) -> u32
+    reaches none
+{
+    let r5: u32 = (px & 0x1Fu16) as u32;
+    let g5: u32 = ((px >>% 5u16) & 0x1Fu16) as u32;
+    let b5: u32 = ((px >>% 10u16) & 0x1Fu16) as u32;
+    let r8: u32 = (r5 <<% 3u32) | (r5 >>% 2u32);
+    let g8: u32 = (g5 <<% 3u32) | (g5 >>% 2u32);
+    let b8: u32 = (b5 <<% 3u32) | (b5 >>% 2u32);
+    (r8 <<% 16u32) | (g8 <<% 8u32) | b8
+}
+
+machine read_vram_hw(
+    vram: @[u16],
+    x: u32,
+    y: u32
+) -> u16
+    reaches none
+{
+    let idx: u64 = (((y & 511u32) as u64) *% 1024u64) +% ((x & 1023u32) as u64);
+    transition idx < vram.length {
+        true -> load_hw(vram, idx),
+        false -> 0u16
+    }
+
+    machine load_hw(
+        vram: @[u16],
+        i: u64
+    ) -> u16
+        requires i < vram.length
+        reaches none
+    {
+        vram[i]
+    }
+}
+
+machine read_vram_rgb24(
+    vram: @[u16],
+    base_x: u32,
+    y: u32,
+    x: u32
+) -> u32
+    reaches none
+{
+    let bx: u32 = (base_x *% 2u32) +% (x *% 3u32);
+    let r: u32 = read_vram_byte(vram, bx, y);
+    let g: u32 = read_vram_byte(vram, bx +% 1u32, y);
+    let b: u32 = read_vram_byte(vram, bx +% 2u32, y);
+    (r <<% 16u32) | (g <<% 8u32) | b
+
+    machine read_vram_byte(
+        vram: @[u16],
+        byte_x: u32,
+        y: u32
+    ) -> u32
+        reaches none
+    {
+        let hw: u16 = read_vram_hw(vram, byte_x >>% 1u32, y);
+        transition (byte_x & 1u32) == 0u32 {
+            true -> (hw & 0xFFu16) as u32,
+            false -> ((hw >>% 8u16) & 0xFFu16) as u32
+        }
+    }
+}
+
+// Apply physical AV Multi-Out cable pin filtering (missing R/G/B, S-Video chroma loss,
+// or loose-contact scanline bounce degradation) to an encoded CXA1645M pixel.
+machine filter_pixel_through_cable(
+    rgb: u32,
+    link: |av_multiout|::VideoLinkStatus,
+    mode: |av_multiout|::AvVideoMode,
+    x: u32,
+    y: u32,
+    bounce_tick: u32
+) -> u32
+    reaches none
+{
+    let r: u32 = match link.red_ok {
+        true -> (rgb >>% 16u32) & 0xFFu32,
+        false -> 0u32
+    };
+    let g: u32 = match link.green_ok {
+        true -> (rgb >>% 8u32) & 0xFFu32,
+        false -> 0u32
+    };
+    let b: u32 = match link.blue_ok {
+        true -> rgb & 0xFFu32,
+        false -> 0u32
+    };
+
+    // In S-Video without Chroma (Pin 7 open), CRT displays monochrome luminance Y.
+    let luma: u32 = ((r *% 77u32) +% (g *% 150u32) +% (b *% 29u32)) >>% 8u32;
+    let is_svideo_mono: bool8 = match mode {
+        |av_multiout|::AvVideoMode::SVideo -> !link.chroma_ok,
+        _ -> false
+    };
+    let fr: u32 = match is_svideo_mono {
+        true -> luma,
+        false -> r
+    };
+    let fg: u32 = match is_svideo_mono {
+        true -> luma,
+        false -> g
+    };
+    let fb: u32 = match is_svideo_mono {
+        true -> luma,
+        false -> b
+    };
+
+    // Deterministic scanline dropout / 50% attenuation when a video pin has loose contact bounce.
+    let dropout: bool8 = link.degraded_bounce && ((((y +% bounce_tick) & 3u32) == 0u32) || (((x +% y +% bounce_tick) & 15u32) == 0u32));
+    let out_r: u32 = match dropout {
+        true -> 0u32,
+        false ->
+            match link.degraded_bounce {
+                true -> fr >>% 1u32,
+                false -> fr
+            }
+    };
+    let out_g: u32 = match dropout {
+        true -> 0u32,
+        false ->
+            match link.degraded_bounce {
+                true -> fg >>% 1u32,
+                false -> fg
+            }
+    };
+    let out_b: u32 = match dropout {
+        true -> 0u32,
+        false ->
+            match link.degraded_bounce {
+                true -> fb >>% 1u32,
+                false -> fb
+            }
+    };
+    (out_r <<% 16u32) | (out_g <<% 8u32) | out_b
+}
+
+// Capture a complete video frame from the CXA1645M encoder across the AV Multi-Out pins.
+public machine capture_video_through_cable(
+    sink: @mutable ExternalMonitorSink,
+    gpu: @|gpu|::Ps1Gpu,
+    vram: @[u16],
+    encoder: @|pu8|::Cxa1645mEncoder,
+    cable: @|av_multiout|::AvMultiOutCable
+)
+    reaches none
+{
+    let raw_w: u32 = |gpu|::display_width_pixels(gpu);
+    let raw_h: u32 = |gpu|::display_height_pixels(gpu);
+    let w: u32 = match raw_w > 640u32 {
+        true -> 640u32,
+        false -> raw_w
+    };
+    let h: u32 = match raw_h > 480u32 {
+        true -> 480u32,
+        false -> raw_h
+    };
+    sink.width = w;
+    sink.height = h;
+
+    let link: |av_multiout|::VideoLinkStatus = |av_multiout|::evaluate_video_link(cable);
+    let locked: bool8 = encoder.powered && link.sync_ok;
+    let active_signal: bool8 = locked && encoder.video_active;
+    let total_pixels: u64 = (w as u64) *% (h as u64);
+    sink.sync_locked = locked;
+    sink.signal_degraded = locked && link.degraded_bounce;
+    sink.non_black_pixels = 0u64;
+
+    // Fast path: if the sink already holds an all-black buffer of the exact same
+    // dimensions from the previous blank frame, preserve exact zero pixels & hash in O(1).
+    let reuse_blank: bool8 = !active_signal && sink.last_was_blank && (sink.last_blank_pixels == total_pixels);
+    match reuse_blank {
+        true -> {
+            sink.video_fnv1a_hash = sink.last_blank_hash;
+            sink.captured_frames = sink.captured_frames +% 1u64;
+        },
+        false -> {
+            mutable acc_hash: u64 = FNV1A_OFFSET_BASIS;
+            mutable non_black: u64 = 0u64;
+            scan_rows(sink, gpu, vram, active_signal, link, cable.mode, cable.bounce_tick, w, h, 0u32, @mutable acc_hash, @mutable non_black);
+            sink.video_fnv1a_hash = acc_hash;
+            sink.non_black_pixels = non_black;
+            sink.captured_frames = sink.captured_frames +% 1u64;
+            sink.last_was_blank = !active_signal;
+            match !active_signal {
+                true -> {
+                    sink.last_blank_pixels = total_pixels;
+                    sink.last_blank_hash = acc_hash;
+                },
+                false -> {}
+            };
+        }
+    };
+
+    machine scan_rows(
+        sink: @mutable ExternalMonitorSink,
+        gpu: @|gpu|::Ps1Gpu,
+        vram: @[u16],
+        active: bool8,
+        link: |av_multiout|::VideoLinkStatus,
+        mode: |av_multiout|::AvVideoMode,
+        bounce_tick: u32,
+        w: u32,
+        h: u32,
+        y: u32,
+        hash_acc: @mutable u64,
+        non_black: @mutable u64
+    )
+        requires y <= h && h <= 480u32 && w <= 640u32
+        terminates by h - y
+        reaches none
+    {
+        transition y < h {
+            false -> {},
+            true -> step_row(sink, gpu, vram, active, link, mode, bounce_tick, w, h, y, hash_acc, non_black)
+        }
+    }
+
+    machine step_row(
+        sink: @mutable ExternalMonitorSink,
+        gpu: @|gpu|::Ps1Gpu,
+        vram: @[u16],
+        active: bool8,
+        link: |av_multiout|::VideoLinkStatus,
+        mode: |av_multiout|::AvVideoMode,
+        bounce_tick: u32,
+        w: u32,
+        h: u32,
+        y: u32,
+        hash_acc: @mutable u64,
+        non_black: @mutable u64
+    )
+        requires y < h && h <= 480u32 && w <= 640u32
+        terminates by h - y
+        reaches none
+    {
+        scan_cols(sink, gpu, vram, active, link, mode, bounce_tick, w, y, 0u32, hash_acc, non_black);
+        scan_rows(sink, gpu, vram, active, link, mode, bounce_tick, w, h, y + 1u32, hash_acc, non_black);
+    }
+
+    machine scan_cols(
+        sink: @mutable ExternalMonitorSink,
+        gpu: @|gpu|::Ps1Gpu,
+        vram: @[u16],
+        active: bool8,
+        link: |av_multiout|::VideoLinkStatus,
+        mode: |av_multiout|::AvVideoMode,
+        bounce_tick: u32,
+        w: u32,
+        y: u32,
+        x: u32,
+        hash_acc: @mutable u64,
+        non_black: @mutable u64
+    )
+        requires x <= w && w <= 640u32
+        terminates by w - x
+        reaches none
+    {
+        transition x < w {
+            false -> {},
+            true -> sample_px(sink, gpu, vram, active, link, mode, bounce_tick, w, y, x, hash_acc, non_black)
+        }
+    }
+
+    machine sample_px(
+        sink: @mutable ExternalMonitorSink,
+        gpu: @|gpu|::Ps1Gpu,
+        vram: @[u16],
+        active: bool8,
+        link: |av_multiout|::VideoLinkStatus,
+        mode: |av_multiout|::AvVideoMode,
+        bounce_tick: u32,
+        w: u32,
+        y: u32,
+        x: u32,
+        hash_acc: @mutable u64,
+        non_black: @mutable u64
+    )
+        requires x < w && w <= 640u32
+        terminates by w - x
+        reaches none
+    {
+        let idx: u64 = ((y as u64) *% (w as u64)) +% (x as u64);
+        let is_24bit: bool8 = (gpu.display_mode & 0x10u8) != 0u8;
+        let raw_rgb: u32 = match {
+            !active -> 0u32,
+            is_24bit -> read_vram_rgb24(vram, gpu.display_vram_x as u32, (gpu.display_vram_y as u32) +% y, x),
+            _ -> expand_bgr555_rgb32(read_vram_hw(vram, (gpu.display_vram_x as u32) +% x, (gpu.display_vram_y as u32) +% y))
+        };
+        let cable_rgb: u32 = match active {
+            true -> filter_pixel_through_cable(raw_rgb, link, mode, x, y, bounce_tick),
+            false -> 0u32
+        };
+
+        $hash_acc = ($hash_acc ^ (cable_rgb as u64)) *% FNV1A_PRIME;
+        match cable_rgb != 0u32 {
+            true -> {
+                $non_black = $non_black +% 1u64;
+            },
+            false -> {}
+        };
+        match idx < SINK_RGB32_CAPACITY {
+            true -> store_rgb32(sink, idx, cable_rgb),
+            false -> {}
+        };
+        match idx < SINK_BGR555_CAPACITY {
+            true -> store_bgr555(sink, idx, rgb32_to_bgr555(cable_rgb)),
+            false -> {}
+        };
+        scan_cols(sink, gpu, vram, active, link, mode, bounce_tick, w, y, x + 1u32, hash_acc, non_black);
+    }
+
+    machine store_rgb32(
+        sink: @mutable ExternalMonitorSink,
+        idx: u64,
+        rgb: u32
+    )
+        requires idx < 307200u64
+        reaches none
+    {
+        sink.rgb32_pixels[idx] = rgb;
+    }
+
+    machine store_bgr555(
+        sink: @mutable ExternalMonitorSink,
+        idx: u64,
+        px: u16
+    )
+        requires idx < 65536u64
+        reaches none
+    {
+        sink.bgr555_raster[idx] = px;
+    }
+}
+
+machine abs_i16_u16(
+    v: i16
+) -> u16
+    reaches none
+{
+    let s: i32 = v as i32;
+    let mag: i32 = match s < 0 {
+        true -> -s,
+        false -> s
+    };
+    (mag & 0xFFFF) as u16
+}
+
+machine filter_audio_sample(
+    sample: i16,
+    contact: |serial_link|::ContactState,
+    index: u64
+) -> i16
+    reaches none
+{
+    let out: i16 = match contact {
+        |serial_link|::ContactState::Disconnected -> 0,
+        |serial_link|::ContactState::Connected -> sample,
+        |serial_link|::ContactState::LooseContactBounce ->
+            match (index & 3u64) == 0u64 {
+                true -> 0,
+                false -> ((sample as i32) >> 1) as i16
+            }
+    };
+    out
+}
+
+// Capture newly produced stereo SPU samples across the AV Multi-Out Left & Right RCA pins.
+public machine capture_audio_through_cable(
+    sink: @mutable ExternalMonitorSink,
+    audio_ring: @[i16],
+    prev_cursor: u64,
+    cur_cursor: u64,
+    powered: bool8,
+    cable: @|av_multiout|::AvMultiOutCable
+)
+    reaches none
+{
+    let ring_len: u64 = audio_ring.length;
+    let delta_words: u64 = match ring_len >= 2u64 {
+        false -> 0u64,
+        true ->
+            match cur_cursor >= prev_cursor {
+                true -> cur_cursor -% prev_cursor,
+                false -> (ring_len -% prev_cursor) +% cur_cursor
+            }
+    };
+    let raw_frames: u64 = delta_words >>% 1u64;
+    let count: u64 = match raw_frames > SINK_AUDIO_CAPACITY {
+        true -> SINK_AUDIO_CAPACITY,
+        false -> raw_frames
+    };
+
+    let left_c: |serial_link|::ContactState = match powered {
+        true -> |av_multiout|::audio_left_contact(cable),
+        false -> |serial_link|::ContactState::Disconnected
+    };
+    let right_c: |serial_link|::ContactState = match powered {
+        true -> |av_multiout|::audio_right_contact(cable),
+        false -> |serial_link|::ContactState::Disconnected
+    };
+
+    sink.audio_sample_count = count as u32;
+    sink.audio_left_peak = 0u16;
+    sink.audio_right_peak = 0u16;
+    sink.audio_left_energy = 0u64;
+    sink.audio_right_energy = 0u64;
+
+    match ring_len >= 2u64 {
+        true -> copy_loop(sink, audio_ring, prev_cursor, ring_len, left_c, right_c, 0u64, count),
+        false -> {}
+    };
+
+    machine copy_loop(
+        sink: @mutable ExternalMonitorSink,
+        ring: @[i16],
+        start_cur: u64,
+        ring_len: u64,
+        left_c: |serial_link|::ContactState,
+        right_c: |serial_link|::ContactState,
+        i: u64,
+        limit: u64
+    )
+        requires ring_len >= 2u64 && ring_len == ring.length && limit <= 2048u64 && i <= limit
+        terminates by limit - i
+        reaches none
+    {
+        transition i < limit {
+            false -> {},
+            true -> copy_one(sink, ring, start_cur, ring_len, left_c, right_c, i, limit)
+        }
+    }
+
+    machine copy_one(
+        sink: @mutable ExternalMonitorSink,
+        ring: @[i16],
+        start_cur: u64,
+        ring_len: u64,
+        left_c: |serial_link|::ContactState,
+        right_c: |serial_link|::ContactState,
+        i: u64,
+        limit: u64
+    )
+        requires ring_len >= 2u64 && ring_len == ring.length && limit <= 2048u64 && i < limit
+        terminates by limit - i
+        reaches none
+    {
+        let pos_l: u64 = (start_cur +% (i *% 2u64)) % ring_len;
+        let pos_r: u64 = (pos_l +% 1u64) % ring_len;
+        let raw_l: i16 = ring[pos_l];
+        let raw_r: i16 = ring[pos_r];
+        let out_l: i16 = filter_audio_sample(raw_l, left_c, i);
+        let out_r: i16 = filter_audio_sample(raw_r, right_c, i);
+        sink.audio_left[i] = out_l;
+        sink.audio_right[i] = out_r;
+
+        let mag_l: u16 = abs_i16_u16(out_l);
+        let mag_r: u16 = abs_i16_u16(out_r);
+        match mag_l > sink.audio_left_peak {
+            true -> {
+                sink.audio_left_peak = mag_l;
+            },
+            false -> {}
+        };
+        match mag_r > sink.audio_right_peak {
+            true -> {
+                sink.audio_right_peak = mag_r;
+            },
+            false -> {}
+        };
+        sink.audio_left_energy = sink.audio_left_energy +% (mag_l as u64);
+        sink.audio_right_energy = sink.audio_right_energy +% (mag_r as u64);
+
+        copy_loop(sink, ring, start_cur, ring_len, left_c, right_c, i + 1u64, limit);
+    }
+}
+
+public machine read_sink_pixel(
+    sink: @ExternalMonitorSink,
+    x: u32,
+    y: u32
+) -> u32
+    reaches none
+{
+    let idx: u64 = ((y as u64) *% (sink.width as u64)) +% (x as u64);
+    transition idx < SINK_RGB32_CAPACITY {
+        true -> load_px(sink, idx),
+        false -> 0u32
+    }
+
+    machine load_px(
+        sink: @ExternalMonitorSink,
+        idx: u64
+    ) -> u32
+        requires idx < 307200u64
+        reaches none
+    {
+        sink.rgb32_pixels[idx]
+    }
+}
