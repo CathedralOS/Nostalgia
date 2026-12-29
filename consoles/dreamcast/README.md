@@ -115,11 +115,23 @@ The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) a
 | `0x10C` | SPG_STATUS reports the vertical count in bits 0–9, field in bit 10, blank in bit 11 and horizontal and vertical sync in bits 12–13. |
 | `0x110` | FB_BURSTCTRL retains the written configuration word. |
 | `0x11C` | PT_ALPHA_REF retains an 8-bit punch-through threshold. |
+| `0x124–0x130` | TA object-list and ISP/TSP parameter bases and limits. |
+| `0x134–0x138` | Read-only TA_NEXT_OPB and TA_ITP_CURRENT initial pointers. |
+| `0x13C–0x144` | Global tile clip, object block allocation and list initialization. |
+| `0x164` | TA_NEXT_OPB_INIT sets the start of the extra object blocks. |
 | `0x200–0x3FC` | The fog table has 128 longword slots, each holding two 8-bit endpoint coefficients. |
 
 Clip and scaler setup affect the renderer's destination. Direct CPU writes to VRAM and framebuffer reads bypass them. No scaling or burst timing is simulated. Direct entry uses scaler `0x400` and burst control `0x90639`.
 
-A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch. The tile accelerator and texture renderer remain unimplemented.
+A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch.
+
+## Tile accelerator input
+
+Writing `0x80000000` to TA_LIST_INIT snapshots the [TA registers](core/ta.omg) and clears the input stream. This profile requires disjoint, ascending storage in 8 MiB VRAM. The first blocks for all enabled lists must fit below TA_NEXT_OPB_INIT. A failed initialization preserves the previous frame. `block_address(@dc.pvr.ta, list, x, y)` locates the first object pointer block for a tile or returns `EMPTY` for a missing block. Current pointers are readable only after initialization and before geometry input.
+
+`burst(@mutable dc.pvr.ta, physical, bytes)` accepts a complete aligned 32-byte transfer at `0x10000000–0x107FFFFF` or `0x12000000–0x127FFFFF`. The [decoder](core/ta_packets.omg) handles single-volume packed polygons in opaque, translucent and punch-through lists. It accepts vertex types 0, 3 and 4 and preserves floating-point bit patterns. Each triangle result carries three vertices in arrival order, winding parity, a strip-end flag and the polygon state. Unsupported formats and invalid sequences leave the stream unchanged. A caller must consume each result before advancing.
+
+Store queue and channel 2 DMA delivery remain disconnected. Scalar writes to the FIFO fault. Closing a list records the input boundary only. There is no object binning, parameter writeback, rendering, list interrupt or completion signal. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip.
 
 ## PowerVR tile and fog setup
 
@@ -133,7 +145,7 @@ With Silicon `971e2d8`, four local CHDs previously stopped at `0xA05F8098` were 
 
 ## Palette and PowerVR transfer setup
 
-The [PowerVR register model](core/pvr.omg) initializes the three SDRAM words to `0x20`, `0x1F` and `0x15F28997`. These defaults and full-word readback are model choices. Asserting reset pins does not clear VRAM, palette or display timing. There are no in-flight tile or rendering operations to cancel in this implementation.
+The [PowerVR register model](core/pvr.omg) initializes the three SDRAM words to `0x20`, `0x1F` and `0x15F28997`. These defaults and full-word readback are model choices. Reset bit 0 cancels TA input and prevents initialization while asserted. It leaves the setup registers, VRAM, palette and display timing intact.
 
 The console stores 1,024 raw palette entries at `0x005F9000–0x005F9FFC`. Use aligned 32-bit accesses. Changing PAL_RAM_CTRL reinterprets the words in place. `argb(@dc.pvr, index)` decodes ARGB1555, RGB565, ARGB4444 or ARGB8888 to a 32-bit color with alpha. Texture sampling remains unimplemented.
 
