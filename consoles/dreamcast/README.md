@@ -29,7 +29,22 @@ The vector points to a small guest routine. Calls use the SH-4 interpreter, incl
 | 3 | Return `0x8C000068` in R0. The caller must initialize the data first |
 | Other | Stop on a reserved opcode at `0x8C007F2C`, with R7 unchanged |
 
-The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font, flash and GD-ROM firmware calls remain unavailable.
+The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font and flash calls remain unavailable.
+
+### Optional GD-ROM services
+
+After a successful load, [gd_service.install](core/gd_service.omg) accepts `@mutable dc.services` and the RAM slice. It requires blank vector words at offsets `0xBC` and `0xC0` and eight blank bytes at `0x10F0`. The vectors point to `0x8C0010F0`. The board recognizes the complete installed marker on a privileged fetch from that entry or its P2 alias outside a delay slot. An accepted high-level service consumes one guest step. The SH-4 executes the subsequent RTS and delay slot normally. A fresh executable load disables services. Save both RAM and the console for replay.
+
+R6 must be zero. The following R7 selectors operate on one outstanding request.
+
+| Selector | Behavior |
+| --- | --- |
+| 3 | Initialize the request server, clearing the request ID, status and drive-ready flag. |
+| 0 | Submit drive initialization (R4 = 24). Return a positive request ID in R0, or zero while busy. |
+| 2 | Run the server. A pending drive initialization waits for a caller-supplied data sector and idle packet interface before setting drive ready and completing. |
+| 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1) or complete (2). A matching completion is consumed once. |
+
+The four words report zero errors, bytes and ATA wait for initialization. The service checks each aligned output word through the current SH-4 mapping before writing any bytes. Missing media on a pending operation, invalid output, unimplemented calls or a modified marker leave the service unexecuted. The guest can retry at the same PC. [Service tests](tests/gd_service.omg) cover the installer, aliases, request replay, a cross-page result buffer and rejected calls. Firmware execution timing, optical spin-up and automatic device interrupts are outside this model.
 
 ## Running and replay
 
