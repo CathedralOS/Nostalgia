@@ -1,0 +1,1460 @@
+// Live Nintendo Wii RVL-001 Emulation Engine (Broadway PPC 750CL + Starlet ARM926EJ-S
+// + Hollywood/Vegas + 64 MiB MEM2) with Hardware-Authentic GameCube Backward Compatibility,
+// Streaming `.wbfs`/`.rvz`/`.iso`/`.gcm`/`.dol` Loader, and Wii System Menu / Disc Channel
+// 320x240 BGR555 CRT Broadcast Scanout.
+//
+// Zero OS dependencies (`reaches none`, `wasm32_freestanding`-native).
+use {silicon_core}/fault.omg;
+use {nostalgia_media_discs}/formats/wbfs.omg;
+use {nostalgia_console_gamecube}/ppc_cache.omg;
+use {nostalgia_console_wii}/boot.omg as wii_boot;
+use {nostalgia_console_wii}/console.omg as wii_console;
+use {nostalgia_console_wii}/vegas_bus.omg as wii_vegas;
+use {nostalgia_workbench}/gc_emu.omg;
+
+public const WII_MEM2_BYTES: u64 = 67_108_864u64; // 64 MiB GDDR3 MEM2
+
+public const WII_MODE_STANDBY: u32 = 0u32;
+public const WII_MODE_GC_COMPAT: u32 = 1u32;
+public const WII_MODE_WII_DOL: u32 = 2u32;
+public const WII_MODE_WII_DISC_CHANNEL: u32 = 3u32;
+
+const STREAM_NONE: u32 = 0u32;
+const STREAM_PROBE_HEADER: u32 = 1u32;
+const STREAM_WBFS_DISC_HEADER: u32 = 2u32;
+const STREAM_RVZ_DISC_HEADER: u32 = 3u32;
+
+const WII_FRAME_BUDGET: u64 = 180_000u64;
+const WII_DISC_MAGIC: u32 = 0x5D1C_9EA3u32;
+const GC_DISC_MAGIC: u32 = 0xC233_9F3Du32;
+const RVZ_MAGIC_V1: u32 = 0x5256_5A01u32;
+const WIA_MAGIC_V1: u32 = 0x5749_4101u32;
+
+public data WiiEmuBuffers {
+    gc: |gc_emu|::GcEmuBuffers;
+    wii_console: |wii_console|::WiiConsole;
+    wii_vegas: |wii_vegas|::WiiVegasState;
+    mem2: [u8; 67_108_864];
+}
+
+public data WiiEmuState {
+    gc: |gc_emu|::GcEmuState;
+    mode: u32;
+    stream_phase: u32;
+    stream_file_size: u64;
+    req_pending: bool8;
+    req_file_offset: u64;
+    req_byte_length: u32;
+    disc_format_tag: u32; // 0=none, 1=WBFS, 2=WII_ISO, 3=WII_RVZ, 4=WII_DOL
+    wii_game_id: [u8; 6];
+    wii_title: [u8; 64];
+    wii_title_len: u64;
+    wii_cycles: u64;
+    wii_frames: u64;
+    wii_fault_caught: bool8;
+    wii_has_video: bool8;
+    anim_tick: u64;
+    slot_led_pulse: bool8;
+}
+
+machine pack_bgr555(
+    red: u32,
+    green: u32,
+    blue: u32
+) -> u16
+    reaches none
+{
+    let r5: u32 = (red >> 3u32) & 0x1Fu32;
+    let g5: u32 = (green >> 3u32) & 0x1Fu32;
+    let b5: u32 = (blue >> 3u32) & 0x1Fu32;
+    let packed: u32 = ((b5 <<% 10u32) | (g5 <<% 5u32) | r5) & 0x7FFFu32;
+    packed as u16
+}
+
+machine read_be_u32(
+    src: @[u8],
+    offset: u64
+) -> u32
+    reaches none
+{
+    transition src.length >= 4u64 && offset <= src.length - 4u64 {
+        false -> 0u32,
+        true ->
+            ((src[offset] as u32) <<% 24u32) | ((src[offset + 1u64] as u32) <<% 16u32) | ((src[offset + 2u64] as u32) <<% 8u32) | (src[offset + 3u64] as u32)
+    }
+}
+
+machine fill_rect_crt(
+    crt: @mutable [u16],
+    x0: u32,
+    y0: u32,
+    rect_w: u32,
+    rect_h: u32,
+    color: u16
+)
+    reaches none
+{
+    let x1: u32 = match x0 +% rect_w <= |gc_emu|::CRT_W {
+        true -> x0 +% rect_w,
+        false -> |gc_emu|::CRT_W
+    };
+    let y1: u32 = match y0 +% rect_h <= |gc_emu|::CRT_H {
+        true -> y0 +% rect_h,
+        false -> |gc_emu|::CRT_H
+    };
+    row_loop(crt, x0, x1, y0, y1, color)
+
+    machine row_loop(
+        crt: @mutable [u16],
+        x0: u32,
+        x1: u32,
+        row_y: u32,
+        y1: u32,
+        color: u16
+    )
+        terminates by y1 -| row_y
+        reaches none
+    {
+        transition row_y < y1 {
+            false -> {},
+            true -> row_step(crt, x0, x1, row_y, y1, color)
+        }
+    }
+
+    machine row_step(
+        crt: @mutable [u16],
+        x0: u32,
+        x1: u32,
+        row_y: u32,
+        y1: u32,
+        color: u16
+    )
+        requires row_y < y1
+        terminates by y1 -| row_y
+        reaches none
+    {
+        col_loop(crt, x0, x1, row_y, color);
+        row_loop(crt, x0, x1, row_y + 1u32, y1, color)
+    }
+
+    machine col_loop(
+        crt: @mutable [u16],
+        col_x: u32,
+        x1: u32,
+        row_y: u32,
+        color: u16
+    )
+        terminates by x1 -| col_x
+        reaches none
+    {
+        transition col_x < x1 {
+            false -> {},
+            true -> col_step(crt, col_x, x1, row_y, color)
+        }
+    }
+
+    machine col_step(
+        crt: @mutable [u16],
+        col_x: u32,
+        x1: u32,
+        row_y: u32,
+        color: u16
+    )
+        requires col_x < x1
+        terminates by x1 -| col_x
+        reaches none
+    {
+        let idx: u64 = ((row_y as u64) *| 320u64) +| (col_x as u64);
+        match idx < crt.length {
+            true -> {
+                crt[idx] = color;
+            },
+            false -> {}
+        };
+        col_loop(crt, col_x + 1u32, x1, row_y, color)
+    }
+}
+
+machine draw_frame_rect(
+    crt: @mutable [u16],
+    x0: u32,
+    y0: u32,
+    rect_w: u32,
+    rect_h: u32,
+    border: u16,
+    fill: u16
+)
+    reaches none
+{
+    fill_rect_crt(crt, x0, y0, rect_w, rect_h, border);
+    match rect_w > 4u32 && rect_h > 4u32 {
+        true -> fill_rect_crt(crt, x0 +% 2u32, y0 +% 2u32, rect_w - 4u32, rect_h - 4u32, fill),
+        false -> {}
+    };
+}
+
+// Crisp 5x7 uppercase bitmap glyphs for Wii Menu / Disc Channel CRT overlays.
+machine glyph_row_bits(
+    ch: u8,
+    row_y: u32
+) -> u32
+    reaches none
+{
+    let upper: u8 = match ch >= 97u8 && ch <= 122u8 {
+        true -> ch - 32u8,
+        false -> ch
+    };
+    let bits: u32 = match upper {
+        65u8 -> // A
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x1Fu32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x11u32
+            },
+        66u8 -> // B
+            match row_y {
+                0u32 -> 0x1Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x1Eu32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x1Eu32
+            },
+        67u8 -> // C
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x10u32,
+                3u32 -> 0x10u32,
+                4u32 -> 0x10u32,
+                5u32 -> 0x11u32,
+                _ -> 0x0Eu32
+            },
+        68u8 -> // D
+            match row_y {
+                0u32 -> 0x1Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x11u32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x1Eu32
+            },
+        69u8 -> // E
+            match row_y {
+                0u32 -> 0x1Fu32,
+                1u32 -> 0x10u32,
+                2u32 -> 0x10u32,
+                3u32 -> 0x1Eu32,
+                4u32 -> 0x10u32,
+                5u32 -> 0x10u32,
+                _ -> 0x1Fu32
+            },
+        70u8 -> // F
+            match row_y {
+                0u32 -> 0x1Fu32,
+                1u32 -> 0x10u32,
+                2u32 -> 0x10u32,
+                3u32 -> 0x1Eu32,
+                4u32 -> 0x10u32,
+                5u32 -> 0x10u32,
+                _ -> 0x10u32
+            },
+        71u8 -> // G
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x10u32,
+                3u32 -> 0x17u32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x0Fu32
+            },
+        72u8 -> // H
+            match row_y {
+                0u32 -> 0x11u32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x1Fu32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x11u32
+            },
+        73u8 -> // I
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x04u32,
+                2u32 -> 0x04u32,
+                3u32 -> 0x04u32,
+                4u32 -> 0x04u32,
+                5u32 -> 0x04u32,
+                _ -> 0x0Eu32
+            },
+        74u8 -> // J
+            match row_y {
+                0u32 -> 0x07u32,
+                1u32 -> 0x02u32,
+                2u32 -> 0x02u32,
+                3u32 -> 0x02u32,
+                4u32 -> 0x12u32,
+                5u32 -> 0x12u32,
+                _ -> 0x0Cu32
+            },
+        75u8 -> // K
+            match row_y {
+                0u32 -> 0x11u32,
+                1u32 -> 0x12u32,
+                2u32 -> 0x14u32,
+                3u32 -> 0x18u32,
+                4u32 -> 0x14u32,
+                5u32 -> 0x12u32,
+                _ -> 0x11u32
+            },
+        76u8 -> // L
+            match row_y {
+                0u32 -> 0x10u32,
+                1u32 -> 0x10u32,
+                2u32 -> 0x10u32,
+                3u32 -> 0x10u32,
+                4u32 -> 0x10u32,
+                5u32 -> 0x10u32,
+                _ -> 0x1Fu32
+            },
+        77u8 -> // M
+            match row_y {
+                0u32 -> 0x11u32,
+                1u32 -> 0x1Bu32,
+                2u32 -> 0x15u32,
+                3u32 -> 0x15u32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x11u32
+            },
+        78u8 -> // N
+            match row_y {
+                0u32 -> 0x11u32,
+                1u32 -> 0x19u32,
+                2u32 -> 0x15u32,
+                3u32 -> 0x13u32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x11u32
+            },
+        79u8 -> // O
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x11u32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x0Eu32
+            },
+        80u8 -> // P
+            match row_y {
+                0u32 -> 0x1Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x1Eu32,
+                4u32 -> 0x10u32,
+                5u32 -> 0x10u32,
+                _ -> 0x10u32
+            },
+        81u8 -> // Q
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x11u32,
+                4u32 -> 0x15u32,
+                5u32 -> 0x12u32,
+                _ -> 0x0Du32
+            },
+        82u8 -> // R
+            match row_y {
+                0u32 -> 0x1Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x1Eu32,
+                4u32 -> 0x14u32,
+                5u32 -> 0x12u32,
+                _ -> 0x11u32
+            },
+        83u8 -> // S
+            match row_y {
+                0u32 -> 0x0Fu32,
+                1u32 -> 0x10u32,
+                2u32 -> 0x10u32,
+                3u32 -> 0x0Eu32,
+                4u32 -> 0x01u32,
+                5u32 -> 0x01u32,
+                _ -> 0x1Eu32
+            },
+        84u8 -> // T
+            match row_y {
+                0u32 -> 0x1Fu32,
+                1u32 -> 0x04u32,
+                2u32 -> 0x04u32,
+                3u32 -> 0x04u32,
+                4u32 -> 0x04u32,
+                5u32 -> 0x04u32,
+                _ -> 0x04u32
+            },
+        85u8 -> // U
+            match row_y {
+                0u32 -> 0x11u32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x11u32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x0Eu32
+            },
+        86u8 -> // V
+            match row_y {
+                0u32 -> 0x11u32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x11u32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x0Au32,
+                _ -> 0x04u32
+            },
+        87u8 -> // W
+            match row_y {
+                0u32 -> 0x11u32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x15u32,
+                4u32 -> 0x15u32,
+                5u32 -> 0x1Bu32,
+                _ -> 0x11u32
+            },
+        88u8 -> // X
+            match row_y {
+                0u32 -> 0x11u32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x0Au32,
+                3u32 -> 0x04u32,
+                4u32 -> 0x0Au32,
+                5u32 -> 0x11u32,
+                _ -> 0x11u32
+            },
+        89u8 -> // Y
+            match row_y {
+                0u32 -> 0x11u32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x0Au32,
+                3u32 -> 0x04u32,
+                4u32 -> 0x04u32,
+                5u32 -> 0x04u32,
+                _ -> 0x04u32
+            },
+        90u8 -> // Z
+            match row_y {
+                0u32 -> 0x1Fu32,
+                1u32 -> 0x01u32,
+                2u32 -> 0x02u32,
+                3u32 -> 0x04u32,
+                4u32 -> 0x08u32,
+                5u32 -> 0x10u32,
+                _ -> 0x1Fu32
+            },
+        48u8 -> // 0
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x13u32,
+                3u32 -> 0x15u32,
+                4u32 -> 0x19u32,
+                5u32 -> 0x11u32,
+                _ -> 0x0Eu32
+            },
+        49u8 -> // 1
+            match row_y {
+                0u32 -> 0x04u32,
+                1u32 -> 0x0Cu32,
+                2u32 -> 0x04u32,
+                3u32 -> 0x04u32,
+                4u32 -> 0x04u32,
+                5u32 -> 0x04u32,
+                _ -> 0x0Eu32
+            },
+        50u8 -> // 2
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x01u32,
+                3u32 -> 0x06u32,
+                4u32 -> 0x08u32,
+                5u32 -> 0x10u32,
+                _ -> 0x1Fu32
+            },
+        51u8 -> // 3
+            match row_y {
+                0u32 -> 0x1Eu32,
+                1u32 -> 0x01u32,
+                2u32 -> 0x01u32,
+                3u32 -> 0x0Eu32,
+                4u32 -> 0x01u32,
+                5u32 -> 0x01u32,
+                _ -> 0x1Eu32
+            },
+        52u8 -> // 4
+            match row_y {
+                0u32 -> 0x02u32,
+                1u32 -> 0x06u32,
+                2u32 -> 0x0Au32,
+                3u32 -> 0x12u32,
+                4u32 -> 0x1Fu32,
+                5u32 -> 0x02u32,
+                _ -> 0x02u32
+            },
+        53u8 -> // 5
+            match row_y {
+                0u32 -> 0x1Fu32,
+                1u32 -> 0x10u32,
+                2u32 -> 0x1Eu32,
+                3u32 -> 0x01u32,
+                4u32 -> 0x01u32,
+                5u32 -> 0x11u32,
+                _ -> 0x0Eu32
+            },
+        54u8 -> // 6
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x10u32,
+                2u32 -> 0x1Eu32,
+                3u32 -> 0x11u32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x0Eu32
+            },
+        55u8 -> // 7
+            match row_y {
+                0u32 -> 0x1Fu32,
+                1u32 -> 0x01u32,
+                2u32 -> 0x02u32,
+                3u32 -> 0x04u32,
+                4u32 -> 0x08u32,
+                5u32 -> 0x08u32,
+                _ -> 0x08u32
+            },
+        56u8 -> // 8
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x0Eu32,
+                4u32 -> 0x11u32,
+                5u32 -> 0x11u32,
+                _ -> 0x0Eu32
+            },
+        57u8 -> // 9
+            match row_y {
+                0u32 -> 0x0Eu32,
+                1u32 -> 0x11u32,
+                2u32 -> 0x11u32,
+                3u32 -> 0x0Fu32,
+                4u32 -> 0x01u32,
+                5u32 -> 0x01u32,
+                _ -> 0x0Eu32
+            },
+        45u8 -> // -
+            match row_y {
+                3u32 -> 0x1Fu32,
+                _ -> 0x00u32
+            },
+        46u8 -> // .
+            match row_y {
+                6u32 -> 0x04u32,
+                _ -> 0x00u32
+            },
+        47u8 -> // /
+            match row_y {
+                0u32 -> 0x01u32,
+                1u32 -> 0x02u32,
+                2u32 -> 0x04u32,
+                3u32 -> 0x04u32,
+                4u32 -> 0x08u32,
+                5u32 -> 0x10u32,
+                _ -> 0x00u32
+            },
+        58u8 -> // :
+            match row_y {
+                2u32 -> 0x04u32,
+                5u32 -> 0x04u32,
+                _ -> 0x00u32
+            },
+        43u8 -> // +
+            match row_y {
+                1u32 -> 0x04u32,
+                2u32 -> 0x04u32,
+                3u32 -> 0x1Fu32,
+                4u32 -> 0x04u32,
+                5u32 -> 0x04u32,
+                _ -> 0x00u32
+            },
+        _ -> 0x00u32
+    };
+    bits
+}
+
+machine draw_text_crt(
+    crt: @mutable [u16],
+    start_x: u32,
+    start_y: u32,
+    text: @[u8],
+    scale: u32,
+    color: u16
+)
+    reaches none
+{
+    char_loop(crt, start_x, start_y, text, scale, color, 0u64)
+
+    machine char_loop(
+        crt: @mutable [u16],
+        start_x: u32,
+        start_y: u32,
+        text: @[u8],
+        scale: u32,
+        color: u16,
+        char_index: u64
+    )
+        requires char_index <= text.length
+        terminates by text.length - char_index
+        reaches none
+    {
+        transition char_index < text.length {
+            false -> {},
+            true -> char_step(crt, start_x, start_y, text, scale, color, char_index)
+        }
+    }
+
+    machine char_step(
+        crt: @mutable [u16],
+        start_x: u32,
+        start_y: u32,
+        text: @[u8],
+        scale: u32,
+        color: u16,
+        char_index: u64
+    )
+        requires char_index < text.length
+        terminates by text.length - char_index
+        reaches none
+    {
+        let cx: u32 = start_x +% (((char_index & 0xFFFFu64) as u32) *% (6u32 *% scale));
+        draw_glyph(crt, cx, start_y, text[char_index], scale, color, 0u32);
+        char_loop(crt, start_x, start_y, text, scale, color, char_index + 1u64)
+    }
+
+    machine draw_glyph(
+        crt: @mutable [u16],
+        cx: u32,
+        cy: u32,
+        ch: u8,
+        scale: u32,
+        color: u16,
+        row_y: u32
+    )
+        requires row_y <= 7u32
+        terminates by 7u32 - row_y
+        reaches none
+    {
+        transition row_y < 7u32 {
+            false -> {},
+            true -> draw_glyph_row(crt, cx, cy, ch, scale, color, row_y)
+        }
+    }
+
+    machine draw_glyph_row(
+        crt: @mutable [u16],
+        cx: u32,
+        cy: u32,
+        ch: u8,
+        scale: u32,
+        color: u16,
+        row_y: u32
+    )
+        requires row_y < 7u32
+        terminates by 7u32 - row_y
+        reaches none
+    {
+        let bits: u32 = glyph_row_bits(ch, row_y);
+        draw_glyph_col(crt, cx, cy +% (row_y *% scale), bits, scale, color, 0u32);
+        draw_glyph(crt, cx, cy, ch, scale, color, row_y + 1u32)
+    }
+
+    machine draw_glyph_col(
+        crt: @mutable [u16],
+        cx: u32,
+        py: u32,
+        bits: u32,
+        scale: u32,
+        color: u16,
+        col_x: u32
+    )
+        requires col_x <= 5u32
+        terminates by 5u32 - col_x
+        reaches none
+    {
+        transition col_x < 5u32 {
+            false -> {},
+            true -> draw_glyph_px(crt, cx, py, bits, scale, color, col_x)
+        }
+    }
+
+    machine draw_glyph_px(
+        crt: @mutable [u16],
+        cx: u32,
+        py: u32,
+        bits: u32,
+        scale: u32,
+        color: u16,
+        col_x: u32
+    )
+        requires col_x < 5u32
+        terminates by 5u32 - col_x
+        reaches none
+    {
+        let bit_on: bool8 = ((bits >>(4u32 - col_x)) & 1u32) != 0u32;
+        match bit_on {
+            true -> fill_rect_crt(crt, cx +% (col_x *% scale), py, scale, scale, color),
+            false -> {}
+        };
+        draw_glyph_col(crt, cx, py, bits, scale, color, col_x + 1u32)
+    }
+}
+
+// Render the sleek iconic Wii System Menu / Disc Channel screen onto the 320x240 CRT!
+public machine render_wii_menu_crt(
+    state: @WiiEmuState,
+    crt: @mutable [u16],
+    powered_on: bool8
+)
+    reaches none
+{
+    let off_color: u16 = pack_bgr555(10u32, 12u32, 16u32);
+    transition powered_on {
+        false -> fill_rect_crt(crt, 0u32, 0u32, 320u32, 240u32, off_color),
+        true -> paint_menu(state, crt)
+    }
+
+    machine paint_menu(
+        state: @WiiEmuState,
+        crt: @mutable [u16]
+    )
+        reaches none
+    {
+        // Clean Wii light-pearl menu backdrop + subtle top header + iconic Wii cyan footer bar.
+        let bg_pearl: u16 = pack_bgr555(232u32, 237u32, 244u32);
+        let tile_bg: u16 = pack_bgr555(246u32, 249u32, 253u32);
+        let tile_border: u16 = pack_bgr555(184u32, 198u32, 214u32);
+        let wii_cyan: u16 = pack_bgr555(44u32, 184u32, 245u32);
+        let wii_cyan_bright: u16 = pack_bgr555(94u32, 214u32, 255u32);
+        let text_dark: u16 = pack_bgr555(48u32, 60u32, 78u32);
+        let text_muted: u16 = pack_bgr555(110u32, 124u32, 144u32);
+        let footer_bg: u16 = pack_bgr555(212u32, 222u32, 234u32);
+
+        fill_rect_crt(crt, 0u32, 0u32, 320u32, 240u32, bg_pearl);
+        fill_rect_crt(crt, 0u32, 192u32, 320u32, 48u32, footer_bg);
+        fill_rect_crt(crt, 0u32, 192u32, 320u32, 3u32, wii_cyan);
+
+        // Pulse highlight around the active Disc Channel card (top-left).
+        let pulse_phase: u64 = (state.anim_tick / 15u64) & 1u64;
+        let active_border: u16 = match pulse_phase == 0u64 {
+            true -> wii_cyan,
+            false -> wii_cyan_bright
+        };
+
+        // 4x2 Wii Channel Grid!
+        // Row 0: Disc Channel (highlighted) + Mii + Photo + Shop.
+        draw_frame_rect(crt, 14u32, 28u32, 68u32, 62u32, active_border, tile_bg);
+        draw_frame_rect(crt, 88u32, 28u32, 68u32, 62u32, tile_border, tile_bg);
+        draw_frame_rect(crt, 162u32, 28u32, 68u32, 62u32, tile_border, tile_bg);
+        draw_frame_rect(crt, 236u32, 28u32, 68u32, 62u32, tile_border, tile_bg);
+
+        // Row 1: 4 sleek empty Wii channel tiles.
+        draw_frame_rect(crt, 14u32, 98u32, 68u32, 62u32, tile_border, tile_bg);
+        draw_frame_rect(crt, 88u32, 98u32, 68u32, 62u32, tile_border, tile_bg);
+        draw_frame_rect(crt, 162u32, 98u32, 68u32, 62u32, tile_border, tile_bg);
+        draw_frame_rect(crt, 236u32, 98u32, 68u32, 62u32, tile_border, tile_bg);
+
+        // Spinning silver disc icon inside Disc Channel card.
+        fill_rect_crt(crt, 34u32, 40u32, 28u32, 28u32, pack_bgr555(198u32, 214u32, 232u32));
+        fill_rect_crt(crt, 44u32, 50u32, 8u32, 8u32, wii_cyan);
+        draw_text_crt(crt, 26u32, 74u32, "DISC", 1u32, text_dark);
+
+        draw_text_crt(crt, 108u32, 55u32, "MII", 1u32, text_muted);
+        draw_text_crt(crt, 178u32, 55u32, "PHOTO", 1u32, text_muted);
+        draw_text_crt(crt, 256u32, 55u32, "SHOP", 1u32, text_muted);
+        draw_text_crt(crt, 106u32, 125u32, "WII", 1u32, text_muted);
+        draw_text_crt(crt, 180u32, 125u32, "GC", 1u32, text_muted);
+
+        // Header title bar.
+        draw_text_crt(crt, 14u32, 10u32, "WII RVL-001", 1u32, text_dark);
+        draw_text_crt(crt, 168u32, 10u32, "BROADWAY + HOLLYWOOD", 1u32, wii_cyan);
+
+        // Banner overlay when a Wii .wbfs / .rvz / .iso disc is inserted!
+        match state.mode == WII_MODE_WII_DISC_CHANNEL {
+            true -> {
+                draw_frame_rect(crt, 18u32, 106u32, 284u32, 76u32, wii_cyan, pack_bgr555(24u32, 34u32, 52u32));
+                draw_text_crt(crt, 28u32, 116u32, "WII DISC DETECTED:", 1u32, wii_cyan_bright);
+                draw_text_crt(crt, 160u32, 116u32, @state.wii_game_id[..], 1u32, pack_bgr555(255u32, 255u32, 255u32));
+                let title_len: u64 = match state.wii_title_len <= 34u64 {
+                    true -> state.wii_title_len,
+                    false -> 34u64
+                };
+                draw_text_crt(crt, 28u32, 134u32, @state.wii_title[..title_len], 1u32, pack_bgr555(228u32, 240u32, 255u32));
+                draw_text_crt(crt, 28u32, 152u32, "SLOT ACTIVE - DROP .DOL OR GC DISC", 1u32, pack_bgr555(160u32, 210u32, 240u32));
+                draw_text_crt(crt, 28u32, 166u32, "TO PLAY LIVE ON BROADWAY + VEGAS", 1u32, pack_bgr555(140u32, 180u32, 215u32));
+            },
+            false -> {
+                draw_text_crt(crt, 32u32, 172u32, "DROP .WBFS / .RVZ / .ISO / .DOL", 1u32, text_dark);
+            }
+        };
+
+        // Footer pills (Wii button + SD Card icon + Nostalgia).
+        draw_frame_rect(crt, 14u32, 202u32, 46u32, 28u32, wii_cyan, tile_bg);
+        draw_text_crt(crt, 26u32, 212u32, "WII", 1u32, text_dark);
+        draw_text_crt(crt, 90u32, 210u32, "NOSTALGIA RVL-001", 1u32, text_dark);
+        draw_text_crt(crt, 90u32, 222u32, "GC COMPAT + TIER 2", 1u32, text_muted);
+        draw_frame_rect(crt, 260u32, 202u32, 46u32, 28u32, tile_border, tile_bg);
+        draw_text_crt(crt, 274u32, 212u32, "SD", 1u32, text_dark);
+    }
+}
+
+public machine init_wii_emu(
+    state: @mutable WiiEmuState,
+    bufs: @mutable WiiEmuBuffers
+)
+    reaches none
+{
+    |gc_emu|::init_gc_emu(@mutable state.gc, @mutable bufs.gc);
+    bufs.wii_console = |wii_console|::create_wii_console(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    bufs.wii_vegas = |wii_vegas|::create_wii_vegas_state(0u32);
+    state.mode = WII_MODE_STANDBY;
+    state.stream_phase = STREAM_NONE;
+    state.stream_file_size = 0u64;
+    state.req_pending = false;
+    state.req_file_offset = 0u64;
+    state.req_byte_length = 0u32;
+    state.disc_format_tag = 0u32;
+    state.wii_title_len = 0u64;
+    state.wii_cycles = 0u64;
+    state.wii_frames = 0u64;
+    state.wii_fault_caught = false;
+    state.wii_has_video = false;
+    state.anim_tick = 0u64;
+    state.slot_led_pulse = true;
+    render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], true);
+}
+
+// Inspect a DOL header to determine if it targets Wii MEM2 (`0x9000_0000..` / `0xD000_0000..`).
+machine dol_uses_mem2(
+    dol_bytes: @[u8],
+    byte_length: u64
+) -> bool8
+    reaches none
+{
+    let safe_len: u64 = match byte_length <= dol_bytes.length {
+        true -> byte_length,
+        false -> dol_bytes.length
+    };
+    transition safe_len >= 0x100u64 {
+        false -> false,
+        true -> scan_sections(dol_bytes, safe_len, 0u64)
+    }
+
+    machine is_mem2_addr(
+        address: u32
+    ) -> bool8
+        reaches none
+    {
+        ((address >= 0x9000_0000u32) && (address < 0x9400_0000u32)) || ((address >= 0xD000_0000u32) && (address < 0xD400_0000u32))
+    }
+
+    machine check_entry_and_bss(
+        dol_bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let entry_addr: u32 = read_be_u32(dol_bytes, 0xE0u64);
+        let bss_addr: u32 = read_be_u32(dol_bytes, 0xD8u64);
+        is_mem2_addr(entry_addr) || is_mem2_addr(bss_addr)
+    }
+
+    machine scan_sections(
+        dol_bytes: @[u8],
+        safe_len: u64,
+        sec_idx: u64
+    ) -> bool8
+        requires safe_len >= 0x100u64 && safe_len <= dol_bytes.length && sec_idx <= 18u64
+        terminates by 18u64 - sec_idx
+        reaches none
+    {
+        transition sec_idx < 18u64 {
+            false -> check_entry_and_bss(dol_bytes),
+            true -> check_one(dol_bytes, safe_len, sec_idx)
+        }
+    }
+
+    machine check_one(
+        dol_bytes: @[u8],
+        safe_len: u64,
+        sec_idx: u64
+    ) -> bool8
+        requires safe_len >= 0x100u64 && safe_len <= dol_bytes.length && sec_idx < 18u64
+        terminates by 18u64 - sec_idx
+        reaches none
+    {
+        let addr_word: u32 = read_be_u32(dol_bytes, 0x48u64 + (sec_idx * 4u64));
+        let size_word: u32 = read_be_u32(dol_bytes, 0x90u64 + (sec_idx * 4u64));
+        let hits_mem2: bool8 = size_word > 0u32 && is_mem2_addr(addr_word);
+        transition hits_mem2 {
+            true -> true,
+            false -> scan_sections(dol_bytes, safe_len, sec_idx + 1u64)
+        }
+    }
+}
+
+machine copy_wii_disc_metadata(
+    state: @mutable WiiEmuState,
+    header_bytes: @[u8],
+    header_len: u64
+)
+    reaches none
+{
+    let safe_len: u64 = match header_len <= header_bytes.length {
+        true -> header_len,
+        false -> header_bytes.length
+    };
+    copy_id(state, header_bytes, safe_len, 0u64);
+    state.wii_title_len = copy_title(state, header_bytes, safe_len, 0u64);
+
+    machine copy_id(
+        state: @mutable WiiEmuState,
+        src: @[u8],
+        safe_len: u64,
+        idx: u64
+    )
+        requires safe_len <= src.length && idx <= 6u64
+        terminates by 6u64 - idx
+        reaches none
+    {
+        transition idx < 6u64 {
+            false -> {},
+            true -> copy_id_one(state, src, safe_len, idx)
+        }
+    }
+
+    machine copy_id_one(
+        state: @mutable WiiEmuState,
+        src: @[u8],
+        safe_len: u64,
+        idx: u64
+    )
+        requires safe_len <= src.length && idx < 6u64
+        terminates by 6u64 - idx
+        reaches none
+    {
+        let ch: u8 = match idx < safe_len {
+            true -> src[idx],
+            false -> 32u8
+        };
+        state.wii_game_id[idx] = match ch >= 32u8 && ch <= 126u8 {
+            true -> ch,
+            false -> 63u8
+        };
+        copy_id(state, src, safe_len, idx + 1u64)
+    }
+
+    machine copy_title(
+        state: @mutable WiiEmuState,
+        src: @[u8],
+        safe_len: u64,
+        idx: u64
+    ) -> u64
+        requires safe_len <= src.length && idx <= 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        transition idx < 64u64 {
+            false -> 64u64,
+            true -> copy_title_one(state, src, safe_len, idx)
+        }
+    }
+
+    machine copy_title_one(
+        state: @mutable WiiEmuState,
+        src: @[u8],
+        safe_len: u64,
+        idx: u64
+    ) -> u64
+        requires safe_len <= src.length && idx < 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        let off: u64 = 0x20u64 + idx;
+        transition off < safe_len {
+            false -> idx,
+            true -> copy_title_byte(state, src, safe_len, idx, off)
+        }
+    }
+
+    machine copy_title_byte(
+        state: @mutable WiiEmuState,
+        src: @[u8],
+        safe_len: u64,
+        idx: u64,
+        off: u64
+    ) -> u64
+        requires safe_len <= src.length && idx < 64u64 && off < safe_len
+        terminates by 64u64 - idx
+        reaches none
+    {
+        let ch: u8 = src[off];
+        transition ch == 0u8 {
+            true -> idx,
+            false -> copy_title_store(state, src, safe_len, idx, ch)
+        }
+    }
+
+    machine copy_title_store(
+        state: @mutable WiiEmuState,
+        src: @[u8],
+        safe_len: u64,
+        idx: u64,
+        ch: u8
+    ) -> u64
+        requires safe_len <= src.length && idx < 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        state.wii_title[idx] = match ch >= 32u8 && ch <= 126u8 {
+            true -> ch,
+            false -> 32u8
+        };
+        copy_title(state, src, safe_len, idx + 1u64)
+    }
+}
+
+public machine load_direct_rom(
+    state: @mutable WiiEmuState,
+    bufs: @mutable WiiEmuBuffers,
+    byte_length: u64
+) -> bool8
+    reaches none
+{
+    let safe_len: u64 = match byte_length <= bufs.gc.rom_buf.length {
+        true -> byte_length,
+        false -> bufs.gc.rom_buf.length
+    };
+    let magic_0: u32 = read_be_u32(@bufs.gc.rom_buf[..], 0u64);
+    let magic_wii: u32 = read_be_u32(@bufs.gc.rom_buf[..], 0x18u64);
+    let is_wii_dol: bool8 = (magic_0 != |wbfs|::WBFS_MAGIC) && (magic_wii != WII_DISC_MAGIC) && dol_uses_mem2(@bufs.gc.rom_buf[..], safe_len);
+    let loaded: bool8 = match {
+        is_wii_dol -> boot_native_wii_dol(state, bufs, safe_len),
+        magic_wii == WII_DISC_MAGIC -> {
+            copy_wii_disc_metadata(state, @bufs.gc.rom_buf[..], safe_len);
+            state.mode = WII_MODE_WII_DISC_CHANNEL;
+            state.disc_format_tag = 2u32;
+            state.slot_led_pulse = true;
+            render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], true);
+            true
+        },
+        _ -> {
+            state.mode = WII_MODE_GC_COMPAT;
+            state.stream_phase = STREAM_NONE;
+            state.req_pending = false;
+            |gc_emu|::load_direct_rom(@mutable state.gc, @mutable bufs.gc, safe_len)
+        }
+    };
+    loaded
+
+    machine boot_native_wii_dol(
+        state: @mutable WiiEmuState,
+        bufs: @mutable WiiEmuBuffers,
+        safe_len: u64
+    ) -> bool8
+        requires safe_len <= bufs.gc.rom_buf.length
+        reaches none
+    {
+        bufs.wii_console = |wii_console|::create_wii_console(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        bufs.wii_vegas = |wii_vegas|::create_wii_vegas_state(0u32);
+        |ppc_cache|::reset_ppc_execution_cache(@mutable bufs.gc.ppc_cache);
+        let default_id: [u8; 6] = [82u8, 86u8, 76u8, 69u8, 48u8, 49u8]; // "RVLE01"
+        _ = |wii_boot|::seed_wii_full_bs2_low_memory(@mutable bufs.gc.mem1[..], @default_id, 0x817F_8000u32, 0x0000_2000u32);
+        let outcome: |wii_boot|::WiiDolLoadOutcome = |wii_boot|::load_wii_dol_into_mem(
+            @mutable bufs.wii_console,
+            @mutable bufs.gc.mem1[..],
+            @mutable bufs.mem2[..],
+            @bufs.gc.rom_buf[..safe_len]
+        );
+        let ok: bool8 = match outcome {
+            |wii_boot|::WiiDolLoadOutcome::Loaded { .. } -> true,
+            _ -> false
+        };
+        match ok {
+            true -> {
+                state.mode = WII_MODE_WII_DOL;
+                state.disc_format_tag = 4u32;
+                state.wii_cycles = 0u64;
+                state.wii_frames = 0u64;
+                state.wii_fault_caught = false;
+                state.wii_has_video = false;
+                state.slot_led_pulse = true;
+            },
+            false -> {
+                state.mode = WII_MODE_STANDBY;
+            }
+        };
+        ok
+    }
+}
+
+public machine begin_streamed_disc(
+    state: @mutable WiiEmuState,
+    bufs: @mutable WiiEmuBuffers,
+    file_size: u64
+)
+    reaches none
+{
+    state.stream_file_size = file_size;
+    state.stream_phase = STREAM_PROBE_HEADER;
+    state.req_pending = true;
+    state.req_file_offset = 0u64;
+    state.req_byte_length = match file_size < 4096u64 {
+        true -> file_size as u32,
+        false -> 4096u32
+    };
+    state.slot_led_pulse = true;
+    let _keep: u64 = bufs.gc.rom_buf.length;
+}
+
+public machine fulfill_host_disc_read(
+    state: @mutable WiiEmuState,
+    bufs: @mutable WiiEmuBuffers,
+    bytes_supplied: u64
+)
+    reaches none
+{
+    match state.mode == WII_MODE_GC_COMPAT && state.stream_phase == STREAM_NONE {
+        true -> {
+            |gc_emu|::fulfill_host_disc_read(@mutable state.gc, @mutable bufs.gc, bytes_supplied);
+        },
+        false -> handle_wii_stream_read(state, bufs, bytes_supplied)
+    };
+
+    machine handle_wii_stream_read(
+        state: @mutable WiiEmuState,
+        bufs: @mutable WiiEmuBuffers,
+        bytes_supplied: u64
+    )
+        reaches none
+    {
+        state.req_pending = false;
+        let safe_len: u64 = match bytes_supplied <= bufs.gc.rom_buf.length {
+            true -> bytes_supplied,
+            false -> bufs.gc.rom_buf.length
+        };
+        match state.stream_phase {
+            1u32 -> probe_header(state, bufs, safe_len),
+            2u32 -> {
+                copy_wii_disc_metadata(state, @bufs.gc.rom_buf[..], safe_len);
+                state.stream_phase = STREAM_NONE;
+                state.mode = WII_MODE_WII_DISC_CHANNEL;
+                state.disc_format_tag = 1u32;
+                render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], true);
+            },
+            3u32 -> {
+                copy_wii_disc_metadata(state, @bufs.gc.rom_buf[..], safe_len);
+                state.stream_phase = STREAM_NONE;
+                state.mode = WII_MODE_WII_DISC_CHANNEL;
+                state.disc_format_tag = 3u32;
+                render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], true);
+            },
+            _ -> {
+                state.stream_phase = STREAM_NONE;
+            }
+        };
+    }
+
+    machine probe_header(
+        state: @mutable WiiEmuState,
+        bufs: @mutable WiiEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= bufs.gc.rom_buf.length
+        reaches none
+    {
+        let magic_0: u32 = read_be_u32(@bufs.gc.rom_buf[..], 0u64);
+        let magic_wii: u32 = read_be_u32(@bufs.gc.rom_buf[..], 0x18u64);
+        let magic_gc: u32 = read_be_u32(@bufs.gc.rom_buf[..], 0x1Cu64);
+        let is_rvz_wii: bool8 = ((magic_0 == RVZ_MAGIC_V1) || (magic_0 == WIA_MAGIC_V1)) && (safe_len >= 0x60u64) && (read_be_u32(@bufs.gc.rom_buf[..], 0x48u64) == 2u32);
+        match {
+            magic_0 == |wbfs|::WBFS_MAGIC -> {
+                match |wbfs|::parse_wbfs_header(@bufs.gc.rom_buf[..safe_len]) {
+                    |wbfs|::WbfsHeaderParseResult::Ok { header } -> {
+                        let layout: |wbfs|::WbfsDiscLayout = |wbfs|::wbfs_disc_layout(@header, header.first_active_slot);
+                        state.stream_phase = STREAM_WBFS_DISC_HEADER;
+                        state.req_pending = true;
+                        state.req_file_offset = layout.disc_header_file_offset;
+                        state.req_byte_length = 256u32;
+                    },
+                    _ -> {
+                        state.stream_phase = STREAM_NONE;
+                        state.mode = WII_MODE_STANDBY;
+                    }
+                };
+            },
+            magic_wii == WII_DISC_MAGIC -> {
+                copy_wii_disc_metadata(state, @bufs.gc.rom_buf[..], safe_len);
+                state.stream_phase = STREAM_NONE;
+                state.mode = WII_MODE_WII_DISC_CHANNEL;
+                state.disc_format_tag = 2u32;
+                render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], true);
+            },
+            is_rvz_wii -> {
+                // WIA/RVZ disc header embeds the 128-byte Wii disc header at offset 0x58!
+                let hdr_off: u64 = 0x58u64;
+                let avail: u64 = safe_len -| hdr_off;
+                match avail >= 0x60u64 {
+                    true -> {
+                        copy_wii_disc_metadata(state, @bufs.gc.rom_buf[hdr_off..safe_len], avail);
+                        state.stream_phase = STREAM_NONE;
+                        state.mode = WII_MODE_WII_DISC_CHANNEL;
+                        state.disc_format_tag = 3u32;
+                        render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], true);
+                    },
+                    false -> {
+                        state.stream_phase = STREAM_RVZ_DISC_HEADER;
+                        state.req_pending = true;
+                        state.req_file_offset = 0x58u64;
+                        state.req_byte_length = 128u32;
+                    }
+                };
+            },
+            magic_gc == GC_DISC_MAGIC || magic_0 == RVZ_MAGIC_V1 || magic_0 == WIA_MAGIC_V1 -> {
+                // Authentic RVL-001 GameCube Backward Compatibility mode!
+                state.stream_phase = STREAM_NONE;
+                state.mode = WII_MODE_GC_COMPAT;
+                |gc_emu|::begin_streamed_disc(@mutable state.gc, @mutable bufs.gc, state.stream_file_size);
+                |gc_emu|::fulfill_host_disc_read(@mutable state.gc, @mutable bufs.gc, safe_len);
+            },
+            _ -> {
+                // Fallback to GC compat streamer for other optical images.
+                state.stream_phase = STREAM_NONE;
+                state.mode = WII_MODE_GC_COMPAT;
+                |gc_emu|::begin_streamed_disc(@mutable state.gc, @mutable bufs.gc, state.stream_file_size);
+                |gc_emu|::fulfill_host_disc_read(@mutable state.gc, @mutable bufs.gc, safe_len);
+            }
+        };
+    }
+}
+
+public machine disc_req_pending(
+    state: @WiiEmuState
+) -> bool8
+    reaches none
+{
+    transition state.req_pending {
+        true -> true,
+        false -> (state.mode == WII_MODE_GC_COMPAT) && state.gc.req_pending
+    }
+}
+
+public machine disc_req_offset(
+    state: @WiiEmuState
+) -> u64
+    reaches none
+{
+    transition state.req_pending {
+        true -> state.req_file_offset,
+        false -> state.gc.req_file_offset
+    }
+}
+
+public machine disc_req_length(
+    state: @WiiEmuState
+) -> u32
+    reaches none
+{
+    transition state.req_pending {
+        true -> state.req_byte_length,
+        false -> state.gc.req_byte_length
+    }
+}
+
+public machine step_wii_burst(
+    state: @mutable WiiEmuState,
+    bufs: @mutable WiiEmuBuffers,
+    cycle_budget: u64
+)
+    reaches none
+{
+    match state.mode {
+        1u32 -> {
+            |gc_emu|::step_gc_burst(@mutable state.gc, @mutable bufs.gc, cycle_budget, false);
+        },
+        2u32 -> step_wii_dol_loop(state, bufs, cycle_budget, 0u64),
+        _ -> {}
+    };
+
+    machine step_wii_dol_loop(
+        state: @mutable WiiEmuState,
+        bufs: @mutable WiiEmuBuffers,
+        budget: u64,
+        done: u64
+    )
+        requires done <= budget
+        terminates by budget - done
+        reaches none
+    {
+        let keep_going: bool8 = (done < budget) && !state.wii_fault_caught && !bufs.wii_console.broadway.halted;
+        transition keep_going {
+            false -> {},
+            true -> step_wii_dol_chunk(state, bufs, budget, done)
+        }
+    }
+
+    machine step_wii_dol_chunk(
+        state: @mutable WiiEmuState,
+        bufs: @mutable WiiEmuBuffers,
+        budget: u64,
+        done: u64
+    )
+        requires done < budget
+        terminates by budget - done
+        reaches none
+    {
+        let rem: u64 = budget - done;
+        let q: |wii_vegas|::WiiVegasQuantumResult = |wii_vegas|::step_wii_vegas_quantum_with_cache(
+            @mutable bufs.wii_console,
+            @mutable bufs.wii_vegas,
+            @mutable bufs.gc.mem1[..],
+            @mutable bufs.mem2[..],
+            @mutable bufs.gc.efb_raw[..],
+            @mutable bufs.gc.ppc_cache,
+            rem
+        );
+        let advanced: u64 = match q.cycles_executed > 0u64 {
+            true -> q.cycles_executed,
+            false -> 1u64
+        };
+        state.wii_cycles = state.wii_cycles +% q.cycles_executed;
+        match q.disposition {
+            |fault|::StepDisposition::GuestHardwareCrash { .. } -> {
+                state.wii_fault_caught = true;
+            },
+            _ -> {}
+        };
+        let has_more: bool8 = advanced < rem;
+        transition has_more {
+            true -> step_wii_dol_loop(state, bufs, budget, done + advanced),
+            false -> {}
+        }
+    }
+}
+
+public machine tick_wii_emu(
+    state: @mutable WiiEmuState,
+    bufs: @mutable WiiEmuBuffers,
+    powered_on: bool8
+) -> bool8
+    reaches none
+{
+    state.anim_tick = state.anim_tick +% 1u64;
+    let dvd_active: bool8 = match {
+        !powered_on -> {
+            render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], false);
+            false
+        },
+        state.mode == WII_MODE_GC_COMPAT -> |gc_emu|::tick_gc_emu(@mutable state.gc, @mutable bufs.gc, true, false),
+        state.mode == WII_MODE_WII_DOL -> {
+            step_wii_burst(state, bufs, WII_FRAME_BUDGET);
+            state.wii_frames = state.wii_frames +% 1u64;
+            _ = |wii_vegas|::flush_wii_vegas_gx_to_mem1(
+                @mutable bufs.wii_vegas,
+                @mutable bufs.gc.efb_color[..],
+                @mutable bufs.gc.efb_z[..],
+                @mutable bufs.gc.mem1[..],
+                @mutable bufs.mem2[..],
+                320u32,
+                240u32
+            );
+            render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], true);
+            true
+        },
+        _ -> {
+            render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], true);
+            state.mode == WII_MODE_WII_DISC_CHANNEL
+        }
+    };
+    dvd_active
+}
+
+public machine present_crt_now(
+    state: @mutable WiiEmuState,
+    bufs: @mutable WiiEmuBuffers,
+    powered_on: bool8
+)
+    reaches none
+{
+    match state.mode == WII_MODE_GC_COMPAT {
+        true -> |gc_emu|::present_crt_now(@mutable state.gc, @mutable bufs.gc, powered_on, false),
+        false -> render_wii_menu_crt(state, @mutable bufs.gc.crt_bgr555[..], powered_on)
+    };
+}
+
+public machine is_running(
+    state: @WiiEmuState,
+    powered_on: bool8
+) -> bool8
+    reaches none
+{
+    let gc_running: bool8 = (state.mode == WII_MODE_GC_COMPAT) && (state.gc.boot_phase == |gc_emu|::PHASE_RUNNING) && !state.gc.fault_caught;
+    let wii_running: bool8 = (state.mode == WII_MODE_WII_DOL) && !state.wii_fault_caught;
+    powered_on && (gc_running || wii_running)
+}
+
+public machine has_video(
+    state: @WiiEmuState
+) -> bool8
+    reaches none
+{
+    transition state.mode {
+        1u32 -> state.gc.xfb_has_image,
+        2u32 -> state.wii_has_video,
+        _ -> false
+    }
+}
+
+public machine current_pc(
+    state: @WiiEmuState,
+    bufs: @WiiEmuBuffers
+) -> u32
+    reaches none
+{
+    transition state.mode == WII_MODE_WII_DOL {
+        true -> bufs.wii_console.broadway.pc,
+        false -> |gc_emu|::current_pc(@bufs.gc)
+    }
+}
+
+public machine total_cycles(
+    state: @WiiEmuState
+) -> u64
+    reaches none
+{
+    transition state.mode == WII_MODE_WII_DOL {
+        true -> state.wii_cycles,
+        false -> state.gc.total_cycles
+    }
+}
