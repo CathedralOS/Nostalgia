@@ -1,0 +1,403 @@
+// Pure-Omega, statically crash-free (`reaches none`) direct-mapped SM83
+// decoded block / superblock cache (`Sm83BlockCache`).
+//
+// Caches pre-decoded SM83 basic blocks (up to 8 instructions per block) keyed by
+// `(region_bank, start_pc)` and guarded by `cache_epoch` for instant O(1) SMC
+// invalidation on WRAM/HRAM writes, ROM bank switches, cartridge hot-unplug,
+// reset, or savestate decode.
+//
+// Zero-valid struct layout (`tag == 0` and `epoch == 0` are empty slots) so
+// `GbcMemory` remains zero-initializable on native and `wasm32_freestanding`.
+
+public const SM83_CACHE_SLOTS: u64 = 256u64;
+public const SM83_CACHE_MASK: u64 = 255u64;
+public const SM83_MAX_BLOCK_OPS: u64 = 8u64;
+
+// Per-instruction metadata bits in bits 24..31 of packed `u32` op:
+//   bits 0..1: byte length (1..3)
+//   bits 2..4: base M-cycles (1..6, fallthrough / not-taken)
+//   bit  5:    CB-prefixed instruction (low byte is CB sub-opcode)
+//   bit  6:    memory-access instruction (may hit RAM/VRAM/OAM/MMIO)
+//   bit  7:    block-terminating instruction (JR/JP)
+public const OP_FLAG_CB: u8 = 0x20u8;
+public const OP_FLAG_MEM: u8 = 0x40u8;
+public const OP_FLAG_TERM: u8 = 0x80u8;
+
+// Block-level flags:
+public const BLOCK_FLAG_PURE_REG: u8 = 0x01u8;
+public const BLOCK_FLAG_SELF_LOOP_JR: u8 = 0x02u8;
+public const BLOCK_FLAG_ROM_REGION: u8 = 0x04u8;
+
+public data Sm83BlockEntry [copy] {
+    tag: u32;
+    epoch: u32;
+    op_count: u8;
+    total_bytes: u8;
+    total_m: u8;
+    flags: u8;
+    ops: [u32; 8];
+}
+
+public data Sm83BlockCache {
+    entries: [Sm83BlockEntry; 256];
+    hits: u64;
+    misses: u64;
+    blocks_executed: u64;
+    ops_executed: u64;
+    superblock_iters: u64;
+}
+
+public data DecodedInstInfo [copy] {
+    supported: bool8;
+    byte_len: u8;
+    base_m: u8;
+    is_cb: bool8;
+    is_mem: bool8;
+    is_term: bool8;
+    is_cond_jr: bool8;
+}
+
+public machine cache_slot_index(
+    pc: u16,
+    bank_key: u16
+) -> u64
+    ensures result < SM83_CACHE_SLOTS
+    reaches none
+{
+    let mixed: u16 = pc ^ (pc >> 8u16) ^ (bank_key <<% 3u16);
+    (mixed as u64) & SM83_CACHE_MASK
+}
+
+public machine make_cache_tag(
+    pc: u16,
+    bank_key: u16
+) -> u32
+    reaches none
+{
+    0x8000_0000u32 | (((bank_key & 0x7FFFu16) as u32) <<% 16u32) | (pc as u32)
+}
+
+public machine pack_op(
+    op: u8,
+    imm0: u8,
+    imm1: u8,
+    byte_len: u8,
+    base_m: u8,
+    is_cb: bool8,
+    is_mem: bool8,
+    is_term: bool8
+) -> u32
+    reaches none
+{
+    let f_cb: u8 = match is_cb {
+        true -> OP_FLAG_CB,
+        false -> 0u8
+    };
+    let f_mem: u8 = match is_mem {
+        true -> OP_FLAG_MEM,
+        false -> 0u8
+    };
+    let f_term: u8 = match is_term {
+        true -> OP_FLAG_TERM,
+        false -> 0u8
+    };
+    let meta: u8 = (byte_len & 0x03u8) | ((base_m & 0x07u8) <<% 2u8) | f_cb | f_mem | f_term;
+    (op as u32) | ((imm0 as u32) <<% 8u32) | ((imm1 as u32) <<% 16u32) | ((meta as u32) <<% 24u32)
+}
+
+public machine unpack_op(
+    packed: u32
+) -> u8
+    reaches none
+{
+    (packed & 0xFFu32) as u8
+}
+
+public machine unpack_imm0(
+    packed: u32
+) -> u8
+    reaches none
+{
+    ((packed >> 8u32) & 0xFFu32) as u8
+}
+
+public machine unpack_imm1(
+    packed: u32
+) -> u8
+    reaches none
+{
+    ((packed >> 16u32) & 0xFFu32) as u8
+}
+
+public machine unpack_imm16(
+    packed: u32
+) -> u16
+    reaches none
+{
+    ((packed >> 8u32) & 0xFFFFu32) as u16
+}
+
+public machine unpack_meta(
+    packed: u32
+) -> u8
+    reaches none
+{
+    ((packed >> 24u32) & 0xFFu32) as u8
+}
+
+public machine unpack_len(
+    packed: u32
+) -> u16
+    reaches none
+{
+    ((packed >> 24u32) & 0x03u32) as u16
+}
+
+public machine unpack_base_m(
+    packed: u32
+) -> u32
+    reaches none
+{
+    (packed >> 26u32) & 0x07u32
+}
+
+public machine is_op_cb(
+    packed: u32
+) -> bool8
+    reaches none
+{
+    (((packed >> 24u32) as u8) & OP_FLAG_CB) != 0u8
+}
+
+public machine is_op_mem(
+    packed: u32
+) -> bool8
+    reaches none
+{
+    (((packed >> 24u32) as u8) & OP_FLAG_MEM) != 0u8
+}
+
+public machine is_op_term(
+    packed: u32
+) -> bool8
+    reaches none
+{
+    (((packed >> 24u32) as u8) & OP_FLAG_TERM) != 0u8
+}
+
+// Classify an SM83 opcode (and optional CB second byte) for cached block compilation.
+// Any instruction with complex CPU/IRQ/stack/STOP/HALT semantics returns `supported = false`
+// so the block cleanly terminates before it and delegates exact execution to `silicon_sm83`.
+public machine classify_sm83_op(
+    op: u8,
+    next_byte: u8
+) -> DecodedInstInfo
+    reaches none
+{
+    let quad: u8 = (op >> 6u8) & 3u8;
+    let col: u8 = op & 7u8;
+    let y: u8 = (op >> 3u8) & 7u8;
+
+    transition quad {
+        0u8 -> classify_q0(col, y),
+        1u8 -> classify_q1(op, col, y),
+        2u8 -> classify_q2(col),
+        _ -> classify_q3(op, col, y, next_byte)
+    }
+
+    machine unsupported(
+    ) -> DecodedInstInfo
+        reaches none
+    {
+        DecodedInstInfo {
+            supported: false,
+            byte_len: 1u8,
+            base_m: 1u8,
+            is_cb: false,
+            is_mem: false,
+            is_term: true,
+            is_cond_jr: false
+        }
+    }
+
+    machine ok_inst(
+        byte_len: u8,
+        base_m: u8,
+        is_cb: bool8,
+        is_mem: bool8,
+        is_term: bool8,
+        is_cond_jr: bool8
+    ) -> DecodedInstInfo
+        reaches none
+    {
+        DecodedInstInfo {
+            supported: true,
+            byte_len: byte_len,
+            base_m: base_m,
+            is_cb: is_cb,
+            is_mem: is_mem,
+            is_term: is_term,
+            is_cond_jr: is_cond_jr
+        }
+    }
+
+    machine classify_q0(
+        col: u8,
+        y: u8
+    ) -> DecodedInstInfo
+        reaches none
+    {
+        let out: DecodedInstInfo = match col {
+            0u8 ->
+                match y {
+                    0u8 -> ok_inst(1u8, 1u8, false, false, false, false), // NOP
+                    3u8 -> ok_inst(2u8, 3u8, false, false, true, false), // JR e
+                    4u8 -> ok_inst(2u8, 2u8, false, false, true, true), // JR NZ, e
+                    5u8 -> ok_inst(2u8, 2u8, false, false, true, true), // JR Z, e
+                    6u8 -> ok_inst(2u8, 2u8, false, false, true, true), // JR NC, e
+                    7u8 -> ok_inst(2u8, 2u8, false, false, true, true), // JR C, e
+                    _ -> unsupported() // LD (nn), SP / STOP
+                },
+            1u8 ->
+                match (y & 1u8) == 0u8 {
+                    true -> ok_inst(3u8, 3u8, false, false, false, false), // LD rr, nn
+                    false -> ok_inst(1u8, 2u8, false, false, false, false) // ADD HL, rr
+                },
+            2u8 -> ok_inst(1u8, 2u8, false, true, false, false), // LD (BC/DE/HL+/HL-), A and reverse
+            3u8 -> ok_inst(1u8, 2u8, false, false, false, false), // INC/DEC rr
+            4u8 ->
+                match y == 6u8 {
+                    true -> ok_inst(1u8, 3u8, false, true, false, false), // INC (HL)
+                    false -> ok_inst(1u8, 1u8, false, false, false, false) // INC r
+                },
+            5u8 ->
+                match y == 6u8 {
+                    true -> ok_inst(1u8, 3u8, false, true, false, false), // DEC (HL)
+                    false -> ok_inst(1u8, 1u8, false, false, false, false) // DEC r
+                },
+            6u8 ->
+                match y == 6u8 {
+                    true -> ok_inst(2u8, 3u8, false, true, false, false), // LD (HL), n
+                    false -> ok_inst(2u8, 2u8, false, false, false, false) // LD r, n
+                },
+            _ -> ok_inst(1u8, 1u8, false, false, false, false) // RLCA..CCF
+        };
+        out
+    }
+
+    machine classify_q1(
+        op: u8,
+        col: u8,
+        y: u8
+    ) -> DecodedInstInfo
+        reaches none
+    {
+        let out: DecodedInstInfo = match op == 0x76u8 {
+            true -> unsupported(), // HALT
+            false ->
+                match (col == 6u8) || (y == 6u8) {
+                    true -> ok_inst(1u8, 2u8, false, true, false, false), // LD r, (HL) / LD (HL), r
+                    false -> ok_inst(1u8, 1u8, false, false, false, false) // LD r, r'
+                }
+        };
+        out
+    }
+
+    machine classify_q2(
+        col: u8
+    ) -> DecodedInstInfo
+        reaches none
+    {
+        let out: DecodedInstInfo = match col == 6u8 {
+            true -> ok_inst(1u8, 2u8, false, true, false, false), // ALU A, (HL)
+            false -> ok_inst(1u8, 1u8, false, false, false, false) // ALU A, r
+        };
+        out
+    }
+
+    machine classify_q3(
+        op: u8,
+        col: u8,
+        y: u8,
+        next_byte: u8
+    ) -> DecodedInstInfo
+        reaches none
+    {
+        let out: DecodedInstInfo = match col {
+            0u8 ->
+                match y {
+                    4u8 -> ok_inst(2u8, 3u8, false, true, false, false), // LDH (n), A
+                    5u8 -> ok_inst(2u8, 4u8, false, false, false, false), // ADD SP, e
+                    6u8 -> ok_inst(2u8, 3u8, false, true, false, false), // LDH A, (n)
+                    7u8 -> ok_inst(2u8, 3u8, false, false, false, false), // LD HL, SP+e
+                    _ -> unsupported() // RET cc
+                },
+            1u8 ->
+                match op {
+                    0xE9u8 -> ok_inst(1u8, 1u8, false, false, true, false), // JP HL
+                    0xF9u8 -> ok_inst(1u8, 2u8, false, false, false, false), // LD SP, HL
+                    _ -> unsupported() // POP / RET / RETI
+                },
+            2u8 ->
+                match y {
+                    4u8 -> ok_inst(1u8, 2u8, false, true, false, false), // LDH (C), A
+                    5u8 -> ok_inst(3u8, 4u8, false, true, false, false), // LD (nn), A
+                    6u8 -> ok_inst(1u8, 2u8, false, true, false, false), // LDH A, (C)
+                    7u8 -> ok_inst(3u8, 4u8, false, true, false, false), // LD A, (nn)
+                    _ -> ok_inst(3u8, 3u8, false, false, true, false) // JP cc, nn
+                },
+            3u8 ->
+                match y {
+                    0u8 -> ok_inst(3u8, 4u8, false, false, true, false), // JP nn
+                    1u8 ->
+                        match (next_byte & 7u8) == 6u8 {
+                            true -> unsupported(), // CB (HL) delegated to silicon_sm83
+                            false -> ok_inst(2u8, 2u8, true, false, false, false) // CB r
+                        },
+                    _ -> unsupported() // DI / EI / unused
+                },
+            6u8 -> ok_inst(2u8, 2u8, false, false, false, false), // ALU A, n
+            _ -> unsupported() // CALL / PUSH / RST
+        };
+        out
+    }
+}
+
+public machine reset_block_cache_stats(
+    cache: @mutable Sm83BlockCache
+)
+    reaches none
+{
+    cache.hits = 0u64;
+    cache.misses = 0u64;
+    cache.blocks_executed = 0u64;
+    cache.ops_executed = 0u64;
+    cache.superblock_iters = 0u64;
+}
+
+public machine read_cache_entry(
+    entries: @[Sm83BlockEntry],
+    slot: u64
+) -> Sm83BlockEntry
+    reaches none
+{
+    transition slot < entries.length {
+        true -> entries[slot],
+        false -> Sm83BlockEntry { .. }
+    }
+}
+
+public machine write_cache_entry(
+    entries: @mutable [Sm83BlockEntry],
+    slot: u64,
+    entry: Sm83BlockEntry
+)
+    reaches none
+{
+    match slot < entries.length {
+        true -> {
+            entries[slot] = entry;
+        },
+        false -> {}
+    };
+}

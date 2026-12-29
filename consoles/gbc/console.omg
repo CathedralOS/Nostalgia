@@ -1,0 +1,617 @@
+// Diablo-room facade for `consoles/gbc/` (`nostalgia_console_gbc`).
+//
+// Exposes a uniform, statically crash-free (`reaches none`, zero `Unsafe`)
+// Game Boy / Game Boy Color (`CGB-001`) console exterior wired onto:
+//   - `nostalgia_gbc_core` (Sharp SM83 + CGB PPU + 4-ch APU + MBC1/2/3/5 + RTC +
+//     direct-mapped SM83 decoded block/superblock cache)
+//   - `state/savestate.omg` (`NGBCST01` pre-mutation integrity codec + state hash)
+//   - `nostalgia_runtime_machines` (`RationalClock`, `DeterministicHardwareProfile`,
+//     `FrameDescriptor`, `AudioFormat`, `FaultVerdict`, `MachineId`)
+//   - `nostalgia_media_cartridges` (FNV-1a cartridge ROM fingerprinting)
+
+use {nostalgia_gbc_core}/apu.omg as gbc_apu;
+use {nostalgia_gbc_core}/boot_rom.omg as gbc_boot;
+use {nostalgia_gbc_core}/console.omg as gbc_core;
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use {nostalgia_gbc_core}/ppu.omg as gbc_ppu;
+use {nostalgia_gbc_core}/sm83_block_cache.omg as sm83_cache;
+use {nostalgia_media_cartridges}/cartridges.omg as media_cart;
+use {nostalgia_runtime_machines}/audio.omg as rt_audio;
+use {nostalgia_runtime_machines}/clocks.omg as rt_clocks;
+use {nostalgia_runtime_machines}/faults.omg as rt_faults;
+use {nostalgia_runtime_machines}/machines.omg as rt_machines;
+use {nostalgia_runtime_machines}/settings.omg as rt_settings;
+use {nostalgia_runtime_machines}/video.omg as rt_video;
+use {silicon_core}/fault.omg as silicon_fault;
+use state/savestate.omg as gbc_state;
+
+// ============================================================================
+// Public Hardware Constants & Re-Exported Types
+// ============================================================================
+
+public const GBC_MASTER_CLOCK_HZ: u64 = 4_194_304u64;
+public const GBC_SCREEN_WIDTH: u32 = |gbc_mem|::SCREEN_W;
+public const GBC_SCREEN_HEIGHT: u32 = |gbc_mem|::SCREEN_H;
+public const GBC_FRAMEBUFFER_PIXELS: u64 = |gbc_mem|::FRAMEBUFFER_PIXELS;
+public const GBC_DOTS_PER_FRAME: u64 = |gbc_ppu|::DOTS_PER_FRAME as u64;
+public const GBC_AUDIO_SAMPLE_RATE_HZ: u32 = |gbc_apu|::AUDIO_SAMPLE_RATE;
+
+public const KEY_RIGHT: u8 = |gbc_core|::KEY_RIGHT;
+public const KEY_LEFT: u8 = |gbc_core|::KEY_LEFT;
+public const KEY_UP: u8 = |gbc_core|::KEY_UP;
+public const KEY_DOWN: u8 = |gbc_core|::KEY_DOWN;
+public const KEY_A: u8 = |gbc_core|::KEY_A;
+public const KEY_B: u8 = |gbc_core|::KEY_B;
+public const KEY_SELECT: u8 = |gbc_core|::KEY_SELECT;
+public const KEY_START: u8 = |gbc_core|::KEY_START;
+
+public const GBC_HW_REV_CGB001: u16 = 0xC001u16;
+public const GBC_HW_REV_DMG01: u16 = 0x0001u16;
+
+public data GbcMemory = |gbc_mem|::GbcMemory;
+public data GbcStateEncodeResult = |gbc_state|::GbcStateEncodeResult;
+public data GbcStateDecodeResult = |gbc_state|::GbcStateDecodeResult;
+
+public data GbcCartridgeHeader [copy] {
+    valid: bool8;
+    checksum_valid: bool8;
+    cgb_supported: bool8;
+    cgb_only: bool8;
+    mbc_type: u8;
+    rom_size_bytes: u32;
+    ram_banks_count: u8;
+    has_battery: bool8;
+    has_rtc: bool8;
+    title: [u8; 16];
+    title_length: u64;
+    fnv1a_hash: u64;
+}
+
+public data GbcDeterministicProfile [copy] {
+    region: |rt_machines|::Region;
+    hardware_revision: u16;
+    crystal_ppm_trim: i32;
+    initial_rtc_unix_seconds: u64;
+    power_on_ram_seed: u64;
+    deterministic_flags: u32;
+    force_dmg_mode: bool8;
+    block_cache_enabled: bool8;
+    fault_policy: |silicon_fault|::FaultPolicy;
+}
+
+public data GbcCartridgeLoadResult [copy] {
+    seated: bool8;
+    rom_size_bytes: u32;
+    cgb_mode: bool8;
+    header: GbcCartridgeHeader;
+}
+
+public data GbcStepOutcome [copy] {
+    disposition: |silicon_fault|::StepDisposition;
+    fault_verdict: |rt_faults|::FaultVerdict;
+    dots_executed: u64;
+    m_cycles_executed: u64;
+    frame_index: u64;
+}
+
+public data GbcConsole<'mem> {
+    core: |gbc_core|::GbcConsole;
+    memory: @'mem mutable GbcMemory;
+    rom: @'mem [u8];
+    profile: GbcDeterministicProfile;
+    machine_id: |rt_machines|::MachineId;
+    rom_size_bytes: u32;
+    rom_loaded: bool8;
+    frame_index: u64;
+    last_fault: |rt_faults|::FaultVerdict;
+}
+
+// ============================================================================
+// Profile, Clock, Video & Audio Descriptors
+// ============================================================================
+
+public machine default_deterministic_profile(
+) -> GbcDeterministicProfile
+    reaches none
+{
+    GbcDeterministicProfile {
+        region: |rt_machines|::Region::NtscU,
+        hardware_revision: GBC_HW_REV_CGB001,
+        crystal_ppm_trim: 0i32,
+        initial_rtc_unix_seconds: 946_684_800u64,
+        power_on_ram_seed: 0u64,
+        deterministic_flags: |rt_settings|::PROFILE_FLAG_ALL_MASK,
+        force_dmg_mode: false,
+        block_cache_enabled: true,
+        fault_policy: |silicon_fault|::FaultPolicy::HardwareAuthentic
+    }
+}
+
+public machine to_hardware_profile(
+    profile: @GbcDeterministicProfile
+) -> |rt_settings|::DeterministicHardwareProfile
+    reaches none
+{
+    |rt_settings|::create_hardware_profile(
+        |rt_machines|::ConsoleKind::Gba,
+        profile.region,
+        profile.hardware_revision,
+        profile.crystal_ppm_trim,
+        profile.initial_rtc_unix_seconds,
+        profile.power_on_ram_seed,
+        profile.deterministic_flags
+    )
+}
+
+public machine gbc_master_clock(
+    profile: @GbcDeterministicProfile
+) -> |rt_clocks|::RationalClock
+    reaches none
+{
+    let base: |rt_clocks|::RationalClock = |rt_clocks|::make_rational_clock(GBC_MASTER_CLOCK_HZ, 1u64);
+    |rt_clocks|::apply_crystal_ppm_trim(base, profile.crystal_ppm_trim)
+}
+
+public machine gbc_video_descriptor(
+    frame_index: u64
+) -> |rt_video|::FrameDescriptor
+    reaches none
+{
+    |rt_video|::make_frame_descriptor(GBC_SCREEN_WIDTH, GBC_SCREEN_HEIGHT, |rt_video|::PixelFormat::Rgb555, frame_index, 10u16, 9u16)
+}
+
+public machine gbc_audio_format(
+) -> |rt_audio|::AudioFormat
+    reaches none
+{
+    |rt_audio|::make_audio_format(GBC_AUDIO_SAMPLE_RATE_HZ, 2u8, |rt_audio|::AudioSampleFormat::SignedPcm16)
+}
+
+// ============================================================================
+// Cartridge Header Parsing & Construction
+// ============================================================================
+
+machine clamp_rom_len_u32(
+    rom_len: u64
+) -> u32
+    reaches none
+{
+    transition rom_len > 0x0080_0000u64 {
+        true -> 0x0080_0000u32,
+        false -> (rom_len & 0xFFFF_FFFFu64) as u32
+    }
+}
+
+public machine compute_gbc_header_checksum(
+    rom: @[u8]
+) -> u8
+    reaches none
+{
+    step(rom, 0x0134u64, 0u8)
+
+    machine step(
+        rom: @[u8],
+        addr: u64,
+        acc: u8
+    ) -> u8
+        requires addr <= 0x014Du64
+        terminates by 0x014Du64 - addr
+        reaches none
+    {
+        transition addr <= 0x014Cu64 {
+            false -> acc,
+            true -> body(rom, addr, acc)
+        }
+    }
+
+    machine body(
+        rom: @[u8],
+        addr: u64,
+        acc: u8
+    ) -> u8
+        requires addr <= 0x014Cu64
+        terminates by 0x014Du64 - addr
+        reaches none
+    {
+        let b: u8 = |gbc_mem|::read_slice_u8(rom, addr);
+        step(rom, addr + 1u64, acc -% b -% 1u8)
+    }
+}
+
+public machine parse_gbc_header(
+    rom: @[u8]
+) -> GbcCartridgeHeader
+    reaches none
+{
+    let digest: u64 = |media_cart|::fnv1a_hash_64(rom);
+    let valid: bool8 = rom.length >= 0x0150u64;
+    let cart: |gbc_mem|::CartridgeState = |gbc_mem|::detect_cartridge(rom);
+    let stored_csum: u8 = |gbc_mem|::read_slice_u8(rom, 0x014Du64);
+    let calc_csum: u8 = compute_gbc_header_checksum(rom);
+    mutable title: [u8; 16];
+    let tlen: u64 = read_title(rom, @mutable title, 0u64, 0u64);
+    GbcCartridgeHeader {
+        valid: valid,
+        checksum_valid: valid && (stored_csum == calc_csum),
+        cgb_supported: (cart.cgb_flag & 0x80u8) != 0u8,
+        cgb_only: (cart.cgb_flag & 0xC0u8) == 0xC0u8,
+        mbc_type: cart.mbc_type,
+        rom_size_bytes: clamp_rom_len_u32(rom.length),
+        ram_banks_count: cart.ram_banks_count,
+        has_battery: cart.has_battery,
+        has_rtc: cart.has_rtc,
+        title: title,
+        title_length: tlen,
+        fnv1a_hash: digest
+    }
+
+    machine read_title(
+        rom: @[u8],
+        out: @mutable [u8; 16],
+        i: u64,
+        len: u64
+    ) -> u64
+        requires i <= 15u64
+        terminates by 15u64 - i
+        reaches none
+    {
+        transition i < 15u64 {
+            false -> len,
+            true -> step_char(rom, out, i, len)
+        }
+    }
+
+    machine step_char(
+        rom: @[u8],
+        out: @mutable [u8; 16],
+        i: u64,
+        len: u64
+    ) -> u64
+        requires i < 15u64
+        terminates by 15u64 - i
+        reaches none
+    {
+        let ch: u8 = |gbc_mem|::read_slice_u8(rom, 0x0134u64 +% i);
+        let printable: bool8 = (ch >= 32u8) && (ch <= 126u8);
+        transition !printable {
+            true -> len,
+            false -> write_char(rom, out, i, ch)
+        }
+    }
+
+    machine write_char(
+        rom: @[u8],
+        out: @mutable [u8; 16],
+        i: u64,
+        ch: u8
+    ) -> u64
+        requires i < 15u64
+        terminates by 15u64 - i
+        reaches none
+    {
+        out[i] = ch;
+        read_title(rom, out, i + 1u64, i + 1u64)
+    }
+}
+
+public machine create_console<'mem>(
+    memory: @'mem mutable GbcMemory,
+    rom: @'mem [u8],
+    profile: GbcDeterministicProfile,
+    machine_id: |rt_machines|::MachineId
+) -> GbcConsole<'mem>
+    reaches none
+{
+    let initial_rom_size: u32 = clamp_rom_len_u32(rom.length);
+    mutable inner: |gbc_core|::GbcConsole;
+    |gbc_core|::boot_cgb(@mutable inner, memory, rom);
+    match profile.force_dmg_mode {
+        true -> {
+            inner.cgb_mode = false;
+            inner.ppu.cgb_mode = false;
+        },
+        false -> {}
+    };
+    |gbc_core|::set_block_cache_enabled(@mutable inner, profile.block_cache_enabled);
+    GbcConsole {
+        core: inner,
+        memory: memory,
+        rom: rom,
+        profile: profile,
+        machine_id: machine_id,
+        rom_size_bytes: initial_rom_size,
+        rom_loaded: initial_rom_size > 0u32,
+        frame_index: 0u64,
+        last_fault: |rt_faults|::verdict_none()
+    }
+}
+
+// ============================================================================
+// Cartridge Mounting, Hot-Unplug, Reset & Power Cycle
+// ============================================================================
+
+public machine load_rom_cartridge<'mem>(
+    console: @mutable GbcConsole<'mem>,
+    rom: @'mem [u8]
+) -> GbcCartridgeLoadResult
+    reaches none
+{
+    let header: GbcCartridgeHeader = parse_gbc_header(rom);
+    let rom_size_bytes: u32 = clamp_rom_len_u32(rom.length);
+    console.rom = rom;
+    console.rom_size_bytes = rom_size_bytes;
+    console.rom_loaded = rom_size_bytes > 0u32;
+    console.frame_index = 0u64;
+    console.last_fault = |rt_faults|::verdict_none();
+    |gbc_core|::boot_cgb(@mutable console.core, console.memory, rom);
+    match console.profile.force_dmg_mode {
+        true -> {
+            console.core.cgb_mode = false;
+            console.core.ppu.cgb_mode = false;
+        },
+        false -> {}
+    };
+    |gbc_core|::set_block_cache_enabled(@mutable console.core, console.profile.block_cache_enabled);
+    GbcCartridgeLoadResult {
+        seated: console.core.cart.cart_present,
+        rom_size_bytes: rom_size_bytes,
+        cgb_mode: console.core.cgb_mode,
+        header: header
+    }
+}
+
+public machine unplug_cartridge<'mem>(
+    console: @mutable GbcConsole<'mem>
+)
+    reaches none
+{
+    |gbc_core|::set_cartridge_present(@mutable console.core, false);
+    console.rom_loaded = false;
+}
+
+public machine reinsert_cartridge<'mem>(
+    console: @mutable GbcConsole<'mem>
+)
+    reaches none
+{
+    |gbc_core|::set_cartridge_present(@mutable console.core, true);
+    console.rom_loaded = console.rom_size_bytes > 0u32;
+}
+
+machine reset_registers_only<'mem>(
+    console: @mutable GbcConsole<'mem>,
+    prev_vol: u8
+)
+    reaches none
+{
+    let cart: |gbc_mem|::CartridgeState = |gbc_mem|::detect_cartridge(console.rom);
+    let is_cgb: bool8 = |gbc_mem|::cart_is_cgb(@cart) && (!console.profile.force_dmg_mode);
+    console.core.cpu = |gbc_boot|::init_cpu_post_boot(is_cgb);
+    console.core.cart = cart;
+    console.core.ppu = |gbc_boot|::init_ppu_post_boot(is_cgb);
+    console.core.apu = |gbc_boot|::init_apu_post_boot();
+    console.core.io = |gbc_boot|::init_io_post_boot();
+    console.core.irq_ie = 0x00u8;
+    console.core.irq_if = 0xE1u8;
+    console.core.cgb_mode = is_cgb;
+    console.core.total_dots = 0u64;
+    console.core.total_m_cycles = 0u64;
+    console.core.undoc_ff72 = 0u8;
+    console.core.undoc_ff73 = 0u8;
+    console.core.undoc_ff74 = 0u8;
+    console.core.undoc_ff75 = 0u8;
+    |gbc_core|::invalidate_console_caches(@mutable console.core);
+    |sm83_cache|::reset_block_cache_stats(@mutable console.memory.sm83_cache);
+    |gbc_core|::set_audio_volume(@mutable console.core, prev_vol);
+    |gbc_core|::set_block_cache_enabled(@mutable console.core, console.profile.block_cache_enabled);
+    console.frame_index = 0u64;
+    console.last_fault = |rt_faults|::verdict_none();
+}
+
+// Soft reset: re-initializes CPU, PPU, APU, IO, and cartridge banking while
+// preserving live WRAM and battery-backed cartridge SRAM contents!
+public machine reset_console<'mem>(
+    console: @mutable GbcConsole<'mem>
+)
+    reaches none
+{
+    let prev_vol: u8 = console.core.apu.hardware_volume;
+    reset_registers_only(console, prev_vol);
+}
+
+// Cold power cycle: clears all volatile GBC RAM banks (VRAM, WRAM, OAM, HRAM,
+// CRAM, framebuffer, audio_pcm) and resets hardware registers while preserving
+// battery-backed cartridge SRAM!
+public machine power_cycle<'mem>(
+    console: @mutable GbcConsole<'mem>
+)
+    reaches none
+{
+    let prev_vol: u8 = console.core.apu.hardware_volume;
+    |gbc_mem|::reset_memory(console.memory, false);
+    reset_registers_only(console, prev_vol);
+    |gbc_boot|::init_clean_room_palettes(console.memory, console.core.cgb_mode);
+}
+
+// ============================================================================
+// Input, Volume, Cache Control, Execution, Video & Audio Facade
+// ============================================================================
+
+public machine set_joypad_mask<'mem>(
+    console: @mutable GbcConsole<'mem>,
+    pressed_mask: u8
+)
+    reaches none
+{
+    |gbc_core|::set_keypad(@mutable console.core, pressed_mask);
+}
+
+public machine set_hardware_volume<'mem>(
+    console: @mutable GbcConsole<'mem>,
+    level: u8
+)
+    reaches none
+{
+    |gbc_core|::set_audio_volume(@mutable console.core, level);
+}
+
+public machine set_block_cache_enabled<'mem>(
+    console: @mutable GbcConsole<'mem>,
+    enabled: bool8
+)
+    reaches none
+{
+    console.profile.block_cache_enabled = enabled;
+    |gbc_core|::set_block_cache_enabled(@mutable console.core, enabled);
+}
+
+public machine invalidate_caches<'mem>(
+    console: @mutable GbcConsole<'mem>
+)
+    reaches none
+{
+    |gbc_core|::invalidate_console_caches(@mutable console.core);
+}
+
+machine build_step_outcome<'mem>(
+    console: @mutable GbcConsole<'mem>,
+    dots_before: u64,
+    m_before: u64
+) -> GbcStepOutcome
+    reaches none
+{
+    let dots_after: u64 = console.core.total_dots;
+    let m_after: u64 = console.core.total_m_cycles;
+    let dots_exec: u64 = match dots_after >= dots_before {
+        true -> dots_after - dots_before,
+        false -> 0u64
+    };
+    let m_exec: u64 = match m_after >= m_before {
+        true -> m_after - m_before,
+        false -> 0u64
+    };
+    console.frame_index = console.core.ppu.frame_count;
+    console.last_fault = |rt_faults|::verdict_none();
+    GbcStepOutcome {
+        disposition: match console.core.cpu.stopped {
+            true -> |silicon_fault|::StepDisposition::GuestHalted,
+            false -> |silicon_fault|::StepDisposition::Completed
+        },
+        fault_verdict: console.last_fault,
+        dots_executed: dots_exec,
+        m_cycles_executed: m_exec,
+        frame_index: console.frame_index
+    }
+}
+
+public machine step_cycles<'mem>(
+    console: @mutable GbcConsole<'mem>,
+    dot_budget: u64,
+    max_steps: u32
+) -> GbcStepOutcome
+    reaches none
+{
+    let dots_before: u64 = console.core.total_dots;
+    let m_before: u64 = console.core.total_m_cycles;
+    _ = |gbc_core|::step_dots(@mutable console.core, console.memory, console.rom, dot_budget, max_steps);
+    build_step_outcome(console, dots_before, m_before)
+}
+
+public machine step_frame<'mem>(
+    console: @mutable GbcConsole<'mem>
+) -> GbcStepOutcome
+    reaches none
+{
+    let dots_before: u64 = console.core.total_dots;
+    let m_before: u64 = console.core.total_m_cycles;
+    _ = |gbc_core|::step_frame(@mutable console.core, console.memory, console.rom);
+    build_step_outcome(console, dots_before, m_before)
+}
+
+public machine pixel_buffer_rgb555<'a, 'mem>(
+    console: @'a GbcConsole<'mem>
+) -> @'a [u16]
+    reaches none
+{
+    @console.memory.framebuffer[..]
+}
+
+public machine framebuffer_hash<'mem>(
+    console: @GbcConsole<'mem>
+) -> u64
+    reaches none
+{
+    |gbc_core|::framebuffer_hash(console.memory)
+}
+
+public machine available_audio_samples<'mem>(
+    console: @GbcConsole<'mem>
+) -> u64
+    reaches none
+{
+    |gbc_apu|::available_audio_samples(@console.core.apu)
+}
+
+public machine audio_samples<'mem>(
+    console: @mutable GbcConsole<'mem>,
+    out_pcm_i16: @mutable [i16]
+) -> u64
+    ensures result <= out_pcm_i16.length
+    reaches none
+{
+    |gbc_core|::drain_console_audio(@mutable console.core, console.memory, out_pcm_i16)
+}
+
+// ============================================================================
+// Savestate Codec & Deterministic State Hash (`NGBCST01`)
+// ============================================================================
+
+public machine required_state_bytes(
+) -> u64
+    reaches none
+{
+    |gbc_state|::required_state_bytes()
+}
+
+public machine encode_state<'mem>(
+    console: @GbcConsole<'mem>,
+    out_buffer: @mutable [u8]
+) -> GbcStateEncodeResult
+    reaches none
+{
+    |gbc_state|::encode_gbc_state(@console.core, console.memory, out_buffer)
+}
+
+public machine verify_state_integrity(
+    snapshot: @[u8]
+) -> GbcStateDecodeResult
+    reaches none
+{
+    |gbc_state|::verify_gbc_state_integrity(snapshot)
+}
+
+public machine decode_state<'mem>(
+    console: @mutable GbcConsole<'mem>,
+    snapshot: @[u8]
+) -> GbcStateDecodeResult
+    reaches none
+{
+    let decoded: GbcStateDecodeResult = |gbc_state|::decode_gbc_state(@mutable console.core, console.memory, snapshot);
+    match decoded {
+        GbcStateDecodeResult::Ok { .. } -> {
+            console.rom_loaded = console.core.cart.cart_present && (console.rom_size_bytes > 0u32);
+            console.frame_index = console.core.ppu.frame_count;
+            console.last_fault = |rt_faults|::verdict_none();
+        },
+        _ -> {}
+    };
+    decoded
+}
+
+public machine state_hash<'mem>(
+    console: @GbcConsole<'mem>
+) -> u64
+    reaches none
+{
+    |gbc_state|::compute_gbc_state_hash(@console.core, console.memory)
+}
