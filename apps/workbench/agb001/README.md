@@ -17,7 +17,7 @@ Open [the standalone page](../../../site/agb001.html) to start the built-in draw
 
 Standard starts with A and B and a 35% stick dead zone. Steam Controller uses A and X and a 20% dead zone. The left stick mirrors the directional pad and the triggers mirror the bumpers until those bindings are reassigned. The profiles save separately in the current browser’s local storage or macOS user defaults. They do not sync across hosts.
 
-[controller.omg](controller.omg) owns capture, profiles, dead zones and button mapping. The browser supplies up to 32 buttons and four axes from the Gamepad API. [controller_macos.omg](controller_macos.omg) supplies the equivalent standard inputs from GCExtendedGamepad. To use grips or trackpads that the host does not expose individually, assign them to gamepad inputs in Steam Input.
+The [browser bridge](wasm.omg) passes connection state and a button mask to the [workbench](workbench.omg). The [desktop host](desktop.omg) owns native input. For grips or trackpads that a host cannot expose individually, assign them to standard controls in Steam Input.
 
 Open **Settings → States and devices** for quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
 
@@ -31,9 +31,9 @@ Use [#workbench](../../../site/agb001.html#workbench) to open directly in inspec
 
 ### Shared interaction and rendering
 
-[workbench.omg](workbench.omg) runs the emulator and compact workbench. Both hosts share [session state](workbench_state.omg), the [studio commands](studio_input.omg), [live inspector](studio_inspector.omg) and [viewport renderer](studio_views.omg). [motion.omg](motion.omg) drives assembly, part focus, pull-back and LCD zoom from elapsed milliseconds. [layout.omg](layout.omg) fits the handheld and positions the camera as the inspector opens. [scenery.omg](scenery.omg) renders the landscape, wordmark and full-screen LCD. The display clock advances these transitions independently of the emulated frame rate, including while paused.
+Start at [workbench.omg](workbench.omg) for the emulator and the shared [session state](workbench_state.omg). The [studio adapter](studio_adapter.omg) connects the handheld to the [common studio shell](../common/studio_shell/studio_shell.omg). Follow [view rendering](workbench_views.omg) for the hardware diagrams and [workbench controls](workbench_ui.omg) for the compact interface.
 
-[studio.omg](studio.omg) lays out the console, workbench, component list, live probe, Settings, shortcuts, and Export. Each control emits artwork and a matching input target. Both hosts use the same target list and activation handler. [diagrams.omg](diagrams.omg), [signal_scope.omg](signal_scope.omg), and [bus_detail.omg](bus_detail.omg) use the same [drawing commands](diagram_canvas.omg) for the PCB, Fit, Logic and Power screens. **Bus & RTL** opens the connector and cartridge detail view. **Export** groups the four printable parts and the two Gerber downloads separately.
+The [shared shell](../common/studio_shell/README.md) owns navigation, panels and dialogs. The adapter supplies console-specific actions, probes and export choices.
 
 The macOS host [desktop.omg](desktop.omg) submits the background, opaque and translucent meshes and UI overlay through CathedralOS/Gpu to Metal. Software rendering uses the same camera and component identifiers. Desktop fullscreen fills the client area. Load a cartridge at launch with `--rom FILE.gba` or `--rom FILE.zip`. The browser supplies a file picker, audio, gamepad input, local saves, downloads and share links. Omega chooses the corresponding settings for each host.
 
@@ -41,7 +41,7 @@ The macOS host [desktop.omg](desktop.omg) submits the background, opaque and tra
 
 [wasm.omg](wasm.omg) exports the session, input, `tick`, `paint` and pointers into WebAssembly linear memory. The page calls these exports and reads the mesh, part transforms, camera uniforms and 240 × 160 BGR555 framebuffer through typed arrays. Its JavaScript host uploads the buffers to the browser's WebGPU API and runs WGSL shaders. WebGL2 and software rendering are fallbacks. Fullscreen reads the LCD buffer directly and skips rendering the shell. Keyboard, controller, audio and saves all use the same session across views.
 
-The browser replays `studio_overlay` and `studio_diagram` on device-resolution canvases. `studio_outline` returns Scribe glyph outlines and [console icon paths](console_icons.omg) in 26.6 fixed-point coordinates. The browser caches them as local `Path2D` objects. `studio_targets` supplies rectangles, names, roles and values for transparent HTML controls so keyboard focus, screen readers, ranges and text entry work with the browser. `studio_activate` handles the selected target in Omega and returns any required browser operation for the same user gesture.
+The [Wasm entry points](wasm.omg) expose the display list, atlas and backdrop buffers. The browser reads these buffers and polls the shell for host actions.
 
 ### Check shared behavior
 

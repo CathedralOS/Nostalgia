@@ -1,6 +1,6 @@
 # Console core
 
-Start at [console.omg](console.omg). `frame` drives the normal run loop. A debugger can use `begin_frame` and `step` to observe execution between instructions. `reset` powers up a prepared board and reads the vector. `soft_reset` retains memory. The [host session](../apps/host/session.omg) owns file loading, cartridge identity and save files.
+Start at [console.omg](console.omg). `frame` drives the normal run loop. A debugger can use `begin_frame` and `step` to observe execution between instructions. `reset` powers up a prepared board and reads the vector. `soft_reset` retains memory. The [host session](../../../apps/nes/host/session.omg) owns file loading, cartridge identity and save files.
 
 | Follow a signal | Entry point | Where it goes |
 | --- | --- | --- |
@@ -19,4 +19,4 @@ Keep register side effects on the bus path. Debugger inspection uses `peek`. A d
 
 ## Tests
 
-[build.omg](build.omg) registers the hardware tests in [tests/](tests). Run `make test` from the repository root for native and Psi comparisons plus host, desktop and kernel checks. [Verification](../VERIFICATION.md) covers cartridge diagnostics, movie replay, external comparisons and the remaining uncertainties.
+[build.omg](build.omg) registers the hardware tests in [tests/](tests). Run `make test` from the repository root for native and Psi comparisons plus host, desktop and kernel checks. [Verification](../../../docs/nes/VERIFICATION.md) covers cartridge diagnostics, movie replay, external comparisons and the remaining uncertainties.

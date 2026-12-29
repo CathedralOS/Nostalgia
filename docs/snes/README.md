@@ -97,7 +97,7 @@ The [Top Gear 3000 tape](../../tests/snes/dsp4/race.sgc) starts a championship a
 build/player/omega-program --replay tests/snes/dsp4/race.sgc "$HOME/Games/SNES/Top Gear 3000.7z" 'Top Gear 3000 (U) [!].smc'
 ```
 
-The [arcade tape](../../tests/snes/sdd1/arcade.sgc) selects Ryu and advances toward Birdie in the first round. The [Star Ocean tape](../../tests/snes/sdd1/ocean.sgc) reaches the bridge in the opening sequence. Both use the [S-DD1 cartridge](../../consoles/snes/core/sdd1/README.md) directly.
+The [arcade tape](../../tests/snes/sdd1/arcade.sgc) selects Ryu and advances toward Birdie in the first round. The [Star Ocean tape](../../tests/snes/sdd1/ocean.sgc) reaches the bridge in the opening sequence. Both use the [S-DD1 cartridge](../../consoles/snes/core/chips/sdd1/README.md) directly.
 
 ```sh
 build/player/omega-program --replay tests/snes/sdd1/arcade.sgc "$HOME/Games/SNES/Street Fighter Alpha 2.7z" 'Street Fighter Alpha 2 (U) [!].smc'
@@ -125,7 +125,7 @@ Pause, step, turbo and mute suppress the speaker queue. Restoring a checkpoint d
 
 ## Saves and linked cartridges
 
-For a fresh [SPC7110 cartridge](../../consoles/snes/core/spc7110/README.md), press X for the first check and F10 after ALL OK. Press Z for the backup check and F10 again after ALL OK to play. The [boot tape](../../tests/snes/spc7110/boot.sgc) performs both checks and power cycles from empty SRAM. Use it once with a new save path, then open that save without the tape. [Reproduction steps](VERIFICATION.md#spc7110-cartridge-checks) cover all three tested games.
+For a fresh [SPC7110 cartridge](../../consoles/snes/core/chips/spc7110/README.md), press X for the first check and F10 after ALL OK. Press Z for the backup check and F10 again after ALL OK to play. The [boot tape](../../tests/snes/spc7110/boot.sgc) performs both checks and power cycles from empty SRAM. Use it once with a new save path, then open that save without the tape. [Reproduction steps](VERIFICATION.md#spc7110-cartridge-checks) cover all three tested games.
 
 ```sh
 build/player/omega-program --replay tests/snes/spc7110/boot.sgc --save build/league.srm "$HOME/Games/SNES/Super Power League 4.7z"
@@ -215,7 +215,7 @@ build/player/omega-program --replay tests/snes/setadsp/throttle.sgc --st010 buil
 build/player/omega-program --replay tests/snes/setadsp/center.sgc --st011 build/nec/st011.rom "$shogi"
 ```
 
-The [cartridge driver](../../consoles/snes/core/setadsp/README.md) runs the firmware on a separate clock. The [replay checks](../../tests/snes/setadsp/README.md) cover qualifying with and without acceleration and a four-move shogi opening.
+The [cartridge driver](../../consoles/snes/core/chips/setadsp/README.md) runs the firmware on a separate clock. The [replay checks](../../tests/snes/setadsp/README.md) cover qualifying with and without acceleration and a four-move shogi opening.
 
 ### ST018 shogi cartridge
 
@@ -228,7 +228,7 @@ build/player/omega-program --replay tests/snes/st018/exchange.sgc --st018 "$firm
 7zz x -so "$game" | build/engine/omega-program 3100 --st018 "$firmware" --verify tests/snes/st018/exchange.sgc >build/exchange.ppm
 ```
 
-The [exchange tape](../../tests/snes/st018/exchange.sgc) opens the bishop diagonal and promotes on capture. The [center tape](../../tests/snes/st018/center.sgc) advances the same pawn twice. See the [board model](../../consoles/snes/core/st018/README.md) and [verified positions](../../tests/snes/st018/README.md).
+The [exchange tape](../../tests/snes/st018/exchange.sgc) opens the bishop diagonal and promotes on capture. The [center tape](../../tests/snes/st018/center.sgc) advances the same pawn twice. See the [board model](../../consoles/snes/core/chips/st018/README.md) and [verified positions](../../tests/snes/st018/README.md).
 
 ### Copier firmware
 
@@ -301,17 +301,17 @@ Bits 15 through 4 are B, Y, Select, Start, Up, Down, Left, Right, A, X, L and R.
 | [consoles/snes/core/board.omg](../../consoles/snes/core/board.omg) | Mutable machine state, borrowed cartridge and owned memories |
 | [consoles/snes/core/cartridge.omg](../../consoles/snes/core/cartridge.omg) | Identify board layout and ROM mirrors. See [competing reset vectors](VERIFICATION.md#competing-reset-vectors) |
 | [consoles/snes/core/memory.omg](../../consoles/snes/core/memory.omg) | Decode the cartridge edge, work RAM, save RAM and I/O |
-| [consoles/snes/core/sa1/driver.omg](../../consoles/snes/core/sa1/driver.omg) | Synchronize the cartridge CPU, timer, DMA and interrupt lines. See the [SA-1 guide](../../consoles/snes/core/sa1/README.md) |
-| [consoles/snes/core/gsu/driver.omg](../../consoles/snes/core/gsu/driver.omg) | Connect the [Super FX cartridge](../../consoles/snes/core/gsu/README.md) to the console, shared RAM and [Silicon GSU](https://github.com/CathedralOS/Silicon/blob/7d287f032fcc31397730f485e9665bfe1ada4849/processors/gsu/cpu.omg) |
-| [consoles/snes/core/cx4/driver.omg](../../consoles/snes/core/cx4/driver.omg) | Run the [Cx4 cartridge](../../consoles/snes/core/cx4/README.md), including program cache, DMA and bus ownership |
-| [consoles/snes/core/setadsp/driver.omg](../../consoles/snes/core/setadsp/driver.omg) | Synchronize [ST010 and ST011](../../consoles/snes/core/setadsp/README.md) firmware, ports and shared RAM |
-| [consoles/snes/core/st018/driver.omg](../../consoles/snes/core/st018/driver.omg) | Connect the [ST018 ARM processor](../../consoles/snes/core/st018/README.md) and its byte latches |
-| [consoles/snes/core/sdd1/driver.omg](../../consoles/snes/core/sdd1/driver.omg) | Map [S-DD1 cartridge](../../consoles/snes/core/sdd1/README.md) windows and deliver decompressed bytes to DMA |
-| [consoles/snes/core/spc7110/driver.omg](../../consoles/snes/core/spc7110/driver.omg) | Map [SPC7110 cartridges](../../consoles/snes/core/spc7110/README.md), decode tile streams and drive the data port, arithmetic unit and calendar |
-| [consoles/snes/core/dsp1/driver.omg](../../consoles/snes/core/dsp1/driver.omg) | Decode [DSP-1 cartridge](../../consoles/snes/core/dsp1/README.md) accesses and stream raster coefficients |
-| [consoles/snes/core/dsp2/driver.omg](../../consoles/snes/core/dsp2/driver.omg) | Decode [DSP-2](../../consoles/snes/core/dsp2/README.md) byte commands, convert tiles and composite packed pixels |
-| [consoles/snes/core/dsp3/driver.omg](../../consoles/snes/core/dsp3/driver.omg) | Decode [DSP-3](../../consoles/snes/core/dsp3/README.md) graphics, transpose bit planes and traverse the hex map |
-| [consoles/snes/core/dsp4/driver.omg](../../consoles/snes/core/dsp4/driver.omg) | Project [DSP-4](../../consoles/snes/core/dsp4/README.md) roads, window edges and objects for the cartridge |
+| [consoles/snes/core/sa1/driver.omg](../../consoles/snes/core/chips/sa1/driver.omg) | Synchronize the cartridge CPU, timer, DMA and interrupt lines. See the [SA-1 guide](../../consoles/snes/core/chips/sa1/README.md) |
+| [consoles/snes/core/gsu/driver.omg](../../consoles/snes/core/chips/gsu/driver.omg) | Connect the [Super FX cartridge](../../consoles/snes/core/chips/gsu/README.md) to the console, shared RAM and [Silicon GSU](https://github.com/CathedralOS/Silicon/blob/7d287f032fcc31397730f485e9665bfe1ada4849/processors/gsu/cpu.omg) |
+| [consoles/snes/core/cx4/driver.omg](../../consoles/snes/core/chips/cx4/driver.omg) | Run the [Cx4 cartridge](../../consoles/snes/core/chips/cx4/README.md), including program cache, DMA and bus ownership |
+| [consoles/snes/core/setadsp/driver.omg](../../consoles/snes/core/chips/setadsp/driver.omg) | Synchronize [ST010 and ST011](../../consoles/snes/core/chips/setadsp/README.md) firmware, ports and shared RAM |
+| [consoles/snes/core/st018/driver.omg](../../consoles/snes/core/chips/st018/driver.omg) | Connect the [ST018 ARM processor](../../consoles/snes/core/chips/st018/README.md) and its byte latches |
+| [consoles/snes/core/sdd1/driver.omg](../../consoles/snes/core/chips/sdd1/driver.omg) | Map [S-DD1 cartridge](../../consoles/snes/core/chips/sdd1/README.md) windows and deliver decompressed bytes to DMA |
+| [consoles/snes/core/spc7110/driver.omg](../../consoles/snes/core/chips/spc7110/driver.omg) | Map [SPC7110 cartridges](../../consoles/snes/core/chips/spc7110/README.md), decode tile streams and drive the data port, arithmetic unit and calendar |
+| [consoles/snes/core/dsp1/driver.omg](../../consoles/snes/core/chips/dsp1/driver.omg) | Decode [DSP-1 cartridge](../../consoles/snes/core/chips/dsp1/README.md) accesses and stream raster coefficients |
+| [consoles/snes/core/dsp2/driver.omg](../../consoles/snes/core/chips/dsp2/driver.omg) | Decode [DSP-2](../../consoles/snes/core/chips/dsp2/README.md) byte commands, convert tiles and composite packed pixels |
+| [consoles/snes/core/dsp3/driver.omg](../../consoles/snes/core/chips/dsp3/driver.omg) | Decode [DSP-3](../../consoles/snes/core/chips/dsp3/README.md) graphics, transpose bit planes and traverse the hex map |
+| [consoles/snes/core/dsp4/driver.omg](../../consoles/snes/core/chips/dsp4/driver.omg) | Project [DSP-4](../../consoles/snes/core/chips/dsp4/README.md) roads, window edges and objects for the cartridge |
 | [consoles/snes/core/sufami/driver.omg](../../consoles/snes/core/sufami/driver.omg) | Boot the [Sufami Turbo base and two game sockets](../../consoles/snes/core/sufami/README.md) |
 | [consoles/snes/core/bsc/driver.omg](../../consoles/snes/core/bsc/driver.omg) | Decode [Satellaview cartridge slots](../../consoles/snes/core/bsc/README.md), read-only packs and the 24 Mbit program map |
 | [consoles/snes/core/bsx/driver.omg](../../consoles/snes/core/bsx/driver.omg) | Switch [BS-X](../../consoles/snes/core/bsx/README.md) BIOS and PSRAM windows and route battery RAM |
@@ -338,8 +338,8 @@ Bits 15 through 4 are B, Y, Select, Start, Up, Down, Left, Right, A, X, L and R.
 | [tests/snes/gsu/main.omg](../../tests/snes/gsu/main.omg) | Compare Super FX timing with hardware and test the effect of the cartridge clock |
 | [tests/snes/sdd1/main.omg](../../tests/snes/sdd1/main.omg) | Compare 80 generated compressed streams byte by byte with Snes9x |
 | [tests/snes/dsp/main.omg](../../tests/snes/dsp/main.omg) | Compare DSP registers, stereo samples and RAM with snes_spc |
-| [tests/snes/dsp1/main.omg](../../tests/snes/dsp1/main.omg) | Check [cartridge DSP-1 geometry](../../consoles/snes/core/dsp1/README.md) against the Snes9x DSP Team math library |
-| [tests/snes/spc7110/main.omg](../../tests/snes/spc7110/main.omg) | Compare [SPC7110](../../consoles/snes/core/spc7110/README.md) contexts with SRAM measurements and emit planar data for comparison |
+| [tests/snes/dsp1/main.omg](../../tests/snes/dsp1/main.omg) | Check [cartridge DSP-1 geometry](../../consoles/snes/core/chips/dsp1/README.md) against the Snes9x DSP Team math library |
+| [tests/snes/spc7110/main.omg](../../tests/snes/spc7110/main.omg) | Compare [SPC7110](../../consoles/snes/core/chips/spc7110/README.md) contexts with SRAM measurements and emit planar data for comparison |
 | [tests/snes/dsp1/trace/main.omg](../../tests/snes/dsp1/trace/main.omg) | Compare in-game DSP-1 reads with the [PAL demo](VERIFICATION.md#dsp-1-port-trace) and [Suzuka](VERIFICATION.md#suzuka-8-hours) recordings |
 | [tests/snes/dsp2/main.omg](../../tests/snes/dsp2/main.omg) | Check tile bit placement, transparency and mirror commands through the data port |
 | [tests/snes/dsp3/main.omg](../../tests/snes/dsp3/main.omg) | Compare the [GX interface trace](VERIFICATION.md#dsp-3-interface) with command results and ready flags |
