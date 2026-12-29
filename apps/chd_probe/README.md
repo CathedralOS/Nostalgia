@@ -43,6 +43,8 @@ The profile mounts a table of contents from CHD track metadata for GETTOC2 and d
 
 DMAREAD uses the same CHD sector window as the packet interface. A missing window pauses the high-level request at the server call. The probe refills it while preserving the guest instruction budget. If the refill fails, the report identifies the missing sectors. Diagnostics show cumulative bytes copied and the latest DMA request's FAD, count and physical RAM destination. A reported transfer verifies neither firmware boot nor gameplay.
 
+PIOREAD_STREAM_EX also uses the window and may request only part of a sector. The probe reports total PIO bytes separately from the current stream's starting FAD, length in sectors, consumed bytes and pending transfer bytes. A stream in progress can be waiting on the guest's own SH-4 exception handler to install a mapping.
+
 ### Optional PS2 kernel data
 
 Use an explicit instruction limit followed by `--kernel-rom <ROM0>` to run the same services with a local 4 MiB PS2 boot ROM. The probe opens the file read-only and extracts the raw KERNEL module using its ROMDIR. A missing or malformed module fails the load. The reported byte count excludes alignment padding. The probe never loads the module from the network or writes it out.
