@@ -2,6 +2,23 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Direct dispatch for four more discrete boards
+
+Mappers 11, 66, 71 and 79 now share the direct reads and base clock dispatch. The original write path still handles the mapper 11 bus conflict, mapper 79 low register and BF9097 nametable select. Mappers with read latches, mixed CHR RAM/ROM or extra clocks retain their own paths.
+
+Run `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes` on Windows with the Omega 0.1.0 SDK. A is b4ee754 and D extends the dispatch. Each cell gives mean process CPU milliseconds including launch, then the decrease. Processes used one worker on logical CPU 6 in ADDA order for headless and DAAD for rendered. A final D run with `--reference` checks each result separately.
+
+| US image | Mapper | Headless A to D | Rendered A to D | Polls |
+| --- | ---: | --- | --- | ---: |
+| Challenge of the Dragon | 11 | 1898 to 1414 (25.5%) | 2391 to 1789 (25.2%) | 966 |
+| Dragon Power | 66 | 1898 to 1328 (30.0%) | 2172 to 1609 (25.9%) | 912 |
+| Bee 52 | 71 | 1758 to 1328 (24.4%) | 2227 to 1719 (22.8%) | 650 |
+| Blackjack | 79 | 1625 to 1227 (24.5%) | 2102 to 1547 (26.4%) | 976 |
+
+Across two opposite-order blocks the mapper 2 Contra control averaged 1402 to 1426 ms headless (1.7% more) and 1766 to 1672 ms rendered (5.3% less). The headless direction varied by block. All within-mode final reports agreed, including PCM and any picture. These are short single-worker runs.
+
+A second comparison used the baseline reference and the optimized renderer for 192 fields with the raw headers. Of 60 candidate files, 50 decoded to the four new boards. Ten legacy headers decoded to mapper 2 or 7. All final slot reports agreed. Death Race jammed on both at field 15 under mapper 11. The other 59 completed. No sustained fleet or accuracy claim follows from these results.
+
 ## AxROM bus dispatch
 
 Mapper 7 uses the same [direct bank reads](../../../consoles/nes/core/board.omg) as mappers 0–4. AxROM switches the 32 KiB PRG bank and single-screen nametable on writes. It has no post-read latch, M2 callback or expansion audio. The ordinary write decoder still resolves bus conflicts against the previous bank. Every CPU, PPU and APU clock and input poll still runs. Use `--reference` for the full decoder.
