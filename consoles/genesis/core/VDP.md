@@ -28,10 +28,8 @@ for NTSC and PAL.
 The board samples the beam at instruction start and advances once per
 instruction. CPU reset preserves VDP state and advances the beam by the new
 reset cycles. Transfers commit immediately, so FIFO empty stays set. This
-model omits bus stalls, interrupt flags, sprite flags, rendering and open
+model omits bus stalls, sprite flags, rendering and open
 bus on the upper status bits. Register writes latch settings for later use.
-Only mode, display, line count, horizontal timing and increment affect this
-interface.
 
 Unsupported accesses surface as bus faults for the caller to diagnose.
 Examples include byte transfers, instruction fetches, HV counters, Mode 4
@@ -39,6 +37,29 @@ data, register numbers above 10 before Mode 5, register numbers above 23,
 128 KiB mode, interlace, memory DMA, VRAM copy, unimplemented transfer codes,
 direction mismatches and VSRAM slots above 39. These stops mark emulator
 limits. They do not assert that physical hardware raises an exception.
+
+## Interrupts
+
+The [line counter](interrupts.omg) starts at 255. At each line start
+through the first blank line it decrements or, if already zero, requests
+level 4 and reloads from register 10. Later blank lines reload it.
+Level 6 arrives 770 master clocks into the first blank line in H32,
+788 in H40. Status bit 7 tracks the pending vertical request across reads
+and frame boundaries. Both requests latch even with their enables off.
+Register 0 bit 4 gates level 4 and register 1 bit 5 gates level 6.
+
+The board selects the highest enabled request at the next instruction
+boundary. It clears only that request on successful autovector entry.
+Acknowledgment is modeled at the start of entry. Exact bus phase, changes
+of mode during a scanline and Z80 interrupts remain unverified.
+[Tests](../tests/interrupts.omg) check the edges, priority, masking,
+handler execution, stack faults and checkpoint replay.
+
+Timing and latch behavior use Genesis Plus GX as an implementation
+reference for [vertical timing](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L54-L62),
+[blanking](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/system.c#L465-L505),
+[line counting](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/system.c#L573-L652)
+and [acknowledgment](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1483-L1522).
 
 ## VRAM fill
 
