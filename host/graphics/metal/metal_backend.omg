@@ -200,7 +200,8 @@ public data MetalPs1Compute [copy] {
     vram_buf: MetalSharedBuffer;   // 1 MiB literal PS1 VRAM (524,288 x u16)
     cmd_buf: MetalSharedBuffer;    // 256 KiB command ring (65,536 x u32)
     params_buf: MetalSharedBuffer; // 64 bytes Ps1ComputeParams
-    hd_buf: MetalSharedBuffer;     // Optional 4x supersampled RGB32 companion (1280x960x4 = 4.9 MiB)
+    hd_buf: MetalSharedBuffer;     // Optional 4x supersampled BGRA companion (up to 2560x1920x4 = 19.6 MiB)
+    clut_buf: MetalSharedBuffer;   // Persistent 528-byte PS1 CLUT cache + tag across dispatches
     dispatches: u64;
 }
 
@@ -462,23 +463,45 @@ public machine init_metal_ps1_compute(
         let vram_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 1_048_576u64); // Exact 1 MiB PS1 VRAM
         let cmd_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 262_144u64);    // 65,536 x u32 command ring
         let par_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 64u64);
-        let hd_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 4_915_200u64);   // 1280x960x4 (4x 320x240)
-        let ok: bool8 = (pso != 0u64) && (vram_b.contents != 0u64) && (cmd_b.contents != 0u64) && (par_b.contents != 0u64) && (hd_b.contents != 0u64);
-        MetalPs1Compute {
+        let hd_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 19_660_800u64);  // 2560x1920x4 (4x 640x480i)
+        let clut_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 528u64);       // 256x u16 CLUT + tag + is8
+        let ok: bool8 = (pso != 0u64) && (vram_b.contents != 0u64) && (cmd_b.contents != 0u64) && (par_b.contents != 0u64) && (hd_b.contents != 0u64) && (clut_b.contents != 0u64);
+        mutable out: MetalPs1Compute = MetalPs1Compute {
             ready: ok,
             pso: pso,
             vram_buf: vram_b,
             cmd_buf: cmd_b,
             params_buf: par_b,
             hd_buf: hd_b,
+            clut_buf: clut_b,
             dispatches: 0u64
-        }
+        };
+        match ok {
+            true -> reset_metal_ps1_clut_cache(@mutable out),
+            false -> {}
+        };
+        out
     }
 }
 
+public machine reset_metal_ps1_clut_cache(
+    runner: @mutable MetalPs1Compute
+)
+    reaches |unsafe|::ForeignCodeExecution
+{
+    match runner.clut_buf.contents != 0u64 {
+        true -> {
+            mutable init_clut: [u16; 264];
+            init_clut[256u64] = 0xFFFFu16;
+            init_clut[257u64] = 0xFFFFu16;
+            init_clut[258u64] = 0u16;
+            _ = MacMetalObjC::memcpy_raw(runner.clut_buf.contents, address_of(@init_clut[0u64]) as u64, 528u64);
+        },
+        false -> {}
+    };
+}
+
 // Execute a PS1 `SiliconCmdRing` on the Apple Silicon Metal GPU over literal 1 MiB VRAM!
-// Uploads `vram_inout`, dispatches `ps1_silicon_exec`, waits for completion, and downloads
-// the exact GPU-modified 1 MiB VRAM back into `vram_inout` (zero-copy unified memory!).
 public machine run_metal_ps1_compute(
     ctx: @MetalContext,
     runner: @mutable MetalPs1Compute,
@@ -492,10 +515,47 @@ public machine run_metal_ps1_compute(
 ) -> bool8
     reaches |unsafe|::ForeignCodeExecution
 {
+    run_metal_ps1_compute_ex(ctx, runner, vram_inout, ring, scale_factor, disp_x, disp_y, disp_w, disp_h, false, false)
+}
+
+public machine run_metal_ps1_compute_ex(
+    ctx: @MetalContext,
+    runner: @mutable MetalPs1Compute,
+    vram_inout: @mutable [u16],
+    ring: @|cs|::SiliconCmdRing,
+    scale_factor: u32,
+    disp_x: u32,
+    disp_y: u32,
+    disp_w: u32,
+    disp_h: u32,
+    mode24: bool8,
+    pgxp_enabled: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let flags: u32 = match pgxp_enabled { true -> 1u32, false -> 0u32 };
+    run_metal_ps1_compute_flags(ctx, runner, vram_inout, ring, scale_factor, disp_x, disp_y, disp_w, disp_h, mode24, flags)
+}
+
+public machine run_metal_ps1_compute_flags(
+    ctx: @MetalContext,
+    runner: @mutable MetalPs1Compute,
+    vram_inout: @mutable [u16],
+    ring: @|cs|::SiliconCmdRing,
+    scale_factor: u32,
+    disp_x: u32,
+    disp_y: u32,
+    disp_w: u32,
+    disp_h: u32,
+    mode24: bool8,
+    flags: u32 // bit 0 = pgxp_enabled, bit 1 = preserve_hd (do not overwrite hd_buf from vram)
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
     let ok_args: bool8 = ctx.ready && runner.ready && (vram_inout.length > 0u64) && (ring.word_count <= |cs|::SILICON_CMD_RING_WORDS);
     transition ok_args {
         false -> false,
-        true -> exec_now(ctx, runner, vram_inout, ring, scale_factor, disp_x, disp_y, disp_w, disp_h)
+        true -> exec_now(ctx, runner, vram_inout, ring, scale_factor, disp_x, disp_y, disp_w, disp_h, mode24, flags)
     }
 
     machine exec_now(
@@ -507,7 +567,9 @@ public machine run_metal_ps1_compute(
         disp_x: u32,
         disp_y: u32,
         disp_w: u32,
-        disp_h: u32
+        disp_h: u32,
+        mode24: bool8,
+        flags: u32
     ) -> bool8
         requires vram_inout.length > 0u64
         reaches |unsafe|::ForeignCodeExecution
@@ -528,15 +590,17 @@ public machine run_metal_ps1_compute(
             false -> {}
         };
 
-        let params: [u32; 6] = [
+        let params: [u32; 8] = [
             (ring.word_count & 0xFFFF_FFFFu64) as u32,
             scale_factor,
             disp_x,
             disp_y,
             disp_w,
-            disp_h
+            disp_h,
+            match mode24 { true -> 1u32, false -> 0u32 },
+            flags
         ];
-        _ = MacMetalObjC::memcpy_raw(runner.params_buf.contents, address_of(@params[0u64]) as u64, 24u64);
+        _ = MacMetalObjC::memcpy_raw(runner.params_buf.contents, address_of(@params[0u64]) as u64, 32u64);
 
         let pool: u64 = MacMetalObjC::autorelease_pool_push();
         let cb: u64 = MacMetalObjC::msg0(ctx.queue, ctx.sel_command_buffer);
@@ -546,8 +610,9 @@ public machine run_metal_ps1_compute(
         MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.cmd_buf.handle, 0u64, 1u64);
         MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.params_buf.handle, 0u64, 2u64);
         MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hd_buf.handle, 0u64, 3u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.clut_buf.handle, 0u64, 4u64);
         let grid: [u64; 3] = [1u64, 1u64, 1u64];
-        let tg: [u64; 3] = [256u64, 1u64, 1u64];
+        let tg: [u64; 3] = [512u64, 1u64, 1u64];
         MacMetalObjC::msg_dispatch_threadgroups(enc, ctx.sel_dispatch_tg, @grid, @tg);
         MacMetalObjC::msg_void0(enc, ctx.sel_end_encoding);
         MacMetalObjC::msg_void0(cb, ctx.sel_commit);

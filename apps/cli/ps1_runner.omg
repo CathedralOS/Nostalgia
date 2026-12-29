@@ -1051,8 +1051,21 @@ public machine run_ps1_path(
     {
         mutable wav_buf: |pages|::PageBuffer<i16> = move wav_storage;
         let wav_mut: @mutable [i16] = |pages|::as_mut_slice::<i16>(@mutable wav_buf);
+        let trace_tail: u64 = match config.has_gp0_out {
+            true -> match config.frames > 30u64 { true -> 30u64, false -> config.frames },
+            false -> 0u64
+        };
+        let head_frames: u64 = config.frames - trace_tail;
+
         let start_inst: |time|::Instant = |time|::instant_now();
-        let wav_samples: u64 = step_all_frames(console, config.frames, config.has_wav, wav_mut, 0u64);
+        let wav_after_head: u64 = step_all_frames(console, 0u64, head_frames, config.mash_start_frame, config.has_wav, wav_mut, 0u64);
+
+        // If `--gp0-out` is requested, snapshot pre-tail 1 MiB VRAM + GPU env, trace the tail frames,
+        // and write a self-contained binary GP0 capture (`P0C1`) for Metal L2 bit-exact proof!
+        let wav_samples: u64 = match trace_tail > 0u64 {
+            false -> wav_after_head,
+            true -> blocks? run_traced_tail_and_dump(console, head_frames, trace_tail, config, wav_mut, wav_after_head)
+        };
         let elapsed_us: u64 = duration_to_us(|time|::elapsed_since(start_inst));
 
         let wav_written: bool8 = match config.has_wav && (wav_samples > 0u64) {
@@ -1074,9 +1087,229 @@ public machine run_ps1_path(
         }
     }
 
+    machine run_traced_tail_and_dump<'m>(
+        console: @mutable |ps1|::Ps1Console<'m>,
+        frame_start: u64,
+        tail_frames: u64,
+        config: @|cli|::CliConfig,
+        wav_out: @mutable [i16],
+        wav_pos: u64
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        // Snapshot exact GPU draw environment + cold CLUT cache + initial 1 MiB VRAM.
+        console.board.gpu.clut_cache_tag = 0xFFFF_FFFFu32;
+        console.board.gpu.clut_cache_is_8bit = false;
+        let e_cl: u32 = (console.board.gpu.draw_area_left as i64 & 0xFFFF_FFFF) as u32;
+        let e_ct: u32 = (console.board.gpu.draw_area_top as i64 & 0xFFFF_FFFF) as u32;
+        let e_cr: u32 = (console.board.gpu.draw_area_right as i64 & 0xFFFF_FFFF) as u32;
+        let e_cb: u32 = (console.board.gpu.draw_area_bottom as i64 & 0xFFFF_FFFF) as u32;
+        let e_ox: u32 = (console.board.gpu.draw_offset_x as i64 & 0xFFFF_FFFF) as u32;
+        let e_oy: u32 = (console.board.gpu.draw_offset_y as i64 & 0xFFFF_FFFF) as u32;
+        let e_td: u32 = console.board.gpu.tex_depth as u32;
+        let e_tx: u32 = console.board.gpu.tex_page_x as u32;
+        let e_ty: u32 = console.board.gpu.tex_page_y as u32;
+        let e_sm: u32 = console.board.gpu.semi_trans_mode as u32;
+        let e_di: u32 = match console.board.gpu.dither_enable { true -> 1u32, false -> 0u32 };
+        let e_ms: u32 = match console.board.gpu.set_mask_bit { true -> 1u32, false -> 0u32 };
+        let e_mc: u32 = match console.board.gpu.check_mask_bit { true -> 1u32, false -> 0u32 };
+        let e_mx: u32 = console.board.gpu.tex_window_mask_x as u32;
+        let e_my: u32 = console.board.gpu.tex_window_mask_y as u32;
+        let e_wx: u32 = console.board.gpu.tex_window_off_x as u32;
+        let e_wy: u32 = console.board.gpu.tex_window_off_y as u32;
+        let e_fx: u32 = match console.board.gpu.tex_rect_flip_x { true -> 1u32, false -> 0u32 };
+        let e_fy: u32 = match console.board.gpu.tex_rect_flip_y { true -> 1u32, false -> 0u32 };
+
+        // Allocate 3.5 MiB output buffer: 128B hdr + 1MiB vram0 + 1MiB vram1 + up to 1.2MiB gp0 words.
+        let cap_bytes: u64 = 128u64 + 1_048_576u64 + 1_048_576u64 + (307_200u64 * 4u64);
+        let alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(cap_bytes);
+        transition alloc {
+            |pages|::ZeroedAllocation::Failed -> step_all_frames(console, frame_start, tail_frames, config.mash_start_frame, config.has_wav, wav_out, wav_pos),
+            |pages|::ZeroedAllocation::Ready { storage } -> blocks? do_trace_and_write(
+                console, frame_start, tail_frames, config, wav_out, wav_pos, move storage,
+                [e_cl, e_ct, e_cr, e_cb, e_ox, e_oy, e_td, e_tx, e_ty, e_sm, e_di, e_ms, e_mc, e_mx, e_my, e_wx, e_wy, e_fx, e_fy]
+            )
+        }
+
+        machine put_le32(dst: @mutable [u8], off: u64, v: u32) reaches none {
+            match (dst.length >= 4u64) && (off <= dst.length - 4u64) {
+                true -> store4(dst, off, v),
+                false -> {}
+            };
+
+            machine store4(d: @mutable [u8], o: u64, v: u32)
+                requires d.length >= 4u64 && o <= d.length - 4u64
+                reaches none
+            {
+                d[o] = (v & 0xFFu32) as u8;
+                d[o + 1u64] = ((v >>% 8u32) & 0xFFu32) as u8;
+                d[o + 2u64] = ((v >>% 16u32) & 0xFFu32) as u8;
+                d[o + 3u64] = ((v >>% 24u32) & 0xFFu32) as u8;
+            }
+        }
+
+        machine write_vram_le16(dst: @mutable [u8], base_off: u64, vram: @[u16], i: u64, lim: u64)
+            requires lim <= vram.length && i <= lim
+            terminates by lim - i
+            reaches none
+        {
+            transition i < lim {
+                false -> {},
+                true -> step_v(dst, base_off, vram, i, lim)
+            }
+        }
+
+        machine step_v(dst: @mutable [u8], base_off: u64, vram: @[u16], i: u64, lim: u64)
+            requires lim <= vram.length && i < lim
+            terminates by lim - i
+            reaches none
+        {
+            let o: u64 = base_off +% (i *% 2u64);
+            let px: u16 = vram[i];
+            match (dst.length >= 2u64) && (o <= dst.length - 2u64) {
+                true -> store2(dst, o, px),
+                false -> {}
+            };
+            write_vram_le16(dst, base_off, vram, i + 1u64, lim);
+
+            machine store2(d: @mutable [u8], o: u64, px: u16)
+                requires d.length >= 2u64 && o <= d.length - 2u64
+                reaches none
+            {
+                d[o] = (px & 0xFFu16) as u8;
+                d[o + 1u64] = ((px >>% 8u16) & 0xFFu16) as u8;
+            }
+        }
+
+        machine write_words_le32(dst: @mutable [u8], base_off: u64, src: @[u32], i: u64, lim: u64)
+            requires lim <= src.length && i <= lim
+            terminates by lim - i
+            reaches none
+        {
+            transition i < lim {
+                false -> {},
+                true -> step_w(dst, base_off, src, i, lim)
+            }
+        }
+
+        machine step_w(dst: @mutable [u8], base_off: u64, src: @[u32], i: u64, lim: u64)
+            requires lim <= src.length && i < lim
+            terminates by lim - i
+            reaches none
+        {
+            put_le32(dst, base_off +% (i *% 4u64), src[i]);
+            write_words_le32(dst, base_off, src, i + 1u64, lim);
+        }
+
+        machine hash_vram_u16(vram: @[u16], i: u64, lim: u64, acc: u64) -> u64
+            requires lim <= vram.length && i <= lim
+            terminates by lim - i
+            reaches none
+        {
+            transition i < lim {
+                false -> acc,
+                true -> step_h(vram, i, lim, acc)
+            }
+        }
+
+        machine step_h(vram: @[u16], i: u64, lim: u64, acc: u64) -> u64
+            requires lim <= vram.length && i < lim
+            terminates by lim - i
+            reaches none
+        {
+            let h: u64 = (acc ^ (vram[i] as u64)) *% 0x0000_0100_0000_01B3u64;
+            hash_vram_u16(vram, i + 1u64, lim, h)
+        }
+
+        machine do_trace_and_write<'n>(
+            console: @mutable |ps1|::Ps1Console<'n>,
+            frame_start: u64,
+            tail_frames: u64,
+            config: @|cli|::CliConfig,
+            wav_out: @mutable [i16],
+            wav_pos: u64,
+            storage: |pages|::PageBuffer<u8>,
+            env: [u32; 19]
+        ) -> u64
+            blocks?
+            terminates?
+            reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+        {
+            mutable buf: |pages|::PageBuffer<u8> = move storage;
+            let out: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
+            let vlim: u64 = match console.board.memory.vram.length >= 524_288u64 { true -> 524_288u64, false -> console.board.memory.vram.length };
+            write_vram_le16(out, 128u64, console.board.memory.vram[..], 0u64, vlim);
+
+            // Enable GP0 trace into `console.board.memory.framebuffer` across `tail_frames`!
+            console.board.gpu.gp0_trace_len = 0u32;
+            console.board.gpu.gp0_trace_enabled = true;
+            let next_wav: u64 = step_all_frames(console, frame_start, tail_frames, config.mash_start_frame, config.has_wav, wav_out, wav_pos);
+            console.board.gpu.gp0_trace_enabled = false;
+
+            let n_words: u64 = match (console.board.gpu.gp0_trace_len as u64) <= console.board.memory.framebuffer.length {
+                true -> console.board.gpu.gp0_trace_len as u64,
+                false -> console.board.memory.framebuffer.length
+            };
+            write_vram_le16(out, 128u64 + 1_048_576u64, console.board.memory.vram[..], 0u64, vlim);
+            write_words_le32(out, 128u64 + 2_097_152u64, console.board.memory.framebuffer[..], 0u64, n_words);
+
+            let vhash: u64 = hash_vram_u16(console.board.memory.vram[..], 0u64, vlim, 0xCBF2_9CE4_8422_2325u64);
+            let disp_w: u32 = match (console.board.gpu.display_mode & 0x40u8) != 0u8 {
+                true -> 368u32,
+                false -> match (console.board.gpu.display_mode & 3u8) {
+                    0u8 -> 256u32, 1u8 -> 320u32, 2u8 -> 512u32, _ -> 640u32
+                }
+            };
+            let disp_h: u32 = match (console.board.gpu.display_mode & 0x04u8) != 0u8 { true -> 480u32, false -> 240u32 };
+            let mode24: u32 = match (console.board.gpu.display_mode & 0x10u8) != 0u8 { true -> 1u32, false -> 0u32 };
+
+            put_le32(out, 0u64, 0x3143_3050u32); // "P0C1"
+            put_le32(out, 4u64, 1u32);
+            put_le32(out, 8u64, console.board.gpu.display_vram_x as u32);
+            put_le32(out, 12u64, console.board.gpu.display_vram_y as u32);
+            put_le32(out, 16u64, disp_w);
+            put_le32(out, 20u64, disp_h);
+            put_le32(out, 24u64, mode24);
+            put_le32(out, 28u64, (n_words & 0xFFFF_FFFFu64) as u32);
+            put_le32(out, 32u64, (vhash & 0xFFFF_FFFFu64) as u32);
+            put_le32(out, 36u64, ((vhash >>% 32u64) & 0xFFFF_FFFFu64) as u32);
+            write_env_words(out, @env, 0u64);
+
+            let total_bytes: u64 = 128u64 + 2_097_152u64 + (n_words *% 4u64);
+            let safe_tot: u64 = match total_bytes <= out.length { true -> total_bytes, false -> out.length };
+            _ = blocks? |cli|::write_whole_file(|cli|::cli_path_view(@config.gp0_out_path), @out[0u64..safe_tot]);
+            |pages|::release_plain::<u8>(move buf);
+            next_wav
+        }
+
+        machine write_env_words(dst: @mutable [u8], env: @[u32; 19], i: u64)
+            requires i <= 19u64
+            terminates by 19u64 - i
+            reaches none
+        {
+            transition i < 19u64 {
+                false -> {},
+                true -> step_e(dst, env, i)
+            }
+        }
+
+        machine step_e(dst: @mutable [u8], env: @[u32; 19], i: u64)
+            requires i < 19u64
+            terminates by 19u64 - i
+            reaches none
+        {
+            put_le32(dst, 40u64 +% (i *% 4u64), env[i]);
+            write_env_words(dst, env, i + 1u64);
+        }
+    }
+
     machine step_all_frames<'m>(
         console: @mutable |ps1|::Ps1Console<'m>,
+        frame_idx: u64,
         remaining: u64,
+        mash_start: u64,
         record_wav: bool8,
         wav_out: @mutable [i16],
         wav_pos: u64
@@ -1086,13 +1319,15 @@ public machine run_ps1_path(
     {
         transition (remaining == 0u64) || console.has_fatal_fault {
             true -> wav_pos,
-            false -> step_one_f(console, remaining, record_wav, wav_out, wav_pos)
+            false -> step_one_f(console, frame_idx, remaining, mash_start, record_wav, wav_out, wav_pos)
         }
     }
 
     machine step_one_f<'m>(
         console: @mutable |ps1|::Ps1Console<'m>,
+        frame_idx: u64,
         remaining: u64,
+        mash_start: u64,
         record_wav: bool8,
         wav_out: @mutable [i16],
         wav_pos: u64
@@ -1101,13 +1336,26 @@ public machine run_ps1_path(
         terminates by remaining
         reaches none
     {
+        match (mash_start > 0u64) && (frame_idx >= mash_start) {
+            true -> {
+                let rel: u64 = frame_idx - mash_start;
+                let phase: u64 = rel % 80u64;
+                let btn: u16 = match {
+                    phase < 6u64 -> 0x0008u16,        // Start
+                    (phase >= 40u64) && (phase < 46u64) -> 0x4000u16, // Cross
+                    _ -> 0u16
+                };
+                |ps1|::set_pad1_buttons(console, btn);
+            },
+            false -> {}
+        };
         console.board.audio_cursor = 0u64;
         _ = |ps1|::step_frame(console);
         let next_wav: u64 = match record_wav {
             true -> append_audio(console.board.memory.audio_ring[..], console.board.audio_cursor, wav_out, wav_pos),
             false -> wav_pos
         };
-        step_all_frames(console, remaining - 1u64, record_wav, wav_out, next_wav)
+        step_all_frames(console, frame_idx +% 1u64, remaining - 1u64, mash_start, record_wav, wav_out, next_wav)
     }
 
     machine append_audio(ring: @[i16], count: u64, out: @mutable [i16], pos: u64) -> u64 reaches none {
