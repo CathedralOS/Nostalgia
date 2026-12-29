@@ -2,6 +2,19 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Audio timer and mixer edges
+
+The pulse and triangle oscillators now report a possible DAC change when the timer expires. Each oscillator still runs on every CPU cycle. Length and linear-counter gating can suppress a mixer update without stopping a pulse sequencer. A separate clock fix lets delayed PPUMASK emphasis propagate during NTSC vertical blank. The comparison below includes that fix on both sides.
+
+Windows x86-64, Omega 0.1.0, one worker pinned to logical CPU 6 on a shared host. Run a fixed Contra replay with `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes`. Within each row the order was A B B A A B B A. Times include process setup. A uses the original mixer edge detection at `e963c60`, B the oscillator result.
+
+| Rendered | Mean CPU ms per 980 fields A | Mean B | Pairs favoring B |
+| --- | ---: | ---: | ---: |
+| No | 1,488.28 | 1,421.88 | 4/4 |
+| Yes | 1,796.88 | 1,761.72 | 3/4 |
+
+All slot reports matched the original `9eb5cda` reference, including 782,643 samples and the PCM digest 12189658740106160480. The rendered picture digest was 12933020947027449425. These short single-board comparisons do not establish sustained fleet throughput.
+
 ## Two-thread wall check
 
 The SDL2 wall ran 32 resident consoles with 32 previews, one repeated image and a two-thread cap including the caller. On the shared Windows host, Contra reached 15.405 FPS per preview after 740 warm-up presentations. All 16 measured batches in the one-second sample missed 60 Hz. The p95 batch was 72.35 ms. The hidden accelerated window includes texture upload and presentation without speaker output. Visible compositor behavior and sustained capacity remain unmeasured in this check.
