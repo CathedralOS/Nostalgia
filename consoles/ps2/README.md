@@ -112,6 +112,16 @@ A branch to the synthetic return address `0x800F7FF0` completes the call only af
 
 Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. There is no scheduling, BIOS exception frame, interrupt dispatch or implementation of firmware-resident functions.
 
+## GS timing setup
+
+The [GS display registers](core/gs.omg) accept aligned 64-bit stores to physical `0x12000010–0x12000060` at 16-byte intervals and the corresponding supervisor aliases. Checkpoint `ps2.display` and `ps2.timers.line` together.
+
+- SMODE1 selects NTSC (CMOD 2, 18,740 EE ticks per line) or PAL (CMOD 3, 18,872 ticks). Other CMOD values and bits above 36 fault. SINT high holds the line clock. Changing the period, suspending or resuming starts a fresh line after accounting for edges through the write tick. Repeated writes at the same rate preserve phase.
+- SMODE2, SRFSH, SYNCH1, SYNCH2 and SYNCV retain the programmed values. PRST is retained in SMODE1. The model uses nominal line rates without deriving custom timings, simulating PLL lock or generating pixels, fields, VBlank or GS interrupts.
+- CSR at `0x12001000` accepts 32-bit and 64-bit writes of bits 0–4, 8 and 9. RESET clears the display and stops the line clock after accounting for pending edges. EE counters keep their programming and counts. There are no pending GS events or queued draws to acknowledge or flush. Other writes and all GS reads stop on the accessing instruction.
+
+[Display tests](tests/gs_tests.omg) check shared HBlank phase, clock changes, suspension, wraparound, reset, fault and retry, and guest loads on either side of a line boundary across split budgets. With Silicon `861052b` and a one-million-step budget, the reset probe reached an unmapped halfword write at `0xBF801472` for 17 of 20 local ROM0 images. The other three stopped on `SWC1` (`0xE7AC00B8`). These are firmware execution boundaries. The synthetic tests establish the HBlank clock behavior independently of those traces.
+
 ## EE hardware timers
 
 [Four independent counters](core/timers.omg) are available in both runners. The [timer registers](core/timer_io.omg) accept aligned 32-bit data accesses at `0x10000000 + 0x800 * n` and the corresponding supervisor aliases. COUNT, MODE and COMP are at offsets 0, 0x10 and 0x20. HOLD at 0x30 exists only for channels 0 and 1. Each successful direct boot starts with disabled, zeroed counters and COMP set to 0xFFFF. It does not synthesize firmware setup of timer 3.
@@ -121,14 +131,14 @@ The model uses the runner's logical ticks as EE cycles. BUSCLK, BUSCLK/16 and BU
 - COUNT wraps at 16 bits. Zero-return mode clears it on equality with COMP. Writing a compare value at or below the current count waits for wrap.
 - Compare and overflow flags latch when the corresponding interrupt enable is set. Writing a one clears that flag. The per-channel edge counts advance only on a fresh latch. Interrupt routing and delivery are not implemented.
 - `capture_sbus` latches both HOLD registers at a supplied SBUS event. There is no autonomous SBUS source yet.
-- HBlank clock, video gating, register holes and unsupported widths stop on the original MMIO instruction. Inspect `ps2.timers.reject` and `ps2.timers.rejected_mode` for details. Failed writes leave the addressed register unchanged.
+- Selecting HBlank before a supported GS mode is programmed, video gating, register holes and unsupported widths stop on the original MMIO instruction. Inspect `ps2.timers.reject` and `ps2.timers.rejected_mode` for details. Failed writes leave the addressed register unchanged.
 
 ## Scope
 
 - The parser accepts the first line-leading `BOOT2` assignment with a case-insensitive key and `cdrom0:` or `cdrom:` device. It supports printable ASCII paths without whitespace or quotes up to 255 bytes, normalizes separators to `/`, and rejects dot components and empty internal components. It ignores PS1 `BOOT` directives.
 - The loader supports static little-endian ELF32 MIPS executables with up to 128 program headers. It uses virtual addresses, checks alignment and extent, and rejects unmapped addresses and dynamic linking. The loader rejects overlapping initialized bytes. It coalesces entirely zero-filled ranges at the same physical base. Two successive read-write, non-executable loads in low RAM may share a zero-fill tail when their initialized destinations are adjacent, their file ranges are ordered and disjoint, and the second load fully covers the first tail. The loader omits the redundant clear. Each segment passes independent validation and counts toward the reported total. The PC must be word-aligned with an entire instruction in an executable file-backed segment.
 - The [EE bus](core/memory_map.omg) shares the loader's [RAM map](core/address.omg) and handles aligned little-endian byte, halfword, word and doubleword transfers. It checks the entire backing range before writes. User access to kernel aliases faults. The scratchpad is a separate window at `0x70000000`.
-- The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board checks the entire 16-byte span in RAM, scratchpad or read-only ROM before transfer. A ROM store faults on its first lane. Full kernel services, TLB and cache simulation, graphics and audio remain unimplemented. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
+- The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board checks the entire 16-byte span in RAM, scratchpad or read-only ROM before transfer. A ROM store faults on its first lane. Full kernel services, full address translation and cache simulation, drawing, scanout and audio remain unimplemented. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
 
 ## Verification
 
