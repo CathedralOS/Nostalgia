@@ -219,9 +219,27 @@ This follows [nxdk clear methods and masks](https://github.com/XboxDev/nxdk/blob
 | `0x156C` SET_DIFFUSE_COLOR4UB or `0x194C` SET_VERTEX_DATA4UB slot 3 | Latch R, G, B, A in low-to-high byte order |
 | `0x1900` SET_VERTEX_DATA2S slot 0 | Signed X in low 16 bits and signed Y in high 16 bits, Z=0 and W=1. Emit a vertex with the latched diffuse color. |
 
-The synthetic pipeline assumes screen-space positions and direct diffuse output. It omits transforms, shader execution, combiner programming, culling and texturing. Integer pixel centers and top-left ownership follow the [Direct3D rasterization convention](https://learn.microsoft.com/en-us/windows/win32/direct3d9/rasterization-rules). Signed edge functions normalize winding. The model interpolates RGBA using integer barycentric weights and rounds each channel to nearest with ties up. Pixel rules, rounding and timing await hardware comparison.
+The synthetic pipeline assumes screen-space positions and defaults to direct diffuse output. Immediate vertices can also select a [stage 0 texture](#nv097-linear-textures). Transforms, programmable shaders, general combiners and culling remain unsupported. Integer pixel centers and top-left ownership follow the [Direct3D rasterization convention](https://learn.microsoft.com/en-us/windows/win32/direct3d9/rasterization-rules). Signed edge functions normalize winding. The model interpolates RGBA using integer barycentric weights and rounds each channel to nearest with ties up. Pixel rules, rounding and timing await hardware comparison.
 
 The clipped bounding box must fit writable DMA, RAM and caller backing before the first sample. This conservative check includes uncovered corners. Degenerate and fully clipped primitives produce no stores. Each vertex completing a triangle holds the FIFO head for one eligible tick per bounding-box sample. Unsupported setup, incomplete groups at END and invalid targets retain the failing entry with a diagnostic. [Tests](tests/triangle.omg) check both windings, a shared diagonal, signed clipping, empty primitives, pitch padding and recovery after extending a short DMA object.
+
+### NV097 linear textures
+
+The [stage 0 sampler](core/nv2a/texture.omg) accepts a pitched 2D A8R8G8B8 rectangle in readable local DMA A. The guest must select PROJECT2D and route T0 through the final combiner. A passing sample feeds the [fragment stage](#nv097-alpha-test-and-blending), including texture alpha discard before Z writes. Setup outside this subset stalls at the unsupported method or at BEGIN for inconsistent state.
+
+| Method | Supported configuration |
+| --- | --- |
+| `0x0184` | Bind context DMA A by RAMHT handle |
+| `0x1B00`, `0x1B04` | 64-byte aligned offset, format `0x11229` selects A, color border, 2D, linear ARGB and one level |
+| `0x1B08`, `0x1B0C` | Clamp to edge on all axes (`0x30303`), enable with bit 30 alone or disable with zero |
+| `0x1B10`, `0x1B14`, `0x1B1C` | Upper half gives pitch in bytes, a nonzero multiple of 64. Use point minification and magnification at level zero (`0x01010000`). Width in high half and height in low half, 1–4096 each. |
+| `0x1E60`, `0x1E70` | Zero general combiner stages, texture shader 1 for PROJECT2D or 0 for disabled |
+| `0x0288`, `0x028C` | Final RGB input D and alpha input G select T0 (`8`, `0x1800`) or diffuse (`4`, `0x1400`) together |
+| `0x1598` | Set U in low signed short and V in high signed short. The next immediate position latches these coordinates. |
+
+[Method fields](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h#L526-L615) follow nxdk. The model uses xemu’s [signed coordinates](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2085-L2098), [linear image dimensions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/texture.c#L218-L255), [stage and register codes](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/psh_regs.h#L28-L122), [rectangle sampling](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/glsl/psh.c#L1077-L1110) and [combiner input order](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/glsl/psh.c#L1506-L1570) as references.
+
+With W and Q both one, integer edge weights interpolate texel coordinates as signed fractions. Point selection floors each coordinate and clamps to the last valid column or row. The model snapshots the descriptor at triangle setup, checks the final reachable byte against DMA, caller backing and physical RAM, then reads live texels as samples advance. It rejects feedback into the clipped color or Z ranges conservatively, including padding. Alignment and size limits define the accepted subset. Texture arrays, swizzled data, extra stages, mipmaps, other filters, cache coherence and hardware precision are unverified.
 
 ### NV097 alpha test and blending
 
