@@ -27,9 +27,9 @@ Call `|console|::run(@mutable dc, ram, limit)` with a `u64` instruction budget. 
 | `SlotIllegal` | A forbidden instruction occupied a delay slot. |
 | `AccessFault` | Inspect `fault` and `address` for the failed bus operation. |
 
-The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. P4 on-chip space and other peripheral regions are unmapped. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
+The [memory map](core/memory_map.omg) treats Area 3 as four mirrors of the same 16 MiB system memory. It models the MMU-disabled external address lines, privilege checks for high addresses and little-endian byte, word and longword accesses. [Silicon](https://github.com/CathedralOS/Silicon/pull/39) handles the SH7750 interrupt controller and three internal-clock TMU channels. The board rejects unclaimed P4 addresses. Failed accesses do not retire. Repeating a run at a fault reattempts the same instruction.
 
-The published rate is the nominal 200 MHz CPU frequency. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. There is no cycle-accurate scheduling, firmware execution, graphics, sound, controller input or GD-ROM command processing yet. Reaching a budget only confirms that instructions executed.
+The [Dreamcast hardware specification](https://segaretro.org/images/8/8b/Dreamcast_Hardware_Specification_Outline.pdf#page=8) gives a nominal 200 MHz CPU and 50 MHz peripheral clock. In the direct-entry model, one instruction equals one core tick, so each fourth retirement advances the TMU one peripheral tick. The retirement counter preserves this ratio across run boundaries. The current runner measures instructions and uses the retirement counter as a deterministic bus timestamp. There is no cycle-accurate scheduling, firmware execution, graphics, sound, controller input or GD-ROM command processing yet. Reaching a budget only confirms that instructions executed.
 
 ## Verification
 
@@ -37,4 +37,4 @@ The published rate is the nominal 200 MHz CPU frequency. The current runner meas
 omega build --offline --compare-tests --build-dir build/dreamcast consoles/dreamcast/build.omg
 ```
 
-[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry and stop diagnostics. These tests do not establish a retail boot or playable game.
+[Hand-encoded board tests](tests/board.omg) check metadata, loader atomicity, aliasing and byte order, split execution through a delay slot, retry, stop diagnostics and timer reads across a divided clock boundary. These tests do not establish a retail boot or playable game.
