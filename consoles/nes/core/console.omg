@@ -1,0 +1,322 @@
+use bus_trace.omg;
+use startup.omg;
+use cartridge/magic_card.omg;
+use cartridge/magic_boot.omg;
+use cpu_bus.omg;
+use clocking.omg;
+use {silicon_mos}/cpu.omg;
+use board.omg;
+
+data Port<'a> {
+    board: @'a mutable |board|::Board;
+    image: @'a [u8];
+}
+Pins<'a> satisfies |cpu|::Bus<Port<'a>> {
+    machine stalled(
+        b: @Port<'a>
+    ) -> bool8
+        reaches none
+    {
+        b.board.s.stalled
+    }
+
+    machine vector(
+        b: @mutable Port<'a>,
+        requested: u64
+    ) -> u64
+        reaches none
+    {
+        let resolved: u64 = match requested == 65534u64 && (b.board.s.nmi || b.board.s.edge) {
+            true -> {
+                b.board.s.nmi = false;
+                b.board.s.edge = false;
+                65530u64
+            },
+            false -> requested
+        };
+        resolved
+    }
+
+    machine read(
+        b: @mutable Port<'a>,
+        a: u64
+    ) -> u64
+        reaches none
+    {
+        |cpu_bus|::read_image(b.image, b.board, a)
+    }
+
+    machine write(
+        b: @mutable Port<'a>,
+        a: u64,
+        v: u64
+    )
+        reaches none
+    {
+        |cpu_bus|::write_image(b.image, b.board, a, v);
+    }
+}
+
+public machine reset(
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board
+)
+    reaches none
+{
+    reset_image("", c, b)
+}
+
+public machine reset_image(
+    image: @[u8],
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board
+)
+    reaches none
+{
+    |startup|::power_image(image, b);
+    interrupt(image, c, b, 65532u64, false);
+    match |magic_card|::family(b.s.cart.mapper) {
+        true -> {
+            let start: u64 = |magic_boot|::prepare_image(image, b);
+            match start != 0u64 {
+                true -> {
+                    c.pc = start;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// Reset reads the stack three times without storing an interrupt frame.
+public machine soft_reset(
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board
+) {
+    soft_reset_image("", c, b)
+}
+
+public machine soft_reset_image(
+    image: @[u8],
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board
+) {
+    |startup|::reset_image(image, b);
+    c.jammed = false;
+    b.s.jam_clock = 0;
+    c.long_branch = false;
+    c.short_branch = false;
+    interrupt(image, c, b, 65532u64, false);
+}
+
+// Side-effect-free program bytes for the instruction inspector.
+// Never read device registers or assert mapper read strobes here.
+public machine peek(
+    b: @|board|::Board,
+    address: u64
+) -> u64
+    reaches none
+{
+    peek_image("", b, address)
+}
+
+public machine peek_image(
+    image: @[u8],
+    b: @|board|::Board,
+    address: u64
+) -> u64
+    reaches none
+{
+    |cpu_bus|::peek_image(image, b, address)
+}
+
+// KIL's dummy read leaves PC one byte past the opcode. The first
+// locked cycle advances it once more, including across $FFFF.
+public machine jam_address(
+    c: @|cpu|::Cpu,
+    b: @|board|::Board
+) -> u64 {
+    let advance: u64 = match b.s.jam_clock == 0u64 {
+        true -> 1u64,
+        false -> 2u64
+    };
+    (c.pc -% advance) & 65535u64
+}
+
+// After Silicon has read the opcode and PC+1, the sequencer locks.
+// Reads continue with SYNC low. DMA, the cartridge, PPU and APU
+// still see clocks. Only reset or power restarts instruction fetch.
+machine locked(
+    image: @[u8],
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board
+) {
+    let phase: u64 = b.s.jam_clock;
+    match phase == 0u64 {
+        true -> {
+            c.pc = (c.pc +% 1u64) & 65535u64;
+        },
+        false -> {}
+    };
+    let a: u64 = match phase == 1u64 || phase == 2u64 {
+        true -> 65534u64,
+        false -> 65535u64
+    };
+    _ = |cpu_bus|::read_image(image, b, a);
+    match phase < 3u64 {
+        true -> {
+            b.s.jam_clock = phase +% 1u64;
+        },
+        false -> {}
+    };
+}
+
+public machine step(
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board
+)
+    reaches none
+{
+    step_image("", c, b)
+}
+
+public machine step_image(
+    image: @[u8],
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board
+)
+    reaches none
+{
+    b.in_instruction = true;
+    match {
+        c.jammed -> locked(image, c, b),
+        b.s.nmi && !c.vectoring -> {
+            b.s.nmi = false;
+            interrupt(image, c, b, 65530u64, false);
+        },
+        !c.irq_masked && b.s.irq_poll -> interrupt(image, c, b, 65534u64, false),
+        _ -> {
+            match b.cpu_trace {
+                true -> |bus_trace|::instruction(c, b),
+                false -> {}
+            };
+            execute(image, c, b);
+            // A page-crossing branch has two polls. The second
+            // cannot cancel an interrupt accepted on the first.
+            b.s.irq_poll = b.s.irq_poll || (c.long_branch && b.s.early_irq);
+            // Taken branches without a page crossing poll one cycle earlier.
+            match c.short_branch {
+                true -> {
+                    b.s.irq_poll = b.s.prior_irq;
+                    b.s.edge = b.s.edge || (b.s.nmi && !b.s.prior_nmi);
+                    b.s.nmi = b.s.prior_nmi;
+                },
+                false -> {}
+            };
+        }
+    };
+    |clocking|::finish_image(image, b);
+    b.in_instruction = false;
+}
+
+public machine begin_frame(
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board,
+    buttons: u64
+)
+    reaches none
+{
+    begin_frame_image("", c, b, buttons)
+}
+
+public machine begin_frame_image(
+    image: @[u8],
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board,
+    buttons: u64
+)
+    reaches none
+{
+    // Save slot zero precedes reset so all pixels, including the ones
+    // emitted during the seven reset cycles, are reproduced on seek.
+    match b.s.cold {
+        true -> reset_image(image, c, b),
+        false -> {}
+    };
+    b.s.polled = false;
+    b.s.buttons = buttons;
+    b.frame_start = b.s.cycles;
+    b.event_cursor = 0u64;
+    b.samples = 0u64;
+    b.trace_length = 0u64;
+    b.row_count = 0u64;
+}
+
+public machine frame(
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board,
+    buttons: u64
+)
+    reaches none
+{
+    frame_image("", c, b, buttons)
+}
+
+public machine frame_image(
+    image: @[u8],
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board,
+    buttons: u64
+)
+    reaches none
+{
+    begin_frame_image(image, c, b, buttons);
+    let current: u64 = b.s.p.frames;
+    // A locked CPU advances one cycle at a time, up to a full PAL field.
+    run(image, c, b, current, 33248u64);
+    b.event_size = 0u64;
+    b.gun = false;
+    b.mat = false;
+}
+
+machine run(
+    image: @[u8],
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board,
+    current: u64,
+    n: u64
+)
+    terminates by n
+    reaches none
+{
+    step_image(image, c, b);
+    transition n > 1u64 && b.s.p.frames == current {
+        true -> run(image, c, b, current, n -% 1u64),
+        false -> {}
+    }
+}
+
+machine interrupt<'a>(
+    image: @'a [u8],
+    c: @mutable |cpu|::Cpu,
+    b: @'a mutable |board|::Board,
+    vector: u64,
+    brk: bool8
+)
+    reaches none
+{
+    mutable port: Port<'a> = Port { board: b, image: image };
+    |cpu|::interrupt::<Port<'a>, Pins::<'a>>(c, @mutable port, vector, brk);
+}
+
+machine execute<'a>(
+    image: @'a [u8],
+    c: @mutable |cpu|::Cpu,
+    b: @'a mutable |board|::Board
+)
+    reaches none
+{
+    mutable port: Port<'a> = Port { board: b, image: image };
+    |cpu|::step::<Port<'a>, Pins::<'a>>(c, @mutable port);
+}

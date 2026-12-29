@@ -1,0 +1,500 @@
+// Clean room facade for the Nostalgia SNES / Super Famicom console room.
+//
+// Exposes strictly deterministic hardware profiles (`SnesDeterministicProfile`),
+// region-accurate rational clocks (`SnesRegion`), shared-ROM cartridge loading
+// (`load_cartridge_shared`), cycle- and field-granularity stepping
+// (`step_cycles`, `step_field`), warm reset / cold power cycle, and crash-free
+// `NSNSST01` savestate encoding/decoding (`encode_state`, `decode_state`).
+
+use {silicon_core}/binary_codec.omg as codec;
+use {silicon_wdc65816}/registers.omg as wdc_registers;
+use {nostalgia_snes_core}/board.omg;
+use {nostalgia_snes_core}/cartridge.omg;
+use {nostalgia_snes_core}/console.omg as core_console;
+use {nostalgia_snes_core}/memory.omg;
+use state/savestate.omg;
+
+public const PROFILE_FLAG_CYCLE_EXACT_BUS: u32 = 0x0000_0001u32;
+public const PROFILE_FLAG_DETERMINISTIC_OPEN_BUS: u32 = 0x0000_0002u32;
+public const PROFILE_FLAG_DIRECT_MAP_FASTPATH: u32 = 0x0000_0004u32;
+public const PROFILE_FLAG_ALL_MASK: u32 = 0x0000_0007u32;
+
+public const PPM_TRIM_MIN: i32 = -50_000i32;
+public const PPM_TRIM_MAX: i32 = 50_000i32;
+public const DEFAULT_AUDIO_SAMPLE_HZ: u64 = 32_000u64;
+
+public const NTSC_MASTER_CLOCK_NUM: u64 = 236_250_000u64;
+public const NTSC_MASTER_CLOCK_DEN: u64 = 11u64;
+public const PAL_MASTER_CLOCK_NUM: u64 = 21_281_370u64;
+public const PAL_MASTER_CLOCK_DEN: u64 = 1u64;
+
+public data SnesRegion [copy] {
+    case NtscU;
+    case NtscJ;
+    case Pal;
+}
+
+public data DecodedSnesRegion [copy] {
+    case Invalid;
+    case Valid(region: SnesRegion);
+}
+
+public data SnesDeterministicProfile [copy] {
+    region: SnesRegion;
+    hardware_revision: u16;
+    crystal_ppm_trim: i32;
+    initial_rtc_unix_seconds: u64;
+    power_on_ram_seed: u64;
+    deterministic_flags: u32;
+    audio_sample_hz: u64;
+    profile_hash: u64;
+}
+
+public data SnesConsole<'rom> {
+    profile: SnesDeterministicProfile;
+    cpu: |wdc_registers|::Cpu;
+    board: |board|::Board<'rom>;
+    cartridge_loaded: bool8;
+    master_cycles_executed: u64;
+    fields_completed: u64;
+}
+
+public machine region_to_u8(
+    region: SnesRegion
+) -> u8
+    reaches none
+{
+    transition region {
+        SnesRegion::NtscU -> 0u8,
+        SnesRegion::NtscJ -> 1u8,
+        SnesRegion::Pal -> 2u8
+    }
+}
+
+public machine region_from_u8(
+    raw_tag: u8
+) -> DecodedSnesRegion
+    reaches none
+{
+    transition raw_tag {
+        0u8 -> DecodedSnesRegion::Valid { region: SnesRegion::NtscU },
+        1u8 -> DecodedSnesRegion::Valid { region: SnesRegion::NtscJ },
+        2u8 -> DecodedSnesRegion::Valid { region: SnesRegion::Pal },
+        _ -> DecodedSnesRegion::Invalid
+    }
+}
+
+public machine region_is_pal(
+    region: SnesRegion
+) -> bool8
+    reaches none
+{
+    transition region {
+        SnesRegion::Pal -> true,
+        SnesRegion::NtscU -> false,
+        SnesRegion::NtscJ -> false
+    }
+}
+
+public machine master_clock_numerator(
+    region: SnesRegion
+) -> u64
+    reaches none
+{
+    transition region {
+        SnesRegion::Pal -> PAL_MASTER_CLOCK_NUM,
+        SnesRegion::NtscU -> NTSC_MASTER_CLOCK_NUM,
+        SnesRegion::NtscJ -> NTSC_MASTER_CLOCK_NUM
+    }
+}
+
+public machine master_clock_denominator(
+    region: SnesRegion
+) -> u64
+    reaches none
+{
+    transition region {
+        SnesRegion::Pal -> PAL_MASTER_CLOCK_DEN,
+        SnesRegion::NtscU -> NTSC_MASTER_CLOCK_DEN,
+        SnesRegion::NtscJ -> NTSC_MASTER_CLOCK_DEN
+    }
+}
+
+machine clamp_ppm_trim(
+    ppm_trim: i32
+) -> i32
+    reaches none
+{
+    let above_min: i32 = match ppm_trim < PPM_TRIM_MIN {
+        true -> PPM_TRIM_MIN,
+        false -> ppm_trim
+    };
+    transition above_min > PPM_TRIM_MAX {
+        true -> PPM_TRIM_MAX,
+        false -> above_min
+    }
+}
+
+public machine compute_profile_hash(
+    profile: @SnesDeterministicProfile
+) -> u64
+    reaches none
+{
+    let region_byte: u8 = region_to_u8(profile.region);
+    let h0: u64 = |codec|::fnv1a_step_byte(|codec|::FNV1A_OFFSET_BASIS_64, region_byte);
+    let h1: u64 = |codec|::fnv1a_hash_u64(h0, profile.hardware_revision as u64);
+    let trim_wide: i64 = profile.crystal_ppm_trim as i64;
+    let trim_bits: u32 = match trim_wide < 0i64 {
+        true -> (trim_wide + 4_294_967_296i64) as u32,
+        false -> trim_wide as u32
+    };
+    let h2: u64 = |codec|::fnv1a_hash_u64(h1, trim_bits as u64);
+    let h3: u64 = |codec|::fnv1a_hash_u64(h2, profile.initial_rtc_unix_seconds);
+    let h4: u64 = |codec|::fnv1a_hash_u64(h3, profile.power_on_ram_seed);
+    let h5: u64 = |codec|::fnv1a_hash_u64(h4, profile.deterministic_flags as u64);
+    |codec|::fnv1a_hash_u64(h5, profile.audio_sample_hz)
+}
+
+public machine make_profile(
+    region: SnesRegion,
+    hardware_revision: u16,
+    crystal_ppm_trim: i32,
+    initial_rtc_unix_seconds: u64,
+    power_on_ram_seed: u64,
+    deterministic_flags: u32,
+    audio_sample_hz: u64
+) -> SnesDeterministicProfile
+    reaches none
+{
+    let clamped_trim: i32 = clamp_ppm_trim(crystal_ppm_trim);
+    let masked_flags: u32 = deterministic_flags & PROFILE_FLAG_ALL_MASK;
+    let effective_hz: u64 = match audio_sample_hz > 0u64 {
+        true -> audio_sample_hz,
+        false -> DEFAULT_AUDIO_SAMPLE_HZ
+    };
+    mutable profile: SnesDeterministicProfile = SnesDeterministicProfile {
+        region: region,
+        hardware_revision: hardware_revision,
+        crystal_ppm_trim: clamped_trim,
+        initial_rtc_unix_seconds: initial_rtc_unix_seconds,
+        power_on_ram_seed: power_on_ram_seed,
+        deterministic_flags: masked_flags,
+        audio_sample_hz: effective_hz,
+        profile_hash: 0u64
+    };
+    profile.profile_hash = compute_profile_hash(@profile);
+    profile
+}
+
+public machine default_profile(
+    region: SnesRegion
+) -> SnesDeterministicProfile
+    reaches none
+{
+    make_profile(region, 1u16, 0i32, 0u64, 0u64, PROFILE_FLAG_CYCLE_EXACT_BUS | PROFILE_FLAG_DETERMINISTIC_OPEN_BUS, DEFAULT_AUDIO_SAMPLE_HZ)
+}
+
+machine apply_profile_to_board<'rom>(
+    console: @mutable SnesConsole<'rom>
+)
+    reaches none
+{
+    console.board.s.pal = region_is_pal(console.profile.region);
+    console.board.s.audio.sample_hz = console.profile.audio_sample_hz;
+    let allow_direct: bool8 = (console.profile.deterministic_flags & PROFILE_FLAG_DIRECT_MAP_FASTPATH) != 0u32;
+    console.board.direct_map = allow_direct && |memory|::ordinary(@console.board);
+}
+
+public machine create_console<'rom>(
+    profile: SnesDeterministicProfile
+) -> SnesConsole<'rom>
+    reaches none
+{
+    mutable console: SnesConsole<'rom> = SnesConsole {
+        profile: profile,
+        cpu: |wdc_registers|::power(),
+        board: |board|::Board { rom: "", .. },
+        cartridge_loaded: false,
+        master_cycles_executed: 0u64,
+        fields_completed: 0u64
+    };
+    |core_console|::power(@mutable console.cpu, @mutable console.board);
+    apply_profile_to_board(@mutable console);
+    console
+}
+
+// Mount an immutable shared ROM image slice without copying ROM bytes.
+public machine load_cartridge_shared<'rom>(
+    console: @mutable SnesConsole<'rom>,
+    rom: @'rom [u8]
+) -> bool8
+    reaches none
+{
+    let cart: |cartridge|::Cartridge = |cartridge|::identify(rom);
+    let valid_cartridge: bool8 = (cart.size > 0u64) || (cart.adapter != 0u64) || cart.sufami.present;
+    match valid_cartridge {
+        true -> {
+            console.board = |board|::Board { rom: rom, cart: cart, direct_map: false, .. };
+            console.cpu = |wdc_registers|::power();
+            |core_console|::power(@mutable console.cpu, @mutable console.board);
+            apply_profile_to_board(console);
+            console.cartridge_loaded = true;
+            console.master_cycles_executed = 0u64;
+            console.fields_completed = 0u64;
+        },
+        false -> {}
+    };
+    valid_cartridge
+}
+
+// Construct a `SnesConsole<'rom>` initialized with `profile` and a shared
+// immutable ROM slice without copying ROM bytes.
+public machine create_console_with_rom<'rom>(
+    profile: SnesDeterministicProfile,
+    rom: @'rom [u8],
+    discard_picture: bool8
+) -> SnesConsole<'rom>
+    reaches none
+{
+    let cart: |cartridge|::Cartridge = |cartridge|::identify(rom);
+    let valid_cartridge: bool8 = (cart.size > 0u64) || (cart.adapter != 0u64) || cart.sufami.present;
+    mutable console: SnesConsole<'rom> = SnesConsole {
+        profile: profile,
+        cpu: |wdc_registers|::power(),
+        board: |board|::Board { rom: rom, cart: cart, direct_map: false, .. },
+        cartridge_loaded: false,
+        master_cycles_executed: 0u64,
+        fields_completed: 0u64
+    };
+    console.board.s.discard_picture = discard_picture;
+    match valid_cartridge {
+        true -> {
+            |core_console|::power(@mutable console.cpu, @mutable console.board);
+            apply_profile_to_board(@mutable console);
+            console.cartridge_loaded = true;
+        },
+        false -> {}
+    };
+    console
+}
+
+// Advance the console by at least `target_cycles` master clocks while feeding
+// controller button words (`pad1`, `pad2`). Returns actual master clocks run.
+public machine step_cycles<'rom>(
+    console: @mutable SnesConsole<'rom>,
+    target_cycles: u64,
+    pad1: u64,
+    pad2: u64
+) -> u64
+    reaches none
+{
+    console.board.s.joy.buttons[0] = pad1;
+    console.board.s.joy.buttons[1] = pad2;
+    let start_clock: u64 = console.board.s.clock;
+    run_cycle_budget(console, start_clock, target_cycles, target_cycles);
+    |core_console|::finish_field(@mutable console.board);
+    let elapsed_cycles: u64 = console.board.s.clock -% start_clock;
+    console.master_cycles_executed = console.master_cycles_executed +% elapsed_cycles;
+    console.fields_completed = console.board.s.frames;
+    elapsed_cycles
+
+    machine run_cycle_budget<'a>(
+        console: @mutable SnesConsole<'a>,
+        start_clock: u64,
+        target_cycles: u64,
+        remaining_steps: u64
+    )
+        terminates by remaining_steps
+        reaches none
+    {
+        let elapsed_so_far: u64 = console.board.s.clock -% start_clock;
+        let should_step: bool8 = (remaining_steps > 0u64) && (elapsed_so_far < target_cycles);
+        match should_step {
+            true -> |core_console|::step(@mutable console.cpu, @mutable console.board),
+            false -> {}
+        };
+        transition should_step {
+            true -> run_cycle_budget(console, start_clock, target_cycles, remaining_steps - 1u64),
+            false -> {}
+        }
+    }
+}
+
+// Advance the console through one complete video field and synchronize audio
+// and expansion coprocessors. Returns master clocks executed in this field.
+public machine step_field<'rom>(
+    console: @mutable SnesConsole<'rom>,
+    pad1: u64,
+    pad2: u64
+) -> u64
+    reaches none
+{
+    let start_clock: u64 = console.board.s.clock;
+    |core_console|::frame(@mutable console.cpu, @mutable console.board, pad1, pad2);
+    let elapsed_cycles: u64 = console.board.s.clock -% start_clock;
+    console.master_cycles_executed = console.master_cycles_executed +% elapsed_cycles;
+    console.fields_completed = console.board.s.frames;
+    elapsed_cycles
+}
+
+// Hardware warm reset (RESET button): preserves WRAM, cartridge backup SRAM,
+// and the mounted cartridge while resetting S-CPU, S-PPU, DMA, and timing.
+public machine reset_console<'rom>(
+    console: @mutable SnesConsole<'rom>
+)
+    reaches none
+{
+    let preserved_wram: [u8; 131072] = console.board.s.wram;
+    let preserved_save: [u8; 262144] = console.board.s.save;
+    let preserved_discard: bool8 = console.board.s.discard_picture;
+    console.board.s = |board|::State {
+        wram: preserved_wram,
+        save: preserved_save,
+        discard_picture: preserved_discard,
+        ..
+    };
+    console.cpu = |wdc_registers|::power();
+    |core_console|::power(@mutable console.cpu, @mutable console.board);
+    apply_profile_to_board(console);
+}
+
+// Cold power cycle: wipes volatile WRAM, PPU, audio, and board registers while
+// retaining battery-backed cartridge SRAM and SPC7110 RTC digits.
+public machine power_cycle<'rom>(
+    console: @mutable SnesConsole<'rom>
+)
+    reaches none
+{
+    |core_console|::cycle(@mutable console.cpu, @mutable console.board);
+    apply_profile_to_board(console);
+    console.master_cycles_executed = 0u64;
+    console.fields_completed = 0u64;
+}
+
+machine build_metadata<'rom>(
+    console: @SnesConsole<'rom>
+) -> |savestate|::SavestateMetadata
+    reaches none
+{
+    |savestate|::SavestateMetadata {
+        region_tag: region_to_u8(console.profile.region),
+        cartridge_loaded: console.cartridge_loaded,
+        direct_map: console.board.direct_map,
+        hardware_revision: console.profile.hardware_revision,
+        crystal_ppm_trim: console.profile.crystal_ppm_trim,
+        deterministic_flags: console.profile.deterministic_flags,
+        initial_rtc_unix_seconds: console.profile.initial_rtc_unix_seconds,
+        power_on_ram_seed: console.profile.power_on_ram_seed,
+        audio_sample_hz: console.profile.audio_sample_hz,
+        profile_hash: console.profile.profile_hash,
+        master_cycles_executed: console.master_cycles_executed,
+        fields_completed: console.fields_completed
+    }
+}
+
+public machine compute_state_hash<'rom>(
+    console: @SnesConsole<'rom>
+) -> u64
+    reaches none
+{
+    let metadata: |savestate|::SavestateMetadata = build_metadata(console);
+    |savestate|::compute_state_hash(@metadata, @console.cpu, @console.board.s)
+}
+
+public machine encode_state<'rom>(
+    console: @SnesConsole<'rom>,
+    output: @mutable [u8]
+) -> |savestate|::EncodeResult
+    reaches none
+{
+    let metadata: |savestate|::SavestateMetadata = build_metadata(console);
+    |savestate|::encode(@metadata, @console.cpu, @console.board.s, output)
+}
+
+public machine decode_state<'rom>(
+    console: @mutable SnesConsole<'rom>,
+    input: @[u8]
+) -> |savestate|::DecodeStatus
+    reaches none
+{
+    let decoded: |savestate|::DecodeResult = |savestate|::decode(input, @mutable console.cpu, @mutable console.board.s);
+    let is_ok: bool8 = decoded.status == |savestate|::DecodeStatus::Ok;
+    transition is_ok {
+        false -> decoded.status,
+        true -> apply_decoded_metadata(console, decoded.metadata)
+    }
+
+    machine apply_decoded_metadata<'a>(
+        console: @mutable SnesConsole<'a>,
+        metadata: |savestate|::SavestateMetadata
+    ) -> |savestate|::DecodeStatus
+        reaches none
+    {
+        let decoded_region: DecodedSnesRegion = region_from_u8(metadata.region_tag);
+        transition decoded_region {
+            DecodedSnesRegion::Invalid -> |savestate|::DecodeStatus::InvalidPayload,
+            DecodedSnesRegion::Valid { region } -> commit_metadata(console, region, metadata)
+        }
+    }
+
+    machine commit_metadata<'a>(
+        console: @mutable SnesConsole<'a>,
+        region: SnesRegion,
+        metadata: |savestate|::SavestateMetadata
+    ) -> |savestate|::DecodeStatus
+        reaches none
+    {
+        let candidate_profile: SnesDeterministicProfile = make_profile(
+            region,
+            metadata.hardware_revision,
+            metadata.crystal_ppm_trim,
+            metadata.initial_rtc_unix_seconds,
+            metadata.power_on_ram_seed,
+            metadata.deterministic_flags,
+            metadata.audio_sample_hz
+        );
+        console.profile = candidate_profile;
+        console.cartridge_loaded = metadata.cartridge_loaded;
+        console.board.direct_map = metadata.direct_map;
+        console.master_cycles_executed = metadata.master_cycles_executed;
+        console.fields_completed = metadata.fields_completed;
+        |savestate|::DecodeStatus::Ok
+    }
+}
+
+public machine picture<'rom>(
+    console: @SnesConsole<'rom>
+) -> @[u16]
+    reaches none
+{
+    |board|::picture(@console.board.s)
+}
+
+public machine set_discard_picture<'rom>(
+    console: @mutable SnesConsole<'rom>,
+    discard: bool8
+)
+    reaches none
+{
+    console.board.s.discard_picture = discard;
+}
+
+public machine is_cpu_stopped<'rom>(
+    console: @SnesConsole<'rom>
+) -> bool8
+    reaches none
+{
+    console.cpu.stopped
+}
+
+public machine read_wram_byte<'rom>(
+    console: @SnesConsole<'rom>,
+    offset: u64
+) -> u8
+    reaches none
+{
+    transition offset < 131_072u64 {
+        true -> console.board.s.wram[offset],
+        false -> 0u8
+    }
+}
