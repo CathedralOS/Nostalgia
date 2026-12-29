@@ -211,7 +211,7 @@ A successful load resets the CPU, counters and 16 KiB scratchpad. A rejected ima
 
 ### Unaligned doubleword stores
 
-The board opts into Silicon's masked stores for SWL, SWR, [SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) and [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101). The [EE memory map](core/memory_map.omg) checks access privileges and requires the aligned span to be fully backed in EE RAM or scratchpad. Word stores require four bytes and doubleword stores require eight. The IOP bridge does not support masked transfers. It writes only enabled bytes. Handler copies into installation pages mark those same bytes as covered. ROM and MMIO reject the transfer without device reads or writes.
+The board opts into Silicon's masked stores for SWL, SWR, [SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) and [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101). The [EE memory map](core/memory_map.omg) checks access privileges and requires the aligned span to be fully backed in EE RAM, VU memory or scratchpad. Word stores require four bytes and doubleword stores require eight. The IOP bridge does not support masked transfers. It writes only enabled bytes. Handler copies into installation pages mark those same bytes as covered. ROM and MMIO reject the transfer without device reads or writes.
 
 Each instruction commits independently. A fault on the second instruction leaves the first store in place. The report retains the effective address before alignment. The usual RAM and scratchpad snapshots include partially completed copies.
 
@@ -452,6 +452,19 @@ The model uses the runner's logical ticks as EE cycles. BUSCLK, BUSCLK/16 and BU
 - `capture_sbus` latches both HOLD registers at a supplied SBUS event. There is no autonomous SBUS source yet.
 - Selecting HBlank before a supported GS mode is programmed, video gating, register holes and unsupported widths stop on the original MMIO instruction. Inspect `ps2.timers.reject` and `ps2.timers.rejected_mode` for details. Failed writes leave the addressed register unchanged.
 
+## Vector memory on the EE bus
+
+The [EE User’s Manual v6, sections 2.2.2 and 6.2](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) describes four banks visible to the EE. The [address decoder](core/address.omg) maps the physical window and its privileged KSEG0 and KSEG1 aliases to a single 40 KiB store in `console.vu_ram`. Preserve this array across run budgets. Successful ELF boot and EE reset clear it deterministically.
+
+| Physical address | Bank | Backing offset | Capacity |
+| --- | --- | --- | --- |
+| `0x11000000` | MicroMem0 | 0 | 4 KiB mirrored four times |
+| `0x11004000` | VU Mem0 | 4096 | 4 KiB mirrored four times |
+| `0x11008000` | MicroMem1 | 8192 | 16 KiB |
+| `0x1100C000` | VU Mem1 | 24576 | 16 KiB |
+
+The [EE bus](core/memory_map.omg) supports ordinary little-endian data transfers, masked stores and preflighted quadwords. EE instruction fetches fault. Both VUs are stopped in this profile. The board rejects access during processing on the corresponding VIF. For VU1 it also rejects access with an active or queued GIF packet. These conservative stops do not implement arbitration or wait timing. [Tests](tests/vu_memory_tests.omg) cover aliasing, separate banks, full-width lane order, split execution, reset and rejected transfers. There is no vector microprogram execution, VIF packet upload or VU-local instruction access to these banks yet.
+
 ## Vector interface control
 
 The [VIF register block](core/vif.omg) implements word access to STAT, ERR, MARK and write-only FBRST on both interfaces, including KSEG aliases. Writes can select the VIF1 FIFO direction, mask errors, update the mark, request a break or stop, cancel stalls and reset the interface. The interfaces have independent state in `console.vector`. With no command in flight, STOP takes effect immediately. The VIF1 direction bit records intent only. FIFO transfers, command processing, VU activity and interrupt generation are pending.
@@ -464,7 +477,7 @@ The [VIF register block](core/vif.omg) implements word access to STAT, ERR, MARK
 - The loader supports static little-endian ELF32 MIPS executables with up to 128 program headers. It uses virtual addresses, checks alignment and extent, and rejects unmapped addresses and dynamic linking. The strict inspection and RAM-only APIs reject overlapping initialized bytes. It coalesces entirely zero-filled ranges at the same physical base. Two successive read-write, non-executable loads in low RAM may share a zero-fill tail when their initialized destinations are adjacent, their file ranges are ordered and disjoint, and the second load fully covers the first tail. The loader omits the redundant clear. Each segment passes independent validation and counts toward the reported total. The PC must be word-aligned with an entire instruction in an executable file-backed segment.
 - Console boot also supports LOADFILE-style transfers for initialized RW or RWX segments in direct RAM with 16-byte-aligned file offsets and destinations. These copies need no page-offset match. The alignment field must still be zero or a power of two. Distinct sources may overlay the same destination if the entry instruction is unambiguous. The board validates every range first, clears zero-fill tails and copies in increasing file-offset order. Later transfers replace earlier bytes. These rules model the final RAM contents, omitting SIF traffic and transfer timing.
 - The [EE bus](core/memory_map.omg) shares the loader's [RAM map](core/address.omg) and handles aligned little-endian byte, halfword, word and doubleword transfers. It checks the entire backing range before writes. User access to kernel aliases faults. The scratchpad is a separate window at `0x70000000`.
-- The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board checks the entire 16-byte span in RAM, scratchpad or read-only ROM before transfer. A ROM store faults on its first lane. Full kernel services, full address translation and cache simulation, drawing, scanout and audio remain unimplemented. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
+- The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board checks the entire 16-byte span in RAM, VU memory, scratchpad or read-only ROM before transfer. A ROM store faults on its first lane. Full kernel services, full address translation and cache simulation, drawing, scanout and audio remain unimplemented. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
 
 ## Verification
 
