@@ -52,7 +52,21 @@ The [IOP CD/DVD port](core/iop/cdvd.omg) models byte transactions through the ph
 
 Unrecognized commands, unsupported parameter lengths, an empty result port, attempts to overwrite unread results, instruction fetches and wide transactions fault without changing controller state. [Tests](tests/cdvd_tests.omg) check the error and interrupt latches, parameter bounds, port direction and timing through a split R3000A guest execution.
 
-In a paired SCPH-39001 control run with only bit 6 set, firmware read NREADY 139,585 times by ten million EE ticks. With the initialized profile, SCPH-39001 reached a byte store of [OpenConfig](https://github.com/ps2dev/ps2sdk/blob/master/iop/cdvd/cdvdman/src/cdvdman.c#L8201-L8225) (`0x40`) to `0xBF402016` at IOP cycle 273,828. SCPH-10000 reached the same unsupported command at IOP cycle 273,479. Each probe recorded seven accepted CD/DVD transactions. Neither observation demonstrates a completed firmware boot.
+Without configuration backing, in a paired SCPH-39001 control run with only bit 6 set, firmware read NREADY 139,585 times by ten million EE ticks. With the initialized profile, SCPH-39001 reached a byte store of [OpenConfig](https://github.com/ps2dev/ps2sdk/blob/master/iop/cdvd/cdvdman/src/cdvdman.c#L8201-L8225) (`0x40`) to `0xBF402016` at IOP cycle 273,828. SCPH-10000 reached the same unsupported command at IOP cycle 273,479. Each probe recorded seven accepted CD/DVD transactions. Neither observation demonstrates a completed firmware boot.
+
+### Optional read-only configuration
+
+The [paired probe](../../apps/ps2_rom_probe/README.md) accepts an explicit `--nvm` path. It reads only three extents of the supplied 1,024-byte file. The [ROM directory](boot/romdir.omg) must provide one bounded ROMVER record of 14 or 16 bytes. The [layout selector](core/iop/config.omg) uses the leading four ASCII digits for 1.xx and 2.xx. Unsupported or ambiguous versions fail before execution. This follows the [ROMVER identification](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/ps2/BiosTools.cpp#L85-L115), [layout table](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/CDVD/CDVD_internal.h#L230-L247) and [bank limits](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/CDVD/CDVD.cpp#L296-L336) used by PCSX2.
+
+| Bank | 16-byte records | Before 1.70 | From 1.70 |
+|---|---:|---:|---:|
+| 0 | 4 | `0x280` | `0x270` |
+| 1 | 2 | `0x300` | `0x2B0` |
+| 2 | 7 | `0x200` | `0x200` |
+
+After reset, the host may populate `io_processor.drive.config.banks` with the 208 bytes in bank order and set `attached`. The [S-command sequence](https://github.com/ps2dev/ps2sdk/blob/master/iop/cdvd/cdvdman/src/cdvdman.c#L8201-L8269) starts by staging mode zero, bank and positive record count. OpenConfig (`0x40`) returns one zero status byte. Each ReadConfig (`0x41`) exposes the next 16 bytes in stored order, including the original checksum byte. The result cursor survives a pause after any byte. CloseConfig (`0x43`) ends the session and returns one zero byte. Overruns, writes, out-of-order commands and absent backing fault. No general NVM access or persistent writes are provided.
+
+With matching local inputs, SCPH-39001 and SCPH-70012 each completed 268 drive transactions before stopping at an IOP read of `0xBF803204`. SCPH-10000 stopped at a store to `0xBF8014A4` after 269 drive transactions. A detached SCPH-39001 repeat still stopped on OpenConfig. These are firmware initialization checkpoints.
 
 ### IOP scratchpad
 
