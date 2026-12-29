@@ -1,4 +1,12 @@
-# PlayStation 2 direct ELF execution
+# PlayStation 2 execution
+
+## EE reset
+
+The [ROM0 probe](../../apps/ps2_rom_probe/README.md) exercises an EE firmware reset independently of the direct ELF loader. Call `reset_ee(@mutable ps2)` and then `run_with_rom(@mutable ps2, ram, rom, budget)`. Supply fresh zeroed RAM for a cold boot. Keep the same RAM and immutable 4 MiB ROM across slices. The board allows short ROM backing for [synthetic tests](tests/rom_tests.omg) and faults on every unbacked access.
+
+The reset PC is `0xBFC00000`. ROM0 spans physical `0x1FC00000–0x1FFFFFFF` and the corresponding KSEG0 and KSEG1 aliases. Stores fault. Calls use no host clock, synthetic syscall services or file I/O. Reset does not run an IOP, initialize a disc or populate the separate direct-entry kernel.
+
+## Direct ELF entry
 
 The `nostalgia_console_ps2` package resolves the game executable named in a PS2 disc configuration and maps a validated executable into caller-owned Emotion Engine RAM. The caller supplies both files. No filesystem access or system clock is required.
 
@@ -86,7 +94,7 @@ The model uses the runner's logical ticks as EE cycles. BUSCLK, BUSCLK/16 and BU
 - The parser accepts the first line-leading `BOOT2` assignment with a case-insensitive key and `cdrom0:` or `cdrom:` device. It supports printable ASCII paths without whitespace or quotes up to 255 bytes, normalizes separators to `/`, and rejects dot components and empty internal components. It ignores PS1 `BOOT` directives.
 - The loader supports static little-endian ELF32 MIPS executables with up to 128 program headers. It uses virtual addresses, checks alignment and extent, and rejects unmapped addresses and dynamic linking. The loader rejects overlapping initialized bytes. It coalesces entirely zero-filled ranges at the same physical base. Two successive read-write, non-executable loads in low RAM may share a zero-fill tail when their initialized destinations are adjacent, their file ranges are ordered and disjoint, and the second load fully covers the first tail. The loader omits the redundant clear. Each segment passes independent validation and counts toward the reported total. The PC must be word-aligned with an entire instruction in an executable file-backed segment.
 - The [EE bus](core/memory_map.omg) shares the loader's [RAM map](core/address.omg) and handles aligned little-endian byte, halfword, word and doubleword transfers. It checks the entire backing range before writes. User access to kernel aliases faults. The scratchpad is a separate window at `0x70000000`.
-- The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board admits these operations only when the entire span fits in RAM or scratchpad. There is no BIOS, full kernel, TLB or cache simulation, graphics or audio. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
+- The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board checks the entire 16-byte span in RAM, scratchpad or read-only ROM before transfer. A ROM store faults on its first lane. Full kernel services, TLB and cache simulation, graphics and audio remain unimplemented. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
 
 ## Verification
 
