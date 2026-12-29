@@ -160,7 +160,7 @@ A successful load resets the CPU, counters and 16 KiB scratchpad. A rejected ima
 
 ### Unaligned doubleword stores
 
-The board opts into Silicon's masked stores for [SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) and [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101). The [EE memory map](core/memory_map.omg) checks access privileges and requires all eight bytes of the aligned span to be backed in RAM or scratchpad. It writes only enabled bytes. Handler copies into installation pages mark those same bytes as covered. ROM and MMIO reject the transfer without device reads or writes.
+The board opts into Silicon's masked stores for SWL, SWR, [SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) and [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101). The [EE memory map](core/memory_map.omg) checks access privileges and requires the aligned span to be fully backed in EE RAM or scratchpad. Word stores require four bytes and doubleword stores require eight. The IOP bridge does not support masked transfers. It writes only enabled bytes. Handler copies into installation pages mark those same bytes as covered. ROM and MMIO reject the transfer without device reads or writes.
 
 Each instruction commits independently. A fault on the second instruction leaves the first store in place. The report retains the effective address before alignment. The usual RAM and scratchpad snapshots include partially completed copies.
 
