@@ -36,9 +36,35 @@ interface.
 Unsupported accesses surface as bus faults for the caller to diagnose.
 Examples include byte transfers, instruction fetches, HV counters, Mode 4
 data, register numbers above 10 before Mode 5, register numbers above 23,
-128 KiB mode, interlace, DMA commands, unimplemented transfer codes,
+128 KiB mode, interlace, memory DMA, VRAM copy, unimplemented transfer codes,
 direction mismatches and VSRAM slots above 39. These stops mark emulator
 limits. They do not assert that physical hardware raises an exception.
+
+## VRAM fill
+
+Enable DMA and Mode 5 in register 1 and set register 23 bits 7–6 to 10.
+A VRAM write command with CD5 set arms a [fill](vram_fill.omg). The
+next data write stores a normal word and increments the address. The high
+byte then repeats at each subsequent address with bit 0 inverted. Register
+15 supplies the stride, including zero. The 16-bit length in registers
+19–20 counts these extra byte writes. Zero selects 65,536. Each byte
+decrements the length and advances the low source word in registers 21–22.
+
+Status bit 1 remains high from the command until completion. Status reads
+can observe progress. Other control accesses and competing data transfers
+stop explicitly. A checkpoint preserves the armed state, fill byte, count
+and partial byte time. Power clears those fields. CPU-only reset advances
+them with the same beam clock as normal execution.
+
+The [Genesis Software Manual](https://nemesis.hacking-cult.org/MegaDrive/Documentation/GenesisSoftwareManual.pdf#page=41)
+gives 15/166 bytes per H32 line and 17/204 per H40 line during active
+display and blanking respectively. Display off uses blanking rates. This
+model distributes transfers evenly across a scanline. Actual slot timing,
+FIFO latency and the phase of the initiating CPU bus write remain open.
+The byte lane and source increment follow the [ares DMA implementation](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/dma.cpp#L44-L59).
+The [ares control port](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/io.cpp#L147-L180)
+also supplies the pending status model. These details have no independent
+hardware measurement here.
 
 ## Verification and references
 
