@@ -70,6 +70,10 @@ This direct-entry model restricts registration to nonzero indices below 256 and 
 
 [PS2tek's EE timer timings](https://psi-rockin.github.io/ps2tek/#eetimers) give the nominal BUSCLK cycles per line. [PS2-native's reset observations](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.2-STATUS.md#L13-L27) and [timing profile](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.2-STATUS.md#L50-L66) provide a comparison point for the setup sequence and SINT hold. Phase restart, handling of CSR RESET and the absence of PLL settling delay are assumptions of this model.
 
+## Guest TLB service installation
+
+PS2SDK's [InitTLBFunctions](https://ps2dev.github.io/ps2sdk/tlbfunc_8c_source.html) and [entry table](https://ps2dev.github.io/ps2sdk/tlbsrc_8c_source.html) identify the copy destination, registration sequence and service lookup. The 4 KiB tracking granularity follows the existing alarm model. The guest provides every installed byte. The direct-entry test uses an independent two-instruction return routine to check publication, execution and invalidation.
+
 ## EE timers
 
 [PS2tek, EE timers](https://psi-rockin.github.io/ps2tek/#eetimers) describes the channels, clock sources, bit fields, SBUS capture and edge-triggered interrupts. The [PS2SDK EE registers](https://github.com/ps2dev/ps2sdk/blob/master/common/include/ee_regs.h#L207) use 32-bit accesses. The direct-entry initial compare value follows [PCSX2 counter initialization](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Counters.cpp#L160-L169). Its [event handling](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Counters.cpp#L640-L677) and [register writes](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Counters.cpp#L831-L890) provide comparison points for enable-dependent latches, phase and late targets. The EE-cycle interpretation of the instruction budget is an approximation specific to this runner.
