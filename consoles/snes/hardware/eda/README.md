@@ -1,13 +1,13 @@
-# Super Nintendo (`SHVC-CPU-01` / `SNS-001`) Send-to-Fab EDA, Mechanical CAD & Power Package
+# Nostalgia `SNS-001` (`SHVC-CPU-01`) Send-to-Fab EDA, Mechanical CAD & Power Package
 
-Standalone pure-Omega Fabrica manufacturing package inside `consoles/snes/hardware/eda/`, directly addressing the [Revisit with Fabrica manufacturing support](../README.md#revisit-with-fabrica-manufacturing-support) roadmap without disturbing the pinned legacy SDK digital benches in `SuperGameCom/physical/*.omg`.
+Standalone pure-Omega Fabrica manufacturing package inside `consoles/snes/hardware/eda/`, directly addressing the [Revisit with Fabrica manufacturing support](../README.md#revisit-with-fabrica-manufacturing-support) roadmap without disturbing the pinned legacy SDK digital benches in the sibling physical directory.
 
 ## Architecture & Module Map
 
 - [`build.omg`](build.omg) — Standalone package (`nostalgia_snes_hardware_eda`) depending only on `../../../Fabrica/source/{geometry,manufacturing,pcb,electrical}` and `{omega}`.
 - [`snes_pcb.omg`](snes_pcb.omg) — 4-layer `SHVC-CPU-01` motherboard, 2-layer `SHVC-1A0N` LoROM cartridge PCB, LCSC/MPN BOM metadata, 62-pin `verify_board_link` cross-board interconnect, Gerber X2 + Excellon verification, KiCad 8 lossless round-trip, and JLCPCB fab-pack ZIP export.
 - [`snes_cad.omg`](snes_cad.omg) — `SNS-001` console shell (`200 × 242 × 72 mm`) and `SNS-006` cartridge housing (`132 × 86 × 20 mm`) parametric CAD with FDM DFM verification, zero-protrusion checks, binary STL, Wavefront OBJ, and 6-part `.3mf` print-bed plate export.
-- [`snes_power.omg`](snes_power.omg) — `SNS-002` `10 V DC → fuse/1N4001 diode → LM7805 5.0 V` nodal power & thermal solver comparing Idle LoROM, Active Mode-7 LoROM, and Active Mode-7 + Super FX (`GSU-2`) workloads.
+- [`snes_power.omg`](snes_power.omg) — `SNS-002` `10 V DC → fuse/1N4001 diode → LM7805 5.0 V` nodal power & thermal solver comparing Idle LoROM, Active Mode-7 LoROM, and Active Mode-7 + `GSU-2` Coprocessor workloads.
 - [`eda_test.omg`](eda_test.omg) — Comprehensive `--compare-tests` suite proving every physical gate identically on both the Psi interpreter and native `macos_arm64`.
 
 ## Board Revisions, Stackups & Dimensions
@@ -36,9 +36,9 @@ Nodal simulation via `electrical::power_tree` (`SNS-002` `10.8 V` open-circuit, 
 |---|---|---|---|---|---|
 | Idle LoROM (`SHVC-1A0N`) | `630 mA` | `3.15 W` | `3.09 W` | `68.2 °C` (safe `< 125 °C`) | `225.6 °C` (fault) |
 | Active Mode-7 LoROM | `760 mA` | `3.80 W` | `3.72 W` | `77.1 °C` (safe `< 125 °C`) | `267.0 °C` (fault) |
-| Active Mode-7 + Super FX (`GSU-2`) | `980 mA` | `4.90 W` | `4.80 W` | `92.2 °C` (safe `< 125 °C`) | `337.1 °C` (fault) |
+| Active Mode-7 + `GSU-2` Coprocessor | `980 mA` | `4.90 W` | `4.80 W` | `92.2 °C` (safe `< 125 °C`) | `337.1 °C` (fault) |
 
-The `3.72–4.80 W` linear regulator loss quantitatively confirms why the stock `SHVC-CPU-01` bolts `VR1` (`7805`) to an aluminum chassis heatsink, while all console and Super FX ICs remain safely below `85 °C`.
+The `3.72–4.80 W` linear regulator loss quantitatively confirms why the stock `SHVC-CPU-01` bolts `VR1` (`7805`) to an aluminum chassis heatsink, while all console and `GSU-2` coprocessor ICs remain safely below `85 °C`.
 
 ## Build, Format & Verification Commands
 

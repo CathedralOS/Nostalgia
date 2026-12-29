@@ -4,9 +4,11 @@ Interactive pure-Omega Fabrica workbench composing `consoles/gba/core` (`nostalg
 
 ## Browser controls
 
-Open [the standalone page](../../../site/agb001.html) to start the built-in drawing cartridge. Drag the handheld to rotate it, right-drag to pan and scroll to zoom. Click **Reset view** or press **R** to restore the original angle. Use the fullscreen button in the top right to zoom into the LCD. Press **Esc** to return. The fullscreen controls reappear on pointer movement or a tap.
+Open [the standalone page](../../../site/agb001.html) to start the built-in drawing cartridge. Drag the handheld to rotate it, right-drag to pan and scroll to zoom. Click **Reset view** or press **Shift + R** to restore the original angle. Use the fullscreen button in the top right to zoom into the LCD. Press **Esc** to return. The fullscreen controls reappear on pointer movement or a tap.
 
 **Load ROM** and drag-and-drop both accept local `.gba` and `.zip` files. **Settings** holds volume, battery saves, gamepad status, key bindings and shell selection.
+
+Open **Settings → States and devices** for quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
 
 **Workbench** slides the tools into the current scene as the handheld separates into layers. The camera keeps your angle, pan and zoom. Search the component list (under **Parts** on small screens) or select a part on the model to see live values and actions. Select **Assemble** and **Bottom** to inspect the switch, headphone jack and volume wheel. PCB, Fit, Logic and Power share the emulator session. Power shows the live cartridge bus, waveforms and supply readings. **Console** reassembles the handheld in place. The transition respects the system’s reduced motion setting.
 

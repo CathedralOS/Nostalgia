@@ -40,18 +40,25 @@ R6 must be zero. The following R7 selectors operate on one outstanding request.
 | Selector | Behavior |
 | --- | --- |
 | 3 | Initialize the request server, clearing the request ID, status and drive-ready flag. |
-| 0 | Submit drive initialization (R4 = 24), GETTOC2 (19) or DMAREAD (17). Return a positive request ID in R0, or zero while busy. |
+| 0 | Submit drive initialization (R4 = 24), GETTOC2 (19), DMAREAD (17) or PIOREAD_STREAM_EX (39). Return a positive request ID in R0, or zero while busy. |
 | 2 | Run the server. A pending command needs caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag. GETTOC2 and DMAREAD report completion only after writing guest RAM. |
-| 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1) or complete (2). A matching completion is consumed once. |
+| 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1), complete (2) or streaming (3). A matching completion is consumed once. |
 | 4 | With a mounted table and data sector, write the modeled drive state (standby 2 or busy 0) and GD-ROM type (0x80) at R4. Return zero in R0. Available before server initialization. |
+| 11 | Set the PIO callback address from R4 and its argument from R5. An address of zero disables it. |
+| 12 | Queue a PIO transfer for request R4. R5 points to two words holding a virtual destination and byte count. |
+| 13 | Query the active PIO stream in R4 and write its remaining byte count at R5. |
 
-The four status words hold two error codes, user-sector bytes and ATA wait. The byte count is nonzero only for a matching completed DMAREAD. GETTOC2 and DMAREAD require a ready drive and a mounted [track table](core/gd_toc.omg) in `dc.services.toc`. Keep the mounted disc fixed during execution.
+The four status words hold two error codes, user-sector bytes and ATA wait. A matching DMAREAD reports bytes at completion. A matching PIO stream reports its cumulative bytes. GETTOC2 and both reads require a ready drive and a mounted [track table](core/gd_toc.omg) in `dc.services.toc`. Keep the mounted disc fixed during execution.
 
 For GETTOC2, R5 points to two little-endian words holding the area (0 low density or 1 high density) and output pointer. The server writes 408 bytes. The first 99 words retain the original track numbers, with unused slots filled with ones. Data and audio tracks use control 4 and 0 respectively, ADR 1 and a 24-bit absolute frame address. The final three words describe the first track, last track and exclusive lead-out of that area.
 
 For [DMAREAD](core/gd_read.omg), R5 points to four little-endian words holding the starting FAD, sector count, physical destination and test flag (must be zero). Submission reads the block through the SH-4 MMU and retains a copy. This profile accepts 1–8192 whole 2048-byte sectors within one data track, excluding padding and pregaps. The 32-byte-aligned Area 3 destination must fit in backed RAM without crossing a mirror. The server rechecks both ranges and copies the full payload without translating the physical destination. A short or absent window returns `Stop::NeedSectors`. Supply the range from `requested_sectors` and retry at the same PC. Until the copy succeeds the server leaves RAM, request, DMA byte count and Holly status unchanged.
 
-CPU-written outputs use the current SH-4 mapping for each aligned word. Missing media on a pending operation, invalid output, unimplemented calls or a modified marker leave the service unexecuted. The guest can retry at the same PC. A successful high-level DMAREAD sets Holly normal bit 14 synchronously. This models a completed transfer without synthesizing packet-register programming, an ATA interrupt, firmware timing or optical spin-up. Streaming reads, test reads and alternate sector sizes remain unsupported. [Service tests](tests/gd_service.omg) cover the installer, aliases, request replay, cross-page transfers, window refill, track boundaries and rejected calls.
+For [PIOREAD_STREAM_EX](core/gd_stream.omg), R5 points to the starting FAD, number of sectors and seek-ahead field (zero only). The entire range must fit in one data track. The first server call requires the initial sector and sets streaming status. Selector 12 accepts a nonempty byte range up to 1 MiB and within the remaining data. The server then needs every sector touched by the range. A missing window requests a refill before copying. Selectors 12 and 13 return zero on success or -1 for an inactive handle. The server reports processing during a queued copy. The final status check returns streaming once with the full count, followed by complete and then absent.
+
+PIO uses CPU addressing, including byte offsets inside a sector. A deliverable SH-4 write exception preserves the already written prefix and vectors into the guest with the service entry in SPC. RTE resumes at the first unprocessed byte. Once a transfer finishes, an installed callback runs as guest code with its argument in R4 and the caller's PR untouched. This tail call replaces the marker's ordinary return path. PIO does not post a DMA interrupt. [Stream tests](tests/gd_stream.omg) exercise short buffers, rejected requests, cross-sector copies, TLB refill by a guest handler, a guest callback and replay.
+
+Missing media, unimplemented calls or a modified marker leave the service unexecuted. A successful high-level DMAREAD sets Holly normal bit 14 synchronously. This models a completed transfer without synthesizing packet-register programming, an ATA interrupt, firmware timing or optical spin-up. Other streaming commands, test reads, aborts and alternate sector sizes remain unsupported. [Service tests](tests/gd_service.omg) cover the installer, aliases, request replay, cross-page transfers, window refill, track boundaries and rejected calls.
 
 ## Running and replay
 

@@ -1,6 +1,7 @@
 use core/intc.omg;
 use core/sif/sif.omg;
 use core/dmac.omg;
+use core/interrupts/delivery.omg;
 use core/sif/registers.omg as sif_regs;
 use {nostalgia_runtime_machines}/clocks.omg;
 use {silicon_core}/fault.omg;
@@ -146,9 +147,52 @@ public machine register(
     }
 }
 
-machine execute<'mem>(
+// Observe timer edges at this boundary even if an earlier budget split
+// did not already synchronize the board. Wait through an enabled INT0.
+machine poll_dma<'mem, 'io>(
     cpu: @mutable |r|::Cpu,
-    board: @mutable |mem|::Board<'mem>,
+    board: @mutable |mem|::Board<'mem, 'io>,
+    state: @mutable |kernel|::State,
+    tick: u64
+)
+    reaches none {
+    match {
+        !|delivery|::eligible(@$cpu, @board.dma) || board.ram.length < |guest|::RESERVED_END || board.ram.length < state.stack_top -> {},
+        _ -> {
+            let intc_enabled: bool8 = (cpu.cp0.status & 0x400u32) != 0u32;
+            match intc_enabled {
+                true -> {
+                    |timers|::sync(board.timers, tick);
+                    |intc|::observe(@mutable board.interrupts, @$board.timers);
+                },
+                false -> {}
+            };
+            match !intc_enabled || !|intc|::pending(@board.interrupts) {
+                true -> {
+                    |delivery|::enter(cpu, @mutable state.dma_frame, @mutable board.dma, @state.dma_queues);
+                    board.in_handler = state.dma_frame.id != 0u64;
+                },
+                false -> {}
+            }
+        }
+    }
+}
+
+machine service_call<'mem, 'io>(
+    cpu: @mutable |r|::Cpu,
+    board: @mutable |mem|::Board<'mem, 'io>,
+    state: @mutable |kernel|::State
+) -> u32
+    reaches none {
+    state.interrupts = board.interrupts;
+    let accepted: u32 = |kernel|::dispatch_devices(state, cpu, board.ram, @board.patches, @mutable board.sif.receive, @mutable board.dma, true);
+    board.interrupts = state.interrupts;
+    accepted
+}
+
+machine execute<'mem, 'io>(
+    cpu: @mutable |r|::Cpu,
+    board: @mutable |mem|::Board<'mem, 'io>,
     report: @mutable RunReport,
     state: @mutable |kernel|::State,
     enabled: bool8,
@@ -165,17 +209,22 @@ machine execute<'mem>(
             paused
         },
         _ -> {
-            let returning: bool8 = board.in_handler && cpu.in_slot && cpu.target == |guest|::RETURN_PC;
-            let step: |ee|::Step = |ee|::step_with_stores::<|mem|::Board<'mem>, |mem|::EeBus<'mem>, |mem|::EeStores<'mem>>(cpu, board, report.ticks, true);
+            match enabled && !board.in_handler && state.thread_ready && (board.dma.status & board.dma.mask) != 0u32 {
+                true -> poll_dma(cpu, board, state, report.ticks),
+                false -> {}
+            };
+            let returning: bool8 = state.frame.selector != 0u32 && cpu.in_slot && cpu.target == |guest|::RETURN_PC;
+            let dma_return: bool8 = state.dma_frame.id != 0u64 && cpu.in_slot && cpu.target == |delivery|::RETURN_PC;
+            let step: |ee|::Step = |ee|::step_with_stores::<|mem|::Board<'mem, 'io>, |mem|::EeBus<'mem, 'io>, |mem|::EeStores<'mem, 'io>>(
+                cpu,
+                board,
+                report.ticks,
+                true
+            );
             let request: bool8 = enabled && step.status == |ee|::Status::Exception && step.cause == 32u32 && step.opcode == 12u32 && !cpu.in_slot;
             let blocked: u64 = state.threads.waiting.count;
             let service: u32 = match request {
-                true -> {
-                    state.interrupts = board.interrupts;
-                    let accepted: u32 = |kernel|::dispatch_devices(state, cpu, board.ram, @board.patches, @mutable board.sif.receive, true);
-                    board.interrupts = state.interrupts;
-                    accepted
-                },
+                true -> service_call(cpu, board, state),
                 false -> 0u32
             };
             let completed: u32 = match {
@@ -183,7 +232,11 @@ machine execute<'mem>(
                 service != 0u32 && state.frame.selector == 0u32 && state.threads.waiting.count <= blocked -> service,
                 _ -> 0u32
             };
-            board.in_handler = state.frame.selector != 0u32;
+            match dma_return && step.status == |ee|::Status::Retired && !cpu.in_slot && cpu.pc == |delivery|::RETURN_PC {
+                true -> |delivery|::leave(cpu, @mutable state.dma_frame, @state.dma_queues),
+                false -> {}
+            };
+            board.in_handler = state.frame.selector != 0u32 || state.dma_frame.id != 0u64;
             match completed != 0u32 {
                 true -> {
                     report.last_service = completed;
@@ -241,17 +294,19 @@ machine execute<'mem>(
     }
 }
 
-machine run_mode<'mem>(
+machine run_mode<'mem, 'io>(
     console: @'mem mutable Ps2Console,
     ram: @'mem mutable [u8],
     budget: u64,
     enabled: bool8,
-    rom: @'mem [u8]
+    rom: @'mem [u8],
+    iop: @'io mutable [u8]
 ) -> RunReport
     reaches none {
-    mutable board: |mem|::Board<'mem> = |mem|::Board {
+    mutable board: |mem|::Board<'mem, 'io> = |mem|::Board {
         ram: ram,
-        in_handler: console.state.frame.selector != 0u32,
+        iop: iop,
+        in_handler: console.state.frame.selector != 0u32 || console.state.dma_frame.id != 0u64,
         kernel_bytes: console.kernel_bytes,
         patches: console.patches,
         interrupts: console.state.interrupts,
@@ -286,7 +341,8 @@ public machine run<'mem>(
     budget: u64
 ) -> RunReport
     reaches none {
-    run_mode(console, ram, budget, false, "")
+    mutable detached: [u8; 1];
+    run_mode(console, ram, budget, false, "", @mutable detached[..0])
 }
 
 public machine run_with_kernel<'mem>(
@@ -295,7 +351,8 @@ public machine run_with_kernel<'mem>(
     budget: u64
 ) -> RunReport
     reaches none {
-    run_mode(console, ram, budget, true, "")
+    mutable detached: [u8; 1];
+    run_mode(console, ram, budget, true, "", @mutable detached[..0])
 }
 
 // Reset leaves external RAM ownership with the caller. Keep this path
@@ -319,5 +376,19 @@ public machine run_with_rom<'mem>(
     budget: u64
 ) -> RunReport
     reaches none {
-    run_mode(console, ram, budget, false, rom)
+    mutable detached: [u8; 1];
+    run_mode(console, ram, budget, false, rom, @mutable detached[..0])
+}
+
+// Caller owns all three memories and keeps their contents across slices.
+// This entry runs the EE only. No IOP instruction or reply is synthesized.
+public machine run_with_iop_ram<'mem, 'io>(
+    console: @'mem mutable Ps2Console,
+    ram: @'mem mutable [u8],
+    rom: @'mem [u8],
+    iop: @'io mutable [u8],
+    budget: u64
+) -> RunReport
+    reaches none {
+    run_mode(console, ram, budget, false, rom, iop)
 }

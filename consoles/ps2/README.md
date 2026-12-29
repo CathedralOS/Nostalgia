@@ -6,6 +6,10 @@ The [ROM0 probe](../../apps/ps2_rom_probe/README.md) exercises an EE firmware re
 
 The reset PC is `0xBFC00000`. ROM0 spans physical `0x1FC00000–0x1FFFFFFF` and the corresponding KSEG0 and KSEG1 aliases. Stores fault. Calls use no host clock, synthetic syscall services or file I/O. Reset does not run an IOP, initialize a disc or populate the separate direct-entry kernel.
 
+For an EE reset with the shared IOP RAM window attached, use `run_with_iop_ram(@mutable ps2, ram, rom, iop, budget)`. Supply separate zeroed 32 MiB EE RAM and 2 MiB IOP RAM and preserve both across calls. [The EE memory map](https://psi-rockin.github.io/ps2tek/#memorymap) exposes the IOP bytes at `0x1C000000–0x1C1FFFFF`. KSEG0 and KSEG1 aliases begin at `0x9C000000` and `0xBC000000` and require kernel access. The current bridge supports aligned 8-, 16- and 32-bit data transfers only. EE fetches from that window, wide transfers, unbacked bytes, and accesses with the bridge detached fault. The original `run_with_rom` leaves the bridge detached. No IOP boot data is prefilled.
+
+With the window detached, an SCPH-39001 ROM0 reset stopped at a word read from `0xBC0003F0` after 6,297,658 EE instructions. Attaching zeroed IOP RAM reached the ten-million-instruction budget at `0x9FC42944` with 68 serial bytes sent. This establishes access to the mapped word. The IOP had not executed any instructions.
+
 ## Reset I/O and EE serial output
 
 The byte at physical `0x1F803204` and its KSEG0/KSEG1 aliases identifies an attached TOOL board. This retail profile assumes an absent board returns `0xFF` on a pulled-high bus. The exact byte on retail hardware is unverified. Wider loads, stores, instruction fetches and neighboring addresses remain unmapped. The IOP itself does not run.
@@ -35,10 +39,12 @@ The [memory controller](core/mch.omg) models selected 32-bit registers under phy
 
 - `0x1000F500` accepts the observed cold-start words 1 and `0xFFFFFFFF`. It records the word only. Its meaning is unknown. Reads and other values fault.
 - `D_ENABLER` at `0x1000F520` reports `0x1201` as a fixed reset profile across all input images. No board revision is inferred from a ROM filename. Writes to `D_ENABLEW` are unimplemented.
-- `F400`, `F420`, `F450`, `F460`, `F480`, `F490`, `F4A0` and `F4C0` retain written values for readback. Only `F400` permits a read before its first write, returning zero. `F480` also permits a low halfword read. These latches have no modeled timing or calibration effects. `F410` accepts zero initialization and readback only. Starting its undocumented operation faults.
+- `F400`, `F420`, `F450`, `F460`, `F480`, `F490`, `F4A0` and `F4C0` retain written values for readback. Only `F400` permits a read before its first write, returning zero. `F480` also permits a low halfword read. These latches have no modeled timing or calibration effects. `F410` latches ordinary control words with bit 31 clear. Writing `0x80000000` starts an independent 4,719-tick busy interval. Reads during this interval report bit 31 set, then return zero. Writes while busy and other words with bit 31 set fault. The duration is a functional assumption.
 - `MCH_RICM` at `0x1000F430` starts serial transactions with bit 31 set and reports that bit as busy. `MCH_DRD` at `0x1000F440` supplies the low 16 data bits for writes and receives serial read results. The previous register contents remain visible until the operation completes. Writes to either serial port while busy fault.
 
 The [two-device RDRAM chain](core/rdram.omg) models serial pin initialization, SETR, CLRR, SETF and register transactions. A broadcast INIT write can turn off both serial repeaters. Assigning a new serial ID to the first visible device at ID 31 and enabling its repeater exposes the next device. With both assigned, an INIT read at ID 31 returns zero. Repeated reads of the data port never advance enumeration. Configuration registers 0x23 and 0x24 identify the selected profile. The independently writable DEVID and a subset of timing and test registers retain their programmed fields. Undefined reads, invalid fields, ambiguous responses and unsupported commands fault.
+
+CCA and CCB (`0x43`, `0x44`) retain seven current bits and one asymmetry bit each. Both clear on SETR or serial initialization. TEST34 and TEST78 (`0x22`, `0x4E`) are opaque 16-bit latches that clear on serial initialization and survive SETR. The [register sources](PROVENANCE.md#rdram-and-reset-profile) describe the limits of this approximation.
 
 Power-state exit timing registers retain their values per device. NAPX (`0x45`) accepts two nonzero five-bit phases in serial clocks with DQS set in bit 10. PDNXA (`0x46`) accepts 1–31 units of 64 serial clocks. PDNXB (`0x47`) accepts 1–7 units of 256 serial clocks. Bits outside those fields fault. A broadcast updates only the devices reachable at the start of the transaction. Reads require one selected device and a programmed value. These settings do not yet control a sleep or wake transition.
 
@@ -48,7 +54,9 @@ The functional model budgets one microsecond per serial clock. A 16-clock contro
 
 [Controller tests](tests/mch_tests.omg) verify device numbering, delayed data publication, register bounds, reset spacing, tick wraparound and replay through an in-flight operation. Earlier ROM0 checks with Silicon `47c7fdd` observed both accepted F500 values. Five of six images reached an unmapped byte read at `0xBF803204`, and one stopped on an unsupported instruction. These runs did not reach the serial registers.
 
-With Silicon `6b766ef`, a ten-million-instruction reset probe and an instrumented copy confirmed the next serial writes at `0xB000F430`. SCPH-50009 stopped after 5,683,652 instructions on TEST78 (`0x804E0060`, data 4). SCPH-10000 stopped after 4,706,317 instructions on current control A (`0x80430060`, data `0x40`). Both are unsupported writes.
+With Silicon `6b766ef`, a ten-million-instruction reset probe and an instrumented copy confirmed the next serial writes at `0xB000F430`. SCPH-50009 stopped after 5,683,652 instructions on TEST78 (`0x804E0060`, data 4). SCPH-10000 stopped after 4,706,317 instructions on current control A (`0x80430060`, data `0x40`). Both writes stopped the earlier model.
+
+With Silicon `caa1140` and the current and test registers above, all 20 local ROM0 images passed those earlier writes in two identical cold-start sweeps. At ten million instructions, 17 had stopped at an unmapped read of `0xBC0003F0`. SCPH-10000, SCPH-30000 and SCPH-30003 reached the budget. An instrumented local build with a thirty-million limit reached the same unsupported opcode `0xBF470000` at `0xBFC008E0` on those three images after 24,189,044 to 25,337,405 instructions. This covers early initialization only. The stock probe retains its ten-million limit.
 
 ## Direct ELF entry
 
@@ -130,7 +138,7 @@ The [scheduler](core/scheduler.omg) supports positive user-mode calls after thre
 
 A new child receives a [guest frame](core/thread_context.omg) at stack top minus `0x2A0`. Its initial SP and FP equal top minus `0x20`. GP comes from the descriptor and RA from the root supplied to `SetupThread`. A yielding thread saves its register frame at SP minus `0x2A0` and resumes after the syscall. CP0, the shared heap, memory and hardware clocks remain global. Switches add no time beyond the ordinary service charge.
 
-The model checks guest backing, alignment, physical alias overlap between live stacks, entry and resume addresses, and the incoming SP before committing a switch. Seeded sessions exclude the reserved first MiB. Repeating `SetupThread` requires the main thread with no ready or waiting peers. Privileged scheduling and interrupt dispatch remain unsupported. [Scheduler tests](tests/scheduler_tests.omg) cover guest return through the root, mid-delay-slot replay, ready order, stack images, restart, cleanup and atomic rejection.
+The model checks guest backing, alignment, physical alias overlap between live stacks, entry and resume addresses, and the incoming SP before committing a switch. Seeded sessions exclude the reserved first MiB. Repeating `SetupThread` requires the main thread with no ready or waiting peers. Privileged scheduling remains unsupported. [Scheduler tests](tests/scheduler_tests.omg) cover guest return through the root, mid-delay-slot replay, ready order, stack images, restart, cleanup and atomic rejection.
 
 ### Semaphores
 
@@ -179,7 +187,7 @@ SetSyscall also accepts `0x12C` to record the INTC 12 interrupt vector, mirrorin
 
 The [interrupt controller](core/intc.omg) models the fifteen [EE interrupt sources](https://psi-rockin.github.io/ps2tek/#eeinterrupts). Aligned 32-bit accesses use `0x1000F000` for STAT and `0x1000F010` for MASK, or their supervisor aliases. A one in STAT acknowledges that source. A one in MASK toggles the corresponding enable. Timer 0 through timer 3 feed bits 9 through 12. Status latches independently of the mask. Clearing a timer's mode flag and acknowledging STAT are separate operations. The counters and remembered edges survive budget boundaries.
 
-After thread setup, the [direct-entry queues](core/intc_handlers.omg) support [AddIntcHandler and RemoveIntcHandler](https://ps2dev.github.io/ps2sdk/kernel_8h_source.html) (`0x10`, `0x11`). A shared pool of 32 entries assigns the lowest available positive ID. This capacity and ID policy are local choices. Zero inserts at the front, minus one appends, and another ID inserts before that handler on the same cause. The model records the callback, argument, flag and global pointer. It accepts only aligned entries in backed user RAM above the reserved MiB. Failure returns minus one. Removal returns zero on success.
+After thread setup, the [direct-entry queues](core/interrupts/interrupts.omg) support [AddIntcHandler and RemoveIntcHandler](https://ps2dev.github.io/ps2sdk/kernel_8h_source.html) (`0x10`, `0x11`). A shared pool of 32 entries assigns the lowest available positive ID. This capacity and ID policy are local choices. Zero inserts at the front, minus one appends, and another ID inserts before that handler on the same cause. The model records the callback, argument, flag and global pointer. It accepts only aligned entries in backed user RAM above the reserved MiB. Failure returns minus one. Removal returns zero on success.
 
 Enable and disable use [selectors](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) `0x14` and `0x15`, plus interrupt forms `-0x1A` and `-0x1B`. They change the same mask visible through MMIO and return one only on a change. Unsupported mask indices preserve the syscall exception. The [controller tests](tests/intc_tests.omg) cover the edge latch, MMIO, handler ordering, removal and mask changes. Only timer sources are wired. Pending status does not yet drive COP0, enter an exception or execute queued callbacks.
 
@@ -190,6 +198,16 @@ The [DMA interrupt controller](core/dmac.omg) accepts aligned 32-bit accesses to
 Bits 0–9 record channel ends, bit 13 a stall, bit 14 an empty MFIFO and bit 15 a DMA bus error. Writing one clears a flag. Ones in bits 16–25, 29 and 30 toggle the corresponding enables. Reserved bits read zero and ignore writes. The two operations can share one write.
 
 `channel_end`, `stall` and `mfifo_empty` accept explicit device events. A channel bus error sets both its channel flag and bit 15. `pending` reports the INT1 level independently of INTC. A latched enabled source or a bus error asserts the line. CPU bus faults never generate DMA events. [Tests](tests/dmac_tests.omg) inject events and execute guest loads and stores across split budgets. SIF transfers signal channels 5 and 6. COP0 interrupt delivery remains unimplemented.
+
+### Direct-entry DMAC handlers
+
+After SetupThread, `AddDmacHandler` (0x12) and `RemoveDmacHandler` (0x13) use a separate 32-entry queue pool. Registration checks user RAM and ordering as for INTC. Removal returns the remaining number for the cause. Invalid registrations or removals return minus one. Channels 0–9, stall (13) and empty (14) share the exact enables exposed by D_STAT. `_EnableDmac` and `_DisableDmac` (0x16 and 0x17, interrupt forms −0x1C and −0x1D) return one on change and zero otherwise. Invalid mask requests preserve the syscall exception. None of these calls clear a pending event.
+
+Only `run_with_kernel` delivers [guest DMA callbacks](core/interrupts/delivery.omg). Delivery requires a user-mode thread, Status.IE, EIE and IM1 set, EXL and ERL clear, and a masked-in pending cause. The runner waits through delay slots and existing kernel frames. It defers on BUSERR, competing enabled INTC requests and a missing handler for the highest numbered pending cause. It acknowledges only the selected flag before the first callback. A new event on that channel remains latched. Direct entry leaves the guest's interrupt enables alone.
+
+The local callback profile suspends the thread's registers, uses the same reserved stack as a syscall handler, sets EXL and supplies the cause in a0, saved argument in a1 and saved gp. Return through the local marker `0x800F7FE0` takes effect after a successful delay instruction. A negative signed 32-bit v0 ends the chain early. The thread resumes with its original Status and registers. CPU-wide clock and TLB changes and guest RAM survive. Save `console.state.dma_frame` alongside the device and kernel state. Actual callback instructions consume the normal budget. Entry and exit add no firmware cycle cost.
+
+Interrupt-form DMAC mask operations, idle SIF0 rearm and iSignalSema without a waiter can run inside the callback. Unsupported or overridden services stop at the syscall. Raw execution of an active callback returns KernelRequired. INTC callbacks, nested interrupts, scheduling on interrupt return, the extended third argument of AddDmacHandler2 and BIOS exception vector execution are outside this profile. [DMA handler tests](tests/dma_handler_tests.omg) cover a real SIF0 transfer from a synthetic producer, chain cancellation, split execution, status gates and precise faults.
 
 ### SIF DMA
 
@@ -211,7 +229,7 @@ In the optional kernel, `sceSifSetDChain` (0x78) and its interrupt form (-0x78) 
 
 A branch to the synthetic return address `0x800F7FF0` completes the call only after its delay instruction retires. The trampoline restores the saved caller state, leaves the guest's other register changes including `v0` intact, and resumes at the instruction following the syscall. No synthetic instruction retires. Faults and budget stops preserve the pending frame in `state.frame`. Save it with the rest of the console and RAM for replay. Resuming a paused handler with raw `run` returns `KernelRequired` without latching or advancing. Continue with `run_with_kernel`.
 
-Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. Guest handlers cannot reschedule. There is no BIOS exception frame, interrupt dispatch or implementation of firmware-resident functions.
+Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. Guest handlers cannot reschedule. There is no BIOS exception frame or implementation of firmware-resident functions.
 
 ## GS timing setup
 

@@ -1,6 +1,6 @@
 # PS2 ROM0 reset probe
 
-Start the Emotion Engine at its reset vector using a supplied local firmware file and zeroed RAM. The probe only opens the named file for reading. It makes no changes to sidecar files or nonvolatile memory.
+Start the Emotion Engine at its reset vector using a supplied local firmware file, 32 MiB of zeroed EE RAM and a separate 2 MiB of zeroed IOP RAM. The probe only opens the named file for reading. It makes no changes to sidecar files or nonvolatile memory.
 
 ```sh
 omega build --offline --compare-tests --build-dir build/ps2-rom apps/ps2_rom_probe/build.omg

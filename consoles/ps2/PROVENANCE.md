@@ -22,6 +22,10 @@ The [PS2SDK IOP register header](https://github.com/ps2dev/ps2sdk/blob/master/co
 
 The [Direct RDRAM datasheet, InitDev](https://retrocdn.net/images/6/68/Direct_RDRAM_datasheet.pdf#page=28) describes assignment through repeaters. [Elpida's later serial packet and register tables](https://datasheet.octopart.com/EDR2518ABSE-8C-E-Elpida-datasheet-182244612.pdf#page=34) give the packet lengths and reset sequence. These describe related parts. We use a five-bit ID and the later CLRR encoding. [The PS2-native serial notes](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.3-STATUS.md) and [observed boot sequence](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.5-STATUS.md) cross-check EE field placement, latch accesses and the hypothesis that broadcast SOP 0xE configures the SIO pins. The [Intel controller datasheet](https://dtsheet.com/doc/657107/intel-298020-002) describes this pin setup separately from device reset. The EE opcode mapping, control latches, timing, preservation of programmed fields across SETR, and zero result for a missing INIT/31 target are compatibility assumptions pending hardware verification.
 
+[Elpida EDR2518ABSE](https://datasheet.octopart.com/EDR2518ABSE-8C-E-Elpida-datasheet-182244612.pdf#page=42) describes the seven-bit current fields and asymmetry bits. Pages 34, 38–39, 41 and 46 distinguish SIO reset from SETR/CLRR and identify TEST34 and TEST78 as 16-bit test registers. This related part cautions against writes to TEST78 after reset. Local ROM0 traces nevertheless issue an explicit TEST78 broadcast with data 4 followed by TEST34 with data 64. Storing the values for readback is a compatibility assumption. The model does not infer what test modes the PS2 parts enter.
+
+[The PS2-native F410 boot observations](https://github.com/fabegalo/ps2-native/blob/main/docs/M2.5-STATUS.md) and a local SCPH-10000 trace show the same start word. We use a separate 16-SCK busy interval as in that report. The actual operation, hardware duration and possible interaction with serial packets remain unknown.
+
 ## Direct-entry startup model
 
 [PS2SDK startup code](https://ps2dev.github.io/ps2sdk/ee_2startup_2src_2crt0_8c_source.html) shows the argument registers, the guest move into `sp` and the call to `SetupHeap`. Its [linker defaults](https://github.com/ps2dev/ps2sdk/blob/master/ee/startup/src/linkfile) use -1 for the automatic stack address and heap size. The [EE syscall table](https://www.psdevwiki.com/ps2/EE_Syscalls) identifies selectors 0x3C through 0x3E.
@@ -50,7 +54,7 @@ The [PS2SDK kernel header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kerne
 
 Return IDs, error values and the status fields written generally follow [Play! semaphore services](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L2522-L2691). The behavior of signals past `max_count` agrees with [PS2 developer observations](https://www.psx-place.com/threads/newlib-porting-challenges.26821/page-2). First-free allocation, rejection of invalid initial counts and the signed overflow guard are explicit model choices.
 
-[Play! waiter handling](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1121-L1212) informs FIFO selection and updating saved return values on release or cancellation. For `iSignalSema` the model follows [PS2tek](https://israpps.github.io/ps2tek/PS2/BIOS/EE_Syscalls.html) on deferred rescheduling and the −2 wake result. [PS2SDK](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L211-L230) defines wait type 2 and the wait ID field. Deferring interrupt-form deletion and leaving a wait stopped without a runnable peer are profile choices. Interrupt delivery and suspended waiters remain unimplemented.
+[Play! waiter handling](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1121-L1212) informs FIFO selection and updating saved return values on release or cancellation. For `iSignalSema` the model follows [PS2tek](https://israpps.github.io/ps2tek/PS2/BIOS/EE_Syscalls.html) on deferred rescheduling and the −2 wake result. [PS2SDK](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h#L211-L230) defines wait type 2 and the wait ID field. Deferring interrupt-form deletion and leaving a wait stopped without a runnable peer are profile choices. Releasing suspended waiters during guest DMA callbacks remains unimplemented.
 
 ## Guest syscall registration
 
@@ -77,6 +81,12 @@ PS2SDK's [InitTLBFunctions](https://ps2dev.github.io/ps2sdk/tlbfunc_8c_source.ht
 ## DMAC interrupt status
 
 The [EE User's Manual, DMAC interrupt conditions and D_STAT](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) specifies the paired channel and BUSERR flags, write-one semantics and INT1 equation. [PS2tek register fields](https://israpps.github.io/ps2tek/PS2/DMAC/IO.html) and [interrupt behavior](https://israpps.github.io/ps2tek/PS2/DMAC/Interrupts.html) confirm that BUSERR has no mask. [PS2SDK register addresses](https://ps2dev.github.io/ps2sdk/ee__regs_8h.html) identify D_STAT and the separate D5_CHCR.
+
+## Direct-entry DMAC callback model
+
+[PS2tek's kernel table](https://psi-rockin.github.io/ps2tek/#eekernel), [PS2SDK selectors](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h) and [handler declarations](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/kernel.h) describe calls, arguments and causes. [Hardware test programs](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/kernel/ee/interrupt/dmac_order.cpp) and their [recorded output](https://github.com/unknownbrackets/ps2autotests/blob/master/tests/kernel/ee/interrupt/dmac_order.expected) establish front, tail and relative insertion, removal and cancellation by a negative return. [PS2SDK SIF command processing](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/src/sifcmd.c) shows the interrupt-form receive rearm.
+
+[PS2tek's Status description](https://psi-rockin.github.io/ps2tek/#eecop0) supplies the CPU gates. [Play! dispatch](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L716-L800), [removal](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1848-L1873) and [mask calls](https://github.com/jpd002/Play-/blob/master/Source/ee/PS2OS.cpp#L1911-L1945) inform descending cause order, acknowledgement before entry, saved argument and gp, remaining-count result and return-on-change. Deferring unhandled requests, the fixed pool, stack reservation and return marker are local choices. No firmware exception frame is built.
 
 ## SIF DMA
 

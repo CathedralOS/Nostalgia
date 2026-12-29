@@ -1,0 +1,818 @@
+// Pure-Omega Clean-Room HLE SWI Fast-Paths (`reaches none`).
+//
+// Accelerates hot GBA BIOS Software Interrupts (`Div`, `DivArm`, `Sqrt`,
+// `CpuSet`, `CpuFastSet`, `LZ77UnCompWram`, `LZ77UnCompVram`) ONLY when
+// running our own clean-room BIOS (identified by `CLEANROOM_BIOS_MAGIC` at
+// `0x3FFC`). Never intercepts a user-supplied real `gba_bios.bin` or custom
+// test BIOS, and transparently falls back to the ARMv4T clean-room BIOS code
+// on any unusual CPU mode, MMIO/EEPROM address, or edge case.
+
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_core}/bus.omg;
+use bus/memory_map.omg;
+use ppu/ppu.omg;
+
+public const CLEANROOM_BIOS_MAGIC: u32 = 0x4E53_4249u32;
+const POST_SWI_BIOS_LATCH: u32 = 0xE3A0_2004u32;
+
+data Lz77State [copy] {
+    src: u32;
+    dst: u32;
+    remaining: u32;
+    flags: u8;
+    bits_left: u8;
+    has_pending_lo: bool8;
+    pending_lo: u8;
+}
+
+public machine is_cleanroom_bios(
+    bios: @[u8]
+) -> bool8
+    reaches none
+{
+    transition bios.length >= 0x4000u64 {
+        false -> false,
+        true -> check_magic(bios)
+    }
+
+    machine check_magic(
+        bios: @[u8]
+    ) -> bool8
+        requires bios.length >= 0x4000u64
+        reaches none
+    {
+        let w: u32 = (bios[0x3FFCu64] as u32) | ((bios[0x3FFDu64] as u32) << 8u32) | ((bios[0x3FFEu64] as u32) << 16u32) | ((bios[0x3FFFu64] as u32) << 24u32);
+        w == CLEANROOM_BIOS_MAGIC
+    }
+}
+
+public machine try_hle_cleanroom_swi<'mem>(
+    cpu: @mutable |arm_regs|::ArmCoreState,
+    bus: @mutable |memory_map|::GbaBus<'mem>,
+    swi_num: u32,
+    next_pc: u32,
+    fetch_cycles: u32,
+    horizon: u64
+) -> bool8
+    reaches none
+{
+    let mode: u32 = cpu.cpsr & |arm_regs|::CPSR_MODE_MASK;
+    let normal_mode: bool8 = (mode == |arm_regs|::MODE_SYSTEM) || (mode == |arm_regs|::MODE_USER);
+    let eligible: bool8 = normal_mode && is_cleanroom_bios(bus.memory.bios);
+    transition eligible {
+        false -> false,
+        true -> dispatch_swi(cpu, bus, swi_num, next_pc, fetch_cycles, horizon)
+    }
+
+    machine dispatch_swi(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        swi_num: u32,
+        next_pc: u32,
+        fetch_cycles: u32,
+        horizon: u64
+    ) -> bool8
+        reaches none
+    {
+        let budget: u64 = match horizon > cpu.total_cycles {
+            true -> horizon - cpu.total_cycles,
+            false -> 0u64
+        };
+        transition swi_num {
+            0x06u32 -> hle_div(cpu, bus, false, next_pc, fetch_cycles),
+            0x07u32 -> hle_div(cpu, bus, true, next_pc, fetch_cycles),
+            0x08u32 -> hle_sqrt(cpu, bus, next_pc, fetch_cycles),
+            0x0Bu32 -> hle_cpu_set(cpu, bus, next_pc, fetch_cycles, budget),
+            0x0Cu32 -> hle_cpu_fast_set(cpu, bus, next_pc, fetch_cycles, budget),
+            0x11u32 -> hle_lz77(cpu, bus, false, next_pc, fetch_cycles, budget),
+            0x12u32 -> hle_lz77(cpu, bus, true, next_pc, fetch_cycles, budget),
+            _ -> false
+        }
+    }
+
+    machine finish_swi(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        next_pc: u32,
+        fetch_cycles: u32,
+        swi_cycles: u64
+    ) -> bool8
+        reaches none
+    {
+        cpu.gpr[15u64] = next_pc;
+        cpu.pipeline_flushed = true;
+        cpu.total_cycles = (cpu.total_cycles +% (fetch_cycles as u64)) +% swi_cycles;
+        bus.board.bios_latch = POST_SWI_BIOS_LATCH;
+        true
+    }
+
+    // SWI 0x06 (Div) / 0x07 (DivArm): exact signed 32-bit division.
+    // R0 = quot, R1 = rem (same sign as numerator), R3 = |quot|.
+    machine hle_div(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        swapped: bool8,
+        next_pc: u32,
+        fetch_cycles: u32
+    ) -> bool8
+        reaches none
+    {
+        let raw_num: u32 = match swapped {
+            true -> cpu.gpr[1u64],
+            false -> cpu.gpr[0u64]
+        };
+        let raw_den: u32 = match swapped {
+            true -> cpu.gpr[0u64],
+            false -> cpu.gpr[1u64]
+        };
+        let edge_case: bool8 = (raw_den == 0u32) || ((raw_num == 0x8000_0000u32) && (raw_den == 0xFFFF_FFFFu32));
+        transition edge_case {
+            true -> false,
+            false -> compute_div(cpu, bus, raw_num, raw_den, next_pc, fetch_cycles)
+        }
+    }
+
+    machine compute_div(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        raw_num: u32,
+        raw_den: u32,
+        next_pc: u32,
+        fetch_cycles: u32
+    ) -> bool8
+        requires raw_den != 0u32
+        reaches none
+    {
+        let num_neg: bool8 = (raw_num & 0x8000_0000u32) != 0u32;
+        let den_neg: bool8 = (raw_den & 0x8000_0000u32) != 0u32;
+        let abs_num: u32 = match num_neg {
+            true -> 0u32 -% raw_num,
+            false -> raw_num
+        };
+        let abs_den: u32 = match den_neg {
+            true -> 0u32 -% raw_den,
+            false -> raw_den
+        };
+        apply_div(cpu, bus, abs_num, abs_den, num_neg, den_neg, next_pc, fetch_cycles)
+    }
+
+    machine apply_div(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        abs_num: u32,
+        abs_den: u32,
+        num_neg: bool8,
+        den_neg: bool8,
+        next_pc: u32,
+        fetch_cycles: u32
+    ) -> bool8
+        requires abs_den != 0u32
+        reaches none
+    {
+        let q_abs: u32 = abs_num / abs_den;
+        let r_abs: u32 = abs_num % abs_den;
+        let q_signed: u32 = match num_neg != den_neg {
+            true -> 0u32 -% q_abs,
+            false -> q_abs
+        };
+        let r_signed: u32 = match num_neg {
+            true -> 0u32 -% r_abs,
+            false -> r_abs
+        };
+        cpu.gpr[0u64] = q_signed;
+        cpu.gpr[1u64] = r_signed;
+        cpu.gpr[3u64] = q_abs;
+        finish_swi(cpu, bus, next_pc, fetch_cycles, 72u64)
+    }
+
+    // SWI 0x08 (Sqrt): exact unsigned 32-bit integer square root.
+    machine hle_sqrt(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        next_pc: u32,
+        fetch_cycles: u32
+    ) -> bool8
+        reaches none
+    {
+        let x: u32 = cpu.gpr[0u64];
+        let root: u32 = isqrt_step(x, 0u32, 0x4000_0000u32, 16u32);
+        cpu.gpr[0u64] = root;
+        finish_swi(cpu, bus, next_pc, fetch_cycles, 60u64)
+    }
+
+    machine isqrt_step(
+        rem: u32,
+        res: u32,
+        bit: u32,
+        iters: u32
+    ) -> u32
+        terminates by iters
+        reaches none
+    {
+        transition iters == 0u32 {
+            true -> res,
+            false -> isqrt_one(rem, res, bit, iters - 1u32)
+        }
+    }
+
+    machine isqrt_one(
+        rem: u32,
+        res: u32,
+        bit: u32,
+        next_iters: u32
+    ) -> u32
+        terminates by next_iters
+        reaches none
+    {
+        let trial: u32 = res +% bit;
+        let ge: bool8 = rem >= trial;
+        let next_rem: u32 = match ge {
+            true -> rem -% trial,
+            false -> rem
+        };
+        let next_res: u32 = match ge {
+            true -> (res >> 1u32) +% bit,
+            false -> res >> 1u32
+        };
+        isqrt_step(next_rem, next_res, bit >> 2u32, next_iters)
+    }
+
+    // Helper: check if an address is inside safe readable/writable RAM/ROM for HLE block ops.
+    machine is_safe_src_region(
+        region: u32
+    ) -> bool8
+        reaches none
+    {
+        (region == 0x02u32) || (region == 0x03u32) || (region == 0x05u32) || (region == 0x06u32) || (region == 0x07u32) || ((region >= 0x08u32)
+            && (region <= 0x0Du32))
+    }
+
+    machine is_safe_dst_region(
+        region: u32
+    ) -> bool8
+        reaches none
+    {
+        (region == 0x02u32) || (region == 0x03u32) || (region == 0x05u32) || (region == 0x06u32) || (region == 0x07u32)
+    }
+
+    // SWI 0x0B (CpuSet): 16-bit or 32-bit copy/fill (only if strictly within horizon budget).
+    machine hle_cpu_set(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        next_pc: u32,
+        fetch_cycles: u32,
+        budget: u64
+    ) -> bool8
+        reaches none
+    {
+        let cnt: u32 = cpu.gpr[2u64];
+        let count: u32 = cnt & 0x001F_FFFFu32;
+        let est_cyc: u64 = 48u64 +% ((count as u64) *% 14u64);
+        transition {
+            count == 0u32 -> finish_swi(cpu, bus, next_pc, fetch_cycles, 32u64),
+            est_cyc >= budget -> false,
+            _ -> try_cpu_set_xfer(cpu, bus, cnt, count, next_pc, fetch_cycles)
+        }
+    }
+
+    machine try_cpu_set_xfer(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        cnt: u32,
+        count: u32,
+        next_pc: u32,
+        fetch_cycles: u32
+    ) -> bool8
+        requires count > 0u32 && count <= 0x001F_FFFFu32
+        reaches none
+    {
+        let is_32: bool8 = (cnt & 0x0400_0000u32) != 0u32;
+        let fixed_src: bool8 = (cnt & 0x0100_0000u32) != 0u32;
+        let align_mask: u32 = match is_32 {
+            true -> 0xFFFF_FFFCu32,
+            false -> 0xFFFF_FFFEu32
+        };
+        let src: u32 = cpu.gpr[0u64] & align_mask;
+        let dst: u32 = cpu.gpr[1u64] & align_mask;
+        let src_reg: u32 = src >> 24u32;
+        let dst_reg: u32 = dst >> 24u32;
+        let in_vis_hdraw: bool8 = (bus.board.ppu.vcount < 160u16) && (!bus.board.ppu.in_hblank) && ((bus.board.ppu.dispcnt & |ppu|::DISPCNT_FORCED_BLANK) == 0u16);
+        let ok: bool8 = is_safe_src_region(src_reg) && is_safe_dst_region(dst_reg) && (!((dst_reg == 0x05u32) && in_vis_hdraw));
+        transition ok {
+            false -> false,
+            true -> run_cpu_set(cpu, bus, src, dst, count, is_32, fixed_src, next_pc, fetch_cycles)
+        }
+    }
+
+    machine run_cpu_set(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        src: u32,
+        dst: u32,
+        count: u32,
+        is_32: bool8,
+        fixed_src: bool8,
+        next_pc: u32,
+        fetch_cycles: u32
+    ) -> bool8
+        requires count > 0u32 && count <= 0x001F_FFFFu32
+        reaches none
+    {
+        let step: u32 = match is_32 {
+            true -> 4u32,
+            false -> 2u32
+        };
+        let width: |bus|::BusWidth = match is_32 {
+            true -> |bus|::BusWidth::Word32,
+            false -> |bus|::BusWidth::Halfword16
+        };
+        let total_cyc: u64 = copy_loop(bus, src, dst, count, step, width, fixed_src, cpu.total_cycles, 40u64);
+        let total_bytes: u32 = count *% step;
+        cpu.gpr[0u64] = match fixed_src {
+            true -> src,
+            false -> src +% total_bytes
+        };
+        cpu.gpr[1u64] = dst +% total_bytes;
+        finish_swi(cpu, bus, next_pc, fetch_cycles, total_cyc)
+    }
+
+    machine copy_loop(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        src: u32,
+        dst: u32,
+        rem: u32,
+        step: u32,
+        width: |bus|::BusWidth,
+        fixed_src: bool8,
+        mcyc: u64,
+        acc_cyc: u64
+    ) -> u64
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u32 {
+            true -> acc_cyc,
+            false -> copy_one(bus, src, dst, rem - 1u32, step, width, fixed_src, mcyc, acc_cyc)
+        }
+    }
+
+    machine copy_one(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        src: u32,
+        dst: u32,
+        next_rem: u32,
+        step: u32,
+        width: |bus|::BusWidth,
+        fixed_src: bool8,
+        mcyc: u64,
+        acc_cyc: u64
+    ) -> u64
+        terminates by next_rem
+        reaches none
+    {
+        let r: |bus|::BusReadResult = |memory_map|::GbaHardwareBus::<'mem>::read(
+            bus,
+            |bus|::BusAccess {
+                address: src,
+                width: width,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: true,
+                master_cycle: mcyc
+            }
+        );
+        let w: |bus|::BusWriteResult = |memory_map|::GbaHardwareBus::<'mem>::write(
+            bus,
+            |bus|::BusAccess {
+                address: dst,
+                width: width,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: true,
+                master_cycle: mcyc
+            },
+            r.value
+        );
+        let next_src: u32 = match fixed_src {
+            true -> src,
+            false -> src +% step
+        };
+        let step_cyc: u64 = ((r.wait_cycles +% w.wait_cycles) +% 6u32) as u64;
+        copy_loop(bus, next_src, dst +% step, next_rem, step, width, fixed_src, mcyc +% step_cyc, acc_cyc +% step_cyc)
+    }
+
+    // SWI 0x0C (CpuFastSet): 32-bit 8-word burst copy/fill (only if strictly within horizon budget).
+    machine hle_cpu_fast_set(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        next_pc: u32,
+        fetch_cycles: u32,
+        budget: u64
+    ) -> bool8
+        reaches none
+    {
+        let cnt: u32 = cpu.gpr[2u64];
+        let raw_words: u32 = cnt & 0x001F_FFFFu32;
+        let est_cyc: u64 = 52u64 +% ((raw_words as u64) *% 10u64);
+        transition {
+            raw_words == 0u32 -> finish_swi(cpu, bus, next_pc, fetch_cycles, 32u64),
+            est_cyc >= budget -> false,
+            _ -> try_cpu_fast_xfer(cpu, bus, cnt, raw_words, next_pc, fetch_cycles)
+        }
+    }
+
+    machine try_cpu_fast_xfer(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        cnt: u32,
+        raw_words: u32,
+        next_pc: u32,
+        fetch_cycles: u32
+    ) -> bool8
+        requires raw_words > 0u32 && raw_words <= 0x001F_FFFFu32
+        reaches none
+    {
+        let fixed_src: bool8 = (cnt & 0x0100_0000u32) != 0u32;
+        let words: u32 = (raw_words +% 7u32) & 0x003F_FFF8u32;
+        let src: u32 = cpu.gpr[0u64] & 0xFFFF_FFFCu32;
+        let dst: u32 = cpu.gpr[1u64] & 0xFFFF_FFFCu32;
+        let src_reg: u32 = src >> 24u32;
+        let dst_reg: u32 = dst >> 24u32;
+        let in_vis_hdraw: bool8 = (bus.board.ppu.vcount < 160u16) && (!bus.board.ppu.in_hblank) && ((bus.board.ppu.dispcnt & |ppu|::DISPCNT_FORCED_BLANK) == 0u16);
+        let ok: bool8 = (words > 0u32) && is_safe_src_region(src_reg) && is_safe_dst_region(dst_reg) && (!((dst_reg == 0x05u32) && in_vis_hdraw));
+        transition ok {
+            false -> false,
+            true -> run_fast_set(cpu, bus, src, dst, words, fixed_src, next_pc, fetch_cycles)
+        }
+    }
+
+    machine run_fast_set(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        src: u32,
+        dst: u32,
+        words: u32,
+        fixed_src: bool8,
+        next_pc: u32,
+        fetch_cycles: u32
+    ) -> bool8
+        requires words > 0u32
+        reaches none
+    {
+        let total_cyc: u64 = fast_copy_loop(bus, src, dst, words, fixed_src, cpu.total_cycles, 44u64);
+        let total_bytes: u32 = words *% 4u32;
+        cpu.gpr[0u64] = match fixed_src {
+            true -> src,
+            false -> src +% total_bytes
+        };
+        cpu.gpr[1u64] = dst +% total_bytes;
+        finish_swi(cpu, bus, next_pc, fetch_cycles, total_cyc)
+    }
+
+    machine fast_copy_loop(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        src: u32,
+        dst: u32,
+        rem: u32,
+        fixed_src: bool8,
+        mcyc: u64,
+        acc_cyc: u64
+    ) -> u64
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u32 {
+            true -> acc_cyc,
+            false -> fast_copy_one(bus, src, dst, rem - 1u32, fixed_src, mcyc, acc_cyc)
+        }
+    }
+
+    machine fast_copy_one(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        src: u32,
+        dst: u32,
+        next_rem: u32,
+        fixed_src: bool8,
+        mcyc: u64,
+        acc_cyc: u64
+    ) -> u64
+        terminates by next_rem
+        reaches none
+    {
+        let r: |bus|::BusReadResult = |memory_map|::GbaHardwareBus::<'mem>::read(
+            bus,
+            |bus|::BusAccess {
+                address: src,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: true,
+                master_cycle: mcyc
+            }
+        );
+        let w: |bus|::BusWriteResult = |memory_map|::GbaHardwareBus::<'mem>::write(
+            bus,
+            |bus|::BusAccess {
+                address: dst,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: true,
+                master_cycle: mcyc
+            },
+            r.value
+        );
+        let next_src: u32 = match fixed_src {
+            true -> src,
+            false -> src +% 4u32
+        };
+        // Authentic 8-word LDMIA/STMIA burst averages ~2.75 overhead cycles per word + waitstates.
+        let step_cyc: u64 = ((r.wait_cycles +% w.wait_cycles) +% 3u32) as u64;
+        fast_copy_loop(bus, next_src, dst +% 4u32, next_rem, fixed_src, mcyc +% step_cyc, acc_cyc +% step_cyc)
+    }
+
+    // SWI 0x11 (LZ77UnCompWram, 8-bit) / 0x12 (LZ77UnCompVram, 16-bit).
+    // Only intercepts transfers whose cycle cost fits strictly inside the current hardware horizon.
+    machine hle_lz77(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        vram_mode: bool8,
+        next_pc: u32,
+        fetch_cycles: u32,
+        budget: u64
+    ) -> bool8
+        reaches none
+    {
+        let src: u32 = cpu.gpr[0u64];
+        let dst: u32 = cpu.gpr[1u64];
+        let src_reg: u32 = src >> 24u32;
+        let dst_reg: u32 = dst >> 24u32;
+        let ok_regions: bool8 = (budget > 96u64) && is_safe_src_region(src_reg) && ((dst_reg == 0x02u32) || (dst_reg == 0x03u32) || (dst_reg == 0x06u32));
+        transition ok_regions {
+            false -> false,
+            true -> start_lz77(cpu, bus, src, dst, vram_mode, next_pc, fetch_cycles, budget)
+        }
+    }
+
+    machine read_bus_u8(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        addr: u32,
+        mcyc: u64
+    ) -> u8
+        reaches none
+    {
+        let res: |bus|::BusReadResult = |memory_map|::GbaHardwareBus::<'mem>::read(
+            bus,
+            |bus|::BusAccess {
+                address: addr,
+                width: |bus|::BusWidth::Byte8,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: true,
+                master_cycle: mcyc
+            }
+        );
+        (res.value & 0xFFu32) as u8
+    }
+
+    machine write_bus_u8(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        addr: u32,
+        val: u8,
+        mcyc: u64
+    )
+        reaches none
+    {
+        _ = |memory_map|::GbaHardwareBus::<'mem>::write(
+            bus,
+            |bus|::BusAccess {
+                address: addr,
+                width: |bus|::BusWidth::Byte8,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: true,
+                master_cycle: mcyc
+            },
+            val as u32
+        );
+    }
+
+    machine write_bus_u16(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        addr: u32,
+        val: u16,
+        mcyc: u64
+    )
+        reaches none
+    {
+        _ = |memory_map|::GbaHardwareBus::<'mem>::write(
+            bus,
+            |bus|::BusAccess {
+                address: addr,
+                width: |bus|::BusWidth::Halfword16,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: true,
+                master_cycle: mcyc
+            },
+            val as u32
+        );
+    }
+
+    machine start_lz77(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        src: u32,
+        dst: u32,
+        vram_mode: bool8,
+        next_pc: u32,
+        fetch_cycles: u32,
+        budget: u64
+    ) -> bool8
+        reaches none
+    {
+        let mcyc: u64 = cpu.total_cycles;
+        let b0: u32 = read_bus_u8(bus, src, mcyc) as u32;
+        let b1: u32 = read_bus_u8(bus, src +% 1u32, mcyc) as u32;
+        let b2: u32 = read_bus_u8(bus, src +% 2u32, mcyc) as u32;
+        let b3: u32 = read_bus_u8(bus, src +% 3u32, mcyc) as u32;
+        let decomp_len: u32 = b1 | (b2 << 8u32) | (b3 << 16u32);
+        let est_cyc: u64 = 56u64 +% ((decomp_len as u64) *% 10u64);
+        let valid_hdr: bool8 = ((b0 & 0xF0u32) == 0x10u32) && (decomp_len > 0u32) && (decomp_len <= 0x40000u32) && (est_cyc < budget) && ((!vram_mode)
+            || ((dst & 1u32) == 0u32));
+        transition valid_hdr {
+            false -> false,
+            true -> exec_lz77(cpu, bus, src +% 4u32, dst, decomp_len, vram_mode, next_pc, fetch_cycles)
+        }
+    }
+
+    machine exec_lz77(
+        cpu: @mutable |arm_regs|::ArmCoreState,
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        src: u32,
+        dst: u32,
+        decomp_len: u32,
+        vram_mode: bool8,
+        next_pc: u32,
+        fetch_cycles: u32
+    ) -> bool8
+        requires decomp_len > 0u32 && decomp_len <= 0x40000u32
+        reaches none
+    {
+        mutable st: Lz77State = Lz77State {
+            src: src,
+            dst: dst,
+            remaining: decomp_len,
+            flags: 0u8,
+            bits_left: 0u8,
+            has_pending_lo: false,
+            pending_lo: 0u8
+        };
+        lz_loop(bus, @mutable st, vram_mode, cpu.total_cycles, decomp_len);
+        cpu.gpr[0u64] = st.src;
+        cpu.gpr[1u64] = st.dst;
+        let cycles: u64 = 56u64 +% ((decomp_len as u64) *% 10u64);
+        finish_swi(cpu, bus, next_pc, fetch_cycles, cycles)
+    }
+
+    machine lz_emit_byte(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        st: @mutable Lz77State,
+        val: u8,
+        vram_mode: bool8,
+        mcyc: u64
+    )
+        reaches none
+    {
+        match vram_mode {
+            false -> {
+                write_bus_u8(bus, st.dst, val, mcyc);
+                st.dst = st.dst +% 1u32;
+            },
+            true -> {
+                match st.has_pending_lo {
+                    false -> {
+                        st.pending_lo = val;
+                        st.has_pending_lo = true;
+                        st.dst = st.dst +% 1u32;
+                    },
+                    true -> {
+                        let hw: u16 = (st.pending_lo as u16) | ((val as u16) << 8u16);
+                        write_bus_u16(bus, st.dst -% 1u32, hw, mcyc);
+                        st.has_pending_lo = false;
+                        st.dst = st.dst +% 1u32;
+                    }
+                };
+            }
+        };
+    }
+
+    machine lz_read_back(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        st: @Lz77State,
+        disp: u32,
+        vram_mode: bool8,
+        mcyc: u64
+    ) -> u8
+        reaches none
+    {
+        transition vram_mode && st.has_pending_lo && (disp == 1u32) {
+            true -> st.pending_lo,
+            false -> read_bus_u8(bus, st.dst -% disp, mcyc)
+        }
+    }
+
+    machine lz_loop(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        st: @mutable Lz77State,
+        vram_mode: bool8,
+        mcyc: u64,
+        budget: u32
+    )
+        terminates by budget
+        reaches none
+    {
+        transition (st.remaining == 0u32) || (budget == 0u32) {
+            true -> {},
+            false -> lz_token(bus, st, vram_mode, mcyc, budget - 1u32)
+        }
+    }
+
+    machine lz_token(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        st: @mutable Lz77State,
+        vram_mode: bool8,
+        mcyc: u64,
+        next_budget: u32
+    )
+        terminates by next_budget
+        reaches none
+    {
+        match st.bits_left == 0u8 {
+            true -> {
+                st.flags = read_bus_u8(bus, st.src, mcyc);
+                st.src = st.src +% 1u32;
+                st.bits_left = 8u8;
+            },
+            false -> {}
+        };
+        let is_ref: bool8 = (st.flags & 0x80u8) != 0u8;
+        st.flags = st.flags <<% 1u8;
+        st.bits_left = st.bits_left -% 1u8;
+        match is_ref {
+            false -> {
+                let lit: u8 = read_bus_u8(bus, st.src, mcyc);
+                st.src = st.src +% 1u32;
+                lz_emit_byte(bus, st, lit, vram_mode, mcyc);
+                st.remaining = st.remaining -% 1u32;
+            },
+            true -> {
+                let b0: u32 = read_bus_u8(bus, st.src, mcyc) as u32;
+                let b1: u32 = read_bus_u8(bus, st.src +% 1u32, mcyc) as u32;
+                st.src = st.src +% 2u32;
+                let raw_len: u32 = ((b0 >> 4u32) & 0x0Fu32) +% 3u32;
+                let disp: u32 = (((b0 & 0x0Fu32) << 8u32) | b1) +% 1u32;
+                let copy_len: u32 = match raw_len > st.remaining {
+                    true -> st.remaining,
+                    false -> raw_len
+                };
+                lz_copy_ref(bus, st, disp, copy_len, vram_mode, mcyc);
+                st.remaining = st.remaining -% copy_len;
+            }
+        };
+        lz_loop(bus, st, vram_mode, mcyc, next_budget);
+    }
+
+    machine lz_copy_ref(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        st: @mutable Lz77State,
+        disp: u32,
+        rem: u32,
+        vram_mode: bool8,
+        mcyc: u64
+    )
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u32 {
+            true -> {},
+            false -> lz_copy_one(bus, st, disp, rem - 1u32, vram_mode, mcyc)
+        }
+    }
+
+    machine lz_copy_one(
+        bus: @mutable |memory_map|::GbaBus<'mem>,
+        st: @mutable Lz77State,
+        disp: u32,
+        next_rem: u32,
+        vram_mode: bool8,
+        mcyc: u64
+    )
+        terminates by next_rem
+        reaches none
+    {
+        let b: u8 = lz_read_back(bus, st, disp, vram_mode, mcyc);
+        lz_emit_byte(bus, st, b, vram_mode, mcyc);
+        lz_copy_ref(bus, st, disp, next_rem, vram_mode, mcyc);
+    }
+}
