@@ -1,10 +1,10 @@
 # Super Nintendo (`SHVC-CPU-01` / `SNS-001`) Send-to-Fab EDA, Mechanical CAD & Power Package
 
-Standalone pure-Omega Fabrica manufacturing package inside `SuperGameCom/physical/eda/`, directly addressing the [Revisit with Fabrica manufacturing support](../README.md#revisit-with-fabrica-manufacturing-support) roadmap without disturbing the pinned legacy SDK digital benches in `SuperGameCom/physical/*.omg`.
+Standalone pure-Omega Fabrica manufacturing package inside `consoles/snes/hardware/eda/`, directly addressing the [Revisit with Fabrica manufacturing support](../README.md#revisit-with-fabrica-manufacturing-support) roadmap without disturbing the pinned legacy SDK digital benches in `SuperGameCom/physical/*.omg`.
 
 ## Architecture & Module Map
 
-- [`build.omg`](build.omg) — Standalone package (`supergamecom_physical_eda`) depending only on `../../../Fabrica/source/{geometry,manufacturing,pcb,electrical}` and `{omega}`.
+- [`build.omg`](build.omg) — Standalone package (`nostalgia_snes_hardware_eda`) depending only on `../../../Fabrica/source/{geometry,manufacturing,pcb,electrical}` and `{omega}`.
 - [`snes_pcb.omg`](snes_pcb.omg) — 4-layer `SHVC-CPU-01` motherboard, 2-layer `SHVC-1A0N` LoROM cartridge PCB, LCSC/MPN BOM metadata, 62-pin `verify_board_link` cross-board interconnect, Gerber X2 + Excellon verification, KiCad 8 lossless round-trip, and JLCPCB fab-pack ZIP export.
 - [`snes_cad.omg`](snes_cad.omg) — `SNS-001` console shell (`200 × 242 × 72 mm`) and `SNS-006` cartridge housing (`132 × 86 × 20 mm`) parametric CAD with FDM DFM verification, zero-protrusion checks, binary STL, Wavefront OBJ, and 6-part `.3mf` print-bed plate export.
 - [`snes_power.omg`](snes_power.omg) — `SNS-002` `10 V DC → fuse/1N4001 diode → LM7805 5.0 V` nodal power & thermal solver comparing Idle LoROM, Active Mode-7 LoROM, and Active Mode-7 + Super FX (`GSU-2`) workloads.
@@ -43,19 +43,19 @@ The `3.72–4.80 W` linear regulator loss quantitatively confirms why the stock 
 ## Build, Format & Verification Commands
 
 ```sh
-OMEGA=/Users/zcanann/Documents/Projects/Omega/target/release/omega
-export OMEGA_LIBRARY_ROOT=/Users/zcanann/Documents/Projects/Omega/source/library
+OMEGA=omega
+
 
 # Format pure-Omega sources
-"$OMEGA" source format /Users/zcanann/Documents/Projects/SuperGameCom/physical/eda
+"$OMEGA" source format consoles/snes/hardware/eda
 
 # Run full Psi vs native macos_arm64 --compare-tests suite
 "$OMEGA" build --target macos_arm64 --compare-tests \
-  --build-dir /Users/zcanann/Documents/Projects/SuperGameCom/build/physical-eda \
-  /Users/zcanann/Documents/Projects/SuperGameCom/physical/eda/build.omg
+  --build-dir build/physical-eda \
+  consoles/snes/hardware/eda/build.omg
 
 # Cross-compile to freestanding WebAssembly
 "$OMEGA" build --target wasm32_freestanding \
-  --build-dir /Users/zcanann/Documents/Projects/SuperGameCom/build/physical-eda-wasm \
-  /Users/zcanann/Documents/Projects/SuperGameCom/physical/eda/build.omg
+  --build-dir build/physical-eda-wasm \
+  consoles/snes/hardware/eda/build.omg
 ```

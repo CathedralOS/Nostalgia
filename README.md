@@ -34,6 +34,10 @@ Nostalgia keeps foundational infrastructure in sibling CathedralOS repositories 
 - **`../Fabrica`**: Physical PCB/CAD engineering, 3D Studio rendering, and hardware circuit simulation.
 - **`../Gui` / `../Vector` / `../Scribe`**: Desktop windowing, immediate-mode UI, and vector graphics.
 
+## NES and SNES
+
+See the [NES and SNES guide](docs/nes-snes.md) for the players, single-process fleets, SDL2 grids, replay suites, hardware workbenches and migration checks.
+
 ## Historical Project Provenance
 
 Each console room preserves its exact source repository and import commit in `consoles/<console>/PROVENANCE.md`:

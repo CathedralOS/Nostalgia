@@ -1,0 +1,408 @@
+use {nostalgia_nes_lab}/timeline.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {nostalgia_nes_core}/board.omg;
+use {nostalgia_nes_core}/console.omg as nes;
+use {nostalgia_nes_core}/cartridge/cartridge.omg as cart;
+use {silicon_mos}/cpu.omg;
+
+machine receive(
+    buf: @mutable [u8],
+    offset: u64
+) -> bool8
+    requires offset <= buf.length
+    blocks?
+    terminates?
+    reaches |process|::StandardInput {
+    let io: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(@mutable buf[offset..buf.length]);
+    transition {
+        io in |fs|::IoResult::Ok && io.count == buf.length - offset -> true,
+        io in |fs|::IoResult::Ok && io.count > 0u64 && io.count < buf.length - offset -> blocks? receive(buf, offset + io.count),
+        _ -> false
+    }
+}
+
+machine send(
+    buf: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput {
+    let io: |fs|::IoResult = |console|::Console::write_stdout_bytes(buf);
+    io in |fs|::IoResult::Ok && io.count == buf.length
+}
+
+// Cartridge memory and all 32 independent checkpoints outlive
+// individual requests. Their size is independent of the thread stack.
+data Engine {
+    board: |board|::Board;
+    history: |timeline|::Timeline;
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |vm|::OsPageMemory {
+    let result: i32 = match |pages|::allocate_zeroed::<Engine>(1u64) {
+        |pages|::ZeroedAllocation::<Engine>::Failed -> 4i32,
+        |pages|::ZeroedAllocation::<Engine>::Ready { storage } -> {
+            mutable arena: |pages|::PageBuffer<Engine> = move storage;
+            let space: @mutable [Engine] = |pages|::as_mut_slice::<Engine>(@mutable arena);
+            let code: i32 = match space.length > 0u64 {
+                true -> blocks? start(@mutable space[0]),
+                false -> 4i32
+            };
+            |pages|::release_plain::<Engine>(move arena);
+            code
+        }
+    };
+    match result {
+        4i32 -> |stderr|::ErrorConsole::write_line("GameCom: unable to allocate engine memory"),
+        2i32 -> |stderr|::ErrorConsole::write_line("GameCom: unsupported cartridge or invalid image"),
+        3i32 -> |stderr|::ErrorConsole::write_line("GameCom: incomplete transfer or invalid request"),
+        _ -> {}
+    };
+    |exit|::ProcessExit::exit_process(result);
+}
+
+machine start(
+    e: @mutable Engine
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput {
+    mutable h: [u8; 16];
+    let got: bool8 = blocks? receive(@mutable h[..], 0u64);
+    e.board.s.cart = |cart|::parse(@h);
+    let size: u64 = |cart|::length(@e.board.s.cart);
+    transition got && size > 0u64 && size <= 2097152u64 {
+        true -> blocks? load(@mutable e.board, @mutable e.history, size, (h[6] & 4u8) != 0u8),
+        false -> 2i32
+    }
+}
+
+machine load(
+    b: @mutable |board|::Board,
+    t: @mutable |timeline|::Timeline,
+    size: u64,
+    trainer: bool8
+) -> i32
+    requires size <= 2097152u64
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput {
+    let ok: bool8 = match trainer {
+        true -> blocks? receive(@mutable b.s.wram[4096u64..4608u64], 0u64),
+        false -> true
+    };
+    let read: bool8 = blocks? receive(@mutable b.rom[0u64..size], 0u64);
+    mutable c: |cpu|::Cpu = |cpu|::power();
+    b.s.cold = true;
+    transition ok && read {
+        true -> blocks? serve(b, @mutable c, t),
+        false -> 3i32
+    }
+}
+
+machine low(
+    v: u64
+) -> u8
+    reaches none {
+    (v & 255u64) as u8
+}
+
+// Inspect the presently banked CHR window without asserting /RD,
+// clocking a mapper latch or altering the CPU-visible read buffer.
+machine inspect_chr(
+    b: @|board|::Board,
+    bytes: @mutable [u8; 8192],
+    n: u64
+)
+    terminates by n
+    reaches none {
+    let a: u64 = (n -% 1u64) & 8191u64;
+    bytes[a] = low(|cart|::pattern(b, a));
+    transition n > 1u64 {
+        true -> inspect_chr(b, bytes, n -% 1u64),
+        false -> {}
+    }
+}
+
+machine inspect_video(
+    b: @|board|::Board
+) -> bool8
+    reaches |process|::StandardOutput {
+    mutable bytes: [u8; 8192];
+    inspect_chr(b, @mutable bytes, 8192u64);
+    let state: [u8; 12] = [
+        low(b.s.p.ctrl),
+        low(b.s.p.mask),
+        low(b.s.p.status),
+        low(b.s.p.fine),
+        low(b.s.p.v),
+        low(b.s.p.v >> 8u64),
+        low(b.s.p.t),
+        low(b.s.p.t >> 8u64),
+        low(b.s.p.line),
+        low(b.s.p.line >> 8u64),
+        low(b.s.p.dot),
+        low(b.s.p.dot >> 8u64)
+    ];
+    send(@state [..]) && send(@b.s.p.palette[..]) && send(@b.s.p.oam[..]) && send(@b.s.p.secondary[..]) && send(@b.s.p.nt[..]) && send(@bytes[..])
+}
+
+// Probe a temporary branch at instruction boundaries. Never claim
+// a timeline slot or leave the mapper and CPU in the preview state.
+machine inspect_cpu(
+    b: @mutable |board|::Board,
+    c: @|cpu|::Cpu,
+    buttons: u64,
+    mode: u64,
+    first: u64,
+    target: u64
+) -> bool8
+    reaches |process|::StandardOutput {
+    let saved: |board|::State = b.s;
+    let patterns: |board|::PatternRam = b.patterns;
+    let samples: u64 = b.samples;
+    let length: u64 = b.trace_length;
+    let reads: bool8 = b.trace_reads;
+    let ppu: bool8 = b.trace_enabled;
+    let input: bool8 = b.input_trace;
+    let cpu: bool8 = b.cpu_trace;
+    let mapper: bool8 = b.trace_mapper;
+    b.trace_mapper = false;
+    let dma: bool8 = b.dma_trace;
+    b.dma_trace = false;
+    b.trace_reads = false;
+    b.trace_enabled = false;
+    b.input_trace = false;
+    b.cpu_trace = false;
+    mutable cursor: |cpu|::Cpu = $c;
+    |nes|::begin_frame(@mutable cursor, b, buttons);
+    let frame: u64 = b.s.p.frames;
+    let steps: u64 = advance_to(b, @mutable cursor, mode, first, target, frame, 32768u64);
+    let cycles: u64 = b.s.cycles;
+    let state: [u8; 25] = [
+        low(steps),
+        low(steps >> 8u64),
+        low(cursor.pc),
+        low(cursor.pc >> 8u64),
+        low(cursor.a),
+        low(cursor.x),
+        low(cursor.y),
+        low(cursor.s),
+        low(cursor.p),
+        low(cycles),
+        low(cycles >> 8u64),
+        low(cycles >> 16u64),
+        low(cycles >> 24u64),
+        low(cycles >> 32u64),
+        low(cycles >> 40u64),
+        low(cycles >> 48u64),
+        low(cycles >> 56u64),
+        match b.s.p.frames != frame {
+            true -> 1u8,
+            false -> 0u8
+        },
+        match cursor.jammed {
+            true -> 1u8,
+            false -> 0u8
+        },
+        low(b.s.cycles -% b.frame_start),
+        low((b.s.cycles -% b.frame_start) >> 8u64),
+        low(|nes|::peek(b, cursor.pc)),
+        low(|nes|::peek(b, cursor.pc +% 1u64)),
+        low(|nes|::peek(b, cursor.pc +% 2u64)),
+        match {
+            b.s.nmi && !cursor.vectoring -> 1u8,
+            !cursor.irq_masked && b.s.irq_poll -> 2u8,
+            _ -> 0u8
+        }
+    ];
+    let ok: bool8 = send(@state [..]) && send(@b.s.ram[..]) && inspect_video(b);
+    b.s = saved;
+    b.patterns = patterns;
+    b.gun = false;
+    b.event_size = 0u64;
+    b.samples = samples;
+    b.trace_length = length;
+    b.trace_reads = reads;
+    b.trace_enabled = ppu;
+    b.input_trace = input;
+    b.cpu_trace = cpu;
+    b.dma_trace = dma;
+    b.trace_mapper = mapper;
+    ok
+}
+
+machine advance_to(
+    b: @mutable |board|::Board,
+    c: @mutable |cpu|::Cpu,
+    mode: u64,
+    first: u64,
+    target: u64,
+    frame: u64,
+    n: u64
+) -> u64
+    terminates by n
+    reaches none {
+    let done: u64 = 32768u64 -% n;
+    let hit: bool8 = done >= first && match mode {
+        1u64 -> c.pc == target,
+        2u64 -> b.s.p.line == target,
+        _ -> true
+    };
+    let more: bool8 = !hit && !c.jammed && b.s.p.frames == frame && n > 0u64;
+    match more {
+        true -> |nes|::step(c, b),
+        false -> {}
+    };
+    transition more && n > 0u64 {
+        true -> advance_to(b, c, mode, first, target, frame, n -% 1u64),
+        false -> done
+    }
+}
+
+machine serve(
+    b: @mutable |board|::Board,
+    c: @mutable |cpu|::Cpu,
+    t: @mutable |timeline|::Timeline
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput {
+    mutable req: [u8; 4];
+    let got: bool8 = blocks? receive(@mutable req[..], 0u64);
+    let op: u8 = match got {
+        true -> req[0],
+        false -> 0u8
+    };
+    let success: bool8 = match op {
+        1u8 -> {
+            |nes|::frame(c, b, (req[1] as u64) | ((req[2] as u64) << 8u64));
+            let stats: [u8; 20] = [
+                low(c.pc),
+                low(c.pc >> 8u64),
+                low(b.samples),
+                low(b.samples >> 8u64),
+                match c.jammed {
+                    true -> 1u8,
+                    false -> 0u8
+                },
+                low(b.s.cart.mapper),
+                low(c.a),
+                low(c.x),
+                low(c.y),
+                low(c.s),
+                low(c.p),
+                match b.s.polled {
+                    true -> 1u8,
+                    false -> 0u8
+                },
+                low(b.s.cycles >> 0u64),
+                low(b.s.cycles >> 8u64),
+                low(b.s.cycles >> 16u64),
+                low(b.s.cycles >> 24u64),
+                low(b.s.cycles >> 32u64),
+                low(b.s.cycles >> 40u64),
+                low(b.s.cycles >> 48u64),
+                low(b.s.cycles >> 56u64)
+            ];
+            send(@stats[..]) && send(@b.pixels[..]) && send(@b.emphasis[..]) && match b.samples <= 1024u64 {
+                true -> send(@b.pcm[0u64..b.samples * 2u64]),
+                false -> false
+            }
+        },
+        17u8 -> {
+            mutable args: [u8; 4];
+            let valid: bool8 = blocks? receive(@mutable args[..], 0u64);
+            valid && inspect_cpu(
+                b,
+                c,
+                (req[1] as u64) | ((req[2] as u64) << 8u64),
+                req[3] as u64,
+                (args[0] as u64) | ((args[1] as u64) << 8u64),
+                (args[2] as u64) | ((args[3] as u64) << 8u64)
+            )
+        },
+        16u8 -> inspect_video(b),
+        15u8 -> {
+            b.gun = true;
+            b.aim_x = req[1] as u64;
+            b.aim_y = req[2] as u64;
+            b.fire = req[3] != 0u8;
+            true
+        },
+        12u8 -> {
+            b.s.cart.ram_kib = req[1] as u64;
+            b.s.cold
+        },
+        13u8 ->
+            match req[1] {
+                2u8 -> send(@b.s.extra[8192u64..16384u64]),
+                4u8 -> send(@b.s.extra[8192u64..32768u64]),
+                _ -> false
+            },
+        14u8 ->
+            match req[1] {
+                2u8 -> blocks? receive(@mutable b.s.extra[8192u64..16384u64], 0u64),
+                4u8 -> blocks? receive(@mutable b.s.extra[8192u64..32768u64], 0u64),
+                _ -> false
+            },
+        11u8 -> {
+            let length: u64 = (req[1] as u64) << 2u64;
+            b.event_size = length;
+            match length > 0u64 && length <= 256u64 {
+                true -> blocks? receive(@mutable b.events[0u64..length], 0u64),
+                false -> false
+            }
+        },
+        10u8 -> {
+            b.s.p.pal = req[1] != 0u8;
+            b.s.sound.pal = b.s.p.pal;
+            b.s.cold
+        },
+        8u8 -> {
+            b.trace_reads = req[1] == 4u8;
+            b.trace_enabled = req[1] == 1u8 || b.trace_reads;
+            b.input_trace = req[1] == 3u8;
+            b.cpu_trace = req[1] == 2u8;
+            b.dma_trace = req[1] == 5u8;
+            b.trace_mapper = req[1] == 6u8;
+            b.trace_length = 0u64;
+            true
+        },
+        9u8 -> {
+            let size: u64 = b.trace_length;
+            let len: [u8; 4] = [
+                low(size),
+                low(size >> 8u64),
+                low(size >> 16u64),
+                low(size >> 24u64)
+            ];
+            send(@len[..]) && match size <= 262144u64 {
+                true -> send(@b.trace[0u64..size]),
+                false -> true
+            }
+        },
+        2u8 -> |timeline|::save(t, req[1] as u64, c, b),
+        3u8 -> |timeline|::load(t, req[1] as u64, c, b),
+        4u8 -> send(@b.s.wram[..]),
+        5u8 -> blocks? receive(@mutable b.s.wram[..], 0u64),
+        6u8 -> send(@b.s.ram[..]),
+        7u8 -> {
+            |nes|::frame(c, b, (req[1] as u64) | ((req[2] as u64) << 8u64));
+            true
+        },
+        _ -> false
+    };
+    transition {
+        !got || op == 0u8 -> 0i32,
+        success -> blocks? serve(b, c, t),
+        _ -> 3i32
+    }
+}

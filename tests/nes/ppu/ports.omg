@@ -1,0 +1,177 @@
+// Reconstruct the register pins at half master clock resolution.
+use {nostalgia_nes_core}/board.omg;
+use {nostalgia_nes_core}/cartridge/cartridge.omg;
+
+public data Port {
+    mapping: |board|::Cart;
+    cold: bool8;
+    odd: bool8;
+    pending: u64;
+    mapper_count: u64;
+    anchor: u64;
+    origin: u64;
+    edge: u64;
+    invalid: u64;
+    event: u64;
+    until: u64;
+    pins: u64;
+    early: u64;
+    valid_at: u64;
+}
+
+public machine word(
+    b: @|board|::Board,
+    i: u64
+) -> u64 {
+    (b.trace[i & 262143u64] as u64) | ((b.trace[(i +% 1u64) & 262143u64] as u64) <<% 8u64)
+}
+
+// PAL has an integral field length. Recover the exact M2 alignment
+// from the CPU divider at the first cycle of each trace. Every CPU
+// cycle spans 16 master clocks and each dot spans five. A write is
+// logged two master clocks later than the corresponding read point.
+public machine align(
+    p: @mutable Port,
+    b: @|board|::Board,
+    bus: u64,
+    tick: u64
+) {
+    p.cold = b.s.p.frames == 0u64;
+    p.odd = !p.cold && !b.s.p.pal && !b.s.cart.rgb && (b.s.p.frames & 1u64) == 0u64;
+    let first: u64 = match p.cold {
+        true -> 0u64,
+        false -> 240u64
+    };
+    let initial: u64 = (b.s.p.line -% first) *% 341u64 +% b.s.p.dot;
+    let elapsed: u64 = (((bus >>% 25u64) & 511u64) -% first) *% 341u64 +% ((bus >>% 16u64) & 511u64);
+    p.anchor = (b.s.p.phase +% initial *% 5u64) & 15u64;
+    p.origin = tick -% elapsed *% 10u64;
+    p.event = 0;
+    p.mapper_count = 0;
+    p.invalid = 0;
+    p.edge = 0;
+}
+
+machine pal_edge(
+    p: @mutable Port,
+    b: @|board|::Board,
+    i: u64,
+    tick: u64
+) -> u64 {
+    let y: u64 = word(b, i);
+    let x: u64 = word(b, i +% 2u64);
+    let line: u64 = match {
+        p.cold -> y,
+        y < 240u64 || (y == 240u64 && tick -% p.origin > 1050000u64) -> y +% 72u64,
+        _ -> y -% 240u64
+    };
+    let dot: u64 = line *% 341u64 +% x;
+    let delay: u64 = match (word(b, i +% 4u64) & 8u64) == 0u64 {
+        true -> 2u64,
+        false -> 0u64
+    };
+    let phase: u64 = (p.anchor +% delay -% dot *% 5u64) & 15u64;
+    match phase >= 5u64 {
+        true -> {
+            p.invalid = p.invalid +% 1u64;
+        },
+        false -> {}
+    };
+    p.origin +% dot *% 10u64 -% 12u64 +% (phase -% delay) *% 2u64
+}
+
+public machine drive(
+    p: @mutable Port,
+    b: @|board|::Board,
+    y: u64,
+    x: u64,
+    phase: u64,
+    tick: u64
+) -> u64 {
+    // Replay the CPU's mapper writes separately from the PPU port.
+    // Model a latch at the falling edge of M2. This is a timing
+    // assumption, not a measurement of the VRC output delay.
+    match p.pending != 0u64 && p.pending == tick {
+        true -> {
+            let previous: u64 = p.event -% 8u64;
+            let a: u64 = word(b, previous +% 6u64);
+            let v: u64 = word(b, previous +% 4u64) >>% 8u64;
+            // Consecutive MMC1 writes are one M2 period apart. Use
+            // the pin clock so ignored data and D7 resets replay too.
+            let period: u64 = match b.s.p.pal {
+                true -> 32u64,
+                false -> 24u64
+            };
+            |cartridge|::write(@mutable p.mapping, a, v, tick / period);
+            p.pending = 0;
+            p.mapper_count = p.mapper_count +% 1u64;
+        },
+        false -> {}
+    };
+    let i: u64 = p.event;
+    // The 15-half-clock strobe begins just before H reaches dot-1.
+    // A strobe for scanline zero can begin on the pre-render
+    // line. When dot 340 is omitted, dots 338 and 339 carry the
+    // starts of the accesses logged at dots 0 and 1.
+    let span: u64 = match y == 261u64 && p.odd && b.s.p.skip {
+        true -> 340u64,
+        false -> 341u64
+    };
+    let row: u64 = match x +% 2u64 >= span {
+        true -> (y +% 1u64) % 262u64,
+        false -> y
+    };
+    let start: bool8 = match {
+        i >= b.trace_length -> false,
+        b.s.p.pal -> {
+            match p.edge == 0u64 {
+                true -> {
+                    let edge: u64 = pal_edge(p, b, i, tick);
+                    p.edge = edge;
+                },
+                false -> {}
+            };
+            tick == p.edge
+        },
+        _ -> phase == 6u64 && word(b, i) == row && word(b, i +% 2u64) == (x +% 2u64) % span
+    };
+    match start {
+        true -> {
+            let reg: u64 = word(b, i +% 4u64);
+            match (reg & 255u64) == 16u64 {
+                true -> {
+                    p.pending = tick +% match b.s.p.pal {
+                        true -> 19u64,
+                        false -> 15u64
+                    };
+                },
+                false -> {
+                    p.pins = 64u64 | ((reg & 7u64) <<% 1u64) | ((reg >>% 3u64) & 1u64) | (reg & 65280u64);
+                    // NTSC PPUSCROLL opens before the CPU data pins
+                    // settle. Model the old byte for one PCLK. This
+                    // delay is a phase assumption, not a measurement.
+                    p.valid_at = tick;
+                    match !b.s.p.pal && !b.s.cart.rgb && (reg & 255u64) == 5u64 {
+                        true -> {
+                            p.early = (p.pins & 255u64) | ((b.before_write[(i >>% 3u64) & 32767u64] as u64) <<% 8u64);
+                            p.valid_at = tick +% 8u64;
+                        },
+                        false -> {}
+                    };
+                    p.until = tick +% match b.s.p.pal {
+                        true -> 19u64,
+                        false -> 15u64
+                    };
+                }
+            };
+            p.edge = 0;
+            p.event = i +% 8u64;
+        },
+        false -> {}
+    };
+    match {
+        tick < p.valid_at -> p.early,
+        tick < p.until -> p.pins,
+        _ -> 80u64
+    }
+}

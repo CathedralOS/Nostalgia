@@ -24,7 +24,7 @@ The 6 self-contained hardware/signal modules with no external Fabrica pin depend
 - `physical/composite.omg` -> `hardware/composite.omg`
 - `physical/receiver.omg` -> `hardware/receiver.omg`
 
-Historical Fabrica-pinned modules (`physical/cables.omg`, `physical/eda/`, `physical/layout/`, `physical/capture/`, `physical/monitor/`) and GameCom's SDL/CLI host applications (`apps/`, `lab/`, `tests/oracle/`) were not migrated into `consoles/nes/` to preserve `docs/dependency-rules.md` isolation.
+The [follow-up import](../../docs/nes-snes.md) through `abff70e` adds the players, fleet tools, lab, diagnostics, input fixtures and NES-001 workbench. The older Fabrica harness lives in `tests/nes/physical` to keep its pinned dependencies separate.
 
 ## Adaptations Made
 
