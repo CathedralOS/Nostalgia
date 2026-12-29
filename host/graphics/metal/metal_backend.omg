@@ -20,6 +20,8 @@ use {system}/filesystem/filesystem_host.omg as fs_paths;
 use {system}/loader/loader.omg as dyn_loader;
 use {nostalgia_host_graphics}/compute_silicon.omg as cs;
 use {nostalgia_host_graphics}/gpu_present.omg as gpres;
+use {nostalgia_host_graphics}/n64_rdp_bridge.omg as n64_br;
+use {nostalgia_host_graphics}/n64_rdp_compute_shader.omg as n64_cs;
 use {nostalgia_host_graphics}/ps1_compute_shader.omg as ps1_cs;
 
 // Native Objective-C + Metal + libc bindings (wired in application `build.omg`).
@@ -211,6 +213,20 @@ public data MetalPs1Compute [copy] {
     batch_dst_ptr: [u64; 6];
     batch_hd_off: [u64; 6];
     batch_out_bytes: [u64; 6];
+}
+
+// Level 2 Compute-Silicon Runner for Nintendo 64 RDP + VI on Apple Metal.
+public data MetalN64Compute [copy] {
+    ready: bool8;
+    pso: u64;
+    rdram_buf: MetalSharedBuffer;  // 8 MiB literal N64 RDRAM
+    hidden_buf: MetalSharedBuffer; // 1 MiB literal N64 9-bit hidden bytes (262,144 x atomic_uint)
+    cmd_buf: MetalSharedBuffer;    // 256 KiB command ring (65,536 x u32)
+    params_buf: MetalSharedBuffer; // 64 bytes N64 compute params
+    state_buf: MetalSharedBuffer;  // 4608 bytes persistent RdpState + tiles[8] + 4 KiB TMEM
+    hd_buf: MetalSharedBuffer;     // Optional VI scanout / 2x / 4x supersampled RGBA/BGRA (up to 1280x960x4 = 4.9 MiB, or 2560x1920x4)
+    hd_z_buf: MetalSharedBuffer;   // Optional 2x / 4x supersampled HD Z-buffer (1280x960x4 = 4.9 MiB)
+    dispatches: u64;
 }
 
 // Level 1 Multi-Viewport Presentation Engine on Apple Metal.
@@ -1165,6 +1181,506 @@ public machine commit_metal_ps1_hd_batch(
             };
             copy_slots(runner, i + 1u64);
         }
+    }
+}
+
+// ============================================================================
+// Level 2: N64 RDP + VI Compute-Silicon Kernel Runner (Real Apple Metal GPU!)
+// ============================================================================
+
+public machine init_metal_n64_compute(
+    ctx: @MetalContext
+) -> MetalN64Compute
+    reaches |unsafe|::ForeignCodeExecution
+{
+    transition !ctx.ready {
+        true -> MetalN64Compute { ready: false, .. },
+        false -> build_n64_compute(ctx)
+    }
+
+    machine build_n64_compute(ctx: @MetalContext) -> MetalN64Compute
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let lib: u64 = compile_metal_library(ctx, |n64_cs|::msl_n64_rdp_compute_silicon_source());
+        let fn_name: u64 = make_nsstring_from_slice("n64_rdp_silicon_exec");
+        let fn_obj: u64 = match lib != 0u64 {
+            true -> MacMetalObjC::msg1(lib, sel("newFunctionWithName:"), fn_name),
+            false -> 0u64
+        };
+        mutable err_ptr: u64 = 0u64;
+        let pso: u64 = match fn_obj != 0u64 {
+            true -> MacMetalObjC::msg2(ctx.device, sel("newComputePipelineStateWithFunction:error:"), fn_obj, address_of(@mutable err_ptr) as u64),
+            false -> 0u64
+        };
+        match fn_name != 0u64 { true -> MacMetalObjC::msg_void0(fn_name, ctx.sel_release), false -> {} };
+        match fn_obj != 0u64 { true -> MacMetalObjC::msg_void0(fn_obj, ctx.sel_release), false -> {} };
+        match lib != 0u64 { true -> MacMetalObjC::msg_void0(lib, ctx.sel_release), false -> {} };
+
+        let rdram_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 8_388_608u64); // 8 MiB literal N64 RDRAM
+        let hidden_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 1_048_576u64); // 1 MiB literal 9-bit hidden bytes
+        let cmd_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 262_144u64);     // 65,536 x u32 command ring
+        let par_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 64u64);
+        let st_b: MetalSharedBuffer = alloc_shared_buffer(ctx, |n64_br|::N64_GPU_STATE_BYTE_LEN);
+        let hd_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 4_915_200u64);    // 1280x960x4 (4x 320x240 / 2x 640x480)
+        let hdz_b: MetalSharedBuffer = alloc_shared_buffer(ctx, 4_915_200u64);   // 1280x960x4 HD Z-buffer
+        let ok: bool8 = (pso != 0u64) && (rdram_b.contents != 0u64) && (hidden_b.contents != 0u64)
+            && (cmd_b.contents != 0u64) && (par_b.contents != 0u64) && (st_b.contents != 0u64)
+            && (hd_b.contents != 0u64) && (hdz_b.contents != 0u64);
+        MetalN64Compute {
+            ready: ok,
+            pso: pso,
+            rdram_buf: rdram_b,
+            hidden_buf: hidden_b,
+            cmd_buf: cmd_b,
+            params_buf: par_b,
+            state_buf: st_b,
+            hd_buf: hd_b,
+            hd_z_buf: hdz_b,
+            dispatches: 0u64
+        }
+    }
+}
+
+public machine sync_metal_n64_state_words(
+    runner: @mutable MetalN64Compute,
+    state_words: @[u32]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = runner.ready && (runner.state_buf.contents != 0u64) && (state_words.length >= |n64_br|::N64_GPU_STATE_U32_LEN);
+    transition ok {
+        false -> false,
+        true -> do_sync(runner, state_words)
+    }
+
+    machine do_sync(runner: @mutable MetalN64Compute, state_words: @[u32]) -> bool8
+        requires state_words.length >= |n64_br|::N64_GPU_STATE_U32_LEN
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        _ = MacMetalObjC::memcpy_raw(runner.state_buf.contents, address_of(@state_words[0u64]) as u64, |n64_br|::N64_GPU_STATE_BYTE_LEN);
+        true
+    }
+}
+
+public machine sync_metal_n64_state_ptr(
+    runner: @mutable MetalN64Compute,
+    state_ptr: u64,
+    state_word_len: u64
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = runner.ready && (runner.state_buf.contents != 0u64) && (state_ptr != 0u64) && (state_word_len >= |n64_br|::N64_GPU_STATE_U32_LEN);
+    transition ok {
+        false -> false,
+        true -> do_sync(runner, state_ptr)
+    }
+
+    machine do_sync(runner: @mutable MetalN64Compute, state_ptr: u64) -> bool8
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        _ = MacMetalObjC::memcpy_raw(runner.state_buf.contents, state_ptr, |n64_br|::N64_GPU_STATE_BYTE_LEN);
+        true
+    }
+}
+
+public machine run_metal_n64_compute_ptr(
+    ctx: @MetalContext,
+    runner: @mutable MetalN64Compute,
+    rdram_ptr: u64,
+    rdram_len: u64,
+    hidden_ptr: u64,
+    hidden_len: u64,
+    ring: @|cs|::SiliconCmdRing,
+    scale_factor: u32,
+    hd_base_w: u32,
+    hd_base_h: u32,
+    flags: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok_args: bool8 = ctx.ready && runner.ready && (rdram_ptr != 0u64) && (rdram_len > 0u64)
+        && (hidden_ptr != 0u64) && (hidden_len > 0u64)
+        && (ring.word_count <= |cs|::SILICON_CMD_RING_WORDS);
+    transition ok_args {
+        false -> false,
+        true -> exec_now(ctx, runner, rdram_ptr, rdram_len, hidden_ptr, hidden_len, ring, scale_factor, hd_base_w, hd_base_h, flags)
+    }
+
+    machine exec_now(
+        ctx: @MetalContext,
+        runner: @mutable MetalN64Compute,
+        rdram_ptr: u64,
+        rdram_len: u64,
+        hidden_ptr: u64,
+        hidden_len: u64,
+        ring: @|cs|::SiliconCmdRing,
+        scale_factor: u32,
+        hd_base_w: u32,
+        hd_base_h: u32,
+        flags: u32
+    ) -> bool8
+        requires ring.word_count <= |cs|::SILICON_CMD_RING_WORDS
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let r_bytes: u64 = match rdram_len <= runner.rdram_buf.byte_len {
+            true -> rdram_len,
+            false -> runner.rdram_buf.byte_len
+        };
+        let h_bytes: u64 = match hidden_len <= runner.hidden_buf.byte_len {
+            true -> hidden_len,
+            false -> runner.hidden_buf.byte_len
+        };
+        _ = MacMetalObjC::memcpy_raw(runner.rdram_buf.contents, rdram_ptr, r_bytes);
+        _ = MacMetalObjC::memcpy_raw(runner.hidden_buf.contents, hidden_ptr, h_bytes);
+
+        let cmd_bytes: u64 = ring.word_count *% 4u64;
+        match cmd_bytes > 0u64 {
+            true -> {
+                _ = MacMetalObjC::memcpy_raw(runner.cmd_buf.contents, address_of(@ring.words[0u64]) as u64, cmd_bytes);
+            },
+            false -> {}
+        };
+
+        let params: [u32; 8] = [
+            (ring.word_count & 0xFFFF_FFFFu64) as u32,
+            (r_bytes & 0xFFFF_FFFFu64) as u32,
+            scale_factor,
+            hd_base_w,
+            hd_base_h,
+            flags,
+            0xFFFF_FFFFu32,
+            0u32
+        ];
+        _ = MacMetalObjC::memcpy_raw(runner.params_buf.contents, address_of(@params[0u64]) as u64, 32u64);
+
+        let pool: u64 = MacMetalObjC::autorelease_pool_push();
+        let cb: u64 = MacMetalObjC::msg0(ctx.queue, ctx.sel_command_buffer);
+        let enc: u64 = MacMetalObjC::msg0(cb, ctx.sel_compute_encoder);
+        MacMetalObjC::msg_void1(enc, ctx.sel_set_compute_pso, runner.pso);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.rdram_buf.handle, 0u64, 0u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hidden_buf.handle, 0u64, 1u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.cmd_buf.handle, 0u64, 2u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.params_buf.handle, 0u64, 3u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.state_buf.handle, 0u64, 4u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hd_buf.handle, 0u64, 5u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hd_z_buf.handle, 0u64, 6u64);
+        let is_hd_tiled: bool8 = (flags & 8u32) != 0u32;
+        let gx: u64 = match is_hd_tiled { true -> 4u64, false -> 1u64 };
+        let gy: u64 = match is_hd_tiled { true -> 4u64, false -> 1u64 };
+        let grid: [u64; 3] = [gx, gy, 1u64];
+        let tg: [u64; 3] = [256u64, 1u64, 1u64];
+        MacMetalObjC::msg_dispatch_threadgroups(enc, ctx.sel_dispatch_tg, @grid, @tg);
+        MacMetalObjC::msg_void0(enc, ctx.sel_end_encoding);
+        MacMetalObjC::msg_void0(cb, ctx.sel_commit);
+        MacMetalObjC::msg_void0(cb, ctx.sel_wait_completed);
+        MacMetalObjC::autorelease_pool_pop(pool);
+
+        match !is_hd_tiled {
+            true -> {
+                _ = MacMetalObjC::memcpy_raw(rdram_ptr, runner.rdram_buf.contents, r_bytes);
+                _ = MacMetalObjC::memcpy_raw(hidden_ptr, runner.hidden_buf.contents, h_bytes);
+            },
+            false -> {}
+        };
+        runner.dispatches = runner.dispatches +% 1u64;
+        true
+    }
+}
+
+// Execute an N64 RDP + VI `SiliconCmdRing` on the Apple Silicon Metal GPU over literal 8 MiB RDRAM + 1 MiB hidden!
+public machine run_metal_n64_compute(
+    ctx: @MetalContext,
+    runner: @mutable MetalN64Compute,
+    rdram_inout: @mutable [u8],
+    hidden_inout: @mutable [u8],
+    ring: @|cs|::SiliconCmdRing,
+    scale_factor: u32,
+    hd_base_w: u32,
+    hd_base_h: u32,
+    flags: u32 // bit 0 = enable_hd_render, bit 2 = vi_bgra_output (0=RGBA8, 1=BGRA8)
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok_args: bool8 = ctx.ready && runner.ready && (rdram_inout.length > 0u64) && (hidden_inout.length > 0u64)
+        && (ring.word_count <= |cs|::SILICON_CMD_RING_WORDS);
+    transition ok_args {
+        false -> false,
+        true -> exec_now(ctx, runner, rdram_inout, hidden_inout, ring, scale_factor, hd_base_w, hd_base_h, flags)
+    }
+
+    machine exec_now(
+        ctx: @MetalContext,
+        runner: @mutable MetalN64Compute,
+        rdram_inout: @mutable [u8],
+        hidden_inout: @mutable [u8],
+        ring: @|cs|::SiliconCmdRing,
+        scale_factor: u32,
+        hd_base_w: u32,
+        hd_base_h: u32,
+        flags: u32
+    ) -> bool8
+        requires rdram_inout.length > 0u64 && hidden_inout.length > 0u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let r_bytes: u64 = match rdram_inout.length <= runner.rdram_buf.byte_len {
+            true -> rdram_inout.length,
+            false -> runner.rdram_buf.byte_len
+        };
+        let h_bytes: u64 = match hidden_inout.length <= runner.hidden_buf.byte_len {
+            true -> hidden_inout.length,
+            false -> runner.hidden_buf.byte_len
+        };
+        let r_ptr: u64 = address_of(@mutable rdram_inout[0u64]) as u64;
+        let h_ptr: u64 = address_of(@mutable hidden_inout[0u64]) as u64;
+        _ = MacMetalObjC::memcpy_raw(runner.rdram_buf.contents, r_ptr, r_bytes);
+        _ = MacMetalObjC::memcpy_raw(runner.hidden_buf.contents, h_ptr, h_bytes);
+
+        let cmd_bytes: u64 = ring.word_count *% 4u64;
+        match cmd_bytes > 0u64 {
+            true -> {
+                _ = MacMetalObjC::memcpy_raw(runner.cmd_buf.contents, address_of(@ring.words[0u64]) as u64, cmd_bytes);
+            },
+            false -> {}
+        };
+
+        let params: [u32; 8] = [
+            (ring.word_count & 0xFFFF_FFFFu64) as u32,
+            (r_bytes & 0xFFFF_FFFFu64) as u32,
+            scale_factor,
+            hd_base_w,
+            hd_base_h,
+            flags,
+            0xFFFF_FFFFu32,
+            0u32
+        ];
+        _ = MacMetalObjC::memcpy_raw(runner.params_buf.contents, address_of(@params[0u64]) as u64, 32u64);
+
+        let pool: u64 = MacMetalObjC::autorelease_pool_push();
+        let cb: u64 = MacMetalObjC::msg0(ctx.queue, ctx.sel_command_buffer);
+        let enc: u64 = MacMetalObjC::msg0(cb, ctx.sel_compute_encoder);
+        MacMetalObjC::msg_void1(enc, ctx.sel_set_compute_pso, runner.pso);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.rdram_buf.handle, 0u64, 0u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hidden_buf.handle, 0u64, 1u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.cmd_buf.handle, 0u64, 2u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.params_buf.handle, 0u64, 3u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.state_buf.handle, 0u64, 4u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hd_buf.handle, 0u64, 5u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hd_z_buf.handle, 0u64, 6u64);
+        let is_hd_tiled_d: bool8 = (flags & 8u32) != 0u32;
+        let gx_d: u64 = match is_hd_tiled_d { true -> 4u64, false -> 1u64 };
+        let gy_d: u64 = match is_hd_tiled_d { true -> 4u64, false -> 1u64 };
+        let grid: [u64; 3] = [gx_d, gy_d, 1u64];
+        let tg: [u64; 3] = [256u64, 1u64, 1u64];
+        MacMetalObjC::msg_dispatch_threadgroups(enc, ctx.sel_dispatch_tg, @grid, @tg);
+        MacMetalObjC::msg_void0(enc, ctx.sel_end_encoding);
+        MacMetalObjC::msg_void0(cb, ctx.sel_commit);
+        MacMetalObjC::msg_void0(cb, ctx.sel_wait_completed);
+        MacMetalObjC::autorelease_pool_pop(pool);
+
+        _ = MacMetalObjC::memcpy_raw(r_ptr, runner.rdram_buf.contents, r_bytes);
+        _ = MacMetalObjC::memcpy_raw(h_ptr, runner.hidden_buf.contents, h_bytes);
+        runner.dispatches = runner.dispatches +% 1u64;
+        true
+    }
+}
+
+public machine upload_metal_n64_ram(
+    runner: @mutable MetalN64Compute,
+    rdram_in: @[u8],
+    hidden_in: @[u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = runner.ready && (runner.rdram_buf.contents != 0u64) && (runner.hidden_buf.contents != 0u64) && (rdram_in.length > 0u64) && (hidden_in.length > 0u64);
+    transition ok {
+        false -> false,
+        true -> do_up(runner, rdram_in, hidden_in)
+    }
+
+    machine do_up(runner: @mutable MetalN64Compute, rdram_in: @[u8], hidden_in: @[u8]) -> bool8
+        requires rdram_in.length > 0u64 && hidden_in.length > 0u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let r_bytes: u64 = match rdram_in.length <= runner.rdram_buf.byte_len { true -> rdram_in.length, false -> runner.rdram_buf.byte_len };
+        let h_bytes: u64 = match hidden_in.length <= runner.hidden_buf.byte_len { true -> hidden_in.length, false -> runner.hidden_buf.byte_len };
+        _ = MacMetalObjC::memcpy_raw(runner.rdram_buf.contents, address_of(@rdram_in[0u64]) as u64, r_bytes);
+        _ = MacMetalObjC::memcpy_raw(runner.hidden_buf.contents, address_of(@hidden_in[0u64]) as u64, h_bytes);
+        true
+    }
+}
+
+public machine readback_metal_n64_ram(
+    runner: @MetalN64Compute,
+    rdram_out: @mutable [u8],
+    hidden_out: @mutable [u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = runner.ready && (runner.rdram_buf.contents != 0u64) && (runner.hidden_buf.contents != 0u64) && (rdram_out.length > 0u64) && (hidden_out.length > 0u64);
+    transition ok {
+        false -> false,
+        true -> do_rb(runner, rdram_out, hidden_out)
+    }
+
+    machine do_rb(runner: @MetalN64Compute, rdram_out: @mutable [u8], hidden_out: @mutable [u8]) -> bool8
+        requires rdram_out.length > 0u64 && hidden_out.length > 0u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let r_bytes: u64 = match rdram_out.length <= runner.rdram_buf.byte_len { true -> rdram_out.length, false -> runner.rdram_buf.byte_len };
+        let h_bytes: u64 = match hidden_out.length <= runner.hidden_buf.byte_len { true -> hidden_out.length, false -> runner.hidden_buf.byte_len };
+        _ = MacMetalObjC::memcpy_raw(address_of(@mutable rdram_out[0u64]) as u64, runner.rdram_buf.contents, r_bytes);
+        _ = MacMetalObjC::memcpy_raw(address_of(@mutable hidden_out[0u64]) as u64, runner.hidden_buf.contents, h_bytes);
+        true
+    }
+}
+
+public machine run_metal_n64_compute_dispatch_only(
+    ctx: @MetalContext,
+    runner: @mutable MetalN64Compute,
+    ring: @|cs|::SiliconCmdRing,
+    r_bytes: u64,
+    scale_factor: u32,
+    hd_base_w: u32,
+    hd_base_h: u32,
+    flags: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = ctx.ready && runner.ready && (ring.word_count <= |cs|::SILICON_CMD_RING_WORDS);
+    transition ok {
+        false -> false,
+        true -> do_disp(ctx, runner, ring, r_bytes, scale_factor, hd_base_w, hd_base_h, flags)
+    }
+
+    machine do_disp(
+        ctx: @MetalContext,
+        runner: @mutable MetalN64Compute,
+        ring: @|cs|::SiliconCmdRing,
+        r_bytes: u64,
+        scale_factor: u32,
+        hd_base_w: u32,
+        hd_base_h: u32,
+        flags: u32
+    ) -> bool8
+        requires ring.word_count <= |cs|::SILICON_CMD_RING_WORDS
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let cmd_bytes: u64 = ring.word_count *% 4u64;
+        match cmd_bytes > 0u64 {
+            true -> { _ = MacMetalObjC::memcpy_raw(runner.cmd_buf.contents, address_of(@ring.words[0u64]) as u64, cmd_bytes); },
+            false -> {}
+        };
+        let params: [u32; 8] = [
+            (ring.word_count & 0xFFFF_FFFFu64) as u32,
+            (r_bytes & 0xFFFF_FFFFu64) as u32,
+            scale_factor,
+            hd_base_w,
+            hd_base_h,
+            flags,
+            0xFFFF_FFFFu32,
+            0u32
+        ];
+        _ = MacMetalObjC::memcpy_raw(runner.params_buf.contents, address_of(@params[0u64]) as u64, 32u64);
+
+        let pool: u64 = MacMetalObjC::autorelease_pool_push();
+        let cb: u64 = MacMetalObjC::msg0(ctx.queue, ctx.sel_command_buffer);
+        let enc: u64 = MacMetalObjC::msg0(cb, ctx.sel_compute_encoder);
+        MacMetalObjC::msg_void1(enc, ctx.sel_set_compute_pso, runner.pso);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.rdram_buf.handle, 0u64, 0u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hidden_buf.handle, 0u64, 1u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.cmd_buf.handle, 0u64, 2u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.params_buf.handle, 0u64, 3u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.state_buf.handle, 0u64, 4u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hd_buf.handle, 0u64, 5u64);
+        MacMetalObjC::msg_void3(enc, ctx.sel_set_buffer, runner.hd_z_buf.handle, 0u64, 6u64);
+        let is_hd_tiled_d: bool8 = (flags & 8u32) != 0u32;
+        let gx_d: u64 = match is_hd_tiled_d { true -> 4u64, false -> 1u64 };
+        let gy_d: u64 = match is_hd_tiled_d { true -> 4u64, false -> 1u64 };
+        let grid: [u64; 3] = [gx_d, gy_d, 1u64];
+        let tg: [u64; 3] = [256u64, 1u64, 1u64];
+        MacMetalObjC::msg_dispatch_threadgroups(enc, ctx.sel_dispatch_tg, @grid, @tg);
+        MacMetalObjC::msg_void0(enc, ctx.sel_end_encoding);
+        MacMetalObjC::msg_void0(cb, ctx.sel_commit);
+        MacMetalObjC::msg_void0(cb, ctx.sel_wait_completed);
+        MacMetalObjC::autorelease_pool_pop(pool);
+
+        runner.dispatches = runner.dispatches +% 1u64;
+        true
+    }
+}
+
+public machine readback_metal_n64_hd_u32(
+    runner: @MetalN64Compute,
+    dst_pixels: @mutable [u32]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = runner.ready && (runner.hd_buf.contents != 0u64) && (dst_pixels.length > 0u64);
+    transition ok {
+        false -> false,
+        true -> do_copy(runner, dst_pixels)
+    }
+
+    machine do_copy(runner: @MetalN64Compute, dst: @mutable [u32]) -> bool8
+        requires dst.length > 0u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let n_bytes: u64 = match (dst.length *% 4u64) <= runner.hd_buf.byte_len {
+            true -> dst.length *% 4u64,
+            false -> runner.hd_buf.byte_len
+        };
+        _ = MacMetalObjC::memcpy_raw(address_of(@mutable dst[0u64]) as u64, runner.hd_buf.contents, n_bytes);
+        true
+    }
+}
+
+public machine readback_metal_n64_hd_ptr(
+    runner: @MetalN64Compute,
+    dst_ptr: u64,
+    dst_len: u64
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = runner.ready && (runner.hd_buf.contents != 0u64) && (dst_ptr != 0u64) && (dst_len > 0u64);
+    transition ok {
+        false -> false,
+        true -> do_copy(runner, dst_ptr, dst_len)
+    }
+
+    machine do_copy(runner: @MetalN64Compute, dst_ptr: u64, dst_len: u64) -> bool8
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let n_bytes: u64 = match dst_len <= runner.hd_buf.byte_len {
+            true -> dst_len,
+            false -> runner.hd_buf.byte_len
+        };
+        _ = MacMetalObjC::memcpy_raw(dst_ptr, runner.hd_buf.contents, n_bytes);
+        true
+    }
+}
+
+public machine readback_metal_n64_hd_bytes(
+    runner: @MetalN64Compute,
+    dst_bytes: @mutable [u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = runner.ready && (runner.hd_buf.contents != 0u64) && (dst_bytes.length > 0u64);
+    transition ok {
+        false -> false,
+        true -> do_copy(runner, dst_bytes)
+    }
+
+    machine do_copy(runner: @MetalN64Compute, dst: @mutable [u8]) -> bool8
+        requires dst.length > 0u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let n_bytes: u64 = match dst.length <= runner.hd_buf.byte_len {
+            true -> dst.length,
+            false -> runner.hd_buf.byte_len
+        };
+        _ = MacMetalObjC::memcpy_raw(address_of(@mutable dst[0u64]) as u64, runner.hd_buf.contents, n_bytes);
+        true
     }
 }
 

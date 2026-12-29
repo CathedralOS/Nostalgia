@@ -92,7 +92,18 @@ public machine write_dp(
         rdp.dp_end = value & 0x00FF_FFF8u32;
         let has_start: bool8 = (rdp.dp_status & DP_STATUS_START_VALID) != 0u32;
         maybe_latch_start(rdp, has_start);
-        process_rdp_commands(rdp, io, rdram, hidden, dmem);
+        let frozen: bool8 = (rdp.dp_status & DP_STATUS_FREEZE) != 0u32;
+        transition rdp.defer_to_external_gpu {
+            false -> process_rdp_commands(rdp, io, rdram, hidden, dmem),
+            true -> mark_defer(rdp, !frozen && (rdp.dp_current < rdp.dp_end))
+        }
+
+        machine mark_defer(rdp: @mutable RdpState, has_work: bool8) reaches none {
+            match has_work {
+                true -> { rdp.pending_gpu_flush = true; },
+                false -> {}
+            };
+        }
 
         machine maybe_latch_start(
             rdp: @mutable RdpState,
@@ -134,9 +145,15 @@ public machine write_dp(
         let reset_clock: bool8 = (value & 0x0200u32) != 0u32;
         maybe_reset_clock(rdp, reset_clock);
         let unfrozen: bool8 = (st & DP_STATUS_FREEZE) == 0u32;
-        transition unfrozen && (rdp.dp_current < rdp.dp_end) {
-            true -> process_rdp_commands(rdp, io, rdram, hidden, dmem),
-            false -> {}
+        let has_work: bool8 = unfrozen && (rdp.dp_current < rdp.dp_end);
+        transition {
+            !has_work -> {},
+            rdp.defer_to_external_gpu -> mark_defer_st(rdp),
+            _ -> process_rdp_commands(rdp, io, rdram, hidden, dmem)
+        }
+
+        machine mark_defer_st(rdp: @mutable RdpState) reaches none {
+            rdp.pending_gpu_flush = true;
         }
 
         machine apply_pair(
@@ -464,5 +481,608 @@ public machine process_rdp_commands(
         rdp.color_size = ((w >> 51u64) & 3u64) as u8;
         rdp.color_width = (((w >> 32u64) & 0x3FFu64) as u32) +% 1u32;
         rdp.color_addr = (w & 0x00FF_FFFFu64) as u32;
+    }
+}
+
+// ============================================================================
+// Level-2 Compute-Silicon GPU Offload & Differential Proof Helpers (`reaches none`)
+// ============================================================================
+
+// Execute any deferred RDP command batch on the canonical CPU rasterizer.
+public machine flush_pending_rdp_cpu(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |rcp_io|::RcpIoState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @[u8; 4096]
+)
+    reaches none
+{
+    rdp.pending_gpu_flush = false;
+    process_rdp_commands(rdp, io, rdram, hidden, dmem);
+}
+
+// Extract pending raw RDP 64-bit commands (`dp_current..dp_end`) into Compute-Silicon
+// packet format `(1<<24)|(cmd_id<<16)|(1+2*qwords), dp_clock, hi32, lo32, ...`.
+// When `advance_regs_only == true`, advances `dp_current`, `dp_clock`, `MI_INTR_DP`,
+// and lightweight RDP state registers without running CPU rasterization.
+// Returns `true` if more commands remain in `dp_current..dp_end` (chunked flush needed).
+public machine extract_pending_rdp_packets(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |rcp_io|::RcpIoState,
+    rdram: @mutable [u8],
+    dmem: @[u8; 4096],
+    out_words: @mutable [u32],
+    out_word_count: @mutable u64,
+    out_cmd_count: @mutable u64,
+    advance_regs_only: bool8
+) -> bool8
+    reaches none
+{
+    let frozen: bool8 = (rdp.dp_status & DP_STATUS_FREEZE) != 0u32;
+    transition frozen {
+        true -> finish_frozen(rdp, advance_regs_only),
+        false -> scan_loop(rdp, io, rdram, dmem, out_words, out_word_count, out_cmd_count, advance_regs_only, rdp.dp_current, rdp.dp_clock, 8192u64)
+    }
+
+    machine finish_frozen(rdp: @mutable |registers|::RdpState, adv: bool8) -> bool8 reaches none {
+        match adv { true -> { rdp.pending_gpu_flush = false; }, false -> {} };
+        false
+    }
+
+    machine scan_loop(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        dmem: @[u8; 4096],
+        out_words: @mutable [u32],
+        out_wc: @mutable u64,
+        out_cc: @mutable u64,
+        adv: bool8,
+        cur_addr: u32,
+        cur_clk: u32,
+        budget: u64
+    ) -> bool8
+        terminates by budget
+        reaches none
+    {
+        let has_more: bool8 = (budget > 0u64) && (cur_addr < rdp.dp_end);
+        transition has_more {
+            false -> finish_done(rdp, adv, cur_addr, cur_clk),
+            true -> try_emit_one(rdp, io, rdram, dmem, out_words, out_wc, out_cc, adv, cur_addr, cur_clk, budget)
+        }
+    }
+
+    machine finish_done(rdp: @mutable |registers|::RdpState, adv: bool8, cur_addr: u32, cur_clk: u32) -> bool8 reaches none {
+        match adv {
+            true -> {
+                rdp.dp_current = cur_addr;
+                rdp.dp_clock = cur_clk;
+                rdp.pending_gpu_flush = false;
+            },
+            false -> {}
+        };
+        false
+    }
+
+    machine finish_chunk(rdp: @mutable |registers|::RdpState, adv: bool8, cur_addr: u32, cur_clk: u32) -> bool8 reaches none {
+        match adv {
+            true -> {
+                rdp.dp_current = cur_addr;
+                rdp.dp_clock = cur_clk;
+                rdp.pending_gpu_flush = cur_addr < rdp.dp_end;
+            },
+            false -> {}
+        };
+        true
+    }
+
+    machine try_emit_one(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        dmem: @[u8; 4096],
+        out_words: @mutable [u32],
+        out_wc: @mutable u64,
+        out_cc: @mutable u64,
+        adv: bool8,
+        cur_addr: u32,
+        cur_clk: u32,
+        budget: u64
+    ) -> bool8
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let use_xbus: bool8 = (rdp.dp_status & DP_STATUS_XBUS_DMEM_DMA) != 0u32;
+        let w0: u64 = |registers|::read_cmd_word64(rdram, dmem, use_xbus, cur_addr);
+        let cmd_id: u32 = ((w0 >> 56u64) & 0x3Fu64) as u32;
+        let qwords: u32 = |registers|::command_word_length(cmd_id);
+        let qwords_safe: u64 = match qwords <= 22u32 { true -> qwords as u64, false -> 22u64 };
+        let byte_len: u32 = (qwords_safe as u32) *% 8u32;
+        let avail: u32 = rdp.dp_end -% cur_addr;
+        let pkt_u32: u64 = 2u64 + (qwords_safe * 2u64);
+        let wc: u64 = $out_wc;
+        let fits: bool8 = (pkt_u32 <= out_words.length) && (wc <= out_words.length - pkt_u32);
+        transition {
+            avail < byte_len -> finish_done(rdp, adv, cur_addr, cur_clk),
+            !fits -> finish_chunk(rdp, adv, cur_addr, cur_clk),
+            _ -> emit_and_step(rdp, io, rdram, dmem, out_words, out_wc, out_cc, adv, use_xbus, cur_addr, cur_clk, cmd_id, w0, qwords_safe, byte_len, wc, budget)
+        }
+    }
+
+    machine push_w32(out_words: @mutable [u32], out_wc: @mutable u64, val: u32) reaches none {
+        let idx: u64 = $out_wc;
+        transition idx < out_words.length {
+            false -> {},
+            true -> store_w32(out_words, out_wc, idx, val)
+        }
+        machine store_w32(out_words: @mutable [u32], out_wc: @mutable u64, idx: u64, val: u32)
+            requires idx < out_words.length
+            reaches none
+        {
+            out_words[idx] = val;
+            $out_wc = idx + 1u64;
+        }
+    }
+
+    machine emit_and_step(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        dmem: @[u8; 4096],
+        out_words: @mutable [u32],
+        out_wc: @mutable u64,
+        out_cc: @mutable u64,
+        adv: bool8,
+        use_xbus: bool8,
+        cur_addr: u32,
+        cur_clk: u32,
+        cmd_id: u32,
+        w0: u64,
+        qwords: u64,
+        byte_len: u32,
+        wc: u64,
+        budget: u64
+    ) -> bool8
+        requires budget > 0u64 && qwords <= 22u64
+        terminates by budget
+        reaches none
+    {
+        let _wc: u64 = wc;
+        let payload_u32: u32 = 1u32 + ((qwords as u32) * 2u32);
+        let hdr: u32 = (1u32 <<% 24u32) | ((cmd_id & 0x3Fu32) <<% 16u32) | (payload_u32 & 0xFFFFu32);
+        push_w32(out_words, out_wc, hdr);
+        push_w32(out_words, out_wc, cur_clk);
+        copy_qwords(rdram, dmem, use_xbus, cur_addr, out_words, out_wc, 0u64, qwords);
+        $out_cc = $out_cc +% 1u64;
+        match adv {
+            true -> {
+                apply_reg_only_cmd(rdp, io, cmd_id, w0);
+                rdp.commands_processed = rdp.commands_processed +% 1u64;
+            },
+            false -> {}
+        };
+        scan_loop(rdp, io, rdram, dmem, out_words, out_wc, out_cc, adv, cur_addr +% byte_len, cur_clk +% 16u32, budget - 1u64)
+    }
+
+    machine copy_qwords(
+        rdram: @mutable [u8],
+        dmem: @[u8; 4096],
+        use_xbus: bool8,
+        cmd_addr: u32,
+        out_words: @mutable [u32],
+        out_wc: @mutable u64,
+        q: u64,
+        q_lim: u64
+    )
+        requires q <= q_lim && q_lim <= 22u64
+        terminates by q_lim - q
+        reaches none
+    {
+        transition q < q_lim {
+            false -> {},
+            true -> step_cq(rdram, dmem, use_xbus, cmd_addr, out_words, out_wc, q, q_lim)
+        }
+    }
+
+    machine step_cq(
+        rdram: @mutable [u8],
+        dmem: @[u8; 4096],
+        use_xbus: bool8,
+        cmd_addr: u32,
+        out_words: @mutable [u32],
+        out_wc: @mutable u64,
+        q: u64,
+        q_lim: u64
+    )
+        requires q < q_lim && q_lim <= 22u64
+        terminates by q_lim - q
+        reaches none
+    {
+        let w: u64 = |registers|::read_cmd_word64(rdram, dmem, use_xbus, cmd_addr +% ((q as u32) *% 8u32));
+        push_w32(out_words, out_wc, ((w >> 32u64) & 0xFFFF_FFFFu64) as u32);
+        push_w32(out_words, out_wc, (w & 0xFFFF_FFFFu64) as u32);
+        copy_qwords(rdram, dmem, use_xbus, cmd_addr, out_words, out_wc, q + 1u64, q_lim);
+    }
+
+    machine sext9_i16(raw9: u32) -> i16 reaches none {
+        let m: u32 = raw9 & 0x1FFu32;
+        transition (m & 0x100u32) != 0u32 { true -> ((m as i32) -% 512i32) as i16, false -> m as i16 }
+    }
+
+    machine apply_reg_only_cmd(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        cmd_id: u32,
+        w: u64
+    )
+        reaches none
+    {
+        match cmd_id {
+            0x29u32 -> { rdp.sync_full_count = rdp.sync_full_count +% 1u64; |rcp_io|::mi_set_interrupt(io, |rcp_io|::MI_INTR_DP); },
+            0x2Au32 -> {
+                rdp.key_width_g = ((w >> 44u64) & 0xFFFu64) as u16; rdp.key_width_b = ((w >> 32u64) & 0xFFFu64) as u16;
+                rdp.key_center_g = ((w >> 24u64) & 0xFFu64) as u8; rdp.key_scale_g = ((w >> 16u64) & 0xFFu64) as u8;
+                rdp.key_center_b = ((w >> 8u64) & 0xFFu64) as u8; rdp.key_scale_b = (w & 0xFFu64) as u8;
+            },
+            0x2Bu32 -> {
+                rdp.key_width_r = ((w >> 16u64) & 0xFFFu64) as u16; rdp.key_center_r = ((w >> 8u64) & 0xFFu64) as u8; rdp.key_scale_r = (w & 0xFFu64) as u8;
+            },
+            0x2Cu32 -> {
+                rdp.k0 = sext9_i16(((w >> 45u64) & 0x1FFu64) as u32); rdp.k1 = sext9_i16(((w >> 36u64) & 0x1FFu64) as u32);
+                rdp.k2 = sext9_i16(((w >> 27u64) & 0x1FFu64) as u32); rdp.k3 = sext9_i16(((w >> 18u64) & 0x1FFu64) as u32);
+                rdp.k4 = ((w >> 9u64) & 0xFFu64) as u8; rdp.k5 = (w & 0xFFu64) as u8;
+            },
+            0x2Du32 -> {
+                rdp.scissor_xh = ((w >> 44u64) & 0xFFFu64) as u32; rdp.scissor_yh = ((w >> 32u64) & 0xFFFu64) as u32;
+                rdp.scissor_xl = ((w >> 12u64) & 0xFFFu64) as u32; rdp.scissor_yl = (w & 0xFFFu64) as u32;
+            },
+            0x2Eu32 -> { rdp.prim_depth_z = ((w >> 16u64) & 0x7FFFu64) as u16; rdp.prim_depth_dz = (w & 0xFFFFu64) as u16; },
+            0x2Fu32 -> { rdp.other_modes_hi = ((w >> 32u64) & 0x00FF_FFFFu64) as u32; rdp.other_modes_lo = (w & 0xFFFF_FFFFu64) as u32; },
+            0x30u32 -> {
+                let ti: u64 = (w >> 24u64) & 7u64;
+                rdp.tiles[ti].sl = ((w >> 44u64) & 0xFFFu64) as u16; rdp.tiles[ti].tl = ((w >> 32u64) & 0xFFFu64) as u16;
+                rdp.tiles[ti].sh = ((w >> 12u64) & 0xFFFu64) as u16; rdp.tiles[ti].th = (w & 0xFFFu64) as u16;
+            },
+            0x32u32 -> {
+                let ti: u64 = (w >> 24u64) & 7u64;
+                rdp.tiles[ti].sl = ((w >> 44u64) & 0xFFFu64) as u16; rdp.tiles[ti].tl = ((w >> 32u64) & 0xFFFu64) as u16;
+                rdp.tiles[ti].sh = ((w >> 12u64) & 0xFFFu64) as u16; rdp.tiles[ti].th = (w & 0xFFFu64) as u16;
+            },
+            0x33u32 -> {
+                let ti: u64 = (w >> 24u64) & 7u64;
+                rdp.tiles[ti].sl = ((w >> 44u64) & 0xFFFu64) as u16; rdp.tiles[ti].tl = ((w >> 32u64) & 0xFFFu64) as u16;
+                rdp.tiles[ti].sh = ((w >> 12u64) & 0xFFFu64) as u16; rdp.tiles[ti].th = (w & 0xFFFu64) as u16;
+            },
+            0x34u32 -> {
+                let ti: u64 = (w >> 24u64) & 7u64;
+                rdp.tiles[ti].sl = ((w >> 44u64) & 0xFFFu64) as u16; rdp.tiles[ti].tl = ((w >> 32u64) & 0xFFFu64) as u16;
+                rdp.tiles[ti].sh = ((w >> 12u64) & 0xFFFu64) as u16; rdp.tiles[ti].th = (w & 0xFFFu64) as u16;
+            },
+            0x35u32 -> {
+                let ti: u64 = (w >> 24u64) & 7u64;
+                rdp.tiles[ti].format = ((w >> 53u64) & 7u64) as u8; rdp.tiles[ti].size = ((w >> 51u64) & 3u64) as u8;
+                rdp.tiles[ti].line = ((w >> 41u64) & 0x1FFu64) as u16; rdp.tiles[ti].tmem_addr = ((w >> 32u64) & 0x1FFu64) as u16;
+                rdp.tiles[ti].palette = ((w >> 20u64) & 0x0Fu64) as u8;
+                rdp.tiles[ti].clamp_t = ((w >> 19u64) & 1u64) != 0u64; rdp.tiles[ti].mirror_t = ((w >> 18u64) & 1u64) != 0u64;
+                rdp.tiles[ti].mask_t = ((w >> 14u64) & 0x0Fu64) as u8; rdp.tiles[ti].shift_t = ((w >> 10u64) & 0x0Fu64) as u8;
+                rdp.tiles[ti].clamp_s = ((w >> 9u64) & 1u64) != 0u64; rdp.tiles[ti].mirror_s = ((w >> 8u64) & 1u64) != 0u64;
+                rdp.tiles[ti].mask_s = ((w >> 4u64) & 0x0Fu64) as u8; rdp.tiles[ti].shift_s = (w & 0x0Fu64) as u8;
+            },
+            0x36u32 -> { rdp.rects_drawn = rdp.rects_drawn +% 1u64; },
+            0x24u32 -> { rdp.rects_drawn = rdp.rects_drawn +% 1u64; },
+            0x25u32 -> { rdp.rects_drawn = rdp.rects_drawn +% 1u64; },
+            0x37u32 -> { rdp.fill_color = (w & 0xFFFF_FFFFu64) as u32; },
+            0x38u32 -> { rdp.fog_color = (w & 0xFFFF_FFFFu64) as u32; },
+            0x39u32 -> { rdp.blend_color = (w & 0xFFFF_FFFFu64) as u32; },
+            0x3Au32 -> {
+                rdp.prim_min_level = ((w >> 40u64) & 0x1Fu64) as u8; rdp.prim_lod_frac = ((w >> 32u64) & 0xFFu64) as u8;
+                rdp.prim_color = (w & 0xFFFF_FFFFu64) as u32;
+            },
+            0x3Bu32 -> { rdp.env_color = (w & 0xFFFF_FFFFu64) as u32; },
+            0x3Cu32 -> { rdp.combine_hi = ((w >> 32u64) & 0x00FF_FFFFu64) as u32; rdp.combine_lo = (w & 0xFFFF_FFFFu64) as u32; },
+            0x3Du32 -> {
+                rdp.tex_format = ((w >> 53u64) & 7u64) as u8; rdp.tex_size = ((w >> 51u64) & 3u64) as u8;
+                rdp.tex_width = (((w >> 32u64) & 0x3FFu64) as u32) +% 1u32; rdp.tex_addr = (w & 0x00FF_FFFFu64) as u32;
+            },
+            0x3Eu32 -> { rdp.z_addr = (w & 0x00FF_FFFFu64) as u32; },
+            0x3Fu32 -> {
+                rdp.color_format = ((w >> 53u64) & 7u64) as u8; rdp.color_size = ((w >> 51u64) & 3u64) as u8;
+                rdp.color_width = (((w >> 32u64) & 0x3FFu64) as u32) +% 1u32; rdp.color_addr = (w & 0x00FF_FFFFu64) as u32;
+            },
+            _ -> {
+                match (cmd_id >= 0x08u32) && (cmd_id <= 0x0Fu32) {
+                    true -> { rdp.triangles_drawn = rdp.triangles_drawn +% 1u64; },
+                    false -> {}
+                };
+            }
+        };
+    }
+}
+
+// Pack complete `RdpState` (registers + 8 tile descriptors + 4 KiB TMEM) into the 1152-word
+// Compute-Silicon `state_buf` layout (`4608` bytes).
+public machine pack_rdp_state_u32(
+    rdp: @|registers|::RdpState,
+    dst: @mutable [u32]
+)
+    reaches none
+{
+    transition dst.length >= 1152u64 {
+        false -> {},
+        true -> do_pack(rdp, dst)
+    }
+
+    machine i16_u16(v: i16) -> u32 reaches none {
+        let i: i32 = v as i32;
+        transition i < 0i32 {
+            true -> (i +% 65536i32) as u32,
+            false -> (i & 0xFFFFi32) as u32
+        }
+    }
+
+    machine do_pack(rdp: @|registers|::RdpState, dst: @mutable [u32])
+        requires dst.length >= 1152u64
+        reaches none
+    {
+        dst[0u64] = (rdp.color_format as u32)
+            | ((rdp.color_size as u32) <<% 8u32)
+            | ((rdp.tex_format as u32) <<% 16u32)
+            | ((rdp.tex_size as u32) <<% 24u32);
+        dst[1u64] = rdp.color_width;
+        dst[2u64] = rdp.color_addr;
+        dst[3u64] = rdp.z_addr;
+        dst[4u64] = rdp.tex_width;
+        dst[5u64] = rdp.tex_addr;
+        dst[6u64] = rdp.scissor_xh;
+        dst[7u64] = rdp.scissor_yh;
+        dst[8u64] = rdp.scissor_xl;
+        dst[9u64] = rdp.scissor_yl;
+        dst[10u64] = rdp.other_modes_hi;
+        dst[11u64] = rdp.other_modes_lo;
+        dst[12u64] = rdp.combine_hi;
+        dst[13u64] = rdp.combine_lo;
+        dst[14u64] = rdp.fill_color;
+        dst[15u64] = rdp.fog_color;
+        dst[16u64] = rdp.blend_color;
+        dst[17u64] = rdp.prim_color;
+        dst[18u64] = rdp.env_color;
+        dst[19u64] = (rdp.prim_min_level as u32) | ((rdp.prim_lod_frac as u32) <<% 8u32);
+        dst[20u64] = (rdp.prim_depth_z as u32) | ((rdp.prim_depth_dz as u32) <<% 16u32);
+        dst[21u64] = i16_u16(rdp.k0) | (i16_u16(rdp.k1) <<% 16u32);
+        dst[22u64] = i16_u16(rdp.k2) | (i16_u16(rdp.k3) <<% 16u32);
+        dst[23u64] = (rdp.k4 as u32) | ((rdp.k5 as u32) <<% 8u32)
+            | ((rdp.key_center_r as u32) <<% 16u32) | ((rdp.key_center_g as u32) <<% 24u32);
+        dst[24u64] = (rdp.key_center_b as u32) | ((rdp.key_scale_r as u32) <<% 8u32)
+            | ((rdp.key_scale_g as u32) <<% 16u32) | ((rdp.key_scale_b as u32) <<% 24u32);
+        dst[25u64] = (rdp.key_width_r as u32) | ((rdp.key_width_g as u32) <<% 16u32);
+        dst[26u64] = rdp.key_width_b as u32;
+        dst[27u64] = rdp.dp_clock;
+        dst[28u64] = 0u32; dst[29u64] = 0u32; dst[30u64] = 0u32; dst[31u64] = 0u32;
+        pack_tiles(rdp, dst, 0u64);
+        pack_tmem(rdp, dst, 0u64);
+    }
+
+    machine pack_tiles(rdp: @|registers|::RdpState, dst: @mutable [u32], i: u64)
+        requires dst.length >= 1152u64 && i <= 8u64
+        terminates by 8u64 - i
+        reaches none
+    {
+        transition i < 8u64 {
+            false -> {},
+            true -> step_t(rdp, dst, i)
+        }
+    }
+
+    machine step_t(rdp: @|registers|::RdpState, dst: @mutable [u32], i: u64)
+        requires dst.length >= 1152u64 && i < 8u64
+        terminates by 8u64 - i
+        reaches none
+    {
+        let t: |registers|::RdpTile = rdp.tiles[i];
+        let base: u64 = 32u64 + i * 4u64;
+        dst[base] = ((t.format as u32) & 7u32)
+            | (((t.size as u32) & 3u32) <<% 3u32)
+            | (((t.palette as u32) & 15u32) <<% 5u32)
+            | (match t.clamp_t { true -> 1u32, false -> 0u32 } <<% 9u32)
+            | (match t.mirror_t { true -> 1u32, false -> 0u32 } <<% 10u32)
+            | (match t.clamp_s { true -> 1u32, false -> 0u32 } <<% 11u32)
+            | (match t.mirror_s { true -> 1u32, false -> 0u32 } <<% 12u32)
+            | (((t.mask_t as u32) & 15u32) <<% 16u32)
+            | (((t.shift_t as u32) & 15u32) <<% 20u32)
+            | (((t.mask_s as u32) & 15u32) <<% 24u32)
+            | (((t.shift_s as u32) & 15u32) <<% 28u32);
+        dst[base + 1u64] = (t.line as u32) | ((t.tmem_addr as u32) <<% 16u32);
+        dst[base + 2u64] = (t.sl as u32) | ((t.tl as u32) <<% 16u32);
+        dst[base + 3u64] = (t.sh as u32) | ((t.th as u32) <<% 16u32);
+        pack_tiles(rdp, dst, i + 1u64);
+    }
+
+    machine pack_tmem(rdp: @|registers|::RdpState, dst: @mutable [u32], i: u64)
+        requires dst.length >= 1152u64 && i <= 1024u64
+        terminates by 1024u64 - i
+        reaches none
+    {
+        transition i < 1024u64 {
+            false -> {},
+            true -> step_m(rdp, dst, i)
+        }
+    }
+
+    machine step_m(rdp: @|registers|::RdpState, dst: @mutable [u32], i: u64)
+        requires dst.length >= 1152u64 && i < 1024u64
+        terminates by 1024u64 - i
+        reaches none
+    {
+        let b: u64 = i * 4u64;
+        dst[64u64 + i] = (rdp.tmem[b] as u32)
+            | ((rdp.tmem[b + 1u64] as u32) <<% 8u32)
+            | ((rdp.tmem[b + 2u64] as u32) <<% 16u32)
+            | ((rdp.tmem[b + 3u64] as u32) <<% 24u32);
+        pack_tmem(rdp, dst, i + 1u64);
+    }
+}
+
+// Replay a coalesced `SiliconCmdRing` of raw N64 RDP packets (`op == 1`) through the
+// exact canonical CPU RDP pipeline (for differential parity proofs against GPU Compute-Silicon).
+public machine replay_rdp_packet_ring_cpu(
+    rdp: @mutable |registers|::RdpState,
+    io: @mutable |rcp_io|::RcpIoState,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    words: @[u32],
+    word_count: u64
+)
+    reaches none
+{
+    let lim: u64 = match word_count <= words.length { true -> word_count, false -> words.length };
+    let saved_status: u32 = rdp.dp_status;
+    let saved_cur: u32 = rdp.dp_current;
+    let saved_end: u32 = rdp.dp_end;
+    let saved_defer: bool8 = rdp.defer_to_external_gpu;
+    rdp.defer_to_external_gpu = false;
+    mutable scratch: [u8; 4096];
+    step_pkt(rdp, io, rdram, hidden, @mutable scratch, words, 0u64, lim);
+    rdp.dp_status = saved_status;
+    rdp.dp_current = saved_cur;
+    rdp.dp_end = saved_end;
+    rdp.defer_to_external_gpu = saved_defer;
+
+    machine step_pkt(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        scratch: @mutable [u8; 4096],
+        words: @[u32],
+        pc: u64,
+        lim: u64
+    )
+        requires pc <= lim && lim <= words.length
+        terminates by lim - pc
+        reaches none
+    {
+        transition pc < lim {
+            false -> {},
+            true -> parse_one(rdp, io, rdram, hidden, scratch, words, pc, lim)
+        }
+    }
+
+    machine read_w32(words: @[u32], idx: u64) -> u32 reaches none {
+        transition idx < words.length {
+            false -> 0u32,
+            true -> load_w(words, idx)
+        }
+        machine load_w(words: @[u32], idx: u64) -> u32 requires idx < words.length reaches none {
+            words[idx]
+        }
+    }
+
+    machine parse_one(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        scratch: @mutable [u8; 4096],
+        words: @[u32],
+        pc: u64,
+        lim: u64
+    )
+        requires pc < lim && lim <= words.length
+        terminates by lim - pc
+        reaches none
+    {
+        let hdr: u32 = words[pc];
+        let op: u32 = (hdr >> 24u32) & 0xFFu32;
+        let plen: u64 = (hdr & 0xFFFFu32) as u64;
+        let base: u64 = pc + 1u64;
+        let fits: bool8 = plen <= (lim - base);
+        transition fits {
+            false -> {},
+            true -> run_one(rdp, io, rdram, hidden, scratch, words, op, base, plen, lim)
+        }
+    }
+
+    machine run_one(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        scratch: @mutable [u8; 4096],
+        words: @[u32],
+        op: u32,
+        base: u64,
+        plen: u64,
+        lim: u64
+    )
+        requires base <= lim && plen <= lim - base && lim <= words.length
+        terminates by lim - base
+        reaches none
+    {
+        match (op == 1u32) && (plen >= 3u64) && (plen <= 45u64) {
+            true -> exec_raw(rdp, io, rdram, hidden, scratch, words, base, plen),
+            false -> {}
+        };
+        step_pkt(rdp, io, rdram, hidden, scratch, words, base + plen, lim);
+    }
+
+    machine exec_raw(
+        rdp: @mutable |registers|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        scratch: @mutable [u8; 4096],
+        words: @[u32],
+        base: u64,
+        plen: u64
+    )
+        requires plen >= 3u64 && plen <= 45u64
+        reaches none
+    {
+        let cmd_clk: u32 = read_w32(words, base);
+        let u32_cnt: u64 = plen - 1u64;
+        copy_u32_be(scratch, words, base +% 1u64, 0u64, u32_cnt);
+        rdp.dp_clock = cmd_clk;
+        rdp.dp_status = DP_STATUS_XBUS_DMEM_DMA;
+        rdp.dp_current = 0u32;
+        rdp.dp_end = ((u32_cnt * 4u64) & 0xFFFFu64) as u32;
+        process_rdp_commands(rdp, io, rdram, hidden, @$scratch);
+    }
+
+    machine copy_u32_be(
+        dst: @mutable [u8; 4096],
+        src: @[u32],
+        src_base: u64,
+        i: u64,
+        n: u64
+    )
+        requires i <= n && n <= 44u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n {
+            false -> {},
+            true -> step_c(dst, src, src_base, i, n)
+        }
+        machine step_c(
+            dst: @mutable [u8; 4096],
+            src: @[u32],
+            src_base: u64,
+            i: u64,
+            n: u64
+        )
+            requires i < n && n <= 44u64
+            terminates by n - i
+            reaches none
+        {
+            let w: u32 = read_w32(src, src_base +% i);
+            let o: u64 = i * 4u64;
+            dst[o] = ((w >> 24u32) & 0xFFu32) as u8;
+            dst[o + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+            dst[o + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+            dst[o + 3u64] = (w & 0xFFu32) as u8;
+            copy_u32_be(dst, src, src_base, i + 1u64, n);
+        }
     }
 }

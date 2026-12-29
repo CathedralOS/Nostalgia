@@ -9,7 +9,9 @@ use {audio}/pcm.omg;
 use {nostalgia_console_n64}/console.omg as n64_con;
 use {nostalgia_gbc_core}/memory.omg as gbc_mem;
 use {nostalgia_host_audio}/audio.omg as host_audio;
+use {nostalgia_host_graphics}/compute_silicon.omg as cs;
 use {nostalgia_host_input_macos}/gamepad_macos.omg as gpad_mac;
+use {silicon_core}/fault.omg as silicon_fault;
 use {nostalgia_host_library}/library.omg as host_lib;
 use {nostalgia_host_library}/scanner.omg as lib_scan;
 use {nostalgia_media_cartridges}/n64_header.omg as n64_hdr;
@@ -133,6 +135,149 @@ machine write_u64_decimal(val: u64)
     }
 }
 
+machine step_n64_metal_compute_frame(
+    gpu_present: @mutable |gpu_host|::GpuPresentState,
+    mgr: @mutable |sess|::DesktopSessionManager,
+    volume_percent: u8,
+    rdp_mode: u8,
+    n64: @mutable |n64_con|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    rom_view: @[u8],
+    sram: @mutable [u8],
+    rgba_bank: @mutable [u8]
+)
+    reaches |unsafe|::ForeignCodeExecution
+{
+    |sess|::begin_n64_gpu_frame(mgr, |sess|::FRAME_STEP_PICOSECONDS, n64);
+    let scale: u32 = match rdp_mode {
+        2u8 -> 2u32,
+        3u8 -> 4u32,
+        _ -> 1u32
+    };
+    let hd_flags: u32 = match scale > 1u32 { true -> 9u32, false -> 0u32 };
+    mutable ring: |cs|::SiliconCmdRing;
+    |cs|::reset_cmd_ring(@mutable ring);
+    |n64_con|::set_external_gpu_defer(n64, true);
+    mutable synced_hd_frame: bool8 = false;
+    run_metal_batches(gpu_present, n64, rdram, rdram_hidden, rom_view, sram, @mutable ring, scale, hd_flags, @mutable synced_hd_frame, 0u64);
+    |n64_con|::set_external_gpu_defer(n64, false);
+
+    // Canonical 1x RDRAM is always authoritative! For 2x/4x HD, present the one-way HD buffer cleanly.
+    match scale {
+        2u32 -> {
+            match synced_hd_frame && (1_228_800u64 <= rgba_bank.length) {
+                true -> {
+                    _ = |gpu_host|::readback_n64_metal_hd(@$gpu_present, @mutable rgba_bank[0u64..1_228_800u64]);
+                    _ = |grid|::update_viewport_from_rgba8(@mutable mgr.grid, 0u64, 640u32, 480u32, rgba_bank);
+                },
+                false -> {}
+            };
+        },
+        4u32 -> {
+            match synced_hd_frame && (4_915_200u64 <= rgba_bank.length) {
+                true -> {
+                    _ = |gpu_host|::readback_n64_metal_hd(@$gpu_present, @mutable rgba_bank[0u64..4_915_200u64]);
+                    _ = |grid|::update_viewport_slot0_hd_rgba8(@mutable mgr.grid, 1280u32, 960u32, @rgba_bank[..]);
+                },
+                false -> {}
+            };
+        },
+        _ -> {
+            let stride: u64 = |grid|::VIEWPORT_RGBA_STRIDE_BYTES;
+            match stride <= rgba_bank.length {
+                true -> {
+                    _ = |n64_con|::scanout_rgba8(@$n64, @rdram[..], @rdram_hidden[..], @mutable rgba_bank[0u64..stride], 320u64, 240u64);
+                    _ = |grid|::update_viewport_from_rgba8(@mutable mgr.grid, 0u64, 320u32, 240u32, rgba_bank);
+                },
+                false -> {}
+            };
+        }
+    };
+    |sess|::finish_n64_gpu_frame(mgr, volume_percent, n64);
+
+    machine run_metal_batches(
+        gpu_present: @mutable |gpu_host|::GpuPresentState,
+        n64: @mutable |n64_con|::N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rom_view: @[u8],
+        sram: @mutable [u8],
+        ring: @mutable |cs|::SiliconCmdRing,
+        scale: u32,
+        hd_flags: u32,
+        synced_hd: @mutable bool8,
+        iter: u64
+    )
+        requires iter <= 8192u64
+        terminates by 8192u64 - iter
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition iter < 8192u64 {
+            false -> {},
+            true -> step_mb(gpu_present, n64, rdram, rdram_hidden, rom_view, sram, ring, scale, hd_flags, synced_hd, iter)
+        }
+    }
+
+    machine step_mb(
+        gpu_present: @mutable |gpu_host|::GpuPresentState,
+        n64: @mutable |n64_con|::N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rom_view: @[u8],
+        sram: @mutable [u8],
+        ring: @mutable |cs|::SiliconCmdRing,
+        scale: u32,
+        hd_flags: u32,
+        synced_hd: @mutable bool8,
+        iter: u64
+    )
+        requires iter < 8192u64
+        terminates by 8192u64 - iter
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let res: |n64_con|::N64FrameRunResult = |n64_con|::step_frame(n64, rdram, rdram_hidden, rom_view, sram, |n64_con|::N64_DEFAULT_FRAME_STEP_BUDGET);
+        let done_frame: bool8 = res.frame_completed || !(res.disposition in |silicon_fault|::StepDisposition::Completed);
+        mutable sync_hit: bool8 = false;
+        match |n64_con|::has_pending_gpu_flush(@$n64) {
+            true -> {
+                let sync_before: u64 = n64.rdp.sync_full_count;
+                mutable wc: u64 = ring.word_count;
+                mutable cc: u64 = ring.cmd_count;
+                _ = |n64_con|::extract_pending_rdp_packets(n64, rdram, @mutable ring.words[..], @mutable wc, @mutable cc, true);
+                ring.word_count = wc;
+                ring.cmd_count = cc;
+                sync_hit = n64.rdp.sync_full_count != sync_before;
+            },
+            false -> {}
+        };
+        let flush_now: bool8 = (ring.word_count > 0u64) && (sync_hit || (ring.word_count >= 52_000u64) || done_frame);
+        match flush_now {
+            true -> {
+                // Run 16-core 2D-tiled Metal 2x/4x HD BEFORE CPU mutates canonical 1x RDRAM (preserves pre-batch Z & textures)!
+                _ = |gpu_host|::run_n64_metal_compute(gpu_present, rdram, rdram_hidden, @$ring, scale, 320u32, 240u32, hd_flags);
+                match (hd_flags & 8u32) != 0u32 {
+                    true -> {
+                        // Authoritative 1x RDRAM on CPU (zero RDRAM readback from GPU!)
+                        |n64_con|::replay_rdp_packet_ring_cpu(n64, rdram, rdram_hidden, @ring.words[..], ring.word_count);
+                    },
+                    false -> {}
+                };
+                |cs|::reset_cmd_ring(ring);
+                match sync_hit {
+                    true -> { $synced_hd = true; },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition done_frame {
+            true -> {},
+            false -> run_metal_batches(gpu_present, n64, rdram, rdram_hidden, rom_view, sram, ring, scale, hd_flags, synced_hd, iter + 1u64)
+        }
+    }
+}
+
 public machine step_n64_direct_frame(
     window: @mutable |win_api|::Window,
     rt: @mutable |app_state|::DesktopAppRuntime,
@@ -155,17 +300,34 @@ public machine step_n64_direct_frame(
 {
     match mgr.running && !mgr.paused {
         true -> {
-            _ = |sess|::step_n64_console_once(
-                mgr,
-                |sess|::FRAME_STEP_PICOSECONDS,
-                desktop_cfg.host.presentation.audio_volume_percent,
-                n64,
-                rdram,
-                rdram_hidden,
-                rom_view,
-                sram,
-                rgba_bank
-            );
+            let use_metal_rdp: bool8 = (desktop_cfg.host.n64_input.rdp_gpu_mode >= 1u8) && rt.gpu_present.n64_compute.ready;
+            match use_metal_rdp {
+                true -> step_n64_metal_compute_frame(
+                    @mutable rt.gpu_present,
+                    mgr,
+                    desktop_cfg.host.presentation.audio_volume_percent,
+                    desktop_cfg.host.n64_input.rdp_gpu_mode,
+                    n64,
+                    rdram,
+                    rdram_hidden,
+                    rom_view,
+                    sram,
+                    rgba_bank
+                ),
+                false -> {
+                    _ = |sess|::step_n64_console_once(
+                        mgr,
+                        |sess|::FRAME_STEP_PICOSECONDS,
+                        desktop_cfg.host.presentation.audio_volume_percent,
+                        n64,
+                        rdram,
+                        rdram_hidden,
+                        rom_view,
+                        sram,
+                        rgba_bank
+                    );
+                }
+            };
             match tpak_host.cart_inserted {
                 true -> {
                     let safe_tpak_len: u64 = |dio|::min_u64(tpak_host.rom_len, tpak_rom_buf.length);
@@ -237,7 +399,7 @@ public machine handle_n64_direct_hotkeys(
 )
     blocks?
     terminates?
-    reaches |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_exit|::ProcessExit
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_exit|::ProcessExit
 {
     match rt.pending_n64_cycle_pak_port > 0u8 {
         true -> {
@@ -326,6 +488,35 @@ public machine handle_n64_direct_hotkeys(
             |desk_ui|::set_status_banner(@mutable rt.ui, match desktop_cfg.host.n64_input.swap_a_b {
                 true -> "N64 BUTTON REMAP: A/B SWAPPED (PERSISTED)",
                 false -> "N64 BUTTON REMAP: STANDARD (PERSISTED)"
+            });
+        },
+        false -> {}
+    };
+    match rt.pending_n64_cycle_rdp_mode {
+        true -> {
+            rt.pending_n64_cycle_rdp_mode = false;
+            let next_m: u8 = (desktop_cfg.host.n64_input.rdp_gpu_mode +% 1u8) & 3u8;
+            desktop_cfg.host.n64_input.rdp_gpu_mode = next_m;
+            mgr.n64_input = desktop_cfg.host.n64_input;
+            match next_m >= 1u8 {
+                true -> {
+                    let ok_gpu: bool8 = blocks? |gpu_host|::ensure_n64_metal_compute(@mutable rt.gpu_present);
+                    match ok_gpu {
+                        true -> {
+                            mutable st_words: [u32; 1152];
+                            |n64_con|::pack_rdp_state_u32(@$n64, @mutable st_words[..]);
+                            _ = |gpu_host|::sync_n64_metal_state(@mutable rt.gpu_present, @st_words[..]);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            |desk_ui|::set_status_banner(@mutable rt.ui, match next_m {
+                1u8 -> "N64 RDP COMPUTE-SILICON: METAL 1X (BIT-EXACT)",
+                2u8 -> "N64 RDP COMPUTE-SILICON: METAL 2X HD (640X480)",
+                3u8 -> "N64 RDP COMPUTE-SILICON: METAL 4X HD (1280X960)",
+                _ -> "N64 RDP COMPUTE-SILICON: CPU 1X CANONICAL"
             });
         },
         false -> {}
@@ -589,6 +780,10 @@ public machine run_n64_direct_bound(
         },
         false -> {}
     };
+    match opts.n64_rdp_mode_override > 0u8 {
+        true -> { desktop_cfg.host.n64_input.rdp_gpu_mode = (opts.n64_rdp_mode_override - 1u8) & 3u8; },
+        false -> {}
+    };
     mgr.n64_input = desktop_cfg.host.n64_input;
     let cfg_tpak_rom: @[u8] = |host_lib|::fixed_text_view(@desktop_cfg.host.n64_input.transfer_pak_gb_rom);
     let cfg_tpak_sav: @[u8] = |host_lib|::fixed_text_view(@desktop_cfg.host.n64_input.transfer_pak_gb_sav);
@@ -630,6 +825,20 @@ public machine run_n64_direct_bound(
             step_n64_direct_frame(@mutable window, @mutable rt, @$desktop_cfg, @catalog, @mutable mgr, @mutable n64, rdram, rdram_hidden, rom_view, sram, rgba_bank, surf, @mutable tpak_host, @mutable tpak_gbc_mem, @tpak_rom_buf[..]);
             let t_first_now: u64 = |time_host|::TimeHost::monotonic_ticks();
             _ = blocks? |gpu_host|::init_gpu_presenter(@window, @mutable rt.gpu_present, rt.surface_width, rt.surface_height, false);
+            match desktop_cfg.host.n64_input.rdp_gpu_mode >= 1u8 {
+                true -> {
+                    let ok_gpu: bool8 = blocks? |gpu_host|::ensure_n64_metal_compute(@mutable rt.gpu_present);
+                    match ok_gpu {
+                        true -> {
+                            mutable st_words: [u32; 1152];
+                            |n64_con|::pack_rdp_state_u32(@n64, @mutable st_words[..]);
+                            _ = |gpu_host|::sync_n64_metal_state(@mutable rt.gpu_present, @st_words[..]);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
             rt.gamepad_driver = blocks? |gpad_mac|::init_macos_gamepads();
             blocks? run_n64_direct_session(
                 opts,
