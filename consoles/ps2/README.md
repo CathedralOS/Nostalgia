@@ -189,7 +189,23 @@ The [DMA interrupt controller](core/dmac.omg) accepts aligned 32-bit accesses to
 
 Bits 0–9 record channel ends, bit 13 a stall, bit 14 an empty MFIFO and bit 15 a DMA bus error. Writing one clears a flag. Ones in bits 16–25, 29 and 30 toggle the corresponding enables. Reserved bits read zero and ignore writes. The two operations can share one write.
 
-`channel_end`, `stall` and `mfifo_empty` accept explicit device events. A channel bus error sets both its channel flag and bit 15. `pending` reports the INT1 level independently of INTC. A latched enabled source or a bus error asserts the line. CPU bus faults never generate DMA events. [Tests](tests/dmac_tests.omg) inject events and execute guest loads and stores across split budgets. DMA transfers, channel registers and COP0 interrupt delivery remain unimplemented.
+`channel_end`, `stall` and `mfifo_empty` accept explicit device events. A channel bus error sets both its channel flag and bit 15. `pending` reports the INT1 level independently of INTC. A latched enabled source or a bus error asserts the line. CPU bus faults never generate DMA events. [Tests](tests/dmac_tests.omg) inject events and execute guest loads and stores across split budgets. SIF transfers signal channels 5 and 6. COP0 interrupt delivery remains unimplemented.
+
+### SIF DMA
+
+The [SIF driver](core/sif/sif.omg) links EE channels 5 and 6 to bounded, caller-driven IOP queues. Cold reset clears `D_CTRL.DMAE`. Direct ELF entry starts with DMAE set, matching the enabled state normally needed by application DMA. This is a profile choice. The board does not run a firmware initialization sequence to derive it. `D_CTRL` at `0x1000E000` accepts zero or one. With DMAE clear, channels retain their state and receive no grants.
+
+The [channel registers](core/sif/registers.omg) accept aligned word accesses at `0x1000C000` (SIF0) and `0x1000C400` (SIF1), plus the usual supervisor aliases. CHCR, MADR and QWC are at offsets 0, 0x10 and 0x20. Only SIF1 exposes TADR at 0x30. Addresses are quadword aligned. Unsupported widths, active-channel rewrites, zero-length normal starts, interleave and address-stack modes fault before mutation.
+
+- SIF0 receives complete 128-bit units from the IOP. Normal mode writes payloads directly. A destination chain consumes each tag, then its payload. CNTS, CNT and END use the tag address. Stall control is disabled. The upper 64 tag bits never enter RAM.
+- SIF1 reads EE RAM. Source chains handle REFE, CNT, NEXT, REF and END. TTE forwards the upper 64 tag bits before any payload. CNT advances TADR along with its inline payload.
+- Payloads update MADR and QWC one quadword at a time. A terminal tag or an enabled tag IRQ takes effect after the packet, including an empty packet. Completion clears STR and sets the channel flag in D_STAT. An out-of-range RAM transfer sets BUSERR and that channel flag without moving the rejected quadword. Scratchpad DMA, priority changes and unsupported tag IDs stop with `DmaUnsupported`. Inspect `console.sif.reject`. No transfer completion is synthesized on rejection.
+
+The [queue](core/sif/fifo.omg) holds 64 doublewords in each direction. Supply complete SIF0 wire units through `push(@mutable console.sif.incoming, quad)` or use `push_half` in low-then-high order. Read SIF1 in order with `take_half(@mutable console.sif.outgoing, @mutable value)`. A false return leaves the queue unchanged. An incomplete incoming unit or insufficient output space keeps the channel busy. Save both queues, cursors and channels with the console. Repeat any external input or drain at the same tick for replay.
+
+The timing model permits one tag or payload beat on an even EE tick after a successful CPU step or accepted service. Ready SIF0 takes precedence. This bounds chain execution, including loops. Queue capacity and arbitration are model choices. There is no IOP CPU execution, host-generated reply, autonomous queue drain, SIF RPC, exact bus timing or CPU interrupt delivery.
+
+In the optional kernel, `sceSifSetDChain` (0x78) and its interrupt form (-0x78) clear QWC and write 0x184 to CHCR on an idle SIF0. The calls leave v0 unchanged. Starting while busy preserves the syscall exception. [SIF tests](tests/sif_tests.omg) use synthetic packets, EE guest code and deterministic split budgets.
 
 ### Guest handler return
 
