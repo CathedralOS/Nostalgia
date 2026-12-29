@@ -2,6 +2,21 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Headless sprite clocks
+
+On settled NTSC visible dots the [PPU](../../../consoles/nes/core/video/ppu.omg) can omit the collision calculation when no countdown or delayed start is pending and both packed sprite planes are empty. In this state the sprite clock leaves all lanes unchanged and produces no opaque pixel. Emphasis still advances. Background shifts, sprite evaluation, sprite fetches, mapper edges, interrupt samples and audio retain their own schedules. A [dot test](../../../consoles/nes/core/tests/video_tests.omg) checks the dormant state, delayed start, last counter decrement, pattern shift and subsequent sprite-zero collision with both paths.
+
+A is `4de90f2` and C changes the settled display path. Run Contra (U) with `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes`. Each process used one worker pinned to logical CPU 6. Results include launch and all 980 fields. The table lists process CPU milliseconds in execution order, then arithmetic means.
+
+| N | Order | CPU ms in order | A mean | C mean |
+| --- | --- | --- | ---: | ---: |
+| 0 | ACCA CAAC | 2359, 2094, 1594, 1828, 1719, 1750, 1781, 1578 | 1929.7 | 1746.1 |
+| 1 | CAAC | 1906, 1875, 1953, 1828 | 1914.1 | 1867.2 |
+
+The four headless pairs each used less CPU with C, averaging a 9.5% decrease. The rendered pairs disagree on direction. Headless `1 240 1 --profile 740` with the same input in ACCA order measured the last 240 fields separately. Complete-board wall time averaged 2.82 ms per field on A and 2.84 on C. The individual A measurements were 3.58 and 2.06 ms per field. The different shared-host loads limit any inference about gameplay latency or fleet scaling.
+
+All complete slot reports matched within each output mode, including independent `--reference` controls. Both modes reached PC 49243, 29,182,394 cycles, 963 polls and 782,643 samples with PCM digest 12189658740106160480. The rendered picture digest was 12933020947027449425. An earlier experiment that skipped pattern stores on waiting lanes was discarded after its overlapping component profiles failed to show a repeatable gain.
+
 ## Direct dispatch for four more discrete boards
 
 Mappers 11, 66, 71 and 79 now share the direct reads and base clock dispatch. The original write path still handles the mapper 11 bus conflict, mapper 79 low register and BF9097 nametable select. Mappers with read latches, mixed CHR RAM/ROM or extra clocks retain their own paths.

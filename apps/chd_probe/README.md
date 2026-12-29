@@ -23,7 +23,7 @@ Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
 ./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel-rom 'D:\Firmware\ROM0.bin'
 ```
 
-The optional second argument sets a per-run instruction limit. Use one to nine decimal digits in the range 1–100,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state. To check a possible startup wait, compare a short run with the same disc and flags at a higher limit. Compare completed transfers, interrupts and service calls alongside the PC. A limit alone cannot distinguish loading, waiting or rendering. PS2 kernel runs above 10,000,000 also print SIF commands, flags and both channel controls. Direct entry leaves the IOP idle.
+The optional second argument sets a per-run instruction limit. Use one to nine decimal digits in the range 1–100,000,000. Dreamcast runs with `--gdrom` or any of its variants accept up to 200,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state. To check a possible startup wait, compare a short run with the same disc and flags at a higher limit. Compare completed transfers, interrupts and service calls alongside the PC. A limit alone cannot distinguish loading, waiting or rendering. PS2 kernel runs above 10,000,000 also print SIF commands, flags and both channel controls. Direct entry leaves the IOP idle.
 
 For PS2, append `--kernel` after the optional limit to opt into [direct-entry startup services](../../consoles/ps2/README.md). The default runner stops at the first syscall. In service mode an accepted syscall consumes one budget unit. Positive guest handlers installed by SetSyscall execute under the remaining budget. The probe prints the number of completed services and the last completed selector. If a guest handler is still running or faulted, `active` and `target` identify its selector and entry address. The PC and address below identify the current instruction and access. A rejected or unimplemented syscall remains at its original PC. In service mode, the syscall stop line shows the low 32 bits of a0 through a3. A nonzero `handler` field on a syscall exception identifies a registered target whose invocation was refused. Passing the flag for a Dreamcast image is an error.
 
@@ -45,6 +45,17 @@ For Dreamcast, `--gdrom` enables the same synthetic system information profile a
 
 To compare [revision-byte behavior](../../consoles/dreamcast/README.md#optional-revision-byte-reads), replace `--gdrom` with `--gdrom-revisions`. The probe prints the two assumed values when active. Ordinary `--gdrom` keeps the documented register widths. Neither profile establishes the response of a physical console to undocumented reads.
 
+The Dreamcast [ARM7DI sound CPU](../../consoles/dreamcast/README.md#aica-sound-cpu) starts after a guest reset and release sequence. When active the probe prints its steps, cycles and PC. On an ARM fault the direct-entry line gives the SH-4 resume PC followed by the ARM opcode, fault address and ARM PC. For a baseline with the same revision and SB_G2APRO assumptions but no ARM execution, use `--gdrom-g2apro-zero-noarm`.
+
+Use `--gdrom-g2apro-zero` to add [assumed zero reads of SB_G2APRO](../../consoles/dreamcast/README.md#optional-g2-protection-register-reads) to the revision-byte profile. All other profiles still reject reads of this write-only register. Compare both with the same instruction budget.
+
+```powershell
+./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 135000000 --gdrom-revisions
+./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 135000000 --gdrom-g2apro-zero
+```
+
+The latter command [samples the final field](dc_field.omg) once without advancing the emulated clock. It reports inactive or unavailable output separately. For a valid field it prints the width, height, first ARGB pixel and number of pixels differing from the first, all in hexadecimal. A count of zero indicates a uniform field at that instant. A nonzero count alone cannot establish gameplay.
+
 The default [empty G2 expansion profile](../../consoles/dreamcast/README.md#empty-expansion-bus) raises the CPU timeout error and assumes zero read data for an unconnected Area 0 expansion target. Writes have no recipient. If this occurs, the probe prints total timeouts, write timeouts, the first and last bus addresses, the final width in bytes and ISTERR at the stop. For a direct comparison use `--gdrom-strict-g2` in place of `--gdrom`. This keeps the same service vectors and stops on the first unmapped expansion access.
 
 The profile mounts a table of contents from CHD track metadata for GETTOC2 and drive status. It requires two low-density tracks starting at FAD 150 for the first, followed by a high-density data track at FAD 45150. Stored pregaps advance the track start and trailing PAD reduces its exclusive end. Alignment frames in CHD storage have no effect on the reported positions. The adapter rejects overlapping tracks, nonzero postgaps and nonzero pregaps without stored frames.
@@ -54,6 +65,10 @@ DMAREAD uses the same CHD sector window as the packet interface. A missing windo
 PIOREAD_STREAM_EX also uses the window and may request only part of a sector. The probe reports total PIO bytes separately from the current stream's starting FAD, length in sectors, consumed bytes and pending transfer bytes. A stream in progress can be waiting on the guest's own SH-4 exception handler to install a mapping.
 
 When Dreamcast execution stops on an unsupported `0xFxxx` instruction, the probe prints the SH-4 floating-point control register (FPSCR), communication register (FPUL) and exception event register (EXPEVT). Use FPSCR to distinguish single and double precision. EXPEVT can describe an earlier exception. The probe reads these registers without retrying the instruction.
+
+### PS2 drawing diagnostics
+
+Every PS2 direct-entry run supplies 4 MiB of initially zero GS local memory to the [flat sprite path](../../consoles/ps2/README.md#flat-sprites-and-local-memory). When rendering starts, the probe reports completed sprites and covered pixels since the last GS reset. Pixels include any partial sprite and can include clears of already-zero memory. These counters do not measure distinct framebuffer changes or prove that a game displayed a frame. The probe releases the GS memory after reporting.
 
 ### Optional PS2 kernel data
 

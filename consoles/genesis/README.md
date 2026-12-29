@@ -4,7 +4,7 @@
 
 ## Run the checks
 
-Use a sibling Silicon checkout with [the MC68000 interpreter and MOVEM](https://github.com/CathedralOS/Silicon/tree/f43737e6f2f841e691bf3d28c947fdecad8ca21c/processors/m68k).
+Use a sibling Silicon checkout with [MC68000 interrupt entry and RTE](https://github.com/CathedralOS/Silicon/tree/f7db1f37964cda84d96fe71bb82c16e1b31da511/processors/m68k).
 
 ~~~sh
 omega build --offline --compare-tests media/cartridges/build.omg
@@ -15,10 +15,48 @@ omega build --offline --build-dir build/genesis apps/genesis_probe/build.omg
 
 ## Execution contract
 
+Each `step` checks the [video interrupt lines](core/VDP.md#interrupts) against the CPU mask before fetching an instruction. Successful interrupt entry consumes 44 CPU clocks and advances both video and sound before fetching the handler. Only the handler instruction counts toward the instruction budget. Failed entry leaves the request pending.
+
 * `power` clears volatile state, sets the region pins and reads SSP and PC from the first eight bytes in big-endian order. `reset` restarts the processor and its cycle count while retaining board memory. Processor reset currently charges the four vector reads only. The board maps each CPU clock to seven [master ticks](../../runtime/machines/clocks.omg). External reset, prefetch and bus contention timing remain open.
 * `run` stops on the first unimplemented instruction, privilege violation, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
 * The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. Word transfers use the even byte as the high byte. Unbacked addresses stop. The board implements no speculative cartridge mirroring, mapper writes or save RAM.
 * The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. Serial I/O, six-button phases and electrical settling are unmodeled.
 * A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent save codec and whole-session replay remain open.
 
-The [Mode 5 video ports](core/VDP.md) support register and video memory transfers and approximate beam status. Rendering, video DMA, Z80 and sound devices remain unimplemented. No gameplay or real-time throughput has been verified.
+The [Mode 5 video ports](core/VDP.md) support register and video memory transfers, memory DMA, clocked VRAM fills and approximate beam status. The [background renderer](core/PLANES.md) reads a VDP snapshot and returns one row of plane A, plane B and window pixels with palette and priority information. The [sprite renderer](core/SPRITES.md) composes the linked sprite list over that row and reports per-line limits and collisions. VRAM copy, Z80 execution and FM synthesis remain unimplemented. No gameplay or real-time throughput has been verified.
+
+## Frame stepping
+
+Call [raster.run](raster.omg) with a board, its cartridge, an output slice and an instruction limit. Execution stops at the first frame wrap, CPU stop or exhausted budget. Check both `stop.status` and `wrapped`. A successful partial call can resume with the same board and output. The phase overshoot is retained. There is no host clock or sleep.
+
+Pass 240 caller-owned rows for rendering or an empty slice to skip composition. Both paths count completed visible rows in `samples`. Only rows completed during this call are replaced. Start with a fresh buffer at power or after each wrap, especially if the active height can change. Read pixels up to each row's `width` as raw CRAM words. A zero width can indicate an unsupported mode. Inspect `status` to distinguish blank, visible and unsupported rows.
+
+The renderer samples the VDP at the instruction boundary closing a row. A change within a line affects that entire row. Sprite collisions do not feed back into CPU-visible status. This is a scanline approximation, with no dot timing or host presentation.
+
+[Boundary tests](tests/raster.omg) cover both output paths, a palette change between calls, wrap, a CPU stop and the last PAL row. The [full-frame check](../../tests/genesis_raster/main.omg) compares a split rendered run with uninterrupted headless execution. It verifies every pixel of a synthetic two-color loop against the instruction schedule. A 65,536-word DMA also compares one instruction step with a transfer split across three frame boundaries.
+
+~~~sh
+omega build --offline --build-dir build/genesis_raster tests/genesis_raster/build.omg
+build/genesis_raster/omega-program
+~~~
+
+## Integrated PSG
+
+The MC68000 writes to `$C00011`, `$C00013`, `$C00015` or `$C00017` by byte, or to the corresponding even address by word using its low byte. Reads and even-byte writes stop. The port works independently of the Z80 bus grant.
+
+[The PSG](core/psg.omg) advances with the board. Call `psg_sample(@g)` for the instantaneous unsigned sum of three tone channels and one noise channel, from 0 through 32,764. The output is a raw level without a prescribed sample rate. There is no audio buffer, analog filtering, resampling or playback. The half-wave polarity, register latch, counters, noise state and fractional clocks survive checkpoint copies. A CPU-only reset advances the PSG through the reset cycles and preserves the registers.
+
+[Tests](tests/psg.omg) cover lane selection, the `$175D` guest upload, fractional clock boundaries, stable reloads, attenuation, periodic and white noise and checkpoint replay. See [implementation sources](PROVENANCE.md) for timing and reset assumptions.
+
+## Z80 bus from the MC68000
+
+The [sound bus](core/zbus.omg) stores two control lines and 8 KiB of RAM per console. Power clears the RAM, holds the Z80 in reset and leaves the bus request inactive. A CPU-only `reset` preserves all three. At `$A11100` and `$A11200`, the signal is word bit 8 or even-byte bit 0. Unconnected read bits return zero.
+
+| Address | Write 1 | Write 0 | Read |
+| --- | --- | --- | --- |
+| `$A11100` | Request bus | Cancel request | 0 when granted, 1 otherwise |
+| `$A11200` | Release reset | Assert reset | Unsupported |
+
+The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage. Transfers without a grant, RAM words, odd control addresses, instruction fetches, FM, banking and the banked window stop at the first unsupported access.
+
+Releasing the bus changes ownership only. No Z80 instructions run or update shared memory. A guest waiting on a sound driver can reach its instruction budget. [Tests](tests/zbus.omg) exercise polling, upload, mirror readback, denied writes and checkpoint isolation. See [implementation sources](PROVENANCE.md) for the reset assumption.
