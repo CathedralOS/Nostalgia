@@ -230,6 +230,334 @@ public machine gx_gather_pipe_write_u16_be_with_mem1(
     }
 }
 
+const CP_CR_GP_LINK_ENABLE: u16 = 0x0010u16;
+const PI_FIFO_ADDR_MASK: u32 = 0x01FF_FFE0u32;
+const PI_FIFO_WRAP_FLAG: u32 = 0x0400_0000u32;
+
+machine is_pi_fifo_redirected(
+    gx: @|flipper_gx|::FlipperGx,
+    io: @|flipper_io|::FlipperIo
+) -> bool8
+    reaches none
+{
+    let pi_wp_phys: u32 = io.pi.fifo_write_ptr & PI_FIFO_ADDR_MASK;
+    let pi_configured: bool8 = (io.pi.fifo_write_ptr != 0u32) && (pi_wp_phys < 0x0180_0000u32);
+    let cp_unlinked: bool8 = (gx.cp.control & CP_CR_GP_LINK_ENABLE) == 0u16;
+    let base_diverged: bool8 = (io.pi.fifo_base & PI_FIFO_ADDR_MASK) != (gx.cp.fifo_base & PI_FIFO_ADDR_MASK);
+    pi_configured && (cp_unlinked || base_diverged)
+}
+
+machine advance_pi_fifo_wp(
+    io: @mutable |flipper_io|::FlipperIo
+) -> u32
+    reaches none
+{
+    let cur_phys: u32 = io.pi.fifo_write_ptr & PI_FIFO_ADDR_MASK;
+    let base_phys: u32 = io.pi.fifo_base & PI_FIFO_ADDR_MASK;
+    let end_phys: u32 = io.pi.fifo_end & PI_FIFO_ADDR_MASK;
+    let next_phys: u32 = cur_phys +% |flipper_gx|::GX_GATHER_PIPE_BURST_BYTES;
+    let wrapped: bool8 = (end_phys > base_phys) && (next_phys > end_phys);
+    let final_wp: u32 = match wrapped {
+        true -> base_phys | PI_FIFO_WRAP_FLAG,
+        false -> (io.pi.fifo_write_ptr & (PI_FIFO_ADDR_MASK ^ 0xFFFF_FFFFu32)) | (next_phys & PI_FIFO_ADDR_MASK)
+    };
+    io.pi.fifo_write_ptr = final_wp;
+    cur_phys
+}
+
+machine write_burst_to_mem1(
+    mem1: @mutable [u8],
+    dest_offset: u64,
+    burst: @[u8; 32]
+)
+    reaches none
+{
+    let fits: bool8 = (mem1.length >= 32u64) && (dest_offset <= (mem1.length - 32u64));
+    transition fits {
+        false -> {},
+        true -> copy_loop(@mutable mem1[dest_offset..(dest_offset + 32u64)], burst, 0u64)
+    }
+
+    machine copy_loop(
+        dest: @mutable [u8],
+        burst: @[u8; 32],
+        byte_index: u64
+    )
+        requires dest.length == 32u64 && byte_index <= 32u64
+        terminates by 32u64 - byte_index
+        reaches none
+    {
+        transition byte_index < 32u64 {
+            false -> {},
+            true -> copy_one(dest, burst, byte_index)
+        }
+    }
+
+    machine copy_one(
+        dest: @mutable [u8],
+        burst: @[u8; 32],
+        byte_index: u64
+    )
+        requires dest.length == 32u64 && byte_index < 32u64
+        terminates by 32u64 - byte_index
+        reaches none
+    {
+        dest[byte_index] = burst[byte_index];
+        copy_loop(dest, burst, byte_index + 1u64);
+    }
+}
+
+public machine gx_gather_pipe_flush_burst_with_mem1_mut(
+    gx: @mutable |flipper_gx|::FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @mutable [u8]
+) -> |flipper_gx|::GxIngestResult
+    reaches none
+{
+    transition gx.gather_pipe_len >= |flipper_gx|::GX_GATHER_PIPE_BURST_BYTES {
+        false -> ok_gp_ingest(0u32),
+        true -> flush_32_bytes_mut(gx, io, mem1)
+    }
+
+    machine flush_32_bytes_mut(
+        gx: @mutable |flipper_gx|::FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @mutable [u8]
+    ) -> |flipper_gx|::GxIngestResult
+        reaches none
+    {
+        mutable burst: [u8; 32];
+        copy_burst_mut(@gx.gather_pipe_buf, @mutable burst, 0u64);
+        let remaining: u32 = gx.gather_pipe_len -% |flipper_gx|::GX_GATHER_PIPE_BURST_BYTES;
+        let clamped_rem: u64 = match (remaining as u64) <= 32u64 {
+            true -> remaining as u64,
+            false -> 32u64
+        };
+        shift_tail_mut(@mutable gx.gather_pipe_buf, 0u64, clamped_rem);
+        gx.gather_pipe_len = clamped_rem as u32;
+        gx.gather_pipe_bursts_flushed = gx.gather_pipe_bursts_flushed +% 1u64;
+        let redirected: bool8 = is_pi_fifo_redirected(@$gx, @$io);
+        transition redirected {
+            true -> commit_redirected_burst(io, mem1, @burst),
+            false -> commit_linked_burst(gx, io, mem1, @burst)
+        }
+    }
+
+    machine commit_redirected_burst(
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @mutable [u8],
+        burst: @[u8; 32]
+    ) -> |flipper_gx|::GxIngestResult
+        reaches none
+    {
+        let dest_phys: u32 = advance_pi_fifo_wp(io);
+        write_burst_to_mem1(mem1, dest_phys as u64, burst);
+        ok_gp_ingest(0u32)
+    }
+
+    machine commit_linked_burst(
+        gx: @mutable |flipper_gx|::FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @mutable [u8],
+        burst: @[u8; 32]
+    ) -> |flipper_gx|::GxIngestResult
+        reaches none
+    {
+        match io.pi.fifo_write_ptr != 0u32 {
+            true -> {
+                _ = advance_pi_fifo_wp(io);
+                let cp_wp: u32 = io.pi.fifo_write_ptr & PI_FIFO_ADDR_MASK;
+                gx.cp.fifo_write_ptr = cp_wp;
+                gx.cp.fifo_read_ptr = cp_wp;
+                gx.cp.fifo_rw_dist = 0u32;
+            },
+            false -> {}
+        };
+        ingest_burst_mut(gx, io, @mem1[..], burst, 0u64, 0u32)
+    }
+
+    machine copy_burst_mut(
+        src: @[u8; 64],
+        dst: @mutable [u8; 32],
+        idx: u64
+    )
+        requires idx <= 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        transition idx < 32u64 {
+            false -> {},
+            true -> step_cb(src, dst, idx)
+        }
+
+        machine step_cb(
+            src: @[u8; 64],
+            dst: @mutable [u8; 32],
+            idx: u64
+        )
+            requires idx < 32u64
+            terminates by 32u64 - idx
+            reaches none
+        {
+            dst[idx] = src[idx];
+            copy_burst_mut(src, dst, idx + 1u64);
+        }
+    }
+
+    machine shift_tail_mut(
+        buf: @mutable [u8; 64],
+        idx: u64,
+        rem: u64
+    )
+        requires idx <= rem && rem <= 32u64
+        terminates by rem - idx
+        reaches none
+    {
+        transition idx < rem {
+            false -> {},
+            true -> step_st(buf, idx, rem)
+        }
+
+        machine step_st(
+            buf: @mutable [u8; 64],
+            idx: u64,
+            rem: u64
+        )
+            requires idx < rem && rem <= 32u64
+            terminates by rem - idx
+            reaches none
+        {
+            buf[idx] = buf[idx + 32u64];
+            shift_tail_mut(buf, idx + 1u64, rem);
+        }
+    }
+
+    machine ingest_burst_mut(
+        gx: @mutable |flipper_gx|::FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        burst: @[u8; 32],
+        idx: u64,
+        completed: u32
+    ) -> |flipper_gx|::GxIngestResult
+        requires idx <= 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        transition idx < 32u64 {
+            false -> ok_gp_ingest(completed),
+            true -> step_ib(gx, io, mem1, burst, idx, completed)
+        }
+
+        machine step_ib(
+            gx: @mutable |flipper_gx|::FlipperGx,
+            io: @mutable |flipper_io|::FlipperIo,
+            mem1: @[u8],
+            burst: @[u8; 32],
+            idx: u64,
+            completed: u32
+        ) -> |flipper_gx|::GxIngestResult
+            requires idx < 32u64
+            terminates by 32u64 - idx
+            reaches none
+        {
+            let res: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_byte_with_mem1(gx, io, mem1, burst[idx]);
+            let next_done: u32 = completed +% res.commands_completed;
+            transition res.desynced {
+                true -> |flipper_gx|::GxIngestResult {
+                        fault_kind: res.fault_kind,
+                        domain: res.domain,
+                        commands_completed: next_done,
+                        desynced: true
+                    },
+                false -> ingest_burst_mut(gx, io, mem1, burst, idx + 1u64, next_done)
+            }
+        }
+    }
+}
+
+public machine gx_gather_pipe_write_u8_with_mem1_mut(
+    gx: @mutable |flipper_gx|::FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @mutable [u8],
+    byte_value: u8
+) -> |flipper_gx|::GxIngestResult
+    reaches none
+{
+    transition gx.gather_pipe_enabled {
+        false -> |flipper_gx|::gx_ingest_byte_with_mem1(gx, io, @mem1[..], byte_value),
+        true -> push_u8(gx, io, mem1, byte_value)
+    }
+
+    machine push_u8(
+        gx: @mutable |flipper_gx|::FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @mutable [u8],
+        byte_value: u8
+    ) -> |flipper_gx|::GxIngestResult
+        reaches none
+    {
+        gather_pipe_append_byte(gx, byte_value);
+        gx_gather_pipe_flush_burst_with_mem1_mut(gx, io, mem1)
+    }
+}
+
+public machine gx_gather_pipe_write_u16_be_with_mem1_mut(
+    gx: @mutable |flipper_gx|::FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @mutable [u8],
+    half_value: u16
+) -> |flipper_gx|::GxIngestResult
+    reaches none
+{
+    transition gx.gather_pipe_enabled {
+        false -> |flipper_gx|::gx_ingest_half_be_with_mem1(gx, io, @mem1[..], half_value),
+        true -> push_u16(gx, io, mem1, half_value)
+    }
+
+    machine push_u16(
+        gx: @mutable |flipper_gx|::FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @mutable [u8],
+        half_value: u16
+    ) -> |flipper_gx|::GxIngestResult
+        reaches none
+    {
+        gather_pipe_append_byte(gx, ((half_value >> 8u16) & 0xFFu16) as u8);
+        gather_pipe_append_byte(gx, (half_value & 0xFFu16) as u8);
+        gx_gather_pipe_flush_burst_with_mem1_mut(gx, io, mem1)
+    }
+}
+
+public machine gx_gather_pipe_write_u32_be_with_mem1_mut(
+    gx: @mutable |flipper_gx|::FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @mutable [u8],
+    word_value: u32
+) -> |flipper_gx|::GxIngestResult
+    reaches none
+{
+    transition gx.gather_pipe_enabled {
+        false -> |flipper_gx|::gx_ingest_word_be_with_mem1(gx, io, @mem1[..], word_value),
+        true -> push_u32(gx, io, mem1, word_value)
+    }
+
+    machine push_u32(
+        gx: @mutable |flipper_gx|::FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @mutable [u8],
+        word_value: u32
+    ) -> |flipper_gx|::GxIngestResult
+        reaches none
+    {
+        gather_pipe_append_byte(gx, ((word_value >> 24u32) & 0xFFu32) as u8);
+        gather_pipe_append_byte(gx, ((word_value >> 16u32) & 0xFFu32) as u8);
+        gather_pipe_append_byte(gx, ((word_value >> 8u32) & 0xFFu32) as u8);
+        gather_pipe_append_byte(gx, (word_value & 0xFFu32) as u8);
+        gx_gather_pipe_flush_burst_with_mem1_mut(gx, io, mem1)
+    }
+}
+
 public machine gx_gather_pipe_write_u32_be_with_mem1(
     gx: @mutable |flipper_gx|::FlipperGx,
     io: @mutable |flipper_io|::FlipperIo,
