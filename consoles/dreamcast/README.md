@@ -57,7 +57,7 @@ A later connector change affects the pins only. Guest software can copy the sens
 
 ## PowerVR display registers
 
-The [display bus](core/display_bus.omg) accepts aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and PowerVR scan interrupt controls remain unmapped.
+The [display bus](core/display_bus.omg) and [palette controller](core/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation. Renderer commands and PowerVR scan interrupt controls remain unmapped.
 
 | Offsets | Model |
 | --- | --- |
@@ -65,9 +65,16 @@ The [display bus](core/display_bus.omg) accepts aligned SH-4 longword data acces
 | `0x044–0x054`, `0x05C–0x064` | Framebuffer read and write formats, field offsets, write stride and read dimensions. |
 | `0x0D0–0x0E0` | SPG control, horizontal and vertical blank windows, counter limits and sync widths. |
 | `0x0E8–0x0F0` | Video output control and start offsets. |
+| `0x108` | PAL_RAM_CTRL selects the palette format with bits 0–1. |
 | `0x10C` | SPG_STATUS reports the vertical count in bits 0–9, field in bit 10, blank in bit 11 and horizontal and vertical sync in bits 12–13. |
 
 A successful load selects the VGA timings in Sega's display table, 858 dots by 525 lines at 27 MHz. Framebuffer reads start disabled. The [display state](core/display.omg) belongs to `Console` and is included when copying it. Call `framebuffer(@dc.display)` to inspect the configured field addresses, pixel format, active row bytes, row count and byte pitch. The tile accelerator and texture renderer remain unimplemented.
+
+## Palette and PowerVR transfer setup
+
+The console stores 1,024 raw palette entries at `0x005F9000–0x005F9FFC`. Use aligned 32-bit accesses. Changing PAL_RAM_CTRL reinterprets the words in place. `argb(@dc.pvr, index)` decodes ARGB1555, RGB565, ARGB4444 or ARGB8888 to a 32-bit color with alpha. Texture sampling remains unimplemented.
+
+The transfer registers at `0x005F7C00–0x005F7C18` retain aligned addresses, length, direction, trigger and enable state. The write-only range port at `0x005F7C80` records the raw value. Range checks, automatic triggers and SH-4 direct data transfers are pending. An enabled start request faults before moving data or posting any completion.
 
 ## Video RAM and scanout
 
