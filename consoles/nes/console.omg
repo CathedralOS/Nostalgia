@@ -1,0 +1,525 @@
+// Nostalgia NES Console Facade (Diablo-room entry point).
+// Self-contained over {omega}, {silicon_mos}, and {nostalgia_nes_core}.
+// Zero crashes?, zero Unsafe, zero host/apps imports.
+
+use {silicon_mos}/cpu.omg;
+use {nostalgia_nes_core}/board.omg;
+use {nostalgia_nes_core}/console.omg as core_console;
+use {nostalgia_nes_core}/cartridge/cartridge.omg as cart;
+use {nostalgia_nes_core}/cartridge/ines.omg;
+use state/state.omg as nes_state;
+
+public const FRAME_WIDTH: u64 = 256u64;
+public const FRAME_HEIGHT: u64 = 240u64;
+public const PIXEL_COUNT: u64 = 61440u64;
+public const AUDIO_SAMPLE_RATE_HZ: u64 = 48000u64;
+public const MAX_AUDIO_PCM_BYTES: u64 = 2048u64;
+
+public data NesRegion [copy] {
+    case Ntsc;
+    case Pal;
+}
+
+public data NesDeterministicProfile [copy] {
+    region: NesRegion;
+    crystal_ppm_trim: i32;
+    enforce_bus_conflicts: bool8;
+    disable_expansion_audio: bool8;
+}
+
+public data NesLoadStatus [copy] {
+    case Loaded;
+    case InvalidHeader;
+    case UnsupportedMapper;
+    case TruncatedImage;
+    case OversizedImage;
+}
+
+public data NesStepResult [copy] {
+    cycles_executed: u64;
+    frames_completed: u64;
+    audio_sample_count: u64;
+    cpu_jammed: bool8;
+}
+
+public data NesConsole {
+    profile: NesDeterministicProfile;
+    cpu: |cpu|::Cpu;
+    board: |board|::Board;
+    cartridge_loaded: bool8;
+    header: [u8; 16];
+    has_trainer: bool8;
+    trainer: [u8; 512];
+    rom_length: u64;
+    rom_hash: u64;
+    frame_count: u64;
+    master_cycles: u64;
+}
+
+public machine default_profile(
+    region: NesRegion
+) -> NesDeterministicProfile
+    reaches none
+{
+    NesDeterministicProfile {
+        region: region,
+        crystal_ppm_trim: 0i32,
+        enforce_bus_conflicts: false,
+        disable_expansion_audio: false
+    }
+}
+
+public machine region_is_pal(
+    region: NesRegion
+) -> bool8
+    reaches none
+{
+    transition region {
+        NesRegion::Ntsc -> false,
+        NesRegion::Pal -> true
+    }
+}
+
+// Exact rational crystal master clock rates (Hz) per docs/universe-time.md.
+public machine clock_rate_num(
+    region: NesRegion
+) -> u64
+    reaches none
+{
+    transition region {
+        NesRegion::Ntsc -> 236250000u64,
+        NesRegion::Pal -> 26601712u64
+    }
+}
+
+public machine clock_rate_den(
+    region: NesRegion
+) -> u64
+    reaches none
+{
+    transition region {
+        NesRegion::Ntsc -> 11u64,
+        NesRegion::Pal -> 1u64
+    }
+}
+
+public machine init_console(
+    console: @mutable NesConsole,
+    profile: NesDeterministicProfile
+)
+    reaches none
+{
+    let pal: bool8 = region_is_pal(profile.region);
+    console.profile = profile;
+    console.cpu = |cpu|::power();
+    console.board.s = |board|::State { cold: true, .. };
+    console.board.s.p.pal = pal;
+    console.board.s.sound.pal = pal;
+    console.board.patterns = |board|::PatternRam { .. };
+    console.board.samples = 0u64;
+    console.board.event_size = 0u64;
+    console.board.cabinet = 0u64;
+    console.board.unplugged = 0u64;
+    console.board.four = false;
+    console.board.mat = false;
+    console.board.gun = false;
+    console.board.in_instruction = false;
+    console.board.dot_pending = false;
+    console.cartridge_loaded = false;
+    console.has_trainer = false;
+    console.rom_length = 0u64;
+    console.rom_hash = 0u64;
+    console.frame_count = 0u64;
+    console.master_cycles = 0u64;
+}
+
+public machine create_console(
+    profile: NesDeterministicProfile
+) -> NesConsole
+    reaches none
+{
+    mutable console: NesConsole;
+    init_console(@mutable console, profile);
+    console
+}
+
+machine copy_slice_to_array(
+    destination: @mutable [u8],
+    dest_offset: u64,
+    source: @[u8],
+    src_offset: u64,
+    remaining: u64
+)
+    terminates by remaining
+    reaches none
+{
+    match remaining > 0u64 && dest_offset < destination.length && src_offset < source.length {
+        true -> {
+            destination[dest_offset] = source[src_offset];
+        },
+        false -> {}
+    };
+    transition remaining > 1u64 && dest_offset < destination.length && src_offset < source.length {
+        true -> copy_slice_to_array(destination, dest_offset +% 1u64, source, src_offset +% 1u64, remaining -% 1u64),
+        false -> {}
+    }
+}
+
+machine apply_profile_to_cart(
+    profile: NesDeterministicProfile,
+    cart_state: @mutable |board|::Cart
+)
+    reaches none
+{
+    match profile.enforce_bus_conflicts {
+        true -> {
+            cart_state.conflict = true;
+        },
+        false -> {}
+    };
+    match profile.disable_expansion_audio {
+        true -> {
+            cart_state.psg.absent = true;
+            cart_state.namco.disabled = true;
+            cart_state.vrc6.halt = true;
+        },
+        false -> {}
+    };
+}
+
+public machine load_ines_cartridge(
+    console: @mutable NesConsole,
+    image: @[u8]
+) -> NesLoadStatus
+    reaches none
+{
+    let status: NesLoadStatus = match image.length < 16u64 {
+        true -> NesLoadStatus::InvalidHeader,
+        false -> {
+            mutable header: [u8; 16];
+            copy_slice_to_array(@mutable header[..], 0u64, image, 0u64, 16u64);
+            let decoded: |ines|::Image = |ines|::decode(@header);
+            let payload_length: u64 = decoded.prg +% decoded.chr;
+            let start: u64 = decoded.start;
+            let required_length: u64 = start +% payload_length;
+            match {
+                !decoded.valid -> NesLoadStatus::InvalidHeader,
+                !|cart|::accepts(@decoded) -> NesLoadStatus::UnsupportedMapper,
+                payload_length == 0u64 || payload_length > 2097152u64 -> NesLoadStatus::OversizedImage,
+                required_length > image.length -> NesLoadStatus::TruncatedImage,
+                _ -> {
+                    mutable cart_state: |board|::Cart = |cart|::parse(@header);
+                    apply_profile_to_cart(console.profile, @mutable cart_state);
+                    let pal: bool8 = region_is_pal(console.profile.region);
+                    console.header = header;
+                    console.board.s = |board|::State { cart: cart_state, cold: true, .. };
+                    console.board.s.p.pal = pal;
+                    console.board.s.sound.pal = pal;
+                    console.board.patterns = |board|::PatternRam { .. };
+                    copy_slice_to_array(@mutable console.board.rom[..], 0u64, image, start, payload_length);
+                    console.has_trainer = start == 528u64;
+                    match console.has_trainer {
+                        true -> {
+                            copy_slice_to_array(@mutable console.trainer[..], 0u64, image, 16u64, 512u64);
+                            copy_slice_to_array(@mutable console.board.s.wram[..], 4096u64, image, 16u64, 512u64);
+                        },
+                        false -> {}
+                    };
+                    console.cpu = |cpu|::power();
+                    console.board.samples = 0u64;
+                    console.board.event_size = 0u64;
+                    console.board.cabinet = 0u64;
+                    console.board.unplugged = 0u64;
+                    console.board.four = false;
+                    console.board.mat = false;
+                    console.board.gun = false;
+                    console.board.in_instruction = false;
+                    console.board.dot_pending = false;
+                    console.rom_length = payload_length;
+                    console.rom_hash = |nes_state|::fnv1a_range(image, start, payload_length);
+                    console.cartridge_loaded = true;
+                    console.frame_count = 0u64;
+                    |core_console|::reset(@mutable console.cpu, @mutable console.board);
+                    console.master_cycles = console.board.s.cycles;
+                    NesLoadStatus::Loaded
+                }
+            }
+        }
+    };
+    status
+}
+
+machine step_cycles_loop(
+    console: @mutable NesConsole,
+    target_end_cycle: u64,
+    remaining_steps: u64
+)
+    terminates by remaining_steps
+    reaches none
+{
+    match remaining_steps > 0u64 && console.board.s.cycles < target_end_cycle {
+        true -> |core_console|::step(@mutable console.cpu, @mutable console.board),
+        false -> {}
+    };
+    transition remaining_steps > 1u64 && console.board.s.cycles < target_end_cycle {
+        true -> step_cycles_loop(console, target_end_cycle, remaining_steps -% 1u64),
+        false -> {}
+    }
+}
+
+public machine step_cycles(
+    console: @mutable NesConsole,
+    cpu_cycles: u64,
+    buttons: u64
+) -> NesStepResult
+    reaches none
+{
+    let result: NesStepResult = match console.cartridge_loaded && cpu_cycles > 0u64 {
+        true -> {
+            match console.board.s.cold {
+                true -> |core_console|::reset(@mutable console.cpu, @mutable console.board),
+                false -> {}
+            };
+            let start_cycles: u64 = console.board.s.cycles;
+            let start_frames: u64 = console.board.s.p.frames;
+            console.board.s.buttons = buttons;
+            console.board.samples = 0u64;
+            step_cycles_loop(console, start_cycles +% cpu_cycles, cpu_cycles);
+            let elapsed_cycles: u64 = console.board.s.cycles -% start_cycles;
+            let completed_frames: u64 = console.board.s.p.frames -% start_frames;
+            console.frame_count = console.frame_count +% completed_frames;
+            console.master_cycles = console.board.s.cycles;
+            NesStepResult {
+                cycles_executed: elapsed_cycles,
+                frames_completed: completed_frames,
+                audio_sample_count: console.board.samples,
+                cpu_jammed: console.cpu.jammed
+            }
+        },
+        false -> NesStepResult { cpu_jammed: console.cpu.jammed, .. }
+    };
+    result
+}
+
+public machine step_frame(
+    console: @mutable NesConsole,
+    buttons: u64
+) -> NesStepResult
+    reaches none
+{
+    let result: NesStepResult = match console.cartridge_loaded {
+        true -> {
+            let start_cycles: u64 = console.board.s.cycles;
+            let start_frames: u64 = console.board.s.p.frames;
+            |core_console|::frame(@mutable console.cpu, @mutable console.board, buttons);
+            let elapsed_cycles: u64 = console.board.s.cycles -% start_cycles;
+            let completed_frames: u64 = console.board.s.p.frames -% start_frames;
+            console.frame_count = console.frame_count +% completed_frames;
+            console.master_cycles = console.board.s.cycles;
+            NesStepResult {
+                cycles_executed: elapsed_cycles,
+                frames_completed: completed_frames,
+                audio_sample_count: console.board.samples,
+                cpu_jammed: console.cpu.jammed
+            }
+        },
+        false -> NesStepResult { cpu_jammed: console.cpu.jammed, .. }
+    };
+    result
+}
+
+public machine pixel_buffer_indexed8(
+    console: @NesConsole
+) -> @[u8]
+    reaches none
+{
+    @console.board.pixels[..]
+}
+
+public machine emphasis_buffer(
+    console: @NesConsole
+) -> @[u8]
+    reaches none
+{
+    @console.board.emphasis[..]
+}
+
+public machine audio_sample_count(
+    console: @NesConsole
+) -> u64
+    reaches none
+{
+    console.board.samples
+}
+
+// Little-endian signed 16-bit mono 48 kHz PCM bytes generated in the last step/frame.
+public machine audio_samples(
+    console: @NesConsole
+) -> @[u8]
+    reaches none
+{
+    let raw_bytes: u64 = console.board.samples *% 2u64;
+    let clamped: u64 = match raw_bytes <= MAX_AUDIO_PCM_BYTES {
+        true -> raw_bytes,
+        false -> MAX_AUDIO_PCM_BYTES
+    };
+    @console.board.pcm[0u64..clamped]
+}
+
+machine pack_flags(
+    console: @NesConsole
+) -> u32
+    reaches none
+{
+    let pal_bit: u32 = match region_is_pal(console.profile.region) {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let loaded_bit: u32 = match console.cartridge_loaded {
+        true -> 2u32,
+        false -> 0u32
+    };
+    let conflict_bit: u32 = match console.profile.enforce_bus_conflicts {
+        true -> 4u32,
+        false -> 0u32
+    };
+    let no_exp_bit: u32 = match console.profile.disable_expansion_audio {
+        true -> 8u32,
+        false -> 0u32
+    };
+    pal_bit | loaded_bit | conflict_bit | no_exp_bit
+}
+
+machine build_metadata(
+    console: @NesConsole
+) -> |nes_state|::StateMetadata
+    reaches none
+{
+    |nes_state|::StateMetadata {
+        flags: pack_flags(console),
+        crystal_ppm_trim: console.profile.crystal_ppm_trim,
+        rom_hash: console.rom_hash,
+        rom_length: console.rom_length,
+        frame_count: console.frame_count,
+        master_cycles: console.master_cycles
+    }
+}
+
+public machine encode_state(
+    console: @NesConsole,
+    buffer: @mutable [u8]
+) -> |nes_state|::EncodeResult
+    reaches none
+{
+    |nes_state|::encode_snapshot(buffer, build_metadata(console), @console.cpu, @console.board)
+}
+
+public machine decode_state(
+    console: @mutable NesConsole,
+    buffer: @[u8]
+) -> |nes_state|::DecodeStatus
+    reaches none
+{
+    mutable metadata: |nes_state|::StateMetadata;
+    let status: |nes_state|::DecodeStatus = |nes_state|::decode_snapshot(
+        buffer,
+        console.rom_hash,
+        console.cartridge_loaded,
+        @mutable metadata,
+        @mutable console.cpu,
+        @mutable console.board
+    );
+    match status {
+        |nes_state|::DecodeStatus::Ok -> {
+            console.profile = NesDeterministicProfile {
+                region: match (metadata.flags & 1u32) != 0u32 {
+                    true -> NesRegion::Pal,
+                    false -> NesRegion::Ntsc
+                },
+                crystal_ppm_trim: metadata.crystal_ppm_trim,
+                enforce_bus_conflicts: (metadata.flags & 4u32) != 0u32,
+                disable_expansion_audio: (metadata.flags & 8u32) != 0u32
+            };
+            console.cartridge_loaded = (metadata.flags & 2u32) != 0u32;
+            console.rom_hash = metadata.rom_hash;
+            console.rom_length = metadata.rom_length;
+            console.frame_count = metadata.frame_count;
+            console.master_cycles = metadata.master_cycles;
+        },
+        _ -> {}
+    };
+    status
+}
+
+public machine state_hash(
+    console: @NesConsole
+) -> u64
+    reaches none
+{
+    |nes_state|::hash_snapshot(build_metadata(console), @console.cpu, @console.board)
+}
+
+public machine reset_console(
+    console: @mutable NesConsole
+)
+    reaches none
+{
+    match console.cartridge_loaded {
+        true -> {
+            |core_console|::soft_reset(@mutable console.cpu, @mutable console.board);
+            console.master_cycles = console.board.s.cycles;
+        },
+        false -> {}
+    };
+}
+
+public machine power_cycle(
+    console: @mutable NesConsole,
+    preserve_battery_ram: bool8
+)
+    reaches none
+{
+    match console.cartridge_loaded {
+        true -> {
+            let keep_battery: bool8 = preserve_battery_ram && console.board.s.cart.battery;
+            let saved_wram: [u8; 8192] = console.board.s.wram;
+            let saved_extra: [u8; 32768] = console.board.s.extra;
+            let saved_serial: [u8; 256] = console.board.s.cart.serial.bytes;
+            let saved_namco: [u8; 128] = console.board.s.cart.namco.ram;
+            mutable cart_state: |board|::Cart = |cart|::parse(@console.header);
+            apply_profile_to_cart(console.profile, @mutable cart_state);
+            match keep_battery {
+                true -> {
+                    cart_state.serial.bytes = saved_serial;
+                    cart_state.namco.ram = saved_namco;
+                },
+                false -> {}
+            };
+            let pal: bool8 = region_is_pal(console.profile.region);
+            console.board.s = |board|::State { cart: cart_state, cold: true, .. };
+            console.board.s.p.pal = pal;
+            console.board.s.sound.pal = pal;
+            match keep_battery {
+                true -> {
+                    console.board.s.wram = saved_wram;
+                    console.board.s.extra = saved_extra;
+                },
+                false -> {}
+            };
+            match console.has_trainer {
+                true -> copy_slice_to_array(@mutable console.board.s.wram[..], 4096u64, @console.trainer[..], 0u64, 512u64),
+                false -> {}
+            };
+            console.board.patterns = |board|::PatternRam { .. };
+            console.cpu = |cpu|::power();
+            console.board.samples = 0u64;
+            console.board.event_size = 0u64;
+            console.board.in_instruction = false;
+            console.board.dot_pending = false;
+            console.frame_count = 0u64;
+            |core_console|::reset(@mutable console.cpu, @mutable console.board);
+            console.master_cycles = console.board.s.cycles;
+        },
+        false -> init_console(console, console.profile)
+    };
+}

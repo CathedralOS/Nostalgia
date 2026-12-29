@@ -1,0 +1,413 @@
+// CPU-facing PPU registers, I/O latch and delayed port transfers.
+use video/scanout.omg;
+use bus_trace.omg;
+use video/oam.omg;
+use video/sprite_eval.omg;
+use video/rgb_ppu.omg;
+use board.omg;
+use video/scroll.omg;
+use video/ppu_bus.omg as bus;
+
+machine next_address(
+    p: @|board|::Video
+) -> u64 {
+    (
+        p.v +% match (p.ctrl & 4u64) != 0u64 {
+            true -> 32u64,
+            false -> 1u64
+        }
+    ) & 32767u64
+}
+
+// The forced-blank palette mux sees the address bus two PCLKs
+// downstream of background selection. Resolve its input from the
+// pending transfer without advancing the CPU-visible address early.
+public machine backdrop(
+    p: @|board|::Video
+) -> u8 {
+    let edge: bool8 = p.transfer_delay != 0u64 && p.transfer_delay <= 2u64;
+    let addr: u64 = match {
+        p.refill_delay != 0u64 && p.refill_delay <= 2u64 -> next_address(p),
+        !edge -> p.v,
+        p.data_access -> next_address(p),
+        _ -> p.next_v
+    };
+    let index: u64 = match (addr & 16128u64) == 16128u64 {
+        true -> |bus|::palette(addr),
+        false -> 0u64
+    };
+    // The palette write drives the cell one dot before TSTEP.
+    let current_palette: u64 = |bus|::palette(p.v);
+    transition p.write_pending && p.transfer_delay <= 3u64 && (p.v & 16128u64) == 16128u64 && current_palette == index {
+        true -> p.write_byte & 63u8,
+        false -> p.palette[index & 31u64]
+    }
+}
+
+machine increment(
+    p: @mutable |board|::Video
+)
+    reaches none
+{
+    match (p.line < 240u64 || p.line == p.pre) && (p.mask & 24u64) != 0u64 {
+        true -> {
+            |scroll|::horizontal(p);
+            p.v = |scroll|::next_row(p.v);
+        },
+        false -> {
+            p.v = next_address(p);
+        }
+    };
+}
+
+// The groups correspond to the bits driven by $2002 and palette
+// reads. An undriven bit leaks charge even if the register is read.
+machine refresh(
+    p: @mutable |board|::Video,
+    drive: u64
+)
+    reaches none
+{
+    match (drive & 31u64) != 0u64 {
+        true -> {
+            p.decay_low = p.frames;
+        },
+        false -> {}
+    };
+    match (drive & 32u64) != 0u64 {
+        true -> {
+            p.decay_mid = p.frames;
+        },
+        false -> {}
+    };
+    match (drive & 192u64) != 0u64 {
+        true -> {
+            p.decay_high = p.frames;
+        },
+        false -> {}
+    };
+}
+
+machine open_bus(
+    p: @|board|::Video
+) -> u64
+    reaches none
+{
+    let low: u64 = match p.frames -% p.decay_low > 30u64 {
+        true -> 0u64,
+        false -> 31u64
+    };
+    let mid: u64 = match p.frames -% p.decay_mid > 30u64 {
+        true -> 0u64,
+        false -> 32u64
+    };
+    let high: u64 = match p.frames -% p.decay_high > 30u64 {
+        true -> 0u64,
+        false -> 192u64
+    };
+    p.latch & (low | mid | high)
+}
+
+public machine read(
+    b: @mutable |board|::Board,
+    r: u64
+) -> u64
+    reaches none
+{
+    read_image("", b, r)
+}
+
+public machine read_image(
+    image: @[u8],
+    b: @mutable |board|::Board,
+    r: u64
+) -> u64
+    reaches none
+{
+    let a: u64 = b.s.p.v & 16383u64;
+    let open: u64 = open_bus(@b.s.p);
+    // The palette mux needs BLNK as well as PA8..13 high. During
+    // rendering v is a scroll counter, even when its low 14 bits
+    // happen to be in the palette range.
+    let immediate: bool8 = r == 7u64 && !b.s.cart.rgb && a >= 16128u64 && !|oam|::active(@b.s.p);
+    let drive: u64 = match {
+        r == 2u64 && b.s.cart.rgb && b.s.cart.decoder >= 8u64 -> 255u64,
+        r == 2u64 -> 224u64,
+        r == 4u64 && b.s.cart.rgb -> 0u64,
+        immediate -> 63u64,
+        r == 4u64 || r == 7u64 -> 255u64,
+        _ -> 0u64
+    };
+    refresh(@mutable b.s.p, drive);
+    let val: u64 = match r {
+        2u64 -> {
+            b.s.p.suppress = b.s.p.line == 241u64 && b.s.p.dot == 1u64;
+            let status: u64 = b.s.p.status;
+            b.s.p.status = status & 127u64;
+            b.s.p.second = false;
+            (status & 224u64) | match b.s.cart.rgb {
+                true -> |rgb_ppu|::status(b.s.cart.decoder, open),
+                false -> open & 31u64
+            }
+        },
+        4u64 ->
+            match b.s.cart.rgb {
+                true -> open,
+                false -> |oam|::read(@b.s.p)
+            },
+        7u64 -> {
+            let overlap: bool8 = !b.s.p.pal && b.s.p.refill_delay == 2u64;
+            let prev: u64 = match overlap {
+                true -> b.s.p.data_pins,
+                false -> b.s.p.buffer
+            };
+            // Rendering keeps control of the multiplexed address bus.
+            // Otherwise memory drives the refill, including the nametable
+            // byte underneath an immediate palette read.
+            match !overlap && !|oam|::active(@b.s.p) {
+                true -> {
+                    _ = |bus|::video_image(
+                        image,
+                        b,
+                        match a < 16128u64 {
+                            true -> a,
+                            false -> a -% 4096u64
+                        }
+                    );
+                },
+                false -> {}
+            };
+            // The first PCLK strictly after M2 release starts the
+            // pipeline. Both the refill latch and address use TSTEP.
+            b.s.p.refill_delay = match {
+                // Reasserting R7 before the input latch resets closes
+                // the current strobe early. The CPU samples that refill
+                // during M2. No second counter pulse is generated.
+                overlap -> 1u64,
+                b.s.p.pal && b.s.p.phase >= 2u64 -> 6u64,
+                _ -> 5u64
+            };
+            match immediate {
+                true ->
+                    (open & 192u64) | (
+                        (b.s.p.palette[|bus|::palette(a) & 31u64] as u64) & match (b.s.p.mask & 1u64) != 0u64 {
+                            true -> 48u64,
+                            false -> 63u64
+                        }
+                    ),
+                false -> prev
+            }
+        },
+        _ -> open
+    };
+    match b.trace_reads {
+        true -> {
+            let address: u64 = b.s.p.v;
+            |bus_trace|::record(b, r | 8u64, val, address);
+        },
+        false -> {}
+    };
+    b.s.p.latch = val;
+    val
+}
+
+// The first PPUSCROLL latch is transparent before CPU data is
+// valid. Both the pixel mux and the dot 257 transfer can see D0..D7
+// from the preceding bus operation. The write toggle clocks only once.
+public machine scroll_start(
+    p: @mutable |board|::Video,
+    data: u64
+) {
+    match !p.second && !p.reset_clear {
+        true -> {
+            p.t = (p.t & 32736u64) | ((data >>% 3u64) & 31u64);
+            p.fine = data & 7u64;
+        },
+        false -> {}
+    };
+}
+
+public machine write(
+    b: @mutable |board|::Board,
+    r: u64,
+    v: u64
+)
+    reaches none
+{
+    let t: u64 = b.s.p.t;
+    let a: u64 = b.s.p.v & 16383u64;
+    let second: bool8 = b.s.p.second;
+    match b.trace_enabled {
+        true -> {
+            let address: u64 = b.s.p.v;
+            |bus_trace|::record(b, r, v, address);
+        },
+        false -> {}
+    };
+    refresh(@mutable b.s.p, 255u64);
+    b.s.p.latch = v;
+    // RC clamps both control registers, the scroll latches and the
+    // $2005/$2006 write toggle. The CPU still drives the I/O latch.
+    let blocked: bool8 = b.s.p.reset_clear && (r == 0u64 || r == 1u64 || r == 5u64 || r == 6u64);
+    let decoded: u64 = match {
+        blocked -> 8u64,
+        b.s.cart.rgb && b.s.cart.decoder >= 8u64 && r < 2u64 -> r ^ 1u64,
+        _ -> r
+    };
+    match decoded {
+        0u64 -> {
+            b.s.p.ctrl = v;
+            b.s.p.t = (t & 29695u64) | ((v & 3u64) <<% 10u64);
+        },
+        1u64 -> {
+            |scanout|::emphasis(@mutable b.s.p, v);
+            b.s.p.next_mask = v;
+            match |oam|::active(@b.s.p) || b.s.p.line < 240u64 || b.s.p.line == b.s.p.pre {
+                true -> {
+                    // Background clipping sees BGE before the fetch
+                    // sequencer sees BLACK. An already running shifter
+                    // can be hidden or revealed at the end of M2.
+                    b.s.p.bg_switch = (b.s.p.mask & 24u64) != 0u64 && !(b.s.p.pal && b.s.p.phase == 2u64);
+                    // The PAL BLACK signal goes through an extra latch.
+                    // At phase 3 the CPU write already crossed one PCLK
+                    // and the falling M2 still meets the earlier edge.
+                    b.s.p.mask_delay = match b.s.p.pal && b.s.p.phase != 3u64 && ((b.s.p.mask & 24u64) == 0u64) != ((v & 24u64) == 0u64) {
+                        true -> 3u64,
+                        false -> 2u64
+                    };
+                },
+                false -> apply_mask(b)
+            };
+        },
+        3u64 -> {
+            b.s.p.index = v;
+        },
+        4u64 -> |oam|::write(@mutable b.s.p, v),
+        5u64 -> {
+            match second {
+                false -> {
+                    b.s.p.t = (t & 32736u64) | (v >>% 3u64);
+                    b.s.p.fine = v & 7u64;
+                },
+                true -> {
+                    b.s.p.t = (t & 3103u64) | ((v & 248u64) <<% 2u64) | ((v & 7u64) <<% 12u64);
+                }
+            };
+            b.s.p.second = !second;
+        },
+        6u64 -> {
+            match second {
+                false -> {
+                    b.s.p.t = (t & 255u64) | ((v & 63u64) <<% 8u64);
+                },
+                true -> {
+                    b.s.p.t = (t & 32512u64) | v;
+                    b.s.p.data_access = false;
+                    b.s.p.next_v = b.s.p.t;
+                    b.s.p.transfer_delay = match b.s.p.pal && b.s.p.phase == 3u64 {
+                        true -> 2u64,
+                        false -> 3u64
+                    };
+                }
+            };
+            b.s.p.second = !second;
+        },
+        7u64 -> {
+            match !|oam|::active(@b.s.p) {
+                true -> {
+                    b.s.p.bus_address = a;
+                    |bus|::observe(b, a);
+                },
+                false -> {}
+            };
+            // W7 drives DB/PAR and then TSTEP, even while the fetch
+            // sequencer owns the address pins.
+            b.s.p.data_access = true;
+            b.s.p.write_pending = true;
+            b.s.p.write_byte = (v & 255u64) as u8;
+            b.s.p.transfer_delay = match b.s.p.pal && b.s.p.phase == 2u64 {
+                true -> 6u64,
+                false -> 5u64
+            };
+        },
+        _ -> {}
+    };
+}
+
+// CPU accesses fall before the current dot. The address counter
+// advances on TSTEP. PPUADDR loads through its own three-dot pipeline.
+public machine settle(
+    b: @mutable |board|::Board
+)
+    reaches none
+{
+    // R7 and W7 have independent strobes. In particular, the dummy
+    // read of an indexed store may still be filling the read buffer
+    // when the following write enters the pipeline.
+    let refill: bool8 = b.s.p.refill_delay == 1u64;
+    let transfer: bool8 = b.s.p.transfer_delay == 1u64;
+    match b.s.p.refill_delay != 0u64 {
+        true -> {
+            b.s.p.refill_delay = b.s.p.refill_delay -% 1u64;
+        },
+        false -> {}
+    };
+    match b.s.p.transfer_delay != 0u64 {
+        true -> {
+            b.s.p.transfer_delay = b.s.p.transfer_delay -% 1u64;
+        },
+        false -> {}
+    };
+    match refill {
+        true -> {
+            b.s.p.buffer = b.s.p.data_pins;
+        },
+        false -> {}
+    };
+    match transfer && b.s.p.write_pending {
+        true -> {
+            b.s.p.write_pending = false;
+            let render: bool8 = |oam|::active(@b.s.p);
+            let addr: u64 = match render {
+                true -> b.s.p.bus_address,
+                false -> b.s.p.v & 16383u64
+            };
+            // On a rendering data dot /RD overlaps the end of /WR.
+            // In the pin model external memory is then driving AD0..7.
+            let data: u8 = match render && (b.s.p.dot & 1u64) == 0u64 {
+                true -> (b.s.p.data_pins & 255u64) as u8,
+                false -> b.s.p.write_byte
+            };
+            |bus|::store(b, addr, data);
+        },
+        false -> {}
+    };
+    match {
+        transfer && !b.s.p.data_access -> {
+            b.s.p.v = b.s.p.next_v;
+        },
+        refill || transfer -> increment(@mutable b.s.p),
+        _ -> {}
+    };
+    match (refill || transfer) && !|oam|::active(@b.s.p) {
+        true -> {
+            let addr: u64 = b.s.p.v;
+            |bus|::observe(b, addr);
+        },
+        false -> {}
+    };
+}
+
+public machine apply_mask(
+    b: @mutable |board|::Board
+)
+    reaches none
+{
+    let v: u64 = b.s.p.next_mask;
+    match (v & 24u64) == 0u64 && (b.s.p.mask & 24u64) != 0u64 {
+        true -> |sprite_eval|::stop(@mutable b.s.p),
+        false -> {}
+    };
+    b.s.p.bg_switch = false;
+    b.s.p.mask = v;
+}
