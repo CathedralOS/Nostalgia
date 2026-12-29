@@ -1,0 +1,180 @@
+// Read-only CHD host adapter. Keep this state outside machine snapshots.
+// One reader per caller, with exactly one decoded hunk cached.
+use {omega}/language/core/memory/unsafe.omg;
+use {nostalgia_media_discs}/formats/chd_tracks.omg as tracks;
+use {nostalgia_media_discs}/formats/cdrom.omg;
+use {nostalgia_media_discs}/iso.omg;
+use native_chd.omg as lib;
+
+public data Reader {
+    handle: u64;
+    bytes: u64;
+    unit: u64;
+    logical: u64;
+    gd: bool8;
+    layout: |tracks|::Layout;
+    cached: u64;
+    valid: bool8;
+    hunk: [u8; 65536];
+}
+
+public machine close(
+    r: @mutable Reader
+)
+    reaches |unsafe|::ForeignCodeExecution {
+    match r.handle != 0u64 {
+        true -> |lib|::Api::close(r.handle),
+        false -> {}
+    };
+    r.handle = 0u64;
+    r.valid = false;
+}
+
+// CHDERR_METADATA_NOT_FOUND (19) is the normal end of a track list.
+machine toc(
+    r: @mutable Reader,
+    tag: u32,
+    i: u64
+) -> bool8
+    requires i <= 99u64
+    terminates by 99u64 -| i
+    reaches |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead {
+    mutable buf: [u8; 256];
+    mutable result: [u32; 1];
+    let addr: u64 = address_of(@mutable result[0]) as u64;
+    let rc: i32 = |lib|::Api::get_metadata(r.handle, tag, i as u32, address_of(@mutable buf[0]) as u64, 256u32, addr, 0u64, 0u64);
+    let n: u64 = |iso|::read_le_u32(|unsafe|::borrow_slice_at::<u8>(addr, 4u64), 0u64) as u64;
+    let added: bool8 = match rc == 0i32 && n > 0u64 && n <= 256u64 {
+        true -> |tracks|::append(@mutable r.layout, @buf[..n]),
+        false -> false
+    };
+    transition {
+        rc != 0i32 -> rc == 19i32 && i > 0u64 && r.layout.stored == r.logical,
+        !added || i >= 99u64 -> false,
+        _ -> toc(r, tag, i + 1u64)
+    }
+}
+
+machine geometry(
+    r: @mutable Reader,
+    p: u64
+) -> bool8
+    requires p != 0u64
+    reaches |unsafe|::RawMemoryRead + |unsafe|::ForeignCodeExecution {
+    // libchdr 0.3 chd_header on Win64, not the serialized big-endian header.
+    let fields: @[u8] = |unsafe|::borrow_slice_at::<u8>(p, 160u64);
+    let version: u32 = |iso|::read_le_u32(fields, 4u64);
+    let bytes: u64 = |iso|::read_le_u32(fields, 28u64) as u64;
+    let unit: u64 = |iso|::read_le_u32(fields, 156u64) as u64;
+    let length: u64 = |iso|::read_le_u64(fields, 40u64);
+    let allowed: bool8 = version == 5u32 && bytes > 0u64 && bytes <= 65536u64 && (unit == 2448u64 || unit == 2048u64);
+    let ok: bool8 = match allowed && unit != 0u64 && bytes % unit == 0u64 && length % unit == 0u64 && length > 0u64 {
+        false -> false,
+        true -> {
+            r.bytes = bytes;
+            r.unit = unit;
+            r.logical = length / unit;
+            r.layout.count = 0u64;
+            r.layout.frames = 0u64;
+            r.layout.stored = 0u64;
+            r.gd = false;
+            match unit == 2048u64 {
+                true -> true,
+                false -> {
+                    r.gd = toc(r, 0x43484744u32, 0u64);
+                    r.gd || (r.layout.count == 0u64 && toc(r, 0x43485432u32, 0u64))
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine open(
+    r: @mutable Reader,
+    path: @[u8]
+) -> bool8
+    reaches |unsafe|::RawMemoryRead + |unsafe|::ForeignCodeExecution {
+    mutable result: [u64; 1];
+    let addr: u64 = address_of(@mutable result[0]) as u64;
+    let opened: bool8 = r.handle == 0u64 && path.length > 1u64 && path[path.length -| 1u64] == 0u8 && |lib|::Api::open(
+        address_of(@path[0]) as u64,
+        1i32,
+        0u64,
+        addr
+    ) == 0i32;
+    let handle: u64 = |iso|::read_le_u64(|unsafe|::borrow_slice_at::<u8>(addr, 8u64), 0u64);
+    let ok: bool8 = match opened && handle != 0u64 {
+        false -> false,
+        true -> {
+            r.handle = handle;
+            r.valid = false;
+            let p: u64 = |lib|::Api::get_header(handle);
+            let valid: bool8 = p != 0u64 && geometry(r, p);
+            match valid {
+                true -> {},
+                false -> close(r)
+            };
+            valid
+        }
+    };
+    ok
+}
+
+machine fetch(
+    r: @mutable Reader,
+    frame: u64,
+    kind: u8,
+    dst: @mutable [u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution {
+    let unit: u64 = r.unit;
+    let bytes: u64 = r.bytes;
+    let pos: u64 = frame *| unit;
+    let index: u64 = match bytes > 0u64 {
+        true -> pos / bytes,
+        false -> 0u64
+    };
+    let start: u64 = pos -| (index *| bytes);
+    let end: u64 = start +| unit;
+    let can_read: bool8 = r.handle != 0u64 && frame < r.logical && index <= 0xffffffffu64 && bytes <= 65536u64 && end <= bytes && end >= start;
+    let ok: bool8 = match can_read && start <= end && end <= 65536u64 {
+        false -> false,
+        true -> {
+            match !r.valid || r.cached != index {
+                true -> {
+                    r.valid = |lib|::Api::read(r.handle, index as u32, address_of(@mutable r.hunk[0]) as u64) == 0i32;
+                    r.cached = index;
+                },
+                false -> {}
+            };
+            let mode: |cdrom|::CdTrackMode = match kind == |tracks|::Cooked {
+                true -> |cdrom|::CdTrackMode::Mode1_2048,
+                false -> |cdrom|::CdTrackMode::Mode1_2352
+            };
+            match r.valid {
+                false -> false,
+                true ->
+                    match |cdrom|::extract_sector_user_data(@r.hunk[start..end], mode, dst) {
+                        |cdrom|::CdSectorExtractResult::Ok { bytes_written,.. } -> bytes_written == 2048u64,
+                        _ -> false
+                    }
+            }
+        }
+    };
+    ok
+}
+
+public machine sector(
+    r: @mutable Reader,
+    lba: u64,
+    dst: @mutable [u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution {
+    let t: |tracks|::Track = |tracks|::locate(@r.layout, lba);
+    transition {
+        r.unit == 2048u64 -> fetch(r, lba, |tracks|::Cooked, dst),
+        t.kind == |tracks|::Raw || t.kind == |tracks|::Cooked -> fetch(r, t.stored +| (lba -| t.first), t.kind, dst),
+        _ -> false
+    }
+}
