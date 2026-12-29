@@ -411,6 +411,18 @@ With a recognized kernel table [Deci2Call](https://github.com/ps2dev/ps2sdk/blob
 
 Direct entry bypasses the firmware's serial initialization. With a recognized table the board starts the EE serial port with an empty queue, LCR `0x20`, FCR zero and BGR `0x1D`, matching a local SCPH-39001 paired reset. At an EE limit of 2,210,000, 17 of 20 local ROMs showed this configuration and three used BGR `0x1E`. The single direct-entry profile does not detect the revision. Byte stores still use the clocked FIFO. Cold reset and images without a recognized table retain the original unconfigured port.
 
+### Disconnected DECI2
+
+For direct entry only, set `state.deci2.offline` after loading an ELF with a KERNEL. The [disconnected profile](core/deci2.omg) only replaces a valid table entry shared by `0x7C` and both unused slots 0 and 3 in [PS2SDK syscall numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h). This is a diagnostic heuristic for an uninitialized dispatch table, observed with a local SCPH-39001 KERNEL. A distinct target still executes, installed handlers retain priority and the table itself stays intact. Fresh boots clear the option and registration. Preserve the full console and RAM for replay.
+
+The [PS2SDK request layout](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/src/deci2.c#L18-L57) and [error numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/deci2.h#L16-L42) define the guest interface. The local capacity, descriptor 1 and zero on successful close are profile choices. One socket has [emulator precedent](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/R5900OpcodeImpl.cpp#L174-L206).
+
+- Open registers the protocol, context, callback and user area. A duplicate protocol returns `-3`. Another protocol with no slot available returns `-4`.
+- Close releases the matching socket. Request-send returns `-10` (no route). Both return `-2` for an unknown socket. Poll is void and has no pending events. No packet, callback, serial output, IOP activity or ready flag is produced.
+- The argument words and callback must be aligned and backed by user EE RAM at or above physical 1 MiB. Context and user area are opaque. Unsupported requests, including kputs and extended operations, and unsupported argument layouts retain the syscall exception.
+
+With the same SCPH-39001 KERNEL and a 10,000,000-step budget, Final Fantasy X (USA) stayed in the shared routine after 37 completed services by default. With the option enabled, two runs opened protocol `0x0210`, requested a send and progressed to `sceSifGetReg` at PC `0x80006CD8`. Amagami made no local DECI2 calls and kept its original stop at `0x80005F14`. Both titles remained in SIF routines with the IOP idle. The GS coverage counts stayed at the prior one and three screen clears respectively. This establishes progress through a startup service only.
+
 ### GS and SIF routines in a supplied kernel
 
 After thread setup, the optional kernel runner can execute [GsGetIMR and GsPutIMR](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L133-L136) (positive selectors `0x70` and `0x71`) and [sceSifSetReg and sceSifGetReg](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L155-L158) (positive selectors `0x79` and `0x7A`). With a recognized table and no override, the runner reads the current entry from RAM and enters the guest routine on the reserved stack. The entry must point to a complete aligned KSEG0 word at a nonzero offset inside the module. Every instruction fetch in this frame must stay within the supplied KSEG0 image. Nested calls are refused.
