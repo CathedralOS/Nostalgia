@@ -1,0 +1,340 @@
+// Suite 4: 64-resident-machine PlayStation 1 Tier 1 parallel fleet benchmark &
+// 6-console live side-by-side frame-time audit on `host/threading/`.
+//
+// Proves:
+//   - 64 concurrent headless PS1 instances (1 OS thread vs 8 OS threads) with
+//     64/64 bit-exact per-slot determinism and aggregate FPS / MIPS scaling.
+//   - 6 live side-by-side PS1 consoles running 60 full NTSC frames (including
+//     RGB32 scanout per frame) with exact ms/frame breakdown vs 16.67 ms budget.
+
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/concurrency/wait_wake.omg as wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use {silicon_core}/fault.omg;
+use {nostalgia_host_threading}/worker_pool.omg;
+use {nostalgia_console_ps1}/console.omg as ps1;
+use suites/single_core.omg as sc;
+
+public const PS1_FLEET_SLOTS: u64 = 64u64;
+public const PS1_LIVE_SLOTS: u64 = 6u64;
+const PS1_FLEET_FRAMES_PER_SLOT: u64 = 30u64;
+const PS1_LIVE_FRAMES_PER_SLOT: u64 = 60u64;
+const PS1_CYCLES_PER_FRAME: u64 = 564_661u64;
+
+public const TASK_PS1_FLEET_RUN: u64 = 20u64;
+public const TASK_PS1_LIVE_RUN: u64 = 21u64;
+
+data Ps1FleetSlot {
+    ram: |ps1|::Ps1RamBuffers;
+    bios_stub: [u8; 64];
+    disc_stub: [u8; 64];
+    final_hash: u64;
+}
+
+data Ps1FleetMetrics [copy] {
+    ok: bool8;
+    elapsed_us: u64;
+    aggregate_fps_x100: u64;
+    per_inst_fps_x100: u64;
+    aggregate_mips_x100: u64;
+    verified_slots: u64;
+}
+
+machine ps1_slot_aligned_stride(
+) -> u64
+    reaches none
+{
+    let raw_size: u64 = size_of::<Ps1FleetSlot>();
+    let raw_align: u64 = align_of::<Ps1FleetSlot>();
+    ((raw_size +% raw_align -% 1u64) / raw_align) *% raw_align
+}
+
+machine run_ps1_slot_frames(
+    slot: @mutable Ps1FleetSlot,
+    item_index: u64,
+    frames: u64,
+    do_scanout: bool8
+) -> bool8
+    reaches none
+{
+    // Distinct per-slot MIPS R3000A counting + ALU kernel at 0x8001_0000:
+    //   ADDIU $t0, $t0, (1 + item_index)
+    //   ADDU  $t1, $t1, $t0
+    //   B     -12
+    //   NOP
+    let step_inc: u32 = ((item_index & 0xFFu64) as u32) +% 1u32;
+    slot.ram.main_ram[0x0000_4000u64] = 0x2508_0000u32 | step_inc; // ADDIU $t0, $t0, step_inc
+    slot.ram.main_ram[0x0000_4001u64] = 0x0128_4821u32;            // ADDU  $t1, $t1, $t0
+    slot.ram.main_ram[0x0000_4002u64] = 0x1000_FFFDu32;            // BEQ   $0, $0, -12
+    slot.ram.main_ram[0x0000_4003u64] = 0x0000_0000u32;            // NOP
+    let backing: |ps1|::Ps1MemoryBacking = |ps1|::bind_ram_buffers(@slot.bios_stub[..], @slot.disc_stub[..], @mutable slot.ram);
+    mutable console: |ps1|::Ps1Console = |ps1|::create_console(backing, (item_index & 0xFFFF_FFFFu64) as u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    console.cpu.pc = 0x8001_0000u32;
+    console.cpu.next_pc = 0x8001_0004u32;
+    console.tier1_enabled = true;
+    let ok: bool8 = step_loop(@mutable console, frames, do_scanout);
+    let h: u64 = |ps1|::state_hash(@console);
+    slot.final_hash = h;
+    ok && (h != 0u64)
+
+    machine step_loop<'m>(
+        console: @mutable |ps1|::Ps1Console<'m>,
+        remaining: u64,
+        do_scanout: bool8
+    ) -> bool8
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 {
+            false -> true,
+            true -> step_one(console, remaining, do_scanout)
+        }
+    }
+
+    machine step_one<'m>(
+        console: @mutable |ps1|::Ps1Console<'m>,
+        remaining: u64,
+        do_scanout: bool8
+    ) -> bool8
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let disp: |fault|::StepDisposition = |ps1|::step_frame(console);
+        match do_scanout {
+            true -> { _ = |ps1|::scanout(console); },
+            false -> {}
+        };
+        transition disp in |fault|::StepDisposition::Completed {
+            false -> false,
+            true -> step_loop(console, remaining - 1u64, do_scanout)
+        }
+    }
+}
+
+machine execute_ps1_slot(
+    pool: @|pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    item_index: u64,
+    frames: u64,
+    do_scanout: bool8
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @mutable [Ps1FleetSlot] = |unsafe|::borrow_slice_mut_at::<Ps1FleetSlot>(slot_addr, 1u64);
+    let hashes_addr: u64 = pool.activations_addr.load(NoOrdering);
+    let hash_slot: @mutable [u64] = |unsafe|::borrow_slice_mut_at::<u64>(hashes_addr +% (item_index *% 8u64), 1u64);
+    run_one(pool, slots, hash_slot, item_index, frames, do_scanout);
+
+    machine run_one(
+        pool: @|pool_state|::WorkerPoolState,
+        slots: @mutable [Ps1FleetSlot],
+        hash_slot: @mutable [u64],
+        item_index: u64,
+        frames: u64,
+        do_scanout: bool8
+    )
+        reaches none
+    {
+        match (slots.length == 1u64) && (hash_slot.length == 1u64) {
+            true -> {
+                let ok: bool8 = run_ps1_slot_frames(@mutable slots[0u64], item_index, frames, do_scanout);
+                hash_slot[0u64] = slots[0u64].final_hash;
+                match ok {
+                    true -> { _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering); },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine dispatch_ps1_task(
+    pool: @|pool_state|::WorkerPoolState,
+    task_kind: u64,
+    item_index: u64,
+    slot_addr: u64,
+    work_arg: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    match {
+        task_kind == TASK_PS1_FLEET_RUN -> execute_ps1_slot(pool, slot_addr, item_index, work_arg, false),
+        task_kind == TASK_PS1_LIVE_RUN -> execute_ps1_slot(pool, slot_addr, item_index, work_arg, true),
+        _ -> {}
+    };
+}
+
+machine run_ps1_fleet_pass(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64,
+    slot_count: u64,
+    frames_per_slot: u64,
+    task_kind: u64,
+    out_hashes: @mutable [u64; 64]
+) -> Ps1FleetMetrics
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let stride: u64 = ps1_slot_aligned_stride();
+    let alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(stride *% slot_count);
+    transition alloc {
+        |pages|::ZeroedAllocation::Failed -> Ps1FleetMetrics { ok: false, .. },
+        |pages|::ZeroedAllocation::Ready { storage } ->
+            blocks? run_allocated(pool, worker_count, slot_count, frames_per_slot, task_kind, out_hashes, stride, move storage)
+    }
+
+    machine run_allocated(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        slot_count: u64,
+        frames_per_slot: u64,
+        task_kind: u64,
+        out_hashes: @mutable [u64; 64],
+        stride: u64,
+        storage: |pages|::PageBuffer<u8>
+    ) -> Ps1FleetMetrics
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let base_addr: u64 = storage.base as u64;
+        pool.activations_addr.store(address_of(@out_hashes[0u64]) as u64, Publish);
+        pool.activations_len.store(slot_count, Publish);
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(task_kind, Publish);
+
+        let start_inst: |time|::Instant = |time|::instant_now();
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, slot_count, frames_per_slot);
+        let elapsed_us: u64 = |sc|::elapsed_us_nonzero(start_inst);
+        let done_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        |pages|::release_plain::<u8>(move storage);
+        let total_frames: u64 = slot_count *% frames_per_slot;
+        let total_cycles: u64 = total_frames *% PS1_CYCLES_PER_FRAME;
+        let agg_fps: u64 = match elapsed_us > 0u64 {
+            true -> (total_frames *% 100_000_000u64) / elapsed_us,
+            false -> 0u64
+        };
+        let per_inst_fps: u64 = match slot_count > 0u64 {
+            true -> agg_fps / slot_count,
+            false -> 0u64
+        };
+        let agg_mips: u64 = |sc|::mips_x100(total_cycles, elapsed_us);
+        Ps1FleetMetrics {
+            ok: done_ok == slot_count,
+            elapsed_us: elapsed_us,
+            aggregate_fps_x100: agg_fps,
+            per_inst_fps_x100: per_inst_fps,
+            aggregate_mips_x100: agg_mips,
+            verified_slots: done_ok
+        }
+    }
+}
+
+machine count_matching_hashes(
+    first: @[u64; 64],
+    second: @[u64; 64],
+    limit: u64
+) -> u64
+    requires limit <= 64u64
+    reaches none
+{
+    cmp_loop(first, second, 0u64, limit, 0u64)
+
+    machine cmp_loop(a: @[u64; 64], b: @[u64; 64], i: u64, lim: u64, acc: u64) -> u64
+        requires lim <= 64u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> acc,
+            true -> chk(a, b, i, lim, acc)
+        }
+    }
+
+    machine chk(a: @[u64; 64], b: @[u64; 64], i: u64, lim: u64, acc: u64) -> u64
+        requires lim <= 64u64 && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        let same: bool8 = (a[i] == b[i]) && (a[i] != 0u64);
+        let next_acc: u64 = match same { true -> acc +% 1u64, false -> acc };
+        cmp_loop(a, b, i + 1u64, lim, next_acc)
+    }
+}
+
+public machine run_ps1_fleet_suite(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    |console|::Console::write_line("=== Suite 4: 64-Instance PS1 Parallel Fleet & 6-Console Live Scale ===");
+    mutable hashes_1t: [u64; 64];
+    mutable hashes_mt: [u64; 64];
+    mutable hashes_live: [u64; 64];
+
+    let m_1t: Ps1FleetMetrics = blocks? run_ps1_fleet_pass(pool, 0u64, PS1_FLEET_SLOTS, PS1_FLEET_FRAMES_PER_SLOT, TASK_PS1_FLEET_RUN, @mutable hashes_1t);
+    let m_mt: Ps1FleetMetrics = blocks? run_ps1_fleet_pass(pool, worker_count, PS1_FLEET_SLOTS, PS1_FLEET_FRAMES_PER_SLOT, TASK_PS1_FLEET_RUN, @mutable hashes_mt);
+    let m_live: Ps1FleetMetrics = blocks? run_ps1_fleet_pass(pool, worker_count, PS1_LIVE_SLOTS, PS1_LIVE_FRAMES_PER_SLOT, TASK_PS1_LIVE_RUN, @mutable hashes_live);
+
+    let matched: u64 = count_matching_hashes(@hashes_1t, @hashes_mt, PS1_FLEET_SLOTS);
+    let speedup_x100: u64 = match m_mt.elapsed_us > 0u64 {
+        true -> (m_1t.elapsed_us *% 100u64) / m_mt.elapsed_us,
+        false -> 0u64
+    };
+    let live_ms_per_frame_x100: u64 = (m_live.elapsed_us *% 100u64) / (PS1_LIVE_FRAMES_PER_SLOT *% 1_000u64);
+
+    |console|::Console::write("  [PS1 Fleet 64x (1T)] ");
+    |sc|::write_fixed_x100(m_1t.aggregate_fps_x100);
+    |console|::Console::write(" aggFPS (");
+    |sc|::write_fixed_x100(m_1t.per_inst_fps_x100);
+    |console|::Console::write(" FPS/inst) | ");
+    |sc|::write_fixed_x100(m_1t.aggregate_mips_x100);
+    |console|::Console::write(" MIPS | ");
+    |sc|::write_dec_u64(m_1t.elapsed_us / 1_000u64);
+    |console|::Console::write_line(" ms");
+
+    |console|::Console::write("  [PS1 Fleet 64x (");
+    |sc|::write_dec_u64(worker_count +% 1u64);
+    |console|::Console::write("T)] ");
+    |sc|::write_fixed_x100(m_mt.aggregate_fps_x100);
+    |console|::Console::write(" aggFPS (");
+    |sc|::write_fixed_x100(m_mt.per_inst_fps_x100);
+    |console|::Console::write(" FPS/inst) | ");
+    |sc|::write_fixed_x100(m_mt.aggregate_mips_x100);
+    |console|::Console::write(" MIPS | ");
+    |sc|::write_fixed_x100(speedup_x100);
+    |console|::Console::write("x | ");
+    |sc|::write_dec_u64(m_mt.elapsed_us / 1_000u64);
+    |console|::Console::write(" ms | Det=");
+    |sc|::write_dec_u64(matched);
+    |console|::Console::write_line("/64");
+
+    |console|::Console::write("  [PS1 Live  6x (");
+    |sc|::write_dec_u64(worker_count +% 1u64);
+    |console|::Console::write("T)] 60 frames w/ scanout | ");
+    |sc|::write_fixed_x100(m_live.per_inst_fps_x100);
+    |console|::Console::write(" FPS/console | ");
+    |sc|::write_fixed_x100(live_ms_per_frame_x100);
+    |console|::Console::write_line(" ms/frame (budget 16.67 ms)");
+
+    let ok_all: bool8 = m_1t.ok && m_mt.ok && m_live.ok && (matched == PS1_FLEET_SLOTS);
+    |console|::Console::write("  Suite 4 Status: ");
+    match ok_all {
+        true -> |console|::Console::write_line("PASS (64/64 bit-exact PS1 fleet + 6x live scanout)"),
+        false -> |console|::Console::write_line("FAIL")
+    };
+    ok_all
+}
