@@ -72,4 +72,6 @@ With CGWSEL bit 0 set, BG1 in Modes 3 and 4 combines the eight planes with three
 
 ## Mode 7 extension
 
+The [Mode 7 loop](raster.omg) prepares the two [affine axes](affine.omg) for each enabled layer at its vertically mosaiced source row. Each origin term retains its separate product truncation. Horizontal flip shifts the origin to dot 255 and negates both steps. The sampler applies horizontal mosaic before multiplying by the steps and keeps eight fractional bits until the final shift. Each screen still evaluates its window and priority at the output dot. No transform survives a scanline boundary.
+
 SETINI bit 6 enables BG2. It shares BG1's transform and interprets the top bit of each texel as priority. Both $00 and $80 are transparent for BG2. Its low priority sits below all objects and its high priority sits between object priorities 1 and 2. BG1 stays between object priorities 0 and 1. The [bsnes priority table](https://github.com/bsnes-emu/bsnes/blob/master/bsnes/sfc/ppu-fast/io.cpp#L631-L647) and [Mode 7 implementation](https://github.com/bsnes-emu/bsnes/blob/master/bsnes/sfc/ppu-fast/mode7.cpp#L40-L55) give a second implementation to compare. See [verification](../../../../docs/snes/VERIFICATION.md#direct-color-and-mode-7) for a hardware diagnostic and two game observations.
