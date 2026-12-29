@@ -153,7 +153,7 @@ With Silicon `6b766ef` and a ten-million-instruction limit, an instrumented rese
 The [memory controller](core/mch.omg) models selected 32-bit registers under physical `0x1000F400` and the supervisor aliases. A successful boot or reset clears pending operations, device IDs and programming history. Include `ps2.memory` in a checkpoint. It contains both the live device chain and any transaction waiting to complete.
 
 - `0x1000F500` accepts the observed cold-start words 1 and `0xFFFFFFFF`. It records the word only. Its meaning is unknown. Reads and other values fault.
-- `D_ENABLER` at `0x1000F520` reports `0x1201` as a fixed reset profile across all input images. No board revision is inferred from a ROM filename. Writes to `D_ENABLEW` are unimplemented.
+- `D_ENABLER` at `0x1000F520` reports `0x1201` as a fixed reset profile across all input images. No board revision is inferred from a ROM filename. The DMA hold bit follows writes to `D_ENABLEW` at `0x1000F590`.
 - `F400`, `F420`, `F450`, `F460`, `F480`, `F490`, `F4A0` and `F4C0` retain written values for readback. Only `F400` permits a read before its first write, returning zero. `F480` also permits a low halfword read. These latches have no modeled timing or calibration effects. `F410` latches ordinary control words with bit 31 clear. Writing `0x80000000` starts an independent 4,719-tick busy interval. Reads during this interval report bit 31 set, then return zero. Writes while busy and other words with bit 31 set fault. The duration is a functional assumption.
 - `MCH_RICM` at `0x1000F430` starts serial transactions with bit 31 set and reports that bit as busy. `MCH_DRD` at `0x1000F440` supplies the low 16 data bits for writes and receives serial read results. The previous register contents remain visible until the operation completes. Writes to either serial port while busy fault.
 
@@ -306,6 +306,14 @@ After thread setup, the [direct-entry queues](core/interrupts/interrupts.omg) su
 
 Enable and disable use [selectors](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) `0x14` and `0x15`, plus interrupt forms `-0x1A` and `-0x1B`. They change the same mask visible through MMIO and return one only on a change. Unsupported mask indices preserve the syscall exception. The [controller tests](tests/intc_tests.omg) cover the edge latch, MMIO, handler ordering, removal and mask changes. The EE timers and GS sync requests drive the controller. Pending status does not yet drive COP0, enter an exception or execute queued callbacks.
 
+### DMA channel programming
+
+The [EE User's Manual v6, sections 5.7–5.9](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) defines the [channel register sets](core/dma/channels.omg). The physical ports and the two privileged aliases accept aligned 32-bit data accesses. VIF0/1, GIF, both IPU directions, SIF2 and both scratchpad channels retain idle CHCR, MADR and QWC. TADR exists on channels 0, 1, 2, 4, 6 and 9. Only 0–2 have ASR0/1. Only 8 and 9 have a 14-bit SADR and force MADR bit 31 clear. Addresses discard the low four bits. The SIF driver owns channels 5 and 6. Setting STR for any other channel faults before changing its state.
+
+The SCPH-30000 reset loop writes zero to offsets including 0x80 on VIF0 and 0x30 on fromIPU. As a compatibility choice the board accepts zero clears of absent TADR, ASR and SADR slots within these ten channel blocks. They have no backing storage. Reads, nonzero writes and unrelated holes still fault. Compare the broader [PCSX2 register handling](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Dmac.cpp#L424-L438) and its [fallback write](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/HwWrite.cpp#L249).
+
+`D_PCR` at 0x1000E020 gates grants by channel when PCE is set. `dmac.condition` exposes CPCOND[0] when every selected channel has its CIS bit set. CPU BC0 instructions are outside this implementation. `D_ENABLEW` bit 16 suspends or resumes grants without consuming queued packets. `D_SQWC`, `D_RBSR`, `D_RBOR` and `D_STADR` at 0x1000E030–60 retain their documented fields. Interleave, MFIFO and stall transfers, DMA tag priority changes and active channel rewrites remain unsupported. [Channel tests](tests/channel_tests.omg) check reserved positions, masks, ordered SIF transfers, hold, acknowledgement, reset and split replay.
+
 ### DMAC interrupt status
 
 The [DMA interrupt controller](core/dmac.omg) accepts aligned 32-bit accesses to `D_STAT` at `0x1000E010` and the supervisor aliases `0x9000E010` and `0xB000E010`. Each ELF boot or EE reset starts with zero status and enables. Save `console.dma` with the machine when pausing. Reading does not consume an event.
@@ -347,7 +355,7 @@ In paired runs with matching NVM images, SCPH-39001 and SCPH-70012 reached the t
 
 ### SIF DMA
 
-The [SIF driver](core/sif/sif.omg) links EE channels 5 and 6 to bounded, caller-driven IOP queues. Cold reset clears `D_CTRL.DMAE`. Direct ELF entry starts with DMAE set, matching the enabled state normally needed by application DMA. This is a profile choice. The board does not run a firmware initialization sequence to derive it. `D_CTRL` at `0x1000E000` accepts zero or one. With DMAE clear, channels retain their state and receive no grants.
+The [SIF driver](core/sif/sif.omg) links EE channels 5 and 6 to bounded, caller-driven IOP queues. Cold reset clears `D_CTRL.DMAE`. Direct ELF entry starts with DMAE set, matching the enabled state normally needed by application DMA. This is a profile choice. The board does not run a firmware initialization sequence to derive it. `D_CTRL` at `0x1000E000` accepts DMAE and RCYC encodings 0–5. RCYC has no effect while cycle stealing is disabled. With DMAE clear, channels retain their state and receive no grants.
 
 The [channel registers](core/sif/registers.omg) accept aligned word accesses at `0x1000C000` (SIF0) and `0x1000C400` (SIF1), plus the usual supervisor aliases. CHCR, MADR and QWC are at offsets 0, 0x10 and 0x20. Only SIF1 exposes TADR at 0x30. Addresses are quadword aligned. Unsupported widths, active-channel rewrites, zero-length normal starts, interleave and address-stack modes fault before mutation.
 
