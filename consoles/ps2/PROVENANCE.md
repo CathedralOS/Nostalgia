@@ -1,6 +1,6 @@
-# PS2 boot media references
+# PS2 boot media and board references
 
-Original Omega implementation and synthetic tests for Nostalgia.
+Original Omega implementation and synthetic tests for Nostalgia. Instruction execution comes from the sibling Silicon package `silicon_r5900`. The console uses the nominal EE clock from [runtime/machines](../../runtime/machines/clocks.omg).
 
 - The [ELF file header](https://gabi.xinuos.com/elf/02-eheader.html) and [program loading](https://gabi.xinuos.com/elf/07-pheader.html) specification describe ELF32 layout, segment alignment, initialization and zero filling.
 - [PS2tek](https://psi-rockin.github.io/ps2tek/) describes the Emotion Engine virtual and physical memory map.

@@ -1,4 +1,4 @@
-# PlayStation 2 boot media
+# PlayStation 2 direct ELF execution
 
 The `nostalgia_console_ps2` package resolves the game executable named in a PS2 disc configuration and maps a validated executable into caller-owned Emotion Engine RAM. The caller supplies both files. No filesystem access or system clock is required.
 
@@ -9,11 +9,35 @@ The `nostalgia_console_ps2` package resolves the game executable named in a PS2 
 3. Pass executable bytes to [`inspect_elf`](boot/elf.omg) for metadata only, or `load_elf(file, ram)` for installation. Both return an `ElfImage`. The loader checks all segments against the actual RAM slice before writing any bytes. The slice starts at physical address zero and normally spans `RAM_BYTES` (32 MiB).
 4. On `ElfStatus::Ready`, `entry` is the original virtual PC and `segments` counts nonempty loadable segments. Only initialized image bytes and the zero-filled tails of these segments change. Errors leave RAM untouched.
 
+## Running a program
+
+For execution, use [`boot_elf`](console.omg) in step 3. The caller owns the console and RAM. Start with zeroed RAM for a repeatable cold boot. Pass the same RAM to each call.
+
+```omega
+mutable ps2: |console|::Ps2Console;
+let image: |elf|::ElfImage = |console|::boot_elf(@mutable ps2, file, ram);
+match image.status == |elf|::ElfStatus::Ready {
+    true -> {
+        let result: |console|::RunReport = |console|::run(@mutable ps2, ram, 10000u64);
+        let v0: u64 = |console|::register(@ps2, 2u32);
+    },
+    false -> {}
+};
+```
+
+A successful load resets the CPU, counters and 16 KiB scratchpad. A rejected image preserves the previous state. Direct entry starts with zeroed registers and selects supervisor access for kernel entry points. There is no firmware setup of stack, arguments or system services.
+
+- `Unloaded` means no image has been installed.
+- `Budget` means the next call can continue at `pc`. Delay slot state survives a pause. A zero budget returns the current report without stepping.
+- `Unsupported`, `Exception` and `AccessFault` stop at the failed instruction and latch until the next successful load. Inspect `pc`, `in_slot`, `opcode`, `address`, `epc`, `cause` and `fault`. The address refers to the data access when applicable. A failed fetch has no opcode and reports zero.
+- `retired` and `ticks` accumulate since boot. One attempted instruction consumes one logical tick plus bus waits. The RAM bus currently adds zero waits. `clock()` exposes the nominal EE frequency. The current execution model does not predict real hardware timing.
+
 ## Scope
 
 - The parser accepts the first line-leading `BOOT2` assignment with a case-insensitive key and `cdrom0:` or `cdrom:` device. It supports printable ASCII paths without whitespace or quotes up to 255 bytes, normalizes separators to `/`, and rejects dot components and empty internal components. It ignores PS1 `BOOT` directives.
 - The loader supports static little-endian ELF32 MIPS executables with up to 128 program headers. It uses virtual addresses, checks alignment and extent, and rejects overlapping physical ranges, unmapped addresses, and dynamic linking. The PC must be word-aligned with an entire instruction in an executable file-backed segment.
-- This stage models main RAM only, including the cached, uncached, accelerated and direct kernel aliases. It does not install a BIOS or kernel, execute MIPS instructions, implement TLB mappings, or establish that a game boots.
+- The [EE bus](core/memory_map.omg) shares the loader's [RAM map](core/address.omg) and handles aligned little-endian byte, halfword, word and doubleword transfers. It checks the entire backing range before writes. User access to kernel aliases faults. The scratchpad is a separate window at `0x70000000`.
+- The CPU uses the scalar R5900 subset in the sibling Silicon repository. There is no BIOS, kernel, TLB or cache simulation, peripheral I/O, graphics or audio. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
 
 ## Verification
 
@@ -23,4 +47,4 @@ From the repository root run
 omega build --offline --compare-tests --build-dir build/ps2/tests consoles/ps2/build.omg
 ```
 
-[Boot tests](tests/boot_tests.omg) construct synthetic configuration files and a two-segment ELF in memory. They compare exact instruction and data bytes, BSS, entry PC, untouched sentinel bytes and rejection statuses. No game or firmware images are needed.
+[Boot tests](tests/boot_tests.omg) construct synthetic configuration files and a two-segment ELF in memory. They compare exact instruction and data bytes, BSS, entry PC, untouched sentinel bytes and rejection statuses. [Console tests](tests/console_tests.omg) run hand-encoded programs and check registers, memory, branch delay slots, split budgets, precise faults and restart behavior. No game or firmware images are needed.
