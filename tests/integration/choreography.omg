@@ -1,0 +1,1378 @@
+// Heterogeneous 8-Machine Same-Process Choreography (`NES + SNES + 4x GBA + 2x GameCube`)
+// running inside ONE `runtime/sessions::Session` on ONE `UniverseTime` (`reaches none`,
+// zero `Unsafe`).
+//
+// Proves all 6 end-to-end architectural invariants over the real console packages:
+//   1. Exact Multi-Clock UniverseTime Stepping across 4 clock domains with zero drift.
+//   2. Dynamic GC #1 <-> 4x GBA JOYBUS Coupled-Island merge, real JOYBUS command/reply
+//      exchange + timestamped wire packets, and clean detach back into independent islands.
+//   3. Mid-run GameCube `.raw` Memory Card `.gci` transfer (GC #1 Slot A -> GC #2 Slot A)
+//      via `PhysicalEvent::MemCardMove` with authentic `MC_CHECKSUM` & byte-exact readback.
+//   4. Mid-tape PowerOff / 5.0 s off-window (0 CPU cycles, +5 s coin-cell RTC) / ColdBoot
+//      resumption inside a single `.ntas` v2 (`NTAS0002`) movie.
+//   5. Isolated MMU fault containment on GC #2 (`FaultKind::MmuViolation`) halting only
+//      GC #2 while all 7 healthy siblings continue executing with zero host crash.
+//   6. Unified `NTST0001` whole-universe checkpointing across all 4 console savestate
+//      codecs (`NNESST01`, `NSNSST01`, `NGBAST01`, `SGCST001`), rewind via `RewindRing`,
+//      and 100% bit-exact `.ntas` v2 replay determinism across `ColdBoot` & `FromSavestate`.
+
+use {nostalgia_console_gamecube}/console.omg as gc;
+use {nostalgia_console_gamecube}/flipper_io.omg;
+use {nostalgia_console_gamecube}/ppc_cache.omg;
+use {nostalgia_console_gamecube}/savestate.omg as gc_state;
+use {nostalgia_console_gba}/console.omg as gba;
+use {nostalgia_console_gba}/state/savestate.omg as gba_state;
+use {nostalgia_console_nes}/console.omg as nes;
+use {nostalgia_console_nes}/state/state.omg as nes_state;
+use {nostalgia_media_saves}/memcard.omg;
+use {nostalgia_runtime_execution}/island.omg;
+use {nostalgia_runtime_execution}/universe_time.omg;
+use {nostalgia_runtime_machines}/faults.omg;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_runtime_sessions}/sessions.omg;
+use {nostalgia_runtime_timeline}/checkpoint.omg;
+use {nostalgia_runtime_timeline}/ntas.omg;
+use {nostalgia_runtime_timeline}/rewind.omg;
+use {nostalgia_runtime_topology}/events.omg;
+use {nostalgia_runtime_topology}/peripherals.omg;
+use {nostalgia_runtime_topology}/topology.omg;
+use {nostalgia_runtime_topology}/wires.omg;
+use {nostalgia_snes}/console.omg as snes;
+use {nostalgia_snes}/state/savestate.omg as snes_state;
+use {silicon_core}/binary_codec.omg;
+use {silicon_core}/fault.omg as silicon_fault;
+use {silicon_interconnects}/joybus_wire.omg;
+use {silicon_interconnects}/serial_link.omg;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use integration.omg as env;
+
+public data MultiClockProof [copy] {
+    ok: bool8;
+    zero_drift_exact: bool8;
+    nes_cycles_1s: u64;
+    snes_cycles_1s: u64;
+    gba_cycles_1s: u64;
+    gc_cycles_1s: u64;
+    session_hash: u64;
+}
+
+public data JoybusIslandProof [copy] {
+    ok: bool8;
+    initial_independent_islands: u64;
+    merged_island_count: u64;
+    merged_coupled_count: u64;
+    merged_independent_count: u64;
+    coupled_member_count: u32;
+    all_four_gbas_exchanged: bool8;
+    split_independent_islands: u64;
+}
+
+public data MemCardTransferProof [copy] {
+    ok: bool8;
+    formatted_checksums_ok: bool8;
+    gc1_import_ok: bool8;
+    move_event_applied: bool8;
+    gc2_export_byte_exact: bool8;
+    payload_checksum: u64;
+}
+
+public data PowerOffRtcProof [copy] {
+    ok: bool8;
+    gc1_cycles_while_off: u64;
+    gc1_rtc_delta_seconds: u64;
+    gc1_boot_generation_after_on: u32;
+    gc1_resumed_cycles: u64;
+    siblings_kept_running: bool8;
+}
+
+public data MmuFaultIsolationProof [copy] {
+    ok: bool8;
+    gc2_faulted_mmu: bool8;
+    gc2_halted_in_session: bool8;
+    mi_permission_maps_to_mmu: bool8;
+    seven_siblings_continued: bool8;
+    fault_address: u64;
+}
+
+public data CheckpointAndReplayProof [copy] {
+    ok: bool8;
+    nes_codec_rewind_exact: bool8;
+    snes_codec_rewind_exact: bool8;
+    gba_codec_rewind_exact: bool8;
+    gc_codec_rewind_exact: bool8;
+    ntst_envelope_roundtrip_ok: bool8;
+    ntst_tamper_rejected: bool8;
+    rewind_ring_restored_ok: bool8;
+    cold_boot_replay_bit_exact: bool8;
+    from_savestate_replay_bit_exact: bool8;
+    cold_boot_hash: u64;
+    from_savestate_hash: u64;
+}
+
+public data FullEightConsoleReport [copy] {
+    all_passed: bool8;
+    all_eight_stepped_live: bool8;
+    multi_clock: MultiClockProof;
+    joybus_island: JoybusIslandProof;
+    memcard_transfer: MemCardTransferProof;
+    power_off_rtc: PowerOffRtcProof;
+    mmu_fault_isolation: MmuFaultIsolationProof;
+    checkpoint_replay: CheckpointAndReplayProof;
+    final_universe_hash: u64;
+}
+
+data SharedSavestateScratch {
+    bytes: [u8; 327680];
+}
+
+data SmallEnvelopeWire {
+    bytes: [u8; 4096];
+}
+
+data MovieWireScratch {
+    bytes: [u8; 16384];
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 1: Exact Multi-Clock UniverseTime Stepping (Zero Drift)
+// ---------------------------------------------------------------------------
+
+public machine verify_multi_clock_universe_time(
+) -> MultiClockProof
+    reaches none
+{
+    mutable session_whole: |sessions|::Session;
+    mutable session_split: |sessions|::Session;
+    let init_whole: bool8 = |env|::populate_eight_machine_session(@mutable session_whole, |env|::INITIAL_RTC_UNIX_SECONDS);
+    let init_split: bool8 = |env|::populate_eight_machine_session(@mutable session_split, |env|::INITIAL_RTC_UNIX_SECONDS);
+
+    // Advance `session_whole` by 1.0 s in a single step.
+    let one_second: |universe_time|::UniverseTime = |universe_time|::universe_time_from_seconds(1u64);
+    let res_whole: |sessions|::StepSessionResult = |sessions|::step_session_to(@mutable session_whole, one_second);
+
+    // Advance `session_split` by 10 increments of 100 ms each (= 1.0 s total).
+    let split_ok: bool8 = step_tenths(@mutable session_split, 1u64);
+
+    let nes_cycles: u64 = session_whole.machines[|env|::MACHINE_NES_ID as u64].total_cycles;
+    let snes_cycles: u64 = session_whole.machines[|env|::MACHINE_SNES_ID as u64].total_cycles;
+    let gba1_cycles: u64 = session_whole.machines[|env|::MACHINE_GBA1_ID as u64].total_cycles;
+    let gba4_cycles: u64 = session_whole.machines[|env|::MACHINE_GBA4_ID as u64].total_cycles;
+    let gc1_cycles: u64 = session_whole.machines[|env|::MACHINE_GC1_ID as u64].total_cycles;
+    let gc2_cycles: u64 = session_whole.machines[|env|::MACHINE_GC2_ID as u64].total_cycles;
+
+    // Exact cycle counts over 1.0 s:
+    //   NES & SNES NTSC: floor(236_250_000 / 11) = 21_477_272 (rem 8e12)
+    //   GBA:             16_777_216 (rem 0)
+    //   GameCube:        486_000_000 (rem 0)
+    let rates_exact: bool8 = (nes_cycles == 21_477_272u64) && (snes_cycles == 21_477_272u64) && (session_whole.machines[|env|::MACHINE_NES_ID as u64].remainder_lo == 8_000_000_000_000u64)
+        && (session_whole.machines[|env|::MACHINE_SNES_ID as u64].remainder_lo == 8_000_000_000_000u64) && (gba1_cycles == 16_777_216u64) && (gba4_cycles == 16_777_216u64)
+        && (session_whole.machines[|env|::MACHINE_GBA1_ID as u64].remainder_lo == 0u64) && (gc1_cycles == 486_000_000u64) && (gc2_cycles == 486_000_000u64)
+        && (session_whole.machines[|env|::MACHINE_GC1_ID as u64].remainder_lo == 0u64);
+
+    let hash_whole: u64 = |sessions|::compute_session_state_hash(@session_whole);
+    let hash_split: u64 = |sessions|::compute_session_state_hash(@session_split);
+    let zero_drift: bool8 = (hash_whole == hash_split) && (session_split.machines[|env|::MACHINE_NES_ID as u64].total_cycles == nes_cycles) && (session_split.machines[|env|::MACHINE_NES_ID as u64].remainder_lo == session_whole.machines[|env|::MACHINE_NES_ID as u64].remainder_lo)
+        && (session_split.machines[|env|::MACHINE_GBA1_ID as u64].total_cycles == gba1_cycles) && (session_split.machines[|env|::MACHINE_GC1_ID as u64].total_cycles == gc1_cycles);
+
+    let reached_whole: bool8 = res_whole in |sessions|::StepSessionResult::ReachedTarget;
+    let passed: bool8 = init_whole && init_split && reached_whole && split_ok && rates_exact && zero_drift;
+    MultiClockProof {
+        ok: passed,
+        zero_drift_exact: zero_drift,
+        nes_cycles_1s: nes_cycles,
+        snes_cycles_1s: snes_cycles,
+        gba_cycles_1s: gba1_cycles,
+        gc_cycles_1s: gc1_cycles,
+        session_hash: hash_whole
+    }
+
+    machine step_tenths(
+        session: @mutable |sessions|::Session,
+        step_index: u64
+    ) -> bool8
+        requires step_index <= 11u64
+        terminates by 11u64 - step_index
+        reaches none
+    {
+        transition step_index <= 10u64 {
+            false -> true,
+            true -> step_one_tenth(session, step_index)
+        }
+    }
+
+    machine step_one_tenth(
+        session: @mutable |sessions|::Session,
+        step_index: u64
+    ) -> bool8
+        requires step_index <= 10u64
+        terminates by 11u64 - step_index
+        reaches none
+    {
+        let target: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(step_index *% 100_000_000_000u64);
+        let outcome: |sessions|::StepSessionResult = |sessions|::step_session_to(session, target);
+        transition outcome in |sessions|::StepSessionResult::ReachedTarget {
+            false -> false,
+            true -> step_tenths(session, step_index + 1u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 2: Dynamic GC #1 <-> 4x GBA JOYBUS Coupled Island + Real Exchange
+// ---------------------------------------------------------------------------
+
+machine exchange_one_gba_joybus<'mem>(
+    session: @mutable |sessions|::Session,
+    wire_id: u32,
+    port_index: u8,
+    gc1: @mutable |gc|::GameCubeConsole,
+    gba_unit: @mutable |gba|::GbaConsole<'mem>,
+    gba_machine_id: u32,
+    gc_command_word: u32,
+    gba_reply_word: u32
+) -> bool8
+    reaches none
+{
+    let contact: |serial_link|::ContactState = |serial_link|::ContactState::Connected;
+    let gc_contact_ok: bool8 = |gc|::set_joybus_contact(gc1, port_index as u64, contact);
+    |gba|::joybus_set_contact(gba_unit, contact);
+    |gba|::joybus_write_tx(gba_unit, gba_reply_word);
+
+    // 1. Device ID poll (0x00) confirms canonical GBA JOYBUS device ID 0x0004.
+    let id_res: |joybus_wire|::JoybusTransactionResult = |gba|::joybus_exchange(gba_unit, |joybus_wire|::JoybusCommand::DeviceId, false);
+    let id_ok: bool8 = (id_res.status == |joybus_wire|::JoybusStatus::Ok) && (id_res.device_id == |joybus_wire|::joybus_gba_device_id());
+
+    // 2. GC #1 -> GBA Write command carried across the timestamped LinkWire packet.
+    let send_deliver: |universe_time|::UniverseTime = |universe_time|::universe_time_add_u64(session.universe_time, |env|::JOYBUS_WIRE_PROPAGATION_PS);
+    let cmd_payload: [u8; 8] = [
+        0x15u8,
+        (gc_command_word & 0xFFu32) as u8,
+        ((gc_command_word >> 8u32) & 0xFFu32) as u8,
+        ((gc_command_word >> 16u32) & 0xFFu32) as u8,
+        ((gc_command_word >> 24u32) & 0xFFu32) as u8,
+        0u8,
+        0u8,
+        0u8
+    ];
+    let cmd_packet: |wires|::LinkPacket = |wires|::make_link_packet(
+        send_deliver.hi,
+        send_deliver.lo,
+        |env|::MACHINE_GC1_ID,
+        gba_machine_id,
+        port_index,
+        cmd_payload,
+        5u8
+    );
+    let enq_cmd: bool8 = |topology|::enqueue_packet_on_wire(@mutable session.topology, wire_id, cmd_packet);
+    let deq_cmd: |wires|::DequeuePacketResult = |topology|::dequeue_due_packet_on_wire(@mutable session.topology, wire_id, send_deliver.hi, send_deliver.lo);
+    let cmd_delivered_word: u32 = match deq_cmd {
+        |wires|::DequeuePacketResult::Delivered { packet } ->
+            (packet.payload[1u64] as u32) | ((packet.payload[2u64] as u32) <<% 8u32) | ((packet.payload[3u64] as u32) <<% 16u32) | ((packet.payload[4u64] as u32) <<% 24u32),
+        _ -> 0u32
+    };
+    let write_res: |joybus_wire|::JoybusTransactionResult = |gba|::joybus_exchange(
+        gba_unit,
+        |joybus_wire|::JoybusCommand::Write { word: cmd_delivered_word },
+        false
+    );
+    let rx_word: u32 = |gba|::joybus_read_rx(gba_unit);
+    let write_ok: bool8 = enq_cmd && (cmd_delivered_word == gc_command_word) && (write_res.status == |joybus_wire|::JoybusStatus::Ok) && (rx_word == gc_command_word);
+
+    // 3. GBA -> GC #1 Read reply (0x14) carried back over the LinkWire and latched into GC #1 SI buffer.
+    let read_res: |joybus_wire|::JoybusTransactionResult = |gba|::joybus_exchange(gba_unit, |joybus_wire|::JoybusCommand::Read, false);
+    let reply_deliver: |universe_time|::UniverseTime = |universe_time|::universe_time_add_u64(send_deliver, |env|::JOYBUS_WIRE_PROPAGATION_PS);
+    let reply_payload: [u8; 8] = [
+        read_res.reply_bytes[0u64],
+        read_res.reply_bytes[1u64],
+        read_res.reply_bytes[2u64],
+        read_res.reply_bytes[3u64],
+        read_res.reply_bytes[4u64],
+        0u8,
+        0u8,
+        0u8
+    ];
+    let reply_packet: |wires|::LinkPacket = |wires|::make_link_packet(
+        reply_deliver.hi,
+        reply_deliver.lo,
+        gba_machine_id,
+        |env|::MACHINE_GC1_ID,
+        port_index,
+        reply_payload,
+        5u8
+    );
+    let enq_reply: bool8 = |topology|::enqueue_packet_on_wire(@mutable session.topology, wire_id, reply_packet);
+    let deq_reply: |wires|::DequeuePacketResult = |topology|::dequeue_due_packet_on_wire(@mutable session.topology, wire_id, reply_deliver.hi, reply_deliver.lo);
+    let reply_recovered: u32 = match deq_reply {
+        |wires|::DequeuePacketResult::Delivered { packet } ->
+            (packet.payload[0u64] as u32) | ((packet.payload[1u64] as u32) <<% 8u32) | ((packet.payload[2u64] as u32) <<% 16u32) | ((packet.payload[3u64] as u32) <<% 24u32),
+        _ -> 0u32
+    };
+    // Latch outgoing command in GameCube #1 SI channel outbuf (`SI_C0OUTBUF`) and
+    // received reply in SI I/O buffer (`SI_IOBUF + port * 4`).
+    let outbuf_offset: u32 = (port_index as u32) *% 12u32;
+    let iobuf_offset: u32 = 0x80u32 +% ((port_index as u32) *% 4u32);
+    |flipper_io|::si_write(@mutable gc1.io, outbuf_offset, gc_command_word);
+    |flipper_io|::si_write(@mutable gc1.io, iobuf_offset, reply_recovered);
+    let si_out_readback: u32 = |flipper_io|::si_read(@gc1.io, outbuf_offset);
+    let si_in_readback: u32 = |flipper_io|::si_read(@gc1.io, iobuf_offset);
+
+    gc_contact_ok && id_ok && write_ok && enq_reply && (read_res.status == |joybus_wire|::JoybusStatus::Ok) && (read_res.read_word == gba_reply_word)
+        && (reply_recovered == gba_reply_word) && (si_out_readback == gc_command_word) && (si_in_readback == gba_reply_word)
+}
+
+public machine verify_gc_four_gba_joybus_island<'mem>(
+    session: @mutable |sessions|::Session,
+    gc1: @mutable |gc|::GameCubeConsole,
+    gba1: @mutable |gba|::GbaConsole<'mem>,
+    gba2: @mutable |gba|::GbaConsole<'mem>,
+    gba3: @mutable |gba|::GbaConsole<'mem>,
+    gba4: @mutable |gba|::GbaConsole<'mem>
+) -> JoybusIslandProof
+    reaches none
+{
+    |sessions|::sync_session_islands(session);
+    let initial_independent: u64 = session.islands.independent_island_count;
+
+    // Attach 4 JOYBUS wires: GC #1 ports 0..3 <-> GBA #1..#4 port 0.
+    let wire1: u32 = attach_wire_id(session, |env|::MACHINE_GBA1_ID, 0u8);
+    let wire2: u32 = attach_wire_id(session, |env|::MACHINE_GBA2_ID, 1u8);
+    let wire3: u32 = attach_wire_id(session, |env|::MACHINE_GBA3_ID, 2u8);
+    let wire4: u32 = attach_wire_id(session, |env|::MACHINE_GBA4_ID, 3u8);
+    |sessions|::sync_session_islands(session);
+
+    let merged_islands: u64 = session.islands.island_count;
+    let merged_coupled: u64 = session.islands.coupled_island_count;
+    let merged_independent: u64 = session.islands.independent_island_count;
+
+    let gc1_island: u32 = |island|::island_id_for_machine(@session.islands, |env|::MACHINE_GC1_ID as u64);
+    let gba1_island: u32 = |island|::island_id_for_machine(@session.islands, |env|::MACHINE_GBA1_ID as u64);
+    let gba2_island: u32 = |island|::island_id_for_machine(@session.islands, |env|::MACHINE_GBA2_ID as u64);
+    let gba3_island: u32 = |island|::island_id_for_machine(@session.islands, |env|::MACHINE_GBA3_ID as u64);
+    let gba4_island: u32 = |island|::island_id_for_machine(@session.islands, |env|::MACHINE_GBA4_ID as u64);
+    let nes_island: u32 = |island|::island_id_for_machine(@session.islands, |env|::MACHINE_NES_ID as u64);
+    let snes_island: u32 = |island|::island_id_for_machine(@session.islands, |env|::MACHINE_SNES_ID as u64);
+    let gc2_island: u32 = |island|::island_id_for_machine(@session.islands, |env|::MACHINE_GC2_ID as u64);
+
+    let all_five_same_island: bool8 = (gc1_island == gba1_island) && (gc1_island == gba2_island) && (gc1_island == gba3_island) && (gc1_island == gba4_island);
+    let siblings_distinct: bool8 = (nes_island != gc1_island) && (snes_island != gc1_island) && (gc2_island != gc1_island) && (nes_island != snes_island)
+        && (nes_island != gc2_island) && (snes_island != gc2_island);
+    let coupled_members: u32 = match (gc1_island as u64) < session.islands.island_count {
+        true -> session.islands.islands[gc1_island as u64].member_count,
+        false -> 0u32
+    };
+    let coupled_kind_ok: bool8 = match (gc1_island as u64) < session.islands.island_count {
+        true ->
+            (session.islands.islands[gc1_island as u64].kind_tag == |island|::ISLAND_COUPLED) && (session.islands.islands[gc1_island as u64].active_wire_count == 4u32)
+                && (session.islands.islands[gc1_island as u64].horizon_ps == |env|::JOYBUS_WIRE_PROPAGATION_PS),
+        false -> false
+    };
+
+    // Exchange real JOYBUS commands & replies across GC #1 and all 4 GBAs.
+    let ex1: bool8 = exchange_one_gba_joybus(session, wire1, 0u8, gc1, gba1, |env|::MACHINE_GBA1_ID, 0x4743_0001u32, 0x67BA_1001u32);
+    let ex2: bool8 = exchange_one_gba_joybus(session, wire2, 1u8, gc1, gba2, |env|::MACHINE_GBA2_ID, 0x4743_0002u32, 0x67BA_2002u32);
+    let ex3: bool8 = exchange_one_gba_joybus(session, wire3, 2u8, gc1, gba3, |env|::MACHINE_GBA3_ID, 0x4743_0003u32, 0x67BA_3003u32);
+    let ex4: bool8 = exchange_one_gba_joybus(session, wire4, 3u8, gc1, gba4, |env|::MACHINE_GBA4_ID, 0x4743_0004u32, 0x67BA_4004u32);
+    let all_exchanged: bool8 = ex1 && ex2 && ex3 && ex4;
+
+    // Advance UniverseTime by 5 ms while coupled (clipped to 1 ms wire horizon = 5 slices).
+    let coupled_target: |universe_time|::UniverseTime = |universe_time|::universe_time_add_u64(session.universe_time, 5_000_000_000u64);
+    let step_res: |sessions|::StepSessionResult = |sessions|::step_session_to(session, coupled_target);
+    let coupled_step_ok: bool8 = match step_res {
+        |sessions|::StepSessionResult::ReachedTarget { slices_executed,.. } -> slices_executed == 5u64,
+        |sessions|::StepSessionResult::SliceBudgetExhausted { .. } -> false
+    };
+
+    // Detach all 4 JOYBUS cables -> verify clean split back into 8 independent islands.
+    let det1: bool8 = |sessions|::detach_session_link_wire(session, wire1);
+    let det2: bool8 = |sessions|::detach_session_link_wire(session, wire2);
+    let det3: bool8 = |sessions|::detach_session_link_wire(session, wire3);
+    let det4: bool8 = |sessions|::detach_session_link_wire(session, wire4);
+    |sessions|::sync_session_islands(session);
+    _ = |gc|::set_joybus_contact(gc1, 0u64, |serial_link|::ContactState::Disconnected);
+    _ = |gc|::set_joybus_contact(gc1, 1u64, |serial_link|::ContactState::Disconnected);
+    _ = |gc|::set_joybus_contact(gc1, 2u64, |serial_link|::ContactState::Disconnected);
+    _ = |gc|::set_joybus_contact(gc1, 3u64, |serial_link|::ContactState::Disconnected);
+
+    let split_independent: u64 = session.islands.independent_island_count;
+    let split_ok: bool8 = det1 && det2 && det3 && det4 && (session.islands.island_count == 8u64) && (split_independent == 8u64) && (session.islands.coupled_island_count == 0u64);
+
+    let passed: bool8 = (initial_independent == 8u64) && (merged_islands == 4u64) && (merged_coupled == 1u64) && (merged_independent == 3u64)
+        && all_five_same_island && siblings_distinct && (coupled_members == 5u32) && coupled_kind_ok && all_exchanged && coupled_step_ok && split_ok;
+
+    JoybusIslandProof {
+        ok: passed,
+        initial_independent_islands: initial_independent,
+        merged_island_count: merged_islands,
+        merged_coupled_count: merged_coupled,
+        merged_independent_count: merged_independent,
+        coupled_member_count: coupled_members,
+        all_four_gbas_exchanged: all_exchanged,
+        split_independent_islands: split_independent
+    }
+
+    machine attach_wire_id(
+        session: @mutable |sessions|::Session,
+        gba_id: u32,
+        gc_port: u8
+    ) -> u32
+        reaches none
+    {
+        let res: |topology|::AddWireResult = |sessions|::attach_session_link_wire(
+            session,
+            |wires|::WireKind::JoybusGcGba,
+            |env|::MACHINE_GC1_ID,
+            gc_port,
+            gba_id,
+            0u8,
+            |env|::JOYBUS_WIRE_PROPAGATION_PS
+        );
+        transition res {
+            |topology|::AddWireResult::Added { wire_id } -> wire_id,
+            |topology|::AddWireResult::Full -> 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 3: Mid-Run GameCube `.raw` Memory Card `.gci` Transfer (GC #1 -> GC #2)
+// ---------------------------------------------------------------------------
+
+machine find_peripheral_owner(
+    topo: @|topology|::Topology,
+    peripheral_id: u32
+) -> u32
+    reaches none
+{
+    scan_loop(topo, peripheral_id, 0u64, topo.attachment_count)
+
+    machine scan_loop(
+        topo: @|topology|::Topology,
+        peripheral_id: u32,
+        cursor: u64,
+        limit: u64
+    ) -> u32
+        requires cursor <= limit && limit <= |topology|::TOPOLOGY_MAX_ATTACHMENTS
+        terminates by limit - cursor
+        reaches none
+    {
+        transition cursor < limit {
+            false -> 0xFFFF_FFFFu32,
+            true -> check_one(topo, peripheral_id, cursor, limit)
+        }
+    }
+
+    machine check_one(
+        topo: @|topology|::Topology,
+        peripheral_id: u32,
+        cursor: u64,
+        limit: u64
+    ) -> u32
+        requires cursor < limit && limit <= |topology|::TOPOLOGY_MAX_ATTACHMENTS
+        terminates by limit - cursor
+        reaches none
+    {
+        let entry: |peripherals|::PeripheralAttachment = topo.attachments[cursor];
+        let matched: bool8 = entry.occupied && entry.connected && (entry.peripheral_id == peripheral_id);
+        transition matched {
+            true -> entry.machine_id,
+            false -> scan_loop(topo, peripheral_id, cursor + 1u64, limit)
+        }
+    }
+}
+
+public machine verify_mid_run_memcard_transfer(
+    session: @mutable |sessions|::Session,
+    gc1: @mutable |gc|::GameCubeConsole,
+    gc2: @mutable |gc|::GameCubeConsole
+) -> MemCardTransferProof
+    reaches none
+{
+    // 1. Format a compact 8-block (65,536-byte) GameCube `.raw` Memory Card.
+    mutable card_raw: [u8; 65_536];
+    let formatted: bool8 = |memcard|::format_raw_memcard(@mutable card_raw[..]);
+    let csums_ok: bool8 = formatted && |memcard|::verify_header_checksum(@card_raw[..]) && |memcard|::verify_dir_block_checksum(@card_raw[..], 1u64)
+        && |memcard|::verify_fat_block_checksum(@card_raw[..], 3u64);
+
+    // 2. Insert Memory Card into GC #1 Slot A (port 0) via PhysicalEvent.
+    let insert_evt: |events|::PhysicalEvent = |events|::make_physical_event(
+        session.universe_time.hi,
+        session.universe_time.lo,
+        0u16,
+        |env|::MACHINE_GC1_ID,
+        0u8,
+        |events|::PhysicalEventKind::MemCardInsert,
+        0u32,
+        0u8,
+        |env|::PERIPH_GC_MEMCARD_ID,
+        0u32,
+        0u32
+    );
+    let inserted: bool8 = |sessions|::apply_session_physical_event(session, insert_evt);
+    let gc1_exi_on: bool8 = |gc|::set_exi_device_present(gc1, 0u64, 0u64, true);
+
+    // 3. Write a real 1-block `.gci` save file while mounted on GC #1.
+    mutable gci_in: [u8; 8256];
+    let expected_checksum: u64 = |env|::build_sample_gci_save(@mutable gci_in);
+    let import_res: |memcard|::GciTransferResult = |memcard|::import_gci_into_raw(@mutable card_raw[..], @gci_in[..]);
+    let import_ok: bool8 = inserted && gc1_exi_on && (import_res.status == |memcard|::GciTransferStatus::Ok) && (import_res.blocks_transferred == 1u16)
+        && (find_peripheral_owner(@session.topology, |env|::PERIPH_GC_MEMCARD_ID) == |env|::MACHINE_GC1_ID);
+
+    // 4. Emit `PhysicalEvent::MemCardMove` on UniverseTime moving card GC #1 Slot A -> GC #2 Slot A!
+    let move_time: |universe_time|::UniverseTime = |universe_time|::universe_time_add_u64(session.universe_time, 1_000_000_000u64);
+    _ = |sessions|::step_session_to(session, move_time);
+    let move_evt: |events|::PhysicalEvent = |events|::make_physical_event(
+        session.universe_time.hi,
+        session.universe_time.lo,
+        0u16,
+        |env|::MACHINE_GC1_ID,
+        0u8,
+        |events|::PhysicalEventKind::MemCardMove,
+        |env|::MACHINE_GC2_ID,
+        0u8,
+        |env|::PERIPH_GC_MEMCARD_ID,
+        0u32,
+        0u32
+    );
+    let moved: bool8 = |sessions|::apply_session_physical_event(session, move_evt);
+    _ = |gc|::set_exi_device_present(gc1, 0u64, 0u64, false);
+    let gc2_exi_on: bool8 = |gc|::set_exi_device_present(gc2, 0u64, 0u64, true);
+    let owner_is_gc2: bool8 = find_peripheral_owner(@session.topology, |env|::PERIPH_GC_MEMCARD_ID) == |env|::MACHINE_GC2_ID;
+
+    // 5. Read back directory + `.gci` on GC #2 and prove exact payload & checksum match!
+    mutable summary: |memcard|::MemCardSummary = |memcard|::empty_memcard_summary();
+    let dir_ok: bool8 = |memcard|::parse_memcard_directory(@card_raw[..], @mutable summary);
+    mutable gci_out: [u8; 8256];
+    let export_res: |memcard|::GciTransferResult = |memcard|::export_gci_from_raw(@card_raw[..], 0u64, @mutable gci_out[..]);
+    let actual_checksum: u64 = |binary_codec|::fnv1a_hash_bytes(@gci_out[64u64..8256u64]);
+    let readback_exact: bool8 = dir_ok && summary.header_checksum_ok && summary.dir_checksum_ok && summary.fat_checksum_ok && (summary.entry_count == 1u64)
+        && summary.entries[0u64].fat_chain_valid && (export_res.status == |memcard|::GciTransferStatus::Ok) && (export_res.bytes_transferred == 8256u64)
+        && (actual_checksum == expected_checksum) && |env|::bytes_equal(@gci_out[64u64..8256u64], @gci_in[64u64..8256u64]);
+
+    let passed: bool8 = csums_ok && import_ok && moved && gc2_exi_on && owner_is_gc2 && readback_exact;
+    MemCardTransferProof {
+        ok: passed,
+        formatted_checksums_ok: csums_ok,
+        gc1_import_ok: import_ok,
+        move_event_applied: moved && owner_is_gc2,
+        gc2_export_byte_exact: readback_exact,
+        payload_checksum: actual_checksum
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 4: Power-Off / 5.0 s Off-Window (0 CPU Cycles, +5 s RTC) / Cold-Boot
+//              Surviving Inside One `.ntas` v2 (`NTAS0002`) Movie
+// ---------------------------------------------------------------------------
+
+public machine build_eight_machine_power_cycle_ntas(
+    initial_rtc_seconds: u64
+) -> |ntas|::NtasMovie
+    reaches none
+{
+    mutable movie: |ntas|::NtasMovie = |ntas|::create_cold_boot_movie();
+    let table: |env|::EightMachineProfiles = |env|::create_eight_machine_profiles(initial_rtc_seconds);
+    add_profiles(@mutable movie, @table, 0u64);
+
+    // T = 10 ms: initial controller inputs on NES & GC #1
+    _ = |ntas|::insert_movie_event(
+        @mutable movie,
+        |events|::make_physical_event(
+            0u64,
+            10_000_000_000u64,
+            0u16,
+            |env|::MACHINE_NES_ID,
+            0u8,
+            |events|::PhysicalEventKind::InputState,
+            0u32,
+            0u8,
+            0u32,
+            0x01u32,
+            0u32
+        )
+    );
+    _ = |ntas|::insert_movie_event(
+        @mutable movie,
+        |events|::make_physical_event(
+            0u64,
+            10_000_000_000u64,
+            1u16,
+            |env|::MACHINE_GC1_ID,
+            0u8,
+            |events|::PhysicalEventKind::InputState,
+            0u32,
+            0u8,
+            0u32,
+            0x0100u32,
+            0u32
+        )
+    );
+    // T = 50 ms: PowerOff GC #1!
+    _ = |ntas|::insert_movie_event(
+        @mutable movie,
+        |events|::make_physical_event(
+            0u64,
+            50_000_000_000u64,
+            0u16,
+            |env|::MACHINE_GC1_ID,
+            0u8,
+            |events|::PhysicalEventKind::PowerOff,
+            0u32,
+            0u8,
+            0u32,
+            0u32,
+            0u32
+        )
+    );
+    // T = 5.050 s + 1 ps: PowerOn GC #1 (cold boot after exact 5.0 s power-off window!)
+    _ = |ntas|::insert_movie_event(
+        @mutable movie,
+        |events|::make_physical_event(
+            0u64,
+            5_050_000_000_001u64,
+            0u16,
+            |env|::MACHINE_GC1_ID,
+            0u8,
+            |events|::PhysicalEventKind::PowerOn,
+            0u32,
+            0u8,
+            0u32,
+            0u32,
+            0u32
+        )
+    );
+    // T = 5.060 s: Post-cold-boot input on GC #1 inside the same `.ntas` v2 movie!
+    _ = |ntas|::insert_movie_event(
+        @mutable movie,
+        |events|::make_physical_event(
+            0u64,
+            5_060_000_000_000u64,
+            0u16,
+            |env|::MACHINE_GC1_ID,
+            0u8,
+            |events|::PhysicalEventKind::InputState,
+            0u32,
+            0u8,
+            0u32,
+            0x1000u32,
+            0u32
+        )
+    );
+    movie
+
+    machine add_profiles(
+        movie: @mutable |ntas|::NtasMovie,
+        table: @|env|::EightMachineProfiles,
+        slot_index: u64
+    )
+        requires slot_index <= |env|::UNIVERSE_MACHINE_COUNT
+        terminates by |env|::UNIVERSE_MACHINE_COUNT - slot_index
+        reaches none
+    {
+        transition slot_index < |env|::UNIVERSE_MACHINE_COUNT {
+            false -> {},
+            true -> push_one(movie, table, slot_index)
+        }
+    }
+
+    machine push_one(
+        movie: @mutable |ntas|::NtasMovie,
+        table: @|env|::EightMachineProfiles,
+        slot_index: u64
+    )
+        requires slot_index < |env|::UNIVERSE_MACHINE_COUNT
+        terminates by |env|::UNIVERSE_MACHINE_COUNT - slot_index
+        reaches none
+    {
+        _ = |ntas|::add_movie_profile(movie, table.profiles[slot_index]);
+        add_profiles(movie, table, slot_index + 1u64);
+    }
+}
+
+public machine verify_power_off_cold_boot_and_rtc(
+    gc1: @mutable |gc|::GameCubeConsole,
+    gc1_backing: @mutable |env|::CompactGcBacking
+) -> PowerOffRtcProof
+    reaches none
+{
+    mutable movie: |ntas|::NtasMovie = build_eight_machine_power_cycle_ntas(|env|::INITIAL_RTC_UNIX_SECONDS);
+    mutable session: |sessions|::Session;
+    mutable scratch_env: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(|universe_time|::universe_time_zero(), 0u64);
+    let loaded: |sessions|::LoadMovieResult = |sessions|::load_session_movie(@mutable session, @movie, @mutable scratch_env);
+    let load_ok: bool8 = loaded == |sessions|::LoadMovieResult::Loaded { restored_from_savestate: false };
+
+    let initial_msr: u32 = |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI;
+    |gc|::reset_gamecube(gc1, |env|::GC_ENTRY_PC, initial_msr);
+    _ = |gc|::run_gamecube_cycles(gc1, @mutable gc1_backing.mem1[..], @mutable gc1_backing.efb[..], @gc1_backing.ipl[..], 8u64);
+    let pre_off_r3: u32 = gc1.cpu.gpr[3u64];
+
+    // 1. Step to T = 50 ms -> GC #1 executes 24_300_000 cycles, then PowerOff fires!
+    let t_50ms: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(50_000_000_000u64);
+    let step_50ms: |sessions|::StepSessionResult = |sessions|::step_session_to(@mutable session, t_50ms);
+    let off_now: bool8 = session.machines[|env|::MACHINE_GC1_ID as u64].power_state == |sessions|::PowerState::Off;
+    let gc1_cycles_at_off: u64 = session.machines[|env|::MACHINE_GC1_ID as u64].total_cycles;
+    let gc1_rtc_at_off: u64 = session.machines[|env|::MACHINE_GC1_ID as u64].rtc_unix_seconds;
+    let nes_cycles_at_50ms: u64 = session.machines[|env|::MACHINE_NES_ID as u64].total_cycles;
+    let snes_cycles_at_50ms: u64 = session.machines[|env|::MACHINE_SNES_ID as u64].total_cycles;
+    let gba1_cycles_at_50ms: u64 = session.machines[|env|::MACHINE_GBA1_ID as u64].total_cycles;
+    let gc2_cycles_at_50ms: u64 = session.machines[|env|::MACHINE_GC2_ID as u64].total_cycles;
+
+    // 2. Advance UniverseTime by EXACTLY 5.0 s (to T = 5.050 s) while GC #1 is OFF!
+    let t_5050ms: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(5_050_000_000_000u64);
+    let step_off: |sessions|::StepSessionResult = |sessions|::step_session_to(@mutable session, t_5050ms);
+    let still_off: bool8 = session.machines[|env|::MACHINE_GC1_ID as u64].power_state == |sessions|::PowerState::Off;
+    let gc1_cycles_after_off: u64 = session.machines[|env|::MACHINE_GC1_ID as u64].total_cycles;
+    let gc1_rtc_after_off: u64 = session.machines[|env|::MACHINE_GC1_ID as u64].rtc_unix_seconds;
+    let gc1_cycles_during_off: u64 = gc1_cycles_after_off -% gc1_cycles_at_off;
+    let gc1_rtc_delta: u64 = gc1_rtc_after_off -% gc1_rtc_at_off;
+
+    let siblings_ran: bool8 = (session.machines[|env|::MACHINE_NES_ID as u64].total_cycles > nes_cycles_at_50ms) && (session.machines[|env|::MACHINE_SNES_ID as u64].total_cycles > snes_cycles_at_50ms)
+        && ((session.machines[|env|::MACHINE_GBA1_ID as u64].total_cycles -% gba1_cycles_at_50ms) == 83_886_080u64) && ((session.machines[|env|::MACHINE_GC2_ID as u64].total_cycles -% gc2_cycles_at_50ms) == 2_430_000_000u64);
+
+    // 3. Advance to T = 5.100 s -> PowerOn fires (cold boot: boot_generation 1 -> 2) and GC #1 keeps playing!
+    let t_5100ms: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(5_100_000_000_000u64);
+    let step_on: |sessions|::StepSessionResult = |sessions|::step_session_to(@mutable session, t_5100ms);
+    let running_again: bool8 = session.machines[|env|::MACHINE_GC1_ID as u64].power_state == |sessions|::PowerState::Running;
+    let boot_gen: u32 = session.machines[|env|::MACHINE_GC1_ID as u64].boot_generation;
+    let post_on_input_ok: bool8 = session.machines[|env|::MACHINE_GC1_ID as u64].last_input_buttons == 0x1000u32;
+    let resumed_cycles: u64 = session.machines[|env|::MACHINE_GC1_ID as u64].total_cycles -% gc1_cycles_after_off;
+
+    // Cold-boot the real GameCube #1 console instance and confirm it executes cleanly post-reboot!
+    |gc|::reset_gamecube(gc1, |env|::GC_ENTRY_PC, initial_msr);
+    let cold_boot_r3_reset: bool8 = gc1.cpu.gpr[3u64] == 0u32;
+    let resume_disp: |silicon_fault|::StepDisposition = |gc|::run_gamecube_cycles(
+        gc1,
+        @mutable gc1_backing.mem1[..],
+        @mutable gc1_backing.efb[..],
+        @gc1_backing.ipl[..],
+        8u64
+    );
+    let real_gc_resumed: bool8 = (pre_off_r3 > 0u32) && cold_boot_r3_reset && (resume_disp in |silicon_fault|::StepDisposition::Completed) && (gc1.cpu.gpr[3u64] > 0u32);
+
+    let all_steps_reached: bool8 = (step_50ms in |sessions|::StepSessionResult::ReachedTarget) && (step_off in |sessions|::StepSessionResult::ReachedTarget)
+        && (step_on in |sessions|::StepSessionResult::ReachedTarget);
+
+    let passed: bool8 = load_ok && all_steps_reached && off_now && still_off && (gc1_cycles_at_off == 24_300_000u64) && (gc1_cycles_during_off == 0u64)
+        && (gc1_rtc_delta == 5u64) && siblings_ran && running_again && (boot_gen == 2u32) && post_on_input_ok && (resumed_cycles > 24_000_000u64)
+        && real_gc_resumed;
+
+    PowerOffRtcProof {
+        ok: passed,
+        gc1_cycles_while_off: gc1_cycles_during_off,
+        gc1_rtc_delta_seconds: gc1_rtc_delta,
+        gc1_boot_generation_after_on: boot_gen,
+        gc1_resumed_cycles: resumed_cycles,
+        siblings_kept_running: siblings_ran
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 5: Isolated MMU Fault Containment on GC #2 (`FaultKind::MmuViolation`)
+// ---------------------------------------------------------------------------
+
+public machine verify_isolated_gc2_mmu_fault<'snes_rom, 'gba_mem>(
+    session: @mutable |sessions|::Session,
+    nes_unit: @mutable |nes|::NesConsole,
+    snes_unit: @mutable |snes|::SnesConsole<'snes_rom>,
+    gba1: @mutable |gba|::GbaConsole<'gba_mem>,
+    gba2: @mutable |gba|::GbaConsole<'gba_mem>,
+    gba3: @mutable |gba|::GbaConsole<'gba_mem>,
+    gba4: @mutable |gba|::GbaConsole<'gba_mem>,
+    gc1: @mutable |gc|::GameCubeConsole,
+    gc1_backing: @mutable |env|::CompactGcBacking,
+    gc2: @mutable |gc|::GameCubeConsole,
+    gc2_backing: @mutable |env|::CompactGcBacking
+) -> MmuFaultIsolationProof
+    reaches none
+{
+    // Verify Silicon `MmuPermissionViolation` -> `FaultKind::MmuViolation` mapping cleanly.
+    let perm_silicon_fault: |silicon_fault|::GuestHardwareFault = |silicon_fault|::make_fatal_fault(
+        gc2.master_cycle,
+        |env|::MACHINE_GC2_ID,
+        |silicon_fault|::FaultDomain::CpuMmu,
+        |silicon_fault|::HardwareFaultKind::MmuPermissionViolation,
+        |env|::GC_FAULT_PC,
+        |env|::GC_FAULT_BAD_ADDR,
+        gc2.cpu.msr,
+        0u32
+    );
+    let perm_verdict: |faults|::FaultVerdict = |faults|::verdict_from_silicon_fault(|env|::MACHINE_GC2_ID, perm_silicon_fault);
+    let perm_maps_ok: bool8 = (perm_verdict.kind == |faults|::FaultKind::MmuViolation) && perm_verdict.halted && |faults|::is_faulted(perm_verdict);
+
+    // Record pre-fault live state of all 7 healthy siblings.
+    let pre_nes_cycles: u64 = nes_unit.master_cycles;
+    let pre_nes_hash: u64 = |nes|::state_hash(@$nes_unit);
+    let pre_snes_cycles: u64 = snes_unit.master_cycles_executed;
+    let pre_gba1_hash: u64 = |gba|::state_hash(@$gba1);
+    let pre_gba2_hash: u64 = |gba|::state_hash(@$gba2);
+    let pre_gba3_hash: u64 = |gba|::state_hash(@$gba3);
+    let pre_gba4_hash: u64 = |gba|::state_hash(@$gba4);
+    let pre_gc1_r3: u32 = gc1.cpu.gpr[3u64];
+
+    // Trigger a genuine unmapped MMU data load fault on GC #2 (`lis r9, 0xDEAD; lwz r10, 0(r9)` with DR=1, RI=0).
+    gc2.cpu.pc = |env|::GC_FAULT_PC;
+    gc2.cpu.msr = |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_DR;
+    _ = |gc|::step_gamecube(gc2, @mutable gc2_backing.mem1[..], @mutable gc2_backing.efb[..], @gc2_backing.ipl[..]);
+    let fault_disp: |silicon_fault|::StepDisposition = |gc|::step_gamecube(
+        gc2,
+        @mutable gc2_backing.mem1[..],
+        @mutable gc2_backing.efb[..],
+        @gc2_backing.ipl[..]
+    );
+
+    let fault_caught: bool8 = match fault_disp {
+        |silicon_fault|::StepDisposition::GuestHardwareCrash { fault } ->
+            (fault.domain == |silicon_fault|::FaultDomain::CpuMmu) && (fault.console_index == |env|::MACHINE_GC2_ID) && (fault.fault_address == |env|::GC_FAULT_BAD_ADDR),
+        _ -> false
+    };
+    let caught_addr: u64 = match fault_disp {
+        |silicon_fault|::StepDisposition::GuestHardwareCrash { fault } -> fault.fault_address as u64,
+        _ -> 0u64
+    };
+    let caught_pc: u64 = match fault_disp {
+        |silicon_fault|::StepDisposition::GuestHardwareCrash { fault } -> fault.program_counter as u64,
+        _ -> 0u64
+    };
+    let caught_opcode: u32 = match fault_disp {
+        |silicon_fault|::StepDisposition::GuestHardwareCrash { fault } -> fault.raw_opcode,
+        _ -> 0u32
+    };
+
+    // Record structured `FaultVerdict` (`FaultKind::MmuViolation`) in `Session` and halt ONLY GC #2.
+    let gc2_verdict: |faults|::FaultVerdict = |faults|::make_fault_verdict(
+        |faults|::FaultKind::MmuViolation,
+        |env|::MACHINE_GC2_ID,
+        caught_pc,
+        caught_addr,
+        caught_opcode,
+        true
+    );
+    session.machines[|env|::MACHINE_GC2_ID as u64].last_fault = gc2_verdict;
+    session.machines[|env|::MACHINE_GC2_ID as u64].power_state = |sessions|::PowerState::Halted;
+    let gc2_session_cycles_at_halt: u64 = session.machines[|env|::MACHINE_GC2_ID as u64].total_cycles;
+    let gc1_session_cycles_before: u64 = session.machines[|env|::MACHINE_GC1_ID as u64].total_cycles;
+
+    // Advance UniverseTime by 1 ms and step all 7 healthy siblings while GC #2 stays cleanly halted!
+    let next_time: |universe_time|::UniverseTime = |universe_time|::universe_time_add_u64(session.universe_time, 1_000_000_000u64);
+    _ = |sessions|::step_session_to(session, next_time);
+
+    let nes_step: |nes|::NesStepResult = |nes|::step_cycles(nes_unit, 64u64, 1u64);
+    let snes_ran: u64 = |snes|::step_cycles(snes_unit, 400u64, 0u64, 0u64);
+    let gba1_step: |gba|::GbaStepOutcome = |gba|::step_cycles(gba1, 32u64, 32u64);
+    let gba2_step: |gba|::GbaStepOutcome = |gba|::step_cycles(gba2, 32u64, 32u64);
+    let gba3_step: |gba|::GbaStepOutcome = |gba|::step_cycles(gba3, 32u64, 32u64);
+    let gba4_step: |gba|::GbaStepOutcome = |gba|::step_cycles(gba4, 32u64, 32u64);
+    let gc1_step: |silicon_fault|::StepDisposition = |gc|::run_gamecube_cycles(
+        gc1,
+        @mutable gc1_backing.mem1[..],
+        @mutable gc1_backing.efb[..],
+        @gc1_backing.ipl[..],
+        8u64
+    );
+    let gc2_still_halted_step: |silicon_fault|::StepDisposition = |gc|::step_gamecube(
+        gc2,
+        @mutable gc2_backing.mem1[..],
+        @mutable gc2_backing.efb[..],
+        @gc2_backing.ipl[..]
+    );
+
+    let gc2_halted_cleanly: bool8 = gc2.cpu.halted && gc2.has_fatal_fault && (gc2_still_halted_step == |silicon_fault|::StepDisposition::GuestHalted)
+        && (session.machines[|env|::MACHINE_GC2_ID as u64].power_state == |sessions|::PowerState::Halted) && (session.machines[|env|::MACHINE_GC2_ID as u64].last_fault.kind == |faults|::FaultKind::MmuViolation)
+        && (session.machines[|env|::MACHINE_GC2_ID as u64].total_cycles == gc2_session_cycles_at_halt);
+
+    let siblings_healthy: bool8 = (!nes_step.cpu_jammed) && (nes_unit.master_cycles > pre_nes_cycles) && (|nes|::state_hash(@$nes_unit) != pre_nes_hash)
+        && (snes_ran > 0u64) && (snes_unit.master_cycles_executed > pre_snes_cycles) && (gba1_step.cycles_executed > 0u64) && (|gba|::state_hash(@$gba1) != pre_gba1_hash)
+        && (gba2_step.cycles_executed > 0u64) && (|gba|::state_hash(@$gba2) != pre_gba2_hash) && (gba3_step.cycles_executed > 0u64) && (|gba|::state_hash(@$gba3) != pre_gba3_hash)
+        && (gba4_step.cycles_executed > 0u64) && (|gba|::state_hash(@$gba4) != pre_gba4_hash) && (gc1_step in |silicon_fault|::StepDisposition::Completed)
+        && (gc1.cpu.gpr[3u64] > pre_gc1_r3) && (!gc1.cpu.halted) && (session.machines[|env|::MACHINE_GC1_ID as u64].total_cycles > gc1_session_cycles_before);
+
+    MmuFaultIsolationProof {
+        ok: fault_caught && perm_maps_ok && gc2_halted_cleanly && siblings_healthy,
+        gc2_faulted_mmu: fault_caught,
+        gc2_halted_in_session: gc2_halted_cleanly,
+        mi_permission_maps_to_mmu: perm_maps_ok,
+        seven_siblings_continued: siblings_healthy,
+        fault_address: caught_addr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 6: Unified `NTST0001` Checkpoint across All 4 Console Codecs
+//              (`NNESST01`, `NSNSST01`, `NGBAST01`, `SGCST001`) + RewindRing
+//              + Bit-Exact `.ntas` v2 Replay (`ColdBoot` & `FromSavestate`)
+// ---------------------------------------------------------------------------
+
+machine replay_ntas_v2_on_fresh_session(
+    encoded_movie: @[u8],
+    target_time: |universe_time|::UniverseTime
+) -> u64
+    reaches none
+{
+    mutable decoded_movie: |ntas|::NtasMovie = |ntas|::create_cold_boot_movie();
+    let decode_res: |ntas|::NtasDecodeOutcome = |ntas|::decode_ntas_movie(encoded_movie, @mutable decoded_movie);
+    transition decode_res in |ntas|::NtasDecodeOutcome::Ok {
+        false -> 0u64,
+        true -> run_decoded(@decoded_movie, target_time)
+    }
+
+    machine run_decoded(
+        movie: @|ntas|::NtasMovie,
+        target_time: |universe_time|::UniverseTime
+    ) -> u64
+        reaches none
+    {
+        mutable session: |sessions|::Session;
+        mutable scratch_env: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(|universe_time|::universe_time_zero(), 0u64);
+        let load_res: |sessions|::LoadMovieResult = |sessions|::load_session_movie(@mutable session, movie, @mutable scratch_env);
+        let loaded_ok: bool8 = load_res in |sessions|::LoadMovieResult::Loaded;
+        let step_res: |sessions|::StepSessionResult = |sessions|::step_session_to(@mutable session, target_time);
+        let stepped_ok: bool8 = step_res in |sessions|::StepSessionResult::ReachedTarget;
+        transition loaded_ok && stepped_ok {
+            true -> |sessions|::compute_session_state_hash(@session),
+            false -> 0u64
+        }
+    }
+}
+
+public machine verify_checkpoint_rewind_and_ntas_replay<'snes_rom, 'gba_mem>(
+    session: @mutable |sessions|::Session,
+    nes_unit: @mutable |nes|::NesConsole,
+    snes_unit: @mutable |snes|::SnesConsole<'snes_rom>,
+    gba1: @mutable |gba|::GbaConsole<'gba_mem>,
+    gc1: @mutable |gc|::GameCubeConsole,
+    gc1_backing: @mutable |env|::CompactGcBacking
+) -> CheckpointAndReplayProof
+    reaches none
+{
+    mutable scratch: SharedSavestateScratch = SharedSavestateScratch { .. };
+    mutable envelope: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(
+        session.universe_time,
+        |sessions|::compute_session_state_hash(@$session)
+    );
+    mutable digest_record: [u8; 24];
+
+    // 1. NES (`NNESST01`) encode -> advance -> decode -> verify bit-exact rewind!
+    let nes_hash_before: u64 = |nes|::state_hash(@$nes_unit);
+    let nes_enc: |nes_state|::EncodeResult = |nes|::encode_state(@$nes_unit, @mutable scratch.bytes[..]);
+    let nes_magic_ok: bool8 = nes_enc.ok && (nes_enc.bytes_written > 32u64) && (nes_enc.bytes_written <= 327680u64) && |env|::bytes_equal(
+        @scratch.bytes[0u64..8u64],
+        "NNESST01"
+    );
+    let nes_len: u64 = match nes_enc.bytes_written <= 327680u64 {
+        true -> nes_enc.bytes_written,
+        false -> 0u64
+    };
+    |env|::build_codec_chunk_digest("NNESST01", nes_len, nes_hash_before, @mutable digest_record);
+    let chunk_nes_ok: bool8 = |checkpoint|::append_machine_chunk(
+        @mutable envelope,
+        |env|::MACHINE_NES_ID,
+        |machines|::ConsoleKind::Nes,
+        |checkpoint|::CheckpointStrategy::FlatByteCopy,
+        @digest_record[..]
+    );
+    _ = |nes|::step_cycles(nes_unit, 80u64, 0u64);
+    let nes_changed: bool8 = |nes|::state_hash(@$nes_unit) != nes_hash_before;
+    let nes_dec: |nes_state|::DecodeStatus = |nes|::decode_state(nes_unit, @scratch.bytes[0u64..nes_len]);
+    let nes_rewind_ok: bool8 = nes_magic_ok && chunk_nes_ok && nes_changed && (nes_dec == |nes_state|::DecodeStatus::Ok) && (|nes|::state_hash(@$nes_unit) == nes_hash_before);
+
+    // 2. SNES (`NSNSST01`) encode -> advance -> decode -> verify bit-exact rewind!
+    let snes_hash_before: u64 = |snes|::compute_state_hash(@$snes_unit);
+    let snes_enc: |snes_state|::EncodeResult = |snes|::encode_state(@$snes_unit, @mutable scratch.bytes[0u64..270336u64]);
+    let snes_magic_ok: bool8 = snes_enc.ok && (snes_enc.bytes_written > 32u64) && (snes_enc.bytes_written <= 270336u64) && |env|::bytes_equal(
+        @scratch.bytes[0u64..8u64],
+        "NSNSST01"
+    );
+    let snes_len: u64 = match snes_enc.bytes_written <= 270336u64 {
+        true -> snes_enc.bytes_written,
+        false -> 0u64
+    };
+    |env|::build_codec_chunk_digest("NSNSST01", snes_len, snes_hash_before, @mutable digest_record);
+    let chunk_snes_ok: bool8 = |checkpoint|::append_machine_chunk(
+        @mutable envelope,
+        |env|::MACHINE_SNES_ID,
+        |machines|::ConsoleKind::Snes,
+        |checkpoint|::CheckpointStrategy::FlatByteCopy,
+        @digest_record[..]
+    );
+    _ = |snes|::step_cycles(snes_unit, 400u64, 0u64, 0u64);
+    let snes_changed: bool8 = |snes|::compute_state_hash(@$snes_unit) != snes_hash_before;
+    let snes_dec: |snes_state|::DecodeStatus = |snes|::decode_state(snes_unit, @scratch.bytes[0u64..snes_len]);
+    let snes_rewind_ok: bool8 = snes_magic_ok && chunk_snes_ok && snes_changed && (snes_dec == |snes_state|::DecodeStatus::Ok) && (|snes|::compute_state_hash(@$snes_unit) == snes_hash_before);
+
+    // 3. GBA (`NGBAST01`) encode -> advance -> decode -> verify bit-exact rewind!
+    let gba_hash_before: u64 = |gba|::state_hash(@$gba1);
+    let gba_enc: |gba|::GbaStateEncodeResult = |gba|::encode_state(@$gba1, @mutable scratch.bytes[0u64..16384u64]);
+    let gba_len: u64 = match gba_enc {
+        |gba|::GbaStateEncodeResult::Ok { bytes_written,.. } ->
+            match bytes_written <= 16384u64 {
+                true -> bytes_written,
+                false -> 0u64
+            },
+        |gba|::GbaStateEncodeResult::BufferTooSmall { .. } -> 0u64
+    };
+    let gba_magic_ok: bool8 = (gba_len > 32u64) && |gba_state|::has_ngba_magic(@scratch.bytes[0u64..gba_len]);
+    |env|::build_codec_chunk_digest("NGBAST01", gba_len, gba_hash_before, @mutable digest_record);
+    let chunk_gba_ok: bool8 = |checkpoint|::append_machine_chunk(
+        @mutable envelope,
+        |env|::MACHINE_GBA1_ID,
+        |machines|::ConsoleKind::Gba,
+        |checkpoint|::CheckpointStrategy::FlatByteCopy,
+        @digest_record[..]
+    );
+    _ = |gba|::step_cycles(gba1, 32u64, 32u64);
+    let gba_changed: bool8 = |gba|::state_hash(@$gba1) != gba_hash_before;
+    let gba_dec: |gba|::GbaStateDecodeResult = |gba|::decode_state(gba1, @scratch.bytes[0u64..gba_len]);
+    let gba_dec_ok: bool8 = match gba_dec {
+        |gba|::GbaStateDecodeResult::Ok { format,.. } -> format == |gba|::GbaStateFormat::NgbaV1,
+        _ -> false
+    };
+    let gba_rewind_ok: bool8 = gba_magic_ok && chunk_gba_ok && gba_changed && gba_dec_ok && (|gba|::state_hash(@$gba1) == gba_hash_before);
+
+    // 4. GameCube (`SGCST001`) encode -> advance -> decode -> verify bit-exact rewind!
+    let gc_r3_before: u32 = gc1.cpu.gpr[3u64];
+    let gc_cycles_before: u64 = gc1.cpu.total_cycles;
+    let gc_enc: |gc_state|::GcSavestateSaveResult = |gc_state|::save_gamecube_savestate(
+        @$gc1,
+        @gc1_backing.mem1[..],
+        @gc1_backing.aram[..],
+        @mutable scratch.bytes[0u64..32768u64]
+    );
+    let gc_len: u64 = match gc_enc {
+        |gc_state|::GcSavestateSaveResult::Saved { bytes_written,.. } ->
+            match bytes_written <= 32768u64 {
+                true -> bytes_written,
+                false -> 0u64
+            },
+        |gc_state|::GcSavestateSaveResult::BufferTooSmall -> 0u64
+    };
+    let gc_payload_hash: u64 = match gc_enc {
+        |gc_state|::GcSavestateSaveResult::Saved { payload_hash,.. } -> payload_hash,
+        |gc_state|::GcSavestateSaveResult::BufferTooSmall -> 0u64
+    };
+    let gc_magic_ok: bool8 = (gc_len > 48u64) && |env|::bytes_equal(@scratch.bytes[0u64..8u64], "SGCST001");
+    |env|::build_codec_chunk_digest("SGCST001", gc_len, gc_payload_hash, @mutable digest_record);
+    let chunk_gc_ok: bool8 = |checkpoint|::append_machine_chunk(
+        @mutable envelope,
+        |env|::MACHINE_GC1_ID,
+        |machines|::ConsoleKind::GameCube,
+        |checkpoint|::CheckpointStrategy::CowPageStore,
+        @digest_record[..]
+    );
+    _ = |gc|::run_gamecube_cycles(gc1, @mutable gc1_backing.mem1[..], @mutable gc1_backing.efb[..], @gc1_backing.ipl[..], 12u64);
+    let gc_changed: bool8 = (gc1.cpu.gpr[3u64] != gc_r3_before) && (gc1.cpu.total_cycles > gc_cycles_before);
+    mutable gc_cache: |ppc_cache|::PpcExecutionCache = |ppc_cache|::create_ppc_execution_cache();
+    let gc_dec: |gc_state|::GcSavestateLoadResult = |gc_state|::restore_gamecube_savestate(
+        @scratch.bytes[0u64..gc_len],
+        gc1,
+        @mutable gc1_backing.mem1[..],
+        @mutable gc1_backing.aram[..],
+        @mutable gc_cache
+    );
+    let gc_rewind_ok: bool8 = gc_magic_ok && chunk_gc_ok && gc_changed && (gc_dec in |gc_state|::GcSavestateLoadResult::Restored) && (gc1.cpu.gpr[3u64] == gc_r3_before)
+        && (gc1.cpu.total_cycles == gc_cycles_before);
+
+    // 5. Encode unified `NTST0001` whole-universe CheckpointEnvelope (all 4 codecs + wire packet),
+    //    verify decode roundtrip + tamper rejection + RewindRing scrub!
+    let pkt_payload: [u8; 8] = [0x14u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0u8, 0u8, 0u8];
+    let in_flight_pkt: |wires|::LinkPacket = |wires|::make_link_packet(
+        session.universe_time.hi,
+        session.universe_time.lo +% 500_000u64,
+        |env|::MACHINE_GC1_ID,
+        |env|::MACHINE_GBA1_ID,
+        0u8,
+        pkt_payload,
+        5u8
+    );
+    let pkt_ok: bool8 = |checkpoint|::append_wire_packet(@mutable envelope, in_flight_pkt);
+
+    mutable ntst_wire: SmallEnvelopeWire = SmallEnvelopeWire { .. };
+    let ntst_enc: |checkpoint|::CheckpointEncodeResult = |checkpoint|::encode_checkpoint_envelope(@envelope, @mutable ntst_wire.bytes[..]);
+    let ntst_len: u64 = match ntst_enc {
+        |checkpoint|::CheckpointEncodeResult::Encoded { bytes_written,.. } ->
+            match bytes_written <= 4096u64 {
+                true -> bytes_written,
+                false -> 0u64
+            },
+        |checkpoint|::CheckpointEncodeResult::BufferTooSmall { .. } -> 0u64
+    };
+    mutable ntst_decoded: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(|universe_time|::universe_time_zero(), 0u64);
+    let ntst_dec_res: |checkpoint|::CheckpointDecodeOutcome = |checkpoint|::decode_checkpoint_envelope(@ntst_wire.bytes[0u64..ntst_len], @mutable ntst_decoded);
+    mutable recovered_digest: [u8; 24];
+    let chunk0_len: u64 = |checkpoint|::read_machine_chunk(@ntst_decoded, 0u64, @mutable recovered_digest[..]);
+    let chunk0_is_nes: bool8 = (chunk0_len == 24u64) && |env|::bytes_equal(@recovered_digest[0u64..8u64], "NNESST01");
+    let chunk3_len: u64 = |checkpoint|::read_machine_chunk(@ntst_decoded, 3u64, @mutable recovered_digest[..]);
+    let chunk3_is_gc: bool8 = (chunk3_len == 24u64) && |env|::bytes_equal(@recovered_digest[0u64..8u64], "SGCST001");
+    let ntst_roundtrip_ok: bool8 = pkt_ok && (ntst_len > 64u64) && |checkpoint|::has_ntst_magic(@ntst_wire.bytes[0u64..ntst_len]) && (ntst_dec_res in |checkpoint|::CheckpointDecodeOutcome::Ok)
+        && (ntst_decoded.machine_count == 4u64) && (ntst_decoded.wire_packet_count == 1u64) && chunk0_is_nes && chunk3_is_gc;
+
+    // Tamper check on a copy byte -> flip back afterwards.
+    let tamper_pos: u64 = match ntst_len > 12u64 {
+        true -> ntst_len - 12u64,
+        false -> 0u64
+    };
+    ntst_wire.bytes[tamper_pos] = ntst_wire.bytes[tamper_pos] ^ 0x40u8;
+    let tamper_res: |checkpoint|::CheckpointDecodeOutcome = |checkpoint|::decode_checkpoint_envelope(@ntst_wire.bytes[0u64..ntst_len], @mutable ntst_decoded);
+    let ntst_tamper_rejected: bool8 = tamper_res == |checkpoint|::CheckpointDecodeOutcome::Invalid {
+        error: |checkpoint|::CheckpointDecodeError::ChecksumMismatch
+    };
+    ntst_wire.bytes[tamper_pos] = ntst_wire.bytes[tamper_pos] ^ 0x40u8;
+
+    // Push checkpoint onto Session RewindRing, advance UniverseTime forward, push a later one, then rewind & truncate!
+    let cp_time: |universe_time|::UniverseTime = session.universe_time;
+    let cp_hash: u64 = |sessions|::compute_session_state_hash(@$session);
+    mutable ring_env_scratch: |checkpoint|::CheckpointEnvelope = |checkpoint|::create_checkpoint_envelope(|universe_time|::universe_time_zero(), 0u64);
+    let seq1: u64 = |sessions|::capture_session_checkpoint(session, @mutable ring_env_scratch, 1u32);
+    let future_time: |universe_time|::UniverseTime = |universe_time|::universe_time_add_u64(cp_time, 2_000_000_000u64);
+    _ = |sessions|::step_session_to(session, future_time);
+    let seq2: u64 = |sessions|::capture_session_checkpoint(session, @mutable ring_env_scratch, 2u32);
+    let rewind_lookup: |rewind|::RewindLookup = |rewind|::find_rewind_entry_at_or_before(@session.rewind_ring, cp_time);
+    let found_cp_ok: bool8 = match rewind_lookup {
+        |rewind|::RewindLookup::Found { entry } -> (entry.sequence_id == seq1) && (entry.state_hash == cp_hash) && (entry.storage_slot == 1u32),
+        |rewind|::RewindLookup::Empty -> false
+    };
+    let kept_after_prune: u64 = |rewind|::truncate_rewind_after(@mutable session.rewind_ring, cp_time);
+    let rewind_ring_ok: bool8 = (seq2 > seq1) && found_cp_ok && (kept_after_prune == 1u64);
+
+    // 6. Prove 100% bit-exact `.ntas` v2 (`NTAS0002`) replay determinism across BOTH
+    //    `StartMode::ColdBoot` AND `StartMode::FromSavestate`!
+    mutable movie_wire: MovieWireScratch = MovieWireScratch { .. };
+    mutable cold_movie: |ntas|::NtasMovie = build_eight_machine_power_cycle_ntas(|env|::INITIAL_RTC_UNIX_SECONDS);
+    let cold_enc: |ntas|::NtasEncodeResult = |ntas|::encode_ntas_movie(@cold_movie, @mutable movie_wire.bytes[..]);
+    let cold_len: u64 = match cold_enc {
+        |ntas|::NtasEncodeResult::Encoded { bytes_written,.. } ->
+            match bytes_written <= 16384u64 {
+                true -> bytes_written,
+                false -> 0u64
+            },
+        _ -> 0u64
+    };
+    let cold_target: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(5_100_000_000_000u64);
+    let cold_hash_a: u64 = replay_ntas_v2_on_fresh_session(@movie_wire.bytes[0u64..cold_len], cold_target);
+    let cold_hash_b: u64 = replay_ntas_v2_on_fresh_session(@movie_wire.bytes[0u64..cold_len], cold_target);
+    let cold_replay_ok: bool8 = (cold_len > 72u64) && |ntas|::has_ntas_magic(@movie_wire.bytes[0u64..cold_len]) && (cold_hash_a != 0u64) && (cold_hash_a == cold_hash_b);
+
+    // Build `StartMode::FromSavestate` `.ntas` v2 embedding our real `NTST0001` binary envelope!
+    mutable snap_movie: |ntas|::NtasMovie = |ntas|::create_cold_boot_movie();
+    let table: |env|::EightMachineProfiles = |env|::create_eight_machine_profiles(|env|::INITIAL_RTC_UNIX_SECONDS);
+    add_snap_profiles(@mutable snap_movie, @table, 0u64);
+    let attached_snap: bool8 = |ntas|::attach_movie_savestate(@mutable snap_movie, @ntst_wire.bytes[0u64..ntst_len], cp_time);
+    let snap_event_time: |universe_time|::UniverseTime = |universe_time|::universe_time_add_u64(cp_time, 5_000_000_000u64);
+    _ = |ntas|::insert_movie_event(
+        @mutable snap_movie,
+        |events|::make_physical_event(
+            snap_event_time.hi,
+            snap_event_time.lo,
+            0u16,
+            |env|::MACHINE_GC1_ID,
+            0u8,
+            |events|::PhysicalEventKind::InputState,
+            0u32,
+            0u8,
+            0u32,
+            0x0A0Au32,
+            0u32
+        )
+    );
+    let snap_enc: |ntas|::NtasEncodeResult = |ntas|::encode_ntas_movie(@snap_movie, @mutable movie_wire.bytes[..]);
+    let snap_len: u64 = match snap_enc {
+        |ntas|::NtasEncodeResult::Encoded { bytes_written,.. } ->
+            match bytes_written <= 16384u64 {
+                true -> bytes_written,
+                false -> 0u64
+            },
+        _ -> 0u64
+    };
+    let snap_target: |universe_time|::UniverseTime = |universe_time|::universe_time_add_u64(cp_time, 20_000_000_000u64);
+    let snap_hash_a: u64 = replay_ntas_v2_on_fresh_session(@movie_wire.bytes[0u64..snap_len], snap_target);
+    let snap_hash_b: u64 = replay_ntas_v2_on_fresh_session(@movie_wire.bytes[0u64..snap_len], snap_target);
+    let snap_replay_ok: bool8 = attached_snap && (snap_len > 72u64) && |ntas|::has_ntas_magic(@movie_wire.bytes[0u64..snap_len]) && (snap_hash_a != 0u64)
+        && (snap_hash_a == snap_hash_b);
+
+    let all_ok: bool8 = nes_rewind_ok && snes_rewind_ok && gba_rewind_ok && gc_rewind_ok && ntst_roundtrip_ok && ntst_tamper_rejected && rewind_ring_ok
+        && cold_replay_ok && snap_replay_ok;
+
+    CheckpointAndReplayProof {
+        ok: all_ok,
+        nes_codec_rewind_exact: nes_rewind_ok,
+        snes_codec_rewind_exact: snes_rewind_ok,
+        gba_codec_rewind_exact: gba_rewind_ok,
+        gc_codec_rewind_exact: gc_rewind_ok,
+        ntst_envelope_roundtrip_ok: ntst_roundtrip_ok,
+        ntst_tamper_rejected: ntst_tamper_rejected,
+        rewind_ring_restored_ok: rewind_ring_ok,
+        cold_boot_replay_bit_exact: cold_replay_ok,
+        from_savestate_replay_bit_exact: snap_replay_ok,
+        cold_boot_hash: cold_hash_a,
+        from_savestate_hash: snap_hash_a
+    }
+
+    machine add_snap_profiles(
+        movie: @mutable |ntas|::NtasMovie,
+        table: @|env|::EightMachineProfiles,
+        slot_index: u64
+    )
+        requires slot_index <= |env|::UNIVERSE_MACHINE_COUNT
+        terminates by |env|::UNIVERSE_MACHINE_COUNT - slot_index
+        reaches none
+    {
+        transition slot_index < |env|::UNIVERSE_MACHINE_COUNT {
+            false -> {},
+            true -> push_snap_profile(movie, table, slot_index)
+        }
+    }
+
+    machine push_snap_profile(
+        movie: @mutable |ntas|::NtasMovie,
+        table: @|env|::EightMachineProfiles,
+        slot_index: u64
+    )
+        requires slot_index < |env|::UNIVERSE_MACHINE_COUNT
+        terminates by |env|::UNIVERSE_MACHINE_COUNT - slot_index
+        reaches none
+    {
+        _ = |ntas|::add_movie_profile(movie, table.profiles[slot_index]);
+        add_snap_profiles(movie, table, slot_index + 1u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Complete Same-Process 8-Console End-to-End Choreography
+// (NES + SNES + 4x GBA + 2x GameCube simultaneously in ONE `Session`)
+// ---------------------------------------------------------------------------
+
+public machine run_full_eight_console_choreography(
+) -> FullEightConsoleReport
+    reaches none
+{
+    // 1. Register all 8 consoles in ONE `Session` on ONE `UniverseTime`.
+    mutable session: |sessions|::Session;
+    let session_ready: bool8 = |env|::populate_eight_machine_session(@mutable session, |env|::INITIAL_RTC_UNIX_SECONDS);
+
+    // 2. Instantiate all 8 real consoles simultaneously in this process:
+    //    NES + SNES + 4x GBA + 2x GameCube.
+    mutable nes_rom: [u8; 24592];
+    |env|::build_nes_test_rom(@mutable nes_rom);
+    mutable nes_unit: |nes|::NesConsole = |nes|::create_console(|nes|::default_profile(|nes|::NesRegion::Ntsc));
+    let nes_loaded: bool8 = match |nes|::load_ines_cartridge(@mutable nes_unit, @nes_rom[..]) {
+        |nes|::NesLoadStatus::Loaded -> true,
+        _ -> false
+    };
+
+    mutable snes_rom: [u8; 32768];
+    |env|::build_snes_test_rom(@mutable snes_rom);
+    mutable snes_unit: |snes|::SnesConsole = |snes|::create_console_with_rom(|snes|::default_profile(|snes|::SnesRegion::NtscU), @snes_rom[..], true);
+
+    mutable gba_backings: |env|::FourGbaBackings = |env|::FourGbaBackings { .. };
+    |env|::seed_gba_test_rom(@mutable gba_backings.gba1.rom[..], 1u32);
+    |env|::seed_gba_test_rom(@mutable gba_backings.gba2.rom[..], 2u32);
+    |env|::seed_gba_test_rom(@mutable gba_backings.gba3.rom[..], 3u32);
+    |env|::seed_gba_test_rom(@mutable gba_backings.gba4.rom[..], 5u32);
+    let gba_profile: |gba|::GbaDeterministicProfile = |gba|::default_deterministic_profile(true);
+    mutable gba1: |gba|::GbaConsole = |gba|::create_console(
+        |env|::bind_compact_gba(@mutable gba_backings.gba1),
+        gba_profile,
+        |machines|::make_machine_id(|env|::MACHINE_GBA1_ID)
+    );
+    mutable gba2: |gba|::GbaConsole = |gba|::create_console(
+        |env|::bind_compact_gba(@mutable gba_backings.gba2),
+        gba_profile,
+        |machines|::make_machine_id(|env|::MACHINE_GBA2_ID)
+    );
+    mutable gba3: |gba|::GbaConsole = |gba|::create_console(
+        |env|::bind_compact_gba(@mutable gba_backings.gba3),
+        gba_profile,
+        |machines|::make_machine_id(|env|::MACHINE_GBA3_ID)
+    );
+    mutable gba4: |gba|::GbaConsole = |gba|::create_console(
+        |env|::bind_compact_gba(@mutable gba_backings.gba4),
+        gba_profile,
+        |machines|::make_machine_id(|env|::MACHINE_GBA4_ID)
+    );
+
+    mutable gc_backings: |env|::TwoGcBackings = |env|::TwoGcBackings { .. };
+    |env|::seed_gc_test_program(@mutable gc_backings.gc1.mem1[..], 3u32);
+    |env|::seed_gc_test_program(@mutable gc_backings.gc2.mem1[..], 7u32);
+    let gc_msr: u32 = |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI;
+    mutable gc1: |gc|::GameCubeConsole = |gc|::create_gamecube(|env|::MACHINE_GC1_ID, |silicon_fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable gc2: |gc|::GameCubeConsole = |gc|::create_gamecube(|env|::MACHINE_GC2_ID, |silicon_fault|::FaultPolicy::HaltOnFatalCrash);
+    |gc|::reset_gamecube(@mutable gc1, |env|::GC_ENTRY_PC, gc_msr);
+    |gc|::reset_gamecube(@mutable gc2, |env|::GC_ENTRY_PC, gc_msr);
+
+    // Warm-up live execution step across ALL 8 consoles simultaneously!
+    let nes_warm: |nes|::NesStepResult = |nes|::step_cycles(@mutable nes_unit, 120u64, 1u64);
+    let snes_warm: u64 = |snes|::step_cycles(@mutable snes_unit, 800u64, 0u64, 0u64);
+    let gba1_warm: |gba|::GbaStepOutcome = |gba|::step_cycles(@mutable gba1, 32u64, 32u64);
+    let gba2_warm: |gba|::GbaStepOutcome = |gba|::step_cycles(@mutable gba2, 32u64, 32u64);
+    let gba3_warm: |gba|::GbaStepOutcome = |gba|::step_cycles(@mutable gba3, 32u64, 32u64);
+    let gba4_warm: |gba|::GbaStepOutcome = |gba|::step_cycles(@mutable gba4, 32u64, 32u64);
+    let gc1_warm: |silicon_fault|::StepDisposition = |gc|::run_gamecube_cycles(
+        @mutable gc1,
+        @mutable gc_backings.gc1.mem1[..],
+        @mutable gc_backings.gc1.efb[..],
+        @gc_backings.gc1.ipl[..],
+        8u64
+    );
+    let gc2_warm: |silicon_fault|::StepDisposition = |gc|::run_gamecube_cycles(
+        @mutable gc2,
+        @mutable gc_backings.gc2.mem1[..],
+        @mutable gc_backings.gc2.efb[..],
+        @gc_backings.gc2.ipl[..],
+        8u64
+    );
+
+    let gba1_hash_warm: u64 = |gba|::state_hash(@gba1);
+    let gba2_hash_warm: u64 = |gba|::state_hash(@gba2);
+    let gba3_hash_warm: u64 = |gba|::state_hash(@gba3);
+    let gba4_hash_warm: u64 = |gba|::state_hash(@gba4);
+
+    let all_eight_live: bool8 = session_ready && nes_loaded && (!nes_warm.cpu_jammed) && (nes_warm.cycles_executed >= 120u64) && (|nes|::state_hash(@nes_unit) != 0u64)
+        && snes_unit.cartridge_loaded && (snes_warm >= 800u64) && (|snes|::read_wram_byte(@snes_unit, 0x10u64) == 0x42u8) && (gba1_warm.cycles_executed > 0u64)
+        && (gba2_warm.cycles_executed > 0u64) && (gba3_warm.cycles_executed > 0u64) && (gba4_warm.cycles_executed > 0u64) && (gba1_hash_warm != gba2_hash_warm)
+        && (gba2_hash_warm != gba3_hash_warm) && (gba3_hash_warm != gba4_hash_warm) && (gc1_warm in |silicon_fault|::StepDisposition::Completed)
+        && (gc1.cpu.gpr[3u64] > 0u32) && (gc2_warm in |silicon_fault|::StepDisposition::Completed) && (gc2.cpu.gpr[3u64] > gc1.cpu.gpr[3u64]);
+
+    // Execute all 6 architectural invariant proofs against this live 8-console universe!
+    let p1: MultiClockProof = verify_multi_clock_universe_time();
+    let p2: JoybusIslandProof = verify_gc_four_gba_joybus_island(@mutable session, @mutable gc1, @mutable gba1, @mutable gba2, @mutable gba3, @mutable gba4);
+    let p3: MemCardTransferProof = verify_mid_run_memcard_transfer(@mutable session, @mutable gc1, @mutable gc2);
+    let p4: PowerOffRtcProof = verify_power_off_cold_boot_and_rtc(@mutable gc1, @mutable gc_backings.gc1);
+    let p6: CheckpointAndReplayProof = verify_checkpoint_rewind_and_ntas_replay(
+        @mutable session,
+        @mutable nes_unit,
+        @mutable snes_unit,
+        @mutable gba1,
+        @mutable gc1,
+        @mutable gc_backings.gc1
+    );
+    let p5: MmuFaultIsolationProof = verify_isolated_gc2_mmu_fault(
+        @mutable session,
+        @mutable nes_unit,
+        @mutable snes_unit,
+        @mutable gba1,
+        @mutable gba2,
+        @mutable gba3,
+        @mutable gba4,
+        @mutable gc1,
+        @mutable gc_backings.gc1,
+        @mutable gc2,
+        @mutable gc_backings.gc2
+    );
+
+    let h0: u64 = |sessions|::compute_session_state_hash(@session);
+    let h1: u64 = |checkpoint|::fnv1a_hash_u64(h0, |nes|::state_hash(@nes_unit));
+    let h2: u64 = |checkpoint|::fnv1a_hash_u64(h1, |snes|::compute_state_hash(@snes_unit));
+    let h3: u64 = |checkpoint|::fnv1a_hash_u64(h2, |gba|::state_hash(@gba1));
+    let h4: u64 = |checkpoint|::fnv1a_hash_u64(h3, ((gc1.cpu.gpr[3u64] as u64) <<% 32u64) | (gc2.cpu.gpr[3u64] as u64));
+    let final_hash: u64 = |checkpoint|::fnv1a_hash_u64(h4, p3.payload_checksum);
+
+    FullEightConsoleReport {
+        all_passed: all_eight_live && p1.ok && p2.ok && p3.ok && p4.ok && p5.ok && p6.ok,
+        all_eight_stepped_live: all_eight_live,
+        multi_clock: p1,
+        joybus_island: p2,
+        memcard_transfer: p3,
+        power_off_rtc: p4,
+        mmu_fault_isolation: p5,
+        checkpoint_replay: p6,
+        final_universe_hash: final_hash
+    }
+}

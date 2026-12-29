@@ -1,0 +1,1209 @@
+// Phase 2 64-Instance Parallel GameCube Fleet Verification Harness.
+//
+// Proves on native OS threads with OS demand-paged virtual memory (`pages::allocate_zeroed`
+// + `pages::release_plain`) and `Silicon/memory/page_store.omg` Copy-on-Write backing:
+//   1. Registers 64 resident GameCube instances inside ONE `runtime/sessions::Session`
+//      (64 independent `ClockIsland`s on `UniverseTime` at exact 486 MHz).
+//   2. Builds a shared 4-page CoW baseline (`CowPagePool<128>`) containing a real
+//      PowerPC 750 (Gekko) + Flipper VI/GX workload, O(1)-forks it into all 64 slots
+//      (shared code page refcount == 65), and CoW-splits only each slot's dirty data
+//      page with a unique deterministic seed.
+//   3. Steps all 64 GameCube consoles (executing real Gekko instructions + Flipper VI/GX
+//      commands + MEM1 writes + Tier 1 superblock acceleration) across 1 OS thread vs
+//      8 OS threads (`host/threading/worker_pool.omg`), proving 64/64 (100% bit-exact)
+//      architectural register + Flipper + MEM1 hash parity and reporting aggregate
+//      MIPS, FPS, elapsed ms, and multi-thread speedup.
+
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/concurrency/wait_wake.omg as wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use {nostalgia_console_gamecube}/console.omg as gc;
+use {nostalgia_console_gamecube}/gx/gx.omg as flipper_gx;
+use {nostalgia_console_gamecube}/ppc_cache.omg;
+use {nostalgia_host_threading}/threading.omg;
+use {nostalgia_host_threading}/worker_pool.omg;
+use {nostalgia_runtime_execution}/universe_time.omg;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_runtime_machines}/settings.omg;
+use {nostalgia_runtime_sessions}/sessions.omg;
+use {nostalgia_runtime_timeline}/checkpoint.omg;
+use {silicon_core}/binary_codec.omg;
+use {silicon_core}/fault.omg as silicon_fault;
+use {silicon_memory}/page_store.omg;
+use {silicon_ppc}/registers.omg as ppc_regs;
+
+const GC_FLEET_SLOTS: u64 = 64u64;
+const GC_COW_POOL_CAPACITY: u64 = 128u64;
+const GC_COW_PAGE_SLOTS: u64 = 4u64;
+const GC_MEM1_WINDOW_BYTES: u64 = 16_384u64; // 4 x 4 KiB pages backed by CowAddressSpace<4>
+const SPAWNED_WORKER_COUNT: u64 = 7u64; // 7 OS worker threads + 1 coordinator = 8 OS threads
+const MULTI_THREAD_COUNT: u64 = 8u64;
+
+// Workload per GameCube slot: 24 setup MMIO/VI instructions + 500,000 Gekko loop cycles
+// (32,000,000+ total Gekko cycles across all 64 slots per pass; ~16.67 ms = 1 virtual frame @ 60 Hz).
+const GC_SETUP_CYCLES: u64 = 16u64;
+const GC_LOOP_CYCLES_PER_SLOT: u64 = 500_000u64;
+const GC_TOTAL_CYCLES_PER_SLOT: u64 = GC_SETUP_CYCLES + GC_LOOP_CYCLES_PER_SLOT;
+const GC_VIRTUAL_FRAMES_PER_SLOT: u64 = 1u64;
+const NTSC_FRAME_PICOSECONDS: u64 = 16_666_666_667u64;
+
+const TASK_GC_STEP: u64 = 1u64;
+const TASK_GC_HASH: u64 = 2u64;
+
+data GcFleetSlot {
+    console: |gc|::GameCubeConsole;
+    cache: |ppc_cache|::PpcExecutionCache;
+    mem1: [u8; 16384];
+    efb: [u8; 4096];
+    ipl: [u8; 256];
+    cow_space: |page_store|::CowAddressSpace<4>;
+    cycles_completed: u64;
+    tier1_quanta: u64;
+    gx_draws: u64;
+    vi_dcr_readback: u32;
+}
+
+data GcFleetRunMetrics [copy] {
+    ok: bool8;
+    elapsed_us: u64;
+    elapsed_ms: u64;
+    total_cycles: u64;
+    aggregate_mips_tenths: u64;
+    aggregate_fps: u64;
+    verified_slots: u64;
+    cow_shared_code_refcount: u32;
+    cow_allocated_pages: u64;
+    cow_clean_release_ok: bool8;
+}
+
+// PowerPC 750 instruction encoders.
+machine encode_addi(
+    rd: u32,
+    ra: u32,
+    simm: u32
+) -> u32
+    reaches none
+{
+    (14u32 <<% 26u32) | ((rd & 31u32) <<% 21u32) | ((ra & 31u32) <<% 16u32) | (simm & 0xFFFFu32)
+}
+
+machine encode_addis(
+    rd: u32,
+    ra: u32,
+    simm: u32
+) -> u32
+    reaches none
+{
+    (15u32 <<% 26u32) | ((rd & 31u32) <<% 21u32) | ((ra & 31u32) <<% 16u32) | (simm & 0xFFFFu32)
+}
+
+machine encode_xori(
+    rs: u32,
+    ra: u32,
+    uimm: u32
+) -> u32
+    reaches none
+{
+    (26u32 <<% 26u32) | ((rs & 31u32) <<% 21u32) | ((ra & 31u32) <<% 16u32) | (uimm & 0xFFFFu32)
+}
+
+machine encode_lwz(
+    rd: u32,
+    ra: u32,
+    disp: u32
+) -> u32
+    reaches none
+{
+    (32u32 <<% 26u32) | ((rd & 31u32) <<% 21u32) | ((ra & 31u32) <<% 16u32) | (disp & 0xFFFFu32)
+}
+
+machine encode_stw(
+    rs: u32,
+    ra: u32,
+    disp: u32
+) -> u32
+    reaches none
+{
+    (36u32 <<% 26u32) | ((rs & 31u32) <<% 21u32) | ((ra & 31u32) <<% 16u32) | (disp & 0xFFFFu32)
+}
+
+machine encode_lhz(
+    rd: u32,
+    ra: u32,
+    disp: u32
+) -> u32
+    reaches none
+{
+    (40u32 <<% 26u32) | ((rd & 31u32) <<% 21u32) | ((ra & 31u32) <<% 16u32) | (disp & 0xFFFFu32)
+}
+
+machine encode_sth(
+    rs: u32,
+    ra: u32,
+    disp: u32
+) -> u32
+    reaches none
+{
+    (44u32 <<% 26u32) | ((rs & 31u32) <<% 21u32) | ((ra & 31u32) <<% 16u32) | (disp & 0xFFFFu32)
+}
+
+machine encode_add(
+    rd: u32,
+    ra: u32,
+    rb: u32
+) -> u32
+    reaches none
+{
+    (31u32 <<% 26u32) | ((rd & 31u32) <<% 21u32) | ((ra & 31u32) <<% 16u32) | ((rb & 31u32) <<% 11u32) | (266u32 <<% 1u32)
+}
+
+// Write the shared immutable PPC750 + Flipper program into baseline CoW page 0
+// (`0x0000..0x0FFF`). All 64 GameCube instances share this exact physical page!
+//
+// Effective entry 0x8000_0100 (DBAT0 -> MEM1 0x0000_0000, DBAT1 -> Flipper MMIO 0x0C00_0000):
+//   0x0100: lis   r3, 0xCC00           ; Flipper MMIO base
+//   0x0104: lis   r12, 0x8000          ; MEM1 effective base
+//   0x0108: lwz   r4, 0x1000(r12)      ; load per-slot CoW-seeded word from page 1
+//   0x010C: addi  r5, r0, 0x0005       ; VI_DCR = ENB | NIN
+//   0x0110: sth   r5, 0x2002(r3)       ; write Flipper VI_DCR
+//   0x0114: lhz   r6, 0x2002(r3)       ; read back Flipper VI_DCR
+//   0x0118: addi  r7, r0, 0x0013       ; initial accumulator
+//   0x011C: stw   r4, 0x1004(r12)      ; mirror seed in MEM1 scratch
+//   --- Hot deterministic Gekko loop at 0x8000_0120 ---
+//   0x0120: addi  r7, r7, 7            ; r7 += 7
+//   0x0124: add   r8, r8, r4           ; r8 += per-slot seed
+//   0x0128: xori  r8, r8, 0x5A3C       ; mix bits
+//   0x012C: add   r9, r9, r7           ; accumulate into r9
+//   0x0130: stw   r8, 0x1008(r12)      ; store live state to MEM1 page 1
+//   0x0134: lwz   r10, 0x1008(r12)     ; read back from MEM1 page 1
+//   0x0138: add   r11, r11, r10        ; accumulate MEM1 roundtrip
+//   0x013C: b     -28 (0x8000_0120)    ; branch back to loop head
+machine populate_baseline_cow_program(
+    pool: @mutable |page_store|::CowPagePool<128>,
+    base_space: @mutable |page_store|::CowAddressSpace<4>
+) -> bool8
+    reaches none
+{
+    let m0: bool8 = (|page_store|::map_new_page::<128u64, 4u64>(base_space, pool, 0u64)) in |page_store|::PageAllocResult::Allocated;
+    let m1: bool8 = (|page_store|::map_new_page::<128u64, 4u64>(base_space, pool, 1u64)) in |page_store|::PageAllocResult::Allocated;
+    let m2: bool8 = (|page_store|::map_new_page::<128u64, 4u64>(base_space, pool, 2u64)) in |page_store|::PageAllocResult::Allocated;
+    let m3: bool8 = (|page_store|::map_new_page::<128u64, 4u64>(base_space, pool, 3u64)) in |page_store|::PageAllocResult::Allocated;
+
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0100u64, encode_addis(3u32, 0u32, 0xCC00u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0104u64, encode_addis(12u32, 0u32, 0x8000u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0108u64, encode_lwz(4u32, 12u32, 0x1000u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x010Cu64, encode_addi(5u32, 0u32, 0x0005u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0110u64, encode_sth(5u32, 3u32, 0x2002u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0114u64, encode_lhz(6u32, 3u32, 0x2002u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0118u64, encode_addi(7u32, 0u32, 0x0013u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x011Cu64, encode_stw(4u32, 12u32, 0x1004u32));
+
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0120u64, encode_addi(7u32, 7u32, 7u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0124u64, encode_add(8u32, 8u32, 4u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0128u64, encode_xori(8u32, 8u32, 0x5A3Cu32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x012Cu64, encode_add(9u32, 9u32, 7u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0130u64, encode_stw(8u32, 12u32, 0x1008u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0134u64, encode_lwz(10u32, 12u32, 0x1008u32));
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x0138u64, encode_add(11u32, 11u32, 10u32));
+    // Unconditional relative branch `-28` (`0x4BFF_FFE4`) back to 0x8000_0120.
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x013Cu64, 0x4BFF_FFE4u32);
+
+    // Baseline marker in page 1 (`0x1000`).
+    _ = |page_store|::space_write_u32_be::<128u64, 4u64>(base_space, pool, 0x1000u64, 0x0000_0001u32);
+    m0 && m1 && m2 && m3
+}
+
+// Materialize the 4 CoW pages (`16,384` bytes) from `space` into `dest_mem1`.
+machine materialize_cow_to_mem1(
+    space: @|page_store|::CowAddressSpace<4>,
+    pool: @|page_store|::CowPagePool<128>,
+    dest_mem1: @mutable [u8; 16384]
+)
+    reaches none
+{
+    copy_pages(space, pool, dest_mem1, 0u64);
+
+    machine copy_pages(
+        space: @|page_store|::CowAddressSpace<4>,
+        pool: @|page_store|::CowPagePool<128>,
+        dest_mem1: @mutable [u8; 16384],
+        page_index: u64
+    )
+        requires page_index <= GC_COW_PAGE_SLOTS
+        terminates by GC_COW_PAGE_SLOTS - page_index
+        reaches none
+    {
+        transition page_index < GC_COW_PAGE_SLOTS {
+            false -> {},
+            true -> copy_one_page(space, pool, dest_mem1, page_index)
+        }
+    }
+
+    machine copy_one_page(
+        space: @|page_store|::CowAddressSpace<4>,
+        pool: @|page_store|::CowPagePool<128>,
+        dest_mem1: @mutable [u8; 16384],
+        page_index: u64
+    )
+        requires page_index < GC_COW_PAGE_SLOTS
+        terminates by GC_COW_PAGE_SLOTS - page_index
+        reaches none
+    {
+        let encoded_id: u32 = space.encoded_page_ids[page_index];
+        match encoded_id > 0u32 {
+            true -> copy_frame_to_mem1(pool, (encoded_id - 1u32) as u64, dest_mem1, page_index *% 4096u64),
+            false -> {}
+        };
+        copy_pages(space, pool, dest_mem1, page_index + 1u64);
+    }
+
+    machine copy_frame_to_mem1(
+        pool: @|page_store|::CowPagePool<128>,
+        frame_slot: u64,
+        dest_mem1: @mutable [u8; 16384],
+        dst_base: u64
+    )
+        reaches none
+    {
+        transition (frame_slot < GC_COW_POOL_CAPACITY) && (dst_base <= (GC_MEM1_WINDOW_BYTES - 4096u64)) {
+            false -> {},
+            true -> copy_bytes(pool, frame_slot, dest_mem1, dst_base, 0u64)
+        }
+    }
+
+    machine copy_bytes(
+        pool: @|page_store|::CowPagePool<128>,
+        frame_slot: u64,
+        dest_mem1: @mutable [u8; 16384],
+        dst_base: u64,
+        byte_index: u64
+    )
+        requires frame_slot < GC_COW_POOL_CAPACITY && dst_base <= (GC_MEM1_WINDOW_BYTES - 4096u64) && byte_index <= 4096u64
+        terminates by 4096u64 - byte_index
+        reaches none
+    {
+        transition byte_index < 4096u64 {
+            false -> {},
+            true -> copy_one_byte(pool, frame_slot, dest_mem1, dst_base, byte_index)
+        }
+    }
+
+    machine copy_one_byte(
+        pool: @|page_store|::CowPagePool<128>,
+        frame_slot: u64,
+        dest_mem1: @mutable [u8; 16384],
+        dst_base: u64,
+        byte_index: u64
+    )
+        requires frame_slot < GC_COW_POOL_CAPACITY && dst_base <= (GC_MEM1_WINDOW_BYTES - 4096u64) && byte_index < 4096u64
+        terminates by 4096u64 - byte_index
+        reaches none
+    {
+        dest_mem1[dst_base + byte_index] = pool.frames[frame_slot].bytes[byte_index];
+        copy_bytes(pool, frame_slot, dest_mem1, dst_base, byte_index + 1u64);
+    }
+}
+
+machine init_gc_slot_from_cow(
+    slot: @mutable GcFleetSlot,
+    slot_index: u64,
+    base_space: @|page_store|::CowAddressSpace<4>,
+    cow_pool: @mutable |page_store|::CowPagePool<128>
+) -> bool8
+    requires slot_index < GC_FLEET_SLOTS
+    reaches none
+{
+    // 1. O(1)-fork the shared 4-page baseline address space into this slot.
+    slot.cow_space = |page_store|::fork_address_space::<128u64, 4u64>(base_space, cow_pool);
+
+    // 2. Write unique per-slot seed into page 1 (0x1000) -> triggers CoW split ONLY on page 1!
+    let slot_seed: u32 = ((slot_index as u32) *% 0x0001_0003u32) +% 0x0000_0105u32;
+    let split_res: |page_store|::PageWriteOutcome = |page_store|::space_write_u32_be::<128u64, 4u64>(@mutable slot.cow_space, cow_pool, 0x1000u64, slot_seed);
+    let did_cow_split: bool8 = match split_res {
+        |page_store|::PageWriteOutcome::Ok { copied,.. } -> copied,
+        _ -> false
+    };
+
+    // 3. Materialize CoW-backed MEM1 window into slot storage.
+    materialize_cow_to_mem1(@slot.cow_space, @$cow_pool, @mutable slot.mem1);
+
+    // 4. Initialize Gekko CPU + Flipper I/O + GX + Tier 1 superblock cache.
+    slot.console = |gc|::create_gamecube(slot_index as u32, |silicon_fault|::FaultPolicy::HaltOnFatalCrash);
+    let initial_msr: u32 = |ppc_regs|::MSR_IR | |ppc_regs|::MSR_DR | |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI;
+    |gc|::reset_gamecube(@mutable slot.console, 0x8000_0100u32, initial_msr);
+    // IBAT0 & DBAT0: effective 0x8000_0000..0x8001_FFFF -> physical 0x0000_0000 (MEM1, RW, Vs=1).
+    slot.console.cpu.ibat[0u64] = |ppc_regs|::BatRegister { upper: 0x8000_0002u32, lower: 0x0000_0002u32 };
+    slot.console.cpu.dbat[0u64] = |ppc_regs|::BatRegister { upper: 0x8000_0002u32, lower: 0x0000_0002u32 };
+    // DBAT1: effective 0xCC00_0000..0xCC01_FFFF -> physical 0x0C00_0000 (Flipper MMIO, RW, Vs=1).
+    slot.console.cpu.dbat[1u64] = |ppc_regs|::BatRegister { upper: 0xCC00_0002u32, lower: 0x0C00_0002u32 };
+    |ppc_cache|::reset_ppc_execution_cache(@mutable slot.cache);
+    slot.cycles_completed = 0u64;
+    slot.tier1_quanta = 0u64;
+    slot.gx_draws = 0u64;
+    slot.vi_dcr_readback = 0u32;
+    did_cow_split
+}
+
+machine run_gc_quantum_loop(
+    slot: @mutable GcFleetSlot,
+    remaining_cycles: u64,
+    max_iterations: u64
+) -> bool8
+    terminates by max_iterations
+    reaches none
+{
+    transition (remaining_cycles > 0u64) && (max_iterations > 0u64) {
+        false -> remaining_cycles == 0u64,
+        true -> step_one_quantum(slot, remaining_cycles, max_iterations)
+    }
+
+    machine step_one_quantum(
+        slot: @mutable GcFleetSlot,
+        remaining_cycles: u64,
+        max_iterations: u64
+    ) -> bool8
+        requires remaining_cycles > 0u64 && max_iterations > 0u64
+        terminates by max_iterations
+        reaches none
+    {
+        let q: |gc|::GameCubeQuantumResult = |gc|::step_gamecube_quantum_with_cache(
+            @mutable slot.console,
+            @mutable slot.mem1[..],
+            @mutable slot.efb[..],
+            @slot.ipl[..],
+            @mutable slot.cache,
+            remaining_cycles
+        );
+        let ran_ok: bool8 = (q.disposition in |silicon_fault|::StepDisposition::Completed) && (q.cycles_executed > 0u64) && (q.cycles_executed <= remaining_cycles);
+        slot.cycles_completed = slot.cycles_completed +% q.cycles_executed;
+        slot.tier1_quanta = slot.tier1_quanta +% match q.used_tier1 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        transition ran_ok {
+            false -> false,
+            true -> run_gc_quantum_loop(slot, remaining_cycles - q.cycles_executed, max_iterations - 1u64)
+        }
+    }
+}
+
+machine step_gc_slot_workload(
+    slot: @mutable GcFleetSlot,
+    slot_index: u64,
+    loop_cycles: u64
+) -> bool8
+    reaches none
+{
+    // 1. Execute the 8 Gekko setup instructions (DBAT -> MEM1 seed load + Flipper VI_DCR MMIO write/read).
+    let setup_disp: |silicon_fault|::StepDisposition = |gc|::run_gamecube_cycles(
+        @mutable slot.console,
+        @mutable slot.mem1[..],
+        @mutable slot.efb[..],
+        @slot.ipl[..],
+        GC_SETUP_CYCLES
+    );
+    let setup_ok: bool8 = setup_disp in |silicon_fault|::StepDisposition::Completed;
+    slot.vi_dcr_readback = slot.console.cpu.gpr[6u64];
+
+    // 2. Submit real Flipper GX commands (LOAD_BP_REG TEV + PE Token + DRAW_TRIANGLES).
+    |flipper_gx|::pe_write16(@mutable slot.console.gx, @mutable slot.console.io, 0x0Au32, |flipper_gx|::PE_SR_TOKEN_EN | |flipper_gx|::PE_SR_FINISH_EN);
+    let token_val: u32 = 0x4800_1000u32 | ((slot_index & 0xFFu64) as u32);
+    let _b0: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_byte(@mutable slot.console.gx, @mutable slot.console.io, |flipper_gx|::GX_CMD_LOAD_BP_REG);
+    let r_tev: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_word_be(
+        @mutable slot.console.gx,
+        @mutable slot.console.io,
+        0xC012_3400u32 | ((slot_index & 0xFFu64) as u32)
+    );
+    let _b1: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_byte(@mutable slot.console.gx, @mutable slot.console.io, |flipper_gx|::GX_CMD_LOAD_BP_REG);
+    let r_tok: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_word_be(@mutable slot.console.gx, @mutable slot.console.io, token_val);
+    slot.console.gx.cp.vertex_stride_bytes = 4u32;
+    let _d0: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_byte(@mutable slot.console.gx, @mutable slot.console.io, |flipper_gx|::GX_DRAW_TRIANGLES);
+    let _d1: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_half_be(@mutable slot.console.gx, @mutable slot.console.io, 3u16);
+    let _v0: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_word_be(@mutable slot.console.gx, @mutable slot.console.io, 0x3F80_0000u32);
+    let _v1: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_word_be(@mutable slot.console.gx, @mutable slot.console.io, 0x4000_0000u32);
+    let r_draw: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_word_be(@mutable slot.console.gx, @mutable slot.console.io, 0x4040_0000u32);
+    slot.gx_draws = slot.console.gx.draw_calls_executed;
+    let gx_ok: bool8 = (!r_tev.desynced) && (!r_tok.desynced) && (!r_draw.desynced) && (slot.gx_draws == 1u64) && (slot.console.gx.pe.token == ((0x1000u32 | ((slot_index & 0xFFu64) as u32)) as u16));
+
+    // 3. Execute deterministic Gekko ALU + MEM1 loop via Tier 1 superblock + VI/AI/DSP sync.
+    let loop_ok: bool8 = run_gc_quantum_loop(slot, loop_cycles, loop_cycles);
+    setup_ok && gx_ok && loop_ok && (!slot.console.cpu.halted) && (!slot.console.has_fatal_fault) && (slot.vi_dcr_readback == 0x0005u32) && (slot.console.cpu.total_cycles >= (GC_SETUP_CYCLES +% loop_cycles))
+}
+
+// Hash full Gekko register file, Flipper VI/GX state, and MEM1 window deterministically.
+machine hash_gc_slot_state(
+    slot: @GcFleetSlot
+) -> u64
+    reaches none
+{
+    let h0: u64 = |checkpoint|::fnv1a_hash_u64(|checkpoint|::FNV1A_OFFSET_BASIS_64, slot.console.cpu.pc as u64);
+    let h1: u64 = |checkpoint|::fnv1a_hash_u64(h0, slot.console.cpu.total_cycles);
+    let h2: u64 = |checkpoint|::fnv1a_hash_u64(h1, slot.console.master_cycle);
+    let h3: u64 = |checkpoint|::fnv1a_hash_u64(h2, slot.console.gx.bp.tev_color_env[0u64] as u64);
+    let h4: u64 = |checkpoint|::fnv1a_hash_u64(h3, ((slot.console.gx.pe.token as u64) <<% 32u64) | (slot.vi_dcr_readback as u64));
+    let h5: u64 = |checkpoint|::fnv1a_hash_u64(h4, slot.console.gx.draw_calls_executed);
+    let h_gprs: u64 = hash_gprs(slot, 0u64, h5);
+    let mem1_hash: u64 = |binary_codec|::fnv1a_hash_bytes(@slot.mem1[0x1000u64..0x1100u64]);
+    |checkpoint|::fnv1a_hash_u64(h_gprs, mem1_hash)
+
+    machine hash_gprs(
+        slot: @GcFleetSlot,
+        reg_index: u64,
+        hash_state: u64
+    ) -> u64
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> hash_state,
+            true -> mix_reg(slot, reg_index, hash_state)
+        }
+    }
+
+    machine mix_reg(
+        slot: @GcFleetSlot,
+        reg_index: u64,
+        hash_state: u64
+    ) -> u64
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        hash_gprs(slot, reg_index + 1u64, |checkpoint|::fnv1a_hash_u64(hash_state, slot.console.cpu.gpr[reg_index] as u64))
+    }
+}
+
+machine step_gc_slice(
+    pool: @|pool_state|::WorkerPoolState,
+    slots: @mutable [GcFleetSlot],
+    item_index: u64,
+    loop_cycles: u64
+)
+    reaches none
+{
+    match slots.length == 1u64 {
+        true -> {
+            let ok: bool8 = step_gc_slot_workload(@mutable slots[0u64], item_index, loop_cycles);
+            match ok {
+                true -> {
+                    _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine execute_gc_step(
+    pool: @|pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    item_index: u64,
+    loop_cycles: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @mutable [GcFleetSlot] = |unsafe|::borrow_slice_mut_at::<GcFleetSlot>(slot_addr, 1u64);
+    step_gc_slice(pool, slots, item_index, loop_cycles);
+}
+
+machine hash_gc_slice(
+    pool: @|pool_state|::WorkerPoolState,
+    slots: @[GcFleetSlot],
+    hash_slot: @mutable [u64]
+)
+    reaches none
+{
+    match (slots.length == 1u64) && (hash_slot.length == 1u64) {
+        true -> {
+            hash_slot[0u64] = hash_gc_slot_state(@slots[0u64]);
+            _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+        },
+        false -> {}
+    };
+}
+
+machine execute_gc_hash(
+    pool: @|pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    item_index: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @[GcFleetSlot] = |unsafe|::borrow_slice_at::<GcFleetSlot>(slot_addr, 1u64);
+    let hashes_addr: u64 = pool.activations_addr.load(NoOrdering);
+    let hash_slot: @mutable [u64] = |unsafe|::borrow_slice_mut_at::<u64>(hashes_addr +% (item_index *% 8u64), 1u64);
+    hash_gc_slice(pool, slots, hash_slot);
+}
+
+public GcFleetWorkerDispatch satisfies |worker_pool|::WorkerDispatch {
+    machine execute_item(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        item_index: u64,
+        base_address: u64,
+        item_stride: u64,
+        work_arg: u64
+    )
+        terminates?
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let _ignored_worker: u64 = worker_id;
+        let slot_addr: u64 = base_address +% (item_index *% item_stride);
+        let task_kind: u64 = pool.task_kind.load(NoOrdering);
+        match {
+            task_kind == TASK_GC_STEP -> execute_gc_step(pool, slot_addr, item_index, work_arg),
+            task_kind == TASK_GC_HASH -> execute_gc_hash(pool, slot_addr, item_index),
+            _ -> {}
+        };
+    }
+}
+
+machine register_gc_session(
+    session: @mutable |sessions|::Session
+) -> bool8
+    reaches none
+{
+    |sessions|::init_session(session);
+    let profile: |settings|::DeterministicHardwareProfile = |settings|::create_hardware_profile(
+        |machines|::ConsoleKind::GameCube,
+        |machines|::Region::NtscU,
+        1u16,
+        0i32,
+        1_700_000_000u64,
+        0u64,
+        |settings|::PROFILE_FLAG_ALL_MASK
+    );
+    let added: bool8 = add_loop(session, profile, 0u64);
+    |sessions|::sync_session_islands(session);
+    let target: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(NTSC_FRAME_PICOSECONDS *% GC_VIRTUAL_FRAMES_PER_SLOT);
+    let stepped: |sessions|::StepSessionResult = |sessions|::step_session_to(session, target);
+    let reached: bool8 = stepped in |sessions|::StepSessionResult::ReachedTarget;
+    added && reached && (session.machine_count == GC_FLEET_SLOTS) && (session.islands.island_count == GC_FLEET_SLOTS) && (session.islands.independent_island_count == GC_FLEET_SLOTS)
+        && (session.islands.coupled_island_count == 0u64) && (session.machines[0u64].total_cycles == 8_100_000u64) && (session.machines[63u64].total_cycles == 8_100_000u64)
+
+    machine add_loop(
+        session: @mutable |sessions|::Session,
+        profile: |settings|::DeterministicHardwareProfile,
+        slot_index: u64
+    ) -> bool8
+        requires slot_index <= GC_FLEET_SLOTS
+        terminates by GC_FLEET_SLOTS - slot_index
+        reaches none
+    {
+        transition slot_index < GC_FLEET_SLOTS {
+            false -> true,
+            true -> add_one(session, profile, slot_index)
+        }
+    }
+
+    machine add_one(
+        session: @mutable |sessions|::Session,
+        profile: |settings|::DeterministicHardwareProfile,
+        slot_index: u64
+    ) -> bool8
+        requires slot_index < GC_FLEET_SLOTS
+        terminates by GC_FLEET_SLOTS - slot_index
+        reaches none
+    {
+        let res: |sessions|::AddMachineResult = |sessions|::add_machine(session, profile);
+        transition res {
+            |sessions|::AddMachineResult::Added { .. } -> add_loop(session, profile, slot_index + 1u64),
+            _ -> false
+        }
+    }
+}
+
+machine duration_to_us(
+    elapsed: |time|::Duration
+) -> u64
+    reaches none
+{
+    (elapsed.seconds *% 1_000_000u64) +% ((elapsed.subsecond_nanoseconds as u64) / 1_000u64)
+}
+
+machine compute_aggregate_fps(
+    total_frames: u64,
+    elapsed_us: u64
+) -> u64
+    reaches none
+{
+    transition elapsed_us > 0u64 {
+        true -> (total_frames *% 1_000_000u64) / elapsed_us,
+        false -> 0u64
+    }
+}
+
+machine compute_aggregate_mips_tenths(
+    total_cycles: u64,
+    elapsed_us: u64
+) -> u64
+    reaches none
+{
+    transition elapsed_us > 0u64 {
+        true -> (total_cycles *% 10u64) / elapsed_us,
+        false -> 0u64
+    }
+}
+
+machine init_all_gc_slots(
+    base_addr: u64,
+    stride: u64,
+    base_space: @|page_store|::CowAddressSpace<4>,
+    cow_pool: @mutable |page_store|::CowPagePool<128>,
+    slot_index: u64,
+    ok_count: u64
+) -> u64
+    requires slot_index <= GC_FLEET_SLOTS
+    terminates by GC_FLEET_SLOTS - slot_index
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    transition slot_index < GC_FLEET_SLOTS {
+        false -> ok_count,
+        true -> init_one(base_addr, stride, base_space, cow_pool, slot_index, ok_count)
+    }
+
+    machine init_one(
+        base_addr: u64,
+        stride: u64,
+        base_space: @|page_store|::CowAddressSpace<4>,
+        cow_pool: @mutable |page_store|::CowPagePool<128>,
+        slot_index: u64,
+        ok_count: u64
+    ) -> u64
+        requires slot_index < GC_FLEET_SLOTS
+        terminates by GC_FLEET_SLOTS - slot_index
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let slot_addr: u64 = base_addr +% (slot_index *% stride);
+        let slots: @mutable [GcFleetSlot] = |unsafe|::borrow_slice_mut_at::<GcFleetSlot>(slot_addr, 1u64);
+        let split_ok: bool8 = init_slice_slot(slots, slot_index, base_space, cow_pool);
+        let next_ok: u64 = match split_ok {
+            true -> ok_count +% 1u64,
+            false -> ok_count
+        };
+        init_all_gc_slots(base_addr, stride, base_space, cow_pool, slot_index + 1u64, next_ok)
+    }
+
+    machine init_slice_slot(
+        slots: @mutable [GcFleetSlot],
+        slot_index: u64,
+        base_space: @|page_store|::CowAddressSpace<4>,
+        cow_pool: @mutable |page_store|::CowPagePool<128>
+    ) -> bool8
+        requires slot_index < GC_FLEET_SLOTS
+        reaches none
+    {
+        transition slots.length == 1u64 {
+            false -> false,
+            true -> init_gc_slot_from_cow(@mutable slots[0u64], slot_index, base_space, cow_pool)
+        }
+    }
+}
+
+machine release_all_gc_cow_spaces(
+    base_addr: u64,
+    stride: u64,
+    cow_pool: @mutable |page_store|::CowPagePool<128>,
+    slot_index: u64
+)
+    requires slot_index <= GC_FLEET_SLOTS
+    terminates by GC_FLEET_SLOTS - slot_index
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    transition slot_index < GC_FLEET_SLOTS {
+        false -> {},
+        true -> release_one(base_addr, stride, cow_pool, slot_index)
+    }
+
+    machine release_one(
+        base_addr: u64,
+        stride: u64,
+        cow_pool: @mutable |page_store|::CowPagePool<128>,
+        slot_index: u64
+    )
+        requires slot_index < GC_FLEET_SLOTS
+        terminates by GC_FLEET_SLOTS - slot_index
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let slot_addr: u64 = base_addr +% (slot_index *% stride);
+        let slots: @mutable [GcFleetSlot] = |unsafe|::borrow_slice_mut_at::<GcFleetSlot>(slot_addr, 1u64);
+        match slots.length == 1u64 {
+            true -> |page_store|::release_address_space::<128u64,
+            4u64>(@mutable slots[0u64].cow_space, cow_pool), false -> {}
+        };
+        release_all_gc_cow_spaces(base_addr, stride, cow_pool, slot_index + 1u64);
+    }
+}
+
+machine gc_slot_aligned_stride(
+) -> u64
+    reaches none
+{
+    let raw_size: u64 = size_of::<GcFleetSlot>();
+    let raw_align: u64 = align_of::<GcFleetSlot>();
+    let rem: u64 = raw_size % raw_align;
+    transition rem == 0u64 {
+        true -> raw_size,
+        false -> raw_size +% (raw_align -% rem)
+    }
+}
+
+machine run_gc_fleet_pass(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64,
+    out_hashes: @mutable [u64; 64]
+) -> GcFleetRunMetrics
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let stride: u64 = gc_slot_aligned_stride();
+    let total_bytes: u64 = stride *% GC_FLEET_SLOTS;
+    let slots_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(total_bytes);
+    transition slots_alloc {
+        |pages|::ZeroedAllocation::Failed -> GcFleetRunMetrics { ok: false, .. },
+        |pages|::ZeroedAllocation::Ready { storage } -> blocks? alloc_cow_pool(pool, worker_count, out_hashes, stride, move storage)
+    }
+
+    machine alloc_cow_pool(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        out_hashes: @mutable [u64; 64],
+        stride: u64,
+        slots_storage: |pages|::PageBuffer<u8>
+    ) -> GcFleetRunMetrics
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let cow_bytes: u64 = size_of::<|page_store|::CowPagePool<128>>();
+        let cow_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(cow_bytes);
+        transition cow_alloc {
+            |pages|::ZeroedAllocation::Failed -> fail_cow_alloc(move slots_storage),
+            |pages|::ZeroedAllocation::Ready { storage } -> blocks? run_allocated(pool, worker_count, out_hashes, stride, move slots_storage, move storage)
+        }
+    }
+
+    machine fail_cow_alloc(
+        slots_storage: |pages|::PageBuffer<u8>
+    ) -> GcFleetRunMetrics
+        reaches |vm|::OsPageMemory
+    {
+        |pages|::release_plain::<u8>(move slots_storage);
+        GcFleetRunMetrics { ok: false, .. }
+    }
+
+    machine run_allocated(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        out_hashes: @mutable [u64; 64],
+        stride: u64,
+        slots_storage: |pages|::PageBuffer<u8>,
+        cow_storage: |pages|::PageBuffer<u8>
+    ) -> GcFleetRunMetrics
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let base_addr: u64 = slots_storage.base as u64;
+        let hashes_addr: u64 = address_of(@out_hashes[0u64]) as u64;
+        let cow_slice: @mutable [|page_store|::CowPagePool<128>] = |unsafe|::borrow_slice_mut_at::<|page_store|::CowPagePool<128>>(
+            cow_storage.base as u64,
+            1u64
+        );
+
+        mutable base_space: |page_store|::CowAddressSpace<4> = |page_store|::create_address_space::<4u64>();
+        let cow_baseline_ok: bool8 = match cow_slice.length == 1u64 {
+            true -> populate_baseline_cow_program(@mutable cow_slice[0u64], @mutable base_space),
+            false -> false
+        };
+
+        // 1. O(1)-fork CoW baseline into all 64 slots + per-slot CoW data page split.
+        let init_ok: u64 = match cow_slice.length == 1u64 {
+            true -> init_all_gc_slots(base_addr, stride, @base_space, @mutable cow_slice[0u64], 0u64, 0u64),
+            false -> 0u64
+        };
+        let code_page_id: u32 = match base_space.encoded_page_ids[0u64] > 0u32 {
+            true -> base_space.encoded_page_ids[0u64] - 1u32,
+            false -> 0u32
+        };
+        let shared_code_refcount: u32 = match cow_slice.length == 1u64 {
+            true -> |page_store|::page_refcount::<128u64>(@cow_slice[0u64], code_page_id),
+            false -> 0u32
+        };
+        let cow_allocated: u64 = match cow_slice.length == 1u64 {
+            true -> cow_slice[0u64].allocated_count,
+            false -> 0u64
+        };
+
+        // 2. Timed parallel dispatch across all 64 GameCube consoles!
+        pool.activations_addr.store(hashes_addr, Publish);
+        pool.activations_len.store(GC_FLEET_SLOTS, Publish);
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_GC_STEP, Publish);
+        let start_time: |time|::Instant = |time|::instant_now();
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, GC_FLEET_SLOTS, GC_LOOP_CYCLES_PER_SLOT);
+        let elapsed: |time|::Duration = |time|::elapsed_since(start_time);
+        let step_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        // 3. Hash all 64 GameCube register + Flipper VI/GX + MEM1 states in parallel!
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_GC_HASH, Publish);
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, GC_FLEET_SLOTS, 0u64);
+        let hash_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        // 4. Release all CoW address spaces and verify zero leaked pages, then free OS pages.
+        match cow_slice.length == 1u64 {
+            true -> {
+                release_all_gc_cow_spaces(base_addr, stride, @mutable cow_slice[0u64], 0u64);
+                |page_store|::release_address_space::<128u64, 4u64>(@mutable base_space, @mutable cow_slice[0u64]);
+            },
+            false -> {}
+        };
+        let cow_clean_release: bool8 = match cow_slice.length == 1u64 {
+            true -> cow_slice[0u64].allocated_count == 0u64,
+            false -> false
+        };
+
+        |pages|::release_plain::<u8>(move cow_storage);
+        |pages|::release_plain::<u8>(move slots_storage);
+
+        let elapsed_us: u64 = duration_to_us(elapsed);
+        let total_cycles: u64 = GC_FLEET_SLOTS *% GC_TOTAL_CYCLES_PER_SLOT;
+        let total_frames: u64 = GC_FLEET_SLOTS *% GC_VIRTUAL_FRAMES_PER_SLOT;
+        GcFleetRunMetrics {
+            ok: cow_baseline_ok && (init_ok == GC_FLEET_SLOTS) && (shared_code_refcount == 65u32) && (cow_allocated == 68u64) && (step_ok == GC_FLEET_SLOTS)
+                && (hash_ok == GC_FLEET_SLOTS) && cow_clean_release,
+            elapsed_us: elapsed_us,
+            elapsed_ms: elapsed_us / 1_000u64,
+            total_cycles: total_cycles,
+            aggregate_mips_tenths: compute_aggregate_mips_tenths(total_cycles, elapsed_us),
+            aggregate_fps: compute_aggregate_fps(total_frames, elapsed_us),
+            verified_slots: step_ok,
+            cow_shared_code_refcount: shared_code_refcount,
+            cow_allocated_pages: cow_allocated,
+            cow_clean_release_ok: cow_clean_release
+        }
+    }
+}
+
+machine count_matching_hashes(
+    first: @[u64; 64],
+    second: @[u64; 64],
+    slot_index: u64,
+    matched_so_far: u64
+) -> u64
+    requires slot_index <= GC_FLEET_SLOTS
+    terminates by GC_FLEET_SLOTS - slot_index
+    reaches none
+{
+    transition slot_index < GC_FLEET_SLOTS {
+        false -> matched_so_far,
+        true -> check_one(first, second, slot_index, matched_so_far)
+    }
+
+    machine check_one(
+        first: @[u64; 64],
+        second: @[u64; 64],
+        slot_index: u64,
+        matched_so_far: u64
+    ) -> u64
+        requires slot_index < GC_FLEET_SLOTS
+        terminates by GC_FLEET_SLOTS - slot_index
+        reaches none
+    {
+        let same: bool8 = (first[slot_index] == second[slot_index]) && (first[slot_index] != 0u64);
+        let next_matched: u64 = match same {
+            true -> matched_so_far +% 1u64,
+            false -> matched_so_far
+        };
+        count_matching_hashes(first, second, slot_index + 1u64, next_matched)
+    }
+}
+
+machine write_u64_dec(
+    value: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable digits: [u8; 24];
+    let len: u64 = format_loop(value, @mutable digits, 0u64);
+    write_reversed(@digits, len);
+
+    machine format_loop(
+        remaining_val: u64,
+        digits: @mutable [u8; 24],
+        pos: u64
+    ) -> u64
+        requires pos <= 24u64
+        ensures result <= 24u64
+        terminates by 24u64 - pos
+        reaches none
+    {
+        transition pos < 24u64 {
+            false -> pos,
+            true -> emit_digit(remaining_val, digits, pos)
+        }
+    }
+
+    machine emit_digit(
+        remaining_val: u64,
+        digits: @mutable [u8; 24],
+        pos: u64
+    ) -> u64
+        requires pos < 24u64
+        ensures result <= 24u64
+        terminates by 24u64 - pos
+        reaches none
+    {
+        let digit: u8 = ((remaining_val % 10u64) as u8) +% 0x30u8;
+        digits[pos] = digit;
+        let next_val: u64 = remaining_val / 10u64;
+        let next_pos: u64 = pos + 1u64;
+        transition next_val == 0u64 {
+            true -> next_pos,
+            false -> format_loop(next_val, digits, next_pos)
+        }
+    }
+
+    machine write_reversed(
+        digits: @[u8; 24],
+        remaining: u64
+    )
+        requires remaining <= 24u64
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        transition remaining > 0u64 {
+            false -> {},
+            true -> write_one(digits, remaining)
+        }
+    }
+
+    machine write_one(
+        digits: @[u8; 24],
+        remaining: u64
+    )
+        requires remaining > 0u64 && remaining <= 24u64
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        let idx: u64 = remaining - 1u64;
+        |console|::Console::write_byte(digits[idx] as i32);
+        write_reversed(digits, idx)
+    }
+}
+
+machine write_tenths(
+    tenths_value: u64
+)
+    reaches |process|::StandardOutput
+{
+    write_u64_dec(tenths_value / 10u64);
+    |console|::Console::write(".");
+    write_u64_dec(tenths_value % 10u64);
+}
+
+machine write_u64_hex(
+    value: u64
+)
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write("0x");
+    write_nibble(value, 16u64);
+
+    machine write_nibble(
+        value: u64,
+        remaining: u64
+    )
+        requires remaining <= 16u64
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        transition remaining > 0u64 {
+            false -> {},
+            true -> emit_one(value, remaining)
+        }
+    }
+
+    machine emit_one(
+        value: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64 && remaining <= 16u64
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        let shift: u64 = (remaining - 1u64) *% 4u64;
+        let nib: u8 = ((value >> shift) & 0xFu64) as u8;
+        let ch: u8 = match nib < 10u8 {
+            true -> nib +% 0x30u8,
+            false -> (nib -% 10u8) +% 0x41u8
+        };
+        |console|::Console::write_byte(ch as i32);
+        write_nibble(value, remaining - 1u64)
+    }
+}
+
+machine report_gc_fleet(
+    single_metrics: GcFleetRunMetrics,
+    multi_metrics: GcFleetRunMetrics,
+    matched_slots: u64,
+    hash_0: u64,
+    hash_63: u64
+)
+    reaches |process|::StandardOutput
+{
+    let speedup_hundredths: u64 = match multi_metrics.elapsed_us > 0u64 {
+        true -> (single_metrics.elapsed_us *% 100u64) / multi_metrics.elapsed_us,
+        false -> 100u64
+    };
+
+    |console|::Console::write("[FLEET GAMECUBE] slots=");
+    write_u64_dec(GC_FLEET_SLOTS);
+    |console|::Console::write(" slot_bytes=");
+    write_u64_dec(size_of::<GcFleetSlot>());
+    |console|::Console::write(" cycles_per_slot=");
+    write_u64_dec(GC_TOTAL_CYCLES_PER_SLOT);
+    |console|::Console::write(" total_cycles=");
+    write_u64_dec(single_metrics.total_cycles);
+    |console|::Console::write_line("");
+
+    |console|::Console::write("  cow_backing: shared_code_refcount=");
+    write_u64_dec(single_metrics.cow_shared_code_refcount as u64);
+    |console|::Console::write(" allocated_pages=");
+    write_u64_dec(single_metrics.cow_allocated_pages);
+    |console|::Console::write(" clean_release=");
+    match single_metrics.cow_clean_release_ok && multi_metrics.cow_clean_release_ok {
+        true -> |console|::Console::write_line("OK"),
+        false -> |console|::Console::write_line("FAIL")
+    };
+
+    |console|::Console::write("  threads=1  elapsed_ms=");
+    write_u64_dec(single_metrics.elapsed_ms);
+    |console|::Console::write(" elapsed_us=");
+    write_u64_dec(single_metrics.elapsed_us);
+    |console|::Console::write(" aggregate_mips=");
+    write_tenths(single_metrics.aggregate_mips_tenths);
+    |console|::Console::write(" aggregate_fps=");
+    write_u64_dec(single_metrics.aggregate_fps);
+    |console|::Console::write(" verified=");
+    write_u64_dec(single_metrics.verified_slots);
+    |console|::Console::write_line("");
+
+    |console|::Console::write("  threads=");
+    write_u64_dec(MULTI_THREAD_COUNT);
+    |console|::Console::write("  elapsed_ms=");
+    write_u64_dec(multi_metrics.elapsed_ms);
+    |console|::Console::write(" elapsed_us=");
+    write_u64_dec(multi_metrics.elapsed_us);
+    |console|::Console::write(" aggregate_mips=");
+    write_tenths(multi_metrics.aggregate_mips_tenths);
+    |console|::Console::write(" aggregate_fps=");
+    write_u64_dec(multi_metrics.aggregate_fps);
+    |console|::Console::write(" speedup=");
+    write_u64_dec(speedup_hundredths / 100u64);
+    |console|::Console::write(".");
+    let frac: u64 = speedup_hundredths % 100u64;
+    match frac < 10u64 {
+        true -> |console|::Console::write("0"),
+        false -> {}
+    };
+    write_u64_dec(frac);
+    |console|::Console::write("x verified=");
+    write_u64_dec(multi_metrics.verified_slots);
+    |console|::Console::write_line("");
+
+    |console|::Console::write("  determinism=");
+    write_u64_dec(matched_slots);
+    |console|::Console::write("/");
+    write_u64_dec(GC_FLEET_SLOTS);
+    match matched_slots == GC_FLEET_SLOTS {
+        true -> |console|::Console::write(" (100% bit-exact match) hash[0]="),
+        false -> |console|::Console::write(" (MISMATCH) hash[0]=")
+    };
+    write_u64_hex(hash_0);
+    |console|::Console::write(" hash[63]=");
+    write_u64_hex(hash_63);
+    |console|::Console::write_line("");
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |exit|::ProcessExit + |wait|::WaitWake + |vm|::OsPageMemory + |clock|::TimeHost + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let session_bytes: u64 = size_of::<|sessions|::Session>();
+    let session_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(session_bytes);
+    transition session_alloc {
+        |pages|::ZeroedAllocation::Failed -> fail_alloc(),
+        |pages|::ZeroedAllocation::Ready { storage } -> blocks? run_with_session(move storage)
+    }
+
+    machine register_session_slice(
+        sessions_slice: @mutable [|sessions|::Session]
+    ) -> bool8
+        reaches none
+    {
+        transition sessions_slice.length == 1u64 {
+            false -> false,
+            true -> register_gc_session(@mutable sessions_slice[0u64])
+        }
+    }
+
+    machine fail_alloc()
+        reaches |process|::StandardOutput + |exit|::ProcessExit
+    {
+        |console|::Console::write_line("FAIL: could not allocate Session in OS virtual memory");
+        |exit|::ProcessExit::exit_process(1i32);
+    }
+
+    machine run_with_session(
+        session_buf: |pages|::PageBuffer<u8>
+    )
+        blocks?
+        terminates?
+        reaches |process|::StandardOutput + |exit|::ProcessExit + |wait|::WaitWake + |vm|::OsPageMemory + |clock|::TimeHost + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let sessions_slice: @mutable [|sessions|::Session] = |unsafe|::borrow_slice_mut_at::<|sessions|::Session>(session_buf.base as u64, 1u64);
+        let session_ok: bool8 = register_session_slice(sessions_slice);
+        |pages|::release_plain::<u8>(move session_buf);
+
+        mutable pool: |pool_state|::WorkerPoolState;
+        |worker_pool|::initialize(@mutable pool);
+        let handles: |pool_state|::WorkerPoolHandles = blocks? |threading|::start_workers(@pool, SPAWNED_WORKER_COUNT);
+        let live_workers: u64 = handles.worker_count;
+        let workers_ok: bool8 = live_workers == SPAWNED_WORKER_COUNT;
+
+        mutable hashes_1t: [u64; 64];
+        mutable hashes_8t: [u64; 64];
+        let metrics_1t: GcFleetRunMetrics = blocks? run_gc_fleet_pass(@pool, 0u64, @mutable hashes_1t);
+        let metrics_8t: GcFleetRunMetrics = blocks? run_gc_fleet_pass(@pool, live_workers, @mutable hashes_8t);
+        let matched: u64 = count_matching_hashes(@hashes_1t, @hashes_8t, 0u64, 0u64);
+        let distinct_slots: bool8 = hashes_1t[0u64] != hashes_1t[63u64];
+
+        report_gc_fleet(metrics_1t, metrics_8t, matched, hashes_1t[0u64], hashes_1t[63u64]);
+
+        blocks? |worker_pool|::shutdown_and_join(@pool, move handles);
+        let all_ok: bool8 = session_ok && workers_ok && metrics_1t.ok && metrics_8t.ok && (matched == GC_FLEET_SLOTS) && distinct_slots;
+        match all_ok {
+            true -> |console|::Console::write_line("PASS: 64-instance parallel GameCube fleet verified (1 vs 8 OS threads, 100% bit-exact match)"),
+            false -> |console|::Console::write_line("FAIL: 64-instance parallel GameCube fleet verification failed")
+        };
+        |exit|::ProcessExit::exit_process(
+            match all_ok {
+                true -> 0i32,
+                false -> 1i32
+            }
+        );
+    }
+}

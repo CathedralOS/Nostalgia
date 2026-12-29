@@ -1,0 +1,2828 @@
+// Live GameCube Silicon Emulation Engine, Streaming `.dol`/`.iso`/`.gcm`/`.rvz`
+// Disc Loader, Port 1 Controller Bridge, and 320x240 BGR555 CRT Broadcast
+// Scanout for the Nostalgia DOL-001 Fabrica Workbench.
+//
+// Zero OS dependencies (`reaches none`, `wasm32_freestanding`-native).
+// Drives the 3D CRT monitor (`MAT_SCREEN`) inside `dol001.html` and desktop hosts.
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_execution}/micro_op.omg;
+use {silicon_interconnects}/serial_link.omg;
+use {nostalgia_media_discs}/iso.omg;
+use {nostalgia_media_discs}/rvz.omg;
+use {nostalgia_media_discs}/zstd.omg;
+use {nostalgia_console_gamecube}/console.omg as gc_console;
+use {nostalgia_console_gamecube}/dol_loader.omg;
+use {nostalgia_console_gamecube}/dsp/dsp.omg as gc_dsp;
+use {nostalgia_console_gamecube}/flipper/di.omg as flipper_di;
+use {nostalgia_console_gamecube}/flipper/vi_ai.omg as flipper_vi_ai;
+use {nostalgia_console_gamecube}/gx/rasterizer.omg as gx_rasterizer;
+use {nostalgia_console_gamecube}/ppc_cache.omg;
+
+public const CRT_W: u32 = 320u32;
+public const CRT_H: u32 = 240u32;
+public const CRT_PIXELS: u64 = 76_800u64;
+public const CRT_BYTES: u64 = 153_600u64;
+
+public const ROM_STAGING_CAP: u64 = 8_388_608u64; // 8 MiB transfer window
+public const GC_MEM1_BYTES: u64 = 25_165_824u64; // 24 MiB 1T-SRAM
+public const GC_ARAM_BYTES: u64 = 16_777_216u64; // 16 MiB ARAM
+public const GC_EFB_BYTES: u64 = 2_457_600u64; // Flipper EFB raw
+const RVZ_RAW_CAP: u64 = 32_768u64;
+const RVZ_GROUP_CAP: u64 = 655_360u64; // 640 KiB (covers 32 KiB..256 KiB RVZ chunks)
+const RVZ_CHUNK_CAP: u64 = 262_144u64; // 256 KiB chunk workspace
+const FRAME_STEP_BUDGET: u64 = 260_000u64; // smooth 60 FPS interactive stepping in Wasm
+
+// Loaded media format constants.
+public const MEDIA_NONE: u32 = 0u32;
+public const MEDIA_DOL: u32 = 1u32;
+public const MEDIA_ISO: u32 = 2u32;
+public const MEDIA_RVZ: u32 = 3u32;
+
+// Unified async host-slice boot & runtime DVDRead state machine phases.
+public const PHASE_IDLE: u32 = 0u32;
+const PHASE_PROBE_HEADER: u32 = 1u32;
+const PHASE_ISO_DOL_HEADER: u32 = 2u32;
+const PHASE_ISO_DOL_IMAGE: u32 = 3u32;
+const PHASE_ISO_FST: u32 = 4u32;
+const PHASE_RVZ_RAW_TABLE: u32 = 5u32;
+const PHASE_RVZ_GROUP_TABLE: u32 = 6u32;
+const PHASE_RVZ_LOGICAL_READ: u32 = 7u32;
+public const PHASE_RUNNING: u32 = 8u32;
+const PHASE_RUNTIME_ISO_READ: u32 = 9u32;
+const PHASE_RUNTIME_RVZ_READ: u32 = 10u32;
+public const PHASE_ERROR: u32 = 11u32;
+
+// RVZ logical-read continuation stages during boot.
+const RVZ_STAGE_DISC_HEADER_BI2: u32 = 1u32;
+const RVZ_STAGE_DOL_HEADER: u32 = 2u32;
+const RVZ_STAGE_DOL_IMAGE: u32 = 3u32;
+const RVZ_STAGE_FST: u32 = 4u32;
+const RVZ_STAGE_RUNTIME_DMA: u32 = 5u32;
+
+// GameCube Controller Button Bitmask (matches standard GC PADStatus / SI inbuf_h[31:16]).
+public const PAD_BTN_LEFT: u32 = 0x0001u32;
+public const PAD_BTN_RIGHT: u32 = 0x0002u32;
+public const PAD_BTN_DOWN: u32 = 0x0004u32;
+public const PAD_BTN_UP: u32 = 0x0008u32;
+public const PAD_BTN_Z: u32 = 0x0010u32;
+public const PAD_BTN_R: u32 = 0x0020u32;
+public const PAD_BTN_L: u32 = 0x0040u32;
+public const PAD_BTN_A: u32 = 0x0100u32;
+public const PAD_BTN_B: u32 = 0x0200u32;
+public const PAD_BTN_X: u32 = 0x0400u32;
+public const PAD_BTN_Y: u32 = 0x0800u32;
+public const PAD_BTN_START: u32 = 0x1000u32;
+
+public data GcEmuBuffers {
+    console: |gc_console|::GameCubeConsole;
+    ppc_cache: |ppc_cache|::PpcExecutionCache;
+    mem1: [u8; 25_165_824];
+    aram: [u8; 16_777_216];
+    efb_raw: [u8; 2_457_600];
+    ipl_stub: [u8; 256];
+    efb_color: [u32; 76_800];
+    efb_z: [u32; 76_800];
+    xfb_rgbx: [u32; 76_800];
+    crt_bgr555: [u16; 76_800];
+    rom_buf: [u8; 8_388_608];
+    bi2_staging: [u8; 8_192];
+    rvz_raw_table: [u8; 32_768];
+    rvz_group_table: [u8; 655_360];
+    rvz_packed: [u8; 262_144];
+    rvz_chunk: [u8; 262_144];
+    rvz_lit: [u8; 262_144];
+    zstd_state: |zstd|::ZstdDecoderState;
+    tier2_regs: [u32; 48];
+    tier2_ops: [u32; 256];
+    tier2_code_bitmap: [u32; 192];
+    tier2_read_bitmap: [u32; 192];
+}
+
+public data GcEmuState {
+    media_kind: u32;
+    boot_phase: u32;
+    mem1_dirty: bool8;
+    host_burst_mode: bool8;
+    stream_file_size: u64;
+    req_pending: bool8;
+    req_file_offset: u64;
+    req_byte_length: u32;
+
+    // Sandboxed Wasm32 Tier 2 superblock handoff state (SMC-guarded).
+    tier2_pending: bool8;
+    tier2_needs_compile: bool8;
+    tier2_skip_once: bool8;
+    tier2_prev_dec_msb: bool8;
+    tier2_req_slot: u32;
+    tier2_req_entry_pc: u32;
+    tier2_req_op_count: u32;
+    tier2_epoch: u32;
+    tier2_seen_flushes: u64;
+    tier2_seen_smc: u64;
+    tier2_seen_lifted: u64;
+    tier2_seen_mi_sig: u64;
+    tier2_has_read_guard: bool8;
+    tier2_dispatches: u64;
+    tier2_cycles: u64;
+    tier2_slot_state: [u8; 512];
+
+    // Parsed disc metadata & boot parameters.
+    disc_header: |dol_loader|::GcDiscHeader;
+    dol_size: u64;
+    fst_size: u64;
+    has_bi2: bool8;
+    game_id: [u8; 6];
+    title: [u8; 64];
+    title_len: u64;
+
+    // RVZ container tables & single-chunk cache.
+    rvz_file_hdr: |rvz|::WiaFileHeader;
+    rvz_disc_hdr: |rvz|::WiaDiscHeader;
+    rvz_raw_len: u64;
+    rvz_group_len: u64;
+    rvz_cached_valid: bool8;
+    rvz_cached_file_off: u64;
+    rvz_cached_chunk_size: u64;
+
+    // Active logical multi-chunk read cursor (used by RVZ boot & runtime DMA).
+    rvz_stage: u32;
+    rvz_cur_disc_off: u64;
+    rvz_cur_written: u64;
+    rvz_cur_total: u64;
+    rvz_cur_mem1_off: u64;
+    rvz_pending_group: |rvz|::RvzGroupEntry;
+    rvz_pending_group_data_off: u64;
+    rvz_pending_off_in_chunk: u64;
+    rvz_pending_chunk_size: u64;
+    rvz_pending_avail: u64;
+
+    // Active runtime ISO DMA tracking.
+    dma_disc_offset: u64;
+    dma_mem1_offset: u64;
+    dma_total_bytes: u64;
+    dma_filled_bytes: u64;
+
+    // Live execution & video telemetry.
+    anim_tick: u64;
+    frames_run: u64;
+    total_cycles: u64;
+    dvd_reads: u64;
+    dvd_bytes: u64;
+    dvd_led_hold: u32;
+    xfb_has_image: bool8;
+    fault_caught: bool8;
+    error_code: u32;
+
+    // Port 1 controller state (keyboard + Web Gamepad API).
+    pad_buttons: u32;
+    pad_stick_x: u8;
+    pad_stick_y: u8;
+    pad_c_x: u8;
+    pad_c_y: u8;
+    pad_trig_l: u8;
+    pad_trig_r: u8;
+    key_mask: u32;
+}
+
+// --- Core Helpers (`reaches none`) ---
+
+machine pack_bgr555(
+    red: u32,
+    green: u32,
+    blue: u32
+) -> u16
+    reaches none
+{
+    let r5: u32 = (red >> 3u32) & 0x1Fu32;
+    let g5: u32 = (green >> 3u32) & 0x1Fu32;
+    let b5: u32 = (blue >> 3u32) & 0x1Fu32;
+    let packed: u32 = (r5 | (g5 <<% 5u32) | (b5 <<% 10u32)) & 0x7FFFu32;
+    packed as u16
+}
+
+machine rgbx_to_bgr555(
+    rgbx: u32
+) -> u16
+    reaches none
+{
+    let red: u32 = (rgbx >> 24u32) & 0xFFu32;
+    let green: u32 = (rgbx >> 16u32) & 0xFFu32;
+    let blue: u32 = (rgbx >> 8u32) & 0xFFu32;
+    pack_bgr555(red, green, blue)
+}
+
+machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    ensures result <= left && result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine copy_bytes_safe(
+    source: @[u8],
+    src_offset: u64,
+    destination: @mutable [u8],
+    dst_offset: u64,
+    byte_count: u64
+) -> u64
+    reaches none
+{
+    let src_avail: u64 = source.length -| src_offset;
+    let dst_avail: u64 = destination.length -| dst_offset;
+    let count: u64 = min_u64(byte_count, min_u64(src_avail, dst_avail));
+    _ = |slice|::copy_range::<u8>(source, destination, src_offset, dst_offset, count);
+    count
+}
+
+machine zero_slice_fast(
+    target: @mutable [u8],
+    byte_count: u64
+)
+    reaches none
+{
+    let limit: u64 = min_u64(byte_count, target.length);
+    mutable zero_page: [u8; 4096];
+    zero_chunks(@zero_page[..], target, 0u64, limit)
+
+    machine zero_chunks(
+        zeros: @[u8],
+        target: @mutable [u8],
+        pos: u64,
+        limit: u64
+    )
+        requires zeros.length == 4096u64 && limit <= target.length && pos <= limit
+        terminates by limit - pos
+        reaches none
+    {
+        transition pos < limit {
+            false -> {},
+            true -> copy_zero_chunk(zeros, target, pos, limit)
+        }
+    }
+
+    machine copy_zero_chunk(
+        zeros: @[u8],
+        target: @mutable [u8],
+        pos: u64,
+        limit: u64
+    )
+        requires zeros.length == 4096u64 && limit <= target.length && pos < limit
+        terminates by limit - pos
+        reaches none
+    {
+        let remaining: u64 = limit - pos;
+        let chunk: u64 = match remaining <= 4096u64 {
+            true -> remaining,
+            false -> 4096u64
+        };
+        _ = |slice|::copy_range::<u8>(zeros, target, 0u64, pos, chunk);
+        zero_chunks(zeros, target, pos + chunk, limit);
+    }
+}
+
+machine clear_tier2_slots(
+    state: @mutable GcEmuState
+)
+    reaches none
+{
+    zero_slot(state, 0u64);
+    state.tier2_epoch = state.tier2_epoch +% 1u32;
+
+    machine zero_slot(
+        state: @mutable GcEmuState,
+        idx: u64
+    )
+        requires idx <= 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        transition idx < 512u64 {
+            false -> {},
+            true -> write_zero_slot(state, idx)
+        }
+    }
+
+    machine write_zero_slot(
+        state: @mutable GcEmuState,
+        idx: u64
+    )
+        requires idx < 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        state.tier2_slot_state[idx] = 0u8;
+        zero_slot(state, idx + 1u64);
+    }
+}
+
+public machine init_gc_emu(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers
+)
+    reaches none
+{
+    // Initialize GameCubeConsole & PpcExecutionCache in-place to keep Wasm32 shadow-stack tiny.
+    |gc_console|::reset_gamecube(@mutable bufs.console, 0x8000_3100u32, |dol_loader|::GC_DEFAULT_BOOT_MSR);
+    bufs.console.cpu.fault_policy = |fault|::FaultPolicy::HaltOnFatalCrash;
+    |ppc_cache|::reset_ppc_execution_cache(@mutable bufs.ppc_cache);
+    state.media_kind = MEDIA_NONE;
+    state.boot_phase = PHASE_IDLE;
+    state.mem1_dirty = false;
+    state.stream_file_size = 0u64;
+    state.req_pending = false;
+    state.req_file_offset = 0u64;
+    state.req_byte_length = 0u32;
+    state.tier2_pending = false;
+    state.tier2_needs_compile = false;
+    state.tier2_prev_dec_msb = false;
+    state.tier2_req_slot = 0u32;
+    state.tier2_req_entry_pc = 0u32;
+    state.tier2_req_op_count = 0u32;
+    state.tier2_epoch = 1u32;
+    state.tier2_seen_flushes = bufs.ppc_cache.cache_flushes;
+    state.tier2_seen_smc = bufs.ppc_cache.smc_invalidations;
+    state.tier2_seen_lifted = 0xFFFF_FFFF_FFFF_FFFFu64;
+    state.tier2_seen_mi_sig = 0xFFFF_FFFF_FFFF_FFFFu64;
+    state.tier2_has_read_guard = false;
+    state.tier2_dispatches = 0u64;
+    state.tier2_cycles = 0u64;
+    clear_tier2_slots(state);
+    state.dol_size = 0u64;
+    state.fst_size = 0u64;
+    state.has_bi2 = false;
+    state.title_len = 0u64;
+    state.rvz_raw_len = 0u64;
+    state.rvz_group_len = 0u64;
+    state.rvz_cached_valid = false;
+    state.rvz_cached_file_off = 0u64;
+    state.rvz_cached_chunk_size = 0u64;
+    state.rvz_stage = 0u32;
+    state.anim_tick = 0u64;
+    state.frames_run = 0u64;
+    state.total_cycles = 0u64;
+    state.dvd_reads = 0u64;
+    state.dvd_bytes = 0u64;
+    state.dvd_led_hold = 0u32;
+    state.xfb_has_image = false;
+    state.fault_caught = false;
+    state.error_code = 0u32;
+    state.pad_buttons = 0u32;
+    state.pad_stick_x = 128u8;
+    state.pad_stick_y = 128u8;
+    state.pad_c_x = 128u8;
+    state.pad_c_y = 128u8;
+    state.pad_trig_l = 0u8;
+    state.pad_trig_r = 0u8;
+    state.key_mask = 0u32;
+    render_standby_crt(state, @mutable bufs.crt_bgr555[..], true, false);
+}
+
+// --- Compact 5x7 Pixel Font & Retro Broadcast CRT Renderer (`reaches none`) ---
+
+machine glyph_row_bits(
+    ch: u8,
+    row: u32
+) -> u8
+    reaches none
+{
+    let upper: u8 = match ch >= 97u8 && ch <= 122u8 {
+        true -> ch -| 32u8,
+        false -> ch
+    };
+    transition upper {
+        48u8 -> pick7(row, 0x0Eu8, 0x11u8, 0x13u8, 0x15u8, 0x19u8, 0x11u8, 0x0Eu8), // 0
+        49u8 -> pick7(row, 0x04u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8), // 1
+        50u8 -> pick7(row, 0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x1Fu8), // 2
+        51u8 -> pick7(row, 0x1Fu8, 0x02u8, 0x04u8, 0x02u8, 0x01u8, 0x11u8, 0x0Eu8), // 3
+        52u8 -> pick7(row, 0x02u8, 0x06u8, 0x0Au8, 0x12u8, 0x1Fu8, 0x02u8, 0x02u8), // 4
+        53u8 -> pick7(row, 0x1Fu8, 0x10u8, 0x1Eu8, 0x01u8, 0x01u8, 0x11u8, 0x0Eu8), // 5
+        54u8 -> pick7(row, 0x06u8, 0x08u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x0Eu8), // 6
+        55u8 -> pick7(row, 0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8), // 7
+        56u8 -> pick7(row, 0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8), // 8
+        57u8 -> pick7(row, 0x0Eu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x02u8, 0x0Cu8), // 9
+        65u8 -> pick7(row, 0x0Eu8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8), // A
+        66u8 -> pick7(row, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8), // B
+        67u8 -> pick7(row, 0x0Eu8, 0x11u8, 0x10u8, 0x10u8, 0x10u8, 0x11u8, 0x0Eu8), // C
+        68u8 -> pick7(row, 0x1Cu8, 0x12u8, 0x11u8, 0x11u8, 0x11u8, 0x12u8, 0x1Cu8), // D
+        69u8 -> pick7(row, 0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x1Fu8), // E
+        70u8 -> pick7(row, 0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8), // F
+        71u8 -> pick7(row, 0x0Eu8, 0x11u8, 0x10u8, 0x17u8, 0x11u8, 0x11u8, 0x0Fu8), // G
+        72u8 -> pick7(row, 0x11u8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8), // H
+        73u8 -> pick7(row, 0x0Eu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8), // I
+        74u8 -> pick7(row, 0x07u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x12u8, 0x0Cu8), // J
+        75u8 -> pick7(row, 0x11u8, 0x12u8, 0x14u8, 0x18u8, 0x14u8, 0x12u8, 0x11u8), // K
+        76u8 -> pick7(row, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x1Fu8), // L
+        77u8 -> pick7(row, 0x11u8, 0x1Bu8, 0x15u8, 0x15u8, 0x11u8, 0x11u8, 0x11u8), // M
+        78u8 -> pick7(row, 0x11u8, 0x19u8, 0x15u8, 0x13u8, 0x11u8, 0x11u8, 0x11u8), // N
+        79u8 -> pick7(row, 0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8), // O
+        80u8 -> pick7(row, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8), // P
+        81u8 -> pick7(row, 0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x12u8, 0x0Du8), // Q
+        82u8 -> pick7(row, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x14u8, 0x12u8, 0x11u8), // R
+        83u8 -> pick7(row, 0x0Fu8, 0x10u8, 0x10u8, 0x0Eu8, 0x01u8, 0x01u8, 0x1Eu8), // S
+        84u8 -> pick7(row, 0x1Fu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8), // T
+        85u8 -> pick7(row, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8), // U
+        86u8 -> pick7(row, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8), // V
+        87u8 -> pick7(row, 0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x15u8, 0x1Bu8, 0x11u8), // W
+        88u8 -> pick7(row, 0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8, 0x11u8), // X
+        89u8 -> pick7(row, 0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x04u8, 0x04u8, 0x04u8), // Y
+        90u8 -> pick7(row, 0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x1Fu8), // Z
+        45u8 -> pick7(row, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8, 0x00u8), // -
+        46u8 -> pick7(row, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x0Cu8), // .
+        47u8 -> pick7(row, 0x01u8, 0x02u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x10u8), // /
+        58u8 -> pick7(row, 0x00u8, 0x0Cu8, 0x0Cu8, 0x00u8, 0x0Cu8, 0x0Cu8, 0x00u8), // :
+        61u8 -> pick7(row, 0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8), // =
+        33u8 -> pick7(row, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8), // !
+        _ -> 0u8
+    }
+
+    machine pick7(
+        row: u32,
+        r0: u8,
+        r1: u8,
+        r2: u8,
+        r3: u8,
+        r4: u8,
+        r5: u8,
+        r6: u8
+    ) -> u8
+        reaches none
+    {
+        transition row {
+            0u32 -> r0,
+            1u32 -> r1,
+            2u32 -> r2,
+            3u32 -> r3,
+            4u32 -> r4,
+            5u32 -> r5,
+            6u32 -> r6,
+            _ -> 0u8
+        }
+    }
+}
+
+machine draw_crt_pixel(
+    fb: @mutable [u16],
+    x: u32,
+    y: u32,
+    color: u16
+)
+    reaches none
+{
+    let idx: u64 = ((y as u64) *| 320u64) +| (x as u64);
+    match x < 320u32 && y < 240u32 && idx < fb.length {
+        true -> {
+            fb[idx] = color;
+        },
+        false -> {}
+    };
+}
+
+machine draw_crt_rect(
+    fb: @mutable [u16],
+    x0: u32,
+    y0: u32,
+    width: u32,
+    height: u32,
+    color: u16
+)
+    reaches none
+{
+    let y_end: u32 = match (y0 +| height) <= 240u32 {
+        true -> y0 +| height,
+        false -> 240u32
+    };
+    let x_end: u32 = match (x0 +| width) <= 320u32 {
+        true -> x0 +| width,
+        false -> 320u32
+    };
+    rect_rows(fb, x0, x_end, y0, y_end, color)
+
+    machine rect_rows(
+        fb: @mutable [u16],
+        x0: u32,
+        x_end: u32,
+        y: u32,
+        y_end: u32,
+        color: u16
+    )
+        terminates by y_end -| y
+        reaches none
+    {
+        transition y < y_end {
+            false -> {},
+            true -> rect_row_step(fb, x0, x_end, y, y_end, color)
+        }
+    }
+
+    machine rect_row_step(
+        fb: @mutable [u16],
+        x0: u32,
+        x_end: u32,
+        y: u32,
+        y_end: u32,
+        color: u16
+    )
+        requires y < y_end
+        terminates by y_end - y
+        reaches none
+    {
+        rect_cols(fb, x0, x_end, y, color);
+        rect_rows(fb, x0, x_end, y + 1u32, y_end, color);
+    }
+
+    machine rect_cols(
+        fb: @mutable [u16],
+        x: u32,
+        x_end: u32,
+        y: u32,
+        color: u16
+    )
+        terminates by x_end -| x
+        reaches none
+    {
+        transition x < x_end {
+            false -> {},
+            true -> rect_col_step(fb, x, x_end, y, color)
+        }
+    }
+
+    machine rect_col_step(
+        fb: @mutable [u16],
+        x: u32,
+        x_end: u32,
+        y: u32,
+        color: u16
+    )
+        requires x < x_end
+        terminates by x_end - x
+        reaches none
+    {
+        draw_crt_pixel(fb, x, y, color);
+        rect_cols(fb, x + 1u32, x_end, y, color);
+    }
+}
+
+machine draw_crt_text(
+    fb: @mutable [u16],
+    start_x: u32,
+    start_y: u32,
+    text: @[u8],
+    scale: u32,
+    color: u16
+)
+    reaches none
+{
+    let safe_scale: u32 = match scale == 0u32 {
+        true -> 1u32,
+        false -> scale
+    };
+    let step_x: u32 = 6u32 *| safe_scale;
+    char_loop(fb, start_x, start_y, text, safe_scale, step_x, color, 0u64)
+
+    machine char_loop(
+        fb: @mutable [u16],
+        cur_x: u32,
+        start_y: u32,
+        text: @[u8],
+        scale: u32,
+        step_x: u32,
+        color: u16,
+        char_index: u64
+    )
+        requires char_index <= text.length
+        terminates by text.length - char_index
+        reaches none
+    {
+        transition char_index < text.length {
+            false -> {},
+            true -> draw_one_char(fb, cur_x, start_y, text, scale, step_x, color, char_index)
+        }
+    }
+
+    machine draw_one_char(
+        fb: @mutable [u16],
+        cur_x: u32,
+        start_y: u32,
+        text: @[u8],
+        scale: u32,
+        step_x: u32,
+        color: u16,
+        char_index: u64
+    )
+        requires char_index < text.length
+        terminates by text.length - char_index
+        reaches none
+    {
+        let ch: u8 = text[char_index];
+        draw_glyph_rows(fb, cur_x, start_y, ch, scale, color, 0u32);
+        char_loop(fb, cur_x +| step_x, start_y, text, scale, step_x, color, char_index + 1u64);
+    }
+
+    machine draw_glyph_rows(
+        fb: @mutable [u16],
+        cur_x: u32,
+        start_y: u32,
+        ch: u8,
+        scale: u32,
+        color: u16,
+        row: u32
+    )
+        requires row <= 7u32
+        terminates by 7u32 - row
+        reaches none
+    {
+        transition row < 7u32 {
+            false -> {},
+            true -> draw_glyph_row(fb, cur_x, start_y, ch, scale, color, row)
+        }
+    }
+
+    machine draw_glyph_row(
+        fb: @mutable [u16],
+        cur_x: u32,
+        start_y: u32,
+        ch: u8,
+        scale: u32,
+        color: u16,
+        row: u32
+    )
+        requires row < 7u32
+        terminates by 7u32 - row
+        reaches none
+    {
+        let bits: u8 = glyph_row_bits(ch, row);
+        draw_glyph_cols(fb, cur_x, start_y +| (row *| scale), bits, scale, color, 0u32);
+        draw_glyph_rows(fb, cur_x, start_y, ch, scale, color, row + 1u32);
+    }
+
+    machine draw_glyph_cols(
+        fb: @mutable [u16],
+        cur_x: u32,
+        py: u32,
+        bits: u8,
+        scale: u32,
+        color: u16,
+        col: u32
+    )
+        requires col <= 5u32
+        terminates by 5u32 - col
+        reaches none
+    {
+        transition col < 5u32 {
+            false -> {},
+            true -> draw_glyph_bit(fb, cur_x, py, bits, scale, color, col)
+        }
+    }
+
+    machine draw_glyph_bit(
+        fb: @mutable [u16],
+        cur_x: u32,
+        py: u32,
+        bits: u8,
+        scale: u32,
+        color: u16,
+        col: u32
+    )
+        requires col < 5u32
+        terminates by 5u32 - col
+        reaches none
+    {
+        let shift: u8 = (4u32 - col) as u8;
+        let bit_on: bool8 = ((bits >> shift) & 1u8) != 0u8;
+        match bit_on {
+            true -> draw_crt_rect(fb, cur_x +| (col *| scale), py, scale, scale, color),
+            false -> {}
+        };
+        draw_glyph_cols(fb, cur_x, py, bits, scale, color, col + 1u32);
+    }
+}
+
+machine append_hex_u32(
+    buf: @mutable [u8],
+    offset: u64,
+    value: u32
+) -> u64
+    requires offset <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    hex_step(buf, offset, value, 0u32)
+
+    machine hex_step(
+        buf: @mutable [u8],
+        offset: u64,
+        value: u32,
+        nibble_index: u32
+    ) -> u64
+        requires offset <= buf.length && nibble_index <= 8u32
+        ensures result <= buf.length
+        terminates by 8u32 - nibble_index
+        reaches none
+    {
+        transition nibble_index < 8u32 {
+            false -> offset,
+            true -> emit_nibble(buf, offset, value, nibble_index)
+        }
+    }
+
+    machine emit_nibble(
+        buf: @mutable [u8],
+        offset: u64,
+        value: u32,
+        nibble_index: u32
+    ) -> u64
+        requires offset <= buf.length && nibble_index < 8u32
+        ensures result <= buf.length
+        terminates by 8u32 - nibble_index
+        reaches none
+    {
+        let shift: u32 = (7u32 - nibble_index) *% 4u32;
+        let nib: u8 = ((value >> shift) & 0x0Fu32) as u8;
+        let ch: u8 = match nib < 10u8 {
+            true -> 48u8 +| nib,
+            false -> 55u8 +| nib
+        };
+        let next_off: u64 = match offset < buf.length {
+            true -> {
+                buf[offset] = ch;
+                offset + 1u64
+            },
+            false -> offset
+        };
+        hex_step(buf, next_off, value, nibble_index + 1u32)
+    }
+}
+
+// Render the animated Starlet DOL-001 Indigo BIOS / NTSC Broadcast Standby Screen
+// right onto the 3D CRT glass when powered on with no disc loaded yet.
+public machine render_standby_crt(
+    state: @GcEmuState,
+    fb: @mutable [u16],
+    powered_on: bool8,
+    lid_open: bool8
+)
+    reaches none
+{
+    let tick_u32: u32 = (state.anim_tick & 0xFFFF_FFFFu64) as u32;
+    let bg_dark: u16 = pack_bgr555(16u32, 14u32, 34u32);
+    let bg_horizon: u16 = pack_bgr555(28u32, 22u32, 62u32);
+    let grid_col: u16 = pack_bgr555(78u32, 62u32, 152u32);
+    let cube_hi: u16 = pack_bgr555(142u32, 122u32, 245u32);
+    let cube_mid: u16 = pack_bgr555(94u32, 74u32, 190u32);
+    let cube_dk: u16 = pack_bgr555(56u32, 42u32, 128u32);
+    let text_white: u16 = pack_bgr555(242u32, 246u32, 255u32);
+    let text_cyan: u16 = pack_bgr555(104u32, 238u32, 220u32);
+    let text_muted: u16 = pack_bgr555(165u32, 174u32, 212u32);
+    let warn_amber: u16 = pack_bgr555(255u32, 178u32, 56u32);
+
+    match !powered_on {
+        true -> draw_crt_rect(fb, 0u32, 0u32, 320u32, 240u32, 0u16),
+        false -> {
+            // Deep indigo-violet GameCube BIOS backdrop.
+            draw_crt_rect(fb, 0u32, 0u32, 320u32, 154u32, bg_dark);
+            draw_crt_rect(fb, 0u32, 154u32, 320u32, 86u32, bg_horizon);
+
+            // Top SMPTE 7-bar NTSC broadcast calibration header (10 px high).
+            draw_crt_rect(fb, 0u32, 0u32, 46u32, 10u32, pack_bgr555(210u32, 210u32, 210u32));
+            draw_crt_rect(fb, 46u32, 0u32, 46u32, 10u32, pack_bgr555(212u32, 198u32, 36u32));
+            draw_crt_rect(fb, 92u32, 0u32, 46u32, 10u32, pack_bgr555(36u32, 204u32, 212u32));
+            draw_crt_rect(fb, 138u32, 0u32, 46u32, 10u32, pack_bgr555(40u32, 198u32, 68u32));
+            draw_crt_rect(fb, 184u32, 0u32, 46u32, 10u32, pack_bgr555(198u32, 44u32, 196u32));
+            draw_crt_rect(fb, 230u32, 0u32, 45u32, 10u32, pack_bgr555(204u32, 42u32, 44u32));
+            draw_crt_rect(fb, 275u32, 0u32, 45u32, 10u32, pack_bgr555(44u32, 58u32, 210u32));
+
+            // Animated horizontal scan/horizon grid on lower half.
+            let scroll: u32 = (tick_u32 / 2u32) % 14u32;
+            draw_grid_lines(fb, scroll, grid_col, 0u32);
+
+            // Stylized Indigo Cube emblem centered above title.
+            let bob: u32 = match ((tick_u32 / 8u32) % 8u32) < 4u32 {
+                true -> (tick_u32 / 8u32) % 4u32,
+                false -> 3u32 -| ((tick_u32 / 8u32) % 4u32)
+            };
+            let cy: u32 = 28u32 +| bob;
+            draw_crt_rect(fb, 138u32, cy, 44u32, 14u32, cube_hi);
+            draw_crt_rect(fb, 138u32, cy +| 14u32, 22u32, 28u32, cube_mid);
+            draw_crt_rect(fb, 160u32, cy +| 14u32, 22u32, 28u32, cube_dk);
+            draw_crt_rect(fb, 150u32, cy +| 16u32, 20u32, 14u32, bg_dark);
+            draw_crt_rect(fb, 154u32, cy +| 19u32, 12u32, 8u32, text_cyan);
+
+            // Crisp retro broadcast typography.
+            draw_crt_text(fb, 70u32, 84u32, "NOSTALGIA DOL-001", 2u32, text_white);
+            draw_crt_text(fb, 66u32, 108u32, "GEKKO 486MHZ / FLIPPER 162MHZ", 1u32, text_muted);
+            draw_crt_rect(fb, 26u32, 126u32, 268u32, 24u32, pack_bgr555(24u32, 34u32, 64u32));
+            draw_crt_text(fb, 46u32, 134u32, "DROP .ISO .GCM .RVZ .DOL TO PLAY", 1u32, text_cyan);
+
+            match lid_open {
+                true -> {
+                    draw_crt_rect(fb, 68u32, 168u32, 184u32, 22u32, pack_bgr555(74u32, 42u32, 14u32));
+                    draw_crt_text(fb, 94u32, 175u32, "DISC COVER OPEN", 1u32, warn_amber);
+                },
+                false -> {
+                    draw_crt_text(fb, 54u32, 174u32, "T: TV ZOOM   WASD/ARROWS + Z/X/ENTER", 1u32, text_muted);
+                }
+            };
+            draw_crt_text(fb, 72u32, 212u32, "AV MULTI-OUT  NTSC 480I READY", 1u32, text_muted);
+        }
+    };
+
+    machine draw_grid_lines(
+        fb: @mutable [u16],
+        scroll: u32,
+        color: u16,
+        line_index: u32
+    )
+        requires line_index <= 6u32
+        terminates by 6u32 - line_index
+        reaches none
+    {
+        transition line_index < 6u32 {
+            false -> {},
+            true -> draw_one_line(fb, scroll, color, line_index)
+        }
+    }
+
+    machine draw_one_line(
+        fb: @mutable [u16],
+        scroll: u32,
+        color: u16,
+        line_index: u32
+    )
+        requires line_index < 6u32
+        terminates by 6u32 - line_index
+        reaches none
+    {
+        let y: u32 = 156u32 +| (line_index *| 14u32) +| scroll;
+        match y < 238u32 {
+            true -> draw_crt_rect(fb, 0u32, y, 320u32, 1u32, color),
+            false -> {}
+        };
+        draw_grid_lines(fb, scroll, color, line_index + 1u32);
+    }
+}
+
+// Render a live boot/loading or hardware-fault broadcast HUD on the CRT while
+// a retail disc is executing early BS2/OSInit/DVDRead before its first XFB frame.
+machine render_boot_telemetry_crt(
+    state: @GcEmuState,
+    console: @|gc_console|::GameCubeConsole,
+    fb: @mutable [u16],
+    lid_open: bool8
+)
+    reaches none
+{
+    let bg_col: u16 = match state.fault_caught {
+        true -> pack_bgr555(54u32, 12u32, 18u32),
+        false -> pack_bgr555(16u32, 18u32, 38u32)
+    };
+    let bar_col: u16 = match state.fault_caught {
+        true -> pack_bgr555(235u32, 72u32, 72u32),
+        false -> pack_bgr555(104u32, 238u32, 220u32)
+    };
+    let text_white: u16 = pack_bgr555(242u32, 246u32, 255u32);
+    let text_muted: u16 = pack_bgr555(168u32, 180u32, 214u32);
+
+    draw_crt_rect(fb, 0u32, 0u32, 320u32, 240u32, bg_col);
+    draw_crt_rect(fb, 18u32, 22u32, 284u32, 3u32, bar_col);
+    match state.fault_caught {
+        true -> draw_crt_text(fb, 26u32, 34u32, "GUEST HARDWARE FAULT CAUGHT", 1u32, bar_col),
+        false ->
+            match state.boot_phase == PHASE_RUNNING {
+                true -> draw_crt_text(fb, 26u32, 34u32, "BOOTING GAMECUBE SILICON...", 1u32, bar_col),
+                false -> draw_crt_text(fb, 26u32, 34u32, "STREAMING OPTICAL DISC...", 1u32, bar_col)
+            }
+    };
+
+    let safe_tlen: u64 = min_u64(state.title_len, 36u64);
+    match safe_tlen > 0u64 {
+        true -> draw_crt_text(fb, 26u32, 58u32, @state.title[0..safe_tlen], 1u32, text_white),
+        false -> draw_crt_text(fb, 26u32, 58u32, "STANDALONE DOL EXECUTABLE", 1u32, text_white)
+    };
+
+    // Format live PC=0x........
+    mutable pc_line: [u8; 16];
+    pc_line[0u64] = 80u8; // P
+    pc_line[1u64] = 67u8; // C
+    pc_line[2u64] = 61u8; // =
+    pc_line[3u64] = 48u8; // 0
+    pc_line[4u64] = 88u8; // X
+    let pc_end: u64 = append_hex_u32(@mutable pc_line[..], 5u64, console.cpu.pc);
+    draw_crt_text(fb, 26u32, 86u32, @pc_line[0..pc_end], 2u32, text_white);
+
+    // Animated activity bar showing live Gekko stepping & DVD reads.
+    let bar_x: u32 = 26u32 +| ((((state.anim_tick *| 5u64) % 210u64)) as u32);
+    draw_crt_rect(fb, 26u32, 126u32, 268u32, 10u32, pack_bgr555(34u32, 40u32, 72u32));
+    draw_crt_rect(fb, bar_x, 127u32, 58u32, 8u32, bar_col);
+
+    match lid_open {
+        true -> draw_crt_text(fb, 26u32, 156u32, "WARNING: DISC COVER OPEN", 1u32, pack_bgr555(255u32, 180u32, 56u32)),
+        false -> draw_crt_text(fb, 26u32, 156u32, "WAITING FOR FLIPPER VI / GX XFB", 1u32, text_muted)
+    };
+    draw_crt_text(fb, 26u32, 198u32, "NOSTALGIA GEKKO TIER-1 + FLIPPER DI", 1u32, text_muted);
+}
+
+// --- VI YUYV 4:2:2 XFB & GX EFB Scanout -> 320x240 BGR555 CRT Buffer (`reaches none`) ---
+
+machine scanout_mem1_vi_xfb_to_bgr555(
+    mem1: @[u8],
+    vi: @|flipper_vi_ai|::ViState,
+    crt_bgr555: @mutable [u16]
+) -> bool8
+    reaches none
+{
+    let tfbl_enabled: bool8 = (vi.tfbl & 0x1000_0000u32) != 0u32;
+    let raw_addr: u32 = vi.tfbl & 0x01FF_FFE0u32;
+    let addr_u64: u64 = raw_addr as u64;
+    let valid_addr: bool8 = tfbl_enabled && (raw_addr >= 0x0000_4000u32) && (addr_u64 < mem1.length);
+    transition !valid_addr {
+        true -> false,
+        false -> decode_xfb(mem1, vi, addr_u64, crt_bgr555)
+    }
+
+    machine decode_xfb(
+        mem1: @[u8],
+        vi: @|flipper_vi_ai|::ViState,
+        addr_u64: u64,
+        crt_bgr555: @mutable [u16]
+    ) -> bool8
+        requires addr_u64 < mem1.length
+        reaches none
+    {
+        let width_reg: u32 = vi.extra_regs[0x24u64] as u32;
+        let stride_words: u64 = (width_reg & 0xFFu32) as u64;
+        let std_words: u64 = ((width_reg >> 8u32) & 0xFFu32) as u64;
+        let row_stride_bytes: u64 = match stride_words >= 4u64 && stride_words <= 128u64 {
+            true -> stride_words * 32u64,
+            false -> 1280u64
+        };
+        let src_pairs: u64 = match std_words >= 4u64 && std_words <= 45u64 {
+            true -> std_words * 8u64,
+            false -> 320u64
+        };
+        let vtr_lines: u64 = ((vi.vtr >> 4u16) & 0x03FFu16) as u64;
+        let src_height: u64 = match vtr_lines >= 60u64 && vtr_lines <= 576u64 {
+            true -> vtr_lines,
+            false -> 480u64
+        };
+        let row_bytes_needed: u64 = src_pairs * 4u64;
+        let avail: u64 = mem1.length - addr_u64;
+        let total_needed: u64 = ((src_height - 1u64) * row_stride_bytes) + row_bytes_needed;
+        let fits: bool8 = (crt_bgr555.length >= CRT_PIXELS) && (total_needed <= avail);
+        transition !fits {
+            true -> false,
+            false -> scan_rows(@mem1[addr_u64..], src_pairs, src_height, row_stride_bytes, crt_bgr555, 0u64, 0u64)
+        }
+    }
+
+    machine scan_rows(
+        xfb: @[u8],
+        src_pairs: u64,
+        src_height: u64,
+        row_stride_bytes: u64,
+        crt_bgr555: @mutable [u16],
+        dst_y: u64,
+        non_black_pixels: u64
+    ) -> bool8
+        requires crt_bgr555.length >= CRT_PIXELS
+            && src_pairs >= 8u64
+            && src_pairs <= 360u64
+            && src_height >= 60u64
+            && src_height <= 576u64
+            && row_stride_bytes <= 4096u64
+            && dst_y <= 240u64
+        terminates by 240u64 - dst_y
+        reaches none
+    {
+        transition dst_y < 240u64 {
+            false -> non_black_pixels > 64u64,
+            true -> scan_one_row(xfb, src_pairs, src_height, row_stride_bytes, crt_bgr555, dst_y, non_black_pixels)
+        }
+    }
+
+    machine scan_one_row(
+        xfb: @[u8],
+        src_pairs: u64,
+        src_height: u64,
+        row_stride_bytes: u64,
+        crt_bgr555: @mutable [u16],
+        dst_y: u64,
+        non_black_pixels: u64
+    ) -> bool8
+        requires crt_bgr555.length >= CRT_PIXELS
+            && src_pairs >= 8u64
+            && src_pairs <= 360u64
+            && src_height >= 60u64
+            && src_height <= 576u64
+            && row_stride_bytes <= 4096u64
+            && dst_y < 240u64
+        terminates by 240u64 - dst_y
+        reaches none
+    {
+        let raw_src_y: u64 = (dst_y * src_height) / 240u64;
+        let src_y: u64 = match raw_src_y < src_height {
+            true -> raw_src_y,
+            false -> src_height - 1u64
+        };
+        let src_row_off: u64 = src_y * row_stride_bytes;
+        let dst_row_off: u64 = dst_y * 320u64;
+        let next_lit: u64 = scan_cols(xfb, src_row_off, src_pairs, crt_bgr555, dst_row_off, 0u64, non_black_pixels);
+        scan_rows(xfb, src_pairs, src_height, row_stride_bytes, crt_bgr555, dst_y + 1u64, next_lit)
+    }
+
+    machine scan_cols(
+        xfb: @[u8],
+        src_row_off: u64,
+        src_pairs: u64,
+        crt_bgr555: @mutable [u16],
+        dst_row_off: u64,
+        dst_x: u64,
+        non_black_pixels: u64
+    ) -> u64
+        requires crt_bgr555.length >= CRT_PIXELS && dst_row_off <= 76_480u64 && src_pairs >= 8u64 && src_pairs <= 360u64 && dst_x <= 320u64
+        terminates by 320u64 - dst_x
+        reaches none
+    {
+        transition dst_x < 320u64 {
+            false -> non_black_pixels,
+            true -> decode_pixel(xfb, src_row_off, src_pairs, crt_bgr555, dst_row_off, dst_x, non_black_pixels)
+        }
+    }
+
+    machine decode_pixel(
+        xfb: @[u8],
+        src_row_off: u64,
+        src_pairs: u64,
+        crt_bgr555: @mutable [u16],
+        dst_row_off: u64,
+        dst_x: u64,
+        non_black_pixels: u64
+    ) -> u64
+        requires crt_bgr555.length >= CRT_PIXELS && dst_row_off <= 76_480u64 && src_pairs >= 8u64 && src_pairs <= 360u64 && dst_x < 320u64
+        terminates by 320u64 - dst_x
+        reaches none
+    {
+        let raw_pair: u64 = (dst_x * src_pairs) / 320u64;
+        let src_pair: u64 = match raw_pair < src_pairs {
+            true -> raw_pair,
+            false -> src_pairs - 1u64
+        };
+        let pair_off: u64 = src_row_off +| (src_pair * 4u64);
+        let pair_ok: bool8 = (xfb.length >= 4u64) && (pair_off <= xfb.length - 4u64);
+        let pix16: u16 = match !pair_ok {
+            true -> 0u16,
+            false -> decode_yuyv_to_bgr555(xfb, pair_off)
+        };
+        crt_bgr555[dst_row_off + dst_x] = pix16;
+        let next_lit: u64 = match pix16 != 0u16 {
+            true -> non_black_pixels +| 1u64,
+            false -> non_black_pixels
+        };
+        scan_cols(xfb, src_row_off, src_pairs, crt_bgr555, dst_row_off, dst_x + 1u64, next_lit)
+    }
+
+    machine decode_yuyv_to_bgr555(
+        xfb: @[u8],
+        pair_off: u64
+    ) -> u16
+        requires xfb.length >= 4u64 && pair_off <= xfb.length - 4u64
+        reaches none
+    {
+        let y0: u8 = xfb[pair_off];
+        let cb: u8 = xfb[pair_off + 1u64];
+        let y1: u8 = xfb[pair_off + 2u64];
+        let cr: u8 = xfb[pair_off + 3u64];
+        let rgb_pair: |flipper_vi_ai|::Rgb888Pair = |flipper_vi_ai|::decode_xfb_yuyv_pair(y0, cb, y1, cr);
+        let avg_r: u32 = ((rgb_pair.left.red as u32) +% (rgb_pair.right.red as u32)) >> 1u32;
+        let avg_g: u32 = ((rgb_pair.left.green as u32) +% (rgb_pair.right.green as u32)) >> 1u32;
+        let avg_b: u32 = ((rgb_pair.left.blue as u32) +% (rgb_pair.right.blue as u32)) >> 1u32;
+        pack_bgr555(avg_r, avg_g, avg_b)
+    }
+}
+
+machine convert_rgbx_to_crt_bgr555(
+    src_rgbx: @[u32],
+    dst_bgr555: @mutable [u16]
+) -> bool8
+    reaches none
+{
+    let count: u64 = min_u64(CRT_PIXELS, min_u64(src_rgbx.length, dst_bgr555.length));
+    convert_step(src_rgbx, dst_bgr555, 0u64, count, 0u64)
+
+    machine convert_step(
+        src_rgbx: @[u32],
+        dst_bgr555: @mutable [u16],
+        index: u64,
+        count: u64,
+        lit_count: u64
+    ) -> bool8
+        requires count <= src_rgbx.length && count <= dst_bgr555.length && index <= count
+        terminates by count - index
+        reaches none
+    {
+        transition index < count {
+            false -> lit_count > 64u64,
+            true -> convert_one(src_rgbx, dst_bgr555, index, count, lit_count)
+        }
+    }
+
+    machine convert_one(
+        src_rgbx: @[u32],
+        dst_bgr555: @mutable [u16],
+        index: u64,
+        count: u64,
+        lit_count: u64
+    ) -> bool8
+        requires count <= src_rgbx.length && count <= dst_bgr555.length && index < count
+        terminates by count - index
+        reaches none
+    {
+        let pix16: u16 = rgbx_to_bgr555(src_rgbx[index]);
+        dst_bgr555[index] = pix16;
+        let next_lit: u64 = match pix16 != 0u16 {
+            true -> lit_count +| 1u64,
+            false -> lit_count
+        };
+        convert_step(src_rgbx, dst_bgr555, index + 1u64, count, next_lit)
+    }
+}
+
+// --- Direct `.dol` (or Small `.gcm`/`.iso`) Loader via Standard `rom_buf` ---
+
+machine reset_emu_for_boot(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers
+)
+    reaches none
+{
+    // On first disc drop, Wasm32 memory.grow() already zeroed all 24 MiB of MEM1 (0.0 ms!).
+    // On subsequent disc swaps, clear MEM1 using fast 4 KiB memory.copy blocks (or host memset).
+    match state.mem1_dirty {
+        true -> zero_slice_fast(@mutable bufs.mem1[..], GC_MEM1_BYTES),
+        false -> {}
+    };
+    state.mem1_dirty = true;
+    |ppc_cache|::reset_ppc_execution_cache(@mutable bufs.ppc_cache);
+    clear_tier2_slots(state);
+    state.tier2_pending = false;
+    state.tier2_needs_compile = false;
+    state.tier2_skip_once = false;
+    state.tier2_seen_flushes = bufs.ppc_cache.cache_flushes;
+    state.tier2_seen_smc = bufs.ppc_cache.smc_invalidations;
+    state.tier2_seen_lifted = 0xFFFF_FFFF_FFFF_FFFFu64;
+    state.tier2_seen_mi_sig = 0xFFFF_FFFF_FFFF_FFFFu64;
+    state.tier2_has_read_guard = false;
+    state.tier2_dispatches = 0u64;
+    state.tier2_cycles = 0u64;
+    state.frames_run = 0u64;
+    state.total_cycles = 0u64;
+    state.dvd_reads = 0u64;
+    state.dvd_bytes = 0u64;
+    state.dvd_led_hold = 24u32;
+    state.xfb_has_image = false;
+    state.fault_caught = false;
+    state.error_code = 0u32;
+    state.req_pending = false;
+}
+
+public machine mark_mem1_prezeroed(
+    state: @mutable GcEmuState
+)
+    reaches none
+{
+    state.mem1_dirty = false;
+}
+
+public machine set_host_burst_mode(
+    state: @mutable GcEmuState,
+    enabled: bool8
+)
+    reaches none
+{
+    state.host_burst_mode = enabled;
+}
+
+public machine current_pc(
+    bufs: @GcEmuBuffers
+) -> u32
+    reaches none
+{
+    bufs.console.cpu.pc
+}
+
+machine store_title_from_disc_header(
+    state: @mutable GcEmuState,
+    header: @|dol_loader|::GcDiscHeader
+)
+    reaches none
+{
+    _ = copy_bytes_safe(@header.game_id[..], 0u64, @mutable state.game_id[..], 0u64, 6u64);
+    let safe_len: u64 = min_u64(header.title_length, 64u64);
+    state.title_len = copy_bytes_safe(@header.title[..], 0u64, @mutable state.title[..], 0u64, safe_len);
+}
+
+machine seed_standalone_dol_bs2(
+    mem1: @mutable [u8]
+)
+    reaches none
+{
+    mutable fake_hdr: |dol_loader|::GcDiscHeader = |dol_loader|::GcDiscHeader {
+        game_id: [0x47u8, 0x44u8, 0x4Fu8, 0x45u8, 0x30u8, 0x31u8], // GDOE01 (NTSC)
+        magic: |dol_loader|::GC_DISC_MAGIC,
+        ..
+    };
+    |dol_loader|::seed_bs2_low_memory(mem1, @fake_hdr);
+}
+
+public machine load_direct_rom(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    byte_length: u64
+) -> bool8
+    reaches none
+{
+    let safe_len: u64 = min_u64(byte_length, ROM_STAGING_CAP);
+    let ok: bool8 = match safe_len >= |dol_loader|::DOL_HEADER_SIZE {
+        false -> {
+            state.boot_phase = PHASE_ERROR;
+            state.error_code = 1u32;
+            false
+        },
+        true -> load_dol_bytes(state, bufs, safe_len)
+    };
+    ok
+
+    machine load_dol_bytes(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    ) -> bool8
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        reset_emu_for_boot(state, bufs);
+        seed_standalone_dol_bs2(@mutable bufs.mem1[..]);
+        let outcome: |dol_loader|::DolLoadOutcome = |dol_loader|::load_dol_into_mem1(@mutable bufs.console, @mutable bufs.mem1[..], @bufs.rom_buf[0..safe_len]);
+        let loaded: bool8 = match outcome {
+            |dol_loader|::DolLoadOutcome::Loaded { .. } -> {
+                state.media_kind = MEDIA_DOL;
+                state.boot_phase = PHASE_RUNNING;
+                state.title_len = copy_bytes_safe("GAME.DOL (DIRECT)", 0u64, @mutable state.title[..], 0u64, 17u64);
+                _ = copy_bytes_safe("GDOE01", 0u64, @mutable state.game_id[..], 0u64, 6u64);
+                true
+            },
+            _ -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 2u32;
+                false
+            }
+        };
+        loaded
+    }
+}
+
+// --- Unified Streamed Disc Loader (`.iso`, `.gcm`, `.rvz` up to 1.46+ GB) ---
+
+machine post_host_read(
+    state: @mutable GcEmuState,
+    file_offset: u64,
+    byte_length: u64
+)
+    reaches none
+{
+    let clamped: u64 = min_u64(byte_length, ROM_STAGING_CAP);
+    state.req_pending = true;
+    state.req_file_offset = file_offset;
+    state.req_byte_length = clamped as u32;
+    state.dvd_led_hold = 12u32;
+}
+
+public machine begin_streamed_disc(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    file_size: u64
+)
+    reaches none
+{
+    reset_emu_for_boot(state, bufs);
+    state.stream_file_size = file_size;
+    state.rvz_cached_valid = false;
+    state.has_bi2 = false;
+    state.media_kind = MEDIA_ISO;
+    state.boot_phase = PHASE_PROBE_HEADER;
+    let probe_len: u64 = min_u64(file_size, 0x2440u64);
+    post_host_read(state, 0u64, probe_len);
+}
+
+// Start or continue a multi-chunk logical read from an opened RVZ container.
+// Uses a clean single-loop tail recursion so total termination is statically proven.
+machine advance_rvz_logical_read(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    step_budget: u32
+)
+    terminates by step_budget
+    reaches none
+{
+    transition step_budget == 0u32 {
+        true -> {},
+        false -> run_one_rvz_step(state, bufs, step_budget)
+    }
+
+    machine run_one_rvz_step(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        step_budget: u32
+    )
+        requires step_budget > 0u32
+        terminates by step_budget
+        reaches none
+    {
+        let keep_going: bool8 = match state.rvz_cur_written >= state.rvz_cur_total {
+            true -> finish_rvz_logical_stage(state, bufs),
+            false -> locate_next_rvz_span(state, bufs)
+        };
+        transition keep_going {
+            false -> {},
+            true -> advance_rvz_logical_read(state, bufs, step_budget - 1u32)
+        }
+    }
+
+    machine locate_next_rvz_span(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        let raw_len: u64 = min_u64(state.rvz_raw_len, RVZ_RAW_CAP);
+        let grp_len: u64 = min_u64(state.rvz_group_len, RVZ_GROUP_CAP);
+        let loc: |rvz|::RvzChunkLocation = |rvz|::rvz_locate_raw_chunk(
+            @state.rvz_file_hdr,
+            @state.rvz_disc_hdr,
+            @bufs.rvz_raw_table[0..raw_len],
+            @bufs.rvz_group_table[0..grp_len],
+            state.rvz_cur_disc_off
+        );
+        let cont: bool8 = match loc {
+            |rvz|::RvzChunkLocation::OutOfRange -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 30u32;
+                state.req_pending = false;
+                false
+            },
+            |rvz|::RvzChunkLocation::InDiscHeader { header_offset, available_bytes } -> {
+                let remaining: u64 = state.rvz_cur_total -| state.rvz_cur_written;
+                let take: u64 = min_u64(available_bytes, remaining);
+                copy_disc_hdr_into_target(state, bufs, header_offset, take);
+                state.rvz_cur_disc_off = state.rvz_cur_disc_off +% take;
+                state.rvz_cur_written = state.rvz_cur_written +% take;
+                take > 0u64
+            },
+            |rvz|::RvzChunkLocation::InGroupChunk { group, group_offset_in_data, offset_in_chunk, chunk_decompressed_size, available_bytes } ->
+                handle_rvz_group_span(state, bufs, group, group_offset_in_data, offset_in_chunk, chunk_decompressed_size, available_bytes)
+        };
+        cont
+    }
+
+    machine handle_rvz_group_span(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        group: |rvz|::RvzGroupEntry,
+        group_offset_in_data: u64,
+        offset_in_chunk: u64,
+        chunk_decompressed_size: u64,
+        available_bytes: u64
+    ) -> bool8
+        reaches none
+    {
+        let hit_cache: bool8 = state.rvz_cached_valid && (state.rvz_cached_file_off == group.data_file_offset) && (state.rvz_cached_chunk_size == chunk_decompressed_size);
+        let zero_chunk: bool8 = group.data_size == 0u32;
+        let cont: bool8 = match {
+            hit_cache -> {
+                let remaining: u64 = state.rvz_cur_total -| state.rvz_cur_written;
+                let take: u64 = min_u64(available_bytes, remaining);
+                copy_rvz_chunk_into_target(state, bufs, offset_in_chunk, take);
+                state.rvz_cur_disc_off = state.rvz_cur_disc_off +% take;
+                state.rvz_cur_written = state.rvz_cur_written +% take;
+                take > 0u64
+            },
+            zero_chunk -> {
+                let safe_sz: u64 = min_u64(chunk_decompressed_size, RVZ_CHUNK_CAP);
+                zero_slice_fast(@mutable bufs.rvz_chunk[..], safe_sz);
+                state.rvz_cached_valid = true;
+                state.rvz_cached_file_off = group.data_file_offset;
+                state.rvz_cached_chunk_size = safe_sz;
+                let remaining: u64 = state.rvz_cur_total -| state.rvz_cur_written;
+                let take: u64 = min_u64(available_bytes, remaining);
+                copy_rvz_chunk_into_target(state, bufs, offset_in_chunk, take);
+                state.rvz_cur_disc_off = state.rvz_cur_disc_off +% take;
+                state.rvz_cur_written = state.rvz_cur_written +% take;
+                take > 0u64
+            },
+            _ -> {
+                state.rvz_pending_group = group;
+                state.rvz_pending_group_data_off = group_offset_in_data;
+                state.rvz_pending_off_in_chunk = offset_in_chunk;
+                state.rvz_pending_chunk_size = chunk_decompressed_size;
+                state.rvz_pending_avail = available_bytes;
+                post_host_read(state, group.data_file_offset, group.data_size as u64);
+                false
+            }
+        };
+        cont
+    }
+
+    machine copy_disc_hdr_into_target(
+        state: @GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        src_offset: u64,
+        take: u64
+    )
+        reaches none
+    {
+        match state.rvz_stage {
+            5u32 -> {
+                let dst_off: u64 = state.rvz_cur_mem1_off +% state.rvz_cur_written;
+                _ = copy_bytes_safe(@state.rvz_disc_hdr.disc_header[..], src_offset, @mutable bufs.mem1[..], dst_off, take);
+            },
+            1u32 -> {
+                let dst_off: u64 = 0x0040_0000u64 +% state.rvz_cur_written;
+                _ = copy_bytes_safe(@state.rvz_disc_hdr.disc_header[..], src_offset, @mutable bufs.rom_buf[..], dst_off, take);
+            },
+            _ -> {
+                let dst_off: u64 = 0x0020_0000u64 +% state.rvz_cur_written;
+                _ = copy_bytes_safe(@state.rvz_disc_hdr.disc_header[..], src_offset, @mutable bufs.rom_buf[..], dst_off, take);
+            }
+        };
+    }
+
+    machine copy_rvz_chunk_into_target(
+        state: @GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        src_offset: u64,
+        take: u64
+    )
+        reaches none
+    {
+        match state.rvz_stage {
+            5u32 -> {
+                let dst_off: u64 = state.rvz_cur_mem1_off +% state.rvz_cur_written;
+                _ = copy_bytes_safe(@bufs.rvz_chunk[..], src_offset, @mutable bufs.mem1[..], dst_off, take);
+            },
+            1u32 -> {
+                let dst_off: u64 = 0x0040_0000u64 +% state.rvz_cur_written;
+                _ = copy_bytes_safe(@bufs.rvz_chunk[..], src_offset, @mutable bufs.rom_buf[..], dst_off, take);
+            },
+            _ -> {
+                let dst_off: u64 = 0x0020_0000u64 +% state.rvz_cur_written;
+                _ = copy_bytes_safe(@bufs.rvz_chunk[..], src_offset, @mutable bufs.rom_buf[..], dst_off, take);
+            }
+        };
+    }
+
+    machine finish_rvz_logical_stage(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        state.req_pending = false;
+        let cont: bool8 = match state.rvz_stage {
+            1u32 -> finish_rvz_header_bi2(state, bufs),
+            2u32 -> finish_rvz_dol_header(state, bufs),
+            3u32 -> finish_rvz_dol_image(state, bufs),
+            4u32 -> {
+                finish_rvz_fst(state, bufs);
+                false
+            },
+            5u32 -> {
+                finish_rvz_runtime_dma(state, bufs);
+                false
+            },
+            _ -> false
+        };
+        cont
+    }
+
+    machine finish_rvz_header_bi2(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        let base: u64 = 0x0040_0000u64;
+        let parsed: |dol_loader|::DiscHeaderParseResult = |dol_loader|::parse_disc_header(@bufs.rom_buf[base..(base + 0x0440u64)]);
+        let cont: bool8 = match parsed {
+            |dol_loader|::DiscHeaderParseResult::Ok { header } -> {
+                state.disc_header = header;
+                store_title_from_disc_header(state, @header);
+                _ = copy_bytes_safe(@bufs.rom_buf[..], base + 0x0440u64, @mutable bufs.bi2_staging[..], 0u64, 0x2000u64);
+                state.has_bi2 = true;
+                state.rvz_stage = RVZ_STAGE_DOL_HEADER;
+                state.rvz_cur_disc_off = header.dol_offset as u64;
+                state.rvz_cur_written = 0u64;
+                state.rvz_cur_total = |dol_loader|::DOL_HEADER_SIZE;
+                true
+            },
+            _ -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 31u32;
+                false
+            }
+        };
+        cont
+    }
+
+    machine finish_rvz_dol_header(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        let base: u64 = 0x0020_0000u64;
+        let parsed: |dol_loader|::DolParseResult = |dol_loader|::parse_dol_header(@bufs.rom_buf[base..(base + |dol_loader|::DOL_HEADER_SIZE)]);
+        let cont: bool8 = match parsed {
+            |dol_loader|::DolParseResult::Ok { header } -> {
+                let sz: u64 = min_u64(|dol_loader|::compute_dol_image_size(@header), 0x0060_0000u64);
+                state.dol_size = sz;
+                state.rvz_stage = RVZ_STAGE_DOL_IMAGE;
+                state.rvz_cur_disc_off = state.disc_header.dol_offset as u64;
+                state.rvz_cur_written = 0u64;
+                state.rvz_cur_total = sz;
+                true
+            },
+            _ -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 32u32;
+                false
+            }
+        };
+        cont
+    }
+
+    machine finish_rvz_dol_image(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers
+    ) -> bool8
+        reaches none
+    {
+        let base: u64 = 0x0020_0000u64;
+        let span: u64 = min_u64(state.dol_size, 0x0060_0000u64);
+        let end: u64 = base + span;
+        |dol_loader|::seed_bs2_low_memory(@mutable bufs.mem1[..], @state.disc_header);
+        let outcome: |dol_loader|::DolLoadOutcome = |dol_loader|::load_dol_into_mem1(@mutable bufs.console, @mutable bufs.mem1[..], @bufs.rom_buf[base..end]);
+        let cont: bool8 = match outcome {
+            |dol_loader|::DolLoadOutcome::Loaded { .. } -> {
+                let fst_sz: u64 = min_u64(state.disc_header.fst_size as u64, 0x0060_0000u64);
+                state.fst_size = fst_sz;
+                match fst_sz > 0u64 {
+                    true -> {
+                        state.rvz_stage = RVZ_STAGE_FST;
+                        state.rvz_cur_disc_off = state.disc_header.fst_offset as u64;
+                        state.rvz_cur_written = 0u64;
+                        state.rvz_cur_total = fst_sz;
+                        true
+                    },
+                    false -> {
+                        _ = |dol_loader|::load_bi2_and_fst_into_mem1(@mutable bufs.mem1[..], @state.disc_header, @bufs.bi2_staging[..], @bufs.bi2_staging[0..0]);
+                        state.boot_phase = PHASE_RUNNING;
+                        false
+                    }
+                }
+            },
+            _ -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 33u32;
+                false
+            }
+        };
+        cont
+    }
+
+    machine finish_rvz_fst(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers
+    )
+        reaches none
+    {
+        let base: u64 = 0x0020_0000u64;
+        let span: u64 = min_u64(state.fst_size, 0x0060_0000u64);
+        let end: u64 = base + span;
+        _ = |dol_loader|::load_bi2_and_fst_into_mem1(@mutable bufs.mem1[..], @state.disc_header, @bufs.bi2_staging[..], @bufs.rom_buf[base..end]);
+        state.boot_phase = PHASE_RUNNING;
+    }
+
+    machine finish_rvz_runtime_dma(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers
+    )
+        reaches none
+    {
+        let xfer: u64 = min_u64(state.rvz_cur_total, GC_MEM1_BYTES);
+        |ppc_cache|::invalidate_ppc_mem1_range(@mutable bufs.ppc_cache, state.rvz_cur_mem1_off, xfer);
+        |gc_console|::complete_external_disc_read(@mutable bufs.console, xfer as u32);
+        state.dvd_reads = state.dvd_reads +| 1u64;
+        state.dvd_bytes = state.dvd_bytes +| xfer;
+        state.boot_phase = PHASE_RUNNING;
+    }
+}
+
+// Fulfill the currently pending host `File.slice(req_file_offset, req_byte_length)`
+// copied into `bufs.rom_buf[0..bytes_supplied]`.
+public machine fulfill_host_disc_read(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    bytes_supplied: u64
+)
+    reaches none
+{
+    let safe_len: u64 = min_u64(bytes_supplied, ROM_STAGING_CAP);
+    state.req_pending = false;
+    match state.boot_phase {
+        1u32 -> on_probe_header(state, bufs, safe_len),
+        2u32 -> on_iso_dol_header(state, bufs, safe_len),
+        3u32 -> on_iso_dol_image(state, bufs, safe_len),
+        4u32 -> on_iso_fst(state, bufs, safe_len),
+        5u32 -> on_rvz_raw_table(state, bufs, safe_len),
+        6u32 -> on_rvz_group_table(state, bufs, safe_len),
+        7u32 -> on_rvz_chunk_supplied(state, bufs, safe_len),
+        9u32 -> on_runtime_iso_chunk(state, bufs, safe_len),
+        10u32 -> on_rvz_chunk_supplied(state, bufs, safe_len),
+        _ -> {}
+    };
+
+    machine on_probe_header(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        let magic0: u32 = match safe_len >= 4u64 {
+            true -> |iso|::read_be_u32(@bufs.rom_buf[0..safe_len], 0u64),
+            false -> 0u32
+        };
+        let is_rvz_or_wia: bool8 = (magic0 == |rvz|::RVZ_MAGIC) || (magic0 == |rvz|::WIA_MAGIC);
+        match is_rvz_or_wia {
+            true -> start_rvz_boot(state, bufs, safe_len),
+            false -> start_iso_or_dol_boot(state, bufs, safe_len)
+        };
+    }
+
+    machine start_rvz_boot(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        let h1_res: |rvz|::RvzHeader1Result = |rvz|::parse_rvz_header_1(@bufs.rom_buf[0..safe_len], false);
+        match h1_res {
+            |rvz|::RvzHeader1Result::Ok { header as h1 } -> {
+                let h2_off: u64 = |rvz|::WIA_HEADER_1_SIZE;
+                let h2_ok: bool8 = safe_len > h2_off;
+                match h2_ok {
+                    false -> {
+                        state.boot_phase = PHASE_ERROR;
+                        state.error_code = 20u32;
+                    },
+                    true -> {
+                        let h2_res: |rvz|::RvzHeader2Result = |rvz|::parse_rvz_header_2(@h1, @bufs.rom_buf[h2_off..safe_len], false);
+                        match h2_res {
+                            |rvz|::RvzHeader2Result::Ok { header as h2 } -> {
+                                state.media_kind = MEDIA_RVZ;
+                                state.rvz_file_hdr = h1;
+                                state.rvz_disc_hdr = h2;
+                                state.boot_phase = PHASE_RVZ_RAW_TABLE;
+                                post_host_read(state, h2.raw_data_entries_offset, h2.raw_data_entries_size as u64);
+                            },
+                            _ -> {
+                                state.boot_phase = PHASE_ERROR;
+                                state.error_code = 21u32;
+                            }
+                        };
+                    }
+                };
+            },
+            _ -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 22u32;
+            }
+        };
+    }
+
+    machine start_iso_or_dol_boot(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        let parsed: |dol_loader|::DiscHeaderParseResult = |dol_loader|::parse_disc_header(@bufs.rom_buf[0..safe_len]);
+        match parsed {
+            |dol_loader|::DiscHeaderParseResult::Ok { header } -> {
+                state.media_kind = MEDIA_ISO;
+                state.disc_header = header;
+                store_title_from_disc_header(state, @header);
+                match safe_len >= 0x2440u64 {
+                    true -> {
+                        _ = copy_bytes_safe(@bufs.rom_buf[..], 0x0440u64, @mutable bufs.bi2_staging[..], 0u64, 0x2000u64);
+                        state.has_bi2 = true;
+                    },
+                    false -> {}
+                };
+                state.boot_phase = PHASE_ISO_DOL_HEADER;
+                post_host_read(state, header.dol_offset as u64, |dol_loader|::DOL_HEADER_SIZE);
+            },
+            _ -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 10u32;
+            }
+        };
+    }
+
+    machine on_iso_dol_header(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        let parsed: |dol_loader|::DolParseResult = |dol_loader|::parse_dol_header(@bufs.rom_buf[0..safe_len]);
+        match parsed {
+            |dol_loader|::DolParseResult::Ok { header } -> {
+                let sz: u64 = min_u64(|dol_loader|::compute_dol_image_size(@header), ROM_STAGING_CAP);
+                state.dol_size = sz;
+                state.boot_phase = PHASE_ISO_DOL_IMAGE;
+                post_host_read(state, state.disc_header.dol_offset as u64, sz);
+            },
+            _ -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 11u32;
+            }
+        };
+    }
+
+    machine on_iso_dol_image(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        |dol_loader|::seed_bs2_low_memory(@mutable bufs.mem1[..], @state.disc_header);
+        let outcome: |dol_loader|::DolLoadOutcome = |dol_loader|::load_dol_into_mem1(@mutable bufs.console, @mutable bufs.mem1[..], @bufs.rom_buf[0..safe_len]);
+        match outcome {
+            |dol_loader|::DolLoadOutcome::Loaded { .. } -> {
+                let fst_sz: u64 = min_u64(state.disc_header.fst_size as u64, ROM_STAGING_CAP);
+                state.fst_size = fst_sz;
+                match fst_sz > 0u64 {
+                    true -> {
+                        state.boot_phase = PHASE_ISO_FST;
+                        post_host_read(state, state.disc_header.fst_offset as u64, fst_sz);
+                    },
+                    false -> {
+                        _ = |dol_loader|::load_bi2_and_fst_into_mem1(@mutable bufs.mem1[..], @state.disc_header, @bufs.bi2_staging[..], @bufs.bi2_staging[0..0]);
+                        state.boot_phase = PHASE_RUNNING;
+                    }
+                };
+            },
+            _ -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 12u32;
+            }
+        };
+    }
+
+    machine on_iso_fst(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        _ = |dol_loader|::load_bi2_and_fst_into_mem1(@mutable bufs.mem1[..], @state.disc_header, @bufs.bi2_staging[..], @bufs.rom_buf[0..safe_len]);
+        state.boot_phase = PHASE_RUNNING;
+    }
+
+    machine on_rvz_raw_table(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        let expected: u64 = (state.rvz_disc_hdr.number_of_raw_data_entries as u64) *| |rvz|::WIA_RAW_DATA_ENTRY_SIZE;
+        let fits: bool8 = expected <= RVZ_RAW_CAP;
+        match fits {
+            false -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 23u32;
+            },
+            true -> {
+                let dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decompress_payload(
+                    @bufs.rom_buf[0..safe_len],
+                    state.rvz_disc_hdr.compression,
+                    expected,
+                    @mutable bufs.rvz_raw_table[0..expected],
+                    @mutable bufs.rvz_lit[..],
+                    @mutable bufs.zstd_state
+                );
+                match dec {
+                    |rvz|::RvzDecodeResult::Ok { .. } -> {
+                        state.rvz_raw_len = expected;
+                        state.boot_phase = PHASE_RVZ_GROUP_TABLE;
+                        post_host_read(state, state.rvz_disc_hdr.group_entries_offset, state.rvz_disc_hdr.group_entries_size as u64);
+                    },
+                    _ -> {
+                        state.boot_phase = PHASE_ERROR;
+                        state.error_code = 24u32;
+                    }
+                };
+            }
+        };
+    }
+
+    machine on_rvz_group_table(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        let entry_sz: u64 = match state.rvz_file_hdr.is_rvz {
+            true -> |rvz|::RVZ_GROUP_ENTRY_SIZE,
+            false -> |rvz|::WIA_GROUP_ENTRY_SIZE
+        };
+        let expected: u64 = (state.rvz_disc_hdr.number_of_group_entries as u64) *| entry_sz;
+        let fits: bool8 = expected <= RVZ_GROUP_CAP;
+        match fits {
+            false -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 25u32;
+            },
+            true -> {
+                let dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decompress_payload(
+                    @bufs.rom_buf[0..safe_len],
+                    state.rvz_disc_hdr.compression,
+                    expected,
+                    @mutable bufs.rvz_group_table[0..expected],
+                    @mutable bufs.rvz_lit[..],
+                    @mutable bufs.zstd_state
+                );
+                match dec {
+                    |rvz|::RvzDecodeResult::Ok { .. } -> {
+                        state.rvz_group_len = expected;
+                        state.boot_phase = PHASE_RVZ_LOGICAL_READ;
+                        state.rvz_stage = RVZ_STAGE_DISC_HEADER_BI2;
+                        state.rvz_cur_disc_off = 0u64;
+                        state.rvz_cur_written = 0u64;
+                        state.rvz_cur_total = 0x2440u64;
+                        advance_rvz_logical_read(state, bufs, 256u32);
+                    },
+                    _ -> {
+                        state.boot_phase = PHASE_ERROR;
+                        state.error_code = 26u32;
+                    }
+                };
+            }
+        };
+    }
+
+    machine on_rvz_chunk_supplied(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        let out_sz: u64 = min_u64(state.rvz_pending_chunk_size, RVZ_CHUNK_CAP);
+        let dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decode_raw_chunk(
+            @bufs.rom_buf[0..safe_len],
+            @state.rvz_pending_group,
+            state.rvz_disc_hdr.compression,
+            state.rvz_pending_group_data_off,
+            out_sz,
+            @mutable bufs.rvz_chunk[0..out_sz],
+            @mutable bufs.rvz_packed[..],
+            @mutable bufs.rvz_lit[..],
+            @mutable bufs.zstd_state
+        );
+        match dec {
+            |rvz|::RvzDecodeResult::Ok { .. } -> {
+                state.rvz_cached_valid = true;
+                state.rvz_cached_file_off = state.rvz_pending_group.data_file_offset;
+                state.rvz_cached_chunk_size = out_sz;
+                advance_rvz_logical_read(state, bufs, 256u32);
+            },
+            _ -> {
+                state.boot_phase = PHASE_ERROR;
+                state.error_code = 27u32;
+            }
+        };
+    }
+
+    machine on_runtime_iso_chunk(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        safe_len: u64
+    )
+        requires safe_len <= ROM_STAGING_CAP
+        reaches none
+    {
+        let remaining: u64 = state.dma_total_bytes -| state.dma_filled_bytes;
+        let take: u64 = min_u64(safe_len, remaining);
+        let dst_off: u64 = state.dma_mem1_offset +% state.dma_filled_bytes;
+        _ = copy_bytes_safe(@bufs.rom_buf[..], 0u64, @mutable bufs.mem1[..], dst_off, take);
+        state.dma_filled_bytes = state.dma_filled_bytes +% take;
+        match state.dma_filled_bytes < state.dma_total_bytes && take > 0u64 {
+            true -> {
+                let next_rem: u64 = state.dma_total_bytes -| state.dma_filled_bytes;
+                let next_chunk: u64 = min_u64(next_rem, 0x0020_0000u64);
+                post_host_read(state, state.dma_disc_offset +% state.dma_filled_bytes, next_chunk);
+            },
+            false -> {
+                let xfer: u64 = min_u64(state.dma_filled_bytes, GC_MEM1_BYTES);
+                |ppc_cache|::invalidate_ppc_mem1_range(@mutable bufs.ppc_cache, state.dma_mem1_offset, xfer);
+                |gc_console|::complete_external_disc_read(@mutable bufs.console, xfer as u32);
+                state.dvd_reads = state.dvd_reads +| 1u64;
+                state.dvd_bytes = state.dvd_bytes +| xfer;
+                state.boot_phase = PHASE_RUNNING;
+            }
+        };
+    }
+}
+
+// --- Controller Port 1 Input Latch (`reaches none`) ---
+
+public machine set_gamepad_input(
+    state: @mutable GcEmuState,
+    buttons: u32,
+    stick_x: u8,
+    stick_y: u8,
+    c_x: u8,
+    c_y: u8,
+    trig_l: u8,
+    trig_r: u8
+)
+    reaches none
+{
+    state.pad_buttons = buttons;
+    state.pad_stick_x = stick_x;
+    state.pad_stick_y = stick_y;
+    state.pad_c_x = c_x;
+    state.pad_c_y = c_y;
+    state.pad_trig_l = trig_l;
+    state.pad_trig_r = trig_r;
+}
+
+public machine set_keyboard_key(
+    state: @mutable GcEmuState,
+    code: u32,
+    down: bool8
+) -> bool8
+    reaches none
+{
+    let bit: u32 = match code {
+        37u32 -> 0x0001_0000u32, // ArrowLeft  -> Stick Left
+        65u32 -> 0x0001_0000u32, // A          -> Stick Left
+        39u32 -> 0x0002_0000u32, // ArrowRight -> Stick Right
+        68u32 -> 0x0002_0000u32, // D          -> Stick Right
+        40u32 -> 0x0004_0000u32, // ArrowDown  -> Stick Down
+        83u32 -> 0x0004_0000u32, // S          -> Stick Down
+        38u32 -> 0x0008_0000u32, // ArrowUp    -> Stick Up
+        87u32 -> 0x0008_0000u32, // W          -> Stick Up
+        90u32 -> PAD_BTN_A, // Z          -> A
+        74u32 -> PAD_BTN_A, // J          -> A
+        88u32 -> PAD_BTN_B, // X          -> B
+        75u32 -> PAD_BTN_B, // K          -> B
+        85u32 -> PAD_BTN_X, // U          -> X
+        73u32 -> PAD_BTN_Y, // I          -> Y
+        13u32 -> PAD_BTN_START, // Enter      -> Start
+        32u32 -> PAD_BTN_START, // Space      -> Start
+        81u32 -> PAD_BTN_L, // Q          -> L
+        69u32 -> PAD_BTN_R, // E          -> R
+        16u32 -> PAD_BTN_Z, // Shift      -> Z
+        _ -> 0u32
+    };
+    let handled: bool8 = bit != 0u32;
+    match handled {
+        true -> {
+            state.key_mask = match down {
+                true -> state.key_mask | bit,
+                false -> state.key_mask & (bit ^ 0xFFFF_FFFFu32)
+            };
+        },
+        false -> {}
+    };
+    handled
+}
+
+machine latch_port1_controller_into_si(
+    state: @GcEmuState,
+    console: @mutable |gc_console|::GameCubeConsole
+)
+    reaches none
+{
+    _ = |gc_console|::set_joybus_contact(console, 0u64, |serial_link|::ContactState::Connected);
+    let combined_buttons: u32 = (state.pad_buttons | (state.key_mask & 0xFFFFu32)) & 0xFFFFu32;
+    let stick_x: u8 = match {
+        (state.key_mask & 0x0001_0000u32) != 0u32 -> 32u8,
+        (state.key_mask & 0x0002_0000u32) != 0u32 -> 224u8,
+        _ -> state.pad_stick_x
+    };
+    let stick_y: u8 = match {
+        (state.key_mask & 0x0008_0000u32) != 0u32 -> 224u8,
+        (state.key_mask & 0x0004_0000u32) != 0u32 -> 32u8,
+        _ -> state.pad_stick_y
+    };
+    let trig_l: u8 = match (combined_buttons & PAD_BTN_L) != 0u32 {
+        true -> 255u8,
+        false -> state.pad_trig_l
+    };
+    let trig_r: u8 = match (combined_buttons & PAD_BTN_R) != 0u32 {
+        true -> 255u8,
+        false -> state.pad_trig_r
+    };
+    let hi_word: u32 = (combined_buttons <<% 16u32) | ((stick_x as u32) <<% 8u32) | (stick_y as u32);
+    let lo_word: u32 = ((state.pad_c_x as u32) <<% 24u32) | ((state.pad_c_y as u32) <<% 16u32) | ((trig_l as u32) <<% 8u32) | (trig_r as u32);
+    console.io.si.channels[0u64].inbuf_h = hi_word;
+    console.io.si.channels[0u64].inbuf_l = lo_word;
+    console.io.si.sr = console.io.si.sr & (0x0800_0000u32 ^ 0xFFFF_FFFFu32);
+}
+
+// --- Sandboxed Wasm32 Tier 2 Superblock Handoff & SMC Sync (`reaches none`) ---
+
+machine mi_protection_signature(
+    bufs: @GcEmuBuffers
+) -> u64
+    reaches none
+{
+    let r0: u64 = ((bufs.console.io.mi.prot_regions[0u64].first_page as u64) <<% 16u64) | (bufs.console.io.mi.prot_regions[0u64].last_page as u64);
+    let r1: u64 = ((bufs.console.io.mi.prot_regions[1u64].first_page as u64) <<% 16u64) | (bufs.console.io.mi.prot_regions[1u64].last_page as u64);
+    let r2: u64 = ((bufs.console.io.mi.prot_regions[2u64].first_page as u64) <<% 16u64) | (bufs.console.io.mi.prot_regions[2u64].last_page as u64);
+    let r3: u64 = ((bufs.console.io.mi.prot_regions[3u64].first_page as u64) <<% 16u64) | (bufs.console.io.mi.prot_regions[3u64].last_page as u64);
+    let pt: u64 = (bufs.console.io.mi.prot_type & 0x00FFu16) as u64;
+    (pt <<% 48u64) ^ (r0 <<% 32u64) ^ (r1 <<% 16u64) ^ r2 ^ (r3 *% 0x9E37_79B9u64)
+}
+
+machine rebuild_tier2_code_bitmap(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers
+)
+    reaches none
+{
+    zero_words(bufs, 0u64);
+    scan_headers(bufs, 0u64);
+    state.tier2_has_read_guard = apply_mi_regions(bufs, 0u64, false);
+
+    machine zero_words(
+        bufs: @mutable GcEmuBuffers,
+        word_index: u64
+    )
+        requires word_index <= 192u64
+        terminates by 192u64 - word_index
+        reaches none
+    {
+        transition word_index < 192u64 {
+            false -> {},
+            true -> clear_word(bufs, word_index)
+        }
+    }
+
+    machine clear_word(
+        bufs: @mutable GcEmuBuffers,
+        word_index: u64
+    )
+        requires word_index < 192u64
+        terminates by 192u64 - word_index
+        reaches none
+    {
+        bufs.tier2_code_bitmap[word_index] = 0u32;
+        bufs.tier2_read_bitmap[word_index] = 0u32;
+        zero_words(bufs, word_index + 1u64);
+    }
+
+    machine scan_headers(
+        bufs: @mutable GcEmuBuffers,
+        slot_index: u64
+    )
+        requires slot_index <= 512u64
+        terminates by 512u64 - slot_index
+        reaches none
+    {
+        transition slot_index < 512u64 {
+            false -> {},
+            true -> mark_header(bufs, slot_index)
+        }
+    }
+
+    machine mark_header(
+        bufs: @mutable GcEmuBuffers,
+        slot_index: u64
+    )
+        requires slot_index < 512u64
+        terminates by 512u64 - slot_index
+        reaches none
+    {
+        let hdr: |micro_op|::DecodedBlockHeader = bufs.ppc_cache.block_cache.headers[slot_index];
+        let valid_page: bool8 = hdr.valid && (hdr.page_index < 6144u64);
+        match valid_page {
+            true -> {
+                let word_idx: u64 = hdr.page_index >> 5u64;
+                let bit_shift: u32 = (hdr.page_index & 0x1Fu64) as u32;
+                match word_idx < 192u64 {
+                    true -> {
+                        bufs.tier2_code_bitmap[word_idx] = bufs.tier2_code_bitmap[word_idx] | (1u32 <<% bit_shift);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        scan_headers(bufs, slot_index + 1u64);
+    }
+
+    machine mark_page_range(
+        bufs: @mutable GcEmuBuffers,
+        page_idx: u64,
+        end_page_excl: u64,
+        mark_write: bool8,
+        mark_read: bool8
+    )
+        requires end_page_excl <= 6144u64 && page_idx <= end_page_excl
+        terminates by end_page_excl - page_idx
+        reaches none
+    {
+        transition page_idx < end_page_excl {
+            false -> {},
+            true -> mark_one_page(bufs, page_idx, end_page_excl, mark_write, mark_read)
+        }
+    }
+
+    machine mark_one_page(
+        bufs: @mutable GcEmuBuffers,
+        page_idx: u64,
+        end_page_excl: u64,
+        mark_write: bool8,
+        mark_read: bool8
+    )
+        requires end_page_excl <= 6144u64 && page_idx < end_page_excl
+        terminates by end_page_excl - page_idx
+        reaches none
+    {
+        let word_idx: u64 = page_idx >> 5u64;
+        let bit_mask: u32 = 1u32 <<% ((page_idx & 0x1Fu64) as u32);
+        match word_idx < 192u64 {
+            true -> {
+                match mark_write {
+                    true -> {
+                        bufs.tier2_code_bitmap[word_idx] = bufs.tier2_code_bitmap[word_idx] | bit_mask;
+                    },
+                    false -> {}
+                };
+                match mark_read {
+                    true -> {
+                        bufs.tier2_read_bitmap[word_idx] = bufs.tier2_read_bitmap[word_idx] | bit_mask;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        mark_page_range(bufs, page_idx + 1u64, end_page_excl, mark_write, mark_read);
+    }
+
+    machine apply_mi_regions(
+        bufs: @mutable GcEmuBuffers,
+        region_index: u64,
+        any_read_guard: bool8
+    ) -> bool8
+        requires region_index <= 4u64
+        terminates by 4u64 - region_index
+        reaches none
+    {
+        transition region_index < 4u64 {
+            false -> any_read_guard,
+            true -> apply_one_mi_region(bufs, region_index, any_read_guard)
+        }
+    }
+
+    machine apply_one_mi_region(
+        bufs: @mutable GcEmuBuffers,
+        region_index: u64,
+        any_read_guard: bool8
+    ) -> bool8
+        requires region_index < 4u64
+        terminates by 4u64 - region_index
+        reaches none
+    {
+        let first_1k: u64 = bufs.console.io.mi.prot_regions[region_index].first_page as u64;
+        let last_1k: u64 = bufs.console.io.mi.prot_regions[region_index].last_page as u64;
+        let shift_bits: u32 = (region_index as u32) *% 2u32;
+        let mode: u32 = ((bufs.console.io.mi.prot_type as u32) >>% shift_bits) & 0x3u32;
+        let active: bool8 = (mode != 3u32) && (first_1k < last_1k);
+        let mark_write: bool8 = active && ((mode == 0u32) || (mode == 1u32));
+        let mark_read: bool8 = active && ((mode == 0u32) || (mode == 2u32));
+        match active {
+            true -> {
+                let start_4k: u64 = min_u64(first_1k >> 2u64, 6144u64);
+                let end_4k: u64 = min_u64((last_1k +| 3u64) >> 2u64, 6144u64);
+                match start_4k < end_4k {
+                    true -> mark_page_range(bufs, start_4k, end_4k, mark_write, mark_read),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        apply_mi_regions(bufs, region_index + 1u64, any_read_guard || mark_read)
+    }
+}
+
+machine sync_tier2_smc_epoch(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers
+)
+    reaches none
+{
+    let flushes: u64 = bufs.ppc_cache.cache_flushes;
+    let smc: u64 = bufs.ppc_cache.smc_invalidations;
+    let lifted: u64 = bufs.ppc_cache.blocks_lifted;
+    let mi_sig: u64 = mi_protection_signature(@$bufs);
+    let epoch_changed: bool8 = (flushes != state.tier2_seen_flushes) || (smc != state.tier2_seen_smc);
+    match epoch_changed {
+        true -> {
+            clear_tier2_slots(state);
+            state.tier2_seen_flushes = flushes;
+            state.tier2_seen_smc = smc;
+        },
+        false -> {}
+    };
+    let bitmap_stale: bool8 = epoch_changed || (lifted != state.tier2_seen_lifted) || (mi_sig != state.tier2_seen_mi_sig);
+    match bitmap_stale {
+        true -> {
+            rebuild_tier2_code_bitmap(state, bufs);
+            state.tier2_seen_lifted = lifted;
+            state.tier2_seen_mi_sig = mi_sig;
+        },
+        false -> {}
+    };
+}
+
+machine pack_tier2_regs(
+    state: @GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    safe_budget: u64
+)
+    reaches none
+{
+    copy_gprs(bufs, 0u64);
+    bufs.tier2_regs[32u64] = bufs.console.cpu.pc;
+    bufs.tier2_regs[33u64] = bufs.console.cpu.cr;
+    bufs.tier2_regs[34u64] = bufs.console.cpu.ctr;
+    bufs.tier2_regs[35u64] = bufs.console.cpu.lr;
+    bufs.tier2_regs[36u64] = bufs.console.cpu.xer;
+    bufs.tier2_regs[37u64] = bufs.console.cpu.dec;
+    bufs.tier2_regs[38u64] = (min_u64(safe_budget, 0xFFFF_FFFFu64)) as u32;
+    bufs.tier2_regs[39u64] = address_of(@bufs.tier2_code_bitmap) as u32;
+    bufs.tier2_regs[40u64] = match state.tier2_has_read_guard {
+        true -> address_of(@bufs.tier2_read_bitmap) as u32,
+        false -> 0u32
+    };
+
+    machine copy_gprs(
+        bufs: @mutable GcEmuBuffers,
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> copy_one_gpr(bufs, reg_index)
+        }
+    }
+
+    machine copy_one_gpr(
+        bufs: @mutable GcEmuBuffers,
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        bufs.tier2_regs[reg_index] = bufs.console.cpu.gpr[reg_index];
+        copy_gprs(bufs, reg_index + 1u64);
+    }
+}
+
+machine unpack_tier2_regs(
+    bufs: @mutable GcEmuBuffers
+)
+    reaches none
+{
+    copy_gprs_back(bufs, 0u64);
+    bufs.console.cpu.pc = bufs.tier2_regs[32u64];
+    bufs.console.cpu.cr = bufs.tier2_regs[33u64];
+    bufs.console.cpu.ctr = bufs.tier2_regs[34u64];
+    bufs.console.cpu.lr = bufs.tier2_regs[35u64];
+    bufs.console.cpu.xer = bufs.tier2_regs[36u64];
+
+    machine copy_gprs_back(
+        bufs: @mutable GcEmuBuffers,
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> copy_one_back(bufs, reg_index)
+        }
+    }
+
+    machine copy_one_back(
+        bufs: @mutable GcEmuBuffers,
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        bufs.console.cpu.gpr[reg_index] = bufs.tier2_regs[reg_index];
+        copy_gprs_back(bufs, reg_index + 1u64);
+    }
+}
+
+machine pack_tier2_ops(
+    bufs: @mutable GcEmuBuffers,
+    op_start: u64,
+    op_count: u64
+)
+    requires op_count <= 64u64
+    reaches none
+{
+    pack_step(bufs, op_start, op_count, 0u64)
+
+    machine pack_step(
+        bufs: @mutable GcEmuBuffers,
+        op_start: u64,
+        op_count: u64,
+        idx: u64
+    )
+        requires op_count <= 64u64 && idx <= op_count
+        terminates by op_count - idx
+        reaches none
+    {
+        transition idx < op_count {
+            false -> {},
+            true -> pack_one_op(bufs, op_start, op_count, idx)
+        }
+    }
+
+    machine pack_one_op(
+        bufs: @mutable GcEmuBuffers,
+        op_start: u64,
+        op_count: u64,
+        idx: u64
+    )
+        requires op_count <= 64u64 && idx < op_count
+        terminates by op_count - idx
+        reaches none
+    {
+        let src_idx: u64 = op_start +% idx;
+        let out_base: u64 = idx * 4u64;
+        match src_idx < |ppc_cache|::PPC_CACHE_OP_CAPACITY {
+            true -> {
+                let op: |micro_op|::MicroOp = bufs.ppc_cache.block_cache.ops[src_idx];
+                let w0: u32 = (op.sub_op as u32) | ((op.dest_reg as u32) <<% 16u32) | ((op.src_reg_a as u32) <<% 24u32);
+                let w1: u32 = (op.src_reg_b as u32) | ((op.flags as u32) <<% 8u32) | ((op.cycle_cost as u32) <<% 16u32);
+                bufs.tier2_ops[out_base] = w0;
+                bufs.tier2_ops[out_base + 1u64] = w1;
+                bufs.tier2_ops[out_base + 2u64] = op.immediate;
+                bufs.tier2_ops[out_base + 3u64] = 0u32;
+            },
+            false -> {}
+        };
+        pack_step(bufs, op_start, op_count, idx + 1u64);
+    }
+}
+
+machine try_stage_tier2_handoff(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    remaining: u64
+) -> bool8
+    reaches none
+{
+    sync_tier2_smc_epoch(state, bufs);
+    let skip_once: bool8 = state.tier2_skip_once;
+    match skip_once {
+        true -> {
+            state.tier2_skip_once = false;
+        },
+        false -> {}
+    };
+    let entry_pc: u32 = bufs.console.cpu.pc;
+    let tag_slot: u64 = ((entry_pc >> 2u32) as u64) & 0x01FFu64;
+    let tag_ok: bool8 = (!skip_once) && (entry_pc != 0u32) && ((entry_pc & 0x3u32) == 0u32) && (bufs.ppc_cache.pc_tags[tag_slot] == entry_pc);
+    let slot_status: u8 = state.tier2_slot_state[tag_slot];
+    let hot_ok: bool8 = tag_ok && (slot_status != 2u8);
+    let is_mem_block: bool8 = bufs.ppc_cache.slot_is_mem[tag_slot];
+    let linear_ok: bool8 = hot_ok && ((!is_mem_block) || |ppc_cache|::dbats_cover_mem1_linearly_public(@bufs.console.cpu, GC_MEM1_BYTES));
+    let staged: bool8 = match !linear_ok {
+        true -> false,
+        false -> inspect_block_and_stage(state, bufs, entry_pc, tag_slot, slot_status, remaining)
+    };
+    staged
+
+    machine inspect_block_and_stage(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        entry_pc: u32,
+        tag_slot: u64,
+        slot_status: u8,
+        remaining: u64
+    ) -> bool8
+        requires tag_slot < 512u64
+        reaches none
+    {
+        let cache_slot: u64 = bufs.ppc_cache.slot_indices[tag_slot] as u64;
+        let valid_slot: bool8 = cache_slot < |ppc_cache|::PPC_CACHE_BLOCK_CAPACITY;
+        let staged: bool8 = match !valid_slot {
+            true -> false,
+            false -> check_header_and_stage(state, bufs, entry_pc, tag_slot, cache_slot, slot_status, remaining)
+        };
+        staged
+    }
+
+    machine check_header_and_stage(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        entry_pc: u32,
+        tag_slot: u64,
+        cache_slot: u64,
+        slot_status: u8,
+        remaining: u64
+    ) -> bool8
+        requires tag_slot < 512u64 && cache_slot < |ppc_cache|::PPC_CACHE_BLOCK_CAPACITY
+        reaches none
+    {
+        let header: |micro_op|::DecodedBlockHeader = bufs.ppc_cache.block_cache.headers[cache_slot];
+        let page_ok: bool8 = header.page_index < |ppc_cache|::PPC_CODE_PAGE_COUNT;
+        let gen_ok: bool8 = match page_ok {
+            true ->
+                |code_gen|::current_page_generation::<|ppc_cache|::PPC_CODE_PAGE_COUNT>(@bufs.ppc_cache.code_pages, header.page_index) == header.expected_generation,
+            false -> false
+        };
+        let op_cnt: u64 = match header.op_count <= 64u64 {
+            true -> header.op_count,
+            false -> 0u64
+        };
+        let count_ok: bool8 = header.valid && (header.entry_pc == entry_pc) && gen_ok && (op_cnt >= 2u64);
+        let last_op_idx: u64 = header.op_start +% (op_cnt -| 1u64);
+        let is_loop: bool8 = match count_ok && (last_op_idx < |ppc_cache|::PPC_CACHE_OP_CAPACITY) {
+            true -> bufs.ppc_cache.block_cache.ops[last_op_idx].sub_op == 47u16,
+            false -> false
+        };
+        let safe_budget: u64 = match is_loop {
+            true -> |gc_console|::compute_safe_superblock_budget(@bufs.console, remaining),
+            false -> 0u64
+        };
+        let ready: bool8 = is_loop && (safe_budget >= op_cnt);
+        match ready {
+            true -> {
+                state.tier2_prev_dec_msb = (bufs.console.cpu.dec & 0x8000_0000u32) != 0u32;
+                pack_tier2_regs(@$state, bufs, safe_budget);
+                let needs_compile: bool8 = slot_status == 0u8;
+                match needs_compile {
+                    true -> pack_tier2_ops(bufs, header.op_start, op_cnt),
+                    false -> {}
+                };
+                state.tier2_pending = true;
+                state.tier2_needs_compile = needs_compile;
+                state.tier2_req_slot = tag_slot as u32;
+                state.tier2_req_entry_pc = entry_pc;
+                state.tier2_req_op_count = op_cnt as u32;
+            },
+            false -> {}
+        };
+        ready
+    }
+}
+
+public machine tier2_mark_compiled(
+    state: @mutable GcEmuState,
+    slot: u32
+)
+    reaches none
+{
+    let idx: u64 = (slot as u64) & 0x01FFu64;
+    state.tier2_slot_state[idx] = 1u8;
+    state.tier2_needs_compile = false;
+}
+
+public machine tier2_reject_slot(
+    state: @mutable GcEmuState,
+    slot: u32
+)
+    reaches none
+{
+    let idx: u64 = (slot as u64) & 0x01FFu64;
+    state.tier2_slot_state[idx] = 2u8;
+    state.tier2_pending = false;
+    state.tier2_needs_compile = false;
+}
+
+public machine tier2_commit_result(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    ops_executed: u64
+)
+    reaches none
+{
+    state.tier2_pending = false;
+    state.tier2_needs_compile = false;
+    match ops_executed > 0u64 {
+        true -> {
+            unpack_tier2_regs(bufs);
+            |gc_console|::commit_external_superblock_cycles(@mutable bufs.console, state.tier2_prev_dec_msb, ops_executed);
+            state.total_cycles = state.total_cycles +| ops_executed;
+            state.tier2_dispatches = state.tier2_dispatches +| 1u64;
+            state.tier2_cycles = state.tier2_cycles +| ops_executed;
+        },
+        false -> {
+            state.tier2_skip_once = true;
+        }
+    };
+}
+
+// --- Per-Frame Silicon Step & Burst Engine (`reaches none`) ---
+
+public machine step_gc_burst(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    cycle_budget: u64,
+    lid_open: bool8
+)
+    reaches none
+{
+    match state.boot_phase == PHASE_RUNNING && !state.fault_caught && !state.req_pending && !state.tier2_pending {
+        true -> {
+            |gc_console|::set_disc_cover_open(@mutable bufs.console, lid_open);
+            latch_port1_controller_into_si(state, @mutable bufs.console);
+            step_cycles_loop(state, bufs, cycle_budget);
+        },
+        false -> {}
+    };
+
+    machine step_cycles_loop(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        remaining: u64
+    )
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 || state.req_pending || state.tier2_pending || state.fault_caught {
+            true -> {},
+            false -> step_one_quantum(state, bufs, remaining)
+        }
+    }
+
+    machine step_one_quantum(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        remaining: u64
+    )
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        // Fast path: hand off hot lifted PowerPC loop superblocks to the browser's
+        // sandboxed Wasm32 Tier 2 compiled function (300-800+ MIPS!).
+        let handed_off: bool8 = try_stage_tier2_handoff(state, bufs, remaining);
+        match handed_off {
+            true -> {},
+            false -> run_tier1_or_tier0(state, bufs, remaining)
+        };
+    }
+
+    machine run_tier1_or_tier0(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        remaining: u64
+    )
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        // When discovering an uncompiled candidate superblock for the first time,
+        // cap the discovery quantum to 64 cycles (~0.02 ms) so Tier 1 lifts & validates
+        // it immediately and hands the remaining 50,000+ cycles to 500+ MIPS Wasm Tier 2!
+        let cur_pc: u32 = bufs.console.cpu.pc;
+        let cur_slot: u64 = ((cur_pc >> 2u32) as u64) & 0x01FFu64;
+        let needs_discovery: bool8 = (state.tier2_slot_state[cur_slot] == 0u8) && !|ppc_cache|::is_ppc_pc_fast_rejected(@bufs.ppc_cache, cur_pc);
+        let q_budget: u64 = match needs_discovery && (remaining > 64u64) {
+            true -> 64u64,
+            false -> remaining
+        };
+        let quantum: |gc_console|::GameCubeQuantumResult = |gc_console|::step_gamecube_quantum_with_cache(
+            @mutable bufs.console,
+            @mutable bufs.mem1[..],
+            @mutable bufs.efb_raw[..],
+            @bufs.ipl_stub[..],
+            @mutable bufs.ppc_cache,
+            q_budget
+        );
+        let stepped: u64 = match quantum.cycles_executed >= 1u64 && quantum.cycles_executed <= remaining {
+            true -> quantum.cycles_executed,
+            false -> 1u64
+        };
+        state.total_cycles = state.total_cycles +| stepped;
+
+        // Service Flipper DSP ARAM DMA & SMC invalidation.
+        let aram_to_mem1: bool8 = bufs.console.dsp.ar_dma_pending && ((bufs.console.dsp.ar_dma_cnt & |gc_dsp|::ARAM_DMA_DIR_ARAM_TO_MEM1) != 0u32);
+        let aram_mmaddr: u64 = (bufs.console.dsp.ar_dma_mmaddr & 0x01FF_FFE0u32) as u64;
+        let aram_moved: u64 = match bufs.console.dsp.ar_dma_pending {
+            true -> |gc_dsp|::dsp_service_aram_dma(@mutable bufs.console.dsp, @mutable bufs.console.io, @mutable bufs.mem1[..], @mutable bufs.aram[..]) as u64,
+            false -> 0u64
+        };
+        match aram_to_mem1 && (aram_moved > 0u64) {
+            true -> |ppc_cache|::invalidate_ppc_mem1_range(@mutable bufs.ppc_cache, aram_mmaddr, aram_moved),
+            false -> {}
+        };
+
+        // Check for host-streamed Flipper DI DVDRead (0xA8) only when DI transfer is armed.
+        let di_armed: bool8 = bufs.console.io.di.dma_active || ((bufs.console.io.di.cr & 0x0000_0001u32) != 0u32);
+        match di_armed {
+            false -> {},
+            true -> {
+                let disc_req: |flipper_di|::DiscReadRequest = |gc_console|::poll_pending_disc_read(@mutable bufs.console, @mutable bufs.mem1[..]);
+                match disc_req {
+                    |flipper_di|::DiscReadRequest::None -> {},
+                    |flipper_di|::DiscReadRequest::ReadSectors { disc_offset, mem1_offset, byte_length } ->
+                        dispatch_runtime_disc_read(state, bufs, disc_offset, mem1_offset, byte_length as u64)
+                };
+            }
+        };
+
+        let next_rem: u64 = remaining -| stepped;
+        match quantum.disposition {
+            |fault|::StepDisposition::Completed -> step_cycles_loop(state, bufs, next_rem),
+            _ -> {
+                state.fault_caught = true;
+            }
+        };
+    }
+
+    machine dispatch_runtime_disc_read(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        disc_offset: u64,
+        mem1_offset: u64,
+        byte_length: u64
+    )
+        reaches none
+    {
+        let safe_len: u64 = min_u64(byte_length, GC_MEM1_BYTES -| mem1_offset);
+        match {
+            state.media_kind == MEDIA_ISO && safe_len > 0u64 -> {
+                state.boot_phase = PHASE_RUNTIME_ISO_READ;
+                state.dma_disc_offset = disc_offset;
+                state.dma_mem1_offset = mem1_offset;
+                state.dma_total_bytes = safe_len;
+                state.dma_filled_bytes = 0u64;
+                let first_chunk: u64 = min_u64(safe_len, 0x0020_0000u64);
+                post_host_read(state, disc_offset, first_chunk);
+            },
+            state.media_kind == MEDIA_RVZ && safe_len > 0u64 -> {
+                state.boot_phase = PHASE_RUNTIME_RVZ_READ;
+                state.rvz_stage = RVZ_STAGE_RUNTIME_DMA;
+                state.rvz_cur_disc_off = disc_offset;
+                state.rvz_cur_mem1_off = mem1_offset;
+                state.rvz_cur_written = 0u64;
+                state.rvz_cur_total = safe_len;
+                advance_rvz_logical_read(state, bufs, 256u32);
+            },
+            _ -> {
+                |gc_console|::complete_external_disc_read(@mutable bufs.console, safe_len as u32);
+            }
+        };
+    }
+}
+
+public machine present_crt_now(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    powered_on: bool8,
+    lid_open: bool8
+)
+    reaches none
+{
+    match !powered_on {
+        true -> render_standby_crt(state, @mutable bufs.crt_bgr555[..], false, lid_open),
+        false ->
+            match state.media_kind == MEDIA_NONE {
+                true -> render_standby_crt(state, @mutable bufs.crt_bgr555[..], true, lid_open),
+                false -> present_loaded_crt(state, bufs, lid_open)
+            }
+    };
+
+    machine present_loaded_crt(
+        state: @mutable GcEmuState,
+        bufs: @mutable GcEmuBuffers,
+        lid_open: bool8
+    )
+        reaches none
+    {
+        let vi_lit: bool8 = scanout_mem1_vi_xfb_to_bgr555(@bufs.mem1[..], @bufs.console.io.vi, @mutable bufs.crt_bgr555[..]);
+        let has_video: bool8 = match vi_lit {
+            true -> true,
+            false ->
+                match bufs.console.gx.raster_op_count > 0u64 {
+                    false -> false,
+                    true -> {
+                        let stats: |gx_rasterizer|::GxRasterStats = |gc_console|::flush_gamecube_video(
+                            @mutable bufs.console,
+                            @mutable bufs.efb_color[..],
+                            @mutable bufs.efb_z[..],
+                            @mutable bufs.xfb_rgbx[..],
+                            CRT_W,
+                            CRT_H
+                        );
+                        match stats.triangles_rasterized > 0u64 {
+                            true -> convert_rgbx_to_crt_bgr555(@bufs.xfb_rgbx[..], @mutable bufs.crt_bgr555[..]),
+                            false -> false
+                        }
+                    }
+                }
+        };
+        match has_video {
+            true -> {
+                state.xfb_has_image = true;
+            },
+            false ->
+                match !state.xfb_has_image {
+                    true -> render_boot_telemetry_crt(state, @bufs.console, @mutable bufs.crt_bgr555[..], lid_open),
+                    false -> {}
+                }
+        };
+    }
+}
+
+public machine tick_gc_emu(
+    state: @mutable GcEmuState,
+    bufs: @mutable GcEmuBuffers,
+    powered_on: bool8,
+    lid_open: bool8
+) -> bool8
+    reaches none
+{
+    state.anim_tick = state.anim_tick +| 1u64;
+    match state.dvd_led_hold > 0u32 {
+        true -> {
+            state.dvd_led_hold = state.dvd_led_hold -| 1u32;
+        },
+        false -> {}
+    };
+
+    let self_drive: bool8 = !state.host_burst_mode || (state.media_kind == MEDIA_NONE);
+    match self_drive {
+        true -> {
+            match powered_on && (state.media_kind != MEDIA_NONE) && (state.boot_phase == PHASE_RUNNING) && !state.fault_caught {
+                true -> {
+                    step_gc_burst(state, bufs, FRAME_STEP_BUDGET, lid_open);
+                    state.frames_run = state.frames_run +| 1u64;
+                },
+                false -> {}
+            };
+            present_crt_now(state, bufs, powered_on, lid_open);
+        },
+        false -> {
+            match !powered_on {
+                true -> render_standby_crt(state, @mutable bufs.crt_bgr555[..], false, lid_open),
+                false -> {}
+            };
+        }
+    };
+    powered_on && (state.media_kind != MEDIA_NONE) && (state.dvd_led_hold > 0u32 || state.req_pending)
+}

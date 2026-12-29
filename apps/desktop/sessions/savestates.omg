@@ -1,0 +1,863 @@
+// Unified F1-F4 Savestate Bank (`NTST0001` + per-console native codecs) and
+// Whole-Universe Rewind manager (`runtime/timeline/rewind.omg`) for `nostalgia_desktop`.
+//
+// Wraps all 5 Milestone-1 native binary savestate formats inside verified
+// whole-universe `NTST0001` checkpoint envelopes:
+//   - NES      : `NNESST01` (`consoles/nes::encode_state` / `decode_state`)
+//   - SNES     : `NSNSST01` (`consoles/snes::encode_state` / `decode_state`)
+//   - GBA      : `NGBAST01` (`consoles/gba::encode_state` / `decode_state`)
+//   - GameCube : `SGCST001` (`consoles/gamecube/savestate::save_gamecube_savestate` / `restore_gamecube_savestate`)
+//   - Wii      : `SWIST001` (`consoles/wii/savestate::serialize_wii_savestate` / `deserialize_wii_savestate`)
+
+use {nostalgia_console_gamecube}/console.omg as gc_con;
+use {nostalgia_console_gamecube}/ppc_cache.omg as gc_cache;
+use {nostalgia_console_gamecube}/savestate.omg as gc_save;
+use {nostalgia_console_gba}/console.omg as gba_con;
+use {nostalgia_console_nes}/console.omg as nes_con;
+use {nostalgia_console_nes}/state/state.omg as nes_state;
+use {nostalgia_console_wii}/console.omg as wii_con;
+use {nostalgia_console_wii}/ios/ios.omg as wii_ios;
+use {nostalgia_console_wii}/savestate.omg as wii_save;
+use {nostalgia_runtime_execution}/universe_time.omg as utime;
+use {nostalgia_runtime_machines}/machines.omg as rt_machines;
+use {nostalgia_runtime_sessions}/sessions.omg as rt_sessions;
+use {nostalgia_runtime_timeline}/checkpoint.omg as rt_ckpt;
+use {nostalgia_runtime_timeline}/rewind.omg as rt_rewind;
+use {nostalgia_snes}/console.omg as snes_con;
+use {nostalgia_snes}/state/savestate.omg as snes_state;
+
+public const SAVESTATE_SLOT_COUNT: u64 = 4u64; // F1..F4
+public const REWIND_STORAGE_SLOTS: u64 = 8u64;
+public const NTST_ENVELOPE_SLOT_BYTES: u64 = 4608u64;
+
+public data SavestateSlotMeta [copy] {
+    occupied: bool8;
+    console_kind: |rt_machines|::ConsoleKind;
+    universe_time: |utime|::UniverseTime;
+    frame_count: u64;
+    ntst_bytes_len: u64;
+    ntst_checksum: u64;
+    console_bytes_len: u64;
+    console_checksum: u64;
+    session_hash: u64;
+}
+
+public data SavestateBank {
+    active_slot: u64; // 0..3 -> F1..F4
+    slots: [SavestateSlotMeta; 4];
+    ntst_blobs: [u8; 18432]; // 4 * 4608 bytes
+    rewind_count: u64;
+    rewind_cursor: u64;
+    rewind_slots: [SavestateSlotMeta; 8];
+    rewind_ntst_blobs: [u8; 36864]; // 8 * 4608 bytes
+    last_rewind_restored: bool8;
+}
+
+public data SavestateOpResult [copy] {
+    ok: bool8;
+    ntst_bytes: u64;
+    console_bytes: u64;
+    checksum: u64;
+}
+
+public machine empty_slot_meta(
+) -> SavestateSlotMeta
+    reaches none
+{
+    SavestateSlotMeta {
+        occupied: false,
+        console_kind: |rt_machines|::ConsoleKind::Nes,
+        universe_time: |utime|::universe_time_zero(),
+        frame_count: 0u64,
+        ntst_bytes_len: 0u64,
+        ntst_checksum: 0u64,
+        console_bytes_len: 0u64,
+        console_checksum: 0u64,
+        session_hash: 0u64
+    }
+}
+
+public machine init_savestate_bank(
+    bank: @mutable SavestateBank
+)
+    reaches none
+{
+    bank.active_slot = 0u64;
+    bank.rewind_count = 0u64;
+    bank.rewind_cursor = 0u64;
+    bank.last_rewind_restored = false;
+    clear_slots(bank, 0u64);
+    clear_rewinds(bank, 0u64);
+
+    machine clear_slots(
+        bank: @mutable SavestateBank,
+        slot_index: u64
+    )
+        requires slot_index <= SAVESTATE_SLOT_COUNT
+        terminates by SAVESTATE_SLOT_COUNT - slot_index
+        reaches none
+    {
+        transition slot_index < SAVESTATE_SLOT_COUNT {
+            false -> {},
+            true -> clear_one_slot(bank, slot_index)
+        }
+    }
+
+    machine clear_one_slot(
+        bank: @mutable SavestateBank,
+        slot_index: u64
+    )
+        requires slot_index < SAVESTATE_SLOT_COUNT
+        terminates by SAVESTATE_SLOT_COUNT - slot_index
+        reaches none
+    {
+        bank.slots[slot_index] = empty_slot_meta();
+        clear_slots(bank, slot_index + 1u64);
+    }
+
+    machine clear_rewinds(
+        bank: @mutable SavestateBank,
+        slot_index: u64
+    )
+        requires slot_index <= REWIND_STORAGE_SLOTS
+        terminates by REWIND_STORAGE_SLOTS - slot_index
+        reaches none
+    {
+        transition slot_index < REWIND_STORAGE_SLOTS {
+            false -> {},
+            true -> clear_one_rewind(bank, slot_index)
+        }
+    }
+
+    machine clear_one_rewind(
+        bank: @mutable SavestateBank,
+        slot_index: u64
+    )
+        requires slot_index < REWIND_STORAGE_SLOTS
+        terminates by REWIND_STORAGE_SLOTS - slot_index
+        reaches none
+    {
+        bank.rewind_slots[slot_index] = empty_slot_meta();
+        clear_rewinds(bank, slot_index + 1u64);
+    }
+}
+
+public machine select_savestate_slot(
+    bank: @mutable SavestateBank,
+    slot_index: u64
+)
+    reaches none
+{
+    bank.active_slot = slot_index % SAVESTATE_SLOT_COUNT;
+}
+
+// Build a whole-universe `NTST0001` envelope capturing `session.universe_time`,
+// session state hash, and compact machine chunk descriptors into `out_bytes`.
+public machine encode_universe_envelope(
+    session: @|rt_sessions|::Session,
+    console_kind: |rt_machines|::ConsoleKind,
+    machine_id: u32,
+    console_checksum: u64,
+    console_blob_len: u64,
+    out_bytes: @mutable [u8]
+) -> |rt_ckpt|::CheckpointEncodeResult
+    reaches none
+{
+    let session_hash: u64 = |rt_sessions|::compute_session_state_hash(session);
+    mutable env: |rt_ckpt|::CheckpointEnvelope = |rt_ckpt|::create_checkpoint_envelope(session.universe_time, session_hash);
+    let summary_bytes: [u8; 16] = [
+        (console_checksum & 0xFFu64) as u8,
+        ((console_checksum >>% 8u64) & 0xFFu64) as u8,
+        ((console_checksum >>% 16u64) & 0xFFu64) as u8,
+        ((console_checksum >>% 24u64) & 0xFFu64) as u8,
+        ((console_checksum >>% 32u64) & 0xFFu64) as u8,
+        ((console_checksum >>% 40u64) & 0xFFu64) as u8,
+        ((console_checksum >>% 48u64) & 0xFFu64) as u8,
+        ((console_checksum >>% 56u64) & 0xFFu64) as u8,
+        (console_blob_len & 0xFFu64) as u8,
+        ((console_blob_len >>% 8u64) & 0xFFu64) as u8,
+        ((console_blob_len >>% 16u64) & 0xFFu64) as u8,
+        ((console_blob_len >>% 24u64) & 0xFFu64) as u8,
+        ((console_blob_len >>% 32u64) & 0xFFu64) as u8,
+        ((console_blob_len >>% 40u64) & 0xFFu64) as u8,
+        ((console_blob_len >>% 48u64) & 0xFFu64) as u8,
+        ((console_blob_len >>% 56u64) & 0xFFu64) as u8
+    ];
+    let strategy: |rt_ckpt|::CheckpointStrategy = |rt_ckpt|::recommend_checkpoint_strategy(console_kind);
+    _ = |rt_ckpt|::append_machine_chunk(@mutable env, machine_id, console_kind, strategy, @summary_bytes[..]);
+    |rt_ckpt|::encode_checkpoint_envelope(@env, out_bytes)
+}
+
+machine verify_universe_envelope_and_restore_time(
+    ntst_bytes: @[u8],
+    session: @mutable |rt_sessions|::Session
+) -> bool8
+    reaches none
+{
+    mutable decoded_env: |rt_ckpt|::CheckpointEnvelope = |rt_ckpt|::create_checkpoint_envelope(|utime|::universe_time_zero(), 0u64);
+    let outcome: |rt_ckpt|::CheckpointDecodeOutcome = |rt_ckpt|::decode_checkpoint_envelope(ntst_bytes, @mutable decoded_env);
+    let ok: bool8 = match outcome {
+        |rt_ckpt|::CheckpointDecodeOutcome::Ok { .. } -> {
+            session.universe_time = decoded_env.universe_time;
+            true
+        },
+        |rt_ckpt|::CheckpointDecodeOutcome::Invalid { .. } -> false
+    };
+    ok
+}
+
+machine slot_ntst_offset(
+    slot_index: u64
+) -> u64
+    requires slot_index < SAVESTATE_SLOT_COUNT
+    ensures result <= 18432u64 - NTST_ENVELOPE_SLOT_BYTES
+    reaches none
+{
+    slot_index * NTST_ENVELOPE_SLOT_BYTES
+}
+
+machine rewind_ntst_offset(
+    slot_index: u64
+) -> u64
+    requires slot_index < REWIND_STORAGE_SLOTS
+    ensures result <= 36864u64 - NTST_ENVELOPE_SLOT_BYTES
+    reaches none
+{
+    slot_index * NTST_ENVELOPE_SLOT_BYTES
+}
+
+// ---------------------------------------------------------------------------
+// Per-Console Native Savestate Codec Adapters (F1-F4 Slots)
+// ---------------------------------------------------------------------------
+
+public machine save_nes_slot(
+    bank: @mutable SavestateBank,
+    session: @|rt_sessions|::Session,
+    nes: @|nes_con|::NesConsole,
+    slot_index: u64,
+    frame_count: u64,
+    console_slot_buf: @mutable [u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let encoded: |nes_state|::EncodeResult = |nes_con|::encode_state(nes, console_slot_buf);
+    transition encoded.ok {
+        false -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            },
+        true -> commit_slot(bank, session, |rt_machines|::ConsoleKind::Nes, safe_slot, frame_count, encoded.bytes_written, encoded.state_hash)
+    }
+}
+
+public machine load_nes_slot(
+    bank: @SavestateBank,
+    session: @mutable |rt_sessions|::Session,
+    nes: @mutable |nes_con|::NesConsole,
+    slot_index: u64,
+    console_slot_buf: @[u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let meta: SavestateSlotMeta = bank.slots[safe_slot];
+    let con_len: u64 = meta.console_bytes_len;
+    let ntst_len: u64 = meta.ntst_bytes_len;
+    let con_chk: u64 = meta.console_checksum;
+    let eligible: bool8 = meta.occupied && (meta.console_kind == |rt_machines|::ConsoleKind::Nes) && (con_len <= console_slot_buf.length) && (ntst_len <= NTST_ENVELOPE_SLOT_BYTES);
+    transition eligible {
+        false -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            },
+        true -> restore_nes_inner(bank, session, nes, safe_slot, con_len, ntst_len, con_chk, console_slot_buf)
+    }
+
+    machine restore_nes_inner(
+        bank: @SavestateBank,
+        session: @mutable |rt_sessions|::Session,
+        nes: @mutable |nes_con|::NesConsole,
+        safe_slot: u64,
+        con_len: u64,
+        ntst_len: u64,
+        con_chk: u64,
+        console_slot_buf: @[u8]
+    ) -> SavestateOpResult
+        requires safe_slot < SAVESTATE_SLOT_COUNT && con_len <= console_slot_buf.length && ntst_len <= NTST_ENVELOPE_SLOT_BYTES
+        reaches none
+    {
+        let off: u64 = slot_ntst_offset(safe_slot);
+        let env_ok: bool8 = verify_universe_envelope_and_restore_time(@bank.ntst_blobs[off..(off + ntst_len)], session);
+        let st: |nes_state|::DecodeStatus = match env_ok {
+            true -> |nes_con|::decode_state(nes, @console_slot_buf[0u64..con_len]),
+            false -> |nes_state|::DecodeStatus::InvalidMagic
+        };
+        let ok: bool8 = env_ok && (st == |nes_state|::DecodeStatus::Ok);
+        SavestateOpResult {
+            ok: ok,
+            ntst_bytes: ntst_len,
+            console_bytes: con_len,
+            checksum: con_chk
+        }
+    }
+}
+
+public machine save_snes_slot<'rom>(
+    bank: @mutable SavestateBank,
+    session: @|rt_sessions|::Session,
+    snes: @|snes_con|::SnesConsole<'rom>,
+    slot_index: u64,
+    frame_count: u64,
+    console_slot_buf: @mutable [u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let encoded: |snes_state|::EncodeResult = |snes_con|::encode_state(snes, console_slot_buf);
+    transition encoded.ok {
+        false -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            },
+        true -> commit_slot(bank, session, |rt_machines|::ConsoleKind::Snes, safe_slot, frame_count, encoded.bytes_written, encoded.state_hash)
+    }
+}
+
+public machine load_snes_slot<'rom>(
+    bank: @SavestateBank,
+    session: @mutable |rt_sessions|::Session,
+    snes: @mutable |snes_con|::SnesConsole<'rom>,
+    slot_index: u64,
+    console_slot_buf: @[u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let meta: SavestateSlotMeta = bank.slots[safe_slot];
+    let con_len: u64 = meta.console_bytes_len;
+    let ntst_len: u64 = meta.ntst_bytes_len;
+    let con_chk: u64 = meta.console_checksum;
+    let eligible: bool8 = meta.occupied && (meta.console_kind == |rt_machines|::ConsoleKind::Snes) && (con_len <= console_slot_buf.length) && (ntst_len <= NTST_ENVELOPE_SLOT_BYTES);
+    transition eligible {
+        false -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            },
+        true -> restore_snes_inner(bank, session, snes, safe_slot, con_len, ntst_len, con_chk, console_slot_buf)
+    }
+
+    machine restore_snes_inner<'r>(
+        bank: @SavestateBank,
+        session: @mutable |rt_sessions|::Session,
+        snes: @mutable |snes_con|::SnesConsole<'r>,
+        safe_slot: u64,
+        con_len: u64,
+        ntst_len: u64,
+        con_chk: u64,
+        console_slot_buf: @[u8]
+    ) -> SavestateOpResult
+        requires safe_slot < SAVESTATE_SLOT_COUNT && con_len <= console_slot_buf.length && ntst_len <= NTST_ENVELOPE_SLOT_BYTES
+        reaches none
+    {
+        let off: u64 = slot_ntst_offset(safe_slot);
+        let env_ok: bool8 = verify_universe_envelope_and_restore_time(@bank.ntst_blobs[off..(off + ntst_len)], session);
+        let st: |snes_state|::DecodeStatus = match env_ok {
+            true -> |snes_con|::decode_state(snes, @console_slot_buf[0u64..con_len]),
+            false -> |snes_state|::DecodeStatus::InvalidMagic
+        };
+        let ok: bool8 = env_ok && (st == |snes_state|::DecodeStatus::Ok);
+        SavestateOpResult {
+            ok: ok,
+            ntst_bytes: ntst_len,
+            console_bytes: con_len,
+            checksum: con_chk
+        }
+    }
+}
+
+public machine save_gba_slot<'mem>(
+    bank: @mutable SavestateBank,
+    session: @|rt_sessions|::Session,
+    gba: @|gba_con|::GbaConsole<'mem>,
+    slot_index: u64,
+    frame_count: u64,
+    console_slot_buf: @mutable [u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let encoded: |gba_con|::GbaStateEncodeResult = |gba_con|::encode_state(gba, console_slot_buf);
+    transition encoded {
+        |gba_con|::GbaStateEncodeResult::Ok { bytes_written, checksum } ->
+            commit_slot(bank, session, |rt_machines|::ConsoleKind::Gba, safe_slot, frame_count, bytes_written, checksum),
+        |gba_con|::GbaStateEncodeResult::BufferTooSmall { .. } -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            }
+    }
+}
+
+public machine load_gba_slot<'mem>(
+    bank: @SavestateBank,
+    session: @mutable |rt_sessions|::Session,
+    gba: @mutable |gba_con|::GbaConsole<'mem>,
+    slot_index: u64,
+    console_slot_buf: @[u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let meta: SavestateSlotMeta = bank.slots[safe_slot];
+    let con_len: u64 = meta.console_bytes_len;
+    let ntst_len: u64 = meta.ntst_bytes_len;
+    let con_chk: u64 = meta.console_checksum;
+    let eligible: bool8 = meta.occupied && (meta.console_kind == |rt_machines|::ConsoleKind::Gba) && (con_len <= console_slot_buf.length) && (ntst_len <= NTST_ENVELOPE_SLOT_BYTES);
+    transition eligible {
+        false -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            },
+        true -> restore_gba_inner(bank, session, gba, safe_slot, con_len, ntst_len, con_chk, console_slot_buf)
+    }
+
+    machine restore_gba_inner<'m>(
+        bank: @SavestateBank,
+        session: @mutable |rt_sessions|::Session,
+        gba: @mutable |gba_con|::GbaConsole<'m>,
+        safe_slot: u64,
+        con_len: u64,
+        ntst_len: u64,
+        con_chk: u64,
+        console_slot_buf: @[u8]
+    ) -> SavestateOpResult
+        requires safe_slot < SAVESTATE_SLOT_COUNT && con_len <= console_slot_buf.length && ntst_len <= NTST_ENVELOPE_SLOT_BYTES
+        reaches none
+    {
+        let off: u64 = slot_ntst_offset(safe_slot);
+        let env_ok: bool8 = verify_universe_envelope_and_restore_time(@bank.ntst_blobs[off..(off + ntst_len)], session);
+        let dec: |gba_con|::GbaStateDecodeResult = match env_ok {
+            true -> |gba_con|::decode_state(gba, @console_slot_buf[0u64..con_len]),
+            false -> |gba_con|::GbaStateDecodeResult::InvalidMagic
+        };
+        let ok: bool8 = env_ok && (dec in |gba_con|::GbaStateDecodeResult::Ok);
+        SavestateOpResult {
+            ok: ok,
+            ntst_bytes: ntst_len,
+            console_bytes: con_len,
+            checksum: con_chk
+        }
+    }
+}
+
+public machine save_gamecube_slot(
+    bank: @mutable SavestateBank,
+    session: @|rt_sessions|::Session,
+    gc: @|gc_con|::GameCubeConsole,
+    mem1: @[u8],
+    aram: @[u8],
+    slot_index: u64,
+    frame_count: u64,
+    console_slot_buf: @mutable [u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let saved: |gc_save|::GcSavestateSaveResult = |gc_save|::save_gamecube_savestate(gc, mem1, aram, console_slot_buf);
+    transition saved {
+        |gc_save|::GcSavestateSaveResult::Saved { bytes_written, payload_hash } ->
+            commit_slot(bank, session, |rt_machines|::ConsoleKind::GameCube, safe_slot, frame_count, bytes_written, payload_hash),
+        |gc_save|::GcSavestateSaveResult::BufferTooSmall -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            }
+    }
+}
+
+public machine load_gamecube_slot(
+    bank: @SavestateBank,
+    session: @mutable |rt_sessions|::Session,
+    gc: @mutable |gc_con|::GameCubeConsole,
+    mem1: @mutable [u8],
+    aram: @mutable [u8],
+    cache: @mutable |gc_cache|::PpcExecutionCache,
+    slot_index: u64,
+    console_slot_buf: @[u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let meta: SavestateSlotMeta = bank.slots[safe_slot];
+    let con_len: u64 = meta.console_bytes_len;
+    let ntst_len: u64 = meta.ntst_bytes_len;
+    let con_chk: u64 = meta.console_checksum;
+    let eligible: bool8 = meta.occupied && (meta.console_kind == |rt_machines|::ConsoleKind::GameCube) && (con_len <= console_slot_buf.length)
+        && (ntst_len <= NTST_ENVELOPE_SLOT_BYTES);
+    transition eligible {
+        false -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            },
+        true -> restore_gc_inner(bank, session, gc, mem1, aram, cache, safe_slot, con_len, ntst_len, con_chk, console_slot_buf)
+    }
+
+    machine restore_gc_inner(
+        bank: @SavestateBank,
+        session: @mutable |rt_sessions|::Session,
+        gc: @mutable |gc_con|::GameCubeConsole,
+        mem1: @mutable [u8],
+        aram: @mutable [u8],
+        cache: @mutable |gc_cache|::PpcExecutionCache,
+        safe_slot: u64,
+        con_len: u64,
+        ntst_len: u64,
+        con_chk: u64,
+        console_slot_buf: @[u8]
+    ) -> SavestateOpResult
+        requires safe_slot < SAVESTATE_SLOT_COUNT && con_len <= console_slot_buf.length && ntst_len <= NTST_ENVELOPE_SLOT_BYTES
+        reaches none
+    {
+        let off: u64 = slot_ntst_offset(safe_slot);
+        let env_ok: bool8 = verify_universe_envelope_and_restore_time(@bank.ntst_blobs[off..(off + ntst_len)], session);
+        let dec: |gc_save|::GcSavestateLoadResult = match env_ok {
+            true -> |gc_save|::restore_gamecube_savestate(@console_slot_buf[0u64..con_len], gc, mem1, aram, cache),
+            false -> |gc_save|::GcSavestateLoadResult::Error { error: |gc_save|::GcSavestateError::BadMagic }
+        };
+        let ok: bool8 = env_ok && (dec in |gc_save|::GcSavestateLoadResult::Restored);
+        SavestateOpResult {
+            ok: ok,
+            ntst_bytes: ntst_len,
+            console_bytes: con_len,
+            checksum: con_chk
+        }
+    }
+}
+
+public machine save_wii_slot(
+    bank: @mutable SavestateBank,
+    session: @|rt_sessions|::Session,
+    wii: @|wii_con|::WiiConsole,
+    ios_state: @|wii_ios|::IosServiceState,
+    mem1: @[u8],
+    mem2: @[u8],
+    sram: @[u8],
+    nand_backing: @[u8],
+    slot_index: u64,
+    frame_count: u64,
+    console_slot_buf: @mutable [u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let encoded: |wii_save|::WiiSavestateEncodeResult = |wii_save|::serialize_wii_savestate(wii, ios_state, mem1, mem2, sram, nand_backing, console_slot_buf);
+    transition encoded {
+        |wii_save|::WiiSavestateEncodeResult::Encoded { bytes_written, checksum } ->
+            commit_slot(bank, session, |rt_machines|::ConsoleKind::Wii, safe_slot, frame_count, bytes_written, checksum),
+        _ -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            }
+    }
+}
+
+public machine load_wii_slot(
+    bank: @SavestateBank,
+    session: @mutable |rt_sessions|::Session,
+    wii: @mutable |wii_con|::WiiConsole,
+    ios_state: @mutable |wii_ios|::IosServiceState,
+    mem1: @mutable [u8],
+    mem2: @mutable [u8],
+    sram: @mutable [u8],
+    nand_backing: @mutable [u8],
+    slot_index: u64,
+    console_slot_buf: @[u8]
+) -> SavestateOpResult
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let meta: SavestateSlotMeta = bank.slots[safe_slot];
+    let con_len: u64 = meta.console_bytes_len;
+    let ntst_len: u64 = meta.ntst_bytes_len;
+    let con_chk: u64 = meta.console_checksum;
+    let eligible: bool8 = meta.occupied && (meta.console_kind == |rt_machines|::ConsoleKind::Wii) && (con_len <= console_slot_buf.length) && (ntst_len <= NTST_ENVELOPE_SLOT_BYTES);
+    transition eligible {
+        false -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            },
+        true -> restore_wii_inner(bank, session, wii, ios_state, mem1, mem2, sram, nand_backing, safe_slot, con_len, ntst_len, con_chk, console_slot_buf)
+    }
+
+    machine restore_wii_inner(
+        bank: @SavestateBank,
+        session: @mutable |rt_sessions|::Session,
+        wii: @mutable |wii_con|::WiiConsole,
+        ios_state: @mutable |wii_ios|::IosServiceState,
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        sram: @mutable [u8],
+        nand_backing: @mutable [u8],
+        safe_slot: u64,
+        con_len: u64,
+        ntst_len: u64,
+        con_chk: u64,
+        console_slot_buf: @[u8]
+    ) -> SavestateOpResult
+        requires safe_slot < SAVESTATE_SLOT_COUNT && con_len <= console_slot_buf.length && ntst_len <= NTST_ENVELOPE_SLOT_BYTES
+        reaches none
+    {
+        let off: u64 = slot_ntst_offset(safe_slot);
+        let env_ok: bool8 = verify_universe_envelope_and_restore_time(@bank.ntst_blobs[off..(off + ntst_len)], session);
+        let dec: |wii_save|::WiiSavestateDecodeResult = match env_ok {
+            true -> |wii_save|::deserialize_wii_savestate(@console_slot_buf[0u64..con_len], wii, ios_state, mem1, mem2, sram, nand_backing),
+            false -> |wii_save|::WiiSavestateDecodeResult::Invalid {
+                    error: |wii_save|::WiiSavestateDecodeError::BadMagicOrVersion
+                }
+        };
+        let ok: bool8 = env_ok && (dec in |wii_save|::WiiSavestateDecodeResult::Restored);
+        SavestateOpResult {
+            ok: ok,
+            ntst_bytes: ntst_len,
+            console_bytes: con_len,
+            checksum: con_chk
+        }
+    }
+}
+
+machine commit_slot(
+    bank: @mutable SavestateBank,
+    session: @|rt_sessions|::Session,
+    console_kind: |rt_machines|::ConsoleKind,
+    safe_slot: u64,
+    frame_count: u64,
+    console_bytes_len: u64,
+    console_checksum: u64
+) -> SavestateOpResult
+    requires safe_slot < SAVESTATE_SLOT_COUNT
+    reaches none
+{
+    let off: u64 = slot_ntst_offset(safe_slot);
+    let session_hash: u64 = |rt_sessions|::compute_session_state_hash(session);
+    let env_res: |rt_ckpt|::CheckpointEncodeResult = encode_universe_envelope(
+        session,
+        console_kind,
+        0u32,
+        console_checksum,
+        console_bytes_len,
+        @mutable bank.ntst_blobs[off..(off + NTST_ENVELOPE_SLOT_BYTES)]
+    );
+    let op_res: SavestateOpResult = match env_res {
+        |rt_ckpt|::CheckpointEncodeResult::Encoded { bytes_written, checksum } -> {
+            bank.slots[safe_slot] = SavestateSlotMeta {
+                occupied: true,
+                console_kind: console_kind,
+                universe_time: session.universe_time,
+                frame_count: frame_count,
+                ntst_bytes_len: bytes_written,
+                ntst_checksum: checksum,
+                console_bytes_len: console_bytes_len,
+                console_checksum: console_checksum,
+                session_hash: session_hash
+            };
+            SavestateOpResult {
+                ok: true,
+                ntst_bytes: bytes_written,
+                console_bytes: console_bytes_len,
+                checksum: checksum
+            }
+        },
+        |rt_ckpt|::CheckpointEncodeResult::BufferTooSmall { .. } -> SavestateOpResult {
+                ok: false,
+                ntst_bytes: 0u64,
+                console_bytes: 0u64,
+                checksum: 0u64
+            }
+    };
+    op_res
+}
+
+// ---------------------------------------------------------------------------
+// Whole-Universe Rewind Ring (`runtime/timeline/rewind.omg`)
+// ---------------------------------------------------------------------------
+
+// Push a whole-universe checkpoint into `session.rewind_ring` and store its
+// verified `NTST0001` envelope inside `bank.rewind_ntst_blobs`.
+public machine push_rewind_point(
+    bank: @mutable SavestateBank,
+    session: @mutable |rt_sessions|::Session,
+    console_kind: |rt_machines|::ConsoleKind,
+    frame_count: u64,
+    console_bytes_len: u64,
+    console_checksum: u64
+) -> u64
+    reaches none
+{
+    let storage_slot: u64 = bank.rewind_cursor % REWIND_STORAGE_SLOTS;
+    let off: u64 = rewind_ntst_offset(storage_slot);
+    let session_hash: u64 = |rt_sessions|::compute_session_state_hash(@$session);
+    let env_res: |rt_ckpt|::CheckpointEncodeResult = encode_universe_envelope(
+        @$session,
+        console_kind,
+        0u32,
+        console_checksum,
+        console_bytes_len,
+        @mutable bank.rewind_ntst_blobs[off..(off + NTST_ENVELOPE_SLOT_BYTES)]
+    );
+    let seq_res: u64 = match env_res {
+        |rt_ckpt|::CheckpointEncodeResult::Encoded { bytes_written, checksum } -> {
+            bank.rewind_slots[storage_slot] = SavestateSlotMeta {
+                occupied: true,
+                console_kind: console_kind,
+                universe_time: session.universe_time,
+                frame_count: frame_count,
+                ntst_bytes_len: bytes_written,
+                ntst_checksum: checksum,
+                console_bytes_len: console_bytes_len,
+                console_checksum: console_checksum,
+                session_hash: session_hash
+            };
+            let strategy: |rt_ckpt|::CheckpointStrategy = |rt_ckpt|::recommend_checkpoint_strategy(console_kind);
+            let seq_id: u64 = |rt_rewind|::push_rewind_checkpoint(
+                @mutable session.rewind_ring,
+                session.universe_time,
+                session_hash,
+                (bytes_written & 0xFFFF_FFFFu64) as u32,
+                strategy,
+                storage_slot as u32
+            );
+            bank.rewind_cursor = (storage_slot + 1u64) % REWIND_STORAGE_SLOTS;
+            bank.rewind_count = match bank.rewind_count < REWIND_STORAGE_SLOTS {
+                true -> bank.rewind_count + 1u64,
+                false -> REWIND_STORAGE_SLOTS
+            };
+            seq_id
+        },
+        |rt_ckpt|::CheckpointEncodeResult::BufferTooSmall { .. } -> 0u64
+    };
+    seq_res
+}
+
+// Rewind `session` to the newest checkpoint at or before `target_time`,
+// verifying the stored `NTST0001` envelope and truncating any future rewind
+// points so subsequent emulation branches cleanly forward.
+public machine rewind_universe_to(
+    bank: @mutable SavestateBank,
+    session: @mutable |rt_sessions|::Session,
+    target_time: |utime|::UniverseTime
+) -> SavestateOpResult
+    reaches none
+{
+    let lookup: |rt_rewind|::RewindLookup = |rt_rewind|::find_rewind_entry_at_or_before(@session.rewind_ring, target_time);
+    transition lookup {
+        |rt_rewind|::RewindLookup::Empty -> mark_empty(bank),
+        |rt_rewind|::RewindLookup::Found { entry } -> restore_rewind_slot(bank, session, entry)
+    }
+
+    machine mark_empty(
+        bank: @mutable SavestateBank
+    ) -> SavestateOpResult
+        reaches none
+    {
+        bank.last_rewind_restored = false;
+        SavestateOpResult {
+            ok: false,
+            ntst_bytes: 0u64,
+            console_bytes: 0u64,
+            checksum: 0u64
+        }
+    }
+
+    machine restore_rewind_slot(
+        bank: @mutable SavestateBank,
+        session: @mutable |rt_sessions|::Session,
+        entry: |rt_rewind|::RewindEntry
+    ) -> SavestateOpResult
+        reaches none
+    {
+        let storage_slot: u64 = (entry.storage_slot as u64) % REWIND_STORAGE_SLOTS;
+        let meta: SavestateSlotMeta = bank.rewind_slots[storage_slot];
+        let ntst_len: u64 = meta.ntst_bytes_len;
+        let con_len: u64 = meta.console_bytes_len;
+        let ntst_chk: u64 = meta.ntst_checksum;
+        let valid: bool8 = meta.occupied && (ntst_len <= NTST_ENVELOPE_SLOT_BYTES);
+        transition valid {
+            false -> SavestateOpResult {
+                    ok: false,
+                    ntst_bytes: 0u64,
+                    console_bytes: 0u64,
+                    checksum: 0u64
+                },
+            true -> apply_rewind(bank, session, storage_slot, ntst_len, con_len, ntst_chk, entry.universe_time)
+        }
+    }
+
+    machine apply_rewind(
+        bank: @mutable SavestateBank,
+        session: @mutable |rt_sessions|::Session,
+        storage_slot: u64,
+        ntst_len: u64,
+        con_len: u64,
+        ntst_chk: u64,
+        target_ts: |utime|::UniverseTime
+    ) -> SavestateOpResult
+        requires storage_slot < REWIND_STORAGE_SLOTS && ntst_len <= NTST_ENVELOPE_SLOT_BYTES
+        reaches none
+    {
+        let off: u64 = rewind_ntst_offset(storage_slot);
+        let env_ok: bool8 = verify_universe_envelope_and_restore_time(@bank.rewind_ntst_blobs[off..(off + ntst_len)], session);
+        match env_ok {
+            true -> {
+                let remaining: u64 = |rt_rewind|::truncate_rewind_after(@mutable session.rewind_ring, target_ts);
+                bank.rewind_count = match remaining <= REWIND_STORAGE_SLOTS {
+                    true -> remaining,
+                    false -> REWIND_STORAGE_SLOTS
+                };
+                bank.last_rewind_restored = true;
+            },
+            false -> {
+                bank.last_rewind_restored = false;
+            }
+        };
+        SavestateOpResult {
+            ok: env_ok,
+            ntst_bytes: ntst_len,
+            console_bytes: con_len,
+            checksum: ntst_chk
+        }
+    }
+}
+
+public machine slot_ntst_slice<'bank>(
+    bank: @'bank SavestateBank,
+    slot_index: u64
+) -> @'bank [u8]
+    reaches none
+{
+    let safe_slot: u64 = slot_index % SAVESTATE_SLOT_COUNT;
+    let off: u64 = slot_ntst_offset(safe_slot);
+    let len: u64 = match bank.slots[safe_slot].ntst_bytes_len <= NTST_ENVELOPE_SLOT_BYTES {
+        true -> bank.slots[safe_slot].ntst_bytes_len,
+        false -> 0u64
+    };
+    @bank.ntst_blobs[off..(off + len)]
+}
