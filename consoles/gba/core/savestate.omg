@@ -1,0 +1,1652 @@
+// Deterministic Binary Save-State Snapshot Codec (`ATLSST01`) for `GbaConsole`.
+//
+// Captures complete GBA CPU, Motherboard MMIO, Interrupts, Timers, DMA, PPU,
+// APU (including PSG & Direct Sound FIFO state), SIO/JOYBUS, EventWheel,
+// Cartridge Flash/EEPROM/GPIO state, EWRAM, IWRAM, Palette RAM, VRAM, OAM,
+// Cartridge Save RAM, and RGB555 Framebuffer into a single checksum-protected
+// binary image using the shared `{silicon_core}/binary_codec.omg` cursor and
+// FNV-1a 64-bit checksum primitives.
+
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_core}/binary_codec.omg as codec;
+use {silicon_core}/event_wheel.omg;
+use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
+use {silicon_interconnects}/serial_link.omg;
+use {silicon_memory}/eeprom.omg;
+use {silicon_memory}/flash_nand.omg;
+use apu.omg;
+use cartridge.omg;
+use console.omg;
+
+public const SAVESTATE_HEADER_BYTES: u64 = 24u64;
+public const SAVESTATE_VERSION: u32 = 1u32;
+
+public data SaveStateSerializeResult [copy] {
+    case Ok(bytes_written: u64, checksum: u64);
+    case BufferTooSmall(required_bytes: u64);
+}
+
+public data SaveStateDeserializeResult [copy] {
+    case Ok(bytes_read: u64, checksum: u64);
+    case InvalidMagic;
+    case UnsupportedVersion(found_version: u32);
+    case ChecksumMismatch(expected: u64, actual: u64);
+    case TruncatedBuffer;
+    case MemorySizeMismatch;
+}
+
+// ============================================================================
+// Shared `silicon_core::binary_codec` Adapters & Slice Helpers
+// ============================================================================
+
+public machine fnv1a_checksum_bytes(
+    bytes: @[u8],
+    start: u64,
+    length: u64
+) -> u64
+    requires start <= bytes.length && length <= bytes.length - start
+    reaches none
+{
+    |codec|::fnv1a_hash_bytes(@bytes[start..(start + length)])
+}
+
+machine write_i32_le(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    value: i32
+)
+    reaches none
+{
+    let raw: u32 = match value == -2147483648i32 {
+        true -> 0x8000_0000u32,
+        false ->
+            match value < 0i32 {
+                true -> ((value + 2147483647i32) as u32) +% 0x8000_0001u32,
+                false -> value as u32
+            }
+    };
+    |codec|::write_u32_le(cursor, output, raw);
+}
+
+machine read_bool8(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    |codec|::read_u8(cursor, input).value != 0u8
+}
+
+machine read_i32_le(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8]
+) -> i32
+    reaches none
+{
+    let raw: u32 = |codec|::read_u32_le(cursor, input).value;
+    let low31: i32 = (raw & 0x7FFF_FFFFu32) as i32;
+    transition (raw & 0x8000_0000u32) != 0u32 {
+        true -> (low31 -% 2147483647i32) -% 1i32,
+        false -> low31
+    }
+}
+
+machine write_len_prefixed_bytes(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    source: @[u8]
+)
+    reaches none
+{
+    |codec|::write_u32_le(cursor, output, (source.length & 0xFFFF_FFFFu64) as u32);
+    |codec|::write_bytes(cursor, output, source);
+}
+
+machine read_len_prefixed_bytes(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    destination: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let len_res: |codec|::ReadU32Result = |codec|::read_u32_le(cursor, input);
+    let expected_len: u64 = len_res.value as u64;
+    transition len_res.ok && (expected_len == destination.length) {
+        false -> mark_mismatch(cursor),
+        true -> |codec|::read_bytes(cursor, input, destination)
+    }
+
+    machine mark_mismatch(
+        cursor: @mutable |codec|::BinaryCursor
+    ) -> bool8
+        reaches none
+    {
+        cursor.overflowed = true;
+        false
+    }
+}
+
+machine write_len_prefixed_u16_slice(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    source: @[u16]
+)
+    reaches none
+{
+    |codec|::write_u32_le(cursor, output, (source.length & 0xFFFF_FFFFu64) as u32);
+    copy_loop(cursor, output, source, 0u64);
+
+    machine copy_loop(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        source: @[u16],
+        index: u64
+    )
+        requires index <= source.length
+        terminates by source.length - index
+        reaches none
+    {
+        transition index < source.length {
+            false -> {},
+            true -> copy_one(cursor, output, source, index)
+        }
+    }
+
+    machine copy_one(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        source: @[u16],
+        index: u64
+    )
+        requires index < source.length
+        terminates by source.length - index
+        reaches none
+    {
+        |codec|::write_u16_le(cursor, output, source[index]);
+        copy_loop(cursor, output, source, index + 1u64);
+    }
+}
+
+machine read_len_prefixed_u16_slice(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    destination: @mutable [u16]
+) -> bool8
+    reaches none
+{
+    let len_res: |codec|::ReadU32Result = |codec|::read_u32_le(cursor, input);
+    let expected_len: u64 = len_res.value as u64;
+    transition len_res.ok && (expected_len == destination.length) {
+        false -> mark_mismatch(cursor),
+        true -> read_loop(cursor, input, destination, 0u64)
+    }
+
+    machine mark_mismatch(
+        cursor: @mutable |codec|::BinaryCursor
+    ) -> bool8
+        reaches none
+    {
+        cursor.overflowed = true;
+        false
+    }
+
+    machine read_loop(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u16],
+        index: u64
+    ) -> bool8
+        requires index <= destination.length
+        terminates by destination.length - index
+        reaches none
+    {
+        transition index < destination.length {
+            false -> !cursor.overflowed,
+            true -> read_one(cursor, input, destination, index)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u16],
+        index: u64
+    ) -> bool8
+        requires index < destination.length
+        terminates by destination.length - index
+        reaches none
+    {
+        destination[index] = |codec|::read_u16_le(cursor, input).value;
+        read_loop(cursor, input, destination, index + 1u64)
+    }
+}
+
+// ============================================================================
+// Enum Tag Encoders / Decoders
+// ============================================================================
+
+machine encode_arch(
+    arch: |arm_regs|::ArmArchitecture
+) -> u8
+    reaches none
+{
+    transition arch {
+        |arm_regs|::ArmArchitecture::Arm7Tdmi -> 0u8,
+        |arm_regs|::ArmArchitecture::Arm926Ejs -> 1u8
+    }
+}
+
+machine decode_arch(
+    tag: u8
+) -> |arm_regs|::ArmArchitecture
+    reaches none
+{
+    transition tag {
+        1u8 -> |arm_regs|::ArmArchitecture::Arm926Ejs,
+        _ -> |arm_regs|::ArmArchitecture::Arm7Tdmi
+    }
+}
+
+machine encode_fault_policy(
+    policy: |fault|::FaultPolicy
+) -> u8
+    reaches none
+{
+    transition policy {
+        |fault|::FaultPolicy::HardwareAuthentic -> 0u8,
+        |fault|::FaultPolicy::HaltOnFatalCrash -> 1u8,
+        |fault|::FaultPolicy::HaltOnAnyBusFault -> 2u8
+    }
+}
+
+machine decode_fault_policy(
+    tag: u8
+) -> |fault|::FaultPolicy
+    reaches none
+{
+    transition tag {
+        0u8 -> |fault|::FaultPolicy::HardwareAuthentic,
+        2u8 -> |fault|::FaultPolicy::HaltOnAnyBusFault,
+        _ -> |fault|::FaultPolicy::HaltOnFatalCrash
+    }
+}
+
+machine encode_power_state(
+    power: |pins|::PowerState
+) -> u8
+    reaches none
+{
+    transition power {
+        |pins|::PowerState::Off -> 0u8,
+        |pins|::PowerState::Running -> 1u8,
+        |pins|::PowerState::Halted -> 2u8,
+        |pins|::PowerState::Stopped -> 3u8
+    }
+}
+
+machine decode_power_state(
+    tag: u8
+) -> |pins|::PowerState
+    reaches none
+{
+    transition tag {
+        0u8 -> |pins|::PowerState::Off,
+        2u8 -> |pins|::PowerState::Halted,
+        3u8 -> |pins|::PowerState::Stopped,
+        _ -> |pins|::PowerState::Running
+    }
+}
+
+machine encode_contact(
+    contact: |serial_link|::ContactState
+) -> u8
+    reaches none
+{
+    transition contact {
+        |serial_link|::ContactState::Disconnected -> 0u8,
+        |serial_link|::ContactState::Connected -> 1u8,
+        |serial_link|::ContactState::LooseContactBounce -> 2u8
+    }
+}
+
+machine decode_contact(
+    tag: u8
+) -> |serial_link|::ContactState
+    reaches none
+{
+    transition tag {
+        1u8 -> |serial_link|::ContactState::Connected,
+        2u8 -> |serial_link|::ContactState::LooseContactBounce,
+        _ -> |serial_link|::ContactState::Disconnected
+    }
+}
+
+machine encode_serial_mode(
+    mode: |serial_link|::SerialMode
+) -> u8
+    reaches none
+{
+    transition mode {
+        |serial_link|::SerialMode::Normal8Bit -> 0u8,
+        |serial_link|::SerialMode::Normal32Bit -> 1u8,
+        |serial_link|::SerialMode::MultiPlayer16Bit -> 2u8,
+        |serial_link|::SerialMode::Uart -> 3u8
+    }
+}
+
+machine decode_serial_mode(
+    tag: u8
+) -> |serial_link|::SerialMode
+    reaches none
+{
+    transition tag {
+        0u8 -> |serial_link|::SerialMode::Normal8Bit,
+        1u8 -> |serial_link|::SerialMode::Normal32Bit,
+        3u8 -> |serial_link|::SerialMode::Uart,
+        _ -> |serial_link|::SerialMode::MultiPlayer16Bit
+    }
+}
+
+machine encode_save_kind(
+    kind: |cartridge|::SaveMediaKind
+) -> u8
+    reaches none
+{
+    transition kind {
+        |cartridge|::SaveMediaKind::None -> 0u8,
+        |cartridge|::SaveMediaKind::Sram -> 1u8,
+        |cartridge|::SaveMediaKind::Flash64 -> 2u8,
+        |cartridge|::SaveMediaKind::Flash128 -> 3u8,
+        |cartridge|::SaveMediaKind::Eeprom512B -> 4u8,
+        |cartridge|::SaveMediaKind::Eeprom8KB -> 5u8,
+        |cartridge|::SaveMediaKind::EepromAuto -> 6u8
+    }
+}
+
+machine decode_save_kind(
+    tag: u8
+) -> |cartridge|::SaveMediaKind
+    reaches none
+{
+    transition tag {
+        1u8 -> |cartridge|::SaveMediaKind::Sram,
+        2u8 -> |cartridge|::SaveMediaKind::Flash64,
+        3u8 -> |cartridge|::SaveMediaKind::Flash128,
+        4u8 -> |cartridge|::SaveMediaKind::Eeprom512B,
+        5u8 -> |cartridge|::SaveMediaKind::Eeprom8KB,
+        6u8 -> |cartridge|::SaveMediaKind::EepromAuto,
+        _ -> |cartridge|::SaveMediaKind::None
+    }
+}
+
+machine encode_flash_size(
+    size: |flash_nand|::GbaFlashSize
+) -> u8
+    reaches none
+{
+    transition size {
+        |flash_nand|::GbaFlashSize::Size64KB -> 0u8,
+        |flash_nand|::GbaFlashSize::Size128KB -> 1u8
+    }
+}
+
+machine decode_flash_size(
+    tag: u8
+) -> |flash_nand|::GbaFlashSize
+    reaches none
+{
+    transition tag {
+        1u8 -> |flash_nand|::GbaFlashSize::Size128KB,
+        _ -> |flash_nand|::GbaFlashSize::Size64KB
+    }
+}
+
+machine encode_flash_phase(
+    phase: |flash_nand|::GbaFlashPhase
+) -> u8
+    reaches none
+{
+    transition phase {
+        |flash_nand|::GbaFlashPhase::Ready -> 0u8,
+        |flash_nand|::GbaFlashPhase::Command1 -> 1u8,
+        |flash_nand|::GbaFlashPhase::Command2 -> 2u8,
+        |flash_nand|::GbaFlashPhase::EraseCommand1 -> 3u8,
+        |flash_nand|::GbaFlashPhase::EraseCommand2 -> 4u8,
+        |flash_nand|::GbaFlashPhase::EraseCommand3 -> 5u8,
+        |flash_nand|::GbaFlashPhase::WriteByte -> 6u8,
+        |flash_nand|::GbaFlashPhase::BankSwitch -> 7u8
+    }
+}
+
+machine decode_flash_phase(
+    tag: u8
+) -> |flash_nand|::GbaFlashPhase
+    reaches none
+{
+    transition tag {
+        1u8 -> |flash_nand|::GbaFlashPhase::Command1,
+        2u8 -> |flash_nand|::GbaFlashPhase::Command2,
+        3u8 -> |flash_nand|::GbaFlashPhase::EraseCommand1,
+        4u8 -> |flash_nand|::GbaFlashPhase::EraseCommand2,
+        5u8 -> |flash_nand|::GbaFlashPhase::EraseCommand3,
+        6u8 -> |flash_nand|::GbaFlashPhase::WriteByte,
+        7u8 -> |flash_nand|::GbaFlashPhase::BankSwitch,
+        _ -> |flash_nand|::GbaFlashPhase::Ready
+    }
+}
+
+machine encode_flash_busy(
+    busy: |flash_nand|::GbaFlashBusyOp
+) -> u8
+    reaches none
+{
+    transition busy {
+        |flash_nand|::GbaFlashBusyOp::Idle -> 0u8,
+        |flash_nand|::GbaFlashBusyOp::ProgrammingByte -> 1u8,
+        |flash_nand|::GbaFlashBusyOp::ErasingSector -> 2u8,
+        |flash_nand|::GbaFlashBusyOp::ErasingChip -> 3u8
+    }
+}
+
+machine decode_flash_busy(
+    tag: u8
+) -> |flash_nand|::GbaFlashBusyOp
+    reaches none
+{
+    transition tag {
+        1u8 -> |flash_nand|::GbaFlashBusyOp::ProgrammingByte,
+        2u8 -> |flash_nand|::GbaFlashBusyOp::ErasingSector,
+        3u8 -> |flash_nand|::GbaFlashBusyOp::ErasingChip,
+        _ -> |flash_nand|::GbaFlashBusyOp::Idle
+    }
+}
+
+machine encode_eeprom_size(
+    size: |eeprom|::EepromSizeKind
+) -> u8
+    reaches none
+{
+    transition size {
+        |eeprom|::EepromSizeKind::AutoDetect -> 0u8,
+        |eeprom|::EepromSizeKind::Size512B -> 1u8,
+        |eeprom|::EepromSizeKind::Size8KB -> 2u8
+    }
+}
+
+machine decode_eeprom_size(
+    tag: u8
+) -> |eeprom|::EepromSizeKind
+    reaches none
+{
+    transition tag {
+        1u8 -> |eeprom|::EepromSizeKind::Size512B,
+        2u8 -> |eeprom|::EepromSizeKind::Size8KB,
+        _ -> |eeprom|::EepromSizeKind::AutoDetect
+    }
+}
+
+machine encode_eeprom_phase(
+    phase: |eeprom|::EepromPhase
+) -> u8
+    reaches none
+{
+    transition phase {
+        |eeprom|::EepromPhase::Idle -> 0u8,
+        |eeprom|::EepromPhase::ReadingCommand -> 1u8,
+        |eeprom|::EepromPhase::ReadingAddress -> 2u8,
+        |eeprom|::EepromPhase::ReadingWriteData -> 3u8,
+        |eeprom|::EepromPhase::AwaitingStopBit -> 4u8,
+        |eeprom|::EepromPhase::OutputDummyBits -> 5u8,
+        |eeprom|::EepromPhase::OutputDataBits -> 6u8,
+        |eeprom|::EepromPhase::BusyWriting -> 7u8
+    }
+}
+
+machine decode_eeprom_phase(
+    tag: u8
+) -> |eeprom|::EepromPhase
+    reaches none
+{
+    transition tag {
+        1u8 -> |eeprom|::EepromPhase::ReadingCommand,
+        2u8 -> |eeprom|::EepromPhase::ReadingAddress,
+        3u8 -> |eeprom|::EepromPhase::ReadingWriteData,
+        4u8 -> |eeprom|::EepromPhase::AwaitingStopBit,
+        5u8 -> |eeprom|::EepromPhase::OutputDummyBits,
+        6u8 -> |eeprom|::EepromPhase::OutputDataBits,
+        7u8 -> |eeprom|::EepromPhase::BusyWriting,
+        _ -> |eeprom|::EepromPhase::Idle
+    }
+}
+
+machine encode_eeprom_cmd(
+    command: |eeprom|::EepromCommand
+) -> u8
+    reaches none
+{
+    transition command {
+        |eeprom|::EepromCommand::None -> 0u8,
+        |eeprom|::EepromCommand::Read -> 1u8,
+        |eeprom|::EepromCommand::Write -> 2u8
+    }
+}
+
+machine decode_eeprom_cmd(
+    tag: u8
+) -> |eeprom|::EepromCommand
+    reaches none
+{
+    transition tag {
+        1u8 -> |eeprom|::EepromCommand::Read,
+        2u8 -> |eeprom|::EepromCommand::Write,
+        _ -> |eeprom|::EepromCommand::None
+    }
+}
+
+// ============================================================================
+// Subsystem Serializers
+// ============================================================================
+
+machine write_fifo(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    fifo: @|apu|::DirectSoundFifo
+)
+    reaches none
+{
+    |codec|::write_bytes(cursor, output, @fifo.buffer[..]);
+    |codec|::write_u8(cursor, output, fifo.read_index);
+    |codec|::write_u8(cursor, output, fifo.write_index);
+    |codec|::write_u8(cursor, output, fifo.count);
+    |codec|::write_u8(cursor, output, fifo.current_sample);
+}
+
+machine read_fifo(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    fifo: @mutable |apu|::DirectSoundFifo
+)
+    reaches none
+{
+    _ = |codec|::read_bytes(cursor, input, @mutable fifo.buffer[..]);
+    fifo.read_index = |codec|::read_u8(cursor, input).value;
+    fifo.write_index = |codec|::read_u8(cursor, input).value;
+    fifo.count = |codec|::read_u8(cursor, input).value;
+    fifo.current_sample = |codec|::read_u8(cursor, input).value;
+}
+
+machine write_square(
+    cursor: @mutable |codec|::BinaryCursor,
+    output: @mutable [u8],
+    channel: @|apu|::PsgSquareState
+)
+    reaches none
+{
+    |codec|::write_bool8(cursor, output, channel.enabled);
+    |codec|::write_u8(cursor, output, channel.duty_step);
+    write_i32_le(cursor, output, channel.freq_timer);
+    |codec|::write_u8(cursor, output, channel.volume);
+    |codec|::write_u8(cursor, output, channel.env_timer);
+    |codec|::write_u8(cursor, output, channel.length_counter);
+    |codec|::write_u16_le(cursor, output, channel.sweep_shadow);
+    |codec|::write_u8(cursor, output, channel.sweep_timer);
+}
+
+machine read_square(
+    cursor: @mutable |codec|::BinaryCursor,
+    input: @[u8],
+    channel: @mutable |apu|::PsgSquareState
+)
+    reaches none
+{
+    channel.enabled = read_bool8(cursor, input);
+    channel.duty_step = |codec|::read_u8(cursor, input).value;
+    channel.freq_timer = read_i32_le(cursor, input);
+    channel.volume = |codec|::read_u8(cursor, input).value;
+    channel.env_timer = |codec|::read_u8(cursor, input).value;
+    channel.length_counter = |codec|::read_u8(cursor, input).value;
+    channel.sweep_shadow = |codec|::read_u16_le(cursor, input).value;
+    channel.sweep_timer = |codec|::read_u8(cursor, input).value;
+}
+
+// ============================================================================
+// Public Save-State Serialize & Deserialize Entry Points
+// ============================================================================
+
+public machine serialize_gba_savestate<'mem>(
+    console: @|console|::GbaConsole<'mem>,
+    out_buffer: @mutable [u8]
+) -> SaveStateSerializeResult
+    reaches none
+{
+    mutable cursor: |codec|::BinaryCursor = |codec|::BinaryCursor {
+        offset: SAVESTATE_HEADER_BYTES,
+        overflowed: out_buffer.length < SAVESTATE_HEADER_BYTES
+    };
+
+    // 1. Console top-level metadata
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.console_index);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.tier1_enabled);
+
+    // 2. ARM7TDMI CPU state
+    write_u32_arr16(@mutable cursor, out_buffer, @console.cpu.gpr, 0u64);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.cpsr);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.spsr);
+    write_u32_arr7(@mutable cursor, out_buffer, @console.cpu.fiq_r8_r14, 0u64);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.svc_r13_r14[0u64]);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.svc_r13_r14[1u64]);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.abt_r13_r14[0u64]);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.abt_r13_r14[1u64]);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.irq_r13_r14[0u64]);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.irq_r13_r14[1u64]);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.und_r13_r14[0u64]);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.und_r13_r14[1u64]);
+    write_u32_arr7(@mutable cursor, out_buffer, @console.cpu.usr_r8_r14, 0u64);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.spsr_fiq);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.spsr_svc);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.spsr_abt);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.spsr_irq);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.spsr_und);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.cpu.pipeline_flushed);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.cpu.halted);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.cpu.total_cycles);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_arch(console.cpu.architecture));
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_fault_policy(console.cpu.fault_policy));
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.console_index);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.cpu.open_bus_storm_counter);
+
+    // 3. Board scalar latches
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.keyinput);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.keycnt);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.waitcnt);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.bios_latch);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.open_bus_latch);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.cpu_pc);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.dma_cycles_accumulated);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.horizon_invalidated);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.dma_pending_immediate);
+
+    // 4. Interrupt controller
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.interrupts.ie);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.interrupts.if_flags);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.interrupts.ime);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.interrupts.postflg);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.interrupts.haltcnt);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_power_state(console.board.interrupts.power_state));
+
+    // 5. Timers
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.timers.last_sync_cycle);
+    write_timers(@mutable cursor, out_buffer, console, 0u64);
+
+    // 6. DMA
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.dma.total_transfers);
+    write_dmas(@mutable cursor, out_buffer, console, 0u64);
+
+    // 7. PPU
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.dispcnt);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.greenswap);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.dispstat);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.vcount);
+    write_u16_arr4(@mutable cursor, out_buffer, @console.board.ppu.bg_cnt, 0u64);
+    write_u16_arr4(@mutable cursor, out_buffer, @console.board.ppu.bg_hofs, 0u64);
+    write_u16_arr4(@mutable cursor, out_buffer, @console.board.ppu.bg_vofs, 0u64);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bg2_pa);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bg2_pb);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bg2_pc);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bg2_pd);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.ppu.bg2_x);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.ppu.bg2_y);
+    write_i32_le(@mutable cursor, out_buffer, console.board.ppu.bg2_ref_x);
+    write_i32_le(@mutable cursor, out_buffer, console.board.ppu.bg2_ref_y);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bg3_pa);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bg3_pb);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bg3_pc);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bg3_pd);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.ppu.bg3_x);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.ppu.bg3_y);
+    write_i32_le(@mutable cursor, out_buffer, console.board.ppu.bg3_ref_x);
+    write_i32_le(@mutable cursor, out_buffer, console.board.ppu.bg3_ref_y);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.win0h);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.win1h);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.win0v);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.win1v);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.winin);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.winout);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.mosaic);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bldcnt);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bldalpha);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.ppu.bldy);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.ppu.line_cycle);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.ppu.in_hblank);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.ppu.last_sync_cycle);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.ppu.frame_count);
+
+    // 8. APU (registers + wave RAM + FIFOs + PSG synthesizers)
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound1cnt_l);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound1cnt_h);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound1cnt_x);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound2cnt_l);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound2cnt_h);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound3cnt_l);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound3cnt_h);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound3cnt_x);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound4cnt_l);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.sound4cnt_h);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.soundcnt_l);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.soundcnt_h);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.soundcnt_x);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.soundbias);
+    |codec|::write_bytes(@mutable cursor, out_buffer, @console.board.apu.wave_ram[..]);
+    write_fifo(@mutable cursor, out_buffer, @console.board.apu.fifo_a);
+    write_fifo(@mutable cursor, out_buffer, @console.board.apu.fifo_b);
+    write_square(@mutable cursor, out_buffer, @console.board.apu.ch1);
+    write_square(@mutable cursor, out_buffer, @console.board.apu.ch2);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.apu.ch3.enabled);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.apu.ch3.sample_index);
+    write_i32_le(@mutable cursor, out_buffer, console.board.apu.ch3.freq_timer);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.ch3.length_counter);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.apu.ch4.enabled);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.apu.ch4.lfsr);
+    write_i32_le(@mutable cursor, out_buffer, console.board.apu.ch4.freq_timer);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.apu.ch4.volume);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.apu.ch4.env_timer);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.apu.ch4.length_counter);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.apu.frame_seq_tick);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.apu.frame_seq_samples);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.apu.last_sync_cycle);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.apu.total_samples_generated);
+
+    // 9. SIO / JOYBUS / Multi-link bus
+    write_u16_arr4(@mutable cursor, out_buffer, @console.board.sio.siomulti, 0u64);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.sio.siocnt);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.sio.siomlt_send);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.sio.rcnt);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.sio.slot_index);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_contact(console.board.sio.joybus.contact));
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.sio.joybus.joy_cnt);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.sio.joybus.joy_stat);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.sio.joybus.joy_recv);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.sio.joybus.joy_trans);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.sio.joybus.irq_pending);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.sio.joybus.transactions_completed);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_serial_mode(console.board.sio.link_bus.mode));
+    write_link_slots(@mutable cursor, out_buffer, console, 0u64);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.sio.link_bus.active_transfer);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.sio.link_bus.last_transfer_cycle);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.sio.link_bus.transfer_count);
+
+    // 10. Cartridge + Flash + EEPROM + GPIO state
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.cartridge.seated);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_save_kind(console.board.cartridge.save_kind));
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.cartridge.rom_size_bytes);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.cartridge.unplug_count);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.cartridge.gpio.enabled);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.cartridge.gpio.data_reg);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.cartridge.gpio.direction);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.cartridge.gpio.control);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.cartridge.gpio.rumble_active);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.gpio.solar_level);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.cartridge.gpio.tilt_x);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.cartridge.gpio.tilt_y);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.cartridge.gpio.gyro_z);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.gpio.rtc_status);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_flash_size(console.board.cartridge.flash.size_kind));
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.flash.manufacturer_id);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.flash.device_id);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_flash_phase(console.board.cartridge.flash.phase));
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.cartridge.flash.id_mode);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.flash.active_bank);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_flash_busy(console.board.cartridge.flash.busy_operation));
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.flash.busy_bank);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.cartridge.flash.busy_address);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.flash.busy_target_value);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.cartridge.flash.busy_cycles_remaining);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.cartridge.flash.busy_cycles_total);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.cartridge.flash.toggle_bit);
+    |codec|::write_bool8(@mutable cursor, out_buffer, console.board.cartridge.flash.power_interrupted);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.cartridge.flash.corrupted_sector_mask);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.cartridge.flash.last_corrupted_offset);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_eeprom_size(console.board.cartridge.eeprom.size_kind));
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.eeprom.address_width);
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_eeprom_phase(console.board.cartridge.eeprom.phase));
+    |codec|::write_u8(@mutable cursor, out_buffer, encode_eeprom_cmd(console.board.cartridge.eeprom.command));
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.eeprom.bits_received);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.eeprom.shift_command);
+    |codec|::write_u16_le(@mutable cursor, out_buffer, console.board.cartridge.eeprom.shift_address);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.board.cartridge.eeprom.shift_data);
+    |codec|::write_u8(@mutable cursor, out_buffer, console.board.cartridge.eeprom.output_bits_remaining);
+    |codec|::write_u32_le(@mutable cursor, out_buffer, console.board.cartridge.eeprom.busy_cycles_remaining);
+
+    // 11. EventWheel<32>
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.event_wheel.count);
+    |codec|::write_u64_le(@mutable cursor, out_buffer, console.event_wheel.next_sequence);
+    write_events(@mutable cursor, out_buffer, console, 0u64, console.event_wheel.count);
+
+    // 12. All GBA RAM banks + Cartridge Save RAM + RGB555 Framebuffer
+    write_len_prefixed_bytes(@mutable cursor, out_buffer, console.board.memory.ewram[..]);
+    write_len_prefixed_bytes(@mutable cursor, out_buffer, console.board.memory.iwram[..]);
+    write_len_prefixed_bytes(@mutable cursor, out_buffer, console.board.memory.palette_ram[..]);
+    write_len_prefixed_bytes(@mutable cursor, out_buffer, console.board.memory.vram[..]);
+    write_len_prefixed_bytes(@mutable cursor, out_buffer, console.board.memory.oam[..]);
+    write_len_prefixed_bytes(@mutable cursor, out_buffer, console.board.memory.save_ram[..]);
+    write_len_prefixed_u16_slice(@mutable cursor, out_buffer, console.board.memory.framebuffer[..]);
+
+    let total_bytes: u64 = cursor.offset;
+    transition cursor.overflowed || (total_bytes > out_buffer.length) || (total_bytes < SAVESTATE_HEADER_BYTES) {
+        true -> SaveStateSerializeResult::BufferTooSmall { required_bytes: out_buffer.length +% 1u64 },
+        false -> finalize_header(out_buffer, total_bytes)
+    }
+
+    machine finalize_header(
+        out_buffer: @mutable [u8],
+        total_bytes: u64
+    ) -> SaveStateSerializeResult
+        requires total_bytes >= SAVESTATE_HEADER_BYTES && total_bytes <= out_buffer.length
+        reaches none
+    {
+        let payload_len: u64 = total_bytes - SAVESTATE_HEADER_BYTES;
+        let checksum: u64 = fnv1a_checksum_bytes(out_buffer, SAVESTATE_HEADER_BYTES, payload_len);
+        mutable header_cursor: |codec|::BinaryCursor = |codec|::create_cursor();
+        // Magic "ATLSST01"
+        |codec|::write_bytes(@mutable header_cursor, out_buffer, "ATLSST01");
+        |codec|::write_u32_le(@mutable header_cursor, out_buffer, SAVESTATE_VERSION);
+        |codec|::write_u32_le(@mutable header_cursor, out_buffer, (payload_len & 0xFFFF_FFFFu64) as u32);
+        |codec|::write_u64_le(@mutable header_cursor, out_buffer, checksum);
+        SaveStateSerializeResult::Ok { bytes_written: total_bytes, checksum: checksum }
+    }
+
+    machine write_u32_arr16(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        arr: @[u32; 16],
+        index: u64
+    )
+        requires index <= 16u64
+        terminates by 16u64 - index
+        reaches none
+    {
+        transition index < 16u64 {
+            false -> {},
+            true -> step_u32_16(cursor, output, arr, index)
+        }
+    }
+
+    machine step_u32_16(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        arr: @[u32; 16],
+        index: u64
+    )
+        requires index < 16u64
+        terminates by 16u64 - index
+        reaches none
+    {
+        |codec|::write_u32_le(cursor, output, arr[index]);
+        write_u32_arr16(cursor, output, arr, index + 1u64);
+    }
+
+    machine write_u32_arr7(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        arr: @[u32; 7],
+        index: u64
+    )
+        requires index <= 7u64
+        terminates by 7u64 - index
+        reaches none
+    {
+        transition index < 7u64 {
+            false -> {},
+            true -> step_u32_7(cursor, output, arr, index)
+        }
+    }
+
+    machine step_u32_7(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        arr: @[u32; 7],
+        index: u64
+    )
+        requires index < 7u64
+        terminates by 7u64 - index
+        reaches none
+    {
+        |codec|::write_u32_le(cursor, output, arr[index]);
+        write_u32_arr7(cursor, output, arr, index + 1u64);
+    }
+
+    machine write_u16_arr4(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        arr: @[u16; 4],
+        index: u64
+    )
+        requires index <= 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        transition index < 4u64 {
+            false -> {},
+            true -> step_u16_4(cursor, output, arr, index)
+        }
+    }
+
+    machine step_u16_4(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        arr: @[u16; 4],
+        index: u64
+    )
+        requires index < 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        |codec|::write_u16_le(cursor, output, arr[index]);
+        write_u16_arr4(cursor, output, arr, index + 1u64);
+    }
+
+    machine write_timers(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        console: @|console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index <= 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        transition index < 4u64 {
+            false -> {},
+            true -> step_timer(cursor, output, console, index)
+        }
+    }
+
+    machine step_timer(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        console: @|console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index < 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        |codec|::write_u16_le(cursor, output, console.board.timers.channels[index].reload);
+        |codec|::write_u16_le(cursor, output, console.board.timers.channels[index].counter);
+        |codec|::write_u16_le(cursor, output, console.board.timers.channels[index].control);
+        |codec|::write_u32_le(cursor, output, console.board.timers.channels[index].prescaler_remainder);
+        write_timers(cursor, output, console, index + 1u64);
+    }
+
+    machine write_dmas(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        console: @|console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index <= 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        transition index < 4u64 {
+            false -> {},
+            true -> step_dma(cursor, output, console, index)
+        }
+    }
+
+    machine step_dma(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        console: @|console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index < 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        |codec|::write_u32_le(cursor, output, console.board.dma.channels[index].sad);
+        |codec|::write_u32_le(cursor, output, console.board.dma.channels[index].dad);
+        |codec|::write_u16_le(cursor, output, console.board.dma.channels[index].cnt_l);
+        |codec|::write_u16_le(cursor, output, console.board.dma.channels[index].cnt_h);
+        |codec|::write_u32_le(cursor, output, console.board.dma.channels[index].internal_sad);
+        |codec|::write_u32_le(cursor, output, console.board.dma.channels[index].internal_dad);
+        |codec|::write_u32_le(cursor, output, console.board.dma.channels[index].internal_count);
+        |codec|::write_bool8(cursor, output, console.board.dma.channels[index].pending_trigger);
+        |codec|::write_bool8(cursor, output, console.board.dma.channels[index].sound_fifo_mode);
+        |codec|::write_u32_le(cursor, output, console.board.dma.channels[index].last_transferred_word);
+        write_dmas(cursor, output, console, index + 1u64);
+    }
+
+    machine write_link_slots(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        console: @|console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index <= 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        transition index < 4u64 {
+            false -> {},
+            true -> step_slot(cursor, output, console, index)
+        }
+    }
+
+    machine step_slot(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        console: @|console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index < 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        |codec|::write_u32_le(cursor, output, console.board.sio.link_bus.slots[index].console_id);
+        |codec|::write_u8(cursor, output, encode_contact(console.board.sio.link_bus.slots[index].contact));
+        |codec|::write_bool8(cursor, output, console.board.sio.link_bus.slots[index].si_line_low);
+        |codec|::write_bool8(cursor, output, console.board.sio.link_bus.slots[index].sd_line_high);
+        |codec|::write_u16_le(cursor, output, console.board.sio.link_bus.slots[index].tx_word_16);
+        |codec|::write_u32_le(cursor, output, console.board.sio.link_bus.slots[index].tx_word_32);
+        |codec|::write_bool8(cursor, output, console.board.sio.link_bus.slots[index].transfer_error);
+        write_link_slots(cursor, output, console, index + 1u64);
+    }
+
+    machine write_events(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        console: @|console|::GbaConsole<'mem>,
+        index: u64,
+        count: u64
+    )
+        requires index <= count && count <= 32u64
+        terminates by count - index
+        reaches none
+    {
+        transition index < count {
+            false -> {},
+            true -> step_event(cursor, output, console, index, count)
+        }
+    }
+
+    machine step_event(
+        cursor: @mutable |codec|::BinaryCursor,
+        output: @mutable [u8],
+        console: @|console|::GbaConsole<'mem>,
+        index: u64,
+        count: u64
+    )
+        requires index < count && count <= 32u64
+        terminates by count - index
+        reaches none
+    {
+        |codec|::write_bool8(cursor, output, console.event_wheel.entries[index].active);
+        |codec|::write_u64_le(cursor, output, console.event_wheel.entries[index].trigger_cycle);
+        |codec|::write_u64_le(cursor, output, console.event_wheel.entries[index].sequence_order);
+        |codec|::write_u32_le(cursor, output, console.event_wheel.entries[index].console_index);
+        |codec|::write_u32_le(cursor, output, console.event_wheel.entries[index].event_kind);
+        |codec|::write_u64_le(cursor, output, console.event_wheel.entries[index].payload_primary);
+        |codec|::write_u64_le(cursor, output, console.event_wheel.entries[index].payload_secondary);
+        write_events(cursor, output, console, index + 1u64, count);
+    }
+}
+
+public machine deserialize_gba_savestate<'mem>(
+    console: @mutable |console|::GbaConsole<'mem>,
+    snapshot: @[u8]
+) -> SaveStateDeserializeResult
+    reaches none
+{
+    transition snapshot.length < SAVESTATE_HEADER_BYTES {
+        true -> SaveStateDeserializeResult::TruncatedBuffer,
+        false -> validate_header(console, snapshot)
+    }
+
+    machine validate_header(
+        console: @mutable |console|::GbaConsole<'mem>,
+        snapshot: @[u8]
+    ) -> SaveStateDeserializeResult
+        requires snapshot.length >= SAVESTATE_HEADER_BYTES
+        reaches none
+    {
+        let magic_ok: bool8 = (snapshot[0u64] == 0x41u8) && (snapshot[1u64] == 0x54u8) && (snapshot[2u64] == 0x4Cu8) && (snapshot[3u64] == 0x53u8)
+            && (snapshot[4u64] == 0x53u8) && (snapshot[5u64] == 0x54u8) && (snapshot[6u64] == 0x30u8) && (snapshot[7u64] == 0x31u8);
+        transition magic_ok {
+            false -> SaveStateDeserializeResult::InvalidMagic,
+            true -> check_version_and_checksum(console, snapshot)
+        }
+    }
+
+    machine check_version_and_checksum(
+        console: @mutable |console|::GbaConsole<'mem>,
+        snapshot: @[u8]
+    ) -> SaveStateDeserializeResult
+        requires snapshot.length >= SAVESTATE_HEADER_BYTES
+        reaches none
+    {
+        mutable header_cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: 8u64, overflowed: false };
+        let version: u32 = |codec|::read_u32_le(@mutable header_cursor, snapshot).value;
+        let payload_len: u64 = |codec|::read_u32_le(@mutable header_cursor, snapshot).value as u64;
+        let expected_sum: u64 = |codec|::read_u64_le(@mutable header_cursor, snapshot).value;
+        transition version != SAVESTATE_VERSION {
+            true -> SaveStateDeserializeResult::UnsupportedVersion { found_version: version },
+            false -> verify_payload_bounds(console, snapshot, payload_len, expected_sum)
+        }
+    }
+
+    machine verify_payload_bounds(
+        console: @mutable |console|::GbaConsole<'mem>,
+        snapshot: @[u8],
+        payload_len: u64,
+        expected_sum: u64
+    ) -> SaveStateDeserializeResult
+        requires snapshot.length >= SAVESTATE_HEADER_BYTES
+        reaches none
+    {
+        transition payload_len <= snapshot.length - SAVESTATE_HEADER_BYTES {
+            false -> SaveStateDeserializeResult::TruncatedBuffer,
+            true -> verify_checksum(console, snapshot, payload_len, expected_sum)
+        }
+    }
+
+    machine verify_checksum(
+        console: @mutable |console|::GbaConsole<'mem>,
+        snapshot: @[u8],
+        payload_len: u64,
+        expected_sum: u64
+    ) -> SaveStateDeserializeResult
+        requires snapshot.length >= SAVESTATE_HEADER_BYTES && payload_len <= snapshot.length - SAVESTATE_HEADER_BYTES
+        reaches none
+    {
+        let actual_sum: u64 = fnv1a_checksum_bytes(snapshot, SAVESTATE_HEADER_BYTES, payload_len);
+        transition actual_sum == expected_sum {
+            false -> SaveStateDeserializeResult::ChecksumMismatch { expected: expected_sum, actual: actual_sum },
+            true -> apply_verified_gba_savestate_payload(console, @snapshot[0u64..(SAVESTATE_HEADER_BYTES + payload_len)], actual_sum)
+        }
+    }
+}
+
+public machine apply_verified_gba_savestate_payload<'mem>(
+    console: @mutable |console|::GbaConsole<'mem>,
+    snapshot: @[u8],
+    checksum: u64
+) -> SaveStateDeserializeResult
+    reaches none
+{
+    apply_snapshot(console, snapshot, checksum)
+
+    machine apply_snapshot(
+        console: @mutable |console|::GbaConsole<'mem>,
+        snapshot: @[u8],
+        checksum: u64
+    ) -> SaveStateDeserializeResult
+        reaches none
+    {
+        mutable cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: SAVESTATE_HEADER_BYTES, overflowed: false };
+
+        // 1. Console metadata
+        console.console_index = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.tier1_enabled = read_bool8(@mutable cursor, snapshot);
+
+        // 2. ARM7TDMI CPU state
+        read_u32_arr16(@mutable cursor, snapshot, @mutable console.cpu.gpr, 0u64);
+        console.cpu.cpsr = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.spsr = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        read_u32_arr7(@mutable cursor, snapshot, @mutable console.cpu.fiq_r8_r14, 0u64);
+        console.cpu.svc_r13_r14[0u64] = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.svc_r13_r14[1u64] = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.abt_r13_r14[0u64] = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.abt_r13_r14[1u64] = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.irq_r13_r14[0u64] = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.irq_r13_r14[1u64] = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.und_r13_r14[0u64] = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.und_r13_r14[1u64] = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        read_u32_arr7(@mutable cursor, snapshot, @mutable console.cpu.usr_r8_r14, 0u64);
+        console.cpu.spsr_fiq = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.spsr_svc = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.spsr_abt = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.spsr_irq = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.spsr_und = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.pipeline_flushed = read_bool8(@mutable cursor, snapshot);
+        console.cpu.halted = read_bool8(@mutable cursor, snapshot);
+        console.cpu.total_cycles = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        console.cpu.architecture = decode_arch(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.cpu.fault_policy = decode_fault_policy(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.cpu.console_index = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.cpu.open_bus_storm_counter = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+
+        // 3. Board scalar latches
+        console.board.keyinput = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.keycnt = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.waitcnt = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.bios_latch = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.open_bus_latch = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.cpu_pc = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.dma_cycles_accumulated = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        console.board.horizon_invalidated = read_bool8(@mutable cursor, snapshot);
+        console.board.dma_pending_immediate = read_bool8(@mutable cursor, snapshot);
+
+        // 4. Interrupt controller
+        console.board.interrupts.ie = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.interrupts.if_flags = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.interrupts.ime = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.interrupts.postflg = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.interrupts.haltcnt = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.interrupts.power_state = decode_power_state(|codec|::read_u8(@mutable cursor, snapshot).value);
+
+        // 5. Timers
+        console.board.timers.last_sync_cycle = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        read_timers(@mutable cursor, snapshot, console, 0u64);
+
+        // 6. DMA
+        console.board.dma.total_transfers = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        read_dmas(@mutable cursor, snapshot, console, 0u64);
+
+        // 7. PPU
+        console.board.ppu.dispcnt = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.greenswap = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.dispstat = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.vcount = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        read_u16_arr4(@mutable cursor, snapshot, @mutable console.board.ppu.bg_cnt, 0u64);
+        read_u16_arr4(@mutable cursor, snapshot, @mutable console.board.ppu.bg_hofs, 0u64);
+        read_u16_arr4(@mutable cursor, snapshot, @mutable console.board.ppu.bg_vofs, 0u64);
+        console.board.ppu.bg2_pa = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg2_pb = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg2_pc = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg2_pd = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg2_x = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg2_y = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg2_ref_x = read_i32_le(@mutable cursor, snapshot);
+        console.board.ppu.bg2_ref_y = read_i32_le(@mutable cursor, snapshot);
+        console.board.ppu.bg3_pa = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg3_pb = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg3_pc = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg3_pd = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg3_x = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg3_y = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bg3_ref_x = read_i32_le(@mutable cursor, snapshot);
+        console.board.ppu.bg3_ref_y = read_i32_le(@mutable cursor, snapshot);
+        console.board.ppu.win0h = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.win1h = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.win0v = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.win1v = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.winin = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.winout = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.mosaic = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bldcnt = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bldalpha = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.bldy = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.ppu.line_cycle = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.ppu.in_hblank = read_bool8(@mutable cursor, snapshot);
+        console.board.ppu.last_sync_cycle = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        console.board.ppu.frame_count = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+
+        // 8. APU
+        console.board.apu.sound1cnt_l = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.sound1cnt_h = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.sound1cnt_x = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.sound2cnt_l = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.sound2cnt_h = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.sound3cnt_l = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.sound3cnt_h = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.sound3cnt_x = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.sound4cnt_l = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.sound4cnt_h = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.soundcnt_l = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.soundcnt_h = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.soundcnt_x = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.soundbias = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        _ = |codec|::read_bytes(@mutable cursor, snapshot, @mutable console.board.apu.wave_ram[..]);
+        read_fifo(@mutable cursor, snapshot, @mutable console.board.apu.fifo_a);
+        read_fifo(@mutable cursor, snapshot, @mutable console.board.apu.fifo_b);
+        read_square(@mutable cursor, snapshot, @mutable console.board.apu.ch1);
+        read_square(@mutable cursor, snapshot, @mutable console.board.apu.ch2);
+        console.board.apu.ch3.enabled = read_bool8(@mutable cursor, snapshot);
+        console.board.apu.ch3.sample_index = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.apu.ch3.freq_timer = read_i32_le(@mutable cursor, snapshot);
+        console.board.apu.ch3.length_counter = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.ch4.enabled = read_bool8(@mutable cursor, snapshot);
+        console.board.apu.ch4.lfsr = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.apu.ch4.freq_timer = read_i32_le(@mutable cursor, snapshot);
+        console.board.apu.ch4.volume = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.apu.ch4.env_timer = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.apu.ch4.length_counter = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.apu.frame_seq_tick = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.apu.frame_seq_samples = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.apu.last_sync_cycle = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        console.board.apu.total_samples_generated = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        console.board.apu.audio_read_frame = 0u32;
+        console.board.apu.audio_write_frame = 0u32;
+        console.board.apu.audio_frame_count = 0u32;
+
+        // 9. SIO / JOYBUS / Multi-link bus
+        read_u16_arr4(@mutable cursor, snapshot, @mutable console.board.sio.siomulti, 0u64);
+        console.board.sio.siocnt = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.sio.siomlt_send = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.sio.rcnt = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.sio.slot_index = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        console.board.sio.joybus.contact = decode_contact(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.board.sio.joybus.joy_cnt = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.sio.joybus.joy_stat = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.sio.joybus.joy_recv = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.sio.joybus.joy_trans = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.sio.joybus.irq_pending = read_bool8(@mutable cursor, snapshot);
+        console.board.sio.joybus.transactions_completed = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        console.board.sio.link_bus.mode = decode_serial_mode(|codec|::read_u8(@mutable cursor, snapshot).value);
+        read_link_slots(@mutable cursor, snapshot, console, 0u64);
+        console.board.sio.link_bus.active_transfer = read_bool8(@mutable cursor, snapshot);
+        console.board.sio.link_bus.last_transfer_cycle = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        console.board.sio.link_bus.transfer_count = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+
+        // 10. Cartridge + Flash + EEPROM + GPIO
+        console.board.cartridge.seated = read_bool8(@mutable cursor, snapshot);
+        console.board.cartridge.save_kind = decode_save_kind(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.board.cartridge.rom_size_bytes = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.unplug_count = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.gpio.enabled = read_bool8(@mutable cursor, snapshot);
+        console.board.cartridge.gpio.data_reg = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.gpio.direction = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.gpio.control = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.gpio.rumble_active = read_bool8(@mutable cursor, snapshot);
+        console.board.cartridge.gpio.solar_level = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.gpio.tilt_x = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.gpio.tilt_y = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.gpio.gyro_z = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.gpio.rtc_status = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.size_kind = decode_flash_size(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.board.cartridge.flash.manufacturer_id = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.device_id = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.phase = decode_flash_phase(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.board.cartridge.flash.id_mode = read_bool8(@mutable cursor, snapshot);
+        console.board.cartridge.flash.active_bank = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.busy_operation = decode_flash_busy(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.board.cartridge.flash.busy_bank = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.busy_address = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.busy_target_value = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.busy_cycles_remaining = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.busy_cycles_total = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.toggle_bit = read_bool8(@mutable cursor, snapshot);
+        console.board.cartridge.flash.power_interrupted = read_bool8(@mutable cursor, snapshot);
+        console.board.cartridge.flash.corrupted_sector_mask = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.flash.last_corrupted_offset = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.eeprom.size_kind = decode_eeprom_size(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.board.cartridge.eeprom.address_width = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.eeprom.phase = decode_eeprom_phase(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.board.cartridge.eeprom.command = decode_eeprom_cmd(|codec|::read_u8(@mutable cursor, snapshot).value);
+        console.board.cartridge.eeprom.bits_received = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.eeprom.shift_command = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.eeprom.shift_address = |codec|::read_u16_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.eeprom.shift_data = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        console.board.cartridge.eeprom.output_bits_remaining = |codec|::read_u8(@mutable cursor, snapshot).value;
+        console.board.cartridge.eeprom.busy_cycles_remaining = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+
+        // 11. EventWheel<32>
+        console.event_wheel = |event_wheel|::create_event_wheel::<32u64>();
+        let ev_count_raw: u64 = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        let ev_count: u64 = match ev_count_raw > 32u64 {
+            true -> 32u64,
+            false -> ev_count_raw
+        };
+        let ev_next_seq: u64 = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        read_events(@mutable cursor, snapshot, console, 0u64, ev_count);
+        console.event_wheel.count = ev_count;
+        console.event_wheel.next_sequence = ev_next_seq;
+
+        // 12. All RAM regions + Save RAM + Framebuffer
+        let m_ewram: bool8 = read_len_prefixed_bytes(@mutable cursor, snapshot, console.board.memory.ewram);
+        let m_iwram: bool8 = read_len_prefixed_bytes(@mutable cursor, snapshot, console.board.memory.iwram);
+        let m_pal: bool8 = read_len_prefixed_bytes(@mutable cursor, snapshot, console.board.memory.palette_ram);
+        let m_vram: bool8 = read_len_prefixed_bytes(@mutable cursor, snapshot, console.board.memory.vram);
+        let m_oam: bool8 = read_len_prefixed_bytes(@mutable cursor, snapshot, console.board.memory.oam);
+        let m_save: bool8 = read_len_prefixed_bytes(@mutable cursor, snapshot, console.board.memory.save_ram);
+        let m_fb: bool8 = read_len_prefixed_u16_slice(@mutable cursor, snapshot, console.board.memory.framebuffer);
+        let all_mem_ok: bool8 = m_ewram && m_iwram && m_pal && m_vram && m_oam && m_save && m_fb;
+
+        // Rebuild all derived board & Tier 1 caches cleanly via the public facade.
+        |console|::invalidate_console_caches(console);
+
+        transition {
+            !all_mem_ok -> SaveStateDeserializeResult::MemorySizeMismatch,
+            cursor.overflowed -> SaveStateDeserializeResult::TruncatedBuffer,
+            _ -> SaveStateDeserializeResult::Ok { bytes_read: cursor.offset, checksum: checksum }
+        }
+    }
+
+    machine read_u32_arr16(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        arr: @mutable [u32; 16],
+        index: u64
+    )
+        requires index <= 16u64
+        terminates by 16u64 - index
+        reaches none
+    {
+        transition index < 16u64 {
+            false -> {},
+            true -> step_u32_16(cursor, input, arr, index)
+        }
+    }
+
+    machine step_u32_16(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        arr: @mutable [u32; 16],
+        index: u64
+    )
+        requires index < 16u64
+        terminates by 16u64 - index
+        reaches none
+    {
+        arr[index] = |codec|::read_u32_le(cursor, input).value;
+        read_u32_arr16(cursor, input, arr, index + 1u64);
+    }
+
+    machine read_u32_arr7(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        arr: @mutable [u32; 7],
+        index: u64
+    )
+        requires index <= 7u64
+        terminates by 7u64 - index
+        reaches none
+    {
+        transition index < 7u64 {
+            false -> {},
+            true -> step_u32_7(cursor, input, arr, index)
+        }
+    }
+
+    machine step_u32_7(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        arr: @mutable [u32; 7],
+        index: u64
+    )
+        requires index < 7u64
+        terminates by 7u64 - index
+        reaches none
+    {
+        arr[index] = |codec|::read_u32_le(cursor, input).value;
+        read_u32_arr7(cursor, input, arr, index + 1u64);
+    }
+
+    machine read_u16_arr4(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        arr: @mutable [u16; 4],
+        index: u64
+    )
+        requires index <= 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        transition index < 4u64 {
+            false -> {},
+            true -> step_u16_4(cursor, input, arr, index)
+        }
+    }
+
+    machine step_u16_4(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        arr: @mutable [u16; 4],
+        index: u64
+    )
+        requires index < 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        arr[index] = |codec|::read_u16_le(cursor, input).value;
+        read_u16_arr4(cursor, input, arr, index + 1u64);
+    }
+
+    machine read_timers(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        console: @mutable |console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index <= 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        transition index < 4u64 {
+            false -> {},
+            true -> step_timer(cursor, input, console, index)
+        }
+    }
+
+    machine step_timer(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        console: @mutable |console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index < 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        console.board.timers.channels[index].reload = |codec|::read_u16_le(cursor, input).value;
+        console.board.timers.channels[index].counter = |codec|::read_u16_le(cursor, input).value;
+        console.board.timers.channels[index].control = |codec|::read_u16_le(cursor, input).value;
+        console.board.timers.channels[index].prescaler_remainder = |codec|::read_u32_le(cursor, input).value;
+        read_timers(cursor, input, console, index + 1u64);
+    }
+
+    machine read_dmas(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        console: @mutable |console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index <= 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        transition index < 4u64 {
+            false -> {},
+            true -> step_dma(cursor, input, console, index)
+        }
+    }
+
+    machine step_dma(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        console: @mutable |console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index < 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        console.board.dma.channels[index].sad = |codec|::read_u32_le(cursor, input).value;
+        console.board.dma.channels[index].dad = |codec|::read_u32_le(cursor, input).value;
+        console.board.dma.channels[index].cnt_l = |codec|::read_u16_le(cursor, input).value;
+        console.board.dma.channels[index].cnt_h = |codec|::read_u16_le(cursor, input).value;
+        console.board.dma.channels[index].internal_sad = |codec|::read_u32_le(cursor, input).value;
+        console.board.dma.channels[index].internal_dad = |codec|::read_u32_le(cursor, input).value;
+        console.board.dma.channels[index].internal_count = |codec|::read_u32_le(cursor, input).value;
+        console.board.dma.channels[index].pending_trigger = read_bool8(cursor, input);
+        console.board.dma.channels[index].sound_fifo_mode = read_bool8(cursor, input);
+        console.board.dma.channels[index].last_transferred_word = |codec|::read_u32_le(cursor, input).value;
+        read_dmas(cursor, input, console, index + 1u64);
+    }
+
+    machine read_link_slots(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        console: @mutable |console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index <= 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        transition index < 4u64 {
+            false -> {},
+            true -> step_slot(cursor, input, console, index)
+        }
+    }
+
+    machine step_slot(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        console: @mutable |console|::GbaConsole<'mem>,
+        index: u64
+    )
+        requires index < 4u64
+        terminates by 4u64 - index
+        reaches none
+    {
+        console.board.sio.link_bus.slots[index].console_id = |codec|::read_u32_le(cursor, input).value;
+        console.board.sio.link_bus.slots[index].contact = decode_contact(|codec|::read_u8(cursor, input).value);
+        console.board.sio.link_bus.slots[index].si_line_low = read_bool8(cursor, input);
+        console.board.sio.link_bus.slots[index].sd_line_high = read_bool8(cursor, input);
+        console.board.sio.link_bus.slots[index].tx_word_16 = |codec|::read_u16_le(cursor, input).value;
+        console.board.sio.link_bus.slots[index].tx_word_32 = |codec|::read_u32_le(cursor, input).value;
+        console.board.sio.link_bus.slots[index].transfer_error = read_bool8(cursor, input);
+        read_link_slots(cursor, input, console, index + 1u64);
+    }
+
+    machine read_events(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        console: @mutable |console|::GbaConsole<'mem>,
+        index: u64,
+        count: u64
+    )
+        requires index <= count && count <= 32u64
+        terminates by count - index
+        reaches none
+    {
+        transition index < count {
+            false -> {},
+            true -> step_event(cursor, input, console, index, count)
+        }
+    }
+
+    machine step_event(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        console: @mutable |console|::GbaConsole<'mem>,
+        index: u64,
+        count: u64
+    )
+        requires index < count && count <= 32u64
+        terminates by count - index
+        reaches none
+    {
+        console.event_wheel.entries[index].active = read_bool8(cursor, input);
+        console.event_wheel.entries[index].trigger_cycle = |codec|::read_u64_le(cursor, input).value;
+        console.event_wheel.entries[index].sequence_order = |codec|::read_u64_le(cursor, input).value;
+        console.event_wheel.entries[index].console_index = |codec|::read_u32_le(cursor, input).value;
+        console.event_wheel.entries[index].event_kind = |codec|::read_u32_le(cursor, input).value;
+        console.event_wheel.entries[index].payload_primary = |codec|::read_u64_le(cursor, input).value;
+        console.event_wheel.entries[index].payload_secondary = |codec|::read_u64_le(cursor, input).value;
+        read_events(cursor, input, console, index + 1u64, count);
+    }
+}

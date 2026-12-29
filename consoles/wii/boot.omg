@@ -1,0 +1,647 @@
+// Nintendo Wii DOL, Apploader, MEM1/MEM2 Boot Loader & Partition Boot Extractor.
+// Models Wii BS2 low-memory (`0x0000..0x0100` & `0x3100..0x3188`), Broadway BATs
+// (`HID4.SBE = 1`, MEM1 `0x8000`/`0xC000`, MEM2 `0x9000`/`0xD000`, Hollywood `0xCD00`),
+// `.dol` loading into MEM1+MEM2, and partition-to-DOL extraction (`disc_crypto.omg`).
+// Statically crash-free (`reaches none`); caller-supplied keys only.
+
+use {silicon_ppc}/gekko_broadway.omg;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use console.omg;
+use disc_crypto.omg;
+use hollywood/hollywood.omg;
+
+public const WII_DOL_HEADER_SIZE: u64 = 0x0100u64;
+public const WII_DOL_TEXT_SECTION_COUNT: u64 = 7u64;
+public const WII_DOL_DATA_SECTION_COUNT: u64 = 11u64;
+public const WII_DOL_TOTAL_SECTIONS: u64 = 18u64;
+
+public const WII_DEFAULT_STACK_POINTER: u32 = 0x8170_0000u32;
+public const WII_DEFAULT_BOOT_MSR: u32 = 0x0000_2032u32;
+public const WII_DEFAULT_HID0: u32 = 0x0011_C464u32;
+public const WII_DEFAULT_HID1: u32 = 0x8000_0000u32;
+public const WII_DEFAULT_HID2: u32 = 0xE000_0000u32;
+public const WII_DEFAULT_HID4: u32 = 0x8200_0000u32;
+public const WII_INITIAL_DECREMENTER: u32 = 0x7FFF_FFFFu32;
+public const WII_PPC_RFI_OPCODE: u32 = 0x4C00_0064u32;
+
+public const WII_BAT_MEM1_CACHED_UPPER: u32 = 0x8000_1FFEu32;
+public const WII_BAT_MEM1_CACHED_LOWER: u32 = 0x0000_0002u32;
+public const WII_BAT_MEM1_UNCACHED_UPPER: u32 = 0xC000_1FFEu32;
+public const WII_BAT_MEM1_UNCACHED_LOWER: u32 = 0x0000_002Au32;
+public const WII_BAT_MEM2_CACHED_UPPER: u32 = 0x9000_1FFEu32;
+public const WII_BAT_MEM2_CACHED_LOWER: u32 = 0x1000_0002u32;
+public const WII_BAT_MEM2_UNCACHED_UPPER: u32 = 0xD000_1FFEu32;
+public const WII_BAT_MEM2_UNCACHED_LOWER: u32 = 0x1000_002Au32;
+
+public const WII_BS2_FULL_MIN_MEM1_BYTES: u64 = 0x318Cu64;
+public const WII_DISC_MAGIC_VALUE: u32 = 0x5D1C_9EA3u32;
+public const WII_APPLOADER_OFFSET: u64 = 0x2440u64;
+
+public data WiiDolSection [copy] {
+    file_offset: u32;
+    load_address: u32;
+    size: u32;
+}
+
+public data WiiDolHeader [copy] {
+    text_sections: [WiiDolSection; 7];
+    data_sections: [WiiDolSection; 11];
+    bss_address: u32;
+    bss_size: u32;
+    entry_point: u32;
+}
+
+public data WiiDolParseResult [copy] {
+    case Ok(header: WiiDolHeader);
+    case TruncatedHeader;
+    case InvalidEntryPoint(entry_point: u32);
+}
+
+public data WiiDolLoadOutcome [copy] {
+    case Loaded(entry_point: u32, text_bytes_loaded: u64, data_bytes_loaded: u64, bss_bytes_zeroed: u64, active_section_count: u32);
+    case TruncatedDolHeader;
+    case InvalidEntryPoint(entry_point: u32);
+    case SectionOutOfDolBounds(section_index: u32);
+    case SectionOutOfMemoryBounds(section_index: u32);
+    case BssOutOfMemoryBounds;
+}
+
+public data WiiPartitionBootInfo [copy] {
+    game_id: [u8; 6];
+    wii_magic: u32;
+    title_id: [u8; 8];
+    common_key_index: u8;
+    partition_data_offset: u64;
+    partition_data_size: u64;
+    apploader_offset: u64;
+    apploader_entry: u32;
+    apploader_size: u32;
+    apploader_trailer_size: u32;
+    dol_offset: u64;
+    fst_offset: u64;
+    fst_size: u64;
+    fst_max_size: u64;
+}
+
+public data WiiPartitionBootExtractResult [copy] {
+    case Ok(info: WiiPartitionBootInfo);
+    case TruncatedPartitionHeader;
+    case CryptoError(status: |disc_crypto|::WiiDiscCryptoStatus);
+    case InvalidBootHeader;
+}
+
+data WiiRamTarget [copy] {
+    case Invalid;
+    case Mem1(offset: u64);
+    case Mem2(offset: u64);
+}
+
+data LoadProgress [copy] {
+    case Ok(text_bytes: u64, data_bytes: u64, active: u32);
+    case OutOfDol(section_index: u32);
+    case OutOfRam(section_index: u32);
+}
+
+machine read_be32(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    reaches none
+{
+    transition (bytes.length >= 4u64) && (offset <= bytes.length - 4u64) {
+        false -> 0u32,
+        true ->
+            ((bytes[offset] as u32) <<% 24u32) | ((bytes[offset + 1u64] as u32) <<% 16u32) | ((bytes[offset + 2u64] as u32) <<% 8u32) | (bytes[offset + 3u64] as u32)
+    }
+}
+
+machine write_be32(
+    bytes: @mutable [u8],
+    offset: u64,
+    word: u32
+)
+    reaches none
+{
+    match (bytes.length >= 4u64) && (offset <= bytes.length - 4u64) {
+        false -> {},
+        true -> {
+            bytes[offset] = ((word >> 24u32) & 0xFFu32) as u8;
+            bytes[offset + 1u64] = ((word >> 16u32) & 0xFFu32) as u8;
+            bytes[offset + 2u64] = ((word >> 8u32) & 0xFFu32) as u8;
+            bytes[offset + 3u64] = (word & 0xFFu32) as u8;
+        }
+    };
+}
+
+machine resolve_ram(
+    vaddr: u32
+) -> WiiRamTarget
+    reaches none
+{
+    let hi: u32 = vaddr & 0xF000_0000u32;
+    let off: u32 = vaddr & 0x0FFF_FFFFu32;
+    let m1: bool8 = (hi == 0x8000_0000u32) || (hi == 0xC000_0000u32) || (hi == 0x0000_0000u32);
+    let m2: bool8 = (hi == 0x9000_0000u32) || (hi == 0xD000_0000u32) || (hi == 0x1000_0000u32);
+    transition {
+        m1 && (off < |console|::WII_MEM1_SIZE_BYTES) -> WiiRamTarget::Mem1 { offset: off as u64 },
+        m2 && (off < |console|::WII_MEM2_SIZE_BYTES) -> WiiRamTarget::Mem2 { offset: off as u64 },
+        _ -> WiiRamTarget::Invalid
+    }
+}
+
+machine copy_bytes(
+    src: @[u8],
+    s_off: u64,
+    dst: @mutable [u8],
+    d_off: u64,
+    rem: u64
+)
+    requires rem <= src.length && s_off <= src.length - rem && rem <= dst.length && d_off <= dst.length - rem
+    terminates by rem
+    reaches none
+{
+    transition rem > 0u64 {
+        false -> {},
+        true -> step(src, s_off, dst, d_off, rem)
+    }
+
+    machine step(
+        src: @[u8],
+        s_off: u64,
+        dst: @mutable [u8],
+        d_off: u64,
+        rem: u64
+    )
+        requires rem > 0u64 && rem <= src.length && s_off <= src.length - rem && rem <= dst.length && d_off <= dst.length - rem
+        terminates by rem
+        reaches none
+    {
+        dst[d_off] = src[s_off];
+        copy_bytes(src, s_off + 1u64, dst, d_off + 1u64, rem - 1u64);
+    }
+}
+
+machine zero_bytes(
+    dst: @mutable [u8],
+    d_off: u64,
+    rem: u64
+)
+    requires rem <= dst.length && d_off <= dst.length - rem
+    terminates by rem
+    reaches none
+{
+    transition rem > 0u64 {
+        false -> {},
+        true -> step(dst, d_off, rem)
+    }
+
+    machine step(
+        dst: @mutable [u8],
+        d_off: u64,
+        rem: u64
+    )
+        requires rem > 0u64 && rem <= dst.length && d_off <= dst.length - rem
+        terminates by rem
+        reaches none
+    {
+        dst[d_off] = 0u8;
+        zero_bytes(dst, d_off + 1u64, rem - 1u64);
+    }
+}
+
+public machine parse_wii_dol_header(
+    dol_bytes: @[u8]
+) -> WiiDolParseResult
+    reaches none
+{
+    transition dol_bytes.length >= WII_DOL_HEADER_SIZE {
+        false -> WiiDolParseResult::TruncatedHeader,
+        true -> decode(dol_bytes)
+    }
+
+    machine decode(
+        dol_bytes: @[u8]
+    ) -> WiiDolParseResult
+        requires dol_bytes.length >= WII_DOL_HEADER_SIZE
+        reaches none
+    {
+        let entry: u32 = read_be32(dol_bytes, 0x00E0u64);
+        let ok_entry: bool8 = match resolve_ram(entry) {
+            WiiRamTarget::Invalid -> false,
+            _ -> true
+        };
+        mutable text_sections: [WiiDolSection; 7];
+        mutable data_sections: [WiiDolSection; 11];
+        fill_all(dol_bytes, @mutable text_sections, @mutable data_sections, 0u64);
+        let hdr: WiiDolHeader = WiiDolHeader {
+            text_sections: text_sections,
+            data_sections: data_sections,
+            bss_address: read_be32(dol_bytes, 0x00D8u64),
+            bss_size: read_be32(dol_bytes, 0x00DCu64),
+            entry_point: entry
+        };
+        transition ok_entry {
+            false -> WiiDolParseResult::InvalidEntryPoint { entry_point: entry },
+            true -> WiiDolParseResult::Ok { header: hdr }
+        }
+    }
+
+    machine fill_all(
+        dol_bytes: @[u8],
+        text_s: @mutable [WiiDolSection; 7],
+        data_s: @mutable [WiiDolSection; 11],
+        idx: u64
+    )
+        requires dol_bytes.length >= WII_DOL_HEADER_SIZE && idx <= WII_DOL_TOTAL_SECTIONS
+        terminates by WII_DOL_TOTAL_SECTIONS - idx
+        reaches none
+    {
+        transition idx < WII_DOL_TOTAL_SECTIONS {
+            false -> {},
+            true -> fill_one(dol_bytes, text_s, data_s, idx)
+        }
+    }
+
+    machine fill_one(
+        dol_bytes: @[u8],
+        text_s: @mutable [WiiDolSection; 7],
+        data_s: @mutable [WiiDolSection; 11],
+        idx: u64
+    )
+        requires dol_bytes.length >= WII_DOL_HEADER_SIZE && idx < WII_DOL_TOTAL_SECTIONS
+        terminates by WII_DOL_TOTAL_SECTIONS - idx
+        reaches none
+    {
+        let off: u64 = idx * 4u64;
+        let sec: WiiDolSection = WiiDolSection {
+            file_offset: read_be32(dol_bytes, off),
+            load_address: read_be32(dol_bytes, 0x0048u64 + off),
+            size: read_be32(dol_bytes, 0x0090u64 + off)
+        };
+        match idx < WII_DOL_TEXT_SECTION_COUNT {
+            true -> {
+                text_s[idx] = sec;
+            },
+            false -> {
+                data_s[idx - WII_DOL_TEXT_SECTION_COUNT] = sec;
+            }
+        };
+        fill_all(dol_bytes, text_s, data_s, idx + 1u64);
+    }
+}
+
+public machine seed_wii_full_bs2_low_memory(
+    mem1: @mutable [u8],
+    game_id: @[u8; 6],
+    fst_load_addr: u32,
+    fst_max_length: u32
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = |console|::seed_wii_bs2_low_memory(mem1) && (mem1.length >= WII_BS2_FULL_MIN_MEM1_BYTES);
+    match ok {
+        false -> {},
+        true -> {
+            mem1[0u64] = game_id[0u64];
+            mem1[1u64] = game_id[1u64];
+            mem1[2u64] = game_id[2u64];
+            mem1[3u64] = game_id[3u64];
+            mem1[4u64] = game_id[4u64];
+            mem1[5u64] = game_id[5u64];
+            write_be32(mem1, 0x0018u64, WII_DISC_MAGIC_VALUE);
+            write_be32(mem1, 0x0024u64, 0x0000_0001u32);
+            write_be32(mem1, 0x002Cu64, 0x0000_0021u32);
+            write_be32(mem1, 0x0034u64, 0x817F_E000u32);
+            write_be32(mem1, 0x0038u64, fst_load_addr);
+            write_be32(mem1, 0x003Cu64, fst_max_length);
+            let tv: u32 = match game_id[3u64] == 0x50u8 {
+                true -> 1u32,
+                false -> 0u32
+            };
+            write_be32(mem1, 0x00CCu64, tv);
+            write_be32(mem1, 0x00ECu64, 0x8180_0000u32);
+            write_be32(mem1, 0x00F4u64, 0x817F_E000u32);
+            write_be32(mem1, 0x3108u64, 0x8180_0000u32);
+            write_be32(mem1, 0x310Cu64, 0x8000_4000u32);
+            write_be32(mem1, 0x3110u64, 0x817F_E000u32);
+            write_be32(mem1, 0x3120u64, 0x9340_0000u32);
+            write_be32(mem1, 0x3124u64, 0x9000_0800u32);
+            write_be32(mem1, 0x3128u64, 0x933E_0000u32);
+            write_be32(mem1, 0x3130u64, 0x933E_0000u32);
+            write_be32(mem1, 0x3134u64, 0x9340_0000u32);
+            write_be32(mem1, 0x3158u64, 0x0000_0000u32);
+            write_be32(mem1, 0x3164u64, 0x0000_0001u32);
+            let id_w: u32 = ((game_id[0u64] as u32) <<% 24u32) | ((game_id[1u64] as u32) <<% 16u32) | ((game_id[2u64] as u32) <<% 8u32) | (game_id[3u64] as u32);
+            write_be32(mem1, 0x3180u64, id_w);
+            write_be32(mem1, 0x3184u64, 0x0000_0000u32);
+            write_be32(mem1, 0x3188u64, 0x0000_0000u32);
+            write_be32(mem1, 0x0300u64, WII_PPC_RFI_OPCODE);
+            write_be32(mem1, 0x0800u64, WII_PPC_RFI_OPCODE);
+            write_be32(mem1, 0x0C00u64, WII_PPC_RFI_OPCODE);
+        }
+    };
+    ok
+}
+
+public machine configure_broadway_wii_bats(
+    broadway: @mutable |ppc_regs|::PpcCoreState
+)
+    reaches none
+{
+    broadway.hid0 = WII_DEFAULT_HID0;
+    broadway.hid1 = WII_DEFAULT_HID1;
+    broadway.hid2 = WII_DEFAULT_HID2;
+    broadway.hid4 = WII_DEFAULT_HID4;
+    broadway.ibat[0u64] = |ppc_regs|::BatRegister {
+        upper: WII_BAT_MEM1_CACHED_UPPER,
+        lower: WII_BAT_MEM1_CACHED_LOWER
+    };
+    broadway.dbat[0u64] = |ppc_regs|::BatRegister {
+        upper: WII_BAT_MEM1_CACHED_UPPER,
+        lower: WII_BAT_MEM1_CACHED_LOWER
+    };
+    broadway.dbat[1u64] = |ppc_regs|::BatRegister {
+        upper: WII_BAT_MEM1_UNCACHED_UPPER,
+        lower: WII_BAT_MEM1_UNCACHED_LOWER
+    };
+    broadway.ibat[4u64] = |ppc_regs|::BatRegister {
+        upper: WII_BAT_MEM2_CACHED_UPPER,
+        lower: WII_BAT_MEM2_CACHED_LOWER
+    };
+    broadway.dbat[4u64] = |ppc_regs|::BatRegister {
+        upper: WII_BAT_MEM2_CACHED_UPPER,
+        lower: WII_BAT_MEM2_CACHED_LOWER
+    };
+    broadway.dbat[5u64] = |ppc_regs|::BatRegister {
+        upper: WII_BAT_MEM2_UNCACHED_UPPER,
+        lower: WII_BAT_MEM2_UNCACHED_LOWER
+    };
+}
+
+machine try_zero_bank(
+    bank: @mutable [u8],
+    offset: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let fits: bool8 = (count <= bank.length) && (offset <= bank.length - count);
+    match fits {
+        false -> {},
+        true -> zero_bytes(bank, offset, count)
+    };
+    fits
+}
+
+machine try_copy_bank(
+    dol_bytes: @[u8],
+    src_off: u64,
+    bank: @mutable [u8],
+    dst_off: u64,
+    count: u64
+) -> bool8
+    requires count <= dol_bytes.length && src_off <= dol_bytes.length - count
+    reaches none
+{
+    let fits: bool8 = (count <= bank.length) && (dst_off <= bank.length - count);
+    match fits {
+        false -> {},
+        true -> copy_bytes(dol_bytes, src_off, bank, dst_off, count)
+    };
+    fits
+}
+
+public machine load_wii_dol_into_mem(
+    console: @mutable |console|::WiiConsole,
+    mem1: @mutable [u8],
+    mem2: @mutable [u8],
+    dol_bytes: @[u8]
+) -> WiiDolLoadOutcome
+    reaches none
+{
+    let parsed: WiiDolParseResult = parse_wii_dol_header(dol_bytes);
+    transition parsed {
+        WiiDolParseResult::TruncatedHeader -> WiiDolLoadOutcome::TruncatedDolHeader,
+        WiiDolParseResult::InvalidEntryPoint { entry_point } -> WiiDolLoadOutcome::InvalidEntryPoint { entry_point: entry_point },
+        WiiDolParseResult::Ok { header } -> load_parsed(console, mem1, mem2, dol_bytes, @header)
+    }
+
+    machine load_parsed(
+        console: @mutable |console|::WiiConsole,
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        dol_bytes: @[u8],
+        header: @WiiDolHeader
+    ) -> WiiDolLoadOutcome
+        reaches none
+    {
+        let bss_len: u64 = header.bss_size as u64;
+        let bss_ok: bool8 = match bss_len == 0u64 {
+            true -> true,
+            false ->
+                match resolve_ram(header.bss_address) {
+                    WiiRamTarget::Invalid -> false,
+                    WiiRamTarget::Mem1 { offset } -> try_zero_bank(mem1, offset, bss_len),
+                    WiiRamTarget::Mem2 { offset } -> try_zero_bank(mem2, offset, bss_len)
+                }
+        };
+        let outcome: WiiDolLoadOutcome = match bss_ok {
+            false -> WiiDolLoadOutcome::BssOutOfMemoryBounds,
+            true ->
+                match load_sections(dol_bytes, mem1, mem2, header, 0u64, 0u64, 0u64, 0u32) {
+                    LoadProgress::OutOfDol { section_index } -> WiiDolLoadOutcome::SectionOutOfDolBounds { section_index: section_index },
+                    LoadProgress::OutOfRam { section_index } -> WiiDolLoadOutcome::SectionOutOfMemoryBounds { section_index: section_index },
+                    LoadProgress::Ok { text_bytes, data_bytes, active } -> {
+                        |gekko_broadway|::reset_ppc(@mutable console.broadway, header.entry_point, WII_DEFAULT_BOOT_MSR);
+                        console.broadway.gpr[1u64] = WII_DEFAULT_STACK_POINTER;
+                        console.broadway.dec = WII_INITIAL_DECREMENTER;
+                        configure_broadway_wii_bats(@mutable console.broadway);
+                        console.hollywood.hw_resets = |hollywood|::HW_RESETS_RUNNING;
+                        WiiDolLoadOutcome::Loaded {
+                            entry_point: header.entry_point,
+                            text_bytes_loaded: text_bytes,
+                            data_bytes_loaded: data_bytes,
+                            bss_bytes_zeroed: bss_len,
+                            active_section_count: active
+                        }
+                    }
+                }
+        };
+        outcome
+    }
+
+    machine load_sections(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        header: @WiiDolHeader,
+        idx: u64,
+        text_acc: u64,
+        data_acc: u64,
+        active: u32
+    ) -> LoadProgress
+        requires idx <= WII_DOL_TOTAL_SECTIONS
+        terminates by WII_DOL_TOTAL_SECTIONS - idx
+        reaches none
+    {
+        transition idx < WII_DOL_TOTAL_SECTIONS {
+            false -> LoadProgress::Ok { text_bytes: text_acc, data_bytes: data_acc, active: active },
+            true -> step_one(dol_bytes, mem1, mem2, header, idx, text_acc, data_acc, active)
+        }
+    }
+
+    machine step_one(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        header: @WiiDolHeader,
+        idx: u64,
+        text_acc: u64,
+        data_acc: u64,
+        active: u32
+    ) -> LoadProgress
+        requires idx < WII_DOL_TOTAL_SECTIONS
+        terminates by WII_DOL_TOTAL_SECTIONS - idx
+        reaches none
+    {
+        let is_text: bool8 = idx < WII_DOL_TEXT_SECTION_COUNT;
+        let sec: WiiDolSection = match is_text {
+            true -> header.text_sections[idx],
+            false -> header.data_sections[idx - WII_DOL_TEXT_SECTION_COUNT]
+        };
+        let count: u64 = sec.size as u64;
+        let src_off: u64 = sec.file_offset as u64;
+        let src_ok: bool8 = (count <= dol_bytes.length) && (src_off <= dol_bytes.length - count);
+        transition {
+            count == 0u64 -> load_sections(dol_bytes, mem1, mem2, header, idx + 1u64, text_acc, data_acc, active),
+            !src_ok -> LoadProgress::OutOfDol { section_index: idx as u32 },
+            _ -> copy_checked_section(dol_bytes, mem1, mem2, header, idx, is_text, src_off, sec.load_address, count, text_acc, data_acc, active)
+        }
+    }
+
+    machine copy_checked_section(
+        dol_bytes: @[u8],
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        header: @WiiDolHeader,
+        idx: u64,
+        is_text: bool8,
+        src_off: u64,
+        load_addr: u32,
+        count: u64,
+        text_acc: u64,
+        data_acc: u64,
+        active: u32
+    ) -> LoadProgress
+        requires idx < WII_DOL_TOTAL_SECTIONS && count <= dol_bytes.length && src_off <= dol_bytes.length - count
+        terminates by WII_DOL_TOTAL_SECTIONS - idx
+        reaches none
+    {
+        let ok: bool8 = match resolve_ram(load_addr) {
+            WiiRamTarget::Invalid -> false,
+            WiiRamTarget::Mem1 { offset } -> try_copy_bank(dol_bytes, src_off, mem1, offset, count),
+            WiiRamTarget::Mem2 { offset } -> try_copy_bank(dol_bytes, src_off, mem2, offset, count)
+        };
+        let next_text: u64 = match is_text {
+            true -> text_acc +% count,
+            false -> text_acc
+        };
+        let next_data: u64 = match is_text {
+            true -> data_acc,
+            false -> data_acc +% count
+        };
+        transition ok {
+            false -> LoadProgress::OutOfRam { section_index: idx as u32 },
+            true -> load_sections(dol_bytes, mem1, mem2, header, idx + 1u64, next_text, next_data, active +% 1u32)
+        }
+    }
+}
+
+public machine extract_wii_partition_boot_info(
+    partition_header_bytes: @[u8],
+    cluster0_encrypted: @[u8],
+    common_key: @[u8; 16],
+    out_cluster0_plain: @mutable [u8]
+) -> WiiPartitionBootExtractResult
+    reaches none
+{
+    transition partition_header_bytes.length >= |disc_crypto|::WII_PARTITION_HEADER_SIZE {
+        false -> WiiPartitionBootExtractResult::TruncatedPartitionHeader,
+        true -> run_extract(partition_header_bytes, cluster0_encrypted, common_key, out_cluster0_plain)
+    }
+
+    machine run_extract(
+        part_hdr: @[u8],
+        cluster0_enc: @[u8],
+        common_key: @[u8; 16],
+        out_plain: @mutable [u8]
+    ) -> WiiPartitionBootExtractResult
+        requires part_hdr.length >= |disc_crypto|::WII_PARTITION_HEADER_SIZE
+        reaches none
+    {
+        let data_off: u64 = (read_be32(part_hdr, 0x02B8u64) as u64) << 2u64;
+        let data_sz: u64 = (read_be32(part_hdr, 0x02BCu64) as u64) << 2u64;
+        let t_res: |disc_crypto|::WiiTicketDecryptResult = |disc_crypto|::decrypt_ticket_title_key(@part_hdr[0u64..|disc_crypto|::WII_TICKET_SIZE], common_key);
+        transition t_res.status {
+            |disc_crypto|::WiiDiscCryptoStatus::Ok -> decrypt_c0(cluster0_enc, @t_res.ticket, data_off, data_sz, out_plain),
+            _ -> WiiPartitionBootExtractResult::CryptoError { status: t_res.status }
+        }
+    }
+
+    machine decrypt_c0(
+        cluster0_enc: @[u8],
+        ticket: @|disc_crypto|::WiiTicketInfo,
+        data_off: u64,
+        data_sz: u64,
+        out_plain: @mutable [u8]
+    ) -> WiiPartitionBootExtractResult
+        reaches none
+    {
+        let st: |disc_crypto|::WiiDiscCryptoStatus = |disc_crypto|::decrypt_and_verify_cluster(cluster0_enc, @ticket.decrypted_title_key, 0u32, out_plain);
+        let ok_len: bool8 = out_plain.length >= (WII_APPLOADER_OFFSET + 0x20u64);
+        transition {
+            st != |disc_crypto|::WiiDiscCryptoStatus::Ok -> WiiPartitionBootExtractResult::CryptoError { status: st },
+            !ok_len -> WiiPartitionBootExtractResult::InvalidBootHeader,
+            _ -> build_info(@$out_plain, ticket, data_off, data_sz)
+        }
+    }
+
+    machine build_info(
+        plain: @[u8],
+        ticket: @|disc_crypto|::WiiTicketInfo,
+        data_off: u64,
+        data_sz: u64
+    ) -> WiiPartitionBootExtractResult
+        requires plain.length >= (WII_APPLOADER_OFFSET + 0x20u64)
+        reaches none
+    {
+        let magic: u32 = read_be32(plain, 0x0018u64);
+        let info: WiiPartitionBootInfo = WiiPartitionBootInfo {
+            game_id: [
+                plain[0u64],
+                plain[1u64],
+                plain[2u64],
+                plain[3u64],
+                plain[4u64],
+                plain[5u64]
+            ],
+            wii_magic: magic,
+            title_id: ticket.title_id,
+            common_key_index: ticket.common_key_index,
+            partition_data_offset: data_off,
+            partition_data_size: data_sz,
+            apploader_offset: WII_APPLOADER_OFFSET,
+            apploader_entry: read_be32(plain, WII_APPLOADER_OFFSET + 0x10u64),
+            apploader_size: read_be32(plain, WII_APPLOADER_OFFSET + 0x14u64),
+            apploader_trailer_size: read_be32(plain, WII_APPLOADER_OFFSET + 0x18u64),
+            dol_offset: (read_be32(plain, 0x0420u64) as u64) << 2u64,
+            fst_offset: (read_be32(plain, 0x0424u64) as u64) << 2u64,
+            fst_size: (read_be32(plain, 0x0428u64) as u64) << 2u64,
+            fst_max_size: (read_be32(plain, 0x042Cu64) as u64) << 2u64
+        };
+        transition magic == WII_DISC_MAGIC_VALUE {
+            false -> WiiPartitionBootExtractResult::InvalidBootHeader,
+            true -> WiiPartitionBootExtractResult::Ok { info: info }
+        }
+    }
+}

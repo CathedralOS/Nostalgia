@@ -1,0 +1,595 @@
+// Deterministic GBA Input-Tape / TAS Movie Codec & Replay Engine (`ATLTAS01`).
+//
+// Encodes frame-keyed GBA keypad masks (`KEY_A..KEY_L`), mid-run cartridge
+// hot-unplug events, and an optional expected final RGB555 framebuffer FNV-1a
+// hash into a compact, checksum-protected binary `.gtas` image via the shared
+// `{silicon_core}/binary_codec.omg` cursor. Every machine is statically
+// crash-free (`reaches none`).
+
+use {silicon_core}/binary_codec.omg as codec;
+use {silicon_core}/fault.omg;
+use console.omg;
+
+public const TAPE_MAX_EVENTS: u64 = 256u64;
+public const TAPE_HEADER_BYTES: u64 = 48u64;
+public const TAPE_EVENT_BYTES: u64 = 12u64;
+public const TAPE_MAX_SERIALIZED_BYTES: u64 = 4096u64;
+public const TAPE_VERSION: u32 = 1u32;
+
+public data GbaTapeEventKind [copy] {
+    case SetKeypad;
+    case UnplugCartridge;
+}
+
+public data GbaTapeEvent [copy] {
+    frame: u64;
+    kind: GbaTapeEventKind;
+    pressed_mask: u16;
+}
+
+public data GbaInputTape {
+    events: [GbaTapeEvent; 256];
+    event_count: u64;
+    total_frames: u64;
+    has_expected_hash: bool8;
+    expected_framebuffer_hash: u64;
+}
+
+public data TapeSerializeResult [copy] {
+    case Ok(bytes_written: u64, checksum: u64);
+    case BufferTooSmall(required_bytes: u64);
+}
+
+public data TapeDeserializeResult [copy] {
+    case Ok(bytes_read: u64, checksum: u64);
+    case InvalidMagic;
+    case UnsupportedVersion(found_version: u32);
+    case ChecksumMismatch(expected: u64, actual: u64);
+    case TruncatedBuffer;
+    case TooManyEvents(found_count: u32);
+}
+
+public data TapeReplaySummary [copy] {
+    frames_executed: u64;
+    events_applied: u64;
+    final_framebuffer_hash: u64;
+    has_expected_hash: bool8;
+    expected_framebuffer_hash: u64;
+    hash_matched: bool8;
+    disposition: |fault|::StepDisposition;
+}
+
+public machine empty_tape_event(
+) -> GbaTapeEvent
+    reaches none
+{
+    GbaTapeEvent {
+        frame: 0u64,
+        kind: GbaTapeEventKind::SetKeypad,
+        pressed_mask: 0u16
+    }
+}
+
+public machine create_input_tape(
+    total_frames: u64
+) -> GbaInputTape
+    reaches none
+{
+    GbaInputTape {
+        event_count: 0u64,
+        total_frames: total_frames,
+        has_expected_hash: false,
+        expected_framebuffer_hash: 0u64,
+        ..
+    }
+}
+
+public machine copy_input_tape(
+    source: @GbaInputTape,
+    destination: @mutable GbaInputTape
+)
+    reaches none
+{
+    let bounded_count: u64 = match source.event_count <= TAPE_MAX_EVENTS {
+        true -> source.event_count,
+        false -> TAPE_MAX_EVENTS
+    };
+    destination.event_count = bounded_count;
+    destination.total_frames = source.total_frames;
+    destination.has_expected_hash = source.has_expected_hash;
+    destination.expected_framebuffer_hash = source.expected_framebuffer_hash;
+    copy_events(source, destination, 0u64, bounded_count);
+
+    machine copy_events(
+        source: @GbaInputTape,
+        destination: @mutable GbaInputTape,
+        index: u64,
+        total: u64
+    )
+        requires total <= TAPE_MAX_EVENTS && index <= total
+        terminates by total - index
+        reaches none
+    {
+        transition index < total {
+            false -> {},
+            true -> copy_one(source, destination, index, total)
+        }
+    }
+
+    machine copy_one(
+        source: @GbaInputTape,
+        destination: @mutable GbaInputTape,
+        index: u64,
+        total: u64
+    )
+        requires total <= TAPE_MAX_EVENTS && index < total
+        terminates by total - index
+        reaches none
+    {
+        destination.events[index] = source.events[index];
+        copy_events(source, destination, index + 1u64, total);
+    }
+}
+
+public machine record_tape_event(
+    tape: @mutable GbaInputTape,
+    event: GbaTapeEvent
+) -> bool8
+    reaches none
+{
+    transition tape.event_count < TAPE_MAX_EVENTS {
+        false -> false,
+        true -> append_event(tape, event)
+    }
+
+    machine append_event(
+        tape: @mutable GbaInputTape,
+        event: GbaTapeEvent
+    ) -> bool8
+        requires tape.event_count < TAPE_MAX_EVENTS
+        reaches none
+    {
+        let idx: u64 = tape.event_count;
+        tape.events[idx] = event;
+        tape.event_count = idx + 1u64;
+        true
+    }
+}
+
+public machine record_keypad_event(
+    tape: @mutable GbaInputTape,
+    frame: u64,
+    pressed_mask: u16
+) -> bool8
+    reaches none
+{
+    record_tape_event(tape, GbaTapeEvent { frame: frame, kind: GbaTapeEventKind::SetKeypad, pressed_mask: pressed_mask & 0x03FFu16 })
+}
+
+public machine record_unplug_event(
+    tape: @mutable GbaInputTape,
+    frame: u64
+) -> bool8
+    reaches none
+{
+    record_tape_event(tape, GbaTapeEvent { frame: frame, kind: GbaTapeEventKind::UnplugCartridge, pressed_mask: 0u16 })
+}
+
+public machine set_tape_expected_hash(
+    tape: @mutable GbaInputTape,
+    framebuffer_hash: u64
+)
+    reaches none
+{
+    tape.has_expected_hash = true;
+    tape.expected_framebuffer_hash = framebuffer_hash;
+}
+
+// Apply every tape event scheduled for `frame` in recording order and return
+// the number of events applied on this frame.
+public machine apply_tape_events_for_frame<'mem>(
+    console: @mutable |console|::GbaConsole<'mem>,
+    tape: @GbaInputTape,
+    frame: u64
+) -> u64
+    reaches none
+{
+    let bounded_count: u64 = match tape.event_count <= TAPE_MAX_EVENTS {
+        true -> tape.event_count,
+        false -> TAPE_MAX_EVENTS
+    };
+    scan_events(console, tape, frame, 0u64, bounded_count, 0u64)
+
+    machine scan_events(
+        console: @mutable |console|::GbaConsole<'mem>,
+        tape: @GbaInputTape,
+        frame: u64,
+        index: u64,
+        total: u64,
+        applied: u64
+    ) -> u64
+        requires total <= TAPE_MAX_EVENTS && index <= total
+        terminates by total - index
+        reaches none
+    {
+        transition index < total {
+            false -> applied,
+            true -> check_event(console, tape, frame, index, total, applied)
+        }
+    }
+
+    machine check_event(
+        console: @mutable |console|::GbaConsole<'mem>,
+        tape: @GbaInputTape,
+        frame: u64,
+        index: u64,
+        total: u64,
+        applied: u64
+    ) -> u64
+        requires total <= TAPE_MAX_EVENTS && index < total
+        terminates by total - index
+        reaches none
+    {
+        let ev: GbaTapeEvent = tape.events[index];
+        let next_applied: u64 = match ev.frame == frame {
+            true -> dispatch_event(console, ev, applied),
+            false -> applied
+        };
+        scan_events(console, tape, frame, index + 1u64, total, next_applied)
+    }
+
+    machine dispatch_event(
+        console: @mutable |console|::GbaConsole<'mem>,
+        ev: GbaTapeEvent,
+        applied: u64
+    ) -> u64
+        reaches none
+    {
+        match ev.kind {
+            GbaTapeEventKind::SetKeypad -> |console|::set_keypad_pressed_mask(console, ev.pressed_mask),
+            GbaTapeEventKind::UnplugCartridge -> |console|::unplug_gba_cartridge(console)
+        };
+        applied +% 1u64
+    }
+}
+
+// Replay an entire `GbaInputTape` frame-by-frame through `run_gba_frame_with_cache`,
+// applying all scheduled keypad/unplug events before each frame and verifying the
+// final RGB555 framebuffer FNV-1a hash when `tape.has_expected_hash` is set.
+public machine replay_input_tape<'mem>(
+    console: @mutable |console|::GbaConsole<'mem>,
+    cache: @mutable |console|::GbaExecutionCache,
+    tape: @GbaInputTape
+) -> TapeReplaySummary
+    reaches none
+{
+    step_frame(console, cache, tape, 0u64, tape.total_frames, 0u64)
+
+    machine step_frame(
+        console: @mutable |console|::GbaConsole<'mem>,
+        cache: @mutable |console|::GbaExecutionCache,
+        tape: @GbaInputTape,
+        frame_index: u64,
+        remaining: u64,
+        events_applied: u64
+    ) -> TapeReplaySummary
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> finalize_replay(console, tape, frame_index, events_applied, |fault|::StepDisposition::Completed),
+            false -> run_one_tape_frame(console, cache, tape, frame_index, remaining, events_applied)
+        }
+    }
+
+    machine run_one_tape_frame(
+        console: @mutable |console|::GbaConsole<'mem>,
+        cache: @mutable |console|::GbaExecutionCache,
+        tape: @GbaInputTape,
+        frame_index: u64,
+        remaining: u64,
+        events_applied: u64
+    ) -> TapeReplaySummary
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let frame_events: u64 = apply_tape_events_for_frame(console, tape, frame_index);
+        let disp: |fault|::StepDisposition = |console|::run_gba_frame_with_cache(console, cache);
+        let next_applied: u64 = events_applied +% frame_events;
+        let next_frame: u64 = frame_index +% 1u64;
+        transition disp {
+            |fault|::StepDisposition::Completed -> step_frame(console, cache, tape, next_frame, remaining - 1u64, next_applied),
+            |fault|::StepDisposition::EventBoundary -> finalize_replay(console, tape, next_frame, next_applied, |fault|::StepDisposition::EventBoundary),
+            |fault|::StepDisposition::GuestHalted -> finalize_replay(console, tape, next_frame, next_applied, |fault|::StepDisposition::GuestHalted),
+            |fault|::StepDisposition::GuestHardwareCrash { fault } ->
+                finalize_replay(console, tape, next_frame, next_applied, |fault|::StepDisposition::GuestHardwareCrash { fault: fault })
+        }
+    }
+
+    machine finalize_replay(
+        console: @|console|::GbaConsole<'mem>,
+        tape: @GbaInputTape,
+        frames_executed: u64,
+        events_applied: u64,
+        disposition: |fault|::StepDisposition
+    ) -> TapeReplaySummary
+        reaches none
+    {
+        let actual_hash: u64 = |console|::console_framebuffer_hash(console);
+        let matched: bool8 = (!tape.has_expected_hash) || (actual_hash == tape.expected_framebuffer_hash);
+        TapeReplaySummary {
+            frames_executed: frames_executed,
+            events_applied: events_applied,
+            final_framebuffer_hash: actual_hash,
+            has_expected_hash: tape.has_expected_hash,
+            expected_framebuffer_hash: tape.expected_framebuffer_hash,
+            hash_matched: matched,
+            disposition: disposition
+        }
+    }
+}
+
+// ============================================================================
+// Binary `.gtas` Serialization & Deserialization (`ATLTAS01`)
+// ============================================================================
+
+machine encode_event_kind(
+    kind: GbaTapeEventKind
+) -> u8
+    reaches none
+{
+    transition kind {
+        GbaTapeEventKind::SetKeypad -> 0u8,
+        GbaTapeEventKind::UnplugCartridge -> 1u8
+    }
+}
+
+machine decode_event_kind(
+    tag: u8
+) -> GbaTapeEventKind
+    reaches none
+{
+    transition tag {
+        1u8 -> GbaTapeEventKind::UnplugCartridge,
+        _ -> GbaTapeEventKind::SetKeypad
+    }
+}
+
+public machine serialize_input_tape(
+    tape: @GbaInputTape,
+    out_buffer: @mutable [u8]
+) -> TapeSerializeResult
+    reaches none
+{
+    let bounded_count: u64 = match tape.event_count <= TAPE_MAX_EVENTS {
+        true -> tape.event_count,
+        false -> TAPE_MAX_EVENTS
+    };
+    let required: u64 = TAPE_HEADER_BYTES + (bounded_count * TAPE_EVENT_BYTES);
+    transition out_buffer.length < required {
+        true -> TapeSerializeResult::BufferTooSmall { required_bytes: required },
+        false -> write_tape_bytes(tape, bounded_count, required, out_buffer)
+    }
+
+    machine write_tape_bytes(
+        tape: @GbaInputTape,
+        count: u64,
+        required: u64,
+        out_buffer: @mutable [u8]
+    ) -> TapeSerializeResult
+        requires count <= TAPE_MAX_EVENTS && required >= TAPE_HEADER_BYTES && out_buffer.length >= required
+        reaches none
+    {
+        mutable cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: TAPE_HEADER_BYTES, overflowed: false };
+        write_events(@mutable cursor, out_buffer, tape, 0u64, count);
+        let payload_len: u64 = required - TAPE_HEADER_BYTES;
+        let payload_slice: @[u8] = @out_buffer[TAPE_HEADER_BYTES..(TAPE_HEADER_BYTES + payload_len)];
+        let checksum: u64 = |codec|::fnv1a_hash_bytes(payload_slice);
+
+        mutable hdr: |codec|::BinaryCursor = |codec|::create_cursor();
+        // Magic: "ATLTAS01" (8 bytes)
+        |codec|::write_bytes(@mutable hdr, out_buffer, "ATLTAS01");
+        // Version (4) + Flags (4) + TotalFrames (8) + EventCount (4) + HasHash (4) + ExpectedHash (8) + PayloadChecksum (8) = 40 bytes -> 48 total.
+        |codec|::write_u32_le(@mutable hdr, out_buffer, TAPE_VERSION);
+        |codec|::write_u32_le(@mutable hdr, out_buffer, 0u32);
+        |codec|::write_u64_le(@mutable hdr, out_buffer, tape.total_frames);
+        |codec|::write_u32_le(@mutable hdr, out_buffer, count as u32);
+        let hash_flag: u32 = match tape.has_expected_hash {
+            true -> 1u32,
+            false -> 0u32
+        };
+        |codec|::write_u32_le(@mutable hdr, out_buffer, hash_flag);
+        |codec|::write_u64_le(@mutable hdr, out_buffer, tape.expected_framebuffer_hash);
+        |codec|::write_u64_le(@mutable hdr, out_buffer, checksum);
+
+        TapeSerializeResult::Ok { bytes_written: required, checksum: checksum }
+    }
+
+    machine write_events(
+        cursor: @mutable |codec|::BinaryCursor,
+        out_buffer: @mutable [u8],
+        tape: @GbaInputTape,
+        index: u64,
+        count: u64
+    )
+        requires count <= TAPE_MAX_EVENTS && index <= count
+        terminates by count - index
+        reaches none
+    {
+        transition index < count {
+            false -> {},
+            true -> write_one_event(cursor, out_buffer, tape, index, count)
+        }
+    }
+
+    machine write_one_event(
+        cursor: @mutable |codec|::BinaryCursor,
+        out_buffer: @mutable [u8],
+        tape: @GbaInputTape,
+        index: u64,
+        count: u64
+    )
+        requires count <= TAPE_MAX_EVENTS && index < count
+        terminates by count - index
+        reaches none
+    {
+        let ev: GbaTapeEvent = tape.events[index];
+        |codec|::write_u64_le(cursor, out_buffer, ev.frame);
+        |codec|::write_u8(cursor, out_buffer, encode_event_kind(ev.kind));
+        |codec|::write_u8(cursor, out_buffer, 0u8);
+        |codec|::write_u16_le(cursor, out_buffer, ev.pressed_mask);
+        write_events(cursor, out_buffer, tape, index + 1u64, count);
+    }
+}
+
+public machine deserialize_input_tape(
+    input: @[u8],
+    out_tape: @mutable GbaInputTape
+) -> TapeDeserializeResult
+    reaches none
+{
+    transition input.length < TAPE_HEADER_BYTES {
+        true -> TapeDeserializeResult::TruncatedBuffer,
+        false -> parse_header(input, out_tape)
+    }
+
+    machine parse_header(
+        input: @[u8],
+        out_tape: @mutable GbaInputTape
+    ) -> TapeDeserializeResult
+        requires input.length >= TAPE_HEADER_BYTES
+        reaches none
+    {
+        let magic_ok: bool8 = (input[0u64] == 65u8) && (input[1u64] == 84u8) && (input[2u64] == 76u8) && (input[3u64] == 84u8) && (input[4u64] == 65u8)
+            && (input[5u64] == 83u8) && (input[6u64] == 48u8) && (input[7u64] == 49u8);
+        transition magic_ok {
+            false -> TapeDeserializeResult::InvalidMagic,
+            true -> parse_fields(input, out_tape)
+        }
+    }
+
+    machine parse_fields(
+        input: @[u8],
+        out_tape: @mutable GbaInputTape
+    ) -> TapeDeserializeResult
+        requires input.length >= TAPE_HEADER_BYTES
+        reaches none
+    {
+        mutable hdr: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: 8u64, overflowed: false };
+        let version: u32 = |codec|::read_u32_le(@mutable hdr, input).value;
+        let _flags: u32 = |codec|::read_u32_le(@mutable hdr, input).value;
+        let total_frames: u64 = |codec|::read_u64_le(@mutable hdr, input).value;
+        let raw_count: u32 = |codec|::read_u32_le(@mutable hdr, input).value;
+        let hash_flag: u32 = |codec|::read_u32_le(@mutable hdr, input).value;
+        let expected_hash: u64 = |codec|::read_u64_le(@mutable hdr, input).value;
+        let expected_checksum: u64 = |codec|::read_u64_le(@mutable hdr, input).value;
+        transition {
+            version != TAPE_VERSION -> TapeDeserializeResult::UnsupportedVersion { found_version: version },
+            (raw_count as u64) > TAPE_MAX_EVENTS -> TapeDeserializeResult::TooManyEvents { found_count: raw_count },
+            _ -> verify_and_load(input, out_tape, total_frames, raw_count as u64, hash_flag != 0u32, expected_hash, expected_checksum)
+        }
+    }
+
+    machine verify_and_load(
+        input: @[u8],
+        out_tape: @mutable GbaInputTape,
+        total_frames: u64,
+        count: u64,
+        has_hash: bool8,
+        expected_hash: u64,
+        expected_checksum: u64
+    ) -> TapeDeserializeResult
+        requires count <= TAPE_MAX_EVENTS && input.length >= TAPE_HEADER_BYTES
+        reaches none
+    {
+        let required: u64 = TAPE_HEADER_BYTES + (count * TAPE_EVENT_BYTES);
+        transition input.length < required {
+            true -> TapeDeserializeResult::TruncatedBuffer,
+            false -> check_checksum_and_read(input, out_tape, total_frames, count, has_hash, expected_hash, expected_checksum, required)
+        }
+    }
+
+    machine check_checksum_and_read(
+        input: @[u8],
+        out_tape: @mutable GbaInputTape,
+        total_frames: u64,
+        count: u64,
+        has_hash: bool8,
+        expected_hash: u64,
+        expected_checksum: u64,
+        required: u64
+    ) -> TapeDeserializeResult
+        requires count <= TAPE_MAX_EVENTS && required >= TAPE_HEADER_BYTES && input.length >= required
+        reaches none
+    {
+        let payload_slice: @[u8] = @input[TAPE_HEADER_BYTES..required];
+        let actual_checksum: u64 = |codec|::fnv1a_hash_bytes(payload_slice);
+        transition actual_checksum == expected_checksum {
+            false -> TapeDeserializeResult::ChecksumMismatch { expected: expected_checksum, actual: actual_checksum },
+            true -> load_events(input, out_tape, total_frames, count, has_hash, expected_hash, actual_checksum, required)
+        }
+    }
+
+    machine load_events(
+        input: @[u8],
+        out_tape: @mutable GbaInputTape,
+        total_frames: u64,
+        count: u64,
+        has_hash: bool8,
+        expected_hash: u64,
+        checksum: u64,
+        required: u64
+    ) -> TapeDeserializeResult
+        requires count <= TAPE_MAX_EVENTS && input.length >= required
+        reaches none
+    {
+        out_tape.total_frames = total_frames;
+        out_tape.event_count = count;
+        out_tape.has_expected_hash = has_hash;
+        out_tape.expected_framebuffer_hash = expected_hash;
+        mutable cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: TAPE_HEADER_BYTES, overflowed: false };
+        read_loop(@mutable cursor, input, out_tape, 0u64, count);
+        TapeDeserializeResult::Ok { bytes_read: required, checksum: checksum }
+    }
+
+    machine read_loop(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        out_tape: @mutable GbaInputTape,
+        index: u64,
+        count: u64
+    )
+        requires count <= TAPE_MAX_EVENTS && index <= count
+        terminates by count - index
+        reaches none
+    {
+        transition index < count {
+            false -> {},
+            true -> read_one_event(cursor, input, out_tape, index, count)
+        }
+    }
+
+    machine read_one_event(
+        cursor: @mutable |codec|::BinaryCursor,
+        input: @[u8],
+        out_tape: @mutable GbaInputTape,
+        index: u64,
+        count: u64
+    )
+        requires count <= TAPE_MAX_EVENTS && index < count
+        terminates by count - index
+        reaches none
+    {
+        let frame: u64 = |codec|::read_u64_le(cursor, input).value;
+        let kind_tag: u8 = |codec|::read_u8(cursor, input).value;
+        let _pad: u8 = |codec|::read_u8(cursor, input).value;
+        let mask: u16 = |codec|::read_u16_le(cursor, input).value & 0x03FFu16;
+        out_tape.events[index] = GbaTapeEvent {
+            frame: frame,
+            kind: decode_event_kind(kind_tag),
+            pressed_mask: mask
+        };
+        read_loop(cursor, input, out_tape, index + 1u64, count);
+    }
+}

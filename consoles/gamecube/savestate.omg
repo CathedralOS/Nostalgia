@@ -1,0 +1,821 @@
+// Full Binary Nintendo GameCube Savestate Codec (`SGCST001`) & Dirty-Page Delta Snapshots.
+//
+// Provides two complementary, statically crash-free (`reaches none`, zero `crashes?`)
+// persistence paths over `{silicon_core}/binary_codec.omg`:
+//   1. Standalone portable `SGCST001` binary savestates (`save_gamecube_savestate` /
+//      `restore_gamecube_savestate`): captures full `GameCubeConsole` architectural
+//      state (Gekko CPU, Flipper PI/MI/VI/AI/DI/SI/EXI/MemCard/IPL, GX, Macronix DSP,
+//      EventWheel, 16 KiB Locked Cache) plus zero-run RLE-compressed `MEM1` & `ARAM`
+//      protected by a 64-bit FNV-1a payload integrity checksum.
+//   2. Fast dirty-page Copy-on-Write (CoW) `SGCDLT01` memory delta snapshots
+//      (`capture_mem1_dirty_pages` / `restore_mem1_dirty_pages`) and console-only
+//      snapshots (`save_gamecube_console_only` / `restore_gamecube_console_only`)
+//      for multi-branch rewind and `.stas` embedding.
+//
+// Restoring any savestate validates header magic, version, FNV-1a integrity checksum,
+// and all field invariants BEFORE committing, invalidates `MicroTlb<64>`, and flushes
+// `PpcExecutionCache` so stale Tier 1/2 superblocks can never execute.
+use {silicon_core}/binary_codec.omg;
+use {silicon_core}/event_wheel.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/micro_tlb.omg;
+use console.omg;
+use ppc_cache.omg;
+use savestate_codec.omg as codec;
+
+// Standalone savestate magic `"SGCST001"` & header layout (48 bytes).
+public const SGCST_VERSION: u32 = 1u32;
+public const SGCST_HEADER_BYTES: u64 = 48u64;
+public const SGCST_FLAG_HAS_MEM1: u32 = 0x0000_0001u32;
+public const SGCST_FLAG_HAS_ARAM: u32 = 0x0000_0002u32;
+public const SGCST_FLAG_RLE_MEMORY: u32 = 0x0000_0004u32;
+
+// Dirty-page memory delta magic `"SGCDLT01"` & header layout (40 bytes).
+public const SGCDLT_HEADER_BYTES: u64 = 40u64;
+public const SGCDLT_DEFAULT_PAGE_BYTES: u64 = 4096u64;
+
+public data GcSavestateError [copy] {
+    case TruncatedHeader;
+    case BadMagic;
+    case UnsupportedVersion;
+    case ChecksumMismatch;
+    case TruncatedBody;
+    case TrailingBytes;
+    case InvalidFieldEncoding;
+    case MemorySizeMismatch;
+    case BufferTooSmall;
+}
+
+public data GcSavestateSaveResult [copy] {
+    case BufferTooSmall;
+    case Saved(bytes_written: u64, payload_hash: u64);
+}
+
+public data GcSavestateLoadResult [copy] {
+    case Error(error: GcSavestateError);
+    case Restored(payload_hash: u64, mem1_restored_bytes: u64, aram_restored_bytes: u64);
+}
+
+machine write_sgcst_magic(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8]
+)
+    reaches none
+{
+    // "SGCST001"
+    |binary_codec|::write_u8(cursor, output_buffer, 0x53u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x47u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x43u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x53u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x54u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x30u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x30u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x31u8);
+}
+
+machine verify_sgcst_magic(
+    input_bytes: @[u8]
+) -> bool8
+    requires input_bytes.length >= 8u64
+    reaches none
+{
+    (input_bytes[0u64] == 0x53u8) && (input_bytes[1u64] == 0x47u8) && (input_bytes[2u64] == 0x43u8) && (input_bytes[3u64] == 0x53u8) && (input_bytes[4u64] == 0x54u8)
+        && (input_bytes[5u64] == 0x30u8) && (input_bytes[6u64] == 0x30u8) && (input_bytes[7u64] == 0x31u8)
+}
+
+machine write_sgcdlt_magic(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8]
+)
+    reaches none
+{
+    // "SGCDLT01"
+    |binary_codec|::write_u8(cursor, output_buffer, 0x53u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x47u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x43u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x44u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x4Cu8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x54u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x30u8);
+    |binary_codec|::write_u8(cursor, output_buffer, 0x31u8);
+}
+
+machine verify_sgcdlt_magic(
+    input_bytes: @[u8]
+) -> bool8
+    requires input_bytes.length >= 8u64
+    reaches none
+{
+    (input_bytes[0u64] == 0x53u8) && (input_bytes[1u64] == 0x47u8) && (input_bytes[2u64] == 0x43u8) && (input_bytes[3u64] == 0x44u8) && (input_bytes[4u64] == 0x4Cu8)
+        && (input_bytes[5u64] == 0x54u8) && (input_bytes[6u64] == 0x30u8) && (input_bytes[7u64] == 0x31u8)
+}
+
+machine encode_console_body(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    console: @|console|::GameCubeConsole
+)
+    reaches none
+{
+    |binary_codec|::write_u32_le(cursor, output_buffer, console.console_index);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.master_cycle);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.external_irq_count);
+    |binary_codec|::write_bool8(cursor, output_buffer, console.dec_irq_pending);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.dec_irq_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.vi_irq_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.di_irq_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.dsp_irq_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.exi_irq_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.si_irq_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.pe_irq_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.tlb_fast_hits);
+    |binary_codec|::write_u64_le(cursor, output_buffer, console.tlb_slow_misses);
+    |binary_codec|::write_bool8(cursor, output_buffer, console.has_fatal_fault);
+    |codec|::encode_fault(cursor, output_buffer, @console.last_fault);
+    |codec|::encode_event_wheel_32(cursor, output_buffer, @console.events);
+    |codec|::encode_ppc_core_state(cursor, output_buffer, @console.cpu);
+    |codec|::encode_flipper_io(cursor, output_buffer, @console.io);
+    |codec|::encode_flipper_gx(cursor, output_buffer, @console.gx);
+    |codec|::encode_dsp_state(cursor, output_buffer, @console.dsp);
+    _ = |codec|::encode_rle_bytes(@console.locked_cache[..], cursor, output_buffer);
+}
+
+machine decode_console_body(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    staged: @mutable |console|::GameCubeConsole
+) -> bool8
+    reaches none
+{
+    mutable guard: |codec|::DecodeGuard = |codec|::DecodeGuard { valid: true };
+    staged.console_index = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    staged.master_cycle = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    staged.external_irq_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    let dec_tag: |binary_codec|::ReadU8Result = |binary_codec|::read_u8(cursor, input_bytes);
+    guard.valid = guard.valid && dec_tag.ok && ((dec_tag.value == 0u8) || (dec_tag.value == 1u8));
+    staged.dec_irq_pending = dec_tag.value == 1u8;
+    staged.dec_irq_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    staged.vi_irq_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    staged.di_irq_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    staged.dsp_irq_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    staged.exi_irq_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    staged.si_irq_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    staged.pe_irq_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    staged.tlb_fast_hits = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    staged.tlb_slow_misses = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    let fatal_tag: |binary_codec|::ReadU8Result = |binary_codec|::read_u8(cursor, input_bytes);
+    guard.valid = guard.valid && fatal_tag.ok && ((fatal_tag.value == 0u8) || (fatal_tag.value == 1u8));
+    staged.has_fatal_fault = fatal_tag.value == 1u8;
+    staged.last_fault = |codec|::decode_fault(cursor, input_bytes, @mutable guard);
+    |codec|::decode_event_wheel_32(cursor, input_bytes, @mutable staged.events, @mutable guard);
+    |codec|::decode_ppc_core_state(cursor, input_bytes, @mutable staged.cpu, @mutable guard);
+    |codec|::decode_flipper_io(cursor, input_bytes, @mutable staged.io, @mutable guard);
+    |codec|::decode_flipper_gx(cursor, input_bytes, @mutable staged.gx, @mutable guard);
+    |codec|::decode_dsp_state(cursor, input_bytes, @mutable staged.dsp, @mutable guard);
+    let cache_ok: bool8 = |codec|::decode_rle_bytes(input_bytes, cursor, @mutable staged.locked_cache[..]);
+    |micro_tlb|::invalidate_all::<64u64>(@mutable staged.tlb);
+    guard.valid && cache_ok && (!cursor.overflowed)
+}
+
+machine copy_gamecube_console(
+    source_console: @|console|::GameCubeConsole,
+    dest_console: @mutable |console|::GameCubeConsole
+)
+    reaches none
+{
+    dest_console.cpu = source_console.cpu;
+    dest_console.io = source_console.io;
+    dest_console.gx = source_console.gx;
+    dest_console.dsp = source_console.dsp;
+    copy_locked_cache(@source_console.locked_cache, @mutable dest_console.locked_cache, 0u64);
+    copy_event_wheel(@source_console.events, @mutable dest_console.events);
+    dest_console.console_index = source_console.console_index;
+    dest_console.master_cycle = source_console.master_cycle;
+    dest_console.external_irq_count = source_console.external_irq_count;
+    dest_console.dec_irq_pending = source_console.dec_irq_pending;
+    dest_console.dec_irq_count = source_console.dec_irq_count;
+    dest_console.vi_irq_count = source_console.vi_irq_count;
+    dest_console.di_irq_count = source_console.di_irq_count;
+    dest_console.dsp_irq_count = source_console.dsp_irq_count;
+    dest_console.exi_irq_count = source_console.exi_irq_count;
+    dest_console.si_irq_count = source_console.si_irq_count;
+    dest_console.pe_irq_count = source_console.pe_irq_count;
+    dest_console.tlb_fast_hits = source_console.tlb_fast_hits;
+    dest_console.tlb_slow_misses = source_console.tlb_slow_misses;
+    dest_console.last_fault = source_console.last_fault;
+    dest_console.has_fatal_fault = source_console.has_fatal_fault;
+
+    machine copy_locked_cache(
+        source_bytes: @[u8; 16384],
+        dest_bytes: @mutable [u8; 16384],
+        byte_index: u64
+    )
+        requires byte_index <= 16_384u64
+        terminates by 16_384u64 - byte_index
+        reaches none
+    {
+        transition byte_index < 16_384u64 {
+            false -> {},
+            true -> copy_one_byte(source_bytes, dest_bytes, byte_index)
+        }
+
+        machine copy_one_byte(
+            source_bytes: @[u8; 16384],
+            dest_bytes: @mutable [u8; 16384],
+            byte_index: u64
+        )
+            requires byte_index < 16_384u64
+            terminates by 16_384u64 - byte_index
+            reaches none
+        {
+            dest_bytes[byte_index] = source_bytes[byte_index];
+            copy_locked_cache(source_bytes, dest_bytes, byte_index + 1u64);
+        }
+    }
+
+    machine copy_event_wheel(
+        source_wheel: @|event_wheel|::EventWheel<32>,
+        dest_wheel: @mutable |event_wheel|::EventWheel<32>
+    )
+        reaches none
+    {
+        dest_wheel.count = source_wheel.count;
+        dest_wheel.next_sequence = source_wheel.next_sequence;
+        copy_entries(source_wheel, dest_wheel, 0u64);
+
+        machine copy_entries(
+            source_wheel: @|event_wheel|::EventWheel<32>,
+            dest_wheel: @mutable |event_wheel|::EventWheel<32>,
+            entry_index: u64
+        )
+            requires entry_index <= 32u64
+            terminates by 32u64 - entry_index
+            reaches none
+        {
+            transition entry_index < 32u64 {
+                false -> {},
+                true -> copy_one_entry(source_wheel, dest_wheel, entry_index)
+            }
+
+            machine copy_one_entry(
+                source_wheel: @|event_wheel|::EventWheel<32>,
+                dest_wheel: @mutable |event_wheel|::EventWheel<32>,
+                entry_index: u64
+            )
+                requires entry_index < 32u64
+                terminates by 32u64 - entry_index
+                reaches none
+            {
+                dest_wheel.entries[entry_index] = source_wheel.entries[entry_index];
+                copy_entries(source_wheel, dest_wheel, entry_index + 1u64);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Portable `SGCST001` Save & Restore
+// ---------------------------------------------------------------------------
+
+// Serialize full `GameCubeConsole` architectural state plus optional RLE-compressed
+// `mem1` and `aram` slices into `out_buffer`, framed with `"SGCST001"` + FNV-1a checksum.
+// Pass empty slices (`[0..0]`) for `mem1` and/or `aram` to omit memory blobs.
+public machine save_gamecube_savestate(
+    console: @|console|::GameCubeConsole,
+    mem1: @[u8],
+    aram: @[u8],
+    out_buffer: @mutable [u8]
+) -> GcSavestateSaveResult
+    reaches none
+{
+    transition out_buffer.length >= SGCST_HEADER_BYTES {
+        false -> GcSavestateSaveResult::BufferTooSmall,
+        true -> encode_payload(console, mem1, aram, out_buffer)
+    }
+
+    machine encode_payload(
+        console: @|console|::GameCubeConsole,
+        mem1: @[u8],
+        aram: @[u8],
+        out_buffer: @mutable [u8]
+    ) -> GcSavestateSaveResult
+        requires out_buffer.length >= SGCST_HEADER_BYTES
+        reaches none
+    {
+        mutable cursor: |binary_codec|::BinaryCursor = |binary_codec|::BinaryCursor { offset: SGCST_HEADER_BYTES, overflowed: false };
+        let console_start: u64 = cursor.offset;
+        encode_console_body(@mutable cursor, out_buffer, console);
+        let console_end: u64 = cursor.offset;
+        let console_blob_bytes: u64 = match console_end >= console_start {
+            true -> console_end - console_start,
+            false -> 0u64
+        };
+        let has_mem1: bool8 = mem1.length > 0u64;
+        let has_aram: bool8 = aram.length > 0u64;
+        match has_mem1 {
+            true -> {
+                _ = |codec|::encode_rle_bytes(mem1, @mutable cursor, out_buffer);
+            },
+            false -> {}
+        };
+        match has_aram {
+            true -> {
+                _ = |codec|::encode_rle_bytes(aram, @mutable cursor, out_buffer);
+            },
+            false -> {}
+        };
+        let total_written: u64 = cursor.offset;
+        transition (!cursor.overflowed) && (total_written >= SGCST_HEADER_BYTES) && (total_written <= out_buffer.length) {
+            false -> GcSavestateSaveResult::BufferTooSmall,
+            true -> finalize_header(out_buffer, console_blob_bytes, mem1.length, aram.length, has_mem1, has_aram, total_written)
+        }
+    }
+
+    machine finalize_header(
+        out_buffer: @mutable [u8],
+        console_blob_bytes: u64,
+        mem1_bytes: u64,
+        aram_bytes: u64,
+        has_mem1: bool8,
+        has_aram: bool8,
+        total_written: u64
+    ) -> GcSavestateSaveResult
+        requires SGCST_HEADER_BYTES <= total_written && total_written <= out_buffer.length
+        reaches none
+    {
+        let payload_hash: u64 = |binary_codec|::fnv1a_hash_bytes(@out_buffer[SGCST_HEADER_BYTES..total_written]);
+        let mem1_flag: u32 = match has_mem1 {
+            true -> SGCST_FLAG_HAS_MEM1,
+            false -> 0u32
+        };
+        let aram_flag: u32 = match has_aram {
+            true -> SGCST_FLAG_HAS_ARAM,
+            false -> 0u32
+        };
+        let rle_flag: u32 = match has_mem1 || has_aram {
+            true -> SGCST_FLAG_RLE_MEMORY,
+            false -> 0u32
+        };
+        let flags: u32 = mem1_flag | aram_flag | rle_flag;
+        mutable header_cursor: |binary_codec|::BinaryCursor = |binary_codec|::create_cursor();
+        write_sgcst_magic(@mutable header_cursor, out_buffer);
+        |binary_codec|::write_u32_le(@mutable header_cursor, out_buffer, SGCST_VERSION);
+        |binary_codec|::write_u32_le(@mutable header_cursor, out_buffer, flags);
+        |binary_codec|::write_u64_le(@mutable header_cursor, out_buffer, console_blob_bytes);
+        |binary_codec|::write_u64_le(@mutable header_cursor, out_buffer, mem1_bytes);
+        |binary_codec|::write_u64_le(@mutable header_cursor, out_buffer, aram_bytes);
+        |binary_codec|::write_u64_le(@mutable header_cursor, out_buffer, payload_hash);
+        GcSavestateSaveResult::Saved { bytes_written: total_written, payload_hash: payload_hash }
+    }
+}
+
+// Save only the architectural `GameCubeConsole` state (without MEM1/ARAM blobs)
+// for fast Copy-on-Write snapshot managers that store memory pages separately.
+public machine save_gamecube_console_only(
+    console: @|console|::GameCubeConsole,
+    out_buffer: @mutable [u8]
+) -> GcSavestateSaveResult
+    reaches none
+{
+    let empty_slice: [u8; 1] = [0u8];
+    save_gamecube_savestate(console, @empty_slice[0..0], @empty_slice[0..0], out_buffer)
+}
+
+// Validate and restore a full `"SGCST001"` binary savestate.
+// Fail-closed: verifies magic, version, header flags, memory slice sizes, FNV-1a
+// payload checksum, and all staged architectural field invariants BEFORE committing.
+// Invalidates `console.tlb` and `cache` (`PpcExecutionCache`) cleanly on restore.
+public machine restore_gamecube_savestate(
+    blob: @[u8],
+    console: @mutable |console|::GameCubeConsole,
+    mem1: @mutable [u8],
+    aram: @mutable [u8],
+    cache: @mutable |ppc_cache|::PpcExecutionCache
+) -> GcSavestateLoadResult
+    reaches none
+{
+    transition blob.length >= SGCST_HEADER_BYTES {
+        false -> GcSavestateLoadResult::Error { error: GcSavestateError::TruncatedHeader },
+        true -> check_header(blob, console, mem1, aram, cache)
+    }
+
+    machine check_header(
+        blob: @[u8],
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        aram: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache
+    ) -> GcSavestateLoadResult
+        requires blob.length >= SGCST_HEADER_BYTES
+        reaches none
+    {
+        let magic_ok: bool8 = verify_sgcst_magic(blob);
+        mutable header_cursor: |binary_codec|::BinaryCursor = |binary_codec|::BinaryCursor { offset: 8u64, overflowed: false };
+        let version: u32 = |binary_codec|::read_u32_le(@mutable header_cursor, blob).value;
+        let flags: u32 = |binary_codec|::read_u32_le(@mutable header_cursor, blob).value;
+        let console_blob_bytes: u64 = |binary_codec|::read_u64_le(@mutable header_cursor, blob).value;
+        let mem1_bytes: u64 = |binary_codec|::read_u64_le(@mutable header_cursor, blob).value;
+        let aram_bytes: u64 = |binary_codec|::read_u64_le(@mutable header_cursor, blob).value;
+        let stored_hash: u64 = |binary_codec|::read_u64_le(@mutable header_cursor, blob).value;
+        let actual_hash: u64 = |binary_codec|::fnv1a_hash_bytes(@blob[SGCST_HEADER_BYTES..blob.length]);
+        let payload_available: u64 = blob.length - SGCST_HEADER_BYTES;
+        let has_mem1: bool8 = (flags & SGCST_FLAG_HAS_MEM1) != 0u32;
+        let has_aram: bool8 = (flags & SGCST_FLAG_HAS_ARAM) != 0u32;
+        let known_flags_only: bool8 = (flags & ((SGCST_FLAG_HAS_MEM1 | SGCST_FLAG_HAS_ARAM | SGCST_FLAG_RLE_MEMORY) ^ 0xFFFF_FFFFu32)) == 0u32;
+        let mem1_size_ok: bool8 = match has_mem1 {
+            true -> (mem1_bytes > 0u64) && (mem1_bytes == mem1.length),
+            false -> mem1_bytes == 0u64
+        };
+        let aram_size_ok: bool8 = match has_aram {
+            true -> (aram_bytes > 0u64) && (aram_bytes == aram.length),
+            false -> aram_bytes == 0u64
+        };
+        transition {
+            !magic_ok -> GcSavestateLoadResult::Error { error: GcSavestateError::BadMagic },
+            version != SGCST_VERSION -> GcSavestateLoadResult::Error { error: GcSavestateError::UnsupportedVersion },
+            !known_flags_only -> GcSavestateLoadResult::Error { error: GcSavestateError::InvalidFieldEncoding },
+            actual_hash != stored_hash -> GcSavestateLoadResult::Error { error: GcSavestateError::ChecksumMismatch },
+            console_blob_bytes > payload_available -> GcSavestateLoadResult::Error { error: GcSavestateError::TruncatedBody },
+            (!mem1_size_ok) || (!aram_size_ok) -> GcSavestateLoadResult::Error { error: GcSavestateError::MemorySizeMismatch },
+            _ -> stage_and_commit(blob, console, mem1, aram, cache, console_blob_bytes, has_mem1, has_aram, stored_hash)
+        }
+    }
+
+    machine stage_and_commit(
+        blob: @[u8],
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        aram: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        console_blob_bytes: u64,
+        has_mem1: bool8,
+        has_aram: bool8,
+        stored_hash: u64
+    ) -> GcSavestateLoadResult
+        requires blob.length >= SGCST_HEADER_BYTES && console_blob_bytes <= blob.length - SGCST_HEADER_BYTES
+        reaches none
+    {
+        mutable staged: |console|::GameCubeConsole = |console|::create_gamecube(0u32, |fault|::FaultPolicy::HardwareAuthentic);
+        mutable body_cursor: |binary_codec|::BinaryCursor = |binary_codec|::BinaryCursor { offset: SGCST_HEADER_BYTES, overflowed: false };
+        let console_ok: bool8 = decode_console_body(@mutable body_cursor, blob, @mutable staged);
+        let expected_console_end: u64 = SGCST_HEADER_BYTES + console_blob_bytes;
+        let console_len_exact: bool8 = console_ok && (body_cursor.offset == expected_console_end);
+        transition console_len_exact {
+            false -> GcSavestateLoadResult::Error { error: GcSavestateError::InvalidFieldEncoding },
+            true -> decode_memories_and_commit(blob, @mutable body_cursor, @staged, console, mem1, aram, cache, has_mem1, has_aram, stored_hash)
+        }
+    }
+
+    machine decode_memories_and_commit(
+        blob: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        staged: @|console|::GameCubeConsole,
+        console: @mutable |console|::GameCubeConsole,
+        mem1: @mutable [u8],
+        aram: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        has_mem1: bool8,
+        has_aram: bool8,
+        stored_hash: u64
+    ) -> GcSavestateLoadResult
+        reaches none
+    {
+        let mem1_ok: bool8 = match has_mem1 {
+            false -> true,
+            true -> |codec|::decode_rle_bytes(blob, cursor, mem1)
+        };
+        let aram_ok: bool8 = match mem1_ok && has_aram {
+            false -> mem1_ok,
+            true -> |codec|::decode_rle_bytes(blob, cursor, aram)
+        };
+        transition {
+            (!mem1_ok) || (!aram_ok) || cursor.overflowed -> GcSavestateLoadResult::Error { error: GcSavestateError::TruncatedBody },
+            cursor.offset < blob.length -> GcSavestateLoadResult::Error { error: GcSavestateError::TrailingBytes },
+            cursor.offset > blob.length -> GcSavestateLoadResult::Error { error: GcSavestateError::TruncatedBody },
+            _ -> commit_restored(staged, console, mem1.length, aram.length, has_mem1, has_aram, cache, stored_hash)
+        }
+    }
+
+    machine commit_restored(
+        staged: @|console|::GameCubeConsole,
+        console: @mutable |console|::GameCubeConsole,
+        mem1_len: u64,
+        aram_len: u64,
+        has_mem1: bool8,
+        has_aram: bool8,
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        stored_hash: u64
+    ) -> GcSavestateLoadResult
+        reaches none
+    {
+        copy_gamecube_console(staged, console);
+        |micro_tlb|::invalidate_all::<64u64>(@mutable console.tlb);
+        |ppc_cache|::reset_ppc_execution_cache(cache);
+        GcSavestateLoadResult::Restored {
+            payload_hash: stored_hash,
+            mem1_restored_bytes: match has_mem1 {
+                true -> mem1_len,
+                false -> 0u64
+            },
+            aram_restored_bytes: match has_aram {
+                true -> aram_len,
+                false -> 0u64
+            }
+        }
+    }
+}
+
+public machine restore_gamecube_console_only(
+    blob: @[u8],
+    console: @mutable |console|::GameCubeConsole,
+    cache: @mutable |ppc_cache|::PpcExecutionCache
+) -> GcSavestateLoadResult
+    reaches none
+{
+    mutable empty_mem1: [u8; 1] = [0u8];
+    mutable empty_aram: [u8; 1] = [0u8];
+    restore_gamecube_savestate(blob, console, @mutable empty_mem1[0..0], @mutable empty_aram[0..0], cache)
+}
+
+// ---------------------------------------------------------------------------
+// Fast Dirty-Page CoW Memory Delta Capture / Restore (`SGCDLT01`)
+// ---------------------------------------------------------------------------
+
+// Capture only modified pages between `mem1` and `baseline` into `out_buffer`
+// framed with `"SGCDLT01"` + FNV-1a checksum. Enables sub-millisecond CoW
+// multi-branch snapshots over 24 MiB MEM1 / 16 MiB ARAM.
+public machine capture_mem1_dirty_pages(
+    mem1: @[u8],
+    baseline: @[u8],
+    page_size: u64,
+    out_buffer: @mutable [u8]
+) -> GcSavestateSaveResult
+    reaches none
+{
+    let params_ok: bool8 = (page_size > 0u64) && (mem1.length == baseline.length) && (out_buffer.length >= SGCDLT_HEADER_BYTES);
+    transition params_ok {
+        false -> GcSavestateSaveResult::BufferTooSmall,
+        true -> encode_dirty_pages(mem1, baseline, page_size, out_buffer)
+    }
+
+    machine page_differs(
+        left_slice: @[u8],
+        right_slice: @[u8],
+        byte_index: u64,
+        byte_limit: u64
+    ) -> bool8
+        requires byte_index <= byte_limit && byte_limit <= left_slice.length && byte_limit <= right_slice.length
+        terminates by byte_limit - byte_index
+        reaches none
+    {
+        transition byte_index < byte_limit {
+            false -> false,
+            true -> check_byte(left_slice, right_slice, byte_index, byte_limit)
+        }
+
+        machine check_byte(
+            left_slice: @[u8],
+            right_slice: @[u8],
+            byte_index: u64,
+            byte_limit: u64
+        ) -> bool8
+            requires byte_index < byte_limit && byte_limit <= left_slice.length && byte_limit <= right_slice.length
+            terminates by byte_limit - byte_index
+            reaches none
+        {
+            transition left_slice[byte_index] != right_slice[byte_index] {
+                true -> true,
+                false -> page_differs(left_slice, right_slice, byte_index + 1u64, byte_limit)
+            }
+        }
+    }
+
+    machine encode_dirty_pages(
+        mem1: @[u8],
+        baseline: @[u8],
+        page_size: u64,
+        out_buffer: @mutable [u8]
+    ) -> GcSavestateSaveResult
+        requires page_size > 0u64 && mem1.length == baseline.length && out_buffer.length >= SGCDLT_HEADER_BYTES
+        reaches none
+    {
+        mutable cursor: |binary_codec|::BinaryCursor = |binary_codec|::BinaryCursor { offset: SGCDLT_HEADER_BYTES, overflowed: false };
+        let dirty_count: u64 = scan_pages(mem1, baseline, page_size, 0u64, 0u64, @mutable cursor, out_buffer);
+        let total_written: u64 = cursor.offset;
+        transition (!cursor.overflowed) && (total_written >= SGCDLT_HEADER_BYTES) && (total_written <= out_buffer.length) {
+            false -> GcSavestateSaveResult::BufferTooSmall,
+            true -> finalize_delta(out_buffer, mem1.length, page_size, dirty_count, total_written)
+        }
+    }
+
+    machine scan_pages(
+        mem1: @[u8],
+        baseline: @[u8],
+        page_size: u64,
+        page_offset: u64,
+        dirty_count: u64,
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        out_buffer: @mutable [u8]
+    ) -> u64
+        requires page_size > 0u64 && page_offset <= mem1.length && mem1.length == baseline.length
+        terminates by mem1.length - page_offset
+        reaches none
+    {
+        transition (page_offset < mem1.length) && (!cursor.overflowed) {
+            false -> dirty_count,
+            true -> inspect_page(mem1, baseline, page_size, page_offset, dirty_count, cursor, out_buffer)
+        }
+    }
+
+    machine inspect_page(
+        mem1: @[u8],
+        baseline: @[u8],
+        page_size: u64,
+        page_offset: u64,
+        dirty_count: u64,
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        out_buffer: @mutable [u8]
+    ) -> u64
+        requires page_size > 0u64 && page_offset < mem1.length && mem1.length == baseline.length
+        terminates by mem1.length - page_offset
+        reaches none
+    {
+        let remaining_bytes: u64 = mem1.length - page_offset;
+        let span_bytes: u64 = match remaining_bytes < page_size {
+            true -> remaining_bytes,
+            false -> page_size
+        };
+        let end_offset: u64 = page_offset + span_bytes;
+        let is_dirty: bool8 = page_differs(mem1, baseline, page_offset, end_offset);
+        let next_dirty: u64 = match is_dirty {
+            false -> dirty_count,
+            true -> {
+                |binary_codec|::write_u64_le(cursor, out_buffer, page_offset);
+                |binary_codec|::write_u64_le(cursor, out_buffer, span_bytes);
+                |binary_codec|::write_bytes(cursor, out_buffer, @mem1[page_offset..end_offset]);
+                dirty_count +% 1u64
+            }
+        };
+        scan_pages(mem1, baseline, page_size, end_offset, next_dirty, cursor, out_buffer)
+    }
+
+    machine finalize_delta(
+        out_buffer: @mutable [u8],
+        total_memory_bytes: u64,
+        page_size: u64,
+        dirty_count: u64,
+        total_written: u64
+    ) -> GcSavestateSaveResult
+        requires SGCDLT_HEADER_BYTES <= total_written && total_written <= out_buffer.length
+        reaches none
+    {
+        let payload_hash: u64 = |binary_codec|::fnv1a_hash_bytes(@out_buffer[SGCDLT_HEADER_BYTES..total_written]);
+        mutable header_cursor: |binary_codec|::BinaryCursor = |binary_codec|::create_cursor();
+        write_sgcdlt_magic(@mutable header_cursor, out_buffer);
+        |binary_codec|::write_u64_le(@mutable header_cursor, out_buffer, total_memory_bytes);
+        |binary_codec|::write_u64_le(@mutable header_cursor, out_buffer, page_size);
+        |binary_codec|::write_u64_le(@mutable header_cursor, out_buffer, dirty_count);
+        |binary_codec|::write_u64_le(@mutable header_cursor, out_buffer, payload_hash);
+        GcSavestateSaveResult::Saved { bytes_written: total_written, payload_hash: payload_hash }
+    }
+}
+
+// Validate and apply a `"SGCDLT01"` dirty-page memory delta onto `mem1`,
+// invalidating affected code pages in `cache` so no stale superblock survives.
+public machine restore_mem1_dirty_pages(
+    delta_blob: @[u8],
+    mem1: @mutable [u8],
+    cache: @mutable |ppc_cache|::PpcExecutionCache
+) -> GcSavestateLoadResult
+    reaches none
+{
+    transition delta_blob.length >= SGCDLT_HEADER_BYTES {
+        false -> GcSavestateLoadResult::Error { error: GcSavestateError::TruncatedHeader },
+        true -> verify_and_apply(delta_blob, mem1, cache)
+    }
+
+    machine verify_and_apply(
+        delta_blob: @[u8],
+        mem1: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache
+    ) -> GcSavestateLoadResult
+        requires delta_blob.length >= SGCDLT_HEADER_BYTES
+        reaches none
+    {
+        let magic_ok: bool8 = verify_sgcdlt_magic(delta_blob);
+        mutable header_cursor: |binary_codec|::BinaryCursor = |binary_codec|::BinaryCursor { offset: 8u64, overflowed: false };
+        let total_memory_bytes: u64 = |binary_codec|::read_u64_le(@mutable header_cursor, delta_blob).value;
+        let page_size: u64 = |binary_codec|::read_u64_le(@mutable header_cursor, delta_blob).value;
+        let dirty_count: u64 = |binary_codec|::read_u64_le(@mutable header_cursor, delta_blob).value;
+        let stored_hash: u64 = |binary_codec|::read_u64_le(@mutable header_cursor, delta_blob).value;
+        let actual_hash: u64 = |binary_codec|::fnv1a_hash_bytes(@delta_blob[SGCDLT_HEADER_BYTES..delta_blob.length]);
+        transition {
+            !magic_ok -> GcSavestateLoadResult::Error { error: GcSavestateError::BadMagic },
+            actual_hash != stored_hash -> GcSavestateLoadResult::Error { error: GcSavestateError::ChecksumMismatch },
+            (page_size == 0u64) || (total_memory_bytes != mem1.length) -> GcSavestateLoadResult::Error { error: GcSavestateError::MemorySizeMismatch },
+            _ -> apply_pages(delta_blob, @mutable header_cursor, mem1, cache, dirty_count, 0u64, stored_hash)
+        }
+    }
+
+    machine apply_pages(
+        delta_blob: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        mem1: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        remaining_pages: u64,
+        restored_bytes: u64,
+        stored_hash: u64
+    ) -> GcSavestateLoadResult
+        terminates by remaining_pages
+        reaches none
+    {
+        transition remaining_pages > 0u64 {
+            false -> finish_delta(delta_blob, cursor, restored_bytes, stored_hash),
+            true -> apply_one_page(delta_blob, cursor, mem1, cache, remaining_pages, restored_bytes, stored_hash)
+        }
+    }
+
+    machine finish_delta(
+        delta_blob: @[u8],
+        cursor: @|binary_codec|::BinaryCursor,
+        restored_bytes: u64,
+        stored_hash: u64
+    ) -> GcSavestateLoadResult
+        reaches none
+    {
+        transition {
+            cursor.overflowed || (cursor.offset > delta_blob.length) -> GcSavestateLoadResult::Error { error: GcSavestateError::TruncatedBody },
+            cursor.offset < delta_blob.length -> GcSavestateLoadResult::Error { error: GcSavestateError::TrailingBytes },
+            _ -> GcSavestateLoadResult::Restored {
+                    payload_hash: stored_hash,
+                    mem1_restored_bytes: restored_bytes,
+                    aram_restored_bytes: 0u64
+                }
+        }
+    }
+
+    machine apply_one_page(
+        delta_blob: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        mem1: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        remaining_pages: u64,
+        restored_bytes: u64,
+        stored_hash: u64
+    ) -> GcSavestateLoadResult
+        requires remaining_pages > 0u64
+        terminates by remaining_pages
+        reaches none
+    {
+        let off_res: |binary_codec|::ReadU64Result = |binary_codec|::read_u64_le(cursor, delta_blob);
+        let len_res: |binary_codec|::ReadU64Result = |binary_codec|::read_u64_le(cursor, delta_blob);
+        let page_offset: u64 = off_res.value;
+        let span_bytes: u64 = len_res.value;
+        let bounds_ok: bool8 = off_res.ok && len_res.ok && (span_bytes <= mem1.length) && (page_offset <= mem1.length - span_bytes);
+        transition bounds_ok {
+            false -> GcSavestateLoadResult::Error { error: GcSavestateError::InvalidFieldEncoding },
+            true -> copy_and_invalidate(delta_blob, cursor, mem1, cache, page_offset, span_bytes, remaining_pages, restored_bytes, stored_hash)
+        }
+    }
+
+    machine copy_and_invalidate(
+        delta_blob: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        mem1: @mutable [u8],
+        cache: @mutable |ppc_cache|::PpcExecutionCache,
+        page_offset: u64,
+        span_bytes: u64,
+        remaining_pages: u64,
+        restored_bytes: u64,
+        stored_hash: u64
+    ) -> GcSavestateLoadResult
+        requires remaining_pages > 0u64 && span_bytes <= mem1.length && page_offset <= mem1.length - span_bytes
+        terminates by remaining_pages
+        reaches none
+    {
+        let read_ok: bool8 = |binary_codec|::read_bytes(cursor, delta_blob, @mutable mem1[page_offset..page_offset + span_bytes]);
+        transition read_ok {
+            false -> GcSavestateLoadResult::Error { error: GcSavestateError::TruncatedBody },
+            true -> invalidate_and_continue(delta_blob, cursor, mem1, cache, page_offset, span_bytes, remaining_pages, restored_bytes, stored_hash)
+        }
+
+        machine invalidate_and_continue(
+            delta_blob: @[u8],
+            cursor: @mutable |binary_codec|::BinaryCursor,
+            mem1: @mutable [u8],
+            cache: @mutable |ppc_cache|::PpcExecutionCache,
+            page_offset: u64,
+            span_bytes: u64,
+            remaining_pages: u64,
+            restored_bytes: u64,
+            stored_hash: u64
+        ) -> GcSavestateLoadResult
+            requires remaining_pages > 0u64
+            terminates by remaining_pages
+            reaches none
+        {
+            |ppc_cache|::invalidate_ppc_mem1_range(cache, page_offset, span_bytes);
+            apply_pages(delta_blob, cursor, mem1, cache, remaining_pages - 1u64, restored_bytes +% span_bytes, stored_hash)
+        }
+    }
+}

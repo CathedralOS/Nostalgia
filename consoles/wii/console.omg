@@ -1,0 +1,477 @@
+// Nintendo Wii Dual-Processor Hardware Console (`WiiConsole`).
+//
+// Runs BOTH real silicon processors side-by-side on a shared deterministic master
+// clock (729 MHz master):
+//   - Broadway (PowerPC 750CL): 729 MHz (ratio 1:1 to master, 3 ticks per Starlet tick)
+//   - Starlet  (ARM926EJ-S):    243 MHz (ratio 1:3 to master, 1 tick per 3 Broadway ticks)
+//   - Hollywood Timer:          1.8984375 MHz (ratio 1:384 to master, zero drift)
+//
+// Large memory banks (MEM1, MEM2, Starlet SRAM, Boot0 ROM) are passed by slice so
+// `WiiConsole` stays compact, statically crash-free (`reaches none`), and N-instance ready.
+
+use {silicon_core}/clock.omg;
+use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
+use {silicon_execution}/micro_tlb.omg;
+use {silicon_memory}/flash_nand.omg;
+use {silicon_memory}/ram_bank.omg;
+use {silicon_arm}/arm926ejs.omg as arm926;
+use {silicon_ppc}/gekko_broadway.omg;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use hollywood/hollywood.omg;
+use hollywood/ipc.omg;
+use memory_map.omg;
+
+public const BROADWAY_TICKS_PER_STARLET_TICK: u64 = 3u64;
+
+// Wii BS2 low-memory global offsets in MEM1 (`0x0000_0000`).
+public const WII_BS2_MAGIC_OFFSET: u64 = 0x0020u64;
+public const WII_BS2_MEM1_SIZE_OFFSET: u64 = 0x0028u64;
+public const WII_BS2_SIM_MEM1_OFFSET: u64 = 0x00F0u64;
+public const WII_BS2_BUS_CLOCK_OFFSET: u64 = 0x00F8u64;
+public const WII_BS2_CPU_CLOCK_OFFSET: u64 = 0x00FCu64;
+public const WII_BS2_PHYS_MEM1_OFFSET: u64 = 0x3100u64;
+public const WII_BS2_SIM_MEM1_MIRROR_OFFSET: u64 = 0x3104u64;
+public const WII_BS2_PHYS_MEM2_OFFSET: u64 = 0x3118u64;
+public const WII_BS2_SIM_MEM2_OFFSET: u64 = 0x311Cu64;
+public const WII_BS2_IPC_BUFFER_OFFSET: u64 = 0x3138u64;
+public const WII_BS2_IOS_VERSION_OFFSET: u64 = 0x3140u64;
+public const WII_BS2_HOLLYWOOD_REV_OFFSET: u64 = 0x3148u64;
+public const WII_BS2_MIN_MEM1_BYTES: u64 = 0x314Cu64;
+
+// Wii BS2 hardware constants.
+public const WII_BS2_MAGIC_VALUE: u32 = 0x0D15_EA5Eu32;
+public const WII_MEM1_SIZE_BYTES: u32 = 0x0180_0000u32;
+public const WII_MEM2_SIZE_BYTES: u32 = 0x0400_0000u32;
+public const WII_BUS_CLOCK_HZ: u32 = 243_000_000u32;
+public const WII_CPU_CLOCK_HZ: u32 = 729_000_000u32;
+public const WII_BS2_IPC_BUFFER_ADDR: u32 = 0x8000_0000u32;
+public const WII_BS2_IOS58_VERSION: u32 = 0x003A_1820u32;
+public const WII_BS2_HOLLYWOOD_REV: u32 = 0x0000_0021u32;
+
+public data WiiConsole {
+    broadway: |ppc_regs|::PpcCoreState;
+    starlet: |arm926|::Arm926CoreState;
+    hollywood: |hollywood|::HollywoodState;
+    ipc: |ipc|::HollywoodIpc;
+    nand: |flash_nand|::NandChipState;
+    broadway_tlb: |micro_tlb|::MicroTlb<|memory_map|::WII_TLB_ENTRIES>;
+    starlet_tlb: |micro_tlb|::MicroTlb<|memory_map|::WII_TLB_ENTRIES>;
+    master_clock: |clock|::MasterCycle;
+    broadway_clock: |clock|::ClockDomain;
+    starlet_clock: |clock|::ClockDomain;
+    console_index: u32;
+    fault_policy: |fault|::FaultPolicy;
+    broadway_steps: u64;
+    starlet_steps: u64;
+}
+
+public machine create_wii_console_with_mode(
+    console_index: u32,
+    fault_policy: |fault|::FaultPolicy,
+    broadway_released: bool8,
+    strict_ahbprot_faults: bool8
+) -> WiiConsole
+    reaches none
+{
+    WiiConsole {
+        broadway: |gekko_broadway|::create_broadway(console_index, fault_policy),
+        starlet: |arm926|::create_arm926ejs(console_index, fault_policy),
+        hollywood: |hollywood|::create_hollywood(broadway_released, strict_ahbprot_faults),
+        ipc: |ipc|::create_hollywood_ipc(),
+        nand: |flash_nand|::create_wii_nand(),
+        broadway_tlb: |micro_tlb|::create_micro_tlb::<|memory_map|::WII_TLB_ENTRIES>(),
+        starlet_tlb: |micro_tlb|::create_micro_tlb::<|memory_map|::WII_TLB_ENTRIES>(),
+        master_clock: |clock|::zero_cycle(),
+        broadway_clock: |clock|::create_clock_domain(1u64, 1u64),
+        starlet_clock: |clock|::create_clock_domain(1u64, BROADWAY_TICKS_PER_STARLET_TICK),
+        console_index: console_index,
+        fault_policy: fault_policy,
+        broadway_steps: 0u64,
+        starlet_steps: 0u64
+    }
+}
+
+public machine create_wii_console(
+    console_index: u32,
+    fault_policy: |fault|::FaultPolicy
+) -> WiiConsole
+    reaches none
+{
+    create_wii_console_with_mode(console_index, fault_policy, true, true)
+}
+
+// Cold-boot hardware configuration: Starlet boots from Boot0 ROM with Broadway held in reset
+// (`HW_RESETS` bit 4 = 0) and `HW_AHBPROT` locked until Starlet explicitly releases them.
+public machine create_wii_console_cold_boot(
+    console_index: u32,
+    fault_policy: |fault|::FaultPolicy
+) -> WiiConsole
+    reaches none
+{
+    create_wii_console_with_mode(console_index, fault_policy, false, true)
+}
+
+public machine reset_wii_console(
+    console: @mutable WiiConsole,
+    broadway_released: bool8
+)
+    reaches none
+{
+    |gekko_broadway|::reset_ppc_default(@mutable console.broadway);
+    |arm926|::reset_arm926ejs(@mutable console.starlet);
+    console.hollywood = |hollywood|::create_hollywood(broadway_released, console.hollywood.strict_ahbprot_faults);
+    |ipc|::reset_hollywood_ipc(@mutable console.ipc);
+    |micro_tlb|::invalidate_all::<|memory_map|::WII_TLB_ENTRIES>(@mutable console.broadway_tlb);
+    |micro_tlb|::invalidate_all::<|memory_map|::WII_TLB_ENTRIES>(@mutable console.starlet_tlb);
+    console.master_clock = |clock|::zero_cycle();
+    console.broadway_clock = |clock|::create_clock_domain(1u64, 1u64);
+    console.starlet_clock = |clock|::create_clock_domain(1u64, BROADWAY_TICKS_PER_STARLET_TICK);
+    console.broadway_steps = 0u64;
+    console.starlet_steps = 0u64;
+}
+
+public machine step_broadway_once<'bus>(
+    console: @'bus mutable WiiConsole,
+    mem1: @'bus mutable [u8],
+    mem2: @'bus mutable [u8],
+    sram: @'bus mutable [u8],
+    boot0: @'bus [u8]
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let can_run: bool8 = |hollywood|::broadway_is_released(@console.hollywood) && (!console.broadway.halted);
+    transition can_run {
+        false -> |fault|::StepDisposition::Completed,
+        true -> run_broadway_cycle(console, mem1, mem2, sram, boot0)
+    }
+
+    machine run_broadway_cycle(
+        console: @'bus mutable WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8]
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |hollywood|::sync_ipc_irqs_to_hollywood(@mutable console.hollywood, @console.ipc);
+        let irq_ready: bool8 = |hollywood|::broadway_irq_pending(@console.hollywood, @console.ipc) && |ppc_regs|::msr_ee_enabled(console.broadway.msr);
+        transition irq_ready {
+            true -> deliver_external_irq(console),
+            false -> execute_instruction(console, mem1, mem2, sram, boot0)
+        }
+    }
+
+    machine deliver_external_irq(
+        console: @'bus mutable WiiConsole
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        console.broadway_steps = console.broadway_steps +% 1u64;
+        console.broadway.total_cycles = console.broadway.total_cycles +% 1u64;
+        |gekko_broadway|::raise_ppc_exception(
+            @mutable console.broadway,
+            |ppc_regs|::VECTOR_EXTERNAL,
+            |fault|::HardwareFaultKind::None,
+            console.broadway.pc,
+            0u32
+        )
+    }
+
+    machine execute_instruction(
+        console: @'bus mutable WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8]
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        mutable view: |memory_map|::WiiMemoryView<'bus> = |memory_map|::WiiMemoryView {
+            hollywood: @mutable console.hollywood,
+            ipc: @mutable console.ipc,
+            nand: @mutable console.nand,
+            broadway_tlb: @mutable console.broadway_tlb,
+            starlet_tlb: @mutable console.starlet_tlb,
+            mem1: mem1,
+            mem2: mem2,
+            sram: sram,
+            boot0: boot0
+        };
+        let outcome: |fault|::StepDisposition = |gekko_broadway|::step_ppc::<|memory_map|::WiiMemoryView<'bus>, |memory_map|::BroadwayBus<'bus>>(
+            @mutable console.broadway,
+            @mutable view
+        );
+        console.broadway_steps = console.broadway_steps +% 1u64;
+        outcome
+    }
+}
+
+public machine step_starlet_once<'bus>(
+    console: @'bus mutable WiiConsole,
+    mem1: @'bus mutable [u8],
+    mem2: @'bus mutable [u8],
+    sram: @'bus mutable [u8],
+    boot0: @'bus [u8]
+) -> |fault|::StepDisposition
+    reaches none
+{
+    transition console.starlet.core.halted {
+        true -> |fault|::StepDisposition::Completed,
+        false -> run_starlet_cycle(console, mem1, mem2, sram, boot0)
+    }
+
+    machine run_starlet_cycle(
+        console: @'bus mutable WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8]
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        |hollywood|::sync_ipc_irqs_to_hollywood(@mutable console.hollywood, @console.ipc);
+        let irq_lines: |pins|::InterruptLines = |hollywood|::starlet_irq_lines(@console.hollywood, @console.ipc);
+        mutable view: |memory_map|::WiiMemoryView<'bus> = |memory_map|::WiiMemoryView {
+            hollywood: @mutable console.hollywood,
+            ipc: @mutable console.ipc,
+            nand: @mutable console.nand,
+            broadway_tlb: @mutable console.broadway_tlb,
+            starlet_tlb: @mutable console.starlet_tlb,
+            mem1: mem1,
+            mem2: mem2,
+            sram: sram,
+            boot0: boot0
+        };
+        let outcome: |fault|::StepDisposition = |arm926|::step_arm926::<|memory_map|::WiiMemoryView<'bus>, |memory_map|::StarletBus<'bus>>(
+            @mutable console.starlet,
+            @mutable view,
+            irq_lines
+        );
+        console.starlet_steps = console.starlet_steps +% 1u64;
+        outcome
+    }
+}
+
+// Step both real Wii processors deterministically for `starlet_ticks` slices.
+// Each slice advances the shared master clock by 3 ticks (729 MHz), stepping Broadway
+// for 3 ticks and Starlet for 1 tick (exact 3:1 hardware clock ratio), synchronizing
+// Hollywood's 1.898 MHz timer, delivering live cross-CPU IPC interrupts, and reporting
+// fatal faults or IPC deadlocks cleanly as `StepDisposition::GuestHardwareCrash`.
+public machine step_wii_slice<'bus>(
+    console: @'bus mutable WiiConsole,
+    mem1: @'bus mutable [u8],
+    mem2: @'bus mutable [u8],
+    sram: @'bus mutable [u8],
+    boot0: @'bus [u8],
+    starlet_ticks: u64
+) -> |fault|::StepDisposition
+    terminates by starlet_ticks
+    reaches none
+{
+    transition starlet_ticks > 0u64 {
+        false -> |fault|::StepDisposition::Completed,
+        true -> step_one_ratio_slice(console, mem1, mem2, sram, boot0, starlet_ticks)
+    }
+
+    machine step_one_ratio_slice(
+        console: @'bus mutable WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8],
+        remaining_slices: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_slices > 0u64
+        terminates by remaining_slices
+        reaches none
+    {
+        console.master_clock = |clock|::advance_master(console.master_clock, BROADWAY_TICKS_PER_STARLET_TICK);
+        let master_ticks: u64 = console.master_clock.ticks;
+        let broadway_budget: u64 = |clock|::sync_clock_domain(@mutable console.broadway_clock, master_ticks);
+        let starlet_budget: u64 = |clock|::sync_clock_domain(@mutable console.starlet_clock, master_ticks);
+        _ = |hollywood|::sync_hollywood_timer(@mutable console.hollywood, master_ticks);
+
+        let broadway_outcome: |fault|::StepDisposition = step_broadway_burst(console, mem1, mem2, sram, boot0, broadway_budget);
+        transition broadway_outcome {
+            |fault|::StepDisposition::GuestHardwareCrash { fault } -> |fault|::StepDisposition::GuestHardwareCrash { fault: fault },
+            |fault|::StepDisposition::EventBoundary -> |fault|::StepDisposition::EventBoundary,
+            |fault|::StepDisposition::GuestHalted -> run_starlet_phase(console, mem1, mem2, sram, boot0, starlet_budget, remaining_slices),
+            |fault|::StepDisposition::Completed -> run_starlet_phase(console, mem1, mem2, sram, boot0, starlet_budget, remaining_slices)
+        }
+    }
+
+    machine step_broadway_burst(
+        console: @'bus mutable WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8],
+        burst_steps: u64
+    ) -> |fault|::StepDisposition
+        terminates by burst_steps
+        reaches none
+    {
+        transition burst_steps > 0u64 {
+            false -> |fault|::StepDisposition::Completed,
+            true -> run_one_broadway(console, mem1, mem2, sram, boot0, burst_steps)
+        }
+
+        machine run_one_broadway(
+            console: @'bus mutable WiiConsole,
+            mem1: @'bus mutable [u8],
+            mem2: @'bus mutable [u8],
+            sram: @'bus mutable [u8],
+            boot0: @'bus [u8],
+            remaining: u64
+        ) -> |fault|::StepDisposition
+            requires remaining > 0u64
+            terminates by remaining
+            reaches none
+        {
+            let outcome: |fault|::StepDisposition = step_broadway_once(console, mem1, mem2, sram, boot0);
+            transition outcome {
+                |fault|::StepDisposition::Completed -> step_broadway_burst(console, mem1, mem2, sram, boot0, remaining - 1u64),
+                |fault|::StepDisposition::GuestHalted -> |fault|::StepDisposition::GuestHalted,
+                |fault|::StepDisposition::EventBoundary -> |fault|::StepDisposition::EventBoundary,
+                |fault|::StepDisposition::GuestHardwareCrash { fault } -> |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
+            }
+        }
+    }
+
+    machine run_starlet_phase(
+        console: @'bus mutable WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8],
+        starlet_budget: u64,
+        remaining_slices: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_slices > 0u64
+        terminates by remaining_slices
+        reaches none
+    {
+        let starlet_outcome: |fault|::StepDisposition = step_starlet_burst(console, mem1, mem2, sram, boot0, starlet_budget);
+        transition starlet_outcome {
+            |fault|::StepDisposition::GuestHardwareCrash { fault } -> |fault|::StepDisposition::GuestHardwareCrash { fault: fault },
+            |fault|::StepDisposition::EventBoundary -> |fault|::StepDisposition::EventBoundary,
+            |fault|::StepDisposition::GuestHalted -> finish_slice(console, mem1, mem2, sram, boot0, remaining_slices),
+            |fault|::StepDisposition::Completed -> finish_slice(console, mem1, mem2, sram, boot0, remaining_slices)
+        }
+    }
+
+    machine step_starlet_burst(
+        console: @'bus mutable WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8],
+        burst_steps: u64
+    ) -> |fault|::StepDisposition
+        terminates by burst_steps
+        reaches none
+    {
+        transition burst_steps > 0u64 {
+            false -> |fault|::StepDisposition::Completed,
+            true -> run_one_starlet(console, mem1, mem2, sram, boot0, burst_steps)
+        }
+
+        machine run_one_starlet(
+            console: @'bus mutable WiiConsole,
+            mem1: @'bus mutable [u8],
+            mem2: @'bus mutable [u8],
+            sram: @'bus mutable [u8],
+            boot0: @'bus [u8],
+            remaining: u64
+        ) -> |fault|::StepDisposition
+            requires remaining > 0u64
+            terminates by remaining
+            reaches none
+        {
+            let outcome: |fault|::StepDisposition = step_starlet_once(console, mem1, mem2, sram, boot0);
+            transition outcome {
+                |fault|::StepDisposition::Completed -> step_starlet_burst(console, mem1, mem2, sram, boot0, remaining - 1u64),
+                |fault|::StepDisposition::GuestHalted -> |fault|::StepDisposition::GuestHalted,
+                |fault|::StepDisposition::EventBoundary -> |fault|::StepDisposition::EventBoundary,
+                |fault|::StepDisposition::GuestHardwareCrash { fault } -> |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
+            }
+        }
+    }
+
+    machine finish_slice(
+        console: @'bus mutable WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8],
+        remaining_slices: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_slices > 0u64
+        terminates by remaining_slices
+        reaches none
+    {
+        |hollywood|::sync_ipc_irqs_to_hollywood(@mutable console.hollywood, @console.ipc);
+        let deadlocked: bool8 = |ipc|::tick_ipc_stall(@mutable console.ipc, BROADWAY_TICKS_PER_STARLET_TICK);
+        let halt_on_deadlock: bool8 = deadlocked && |fault|::should_halt_session(console.fault_policy, |fault|::FaultSeverity::FatalSiliconCrash);
+        transition halt_on_deadlock {
+            true -> report_deadlock(console),
+            false -> step_wii_slice(console, mem1, mem2, sram, boot0, remaining_slices - 1u64)
+        }
+    }
+
+    machine report_deadlock(
+        console: @'bus mutable WiiConsole
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let deadlock_fault: |fault|::GuestHardwareFault = |ipc|::make_ipc_deadlock_fault(
+            @console.ipc,
+            console.master_clock.ticks,
+            console.console_index,
+            console.broadway.pc
+        );
+        |fault|::StepDisposition::GuestHardwareCrash { fault: deadlock_fault }
+    }
+}
+
+// Populate authentic Wii BS2 low-memory globals in MEM1 (`0x0020..0x3148`):
+//   0x0020 = 0x0D15_EA5E (BS2 magic), 0x0028/0x00F0 = 24 MiB MEM1,
+//   0x00F8 = 243 MHz bus clock, 0x00FC = 729 MHz Broadway clock,
+//   0x3100/0x3104 = 24 MiB MEM1 (physical/simulated),
+//   0x3118/0x311C = 64 MiB MEM2 (physical/simulated),
+//   0x3138 = 0x8000_0000 (IPC buffer), 0x3140 = 0x003A_1820 (IOS58),
+//   0x3148 = 0x0000_0021 (Hollywood rev).
+// Returns `false` cleanly without crashing if `mem1.length < 0x314C`.
+public machine seed_wii_bs2_low_memory(
+    mem1: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    transition mem1.length >= WII_BS2_MIN_MEM1_BYTES {
+        false -> false,
+        true -> write_globals(mem1)
+    }
+
+    machine write_globals(
+        mem1: @mutable [u8]
+    ) -> bool8
+        requires mem1.length >= WII_BS2_MIN_MEM1_BYTES
+        reaches none
+    {
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_MAGIC_OFFSET, WII_BS2_MAGIC_VALUE);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_MEM1_SIZE_OFFSET, WII_MEM1_SIZE_BYTES);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_SIM_MEM1_OFFSET, WII_MEM1_SIZE_BYTES);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_BUS_CLOCK_OFFSET, WII_BUS_CLOCK_HZ);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_CPU_CLOCK_OFFSET, WII_CPU_CLOCK_HZ);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_PHYS_MEM1_OFFSET, WII_MEM1_SIZE_BYTES);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_SIM_MEM1_MIRROR_OFFSET, WII_MEM1_SIZE_BYTES);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_PHYS_MEM2_OFFSET, WII_MEM2_SIZE_BYTES);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_SIM_MEM2_OFFSET, WII_MEM2_SIZE_BYTES);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_IPC_BUFFER_OFFSET, WII_BS2_IPC_BUFFER_ADDR);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_IOS_VERSION_OFFSET, WII_BS2_IOS58_VERSION);
+        _ = |ram_bank|::write_u32_be_aligned(mem1, WII_BS2_HOLLYWOOD_REV_OFFSET, WII_BS2_HOLLYWOOD_REV);
+        true
+    }
+}

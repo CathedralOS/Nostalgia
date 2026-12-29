@@ -1,0 +1,3416 @@
+// Subsystem binary encoders and fail-closed decoders for GameCube `SGCST001` savestates.
+//
+// Encodes and decodes every architectural register, queue, and memory array in:
+//   - Gekko `PpcCoreState` (32 GPRs, 32 Paired-Single FPRs as bit-exact IEEE-754 u64,
+//     SPRs, GQRs, BATs, SRs, Timebase, DEC, reservation, fault policy)
+//   - Flipper `FlipperIo` (`PI`, `MI`, `VI`, `AI`, `DI`, `SI` + JOYBUS, `EXI` + SPI +
+//     Slot A/B `ExiMemCard` + IPL RTC/64B SRAM)
+//   - Flipper `FlipperGx` (`CP`, `XF` + 8-light + dual-tex, `BP` + `TMEM` textures,
+//     `PE`, `EFB` peek cache, active TEV pipeline pool, Gather Pipe, active raster queue)
+//   - Macronix 16-bit `DspState` (mailboxes, uCode state, DMA, LLE registers, stacks,
+//     RLE-compressed 4 KiW IRAM & 4 KiW DRAM)
+//
+// Every routine is statically crash-free (`reaches none`, zero `crashes?`).
+use {omega}/language/core/float/float.omg;
+use {silicon_core}/binary_codec.omg;
+use {silicon_core}/clock.omg;
+use {silicon_core}/event_wheel.omg;
+use {silicon_core}/fault.omg;
+use {silicon_interconnects}/joybus_wire.omg;
+use {silicon_interconnects}/serial_link.omg;
+use {silicon_interconnects}/spi.omg;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use dsp/dsp.omg;
+use flipper/pi_mi.omg as flipper_pi_mi;
+use flipper/si_exi.omg as flipper_si_exi;
+use flipper_io.omg;
+use gx/gx.omg as flipper_gx;
+use gx/pipeline/tev.omg as gx_tev;
+use gx/pipeline/textures.omg as gx_textures;
+use gx/pipeline/xf_light.omg as gx_xf_light;
+use gx/rasterizer.omg as gx_rasterizer;
+use memcard.omg;
+
+// Zero-run RLE packet control markers:
+//   - `0x00..0x7F`: literal run of `(control + 1)` bytes (`1..128`)
+//   - `0x80..0xFE`: short zero run of `((control & 0x7F) + 1)` bytes (`1..127`)
+//   - `0xFF`      : extended zero run followed by little-endian `u16` length (`1..65535`)
+public data DecodeGuard [copy] {
+    valid: bool8;
+}
+
+const RLE_MAX_LITERAL_RUN: u64 = 128u64;
+const RLE_MAX_SHORT_ZERO_RUN: u64 = 127u64;
+const RLE_MAX_LONG_ZERO_RUN: u64 = 65_535u64;
+const RLE_LONG_ZERO_TAG: u8 = 0xFFu8;
+
+// ---------------------------------------------------------------------------
+// Zero-Run RLE Codec for Sparse Memories (Locked Cache, DSP IRAM/DRAM, MEM1, ARAM)
+// ---------------------------------------------------------------------------
+
+public machine encode_rle_bytes(
+    source_bytes: @[u8],
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    |binary_codec|::write_u64_le(cursor, output_buffer, source_bytes.length);
+    encode_loop(source_bytes, 0u64, cursor, output_buffer);
+    !cursor.overflowed
+
+    machine count_zero_run(
+        source_bytes: @[u8],
+        start_offset: u64,
+        current_offset: u64,
+        max_end: u64
+    ) -> u64
+        requires start_offset <= current_offset && current_offset <= max_end && max_end <= source_bytes.length
+        ensures result <= max_end - start_offset
+        terminates by max_end - current_offset
+        reaches none
+    {
+        transition current_offset < max_end {
+            false -> current_offset - start_offset,
+            true -> check_zero(source_bytes, start_offset, current_offset, max_end)
+        }
+
+        machine check_zero(
+            source_bytes: @[u8],
+            start_offset: u64,
+            current_offset: u64,
+            max_end: u64
+        ) -> u64
+            requires start_offset <= current_offset && current_offset < max_end && max_end <= source_bytes.length
+            ensures result <= max_end - start_offset
+            terminates by max_end - current_offset
+            reaches none
+        {
+            transition source_bytes[current_offset] == 0u8 {
+                false -> current_offset - start_offset,
+                true -> count_zero_run(source_bytes, start_offset, current_offset + 1u64, max_end)
+            }
+        }
+    }
+
+    machine count_literal_run(
+        source_bytes: @[u8],
+        start_offset: u64,
+        current_offset: u64,
+        max_end: u64
+    ) -> u64
+        requires start_offset <= current_offset && current_offset <= max_end && max_end <= source_bytes.length
+        ensures result <= max_end - start_offset
+        terminates by max_end - current_offset
+        reaches none
+    {
+        transition current_offset < max_end {
+            false -> current_offset - start_offset,
+            true -> check_nonzero(source_bytes, start_offset, current_offset, max_end)
+        }
+
+        machine check_nonzero(
+            source_bytes: @[u8],
+            start_offset: u64,
+            current_offset: u64,
+            max_end: u64
+        ) -> u64
+            requires start_offset <= current_offset && current_offset < max_end && max_end <= source_bytes.length
+            ensures result <= max_end - start_offset
+            terminates by max_end - current_offset
+            reaches none
+        {
+            transition source_bytes[current_offset] == 0u8 {
+                true -> current_offset - start_offset,
+                false -> count_literal_run(source_bytes, start_offset, current_offset + 1u64, max_end)
+            }
+        }
+    }
+
+    machine encode_loop(
+        source_bytes: @[u8],
+        byte_offset: u64,
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8]
+    )
+        requires byte_offset <= source_bytes.length
+        terminates by source_bytes.length - byte_offset
+        reaches none
+    {
+        transition (byte_offset < source_bytes.length) && (!cursor.overflowed) {
+            false -> {},
+            true -> emit_packet(source_bytes, byte_offset, cursor, output_buffer)
+        }
+    }
+
+    machine emit_packet(
+        source_bytes: @[u8],
+        byte_offset: u64,
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8]
+    )
+        requires byte_offset < source_bytes.length
+        terminates by source_bytes.length - byte_offset
+        reaches none
+    {
+        transition source_bytes[byte_offset] == 0u8 {
+            true -> emit_zero_packet(source_bytes, byte_offset, cursor, output_buffer),
+            false -> emit_literal_packet(source_bytes, byte_offset, cursor, output_buffer)
+        }
+    }
+
+    machine emit_zero_packet(
+        source_bytes: @[u8],
+        byte_offset: u64,
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8]
+    )
+        requires byte_offset < source_bytes.length
+        terminates by source_bytes.length - byte_offset
+        reaches none
+    {
+        let remaining_bytes: u64 = source_bytes.length - byte_offset;
+        let capped_span: u64 = match remaining_bytes < RLE_MAX_LONG_ZERO_RUN {
+            true -> remaining_bytes,
+            false -> RLE_MAX_LONG_ZERO_RUN
+        };
+        let zero_run_len: u64 = count_zero_run(source_bytes, byte_offset, byte_offset + 1u64, byte_offset + capped_span);
+        let safe_run_len: u64 = match zero_run_len > 0u64 {
+            true -> zero_run_len,
+            false -> 1u64
+        };
+        match safe_run_len <= RLE_MAX_SHORT_ZERO_RUN {
+            true -> |binary_codec|::write_u8(cursor, output_buffer, 0x80u8 | (((safe_run_len - 1u64) & 0x7Fu64) as u8)),
+            false -> {
+                |binary_codec|::write_u8(cursor, output_buffer, RLE_LONG_ZERO_TAG);
+                |binary_codec|::write_u16_le(cursor, output_buffer, (safe_run_len & 0xFFFFu64) as u16);
+            }
+        };
+        encode_loop(source_bytes, byte_offset + safe_run_len, cursor, output_buffer);
+    }
+
+    machine emit_literal_packet(
+        source_bytes: @[u8],
+        byte_offset: u64,
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8]
+    )
+        requires byte_offset < source_bytes.length
+        terminates by source_bytes.length - byte_offset
+        reaches none
+    {
+        let remaining_bytes: u64 = source_bytes.length - byte_offset;
+        let capped_span: u64 = match remaining_bytes < RLE_MAX_LITERAL_RUN {
+            true -> remaining_bytes,
+            false -> RLE_MAX_LITERAL_RUN
+        };
+        let literal_len: u64 = count_literal_run(source_bytes, byte_offset, byte_offset + 1u64, byte_offset + capped_span);
+        let safe_lit_len: u64 = match literal_len > 0u64 {
+            true -> literal_len,
+            false -> 1u64
+        };
+        |binary_codec|::write_u8(cursor, output_buffer, ((safe_lit_len - 1u64) & 0x7Fu64) as u8);
+        |binary_codec|::write_bytes(cursor, output_buffer, @source_bytes[byte_offset..byte_offset + safe_lit_len]);
+        encode_loop(source_bytes, byte_offset + safe_lit_len, cursor, output_buffer);
+    }
+}
+
+public machine decode_rle_bytes(
+    input_bytes: @[u8],
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    destination: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let expected_len_res: |binary_codec|::ReadU64Result = |binary_codec|::read_u64_le(cursor, input_bytes);
+    transition expected_len_res.ok && (expected_len_res.value == destination.length) {
+        false -> false,
+        true -> decode_loop(input_bytes, cursor, destination, 0u64)
+    }
+
+    machine zero_slice_range(
+        destination: @mutable [u8],
+        write_offset: u64,
+        end_offset: u64
+    )
+        requires write_offset <= end_offset && end_offset <= destination.length
+        terminates by end_offset - write_offset
+        reaches none
+    {
+        transition write_offset < end_offset {
+            false -> {},
+            true -> clear_one(destination, write_offset, end_offset)
+        }
+
+        machine clear_one(
+            destination: @mutable [u8],
+            write_offset: u64,
+            end_offset: u64
+        )
+            requires write_offset < end_offset && end_offset <= destination.length
+            terminates by end_offset - write_offset
+            reaches none
+        {
+            destination[write_offset] = 0u8;
+            zero_slice_range(destination, write_offset + 1u64, end_offset);
+        }
+    }
+
+    machine decode_loop(
+        input_bytes: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        destination: @mutable [u8],
+        write_offset: u64
+    ) -> bool8
+        requires write_offset <= destination.length
+        terminates by destination.length - write_offset
+        reaches none
+    {
+        transition write_offset < destination.length {
+            false -> !cursor.overflowed,
+            true -> decode_packet(input_bytes, cursor, destination, write_offset)
+        }
+    }
+
+    machine decode_packet(
+        input_bytes: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        destination: @mutable [u8],
+        write_offset: u64
+    ) -> bool8
+        requires write_offset < destination.length
+        terminates by destination.length - write_offset
+        reaches none
+    {
+        let tag_res: |binary_codec|::ReadU8Result = |binary_codec|::read_u8(cursor, input_bytes);
+        let control_byte: u8 = tag_res.value;
+        transition {
+            !tag_res.ok -> false,
+            control_byte == RLE_LONG_ZERO_TAG -> decode_long_zero(input_bytes, cursor, destination, write_offset),
+            (control_byte & 0x80u8) != 0u8 -> decode_zero_span(input_bytes, cursor, destination, write_offset, ((control_byte & 0x7Fu8) as u64) + 1u64),
+            _ -> decode_literal_span(input_bytes, cursor, destination, write_offset, (control_byte as u64) + 1u64)
+        }
+    }
+
+    machine decode_long_zero(
+        input_bytes: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        destination: @mutable [u8],
+        write_offset: u64
+    ) -> bool8
+        requires write_offset < destination.length
+        terminates by destination.length - write_offset
+        reaches none
+    {
+        let run_res: |binary_codec|::ReadU16Result = |binary_codec|::read_u16_le(cursor, input_bytes);
+        let run_length: u64 = run_res.value as u64;
+        transition run_res.ok && (run_length > 0u64) {
+            false -> false,
+            true -> decode_zero_span(input_bytes, cursor, destination, write_offset, run_length)
+        }
+    }
+
+    machine decode_zero_span(
+        input_bytes: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        destination: @mutable [u8],
+        write_offset: u64,
+        run_length: u64
+    ) -> bool8
+        requires write_offset < destination.length && run_length > 0u64
+        terminates by destination.length - write_offset
+        reaches none
+    {
+        let remaining_space: u64 = destination.length - write_offset;
+        transition run_length <= remaining_space {
+            false -> false,
+            true -> apply_zero_span(input_bytes, cursor, destination, write_offset, run_length)
+        }
+
+        machine apply_zero_span(
+            input_bytes: @[u8],
+            cursor: @mutable |binary_codec|::BinaryCursor,
+            destination: @mutable [u8],
+            write_offset: u64,
+            run_length: u64
+        ) -> bool8
+            requires write_offset < destination.length && run_length > 0u64 && run_length <= destination.length - write_offset
+            terminates by destination.length - write_offset
+            reaches none
+        {
+            zero_slice_range(destination, write_offset, write_offset + run_length);
+            decode_loop(input_bytes, cursor, destination, write_offset + run_length)
+        }
+    }
+
+    machine decode_literal_span(
+        input_bytes: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        destination: @mutable [u8],
+        write_offset: u64,
+        run_length: u64
+    ) -> bool8
+        requires write_offset < destination.length && run_length > 0u64
+        terminates by destination.length - write_offset
+        reaches none
+    {
+        let remaining_space: u64 = destination.length - write_offset;
+        transition run_length <= remaining_space {
+            false -> false,
+            true -> apply_literal_span(input_bytes, cursor, destination, write_offset, run_length)
+        }
+
+        machine apply_literal_span(
+            input_bytes: @[u8],
+            cursor: @mutable |binary_codec|::BinaryCursor,
+            destination: @mutable [u8],
+            write_offset: u64,
+            run_length: u64
+        ) -> bool8
+            requires write_offset < destination.length && run_length > 0u64 && run_length <= destination.length - write_offset
+            terminates by destination.length - write_offset
+            reaches none
+        {
+            let ok: bool8 = |binary_codec|::read_bytes(cursor, input_bytes, @mutable destination[write_offset..write_offset + run_length]);
+            transition ok {
+                false -> false,
+                true -> decode_loop(input_bytes, cursor, destination, write_offset + run_length)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive Array & Fail-Closed Enum Helpers
+// ---------------------------------------------------------------------------
+
+machine read_bool_strict(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    guard: @mutable DecodeGuard
+) -> bool8
+    reaches none
+{
+    let byte_res: |binary_codec|::ReadU8Result = |binary_codec|::read_u8(cursor, input_bytes);
+    let is_valid_bool: bool8 = byte_res.ok && ((byte_res.value == 0u8) || (byte_res.value == 1u8));
+    guard.valid = guard.valid && is_valid_bool;
+    byte_res.value == 1u8
+}
+
+machine write_u16_slice(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    words: @[u16]
+)
+    reaches none
+{
+    step(cursor, output_buffer, words, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        words: @[u16],
+        word_index: u64
+    )
+        requires word_index <= words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        transition word_index < words.length {
+            false -> {},
+            true -> write_one(cursor, output_buffer, words, word_index)
+        }
+    }
+
+    machine write_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        words: @[u16],
+        word_index: u64
+    )
+        requires word_index < words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        |binary_codec|::write_u16_le(cursor, output_buffer, words[word_index]);
+        step(cursor, output_buffer, words, word_index + 1u64);
+    }
+}
+
+machine read_u16_slice(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    words: @mutable [u16],
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    step(cursor, input_bytes, words, guard, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        words: @mutable [u16],
+        guard: @mutable DecodeGuard,
+        word_index: u64
+    )
+        requires word_index <= words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        transition word_index < words.length {
+            false -> {},
+            true -> read_one(cursor, input_bytes, words, guard, word_index)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        words: @mutable [u16],
+        guard: @mutable DecodeGuard,
+        word_index: u64
+    )
+        requires word_index < words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        let word_res: |binary_codec|::ReadU16Result = |binary_codec|::read_u16_le(cursor, input_bytes);
+        guard.valid = guard.valid && word_res.ok;
+        words[word_index] = word_res.value;
+        step(cursor, input_bytes, words, guard, word_index + 1u64);
+    }
+}
+
+machine write_i16_slice(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    words: @[i16]
+)
+    reaches none
+{
+    step(cursor, output_buffer, words, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        words: @[i16],
+        word_index: u64
+    )
+        requires word_index <= words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        transition word_index < words.length {
+            false -> {},
+            true -> write_one(cursor, output_buffer, words, word_index)
+        }
+    }
+
+    machine write_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        words: @[i16],
+        word_index: u64
+    )
+        requires word_index < words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        let raw_bits: u16 = ((words[word_index] as i32) & 0xFFFFi32) as u16;
+        |binary_codec|::write_u16_le(cursor, output_buffer, raw_bits);
+        step(cursor, output_buffer, words, word_index + 1u64);
+    }
+}
+
+machine read_i16_slice(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    words: @mutable [i16],
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    step(cursor, input_bytes, words, guard, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        words: @mutable [i16],
+        guard: @mutable DecodeGuard,
+        word_index: u64
+    )
+        requires word_index <= words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        transition word_index < words.length {
+            false -> {},
+            true -> read_one(cursor, input_bytes, words, guard, word_index)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        words: @mutable [i16],
+        guard: @mutable DecodeGuard,
+        word_index: u64
+    )
+        requires word_index < words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        let word_res: |binary_codec|::ReadU16Result = |binary_codec|::read_u16_le(cursor, input_bytes);
+        guard.valid = guard.valid && word_res.ok;
+        let raw_u32: u32 = word_res.value as u32;
+        let signed_val: i32 = match raw_u32 >= 0x8000u32 {
+            true -> (raw_u32 as i32) -% 0x1_0000i32,
+            false -> raw_u32 as i32
+        };
+        words[word_index] = signed_val as i16;
+        step(cursor, input_bytes, words, guard, word_index + 1u64);
+    }
+}
+
+machine write_u32_slice(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    words: @[u32]
+)
+    reaches none
+{
+    step(cursor, output_buffer, words, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        words: @[u32],
+        word_index: u64
+    )
+        requires word_index <= words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        transition word_index < words.length {
+            false -> {},
+            true -> write_one(cursor, output_buffer, words, word_index)
+        }
+    }
+
+    machine write_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        words: @[u32],
+        word_index: u64
+    )
+        requires word_index < words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        |binary_codec|::write_u32_le(cursor, output_buffer, words[word_index]);
+        step(cursor, output_buffer, words, word_index + 1u64);
+    }
+}
+
+machine read_u32_slice(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    words: @mutable [u32],
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    step(cursor, input_bytes, words, guard, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        words: @mutable [u32],
+        guard: @mutable DecodeGuard,
+        word_index: u64
+    )
+        requires word_index <= words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        transition word_index < words.length {
+            false -> {},
+            true -> read_one(cursor, input_bytes, words, guard, word_index)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        words: @mutable [u32],
+        guard: @mutable DecodeGuard,
+        word_index: u64
+    )
+        requires word_index < words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        let word_res: |binary_codec|::ReadU32Result = |binary_codec|::read_u32_le(cursor, input_bytes);
+        guard.valid = guard.valid && word_res.ok;
+        words[word_index] = word_res.value;
+        step(cursor, input_bytes, words, guard, word_index + 1u64);
+    }
+}
+
+machine write_i32_le(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    signed_value: i32
+)
+    reaches none
+{
+    let raw_bits: u32 = match signed_value < 0i32 {
+        true -> (((signed_value as i64) +% 0x1_0000_0000i64) & 0xFFFF_FFFFi64) as u32,
+        false -> signed_value as u32
+    };
+    |binary_codec|::write_u32_le(cursor, output_buffer, raw_bits);
+}
+
+machine read_i32_le(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    guard: @mutable DecodeGuard
+) -> i32
+    reaches none
+{
+    let word_res: |binary_codec|::ReadU32Result = |binary_codec|::read_u32_le(cursor, input_bytes);
+    guard.valid = guard.valid && word_res.ok;
+    let raw_bits: u32 = word_res.value;
+    transition raw_bits >= 0x8000_0000u32 {
+        true -> ((raw_bits - 0x8000_0000u32) as i32) -% 0x4000_0000i32 -% 0x4000_0000i32,
+        false -> raw_bits as i32
+    }
+}
+
+machine write_bool_slice(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    flags: @[bool8]
+)
+    reaches none
+{
+    step(cursor, output_buffer, flags, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        flags: @[bool8],
+        flag_index: u64
+    )
+        requires flag_index <= flags.length
+        terminates by flags.length - flag_index
+        reaches none
+    {
+        transition flag_index < flags.length {
+            false -> {},
+            true -> write_one(cursor, output_buffer, flags, flag_index)
+        }
+    }
+
+    machine write_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        flags: @[bool8],
+        flag_index: u64
+    )
+        requires flag_index < flags.length
+        terminates by flags.length - flag_index
+        reaches none
+    {
+        |binary_codec|::write_bool8(cursor, output_buffer, flags[flag_index]);
+        step(cursor, output_buffer, flags, flag_index + 1u64);
+    }
+}
+
+machine read_bool_slice(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    flags: @mutable [bool8],
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    step(cursor, input_bytes, flags, guard, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        flags: @mutable [bool8],
+        guard: @mutable DecodeGuard,
+        flag_index: u64
+    )
+        requires flag_index <= flags.length
+        terminates by flags.length - flag_index
+        reaches none
+    {
+        transition flag_index < flags.length {
+            false -> {},
+            true -> read_one(cursor, input_bytes, flags, guard, flag_index)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        flags: @mutable [bool8],
+        guard: @mutable DecodeGuard,
+        flag_index: u64
+    )
+        requires flag_index < flags.length
+        terminates by flags.length - flag_index
+        reaches none
+    {
+        flags[flag_index] = read_bool_strict(cursor, input_bytes, guard);
+        step(cursor, input_bytes, flags, guard, flag_index + 1u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fault, ClockDomain & EventWheel Encoders/Decoders
+// ---------------------------------------------------------------------------
+
+public machine encode_fault(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    fault: @|fault|::GuestHardwareFault
+)
+    reaches none
+{
+    let domain_tag: u8 = match fault.domain {
+        |fault|::FaultDomain::CpuMmu -> 0u8,
+        |fault|::FaultDomain::PhysicalBus -> 1u8,
+        |fault|::FaultDomain::InstructionDecode -> 2u8,
+        |fault|::FaultDomain::GraphicsFifo -> 3u8,
+        |fault|::FaultDomain::DmaController -> 4u8,
+        |fault|::FaultDomain::IpcMailbox -> 5u8,
+        |fault|::FaultDomain::StorageController -> 6u8,
+        |fault|::FaultDomain::PeripheralLink -> 7u8
+    };
+    let severity_tag: u8 = match fault.severity {
+        |fault|::FaultSeverity::ArchitecturalException -> 0u8,
+        |fault|::FaultSeverity::RecoverableBusError -> 1u8,
+        |fault|::FaultSeverity::FatalSiliconCrash -> 2u8
+    };
+    let kind_tag: u8 = match fault.kind {
+        |fault|::HardwareFaultKind::None -> 0u8,
+        |fault|::HardwareFaultKind::UnmappedRead -> 1u8,
+        |fault|::HardwareFaultKind::UnmappedWrite -> 2u8,
+        |fault|::HardwareFaultKind::UnmappedInstructionFetch -> 3u8,
+        |fault|::HardwareFaultKind::MmuPermissionViolation -> 4u8,
+        |fault|::HardwareFaultKind::AlignmentFault -> 5u8,
+        |fault|::HardwareFaultKind::IllegalInstruction -> 6u8,
+        |fault|::HardwareFaultKind::DoubleFaultUnrecoverable -> 7u8,
+        |fault|::HardwareFaultKind::OpenBusExecutionStorm -> 8u8,
+        |fault|::HardwareFaultKind::GraphicsFifoDesync -> 9u8,
+        |fault|::HardwareFaultKind::DmaDescriptorCycle -> 10u8,
+        |fault|::HardwareFaultKind::IpcDeadlock -> 11u8,
+        |fault|::HardwareFaultKind::BusLockup -> 12u8
+    };
+    |binary_codec|::write_u64_le(cursor, output_buffer, fault.master_cycle);
+    |binary_codec|::write_u32_le(cursor, output_buffer, fault.console_index);
+    |binary_codec|::write_u8(cursor, output_buffer, domain_tag);
+    |binary_codec|::write_u8(cursor, output_buffer, severity_tag);
+    |binary_codec|::write_u8(cursor, output_buffer, kind_tag);
+    |binary_codec|::write_u32_le(cursor, output_buffer, fault.program_counter);
+    |binary_codec|::write_u32_le(cursor, output_buffer, fault.fault_address);
+    |binary_codec|::write_u32_le(cursor, output_buffer, fault.status_register);
+    |binary_codec|::write_u32_le(cursor, output_buffer, fault.raw_opcode);
+}
+
+public machine decode_fault(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    guard: @mutable DecodeGuard
+) -> |fault|::GuestHardwareFault
+    reaches none
+{
+    let master_cycle: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    let console_index: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let domain_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    let severity_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    let kind_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    let program_counter: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let fault_address: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let status_register: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let raw_opcode: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    guard.valid = guard.valid && (!cursor.overflowed) && (domain_tag <= 7u8) && (severity_tag <= 2u8) && (kind_tag <= 12u8);
+    let domain: |fault|::FaultDomain = match domain_tag {
+        0u8 -> |fault|::FaultDomain::CpuMmu,
+        1u8 -> |fault|::FaultDomain::PhysicalBus,
+        2u8 -> |fault|::FaultDomain::InstructionDecode,
+        3u8 -> |fault|::FaultDomain::GraphicsFifo,
+        4u8 -> |fault|::FaultDomain::DmaController,
+        5u8 -> |fault|::FaultDomain::IpcMailbox,
+        6u8 -> |fault|::FaultDomain::StorageController,
+        _ -> |fault|::FaultDomain::PeripheralLink
+    };
+    let severity: |fault|::FaultSeverity = match severity_tag {
+        0u8 -> |fault|::FaultSeverity::ArchitecturalException,
+        1u8 -> |fault|::FaultSeverity::RecoverableBusError,
+        _ -> |fault|::FaultSeverity::FatalSiliconCrash
+    };
+    let kind: |fault|::HardwareFaultKind = match kind_tag {
+        0u8 -> |fault|::HardwareFaultKind::None,
+        1u8 -> |fault|::HardwareFaultKind::UnmappedRead,
+        2u8 -> |fault|::HardwareFaultKind::UnmappedWrite,
+        3u8 -> |fault|::HardwareFaultKind::UnmappedInstructionFetch,
+        4u8 -> |fault|::HardwareFaultKind::MmuPermissionViolation,
+        5u8 -> |fault|::HardwareFaultKind::AlignmentFault,
+        6u8 -> |fault|::HardwareFaultKind::IllegalInstruction,
+        7u8 -> |fault|::HardwareFaultKind::DoubleFaultUnrecoverable,
+        8u8 -> |fault|::HardwareFaultKind::OpenBusExecutionStorm,
+        9u8 -> |fault|::HardwareFaultKind::GraphicsFifoDesync,
+        10u8 -> |fault|::HardwareFaultKind::DmaDescriptorCycle,
+        11u8 -> |fault|::HardwareFaultKind::IpcDeadlock,
+        _ -> |fault|::HardwareFaultKind::BusLockup
+    };
+    |fault|::GuestHardwareFault {
+        master_cycle: master_cycle,
+        console_index: console_index,
+        domain: domain,
+        severity: severity,
+        kind: kind,
+        program_counter: program_counter,
+        fault_address: fault_address,
+        status_register: status_register,
+        raw_opcode: raw_opcode
+    }
+}
+
+machine encode_clock_domain(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    domain: @|clock|::ClockDomain
+)
+    reaches none
+{
+    |binary_codec|::write_u64_le(cursor, output_buffer, domain.ratio.numerator);
+    |binary_codec|::write_u64_le(cursor, output_buffer, domain.ratio.denominator);
+    |binary_codec|::write_u64_le(cursor, output_buffer, domain.last_sync_master);
+    |binary_codec|::write_u64_le(cursor, output_buffer, domain.local_cycles);
+    |binary_codec|::write_u64_le(cursor, output_buffer, domain.remainder_numerator);
+}
+
+machine decode_clock_domain(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    guard: @mutable DecodeGuard
+) -> |clock|::ClockDomain
+    reaches none
+{
+    let numerator: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    let denominator: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    let last_sync_master: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    let local_cycles: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    let remainder_numerator: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    guard.valid = guard.valid && (!cursor.overflowed) && (denominator > 0u64);
+    transition denominator > 0u64 {
+        true -> build_clock(numerator, denominator, last_sync_master, local_cycles, remainder_numerator),
+        false -> |clock|::create_clock_domain(1u64, 1u64)
+    }
+
+    machine build_clock(
+        numerator: u64,
+        denominator: u64,
+        last_sync_master: u64,
+        local_cycles: u64,
+        remainder_numerator: u64
+    ) -> |clock|::ClockDomain
+        requires denominator > 0u64
+        reaches none
+    {
+        |clock|::ClockDomain {
+            ratio: |clock|::ClockRatio { numerator: numerator, denominator: denominator },
+            last_sync_master: last_sync_master,
+            local_cycles: local_cycles,
+            remainder_numerator: remainder_numerator
+        }
+    }
+}
+
+public machine encode_event_wheel_32(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    wheel: @|event_wheel|::EventWheel<32>
+)
+    reaches none
+{
+    |binary_codec|::write_u64_le(cursor, output_buffer, wheel.count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, wheel.next_sequence);
+    write_entries(cursor, output_buffer, wheel, 0u64, wheel.count);
+
+    machine write_entries(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        wheel: @|event_wheel|::EventWheel<32>,
+        entry_index: u64,
+        entry_count: u64
+    )
+        requires entry_index <= entry_count && entry_count <= 32u64
+        terminates by entry_count - entry_index
+        reaches none
+    {
+        transition entry_index < entry_count {
+            false -> {},
+            true -> write_one(cursor, output_buffer, wheel, entry_index, entry_count)
+        }
+    }
+
+    machine write_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        wheel: @|event_wheel|::EventWheel<32>,
+        entry_index: u64,
+        entry_count: u64
+    )
+        requires entry_index < entry_count && entry_count <= 32u64
+        terminates by entry_count - entry_index
+        reaches none
+    {
+        let entry: |event_wheel|::ScheduledEvent = wheel.entries[entry_index];
+        |binary_codec|::write_bool8(cursor, output_buffer, entry.active);
+        |binary_codec|::write_u64_le(cursor, output_buffer, entry.trigger_cycle);
+        |binary_codec|::write_u64_le(cursor, output_buffer, entry.sequence_order);
+        |binary_codec|::write_u32_le(cursor, output_buffer, entry.console_index);
+        |binary_codec|::write_u32_le(cursor, output_buffer, entry.event_kind);
+        |binary_codec|::write_u64_le(cursor, output_buffer, entry.payload_primary);
+        |binary_codec|::write_u64_le(cursor, output_buffer, entry.payload_secondary);
+        write_entries(cursor, output_buffer, wheel, entry_index + 1u64, entry_count);
+    }
+}
+
+public machine decode_event_wheel_32(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    wheel: @mutable |event_wheel|::EventWheel<32>,
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    let entry_count: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    let next_sequence: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    guard.valid = guard.valid && (!cursor.overflowed) && (entry_count <= 32u64);
+    transition entry_count <= 32u64 {
+        false -> {},
+        true -> load_wheel(cursor, input_bytes, wheel, guard, entry_count, next_sequence)
+    }
+
+    machine load_wheel(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        wheel: @mutable |event_wheel|::EventWheel<32>,
+        guard: @mutable DecodeGuard,
+        entry_count: u64,
+        next_sequence: u64
+    )
+        requires entry_count <= 32u64
+        reaches none
+    {
+        wheel.count = 0u64;
+        wheel.count = entry_count;
+        wheel.next_sequence = next_sequence;
+        read_entries(cursor, input_bytes, wheel, guard, 0u64, entry_count);
+    }
+
+    machine read_entries(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        wheel: @mutable |event_wheel|::EventWheel<32>,
+        guard: @mutable DecodeGuard,
+        entry_index: u64,
+        entry_count: u64
+    )
+        requires entry_index <= entry_count && entry_count <= 32u64
+        terminates by entry_count - entry_index
+        reaches none
+    {
+        transition entry_index < entry_count {
+            false -> {},
+            true -> read_one(cursor, input_bytes, wheel, guard, entry_index, entry_count)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        wheel: @mutable |event_wheel|::EventWheel<32>,
+        guard: @mutable DecodeGuard,
+        entry_index: u64,
+        entry_count: u64
+    )
+        requires entry_index < entry_count && entry_count <= 32u64
+        terminates by entry_count - entry_index
+        reaches none
+    {
+        let active: bool8 = read_bool_strict(cursor, input_bytes, guard);
+        let trigger_cycle: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        let sequence_order: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        let console_index: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let event_kind: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let payload_primary: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        let payload_secondary: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        guard.valid = guard.valid && (!cursor.overflowed);
+        wheel.entries[entry_index] = |event_wheel|::ScheduledEvent {
+            active: active,
+            trigger_cycle: trigger_cycle,
+            sequence_order: sequence_order,
+            console_index: console_index,
+            event_kind: event_kind,
+            payload_primary: payload_primary,
+            payload_secondary: payload_secondary
+        };
+        read_entries(cursor, input_bytes, wheel, guard, entry_index + 1u64, entry_count);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gekko `PpcCoreState` Encoder / Decoder
+// ---------------------------------------------------------------------------
+
+public machine encode_ppc_core_state(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    cpu: @|ppc_regs|::PpcCoreState
+)
+    reaches none
+{
+    write_u32_slice(cursor, output_buffer, @cpu.gpr[..]);
+    write_fprs(cursor, output_buffer, @cpu.fpr, 0u64);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.pc);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.cr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.lr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.ctr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.xer);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.fpscr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.msr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.srr0);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.srr1);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.dar);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.dsisr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.sdr1);
+    write_u32_slice(cursor, output_buffer, @cpu.sprg[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.dec);
+    |binary_codec|::write_u64_le(cursor, output_buffer, cpu.timebase);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.hid0);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.hid1);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.hid2);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.hid4);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.ear);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.sia);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.wpar);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.l2cr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.ictc);
+    write_u32_slice(cursor, output_buffer, @cpu.thrm[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.mmcr0);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.mmcr1);
+    write_u32_slice(cursor, output_buffer, @cpu.pmc[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.dabr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.iabr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.dmau);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.dmal);
+    write_u32_slice(cursor, output_buffer, @cpu.gqr[..]);
+    write_u32_slice(cursor, output_buffer, @cpu.segment_regs[..]);
+    write_bats(cursor, output_buffer, @cpu.ibat, 0u64);
+    write_bats(cursor, output_buffer, @cpu.dbat, 0u64);
+    |binary_codec|::write_bool8(cursor, output_buffer, cpu.reservation_valid);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.reservation_address);
+    let model_tag: u8 = match cpu.model {
+        |ppc_regs|::PpcModel::Gekko -> 0u8,
+        |ppc_regs|::PpcModel::Broadway -> 1u8
+    };
+    let policy_tag: u8 = match cpu.fault_policy {
+        |fault|::FaultPolicy::HardwareAuthentic -> 0u8,
+        |fault|::FaultPolicy::HaltOnFatalCrash -> 1u8,
+        |fault|::FaultPolicy::HaltOnAnyBusFault -> 2u8
+    };
+    |binary_codec|::write_u8(cursor, output_buffer, model_tag);
+    |binary_codec|::write_bool8(cursor, output_buffer, cpu.halted);
+    |binary_codec|::write_u64_le(cursor, output_buffer, cpu.total_cycles);
+    |binary_codec|::write_u32_le(cursor, output_buffer, cpu.console_index);
+    |binary_codec|::write_u8(cursor, output_buffer, policy_tag);
+
+    machine write_fprs(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        fprs: @[|ppc_regs|::PairedSingleReg; 32],
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> write_one_fpr(cursor, output_buffer, fprs, reg_index)
+        }
+    }
+
+    machine write_one_fpr(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        fprs: @[|ppc_regs|::PairedSingleReg; 32],
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        |binary_codec|::write_u64_le(cursor, output_buffer, |float|::to_bits(fprs[reg_index].ps0));
+        |binary_codec|::write_u64_le(cursor, output_buffer, |float|::to_bits(fprs[reg_index].ps1));
+        write_fprs(cursor, output_buffer, fprs, reg_index + 1u64);
+    }
+
+    machine write_bats(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        bats: @[|ppc_regs|::BatRegister; 8],
+        bat_index: u64
+    )
+        requires bat_index <= 8u64
+        terminates by 8u64 - bat_index
+        reaches none
+    {
+        transition bat_index < 8u64 {
+            false -> {},
+            true -> write_one_bat(cursor, output_buffer, bats, bat_index)
+        }
+    }
+
+    machine write_one_bat(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        bats: @[|ppc_regs|::BatRegister; 8],
+        bat_index: u64
+    )
+        requires bat_index < 8u64
+        terminates by 8u64 - bat_index
+        reaches none
+    {
+        |binary_codec|::write_u32_le(cursor, output_buffer, bats[bat_index].upper);
+        |binary_codec|::write_u32_le(cursor, output_buffer, bats[bat_index].lower);
+        write_bats(cursor, output_buffer, bats, bat_index + 1u64);
+    }
+}
+
+public machine decode_ppc_core_state(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    cpu: @mutable |ppc_regs|::PpcCoreState,
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    read_u32_slice(cursor, input_bytes, @mutable cpu.gpr[..], guard);
+    read_fprs(cursor, input_bytes, @mutable cpu.fpr, guard, 0u64);
+    cpu.pc = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.cr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.lr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.ctr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.xer = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.fpscr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.msr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.srr0 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.srr1 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.dar = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.dsisr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.sdr1 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable cpu.sprg[..], guard);
+    cpu.dec = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.timebase = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    cpu.hid0 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.hid1 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.hid2 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.hid4 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.ear = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.sia = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.wpar = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.l2cr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.ictc = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable cpu.thrm[..], guard);
+    cpu.mmcr0 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.mmcr1 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable cpu.pmc[..], guard);
+    cpu.dabr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.iabr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.dmau = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    cpu.dmal = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable cpu.gqr[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable cpu.segment_regs[..], guard);
+    read_bats(cursor, input_bytes, @mutable cpu.ibat, guard, 0u64);
+    read_bats(cursor, input_bytes, @mutable cpu.dbat, guard, 0u64);
+    cpu.reservation_valid = read_bool_strict(cursor, input_bytes, guard);
+    cpu.reservation_address = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let model_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    cpu.halted = read_bool_strict(cursor, input_bytes, guard);
+    cpu.total_cycles = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    cpu.console_index = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let policy_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    guard.valid = guard.valid && (!cursor.overflowed) && (model_tag <= 1u8) && (policy_tag <= 2u8);
+    cpu.model = match model_tag {
+        0u8 -> |ppc_regs|::PpcModel::Gekko,
+        _ -> |ppc_regs|::PpcModel::Broadway
+    };
+    cpu.fault_policy = match policy_tag {
+        0u8 -> |fault|::FaultPolicy::HardwareAuthentic,
+        1u8 -> |fault|::FaultPolicy::HaltOnFatalCrash,
+        _ -> |fault|::FaultPolicy::HaltOnAnyBusFault
+    };
+
+    machine read_fprs(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        fprs: @mutable [|ppc_regs|::PairedSingleReg; 32],
+        guard: @mutable DecodeGuard,
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> read_one_fpr(cursor, input_bytes, fprs, guard, reg_index)
+        }
+    }
+
+    machine read_one_fpr(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        fprs: @mutable [|ppc_regs|::PairedSingleReg; 32],
+        guard: @mutable DecodeGuard,
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        let ps0_bits: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        let ps1_bits: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        guard.valid = guard.valid && (!cursor.overflowed);
+        fprs[reg_index] = |ppc_regs|::PairedSingleReg {
+            ps0: |float|::from_bits(ps0_bits),
+            ps1: |float|::from_bits(ps1_bits)
+        };
+        read_fprs(cursor, input_bytes, fprs, guard, reg_index + 1u64);
+    }
+
+    machine read_bats(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        bats: @mutable [|ppc_regs|::BatRegister; 8],
+        guard: @mutable DecodeGuard,
+        bat_index: u64
+    )
+        requires bat_index <= 8u64
+        terminates by 8u64 - bat_index
+        reaches none
+    {
+        transition bat_index < 8u64 {
+            false -> {},
+            true -> read_one_bat(cursor, input_bytes, bats, guard, bat_index)
+        }
+    }
+
+    machine read_one_bat(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        bats: @mutable [|ppc_regs|::BatRegister; 8],
+        guard: @mutable DecodeGuard,
+        bat_index: u64
+    )
+        requires bat_index < 8u64
+        terminates by 8u64 - bat_index
+        reaches none
+    {
+        let upper_word: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let lower_word: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        guard.valid = guard.valid && (!cursor.overflowed);
+        bats[bat_index] = |ppc_regs|::BatRegister { upper: upper_word, lower: lower_word };
+        read_bats(cursor, input_bytes, bats, guard, bat_index + 1u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flipper I/O (`PI`/`MI`/`VI`/`AI`/`DI`/`SI`/`EXI`/`MemCard`/`IPL`) Encoder / Decoder
+// ---------------------------------------------------------------------------
+
+machine contact_state_to_u8(
+    contact: |serial_link|::ContactState
+) -> u8
+    reaches none
+{
+    transition contact {
+        |serial_link|::ContactState::Disconnected -> 0u8,
+        |serial_link|::ContactState::Connected -> 1u8,
+        |serial_link|::ContactState::LooseContactBounce -> 2u8
+    }
+}
+
+machine contact_state_from_u8(
+    tag: u8,
+    guard: @mutable DecodeGuard
+) -> |serial_link|::ContactState
+    reaches none
+{
+    guard.valid = guard.valid && (tag <= 2u8);
+    transition tag {
+        0u8 -> |serial_link|::ContactState::Disconnected,
+        1u8 -> |serial_link|::ContactState::Connected,
+        _ -> |serial_link|::ContactState::LooseContactBounce
+    }
+}
+
+public machine encode_flipper_io(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    io: @|flipper_io|::FlipperIo
+)
+    reaches none
+{
+    // PI
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.pi.int_cause);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.pi.int_mask);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.pi.fifo_base);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.pi.fifo_end);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.pi.fifo_write_ptr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.pi.reset_code);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.pi.write_count);
+
+    // MI
+    write_mi_regions(cursor, output_buffer, @io.mi.prot_regions, 0u64);
+    |binary_codec|::write_u16_le(cursor, output_buffer, io.mi.prot_type);
+    |binary_codec|::write_u16_le(cursor, output_buffer, io.mi.int_mask);
+    |binary_codec|::write_u16_le(cursor, output_buffer, io.mi.int_status);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.mi.fault_address);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.mi.violation_count);
+
+    // VI
+    |binary_codec|::write_u16_le(cursor, output_buffer, io.vi.vtr);
+    |binary_codec|::write_u16_le(cursor, output_buffer, io.vi.dcr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.vi.htr0);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.vi.htr1);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.vi.vto);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.vi.vte);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.vi.tfbl);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.vi.bfbl);
+    |binary_codec|::write_u16_le(cursor, output_buffer, io.vi.vcount);
+    |binary_codec|::write_u16_le(cursor, output_buffer, io.vi.hcount);
+    write_u32_slice(cursor, output_buffer, @io.vi.di[..]);
+    write_u16_slice(cursor, output_buffer, @io.vi.extra_regs[..]);
+    encode_clock_domain(cursor, output_buffer, @io.vi.clock);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.vi.frame_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.vi.total_half_lines);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.vi.write_count);
+
+    // AI
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.ai.control);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.ai.volume);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.ai.sample_counter);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.ai.interrupt_timing);
+    encode_clock_domain(cursor, output_buffer, @io.ai.clock);
+
+    // DI
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.di.sr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.di.cvr);
+    write_u32_slice(cursor, output_buffer, @io.di.cmdbuf[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.di.mar);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.di.length);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.di.cr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.di.immbuf);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.di.cfg);
+    |binary_codec|::write_bool8(cursor, output_buffer, io.di.cover_open);
+    |binary_codec|::write_bool8(cursor, output_buffer, io.di.dma_active);
+    |binary_codec|::write_bool8(cursor, output_buffer, io.di.dma_aborted);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.di.aborted_dma_count);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.di.last_error_code);
+    |binary_codec|::write_bool8(cursor, output_buffer, io.di.scratch_retry_armed);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.di.pending_retry_ticks);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.di.scratch_retries_total);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.di.total_bytes_streamed);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.di.completed_commands);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.di.read_commands_completed);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.di.write_count);
+
+    // SI
+    write_si_channels(cursor, output_buffer, @io.si.channels, 0u64);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.si.poll);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.si.comcsr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.si.sr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, io.si.exilk);
+    |binary_codec|::write_bytes(cursor, output_buffer, @io.si.io_buffer[..]);
+    write_joybus_endpoints(cursor, output_buffer, @io.si.joybus, 0u64);
+    let joy_status_tag: u8 = match io.si.last_joybus_status {
+        |joybus_wire|::JoybusStatus::Ok -> 0u8,
+        |joybus_wire|::JoybusStatus::DisconnectedTimeout -> 1u8,
+        |joybus_wire|::JoybusStatus::MidFrameUnplugTimeout -> 2u8,
+        |joybus_wire|::JoybusStatus::ContactBounceFramingError -> 3u8,
+        |joybus_wire|::JoybusStatus::UnsupportedCommand -> 4u8
+    };
+    |binary_codec|::write_u8(cursor, output_buffer, joy_status_tag);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.si.write_count);
+
+    // EXI + Memory Cards + IPL RTC/SRAM
+    write_exi_channels(cursor, output_buffer, @io.exi.channels, 0u64);
+    write_memcard(cursor, output_buffer, @io.exi.memcards[0u64]);
+    write_memcard(cursor, output_buffer, @io.exi.memcards[1u64]);
+    write_ipl_rtc_sram(cursor, output_buffer, @io.exi.ipl);
+    |binary_codec|::write_u64_le(cursor, output_buffer, io.exi.write_count);
+
+    machine write_mi_regions(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        regions: @[|flipper_pi_mi|::MiProtectedRegion; 4],
+        region_index: u64
+    )
+        requires region_index <= 4u64
+        terminates by 4u64 - region_index
+        reaches none
+    {
+        transition region_index < 4u64 {
+            false -> {},
+            true -> write_one_region(cursor, output_buffer, regions, region_index)
+        }
+    }
+
+    machine write_one_region(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        regions: @[|flipper_pi_mi|::MiProtectedRegion; 4],
+        region_index: u64
+    )
+        requires region_index < 4u64
+        terminates by 4u64 - region_index
+        reaches none
+    {
+        |binary_codec|::write_u16_le(cursor, output_buffer, regions[region_index].first_page);
+        |binary_codec|::write_u16_le(cursor, output_buffer, regions[region_index].last_page);
+        write_mi_regions(cursor, output_buffer, regions, region_index + 1u64);
+    }
+
+    machine write_si_channels(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        channels: @[|flipper_si_exi|::SiChannelRegs; 4],
+        channel_index: u64
+    )
+        requires channel_index <= 4u64
+        terminates by 4u64 - channel_index
+        reaches none
+    {
+        transition channel_index < 4u64 {
+            false -> {},
+            true -> write_one_si_chan(cursor, output_buffer, channels, channel_index)
+        }
+    }
+
+    machine write_one_si_chan(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        channels: @[|flipper_si_exi|::SiChannelRegs; 4],
+        channel_index: u64
+    )
+        requires channel_index < 4u64
+        terminates by 4u64 - channel_index
+        reaches none
+    {
+        |binary_codec|::write_u32_le(cursor, output_buffer, channels[channel_index].outbuf);
+        |binary_codec|::write_u32_le(cursor, output_buffer, channels[channel_index].inbuf_h);
+        |binary_codec|::write_u32_le(cursor, output_buffer, channels[channel_index].inbuf_l);
+        write_si_channels(cursor, output_buffer, channels, channel_index + 1u64);
+    }
+
+    machine write_joybus_endpoints(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        endpoints: @[|joybus_wire|::JoybusEndpoint; 4],
+        endpoint_index: u64
+    )
+        requires endpoint_index <= 4u64
+        terminates by 4u64 - endpoint_index
+        reaches none
+    {
+        transition endpoint_index < 4u64 {
+            false -> {},
+            true -> write_one_joybus(cursor, output_buffer, endpoints, endpoint_index)
+        }
+    }
+
+    machine write_one_joybus(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        endpoints: @[|joybus_wire|::JoybusEndpoint; 4],
+        endpoint_index: u64
+    )
+        requires endpoint_index < 4u64
+        terminates by 4u64 - endpoint_index
+        reaches none
+    {
+        let endpoint: |joybus_wire|::JoybusEndpoint = endpoints[endpoint_index];
+        |binary_codec|::write_u8(cursor, output_buffer, contact_state_to_u8(endpoint.contact));
+        |binary_codec|::write_u16_le(cursor, output_buffer, endpoint.joy_cnt);
+        |binary_codec|::write_u8(cursor, output_buffer, endpoint.joy_stat);
+        |binary_codec|::write_u32_le(cursor, output_buffer, endpoint.joy_recv);
+        |binary_codec|::write_u32_le(cursor, output_buffer, endpoint.joy_trans);
+        |binary_codec|::write_bool8(cursor, output_buffer, endpoint.irq_pending);
+        |binary_codec|::write_u64_le(cursor, output_buffer, endpoint.transactions_completed);
+        write_joybus_endpoints(cursor, output_buffer, endpoints, endpoint_index + 1u64);
+    }
+
+    machine write_exi_channels(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        channels: @[|flipper_si_exi|::ExiChannelState; 3],
+        channel_index: u64
+    )
+        requires channel_index <= 3u64
+        terminates by 3u64 - channel_index
+        reaches none
+    {
+        transition channel_index < 3u64 {
+            false -> {},
+            true -> write_one_exi(cursor, output_buffer, channels, channel_index)
+        }
+    }
+
+    machine write_one_exi(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        channels: @[|flipper_si_exi|::ExiChannelState; 3],
+        channel_index: u64
+    )
+        requires channel_index < 3u64
+        terminates by 3u64 - channel_index
+        reaches none
+    {
+        let channel: |flipper_si_exi|::ExiChannelState = channels[channel_index];
+        |binary_codec|::write_u32_le(cursor, output_buffer, channel.csr);
+        |binary_codec|::write_u32_le(cursor, output_buffer, channel.mar);
+        |binary_codec|::write_u32_le(cursor, output_buffer, channel.length);
+        |binary_codec|::write_u32_le(cursor, output_buffer, channel.cr);
+        |binary_codec|::write_u32_le(cursor, output_buffer, channel.data_reg);
+        // SPI bus state
+        |binary_codec|::write_bool8(cursor, output_buffer, channel.spi.cs_asserted);
+        |binary_codec|::write_u8(cursor, output_buffer, channel.spi.selected_device);
+        let pol_tag: u8 = match channel.spi.clock_polarity {
+            |spi|::SpiClockPolarity::IdleLow -> 0u8,
+            |spi|::SpiClockPolarity::IdleHigh -> 1u8
+        };
+        let phase_tag: u8 = match channel.spi.clock_phase {
+            |spi|::SpiClockPhase::SampleLeadingEdge -> 0u8,
+            |spi|::SpiClockPhase::SampleTrailingEdge -> 1u8
+        };
+        |binary_codec|::write_u8(cursor, output_buffer, pol_tag);
+        |binary_codec|::write_u8(cursor, output_buffer, phase_tag);
+        |binary_codec|::write_u8(cursor, output_buffer, channel.spi.clock_divider_index);
+        |binary_codec|::write_u8(cursor, output_buffer, contact_state_to_u8(channel.spi.device_contacts[0u64]));
+        |binary_codec|::write_u8(cursor, output_buffer, contact_state_to_u8(channel.spi.device_contacts[1u64]));
+        |binary_codec|::write_u8(cursor, output_buffer, contact_state_to_u8(channel.spi.device_contacts[2u64]));
+        |binary_codec|::write_u8(cursor, output_buffer, contact_state_to_u8(channel.spi.device_contacts[3u64]));
+        |binary_codec|::write_bool8(cursor, output_buffer, channel.spi.active_transfer);
+        |binary_codec|::write_u64_le(cursor, output_buffer, channel.spi.bytes_transferred);
+        |binary_codec|::write_u8(cursor, output_buffer, channel.spi.last_mosi_byte);
+        |binary_codec|::write_u8(cursor, output_buffer, channel.spi.last_miso_byte);
+        |binary_codec|::write_bool8(cursor, output_buffer, channel.spi.error_latched);
+        // Channel flags & status
+        write_bool_slice(cursor, output_buffer, @channel.device_present[..]);
+        |binary_codec|::write_bool8(cursor, output_buffer, channel.transfer_active);
+        |binary_codec|::write_bool8(cursor, output_buffer, channel.transfer_aborted);
+        let spi_status_tag: u8 = match channel.last_spi_status {
+            |spi|::SpiTransferStatus::Ok -> 0u8,
+            |spi|::SpiTransferStatus::ChipSelectNotAsserted -> 1u8,
+            |spi|::SpiTransferStatus::DeviceDisconnected -> 2u8,
+            |spi|::SpiTransferStatus::MidTransferUnplug -> 3u8,
+            |spi|::SpiTransferStatus::ContactBounceError -> 4u8
+        };
+        |binary_codec|::write_u8(cursor, output_buffer, spi_status_tag);
+        |binary_codec|::write_u32_le(cursor, output_buffer, channel.device_miso_word);
+        write_exi_channels(cursor, output_buffer, channels, channel_index + 1u64);
+    }
+
+    machine write_memcard(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        card: @|memcard|::ExiMemCard
+    )
+        reaches none
+    {
+        |binary_codec|::write_u32_le(cursor, output_buffer, card.device_id);
+        |binary_codec|::write_u8(cursor, output_buffer, card.status);
+        let phase_tag: u8 = match card.phase {
+            |memcard|::MemCardPhase::Idle -> 0u8,
+            |memcard|::MemCardPhase::CollectCmdArgs -> 1u8,
+            |memcard|::MemCardPhase::ReturnId -> 2u8,
+            |memcard|::MemCardPhase::ReturnStatus -> 3u8,
+            |memcard|::MemCardPhase::ReadLatency -> 4u8,
+            |memcard|::MemCardPhase::ReadData -> 5u8,
+            |memcard|::MemCardPhase::ProgramPage -> 6u8
+        };
+        |binary_codec|::write_u8(cursor, output_buffer, phase_tag);
+        |binary_codec|::write_u8(cursor, output_buffer, card.active_command);
+        |binary_codec|::write_bytes(cursor, output_buffer, @card.cmd_buf[..]);
+        |binary_codec|::write_u32_le(cursor, output_buffer, card.cmd_collected);
+        |binary_codec|::write_u32_le(cursor, output_buffer, card.cmd_needed);
+        |binary_codec|::write_u32_le(cursor, output_buffer, card.response_index);
+        |binary_codec|::write_u32_le(cursor, output_buffer, card.latency_remaining);
+        |binary_codec|::write_u32_le(cursor, output_buffer, card.current_address);
+        |binary_codec|::write_u32_le(cursor, output_buffer, card.page_base_address);
+        |binary_codec|::write_u32_le(cursor, output_buffer, card.page_bytes_written);
+        |binary_codec|::write_bool8(cursor, output_buffer, card.write_in_progress);
+        |binary_codec|::write_u64_le(cursor, output_buffer, card.pages_programmed);
+        |binary_codec|::write_u64_le(cursor, output_buffer, card.sectors_erased);
+        |binary_codec|::write_u64_le(cursor, output_buffer, card.bytes_read);
+        |binary_codec|::write_u64_le(cursor, output_buffer, card.corrupted_writes_count);
+        |binary_codec|::write_u32_le(cursor, output_buffer, card.last_corrupted_address);
+    }
+
+    machine write_ipl_rtc_sram(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        ipl: @|memcard|::IplRtcSram
+    )
+        reaches none
+    {
+        |binary_codec|::write_u32_le(cursor, output_buffer, ipl.rtc_counter);
+        |binary_codec|::write_bytes(cursor, output_buffer, @ipl.sram[..]);
+        let phase_tag: u8 = match ipl.phase {
+            |memcard|::IplPhase::CollectCommand -> 0u8,
+            |memcard|::IplPhase::ReturnId -> 1u8,
+            |memcard|::IplPhase::TransferRtc -> 2u8,
+            |memcard|::IplPhase::TransferSram -> 3u8,
+            |memcard|::IplPhase::IdleZero -> 4u8
+        };
+        |binary_codec|::write_u8(cursor, output_buffer, phase_tag);
+        |binary_codec|::write_bytes(cursor, output_buffer, @ipl.cmd_buf[..]);
+        |binary_codec|::write_u32_le(cursor, output_buffer, ipl.cmd_collected);
+        |binary_codec|::write_bool8(cursor, output_buffer, ipl.is_write);
+        |binary_codec|::write_u32_le(cursor, output_buffer, ipl.transfer_offset);
+        |binary_codec|::write_u32_le(cursor, output_buffer, ipl.rtc_staging);
+        |binary_codec|::write_u64_le(cursor, output_buffer, ipl.rtc_reads);
+        |binary_codec|::write_u64_le(cursor, output_buffer, ipl.sram_reads);
+        |binary_codec|::write_u64_le(cursor, output_buffer, ipl.sram_writes);
+    }
+}
+
+public machine decode_flipper_io(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    io: @mutable |flipper_io|::FlipperIo,
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    // PI
+    io.pi.int_cause = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.pi.int_mask = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.pi.fifo_base = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.pi.fifo_end = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.pi.fifo_write_ptr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.pi.reset_code = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.pi.write_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+
+    // MI
+    read_mi_regions(cursor, input_bytes, @mutable io.mi.prot_regions, guard, 0u64);
+    io.mi.prot_type = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    io.mi.int_mask = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    io.mi.int_status = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    io.mi.fault_address = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.mi.violation_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+
+    // VI
+    io.vi.vtr = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    io.vi.dcr = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    io.vi.htr0 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.vi.htr1 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.vi.vto = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.vi.vte = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.vi.tfbl = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.vi.bfbl = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.vi.vcount = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    io.vi.hcount = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable io.vi.di[..], guard);
+    read_u16_slice(cursor, input_bytes, @mutable io.vi.extra_regs[..], guard);
+    io.vi.clock = decode_clock_domain(cursor, input_bytes, guard);
+    io.vi.frame_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    io.vi.total_half_lines = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    io.vi.write_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+
+    // AI
+    io.ai.control = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.ai.volume = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.ai.sample_counter = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.ai.interrupt_timing = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.ai.clock = decode_clock_domain(cursor, input_bytes, guard);
+
+    // DI
+    io.di.sr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.di.cvr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable io.di.cmdbuf[..], guard);
+    io.di.mar = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.di.length = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.di.cr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.di.immbuf = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.di.cfg = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.di.cover_open = read_bool_strict(cursor, input_bytes, guard);
+    io.di.dma_active = read_bool_strict(cursor, input_bytes, guard);
+    io.di.dma_aborted = read_bool_strict(cursor, input_bytes, guard);
+    io.di.aborted_dma_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    io.di.last_error_code = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.di.scratch_retry_armed = read_bool_strict(cursor, input_bytes, guard);
+    io.di.pending_retry_ticks = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.di.scratch_retries_total = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    io.di.total_bytes_streamed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    io.di.completed_commands = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    io.di.read_commands_completed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    io.di.write_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+
+    // SI
+    read_si_channels(cursor, input_bytes, @mutable io.si.channels, guard, 0u64);
+    io.si.poll = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.si.comcsr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.si.sr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    io.si.exilk = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let si_buf_ok: bool8 = |binary_codec|::read_bytes(cursor, input_bytes, @mutable io.si.io_buffer[..]);
+    guard.valid = guard.valid && si_buf_ok;
+    read_joybus_endpoints(cursor, input_bytes, @mutable io.si.joybus, guard, 0u64);
+    let joy_status_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    guard.valid = guard.valid && (joy_status_tag <= 4u8);
+    io.si.last_joybus_status = match joy_status_tag {
+        0u8 -> |joybus_wire|::JoybusStatus::Ok,
+        1u8 -> |joybus_wire|::JoybusStatus::DisconnectedTimeout,
+        2u8 -> |joybus_wire|::JoybusStatus::MidFrameUnplugTimeout,
+        3u8 -> |joybus_wire|::JoybusStatus::ContactBounceFramingError,
+        _ -> |joybus_wire|::JoybusStatus::UnsupportedCommand
+    };
+    io.si.write_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+
+    // EXI + Memory Cards + IPL RTC/SRAM
+    read_exi_channels(cursor, input_bytes, @mutable io.exi.channels, guard, 0u64);
+    read_memcard(cursor, input_bytes, @mutable io.exi.memcards[0u64], guard);
+    read_memcard(cursor, input_bytes, @mutable io.exi.memcards[1u64], guard);
+    read_ipl_rtc_sram(cursor, input_bytes, @mutable io.exi.ipl, guard);
+    io.exi.write_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    guard.valid = guard.valid && (!cursor.overflowed);
+
+    machine read_mi_regions(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        regions: @mutable [|flipper_pi_mi|::MiProtectedRegion; 4],
+        guard: @mutable DecodeGuard,
+        region_index: u64
+    )
+        requires region_index <= 4u64
+        terminates by 4u64 - region_index
+        reaches none
+    {
+        transition region_index < 4u64 {
+            false -> {},
+            true -> read_one_region(cursor, input_bytes, regions, guard, region_index)
+        }
+    }
+
+    machine read_one_region(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        regions: @mutable [|flipper_pi_mi|::MiProtectedRegion; 4],
+        guard: @mutable DecodeGuard,
+        region_index: u64
+    )
+        requires region_index < 4u64
+        terminates by 4u64 - region_index
+        reaches none
+    {
+        let first_page: u16 = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+        let last_page: u16 = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+        guard.valid = guard.valid && (!cursor.overflowed);
+        regions[region_index] = |flipper_pi_mi|::MiProtectedRegion { first_page: first_page, last_page: last_page };
+        read_mi_regions(cursor, input_bytes, regions, guard, region_index + 1u64);
+    }
+
+    machine read_si_channels(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        channels: @mutable [|flipper_si_exi|::SiChannelRegs; 4],
+        guard: @mutable DecodeGuard,
+        channel_index: u64
+    )
+        requires channel_index <= 4u64
+        terminates by 4u64 - channel_index
+        reaches none
+    {
+        transition channel_index < 4u64 {
+            false -> {},
+            true -> read_one_si_chan(cursor, input_bytes, channels, guard, channel_index)
+        }
+    }
+
+    machine read_one_si_chan(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        channels: @mutable [|flipper_si_exi|::SiChannelRegs; 4],
+        guard: @mutable DecodeGuard,
+        channel_index: u64
+    )
+        requires channel_index < 4u64
+        terminates by 4u64 - channel_index
+        reaches none
+    {
+        let outbuf: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let inbuf_h: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let inbuf_l: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        guard.valid = guard.valid && (!cursor.overflowed);
+        channels[channel_index] = |flipper_si_exi|::SiChannelRegs { outbuf: outbuf, inbuf_h: inbuf_h, inbuf_l: inbuf_l };
+        read_si_channels(cursor, input_bytes, channels, guard, channel_index + 1u64);
+    }
+
+    machine read_joybus_endpoints(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        endpoints: @mutable [|joybus_wire|::JoybusEndpoint; 4],
+        guard: @mutable DecodeGuard,
+        endpoint_index: u64
+    )
+        requires endpoint_index <= 4u64
+        terminates by 4u64 - endpoint_index
+        reaches none
+    {
+        transition endpoint_index < 4u64 {
+            false -> {},
+            true -> read_one_joybus(cursor, input_bytes, endpoints, guard, endpoint_index)
+        }
+    }
+
+    machine read_one_joybus(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        endpoints: @mutable [|joybus_wire|::JoybusEndpoint; 4],
+        guard: @mutable DecodeGuard,
+        endpoint_index: u64
+    )
+        requires endpoint_index < 4u64
+        terminates by 4u64 - endpoint_index
+        reaches none
+    {
+        let contact: |serial_link|::ContactState = contact_state_from_u8(|binary_codec|::read_u8(cursor, input_bytes).value, guard);
+        let joy_cnt: u16 = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+        let joy_stat: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        let joy_recv: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let joy_trans: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let irq_pending: bool8 = read_bool_strict(cursor, input_bytes, guard);
+        let transactions_completed: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        guard.valid = guard.valid && (!cursor.overflowed);
+        endpoints[endpoint_index] = |joybus_wire|::JoybusEndpoint {
+            contact: contact,
+            joy_cnt: joy_cnt,
+            joy_stat: joy_stat,
+            joy_recv: joy_recv,
+            joy_trans: joy_trans,
+            irq_pending: irq_pending,
+            transactions_completed: transactions_completed
+        };
+        read_joybus_endpoints(cursor, input_bytes, endpoints, guard, endpoint_index + 1u64);
+    }
+
+    machine build_spi_bus(
+        cs_asserted: bool8,
+        selected_device: u8,
+        polarity: |spi|::SpiClockPolarity,
+        phase: |spi|::SpiClockPhase,
+        divider: u8,
+        c0: |serial_link|::ContactState,
+        c1: |serial_link|::ContactState,
+        c2: |serial_link|::ContactState,
+        c3: |serial_link|::ContactState,
+        active_transfer: bool8,
+        bytes_transferred: u64,
+        last_mosi: u8,
+        last_miso: u8,
+        error_latched: bool8
+    ) -> |spi|::SpiBusState
+        requires selected_device < 4u8
+        reaches none
+    {
+        |spi|::SpiBusState {
+            cs_asserted: cs_asserted,
+            selected_device: selected_device,
+            clock_polarity: polarity,
+            clock_phase: phase,
+            clock_divider_index: divider,
+            device_contacts: [c0, c1, c2, c3],
+            active_transfer: active_transfer,
+            bytes_transferred: bytes_transferred,
+            last_mosi_byte: last_mosi,
+            last_miso_byte: last_miso,
+            error_latched: error_latched
+        }
+    }
+
+    machine read_exi_channels(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        channels: @mutable [|flipper_si_exi|::ExiChannelState; 3],
+        guard: @mutable DecodeGuard,
+        channel_index: u64
+    )
+        requires channel_index <= 3u64
+        terminates by 3u64 - channel_index
+        reaches none
+    {
+        transition channel_index < 3u64 {
+            false -> {},
+            true -> read_one_exi(cursor, input_bytes, channels, guard, channel_index)
+        }
+    }
+
+    machine read_one_exi(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        channels: @mutable [|flipper_si_exi|::ExiChannelState; 3],
+        guard: @mutable DecodeGuard,
+        channel_index: u64
+    )
+        requires channel_index < 3u64
+        terminates by 3u64 - channel_index
+        reaches none
+    {
+        channels[channel_index].csr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        channels[channel_index].mar = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        channels[channel_index].length = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        channels[channel_index].cr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        channels[channel_index].data_reg = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let cs_asserted: bool8 = read_bool_strict(cursor, input_bytes, guard);
+        let selected_device: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        let pol_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        let phase_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        let divider: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        let c0: |serial_link|::ContactState = contact_state_from_u8(|binary_codec|::read_u8(cursor, input_bytes).value, guard);
+        let c1: |serial_link|::ContactState = contact_state_from_u8(|binary_codec|::read_u8(cursor, input_bytes).value, guard);
+        let c2: |serial_link|::ContactState = contact_state_from_u8(|binary_codec|::read_u8(cursor, input_bytes).value, guard);
+        let c3: |serial_link|::ContactState = contact_state_from_u8(|binary_codec|::read_u8(cursor, input_bytes).value, guard);
+        let active_transfer: bool8 = read_bool_strict(cursor, input_bytes, guard);
+        let bytes_transferred: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        let last_mosi: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        let last_miso: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        let error_latched: bool8 = read_bool_strict(cursor, input_bytes, guard);
+        guard.valid = guard.valid && (selected_device < 4u8) && (pol_tag <= 1u8) && (phase_tag <= 1u8);
+        let polarity: |spi|::SpiClockPolarity = match pol_tag {
+            0u8 -> |spi|::SpiClockPolarity::IdleLow,
+            _ -> |spi|::SpiClockPolarity::IdleHigh
+        };
+        let phase: |spi|::SpiClockPhase = match phase_tag {
+            0u8 -> |spi|::SpiClockPhase::SampleLeadingEdge,
+            _ -> |spi|::SpiClockPhase::SampleTrailingEdge
+        };
+        let clamped_dev: u8 = selected_device & 0x3u8;
+        channels[channel_index].spi = build_spi_bus(
+            cs_asserted,
+            clamped_dev,
+            polarity,
+            phase,
+            divider,
+            c0,
+            c1,
+            c2,
+            c3,
+            active_transfer,
+            bytes_transferred,
+            last_mosi,
+            last_miso,
+            error_latched
+        );
+        read_bool_slice(cursor, input_bytes, @mutable channels[channel_index].device_present[..], guard);
+        channels[channel_index].transfer_active = read_bool_strict(cursor, input_bytes, guard);
+        channels[channel_index].transfer_aborted = read_bool_strict(cursor, input_bytes, guard);
+        let spi_status_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        guard.valid = guard.valid && (spi_status_tag <= 4u8);
+        channels[channel_index].last_spi_status = match spi_status_tag {
+            0u8 -> |spi|::SpiTransferStatus::Ok,
+            1u8 -> |spi|::SpiTransferStatus::ChipSelectNotAsserted,
+            2u8 -> |spi|::SpiTransferStatus::DeviceDisconnected,
+            3u8 -> |spi|::SpiTransferStatus::MidTransferUnplug,
+            _ -> |spi|::SpiTransferStatus::ContactBounceError
+        };
+        channels[channel_index].device_miso_word = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        read_exi_channels(cursor, input_bytes, channels, guard, channel_index + 1u64);
+    }
+
+    machine read_memcard(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        card: @mutable |memcard|::ExiMemCard,
+        guard: @mutable DecodeGuard
+    )
+        reaches none
+    {
+        card.device_id = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        card.status = |binary_codec|::read_u8(cursor, input_bytes).value;
+        let phase_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        guard.valid = guard.valid && (phase_tag <= 6u8);
+        card.phase = match phase_tag {
+            0u8 -> |memcard|::MemCardPhase::Idle,
+            1u8 -> |memcard|::MemCardPhase::CollectCmdArgs,
+            2u8 -> |memcard|::MemCardPhase::ReturnId,
+            3u8 -> |memcard|::MemCardPhase::ReturnStatus,
+            4u8 -> |memcard|::MemCardPhase::ReadLatency,
+            5u8 -> |memcard|::MemCardPhase::ReadData,
+            _ -> |memcard|::MemCardPhase::ProgramPage
+        };
+        card.active_command = |binary_codec|::read_u8(cursor, input_bytes).value;
+        let cmd_ok: bool8 = |binary_codec|::read_bytes(cursor, input_bytes, @mutable card.cmd_buf[..]);
+        guard.valid = guard.valid && cmd_ok;
+        card.cmd_collected = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        card.cmd_needed = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        card.response_index = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        card.latency_remaining = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        card.current_address = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        card.page_base_address = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        card.page_bytes_written = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        card.write_in_progress = read_bool_strict(cursor, input_bytes, guard);
+        card.pages_programmed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        card.sectors_erased = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        card.bytes_read = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        card.corrupted_writes_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        card.last_corrupted_address = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    }
+
+    machine read_ipl_rtc_sram(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        ipl: @mutable |memcard|::IplRtcSram,
+        guard: @mutable DecodeGuard
+    )
+        reaches none
+    {
+        ipl.rtc_counter = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let sram_ok: bool8 = |binary_codec|::read_bytes(cursor, input_bytes, @mutable ipl.sram[..]);
+        guard.valid = guard.valid && sram_ok;
+        let phase_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+        guard.valid = guard.valid && (phase_tag <= 4u8);
+        ipl.phase = match phase_tag {
+            0u8 -> |memcard|::IplPhase::CollectCommand,
+            1u8 -> |memcard|::IplPhase::ReturnId,
+            2u8 -> |memcard|::IplPhase::TransferRtc,
+            3u8 -> |memcard|::IplPhase::TransferSram,
+            _ -> |memcard|::IplPhase::IdleZero
+        };
+        let cmd_ok: bool8 = |binary_codec|::read_bytes(cursor, input_bytes, @mutable ipl.cmd_buf[..]);
+        guard.valid = guard.valid && cmd_ok;
+        ipl.cmd_collected = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        ipl.is_write = read_bool_strict(cursor, input_bytes, guard);
+        ipl.transfer_offset = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        ipl.rtc_staging = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        ipl.rtc_reads = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        ipl.sram_reads = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+        ipl.sram_writes = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flipper GX (`FlipperGx`) Encoder / Decoder
+// ---------------------------------------------------------------------------
+
+machine encode_gx_texture_map(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    tex_map: @|gx_textures|::GxTextureMap
+)
+    reaches none
+{
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.mode0);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.image0);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.image1);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.image2);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.image3);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.tlut_reg);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.tlut_mem1_addr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.tlut_alias_start);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.tlut_alias_end);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.tlut_alias_mem1);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.tex_alias_start);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.tex_alias_end);
+    |binary_codec|::write_u32_le(cursor, output_buffer, tex_map.tex_alias_mem1);
+}
+
+machine decode_gx_texture_map(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    guard: @mutable DecodeGuard
+) -> |gx_textures|::GxTextureMap
+    reaches none
+{
+    let mode0: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let image0: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let image1: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let image2: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let image3: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let tlut_reg: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let tlut_mem1_addr: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let tlut_alias_start: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let tlut_alias_end: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let tlut_alias_mem1: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let tex_alias_start: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let tex_alias_end: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let tex_alias_mem1: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    guard.valid = guard.valid && (!cursor.overflowed);
+    |gx_textures|::GxTextureMap {
+        mode0: mode0,
+        image0: image0,
+        image1: image1,
+        image2: image2,
+        image3: image3,
+        tlut_reg: tlut_reg,
+        tlut_mem1_addr: tlut_mem1_addr,
+        tlut_alias_start: tlut_alias_start,
+        tlut_alias_end: tlut_alias_end,
+        tlut_alias_mem1: tlut_alias_mem1,
+        tex_alias_start: tex_alias_start,
+        tex_alias_end: tex_alias_end,
+        tex_alias_mem1: tex_alias_mem1
+    }
+}
+
+machine encode_gx_vertex(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    vertex: @|gx_rasterizer|::GxVertex
+)
+    reaches none
+{
+    write_i32_le(cursor, output_buffer, vertex.screen_x);
+    write_i32_le(cursor, output_buffer, vertex.screen_y);
+    |binary_codec|::write_u32_le(cursor, output_buffer, vertex.depth_z24);
+    |binary_codec|::write_u32_le(cursor, output_buffer, vertex.color_rgbx);
+    write_i32_le(cursor, output_buffer, vertex.tex_u);
+    write_i32_le(cursor, output_buffer, vertex.tex_v);
+}
+
+machine decode_gx_vertex(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    guard: @mutable DecodeGuard
+) -> |gx_rasterizer|::GxVertex
+    reaches none
+{
+    let screen_x: i32 = read_i32_le(cursor, input_bytes, guard);
+    let screen_y: i32 = read_i32_le(cursor, input_bytes, guard);
+    let depth_z24: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let color_rgbx: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let tex_u: i32 = read_i32_le(cursor, input_bytes, guard);
+    let tex_v: i32 = read_i32_le(cursor, input_bytes, guard);
+    guard.valid = guard.valid && (!cursor.overflowed);
+    |gx_rasterizer|::GxVertex {
+        screen_x: screen_x,
+        screen_y: screen_y,
+        depth_z24: depth_z24,
+        color_rgbx: color_rgbx,
+        tex_u: tex_u,
+        tex_v: tex_v
+    }
+}
+
+public machine encode_flipper_gx(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    gx: @|flipper_gx|::FlipperGx
+)
+    reaches none
+{
+    // CP
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.cp.status);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.cp.control);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.cp.token);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp.fifo_base);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp.fifo_end);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp.fifo_hi_wm);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp.fifo_lo_wm);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp.fifo_rw_dist);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp.fifo_write_ptr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp.fifo_read_ptr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp.fifo_bp);
+    write_u32_slice(cursor, output_buffer, @gx.cp.vcd_lo[..]);
+    write_u32_slice(cursor, output_buffer, @gx.cp.vcd_hi[..]);
+    write_u32_slice(cursor, output_buffer, @gx.cp.vat_a[..]);
+    write_u32_slice(cursor, output_buffer, @gx.cp.vat_b[..]);
+    write_u32_slice(cursor, output_buffer, @gx.cp.vat_c[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp.vertex_stride_bytes);
+    let vtx_fmt_tag: u8 = match gx.cp.vertex_format {
+        |gx_rasterizer|::GxVertexFormat::DirectS16Z16Rgba8 -> 0u8,
+        |gx_rasterizer|::GxVertexFormat::DirectS16Z24Rgba8 -> 1u8,
+        |gx_rasterizer|::GxVertexFormat::DirectF32ScreenRgba8 -> 2u8,
+        |gx_rasterizer|::GxVertexFormat::DirectF32ClipRgba8 -> 3u8
+    };
+    |binary_codec|::write_u8(cursor, output_buffer, vtx_fmt_tag);
+
+    // CP Arrays
+    write_u32_slice(cursor, output_buffer, @gx.cp_arrays.array_base[..]);
+    write_u32_slice(cursor, output_buffer, @gx.cp_arrays.array_stride[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp_arrays.mat_index_a);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.cp_arrays.mat_index_b);
+
+    // XF + Lighting
+    write_u32_slice(cursor, output_buffer, @gx.xf.pos_matrices[..]);
+    write_u32_slice(cursor, output_buffer, @gx.xf.nrm_matrices[..]);
+    write_xf_lights(cursor, output_buffer, @gx.xf.lighting.lights, 0u64);
+    write_u32_slice(cursor, output_buffer, @gx.xf.lighting.amb_color[..]);
+    write_u32_slice(cursor, output_buffer, @gx.xf.lighting.mat_color[..]);
+    write_u32_slice(cursor, output_buffer, @gx.xf.lighting.color_ctrl[..]);
+    write_u32_slice(cursor, output_buffer, @gx.xf.lighting.alpha_ctrl[..]);
+    write_bool_slice(cursor, output_buffer, @gx.xf.lighting.mat_written[..]);
+    write_u32_slice(cursor, output_buffer, @gx.xf.lighting.dual_tex_matrices[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf.lighting.dual_tex_info0);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.xf.lighting.dual_tex_enabled);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf.matrix_index_a);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf.matrix_index_b);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf.tex_mtx_info0);
+    write_u32_slice(cursor, output_buffer, @gx.xf.viewport[..]);
+    write_u32_slice(cursor, output_buffer, @gx.xf.projection[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf.proj_type);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf.chan0_amb_color);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf.chan0_mat_color);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf.chan0_color_ctrl);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf.chan0_alpha_ctrl);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.xf.chan0_mat_written);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.xf.has_viewport);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.xf.has_projection);
+
+    // BP + Textures
+    write_u32_slice(cursor, output_buffer, @gx.bp.regs[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.bp.bp_mask);
+    write_texture_maps(cursor, output_buffer, @gx.bp.textures.maps, 0u64);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.bp.textures.load_block_mem1);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.bp.textures.load_block_even);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.bp.textures.load_block_odd);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.bp.textures.load_tlut0_addr);
+    write_u32_slice(cursor, output_buffer, @gx.bp.textures.tlut_tmem_tags[..]);
+    write_u32_slice(cursor, output_buffer, @gx.bp.textures.tlut_mem1_addrs[..]);
+    |binary_codec|::write_u8(cursor, output_buffer, gx.bp.textures.tlut_next_slot);
+    write_tmem_regions(cursor, output_buffer, @gx.bp.textures.tmem_regions, 0u64);
+    |binary_codec|::write_u8(cursor, output_buffer, gx.bp.textures.tmem_region_count);
+    |binary_codec|::write_u8(cursor, output_buffer, gx.bp.textures.tmem_write_cursor);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.bp.textures.tmem_alias_events);
+    write_u32_slice(cursor, output_buffer, @gx.bp.tev_color_env[..]);
+    write_u32_slice(cursor, output_buffer, @gx.bp.tev_alpha_env[..]);
+    write_u32_slice(cursor, output_buffer, @gx.bp.tev_regs[..]);
+    write_i16_slice(cursor, output_buffer, @gx.bp.tev_regs_r[..]);
+    write_i16_slice(cursor, output_buffer, @gx.bp.tev_regs_g[..]);
+    write_i16_slice(cursor, output_buffer, @gx.bp.tev_regs_b[..]);
+    write_i16_slice(cursor, output_buffer, @gx.bp.tev_regs_a[..]);
+    write_bool_slice(cursor, output_buffer, @gx.bp.tev_reg_written[..]);
+    write_u32_slice(cursor, output_buffer, @gx.bp.konst_regs[..]);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.bp.has_konst_written);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.bp.su_size0_written);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.bp.tev_const_rgbx);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.bp.tev_generation);
+
+    // PE
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.zconf);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.alpha_conf);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.dst_alpha);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.alpha_mode);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.alpha_read);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.pe.alpha_read_written);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.sr);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.token);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.bbox_left);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.bbox_right);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.bbox_top);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.pe.bbox_bottom);
+
+    // EFB Peek Cache
+    write_u32_slice(cursor, output_buffer, @gx.efb_peek.tags[..]);
+    write_u32_slice(cursor, output_buffer, @gx.efb_peek.colors_rgbx[..]);
+    write_u32_slice(cursor, output_buffer, @gx.efb_peek.depths_z24[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.efb_peek.bg_color_rgbx);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.efb_peek.bg_depth_z24);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.efb_peek.bg_valid);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.efb_peek.live_width);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.efb_peek.live_height);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.efb_peek.peek_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.efb_peek.poke_count);
+
+    // XF mirror & Active TEV Pipeline Pool
+    write_u32_slice(cursor, output_buffer, @gx.xf_regs[..]);
+    let clamped_tev_count: u64 = match (gx.tev_pipe_count as u64) <= 16u64 {
+        true -> gx.tev_pipe_count as u64,
+        false -> 16u64
+    };
+    |binary_codec|::write_u8(cursor, output_buffer, clamped_tev_count as u8);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.tev_pipe_last_gen);
+    write_tev_pool(cursor, output_buffer, @gx.tev_pipe_pool, 0u64, clamped_tev_count);
+
+    // Gather Pipe & Parser State
+    |binary_codec|::write_bytes(cursor, output_buffer, @gx.gather_pipe_buf[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.gather_pipe_len);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.gather_pipe_bursts_flushed);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.gather_pipe_enabled);
+    let parser_tag: u8 = match gx.parser_phase {
+        |flipper_gx|::GxParserPhase::ExpectOpcode -> 0u8,
+        |flipper_gx|::GxParserPhase::CollectPayload -> 1u8,
+        |flipper_gx|::GxParserPhase::CollectXfHeader -> 2u8,
+        |flipper_gx|::GxParserPhase::CollectXfWords -> 3u8,
+        |flipper_gx|::GxParserPhase::CollectDrawCount -> 4u8,
+        |flipper_gx|::GxParserPhase::CollectDrawVertices -> 5u8,
+        |flipper_gx|::GxParserPhase::Desynced -> 6u8
+    };
+    |binary_codec|::write_u8(cursor, output_buffer, parser_tag);
+    |binary_codec|::write_u8(cursor, output_buffer, gx.current_opcode);
+    |binary_codec|::write_bytes(cursor, output_buffer, @gx.payload_buf[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.payload_collected);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.payload_needed);
+    |binary_codec|::write_u16_le(cursor, output_buffer, gx.xf_base_addr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.xf_words_remaining);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.draw_vertices_remaining);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.draw_bytes_remaining);
+    |binary_codec|::write_bytes(cursor, output_buffer, @gx.draw_vertex_buf[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.draw_vertex_byte_pos);
+    |binary_codec|::write_u8(cursor, output_buffer, gx.draw_prim_base);
+    |binary_codec|::write_u8(cursor, output_buffer, gx.draw_vat_index);
+    encode_gx_vertex(cursor, output_buffer, @gx.draw_prim_vertices[0u64]);
+    encode_gx_vertex(cursor, output_buffer, @gx.draw_prim_vertices[1u64]);
+    encode_gx_vertex(cursor, output_buffer, @gx.draw_prim_vertices[2u64]);
+    encode_gx_vertex(cursor, output_buffer, @gx.draw_prim_vertices[3u64]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.draw_prim_vertex_count);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.draw_strip_flip);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.pending_dl_valid);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.pending_dl_addr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.pending_dl_size);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.display_lists_executed);
+
+    // Active Raster Queue
+    let clamped_op_count: u64 = match gx.raster_op_count <= 256u64 {
+        true -> gx.raster_op_count,
+        false -> 256u64
+    };
+    |binary_codec|::write_u64_le(cursor, output_buffer, clamped_op_count);
+    write_raster_ops(cursor, output_buffer, @gx.raster_ops, 0u64, clamped_op_count);
+
+    // Counters & Desync State
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.raster_ops_dropped);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.triangles_queued);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.efb_copies_queued);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.efb_clears_queued);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.xfb_copies_completed);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.tex_copies_completed);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.last_xfb_copy_addr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.last_xfb_copy_width);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.last_xfb_copy_height);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.draw_active_stride);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.commands_executed);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.draw_calls_executed);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.vertices_submitted);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.bytes_ingested);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.cp_write_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.pe_write_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, gx.illegal_command_count);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.fifo_desync_detected);
+    |binary_codec|::write_bool8(cursor, output_buffer, gx.desync_fault_pending);
+    |binary_codec|::write_u32_le(cursor, output_buffer, gx.last_bad_opcode);
+
+    machine write_xf_lights(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        lights: @[|gx_xf_light|::GxXfLightEntry; 8],
+        light_index: u64
+    )
+        requires light_index <= 8u64
+        terminates by 8u64 - light_index
+        reaches none
+    {
+        transition light_index < 8u64 {
+            false -> {},
+            true -> write_one_light(cursor, output_buffer, lights, light_index)
+        }
+    }
+
+    machine write_one_light(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        lights: @[|gx_xf_light|::GxXfLightEntry; 8],
+        light_index: u64
+    )
+        requires light_index < 8u64
+        terminates by 8u64 - light_index
+        reaches none
+    {
+        let light: |gx_xf_light|::GxXfLightEntry = lights[light_index];
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.color_rgba);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.cos_a0);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.cos_a1);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.cos_a2);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.dist_k0);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.dist_k1);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.dist_k2);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.pos_x);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.pos_y);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.pos_z);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.dir_x);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.dir_y);
+        |binary_codec|::write_u32_le(cursor, output_buffer, light.dir_z);
+        write_xf_lights(cursor, output_buffer, lights, light_index + 1u64);
+    }
+
+    machine write_texture_maps(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        maps: @[|gx_textures|::GxTextureMap; 8],
+        map_index: u64
+    )
+        requires map_index <= 8u64
+        terminates by 8u64 - map_index
+        reaches none
+    {
+        transition map_index < 8u64 {
+            false -> {},
+            true -> write_one_map(cursor, output_buffer, maps, map_index)
+        }
+    }
+
+    machine write_one_map(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        maps: @[|gx_textures|::GxTextureMap; 8],
+        map_index: u64
+    )
+        requires map_index < 8u64
+        terminates by 8u64 - map_index
+        reaches none
+    {
+        let tex_map: |gx_textures|::GxTextureMap = maps[map_index];
+        encode_gx_texture_map(cursor, output_buffer, @tex_map);
+        write_texture_maps(cursor, output_buffer, maps, map_index + 1u64);
+    }
+
+    machine write_tmem_regions(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        regions: @[|gx_textures|::GxTmemRegion; 16],
+        region_index: u64
+    )
+        requires region_index <= 16u64
+        terminates by 16u64 - region_index
+        reaches none
+    {
+        transition region_index < 16u64 {
+            false -> {},
+            true -> write_one_tmem(cursor, output_buffer, regions, region_index)
+        }
+    }
+
+    machine write_one_tmem(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        regions: @[|gx_textures|::GxTmemRegion; 16],
+        region_index: u64
+    )
+        requires region_index < 16u64
+        terminates by 16u64 - region_index
+        reaches none
+    {
+        let region: |gx_textures|::GxTmemRegion = regions[region_index];
+        |binary_codec|::write_u32_le(cursor, output_buffer, region.tmem_start);
+        |binary_codec|::write_u32_le(cursor, output_buffer, region.tmem_end);
+        |binary_codec|::write_u32_le(cursor, output_buffer, region.mem1_addr);
+        |binary_codec|::write_bool8(cursor, output_buffer, region.is_tlut);
+        write_tmem_regions(cursor, output_buffer, regions, region_index + 1u64);
+    }
+
+    machine write_tev_pool(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        pool: @[|gx_tev|::GxTevPipeline; 16],
+        slot_index: u64,
+        slot_limit: u64
+    )
+        requires slot_index <= slot_limit && slot_limit <= 16u64
+        terminates by slot_limit - slot_index
+        reaches none
+    {
+        transition slot_index < slot_limit {
+            false -> {},
+            true -> write_one_tev_pipe(cursor, output_buffer, pool, slot_index, slot_limit)
+        }
+    }
+
+    machine write_one_tev_pipe(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        pool: @[|gx_tev|::GxTevPipeline; 16],
+        slot_index: u64,
+        slot_limit: u64
+    )
+        requires slot_index < slot_limit && slot_limit <= 16u64
+        terminates by slot_limit - slot_index
+        reaches none
+    {
+        let pipe: |gx_tev|::GxTevPipeline = pool[slot_index];
+        |binary_codec|::write_u8(cursor, output_buffer, pipe.num_stages);
+        write_u32_slice(cursor, output_buffer, @pipe.color_env[..]);
+        write_u32_slice(cursor, output_buffer, @pipe.alpha_env[..]);
+        write_u32_slice(cursor, output_buffer, @pipe.tref[..]);
+        write_u32_slice(cursor, output_buffer, @pipe.ksel[..]);
+        write_u32_slice(cursor, output_buffer, @pipe.ind_cmd[..]);
+        write_u32_slice(cursor, output_buffer, @pipe.ind_mtx[..]);
+        write_u32_slice(cursor, output_buffer, @pipe.ind_ss[..]);
+        |binary_codec|::write_u32_le(cursor, output_buffer, pipe.ind_iref);
+        write_u32_slice(cursor, output_buffer, @pipe.fog_params[..]);
+        write_i16_slice(cursor, output_buffer, @pipe.tev_regs_r[..]);
+        write_i16_slice(cursor, output_buffer, @pipe.tev_regs_g[..]);
+        write_i16_slice(cursor, output_buffer, @pipe.tev_regs_b[..]);
+        write_i16_slice(cursor, output_buffer, @pipe.tev_regs_a[..]);
+        write_u32_slice(cursor, output_buffer, @pipe.konst_regs[..]);
+        |binary_codec|::write_u32_le(cursor, output_buffer, pipe.const_fallback_rgbx);
+        |binary_codec|::write_bool8(cursor, output_buffer, pipe.has_konst_written);
+        |binary_codec|::write_u32_le(cursor, output_buffer, pipe.cmode0);
+        |binary_codec|::write_u32_le(cursor, output_buffer, pipe.pe_control);
+        |binary_codec|::write_u32_le(cursor, output_buffer, pipe.alpha_comp);
+        |binary_codec|::write_u32_le(cursor, output_buffer, pipe.su_scale_s);
+        |binary_codec|::write_u32_le(cursor, output_buffer, pipe.su_scale_t);
+        |binary_codec|::write_bool8(cursor, output_buffer, pipe.su_scale_valid);
+        write_texture_maps(cursor, output_buffer, @pipe.tex_maps, 0u64);
+        write_tev_pool(cursor, output_buffer, pool, slot_index + 1u64, slot_limit);
+    }
+
+    machine write_raster_ops(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        ops: @[|flipper_gx|::GxQueuedOp; 256],
+        op_index: u64,
+        op_limit: u64
+    )
+        requires op_index <= op_limit && op_limit <= 256u64
+        terminates by op_limit - op_index
+        reaches none
+    {
+        transition op_index < op_limit {
+            false -> {},
+            true -> write_one_op(cursor, output_buffer, ops, op_index, op_limit)
+        }
+    }
+
+    machine write_one_op(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output_buffer: @mutable [u8],
+        ops: @[|flipper_gx|::GxQueuedOp; 256],
+        op_index: u64,
+        op_limit: u64
+    )
+        requires op_index < op_limit && op_limit <= 256u64
+        terminates by op_limit - op_index
+        reaches none
+    {
+        let queued: |flipper_gx|::GxQueuedOp = ops[op_index];
+        |binary_codec|::write_u8(cursor, output_buffer, queued.op_kind);
+        |binary_codec|::write_u8(cursor, output_buffer, queued.tev_pipe_slot);
+        |binary_codec|::write_u8(cursor, output_buffer, queued.copy_tex_fmt);
+        |binary_codec|::write_bool8(cursor, output_buffer, queued.copy_is_z);
+        |binary_codec|::write_u16_le(cursor, output_buffer, queued.copy_src_x);
+        |binary_codec|::write_u16_le(cursor, output_buffer, queued.copy_src_y);
+        encode_gx_vertex(cursor, output_buffer, @queued.vertex_a);
+        encode_gx_vertex(cursor, output_buffer, @queued.vertex_b);
+        encode_gx_vertex(cursor, output_buffer, @queued.vertex_c);
+        |binary_codec|::write_u32_le(cursor, output_buffer, queued.zmode);
+        |binary_codec|::write_bool8(cursor, output_buffer, queued.clip_space);
+        |binary_codec|::write_u32_le(cursor, output_buffer, queued.clear_rgbx);
+        |binary_codec|::write_u32_le(cursor, output_buffer, queued.clear_z24);
+        |binary_codec|::write_bool8(cursor, output_buffer, queued.clear_efb);
+        |binary_codec|::write_bool8(cursor, output_buffer, queued.copy_to_xfb);
+        |binary_codec|::write_u32_le(cursor, output_buffer, queued.xfb_phys_addr);
+        |binary_codec|::write_u32_le(cursor, output_buffer, queued.copy_width);
+        |binary_codec|::write_u32_le(cursor, output_buffer, queued.copy_height);
+        |binary_codec|::write_u32_le(cursor, output_buffer, queued.xfb_stride_bytes);
+        |binary_codec|::write_u32_le(cursor, output_buffer, queued.copy_y_scale);
+        write_raster_ops(cursor, output_buffer, ops, op_index + 1u64, op_limit);
+    }
+}
+
+public machine decode_flipper_gx(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    gx: @mutable |flipper_gx|::FlipperGx,
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    // CP
+    gx.cp.status = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.cp.control = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.cp.token = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.cp.fifo_base = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.cp.fifo_end = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.cp.fifo_hi_wm = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.cp.fifo_lo_wm = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.cp.fifo_rw_dist = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.cp.fifo_write_ptr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.cp.fifo_read_ptr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.cp.fifo_bp = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable gx.cp.vcd_lo[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.cp.vcd_hi[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.cp.vat_a[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.cp.vat_b[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.cp.vat_c[..], guard);
+    gx.cp.vertex_stride_bytes = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let vtx_fmt_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    guard.valid = guard.valid && (vtx_fmt_tag <= 3u8);
+    gx.cp.vertex_format = match vtx_fmt_tag {
+        0u8 -> |gx_rasterizer|::GxVertexFormat::DirectS16Z16Rgba8,
+        1u8 -> |gx_rasterizer|::GxVertexFormat::DirectS16Z24Rgba8,
+        2u8 -> |gx_rasterizer|::GxVertexFormat::DirectF32ScreenRgba8,
+        _ -> |gx_rasterizer|::GxVertexFormat::DirectF32ClipRgba8
+    };
+
+    // CP Arrays
+    read_u32_slice(cursor, input_bytes, @mutable gx.cp_arrays.array_base[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.cp_arrays.array_stride[..], guard);
+    gx.cp_arrays.mat_index_a = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.cp_arrays.mat_index_b = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+
+    // XF + Lighting
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf.pos_matrices[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf.nrm_matrices[..], guard);
+    read_xf_lights(cursor, input_bytes, @mutable gx.xf.lighting.lights, guard, 0u64);
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf.lighting.amb_color[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf.lighting.mat_color[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf.lighting.color_ctrl[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf.lighting.alpha_ctrl[..], guard);
+    read_bool_slice(cursor, input_bytes, @mutable gx.xf.lighting.mat_written[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf.lighting.dual_tex_matrices[..], guard);
+    gx.xf.lighting.dual_tex_info0 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.xf.lighting.dual_tex_enabled = read_bool_strict(cursor, input_bytes, guard);
+    gx.xf.matrix_index_a = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.xf.matrix_index_b = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.xf.tex_mtx_info0 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf.viewport[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf.projection[..], guard);
+    gx.xf.proj_type = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.xf.chan0_amb_color = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.xf.chan0_mat_color = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.xf.chan0_color_ctrl = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.xf.chan0_alpha_ctrl = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.xf.chan0_mat_written = read_bool_strict(cursor, input_bytes, guard);
+    gx.xf.has_viewport = read_bool_strict(cursor, input_bytes, guard);
+    gx.xf.has_projection = read_bool_strict(cursor, input_bytes, guard);
+
+    // BP + Textures
+    read_u32_slice(cursor, input_bytes, @mutable gx.bp.regs[..], guard);
+    gx.bp.bp_mask = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_texture_maps(cursor, input_bytes, @mutable gx.bp.textures.maps, guard, 0u64);
+    gx.bp.textures.load_block_mem1 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.bp.textures.load_block_even = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.bp.textures.load_block_odd = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.bp.textures.load_tlut0_addr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable gx.bp.textures.tlut_tmem_tags[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.bp.textures.tlut_mem1_addrs[..], guard);
+    gx.bp.textures.tlut_next_slot = |binary_codec|::read_u8(cursor, input_bytes).value;
+    read_tmem_regions(cursor, input_bytes, @mutable gx.bp.textures.tmem_regions, guard, 0u64);
+    gx.bp.textures.tmem_region_count = |binary_codec|::read_u8(cursor, input_bytes).value;
+    gx.bp.textures.tmem_write_cursor = |binary_codec|::read_u8(cursor, input_bytes).value;
+    gx.bp.textures.tmem_alias_events = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable gx.bp.tev_color_env[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.bp.tev_alpha_env[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.bp.tev_regs[..], guard);
+    read_i16_slice(cursor, input_bytes, @mutable gx.bp.tev_regs_r[..], guard);
+    read_i16_slice(cursor, input_bytes, @mutable gx.bp.tev_regs_g[..], guard);
+    read_i16_slice(cursor, input_bytes, @mutable gx.bp.tev_regs_b[..], guard);
+    read_i16_slice(cursor, input_bytes, @mutable gx.bp.tev_regs_a[..], guard);
+    read_bool_slice(cursor, input_bytes, @mutable gx.bp.tev_reg_written[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.bp.konst_regs[..], guard);
+    gx.bp.has_konst_written = read_bool_strict(cursor, input_bytes, guard);
+    gx.bp.su_size0_written = read_bool_strict(cursor, input_bytes, guard);
+    gx.bp.tev_const_rgbx = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.bp.tev_generation = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+
+    // PE
+    gx.pe.zconf = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.alpha_conf = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.dst_alpha = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.alpha_mode = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.alpha_read = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.alpha_read_written = read_bool_strict(cursor, input_bytes, guard);
+    gx.pe.sr = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.token = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.bbox_left = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.bbox_right = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.bbox_top = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.pe.bbox_bottom = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+
+    // EFB Peek Cache
+    read_u32_slice(cursor, input_bytes, @mutable gx.efb_peek.tags[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.efb_peek.colors_rgbx[..], guard);
+    read_u32_slice(cursor, input_bytes, @mutable gx.efb_peek.depths_z24[..], guard);
+    gx.efb_peek.bg_color_rgbx = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.efb_peek.bg_depth_z24 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.efb_peek.bg_valid = read_bool_strict(cursor, input_bytes, guard);
+    gx.efb_peek.live_width = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.efb_peek.live_height = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.efb_peek.peek_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.efb_peek.poke_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+
+    // XF mirror & Active TEV Pipeline Pool
+    read_u32_slice(cursor, input_bytes, @mutable gx.xf_regs[..], guard);
+    let tev_count_u8: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    let tev_count: u64 = tev_count_u8 as u64;
+    guard.valid = guard.valid && (tev_count <= 16u64);
+    gx.tev_pipe_count = tev_count_u8;
+    gx.tev_pipe_last_gen = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let safe_tev_count: u64 = match tev_count <= 16u64 {
+        true -> tev_count,
+        false -> 0u64
+    };
+    read_tev_pool(cursor, input_bytes, @mutable gx.tev_pipe_pool, guard, 0u64, safe_tev_count);
+
+    // Gather Pipe & Parser State
+    let gp_ok: bool8 = |binary_codec|::read_bytes(cursor, input_bytes, @mutable gx.gather_pipe_buf[..]);
+    guard.valid = guard.valid && gp_ok;
+    gx.gather_pipe_len = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.gather_pipe_bursts_flushed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.gather_pipe_enabled = read_bool_strict(cursor, input_bytes, guard);
+    let parser_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    guard.valid = guard.valid && (parser_tag <= 6u8);
+    gx.parser_phase = match parser_tag {
+        0u8 -> |flipper_gx|::GxParserPhase::ExpectOpcode,
+        1u8 -> |flipper_gx|::GxParserPhase::CollectPayload,
+        2u8 -> |flipper_gx|::GxParserPhase::CollectXfHeader,
+        3u8 -> |flipper_gx|::GxParserPhase::CollectXfWords,
+        4u8 -> |flipper_gx|::GxParserPhase::CollectDrawCount,
+        5u8 -> |flipper_gx|::GxParserPhase::CollectDrawVertices,
+        _ -> |flipper_gx|::GxParserPhase::Desynced
+    };
+    gx.current_opcode = |binary_codec|::read_u8(cursor, input_bytes).value;
+    let pay_ok: bool8 = |binary_codec|::read_bytes(cursor, input_bytes, @mutable gx.payload_buf[..]);
+    guard.valid = guard.valid && pay_ok;
+    gx.payload_collected = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.payload_needed = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.xf_base_addr = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    gx.xf_words_remaining = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.draw_vertices_remaining = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.draw_bytes_remaining = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    let vtx_ok: bool8 = |binary_codec|::read_bytes(cursor, input_bytes, @mutable gx.draw_vertex_buf[..]);
+    guard.valid = guard.valid && vtx_ok;
+    gx.draw_vertex_byte_pos = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.draw_prim_base = |binary_codec|::read_u8(cursor, input_bytes).value;
+    gx.draw_vat_index = |binary_codec|::read_u8(cursor, input_bytes).value;
+    gx.draw_prim_vertices[0u64] = decode_gx_vertex(cursor, input_bytes, guard);
+    gx.draw_prim_vertices[1u64] = decode_gx_vertex(cursor, input_bytes, guard);
+    gx.draw_prim_vertices[2u64] = decode_gx_vertex(cursor, input_bytes, guard);
+    gx.draw_prim_vertices[3u64] = decode_gx_vertex(cursor, input_bytes, guard);
+    gx.draw_prim_vertex_count = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.draw_strip_flip = read_bool_strict(cursor, input_bytes, guard);
+    gx.pending_dl_valid = read_bool_strict(cursor, input_bytes, guard);
+    gx.pending_dl_addr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.pending_dl_size = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.display_lists_executed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+
+    // Active Raster Queue
+    let op_count: u64 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    guard.valid = guard.valid && (op_count <= 256u64);
+    gx.raster_op_count = op_count;
+    let safe_op_count: u64 = match op_count <= 256u64 {
+        true -> op_count,
+        false -> 0u64
+    };
+    read_raster_ops(cursor, input_bytes, @mutable gx.raster_ops, guard, 0u64, safe_op_count);
+
+    // Counters & Desync State
+    gx.raster_ops_dropped = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.triangles_queued = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.efb_copies_queued = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.efb_clears_queued = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.xfb_copies_completed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.tex_copies_completed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.last_xfb_copy_addr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.last_xfb_copy_width = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.last_xfb_copy_height = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.draw_active_stride = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    gx.commands_executed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.draw_calls_executed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.vertices_submitted = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.bytes_ingested = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.cp_write_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.pe_write_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.illegal_command_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    gx.fifo_desync_detected = read_bool_strict(cursor, input_bytes, guard);
+    gx.desync_fault_pending = read_bool_strict(cursor, input_bytes, guard);
+    gx.last_bad_opcode = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    guard.valid = guard.valid && (!cursor.overflowed);
+
+    machine read_xf_lights(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        lights: @mutable [|gx_xf_light|::GxXfLightEntry; 8],
+        guard: @mutable DecodeGuard,
+        light_index: u64
+    )
+        requires light_index <= 8u64
+        terminates by 8u64 - light_index
+        reaches none
+    {
+        transition light_index < 8u64 {
+            false -> {},
+            true -> read_one_light(cursor, input_bytes, lights, guard, light_index)
+        }
+    }
+
+    machine read_one_light(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        lights: @mutable [|gx_xf_light|::GxXfLightEntry; 8],
+        guard: @mutable DecodeGuard,
+        light_index: u64
+    )
+        requires light_index < 8u64
+        terminates by 8u64 - light_index
+        reaches none
+    {
+        lights[light_index] = |gx_xf_light|::GxXfLightEntry {
+            color_rgba: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            cos_a0: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            cos_a1: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            cos_a2: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            dist_k0: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            dist_k1: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            dist_k2: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            pos_x: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            pos_y: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            pos_z: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            dir_x: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            dir_y: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            dir_z: |binary_codec|::read_u32_le(cursor, input_bytes).value
+        };
+        read_xf_lights(cursor, input_bytes, lights, guard, light_index + 1u64);
+    }
+
+    machine read_texture_maps(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        maps: @mutable [|gx_textures|::GxTextureMap; 8],
+        guard: @mutable DecodeGuard,
+        map_index: u64
+    )
+        requires map_index <= 8u64
+        terminates by 8u64 - map_index
+        reaches none
+    {
+        transition map_index < 8u64 {
+            false -> {},
+            true -> read_one_map(cursor, input_bytes, maps, guard, map_index)
+        }
+    }
+
+    machine read_one_map(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        maps: @mutable [|gx_textures|::GxTextureMap; 8],
+        guard: @mutable DecodeGuard,
+        map_index: u64
+    )
+        requires map_index < 8u64
+        terminates by 8u64 - map_index
+        reaches none
+    {
+        maps[map_index] = decode_gx_texture_map(cursor, input_bytes, guard);
+        read_texture_maps(cursor, input_bytes, maps, guard, map_index + 1u64);
+    }
+
+    machine read_tmem_regions(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        regions: @mutable [|gx_textures|::GxTmemRegion; 16],
+        guard: @mutable DecodeGuard,
+        region_index: u64
+    )
+        requires region_index <= 16u64
+        terminates by 16u64 - region_index
+        reaches none
+    {
+        transition region_index < 16u64 {
+            false -> {},
+            true -> read_one_tmem(cursor, input_bytes, regions, guard, region_index)
+        }
+    }
+
+    machine read_one_tmem(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        regions: @mutable [|gx_textures|::GxTmemRegion; 16],
+        guard: @mutable DecodeGuard,
+        region_index: u64
+    )
+        requires region_index < 16u64
+        terminates by 16u64 - region_index
+        reaches none
+    {
+        let tmem_start: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let tmem_end: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let mem1_addr: u32 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        let is_tlut: bool8 = read_bool_strict(cursor, input_bytes, guard);
+        regions[region_index] = |gx_textures|::GxTmemRegion {
+            tmem_start: tmem_start,
+            tmem_end: tmem_end,
+            mem1_addr: mem1_addr,
+            is_tlut: is_tlut
+        };
+        read_tmem_regions(cursor, input_bytes, regions, guard, region_index + 1u64);
+    }
+
+    machine read_tev_pool(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        pool: @mutable [|gx_tev|::GxTevPipeline; 16],
+        guard: @mutable DecodeGuard,
+        slot_index: u64,
+        slot_limit: u64
+    )
+        requires slot_index <= slot_limit && slot_limit <= 16u64
+        terminates by slot_limit - slot_index
+        reaches none
+    {
+        transition slot_index < slot_limit {
+            false -> {},
+            true -> read_one_tev_pipe(cursor, input_bytes, pool, guard, slot_index, slot_limit)
+        }
+    }
+
+    machine read_one_tev_pipe(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        pool: @mutable [|gx_tev|::GxTevPipeline; 16],
+        guard: @mutable DecodeGuard,
+        slot_index: u64,
+        slot_limit: u64
+    )
+        requires slot_index < slot_limit && slot_limit <= 16u64
+        terminates by slot_limit - slot_index
+        reaches none
+    {
+        pool[slot_index].num_stages = |binary_codec|::read_u8(cursor, input_bytes).value;
+        read_u32_slice(cursor, input_bytes, @mutable pool[slot_index].color_env[..], guard);
+        read_u32_slice(cursor, input_bytes, @mutable pool[slot_index].alpha_env[..], guard);
+        read_u32_slice(cursor, input_bytes, @mutable pool[slot_index].tref[..], guard);
+        read_u32_slice(cursor, input_bytes, @mutable pool[slot_index].ksel[..], guard);
+        read_u32_slice(cursor, input_bytes, @mutable pool[slot_index].ind_cmd[..], guard);
+        read_u32_slice(cursor, input_bytes, @mutable pool[slot_index].ind_mtx[..], guard);
+        read_u32_slice(cursor, input_bytes, @mutable pool[slot_index].ind_ss[..], guard);
+        pool[slot_index].ind_iref = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        read_u32_slice(cursor, input_bytes, @mutable pool[slot_index].fog_params[..], guard);
+        read_i16_slice(cursor, input_bytes, @mutable pool[slot_index].tev_regs_r[..], guard);
+        read_i16_slice(cursor, input_bytes, @mutable pool[slot_index].tev_regs_g[..], guard);
+        read_i16_slice(cursor, input_bytes, @mutable pool[slot_index].tev_regs_b[..], guard);
+        read_i16_slice(cursor, input_bytes, @mutable pool[slot_index].tev_regs_a[..], guard);
+        read_u32_slice(cursor, input_bytes, @mutable pool[slot_index].konst_regs[..], guard);
+        pool[slot_index].const_fallback_rgbx = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        pool[slot_index].has_konst_written = read_bool_strict(cursor, input_bytes, guard);
+        pool[slot_index].cmode0 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        pool[slot_index].pe_control = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        pool[slot_index].alpha_comp = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        pool[slot_index].su_scale_s = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        pool[slot_index].su_scale_t = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+        pool[slot_index].su_scale_valid = read_bool_strict(cursor, input_bytes, guard);
+        read_texture_maps(cursor, input_bytes, @mutable pool[slot_index].tex_maps, guard, 0u64);
+        read_tev_pool(cursor, input_bytes, pool, guard, slot_index + 1u64, slot_limit);
+    }
+
+    machine read_raster_ops(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        ops: @mutable [|flipper_gx|::GxQueuedOp; 256],
+        guard: @mutable DecodeGuard,
+        op_index: u64,
+        op_limit: u64
+    )
+        requires op_index <= op_limit && op_limit <= 256u64
+        terminates by op_limit - op_index
+        reaches none
+    {
+        transition op_index < op_limit {
+            false -> {},
+            true -> read_one_op(cursor, input_bytes, ops, guard, op_index, op_limit)
+        }
+    }
+
+    machine read_one_op(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input_bytes: @[u8],
+        ops: @mutable [|flipper_gx|::GxQueuedOp; 256],
+        guard: @mutable DecodeGuard,
+        op_index: u64,
+        op_limit: u64
+    )
+        requires op_index < op_limit && op_limit <= 256u64
+        terminates by op_limit - op_index
+        reaches none
+    {
+        ops[op_index] = |flipper_gx|::GxQueuedOp {
+            op_kind: |binary_codec|::read_u8(cursor, input_bytes).value,
+            tev_pipe_slot: |binary_codec|::read_u8(cursor, input_bytes).value,
+            copy_tex_fmt: |binary_codec|::read_u8(cursor, input_bytes).value,
+            copy_is_z: read_bool_strict(cursor, input_bytes, guard),
+            copy_src_x: |binary_codec|::read_u16_le(cursor, input_bytes).value,
+            copy_src_y: |binary_codec|::read_u16_le(cursor, input_bytes).value,
+            vertex_a: decode_gx_vertex(cursor, input_bytes, guard),
+            vertex_b: decode_gx_vertex(cursor, input_bytes, guard),
+            vertex_c: decode_gx_vertex(cursor, input_bytes, guard),
+            zmode: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            clip_space: read_bool_strict(cursor, input_bytes, guard),
+            clear_rgbx: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            clear_z24: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            clear_efb: read_bool_strict(cursor, input_bytes, guard),
+            copy_to_xfb: read_bool_strict(cursor, input_bytes, guard),
+            xfb_phys_addr: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            copy_width: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            copy_height: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            xfb_stride_bytes: |binary_codec|::read_u32_le(cursor, input_bytes).value,
+            copy_y_scale: |binary_codec|::read_u32_le(cursor, input_bytes).value
+        };
+        read_raster_ops(cursor, input_bytes, ops, guard, op_index + 1u64, op_limit);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Macronix 16-Bit DSP (`DspState` + `DspCoreRegs` + RLE IRAM/DRAM)
+// ---------------------------------------------------------------------------
+
+machine encode_u16_array_rle(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    words: @[u16; 4096]
+)
+    reaches none
+{
+    mutable raw_bytes: [u8; 8192];
+    pack_words(words, @mutable raw_bytes, 0u64);
+    _ = encode_rle_bytes(@raw_bytes[..], cursor, output_buffer);
+
+    machine pack_words(
+        words: @[u16; 4096],
+        raw_bytes: @mutable [u8; 8192],
+        word_index: u64
+    )
+        requires word_index <= 4096u64
+        terminates by 4096u64 - word_index
+        reaches none
+    {
+        transition word_index < 4096u64 {
+            false -> {},
+            true -> pack_one(words, raw_bytes, word_index)
+        }
+    }
+
+    machine pack_one(
+        words: @[u16; 4096],
+        raw_bytes: @mutable [u8; 8192],
+        word_index: u64
+    )
+        requires word_index < 4096u64
+        terminates by 4096u64 - word_index
+        reaches none
+    {
+        let word_value: u16 = words[word_index];
+        let byte_offset: u64 = word_index *% 2u64;
+        raw_bytes[byte_offset] = (word_value & 0xFFu16) as u8;
+        raw_bytes[byte_offset + 1u64] = ((word_value >> 8u16) & 0xFFu16) as u8;
+        pack_words(words, raw_bytes, word_index + 1u64);
+    }
+}
+
+machine decode_u16_array_rle(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    words: @mutable [u16; 4096],
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    mutable raw_bytes: [u8; 8192];
+    let ok: bool8 = decode_rle_bytes(input_bytes, cursor, @mutable raw_bytes[..]);
+    guard.valid = guard.valid && ok;
+    unpack_words(@raw_bytes, words, 0u64);
+
+    machine unpack_words(
+        raw_bytes: @[u8; 8192],
+        words: @mutable [u16; 4096],
+        word_index: u64
+    )
+        requires word_index <= 4096u64
+        terminates by 4096u64 - word_index
+        reaches none
+    {
+        transition word_index < 4096u64 {
+            false -> {},
+            true -> unpack_one(raw_bytes, words, word_index)
+        }
+    }
+
+    machine unpack_one(
+        raw_bytes: @[u8; 8192],
+        words: @mutable [u16; 4096],
+        word_index: u64
+    )
+        requires word_index < 4096u64
+        terminates by 4096u64 - word_index
+        reaches none
+    {
+        let byte_offset: u64 = word_index *% 2u64;
+        words[word_index] = (raw_bytes[byte_offset] as u16) | ((raw_bytes[byte_offset + 1u64] as u16) <<% 8u16);
+        unpack_words(raw_bytes, words, word_index + 1u64);
+    }
+}
+
+machine ucode_kind_to_u8(
+    kind: |dsp|::DspUcodeKind
+) -> u8
+    reaches none
+{
+    transition kind {
+        |dsp|::DspUcodeKind::Rom -> 0u8,
+        |dsp|::DspUcodeKind::ZeldaDefault -> 1u8,
+        |dsp|::DspUcodeKind::ZeldaLight -> 2u8,
+        |dsp|::DspUcodeKind::Ax -> 3u8,
+        |dsp|::DspUcodeKind::Card -> 4u8,
+        |dsp|::DspUcodeKind::Gba -> 5u8
+    }
+}
+
+machine ucode_kind_from_u8(
+    tag: u8,
+    guard: @mutable DecodeGuard
+) -> |dsp|::DspUcodeKind
+    reaches none
+{
+    guard.valid = guard.valid && (tag <= 5u8);
+    transition tag {
+        0u8 -> |dsp|::DspUcodeKind::Rom,
+        1u8 -> |dsp|::DspUcodeKind::ZeldaDefault,
+        2u8 -> |dsp|::DspUcodeKind::ZeldaLight,
+        3u8 -> |dsp|::DspUcodeKind::Ax,
+        4u8 -> |dsp|::DspUcodeKind::Card,
+        _ -> |dsp|::DspUcodeKind::Gba
+    }
+}
+
+public machine encode_dsp_state(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output_buffer: @mutable [u8],
+    dsp_state: @|dsp|::DspState
+)
+    reaches none
+{
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.cpu_to_dsp_mail);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.cpu_to_dsp_pending);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.dsp_to_cpu_mail);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.dsp_to_cpu_pending);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.dsp_to_cpu_queued_mail);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.dsp_to_cpu_queued_valid);
+    write_u32_slice(cursor, output_buffer, @dsp_state.mail_queue[..]);
+    write_bool_slice(cursor, output_buffer, @dsp_state.mail_queue_irq[..]);
+    |binary_codec|::write_u8(cursor, output_buffer, dsp_state.mail_queue_head);
+    |binary_codec|::write_u8(cursor, output_buffer, dsp_state.mail_queue_count);
+    |binary_codec|::write_u8(cursor, output_buffer, ucode_kind_to_u8(dsp_state.ucode_kind));
+    |binary_codec|::write_u8(cursor, output_buffer, ucode_kind_to_u8(dsp_state.prev_ucode_kind));
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.active_ucode_crc);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.prev_ucode_crc);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.rom_next_param);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.boot_iram_addr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.boot_iram_len);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.boot_dmem_len);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.boot_imem_addr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.boot_start_pc);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.upload_setup_active);
+    |binary_codec|::write_u8(cursor, output_buffer, dsp_state.upload_step);
+    let mail_state_tag: u8 = match dsp_state.mail_state {
+        |dsp|::DspMailState::Waiting -> 0u8,
+        |dsp|::DspMailState::WritingCmd -> 1u8,
+        |dsp|::DspMailState::Rendering -> 2u8,
+        |dsp|::DspMailState::Halted -> 3u8,
+        |dsp|::DspMailState::AxWaitCmdAddr -> 4u8,
+        |dsp|::DspMailState::AxWaitNextTask -> 5u8
+    };
+    |binary_codec|::write_u8(cursor, output_buffer, mail_state_tag);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.zelda_sync_per_frame);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.zelda_sync_second_half);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.zelda_expected_words);
+    |binary_codec|::write_u8(cursor, output_buffer, dsp_state.zelda_cmd_word_index);
+    write_u32_slice(cursor, output_buffer, @dsp_state.zelda_cmd_words[..]);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.zelda_voices_per_frame);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.zelda_req_frames);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.zelda_curr_frame);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.zelda_rendering_active);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.zelda_cmd_ack_count);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.ax_cmdlist_size);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.ax_yield_count);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.csr);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.ar_size);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.ar_mode);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.ar_refresh);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.ar_dma_mmaddr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.ar_dma_araddr);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.ar_dma_cnt);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.ar_dma_pending);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.ar_dma_completed_count);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.audio_dma_start);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.audio_dma_control_len);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.audio_dma_blocks_left);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.audio_dma_cycle_accum);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.audio_dma_irq_count);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.boot_handshake_completed);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.boot_handshake_count);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.write_count);
+
+    // DSP LLE Core
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.core.pc);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.core.sr);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.core.config);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.core.ac0);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.core.ac1);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.core.prod);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.core.ax0);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.core.ax1);
+    write_u16_slice(cursor, output_buffer, @dsp_state.core.ar[..]);
+    write_u16_slice(cursor, output_buffer, @dsp_state.core.ix[..]);
+    write_u16_slice(cursor, output_buffer, @dsp_state.core.wr[..]);
+    write_u16_slice(cursor, output_buffer, @dsp_state.core.st[..]);
+    |binary_codec|::write_u8(cursor, output_buffer, dsp_state.core.st_depth);
+    write_u16_slice(cursor, output_buffer, @dsp_state.core.st0[..]);
+    write_u16_slice(cursor, output_buffer, @dsp_state.core.st1[..]);
+    write_u16_slice(cursor, output_buffer, @dsp_state.core.st2[..]);
+    write_u16_slice(cursor, output_buffer, @dsp_state.core.st3[..]);
+    |binary_codec|::write_u8(cursor, output_buffer, dsp_state.core.st0_depth);
+    |binary_codec|::write_u8(cursor, output_buffer, dsp_state.core.st1_depth);
+    |binary_codec|::write_u8(cursor, output_buffer, dsp_state.core.st2_depth);
+    |binary_codec|::write_u8(cursor, output_buffer, dsp_state.core.st3_depth);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.core.ac_fmt);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.core.acsa);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.core.acea);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.core.acca);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.core.ac_pred_scale);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.core.ac_yn1);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.core.ac_yn2);
+    |binary_codec|::write_u16_le(cursor, output_buffer, dsp_state.core.ac_dat);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.core.dsp_mail_out);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.core.dsp_mail_out_valid);
+    |binary_codec|::write_u32_le(cursor, output_buffer, dsp_state.core.cpu_mail_in);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.core.cpu_mail_in_valid);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.core.iram_loaded);
+    |binary_codec|::write_bool8(cursor, output_buffer, dsp_state.core.halted);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.core.cycles_executed);
+    |binary_codec|::write_u64_le(cursor, output_buffer, dsp_state.core.instructions_executed);
+    encode_u16_array_rle(cursor, output_buffer, @dsp_state.core.iram);
+    encode_u16_array_rle(cursor, output_buffer, @dsp_state.core.dram);
+}
+
+public machine decode_dsp_state(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input_bytes: @[u8],
+    dsp_state: @mutable |dsp|::DspState,
+    guard: @mutable DecodeGuard
+)
+    reaches none
+{
+    dsp_state.cpu_to_dsp_mail = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.cpu_to_dsp_pending = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.dsp_to_cpu_mail = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.dsp_to_cpu_pending = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.dsp_to_cpu_queued_mail = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.dsp_to_cpu_queued_valid = read_bool_strict(cursor, input_bytes, guard);
+    read_u32_slice(cursor, input_bytes, @mutable dsp_state.mail_queue[..], guard);
+    read_bool_slice(cursor, input_bytes, @mutable dsp_state.mail_queue_irq[..], guard);
+    dsp_state.mail_queue_head = |binary_codec|::read_u8(cursor, input_bytes).value;
+    dsp_state.mail_queue_count = |binary_codec|::read_u8(cursor, input_bytes).value;
+    dsp_state.ucode_kind = ucode_kind_from_u8(|binary_codec|::read_u8(cursor, input_bytes).value, guard);
+    dsp_state.prev_ucode_kind = ucode_kind_from_u8(|binary_codec|::read_u8(cursor, input_bytes).value, guard);
+    dsp_state.active_ucode_crc = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.prev_ucode_crc = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.rom_next_param = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.boot_iram_addr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.boot_iram_len = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.boot_dmem_len = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.boot_imem_addr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.boot_start_pc = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.upload_setup_active = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.upload_step = |binary_codec|::read_u8(cursor, input_bytes).value;
+    let mail_state_tag: u8 = |binary_codec|::read_u8(cursor, input_bytes).value;
+    guard.valid = guard.valid && (mail_state_tag <= 5u8);
+    dsp_state.mail_state = match mail_state_tag {
+        0u8 -> |dsp|::DspMailState::Waiting,
+        1u8 -> |dsp|::DspMailState::WritingCmd,
+        2u8 -> |dsp|::DspMailState::Rendering,
+        3u8 -> |dsp|::DspMailState::Halted,
+        4u8 -> |dsp|::DspMailState::AxWaitCmdAddr,
+        _ -> |dsp|::DspMailState::AxWaitNextTask
+    };
+    dsp_state.zelda_sync_per_frame = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.zelda_sync_second_half = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.zelda_expected_words = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.zelda_cmd_word_index = |binary_codec|::read_u8(cursor, input_bytes).value;
+    read_u32_slice(cursor, input_bytes, @mutable dsp_state.zelda_cmd_words[..], guard);
+    dsp_state.zelda_voices_per_frame = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.zelda_req_frames = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.zelda_curr_frame = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.zelda_rendering_active = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.zelda_cmd_ack_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    dsp_state.ax_cmdlist_size = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.ax_yield_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    dsp_state.csr = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.ar_size = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.ar_mode = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.ar_refresh = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.ar_dma_mmaddr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.ar_dma_araddr = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.ar_dma_cnt = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.ar_dma_pending = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.ar_dma_completed_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    dsp_state.audio_dma_start = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.audio_dma_control_len = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.audio_dma_blocks_left = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.audio_dma_cycle_accum = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.audio_dma_irq_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    dsp_state.boot_handshake_completed = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.boot_handshake_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    dsp_state.write_count = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+
+    // DSP LLE Core
+    dsp_state.core.pc = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.core.sr = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.core.config = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.core.ac0 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    dsp_state.core.ac1 = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    dsp_state.core.prod = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    dsp_state.core.ax0 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.core.ax1 = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    read_u16_slice(cursor, input_bytes, @mutable dsp_state.core.ar[..], guard);
+    read_u16_slice(cursor, input_bytes, @mutable dsp_state.core.ix[..], guard);
+    read_u16_slice(cursor, input_bytes, @mutable dsp_state.core.wr[..], guard);
+    read_u16_slice(cursor, input_bytes, @mutable dsp_state.core.st[..], guard);
+    dsp_state.core.st_depth = |binary_codec|::read_u8(cursor, input_bytes).value;
+    read_u16_slice(cursor, input_bytes, @mutable dsp_state.core.st0[..], guard);
+    read_u16_slice(cursor, input_bytes, @mutable dsp_state.core.st1[..], guard);
+    read_u16_slice(cursor, input_bytes, @mutable dsp_state.core.st2[..], guard);
+    read_u16_slice(cursor, input_bytes, @mutable dsp_state.core.st3[..], guard);
+    dsp_state.core.st0_depth = |binary_codec|::read_u8(cursor, input_bytes).value;
+    dsp_state.core.st1_depth = |binary_codec|::read_u8(cursor, input_bytes).value;
+    dsp_state.core.st2_depth = |binary_codec|::read_u8(cursor, input_bytes).value;
+    dsp_state.core.st3_depth = |binary_codec|::read_u8(cursor, input_bytes).value;
+    dsp_state.core.ac_fmt = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.core.acsa = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.core.acea = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.core.acca = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.core.ac_pred_scale = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.core.ac_yn1 = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.core.ac_yn2 = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.core.ac_dat = |binary_codec|::read_u16_le(cursor, input_bytes).value;
+    dsp_state.core.dsp_mail_out = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.core.dsp_mail_out_valid = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.core.cpu_mail_in = |binary_codec|::read_u32_le(cursor, input_bytes).value;
+    dsp_state.core.cpu_mail_in_valid = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.core.iram_loaded = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.core.halted = read_bool_strict(cursor, input_bytes, guard);
+    dsp_state.core.cycles_executed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    dsp_state.core.instructions_executed = |binary_codec|::read_u64_le(cursor, input_bytes).value;
+    decode_u16_array_rle(cursor, input_bytes, @mutable dsp_state.core.iram, guard);
+    decode_u16_array_rle(cursor, input_bytes, @mutable dsp_state.core.dram, guard);
+    guard.valid = guard.valid && (!cursor.overflowed);
+}

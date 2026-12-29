@@ -1,0 +1,1005 @@
+// Dual-View Hollywood Physical Memory Bus for Nintendo Wii.
+//
+// Exposes two distinct static `HardwareBus<WiiMemoryView<'bus>>` conformances over
+// the same underlying Hollywood SoC, IPC mailbox, NAND controller, Micro-TLBs, and
+// caller-owned RAM/ROM byte slices:
+//
+//   - `BroadwayBus<'bus>`: PowerPC 750CL physical view
+//       * MEM1 (0x0000_0000, up to 24 MiB)
+//       * MEM2 (0x1000_0000, up to 64 MiB)
+//       * Hollywood IPC (0x0D00_0000..0x0D00_000F)
+//       * Hollywood MMIO (0x0D80_0000) & peripherals (0x0D01..0x0D07) gated by HW_AHBPROT
+//
+//   - `StarletBus<'bus>`: ARM926EJ-S physical view (Wii BE-32 word order matching Broadway)
+//       * MEM1 (0x0000_0000) and MEM2 (0x1000_0000)
+//       * Starlet Internal SRAM (0x0D40_0000 and 0xFFF0_0000 high mirror)
+//       * Boot0 ROM (0xFFFF_0000 while HW_BOOT0 enabled; switches to SRAM high vectors once disabled)
+//       * Full privileged Hollywood MMIO (0x0D80_0000), IPC (0x0D00/0x0D80), NAND (0x0D01/0x0D81),
+//         AES, SHA, OHCI0/1, SD0.
+
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/micro_tlb.omg;
+use {silicon_memory}/flash_nand.omg;
+use {silicon_memory}/ram_bank.omg;
+use hollywood/hollywood.omg;
+use hollywood/ipc.omg;
+
+public const WII_TLB_ENTRIES: u64 = 64u64;
+
+public const MEM1_PHYSICAL_BASE: u32 = 0x0000_0000u32;
+public const MEM1_WINDOW_END: u32 = 0x0180_0000u32;
+
+public const MEM2_PHYSICAL_BASE: u32 = 0x1000_0000u32;
+public const MEM2_WINDOW_END: u32 = 0x1400_0000u32;
+
+public const STARLET_SRAM_BASE: u32 = 0x0D40_0000u32;
+public const STARLET_SRAM_END: u32 = 0x0D41_8000u32;
+
+public const STARLET_SRAM_HIGH_BASE: u32 = 0xFFF0_0000u32;
+public const STARLET_SRAM_HIGH_END: u32 = 0xFFF1_8000u32;
+
+public const STARLET_BOOT0_BASE: u32 = 0xFFFF_0000u32;
+public const STARLET_BOOT0_END: u32 = 0xFFFF_1000u32;
+
+const BACKING_REGION_MEM1: u32 = 1u32;
+const BACKING_REGION_MEM2: u32 = 2u32;
+const BACKING_REGION_SRAM: u32 = 3u32;
+const BACKING_REGION_BOOT0: u32 = 4u32;
+
+const TLB_PERM_RWX_ALL: u8 = |micro_tlb|::TLB_PERM_READ | |micro_tlb|::TLB_PERM_WRITE | |micro_tlb|::TLB_PERM_EXEC | |micro_tlb|::TLB_PERM_SUPERVISOR;
+const TLB_PERM_RX_ROM: u8 = |micro_tlb|::TLB_PERM_READ | |micro_tlb|::TLB_PERM_EXEC | |micro_tlb|::TLB_PERM_SUPERVISOR;
+
+public data WiiMemoryView<'bus> {
+    hollywood: @'bus mutable |hollywood|::HollywoodState;
+    ipc: @'bus mutable |ipc|::HollywoodIpc;
+    nand: @'bus mutable |flash_nand|::NandChipState;
+    broadway_tlb: @'bus mutable |micro_tlb|::MicroTlb<WII_TLB_ENTRIES>;
+    starlet_tlb: @'bus mutable |micro_tlb|::MicroTlb<WII_TLB_ENTRIES>;
+    mem1: @'bus mutable [u8];
+    mem2: @'bus mutable [u8];
+    sram: @'bus mutable [u8];
+    boot0: @'bus [u8];
+}
+
+machine unmapped_read_fault(
+    kind: |bus|::BusAccessKind
+) -> |bus|::BusReadResult
+    reaches none
+{
+    let fault_kind: |fault|::HardwareFaultKind = match kind {
+        |bus|::BusAccessKind::InstructionFetch -> |fault|::HardwareFaultKind::UnmappedInstructionFetch,
+        |bus|::BusAccessKind::DataRead -> |fault|::HardwareFaultKind::UnmappedRead,
+        |bus|::BusAccessKind::DataWrite -> |fault|::HardwareFaultKind::UnmappedRead,
+        |bus|::BusAccessKind::DmaRead -> |fault|::HardwareFaultKind::UnmappedRead,
+        |bus|::BusAccessKind::DmaWrite -> |fault|::HardwareFaultKind::UnmappedRead
+    };
+    |bus|::fault_read(fault_kind, 0xDEAD_BEEFu32, 1u32)
+}
+
+machine read_be_slice(
+    ram: @[u8],
+    offset: u64,
+    width: |bus|::BusWidth,
+    kind: |bus|::BusAccessKind,
+    wait_cycles: u32
+) -> |bus|::BusReadResult
+    reaches none
+{
+    transition width {
+        |bus|::BusWidth::Byte8 -> read_byte(ram, offset, kind, wait_cycles),
+        |bus|::BusWidth::Halfword16 -> read_half(ram, offset, kind, wait_cycles),
+        |bus|::BusWidth::Word32 -> read_word(ram, offset, kind, wait_cycles),
+        |bus|::BusWidth::Doubleword64 -> read_word(ram, offset, kind, wait_cycles)
+    }
+
+    machine read_byte(
+        ram: @[u8],
+        offset: u64,
+        kind: |bus|::BusAccessKind,
+        wait_cycles: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let byte_res: |ram_bank|::RamReadU8Result = |ram_bank|::try_read_u8(ram, offset);
+        transition byte_res {
+            |ram_bank|::RamReadU8Result::Value { byte } -> |bus|::ok_read(byte as u32, wait_cycles),
+            |ram_bank|::RamReadU8Result::OutOfBounds -> unmapped_read_fault(kind)
+        }
+    }
+
+    machine read_half(
+        ram: @[u8],
+        offset: u64,
+        kind: |bus|::BusAccessKind,
+        wait_cycles: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let half_res: |ram_bank|::RamReadU16Result = |ram_bank|::read_u16_be_aligned(ram, offset);
+        transition half_res {
+            |ram_bank|::RamReadU16Result::Value { halfword } -> |bus|::ok_read(halfword as u32, wait_cycles),
+            |ram_bank|::RamReadU16Result::OutOfBounds -> unmapped_read_fault(kind)
+        }
+    }
+
+    machine read_word(
+        ram: @[u8],
+        offset: u64,
+        kind: |bus|::BusAccessKind,
+        wait_cycles: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let word_res: |ram_bank|::RamReadU32Result = |ram_bank|::read_u32_be_aligned(ram, offset);
+        transition word_res {
+            |ram_bank|::RamReadU32Result::Value { word } -> |bus|::ok_read(word, wait_cycles),
+            |ram_bank|::RamReadU32Result::OutOfBounds -> unmapped_read_fault(kind)
+        }
+    }
+}
+
+machine write_be_slice(
+    ram: @mutable [u8],
+    offset: u64,
+    width: |bus|::BusWidth,
+    value: u32,
+    wait_cycles: u32
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    transition width {
+        |bus|::BusWidth::Byte8 -> write_byte(ram, offset, value, wait_cycles),
+        |bus|::BusWidth::Halfword16 -> write_half(ram, offset, value, wait_cycles),
+        |bus|::BusWidth::Word32 -> write_word(ram, offset, value, wait_cycles),
+        |bus|::BusWidth::Doubleword64 -> write_word(ram, offset, value, wait_cycles)
+    }
+
+    machine write_byte(
+        ram: @mutable [u8],
+        offset: u64,
+        value: u32,
+        wait_cycles: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let wrote: bool8 = |ram_bank|::try_write_u8(ram, offset, (value & 0xFFu32) as u8);
+        transition wrote {
+            true -> |bus|::ok_write(wait_cycles),
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+        }
+    }
+
+    machine write_half(
+        ram: @mutable [u8],
+        offset: u64,
+        value: u32,
+        wait_cycles: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let aligned_offset: u64 = |ram_bank|::align_down_halfword(offset);
+        transition (ram.length >= 2u64) && (aligned_offset <= (ram.length - 2u64)) {
+            true -> store_half(ram, aligned_offset, (value & 0xFFFFu32) as u16, wait_cycles),
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+        }
+
+        machine store_half(
+            ram: @mutable [u8],
+            aligned_offset: u64,
+            halfword: u16,
+            wait_cycles: u32
+        ) -> |bus|::BusWriteResult
+            requires ram.length >= 2u64 && aligned_offset <= ram.length - 2u64
+            reaches none
+        {
+            |ram_bank|::write_u16_be(ram, aligned_offset, halfword);
+            |bus|::ok_write(wait_cycles)
+        }
+    }
+
+    machine write_word(
+        ram: @mutable [u8],
+        offset: u64,
+        value: u32,
+        wait_cycles: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let wrote: bool8 = |ram_bank|::write_u32_be_aligned(ram, offset, value);
+        transition wrote {
+            true -> |bus|::ok_write(wait_cycles),
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+        }
+    }
+}
+
+machine required_tlb_permissions(
+    access: |bus|::BusAccess
+) -> u8
+    reaches none
+{
+    transition access.kind {
+        |bus|::BusAccessKind::InstructionFetch -> |micro_tlb|::TLB_PERM_READ | |micro_tlb|::TLB_PERM_EXEC,
+        |bus|::BusAccessKind::DataRead -> |micro_tlb|::TLB_PERM_READ,
+        |bus|::BusAccessKind::DmaRead -> |micro_tlb|::TLB_PERM_READ,
+        |bus|::BusAccessKind::DataWrite -> |micro_tlb|::TLB_PERM_WRITE,
+        |bus|::BusAccessKind::DmaWrite -> |micro_tlb|::TLB_PERM_WRITE
+    }
+}
+
+machine bus_width_bytes(
+    width: |bus|::BusWidth
+) -> u32
+    reaches none
+{
+    transition width {
+        |bus|::BusWidth::Byte8 -> 1u32,
+        |bus|::BusWidth::Halfword16 -> 2u32,
+        |bus|::BusWidth::Word32 -> 4u32,
+        |bus|::BusWidth::Doubleword64 -> 4u32
+    }
+}
+
+machine read_tlb_fast_hit<'bus>(
+    view: @WiiMemoryView<'bus>,
+    entry: |micro_tlb|::MicroTlbEntry,
+    access: |bus|::BusAccess
+) -> |bus|::BusReadResult
+    reaches none
+{
+    let backing_offset: u64 = |micro_tlb|::translate_fast_hit_address(entry, access.address) as u64;
+    let region_id: u32 = entry.backing_region_id;
+    transition {
+        region_id == BACKING_REGION_MEM1 -> read_be_slice(view.mem1, backing_offset, access.width, access.kind, entry.wait_cycles),
+        region_id == BACKING_REGION_MEM2 -> read_be_slice(view.mem2, backing_offset, access.width, access.kind, entry.wait_cycles),
+        region_id == BACKING_REGION_SRAM -> read_be_slice(view.sram, backing_offset, access.width, access.kind, entry.wait_cycles),
+        region_id == BACKING_REGION_BOOT0 -> read_be_slice(view.boot0, backing_offset, access.width, access.kind, entry.wait_cycles),
+        _ -> unmapped_read_fault(access.kind)
+    }
+}
+
+machine write_tlb_fast_hit<'bus>(
+    view: @mutable WiiMemoryView<'bus>,
+    entry: |micro_tlb|::MicroTlbEntry,
+    access: |bus|::BusAccess,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let backing_offset: u64 = |micro_tlb|::translate_fast_hit_address(entry, access.address) as u64;
+    let region_id: u32 = entry.backing_region_id;
+    transition {
+        region_id == BACKING_REGION_MEM1 -> write_be_slice(view.mem1, backing_offset, access.width, value, entry.wait_cycles),
+        region_id == BACKING_REGION_MEM2 -> write_be_slice(view.mem2, backing_offset, access.width, value, entry.wait_cycles),
+        region_id == BACKING_REGION_SRAM -> write_be_slice(view.sram, backing_offset, access.width, value, entry.wait_cycles),
+        region_id == BACKING_REGION_BOOT0 -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 1u32),
+        _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+    }
+}
+
+machine read_hollywood_peripherals<'bus>(
+    view: @WiiMemoryView<'bus>,
+    address: u32
+) -> |bus|::BusReadResult
+    reaches none
+{
+    let region_base: u32 = address & 0xFFFF_0000u32;
+    let offset: u32 = address & 0x0000_FFFFu32;
+    let canonical_base: u32 = region_base & 0xFF7F_0000u32;
+    transition {
+        (canonical_base == |hollywood|::HOLLYWOOD_IPC_BASE) && (offset < 0x10u32) -> read_ipc(view, offset),
+        region_base == |hollywood|::HOLLYWOOD_MMIO_BASE -> read_mmio(view, offset),
+        canonical_base == |hollywood|::HOLLYWOOD_NAND_BASE -> read_nand(view, offset),
+        canonical_base == |hollywood|::HOLLYWOOD_AES_BASE -> read_aes(view, offset),
+        canonical_base == |hollywood|::HOLLYWOOD_SHA_BASE -> read_sha(view, offset),
+        canonical_base == |hollywood|::HOLLYWOOD_OHCI0_BASE -> read_ohci(view, 0u32, offset),
+        canonical_base == |hollywood|::HOLLYWOOD_OHCI1_BASE -> read_ohci(view, 1u32, offset),
+        canonical_base == |hollywood|::HOLLYWOOD_SD0_BASE -> read_sd0(view, offset),
+        _ -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0xDEAD_BEEFu32, 1u32)
+    }
+
+    machine read_ipc(
+        view: @WiiMemoryView<'bus>,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        |bus|::ok_read(|ipc|::read_ipc_register(view.ipc, offset), 1u32)
+    }
+
+    machine read_mmio(
+        view: @WiiMemoryView<'bus>,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        |bus|::ok_read(|hollywood|::read_hollywood_control(view.hollywood, offset), 1u32)
+    }
+
+    machine read_nand(
+        view: @WiiMemoryView<'bus>,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        |bus|::ok_read(|hollywood|::read_nand_controller(view.hollywood, view.nand, offset), 1u32)
+    }
+
+    machine read_aes(
+        view: @WiiMemoryView<'bus>,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        |bus|::ok_read(|hollywood|::read_aes_controller(view.hollywood, offset), 1u32)
+    }
+
+    machine read_sha(
+        view: @WiiMemoryView<'bus>,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        |bus|::ok_read(|hollywood|::read_sha_controller(view.hollywood, offset), 1u32)
+    }
+
+    machine read_ohci(
+        view: @WiiMemoryView<'bus>,
+        controller_index: u32,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        |bus|::ok_read(|hollywood|::read_ohci_controller(view.hollywood, controller_index, offset), 1u32)
+    }
+
+    machine read_sd0(
+        view: @WiiMemoryView<'bus>,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        |bus|::ok_read(|hollywood|::read_sd0_controller(view.hollywood, offset), 1u32)
+    }
+}
+
+machine write_hollywood_peripherals<'bus>(
+    view: @mutable WiiMemoryView<'bus>,
+    address: u32,
+    value: u32,
+    is_starlet: bool8
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let region_base: u32 = address & 0xFFFF_0000u32;
+    let offset: u32 = address & 0x0000_FFFFu32;
+    let canonical_base: u32 = region_base & 0xFF7F_0000u32;
+    transition {
+        (canonical_base == |hollywood|::HOLLYWOOD_IPC_BASE) && (offset < 0x10u32) -> write_ipc(view, offset, value, is_starlet),
+        region_base == |hollywood|::HOLLYWOOD_MMIO_BASE -> write_mmio(view, offset, value, is_starlet),
+        canonical_base == |hollywood|::HOLLYWOOD_NAND_BASE -> write_nand(view, offset, value),
+        canonical_base == |hollywood|::HOLLYWOOD_AES_BASE -> write_aes(view, offset, value),
+        canonical_base == |hollywood|::HOLLYWOOD_SHA_BASE -> write_sha(view, offset, value),
+        canonical_base == |hollywood|::HOLLYWOOD_OHCI0_BASE -> write_ohci(view, 0u32, offset, value),
+        canonical_base == |hollywood|::HOLLYWOOD_OHCI1_BASE -> write_ohci(view, 1u32, offset, value),
+        canonical_base == |hollywood|::HOLLYWOOD_SD0_BASE -> write_sd0(view, offset, value),
+        _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+    }
+
+    machine write_ipc(
+        view: @mutable WiiMemoryView<'bus>,
+        offset: u32,
+        value: u32,
+        is_starlet: bool8
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |ipc|::write_ipc_register(view.ipc, offset, value, is_starlet);
+        |hollywood|::sync_ipc_irqs_to_hollywood(view.hollywood, view.ipc);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_mmio(
+        view: @mutable WiiMemoryView<'bus>,
+        offset: u32,
+        value: u32,
+        is_starlet: bool8
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let boot0_disabled_now: bool8 = |hollywood|::write_hollywood_control(view.hollywood, offset, value, is_starlet);
+        invalidate_boot0_if_changed(view, boot0_disabled_now);
+        let mem2_prot_written: bool8 = (offset & 0x3FCu32) == |hollywood|::HW_MEM2_PROT_OFFSET;
+        invalidate_broadway_if_mem2_prot_changed(view, mem2_prot_written);
+        |bus|::ok_write(1u32)
+    }
+
+    machine invalidate_broadway_if_mem2_prot_changed(
+        view: @mutable WiiMemoryView<'bus>,
+        mem2_prot_written: bool8
+    )
+        reaches none
+    {
+        transition mem2_prot_written {
+            false -> {},
+            true -> flush_broadway_tlb(view)
+        }
+    }
+
+    machine flush_broadway_tlb(
+        view: @mutable WiiMemoryView<'bus>
+    )
+        reaches none
+    {
+        |micro_tlb|::invalidate_all::<WII_TLB_ENTRIES>(view.broadway_tlb);
+    }
+
+    machine invalidate_boot0_if_changed(
+        view: @mutable WiiMemoryView<'bus>,
+        boot0_disabled_now: bool8
+    )
+        reaches none
+    {
+        transition boot0_disabled_now {
+            false -> {},
+            true -> evict_boot0_page(view)
+        }
+    }
+
+    machine evict_boot0_page(
+        view: @mutable WiiMemoryView<'bus>
+    )
+        reaches none
+    {
+        _ = |micro_tlb|::invalidate_page::<WII_TLB_ENTRIES>(view.starlet_tlb, STARLET_BOOT0_BASE >> |micro_tlb|::TLB_PAGE_SHIFT);
+    }
+
+    machine write_nand(
+        view: @mutable WiiMemoryView<'bus>,
+        offset: u32,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |hollywood|::write_nand_controller(view.hollywood, view.nand, offset, value);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_aes(
+        view: @mutable WiiMemoryView<'bus>,
+        offset: u32,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |hollywood|::write_aes_controller_dma(view.hollywood, offset, value, view.mem1, view.mem2);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_sha(
+        view: @mutable WiiMemoryView<'bus>,
+        offset: u32,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |hollywood|::write_sha_controller_dma(view.hollywood, offset, value, view.mem1, view.mem2);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_ohci(
+        view: @mutable WiiMemoryView<'bus>,
+        controller_index: u32,
+        offset: u32,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |hollywood|::write_ohci_controller(view.hollywood, controller_index, offset, value);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_sd0(
+        view: @mutable WiiMemoryView<'bus>,
+        offset: u32,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |hollywood|::write_sd0_controller(view.hollywood, offset, value);
+        |bus|::ok_write(1u32)
+    }
+}
+
+machine is_hollywood_address(
+    address: u32
+) -> bool8
+    reaches none
+{
+    let region_base: u32 = address & 0xFFFF_0000u32;
+    let canonical_base: u32 = region_base & 0xFF7F_0000u32;
+    (region_base == |hollywood|::HOLLYWOOD_MMIO_BASE) || (canonical_base == |hollywood|::HOLLYWOOD_IPC_BASE) || (canonical_base == |hollywood|::HOLLYWOOD_NAND_BASE)
+        || (canonical_base == |hollywood|::HOLLYWOOD_AES_BASE) || (canonical_base == |hollywood|::HOLLYWOOD_SHA_BASE) || (canonical_base == |hollywood|::HOLLYWOOD_OHCI0_BASE)
+        || (canonical_base == |hollywood|::HOLLYWOOD_OHCI1_BASE) || (canonical_base == |hollywood|::HOLLYWOOD_SD0_BASE)
+}
+
+// ---------------------------------------------------------------------------
+// Broadway (PowerPC 750CL) Physical Bus Conformance
+// ---------------------------------------------------------------------------
+
+public BroadwayBus<'bus> satisfies |bus|::HardwareBus<WiiMemoryView<'bus>> {
+    machine read(
+        board: @mutable WiiMemoryView<'bus>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let required_perms: u8 = required_tlb_permissions(access);
+        let lookup: |micro_tlb|::TlbLookupResult = |micro_tlb|::lookup_micro_tlb::<WII_TLB_ENTRIES>(board.broadway_tlb, access.address, required_perms);
+        transition lookup {
+            |micro_tlb|::TlbLookupResult::FastHit { entry } -> read_broadway_fast_hit(board, entry, access),
+            |micro_tlb|::TlbLookupResult::SlowPathMiss -> read_slow_path(board, access)
+        }
+
+        machine read_broadway_fast_hit(
+            board: @mutable WiiMemoryView<'bus>,
+            entry: |micro_tlb|::MicroTlbEntry,
+            access: |bus|::BusAccess
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let is_mem2: bool8 = entry.backing_region_id == BACKING_REGION_MEM2;
+            let allowed: bool8 = (!is_mem2) || |hollywood|::mem2_prot_allows_broadway(
+                board.hollywood,
+                access.address -% MEM2_PHYSICAL_BASE,
+                bus_width_bytes(access.width)
+            );
+            transition allowed {
+                true -> read_tlb_fast_hit(board, entry, access),
+                false -> deny_broadway_mem2_read(board, access.address)
+            }
+        }
+
+        machine read_slow_path(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let address: u32 = access.address;
+            let in_hollywood: bool8 = is_hollywood_address(address);
+            transition {
+                address < MEM1_WINDOW_END -> read_mem1_and_fill(board, access),
+                (address >= MEM2_PHYSICAL_BASE) && (address < MEM2_WINDOW_END) -> read_mem2_and_fill(board, access),
+                in_hollywood -> read_hollywood_gated(board, address),
+                _ -> unmapped_read_fault(access.kind)
+            }
+        }
+
+        machine read_mem1_and_fill(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let result: |bus|::BusReadResult = read_be_slice(board.mem1, access.address as u64, access.width, access.kind, 1u32);
+            let page_base: u32 = access.address & 0xFFFF_F000u32;
+            maybe_fill_broadway_tlb(board, page_base, BACKING_REGION_MEM1, page_base, 1u32, result.fault_kind == |fault|::HardwareFaultKind::None);
+            result
+        }
+
+        machine read_mem2_and_fill(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let local_offset: u32 = access.address -% MEM2_PHYSICAL_BASE;
+            let allowed: bool8 = |hollywood|::mem2_prot_allows_broadway(board.hollywood, local_offset, bus_width_bytes(access.width));
+            transition allowed {
+                false -> deny_broadway_mem2_read(board, access.address),
+                true -> perform_mem2_read(board, access, local_offset)
+            }
+        }
+
+        machine perform_mem2_read(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess,
+            local_offset: u32
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let result: |bus|::BusReadResult = read_be_slice(board.mem2, local_offset as u64, access.width, access.kind, 2u32);
+            let page_base: u32 = access.address & 0xFFFF_F000u32;
+            let backing_page: u32 = local_offset & 0xFFFF_F000u32;
+            maybe_fill_broadway_tlb(board, page_base, BACKING_REGION_MEM2, backing_page, 2u32, result.fault_kind == |fault|::HardwareFaultKind::None);
+            result
+        }
+
+        machine deny_broadway_mem2_read(
+            board: @mutable WiiMemoryView<'bus>,
+            address: u32
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            |hollywood|::record_mem2_prot_violation(board.hollywood, address);
+            |bus|::fault_read(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32, 1u32)
+        }
+
+        machine read_hollywood_gated(
+            board: @mutable WiiMemoryView<'bus>,
+            address: u32
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let allowed: bool8 = |hollywood|::ahbprot_allows_broadway(board.hollywood, address);
+            transition allowed {
+                true -> read_hollywood_peripherals(board, address),
+                false -> deny_broadway_read(board, address)
+            }
+        }
+
+        machine deny_broadway_read(
+            board: @mutable WiiMemoryView<'bus>,
+            address: u32
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            |hollywood|::record_ahbprot_violation(board.hollywood, address);
+            transition board.hollywood.strict_ahbprot_faults {
+                true -> |bus|::fault_read(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32, 1u32),
+                false -> |bus|::ok_read(0u32, 1u32)
+            }
+        }
+
+        machine maybe_fill_broadway_tlb(
+            board: @mutable WiiMemoryView<'bus>,
+            virtual_page_base: u32,
+            region_id: u32,
+            backing_page_offset: u32,
+            wait_cycles: u32,
+            succeeded: bool8
+        )
+            reaches none
+        {
+            transition succeeded {
+                false -> {},
+                true ->
+                    |micro_tlb|::insert_micro_tlb::<WII_TLB_ENTRIES>(
+                        board.broadway_tlb,
+                        virtual_page_base >> |micro_tlb|::TLB_PAGE_SHIFT,
+                        TLB_PERM_RWX_ALL,
+                        |micro_tlb|::TlbRegionKind::DirectRam,
+                        region_id,
+                        backing_page_offset,
+                        wait_cycles
+                    )
+            }
+        }
+    }
+
+    machine write(
+        board: @mutable WiiMemoryView<'bus>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let required_perms: u8 = required_tlb_permissions(access);
+        let lookup: |micro_tlb|::TlbLookupResult = |micro_tlb|::lookup_micro_tlb::<WII_TLB_ENTRIES>(board.broadway_tlb, access.address, required_perms);
+        transition lookup {
+            |micro_tlb|::TlbLookupResult::FastHit { entry } -> write_broadway_fast_hit(board, entry, access, value),
+            |micro_tlb|::TlbLookupResult::SlowPathMiss -> write_slow_path(board, access, value)
+        }
+
+        machine write_broadway_fast_hit(
+            board: @mutable WiiMemoryView<'bus>,
+            entry: |micro_tlb|::MicroTlbEntry,
+            access: |bus|::BusAccess,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            let is_mem2: bool8 = entry.backing_region_id == BACKING_REGION_MEM2;
+            let allowed: bool8 = (!is_mem2) || |hollywood|::mem2_prot_allows_broadway(
+                board.hollywood,
+                access.address -% MEM2_PHYSICAL_BASE,
+                bus_width_bytes(access.width)
+            );
+            transition allowed {
+                true -> write_tlb_fast_hit(board, entry, access, value),
+                false -> deny_broadway_mem2_write(board, access.address)
+            }
+        }
+
+        machine write_slow_path(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            let address: u32 = access.address;
+            let in_hollywood: bool8 = is_hollywood_address(address);
+            transition {
+                address < MEM1_WINDOW_END -> write_be_slice(board.mem1, address as u64, access.width, value, 1u32),
+                (address >= MEM2_PHYSICAL_BASE) && (address < MEM2_WINDOW_END) -> write_mem2_checked(board, access, value),
+                in_hollywood -> write_hollywood_gated(board, address, value),
+                _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+            }
+        }
+
+        machine write_mem2_checked(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            let local_offset: u32 = access.address -% MEM2_PHYSICAL_BASE;
+            let allowed: bool8 = |hollywood|::mem2_prot_allows_broadway(board.hollywood, local_offset, bus_width_bytes(access.width));
+            transition allowed {
+                false -> deny_broadway_mem2_write(board, access.address),
+                true -> write_be_slice(board.mem2, local_offset as u64, access.width, value, 2u32)
+            }
+        }
+
+        machine deny_broadway_mem2_write(
+            board: @mutable WiiMemoryView<'bus>,
+            address: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            |hollywood|::record_mem2_prot_violation(board.hollywood, address);
+            |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 1u32)
+        }
+
+        machine write_hollywood_gated(
+            board: @mutable WiiMemoryView<'bus>,
+            address: u32,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            let allowed: bool8 = |hollywood|::ahbprot_allows_broadway(board.hollywood, address);
+            transition allowed {
+                true -> write_hollywood_peripherals(board, address, value, false),
+                false -> deny_broadway_write(board, address)
+            }
+        }
+
+        machine deny_broadway_write(
+            board: @mutable WiiMemoryView<'bus>,
+            address: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            |hollywood|::record_ahbprot_violation(board.hollywood, address);
+            transition board.hollywood.strict_ahbprot_faults {
+                true -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 1u32),
+                false -> |bus|::ok_write(1u32)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Starlet (ARM926EJ-S) Privileged Physical Bus Conformance
+// ---------------------------------------------------------------------------
+
+public StarletBus<'bus> satisfies |bus|::HardwareBus<WiiMemoryView<'bus>> {
+    machine read(
+        board: @mutable WiiMemoryView<'bus>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let required_perms: u8 = required_tlb_permissions(access);
+        let lookup: |micro_tlb|::TlbLookupResult = |micro_tlb|::lookup_micro_tlb::<WII_TLB_ENTRIES>(board.starlet_tlb, access.address, required_perms);
+        transition lookup {
+            |micro_tlb|::TlbLookupResult::FastHit { entry } -> read_tlb_fast_hit(board, entry, access),
+            |micro_tlb|::TlbLookupResult::SlowPathMiss -> read_slow_path(board, access)
+        }
+
+        machine read_slow_path(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let address: u32 = access.address;
+            let in_hollywood: bool8 = is_hollywood_address(address);
+            transition {
+                address < MEM1_WINDOW_END -> read_mem1_and_fill(board, access),
+                (address >= MEM2_PHYSICAL_BASE) && (address < MEM2_WINDOW_END) -> read_mem2_and_fill(board, access),
+                (address >= STARLET_SRAM_BASE) && (address < STARLET_SRAM_END) -> read_sram_and_fill(board, access, STARLET_SRAM_BASE),
+                (address >= STARLET_SRAM_HIGH_BASE) && (address < STARLET_SRAM_HIGH_END) -> read_sram_and_fill(board, access, STARLET_SRAM_HIGH_BASE),
+                (address >= STARLET_BOOT0_BASE) && (address < STARLET_BOOT0_END) -> read_high_vector_window(board, access),
+                in_hollywood -> read_hollywood_peripherals(board, address),
+                _ -> unmapped_read_fault(access.kind)
+            }
+        }
+
+        machine read_mem1_and_fill(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let result: |bus|::BusReadResult = read_be_slice(board.mem1, access.address as u64, access.width, access.kind, 1u32);
+            let page_base: u32 = access.address & 0xFFFF_F000u32;
+            maybe_fill_starlet_tlb(
+                board,
+                page_base,
+                TLB_PERM_RWX_ALL,
+                |micro_tlb|::TlbRegionKind::DirectRam,
+                BACKING_REGION_MEM1,
+                page_base,
+                1u32,
+                result.fault_kind == |fault|::HardwareFaultKind::None
+            );
+            result
+        }
+
+        machine read_mem2_and_fill(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let local_offset: u32 = access.address -% MEM2_PHYSICAL_BASE;
+            let result: |bus|::BusReadResult = read_be_slice(board.mem2, local_offset as u64, access.width, access.kind, 2u32);
+            let page_base: u32 = access.address & 0xFFFF_F000u32;
+            let backing_page: u32 = local_offset & 0xFFFF_F000u32;
+            maybe_fill_starlet_tlb(
+                board,
+                page_base,
+                TLB_PERM_RWX_ALL,
+                |micro_tlb|::TlbRegionKind::DirectRam,
+                BACKING_REGION_MEM2,
+                backing_page,
+                2u32,
+                result.fault_kind == |fault|::HardwareFaultKind::None
+            );
+            result
+        }
+
+        machine read_sram_and_fill(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess,
+            window_base: u32
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let local_offset: u32 = access.address -% window_base;
+            let result: |bus|::BusReadResult = read_be_slice(board.sram, local_offset as u64, access.width, access.kind, 0u32);
+            let page_base: u32 = access.address & 0xFFFF_F000u32;
+            let backing_page: u32 = local_offset & 0xFFFF_F000u32;
+            maybe_fill_starlet_tlb(
+                board,
+                page_base,
+                TLB_PERM_RWX_ALL,
+                |micro_tlb|::TlbRegionKind::DirectRam,
+                BACKING_REGION_SRAM,
+                backing_page,
+                0u32,
+                result.fault_kind == |fault|::HardwareFaultKind::None
+            );
+            result
+        }
+
+        machine read_high_vector_window(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let boot0_active: bool8 = |hollywood|::boot0_is_enabled(board.hollywood);
+            transition boot0_active {
+                true -> read_boot0_rom(board, access),
+                false -> read_sram_and_fill(board, access, STARLET_BOOT0_BASE)
+            }
+        }
+
+        machine read_boot0_rom(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess
+        ) -> |bus|::BusReadResult
+            reaches none
+        {
+            let local_offset: u32 = access.address -% STARLET_BOOT0_BASE;
+            let result: |bus|::BusReadResult = read_be_slice(board.boot0, local_offset as u64, access.width, access.kind, 0u32);
+            maybe_fill_starlet_tlb(
+                board,
+                STARLET_BOOT0_BASE,
+                TLB_PERM_RX_ROM,
+                |micro_tlb|::TlbRegionKind::ReadOnlyRom,
+                BACKING_REGION_BOOT0,
+                0u32,
+                0u32,
+                result.fault_kind == |fault|::HardwareFaultKind::None
+            );
+            result
+        }
+
+        machine maybe_fill_starlet_tlb(
+            board: @mutable WiiMemoryView<'bus>,
+            virtual_page_base: u32,
+            permission_mask: u8,
+            region_kind: |micro_tlb|::TlbRegionKind,
+            region_id: u32,
+            backing_page_offset: u32,
+            wait_cycles: u32,
+            succeeded: bool8
+        )
+            reaches none
+        {
+            transition succeeded {
+                false -> {},
+                true ->
+                    |micro_tlb|::insert_micro_tlb::<WII_TLB_ENTRIES>(
+                        board.starlet_tlb,
+                        virtual_page_base >> |micro_tlb|::TLB_PAGE_SHIFT,
+                        permission_mask,
+                        region_kind,
+                        region_id,
+                        backing_page_offset,
+                        wait_cycles
+                    )
+            }
+        }
+    }
+
+    machine write(
+        board: @mutable WiiMemoryView<'bus>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let required_perms: u8 = required_tlb_permissions(access);
+        let lookup: |micro_tlb|::TlbLookupResult = |micro_tlb|::lookup_micro_tlb::<WII_TLB_ENTRIES>(board.starlet_tlb, access.address, required_perms);
+        transition lookup {
+            |micro_tlb|::TlbLookupResult::FastHit { entry } -> write_tlb_fast_hit(board, entry, access, value),
+            |micro_tlb|::TlbLookupResult::SlowPathMiss -> write_slow_path(board, access, value)
+        }
+
+        machine write_slow_path(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            let address: u32 = access.address;
+            let in_hollywood: bool8 = is_hollywood_address(address);
+            transition {
+                address < MEM1_WINDOW_END -> write_be_slice(board.mem1, address as u64, access.width, value, 1u32),
+                (address >= MEM2_PHYSICAL_BASE) && (address < MEM2_WINDOW_END) ->
+                    write_be_slice(board.mem2, (address -% MEM2_PHYSICAL_BASE) as u64, access.width, value, 2u32),
+                (address >= STARLET_SRAM_BASE) && (address < STARLET_SRAM_END) ->
+                    write_be_slice(board.sram, (address -% STARLET_SRAM_BASE) as u64, access.width, value, 0u32),
+                (address >= STARLET_SRAM_HIGH_BASE) && (address < STARLET_SRAM_HIGH_END) ->
+                    write_be_slice(board.sram, (address -% STARLET_SRAM_HIGH_BASE) as u64, access.width, value, 0u32),
+                (address >= STARLET_BOOT0_BASE) && (address < STARLET_BOOT0_END) -> write_high_vector_window(board, access, value),
+                in_hollywood -> write_hollywood_peripherals(board, address, value, true),
+                _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 1u32)
+            }
+        }
+
+        machine write_high_vector_window(
+            board: @mutable WiiMemoryView<'bus>,
+            access: |bus|::BusAccess,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            let boot0_active: bool8 = |hollywood|::boot0_is_enabled(board.hollywood);
+            transition boot0_active {
+                true -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 1u32),
+                false -> write_be_slice(board.sram, (access.address -% STARLET_BOOT0_BASE) as u64, access.width, value, 0u32)
+            }
+        }
+    }
+}

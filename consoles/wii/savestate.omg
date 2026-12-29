@@ -1,0 +1,1906 @@
+// Nintendo Wii Complete Binary Savestate Codec (`"SWIST001"`).
+//
+// Losslessly serializes and restores the entire dual-processor Nintendo Wii
+// hardware state with strict bounds checking, canonical enum validation, and
+// 64-bit FNV-1a integrity verification over both header and payload:
+//   - Console metadata, step counters, and rational master/Broadway/Starlet clocks
+//   - Broadway PowerPC 750CL full register file (GPRs, IEEE-754 bit-exact Paired-Singles
+//     FPRs, SPRs, BATs, segment registers, GQRs, reservations, halt state)
+//   - Starlet ARM926EJ-S full register file (all banked modes, CPSR/SPSRs, CP15 MMU)
+//   - Hollywood SoC registers (HW_TIMER/ALARM, IRQ flags/masks, HW_AHBPROT, HW_MEM2_PROT,
+//     GPIOB, sticky HW_BOOT0, HW_RESETS, NAND/AES/SHA/OHCI0/OHCI1/SD0 register blocks)
+//   - Hollywood dual-CPU IPC mailbox (`IPC_PPCMSG`/`PPCCTRL`/`ARMMSG`/`ARMCTRL` & stall)
+//   - SLC NAND flash controller state and 4096-block bad-block bitmap
+//   - Starlet IOS service state (16 FDs, ES/DI/FS/STM/OH0 state, BCM2045 Bluetooth HCI
+//     and 4x Wiimote + Nunchuk channels)
+//   - Caller-owned MEM1, MEM2, Starlet SRAM, and optional NAND backing slices
+//
+// Every machine in this module is total (`reaches none`, zero `crashes?`) and
+// stages restores before committing so corrupt/tampered savestates never mutate
+// the live console or memory slices.
+
+use {omega}/language/core/float/float.omg;
+use {silicon_core}/binary_codec.omg;
+use {silicon_core}/clock.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/micro_tlb.omg;
+use {silicon_memory}/flash_nand.omg;
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use console.omg;
+use hollywood/hollywood.omg;
+use hollywood/ipc.omg;
+use ios/ios.omg as ios_ipc;
+use ios/wiimote_bt.omg;
+use memory_map.omg;
+
+public const SWIST_VERSION: u32 = 1u32;
+public const SWIST_HEADER_BYTES: u64 = 64u64;
+public const SWIST_FIXED_BODY_BYTES: u64 = 3588u64;
+public const SWIST_FIXED_TOTAL_BYTES: u64 = SWIST_HEADER_BYTES + SWIST_FIXED_BODY_BYTES;
+
+public const SWIST_FLAG_HAS_IOS: u32 = 0x0000_0001u32;
+public const SWIST_FLAG_HAS_MEMORY: u32 = 0x0000_0002u32;
+
+public data WiiSavestateEncodeResult [copy] {
+    case BufferTooSmall(required_bytes: u64);
+    case InternalLayoutError;
+    case Encoded(bytes_written: u64, checksum: u64);
+}
+
+public data WiiSavestateDecodeError [copy] {
+    case TruncatedHeader;
+    case BadMagicOrVersion;
+    case SizeMismatch;
+    case MemorySliceMismatch;
+    case ChecksumMismatch;
+    case InvalidFieldEncoding;
+}
+
+public data WiiSavestateDecodeResult [copy] {
+    case Invalid(error: WiiSavestateDecodeError);
+    case Restored(checksum: u64);
+}
+
+public machine wii_savestate_encoded_size(
+    mem1_bytes: u64,
+    mem2_bytes: u64,
+    sram_bytes: u64,
+    nand_bytes: u64
+) -> u64
+    reaches none
+{
+    SWIST_FIXED_TOTAL_BYTES +% mem1_bytes +% mem2_bytes +% sram_bytes +% nand_bytes
+}
+
+// ---------------------------------------------------------------------------
+// Canonical enum tag encoders/validators (fail-closed)
+// ---------------------------------------------------------------------------
+
+machine is_canonical_bool(
+    tag: u8
+) -> bool8
+    reaches none
+{
+    (tag == 0u8) || (tag == 1u8)
+}
+
+machine fault_policy_to_u8(
+    policy: |fault|::FaultPolicy
+) -> u8
+    reaches none
+{
+    transition policy {
+        |fault|::FaultPolicy::HardwareAuthentic -> 0u8,
+        |fault|::FaultPolicy::HaltOnFatalCrash -> 1u8,
+        |fault|::FaultPolicy::HaltOnAnyBusFault -> 2u8
+    }
+}
+
+machine fault_policy_from_u8(
+    tag: u8
+) -> |fault|::FaultPolicy
+    reaches none
+{
+    transition tag {
+        0u8 -> |fault|::FaultPolicy::HardwareAuthentic,
+        1u8 -> |fault|::FaultPolicy::HaltOnFatalCrash,
+        _ -> |fault|::FaultPolicy::HaltOnAnyBusFault
+    }
+}
+
+machine ppc_model_to_u8(
+    model: |ppc_regs|::PpcModel
+) -> u8
+    reaches none
+{
+    transition model {
+        |ppc_regs|::PpcModel::Gekko -> 0u8,
+        |ppc_regs|::PpcModel::Broadway -> 1u8
+    }
+}
+
+machine ppc_model_from_u8(
+    tag: u8
+) -> |ppc_regs|::PpcModel
+    reaches none
+{
+    transition tag {
+        0u8 -> |ppc_regs|::PpcModel::Gekko,
+        _ -> |ppc_regs|::PpcModel::Broadway
+    }
+}
+
+machine arm_arch_to_u8(
+    architecture: |arm_regs|::ArmArchitecture
+) -> u8
+    reaches none
+{
+    transition architecture {
+        |arm_regs|::ArmArchitecture::Arm7Tdmi -> 0u8,
+        |arm_regs|::ArmArchitecture::Arm926Ejs -> 1u8
+    }
+}
+
+machine arm_arch_from_u8(
+    tag: u8
+) -> |arm_regs|::ArmArchitecture
+    reaches none
+{
+    transition tag {
+        0u8 -> |arm_regs|::ArmArchitecture::Arm7Tdmi,
+        _ -> |arm_regs|::ArmArchitecture::Arm926Ejs
+    }
+}
+
+machine nand_phase_to_u8(
+    phase: |flash_nand|::NandPhase
+) -> u8
+    reaches none
+{
+    transition phase {
+        |flash_nand|::NandPhase::Idle -> 0u8,
+        |flash_nand|::NandPhase::AwaitingAddress -> 1u8,
+        |flash_nand|::NandPhase::AwaitingConfirm -> 2u8,
+        |flash_nand|::NandPhase::ReadingData -> 3u8,
+        |flash_nand|::NandPhase::ReadingId -> 4u8,
+        |flash_nand|::NandPhase::ReadingStatus -> 5u8,
+        |flash_nand|::NandPhase::WritingPageData -> 6u8
+    }
+}
+
+machine nand_phase_from_u8(
+    tag: u8
+) -> |flash_nand|::NandPhase
+    reaches none
+{
+    transition tag {
+        0u8 -> |flash_nand|::NandPhase::Idle,
+        1u8 -> |flash_nand|::NandPhase::AwaitingAddress,
+        2u8 -> |flash_nand|::NandPhase::AwaitingConfirm,
+        3u8 -> |flash_nand|::NandPhase::ReadingData,
+        4u8 -> |flash_nand|::NandPhase::ReadingId,
+        5u8 -> |flash_nand|::NandPhase::ReadingStatus,
+        _ -> |flash_nand|::NandPhase::WritingPageData
+    }
+}
+
+machine nand_ecc_to_u8(
+    ecc_status: |flash_nand|::NandEccStatus
+) -> u8
+    reaches none
+{
+    transition ecc_status {
+        |flash_nand|::NandEccStatus::Clean -> 0u8,
+        |flash_nand|::NandEccStatus::SingleBitCorrected -> 1u8,
+        |flash_nand|::NandEccStatus::UncorrectableError -> 2u8,
+        |flash_nand|::NandEccStatus::BlankPage -> 3u8
+    }
+}
+
+machine nand_ecc_from_u8(
+    tag: u8
+) -> |flash_nand|::NandEccStatus
+    reaches none
+{
+    transition tag {
+        0u8 -> |flash_nand|::NandEccStatus::Clean,
+        1u8 -> |flash_nand|::NandEccStatus::SingleBitCorrected,
+        2u8 -> |flash_nand|::NandEccStatus::UncorrectableError,
+        _ -> |flash_nand|::NandEccStatus::BlankPage
+    }
+}
+
+machine ios_device_to_u8(
+    device: |ios_ipc|::IosDeviceKind
+) -> u8
+    reaches none
+{
+    transition device {
+        |ios_ipc|::IosDeviceKind::None -> 0u8,
+        |ios_ipc|::IosDeviceKind::Di -> 1u8,
+        |ios_ipc|::IosDeviceKind::Es -> 2u8,
+        |ios_ipc|::IosDeviceKind::Fs -> 3u8,
+        |ios_ipc|::IosDeviceKind::StmImmediate -> 4u8,
+        |ios_ipc|::IosDeviceKind::UsbOh1Bt -> 5u8,
+        |ios_ipc|::IosDeviceKind::UsbOh0 -> 6u8
+    }
+}
+
+machine ios_device_from_u8(
+    tag: u8
+) -> |ios_ipc|::IosDeviceKind
+    reaches none
+{
+    transition tag {
+        0u8 -> |ios_ipc|::IosDeviceKind::None,
+        1u8 -> |ios_ipc|::IosDeviceKind::Di,
+        2u8 -> |ios_ipc|::IosDeviceKind::Es,
+        3u8 -> |ios_ipc|::IosDeviceKind::Fs,
+        4u8 -> |ios_ipc|::IosDeviceKind::StmImmediate,
+        5u8 -> |ios_ipc|::IosDeviceKind::UsbOh1Bt,
+        _ -> |ios_ipc|::IosDeviceKind::UsbOh0
+    }
+}
+
+machine i32_to_u32_bits(
+    signed_value: i32
+) -> u32
+    reaches none
+{
+    transition signed_value >= 0i32 {
+        true -> signed_value as u32,
+        false -> encode_negative(signed_value)
+    }
+
+    machine encode_negative(
+        signed_value: i32
+    ) -> u32
+        requires signed_value < 0i32
+        reaches none
+    {
+        let shifted: i32 = (signed_value + 2147483647i32) + 1i32;
+        0x8000_0000u32 + (shifted as u32)
+    }
+}
+
+machine u32_bits_to_i32(
+    raw_word: u32
+) -> i32
+    reaches none
+{
+    transition raw_word <= 0x7FFF_FFFFu32 {
+        true -> raw_word as i32,
+        false -> decode_negative(raw_word)
+    }
+
+    machine decode_negative(
+        raw_word: u32
+    ) -> i32
+        requires raw_word >= 0x8000_0000u32
+        reaches none
+    {
+        let offset: u32 = raw_word - 0x8000_0000u32;
+        (-2147483648i32) + (offset as i32)
+    }
+}
+
+// Compute the canonical SWIST001 FNV-1a checksum over header bytes [0..56]
+// followed by all payload bytes [64..total_bytes].
+machine compute_swist_checksum(
+    buffer: @[u8],
+    total_bytes: u64
+) -> u64
+    requires total_bytes >= SWIST_HEADER_BYTES && total_bytes <= buffer.length
+    reaches none
+{
+    let after_header: u64 = hash_range(buffer, 0u64, 56u64, |binary_codec|::FNV1A_OFFSET_BASIS_64);
+    hash_range(buffer, SWIST_HEADER_BYTES, total_bytes, after_header)
+
+    machine hash_range(
+        buffer: @[u8],
+        byte_offset: u64,
+        limit: u64,
+        accumulator: u64
+    ) -> u64
+        requires byte_offset <= limit && limit <= buffer.length
+        terminates by limit - byte_offset
+        reaches none
+    {
+        transition byte_offset < limit {
+            false -> accumulator,
+            true -> step_hash(buffer, byte_offset, limit, accumulator)
+        }
+    }
+
+    machine step_hash(
+        buffer: @[u8],
+        byte_offset: u64,
+        limit: u64,
+        accumulator: u64
+    ) -> u64
+        requires byte_offset < limit && limit <= buffer.length
+        terminates by limit - byte_offset
+        reaches none
+    {
+        hash_range(buffer, byte_offset + 1u64, limit, |binary_codec|::fnv1a_step_byte(accumulator, buffer[byte_offset]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clock domain codec helpers
+// ---------------------------------------------------------------------------
+
+machine write_clock_domain(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output: @mutable [u8],
+    domain: |clock|::ClockDomain
+)
+    reaches none
+{
+    |binary_codec|::write_u64_le(cursor, output, domain.ratio.numerator);
+    |binary_codec|::write_u64_le(cursor, output, domain.ratio.denominator);
+    |binary_codec|::write_u64_le(cursor, output, domain.last_sync_master);
+    |binary_codec|::write_u64_le(cursor, output, domain.local_cycles);
+    |binary_codec|::write_u64_le(cursor, output, domain.remainder_numerator);
+}
+
+data DecodedClockDomain [copy] {
+    valid: bool8;
+    domain: |clock|::ClockDomain;
+}
+
+machine read_clock_domain(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input: @[u8]
+) -> DecodedClockDomain
+    reaches none
+{
+    let numerator: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+    let denominator: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+    let last_sync_master: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+    let local_cycles: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+    let remainder_numerator: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+    let fallback_domain: |clock|::ClockDomain = |clock|::create_clock_domain(1u64, 1u64);
+    transition (!cursor.overflowed) && (denominator > 0u64) {
+        false -> DecodedClockDomain { valid: false, domain: fallback_domain },
+        true -> build_valid(numerator, denominator, last_sync_master, local_cycles, remainder_numerator)
+    }
+
+    machine build_valid(
+        numerator: u64,
+        denominator: u64,
+        last_sync_master: u64,
+        local_cycles: u64,
+        remainder_numerator: u64
+    ) -> DecodedClockDomain
+        requires denominator > 0u64
+        reaches none
+    {
+        DecodedClockDomain {
+            valid: true,
+            domain: |clock|::ClockDomain {
+                ratio: |clock|::ClockRatio { numerator: numerator, denominator: denominator },
+                last_sync_master: last_sync_master,
+                local_cycles: local_cycles,
+                remainder_numerator: remainder_numerator
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice write/read helpers (bounded, total)
+// ---------------------------------------------------------------------------
+
+machine write_u32_array(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output: @mutable [u8],
+    words: @[u32]
+)
+    reaches none
+{
+    step(cursor, output, words, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        words: @[u32],
+        word_index: u64
+    )
+        requires word_index <= words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        transition word_index < words.length {
+            false -> {},
+            true -> write_one(cursor, output, words, word_index)
+        }
+    }
+
+    machine write_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        words: @[u32],
+        word_index: u64
+    )
+        requires word_index < words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        |binary_codec|::write_u32_le(cursor, output, words[word_index]);
+        step(cursor, output, words, word_index + 1u64);
+    }
+}
+
+machine read_u32_array(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input: @[u8],
+    destination: @mutable [u32]
+)
+    reaches none
+{
+    step(cursor, input, destination, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u32],
+        word_index: u64
+    )
+        requires word_index <= destination.length
+        terminates by destination.length - word_index
+        reaches none
+    {
+        transition word_index < destination.length {
+            false -> {},
+            true -> read_one(cursor, input, destination, word_index)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u32],
+        word_index: u64
+    )
+        requires word_index < destination.length
+        terminates by destination.length - word_index
+        reaches none
+    {
+        destination[word_index] = |binary_codec|::read_u32_le(cursor, input).value;
+        step(cursor, input, destination, word_index + 1u64);
+    }
+}
+
+machine read_bytes_into(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input: @[u8],
+    destination: @mutable [u8]
+)
+    reaches none
+{
+    step(cursor, input, destination, 0u64)
+
+    machine step(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u8],
+        byte_index: u64
+    )
+        requires byte_index <= destination.length
+        terminates by destination.length - byte_index
+        reaches none
+    {
+        transition byte_index < destination.length {
+            false -> {},
+            true -> read_one(cursor, input, destination, byte_index)
+        }
+    }
+
+    machine read_one(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u8],
+        byte_index: u64
+    )
+        requires byte_index < destination.length
+        terminates by destination.length - byte_index
+        reaches none
+    {
+        destination[byte_index] = |binary_codec|::read_u8(cursor, input).value;
+        step(cursor, input, destination, byte_index + 1u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Broadway, Starlet, Hollywood, IPC, NAND, IOS/BT encoders
+// ---------------------------------------------------------------------------
+
+machine encode_broadway_state(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output: @mutable [u8],
+    cpu: @|ppc_regs|::PpcCoreState
+)
+    reaches none
+{
+    write_u32_array(cursor, output, @cpu.gpr[..]);
+    write_fprs(cursor, output, cpu, 0u64);
+    |binary_codec|::write_u32_le(cursor, output, cpu.pc);
+    |binary_codec|::write_u32_le(cursor, output, cpu.cr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.lr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.ctr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.xer);
+    |binary_codec|::write_u32_le(cursor, output, cpu.fpscr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.msr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.srr0);
+    |binary_codec|::write_u32_le(cursor, output, cpu.srr1);
+    |binary_codec|::write_u32_le(cursor, output, cpu.dar);
+    |binary_codec|::write_u32_le(cursor, output, cpu.dsisr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.sdr1);
+    write_u32_array(cursor, output, @cpu.sprg[..]);
+    |binary_codec|::write_u32_le(cursor, output, cpu.dec);
+    |binary_codec|::write_u64_le(cursor, output, cpu.timebase);
+    |binary_codec|::write_u32_le(cursor, output, cpu.hid0);
+    |binary_codec|::write_u32_le(cursor, output, cpu.hid1);
+    |binary_codec|::write_u32_le(cursor, output, cpu.hid2);
+    |binary_codec|::write_u32_le(cursor, output, cpu.hid4);
+    |binary_codec|::write_u32_le(cursor, output, cpu.ear);
+    |binary_codec|::write_u32_le(cursor, output, cpu.sia);
+    |binary_codec|::write_u32_le(cursor, output, cpu.wpar);
+    |binary_codec|::write_u32_le(cursor, output, cpu.l2cr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.ictc);
+    write_u32_array(cursor, output, @cpu.thrm[..]);
+    |binary_codec|::write_u32_le(cursor, output, cpu.mmcr0);
+    |binary_codec|::write_u32_le(cursor, output, cpu.mmcr1);
+    write_u32_array(cursor, output, @cpu.pmc[..]);
+    |binary_codec|::write_u32_le(cursor, output, cpu.dabr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.iabr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.dmau);
+    |binary_codec|::write_u32_le(cursor, output, cpu.dmal);
+    write_u32_array(cursor, output, @cpu.gqr[..]);
+    write_u32_array(cursor, output, @cpu.segment_regs[..]);
+    write_bats(cursor, output, @cpu.ibat[..], 0u64);
+    write_bats(cursor, output, @cpu.dbat[..], 0u64);
+    |binary_codec|::write_bool8(cursor, output, cpu.reservation_valid);
+    |binary_codec|::write_u8(cursor, output, ppc_model_to_u8(cpu.model));
+    |binary_codec|::write_bool8(cursor, output, cpu.halted);
+    |binary_codec|::write_u8(cursor, output, fault_policy_to_u8(cpu.fault_policy));
+    |binary_codec|::write_u32_le(cursor, output, cpu.reservation_address);
+    |binary_codec|::write_u32_le(cursor, output, cpu.console_index);
+    |binary_codec|::write_u64_le(cursor, output, cpu.total_cycles);
+
+    machine write_fprs(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        cpu: @|ppc_regs|::PpcCoreState,
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> write_one_fpr(cursor, output, cpu, reg_index)
+        }
+    }
+
+    machine write_one_fpr(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        cpu: @|ppc_regs|::PpcCoreState,
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        |binary_codec|::write_u64_le(cursor, output, |float|::to_bits(cpu.fpr[reg_index].ps0));
+        |binary_codec|::write_u64_le(cursor, output, |float|::to_bits(cpu.fpr[reg_index].ps1));
+        write_fprs(cursor, output, cpu, reg_index + 1u64);
+    }
+
+    machine write_bats(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        bats: @[|ppc_regs|::BatRegister],
+        bat_index: u64
+    )
+        requires bat_index <= bats.length
+        terminates by bats.length - bat_index
+        reaches none
+    {
+        transition bat_index < bats.length {
+            false -> {},
+            true -> write_one_bat(cursor, output, bats, bat_index)
+        }
+    }
+
+    machine write_one_bat(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        bats: @[|ppc_regs|::BatRegister],
+        bat_index: u64
+    )
+        requires bat_index < bats.length
+        terminates by bats.length - bat_index
+        reaches none
+    {
+        |binary_codec|::write_u32_le(cursor, output, bats[bat_index].upper);
+        |binary_codec|::write_u32_le(cursor, output, bats[bat_index].lower);
+        write_bats(cursor, output, bats, bat_index + 1u64);
+    }
+}
+
+machine encode_starlet_state(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output: @mutable [u8],
+    cpu: @|console|::WiiConsole
+)
+    reaches none
+{
+    write_u32_array(cursor, output, @cpu.starlet.core.gpr[..]);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.core.cpsr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.core.spsr);
+    write_u32_array(cursor, output, @cpu.starlet.core.fiq_r8_r14[..]);
+    write_u32_array(cursor, output, @cpu.starlet.core.svc_r13_r14[..]);
+    write_u32_array(cursor, output, @cpu.starlet.core.abt_r13_r14[..]);
+    write_u32_array(cursor, output, @cpu.starlet.core.irq_r13_r14[..]);
+    write_u32_array(cursor, output, @cpu.starlet.core.und_r13_r14[..]);
+    write_u32_array(cursor, output, @cpu.starlet.core.usr_r8_r14[..]);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.core.spsr_fiq);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.core.spsr_svc);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.core.spsr_abt);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.core.spsr_irq);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.core.spsr_und);
+    |binary_codec|::write_bool8(cursor, output, cpu.starlet.core.pipeline_flushed);
+    |binary_codec|::write_bool8(cursor, output, cpu.starlet.core.halted);
+    |binary_codec|::write_u8(cursor, output, arm_arch_to_u8(cpu.starlet.core.architecture));
+    |binary_codec|::write_u8(cursor, output, fault_policy_to_u8(cpu.starlet.core.fault_policy));
+    |binary_codec|::write_u64_le(cursor, output, cpu.starlet.core.total_cycles);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.core.console_index);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.core.open_bus_storm_counter);
+
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.control);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.ttbr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.dacr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.dfsr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.ifsr);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.far);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.dtcm_region);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.itcm_region);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.fcse_pid);
+    |binary_codec|::write_u32_le(cursor, output, cpu.starlet.cp15.context_id);
+}
+
+machine encode_hollywood_and_ipc_and_nand(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output: @mutable [u8],
+    wii: @|console|::WiiConsole
+)
+    reaches none
+{
+    let hw: |hollywood|::HollywoodState = wii.hollywood;
+    |binary_codec|::write_u32_le(cursor, output, hw.hw_timer);
+    |binary_codec|::write_u32_le(cursor, output, hw.hw_alarm);
+    write_clock_domain(cursor, output, hw.timer_clock);
+    |binary_codec|::write_u32_le(cursor, output, hw.ppc_irq_flag);
+    |binary_codec|::write_u32_le(cursor, output, hw.ppc_irq_mask);
+    |binary_codec|::write_u32_le(cursor, output, hw.arm_irq_flag);
+    |binary_codec|::write_u32_le(cursor, output, hw.arm_irq_mask);
+    |binary_codec|::write_u32_le(cursor, output, hw.hw_ahbprot);
+    |binary_codec|::write_bool8(cursor, output, hw.strict_ahbprot_faults);
+    |binary_codec|::write_u8(cursor, output, 0u8);
+    |binary_codec|::write_u16_le(cursor, output, 0u16);
+    |binary_codec|::write_u64_le(cursor, output, hw.ahbprot_violation_count);
+    |binary_codec|::write_u32_le(cursor, output, hw.last_ahbprot_violation_addr);
+    |binary_codec|::write_u32_le(cursor, output, hw.hw_mem2_prot);
+    |binary_codec|::write_u64_le(cursor, output, hw.mem2_prot_violation_count);
+    |binary_codec|::write_u32_le(cursor, output, hw.last_mem2_prot_violation_addr);
+    |binary_codec|::write_u32_le(cursor, output, hw.hw_gpiob_out);
+    |binary_codec|::write_u32_le(cursor, output, hw.hw_gpiob_dir);
+    |binary_codec|::write_u32_le(cursor, output, hw.hw_gpiob_in);
+    |binary_codec|::write_u32_le(cursor, output, hw.hw_boot0);
+    |binary_codec|::write_u32_le(cursor, output, hw.hw_resets);
+
+    |binary_codec|::write_u32_le(cursor, output, hw.nand_regs.ctrl);
+    |binary_codec|::write_u32_le(cursor, output, hw.nand_regs.config);
+    |binary_codec|::write_u32_le(cursor, output, hw.nand_regs.addr1);
+    |binary_codec|::write_u32_le(cursor, output, hw.nand_regs.addr2);
+    |binary_codec|::write_u32_le(cursor, output, hw.nand_regs.databuf);
+    |binary_codec|::write_u32_le(cursor, output, hw.nand_regs.eccbuf);
+    |binary_codec|::write_u32_le(cursor, output, hw.nand_regs.data_port);
+    |binary_codec|::write_u32_le(cursor, output, hw.nand_regs.queried_block_index);
+    |binary_codec|::write_u64_le(cursor, output, hw.nand_regs.command_count);
+
+    |binary_codec|::write_u32_le(cursor, output, hw.aes_regs.ctrl);
+    |binary_codec|::write_u32_le(cursor, output, hw.aes_regs.src_addr);
+    |binary_codec|::write_u32_le(cursor, output, hw.aes_regs.dst_addr);
+    |binary_codec|::write_u32_le(cursor, output, hw.aes_regs.key_fifo);
+    |binary_codec|::write_u32_le(cursor, output, hw.aes_regs.iv_fifo);
+    |binary_codec|::write_bytes(cursor, output, @hw.aes_regs.key[..]);
+    |binary_codec|::write_bytes(cursor, output, @hw.aes_regs.iv[..]);
+    |binary_codec|::write_u64_le(cursor, output, hw.aes_regs.operation_count);
+
+    |binary_codec|::write_u32_le(cursor, output, hw.sha_regs.ctrl);
+    |binary_codec|::write_u32_le(cursor, output, hw.sha_regs.src_addr);
+    write_u32_array(cursor, output, @hw.sha_regs.digest[..]);
+    |binary_codec|::write_u64_le(cursor, output, hw.sha_regs.operation_count);
+
+    |binary_codec|::write_u32_le(cursor, output, hw.ohci0_regs.control);
+    |binary_codec|::write_u32_le(cursor, output, hw.ohci0_regs.command_status);
+    |binary_codec|::write_u32_le(cursor, output, hw.ohci0_regs.interrupt_status);
+    |binary_codec|::write_u32_le(cursor, output, hw.ohci0_regs.interrupt_enable);
+
+    |binary_codec|::write_u32_le(cursor, output, hw.ohci1_regs.control);
+    |binary_codec|::write_u32_le(cursor, output, hw.ohci1_regs.command_status);
+    |binary_codec|::write_u32_le(cursor, output, hw.ohci1_regs.interrupt_status);
+    |binary_codec|::write_u32_le(cursor, output, hw.ohci1_regs.interrupt_enable);
+
+    |binary_codec|::write_u32_le(cursor, output, hw.sd0_regs.block_size);
+    |binary_codec|::write_u32_le(cursor, output, hw.sd0_regs.argument);
+    |binary_codec|::write_u32_le(cursor, output, hw.sd0_regs.command);
+    |binary_codec|::write_u32_le(cursor, output, hw.sd0_regs.present_state);
+    |binary_codec|::write_u32_le(cursor, output, hw.sd0_regs.host_control);
+    |binary_codec|::write_u32_le(cursor, output, hw.sd0_regs.irq_status);
+
+    // IPC mailbox
+    let mailbox: |ipc|::HollywoodIpc = wii.ipc;
+    |binary_codec|::write_u32_le(cursor, output, mailbox.ppc_msg);
+    |binary_codec|::write_u32_le(cursor, output, mailbox.arm_msg);
+    |binary_codec|::write_bool8(cursor, output, mailbox.x1_execute);
+    |binary_codec|::write_bool8(cursor, output, mailbox.x2_ack);
+    |binary_codec|::write_bool8(cursor, output, mailbox.y1_reply);
+    |binary_codec|::write_bool8(cursor, output, mailbox.y2_ack);
+    |binary_codec|::write_bool8(cursor, output, mailbox.iy1_ppc_irq_enable);
+    |binary_codec|::write_bool8(cursor, output, mailbox.iy2_ppc_irq_enable);
+    |binary_codec|::write_bool8(cursor, output, mailbox.ix1_arm_irq_enable);
+    |binary_codec|::write_bool8(cursor, output, mailbox.ix2_arm_irq_enable);
+    |binary_codec|::write_bool8(cursor, output, mailbox.deadlock_detected);
+    |binary_codec|::write_u8(cursor, output, 0u8);
+    |binary_codec|::write_u16_le(cursor, output, 0u16);
+    |binary_codec|::write_u64_le(cursor, output, mailbox.ppc_to_arm_count);
+    |binary_codec|::write_u64_le(cursor, output, mailbox.arm_to_ppc_count);
+    |binary_codec|::write_u64_le(cursor, output, mailbox.stall_cycles);
+    |binary_codec|::write_u64_le(cursor, output, mailbox.deadlock_threshold);
+
+    // SLC NAND state
+    let nand: |flash_nand|::NandChipState = wii.nand;
+    |binary_codec|::write_u32_le(cursor, output, nand.page_data_size);
+    |binary_codec|::write_u32_le(cursor, output, nand.spare_size);
+    |binary_codec|::write_u32_le(cursor, output, nand.pages_per_block);
+    |binary_codec|::write_u32_le(cursor, output, nand.row_address);
+    |binary_codec|::write_u32_le(cursor, output, nand.last_computed_ecc);
+    |binary_codec|::write_u16_le(cursor, output, nand.column_address);
+    |binary_codec|::write_u8(cursor, output, nand_phase_to_u8(nand.phase));
+    |binary_codec|::write_u8(cursor, output, nand.active_command);
+    |binary_codec|::write_u8(cursor, output, nand.address_bytes_expected);
+    |binary_codec|::write_u8(cursor, output, nand.address_bytes_received);
+    |binary_codec|::write_u8(cursor, output, nand.status_register);
+    |binary_codec|::write_bool8(cursor, output, nand.write_protected);
+    |binary_codec|::write_bool8(cursor, output, nand.ecc_enabled);
+    |binary_codec|::write_u8(cursor, output, nand_ecc_to_u8(nand.last_ecc_status));
+    |binary_codec|::write_u8(cursor, output, nand.id_read_index);
+    |binary_codec|::write_u8(cursor, output, 0u8);
+    write_u64_array(cursor, output, @nand.bad_block_bitmap[..]);
+
+    machine write_u64_array(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        words: @[u64]
+    )
+        reaches none
+    {
+        step(cursor, output, words, 0u64)
+
+        machine step(
+            cursor: @mutable |binary_codec|::BinaryCursor,
+            output: @mutable [u8],
+            words: @[u64],
+            word_index: u64
+        )
+            requires word_index <= words.length
+            terminates by words.length - word_index
+            reaches none
+        {
+            transition word_index < words.length {
+                false -> {},
+                true -> write_one(cursor, output, words, word_index)
+            }
+        }
+
+        machine write_one(
+            cursor: @mutable |binary_codec|::BinaryCursor,
+            output: @mutable [u8],
+            words: @[u64],
+            word_index: u64
+        )
+            requires word_index < words.length
+            terminates by words.length - word_index
+            reaches none
+        {
+            |binary_codec|::write_u64_le(cursor, output, words[word_index]);
+            step(cursor, output, words, word_index + 1u64);
+        }
+    }
+}
+
+machine encode_ios_and_bluetooth(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    output: @mutable [u8],
+    ios_state: @|ios_ipc|::IosServiceState
+)
+    reaches none
+{
+    write_fds(cursor, output, ios_state, 0u64);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.device_id);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.ios_version);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.active_title_id_hi);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.active_title_id_lo);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.installed_title_count);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.di_reset_count);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.fs_file_size);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.fs_created_entries);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.stm_led_mode);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.oh0_device_count);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.last_command);
+    |binary_codec|::write_u32_le(cursor, output, i32_to_u32_bits(ios_state.last_result));
+    |binary_codec|::write_u64_le(cursor, output, ios_state.oh0_transfer_count);
+    |binary_codec|::write_u64_le(cursor, output, ios_state.dispatched_requests);
+    |binary_codec|::write_bool8(cursor, output, ios_state.disc_inserted);
+    |binary_codec|::write_bool8(cursor, output, ios_state.stm_hot_reset_requested);
+    |binary_codec|::write_bool8(cursor, output, ios_state.stm_shutdown_requested);
+    |binary_codec|::write_bool8(cursor, output, ios_state.stm_vi_dimming_enabled);
+    |binary_codec|::write_bytes(cursor, output, @ios_state.disc_id[..]);
+    |binary_codec|::write_bytes(cursor, output, @ios_state.di_sector_window[..]);
+    |binary_codec|::write_bytes(cursor, output, @ios_state.fs_scratch[..]);
+
+    // Bluetooth HCI + 4x Wiimote channels
+    |binary_codec|::write_bool8(cursor, output, ios_state.bt.initialized);
+    |binary_codec|::write_u8(cursor, output, ios_state.bt.scan_enable);
+    |binary_codec|::write_bytes(cursor, output, @ios_state.bt.local_bd_addr[..]);
+    write_channels(cursor, output, ios_state, 0u64);
+    |binary_codec|::write_bool8(cursor, output, ios_state.bt.pending_event_valid);
+    |binary_codec|::write_bool8(cursor, output, ios_state.bt.pending_acl_valid);
+    |binary_codec|::write_u16_le(cursor, output, 0u16);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.bt.pending_event_len);
+    |binary_codec|::write_u32_le(cursor, output, ios_state.bt.pending_acl_len);
+    |binary_codec|::write_bytes(cursor, output, @ios_state.bt.pending_event[..]);
+    |binary_codec|::write_bytes(cursor, output, @ios_state.bt.pending_acl[..]);
+    |binary_codec|::write_u64_le(cursor, output, ios_state.bt.hci_command_count);
+    |binary_codec|::write_u64_le(cursor, output, ios_state.bt.acl_tx_count);
+    |binary_codec|::write_u64_le(cursor, output, ios_state.bt.acl_rx_count);
+
+    machine write_fds(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        ios_state: @|ios_ipc|::IosServiceState,
+        slot_index: u64
+    )
+        requires slot_index <= 16u64
+        terminates by 16u64 - slot_index
+        reaches none
+    {
+        transition slot_index < 16u64 {
+            false -> {},
+            true -> write_one_fd(cursor, output, ios_state, slot_index)
+        }
+    }
+
+    machine write_one_fd(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        ios_state: @|ios_ipc|::IosServiceState,
+        slot_index: u64
+    )
+        requires slot_index < 16u64
+        terminates by 16u64 - slot_index
+        reaches none
+    {
+        let entry: |ios_ipc|::IosFdEntry = ios_state.fds[slot_index];
+        |binary_codec|::write_bool8(cursor, output, entry.in_use);
+        |binary_codec|::write_u8(cursor, output, ios_device_to_u8(entry.device));
+        |binary_codec|::write_u16_le(cursor, output, 0u16);
+        |binary_codec|::write_u32_le(cursor, output, entry.open_mode);
+        |binary_codec|::write_u32_le(cursor, output, entry.seek_offset);
+        write_fds(cursor, output, ios_state, slot_index + 1u64);
+    }
+
+    machine write_channels(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        ios_state: @|ios_ipc|::IosServiceState,
+        player_index: u64
+    )
+        requires player_index <= 4u64
+        terminates by 4u64 - player_index
+        reaches none
+    {
+        transition player_index < 4u64 {
+            false -> {},
+            true -> write_one_channel(cursor, output, ios_state, player_index)
+        }
+    }
+
+    machine write_one_channel(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        ios_state: @|ios_ipc|::IosServiceState,
+        player_index: u64
+    )
+        requires player_index < 4u64
+        terminates by 4u64 - player_index
+        reaches none
+    {
+        let channel: |wiimote_bt|::WiimoteChannel = ios_state.bt.channels[player_index];
+        |binary_codec|::write_bool8(cursor, output, channel.connected);
+        |binary_codec|::write_u8(cursor, output, channel.report_mode);
+        |binary_codec|::write_bool8(cursor, output, channel.continuous_reporting);
+        |binary_codec|::write_bool8(cursor, output, channel.rumble_active);
+        |binary_codec|::write_u8(cursor, output, channel.player_leds);
+        |binary_codec|::write_bool8(cursor, output, channel.ir_enabled);
+        |binary_codec|::write_bool8(cursor, output, channel.extension_encrypted);
+        |binary_codec|::write_u8(cursor, output, channel.battery_level);
+        |binary_codec|::write_u16_le(cursor, output, channel.acl_handle);
+        |binary_codec|::write_u16_le(cursor, output, channel.hid_ctrl_cid);
+        |binary_codec|::write_u16_le(cursor, output, channel.hid_intr_cid);
+        |binary_codec|::write_u16_le(cursor, output, channel.buttons);
+        |binary_codec|::write_u16_le(cursor, output, channel.accel_x);
+        |binary_codec|::write_u16_le(cursor, output, channel.accel_y);
+        |binary_codec|::write_u16_le(cursor, output, channel.accel_z);
+        |binary_codec|::write_u16_le(cursor, output, 0u16);
+        |binary_codec|::write_bytes(cursor, output, @channel.bd_addr[..]);
+        |binary_codec|::write_u16_le(cursor, output, 0u16);
+        write_ir_dots(cursor, output, @channel, 0u64);
+        |binary_codec|::write_bool8(cursor, output, channel.nunchuk.connected);
+        |binary_codec|::write_u8(cursor, output, channel.nunchuk.stick_x);
+        |binary_codec|::write_u8(cursor, output, channel.nunchuk.stick_y);
+        |binary_codec|::write_bool8(cursor, output, channel.nunchuk.button_c);
+        |binary_codec|::write_bool8(cursor, output, channel.nunchuk.button_z);
+        |binary_codec|::write_u8(cursor, output, 0u8);
+        |binary_codec|::write_u16_le(cursor, output, channel.nunchuk.accel_x);
+        |binary_codec|::write_u16_le(cursor, output, channel.nunchuk.accel_y);
+        |binary_codec|::write_u16_le(cursor, output, channel.nunchuk.accel_z);
+        |binary_codec|::write_u64_le(cursor, output, channel.output_report_count);
+        |binary_codec|::write_u64_le(cursor, output, channel.input_report_count);
+        write_channels(cursor, output, ios_state, player_index + 1u64);
+    }
+
+    machine write_ir_dots(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        channel: @|wiimote_bt|::WiimoteChannel,
+        dot_index: u64
+    )
+        requires dot_index <= 4u64
+        terminates by 4u64 - dot_index
+        reaches none
+    {
+        transition dot_index < 4u64 {
+            false -> {},
+            true -> write_one_dot(cursor, output, channel, dot_index)
+        }
+    }
+
+    machine write_one_dot(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        output: @mutable [u8],
+        channel: @|wiimote_bt|::WiimoteChannel,
+        dot_index: u64
+    )
+        requires dot_index < 4u64
+        terminates by 4u64 - dot_index
+        reaches none
+    {
+        let dot: |wiimote_bt|::WiimoteIrDot = channel.ir_dots[dot_index];
+        |binary_codec|::write_u16_le(cursor, output, dot.x);
+        |binary_codec|::write_u16_le(cursor, output, dot.y);
+        |binary_codec|::write_u8(cursor, output, dot.size);
+        |binary_codec|::write_bool8(cursor, output, dot.visible);
+        |binary_codec|::write_u16_le(cursor, output, 0u16);
+        write_ir_dots(cursor, output, channel, dot_index + 1u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `"SWIST001"` Serializer
+// ---------------------------------------------------------------------------
+
+public machine serialize_wii_savestate(
+    wii: @|console|::WiiConsole,
+    ios_state: @|ios_ipc|::IosServiceState,
+    mem1: @[u8],
+    mem2: @[u8],
+    sram: @[u8],
+    nand_backing: @[u8],
+    output: @mutable [u8]
+) -> WiiSavestateEncodeResult
+    reaches none
+{
+    let required: u64 = wii_savestate_encoded_size(mem1.length, mem2.length, sram.length, nand_backing.length);
+    transition (required >= SWIST_HEADER_BYTES) && (output.length >= required) {
+        false -> WiiSavestateEncodeResult::BufferTooSmall { required_bytes: required },
+        true -> encode_payload(wii, ios_state, mem1, mem2, sram, nand_backing, output, required)
+    }
+
+    machine encode_payload(
+        wii: @|console|::WiiConsole,
+        ios_state: @|ios_ipc|::IosServiceState,
+        mem1: @[u8],
+        mem2: @[u8],
+        sram: @[u8],
+        nand_backing: @[u8],
+        output: @mutable [u8],
+        required: u64
+    ) -> WiiSavestateEncodeResult
+        requires required >= SWIST_HEADER_BYTES && required <= output.length
+        reaches none
+    {
+        mutable cursor: |binary_codec|::BinaryCursor = |binary_codec|::create_cursor();
+
+        // 8-byte Magic: "SWIST001"
+        |binary_codec|::write_u8(@mutable cursor, output, 0x53u8);
+        |binary_codec|::write_u8(@mutable cursor, output, 0x57u8);
+        |binary_codec|::write_u8(@mutable cursor, output, 0x49u8);
+        |binary_codec|::write_u8(@mutable cursor, output, 0x53u8);
+        |binary_codec|::write_u8(@mutable cursor, output, 0x54u8);
+        |binary_codec|::write_u8(@mutable cursor, output, 0x30u8);
+        |binary_codec|::write_u8(@mutable cursor, output, 0x30u8);
+        |binary_codec|::write_u8(@mutable cursor, output, 0x31u8);
+
+        |binary_codec|::write_u32_le(@mutable cursor, output, SWIST_VERSION);
+        |binary_codec|::write_u32_le(@mutable cursor, output, SWIST_FLAG_HAS_IOS | SWIST_FLAG_HAS_MEMORY);
+        |binary_codec|::write_u64_le(@mutable cursor, output, mem1.length);
+        |binary_codec|::write_u64_le(@mutable cursor, output, mem2.length);
+        |binary_codec|::write_u64_le(@mutable cursor, output, sram.length);
+        |binary_codec|::write_u64_le(@mutable cursor, output, nand_backing.length);
+        |binary_codec|::write_u64_le(@mutable cursor, output, required);
+        // Placeholder for 64-bit FNV-1a checksum at offset 56..64.
+        |binary_codec|::write_u64_le(@mutable cursor, output, 0u64);
+
+        // Section 1: Console metadata & clocks (112 bytes)
+        |binary_codec|::write_u32_le(@mutable cursor, output, wii.console_index);
+        |binary_codec|::write_u8(@mutable cursor, output, fault_policy_to_u8(wii.fault_policy));
+        |binary_codec|::write_u8(@mutable cursor, output, 0u8);
+        |binary_codec|::write_u16_le(@mutable cursor, output, 0u16);
+        |binary_codec|::write_u64_le(@mutable cursor, output, wii.broadway_steps);
+        |binary_codec|::write_u64_le(@mutable cursor, output, wii.starlet_steps);
+        |binary_codec|::write_u64_le(@mutable cursor, output, wii.master_clock.ticks);
+        write_clock_domain(@mutable cursor, output, wii.broadway_clock);
+        write_clock_domain(@mutable cursor, output, wii.starlet_clock);
+
+        // Section 2..7: CPUs, Hollywood, IPC, NAND, IOS/BT
+        encode_broadway_state(@mutable cursor, output, @wii.broadway);
+        encode_starlet_state(@mutable cursor, output, wii);
+        encode_hollywood_and_ipc_and_nand(@mutable cursor, output, wii);
+        encode_ios_and_bluetooth(@mutable cursor, output, ios_state);
+
+        // Section 8: Memory slices
+        |binary_codec|::write_bytes(@mutable cursor, output, mem1);
+        |binary_codec|::write_bytes(@mutable cursor, output, mem2);
+        |binary_codec|::write_bytes(@mutable cursor, output, sram);
+        |binary_codec|::write_bytes(@mutable cursor, output, nand_backing);
+
+        let layout_ok: bool8 = (!cursor.overflowed) && (cursor.offset == required);
+        transition layout_ok {
+            false -> WiiSavestateEncodeResult::InternalLayoutError,
+            true -> finalize_checksum(output, required)
+        }
+    }
+
+    machine finalize_checksum(
+        output: @mutable [u8],
+        required: u64
+    ) -> WiiSavestateEncodeResult
+        requires required >= SWIST_HEADER_BYTES && required <= output.length
+        reaches none
+    {
+        let checksum: u64 = compute_swist_checksum(@$output, required);
+        mutable patch_cursor: |binary_codec|::BinaryCursor = |binary_codec|::BinaryCursor { offset: 56u64, overflowed: false };
+        |binary_codec|::write_u64_le(@mutable patch_cursor, output, checksum);
+        WiiSavestateEncodeResult::Encoded { bytes_written: required, checksum: checksum }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoders for Broadway, Starlet, Hollywood, IPC, NAND, IOS/BT
+// ---------------------------------------------------------------------------
+
+machine decode_broadway_state(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input: @[u8],
+    cpu: @mutable |ppc_regs|::PpcCoreState
+) -> bool8
+    reaches none
+{
+    read_u32_array(cursor, input, @mutable cpu.gpr[..]);
+    read_fprs(cursor, input, cpu, 0u64);
+    cpu.pc = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.cr = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.lr = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.ctr = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.xer = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.fpscr = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.msr = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.srr0 = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.srr1 = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.dar = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.dsisr = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.sdr1 = |binary_codec|::read_u32_le(cursor, input).value;
+    read_u32_array(cursor, input, @mutable cpu.sprg[..]);
+    cpu.dec = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.timebase = |binary_codec|::read_u64_le(cursor, input).value;
+    cpu.hid0 = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.hid1 = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.hid2 = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.hid4 = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.ear = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.sia = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.wpar = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.l2cr = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.ictc = |binary_codec|::read_u32_le(cursor, input).value;
+    read_u32_array(cursor, input, @mutable cpu.thrm[..]);
+    cpu.mmcr0 = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.mmcr1 = |binary_codec|::read_u32_le(cursor, input).value;
+    read_u32_array(cursor, input, @mutable cpu.pmc[..]);
+    cpu.dabr = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.iabr = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.dmau = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.dmal = |binary_codec|::read_u32_le(cursor, input).value;
+    read_u32_array(cursor, input, @mutable cpu.gqr[..]);
+    read_u32_array(cursor, input, @mutable cpu.segment_regs[..]);
+    read_bats(cursor, input, @mutable cpu.ibat[..], 0u64);
+    read_bats(cursor, input, @mutable cpu.dbat[..], 0u64);
+    let reservation_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let model_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let halted_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let policy_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    cpu.reservation_valid = reservation_tag == 1u8;
+    cpu.model = ppc_model_from_u8(model_tag);
+    cpu.halted = halted_tag == 1u8;
+    cpu.fault_policy = fault_policy_from_u8(policy_tag);
+    cpu.reservation_address = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.console_index = |binary_codec|::read_u32_le(cursor, input).value;
+    cpu.total_cycles = |binary_codec|::read_u64_le(cursor, input).value;
+
+    (!cursor.overflowed) && is_canonical_bool(reservation_tag) && (model_tag <= 1u8) && is_canonical_bool(halted_tag) && (policy_tag <= 2u8)
+
+    machine read_fprs(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        reg_index: u64
+    )
+        requires reg_index <= 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u64 {
+            false -> {},
+            true -> read_one_fpr(cursor, input, cpu, reg_index)
+        }
+    }
+
+    machine read_one_fpr(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        cpu: @mutable |ppc_regs|::PpcCoreState,
+        reg_index: u64
+    )
+        requires reg_index < 32u64
+        terminates by 32u64 - reg_index
+        reaches none
+    {
+        let ps0_bits: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+        let ps1_bits: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+        cpu.fpr[reg_index] = |ppc_regs|::PairedSingleReg {
+            ps0: |float|::from_bits(ps0_bits),
+            ps1: |float|::from_bits(ps1_bits)
+        };
+        read_fprs(cursor, input, cpu, reg_index + 1u64);
+    }
+
+    machine read_bats(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        bats: @mutable [|ppc_regs|::BatRegister],
+        bat_index: u64
+    )
+        requires bat_index <= bats.length
+        terminates by bats.length - bat_index
+        reaches none
+    {
+        transition bat_index < bats.length {
+            false -> {},
+            true -> read_one_bat(cursor, input, bats, bat_index)
+        }
+    }
+
+    machine read_one_bat(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        bats: @mutable [|ppc_regs|::BatRegister],
+        bat_index: u64
+    )
+        requires bat_index < bats.length
+        terminates by bats.length - bat_index
+        reaches none
+    {
+        let upper_word: u32 = |binary_codec|::read_u32_le(cursor, input).value;
+        let lower_word: u32 = |binary_codec|::read_u32_le(cursor, input).value;
+        bats[bat_index] = |ppc_regs|::BatRegister { upper: upper_word, lower: lower_word };
+        read_bats(cursor, input, bats, bat_index + 1u64);
+    }
+}
+
+machine decode_starlet_state(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input: @[u8],
+    wii: @mutable |console|::WiiConsole
+) -> bool8
+    reaches none
+{
+    read_u32_array(cursor, input, @mutable wii.starlet.core.gpr[..]);
+    wii.starlet.core.cpsr = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.core.spsr = |binary_codec|::read_u32_le(cursor, input).value;
+    read_u32_array(cursor, input, @mutable wii.starlet.core.fiq_r8_r14[..]);
+    read_u32_array(cursor, input, @mutable wii.starlet.core.svc_r13_r14[..]);
+    read_u32_array(cursor, input, @mutable wii.starlet.core.abt_r13_r14[..]);
+    read_u32_array(cursor, input, @mutable wii.starlet.core.irq_r13_r14[..]);
+    read_u32_array(cursor, input, @mutable wii.starlet.core.und_r13_r14[..]);
+    read_u32_array(cursor, input, @mutable wii.starlet.core.usr_r8_r14[..]);
+    wii.starlet.core.spsr_fiq = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.core.spsr_svc = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.core.spsr_abt = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.core.spsr_irq = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.core.spsr_und = |binary_codec|::read_u32_le(cursor, input).value;
+    let flushed_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let halted_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let arch_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let policy_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    wii.starlet.core.pipeline_flushed = flushed_tag == 1u8;
+    wii.starlet.core.halted = halted_tag == 1u8;
+    wii.starlet.core.architecture = arm_arch_from_u8(arch_tag);
+    wii.starlet.core.fault_policy = fault_policy_from_u8(policy_tag);
+    wii.starlet.core.total_cycles = |binary_codec|::read_u64_le(cursor, input).value;
+    wii.starlet.core.console_index = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.core.open_bus_storm_counter = |binary_codec|::read_u32_le(cursor, input).value;
+
+    wii.starlet.cp15.control = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.cp15.ttbr = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.cp15.dacr = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.cp15.dfsr = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.cp15.ifsr = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.cp15.far = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.cp15.dtcm_region = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.cp15.itcm_region = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.cp15.fcse_pid = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.starlet.cp15.context_id = |binary_codec|::read_u32_le(cursor, input).value;
+
+    (!cursor.overflowed) && is_canonical_bool(flushed_tag) && is_canonical_bool(halted_tag) && (arch_tag <= 1u8) && (policy_tag <= 2u8)
+}
+
+machine decode_hollywood_and_ipc_and_nand(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input: @[u8],
+    wii: @mutable |console|::WiiConsole
+) -> bool8
+    reaches none
+{
+    wii.hollywood.hw_timer = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.hw_alarm = |binary_codec|::read_u32_le(cursor, input).value;
+    let timer_domain: DecodedClockDomain = read_clock_domain(cursor, input);
+    wii.hollywood.timer_clock = timer_domain.domain;
+    wii.hollywood.ppc_irq_flag = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.ppc_irq_mask = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.arm_irq_flag = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.arm_irq_mask = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.hw_ahbprot = |binary_codec|::read_u32_le(cursor, input).value;
+    let strict_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let hw_pad0: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let hw_pad1: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+    wii.hollywood.strict_ahbprot_faults = strict_tag == 1u8;
+    wii.hollywood.ahbprot_violation_count = |binary_codec|::read_u64_le(cursor, input).value;
+    wii.hollywood.last_ahbprot_violation_addr = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.hw_mem2_prot = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.mem2_prot_violation_count = |binary_codec|::read_u64_le(cursor, input).value;
+    wii.hollywood.last_mem2_prot_violation_addr = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.hw_gpiob_out = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.hw_gpiob_dir = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.hw_gpiob_in = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.hw_boot0 = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.hw_resets = |binary_codec|::read_u32_le(cursor, input).value;
+
+    wii.hollywood.nand_regs.ctrl = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.nand_regs.config = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.nand_regs.addr1 = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.nand_regs.addr2 = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.nand_regs.databuf = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.nand_regs.eccbuf = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.nand_regs.data_port = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.nand_regs.queried_block_index = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.nand_regs.command_count = |binary_codec|::read_u64_le(cursor, input).value;
+
+    wii.hollywood.aes_regs.ctrl = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.aes_regs.src_addr = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.aes_regs.dst_addr = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.aes_regs.key_fifo = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.aes_regs.iv_fifo = |binary_codec|::read_u32_le(cursor, input).value;
+    read_bytes_into(cursor, input, @mutable wii.hollywood.aes_regs.key[..]);
+    read_bytes_into(cursor, input, @mutable wii.hollywood.aes_regs.iv[..]);
+    wii.hollywood.aes_regs.operation_count = |binary_codec|::read_u64_le(cursor, input).value;
+
+    wii.hollywood.sha_regs.ctrl = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.sha_regs.src_addr = |binary_codec|::read_u32_le(cursor, input).value;
+    read_u32_array(cursor, input, @mutable wii.hollywood.sha_regs.digest[..]);
+    wii.hollywood.sha_regs.operation_count = |binary_codec|::read_u64_le(cursor, input).value;
+
+    wii.hollywood.ohci0_regs.control = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.ohci0_regs.command_status = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.ohci0_regs.interrupt_status = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.ohci0_regs.interrupt_enable = |binary_codec|::read_u32_le(cursor, input).value;
+
+    wii.hollywood.ohci1_regs.control = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.ohci1_regs.command_status = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.ohci1_regs.interrupt_status = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.ohci1_regs.interrupt_enable = |binary_codec|::read_u32_le(cursor, input).value;
+
+    wii.hollywood.sd0_regs.block_size = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.sd0_regs.argument = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.sd0_regs.command = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.sd0_regs.present_state = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.sd0_regs.host_control = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.hollywood.sd0_regs.irq_status = |binary_codec|::read_u32_le(cursor, input).value;
+
+    // IPC mailbox
+    wii.ipc.ppc_msg = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.ipc.arm_msg = |binary_codec|::read_u32_le(cursor, input).value;
+    let x1_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let x2_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let y1_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let y2_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let iy1_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let iy2_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let ix1_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let ix2_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let deadlock_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let ipc_pad0: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let ipc_pad1: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+    wii.ipc.x1_execute = x1_tag == 1u8;
+    wii.ipc.x2_ack = x2_tag == 1u8;
+    wii.ipc.y1_reply = y1_tag == 1u8;
+    wii.ipc.y2_ack = y2_tag == 1u8;
+    wii.ipc.iy1_ppc_irq_enable = iy1_tag == 1u8;
+    wii.ipc.iy2_ppc_irq_enable = iy2_tag == 1u8;
+    wii.ipc.ix1_arm_irq_enable = ix1_tag == 1u8;
+    wii.ipc.ix2_arm_irq_enable = ix2_tag == 1u8;
+    wii.ipc.deadlock_detected = deadlock_tag == 1u8;
+    wii.ipc.ppc_to_arm_count = |binary_codec|::read_u64_le(cursor, input).value;
+    wii.ipc.arm_to_ppc_count = |binary_codec|::read_u64_le(cursor, input).value;
+    wii.ipc.stall_cycles = |binary_codec|::read_u64_le(cursor, input).value;
+    wii.ipc.deadlock_threshold = |binary_codec|::read_u64_le(cursor, input).value;
+
+    // SLC NAND state
+    wii.nand.page_data_size = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.nand.spare_size = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.nand.pages_per_block = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.nand.row_address = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.nand.last_computed_ecc = |binary_codec|::read_u32_le(cursor, input).value;
+    wii.nand.column_address = |binary_codec|::read_u16_le(cursor, input).value;
+    let phase_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    wii.nand.phase = nand_phase_from_u8(phase_tag);
+    wii.nand.active_command = |binary_codec|::read_u8(cursor, input).value;
+    wii.nand.address_bytes_expected = |binary_codec|::read_u8(cursor, input).value;
+    wii.nand.address_bytes_received = |binary_codec|::read_u8(cursor, input).value;
+    wii.nand.status_register = |binary_codec|::read_u8(cursor, input).value;
+    let wp_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let ecc_en_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let ecc_status_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    wii.nand.write_protected = wp_tag == 1u8;
+    wii.nand.ecc_enabled = ecc_en_tag == 1u8;
+    wii.nand.last_ecc_status = nand_ecc_from_u8(ecc_status_tag);
+    wii.nand.id_read_index = |binary_codec|::read_u8(cursor, input).value;
+    let nand_pad: u8 = |binary_codec|::read_u8(cursor, input).value;
+    read_u64_array(cursor, input, @mutable wii.nand.bad_block_bitmap[..]);
+
+    let hw_ok: bool8 = timer_domain.valid && is_canonical_bool(strict_tag) && (hw_pad0 == 0u8) && (hw_pad1 == 0u16);
+    let ipc_ok: bool8 = is_canonical_bool(x1_tag) && is_canonical_bool(x2_tag) && is_canonical_bool(y1_tag) && is_canonical_bool(y2_tag) && is_canonical_bool(iy1_tag)
+        && is_canonical_bool(iy2_tag) && is_canonical_bool(ix1_tag) && is_canonical_bool(ix2_tag) && is_canonical_bool(deadlock_tag) && (ipc_pad0 == 0u8)
+        && (ipc_pad1 == 0u16);
+    let nand_ok: bool8 = (phase_tag <= 6u8) && is_canonical_bool(wp_tag) && is_canonical_bool(ecc_en_tag) && (ecc_status_tag <= 3u8) && (nand_pad == 0u8);
+    (!cursor.overflowed) && hw_ok && ipc_ok && nand_ok
+
+    machine read_u64_array(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        destination: @mutable [u64]
+    )
+        reaches none
+    {
+        step(cursor, input, destination, 0u64)
+
+        machine step(
+            cursor: @mutable |binary_codec|::BinaryCursor,
+            input: @[u8],
+            destination: @mutable [u64],
+            word_index: u64
+        )
+            requires word_index <= destination.length
+            terminates by destination.length - word_index
+            reaches none
+        {
+            transition word_index < destination.length {
+                false -> {},
+                true -> read_one(cursor, input, destination, word_index)
+            }
+        }
+
+        machine read_one(
+            cursor: @mutable |binary_codec|::BinaryCursor,
+            input: @[u8],
+            destination: @mutable [u64],
+            word_index: u64
+        )
+            requires word_index < destination.length
+            terminates by destination.length - word_index
+            reaches none
+        {
+            destination[word_index] = |binary_codec|::read_u64_le(cursor, input).value;
+            step(cursor, input, destination, word_index + 1u64);
+        }
+    }
+}
+
+machine decode_ios_and_bluetooth(
+    cursor: @mutable |binary_codec|::BinaryCursor,
+    input: @[u8],
+    ios_state: @mutable |ios_ipc|::IosServiceState
+) -> bool8
+    reaches none
+{
+    let fds_ok: bool8 = read_fds(cursor, input, ios_state, 0u64, true);
+    ios_state.device_id = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.ios_version = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.active_title_id_hi = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.active_title_id_lo = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.installed_title_count = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.di_reset_count = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.fs_file_size = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.fs_created_entries = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.stm_led_mode = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.oh0_device_count = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.last_command = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.last_result = u32_bits_to_i32(|binary_codec|::read_u32_le(cursor, input).value);
+    ios_state.oh0_transfer_count = |binary_codec|::read_u64_le(cursor, input).value;
+    ios_state.dispatched_requests = |binary_codec|::read_u64_le(cursor, input).value;
+    let disc_ins_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let stm_reset_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let stm_shut_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let stm_dim_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    ios_state.disc_inserted = disc_ins_tag == 1u8;
+    ios_state.stm_hot_reset_requested = stm_reset_tag == 1u8;
+    ios_state.stm_shutdown_requested = stm_shut_tag == 1u8;
+    ios_state.stm_vi_dimming_enabled = stm_dim_tag == 1u8;
+    read_bytes_into(cursor, input, @mutable ios_state.disc_id[..]);
+    read_bytes_into(cursor, input, @mutable ios_state.di_sector_window[..]);
+    read_bytes_into(cursor, input, @mutable ios_state.fs_scratch[..]);
+
+    let bt_init_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    ios_state.bt.initialized = bt_init_tag == 1u8;
+    ios_state.bt.scan_enable = |binary_codec|::read_u8(cursor, input).value;
+    read_bytes_into(cursor, input, @mutable ios_state.bt.local_bd_addr[..]);
+    let channels_ok: bool8 = read_channels(cursor, input, ios_state, 0u64, true);
+    let evt_valid_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let acl_valid_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+    let bt_pad: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+    ios_state.bt.pending_event_valid = evt_valid_tag == 1u8;
+    ios_state.bt.pending_acl_valid = acl_valid_tag == 1u8;
+    ios_state.bt.pending_event_len = |binary_codec|::read_u32_le(cursor, input).value;
+    ios_state.bt.pending_acl_len = |binary_codec|::read_u32_le(cursor, input).value;
+    read_bytes_into(cursor, input, @mutable ios_state.bt.pending_event[..]);
+    read_bytes_into(cursor, input, @mutable ios_state.bt.pending_acl[..]);
+    ios_state.bt.hci_command_count = |binary_codec|::read_u64_le(cursor, input).value;
+    ios_state.bt.acl_tx_count = |binary_codec|::read_u64_le(cursor, input).value;
+    ios_state.bt.acl_rx_count = |binary_codec|::read_u64_le(cursor, input).value;
+
+    let flags_ok: bool8 = is_canonical_bool(disc_ins_tag) && is_canonical_bool(stm_reset_tag) && is_canonical_bool(stm_shut_tag) && is_canonical_bool(stm_dim_tag)
+        && is_canonical_bool(bt_init_tag) && is_canonical_bool(evt_valid_tag) && is_canonical_bool(acl_valid_tag) && (bt_pad == 0u16);
+    (!cursor.overflowed) && fds_ok && channels_ok && flags_ok
+
+    machine read_fds(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        ios_state: @mutable |ios_ipc|::IosServiceState,
+        slot_index: u64,
+        all_valid: bool8
+    ) -> bool8
+        requires slot_index <= 16u64
+        terminates by 16u64 - slot_index
+        reaches none
+    {
+        transition slot_index < 16u64 {
+            false -> all_valid,
+            true -> read_one_fd(cursor, input, ios_state, slot_index, all_valid)
+        }
+    }
+
+    machine read_one_fd(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        ios_state: @mutable |ios_ipc|::IosServiceState,
+        slot_index: u64,
+        all_valid: bool8
+    ) -> bool8
+        requires slot_index < 16u64
+        terminates by 16u64 - slot_index
+        reaches none
+    {
+        let in_use_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let device_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let fd_pad: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let open_mode: u32 = |binary_codec|::read_u32_le(cursor, input).value;
+        let seek_offset: u32 = |binary_codec|::read_u32_le(cursor, input).value;
+        ios_state.fds[slot_index] = |ios_ipc|::IosFdEntry {
+            in_use: in_use_tag == 1u8,
+            device: ios_device_from_u8(device_tag),
+            open_mode: open_mode,
+            seek_offset: seek_offset
+        };
+        let entry_ok: bool8 = is_canonical_bool(in_use_tag) && (device_tag <= 6u8) && (fd_pad == 0u16);
+        read_fds(cursor, input, ios_state, slot_index + 1u64, all_valid && entry_ok)
+    }
+
+    machine read_channels(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        ios_state: @mutable |ios_ipc|::IosServiceState,
+        player_index: u64,
+        all_valid: bool8
+    ) -> bool8
+        requires player_index <= 4u64
+        terminates by 4u64 - player_index
+        reaches none
+    {
+        transition player_index < 4u64 {
+            false -> all_valid,
+            true -> read_one_channel(cursor, input, ios_state, player_index, all_valid)
+        }
+    }
+
+    machine read_one_channel(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        ios_state: @mutable |ios_ipc|::IosServiceState,
+        player_index: u64,
+        all_valid: bool8
+    ) -> bool8
+        requires player_index < 4u64
+        terminates by 4u64 - player_index
+        reaches none
+    {
+        let conn_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let report_mode: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let cont_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let rumble_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let player_leds: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let ir_en_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let ext_enc_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let battery_level: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let acl_handle: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let hid_ctrl_cid: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let hid_intr_cid: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let buttons: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let accel_x: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let accel_y: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let accel_z: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let ch_pad0: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        mutable bd_addr: [u8; 6];
+        read_bytes_into(cursor, input, @mutable bd_addr[..]);
+        let ch_pad1: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        mutable ir_dots: [|wiimote_bt|::WiimoteIrDot; 4];
+        let dots_ok: bool8 = read_ir_dots(cursor, input, @mutable ir_dots, 0u64, true);
+        let nun_conn_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let nun_stick_x: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let nun_stick_y: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let nun_c_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let nun_z_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let nun_pad: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let nun_ax: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let nun_ay: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let nun_az: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let output_report_count: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+        let input_report_count: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+
+        ios_state.bt.channels[player_index] = |wiimote_bt|::WiimoteChannel {
+            connected: conn_tag == 1u8,
+            acl_handle: acl_handle,
+            hid_ctrl_cid: hid_ctrl_cid,
+            hid_intr_cid: hid_intr_cid,
+            bd_addr: bd_addr,
+            report_mode: report_mode,
+            continuous_reporting: cont_tag == 1u8,
+            rumble_active: rumble_tag == 1u8,
+            player_leds: player_leds,
+            ir_enabled: ir_en_tag == 1u8,
+            extension_encrypted: ext_enc_tag == 1u8,
+            buttons: buttons,
+            accel_x: accel_x,
+            accel_y: accel_y,
+            accel_z: accel_z,
+            ir_dots: ir_dots,
+            nunchuk: |wiimote_bt|::NunchukState {
+                connected: nun_conn_tag == 1u8,
+                stick_x: nun_stick_x,
+                stick_y: nun_stick_y,
+                accel_x: nun_ax,
+                accel_y: nun_ay,
+                accel_z: nun_az,
+                button_c: nun_c_tag == 1u8,
+                button_z: nun_z_tag == 1u8
+            },
+            battery_level: battery_level,
+            output_report_count: output_report_count,
+            input_report_count: input_report_count
+        };
+
+        let ch_ok: bool8 = is_canonical_bool(conn_tag) && is_canonical_bool(cont_tag) && is_canonical_bool(rumble_tag) && is_canonical_bool(ir_en_tag)
+            && is_canonical_bool(ext_enc_tag) && (ch_pad0 == 0u16) && (ch_pad1 == 0u16) && dots_ok && is_canonical_bool(nun_conn_tag) && is_canonical_bool(nun_c_tag)
+            && is_canonical_bool(nun_z_tag) && (nun_pad == 0u8);
+        read_channels(cursor, input, ios_state, player_index + 1u64, all_valid && ch_ok)
+    }
+
+    machine read_ir_dots(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        dots: @mutable [|wiimote_bt|::WiimoteIrDot; 4],
+        dot_index: u64,
+        all_valid: bool8
+    ) -> bool8
+        requires dot_index <= 4u64
+        terminates by 4u64 - dot_index
+        reaches none
+    {
+        transition dot_index < 4u64 {
+            false -> all_valid,
+            true -> read_one_dot(cursor, input, dots, dot_index, all_valid)
+        }
+    }
+
+    machine read_one_dot(
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        input: @[u8],
+        dots: @mutable [|wiimote_bt|::WiimoteIrDot; 4],
+        dot_index: u64,
+        all_valid: bool8
+    ) -> bool8
+        requires dot_index < 4u64
+        terminates by 4u64 - dot_index
+        reaches none
+    {
+        let dot_x: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let dot_y: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        let dot_size: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let vis_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let dot_pad: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        dots[dot_index] = |wiimote_bt|::WiimoteIrDot { x: dot_x, y: dot_y, size: dot_size, visible: vis_tag == 1u8 };
+        read_ir_dots(cursor, input, dots, dot_index + 1u64, all_valid && is_canonical_bool(vis_tag) && (dot_pad == 0u16))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `"SWIST001"` Staged Deserializer (fail-closed, tamper-rejecting)
+// ---------------------------------------------------------------------------
+
+public machine deserialize_wii_savestate(
+    input: @[u8],
+    target_wii: @mutable |console|::WiiConsole,
+    target_ios: @mutable |ios_ipc|::IosServiceState,
+    mem1: @mutable [u8],
+    mem2: @mutable [u8],
+    sram: @mutable [u8],
+    nand_backing: @mutable [u8]
+) -> WiiSavestateDecodeResult
+    reaches none
+{
+    transition input.length >= SWIST_HEADER_BYTES {
+        false -> WiiSavestateDecodeResult::Invalid { error: WiiSavestateDecodeError::TruncatedHeader },
+        true -> verify_header_and_checksum(input, target_wii, target_ios, mem1, mem2, sram, nand_backing)
+    }
+
+    machine verify_header_and_checksum(
+        input: @[u8],
+        target_wii: @mutable |console|::WiiConsole,
+        target_ios: @mutable |ios_ipc|::IosServiceState,
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        sram: @mutable [u8],
+        nand_backing: @mutable [u8]
+    ) -> WiiSavestateDecodeResult
+        requires input.length >= SWIST_HEADER_BYTES
+        reaches none
+    {
+        mutable cursor: |binary_codec|::BinaryCursor = |binary_codec|::create_cursor();
+        let magic_ok: bool8 = (|binary_codec|::read_u8(@mutable cursor, input).value == 0x53u8) && (|binary_codec|::read_u8(@mutable cursor, input).value == 0x57u8)
+            && (|binary_codec|::read_u8(@mutable cursor, input).value == 0x49u8) && (|binary_codec|::read_u8(@mutable cursor, input).value == 0x53u8)
+            && (|binary_codec|::read_u8(@mutable cursor, input).value == 0x54u8) && (|binary_codec|::read_u8(@mutable cursor, input).value == 0x30u8)
+            && (|binary_codec|::read_u8(@mutable cursor, input).value == 0x30u8) && (|binary_codec|::read_u8(@mutable cursor, input).value == 0x31u8);
+        let version: u32 = |binary_codec|::read_u32_le(@mutable cursor, input).value;
+        let flags: u32 = |binary_codec|::read_u32_le(@mutable cursor, input).value;
+        let expected_flags: u32 = SWIST_FLAG_HAS_IOS | SWIST_FLAG_HAS_MEMORY;
+        transition magic_ok && (version == SWIST_VERSION) && (flags == expected_flags) {
+            false -> WiiSavestateDecodeResult::Invalid { error: WiiSavestateDecodeError::BadMagicOrVersion },
+            true -> verify_sizes_and_hash(input, @mutable cursor, target_wii, target_ios, mem1, mem2, sram, nand_backing)
+        }
+    }
+
+    machine verify_sizes_and_hash(
+        input: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        target_wii: @mutable |console|::WiiConsole,
+        target_ios: @mutable |ios_ipc|::IosServiceState,
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        sram: @mutable [u8],
+        nand_backing: @mutable [u8]
+    ) -> WiiSavestateDecodeResult
+        requires input.length >= SWIST_HEADER_BYTES
+        reaches none
+    {
+        let encoded_mem1: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+        let encoded_mem2: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+        let encoded_sram: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+        let encoded_nand: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+        let encoded_total: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+        let stored_checksum: u64 = |binary_codec|::read_u64_le(cursor, input).value;
+        let computed_total: u64 = wii_savestate_encoded_size(encoded_mem1, encoded_mem2, encoded_sram, encoded_nand);
+
+        let sizes_match: bool8 = (encoded_total == computed_total) && (input.length == encoded_total);
+        transition sizes_match {
+            false -> WiiSavestateDecodeResult::Invalid { error: WiiSavestateDecodeError::SizeMismatch },
+            true ->
+                check_memory_slices(
+                    input,
+                    cursor,
+                    stored_checksum,
+                    encoded_mem1,
+                    encoded_mem2,
+                    encoded_sram,
+                    encoded_nand,
+                    target_wii,
+                    target_ios,
+                    mem1,
+                    mem2,
+                    sram,
+                    nand_backing
+                )
+        }
+    }
+
+    machine check_memory_slices(
+        input: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        stored_checksum: u64,
+        encoded_mem1: u64,
+        encoded_mem2: u64,
+        encoded_sram: u64,
+        encoded_nand: u64,
+        target_wii: @mutable |console|::WiiConsole,
+        target_ios: @mutable |ios_ipc|::IosServiceState,
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        sram: @mutable [u8],
+        nand_backing: @mutable [u8]
+    ) -> WiiSavestateDecodeResult
+        requires input.length >= SWIST_HEADER_BYTES
+        reaches none
+    {
+        let slices_match: bool8 = (mem1.length == encoded_mem1) && (mem2.length == encoded_mem2) && (sram.length == encoded_sram) && (nand_backing.length == encoded_nand);
+        transition slices_match {
+            false -> WiiSavestateDecodeResult::Invalid { error: WiiSavestateDecodeError::MemorySliceMismatch },
+            true -> verify_checksum(input, cursor, stored_checksum, target_wii, target_ios, mem1, mem2, sram, nand_backing)
+        }
+    }
+
+    machine verify_checksum(
+        input: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        stored_checksum: u64,
+        target_wii: @mutable |console|::WiiConsole,
+        target_ios: @mutable |ios_ipc|::IosServiceState,
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        sram: @mutable [u8],
+        nand_backing: @mutable [u8]
+    ) -> WiiSavestateDecodeResult
+        requires input.length >= SWIST_HEADER_BYTES
+        reaches none
+    {
+        let actual_checksum: u64 = compute_swist_checksum(input, input.length);
+        transition actual_checksum == stored_checksum {
+            false -> WiiSavestateDecodeResult::Invalid { error: WiiSavestateDecodeError::ChecksumMismatch },
+            true -> decode_staged_body(input, cursor, actual_checksum, target_wii, target_ios, mem1, mem2, sram, nand_backing)
+        }
+    }
+
+    machine decode_staged_body(
+        input: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        checksum: u64,
+        target_wii: @mutable |console|::WiiConsole,
+        target_ios: @mutable |ios_ipc|::IosServiceState,
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        sram: @mutable [u8],
+        nand_backing: @mutable [u8]
+    ) -> WiiSavestateDecodeResult
+        reaches none
+    {
+        mutable staged_wii: |console|::WiiConsole = |console|::create_wii_console(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        mutable staged_ios: |ios_ipc|::IosServiceState = |ios_ipc|::create_ios_service_state();
+
+        staged_wii.console_index = |binary_codec|::read_u32_le(cursor, input).value;
+        let policy_tag: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let meta_pad0: u8 = |binary_codec|::read_u8(cursor, input).value;
+        let meta_pad1: u16 = |binary_codec|::read_u16_le(cursor, input).value;
+        staged_wii.fault_policy = fault_policy_from_u8(policy_tag);
+        staged_wii.broadway_steps = |binary_codec|::read_u64_le(cursor, input).value;
+        staged_wii.starlet_steps = |binary_codec|::read_u64_le(cursor, input).value;
+        staged_wii.master_clock = |clock|::MasterCycle { ticks: |binary_codec|::read_u64_le(cursor, input).value };
+        let broadway_dom: DecodedClockDomain = read_clock_domain(cursor, input);
+        let starlet_dom: DecodedClockDomain = read_clock_domain(cursor, input);
+        staged_wii.broadway_clock = broadway_dom.domain;
+        staged_wii.starlet_clock = starlet_dom.domain;
+
+        let meta_ok: bool8 = (policy_tag <= 2u8) && (meta_pad0 == 0u8) && (meta_pad1 == 0u16) && broadway_dom.valid && starlet_dom.valid;
+        let broadway_ok: bool8 = decode_broadway_state(cursor, input, @mutable staged_wii.broadway);
+        let starlet_ok: bool8 = decode_starlet_state(cursor, input, @mutable staged_wii);
+        let hollywood_ok: bool8 = decode_hollywood_and_ipc_and_nand(cursor, input, @mutable staged_wii);
+        let ios_ok: bool8 = decode_ios_and_bluetooth(cursor, input, @mutable staged_ios);
+
+        let all_valid: bool8 = (!cursor.overflowed) && meta_ok && broadway_ok && starlet_ok && hollywood_ok && ios_ok && (cursor.offset == SWIST_FIXED_TOTAL_BYTES);
+        transition all_valid {
+            false -> WiiSavestateDecodeResult::Invalid { error: WiiSavestateDecodeError::InvalidFieldEncoding },
+            true -> commit_restore(input, cursor, checksum, @staged_wii, @staged_ios, target_wii, target_ios, mem1, mem2, sram, nand_backing)
+        }
+    }
+
+    machine commit_restore(
+        input: @[u8],
+        cursor: @mutable |binary_codec|::BinaryCursor,
+        checksum: u64,
+        staged_wii: @|console|::WiiConsole,
+        staged_ios: @|ios_ipc|::IosServiceState,
+        target_wii: @mutable |console|::WiiConsole,
+        target_ios: @mutable |ios_ipc|::IosServiceState,
+        mem1: @mutable [u8],
+        mem2: @mutable [u8],
+        sram: @mutable [u8],
+        nand_backing: @mutable [u8]
+    ) -> WiiSavestateDecodeResult
+        reaches none
+    {
+        read_bytes_into(cursor, input, mem1);
+        read_bytes_into(cursor, input, mem2);
+        read_bytes_into(cursor, input, sram);
+        read_bytes_into(cursor, input, nand_backing);
+
+        target_wii.broadway = staged_wii.broadway;
+        target_wii.starlet = staged_wii.starlet;
+        target_wii.hollywood = staged_wii.hollywood;
+        target_wii.ipc = staged_wii.ipc;
+        target_wii.nand = staged_wii.nand;
+        |micro_tlb|::invalidate_all::<|memory_map|::WII_TLB_ENTRIES>(@mutable target_wii.broadway_tlb);
+        |micro_tlb|::invalidate_all::<|memory_map|::WII_TLB_ENTRIES>(@mutable target_wii.starlet_tlb);
+        target_wii.master_clock = staged_wii.master_clock;
+        target_wii.broadway_clock = staged_wii.broadway_clock;
+        target_wii.starlet_clock = staged_wii.starlet_clock;
+        target_wii.console_index = staged_wii.console_index;
+        target_wii.fault_policy = staged_wii.fault_policy;
+        target_wii.broadway_steps = staged_wii.broadway_steps;
+        target_wii.starlet_steps = staged_wii.starlet_steps;
+        $target_ios = $staged_ios;
+
+        WiiSavestateDecodeResult::Restored { checksum: checksum }
+    }
+}

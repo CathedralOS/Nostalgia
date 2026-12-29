@@ -1,0 +1,872 @@
+// Flipper GX Blitting Processor (BP) Register Bank, `BP 0xFE` Masking,
+// `PE_BBOX` (`0xCC00_1010..1016`), Signed 11-bit TEV Registers & 16-Stage Snapshots.
+//
+// Owns the 256-entry BP register file, authentic `BP 0xFE` (`BPMEM_BP_MASK`)
+// single-write bit masking, all 16 `BP 0xC0..0xDF` TEV color/alpha stages,
+// signed 11-bit `BP 0xE0..0xE7` TEV/KONST color registers, `BP 0x06..0x27`
+// INDTEX registers, `BP 0xEE..0xF2` Fog, `BP 0x30..0x31` Setup Unit texcoord
+// scaling, `CP`/`PE` MMIO (`PE_BBOX`), and Texture Unit BP dispatch.
+//
+// All machines are statically crash-free (`reaches none`).
+use domains.omg as gc_domains;
+use flipper_io.omg;
+use gx/pipeline/textures.omg as gx_textures;
+use gx/pipeline/tev.omg as gx_tev;
+use gx/rasterizer.omg as gx_rasterizer;
+
+public const BP_REG_MASK: u8 = 0xFEu8;
+public const BP_MASK_ALL: u32 = 0x00FF_FFFFu32;
+public const PE_SR_TOKEN_EN: u16 = 0x0001u16;
+public const PE_SR_FINISH_EN: u16 = 0x0002u16;
+public const PE_SR_TOKEN_STATUS: u16 = 0x0004u16;
+public const PE_SR_FINISH_STATUS: u16 = 0x0008u16;
+public const CP_STATUS_OVERFLOW: u16 = 0x0001u16;
+public const CP_STATUS_UNDERFLOW: u16 = 0x0002u16;
+public const CP_STATUS_GP_IDLE: u16 = 0x0004u16;
+public const CP_STATUS_CP_IDLE: u16 = 0x0008u16;
+public const CP_STATUS_BP_INT: u16 = 0x0010u16;
+
+public data CpState [copy] {
+    status: u16;
+    control: u16;
+    token: u16;
+    fifo_base: u32;
+    fifo_end: u32;
+    fifo_hi_wm: u32;
+    fifo_lo_wm: u32;
+    fifo_rw_dist: u32;
+    fifo_write_ptr: u32;
+    fifo_read_ptr: u32;
+    fifo_bp: u32;
+    vcd_lo: [u32; 8];
+    vcd_hi: [u32; 8];
+    vat_a: [u32; 8];
+    vat_b: [u32; 8];
+    vat_c: [u32; 8];
+    vertex_stride_bytes: u32;
+    vertex_format: |gx_rasterizer|::GxVertexFormat;
+}
+
+public data PeState [copy] {
+    zconf: u16;
+    alpha_conf: u16;
+    dst_alpha: u16;
+    alpha_mode: u16;
+    alpha_read: u16;
+    alpha_read_written: bool8;
+    sr: u16;
+    token: u16;
+    bbox_left: u16;
+    bbox_right: u16;
+    bbox_top: u16;
+    bbox_bottom: u16;
+}
+
+public machine sync_pe_irqs_state(
+    pe: @PeState,
+    io: @mutable |flipper_io|::FlipperIo
+)
+    reaches none
+{
+    let token_irq: bool8 = ((pe.sr & PE_SR_TOKEN_STATUS) != 0u16) && ((pe.sr & PE_SR_TOKEN_EN) != 0u16);
+    let finish_irq: bool8 = ((pe.sr & PE_SR_FINISH_STATUS) != 0u16) && ((pe.sr & PE_SR_FINISH_EN) != 0u16);
+    apply_token(io, token_irq);
+    apply_finish(io, finish_irq);
+
+    machine apply_token(
+        io: @mutable |flipper_io|::FlipperIo,
+        active: bool8
+    )
+        reaches none
+    {
+        transition active {
+            true -> |flipper_io|::assert_pi_irq(io, |flipper_io|::PI_IRQ_PE_TOKEN),
+            false -> |flipper_io|::clear_pi_irq(io, |flipper_io|::PI_IRQ_PE_TOKEN)
+        }
+    }
+
+    machine apply_finish(
+        io: @mutable |flipper_io|::FlipperIo,
+        active: bool8
+    )
+        reaches none
+    {
+        transition active {
+            true -> |flipper_io|::assert_pi_irq(io, |flipper_io|::PI_IRQ_PE_FINISH),
+            false -> |flipper_io|::clear_pi_irq(io, |flipper_io|::PI_IRQ_PE_FINISH)
+        }
+    }
+}
+
+public machine pe_merge_bbox(
+    pe: @mutable PeState,
+    min_x: u16,
+    max_x: u16,
+    min_y: u16,
+    max_y: u16,
+    updated: bool8
+)
+    reaches none
+{
+    transition updated {
+        false -> {},
+        true -> apply_bounds(pe, min_x, max_x, min_y, max_y)
+    }
+
+    machine apply_bounds(
+        pe: @mutable PeState,
+        min_x: u16,
+        max_x: u16,
+        min_y: u16,
+        max_y: u16
+    )
+        reaches none
+    {
+        pe.bbox_left = match min_x < pe.bbox_left {
+            true -> min_x,
+            false -> pe.bbox_left
+        };
+        pe.bbox_right = match max_x > pe.bbox_right {
+            true -> max_x,
+            false -> pe.bbox_right
+        };
+        pe.bbox_top = match min_y < pe.bbox_top {
+            true -> min_y,
+            false -> pe.bbox_top
+        };
+        pe.bbox_bottom = match max_y > pe.bbox_bottom {
+            true -> max_y,
+            false -> pe.bbox_bottom
+        };
+    }
+}
+
+public machine cp_read16_state(
+    cp: @CpState,
+    offset: u32
+) -> u16
+    reaches none
+{
+    transition offset {
+        0x00u32 -> cp.status,
+        0x02u32 -> cp.control,
+        0x0Eu32 -> cp.token,
+        0x20u32 -> (cp.fifo_base & 0xFFFFu32) as u16,
+        0x22u32 -> ((cp.fifo_base >> 16u32) & 0xFFFFu32) as u16,
+        0x24u32 -> (cp.fifo_end & 0xFFFFu32) as u16,
+        0x26u32 -> ((cp.fifo_end >> 16u32) & 0xFFFFu32) as u16,
+        0x28u32 -> (cp.fifo_hi_wm & 0xFFFFu32) as u16,
+        0x2Au32 -> ((cp.fifo_hi_wm >> 16u32) & 0xFFFFu32) as u16,
+        0x2Cu32 -> (cp.fifo_lo_wm & 0xFFFFu32) as u16,
+        0x2Eu32 -> ((cp.fifo_lo_wm >> 16u32) & 0xFFFFu32) as u16,
+        0x30u32 -> (cp.fifo_rw_dist & 0xFFFFu32) as u16,
+        0x32u32 -> ((cp.fifo_rw_dist >> 16u32) & 0xFFFFu32) as u16,
+        0x34u32 -> (cp.fifo_write_ptr & 0xFFFFu32) as u16,
+        0x36u32 -> ((cp.fifo_write_ptr >> 16u32) & 0xFFFFu32) as u16,
+        0x38u32 -> (cp.fifo_read_ptr & 0xFFFFu32) as u16,
+        0x3Au32 -> ((cp.fifo_read_ptr >> 16u32) & 0xFFFFu32) as u16,
+        0x3Cu32 -> (cp.fifo_bp & 0xFFFFu32) as u16,
+        0x3Eu32 -> ((cp.fifo_bp >> 16u32) & 0xFFFFu32) as u16,
+        _ -> 0u16
+    }
+}
+
+public machine cp_write16_state(
+    cp: @mutable CpState,
+    io: @mutable |flipper_io|::FlipperIo,
+    offset: u32,
+    value: u16
+)
+    reaches none
+{
+    let hi: u32 = (value as u32) <<% 16u32;
+    let lo: u32 = value as u32;
+    cp.control = match offset == 0x02u32 {
+        true -> value,
+        false -> cp.control
+    };
+    cp.fifo_base = match offset {
+        0x20u32 -> (cp.fifo_base & 0xFFFF_0000u32) | lo,
+        0x22u32 -> hi | (cp.fifo_base & 0xFFFFu32),
+        _ -> cp.fifo_base
+    };
+    cp.fifo_end = match offset {
+        0x24u32 -> (cp.fifo_end & 0xFFFF_0000u32) | lo,
+        0x26u32 -> hi | (cp.fifo_end & 0xFFFFu32),
+        _ -> cp.fifo_end
+    };
+    cp.fifo_hi_wm = match offset {
+        0x28u32 -> (cp.fifo_hi_wm & 0xFFFF_0000u32) | lo,
+        0x2Au32 -> hi | (cp.fifo_hi_wm & 0xFFFFu32),
+        _ -> cp.fifo_hi_wm
+    };
+    cp.fifo_lo_wm = match offset {
+        0x2Cu32 -> (cp.fifo_lo_wm & 0xFFFF_0000u32) | lo,
+        0x2Eu32 -> hi | (cp.fifo_lo_wm & 0xFFFFu32),
+        _ -> cp.fifo_lo_wm
+    };
+    cp.fifo_write_ptr = match offset {
+        0x34u32 -> (cp.fifo_write_ptr & 0xFFFF_0000u32) | lo,
+        0x36u32 -> hi | (cp.fifo_write_ptr & 0xFFFFu32),
+        _ -> cp.fifo_write_ptr
+    };
+    cp.fifo_read_ptr = match offset {
+        0x38u32 -> (cp.fifo_read_ptr & 0xFFFF_0000u32) | lo,
+        0x3Au32 -> hi | (cp.fifo_read_ptr & 0xFFFFu32),
+        _ -> cp.fifo_read_ptr
+    };
+    cp.fifo_bp = match offset {
+        0x3Cu32 -> (cp.fifo_bp & 0xFFFF_0000u32) | lo,
+        0x3Eu32 -> hi | (cp.fifo_bp & 0xFFFFu32),
+        _ -> cp.fifo_bp
+    };
+    transition offset == 0x04u32 {
+        false -> {},
+        true -> clear_cp_flags(cp, io, value)
+    }
+
+    machine clear_cp_flags(
+        cp: @mutable CpState,
+        io: @mutable |flipper_io|::FlipperIo,
+        value: u16
+    )
+        reaches none
+    {
+        let clear_mask: u16 = value & (CP_STATUS_OVERFLOW | CP_STATUS_UNDERFLOW);
+        cp.status = cp.status & (clear_mask ^ 0xFFFFu16);
+        |flipper_io|::clear_pi_irq(io, |flipper_io|::PI_IRQ_CP);
+    }
+}
+
+public machine pe_read16_state(
+    pe: @PeState,
+    offset: u32
+) -> u16
+    reaches none
+{
+    transition offset {
+        0x00u32 -> pe.zconf,
+        0x02u32 -> pe.alpha_conf,
+        0x04u32 -> pe.dst_alpha,
+        0x06u32 -> pe.alpha_mode,
+        0x08u32 -> pe.alpha_read,
+        0x0Au32 -> pe.sr,
+        0x0Eu32 -> pe.token,
+        0x10u32 -> pe.bbox_left,
+        0x12u32 -> pe.bbox_right,
+        0x14u32 -> pe.bbox_top,
+        0x16u32 -> pe.bbox_bottom,
+        _ -> 0u16
+    }
+}
+
+public machine pe_write16_state(
+    pe: @mutable PeState,
+    io: @mutable |flipper_io|::FlipperIo,
+    offset: u32,
+    value: u16
+)
+    reaches none
+{
+    pe.zconf = match offset == 0x00u32 {
+        true -> value,
+        false -> pe.zconf
+    };
+    pe.alpha_conf = match offset == 0x02u32 {
+        true -> value,
+        false -> pe.alpha_conf
+    };
+    pe.dst_alpha = match offset == 0x04u32 {
+        true -> value,
+        false -> pe.dst_alpha
+    };
+    pe.alpha_mode = match offset == 0x06u32 {
+        true -> value,
+        false -> pe.alpha_mode
+    };
+    pe.alpha_read = match offset == 0x08u32 {
+        true -> value,
+        false -> pe.alpha_read
+    };
+    pe.alpha_read_written = match offset == 0x08u32 {
+        true -> true,
+        false -> pe.alpha_read_written
+    };
+    pe.bbox_left = match offset == 0x10u32 {
+        true -> value,
+        false -> pe.bbox_left
+    };
+    pe.bbox_right = match offset == 0x12u32 {
+        true -> value,
+        false -> pe.bbox_right
+    };
+    pe.bbox_top = match offset == 0x14u32 {
+        true -> value,
+        false -> pe.bbox_top
+    };
+    pe.bbox_bottom = match offset == 0x16u32 {
+        true -> value,
+        false -> pe.bbox_bottom
+    };
+    transition offset == 0x0Au32 {
+        false -> {},
+        true -> write_pe_sr(pe, io, value)
+    }
+
+    machine write_pe_sr(
+        pe: @mutable PeState,
+        io: @mutable |flipper_io|::FlipperIo,
+        value: u16
+    )
+        reaches none
+    {
+        let w1c: u16 = value & (PE_SR_TOKEN_STATUS | PE_SR_FINISH_STATUS);
+        let kept_status: u16 = (pe.sr & (PE_SR_TOKEN_STATUS | PE_SR_FINISH_STATUS)) & (w1c ^ 0xFFFFu16);
+        pe.sr = (value & (PE_SR_TOKEN_EN | PE_SR_FINISH_EN)) | kept_status;
+        sync_pe_irqs_state(@$pe, io);
+    }
+}
+
+public machine gx_configure_cp_vertex_format(
+    cp: @mutable CpState,
+    format: |gx_rasterizer|::GxVertexFormat
+)
+    reaches none
+{
+    cp.vertex_format = format;
+    cp.vertex_stride_bytes = match format {
+        |gx_rasterizer|::GxVertexFormat::DirectS16Z16Rgba8 -> 10u32,
+        |gx_rasterizer|::GxVertexFormat::DirectS16Z24Rgba8 -> 12u32,
+        |gx_rasterizer|::GxVertexFormat::DirectF32ScreenRgba8 -> 16u32,
+        |gx_rasterizer|::GxVertexFormat::DirectF32ClipRgba8 -> 16u32
+    };
+}
+
+public machine gx_apply_cp_vcd_vat(
+    cp: @mutable CpState,
+    reg_id: u8,
+    value: u32
+)
+    reaches none
+{
+    transition {
+        (reg_id >= 0x50u8) && (reg_id < 0x58u8) -> store_vcd_lo(cp, (reg_id - 0x50u8) as u64, value),
+        (reg_id >= 0x60u8) && (reg_id < 0x68u8) -> store_vcd_hi(cp, (reg_id - 0x60u8) as u64, value),
+        (reg_id >= 0x70u8) && (reg_id < 0x78u8) -> store_vat_a(cp, (reg_id - 0x70u8) as u64, value),
+        (reg_id >= 0x80u8) && (reg_id < 0x88u8) -> store_vat_b(cp, (reg_id - 0x80u8) as u64, value),
+        (reg_id >= 0x90u8) && (reg_id < 0x98u8) -> store_vat_c(cp, (reg_id - 0x90u8) as u64, value),
+        _ -> {}
+    }
+
+    machine store_vcd_lo(
+        cp: @mutable CpState,
+        slot: u64,
+        value: u32
+    )
+        requires slot in |gc_domains|::TexMapIndex
+        reaches none
+    {
+        cp.vcd_lo[0u64] = value;
+        cp.vcd_lo[slot] = value;
+    }
+
+    machine store_vcd_hi(
+        cp: @mutable CpState,
+        slot: u64,
+        value: u32
+    )
+        requires slot in |gc_domains|::TexMapIndex
+        reaches none
+    {
+        cp.vcd_hi[0u64] = value;
+        cp.vcd_hi[slot] = value;
+    }
+
+    machine store_vat_b(
+        cp: @mutable CpState,
+        slot: u64,
+        value: u32
+    )
+        requires slot in |gc_domains|::TexMapIndex
+        reaches none
+    {
+        cp.vat_b[slot] = value;
+    }
+
+    machine store_vat_c(
+        cp: @mutable CpState,
+        slot: u64,
+        value: u32
+    )
+        requires slot in |gc_domains|::TexMapIndex
+        reaches none
+    {
+        cp.vat_c[slot] = value;
+    }
+
+    machine store_vat_a(
+        cp: @mutable CpState,
+        slot: u64,
+        value: u32
+    )
+        requires slot in |gc_domains|::TexMapIndex
+        reaches none
+    {
+        cp.vat_a[slot] = value;
+        let pos_fmt: u32 = (value >> 1u32) & 0x7u32;
+        let clip_flag: bool8 = ((value >> 9u32) & 1u32) != 0u32;
+        let s16_fmt: |gx_rasterizer|::GxVertexFormat = match clip_flag {
+            true -> |gx_rasterizer|::GxVertexFormat::DirectS16Z24Rgba8,
+            false -> |gx_rasterizer|::GxVertexFormat::DirectS16Z16Rgba8
+        };
+        let f32_fmt: |gx_rasterizer|::GxVertexFormat = match clip_flag {
+            true -> |gx_rasterizer|::GxVertexFormat::DirectF32ClipRgba8,
+            false -> |gx_rasterizer|::GxVertexFormat::DirectF32ScreenRgba8
+        };
+        transition {
+            pos_fmt == 3u32 -> gx_configure_cp_vertex_format(cp, s16_fmt),
+            pos_fmt == 4u32 -> gx_configure_cp_vertex_format(cp, f32_fmt),
+            _ -> {}
+        }
+    }
+}
+
+public data GxBpState [copy] {
+    regs: [u32; 256];
+    bp_mask: u32;
+    textures: |gx_textures|::GxTextureState;
+    tev_color_env: [u32; 16];
+    tev_alpha_env: [u32; 16];
+    tev_regs: [u32; 4];
+    tev_regs_r: [i16; 4];
+    tev_regs_g: [i16; 4];
+    tev_regs_b: [i16; 4];
+    tev_regs_a: [i16; 4];
+    tev_reg_written: [bool8; 4];
+    konst_regs: [u32; 4];
+    has_konst_written: bool8;
+    su_size0_written: bool8;
+    tev_const_rgbx: u32;
+    tev_generation: u32;
+}
+
+public machine create_gx_bp_state(
+) -> GxBpState
+    reaches none
+{
+    mutable bp: GxBpState = GxBpState {
+        bp_mask: BP_MASK_ALL,
+        textures: |gx_textures|::create_gx_texture_state(),
+        has_konst_written: false,
+        su_size0_written: false,
+        tev_const_rgbx: 0xFFFF_FFFFu32,
+        tev_generation: 1u32,
+        ..
+    };
+    // Initialize the 4 authentic TEV swap tables (`BP 0xF6..0xFD`) to identity `(R, G, B, A)`.
+    bp.regs[0xF6u64] = 0x04u32;
+    bp.regs[0xF7u64] = 0x0Eu32;
+    bp.regs[0xF8u64] = 0x04u32;
+    bp.regs[0xF9u64] = 0x0Eu32;
+    bp.regs[0xFAu64] = 0x04u32;
+    bp.regs[0xFBu64] = 0x0Eu32;
+    bp.regs[0xFCu64] = 0x04u32;
+    bp.regs[0xFDu64] = 0x0Eu32;
+    bp
+}
+
+public machine gx_bp_set_const_color(
+    bp: @mutable GxBpState,
+    rgbx: u32
+)
+    reaches none
+{
+    bp.tev_const_rgbx = rgbx;
+    bp.tev_generation = bp.tev_generation +% 1u32;
+}
+
+// Apply a 24-bit Flipper BP register write with authentic `BP 0xFE` (`BP_MASK`)
+// single-write masking. Returns the effective 24-bit value written.
+public machine gx_apply_bp_state(
+    bp: @mutable GxBpState,
+    reg_id: u8,
+    raw_val24: u32
+) -> u32
+    reaches none
+{
+    let val24: u32 = raw_val24 & BP_MASK_ALL;
+    transition reg_id == BP_REG_MASK {
+        true -> set_bp_mask(bp, val24),
+        false -> apply_masked_bp(bp, reg_id, val24)
+    }
+
+    machine set_bp_mask(
+        bp: @mutable GxBpState,
+        mask24: u32
+    ) -> u32
+        reaches none
+    {
+        bp.bp_mask = mask24;
+        bp.regs[BP_REG_MASK as u64] = mask24;
+        mask24
+    }
+
+    machine apply_masked_bp(
+        bp: @mutable GxBpState,
+        reg_id: u8,
+        val24: u32
+    ) -> u32
+        reaches none
+    {
+        let slot: u64 = reg_id as u64;
+        let old_val: u32 = bp.regs[slot];
+        let mask: u32 = bp.bp_mask;
+        let is_unmasked_reg: bool8 = (reg_id == 0x45u8) || (reg_id == 0x47u8) || (reg_id == 0x48u8) || (reg_id == 0x52u8) || ((reg_id >= 0xE0u8)
+            && (reg_id <= 0xE7u8));
+        let eff_val: u32 = match is_unmasked_reg {
+            true -> val24,
+            false -> (old_val & (mask ^ BP_MASK_ALL)) | (val24 & mask)
+        };
+        bp.bp_mask = BP_MASK_ALL;
+        bp.regs[slot] = eff_val;
+        bp.tev_generation = bp.tev_generation +% 1u32;
+        bp.su_size0_written = match (reg_id == |gx_rasterizer|::BP_REG_SU_SSIZE_0) || (reg_id == |gx_rasterizer|::BP_REG_SU_TSIZE_0) {
+            true -> true,
+            false -> bp.su_size0_written
+        };
+        |gx_textures|::gx_apply_texture_bp(@mutable bp.textures, reg_id, eff_val);
+        maybe_store_tev(bp, reg_id, eff_val);
+        maybe_update_tev_reg(bp, reg_id, eff_val);
+        eff_val
+    }
+
+    machine maybe_store_tev(
+        bp: @mutable GxBpState,
+        reg_id: u8,
+        val24: u32
+    )
+        reaches none
+    {
+        transition (reg_id >= 0xC0u8) && (reg_id < 0xE0u8) {
+            false -> {},
+            true -> write_tev(bp, reg_id - 0xC0u8, val24)
+        }
+
+        machine write_tev(
+            bp: @mutable GxBpState,
+            off: u8,
+            val24: u32
+        )
+            requires off < 32u8
+            reaches none
+        {
+            let stage: u64 = (off >> 1u8) as u64;
+            transition stage < 16u64 {
+                false -> {},
+                true -> store_stage(bp, stage, (off & 1u8) != 0u8, val24)
+            }
+        }
+
+        machine store_stage(
+            bp: @mutable GxBpState,
+            stage: u64,
+            is_alpha: bool8,
+            val24: u32
+        )
+            requires stage in |gc_domains|::TevStageIndex
+            reaches none
+        {
+            transition is_alpha {
+                true -> wr_a(bp, stage, val24),
+                false -> wr_c(bp, stage, val24)
+            }
+
+            machine wr_a(
+                bp: @mutable GxBpState,
+                stage: u64,
+                val24: u32
+            )
+                requires stage in |gc_domains|::TevStageIndex
+                reaches none
+            {
+                bp.tev_alpha_env[stage] = val24;
+            }
+
+            machine wr_c(
+                bp: @mutable GxBpState,
+                stage: u64,
+                val24: u32
+            )
+                requires stage in |gc_domains|::TevStageIndex
+                reaches none
+            {
+                bp.tev_color_env[stage] = val24;
+            }
+        }
+    }
+
+    machine maybe_update_tev_reg(
+        bp: @mutable GxBpState,
+        reg_id: u8,
+        val24: u32
+    )
+        reaches none
+    {
+        transition (reg_id >= 0xE0u8) && (reg_id <= 0xE7u8) {
+            false -> {},
+            true -> update_reg_pair(bp, (reg_id - 0xE0u8) as u64, val24)
+        }
+
+        machine update_reg_pair(
+            bp: @mutable GxBpState,
+            reg_off: u64,
+            val24: u32
+        )
+            requires reg_off < 8u64
+            reaches none
+        {
+            let reg_idx: u64 = reg_off >> 1u64;
+            let is_bg: bool8 = (reg_off & 1u64) != 0u64;
+            let is_konst: bool8 = (val24 & 0x0080_0000u32) != 0u32;
+            let lo_u8: u32 = val24 & 0xFFu32;
+            let hi_u8: u32 = (val24 >> 12u32) & 0xFFu32;
+            let lo_s11: i32 = |gx_tev|::sign_extend_s11(val24);
+            let hi_s11: i32 = |gx_tev|::sign_extend_s11(val24 >> 12u32);
+            transition is_konst {
+                true -> write_konst(bp, reg_idx, is_bg, lo_u8, hi_u8),
+                false -> write_tev_reg(bp, reg_idx, is_bg, lo_s11, hi_s11)
+            }
+        }
+
+        machine merge_pair(
+            prev: u32,
+            is_bg: bool8,
+            lo_ch: u32,
+            hi_ch: u32
+        ) -> u32
+            reaches none
+        {
+            transition is_bg {
+                false -> (lo_ch <<% 24u32) | (prev & 0x00FF_FF00u32) | hi_ch,
+                true -> (prev & 0xFF00_00FFu32) | (hi_ch <<% 16u32) | (lo_ch <<% 8u32)
+            }
+        }
+
+        machine write_konst(
+            bp: @mutable GxBpState,
+            reg_idx: u64,
+            is_bg: bool8,
+            lo_ch: u32,
+            hi_ch: u32
+        )
+            requires reg_idx < 4u64
+            reaches none
+        {
+            bp.konst_regs[reg_idx] = merge_pair(bp.konst_regs[reg_idx], is_bg, lo_ch, hi_ch);
+            bp.has_konst_written = true;
+        }
+
+        machine write_tev_reg(
+            bp: @mutable GxBpState,
+            reg_idx: u64,
+            is_bg: bool8,
+            lo_s11: i32,
+            hi_s11: i32
+        )
+            requires reg_idx < 4u64 && lo_s11 in |gc_domains|::TevColorS11 && hi_s11 in |gc_domains|::TevColorS11
+            reaches none
+        {
+            let lo_clamped: u32 = |gx_tev|::clamp_s11_to_u8(lo_s11) as u32;
+            let hi_clamped: u32 = |gx_tev|::clamp_s11_to_u8(hi_s11) as u32;
+            bp.tev_regs[reg_idx] = merge_pair(bp.tev_regs[reg_idx], is_bg, lo_clamped, hi_clamped);
+            bp.tev_regs_r[reg_idx] = match !is_bg {
+                true -> lo_s11 as i16,
+                false -> bp.tev_regs_r[reg_idx]
+            };
+            bp.tev_regs_a[reg_idx] = match !is_bg {
+                true -> hi_s11 as i16,
+                false -> bp.tev_regs_a[reg_idx]
+            };
+            bp.tev_regs_b[reg_idx] = match is_bg {
+                true -> lo_s11 as i16,
+                false -> bp.tev_regs_b[reg_idx]
+            };
+            bp.tev_regs_g[reg_idx] = match is_bg {
+                true -> hi_s11 as i16,
+                false -> bp.tev_regs_g[reg_idx]
+            };
+            bp.tev_reg_written[reg_idx] = true;
+            bp.tev_const_rgbx = match reg_idx == 0u64 {
+                true -> merge_pair(bp.tev_const_rgbx, is_bg, lo_clamped, hi_clamped),
+                false -> bp.tev_const_rgbx
+            };
+        }
+    }
+}
+
+public machine gx_snapshot_tev_pipeline(
+    bp: @GxBpState
+) -> |gx_tev|::GxTevPipeline
+    reaches none
+{
+    let genmode: u32 = bp.regs[|gx_rasterizer|::BP_REG_GENMODE as u64];
+    let raw_stages: u32 = ((genmode >> 10u32) & 0xFu32) +% 1u32;
+    let clamped_stages: u8 = match raw_stages > 16u32 {
+        true -> 16u8,
+        false -> raw_stages as u8
+    };
+    let clear_rgbx: u32 = |gx_rasterizer|::clear_color_from_bp(
+        bp.regs[|gx_rasterizer|::BP_REG_COPY_CLEAR_AR as u64],
+        bp.regs[|gx_rasterizer|::BP_REG_COPY_CLEAR_GB as u64]
+    );
+    let c0_r: i16 = match bp.tev_reg_written[1u64] {
+        true -> bp.tev_regs_r[1u64],
+        false -> |gx_tev|::tev_unpack_red(bp.tev_const_rgbx) as i16
+    };
+    let c0_g: i16 = match bp.tev_reg_written[1u64] {
+        true -> bp.tev_regs_g[1u64],
+        false -> |gx_tev|::tev_unpack_green(bp.tev_const_rgbx) as i16
+    };
+    let c0_b: i16 = match bp.tev_reg_written[1u64] {
+        true -> bp.tev_regs_b[1u64],
+        false -> |gx_tev|::tev_unpack_blue(bp.tev_const_rgbx) as i16
+    };
+    let c0_a: i16 = match bp.tev_reg_written[1u64] {
+        true -> bp.tev_regs_a[1u64],
+        false -> |gx_tev|::tev_unpack_alpha(bp.tev_const_rgbx) as i16
+    };
+    let c1_r: i16 = match bp.tev_reg_written[2u64] {
+        true -> bp.tev_regs_r[2u64],
+        false -> |gx_tev|::tev_unpack_red(clear_rgbx) as i16
+    };
+    let c1_g: i16 = match bp.tev_reg_written[2u64] {
+        true -> bp.tev_regs_g[2u64],
+        false -> |gx_tev|::tev_unpack_green(clear_rgbx) as i16
+    };
+    let c1_b: i16 = match bp.tev_reg_written[2u64] {
+        true -> bp.tev_regs_b[2u64],
+        false -> |gx_tev|::tev_unpack_blue(clear_rgbx) as i16
+    };
+    let c1_a: i16 = match bp.tev_reg_written[2u64] {
+        true -> bp.tev_regs_a[2u64],
+        false -> |gx_tev|::tev_unpack_alpha(clear_rgbx) as i16
+    };
+    let su_s: u32 = (bp.regs[|gx_rasterizer|::BP_REG_SU_SSIZE_0 as u64] & 0xFFFFu32) +% 1u32;
+    let su_t: u32 = (bp.regs[|gx_rasterizer|::BP_REG_SU_TSIZE_0 as u64] & 0xFFFFu32) +% 1u32;
+    |gx_tev|::GxTevPipeline {
+        num_stages: clamped_stages,
+        color_env: bp.tev_color_env,
+        alpha_env: bp.tev_alpha_env,
+        tref: [
+            bp.regs[0x28u64],
+            bp.regs[0x29u64],
+            bp.regs[0x2Au64],
+            bp.regs[0x2Bu64],
+            bp.regs[0x2Cu64],
+            bp.regs[0x2Du64],
+            bp.regs[0x2Eu64],
+            bp.regs[0x2Fu64]
+        ],
+        ksel: [
+            bp.regs[0xF6u64],
+            bp.regs[0xF7u64],
+            bp.regs[0xF8u64],
+            bp.regs[0xF9u64],
+            bp.regs[0xFAu64],
+            bp.regs[0xFBu64],
+            bp.regs[0xFCu64],
+            bp.regs[0xFDu64]
+        ],
+        ind_cmd: [
+            bp.regs[0x10u64],
+            bp.regs[0x11u64],
+            bp.regs[0x12u64],
+            bp.regs[0x13u64],
+            bp.regs[0x14u64],
+            bp.regs[0x15u64],
+            bp.regs[0x16u64],
+            bp.regs[0x17u64],
+            bp.regs[0x18u64],
+            bp.regs[0x19u64],
+            bp.regs[0x1Au64],
+            bp.regs[0x1Bu64],
+            bp.regs[0x1Cu64],
+            bp.regs[0x1Du64],
+            bp.regs[0x1Eu64],
+            bp.regs[0x1Fu64]
+        ],
+        ind_mtx: [
+            bp.regs[0x06u64],
+            bp.regs[0x07u64],
+            bp.regs[0x08u64],
+            bp.regs[0x09u64],
+            bp.regs[0x0Au64],
+            bp.regs[0x0Bu64],
+            bp.regs[0x0Cu64],
+            bp.regs[0x0Du64],
+            bp.regs[0x0Eu64]
+        ],
+        ind_ss: [bp.regs[0x25u64], bp.regs[0x26u64]],
+        ind_iref: bp.regs[0x27u64],
+        fog_params: [
+            bp.regs[0xEEu64],
+            bp.regs[0xEFu64],
+            bp.regs[0xF0u64],
+            bp.regs[0xF1u64],
+            bp.regs[0xF2u64]
+        ],
+        tev_regs_r: [bp.tev_regs_r[0u64], c0_r, c1_r, bp.tev_regs_r[3u64]],
+        tev_regs_g: [bp.tev_regs_g[0u64], c0_g, c1_g, bp.tev_regs_g[3u64]],
+        tev_regs_b: [bp.tev_regs_b[0u64], c0_b, c1_b, bp.tev_regs_b[3u64]],
+        tev_regs_a: [bp.tev_regs_a[0u64], c0_a, c1_a, bp.tev_regs_a[3u64]],
+        konst_regs: bp.konst_regs,
+        const_fallback_rgbx: bp.tev_const_rgbx,
+        has_konst_written: bp.has_konst_written,
+        cmode0: bp.regs[|gx_rasterizer|::BP_REG_CMODE0 as u64],
+        pe_control: bp.regs[|gx_rasterizer|::BP_REG_PE_CONTROL as u64],
+        alpha_comp: bp.regs[|gx_rasterizer|::BP_REG_ALPHACOMP as u64],
+        su_scale_s: su_s,
+        su_scale_t: su_t,
+        su_scale_valid: bp.su_size0_written,
+        tex_maps: [
+            |gx_textures|::gx_snapshot_texture_map(@bp.textures, 0u32),
+            |gx_textures|::gx_snapshot_texture_map(@bp.textures, 1u32),
+            |gx_textures|::gx_snapshot_texture_map(@bp.textures, 2u32),
+            |gx_textures|::gx_snapshot_texture_map(@bp.textures, 3u32),
+            |gx_textures|::gx_snapshot_texture_map(@bp.textures, 4u32),
+            |gx_textures|::gx_snapshot_texture_map(@bp.textures, 5u32),
+            |gx_textures|::gx_snapshot_texture_map(@bp.textures, 6u32),
+            |gx_textures|::gx_snapshot_texture_map(@bp.textures, 7u32)
+        ]
+    }
+}
+
+public machine pe_apply_bp_token_finish(
+    pe: @mutable PeState,
+    cp: @mutable CpState,
+    io: @mutable |flipper_io|::FlipperIo,
+    reg_id: u8,
+    val24: u32
+)
+    reaches none
+{
+    let tok: u16 = (val24 & 0xFFFFu32) as u16;
+    let is_token: bool8 = (reg_id == 0x47u8) || (reg_id == 0x48u8);
+    pe.token = match is_token {
+        true -> tok,
+        false -> pe.token
+    };
+    cp.token = match is_token {
+        true -> tok,
+        false -> cp.token
+    };
+    pe.sr = match reg_id {
+        0x45u8 -> pe.sr | 0x0008u16,
+        0x48u8 -> pe.sr | 0x0004u16,
+        _ -> pe.sr
+    };
+    transition (reg_id == 0x45u8) || (reg_id == 0x48u8) {
+        false -> {},
+        true -> sync_pe_irqs_state(@$pe, io)
+    }
+}

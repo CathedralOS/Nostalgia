@@ -1,0 +1,756 @@
+// Nostalgia Game Boy Advance Savestate Codec (`NGBAST01` + legacy `ATLSST01`).
+//
+// Wraps `nostalgia_gba_core::savestate` with:
+//   - Canonical `NGBAST01` header magic on encode (and optional legacy `ATLSST01`
+//     encoder for interoperability with standalone `CathedralOS/Atlantis`).
+//   - Dual-magic decode accepting both `NGBAST01` and `ATLSST01`.
+//   - FNV-1a 64-bit payload checksum verification.
+//   - Strict pre-mutation structural & memory-bank integrity verification
+//     (`verify_gba_state_integrity`) so invalid, truncated, trailing-byte,
+//     wrong-event-count, or memory-size-mismatched buffers fail closed without
+//     mutating a single bit of live `GbaConsole` state.
+//   - Zero-allocation deterministic `compute_gba_state_hash` for `runtime/timeline`
+//     checkpoint deduplication and cross-run determinism verification.
+
+use {nostalgia_gba_core}/console.omg as gba_core;
+use {nostalgia_gba_core}/savestate.omg as core_state;
+use {silicon_core}/binary_codec.omg as codec;
+
+public const GBA_STATE_HEADER_BYTES: u64 = |core_state|::SAVESTATE_HEADER_BYTES;
+public const GBA_STATE_VERSION: u32 = |core_state|::SAVESTATE_VERSION;
+public const GBA_STATE_FIXED_SCALAR_BYTES: u64 = 908u64;
+public const GBA_STATE_EVENT_HEADER_BYTES: u64 = 16u64;
+public const GBA_STATE_EVENT_ENTRY_BYTES: u64 = 41u64;
+public const GBA_STATE_MAX_EVENTS: u64 = 32u64;
+public const GBA_STATE_MEMORY_BANK_HEADERS_BYTES: u64 = 28u64;
+
+public data GbaStateFormat [copy] {
+    case NgbaV1;
+    case AtlantisLegacyV1;
+}
+
+public data GbaStateEncodeResult [copy] {
+    case Ok(bytes_written: u64, checksum: u64);
+    case BufferTooSmall(required_bytes: u64);
+}
+
+public data GbaStateDecodeResult [copy] {
+    case Ok(bytes_read: u64, checksum: u64, format: GbaStateFormat);
+    case InvalidMagic;
+    case UnsupportedVersion(found_version: u32);
+    case ChecksumMismatch(expected: u64, actual: u64);
+    case TruncatedBuffer;
+    case TrailingBytes;
+    case InvalidEventCount(found_count: u64);
+    case MemorySizeMismatch;
+}
+
+data BankCheckOutcome [copy] {
+    case Ok(next_offset: u64);
+    case Truncated;
+    case SizeMismatch;
+}
+
+// Exact encoded byte size required to serialize `console` as `NGBAST01` or `ATLSST01`.
+public machine required_state_bytes<'mem>(
+    console: @|gba_core|::GbaConsole<'mem>
+) -> u64
+    reaches none
+{
+    let event_bytes: u64 = console.event_wheel.count *% GBA_STATE_EVENT_ENTRY_BYTES;
+    let ram_bytes: u64 = console.board.memory.ewram.length +% console.board.memory.iwram.length +% console.board.memory.palette_ram.length +% console.board.memory.vram.length +% console.board.memory.oam.length +% console.board.memory.save_ram.length +% (console.board.memory.framebuffer.length *% 2u64);
+    GBA_STATE_HEADER_BYTES +% GBA_STATE_FIXED_SCALAR_BYTES +% GBA_STATE_EVENT_HEADER_BYTES +% event_bytes +% GBA_STATE_MEMORY_BANK_HEADERS_BYTES +% ram_bytes
+}
+
+public machine has_ngba_magic(
+    snapshot: @[u8]
+) -> bool8
+    reaches none
+{
+    transition snapshot.length >= 8u64 {
+        false -> false,
+        true -> check_bytes(snapshot)
+    }
+
+    machine check_bytes(
+        snapshot: @[u8]
+    ) -> bool8
+        requires snapshot.length >= 8u64
+        reaches none
+    {
+        // "NGBAST01"
+        (snapshot[0u64] == 0x4Eu8) && (snapshot[1u64] == 0x47u8) && (snapshot[2u64] == 0x42u8) && (snapshot[3u64] == 0x41u8) && (snapshot[4u64] == 0x53u8)
+            && (snapshot[5u64] == 0x54u8) && (snapshot[6u64] == 0x30u8) && (snapshot[7u64] == 0x31u8)
+    }
+}
+
+public machine has_atlantis_magic(
+    snapshot: @[u8]
+) -> bool8
+    reaches none
+{
+    transition snapshot.length >= 8u64 {
+        false -> false,
+        true -> check_bytes(snapshot)
+    }
+
+    machine check_bytes(
+        snapshot: @[u8]
+    ) -> bool8
+        requires snapshot.length >= 8u64
+        reaches none
+    {
+        // "ATLSST01"
+        (snapshot[0u64] == 0x41u8) && (snapshot[1u64] == 0x54u8) && (snapshot[2u64] == 0x4Cu8) && (snapshot[3u64] == 0x53u8) && (snapshot[4u64] == 0x53u8)
+            && (snapshot[5u64] == 0x54u8) && (snapshot[6u64] == 0x30u8) && (snapshot[7u64] == 0x31u8)
+    }
+}
+
+// Serialize complete GBA architectural + memory state into canonical `NGBAST01` format.
+public machine encode_gba_state<'mem>(
+    console: @|gba_core|::GbaConsole<'mem>,
+    out_buffer: @mutable [u8]
+) -> GbaStateEncodeResult
+    reaches none
+{
+    let needed: u64 = required_state_bytes(console);
+    transition out_buffer.length < needed {
+        true -> GbaStateEncodeResult::BufferTooSmall { required_bytes: needed },
+        false -> serialize_and_stamp(console, out_buffer, needed)
+    }
+
+    machine serialize_and_stamp(
+        console: @|gba_core|::GbaConsole<'mem>,
+        out_buffer: @mutable [u8],
+        needed: u64
+    ) -> GbaStateEncodeResult
+        requires out_buffer.length >= needed
+        reaches none
+    {
+        let core_res: |core_state|::SaveStateSerializeResult = |core_state|::serialize_gba_savestate(console, out_buffer);
+        transition core_res {
+            |core_state|::SaveStateSerializeResult::BufferTooSmall { .. } -> GbaStateEncodeResult::BufferTooSmall { required_bytes: needed },
+            |core_state|::SaveStateSerializeResult::Ok { bytes_written, checksum } -> stamp_ngba_magic(out_buffer, bytes_written, checksum)
+        }
+    }
+
+    machine stamp_ngba_magic(
+        out_buffer: @mutable [u8],
+        bytes_written: u64,
+        checksum: u64
+    ) -> GbaStateEncodeResult
+        reaches none
+    {
+        transition out_buffer.length >= 8u64 {
+            false -> GbaStateEncodeResult::BufferTooSmall { required_bytes: GBA_STATE_HEADER_BYTES },
+            true -> write_magic(out_buffer, bytes_written, checksum)
+        }
+    }
+
+    machine write_magic(
+        out_buffer: @mutable [u8],
+        bytes_written: u64,
+        checksum: u64
+    ) -> GbaStateEncodeResult
+        requires out_buffer.length >= 8u64
+        reaches none
+    {
+        out_buffer[0u64] = 0x4Eu8;
+        out_buffer[1u64] = 0x47u8;
+        out_buffer[2u64] = 0x42u8;
+        out_buffer[3u64] = 0x41u8;
+        out_buffer[4u64] = 0x53u8;
+        out_buffer[5u64] = 0x54u8;
+        out_buffer[6u64] = 0x30u8;
+        out_buffer[7u64] = 0x31u8;
+        GbaStateEncodeResult::Ok { bytes_written: bytes_written, checksum: checksum }
+    }
+}
+
+// Serialize complete GBA state using legacy `ATLSST01` magic for compatibility
+// with standalone `CathedralOS/Atlantis` tooling and tests.
+public machine encode_gba_state_legacy_atlantis<'mem>(
+    console: @|gba_core|::GbaConsole<'mem>,
+    out_buffer: @mutable [u8]
+) -> GbaStateEncodeResult
+    reaches none
+{
+    let needed: u64 = required_state_bytes(console);
+    transition out_buffer.length < needed {
+        true -> GbaStateEncodeResult::BufferTooSmall { required_bytes: needed },
+        false -> run_legacy_encode(console, out_buffer, needed)
+    }
+
+    machine run_legacy_encode(
+        console: @|gba_core|::GbaConsole<'mem>,
+        out_buffer: @mutable [u8],
+        needed: u64
+    ) -> GbaStateEncodeResult
+        reaches none
+    {
+        let core_res: |core_state|::SaveStateSerializeResult = |core_state|::serialize_gba_savestate(console, out_buffer);
+        transition core_res {
+            |core_state|::SaveStateSerializeResult::BufferTooSmall { .. } -> GbaStateEncodeResult::BufferTooSmall { required_bytes: needed },
+            |core_state|::SaveStateSerializeResult::Ok { bytes_written, checksum } ->
+                GbaStateEncodeResult::Ok { bytes_written: bytes_written, checksum: checksum }
+        }
+    }
+}
+
+// Read-only pre-mutation integrity validator for both `NGBAST01` and `ATLSST01`.
+// Validates magic, version, buffer bounds, FNV-1a 64-bit payload checksum,
+// EventWheel entry count, all 7 memory-bank length prefixes against the target
+// `GbaConsole<'mem>` backing slices, and exact payload consumption without
+// mutating any console state.
+public machine verify_gba_state_integrity<'mem>(
+    console: @|gba_core|::GbaConsole<'mem>,
+    snapshot: @[u8]
+) -> GbaStateDecodeResult
+    reaches none
+{
+    transition snapshot.length < GBA_STATE_HEADER_BYTES {
+        true -> GbaStateDecodeResult::TruncatedBuffer,
+        false -> check_magic(console, snapshot)
+    }
+
+    machine check_magic(
+        console: @|gba_core|::GbaConsole<'mem>,
+        snapshot: @[u8]
+    ) -> GbaStateDecodeResult
+        requires snapshot.length >= GBA_STATE_HEADER_BYTES
+        reaches none
+    {
+        let is_ngba: bool8 = has_ngba_magic(snapshot);
+        let is_atlantis: bool8 = has_atlantis_magic(snapshot);
+        transition {
+            is_ngba -> check_header(console, snapshot, GbaStateFormat::NgbaV1),
+            is_atlantis -> check_header(console, snapshot, GbaStateFormat::AtlantisLegacyV1),
+            _ -> GbaStateDecodeResult::InvalidMagic
+        }
+    }
+
+    machine check_header(
+        console: @|gba_core|::GbaConsole<'mem>,
+        snapshot: @[u8],
+        format: GbaStateFormat
+    ) -> GbaStateDecodeResult
+        requires snapshot.length >= GBA_STATE_HEADER_BYTES
+        reaches none
+    {
+        mutable cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: 8u64, overflowed: false };
+        let version: u32 = |codec|::read_u32_le(@mutable cursor, snapshot).value;
+        let payload_len: u64 = |codec|::read_u32_le(@mutable cursor, snapshot).value as u64;
+        let expected_sum: u64 = |codec|::read_u64_le(@mutable cursor, snapshot).value;
+        transition version != GBA_STATE_VERSION {
+            true -> GbaStateDecodeResult::UnsupportedVersion { found_version: version },
+            false -> check_payload_bounds(console, snapshot, format, payload_len, expected_sum)
+        }
+    }
+
+    machine check_payload_bounds(
+        console: @|gba_core|::GbaConsole<'mem>,
+        snapshot: @[u8],
+        format: GbaStateFormat,
+        payload_len: u64,
+        expected_sum: u64
+    ) -> GbaStateDecodeResult
+        requires snapshot.length >= GBA_STATE_HEADER_BYTES
+        reaches none
+    {
+        transition payload_len <= (snapshot.length - GBA_STATE_HEADER_BYTES) {
+            false -> GbaStateDecodeResult::TruncatedBuffer,
+            true -> check_checksum(console, snapshot, format, payload_len, expected_sum)
+        }
+    }
+
+    machine check_checksum(
+        console: @|gba_core|::GbaConsole<'mem>,
+        snapshot: @[u8],
+        format: GbaStateFormat,
+        payload_len: u64,
+        expected_sum: u64
+    ) -> GbaStateDecodeResult
+        requires snapshot.length >= GBA_STATE_HEADER_BYTES && payload_len <= (snapshot.length - GBA_STATE_HEADER_BYTES)
+        reaches none
+    {
+        let actual_sum: u64 = |core_state|::fnv1a_checksum_bytes(snapshot, GBA_STATE_HEADER_BYTES, payload_len);
+        transition actual_sum == expected_sum {
+            false -> GbaStateDecodeResult::ChecksumMismatch { expected: expected_sum, actual: actual_sum },
+            true -> check_structure(console, @snapshot[0u64..(GBA_STATE_HEADER_BYTES + payload_len)], format, actual_sum)
+        }
+    }
+
+    machine check_structure(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        let min_before_events: u64 = GBA_STATE_HEADER_BYTES +% GBA_STATE_FIXED_SCALAR_BYTES +% GBA_STATE_EVENT_HEADER_BYTES;
+        transition bounded_snapshot.length < min_before_events {
+            true -> GbaStateDecodeResult::TruncatedBuffer,
+            false -> check_event_wheel(console, bounded_snapshot, format, checksum)
+        }
+    }
+
+    machine check_event_wheel(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        mutable ev_cursor: |codec|::BinaryCursor = |codec|::BinaryCursor {
+            offset: GBA_STATE_HEADER_BYTES +% GBA_STATE_FIXED_SCALAR_BYTES,
+            overflowed: false
+        };
+        let ev_count_res: |codec|::ReadU64Result = |codec|::read_u64_le(@mutable ev_cursor, bounded_snapshot);
+        let ev_seq_res: |codec|::ReadU64Result = |codec|::read_u64_le(@mutable ev_cursor, bounded_snapshot);
+        let ev_count: u64 = ev_count_res.value;
+        transition {
+            (!ev_count_res.ok) || (!ev_seq_res.ok) -> GbaStateDecodeResult::TruncatedBuffer,
+            ev_count > GBA_STATE_MAX_EVENTS -> GbaStateDecodeResult::InvalidEventCount { found_count: ev_count },
+            _ -> check_memory_banks(console, bounded_snapshot, format, checksum, ev_cursor.offset, ev_count)
+        }
+    }
+
+    machine check_memory_banks(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64,
+        after_ev_header: u64,
+        ev_count: u64
+    ) -> GbaStateDecodeResult
+        requires ev_count <= GBA_STATE_MAX_EVENTS
+        reaches none
+    {
+        let events_bytes: u64 = ev_count *% GBA_STATE_EVENT_ENTRY_BYTES;
+        let has_event_room: bool8 = (after_ev_header <= bounded_snapshot.length) && (events_bytes <= (bounded_snapshot.length - after_ev_header));
+        transition has_event_room {
+            false -> GbaStateDecodeResult::TruncatedBuffer,
+            true -> walk_banks(console, bounded_snapshot, format, checksum, after_ev_header + events_bytes)
+        }
+    }
+
+    machine check_one_bank(
+        bounded_snapshot: @[u8],
+        offset: u64,
+        expected_elements: u64,
+        element_stride_bytes: u64
+    ) -> BankCheckOutcome
+        reaches none
+    {
+        mutable cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: offset, overflowed: false };
+        let len_res: |codec|::ReadU32Result = |codec|::read_u32_le(@mutable cursor, bounded_snapshot);
+        let stored_elements: u64 = len_res.value as u64;
+        let data_bytes: u64 = expected_elements *% element_stride_bytes;
+        let has_data: bool8 = (cursor.offset <= bounded_snapshot.length) && (data_bytes <= (bounded_snapshot.length - cursor.offset));
+        transition {
+            !len_res.ok -> BankCheckOutcome::Truncated,
+            stored_elements != expected_elements -> BankCheckOutcome::SizeMismatch,
+            !has_data -> BankCheckOutcome::Truncated,
+            _ -> BankCheckOutcome::Ok { next_offset: cursor.offset +% data_bytes }
+        }
+    }
+
+    machine walk_banks(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64,
+        start_offset: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        let after_ewram: BankCheckOutcome = check_one_bank(bounded_snapshot, start_offset, console.board.memory.ewram.length, 1u64);
+        transition after_ewram {
+            BankCheckOutcome::Truncated -> GbaStateDecodeResult::TruncatedBuffer,
+            BankCheckOutcome::SizeMismatch -> GbaStateDecodeResult::MemorySizeMismatch,
+            BankCheckOutcome::Ok { next_offset } -> walk_iwram(console, bounded_snapshot, format, checksum, next_offset)
+        }
+    }
+
+    machine walk_iwram(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64,
+        offset: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        let after_iwram: BankCheckOutcome = check_one_bank(bounded_snapshot, offset, console.board.memory.iwram.length, 1u64);
+        transition after_iwram {
+            BankCheckOutcome::Truncated -> GbaStateDecodeResult::TruncatedBuffer,
+            BankCheckOutcome::SizeMismatch -> GbaStateDecodeResult::MemorySizeMismatch,
+            BankCheckOutcome::Ok { next_offset } -> walk_pal(console, bounded_snapshot, format, checksum, next_offset)
+        }
+    }
+
+    machine walk_pal(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64,
+        offset: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        let after_pal: BankCheckOutcome = check_one_bank(bounded_snapshot, offset, console.board.memory.palette_ram.length, 1u64);
+        transition after_pal {
+            BankCheckOutcome::Truncated -> GbaStateDecodeResult::TruncatedBuffer,
+            BankCheckOutcome::SizeMismatch -> GbaStateDecodeResult::MemorySizeMismatch,
+            BankCheckOutcome::Ok { next_offset } -> walk_vram(console, bounded_snapshot, format, checksum, next_offset)
+        }
+    }
+
+    machine walk_vram(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64,
+        offset: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        let after_vram: BankCheckOutcome = check_one_bank(bounded_snapshot, offset, console.board.memory.vram.length, 1u64);
+        transition after_vram {
+            BankCheckOutcome::Truncated -> GbaStateDecodeResult::TruncatedBuffer,
+            BankCheckOutcome::SizeMismatch -> GbaStateDecodeResult::MemorySizeMismatch,
+            BankCheckOutcome::Ok { next_offset } -> walk_oam(console, bounded_snapshot, format, checksum, next_offset)
+        }
+    }
+
+    machine walk_oam(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64,
+        offset: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        let after_oam: BankCheckOutcome = check_one_bank(bounded_snapshot, offset, console.board.memory.oam.length, 1u64);
+        transition after_oam {
+            BankCheckOutcome::Truncated -> GbaStateDecodeResult::TruncatedBuffer,
+            BankCheckOutcome::SizeMismatch -> GbaStateDecodeResult::MemorySizeMismatch,
+            BankCheckOutcome::Ok { next_offset } -> walk_save(console, bounded_snapshot, format, checksum, next_offset)
+        }
+    }
+
+    machine walk_save(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64,
+        offset: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        let after_save: BankCheckOutcome = check_one_bank(bounded_snapshot, offset, console.board.memory.save_ram.length, 1u64);
+        transition after_save {
+            BankCheckOutcome::Truncated -> GbaStateDecodeResult::TruncatedBuffer,
+            BankCheckOutcome::SizeMismatch -> GbaStateDecodeResult::MemorySizeMismatch,
+            BankCheckOutcome::Ok { next_offset } -> walk_fb(console, bounded_snapshot, format, checksum, next_offset)
+        }
+    }
+
+    machine walk_fb(
+        console: @|gba_core|::GbaConsole<'mem>,
+        bounded_snapshot: @[u8],
+        format: GbaStateFormat,
+        checksum: u64,
+        offset: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        let after_fb: BankCheckOutcome = check_one_bank(bounded_snapshot, offset, console.board.memory.framebuffer.length, 2u64);
+        transition after_fb {
+            BankCheckOutcome::Truncated -> GbaStateDecodeResult::TruncatedBuffer,
+            BankCheckOutcome::SizeMismatch -> GbaStateDecodeResult::MemorySizeMismatch,
+            BankCheckOutcome::Ok { next_offset } -> finalize_check(bounded_snapshot.length, next_offset, format, checksum)
+        }
+    }
+
+    machine finalize_check(
+        expected_end: u64,
+        actual_end: u64,
+        format: GbaStateFormat,
+        checksum: u64
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        transition {
+            actual_end < expected_end -> GbaStateDecodeResult::TrailingBytes,
+            actual_end > expected_end -> GbaStateDecodeResult::TruncatedBuffer,
+            _ -> GbaStateDecodeResult::Ok { bytes_read: expected_end, checksum: checksum, format: format }
+        }
+    }
+}
+
+// Fail-closed decode of `NGBAST01` or `ATLSST01` snapshots.
+// Guarantees `console` is NEVER partially mutated when any validation fails.
+public machine decode_gba_state<'mem>(
+    console: @mutable |gba_core|::GbaConsole<'mem>,
+    snapshot: @[u8]
+) -> GbaStateDecodeResult
+    reaches none
+{
+    let precheck: GbaStateDecodeResult = verify_gba_state_integrity(console, snapshot);
+    transition precheck {
+        GbaStateDecodeResult::Ok { bytes_read, checksum, format } -> apply_checked(console, snapshot, bytes_read, checksum, format),
+        GbaStateDecodeResult::InvalidMagic -> GbaStateDecodeResult::InvalidMagic,
+        GbaStateDecodeResult::UnsupportedVersion { found_version } -> GbaStateDecodeResult::UnsupportedVersion { found_version: found_version },
+        GbaStateDecodeResult::ChecksumMismatch { expected, actual } -> GbaStateDecodeResult::ChecksumMismatch { expected: expected, actual: actual },
+        GbaStateDecodeResult::TruncatedBuffer -> GbaStateDecodeResult::TruncatedBuffer,
+        GbaStateDecodeResult::TrailingBytes -> GbaStateDecodeResult::TrailingBytes,
+        GbaStateDecodeResult::InvalidEventCount { found_count } -> GbaStateDecodeResult::InvalidEventCount { found_count: found_count },
+        GbaStateDecodeResult::MemorySizeMismatch -> GbaStateDecodeResult::MemorySizeMismatch
+    }
+
+    machine apply_checked(
+        console: @mutable |gba_core|::GbaConsole<'mem>,
+        snapshot: @[u8],
+        bytes_read: u64,
+        checksum: u64,
+        format: GbaStateFormat
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        transition bytes_read <= snapshot.length {
+            false -> GbaStateDecodeResult::TruncatedBuffer,
+            true -> commit_payload(console, @snapshot[0u64..bytes_read], checksum, format)
+        }
+    }
+
+    machine commit_payload(
+        console: @mutable |gba_core|::GbaConsole<'mem>,
+        verified_slice: @[u8],
+        verified_checksum: u64,
+        format: GbaStateFormat
+    ) -> GbaStateDecodeResult
+        reaches none
+    {
+        let applied: |core_state|::SaveStateDeserializeResult = |core_state|::apply_verified_gba_savestate_payload(console, verified_slice, verified_checksum);
+        transition applied {
+            |core_state|::SaveStateDeserializeResult::Ok { bytes_read, checksum } ->
+                GbaStateDecodeResult::Ok { bytes_read: bytes_read, checksum: checksum, format: format },
+            |core_state|::SaveStateDeserializeResult::MemorySizeMismatch -> GbaStateDecodeResult::MemorySizeMismatch,
+            |core_state|::SaveStateDeserializeResult::TruncatedBuffer -> GbaStateDecodeResult::TruncatedBuffer,
+            |core_state|::SaveStateDeserializeResult::InvalidMagic -> GbaStateDecodeResult::InvalidMagic,
+            |core_state|::SaveStateDeserializeResult::UnsupportedVersion { found_version } ->
+                GbaStateDecodeResult::UnsupportedVersion { found_version: found_version },
+            |core_state|::SaveStateDeserializeResult::ChecksumMismatch { expected, actual } ->
+                GbaStateDecodeResult::ChecksumMismatch { expected: expected, actual: actual }
+        }
+    }
+}
+
+// ============================================================================
+// Zero-Allocation Deterministic GBA Architectural + Memory State Hash
+// ============================================================================
+
+machine hash_u32_le(
+    hash_state: u64,
+    value: u32
+) -> u64
+    reaches none
+{
+    let h0: u64 = |codec|::fnv1a_step_byte(hash_state, (value & 0xFFu32) as u8);
+    let h1: u64 = |codec|::fnv1a_step_byte(h0, ((value >> 8u32) & 0xFFu32) as u8);
+    let h2: u64 = |codec|::fnv1a_step_byte(h1, ((value >> 16u32) & 0xFFu32) as u8);
+    |codec|::fnv1a_step_byte(h2, ((value >> 24u32) & 0xFFu32) as u8)
+}
+
+machine hash_u16_le(
+    hash_state: u64,
+    value: u16
+) -> u64
+    reaches none
+{
+    let h0: u64 = |codec|::fnv1a_step_byte(hash_state, (value & 0xFFu16) as u8);
+    |codec|::fnv1a_step_byte(h0, ((value >> 8u16) & 0xFFu16) as u8)
+}
+
+machine hash_bytes_into(
+    hash_state: u64,
+    bytes: @[u8]
+) -> u64
+    reaches none
+{
+    step_loop(hash_state, bytes, 0u64)
+
+    machine step_loop(
+        hash_state: u64,
+        bytes: @[u8],
+        byte_index: u64
+    ) -> u64
+        requires byte_index <= bytes.length
+        terminates by bytes.length - byte_index
+        reaches none
+    {
+        transition byte_index < bytes.length {
+            false -> hash_state,
+            true -> step_one(hash_state, bytes, byte_index)
+        }
+    }
+
+    machine step_one(
+        hash_state: u64,
+        bytes: @[u8],
+        byte_index: u64
+    ) -> u64
+        requires byte_index < bytes.length
+        terminates by bytes.length - byte_index
+        reaches none
+    {
+        step_loop(|codec|::fnv1a_step_byte(hash_state, bytes[byte_index]), bytes, byte_index + 1u64)
+    }
+}
+
+machine hash_u16_slice_into(
+    hash_state: u64,
+    words: @[u16]
+) -> u64
+    reaches none
+{
+    step_loop(hash_state, words, 0u64)
+
+    machine step_loop(
+        hash_state: u64,
+        words: @[u16],
+        word_index: u64
+    ) -> u64
+        requires word_index <= words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        transition word_index < words.length {
+            false -> hash_state,
+            true -> step_one(hash_state, words, word_index)
+        }
+    }
+
+    machine step_one(
+        hash_state: u64,
+        words: @[u16],
+        word_index: u64
+    ) -> u64
+        requires word_index < words.length
+        terminates by words.length - word_index
+        reaches none
+    {
+        step_loop(hash_u16_le(hash_state, words[word_index]), words, word_index + 1u64)
+    }
+}
+
+public machine compute_gba_state_hash<'mem>(
+    console: @|gba_core|::GbaConsole<'mem>
+) -> u64
+    reaches none
+{
+    let h_cpu: u64 = hash_cpu(|codec|::FNV1A_OFFSET_BASIS_64, console);
+    let h_board: u64 = hash_board(h_cpu, console);
+    let h_mem0: u64 = hash_bytes_into(h_board, console.board.memory.ewram[..]);
+    let h_mem1: u64 = hash_bytes_into(h_mem0, console.board.memory.iwram[..]);
+    let h_mem2: u64 = hash_bytes_into(h_mem1, console.board.memory.palette_ram[..]);
+    let h_mem3: u64 = hash_bytes_into(h_mem2, console.board.memory.vram[..]);
+    let h_mem4: u64 = hash_bytes_into(h_mem3, console.board.memory.oam[..]);
+    let h_mem5: u64 = hash_bytes_into(h_mem4, console.board.memory.save_ram[..]);
+    hash_u16_slice_into(h_mem5, console.board.memory.framebuffer[..])
+
+    machine hash_gpr(
+        hash_state: u64,
+        regs: @[u32; 16],
+        reg_index: u64
+    ) -> u64
+        requires reg_index <= 16u64
+        terminates by 16u64 - reg_index
+        reaches none
+    {
+        transition reg_index < 16u64 {
+            false -> hash_state,
+            true -> hash_gpr_one(hash_state, regs, reg_index)
+        }
+    }
+
+    machine hash_gpr_one(
+        hash_state: u64,
+        regs: @[u32; 16],
+        reg_index: u64
+    ) -> u64
+        requires reg_index < 16u64
+        terminates by 16u64 - reg_index
+        reaches none
+    {
+        hash_gpr(hash_u32_le(hash_state, regs[reg_index]), regs, reg_index + 1u64)
+    }
+
+    machine hash_cpu(
+        seed: u64,
+        console: @|gba_core|::GbaConsole<'mem>
+    ) -> u64
+        reaches none
+    {
+        let h0: u64 = hash_gpr(seed, @console.cpu.gpr, 0u64);
+        let h1: u64 = hash_u32_le(h0, console.cpu.cpsr);
+        let h2: u64 = hash_u32_le(h1, console.cpu.spsr);
+        let h3: u64 = |codec|::fnv1a_hash_u64(h2, console.cpu.total_cycles);
+        let h4: u64 = hash_u32_le(h3, console.cpu.svc_r13_r14[0u64]);
+        let h5: u64 = hash_u32_le(h4, console.cpu.irq_r13_r14[0u64]);
+        let h6: u64 = |codec|::fnv1a_step_byte(
+            h5,
+            match console.cpu.halted {
+                true -> 1u8,
+                false -> 0u8
+            }
+        );
+        |codec|::fnv1a_step_byte(
+            h6,
+            match console.cpu.pipeline_flushed {
+                true -> 1u8,
+                false -> 0u8
+            }
+        )
+    }
+
+    machine hash_board(
+        seed: u64,
+        console: @|gba_core|::GbaConsole<'mem>
+    ) -> u64
+        reaches none
+    {
+        let h0: u64 = hash_u16_le(seed, console.board.keyinput);
+        let h1: u64 = hash_u16_le(h0, console.board.keycnt);
+        let h2: u64 = hash_u16_le(h1, console.board.waitcnt);
+        let h3: u64 = hash_u32_le(h2, console.board.bios_latch);
+        let h4: u64 = hash_u32_le(h3, console.board.open_bus_latch);
+        let h5: u64 = hash_u16_le(h4, console.board.interrupts.ie);
+        let h6: u64 = hash_u16_le(h5, console.board.interrupts.if_flags);
+        let h7: u64 = hash_u16_le(h6, console.board.interrupts.ime);
+        let h8: u64 = hash_u16_le(h7, console.board.ppu.dispcnt);
+        let h9: u64 = hash_u16_le(h8, console.board.ppu.dispstat);
+        let h10: u64 = hash_u16_le(h9, console.board.ppu.vcount);
+        let h11: u64 = hash_u32_le(h10, console.board.ppu.line_cycle);
+        let h12: u64 = |codec|::fnv1a_hash_u64(h11, console.board.ppu.frame_count);
+        let h13: u64 = |codec|::fnv1a_hash_u64(h12, console.board.apu.total_samples_generated);
+        let h14: u64 = |codec|::fnv1a_hash_u64(h13, console.board.dma.total_transfers);
+        let h15: u64 = hash_u16_le(h14, console.board.sio.siocnt);
+        let h16: u64 = hash_u32_le(h15, console.board.sio.joybus.joy_recv);
+        let h17: u64 = hash_u32_le(h16, console.board.sio.joybus.joy_trans);
+        let h18: u64 = |codec|::fnv1a_step_byte(h17, console.board.sio.joybus.joy_stat);
+        let h19: u64 = hash_u32_le(h18, console.board.cartridge.rom_size_bytes);
+        let h20: u64 = hash_u32_le(h19, console.board.cartridge.unplug_count);
+        |codec|::fnv1a_step_byte(
+            h20,
+            match console.board.cartridge.seated {
+                true -> 1u8,
+                false -> 0u8
+            }
+        )
+    }
+}

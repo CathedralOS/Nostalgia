@@ -1,0 +1,1143 @@
+// GameCube Flipper Video Interface (VI: 0x0C00_2000) and
+// Audio Interface (AI: 0x0C00_6C00) with lazy master-clock catch-up.
+//
+// Both interfaces synchronize lazily on read, write, or frame-step boundaries
+// via `silicon_core::clock::ClockDomain` and route interrupts directly to PI.
+use {silicon_core}/clock.omg;
+use domains.omg as gc_domains;
+use flipper/pi_mi.omg as flipper_pi_mi;
+
+// ---------------------------------------------------------------------------
+// Video Interface (VI: 0x0C00_2000) constants.
+// ---------------------------------------------------------------------------
+public const VI_DI_INT_FLAG: u32 = 0x8000_0000u32;
+public const VI_DI_ENABLE_FLAG: u32 = 0x1000_0000u32;
+public const VI_NTSC_HALF_LINES: u16 = 525u16;
+public const VI_PAL_HALF_LINES: u16 = 625u16;
+
+// Authentic BS2 IPL post-boot Flipper VI preset (matches retail GameCube IPL
+// handoff to `main.dol` for both NTSC `tv_mode == 0` and PAL `tv_mode == 1`).
+public machine vi_apply_bs2_preset(
+    vi: @mutable ViState,
+    tv_mode: u32
+)
+    reaches none
+{
+    let is_pal: bool8 = tv_mode == 1u32;
+    vi.vtr = 0x0006u16;
+    vi.dcr = match is_pal {
+        true -> 0x0101u16,
+        false -> 0x0001u16
+    };
+    vi.htr0 = 0x4769_01ADu32;
+    vi.htr1 = 0x02EA_5140u32;
+    vi.vto = 0x0005_01F6u32;
+    vi.vte = 0x0004_01F7u32;
+    vi.di[0u64] = 0x1107_01AEu32;
+    vi.di[1u64] = 0x1001_0001u32;
+    vi.di[2u64] = 0u32;
+    vi.di[3u64] = 0u32;
+    vi.extra_regs[0x24u64] = 0x2828u16;
+    vi.extra_regs[0x36u64] = match is_pal {
+        true -> 0u16,
+        false -> 1u16
+    };
+}
+
+machine vi_frame_half_lines(
+    dcr: u16
+) -> u64
+    ensures result > 0u64
+    reaches none
+{
+    let fmt: u16 = (dcr >> 8u16) & 0x3u16;
+    transition fmt == 1u16 {
+        true -> VI_PAL_HALF_LINES as u64,
+        false -> VI_NTSC_HALF_LINES as u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audio Interface (AI: 0x0C00_6C00) control bitmasks.
+// ---------------------------------------------------------------------------
+public const AI_CR_PSTAT: u32 = 0x0000_0001u32;
+public const AI_CR_AFR: u32 = 0x0000_0002u32;
+public const AI_CR_AIINTMSK: u32 = 0x0000_0004u32;
+public const AI_CR_AIINT: u32 = 0x0000_0008u32;
+public const AI_CR_AIINTVLD: u32 = 0x0000_0010u32;
+public const AI_CR_SCRESET: u32 = 0x0000_0020u32;
+
+public data ViState [copy] {
+    vtr: u16;
+    dcr: u16;
+    htr0: u32;
+    htr1: u32;
+    vto: u32;
+    vte: u32;
+    tfbl: u32;
+    bfbl: u32;
+    vcount: u16;
+    hcount: u16;
+    di: [u32; 4];
+    extra_regs: [u16; 64];
+    clock: |clock|::ClockDomain;
+    frame_count: u64;
+    total_half_lines: u64;
+    write_count: u64;
+}
+
+public data AiState [copy] {
+    control: u32;
+    volume: u32;
+    sample_counter: u32;
+    interrupt_timing: u32;
+    clock: |clock|::ClockDomain;
+}
+
+public machine create_vi_state(
+) -> ViState
+    reaches none
+{
+    ViState {
+        vtr: 0x0F06u16,
+        dcr: 0x0001u16,
+        htr0: 0u32,
+        htr1: 0u32,
+        vto: 0u32,
+        vte: 0u32,
+        tfbl: 0u32,
+        bfbl: 0u32,
+        vcount: 0u16,
+        hcount: 1u16,
+        clock: |clock|::create_clock_domain(1u64, 512u64),
+        frame_count: 0u64,
+        total_half_lines: 0u64,
+        write_count: 0u64,
+        ..
+    }
+}
+
+public machine create_ai_state(
+) -> AiState
+    reaches none
+{
+    AiState {
+        control: 0u32,
+        volume: 0xFFFFu32,
+        sample_counter: 0u32,
+        interrupt_timing: 0u32,
+        clock: |clock|::create_clock_domain(1u64, 1024u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VI (Video Interface: 0x0C00_2000)
+// ---------------------------------------------------------------------------
+
+machine sync_vi_irq(
+    vi: @ViState,
+    pi: @mutable |flipper_pi_mi|::PiState
+)
+    reaches none
+{
+    let any_di: bool8 = ((vi.di[0u64] & VI_DI_INT_FLAG) != 0u32) || ((vi.di[1u64] & VI_DI_INT_FLAG) != 0u32) || ((vi.di[2u64] & VI_DI_INT_FLAG) != 0u32)
+        || ((vi.di[3u64] & VI_DI_INT_FLAG) != 0u32);
+    transition any_di {
+        true -> |flipper_pi_mi|::pi_assert_irq(pi, |flipper_pi_mi|::PI_IRQ_VI),
+        false -> |flipper_pi_mi|::pi_clear_irq(pi, |flipper_pi_mi|::PI_IRQ_VI)
+    }
+}
+
+machine check_vi_di_crossings(
+    vi: @mutable ViState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    previous_vcount: u16,
+    elapsed_half_lines: u64
+)
+    reaches none
+{
+    check_di_slot(vi, previous_vcount, elapsed_half_lines, 0u64);
+    sync_vi_irq(@$vi, pi);
+
+    machine check_di_slot(
+        vi: @mutable ViState,
+        previous_vcount: u16,
+        elapsed_half_lines: u64,
+        slot: u64
+    )
+        requires slot <= 4u64
+        terminates by 4u64 - slot
+        reaches none
+    {
+        transition slot < 4u64 {
+            false -> {},
+            true -> evaluate_di(vi, previous_vcount, elapsed_half_lines, slot)
+        }
+    }
+
+    machine evaluate_di(
+        vi: @mutable ViState,
+        previous_vcount: u16,
+        elapsed_half_lines: u64,
+        slot: u64
+    )
+        requires slot in |gc_domains|::ViIrqSlot
+        terminates by 4u64 - slot
+        reaches none
+    {
+        let di_reg: u32 = vi.di[slot];
+        let enabled: bool8 = (di_reg & VI_DI_ENABLE_FLAG) != 0u32;
+        let target_line: u64 = ((di_reg >> 16u32) & 0x03FFu32) as u64;
+        let frame_lines: u64 = vi_frame_half_lines(vi.dcr);
+        let effective_target: u64 = match target_line == frame_lines {
+            true -> 0u64,
+            false -> target_line
+        };
+        let prev_line: u64 = (previous_vcount as u64) % frame_lines;
+        let distance_to_target: u64 = match effective_target > prev_line {
+            true -> effective_target -% prev_line,
+            false -> (frame_lines -% prev_line) +% effective_target
+        };
+        let triggered: bool8 = enabled && (target_line <= frame_lines) && (elapsed_half_lines >= distance_to_target);
+        let updated_di: u32 = match triggered {
+            true -> di_reg | VI_DI_INT_FLAG,
+            false -> di_reg
+        };
+        vi.di[slot] = updated_di;
+        check_di_slot(vi, previous_vcount, elapsed_half_lines, slot + 1u64);
+    }
+}
+
+public machine sync_vi_to_cycle(
+    vi: @mutable ViState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    master_cycle: u64
+) -> u64
+    reaches none
+{
+    let elapsed_half_lines: u64 = |clock|::sync_clock_domain(@mutable vi.clock, master_cycle);
+    let h_pos: u64 = ((vi.clock.remainder_numerator *% 858u64) / 512u64) +% 1u64;
+    vi.hcount = (h_pos & 0x03FFu64) as u16;
+    transition elapsed_half_lines > 0u64 {
+        false -> 0u64,
+        true -> advance_raster(vi, pi, elapsed_half_lines)
+    }
+
+    machine advance_raster(
+        vi: @mutable ViState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        elapsed_half_lines: u64
+    ) -> u64
+        reaches none
+    {
+        let prev_vcount: u16 = vi.vcount;
+        let frame_lines: u64 = vi_frame_half_lines(vi.dcr);
+        let total_lines: u64 = (prev_vcount as u64) +% elapsed_half_lines;
+        let wrapped_frames: u64 = total_lines / frame_lines;
+        let next_vcount: u64 = total_lines % frame_lines;
+        vi.vcount = (next_vcount & 0xFFFFu64) as u16;
+        vi.frame_count = vi.frame_count +% wrapped_frames;
+        vi.total_half_lines = vi.total_half_lines +% elapsed_half_lines;
+        check_vi_di_crossings(vi, pi, prev_vcount, elapsed_half_lines);
+        elapsed_half_lines
+    }
+}
+
+// Compute the exact number of master cycles until the next VI Display Interrupt
+// (`DI0..DI3`) crossing or VI frame rollover (`frame_count` increment). Assumes
+// `sync_vi_to_cycle` has just synchronized `vi.clock` to the current master cycle.
+public machine vi_next_event_cycles(
+    vi: @ViState
+) -> u64
+    ensures result >= 1u64
+    reaches none
+{
+    let cycles_to_next_half_line: u64 = match vi.clock.remainder_numerator < 512u64 {
+        true -> 512u64 - vi.clock.remainder_numerator,
+        false -> 1u64
+    };
+    let frame_lines: u64 = vi_frame_half_lines(vi.dcr);
+    let current_line: u64 = (vi.vcount as u64) % frame_lines;
+    let lines_to_frame: u64 = frame_lines - current_line;
+    let min_lines: u64 = scan_di_slots(vi, current_line, frame_lines, 0u64, lines_to_frame);
+    let extra_half_lines: u64 = match min_lines > 1u64 {
+        true -> min_lines - 1u64,
+        false -> 0u64
+    };
+    let total_cycles: u64 = (extra_half_lines *% 512u64) +% cycles_to_next_half_line;
+    transition total_cycles >= 1u64 {
+        true -> total_cycles,
+        false -> 1u64
+    }
+
+    machine scan_di_slots(
+        vi: @ViState,
+        current_line: u64,
+        frame_lines: u64,
+        slot_index: u64,
+        best_lines: u64
+    ) -> u64
+        requires slot_index <= 4u64 && frame_lines > 0u64 && current_line < frame_lines && best_lines >= 1u64
+        ensures result >= 1u64
+        terminates by 4u64 - slot_index
+        reaches none
+    {
+        transition slot_index < 4u64 {
+            false -> best_lines,
+            true -> check_one_slot(vi, current_line, frame_lines, slot_index, best_lines)
+        }
+    }
+
+    machine check_one_slot(
+        vi: @ViState,
+        current_line: u64,
+        frame_lines: u64,
+        slot_index: u64,
+        best_lines: u64
+    ) -> u64
+        requires slot_index < 4u64 && frame_lines > 0u64 && current_line < frame_lines && best_lines >= 1u64
+        ensures result >= 1u64
+        terminates by 4u64 - slot_index
+        reaches none
+    {
+        let di_reg: u32 = vi.di[slot_index];
+        let enabled: bool8 = (di_reg & VI_DI_ENABLE_FLAG) != 0u32;
+        let target_line: u64 = ((di_reg >> 16u32) & 0x03FFu32) as u64;
+        let effective_target: u64 = match target_line == frame_lines {
+            true -> 0u64,
+            false -> target_line
+        };
+        let distance_lines: u64 = match effective_target > current_line {
+            true -> effective_target -% current_line,
+            false -> (frame_lines -% current_line) +% effective_target
+        };
+        let next_best: u64 = match enabled && (target_line <= frame_lines) && (distance_lines >= 1u64) && (distance_lines < best_lines) {
+            true -> distance_lines,
+            false -> best_lines
+        };
+        scan_di_slots(vi, current_line, frame_lines, slot_index + 1u64, next_best)
+    }
+}
+
+public machine vi_read16(
+    vi: @mutable ViState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    offset: u32,
+    master_cycle: u64
+) -> u16
+    reaches none
+{
+    _ = sync_vi_to_cycle(vi, pi, master_cycle);
+    transition offset {
+        0x00u32 -> vi.vtr,
+        0x02u32 -> vi.dcr,
+        0x04u32 -> ((vi.htr0 >> 16u32) & 0xFFFFu32) as u16,
+        0x06u32 -> (vi.htr0 & 0xFFFFu32) as u16,
+        0x08u32 -> ((vi.htr1 >> 16u32) & 0xFFFFu32) as u16,
+        0x0Au32 -> (vi.htr1 & 0xFFFFu32) as u16,
+        0x0Cu32 -> ((vi.vto >> 16u32) & 0xFFFFu32) as u16,
+        0x0Eu32 -> (vi.vto & 0xFFFFu32) as u16,
+        0x10u32 -> ((vi.vte >> 16u32) & 0xFFFFu32) as u16,
+        0x12u32 -> (vi.vte & 0xFFFFu32) as u16,
+        0x1Cu32 -> ((vi.tfbl >> 16u32) & 0xFFFFu32) as u16,
+        0x1Eu32 -> (vi.tfbl & 0xFFFFu32) as u16,
+        0x24u32 -> ((vi.bfbl >> 16u32) & 0xFFFFu32) as u16,
+        0x26u32 -> (vi.bfbl & 0xFFFFu32) as u16,
+        0x2Cu32 -> vi.vcount,
+        0x2Eu32 -> vi.hcount,
+        0x30u32 -> ((vi.di[0u64] >> 16u32) & 0xFFFFu32) as u16,
+        0x32u32 -> (vi.di[0u64] & 0xFFFFu32) as u16,
+        0x34u32 -> ((vi.di[1u64] >> 16u32) & 0xFFFFu32) as u16,
+        0x36u32 -> (vi.di[1u64] & 0xFFFFu32) as u16,
+        0x38u32 -> ((vi.di[2u64] >> 16u32) & 0xFFFFu32) as u16,
+        0x3Au32 -> (vi.di[2u64] & 0xFFFFu32) as u16,
+        0x3Cu32 -> ((vi.di[3u64] >> 16u32) & 0xFFFFu32) as u16,
+        0x3Eu32 -> (vi.di[3u64] & 0xFFFFu32) as u16,
+        _ -> read_extra_reg(@$vi, offset)
+    }
+
+    machine read_extra_reg(
+        vi: @ViState,
+        offset: u32
+    ) -> u16
+        reaches none
+    {
+        let reg_index: u64 = ((offset >> 1u32) & 0x3Fu32) as u64;
+        transition reg_index < 64u64 {
+            false -> 0u16,
+            true -> load_extra(vi, reg_index)
+        }
+
+        machine load_extra(
+            vi: @ViState,
+            slot: u64
+        ) -> u16
+            requires slot < 64u64
+            reaches none
+        {
+            vi.extra_regs[slot]
+        }
+    }
+}
+
+public machine vi_write16(
+    vi: @mutable ViState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    offset: u32,
+    value: u16,
+    master_cycle: u64
+)
+    reaches none
+{
+    _ = sync_vi_to_cycle(vi, pi, master_cycle);
+    vi.write_count = vi.write_count +% 1u64;
+    store_extra_reg(vi, offset, value);
+    transition offset {
+        0x00u32 -> set_vtr(vi, value),
+        0x02u32 -> set_dcr(vi, value),
+        0x04u32 -> set_htr0_hi(vi, value),
+        0x06u32 -> set_htr0_lo(vi, value),
+        0x08u32 -> set_htr1_hi(vi, value),
+        0x0Au32 -> set_htr1_lo(vi, value),
+        0x0Cu32 -> set_vto_hi(vi, value),
+        0x0Eu32 -> set_vto_lo(vi, value),
+        0x10u32 -> set_vte_hi(vi, value),
+        0x12u32 -> set_vte_lo(vi, value),
+        0x1Cu32 -> set_tfbl_hi(vi, value),
+        0x1Eu32 -> set_tfbl_lo(vi, value),
+        0x24u32 -> set_bfbl_hi(vi, value),
+        0x26u32 -> set_bfbl_lo(vi, value),
+        0x30u32 -> set_di_hi(vi, pi, 0u64, value),
+        0x32u32 -> set_di_lo(vi, 0u64, value),
+        0x34u32 -> set_di_hi(vi, pi, 1u64, value),
+        0x36u32 -> set_di_lo(vi, 1u64, value),
+        0x38u32 -> set_di_hi(vi, pi, 2u64, value),
+        0x3Au32 -> set_di_lo(vi, 2u64, value),
+        0x3Cu32 -> set_di_hi(vi, pi, 3u64, value),
+        0x3Eu32 -> set_di_lo(vi, 3u64, value),
+        _ -> {}
+    }
+
+    machine store_extra_reg(
+        vi: @mutable ViState,
+        offset: u32,
+        value: u16
+    )
+        reaches none
+    {
+        let reg_index: u64 = ((offset >> 1u32) & 0x3Fu32) as u64;
+        transition reg_index < 64u64 {
+            false -> {},
+            true -> write_extra(vi, reg_index, value)
+        }
+
+        machine write_extra(
+            vi: @mutable ViState,
+            slot: u64,
+            value: u16
+        )
+            requires slot < 64u64
+            reaches none
+        {
+            vi.extra_regs[slot] = value;
+        }
+    }
+
+    machine set_vtr(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.vtr = value;
+    }
+
+    machine set_dcr(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.dcr = value;
+    }
+
+    machine set_htr0_hi(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.htr0 = ((value as u32) <<% 16u32) | (vi.htr0 & 0x0000_FFFFu32);
+    }
+
+    machine set_htr0_lo(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.htr0 = (vi.htr0 & 0xFFFF_0000u32) | (value as u32);
+    }
+
+    machine set_htr1_hi(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.htr1 = ((value as u32) <<% 16u32) | (vi.htr1 & 0x0000_FFFFu32);
+    }
+
+    machine set_htr1_lo(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.htr1 = (vi.htr1 & 0xFFFF_0000u32) | (value as u32);
+    }
+
+    machine set_vto_hi(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.vto = ((value as u32) <<% 16u32) | (vi.vto & 0x0000_FFFFu32);
+    }
+
+    machine set_vto_lo(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.vto = (vi.vto & 0xFFFF_0000u32) | (value as u32);
+    }
+
+    machine set_vte_hi(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.vte = ((value as u32) <<% 16u32) | (vi.vte & 0x0000_FFFFu32);
+    }
+
+    machine set_vte_lo(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.vte = (vi.vte & 0xFFFF_0000u32) | (value as u32);
+    }
+
+    machine set_tfbl_hi(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.tfbl = ((value as u32) <<% 16u32) | (vi.tfbl & 0x0000_FFFFu32);
+    }
+
+    machine set_tfbl_lo(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.tfbl = (vi.tfbl & 0xFFFF_0000u32) | (value as u32);
+    }
+
+    machine set_bfbl_hi(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.bfbl = ((value as u32) <<% 16u32) | (vi.bfbl & 0x0000_FFFFu32);
+    }
+
+    machine set_bfbl_lo(
+        vi: @mutable ViState,
+        value: u16
+    )
+        reaches none
+    {
+        vi.bfbl = (vi.bfbl & 0xFFFF_0000u32) | (value as u32);
+    }
+
+    machine set_di_hi(
+        vi: @mutable ViState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        slot: u64,
+        value: u16
+    )
+        requires slot in |gc_domains|::ViIrqSlot
+        reaches none
+    {
+        let current: u32 = vi.di[slot];
+        let keep_int: u32 = match (value & 0x8000u16) == 0u16 {
+            true -> 0u32,
+            false -> current & VI_DI_INT_FLAG
+        };
+        let high_cfg: u32 = ((value & 0x7FFFu16) as u32) <<% 16u32;
+        vi.di[slot] = keep_int | high_cfg | (current & 0x0000_FFFFu32);
+        sync_vi_irq(@$vi, pi);
+    }
+
+    machine set_di_lo(
+        vi: @mutable ViState,
+        slot: u64,
+        value: u16
+    )
+        requires slot in |gc_domains|::ViIrqSlot
+        reaches none
+    {
+        vi.di[slot] = (vi.di[slot] & 0xFFFF_0000u32) | (value as u32);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI (Audio Interface: 0x0C00_6C00)
+// ---------------------------------------------------------------------------
+
+machine sync_ai_irq(
+    ai: @AiState,
+    pi: @mutable |flipper_pi_mi|::PiState
+)
+    reaches none
+{
+    let pending: bool8 = ((ai.control & AI_CR_AIINT) != 0u32) && ((ai.control & AI_CR_AIINTMSK) != 0u32);
+    transition pending {
+        true -> |flipper_pi_mi|::pi_assert_irq(pi, |flipper_pi_mi|::PI_IRQ_AI),
+        false -> |flipper_pi_mi|::pi_clear_irq(pi, |flipper_pi_mi|::PI_IRQ_AI)
+    }
+}
+
+public machine sync_ai_to_cycle(
+    ai: @mutable AiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    master_cycle: u64
+) -> u64
+    reaches none
+{
+    let elapsed_samples: u64 = |clock|::sync_clock_domain(@mutable ai.clock, master_cycle);
+    let playing: bool8 = (ai.control & AI_CR_PSTAT) != 0u32;
+    transition playing && (elapsed_samples > 0u64) {
+        false -> 0u64,
+        true -> advance_samples(ai, pi, elapsed_samples)
+    }
+
+    machine advance_samples(
+        ai: @mutable AiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        elapsed_samples: u64
+    ) -> u64
+        reaches none
+    {
+        let prev_count: u32 = ai.sample_counter;
+        let next_count: u32 = prev_count +% ((elapsed_samples & 0xFFFF_FFFFu64) as u32);
+        ai.sample_counter = next_count;
+        let hit_trigger: bool8 = (ai.interrupt_timing > 0u32) && (prev_count < ai.interrupt_timing) && (next_count >= ai.interrupt_timing);
+        let updated_control: u32 = match hit_trigger {
+            true -> ai.control | AI_CR_AIINT,
+            false -> ai.control
+        };
+        ai.control = updated_control;
+        sync_ai_irq(@$ai, pi);
+        elapsed_samples
+    }
+}
+
+// Compute the exact number of master cycles until AI streaming could next trigger
+// `AI_CR_AIINT`, or a large safe horizon when AI streaming is stopped or unarmed.
+public machine ai_next_event_cycles(
+    ai: @AiState
+) -> u64
+    ensures result >= 1u64
+    reaches none
+{
+    let armed: bool8 = ((ai.control & AI_CR_PSTAT) != 0u32) && (ai.interrupt_timing > 0u32) && (ai.sample_counter < ai.interrupt_timing);
+    transition armed {
+        false -> 0x0010_0000u64,
+        true -> compute_ai_delta(ai)
+    }
+
+    machine compute_ai_delta(
+        ai: @AiState
+    ) -> u64
+        requires ai.sample_counter < ai.interrupt_timing
+        ensures result >= 1u64
+        reaches none
+    {
+        let samples_needed: u64 = (ai.interrupt_timing - ai.sample_counter) as u64;
+        let cycles_to_next_sample: u64 = match ai.clock.remainder_numerator < 1024u64 {
+            true -> 1024u64 - ai.clock.remainder_numerator,
+            false -> 1u64
+        };
+        let total_cycles: u64 = ((samples_needed - 1u64) *% 1024u64) +% cycles_to_next_sample;
+        transition total_cycles >= 1u64 {
+            true -> total_cycles,
+            false -> 1u64
+        }
+    }
+}
+
+public machine ai_read(
+    ai: @mutable AiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    offset: u32,
+    master_cycle: u64
+) -> u32
+    reaches none
+{
+    _ = sync_ai_to_cycle(ai, pi, master_cycle);
+    transition offset {
+        0x00u32 -> ai.control,
+        0x04u32 -> ai.volume,
+        0x08u32 -> ai.sample_counter,
+        0x0Cu32 -> ai.interrupt_timing,
+        _ -> 0u32
+    }
+}
+
+public machine ai_write(
+    ai: @mutable AiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    offset: u32,
+    value: u32,
+    master_cycle: u64
+)
+    reaches none
+{
+    _ = sync_ai_to_cycle(ai, pi, master_cycle);
+    transition offset {
+        0x00u32 -> write_control(ai, pi, value),
+        0x04u32 -> write_volume(ai, value),
+        0x0Cu32 -> write_interrupt_timing(ai, value),
+        _ -> {}
+    }
+
+    machine write_control(
+        ai: @mutable AiState,
+        pi: @mutable |flipper_pi_mi|::PiState,
+        value: u32
+    )
+        reaches none
+    {
+        let reset_counter: bool8 = (value & AI_CR_SCRESET) != 0u32;
+        let next_samples: u32 = match reset_counter {
+            true -> 0u32,
+            false -> ai.sample_counter
+        };
+        ai.sample_counter = next_samples;
+        let keep_int: u32 = match (value & AI_CR_AIINT) != 0u32 {
+            true -> 0u32,
+            false -> ai.control & AI_CR_AIINT
+        };
+        let cfg_bits: u32 = value & (AI_CR_PSTAT | AI_CR_AFR | AI_CR_AIINTMSK | AI_CR_AIINTVLD);
+        ai.control = cfg_bits | keep_int;
+        sync_ai_irq(@$ai, pi);
+    }
+
+    machine write_volume(
+        ai: @mutable AiState,
+        value: u32
+    )
+        reaches none
+    {
+        ai.volume = value & 0x0000_FFFFu32;
+    }
+
+    machine write_interrupt_timing(
+        ai: @mutable AiState,
+        value: u32
+    )
+        reaches none
+    {
+        ai.interrupt_timing = value;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authentic GameCube VI_HSW / VI_VTR XFB Geometry & YUYV 4:2:2 -> RGB888 Scanout
+// ---------------------------------------------------------------------------
+
+// Decode a GameCube `VI_TFBL` (`0x0C00_201C`) / `VI_BFBL` (`0x0C00_2024`)
+// register value into a physical MEM1 byte offset (`0x0000_0000..0x017F_FFE0`).
+// When bit 28 (`POFF`) is set, bits 0..23 hold a 32-byte-shifted address.
+public machine vi_xfb_physical_address(
+    fbl_reg: u32
+) -> u32
+    reaches none
+{
+    let base_bits: u32 = fbl_reg & 0x00FF_FFFFu32;
+    let poff_set: bool8 = (fbl_reg & 0x1000_0000u32) != 0u32;
+    transition poff_set {
+        true -> (base_bits <<% 5u32) & 0x01FF_FFE0u32,
+        false -> base_bits & 0x01FF_FFE0u32
+    }
+}
+
+// Decode active visible XFB pixel width from `VI_HSW` (`0xCC00_2048`, `extra_regs[0x24]`).
+// Bits `8..14` (`WPL`) hold 32-byte (16-pixel YUYV) words per line:
+//   - `WPL = 0x26` (38) -> `608` px (e.g. Mario Kart: Double Dash!!)
+//   - `WPL = 0x28` (40) -> `640` px (Pikmin, Wind Waker, SpongeBob, BS2 default)
+// Falls back to `640` when zero and clamps safely to `[16 .. 720]`.
+public machine vi_xfb_width(
+    vi: @ViState
+) -> u32
+    ensures result >= 16u32 && result <= 720u32
+    reaches none
+{
+    let hsw_reg: u16 = vi.extra_regs[0x24u64];
+    let words_per_line: u32 = ((hsw_reg >> 8u16) & 0x007Fu16) as u32;
+    transition words_per_line == 0u32 {
+        true -> 640u32,
+        false -> clamp_width(words_per_line *% 16u32)
+    }
+
+    machine clamp_width(
+        raw_width: u32
+    ) -> u32
+        ensures result >= 16u32 && result <= 720u32
+        reaches none
+    {
+        transition {
+            raw_width < 16u32 -> 16u32,
+            raw_width > 720u32 -> 720u32,
+            _ -> raw_width
+        }
+    }
+}
+
+// Decode active XFB height from `VI_VTR` (`0xCC00_2000`, bits `4..13` = `ACV`)
+// and `VI_DCR` (`0xCC00_2002`, bit 2 = `NIN` non-interlaced/progressive).
+// Interlaced (`NIN == 0`) yields `ACV * 2`; progressive (`NIN == 1`) yields `ACV`.
+// Falls back to `480` when `ACV == 0` and clamps safely to `[1 .. 576]`.
+public machine vi_xfb_height(
+    vi: @ViState
+) -> u32
+    ensures result >= 1u32 && result <= 576u32
+    reaches none
+{
+    let active_video_lines: u32 = ((vi.vtr >> 4u16) & 0x03FFu16) as u32;
+    let non_interlaced: bool8 = (vi.dcr & 0x0004u16) != 0u16;
+    transition active_video_lines == 0u32 {
+        true -> 480u32,
+        false -> decode_height(active_video_lines, non_interlaced)
+    }
+
+    machine decode_height(
+        active_video_lines: u32,
+        non_interlaced: bool8
+    ) -> u32
+        ensures result >= 1u32 && result <= 576u32
+        reaches none
+    {
+        let raw_height: u32 = match non_interlaced {
+            true -> active_video_lines,
+            false -> active_video_lines *% 2u32
+        };
+        transition {
+            raw_height < 1u32 -> 1u32,
+            raw_height > 576u32 -> 576u32,
+            _ -> raw_height
+        }
+    }
+}
+
+// Decode full-frame XFB row stride in bytes from `VI_HSW` (`0xCC00_2048`, `extra_regs[0x24]`).
+// Bits `0..7` (`STD`) hold the per-field stride in 32-byte units:
+//   - Interlaced double-field (`STD >= 2 * WPL`, e.g. `0x264C` or `0x2850`):
+//     each field skips 2 rows (`STD * 32` B), so consecutive XFB rows are `STD * 16` B apart
+//     (`1216 B` for 608px MKDD, `1280 B` for 640px titles).
+//   - Progressive / single-field (`STD < 2 * WPL`, e.g. `0x2828` or `0x2626`):
+//     consecutive XFB rows are `STD * 32` B apart (`1280 B` / `1216 B`).
+// Falls back to `vi_xfb_width(vi) * 2` (`1280 B` default) when `STD == 0`.
+public machine vi_xfb_stride_bytes(
+    vi: @ViState
+) -> u32
+    ensures result >= 32u32
+    reaches none
+{
+    let hsw_reg: u16 = vi.extra_regs[0x24u64];
+    let stride_units: u32 = (hsw_reg & 0x00FFu16) as u32;
+    let words_per_line: u32 = ((hsw_reg >> 8u16) & 0x007Fu16) as u32;
+    let visible_width: u32 = vi_xfb_width(vi);
+    let min_stride: u32 = visible_width *% 2u32;
+    transition stride_units == 0u32 {
+        true -> min_stride,
+        false -> decode_stride(stride_units, words_per_line, min_stride)
+    }
+
+    machine decode_stride(
+        stride_units: u32,
+        words_per_line: u32,
+        min_stride: u32
+    ) -> u32
+        requires min_stride >= 32u32
+        ensures result >= 32u32
+        reaches none
+    {
+        let is_double_field: bool8 = (words_per_line > 0u32) && (stride_units >= (words_per_line *% 2u32));
+        let computed_stride: u32 = match is_double_field {
+            true -> stride_units *% 16u32,
+            false -> stride_units *% 32u32
+        };
+        transition computed_stride >= min_stride {
+            true -> computed_stride,
+            false -> min_stride
+        }
+    }
+}
+
+public data Rgb888Pixel [copy] {
+    red: u8;
+    green: u8;
+    blue: u8;
+}
+
+public data Rgb888Pair [copy] {
+    left: Rgb888Pixel;
+    right: Rgb888Pixel;
+}
+
+// Convert one authentic GameCube XFB YUYV 4:2:2 macropixel (`Y0`, `Cb`, `Y1`, `Cr`)
+// into two studio-swing BT.601 RGB888 pixels.
+public machine decode_xfb_yuyv_pair(
+    y0: u8,
+    cb: u8,
+    y1: u8,
+    cr: u8
+) -> Rgb888Pair
+    reaches none
+{
+    let d: i32 = (cb as i32) -% 128i32;
+    let e: i32 = (cr as i32) -% 128i32;
+    Rgb888Pair {
+        left: decode_one_luma(y0, d, e),
+        right: decode_one_luma(y1, d, e)
+    }
+
+    machine clamp_u8(
+        value: i32
+    ) -> u8
+        reaches none
+    {
+        transition {
+            value <= 0i32 -> 0u8,
+            value >= 255i32 -> 255u8,
+            _ -> (value & 0xFFi32) as u8
+        }
+    }
+
+    machine decode_one_luma(
+        y_byte: u8,
+        d: i32,
+        e: i32
+    ) -> Rgb888Pixel
+        reaches none
+    {
+        let c: i32 = ((y_byte as i32) -% 16i32) *% 298i32;
+        let r_val: i32 = (c +% (409i32 *% e) +% 128i32) >> 8i32;
+        let g_val: i32 = (c -% (100i32 *% d) -% (208i32 *% e) +% 128i32) >> 8i32;
+        let b_val: i32 = (c +% (516i32 *% d) +% 128i32) >> 8i32;
+        Rgb888Pixel {
+            red: clamp_u8(r_val),
+            green: clamp_u8(g_val),
+            blue: clamp_u8(b_val)
+        }
+    }
+}
+
+// Decode a `width x height` GameCube YUYV 4:2:2 XFB from `mem1` at `xfb_phys_addr`
+// with explicit per-row `row_stride_bytes` into packed RGB888 bytes
+// (`width * height * 3` bytes) and return the 64-bit FNV-1a hash of the RGB888 image.
+public machine convert_xfb_yuyv_to_rgb888_strided(
+    mem1: @[u8],
+    xfb_phys_addr: u32,
+    width: u32,
+    height: u32,
+    row_stride_bytes: u32,
+    rgb888_out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let pair_cols: u64 = (width / 2u32) as u64;
+    let row_count: u64 = height as u64;
+    let min_row_bytes: u64 = pair_cols *% 4u64;
+    let effective_stride: u64 = match (row_stride_bytes as u64) >= min_row_bytes {
+        true -> row_stride_bytes as u64,
+        false -> min_row_bytes
+    };
+    let base_off: u64 = xfb_phys_addr as u64;
+    row_loop(mem1, base_off, pair_cols, row_count, effective_stride, 0u64, rgb888_out, 0xCBF2_9CE4_8422_2325u64)
+
+    machine fnv1a_byte(
+        hash: u64,
+        byte_val: u8
+    ) -> u64
+        reaches none
+    {
+        (hash ^ (byte_val as u64)) *% 0x0000_0100_0000_01B3u64
+    }
+
+    machine read_mem1_checked(
+        mem1: @[u8],
+        offset: u64
+    ) -> u8
+        reaches none
+    {
+        transition offset < mem1.length {
+            false -> 0u8,
+            true -> load_b(mem1, offset)
+        }
+
+        machine load_b(
+            mem1: @[u8],
+            offset: u64
+        ) -> u8
+            requires offset < mem1.length
+            reaches none
+        {
+            mem1[offset]
+        }
+    }
+
+    machine write_rgb_checked(
+        out: @mutable [u8],
+        offset: u64,
+        byte_val: u8
+    )
+        reaches none
+    {
+        transition offset < out.length {
+            false -> {},
+            true -> store_b(out, offset, byte_val)
+        }
+
+        machine store_b(
+            out: @mutable [u8],
+            offset: u64,
+            byte_val: u8
+        )
+            requires offset < out.length
+            reaches none
+        {
+            out[offset] = byte_val;
+        }
+    }
+
+    machine row_loop(
+        mem1: @[u8],
+        base_off: u64,
+        pair_cols: u64,
+        row_count: u64,
+        row_stride: u64,
+        row_index: u64,
+        rgb888_out: @mutable [u8],
+        hash: u64
+    ) -> u64
+        requires row_index <= row_count
+        terminates by row_count - row_index
+        reaches none
+    {
+        transition row_index < row_count {
+            false -> hash,
+            true -> step_row(mem1, base_off, pair_cols, row_count, row_stride, row_index, rgb888_out, hash)
+        }
+    }
+
+    machine step_row(
+        mem1: @[u8],
+        base_off: u64,
+        pair_cols: u64,
+        row_count: u64,
+        row_stride: u64,
+        row_index: u64,
+        rgb888_out: @mutable [u8],
+        hash: u64
+    ) -> u64
+        requires row_index < row_count
+        terminates by row_count - row_index
+        reaches none
+    {
+        let src_row_base: u64 = base_off +% (row_index *% row_stride);
+        let dst_row_base: u64 = row_index *% (pair_cols *% 6u64);
+        let next_hash: u64 = col_loop(mem1, src_row_base, dst_row_base, pair_cols, 0u64, rgb888_out, hash);
+        row_loop(mem1, base_off, pair_cols, row_count, row_stride, row_index + 1u64, rgb888_out, next_hash)
+    }
+
+    machine col_loop(
+        mem1: @[u8],
+        src_row_base: u64,
+        dst_row_base: u64,
+        pair_cols: u64,
+        col_index: u64,
+        rgb888_out: @mutable [u8],
+        hash: u64
+    ) -> u64
+        requires col_index <= pair_cols
+        terminates by pair_cols - col_index
+        reaches none
+    {
+        transition col_index < pair_cols {
+            false -> hash,
+            true -> step_pair(mem1, src_row_base, dst_row_base, pair_cols, col_index, rgb888_out, hash)
+        }
+    }
+
+    machine step_pair(
+        mem1: @[u8],
+        src_row_base: u64,
+        dst_row_base: u64,
+        pair_cols: u64,
+        col_index: u64,
+        rgb888_out: @mutable [u8],
+        hash: u64
+    ) -> u64
+        requires col_index < pair_cols
+        terminates by pair_cols - col_index
+        reaches none
+    {
+        let source_offset: u64 = src_row_base +% (col_index *% 4u64);
+        let y0: u8 = read_mem1_checked(mem1, source_offset);
+        let cb: u8 = read_mem1_checked(mem1, source_offset +% 1u64);
+        let y1: u8 = read_mem1_checked(mem1, source_offset +% 2u64);
+        let cr: u8 = read_mem1_checked(mem1, source_offset +% 3u64);
+        let pair: Rgb888Pair = decode_xfb_yuyv_pair(y0, cb, y1, cr);
+        let destination_offset: u64 = dst_row_base +% (col_index *% 6u64);
+        write_rgb_checked(rgb888_out, destination_offset, pair.left.red);
+        write_rgb_checked(rgb888_out, destination_offset +% 1u64, pair.left.green);
+        write_rgb_checked(rgb888_out, destination_offset +% 2u64, pair.left.blue);
+        write_rgb_checked(rgb888_out, destination_offset +% 3u64, pair.right.red);
+        write_rgb_checked(rgb888_out, destination_offset +% 4u64, pair.right.green);
+        write_rgb_checked(rgb888_out, destination_offset +% 5u64, pair.right.blue);
+        let h1: u64 = fnv1a_byte(hash, pair.left.red);
+        let h2: u64 = fnv1a_byte(h1, pair.left.green);
+        let h3: u64 = fnv1a_byte(h2, pair.left.blue);
+        let h4: u64 = fnv1a_byte(h3, pair.right.red);
+        let h5: u64 = fnv1a_byte(h4, pair.right.green);
+        let h6: u64 = fnv1a_byte(h5, pair.right.blue);
+        col_loop(mem1, src_row_base, dst_row_base, pair_cols, col_index + 1u64, rgb888_out, h6)
+    }
+}
+
+// Decode a tightly-packed `width x height` GameCube YUYV 4:2:2 XFB from `mem1`
+// at `xfb_phys_addr` into packed RGB888 bytes (`width * height * 3` bytes) and
+// return the 64-bit FNV-1a hash of the resulting RGB888 image.
+public machine convert_xfb_yuyv_to_rgb888(
+    mem1: @[u8],
+    xfb_phys_addr: u32,
+    width: u32,
+    height: u32,
+    rgb888_out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    convert_xfb_yuyv_to_rgb888_strided(mem1, xfb_phys_addr, width, height, width *% 2u32, rgb888_out)
+}

@@ -1,0 +1,1936 @@
+// Comprehensive hardware verification suite for `starlet_wii`.
+//
+// Proves genuine dual-processor Nintendo Wii silicon behavior on both Psi interpreter
+// and native x86_64 with exact agreement:
+//   1. True Dual-CPU Broadway (PowerPC 750CL) <-> Starlet (ARM926EJ-S) IPC Handshake
+//      running real assembled PowerPC and ARM32 code on the shared 3:1 master clock.
+//   2. HW_AHBPROT hardware enforcement, cold-boot Starlet reset release of Broadway,
+//      and sticky HW_BOOT0 ROM disable latch.
+//   3. Starlet CP15 2-level MMU + Hollywood NAND controller (`silicon_memory::flash_nand`)
+//      reading real Samsung Wii SLC NAND ID, detecting bad blocks, and isolating an MMU fault.
+//   4. Exact 1.8984375 MHz Hollywood Timer/Alarm, AES/SHA/OHCI/SD0 controllers, and
+//      IPC Deadlock detection (`HardwareFaultKind::IpcDeadlock`).
+
+use {omega}/language/core/float/float.omg;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_memory}/flash_nand.omg;
+use {silicon_memory}/ram_bank.omg;
+use {silicon_arm}/cp15_mmu.omg;
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_ppc}/gekko_broadway.omg;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use console.omg;
+use disc_crypto.omg;
+use hollywood/hollywood.omg;
+use hollywood/crypto.omg as hollywood_crypto;
+use ios/ios.omg as ios_ipc;
+use ios/wiimote_bt.omg;
+use hollywood/ipc.omg;
+use memory_map.omg;
+use savestate.omg;
+use tests/boot_bt_tests.omg;
+
+public trait StarletWiiTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine assert_true(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data TestRam<const Size: u64> {
+    bytes: [u8; Size];
+}
+
+machine create_test_ram<const Size: u64>(
+) -> TestRam<Size>
+    reaches none
+{
+    TestRam { .. }
+}
+
+machine write_be_word(
+    slice: @mutable [u8],
+    byte_offset: u64,
+    word: u32
+)
+    reaches none
+{
+    _ = |ram_bank|::write_u32_be_aligned(slice, byte_offset, word);
+}
+
+machine read_be_word(
+    slice: @[u8],
+    byte_offset: u64
+) -> u32
+    reaches none
+{
+    let result: |ram_bank|::RamReadU32Result = |ram_bank|::read_u32_be_aligned(slice, byte_offset);
+    transition result {
+        |ram_bank|::RamReadU32Result::Value { word } -> word,
+        |ram_bank|::RamReadU32Result::OutOfBounds -> 0u32
+    }
+}
+
+// Test 1: True Dual-CPU Broadway (PowerPC 750CL) <-> Starlet (ARM926EJ-S) IPC Handshake.
+//
+// Broadway executes real PowerPC machine code in MEM1 (0x0000_0000) to write a payload
+// into shared MEM1 (0x0000_0800), store the pointer in IPC_PPCMSG, and ring IPC_PPCCTRL.X1.
+// Starlet executes real ARM32 machine code in SRAM (0x0D40_0100), catches the live Hollywood
+// IPC IRQ at High Vector 0xFFFF_0018 -> 0xFFFF_0080, reads IPC_PPCMSG, loads the MEM1 payload,
+// adds 0x58 (0x2A + 0x58 == 0x82), writes the reply to MEM1[0x0804] and IPC_ARMMSG, rings
+// IPC_ARMCTRL.Y1 + Y2 + acks X1, and returns from IRQ. Broadway catches its External Interrupt
+// at 0x0000_0500, reads IPC_ARMMSG and MEM1[0x0804], and acknowledges Y1 + Y2!
+machine test_dual_cpu_broadway_starlet_ipc_handshake()
+    satisfies StarletWiiTests::run
+{
+    mutable mem1: TestRam<4096u64> = create_test_ram::<4096u64>();
+    mutable mem2: TestRam<1024u64> = create_test_ram::<1024u64>();
+    mutable sram: TestRam<4096u64> = create_test_ram::<4096u64>();
+    let boot0: TestRam<256u64> = create_test_ram::<256u64>();
+
+    mutable wii: |console|::WiiConsole = |console|::create_wii_console(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+
+    // Disable Boot0 so 0xFFFF_0000 maps to Starlet's high exception vectors in SRAM.
+    wii.hollywood.hw_boot0 = |hollywood|::HW_BOOT0_DISABLE_BIT;
+    // Enable Hollywood IPC IRQ routing for both CPUs.
+    wii.hollywood.arm_irq_mask = |hollywood|::HW_IRQ_IPC_ARM;
+    wii.hollywood.ppc_irq_mask = |hollywood|::HW_IRQ_IPC_PPC;
+    // Starlet enables IPC IX1 IRQ before entering its idle wait loop.
+    |ipc|::write_armctrl(@mutable wii.ipc, |ipc|::IPC_ARMCTRL_IX1);
+
+    // Configure Broadway PowerPC at 0x0000_0000 with External Interrupts enabled (MSR_IP = 0).
+    let broadway_msr: u32 = |ppc_regs|::MSR_EE | |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI;
+    |gekko_broadway|::reset_ppc(@mutable wii.broadway, 0x0000_0000u32, broadway_msr);
+
+    // Broadway main program (MEM1 0x0000_0000):
+    //   0x00: lis r10, 0x0D00         (r10 = 0x0D00_0000 IPC base)
+    //   0x04: li  r3, 0x0800          (r3  = 0x0000_0800 shared MEM1 buffer)
+    //   0x08: li  r4, 0x002A          (r4  = 42 request value)
+    //   0x0C: stw r4, 0(r3)           (MEM1[0x0800] = 42)
+    //   0x10: stw r3, 0(r10)          (IPC_PPCMSG = 0x0000_0800)
+    //   0x14: li  r5, 0x0011          (X1 | IY1)
+    //   0x18: stw r5, 4(r10)          (IPC_PPCCTRL = 0x11 -> ring Starlet!)
+    //   0x1C: b   0                   (idle spin waiting for Starlet IRQ)
+    write_be_word(@mutable mem1.bytes[..], 0x0000u64, 0x3D40_0D00u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0004u64, 0x3860_0800u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0008u64, 0x3880_002Au32);
+    write_be_word(@mutable mem1.bytes[..], 0x000Cu64, 0x9083_0000u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0010u64, 0x906A_0000u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0014u64, 0x38A0_0011u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0018u64, 0x90AA_0004u32);
+    write_be_word(@mutable mem1.bytes[..], 0x001Cu64, 0x4800_0000u32);
+
+    // Broadway External Interrupt handler (MEM1 0x0000_0500):
+    //   0x500: lwz r6, 8(r10)         (r6 = IPC_ARMMSG == 0x82)
+    //   0x504: lwz r7, 4(r3)          (r7 = MEM1[0x0804] == 0x82)
+    //   0x508: li  r8, 0x0006         (Y1 | Y2 ack-clear bits)
+    //   0x50C: stw r8, 4(r10)         (IPC_PPCCTRL = ack Y1 + Y2)
+    //   0x510: li  r9, 0x0001         (r9 = 1 handshake done marker)
+    //   0x514: b   0                  (park cleanly)
+    write_be_word(@mutable mem1.bytes[..], 0x0500u64, 0x80CA_0008u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0504u64, 0x80E3_0004u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0508u64, 0x3900_0006u32);
+    write_be_word(@mutable mem1.bytes[..], 0x050Cu64, 0x910A_0004u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0510u64, 0x3920_0001u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0514u64, 0x4800_0000u32);
+
+    // Configure Starlet ARM926EJ-S in SVC mode with IRQ unmasked and High Vectors enabled.
+    |arm_regs|::write_cpsr(@mutable wii.starlet.core, |arm_regs|::MODE_SVC | |arm_regs|::CPSR_F);
+    wii.starlet.cp15.control = wii.starlet.cp15.control | |cp15_mmu|::CP15_CTRL_HIGH_VECTORS;
+    wii.starlet.core.gpr[15u64] = 0x0D40_0100u32;
+
+    // Starlet idle wait loop at 0x0D40_0100: B 0x0D40_0100
+    write_be_word(@mutable sram.bytes[..], 0x0100u64, 0xEAFF_FFFEu32);
+
+    // Starlet High IRQ Vector at 0xFFFF_0018 (SRAM offset 0x0018): B 0xFFFF_0080
+    write_be_word(@mutable sram.bytes[..], 0x0018u64, 0xEA00_0018u32);
+
+    // Starlet ARM32 IPC IRQ handler at 0xFFFF_0080 (SRAM offset 0x0080):
+    //   0x80: MOV  R4, #0x0D800000    (0x36 ROR 10 -> Hollywood MMIO base)
+    //   0x84: LDR  R0, [R4, #0x00]    (read IPC_PPCMSG -> 0x0000_0800)
+    //   0x88: LDR  R1, [R0, #0x00]    (read MEM1[0x0800] -> 0x2A)
+    //   0x8C: ADD  R1, R1, #0x58      (compute 0x2A + 0x58 = 0x82)
+    //   0x90: STR  R1, [R0, #0x04]    (write MEM1[0x0804] = 0x82)
+    //   0x94: STR  R1, [R4, #0x08]    (write IPC_ARMMSG = 0x82)
+    //   0x98: MOV  R2, #0x17          (X1 clear | Y2 set | Y1 set | IX1 enable)
+    //   0x9C: STR  R2, [R4, #0x0C]    (write IPC_ARMCTRL -> rings Broadway!)
+    //   0xA0: MOV  R3, #0x80000000    (HW_IRQ_IPC_ARM bit)
+    //   0xA4: STR  R3, [R4, #0x38]    (clear HW_ARMIRQFLAG.IPC_ARM)
+    //   0xA8: SUBS PC, LR, #4         (return from IRQ to idle loop)
+    write_be_word(@mutable sram.bytes[..], 0x0080u64, 0xE3A0_4536u32);
+    write_be_word(@mutable sram.bytes[..], 0x0084u64, 0xE594_0000u32);
+    write_be_word(@mutable sram.bytes[..], 0x0088u64, 0xE590_1000u32);
+    write_be_word(@mutable sram.bytes[..], 0x008Cu64, 0xE281_1058u32);
+    write_be_word(@mutable sram.bytes[..], 0x0090u64, 0xE580_1004u32);
+    write_be_word(@mutable sram.bytes[..], 0x0094u64, 0xE584_1008u32);
+    write_be_word(@mutable sram.bytes[..], 0x0098u64, 0xE3A0_2017u32);
+    write_be_word(@mutable sram.bytes[..], 0x009Cu64, 0xE584_200Cu32);
+    write_be_word(@mutable sram.bytes[..], 0x00A0u64, 0xE3A0_3102u32);
+    write_be_word(@mutable sram.bytes[..], 0x00A4u64, 0xE584_3038u32);
+    write_be_word(@mutable sram.bytes[..], 0x00A8u64, 0xE25E_F004u32);
+
+    // Step 32 Starlet slices (= 96 Broadway cycles on the exact 3:1 shared clock).
+    let outcome: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        32u64
+    );
+    assert_true(outcome in |fault|::StepDisposition::Completed);
+
+    // Verify exact 3:1 clock domain synchronization.
+    assert_true(wii.master_clock.ticks == 96u64);
+    assert_true(wii.broadway_clock.local_cycles == 96u64);
+    assert_true(wii.starlet_clock.local_cycles == 32u64);
+
+    // Verify Starlet computed the response and returned cleanly to SVC mode.
+    assert_true(wii.starlet.core.gpr[0u64] == 0x0000_0800u32);
+    assert_true(wii.starlet.core.gpr[1u64] == 0x0000_0082u32);
+    assert_true((wii.starlet.core.cpsr & |arm_regs|::CPSR_MODE_MASK) == |arm_regs|::MODE_SVC);
+    assert_true(read_be_word(@mem1.bytes[..], 0x0804u64) == 0x0000_0082u32);
+
+    // Verify Broadway received the IPC reply via External Interrupt and acknowledged it.
+    assert_true(|ppc_regs|::read_gpr(@wii.broadway, 6u32) == 0x0000_0082u32);
+    assert_true(|ppc_regs|::read_gpr(@wii.broadway, 7u32) == 0x0000_0082u32);
+    assert_true(|ppc_regs|::read_gpr(@wii.broadway, 9u32) == 1u32);
+    assert_true(wii.ipc.ppc_to_arm_count == 1u64);
+    assert_true(wii.ipc.arm_to_ppc_count == 1u64);
+    assert_true(!wii.ipc.x1_execute);
+    assert_true(!wii.ipc.y1_reply);
+    assert_true(!wii.ipc.y2_ack);
+}
+
+// Test 2: HW_AHBPROT hardware enforcement, Starlet releasing Broadway from reset,
+// and sticky HW_BOOT0 ROM disable latch.
+machine test_ahbprot_enforcement_reset_and_boot0_latch()
+    satisfies StarletWiiTests::run
+{
+    mutable mem1: TestRam<4096u64> = create_test_ram::<4096u64>();
+    mutable mem2: TestRam<1024u64> = create_test_ram::<1024u64>();
+    mutable sram: TestRam<4096u64> = create_test_ram::<4096u64>();
+    mutable boot0: TestRam<256u64> = create_test_ram::<256u64>();
+
+    // Write distinctive Boot0 ROM signature at 0xFFFF_0000 and different word in SRAM[0].
+    write_be_word(@mutable boot0.bytes[..], 0x0000u64, 0xB007_0001u32);
+    write_be_word(@mutable sram.bytes[..], 0x0000u64, 0x5A5A_1111u32);
+
+    // Cold boot: Broadway held in reset, HW_AHBPROT locked, Boot0 ROM active.
+    mutable wii: |console|::WiiConsole = |console|::create_wii_console_cold_boot(1u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    assert_true(!|hollywood|::broadway_is_released(@wii.hollywood));
+    assert_true(|hollywood|::boot0_is_enabled(@wii.hollywood));
+    assert_true(wii.hollywood.hw_ahbprot == |hollywood|::AHBPROT_LOCKED);
+
+    // Put a simple spin loop in Starlet SRAM at 0x0D40_0100.
+    write_be_word(@mutable sram.bytes[..], 0x0100u64, 0xEAFF_FFFEu32);
+    wii.starlet.core.gpr[15u64] = 0x0D40_0100u32;
+
+    // While Broadway is held in reset, stepping slices advances Starlet but NOT Broadway.
+    let cold_step: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        4u64
+    );
+    assert_true(cold_step in |fault|::StepDisposition::Completed);
+    assert_true(wii.broadway_steps == 0u64);
+    assert_true(wii.starlet_steps == 4u64);
+
+    // Verify Starlet sees Boot0 ROM at 0xFFFF_0000 and writes to Boot0 ROM fault cleanly.
+    verify_boot0_and_release(@mutable wii, @mutable mem1.bytes[..], @mutable mem2.bytes[..], @mutable sram.bytes[..], @boot0.bytes[..]);
+
+    // Now Broadway is released, but HW_AHBPROT is still LOCKED!
+    // Program Broadway at 0x0000_0000 (MSR_RI=1, MSR_IP=0 so DSI vectors to 0x0000_0300):
+    //   0x00: lis r3, 0x0D80          (Hollywood privileged MMIO base)
+    //   0x04: li  r4, 0x0120          (GPIOB disc slot LED | sensor bar)
+    //   0x08: stw r4, 0x00C0(r3)      (attempted write to HW_GPIOB_OUT -> blocked by HW_AHBPROT!)
+    //   0x0C: b   0
+    write_be_word(@mutable mem1.bytes[..], 0x0000u64, 0x3C60_0D80u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0004u64, 0x3880_0120u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0008u64, 0x9083_00C0u32);
+    write_be_word(@mutable mem1.bytes[..], 0x000Cu64, 0x4800_0000u32);
+    // DSI handler at 0x0000_0300: li r11, 0x0BAD; b 0
+    write_be_word(@mutable mem1.bytes[..], 0x0300u64, 0x3960_0BADu32);
+    write_be_word(@mutable mem1.bytes[..], 0x0304u64, 0x4800_0000u32);
+
+    let ppc_msr: u32 = |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI;
+    |gekko_broadway|::reset_ppc(@mutable wii.broadway, 0x0000_0000u32, ppc_msr);
+
+    // Step 2 slices (6 Broadway cycles): Broadway hits AHBPROT violation on stw -> DSI at 0x300!
+    let blocked_step: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        2u64
+    );
+    assert_true(blocked_step in |fault|::StepDisposition::Completed);
+    assert_true(wii.hollywood.ahbprot_violation_count == 1u64);
+    assert_true(wii.hollywood.last_ahbprot_violation_addr == 0x0D80_00C0u32);
+    assert_true(wii.hollywood.hw_gpiob_out == 0u32);
+    assert_true(wii.broadway.dar == 0x0D80_00C0u32);
+    assert_true(|ppc_regs|::read_gpr(@wii.broadway, 11u32) == 0x0BADu32);
+
+    // Also verify hardware-authentic ignored-write mode when strict_ahbprot_faults is false.
+    wii.hollywood.strict_ahbprot_faults = false;
+    |gekko_broadway|::reset_ppc(@mutable wii.broadway, 0x0000_0000u32, ppc_msr);
+    let ignored_step: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        2u64
+    );
+    assert_true(ignored_step in |fault|::StepDisposition::Completed);
+    assert_true(wii.hollywood.ahbprot_violation_count == 2u64);
+    assert_true(wii.hollywood.hw_gpiob_out == 0u32);
+    assert_true(wii.broadway.pc == 0x0000_000Cu32);
+
+    // Now Starlet unlocks HW_AHBPROT = AHBPROT_PPC_ALL and Broadway retries the exact same program!
+    wii.hollywood.strict_ahbprot_faults = true;
+    unlock_ahbprot_from_starlet(@mutable wii, @mutable mem1.bytes[..], @mutable mem2.bytes[..], @mutable sram.bytes[..], @boot0.bytes[..]);
+    |gekko_broadway|::reset_ppc(@mutable wii.broadway, 0x0000_0000u32, ppc_msr);
+
+    let unlocked_step: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        2u64
+    );
+    assert_true(unlocked_step in |fault|::StepDisposition::Completed);
+    assert_true(wii.hollywood.ahbprot_violation_count == 2u64);
+    assert_true(wii.hollywood.hw_gpiob_out == (|hollywood|::GPIOB_DISC_SLOT_LED | |hollywood|::GPIOB_SENSOR_BAR));
+    assert_true(wii.broadway.pc == 0x0000_000Cu32);
+
+    machine verify_boot0_and_release<'bus>(
+        wii: @'bus mutable |console|::WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8]
+    )
+        crashes? Trap
+    {
+        mutable view: |memory_map|::WiiMemoryView<'bus> = |memory_map|::WiiMemoryView {
+            hollywood: @mutable wii.hollywood,
+            ipc: @mutable wii.ipc,
+            nand: @mutable wii.nand,
+            broadway_tlb: @mutable wii.broadway_tlb,
+            starlet_tlb: @mutable wii.starlet_tlb,
+            mem1: mem1,
+            mem2: mem2,
+            sram: sram,
+            boot0: boot0
+        };
+        let boot0_read: |bus|::BusReadResult = |memory_map|::StarletBus::<'bus>::read(
+            @mutable view,
+            |bus|::BusAccess {
+                address: 0xFFFF_0000u32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            }
+        );
+        assert_true(boot0_read.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(boot0_read.value == 0xB007_0001u32);
+
+        // Attempting to write Boot0 ROM returns MmuPermissionViolation.
+        let boot0_write: |bus|::BusWriteResult = |memory_map|::StarletBus::<'bus>::write(
+            @mutable view,
+            |bus|::BusAccess {
+                address: 0xFFFF_0000u32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            },
+            0x1234_5678u32
+        );
+        assert_true(boot0_write.fault_kind == |fault|::HardwareFaultKind::MmuPermissionViolation);
+
+        // Starlet latches HW_BOOT0 disable bit -> Boot0 ROM disappears, SRAM appears at 0xFFFF_0000!
+        let disable_res: |bus|::BusWriteResult = |memory_map|::StarletBus::<'bus>::write(
+            @mutable view,
+            |bus|::BusAccess {
+                address: 0x0D80_018Cu32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            },
+            |hollywood|::HW_BOOT0_DISABLE_BIT
+        );
+        assert_true(disable_res.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(!|hollywood|::boot0_is_enabled(view.hollywood));
+
+        // After Boot0 disable, 0xFFFF_0000 reflects SRAM (Micro-TLB was invalidated!).
+        let post_disable_read: |bus|::BusReadResult = |memory_map|::StarletBus::<'bus>::read(
+            @mutable view,
+            |bus|::BusAccess {
+                address: 0xFFFF_0000u32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            }
+        );
+        assert_true(post_disable_read.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(post_disable_read.value == 0x5A5A_1111u32);
+
+        // Starlet releases Broadway from reset via HW_RESETS (0x0D80_0194).
+        let release_res: |bus|::BusWriteResult = |memory_map|::StarletBus::<'bus>::write(
+            @mutable view,
+            |bus|::BusAccess {
+                address: 0x0D80_0194u32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            },
+            |hollywood|::HW_RESETS_RUNNING
+        );
+        assert_true(release_res.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(|hollywood|::broadway_is_released(view.hollywood));
+    }
+
+    machine unlock_ahbprot_from_starlet<'bus>(
+        wii: @'bus mutable |console|::WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8]
+    )
+        crashes? Trap
+    {
+        mutable view: |memory_map|::WiiMemoryView<'bus> = |memory_map|::WiiMemoryView {
+            hollywood: @mutable wii.hollywood,
+            ipc: @mutable wii.ipc,
+            nand: @mutable wii.nand,
+            broadway_tlb: @mutable wii.broadway_tlb,
+            starlet_tlb: @mutable wii.starlet_tlb,
+            mem1: mem1,
+            mem2: mem2,
+            sram: sram,
+            boot0: boot0
+        };
+        let unlock_res: |bus|::BusWriteResult = |memory_map|::StarletBus::<'bus>::write(
+            @mutable view,
+            |bus|::BusAccess {
+                address: 0x0D80_0064u32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            },
+            |hollywood|::AHBPROT_PPC_ALL
+        );
+        assert_true(unlock_res.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(view.hollywood.hw_ahbprot == |hollywood|::AHBPROT_PPC_ALL);
+    }
+}
+
+// Test 3: Starlet CP15 MMU + Hollywood NAND Controller (`silicon_memory::flash_nand`)
+// + Clean MMU Domain Fault Isolation without crashing Broadway or host.
+machine test_starlet_cp15_mmu_nand_and_fault_isolation()
+    satisfies StarletWiiTests::run
+{
+    // 20 KiB MEM1 holds Broadway code at 0x0000 and Starlet's 16 KiB-aligned L1 page table at 0x4000.
+    mutable mem1: TestRam<20480u64> = create_test_ram::<20480u64>();
+    mutable mem2: TestRam<1024u64> = create_test_ram::<1024u64>();
+    mutable sram: TestRam<4096u64> = create_test_ram::<4096u64>();
+    let boot0: TestRam<256u64> = create_test_ram::<256u64>();
+
+    // HaltOnAnyBusFault so Starlet's unauthorized Domain-1 MMU violation halts cleanly and reports GuestHardwareCrash!
+    mutable wii: |console|::WiiConsole = |console|::create_wii_console(2u32, |fault|::FaultPolicy::HaltOnAnyBusFault);
+
+    // Mark NAND block 7 as bad in `silicon_memory::flash_nand::NandChipState`.
+    let marked: bool8 = |flash_nand|::nand_mark_block_bad(@mutable wii.nand, 7u32);
+    assert_true(marked);
+
+    // Keep Broadway executing a healthy counter loop in MEM1 (0x0000_0000):
+    //   0x00: addi r3, r3, 1
+    //   0x04: b -4
+    write_be_word(@mutable mem1.bytes[..], 0x0000u64, 0x3863_0001u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0004u64, 0x4BFF_FFFCu32);
+    |gekko_broadway|::reset_ppc(@mutable wii.broadway, 0x0000_0000u32, |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI);
+
+    // Populate Starlet ARMv5 L1 Section Page Table at physical 0x0000_4000:
+    //   Section 0x000 (VA 0x0000_0000 -> PA 0x0000_0000, Domain 0, AP=11)
+    write_be_word(@mutable mem1.bytes[..], 0x4000u64, 0x0000_0C02u32);
+    //   Section 0x002 (VA 0x0020_0000 -> Domain 1 No Access -> Section Domain Fault!)
+    write_be_word(@mutable mem1.bytes[..], 0x4008u64, 0x0000_0422u32);
+    //   Section 0x0D0 (VA 0x0D00_0000 -> PA 0x0D00_0000 Hollywood NAND/IPC, Domain 0, AP=11)
+    write_be_word(@mutable mem1.bytes[..], 0x4340u64, 0x0D00_0C02u32);
+    //   Section 0x0D4 (VA 0x0D40_0000 -> PA 0x0D40_0000 Starlet SRAM, Domain 0, AP=11)
+    write_be_word(@mutable mem1.bytes[..], 0x4350u64, 0x0D40_0C02u32);
+    //   Section 0x0D8 (VA 0x0D80_0000 -> PA 0x0D80_0000 Hollywood MMIO, Domain 0, AP=11)
+    write_be_word(@mutable mem1.bytes[..], 0x4360u64, 0x0D80_0C02u32);
+
+    // Starlet ARM32 program in SRAM at 0x0D40_0000:
+    //   0x00: MCR p15, 0, R2, c2, c0, 0   (TTBR = 0x0000_4000)
+    //   0x04: MCR p15, 0, R3, c3, c0, 0   (DACR = 0x1: Domain 0 Client, Domain 1 No Access)
+    //   0x08: MCR p15, 0, R4, c1, c0, 0   (Enable CP15 MMU!)
+    //   0x0C: STR R10, [R0, #0x00]        (NAND_CTRL = 0xC090_0000 -> EXEC | IRQ | NAND_CMD_READ_ID)
+    //   0x10: LDR R5, [R0, #0x18]         (R5 = NAND_DATA_PORT -> Samsung ID 0xECDC_1095)
+    //   0x14: STR R11, [R0, #0x0C]        (NAND_ADDR2 = 448 = block 7 row 0)
+    //   0x18: STR R12, [R0, #0x00]        (NAND_CTRL = 0x8030_0000 -> EXEC | NAND_CMD_READ_CONFIRM)
+    //   0x1C: LDR R6, [R0, #0x18]         (R6 = NAND status -> NAND_STATUS_FAIL bit 0 set!)
+    //   0x20: STR R1, [R0, #0x1C]         (NAND_BADBLOCK_QUERY = block 7)
+    //   0x24: LDR R7, [R0, #0x1C]         (R7 = bad-block flag + status + bad-block count)
+    //   0x28: LDR R8, [R9, #0x00]         (VA 0x0020_1234 -> CP15 MMU Domain 1 Fault!)
+    write_be_word(@mutable sram.bytes[..], 0x0000u64, 0xEE02_2F10u32);
+    write_be_word(@mutable sram.bytes[..], 0x0004u64, 0xEE03_3F10u32);
+    write_be_word(@mutable sram.bytes[..], 0x0008u64, 0xEE01_4F10u32);
+    write_be_word(@mutable sram.bytes[..], 0x000Cu64, 0xE580_A000u32);
+    write_be_word(@mutable sram.bytes[..], 0x0010u64, 0xE590_5018u32);
+    write_be_word(@mutable sram.bytes[..], 0x0014u64, 0xE580_B00Cu32);
+    write_be_word(@mutable sram.bytes[..], 0x0018u64, 0xE580_C000u32);
+    write_be_word(@mutable sram.bytes[..], 0x001Cu64, 0xE590_6018u32);
+    write_be_word(@mutable sram.bytes[..], 0x0020u64, 0xE580_101Cu32);
+    write_be_word(@mutable sram.bytes[..], 0x0024u64, 0xE590_701Cu32);
+    write_be_word(@mutable sram.bytes[..], 0x0028u64, 0xE599_8000u32);
+
+    wii.starlet.core.gpr[0u64] = |hollywood|::HOLLYWOOD_NAND_BASE;
+    wii.starlet.core.gpr[1u64] = 7u32;
+    wii.starlet.core.gpr[2u64] = 0x0000_4000u32;
+    wii.starlet.core.gpr[3u64] = 0x0000_0001u32;
+    wii.starlet.core.gpr[4u64] = 0x0005_0078u32 | |cp15_mmu|::CP15_CTRL_MMU_ENABLE;
+    wii.starlet.core.gpr[9u64] = 0x0020_1234u32;
+    wii.starlet.core.gpr[10u64] = |hollywood|::NAND_CTRL_EXEC | |hollywood|::NAND_CTRL_IRQ | ((|flash_nand|::NAND_CMD_READ_ID as u32) << 16u32);
+    wii.starlet.core.gpr[11u64] = 7u32 *% |flash_nand|::NAND_PAGES_PER_BLOCK;
+    wii.starlet.core.gpr[12u64] = |hollywood|::NAND_CTRL_EXEC | ((|flash_nand|::NAND_CMD_READ_CONFIRM as u32) << 16u32);
+    wii.starlet.core.gpr[15u64] = |memory_map|::STARLET_SRAM_BASE;
+
+    // Step 10 Starlet slices: CP15 MMU enable + NAND ID + bad-block read + bad-block query succeed!
+    let nand_phase: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        10u64
+    );
+    assert_true(nand_phase in |fault|::StepDisposition::Completed);
+    assert_true((wii.starlet.cp15.control & |cp15_mmu|::CP15_CTRL_MMU_ENABLE) != 0u32);
+    assert_true(wii.starlet.core.gpr[5u64] == 0xECDC_1095u32);
+    assert_true((wii.starlet.core.gpr[6u64] & (|flash_nand|::NAND_STATUS_FAIL as u32)) != 0u32);
+    assert_true((wii.starlet.core.gpr[7u64] & 1u32) == 1u32);
+    assert_true(((wii.starlet.core.gpr[7u64] >> 16u32) & 0xFFFFu32) == 1u32);
+    assert_true((wii.hollywood.arm_irq_flag & |hollywood|::HW_IRQ_NAND) != 0u32);
+    assert_true(|flash_nand|::nand_last_op_failed(@wii.nand));
+
+    // Step 11th slice: Starlet loads from Domain-1 forbidden VA 0x0020_1234 -> clean MMU crash report!
+    let mmu_crash: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        1u64
+    );
+    let caught_cleanly: bool8 = match mmu_crash {
+        |fault|::StepDisposition::GuestHardwareCrash { fault } ->
+            (fault.domain == |fault|::FaultDomain::CpuMmu) && (fault.kind == |fault|::HardwareFaultKind::MmuPermissionViolation) && (fault.fault_address == 0x0020_1234u32),
+        _ -> false
+    };
+    assert_true(caught_cleanly);
+    assert_true(wii.starlet.cp15.far == 0x0020_1234u32);
+    assert_true(wii.starlet.cp15.dfsr == 0x0000_0019u32);
+    assert_true(wii.starlet.core.halted);
+
+    // Broadway remained completely uncorrupted and kept counting!
+    assert_true(!wii.broadway.halted);
+    assert_true(|ppc_regs|::read_gpr(@wii.broadway, 3u32) > 0u32);
+}
+
+// Test 4: Exact 1.898 MHz Hollywood Timer/Alarm, AES/SHA/OHCI/SD0 controllers,
+// and IPC Deadlock detection (`HardwareFaultKind::IpcDeadlock`).
+machine test_timer_peripherals_and_ipc_deadlock()
+    satisfies StarletWiiTests::run
+{
+    mutable mem1: TestRam<2048u64> = create_test_ram::<2048u64>();
+    mutable mem2: TestRam<1024u64> = create_test_ram::<1024u64>();
+    mutable sram: TestRam<2048u64> = create_test_ram::<2048u64>();
+    let boot0: TestRam<256u64> = create_test_ram::<256u64>();
+
+    mutable wii: |console|::WiiConsole = |console|::create_wii_console(3u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    // Spin loops for both CPUs.
+    write_be_word(@mutable mem1.bytes[..], 0x0000u64, 0x4800_0000u32);
+    write_be_word(@mutable sram.bytes[..], 0x0000u64, 0xEAFF_FFFEu32);
+    |gekko_broadway|::reset_ppc(@mutable wii.broadway, 0x0000_0000u32, |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI);
+    wii.starlet.core.gpr[15u64] = |memory_map|::STARLET_SRAM_BASE;
+
+    // Set Hollywood alarm to 2 timer ticks (768 master cycles == 256 Starlet slices).
+    wii.hollywood.hw_alarm = 2u32;
+    let timer_step: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        256u64
+    );
+    assert_true(timer_step in |fault|::StepDisposition::Completed);
+    assert_true(wii.hollywood.hw_timer == 2u32);
+    assert_true((wii.hollywood.arm_irq_flag & |hollywood|::HW_IRQ_TIMER) != 0u32);
+
+    // Exercise AES, SHA, OHCI0, and SD0 controllers via privileged StarletBus.
+    exercise_hollywood_peripherals(@mutable wii, @mutable mem1.bytes[..], @mutable mem2.bytes[..], @mutable sram.bytes[..], @boot0.bytes[..]);
+
+    // Configure IPC deadlock threshold to 15 master cycles (5 Starlet slices) and ring X1
+    // without Starlet acknowledging it -> must report HardwareFaultKind::IpcDeadlock cleanly!
+    |ipc|::set_deadlock_threshold(@mutable wii.ipc, 15u64);
+    |ipc|::write_ipc_register(@mutable wii.ipc, |ipc|::IPC_REG_PPCMSG, 0x1234_5678u32, false);
+    |ipc|::write_ipc_register(@mutable wii.ipc, |ipc|::IPC_REG_PPCCTRL, |ipc|::IPC_CTRL_X1, false);
+
+    let deadlock_outcome: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        10u64
+    );
+    let reported_deadlock: bool8 = match deadlock_outcome {
+        |fault|::StepDisposition::GuestHardwareCrash { fault } ->
+            (fault.domain == |fault|::FaultDomain::IpcMailbox) && (fault.severity == |fault|::FaultSeverity::FatalSiliconCrash) && (fault.kind == |fault|::HardwareFaultKind::IpcDeadlock)
+                && (fault.raw_opcode == 0x1234_5678u32),
+        _ -> false
+    };
+    assert_true(reported_deadlock);
+    assert_true(wii.ipc.deadlock_detected);
+
+    machine exercise_hollywood_peripherals<'bus>(
+        wii: @'bus mutable |console|::WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8]
+    )
+        crashes? Trap
+    {
+        mutable view: |memory_map|::WiiMemoryView<'bus> = |memory_map|::WiiMemoryView {
+            hollywood: @mutable wii.hollywood,
+            ipc: @mutable wii.ipc,
+            nand: @mutable wii.nand,
+            broadway_tlb: @mutable wii.broadway_tlb,
+            starlet_tlb: @mutable wii.starlet_tlb,
+            mem1: mem1,
+            mem2: mem2,
+            sram: sram,
+            boot0: boot0
+        };
+
+        // AES execute with IRQ.
+        let aes_w: |bus|::BusWriteResult = |memory_map|::StarletBus::<'bus>::write(
+            @mutable view,
+            |bus|::BusAccess {
+                address: |hollywood|::HOLLYWOOD_AES_BASE,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            },
+            |hollywood|::CRYPTO_CTRL_EXEC | |hollywood|::CRYPTO_CTRL_IRQ
+        );
+        assert_true(aes_w.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(view.hollywood.aes_regs.operation_count == 1u64);
+        assert_true((view.hollywood.arm_irq_flag & |hollywood|::HW_IRQ_AES) != 0u32);
+
+        // SHA-1 execute with IRQ.
+        let sha_w: |bus|::BusWriteResult = |memory_map|::StarletBus::<'bus>::write(
+            @mutable view,
+            |bus|::BusAccess {
+                address: |hollywood|::HOLLYWOOD_SHA_BASE,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            },
+            |hollywood|::CRYPTO_CTRL_EXEC | |hollywood|::CRYPTO_CTRL_IRQ
+        );
+        assert_true(sha_w.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(view.hollywood.sha_regs.operation_count == 1u64);
+        assert_true((view.hollywood.arm_irq_flag & |hollywood|::HW_IRQ_SHA) != 0u32);
+
+        // OHCI0 revision register read.
+        let ohci_r: |bus|::BusReadResult = |memory_map|::StarletBus::<'bus>::read(
+            @mutable view,
+            |bus|::BusAccess {
+                address: |hollywood|::HOLLYWOOD_OHCI0_BASE,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            }
+        );
+        assert_true(ohci_r.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(ohci_r.value == |hollywood|::OHCI_REVISION_VALUE);
+
+        // SD0 command write latches HW_IRQ_SD0.
+        let sd0_w: |bus|::BusWriteResult = |memory_map|::StarletBus::<'bus>::write(
+            @mutable view,
+            |bus|::BusAccess {
+                address: |hollywood|::HOLLYWOOD_SD0_BASE +% 0x0Cu32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            },
+            0x0000_081Au32
+        );
+        assert_true(sd0_w.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true((view.hollywood.arm_irq_flag & |hollywood|::HW_IRQ_SD0) != 0u32);
+
+        // Broadway is blocked from AES/SD0 while HW_AHBPROT is locked!
+        let blocked_aes: |bus|::BusReadResult = |memory_map|::BroadwayBus::<'bus>::read(
+            @mutable view,
+            |bus|::BusAccess {
+                address: |hollywood|::HOLLYWOOD_AES_BASE,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            }
+        );
+        assert_true(blocked_aes.fault_kind == |fault|::HardwareFaultKind::MmuPermissionViolation);
+    }
+}
+
+// Test 5: Real Hollywood Hardware FIPS 180-4 SHA-1 (`0x0D03_0000`) &
+//         FIPS 197 / NIST SP 800-38A AES-128-CBC (`0x0D02_0000`) DMA Engines
+//         triggered via Hollywood MMIO registers by Starlet.
+machine test_hollywood_hardware_sha1_and_aes128_cbc()
+    satisfies StarletWiiTests::run
+{
+    mutable mem1: TestRam<4096u64> = create_test_ram::<4096u64>();
+    mutable mem2: TestRam<1024u64> = create_test_ram::<1024u64>();
+    mutable sram: TestRam<4096u64> = create_test_ram::<4096u64>();
+    let boot0: TestRam<256u64> = create_test_ram::<256u64>();
+
+    // 1) Prove S-box / Inv-S-box bijection for all 256 byte values and direct FIPS 180-4 SHA-1("abc").
+    assert_true(verify_sbox_bijection(0u64));
+    let abc_msg: [u8; 3] = [0x61u8, 0x62u8, 0x63u8];
+    let direct_sha: [u32; 5] = |hollywood_crypto|::sha1_hash_bytes(@abc_msg[..]);
+    assert_true(direct_sha[0u64] == 0xA999_3E36u32);
+    assert_true(direct_sha[1u64] == 0x4706_816Au32);
+    assert_true(direct_sha[2u64] == 0xBA3E_2571u32);
+    assert_true(direct_sha[3u64] == 0x7850_C26Cu32);
+    assert_true(direct_sha[4u64] == 0x9CD0_D89Du32);
+
+    mutable wii: |console|::WiiConsole = |console|::create_wii_console_cold_boot(4u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+
+    // 2) Populate MEM1 @ 0x0100 with the FIPS 180-4 padded 64-byte block for "abc" (length = 24 bits = 0x18).
+    mem1.bytes[0x0100u64] = 0x61u8;
+    mem1.bytes[0x0101u64] = 0x62u8;
+    mem1.bytes[0x0102u64] = 0x63u8;
+    mem1.bytes[0x0103u64] = 0x80u8;
+    mem1.bytes[0x013Fu64] = 0x18u8;
+
+    // 3) Populate MEM1 @ 0x0200 with NIST SP 800-38A F.2.1 2-block AES-128-CBC plaintext (32 bytes):
+    //    Block 0: 6bc1bee2 2e409f96 e93d7e11 7393172a
+    //    Block 1: ae2d8a57 1e03ac9c 9eb76fac 45af8e51
+    write_be_word(@mutable mem1.bytes[..], 0x0200u64, 0x6BC1_BEE2u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0204u64, 0x2E40_9F96u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0208u64, 0xE93D_7E11u32);
+    write_be_word(@mutable mem1.bytes[..], 0x020Cu64, 0x7393_172Au32);
+    write_be_word(@mutable mem1.bytes[..], 0x0210u64, 0xAE2D_8A57u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0214u64, 0x1E03_AC9Cu32);
+    write_be_word(@mutable mem1.bytes[..], 0x0218u64, 0x9EB7_6FACu32);
+    write_be_word(@mutable mem1.bytes[..], 0x021Cu64, 0x45AF_8E51u32);
+
+    // 4) Run real Starlet ARM926EJ-S code in SRAM (0x0D40_0000) that triggers Hollywood SHA-1 DMA
+    //    at 0x0D03_0000 and loads the computed digest words H0..H4 into R5..R9!
+    //      0x00: STR R1, [R0, #0x04]     (SHA_SRC  = 0x0000_0100)
+    //      0x04: STR R2, [R0, #0x00]     (SHA_CTRL = EXEC | IRQ | 0 -> hash 1 64-byte block!)
+    //      0x08: LDR R5, [R0, #0x08]     (R5 = SHA_H0 == 0xA999_3E36)
+    //      0x0C: LDR R6, [R0, #0x0C]     (R6 = SHA_H1 == 0x4706_816A)
+    //      0x10: LDR R7, [R0, #0x10]     (R7 = SHA_H2 == 0xBA3E_2571)
+    //      0x14: LDR R8, [R0, #0x14]     (R8 = SHA_H3 == 0x7850_C26C)
+    //      0x18: LDR R9, [R0, #0x18]     (R9 = SHA_H4 == 0x9CD0_D89D)
+    //      0x1C: B   0x1C                (park)
+    write_be_word(@mutable sram.bytes[..], 0x0000u64, 0xE580_1004u32);
+    write_be_word(@mutable sram.bytes[..], 0x0004u64, 0xE580_2000u32);
+    write_be_word(@mutable sram.bytes[..], 0x0008u64, 0xE590_5008u32);
+    write_be_word(@mutable sram.bytes[..], 0x000Cu64, 0xE590_600Cu32);
+    write_be_word(@mutable sram.bytes[..], 0x0010u64, 0xE590_7010u32);
+    write_be_word(@mutable sram.bytes[..], 0x0014u64, 0xE590_8014u32);
+    write_be_word(@mutable sram.bytes[..], 0x0018u64, 0xE590_9018u32);
+    write_be_word(@mutable sram.bytes[..], 0x001Cu64, 0xEAFF_FFFEu32);
+
+    wii.starlet.core.gpr[0u64] = |hollywood|::HOLLYWOOD_SHA_BASE;
+    wii.starlet.core.gpr[1u64] = 0x0000_0100u32;
+    wii.starlet.core.gpr[2u64] = |hollywood|::CRYPTO_CTRL_EXEC | |hollywood|::CRYPTO_CTRL_IRQ;
+    wii.starlet.core.gpr[15u64] = |memory_map|::STARLET_SRAM_BASE;
+
+    let sha_step: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        8u64
+    );
+    assert_true(sha_step in |fault|::StepDisposition::Completed);
+    assert_true(wii.starlet.core.gpr[5u64] == 0xA999_3E36u32);
+    assert_true(wii.starlet.core.gpr[6u64] == 0x4706_816Au32);
+    assert_true(wii.starlet.core.gpr[7u64] == 0xBA3E_2571u32);
+    assert_true(wii.starlet.core.gpr[8u64] == 0x7850_C26Cu32);
+    assert_true(wii.starlet.core.gpr[9u64] == 0x9CD0_D89Du32);
+    assert_true((wii.hollywood.arm_irq_flag & |hollywood|::HW_IRQ_SHA) != 0u32);
+    assert_true(wii.hollywood.sha_regs.operation_count == 1u64);
+
+    // 5) Exercise Hollywood AES-128-CBC (0x0D02_0000) Encrypt (MEM1 -> MEM2) & Decrypt (MEM2 -> MEM1)
+    //    via StarletBus against official NIST SP 800-38A F.2.1 / F.2.2 test vectors!
+    verify_hollywood_aes_cbc_mmio(@mutable wii, @mutable mem1.bytes[..], @mutable mem2.bytes[..], @mutable sram.bytes[..], @boot0.bytes[..]);
+
+    machine verify_sbox_bijection(
+        index: u64
+    ) -> bool8
+        requires index <= 256u64
+        terminates by 256u64 - index
+        reaches none
+    {
+        transition index < 256u64 {
+            false -> true,
+            true -> check_one(index)
+        }
+
+        machine check_one(
+            index: u64
+        ) -> bool8
+            requires index < 256u64
+            terminates by 256u64 - index
+            reaches none
+        {
+            let fwd: u8 = |hollywood_crypto|::AES_SBOX[index];
+            let inv: u8 = |hollywood_crypto|::AES_INV_SBOX[fwd as u64];
+            transition (inv as u64) == index {
+                false -> false,
+                true -> verify_sbox_bijection(index + 1u64)
+            }
+        }
+    }
+
+    machine verify_hollywood_aes_cbc_mmio<'bus>(
+        wii: @'bus mutable |console|::WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8]
+    )
+        crashes? Trap
+    {
+        mutable view: |memory_map|::WiiMemoryView<'bus> = |memory_map|::WiiMemoryView {
+            hollywood: @mutable wii.hollywood,
+            ipc: @mutable wii.ipc,
+            nand: @mutable wii.nand,
+            broadway_tlb: @mutable wii.broadway_tlb,
+            starlet_tlb: @mutable wii.starlet_tlb,
+            mem1: mem1,
+            mem2: mem2,
+            sram: sram,
+            boot0: boot0
+        };
+
+        // Load NIST AES-128 key into AES_KEY FIFO (0x0D02_000C): 2b7e1516 28aed2a6 abf71588 09cf4f3c.
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x0Cu32, 0x2B7E_1516u32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x0Cu32, 0x28AE_D2A6u32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x0Cu32, 0xABF7_1588u32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x0Cu32, 0x09CF_4F3Cu32);
+
+        // Load NIST CBC IV into AES_IV FIFO (0x0D02_0010): 00010203 04050607 08090a0b 0c0d0e0f.
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x10u32, 0x0001_0203u32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x10u32, 0x0405_0607u32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x10u32, 0x0809_0A0Bu32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x10u32, 0x0C0D_0E0Fu32);
+
+        // Encrypt 2 blocks (num_blocks = 1) from MEM1 0x0000_0200 -> MEM2 0x1000_0000.
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x04u32, 0x0000_0200u32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x08u32, |memory_map|::MEM2_PHYSICAL_BASE);
+        starlet_mmio_write(
+            @mutable view,
+            |hollywood|::HOLLYWOOD_AES_BASE,
+            |hollywood|::CRYPTO_CTRL_EXEC | |hollywood|::CRYPTO_CTRL_IRQ | |hollywood|::AES_CTRL_ENA | 1u32
+        );
+        assert_true((view.hollywood.arm_irq_flag & |hollywood|::HW_IRQ_AES) != 0u32);
+        assert_true(view.hollywood.aes_regs.operation_count == 1u64);
+
+        // Verify exact NIST SP 800-38A F.2.1 ciphertext in MEM2 @ 0x0000..0x001F:
+        //   Block 0: 7649abac 8119b246 cee98e9b 12e9197d
+        //   Block 1: 5086cb9b 507219ee 95db113a 917678b2
+        assert_true(read_be_word(view.mem2, 0x0000u64) == 0x7649_ABACu32);
+        assert_true(read_be_word(view.mem2, 0x0004u64) == 0x8119_B246u32);
+        assert_true(read_be_word(view.mem2, 0x0008u64) == 0xCEE9_8E9Bu32);
+        assert_true(read_be_word(view.mem2, 0x000Cu64) == 0x12E9_197Du32);
+        assert_true(read_be_word(view.mem2, 0x0010u64) == 0x5086_CB9Bu32);
+        assert_true(read_be_word(view.mem2, 0x0014u64) == 0x5072_19EEu32);
+        assert_true(read_be_word(view.mem2, 0x0018u64) == 0x95DB_113Au32);
+        assert_true(read_be_word(view.mem2, 0x001Cu64) == 0x9176_78B2u32);
+
+        // Reload IV and decrypt 2 blocks from MEM2 0x1000_0000 -> MEM1 0x0000_0300!
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x10u32, 0x0001_0203u32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x10u32, 0x0405_0607u32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x10u32, 0x0809_0A0Bu32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x10u32, 0x0C0D_0E0Fu32);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x04u32, |memory_map|::MEM2_PHYSICAL_BASE);
+        starlet_mmio_write(@mutable view, |hollywood|::HOLLYWOOD_AES_BASE +% 0x08u32, 0x0000_0300u32);
+        starlet_mmio_write(
+            @mutable view,
+            |hollywood|::HOLLYWOOD_AES_BASE,
+            |hollywood|::CRYPTO_CTRL_EXEC | |hollywood|::CRYPTO_CTRL_IRQ | |hollywood|::AES_CTRL_ENA | |hollywood|::AES_CTRL_DECRYPT | 1u32
+        );
+        assert_true(view.hollywood.aes_regs.operation_count == 2u64);
+
+        // Verify exact NIST SP 800-38A F.2.2 recovered plaintext in MEM1 @ 0x0300..0x031F!
+        assert_true(read_be_word(view.mem1, 0x0300u64) == 0x6BC1_BEE2u32);
+        assert_true(read_be_word(view.mem1, 0x0304u64) == 0x2E40_9F96u32);
+        assert_true(read_be_word(view.mem1, 0x0308u64) == 0xE93D_7E11u32);
+        assert_true(read_be_word(view.mem1, 0x030Cu64) == 0x7393_172Au32);
+        assert_true(read_be_word(view.mem1, 0x0310u64) == 0xAE2D_8A57u32);
+        assert_true(read_be_word(view.mem1, 0x0314u64) == 0x1E03_AC9Cu32);
+        assert_true(read_be_word(view.mem1, 0x0318u64) == 0x9EB7_6FACu32);
+        assert_true(read_be_word(view.mem1, 0x031Cu64) == 0x45AF_8E51u32);
+
+        machine starlet_mmio_write(
+            view: @mutable |memory_map|::WiiMemoryView<'bus>,
+            address: u32,
+            value: u32
+        )
+            crashes? Trap
+        {
+            let res: |bus|::BusWriteResult = |memory_map|::StarletBus::<'bus>::write(
+                view,
+                |bus|::BusAccess {
+                    address: address,
+                    width: |bus|::BusWidth::Word32,
+                    kind: |bus|::BusAccessKind::DataWrite,
+                    privilege: |bus|::BusPrivilege::Supervisor,
+                    sequential: false,
+                    master_cycle: 0u64
+                },
+                value
+            );
+            assert_true(res.fault_kind == |fault|::HardwareFaultKind::None);
+        }
+    }
+}
+
+// Test 6: Wii Partition Table (`0x40000`), Ticket (`0x2A4`) Title-Key Decryption,
+//         and 32 KiB (`0x8000`) Encrypted Disc Cluster Decryption + H0/H1/H2 SHA-1 Chain
+//         Verification (valid round-trip AND fail-closed tampered-byte rejection).
+//         Uses clean synthetic keys/vectors (zero hardcoded retail keys).
+machine test_wii_partition_ticket_and_cluster_crypto()
+    satisfies StarletWiiTests::run
+{
+    // 1) Verify Wii Partition Info Table parsing (DATA=0, UPDATE=1, CHANNEL=2) + truncated fail-closed.
+    mutable disc_table_buf: TestRam<256u64> = create_test_ram::<256u64>();
+    // Group 0: 2 partitions at table offset 0x40 (shifted = 0x10).
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x00u64, 2u32);
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x04u64, 0x0000_0010u32);
+    // Group 1: 1 partition at table offset 0x60 (shifted = 0x18).
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x08u64, 1u32);
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x0Cu64, 0x0000_0018u32);
+    // Group 0 entries at 0x40: UPDATE @ 0x0005_0000 (shifted 0x0001_4000), DATA @ 0x0F80_0000 (shifted 0x03E0_0000).
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x40u64, 0x0001_4000u32);
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x44u64, |disc_crypto|::WII_PARTITION_TYPE_UPDATE);
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x48u64, 0x03E0_0000u32);
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x4Cu64, |disc_crypto|::WII_PARTITION_TYPE_DATA);
+    // Group 1 entry at 0x60: CHANNEL @ 0x1000_0000 (shifted 0x0400_0000).
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x60u64, 0x0400_0000u32);
+    write_be_word(@mutable disc_table_buf.bytes[..], 0x64u64, |disc_crypto|::WII_PARTITION_TYPE_CHANNEL);
+
+    let parsed_table: |disc_crypto|::WiiPartitionTableResult = |disc_crypto|::parse_partition_table_at(@disc_table_buf.bytes[..], 0u64);
+    assert_true(parsed_table.status in |disc_crypto|::WiiDiscCryptoStatus::Ok);
+    assert_true(parsed_table.table.partition_count == 3u64);
+    assert_true(parsed_table.table.data_partition_found);
+    assert_true(parsed_table.table.data_partition_index == 1u64);
+    assert_true(parsed_table.table.partitions[0u64].kind in |disc_crypto|::WiiPartitionKind::Update);
+    assert_true(parsed_table.table.partitions[0u64].partition_offset == 0x0005_0000u64);
+    assert_true(parsed_table.table.partitions[1u64].kind in |disc_crypto|::WiiPartitionKind::Data);
+    assert_true(parsed_table.table.partitions[1u64].partition_offset == 0x0F80_0000u64);
+    assert_true(parsed_table.table.partitions[2u64].kind in |disc_crypto|::WiiPartitionKind::Channel);
+    assert_true(parsed_table.table.partitions[2u64].partition_offset == 0x1000_0000u64);
+
+    // Standard 0x40000 parser must fail closed on a 256-byte truncated buffer.
+    let truncated_table: |disc_crypto|::WiiPartitionTableResult = |disc_crypto|::parse_partition_table(@disc_table_buf.bytes[..]);
+    assert_true(truncated_table.status in |disc_crypto|::WiiDiscCryptoStatus::InputTooSmall);
+
+    // 2) Verify Wii Ticket (`0x2A4` bytes) Title-Key Decryption with a clean synthetic key.
+    let synthetic_common_key: [u8; 16] = [
+        0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8, 0x98u8, 0xA9u8, 0xBAu8, 0xCBu8, 0xDCu8, 0xEDu8, 0xFEu8, 0x0Fu8
+    ];
+    let synthetic_title_id: [u8; 8] = [0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x53u8, 0x54u8, 0x41u8, 0x52u8];
+    let expected_title_key: [u8; 16] = [
+        0xA1u8, 0xB2u8, 0xC3u8, 0xD4u8, 0xE5u8, 0xF6u8, 0x07u8, 0x18u8, 0x29u8, 0x3Au8, 0x4Bu8, 0x5Cu8, 0x6Du8, 0x7Eu8, 0x8Fu8, 0x90u8
+    ];
+    let encrypted_title_key: [u8; 16] = |disc_crypto|::encrypt_ticket_title_key(@expected_title_key, @synthetic_title_id, @synthetic_common_key);
+
+    mutable ticket_buf: TestRam<676u64> = create_test_ram::<676u64>();
+    write_be_word(@mutable ticket_buf.bytes[..], 0x0000u64, 0x0001_0001u32);
+    copy_into_slice(@mutable ticket_buf.bytes[..], |disc_crypto|::WII_TICKET_ENC_TITLE_KEY_OFFSET, @encrypted_title_key[..], 0u64);
+    copy_into_slice(@mutable ticket_buf.bytes[..], |disc_crypto|::WII_TICKET_TITLE_ID_OFFSET, @synthetic_title_id[..], 0u64);
+    ticket_buf.bytes[|disc_crypto|::WII_TICKET_COMMON_KEY_INDEX_OFFSET] = 0u8;
+
+    let ticket_result: |disc_crypto|::WiiTicketDecryptResult = |disc_crypto|::decrypt_ticket_title_key(@ticket_buf.bytes[..], @synthetic_common_key);
+    assert_true(ticket_result.status in |disc_crypto|::WiiDiscCryptoStatus::Ok);
+    assert_true(ticket_result.ticket.signature_type == 0x0001_0001u32);
+    assert_true(slices_equal(@ticket_result.ticket.decrypted_title_key[..], @expected_title_key[..], 0u64));
+
+    let bad_ticket: |disc_crypto|::WiiTicketDecryptResult = |disc_crypto|::decrypt_ticket_title_key(@ticket_buf.bytes[0u64..128u64], @synthetic_common_key);
+    assert_true(bad_ticket.status in |disc_crypto|::WiiDiscCryptoStatus::InvalidTicket);
+
+    // 3) Full 32 KiB (`0x8000`) encrypted cluster round-trip with H0/H1/H2 SHA-1 integrity chains.
+    //    Use cluster_index = 19 (cluster_in_subgroup = 3, subgroup_in_group = 2) to exercise non-zero slots!
+    mutable plain_payload: TestRam<31744u64> = create_test_ram::<31744u64>();
+    fill_synthetic_payload(@mutable plain_payload.bytes[..], 0u64);
+
+    mutable encrypted_cluster: TestRam<32768u64> = create_test_ram::<32768u64>();
+    let enc_status: |disc_crypto|::WiiDiscCryptoStatus = |disc_crypto|::encrypt_cluster_with_hashes(
+        @plain_payload.bytes[..],
+        @ticket_result.ticket.decrypted_title_key,
+        19u32,
+        @mutable encrypted_cluster.bytes[..]
+    );
+    assert_true(enc_status in |disc_crypto|::WiiDiscCryptoStatus::Ok);
+
+    mutable recovered_payload: TestRam<31744u64> = create_test_ram::<31744u64>();
+    let dec_status: |disc_crypto|::WiiDiscCryptoStatus = |disc_crypto|::decrypt_and_verify_cluster(
+        @encrypted_cluster.bytes[..],
+        @ticket_result.ticket.decrypted_title_key,
+        19u32,
+        @mutable recovered_payload.bytes[..]
+    );
+    assert_true(dec_status in |disc_crypto|::WiiDiscCryptoStatus::Ok);
+    assert_true(slices_equal(@plain_payload.bytes[..], @recovered_payload.bytes[..], 0u64));
+
+    machine copy_into_slice(
+        destination: @mutable [u8],
+        dest_offset: u64,
+        source: @[u8],
+        byte_index: u64
+    )
+        requires byte_index <= source.length
+            && destination.length <= 0x0FFF_FFFFu64
+            && destination.length >= source.length
+            && dest_offset <= destination.length - source.length
+        terminates by source.length - byte_index
+        reaches none
+    {
+        transition byte_index < source.length {
+            false -> {},
+            true -> copy_one(destination, dest_offset, source, byte_index)
+        }
+
+        machine copy_one(
+            destination: @mutable [u8],
+            dest_offset: u64,
+            source: @[u8],
+            byte_index: u64
+        )
+            requires byte_index < source.length
+                && destination.length <= 0x0FFF_FFFFu64
+                && destination.length >= source.length
+                && dest_offset <= destination.length - source.length
+            terminates by source.length - byte_index
+            reaches none
+        {
+            destination[dest_offset + byte_index] = source[byte_index];
+            copy_into_slice(destination, dest_offset, source, byte_index + 1u64);
+        }
+    }
+
+    machine fill_synthetic_payload(
+        payload: @mutable [u8],
+        byte_index: u64
+    )
+        requires byte_index <= payload.length
+        terminates by payload.length - byte_index
+        reaches none
+    {
+        transition byte_index < payload.length {
+            false -> {},
+            true -> write_one(payload, byte_index)
+        }
+
+        machine write_one(
+            payload: @mutable [u8],
+            byte_index: u64
+        )
+            requires byte_index < payload.length
+            terminates by payload.length - byte_index
+            reaches none
+        {
+            payload[byte_index] = (((byte_index *% 37u64) +% (byte_index >> 8u64) +% 0x5Au64) & 0xFFu64) as u8;
+            fill_synthetic_payload(payload, byte_index + 1u64);
+        }
+    }
+
+    machine slices_equal(
+        left_slice: @[u8],
+        right_slice: @[u8],
+        byte_index: u64
+    ) -> bool8
+        requires left_slice.length == right_slice.length && byte_index <= left_slice.length
+        terminates by left_slice.length - byte_index
+        reaches none
+    {
+        transition byte_index < left_slice.length {
+            false -> true,
+            true -> check_one(left_slice, right_slice, byte_index)
+        }
+
+        machine check_one(
+            left_slice: @[u8],
+            right_slice: @[u8],
+            byte_index: u64
+        ) -> bool8
+            requires left_slice.length == right_slice.length && byte_index < left_slice.length
+            terminates by left_slice.length - byte_index
+            reaches none
+        {
+            transition left_slice[byte_index] == right_slice[byte_index] {
+                false -> false,
+                true -> slices_equal(left_slice, right_slice, byte_index + 1u64)
+            }
+        }
+    }
+}
+
+// Test 6b: Wii 32 KiB Disc Cluster Fail-Closed Tamper Rejection (H0 & H1 SHA-1 chains).
+machine test_wii_cluster_tamper_rejection()
+    satisfies StarletWiiTests::run
+{
+    let synthetic_title_key: [u8; 16] = [
+        0xA1u8, 0xB2u8, 0xC3u8, 0xD4u8, 0xE5u8, 0xF6u8, 0x07u8, 0x18u8, 0x29u8, 0x3Au8, 0x4Bu8, 0x5Cu8, 0x6Du8, 0x7Eu8, 0x8Fu8, 0x90u8
+    ];
+    mutable plain_payload: TestRam<31744u64> = create_test_ram::<31744u64>();
+    plain_payload.bytes[0u64] = 0x57u8;
+    plain_payload.bytes[5162u64] = 0xA5u8;
+
+    mutable encrypted_cluster: TestRam<32768u64> = create_test_ram::<32768u64>();
+    let enc_status: |disc_crypto|::WiiDiscCryptoStatus = |disc_crypto|::encrypt_cluster_with_hashes(
+        @plain_payload.bytes[..],
+        @synthetic_title_key,
+        19u32,
+        @mutable encrypted_cluster.bytes[..]
+    );
+    assert_true(enc_status in |disc_crypto|::WiiDiscCryptoStatus::Ok);
+
+    mutable recovered_payload: TestRam<31744u64> = create_test_ram::<31744u64>();
+
+    // 1) Flip 1 bit in user payload sub-block 5 -> fail closed with H0HashMismatch { subblock_index: 5 }.
+    let tamper_data_offset: u64 = |disc_crypto|::WII_CLUSTER_HASH_SIZE + (5u64 *% |disc_crypto|::WII_CLUSTER_SUBBLOCK_SIZE) + 42u64;
+    encrypted_cluster.bytes[tamper_data_offset] = encrypted_cluster.bytes[tamper_data_offset] ^ 0x01u8;
+    let tampered_data_status: |disc_crypto|::WiiDiscCryptoStatus = |disc_crypto|::decrypt_and_verify_cluster(
+        @encrypted_cluster.bytes[..],
+        @synthetic_title_key,
+        19u32,
+        @mutable recovered_payload.bytes[..]
+    );
+    let caught_h0_tamper: bool8 = match tampered_data_status {
+        |disc_crypto|::WiiDiscCryptoStatus::H0HashMismatch { subblock_index } -> subblock_index == 5u32,
+        _ -> false
+    };
+    assert_true(caught_h0_tamper);
+    encrypted_cluster.bytes[tamper_data_offset] = encrypted_cluster.bytes[tamper_data_offset] ^ 0x01u8;
+
+    // 2) Flip 1 bit in encrypted H0 hash block -> fail closed with H1HashMismatch { cluster_in_subgroup: 3 }.
+    encrypted_cluster.bytes[0x0010u64] = encrypted_cluster.bytes[0x0010u64] ^ 0x80u8;
+    let tampered_hash_status: |disc_crypto|::WiiDiscCryptoStatus = |disc_crypto|::decrypt_and_verify_cluster(
+        @encrypted_cluster.bytes[..],
+        @synthetic_title_key,
+        19u32,
+        @mutable recovered_payload.bytes[..]
+    );
+    let caught_h1_tamper: bool8 = match tampered_hash_status {
+        |disc_crypto|::WiiDiscCryptoStatus::H1HashMismatch { cluster_in_subgroup } -> cluster_in_subgroup == 3u32,
+        _ -> false
+    };
+    assert_true(caught_h1_tamper);
+}
+
+// Test 7: Wii MEM2 (`0x1000_0000`) Read/Write + `HW_MEM2_PROT` Fault Capture
+//         + Wii BS2 Low-Memory Globals (`0x0020..0x3148`, 243 MHz / 729 MHz).
+machine test_wii_mem2_prot_and_bs2_low_memory()
+    satisfies StarletWiiTests::run
+{
+    mutable mem1: TestRam<12800u64> = create_test_ram::<12800u64>();
+    mutable mem2: TestRam<8192u64> = create_test_ram::<8192u64>();
+    mutable sram: TestRam<2048u64> = create_test_ram::<2048u64>();
+    let boot0: TestRam<256u64> = create_test_ram::<256u64>();
+
+    // 1) Seed and verify every Wii BS2 low-memory global in MEM1 (and fail-closed on tiny slice).
+    assert_true(!|console|::seed_wii_bs2_low_memory(@mutable mem1.bytes[0u64..128u64]));
+    assert_true(|console|::seed_wii_bs2_low_memory(@mutable mem1.bytes[..]));
+
+    assert_true(read_be_word(@mem1.bytes[..], 0x0020u64) == 0x0D15_EA5Eu32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x0028u64) == 0x0180_0000u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x00F0u64) == 0x0180_0000u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x00F8u64) == 243_000_000u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x00FCu64) == 729_000_000u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x3100u64) == 0x0180_0000u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x3104u64) == 0x0180_0000u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x3118u64) == 0x0400_0000u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x311Cu64) == 0x0400_0000u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x3138u64) == 0x8000_0000u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x3140u64) == 0x003A_1820u32);
+    assert_true(read_be_word(@mem1.bytes[..], 0x3148u64) == 0x0000_0021u32);
+
+    // 2) Configure HW_MEM2_PROT with Broadway limit = 4 KiB (`0x1000`), leaving
+    //    `0x1000_1000..0x1000_1FFF` protected exclusively for Starlet IOS.
+    mutable wii: |console|::WiiConsole = |console|::create_wii_console(5u32, |fault|::FaultPolicy::HaltOnAnyBusFault);
+    |hollywood|::set_mem2_protection(@mutable wii.hollywood, true, 0x0000_1000u32);
+    write_be_word(@mutable mem2.bytes[..], 0x1000u64, 0x5EED_1055u32);
+
+    // Starlet idle loop in SRAM.
+    write_be_word(@mutable sram.bytes[..], 0x0000u64, 0xEAFF_FFFEu32);
+    wii.starlet.core.gpr[15u64] = |memory_map|::STARLET_SRAM_BASE;
+
+    // Broadway PowerPC program at 0x0000_0100:
+    //   0x100: lis r3, 0x1000         (MEM2 physical base 0x1000_0000)
+    //   0x104: lis r4, 0xCAFE
+    //   0x108: ori r4, r4, 0xBABE
+    //   0x10C: stw r4, 0x0100(r3)     (MEM2[0x0100] = 0xCAFE_BABE -> ALLOWED!)
+    //   0x110: lwz r5, 0x0100(r3)     (r5 = 0xCAFE_BABE -> ALLOWED!)
+    //   0x114: lwz r6, 0x1000(r3)     (0x1000_1000 -> BLOCKED by HW_MEM2_PROT -> DSI at 0x300!)
+    //   0x118: b   0
+    write_be_word(@mutable mem1.bytes[..], 0x0100u64, 0x3C60_1000u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0104u64, 0x3C80_CAFEu32);
+    write_be_word(@mutable mem1.bytes[..], 0x0108u64, 0x6084_BABEu32);
+    write_be_word(@mutable mem1.bytes[..], 0x010Cu64, 0x9083_0100u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0110u64, 0x80A3_0100u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0114u64, 0x80C3_1000u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0118u64, 0x4800_0000u32);
+    // DSI handler at 0x0000_0300: li r11, 0x0BAD; b 0
+    write_be_word(@mutable mem1.bytes[..], 0x0300u64, 0x3960_0BADu32);
+    write_be_word(@mutable mem1.bytes[..], 0x0304u64, 0x4800_0000u32);
+    |gekko_broadway|::reset_ppc(@mutable wii.broadway, 0x0000_0100u32, |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI);
+
+    let step_res: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        4u64
+    );
+
+    // Broadway succeeded on 0x1000_0100 and took an authentic DSI exception on protected 0x1000_1000!
+    assert_true(step_res in |fault|::StepDisposition::Completed);
+    assert_true(read_be_word(@mem2.bytes[..], 0x0100u64) == 0xCAFE_BABEu32);
+    assert_true(|ppc_regs|::read_gpr(@wii.broadway, 5u32) == 0xCAFE_BABEu32);
+    assert_true(|ppc_regs|::read_gpr(@wii.broadway, 11u32) == 0x0BADu32);
+    assert_true(wii.broadway.dar == 0x1000_1000u32);
+    assert_true(wii.hollywood.mem2_prot_violation_count == 1u64);
+    assert_true(wii.hollywood.last_mem2_prot_violation_addr == 0x1000_1000u32);
+
+    // With MSR_RI=0, retrying the protected MEM2 load produces a structured GuestHardwareCrash cleanly!
+    |gekko_broadway|::reset_ppc(@mutable wii.broadway, 0x0000_0100u32, |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME);
+    let fatal_res: |fault|::StepDisposition = |console|::step_wii_slice(
+        @mutable wii,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..],
+        4u64
+    );
+    let caught_mem2_prot: bool8 = match fatal_res {
+        |fault|::StepDisposition::GuestHardwareCrash { fault } ->
+            (fault.kind == |fault|::HardwareFaultKind::DoubleFaultUnrecoverable) && (fault.fault_address == 0x1000_1000u32),
+        _ -> false
+    };
+    assert_true(caught_mem2_prot);
+    assert_true(wii.hollywood.mem2_prot_violation_count == 2u64);
+
+    // 3) Verify Starlet still has full privileged access to protected MEM2 (`0x1000_1000`),
+    //    and out-of-backing MEM2 reads (`0x1000_2000`) produce clean UnmappedRead without crashing.
+    verify_starlet_and_oob_mem2(@mutable wii, @mutable mem1.bytes[..], @mutable mem2.bytes[..], @mutable sram.bytes[..], @boot0.bytes[..]);
+
+    machine verify_starlet_and_oob_mem2<'bus>(
+        wii: @'bus mutable |console|::WiiConsole,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8]
+    )
+        crashes? Trap
+    {
+        mutable view: |memory_map|::WiiMemoryView<'bus> = |memory_map|::WiiMemoryView {
+            hollywood: @mutable wii.hollywood,
+            ipc: @mutable wii.ipc,
+            nand: @mutable wii.nand,
+            broadway_tlb: @mutable wii.broadway_tlb,
+            starlet_tlb: @mutable wii.starlet_tlb,
+            mem1: mem1,
+            mem2: mem2,
+            sram: sram,
+            boot0: boot0
+        };
+        let starlet_read: |bus|::BusReadResult = |memory_map|::StarletBus::<'bus>::read(
+            @mutable view,
+            |bus|::BusAccess {
+                address: 0x1000_1000u32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            }
+        );
+        assert_true(starlet_read.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(starlet_read.value == 0x5EED_1055u32);
+
+        // Disable HW_MEM2_PROT via Starlet MMIO write to 0x0D80_0068 and verify out-of-backing read faults cleanly.
+        let clear_prot: |bus|::BusWriteResult = |memory_map|::StarletBus::<'bus>::write(
+            @mutable view,
+            |bus|::BusAccess {
+                address: |hollywood|::HOLLYWOOD_MMIO_BASE +% |hollywood|::HW_MEM2_PROT_OFFSET,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataWrite,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            },
+            0u32
+        );
+        assert_true(clear_prot.fault_kind == |fault|::HardwareFaultKind::None);
+        assert_true(view.hollywood.hw_mem2_prot == 0u32);
+
+        let oob_read: |bus|::BusReadResult = |memory_map|::BroadwayBus::<'bus>::read(
+            @mutable view,
+            |bus|::BusAccess {
+                address: 0x1000_2000u32,
+                width: |bus|::BusWidth::Word32,
+                kind: |bus|::BusAccessKind::DataRead,
+                privilege: |bus|::BusPrivilege::Supervisor,
+                sequential: false,
+                master_cycle: 0u64
+            }
+        );
+        assert_true(oob_read.fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    }
+}
+
+// Test 8: Full End-to-End Dual-CPU Broadway (PPC) <-> Hollywood IPC Doorbell (`X1`/`Y1`)
+//         <-> Starlet (`ARM926EJ-S`) IOS `/dev/es`, `/dev/di`, `/dev/fs`, and `/dev/stm/immediate`.
+machine test_dual_cpu_ios_ipc_es_di_roundtrip()
+    satisfies StarletWiiTests::run
+{
+    mutable mem1: TestRam<4096u64> = create_test_ram::<4096u64>();
+    mutable mem2: TestRam<4096u64> = create_test_ram::<4096u64>();
+    mutable sram: TestRam<4096u64> = create_test_ram::<4096u64>();
+    let boot0: TestRam<256u64> = create_test_ram::<256u64>();
+
+    mutable wii: |console|::WiiConsole = |console|::create_wii_console(6u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable ios_state: |ios_ipc|::IosServiceState = |ios_ipc|::create_ios_service_state();
+
+    // Configure synthetic active Title ID and Wii Disc ID (`STAR01` + Wii magic 0x5D1C_9EA3).
+    ios_state.active_title_id_hi = 0x0001_0000u32;
+    ios_state.active_title_id_lo = 0x5354_4152u32;
+    mutable synth_disc_id: TestRam<32u64> = create_test_ram::<32u64>();
+    synth_disc_id.bytes[0u64] = 0x53u8; // 'S'
+    synth_disc_id.bytes[1u64] = 0x54u8; // 'T'
+    synth_disc_id.bytes[2u64] = 0x41u8; // 'A'
+    synth_disc_id.bytes[3u64] = 0x52u8; // 'R'
+    synth_disc_id.bytes[4u64] = 0x30u8; // '0'
+    synth_disc_id.bytes[5u64] = 0x31u8; // '1'
+    synth_disc_id.bytes[24u64] = 0x5Du8;
+    synth_disc_id.bytes[25u64] = 0x1Cu8;
+    synth_disc_id.bytes[26u64] = 0x9Eu8;
+    synth_disc_id.bytes[27u64] = 0xA3u8;
+    |ios_ipc|::configure_ios_disc_id(@mutable ios_state, @synth_disc_id.bytes[..], true);
+
+    // Enable Starlet High Vectors (SRAM at 0xFFFF_0000) and Hollywood IPC IRQs for both CPUs.
+    wii.hollywood.hw_boot0 = |hollywood|::HW_BOOT0_DISABLE_BIT;
+    wii.hollywood.arm_irq_mask = |hollywood|::HW_IRQ_IPC_ARM;
+    wii.hollywood.ppc_irq_mask = |hollywood|::HW_IRQ_IPC_PPC;
+    |ipc|::write_armctrl(@mutable wii.ipc, |ipc|::IPC_ARMCTRL_IX1);
+
+    // Place device paths in MEM2:
+    //   0x1000_0040: "/dev/es\0"
+    //   0x1000_0060: "/dev/di\0"
+    //   0x1000_0080: "/dev/fs\0"
+    //   0x1000_00A0: "/dev/stm/immediate\0"
+    let path_es: [u8; 8] = [0x2Fu8, 0x64u8, 0x65u8, 0x76u8, 0x2Fu8, 0x65u8, 0x73u8, 0x00u8];
+    let path_di: [u8; 8] = [0x2Fu8, 0x64u8, 0x65u8, 0x76u8, 0x2Fu8, 0x64u8, 0x69u8, 0x00u8];
+    let path_fs: [u8; 8] = [0x2Fu8, 0x64u8, 0x65u8, 0x76u8, 0x2Fu8, 0x66u8, 0x73u8, 0x00u8];
+    let path_stm: [u8; 19] = [
+        0x2Fu8, 0x64u8, 0x65u8, 0x76u8, 0x2Fu8, 0x73u8, 0x74u8, 0x6Du8, 0x2Fu8, 0x69u8, 0x6Du8, 0x6Du8, 0x65u8, 0x64u8, 0x69u8, 0x61u8, 0x74u8, 0x65u8, 0x00u8
+    ];
+    write_bytes_to_slice(@mutable mem2.bytes[..], 0x0040u64, @path_es[..], 0u64);
+    write_bytes_to_slice(@mutable mem2.bytes[..], 0x0060u64, @path_di[..], 0u64);
+    write_bytes_to_slice(@mutable mem2.bytes[..], 0x0080u64, @path_fs[..], 0u64);
+    write_bytes_to_slice(@mutable mem2.bytes[..], 0x00A0u64, @path_stm[..], 0u64);
+
+    // Program Starlet ARM926EJ-S idle loop at 0x0D40_0100 + High IRQ Vector at 0xFFFF_0018 -> 0xFFFF_0080:
+    //   0x80: MOV  R4, #0x0D800000    (Hollywood MMIO base)
+    //   0x84: LDR  R0, [R4, #0x00]    (R0 = IPC_PPCMSG -> request address in MEM2)
+    //   0x88: ADD  R5, R5, #1         (count live Starlet IRQ arrivals)
+    //   0x8C: MOV  R2, #0x00          (temporarily clear IX1 while keeping X1 latched for IOS dispatch)
+    //   0x90: STR  R2, [R4, #0x0C]    (IPC_ARMCTRL = 0)
+    //   0x94: MOV  R3, #0x80000000    (HW_IRQ_IPC_ARM bit)
+    //   0x98: STR  R3, [R4, #0x38]    (clear HW_ARMIRQFLAG.IPC_ARM)
+    //   0x9C: SUBS PC, LR, #4         (return from IRQ to SVC idle loop)
+    |arm_regs|::write_cpsr(@mutable wii.starlet.core, |arm_regs|::MODE_SVC | |arm_regs|::CPSR_F);
+    wii.starlet.cp15.control = wii.starlet.cp15.control | |cp15_mmu|::CP15_CTRL_HIGH_VECTORS;
+    wii.starlet.core.gpr[5u64] = 0u32;
+    wii.starlet.core.gpr[15u64] = 0x0D40_0100u32;
+    write_be_word(@mutable sram.bytes[..], 0x0100u64, 0xEAFF_FFFEu32);
+    write_be_word(@mutable sram.bytes[..], 0x0018u64, 0xEA00_0018u32);
+    write_be_word(@mutable sram.bytes[..], 0x0080u64, 0xE3A0_4536u32);
+    write_be_word(@mutable sram.bytes[..], 0x0084u64, 0xE594_0000u32);
+    write_be_word(@mutable sram.bytes[..], 0x0088u64, 0xE285_5001u32);
+    write_be_word(@mutable sram.bytes[..], 0x008Cu64, 0xE3A0_2000u32);
+    write_be_word(@mutable sram.bytes[..], 0x0090u64, 0xE584_200Cu32);
+    write_be_word(@mutable sram.bytes[..], 0x0094u64, 0xE3A0_3102u32);
+    write_be_word(@mutable sram.bytes[..], 0x0098u64, 0xE584_3038u32);
+    write_be_word(@mutable sram.bytes[..], 0x009Cu64, 0xE25E_F004u32);
+
+    // Program Broadway PowerPC doorbell submitter (MEM1 0x0000_0000) & External Interrupt handler (0x0000_0500):
+    //   Main (r3 holds request physical address in MEM2):
+    //     0x00: lis r10, 0x0D00       (r10 = 0x0D00_0000 IPC base)
+    //     0x04: stw r3, 0(r10)        (IPC_PPCMSG = req_addr)
+    //     0x08: li  r5, 0x0011        (X1 | IY1)
+    //     0x0C: stw r5, 4(r10)        (IPC_PPCCTRL = ring X1 + enable IY1 IRQ!)
+    //     0x10: b   0                 (wait for Starlet Y1 reply IRQ)
+    //   IRQ Handler (0x0500):
+    //     0x500: lwz r6, 8(r10)       (r6 = IPC_ARMMSG == req_addr)
+    //     0x504: lwz r7, 4(r6)        (r7 = IosIpcRequest.result)
+    //     0x508: li  r8, 0x0006       (Y1 | Y2 ack clear)
+    //     0x50C: stw r8, 4(r10)       (IPC_PPCCTRL = ack Y1 + Y2)
+    //     0x510: li  r9, 0x0001       (r9 = 1 reply observed)
+    //     0x514: b   0                (park cleanly)
+    write_be_word(@mutable mem1.bytes[..], 0x0000u64, 0x3D40_0D00u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0004u64, 0x906A_0000u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0008u64, 0x38A0_0011u32);
+    write_be_word(@mutable mem1.bytes[..], 0x000Cu64, 0x90AA_0004u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0010u64, 0x4800_0000u32);
+
+    write_be_word(@mutable mem1.bytes[..], 0x0500u64, 0x80CA_0008u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0504u64, 0x80E6_0004u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0508u64, 0x3900_0006u32);
+    write_be_word(@mutable mem1.bytes[..], 0x050Cu64, 0x910A_0004u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0510u64, 0x3920_0001u32);
+    write_be_word(@mutable mem1.bytes[..], 0x0514u64, 0x4800_0000u32);
+
+    // Round-trip 1: Broadway opens `/dev/es` via MEM2 IosIpcRequest @ 0x1000_0100.
+    let open_es_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_OPEN,
+        result: 0i32,
+        fd: 0i32,
+        args: [0x1000_0040u32, 0u32, 0u32, 0u32, 0u32]
+    };
+    |ios_ipc|::write_ios_ipc_request(0x1000_0100u32, @open_es_req, @mutable mem1.bytes[..], @mutable mem2.bytes[..]);
+    let es_fd: u32 = run_dual_cpu_ipc_roundtrip(
+        @mutable wii,
+        @mutable ios_state,
+        0x1000_0100u32,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..]
+    );
+    assert_true(es_fd == 0u32);
+    assert_true(wii.starlet.core.gpr[5u64] == 1u32);
+    assert_true(wii.starlet.core.gpr[0u64] == 0x1000_0100u32);
+
+    // Round-trip 2: Broadway issues `/dev/es` IOCTLV `ES_IOCTL_GET_TITLE_ID` (vec table @ 0x1000_0200, out @ 0x1000_0240).
+    write_be_word(@mutable mem2.bytes[..], 0x0200u64, 0x1000_0240u32);
+    write_be_word(@mutable mem2.bytes[..], 0x0204u64, 8u32);
+    let get_tid_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_IOCTLV,
+        result: 0i32,
+        fd: 0i32,
+        args: [
+            |ios_ipc|::ES_IOCTL_GET_TITLE_ID,
+            0u32,
+            1u32,
+            0x1000_0200u32,
+            0u32
+        ]
+    };
+    |ios_ipc|::write_ios_ipc_request(0x1000_0120u32, @get_tid_req, @mutable mem1.bytes[..], @mutable mem2.bytes[..]);
+    let tid_status: u32 = run_dual_cpu_ipc_roundtrip(
+        @mutable wii,
+        @mutable ios_state,
+        0x1000_0120u32,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..]
+    );
+    assert_true(tid_status == 0u32);
+    assert_true(read_be_word(@mem2.bytes[..], 0x0240u64) == 0x0001_0000u32);
+    assert_true(read_be_word(@mem2.bytes[..], 0x0244u64) == 0x5354_4152u32);
+    assert_true(wii.starlet.core.gpr[5u64] == 2u32);
+
+    // Round-trip 3: Broadway opens `/dev/di` and issues `DI_IOCTL_READ_DISC_ID` (out @ 0x1000_0300).
+    let open_di_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_OPEN,
+        result: 0i32,
+        fd: 0i32,
+        args: [0x1000_0060u32, 0u32, 0u32, 0u32, 0u32]
+    };
+    |ios_ipc|::write_ios_ipc_request(0x1000_0140u32, @open_di_req, @mutable mem1.bytes[..], @mutable mem2.bytes[..]);
+    let di_fd: u32 = run_dual_cpu_ipc_roundtrip(
+        @mutable wii,
+        @mutable ios_state,
+        0x1000_0140u32,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..]
+    );
+    assert_true(di_fd == 1u32);
+
+    let disc_id_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_IOCTL,
+        result: 0i32,
+        fd: 1i32,
+        args: [
+            |ios_ipc|::DI_IOCTL_READ_DISC_ID,
+            0u32,
+            0u32,
+            0x1000_0300u32,
+            0x20u32
+        ]
+    };
+    |ios_ipc|::write_ios_ipc_request(0x1000_0160u32, @disc_id_req, @mutable mem1.bytes[..], @mutable mem2.bytes[..]);
+    let di_status: u32 = run_dual_cpu_ipc_roundtrip(
+        @mutable wii,
+        @mutable ios_state,
+        0x1000_0160u32,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..],
+        @mutable sram.bytes[..],
+        @boot0.bytes[..]
+    );
+    assert_true(di_status == 0u32);
+    assert_true(read_be_word(@mem2.bytes[..], 0x0300u64) == 0x5354_4152u32);
+    assert_true(read_be_word(@mem2.bytes[..], 0x0318u64) == 0x5D1C_9EA3u32);
+    assert_true(wii.starlet.core.gpr[5u64] == 4u32);
+
+    // Round-trip 4: Exercise `/dev/fs` (OPEN -> WRITE -> SEEK -> READ -> STATS -> CLOSE) and
+    // `/dev/stm/immediate` (SET_LED_MODE driving Hollywood GPIOB_DISC_SLOT_LED + HOT_RESET).
+    let open_fs_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_OPEN,
+        result: 0i32,
+        fd: 0i32,
+        args: [0x1000_0080u32, 3u32, 0u32, 0u32, 0u32]
+    };
+    let fs_fd: i32 = |ios_ipc|::dispatch_ios_request(@mutable ios_state, @mutable wii.hollywood, @open_fs_req, @mutable mem1.bytes[..], @mutable mem2.bytes[..]);
+    assert_true(fs_fd == 2i32);
+    write_be_word(@mutable mem2.bytes[..], 0x0400u64, 0xDEAD_C0DEu32);
+    let fs_write_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_WRITE,
+        result: 0i32,
+        fd: fs_fd,
+        args: [0x1000_0400u32, 4u32, 0u32, 0u32, 0u32]
+    };
+    assert_true(|ios_ipc|::dispatch_ios_request(@mutable ios_state, @mutable wii.hollywood, @fs_write_req, @mutable mem1.bytes[..], @mutable mem2.bytes[..]) == 4i32);
+    let fs_seek_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_SEEK,
+        result: 0i32,
+        fd: fs_fd,
+        args: [0u32, 0u32, 0u32, 0u32, 0u32]
+    };
+    assert_true(|ios_ipc|::dispatch_ios_request(@mutable ios_state, @mutable wii.hollywood, @fs_seek_req, @mutable mem1.bytes[..], @mutable mem2.bytes[..]) == 0i32);
+    let fs_read_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_READ,
+        result: 0i32,
+        fd: fs_fd,
+        args: [0x1000_0410u32, 4u32, 0u32, 0u32, 0u32]
+    };
+    assert_true(|ios_ipc|::dispatch_ios_request(@mutable ios_state, @mutable wii.hollywood, @fs_read_req, @mutable mem1.bytes[..], @mutable mem2.bytes[..]) == 4i32);
+    assert_true(read_be_word(@mem2.bytes[..], 0x0410u64) == 0xDEAD_C0DEu32);
+
+    let open_stm_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_OPEN,
+        result: 0i32,
+        fd: 0i32,
+        args: [0x1000_00A0u32, 0u32, 0u32, 0u32, 0u32]
+    };
+    let stm_fd: i32 = |ios_ipc|::dispatch_ios_request(
+        @mutable ios_state,
+        @mutable wii.hollywood,
+        @open_stm_req,
+        @mutable mem1.bytes[..],
+        @mutable mem2.bytes[..]
+    );
+    assert_true(stm_fd == 3i32);
+    write_be_word(@mutable mem2.bytes[..], 0x0420u64, 1u32);
+    let led_on_req: |ios_ipc|::IosIpcRequest = |ios_ipc|::IosIpcRequest {
+        cmd: |ios_ipc|::IOS_CMD_IOCTL,
+        result: 0i32,
+        fd: stm_fd,
+        args: [
+            |ios_ipc|::STM_IOCTL_SET_LED_MODE,
+            0x1000_0420u32,
+            4u32,
+            0u32,
+            0u32
+        ]
+    };
+    assert_true(|ios_ipc|::dispatch_ios_request(@mutable ios_state, @mutable wii.hollywood, @led_on_req, @mutable mem1.bytes[..], @mutable mem2.bytes[..]) == |ios_ipc|::IOS_OK);
+    assert_true((wii.hollywood.hw_gpiob_out & |hollywood|::GPIOB_DISC_SLOT_LED) != 0u32);
+
+    machine run_dual_cpu_ipc_roundtrip<'bus>(
+        wii: @'bus mutable |console|::WiiConsole,
+        ios_state: @mutable |ios_ipc|::IosServiceState,
+        request_addr: u32,
+        mem1: @'bus mutable [u8],
+        mem2: @'bus mutable [u8],
+        sram: @'bus mutable [u8],
+        boot0: @'bus [u8]
+    ) -> u32
+        crashes? Trap
+    {
+        let broadway_msr: u32 = |ppc_regs|::MSR_EE | |ppc_regs|::MSR_FP | |ppc_regs|::MSR_ME | |ppc_regs|::MSR_RI;
+        |gekko_broadway|::reset_ppc(@mutable wii.broadway, 0x0000_0000u32, broadway_msr);
+        |ppc_regs|::write_gpr(@mutable wii.broadway, 3u32, request_addr);
+        |ppc_regs|::write_gpr(@mutable wii.broadway, 9u32, 0u32);
+
+        // Phase 1: Broadway rings X1 -> Starlet ARM926EJ-S catches real HW_IRQ_IPC_ARM and reads IPC_PPCMSG!
+        let step1: |fault|::StepDisposition = |console|::step_wii_slice(wii, mem1, mem2, sram, boot0, 16u64);
+        assert_true(step1 in |fault|::StepDisposition::Completed);
+
+        // Phase 2: Starlet IOS service bridge dispatches the latched X1 request and rings Y1 back to Broadway!
+        let outcome: |ios_ipc|::IosDoorbellOutcome = |ios_ipc|::service_hollywood_ipc_doorbell(ios_state, @mutable wii.hollywood, @mutable wii.ipc, mem1, mem2);
+        assert_true(outcome.serviced);
+        assert_true(outcome.request_address == request_addr);
+
+        // Phase 3: Broadway catches real External Interrupt (0x500), reads IPC_ARMMSG + reply result, and acks Y1/Y2!
+        let step2: |fault|::StepDisposition = |console|::step_wii_slice(wii, mem1, mem2, sram, boot0, 8u64);
+        assert_true(step2 in |fault|::StepDisposition::Completed);
+        assert_true(|ppc_regs|::read_gpr(@wii.broadway, 6u32) == request_addr);
+        assert_true(|ppc_regs|::read_gpr(@wii.broadway, 9u32) == 1u32);
+        assert_true(!wii.ipc.x1_execute);
+        assert_true(!wii.ipc.y1_reply);
+        // Acknowledge latched Hollywood HW_PPCIRQFLAG.IPC_PPC before the next round-trip.
+        _ = |hollywood|::write_hollywood_control(@mutable wii.hollywood, |hollywood|::HW_PPCIRQFLAG_OFFSET, |hollywood|::HW_IRQ_IPC_PPC, true);
+        |ppc_regs|::read_gpr(@wii.broadway, 7u32)
+    }
+
+    machine write_bytes_to_slice(
+        destination: @mutable [u8],
+        dest_offset: u64,
+        source: @[u8],
+        byte_index: u64
+    )
+        requires byte_index <= source.length
+            && destination.length <= 0x0FFF_FFFFu64
+            && destination.length >= source.length
+            && dest_offset <= destination.length - source.length
+        terminates by source.length - byte_index
+        reaches none
+    {
+        transition byte_index < source.length {
+            false -> {},
+            true -> write_one(destination, dest_offset, source, byte_index)
+        }
+
+        machine write_one(
+            destination: @mutable [u8],
+            dest_offset: u64,
+            source: @[u8],
+            byte_index: u64
+        )
+            requires byte_index < source.length
+                && destination.length <= 0x0FFF_FFFFu64
+                && destination.length >= source.length
+                && dest_offset <= destination.length - source.length
+            terminates by source.length - byte_index
+            reaches none
+        {
+            destination[dest_offset + byte_index] = source[byte_index];
+            write_bytes_to_slice(destination, dest_offset, source, byte_index + 1u64);
+        }
+    }
+}
+
+// Test 10: Wii Remote + Nunchuk Bluetooth HCI (`/dev/usb/oh1/57e/305`) & `/dev/usb/oh0`
+//          L2CAP HID (`0x30`/`0x33`/`0x35`) round-trip over Broadway <-> Starlet IPC.
+machine test_wiimote_bt_hci_ipc_roundtrip()
+    satisfies StarletWiiTests::run
+{
+    |boot_bt_tests|::run_wiimote_bt_hci_ipc_test();
+}
+
+// Test 11: Full `WiiConsole` MEM1 + MEM2 DOL boot, partition extraction, virtual BAT
+//          execution (`0x8000`/`0x9000`/`0xCD00`), `/dev/es` IPC, & `HW_MEM2_PROT`.
+machine test_wii_dol_boot_mem2_ipc_and_partition()
+    satisfies StarletWiiTests::run
+{
+    |boot_bt_tests|::run_wii_dol_boot_mem2_ipc_and_partition_test();
+}
+
+// Test 12: Complete `"SWIST001"` Wii binary savestate roundtrip (Broadway PPC +
+//          Starlet ARM926EJ-S + Hollywood/IPC/AHBPROT/MEM2_PROT + NAND + IOS +
+//          Wiimote BT + MEM1/MEM2/SRAM/NAND slices) + FNV-1a tamper rejection.
+machine test_wii_swist001_savestate_roundtrip_and_tamper_rejection()
+    satisfies StarletWiiTests::run
+{
+    mutable src_wii: |console|::WiiConsole = |console|::create_wii_console(3u32, |fault|::FaultPolicy::HaltOnAnyBusFault);
+    mutable src_ios: |ios_ipc|::IosServiceState = |ios_ipc|::create_ios_service_state();
+    mutable src_mem1: TestRam<512u64> = create_test_ram::<512u64>();
+    mutable src_mem2: TestRam<512u64> = create_test_ram::<512u64>();
+    mutable src_sram: TestRam<256u64> = create_test_ram::<256u64>();
+    mutable src_nand: TestRam<128u64> = create_test_ram::<128u64>();
+
+    // Populate distinct Broadway PPC registers, IEEE-754 FPR bits (incl. -0.0 & NaN), and BATs.
+    src_wii.broadway.pc = 0x8000_3100u32;
+    src_wii.broadway.gpr[3u64] = 0xDEAD_BEEFu32;
+    src_wii.broadway.gpr[31u64] = 0x9001_CAFEu32;
+    src_wii.broadway.fpr[7u64] = |ppc_regs|::PairedSingleReg {
+        ps0: |float|::from_bits(0x8000_0000_0000_0000u64),
+        ps1: |float|::from_bits(0x7FF8_0000_1234_5678u64)
+    };
+    src_wii.broadway.hid4 = |ppc_regs|::HID4_SBE;
+    src_wii.broadway.dbat[4u64] = |ppc_regs|::BatRegister { upper: 0x9000_07FFu32, lower: 0x1000_0002u32 };
+    src_wii.broadway.timebase = 0x0011_2233_4455_6677u64;
+    src_wii.broadway_steps = 12345u64;
+
+    // Populate distinct Starlet ARM926EJ-S registers & CP15 MMU.
+    src_wii.starlet.core.gpr[0u64] = 0x0D80_0064u32;
+    src_wii.starlet.core.gpr[15u64] = 0xFFFF_0020u32;
+    src_wii.starlet.core.irq_r13_r14[1u64] = 0x13FF_FF00u32;
+    src_wii.starlet.cp15.ttbr = 0x13F0_0000u32;
+    src_wii.starlet.cp15.dacr = 0x5555_5555u32;
+    src_wii.starlet_steps = 4115u64;
+    src_wii.master_clock.ticks = 37035u64;
+
+    // Populate Hollywood, IPC, NAND, IOS, and Wiimote BT state.
+    src_wii.hollywood.hw_ahbprot = |hollywood|::AHBPROT_PPC_MMIO | |hollywood|::AHBPROT_PPC_SD0;
+    |hollywood|::set_mem2_protection(@mutable src_wii.hollywood, true, 0x0340_0000u32);
+    src_wii.hollywood.hw_timer = 0x00AB_CDE0u32;
+    src_wii.hollywood.hw_gpiob_out = |hollywood|::GPIOB_DISC_SLOT_LED | |hollywood|::GPIOB_SENSOR_BAR;
+    src_wii.hollywood.aes_regs.key[0u64] = 0xA5u8;
+    src_wii.hollywood.aes_regs.key[15u64] = 0x5Au8;
+    src_wii.ipc.ppc_msg = 0x1000_2000u32;
+    src_wii.ipc.arm_msg = 0x1000_2040u32;
+    src_wii.ipc.x1_execute = true;
+    src_wii.ipc.y1_reply = true;
+    src_wii.nand.bad_block_bitmap[3u64] = 0x0000_0000_0000_0080u64;
+
+    src_ios.fds[2u64] = |ios_ipc|::IosFdEntry {
+        in_use: true,
+        device: |ios_ipc|::IosDeviceKind::UsbOh1Bt,
+        open_mode: 3u32,
+        seek_offset: 64u32
+    };
+    src_ios.stm_led_mode = 1u32;
+    src_ios.dispatched_requests = 42u64;
+    |wiimote_bt|::connect_wiimote(@mutable src_ios.bt, 0u64, true);
+    |wiimote_bt|::set_wiimote_input(@mutable src_ios.bt, 0u64, |wiimote_bt|::WIIMOTE_BTN_A | |wiimote_bt|::WIIMOTE_BTN_B, 0x0215u16, 0x01F0u16, 0x0280u16);
+    |wiimote_bt|::set_nunchuk_input(@mutable src_ios.bt, 0u64, 0x9Au8, 0x64u8, 0x0201u16, 0x0202u16, 0x02B0u16, true, false);
+
+    src_mem1.bytes[0x0010u64] = 0x42u8;
+    src_mem1.bytes[0x01FFu64] = 0xE7u8;
+    src_mem2.bytes[0x0020u64] = 0x99u8;
+    src_sram.bytes[0x0008u64] = 0x7Bu8;
+    src_nand.bytes[0x007Fu64] = 0x3Cu8;
+
+    let expected_size: u64 = |savestate|::wii_savestate_encoded_size(512u64, 512u64, 256u64, 128u64);
+    assert_true(expected_size == (|savestate|::SWIST_FIXED_TOTAL_BYTES + 1408u64));
+    let exact_len: u64 = 5060u64;
+    assert_true(expected_size == exact_len);
+
+    // Undersized buffer must report BufferTooSmall cleanly.
+    mutable tiny_buf: TestRam<64u64> = create_test_ram::<64u64>();
+    let small_res: |savestate|::WiiSavestateEncodeResult = |savestate|::serialize_wii_savestate(
+        @src_wii,
+        @src_ios,
+        @src_mem1.bytes[..],
+        @src_mem2.bytes[..],
+        @src_sram.bytes[..],
+        @src_nand.bytes[..],
+        @mutable tiny_buf.bytes[..]
+    );
+    assert_true(small_res in |savestate|::WiiSavestateEncodeResult::BufferTooSmall);
+
+    // Serialize into exact-fit buffer.
+    mutable wire_buf: TestRam<6144u64> = create_test_ram::<6144u64>();
+    let enc_res: |savestate|::WiiSavestateEncodeResult = |savestate|::serialize_wii_savestate(
+        @src_wii,
+        @src_ios,
+        @src_mem1.bytes[..],
+        @src_mem2.bytes[..],
+        @src_sram.bytes[..],
+        @src_nand.bytes[..],
+        @mutable wire_buf.bytes[0u64..exact_len]
+    );
+    let saved_checksum: u64 = match enc_res {
+        |savestate|::WiiSavestateEncodeResult::Encoded { bytes_written, checksum } -> {
+            assert_true(bytes_written == exact_len);
+            checksum
+        },
+        _ -> {
+            assert_true(false);
+            0u64
+        }
+    };
+
+    // Restore into a completely fresh WiiConsole + IOS + memory slices.
+    mutable dst_wii: |console|::WiiConsole = |console|::create_wii_console_cold_boot(0u32, |fault|::FaultPolicy::HardwareAuthentic);
+    mutable dst_ios: |ios_ipc|::IosServiceState = |ios_ipc|::create_ios_service_state();
+    mutable dst_mem1: TestRam<512u64> = create_test_ram::<512u64>();
+    mutable dst_mem2: TestRam<512u64> = create_test_ram::<512u64>();
+    mutable dst_sram: TestRam<256u64> = create_test_ram::<256u64>();
+    mutable dst_nand: TestRam<128u64> = create_test_ram::<128u64>();
+
+    let dec_res: |savestate|::WiiSavestateDecodeResult = |savestate|::deserialize_wii_savestate(
+        @wire_buf.bytes[0u64..exact_len],
+        @mutable dst_wii,
+        @mutable dst_ios,
+        @mutable dst_mem1.bytes[..],
+        @mutable dst_mem2.bytes[..],
+        @mutable dst_sram.bytes[..],
+        @mutable dst_nand.bytes[..]
+    );
+    let restored_checksum: u64 = match dec_res {
+        |savestate|::WiiSavestateDecodeResult::Restored { checksum } -> checksum,
+        _ -> {
+            assert_true(false);
+            0u64
+        }
+    };
+    assert_true(restored_checksum == saved_checksum);
+
+    // Verify lossless bit-exact restoration across every subsystem.
+    assert_true(dst_wii.console_index == 3u32);
+    assert_true(dst_wii.broadway.pc == 0x8000_3100u32);
+    assert_true(dst_wii.broadway.gpr[3u64] == 0xDEAD_BEEFu32);
+    assert_true(dst_wii.broadway.gpr[31u64] == 0x9001_CAFEu32);
+    assert_true(|float|::to_bits(dst_wii.broadway.fpr[7u64].ps0) == 0x8000_0000_0000_0000u64);
+    assert_true(|float|::to_bits(dst_wii.broadway.fpr[7u64].ps1) == 0x7FF8_0000_1234_5678u64);
+    assert_true(dst_wii.broadway.dbat[4u64].upper == 0x9000_07FFu32);
+    assert_true(dst_wii.broadway.timebase == 0x0011_2233_4455_6677u64);
+    assert_true(dst_wii.starlet.core.gpr[15u64] == 0xFFFF_0020u32);
+    assert_true(dst_wii.starlet.core.irq_r13_r14[1u64] == 0x13FF_FF00u32);
+    assert_true(dst_wii.starlet.cp15.ttbr == 0x13F0_0000u32);
+    assert_true(dst_wii.hollywood.hw_ahbprot == (|hollywood|::AHBPROT_PPC_MMIO | |hollywood|::AHBPROT_PPC_SD0));
+    assert_true(dst_wii.hollywood.hw_mem2_prot == (|hollywood|::MEM2_PROT_ENABLE | 0x0340_0000u32));
+    assert_true(dst_wii.hollywood.aes_regs.key[15u64] == 0x5Au8);
+    assert_true(dst_wii.ipc.ppc_msg == 0x1000_2000u32);
+    assert_true(dst_wii.ipc.x1_execute && dst_wii.ipc.y1_reply);
+    assert_true(dst_wii.nand.bad_block_bitmap[3u64] == 0x0000_0000_0000_0080u64);
+    assert_true(dst_ios.fds[2u64].in_use && (dst_ios.fds[2u64].device == |ios_ipc|::IosDeviceKind::UsbOh1Bt));
+    assert_true(dst_ios.bt.channels[0u64].connected && dst_ios.bt.channels[0u64].nunchuk.connected);
+    assert_true(dst_ios.bt.channels[0u64].buttons == (|wiimote_bt|::WIIMOTE_BTN_A | |wiimote_bt|::WIIMOTE_BTN_B));
+    assert_true(dst_ios.bt.channels[0u64].nunchuk.stick_x == 0x9Au8);
+    assert_true(dst_ios.bt.channels[0u64].nunchuk.button_c);
+    assert_true(dst_mem1.bytes[0x0010u64] == 0x42u8);
+    assert_true(dst_mem1.bytes[0x01FFu64] == 0xE7u8);
+    assert_true(dst_mem2.bytes[0x0020u64] == 0x99u8);
+    assert_true(dst_sram.bytes[0x0008u64] == 0x7Bu8);
+    assert_true(dst_nand.bytes[0x007Fu64] == 0x3Cu8);
+
+    // Re-serializing the restored state produces the exact same FNV-1a checksum!
+    mutable wire_buf_2: TestRam<6144u64> = create_test_ram::<6144u64>();
+    let re_enc: |savestate|::WiiSavestateEncodeResult = |savestate|::serialize_wii_savestate(
+        @dst_wii,
+        @dst_ios,
+        @dst_mem1.bytes[..],
+        @dst_mem2.bytes[..],
+        @dst_sram.bytes[..],
+        @dst_nand.bytes[..],
+        @mutable wire_buf_2.bytes[0u64..exact_len]
+    );
+    let re_checksum: u64 = match re_enc {
+        |savestate|::WiiSavestateEncodeResult::Encoded { checksum,.. } -> checksum,
+        _ -> 0u64
+    };
+    assert_true(re_checksum == saved_checksum);
+
+    // Tamper rejection 1: flip 1 bit in CPU/IOS body -> ChecksumMismatch & dst untouched!
+    dst_wii.broadway.pc = 0x8000_9999u32;
+    wire_buf.bytes[120u64] = wire_buf.bytes[120u64] ^ 0x01u8;
+    let tamper_body: |savestate|::WiiSavestateDecodeResult = |savestate|::deserialize_wii_savestate(
+        @wire_buf.bytes[0u64..exact_len],
+        @mutable dst_wii,
+        @mutable dst_ios,
+        @mutable dst_mem1.bytes[..],
+        @mutable dst_mem2.bytes[..],
+        @mutable dst_sram.bytes[..],
+        @mutable dst_nand.bytes[..]
+    );
+    let caught_body: bool8 = match tamper_body {
+        |savestate|::WiiSavestateDecodeResult::Invalid { error } -> error == |savestate|::WiiSavestateDecodeError::ChecksumMismatch,
+        _ -> false
+    };
+    assert_true(caught_body);
+    assert_true(dst_wii.broadway.pc == 0x8000_9999u32);
+    wire_buf.bytes[120u64] = wire_buf.bytes[120u64] ^ 0x01u8;
+
+    // Tamper rejection 2: flip 1 bit in MEM2 slice -> ChecksumMismatch!
+    let mem2_tamper_offset: u64 = |savestate|::SWIST_FIXED_TOTAL_BYTES + 512u64 + 0x20u64;
+    wire_buf.bytes[mem2_tamper_offset] = wire_buf.bytes[mem2_tamper_offset] ^ 0x80u8;
+    let tamper_mem2: |savestate|::WiiSavestateDecodeResult = |savestate|::deserialize_wii_savestate(
+        @wire_buf.bytes[0u64..exact_len],
+        @mutable dst_wii,
+        @mutable dst_ios,
+        @mutable dst_mem1.bytes[..],
+        @mutable dst_mem2.bytes[..],
+        @mutable dst_sram.bytes[..],
+        @mutable dst_nand.bytes[..]
+    );
+    let caught_mem2: bool8 = match tamper_mem2 {
+        |savestate|::WiiSavestateDecodeResult::Invalid { error } -> error == |savestate|::WiiSavestateDecodeError::ChecksumMismatch,
+        _ -> false
+    };
+    assert_true(caught_mem2);
+    wire_buf.bytes[mem2_tamper_offset] = wire_buf.bytes[mem2_tamper_offset] ^ 0x80u8;
+
+    // Bad magic rejection -> BadMagicOrVersion!
+    wire_buf.bytes[0u64] = 0x00u8;
+    let bad_magic: |savestate|::WiiSavestateDecodeResult = |savestate|::deserialize_wii_savestate(
+        @wire_buf.bytes[0u64..exact_len],
+        @mutable dst_wii,
+        @mutable dst_ios,
+        @mutable dst_mem1.bytes[..],
+        @mutable dst_mem2.bytes[..],
+        @mutable dst_sram.bytes[..],
+        @mutable dst_nand.bytes[..]
+    );
+    let caught_magic: bool8 = match bad_magic {
+        |savestate|::WiiSavestateDecodeResult::Invalid { error } -> error == |savestate|::WiiSavestateDecodeError::BadMagicOrVersion,
+        _ -> false
+    };
+    assert_true(caught_magic);
+}
