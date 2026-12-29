@@ -39,13 +39,14 @@ At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 
 
 ## Guest-programmed scanout
 
-Use binary stdout redirection, for example in PowerShell 7.4 or later. The first four commands use built-in guests. The fifth accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
+Use binary stdout redirection, for example in PowerShell 7.4 or later. The first five commands use built-in guests. The sixth accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
 
 ~~~powershell
 build/xbox-probe/omega-program.exe --bars 400000 > build/xbox-bars.ppm
 build/xbox-probe/omega-program.exe --blit 642317 > build/xbox-blit.ppm
 build/xbox-probe/omega-program.exe --clear 561307 > build/xbox-clear.ppm
 build/xbox-probe/omega-program.exe --triangle 614473 > build/xbox-triangle.ppm
+build/xbox-probe/omega-program.exe --arrays 614492 > build/xbox-arrays.ppm
 build/xbox-probe/omega-program.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
 ~~~
 
@@ -59,7 +60,9 @@ The [clear guest](clear_guest.omg) programs a 640×480 display with 64 padding b
 
 The [triangle guest](triangle_guest.omg) reuses the background clear, sends a red apex and green and blue base vertices through [NV097 immediate methods](../../consoles/xbox/README.md#nv097-immediate-triangles), then polls for 21 completed methods. The GPU writes every framebuffer pixel. The test assumes screen-space positions and direct diffuse output. It does not execute shaders. The host checks all 307,200 scanout values using the triangle’s horizontal spans and color gradients. The guest halts after 614,473 steps. One fewer step returns 16 and emits no image. An 8×4 regression restores during the third row and checks shared state, edge samples, raw alpha, row padding and timing.
 
-All five commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
+The [array guest](array_guest.omg) uses [NV097 DRAW_ARRAYS](../../consoles/xbox/README.md#nv097-vertex-arrays) to fill the frame with two triangles. It starts at index 1 and fetches six records with 12-byte stride, taking XY from DMA A and BGRA from DMA B. Only rasterization writes framebuffer pixels. The host checks the mirrored gradient using distances along each screen axis. Red falls with the larger distance, blue rises with the smaller and green tracks their absolute difference. The guest halts at 614,492 steps. At 614,491 it returns 16 without an image. An 8×4 test restores during triangle one, splits execution across the next fetch and also changes a pending vertex to verify a live RAM read.
+
+All six commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
 
 ### Controller S to NV097 replay
 
