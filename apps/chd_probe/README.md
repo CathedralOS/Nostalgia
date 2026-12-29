@@ -53,7 +53,7 @@ PIOREAD_STREAM_EX also uses the window and may request only part of a sector. Th
 
 Use an explicit instruction limit followed by `--kernel-rom <ROM0>` to run the same services with a local 4 MiB PS2 boot ROM. The probe opens the file read-only and extracts the raw KERNEL module using its ROMDIR. A missing or malformed module fails the load. The reported byte count excludes alignment padding. The probe never loads the module from the network or writes it out.
 
-This is still direct ELF entry. The board copies kernel data to low EE RAM and mirrors SetSyscall into a recognized table. The CPU does not execute the firmware reset path, initialize other kernel variables or start the IOP. The first MiB must be free of ELF segments. Keep ROMs and reports local.
+This is still direct ELF entry. The board copies kernel data to low EE RAM and mirrors SetSyscall into a recognized table. With a recognized table the board zeroes reserved data up to the first patch page and can execute the supplied [SIF register routines](../../consoles/ps2/README.md#sif-register-routines-in-a-supplied-kernel). The CPU skips the firmware reset path and leaves the IOP idle. A bus fault inside a routine identifies the unresolved hardware access. The first MiB must be free of ELF segments. Keep ROMs and reports local.
 
 ## Verification
 
