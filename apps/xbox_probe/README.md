@@ -42,6 +42,8 @@ build/xbox-probe/omega-program.exe --reset 'path/to/flash.bin' 'path/to/boot.bin
 
 The reset mode opens just these two files for reading. The board expects a 256, 512 or 1024 KiB flash followed by a 512-byte boot ROM. Size checks cannot verify the contents. The interpreter starts at the [reset mapping](../../consoles/xbox/README.md) with 64 MiB of fresh zeroed guest RAM. It has a fixed budget of 100,000 instruction steps and stops on the first CPU exit. The output reports the retired count and stop reason. For PCI configuration data exits, the report also identifies the selected bus, device, function and byte offset, including the port lane. Numbers are decimal.
 
+For reset and direct guest runs, a bus fault on an unmapped NV2A data transfer through a live BAR0 adds `nv2a=load` or `nv2a=store`, `bar0_offset` and `width` in bytes. Only a store includes the width-limited CPU operand in `value`. Instruction fetches, disabled or unforwarded windows, BAR sizing probes and unrelated memory faults retain the ordinary address report. The diagnostic never completes a transfer.
+
 This path ignores disks and does not attach a host port device. A successful exit means the probe generated a report. No firmware, hard drive or game files are part of this application.
 
 ## XISO output
