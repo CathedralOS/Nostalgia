@@ -101,6 +101,18 @@ The [probe](../boards/cost.omg) copies pre-field state outside each measured spa
 
 World shows substantial composition work with pixels connected. Headless throughput still pays for audio, bus traffic and timing. A 20-thread target of 7,680 fps allows only 2.60 ms of worker time per board under ideal scheduling. Mean World barrier time was 17.05 ms against 16.67 ms, with p99 almost twice the budget. The fixed-work results below show the gains from direct decoding and batching CPU reads between observable timing edges. Star Fox also pays for GSU execution and synchronization. Its 20.46 ms mean barrier already exceeds budget before display upload, even with no cable simulation. Removing the receiver or changing the GPU alone cannot recover that time.
 
+### Complete eight-pixel background rows
+
+The indexed compositor now handles full rows with fixed byte positions and reverses a flipped row once. Partial rows still sample each dot separately. A scroll test compares all eight outputs against individual samples in both directions at two, four and eight bits per pixel. It includes a priority conflict and a transparent pixel over a previous layer.
+
+For the Windows comparison, A was `f73f838`, B the row change, both built with Omega dc282c6. Pin one process to logical CPU 6. Run Super Mario World using the following command, replacing 2960 with 1250 for the shorter cases.
+
+~~~sh
+build/snes/fleet/omega-program 1 2960 1 1 --render 1 tests/snes/island.sgc world.zip
+~~~
+
+The order was ABBA at 1250, BAAB at 2960, ABBA at 2960 and BAAB at 1250. Each build executed 16,840 fields. All paired slot observations matched. Summed process CPU time fell from 28.594 s to 28.016 s (2.02%). The fleet's elapsed timers summed to 30.336 s and 29.332 s. Other jobs were active on the host. This measures a single rendered workload, including startup, and makes no headless or sustained real-time claim.
+
 ### Indexed background row comparison
 
 An active Super Mario World field at line 112 had BGMODE 01, TM/TS 15/02 and TMW/TSW 15/02. The [row compositor](../../../consoles/snes/core/raster/indexed.omg) checks whether a window can mask any dots before taking the indexed path. Merely checking for unset screen mask bits missed this workload.
