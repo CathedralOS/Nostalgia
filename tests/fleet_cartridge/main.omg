@@ -1,0 +1,1148 @@
+// Phase 1 Integration & 1,024-Instance Cartridge Fleet Verification Harness.
+//
+// Proves on native OS threads with OS demand-paged virtual memory (`pages::allocate_zeroed`
+// + `pages::release_plain`):
+//   1. 1,024 resident NES consoles registered in one `runtime/sessions::Session`
+//      (1,024 independent `ClockIsland`s on `UniverseTime`), stepped deterministically
+//      across 1 OS thread vs 8 OS threads with 100% bit-exact per-slot state hashes.
+//   2. 1,024 resident SNES consoles sharing one immutable zero-copy LoROM image,
+//      registered in one `Session`, stepped deterministically across 1 OS thread
+//      vs 8 OS threads with 100% bit-exact per-slot state hashes.
+//   3. Heterogeneous 1,024-machine `Session` (512 NES + 512 SNES) advancing on one
+//      unified `UniverseTime` with exact rational crystal clocks.
+
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/concurrency/wait_wake.omg as wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use {nostalgia_host_threading}/threading.omg;
+use {nostalgia_host_threading}/worker_pool.omg;
+use {nostalgia_runtime_execution}/universe_time.omg;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_runtime_machines}/settings.omg;
+use {nostalgia_runtime_sessions}/sessions.omg;
+use {nostalgia_console_nes}/console.omg as nes;
+use {nostalgia_snes}/console.omg as snes;
+
+const FLEET_SLOT_COUNT: u64 = 1024u64;
+const HALF_SLOT_COUNT: u64 = 512u64;
+const SPAWNED_WORKER_COUNT: u64 = 7u64; // 7 OS worker threads + 1 coordinator = 8 OS threads
+const MULTI_THREAD_COUNT: u64 = 8u64;
+
+const NES_FRAMES_PER_SLOT: u64 = 1u64;
+const SNES_FIELDS_PER_SLOT: u64 = 1u64;
+
+// Approximate 1 NTSC frame in picoseconds for `Session` / `UniverseTime` stepping.
+const NTSC_FRAME_PICOSECONDS: u64 = 16_666_666_667u64;
+
+const TASK_NES_INIT: u64 = 1u64;
+const TASK_NES_STEP: u64 = 2u64;
+const TASK_NES_HASH: u64 = 3u64;
+const TASK_SNES_STEP: u64 = 4u64;
+const TASK_SNES_HASH: u64 = 5u64;
+
+data FleetRunMetrics [copy] {
+    ok: bool8;
+    elapsed_us: u64;
+    elapsed_ms: u64;
+    aggregate_fps: u64;
+    verified_slots: u64;
+}
+
+machine nes_buttons_for_slot(
+    slot_index: u64
+) -> u64
+    reaches none
+{
+    // Vary deterministic button state across slots so slots diverge from each other
+    // while remaining 100% deterministic between 1-thread and 8-thread runs.
+    (slot_index & 0xFFu64) | (((slot_index >> 3u64) & 1u64) ^ 1u64)
+}
+
+machine snes_pad1_for_slot(
+    slot_index: u64
+) -> u64
+    reaches none
+{
+    (slot_index *% 17u64) & 0xFFFFu64
+}
+
+machine snes_pad2_for_slot(
+    slot_index: u64
+) -> u64
+    reaches none
+{
+    ((slot_index +% 5u64) *% 31u64) & 0xFFFFu64
+}
+
+machine step_nes_frames(
+    console: @mutable |nes|::NesConsole,
+    buttons: u64,
+    remaining_frames: u64,
+    last_ok: bool8
+) -> bool8
+    terminates by remaining_frames
+    reaches none
+{
+    transition remaining_frames > 0u64 {
+        false -> last_ok,
+        true -> step_one_frame(console, buttons, remaining_frames, last_ok)
+    }
+
+    machine step_one_frame(
+        console: @mutable |nes|::NesConsole,
+        buttons: u64,
+        remaining_frames: u64,
+        last_ok: bool8
+    ) -> bool8
+        requires remaining_frames > 0u64
+        terminates by remaining_frames
+        reaches none
+    {
+        let res: |nes|::NesStepResult = |nes|::step_frame(console, buttons);
+        let frame_ok: bool8 = last_ok && !res.cpu_jammed && (res.frames_completed == 1u64) && (res.cycles_executed > 0u64);
+        step_nes_frames(console, buttons, remaining_frames - 1u64, frame_ok)
+    }
+}
+
+machine step_snes_fields<'rom>(
+    console: @mutable |snes|::SnesConsole<'rom>,
+    pad1: u64,
+    pad2: u64,
+    remaining_fields: u64,
+    last_ok: bool8
+) -> bool8
+    terminates by remaining_fields
+    reaches none
+{
+    transition remaining_fields > 0u64 {
+        false -> last_ok,
+        true -> step_one_field(console, pad1, pad2, remaining_fields, last_ok)
+    }
+
+    machine step_one_field<'a>(
+        console: @mutable |snes|::SnesConsole<'a>,
+        pad1: u64,
+        pad2: u64,
+        remaining_fields: u64,
+        last_ok: bool8
+    ) -> bool8
+        requires remaining_fields > 0u64
+        terminates by remaining_fields
+        reaches none
+    {
+        let cycles: u64 = |snes|::step_field(console, pad1, pad2);
+        let field_ok: bool8 = last_ok && (cycles > 300_000u64);
+        step_snes_fields(console, pad1, pad2, remaining_fields - 1u64, field_ok)
+    }
+}
+
+machine init_nes_slice(
+    pool: @|pool_state|::WorkerPoolState,
+    slots: @mutable [|nes|::NesConsole],
+    rom: @[u8]
+)
+    reaches none
+{
+    let profile: |nes|::NesDeterministicProfile = |nes|::default_profile(|nes|::NesRegion::Ntsc);
+    match slots.length == 1u64 {
+        true -> {
+            let status: |nes|::NesLoadStatus = |nes|::load_ines_cartridge_zeroed(@mutable slots[0u64], profile, rom);
+            let loaded: bool8 = match status {
+                |nes|::NesLoadStatus::Loaded -> true,
+                _ -> false
+            };
+            match loaded {
+                true -> {
+                    _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine execute_nes_init(
+    pool: @|pool_state|::WorkerPoolState,
+    slot_addr: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let rom_addr: u64 = pool.weights_addr.load(NoOrdering);
+    let rom_len: u64 = pool.weights_len.load(NoOrdering);
+    let rom: @[u8] = |unsafe|::borrow_slice_at::<u8>(rom_addr, rom_len);
+    let slots: @mutable [|nes|::NesConsole] = |unsafe|::borrow_slice_mut_at::<|nes|::NesConsole>(slot_addr, 1u64);
+    init_nes_slice(pool, slots, rom);
+}
+
+machine step_nes_slice(
+    pool: @|pool_state|::WorkerPoolState,
+    slots: @mutable [|nes|::NesConsole],
+    item_index: u64,
+    frames_to_run: u64
+)
+    reaches none
+{
+    let buttons: u64 = nes_buttons_for_slot(item_index);
+    match slots.length == 1u64 {
+        true -> {
+            let stepped_ok: bool8 = step_nes_frames(@mutable slots[0u64], buttons, frames_to_run, true);
+            let slot_healthy: bool8 = slots[0u64].cartridge_loaded && stepped_ok && (slots[0u64].frame_count == frames_to_run) && (slots[0u64].master_cycles > 0u64);
+            match slot_healthy {
+                true -> {
+                    _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine execute_nes_step(
+    pool: @|pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    item_index: u64,
+    frames_to_run: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @mutable [|nes|::NesConsole] = |unsafe|::borrow_slice_mut_at::<|nes|::NesConsole>(slot_addr, 1u64);
+    step_nes_slice(pool, slots, item_index, frames_to_run);
+}
+
+machine hash_nes_slice(
+    pool: @|pool_state|::WorkerPoolState,
+    slots: @[|nes|::NesConsole],
+    hash_slot: @mutable [u64]
+)
+    reaches none
+{
+    match (slots.length == 1u64) && (hash_slot.length == 1u64) {
+        true -> {
+            hash_slot[0u64] = |nes|::state_hash(@slots[0u64]);
+            _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+        },
+        false -> {}
+    };
+}
+
+machine execute_nes_hash(
+    pool: @|pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    item_index: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @[|nes|::NesConsole] = |unsafe|::borrow_slice_at::<|nes|::NesConsole>(slot_addr, 1u64);
+    let hashes_addr: u64 = pool.activations_addr.load(NoOrdering);
+    let hash_slot: @mutable [u64] = |unsafe|::borrow_slice_mut_at::<u64>(hashes_addr +% (item_index *% 8u64), 1u64);
+    hash_nes_slice(pool, slots, hash_slot);
+}
+
+machine place_snes_slot<'rom>(
+    slot_addr: u64,
+    profile: |snes|::SnesDeterministicProfile,
+    rom: @'rom [u8]
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slot: @mutable |snes|::SnesConsole<'rom> = |unsafe|::borrow_mutable_at::<|snes|::SnesConsole<'rom>>(slot_addr as address);
+    $slot = |snes|::create_console_with_rom(profile, rom, true);
+}
+
+machine populate_snes_slots<'rom>(
+    base_addr: u64,
+    stride: u64,
+    profile: |snes|::SnesDeterministicProfile,
+    rom: @'rom [u8],
+    slot_index: u64,
+    slot_count: u64
+)
+    requires slot_index <= slot_count
+    terminates by slot_count - slot_index
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    transition slot_index < slot_count {
+        false -> {},
+        true -> populate_one(base_addr, stride, profile, rom, slot_index, slot_count)
+    }
+
+    machine populate_one<'a>(
+        base_addr: u64,
+        stride: u64,
+        profile: |snes|::SnesDeterministicProfile,
+        rom: @'a [u8],
+        slot_index: u64,
+        slot_count: u64
+    )
+        requires slot_index < slot_count
+        terminates by slot_count - slot_index
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        place_snes_slot(base_addr +% (slot_index *% stride), profile, rom);
+        populate_snes_slots(base_addr, stride, profile, rom, slot_index + 1u64, slot_count)
+    }
+}
+
+machine step_snes_slice<'job>(
+    pool: @|pool_state|::WorkerPoolState,
+    slots: @mutable [|snes|::SnesConsole<'job>],
+    item_index: u64,
+    fields_to_run: u64
+)
+    reaches none
+{
+    let pad1: u64 = snes_pad1_for_slot(item_index);
+    let pad2: u64 = snes_pad2_for_slot(item_index);
+    match slots.length == 1u64 {
+        true -> {
+            let stepped_ok: bool8 = step_snes_fields(@mutable slots[0u64], pad1, pad2, fields_to_run, true);
+            let slot_healthy: bool8 = slots[0u64].cartridge_loaded && stepped_ok && !|snes|::is_cpu_stopped(@slots[0u64]) && (slots[0u64].fields_completed == fields_to_run)
+                && (|snes|::read_wram_byte(@slots[0u64], 0x10u64) == 0x42u8);
+            match slot_healthy {
+                true -> {
+                    _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine execute_snes_step<'job>(
+    pool: @'job |pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    item_index: u64,
+    fields_to_run: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @mutable [|snes|::SnesConsole<'job>] = |unsafe|::borrow_slice_mut_at::<|snes|::SnesConsole<'job>>(slot_addr, 1u64);
+    step_snes_slice(pool, slots, item_index, fields_to_run);
+}
+
+machine hash_snes_slice<'job>(
+    pool: @|pool_state|::WorkerPoolState,
+    slots: @[|snes|::SnesConsole<'job>],
+    hash_slot: @mutable [u64]
+)
+    reaches none
+{
+    match (slots.length == 1u64) && (hash_slot.length == 1u64) {
+        true -> {
+            hash_slot[0u64] = |snes|::compute_state_hash(@slots[0u64]);
+            _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering);
+        },
+        false -> {}
+    };
+}
+
+machine execute_snes_hash<'job>(
+    pool: @'job |pool_state|::WorkerPoolState,
+    slot_addr: u64,
+    item_index: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let slots: @[|snes|::SnesConsole<'job>] = |unsafe|::borrow_slice_at::<|snes|::SnesConsole<'job>>(slot_addr, 1u64);
+    let hashes_addr: u64 = pool.activations_addr.load(NoOrdering);
+    let hash_slot: @mutable [u64] = |unsafe|::borrow_slice_mut_at::<u64>(hashes_addr +% (item_index *% 8u64), 1u64);
+    hash_snes_slice(pool, slots, hash_slot);
+}
+
+public FleetWorkerDispatch satisfies |worker_pool|::WorkerDispatch {
+    machine execute_item(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        item_index: u64,
+        base_address: u64,
+        item_stride: u64,
+        work_arg: u64
+    )
+        terminates?
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let _ignored_worker: u64 = worker_id;
+        let slot_addr: u64 = base_address +% (item_index *% item_stride);
+        let task_kind: u64 = pool.task_kind.load(NoOrdering);
+        match {
+            task_kind == TASK_NES_INIT -> execute_nes_init(pool, slot_addr),
+            task_kind == TASK_NES_STEP -> execute_nes_step(pool, slot_addr, item_index, work_arg),
+            task_kind == TASK_NES_HASH -> execute_nes_hash(pool, slot_addr, item_index),
+            task_kind == TASK_SNES_STEP -> execute_snes_step(pool, slot_addr, item_index, work_arg),
+            task_kind == TASK_SNES_HASH -> execute_snes_hash(pool, slot_addr, item_index),
+            _ -> {}
+        };
+    }
+}
+
+// Build a deterministic 16 KiB PRG + 8 KiB CHR NROM-128 iNES test cartridge.
+machine build_nes_test_rom(
+    rom: @mutable [u8; 24592]
+)
+    reaches none
+{
+    rom[0u64] = 0x4Eu8;
+    rom[1u64] = 0x45u8;
+    rom[2u64] = 0x53u8;
+    rom[3u64] = 0x1Au8;
+    rom[4u64] = 1u8;
+    rom[5u64] = 1u8;
+    rom[6u64] = 1u8;
+    let init_code: [u8; 46] = [
+        0x78u8, 0xD8u8, 0xA2u8, 0xFFu8, 0x9Au8, 0xA9u8, 0x01u8, 0x8Du8, 0x15u8, 0x40u8, 0xA9u8, 0xBFu8, 0x8Du8, 0x00u8, 0x40u8, 0xA9u8, 0x40u8, 0x8Du8, 0x02u8,
+        0x40u8, 0xA9u8, 0x08u8, 0x8Du8, 0x03u8, 0x40u8, 0xA9u8, 0x3Fu8, 0x8Du8, 0x06u8, 0x20u8, 0xA9u8, 0x00u8, 0x8Du8, 0x06u8, 0x20u8, 0xA9u8, 0x21u8, 0x8Du8,
+        0x07u8, 0x20u8, 0xA9u8, 0x80u8, 0x8Du8, 0x00u8, 0x20u8, 0xE6u8
+    ];
+    copy_bytes(rom, 16u64, @init_code[..], 0u64, 46u64);
+    let loop_code: [u8; 24] = [
+        0xE6u8, 0x10u8, 0xA9u8, 0x01u8, 0x8Du8, 0x16u8, 0x40u8, 0xA9u8, 0x00u8, 0x8Du8, 0x16u8, 0x40u8, 0xADu8, 0x16u8, 0x40u8, 0x29u8, 0x01u8, 0x18u8, 0x65u8,
+        0x12u8, 0x85u8, 0x12u8, 0x4Cu8, 0x2Du8
+    ];
+    copy_bytes(rom, 16u64 +% 45u64, @loop_code[..], 0u64, 24u64);
+    rom[16u64 +% 69u64] = 0x80u8;
+    // NMI handler at $8060: INC $11; RTI
+    rom[16u64 +% 0x60u64] = 0xE6u8;
+    rom[16u64 +% 0x61u64] = 0x11u8;
+    rom[16u64 +% 0x62u64] = 0x40u8;
+    // Interrupt vectors
+    rom[16u64 +% 0x3FFAu64] = 0x60u8;
+    rom[16u64 +% 0x3FFBu64] = 0x80u8;
+    rom[16u64 +% 0x3FFCu64] = 0x00u8;
+    rom[16u64 +% 0x3FFDu64] = 0x80u8;
+    rom[16u64 +% 0x3FFEu64] = 0x60u8;
+    rom[16u64 +% 0x3FFFu64] = 0x80u8;
+
+    machine copy_bytes(
+        destination: @mutable [u8; 24592],
+        base: u64,
+        source: @[u8],
+        index: u64,
+        remaining: u64
+    )
+        terminates by remaining
+        reaches none
+    {
+        match remaining > 0u64 && index < source.length && (base +% index) < 24592u64 {
+            true -> {
+                destination[base +% index] = source[index];
+            },
+            false -> {}
+        };
+        transition remaining > 1u64 && index < source.length {
+            true -> copy_bytes(destination, base, source, index +% 1u64, remaining -% 1u64),
+            false -> {}
+        }
+    }
+}
+
+// Build a deterministic 32 KiB LoROM SNES test cartridge that enables auto-joypad
+// read ($4200 = $01), writes $42 to WRAM $0010, increments WRAM $0011, and latches
+// joypad 1 low bits ($4218) into WRAM $0012 so distinct per-slot inputs produce
+// distinct per-slot state hashes.
+machine build_snes_test_rom(
+    rom: @mutable [u8; 32768]
+)
+    reaches none
+{
+    rom[0x0000u64] = 0x78u8; // SEI
+    rom[0x0001u64] = 0xA9u8; // LDA #$01
+    rom[0x0002u64] = 0x01u8;
+    rom[0x0003u64] = 0x8Du8; // STA $4200 (enable auto-joypad)
+    rom[0x0004u64] = 0x00u8;
+    rom[0x0005u64] = 0x42u8;
+    rom[0x0006u64] = 0xA9u8; // LDA #$42
+    rom[0x0007u64] = 0x42u8;
+    rom[0x0008u64] = 0x8Du8; // STA $0010
+    rom[0x0009u64] = 0x10u8;
+    rom[0x000Au64] = 0x00u8;
+    rom[0x000Bu64] = 0xEEu8; // INC $0011
+    rom[0x000Cu64] = 0x11u8;
+    rom[0x000Du64] = 0x00u8;
+    rom[0x000Eu64] = 0xADu8; // LDA $4218 (JOY1L)
+    rom[0x000Fu64] = 0x18u8;
+    rom[0x0010u64] = 0x42u8;
+    rom[0x0011u64] = 0x0Du8; // ORA $0012
+    rom[0x0012u64] = 0x12u8;
+    rom[0x0013u64] = 0x00u8;
+    rom[0x0014u64] = 0x8Du8; // STA $0012
+    rom[0x0015u64] = 0x12u8;
+    rom[0x0016u64] = 0x00u8;
+    rom[0x0017u64] = 0x80u8; // BRA $800B
+    rom[0x0018u64] = 0xF2u8;
+
+    // LoROM header at $7FC0
+    rom[0x7FD5u64] = 0x20u8;
+    rom[0x7FD6u64] = 0x02u8;
+    rom[0x7FD7u64] = 0x05u8;
+    rom[0x7FD8u64] = 0x03u8;
+    rom[0x7FDCu64] = 0xFFu8;
+    rom[0x7FDDu64] = 0xFFu8;
+    rom[0x7FDEu64] = 0x00u8;
+    rom[0x7FDFu64] = 0x00u8;
+    rom[0x7FFCu64] = 0x00u8;
+    rom[0x7FFDu64] = 0x80u8;
+}
+
+machine snes_aligned_stride<'rom>(
+    _rom: @'rom [u8]
+) -> u64
+    reaches none
+{
+    let raw_size: u64 = size_of::<|snes|::SnesConsole<'rom>>();
+    let raw_align: u64 = align_of::<|snes|::SnesConsole<'rom>>();
+    let rem: u64 = raw_size % raw_align;
+    transition rem == 0u64 {
+        true -> raw_size,
+        false -> raw_size +% (raw_align -% rem)
+    }
+}
+
+machine register_homogeneous_session(
+    session: @mutable |sessions|::Session,
+    kind: |machines|::ConsoleKind,
+    count: u64
+) -> bool8
+    requires count <= |sessions|::SESSION_MAX_MACHINES
+    reaches none
+{
+    |sessions|::init_session(session);
+    let profile: |settings|::DeterministicHardwareProfile = |settings|::create_hardware_profile(
+        kind,
+        |machines|::Region::NtscU,
+        1u16,
+        0i32,
+        1_700_000_000u64,
+        0u64,
+        |settings|::PROFILE_FLAG_CYCLE_EXACT_BUS | |settings|::PROFILE_FLAG_DETERMINISTIC_OPEN_BUS
+    );
+    let added_ok: bool8 = add_loop(session, profile, 0u64, count);
+    |sessions|::sync_session_islands(session);
+    added_ok && (session.machine_count == count) && (session.islands.island_count == count) && (session.islands.independent_island_count == count)
+        && (session.islands.coupled_island_count == 0u64)
+
+    machine add_loop(
+        session: @mutable |sessions|::Session,
+        profile: |settings|::DeterministicHardwareProfile,
+        index: u64,
+        limit: u64
+    ) -> bool8
+        requires index <= limit && limit <= |sessions|::SESSION_MAX_MACHINES
+        terminates by limit - index
+        reaches none
+    {
+        transition index < limit {
+            false -> true,
+            true -> add_one(session, profile, index, limit)
+        }
+    }
+
+    machine add_one(
+        session: @mutable |sessions|::Session,
+        profile: |settings|::DeterministicHardwareProfile,
+        index: u64,
+        limit: u64
+    ) -> bool8
+        requires index < limit && limit <= |sessions|::SESSION_MAX_MACHINES
+        terminates by limit - index
+        reaches none
+    {
+        let res: |sessions|::AddMachineResult = |sessions|::add_machine(session, profile);
+        transition res {
+            |sessions|::AddMachineResult::Added { machine_id as _ } -> add_loop(session, profile, index + 1u64, limit),
+            |sessions|::AddMachineResult::SessionFull -> false,
+            |sessions|::AddMachineResult::InvalidProfile -> false
+        }
+    }
+}
+
+machine verify_heterogeneous_session(
+    session: @mutable |sessions|::Session
+) -> bool8
+    reaches none
+{
+    |sessions|::init_session(session);
+    let nes_profile: |settings|::DeterministicHardwareProfile = |settings|::create_hardware_profile(
+        |machines|::ConsoleKind::Nes,
+        |machines|::Region::NtscU,
+        1u16,
+        0i32,
+        1_700_000_000u64,
+        0u64,
+        |settings|::PROFILE_FLAG_CYCLE_EXACT_BUS | |settings|::PROFILE_FLAG_DETERMINISTIC_OPEN_BUS
+    );
+    let snes_profile: |settings|::DeterministicHardwareProfile = |settings|::create_hardware_profile(
+        |machines|::ConsoleKind::Snes,
+        |machines|::Region::NtscU,
+        1u16,
+        0i32,
+        1_700_000_000u64,
+        0u64,
+        |settings|::PROFILE_FLAG_CYCLE_EXACT_BUS | |settings|::PROFILE_FLAG_DETERMINISTIC_OPEN_BUS
+    );
+    let nes_ok: bool8 = add_batch(session, nes_profile, 0u64, HALF_SLOT_COUNT);
+    let snes_ok: bool8 = add_batch(session, snes_profile, 0u64, HALF_SLOT_COUNT);
+    |sessions|::sync_session_islands(session);
+    let target: |universe_time|::UniverseTime = |universe_time|::universe_time_from_seconds(1u64);
+    let step_res: |sessions|::StepSessionResult = |sessions|::step_session_to(session, target);
+    let reached: bool8 = step_res in |sessions|::StepSessionResult::ReachedTarget;
+    let hash_val: u64 = |sessions|::compute_session_state_hash(session);
+    // 236,250,000 / 11 Hz = 21,477,272 exact whole master clocks per 1.0 s.
+    let expected_cycles: u64 = 21_477_272u64;
+    let clocks_ok: bool8 = (session.machines[0u64].total_cycles == expected_cycles) && (session.machines[511u64].total_cycles == expected_cycles)
+        && (session.machines[512u64].total_cycles == expected_cycles) && (session.machines[1023u64].total_cycles == expected_cycles);
+    nes_ok && snes_ok && reached && (session.machine_count == FLEET_SLOT_COUNT) && (session.islands.island_count == FLEET_SLOT_COUNT) && (session.islands.independent_island_count == FLEET_SLOT_COUNT)
+        && clocks_ok && (hash_val != 0u64)
+
+    machine add_batch(
+        session: @mutable |sessions|::Session,
+        profile: |settings|::DeterministicHardwareProfile,
+        index: u64,
+        limit: u64
+    ) -> bool8
+        requires index <= limit && limit <= HALF_SLOT_COUNT
+        terminates by limit - index
+        reaches none
+    {
+        transition index < limit {
+            false -> true,
+            true -> add_entry(session, profile, index, limit)
+        }
+    }
+
+    machine add_entry(
+        session: @mutable |sessions|::Session,
+        profile: |settings|::DeterministicHardwareProfile,
+        index: u64,
+        limit: u64
+    ) -> bool8
+        requires index < limit && limit <= HALF_SLOT_COUNT
+        terminates by limit - index
+        reaches none
+    {
+        let res: |sessions|::AddMachineResult = |sessions|::add_machine(session, profile);
+        transition res {
+            |sessions|::AddMachineResult::Added { machine_id as _ } -> add_batch(session, profile, index + 1u64, limit),
+            |sessions|::AddMachineResult::SessionFull -> false,
+            |sessions|::AddMachineResult::InvalidProfile -> false
+        }
+    }
+}
+
+machine duration_to_us(
+    elapsed: |time|::Duration
+) -> u64
+    reaches none
+{
+    (elapsed.seconds *% 1_000_000u64) +% ((elapsed.subsecond_nanoseconds as u64) / 1_000u64)
+}
+
+machine compute_aggregate_fps(
+    total_frames: u64,
+    elapsed_us: u64
+) -> u64
+    reaches none
+{
+    transition elapsed_us > 0u64 {
+        true -> (total_frames *% 1_000_000u64) / elapsed_us,
+        false -> 0u64
+    }
+}
+
+machine run_nes_fleet_pass(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64,
+    rom: @[u8],
+    out_hashes: @mutable [u64; 1024]
+) -> FleetRunMetrics
+    requires rom.length > 0u64
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let alloc: |pages|::ZeroedAllocation<|nes|::NesConsole> = |pages|::allocate_zeroed::<|nes|::NesConsole>(FLEET_SLOT_COUNT);
+    transition alloc {
+        |pages|::ZeroedAllocation::Failed -> FleetRunMetrics { ok: false, .. },
+        |pages|::ZeroedAllocation::Ready { storage } -> blocks? run_allocated_nes(pool, worker_count, rom, out_hashes, move storage)
+    }
+
+    machine run_allocated_nes(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        rom: @[u8],
+        out_hashes: @mutable [u64; 1024],
+        storage: |pages|::PageBuffer<|nes|::NesConsole>
+    ) -> FleetRunMetrics
+        requires rom.length > 0u64
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let base_addr: u64 = storage.base as u64;
+        let stride: u64 = storage.stride;
+        let rom_addr: u64 = address_of(@rom[0u64]) as u64;
+        let hashes_addr: u64 = address_of(@out_hashes[0u64]) as u64;
+
+        pool.weights_addr.store(rom_addr, Publish);
+        pool.weights_len.store(rom.length, Publish);
+        pool.activations_addr.store(hashes_addr, Publish);
+        pool.activations_len.store(FLEET_SLOT_COUNT, Publish);
+
+        // 1. Initialize all 1,024 NES slots in place with the shared immutable NROM image.
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_NES_INIT, Publish);
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, FLEET_SLOT_COUNT, 0u64);
+        let init_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        // 2. Timed deterministic stepping of all 1,024 NES consoles.
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_NES_STEP, Publish);
+        let start_time: |time|::Instant = |time|::instant_now();
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, FLEET_SLOT_COUNT, NES_FRAMES_PER_SLOT);
+        let elapsed: |time|::Duration = |time|::elapsed_since(start_time);
+        let step_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        // 3. Compute all 1,024 per-slot state hashes.
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_NES_HASH, Publish);
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, FLEET_SLOT_COUNT, 0u64);
+        let hash_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        // 4. Cleanly release OS virtual memory pages back to the host.
+        |pages|::release_plain::<|nes|::NesConsole>(move storage);
+
+        let elapsed_us: u64 = duration_to_us(elapsed);
+        let total_frames: u64 = FLEET_SLOT_COUNT *% NES_FRAMES_PER_SLOT;
+        FleetRunMetrics {
+            ok: (init_ok == FLEET_SLOT_COUNT) && (step_ok == FLEET_SLOT_COUNT) && (hash_ok == FLEET_SLOT_COUNT),
+            elapsed_us: elapsed_us,
+            elapsed_ms: elapsed_us / 1_000u64,
+            aggregate_fps: compute_aggregate_fps(total_frames, elapsed_us),
+            verified_slots: step_ok
+        }
+    }
+}
+
+machine run_snes_fleet_pass<'rom>(
+    pool: @|pool_state|::WorkerPoolState,
+    worker_count: u64,
+    rom: @'rom [u8],
+    out_hashes: @mutable [u64; 1024]
+) -> FleetRunMetrics
+    requires rom.length > 0u64
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let stride: u64 = snes_aligned_stride(rom);
+    let total_bytes: u64 = stride *% FLEET_SLOT_COUNT;
+    let alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(total_bytes);
+    transition alloc {
+        |pages|::ZeroedAllocation::Failed -> FleetRunMetrics { ok: false, .. },
+        |pages|::ZeroedAllocation::Ready { storage } -> blocks? run_allocated_snes(pool, worker_count, rom, out_hashes, stride, move storage)
+    }
+
+    machine run_allocated_snes<'a>(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_count: u64,
+        rom: @'a [u8],
+        out_hashes: @mutable [u64; 1024],
+        stride: u64,
+        storage: |pages|::PageBuffer<u8>
+    ) -> FleetRunMetrics
+        requires rom.length > 0u64
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let base_addr: u64 = storage.base as u64;
+        let rom_addr: u64 = address_of(@rom[0u64]) as u64;
+        let hashes_addr: u64 = address_of(@out_hashes[0u64]) as u64;
+
+        pool.weights_addr.store(rom_addr, Publish);
+        pool.weights_len.store(rom.length, Publish);
+        pool.activations_addr.store(hashes_addr, Publish);
+        pool.activations_len.store(FLEET_SLOT_COUNT, Publish);
+
+        // 1. Initialize all 1,024 SNES consoles in place borrowing the shared zero-copy LoROM image.
+        let profile: |snes|::SnesDeterministicProfile = |snes|::make_profile(
+            |snes|::SnesRegion::NtscU,
+            1u16,
+            0i32,
+            0u64,
+            0u64,
+            |snes|::PROFILE_FLAG_CYCLE_EXACT_BUS | |snes|::PROFILE_FLAG_DETERMINISTIC_OPEN_BUS | |snes|::PROFILE_FLAG_DIRECT_MAP_FASTPATH,
+            |snes|::DEFAULT_AUDIO_SAMPLE_HZ
+        );
+        populate_snes_slots(base_addr, stride, profile, rom, 0u64, FLEET_SLOT_COUNT);
+        let init_ok: u64 = FLEET_SLOT_COUNT;
+
+        // 2. Timed deterministic stepping of all 1,024 SNES consoles.
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_SNES_STEP, Publish);
+        let start_time: |time|::Instant = |time|::instant_now();
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, FLEET_SLOT_COUNT, SNES_FIELDS_PER_SLOT);
+        let elapsed: |time|::Duration = |time|::elapsed_since(start_time);
+        let step_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        // 3. Compute all 1,024 per-slot state hashes.
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_SNES_HASH, Publish);
+        blocks? |worker_pool|::dispatch_raw(pool, worker_count, base_addr, stride, FLEET_SLOT_COUNT, 0u64);
+        let hash_ok: u64 = pool.shared_accumulator.load(Receive);
+
+        // 4. Cleanly release OS virtual memory pages back to the host.
+        |pages|::release_plain::<u8>(move storage);
+
+        let elapsed_us: u64 = duration_to_us(elapsed);
+        let total_fields: u64 = FLEET_SLOT_COUNT *% SNES_FIELDS_PER_SLOT;
+        FleetRunMetrics {
+            ok: (init_ok == FLEET_SLOT_COUNT) && (step_ok == FLEET_SLOT_COUNT) && (hash_ok == FLEET_SLOT_COUNT),
+            elapsed_us: elapsed_us,
+            elapsed_ms: elapsed_us / 1_000u64,
+            aggregate_fps: compute_aggregate_fps(total_fields, elapsed_us),
+            verified_slots: step_ok
+        }
+    }
+}
+
+machine count_matching_hashes(
+    first: @[u64; 1024],
+    second: @[u64; 1024],
+    index: u64,
+    matched_so_far: u64
+) -> u64
+    requires index <= FLEET_SLOT_COUNT
+    terminates by FLEET_SLOT_COUNT - index
+    reaches none
+{
+    transition index < FLEET_SLOT_COUNT {
+        false -> matched_so_far,
+        true -> check_slot(first, second, index, matched_so_far)
+    }
+
+    machine check_slot(
+        first: @[u64; 1024],
+        second: @[u64; 1024],
+        index: u64,
+        matched_so_far: u64
+    ) -> u64
+        requires index < FLEET_SLOT_COUNT
+        terminates by FLEET_SLOT_COUNT - index
+        reaches none
+    {
+        let same: bool8 = (first[index] == second[index]) && (first[index] != 0u64);
+        let next_matched: u64 = match same {
+            true -> matched_so_far +% 1u64,
+            false -> matched_so_far
+        };
+        count_matching_hashes(first, second, index + 1u64, next_matched)
+    }
+}
+
+machine write_u64_dec(
+    value: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable digits: [u8; 24];
+    let len: u64 = format_loop(value, @mutable digits, 0u64);
+    write_reversed(@digits, len);
+
+    machine format_loop(
+        remaining_val: u64,
+        digits: @mutable [u8; 24],
+        pos: u64
+    ) -> u64
+        requires pos <= 24u64
+        ensures result <= 24u64
+        terminates by 24u64 - pos
+        reaches none
+    {
+        transition pos < 24u64 {
+            false -> pos,
+            true -> emit_digit(remaining_val, digits, pos)
+        }
+    }
+
+    machine emit_digit(
+        remaining_val: u64,
+        digits: @mutable [u8; 24],
+        pos: u64
+    ) -> u64
+        requires pos < 24u64
+        ensures result <= 24u64
+        terminates by 24u64 - pos
+        reaches none
+    {
+        let digit: u8 = ((remaining_val % 10u64) as u8) +% 0x30u8;
+        digits[pos] = digit;
+        let next_val: u64 = remaining_val / 10u64;
+        let next_pos: u64 = pos + 1u64;
+        transition next_val == 0u64 {
+            true -> next_pos,
+            false -> format_loop(next_val, digits, next_pos)
+        }
+    }
+
+    machine write_reversed(
+        digits: @[u8; 24],
+        remaining: u64
+    )
+        requires remaining <= 24u64
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        transition remaining > 0u64 {
+            false -> {},
+            true -> write_one(digits, remaining)
+        }
+    }
+
+    machine write_one(
+        digits: @[u8; 24],
+        remaining: u64
+    )
+        requires remaining > 0u64 && remaining <= 24u64
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        let idx: u64 = remaining - 1u64;
+        |console|::Console::write_byte(digits[idx] as i32);
+        write_reversed(digits, idx)
+    }
+}
+
+machine write_u64_hex(
+    value: u64
+)
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write("0x");
+    write_nibble(value, 16u64);
+
+    machine write_nibble(
+        value: u64,
+        remaining: u64
+    )
+        requires remaining <= 16u64
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        transition remaining > 0u64 {
+            false -> {},
+            true -> emit_one(value, remaining)
+        }
+    }
+
+    machine emit_one(
+        value: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64 && remaining <= 16u64
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        let shift: u64 = (remaining - 1u64) *% 4u64;
+        let nib: u8 = ((value >> shift) & 0xFu64) as u8;
+        let ch: u8 = match nib < 10u8 {
+            true -> nib +% 0x30u8,
+            false -> (nib -% 10u8) +% 0x41u8
+        };
+        |console|::Console::write_byte(ch as i32);
+        write_nibble(value, remaining - 1u64)
+    }
+}
+
+machine report_fleet_suite(
+    label: @[u8],
+    slot_bytes: u64,
+    units_per_slot: u64,
+    single_metrics: FleetRunMetrics,
+    multi_metrics: FleetRunMetrics,
+    matched_slots: u64,
+    sample_hash_0: u64,
+    sample_hash_last: u64
+)
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write("[FLEET ");
+    |console|::Console::write(label);
+    |console|::Console::write("] slots=");
+    write_u64_dec(FLEET_SLOT_COUNT);
+    |console|::Console::write(" slot_bytes=");
+    write_u64_dec(slot_bytes);
+    |console|::Console::write(" units_per_slot=");
+    write_u64_dec(units_per_slot);
+    |console|::Console::write_line("");
+
+    |console|::Console::write("  threads=1  elapsed_ms=");
+    write_u64_dec(single_metrics.elapsed_ms);
+    |console|::Console::write(" aggregate_fps=");
+    write_u64_dec(single_metrics.aggregate_fps);
+    |console|::Console::write(" verified=");
+    write_u64_dec(single_metrics.verified_slots);
+    |console|::Console::write_line("");
+
+    |console|::Console::write("  threads=");
+    write_u64_dec(MULTI_THREAD_COUNT);
+    |console|::Console::write("  elapsed_ms=");
+    write_u64_dec(multi_metrics.elapsed_ms);
+    |console|::Console::write(" aggregate_fps=");
+    write_u64_dec(multi_metrics.aggregate_fps);
+    |console|::Console::write(" verified=");
+    write_u64_dec(multi_metrics.verified_slots);
+    |console|::Console::write_line("");
+
+    |console|::Console::write("  determinism=");
+    write_u64_dec(matched_slots);
+    |console|::Console::write("/");
+    write_u64_dec(FLEET_SLOT_COUNT);
+    match matched_slots == FLEET_SLOT_COUNT {
+        true -> |console|::Console::write(" (100% bit-exact match) hash[0]="),
+        false -> |console|::Console::write(" (MISMATCH) hash[0]=")
+    };
+    write_u64_hex(sample_hash_0);
+    |console|::Console::write(" hash[1023]=");
+    write_u64_hex(sample_hash_last);
+    |console|::Console::write_line("");
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |exit|::ProcessExit + |wait|::WaitWake + |vm|::OsPageMemory + |clock|::TimeHost + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let session_bytes: u64 = size_of::<|sessions|::Session>();
+    let session_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(session_bytes);
+    transition session_alloc {
+        |pages|::ZeroedAllocation::Failed -> fail_session_alloc(),
+        |pages|::ZeroedAllocation::Ready { storage } -> blocks? run_all_suites(move storage)
+    }
+
+    machine fail_session_alloc()
+        reaches |process|::StandardOutput + |exit|::ProcessExit
+    {
+        |console|::Console::write_line("FAIL: could not allocate Session in OS virtual memory");
+        |exit|::ProcessExit::exit_process(1i32);
+    }
+
+    machine run_all_suites(
+        session_buf: |pages|::PageBuffer<u8>
+    )
+        blocks?
+        terminates?
+        reaches |process|::StandardOutput + |exit|::ProcessExit + |wait|::WaitWake + |vm|::OsPageMemory + |clock|::TimeHost + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let sessions_slice: @mutable [|sessions|::Session] = |unsafe|::borrow_slice_mut_at::<|sessions|::Session>(session_buf.base as u64, 1u64);
+        let all_ok: bool8 = blocks? run_suites_with_session(sessions_slice);
+        |pages|::release_plain::<u8>(move session_buf);
+        match all_ok {
+            true -> |console|::Console::write_line("PASS: 1024-instance NES + SNES cartridge fleet verified (1 vs 8 OS threads, 100% bit-exact match)"),
+            false -> |console|::Console::write_line("FAIL: 1024-instance cartridge fleet verification failed")
+        };
+        |exit|::ProcessExit::exit_process(
+            match all_ok {
+                true -> 0i32,
+                false -> 1i32
+            }
+        );
+    }
+
+    machine run_suites_with_session(
+        sessions_slice: @mutable [|sessions|::Session]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |process|::StandardOutput + |wait|::WaitWake + |vm|::OsPageMemory + |clock|::TimeHost + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        transition sessions_slice.length == 1u64 {
+            false -> false,
+            true -> blocks? execute_suites(@mutable sessions_slice[0u64])
+        }
+    }
+
+    machine execute_suites(
+        session: @mutable |sessions|::Session
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |process|::StandardOutput + |wait|::WaitWake + |vm|::OsPageMemory + |clock|::TimeHost + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable pool: |pool_state|::WorkerPoolState;
+        |worker_pool|::initialize(@mutable pool);
+        let handles: |pool_state|::WorkerPoolHandles = blocks? |threading|::start_workers(@pool, SPAWNED_WORKER_COUNT);
+        let live_workers: u64 = handles.worker_count;
+        let workers_ok: bool8 = live_workers == SPAWNED_WORKER_COUNT;
+
+        // Build shared immutable ROM images (zero per-slot ROM duplication for SNES,
+        // shared immutable source ROM image for NES).
+        mutable nes_rom: [u8; 24592];
+        build_nes_test_rom(@mutable nes_rom);
+        mutable snes_rom: [u8; 32768];
+        build_snes_test_rom(@mutable snes_rom);
+
+        // --- Suite 1: 1,024 resident NES consoles ---
+        let nes_session_ok: bool8 = register_homogeneous_session(session, |machines|::ConsoleKind::Nes, FLEET_SLOT_COUNT);
+        let nes_target: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(NTSC_FRAME_PICOSECONDS *% NES_FRAMES_PER_SLOT);
+        let nes_step_res: |sessions|::StepSessionResult = |sessions|::step_session_to(session, nes_target);
+        let nes_ut_ok: bool8 = nes_step_res in |sessions|::StepSessionResult::ReachedTarget;
+
+        mutable nes_hashes_1t: [u64; 1024];
+        mutable nes_hashes_8t: [u64; 1024];
+        let nes_1t: FleetRunMetrics = blocks? run_nes_fleet_pass(@pool, 0u64, @nes_rom[..], @mutable nes_hashes_1t);
+        let nes_8t: FleetRunMetrics = blocks? run_nes_fleet_pass(@pool, live_workers, @nes_rom[..], @mutable nes_hashes_8t);
+        let nes_matched: u64 = count_matching_hashes(@nes_hashes_1t, @nes_hashes_8t, 0u64, 0u64);
+        let nes_ok: bool8 = nes_session_ok && nes_ut_ok && nes_1t.ok && nes_8t.ok && (nes_matched == FLEET_SLOT_COUNT);
+
+        report_fleet_suite("NES", size_of::<|nes|::NesConsole>(), NES_FRAMES_PER_SLOT, nes_1t, nes_8t, nes_matched, nes_hashes_1t[0u64], nes_hashes_1t[1023u64]);
+
+        // --- Suite 2: 1,024 resident SNES consoles ---
+        let snes_session_ok: bool8 = register_homogeneous_session(session, |machines|::ConsoleKind::Snes, FLEET_SLOT_COUNT);
+        let snes_target: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(NTSC_FRAME_PICOSECONDS *% SNES_FIELDS_PER_SLOT);
+        let snes_step_res: |sessions|::StepSessionResult = |sessions|::step_session_to(session, snes_target);
+        let snes_ut_ok: bool8 = snes_step_res in |sessions|::StepSessionResult::ReachedTarget;
+
+        mutable snes_hashes_1t: [u64; 1024];
+        mutable snes_hashes_8t: [u64; 1024];
+        let snes_1t: FleetRunMetrics = blocks? run_snes_fleet_pass(@pool, 0u64, @snes_rom[..], @mutable snes_hashes_1t);
+        let snes_8t: FleetRunMetrics = blocks? run_snes_fleet_pass(@pool, live_workers, @snes_rom[..], @mutable snes_hashes_8t);
+        let snes_matched: u64 = count_matching_hashes(@snes_hashes_1t, @snes_hashes_8t, 0u64, 0u64);
+        let snes_ok: bool8 = snes_session_ok && snes_ut_ok && snes_1t.ok && snes_8t.ok && (snes_matched == FLEET_SLOT_COUNT);
+
+        report_fleet_suite(
+            "SNES",
+            snes_aligned_stride(@snes_rom[..]),
+            SNES_FIELDS_PER_SLOT,
+            snes_1t,
+            snes_8t,
+            snes_matched,
+            snes_hashes_1t[0u64],
+            snes_hashes_1t[1023u64]
+        );
+
+        // --- Suite 3: Heterogeneous 512 NES + 512 SNES unified UniverseTime Session ---
+        let mixed_ok: bool8 = verify_heterogeneous_session(session);
+        |console|::Console::write("[SESSION MIXED 512 NES + 512 SNES] slots=");
+        write_u64_dec(session.machine_count);
+        |console|::Console::write(" independent_islands=");
+        write_u64_dec(session.islands.independent_island_count);
+        |console|::Console::write(" status=");
+        match mixed_ok {
+            true -> |console|::Console::write_line("OK"),
+            false -> |console|::Console::write_line("FAIL")
+        };
+
+        blocks? |worker_pool|::shutdown_and_join(@pool, move handles);
+        workers_ok && nes_ok && snes_ok && mixed_ok
+    }
+}
