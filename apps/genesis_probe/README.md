@@ -6,7 +6,17 @@ Build from the repository root with the sibling [Silicon dependency](../../conso
 omega build --offline --build-dir build/genesis apps/genesis_probe/build.omg
 build/genesis/omega-program game.md 100000
 build/genesis/omega-program game.zip 100000
+build/genesis/omega-program --batch 100000 game.md second.zip third.bin
 ~~~
+
+Batch mode takes an explicit instruction limit followed by one or more paths.
+It processes them sequentially in one process. Every cartridge gets a fresh
+board and the full per-image budget. Output contains one line per input, in
+argument order. Store the ordered path list alongside the results. A file
+error prints `error=N` with the same numeric code as single-image mode and
+the scan continues. Exit 0 means the batch finished, even if some files
+failed. An invalid invocation or unreadable argument exits 2. Split large
+lists to fit the host command line.
 
 The [probe](main.omg) runs the export NTSC board with no expansion, no buttons pressed and a cartridge mapped from address zero. The optional decimal instruction limit is 1 to 10,000,000. The default is 100,000. The report gives the reset vector, retired instruction count, CPU-derived master ticks, stop PC, opcode, access address and reason. Reaching the budget can indicate an idle loop.
 
