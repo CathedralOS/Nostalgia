@@ -8,6 +8,12 @@ The board validates the entire image, including deferred records, before writing
 
 For direct entry into synthetic x86 code, use `console.omg` to create a console and call `start` with a caller-supplied PC inside an executable preloaded payload. On success, call `run` with the same RAM and an instruction budget. This flat 32-bit setup starts with ESP just past the highest RAM byte. Reserve stack space when constructing fixtures. Silicon executes instructions and reports the stop reason. The board provides RAM, a reset-time ROM map, three NV2A display registers and a programmable NV2A timer. Complete firmware startup, kernel services, 3D rendering, input and audio are unimplemented.
 
+## Standalone application entry
+
+Use `console::start_guest` with the explicit virtual entry from the application's own build. The [homebrew probe](../../apps/xbox_probe/README.md#standalone-homebrew) demonstrates a complete invocation. Supply a 16-byte-aligned RAM length above 64 KiB and at most 64 MiB. The top 64 KiB is reserved for a downward-growing stack. Header and section validation, entry selection and the image reservation check all precede any mutation. On success the board zeroes the stack, preloads the image and resets the CPU and peripherals. ESP points just above RAM. Unrelated RAM is preserved, so use fresh RAM for a clean run.
+
+Use `run` to execute or resume under a step budget. The setup models freestanding 32-bit x86 execution with the existing device map. No operating system services, page guards, thread-local storage, kernel imports or automatic return target are supplied. Neither startup path derives an entry from protected metadata.
+
 ## Physical reset and ROM reads
 
 For a synthetic reset guest, start with `console::create()` and call `console::run_with_rom(xbox, ram, flash, boot, budget)`. Skip `start`, which configures direct XBE entry. Silicon supplies the reset state with hidden CS base `0xFFFF0000`, IP `0xFFF0` and 16-bit default decoding. The first instruction fetch is at physical `0xFFFFFFF0`. Execution uses the same display clock, timer and budget rules as `run`.
