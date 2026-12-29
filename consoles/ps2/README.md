@@ -297,7 +297,7 @@ The [interrupt controller](core/intc.omg) models the fifteen [EE interrupt sourc
 
 After thread setup, the [direct-entry queues](core/interrupts/interrupts.omg) support [AddIntcHandler and RemoveIntcHandler](https://ps2dev.github.io/ps2sdk/kernel_8h_source.html) (`0x10`, `0x11`). A shared pool of 32 entries assigns the lowest available positive ID. This capacity and ID policy are local choices. Zero inserts at the front, minus one appends, and another ID inserts before that handler on the same cause. The model records the callback, argument, flag and global pointer. It accepts only aligned entries in backed user RAM above the reserved MiB. Failure returns minus one. Removal returns zero on success.
 
-Enable and disable use [selectors](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) `0x14` and `0x15`, plus interrupt forms `-0x1A` and `-0x1B`. They change the same mask visible through MMIO and return one only on a change. Unsupported mask indices preserve the syscall exception. The [controller tests](tests/intc_tests.omg) cover the edge latch, MMIO, handler ordering, removal and mask changes. Only timer sources are wired. Pending status does not yet drive COP0, enter an exception or execute queued callbacks.
+Enable and disable use [selectors](https://ps2dev.github.io/ps2sdk/syscallnr_8h_source.html) `0x14` and `0x15`, plus interrupt forms `-0x1A` and `-0x1B`. They change the same mask visible through MMIO and return one only on a change. Unsupported mask indices preserve the syscall exception. The [controller tests](tests/intc_tests.omg) cover the edge latch, MMIO, handler ordering, removal and mask changes. The EE timers and GS sync requests drive the controller. Pending status does not yet drive COP0, enter an exception or execute queued callbacks.
 
 ### DMAC interrupt status
 
@@ -399,11 +399,20 @@ Checkpoint `ps2.display.drawing` with `ps2.gif`. The [GS setup registers](core/g
 
 ## GS timing setup
 
-The [GS display registers](core/gs.omg) accept aligned 64-bit stores to physical `0x12000000–0x120000A0` at 16-byte intervals and the corresponding supervisor aliases. Checkpoint `ps2.display` and `ps2.timers.line` together.
+The [GS display registers](core/gs.omg) accept aligned 64-bit stores to physical `0x12000000–0x120000A0` at 16-byte intervals and the corresponding supervisor aliases. Checkpoint `ps2.display`, `ps2.timers` and `ps2.state.interrupts` together.
 
 - SMODE1 selects NTSC (CMOD 2, 18,740 EE ticks per line) or PAL (CMOD 3, 18,872 ticks). Other CMOD values and bits above 36 fault. SINT high holds the line clock. Changing the period, suspending or resuming starts a fresh line after accounting for edges through the write tick. Repeated writes at the same rate preserve phase.
-- SMODE2, SRFSH, SYNCH1, SYNCH2 and SYNCV retain the programmed values. PRST is retained in SMODE1. The model uses nominal line rates without deriving custom timings, simulating PLL lock or generating pixels, fields, VBlank or GS interrupts.
-- CSR at `0x12001000` accepts 32-bit and 64-bit writes of bits 0–4, 8 and 9. RESET clears the display and stops the line clock after accounting for pending edges. EE counters keep their programming and counts. There are no pending GS events or queued draws to acknowledge or flush. Other writes and all GS reads stop on the accessing instruction.
+- SMODE2 bit 0 selects interlace. The remaining SMODE2 bits, SRFSH, SYNCH1, SYNCH2, SYNCV and SMODE1.PRST retain their programmed values. The model uses nominal timing without deriving custom modes, simulating PLL lock or generating separate EE VBlank interrupts.
+
+### GS status and interrupts
+
+The [status controller](core/gs_status.omg) shares the EE timer clock. CSR at `0x12001000` permits 32-bit and 64-bit reads and writes. IMR at `0x12001010` is write-only at the same widths. Both also accept KSEG0 and KSEG1 addresses in privileged mode. The [GS User's Manual, pp. 145–146, 154 and 157](https://www.scribd.com/document/784545197/GS-Users-Manual) describes the register fields. The fixed [PCSX2 identity profile](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/GS.h#L122-L137) uses ID `0x55` and revision `0x1B` for all machines. No external NFIELD signal is connected. The GS host FIFO reads empty because supported writes commit synchronously. Queued PATH3 words remain upstream in GIF.
+
+HSINT latches on a completed line. VSINT latches after one full nominal field from mode start, then once per field. This phase convention omits the exact vertical porch and sync pulse positions. [Nominal half-line counts](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Counters.h#L77-L88) are 525 NTSC and 625 PAL in interlace, 526 and 628 otherwise. FIELD begins clear, [toggles in interlace and sets on progressive sync](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Counters.cpp#L506-L522). Changing the field period restarts vertical phase. Suspended synchronization generates no events.
+
+CSR bits 0–4 are [write-one-to-clear](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/GS.cpp#L30-L84). Only HSINT and VSINT have producers. IMR bits 8–12 mask the respective requests and bits 13–14 must be one. A newly latched unmasked event or unmasking a pending event requests [INTC bit 0](https://psi-rockin.github.io/ps2tek/#eeintc). Acknowledging INTC leaves CSR unchanged. RESET clears GS state, masks all five events and stops timing after accounting for edges through the write tick. Outstanding INTC requests and EE timer counts survive. FLUSH has no pending GS writes to discard and leaves GIF alone. Unsupported lanes and reserved writes fault.
+
+[CSR tests](tests/csr_tests.omg) cover edge timing, replay, tick wrap, masking, reset and invalid accesses. In paired reset probes with matching NVM, SCPH-30000 and SCPH-30004R advanced from the same CSR load at `0x80007514` to a write at `0xB0008080` after 37,770,180 and 38,297,558 EE instructions respectively.
 
 ### GS display read circuits
 
