@@ -6,7 +6,7 @@ Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video por
 
 ## Run the checks
 
-Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, [`memory/spi_eeprom.omg`](https://github.com/CathedralOS/Silicon/pull/152), `processors/z80` and MC68000 ABCD, SBCD, RESET, STOP, `step_with_tas` and [line A and F exceptions](https://github.com/CathedralOS/Silicon/pull/155) for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
+Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, [`memory/spi_eeprom.omg`](https://github.com/CathedralOS/Silicon/pull/152), `processors/z80` and MC68000 ABCD, SBCD, RESET, STOP, `step_with_tas`, [line A and F exceptions](https://github.com/CathedralOS/Silicon/pull/155) and [zero divide exceptions](https://github.com/CathedralOS/Silicon/pull/162) for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
 
 The base console has no Mega-CD attached. Data reads of its absent
 gate array at `$A12000–$A120FF` use the [bus](core/memory.omg) prefetch
@@ -47,7 +47,8 @@ instruction retired during that field. Scalar execution checks up to
 interrupt was accepted. The idle clocks count toward master time only.
 
 * `power` clears volatile state, sets the region pins and reads SSP and PC from the first eight bytes in big-endian order. `reset` restarts the processor and its cycle count while retaining board memory. Processor reset currently charges the four vector reads only. The board maps each CPU clock to seven [master ticks](../../runtime/machines/clocks.omg). External reset, prefetch and bus contention timing remain open.
-* `run` stops on the first unimplemented instruction, privilege violation, zero divisor, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
+* `run` stops on the first unimplemented instruction, privilege violation, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
+* A zero divisor dispatches vector 5 through the cartridge vector table. The 68000 pushes the return PC and status to the supervisor stack. An `RTE` resumes after the complete divide instruction.
 * The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. ROM and work RAM words use the even byte as the high byte. For recognized cartridges up to 4 MiB, the [linear decoder](core/linear.omg) pads the image to the next power of two with `$FF`, mirrors it across the cartridge window and ignores ROM writes. The CPU, DMA and Z80 bank share this mapping. This follows [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L326-L358). A complete headerless image with plausible reset, HINT and VINT vectors uses the same linear mapping. Other raw slices retain exact bounds. [Lock-on boards](core/SRAM.md#lock-on-cartridges) use a separate cartridge select for the upper 2 MiB.
 * A complete [extended ROM](core/SRAM.md#extended-linear-rom) can drive the expansion window up to 8 MiB without page switching.
 * The [Sega mapper](core/SRAM.md#rom-pages) switches seven 512 KiB banks in that window on cartridges up to 8 MiB. Each board keeps its own page selections.
