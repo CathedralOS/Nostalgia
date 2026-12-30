@@ -56,6 +56,8 @@ A later SCPH-39001 paired reset with matching NVM reached a zero word write to `
 
 With [IPU table loads](../../consoles/ps2/README.md#image-processing-unit), a diagnostic build confirmed the firmware completed both quantization matrices and had two quadwords queued before issuing SETVQ. The production paired run advanced to a halfword read from `0xBF803800` at EE PC `0x8000ED40` after 69,689,082 instructions. INTC command completion and table uploads alone do not establish SIF initialization, video decoding or boot.
 
+A paired SCPH-39001 reset with the [retail MPU board ID](../../consoles/ps2/PROVENANCE.md#reset-io-and-ee-serial) reached an EE word write of `0x100` to `0xB000F240` after 77,619,018 instructions. With [SIF control](../../consoles/ps2/PROVENANCE.md#sif-control) and the SIF block-size write, the EE set MSFLAG to `0x00010000`. The IOP advanced to PC `0x00016D60` and attempted a word store to channel 10 CHCR at `0xBF801538` after 77,619,824 EE instructions. The unsupported transfer start faults with SMFLAG clear. Neither CPU receives a synthetic completion.
+
 ## Exit codes
 
 | Exit | Meaning |
