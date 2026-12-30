@@ -8,8 +8,9 @@ Unified headless multi-console CLI for **Nostalgia**, supporting **NES**, **SNES
 nostalgia inspect <path>
 nostalgia run <path> [--console auto|nes|snes|n64|gbc|gba|ps1|gc|wii] [--frames N] [--capture out.ppm]
 nostalgia run <rom.gba> [--bios <gba_bios.bin>] [--tier2] [--tier2-out <dir>] [--frames N] [--capture out.ppm]
+nostalgia run <rom.z64|v64|n64> [--frames N] [--tier2] [--tier2-out <dir>] [--gb-rom <cart.gb|gbc>] [--inspect] [--diag] [--dump-ppm out.ppm]
 nostalgia capture <path> [--console auto|nes|snes|n64|gbc|gba|ps1|gc|wii] --frames N --out <file.ppm>
-nostalgia tas <movie.ntas> [--rom <path>] [--verify]
+nostalgia tas <movie.ntas|movie.i64m> [--rom <path>] [--verify] [--tier2]
 nostalgia help
 ```
 
@@ -22,8 +23,9 @@ nostalgia help
 - `runner.omg` — Unified multi-console headless boot & frame execution over `runtime/sessions::Session` + `UniverseTime`, raw/RVZ optical disc streaming, RGBA8 conversion (`host/graphics`), and binary PPM P6 capture (`host/graphics/ppm.omg`).
 - `runners/gba/` — Game Boy Advance headless runner (`gba.omg`: clean-room 16 KiB BIOS by default or `--bios`, save-media & GPIO auto-detection) and hot-block profiler / zero-`Unsafe` `ArmTier2BlockProvider` component emitter (`tier2.omg`).
 - `runners/gbc_player.omg` — Game Boy / Game Boy Color (`CGB-001`) headless runner and `.gb`/`.gbc` extension + Nintendo logo detector.
+- `runners/n64/` — Nintendo 64 headless runner (`n64.omg`: `.z64`/`.v64`/`.n64` auto-normalization, CIC-6101..6106 & Save HW inspection, `--gb-rom` live `NUS-019` Transfer Pak, native 320×240 / 640×480i `--dump-ppm` capture, `.i64m` deterministic TAS replay) and live Fused Tier-2 VR4300 loader / zero-`Unsafe` `Provider<Vr4300Tier2Pack>` component emitter (`tier2.omg`).
 - `runners/ps1/` — PlayStation 1 headless runner (`ps1.omg`), media loader (`media.omg`), capture (`capture.omg`), and zero-`Unsafe` `MipsTier2Pack` emitter (`tier2.omg`).
-- `tas_runner.omg` — Deterministic `NTAS0002` (`.ntas` v2) movie parser, validator, and `UniverseTime` replayer.
+- `tas_runner.omg` — Deterministic `NTAS0002` (`.ntas` v2) and N64 `I64M` (`.i64m`) movie parser, validator, and bit-exact replayer.
 
 ## Checking GameCube retail input
 
