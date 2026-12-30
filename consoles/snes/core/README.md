@@ -12,6 +12,12 @@ The [SNES facade](../console.omg) calls [console.omg](console.omg) to run the W6
 
 Check [core tests](tests/tests.omg), [console tests](../tests/tests.omg) and [tape replay](../lab/tests.omg). The [SNES guide](../../../docs/snes/README.md) covers players and hardware.
 
+## W65C816 storage accesses
+
+Start at the CPU port in [console.omg](console.omg). Only ordinary cartridges in a quiet interval can sample storage without splitting a read around its data latch. [Memory](bus/memory.omg) shares the WRAM offset with DMA and [Tier 1](bus/tier1.omg). A wide lifted access that crosses from a mirror into I/O must return to the interpreter before either byte commits.
+
+Once ROM is selected, [cartridge mapping](cartridge/cartridge.omg) uses the [slot address lines](../hardware/slot.omg) directly. Possible SRAM overlays still go through chip selection. Writes update the data latch even when ROM ignores them. Reference execution keeps the full decoder.
+
 ## DMA during a field
 
 Start at `console.field_step` for both the interpreter and lifted runners. A held CPU repeats its PC. Once polling history has settled, [DMA](bus/dma/driver.omg) can consume several steps of the field watchdog at once. It uses the CPU's [storage address check](bus/memory.omg) and the same exclusive [quiet limit](clock/timing.omg) as the lifter. Every destination write still runs through the ordinary memory map at its own eight-clock boundary.
