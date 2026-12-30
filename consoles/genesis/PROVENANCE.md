@@ -46,6 +46,21 @@ the main bus. The [Micro Machines replay](../../apps/genesis_probe/compatibility
 checks the combined timing. Exact arbitration and pipeline timing
 still need hardware measurements.
 
+## Periodic bus waits
+
+[Kabuto's hardware measurements](https://www.plutiedev.com/mirror/kabuto-hardware-notes)
+describe a two-clock delay on the next transfer every 128 MC68000
+clocks with an exception for VDP writes. The
+[bus model](core/memory.omg) estimates transfer starts in four-clock
+steps from instruction or interrupt entry and includes earlier waits.
+The phase starts at reset. Internal instruction clocks and prefetch
+can put individual accesses at different offsets on hardware.
+The [BlastEm timing discussion](https://www.rhope.retrodev.com/blastem/trac/ticket/24)
+also leaves the set of affected accesses uncertain. This approximation
+does not model separate work RAM delays or assign the periodic wait
+to a competing Z80 ROM read. The [Pac-Man 2 replay](../../apps/genesis_probe/compatibility.md#periodic-bus-waits-and-pac-man-2)
+checks interrupt ordering. No physical trace was available for that game.
+
 ## VDP-integrated PSG
 
 Sega's [Genesis Sound Software Manual, PSG Control](https://nemesis.hacking-cult.org/MegaDrive/Documentation/GenesisSoftwareManual.pdf#page=100) places the MC68000 port at `$C00011` and permits access independently of the Z80. The [tone and noise registers](https://nemesis.hacking-cult.org/MegaDrive/Documentation/GenesisSoftwareManual.pdf#page=115) and [attenuation table](https://nemesis.hacking-cult.org/MegaDrive/Documentation/GenesisSoftwareManual.pdf#page=116) define the ten-bit tone periods, periodic and white noise, third-tone clock selection and 2 dB steps. Channel amplitude is rounded to the nearest integer from `8191 × 10^(-n/10)` for codes 0–14. Code 15 mutes the channel.
