@@ -7,7 +7,8 @@ game partition. Run `omega build --offline --build-dir build/disc-probe apps/dis
 and pass the image path to the resulting program.
 
 Start at [xbox_probe](../../apps/disc_probe/xbox_probe.omg). An extracted XBE
-takes precedence. [xbox360_probe](../../apps/disc_probe/xbox360_probe.omg)
+takes precedence. The [XGD reader](../../host/probe_io/xgd.omg) shared with the
+[Xbox 360 runner](../../apps/xbox360_probe/README.md)
 checks XDVDFS at the appropriate partition base. The shared
 [reader](../../host/probe_io/xiso.omg) returns absolute byte extents even beyond
 4 GiB. Directory names use XDVDFS case folding.
