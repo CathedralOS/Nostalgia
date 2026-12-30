@@ -9,3 +9,5 @@ Starlet IOS device drivers and BCM2045 Bluetooth HCI + L2CAP HID state machine d
 | [`wiimote_bt.omg`](wiimote_bt.omg) | BCM2045 Bluetooth HCI + L2CAP HID state machine for 4x Wii Remote + Nunchuk (`0x30`/`0x31`/`0x33`/`0x35`, IR dots, accelerometers, rumble, and `(x ^ 0x17) + 0x17` extension encryption). |
 
 The virtual `/shared2/sys/SYSCONF` is a fixed 16 KiB profile. Its `MPLS.MOVIE` boolean records the MotionPlus introduction as already viewed for all titles. This allows normal disc startup on a configured console. First-use movie playback and persistent settings changes remain unimplemented.
+
+The virtual ISFS directory view starts with empty `/tmp` and `/title/<high>/<low>/data` directories. Both ReadDir forms report zero entries, leaving any names buffer untouched. Deleting an absent file returns the ISFS missing-file result. The scratch data and creation counter do not provide a persistent directory tree.
