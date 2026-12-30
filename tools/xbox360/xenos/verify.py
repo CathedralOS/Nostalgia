@@ -8,7 +8,7 @@ import tempfile
 
 from ..xex import pack_guest
 from ..copperwing.guest import VIDEO_IMPORTS
-from .assemble import Pipeline, alu, assemble, fetch, move, sample
+from .assemble import Pipeline, alu, assemble, fetch, move, sample, switch_pixel
 
 WIDTH, HEIGHT = 79, 47
 HEADER = f"P6\n{WIDTH} {HEIGHT}\n255\n".encode()
@@ -19,7 +19,7 @@ def texel(column, row):
     return (column * 37 + row * 7) % 256, column * 4, row * 5, 255
 
 
-def fixture(tiled, linear, clamp, fault=None):
+def fixture(tiled, linear, clamp, fault=None, *, branch=None):
     scene = Pipeline(WIDTH, HEIGHT, 2)
     vertex = assemble(
         [
@@ -29,6 +29,10 @@ def fixture(tiled, linear, clamp, fault=None):
         ]
     )
     pixel = assemble([[sample(2)], [alu("mad", "o0", "r2.zyxw", "c0", "c1", saturate=True)]], pixel=True)
+    if branch is not None:
+        pixel = switch_pixel(
+            [[sample(2)], [alu("mad", "r4", "r2.zyxw", "c0", "c1", saturate=True)]], "r4", "r4.zyxw", 65
+        )
     if fault == "opcode":
         pixel[-1] |= 31 << 24
     if fault == "address":
@@ -38,6 +42,8 @@ def fixture(tiled, linear, clamp, fault=None):
     scene.upload(vertex, immediate=not tiled)
     if fault != "missing":
         scene.upload(pixel, pixel=True, immediate=tiled)
+    if branch is not None:
+        scene.commands.extend([0x4902, int(branch) << 1])
     scene.constants([MATRIX] * 2)
     scene.constants(
         [(0.625, 0.75, 0.875, 1, 0.0625, 0.125, 0.25, 0), (0.25, 0.75, 1, 1, 0.125, 0.25, 0, 0)], pixel=True
@@ -127,6 +133,17 @@ def verify(probe, folder):
                     sum(bool(error) for error in errors),
                 )
                 assert max(errors) <= int(linear), (actual[:24], expected[:24])
+    for branch in (False, True):
+        guest.write_bytes(fixture(True, False, True, branch=branch))
+        output = subprocess.check_output([probe, "--stream", "2", guest], timeout=45)
+        expected = bytearray()
+        for frame in range(2):
+            colors = bytearray(reference(False, True, frame))
+            if branch:
+                colors[0::3], colors[2::3] = colors[2::3], colors[0::3]
+            expected.extend(HEADER + colors)
+        assert output == expected, branch
+    print("Both boolean paths match, including call, return and jump")
     capture.write_bytes(b"unchanged")
     for fault in ("opcode", "address", "predicate", "missing", "texture", "pitch", "vertex"):
         guest.write_bytes(fixture(True, True, True, fault))

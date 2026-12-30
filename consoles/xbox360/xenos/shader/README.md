@@ -11,12 +11,16 @@ are saved as guest memory and ring indices.
 ## Follow a program
 
 1. [Upload](program.omg) unpacks two 48-bit control-flow instructions per
-   three big-endian words. It accepts straight-line NOP, ALLOC, EXEC and
-   EXEC_END. Each EXEC references one through six 96-bit slots and identifies
-   fetches in its sequence. Synchronization and allocation are implicit.
-   The limits are 72 dwords, 16 control instructions and 16 executed slots.
-   Unknown control flow, incomplete exports and clauses overlapping their
-   control stream fail before installation.
+   three big-endian words. It checks clause boundaries before any jump.
+   [Draw](../draw/draw.omg) then specializes both programs for the 256
+   boolean constants at 0x4900 through 0x4907 (SET_CONSTANT bank 2).
+   Supported instructions include NOP, ALLOC, EXEC, COND_EXEC, their END
+   forms, boolean and unconditional jumps and calls, and RETURN. A skipped
+   conditional END falls through. A return outside a call does nothing.
+   Each EXEC selects one to six slots. Synchronization and allocation are
+   implicit. Limits per stage are 72 uploaded dwords, 64 control steps,
+   four return addresses and 16 executed slots. Unsupported predication,
+   bad targets and incomplete exports fail before rasterization.
 2. [Slot checks](isa.omg) select the supported encodings. Each
    [invocation](execute.omg) starts with eight zeroed temporaries and
    eight float4 constants per stage (0x4000 for VS, 0x4400 for PS).

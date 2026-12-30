@@ -7,7 +7,7 @@ changes the low address and code bits immediately. A status read cancels
 the pending second word and keeps those changes. The high address latch
 survives a data transfer even when the 16-bit address wraps.
 
-The [bus](memory.omg) performs one port transfer per byte access. Reads
+The [bus](../memory.omg) performs one port transfer per byte access. Reads
 select the high byte at even addresses and the low byte at odd addresses.
 For instance, `BTST #3,$C00005` samples the blanking flag and cancels a
 partial command. Both lanes of a byte write carry the same byte. VRAM
@@ -68,8 +68,8 @@ The model treats a discarded word as an ordinary data transfer for
 command cancellation, raw write history and auto-increment. External DMA
 also consumes its source word, length and transfer time. These effects
 follow the shared data path and have no independent hardware capture here.
-Tests cover [CPU writes](../tests/vdp.omg) at both boundaries and
-[external DMA](../tests/transfer.omg) crossing into the next window.
+Tests cover [CPU writes](../../tests/vdp.omg) at both boundaries and
+[external DMA](../../tests/transfer.omg) crossing into the next window.
 
 ## Timing and limits
 
@@ -114,7 +114,7 @@ External clock stretching adds 60 ticks across `$E6–$F7`.
 give the sequences and half-count transitions. [Kabuto’s notes](https://www.plutiedev.com/mirror/kabuto-hardware-notes)
 describe the H40 clock change. Exact edge placement follows the
 [Genesis Plus GX timing tables](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/hvc.h#L139-L640).
-The [tests](../tests/vdp.omg) fold the 3,420 consecutive H bytes for each
+The [tests](../../tests/vdp.omg) fold the 3,420 consecutive H bytes for each
 width, starting at zero and multiplying by 257 before adding each byte
 modulo 2^64. The expected folds were computed independently from those tables.
 
@@ -146,7 +146,7 @@ External HL triggers and Mode 4 rendering remain unimplemented.
 
 ## Interrupts
 
-The [line counter](interrupts.omg) starts at 255. At each line start
+The [line counter](../interrupts.omg) starts at 255. At each line start
 through the first blank line it decrements or, if already zero, requests
 level 4 and reloads from register 10. Later blank lines reload it.
 Level 6 arrives 770 master clocks into the first blank line in H32,
@@ -158,7 +158,7 @@ The board selects the highest enabled request at the next instruction
 boundary. It clears only that request on successful autovector entry.
 Acknowledgment is modeled at the start of entry. Exact bus phase, changes
 of mode during a scanline and Z80 interrupts remain unverified.
-[Tests](../tests/interrupts.omg) check the edges, priority, masking,
+[Tests](../../tests/interrupts.omg) check the edges, priority, masking,
 handler execution, stack faults and checkpoint replay.
 
 Timing and latch behavior use Genesis Plus GX as an implementation
@@ -179,8 +179,8 @@ Unbacked sources and invalid targets stop before committing the failing word.
 
 A guest command arms the transfer. At the next nonempty instruction budget
 the VDP owns the bus before the CPU samples interrupt levels. Each
-[stall](../console.omg) clocks the beam and PSG to a transfer or row boundary.
-No instruction retires during this interval. [Frame stepping](../raster.omg)
+[stall](../../console.omg) clocks the beam and PSG to a transfer or row boundary.
+No instruction retires during this interval. [Frame stepping](../../raster.omg)
 can return on a wrap with words outstanding. Fractional credit, source,
 length and destination persist in the checkpoint.
 
@@ -198,7 +198,7 @@ including its blanking refresh adjustment. See [Plutiedev](https://plutiedev.com
 for bank wrapping. The model distributes work uniformly over each line
 and rounds time up to a CPU clock, carrying unused credit. Exact slot
 positions, mid-instruction bus handoff and cartridge wait states are open.
-[Tests](../tests/transfer.omg) cover command issue, checkpoints, bank wrap,
+[Tests](../../tests/transfer.omg) cover command issue, checkpoints, bank wrap,
 narrow memories, first faults and a change of rate at frame wrap.
 
 ## Internal DMA

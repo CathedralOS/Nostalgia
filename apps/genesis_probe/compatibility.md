@@ -32,7 +32,7 @@ member names and payload hashes in a local inventory.
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
 limit, 14 stopped at a different device or address and nine still stopped
-at a video control port. [Video port changes](../../consoles/genesis/core/VDP.md)
+at a video control port. [Video port changes](../../consoles/genesis/core/video/VDP.md)
 cover early initialization, discarded FIFO writes, VRAM copy, narrow
 fills and a second control word delayed by memory DMA. SBCD cleared the
 first stops in Funny World & Balloon Boy and Wrestle War.
@@ -104,7 +104,7 @@ Turrican (USA) failed raster validation at row zero of field 1800.
 ## Shadow/highlight replay
 
 All three invalid captures and Space Harrier II had VDP register 12
-set to `$89` at the field boundary. With [shadow/highlight](../../consoles/genesis/core/SPRITES.md)
+set to `$89` at the field boundary. With [shadow/highlight](../../consoles/genesis/core/video/SPRITES.md)
 enabled in the renderer, all four produced complete pictures and
 nonzero FM activity. Use the original paired tapes through field 1800.
 For the last three games also compare field 2100 with a six-field Start
@@ -209,7 +209,7 @@ full compatibility.
 
 ## Video counter replays
 
-The [counter changes](../../consoles/genesis/core/VDP.md#free-running-hv-counter)
+The [counter changes](../../consoles/genesis/core/video/VDP.md#free-running-hv-counter)
 cleared four of the five first stops at `$C00008`. All other reports
 matched exactly. The four original games retained the same field 6000
 pictures and counters. Repeat the
