@@ -76,6 +76,25 @@ def measurements(options, modes, thread_counts):
                 yield trial, mode, workers, run(options, mode, workers)
 
 
+def profile_components(options, checked):
+    output = execute(options, "profile", 1)
+    row = dict((key, int(value)) for key, value in
+               (token.split("=", 1) for token in output.split()))
+    if (row["completed"] != options.count or row["mismatches"] or
+            row["fields_each"] != options.fields or row["digest"] != checked["digest"]):
+        raise RuntimeError(output)
+    groups = ("restore", "cpu", "dma", "ports", "poll", "finish", "pcm")
+    total = sum(row[name] for name in groups)
+    if total <= 0 or row["hz"] <= 0 or row["steps"] < options.count * options.fields:
+        raise RuntimeError(output)
+    print("Serial profile", row, file=sys.stderr)
+    for name in groups:
+        us = row[name] * 1e6 / (options.count * options.fields * row["hz"])
+        print(f"  {name:<8} {row[name] / total:6.2%} {us:9.2f} us/field", file=sys.stderr)
+    print("Profile includes timer overhead. Throughput runs use ordinary execution.",
+          file=sys.stderr, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
@@ -87,6 +106,8 @@ def main():
     parser.add_argument("--fields", type=int, default=1)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--profile", action="store_true",
+                        help="also measure a separate serial breakdown of compact execution")
     parser.add_argument("--parallel-only", action="store_true", help="time only the requested thread count")
     parser.add_argument("--skip-full", action="store_true", help="omit full restore from timed trials")
     parser.add_argument("--omega", type=Path, help="also compile, verify and time a fresh Tier 2 pack per batch")
@@ -106,6 +127,8 @@ def main():
         options.pack_cache = cache_directory(options)
 
     checked = run(options, "verify", options.threads)
+    if options.profile:
+        profile_components(options, checked)
     if options.omega:
         native = run(options, "verify2", options.threads)
         if any(native[key] != checked[key] for key in ("best_ticket", "buttons", "score", "lowest", "digest")):
