@@ -6,7 +6,7 @@ Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video por
 
 ## Run the checks
 
-Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, [`memory/spi_eeprom.omg`](https://github.com/CathedralOS/Silicon/pull/152), `processors/z80` and MC68000 ABCD, SBCD, RESET, STOP and `step_with_tas` support for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
+Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, [`memory/spi_eeprom.omg`](https://github.com/CathedralOS/Silicon/pull/152), `processors/z80` and MC68000 ABCD, SBCD, RESET, STOP, `step_with_tas` and [line A and F exceptions](https://github.com/CathedralOS/Silicon/pull/155) for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
 
 The base console has no Mega-CD attached. Data reads of its absent
 gate array at `$A12000–$A120FF` use the [bus](core/memory.omg) prefetch

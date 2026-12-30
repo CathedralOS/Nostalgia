@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,617 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,619 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 7 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -893,6 +893,65 @@ All three had FM, DAC and PSG activity at 3600 with zero unmapped
 Z80 accesses. Sound fidelity and sustained play remain open. The
 four 6000-field anchors retained their pictures and sound counters.
 
+## Split ROM replays
+
+The [chip selects](../../consoles/genesis/core/SRAM.md#fixed-rom-chip-selects)
+changed three of 1,703 reports. Both Triple Play games reached the
+limit in their upper ROM checksum loops. The compact QuackShot Rev A
+image reached the same PC and clock count as its larger counterpart.
+All other reports were unchanged, including the four black Sonic
+Classic Collection images. No ROM data was modified.
+
+Use export NTSC, fresh saves, P2 released, a 288,000,000 instruction
+limit and the [standard Start presses](#controller-comparisons)
+through 1025. Release unlisted inputs.
+
+### QuackShot
+
+The 512 KiB Rev A contains the same two 256 KiB sections as Rev A
+Alt 1 at offsets zero and `$100000`. Track the original files
+separately because their payload hashes differ. The original revision
+uses linear ROM. All three reached the same street.
+
+* At 1800 compare release with the standard Right and B inputs
+  from 1350. The stationary player stayed next to the door at zero
+  points. The other branch scrolled right and scored 1,000.
+* From power, keep Right and B through 2400. Then compare release
+  against Left with B when `field % 37 < 6` and C when
+  `field % 43 < 6`. At 3100 the control was next to a crate and
+  the player with input had jumped back toward the starting door.
+
+The two Rev A layouts matched exactly on all four pictures, execution
+counts and sound counters. All three revisions had FM and PSG activity.
+
+### Triple Play 96 and Gold Edition
+
+Both local files have swapped byte lanes and a final MiB of `$FF`
+padding. The standard 1800-field pair showed title and credit screens.
+Restart from power with just the Start presses through 1025. Add Start
+when `field % 150 < 6` at 1850–3499 and C when `field % 105 < 6` at
+3550–4599. Both teams were taking the field by 3650.
+
+Compare release from 4600 with holding Right from 4700 and adding B
+when `field % 37 < 6` and C when `field % 43 < 6`. In both games
+the latter branch showed fielders chasing the ball at 5300. The
+controls showed the batter in Gold and the inning display in 96.
+At 6350 both controls showed the plate and both input runs showed a
+fielder near the foul line.
+
+For a second comparison, replay the Right, B and C branch through
+5300. Starting at 5301 compare release against holding Left and
+adding A when `field % 31 < 6`. At 6900 both controls showed the
+pitcher and batter again. Both input runs followed the fielder at
+third base. This establishes a response to a later input change.
+The exact throw and scoring outcome still need checking.
+
+Both games had FM and DAC activity. All the split ROM replays had
+zero unmapped Z80 accesses. [Synthetic tests](../../consoles/genesis/tests/sram.omg)
+cover memory mirrors, the low byte lane and save export and import.
+In-game saves, full matches and audio fidelity still need verification.
+All four 6000-field anchor pictures and counters matched the prior build.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
@@ -904,8 +963,8 @@ Three January NBA Action '95 betas read
 the college pointer table at offset `$2A4` from its base. Trace the
 index and compare revisions before inferring a bus device.
 
-Of 42 files stopping early, seven are firmware and four provisionally
-classified as utilities or peripheral software. The other 31 include
+Of 40 files stopping early, seven are firmware and four provisionally
+classified as utilities or peripheral software. The other 29 include
 14 betas. Two oversized images still lack a supported
 layout, FX-Unit Yuki and the Virtual Console Sonic & Knuckles compilation.
 The loader also rejects two World Series Baseball betas pending inspection.
