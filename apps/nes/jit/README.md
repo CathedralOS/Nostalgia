@@ -132,6 +132,56 @@ compiler from the 05825ff962779 build. US images with
 ROM loader, input and reporting with lifting disabled. The host was
 under variable CPU contention throughout.
 
+### Mapped reads, sprite lists and silent audio clocks
+
+Tier 2 reached **6.50x burst by measured CPU cycles** and **1.16x
+Tier 1**. The 7x cycle goal remains open. Wall time gave 7.03x
+burst on this contended host. Including startup and warmup gave
+6.81x burst by parent process cycles. The ratios use the mean per
+game followed by the geometric mean across games.
+
+| Image | Burst Mcycles | Tier 1 Mcycles | Tier 2 Mcycles | vs burst | vs Tier 1 | Tier 2 fps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Contra | 3136.9 | 531.2 | 452.3 | 6.94x | 1.17x | 2460.3 |
+| Super Mario Bros. 3 | 3328.2 | 625.2 | 545.6 | 6.10x | 1.15x | 2164.9 |
+
+[All 124 timing samples](mapped-benchmark.csv) include each paired
+trial and the final six measurements per tier and game. Use
+`--pairs 3` and a fresh cache to reproduce the `full` rows for
+`final8`. Tier 2 ranged from 444 to 466 Mcycles on Contra and
+532 to 554 on Mario. A separate alternating Tier 2 comparison
+against `final7` went from 505 to 438 Mcycles on Contra and
+632 to 562 on Mario. Compare candidates within each pair because
+CPU load varied between rounds.
+
+Counters in a separate instrumented run of the previous build
+recorded over 265,000 DMC deadlines on each game. Of the ordinary
+CPU steps after a window miss, RTS accounted for 60,137 on Contra
+and 24,228 on Mario. The new [read map](../../../consoles/nes/core/tiers.omg)
+checks the final RTS read and the provisional read of indexed loads.
+The [APU](../../../consoles/nes/core/audio/apu.omg) batches silent
+reader clocks and muted pulses and emits all intervening PCM samples.
+The [PPU](../../../consoles/nes/core/video/idle.omg) indexes OAM only
+while the CPU cannot change it. On hidden lines it retains attributes,
+sprite-zero checks, overflow evaluation and mapper edges.
+
+| Trial | Change relative to the paired control |
+| --- | --- |
+| reader8 | Batch silent DMC bit clocks |
+| noise8 | Group samples between noise shifts |
+| mapped8 | Allow mapped data reads and stack operations in Silicon MOS |
+| rows8 | Build per-line sprite lists. This alone regressed on Contra |
+| middle8 | Use those lists to skip fetches overwritten by the next full line |
+| direct8 | Shorten dispatch for accumulator loads and zero-page stores |
+| pulse8 | Advance muted pulse timers across reloads |
+| muted8, dac8, edge8 | Discarded noise batching, DAC lookup and sample dispatch trials |
+| final8 | Compare the retained changes against final7 |
+
+Using the sampling method below, Mario spent 30.0% of 1,085 mapped
+samples in the PPU, 21.3% in MOS and console, and 19.4% in audio.
+For Contra those shares were 25.8%, 21.0% and 27.0% of 623 mapped
+samples. Native operation and link counts stayed unchanged.
+
 ### Interpreter windows and PPU deadlines
 
 Tier 2 reached **5.68x burst by measured CPU cycles** and **1.15x
