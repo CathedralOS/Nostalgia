@@ -91,6 +91,11 @@ Both capture modes report Z80 instructions, PC, accepted interrupts,
 bank reads, accepted YM data writes and PSG writes from the Z80.
 `unmapped` counts unsupported Z80 memory transfers and `first` gives
 the first such address in decimal. The CPU count restarts on sound reset.
+When present, `unused_reads` counts reads from the Z80's undriven
+`$6000–$7EFF` range separately. `rejected_fm` is the subset of
+`unmapped` caused by unsupported YM writes. `first_fm_address` and
+`first_fm_value` give the first rejected nine-bit register and byte
+in decimal. A missing counter means zero on this build.
 YM `key_ons` counts writes raising at least one key and `dac_writes`
 counts DAC data writes from either CPU since sound reset. Each
 `*_active` counter counts stereo pairs with a nonzero contribution

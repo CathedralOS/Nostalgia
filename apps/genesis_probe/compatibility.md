@@ -789,6 +789,37 @@ anchors retained their pictures and sound counters. The synthetic
 SF-001 test covers save export and import. In-game progress saves,
 later areas and sound fidelity still require verification.
 
+## Channel 3 and Z80 read diagnostics
+
+All 1,703 first-million reports matched the SF board run. The following
+comparisons use export NTSC, P2 released and a 288,000,000 instruction
+limit. Repeat the [controller comparisons](#controller-comparisons) from
+power through field 3600. For the second pair, keep the movement inputs
+through 3600. From 3601 through 4200 compare release against holding
+Left with B when `field % 37 < 6` and C when `field % 43 < 6`.
+
+Before the [channel 3 change](../../consoles/genesis/core/audio/YM2612.md#channel-3-pitch-selection),
+the first rejected FM write in each control was `$FF` to register
+`$27`. The counts below are total rejected FM writes at 1800. After
+the change both branches had zero unmapped accesses at 1800, 3600 and
+4200.
+
+| Image | Rejections before | Field 3600 | Field 4200 |
+| --- | ---: | --- | --- |
+| Air Buster | 1 | Control showed Continue with 2,700 points. The movement run was still flying at 11,000. | Both showed Continue with different countdowns. |
+| Chakan, Sega Channel and USA/Europe | 10,631 each | Both releases moved from standing still to the stairs. | The second input moved the character from the stairs toward the torch. |
+| Akira prototype | 5,249 | Title menu versus motorcycle scene. | Bike lean and position on the road changed. No additional active FM, DAC or PSG samples in either branch after 3600. |
+
+Audio activity continued in Air Buster and Chakan. Sound quality and
+the expected audio during the motorcycle scene remain unverified.
+
+The Z80 now reports reads in `$6000–$7EFF` separately without changing
+the data returned. At 1800 the control counted 776 such reads in Star
+Odyssey and 102 in Blades of Vengeance, with no remaining misses.
+Sonic Crackers counted 15,872 such reads and 320 other misses starting
+at `$7F00`. Combat Cars counted 270 such reads and two rejected FM
+writes, the first writing `$20` to test register `$2C`.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump

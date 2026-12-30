@@ -130,7 +130,15 @@ The [YM2612](core/audio/YM2612.md) exposes byte ports, busy status, two timers, 
 
 The [scheduler](core/audio/sound.omg) runs Silicon's Z80 at one T-state per 15 master ticks when both reset and bus request are inactive. Instruction effects occur at the start. Remaining ticks carry into subsequent advances. VBlank supplies a [short INT pulse](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/system.c#L502-L514) from the video interrupt offset to the end of the first blank line, with acknowledge byte $FF. YM timer flags are polled.
 
-The Z80 sees mirrored RAM at $0000–$3FFF, YM ports at $4000–$5FFF, bank writes at $6000–$60FF, PSG writes at $7F11 and aliases, and the selected page at $8000–$FFFF. Banked transfers cover ROM, SRAM, work RAM and PSG writes. Bank and PSG transfers add [three wait states](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/memz80.c#L106-L211). Unmapped memory reads return $FF and writes drop. Both count toward `unmapped`. Separate I/O ports read $FF and discard writes.
+The Z80 sees mirrored RAM at $0000–$3FFF, YM ports at $4000–$5FFF, bank writes at $6000–$60FF, PSG writes at $7F11 and aliases, and the selected page at $8000–$FFFF. Banked transfers cover ROM, SRAM, work RAM and PSG writes. Bank and PSG transfers add [three wait states](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/memz80.c#L106-L211).
+
+[Unused reads](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/memz80.c#L110-L135)
+at `$6000–$7EFF` return [high data lines](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/memz80.c#L53-L59)
+without shifting the write-only bank latch. They count toward
+`unused_reads`. Unmapped memory reads return $FF and writes drop.
+Both count toward `unmapped`. Rejected FM writes also record the
+first latched register and value. Separate I/O ports read $FF and
+discard writes.
 
 The [mixer](core/audio/audio.omg) produces a stereo pair every 1,008 master ticks, even during sound reset. Read `memory.sound.output.frames` for the cumulative count. For zero-based frame `n`, left and right start at `2 * (n % 2048)` in `output.pcm` as signed 16-bit samples stored in unsigned words. Drain once per field to avoid overwriting older pairs. The [probe](../../apps/genesis_probe/README.md#stereo-capture) can save a WAV. Analog filtering, resampling and live playback remain open.
 
