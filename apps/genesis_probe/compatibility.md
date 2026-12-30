@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Entry records | Vector 4 | NTSC V30 | SMW64 | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,688 | 1,691 | 1,692 | 1,693 | 1,649 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 3 | 3 | 3 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 2 | 2 | 2 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 1 | 1 | 1 | 1 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Entry records | Vector 4 | NTSC V30 | SMW64 | Ya Se | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,688 | 1,691 | 1,692 | 1,693 | 1,694 | 1,650 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 3 | 3 | 3 | 3 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 2 | 2 | 2 | 2 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 1 | 1 | 1 | 1 | 1 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 3 | 3 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -1310,7 +1310,8 @@ Racing reached a million instructions. Both 1800-field replays for
 each showed an NTSC requirement with no active audio. Ya Se Chuan
 Shuo also reached the limit on PAL, but both replays stopped after
 1,116,316 instructions on the same odd address as NTSC (`$1E9701`).
-The Z80 reported 22 unmapped accesses, first at `$8000`.
+The Z80 reported 22 unmapped accesses, first at `$8000`. See the
+[later cartridge retest](#ya-se-chuan-shuo-and-wu-kong-wai-zhuan).
 
 Super Skidmarks stopped on an NTSC HV counter read at `$C00008`
 after 85,235 instructions. On PAL the two 1800-field runs showed
@@ -1512,7 +1513,76 @@ remain unverified. The two-thread fleet matched serial execution for
 all four movement tapes at 1800. The four 6000-field regression
 anchors retained their pictures and sound counters.
 
+## Ya Se Chuan Shuo and Wu Kong Wai Zhuan
+
+Ya Se Chuan Shuo (`095B9A15`) stopped after 979,266 instructions on
+NTSC. The Z80 read bank `$400000` through `$8000` before the MC68000
+called the odd address `$1E9701` from `$1E4CC6`. Connecting the
+[four cartridge registers](../../consoles/genesis/core/SRAM.md#backup-ram-without-a-header)
+alone got it to the limit with FM activity and no unmapped Z80
+accesses. With the backup RAM changes as well, this was the only
+changed report in the full scan. All 1693 previous limit results
+matched exactly.
+
+Use export NTSC, a ceiling of 288 million instructions and a released
+second pad. Pulse Start on pad one for six fields every 90 fields
+from 300 through the pulse at 1020. Compare releasing the pad with
+holding Right and adding B when `field % 37 < 6` from 1350. At 1800
+both Ya Se revisions showed the castle and both Wu Kong revisions
+showed dialogue. For the three images previously reaching 1800, all
+six pictures and reports matched the previous build. Both PAL runs
+of `095B9A15` also reached the castle.
+
+For longer runs use the Start pulses and then C when `field % 30 < 6`
+starting at 1200. In Wu Kong (`0BD70E54`), switch to Right at 4200.
+At 4600 the character had crossed the village while the released
+control stayed on the left.
+
+In Ya Se, continue the C pulses through 10999. At 11060, Left and
+Down from 11000 each moved the player away from the bedside in the
+requested direction. Releasing the pad left the player by the bed.
+To reach the next conversation, use these changes at field boundaries.
+
+| First field | Pad one |
+| ---: | --- |
+| 11000 | Left |
+| 11078 | Down |
+| 11318 | Right |
+| 11358 | Down |
+| 11758 | Release directions |
+
+Holding Left or Right instead from 11758 left the same dialogue on
+screen at 12200 in `095B9A15`. Right gave the same picture in
+`6C097CB1`. C pulses at `field % 30 < 6` from 11758 to 12799 followed
+by Right still showed the conversation at 13000.
+For a working route, pulse A instead when `field % 30 < 6` from
+11758 to 12299. At 12300 the other character had left and the text
+box had closed. The same pulses with B left the dialogue open.
+Hold Down from 12300 and switch to Right at 12400. Both revisions
+showed the same village scene at 12600. Releasing the pad after
+the A pulses in `095B9A15` kept the player inside.
+
+All 44 new captures had FM and PSG activity and zero unmapped Z80
+accesses. Both Ya Se revisions also used the DAC. The counters
+cannot confirm audio fidelity.
+
+After a million instructions on erased RAM, both Ya Se images had
+cleared 4096 bytes and both Wu Kong images had cleared 1400 of 8192.
+For each image, write markers at `$200001`, `$201001` and the last
+odd byte. Export, power up with blank memory, import and reset.
+All three markers survived in each case. This checks the board API.
+Saving and loading through the games' menus still need testing.
+
+The two-thread fleet matched serial execution for all four movement
+tapes at 1800. Sonic, Ristar, Shinobi III and Gunstar Heroes retained
+their 6000-field pictures and audio counters.
+
 ## Remaining groups
+
+Fatal Rewind passes the short scan. Both 1800-field NTSC runs with
+the Start pulses above stop after 3,356,769 instructions at address
+`$FFFFFF` with no sound CPU activity. Trace the exception leading to
+that address before attributing the stop to the processor or board.
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
 one color and no active sound. Tenchi o Kurau III reaches the limit
@@ -1522,7 +1592,7 @@ The Beavis and Butt-Head beta scans 2,097,152 words starting at
 `$400000` before faulting at `$800000`, still at PC `$1E4EE`.
 The retail release completes the same replay.
 
-Of 10 NTSC files stopping early, one is firmware and three are provisionally
-classified as utilities or peripheral software. The other six include
+Of nine NTSC files stopping early, one is firmware and three are provisionally
+classified as utilities or peripheral software. The other five include
 four beta labels, one with the [layout match](#phantasy-star-iv-layout-check)
 above. All images loaded, including duplicates and firmware.
