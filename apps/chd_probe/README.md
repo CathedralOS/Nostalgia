@@ -2,6 +2,10 @@
 
 This opt-in Windows x86-64 probe reads CHD v5 media using a native [libchdr](https://github.com/rtissera/libchdr/tree/72db197125ab29f1ef3bec4066884ec0e10851c8) build. The native dependency is confined to [host/chd](../../host/chd). No external DLL is required for the pure [track](../../media/discs/formats/chd_tracks.omg) and [ISO 9660](../../media/discs/formats/iso9660.omg) tests.
 
+## Initial store queue contents
+
+For a GD-ROM direct launch, append `--with-zero-sq` after the profile and optional `--with-flash`, before field capture or tracing. For example, `65000000 --gdrom-g2apro-zero-pad-extended --with-flash --with-zero-sq --dump-field` starts both SH-4 queues with eight zero words each. The report names this assumption. The default still stops if a first transfer depends on unwritten words. Both modes perform the usual MMU checks and submit all 32 bytes to the destination.
+
 ## Build and run
 
 For a private 128 KiB [Dreamcast flash device](../../consoles/dreamcast/README.md#optional-flash-service) alongside SYSINFO and GD-ROM, use `--gdrom-flash` in place of `--gdrom`. To add the same device to any other GD-ROM profile, supply the instruction count and append `--with-flash` after the profile, before an optional field dump or `--trace-window`. For example, `150000000 --gdrom-g2apro-zero-pad-extended --with-flash` retains the selected AICA diagnostic behavior and installs the FLASHROM vector at `0x8C0000B8`. Both forms opt in explicitly. Duplicate requests are rejected. The call count includes handled requests that return errors. Changes last for the current run. No flash file is read or written.
