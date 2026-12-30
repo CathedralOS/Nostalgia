@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,619 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 7 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,623 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 9 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 13 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -952,6 +952,34 @@ cover memory mirrors, the low byte lane and save export and import.
 In-game saves, full matches and audio fidelity still need verification.
 All four 6000-field anchor pictures and counters matched the prior build.
 
+## Addressed development images
+
+Four World Series Baseball betas store out-of-order records with
+explicit load addresses. The [loader](README.md) checks the observed
+record signatures, header, reset vector and bounds. It keeps the gap
+bytes separate from the input. Filling the gaps with zero in a local
+comparison gave the same first-million report as `$FF` for all four.
+Each original ZIP and raw member matched an independently assembled
+linear image at that limit. All 1,663 earlier limit reports matched.
+
+| Build | Linear prefix | Records | Unwritten intervals within ROM | Previous stop |
+| --- | ---: | ---: | ---: | --- |
+| December 22, 1993 | 24 | 905 | 4 | Header at file offset `$124`, rejected |
+| March 4, 1994 | 24 | 883 | 5 | Header at file offset `$124`, rejected |
+| January 14, 1995 | 2,056 | 1,747 | 6 | `$4132` at PC `$1340` |
+| January 18, 1995 | 2,056 | 1,753 | 6 | `$4741` at PC `$102` |
+
+Use the [standard pair](#controller-comparisons) with a 288,000,000
+instruction limit. At 1800 and 3600 the first two builds showed the
+scoreboard with P1 released. The movement branches reached the batter
+and pitcher at 1800. By 3600 the December build showed one out
+and the March build had a full count. Both had FM, DAC and PSG
+activity with zero unmapped Z80 accesses. The December movement
+recording also passed a two-thread fleet replay ending at 1800.
+The January builds ran with FM and DAC activity but the frame probe
+rejected the first visible row. The linear January 16 build showed
+the same issue. All three ended field 1800 with VDP R16 set to `$21`.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
@@ -963,9 +991,8 @@ Three January NBA Action '95 betas read
 the college pointer table at offset `$2A4` from its base. Trace the
 index and compare revisions before inferring a bus device.
 
-Of 40 files stopping early, seven are firmware and four provisionally
-classified as utilities or peripheral software. The other 29 include
-14 betas. Two oversized images still lack a supported
+Of 36 files stopping early, seven are firmware and four provisionally
+classified as utilities or peripheral software. The other 25 include
+10 betas. Two oversized images still lack a supported
 layout, FX-Unit Yuki and the Virtual Console Sonic & Knuckles compilation.
-The loader also rejects two World Series Baseball betas pending inspection.
 BERZERK.ZIP contains an interleaved SMD image.
