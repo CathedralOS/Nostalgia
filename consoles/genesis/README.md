@@ -6,7 +6,13 @@ Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video por
 
 ## Run the checks
 
-Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, `processors/z80` and MC68000 ABCD, SBCD, RESET and STOP support for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
+Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, `processors/z80` and MC68000 ABCD, SBCD, RESET, STOP and `step_with_tas` support for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
+
+Both execution paths in [console.omg](console.omg) use the original
+[Genesis TAS behavior](https://gendev.spritesmind.net/files/md/tech/Genesis%20Software%20Development%20Manual%20%5BVersion%202.0%5D%20%5B1991-07-09%5D.pdf#page=12).
+The bus drops the write phase of a memory TAS. Reads, flags, timing and
+data register updates still follow the MC68000. Later hardware variants
+with a working memory write are outside this board model.
 
 ~~~sh
 omega build --offline --compare-tests media/cartridges/build.omg

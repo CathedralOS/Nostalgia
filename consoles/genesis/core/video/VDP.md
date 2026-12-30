@@ -197,6 +197,22 @@ Level 6 arrives 770 master clocks into the first blank line in H32,
 and frame boundaries. Both requests latch even with their enables off.
 Register 0 bit 4 gates level 4 and register 1 bit 5 gates level 6.
 
+For status bit 7, the [68000 bus](../memory.omg) samples through the
+operand read. A flag raised during an instruction can be visible before
+the CPU acknowledges the interrupt. Each preceding transfer accounts
+for four CPU clocks, or 28 master clocks. For a
+[MOVE.W into Dn](https://github.com/larsbrinkhoff/m68k-microcode/blob/master/doc/Yacht.txt#L375-L390),
+the interpreter's opcode fetch takes the place of the final prefetch in
+the count. The sample offset is 28 ticks for (An) and 84 ticks for
+absolute long. This approximates the end of the read cycle. It omits
+internal address calculation delays, bus waits and subcycle pin timing.
+
+The offset starts at zero for each instruction in a raster slice.
+Reading status still cancels a pending command. The preview leaves the
+beam, request latch and device clocks alone until retirement. Other
+status bits retain instruction-start timing. Direct device reads and
+DMA use zero offset.
+
 The board selects the highest enabled request at the next instruction
 boundary. It clears only that request on successful autovector entry.
 Acknowledgment is modeled at the start of entry. Exact bus phase, changes
