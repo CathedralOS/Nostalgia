@@ -130,6 +130,31 @@ and [MAME's four documented page selections](https://github.com/mamedev/mame/blo
 Mirroring throughout each 64 KiB page is an assumption. No other pages
 are enabled on those boards.
 
+## Realtec cartridges
+
+The [Realtec decoder](realtec.omg) selects the final 8 KiB of a
+512 KiB ROM at power and board reset. This block repeats throughout
+the 4 MiB window, including the 68000 vectors. The game programs the
+two address lines below before enabling the rest of the ROM. The
+68000, VDP DMA and banked Z80 use the same mapping.
+
+| Byte address | Effect before enable |
+| --- | --- |
+| `$402000` | Bits 0 and 1 select which of byte address bits 17 and 18 to override. |
+| `$404000` | Bits 0 and 1 supply the levels for those overrides. |
+| `$400000` | Setting bit 0 enables the full ROM and locks both settings until board reset. |
+
+All other address bits below 19 pass through once enabled. The
+registers are write-only. Unselected data reads use the normal
+prefetch approximation. The mapping follows the [startup
+mirror](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L986-L999)
+and [hardware-tested address selection](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1864-L1920)
+in Genesis Plus GX. The high byte of word writes follows
+[MAME's lane selection](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L833-L849).
+Word strobes and the cartridge reset signal during a TMSS header
+check still need physical confirmation. The board starts without a
+TMSS boot ROM.
+
 ## SMW64 cartridge
 
 The [SMW64 board](smw64.omg) has a 1 MiB ROM. The lower 512 KiB
