@@ -104,6 +104,11 @@ header. Drawing is skipped. The
 output path must be new. A CPU stop or exhausted budget creates no file.
 An output failure returns 9 and can leave a partial new file.
 
+If the 68000 accesses the empty expansion window, a separate line
+reports `empty_reads`, `empty_writes` and the first byte address of
+each in decimal. Zero for an address means no such access occurred.
+Check unexpected traffic for missing cartridge registers or bad pointers.
+
 Both capture modes report Z80 instructions, PC, accepted interrupts,
 bank reads, accepted YM data writes and PSG writes from the Z80.
 `unmapped` counts unsupported Z80 memory transfers and `first` gives

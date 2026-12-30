@@ -41,6 +41,16 @@ once at power. The 68000, external DMA and the Z80 bank see the same
 registers. A copy of the board retains the latch values. These volatile
 bytes stay separate from the persistent save buffer.
 
+Without an expansion decoder, bank selector or Super Fighter board,
+68000 data reads at `$400000–$7FFFFF` sample the next instruction word.
+Byte reads take the addressed lane and writes have no effect. Compare
+the [Genesis Plus GX default map](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L361-L371)
+and its [open bus reads](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L42-L62).
+This is the same prefetch approximation used for absent Mega-CD ports.
+Instruction fetches, external DMA and Z80 banking do not use this
+fallback. A missing board identification can now look like an empty
+window, so check bank switching and saves separately on unknown boards.
+
 The affected boards lack a reliable mapper field. Some share the same
 serial even though different address pins select the second register.
 We filter by size and header checksum, then use the CRC-32 of the
