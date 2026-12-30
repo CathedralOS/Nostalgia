@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,563 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 23 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 39 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,581 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 19 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 25 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -441,11 +441,49 @@ buttons. Periodic B means `field % 37 < 6` and periodic C means
 These comparisons demonstrate early interaction. Longer progression,
 audio fidelity, save retention and accessory checks are still open.
 
+## Cartridge register replays
+
+[Cartridge registers](../../consoles/genesis/core/SRAM.md#expansion-registers)
+cleared 16 read faults and four write faults at `$400000` or `$400004`.
+All other reports matched, including 1,603 previous instruction-limit
+results. The 20 files contain 18 distinct payloads. The Revenge of Fu
+Manchu and Ling Huan Daoshi are identical, as are the two Thunderbolt II
+images. This leaves 80 early stops across 78 payloads.
+
+Each of the 18 completed the [1800-field pair](#controller-comparisons)
+with FM activity. Five had Z80 writes rejected at `$4001`. The first
+rejected write targeted YM register `$14D` in Chao Ji Mahjong Club,
+`$182` in Zhan Qi Chinese Battle Chess, and `$18E` in Chao Ji Poker,
+Feng Shen Ying Jie Chuan and Shui Hu Zhuan. The four anchor games
+matched their previous 6000-field pictures and sound reports.
+
+For the longer pairs, start again from power with the original Start
+presses through field 1025. Keep P2 released. Apply any extra menu
+presses to both runs. Starting at field 2000 on the movement run only,
+hold Right when `field % 360 < 230` and Left otherwise. Add B when
+`field % 37 < 6` and C when `field % 83 < 6`.
+
+| Field | Extra presses | Observations against released controls |
+| ---: | --- | --- |
+| 2400 | Start at 1200 for six fields | Lion King II scrolled to a second animal. In The Revenge of Fu Manchu the player moved past the bench. |
+| 2400 | A for six fields every 90 from 1200 through 1920 | Shui Hu Zhuan left dialogue and the character moved toward the door. Zhan Qi stayed on the chessboard. |
+| 2700 | Start at 1200 for six fields | Both games resumed from pause. Thunderbolt II scored 400 versus zero. Super Bubble Bobble had three lives versus two. |
+| 2700 | None | Squirrel King reached an indoor area. Tiny Toon Adventures 3 moved right from the left edge. San Guo Yan Yi changed combat positions without scoring. |
+| 2700 | C for six fields every 90 from 1200 through 1920 | Chao Ji Poker dealt a hand and the raised cards changed. Wu Kong Wai Zhuan advanced a scene. Feng Shen Ying Jie Chuan showed the map in both runs. |
+
+The other 1800-field observations were a portrait in 16 Zhang Mahjong II,
+tile tables in Chao Ji Mahjong Club and Ma Jiang Qing Ren, a card selector
+in Du Shen Zhi Meng Huan Poker, a portrait selector in Feng Kuang Tao Hua
+Yuan and a prompt in Hei Tao 2. Menu response, dialogue and a changed
+picture alone do not establish playable rounds. Longer play, expected
+audio and save behavior remain open.
+
 ## Remaining groups
 
-Fourteen reads and five writes stop at `$400000`, just past the linear
-window. Inspect the cartridge and expansion hardware before extending
-the mapping. Seven reads stop at `$A13000`. All six reads at
+Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
+require separate verification. Seven reads stop at `$A13000` and three
+writes at `$A13002`. Three NBA Action '95 images read `$6C6261`.
+Caesars Palace and Ex-Mutants stop on memory TAS. All six reads at
 `$A12001` are Sega CD firmware probes, tracked separately from games.
 Of ten ZIP payloads over 4 MiB,
 seven still lack a supported board layout. One other ZIP contains an

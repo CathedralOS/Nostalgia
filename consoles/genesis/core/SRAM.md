@@ -1,4 +1,4 @@
-# Cartridge backup memory
+# Cartridge backup memory and expansion registers
 
 [The device](sram.omg) models a low byte lane on a linear or banked
 cartridge. The [Sega Genesis Software Development Manual, v2.0, p. 26](https://gendev.spritesmind.net/files/md/tech/Genesis%20Software%20Development%20Manual%20%5BVersion%202.0%5D%20%5B1991-07-09%5D.pdf#page=26)
@@ -7,6 +7,36 @@ $200000–$203FFF and $200000–$20FFFF windows, respectively.
 [Header fields](https://www.plutiedev.com/rom-header) describe the
 device type and range. [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L400-L412)
 also enables separate SRAM at power-on.
+
+## Expansion registers
+
+[The cartridge mapping](linear.omg) selects an [expansion decoder](expansion.omg)
+once at power. The 68000, external DMA and the Z80 bank see the same
+registers. A copy of the board retains the latch values. These volatile
+bytes stay separate from the persistent save buffer.
+
+The affected boards lack a reliable mapper field. Some share the same
+serial even though different address pins select the second register.
+We filter by size and header checksum, then use the CRC-32 of the
+uncompressed cartridge to select the wiring for known dumps. A different
+dump needs independent identification. The fourfold overdump of Chao Ji
+Poker has the same hardware as the 1 MiB image. No ROM bytes change.
+
+| Decoder | Address selection | Upper data byte |
+| --- | --- | --- |
+| Creaton A1 or A12 | $400000 and either $400002 or $401000 | $90, $D3 |
+| Two latches | $400000 through $400007, A2 selects the latch, A1 is ignored | Last byte written, initially zero |
+| Fixed outputs | $400000, $400002, $400004, $400006 | $55 $0F $AA $F0, $55 $0F $C9 $18 or $63 $98 $C9 $18 |
+| Partial fixed outputs | First pair or only $400004 | $55 $0F or $C9 |
+
+The [Genesis Plus GX board table](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L162-L226)
+documents these layouts by stored and calculated ROM checksums. Compare
+[MAME's Creaton address selection](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L726-L756)
+and [PicoDrive's latch masks](https://github.com/notaz/picodrive/blob/master/pico/carthw.cfg#L418-L462).
+Only the documented register words are decoded here. Wider mirrors,
+the undriven low lane (modeled as zero) and word writes to the byte
+latches need hardware confirmation. Unselected addresses, instruction
+fetches and writes to fixed outputs still fault.
 
 ## Parallel memory selection at power
 
