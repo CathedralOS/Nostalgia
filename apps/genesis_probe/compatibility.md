@@ -2186,6 +2186,60 @@ the room. The Right run left them beside the bed. Both had FM and
 DAC activity and zero unmapped Z80 transfers. Later objectives
 and sound fidelity remain unverified.
 
+## Periodic bus waits and Pac-Man 2
+
+On Pac-Man 2 – The New Adventures (USA), release P2. Press P1 Start
+for six fields beginning every 90 fields from 300 through 1020 and
+every 150 from 2250 through 2700. On 2800–3199 hold Right and add B
+when `field % 53 < 7`. From 3200 hold Left or Right alone. At 3300
+the crosshair reached opposite edges of Village Way.
+
+Previously the sound driver cleared its command queue at `$501C4`
+during field 947. The first clear ran at master tick `$BAEE5` and
+the last at `$BB1E7`. VINT intervened before `$501D4` could install
+the empty markers. The interrupt handler read zero commands and
+`$4F764` set the pause byte at `$FFC014`. The driver skipped channel
+updates even while the Z80 kept polling the timer. With
+[periodic bus waits](../../consoles/genesis/PROVENANCE.md#periodic-bus-waits)
+the first clear ran after VINT at `$C9552`.
+
+On the Right tape, FM key-ons since sound reset went from zero to 167
+at 3300. Of the last 532,670 stereo pairs, 530,313 had a nonzero
+sample, up from zero. For a longer check take the Left branch through
+3300. Keep holding Left on 3301–4049 with B when `field % 60 < 10`
+and C when `field % 150 < 10`. Switch to Left or Right alone on
+4050–4200. The view scrolled to the house and the crosshair again
+reached opposite edges. Both branches had 371 key-ons and 10,926
+DAC writes. Puzzle progression and audio fidelity remain unverified.
+
+The [Micro Machines speedboat](#sound-bus-transfer-time) now writes
+`$08` to [YM2612 register `$21`](../../consoles/genesis/core/audio/YM2612.md#sound-limits).
+Modeling phase reset cleared the one rejected write in the throttle
+replay. The last ten seconds at 4600 had 530,956 active stereo pairs
+out of 532,670. Steering still changed the picture at 3950 and the
+race reached 5650 with FM activity and zero unmapped Z80 transfers.
+
+All 1,703 first-million reports changed with the clock adjustment.
+The same 1,694 reached the limit and the nine early stops kept their
+categories. Both [explicit lane replays](#explicit-lane-replays)
+still matched retail and the sixteen short NFL Left and Right pairs
+still produced different pictures.
+
+All four [6000-field movement tapes](README.md#longer-gameplay-checks)
+changed picture. Each had active FM, DAC and PSG and zero unmapped
+Z80 transfers. For the following checks keep P2 released.
+
+| Game | Field 6000 | Follow-up |
+| --- | --- | --- |
+| Sonic | Green Hill loop, 28 rings | Left or Right alone on 6001–6080 moved to opposite sides of the loop |
+| Ristar | At the ledge | Left or Right alone to 6080 gave the same picture. Add C when `field % 60 < 20` on 6001–6240 to reach the left edge or stay at the wall |
+| Shinobi III | Forest, 3700 points, previously cave with 4650 | Left or Right alone on 6001–6080 scrolled to different sections of the woods |
+| Gunstar Heroes | Defeat, previously still fighting | Release input after 6000. At 6080 the game asked to continue. Start on 6100–6105 restored play by 6400 while the control stayed at the prompt. Holding B with Left or Right on 6401–6530 kept the player near the start or advanced to the first enemies |
+
+The earlier cave and combat outcomes remain replay differences.
+These checks establish continued control. They leave the accuracy
+of the changed timing and audio open.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have

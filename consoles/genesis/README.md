@@ -38,7 +38,15 @@ omega build --offline --build-dir build/genesis apps/genesis_probe/build.omg
 
 ## Execution contract
 
-Each `step` checks the [sampled video interrupt level](core/video/VDP.md#interrupts) against the CPU mask before fetching an instruction. A control port write that enables a pending request can raise the live level after this sample. Successful interrupt entry consumes 44 CPU clocks and advances both video and sound before fetching the handler. Only the handler instruction counts toward the instruction budget. Failed entry leaves the request pending.
+Each `step` checks the [sampled video interrupt level](core/video/VDP.md#interrupts) against the CPU mask before fetching an instruction. A control port write that enables a pending request can raise the live level after this sample. Successful interrupt entry consumes 44 CPU clocks plus bus waits and advances both video and sound before fetching the handler. Only the handler instruction counts toward the instruction budget. Failed entry leaves the request pending.
+
+The first successful CPU transfer in each new 128-clock interval
+costs [two extra clocks](PROVENANCE.md#periodic-bus-waits) unless
+it writes a VDP port. A VDP write still observes FIFO backpressure.
+The delay adds to any granted sound bus wait and shifts later operands
+in the instruction. Reset starts in interval zero. STOP idle time
+and DMA stalls advance the interval without carrying a debt forward.
+Keep `memory.bus_period` with the CPU clock when forking a board.
 
 Guest `RESET` reports a pulse on VRES and advances 132 processor clocks.
 Only power initializes the Sega ROM page registers. A board reset
