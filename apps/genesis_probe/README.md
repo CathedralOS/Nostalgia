@@ -36,7 +36,15 @@ lists to fit the host command line.
 
 The [probe](main.omg) runs the board with no expansion, both controllers released by default and a cartridge mapped from address zero. For a single report the optional decimal instruction limit is 1 to 10,000,000. The default is 100,000. The report gives the reset vector, retired instruction count, CPU-derived master ticks, stop PC, opcode, access address and reason. Reaching the budget can indicate an idle loop.
 
-Input files are limited to 16 MiB. Linear images must fit the 4 MiB cartridge window. [Sega banked images](../../consoles/genesis/core/SRAM.md#rom-pages) can contain up to 8 MiB. [T-5740](../../consoles/genesis/core/SRAM.md#t-5740-cartridges) uses an 8 MiB image and SPI saves. ZIP32 uses the [shared reader](../../media/cartridges/zip_reader.omg) and verifies the member CRC. Existing cartridge suffixes have priority. If no such member exists, a single .md, .gen or .bin member of at least 512 bytes is eligible. Selection alone does not establish a valid cartridge. Interleaved SMD, unidentified mappers and add-on systems remain unsupported. Firmware may execute without its required hardware.
+Input files are limited to 16 MiB. Linear images must fit the 4 MiB cartridge window. [Sega banked images](../../consoles/genesis/core/SRAM.md#rom-pages) can contain up to 8 MiB. [T-5740](../../consoles/genesis/core/SRAM.md#t-5740-cartridges) uses an 8 MiB image and SPI saves. ZIP32 uses the [shared reader](../../media/cartridges/zip_reader.omg) and verifies the member CRC. Existing cartridge suffixes have priority. If no such member exists, a single .md, .gen or .bin member of at least 512 bytes or a block-aligned .smd member is eligible. Selection alone does not establish a valid cartridge. Unidentified mappers and add-on systems remain unsupported. Firmware may execute without its required hardware.
+
+For raw or archived [SMD images](../../media/cartridges/genesis_image.omg),
+the probe and fleet runner look for a split SEGA identifier after the
+512-byte copier header. Each 16 KiB block stores odd bytes first, then
+even bytes. The loader restores complete blocks into at most 4 MiB
+and checks the resulting system field. A linear Genesis header takes
+precedence. See [block layout](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/loadrom.c#L216-L230)
+and [copier header size](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/loadrom.c#L666-L680).
 
 The [Genesis loader](../../media/cartridges/genesis_header.omg) restores
 swapped byte lanes in the private image buffer when the system field
