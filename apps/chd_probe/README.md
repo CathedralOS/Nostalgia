@@ -2,6 +2,30 @@
 
 This opt-in Windows x86-64 probe reads CHD v5 media using a native [libchdr](https://github.com/rtissera/libchdr/tree/72db197125ab29f1ef3bec4066884ec0e10851c8) build. The native dependency is confined to [host/chd](../../host/chd). No external DLL is required for the pure [track](../../media/discs/formats/chd_tracks.omg) and [ISO 9660](../../media/discs/formats/iso9660.omg) tests.
 
+## Dreamcast compatibility sweep
+
+After [building the probe](#build-and-run), use [sweep.py](sweep.py) with Python 3.10 or later. Keep the inventory, results and PNGs under an ignored local directory. The example uses an existing directory of top-level CHDs in `$library`.
+
+```powershell
+$probe = 'build/chd-probe/omega-program.exe'
+$inventory = 'build/images.csv'
+python apps/chd_probe/sweep.py inventory --library $library --inventory $inventory
+python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/baseline --jobs 2
+python apps/chd_probe/sweep.py report --inventory $inventory --out build/baseline
+```
+
+The inventory is created once. It records the size and v5 header digest where readable, without verifying every hunk. Filename tags are hints. Each regional release, disc, demo and unreadable entry retains its own row. Use a separate local catalog for reviewed game identities and non-game media. Image counts alone cannot establish unique game coverage.
+
+Each worker launches a fresh direct-entry process with `--gdrom-g2apro-zero-pad-extended --with-flash --dump-field` and no input. This profile uses synthetic services and assumed register behavior. The default 65 million instructions are for finding early stops. A timeout measures host wall time. Repeat the command to resume after interruption. Use one writer per output directory. The runner checks the inventory, probe, adjacent chdr.dll, profile, budget and timeout before reusing results. Use a new directory for each changed configuration. Use `--retry` with `--match` to replace a subset in place.
+
+```powershell
+python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/ta --previous build/baseline --stop 'bus fault 0xA05F8144' --stop 'bus fault 0xA05F8140'
+python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/long --match Troia --steps 700000000 --timeout 600
+python -B apps/chd_probe/test_sweep.py
+```
+
+A numbered JSON file records the stop and any scanout observation for that zero-based row. A nonuniform composed field also gets a PNG for review. A candidate, a successful process exit or a budget stop alone never establishes a boot. Inspect the screen, reproduce it from disc in another directory and record the field hash, milestone, profile and required input locally. Distinguish startup prompts from title, menu and gameplay.
+
 ## Initial store queue contents
 
 For a GD-ROM direct launch, append `--with-zero-sq` after the profile and optional `--with-flash`, before field capture or tracing. For example, `65000000 --gdrom-g2apro-zero-pad-extended --with-flash --with-zero-sq --dump-field` starts both SH-4 queues with eight zero words each. The report names this assumption. The default still stops if a first transfer depends on unwritten words. Both modes perform the usual MMU checks and submit all 32 bytes to the destination.

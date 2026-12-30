@@ -1,0 +1,237 @@
+// GBA execution run view, peripheral catch-up (`sync_peripherals`), and
+// event-horizon calculators (`next_hardware_horizon`, `next_halted_horizon`).
+//
+// Owns `GbaRunView<'mem>` (zero-copy execution context shared by `console.omg`,
+// `execution/tier1_chain.omg`, and `execution/tier2_dispatch.omg`) so execution
+// modules form a clean acyclic dependency graph.
+
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_core}/event_wheel.omg;
+use bus/dma.omg;
+use bus/memory_map.omg;
+use bus/timers.omg;
+use io/apu.omg;
+use io/cartridge.omg;
+use ppu/ppu.omg;
+
+// Zero-copy borrowed execution view shared by both `GbaConsole<'mem>` and
+// `GbaConsoleState` + `GbaMemoryBacking<'mem>` entry points.
+public data GbaRunView<'mem> {
+    cpu: @'mem mutable |arm_regs|::ArmCoreState;
+    bus: |memory_map|::GbaBus<'mem>;
+    event_wheel: @'mem mutable |event_wheel|::EventWheel<32>;
+    cache_epoch: u64;
+    tier1_enabled: bool8;
+    tier1_blocks_executed: u64;
+    tier1_ops_executed: u64;
+    tier2_enabled: bool8;
+    tier2_blocks_executed: u64;
+}
+
+// Catch up PPU, Timers, APU Direct Sound FIFOs + Stereo PCM synth, Cartridge
+// save media, and any triggered DMA channels up to `view.cpu.total_cycles`.
+public machine sync_peripherals<'mem>(
+    view: @mutable GbaRunView<'mem>
+)
+    reaches none
+{
+    // Absorb any DMA cycles triggered synchronously during CPU MMIO writes.
+    let mmio_dma_cycles: u64 = view.bus.board.dma_cycles_accumulated;
+    view.bus.board.dma_cycles_accumulated = 0u64;
+    view.cpu.total_cycles = view.cpu.total_cycles +% mmio_dma_cycles;
+
+    let target_cycle: u64 = view.cpu.total_cycles;
+    let prev_cart_cycle: u64 = view.bus.board.ppu.last_sync_cycle;
+    let elapsed_for_cart: u32 = match target_cycle > prev_cart_cycle {
+        true -> ((target_cycle - prev_cart_cycle) & 0xFFFF_FFFFu64) as u32,
+        false -> 0u32
+    };
+
+    let _ppu_res: |ppu|::PpuSyncOutcome = |ppu|::sync_ppu(
+        @mutable view.bus.board.ppu,
+        target_cycle,
+        view.bus.memory.palette_ram[..],
+        view.bus.memory.vram[..],
+        view.bus.memory.oam[..],
+        @mutable view.bus.memory.framebuffer[..],
+        @mutable view.bus.board.interrupts,
+        @mutable view.bus.board.dma
+    );
+
+    let timers_active: bool8 = (((view.bus.board.timers.channels[0u64].control | view.bus.board.timers.channels[1u64].control) | (view.bus.board.timers.channels[2u64].control | view.bus.board.timers.channels[3u64].control)) & |timers|::TIMER_CTRL_ENABLE) != 0u16;
+    let timer_res: |timers|::TimerSyncOutcome = match timers_active {
+        true -> |timers|::sync_timers(@mutable view.bus.board.timers, target_cycle, @mutable view.bus.board.interrupts),
+        false -> {
+            match target_cycle > view.bus.board.timers.last_sync_cycle {
+                true -> {
+                    view.bus.board.timers.last_sync_cycle = target_cycle;
+                },
+                false -> {}
+            };
+            |timers|::TimerSyncOutcome {
+                timer0_overflows: 0u32,
+                timer1_overflows: 0u32,
+                total_overflows: 0u32
+            }
+        }
+    };
+
+    let _apu_dma_0: bool8 = match timer_res.timer0_overflows != 0u32 {
+        true -> |apu|::on_timer_overflow(@mutable view.bus.board.apu, 0u64, timer_res.timer0_overflows, @mutable view.bus.board.dma),
+        false -> false
+    };
+    let _apu_dma_1: bool8 = match timer_res.timer1_overflows != 0u32 {
+        true -> |apu|::on_timer_overflow(@mutable view.bus.board.apu, 1u64, timer_res.timer1_overflows, @mutable view.bus.board.dma),
+        false -> false
+    };
+
+    match (target_cycle > view.bus.board.apu.last_sync_cycle) && ((target_cycle -% view.bus.board.apu.last_sync_cycle) >= |apu|::APU_CYCLES_PER_SAMPLE) {
+        true -> |apu|::sync_apu(@mutable view.bus.board.apu, target_cycle),
+        false -> {}
+    };
+
+    match elapsed_for_cart != 0u32 {
+        true -> {
+            let save_was_busy: bool8 = |cartridge|::cartridge_is_save_busy(@view.bus.board.cartridge);
+            match save_was_busy || view.bus.board.cartridge.gpio.enabled {
+                true -> {
+                    |cartridge|::cartridge_advance_cycles(@mutable view.bus.board.cartridge, @mutable view.bus.memory.save_ram[..], elapsed_for_cart);
+                    match save_was_busy {
+                        true -> {
+                            view.bus.board.dirty_aux_mask = view.bus.board.dirty_aux_mask | |memory_map|::DIRTY_AUX_SAVE_RAM;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    let any_pending_dma: bool8 = (view.bus.board.dma.channels[0u64].pending_trigger || view.bus.board.dma.channels[1u64].pending_trigger) || (view.bus.board.dma.channels[2u64].pending_trigger
+        || view.bus.board.dma.channels[3u64].pending_trigger);
+    let need_dma: bool8 = match any_pending_dma {
+        false -> false,
+        true -> {
+            let dma_ready: bool8 = |dma|::tick_dma_startup(@mutable view.bus.board.dma, elapsed_for_cart as u64);
+            dma_ready || |dma|::has_ready_dma(@view.bus.board.dma)
+        }
+    };
+    transition need_dma {
+        false -> {},
+        true -> run_triggered_dma(view, target_cycle)
+    }
+
+    machine run_triggered_dma(
+        view: @mutable GbaRunView<'mem>,
+        target_cycle: u64
+    )
+        reaches none
+    {
+        _ = |memory_map|::service_pending_dma(@mutable view.bus, target_cycle);
+        let extra_dma_cycles: u64 = view.bus.board.dma_cycles_accumulated;
+        view.bus.board.dma_cycles_accumulated = 0u64;
+        view.cpu.total_cycles = view.cpu.total_cycles +% extra_dma_cycles;
+    }
+}
+
+public machine next_hardware_horizon<'mem>(
+    view: @GbaRunView<'mem>,
+    fallback_cycle: u64
+) -> u64
+    reaches none
+{
+    let ppu_next: u64 = |ppu|::next_ppu_event_cycle(@view.bus.board.ppu);
+    let after_ppu: u64 = match ppu_next < fallback_cycle {
+        true -> ppu_next,
+        false -> fallback_cycle
+    };
+    let timers_en: bool8 = (((view.bus.board.timers.channels[0u64].control | view.bus.board.timers.channels[1u64].control) | (view.bus.board.timers.channels[2u64].control | view.bus.board.timers.channels[3u64].control)) & |timers|::TIMER_CTRL_ENABLE) != 0u16;
+    let after_timers: u64 = match timers_en {
+        true -> |timers|::next_timer_overflow_cycle(@view.bus.board.timers, after_ppu),
+        false -> after_ppu
+    };
+    let any_pending_dma: bool8 = (view.bus.board.dma.channels[0u64].pending_trigger || view.bus.board.dma.channels[1u64].pending_trigger) || (view.bus.board.dma.channels[2u64].pending_trigger
+        || view.bus.board.dma.channels[3u64].pending_trigger);
+    let after_dma: u64 = match any_pending_dma {
+        false -> after_timers,
+        true -> {
+            let dma_delay: u64 = |dma|::min_pending_dma_delay(@view.bus.board.dma);
+            let dma_due: u64 = view.cpu.total_cycles +% dma_delay;
+            match (dma_delay > 0u64) && (dma_due < after_timers) {
+                true -> dma_due,
+                false -> after_timers
+            }
+        }
+    };
+    |event_wheel|::next_horizon::<32u64>(@$view.event_wheel, after_dma)
+}
+
+public machine has_per_scanline_dma(
+    dma: @|dma|::GbaDma
+) -> bool8
+    reaches none
+{
+    let c0: u16 = dma.channels[0u64].cnt_h;
+    let c1: u16 = dma.channels[1u64].cnt_h;
+    let c2: u16 = dma.channels[2u64].cnt_h;
+    let c3: u16 = dma.channels[3u64].cnt_h;
+    let hb0: bool8 = ((c0 & |dma|::DMA_CTRL_ENABLE) != 0u16) && (((c0 & |dma|::DMA_CTRL_TIMING_MASK) >> 12u16) == |dma|::DMA_TIMING_HBLANK);
+    let hb1: bool8 = ((c1 & |dma|::DMA_CTRL_ENABLE) != 0u16) && (((c1 & |dma|::DMA_CTRL_TIMING_MASK) >> 12u16) == |dma|::DMA_TIMING_HBLANK);
+    let hb2: bool8 = ((c2 & |dma|::DMA_CTRL_ENABLE) != 0u16) && (((c2 & |dma|::DMA_CTRL_TIMING_MASK) >> 12u16) == |dma|::DMA_TIMING_HBLANK);
+    let t3: u16 = (c3 & |dma|::DMA_CTRL_TIMING_MASK) >> 12u16;
+    let hb3: bool8 = ((c3 & |dma|::DMA_CTRL_ENABLE) != 0u16) && ((t3 == |dma|::DMA_TIMING_HBLANK) || (t3 == |dma|::DMA_TIMING_SPECIAL));
+    hb0 || hb1 || hb2 || hb3
+}
+
+// Coarse HALTCNT sleep horizon: when the CPU is halted and neither HBlank/VCount
+// IRQs nor HBlank/VideoCapture DMA are enabled, no event can wake the CPU or
+// trigger DMA until VBlank start (`vcount == 160, line_cycle == 0`), a timer
+// overflow, an event-wheel deadline, or `fallback_cycle` (capped at 1 frame so
+// `sync_apu` never exceeds its 1024-sample ring buffer per call).
+public machine next_halted_horizon<'mem>(
+    view: @GbaRunView<'mem>,
+    fallback_cycle: u64
+) -> u64
+    reaches none
+{
+    let frame_cap: u64 = view.cpu.total_cycles +% |ppu|::CYCLES_PER_FRAME;
+    let capped_fallback: u64 = match fallback_cycle < frame_cap {
+        true -> fallback_cycle,
+        false -> frame_cap
+    };
+    let per_line_dma: bool8 = has_per_scanline_dma(@view.bus.board.dma);
+    let pending_dma: bool8 = (view.bus.board.dma.channels[0u64].pending_trigger || view.bus.board.dma.channels[1u64].pending_trigger) || (view.bus.board.dma.channels[2u64].pending_trigger
+        || view.bus.board.dma.channels[3u64].pending_trigger);
+    let fine_ppu: bool8 = ((view.bus.board.ppu.dispstat & (|ppu|::DISPSTAT_HBLANK_IRQ | |ppu|::DISPSTAT_VCOUNT_IRQ)) != 0u16) || per_line_dma
+        || pending_dma || (view.bus.board.ppu.vcount >= |ppu|::SCANLINES_TOTAL) || (view.bus.board.ppu.line_cycle >= |ppu|::CYCLES_PER_SCANLINE)
+        || (view.bus.board.ppu.last_sync_cycle != view.cpu.total_cycles);
+    transition fine_ppu {
+        true -> next_hardware_horizon(view, capped_fallback),
+        false -> compute_coarse(view, capped_fallback)
+    }
+
+    machine compute_coarse(
+        view: @GbaRunView<'mem>,
+        capped_fallback: u64
+    ) -> u64
+        requires view.bus.board.ppu.vcount < |ppu|::SCANLINES_TOTAL && view.bus.board.ppu.line_cycle < |ppu|::CYCLES_PER_SCANLINE
+        reaches none
+    {
+        let vcount: u64 = view.bus.board.ppu.vcount as u64;
+        let line_cyc: u64 = view.bus.board.ppu.line_cycle as u64;
+        let scanlines_to_vblank: u64 = match vcount < 160u64 {
+            true -> 160u64 - vcount,
+            false -> (228u64 - vcount) + 160u64
+        };
+        let delta: u64 = (scanlines_to_vblank * 1232u64) - line_cyc;
+        let vblank_cycle: u64 = view.bus.board.ppu.last_sync_cycle +% delta;
+        let after_ppu: u64 = match vblank_cycle < capped_fallback {
+            true -> vblank_cycle,
+            false -> capped_fallback
+        };
+        let after_timers: u64 = |timers|::next_timer_overflow_cycle(@view.bus.board.timers, after_ppu);
+        |event_wheel|::next_horizon::<32u64>(@$view.event_wheel, after_timers)
+    }
+}

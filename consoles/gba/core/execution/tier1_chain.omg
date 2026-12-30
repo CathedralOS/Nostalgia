@@ -1,0 +1,1858 @@
+// Direct ARM32 & Thumb16 Tier 1 superblock chaining engine, single-step view
+// runner, and event-horizon batched execution loops (`run_view_cycles`,
+// `run_view_cycles_with_cache`).
+
+use {silicon_arm}/arm32_superblock.omg as arm32_sb;
+use {silicon_arm}/arm7tdmi.omg;
+use {silicon_arm}/cp15_mmu.omg;
+use {silicon_arm}/exec_thumb.omg;
+use {silicon_arm}/executor.omg;
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_arm}/thumb_superblock.omg as thumb_sb;
+use {silicon_arm}/tier2_provider.omg as arm_t2_prov;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
+use {silicon_execution}/code_generation.omg;
+use bios/hle_swi.omg;
+use bus/dma.omg;
+use bus/fast_data.omg;
+use bus/interrupts.omg;
+use bus/memory_map.omg;
+use execution/peripherals.omg;
+use execution/tier2_dispatch.omg;
+use ppu/ppu.omg;
+
+data BatchStepOutcome [copy] {
+    remaining_steps: u64;
+    disposition: |fault|::StepDisposition;
+}
+
+data ChainCtx [copy] {
+    horizon: u64;
+    rom_gen: u32;
+    rom_arm_fetch: u64;
+    rom_thumb_fetch: u64;
+    rom_seated: bool8;
+    gpio_active: bool8;
+    in_bios: bool8;
+    last_fetch_pc: u32;
+    last_fetch_thumb: bool8;
+}
+
+data ChainOutcome [copy] {
+    remaining_steps: u64;
+    need_tier0: bool8;
+    sync_needed: bool8;
+}
+
+data ArmLiftBuffer {
+    words: [u32; 32];
+}
+
+data ThumbLiftBuffer {
+    halfwords: [u16; 32];
+}
+
+// ============================================================================
+// Tier 1 Micro-Op Fast Path (`silicon_arm::lifter`) with SMC Generation Guard
+// ============================================================================
+
+machine extract_arm32_words(
+    mem: @[u8],
+    start_offset: u64,
+    max_count: u64,
+    out_buf: @mutable ArmLiftBuffer
+) -> u64
+    requires max_count <= 32u64
+    ensures result <= 32u64
+    reaches none
+{
+    fill_words(mem, start_offset, 0u64, max_count, out_buf)
+
+    machine fill_words(
+        mem: @[u8],
+        base_offset: u64,
+        cursor: u64,
+        limit: u64,
+        out_buf: @mutable ArmLiftBuffer
+    ) -> u64
+        requires cursor <= limit && limit <= 32u64
+        ensures result <= 32u64
+        terminates by limit - cursor
+        reaches none
+    {
+        transition cursor < limit {
+            false -> cursor,
+            true -> read_one(mem, base_offset, cursor, limit, out_buf)
+        }
+    }
+
+    machine read_one(
+        mem: @[u8],
+        base_offset: u64,
+        cursor: u64,
+        limit: u64,
+        out_buf: @mutable ArmLiftBuffer
+    ) -> u64
+        requires cursor < limit && limit <= 32u64
+        ensures result <= 32u64
+        terminates by limit - cursor
+        reaches none
+    {
+        let off: u64 = base_offset +% (cursor *% 4u64);
+        transition mem.length >= 4u64 && off <= mem.length - 4u64 {
+            false -> cursor,
+            true -> load_and_next(mem, base_offset, off, cursor, limit, out_buf)
+        }
+    }
+
+    machine load_and_next(
+        mem: @[u8],
+        base_offset: u64,
+        off: u64,
+        cursor: u64,
+        limit: u64,
+        out_buf: @mutable ArmLiftBuffer
+    ) -> u64
+        requires cursor < limit && limit <= 32u64 && mem.length >= 4u64 && off <= mem.length - 4u64
+        ensures result <= 32u64
+        terminates by limit - cursor
+        reaches none
+    {
+        let b0: u32 = mem[off] as u32;
+        let b1: u32 = mem[off + 1u64] as u32;
+        let b2: u32 = mem[off + 2u64] as u32;
+        let b3: u32 = mem[off + 3u64] as u32;
+        out_buf.words[cursor] = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32);
+        fill_words(mem, base_offset, cursor + 1u64, limit, out_buf)
+    }
+}
+
+machine extract_thumb16_halfwords(
+    mem: @[u8],
+    start_offset: u64,
+    max_count: u64,
+    out_buf: @mutable ThumbLiftBuffer
+) -> u64
+    requires max_count <= 32u64
+    ensures result <= 32u64
+    reaches none
+{
+    fill_halves(mem, start_offset, 0u64, max_count, out_buf)
+
+    machine fill_halves(
+        mem: @[u8],
+        base_offset: u64,
+        cursor: u64,
+        limit: u64,
+        out_buf: @mutable ThumbLiftBuffer
+    ) -> u64
+        requires cursor <= limit && limit <= 32u64
+        ensures result <= 32u64
+        terminates by limit - cursor
+        reaches none
+    {
+        transition cursor < limit {
+            false -> cursor,
+            true -> read_one(mem, base_offset, cursor, limit, out_buf)
+        }
+    }
+
+    machine read_one(
+        mem: @[u8],
+        base_offset: u64,
+        cursor: u64,
+        limit: u64,
+        out_buf: @mutable ThumbLiftBuffer
+    ) -> u64
+        requires cursor < limit && limit <= 32u64
+        ensures result <= 32u64
+        terminates by limit - cursor
+        reaches none
+    {
+        let off: u64 = base_offset +% (cursor *% 2u64);
+        transition mem.length >= 2u64 && off <= mem.length - 2u64 {
+            false -> cursor,
+            true -> load_and_next(mem, base_offset, off, cursor, limit, out_buf)
+        }
+    }
+
+    machine load_and_next(
+        mem: @[u8],
+        base_offset: u64,
+        off: u64,
+        cursor: u64,
+        limit: u64,
+        out_buf: @mutable ThumbLiftBuffer
+    ) -> u64
+        requires cursor < limit && limit <= 32u64 && mem.length >= 2u64 && off <= mem.length - 2u64
+        ensures result <= 32u64
+        terminates by limit - cursor
+        reaches none
+    {
+        let lo: u16 = mem[off] as u16;
+        let hi: u16 = mem[off + 1u64] as u16;
+        out_buf.halfwords[cursor] = lo | (hi << 8u16);
+        fill_halves(mem, base_offset, cursor + 1u64, limit, out_buf)
+    }
+}
+
+// ============================================================================
+// Single-Step & Event-Horizon Batched Frame Execution (Shared Zero-Copy Core)
+// ============================================================================
+
+public machine step_view_instruction<'mem>(
+    view: @mutable |peripherals|::GbaRunView<'mem>
+) -> |fault|::StepDisposition
+    reaches none
+{
+    view.bus.board.cpu_pc = view.cpu.gpr[15u64];
+    view.bus.board.cpu_thumb = |arm_regs|::is_thumb_mode(view.cpu.cpsr);
+    let in_low_power: bool8 = |interrupts|::is_halted_or_stopped(@view.bus.board.interrupts);
+    transition in_low_power {
+        true -> step_low_power_halt(view),
+        false -> step_active_cpu(view)
+    }
+
+    machine step_low_power_halt(
+        view: @mutable |peripherals|::GbaRunView<'mem>
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let fallback: u64 = view.cpu.total_cycles +% (|ppu|::CYCLES_PER_SCANLINE as u64);
+        let horizon: u64 = |peripherals|::next_hardware_horizon(view, fallback);
+        let next_cycle: u64 = match horizon > view.cpu.total_cycles {
+            true -> horizon,
+            false -> view.cpu.total_cycles +% 1u64
+        };
+        view.cpu.total_cycles = next_cycle;
+        |peripherals|::sync_peripherals(view);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine step_active_cpu(
+        view: @mutable |peripherals|::GbaRunView<'mem>
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let irq_lines: |pins|::InterruptLines = |interrupts|::poll_irq_lines(@mutable view.bus.board.interrupts);
+        let step_result: |fault|::StepDisposition = |arm7tdmi|::step_arm7tdmi::<|memory_map|::GbaBus<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            view.cpu,
+            @mutable view.bus,
+            irq_lines
+        );
+        view.bus.board.cpu_pc = view.cpu.gpr[15u64];
+        view.bus.board.horizon_invalidated = false;
+        |peripherals|::sync_peripherals(view);
+        step_result
+    }
+}
+
+public machine run_view_cycles_with_cache<'mem>(
+    view: @mutable |peripherals|::GbaRunView<'mem>,
+    cache: @mutable |memory_map|::GbaExecutionCache,
+    cycle_budget: u64,
+    max_steps: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    transition view.tier1_enabled {
+        false -> run_view_cycles(view, cycle_budget, max_steps),
+        true -> run_with_tier1(view, cache, cycle_budget, max_steps)
+    }
+
+    machine run_with_tier1(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cycle_budget: u64,
+        max_steps: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        match cache.synced_epoch != view.cache_epoch {
+            true -> {
+                |memory_map|::reset_execution_cache(cache);
+                cache.synced_epoch = view.cache_epoch;
+            },
+            false -> {}
+        };
+        let target_cycle: u64 = view.cpu.total_cycles +% cycle_budget;
+        mutable unused_cp15: |cp15_mmu|::Cp15State = |cp15_mmu|::create_cp15_state();
+        run_outer(view, cache, @mutable unused_cp15, target_cycle, max_steps)
+    }
+
+    machine run_outer(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        terminates by remaining_steps
+        reaches none
+    {
+        transition (remaining_steps == 0u64) || (view.cpu.total_cycles >= target_cycle) {
+            true -> |fault|::StepDisposition::Completed,
+            false -> run_one_horizon(view, cache, cp15, target_cycle, remaining_steps)
+        }
+    }
+
+    machine run_one_horizon(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let in_low_power: bool8 = |interrupts|::is_halted_or_stopped(@view.bus.board.interrupts);
+        transition in_low_power {
+            true -> step_halted_bounded(view, cache, cp15, target_cycle, remaining_steps),
+            false -> step_active_batch(view, cache, cp15, target_cycle, remaining_steps)
+        }
+    }
+
+    machine step_halted_bounded(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let horizon: u64 = |peripherals|::next_halted_horizon(view, target_cycle);
+        let clamped: u64 = match horizon < target_cycle {
+            true -> horizon,
+            false -> target_cycle
+        };
+        let next_cycle: u64 = match clamped > view.cpu.total_cycles {
+            true -> clamped,
+            false -> view.cpu.total_cycles +% 1u64
+        };
+        view.cpu.total_cycles = next_cycle;
+        |peripherals|::sync_peripherals(view);
+        run_outer(view, cache, cp15, target_cycle, remaining_steps - 1u64)
+    }
+
+    machine step_active_batch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let raw_horizon: u64 = |peripherals|::next_hardware_horizon(view, target_cycle);
+        let clamped_horizon: u64 = match raw_horizon < target_cycle {
+            true -> raw_horizon,
+            false -> target_cycle
+        };
+        let was_irq_delayed: bool8 = view.bus.board.interrupts.irq_delay_pending && (view.bus.board.interrupts.ime != 0u16) && ((view.bus.board.interrupts.ie & view.bus.board.interrupts.if_flags) != 0u16);
+        let effective_horizon: u64 = match was_irq_delayed || (clamped_horizon <= view.cpu.total_cycles) {
+            true -> view.cpu.total_cycles +% 1u64,
+            false -> clamped_horizon
+        };
+        view.bus.board.horizon_invalidated = false;
+        let irq_lines: |pins|::InterruptLines = |interrupts|::poll_irq_lines(@mutable view.bus.board.interrupts);
+        transition view.tier2_enabled {
+            false -> run_batch_and_finish(view, cache, cp15, target_cycle, effective_horizon, irq_lines, remaining_steps, remaining_steps),
+            true -> check_tier2_eligibility(view, cache, cp15, target_cycle, effective_horizon, irq_lines, was_irq_delayed, remaining_steps)
+        }
+    }
+
+    machine check_tier2_eligibility(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        effective_horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        was_irq_delayed: bool8,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let fiq_pending: bool8 = irq_lines.fiq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_F) == 0u32);
+        let irq_pending: bool8 = irq_lines.irq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_I) == 0u32);
+        let pending_dma: bool8 = |dma|::has_pending_dma(@view.bus.board.dma);
+        let try_tier2: bool8 = (!view.cpu.halted) && (!fiq_pending) && (!irq_pending) && (!pending_dma) && (!was_irq_delayed);
+        transition try_tier2 {
+            true -> step_active_tier2(view, cache, cp15, target_cycle, effective_horizon, irq_lines, remaining_steps),
+            false -> run_batch_and_finish(view, cache, cp15, target_cycle, effective_horizon, irq_lines, remaining_steps, remaining_steps)
+        }
+    }
+
+    machine run_batch_and_finish(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        effective_horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        orig_remaining: u64,
+        batch_remaining: u64
+    ) -> |fault|::StepDisposition
+        requires orig_remaining > 0u64 && batch_remaining <= orig_remaining
+        terminates by orig_remaining
+        reaches none
+    {
+        let batch_out: BatchStepOutcome = run_tight_batch(view, cache, cp15, effective_horizon, irq_lines, batch_remaining);
+        finish_active_batch(view, cache, cp15, target_cycle, orig_remaining, batch_out)
+    }
+
+    machine run_t0_and_finish(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        effective_horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        orig_remaining: u64,
+        batch_remaining: u64
+    ) -> |fault|::StepDisposition
+        requires orig_remaining > 0u64 && batch_remaining > 0u64 && batch_remaining <= orig_remaining
+        terminates by orig_remaining
+        reaches none
+    {
+        let batch_out: BatchStepOutcome = step_tier0_in_batch(view, cache, cp15, effective_horizon, irq_lines, batch_remaining);
+        finish_active_batch(view, cache, cp15, target_cycle, orig_remaining, batch_out)
+    }
+
+    machine step_active_tier2(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        effective_horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let t2: |tier2_dispatch|::Tier2DispatchResult = |tier2_dispatch|::try_tier2_provider_step(view, effective_horizon);
+        let consumed: u64 = match t2.ops_executed > remaining_steps {
+            true -> remaining_steps,
+            false -> t2.ops_executed
+        };
+        let next_rem: u64 = remaining_steps - consumed;
+        let done_batch: BatchStepOutcome = BatchStepOutcome {
+            remaining_steps: next_rem,
+            disposition: |fault|::StepDisposition::Completed
+        };
+        transition {
+            t2.handled_full || (next_rem == 0u64) || (view.cpu.total_cycles >= effective_horizon) ->
+                finish_active_batch(view, cache, cp15, target_cycle, remaining_steps, done_batch),
+            t2.exit_reason != |arm_t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND ->
+                run_t0_and_finish(view, cache, cp15, target_cycle, effective_horizon, irq_lines, remaining_steps, next_rem),
+            _ -> run_batch_and_finish(view, cache, cp15, target_cycle, effective_horizon, irq_lines, remaining_steps, next_rem)
+        }
+    }
+
+    machine finish_active_batch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64,
+        batch_out: BatchStepOutcome
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64 && batch_out.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        view.bus.board.cpu_pc = view.cpu.gpr[15u64];
+        view.bus.board.horizon_invalidated = false;
+        |peripherals|::sync_peripherals(view);
+        transition batch_out.disposition {
+            |fault|::StepDisposition::Completed -> continue_outer(view, cache, cp15, target_cycle, remaining_steps, batch_out.remaining_steps),
+            |fault|::StepDisposition::EventBoundary -> |fault|::StepDisposition::EventBoundary,
+            |fault|::StepDisposition::GuestHalted -> |fault|::StepDisposition::GuestHalted,
+            |fault|::StepDisposition::GuestHardwareCrash { fault } -> |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
+        }
+    }
+
+    machine continue_outer(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        prev_remaining: u64,
+        after_batch: u64
+    ) -> |fault|::StepDisposition
+        requires prev_remaining > 0u64 && after_batch <= prev_remaining
+        terminates by prev_remaining
+        reaches none
+    {
+        let next_rem: u64 = match after_batch < prev_remaining {
+            true -> after_batch,
+            false -> prev_remaining - 1u64
+        };
+        run_outer(view, cache, cp15, target_cycle, next_rem)
+    }
+
+    machine run_tight_batch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> BatchStepOutcome
+        ensures result.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        let stop_now: bool8 = (remaining_steps == 0u64) || (view.cpu.total_cycles >= horizon) || view.bus.board.horizon_invalidated;
+        transition stop_now {
+            true -> BatchStepOutcome {
+                    remaining_steps: remaining_steps,
+                    disposition: |fault|::StepDisposition::Completed
+                },
+            false -> step_in_batch(view, cache, cp15, horizon, irq_lines, remaining_steps)
+        }
+    }
+
+    machine step_in_batch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> BatchStepOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        let fiq_pending: bool8 = irq_lines.fiq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_F) == 0u32);
+        let irq_pending: bool8 = irq_lines.irq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_I) == 0u32);
+        let pending_dma: bool8 = |dma|::has_pending_dma(@view.bus.board.dma);
+        let room_for_chain: bool8 = horizon >(view.cpu.total_cycles +% 1u64);
+        let can_chain: bool8 = (!view.cpu.halted) && (!fiq_pending) && (!irq_pending) && (!pending_dma) && room_for_chain;
+        transition can_chain {
+            false -> step_tier0_in_batch(view, cache, cp15, horizon, irq_lines, remaining_steps),
+            true -> enter_fast_chain(view, cache, cp15, horizon, irq_lines, remaining_steps)
+        }
+    }
+
+    machine enter_fast_chain(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> BatchStepOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        let entry_pc: u32 = view.cpu.gpr[15u64];
+        view.bus.board.cpu_pc = entry_pc;
+        view.bus.board.cpu_thumb = |arm_regs|::is_thumb_mode(view.cpu.cpsr);
+        // Authentic sequential ROM fetch timing for superblocks: instructions inside
+        // a sequential run use S-cycle waitstates (`rom_wait_s16` / `rom_wait_s32`),
+        // and when WAITCNT bit 14 (Game Pak Prefetch) is active, prefetched Thumb
+        // fetches drop to 1 cycle on WS0 1-wait (`s16 <= 1`) and `s16` otherwise.
+        let pf_en: bool8 = |memory_map|::prefetch_enabled(@$view.bus.board);
+        let ws0_s16: u32 = view.bus.board.rom_wait_s16[0u64];
+        let ws0_s32: u32 = view.bus.board.rom_wait_s32[0u64];
+        let thumb_fetch_ws0: u64 = match pf_en {
+            true ->
+                match ws0_s16 <= 1u32 {
+                    true -> 1u64,
+                    false -> ws0_s16 as u64
+                },
+            false -> (ws0_s16 +% 1u32) as u64
+        };
+        let arm_fetch_ws0: u64 = match pf_en && (ws0_s32 >= 2u32) {
+            true -> (ws0_s32 - 1u32) as u64,
+            false -> (ws0_s32 +% 1u32) as u64
+        };
+        mutable ctx: ChainCtx = ChainCtx {
+            horizon: horizon,
+            rom_gen: |code_generation|::current_page_generation::<73u64>(@view.bus.board.code_pages, |memory_map|::ROM_CODE_PAGE_INDEX),
+            rom_arm_fetch: arm_fetch_ws0,
+            rom_thumb_fetch: thumb_fetch_ws0,
+            rom_seated: view.bus.board.cartridge.seated,
+            gpio_active: view.bus.board.cartridge.gpio.enabled && ((view.bus.board.cartridge.gpio.control & 0x0001u16) != 0u16),
+            in_bios: (entry_pc >= 0x0000_01A0u32) && (entry_pc < 0x0000_4000u32) && (view.bus.memory.bios.length >= 0x4000u64),
+            last_fetch_pc: 0xFFFF_FFFFu32,
+            last_fetch_thumb: false
+        };
+        let cout: ChainOutcome = chain_fast_blocks(view, cache, @mutable ctx, remaining_steps);
+        sync_chain_exit(view, @mutable ctx);
+        let consumed: u64 = match cout.remaining_steps < remaining_steps {
+            true -> remaining_steps - cout.remaining_steps,
+            false -> 0u64
+        };
+        let next_rem: u64 = remaining_steps - consumed;
+        let sync_consumed: u64 = match consumed > 0u64 {
+            true -> consumed,
+            false -> 1u64
+        };
+        let sync_rem: u64 = remaining_steps - sync_consumed;
+        transition {
+            cout.need_tier0 && (next_rem > 0u64) -> step_tier0_in_batch(view, cache, cp15, horizon, irq_lines, next_rem),
+            cout.sync_needed -> run_tight_batch(view, cache, cp15, horizon, irq_lines, sync_rem),
+            _ -> BatchStepOutcome {
+                    remaining_steps: next_rem,
+                    disposition: |fault|::StepDisposition::Completed
+                }
+        }
+    }
+
+    machine sync_chain_exit(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        ctx: @mutable ChainCtx
+    )
+        reaches none
+    {
+        view.bus.board.cpu_pc = view.cpu.gpr[15u64];
+        view.bus.board.cpu_thumb = |arm_regs|::is_thumb_mode(view.cpu.cpsr);
+        view.cpu.open_bus_storm_counter = 0u32;
+        let fpc: u32 = ctx.last_fetch_pc;
+        let fthumb: bool8 = ctx.last_fetch_thumb;
+        ctx.last_fetch_pc = 0xFFFF_FFFFu32;
+        transition {
+            (fpc == 0u32) || (fpc == 0xFFFF_FFFFu32) -> {},
+            ctx.in_bios && (fpc >= 0x0000_01A0u32) && (fpc < 0x0000_4000u32) -> set_latch_bios_32(view, (fpc & 0x3FFCu32) as u64),
+            fpc >= 0x0200_0000u32 -> refresh_open_bus(view, fpc, fthumb),
+            _ -> {}
+        }
+
+        machine set_latch_bios_32(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            off: u64
+        )
+            requires off <= 0x3FFCu64
+            reaches none
+        {
+            let latch_off: u64 = match off <= 0x3FF4u64 {
+                true -> off + 8u64,
+                false -> off
+            };
+            transition view.bus.memory.bios.length >= 0x4000u64 {
+                true -> apply_bios_latch(view, off, latch_off),
+                false -> {}
+            }
+        }
+
+        machine apply_bios_latch(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            off: u64,
+            latch_off: u64
+        )
+            requires view.bus.memory.bios.length >= 0x4000u64 && off <= 0x3FFCu64 && latch_off <= 0x3FFCu64
+            reaches none
+        {
+            let word: u32 = read_slice_u32_le(view.bus.memory.bios, off);
+            view.bus.board.bios_latch = read_slice_u32_le(view.bus.memory.bios, latch_off);
+            view.bus.board.open_bus_latch = word;
+        }
+
+        machine refresh_open_bus(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            fpc: u32,
+            fthumb: bool8
+        )
+            reaches none
+        {
+            let region: u32 = fpc >> 24u32;
+            transition fthumb {
+                true -> refresh_open_bus_thumb(view, fpc, region),
+                false -> refresh_open_bus_arm(view, fpc, region)
+            }
+        }
+
+        machine refresh_open_bus_arm(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            fpc: u32,
+            region: u32
+        )
+            reaches none
+        {
+            transition region {
+                0x03u32 -> set_latch_iwram_32(view, (fpc & 0x0000_7FFCu32) as u64),
+                0x02u32 -> set_latch_ewram_32(view, (fpc & 0x0003_FFFCu32) as u64),
+                _ -> set_latch_rom_32(view, (fpc & 0x01FF_FFFCu32) as u64)
+            }
+        }
+
+        machine set_latch_iwram_32(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            off: u64
+        )
+            requires off <= 32_764u64
+            reaches none
+        {
+            match view.bus.memory.iwram.length >= 32_768u64 {
+                true -> {
+                    view.bus.board.open_bus_latch = read_slice_u32_le(view.bus.memory.iwram[..], off);
+                },
+                false -> {}
+            };
+        }
+
+        machine set_latch_ewram_32(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            off: u64
+        )
+            requires off <= 262_140u64
+            reaches none
+        {
+            match view.bus.memory.ewram.length >= 262_144u64 {
+                true -> {
+                    view.bus.board.open_bus_latch = read_slice_u32_le(view.bus.memory.ewram[..], off);
+                },
+                false -> {}
+            };
+        }
+
+        machine set_latch_rom_32(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            off: u64
+        )
+            reaches none
+        {
+            match (view.bus.memory.rom.length >= 4u64) && (off <= view.bus.memory.rom.length - 4u64) {
+                true -> {
+                    view.bus.board.open_bus_latch = read_slice_u32_le(view.bus.memory.rom, off);
+                },
+                false -> {}
+            };
+        }
+
+        machine refresh_open_bus_thumb(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            fpc: u32,
+            region: u32
+        )
+            reaches none
+        {
+            transition region {
+                0x03u32 -> set_latch_iwram_16(view, (fpc & 0x0000_7FFEu32) as u64),
+                0x02u32 -> set_latch_ewram_16(view, (fpc & 0x0003_FFFEu32) as u64),
+                _ -> set_latch_rom_16(view, (fpc & 0x01FF_FFFEu32) as u64)
+            }
+        }
+
+        machine set_latch_iwram_16(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            off: u64
+        )
+            requires off <= 32_766u64
+            reaches none
+        {
+            match view.bus.memory.iwram.length >= 32_768u64 {
+                true -> {
+                    view.bus.board.open_bus_latch = read_slice_u16_le(view.bus.memory.iwram[..], off);
+                },
+                false -> {}
+            };
+        }
+
+        machine set_latch_ewram_16(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            off: u64
+        )
+            requires off <= 262_142u64
+            reaches none
+        {
+            match view.bus.memory.ewram.length >= 262_144u64 {
+                true -> {
+                    view.bus.board.open_bus_latch = read_slice_u16_le(view.bus.memory.ewram[..], off);
+                },
+                false -> {}
+            };
+        }
+
+        machine set_latch_rom_16(
+            view: @mutable |peripherals|::GbaRunView<'mem>,
+            off: u64
+        )
+            reaches none
+        {
+            match (view.bus.memory.rom.length >= 2u64) && (off <= view.bus.memory.rom.length - 2u64) {
+                true -> {
+                    view.bus.board.open_bus_latch = read_slice_u16_le(view.bus.memory.rom, off);
+                },
+                false -> {}
+            };
+        }
+    }
+
+    // Tight direct block-to-block chaining loop across ARM32 & Thumb16 superblocks.
+    // Chains directly from one superblock exit PC to the next cached slot without
+    // bouncing through outer event-wheel or IRQ checks until horizon, MMIO sync,
+    // SMC invalidation, or Tier 0 fallback.
+    machine chain_fast_blocks(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        ctx: @mutable ChainCtx,
+        remaining_steps: u64
+    ) -> ChainOutcome
+        ensures result.remaining_steps <= remaining_steps
+        ensures (!result.sync_needed) || (result.remaining_steps < remaining_steps)
+        terminates by remaining_steps
+        reaches none
+    {
+        let stop_now: bool8 = (remaining_steps == 0u64) || (view.cpu.total_cycles >= ctx.horizon) || view.bus.board.horizon_invalidated;
+        transition stop_now {
+            true -> ChainOutcome {
+                    remaining_steps: remaining_steps,
+                    need_tier0: false,
+                    sync_needed: false
+                },
+            false -> chain_dispatch_pc(view, cache, ctx, remaining_steps)
+        }
+    }
+
+    machine chain_dispatch_pc(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        ctx: @mutable ChainCtx,
+        remaining_steps: u64
+    ) -> ChainOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        ensures (!result.sync_needed) || (result.remaining_steps < remaining_steps)
+        terminates by remaining_steps
+        reaches none
+    {
+        let pc: u32 = view.cpu.gpr[15u64];
+        let is_thumb: bool8 = |arm_regs|::is_thumb_mode(view.cpu.cpsr);
+        let region: u32 = pc >> 24u32;
+        let is_bios: bool8 = ctx.in_bios && (!is_thumb) && (pc >= 0x0000_01A0u32) && (pc < 0x0000_4000u32);
+        let is_ws0: bool8 = (region == 0x08u32) || (region == 0x09u32);
+        let is_iwram: bool8 = region == 0x03u32;
+        let is_ewram: bool8 = region == 0x02u32;
+        let is_ws12: bool8 = (region >= 0x0Au32) && (region <= 0x0Du32);
+        let gpio_blocking: bool8 = ctx.gpio_active && ((pc & 0x01FF_FFFFu32) < 0x100u32);
+        let rom_ok: bool8 = (is_ws0 || is_ws12) && ctx.rom_seated && (!gpio_blocking);
+        let eligible: bool8 = is_bios || ((!ctx.in_bios) && (rom_ok || is_iwram || is_ewram));
+        let try_t2: bool8 = view.tier2_enabled && eligible && (!is_bios) && (!ctx.in_bios) && ctx.rom_seated && (!gpio_blocking);
+        transition {
+            !eligible -> ChainOutcome {
+                    remaining_steps: remaining_steps,
+                    need_tier0: true,
+                    sync_needed: false
+                },
+            try_t2 -> chain_try_tier2(view, cache, ctx, pc, is_thumb, region, is_ws0, is_iwram, is_ewram, remaining_steps),
+            is_thumb -> chain_thumb_block(view, cache, ctx, pc & 0xFFFF_FFFEu32, region, is_ws0, is_iwram, is_ewram, remaining_steps),
+            _ -> chain_arm32_block(view, cache, ctx, pc & 0xFFFF_FFFCu32, region, is_ws0, is_iwram, is_ewram, remaining_steps)
+        }
+    }
+
+    machine chain_try_tier2(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        ctx: @mutable ChainCtx,
+        pc: u32,
+        is_thumb: bool8,
+        region: u32,
+        is_ws0: bool8,
+        is_iwram: bool8,
+        is_ewram: bool8,
+        remaining_steps: u64
+    ) -> ChainOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        ensures (!result.sync_needed) || (result.remaining_steps < remaining_steps)
+        terminates by remaining_steps
+        reaches none
+    {
+        let t2: |tier2_dispatch|::Tier2DispatchResult = |tier2_dispatch|::try_tier2_provider_step(view, ctx.horizon);
+        let consumed: u64 = match t2.ops_executed > remaining_steps {
+            true -> remaining_steps,
+            false -> t2.ops_executed
+        };
+        let next_rem: u64 = remaining_steps - consumed;
+        transition {
+            t2.handled_full -> chain_fast_blocks(view, cache, ctx, next_rem),
+            t2.exit_reason != |arm_t2_prov|::ARM_T2_EXIT_BLOCK_NOT_FOUND -> ChainOutcome {
+                    remaining_steps: next_rem,
+                    need_tier0: true,
+                    sync_needed: false
+                },
+            is_thumb -> chain_thumb_block(view, cache, ctx, pc & 0xFFFF_FFFEu32, region, is_ws0, is_iwram, is_ewram, remaining_steps),
+            _ -> chain_arm32_block(view, cache, ctx, pc & 0xFFFF_FFFCu32, region, is_ws0, is_iwram, is_ewram, remaining_steps)
+        }
+    }
+
+    machine chain_arm32_block(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        ctx: @mutable ChainCtx,
+        pc: u32,
+        region: u32,
+        is_ws0: bool8,
+        is_iwram: bool8,
+        is_ewram: bool8,
+        remaining_steps: u64
+    ) -> ChainOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        ensures (!result.sync_needed) || (result.remaining_steps < remaining_steps)
+        terminates by remaining_steps
+        reaches none
+    {
+        let slot_idx: u64 = ((pc >> 2u32) as u64) & 255u64;
+        let page_index: u64 = match is_iwram {
+            true -> 64u64 + (((pc & 0x0000_7FFFu32) >> 12u32) as u64),
+            false ->
+                match is_ewram {
+                    true -> ((pc & 0x0003_FFFFu32) >> 12u32) as u64,
+                    false -> |memory_map|::ROM_CODE_PAGE_INDEX
+                }
+        };
+        let fetch_cycles: u64 = match is_ws0 {
+            true -> ctx.rom_arm_fetch,
+            false ->
+                match is_iwram || (region == 0x00u32) {
+                    true -> 1u64,
+                    false ->
+                        match is_ewram {
+                            true -> 6u64,
+                            false -> (|memory_map|::cached_rom_wait(@$view.bus.board, region, |bus|::BusWidth::Word32, false) +% 1u32) as u64
+                        }
+                }
+        };
+        let cur_gen: u32 = match is_ws0 || (region == 0x00u32) {
+            true -> ctx.rom_gen,
+            false -> |code_generation|::current_page_generation::<73u64>(@view.bus.board.code_pages, page_index)
+        };
+        let blk_valid: bool8 = cache.thumb_cache.arm32_cache.blocks[slot_idx].valid && (cache.thumb_cache.arm32_cache.blocks[slot_idx].entry_pc == pc)
+            && (cache.thumb_cache.arm32_cache.blocks[slot_idx].expected_gen == cur_gen);
+        let ready: bool8 = match blk_valid {
+            true -> true,
+            false -> lift_arm32_fast_slot(view, cache, pc, region, page_index, slot_idx)
+        };
+        transition ready {
+            false -> ChainOutcome {
+                    remaining_steps: remaining_steps,
+                    need_tier0: true,
+                    sync_needed: false
+                },
+            true -> run_arm32_fast_slot(view, cache, ctx, slot_idx, fetch_cycles, is_iwram || is_ewram, remaining_steps)
+        }
+    }
+
+    machine lift_arm32_fast_slot(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        pc: u32,
+        region: u32,
+        page_index: u64,
+        slot_idx: u64
+    ) -> bool8
+        requires page_index < 73u64 && slot_idx < 256u64
+        reaches none
+    {
+        let page_bytes_left: u64 = 4096u64 - ((pc & 0x0FFFu32) as u64);
+        let max_in_page: u64 = page_bytes_left >> 2u64;
+        let lift_limit: u64 = match max_in_page > 32u64 {
+            true -> 32u64,
+            false -> max_in_page
+        };
+        mutable arm_buf: ArmLiftBuffer = ArmLiftBuffer { .. };
+        let count: u64 = match region {
+            0x00u32 -> extract_arm32_words(view.bus.memory.bios, (pc & 0x3FFCu32) as u64, lift_limit, @mutable arm_buf),
+            0x02u32 -> extract_arm32_words(view.bus.memory.ewram[..], (pc & 0x0003_FFFFu32) as u64, lift_limit, @mutable arm_buf),
+            0x03u32 -> extract_arm32_words(view.bus.memory.iwram[..], (pc & 0x0000_7FFFu32) as u64, lift_limit, @mutable arm_buf),
+            _ -> extract_arm32_words(view.bus.memory.rom, (pc & 0x01FF_FFFFu32) as u64, lift_limit, @mutable arm_buf)
+        };
+        |arm32_sb|::lift_arm32_fast_block::<256u64, 73u64>(
+            @mutable cache.thumb_cache.arm32_cache,
+            @mutable view.bus.board.code_pages,
+            @arm_buf.words[0u64..count],
+            pc,
+            page_index,
+            slot_idx
+        )
+    }
+
+    machine run_arm32_fast_slot(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        ctx: @mutable ChainCtx,
+        slot_idx: u64,
+        fetch_cycles: u64,
+        block_in_ram: bool8,
+        remaining_steps: u64
+    ) -> ChainOutcome
+        requires slot_idx < 256u64 && remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        ensures (!result.sync_needed) || (result.remaining_steps < remaining_steps)
+        terminates by remaining_steps
+        reaches none
+    {
+        let out: |arm32_sb|::Arm32ExecOutcome = |arm32_sb|::execute_arm32_fast_block::<|memory_map|::GbaBus<'mem>, |fast_data|::GbaFastDataBus::<'mem>, 256u64>(
+            @mutable cache.thumb_cache.arm32_cache,
+            @mutable view.bus,
+            view.cpu,
+            slot_idx,
+            fetch_cycles,
+            ctx.horizon,
+            remaining_steps,
+            block_in_ram,
+            0x0200_0000u32
+        );
+        match out.ops_executed > 0u64 {
+            true -> {
+                view.tier1_blocks_executed = view.tier1_blocks_executed +% 1u64;
+                view.tier1_ops_executed = view.tier1_ops_executed +% out.ops_executed;
+                ctx.last_fetch_pc = out.last_fetch_pc;
+                ctx.last_fetch_thumb = false;
+            },
+            false -> {}
+        };
+        let consumed: u64 = match out.ops_executed > remaining_steps {
+            true -> remaining_steps,
+            false -> out.ops_executed
+        };
+        let next_rem: u64 = remaining_steps - consumed;
+        transition {
+            out.ops_executed == 0u64 -> ChainOutcome {
+                    remaining_steps: remaining_steps,
+                    need_tier0: true,
+                    sync_needed: false
+                },
+            out.need_tier0_step -> ChainOutcome {
+                    remaining_steps: next_rem,
+                    need_tier0: true,
+                    sync_needed: false
+                },
+            out.sync_needed -> ChainOutcome {
+                    remaining_steps: next_rem,
+                    need_tier0: false,
+                    sync_needed: true
+                },
+            _ -> chain_fast_blocks(view, cache, ctx, next_rem)
+        }
+    }
+
+    machine chain_thumb_block(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        ctx: @mutable ChainCtx,
+        pc: u32,
+        region: u32,
+        is_ws0: bool8,
+        is_iwram: bool8,
+        is_ewram: bool8,
+        remaining_steps: u64
+    ) -> ChainOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        ensures (!result.sync_needed) || (result.remaining_steps < remaining_steps)
+        terminates by remaining_steps
+        reaches none
+    {
+        let slot_idx: u64 = ((pc >> 1u32) as u64) & 1023u64;
+        let page_index: u64 = match is_iwram {
+            true -> 64u64 + (((pc & 0x0000_7FFFu32) >> 12u32) as u64),
+            false ->
+                match is_ewram {
+                    true -> ((pc & 0x0003_FFFFu32) >> 12u32) as u64,
+                    false -> |memory_map|::ROM_CODE_PAGE_INDEX
+                }
+        };
+        let fetch_cycles: u64 = match is_ws0 {
+            true -> ctx.rom_thumb_fetch,
+            false ->
+                match is_iwram {
+                    true -> 1u64,
+                    false ->
+                        match is_ewram {
+                            true -> 3u64,
+                            false -> (|memory_map|::cached_rom_wait(@$view.bus.board, region, |bus|::BusWidth::Halfword16, false) +% 1u32) as u64
+                        }
+                }
+        };
+        let cur_gen: u32 = match is_ws0 {
+            true -> ctx.rom_gen,
+            false -> |code_generation|::current_page_generation::<73u64>(@view.bus.board.code_pages, page_index)
+        };
+        let blk_valid: bool8 = cache.thumb_cache.blocks[slot_idx].valid && (cache.thumb_cache.blocks[slot_idx].entry_pc == pc) && (cache.thumb_cache.blocks[slot_idx].expected_gen == cur_gen);
+        let ready: bool8 = match blk_valid {
+            true -> true,
+            false -> lift_thumb_fast_slot(view, cache, pc, region, page_index, slot_idx)
+        };
+        transition ready {
+            false -> ChainOutcome {
+                    remaining_steps: remaining_steps,
+                    need_tier0: true,
+                    sync_needed: false
+                },
+            true -> run_thumb_fast_slot(view, cache, ctx, slot_idx, fetch_cycles, is_iwram || is_ewram, remaining_steps)
+        }
+    }
+
+    machine lift_thumb_fast_slot(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        pc: u32,
+        region: u32,
+        page_index: u64,
+        slot_idx: u64
+    ) -> bool8
+        requires page_index < 73u64 && slot_idx < 1024u64
+        reaches none
+    {
+        let page_bytes_left: u64 = 4096u64 - ((pc & 0x0FFFu32) as u64);
+        let max_in_page: u64 = page_bytes_left >> 1u64;
+        let lift_limit: u64 = match max_in_page > 32u64 {
+            true -> 32u64,
+            false -> max_in_page
+        };
+        mutable thumb_buf: ThumbLiftBuffer = ThumbLiftBuffer { .. };
+        let count: u64 = match region {
+            0x02u32 -> extract_thumb16_halfwords(view.bus.memory.ewram[..], (pc & 0x0003_FFFFu32) as u64, lift_limit, @mutable thumb_buf),
+            0x03u32 -> extract_thumb16_halfwords(view.bus.memory.iwram[..], (pc & 0x0000_7FFFu32) as u64, lift_limit, @mutable thumb_buf),
+            _ -> extract_thumb16_halfwords(view.bus.memory.rom, (pc & 0x01FF_FFFFu32) as u64, lift_limit, @mutable thumb_buf)
+        };
+        |thumb_sb|::lift_thumb_fast_block::<1024u64, 73u64>(
+            @mutable cache.thumb_cache,
+            @mutable view.bus.board.code_pages,
+            @thumb_buf.halfwords[0u64..count],
+            pc,
+            page_index,
+            slot_idx
+        )
+    }
+
+    machine run_thumb_fast_slot(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        ctx: @mutable ChainCtx,
+        slot_idx: u64,
+        fetch_cycles: u64,
+        block_in_ram: bool8,
+        remaining_steps: u64
+    ) -> ChainOutcome
+        requires slot_idx < 1024u64 && remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        ensures (!result.sync_needed) || (result.remaining_steps < remaining_steps)
+        terminates by remaining_steps
+        reaches none
+    {
+        let out: |thumb_sb|::ThumbExecOutcome = |thumb_sb|::execute_thumb_fast_block::<|memory_map|::GbaBus<'mem>, |fast_data|::GbaFastDataBus::<'mem>, 1024u64>(
+            @mutable cache.thumb_cache,
+            @mutable view.bus,
+            view.cpu,
+            slot_idx,
+            fetch_cycles,
+            ctx.horizon,
+            remaining_steps,
+            block_in_ram,
+            0x0200_0000u32
+        );
+        match out.ops_executed > 0u64 {
+            true -> {
+                view.tier1_blocks_executed = view.tier1_blocks_executed +% 1u64;
+                view.tier1_ops_executed = view.tier1_ops_executed +% out.ops_executed;
+                ctx.last_fetch_pc = out.last_fetch_pc;
+                ctx.last_fetch_thumb = true;
+            },
+            false -> {}
+        };
+        let consumed: u64 = match out.ops_executed > remaining_steps {
+            true -> remaining_steps,
+            false -> out.ops_executed
+        };
+        let next_rem: u64 = remaining_steps - consumed;
+        transition {
+            out.ops_executed == 0u64 -> ChainOutcome {
+                    remaining_steps: remaining_steps,
+                    need_tier0: true,
+                    sync_needed: false
+                },
+            out.need_tier0_step -> ChainOutcome {
+                    remaining_steps: next_rem,
+                    need_tier0: true,
+                    sync_needed: false
+                },
+            out.sync_needed -> ChainOutcome {
+                    remaining_steps: next_rem,
+                    need_tier0: false,
+                    sync_needed: true
+                },
+            _ -> chain_fast_blocks(view, cache, ctx, next_rem)
+        }
+    }
+
+    machine step_tier0_in_batch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> BatchStepOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        view.bus.board.cpu_pc = view.cpu.gpr[15u64];
+        view.bus.board.cpu_thumb = |arm_regs|::is_thumb_mode(view.cpu.cpsr);
+        let fiq_pending: bool8 = irq_lines.fiq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_F) == 0u32);
+        let irq_pending: bool8 = irq_lines.irq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_I) == 0u32);
+        let can_direct: bool8 = (!view.cpu.halted) && (!fiq_pending) && (!irq_pending);
+        let disp: |fault|::StepDisposition = match can_direct {
+            true -> step_direct_fetch(view, cp15, horizon, irq_lines),
+            false -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        };
+        transition disp {
+            |fault|::StepDisposition::Completed -> run_tight_batch(view, cache, cp15, horizon, irq_lines, remaining_steps - 1u64),
+            |fault|::StepDisposition::EventBoundary ->
+                BatchStepOutcome {
+                    remaining_steps: remaining_steps - 1u64,
+                    disposition: |fault|::StepDisposition::EventBoundary
+                },
+            |fault|::StepDisposition::GuestHalted ->
+                BatchStepOutcome {
+                    remaining_steps: remaining_steps - 1u64,
+                    disposition: |fault|::StepDisposition::GuestHalted
+                },
+            |fault|::StepDisposition::GuestHardwareCrash { fault } ->
+                BatchStepOutcome {
+                    remaining_steps: remaining_steps - 1u64,
+                    disposition: |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
+                }
+        }
+    }
+
+    machine step_direct_fetch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let pc: u32 = view.cpu.gpr[15u64];
+        let region: u32 = (pc >> 24u32) & 0xFFu32;
+        let is_thumb: bool8 = |arm_regs|::is_thumb_mode(view.cpu.cpsr);
+        transition is_thumb {
+            true -> fetch_thumb_direct(view, cp15, horizon, irq_lines, pc & 0xFFFF_FFFEu32, region),
+            false -> fetch_arm_direct(view, cp15, horizon, irq_lines, pc & 0xFFFF_FFFCu32, region)
+        }
+    }
+
+    machine fetch_thumb_direct(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32,
+        region: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition region {
+            0x08u32 -> fetch_thumb_rom(view, cp15, horizon, irq_lines, addr),
+            0x09u32 -> fetch_thumb_rom(view, cp15, horizon, irq_lines, addr),
+            0x03u32 -> fetch_thumb_iwram(view, cp15, horizon, irq_lines, addr),
+            0x02u32 -> fetch_thumb_ewram(view, cp15, irq_lines, addr),
+            _ -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        }
+    }
+
+    machine fetch_thumb_rom(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x01FF_FFFEu32) as u64;
+        let gpio_ok: bool8 = (!view.bus.board.cartridge.gpio.enabled) || ((view.bus.board.cartridge.gpio.control & 0x0001u16) == 0u16) || (off >= 0x100u64);
+        let rom_len: u64 = view.bus.memory.rom.length;
+        transition view.bus.board.cartridge.seated && gpio_ok && (rom_len >= 2u64) && (off <= rom_len - 2u64) {
+            true -> exec_thumb_rom_fast(view, cp15, horizon, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        }
+    }
+
+    machine read_slice_u16_le(
+        mem: @[u8],
+        off: u64
+    ) -> u32
+        requires mem.length >= 2u64 && off <= mem.length - 2u64
+        reaches none
+    {
+        let lo: u32 = mem[off] as u32;
+        let hi: u32 = mem[off + 1u64] as u32;
+        lo | (hi << 8u32)
+    }
+
+    machine read_slice_u32_le(
+        mem: @[u8],
+        off: u64
+    ) -> u32
+        requires mem.length >= 4u64 && off <= mem.length - 4u64
+        reaches none
+    {
+        let b0: u32 = mem[off] as u32;
+        let b1: u32 = mem[off + 1u64] as u32;
+        let b2: u32 = mem[off + 2u64] as u32;
+        let b3: u32 = mem[off + 3u64] as u32;
+        b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    }
+
+    machine exec_thumb_rom_fast(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires view.bus.memory.rom.length >= 2u64 && off <= view.bus.memory.rom.length - 2u64
+        reaches none
+    {
+        let insn32: u32 = read_slice_u16_le(view.bus.memory.rom, off);
+        view.bus.board.open_bus_latch = insn32;
+        view.cpu.open_bus_storm_counter = 0u32;
+        let wait: u32 = view.bus.board.rom_wait_n16[0u64] +% 1u32;
+        let handled: bool8 = match (insn32 & 0xFF00u32) == 0xDF00u32 {
+            true -> |hle_swi|::try_hle_cleanroom_swi(view.cpu, @mutable view.bus, insn32 & 0xFFu32, view.cpu.gpr[15u64] +% 2u32, wait, horizon),
+            false -> false
+        };
+        transition handled {
+            true -> |fault|::StepDisposition::Completed,
+            false -> |exec_thumb|::execute_thumb16_instruction::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, (insn32 & 0xFFFFu32) as u16, wait)
+        }
+    }
+
+    machine fetch_thumb_iwram(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x0000_7FFEu32) as u64;
+        transition view.bus.memory.iwram.length >= 32_768u64 {
+            true -> exec_thumb_iwram_fast(view, cp15, horizon, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        }
+    }
+
+    machine exec_thumb_iwram_fast(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires view.bus.memory.iwram.length >= 32_768u64 && off <= 32_766u64
+        reaches none
+    {
+        let insn32: u32 = read_slice_u16_le(view.bus.memory.iwram[..], off);
+        view.bus.board.open_bus_latch = insn32;
+        view.cpu.open_bus_storm_counter = 0u32;
+        let handled: bool8 = match (insn32 & 0xFF00u32) == 0xDF00u32 {
+            true -> |hle_swi|::try_hle_cleanroom_swi(view.cpu, @mutable view.bus, insn32 & 0xFFu32, view.cpu.gpr[15u64] +% 2u32, 1u32, horizon),
+            false -> false
+        };
+        transition handled {
+            true -> |fault|::StepDisposition::Completed,
+            false -> |exec_thumb|::execute_thumb16_instruction::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, (insn32 & 0xFFFFu32) as u16, 1u32)
+        }
+    }
+
+    machine fetch_thumb_ewram(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x0003_FFFEu32) as u64;
+        transition view.bus.memory.ewram.length >= 262_144u64 {
+            true -> exec_thumb_ewram_fast(view, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        }
+    }
+
+    machine exec_thumb_ewram_fast(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires view.bus.memory.ewram.length >= 262_144u64 && off <= 262_142u64
+        reaches none
+    {
+        let insn32: u32 = read_slice_u16_le(view.bus.memory.ewram[..], off);
+        view.bus.board.open_bus_latch = insn32;
+        view.cpu.open_bus_storm_counter = 0u32;
+        |exec_thumb|::execute_thumb16_instruction::<|memory_map|::GbaBus<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            view.cpu,
+            cp15,
+            false,
+            @mutable view.bus,
+            (insn32 & 0xFFFFu32) as u16,
+            3u32
+        )
+    }
+
+    machine fetch_arm_direct(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32,
+        region: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        transition region {
+            0x03u32 -> fetch_arm_iwram(view, cp15, horizon, irq_lines, addr),
+            0x08u32 -> fetch_arm_rom(view, cp15, horizon, irq_lines, addr),
+            0x09u32 -> fetch_arm_rom(view, cp15, horizon, irq_lines, addr),
+            0x00u32 -> fetch_arm_bios(view, cp15, irq_lines, addr),
+            0x02u32 -> fetch_arm_ewram(view, cp15, irq_lines, addr),
+            _ -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        }
+    }
+
+    machine fetch_arm_iwram(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x0000_7FFCu32) as u64;
+        transition view.bus.memory.iwram.length >= 32_768u64 {
+            true -> exec_arm_iwram_fast(view, cp15, horizon, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        }
+    }
+
+    machine exec_arm_iwram_fast(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires view.bus.memory.iwram.length >= 32_768u64 && off <= 32_764u64
+        reaches none
+    {
+        let word: u32 = read_slice_u32_le(view.bus.memory.iwram[..], off);
+        view.bus.board.open_bus_latch = word;
+        view.cpu.open_bus_storm_counter = 0u32;
+        let handled: bool8 = match (word & 0xFF00_0000u32) == 0xEF00_0000u32 {
+            true -> |hle_swi|::try_hle_cleanroom_swi(view.cpu, @mutable view.bus, (word >> 16u32) & 0xFFu32, view.cpu.gpr[15u64] +% 4u32, 1u32, horizon),
+            false -> false
+        };
+        transition handled {
+            true -> |fault|::StepDisposition::Completed,
+            false -> |executor|::execute_arm32_instruction::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, word, 1u32)
+        }
+    }
+
+    machine fetch_arm_rom(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x01FF_FFFCu32) as u64;
+        let gpio_ok: bool8 = (!view.bus.board.cartridge.gpio.enabled) || ((view.bus.board.cartridge.gpio.control & 0x0001u16) == 0u16) || (off >= 0x100u64);
+        let rom_len: u64 = view.bus.memory.rom.length;
+        transition view.bus.board.cartridge.seated && gpio_ok && (rom_len >= 4u64) && (off <= rom_len - 4u64) {
+            true -> exec_arm_rom_fast(view, cp15, horizon, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        }
+    }
+
+    machine exec_arm_rom_fast(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires view.bus.memory.rom.length >= 4u64 && off <= view.bus.memory.rom.length - 4u64
+        reaches none
+    {
+        let word: u32 = read_slice_u32_le(view.bus.memory.rom, off);
+        view.bus.board.open_bus_latch = word;
+        view.cpu.open_bus_storm_counter = 0u32;
+        let wait: u32 = view.bus.board.rom_wait_n32[0u64] +% 1u32;
+        let handled: bool8 = match (word & 0xFF00_0000u32) == 0xEF00_0000u32 {
+            true -> |hle_swi|::try_hle_cleanroom_swi(view.cpu, @mutable view.bus, (word >> 16u32) & 0xFFu32, view.cpu.gpr[15u64] +% 4u32, wait, horizon),
+            false -> false
+        };
+        transition handled {
+            true -> |fault|::StepDisposition::Completed,
+            false -> |executor|::execute_arm32_instruction::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, word, wait)
+        }
+    }
+
+    machine fetch_arm_bios(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x00FF_FFFCu32) as u64;
+        transition (off <= 0x3FFCu64) && (view.bus.memory.bios.length >= 0x4000u64) {
+            true -> exec_arm_bios_fast(view, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        }
+    }
+
+    machine exec_arm_bios_fast(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires view.bus.memory.bios.length >= 0x4000u64 && off <= 0x3FFCu64
+        reaches none
+    {
+        let word: u32 = read_slice_u32_le(view.bus.memory.bios, off);
+        let latch_off: u64 = match off <= 0x3FF4u64 {
+            true -> off + 8u64,
+            false -> off
+        };
+        let latch_word: u32 = read_slice_u32_le(view.bus.memory.bios, latch_off);
+        view.bus.board.bios_latch = latch_word;
+        view.bus.board.open_bus_latch = word;
+        view.cpu.open_bus_storm_counter = 0u32;
+        |executor|::execute_arm32_instruction::<|memory_map|::GbaBus<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            view.cpu,
+            cp15,
+            false,
+            @mutable view.bus,
+            word,
+            1u32
+        )
+    }
+
+    machine fetch_arm_ewram(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        irq_lines: |pins|::InterruptLines,
+        addr: u32
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let off: u64 = (addr & 0x0003_FFFCu32) as u64;
+        transition view.bus.memory.ewram.length >= 262_144u64 {
+            true -> exec_arm_ewram_fast(view, cp15, off),
+            false -> |executor|::step_core::<|memory_map|::GbaBus<'mem>,
+            |memory_map|::GbaHardwareBus::<'mem>>(view.cpu, cp15, false, @mutable view.bus, irq_lines)
+        }
+    }
+
+    machine exec_arm_ewram_fast(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        off: u64
+    ) -> |fault|::StepDisposition
+        requires view.bus.memory.ewram.length >= 262_144u64 && off <= 262_140u64
+        reaches none
+    {
+        let word: u32 = read_slice_u32_le(view.bus.memory.ewram[..], off);
+        view.bus.board.open_bus_latch = word;
+        view.cpu.open_bus_storm_counter = 0u32;
+        |executor|::execute_arm32_instruction::<|memory_map|::GbaBus<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            view.cpu,
+            cp15,
+            false,
+            @mutable view.bus,
+            word,
+            6u32
+        )
+    }
+}
+
+public machine run_view_cycles<'mem>(
+    view: @mutable |peripherals|::GbaRunView<'mem>,
+    cycle_budget: u64,
+    max_steps: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let target_cycle: u64 = view.cpu.total_cycles +% cycle_budget;
+    mutable unused_cp15: |cp15_mmu|::Cp15State = |cp15_mmu|::create_cp15_state();
+    run_outer(view, @mutable unused_cp15, target_cycle, max_steps)
+
+    machine run_outer(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        terminates by remaining_steps
+        reaches none
+    {
+        transition (remaining_steps == 0u64) || (view.cpu.total_cycles >= target_cycle) {
+            true -> |fault|::StepDisposition::Completed,
+            false -> run_one_horizon(view, cp15, target_cycle, remaining_steps)
+        }
+    }
+
+    machine run_one_horizon(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let in_low_power: bool8 = |interrupts|::is_halted_or_stopped(@view.bus.board.interrupts);
+        transition in_low_power {
+            true -> step_halted_bounded(view, cp15, target_cycle, remaining_steps),
+            false -> step_active_batch(view, cp15, target_cycle, remaining_steps)
+        }
+    }
+
+    machine step_halted_bounded(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let horizon: u64 = |peripherals|::next_halted_horizon(view, target_cycle);
+        let clamped: u64 = match horizon < target_cycle {
+            true -> horizon,
+            false -> target_cycle
+        };
+        let next_cycle: u64 = match clamped > view.cpu.total_cycles {
+            true -> clamped,
+            false -> view.cpu.total_cycles +% 1u64
+        };
+        view.cpu.total_cycles = next_cycle;
+        |peripherals|::sync_peripherals(view);
+        run_outer(view, cp15, target_cycle, remaining_steps - 1u64)
+    }
+
+    machine step_active_batch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let raw_horizon: u64 = |peripherals|::next_hardware_horizon(view, target_cycle);
+        let clamped_horizon: u64 = match raw_horizon < target_cycle {
+            true -> raw_horizon,
+            false -> target_cycle
+        };
+        let was_irq_delayed: bool8 = view.bus.board.interrupts.irq_delay_pending && (view.bus.board.interrupts.ime != 0u16) && ((view.bus.board.interrupts.ie & view.bus.board.interrupts.if_flags) != 0u16);
+        let effective_horizon: u64 = match was_irq_delayed || (clamped_horizon <= view.cpu.total_cycles) {
+            true -> view.cpu.total_cycles +% 1u64,
+            false -> clamped_horizon
+        };
+        view.bus.board.horizon_invalidated = false;
+        let irq_lines: |pins|::InterruptLines = |interrupts|::poll_irq_lines(@mutable view.bus.board.interrupts);
+        let fiq_pending: bool8 = irq_lines.fiq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_F) == 0u32);
+        let irq_pending: bool8 = irq_lines.irq_asserted && ((view.cpu.cpsr & |arm_regs|::CPSR_I) == 0u32);
+        let pending_dma: bool8 = |dma|::has_pending_dma(@view.bus.board.dma);
+        let try_tier2: bool8 = view.tier2_enabled && (!view.cpu.halted) && (!fiq_pending) && (!irq_pending) && (!pending_dma) && (!was_irq_delayed);
+        transition try_tier2 {
+            true -> step_active_tier2(view, cp15, target_cycle, effective_horizon, irq_lines, remaining_steps),
+            false -> run_batch_and_finish(view, cp15, target_cycle, effective_horizon, irq_lines, remaining_steps, remaining_steps)
+        }
+    }
+
+    machine run_batch_and_finish(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        effective_horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        orig_remaining: u64,
+        batch_remaining: u64
+    ) -> |fault|::StepDisposition
+        requires orig_remaining > 0u64 && batch_remaining <= orig_remaining
+        terminates by orig_remaining
+        reaches none
+    {
+        let batch_out: BatchStepOutcome = run_tight_batch(view, cp15, effective_horizon, irq_lines, batch_remaining);
+        finish_active_batch(view, cp15, target_cycle, orig_remaining, batch_out)
+    }
+
+    machine step_active_tier2(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        effective_horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let t2: |tier2_dispatch|::Tier2DispatchResult = |tier2_dispatch|::try_tier2_provider_step(view, effective_horizon);
+        let consumed: u64 = match t2.ops_executed > remaining_steps {
+            true -> remaining_steps,
+            false -> t2.ops_executed
+        };
+        let next_rem: u64 = remaining_steps - consumed;
+        let done_batch: BatchStepOutcome = BatchStepOutcome {
+            remaining_steps: next_rem,
+            disposition: |fault|::StepDisposition::Completed
+        };
+        transition {
+            t2.handled_full || (next_rem == 0u64) || (view.cpu.total_cycles >= effective_horizon) ->
+                finish_active_batch(view, cp15, target_cycle, remaining_steps, done_batch),
+            _ -> run_batch_and_finish(view, cp15, target_cycle, effective_horizon, irq_lines, remaining_steps, next_rem)
+        }
+    }
+
+    machine finish_active_batch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        remaining_steps: u64,
+        batch_out: BatchStepOutcome
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64 && batch_out.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        view.bus.board.cpu_pc = view.cpu.gpr[15u64];
+        view.bus.board.horizon_invalidated = false;
+        |peripherals|::sync_peripherals(view);
+        transition batch_out.disposition {
+            |fault|::StepDisposition::Completed -> continue_outer(view, cp15, target_cycle, remaining_steps, batch_out.remaining_steps),
+            |fault|::StepDisposition::EventBoundary -> |fault|::StepDisposition::EventBoundary,
+            |fault|::StepDisposition::GuestHalted -> |fault|::StepDisposition::GuestHalted,
+            |fault|::StepDisposition::GuestHardwareCrash { fault } -> |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
+        }
+    }
+
+    machine continue_outer(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        target_cycle: u64,
+        prev_remaining: u64,
+        after_batch: u64
+    ) -> |fault|::StepDisposition
+        requires prev_remaining > 0u64 && after_batch <= prev_remaining
+        terminates by prev_remaining
+        reaches none
+    {
+        let next_rem: u64 = match after_batch < prev_remaining {
+            true -> after_batch,
+            false -> prev_remaining - 1u64
+        };
+        run_outer(view, cp15, target_cycle, next_rem)
+    }
+
+    machine run_tight_batch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> BatchStepOutcome
+        ensures result.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        let stop_now: bool8 = (remaining_steps == 0u64) || (view.cpu.total_cycles >= horizon) || view.bus.board.horizon_invalidated;
+        transition stop_now {
+            true -> BatchStepOutcome {
+                    remaining_steps: remaining_steps,
+                    disposition: |fault|::StepDisposition::Completed
+                },
+            false -> step_in_batch(view, cp15, horizon, irq_lines, remaining_steps)
+        }
+    }
+
+    machine step_in_batch(
+        view: @mutable |peripherals|::GbaRunView<'mem>,
+        cp15: @mutable |cp15_mmu|::Cp15State,
+        horizon: u64,
+        irq_lines: |pins|::InterruptLines,
+        remaining_steps: u64
+    ) -> BatchStepOutcome
+        requires remaining_steps > 0u64
+        ensures result.remaining_steps <= remaining_steps
+        terminates by remaining_steps
+        reaches none
+    {
+        view.bus.board.cpu_pc = view.cpu.gpr[15u64];
+        view.bus.board.cpu_thumb = |arm_regs|::is_thumb_mode(view.cpu.cpsr);
+        let disp: |fault|::StepDisposition = |executor|::step_core::<|memory_map|::GbaBus<'mem>, |memory_map|::GbaHardwareBus::<'mem>>(
+            view.cpu,
+            cp15,
+            false,
+            @mutable view.bus,
+            irq_lines
+        );
+        transition disp {
+            |fault|::StepDisposition::Completed -> run_tight_batch(view, cp15, horizon, irq_lines, remaining_steps - 1u64),
+            |fault|::StepDisposition::EventBoundary ->
+                BatchStepOutcome {
+                    remaining_steps: remaining_steps - 1u64,
+                    disposition: |fault|::StepDisposition::EventBoundary
+                },
+            |fault|::StepDisposition::GuestHalted ->
+                BatchStepOutcome {
+                    remaining_steps: remaining_steps - 1u64,
+                    disposition: |fault|::StepDisposition::GuestHalted
+                },
+            |fault|::StepDisposition::GuestHardwareCrash { fault } ->
+                BatchStepOutcome {
+                    remaining_steps: remaining_steps - 1u64,
+                    disposition: |fault|::StepDisposition::GuestHardwareCrash { fault: fault }
+                }
+        }
+    }
+}

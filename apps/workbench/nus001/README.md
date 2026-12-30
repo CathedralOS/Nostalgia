@@ -10,6 +10,6 @@ Self-contained WebGPU/WebGL 2 hardware & emulation workbench for the Nintendo 64
 
 ```sh
 $OMEGA build --target wasm32_freestanding --build-dir build/nus001/wasm apps/workbench/nus001/wasm/build.omg
-$OMEGA build --build-dir build/nus001/bundler apps/workbench/nus001/bundler/build.omg
-build/nus001/bundler/nostalgia_nus001_bundler
+$OMEGA build --build-dir build/studio_bundler apps/workbench/common/studio_bundler/build.omg
+build/studio_bundler/nostalgia_studio_bundler nus001 build/nus001/wasm/nus001_workbench.wasm site/nus001.html
 ```

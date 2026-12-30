@@ -4,7 +4,7 @@ Interactive pure-Omega Fabrica workbench composing `consoles/gba/core` (`nostalg
 
 ## Browser controls
 
-Open [the standalone page](../../../site/agb001.html) to start the built-in drawing cartridge. Drag the handheld to rotate it, right-drag to pan and scroll to zoom. Click **Reset view** or press **Shift + R** to restore the original angle. Use the fullscreen button in the top right to zoom into the LCD. Press **Esc** to return. The fullscreen controls reappear on pointer movement or a tap.
+Open [the standalone page](../../../site/agb001.html) to start the built-in drawing cartridge. Left-drag to orbit opposite the pointer, right-drag to pan and scroll to zoom. Click **Reset view** or press **Shift + R** to restore the original angle. Use the fullscreen button in the top right to zoom into the LCD. Press **Esc** to return. The fullscreen controls reappear on pointer movement or a tap.
 
 **Load ROM** and drag-and-drop both accept local `.gba` and `.zip` files. **Settings** holds volume, battery saves, controller mapping, keyboard shortcuts and shell selection.
 
@@ -18,7 +18,13 @@ The [browser bridge](../common/studio_bundler/agb001_bridge.js) forwards reports
 
 Open **Settings → States and devices** for quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
 
-**Workbench** opens an angled view of the running handheld. Search the component list (under **Parts** on small screens), fold a group with its arrow, or select a part to fly in and inspect its live readings. The activity graph shows cartridge ROM reads normalized to 100 ms. **Pull back** returns to the overview. The screen stays aligned through 75% on **Explode**. Slide farther to separate the lens and LCD, or choose **Assemble** and **Bottom** to inspect the power switch, headphone jack and volume wheel.
+**Workbench** opens an angled view of the running handheld. Select a part in 3D or choose its name in **Components**. Hover over a row to locate its part. The arrows fold groups, and searching includes folded parts. Click **Pull back** under the probe, press **Esc** or click empty space to return to your previous view. Selecting hardware in the workbench leaves its power and inputs alone.
+
+Click the eye beside a component to isolate it. Click its cyan eye again to show the surrounding hardware at the same zoom. The selection, live readings and history stay active. Clicking another name keeps the current isolation setting. Clicking another eye isolates that part. **I** toggles isolation while inspecting a part, unless you mapped it to a game control or are typing in search.
+
+The [inspection camera](inspection.omg) follows the part's mesh and shows related hardware. The cyan links indicate logical relationships between parts. They do not trace individual PCB tracks. Video RAM lives in the CPU package. The probe shows live readings for the selected hardware and a rolling history of rail load or CPU cycles normalized to 100 ms. The action beneath it changes with the selection. Choose the cartridge to eject or insert it, or a battery to remove it and test reversed polarity.
+
+Click a face on the orientation cube to align the camera. Click an aligned face again to see its opposite. The reset and board icons sit beside the cube. Hover over the dock icons for their names. Drag **Explode** for fine control or click its label to separate or reassemble the parts. The LCD stays seated for the first 75% of the slider's travel.
 
 **Pause** or the keyboard’s **Pause/Break** key toggles emulation. **Step** advances a single frame. Space works in search and on keyboard-focused controls. It has no global shortcut.
 
@@ -52,7 +58,7 @@ For a matching browser check, open the page, enter **Workbench**, search for **C
 
 From the repository root, build the [shared studio bundler](../common/studio_bundler/build.omg) and run it with the new Wasm file. It inserts the handheld bridge into the Gui host and embeds the Wasm module. The bridge draws [Omega diagram commands](diagram_canvas.omg) with Scribe outlines at display resolution. It requests physical PCB pixels on demand. The browser reserves 64 MiB on first PCB use and the renderer reuses the pixels until the board, dimensions, layer mask, signal state or probe changes.
 
-The verified build used Gui `e35b122`, Fabrica `3011f1d`, Scribe `348285c`, Vector `0ff3b90` and Silicon `79386c3`. The bundler checks its integration points and fails if a different Gui template omits one.
+The verified build used Gui `e35b122`, Fabrica `3011f1d`, Scribe `348285c`, Vector `0ff3b90` and Silicon `f831af6`. The bundler checks its integration points and fails if a different Gui template omits one.
 
 ```text
 nostalgia_studio_bundler agb001 path/to/agb001.wasm site/agb001.html

@@ -20,13 +20,17 @@ probe reports declared addresses, title ID, version and disc number. The
 and import record counts and reports the first unsupported launch feature.
 Successful disc inspection never implies execution.
 
-The Xbox 360 board calls `expand` separately on a complete file. It accepts
+The Xbox 360 board calls `prepare` separately on a complete file. It accepts
 plaintext application images up to 256 MiB with raw or [basic](xex/segments.omg)
 storage. A final 32 KiB of zero padding is allowed for a 64 KiB-aligned image,
 as observed in two local disc headers. The [layout](xex/layout.omg) checks
-each import library's size, name index and record addresses. Encrypted,
-compressed-stream and linked titles stop before payload expansion. The
-[PE check](xex/pe.omg) expects an image-order Xbox PowerPC PE32 with an
+each import library's size, name index and record addresses. Encrypted
+and compressed-stream images stop before payload expansion. The `expand`
+wrapper stops on imports too. With linking enabled, `prepare` can expand
+an image into scratch and report Imports for the board to resolve. The
+[record reader](xex/imports.omg) checks paired xboxkrnl slots and executable
+thunks. The [board](../../consoles/xbox360/core/video.omg) selects ordinals.
+The [PE check](xex/pe.omg) expects an image-order Xbox PowerPC PE32 with an
 executable section containing the declared entry. These are structural
 checks only. This path provides no authentication or permission enforcement.
 

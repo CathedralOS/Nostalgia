@@ -57,8 +57,14 @@ The report prints decimal PC, instruction word, access address and r3.
 
 ## Frame capture
 
-The [display service](../../consoles/xbox360/README.md) accepts guest PM4
-buffers. Frame modes supply 16 MiB of RAM and allow two million CPU instructions
+Build and run [Apogee](../../tools/xbox360/apogee/README.md) for an orbital
+scene with programmable Xenos shaders and tiled textures. For a guest loop
+that transforms vertices on the PPC64 using VMX128, run
+[Copperwing](../../tools/xbox360/copperwing/README.md).
+
+The [board](../../consoles/xbox360/README.md) accepts PM4 through the
+linked video ring or a direct homebrew system call. Frame modes supply
+16 MiB of RAM and allow two million CPU instructions
 per frame. Select a count from 1 through 3600.
 
 - `--capture N guest.xex output.ppm` writes the Nth frame as binary P6.
@@ -71,12 +77,17 @@ For an independent pixel check, run
 It generates an animated test guest and compares every RGB byte with a
 floating-point reference, including clipped triangles and depth ordering.
 
+For [programmable draws](../../consoles/xbox360/xenos/shader/README.md),
+run `python -B -m tools.xbox360.xenos.verify build/xbox360/omega-program.exe`
+from the repository root. It builds temporary XEXs and checks projected UVs,
+constant updates, texture addressing, filtering and rejection diagnostics.
+
 | Exit | Meaning |
 | --- | --- |
 | 0 | System call stop |
 | 2–5 | Usage, allocation, input or demo validation error |
 | 6 | Encrypted XEX |
-| 7 | XEX requires imports |
+| 7 | Invalid or unsupported XEX imports |
 | 8 | Invalid or unsupported XEX layout or image |
 | 10 | Budget exhausted |
 | 11 | Unsupported instruction |
@@ -86,6 +97,7 @@ floating-point reference, including clipped triangles and depth ordering.
 | 15 | Invalid target or GPU stop |
 | 16 | Capture output error |
 | 17 | Snapshot or replay failure |
+| 18 | Pending GPU submission outside frame mode |
 
 Use the [board guide](../../consoles/xbox360/README.md) for scheduling and
 snapshots. For games, use [disc_probe](../../media/xbox/README.md) to

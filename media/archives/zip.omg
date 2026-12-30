@@ -1,0 +1,958 @@
+// Canonical Pure-Omega Single-Disk ZIP32 Archive Scanner, Extractor, and
+// IEEE 802.3 CRC-32 Implementation (`reaches none`).
+//
+// Zero filesystem I/O, zero `Unsafe`, zero `crashes?`. Offsets come strictly
+// from the Central Directory, rejecting encrypted, split-disk, ZIP64, and
+// oversize archives before attempting decompression.
+
+use deflate.omg;
+
+public const ZIP_LOCAL_FILE_SIGNATURE: u64 = 0x0403_4B50u64;
+public const ZIP_CENTRAL_DIR_SIGNATURE: u64 = 0x0201_4B50u64;
+public const ZIP_EOCD_SIGNATURE: u64 = 0x0605_4B50u64;
+public const ZIP_METHOD_STORED: u16 = 0u16;
+public const ZIP_METHOD_DEFLATE: u16 = 8u16;
+public const ZIP_MAX_ARCHIVE_BYTES: u64 = 0xFFFF_FFFFu64;
+public const ZIP_EOCD_MIN_BYTES: u64 = 22u64;
+public const ZIP_LOCAL_HEADER_BYTES: u64 = 30u64;
+public const ZIP_CENTRAL_HEADER_BYTES: u64 = 46u64;
+
+public domain[u8]::ZipEocdSlice requires self.length >= 22u64;
+public domain[u8]::ZipLocalHeaderSlice requires self.length >= 30u64;
+public domain[u8]::ZipCentralHeaderSlice requires self.length >= 46u64;
+
+public data ZipEocdInfo [copy] {
+    valid: bool8;
+    eocd_offset: u64;
+    total_entries: u64;
+    central_dir_size: u64;
+    central_dir_offset: u64;
+}
+
+public data ZipEntryInfo [copy] {
+    found: bool8;
+    ambiguous: bool8;
+    method: u16;
+    flags: u16;
+    crc32: u32;
+    compressed_size: u64;
+    uncompressed_size: u64;
+    local_header_offset: u64;
+    central_header_offset: u64;
+    name_offset: u64;
+    name_length: u64;
+}
+
+public data ZipCentralStep [copy] {
+    valid: bool8;
+    entry: ZipEntryInfo;
+    next_cursor: u64;
+}
+
+public data ZipExtractStatus [copy] {
+    case Ok;
+    case InvalidArchive;
+    case MemberNotFound;
+    case AmbiguousArchive;
+    case UnsupportedCompression;
+    case OutputTooSmall;
+    case DecompressFailed;
+    case CrcMismatch;
+}
+
+public data ZipExtractResult [copy] {
+    status: ZipExtractStatus;
+    inflate_status: u8;
+    bytes_written: u64;
+    crc32: u32;
+    entry: ZipEntryInfo;
+}
+
+// ============================================================================
+// Bounded Little-Endian Readers & Byte Helpers
+// ============================================================================
+
+machine read_u8_safe(
+    source: @[u8],
+    offset: u64
+) -> u64
+    reaches none
+{
+    transition offset < source.length {
+        true -> load_byte(source, offset),
+        false -> 0u64
+    }
+
+    machine load_byte(
+        source: @[u8],
+        offset: u64
+    ) -> u64
+        requires offset < source.length
+        reaches none
+    {
+        source[offset] as u64
+    }
+}
+
+machine read_le16_u64(
+    source: @[u8],
+    offset: u64
+) -> u64
+    reaches none
+{
+    read_u8_safe(source, offset) | (read_u8_safe(source, offset +% 1u64) <<% 8u64)
+}
+
+machine read_le32_u64(
+    source: @[u8],
+    offset: u64
+) -> u64
+    reaches none
+{
+    read_le16_u64(source, offset) | (read_le16_u64(source, offset +% 2u64) <<% 16u64)
+}
+
+machine ascii_lower(
+    byte_val: u8
+) -> u8
+    reaches none
+{
+    transition (byte_val >= 65u8) && (byte_val <= 90u8) {
+        true -> byte_val + 32u8,
+        false -> byte_val
+    }
+}
+
+public machine bytes_equal(
+    left: @[u8],
+    right: @[u8]
+) -> bool8
+    reaches none
+{
+    transition left.length == right.length {
+        false -> false,
+        true -> compare_step(left, right, 0u64)
+    }
+
+    machine compare_step(
+        left: @[u8],
+        right: @[u8],
+        byte_index: u64
+    ) -> bool8
+        requires left.length == right.length && byte_index <= left.length
+        terminates by left.length - byte_index
+        reaches none
+    {
+        transition byte_index < left.length {
+            false -> true,
+            true -> check_pair(left, right, byte_index)
+        }
+    }
+
+    machine check_pair(
+        left: @[u8],
+        right: @[u8],
+        byte_index: u64
+    ) -> bool8
+        requires left.length == right.length && byte_index < left.length
+        terminates by left.length - byte_index
+        reaches none
+    {
+        transition left[byte_index] == right[byte_index] {
+            false -> false,
+            true -> compare_step(left, right, byte_index + 1u64)
+        }
+    }
+}
+
+public machine ends_with_ascii_nocase(
+    text: @[u8],
+    suffix_lower: @[u8]
+) -> bool8
+    reaches none
+{
+    transition (suffix_lower.length > 0u64) && (text.length >= suffix_lower.length) {
+        false -> false,
+        true -> compare_suffix(text, suffix_lower, text.length - suffix_lower.length, 0u64)
+    }
+
+    machine compare_suffix(
+        text: @[u8],
+        suffix_lower: @[u8],
+        base: u64,
+        offset: u64
+    ) -> bool8
+        requires base <= text.length && suffix_lower.length <= text.length - base && offset <= suffix_lower.length
+        terminates by suffix_lower.length - offset
+        reaches none
+    {
+        transition offset < suffix_lower.length {
+            false -> true,
+            true -> check_char(text, suffix_lower, base, offset)
+        }
+    }
+
+    machine check_char(
+        text: @[u8],
+        suffix_lower: @[u8],
+        base: u64,
+        offset: u64
+    ) -> bool8
+        requires base <= text.length && suffix_lower.length <= text.length - base && offset < suffix_lower.length
+        terminates by suffix_lower.length - offset
+        reaches none
+    {
+        let matched: bool8 = ascii_lower(text[base + offset]) == ascii_lower(suffix_lower[offset]);
+        transition matched {
+            false -> false,
+            true -> compare_suffix(text, suffix_lower, base, offset + 1u64)
+        }
+    }
+}
+
+public machine copy_bytes_bounded(
+    destination: @mutable [u8],
+    source: @[u8]
+)
+    reaches none
+{
+    let copy_len: u64 = match destination.length <= source.length {
+        true -> destination.length,
+        false -> source.length
+    };
+    copy_step(destination, source, 0u64, copy_len);
+
+    machine copy_step(
+        destination: @mutable [u8],
+        source: @[u8],
+        byte_index: u64,
+        copy_len: u64
+    )
+        requires copy_len <= destination.length && copy_len <= source.length && byte_index <= copy_len
+        terminates by copy_len - byte_index
+        reaches none
+    {
+        transition byte_index < copy_len {
+            false -> {},
+            true -> copy_one(destination, source, byte_index, copy_len)
+        }
+    }
+
+    machine copy_one(
+        destination: @mutable [u8],
+        source: @[u8],
+        byte_index: u64,
+        copy_len: u64
+    )
+        requires copy_len <= destination.length && copy_len <= source.length && byte_index < copy_len
+        terminates by copy_len - byte_index
+        reaches none
+    {
+        destination[byte_index] = source[byte_index];
+        copy_step(destination, source, byte_index + 1u64, copy_len);
+    }
+}
+
+// ============================================================================
+// IEEE 802.3 CRC-32 (`0xEDB8_8320`)
+// ============================================================================
+
+machine crc32_nibble(
+    state: u32
+) -> u32
+    reaches none
+{
+    let table: [u32; 16] = [
+        0x0000_0000u32, 0x1DB7_1064u32, 0x3B6E_20C8u32, 0x26D9_30ACu32, 0x76DC_4190u32, 0x6B6B_51F4u32, 0x4DB2_6158u32, 0x5005_713Cu32, 0xEDB8_8320u32,
+        0xF00F_9344u32, 0xD6D6_A3E8u32, 0xCB61_B38Cu32, 0x9B64_C2B0u32, 0x86D3_D2D4u32, 0xA00A_E278u32, 0xBDBDF21Cu32
+    ];
+    (state >> 4u32) ^ table[(state & 0x0Fu32) as u64]
+}
+
+// Streaming IEEE 802.3 CRC-32 update starting from pre-inverted accumulator `crc_acc`
+// (start with `0xFFFF_FFFFu32`, finalize by XORing with `0xFFFF_FFFFu32`).
+public machine update_crc32(
+    crc_acc: u32,
+    bytes: @[u8]
+) -> u32
+    reaches none
+{
+    step(bytes, 0u64, crc_acc)
+
+    machine step(
+        bytes: @[u8],
+        byte_index: u64,
+        acc: u32
+    ) -> u32
+        requires byte_index <= bytes.length
+        terminates by bytes.length - byte_index
+        reaches none
+    {
+        transition byte_index < bytes.length {
+            false -> acc,
+            true -> step_one(bytes, byte_index, acc)
+        }
+    }
+
+    machine step_one(
+        bytes: @[u8],
+        byte_index: u64,
+        acc: u32
+    ) -> u32
+        requires byte_index < bytes.length
+        terminates by bytes.length - byte_index
+        reaches none
+    {
+        let next_crc: u32 = crc32_nibble(crc32_nibble(acc ^ (bytes[byte_index] as u32)));
+        step(bytes, byte_index + 1u64, next_crc)
+    }
+}
+
+public machine compute_crc32(
+    bytes: @[u8]
+) -> u32
+    reaches none
+{
+    update_crc32(0xFFFF_FFFFu32, bytes) ^ 0xFFFF_FFFFu32
+}
+
+// ============================================================================
+// Single-Disk ZIP32 Header Inspection & Entry Scanning
+// ============================================================================
+
+public machine empty_zip_entry(
+) -> ZipEntryInfo
+    reaches none
+{
+    ZipEntryInfo { found: false, .. }
+}
+
+public machine invalid_zip_eocd(
+) -> ZipEocdInfo
+    reaches none
+{
+    ZipEocdInfo { valid: false, .. }
+}
+
+public machine is_zip_filename(
+    path: @[u8]
+) -> bool8
+    reaches none
+{
+    ends_with_ascii_nocase(path, ".zip")
+}
+
+public machine is_zip_archive(
+    archive_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let lead_sig: u64 = read_le32_u64(archive_bytes, 0u64);
+    (archive_bytes.length >= ZIP_EOCD_MIN_BYTES) && ((lead_sig == ZIP_LOCAL_FILE_SIGNATURE) || (lead_sig == ZIP_EOCD_SIGNATURE))
+}
+
+machine parse_eocd_record(
+    eocd_slice: @[u8] in ZipEocdSlice,
+    eocd_offset: u64
+) -> ZipEocdInfo
+    reaches none
+{
+    let signature: u64 = read_le32_u64(eocd_slice, 0u64);
+    let disk_info: u64 = read_le32_u64(eocd_slice, 4u64);
+    let entries_on_disk: u64 = read_le16_u64(eocd_slice, 8u64);
+    let total_entries: u64 = read_le16_u64(eocd_slice, 10u64);
+    let dir_size: u64 = read_le32_u64(eocd_slice, 12u64);
+    let dir_start: u64 = read_le32_u64(eocd_slice, 16u64);
+    let eocd_valid: bool8 = (signature == ZIP_EOCD_SIGNATURE) && (disk_info == 0u64) && (entries_on_disk == total_entries) && (total_entries > 0u64)
+        && (total_entries < 65_535u64) && ((dir_start +% dir_size) == eocd_offset);
+    transition eocd_valid {
+        false -> invalid_zip_eocd(),
+        true -> ZipEocdInfo {
+                valid: true,
+                eocd_offset: eocd_offset,
+                total_entries: total_entries,
+                central_dir_size: dir_size,
+                central_dir_offset: dir_start
+            }
+    }
+}
+
+machine locate_eocd_offset(
+    archive_bytes: @[u8],
+    cursor: u64,
+    remaining: u64
+) -> u64
+    terminates by remaining
+    reaches none
+{
+    let signature: u64 = read_le32_u64(archive_bytes, cursor);
+    let comment_len: u64 = read_le16_u64(archive_bytes, cursor +% 20u64);
+    let exact_end: bool8 = (signature == ZIP_EOCD_SIGNATURE) && ((cursor +% ZIP_EOCD_MIN_BYTES +% comment_len) == archive_bytes.length);
+    transition {
+        exact_end -> cursor,
+        (remaining == 0u64) || (cursor == 0u64) -> archive_bytes.length,
+        _ -> locate_eocd_offset(archive_bytes, cursor - 1u64, remaining - 1u64)
+    }
+}
+
+public machine parse_eocd(
+    archive_bytes: @[u8]
+) -> ZipEocdInfo
+    reaches none
+{
+    transition (archive_bytes.length >= ZIP_EOCD_MIN_BYTES) && (archive_bytes.length <= ZIP_MAX_ARCHIVE_BYTES) {
+        false -> invalid_zip_eocd(),
+        true -> locate_and_parse(archive_bytes)
+    }
+
+    machine locate_and_parse(
+        archive_bytes: @[u8]
+    ) -> ZipEocdInfo
+        requires archive_bytes.length >= ZIP_EOCD_MIN_BYTES
+        reaches none
+    {
+        let eocd_offset: u64 = locate_eocd_offset(archive_bytes, archive_bytes.length - ZIP_EOCD_MIN_BYTES, 65_535u64);
+        transition (eocd_offset < archive_bytes.length) && ((archive_bytes.length - eocd_offset) >= ZIP_EOCD_MIN_BYTES) {
+            false -> invalid_zip_eocd(),
+            true -> slice_and_parse(archive_bytes, eocd_offset)
+        }
+    }
+
+    machine slice_and_parse(
+        archive_bytes: @[u8],
+        eocd_offset: u64
+    ) -> ZipEocdInfo
+        requires eocd_offset < archive_bytes.length && (archive_bytes.length - eocd_offset) >= ZIP_EOCD_MIN_BYTES
+        reaches none
+    {
+        let eocd_slice: @[u8] = @archive_bytes[eocd_offset..archive_bytes.length];
+        parse_eocd_record(eocd_slice as + ZipEocdSlice, eocd_offset)
+    }
+}
+
+machine decode_central_header_slice(
+    header_slice: @[u8] in ZipCentralHeaderSlice,
+    central_offset: u64,
+    archive_len: u64,
+    dir_end: u64
+) -> ZipCentralStep
+    reaches none
+{
+    let sig: u64 = read_le32_u64(header_slice, 0u64);
+    let disk_start: u64 = read_le16_u64(header_slice, 34u64);
+    let name_len: u64 = read_le16_u64(header_slice, 28u64);
+    let extra_len: u64 = read_le16_u64(header_slice, 30u64);
+    let comment_len: u64 = read_le16_u64(header_slice, 32u64);
+    let name_start: u64 = central_offset +% ZIP_CENTRAL_HEADER_BYTES;
+    let name_end: u64 = name_start +% name_len;
+    let next_cursor: u64 = name_end +% extra_len +% comment_len;
+    let valid: bool8 = (sig == ZIP_CENTRAL_DIR_SIGNATURE) && (disk_start == 0u64) && (name_start <= name_end) && (name_end <= archive_len) && (next_cursor >= name_end)
+        && (next_cursor <= dir_end);
+    transition valid {
+        false -> make_invalid_step(dir_end),
+        true -> make_valid_step(header_slice, central_offset, name_start, name_len, next_cursor)
+    }
+
+    machine make_invalid_step(
+        dir_end: u64
+    ) -> ZipCentralStep
+        reaches none
+    {
+        ZipCentralStep { valid: false, entry: empty_zip_entry(), next_cursor: dir_end }
+    }
+
+    machine make_valid_step(
+        header_slice: @[u8] in ZipCentralHeaderSlice,
+        central_offset: u64,
+        name_start: u64,
+        name_len: u64,
+        next_cursor: u64
+    ) -> ZipCentralStep
+        reaches none
+    {
+        ZipCentralStep {
+            valid: true,
+            entry: ZipEntryInfo {
+                found: true,
+                ambiguous: false,
+                method: (read_le16_u64(header_slice, 10u64) & 0xFFFFu64) as u16,
+                flags: (read_le16_u64(header_slice, 8u64) & 0xFFFFu64) as u16,
+                crc32: (read_le32_u64(header_slice, 16u64) & 0xFFFF_FFFFu64) as u32,
+                compressed_size: read_le32_u64(header_slice, 20u64),
+                uncompressed_size: read_le32_u64(header_slice, 24u64),
+                local_header_offset: read_le32_u64(header_slice, 42u64),
+                central_header_offset: central_offset,
+                name_offset: name_start,
+                name_length: name_len
+            },
+            next_cursor: next_cursor
+        }
+    }
+}
+
+public machine read_central_entry(
+    archive_bytes: @[u8],
+    cursor: u64,
+    dir_end: u64
+) -> ZipCentralStep
+    reaches none
+{
+    let empty: ZipEntryInfo = empty_zip_entry();
+    let fits: bool8 = (dir_end <= archive_bytes.length) && (cursor <= dir_end) && ((dir_end - cursor) >= ZIP_CENTRAL_HEADER_BYTES);
+    transition fits {
+        false -> ZipCentralStep { valid: false, entry: empty, next_cursor: dir_end },
+        true -> slice_central(archive_bytes, cursor, dir_end)
+    }
+
+    machine slice_central(
+        archive_bytes: @[u8],
+        cursor: u64,
+        dir_end: u64
+    ) -> ZipCentralStep
+        requires dir_end <= archive_bytes.length && cursor <= dir_end && (dir_end - cursor) >= ZIP_CENTRAL_HEADER_BYTES
+        reaches none
+    {
+        let header_slice: @[u8] = @archive_bytes[cursor..(cursor + ZIP_CENTRAL_HEADER_BYTES)];
+        decode_central_header_slice(header_slice as + ZipCentralHeaderSlice, cursor, archive_bytes.length, dir_end)
+    }
+}
+
+public machine entry_name_slice<'archive>(
+    archive_bytes: @'archive [u8],
+    entry: @ZipEntryInfo
+) -> @'archive [u8]
+    reaches none
+{
+    let end_pos: u64 = entry.name_offset +% entry.name_length;
+    let valid: bool8 = entry.found && (entry.name_offset <= end_pos) && (end_pos <= archive_bytes.length);
+    transition valid {
+        false -> @archive_bytes[0u64..0u64],
+        true -> slice_name(archive_bytes, entry.name_offset, end_pos)
+    }
+
+    machine slice_name<'archive>(
+        archive_bytes: @'archive [u8],
+        start_pos: u64,
+        end_pos: u64
+    ) -> @'archive [u8]
+        requires start_pos <= end_pos && end_pos <= archive_bytes.length
+        reaches none
+    {
+        @archive_bytes[start_pos..end_pos]
+    }
+}
+
+machine scan_members_matching(
+    archive_bytes: @[u8],
+    eocd: @ZipEocdInfo,
+    exact_member: @[u8],
+    ext_primary: @[u8],
+    ext_secondary: @[u8]
+) -> ZipEntryInfo
+    reaches none
+{
+    let empty: ZipEntryInfo = empty_zip_entry();
+    transition eocd.valid {
+        false -> empty,
+        true -> scan_loop(archive_bytes, exact_member, ext_primary, ext_secondary, eocd.central_dir_offset, eocd.eocd_offset, eocd.total_entries, empty, 0u64)
+    }
+
+    machine scan_loop(
+        archive_bytes: @[u8],
+        exact_member: @[u8],
+        ext_primary: @[u8],
+        ext_secondary: @[u8],
+        cursor: u64,
+        dir_end: u64,
+        remaining_entries: u64,
+        matched_entry: ZipEntryInfo,
+        match_count: u64
+    ) -> ZipEntryInfo
+        terminates by remaining_entries
+        reaches none
+    {
+        transition {
+            (remaining_entries == 0u64) && (cursor == dir_end) -> finish_scan(matched_entry, match_count),
+            remaining_entries == 0u64 -> empty_zip_entry(),
+            _ -> step_entry(archive_bytes, exact_member, ext_primary, ext_secondary, cursor, dir_end, remaining_entries, matched_entry, match_count)
+        }
+    }
+
+    machine finish_scan(
+        matched_entry: ZipEntryInfo,
+        match_count: u64
+    ) -> ZipEntryInfo
+        reaches none
+    {
+        transition {
+            match_count == 1u64 -> matched_entry,
+            match_count > 1u64 -> ZipEntryInfo { ambiguous: true, .. },
+            _ -> empty_zip_entry()
+        }
+    }
+
+    machine step_entry(
+        archive_bytes: @[u8],
+        exact_member: @[u8],
+        ext_primary: @[u8],
+        ext_secondary: @[u8],
+        cursor: u64,
+        dir_end: u64,
+        remaining_entries: u64,
+        matched_entry: ZipEntryInfo,
+        match_count: u64
+    ) -> ZipEntryInfo
+        requires remaining_entries > 0u64
+        terminates by remaining_entries
+        reaches none
+    {
+        let step: ZipCentralStep = read_central_entry(archive_bytes, cursor, dir_end);
+        transition step.valid {
+            false -> empty_zip_entry(),
+            true -> check_entry_match(archive_bytes, exact_member, ext_primary, ext_secondary, step, dir_end, remaining_entries, matched_entry, match_count)
+        }
+    }
+
+    machine check_entry_match(
+        archive_bytes: @[u8],
+        exact_member: @[u8],
+        ext_primary: @[u8],
+        ext_secondary: @[u8],
+        step: ZipCentralStep,
+        dir_end: u64,
+        remaining_entries: u64,
+        matched_entry: ZipEntryInfo,
+        match_count: u64
+    ) -> ZipEntryInfo
+        requires remaining_entries > 0u64
+        terminates by remaining_entries
+        reaches none
+    {
+        let entry_name: @[u8] = entry_name_slice(archive_bytes, @step.entry);
+        let is_match: bool8 = match {
+            exact_member.length > 0u64 -> bytes_equal(entry_name, exact_member),
+            _ ->
+                ((ext_primary.length > 0u64) && (entry_name.length > ext_primary.length) && ends_with_ascii_nocase(entry_name, ext_primary)) || ((ext_secondary.length > 0u64)
+                    && (entry_name.length > ext_secondary.length) && ends_with_ascii_nocase(entry_name, ext_secondary))
+        };
+        let next_matched: ZipEntryInfo = match is_match {
+            true -> step.entry,
+            false -> matched_entry
+        };
+        let next_count: u64 = match is_match {
+            true -> match_count +% 1u64,
+            false -> match_count
+        };
+        scan_loop(archive_bytes, exact_member, ext_primary, ext_secondary, step.next_cursor, dir_end, remaining_entries - 1u64, next_matched, next_count)
+    }
+}
+
+public machine find_member_exact(
+    archive_bytes: @[u8],
+    target_member: @[u8]
+) -> ZipEntryInfo
+    reaches none
+{
+    let eocd: ZipEocdInfo = parse_eocd(archive_bytes);
+    scan_members_matching(archive_bytes, @eocd, target_member, "", "")
+}
+
+public machine find_member_by_extension(
+    archive_bytes: @[u8],
+    extension_lower: @[u8]
+) -> ZipEntryInfo
+    reaches none
+{
+    let eocd: ZipEocdInfo = parse_eocd(archive_bytes);
+    scan_members_matching(archive_bytes, @eocd, "", extension_lower, "")
+}
+
+public machine find_member_by_extensions(
+    archive_bytes: @[u8],
+    ext_primary: @[u8],
+    ext_secondary: @[u8]
+) -> ZipEntryInfo
+    reaches none
+{
+    let eocd: ZipEocdInfo = parse_eocd(archive_bytes);
+    scan_members_matching(archive_bytes, @eocd, "", ext_primary, ext_secondary)
+}
+
+// ============================================================================
+// Verified Extraction (Local Header Cross-Check + Stored/Deflate + CRC-32)
+// ============================================================================
+
+machine fail_extract(
+    status: ZipExtractStatus,
+    inflate_status: u8,
+    entry: ZipEntryInfo
+) -> ZipExtractResult
+    reaches none
+{
+    ZipExtractResult {
+        status: status,
+        inflate_status: inflate_status,
+        bytes_written: 0u64,
+        crc32: 0u32,
+        entry: entry
+    }
+}
+
+public machine extract_entry(
+    archive_bytes: @[u8],
+    eocd: @ZipEocdInfo,
+    entry: ZipEntryInfo,
+    output_buffer: @mutable [u8],
+    verify_crc: bool8
+) -> ZipExtractResult
+    reaches none
+{
+    transition {
+        !eocd.valid -> fail_extract(ZipExtractStatus::InvalidArchive, 0u8, entry),
+        entry.ambiguous -> fail_extract(ZipExtractStatus::AmbiguousArchive, 0u8, entry),
+        !entry.found -> fail_extract(ZipExtractStatus::MemberNotFound, 0u8, entry),
+        entry.uncompressed_size > output_buffer.length -> fail_extract(ZipExtractStatus::OutputTooSmall, 0u8, entry),
+        _ -> check_local_bounds(archive_bytes, eocd.central_dir_offset, entry, output_buffer, verify_crc)
+    }
+
+    machine check_local_bounds(
+        archive_bytes: @[u8],
+        central_start: u64,
+        entry: ZipEntryInfo,
+        output_buffer: @mutable [u8],
+        verify_crc: bool8
+    ) -> ZipExtractResult
+        requires entry.uncompressed_size <= output_buffer.length
+        reaches none
+    {
+        let local_off: u64 = entry.local_header_offset;
+        let fits_local: bool8 = (local_off <= archive_bytes.length) && ((archive_bytes.length - local_off) >= ZIP_LOCAL_HEADER_BYTES);
+        transition fits_local {
+            false -> fail_extract(ZipExtractStatus::InvalidArchive, 0u8, entry),
+            true ->
+                validate_local_header(
+                    archive_bytes,
+                    @archive_bytes[local_off..(local_off + ZIP_LOCAL_HEADER_BYTES)] as + ZipLocalHeaderSlice,
+                    central_start,
+                    entry,
+                    output_buffer,
+                    verify_crc
+                )
+        }
+    }
+
+    machine validate_local_header(
+        archive_bytes: @[u8],
+        local_header: @[u8] in ZipLocalHeaderSlice,
+        central_start: u64,
+        entry: ZipEntryInfo,
+        output_buffer: @mutable [u8],
+        verify_crc: bool8
+    ) -> ZipExtractResult
+        requires entry.uncompressed_size <= output_buffer.length
+        reaches none
+    {
+        let local_off: u64 = entry.local_header_offset;
+        let local_sig: u64 = read_le32_u64(local_header, 0u64);
+        let local_flags: u16 = (read_le16_u64(local_header, 6u64) & 0xFFFFu64) as u16;
+        let local_method: u16 = (read_le16_u64(local_header, 8u64) & 0xFFFFu64) as u16;
+        let local_name_len: u64 = read_le16_u64(local_header, 26u64);
+        let local_extra_len: u64 = read_le16_u64(local_header, 28u64);
+        let local_name_start: u64 = local_off +% ZIP_LOCAL_HEADER_BYTES;
+        let local_name_end: u64 = local_name_start +% local_name_len;
+        let central_name_start: u64 = entry.name_offset;
+        let central_name_end: u64 = central_name_start +% entry.name_length;
+        let data_start: u64 = local_name_end +% local_extra_len;
+        let data_end: u64 = data_start +% entry.compressed_size;
+
+        // Reject encrypted / unsupported general purpose flag bits (`flags & 0xF7F1 != 0`).
+        let header_consistent: bool8 = ((entry.flags & 0xF7F1u16) == 0u16) && (local_sig == ZIP_LOCAL_FILE_SIGNATURE) && (local_flags == entry.flags)
+            && (local_method == entry.method) && (local_name_len == entry.name_length) && (local_name_start <= local_name_end) && (local_name_end <= archive_bytes.length)
+            && (central_name_start <= central_name_end) && (central_name_end <= archive_bytes.length) && (data_start >= local_name_end) && (data_start <= data_end)
+            && (data_end <= central_start) && (data_end <= archive_bytes.length);
+
+        transition header_consistent {
+            false -> fail_extract(ZipExtractStatus::InvalidArchive, 0u8, entry),
+            true ->
+                check_name_and_decode(
+                    archive_bytes,
+                    entry,
+                    local_name_start,
+                    local_name_end,
+                    central_name_start,
+                    central_name_end,
+                    data_start,
+                    data_end,
+                    output_buffer,
+                    verify_crc
+                )
+        }
+    }
+
+    machine check_name_and_decode(
+        archive_bytes: @[u8],
+        entry: ZipEntryInfo,
+        local_name_start: u64,
+        local_name_end: u64,
+        central_name_start: u64,
+        central_name_end: u64,
+        data_start: u64,
+        data_end: u64,
+        output_buffer: @mutable [u8],
+        verify_crc: bool8
+    ) -> ZipExtractResult
+        requires local_name_start <= local_name_end
+            && local_name_end <= archive_bytes.length
+            && central_name_start <= central_name_end
+            && central_name_end <= archive_bytes.length
+            && data_start <= data_end
+            && data_end <= archive_bytes.length
+            && entry.uncompressed_size <= output_buffer.length
+        reaches none
+    {
+        let names_match: bool8 = bytes_equal(@archive_bytes[local_name_start..local_name_end], @archive_bytes[central_name_start..central_name_end]);
+        transition {
+            !names_match -> fail_extract(ZipExtractStatus::InvalidArchive, 0u8, entry),
+            entry.method == ZIP_METHOD_STORED -> decode_stored(archive_bytes, entry, data_start, data_end, output_buffer, verify_crc),
+            entry.method == ZIP_METHOD_DEFLATE -> decode_deflate(archive_bytes, entry, data_start, data_end, output_buffer, verify_crc),
+            _ -> fail_extract(ZipExtractStatus::UnsupportedCompression, 0u8, entry)
+        }
+    }
+
+    machine decode_stored(
+        archive_bytes: @[u8],
+        entry: ZipEntryInfo,
+        data_start: u64,
+        data_end: u64,
+        output_buffer: @mutable [u8],
+        verify_crc: bool8
+    ) -> ZipExtractResult
+        requires data_start <= data_end && data_end <= archive_bytes.length && entry.uncompressed_size <= output_buffer.length
+        reaches none
+    {
+        transition (data_end - data_start) == entry.uncompressed_size {
+            false -> fail_extract(ZipExtractStatus::InvalidArchive, 0u8, entry),
+            true -> copy_and_finish_stored(archive_bytes, entry, data_start, data_end, output_buffer, verify_crc)
+        }
+    }
+
+    machine copy_and_finish_stored(
+        archive_bytes: @[u8],
+        entry: ZipEntryInfo,
+        data_start: u64,
+        data_end: u64,
+        output_buffer: @mutable [u8],
+        verify_crc: bool8
+    ) -> ZipExtractResult
+        requires data_start <= data_end && data_end <= archive_bytes.length && entry.uncompressed_size <= output_buffer.length
+        reaches none
+    {
+        copy_bytes_bounded(@mutable output_buffer[0u64..entry.uncompressed_size], @archive_bytes[data_start..data_end]);
+        finalize_crc(entry, @output_buffer[0u64..entry.uncompressed_size], verify_crc)
+    }
+
+    machine decode_deflate(
+        archive_bytes: @[u8],
+        entry: ZipEntryInfo,
+        data_start: u64,
+        data_end: u64,
+        output_buffer: @mutable [u8],
+        verify_crc: bool8
+    ) -> ZipExtractResult
+        requires data_start <= data_end && data_end <= archive_bytes.length && entry.uncompressed_size <= output_buffer.length
+        reaches none
+    {
+        let payload: @[u8] = @archive_bytes[data_start..data_end];
+        let dest: @mutable [u8] = @mutable output_buffer[0u64..entry.uncompressed_size];
+        let inf: |deflate|::DeflateResult = |deflate|::inflate_raw(payload, dest);
+        let exact_ok: bool8 = (inf.status == |deflate|::INFLATE_OK) && (inf.bytes_written == entry.uncompressed_size) && (inf.bytes_consumed == payload.length);
+        transition exact_ok {
+            false -> fail_extract(ZipExtractStatus::DecompressFailed, inf.status, entry),
+            true -> finalize_crc(entry, @output_buffer[0u64..entry.uncompressed_size], verify_crc)
+        }
+    }
+
+    machine finalize_crc(
+        entry: ZipEntryInfo,
+        extracted_bytes: @[u8],
+        verify_crc: bool8
+    ) -> ZipExtractResult
+        reaches none
+    {
+        transition verify_crc {
+            false ->
+                ZipExtractResult {
+                    status: ZipExtractStatus::Ok,
+                    inflate_status: |deflate|::INFLATE_OK,
+                    bytes_written: entry.uncompressed_size,
+                    crc32: entry.crc32,
+                    entry: entry
+                },
+            true -> verify_actual_crc(entry, extracted_bytes)
+        }
+    }
+
+    machine verify_actual_crc(
+        entry: ZipEntryInfo,
+        extracted_bytes: @[u8]
+    ) -> ZipExtractResult
+        reaches none
+    {
+        let actual_crc: u32 = compute_crc32(extracted_bytes);
+        transition actual_crc == entry.crc32 {
+            false ->
+                ZipExtractResult {
+                    status: ZipExtractStatus::CrcMismatch,
+                    inflate_status: |deflate|::INFLATE_OK,
+                    bytes_written: 0u64,
+                    crc32: actual_crc,
+                    entry: entry
+                },
+            true ->
+                ZipExtractResult {
+                    status: ZipExtractStatus::Ok,
+                    inflate_status: |deflate|::INFLATE_OK,
+                    bytes_written: entry.uncompressed_size,
+                    crc32: actual_crc,
+                    entry: entry
+                }
+        }
+    }
+}
+
+public machine extract_member_exact(
+    archive_bytes: @[u8],
+    target_member: @[u8],
+    output_buffer: @mutable [u8]
+) -> ZipExtractResult
+    reaches none
+{
+    let eocd: ZipEocdInfo = parse_eocd(archive_bytes);
+    let entry: ZipEntryInfo = scan_members_matching(archive_bytes, @eocd, target_member, "", "");
+    extract_entry(archive_bytes, @eocd, entry, output_buffer, true)
+}
+
+public machine extract_member_by_extension(
+    archive_bytes: @[u8],
+    extension_lower: @[u8],
+    output_buffer: @mutable [u8]
+) -> ZipExtractResult
+    reaches none
+{
+    let eocd: ZipEocdInfo = parse_eocd(archive_bytes);
+    let entry: ZipEntryInfo = scan_members_matching(archive_bytes, @eocd, "", extension_lower, "");
+    extract_entry(archive_bytes, @eocd, entry, output_buffer, true)
+}
+
+public machine extract_member_by_extensions(
+    archive_bytes: @[u8],
+    ext_primary: @[u8],
+    ext_secondary: @[u8],
+    output_buffer: @mutable [u8]
+) -> ZipExtractResult
+    reaches none
+{
+    let eocd: ZipEocdInfo = parse_eocd(archive_bytes);
+    let entry: ZipEntryInfo = scan_members_matching(archive_bytes, @eocd, "", ext_primary, ext_secondary);
+    extract_entry(archive_bytes, @eocd, entry, output_buffer, true)
+}

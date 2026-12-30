@@ -4,7 +4,13 @@ Pure, statically crash-free (`reaches none`, zero `Unsafe`) Game Boy Advance (`C
 
 ## Entry Point
 
-- **[`console.omg`](console.omg)** — Top-level `GbaConsole<'mem>` wiring `silicon_arm::Arm7Tdmi` with the GBA motherboard (`GbaBoard`), event-horizon scanline batching, Tier 1 SMC-guarded micro-op superblock acceleration (`GbaExecutionCache`), VBlank-aligned frame execution (`run_gba_frame` / `run_gba_frame_with_cache`), keypad input, JOYBUS/SIO transactions, and cartridge hot-unplug.
+- **[`console.omg`](console.omg)** — Top-level `GbaConsole<'mem>` and lifetime-free `GbaConsoleState` driver wiring `silicon_arm::Arm7Tdmi`, `GbaBoard`, `EventWheel`, boot/reset, keypad input, JOYBUS/SIO transactions, cartridge hot-unplug, audio drain, framebuffer hashing, and VBlank-aligned frame execution (`run_gba_frame` / `run_gba_frame_with_cache`).
+
+Follow **`execution/`** for the cycle-stepping and JIT-tier execution pipeline:
+
+- [`execution/peripherals.omg`](execution/peripherals.omg) — Shared zero-copy `GbaRunView<'mem>`, peripheral catch-up (`sync_peripherals`), and event-horizon calculators (`next_hardware_horizon`, `has_per_scanline_dma`, `next_halted_horizon`).
+- [`execution/tier1_chain.omg`](execution/tier1_chain.omg) — Direct ARM32/Thumb16 superblock chaining loop (`run_view_cycles_with_cache`), Tier 0 batched runner (`run_view_cycles`), single-step view runner (`step_view_instruction`), and instruction word/halfword lifters.
+- [`execution/tier2_dispatch.omg`](execution/tier2_dispatch.omg) — Tier 2 native block provider dispatch (`try_tier2_provider_step`) and EWRAM/IWRAM SMC code-page dirty propagation.
 
 Follow [the fast data bus](bus/fast_data.omg) for cached ARM and Thumb transfers. Its fallback goes through [the ordinary memory map](bus/memory_map.omg).
 
@@ -19,7 +25,12 @@ For owned RAM buffers, the [AGB-001](../../../apps/workbench/agb001/gba_core.omg
 | Module | Responsibility |
 | --- | --- |
 | [`build.omg`](build.omg) | Package manifest (`nostalgia_gba_core`) and `AtlantisCoreTests::run` test group registration. |
-| [`console.omg`](console.omg) | Top-level `GbaConsole`, event-horizon scheduler, Tier 1 superblocks, frame-boundary VCOUNT alignment (`cycles_to_next_frame_boundary`), audio drain, and framebuffer hashing. |
+| [`console.omg`](console.omg) | Thin `GbaConsole<'mem>` / `GbaConsoleState` driver: boot/reset, cache invalidation, keypad/SIO/cartridge controls, frame-boundary VCOUNT alignment (`cycles_to_next_frame_boundary`), audio drain, and framebuffer hashing. |
+| [`execution/peripherals.omg`](execution/peripherals.omg) | Shared `GbaRunView<'mem>`, peripheral synchronization (`sync_peripherals`), and active/halted hardware event horizons. |
+| [`execution/tier1_chain.omg`](execution/tier1_chain.omg) | Direct ARM32/Thumb16 Tier 1 superblock chaining engine, direct-fetch Tier 0 fallback, and batched cycle execution (`step_view_instruction`, `run_view_cycles`, `run_view_cycles_with_cache`). |
+| [`execution/tier2_dispatch.omg`](execution/tier2_dispatch.omg) | Tier 2 native block provider dispatch (`try_tier2_provider_step`) and EWRAM/IWRAM dirty code-page SMC invalidation. |
+| [`domains.omg`](domains.omg) | Named Omega domains for LCD coordinates, DMA/timer/BG indices, OAM/palette indices, EWRAM/IWRAM/VRAM offsets, and 4 KB delta-checkpoint page indices. |
+| [`delta_checkpoint.omg`](delta_checkpoint.omg) | 4 KB dirty-page delta checkpoint engine (`GbaDeltaBase`, `GbaDeltaSnapshot`, sparse capture & restore). |
 | [`memory_map.omg`](bus/memory_map.omg) | Physical GBA address map (`BIOS`, `EWRAM`, `IWRAM`, `MMIO`, `PRAM`, `VRAM`, `OAM`, `Game Pak ROM/SRAM/Flash/EEPROM`), waitstate/prefetch timing, open-bus & BIOS read latch, and `GbaRamBuffers`. |
 | [`mmio_dispatch.omg`](bus/mmio_dispatch.omg) | 8/16/32-bit hardware MMIO register read/write decoder (`0x0400_0000..0x0400_03FF`). |
 | [`ppu.omg`](ppu/ppu.omg) | PPU public facade, priority-ordered scanline compositor, windowing (`WIN0/WIN1/WINOUT/OBJWIN`), color special effects (`BLDCNT`/`BLDALPHA`/`BLDY`), `sync_ppu` scanline timing, and FNV-1a framebuffer hash. |

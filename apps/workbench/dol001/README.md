@@ -24,7 +24,7 @@ Currently ships the **Nintendo GameCube `DOL-001` + 14" Broadcast CRT + Drag-and
 | `dol_views.omg` | Component outliner, bidirectional 3D <-> PCB cross-probe tables, 2-board PCB selector pills, and `DOL-002` 12V 4-rail power/thermal breakdown view |
 | `gc_emu.omg` | Live GameCube silicon runtime, streaming `File.slice()` `.iso`/`.gcm`/`.rvz`/`.dol` loader, Port 1 controller bridge, Wasm32 Tier 2 superblock handoff, and 320x240 BGR555 CRT scanout |
 | `wasm/build.omg`, `wasm/wasm_main.omg` | `wasm32_freestanding` shared-library host (`dol001_workbench.wasm`) exporting the Mesh PBR bridge, CRT screen buffer, streaming disc hooks, and Wasm32 Tier 2 JIT trampoline |
-| `bundler/build.omg`, `bundler/bundle_html.omg` | Pure-Omega offline HTML bundler (`nostalgia_workbench_bundler`) producing standalone `build/dol001.html` |
+| `../common/studio_bundler/build.omg` | Shared pure-Omega offline HTML bundler (`nostalgia_studio_bundler`) producing standalone `build/dol001.html` |
 
 ## Building & Running `build/dol001.html`
 
@@ -32,13 +32,13 @@ Run all commands from the Nostalgia repository root:
 
 ```powershell
 # 1. Build the wasm32_freestanding workbench module -> build/dol001/wasm/dol001_workbench.wasm
-omega build --target wasm32_freestanding --build-dir build/dol001/wasm apps/workbench/wasm/build.omg
+omega build --target wasm32_freestanding --build-dir build/dol001/wasm apps/workbench/dol001/wasm/build.omg
 
-# 2. Build the pure-Omega offline HTML bundler -> build/dol001/bundler/nostalgia_workbench_bundler(.exe)
-omega build --build-dir build/dol001/bundler apps/workbench/bundler/build.omg
+# 2. Build the shared pure-Omega offline HTML bundler -> build/studio_bundler/nostalgia_studio_bundler(.exe)
+omega build --build-dir build/studio_bundler apps/workbench/common/studio_bundler/build.omg
 
 # 3. Bundle the self-contained single-file HTML application -> build/dol001.html
-.\build\dol001\bundler\nostalgia_workbench_bundler.exe
+build/studio_bundler/nostalgia_studio_bundler dol001 build/dol001/wasm/dol001_workbench.wasm build/dol001.html
 ```
 
 Open `build/dol001.html` directly in any WebGPU- or WebGL 2-capable browser (no local web server required), then drag and drop a GameCube `.iso`, `.gcm`, `.rvz`, or `.dol` file onto the window to boot and play directly on the 3D Broadcast CRT.

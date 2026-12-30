@@ -1,0 +1,1695 @@
+// Canonical Pure-Omega RFC 1951 Raw DEFLATE & RFC 1950 Zlib Inflater (`reaches none`).
+//
+// Zero heap allocation, zero `Unsafe`, zero `crashes?`, statically proven bounds
+// safety and termination. Supports stored (BTYPE=0), fixed Huffman (BTYPE=1),
+// and dynamic Huffman (BTYPE=2) blocks with a 9-bit fast Huffman lookup table,
+// canonical 10..15-bit fallback, and LZ77 sliding-window back-references up to
+// 32 KiB.
+//
+// Used across ZIP32 archive extraction and CHD v5 `cdzl` optical disc streams.
+
+public const INFLATE_OK: u8 = 0u8;
+public const INFLATE_ERR_TRUNCATED: u8 = 1u8;
+public const INFLATE_ERR_BAD_BLOCK: u8 = 2u8;
+public const INFLATE_ERR_BAD_STORED_LEN: u8 = 3u8;
+public const INFLATE_ERR_BAD_HUFFMAN: u8 = 4u8;
+public const INFLATE_ERR_BAD_DISTANCE: u8 = 5u8;
+public const INFLATE_ERR_OUTPUT_TOO_SMALL: u8 = 6u8;
+public const INFLATE_ERR_BUDGET_EXCEEDED: u8 = 7u8;
+public const INFLATE_ERR_BAD_ZLIB_HEADER: u8 = 8u8;
+public const INFLATE_ERR_ADLER32_MISMATCH: u8 = 9u8;
+
+const MAX_BITS: u64 = 15u64;
+const MAX_LIT_SYMS: u64 = 288u64;
+const MAX_TOTAL_SYMS: u64 = 320u64;
+const MAX_BLOCKS: u64 = 1_048_576u64;
+const ADLER32_MOD: u32 = 65521u32;
+
+const LEN_BASE: [u32; 29] = [
+    3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 13u32, 15u32, 17u32, 19u32, 23u32, 27u32, 31u32, 35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32,
+    115u32, 131u32, 163u32, 195u32, 227u32, 258u32
+];
+
+const LEN_EXTRA: [u32; 29] = [
+    0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32, 3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32, 5u32, 5u32,
+    5u32, 5u32, 0u32
+];
+
+const DIST_BASE: [u32; 30] = [
+    1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32, 17u32, 25u32, 33u32, 49u32, 65u32, 97u32, 129u32, 193u32, 257u32, 385u32, 513u32, 769u32, 1025u32, 1537u32,
+    2049u32, 3073u32, 4097u32, 6145u32, 8193u32, 12289u32, 16385u32, 24577u32
+];
+
+const DIST_EXTRA: [u32; 30] = [
+    0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32, 7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32, 11u32,
+    11u32, 12u32, 12u32, 13u32, 13u32
+];
+
+const CODE_LEN_ORDER: [u64; 19] = [
+    16u64, 17u64, 18u64, 0u64, 8u64, 7u64, 9u64, 6u64, 10u64, 5u64, 11u64, 4u64, 12u64, 3u64, 13u64, 2u64, 14u64, 1u64, 15u64
+];
+
+public domain[u8]::ZlibFrameSlice requires self.length >= 6u64;
+
+public data DeflateResult [copy] {
+    status: u8;
+    bytes_written: u64;
+    bytes_consumed: u64;
+}
+
+data BitReader [copy] {
+    byte_pos: u64;
+    bit_buf: u64;
+    bit_count: u32;
+    truncated: bool8;
+}
+
+// Canonical Huffman table with 9-bit fast lookup (512 entries: low 16 bits = symbol,
+// bits 16..20 = bit length, 0 = miss) plus full canonical fallback for 10..15 bits.
+data HuffmanTable {
+    fast: [u32; 512];
+    counts: [u16; 16];
+    first_code: [u32; 16];
+    first_index: [u16; 16];
+    symbols: [u16; 288];
+    max_bits: u32;
+    valid: bool8;
+}
+
+data InflateWorkspace {
+    lit_table: HuffmanTable;
+    dist_table: HuffmanTable;
+    code_len_table: HuffmanTable;
+    code_lengths: [u8; 19];
+    all_lengths: [u8; 320];
+}
+
+data DecodeSymResult [copy] {
+    ok: bool8;
+    symbol: u32;
+}
+
+data BlockOutcome [copy] {
+    status: u8;
+    out_pos: u64;
+}
+
+// ============================================================================
+// LSB Bit Reader
+// ============================================================================
+
+machine refill_bits(
+    reader: @mutable BitReader,
+    input: @[u8]
+)
+    reaches none
+{
+    pull_loop(reader, input, 8u32);
+
+    machine pull_loop(
+        reader: @mutable BitReader,
+        input: @[u8],
+        budget: u32
+    )
+        requires budget <= 8u32
+        terminates by budget
+        reaches none
+    {
+        let need_more: bool8 = (budget > 0u32) && (reader.bit_count <= 56u32) && (reader.byte_pos < input.length);
+        transition need_more {
+            false -> {},
+            true -> pull_one(reader, input, budget)
+        }
+    }
+
+    machine pull_one(
+        reader: @mutable BitReader,
+        input: @[u8],
+        budget: u32
+    )
+        requires budget > 0u32 && budget <= 8u32 && reader.byte_pos < input.length && reader.bit_count <= 56u32
+        terminates by budget
+        reaches none
+    {
+        let next_byte: u64 = input[reader.byte_pos] as u64;
+        reader.bit_buf = reader.bit_buf | (next_byte <<% (reader.bit_count as u64));
+        reader.bit_count = reader.bit_count + 8u32;
+        reader.byte_pos = reader.byte_pos + 1u64;
+        pull_loop(reader, input, budget - 1u32);
+    }
+}
+
+machine read_bits(
+    reader: @mutable BitReader,
+    input: @[u8],
+    count: u32
+) -> u32
+    requires count <= 24u32
+    reaches none
+{
+    transition count == 0u32 {
+        true -> 0u32,
+        false -> ensure_and_take(reader, input, count)
+    }
+
+    machine ensure_and_take(
+        reader: @mutable BitReader,
+        input: @[u8],
+        count: u32
+    ) -> u32
+        requires count > 0u32 && count <= 24u32
+        reaches none
+    {
+        match reader.bit_count < count {
+            true -> refill_bits(reader, input),
+            false -> {}
+        };
+        transition reader.bit_count < count {
+            true -> mark_truncated(reader),
+            false -> take_now(reader, count)
+        }
+    }
+
+    machine mark_truncated(
+        reader: @mutable BitReader
+    ) -> u32
+        reaches none
+    {
+        reader.truncated = true;
+        0u32
+    }
+
+    machine take_now(
+        reader: @mutable BitReader,
+        count: u32
+    ) -> u32
+        requires count > 0u32 && count <= 24u32
+        reaches none
+    {
+        let mask: u64 = (1u64 <<% (count as u64)) -% 1u64;
+        let val: u32 = ((reader.bit_buf & mask) & 0xFFFF_FFFFu64) as u32;
+        reader.bit_buf = reader.bit_buf >>% (count as u64);
+        reader.bit_count = reader.bit_count -| count;
+        val
+    }
+}
+
+machine align_to_byte(
+    reader: @mutable BitReader
+)
+    reaches none
+{
+    let drop_bits: u32 = reader.bit_count & 7u32;
+    reader.bit_buf = reader.bit_buf >>% (drop_bits as u64);
+    reader.bit_count = reader.bit_count - drop_bits;
+}
+
+machine read_aligned_byte(
+    reader: @mutable BitReader,
+    input: @[u8]
+) -> u8
+    reaches none
+{
+    transition reader.bit_count >= 8u32 {
+        true -> pop_buffered(reader),
+        false -> pop_input(reader, input)
+    }
+
+    machine pop_buffered(
+        reader: @mutable BitReader
+    ) -> u8
+        requires reader.bit_count >= 8u32
+        reaches none
+    {
+        let byte_val: u8 = (reader.bit_buf & 0xFFu64) as u8;
+        reader.bit_buf = reader.bit_buf >> 8u64;
+        reader.bit_count = reader.bit_count - 8u32;
+        byte_val
+    }
+
+    machine pop_input(
+        reader: @mutable BitReader,
+        input: @[u8]
+    ) -> u8
+        reaches none
+    {
+        transition reader.byte_pos < input.length {
+            false -> set_eof(reader),
+            true -> take_byte(reader, input)
+        }
+    }
+
+    machine set_eof(
+        reader: @mutable BitReader
+    ) -> u8
+        reaches none
+    {
+        reader.truncated = true;
+        0u8
+    }
+
+    machine take_byte(
+        reader: @mutable BitReader,
+        input: @[u8]
+    ) -> u8
+        requires reader.byte_pos < input.length
+        reaches none
+    {
+        let byte_val: u8 = input[reader.byte_pos];
+        reader.byte_pos = reader.byte_pos + 1u64;
+        byte_val
+    }
+}
+
+// ============================================================================
+// Canonical Huffman Table Builder & Decoder
+// ============================================================================
+
+machine reverse_bits_u32(
+    code: u32,
+    bit_len: u32
+) -> u32
+    requires bit_len <= 15u32
+    reaches none
+{
+    rev_loop(code, bit_len, 0u32)
+
+    machine rev_loop(
+        cur: u32,
+        remaining: u32,
+        acc: u32
+    ) -> u32
+        requires remaining <= 15u32
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u32 {
+            true -> acc,
+            false -> rev_loop(cur >> 1u32, remaining - 1u32, (acc <<% 1u32) | (cur & 1u32))
+        }
+    }
+}
+
+machine build_huffman_table(
+    lengths: @[u8],
+    symbol_count: u64,
+    table: @mutable HuffmanTable
+) -> bool8
+    requires symbol_count <= MAX_LIT_SYMS && symbol_count <= lengths.length
+    reaches none
+{
+    clear_fast(table, 0u64);
+    clear_counts(table, 0u64);
+    table.max_bits = 0u32;
+    table.valid = false;
+    count_lengths(lengths, symbol_count, 0u64, table);
+    let ok: bool8 = compute_canonical_bases(table, 1u64, 0u32, 0u16);
+    transition ok {
+        false -> false,
+        true -> populate_symbols_and_fast(lengths, symbol_count, table)
+    }
+
+    machine clear_fast(
+        table: @mutable HuffmanTable,
+        idx: u64
+    )
+        requires idx <= 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        transition idx < 512u64 {
+            false -> {},
+            true -> step_fast(table, idx)
+        }
+    }
+
+    machine step_fast(
+        table: @mutable HuffmanTable,
+        idx: u64
+    )
+        requires idx < 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        table.fast[idx] = 0u32;
+        clear_fast(table, idx + 1u64);
+    }
+
+    machine clear_counts(
+        table: @mutable HuffmanTable,
+        idx: u64
+    )
+        requires idx <= 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition idx < 16u64 {
+            false -> {},
+            true -> step_counts(table, idx)
+        }
+    }
+
+    machine step_counts(
+        table: @mutable HuffmanTable,
+        idx: u64
+    )
+        requires idx < 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        table.counts[idx] = 0u16;
+        table.first_code[idx] = 0u32;
+        table.first_index[idx] = 0u16;
+        clear_counts(table, idx + 1u64);
+    }
+
+    machine count_lengths(
+        lengths: @[u8],
+        symbol_count: u64,
+        sym: u64,
+        table: @mutable HuffmanTable
+    )
+        requires symbol_count <= MAX_LIT_SYMS && symbol_count <= lengths.length && sym <= symbol_count
+        terminates by symbol_count - sym
+        reaches none
+    {
+        transition sym < symbol_count {
+            false -> {},
+            true -> count_one(lengths, symbol_count, sym, table)
+        }
+    }
+
+    machine count_one(
+        lengths: @[u8],
+        symbol_count: u64,
+        sym: u64,
+        table: @mutable HuffmanTable
+    )
+        requires symbol_count <= MAX_LIT_SYMS && symbol_count <= lengths.length && sym < symbol_count
+        terminates by symbol_count - sym
+        reaches none
+    {
+        let bit_len: u64 = lengths[sym] as u64;
+        match (bit_len > 0u64) && (bit_len <= MAX_BITS) {
+            true -> {
+                table.counts[bit_len] = table.counts[bit_len] +% 1u16;
+                let bit_len_u32: u32 = bit_len as u32;
+                match bit_len_u32 > table.max_bits {
+                    true -> {
+                        table.max_bits = bit_len_u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        count_lengths(lengths, symbol_count, sym + 1u64, table);
+    }
+
+    machine compute_canonical_bases(
+        table: @mutable HuffmanTable,
+        bits: u64,
+        code: u32,
+        index: u16
+    ) -> bool8
+        requires bits >= 1u64 && bits <= 16u64
+        terminates by 16u64 - bits
+        reaches none
+    {
+        transition bits <= MAX_BITS {
+            false -> true,
+            true -> step_base(table, bits, code, index)
+        }
+    }
+
+    machine step_base(
+        table: @mutable HuffmanTable,
+        bits: u64,
+        code: u32,
+        index: u16
+    ) -> bool8
+        requires bits >= 1u64 && bits <= MAX_BITS
+        terminates by 16u64 - bits
+        reaches none
+    {
+        let cnt: u32 = table.counts[bits] as u32;
+        let max_codes: u32 = 1u32 <<% (bits as u32);
+        let overflowed: bool8 = (code +% cnt) > max_codes;
+        transition overflowed {
+            true -> false,
+            false -> commit_base(table, bits, code, cnt, index)
+        }
+    }
+
+    machine commit_base(
+        table: @mutable HuffmanTable,
+        bits: u64,
+        code: u32,
+        cnt: u32,
+        index: u16
+    ) -> bool8
+        requires bits >= 1u64 && bits <= MAX_BITS
+        terminates by 16u64 - bits
+        reaches none
+    {
+        table.first_code[bits] = code;
+        table.first_index[bits] = index;
+        let next_code: u32 = (code +% cnt) <<% 1u32;
+        let next_index: u16 = index +% ((cnt & 0xFFFFu32) as u16);
+        compute_canonical_bases(table, bits + 1u64, next_code, next_index)
+    }
+
+    machine populate_symbols_and_fast(
+        lengths: @[u8],
+        symbol_count: u64,
+        table: @mutable HuffmanTable
+    ) -> bool8
+        requires symbol_count <= MAX_LIT_SYMS && symbol_count <= lengths.length
+        reaches none
+    {
+        mutable next_offset: [u16; 16];
+        copy_offsets(table, @mutable next_offset, 0u64);
+        assign_symbols(lengths, symbol_count, 0u64, table, @mutable next_offset);
+        table.valid = true;
+        true
+    }
+
+    machine copy_offsets(
+        table: @HuffmanTable,
+        offsets: @mutable [u16; 16],
+        idx: u64
+    )
+        requires idx <= 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition idx < 16u64 {
+            false -> {},
+            true -> step_offset(table, offsets, idx)
+        }
+    }
+
+    machine step_offset(
+        table: @HuffmanTable,
+        offsets: @mutable [u16; 16],
+        idx: u64
+    )
+        requires idx < 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        offsets[idx] = table.first_index[idx];
+        copy_offsets(table, offsets, idx + 1u64);
+    }
+
+    machine assign_symbols(
+        lengths: @[u8],
+        symbol_count: u64,
+        sym: u64,
+        table: @mutable HuffmanTable,
+        offsets: @mutable [u16; 16]
+    )
+        requires symbol_count <= MAX_LIT_SYMS && symbol_count <= lengths.length && sym <= symbol_count
+        terminates by symbol_count - sym
+        reaches none
+    {
+        transition sym < symbol_count {
+            false -> {},
+            true -> place_one(lengths, symbol_count, sym, table, offsets)
+        }
+    }
+
+    machine place_one(
+        lengths: @[u8],
+        symbol_count: u64,
+        sym: u64,
+        table: @mutable HuffmanTable,
+        offsets: @mutable [u16; 16]
+    )
+        requires symbol_count <= MAX_LIT_SYMS && symbol_count <= lengths.length && sym < symbol_count
+        terminates by symbol_count - sym
+        reaches none
+    {
+        let bit_len: u64 = lengths[sym] as u64;
+        match (bit_len > 0u64) && (bit_len <= MAX_BITS) {
+            true -> store_sym(table, offsets, bit_len, sym),
+            false -> {}
+        };
+        assign_symbols(lengths, symbol_count, sym + 1u64, table, offsets);
+    }
+
+    machine store_sym(
+        table: @mutable HuffmanTable,
+        offsets: @mutable [u16; 16],
+        bit_len: u64,
+        sym: u64
+    )
+        requires bit_len >= 1u64 && bit_len <= MAX_BITS && sym < MAX_LIT_SYMS
+        reaches none
+    {
+        let pos: u64 = offsets[bit_len] as u64;
+        let code_offset: u32 = (offsets[bit_len] -% table.first_index[bit_len]) as u32;
+        offsets[bit_len] = offsets[bit_len] +% 1u16;
+        match pos < MAX_LIT_SYMS {
+            true -> {
+                table.symbols[pos] = sym as u16;
+            },
+            false -> {}
+        };
+        match bit_len <= 9u64 {
+            true -> fill_fast_entries(table, bit_len as u32, table.first_code[bit_len] +% code_offset, sym as u32),
+            false -> {}
+        };
+    }
+
+    machine fill_fast_entries(
+        table: @mutable HuffmanTable,
+        bit_len: u32,
+        canonical_code: u32,
+        sym: u32
+    )
+        requires bit_len >= 1u32 && bit_len <= 9u32
+        reaches none
+    {
+        let rev: u64 = reverse_bits_u32(canonical_code, bit_len) as u64;
+        let step: u64 = 1u64 <<% (bit_len as u64);
+        let entry: u32 = (sym & 0xFFFFu32) | (bit_len <<% 16u32);
+        fill_loop(table, rev, step, entry, 512u64);
+
+        machine fill_loop(
+            table: @mutable HuffmanTable,
+            idx: u64,
+            step: u64,
+            entry: u32,
+            budget: u64
+        )
+            requires budget <= 512u64
+            terminates by budget
+            reaches none
+        {
+            transition (budget > 0u64) && (idx < 512u64) {
+                false -> {},
+                true -> step_fill(table, idx, step, entry, budget)
+            }
+        }
+
+        machine step_fill(
+            table: @mutable HuffmanTable,
+            idx: u64,
+            step: u64,
+            entry: u32,
+            budget: u64
+        )
+            requires budget > 0u64 && budget <= 512u64 && idx < 512u64
+            terminates by budget
+            reaches none
+        {
+            table.fast[idx] = entry;
+            fill_loop(table, idx +% step, step, entry, budget - 1u64);
+        }
+    }
+}
+
+machine decode_huffman_symbol(
+    reader: @mutable BitReader,
+    input: @[u8],
+    table: @HuffmanTable
+) -> DecodeSymResult
+    reaches none
+{
+    transition (!table.valid) || (table.max_bits == 0u32) {
+        true -> DecodeSymResult { ok: false, symbol: 0u32 },
+        false -> lookup_symbol(reader, input, table)
+    }
+
+    machine lookup_symbol(
+        reader: @mutable BitReader,
+        input: @[u8],
+        table: @HuffmanTable
+    ) -> DecodeSymResult
+        reaches none
+    {
+        match reader.bit_count < 15u32 {
+            true -> refill_bits(reader, input),
+            false -> {}
+        };
+        let fast_idx: u64 = reader.bit_buf & 511u64;
+        let fast_entry: u32 = table.fast[fast_idx];
+        let fast_len: u32 = (fast_entry >> 16u32) & 0x1Fu32;
+        let fast_hit: bool8 = (fast_len > 0u32) && (fast_len <= reader.bit_count);
+        transition fast_hit {
+            true -> finish_fast(reader, fast_entry, fast_len),
+            false -> decode_slow(reader, input, table, 1u64, 0u32)
+        }
+    }
+
+    machine finish_fast(
+        reader: @mutable BitReader,
+        fast_entry: u32,
+        fast_len: u32
+    ) -> DecodeSymResult
+        reaches none
+    {
+        reader.bit_buf = reader.bit_buf >>% (fast_len as u64);
+        reader.bit_count = reader.bit_count -| fast_len;
+        DecodeSymResult { ok: true, symbol: fast_entry & 0xFFFFu32 }
+    }
+
+    machine decode_slow(
+        reader: @mutable BitReader,
+        input: @[u8],
+        table: @HuffmanTable,
+        bits: u64,
+        code: u32
+    ) -> DecodeSymResult
+        requires bits >= 1u64 && bits <= 16u64
+        terminates by 16u64 - bits
+        reaches none
+    {
+        transition bits <= MAX_BITS {
+            false -> DecodeSymResult { ok: false, symbol: 0u32 },
+            true -> step_bit(reader, input, table, bits, code)
+        }
+    }
+
+    machine step_bit(
+        reader: @mutable BitReader,
+        input: @[u8],
+        table: @HuffmanTable,
+        bits: u64,
+        code: u32
+    ) -> DecodeSymResult
+        requires bits >= 1u64 && bits <= MAX_BITS
+        terminates by 16u64 - bits
+        reaches none
+    {
+        let bit: u32 = read_bits(reader, input, 1u32);
+        transition reader.truncated {
+            true -> DecodeSymResult { ok: false, symbol: 0u32 },
+            false -> check_code(reader, input, table, bits, (code <<% 1u32) | bit)
+        }
+    }
+
+    machine check_code(
+        reader: @mutable BitReader,
+        input: @[u8],
+        table: @HuffmanTable,
+        bits: u64,
+        next_code: u32
+    ) -> DecodeSymResult
+        requires bits >= 1u64 && bits <= MAX_BITS
+        terminates by 16u64 - bits
+        reaches none
+    {
+        let first: u32 = table.first_code[bits];
+        let count: u32 = table.counts[bits] as u32;
+        let matched: bool8 = (next_code >= first) && ((next_code - first) < count);
+        transition matched {
+            false -> decode_slow(reader, input, table, bits + 1u64, next_code),
+            true -> resolve_sym(table, bits, next_code - first)
+        }
+    }
+
+    machine resolve_sym(
+        table: @HuffmanTable,
+        bits: u64,
+        delta: u32
+    ) -> DecodeSymResult
+        requires bits >= 1u64 && bits <= MAX_BITS
+        reaches none
+    {
+        let sym_idx: u64 = (table.first_index[bits] as u64) +% (delta as u64);
+        transition sym_idx < MAX_LIT_SYMS {
+            true -> DecodeSymResult { ok: true, symbol: table.symbols[sym_idx] as u32 },
+            false -> DecodeSymResult { ok: false, symbol: 0u32 }
+        }
+    }
+}
+
+// ============================================================================
+// Fixed & Dynamic Table Setup
+// ============================================================================
+
+machine build_fixed_tables(
+    workspace: @mutable InflateWorkspace
+) -> bool8
+    reaches none
+{
+    fill_fixed_lit(workspace, 0u64);
+    fill_fixed_dist(workspace, 0u64);
+    let ok1: bool8 = build_huffman_table(@workspace.all_lengths[0u64..288u64], 288u64, @mutable workspace.lit_table);
+    let ok2: bool8 = build_huffman_table(@workspace.all_lengths[288u64..320u64], 32u64, @mutable workspace.dist_table);
+    ok1 && ok2
+
+    machine fill_fixed_lit(
+        workspace: @mutable InflateWorkspace,
+        idx: u64
+    )
+        requires idx <= 288u64
+        terminates by 288u64 - idx
+        reaches none
+    {
+        transition idx < 288u64 {
+            false -> {},
+            true -> step_fixed_lit(workspace, idx)
+        }
+    }
+
+    machine step_fixed_lit(
+        workspace: @mutable InflateWorkspace,
+        idx: u64
+    )
+        requires idx < 288u64
+        terminates by 288u64 - idx
+        reaches none
+    {
+        let bit_len: u8 = match {
+            idx < 144u64 -> 8u8,
+            idx < 256u64 -> 9u8,
+            idx < 280u64 -> 7u8,
+            _ -> 8u8
+        };
+        workspace.all_lengths[idx] = bit_len;
+        fill_fixed_lit(workspace, idx + 1u64);
+    }
+
+    machine fill_fixed_dist(
+        workspace: @mutable InflateWorkspace,
+        idx: u64
+    )
+        requires idx <= 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        transition idx < 32u64 {
+            false -> {},
+            true -> step_fixed_dist(workspace, idx)
+        }
+    }
+
+    machine step_fixed_dist(
+        workspace: @mutable InflateWorkspace,
+        idx: u64
+    )
+        requires idx < 32u64
+        terminates by 32u64 - idx
+        reaches none
+    {
+        workspace.all_lengths[288u64 + idx] = 5u8;
+        fill_fixed_dist(workspace, idx + 1u64);
+    }
+}
+
+machine read_dynamic_tables(
+    reader: @mutable BitReader,
+    input: @[u8],
+    workspace: @mutable InflateWorkspace
+) -> u8
+    reaches none
+{
+    let hlit: u64 = (read_bits(reader, input, 5u32) as u64) + 257u64;
+    let hdist: u64 = (read_bits(reader, input, 5u32) as u64) + 1u64;
+    let hclen: u64 = (read_bits(reader, input, 4u32) as u64) + 4u64;
+    let counts_ok: bool8 = (!reader.truncated) && (hlit <= 286u64) && (hdist <= 32u64) && (hclen <= 19u64);
+    transition counts_ok {
+        false -> INFLATE_ERR_BAD_HUFFMAN,
+        true -> load_code_len_tree(reader, input, workspace, hlit, hdist, hclen)
+    }
+
+    machine load_code_len_tree(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        hlit: u64,
+        hdist: u64,
+        hclen: u64
+    ) -> u8
+        requires hlit <= 286u64 && hdist <= 32u64 && hclen <= 19u64
+        reaches none
+    {
+        clear_cl(workspace, 0u64);
+        read_cl(reader, input, workspace, 0u64, hclen);
+        transition reader.truncated {
+            true -> INFLATE_ERR_TRUNCATED,
+            false -> build_and_unpack(reader, input, workspace, hlit, hdist)
+        }
+    }
+
+    machine clear_cl(
+        workspace: @mutable InflateWorkspace,
+        idx: u64
+    )
+        requires idx <= 19u64
+        terminates by 19u64 - idx
+        reaches none
+    {
+        transition idx < 19u64 {
+            false -> {},
+            true -> step_clear_cl(workspace, idx)
+        }
+    }
+
+    machine step_clear_cl(
+        workspace: @mutable InflateWorkspace,
+        idx: u64
+    )
+        requires idx < 19u64
+        terminates by 19u64 - idx
+        reaches none
+    {
+        workspace.code_lengths[idx] = 0u8;
+        clear_cl(workspace, idx + 1u64);
+    }
+
+    machine read_cl(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        idx: u64,
+        hclen: u64
+    )
+        requires hclen <= 19u64 && idx <= hclen
+        terminates by hclen - idx
+        reaches none
+    {
+        transition idx < hclen {
+            false -> {},
+            true -> step_read_cl(reader, input, workspace, idx, hclen)
+        }
+    }
+
+    machine step_read_cl(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        idx: u64,
+        hclen: u64
+    )
+        requires hclen <= 19u64 && idx < hclen
+        terminates by hclen - idx
+        reaches none
+    {
+        let target: u64 = CODE_LEN_ORDER[idx];
+        let val: u32 = read_bits(reader, input, 3u32);
+        workspace.code_lengths[target] = (val & 7u32) as u8;
+        read_cl(reader, input, workspace, idx + 1u64, hclen);
+    }
+
+    machine build_and_unpack(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        hlit: u64,
+        hdist: u64
+    ) -> u8
+        requires hlit <= 286u64 && hdist <= 32u64
+        reaches none
+    {
+        let cl_ok: bool8 = build_huffman_table(@workspace.code_lengths[0u64..19u64], 19u64, @mutable workspace.code_len_table);
+        transition cl_ok {
+            false -> INFLATE_ERR_BAD_HUFFMAN,
+            true -> unpack_all_lengths(reader, input, workspace, hlit, hdist)
+        }
+    }
+
+    machine unpack_all_lengths(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        hlit: u64,
+        hdist: u64
+    ) -> u8
+        requires hlit <= 286u64 && hdist <= 32u64
+        reaches none
+    {
+        let total: u64 = hlit + hdist;
+        let unpack_status: u8 = decode_lens_loop(reader, input, workspace, 0u64, total);
+        transition unpack_status == INFLATE_OK {
+            false -> unpack_status,
+            true -> build_lit_and_dist(workspace, hlit, hdist)
+        }
+    }
+
+    machine decode_lens_loop(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        pos: u64,
+        total: u64
+    ) -> u8
+        requires total <= MAX_TOTAL_SYMS && pos <= total
+        terminates by total - pos
+        reaches none
+    {
+        transition pos < total {
+            false -> INFLATE_OK,
+            true -> decode_one_len(reader, input, workspace, pos, total)
+        }
+    }
+
+    machine decode_one_len(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        pos: u64,
+        total: u64
+    ) -> u8
+        requires total <= MAX_TOTAL_SYMS && pos < total
+        terminates by total - pos
+        reaches none
+    {
+        let sym_res: DecodeSymResult = decode_huffman_symbol(reader, input, @workspace.code_len_table);
+        transition sym_res.ok {
+            false -> INFLATE_ERR_BAD_HUFFMAN,
+            true -> apply_len_sym(reader, input, workspace, pos, total, sym_res.symbol)
+        }
+    }
+
+    machine apply_len_sym(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        pos: u64,
+        total: u64,
+        sym: u32
+    ) -> u8
+        requires total <= MAX_TOTAL_SYMS && pos < total
+        terminates by total - pos
+        reaches none
+    {
+        transition {
+            sym <= 15u32 -> write_lit_len(reader, input, workspace, pos, total, sym as u8),
+            sym == 16u32 -> repeat_prev(reader, input, workspace, pos, total),
+            sym == 17u32 -> repeat_zero(reader, input, workspace, pos, total, 3u32, 3u64),
+            sym == 18u32 -> repeat_zero(reader, input, workspace, pos, total, 7u32, 11u64),
+            _ -> INFLATE_ERR_BAD_HUFFMAN
+        }
+    }
+
+    machine write_lit_len(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        pos: u64,
+        total: u64,
+        val: u8
+    ) -> u8
+        requires total <= MAX_TOTAL_SYMS && pos < total
+        terminates by total - pos
+        reaches none
+    {
+        workspace.all_lengths[pos] = val;
+        decode_lens_loop(reader, input, workspace, pos + 1u64, total)
+    }
+
+    machine repeat_prev(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        pos: u64,
+        total: u64
+    ) -> u8
+        requires total <= MAX_TOTAL_SYMS && pos < total
+        terminates by total - pos
+        reaches none
+    {
+        let extra: u64 = read_bits(reader, input, 2u32) as u64;
+        let rep: u64 = 3u64 + extra;
+        let valid: bool8 = (!reader.truncated) && (pos > 0u64) && (rep <= total - pos);
+        transition valid {
+            false -> INFLATE_ERR_BAD_HUFFMAN,
+            true -> fill_and_continue(reader, input, workspace, pos, total, workspace.all_lengths[pos - 1u64], rep)
+        }
+    }
+
+    machine repeat_zero(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        pos: u64,
+        total: u64,
+        extra_bits: u32,
+        base_rep: u64
+    ) -> u8
+        requires total <= MAX_TOTAL_SYMS && pos < total && extra_bits <= 7u32 && base_rep >= 1u64 && base_rep <= 11u64
+        terminates by total - pos
+        reaches none
+    {
+        let extra: u64 = read_bits(reader, input, extra_bits) as u64;
+        let rep: u64 = base_rep + extra;
+        let valid: bool8 = (!reader.truncated) && (rep >= 1u64) && (rep <= total - pos);
+        transition valid {
+            false -> INFLATE_ERR_BAD_HUFFMAN,
+            true -> fill_and_continue(reader, input, workspace, pos, total, 0u8, rep)
+        }
+    }
+
+    machine fill_and_continue(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        pos: u64,
+        total: u64,
+        fill_val: u8,
+        rep: u64
+    ) -> u8
+        requires total <= MAX_TOTAL_SYMS && pos < total && rep >= 1u64 && rep <= total - pos
+        terminates by total - pos
+        reaches none
+    {
+        fill_run(workspace, pos, rep, fill_val);
+        decode_lens_loop(reader, input, workspace, pos + rep, total)
+    }
+
+    machine fill_run(
+        workspace: @mutable InflateWorkspace,
+        start: u64,
+        remaining: u64,
+        fill_val: u8
+    )
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            false -> step_fill_run(workspace, start, remaining, fill_val),
+            true -> {}
+        }
+    }
+
+    machine step_fill_run(
+        workspace: @mutable InflateWorkspace,
+        start: u64,
+        remaining: u64,
+        fill_val: u8
+    )
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        match start < MAX_TOTAL_SYMS {
+            true -> {
+                workspace.all_lengths[start] = fill_val;
+            },
+            false -> {}
+        };
+        fill_run(workspace, start +% 1u64, remaining - 1u64, fill_val);
+    }
+
+    machine build_lit_and_dist(
+        workspace: @mutable InflateWorkspace,
+        hlit: u64,
+        hdist: u64
+    ) -> u8
+        requires hlit <= 286u64 && hdist <= 32u64
+        reaches none
+    {
+        let eob_present: bool8 = workspace.all_lengths[256u64] != 0u8;
+        let lit_ok: bool8 = eob_present && build_huffman_table(@workspace.all_lengths[0u64..hlit], hlit, @mutable workspace.lit_table);
+        let dist_ok: bool8 = build_huffman_table(@workspace.all_lengths[hlit..(hlit + hdist)], hdist, @mutable workspace.dist_table);
+        transition lit_ok && dist_ok {
+            true -> INFLATE_OK,
+            false -> INFLATE_ERR_BAD_HUFFMAN
+        }
+    }
+}
+
+// ============================================================================
+// Block Decoders (Stored + Huffman LZ77)
+// ============================================================================
+
+machine decode_stored_block(
+    reader: @mutable BitReader,
+    input: @[u8],
+    output: @mutable [u8],
+    out_pos: u64
+) -> BlockOutcome
+    requires out_pos <= output.length
+    reaches none
+{
+    align_to_byte(reader);
+    let len_lo: u16 = read_aligned_byte(reader, input) as u16;
+    let len_hi: u16 = read_aligned_byte(reader, input) as u16;
+    let nlen_lo: u16 = read_aligned_byte(reader, input) as u16;
+    let nlen_hi: u16 = read_aligned_byte(reader, input) as u16;
+    let block_len: u16 = len_lo | (len_hi << 8u16);
+    let nlen: u16 = nlen_lo | (nlen_hi << 8u16);
+    let len_u64: u64 = block_len as u64;
+    transition {
+        reader.truncated -> BlockOutcome { status: INFLATE_ERR_TRUNCATED, out_pos: out_pos },
+        (block_len ^ nlen) != 0xFFFFu16 -> BlockOutcome { status: INFLATE_ERR_BAD_STORED_LEN, out_pos: out_pos },
+        len_u64 > output.length - out_pos -> BlockOutcome { status: INFLATE_ERR_OUTPUT_TOO_SMALL, out_pos: out_pos },
+        _ -> copy_stored(reader, input, output, out_pos, len_u64)
+    }
+
+    machine copy_stored(
+        reader: @mutable BitReader,
+        input: @[u8],
+        output: @mutable [u8],
+        out_pos: u64,
+        remaining: u64
+    ) -> BlockOutcome
+        requires out_pos <= output.length
+        terminates by remaining
+        reaches none
+    {
+        transition {
+            remaining == 0u64 -> BlockOutcome { status: INFLATE_OK, out_pos: out_pos },
+            out_pos >= output.length -> BlockOutcome { status: INFLATE_ERR_OUTPUT_TOO_SMALL, out_pos: out_pos },
+            _ -> copy_one(reader, input, output, out_pos, remaining)
+        }
+    }
+
+    machine copy_one(
+        reader: @mutable BitReader,
+        input: @[u8],
+        output: @mutable [u8],
+        out_pos: u64,
+        remaining: u64
+    ) -> BlockOutcome
+        requires out_pos < output.length && remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let byte_val: u8 = read_aligned_byte(reader, input);
+        transition reader.truncated {
+            true -> BlockOutcome { status: INFLATE_ERR_TRUNCATED, out_pos: out_pos },
+            false -> write_stored_byte(reader, input, output, out_pos, remaining, byte_val)
+        }
+    }
+
+    machine write_stored_byte(
+        reader: @mutable BitReader,
+        input: @[u8],
+        output: @mutable [u8],
+        out_pos: u64,
+        remaining: u64,
+        byte_val: u8
+    ) -> BlockOutcome
+        requires out_pos < output.length && remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        output[out_pos] = byte_val;
+        copy_stored(reader, input, output, out_pos + 1u64, remaining - 1u64)
+    }
+}
+
+machine decode_huffman_block(
+    reader: @mutable BitReader,
+    input: @[u8],
+    workspace: @InflateWorkspace,
+    output: @mutable [u8],
+    out_pos: u64
+) -> BlockOutcome
+    requires out_pos <= output.length
+    reaches none
+{
+    // Each valid DEFLATE symbol produces >= 1 output byte (or ends the block),
+    // so `output.length - out_pos + 1` strictly bounds every non-error block.
+    let sym_budget: u64 = (output.length - out_pos) +% 1u64;
+    sym_loop(reader, input, workspace, output, out_pos, sym_budget)
+
+    machine sym_loop(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        budget: u64
+    ) -> BlockOutcome
+        requires out_pos <= output.length
+        terminates by budget
+        reaches none
+    {
+        transition budget == 0u64 {
+            true -> BlockOutcome { status: INFLATE_ERR_OUTPUT_TOO_SMALL, out_pos: out_pos },
+            false -> step_sym(reader, input, workspace, output, out_pos, budget)
+        }
+    }
+
+    machine step_sym(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        budget: u64
+    ) -> BlockOutcome
+        requires out_pos <= output.length && budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let lit_res: DecodeSymResult = decode_huffman_symbol(reader, input, @workspace.lit_table);
+        transition lit_res.ok {
+            false -> BlockOutcome { status: INFLATE_ERR_BAD_HUFFMAN, out_pos: out_pos },
+            true -> dispatch_sym(reader, input, workspace, output, out_pos, budget, lit_res.symbol)
+        }
+    }
+
+    machine dispatch_sym(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        budget: u64,
+        sym: u32
+    ) -> BlockOutcome
+        requires out_pos <= output.length && budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        transition {
+            sym < 256u32 -> emit_literal(reader, input, workspace, output, out_pos, budget, sym as u8),
+            sym == 256u32 -> BlockOutcome { status: INFLATE_OK, out_pos: out_pos },
+            sym <= 285u32 -> emit_match(reader, input, workspace, output, out_pos, budget, (sym - 257u32) as u64),
+            _ -> BlockOutcome { status: INFLATE_ERR_BAD_HUFFMAN, out_pos: out_pos }
+        }
+    }
+
+    machine emit_literal(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        budget: u64,
+        byte_val: u8
+    ) -> BlockOutcome
+        requires out_pos <= output.length && budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        transition out_pos < output.length {
+            false -> BlockOutcome { status: INFLATE_ERR_OUTPUT_TOO_SMALL, out_pos: out_pos },
+            true -> write_lit_byte(reader, input, workspace, output, out_pos, budget, byte_val)
+        }
+    }
+
+    machine write_lit_byte(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        budget: u64,
+        byte_val: u8
+    ) -> BlockOutcome
+        requires out_pos < output.length && budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        output[out_pos] = byte_val;
+        sym_loop(reader, input, workspace, output, out_pos + 1u64, budget - 1u64)
+    }
+
+    machine emit_match(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        budget: u64,
+        len_code: u64
+    ) -> BlockOutcome
+        requires out_pos <= output.length && budget > 0u64 && len_code < 29u64
+        terminates by budget
+        reaches none
+    {
+        let len_extra_bits: u32 = LEN_EXTRA[len_code];
+        let match_len: u64 = (LEN_BASE[len_code] as u64) +% (read_bits(reader, input, len_extra_bits) as u64);
+        let dist_res: DecodeSymResult = decode_huffman_symbol(reader, input, @workspace.dist_table);
+        transition (!reader.truncated) && dist_res.ok && (dist_res.symbol < 30u32) {
+            false -> BlockOutcome { status: INFLATE_ERR_BAD_DISTANCE, out_pos: out_pos },
+            true -> resolve_distance(reader, input, workspace, output, out_pos, budget, match_len, dist_res.symbol as u64)
+        }
+    }
+
+    machine resolve_distance(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        budget: u64,
+        match_len: u64,
+        dist_code: u64
+    ) -> BlockOutcome
+        requires out_pos <= output.length && budget > 0u64 && dist_code < 30u64
+        terminates by budget
+        reaches none
+    {
+        let dist_extra_bits: u32 = DIST_EXTRA[dist_code];
+        let dist: u64 = (DIST_BASE[dist_code] as u64) +% (read_bits(reader, input, dist_extra_bits) as u64);
+        transition {
+            reader.truncated -> BlockOutcome { status: INFLATE_ERR_TRUNCATED, out_pos: out_pos },
+            (dist == 0u64) || (dist > out_pos) -> BlockOutcome { status: INFLATE_ERR_BAD_DISTANCE, out_pos: out_pos },
+            match_len > output.length - out_pos -> BlockOutcome { status: INFLATE_ERR_OUTPUT_TOO_SMALL, out_pos: out_pos },
+            _ -> copy_lz77_and_continue(reader, input, workspace, output, out_pos, budget, match_len, dist)
+        }
+    }
+
+    machine copy_lz77_and_continue(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        budget: u64,
+        match_len: u64,
+        dist: u64
+    ) -> BlockOutcome
+        requires out_pos <= output.length && budget > 0u64 && dist > 0u64 && dist <= out_pos && match_len <= output.length - out_pos
+        terminates by budget
+        reaches none
+    {
+        let next_out: u64 = copy_lz77_bytes(output, out_pos, dist, match_len);
+        sym_loop(reader, input, workspace, output, next_out, budget - 1u64)
+    }
+
+    machine copy_lz77_bytes(
+        output: @mutable [u8],
+        out_pos: u64,
+        dist: u64,
+        remaining: u64
+    ) -> u64
+        requires out_pos <= output.length && dist > 0u64 && dist <= out_pos
+        ensures result <= output.length
+        terminates by remaining
+        reaches none
+    {
+        transition (remaining == 0u64) || (out_pos >= output.length) {
+            true -> out_pos,
+            false -> step_lz77(output, out_pos, dist, remaining)
+        }
+    }
+
+    machine step_lz77(
+        output: @mutable [u8],
+        out_pos: u64,
+        dist: u64,
+        remaining: u64
+    ) -> u64
+        requires out_pos < output.length && dist > 0u64 && dist <= out_pos && remaining > 0u64
+        ensures result <= output.length
+        terminates by remaining
+        reaches none
+    {
+        let src_idx: u64 = out_pos - dist;
+        output[out_pos] = output[src_idx];
+        copy_lz77_bytes(output, out_pos + 1u64, dist, remaining - 1u64)
+    }
+}
+
+// ============================================================================
+// Public Entry Points: Raw RFC 1951 DEFLATE & RFC 1950 Zlib
+// ============================================================================
+
+// Inflate a raw RFC 1951 DEFLATE stream. Trailing bytes in `input` are allowed
+// and reflected via `bytes_consumed` (matching CHD `cdzl` and streaming callers).
+public machine inflate_raw(
+    input: @[u8],
+    output: @mutable [u8]
+) -> DeflateResult
+    reaches none
+{
+    mutable reader: BitReader = BitReader {
+        byte_pos: 0u64,
+        bit_buf: 0u64,
+        bit_count: 0u32,
+        truncated: false
+    };
+    mutable workspace: InflateWorkspace = InflateWorkspace { .. };
+    run_blocks(@mutable reader, input, @mutable workspace, output, 0u64, MAX_BLOCKS)
+
+    machine run_blocks(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        block_budget: u64
+    ) -> DeflateResult
+        requires out_pos <= output.length
+        terminates by block_budget
+        reaches none
+    {
+        transition block_budget == 0u64 {
+            true -> finish(reader, INFLATE_ERR_BUDGET_EXCEEDED, out_pos),
+            false -> decode_next_block(reader, input, workspace, output, out_pos, block_budget)
+        }
+    }
+
+    machine decode_next_block(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        block_budget: u64
+    ) -> DeflateResult
+        requires out_pos <= output.length && block_budget > 0u64
+        terminates by block_budget
+        reaches none
+    {
+        let bfinal: u32 = read_bits(reader, input, 1u32);
+        let btype: u32 = read_bits(reader, input, 2u32);
+        transition reader.truncated {
+            true -> finish(reader, INFLATE_ERR_TRUNCATED, out_pos),
+            false -> dispatch_block(reader, input, workspace, output, out_pos, block_budget, bfinal != 0u32, btype)
+        }
+    }
+
+    machine dispatch_block(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64,
+        block_budget: u64,
+        is_final: bool8,
+        btype: u32
+    ) -> DeflateResult
+        requires out_pos <= output.length && block_budget > 0u64
+        terminates by block_budget
+        reaches none
+    {
+        let outcome: BlockOutcome = match btype {
+            0u32 -> decode_stored_block(reader, input, output, out_pos),
+            1u32 -> run_fixed(reader, input, workspace, output, out_pos),
+            2u32 -> run_dynamic(reader, input, workspace, output, out_pos),
+            _ -> BlockOutcome { status: INFLATE_ERR_BAD_BLOCK, out_pos: out_pos }
+        };
+        transition {
+            outcome.status != INFLATE_OK -> finish(reader, outcome.status, outcome.out_pos),
+            is_final -> finish(reader, INFLATE_OK, outcome.out_pos),
+            outcome.out_pos > output.length -> finish(reader, INFLATE_ERR_OUTPUT_TOO_SMALL, output.length),
+            _ -> run_blocks(reader, input, workspace, output, outcome.out_pos, block_budget - 1u64)
+        }
+    }
+
+    machine run_fixed(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64
+    ) -> BlockOutcome
+        requires out_pos <= output.length
+        reaches none
+    {
+        let ok: bool8 = build_fixed_tables(workspace);
+        transition ok {
+            false -> BlockOutcome { status: INFLATE_ERR_BAD_HUFFMAN, out_pos: out_pos },
+            true -> decode_huffman_block(reader, input, workspace, output, out_pos)
+        }
+    }
+
+    machine run_dynamic(
+        reader: @mutable BitReader,
+        input: @[u8],
+        workspace: @mutable InflateWorkspace,
+        output: @mutable [u8],
+        out_pos: u64
+    ) -> BlockOutcome
+        requires out_pos <= output.length
+        reaches none
+    {
+        let hdr_status: u8 = read_dynamic_tables(reader, input, workspace);
+        transition hdr_status == INFLATE_OK {
+            false -> BlockOutcome { status: hdr_status, out_pos: out_pos },
+            true -> decode_huffman_block(reader, input, workspace, output, out_pos)
+        }
+    }
+
+    machine finish(
+        reader: @BitReader,
+        status: u8,
+        out_pos: u64
+    ) -> DeflateResult
+        reaches none
+    {
+        let unused_bytes: u64 = (reader.bit_count >> 3u32) as u64;
+        let consumed: u64 = match reader.byte_pos >= unused_bytes {
+            true -> reader.byte_pos - unused_bytes,
+            false -> 0u64
+        };
+        DeflateResult {
+            status: status,
+            bytes_written: out_pos,
+            bytes_consumed: consumed
+        }
+    }
+}
+
+// Strict exact-span raw DEFLATE inflate: requires `INFLATE_OK`, exact output fill,
+// and exact consumption of all compressed input bytes.
+public machine inflate_raw_exact(
+    input: @[u8],
+    output: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let result: DeflateResult = inflate_raw(input, output);
+    (result.status == INFLATE_OK) && (result.bytes_written == output.length) && (result.bytes_consumed == input.length)
+}
+
+// Compute RFC 1950 Adler-32 checksum over `bytes`.
+public machine compute_adler32(
+    bytes: @[u8]
+) -> u32
+    reaches none
+{
+    step(bytes, 0u64, 1u32, 0u32)
+
+    machine step(
+        bytes: @[u8],
+        index: u64,
+        sum_low: u32,
+        sum_high: u32
+    ) -> u32
+        requires index <= bytes.length
+        terminates by bytes.length - index
+        reaches none
+    {
+        transition index < bytes.length {
+            false -> (sum_high <<% 16u32) | sum_low,
+            true -> step_one(bytes, index, sum_low, sum_high)
+        }
+    }
+
+    machine step_one(
+        bytes: @[u8],
+        index: u64,
+        sum_low: u32,
+        sum_high: u32
+    ) -> u32
+        requires index < bytes.length
+        terminates by bytes.length - index
+        reaches none
+    {
+        let next_low: u32 = (sum_low +% (bytes[index] as u32)) % ADLER32_MOD;
+        let next_high: u32 = (sum_high +% next_low) % ADLER32_MOD;
+        step(bytes, index + 1u64, next_low, next_high)
+    }
+}
+
+// Inflate an RFC 1950 Zlib-wrapped stream (2-byte CMF/FLG header + raw DEFLATE
+// payload + 4-byte big-endian Adler-32 trailer).
+public machine inflate_zlib(
+    input: @[u8],
+    output: @mutable [u8]
+) -> DeflateResult
+    reaches none
+{
+    transition input.length >= 6u64 {
+        false -> DeflateResult {
+                status: INFLATE_ERR_TRUNCATED,
+                bytes_written: 0u64,
+                bytes_consumed: 0u64
+            },
+        true -> decode_zlib_frame(input as + ZlibFrameSlice, output)
+    }
+
+    machine decode_zlib_frame(
+        frame: @[u8] in ZlibFrameSlice,
+        output: @mutable [u8]
+    ) -> DeflateResult
+        reaches none
+    {
+        let cmf: u32 = frame[0u64] as u32;
+        let flg: u32 = frame[1u64] as u32;
+        let method: u32 = cmf & 0x0Fu32;
+        let cinfo: u32 = (cmf >> 4u32) & 0x0Fu32;
+        let fdict: u32 = (flg >> 5u32) & 1u32;
+        let fcheck_ok: bool8 = (((cmf <<% 8u32) | flg) % 31u32) == 0u32;
+        let header_ok: bool8 = (method == 8u32) && (cinfo <= 7u32) && (fdict == 0u32) && fcheck_ok;
+        transition header_ok {
+            false -> DeflateResult {
+                    status: INFLATE_ERR_BAD_ZLIB_HEADER,
+                    bytes_written: 0u64,
+                    bytes_consumed: 0u64
+                },
+            true -> inflate_and_verify_adler(frame, output)
+        }
+    }
+
+    machine inflate_and_verify_adler(
+        frame: @[u8] in ZlibFrameSlice,
+        output: @mutable [u8]
+    ) -> DeflateResult
+        reaches none
+    {
+        let payload_end: u64 = frame.length - 4u64;
+        let raw_res: DeflateResult = inflate_raw(@frame[2u64..payload_end], output);
+        transition raw_res.status == INFLATE_OK {
+            false -> raw_res,
+            true -> check_trailer(frame, output, raw_res)
+        }
+    }
+
+    machine check_trailer(
+        frame: @[u8] in ZlibFrameSlice,
+        output: @[u8],
+        raw_res: DeflateResult
+    ) -> DeflateResult
+        reaches none
+    {
+        let trailer_start: u64 = 2u64 +% raw_res.bytes_consumed;
+        let trailer_fits: bool8 = (frame.length >= 4u64) && (trailer_start <= (frame.length - 4u64)) && (raw_res.bytes_written <= output.length);
+        transition trailer_fits {
+            false -> DeflateResult {
+                    status: INFLATE_ERR_TRUNCATED,
+                    bytes_written: raw_res.bytes_written,
+                    bytes_consumed: trailer_start
+                },
+            true -> verify_adler_bytes(frame, output, raw_res, trailer_start)
+        }
+    }
+
+    machine verify_adler_bytes(
+        frame: @[u8],
+        output: @[u8],
+        raw_res: DeflateResult,
+        trailer_start: u64
+    ) -> DeflateResult
+        requires frame.length >= 4u64 && trailer_start <= frame.length - 4u64 && raw_res.bytes_written <= output.length
+        reaches none
+    {
+        let stored_adler: u32 = ((frame[trailer_start] as u32) <<% 24u32) | ((frame[trailer_start + 1u64] as u32) <<% 16u32) | ((frame[trailer_start + 2u64] as u32) <<% 8u32) | (frame[trailer_start + 3u64] as u32);
+        let computed_adler: u32 = compute_adler32(@output[0u64..raw_res.bytes_written]);
+        let consumed: u64 = trailer_start + 4u64;
+        transition stored_adler == computed_adler {
+            true -> DeflateResult {
+                    status: INFLATE_OK,
+                    bytes_written: raw_res.bytes_written,
+                    bytes_consumed: consumed
+                },
+            false -> DeflateResult {
+                    status: INFLATE_ERR_ADLER32_MISMATCH,
+                    bytes_written: 0u64,
+                    bytes_consumed: consumed
+                }
+        }
+    }
+}

@@ -1,0 +1,183 @@
+#!/usr/bin/env node
+// Headless zero-browser-prompt verifier for Nostalgia's bundled single-file 3D studio pages.
+// Extracts embedded WASM + default OpenBIOS directly from `site/*.html` and verifies:
+//   - `site/index.html`: exactly 12 console tabs, zero duplicate Player tabs, all targets exist
+//   - `site/scph1001.html`: embedded OpenBIOS default load, PS-X EXE + optional local CHD streaming,
+//     WebGPU L2 WGSL + GP0 command ring, F5/F9 quick save/load, live Rewind ring, Fast-Forward,
+//     live Disc 1<->2 swap, 44.1 kHz stereo audio drain, 128 KiB .mcr round-trip, and WASM32 FPS
+//   - `site/nus001.html`: boot, WebGPU L2 RDP+VI WGSL, 44.1 kHz audio, 128 KiB Save RAM, WASM32 FPS
+//   - `site/agb001.html` & `site/dol001.html`: boot, GUI2 display list, zero WASM traps
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+const siteDir = path.join(repoRoot, 'site');
+
+function assert(cond, msg) {
+  if (!cond) throw new Error('FAIL: ' + msg);
+}
+
+function extractScriptBase64(html, id) {
+  const re = new RegExp(`<script id="${id}"[^>]*>([\\s\\S]*?)<\\/script>`);
+  const m = html.match(re);
+  if (!m) return null;
+  const txt = m[1].replace(/\s+/g, '');
+  return txt.length > 0 ? Buffer.from(txt, 'base64') : null;
+}
+
+function makeGouraudPsxExe() {
+  const prog = [
+    0x3C101F80, 0x36101810, 0x26110004, 0x3C131F80, 0x36731070, 0x00009021,
+    0xAE200000, 0x3C080300, 0xAE280000, 0x3C08E100, 0x35080200, 0xAE080000,
+    0x3C08E300, 0xAE080000, 0x3C08E403, 0x3508BD3F, 0xAE080000, 0x3C08E500, 0xAE080000,
+    0x3C080228, 0x3508140A, 0xAE080000, 0xAE000000, 0x3C0800F0, 0x35080140, 0xAE080000,
+    0x3249007F, 0x292A0040, 0x15400002, 0x00000000, 0x240B007F, 0x01694823,
+    0x3C0830FF, 0x35083820, 0xAE080000, 0x00095040, 0x254A0060, 0x3C0B0018, 0x014B5025, 0xAE0A0000,
+    0x3C080040, 0x3508E0FF, 0xAE080000, 0x252A0028, 0x240B00C4, 0x01695823, 0x000B5C00, 0x014B5025, 0xAE0A0000,
+    0x3C0800E0, 0x350830FF, 0xAE080000, 0x240A0118, 0x01495023, 0x252B0084, 0x000B5C00, 0x014B5025, 0xAE0A0000,
+    0x2408FFFE, 0xAE680000, 0x8E680000, 0x00000000, 0x31080001, 0x1100FFFC, 0x00000000,
+    0x26520001, 0x1000FFC7, 0x00000000,
+  ];
+  const buf = Buffer.alloc(4096);
+  buf.write('PS-X EXE', 0, 'ascii');
+  buf.writeUInt32LE(0x80010000, 0x10);
+  buf.writeUInt32LE(0x80010000, 0x18);
+  buf.writeUInt32LE(2048, 0x1C);
+  buf.writeUInt32LE(0x801FFF00, 0x30);
+  for (let i = 0; i < prog.length; i++) buf.writeUInt32LE(prog[i] >>> 0, 2048 + i * 4);
+  return buf;
+}
+
+async function instantiatePage(filename, extraBytes = 1048576) {
+  const html = fs.readFileSync(path.join(siteDir, filename), 'utf8');
+  const wasmBytes = extractScriptBase64(html, 'module');
+  assert(wasmBytes && wasmBytes.length > 10000, `${filename}: missing embedded WASM module`);
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const app = instance.exports;
+  const maxW = Number(app.max_width()), maxH = Number(app.max_height());
+  const sessionSize = Number(app.session_bytes());
+  const state = (app.memory.buffer.byteLength + 15) & ~15;
+  const pixelsPtr = (state + sessionSize + 15) & ~15;
+  const tailPtr = (pixelsPtr + maxW * maxH * 4 + 15) & ~15;
+  const needed = tailPtr + extraBytes + 65536;
+  if (needed > app.memory.buffer.byteLength) {
+    app.memory.grow(Math.ceil((needed - app.memory.buffer.byteLength) / 65536));
+  }
+  app.boot(state);
+  app.gpu_set_active(state, 1);
+  app.paint(state, pixelsPtr);
+  return { html, app, state, pixelsPtr, tailPtr, sessionSize };
+}
+
+function verifyIndex() {
+  const html = fs.readFileSync(path.join(siteDir, 'index.html'), 'utf8');
+  const tabs = [...html.matchAll(/<button class="tab[^"]*" data-src="([^"]+)" data-id="([^"]+)"/g)];
+  assert(tabs.length === 12, `index.html expected 12 tabs, got ${tabs.length}`);
+  for (const [, src, id] of tabs) {
+    assert(src !== 'ps1.html' && src !== 'n64.html', `duplicate standalone tab still present: ${src}`);
+    assert(fs.existsSync(path.join(siteDir, src)), `missing tab target site/${src}`);
+  }
+  assert(!fs.existsSync(path.join(siteDir, 'ps1.html')), 'site/ps1.html must not exist');
+  assert(!fs.existsSync(path.join(siteDir, 'n64.html')), 'site/n64.html must not exist');
+  console.log(`[PASS] site/index.html: ${tabs.length}/12 unified 3D workbench tabs, 0 duplicate Player pages`);
+}
+
+async function verifyScph1001(optionalChdPath) {
+  const disc = optionalChdPath && fs.existsSync(optionalChdPath) ? fs.readFileSync(optionalChdPath) : null;
+  const { html, app, state, pixelsPtr, tailPtr, sessionSize } = await instantiatePage('scph1001.html', disc ? disc.length : 1048576);
+  const guiCount = Number(app.gui_count(state));
+  assert(guiCount > 0, 'scph1001 gui_count must be > 0');
+
+  // 1. Embedded MIT OpenBIOS default fallback
+  const defBios = extractScriptBase64(html, 'default-bios');
+  assert(defBios && defBios.length === 524288, `scph1001 embedded OpenBIOS expected 524288 bytes, got ${defBios ? defBios.length : 0}`);
+  new Uint8Array(app.memory.buffer, Number(app.default_bios_buf_ptr(state)), defBios.length).set(defBios);
+  assert(Number(app.load_default_bios(state, defBios.length)) === 1, 'load_default_bios failed');
+
+  // 2. WebGPU L2 WGSL check
+  const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr()), Number(app.l2_wgsl_len())));
+  assert(Number(app.l2_kind(state)) === 1, 'scph1001 l2_kind != 1');
+  assert(wgsl.includes('ps1_vram_scanout') && wgsl.includes('ps1_hd_overlay_exec'), 'missing PS1 L2 WGSL entrypoints');
+
+  // 3. PS-X EXE Gouraud demo with OpenBIOS out of the box (no retail BIOS required!)
+  const exe = makeGouraudPsxExe();
+  new Uint8Array(app.memory.buffer, tailPtr, exe.length).set(exe);
+  assert(Number(app.load_disc(state, tailPtr, exe.length)) === 1, 'load_disc(gouraud_demo.exe) failed');
+  app.set_l2_active(state, 1);
+  let maxCmds = 0, totalAudio = 0;
+  for (let i = 0; i < 6; i++) {
+    app.tick_dt_disc(state, tailPtr, 16.6, 0);
+    maxCmds = Math.max(maxCmds, Number(app.l2_cmd_words(state)));
+    totalAudio += Number(app.audio_drain(state));
+  }
+  assert(Number(app.l2_ready(state)) === 1, 'scph1001 l2_ready != 1');
+  assert(maxCmds > 0, 'scph1001 GP0 L2 command ring empty on Gouraud demo');
+  assert(totalAudio > 2000, `scph1001 audio frames too low: ${totalAudio}`);
+
+  // 4. Quick Save/Load, Rewind Ring, Fast-Forward, MemCard (.mcr) round-trip
+  assert(Number(app.save_state(state)) === 1, 'save_state failed');
+  assert(Number(app.load_state(state, 0)) === 1, 'load_state failed');
+  assert(Number(app.rewind_capture(state)) === 1, 'rewind_capture failed');
+  assert(Number(app.rewind_count(state)) >= 1, 'rewind_count should be >= 1');
+  assert(Number(app.rewind_step(state)) === 1, 'rewind_step failed');
+  app.set_fast_forward(state, 1);
+  app.tick_dt_disc(state, tailPtr, 16.6, 0);
+  app.set_fast_forward(state, 0);
+  const mcPtr = Number(app.save_ram_ptr(state));
+  const mcLen = Number(app.save_ram_len(state));
+  assert(mcLen === 131072, `expected 131072-byte MemCard, got ${mcLen}`);
+  new Uint8Array(app.memory.buffer, mcPtr, 2).set([0x4D, 0x43]);
+  assert(Number(app.load_save_ram(state, mcLen)) === 1, 'load_save_ram(.mcr) failed');
+
+  // 5. Optional commercial CHD streaming + live swap_disc + WASM32 FPS benchmark
+  let chdMsg = 'no local CHD supplied';
+  if (disc) {
+    new Uint8Array(app.memory.buffer, tailPtr, disc.length).set(disc);
+    assert(Number(app.load_disc(state, tailPtr, disc.length)) === 1, 'load_disc(CHD) failed');
+    for (let i = 0; i < 30; i++) app.tick_dt_disc(state, tailPtr, 16.6, 0);
+    const N = 120;
+    const t0 = performance.now();
+    for (let i = 0; i < N; i++) app.tick_dt_disc(state, tailPtr, 16.6, 0);
+    const elapsed = performance.now() - t0;
+    const fps = (N * 1000) / elapsed;
+    assert(Number(app.swap_disc(state, tailPtr, disc.length)) === 1, 'swap_disc(CHD) failed');
+    chdMsg = `CHD ${(disc.length / 1048576).toFixed(1)} MiB -> ${fps.toFixed(1)} FPS (${(elapsed / N).toFixed(2)} ms/f), swap_disc=1`;
+  }
+  console.log(`[PASS] site/scph1001.html: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} OpenBIOS=512KiB cmds=${maxCmds} audio=${totalAudio} qs/ql/rw/ff/mcr=OK (${chdMsg})`);
+}
+
+async function verifyNus001() {
+  const { app, state, sessionSize } = await instantiatePage('nus001.html');
+  const guiCount = Number(app.gui_count(state));
+  assert(guiCount > 0, 'nus001 gui_count must be > 0');
+  assert(Number(app.l2_kind(state)) === 2, 'nus001 l2_kind != 2');
+  const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr()), Number(app.l2_wgsl_len())));
+  assert(wgsl.includes('n64_rdp_silicon_exec') && wgsl.includes('n64_vi_scanout'), 'missing N64 L2 WGSL entrypoints');
+  app.set_l2_active(state, 1);
+  const N = 30;
+  const t0 = performance.now();
+  for (let i = 0; i < N; i++) app.tick_dt(state, 16.6, 0);
+  const elapsed = performance.now() - t0;
+  assert(Number(app.l2_ready(state)) === 1, 'nus001 l2_ready != 1');
+  assert(Number(app.audio_sample_rate(state)) === 44100, 'nus001 audio_sample_rate != 44100');
+  assert(Number(app.save_ram_len(state)) === 131072, 'nus001 save_ram_len != 131072');
+  console.log(`[PASS] site/nus001.html: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} l2=OK wgsl=${wgsl.length}B ${(N * 1000 / elapsed).toFixed(1)} FPS`);
+}
+
+async function verifySimple(filename) {
+  const { app, state, sessionSize } = await instantiatePage(filename);
+  const guiCount = Number(app.gui_count(state));
+  assert(guiCount > 0, `${filename} gui_count must be > 0`);
+  for (let i = 0; i < 4; i++) app.tick_dt(state, 16.6, 0);
+  console.log(`[PASS] site/${filename}: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount}`);
+}
+
+const chdArg = process.argv[2] || '';
+verifyIndex();
+await verifyScph1001(chdArg);
+await verifyNus001();
+await verifySimple('agb001.html');
+await verifySimple('dol001.html');
+console.log('ALL WEB WORKBENCH HEADLESS CHECKS PASSED');

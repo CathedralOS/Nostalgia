@@ -14,7 +14,7 @@ HEADER_SIZE = 0x1000
 STACK = 0x10000
 
 
-def pack_guest(program: bytes, *, basic: bool = True) -> bytes:
+def pack_guest(program: bytes, *, basic: bool = True, imports=()) -> bytes:
     if not 4 <= len(program) <= 0xF00000 or len(program) % 4:
         raise ValueError("Provide an aligned guest from 4 bytes through 15 MiB")
     image_size = (ENTRY_OFFSET + len(program) + 65535) & ~65535
@@ -24,20 +24,49 @@ def pack_guest(program: bytes, *, basic: bool = True) -> bytes:
     struct.pack_into("<I", image, 60, 0x80)
     struct.pack_into("<4sHHIIIHH", image, 0x80, b"PE\0\0", 0x1F2, 1, 0, 0, 0, 224, 0x102)
     optional = 0x98
-    struct.pack_into("<HBBIIIIII", image, optional, 0x10B, 8, 0, len(program),
-                     0, 0, ENTRY_OFFSET, ENTRY_OFFSET, 0)
+    struct.pack_into(
+        "<HBBIIIIII", image, optional, 0x10B, 8, 0, len(program), 0, 0, ENTRY_OFFSET, ENTRY_OFFSET, 0
+    )
     struct.pack_into("<III", image, optional + 28, IMAGE_BASE, 4096, 512)
     struct.pack_into("<II", image, optional + 56, image_size, ENTRY_OFFSET)
     struct.pack_into("<H", image, optional + 68, 14)
     struct.pack_into("<IIIIII", image, optional + 72, STACK, 4096, STACK, 4096, 0, 16)
-    struct.pack_into("<8sIIIIIIII", image, optional + 224, b".text", image_size - ENTRY_OFFSET,
-                     ENTRY_OFFSET, image_size - ENTRY_OFFSET, ENTRY_OFFSET, 0, 0, 0, 0xE0000020)
-    image[ENTRY_OFFSET:ENTRY_OFFSET + len(program)] = program
+    struct.pack_into(
+        "<8sIIIIIIII",
+        image,
+        optional + 224,
+        b".text",
+        image_size - ENTRY_OFFSET,
+        ENTRY_OFFSET,
+        image_size - ENTRY_OFFSET,
+        ENTRY_OFFSET,
+        0,
+        0,
+        0,
+        0xE0000020,
+    )
+    image[ENTRY_OFFSET : ENTRY_OFFSET + len(program)] = program
 
     header = bytearray(HEADER_SIZE)
     security = 0x100
-    records = [(0x3FF, 0x60), (0x10100, IMAGE_BASE + ENTRY_OFFSET),
-               (0x10201, IMAGE_BASE), (0x20200, STACK), (0x40006, 0x80)]
+    records = [
+        (0x3FF, 0x60),
+        (0x10100, IMAGE_BASE + ENTRY_OFFSET),
+        (0x10201, IMAGE_BASE),
+        (0x20200, STACK),
+        (0x40006, 0x80),
+    ]
+    if imports:
+        records.append((0x103FF, 0x400))
+        library_size = 40 + 8 * len(imports)
+        struct.pack_into(">III16s", header, 0x400, 28 + library_size, 16, 1, b"xboxkrnl.exe")
+        struct.pack_into(">I", header, 0x41C, library_size)
+        struct.pack_into(">I", header, security + 0x128, 1)
+        struct.pack_into(">HH", header, 0x440, 0, len(imports) * 2)
+        for index, (ordinal, slot, thunk) in enumerate(imports):
+            struct.pack_into(">II", header, 0x444 + index * 8, IMAGE_BASE + slot, IMAGE_BASE + thunk)
+            struct.pack_into(">I", image, slot, ordinal)
+            struct.pack_into(">I", image, thunk, 0x01000000 | ordinal)
     struct.pack_into(">4sIIIII", header, 0, b"XEX2", 1, HEADER_SIZE, 0, security, len(records))
     for index, (key, value) in enumerate(records):
         struct.pack_into(">II", header, 24 + index * 8, key, value)

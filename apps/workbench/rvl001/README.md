@@ -8,7 +8,7 @@ Pure-Omega interactive 3D CAD, 4-layer manufacturing PCB (`RVL-CPU-01`), 5-rail 
 - `rvl_views.omg` — Outliner component tree, 3D <-> `RVL-CPU-01` PCB cross-probing, 5-rail `RVL-002` power/thermal view, and camera presets.
 - `wii_emu.omg` — Live Broadway/Hollywood/MEM2 + GameCube backward-compatibility engine, streaming `.wbfs`/`.rvz`/`.iso`/`.dol` dropper, and Wii System Menu / Disc Channel CRT broadcast scanout.
 - `wasm/` — `wasm32_freestanding` Wasm host bridge (`rvl001_workbench.wasm`).
-- `bundler/` — Offline self-contained HTML bundler producing `build/rvl001.html` (published to `site/rvl001.html`).
+- `../common/studio_bundler/` — Shared offline self-contained HTML bundler (`apps/workbench/common/studio_bundler/build.omg`, run `nostalgia_studio_bundler rvl001 build/rvl001/wasm/rvl001_workbench.wasm site/rvl001.html`).
 
 ## Controls
 
