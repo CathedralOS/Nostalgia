@@ -368,6 +368,12 @@ The standalone decoder returns packets without writing VRAM. [TA tests](tests/ta
 
 An empty list writes an end link to its own first block in every tile. It preserves previously written lists, strip records and the parameter cursor. Both store queues and channel 2 latch the corresponding [Holly event](https://github.com/KallistiOS/KallistiOS/blob/master/kernel/arch/dreamcast/include/dc/asic.h#L54-L61) at normal bit 7 for opaque, 8 for opaque modifiers, 9 for translucent, 10 for translucent modifiers or 21 for punch-through. Channel 2 also sets DMA completion bit 19. [List tests](tests/ta_lists.omg) cover distinct strides, changing the list order, reserved space, repeated packets, failed transfers and retry. A [guest DMA test](tests/ta_guest.omg) follows a stored strip with a blank translucent list and then renders the opaque pixels.
 
+### Clipped sprite input
+
+The [TA parser](core/graphics/ta/ta_packets.omg) accepts an ungrouped, untextured [sprite header](https://kos-docs.dreamcast.wiki/group__pvr__commands.html) on a color list. The [64-byte vertex](https://kos-docs.dreamcast.wiki/pvr_8h_source.html) arrives in two bursts. The first contains A, B and the X coordinate of C. The continuation begins with C's Y coordinate, even when the word is zero. It also supplies C's depth and the position of D. The [writer](core/graphics/ta/ta_output.omg) checks both triangles against the tile grid. If neither reaches a tile, the sprite consumes no parameter or object space. Visible sprites stop at the continuation and leave the first half available for retry. Textured sprites remain unsupported.
+
+A user clip between primitives is accepted only if it covers the full frame, from tile (0, 0) through at least the inclusive limits latched at initialization. It leaves the active list intact. The [list tests](tests/ta_lists.omg) exercise store queues, interruption between halves, retry, DMA rejection and list completion.
+
 ### Channel 2 direct DMA
 
 [Direct uploads](core/bus/direct_dma.omg) use the SH-4 channel 2 source and the Holly start register. Set SB_C2DSTAT to a 32-byte boundary in `0x11000000–0x117FFFFF` or `0x13000000–0x137FFFFF`. SB_LMMODE0 or SB_LMMODE1 selects the texture or framebuffer view as for [store queues](#sh-4-store-queues). The source must fit in the first 16 MiB of Area 3. The entire transfer must fit one 8 MiB destination window and all referenced RAM and VRAM spans must be backed.
