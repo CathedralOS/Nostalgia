@@ -1,0 +1,760 @@
+// execution.omg dispatches one decoded operation here. Use operands.omg for registers
+// and inline_memory.omg for direct access. Other accesses synchronize devices first.
+use {silicon_sm83}/alu.omg as sm83_alu;
+use {silicon_sm83}/bus.omg as sm83_bus;
+use memory.omg;
+use ppu.omg;
+use sm83_block_cache.omg as sm83_cache;
+use board.omg;
+use blocks/operands.omg;
+use blocks/inline_memory.omg;
+use bus/scheduler.omg;
+use bus/reads.omg;
+use bus/writes.omg;
+
+public data BlockExecStep [copy] {
+    acc_m: u32;
+    ops_done: u64;
+    stop_block: bool8;
+    looped_back: bool8;
+}
+
+// Execute a single pre-decoded instruction inside `exec_cached_block`,
+// maintaining 100% M-cycle accuracy by flushing `acc_m` before any MMIO/cart/SMC
+// access and terminating the block immediately on side-effecting writes or taken branches.
+public machine exec_decoded_op(
+    console: @mutable |board|::GbcConsole,
+    mem: @mutable |memory|::GbcMemory,
+    rom: @[u8],
+    packed: u32,
+    start_pc: u16,
+    acc_m: u32,
+    ops_done: u64
+) -> BlockExecStep
+    reaches none {
+    let op: u8 = |sm83_cache|::unpack_op(packed);
+    let imm0: u8 = |sm83_cache|::unpack_imm0(packed);
+    let imm16: u16 = |sm83_cache|::unpack_imm16(packed);
+    let inst_len: u16 = |sm83_cache|::unpack_len(packed);
+    let base_m: u32 = |sm83_cache|::unpack_base_m(packed);
+    let is_cb: bool8 = |sm83_cache|::is_op_cb(packed);
+    let next_pc: u16 = console.cpu.pc +% inst_len;
+
+    let out: BlockExecStep = match is_cb {
+        true -> {
+            console.cpu.pc = next_pc;
+            |operands|::fast_exec_cb_reg(@mutable console.cpu, op);
+            BlockExecStep {
+                acc_m: acc_m +% base_m,
+                ops_done: ops_done +% 1u64,
+                stop_block: false,
+                looped_back: false
+            }
+        },
+        false -> exec_primary(console, mem, rom, op, imm0, imm16, next_pc, start_pc, base_m, acc_m, ops_done)
+    };
+    out
+
+    machine finish_read(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        addr: u16,
+        acc_m: u32,
+        base_m: u32
+    ) -> u8
+        reaches none {
+        let out: u8 = match |inline_memory|::is_fast_inline_read(addr) {
+            true -> |inline_memory|::fast_inline_read(console, mem, rom, addr),
+            false -> {
+                // Flush accumulated interior M-cycles + this instruction's M-cycles
+                // so MMIO registers (`LY`, `STAT`, `DIV`, `TIMA`, `JOYP`, etc.) are
+                // observed at the EXACT M-cycle of the bus read!
+                |scheduler|::sync_subsystems_interior(console, mem, acc_m +% base_m);
+                |reads|::bus_peek_byte(console, mem, rom, addr)
+            }
+        };
+        out
+    }
+
+    machine finish_write(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        addr: u16,
+        val: u8,
+        acc_m: u32,
+        base_m: u32,
+        ops_done: u64
+    ) -> BlockExecStep
+        reaches none {
+        let in_mode3: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_DRAW) && (console.ppu.ly < |ppu|::VISIBLE_LINES);
+        let out: BlockExecStep = match |inline_memory|::is_fast_inline_write(addr, console.ram_code_cached, in_mode3) {
+            true -> {
+                |inline_memory|::fast_inline_write(console, mem, addr, val);
+                BlockExecStep {
+                    acc_m: acc_m +% base_m,
+                    ops_done: ops_done +% 1u64,
+                    stop_block: false,
+                    looped_back: false
+                }
+            },
+            false -> {
+                |scheduler|::sync_subsystems_interior(console, mem, acc_m +% base_m);
+                |writes|::bus_write_byte(console, mem, rom, addr, val);
+                BlockExecStep {
+                    acc_m: 0u32,
+                    ops_done: ops_done +% 1u64,
+                    stop_block: true,
+                    looped_back: false
+                }
+            }
+        };
+        out
+    }
+
+    machine exec_primary(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        op: u8,
+        imm0: u8,
+        imm16: u16,
+        next_pc: u16,
+        start_pc: u16,
+        base_m: u32,
+        acc_m: u32,
+        ops_done: u64
+    ) -> BlockExecStep
+        reaches none {
+        let opcode_group: u8 = (op >> 6u8) & 3u8;
+        let opcode_column: u8 = op & 7u8;
+        let opcode_row: u8 = (op >> 3u8) & 7u8;
+        let pair_code: u8 = (op >> 4u8) & 3u8;
+
+        transition opcode_group {
+            0u8 -> execute_misc(console, mem, rom, opcode_column, opcode_row, pair_code, imm0, imm16, next_pc, start_pc, base_m, acc_m, ops_done),
+            1u8 -> execute_load(console, mem, rom, opcode_column, opcode_row, next_pc, base_m, acc_m, ops_done),
+            2u8 -> execute_alu(console, mem, rom, opcode_column, opcode_row, next_pc, base_m, acc_m, ops_done),
+            _ -> execute_control(console, mem, rom, op, opcode_column, opcode_row, imm0, imm16, next_pc, base_m, acc_m, ops_done)
+        }
+    }
+
+    machine execute_misc(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        opcode_column: u8,
+        opcode_row: u8,
+        pair_code: u8,
+        imm0: u8,
+        imm16: u16,
+        next_pc: u16,
+        start_pc: u16,
+        base_m: u32,
+        acc_m: u32,
+        ops_done: u64
+    ) -> BlockExecStep
+        reaches none {
+        let out: BlockExecStep = match opcode_column {
+            0u8 ->
+                match opcode_row {
+                    0u8 -> {
+                        console.cpu.pc = next_pc;
+                        BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: false,
+                            looped_back: false
+                        }
+                    },
+                    3u8 -> {
+                        let target: u16 = next_pc +% |sm83_bus|::sign_extend8(imm0);
+                        console.cpu.pc = target;
+                        BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: true,
+                            looped_back: target == start_pc
+                        }
+                    },
+                    _ ->
+                        match |operands|::fast_cond(console.cpu.f, opcode_row -% 4u8) {
+                            true -> {
+                                let target: u16 = next_pc +% |sm83_bus|::sign_extend8(imm0);
+                                console.cpu.pc = target;
+                                BlockExecStep {
+                                    acc_m: acc_m +% base_m +% 1u32,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: target == start_pc
+                                }
+                            },
+                            false -> {
+                                console.cpu.pc = next_pc;
+                                BlockExecStep {
+                                    acc_m: acc_m +% base_m,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: false
+                                }
+                            }
+                        }
+                },
+            1u8 -> {
+                console.cpu.pc = next_pc;
+                match (opcode_row & 1u8) == 0u8 {
+                    true -> |operands|::fast_set_rp(@mutable console.cpu, pair_code, imm16),
+                    false -> |sm83_alu|::add_hl(@mutable console.cpu, |operands|::fast_get_rp(@console.cpu, pair_code))
+                };
+                BlockExecStep {
+                    acc_m: acc_m +% base_m,
+                    ops_done: ops_done +% 1u64,
+                    stop_block: false,
+                    looped_back: false
+                }
+            },
+            2u8 -> {
+                console.cpu.pc = next_pc;
+                match opcode_row {
+                    0u8 -> finish_write(console, mem, rom, |sm83_bus|::bc(@console.cpu), console.cpu.a, acc_m, base_m, ops_done),
+                    1u8 -> {
+                        let addr: u16 = |sm83_bus|::bc(@console.cpu);
+                        let fast: bool8 = |inline_memory|::is_fast_inline_read(addr);
+                        console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
+                        BlockExecStep {
+                            acc_m: match fast {
+                                true -> acc_m +% base_m,
+                                false -> 0u32
+                            },
+                            ops_done: ops_done +% 1u64,
+                            stop_block: !fast,
+                            looped_back: false
+                        }
+                    },
+                    2u8 -> finish_write(console, mem, rom, |sm83_bus|::de(@console.cpu), console.cpu.a, acc_m, base_m, ops_done),
+                    3u8 -> {
+                        let addr: u16 = |sm83_bus|::de(@console.cpu);
+                        let fast: bool8 = |inline_memory|::is_fast_inline_read(addr);
+                        console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
+                        BlockExecStep {
+                            acc_m: match fast {
+                                true -> acc_m +% base_m,
+                                false -> 0u32
+                            },
+                            ops_done: ops_done +% 1u64,
+                            stop_block: !fast,
+                            looped_back: false
+                        }
+                    },
+                    4u8 -> {
+                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
+                        |sm83_bus|::set_hl(@mutable console.cpu, addr +% 1u16);
+                        let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
+                            && (addr >= 0xFE00u16) && (addr <= 0xFEFFu16);
+                        match dmg_oam_bug {
+                            true -> {
+                                |scheduler|::sync_subsystems_interior(console, mem, acc_m +% base_m);
+                                |writes|::bus_write_byte(console, mem, rom, addr, console.cpu.a);
+                                |ppu|::ppu_oam_bug(@console.ppu, mem, addr, |sm83_bus|::OAM_BUG_WRITE);
+                                BlockExecStep {
+                                    acc_m: 0u32,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: false
+                                }
+                            },
+                            false -> finish_write(console, mem, rom, addr, console.cpu.a, acc_m, base_m, ops_done)
+                        }
+                    },
+                    5u8 -> {
+                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
+                        let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
+                            && (addr >= 0xFE00u16) && (addr <= 0xFEFFu16);
+                        match dmg_oam_bug {
+                            true -> {
+                                |scheduler|::sync_subsystems_interior(console, mem, acc_m +% base_m);
+                                console.cpu.a = |reads|::bus_peek_byte(console, mem, rom, addr);
+                                |ppu|::ppu_oam_bug(@console.ppu, mem, addr, |sm83_bus|::OAM_BUG_READ_INCDEC);
+                                |sm83_bus|::set_hl(@mutable console.cpu, addr +% 1u16);
+                                BlockExecStep {
+                                    acc_m: 0u32,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: false
+                                }
+                            },
+                            false -> {
+                                let fast: bool8 = |inline_memory|::is_fast_inline_read(addr);
+                                console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
+                                |sm83_bus|::set_hl(@mutable console.cpu, addr +% 1u16);
+                                BlockExecStep {
+                                    acc_m: match fast {
+                                        true -> acc_m +% base_m,
+                                        false -> 0u32
+                                    },
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: !fast,
+                                    looped_back: false
+                                }
+                            }
+                        }
+                    },
+                    6u8 -> {
+                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
+                        |sm83_bus|::set_hl(@mutable console.cpu, addr -% 1u16);
+                        let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
+                            && (addr >= 0xFE00u16) && (addr <= 0xFEFFu16);
+                        match dmg_oam_bug {
+                            true -> {
+                                |scheduler|::sync_subsystems_interior(console, mem, acc_m +% base_m);
+                                |writes|::bus_write_byte(console, mem, rom, addr, console.cpu.a);
+                                |ppu|::ppu_oam_bug(@console.ppu, mem, addr, |sm83_bus|::OAM_BUG_WRITE);
+                                BlockExecStep {
+                                    acc_m: 0u32,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: false
+                                }
+                            },
+                            false -> finish_write(console, mem, rom, addr, console.cpu.a, acc_m, base_m, ops_done)
+                        }
+                    },
+                    _ -> {
+                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
+                        let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
+                            && (addr >= 0xFE00u16) && (addr <= 0xFEFFu16);
+                        match dmg_oam_bug {
+                            true -> {
+                                |scheduler|::sync_subsystems_interior(console, mem, acc_m +% base_m);
+                                console.cpu.a = |reads|::bus_peek_byte(console, mem, rom, addr);
+                                |ppu|::ppu_oam_bug(@console.ppu, mem, addr, |sm83_bus|::OAM_BUG_READ_INCDEC);
+                                |sm83_bus|::set_hl(@mutable console.cpu, addr -% 1u16);
+                                BlockExecStep {
+                                    acc_m: 0u32,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: false
+                                }
+                            },
+                            false -> {
+                                let fast: bool8 = |inline_memory|::is_fast_inline_read(addr);
+                                console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
+                                |sm83_bus|::set_hl(@mutable console.cpu, addr -% 1u16);
+                                BlockExecStep {
+                                    acc_m: match fast {
+                                        true -> acc_m +% base_m,
+                                        false -> 0u32
+                                    },
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: !fast,
+                                    looped_back: false
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            3u8 -> {
+                console.cpu.pc = next_pc;
+                let cur: u16 = |operands|::fast_get_rp(@console.cpu, pair_code);
+                match (opcode_row & 1u8) == 0u8 {
+                    true -> |operands|::fast_set_rp(@mutable console.cpu, pair_code, cur +% 1u16),
+                    false -> |operands|::fast_set_rp(@mutable console.cpu, pair_code, cur -% 1u16)
+                };
+                let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
+                    && (cur >= 0xFE00u16) && (cur <= 0xFEFFu16);
+                match dmg_oam_bug {
+                    true -> {
+                        |scheduler|::sync_subsystems_interior(console, mem, acc_m +% base_m);
+                        |ppu|::ppu_oam_bug(@console.ppu, mem, cur, |sm83_bus|::OAM_BUG_WRITE);
+                        BlockExecStep {
+                            acc_m: 0u32,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: true,
+                            looped_back: false
+                        }
+                    },
+                    false -> BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: false,
+                            looped_back: false
+                        }
+                }
+            },
+            4u8 -> {
+                console.cpu.pc = next_pc;
+                match opcode_row == 6u8 {
+                    false -> {
+                        let register_value: u8 = |operands|::fast_get_r8(@console.cpu, opcode_row);
+                        |operands|::fast_set_r8(@mutable console.cpu, opcode_row, |sm83_alu|::inc8(@mutable console.cpu, register_value));
+                        BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: false,
+                            looped_back: false
+                        }
+                    },
+                    true -> {
+                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
+                        let in_mode3: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_DRAW) && (console.ppu.ly < |ppu|::VISIBLE_LINES);
+                        match |inline_memory|::is_fast_inline_read(addr) && |inline_memory|::is_fast_inline_write(addr, console.ram_code_cached, in_mode3) {
+                            true -> {
+                                let res: u8 = |sm83_alu|::inc8(@mutable console.cpu, |inline_memory|::fast_inline_read(console, mem, rom, addr));
+                                |inline_memory|::fast_inline_write(console, mem, addr, res);
+                                BlockExecStep {
+                                    acc_m: acc_m +% base_m,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: false,
+                                    looped_back: false
+                                }
+                            },
+                            false -> {
+                                |scheduler|::sync_subsystems_interior(console, mem, acc_m +% 2u32);
+                                let memory_value: u8 = |reads|::bus_peek_byte(console, mem, rom, addr);
+                                let res: u8 = |sm83_alu|::inc8(@mutable console.cpu, memory_value);
+                                |scheduler|::sync_subsystems_interior(console, mem, 1u32);
+                                |writes|::bus_write_byte(console, mem, rom, addr, res);
+                                BlockExecStep {
+                                    acc_m: 0u32,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: false
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            5u8 -> {
+                console.cpu.pc = next_pc;
+                match opcode_row == 6u8 {
+                    false -> {
+                        let register_value: u8 = |operands|::fast_get_r8(@console.cpu, opcode_row);
+                        |operands|::fast_set_r8(@mutable console.cpu, opcode_row, |sm83_alu|::dec8(@mutable console.cpu, register_value));
+                        BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: false,
+                            looped_back: false
+                        }
+                    },
+                    true -> {
+                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
+                        let in_mode3: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_DRAW) && (console.ppu.ly < |ppu|::VISIBLE_LINES);
+                        match |inline_memory|::is_fast_inline_read(addr) && |inline_memory|::is_fast_inline_write(addr, console.ram_code_cached, in_mode3) {
+                            true -> {
+                                let res: u8 = |sm83_alu|::dec8(@mutable console.cpu, |inline_memory|::fast_inline_read(console, mem, rom, addr));
+                                |inline_memory|::fast_inline_write(console, mem, addr, res);
+                                BlockExecStep {
+                                    acc_m: acc_m +% base_m,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: false,
+                                    looped_back: false
+                                }
+                            },
+                            false -> {
+                                |scheduler|::sync_subsystems_interior(console, mem, acc_m +% 2u32);
+                                let memory_value: u8 = |reads|::bus_peek_byte(console, mem, rom, addr);
+                                let res: u8 = |sm83_alu|::dec8(@mutable console.cpu, memory_value);
+                                |scheduler|::sync_subsystems_interior(console, mem, 1u32);
+                                |writes|::bus_write_byte(console, mem, rom, addr, res);
+                                BlockExecStep {
+                                    acc_m: 0u32,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: false
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            6u8 -> {
+                console.cpu.pc = next_pc;
+                match opcode_row == 6u8 {
+                    false -> {
+                        |operands|::fast_set_r8(@mutable console.cpu, opcode_row, imm0);
+                        BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: false,
+                            looped_back: false
+                        }
+                    },
+                    true -> finish_write(console, mem, rom, |sm83_bus|::hl(@console.cpu), imm0, acc_m, base_m, ops_done)
+                }
+            },
+            _ -> {
+                console.cpu.pc = next_pc;
+                match opcode_row {
+                    0u8 -> |sm83_alu|::rlca(@mutable console.cpu),
+                    1u8 -> |sm83_alu|::rrca(@mutable console.cpu),
+                    2u8 -> |sm83_alu|::rla(@mutable console.cpu),
+                    3u8 -> |sm83_alu|::rra(@mutable console.cpu),
+                    4u8 -> |sm83_alu|::daa(@mutable console.cpu),
+                    5u8 -> |sm83_alu|::cpl(@mutable console.cpu),
+                    6u8 -> |sm83_alu|::scf(@mutable console.cpu),
+                    _ -> |sm83_alu|::ccf(@mutable console.cpu)
+                };
+                BlockExecStep {
+                    acc_m: acc_m +% base_m,
+                    ops_done: ops_done +% 1u64,
+                    stop_block: false,
+                    looped_back: false
+                }
+            }
+        };
+        out
+    }
+
+    machine execute_load(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        opcode_column: u8,
+        opcode_row: u8,
+        next_pc: u16,
+        base_m: u32,
+        acc_m: u32,
+        ops_done: u64
+    ) -> BlockExecStep
+        reaches none {
+        console.cpu.pc = next_pc;
+        let out: BlockExecStep = match {
+            opcode_column == 6u8 -> {
+                let addr: u16 = |sm83_bus|::hl(@console.cpu);
+                let fast: bool8 = |inline_memory|::is_fast_inline_read(addr);
+                let loaded_value: u8 = finish_read(console, mem, rom, addr, acc_m, base_m);
+                |operands|::fast_set_r8(@mutable console.cpu, opcode_row, loaded_value);
+                BlockExecStep {
+                    acc_m: match fast {
+                        true -> acc_m +% base_m,
+                        false -> 0u32
+                    },
+                    ops_done: ops_done +% 1u64,
+                    stop_block: !fast,
+                    looped_back: false
+                }
+            },
+            opcode_row == 6u8 ->
+                finish_write(console, mem, rom, |sm83_bus|::hl(@console.cpu), |operands|::fast_get_r8(@console.cpu, opcode_column), acc_m, base_m, ops_done),
+            _ -> {
+                let register_value: u8 = |operands|::fast_get_r8(@console.cpu, opcode_column);
+                |operands|::fast_set_r8(@mutable console.cpu, opcode_row, register_value);
+                BlockExecStep {
+                    acc_m: acc_m +% base_m,
+                    ops_done: ops_done +% 1u64,
+                    stop_block: false,
+                    looped_back: false
+                }
+            }
+        };
+        out
+    }
+
+    machine execute_alu(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        opcode_column: u8,
+        opcode_row: u8,
+        next_pc: u16,
+        base_m: u32,
+        acc_m: u32,
+        ops_done: u64
+    ) -> BlockExecStep
+        reaches none {
+        console.cpu.pc = next_pc;
+        let out: BlockExecStep = match opcode_column == 6u8 {
+            false -> {
+                let register_value: u8 = |operands|::fast_get_r8(@console.cpu, opcode_column);
+                |sm83_alu|::alu_op(@mutable console.cpu, opcode_row, register_value);
+                BlockExecStep {
+                    acc_m: acc_m +% base_m,
+                    ops_done: ops_done +% 1u64,
+                    stop_block: false,
+                    looped_back: false
+                }
+            },
+            true -> {
+                let addr: u16 = |sm83_bus|::hl(@console.cpu);
+                let fast: bool8 = |inline_memory|::is_fast_inline_read(addr);
+                let loaded_value: u8 = finish_read(console, mem, rom, addr, acc_m, base_m);
+                |sm83_alu|::alu_op(@mutable console.cpu, opcode_row, loaded_value);
+                BlockExecStep {
+                    acc_m: match fast {
+                        true -> acc_m +% base_m,
+                        false -> 0u32
+                    },
+                    ops_done: ops_done +% 1u64,
+                    stop_block: !fast,
+                    looped_back: false
+                }
+            }
+        };
+        out
+    }
+
+    machine execute_control(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        op: u8,
+        opcode_column: u8,
+        opcode_row: u8,
+        imm0: u8,
+        imm16: u16,
+        next_pc: u16,
+        base_m: u32,
+        acc_m: u32,
+        ops_done: u64
+    ) -> BlockExecStep
+        reaches none {
+        let out: BlockExecStep = match opcode_column {
+            0u8 -> {
+                console.cpu.pc = next_pc;
+                match opcode_row {
+                    4u8 -> finish_write(console, mem, rom, 0xFF00u16 | (imm0 as u16), console.cpu.a, acc_m, base_m, ops_done),
+                    5u8 -> {
+                        console.cpu.sp = |sm83_alu|::add_sp_signed(@mutable console.cpu, imm0);
+                        BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: false,
+                            looped_back: false
+                        }
+                    },
+                    6u8 -> {
+                        let addr: u16 = 0xFF00u16 | (imm0 as u16);
+                        let fast: bool8 = |inline_memory|::is_fast_inline_read(addr);
+                        console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
+                        BlockExecStep {
+                            acc_m: match fast {
+                                true -> acc_m +% base_m,
+                                false -> 0u32
+                            },
+                            ops_done: ops_done +% 1u64,
+                            stop_block: !fast,
+                            looped_back: false
+                        }
+                    },
+                    _ -> {
+                        let res: u16 = |sm83_alu|::add_sp_signed(@mutable console.cpu, imm0);
+                        |sm83_bus|::set_hl(@mutable console.cpu, res);
+                        BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: false,
+                            looped_back: false
+                        }
+                    }
+                }
+            },
+            1u8 ->
+                match op == 0xE9u8 {
+                    true -> {
+                        console.cpu.pc = |sm83_bus|::hl(@console.cpu);
+                        BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: true,
+                            looped_back: false
+                        }
+                    },
+                    false -> {
+                        console.cpu.pc = next_pc;
+                        console.cpu.sp = |sm83_bus|::hl(@console.cpu);
+                        BlockExecStep {
+                            acc_m: acc_m +% base_m,
+                            ops_done: ops_done +% 1u64,
+                            stop_block: false,
+                            looped_back: false
+                        }
+                    }
+                },
+            2u8 ->
+                match opcode_row {
+                    4u8 -> {
+                        console.cpu.pc = next_pc;
+                        finish_write(console, mem, rom, 0xFF00u16 | (console.cpu.c as u16), console.cpu.a, acc_m, base_m, ops_done)
+                    },
+                    5u8 -> {
+                        console.cpu.pc = next_pc;
+                        finish_write(console, mem, rom, imm16, console.cpu.a, acc_m, base_m, ops_done)
+                    },
+                    6u8 -> {
+                        console.cpu.pc = next_pc;
+                        let addr: u16 = 0xFF00u16 | (console.cpu.c as u16);
+                        let fast: bool8 = |inline_memory|::is_fast_inline_read(addr);
+                        console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
+                        BlockExecStep {
+                            acc_m: match fast {
+                                true -> acc_m +% base_m,
+                                false -> 0u32
+                            },
+                            ops_done: ops_done +% 1u64,
+                            stop_block: !fast,
+                            looped_back: false
+                        }
+                    },
+                    7u8 -> {
+                        console.cpu.pc = next_pc;
+                        let fast: bool8 = |inline_memory|::is_fast_inline_read(imm16);
+                        console.cpu.a = finish_read(console, mem, rom, imm16, acc_m, base_m);
+                        BlockExecStep {
+                            acc_m: match fast {
+                                true -> acc_m +% base_m,
+                                false -> 0u32
+                            },
+                            ops_done: ops_done +% 1u64,
+                            stop_block: !fast,
+                            looped_back: false
+                        }
+                    },
+                    _ ->
+                        match |operands|::fast_cond(console.cpu.f, opcode_row) {
+                            true -> {
+                                console.cpu.pc = imm16;
+                                BlockExecStep {
+                                    acc_m: acc_m +% base_m +% 1u32,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: false
+                                }
+                            },
+                            false -> {
+                                console.cpu.pc = next_pc;
+                                BlockExecStep {
+                                    acc_m: acc_m +% base_m,
+                                    ops_done: ops_done +% 1u64,
+                                    stop_block: true,
+                                    looped_back: false
+                                }
+                            }
+                        }
+                },
+            3u8 -> {
+                console.cpu.pc = imm16;
+                BlockExecStep {
+                    acc_m: acc_m +% base_m,
+                    ops_done: ops_done +% 1u64,
+                    stop_block: true,
+                    looped_back: false
+                }
+            },
+            _ -> {
+                console.cpu.pc = next_pc;
+                |sm83_alu|::alu_op(@mutable console.cpu, opcode_row, imm0);
+                BlockExecStep {
+                    acc_m: acc_m +% base_m,
+                    ops_done: ops_done +% 1u64,
+                    stop_block: false,
+                    looped_back: false
+                }
+            }
+        };
+        out
+    }
+}
