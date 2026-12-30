@@ -15,6 +15,14 @@ Start at [rdp.omg](core/rdp/rdp.omg) for DP register writes, command execution a
 - [Packet extraction](core/rdp/commands/extract.omg) can advance registers without drawing. Keep register updates shared with the CPU in [settings](core/rdp/commands/settings.omg). Extraction tracks tile bounds and draw counts while the external renderer handles memory writes.
 - [Replay](core/rdp/commands/replay.omg) runs packets through the CPU loop. [Packing](core/rdp/commands/packing.omg) writes the separate register, tile and TMEM buffer.
 
+### Following a triangle
+
+[triangle.omg](core/rdp/triangle.omg) reads the [command and optional attributes](core/rdp/triangle/decode.omg) and prepares the combiner, tiles and blender once per triangle. [rows.omg](core/rdp/triangle/rows.omg) walks the edges, clips each span and chooses a pixel loop.
+
+- For coverage or a seam, follow the four subrows into [edge and interior pixels](core/rdp/triangle/pixels.omg).
+- For a fully covered RGBA16 span, check the [opaque loops](core/rdp/triangle/opaque.omg) and their selection conditions in the row walker.
+- For mipmaps and texture coordinates, follow the [span configuration and LOD calculation](core/rdp/triangle/span.omg).
+
 ## RSP vectors
 
 - Start at [vu.omg](core/rsp/vu.omg) for arithmetic. Keep the register overlap checks there. The direct and scalar broadcast paths read live registers. The general MAC and lane paths [snapshot operands](core/rsp/vector/operands.omg) before updating the destination.
