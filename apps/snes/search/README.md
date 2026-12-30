@@ -267,3 +267,27 @@ A separate control alternated #502 and this build using identical Tier 1 command
 | 24 | 8 | 11,037 | 11,184 | −5.9% |
 
 The new build used fewer process cycles in all eight 24-worker pairs and ran faster in five. Wall rates ranged from 8,451 to 12,299 fields/s under contention. On F-Zero the median paired change in process cycles was +2.5% for 64 × 8 and −2.2% for 256 × 8 with the original tape setup and one Tier 1 worker. Treat that result as inconclusive. The 2,000 and 25,000 gameplay targets remain open. The 15,000 one-field target held across shared modes, but only compact and chained Tier 2 also cleared the 10% probe target in this sample.
+
+## W65C816 storage accesses
+
+Temporary CPU port counters on one island and one Mute City ticket found 28,675 of 32,912 and 25,304 of 27,478 writes went to WRAM. [Memory](../../../consoles/snes/core/bus/memory.omg) shares those offsets with Tier 1 and routes selected ROM reads through the cartridge address mapper. A separate Silicon opcode dispatch experiment changed median paired process cycles by −0.08% and was dropped.
+
+Against [#509](https://github.com/CathedralOS/Nostalgia/pull/509), compact execution used 5.7% fewer process cycles on Mario (96 × 26) and 5.5% fewer on F-Zero (256 × 8). Each figure is the median of three alternating single-worker pair ratios without prefix sharing. The paired median change in timed batch duration was +28.4% and +0.04%, respectively. Windows process cycles include the run to the checkpoint. They cannot establish a speedup inside the timed search.
+
+Tier 1 controls alternated the same 256 × 26 island command with prefix sharing on both builds. Rates and process cycles are medians per build.
+
+| Workers | Pairs | #509 fields/s | New fields/s | Change in process cycles |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 3 | 228 | 197 | −3.5% |
+| 24 | 4 | 7,513 | 7,481 | −3.4% |
+
+All three serial batches ran slower. At 24 workers process cycles dropped in all four pairs. Throughput was essentially flat, with one win in four pairs. The shared host remained saturated. The separate three-round matrix below uses 24 workers with prefix sharing. The 2,000 serial and 25,000 aggregate gameplay targets remain open.
+
+| Engine | 4,096 × 1 candidates/s | Short probe / batch | 256 × 26 fields/s | Gameplay probe / batch |
+| --- | ---: | ---: | ---: | ---: |
+| Compact | 23,081 | 43.66% | 7,016 | 0.08% |
+| Tier 1 | 20,868 | 2.90% | 6,961 | 0.09% |
+| Single-block Tier 2 | 20,566 | 38.59% | 6,803 | 0.08% |
+| Chained Tier 2 | 22,560 | 41.95% | 6,787 | 0.09% |
+
+Only Tier 1 cleared both 15,000 candidates/s and a median probe below 10%. The short probe varied from 2.65% to 26.32% even there. Both verification passes matched the serial reference on all 4,352 tickets. Mario and F-Zero profiles preserved the previous field-step counts and all 960 audio windows agreed.
