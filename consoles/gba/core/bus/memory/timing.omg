@@ -1,0 +1,389 @@
+// Cartridge wait states and prefetch for memory_map.omg, reads.omg and writes.omg.
+use {silicon_core}/bus.omg;
+use bus/memory/storage.omg;
+
+// WAITCNT selects one of three Game Pak banks. Each spans two ROM regions.
+public domain u64::RomWaitBank requires self < 3u64;
+
+public machine rom_wait_bank(
+    region: u32
+) -> u64 in RomWaitBank
+    reaches none {
+    transition region {
+        0x08u32 -> 0u64 as + RomWaitBank,
+        0x09u32 -> 0u64 as + RomWaitBank,
+        0x0Au32 -> 1u64 as + RomWaitBank,
+        0x0Bu32 -> 1u64 as + RomWaitBank,
+        _ -> 2u64 as + RomWaitBank
+    }
+}
+
+public machine prefetch_reset(
+    board: @mutable |storage|::GbaBoard
+)
+    reaches none {
+    board.prefetch_head = 0u32;
+    board.prefetch_tail = 0u32;
+    board.prefetch_count = 0u8;
+    board.prefetch_active = false;
+    board.prefetch_countdown = 0u32;
+    board.prefetch_region = 0u32;
+}
+
+public machine prefetch_enabled(
+    board: @|storage|::GbaBoard
+) -> bool8
+    reaches none {
+    (board.waitcnt & 0x4000u16) != 0u16
+}
+
+// Advance the 8x16-bit Game Pak Prefetch Buffer during free (non-ROM / internal) cycles.
+public machine prefetch_tick_free_cycles(
+    board: @mutable |storage|::GbaBoard,
+    free_cycles: u32
+)
+    reaches none {
+    let active: bool8 = prefetch_enabled(board) && board.prefetch_active && (board.prefetch_count < 8u8) && (free_cycles > 0u32);
+    transition active {
+        false -> {},
+        true -> step_fill(board, free_cycles, 8u8)
+    }
+
+    machine step_fill(
+        board: @mutable |storage|::GbaBoard,
+        rem_cycles: u32,
+        budget: u8
+    )
+        terminates by budget
+        reaches none {
+        let keep: bool8 = (budget > 0u8) && (rem_cycles > 0u32) && (board.prefetch_count < 8u8);
+        transition keep {
+            false -> {},
+            true -> consume_step(board, rem_cycles, budget)
+        }
+    }
+
+    machine consume_step(
+        board: @mutable |storage|::GbaBoard,
+        rem_cycles: u32,
+        budget: u8
+    )
+        requires budget > 0u8 && rem_cycles > 0u32 && board.prefetch_count < 8u8
+        terminates by budget
+        reaches none {
+        let bank_index: u64 = match board.prefetch_region < 3u32 {
+            true -> board.prefetch_region as u64,
+            false -> 0u64
+        };
+        let step_cost: u32 = board.rom_wait_s16[bank_index] +% 1u32;
+        let cd: u32 = match board.prefetch_countdown == 0u32 {
+            true -> step_cost,
+            false -> board.prefetch_countdown
+        };
+        transition rem_cycles < cd {
+            true -> partial_tick(board, cd - rem_cycles),
+            false -> push_halfword(board, rem_cycles - cd, step_cost, budget)
+        }
+    }
+
+    machine partial_tick(
+        board: @mutable |storage|::GbaBoard,
+        next_cd: u32
+    )
+        reaches none {
+        board.prefetch_countdown = next_cd;
+    }
+
+    machine push_halfword(
+        board: @mutable |storage|::GbaBoard,
+        leftover: u32,
+        step_cost: u32,
+        budget: u8
+    )
+        requires budget > 0u8 && board.prefetch_count < 8u8
+        terminates by budget
+        reaches none {
+        board.prefetch_tail = board.prefetch_tail +% 2u32;
+        board.prefetch_count = board.prefetch_count +% 1u8;
+        board.prefetch_countdown = step_cost;
+        step_fill(board, leftover, budget - 1u8);
+    }
+}
+
+// Cancel active prefetch on ROM data/DMA access or branch miss; returns the authentic
+// 1-cycle ROM bus turnaround penalty if a prefetch halfword was on its final cycle.
+public machine prefetch_cancel_with_penalty(
+    board: @mutable |storage|::GbaBoard
+) -> u32
+    reaches none {
+    let penalty: u32 = match prefetch_enabled(board) && board.prefetch_active && (board.prefetch_count < 8u8) && (board.prefetch_countdown == 1u32) {
+        true -> 1u32,
+        false -> 0u32
+    };
+    prefetch_reset(board);
+    penalty
+}
+
+public machine prefetch_on_rom_fetch(
+    board: @mutable |storage|::GbaBoard,
+    address: u32,
+    width: |bus|::BusWidth,
+    bank: u64 in RomWaitBank,
+    base_wait: u32
+) -> u32
+    reaches none {
+    let pf_en: bool8 = prefetch_enabled(board);
+    transition pf_en {
+        false -> base_wait,
+        true -> eval_prefetch(board, address, width, bank, base_wait)
+    }
+
+    machine eval_prefetch(
+        board: @mutable |storage|::GbaBoard,
+        address: u32,
+        width: |bus|::BusWidth,
+        bank: u64 in RomWaitBank,
+        base_wait: u32
+    ) -> u32
+        reaches none {
+        let need: u8 = match (width == |bus|::BusWidth::Word32) || (width == |bus|::BusWidth::Doubleword64) {
+            true -> 2u8,
+            false -> 1u8
+        };
+        let aligned_addr: u32 = match need == 2u8 {
+            true -> address & 0xFFFF_FFFCu32,
+            false -> address & 0xFFFF_FFFEu32
+        };
+        let fetch_bytes: u32 = (need as u32) <<% 1u32;
+        let step_cost: u32 = board.rom_wait_s16[bank as - RomWaitBank] +% 1u32;
+        let is_seq_head: bool8 = board.prefetch_active && (aligned_addr == board.prefetch_head);
+        transition is_seq_head {
+            true -> handle_hit(board, aligned_addr, need, fetch_bytes, step_cost),
+            false -> handle_miss(board, aligned_addr, fetch_bytes, bank, step_cost, base_wait)
+        }
+    }
+
+    machine handle_hit(
+        board: @mutable |storage|::GbaBoard,
+        aligned_addr: u32,
+        need: u8,
+        fetch_bytes: u32,
+        step_cost: u32
+    ) -> u32
+        reaches none {
+        let cnt: u8 = board.prefetch_count;
+        transition {
+            cnt >= need -> hit_full(board, aligned_addr, need, fetch_bytes, cnt),
+            (need == 2u8) && (cnt == 1u8) -> hit_partial(board, aligned_addr, step_cost),
+            _ -> hit_empty(board, aligned_addr, need, fetch_bytes, step_cost)
+        }
+    }
+
+    machine hit_full(
+        board: @mutable |storage|::GbaBoard,
+        aligned_addr: u32,
+        need: u8,
+        fetch_bytes: u32,
+        cnt: u8
+    ) -> u32
+        requires cnt >= need
+        reaches none {
+        board.prefetch_head = aligned_addr +% fetch_bytes;
+        board.prefetch_count = cnt - need;
+        0u32
+    }
+
+    machine hit_partial(
+        board: @mutable |storage|::GbaBoard,
+        aligned_addr: u32,
+        step_cost: u32
+    ) -> u32
+        reaches none {
+        let rem_wait: u32 = match board.prefetch_countdown > 1u32 {
+            true -> board.prefetch_countdown - 1u32,
+            false -> 0u32
+        };
+        board.prefetch_head = aligned_addr +% 4u32;
+        board.prefetch_tail = board.prefetch_head;
+        board.prefetch_count = 0u8;
+        board.prefetch_countdown = step_cost;
+        rem_wait
+    }
+
+    machine hit_empty(
+        board: @mutable |storage|::GbaBoard,
+        aligned_addr: u32,
+        need: u8,
+        fetch_bytes: u32,
+        step_cost: u32
+    ) -> u32
+        reaches none {
+        let first_rem: u32 = match board.prefetch_countdown > 1u32 {
+            true -> board.prefetch_countdown - 1u32,
+            false -> 0u32
+        };
+        let second_cost: u32 = match need == 2u8 {
+            true -> step_cost,
+            false -> 0u32
+        };
+        board.prefetch_head = aligned_addr +% fetch_bytes;
+        board.prefetch_tail = board.prefetch_head;
+        board.prefetch_count = 0u8;
+        board.prefetch_countdown = step_cost;
+        first_rem +% second_cost
+    }
+
+    machine handle_miss(
+        board: @mutable |storage|::GbaBoard,
+        aligned_addr: u32,
+        fetch_bytes: u32,
+        bank: u64 in RomWaitBank,
+        step_cost: u32,
+        base_wait: u32
+    ) -> u32
+        reaches none {
+        let pen: u32 = prefetch_cancel_with_penalty(board);
+        board.prefetch_active = true;
+        board.prefetch_region = ((bank as - RomWaitBank) & 3u64) as u32;
+        board.prefetch_head = aligned_addr +% fetch_bytes;
+        board.prefetch_tail = board.prefetch_head;
+        board.prefetch_count = 0u8;
+        board.prefetch_countdown = step_cost;
+        base_wait +% pen
+    }
+}
+
+// ============================================================================
+// WAITCNT waitstate calculation
+// ============================================================================
+
+machine decode_first_wait(
+    bits2: u16
+) -> u32
+    reaches none {
+    transition bits2 & 3u16 {
+        0u16 -> 4u32,
+        1u16 -> 3u32,
+        2u16 -> 2u32,
+        _ -> 8u32
+    }
+}
+
+public machine rom_wait_cycles(
+    waitcnt: u16,
+    region: u32,
+    width: |bus|::BusWidth,
+    sequential: bool8
+) -> u32
+    reaches none {
+    let n_wait: u32 = match region {
+        0x08u32 -> decode_first_wait(waitcnt >> 2u16),
+        0x09u32 -> decode_first_wait(waitcnt >> 2u16),
+        0x0Au32 -> decode_first_wait(waitcnt >> 5u16),
+        0x0Bu32 -> decode_first_wait(waitcnt >> 5u16),
+        _ -> decode_first_wait(waitcnt >> 8u16)
+    };
+    let s_wait: u32 = match region {
+        0x08u32 ->
+            match (waitcnt & 0x0010u16) != 0u16 {
+                true -> 1u32,
+                false -> 2u32
+            },
+        0x09u32 ->
+            match (waitcnt & 0x0010u16) != 0u16 {
+                true -> 1u32,
+                false -> 2u32
+            },
+        0x0Au32 ->
+            match (waitcnt & 0x0080u16) != 0u16 {
+                true -> 1u32,
+                false -> 4u32
+            },
+        0x0Bu32 ->
+            match (waitcnt & 0x0080u16) != 0u16 {
+                true -> 1u32,
+                false -> 4u32
+            },
+        _ ->
+            match (waitcnt & 0x0400u16) != 0u16 {
+                true -> 1u32,
+                false -> 8u32
+            }
+    };
+    let first: u32 = match sequential {
+        true -> s_wait,
+        false -> n_wait
+    };
+    transition width {
+        |bus|::BusWidth::Word32 -> (first +% s_wait) +% 1u32,
+        |bus|::BusWidth::Doubleword64 -> (first +% s_wait) +% 1u32,
+        _ -> first
+    }
+}
+
+public machine sram_wait_cycles(
+    waitcnt: u16
+) -> u32
+    reaches none {
+    decode_first_wait(waitcnt)
+}
+
+public machine refresh_waitstate_cache(
+    board: @mutable |storage|::GbaBoard
+)
+    reaches none {
+    let wait_control: u16 = board.waitcnt;
+    let n0: u32 = decode_first_wait(wait_control >> 2u16);
+    let n1: u32 = decode_first_wait(wait_control >> 5u16);
+    let n2: u32 = decode_first_wait(wait_control >> 8u16);
+    let s0: u32 = match (wait_control & 0x0010u16) != 0u16 {
+        true -> 1u32,
+        false -> 2u32
+    };
+    let s1: u32 = match (wait_control & 0x0080u16) != 0u16 {
+        true -> 1u32,
+        false -> 4u32
+    };
+    let s2: u32 = match (wait_control & 0x0400u16) != 0u16 {
+        true -> 1u32,
+        false -> 8u32
+    };
+    board.rom_wait_n16 = [n0, n1, n2];
+    board.rom_wait_s16 = [s0, s1, s2];
+    board.rom_wait_n32 = [(n0 +% s0) +% 1u32, (n1 +% s1) +% 1u32, (n2 +% s2) +% 1u32];
+    board.rom_wait_s32 = [(s0 +% s0) +% 1u32, (s1 +% s1) +% 1u32, (s2 +% s2) +% 1u32];
+    board.sram_wait = decode_first_wait(wait_control);
+}
+
+public machine cached_rom_wait(
+    board: @|storage|::GbaBoard,
+    region: u32,
+    width: |bus|::BusWidth,
+    sequential: bool8
+) -> u32
+    reaches none {
+    wait_for_bank(board, rom_wait_bank(region), width, sequential)
+}
+
+public machine wait_for_bank(
+    board: @|storage|::GbaBoard,
+    bank: u64 in RomWaitBank,
+    width: |bus|::BusWidth,
+    sequential: bool8
+) -> u32
+    reaches none {
+    let bank_index: u64 = bank as - RomWaitBank;
+    let is_wide: bool8 = (width == |bus|::BusWidth::Word32) || (width == |bus|::BusWidth::Doubleword64);
+    let wide_wait: u32 = match sequential {
+        true -> board.rom_wait_s32[bank_index],
+        false -> board.rom_wait_n32[bank_index]
+    };
+    let narrow_wait: u32 = match sequential {
+        true -> board.rom_wait_s16[bank_index],
+        false -> board.rom_wait_n16[bank_index]
+    };
+    transition is_wide {
+        true -> wide_wait,
+        false -> narrow_wait
+    }
+}

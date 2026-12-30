@@ -8,6 +8,10 @@ Pure, statically crash-free (`reaches none`, zero `Unsafe`) Game Boy Advance (`C
 
 Follow [the fast data bus](bus/fast_data.omg) for cached ARM and Thumb transfers. Its fallback goes through [the ordinary memory map](bus/memory_map.omg).
 
+- [Reads](bus/memory/reads.omg) and [writes](bus/memory/writes.omg) dispatch by address. Both use [slice and lane access](bus/memory/access.omg) and [cartridge timing](bus/memory/timing.omg).
+- [DMA transfers](bus/memory/transfers.omg) use those handlers for individual words. The [controller](bus/dma.omg) owns channel state and priority.
+- [Storage](bus/memory/storage.omg) defines the board and borrowed memory. The memory map owns initialization, cache invalidation and CPU bus bindings.
+
 For owned RAM buffers, the [AGB-001](../../../apps/workbench/agb001/gba_core.omg) and [AGS-101](../../../apps/workbench/ags101/gba_core.omg) bridges share [one NGBAST01 codec](savestate/buffers.omg). For a slice-backed console use [savestate.omg](savestate.omg).
 
 ## Module Catalog
