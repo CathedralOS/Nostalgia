@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Entry records | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,688 | 1,644 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 3 | 3 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 3 | 3 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 4 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 | 0 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 0 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Entry records | Vector 4 | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,688 | 1,691 | 1,647 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 3 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 3 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 1 | 1 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 | 0 | 0 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 0 | 0 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -1257,6 +1257,79 @@ Audio fidelity and later levels remain unverified.
 All three reached one million instructions. All 1,700 other reports
 and the four 6000-field anchor pictures and audio counters matched.
 
+## Illegal instruction entry
+
+[Silicon vector 4](https://github.com/CathedralOS/Silicon/pull/164)
+changed three first-million reports. Micro Machines – Turbo Tournament
+96 and Micro Machines Military – It's a Blast! both start with
+`DNLD` in place of a conventional initial stack pointer and a zero
+reset PC. At address zero `$444E` is an invalid NEG.W with an address
+register operand. The CPU pushes three words into the empty expansion
+window, starting at `$4E4C42`. Both cartridges supply `$200` at vector
+4 and install a work RAM stack at `$304`. Their unmodified images
+reached the limit at `$A4A4` and `$A0BC`, respectively.
+
+The third image, CDX Pro v1.70, is a utility marked `[b]`. It previously
+stopped on `$4249` at `$124` after 65,856 instructions. It reached
+`$CE6` at the limit, but both 1800-field runs showed a uniform dark
+red frame and zero Z80 retirements. Keep this input under review.
+The other 1,700 reports matched exactly.
+
+### Micro Machines race replays
+
+Use an export board with a 288,000,000 instruction limit and P2
+released. On P1 press Start for six fields every 90 from 300 through
+1020. At 1800 the two games showed name entry and driver selection.
+The two-thread fleet matched serial execution with Right held from
+1350 and B added when `field % 37 < 6`.
+
+For the 4200-field runs use the same opening Start presses and
+replace the Right and B sequence with the following inputs.
+
+* Every 90 fields from 1260 through 3060, press Start if the pulse
+  begins on a multiple of 270, otherwise B. Hold each for six fields.
+* From 3150 compare released input, holding B and holding B with
+  Right added whenever `field % 180 < 28`.
+* On PAL the same opening paused both races. End the menu pulses
+  at 2880 instead and compare released input with B and Right as above.
+
+On NTSC both controls stayed on the grid. With B alone the first car
+reached a wall and the second reached a bridge. Adding Right changed
+the direction and location of each car. On PAL the steered cars
+reached water and a field beside hay bales while the controls stayed
+at the start. All 18 captures reported three empty writes, FM and DAC
+activity and zero unmapped Z80 transfers. Race completion, audio
+fidelity, saves and the extra controller ports still need verification.
+The four 6000-field regression anchors retained their pictures and
+sound counters.
+
+### PAL checks on remaining NTSC stops
+
+On PAL the June 22 Jurassic Park – Rampage Edition beta and Virtua
+Racing reached a million instructions. Both 1800-field replays for
+each showed an NTSC requirement with no active audio. Ya Se Chuan
+Shuo also reached the limit on PAL, but both replays stopped after
+1,116,316 instructions on the same odd address as NTSC (`$1E9701`).
+The Z80 reported 22 unmapped accesses, first at `$8000`.
+
+Super Skidmarks stopped on an NTSC HV counter read at `$C00008`
+after 85,235 instructions. On PAL the two 1800-field runs showed
+registration with different name fields. Use the 1800-field Micro Machines
+movement tape, release Right and B at 1800 and press Start on
+1850–1857. Press C for six fields every 120 from 2160 through 3360.
+At 3600 the race menu appeared. Then press Start for six
+fields every 120 from 3720 through 5280. At 5400 branch to released
+input, holding B, or holding C with Right when `field % 90 < 14`.
+For the fourth tape hold B from 5400 and add the same Right pulses
+from 5500. At 6200 the released branch showed Continue and Quit,
+B alone reached the bend beside the water and adding Right put the
+car at the yellow bridge. All four runs reported FM and DAC activity
+and zero unmapped Z80 transfers. NTSC 30-row timing remains open.
+
+A separate PAL retest of FIFA 98 – Road to World Cup (Europe)
+completed both previously timed-out 1800-field tapes with matching
+input hashes. Both showed match selection. Gameplay remains unverified.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
@@ -1268,6 +1341,6 @@ The Beavis and Butt-Head beta scans 2,097,152 words starting at
 `$400000` before faulting at `$800000`, still at PC `$1E4EE`.
 The retail release completes the same replay.
 
-Of 15 files stopping early, one is firmware and four are provisionally
-classified as utilities or peripheral software. The other ten include
+Of 12 NTSC files stopping early, one is firmware and three are provisionally
+classified as utilities or peripheral software. The other eight include
 four betas. All images loaded, including duplicates and firmware.
