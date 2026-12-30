@@ -27,6 +27,7 @@ public const CHD_CD_SUBCODE_BYTES: u64 = 96u64;
 public const CHD_CD_UNIT_BYTES: u64 = 2448u64;
 public const CHD_CD_FRAMES_PER_HUNK: u64 = 8u64;
 public const CHD_CD_HUNK_RAW_BYTES: u64 = 18_816u64; // 8 * 2352
+public const CHD_CD_HUNK_SUBCODE_BYTES: u64 = 768u64; // 8 * 96
 public const CHD_CACHE_SLOTS: u64 = 16u64;
 
 // Codec FourCC tags (big-endian u32).
@@ -67,6 +68,8 @@ public data ChdHeader [copy] {
 public data ChdTrack [copy] {
     track_number: u8;
     is_audio: bool8;
+    has_subcode: bool8;
+    subcode_raw: bool8;
     frames: u32;
     pregap: u32;
     postgap: u32;
@@ -77,6 +80,7 @@ public data ChdTrack [copy] {
 public data ChdTrackTable [copy] {
     track_count: u64;
     total_disc_frames: u32;
+    any_subcode: bool8;
     tracks: [ChdTrack; 99];
 }
 
@@ -91,11 +95,14 @@ public data ChdMapEntry [copy] {
 
 public data ChdHunkCache {
     valid: [bool8; 16];
+    subcode_valid: [bool8; 16];
     hunk_index: [u64; 16];
     lru_stamp: [u64; 16];
     clock: u64;
     // 16 slots * 18,816 bytes (8 raw 2352-byte sectors per hunk) = 301,056 bytes
     slots: [u8; 301056];
+    // 16 slots * 768 bytes (8 * 96-byte P-W subcode frames per hunk) = 12,288 bytes
+    subcode_slots: [u8; 12288];
     flac_scratch: |chd_flac|::FlacHunkBuffers;
     zstd_literals: [u8; 18816];
     zstd_state: |zstd|::ZstdDecoderState;
@@ -422,9 +429,13 @@ public machine parse_chd_tracks(
         let pregap: u32 = find_key_value_u32(body, "PREGAP:");
         let postgap: u32 = find_key_value_u32(body, "POSTGAP:");
         let is_aud: bool8 = contains_subslice(body, "TYPE:AUDIO");
+        let has_sub: bool8 = contains_subslice(body, "SUBTYPE:RW");
+        let sub_raw: bool8 = contains_subslice(body, "SUBTYPE:RW_RAW");
         let trk: ChdTrack = ChdTrack {
             track_number: tnum,
             is_audio: is_aud,
+            has_subcode: has_sub,
+            subcode_raw: sub_raw,
             frames: frames,
             pregap: pregap,
             postgap: postgap,
@@ -434,6 +445,10 @@ public machine parse_chd_tracks(
         let slot: u64 = table.track_count;
         table.tracks[slot] = trk;
         table.track_count = slot + 1u64;
+        match has_sub {
+            true -> { table.any_subcode = true; },
+            false -> {}
+        };
         trk
     }
 }
@@ -936,6 +951,7 @@ public machine reset_chd_cache(
         reaches none
     {
         c.valid[i] = false;
+        c.subcode_valid[i] = false;
         c.hunk_index[i] = 0u64;
         c.lru_stamp[i] = 0u64;
         clear_slots(c, i + 1u64);
@@ -1038,24 +1054,25 @@ machine restore_yellow_book_sync(
 machine copy_uncompressed_cd_hunk(
     src: @[u8],
     dst: @mutable [u8],
+    out_sub: @mutable [u8],
     frames: u64
 ) -> bool8
     reaches none
 {
-    copy_f(src, dst, 0u64, frames)
+    copy_f(src, dst, out_sub, 0u64, frames)
 
-    machine copy_f(src: @[u8], dst: @mutable [u8], f: u64, limit: u64) -> bool8
+    machine copy_f(src: @[u8], dst: @mutable [u8], out_sub: @mutable [u8], f: u64, limit: u64) -> bool8
         requires f <= limit
         terminates by limit - f
         reaches none
     {
         transition f < limit {
             false -> true,
-            true -> step_copy_f(src, dst, f, limit)
+            true -> step_copy_f(src, dst, out_sub, f, limit)
         }
     }
 
-    machine step_copy_f(src: @[u8], dst: @mutable [u8], f: u64, limit: u64) -> bool8
+    machine step_copy_f(src: @[u8], dst: @mutable [u8], out_sub: @mutable [u8], f: u64, limit: u64) -> bool8
         requires f < limit
         terminates by limit - f
         reaches none
@@ -1068,7 +1085,44 @@ machine copy_uncompressed_cd_hunk(
             true -> copy_sec(src, s_off, dst, d_off, 0u64),
             false -> {}
         };
-        copy_f(src, dst, f + 1u64, limit)
+        let sub_s_off: u64 = s_off +% CHD_CD_RAW_SECTOR_BYTES;
+        let sub_d_off: u64 = f *% CHD_CD_SUBCODE_BYTES;
+        let sub_ok: bool8 = (src.length >= CHD_CD_SUBCODE_BYTES) && (sub_s_off <= src.length - CHD_CD_SUBCODE_BYTES)
+            && (out_sub.length >= CHD_CD_SUBCODE_BYTES) && (sub_d_off <= out_sub.length - CHD_CD_SUBCODE_BYTES);
+        match sub_ok {
+            true -> copy_sub(src, sub_s_off, out_sub, sub_d_off, 0u64),
+            false -> {}
+        };
+        copy_f(src, dst, out_sub, f + 1u64, limit)
+    }
+
+    machine copy_sub(src: @[u8], s_off: u64, dst: @mutable [u8], d_off: u64, i: u64)
+        requires src.length >= CHD_CD_SUBCODE_BYTES && s_off <= src.length - CHD_CD_SUBCODE_BYTES
+            && dst.length >= CHD_CD_SUBCODE_BYTES && d_off <= dst.length - CHD_CD_SUBCODE_BYTES
+            && i <= CHD_CD_SUBCODE_BYTES
+        terminates by CHD_CD_SUBCODE_BYTES - i
+        reaches none
+    {
+        transition i < CHD_CD_SUBCODE_BYTES {
+            false -> {},
+            true -> step_sub(src, s_off, dst, d_off, i)
+        }
+    }
+
+    machine step_sub(src: @[u8], s_off: u64, dst: @mutable [u8], d_off: u64, i: u64)
+        requires src.length >= CHD_CD_SUBCODE_BYTES && s_off <= src.length - CHD_CD_SUBCODE_BYTES
+            && dst.length >= CHD_CD_SUBCODE_BYTES && d_off <= dst.length - CHD_CD_SUBCODE_BYTES
+            && i < CHD_CD_SUBCODE_BYTES
+        terminates by CHD_CD_SUBCODE_BYTES - i
+        reaches none
+    {
+        let si: u64 = s_off +% i;
+        let di: u64 = d_off +% i;
+        match (si < src.length) && (di < dst.length) {
+            true -> { dst[di] = src[si]; },
+            false -> {}
+        };
+        copy_sub(src, s_off, dst, d_off, i + 1u64);
     }
 
     machine copy_sec(src: @[u8], s_off: u64, dst: @mutable [u8], d_off: u64, i: u64)
@@ -1101,12 +1155,34 @@ machine copy_uncompressed_cd_hunk(
     }
 }
 
+machine zero_subcode_slice(buf: @mutable [u8], i: u64)
+    requires i <= buf.length
+    terminates by buf.length - i
+    reaches none
+{
+    transition i < buf.length {
+        false -> {},
+        true -> step_z(buf, i)
+    }
+
+    machine step_z(buf: @mutable [u8], i: u64)
+        requires i < buf.length
+        terminates by buf.length - i
+        reaches none
+    {
+        buf[i] = 0u8;
+        zero_subcode_slice(buf, i + 1u64);
+    }
+}
+
 machine decompress_chd_hunk(
     chd_bytes: @[u8],
     hdr: @ChdHeader,
     entries: @[ChdMapEntry],
     hunk_idx: u64,
     out_raw: @mutable [u8],
+    out_sub: @mutable [u8],
+    want_subcode: bool8,
     flac_scratch: @mutable |chd_flac|::FlacHunkBuffers,
     zstd_literals: @mutable [u8],
     zstd_state: @mutable |zstd|::ZstdDecoderState,
@@ -1115,10 +1191,10 @@ machine decompress_chd_hunk(
     terminates by depth
     reaches none
 {
-    let ok: bool8 = (depth > 0u64) && (hunk_idx < entries.length) && (out_raw.length >= CHD_CD_HUNK_RAW_BYTES);
+    let ok: bool8 = (depth > 0u64) && (hunk_idx < entries.length) && (out_raw.length >= CHD_CD_HUNK_RAW_BYTES) && (out_sub.length >= CHD_CD_HUNK_SUBCODE_BYTES);
     transition ok {
         false -> false,
-        true -> dispatch(chd_bytes, hdr, entries, hunk_idx, out_raw, flac_scratch, zstd_literals, zstd_state, depth)
+        true -> dispatch(chd_bytes, hdr, entries, hunk_idx, out_raw, out_sub, want_subcode, flac_scratch, zstd_literals, zstd_state, depth)
     }
 
     machine dispatch(
@@ -1127,35 +1203,37 @@ machine decompress_chd_hunk(
         entries: @[ChdMapEntry],
         hunk_idx: u64,
         out_raw: @mutable [u8],
+        out_sub: @mutable [u8],
+        want_subcode: bool8,
         flac_scratch: @mutable |chd_flac|::FlacHunkBuffers,
         zstd_literals: @mutable [u8],
         zstd_state: @mutable |zstd|::ZstdDecoderState,
         depth: u64
     ) -> bool8
-        requires depth > 0u64 && hunk_idx < entries.length && out_raw.length >= CHD_CD_HUNK_RAW_BYTES
+        requires depth > 0u64 && hunk_idx < entries.length && out_raw.length >= CHD_CD_HUNK_RAW_BYTES && out_sub.length >= CHD_CD_HUNK_SUBCODE_BYTES
         terminates by depth
         reaches none
     {
         let e: ChdMapEntry = entries[hunk_idx];
         transition {
             e.comp_type == MAP_TYPE_SELF ->
-                decompress_chd_hunk(chd_bytes, hdr, entries, e.offset, out_raw, flac_scratch, zstd_literals, zstd_state, depth - 1u64),
+                decompress_chd_hunk(chd_bytes, hdr, entries, e.offset, out_raw, out_sub, want_subcode, flac_scratch, zstd_literals, zstd_state, depth - 1u64),
             e.comp_type == MAP_TYPE_NONE ->
-                decode_none_hunk(chd_bytes, hdr, e, out_raw),
+                decode_none_hunk(chd_bytes, hdr, e, out_raw, out_sub),
             e.comp_type <= 3u8 ->
-                decode_comp_hunk(chd_bytes, hdr, e, out_raw, flac_scratch, zstd_literals, zstd_state),
+                decode_comp_hunk(chd_bytes, hdr, e, out_raw, out_sub, want_subcode, flac_scratch, zstd_literals, zstd_state),
             _ -> false
         }
     }
 
-    machine decode_none_hunk(chd_bytes: @[u8], hdr: @ChdHeader, e: ChdMapEntry, out_raw: @mutable [u8]) -> bool8
+    machine decode_none_hunk(chd_bytes: @[u8], hdr: @ChdHeader, e: ChdMapEntry, out_raw: @mutable [u8], out_sub: @mutable [u8]) -> bool8
         reaches none
     {
         let clen: u64 = e.comp_len as u64;
         let end_off: u64 = e.offset +% clen;
         let in_ok: bool8 = (clen <= chd_bytes.length) && (e.offset <= chd_bytes.length - clen) && (end_off <= chd_bytes.length) && (e.offset <= end_off);
         transition in_ok {
-            true -> copy_uncompressed_cd_hunk(@chd_bytes[e.offset..end_off], out_raw, hdr.frames_per_hunk),
+            true -> copy_uncompressed_cd_hunk(@chd_bytes[e.offset..end_off], out_raw, out_sub, hdr.frames_per_hunk),
             false -> false
         }
     }
@@ -1165,11 +1243,13 @@ machine decompress_chd_hunk(
         hdr: @ChdHeader,
         e: ChdMapEntry,
         out_raw: @mutable [u8],
+        out_sub: @mutable [u8],
+        want_subcode: bool8,
         flac_scratch: @mutable |chd_flac|::FlacHunkBuffers,
         zstd_literals: @mutable [u8],
         zstd_state: @mutable |zstd|::ZstdDecoderState
     ) -> bool8
-        requires e.comp_type <= 3u8 && out_raw.length >= CHD_CD_HUNK_RAW_BYTES
+        requires e.comp_type <= 3u8 && out_raw.length >= CHD_CD_HUNK_RAW_BYTES && out_sub.length >= CHD_CD_HUNK_SUBCODE_BYTES
         reaches none
     {
         let codec: u32 = hdr.codecs[e.comp_type as u64];
@@ -1178,7 +1258,7 @@ machine decompress_chd_hunk(
         let in_ok: bool8 = (clen > 0u64) && (clen <= chd_bytes.length) && (e.offset <= chd_bytes.length - clen) && (end_off <= chd_bytes.length) && (e.offset <= end_off);
         transition in_ok {
             false -> false,
-            true -> decode_codec(@chd_bytes[e.offset..end_off], codec, hdr.frames_per_hunk, out_raw, flac_scratch, zstd_literals, zstd_state)
+            true -> decode_codec(@chd_bytes[e.offset..end_off], codec, hdr.frames_per_hunk, out_raw, out_sub, want_subcode, flac_scratch, zstd_literals, zstd_state)
         }
     }
 
@@ -1187,22 +1267,36 @@ machine decompress_chd_hunk(
         codec: u32,
         frames: u64,
         out_raw: @mutable [u8],
+        out_sub: @mutable [u8],
+        want_subcode: bool8,
         flac_scratch: @mutable |chd_flac|::FlacHunkBuffers,
         zstd_literals: @mutable [u8],
         zstd_state: @mutable |zstd|::ZstdDecoderState
     ) -> bool8
-        requires out_raw.length >= CHD_CD_HUNK_RAW_BYTES
+        requires out_raw.length >= CHD_CD_HUNK_RAW_BYTES && out_sub.length >= CHD_CD_HUNK_SUBCODE_BYTES
         reaches none
     {
         let raw_len: u64 = frames *% CHD_CD_RAW_SECTOR_BYTES;
         let clamped_raw: u64 = match raw_len <= out_raw.length { true -> raw_len, false -> out_raw.length };
         transition {
-            codec == CODEC_CDFL ->
-                |chd_flac|::flac_decompress_cdfl(cdata, out_raw, clamped_raw, true, flac_scratch),
+            codec == CODEC_CDFL -> decode_flac_codec(cdata, clamped_raw, out_raw, out_sub, flac_scratch),
             ((codec == CODEC_CDLZ) || (codec == CODEC_CDZL) || (codec == CODEC_CDZS)) && (cdata.length >= 3u64) ->
-                decode_data_codec(cdata, codec, frames, clamped_raw, out_raw, zstd_literals, zstd_state),
+                decode_data_codec(cdata, codec, frames, clamped_raw, out_raw, out_sub, want_subcode, zstd_literals, zstd_state),
             _ -> false
         }
+    }
+
+    machine decode_flac_codec(
+        cdata: @[u8],
+        clamped_raw: u64,
+        out_raw: @mutable [u8],
+        out_sub: @mutable [u8],
+        flac_scratch: @mutable |chd_flac|::FlacHunkBuffers
+    ) -> bool8
+        reaches none
+    {
+        zero_subcode_slice(out_sub, 0u64);
+        |chd_flac|::flac_decompress_cdfl(cdata, out_raw, clamped_raw, true, flac_scratch)
     }
 
     machine decode_data_codec(
@@ -1211,10 +1305,12 @@ machine decompress_chd_hunk(
         frames: u64,
         raw_len: u64,
         out_raw: @mutable [u8],
+        out_sub: @mutable [u8],
+        want_subcode: bool8,
         zstd_literals: @mutable [u8],
         zstd_state: @mutable |zstd|::ZstdDecoderState
     ) -> bool8
-        requires cdata.length >= 3u64 && raw_len <= out_raw.length
+        requires cdata.length >= 3u64 && raw_len <= out_raw.length && out_sub.length >= CHD_CD_HUNK_SUBCODE_BYTES
         reaches none
     {
         let ecc_mask: u8 = cdata[0u64];
@@ -1223,7 +1319,8 @@ machine decompress_chd_hunk(
         let res: bool8 = match span_ok {
             false -> false,
             true -> {
-                let payload: @[u8] = @cdata[3u64..(3u64 + dlen)];
+                let sub_start: u64 = 3u64 + dlen;
+                let payload: @[u8] = @cdata[3u64..sub_start];
                 let dec_ok: bool8 = match {
                     codec == CODEC_CDLZ -> |chd_lzma|::lzma_decompress_cdlz(payload, out_raw, raw_len),
                     codec == CODEC_CDZL -> |chd_deflate|::inflate_raw(payload, @mutable out_raw[0u64..raw_len]).ok,
@@ -1231,13 +1328,262 @@ machine decompress_chd_hunk(
                     _ -> false
                 };
                 match dec_ok {
-                    true -> restore_yellow_book_sync(out_raw, ecc_mask, frames),
+                    true -> {
+                        restore_yellow_book_sync(out_raw, ecc_mask, frames);
+                        // Decode trailing 96-byte/frame P-W subcode stream when present (`SUBTYPE:RW` / `RW_RAW`).
+                        // MAME `cdlz`/`cdzl` compress subcodes with raw DEFLATE; `cdzs` compresses subcodes with Zstd.
+                        let sub_len: u64 = frames *% CHD_CD_SUBCODE_BYTES;
+                        let clamped_sub: u64 = match sub_len <= out_sub.length { true -> sub_len, false -> out_sub.length };
+                        match want_subcode && (sub_start < cdata.length) && (clamped_sub > 0u64) {
+                            true -> {
+                                let sub_payload: @[u8] = @cdata[sub_start..cdata.length];
+                                let sub_ok: bool8 = match codec == CODEC_CDZS {
+                                    true -> |zstd|::zstd_decompress_frame(sub_payload, @mutable out_sub[0u64..clamped_sub], zstd_literals, zstd_state) in |zstd|::ZstdDecompressResult::Ok,
+                                    false -> |chd_deflate|::inflate_raw(sub_payload, @mutable out_sub[0u64..clamped_sub]).ok
+                                };
+                                match !sub_ok {
+                                    true -> zero_subcode_slice(out_sub, 0u64),
+                                    false -> {}
+                                };
+                            },
+                            false -> zero_subcode_slice(out_sub, 0u64)
+                        };
+                    },
                     false -> {}
                 };
                 dec_ok
             }
         };
         res
+    }
+}
+
+// Compute the authentic Red Book / PlayStation 1 Q-subchannel CRC-16-CCITT
+// (poly 0x1021, init 0x0000, MSB-first over the first 10 Q bytes, inverted final).
+public machine chd_subcode_q_crc16(
+    q: @[u8]
+) -> u16
+    reaches none
+{
+    let lim: u64 = match q.length < 10u64 { true -> q.length, false -> 10u64 };
+    crc_bytes(q, 0u64, lim, 0u16) ^ 0xFFFFu16
+
+    machine crc_bytes(q: @[u8], i: u64, lim: u64, crc: u16) -> u16
+        requires lim <= q.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> crc,
+            true -> crc_one(q, i, lim, crc)
+        }
+    }
+
+    machine crc_one(q: @[u8], i: u64, lim: u64, crc: u16) -> u16
+        requires lim <= q.length && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        let next_crc: u16 = crc_bits(crc ^ ((q[i] as u16) <<% 8u16), 8u64);
+        crc_bytes(q, i + 1u64, lim, next_crc)
+    }
+
+    machine crc_bits(crc: u16, rem: u64) -> u16
+        terminates by rem
+        reaches none
+    {
+        transition rem > 0u64 {
+            false -> crc,
+            true -> step_bit(crc, rem)
+        }
+    }
+
+    machine step_bit(crc: u16, rem: u64) -> u16
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        let top: bool8 = (crc & 0x8000u16) != 0u16;
+        let shifted: u16 = crc <<% 1u16;
+        let next: u16 = match top { true -> shifted ^ 0x1021u16, false -> shifted };
+        crc_bits(next, rem - 1u64)
+    }
+}
+
+// Verify that a 12-byte Q-subchannel packet matches its trailing big-endian inverted CRC-16-CCITT.
+public machine chd_subcode_q_crc_valid(
+    q12: @[u8; 12]
+) -> bool8
+    reaches none
+{
+    let expected: u16 = ((q12[10u64] as u16) <<% 8u16) | (q12[11u64] as u16);
+    chd_subcode_q_crc16(@q12[0u64..10u64]) == expected
+}
+
+// De-interleave the 96-bit (12-byte) Q-subchannel from a 96-byte P-W subcode block
+// (bit 6 = 0x40 of each byte, packed MSB-first). Returns `true` if any Q byte is non-zero.
+public machine chd_extract_subcode_q(
+    sub96: @[u8],
+    out_q12: @mutable [u8; 12]
+) -> bool8
+    reaches none
+{
+    transition sub96.length >= CHD_CD_SUBCODE_BYTES {
+        false -> false,
+        true -> extract_bytes(sub96, out_q12, 0u64, false)
+    }
+
+    machine extract_bytes(sub96: @[u8], out_q12: @mutable [u8; 12], byte_idx: u64, any_nz: bool8) -> bool8
+        requires sub96.length >= CHD_CD_SUBCODE_BYTES && byte_idx <= 12u64
+        terminates by 12u64 - byte_idx
+        reaches none
+    {
+        transition byte_idx < 12u64 {
+            false -> any_nz,
+            true -> extract_one(sub96, out_q12, byte_idx, any_nz)
+        }
+    }
+
+    machine extract_one(sub96: @[u8], out_q12: @mutable [u8; 12], byte_idx: u64, any_nz: bool8) -> bool8
+        requires sub96.length >= CHD_CD_SUBCODE_BYTES && byte_idx < 12u64
+        terminates by 12u64 - byte_idx
+        reaches none
+    {
+        let base: u64 = byte_idx *% 8u64;
+        let b: u8 = (((sub96[base] >>% 6u8) & 1u8) <<% 7u8)
+            | (((sub96[base + 1u64] >>% 6u8) & 1u8) <<% 6u8)
+            | (((sub96[base + 2u64] >>% 6u8) & 1u8) <<% 5u8)
+            | (((sub96[base + 3u64] >>% 6u8) & 1u8) <<% 4u8)
+            | (((sub96[base + 4u64] >>% 6u8) & 1u8) <<% 3u8)
+            | (((sub96[base + 5u64] >>% 6u8) & 1u8) <<% 2u8)
+            | (((sub96[base + 6u64] >>% 6u8) & 1u8) <<% 1u8)
+            | ((sub96[base + 7u64] >>% 6u8) & 1u8);
+        out_q12[byte_idx] = b;
+        extract_bytes(sub96, out_q12, byte_idx + 1u64, any_nz || (b != 0u8))
+    }
+}
+
+// Read the 96-byte P-W subcode block for physical disc `lba` from the already-cached CHD hunk
+// (loading the hunk on miss). Returns `true` if the disc carries subcode streams and the block was read.
+public machine chd_read_subcode(
+    chd_bytes: @[u8],
+    hdr: @ChdHeader,
+    tracks: @ChdTrackTable,
+    entries: @[ChdMapEntry],
+    cache: @mutable ChdHunkCache,
+    lba: u32,
+    out_sub96: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = hdr.valid && tracks.any_subcode && (hdr.frames_per_hunk == CHD_CD_FRAMES_PER_HUNK) && (out_sub96.length >= CHD_CD_SUBCODE_BYTES);
+    transition ok {
+        false -> false,
+        true -> fetch_sub(chd_bytes, hdr, tracks, entries, cache, lba, out_sub96)
+    }
+
+    machine find_cached_sub(c: @ChdHunkCache, h_idx: u64, slot: u64) -> u64
+        requires slot <= CHD_CACHE_SLOTS
+        ensures result <= CHD_CACHE_SLOTS
+        terminates by CHD_CACHE_SLOTS - slot
+        reaches none
+    {
+        transition slot == CHD_CACHE_SLOTS {
+            true -> CHD_CACHE_SLOTS,
+            false -> check_s(c, h_idx, slot)
+        }
+    }
+
+    machine check_s(c: @ChdHunkCache, h_idx: u64, slot: u64) -> u64
+        requires slot < CHD_CACHE_SLOTS
+        ensures result <= CHD_CACHE_SLOTS
+        terminates by CHD_CACHE_SLOTS - slot
+        reaches none
+    {
+        transition c.valid[slot] && c.subcode_valid[slot] && (c.hunk_index[slot] == h_idx) {
+            true -> slot,
+            false -> find_cached_sub(c, h_idx, slot + 1u64)
+        }
+    }
+
+    machine copy_out_sub(sub_slots: @[u8; 12288], slot: u64, sub_f: u64, out_sub: @mutable [u8], i: u64)
+        requires slot < CHD_CACHE_SLOTS && sub_f < CHD_CD_FRAMES_PER_HUNK
+            && out_sub.length >= CHD_CD_SUBCODE_BYTES && i <= CHD_CD_SUBCODE_BYTES
+        terminates by CHD_CD_SUBCODE_BYTES - i
+        reaches none
+    {
+        transition i < CHD_CD_SUBCODE_BYTES {
+            false -> {},
+            true -> step_sub_out(sub_slots, slot, sub_f, out_sub, i)
+        }
+    }
+
+    machine step_sub_out(sub_slots: @[u8; 12288], slot: u64, sub_f: u64, out_sub: @mutable [u8], i: u64)
+        requires slot < CHD_CACHE_SLOTS && sub_f < CHD_CD_FRAMES_PER_HUNK
+            && out_sub.length >= CHD_CD_SUBCODE_BYTES && i < CHD_CD_SUBCODE_BYTES
+        terminates by CHD_CD_SUBCODE_BYTES - i
+        reaches none
+    {
+        let base: u64 = (slot *% CHD_CD_HUNK_SUBCODE_BYTES) +% (sub_f *% CHD_CD_SUBCODE_BYTES);
+        let src_idx: u64 = base +% i;
+        match src_idx < 12288u64 {
+            true -> { out_sub[i] = sub_slots[src_idx]; },
+            false -> {}
+        };
+        copy_out_sub(sub_slots, slot, sub_f, out_sub, i + 1u64);
+    }
+
+    machine fetch_sub(
+        chd_bytes: @[u8],
+        hdr: @ChdHeader,
+        tracks: @ChdTrackTable,
+        entries: @[ChdMapEntry],
+        cache: @mutable ChdHunkCache,
+        lba: u32,
+        out_sub96: @mutable [u8]
+    ) -> bool8
+        requires out_sub96.length >= CHD_CD_SUBCODE_BYTES
+        reaches none
+    {
+        let chd_frame: u64 = chd_lba_to_frame(tracks, lba);
+        let h_idx: u64 = chd_frame >>% 3u64;
+        let sub_f: u64 = chd_frame & 7u64;
+        let hit_slot: u64 = find_cached_sub(@$cache, h_idx, 0u64);
+        transition hit_slot < CHD_CACHE_SLOTS {
+            true -> copy_after_load(@cache.subcode_slots, hit_slot, sub_f, out_sub96),
+            false -> miss_sub(chd_bytes, hdr, tracks, entries, cache, h_idx, sub_f, lba, out_sub96)
+        }
+    }
+
+    machine miss_sub(
+        chd_bytes: @[u8],
+        hdr: @ChdHeader,
+        tracks: @ChdTrackTable,
+        entries: @[ChdMapEntry],
+        cache: @mutable ChdHunkCache,
+        h_idx: u64,
+        sub_f: u64,
+        lba: u32,
+        out_sub96: @mutable [u8]
+    ) -> bool8
+        requires sub_f < CHD_CD_FRAMES_PER_HUNK && out_sub96.length >= CHD_CD_SUBCODE_BYTES
+        reaches none
+    {
+        mutable dummy_sec: [u8; 2352];
+        let loaded: bool8 = chd_read_sector(chd_bytes, hdr, tracks, entries, cache, lba, @mutable dummy_sec[..]);
+        let hit2: u64 = find_cached_sub(@$cache, h_idx, 0u64);
+        transition loaded && (hit2 < CHD_CACHE_SLOTS) {
+            true -> copy_after_load(@cache.subcode_slots, hit2, sub_f, out_sub96),
+            false -> false
+        }
+    }
+
+    machine copy_after_load(sub_slots: @[u8; 12288], slot: u64, sub_f: u64, out_sub96: @mutable [u8]) -> bool8
+        requires slot < CHD_CACHE_SLOTS && sub_f < CHD_CD_FRAMES_PER_HUNK && out_sub96.length >= CHD_CD_SUBCODE_BYTES
+        reaches none
+    {
+        copy_out_sub(sub_slots, slot, sub_f, out_sub96, 0u64);
+        true
     }
 }
 
@@ -1358,7 +1704,7 @@ public machine chd_read_sector(
         cache.clock = cache.clock +% 1u64;
         transition hit_slot < CHD_CACHE_SLOTS {
             true -> serve_hit(cache, hit_slot, sub_f, out_sector),
-            false -> load_miss(chd_bytes, hdr, entries, cache, h_idx, sub_f, out_sector)
+            false -> load_miss(chd_bytes, hdr, tracks, entries, cache, h_idx, sub_f, out_sector)
         }
     }
 
@@ -1375,6 +1721,7 @@ public machine chd_read_sector(
     machine load_miss(
         chd_bytes: @[u8],
         hdr: @ChdHeader,
+        tracks: @ChdTrackTable,
         entries: @[ChdMapEntry],
         cache: @mutable ChdHunkCache,
         h_idx: u64,
@@ -1388,13 +1735,18 @@ public machine chd_read_sector(
         let victim: u64 = find_victim(@$cache, 0u64, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64);
         let dst_off: u64 = victim *% CHD_CD_HUNK_RAW_BYTES;
         let dst_end: u64 = dst_off +% CHD_CD_HUNK_RAW_BYTES;
-        let ok: bool8 = match (dst_end <= 301056u64) {
+        let sub_off: u64 = victim *% CHD_CD_HUNK_SUBCODE_BYTES;
+        let sub_end: u64 = sub_off +% CHD_CD_HUNK_SUBCODE_BYTES;
+        let want_sub: bool8 = tracks.any_subcode;
+        let ok: bool8 = match (dst_end <= 301056u64) && (sub_end <= 12288u64) {
             true -> decompress_chd_hunk(
                 chd_bytes,
                 hdr,
                 entries,
                 h_idx,
                 @mutable cache.slots[dst_off..dst_end],
+                @mutable cache.subcode_slots[sub_off..sub_end],
+                want_sub,
                 @mutable cache.flac_scratch,
                 @mutable cache.zstd_literals[..],
                 @mutable cache.zstd_state,
@@ -1405,6 +1757,7 @@ public machine chd_read_sector(
         match ok {
             true -> {
                 cache.valid[victim] = true;
+                cache.subcode_valid[victim] = want_sub;
                 cache.hunk_index[victim] = h_idx;
                 cache.lru_stamp[victim] = cache.clock;
                 copy_out_sector(@cache.slots, victim, sub_f, out_sector, 0u64);
