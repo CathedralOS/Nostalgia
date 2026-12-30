@@ -478,6 +478,24 @@ Yuan and a prompt in Hei Tao 2. Menu response, dialogue and a changed
 picture alone do not establish playable rounds. Longer play, expected
 audio and save behavior remain open.
 
+## Shared FM address latch
+
+The [YM2612 data ports](../../consoles/genesis/core/audio/YM2612.md)
+now both use the last nine-bit address. Repeating both 1800-field runs
+for the five cartridges above eliminated all 140 rejected writes.
+Repeat the 2700-field pair for Chao Ji Poker, Feng Shen Ying Jie Chuan,
+Shui Hu Zhuan and Zhan Qi, and the 2400-field pair for the last two.
+Across all 22 runs, the Z80 logged zero unmapped transfers. Each run
+gained exactly as many accepted FM writes as it had previously rejected,
+183 in total. All final frames matched.
+The full 1,703-file scan matched every first-million report from the
+cartridge register run.
+
+FM activity changed in Chao Ji Mahjong Club and Zhan Qi. This verifies
+that the writes reached the synth. Audio fidelity still needs a reference
+comparison. Sonic, Ristar, Shinobi III and Gunstar Heroes retained their
+previous 6000-field frames and sound reports.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
