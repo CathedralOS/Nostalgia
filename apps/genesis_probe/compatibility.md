@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,639 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,641 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 5 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -1180,6 +1180,38 @@ matched serial execution on the bundle, standalone and Sonic 3
 combination at 1800. All four 6000-field regression anchors retained
 the same pictures and sound counters.
 
+## Division by zero
+
+Both affected images execute `DIVS.W D1,D0` with D1 zero. Each supplies
+an `RTE` at vector 5. With [Silicon's exception entry](https://github.com/CathedralOS/Silicon/pull/162)
+both resumed and reached one million instructions. The other 1,701
+reports matched the lock-on run exactly.
+
+| Image | Previous PC | Retired before stop | Handler | PC at limit |
+| --- | --- | ---: | --- | --- |
+| Ma Qiao E Mo Ta – Devilish Mahjong Tower | `$03E22E` | 81,030 | `$03E0CA` | `$038F02` |
+| Taiwan Daheng | `$03F0A8` | 535,982 | `$04148E` | `$01E3C2` |
+
+Use NTSC export and a 288,000,000 instruction limit. Leave P2
+released. On P1 press Start for six fields every 90 from 300 through
+1020. Press Up on 1810–1817 and C on 1850–1857. In Mahjong only,
+press Down on 2100–2107 and 2140–2147 to select New Game. In both,
+press C when `field % 90` is 60–67 from 2220 through 3499.
+
+At 3600 Mahjong showed the opening hand and Taiwan Daheng showed
+the tutorial map. From 3601 through 6000 compare released input
+against Right when `field % 90` is 10–17 and C at 60–67.
+Mahjong advanced through multiple discards and enemy HP fell from
+3000 to 2000. Released input kept the opening hand and 3000 HP.
+Taiwan Daheng reached the destination prompt with input and remained
+at name entry without it. A full player turn still needs verification.
+
+All 16 captures across the menu and play tests reported FM, DAC and
+PSG activity with zero unmapped Z80 transfers. Sound fidelity and
+save behavior are unverified. The two-thread fleet matched serial
+execution at 1800 on both images.
+All four 6000-field anchor pictures and sound counters matched.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
@@ -1191,6 +1223,6 @@ The Beavis and Butt-Head beta scans 2,097,152 words starting at
 `$400000` before faulting at `$800000`, still at PC `$1E4EE`.
 The retail release completes the same replay.
 
-Of 20 files stopping early, one is firmware and four are provisionally
-classified as utilities or peripheral software. The other 15 include
+Of 18 files stopping early, one is firmware and four are provisionally
+classified as utilities or peripheral software. The other 13 include
 seven betas. All images loaded, including duplicates and firmware.
