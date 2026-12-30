@@ -120,6 +120,8 @@ modulo 2^64. The expected folds were computed independently from those tables.
 
 | Mode | V byte across a frame | First line after jump |
 | --- | --- | ---: |
+| NTSC Mode 4 | 00–DA, D5–FF | 219 |
+| PAL Mode 4 | 00–F2, BA–FF | 243 |
 | NTSC 224 | 00–EA, E5–FF | 235 |
 | PAL 224 | 00–FF, 00–02, CA–FF | 259 |
 | PAL 240 | 00–FF, 00–0A, D2–FF | 267 |
@@ -128,9 +130,19 @@ These [vertical sequences](https://github.com/ekeeke/Genesis-Plus-GX/blob/master
 include blanking, where the byte alone cannot identify a unique line.
 The model samples the current mode and phase at instruction boundaries.
 It cannot reproduce changes within a bus transfer or the delay between
-two halves of a long read. It rejects Mode 4, NTSC 30-row mode, interlace,
-nonstandard clock combinations and M3 latch mode. There is no external
-HL trigger in this board.
+two halves of a long read. NTSC 30-row mode, interlace and nonstandard
+clock combinations remain unsupported for free-running Mode 5 reads.
+
+In Mode 4 the V byte runs while H holds its power-on value of zero
+or the last sample taken on leaving Mode 5. In Mode 5 a rising M3 bit
+in register 0 freezes both bytes until software clears it. Entering
+Mode 5 with M3 already set also captures a sample. Rewriting a set bit
+leaves the old sample intact. This follows the Genesis Plus GX
+[initial latch](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L319-L325),
+[counter reads](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1407-L1446),
+[register 0 handler](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1598-L1619)
+and [mode changes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1804-L1850).
+External HL triggers and Mode 4 rendering remain unimplemented.
 
 ## Interrupts
 

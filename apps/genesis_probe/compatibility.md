@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,532 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 49 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,536 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 44 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 45 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -207,6 +207,33 @@ All four movement runs recorded FM, DAC and PSG activity. Check sound
 quality, later levels and Beyond Oasis save and reload before assigning
 full compatibility.
 
+## Video counter replays
+
+The [counter changes](../../consoles/genesis/core/VDP.md#free-running-hv-counter)
+cleared four of the five first stops at `$C00008`. All other reports
+matched exactly. The four original games retained the same field 6000
+pictures and counters. Repeat the
+[controller comparison](#controller-comparisons) through field 3100.
+
+| Image | Observation |
+| --- | --- |
+| Prince of Persia 2 prototype | At 1800 the player moved past a guard on the roof. At 3100 the guard was standing over the fallen player. |
+| Mega Qbert | At 1800 the movement run had changed tiles and scored 150. The idle run still showed zero. The movement run reached a loss screen by 3100. |
+| T-Gun II | At 3100 the movement run was still in play. The idle run showed Game Over. |
+| Sonic All-Stars | Both original runs showed 28 rings in the same scene at 3100. Treat this as a demo. Use the additional Start presses below for play. |
+
+For Sonic All-Stars, add six-field Start presses at 1200 and 1400.
+Delay Right and the B pulses until field 2100. At 2560 the idle run
+stayed at the beginning of Green Hill with zero rings and the movement
+run collected nine. At 3900 the moving player scored 300 and the idle
+player remained at the start. All four titles had FM activity. Mega Qbert drove
+FM while the Z80 retired no instructions. Audio quality remains open.
+
+Super Skidmarks still stops on a counter read. Registers 0, 1 and 12
+were `$04`, `$7C` and `$81` at the stop, selecting 240 lines on NTSC.
+A local diagnostic with `power` set to PAL export reached one million
+instructions. The capture tool needs PAL support to verify play.
+
 ## Remaining groups
 
 Fourteen reads and five writes stop at `$400000`, just past the linear
@@ -215,6 +242,5 @@ the mapping. Seven reads stop at `$A13000`. All six reads at
 `$A12001` are Sega CD firmware probes, tracked separately from games.
 The nine VDP control port stops include 128 KiB mode, interlace and
 register changes during an active fill. Of ten ZIP payloads over 4 MiB,
-seven still lack a supported board layout. Sonic All-Stars loads but
-stops on the HV counter at `$C00008`. One other ZIP contains an
+seven still lack a supported board layout. One other ZIP contains an
 interleaved SMD image.
