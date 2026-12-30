@@ -150,6 +150,8 @@ async function verifyScph1001(optionalChdPath) {
 }
 
 async function verifyNus001() {
+  const html = fs.readFileSync(path.join(siteDir, 'nus001.html'), 'utf8');
+  assert(html.includes('createNostalgiaWebBridge') && html.includes('pagehide'), 'nus001 missing shared nostalgia_web_bridge.js');
   const { app, state, sessionSize } = await instantiatePage('nus001.html');
   const guiCount = Number(app.gui_count(state));
   assert(guiCount > 0, 'nus001 gui_count must be > 0');
@@ -167,7 +169,26 @@ async function verifyNus001() {
   assert(Number(app.quick_load(state)) === 0, 'nus001 quick_load before save must return 0');
   assert(Number(app.quick_save(state)) === 1, 'nus001 quick_save failed');
   assert(Number(app.quick_load(state)) === 1, 'nus001 quick_load after save failed');
-  console.log(`[PASS] site/nus001.html: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} l2=OK qs/ql=OK wgsl=${wgsl.length}B ${(N * 1000 / elapsed).toFixed(1)} FPS`);
+
+  // Verify standardized serialized multi-slot quick savestate (F5/F9) round-trip
+  const stLen = Number(app.save_state(state));
+  assert(stLen > 0, `nus001 save_state returned ${stLen}`);
+  assert(Number(app.load_state(state, stLen)) === 1, 'nus001 load_state failed');
+
+  // Verify EEPROM / Save RAM cold-reload persistence across two independent WASM instances
+  const sPtr = Number(app.save_ram_ptr(state));
+  const marker = new Uint8Array([0x4E, 0x36, 0x34, 0x53]);
+  new Uint8Array(app.memory.buffer, sPtr, 4).set(marker);
+  assert(Number(app.load_save_ram(state, 131072)) === 1, 'nus001 load_save_ram write failed');
+  const persisted = new Uint8Array(app.memory.buffer, Number(app.save_ram_ptr(state)), 131072).slice();
+
+  const { app: app2, state: state2 } = await instantiatePage('nus001.html');
+  new Uint8Array(app2.memory.buffer, Number(app2.save_ram_ptr(state2)), 131072).set(persisted);
+  assert(Number(app2.load_save_ram(state2, 131072)) === 1, 'nus001 cold-reload load_save_ram failed');
+  const restored = new Uint8Array(app2.memory.buffer, Number(app2.save_ram_ptr(state2)), 4);
+  assert(restored[0] === 0x4E && restored[1] === 0x36 && restored[2] === 0x34 && restored[3] === 0x53, 'nus001 cold-reload save RAM mismatch');
+
+  console.log(`[PASS] site/nus001.html: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} l2=OK qs/ql=OK wgsl=${wgsl.length}B qs=${stLen}B save=OK ${(N * 1000 / elapsed).toFixed(1)} FPS`);
 }
 
 async function verifySimple(filename) {
