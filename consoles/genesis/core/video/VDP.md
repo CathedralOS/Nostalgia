@@ -159,7 +159,7 @@ and [acknowledgment](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/
 
 Enable Mode 5 and DMA in register 1. With register 23 bit 7 clear, a write
 command with CD5 set targets VRAM, CRAM or VSRAM. The [transfer](transfer.omg)
-reads aligned words from linear ROM or mirrored work RAM. Registers 21–23
+reads aligned words from mapped ROM or mirrored work RAM. Registers 21–23
 give the 23-bit word address. Incrementing only registers 21–22 wraps the
 source within its 128 KiB bank. Length zero means 65,536 words. Each word
 uses the ordinary data path, including lane swaps, palette masks and stride.

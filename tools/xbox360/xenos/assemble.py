@@ -1,4 +1,4 @@
-"""Assemble straight-line Xenos instructions and PM4 uploads for test guests."""
+"""Assemble Xenos instructions and PM4 uploads for test guests."""
 
 import struct
 
@@ -48,16 +48,30 @@ def assemble(clauses, *, pixel=False, parameters=1):
     control = [allocation | 2 << 41 | (0 if pixel else parameters - 1)]
     if not pixel:
         control.insert(0, allocation | 1 << 41)
-    slot = (len(control) + len(clauses) + 1) // 2
+    return control_stream(
+        [
+            *control,
+            *[(2 if index == len(clauses) - 1 else 1, clause) for index, clause in enumerate(clauses)],
+        ]
+    )
+
+
+def control_stream(instructions):
+    """Mix encoded control words with (EXEC opcode, clause) pairs."""
+    slot = (len(instructions) + 1) // 2
+    control = []
     body = []
-    for index, clause in enumerate(clauses):
+    for instruction in instructions:
+        if isinstance(instruction, int):
+            control.append(instruction)
+            continue
+        opcode, clause = instruction
         if not 1 <= len(clause) <= 6:
             raise ValueError("expected 1 to 6 instructions per clause")
         sequence = 0
         for step, (is_fetch, first, second, third) in enumerate(clause):
             sequence |= (is_fetch | (2 if step == 0 else 0)) << (2 * step)
             body.extend((first, second, third))
-        opcode = 2 if index == len(clauses) - 1 else 1
         control.append(opcode << 44 | 1 << 43 | sequence << 16 | len(clause) << 12 | slot)
         slot += len(clause)
     if len(control) % 2:
@@ -67,6 +81,25 @@ def assemble(clauses, *, pixel=False, parameters=1):
         packed = first | second << 48
         result.extend((packed >> shift) & 0xFFFFFFFF for shift in (0, 32, 64))
     return result + body
+
+
+def switch_pixel(shared, default, alternate, boolean):
+    """Call an alternate clause on true, then jump past the normal export."""
+    if not 0 <= boolean < 256:
+        raise ValueError("invalid boolean constant")
+    condition = 1 << 43 | 1 << 42 | boolean << 34
+    return control_stream(
+        [
+            12 << 44 | 2 << 41,
+            *[(1, clause) for clause in shared],
+            9 << 44 | condition | (len(shared) + 4),
+            11 << 44 | condition | (len(shared) + 6),
+            (2, [move("o0", default)]),
+            (1, [move("r7", alternate)]),
+            10 << 44 | 1 << 43,
+            (2, [move("o0", "r7")]),
+        ]
+    )
 
 
 def texture_address(column, row, pitch):

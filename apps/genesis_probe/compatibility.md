@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,528 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 46 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 48 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 2 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 10 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,532 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 49 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -182,6 +182,31 @@ approximate. Longer runs of Whac-a-Critter, Tom Clown and three Xin Qi
 Gai Wang Zi revisions stopped before field 1800 despite reaching the
 first million instructions.
 
+## Sega cartridge pages
+
+The [page registers](../../consoles/genesis/core/SRAM.md#rom-pages)
+preserved all 1,568 previous limit reports and the four regression
+games' pictures and counters at 6,000 fields. Two linear images had
+stopped on register initialization at `$A130F3`. Two 5 MiB images
+previously exceeded the loader limit. All four reached gameplay.
+
+* Super Street Fighter II (USA) and its Virtual Console release used
+  the [controller comparison](#controller-comparisons) above. At 1800
+  Ryu had moved to the right in both movement runs. At 2900 both had
+  scored points. Both idle runs still showed zero points for player one.
+* Beyond Oasis (USA) and its 1994-11-01 beta reached name entry with
+  the same Start sequence. Replace all input after field 1025 with
+  six-field presses of B at 1120, 1240 and 1360 and Start at 1180,
+  1300 and 1420. Release both pads for the control. For movement, hold
+  Up at 1850–1999, Left at 2000–2199, Up at 2200–2449 and Right from
+  2450 onward. Add B when `field % 37 < 6` starting at 1850.
+  At 2450 both controls stayed on the beach and both movement runs
+  reached village dialogue. Both moved on to the market by 3600.
+
+All four movement runs recorded FM, DAC and PSG activity. Check sound
+quality, later levels and Beyond Oasis save and reload before assigning
+full compatibility.
+
 ## Remaining groups
 
 Fourteen reads and five writes stop at `$400000`, just past the linear
@@ -189,5 +214,7 @@ window. Inspect the cartridge and expansion hardware before extending
 the mapping. Seven reads stop at `$A13000`. All six reads at
 `$A12001` are Sega CD firmware probes, tracked separately from games.
 The nine VDP control port stops include 128 KiB mode, interlace and
-register changes during an active fill. Ten ZIP payloads exceed the
-4 MiB window. One other ZIP contains an interleaved SMD image.
+register changes during an active fill. Of ten ZIP payloads over 4 MiB,
+seven still lack a supported board layout. Sonic All-Stars loads but
+stops on the HV counter at `$C00008`. One other ZIP contains an
+interleaved SMD image.
