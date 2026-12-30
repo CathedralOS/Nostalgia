@@ -2,6 +2,8 @@
 
 Start at [Studio](studio/main.omg) for interactive use or [headless](headless/build.omg) for the engine. The [user guide](../../docs/nes/README.md) covers controls and [verification](../../docs/nes/VERIFICATION.md) lists the checks.
 
+Use the [tiered runner](jit/README.md) to compare burst, cached 6502 and native execution.
+
 ## Studio
 
 - [main.omg](studio/main.omg) chooses [commands](studio/command.omg), [checks](studio/tests/check.omg) or the [desktop loop](studio/desktop.omg).

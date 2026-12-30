@@ -1,0 +1,264 @@
+// Optional frame driver. The instruction debugger and reference mode
+// retain console.step_image. The caller owns one Engine per cartridge.
+use console.omg;
+use board.omg;
+use clocking.omg;
+use audio/apu.omg;
+use video/idle.omg;
+use {silicon_mos}/cpu.omg;
+use {silicon_mos}/blocks/lifter.omg;
+use {silicon_mos}/blocks/cache.omg;
+use {silicon_mos}/blocks/execute.omg;
+
+public data Engine {
+    cache: |cache|::Cache;
+    pack: |cache|::Pack;
+    profiling: bool8;
+    loaded: bool8;
+    interpreted: u64;
+    compiled: u64;
+    calls: u64;
+}
+
+// Return zero without changing the packet on a miss. The binding must
+// implement the frozen pack selected by words[31].
+public trait Dispatch<Context> {
+    machine invoke(context: @mutable Context, words: @mutable [u64; 128]) -> u64
+        reaches none;
+}
+
+public Cached satisfies Dispatch<u64> {
+    machine invoke(context: @mutable u64, words: @mutable [u64; 128]) -> u64
+        reaches none {
+        0u64
+    }
+}
+
+// Only immutable code, zero-page RAM and stable interrupt lines are
+// observable in this interval. Bound the run before a DMC refill or
+// frame IRQ can change the CPU's view of the board.
+machine budget(registers: @|cpu|::Cpu, board: @|board|::Board, native: bool8) -> u64
+    reaches none {
+    let sound: @|board|::Audio = @board.s.sound;
+    let pin: bool8 = board.s.cart.irq || board.s.expansion.irq || sound.irq || sound.dmc_irq;
+    let limit: u64 = match native { true -> |idle|::deadline(board), false -> 255u64 };
+    let video: u64 = (limit -| board.burst_dot) / 3u64;
+    let until_irq: u64 = 29827u64 -| sound.frame;
+    let available: u64 = match (sound.mode & 192u64) == 0u64 && until_irq < video {
+        true -> until_irq, false -> video
+    };
+    transition {
+        board.burst_dot == 0u64 || available < 5u64 || registers.jammed || registers.vectoring
+            || board.s.nmi || board.s.edge || board.s.level || (board.s.p.status & 128u64) != 0u64
+            || board.s.irq_poll != pin || board.s.irq_pin != pin
+            || (pin && (!registers.irq_masked || (registers.p & 4u64) == 0u64))
+            || board.s.dma || sound.pending || sound.fetching || sound.startup != 0u64 || sound.shutdown != 0u64 -> 0u64,
+        sound.left == 0u64 -> available,
+        !sound.buffered || sound.bits == 0u64 -> 0u64,
+        sound.delay < available -> sound.delay,
+        _ -> available
+    }
+}
+
+machine cells(block: @|lifter|::Block, ram: @mutable [u8; 2048], words: @mutable [u64; 128], store: bool8, index: u64)
+    requires index <= 8u64
+    terminates by 8u64 - index
+    reaches none {
+    transition index < block.cell_count && index < 8u64 {
+        true -> {
+            let offset: u64 = match block.indexed { true -> words[12], false -> 0u64 };
+            let address: u64 = ((block.cells[index] as u64) +% offset) & 255u64;
+            match {
+                !store -> { words[4u64 + index] = ram[address] as u64; },
+                (block.writes & (1u64 <<% index)) != 0u64 -> { ram[address] = (words[4u64 + index] & 255u64) as u8; },
+                _ -> {}
+            };
+            cells(block, ram, words, store, index + 1u64)
+        },
+        false -> {}
+    }
+}
+
+machine apply(
+    registers: @mutable |cpu|::Cpu,
+    board: @mutable |board|::Board,
+    block: @|lifter|::Block,
+    words: @mutable [u64; 128],
+    trips: u64
+) {
+    let fall: bool8 = words[3] != 0u64;
+    let cycles: u64 = trips *% block.cycles -% match fall { true -> 1u64, false -> 0u64 };
+    match block.writes != 0u64 {
+        true -> cells(block, @mutable board.s.ram, words, true, 0u64),
+        false -> {}
+    };
+    registers.x = words[12] & 255u64;
+    registers.y = words[13] & 255u64;
+    registers.a = words[0] & 255u64;
+    registers.p = words[1] & 255u64;
+    registers.irq_masked = (registers.p & 4u64) != 0u64;
+    registers.short_branch = !fall && block.branch != 76u64;
+    registers.long_branch = false;
+    registers.pc = match fall { true -> block.fallthrough, false -> block.pc };
+    // Last bus access is the branch displacement on fallthrough, the
+    // dummy fetch on a taken branch or the high target byte on JMP.
+    let last: u64 = match fall {
+        true -> (block.pc -% block.fallthrough) & 255u64,
+        false -> block.latch
+    };
+    board.s.latch = last;
+    board.s.internal_data = last;
+    board.s.stalled = false;
+    board.s.prior_irq = board.s.irq_pin;
+    board.s.early_irq = board.s.irq_pin;
+    board.s.prior_nmi = false;
+    board.s.cycles = board.s.cycles +% cycles;
+    board.burst_dot = board.burst_dot +% cycles *% 3u64;
+    |apu|::span_base(board, cycles)
+}
+
+// Resolve code while the immutable cartridge window is borrowed. A
+// validated native hit can use the frozen block without re-decoding it.
+machine probe(engine: @mutable Engine, pc: u64, mapping: u64, code: @[u8]) -> u64
+    reaches none {
+    let native: u64 = match engine.loaded {
+        true -> |cache|::native_slot(@engine.pack, pc, mapping, code),
+        false -> 8u64
+    };
+    transition native < 8u64 {
+        true -> 256u64 + native,
+        false -> |cache|::lookup(@mutable engine.cache, pc, mapping, code)
+    }
+}
+
+machine try_block<Context, const Provider: Dispatch<Context>>(
+    image: @[u8],
+    registers: @mutable |cpu|::Cpu,
+    board: @mutable |board|::Board,
+    slot: u64,
+    engine: @mutable Engine,
+    context: @mutable Context,
+    steps: u64
+) -> u64
+    reaches none {
+    let block: @|lifter|::Block = match slot < 256u64 {
+        true -> @engine.cache.entries[slot].block,
+        false -> @engine.pack.blocks[slot & 7u64]
+    };
+    let cost: u64 = block.cycles;
+    transition cost == 0u64 {
+        true -> 0u64,
+        false -> {
+            let available: u64 = budget(registers, board, slot >= 256u64);
+            let width: u64 = block.body +| 1u64;
+            let trips: u64 = available / cost;
+            transition trips == 0u64 || trips *| width > steps {
+                true -> 0u64,
+                false -> {
+                    mutable words: [u64; 128];
+                    words[0] = registers.a;
+                    words[1] = registers.p;
+                    words[2] = trips;
+                    words[12] = registers.x;
+                    words[13] = registers.y;
+                    cells(block, @mutable board.s.ram, @mutable words, false, 0u64);
+                    words[31] = slot & 7u64;
+                    let native: u64 = match slot >= 256u64 {
+                        true -> Provider::invoke(context, @mutable words),
+                        false -> 0u64
+                    };
+                    let done: u64 = match native == 0u64 {
+                        true -> |execute|::run(block, @mutable words),
+                        false -> native
+                    };
+                    let ops: u64 = done *% width;
+                    match done > 0u64 && done <= trips {
+                        true -> {
+                            apply(registers, board, block, @mutable words, done);
+                            |idle|::advance(image, board);
+                            match engine.profiling && !engine.loaded && slot < 256u64 {
+                                true -> |cache|::record(@mutable engine.pack, @engine.cache.entries[slot], done),
+                                false -> {}
+                            };
+                            engine.calls = engine.calls +% 1u64;
+                            match native == 0u64 {
+                                true -> { engine.interpreted = engine.interpreted +% ops; },
+                                false -> { engine.compiled = engine.compiled +% ops; }
+                            };
+                            ops
+                        },
+                        false -> 0u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+machine run<Context, const Provider: Dispatch<Context>>(
+    image: @[u8],
+    registers: @mutable |cpu|::Cpu,
+    board: @mutable |board|::Board,
+    engine: @mutable Engine,
+    context: @mutable Context,
+    current: u64,
+    previous: u64,
+    left: u64
+)
+    terminates by left
+    reaches none {
+    match board.burst_dot == 0u64 {
+        true -> |clocking|::begin_visible(board),
+        false -> {}
+    };
+    let pc: u64 = registers.pc;
+    // Every supported block ends at its own head. Probe only backward
+    // edges (or a repeated head), never each straight-line instruction.
+    let count: u64 = match board.burst_dot > 0u64 && pc <= previous && pc >= 32768u64 && pc <= 65535u64 {
+        true -> {
+            let bank: u64 = board.s.cart.prg[(pc >>% 13u64) & 3u64];
+            let mask: u64 = board.s.cart.prg_mask;
+            let start: u64 = ((bank <<% 13u64) | (pc & 8191u64)) & mask;
+            let end: u64 = (start | 8191u64) +% 1u64;
+            match (mask & 8191u64) == 8191u64 && (mask & (mask +% 1u64)) == 0u64
+                && start < end && end <= 2097152u64 && (end <= image.length || image.length == 0u64) {
+                true -> {
+                    let slot: u64 = match end <= image.length {
+                        true -> probe(engine, pc, start, @image[start..end]),
+                        false -> probe(engine, pc, start, @board.rom[start..end])
+                    };
+                    try_block::<Context, Provider>(image, registers, board, slot, engine, context, left)
+                },
+                false -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    let used: u64 = match count == 0u64 {
+        true -> {
+            |console|::step_image(image, registers, board);
+            1u64
+        },
+        false -> count
+    };
+    transition used > 0u64 && used < left && board.s.p.frames == current {
+        true -> run::<Context, Provider>(image, registers, board, engine, context, current, pc, left - used),
+        false -> {}
+    }
+}
+
+public machine frame<Context, const Provider: Dispatch<Context>>(
+    image: @[u8],
+    registers: @mutable |cpu|::Cpu,
+    board: @mutable |board|::Board,
+    buttons: u64,
+    engine: @mutable Engine,
+    context: @mutable Context
+)
+    reaches none {
+    |console|::begin_frame_image(image, registers, board, buttons);
+    board.group_fetches = board.discard_picture;
+    run::<Context, Provider>(image, registers, board, engine, context, board.s.p.frames, 65535u64, 33248u64);
+    |console|::finish_frame(image, board);
+    board.group_fetches = false;
+}
