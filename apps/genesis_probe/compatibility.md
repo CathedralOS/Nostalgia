@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,553 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 33 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 39 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,601 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 14 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -391,13 +391,238 @@ input. All fields are counted from power.
   Right and periodic B from 3000 gave the same result at 6000.
   Input response is unverified.
 
+## Video mode and FM replays
+
+All 1,593 previous instruction-limit reports matched. Ten more distinct
+images reached the limit, leaving 100 early stops on 96 unique payloads.
+The earlier stops clustered around four hardware behaviors.
+
+* Both Swamp Thing prototypes and both Tanglewood images selected
+  [extended VRAM addressing](../../consoles/genesis/core/video/VDP.md#extended-vram-addressing).
+* Both Ultracore images and Zoop wrote a register while a fill was
+  running. The write interrupted the fill after the bytes already transferred.
+* Fix It Felix Jr. and James 'Buster' Douglas Knockout Boxing selected
+  [single-density interlace](../../consoles/genesis/core/video/VDP.md#single-density-interlace).
+  Fix It Felix Jr. then cleared the VDP test register using a read-modify-write.
+* Swamp Thing next stopped at the same [YM2612](../../consoles/genesis/core/audio/YM2612.md)
+  write as Bimini Run. They wrote zero to the unused bank 1 slot `$1A8`.
+
+All ten images completed the [two 1800-field runs](#controller-comparisons).
+Each had at least one active sound source and no unmapped Z80 transfers.
+Sonic, Ristar, Shinobi III and Gunstar Heroes matched their previous
+6000-field frames and sound reports.
+
+For longer pairs retain the original Start pulses through 1025, leave
+P2 released and use the following inputs from power. Both runs use the
+same menu presses. Only the movement run adds the indicated gameplay
+buttons. Periodic B means `field % 37 < 6` and periodic C means
+`field % 83 < 6`.
+
+* At 2700 compare Zoop, boxing and the Extras copy of Ultracore. For
+  Zoop press Start at 1200 for six fields. For boxing press C for six
+  fields every 90 from 1200 through 1920. Ultracore needs no extra
+  presses. From 2000 alternate Right when `field % 360 < 180` and Left
+  otherwise, plus periodic B and C. Player scores were 200, 3,120 and
+  100 respectively versus zero with released controls.
+* At 3600 compare the USA prototype of Swamp Thing and Bimini Run.
+  From 2000 hold Right, then Left from 2700. Add periodic B in both
+  games, periodic C for Swamp Thing and held C for Bimini Run.
+  Swamp Thing reached a cave with 350 points versus a high-score table
+  with zero. Bimini Run showed the same mission failure in both.
+  The boat had turned in the original 1800 comparison.
+* At 4800 compare Fix It Felix Jr. and both Tanglewood images, using
+  the same C presses as boxing. From 3750 hold Right when
+  `field % 360 < 260` and Up otherwise, plus periodic B and C.
+  The Tanglewood character woke on the platform in the root copy
+  and reached a wall in the Extras copy. Both controls showed sleep.
+  Fix It Felix Jr. scrolled to the right edge of the building.
+  Window repair remains unverified.
+
+These comparisons demonstrate early interaction. Longer progression,
+audio fidelity, save retention and accessory checks are still open.
+
+## Cartridge register replays
+
+[Cartridge registers](../../consoles/genesis/core/SRAM.md#expansion-registers)
+cleared 16 read faults and four write faults at `$400000` or `$400004`.
+All other reports matched, including 1,603 previous instruction-limit
+results. The 20 files contain 18 distinct payloads. The Revenge of Fu
+Manchu and Ling Huan Daoshi are identical, as are the two Thunderbolt II
+images. This leaves 80 early stops across 78 payloads.
+
+Each of the 18 completed the [1800-field pair](#controller-comparisons)
+with FM activity. Five had Z80 writes rejected at `$4001`. The first
+rejected write targeted YM register `$14D` in Chao Ji Mahjong Club,
+`$182` in Zhan Qi Chinese Battle Chess, and `$18E` in Chao Ji Poker,
+Feng Shen Ying Jie Chuan and Shui Hu Zhuan. The four anchor games
+matched their previous 6000-field pictures and sound reports.
+
+For the longer pairs, start again from power with the original Start
+presses through field 1025. Keep P2 released. Apply any extra menu
+presses to both runs. Starting at field 2000 on the movement run only,
+hold Right when `field % 360 < 230` and Left otherwise. Add B when
+`field % 37 < 6` and C when `field % 83 < 6`.
+
+| Field | Extra presses | Observations against released controls |
+| ---: | --- | --- |
+| 2400 | Start at 1200 for six fields | Lion King II scrolled to a second animal. In The Revenge of Fu Manchu the player moved past the bench. |
+| 2400 | A for six fields every 90 from 1200 through 1920 | Shui Hu Zhuan left dialogue and the character moved toward the door. Zhan Qi stayed on the chessboard. |
+| 2700 | Start at 1200 for six fields | Both games resumed from pause. Thunderbolt II scored 400 versus zero. Super Bubble Bobble had three lives versus two. |
+| 2700 | None | Squirrel King reached an indoor area. Tiny Toon Adventures 3 moved right from the left edge. San Guo Yan Yi changed combat positions without scoring. |
+| 2700 | C for six fields every 90 from 1200 through 1920 | Chao Ji Poker dealt a hand and the raised cards changed. Wu Kong Wai Zhuan advanced a scene. Feng Shen Ying Jie Chuan showed the map in both runs. |
+
+The other 1800-field observations were a portrait in 16 Zhang Mahjong II,
+tile tables in Chao Ji Mahjong Club and Ma Jiang Qing Ren, a card selector
+in Du Shen Zhi Meng Huan Poker, a portrait selector in Feng Kuang Tao Hua
+Yuan and a prompt in Hei Tao 2. Menu response, dialogue and a changed
+picture alone do not establish playable rounds. Longer play, expected
+audio and save behavior remain open.
+
+## Shared FM address latch
+
+The [YM2612 data ports](../../consoles/genesis/core/audio/YM2612.md)
+now both use the last nine-bit address. Repeating both 1800-field runs
+for the five cartridges above eliminated all 140 rejected writes.
+Repeat the 2700-field pair for Chao Ji Poker, Feng Shen Ying Jie Chuan,
+Shui Hu Zhuan and Zhan Qi, and the 2400-field pair for the last two.
+Across all 22 runs, the Z80 logged zero unmapped transfers. Each run
+gained exactly as many accepted FM writes as it had previously rejected,
+183 in total. All final frames matched.
+The full 1,703-file scan matched every first-million report from the
+cartridge register run.
+
+FM activity changed in Chao Ji Mahjong Club and Zhan Qi. This verifies
+that the writes reached the synth. Audio fidelity still needs a reference
+comparison. Sonic, Ristar, Shinobi III and Gunstar Heroes retained their
+previous 6000-field frames and sound reports.
+
+## Cartridge /TIME and sound bus replays
+
+The [cartridge select](../../consoles/genesis/core/SRAM.md#cartridge-time-select)
+cleared 12 stops on the `$A130xx` page. Two more images read the upper
+cartridge pages at `$488880`. All 14 distinct payloads reached the limit.
+All 1,623 previous passes still reached it. There are now 66 early stops
+on 64 distinct payloads. Neither this count nor a frame difference
+establishes full playability.
+
+The Street Fighter II collection kept polling `$A11100`. The grant is on
+D8, but the loop also samples D0. With the [other bits floating](../../consoles/genesis/PROVENANCE.md#sound-bus)
+the menu completes. After this bus change, nine reports changed relative
+to the mapper-only build. All nine remained at the instruction limit.
+They include this collection, both Game Genie revisions, both copies
+each of Star Control and Super Off Road, ToeJam & Earl and the Indy Heat
+prototype. On the released branch of the [1800-field pair](#controller-comparisons)
+Indy Heat and Super Off Road went from black frames with no active
+sound source to the pit menu and name entry with FM activity.
+The other four distinct images with changed scan reports matched their
+previous released frames. The four 6000-field anchor frames and sound
+reports still match. The 84 replays of the cartridge group had no
+unmapped Z80 transfers, including the NTSC region warning.
+
+### Selecting games in the collections
+
+* The first Arcade Legends collection starts on Sonic. With the original
+  Start pulses through 1025, run to 3300. From 1950 on the movement
+  branch only, hold Right when `field % 480 < 415` and Left
+  otherwise, plus B when `field % 37 < 6` and C when
+  `field % 67 < 6`. Sonic scored 200 and collected 16 rings
+  versus zero of each.
+* To check the five other first-collection banks, use Start every 90
+  fields from 390 through 1110. Press Right at 300 for the right column,
+  Down at 330 for the second or third row and Down again at 360 for the
+  third. All pulses last six fields. From 1600 on the movement branch
+  hold Right, B when `field % 37 < 6` and C when `field % 73 < 6`.
+  At 2600 Golden Axe advanced past dialogue, Mean Bean Machine entered
+  a round and Flicky changed the score. Altered Beast and Kid Chameleon
+  needed another Start at 1200. At 3200 Altered Beast scored 1,400
+  versus zero. Kid Chameleon was still on a stage card in both runs.
+* The Street Fighter II collection is labeled World. The selected game
+  shows a region warning on export NTSC. Use export PAL. From power,
+  use the original Start pulses and press C for six fields every 40 from
+  750 through 1270. From 1400 on the movement branch, hold Right when
+  `field % 300 < 230` and Left otherwise. Add B when
+  `field % 23 < 6` and C when `field % 47 < 6`.
+  At 2650 the fighters' positions and health bars differed.
+* To select Ghouls'n Ghosts on that collection, replace the menu inputs
+  with Down at 270 and Start at 320, 750, 930 and 1150, each for six
+  fields. Keep the same movement sequence from 1400. At 2320 the score
+  was 200 versus zero. At 2700 it was 500 on the movement branch.
+
+### Other cartridge boards
+
+Use the Sonic 3300-field pair above. For both Pocket Monsters revisions
+also press Start for six fields at 1200 to resume from pause.
+
+| Images | Observation |
+| --- | --- |
+| Pocket Monsters and Alt 1 | Both scrolled past the tree and changed the item count. |
+| A Bug's Life | The player moved from the ledge and the score changed. |
+| Super Mario 2 | The movement branch earned a coin and points. |
+| Dragon Ball Final Bout (two images) | Both reached combat with different health and round progress. |
+| King of Fighters '98, '99 and 2000 | Attack poses, positions or health changed during combat. |
+| Yi Men Ying Lie | The score reached 100 versus zero. |
+| Rockman X3 | The branches diverged between gameplay and title. Confirm actual player control separately. |
+| Super Mario Bros. | Both stayed at the crate. Add Start for six fields at 1200. Instead of moving at 1950, hold Right from 2500 with B when `field % 53 < 6` and C when `field % 87 < 10`. This scrolled past the crate by 3600. |
+
+Longer progression, audio fidelity and required peripherals remain open.
+
+### Racing menus and bus grant
+
+Use the standard Start presses through 1025. Each additional press below
+lasts six fields. In both games press B at 1300, 1370 and 1440.
+
+* For the Indy Heat prototype press B at 1550, C at 1700, Up at 1840,
+  Left at 1950 and 2060, Down at 2200, B at 2350, A at 2640 and Start
+  at 2870. The race appeared by 3200. From 3430 on the movement run
+  hold A and C and add Right when `field % 200 < 50`. At 4300 the car
+  had moved away from the start.
+* For Super Off Road press Right at 1510 and 1580, Down every 70 from
+  1650 through 2000, Right at 2120 and 2190, then Down at 2260.
+  Press B at 2370, 2640, 2870 and 3100, Start at 3380, A at 3640,
+  C at 3900 and Start at 4160, 4640 and 5020. The speed shop appeared
+  with $10,000 available. Adding Right at 5260, Down at 5340 and 5420
+  and B at 5540 and 5780 left $8,000 at 6000. Driving is unverified.
+
+## LK3 cartridge replays
+
+The [bank and register decoder](../../consoles/genesis/core/SRAM.md#lk3-cartridge-boards)
+cleared six early writes. All other 1,697 reports matched the previous
+scan. Of 60 remaining early stops, 58 are unique payloads. The four
+anchor runs at 6,000 fields retained the same pictures and sound counters.
+
+Run the controller comparison above through field 1800. Six games
+were paused on both runs. For the longer pairs add a six-field Start
+pulse at 1200 on both tapes for those six (all except the two fighters
+and Pokémon Stadium). From 1350 onward leave P1 released on the control.
+On the other tape hold Right when `field % 480 < 415`, otherwise Left.
+Add B when `field % 37 < 6` and C when `field % 67 < 6`. All nine
+pairs differed at both 2400 and 4200.
+
+| Cartridge | Observations and follow-up controls |
+| --- | --- |
+| Lion King 3 | Five pickups and a different area by 2400. The control stayed at the start. |
+| Pocket Monsters 2 | The stage scrolled and the pickup counter reached four by 4200. |
+| Soul Edge VS Samurai Spirits | Still in round one at 2400 while the control reached round two. At 4200 the control showed Continue and the movement run showed a knockout. |
+| Top Fighter 2000 MK VIII | Different attacks and health bars at 2400. At 4200 the clocks read 50 and 91. |
+| Gunfight 3 in 1 | Aim moved. With only A when `field % 14 < 6`, ammunition fell to two at 2400 and stage two appeared by 4200. Check hits and the other two games separately. |
+| Mulan | Right with B when `field % 26 < 6` reached the waterfall with four pickups at 2400. |
+| Super Donkey Kong 99 and Super King Kong 99 | Right with C when `field % 75 < 6` scrolled to the barrel by 2400 and reached Continue by 4200. |
+| Pokémon Stadium | The longer pair changed menu selection. The sequence below advanced combat. |
+
+Follow-up controls replace movement from 1350. For Pokémon Stadium
+start at 1350 and repeat Down, B, B, C, Right, A, B, Up, C, B,
+pressing each for six fields every 45 fields. P1 alone and both pads
+together each reduced the first fighter's health from 150 to 88 by 3000.
+All 66 runs had FM and DAC activity with no unmapped Z80 accesses.
+Sound fidelity, later stages and complete peripheral support remain open.
+
 ## Remaining groups
 
-Fourteen reads and five writes stop at `$400000`, just past the linear
-window. Inspect the cartridge and expansion hardware before extending
-the mapping. Seven reads stop at `$A13000`. All six reads at
+Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
+require separate verification. Both copies of Star Odyssey read `$A13001`
+on a different board. Three NBA Action '95 images read `$6C6261`.
+Caesars Palace and Ex-Mutants stop on memory TAS. All six reads at
 `$A12001` are Sega CD firmware probes, tracked separately from games.
-The nine VDP control port stops include 128 KiB mode, interlace and
-register changes during an active fill. Of ten ZIP payloads over 4 MiB,
+Of ten ZIP payloads over 4 MiB,
 seven still lack a supported board layout. One other ZIP contains an
 interleaved SMD image.

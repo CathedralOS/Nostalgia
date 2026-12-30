@@ -1,0 +1,864 @@
+// Game Boy Advance CLI Zero-Unsafe `Provider<ArmTier2BlockProvider>` Exporter
+// (`apps/cli/runners/gba/tier2.omg`).
+//
+// Profiles hot ROM/IWRAM block PCs during `nostalgia_cli run ... --tier2 [--tier2-out <dir>]`
+// using `{silicon_execution}/profiler.omg::HotBlockProfiler<512>`, filters & probes top
+// liftable Thumb16/ARM32 ROM blocks, and emits a standalone, strictly freestanding
+// (`reaches none`, zero `Unsafe`, zero `ForeignCodeExecution`) `Build::export_provider`
+// Omega component package (`pack.omg`, `build.omg`) ready to link or compile via `--emit-psi`.
+
+use {nostalgia_console_gba}/console.omg as gba;
+use {nostalgia_gba_core}/bus/interrupts.omg as gba_irq;
+use {nostalgia_gba_core}/console.omg as gba_core;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {silicon_arm}/lifter.omg as arm_lifter;
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_arm}/tier2_mem_emitter.omg as arm_t2_mem;
+use {silicon_arm}/tier2_mem_preamble.omg as arm_t2_preamble;
+use {silicon_core}/fault.omg as silicon_fault;
+use {silicon_execution}/profiler.omg;
+use {silicon_execution}/source_writer.omg as writer;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use cli.omg;
+
+public const GBA_TIER2_MAX_PROFILE_FRAMES: u64 = 30u64;
+
+const GBA_TIER2_EMIT_CAPACITY: u64 = 2_097_152u64;
+const GBA_TIER2_PROBE_CAPACITY: u64 = 65_536u64;
+const GBA_TIER2_BODY_BUDGET: u64 = 1_500_000u64;
+const MAX_PROFILE_STEPS_PER_FRAME: u64 = 300_000u64;
+
+data ProfileCursor [copy] {
+    has_prev: bool8;
+    prev_pc: u32;
+    prev_thumb: bool8;
+    expected_next_pc: u32;
+    step_ok: bool8;
+}
+
+machine ensure_dir(
+    dir_path: @[u8]
+) -> bool8
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let valid_path: bool8 = (dir_path.length > 0u64) && |byte_obs|::no_nul(dir_path);
+    transition valid_path {
+        false -> false,
+        true -> blocks? do_mkdir(dir_path)
+    }
+
+    machine do_mkdir(
+        clean_path: @[u8]
+    ) -> bool8
+        requires |byte_obs|::no_nul(clean_path)
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let fs_path: @[u8] in |fs_paths|::Path = clean_path as + |fs_paths|::Path;
+        let create_res: |fs|::UnitResult = blocks? |fs|::Filesystem::create_dir_all(fs_path);
+        transition create_res {
+            |fs|::UnitResult::Ok -> true,
+            _ -> false
+        }
+    }
+}
+
+machine join_file_path(
+    dir_path: @[u8],
+    file_name: @[u8],
+    out_path: @mutable [u8]
+) -> u64
+    ensures result <= out_path.length
+    reaches none
+{
+    let cursor_dir: u64 = |writer|::append_bytes(out_path, 0u64, dir_path);
+    let cursor_sep: u64 = |writer|::append_bytes(out_path, cursor_dir, @"/" [..]);
+    |writer|::append_bytes(out_path, cursor_sep, file_name)
+}
+
+// ---------------------------------------------------------------------------
+// Substring Verification Helpers for Candidate Block Probing (>= 2 Ops)
+// ---------------------------------------------------------------------------
+
+machine slice_matches_at(
+    haystack: @[u8],
+    offset: u64,
+    needle: @[u8]
+) -> bool8
+    reaches none
+{
+    transition (offset <= haystack.length) && (needle.length <= haystack.length - offset) {
+        false -> false,
+        true -> check_loop(haystack, offset, needle, 0u64)
+    }
+
+    machine check_loop(
+        haystack: @[u8],
+        offset: u64,
+        needle: @[u8],
+        byte_index: u64
+    ) -> bool8
+        requires offset <= haystack.length && needle.length <= haystack.length - offset && byte_index <= needle.length
+        terminates by needle.length - byte_index
+        reaches none
+    {
+        transition byte_index < needle.length {
+            false -> true,
+            true -> check_char(haystack, offset, needle, byte_index)
+        }
+    }
+
+    machine check_char(
+        haystack: @[u8],
+        offset: u64,
+        needle: @[u8],
+        byte_index: u64
+    ) -> bool8
+        requires offset <= haystack.length && needle.length <= haystack.length - offset && byte_index < needle.length
+        terminates by needle.length - byte_index
+        reaches none
+    {
+        transition haystack[offset + byte_index] == needle[byte_index] {
+            false -> false,
+            true -> check_loop(haystack, offset, needle, byte_index + 1u64)
+        }
+    }
+}
+
+machine contains_bytes(
+    haystack: @[u8],
+    needle: @[u8]
+) -> bool8
+    reaches none
+{
+    transition (needle.length == 0u64) || (haystack.length < needle.length) {
+        true -> needle.length == 0u64,
+        false -> scan_pos(haystack, needle, 0u64, (haystack.length - needle.length) + 1u64)
+    }
+
+    machine scan_pos(
+        haystack: @[u8],
+        needle: @[u8],
+        pos: u64,
+        end_pos: u64
+    ) -> bool8
+        requires pos <= end_pos && end_pos <= haystack.length
+        terminates by end_pos - pos
+        reaches none
+    {
+        transition pos < end_pos {
+            false -> false,
+            true -> test_pos(haystack, needle, pos, end_pos)
+        }
+    }
+
+    machine test_pos(
+        haystack: @[u8],
+        needle: @[u8],
+        pos: u64,
+        end_pos: u64
+    ) -> bool8
+        requires pos < end_pos && end_pos <= haystack.length
+        terminates by end_pos - pos
+        reaches none
+    {
+        let matched: bool8 = slice_matches_at(haystack, pos, needle);
+        transition matched {
+            true -> true,
+            false -> scan_pos(haystack, needle, pos + 1u64, end_pos)
+        }
+    }
+}
+
+machine probed_body_has_at_least_two_ops(
+    body: @[u8]
+) -> bool8
+    reaches none
+{
+    let has_step1: bool8 = contains_bytes(body, @"machine step_1(" [..]);
+    let has_acc1_and_cur1: bool8 = contains_bytes(body, @"acc_ops +% 1u64" [..]) && contains_bytes(body, @"cur_ops +% 1u64" [..]);
+    let has_acc_ge2: bool8 = scan_acc_ops_ge2(body, 0u64);
+    has_step1 || has_acc1_and_cur1 || has_acc_ge2
+
+    machine scan_acc_ops_ge2(
+        body: @[u8],
+        pos: u64
+    ) -> bool8
+        requires pos <= body.length
+        terminates by body.length - pos
+        reaches none
+    {
+        transition (body.length < 13u64) || (pos > body.length - 13u64) {
+            true -> false,
+            false -> check_acc_at(body, pos)
+        }
+    }
+
+    machine check_acc_at(
+        body: @[u8],
+        pos: u64
+    ) -> bool8
+        requires body.length >= 13u64 && pos <= body.length - 13u64
+        terminates by body.length - pos
+        reaches none
+    {
+        let prefix_hit: bool8 = slice_matches_at(body, pos, @"acc_ops +% " [..]);
+        let digit0: u8 = body[pos + 11u64];
+        let digit1: u8 = body[pos + 12u64];
+        let ge2: bool8 = prefix_hit && (((digit0 >= 50u8) && (digit0 <= 57u8)) || ((digit0 == 49u8) && (digit1 >= 48u8) && (digit1 <= 57u8)));
+        transition ge2 {
+            true -> true,
+            false -> scan_acc_ops_ge2(body, pos + 1u64)
+        }
+    }
+}
+
+machine probed_body_has_valid_step_targets(
+    body: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_calls(body, 0u64)
+
+    machine is_ascii_digit(
+        ch: u8
+    ) -> bool8
+        reaches none
+    {
+        (ch >= 48u8) && (ch <= 57u8)
+    }
+
+    machine has_step_def_1(
+        body: @[u8],
+        digit0: u8
+    ) -> bool8
+        reaches none
+    {
+        let pattern: [u8; 15] = [
+            109u8,
+            97u8,
+            99u8,
+            104u8,
+            105u8,
+            110u8,
+            101u8,
+            32u8,
+            115u8,
+            116u8,
+            101u8,
+            112u8,
+            95u8,
+            digit0,
+            40u8
+        ];
+        contains_bytes(body, @pattern[..])
+    }
+
+    machine has_step_def_2(
+        body: @[u8],
+        digit0: u8,
+        digit1: u8
+    ) -> bool8
+        reaches none
+    {
+        let pattern: [u8; 16] = [
+            109u8,
+            97u8,
+            99u8,
+            104u8,
+            105u8,
+            110u8,
+            101u8,
+            32u8,
+            115u8,
+            116u8,
+            101u8,
+            112u8,
+            95u8,
+            digit0,
+            digit1,
+            40u8
+        ];
+        contains_bytes(body, @pattern[..])
+    }
+
+    machine scan_calls(
+        body: @[u8],
+        pos: u64
+    ) -> bool8
+        requires pos <= body.length
+        terminates by body.length - pos
+        reaches none
+    {
+        transition (body.length < 8u64) || (pos > body.length - 8u64) {
+            true -> true,
+            false -> inspect_pos(body, pos)
+        }
+    }
+
+    machine inspect_pos(
+        body: @[u8],
+        pos: u64
+    ) -> bool8
+        requires body.length >= 8u64 && pos <= body.length - 8u64
+        terminates by body.length - pos
+        reaches none
+    {
+        let is_step_tok: bool8 = slice_matches_at(body, pos, @"step_" [..]);
+        let is_decl: bool8 = (pos >= 8u64) && slice_matches_at(body, pos - 8u64, @"machine " [..]);
+        let ch5: u8 = body[pos + 5u64];
+        let ch6: u8 = body[pos + 6u64];
+        let ch7: u8 = body[pos + 7u64];
+        let call_1: bool8 = is_step_tok && (!is_decl) && is_ascii_digit(ch5) && (ch6 == 40u8);
+        let call_2: bool8 = is_step_tok && (!is_decl) && is_ascii_digit(ch5) && is_ascii_digit(ch6) && (ch7 == 40u8);
+        let target_ok: bool8 = match {
+            call_1 -> has_step_def_1(body, ch5),
+            call_2 -> has_step_def_2(body, ch5, ch6),
+            _ -> true
+        };
+        transition target_ok {
+            false -> false,
+            true -> scan_calls(body, pos + 1u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame-Stepping Hot-Block Profiler (`HotBlockProfiler<512>`)
+// ---------------------------------------------------------------------------
+
+machine profile_one_frame<'mem>(
+    console: @mutable |gba|::GbaConsole<'mem>,
+    hot_profiler: @mutable |profiler|::HotBlockProfiler<512>,
+    target_cycles: u64,
+    cursor: ProfileCursor,
+    remaining_steps: u64
+) -> ProfileCursor
+    terminates by remaining_steps
+    reaches none
+{
+    transition (remaining_steps == 0u64) || (!cursor.step_ok) || (console.core.cpu.total_cycles >= target_cycles) {
+        true -> cursor,
+        false -> step_inst(console, hot_profiler, target_cycles, cursor, remaining_steps)
+    }
+
+    machine step_inst(
+        console: @mutable |gba|::GbaConsole<'mem>,
+        hot_profiler: @mutable |profiler|::HotBlockProfiler<512>,
+        target_cycles: u64,
+        cursor: ProfileCursor,
+        remaining_steps: u64
+    ) -> ProfileCursor
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let halted: bool8 = |gba_irq|::is_halted_or_stopped(@console.core.board.interrupts);
+        let next_cursor: ProfileCursor = match halted {
+            true -> cursor,
+            false -> record_active_pc(@$console, hot_profiler, cursor)
+        };
+        let disp: |silicon_fault|::StepDisposition = |gba_core|::step_gba_instruction(@mutable console.core);
+        let step_ok: bool8 = disp in |silicon_fault|::StepDisposition::Completed;
+        let updated: ProfileCursor = ProfileCursor {
+            has_prev: next_cursor.has_prev,
+            prev_pc: next_cursor.prev_pc,
+            prev_thumb: next_cursor.prev_thumb,
+            expected_next_pc: next_cursor.expected_next_pc,
+            step_ok: step_ok
+        };
+        profile_one_frame(console, hot_profiler, target_cycles, updated, remaining_steps - 1u64)
+    }
+
+    machine record_active_pc(
+        console: @|gba|::GbaConsole<'mem>,
+        hot_profiler: @mutable |profiler|::HotBlockProfiler<512>,
+        cursor: ProfileCursor
+    ) -> ProfileCursor
+        reaches none
+    {
+        let cur_thumb: bool8 = |arm_regs|::is_thumb_mode(console.core.cpu.cpsr);
+        let raw_pc: u32 = console.core.cpu.gpr[15u64];
+        let norm_pc: u32 = match cur_thumb {
+            true -> raw_pc & 0xFFFF_FFFEu32,
+            false -> raw_pc & 0xFFFF_FFFCu32
+        };
+        let is_block_entry: bool8 = (!cursor.has_prev) || (norm_pc != cursor.expected_next_pc) || (cur_thumb != cursor.prev_thumb);
+        let region: u32 = norm_pc >> 24u32;
+        let trackable: bool8 = ((region >= 0x08u32) && (region <= 0x0Du32)) || (region == 0x03u32);
+        match is_block_entry && trackable {
+            true -> {
+                let isa_mode: u8 = match cur_thumb {
+                    true -> 1u8,
+                    false -> 0u8
+                };
+                let same_region: bool8 = cursor.has_prev && ((cursor.prev_pc >> 24u32) == region);
+                let is_back: bool8 = same_region && |profiler|::is_backward_branch_target(cursor.prev_pc, norm_pc);
+                |profiler|::record_block_hit::<512u64>(hot_profiler, norm_pc, isa_mode, is_back);
+            },
+            false -> {}
+        };
+        let inst_stride: u32 = match cur_thumb {
+            true -> 2u32,
+            false -> 4u32
+        };
+        ProfileCursor {
+            has_prev: true,
+            prev_pc: norm_pc,
+            prev_thumb: cur_thumb,
+            expected_next_pc: norm_pc +% inst_stride,
+            step_ok: cursor.step_ok
+        }
+    }
+}
+
+public machine run_profiled_gba_frames<'mem>(
+    console: @mutable |gba|::GbaConsole<'mem>,
+    hot_profiler: @mutable |profiler|::HotBlockProfiler<512>,
+    frame_count: u64
+) -> u64
+    reaches none
+{
+    let cycles_before: u64 = console.core.cpu.total_cycles;
+    let init_cursor: ProfileCursor = ProfileCursor {
+        has_prev: false,
+        prev_pc: 0u32,
+        prev_thumb: false,
+        expected_next_pc: 0u32,
+        step_ok: true
+    };
+    _ = step_profile_frames(console, hot_profiler, init_cursor, frame_count);
+    console.frame_index = console.core.board.ppu.frame_count;
+    let cycles_after: u64 = console.core.cpu.total_cycles;
+    transition cycles_after >= cycles_before {
+        true -> cycles_after - cycles_before,
+        false -> 0u64
+    }
+
+    machine step_profile_frames(
+        console: @mutable |gba|::GbaConsole<'mem>,
+        hot_profiler: @mutable |profiler|::HotBlockProfiler<512>,
+        cursor: ProfileCursor,
+        remaining_frames: u64
+    ) -> ProfileCursor
+        terminates by remaining_frames
+        reaches none
+    {
+        transition (remaining_frames == 0u64) || (!cursor.step_ok) {
+            true -> cursor,
+            false -> step_next(console, hot_profiler, cursor, remaining_frames)
+        }
+    }
+
+    machine step_next(
+        console: @mutable |gba|::GbaConsole<'mem>,
+        hot_profiler: @mutable |profiler|::HotBlockProfiler<512>,
+        cursor: ProfileCursor,
+        remaining_frames: u64
+    ) -> ProfileCursor
+        requires remaining_frames > 0u64
+        terminates by remaining_frames
+        reaches none
+    {
+        let target_cycles: u64 = console.core.cpu.total_cycles +% |gba|::GBA_CYCLES_PER_FRAME;
+        let next_cursor: ProfileCursor = profile_one_frame(console, hot_profiler, target_cycles, cursor, MAX_PROFILE_STEPS_PER_FRAME);
+        step_profile_frames(console, hot_profiler, next_cursor, remaining_frames - 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Candidate Filtering & Zero-Unsafe `ArmTier2BlockProvider` Package Emitter
+// ---------------------------------------------------------------------------
+
+machine desc_already_selected(
+    selected: @[|arm_t2_mem|::ArmTier2BlockDesc],
+    selected_count: u64,
+    entry_pc: u32,
+    is_thumb: bool8
+) -> bool8
+    requires selected_count <= selected.length
+    reaches none
+{
+    scan_dup(selected, selected_count, entry_pc, is_thumb, 0u64)
+
+    machine scan_dup(
+        selected: @[|arm_t2_mem|::ArmTier2BlockDesc],
+        selected_count: u64,
+        entry_pc: u32,
+        is_thumb: bool8,
+        slot_index: u64
+    ) -> bool8
+        requires selected_count <= selected.length && slot_index <= selected_count
+        terminates by selected_count - slot_index
+        reaches none
+    {
+        transition slot_index < selected_count {
+            false -> false,
+            true -> check_one(selected, selected_count, entry_pc, is_thumb, slot_index)
+        }
+    }
+
+    machine check_one(
+        selected: @[|arm_t2_mem|::ArmTier2BlockDesc],
+        selected_count: u64,
+        entry_pc: u32,
+        is_thumb: bool8,
+        slot_index: u64
+    ) -> bool8
+        requires selected_count <= selected.length && slot_index < selected_count
+        terminates by selected_count - slot_index
+        reaches none
+    {
+        let existing: |arm_t2_mem|::ArmTier2BlockDesc = selected[slot_index];
+        transition (existing.entry_pc == entry_pc) && (existing.is_thumb == is_thumb) {
+            true -> true,
+            false -> scan_dup(selected, selected_count, entry_pc, is_thumb, slot_index + 1u64)
+        }
+    }
+}
+
+machine select_liftable_rom_blocks(
+    candidates: @[|profiler|::HotProfileEntry],
+    candidate_count: u64,
+    rom_bytes: @[u8],
+    probe_buf: @mutable [u8],
+    preamble_len: u64,
+    selected: @mutable [|arm_t2_mem|::ArmTier2BlockDesc]
+) -> u64
+    requires candidate_count <= candidates.length && preamble_len <= probe_buf.length
+    ensures result <= selected.length
+    reaches none
+{
+    let max_selected: u64 = selected.length;
+    let probe_cap: u64 = probe_buf.length;
+    filter_loop(candidates, candidate_count, rom_bytes, probe_buf, probe_cap, preamble_len, selected, max_selected, 0u64, 0u64, 0u64)
+
+    machine filter_loop(
+        candidates: @[|profiler|::HotProfileEntry],
+        candidate_count: u64,
+        rom_bytes: @[u8],
+        probe_buf: @mutable [u8],
+        probe_cap: u64,
+        preamble_len: u64,
+        selected: @mutable [|arm_t2_mem|::ArmTier2BlockDesc],
+        max_selected: u64,
+        candidate_index: u64,
+        selected_count: u64,
+        used_bytes: u64
+    ) -> u64
+        requires candidate_count <= candidates.length
+            && candidate_index <= candidate_count
+            && selected.length == max_selected
+            && selected_count <= max_selected
+            && probe_buf.length == probe_cap
+            && preamble_len <= probe_cap
+        ensures result <= max_selected
+        terminates by candidate_count - candidate_index
+        reaches none
+    {
+        transition (candidate_index < candidate_count) && (selected_count < max_selected) {
+            false -> selected_count,
+            true ->
+                inspect_candidate(
+                    candidates,
+                    candidate_count,
+                    rom_bytes,
+                    probe_buf,
+                    probe_cap,
+                    preamble_len,
+                    selected,
+                    max_selected,
+                    candidate_index,
+                    selected_count,
+                    used_bytes
+                )
+        }
+    }
+
+    machine inspect_candidate(
+        candidates: @[|profiler|::HotProfileEntry],
+        candidate_count: u64,
+        rom_bytes: @[u8],
+        probe_buf: @mutable [u8],
+        probe_cap: u64,
+        preamble_len: u64,
+        selected: @mutable [|arm_t2_mem|::ArmTier2BlockDesc],
+        max_selected: u64,
+        candidate_index: u64,
+        selected_count: u64,
+        used_bytes: u64
+    ) -> u64
+        requires candidate_count <= candidates.length
+            && candidate_index < candidate_count
+            && selected.length == max_selected
+            && selected_count < max_selected
+            && probe_buf.length == probe_cap
+            && preamble_len <= probe_cap
+        ensures result <= max_selected
+        terminates by candidate_count - candidate_index
+        reaches none
+    {
+        let entry: |profiler|::HotProfileEntry = candidates[candidate_index];
+        let region: u32 = entry.pc >> 24u32;
+        let is_rom: bool8 = (region >= 0x08u32) && (region <= 0x0Du32);
+        let is_thumb: bool8 = entry.isa_mode == 1u8;
+        let norm_pc: u32 = match is_thumb {
+            true -> entry.pc & 0xFFFF_FFFEu32,
+            false -> entry.pc & 0xFFFF_FFFCu32
+        };
+        let rom_offset: u64 = (norm_pc & 0x01FF_FFFFu32) as u64;
+        let not_dup: bool8 = !desc_already_selected(@$selected, selected_count, norm_pc, is_thumb);
+        transition is_rom && (rom_offset >= 0x00C0u64) && (rom_offset < rom_bytes.length) && not_dup {
+            false ->
+                filter_loop(
+                    candidates,
+                    candidate_count,
+                    rom_bytes,
+                    probe_buf,
+                    probe_cap,
+                    preamble_len,
+                    selected,
+                    max_selected,
+                    candidate_index + 1u64,
+                    selected_count,
+                    used_bytes
+                ),
+            true ->
+                probe_and_accept(
+                    candidates,
+                    candidate_count,
+                    rom_bytes,
+                    probe_buf,
+                    probe_cap,
+                    preamble_len,
+                    selected,
+                    max_selected,
+                    candidate_index,
+                    selected_count,
+                    used_bytes,
+                    norm_pc,
+                    is_thumb,
+                    rom_offset
+                )
+        }
+    }
+
+    machine probe_and_accept(
+        candidates: @[|profiler|::HotProfileEntry],
+        candidate_count: u64,
+        rom_bytes: @[u8],
+        probe_buf: @mutable [u8],
+        probe_cap: u64,
+        preamble_len: u64,
+        selected: @mutable [|arm_t2_mem|::ArmTier2BlockDesc],
+        max_selected: u64,
+        candidate_index: u64,
+        selected_count: u64,
+        used_bytes: u64,
+        norm_pc: u32,
+        is_thumb: bool8,
+        rom_offset: u64
+    ) -> u64
+        requires candidate_count <= candidates.length
+            && candidate_index < candidate_count
+            && selected.length == max_selected
+            && selected_count < max_selected
+            && probe_buf.length == probe_cap
+            && preamble_len <= probe_cap
+            && rom_offset < rom_bytes.length
+        ensures result <= max_selected
+        terminates by candidate_count - candidate_index
+        reaches none
+    {
+        let avail_bytes: u64 = rom_bytes.length - rom_offset;
+        let max_window: u64 = match is_thumb {
+            true -> 128u64,
+            false -> 256u64
+        };
+        let window_len: u64 = match avail_bytes < max_window {
+            true -> avail_bytes,
+            false -> max_window
+        };
+        let probe_len: u64 = match window_len >= 4u64 {
+            true -> |arm_lifter|::emit_arm_mem_superblock_from_bytes(@rom_bytes[rom_offset..(rom_offset + window_len)], norm_pc, is_thumb, probe_buf),
+            false -> 0u64
+        };
+        let probe_ok: bool8 = (probe_len > preamble_len) && (probe_len < probe_cap);
+        let body_len: u64 = match probe_ok {
+            true -> probe_len - preamble_len,
+            false -> 0u64
+        };
+        let has_two_ops: bool8 = match probe_ok {
+            true -> probed_body_has_at_least_two_ops(@probe_buf[preamble_len..probe_len]),
+            false -> false
+        };
+        let valid_targets: bool8 = match probe_ok && has_two_ops {
+            true -> probed_body_has_valid_step_targets(@probe_buf[preamble_len..probe_len]),
+            false -> false
+        };
+        let fits_budget: bool8 = (body_len > 0u64) && (used_bytes <= GBA_TIER2_BODY_BUDGET) && (body_len <= (GBA_TIER2_BODY_BUDGET - used_bytes));
+        let accept_block: bool8 = probe_ok && has_two_ops && valid_targets && fits_budget;
+        let next_count: u64 = match accept_block {
+            true -> {
+                selected[selected_count] = |arm_t2_mem|::ArmTier2BlockDesc {
+                    entry_pc: norm_pc,
+                    is_thumb: is_thumb,
+                    byte_offset: rom_offset,
+                    byte_length: window_len
+                };
+                selected_count + 1u64
+            },
+            false -> selected_count
+        };
+        let next_bytes: u64 = match accept_block {
+            true -> used_bytes +% body_len,
+            false -> used_bytes
+        };
+        filter_loop(
+            candidates,
+            candidate_count,
+            rom_bytes,
+            probe_buf,
+            probe_cap,
+            preamble_len,
+            selected,
+            max_selected,
+            candidate_index + 1u64,
+            next_count,
+            next_bytes
+        )
+    }
+}
+
+// Export the hottest Thumb16/ARM32 ROM superblocks profiled during a GBA CLI run
+// as a zero-`Unsafe` `Build::export_provider` `ArmTier2BlockProvider` component package.
+public machine export_gba_cli_tier2_pack(
+    rom_bytes: @[u8],
+    hot_profiler: @|profiler|::HotBlockProfiler<512>,
+    config: @|cli|::CliConfig
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let out_dir: @[u8] = match config.has_tier2_out {
+        true -> |cli|::cli_path_view(@config.tier2_out_path),
+        false -> @"target/cli_gba_tier2_pack" [..]
+    };
+
+    let probe_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(GBA_TIER2_PROBE_CAPACITY);
+    transition probe_alloc {
+        |pages|::ZeroedAllocation::Failed -> {},
+        |pages|::ZeroedAllocation::Ready { storage } -> blocks? select_and_emit(rom_bytes, hot_profiler, out_dir, move storage)
+    }
+
+    machine select_and_emit(
+        rom_bytes: @[u8],
+        hot_profiler: @|profiler|::HotBlockProfiler<512>,
+        out_dir: @[u8],
+        probe_storage: |pages|::PageBuffer<u8>
+    )
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable probe_buf: |pages|::PageBuffer<u8> = move probe_storage;
+        let probe_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable probe_buf);
+
+        mutable candidates: [|profiler|::HotProfileEntry; 128];
+        let cand_count: u64 = |profiler|::select_top_hot_blocks::<512u64>(hot_profiler, 2u64, @mutable candidates[..]);
+        let preamble_len: u64 = |arm_t2_preamble|::emit_arm_mem_preamble(probe_slice, 0u64, false);
+
+        mutable selected_blocks: [|arm_t2_mem|::ArmTier2BlockDesc; 48];
+        let selected_count: u64 = select_liftable_rom_blocks(@candidates[..], cand_count, rom_bytes, probe_slice, preamble_len, @mutable selected_blocks[..]);
+        |pages|::release_plain::<u8>(move probe_buf);
+
+        transition selected_count == 0u64 {
+            true -> print_empty(hot_profiler.occupied_count),
+            false -> blocks? alloc_emit_and_write(rom_bytes, @selected_blocks[0u64..selected_count], out_dir)
+        }
+    }
+
+    machine print_empty(
+        hot_count: u64
+    )
+        reaches |proc_auth|::StandardOutput
+    {
+        |console|::Console::write("tier2_provider: profiled_hot_pcs=");
+        |cli|::write_dec_u64(hot_count);
+        |console|::Console::write_line(" liftable_blocks=0 (nothing emitted)");
+    }
+
+    machine alloc_emit_and_write(
+        rom_bytes: @[u8],
+        selected_blocks: @[|arm_t2_mem|::ArmTier2BlockDesc],
+        out_dir: @[u8]
+    )
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let dir_ok: bool8 = blocks? ensure_dir(out_dir);
+        let emit_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(GBA_TIER2_EMIT_CAPACITY);
+        transition emit_alloc {
+            |pages|::ZeroedAllocation::Failed -> {},
+            |pages|::ZeroedAllocation::Ready { storage } -> blocks? write_provider_files(rom_bytes, selected_blocks, out_dir, dir_ok, move storage)
+        }
+    }
+
+    machine write_provider_files(
+        rom_bytes: @[u8],
+        selected_blocks: @[|arm_t2_mem|::ArmTier2BlockDesc],
+        out_dir: @[u8],
+        dir_ok: bool8,
+        emit_storage: |pages|::PageBuffer<u8>
+    )
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable emit_buf: |pages|::PageBuffer<u8> = move emit_storage;
+        let emit_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable emit_buf);
+        mutable path_buf: [u8; 1024];
+
+        let pack_len: u64 = |arm_lifter|::emit_arm_tier2_provider_module(@"GbaHotTier2Provider" [..], selected_blocks, rom_bytes, emit_slice);
+        let pack_path_len: u64 = join_file_path(out_dir, @"pack.omg" [..], @mutable path_buf[..]);
+        let pack_ok: bool8 = dir_ok && (pack_len > 0u64) && (pack_len < emit_slice.length) && blocks? |cli|::write_whole_file(
+            @path_buf[0u64..pack_path_len],
+            @emit_slice[0u64..pack_len]
+        );
+
+        let build_len: u64 = |arm_lifter|::emit_arm_tier2_provider_build_source(
+            @"gba_tier2_provider_pack" [..],
+            @"pack.omg" [..],
+            @"GbaHotTier2Provider" [..],
+            @"../../../Silicon/processors/arm" [..],
+            emit_slice
+        );
+        let build_path_len: u64 = join_file_path(out_dir, @"build.omg" [..], @mutable path_buf[..]);
+        let build_ok: bool8 = pack_ok && (build_len > 0u64) && (build_len < emit_slice.length) && blocks? |cli|::write_whole_file(
+            @path_buf[0u64..build_path_len],
+            @emit_slice[0u64..build_len]
+        );
+
+        |pages|::release_plain::<u8>(move emit_buf);
+
+        |console|::Console::write("tier2_provider: blocks=");
+        |cli|::write_dec_u64(selected_blocks.length);
+        |console|::Console::write(" contract=ArmTier2BlockProvider status=");
+        match build_ok {
+            true -> |console|::Console::write("EMITTED"),
+            false -> |console|::Console::write("WRITE_FAIL")
+        };
+        |console|::Console::write(" dir=");
+        |console|::Console::write(out_dir);
+        |console|::Console::write_line("");
+    }
+}

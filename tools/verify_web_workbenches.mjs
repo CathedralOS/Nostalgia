@@ -90,11 +90,15 @@ async function verifyScph1001(optionalChdPath) {
   const guiCount = Number(app.gui_count(state));
   assert(guiCount > 0, 'scph1001 gui_count must be > 0');
 
-  // 1. Embedded MIT OpenBIOS default fallback
+  // 1. Embedded MIT NostalgiaBIOS default fallback (supports raw 512 KiB or compact NBZ1 sparse payload)
   const defBios = extractScriptBase64(html, 'default-bios');
-  assert(defBios && defBios.length === 524288, `scph1001 embedded OpenBIOS expected 524288 bytes, got ${defBios ? defBios.length : 0}`);
-  new Uint8Array(app.memory.buffer, Number(app.default_bios_buf_ptr(state)), defBios.length).set(defBios);
+  const isNbz = defBios && defBios.length >= 8 && defBios[0] === 0x4E && defBios[1] === 0x42 && defBios[2] === 0x5A && defBios[3] === 0x31;
+  assert(defBios && (defBios.length === 524288 || isNbz), `scph1001 embedded NostalgiaBIOS expected 524288 B or NBZ1, got ${defBios ? defBios.length : 0}`);
+  const defBiosPtr = Number(app.default_bios_buf_ptr(state));
+  new Uint8Array(app.memory.buffer, defBiosPtr, defBios.length).set(defBios);
   assert(Number(app.load_default_bios(state, defBios.length)) === 1, 'load_default_bios failed');
+  const verStr = new TextDecoder().decode(new Uint8Array(app.memory.buffer, defBiosPtr + 0x7FF32, 32));
+  assert(verStr === 'System ROM Version 3.0 Nostalgia', `expanded NostalgiaBIOS version mismatch: ${verStr}`);
 
   // 2. WebGPU L2 WGSL check
   const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr()), Number(app.l2_wgsl_len())));

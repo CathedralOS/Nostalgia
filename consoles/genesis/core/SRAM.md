@@ -1,4 +1,4 @@
-# Cartridge backup memory
+# Cartridge backup memory and expansion registers
 
 [The device](sram.omg) models a low byte lane on a linear or banked
 cartridge. The [Sega Genesis Software Development Manual, v2.0, p. 26](https://gendev.spritesmind.net/files/md/tech/Genesis%20Software%20Development%20Manual%20%5BVersion%202.0%5D%20%5B1991-07-09%5D.pdf#page=26)
@@ -7,6 +7,90 @@ $200000–$203FFF and $200000–$20FFFF windows, respectively.
 [Header fields](https://www.plutiedev.com/rom-header) describe the
 device type and range. [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L400-L412)
 also enables separate SRAM at power-on.
+
+## Expansion registers
+
+[The cartridge mapping](linear.omg) selects an [expansion decoder](expansion.omg)
+once at power. The 68000, external DMA and the Z80 bank see the same
+registers. A copy of the board retains the latch values. These volatile
+bytes stay separate from the persistent save buffer.
+
+The affected boards lack a reliable mapper field. Some share the same
+serial even though different address pins select the second register.
+We filter by size and header checksum, then use the CRC-32 of the
+uncompressed cartridge to select the wiring for known dumps. A different
+dump needs independent identification. The fourfold overdump of Chao Ji
+Poker has the same hardware as the 1 MiB image. No ROM bytes change.
+
+| Decoder | Address selection | Upper data byte |
+| --- | --- | --- |
+| Creaton A1 or A12 | $400000 and either $400002 or $401000 | $90, $D3 |
+| Two latches | $400000 through $400007, A2 selects the latch, A1 is ignored | Last byte written, initially zero |
+| Fixed outputs | $400000, $400002, $400004, $400006 | $55 $0F $AA $F0, $55 $0F $C9 $18 or $63 $98 $C9 $18 |
+| Partial fixed outputs | First pair, only $400004 or last pair | $55 $0F, $C9 or $C9 $F0 |
+| Upper pages | $48xxxx, $4Axxxx, $4Cxxxx, $4Fxxxx | $AA, $0A, $F0, $00 |
+
+The [Genesis Plus GX board table](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L162-L226)
+documents these layouts by stored and calculated ROM checksums. Compare
+[MAME's Creaton address selection](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L726-L756)
+and [PicoDrive's latch masks](https://github.com/notaz/picodrive/blob/master/pico/carthw.cfg#L418-L462).
+Only the documented register words are decoded here. Wider mirrors,
+the undriven low lane (modeled as zero) and word writes to the byte
+latches need hardware confirmation. Unselected addresses, instruction
+fetches and writes to fixed outputs still fault.
+
+The upper pages use the [PicoDrive page values](https://github.com/notaz/picodrive/blob/master/pico/carthw.cfg#L389-L396)
+and [MAME's four documented page selections](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L604-L611).
+Mirroring throughout each 64 KiB page is an assumption. No other pages
+are enabled on those boards.
+
+## LK3 cartridge boards
+
+The [board list](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L140-L157)
+identifies eight local images with both registers and bank selection.
+Pokémon Stadium has only the bank selector. A write to the low byte in
+`$700000–$7FFFFF` latches D0–D5. In the first MiB those bits force the
+corresponding ROM lines A15–A20 high. For example, writing 1 makes the
+first two 32 KiB blocks both read from the second block. Writing zero
+restores the original mapping. Addresses from `$100000` upward are unchanged.
+See the [32 KiB mapper](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1962-L1990)
+and [MAME's address calculation](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L650-L679).
+
+On the full board, low bytes in `$600000–$6FFFFF` select the data latch
+at +1, mode latch at +3 and readout at +5. The low two mode bits select
+left shift by one, right shift by one, nibble exchange or bit reversal.
+Both latches power up at zero. The [register logic](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L2340-L2377)
+and board list suggest aliases every eight bytes. MAME uses a wider
+decode. The exact mirrors, zero on the high lane and low-byte behavior
+on word writes still need hardware confirmation.
+
+## Cartridge /TIME select
+
+The cartridge receives /TIME for accesses in $A13000–$A130FF.
+The [register model](expansion.omg) handles the following boards separately
+from save control and the Sega page mapper.
+
+* [Radica](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L2126-L2187)
+  reads return ones and latch A1–A6. These bits force the corresponding
+  ROM lines A16–A21 high. For example, reading $A1307E maps the last
+  64 KiB throughout the window. Reading $A13000 restores the linear view.
+  The 68000, DMA and Z80 bank all see the same mapping. The $A144xx
+  [I/O page](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L608-L616)
+  floats on reads and [ignores writes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L1318-L1325).
+  This implementation covers the 64 KiB design. Some collections may
+  instead ignore A1 and use 128 KiB banks.
+* [Low-byte registers](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L242-L260)
+  occupy $A13000 alone or $A13000, $A13002 and $A1303E. Fixed outputs
+  ignore writes at their decoded addresses. The [shift variant](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L2325-L2337)
+  stores three independent bytes and reads each back shifted right one
+  bit. A read leaves the byte intact. Only the low lane captures data.
+  The upper window on /TIME-only boards has no write select. A board
+  with additional upper outputs still uses its own decoder there.
+
+The CRC entries identify dump revisions. Alternate dumps sharing the
+same wiring and fixed values read by software that ignores the result
+need independent hardware confirmation. The model does not edit the
+image, inspect guest code or vary its behavior by program counter.
 
 ## Parallel memory selection at power
 

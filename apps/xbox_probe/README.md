@@ -105,9 +105,9 @@ $probe = 'build/xbox-probe/nostalgia_xbox_probe.exe'
 & $probe --reset-nv2a 'path/to/flash.bin' 'path/to/boot.bin' 40000000 'path/to/eeprom.bin'
 ```
 
-The optional argument after the boot ROM sets the step budget from 1 through 100,000,000 in decimal or hexadecimal. The default is 100,000. Execution stops on the first CPU exit. A repeated string instruction can consume multiple steps per retirement.
+The optional argument after the boot ROM sets the step budget from 1 through 100,000,000 in decimal or hexadecimal. The default is 100,000. Execution stops on the first unhandled CPU exit. A repeated string instruction can consume multiple steps per retirement.
 
-An optional final filename after an explicit budget supplies a [serial EEPROM](../../consoles/xbox/README.md#mcpx-smbus). Only an exact 256-byte image is accepted. The probe opens it read-only and uses an in-memory copy. The diagnostic reports the transfer count as `eeprom_reads` and omits the SMBus payload and general protection register dump when the EEPROM is attached. Treat EEPROM files and traces as private. Without the file the board still stops on the first EEPROM transaction.
+An optional filename after an explicit budget supplies a [serial EEPROM](../../consoles/xbox/README.md#mcpx-smbus). Only an exact 256-byte image is accepted. The probe opens it read-only and uses an in-memory copy. The diagnostic reports the transfer count as `eeprom_reads` and omits the SMBus payload and general protection register dump when the EEPROM is attached. Treat EEPROM files and traces as private. Without the file the board still stops on the first EEPROM transaction.
 
 To attach a hard disk, supply its filename after the EEPROM.
 
@@ -116,6 +116,15 @@ To attach a hard disk, supply its filename after the EEPROM.
 ```
 
 The probe reads a standalone [QCOW2 v3 image](../../media/xbox/README.md#original-xbox-hard-disk) up to 4 GiB into memory. The virtual disk can be larger. Each run starts with a fresh [IDE journal](../../consoles/xbox/README.md#ide-storage) for up to 32,768 sector writes. The probe discards it at exit. `ata_reads` and `ata_writes` count disk sectors. Identification data does not increase those counters.
+
+Append one XISO or two consecutive parts to mount a DVD. The probe opens each part read-only and loads the combined image in memory. Supply a nonempty multiple of 2,048 bytes, up to 9 GiB. No image conversion or guest file injection occurs.
+
+```powershell
+& $probe --reset-nv2a 'flash.bin' 'boot.bin' 40000000 'eeprom.bin' 'hdd.qcow2' 'game.iso'
+& $probe --reset-nv2a 'flash.bin' 'boot.bin' 40000000 'eeprom.bin' 'hdd.qcow2' 'game.1.iso' 'game.2.iso'
+```
+
+`dvd_packets` counts complete command packets. `dvd_opcode` identifies the latest command and `dvd_unknown` records the latest unsupported operation. `dvd_sectors` counts completed read blocks. `dvd_lba` is the first block of the most recent completed read. A readiness command alone gives no evidence of a sector transfer or game execution.
 
 ### Observed reset progress
 
@@ -128,8 +137,9 @@ The local Complex 4627 and MCPX 1.0 pair produced these results with a 40-millio
 | `--reset-nv2a-128` without EEPROM | 128 MiB | 25,110,707 | First EEPROM read |
 | `--reset-nv2a` with reference EEPROM | 64 MiB | 25,216,594 | ATA control port `0x3F6` |
 | `--reset-nv2a-128` with reference EEPROM | 128 MiB | 25,217,029 | ATA control port `0x3F6` |
-| `--reset-nv2a` with reference EEPROM and HDD | 64 MiB | 25,318,792 | DVD PACKET command |
-| `--reset-nv2a-128` with reference EEPROM and HDD | 128 MiB | 25,319,227 | DVD PACKET command |
+| `--reset-nv2a` with reference EEPROM, HDD and empty tray | 64 MiB | 25,330,907 | APU control register |
+| `--reset-nv2a` with reference EEPROM, HDD and XISO | 64 MiB | 25,330,445 | APU control register |
+| `--reset-nv2a-128` with reference EEPROM, HDD and XISO | 128 MiB | 25,330,880 | APU control register |
 
 For the [PIC watchdog](../../consoles/xbox/README.md#pic-boot-watchdog), run `--reset-nv2a` with step budgets `361862`, `362155` and `362195`. The expected `pic_boot` states are `waiting`, `partial` and `verified`. These checkpoints cover the first challenge read, the first reply write and the completed exchange. The BIOS supplies both reply bytes.
 
@@ -141,7 +151,7 @@ Both profiles found the same 636,160-byte image with entry point `0x8005504C`. A
 
 The reference EEPROM was a local 256-byte image from an xemu profile with the same ROM pair. The kernel read 128 words and wrote zero to [ATA device control](https://wiki.osdev.org/ATA_PIO_Mode#Device_Control_Register). The next linear PC was `0x80024F32`. This is the stopping point without an attached disk.
 
-With an 8 GiB virtual HDD the kernel selected UDMA mode 2 on both devices, read one disk sector and wrote one sector to the in-memory journal. It then issued ATAPI PACKET (`0xA0`) to port `0x1F7` with the DVD drive selected. The next linear PC was `0x80025031`. No game disc was attached. Kernel initialization is incomplete.
+With an 8 GiB virtual HDD the kernel selected UDMA mode 2 on both devices, read one disk sector and wrote one sector to the in-memory journal. It then issued ATAPI PACKET (`0xA0`) to port `0x1F7` with the DVD drive selected. The kernel sends TEST UNIT READY. An empty tray causes a second packet, REQUEST SENSE. With the Capcom vs. SNK 2 EO XISO mounted it checks readiness, writes to port `0x72` and PIC register `0x0B`, and takes a device-not-available exception at `0x80052E1C`. The guest handles that exception and reaches the [APU front-end control register](https://github.com/xemu-project/xemu/blob/master/hw/xbox/mcpx/apu/apu_regs.h#L30) at `0xFE801100` before reading any DVD sectors. Kernel initialization is incomplete.
 
 The result depends on the EEPROM. A second generated image also received 128 reads but selected PIC LED sequence `0xA0` and reached the step budget. No specific cause is established. Neither EEPROM is bundled.
 
@@ -187,6 +197,7 @@ Successful runs write these two lines to standard output. Failures write a diagn
 | 18 | Unsupported or invalid programmed display |
 | 19 | Frame row write failed |
 | 20 | Unsupported disk header, size or geometry |
+| 21 | Empty, oversized or misaligned DVD image |
 
 ## Regression checks
 

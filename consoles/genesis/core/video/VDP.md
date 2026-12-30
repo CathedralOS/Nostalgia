@@ -5,7 +5,7 @@ The MC68000 can transfer aligned words to the data port at `$C00000` or
 performs two word accesses in CPU bus order. The first word of a command
 changes the low address and code bits immediately. A status read cancels
 the pending second word and keeps those changes. The high address latch
-survives a data transfer even when the 16-bit address wraps.
+survives a data transfer even when the low 16 bits wrap.
 
 The [decoder](vdp.omg) ignores A8–A15 and A19–A20. Port offsets repeat
 every 256 bytes within the `$C0`, `$C8`, `$D0` and `$D8` 64 KiB banks.
@@ -24,10 +24,31 @@ and [byte writes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem
 
 Mode 5 uses 64 KiB of VRAM, 64 color words and 40 vertical scroll words per
 console. Register 15 sets the byte increment for each accepted data word.
-Odd VRAM writes swap bytes. VRAM reads align down. CRAM and VSRAM retain
+In normal addressing odd VRAM writes swap bytes. VRAM reads align down. CRAM and VSRAM retain
 only their color and scroll bits. The next slot in a four-word history of
 raw data writes supplies the remaining readback bits. Copying a console
 includes that history, the pending word, the registers and the beam phase.
+
+## Extended VRAM addressing
+
+Register 1 bit 7 selects the 128 KiB address layout. The console still
+has one 64 KiB chip. The [VRAM interface](vram.omg) maps each logical
+word to one byte on that chip. Writes keep the low byte and reads repeat
+it in both lanes. Address bit 0 is ignored for word transfers, bit 1
+selects the physical byte and bit 10 selects the low physical word bit.
+The second control word supplies A16 in bit 2. Auto-increment carries
+through A16 without changing the latched command address.
+
+Display fetches use the same wiring for names, patterns, sprite entries
+and scroll data. Register 6 bit 5 selects the sprite pattern bank.
+Register 14 bit 0 selects the A and window bank. B uses the upper bank
+only when bits 0 and 4 are both set. External DMA to extended VRAM uses
+the one-access-per-word rate of CRAM. Sprite cache differences and mode
+changes with outstanding FIFO writes are outside the model.
+
+See [Kabuto's hardware measurements](https://plutiedev.com/mirror/kabuto-hardware-notes)
+and the ares [VRAM layout](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/memory.cpp#L1-L26)
+and [pattern bank registers](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/io.cpp#L230-L302).
 
 ## Initialization before Mode 5
 
@@ -95,11 +116,27 @@ commit immediately, so FIFO empty stays set. FIFO stalls, live sprite flags
 and open bus on the upper status bits remain unmodeled.
 
 Unsupported accesses surface as bus faults for the caller to diagnose.
-Examples include instruction fetches, latched HV reads,
-128 KiB mode, interlace, unimplemented transfer codes,
+Examples include instruction fetches, double-density interlace,
+nonzero test register writes, unimplemented transfer codes,
 reads from write targets and reads
 from VSRAM slots above 39. These stops mark emulator limits. They do
 not assert that physical hardware raises an exception.
+
+Reads of `$C00018–$C0001F` use the next instruction word as an
+[open bus approximation](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L1419-L1425).
+Writes to the unused port have no effect. Clearing the test register
+at `$C0001C` leaves normal display operation selected.
+
+## Single-density interlace
+
+Register 12 bits 2–1 set to 01 reuse the same tile rows for both
+fields. Each field produces one picture at the normal field height.
+Status bit 4 alternates at field wrap and clears on mode changes.
+The vertical counter replaces V0 with V8 after the regional counter
+jump. A held sample retains its original mode. The board keeps the
+existing whole-line field duration and omits half-line sync offsets.
+See Genesis Plus GX for the [counter output](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1436-L1459)
+and [field flag](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/system.c#L447-L453).
 
 ## Free-running HV counter
 
@@ -136,7 +173,7 @@ These [vertical sequences](https://github.com/ekeeke/Genesis-Plus-GX/blob/master
 include blanking, where the byte alone cannot identify a unique line.
 The model samples the current mode and phase at instruction boundaries.
 It cannot reproduce changes within a bus transfer or the delay between
-two halves of a long read. NTSC 30-row mode, interlace and nonstandard
+two halves of a long read. NTSC 30-row mode, double-density interlace and nonstandard
 clock combinations remain unsupported for free-running Mode 5 reads.
 
 In Mode 4 the V byte runs while H holds its power-on value of zero
@@ -240,9 +277,13 @@ FIFO history slot after the trigger. Each step applies the destination
 mask and stride. Unpopulated VSRAM slots still consume a step. The model
 uses the VRAM fill rate for these words.
 
-Status bit 1 remains high from the command until completion. Status reads
-can observe progress. Other control accesses and competing data transfers
-stop explicitly. A checkpoint preserves the armed state, fill byte, count
+Status bit 1 remains high until completion or interruption. Status reads
+can observe progress. A supported register write during an active fill
+or copy [aborts the internal transfer](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L677-L678).
+Completed writes and partially advanced length and source registers
+survive. Competing data transfers, control writes while waiting for the
+trigger word and new commands during the transfer still stop.
+A checkpoint preserves the armed state, fill byte, count
 and partial byte time. Power clears those fields. CPU-only reset advances
 them with the same beam clock as normal execution.
 
