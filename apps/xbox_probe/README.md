@@ -93,7 +93,7 @@ The next guest instruction crosses the poll deadline. The guest reads the 20-byt
 
 ## Firmware reset
 
-For an optional [NV2A initialization diagnostic](../../consoles/xbox/README.md#nv2a-startup-diagnostic), replace `--reset` with `--reset-nv2a`. This selects zero initial strap pins and records specific early PBUS and PFB writes. The extra fields give the store count, slot bitmask and current strap override in decimal. A local 4627/1.0 pair recorded all 17 offsets and reached byte output at port 49664 after 843 instructions. The default run still stopped at 482. Neither establishes correct memory initialization or successful boot.
+For an optional [NV2A initialization diagnostic](../../consoles/xbox/README.md#nv2a-startup-diagnostic), replace `--reset` with `--reset-nv2a`. This selects zero initial strap pins and records specific early PBUS and PFB writes. The extra fields give the store count, slot bitmask and current strap override in decimal. The same diagnostic records the auxiliary byte output at port 49664. The SMBus report includes its cycle count, last target address, command and data. A local 4627/1.0 pair recorded all 17 GPU setup offsets, one auxiliary output and nine SMBus cycles, then stopped after 2,564 instructions at BAR0 + `0x68050C`. The default run still stopped at 482. Neither establishes correct memory initialization or successful boot.
 
 ```powershell
 build/xbox-probe/omega-program.exe --reset 'path/to/flash.bin' 'path/to/boot.bin'
