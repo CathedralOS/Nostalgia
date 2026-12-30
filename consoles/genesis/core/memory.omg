@@ -25,6 +25,7 @@ public data Window<'a> {
     rom: @'a [u8];
     memory: @'a mutable Memory;
     pending_ticks: u64;
+    operand_ticks: u64;
     touched_device: bool8;
 }
 
@@ -46,11 +47,12 @@ public machine advance(
         @memory.vdp.regs,
         ticks
     );
+    |ports|::advance(@mutable memory.io, ticks);
     |vdp|::advance(@mutable memory.vdp, ticks, memory.io.pal);
 }
 
-// The current instruction always sees time at its start. Commit earlier
-// instructions before the first device access, including one that faults.
+// Commit earlier instructions before the first device access, including
+// one that faults. The current instruction advances only on retirement.
 machine synchronize<'a>(
     port: @mutable Window<'a>,
     address: u32
@@ -105,7 +107,12 @@ public Pins<'a> satisfies |bus|::Bus<Window<'a>> {
             },
             false -> {}
         };
-        read_bus(m.rom, m.memory, address, word, fetch)
+        // One four-clock transfer per word or byte. The opcode fetch
+        // stands in for the final prefetch, so the count before a data
+        // read approximates the end of that read's bus slot.
+        let offset: u64 = m.operand_ticks;
+        m.operand_ticks = offset +% 28u64;
+        read_at(m.rom, m.memory, address, word, fetch, offset)
     }
 
     machine write(
@@ -116,6 +123,7 @@ public Pins<'a> satisfies |bus|::Bus<Window<'a>> {
     ) -> bool8
         reaches none {
         synchronize(m, address);
+        m.operand_ticks = m.operand_ticks +% 28u64;
         write_bus(m.memory, address, word, value)
     }
 }
@@ -170,20 +178,34 @@ public machine read_bus(
     fetch: bool8
 ) -> |bus|::Read
     reaches none {
+    read_at(rom, mem, address, word, fetch, 0u64)
+}
+
+machine read_at(
+    rom: @[u8],
+    mem: @mutable Memory,
+    address: u32,
+    word: bool8,
+    fetch: bool8,
+    offset: u64
+) -> |bus|::Read
+    reaches none {
     transition {
         address > 0xFFFFFFu32 || (word && (address & 1u32) != 0u32) -> |bus|::Read { .. },
         // Register zero disconnects the upper ROM even outside the backed RAM.
         address < 0x400000u32 && !mem.cartridge.paged && mem.cartridge.registers.bank_mask == 0u32 && (address as u64) < rom.length && !(address >= 0x200000u32 && ((mem.sram.switchable && mem.sram.enabled) || mem.sram.port.visible)) ->
             sample(rom, address as u64, word),
-        address < 0x800000u32 -> |linear|::read(@mem.cartridge, rom, @mem.sram, address, word, fetch),
-        !fetch && (address >>% 8u32) == 0xA130u32 -> |expansion|::read_time(@mutable mem.cartridge.registers, address, word),
-        !fetch && |expansion|::radica_io(@mem.cartridge.registers, address) -> floating(rom, @$mem, address, word),
+        address < 0x800000u32 -> |linear|::access(@mutable mem.cartridge, rom, @mem.sram, address, word, fetch),
+        !fetch && (address >>% 8u32) == 0xA130u32 -> |linear|::read_time(@mutable mem.cartridge, address, word),
+        // An absent Mega-CD leaves the gate array's data bus undriven.
+        !fetch && ((address >>% 8u32) == 0xA120u32 || |expansion|::radica_io(@mem.cartridge.registers, address)) -> floating(rom, @$mem, address, word),
         address >= 0xE00000u32 -> sample(@mem.ram[..], (address & 65535u32) as u64, word),
         !fetch && (|vdp|::port_address(address) & 0xFFFFFFF0u32) == 0xC00000u32 -> {
             // A single port access even when the CPU samples just one lane.
-            let port: |bus|::Read = match (address & 8u32) != 0u32 {
-                true -> |counters|::read(@mem.vdp.regs, @mem.vdp.latch, mem.vdp.phase, mem.io.pal),
-                false -> |vdp|::read(@mutable mem.vdp, (address & 4u32) != 0u32, mem.io.pal)
+            let port: |bus|::Read = match {
+                (address & 8u32) != 0u32 -> |counters|::read(@mem.vdp.regs, @mem.vdp.latch, mem.vdp.phase, mem.io.pal),
+                (address & 4u32) != 0u32 -> |vdp|::read_status(@mutable mem.vdp, mem.io.pal, offset),
+                _ -> |vdp|::read(@mutable mem.vdp, false, mem.io.pal)
             };
             let value: u16 = match {
                 word -> port.value,
@@ -201,6 +223,9 @@ public machine read_bus(
             };
             |bus|::Read { valid: true, value: lanes }
         },
+        // The rest of the I/O page selects no register. A data read
+        // sees the prefetched bus word, without a second port access.
+        !fetch && (address >>% 8u32) == 0xA100u32 -> floating(rom, @$mem, address, word),
         !fetch && address >= 0xA00000u32 && address < 0xA11300u32 ->
             match |zbus|::samples_bus(@mem.sound, address) {
                 true -> |zbus|::sample_control(@mem.sound, address, word, floating(rom, @$mem, address, word).value),
@@ -253,8 +278,9 @@ public machine write_bus(
             };
             true
         },
-        address >= 0xA10000u32 && address < 0xA10020u32 && (word || (address & 1u32) != 0u32 || address == 0xA10000u32) ->
+        address >= 0xA10000u32 && address < 0xA10020u32 && (word || (address & 1u32) != 0u32) ->
             |ports|::write(@mutable mem.io, (address >>% 1u32) & 15u32, low),
+        (address >>% 8u32) == 0xA100u32 -> true,
         // Write-only memory mode. D8 clear selects the fixed ROM mapping
         // already in use. D8 set requires a development DRAM cartridge.
         address == 0xA11000u32 ->
@@ -263,10 +289,11 @@ public machine write_bus(
                 false -> (low & 1u8) == 0u8
             },
         address >= 0xA00000u32 && address < 0xA11300u32 -> |zbus|::write(@mutable mem.sound, address, word, value),
+        (address >>% 8u32) == 0xA120u32 -> true,
         (address == 0xA130F1u32 && !word) || (address == 0xA130F0u32 && word) ->
             |sram|::control(@mutable mem.sram, low) || (mem.cartridge.mask != 0u32 && !mem.sram.switchable && !mem.cartridge.serial),
         address >= 0xA130F2u32 && address <= 0xA130FFu32 -> |linear|::select_page(@mutable mem.cartridge, address, word, low),
-        (address >>% 8u32) == 0xA130u32 -> |expansion|::write_time(@mutable mem.cartridge.registers, address, word, low),
+        (address >>% 8u32) == 0xA130u32 -> |linear|::write_time(@mutable mem.cartridge, @mutable mem.sram, address, word, low),
         |expansion|::radica_io(@mem.cartridge.registers, address) -> true,
         _ -> false
     }

@@ -1,12 +1,26 @@
 # Sega Genesis / Mega Drive
 
-[GenesisConsole](console.omg) executes a bounded number of MC68000 instructions from a linear or Sega banked cartridge. The [probe](../../apps/genesis_probe/README.md) accepts a raw image or ZIP32. The console borrows immutable bytes and keeps registers, RAM and controller lines private to each instance. It has no file or host clock dependencies.
+[GenesisConsole](console.omg) executes a bounded number of MC68000 instructions from a linear, Sega banked or [T-5740 cartridge](core/SRAM.md#t-5740-cartridges). The [probe](../../apps/genesis_probe/README.md) accepts a raw image or ZIP32. The console borrows immutable bytes and keeps registers, RAM and controller lines private to each instance. It has no file or host clock dependencies.
 
 Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video ports and DMA timing, or the [sound driver](core/audio/sound.omg) for the Z80 and audio devices. The [audio buffer](core/audio/audio.omg) holds the samples for each field.
 
 ## Run the checks
 
-Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, `processors/z80` and MC68000 ABCD, SBCD, RESET and STOP support for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
+Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, [`memory/spi_eeprom.omg`](https://github.com/CathedralOS/Silicon/pull/152), `processors/z80` and MC68000 ABCD, SBCD, RESET, STOP and `step_with_tas` support for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
+
+The base console has no Mega-CD attached. Data reads of its absent
+gate array at `$A12000–$A120FF` use the [bus](core/memory.omg) prefetch
+approximation. Writes have no effect. This follows the unconnected
+[byte](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L354-L423)
+and [word](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L514-L593)
+ports in Genesis Plus GX. Instruction fetches still fault there.
+Disc media, enhanced CD sound and CD firmware execution require the add-on.
+
+Both execution paths in [console.omg](console.omg) use the original
+[Genesis TAS behavior](https://gendev.spritesmind.net/files/md/tech/Genesis%20Software%20Development%20Manual%20%5BVersion%202.0%5D%20%5B1991-07-09%5D.pdf#page=12).
+The bus drops the write phase of a memory TAS. Reads, flags, timing and
+data register updates still follow the MC68000. Later hardware variants
+with a working memory write are outside this board model.
 
 ~~~sh
 omega build --offline --compare-tests media/cartridges/build.omg
@@ -40,7 +54,7 @@ interrupt was accepted. The idle clocks count toward master time only.
 * [Cartridge /TIME](core/SRAM.md#cartridge-time-select) selects low-byte registers on some boards. Radica collections instead select 64 KiB ROM banks on reads.
 * [Cartridge saves](core/SRAM.md) support odd-lane SRAM, register zero at `$A130F1`, selected parallel EEPROM ranges and [two-wire EEPROM boards](core/SRAM.md#two-wire-eeprom). Each `power` initializes a blank device when supported. `sram_size`, `import_sram` and `export_sram` let the caller provide or retrieve a packed save payload. `reset` retains its contents.
 * The [cartridge memory mode](PROVENANCE.md#cartridge-memory-mode) port at `$A11000` accepts a word with bit 8 clear or an even-byte write with bit 0 clear. This selects the existing ROM mapping independently of Z80 ownership. Development DRAM mode, reads and odd-byte accesses remain unsupported.
-* The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. The [serial registers](core/SERIAL.md) support disconnected operation. Active transmission, six-button phases and electrical settling are unmodeled.
+* The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. The [serial registers](core/SERIAL.md) support timed transmission with no peer attached. Serial reception, six-button phases and electrical settling are unmodeled.
 * A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent checkpoint codec and whole-session replay remain open.
 
 The [video ports](core/video/VDP.md) support initialization before Mode 5, register and video memory transfers, memory DMA, clocked fills, VRAM copy and approximate beam status. The [background renderer](core/video/PLANES.md) reads a VDP snapshot and returns one row of plane A, plane B and window pixels with palette and priority information. The [sprite renderer](core/video/SPRITES.md) composes the linked sprite list over that row and reports per-line limits and collisions. [Short controller replays](../../apps/genesis_probe/README.md#checking-player-control) demonstrated movement and scoring in Columns and movement in Altered Beast. The [in-process fleet check](../../tests/genesis_fleet/README.md) measures synthetic offscreen and headless work. Sustained real-time throughput remains open.

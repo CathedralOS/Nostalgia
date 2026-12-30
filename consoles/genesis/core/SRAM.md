@@ -155,6 +155,37 @@ Ordinary linear cartridges ignore writes to these page registers.
 Combining this mapper with serial saves, extended page-zero switching and lock-on wiring
 remain outside this model.
 
+## T-5740 cartridges
+
+The [board](t5740.omg) requires an 8 MiB Genesis image with product
+prefix `T-5740` at offset `$183` and `EP` at `$1B0`. The [ROM decoder](linear.omg)
+shares its page table between 68000 reads, external DMA and the Z80.
+During startup it mirrors the low 32 KiB throughout the cartridge
+window until the third byte read in `$010000–$01FFFF` inclusive.
+This is an approximation based on [PicoDrive's startup count](https://github.com/notaz/picodrive/blob/master/pico/carthw/carthw.c#L378-L412)
+and [reset mapping](https://github.com/notaz/picodrive/blob/master/pico/carthw/carthw.c#L429-L455).
+The exact address decode and reset sequence need board measurements.
+
+After startup, pages 0–4 remain fixed. The [bank registers](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1570-L1633)
+select three 512 KiB windows. Use odd byte writes or the low byte of
+aligned word writes. The standard Sega page register writes are ignored.
+
+| Low byte | Pins |
+| --- | --- |
+| `$A13001` | Mode, initially 1. Bit 1 enables page changes. |
+| `$A13003`, `$A13005`, `$A13007` | D0–D3 select ROM pages 0–15 at `$280000`, `$300000`, `$380000` respectively. |
+| `$A13009` | D0 data in, D1 clock, D2 /HOLD, D3 /CS. |
+| `$A1300B` | D0 data out. |
+
+The [mode gate](https://github.com/notaz/picodrive/blob/master/pico/carthw/carthw.c#L310-L337)
+and [output port](https://github.com/notaz/picodrive/blob/master/pico/carthw/carthw.c#L365-L375)
+follow PicoDrive. The [SPI wiring](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/eeprom_spi.c#L39-L47)
+uses the 64 KiB, 128-byte page model in Silicon. The device completes
+programming on deselect. No busy delay or mode-based SPI gate is modeled.
+The common save API transfers committed bytes. Copy the board for the
+chip's live pins, status and pending page. The [bus tests](../tests/sram.omg)
+cover byte and word selection, startup, bank visibility and save round trips.
+
 ## Cartridge register zero
 
 [Sega's Mega Drive Technical Information, Regarding MEGA DRIVE Bank Switching](https://device.report/m/55cc8ed622c4bb453d08032a76b03b32ee4e41a5f3c09382b5fecdd0afe6268d#:~:text=Regarding%20MEGA%20DRIVE%20Bank%20Switching)
@@ -191,7 +222,8 @@ even-byte reads repeat the low byte and even-byte writes have no effect. Instruc
 
 The [linear decoder](linear.omg) assumes a power-of-two device of at least 512 bytes at $200001 repeats across the selected 64 KiB bank, or across the upper 2 MiB when switched in. This approximates missing upper address lines. Other sizes and placements retain exact device bounds within the selected window.
 
-The [console](../console.omg) owns 32 KiB of storage per instance. Every
+The [console](../console.omg) owns 64 KiB of storage per instance.
+Parallel low-lane devices remain limited to 32 KiB. Every
 `power` seeds active bytes with $FF, a deterministic blank-state convention
 also used by [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/sram.c#L70-L79).
 An actual battery-backed cartridge can contain arbitrary initial values.

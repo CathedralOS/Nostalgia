@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,601 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 14 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,608 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 14 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -616,13 +616,147 @@ together each reduced the first fighter's health from 150 to 88 by 3000.
 All 66 runs had FM and DAC activity with no unmapped Z80 accesses.
 Sound fidelity, later stages and complete peripheral support remain open.
 
+## TAS and vertical interrupt polling
+
+With [Silicon TAS](https://github.com/CathedralOS/Silicon/pull/148) and
+the original [Genesis bus behavior](../../consoles/genesis/README.md),
+Caesars Palace and Ex-Mutants both reached the instruction limit.
+Ex-Mutants still displayed white from at least field 600 through 4200
+on the standard tapes. It was polling VDP status bit 7 at `$1B38`.
+Sampling only at instruction boundaries let interrupt entry clear the
+request before the poll could see it. [Sampling through the operand
+read](../../consoles/genesis/core/video/VDP.md#interrupts) let the game
+advance. The same timing change affected two more one-million-instruction
+reports, both already at the limit. The other 1,699 reports matched.
+There are 58 early stops across 56 unique payloads.
+
+* **Ex-Mutants** — Use the standard Start pulses, then add Start for
+  six fields at 1260, 1500, 1720, 1920 and 2140 on both tapes. From
+  2400 hold Right and add B when `field % 37 < 6` and C when
+  `field % 73 < 6` on one tape. At 2800 the control character was
+  still at the entrance. The other character had passed enemies and
+  reached a ladder. At 4300 the control remained at the entrance and
+  the other run showed a retry message. In a separate pair use standard
+  Right and B movement through 2839 on both tapes. From 2840 release
+  P1 or hold Left and pulse C when `field % 60 < 6`. At 3150 the
+  characters faced opposite directions and the item counts differed.
+* **Caesars Palace** — After the standard Start pulses hold Right
+  at 1350–1419, then Up at 1420–1499. Press B for six fields at
+  1530, 1620 and 1710. On the account run add Right at 2100–2129,
+  Up at 2130–2132 and B at 2200. At 2400 this showed the new account
+  prompt while the untouched cursor remained at the welcome screen.
+  To enter a name, add Left at 2350–2379, Down at 2400–2429 and B at
+  2450, 2490, 2530 and 2570. Move Right at 2630–2659, Up at 2690–2719,
+  press B at 2750 and 2950, move Down at 3060–3064 and press B every
+  220 fields from 3120 through 4880. Use six-field B pulses throughout.
+  A password appeared by 3500 and the casino floor by 4080. To reach
+  a slot machine, add Left at 4080–4133 and Up at 4140–4199. Keep the
+  scheduled B presses through 4440. From 4450 replace later input with
+  Down through 4539 and Left at 4540–4564. Press B for six fields at
+  4575, 4650, 4725 and 4800. The paytable scrolled to the reels and
+  the payline lit up. A completed spin and password restoration still
+  need testing.
+* **Mr. Nutz – Hoppin' Mad prototype and Tyrants – Fight through Time**
+  — Compare the standard pair at 1800 and 3400. Without the timing
+  change each frame was a single color and all three sound activity
+  counters were zero. With it, Mr. Nutz moved out of dialogue and
+  across the island. Tyrants showed the island menu on the movement
+  run and player selection on the control at 3400. Strategy gameplay
+  remains unverified.
+
+All 62 new runs across these four images logged sound activity and
+zero unmapped Z80 accesses. The four 6,000-field regression anchors
+retained their pictures and sound counters. Later levels and audio
+fidelity still need verification.
+
+## T-5740 cartridge replays
+
+The [mapper and SPI save device](../../consoles/genesis/core/SRAM.md#t-5740-cartridges)
+let five more files reach the instruction limit. They contain four
+distinct releases of Pier Solar and the Great Architects, original
+`T-574013-00` and reprints `T-574023-00`, `-01` and `-02`. The Extras
+copy matches reprint B. All 1,645 earlier limit reports matched exactly.
+The only other changes were six Sega CD firmware probes. After the
+absent gate array read at `$A12001` they stop at `$400100`.
+
+For each release, start with a blank save on export NTSC and run
+`--frame 9700` with a 288,000,000 instruction limit and a two-pad tape.
+Leave P2 released. Use six-field P1 presses starting on these one-based
+fields, releasing all buttons between presses.
+
+| Fields | P1 |
+| --- | --- |
+| 1–4399 | Start every 90 fields from 300 through 1020, then at 1550, 2100, 2460, 3000, 3400, 3800 and 4150. C every 180 fields from 1450 through 4330. |
+| 4400–6000 | Up at 4420, 4660, 4900 and 5140. Right at 4510, 4750, 4990 and 5230. Start at 4600, 4850, 5340, 5640 and 5880. C at 5040, 5410, 5560, 5710 and 5960. |
+| 6001–8699 | Hold C whenever the field number modulo 27 is less than six. |
+| 8700–9199 | B at 8750, 8880, 9040 and 9130. |
+
+For the control, release P1 through field 9700. For the movement run,
+hold Down at 9200–9279, Right at 9280–9379, Left at 9380–9499 and
+Down at 9500–9700. All four reached the house dialogue by 6000.
+At 9700 the control character stood near the bed. The movement run
+scrolled the room and moved the character to the lower doorway.
+All eight runs recorded FM, DAC and PSG activity with zero unmapped
+Z80 accesses. The four 6,000-field regression anchors retained their
+frame images and audio counters.
+
+In a separate board check, replay through 2300, export the 65,536
+save bytes, power a fresh board, import the bytes and run 1400 fields
+without input. Each release reached the title instead of asking for
+a language again. This covers initial configuration. Saving and
+resuming character progress, combat, later areas and sound fidelity
+remain unverified.
+
+## Serial output and unused I/O addresses
+
+[Timed output](../../consoles/genesis/core/SERIAL.md) cleared the three
+faults on writes to an enabled transmitter. Magic Bubble reached the
+instruction limit. Aq Renkan Awa next wrote to `$400001` and Sega Channel
+requested development memory mode at `$A11000`. All 1,650 earlier limit
+reports matched exactly.
+
+The longer controller sweep found an I/O read at `$A100FE` in the retail
+release and both betas of Ballz 3D. Each had already passed the first
+million instructions. With the unused I/O page returning the prefetched
+word, all three played through that point.
+
+Use the [standard comparison](#controller-comparisons) on these four
+images. The input branch changed the fight in Ballz 3D Beta 1 at 1800.
+The other two builds showed the same arena and Magic Bubble still
+showed the fish sequence on both tapes. Use two more comparisons to
+check for ongoing player control. Keep P2 released.
+
+1. For retail Ballz 3D, Beta 2 and Magic Bubble, continue six-field
+   Start pulses every 90 fields through the pulse at 2190. Release
+   until 2300. Compare no further input against holding Right from
+   2300 through 2900 with B when `field % 37 < 6` and C when
+   `field % 43 < 6`. At 2900 the two fighters were in different
+   positions and one was airborne on the input branch. In Magic
+   Bubble the vertical stack shifted to the right wall.
+2. From the movement tape through 2900 (standard movement through
+   1800 for Beta 1), compare 500 released fields against 500 fields
+   holding Left, adding A when `field % 31 < 6` and B when
+   `field % 47 < 6`. Also hold Down in Magic Bubble. The two branches
+   produced different combat positions in all three Ballz 3D builds.
+   Magic Bubble scored 50 on the input branch and zero on the control.
+
+All 24 captures across the three comparisons recorded FM, DAC and PSG
+activity with zero unmapped Z80 accesses. The four 6,000-field anchor
+images and sound counters matched. Audio fidelity, later rounds and
+two-player operation need separate checks.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
 require separate verification. Both copies of Star Odyssey read `$A13001`
-on a different board. Three NBA Action '95 images read `$6C6261`.
-Caesars Palace and Ex-Mutants stop on memory TAS. All six reads at
-`$A12001` are Sega CD firmware probes, tracked separately from games.
-Of ten ZIP payloads over 4 MiB,
-seven still lack a supported board layout. One other ZIP contains an
-interleaved SMD image.
+on a different board. Three January NBA Action '95 betas read
+`$6C6261`. The address matches the low 24 bits of text following
+the college pointer table at offset `$2A4` from its base. Trace the
+index and compare revisions before inferring a bus device.
+
+Of 52 files stopping early, seven are firmware and four provisionally
+classified as utilities or peripheral software. The other 41 include
+14 betas and one prototype. Two oversized images still lack a supported
+layout, FX-Unit Yuki and the Virtual Console Sonic & Knuckles compilation.
+The loader also rejects two World Series Baseball betas pending inspection.
+BERZERK.ZIP contains an interleaved SMD image.
