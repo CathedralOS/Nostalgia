@@ -72,6 +72,18 @@ PIOREAD_STREAM_EX also uses the window and may request only part of a sector. Th
 
 When Dreamcast execution stops on an unsupported `0xFxxx` instruction, the probe prints the SH-4 floating-point control register (FPSCR), communication register (FPUL) and exception event register (EXPEVT). Use FPSCR to distinguish single and double precision. EXPEVT can describe an earlier exception. The probe reads these registers without retrying the instruction.
 
+### Dreamcast GD trace window
+
+Append `--trace-window <start> <count>` after an explicit GD-ROM profile and instruction budget. For example, this run logs ticks 50000 through 50015 and continues to the original stop or budget.
+
+```powershell
+./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 100000 --gdrom --trace-window 50000 16
+```
+
+Only this option extends the GD-ROM budget ceiling to 600,000,000. Start is a zero-based decimal tick. Use `0` for the first tick. Count is 1–4096. The requested window must fit inside the budget. Early stops can produce a partial or empty trace. The probe keeps the current sector window and retries media fetches without emitting duplicate ticks.
+
+Each `SH4` row uses hexadecimal fields. The tick and PC identify the start of a functional board step. All other fields describe its result, including the next PC, SR, stack pointer, procedure register, R0–R7 and exception registers. SR bit 30 selects privileged execution. Exception registers can retain previous values. Check the actual control transfer before attributing a fault. The trace includes both privilege levels and counts accepted interrupt and service steps under the same rules as the uninterrupted probe. Keep logs with guest state in an ignored local build directory.
+
 ### PS2 drawing diagnostics
 
 Every PS2 direct-entry run supplies 4 MiB of initially zero GS local memory to the [flat sprite path](../../consoles/ps2/README.md#flat-sprites-and-local-memory). When rendering starts, the probe reports completed sprites and covered pixels since the last GS reset. Pixels include any partial sprite and can include clears of already-zero memory. These counters do not measure distinct framebuffer changes or prove that a game displayed a frame. The probe releases the GS memory after reporting.
