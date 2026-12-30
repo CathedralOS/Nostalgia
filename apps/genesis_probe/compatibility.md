@@ -2240,6 +2240,67 @@ The earlier cave and combat outcomes remain replay differences.
 These checks establish continued control. They leave the accuracy
 of the changed timing and audio open.
 
+## World Championship Soccer II
+
+Six USA betas from March 1994 produced single-color pictures at field
+1800. All six recovered by 1920 without further input. On the March 3
+and 4 builds the idle run showed players on the pitch. On March 14,
+18, 23 and 24 the movement run showed the team menu. Use the dated
+builds without Alt labels. The retail USA movement run had a dim menu
+at 1800.
+
+For both inputs press P1 Start for six fields every 90 fields beginning
+at 300 through 1020. For movement only, add Right on 1350–1800 with
+B when `field % 37 < 6`. Keep P2 released. Seeing the pitch with
+both pads idle could be a demo, so check the controls separately.
+
+### Two-player exhibition
+
+Use the idle input through 1800. For retail and the four later builds
+follow the table directly. On March 3 and 4, first play the first
+two rows once, then repeat the entire table with 400 added to every
+field number. Use the original field numbers for modulo calculations.
+Leave both pads released outside the listed inputs. Each individual
+press in the first six rows lasts five fields.
+
+| Fields | P1 | P2 |
+| --- | --- | --- |
+| 1840, 2020 | Up | Released |
+| 1900, 2110 | Start | Released |
+| 2220, 2300 | Down | Released |
+| 2400, 2520, 2650, 2790 | Start | Released |
+| 3060 | Left | Right |
+| 3170, 3280, 3400, 3520, 3640 | Start | Start |
+| 3901–4189 | B when `field % 60 < 6` | Same as P1 |
+| 4190–4320 | Hold Left or Right | Released |
+
+Retail showed Sweden and Saudi Arabia, both marked PLR. At 3110
+each controller appeared under the corresponding team. At 3900
+both teams lined up for kickoff. Keeping P2 idle throughout left
+retail at controller assignment and the March 3 build at the second
+team's formation screen at the equivalent field.
+
+Compare the pitch at 4320. P1's direction changed player positions
+and scrolling in all seven builds. Continue each branch separately.
+
+* After Left, release P1 and hold P2 Left or Right on 4321–4450.
+  All seven builds responded to P2. In retail the Left run showed
+  the penalty area and the Right run showed the center circle.
+* After Right, hold P1 Left and P2 Right on 4321–4649. Add P1 C when
+  `field % 67 < 6` and P2 B when `field % 71 < 6`. Release P1 and
+  hold P2 Left or Right on 4650–4800.
+
+In the second comparison retail, March 4, 23 and 24 showed different
+play at 4800. March 4 showed a goal with Left and play continuing
+with Right. March 3 showed the same instant replay. March 14 and 18
+had blank frames on both branches. Extending P2 Right's tape with
+both pads released through 5100 showed an instant replay in both.
+Use the earlier P2 comparison to avoid these transitions.
+
+All 42 runs comparing directions had FM and DAC activity and zero
+unmapped Z80 transfers. Full matches, tournament progression, extra
+controllers and sound fidelity remain unchecked.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
