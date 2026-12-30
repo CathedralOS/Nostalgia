@@ -1577,12 +1577,79 @@ The two-thread fleet matched serial execution for all four movement
 tapes at 1800. Sonic, Ristar, Shinobi III and Gunstar Heroes retained
 their 6000-field pictures and audio counters.
 
-## Remaining groups
+## Enabling pending video interrupts
 
-Fatal Rewind passes the short scan. Both 1800-field NTSC runs with
-the Start pulses above stop after 3,356,769 instructions at address
-`$FFFFFF` with no sound CPU activity. Trace the exception leading to
-that address before attributing the stop to the processor or board.
+All 1703 NTSC files retained their short scan outcomes. Fourteen
+reports changed within the 1694 that reached the limit. Neither
+Fatal Rewind nor Sesame Street Counting Cafe changed in this scan.
+Both first showed the effect in longer replays.
+
+Use a 288 million instruction ceiling, export region and a released
+second pad. Pulse Start for six fields every 90 fields from 300
+through the pulse at 1020. The movement branch holds Right and adds
+B when `field % 37 < 6` from 1350. Compare with releasing the pad.
+
+### Fatal Rewind
+
+On cold boot the game sets the vertical handler pointer at `$FFE03E`,
+then clears it in the RAM initialization loop at `$2763C`. Instructions
+at `$224B0` and `$224B8` enable horizontal and vertical interrupts in
+succession. The [earlier pin sample](../../consoles/genesis/core/video/VDP.md#interrupts)
+now lets the CPU take level 4 while the VDP acknowledges level 6.
+Previously both regions took level 6 through the cleared pointer
+and stopped at `$FFFFFF`.
+
+On PAL both branches previously stopped after 3,837,726 instructions.
+Both now reach gameplay. At 1450 compare Left, released, Right and
+the movement branch from 1350. The scenery scrolled in opposite
+directions, and B added visible shots. At 2100 the released run had
+8490 points, Right alone 8480 and movement 9020. All 13 new PAL
+captures had FM activity and zero unmapped Z80 accesses. No DAC
+or PSG output was detected. Later levels and audio fidelity are open.
+
+NTSC still fails. The old stop at 3,356,769 instructions moved to
+3,357,177. A fresh vertical request arrives during the palette setup
+routine at `$2765C` before the new pointer write at `$2B7B8`. Check
+elapsed time during the earlier VRAM clear, including data port
+waits. Starting the pulses at 90 also stopped on the null handler.
+
+### Sesame Street Counting Cafe
+
+Both 1800-field NTSC branches changed from one silent color to the
+cafe with FM and DAC activity. After the Start pulses leave the pad
+released until 1800. Holding Right reached the kitchen at 3000.
+Alternating Right when `field % 300 < 150` and Left otherwise
+returned to the customer. Pulsing C alone when `field % 60 < 6`
+showed a jump at 3200 while the released control stood still.
+All 12 new runs had zero unmapped Z80 transfers and six had PSG
+activity. Order completion and speech fidelity still need review.
+
+### Regression checks
+
+The 14 changed reports all produced pictures at 1800 with the movement
+tape. Twelve matched the previous pictures exactly. Beast Ball showed
+play at a different position. The WWF WrestleMania arcade beta changed
+from black to character selection. All 14 retained the same active
+audio sources. Sonic Crackers still logged 320 unmapped Z80 accesses,
+first at `$7F00`. The two-thread fleet matched serial execution for
+Sonic Crackers, Tecmo Super Bowl (retail) and Counting Cafe. All four
+6000-field anchors retained their pictures and sound counters.
+
+For WWF WrestleMania – The Arcade Game, end the movement branch after
+1800. Pulse Start when `field % 60 < 6` from 1840 through 2249. On
+the beta, pad one alone stayed at selection. Mirroring those pulses
+on pad two reached an empty ring. At 6000 neither releasing both pads
+nor using Right and B on pad one from 3300 produced visible fighters.
+All beta captures were silent.
+
+On retail, use the Start pulses on pad one only. From 2250 hold Right,
+add B when `field % 37 < 6` and A when the remainder is 18–23.
+The match was paused at 3300. Replace all buttons with Start from
+3320 through 3325 and then resume the pattern. At 3900 the fighters
+were in contact. Using only the Start inputs after 1800 left the
+fighters apart. Both runs had FM, DAC and PSG activity.
+
+## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
 one color and no active sound. Tenchi o Kurau III reaches the limit
