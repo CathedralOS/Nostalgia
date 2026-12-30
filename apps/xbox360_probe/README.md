@@ -57,6 +57,9 @@ The report prints decimal PC, instruction word, access address and r3.
 
 ## Frame capture
 
+Build and run [Copperwing](../../tools/xbox360/copperwing/README.md) for
+an animated scene driven by a guest PPC64 and VMX128 loop.
+
 The [display service](../../consoles/xbox360/README.md) accepts guest PM4
 buffers. Frame modes supply 16 MiB of RAM and allow two million CPU instructions
 per frame. Select a count from 1 through 3600.
