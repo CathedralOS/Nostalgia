@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,623 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 9 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 13 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,636 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -1021,19 +1021,63 @@ through field 1800 in the January 14 and 16 builds and December 22,
 pictures and sound counters. Full innings and save behavior remain
 unverified.
 
+## Empty expansion window
+
+The January 8, 12 and 15 NBA Action '95 betas stopped near 298,000
+instructions copying a college name. All three had D0 = `$2A4`
+after scaling the index by four. At that offset the table had already
+ended. A1 held `$416C6261`, four bytes of text. The odd byte read at
+`$6C6261` samples the low byte of the following `$6600` branch,
+terminating the copy on the [floating bus](../../consoles/genesis/core/SRAM.md#expansion-registers).
+Each recorded 14 such window reads by field 600. The January 18
+table contains a pointer at the same offset and recorded no such reads.
+
+For the following NTSC export comparisons, number fields from one.
+Leave P2 released and hold P1 Start for six fields every 90 fields
+from 300 through 1020. At 1800 compare released input with Right
+from 1350, adding B when `field % 37 < 6`. For separate 2700 and
+4200 runs, start the input difference at 1950 instead. Sweep Left
+when `field % 340 < 170` and Right otherwise, adding B when
+`field % 43 < 6` and C when `field % 97 < 7`. For the paused
+NBA runs, add six fields of Start at 1810 to both branches.
+
+| Image | Observations |
+| --- | --- |
+| NBA Action '95, January 8 | Paused at 1800. After resume, the court was nearly empty and the clock appeared stuck at 2700 and 4200. |
+| January 12 | Paused at 1800. Players and the clock advanced after resume, but both input branches gave identical pictures at 2700 and 4200. Control unconfirmed. |
+| January 15 | Already on court at 1800. Without the extra Start pulse, pictures matched at 2700 and diverged at 4200, with a scoring message in the movement run. Adding Start paused play and the buttons resumed it. |
+| Beast Ball prototype | One empty read at `$62E76D`. The players and ball differed at 1800 and 4200. |
+| Aq Renkan Awa | 37 writes starting at `$400001`. The category cursor moved at both checkpoints. Still in the menu. |
+| Jiu Ji Ma Jiang II | 802 writes starting at `$400000` and one read at `$400006`. The tile cursor moved and the movement branch showed discarded tiles at 4200. Check the board and persistence. |
+
+The NBA builds had FM, DAC and PSG activity. Beast Ball had FM
+and DAC activity, Aq Renkan Awa all three and Jiu Ji Ma Jiang II
+FM and PSG. These counters cannot confirm sound quality. Across
+67 targeted runs including stops, none recorded an unmapped Z80
+access. Adding the empty-window counters preserved pictures,
+sound counters and stops on ten repeated 1800-field captures.
+The two-thread fleet matched serial execution through field 1800 on
+the January 15 movement tape and Beast Ball. Across the 1,703-file
+scan, all 1,667 previous limit reports were unchanged. Thirteen more
+files reached the limit, including six CD firmware images that probe
+`$400100`. This does not establish CD support. The final build with
+diagnostics matched the scan on all 36 earlier stops and 11 controls.
+Sonic, Ristar, Shinobi III and Gunstar Heroes retained the same
+6000-field framebuffer bytes and sound counters.
+
 ## Remaining groups
 
-Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
-require separate verification. The Beavis and Butt-Head beta reads
-`$400000` at PC `$1E4EE` during the longer replay. Its 2 MiB layout
-has no SF marker and the retail release completes the same replay.
-Three January NBA Action '95 betas read
-`$6C6261`. The address matches the low 24 bits of text following
-the college pointer table at offset `$2A4` from its base. Trace the
-index and compare revisions before inferring a bus device.
+Sonic Jam 6 reaches the limit but both 1800-field pictures have
+one color and no active sound. Super Mario World 64 now stops on
+an odd word read at `$035FC1` after 8227 empty reads. Tenchi o
+Kurau III reaches the limit but stops on `$00D7` at `$FFC034` in
+the longer runs. Check missing cartridge hardware in all three.
+The Beavis and Butt-Head beta scans 2,097,152 words starting at
+`$400000` before faulting at `$800000`, still at PC `$1E4EE`.
+The retail release completes the same replay.
 
-Of 36 files stopping early, seven are firmware and four provisionally
-classified as utilities or peripheral software. The other 25 include
-10 betas. Two oversized images still lack a supported
+Of 23 files stopping early, one is firmware and four are provisionally
+classified as utilities or peripheral software. The other 18 include
+seven betas. Two oversized images still lack a supported
 layout, FX-Unit Yuki and the Virtual Console Sonic & Knuckles compilation.
 BERZERK.ZIP contains an interleaved SMD image.
