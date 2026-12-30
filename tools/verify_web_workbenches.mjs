@@ -128,7 +128,8 @@ async function verifyScph1001(optionalChdPath) {
   const mcPtr = Number(app.save_ram_ptr(state));
   const mcLen = Number(app.save_ram_len(state));
   assert(mcLen === 131072, `expected 131072-byte MemCard, got ${mcLen}`);
-  new Uint8Array(app.memory.buffer, mcPtr, 2).set([0x4D, 0x43]);
+  const mcView = new Uint8Array(app.memory.buffer, mcPtr, 256);
+  assert(mcView[0] === 0x4D && mcView[1] === 0x43 && mcView[127] === 0x0E && mcView[128] === 0xA0, 'expected pre-formatted 15-block PS1 Memory Card');
   assert(Number(app.load_save_ram(state, mcLen)) === 1, 'load_save_ram(.mcr) failed');
 
   // 5. Optional commercial CHD streaming + live swap_disc + WASM32 FPS benchmark
@@ -163,7 +164,10 @@ async function verifyNus001() {
   assert(Number(app.l2_ready(state)) === 1, 'nus001 l2_ready != 1');
   assert(Number(app.audio_sample_rate(state)) === 44100, 'nus001 audio_sample_rate != 44100');
   assert(Number(app.save_ram_len(state)) === 131072, 'nus001 save_ram_len != 131072');
-  console.log(`[PASS] site/nus001.html: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} l2=OK wgsl=${wgsl.length}B ${(N * 1000 / elapsed).toFixed(1)} FPS`);
+  assert(Number(app.quick_load(state)) === 0, 'nus001 quick_load before save must return 0');
+  assert(Number(app.quick_save(state)) === 1, 'nus001 quick_save failed');
+  assert(Number(app.quick_load(state)) === 1, 'nus001 quick_load after save failed');
+  console.log(`[PASS] site/nus001.html: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} l2=OK qs/ql=OK wgsl=${wgsl.length}B ${(N * 1000 / elapsed).toFixed(1)} FPS`);
 }
 
 async function verifySimple(filename) {
