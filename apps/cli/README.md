@@ -44,7 +44,7 @@ To catch a logo that disappears before the end of a long run, use a cycle limit 
 nostalgia_cli run "disc.iso" --console gc --frames 1 --cycles 180000000 --first-picture --diag --capture startup.ppm
 ```
 
-At each VI rollover the [picture sampler](runners/gamecube/picture.omg) checks the displayed YUYV buffer for horizontal luma contrast on at least three sampled lines. A match ends the run early. The report counts only complete budget frames, so `Frames` may be zero. Use `Core Cycles` and `VI_Frames` to locate the capture.
+At each VI rollover the [picture sampler](runners/gamecube/picture.omg) checks the displayed YUYV buffer for horizontal luma contrast on at least three sampled lines. It skips narrow top and bottom margins to reduce false matches from uninitialized borders. A match ends the run early. The report counts only complete budget frames, so `Frames` may be zero. Use `Core Cycles` and `VI_Frames` to locate the capture.
 
 If the budget expires without a match, the CLI returns a nonzero status and still writes the final image when requested. Dim logos may be missed and corrupted buffers can trigger the sampler. Review the image for identifiable game output and repeat the run to check the frame hash. Use a separate fixed-budget run to assess input or gameplay.
 
