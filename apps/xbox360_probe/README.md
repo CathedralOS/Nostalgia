@@ -75,6 +75,11 @@ For an independent pixel check, run
 It generates an animated test guest and compares every RGB byte with a
 floating-point reference, including clipped triangles and depth ordering.
 
+For [programmable draws](../../consoles/xbox360/xenos/shader/README.md),
+run `python -B -m tools.xbox360.xenos.verify build/xbox360/omega-program.exe`
+from the repository root. It builds temporary XEXs and checks projected UVs,
+constant updates, texture addressing, filtering and rejection diagnostics.
+
 | Exit | Meaning |
 | --- | --- |
 | 0 | System call stop |
