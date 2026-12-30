@@ -1,0 +1,1017 @@
+// 4 KB Dirty-Page Delta Checkpoint Engine for Game Boy Advance (`reaches none`).
+//
+// Captures a full `GbaDeltaBase` snapshot once (clearing `GbaBoard`'s 4 KB
+// dirty-page bitmaps), then captures lightweight `GbaDeltaSnapshot` branches
+// storing ONLY the dirty 4 KB EWRAM/IWRAM/VRAM pages (plus Palette/OAM/SaveRAM
+// only when modified) into a caller-supplied byte buffer so zero giant stack
+// frames are allocated.
+//
+// `restore_gba_delta` restores ONLY `(current_dirty | delta_dirty)` pages from
+// `base` and `delta` (copying ~8-32 KB instead of ~392-520 KB on typical
+// branches), restores `GbaConsoleState`, invalidates derived TLB / OAM /
+// Tier 1 SMC code-page generations and bumps `cache_epoch`, and sets the live
+// board's dirty bitmaps to `delta`'s dirty bitmaps.
+
+use {silicon_core}/event_wheel.omg;
+use bus/memory_map.omg;
+use console.omg;
+
+public const DELTA_PAGE_BYTES: u64 = |memory_map|::DIRTY_PAGE_BYTES;
+public const DELTA_EWRAM_PAGES: u64 = |memory_map|::DIRTY_EWRAM_PAGE_COUNT;
+public const DELTA_IWRAM_PAGES: u64 = |memory_map|::DIRTY_IWRAM_PAGE_COUNT;
+public const DELTA_VRAM_PAGES: u64 = |memory_map|::DIRTY_VRAM_PAGE_COUNT;
+public const DELTA_MAX_PAGES: u64 = |memory_map|::DIRTY_TOTAL_RAM_PAGES;
+public const DELTA_MAX_PAGE_BYTES: u64 = 393_216u64;
+public const DELTA_MAX_STORAGE_BYTES: u64 = 524_288u64;
+
+// Full baseline checkpoint (plain zero-valid Value type suitable for OS-page
+// allocation via `pages::allocate_zeroed` or caller-owned heap storage).
+public data GbaDeltaBase {
+    state: |console|::GbaConsoleState;
+    ewram: [u8; 262144];
+    iwram: [u8; 32768];
+    vram: [u8; 98304];
+    palette_ram: [u8; 1024];
+    oam: [u8; 1024];
+    save_ram: [u8; 131072];
+    ewram_len: u64;
+    iwram_len: u64;
+    vram_len: u64;
+    palette_len: u64;
+    oam_len: u64;
+    save_ram_len: u64;
+    valid: bool8;
+}
+
+// Compact delta checkpoint metadata + optional 1 KB Palette/OAM buffers.
+// Packed dirty 4 KB RAM pages (and optional dirty SaveRAM) live in a
+// caller-supplied byte slice so callers size storage to actual branch depth.
+public data GbaDeltaSnapshot {
+    state: |console|::GbaConsoleState;
+    dirty_ewram_pages: u64;
+    dirty_iwram_vram_pages: u64;
+    dirty_aux_mask: u32;
+    dirty_page_count: u32;
+    page_bytes_used: u64;
+    total_bytes_used: u64;
+    palette_ram: [u8; 1024];
+    oam: [u8; 1024];
+    has_save_ram: bool8;
+    save_ram_len: u64;
+    valid: bool8;
+}
+
+public data GbaDeltaCaptureResult [copy] {
+    case Ok(dirty_page_count: u32, bytes_written: u64);
+    case BufferTooSmall(required_bytes: u64);
+    case InvalidBase;
+}
+
+public data GbaDeltaRestoreResult [copy] {
+    case Ok(pages_restored_from_base: u32, pages_restored_from_delta: u32);
+    case InvalidSnapshot;
+    case MemorySizeMismatch;
+    case TruncatedDeltaBuffer;
+}
+
+data PageRestoreAcc [copy] {
+    delta_slot: u64;
+    from_base: u32;
+    from_delta: u32;
+}
+
+// ============================================================================
+// Pure-Omega Bit & Slice Copy Primitives
+// ============================================================================
+
+machine popcount_u64(
+    mask: u64
+) -> u32
+    reaches none
+{
+    let x1: u64 = mask -% ((mask >> 1u64) & 0x5555_5555_5555_5555u64);
+    let x2: u64 = (x1 & 0x3333_3333_3333_3333u64) +% ((x1 >> 2u64) & 0x3333_3333_3333_3333u64);
+    let x3: u64 = (x2 +% (x2 >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    (((x3 *% 0x0101_0101_0101_0101u64) >> 56u64) & 0xFFu64) as u32
+}
+
+public machine count_dirty_pages(
+    dirty_ewram_pages: u64,
+    dirty_iwram_vram_pages: u64
+) -> u32
+    reaches none
+{
+    let ew_cnt: u32 = popcount_u64(dirty_ewram_pages);
+    let iw_vr_cnt: u32 = popcount_u64(dirty_iwram_vram_pages & |memory_map|::DIRTY_ALL_IWRAM_VRAM_PAGES);
+    ew_cnt +% iw_vr_cnt
+}
+
+public machine required_delta_bytes(
+    board: @|memory_map|::GbaBoard,
+    save_ram_len: u64
+) -> u64
+    reaches none
+{
+    let pages: u64 = count_dirty_pages(board.dirty_ewram_pages, board.dirty_iwram_vram_pages) as u64;
+    let page_bytes: u64 = pages *% DELTA_PAGE_BYTES;
+    let save_bytes: u64 = match (board.dirty_aux_mask & |memory_map|::DIRTY_AUX_SAVE_RAM) != 0u32 {
+        true -> save_ram_len,
+        false -> 0u64
+    };
+    page_bytes +% save_bytes
+}
+
+machine copy_byte_range(
+    src: @[u8],
+    src_off: u64,
+    dst: @mutable [u8],
+    dst_off: u64,
+    count: u64
+)
+    reaches none
+{
+    let ok: bool8 = (src_off <= src.length) && (count <= (src.length - src_off)) && (dst_off <= dst.length) && (count <= (dst.length - dst_off));
+    transition ok && (count > 0u64) {
+        false -> {},
+        true -> copy_loop(src, src_off, dst, dst_off, 0u64, count)
+    }
+
+    machine copy_loop(
+        src: @[u8],
+        src_off: u64,
+        dst: @mutable [u8],
+        dst_off: u64,
+        idx: u64,
+        count: u64
+    )
+        requires src_off <= src.length && count <= (src.length - src_off) && dst_off <= dst.length && count <= (dst.length - dst_off) && idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx < count {
+            false -> {},
+            true -> copy_one(src, src_off, dst, dst_off, idx, count)
+        }
+    }
+
+    machine copy_one(
+        src: @[u8],
+        src_off: u64,
+        dst: @mutable [u8],
+        dst_off: u64,
+        idx: u64,
+        count: u64
+    )
+        requires src_off <= src.length && count <= (src.length - src_off) && dst_off <= dst.length && count <= (dst.length - dst_off) && idx < count
+        terminates by count - idx
+        reaches none
+    {
+        dst[dst_off + idx] = src[src_off + idx];
+        copy_loop(src, src_off, dst, dst_off, idx + 1u64, count);
+    }
+}
+
+machine clamp_u64(
+    val: u64,
+    limit: u64
+) -> u64
+    ensures result <= limit
+    reaches none
+{
+    transition val > limit {
+        true -> limit,
+        false -> val
+    }
+}
+
+machine page_chunk_len(
+    bank_len: u64,
+    page_offset: u64
+) -> u64
+    ensures result <= DELTA_PAGE_BYTES
+    reaches none
+{
+    transition page_offset < bank_len {
+        false -> 0u64,
+        true -> clamp_u64(bank_len - page_offset, DELTA_PAGE_BYTES)
+    }
+}
+
+// ============================================================================
+// Architectural State Copy Helpers (`GbaConsoleState` / `GbaBoard` / `EventWheel`)
+// ============================================================================
+
+machine copy_event_wheel(
+    src: @|event_wheel|::EventWheel<32>,
+    dst: @mutable |event_wheel|::EventWheel<32>
+)
+    reaches none
+{
+    let count: u64 = clamp_u64(src.count, 32u64);
+    dst.count = count;
+    dst.next_sequence = src.next_sequence;
+    copy_entries(src, dst, 0u64, count);
+
+    machine copy_entries(
+        src: @|event_wheel|::EventWheel<32>,
+        dst: @mutable |event_wheel|::EventWheel<32>,
+        idx: u64,
+        limit: u64
+    )
+        requires idx <= limit && limit <= 32u64
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> {},
+            true -> copy_one_entry(src, dst, idx, limit)
+        }
+    }
+
+    machine copy_one_entry(
+        src: @|event_wheel|::EventWheel<32>,
+        dst: @mutable |event_wheel|::EventWheel<32>,
+        idx: u64,
+        limit: u64
+    )
+        requires idx < limit && limit <= 32u64
+        terminates by limit - idx
+        reaches none
+    {
+        dst.entries[idx] = src.entries[idx];
+        copy_entries(src, dst, idx + 1u64, limit);
+    }
+}
+
+machine copy_board_architectural(
+    src: @|memory_map|::GbaBoard,
+    dst: @mutable |memory_map|::GbaBoard
+)
+    reaches none
+{
+    dst.interrupts = src.interrupts;
+    dst.timers = src.timers;
+    dst.dma = src.dma;
+    dst.ppu = src.ppu;
+    dst.apu = src.apu;
+    dst.sio = src.sio;
+    dst.cartridge = src.cartridge;
+    dst.keyinput = src.keyinput;
+    dst.keycnt = src.keycnt;
+    dst.waitcnt = src.waitcnt;
+    dst.rom_wait_n16 = src.rom_wait_n16;
+    dst.rom_wait_s16 = src.rom_wait_s16;
+    dst.rom_wait_n32 = src.rom_wait_n32;
+    dst.rom_wait_s32 = src.rom_wait_s32;
+    dst.sram_wait = src.sram_wait;
+    dst.bios_latch = src.bios_latch;
+    dst.open_bus_latch = src.open_bus_latch;
+    dst.cpu_pc = src.cpu_pc;
+    dst.cpu_thumb = src.cpu_thumb;
+    dst.prefetch_head = src.prefetch_head;
+    dst.prefetch_tail = src.prefetch_tail;
+    dst.prefetch_count = src.prefetch_count;
+    dst.prefetch_active = src.prefetch_active;
+    dst.prefetch_countdown = src.prefetch_countdown;
+    dst.prefetch_region = src.prefetch_region;
+    dst.dma_cycles_accumulated = src.dma_cycles_accumulated;
+    dst.horizon_invalidated = src.horizon_invalidated;
+    dst.dma_pending_immediate = src.dma_pending_immediate;
+    dst.dirty_ewram_pages = src.dirty_ewram_pages;
+    dst.dirty_iwram_vram_pages = src.dirty_iwram_vram_pages;
+    dst.dirty_aux_mask = src.dirty_aux_mask;
+}
+
+machine copy_console_state(
+    src: @|console|::GbaConsoleState,
+    dst: @mutable |console|::GbaConsoleState
+)
+    reaches none
+{
+    dst.cpu = src.cpu;
+    copy_board_architectural(@src.board, @mutable dst.board);
+    copy_event_wheel(@src.event_wheel, @mutable dst.event_wheel);
+    dst.cache_epoch = src.cache_epoch;
+    dst.last_smc_invalidations = src.last_smc_invalidations;
+    dst.tier1_enabled = src.tier1_enabled;
+    dst.tier1_blocks_executed = src.tier1_blocks_executed;
+    dst.tier1_ops_executed = src.tier1_ops_executed;
+    dst.tier2_enabled = src.tier2_enabled;
+    dst.tier2_blocks_executed = src.tier2_blocks_executed;
+    dst.console_index = src.console_index;
+}
+
+machine copy_console_to_state<'mem>(
+    src: @|console|::GbaConsole<'mem>,
+    dst: @mutable |console|::GbaConsoleState
+)
+    reaches none
+{
+    dst.cpu = src.cpu;
+    copy_board_architectural(@src.board, @mutable dst.board);
+    copy_event_wheel(@src.event_wheel, @mutable dst.event_wheel);
+    dst.cache_epoch = src.cache_epoch;
+    dst.last_smc_invalidations = src.last_smc_invalidations;
+    dst.tier1_enabled = src.tier1_enabled;
+    dst.tier1_blocks_executed = src.tier1_blocks_executed;
+    dst.tier1_ops_executed = src.tier1_ops_executed;
+    dst.tier2_enabled = src.tier2_enabled;
+    dst.tier2_blocks_executed = src.tier2_blocks_executed;
+    dst.console_index = src.console_index;
+}
+
+machine copy_state_to_console<'mem>(
+    src: @|console|::GbaConsoleState,
+    dst: @mutable |console|::GbaConsole<'mem>
+)
+    reaches none
+{
+    dst.cpu = src.cpu;
+    copy_board_architectural(@src.board, @mutable dst.board);
+    copy_event_wheel(@src.event_wheel, @mutable dst.event_wheel);
+    dst.cache_epoch = src.cache_epoch;
+    dst.last_smc_invalidations = src.last_smc_invalidations;
+    dst.tier1_enabled = src.tier1_enabled;
+    dst.tier1_blocks_executed = src.tier1_blocks_executed;
+    dst.tier1_ops_executed = src.tier1_ops_executed;
+    dst.tier2_enabled = src.tier2_enabled;
+    dst.tier2_blocks_executed = src.tier2_blocks_executed;
+    dst.console_index = src.console_index;
+}
+
+// ============================================================================
+// Page Packing & Sparse Page Restore Loops
+// ============================================================================
+
+machine pack_dirty_bank_pages(
+    live_bank: @[u8],
+    dirty_mask: u64,
+    bit_offset: u64,
+    page_count: u64,
+    out_delta_bytes: @mutable [u8],
+    start_slot: u64
+) -> u64
+    requires page_count <= 64u64
+    reaches none
+{
+    transition dirty_mask == 0u64 {
+        true -> start_slot,
+        false -> scan_pages(live_bank, dirty_mask, bit_offset, 0u64, page_count, out_delta_bytes, start_slot)
+    }
+
+    machine scan_pages(
+        live_bank: @[u8],
+        dirty_mask: u64,
+        bit_offset: u64,
+        page_idx: u64,
+        page_count: u64,
+        out_delta_bytes: @mutable [u8],
+        slot: u64
+    ) -> u64
+        requires page_idx <= page_count && page_count <= 64u64
+        terminates by page_count - page_idx
+        reaches none
+    {
+        transition page_idx < page_count {
+            false -> slot,
+            true -> check_one_page(live_bank, dirty_mask, bit_offset, page_idx, page_count, out_delta_bytes, slot)
+        }
+    }
+
+    machine check_one_page(
+        live_bank: @[u8],
+        dirty_mask: u64,
+        bit_offset: u64,
+        page_idx: u64,
+        page_count: u64,
+        out_delta_bytes: @mutable [u8],
+        slot: u64
+    ) -> u64
+        requires page_idx < page_count && page_count <= 64u64
+        terminates by page_count - page_idx
+        reaches none
+    {
+        let bit: u64 = 1u64 <<% ((bit_offset +% page_idx) & 63u64);
+        let is_dirty: bool8 = (dirty_mask & bit) != 0u64;
+        let next_slot: u64 = match is_dirty {
+            false -> slot,
+            true -> write_one_page(live_bank, page_idx, out_delta_bytes, slot)
+        };
+        scan_pages(live_bank, dirty_mask, bit_offset, page_idx + 1u64, page_count, out_delta_bytes, next_slot)
+    }
+
+    machine write_one_page(
+        live_bank: @[u8],
+        page_idx: u64,
+        out_delta_bytes: @mutable [u8],
+        slot: u64
+    ) -> u64
+        reaches none
+    {
+        let page_off: u64 = page_idx *% DELTA_PAGE_BYTES;
+        let dst_off: u64 = slot *% DELTA_PAGE_BYTES;
+        let chunk: u64 = page_chunk_len(live_bank.length, page_off);
+        copy_byte_range(live_bank, page_off, out_delta_bytes, dst_off, chunk);
+        slot +% 1u64
+    }
+}
+
+machine restore_bank_pages(
+    base_bank: @[u8],
+    live_bank: @mutable [u8],
+    cur_dirty_mask: u64,
+    delta_dirty_mask: u64,
+    bit_offset: u64,
+    page_count: u64,
+    delta_bytes: @[u8],
+    acc: PageRestoreAcc
+) -> PageRestoreAcc
+    requires page_count <= 64u64
+    reaches none
+{
+    let union_mask: u64 = cur_dirty_mask | delta_dirty_mask;
+    transition union_mask == 0u64 {
+        true -> acc,
+        false -> scan_restore(base_bank, live_bank, cur_dirty_mask, delta_dirty_mask, bit_offset, 0u64, page_count, delta_bytes, acc)
+    }
+
+    machine scan_restore(
+        base_bank: @[u8],
+        live_bank: @mutable [u8],
+        cur_dirty_mask: u64,
+        delta_dirty_mask: u64,
+        bit_offset: u64,
+        page_idx: u64,
+        page_count: u64,
+        delta_bytes: @[u8],
+        acc: PageRestoreAcc
+    ) -> PageRestoreAcc
+        requires page_idx <= page_count && page_count <= 64u64
+        terminates by page_count - page_idx
+        reaches none
+    {
+        transition page_idx < page_count {
+            false -> acc,
+            true -> step_restore(base_bank, live_bank, cur_dirty_mask, delta_dirty_mask, bit_offset, page_idx, page_count, delta_bytes, acc)
+        }
+    }
+
+    machine step_restore(
+        base_bank: @[u8],
+        live_bank: @mutable [u8],
+        cur_dirty_mask: u64,
+        delta_dirty_mask: u64,
+        bit_offset: u64,
+        page_idx: u64,
+        page_count: u64,
+        delta_bytes: @[u8],
+        acc: PageRestoreAcc
+    ) -> PageRestoreAcc
+        requires page_idx < page_count && page_count <= 64u64
+        terminates by page_count - page_idx
+        reaches none
+    {
+        let bit: u64 = 1u64 <<% ((bit_offset +% page_idx) & 63u64);
+        let in_delta: bool8 = (delta_dirty_mask & bit) != 0u64;
+        let in_cur: bool8 = (cur_dirty_mask & bit) != 0u64;
+        let next_acc: PageRestoreAcc = match in_delta {
+            true -> restore_from_delta(live_bank, page_idx, delta_bytes, acc),
+            false ->
+                match in_cur {
+                    true -> restore_from_base(base_bank, live_bank, page_idx, acc),
+                    false -> acc
+                }
+        };
+        scan_restore(base_bank, live_bank, cur_dirty_mask, delta_dirty_mask, bit_offset, page_idx + 1u64, page_count, delta_bytes, next_acc)
+    }
+
+    machine restore_from_delta(
+        live_bank: @mutable [u8],
+        page_idx: u64,
+        delta_bytes: @[u8],
+        acc: PageRestoreAcc
+    ) -> PageRestoreAcc
+        reaches none
+    {
+        let page_off: u64 = page_idx *% DELTA_PAGE_BYTES;
+        let src_off: u64 = acc.delta_slot *% DELTA_PAGE_BYTES;
+        let chunk: u64 = page_chunk_len(live_bank.length, page_off);
+        copy_byte_range(delta_bytes, src_off, live_bank, page_off, chunk);
+        PageRestoreAcc {
+            delta_slot: acc.delta_slot +% 1u64,
+            from_base: acc.from_base,
+            from_delta: acc.from_delta +% 1u32
+        }
+    }
+
+    machine restore_from_base(
+        base_bank: @[u8],
+        live_bank: @mutable [u8],
+        page_idx: u64,
+        acc: PageRestoreAcc
+    ) -> PageRestoreAcc
+        reaches none
+    {
+        let page_off: u64 = page_idx *% DELTA_PAGE_BYTES;
+        let chunk: u64 = page_chunk_len(live_bank.length, page_off);
+        copy_byte_range(base_bank, page_off, live_bank, page_off, chunk);
+        PageRestoreAcc {
+            delta_slot: acc.delta_slot,
+            from_base: acc.from_base +% 1u32,
+            from_delta: acc.from_delta
+        }
+    }
+}
+
+machine base_lengths_match<'mem>(
+    memory: @|memory_map|::GbaMemoryBacking<'mem>,
+    base: @GbaDeltaBase
+) -> bool8
+    reaches none
+{
+    (memory.ewram.length == base.ewram_len) && (memory.iwram.length == base.iwram_len) && (memory.vram.length == base.vram_len) && (memory.palette_ram.length == base.palette_len)
+        && (memory.oam.length == base.oam_len) && (memory.save_ram.length == base.save_ram_len)
+}
+
+machine capture_base_ram<'mem>(
+    memory: @|memory_map|::GbaMemoryBacking<'mem>,
+    out_base: @mutable GbaDeltaBase
+)
+    reaches none
+{
+    let ew_len: u64 = clamp_u64(memory.ewram.length, |memory_map|::EWRAM_SIZE);
+    let iw_len: u64 = clamp_u64(memory.iwram.length, |memory_map|::IWRAM_SIZE);
+    let vr_len: u64 = clamp_u64(memory.vram.length, |memory_map|::VRAM_SIZE);
+    let pal_len: u64 = clamp_u64(memory.palette_ram.length, |memory_map|::PALETTE_SIZE);
+    let oam_len: u64 = clamp_u64(memory.oam.length, |memory_map|::OAM_SIZE);
+    let save_len: u64 = clamp_u64(memory.save_ram.length, |memory_map|::SAVE_RAM_SIZE);
+    copy_byte_range(memory.ewram[..], 0u64, @mutable out_base.ewram[..], 0u64, ew_len);
+    copy_byte_range(memory.iwram[..], 0u64, @mutable out_base.iwram[..], 0u64, iw_len);
+    copy_byte_range(memory.vram[..], 0u64, @mutable out_base.vram[..], 0u64, vr_len);
+    copy_byte_range(memory.palette_ram[..], 0u64, @mutable out_base.palette_ram[..], 0u64, pal_len);
+    copy_byte_range(memory.oam[..], 0u64, @mutable out_base.oam[..], 0u64, oam_len);
+    copy_byte_range(memory.save_ram[..], 0u64, @mutable out_base.save_ram[..], 0u64, save_len);
+    out_base.ewram_len = memory.ewram.length;
+    out_base.iwram_len = memory.iwram.length;
+    out_base.vram_len = memory.vram.length;
+    out_base.palette_len = memory.palette_ram.length;
+    out_base.oam_len = memory.oam.length;
+    out_base.save_ram_len = memory.save_ram.length;
+    out_base.valid = true;
+}
+
+machine capture_delta_ram<'mem>(
+    board: @|memory_map|::GbaBoard,
+    memory: @|memory_map|::GbaMemoryBacking<'mem>,
+    base: @GbaDeltaBase,
+    out_snapshot: @mutable GbaDeltaSnapshot,
+    out_delta_bytes: @mutable [u8]
+) -> GbaDeltaCaptureResult
+    reaches none
+{
+    let dirty_ew: u64 = board.dirty_ewram_pages;
+    let dirty_iw_vr: u64 = board.dirty_iwram_vram_pages & |memory_map|::DIRTY_ALL_IWRAM_VRAM_PAGES;
+    let dirty_aux: u32 = board.dirty_aux_mask & |memory_map|::DIRTY_ALL_AUX;
+    let save_len: u64 = clamp_u64(memory.save_ram.length, |memory_map|::SAVE_RAM_SIZE);
+    let page_cnt: u32 = count_dirty_pages(dirty_ew, dirty_iw_vr);
+    let page_bytes: u64 = (page_cnt as u64) *% DELTA_PAGE_BYTES;
+    let has_save: bool8 = (dirty_aux & |memory_map|::DIRTY_AUX_SAVE_RAM) != 0u32;
+    let save_bytes: u64 = match has_save {
+        true -> save_len,
+        false -> 0u64
+    };
+    let needed: u64 = page_bytes +% save_bytes;
+    let lengths_ok: bool8 = base_lengths_match(memory, base);
+    transition {
+        (!base.valid) || (!lengths_ok) -> GbaDeltaCaptureResult::InvalidBase,
+        out_delta_bytes.length < needed -> GbaDeltaCaptureResult::BufferTooSmall { required_bytes: needed },
+        _ -> commit_delta_ram(memory, dirty_ew, dirty_iw_vr, dirty_aux, page_cnt, page_bytes, has_save, save_len, needed, out_snapshot, out_delta_bytes)
+    }
+
+    machine commit_delta_ram(
+        memory: @|memory_map|::GbaMemoryBacking<'mem>,
+        dirty_ew: u64,
+        dirty_iw_vr: u64,
+        dirty_aux: u32,
+        page_cnt: u32,
+        page_bytes: u64,
+        has_save: bool8,
+        save_len: u64,
+        needed: u64,
+        out_snapshot: @mutable GbaDeltaSnapshot,
+        out_delta_bytes: @mutable [u8]
+    ) -> GbaDeltaCaptureResult
+        reaches none
+    {
+        let slot1: u64 = pack_dirty_bank_pages(memory.ewram[..], dirty_ew, 0u64, DELTA_EWRAM_PAGES, out_delta_bytes, 0u64);
+        let slot2: u64 = pack_dirty_bank_pages(memory.iwram[..], dirty_iw_vr, 0u64, DELTA_IWRAM_PAGES, out_delta_bytes, slot1);
+        let _slot3: u64 = pack_dirty_bank_pages(memory.vram[..], dirty_iw_vr, |memory_map|::DIRTY_VRAM_BIT_SHIFT, DELTA_VRAM_PAGES, out_delta_bytes, slot2);
+        match (dirty_aux & |memory_map|::DIRTY_AUX_PALETTE) != 0u32 {
+            true ->
+                copy_byte_range(
+                    memory.palette_ram[..],
+                    0u64,
+                    @mutable out_snapshot.palette_ram[..],
+                    0u64,
+                    clamp_u64(memory.palette_ram.length, |memory_map|::PALETTE_SIZE)
+                ),
+            false -> {}
+        };
+        match (dirty_aux & |memory_map|::DIRTY_AUX_OAM) != 0u32 {
+            true -> copy_byte_range(memory.oam[..], 0u64, @mutable out_snapshot.oam[..], 0u64, clamp_u64(memory.oam.length, |memory_map|::OAM_SIZE)),
+            false -> {}
+        };
+        match has_save {
+            true -> copy_byte_range(memory.save_ram[..], 0u64, out_delta_bytes, page_bytes, save_len),
+            false -> {}
+        };
+        out_snapshot.dirty_ewram_pages = dirty_ew;
+        out_snapshot.dirty_iwram_vram_pages = dirty_iw_vr;
+        out_snapshot.dirty_aux_mask = dirty_aux;
+        out_snapshot.dirty_page_count = page_cnt;
+        out_snapshot.page_bytes_used = page_bytes;
+        out_snapshot.total_bytes_used = needed;
+        out_snapshot.has_save_ram = has_save;
+        out_snapshot.save_ram_len = save_len;
+        out_snapshot.valid = true;
+        GbaDeltaCaptureResult::Ok { dirty_page_count: page_cnt, bytes_written: needed }
+    }
+}
+
+machine restore_ram_from_base_and_delta<'mem>(
+    memory: @mutable |memory_map|::GbaMemoryBacking<'mem>,
+    base: @GbaDeltaBase,
+    snapshot: @GbaDeltaSnapshot,
+    delta_bytes: @[u8],
+    cur_ewram_dirty: u64,
+    cur_iwram_vram_dirty: u64,
+    cur_aux_dirty: u32
+) -> PageRestoreAcc
+    reaches none
+{
+    let acc0: PageRestoreAcc = PageRestoreAcc { delta_slot: 0u64, from_base: 0u32, from_delta: 0u32 };
+    let acc1: PageRestoreAcc = restore_bank_pages(
+        @base.ewram[..],
+        @mutable memory.ewram[..],
+        cur_ewram_dirty,
+        snapshot.dirty_ewram_pages,
+        0u64,
+        DELTA_EWRAM_PAGES,
+        delta_bytes,
+        acc0
+    );
+    let acc2: PageRestoreAcc = restore_bank_pages(
+        @base.iwram[..],
+        @mutable memory.iwram[..],
+        cur_iwram_vram_dirty,
+        snapshot.dirty_iwram_vram_pages,
+        0u64,
+        DELTA_IWRAM_PAGES,
+        delta_bytes,
+        acc1
+    );
+    let acc3: PageRestoreAcc = restore_bank_pages(
+        @base.vram[..],
+        @mutable memory.vram[..],
+        cur_iwram_vram_dirty,
+        snapshot.dirty_iwram_vram_pages,
+        |memory_map|::DIRTY_VRAM_BIT_SHIFT,
+        DELTA_VRAM_PAGES,
+        delta_bytes,
+        acc2
+    );
+
+    let pal_len: u64 = clamp_u64(memory.palette_ram.length, |memory_map|::PALETTE_SIZE);
+    let oam_len: u64 = clamp_u64(memory.oam.length, |memory_map|::OAM_SIZE);
+    let save_len: u64 = clamp_u64(memory.save_ram.length, |memory_map|::SAVE_RAM_SIZE);
+
+    let pal_in_delta: bool8 = (snapshot.dirty_aux_mask & |memory_map|::DIRTY_AUX_PALETTE) != 0u32;
+    let pal_in_cur: bool8 = (cur_aux_dirty & |memory_map|::DIRTY_AUX_PALETTE) != 0u32;
+    match pal_in_delta {
+        true -> copy_byte_range(@snapshot.palette_ram[..], 0u64, @mutable memory.palette_ram[..], 0u64, pal_len),
+        false ->
+            match pal_in_cur {
+                true -> copy_byte_range(@base.palette_ram[..], 0u64, @mutable memory.palette_ram[..], 0u64, pal_len),
+                false -> {}
+            }
+    };
+
+    let oam_in_delta: bool8 = (snapshot.dirty_aux_mask & |memory_map|::DIRTY_AUX_OAM) != 0u32;
+    let oam_in_cur: bool8 = (cur_aux_dirty & |memory_map|::DIRTY_AUX_OAM) != 0u32;
+    match oam_in_delta {
+        true -> copy_byte_range(@snapshot.oam[..], 0u64, @mutable memory.oam[..], 0u64, oam_len),
+        false ->
+            match oam_in_cur {
+                true -> copy_byte_range(@base.oam[..], 0u64, @mutable memory.oam[..], 0u64, oam_len),
+                false -> {}
+            }
+    };
+
+    let save_in_delta: bool8 = snapshot.has_save_ram && ((snapshot.dirty_aux_mask & |memory_map|::DIRTY_AUX_SAVE_RAM) != 0u32);
+    let save_in_cur: bool8 = (cur_aux_dirty & |memory_map|::DIRTY_AUX_SAVE_RAM) != 0u32;
+    match save_in_delta {
+        true -> copy_byte_range(delta_bytes, snapshot.page_bytes_used, @mutable memory.save_ram[..], 0u64, clamp_u64(snapshot.save_ram_len, save_len)),
+        false ->
+            match save_in_cur {
+                true -> copy_byte_range(@base.save_ram[..], 0u64, @mutable memory.save_ram[..], 0u64, save_len),
+                false -> {}
+            }
+    };
+
+    acc3
+}
+
+machine restore_ram_from_base_only<'mem>(
+    memory: @mutable |memory_map|::GbaMemoryBacking<'mem>,
+    base: @GbaDeltaBase,
+    cur_ewram_dirty: u64,
+    cur_iwram_vram_dirty: u64,
+    cur_aux_dirty: u32
+) -> u32
+    reaches none
+{
+    let empty_delta: @[u8] = @base.palette_ram[0u64..0u64];
+    let acc0: PageRestoreAcc = PageRestoreAcc { delta_slot: 0u64, from_base: 0u32, from_delta: 0u32 };
+    let acc1: PageRestoreAcc = restore_bank_pages(@base.ewram[..], @mutable memory.ewram[..], cur_ewram_dirty, 0u64, 0u64, DELTA_EWRAM_PAGES, empty_delta, acc0);
+    let acc2: PageRestoreAcc = restore_bank_pages(
+        @base.iwram[..],
+        @mutable memory.iwram[..],
+        cur_iwram_vram_dirty,
+        0u64,
+        0u64,
+        DELTA_IWRAM_PAGES,
+        empty_delta,
+        acc1
+    );
+    let acc3: PageRestoreAcc = restore_bank_pages(
+        @base.vram[..],
+        @mutable memory.vram[..],
+        cur_iwram_vram_dirty,
+        0u64,
+        |memory_map|::DIRTY_VRAM_BIT_SHIFT,
+        DELTA_VRAM_PAGES,
+        empty_delta,
+        acc2
+    );
+
+    let pal_len: u64 = clamp_u64(memory.palette_ram.length, |memory_map|::PALETTE_SIZE);
+    let oam_len: u64 = clamp_u64(memory.oam.length, |memory_map|::OAM_SIZE);
+    let save_len: u64 = clamp_u64(memory.save_ram.length, |memory_map|::SAVE_RAM_SIZE);
+    match (cur_aux_dirty & |memory_map|::DIRTY_AUX_PALETTE) != 0u32 {
+        true -> copy_byte_range(@base.palette_ram[..], 0u64, @mutable memory.palette_ram[..], 0u64, pal_len),
+        false -> {}
+    };
+    match (cur_aux_dirty & |memory_map|::DIRTY_AUX_OAM) != 0u32 {
+        true -> copy_byte_range(@base.oam[..], 0u64, @mutable memory.oam[..], 0u64, oam_len),
+        false -> {}
+    };
+    match (cur_aux_dirty & |memory_map|::DIRTY_AUX_SAVE_RAM) != 0u32 {
+        true -> copy_byte_range(@base.save_ram[..], 0u64, @mutable memory.save_ram[..], 0u64, save_len),
+        false -> {}
+    };
+    acc3.from_base
+}
+
+machine max_u64(
+    a: u64,
+    b: u64
+) -> u64
+    reaches none
+{
+    transition a >= b {
+        true -> a,
+        false -> b
+    }
+}
+
+// ============================================================================
+// Public `GbaConsole<'mem>` Delta Checkpoint API
+// ============================================================================
+
+// Capture full base checkpoint (`GbaConsoleState` + all RAM banks) and clear
+// the live console's dirty-page bitmaps so subsequent writes track diffs vs base.
+public machine capture_gba_delta_base<'mem>(
+    console: @mutable |console|::GbaConsole<'mem>,
+    out_base: @mutable GbaDeltaBase
+)
+    reaches none
+{
+    |memory_map|::clear_dirty_page_masks(@mutable console.board);
+    copy_console_to_state(console, @mutable out_base.state);
+    capture_base_ram(@console.memory, out_base);
+}
+
+// Restore `console` directly back to `base`, copying ONLY pages currently marked
+// dirty on `console.board` and clearing the dirty-page bitmaps to 0.
+public machine restore_gba_delta_base<'mem>(
+    console: @mutable |console|::GbaConsole<'mem>,
+    base: @GbaDeltaBase
+) -> GbaDeltaRestoreResult
+    reaches none
+{
+    let lengths_ok: bool8 = base_lengths_match(@console.memory, base);
+    transition {
+        !base.valid -> GbaDeltaRestoreResult::InvalidSnapshot,
+        !lengths_ok -> GbaDeltaRestoreResult::MemorySizeMismatch,
+        _ -> apply_base(console, base)
+    }
+
+    machine apply_base(
+        console: @mutable |console|::GbaConsole<'mem>,
+        base: @GbaDeltaBase
+    ) -> GbaDeltaRestoreResult
+        reaches none
+    {
+        let prev_epoch: u64 = console.cache_epoch;
+        let cur_ew: u64 = console.board.dirty_ewram_pages;
+        let cur_iw_vr: u64 = console.board.dirty_iwram_vram_pages & |memory_map|::DIRTY_ALL_IWRAM_VRAM_PAGES;
+        let cur_aux: u32 = console.board.dirty_aux_mask & |memory_map|::DIRTY_ALL_AUX;
+        let restored: u32 = restore_ram_from_base_only(@mutable console.memory, base, cur_ew, cur_iw_vr, cur_aux);
+        copy_state_to_console(@base.state, console);
+        console.cache_epoch = max_u64(prev_epoch, base.state.cache_epoch);
+        |console|::invalidate_console_caches(console);
+        |memory_map|::clear_dirty_page_masks(@mutable console.board);
+        GbaDeltaRestoreResult::Ok {
+            pages_restored_from_base: restored,
+            pages_restored_from_delta: 0u32
+        }
+    }
+}
+
+// Capture a lightweight delta checkpoint relative to `base` into `out_snapshot`
+// and caller-supplied `out_delta_bytes`. Leaves `console.board`'s cumulative
+// dirty-page bitmaps untouched so future captures/restores against `base` stay exact.
+public machine capture_gba_delta<'mem>(
+    console: @|console|::GbaConsole<'mem>,
+    base: @GbaDeltaBase,
+    out_snapshot: @mutable GbaDeltaSnapshot,
+    out_delta_bytes: @mutable [u8]
+) -> GbaDeltaCaptureResult
+    reaches none
+{
+    let ram_res: GbaDeltaCaptureResult = capture_delta_ram(@console.board, @console.memory, base, out_snapshot, out_delta_bytes);
+    match ram_res {
+        GbaDeltaCaptureResult::Ok { .. } -> copy_console_to_state(console, @mutable out_snapshot.state),
+        _ -> {}
+    };
+    ram_res
+}
+
+// Restore `console` to `snapshot` relative to `base`, copying ONLY the union
+// `(current_dirty | delta_dirty)` 4 KB pages, bumping `cache_epoch` & SMC
+// `code_pages`, and setting the board's dirty bitmaps to `snapshot`'s bitmaps.
+public machine restore_gba_delta<'mem>(
+    console: @mutable |console|::GbaConsole<'mem>,
+    base: @GbaDeltaBase,
+    snapshot: @GbaDeltaSnapshot,
+    delta_bytes: @[u8]
+) -> GbaDeltaRestoreResult
+    reaches none
+{
+    let lengths_ok: bool8 = base_lengths_match(@console.memory, base);
+    transition {
+        (!base.valid) || (!snapshot.valid) -> GbaDeltaRestoreResult::InvalidSnapshot,
+        !lengths_ok -> GbaDeltaRestoreResult::MemorySizeMismatch,
+        delta_bytes.length < snapshot.total_bytes_used -> GbaDeltaRestoreResult::TruncatedDeltaBuffer,
+        _ -> apply_delta(console, base, snapshot, delta_bytes)
+    }
+
+    machine apply_delta(
+        console: @mutable |console|::GbaConsole<'mem>,
+        base: @GbaDeltaBase,
+        snapshot: @GbaDeltaSnapshot,
+        delta_bytes: @[u8]
+    ) -> GbaDeltaRestoreResult
+        reaches none
+    {
+        let prev_epoch: u64 = console.cache_epoch;
+        let cur_ew: u64 = console.board.dirty_ewram_pages;
+        let cur_iw_vr: u64 = console.board.dirty_iwram_vram_pages & |memory_map|::DIRTY_ALL_IWRAM_VRAM_PAGES;
+        let cur_aux: u32 = console.board.dirty_aux_mask & |memory_map|::DIRTY_ALL_AUX;
+        let acc: PageRestoreAcc = restore_ram_from_base_and_delta(@mutable console.memory, base, snapshot, delta_bytes, cur_ew, cur_iw_vr, cur_aux);
+        copy_state_to_console(@snapshot.state, console);
+        console.cache_epoch = max_u64(prev_epoch, snapshot.state.cache_epoch);
+        |console|::invalidate_console_caches(console);
+        console.board.dirty_ewram_pages = snapshot.dirty_ewram_pages;
+        console.board.dirty_iwram_vram_pages = snapshot.dirty_iwram_vram_pages;
+        console.board.dirty_aux_mask = snapshot.dirty_aux_mask;
+        GbaDeltaRestoreResult::Ok {
+            pages_restored_from_base: acc.from_base,
+            pages_restored_from_delta: acc.from_delta
+        }
+    }
+}
+
+// ============================================================================
+// Public Lifetime-Free `GbaConsoleState` Delta Checkpoint API
+// ============================================================================
+
+public machine capture_gba_delta_base_state<'mem>(
+    state: @mutable |console|::GbaConsoleState,
+    memory: @|memory_map|::GbaMemoryBacking<'mem>,
+    out_base: @mutable GbaDeltaBase
+)
+    reaches none
+{
+    |memory_map|::clear_dirty_page_masks(@mutable state.board);
+    copy_console_state(state, @mutable out_base.state);
+    capture_base_ram(memory, out_base);
+}
+
+public machine restore_gba_delta_base_state<'mem>(
+    state: @mutable |console|::GbaConsoleState,
+    memory: @mutable |memory_map|::GbaMemoryBacking<'mem>,
+    base: @GbaDeltaBase
+) -> GbaDeltaRestoreResult
+    reaches none
+{
+    let lengths_ok: bool8 = base_lengths_match(memory, base);
+    transition {
+        !base.valid -> GbaDeltaRestoreResult::InvalidSnapshot,
+        !lengths_ok -> GbaDeltaRestoreResult::MemorySizeMismatch,
+        _ -> apply_base_state(state, memory, base)
+    }
+
+    machine apply_base_state(
+        state: @mutable |console|::GbaConsoleState,
+        memory: @mutable |memory_map|::GbaMemoryBacking<'mem>,
+        base: @GbaDeltaBase
+    ) -> GbaDeltaRestoreResult
+        reaches none
+    {
+        let prev_epoch: u64 = state.cache_epoch;
+        let cur_ew: u64 = state.board.dirty_ewram_pages;
+        let cur_iw_vr: u64 = state.board.dirty_iwram_vram_pages & |memory_map|::DIRTY_ALL_IWRAM_VRAM_PAGES;
+        let cur_aux: u32 = state.board.dirty_aux_mask & |memory_map|::DIRTY_ALL_AUX;
+        let restored: u32 = restore_ram_from_base_only(memory, base, cur_ew, cur_iw_vr, cur_aux);
+        copy_console_state(@base.state, state);
+        state.cache_epoch = max_u64(prev_epoch, base.state.cache_epoch);
+        |console|::invalidate_state_caches(state);
+        |memory_map|::clear_dirty_page_masks(@mutable state.board);
+        GbaDeltaRestoreResult::Ok {
+            pages_restored_from_base: restored,
+            pages_restored_from_delta: 0u32
+        }
+    }
+}
+
+public machine capture_gba_delta_state<'mem>(
+    state: @|console|::GbaConsoleState,
+    memory: @|memory_map|::GbaMemoryBacking<'mem>,
+    base: @GbaDeltaBase,
+    out_snapshot: @mutable GbaDeltaSnapshot,
+    out_delta_bytes: @mutable [u8]
+) -> GbaDeltaCaptureResult
+    reaches none
+{
+    let ram_res: GbaDeltaCaptureResult = capture_delta_ram(@state.board, memory, base, out_snapshot, out_delta_bytes);
+    match ram_res {
+        GbaDeltaCaptureResult::Ok { .. } -> copy_console_state(state, @mutable out_snapshot.state),
+        _ -> {}
+    };
+    ram_res
+}
+
+public machine restore_gba_delta_state<'mem>(
+    state: @mutable |console|::GbaConsoleState,
+    memory: @mutable |memory_map|::GbaMemoryBacking<'mem>,
+    base: @GbaDeltaBase,
+    snapshot: @GbaDeltaSnapshot,
+    delta_bytes: @[u8]
+) -> GbaDeltaRestoreResult
+    reaches none
+{
+    let lengths_ok: bool8 = base_lengths_match(memory, base);
+    transition {
+        (!base.valid) || (!snapshot.valid) -> GbaDeltaRestoreResult::InvalidSnapshot,
+        !lengths_ok -> GbaDeltaRestoreResult::MemorySizeMismatch,
+        delta_bytes.length < snapshot.total_bytes_used -> GbaDeltaRestoreResult::TruncatedDeltaBuffer,
+        _ -> apply_delta_state(state, memory, base, snapshot, delta_bytes)
+    }
+
+    machine apply_delta_state(
+        state: @mutable |console|::GbaConsoleState,
+        memory: @mutable |memory_map|::GbaMemoryBacking<'mem>,
+        base: @GbaDeltaBase,
+        snapshot: @GbaDeltaSnapshot,
+        delta_bytes: @[u8]
+    ) -> GbaDeltaRestoreResult
+        reaches none
+    {
+        let prev_epoch: u64 = state.cache_epoch;
+        let cur_ew: u64 = state.board.dirty_ewram_pages;
+        let cur_iw_vr: u64 = state.board.dirty_iwram_vram_pages & |memory_map|::DIRTY_ALL_IWRAM_VRAM_PAGES;
+        let cur_aux: u32 = state.board.dirty_aux_mask & |memory_map|::DIRTY_ALL_AUX;
+        let acc: PageRestoreAcc = restore_ram_from_base_and_delta(memory, base, snapshot, delta_bytes, cur_ew, cur_iw_vr, cur_aux);
+        copy_console_state(@snapshot.state, state);
+        state.cache_epoch = max_u64(prev_epoch, snapshot.state.cache_epoch);
+        |console|::invalidate_state_caches(state);
+        state.board.dirty_ewram_pages = snapshot.dirty_ewram_pages;
+        state.board.dirty_iwram_vram_pages = snapshot.dirty_iwram_vram_pages;
+        state.board.dirty_aux_mask = snapshot.dirty_aux_mask;
+        GbaDeltaRestoreResult::Ok {
+            pages_restored_from_base: acc.from_base,
+            pages_restored_from_delta: acc.from_delta
+        }
+    }
+}

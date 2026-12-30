@@ -1,4 +1,5 @@
-// Decode and bin one complete opaque polygon list before publishing it.
+// Channel 2 publishes a complete list. A store queue publishes one
+// accepted packet at a time, using the same binning and parameter layout.
 // Only independent untextured triangles and one contiguous array per tile.
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {silicon_sh4}/dmac.omg;
@@ -136,6 +137,19 @@ machine triangle(
     }
 }
 
+machine accepted(
+    batch: @mutable Batch,
+    packet: |packets|::Result
+) -> bool8
+    reaches none {
+    transition packet.status {
+        |packets|::Status::Polygon -> packet.header.list == 0u32 && (packet.header.control & 0x8Cu32) == 0u32,
+        |packets|::Status::VertexAccepted -> true,
+        |packets|::Status::Triangle -> triangle(batch, packet),
+        _ -> false
+    }
+}
+
 machine decode(
     batch: @mutable Batch,
     unit: @mutable |ta|::Unit,
@@ -151,15 +165,9 @@ machine decode(
         blocks == 0u32 || memory.length < 32u64 || offset > memory.length - 32u64 -> false,
         _ -> {
             let packet: |packets|::Result = |ta|::burst(unit, destination, @memory[offset..offset + 32u64]);
-            let valid: bool8 = match packet.status {
-                |packets|::Status::Polygon -> packet.header.list == 0u32 && (packet.header.control & 0x8Cu32) == 0u32,
-                |packets|::Status::VertexAccepted -> true,
-                |packets|::Status::Triangle -> triangle(batch, packet),
-                _ -> false
-            };
             transition {
                 packet.status == |packets|::Status::EndOfList -> blocks == 1u32,
-                !valid -> false,
+                !accepted(batch, packet) -> false,
                 _ -> decode(batch, unit, memory, offset + 32u64, destination, blocks - 1u32)
             }
         }
@@ -238,6 +246,113 @@ machine objects(
                 }
             };
             objects(batch, memory, base, stride, index)
+        }
+    }
+}
+
+// An all-zero pair fails the encoding check below.
+machine object_pair(
+    pixels: @[u8],
+    offset: u64
+) -> u64
+    reaches none {
+    transition offset <= pixels.length && pixels.length - offset >= 8u64 {
+        true -> |bytes|::load_u64_le(pixels, offset),
+        false -> 0u64
+    }
+}
+
+// Reuse the caller's OPBs as the store queue's working tile index. Do
+// not trust pointers read back from a guest-writable buffer. Only resume
+// our one-array layout, within the already committed parameter range.
+machine restore_bins(
+    batch: @mutable Batch,
+    pixels: @[u8],
+    base: u64,
+    stride: u64,
+    first: u32,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition {
+        remaining == 0u64 -> true,
+        remaining > 600u64 -> false,
+        _ -> {
+            let index: u64 = remaining - 1u64;
+            let offset: u64 = base +% index *% stride;
+            let pair: u64 = object_pair(pixels, offset);
+            let entry: u32 = (pair & 0xFFFFFFFFu64) as u32;
+            let address: u32 = (entry & 0x1FFFFFu32) *% 4u32;
+            let length: u32 = (((entry >>% 25u32) & 15u32) +% 1u32) *% 60u32;
+            transition {
+                entry == 0xF0000000u32 -> restore_bins(batch, pixels, base, stride, first, index),
+                (entry & 0xE1E00000u32) != 0x80200000u32 || pair >>% 32u64 != 0xF0000000u64 -> false,
+                address < first || (address -% first) % 60u32 != 0u32 || address +% length > batch.next -> false,
+                _ -> {
+                    batch.objects[index] = entry;
+                    restore_bins(batch, pixels, base, stride, first, index)
+                }
+            }
+        }
+    }
+}
+
+// Stage the parser as well as every touched tile. A rejected PREF must
+// leave the preceding two vertices and all earlier output retryable.
+public machine submit(
+    unit: @mutable |ta|::Unit,
+    system: @mutable |holly|::SystemBus,
+    destination: u32,
+    data: @[u8],
+    pixels: @mutable [u8]
+) -> bool8
+    reaches none {
+    let layout: |ta|::Layout = unit.frame;
+    let columns: u32 = (layout.clip & 63u32) +% 1u32;
+    let rows: u32 = ((layout.clip >>% 16u32) & 15u32) +% 1u32;
+    let stride: u64 = 16u64 <<% ((layout.allocation & 3u32) as u64);
+    let count: u64 = (columns *% rows) as u64;
+    let base: u64 = layout.object_base as u64;
+    let next: u32 = maximum(unit.parameter_end, layout.parameter_base);
+    transition {
+        !unit.initialized || unit.stream.ended != 0u32 || (unit.enabled & 1u32) == 0u32 -> false,
+        columns > 40u32 || rows > 15u32 || base +| count *| stride > pixels.length || (next as u64) > pixels.length -> false,
+        _ -> {
+            mutable staged: |ta|::Unit = |ta|::Unit {
+                initialized: true,
+                enabled: unit.enabled,
+                stream: unit.stream,
+                ..
+            };
+            let packet: |packets|::Result = |ta|::burst(@mutable staged, destination, data);
+            let end: bool8 = packet.status == |packets|::Status::EndOfList;
+            let output: bool8 = end || packet.status == |packets|::Status::Triangle;
+            mutable batch: Batch = Batch { columns: columns, rows: rows, next: next, .. };
+            transition {
+                output && next > layout.parameter_base && !restore_bins(@mutable batch, @pixels[..], base, stride, layout.parameter_base, count) -> false,
+                !end && !accepted(@mutable batch, packet) -> false,
+                batch.next > layout.parameter_limit || (batch.next as u64) > pixels.length -> false,
+                _ -> {
+                    match output {
+                        true -> {
+                            parameters(@batch, pixels, next as u64, batch.count);
+                            objects(@batch, pixels, base, stride, count);
+                            unit.parameter_end = batch.next;
+                        },
+                        false -> {}
+                    };
+                    unit.stream = staged.stream;
+                    match end {
+                        true -> {
+                            unit.output_ready = true;
+                            system.pending.normal = system.pending.normal | 0x80u32;
+                        },
+                        false -> {}
+                    };
+                    true
+                }
+            }
         }
     }
 }

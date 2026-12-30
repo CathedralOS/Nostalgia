@@ -1,25 +1,29 @@
 // Freestanding Live Tier 2 MIPS R3000A Superblock Dispatch Interface (`reaches none`, zero `Unsafe`).
 //
-// Bridges `Ps1Console<'mem>` (`MipsCoreState` + `CodePageTracker<512>` + `next_hardware_horizon`)
-// and compiled Tier 2 MIPS superblocks (`Silicon/processors/mips/tier2_emitter.omg`) through
-// a pure capability trait `Ps1Tier2Dispatch<HostContext>` — ready for:
-//   - Pure-Omega / compiled in-process Tier 2 providers (`Psi == native` verification)
-//   - Native `{system}/loader` live compiled shared libraries in `apps/bench` (`--suite tier2-ps1`)
-//   - Future upstream Omega `ProviderLoader` / Chi runtime JIT with zero changes to `consoles/ps1/core`
+// Bridges `Ps1Console<'mem>` (`MipsCoreState` + `GteState` + `FastMmioSnapshot` +
+// `CodePageTracker<512>` + `next_hardware_horizon`) and compiled Tier 2 MIPS superblock packs
+// (`Silicon/processors/mips/{tier2_emitter,tier2_chain,tier2_pack}.omg`) through a pure
+// capability trait `Ps1Tier2Dispatch<HostContext>` with:
+//   - O(1) direct-mapped PC hash table (`pc_map: [u8; 256]`) for near-zero miss overhead
+//   - Up to 32 chained superblock slots per pack with pack-wide SMC page-generation validation
+//   - Full COP2/GTE & read-only MMIO snapshot (`GPUSTAT`/`I_STAT`/`I_MASK`/`T1`/`DMA`) support
 
 use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_mips}/fast_chain.omg as mips_fast;
 use {silicon_mips}/registers.omg as mips_regs;
 use {silicon_mips}/tier2_emitter.omg as mips_t2;
+use io/gte.omg;
 
-public const PS1_TIER2_MAX_SLOTS: u64 = 16u64;
+public const PS1_TIER2_MAX_SLOTS: u64 = 32u64;
 
-// Exact 1:1 ABI match with emitted `block_*.omg` `MipsTier2State`.
+// Exact 1:1 ABI match with emitted `t2_runtime.omg` `MipsTier2State`.
 public data Ps1Tier2State [copy] {
     gpr: [u32; 32];
     hi: u32;
     lo: u32;
     pc: u32;
     next_pc: u32;
+    in_delay_slot: bool8;
     load_delay_reg: u8;
     load_delay_val: u32;
     total_cycles: u64;
@@ -35,11 +39,17 @@ public data Ps1Tier2Slot [copy] {
     prologue_max_cycles: u64;
     max_iter_cycles: u64;
     is_loop: bool8;
+    uses_cop2: bool8;
     zero_bail_streak: u8;
 }
 
 public data Ps1Tier2Table [copy] {
-    slots: [Ps1Tier2Slot; 16];
+    slots: [Ps1Tier2Slot; 32];
+    pc_map: [u8; 256];
+    pc_map_collision: bool8;
+    pack_pages: [u16; 32];
+    pack_page_gens: [u32; 32];
+    pack_page_count: u64;
     slot_count: u64;
     total_dispatches: u64;
     total_cycles_executed: u64;
@@ -51,6 +61,8 @@ public data Ps1Tier2InvokeRequest [copy] {
     slot_id: u64;
     entry_pc: u32;
     cycle_budget: u64;
+    cop2_usable: bool8;
+    mmio: |mips_fast|::FastMmioSnapshot;
 }
 
 public data Ps1Tier2StepResult [copy] {
@@ -63,6 +75,7 @@ public trait Ps1Tier2Dispatch<HostContext> {
         host_context: @mutable HostContext,
         request: Ps1Tier2InvokeRequest,
         tier2_state: @mutable Ps1Tier2State,
+        gte: @mutable |gte|::GteState,
         main_ram: @mutable [u32],
         scratchpad: @mutable [u32]
     ) -> u64
@@ -78,13 +91,23 @@ public NoOpPs1Tier2Dispatch satisfies Ps1Tier2Dispatch<NoOpPs1Tier2Context> {
         host_context: @mutable NoOpPs1Tier2Context,
         request: Ps1Tier2InvokeRequest,
         tier2_state: @mutable Ps1Tier2State,
+        gte: @mutable |gte|::GteState,
         main_ram: @mutable [u32],
         scratchpad: @mutable [u32]
     ) -> u64
         reaches none
     {
+        let _u: u8 = host_context.unused;
+        let _g: u64 = gte.commands_executed;
         |mips_t2|::TIER2_EXIT_BAIL
     }
+}
+
+machine tier2_pc_hash(pc: u32) -> u64
+    ensures result < 256u64
+    reaches none
+{
+    (((pc >>% 2u32) ^ (pc >>% 10u32)) & 0xFFu32) as u64
 }
 
 public machine create_ps1_tier2_table(
@@ -92,6 +115,8 @@ public machine create_ps1_tier2_table(
     reaches none
 {
     Ps1Tier2Table {
+        pc_map_collision: false,
+        pack_page_count: 0u64,
         slot_count: 0u64,
         total_dispatches: 0u64,
         total_cycles_executed: 0u64,
@@ -99,6 +124,64 @@ public machine create_ps1_tier2_table(
         stale_rejections: 0u64,
         ..
     }
+}
+
+// O(1) lookup: returns slot index `0..31` if `pc` matches a valid Tier 2 slot, or `255` on miss.
+machine lookup_tier2_slot(
+    table: @Ps1Tier2Table,
+    pc: u32
+) -> u64
+    reaches none
+{
+    let h: u64 = tier2_pc_hash(pc);
+    let bucket: u8 = table.pc_map[h];
+    transition {
+        bucket == 0u8 -> 255u64,
+        bucket != 0xFFu8 -> check_direct(table, pc, (bucket - 1u8) as u64),
+        _ -> scan_collision(table, pc, 0u64)
+    }
+
+    machine check_direct(t: @Ps1Tier2Table, pc: u32, idx: u64) -> u64 reaches none {
+        transition idx < PS1_TIER2_MAX_SLOTS {
+            false -> 255u64,
+            true -> chk_one(t, pc, idx)
+        }
+        machine chk_one(t: @Ps1Tier2Table, pc: u32, i: u64) -> u64 requires i < PS1_TIER2_MAX_SLOTS reaches none {
+            let s: Ps1Tier2Slot = t.slots[i];
+            transition s.valid && (s.entry_pc == pc) { true -> i, false -> 255u64 }
+        }
+    }
+
+    machine scan_collision(t: @Ps1Tier2Table, pc: u32, i: u64) -> u64
+        requires i <= PS1_TIER2_MAX_SLOTS
+        terminates by PS1_TIER2_MAX_SLOTS - i
+        reaches none
+    {
+        let lim: u64 = match t.slot_count <= PS1_TIER2_MAX_SLOTS { true -> t.slot_count, false -> PS1_TIER2_MAX_SLOTS };
+        transition i < lim { false -> 255u64, true -> cmp_one(t, pc, i) }
+    }
+
+    machine cmp_one(t: @Ps1Tier2Table, pc: u32, i: u64) -> u64
+        requires i < PS1_TIER2_MAX_SLOTS
+        terminates by PS1_TIER2_MAX_SLOTS - i
+        reaches none
+    {
+        let s: Ps1Tier2Slot = t.slots[i];
+        transition s.valid && (s.entry_pc == pc) {
+            true -> i,
+            false -> scan_collision(t, pc, i + 1u64)
+        }
+    }
+}
+
+// Fast O(1) check used by Tier 1 handoff so Tier 1 never shadows an active Tier 2 entry PC.
+public machine is_active_ps1_tier2_pc(
+    table: @Ps1Tier2Table,
+    pc: u32
+) -> bool8
+    reaches none
+{
+    lookup_tier2_slot(table, pc) < PS1_TIER2_MAX_SLOTS
 }
 
 public machine register_ps1_tier2_slot(
@@ -109,7 +192,8 @@ public machine register_ps1_tier2_slot(
     slot_id: u64,
     prologue_max_cycles: u64,
     max_iter_cycles: u64,
-    is_loop: bool8
+    is_loop: bool8,
+    uses_cop2: bool8
 ) -> bool8
     reaches none
 {
@@ -117,7 +201,7 @@ public machine register_ps1_tier2_slot(
     let can_add: bool8 = not_kernel && (table.slot_count < PS1_TIER2_MAX_SLOTS) && (max_iter_cycles > 0u64) && (code_page < 512u32);
     transition can_add {
         false -> false,
-        true -> insert(table, code_pages, table.slot_count, entry_pc, code_page, slot_id, prologue_max_cycles, max_iter_cycles, is_loop)
+        true -> insert(table, code_pages, table.slot_count, entry_pc, code_page, slot_id, prologue_max_cycles, max_iter_cycles, is_loop, uses_cop2)
     }
 
     machine insert(
@@ -129,7 +213,8 @@ public machine register_ps1_tier2_slot(
         slot_id: u64,
         prologue_max_cycles: u64,
         max_iter_cycles: u64,
-        is_loop: bool8
+        is_loop: bool8,
+        uses_cop2: bool8
     ) -> bool8
         requires idx < PS1_TIER2_MAX_SLOTS && code_page < 512u32
         reaches none
@@ -148,8 +233,19 @@ public machine register_ps1_tier2_slot(
             prologue_max_cycles: prologue_max_cycles,
             max_iter_cycles: max_iter_cycles,
             is_loop: is_loop,
+            uses_cop2: uses_cop2,
             zero_bail_streak: 0u8
         };
+        let h: u64 = tier2_pc_hash(entry_pc);
+        let prev_b: u8 = table.pc_map[h];
+        match prev_b == 0u8 {
+            true -> { table.pc_map[h] = (idx + 1u64) as u8; },
+            false -> {
+                table.pc_map[h] = 0xFFu8;
+                table.pc_map_collision = true;
+            }
+        };
+        record_pack_page(table, (code_page & 511u32) as u16, gen, 0u64);
         table.slot_count = idx + 1u64;
         true
 
@@ -158,6 +254,49 @@ public machine register_ps1_tier2_slot(
             reaches none
         {
             |code_gen|::mark_page_compiled::<512u64>(cp, p)
+        }
+
+        machine record_pack_page(t: @mutable Ps1Tier2Table, pg16: u16, gen: u32, i: u64)
+            requires i <= PS1_TIER2_MAX_SLOTS
+            terminates by PS1_TIER2_MAX_SLOTS - i
+            reaches none
+        {
+            let lim: u64 = match t.pack_page_count <= PS1_TIER2_MAX_SLOTS { true -> t.pack_page_count, false -> PS1_TIER2_MAX_SLOTS };
+            transition i < lim {
+                true -> chk_pg(t, pg16, gen, i),
+                false -> append_pg(t, pg16, gen, lim)
+            }
+        }
+
+        machine chk_pg(t: @mutable Ps1Tier2Table, pg16: u16, gen: u32, i: u64)
+            requires i < PS1_TIER2_MAX_SLOTS
+            terminates by PS1_TIER2_MAX_SLOTS - i
+            reaches none
+        {
+            transition t.pack_pages[i] == pg16 {
+                true -> set_gen(t, i, gen),
+                false -> record_pack_page(t, pg16, gen, i + 1u64)
+            }
+        }
+
+        machine set_gen(t: @mutable Ps1Tier2Table, i: u64, gen: u32) requires i < PS1_TIER2_MAX_SLOTS reaches none {
+            t.pack_page_gens[i] = gen;
+        }
+
+        machine append_pg(t: @mutable Ps1Tier2Table, pg16: u16, gen: u32, idx: u64) reaches none {
+            match idx < PS1_TIER2_MAX_SLOTS {
+                true -> write_pg(t, pg16, gen, idx),
+                false -> {}
+            };
+        }
+
+        machine write_pg(t: @mutable Ps1Tier2Table, pg16: u16, gen: u32, idx: u64)
+            requires idx < PS1_TIER2_MAX_SLOTS
+            reaches none
+        {
+            t.pack_pages[idx] = pg16;
+            t.pack_page_gens[idx] = gen;
+            t.pack_page_count = idx + 1u64;
         }
     }
 }
@@ -173,6 +312,7 @@ public machine pack_mips_core_to_tier2(
         lo: cpu.lo,
         pc: cpu.pc,
         next_pc: cpu.next_pc,
+        in_delay_slot: cpu.in_delay_slot,
         load_delay_reg: cpu.load_delay_reg,
         load_delay_val: cpu.load_delay_val,
         total_cycles: cpu.total_cycles,
@@ -192,6 +332,7 @@ public machine unpack_tier2_to_mips_core(
     cpu.lo = t2.lo;
     cpu.pc = t2.pc;
     cpu.next_pc = t2.next_pc;
+    cpu.in_delay_slot = t2.in_delay_slot;
     cpu.load_delay_reg = t2.load_delay_reg;
     cpu.load_delay_val = t2.load_delay_val;
     cpu.total_cycles = t2.total_cycles;
@@ -259,14 +400,77 @@ public machine apply_dirty_pages_to_tracker(
     }
 }
 
-// Attempt to dispatch a SMC-guarded, horizon-bounded Tier 2 superblock at `cpu.pc`.
-// Returns exact cycles executed (`cycles_executed == 0u64` on miss, stale, insufficient budget, or bail).
-// `is_miss == true` indicates this PC is not an active Tier 2 slot (caller may advance via Tier 1).
+// Verify ALL distinct code pages referenced by this chained pack are still SMC-fresh.
+machine check_pack_pages_fresh(
+    table: @Ps1Tier2Table,
+    code_pages: @|code_gen|::CodePageTracker<512>
+) -> bool8
+    reaches none
+{
+    let lim: u64 = match table.pack_page_count <= PS1_TIER2_MAX_SLOTS { true -> table.pack_page_count, false -> PS1_TIER2_MAX_SLOTS };
+    chk(table, code_pages, 0u64, lim)
+
+    machine chk(t: @Ps1Tier2Table, cp: @|code_gen|::CodePageTracker<512>, i: u64, lim: u64) -> bool8
+        requires i <= lim && lim <= PS1_TIER2_MAX_SLOTS
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim { false -> true, true -> one(t, cp, i, lim) }
+    }
+
+    machine one(t: @Ps1Tier2Table, cp: @|code_gen|::CodePageTracker<512>, i: u64, lim: u64) -> bool8
+        requires i < lim && lim <= PS1_TIER2_MAX_SLOTS
+        terminates by lim - i
+        reaches none
+    {
+        let pg: u64 = (t.pack_pages[i] & 511u16) as u64;
+        let cur_g: u32 = match pg < 512u64 { true -> read_g(cp, pg), false -> 0u32 };
+        transition cur_g == t.pack_page_gens[i] {
+            false -> false,
+            true -> chk(t, cp, i + 1u64, lim)
+        }
+    }
+
+    machine read_g(cp: @|code_gen|::CodePageTracker<512>, p: u64) -> u32 requires p < 512u64 reaches none {
+        |code_gen|::current_page_generation::<512u64>(cp, p)
+    }
+}
+
+machine invalidate_all_tier2_slots(
+    table: @mutable Ps1Tier2Table
+)
+    reaches none
+{
+    clr_slots(table, 0u64);
+    clr_map(table, 0u64);
+    table.slot_count = 0u64;
+    table.pack_page_count = 0u64;
+    table.pc_map_collision = false;
+
+    machine clr_slots(t: @mutable Ps1Tier2Table, i: u64) requires i <= PS1_TIER2_MAX_SLOTS terminates by PS1_TIER2_MAX_SLOTS - i reaches none {
+        transition i < PS1_TIER2_MAX_SLOTS { false -> {}, true -> s1(t, i) }
+    }
+    machine s1(t: @mutable Ps1Tier2Table, i: u64) requires i < PS1_TIER2_MAX_SLOTS terminates by PS1_TIER2_MAX_SLOTS - i reaches none {
+        t.slots[i].valid = false;
+        clr_slots(t, i + 1u64);
+    }
+    machine clr_map(t: @mutable Ps1Tier2Table, i: u64) requires i <= 256u64 terminates by 256u64 - i reaches none {
+        transition i < 256u64 { false -> {}, true -> m1(t, i) }
+    }
+    machine m1(t: @mutable Ps1Tier2Table, i: u64) requires i < 256u64 terminates by 256u64 - i reaches none {
+        t.pc_map[i] = 0u8;
+        clr_map(t, i + 1u64);
+    }
+}
+
+// Attempt to dispatch an O(1)-indexed, pack-SMC-guarded, horizon-bounded Tier 2 superblock pack at `cpu.pc`.
 public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispatch<HostContext>>(
     cpu: @mutable |mips_regs|::MipsCoreState,
+    gte: @mutable |gte|::GteState,
     code_pages: @mutable |code_gen|::CodePageTracker<512>,
     main_ram: @mutable [u32],
     scratchpad: @mutable [u32],
+    mmio: |mips_fast|::FastMmioSnapshot,
     table: @mutable Ps1Tier2Table,
     host_context: @mutable HostContext,
     safe_cycle_budget: u64,
@@ -285,87 +489,53 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
         && (safe_cycle_budget > 0u64);
     transition cpu_ok {
         false -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true },
-        true -> find_slot(cpu, code_pages, main_ram, scratchpad, table, host_context, safe_cycle_budget, 0u64)
+        true -> probe_o1(cpu, gte, code_pages, main_ram, scratchpad, mmio, table, host_context, safe_cycle_budget)
     }
 
-    machine find_slot(
+    machine probe_o1(
         cpu: @mutable |mips_regs|::MipsCoreState,
+        gte: @mutable |gte|::GteState,
         code_pages: @mutable |code_gen|::CodePageTracker<512>,
         main_ram: @mutable [u32],
         scratchpad: @mutable [u32],
+        mmio: |mips_fast|::FastMmioSnapshot,
         table: @mutable Ps1Tier2Table,
         host_context: @mutable HostContext,
-        safe_cycle_budget: u64,
-        i: u64
+        safe_cycle_budget: u64
     ) -> Ps1Tier2StepResult
-        requires i <= PS1_TIER2_MAX_SLOTS
-        terminates by PS1_TIER2_MAX_SLOTS - i
         reaches none
     {
-        let lim: u64 = match table.slot_count <= PS1_TIER2_MAX_SLOTS { true -> table.slot_count, false -> PS1_TIER2_MAX_SLOTS };
-        transition i < lim {
+        let idx: u64 = lookup_tier2_slot(@$table, cpu.pc);
+        transition idx < PS1_TIER2_MAX_SLOTS {
             false -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true },
-            true -> check_slot(cpu, code_pages, main_ram, scratchpad, table, host_context, safe_cycle_budget, i)
-        }
-    }
-
-    machine check_slot(
-        cpu: @mutable |mips_regs|::MipsCoreState,
-        code_pages: @mutable |code_gen|::CodePageTracker<512>,
-        main_ram: @mutable [u32],
-        scratchpad: @mutable [u32],
-        table: @mutable Ps1Tier2Table,
-        host_context: @mutable HostContext,
-        safe_cycle_budget: u64,
-        i: u64
-    ) -> Ps1Tier2StepResult
-        requires i < PS1_TIER2_MAX_SLOTS
-        terminates by PS1_TIER2_MAX_SLOTS - i
-        reaches none
-    {
-        let s: Ps1Tier2Slot = table.slots[i];
-        transition s.valid && (s.entry_pc == cpu.pc) {
-            false -> find_slot(cpu, code_pages, main_ram, scratchpad, table, host_context, safe_cycle_budget, i + 1u64),
-            true -> run_slot(cpu, code_pages, main_ram, scratchpad, table, host_context, safe_cycle_budget, i, s)
+            true -> run_slot(cpu, gte, code_pages, main_ram, scratchpad, mmio, table, host_context, safe_cycle_budget, idx)
         }
     }
 
     machine run_slot(
         cpu: @mutable |mips_regs|::MipsCoreState,
+        gte: @mutable |gte|::GteState,
         code_pages: @mutable |code_gen|::CodePageTracker<512>,
         main_ram: @mutable [u32],
         scratchpad: @mutable [u32],
+        mmio: |mips_fast|::FastMmioSnapshot,
         table: @mutable Ps1Tier2Table,
         host_context: @mutable HostContext,
         safe_cycle_budget: u64,
-        i: u64,
-        s: Ps1Tier2Slot
+        i: u64
     ) -> Ps1Tier2StepResult
         requires i < PS1_TIER2_MAX_SLOTS
         reaches none
     {
-        let pg: u64 = (s.code_page & 511u32) as u64;
-        let cur_gen: u32 = match pg < 512u64 {
-            true -> read_pg(@$code_pages, pg),
-            false -> 0u32
-        };
-        transition cur_gen == s.expected_gen {
-            false -> reject_stale(table, i),
-            true -> check_budget_and_invoke(cpu, code_pages, main_ram, scratchpad, table, host_context, safe_cycle_budget, i, s)
+        let s: Ps1Tier2Slot = table.slots[i];
+        let fresh: bool8 = check_pack_pages_fresh(@$table, @$code_pages);
+        transition fresh {
+            false -> reject_stale_pack(table),
+            true -> check_budget_and_invoke(cpu, gte, code_pages, main_ram, scratchpad, mmio, table, host_context, safe_cycle_budget, i, s)
         }
 
-        machine read_pg(cp: @|code_gen|::CodePageTracker<512>, p: u64) -> u32
-            requires p < 512u64
-            reaches none
-        {
-            |code_gen|::current_page_generation::<512u64>(cp, p)
-        }
-
-        machine reject_stale(table: @mutable Ps1Tier2Table, idx: u64) -> Ps1Tier2StepResult
-            requires idx < PS1_TIER2_MAX_SLOTS
-            reaches none
-        {
-            table.slots[idx].valid = false;
+        machine reject_stale_pack(table: @mutable Ps1Tier2Table) -> Ps1Tier2StepResult reaches none {
+            invalidate_all_tier2_slots(table);
             table.stale_rejections = table.stale_rejections +% 1u64;
             Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true }
         }
@@ -373,9 +543,11 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
 
     machine check_budget_and_invoke(
         cpu: @mutable |mips_regs|::MipsCoreState,
+        gte: @mutable |gte|::GteState,
         code_pages: @mutable |code_gen|::CodePageTracker<512>,
         main_ram: @mutable [u32],
         scratchpad: @mutable [u32],
+        mmio: |mips_fast|::FastMmioSnapshot,
         table: @mutable Ps1Tier2Table,
         host_context: @mutable HostContext,
         safe_cycle_budget: u64,
@@ -385,21 +557,26 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
         requires slot_idx < PS1_TIER2_MAX_SLOTS
         reaches none
     {
+        let cop2_usable: bool8 = (cpu.cop0_sr & |mips_regs|::SR_CU2) != 0u32;
+        let cop2_ok: bool8 = (!s.uses_cop2) || cop2_usable;
         let min_req: u64 = s.prologue_max_cycles +% s.max_iter_cycles;
-        transition (min_req > 0u64) && (safe_cycle_budget >= min_req) {
+        transition cop2_ok && (min_req > 0u64) && (safe_cycle_budget >= min_req) {
             false -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: false },
-            true -> do_invoke(cpu, code_pages, main_ram, scratchpad, table, host_context, safe_cycle_budget, slot_idx, s)
+            true -> do_invoke(cpu, gte, code_pages, main_ram, scratchpad, mmio, table, host_context, safe_cycle_budget, cop2_usable, slot_idx, s)
         }
     }
 
     machine do_invoke(
         cpu: @mutable |mips_regs|::MipsCoreState,
+        gte: @mutable |gte|::GteState,
         code_pages: @mutable |code_gen|::CodePageTracker<512>,
         main_ram: @mutable [u32],
         scratchpad: @mutable [u32],
+        mmio: |mips_fast|::FastMmioSnapshot,
         table: @mutable Ps1Tier2Table,
         host_context: @mutable HostContext,
         safe_cycle_budget: u64,
+        cop2_usable: bool8,
         slot_idx: u64,
         s: Ps1Tier2Slot
     ) -> Ps1Tier2StepResult
@@ -411,9 +588,11 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
         let req: Ps1Tier2InvokeRequest = Ps1Tier2InvokeRequest {
             slot_id: s.slot_id,
             entry_pc: s.entry_pc,
-            cycle_budget: safe_cycle_budget
+            cycle_budget: safe_cycle_budget,
+            cop2_usable: cop2_usable,
+            mmio: mmio
         };
-        let rc: u64 = Dispatch::invoke_superblock(host_context, req, @mutable t2_state, main_ram, scratchpad);
+        let rc: u64 = Dispatch::invoke_superblock(host_context, req, @mutable t2_state, gte, main_ram, scratchpad);
         unpack_tier2_to_mips_core(@t2_state, cpu);
         apply_dirty_pages_to_tracker(@t2_state.dirty_pages, code_pages);
         let ran: u64 = cpu.total_cycles -| before_cycles;

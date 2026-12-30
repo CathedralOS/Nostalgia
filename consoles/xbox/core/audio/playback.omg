@@ -1,0 +1,194 @@
+// PCM output bus master. Each descriptor supplies 16-bit words, left first.
+// ac97.omg owns register access and drives one pair at each link deadline.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use core/scanout.omg;
+
+public const HALTED: u32 = 1u32;
+public const AT_END: u32 = 2u32;
+public const LAST_IRQ: u32 = 4u32;
+public const BUFFER_IRQ: u32 = 8u32;
+public const ERROR_IRQ: u32 = 16u32;
+
+public data Engine [copy] {
+    base: u32;
+    current: u32;
+    last: u32;
+    status: u32;
+    remaining: u32;
+    next: u32;
+    control: u32;
+    cursor: u64;
+    interrupt: bool8;
+    failed: bool8;
+}
+
+public data Output [copy] {
+    frames: u64;
+    stereo: [u32; 1024];
+}
+
+public data Stream [copy] {
+    dma: Engine;
+    output: Output;
+}
+
+public machine reset(
+    control: u32
+) -> Engine
+    reaches none {
+    Engine { status: HALTED, control: control & 28u32, .. }
+}
+
+public machine pending(
+    dma: @Engine
+) -> bool8
+    reaches none {
+    let enabled: u32 = ((dma.control & 16u32) >>% 1u32) | ((dma.control & 8u32) <<% 1u32) | (dma.control & 4u32);
+    (dma.status & enabled) != 0u32
+}
+
+public machine active(
+    dma: @Engine
+) -> bool8
+    reaches none {
+    (dma.control & 1u32) != 0u32 && (dma.status & HALTED) == 0u32
+}
+
+machine select_next(
+    dma: @mutable Engine
+)
+    reaches none {
+    dma.current = dma.next;
+    dma.next = (dma.current +% 1u32) & 31u32;
+    dma.status = dma.status & 28u32;
+}
+
+public machine publish(
+    dma: @mutable Engine,
+    value: u32
+)
+    reaches none {
+    dma.last = value & 31u32;
+    match (dma.status & AT_END) != 0u32 && dma.current != dma.last {
+        true -> {
+            select_next(dma);
+            match (dma.control & 1u32) == 0u32 {
+                true -> {
+                    dma.status = dma.status | HALTED;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine command(
+    dma: @mutable Engine,
+    value: u32
+)
+    reaches none {
+    match {
+        (value & 2u32) != 0u32 -> {
+            $dma = reset(value);
+        },
+        _ -> {
+            dma.control = value & 29u32;
+            match {
+                (value & 1u32) == 0u32 -> {
+                    dma.status = dma.status | HALTED;
+                },
+                dma.failed || (dma.status & AT_END) != 0u32 -> {},
+                _ -> {
+                    dma.status = dma.status & 28u32;
+                    dma.next = (dma.current +% 1u32) & 31u32;
+                }
+            };
+        }
+    };
+}
+
+machine mapped(
+    ram: @[u8],
+    address: u64,
+    length: u64
+) -> bool8
+    reaches none {
+    address +| length <= |scanout|::RAM_BYTES && address +| length <= ram.length
+}
+
+// Latch the descriptor once. Leave sample data live until the transfer.
+machine fetch(
+    dma: @mutable Engine,
+    ram: @[u8]
+) -> bool8
+    reaches none {
+    let address: u64 = (dma.base as u64) +% (((dma.current & 31u32) as u64) *% 8u64);
+    transition ram.length >= 8u64 && address <= ram.length - 8u64 && address <= 0x3FFFFF8u64 {
+        false -> false,
+        true -> {
+            let descriptor: u64 = |bytes|::load_u64_le(ram, address);
+            let cursor: u64 = descriptor & 0xFFFFFFFEu64;
+            let flags: u32 = ((descriptor >>% 32u64) & 0xFFFFFFFFu64) as u32;
+            let words: u32 = flags & 65535u32;
+            transition words != 0u32 && (words & 1u32) == 0u32 && mapped(ram, cursor, (words as u64) *% 2u64) {
+                false -> false,
+                true -> {
+                    dma.cursor = cursor;
+                    dma.remaining = words;
+                    dma.interrupt = (flags & 0x80000000u32) != 0u32;
+                    true
+                }
+            }
+        }
+    }
+}
+
+machine complete(
+    dma: @mutable Engine
+)
+    reaches none {
+    match dma.interrupt {
+        true -> {
+            dma.status = dma.status | BUFFER_IRQ;
+        },
+        false -> {}
+    };
+    match dma.current == dma.last {
+        true -> {
+            dma.status = dma.status | HALTED | AT_END | LAST_IRQ;
+        },
+        false -> select_next(dma)
+    };
+}
+
+public machine transfer(
+    stream: @mutable Stream,
+    ram: @[u8]
+)
+    reaches none {
+    match active(@stream.dma) {
+        true -> {
+            let ready: bool8 = stream.dma.remaining != 0u32 || fetch(@mutable stream.dma, ram);
+            let cursor: u64 = stream.dma.cursor;
+            match ready && stream.dma.remaining >= 2u32 && ram.length >= 4u64 && cursor <= ram.length - 4u64 && cursor <= 0x3FFFFFCu64 {
+                true -> {
+                    let index: u64 = stream.output.frames & 1023u64;
+                    stream.output.stereo[index] = |bytes|::load_u32_le(ram, cursor);
+                    stream.output.frames = stream.output.frames +% 1u64;
+                    stream.dma.cursor = cursor +% 4u64;
+                    stream.dma.remaining = stream.dma.remaining -% 2u32;
+                    match stream.dma.remaining == 0u32 {
+                        true -> complete(@mutable stream.dma),
+                        false -> {}
+                    };
+                },
+                false -> {
+                    stream.dma.failed = true;
+                    stream.dma.status = stream.dma.status | HALTED | ERROR_IRQ;
+                }
+            };
+        },
+        false -> {}
+    };
+}

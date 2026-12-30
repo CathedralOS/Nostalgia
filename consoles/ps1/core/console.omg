@@ -1175,22 +1175,28 @@ public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tie
         let irq_pending: bool8 = ((console.cpu.cop0_sr & |mips_regs|::SR_IEC) != 0u32)
             && ((pending_ip & console.cpu.cop0_sr & |mips_regs|::SR_IM_MASK) != 0u32);
         let safe_cyc: u64 = horizon -| console.cpu.total_cycles;
-        let t2_res: |tier2_host|::Ps1Tier2StepResult = match !hle_handled {
-            true -> |tier2_host|::try_execute_ps1_tier2::<HostContext, Dispatch>(
-                @mutable console.cpu,
-                @mutable console.board.code_pages,
-                @mutable console.board.memory.main_ram[..],
-                @mutable console.board.memory.scratchpad[..],
-                tier2_table,
-                host_context,
-                safe_cyc,
-                irq_pending
-            ),
+        let is_t2_pc: bool8 = (!hle_handled) && |tier2_host|::is_active_ps1_tier2_pc(@$tier2_table, console.cpu.pc);
+        let t2_res: |tier2_host|::Ps1Tier2StepResult = match is_t2_pc {
+            true -> {
+                let mmio_t2: |mips_fast|::FastMmioSnapshot = build_t2_mmio_snapshot(@$console);
+                |tier2_host|::try_execute_ps1_tier2::<HostContext, Dispatch>(
+                    @mutable console.cpu,
+                    @mutable console.gte,
+                    @mutable console.board.code_pages,
+                    @mutable console.board.memory.main_ram[..],
+                    @mutable console.board.memory.scratchpad[..],
+                    mmio_t2,
+                    tier2_table,
+                    host_context,
+                    safe_cyc,
+                    irq_pending
+                )
+            },
             false -> |tier2_host|::Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true }
         };
         let tier2_cyc: u64 = t2_res.cycles_executed;
         let t1_ops: u64 = match !hle_handled && (tier2_cyc == 0u64) && t2_res.is_miss && console.tier1_enabled && !irq_pending {
-            true -> try_short_tier1(console, horizon),
+            true -> try_short_tier1(console, @$tier2_table, horizon),
             false -> 0u64
         };
         let stopped: bool8 = match !hle_handled && (tier2_cyc == 0u64) && (t1_ops == 0u64) {
@@ -1222,6 +1228,7 @@ public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tie
 
     machine try_short_tier1(
         console: @mutable Ps1Console<'mem>,
+        tier2_table: @|tier2_host|::Ps1Tier2Table,
         horizon: u64
     ) -> u64
         reaches none
@@ -1229,11 +1236,23 @@ public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tie
         let cpu_ok: bool8 = !console.cpu.halted && !console.cpu.in_delay_slot && !|mips_regs|::is_cache_isolated(@console.cpu);
         transition cpu_ok {
             false -> 0u64,
-            true -> exec_t1_short(console, horizon)
+            true -> exec_t1_chain(console, tier2_table, horizon, 65_536u64, 0u64, 8u64)
         }
 
-        machine exec_t1_short(console: @mutable Ps1Console<'mem>, horizon: u64) -> u64 reaches none {
-            let mmio_snap: |mips_fast|::FastMmioSnapshot = build_t2_mmio_snapshot(console);
+        // Run cold code at full Tier 1 chaining throughput (65,536 ops) and immediately hand
+        // control back to Tier 2 the instant execution jumps to any Tier 2-owned entry PC!
+        machine exec_t1_chain(
+            console: @mutable Ps1Console<'mem>,
+            tier2_table: @|tier2_host|::Ps1Tier2Table,
+            horizon: u64,
+            ops_budget: u64,
+            ops_done: u64,
+            lift_retries: u64
+        ) -> u64
+            terminates by lift_retries
+            reaches none
+        {
+            let mmio_snap: |mips_fast|::FastMmioSnapshot = build_t2_mmio_snapshot(@$console);
             let res: |mips_fast|::FastChainResult = |mips_fast|::execute_mips_fast_chain_slice::<8192u64, 65536u64, 512u64, |gte|::GteState, |gte|::Ps1GteCop2>(
                 console.board.memory.tier1_cache[..],
                 @mutable console.board.code_pages,
@@ -1244,54 +1263,55 @@ public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tie
                 console.board.memory.bios[..],
                 mmio_snap,
                 horizon,
-                512u64,
+                ops_budget,
                 !console.hle.enabled
             );
             console.tier1_blocks_executed = console.tier1_blocks_executed +% res.blocks_executed;
             console.tier1_ops_executed = console.tier1_ops_executed +% res.ops_executed;
             console.tier1_ff_cycles = console.tier1_ff_cycles +% res.ff_cycles;
-            transition res.need_lift && (res.ops_executed == 0u64) {
-                true -> lift_and_retry(console, mmio_snap, horizon),
-                false -> res.ops_executed
-            }
-
-            machine lift_and_retry(console: @mutable Ps1Console<'mem>, mmio_snap: |mips_fast|::FastMmioSnapshot, horizon: u64) -> u64 reaches none {
-                let lift: |mips_fast|::FastLiftResult = |mips_fast|::lift_mips_fast_block_slice::<8192u64, 65536u64, 512u64>(
-                    @mutable console.board.memory.tier1_cache[..],
-                    @mutable console.board.code_pages,
-                    console.board.memory.main_ram[..],
-                    console.board.memory.bios[..],
-                    console.cpu.pc,
-                    !console.hle.enabled
-                );
-                transition lift {
-                    |mips_fast|::FastLiftResult::Lifted { .. } -> retry_exec(console, mmio_snap, horizon),
-                    _ -> 0u64
-                }
-            }
-
-            machine retry_exec(console: @mutable Ps1Console<'mem>, mmio_snap: |mips_fast|::FastMmioSnapshot, horizon: u64) -> u64 reaches none {
-                let res2: |mips_fast|::FastChainResult = |mips_fast|::execute_mips_fast_chain_slice::<8192u64, 65536u64, 512u64, |gte|::GteState, |gte|::Ps1GteCop2>(
-                    console.board.memory.tier1_cache[..],
-                    @mutable console.board.code_pages,
-                    @mutable console.cpu,
-                    @mutable console.gte,
-                    @mutable console.board.memory.main_ram[..],
-                    @mutable console.board.memory.scratchpad[..],
-                    console.board.memory.bios[..],
-                    mmio_snap,
-                    horizon,
-                    64u64,
-                    !console.hle.enabled
-                );
-                console.tier1_blocks_executed = console.tier1_blocks_executed +% res2.blocks_executed;
-                console.tier1_ops_executed = console.tier1_ops_executed +% res2.ops_executed;
-                console.tier1_ff_cycles = console.tier1_ff_cycles +% res2.ff_cycles;
-                res2.ops_executed
+            let total_done: u64 = ops_done +% res.ops_executed;
+            let rem_budget: u64 = ops_budget -| res.ops_executed;
+            let hit_t2: bool8 = |tier2_host|::is_active_ps1_tier2_pc(tier2_table, console.cpu.pc);
+            let can_lift: bool8 = res.need_lift && !hit_t2 && (rem_budget > 0u64) && (lift_retries > 0u64);
+            transition can_lift {
+                false -> total_done,
+                true -> lift_and_resume(console, tier2_table, horizon, rem_budget, total_done, lift_retries - 1u64)
             }
         }
 
-        machine build_t2_mmio_snapshot(console: @Ps1Console<'mem>) -> |mips_fast|::FastMmioSnapshot reaches none {
+        machine lift_and_resume(
+            console: @mutable Ps1Console<'mem>,
+            tier2_table: @|tier2_host|::Ps1Tier2Table,
+            horizon: u64,
+            ops_budget: u64,
+            ops_done: u64,
+            next_retries: u64
+        ) -> u64
+            terminates by next_retries
+            reaches none
+        {
+            let lift: |mips_fast|::FastLiftResult = |mips_fast|::lift_mips_fast_block_slice::<8192u64, 65536u64, 512u64>(
+                @mutable console.board.memory.tier1_cache[..],
+                @mutable console.board.code_pages,
+                console.board.memory.main_ram[..],
+                console.board.memory.bios[..],
+                console.cpu.pc,
+                !console.hle.enabled
+            );
+            transition lift {
+                |mips_fast|::FastLiftResult::Lifted { .. } -> exec_t1_chain(console, tier2_table, horizon, ops_budget, ops_done, next_retries),
+                |mips_fast|::FastLiftResult::CacheFull -> flush_t1_and_stop(console, ops_done),
+                |mips_fast|::FastLiftResult::Empty -> ops_done
+            }
+        }
+
+        machine flush_t1_and_stop(console: @mutable Ps1Console<'mem>, ops_done: u64) -> u64 reaches none {
+            |mips_fast|::flush_mips_fast_cache_slice::<8192u64, 65536u64>(@mutable console.board.memory.tier1_cache[..]);
+            ops_done
+        }
+    }
+
+    machine build_t2_mmio_snapshot(console: @Ps1Console<'mem>) -> |mips_fast|::FastMmioSnapshot reaches none {
             let now: u64 = console.cpu.total_cycles;
             let pal: bool8 = |gpu|::is_pal_mode(@console.board.gpu);
             let cyc_per_line: u64 = match pal { true -> |gpu|::PAL_CYCLES_PER_SCANLINE, false -> |gpu|::NTSC_CYCLES_PER_SCANLINE };
@@ -1334,7 +1354,6 @@ public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tie
                 dpcr: console.board.dma.dpcr,
                 dicr: |dma|::read_dma_reg_subword(@console.board.dma, 0x74u32, 4u32)
             }
-        }
     }
 
     machine fallback_step(

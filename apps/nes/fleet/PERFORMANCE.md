@@ -2,6 +2,19 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Checking an idle display across two evaluation dots
+
+During NTSC sprite evaluation the [scheduler](../../../consoles/nes/core/clocking.omg) can test once whether the display is idle for both settled dots. For starts on dots 65–253, neither dot loads new sprite output lanes. With no display receiver, packed pattern bits, countdown, delayed start or pending emphasis, the [display operation](../../../consoles/nes/core/video/ppu.omg) has no effect. OAM, background shifts, mapper fetches and both dot clocks still run. Interrupt inputs are sampled between the two dots. The deferred third dot checks the live state independently. The [paired cases](../../../consoles/nes/core/tests/board_tests.omg) compare observable state with the full dot path before that third dot.
+
+The control was `3466b81`. Use `1 FIELDS 1 --run 1 tests/nes/fleet/run.pads --render 0 game.nes` on one worker pinned to logical CPU 6. Each row summarizes eight adjacent A/B pairs in balanced order, including process startup. The candidate used less CPU in seven of eight pairs for each game.
+
+| US image | Fields | Mean CPU ms before | Mean CPU ms after | Mean elapsed ms before | Mean elapsed ms after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Contra | 980 | 1382.81 | 1347.66 | 1441.49 | 1407.76 |
+| Super Mario Bros. 3 | 900 | 1208.98 | 1181.64 | 1267.16 | 1246.83 |
+
+The headless CPU reductions were 2.54% and 2.26% respectively. Reports agreed with separate `--reference` runs in each output mode, including the picture on two rendered pairs per game. The short rendered controls and single-board measurements do not establish display performance or fleet capacity.
+
 ## Sharing the NTSC visible-dot check
 
 The [CPU clock](../../../consoles/nes/core/clocking.omg) checks once whether consecutive [PPU dots](../../../consoles/nes/core/video/ppu.omg) can use the settled visible path. For a cycle starting on dots 1–335, the interrupt sampler still runs between dots one and two. Starts through 334 can reuse eligibility for the deferred third dot. A scroll write can change fine X and temporary scroll before that dot, so the scheduler reads both values live. A pending PPU port change, PAL, pre-render, gun, video connector or reference execution keeps the normal per-dot checks. [Boundary tests](../../../consoles/nes/core/tests/board_tests.omg) compare the timing, bus, sprite and mapper state with the reference around OAM clear, evaluation, scroll reload, sprite fetch and prefetch.
