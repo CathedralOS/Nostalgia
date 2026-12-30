@@ -1,13 +1,15 @@
-// Used by gamecube.omg for boot and execution.omg for guest disc reads.
+// Random-access virtual GameCube disc reader supporting raw `.iso`/`.gcm` and
+// compressed `.rvz`/`.wia` containers with last-chunk decompression caching.
+
 use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
-use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/collections/slice.omg as slice_ops;
+use {system}/filesystem/filesystem.omg;
 use {nostalgia_media_discs}/rvz.omg;
 use {nostalgia_media_discs}/zstd.omg;
-use cli.omg;
+use {nostalgia_host_probe_io}/streams.omg;
 
-
-public data GcDiscStream {
-    file: |fs|::File;
+public data DiscReaderState {
+    file: |filesystem|::File;
     is_rvz: bool8;
     file_header: |rvz|::WiaFileHeader;
     disc_header: |rvz|::WiaDiscHeader;
@@ -18,7 +20,542 @@ public data GcDiscStream {
     cached_chunk_size: u64;
 }
 
-// GameCube Headless Runner (Raw ISO/GCM, Compressed RVZ/WIA, & Standalone DOL)
+public machine read_virtual_disc_exact(
+    reader: @mutable DiscReaderState,
+    raw_entries: @[u8],
+    group_entries: @[u8],
+    comp_buf: @mutable [u8],
+    packed_buf: @mutable [u8],
+    chunk_buf: @mutable [u8],
+    lit_buf: @mutable [u8],
+    zstd_state: @mutable |zstd|::ZstdDecoderState,
+    destination: @mutable [u8],
+    byte_count: u64,
+    disc_offset: u64
+) -> bool8
+    blocks?
+    terminates?
+    requires byte_count <= destination.length
+    reaches |fs_auth|::FilesystemContentRead
+{
+    transition reader.is_rvz {
+        false -> blocks? |streams|::read_exact_at(reader.file, destination, byte_count, disc_offset),
+        true ->
+            blocks? read_rvz_loop(
+                reader,
+                raw_entries,
+                group_entries,
+                comp_buf,
+                packed_buf,
+                chunk_buf,
+                lit_buf,
+                zstd_state,
+                disc_offset,
+                @mutable destination[0..byte_count],
+                0u64
+            )
+    }
+
+    machine read_rvz_loop(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written <= destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition written < destination.length {
+            false -> true,
+            true ->
+                blocks? read_span(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    current_offset,
+                    destination,
+                    written
+                )
+        }
+    }
+
+    machine read_span(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written < destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let location: |rvz|::RvzChunkLocation = |rvz|::rvz_locate_raw_chunk(
+            @reader.file_header,
+            @reader.disc_header,
+            raw_entries,
+            group_entries,
+            current_offset
+        );
+        transition location {
+            |rvz|::RvzChunkLocation::OutOfRange -> false,
+            |rvz|::RvzChunkLocation::InDiscHeader { header_offset, available_bytes } ->
+                blocks? copy_embedded_header(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    current_offset,
+                    destination,
+                    written,
+                    header_offset,
+                    available_bytes
+                ),
+            |rvz|::RvzChunkLocation::InGroupChunk { group, group_offset_in_data, offset_in_chunk, chunk_decompressed_size, available_bytes } ->
+                blocks? read_group_chunk(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    current_offset,
+                    destination,
+                    written,
+                    group,
+                    group_offset_in_data,
+                    offset_in_chunk,
+                    chunk_decompressed_size,
+                    available_bytes
+                )
+        }
+    }
+
+    machine copy_embedded_header(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64,
+        header_offset: u64,
+        available_bytes: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written < destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let remaining: u64 = destination.length - written;
+        let take_bytes: u64 = match available_bytes < remaining {
+            true -> available_bytes,
+            false -> remaining
+        };
+        let header_slice: @[u8] = @reader.disc_header.disc_header[..];
+        let fits: bool8 = (take_bytes > 0u64) && (take_bytes <= header_slice.length) && (header_offset <= header_slice.length - take_bytes) && (take_bytes <= remaining);
+        transition fits {
+            false -> false,
+            true ->
+                blocks? do_hdr_copy(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    current_offset,
+                    destination,
+                    written,
+                    header_offset,
+                    take_bytes
+                )
+        }
+    }
+
+    machine do_hdr_copy(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64,
+        header_offset: u64,
+        take_bytes: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written < destination.length && take_bytes <= destination.length - written && take_bytes <= 128u64 && header_offset <= 128u64 - take_bytes
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        _ = |slice_ops|::copy_bytes_range(@reader.disc_header.disc_header[..], destination, header_offset, written, take_bytes);
+        blocks? read_rvz_loop(
+            reader,
+            raw_entries,
+            group_entries,
+            comp_buf,
+            packed_buf,
+            chunk_buf,
+            lit_buf,
+            zstd_state,
+            current_offset +% take_bytes,
+            destination,
+            written + take_bytes
+        )
+    }
+
+    machine read_group_chunk(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64,
+        group: |rvz|::RvzGroupEntry,
+        group_offset_in_data: u64,
+        offset_in_chunk: u64,
+        chunk_decompressed_size: u64,
+        available_bytes: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written < destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let cache_hit: bool8 = reader.has_cached_chunk && (reader.cached_file_offset == group.data_file_offset) && (reader.cached_group_offset == group_offset_in_data)
+            && (reader.cached_data_size == group.data_size) && (reader.cached_chunk_size == chunk_decompressed_size);
+        transition cache_hit {
+            true ->
+                blocks? copy_from_chunk(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    current_offset,
+                    destination,
+                    written,
+                    offset_in_chunk,
+                    available_bytes
+                ),
+            false ->
+                blocks? decode_new_chunk(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    current_offset,
+                    destination,
+                    written,
+                    group,
+                    group_offset_in_data,
+                    offset_in_chunk,
+                    chunk_decompressed_size,
+                    available_bytes
+                )
+        }
+    }
+
+    machine decode_new_chunk(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64,
+        group: |rvz|::RvzGroupEntry,
+        group_offset_in_data: u64,
+        offset_in_chunk: u64,
+        chunk_decompressed_size: u64,
+        available_bytes: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written < destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let comp_len: u64 = group.data_size as u64;
+        let fits: bool8 = (comp_len <= comp_buf.length) && (chunk_decompressed_size <= chunk_buf.length);
+        transition fits {
+            false -> false,
+            true ->
+                blocks? fetch_decode(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    current_offset,
+                    destination,
+                    written,
+                    group,
+                    comp_len,
+                    group_offset_in_data,
+                    offset_in_chunk,
+                    chunk_decompressed_size,
+                    available_bytes
+                )
+        }
+    }
+
+    machine fetch_decode(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64,
+        group: |rvz|::RvzGroupEntry,
+        comp_len: u64,
+        group_offset_in_data: u64,
+        offset_in_chunk: u64,
+        chunk_decompressed_size: u64,
+        available_bytes: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written < destination.length && comp_len <= comp_buf.length && chunk_decompressed_size <= chunk_buf.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let read_ok: bool8 = match comp_len == 0u64 {
+            true -> true,
+            false -> blocks? |streams|::read_exact_at(reader.file, comp_buf, comp_len, group.data_file_offset)
+        };
+        let dec_ok: bool8 = match read_ok {
+            false -> false,
+            true ->
+                |rvz|::rvz_decode_raw_chunk(
+                    @comp_buf[0..comp_len],
+                    @group,
+                    reader.disc_header.compression,
+                    group_offset_in_data,
+                    chunk_decompressed_size,
+                    chunk_buf,
+                    packed_buf,
+                    lit_buf,
+                    zstd_state
+                ) in |rvz|::RvzDecodeResult::Ok
+        };
+        transition dec_ok {
+            false -> false,
+            true ->
+                blocks? cache_and_copy(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    current_offset,
+                    destination,
+                    written,
+                    group,
+                    group_offset_in_data,
+                    offset_in_chunk,
+                    chunk_decompressed_size,
+                    available_bytes
+                )
+        }
+    }
+
+    machine cache_and_copy(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64,
+        group: |rvz|::RvzGroupEntry,
+        group_offset_in_data: u64,
+        offset_in_chunk: u64,
+        chunk_decompressed_size: u64,
+        available_bytes: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written < destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        reader.has_cached_chunk = true;
+        reader.cached_file_offset = group.data_file_offset;
+        reader.cached_group_offset = group_offset_in_data;
+        reader.cached_data_size = group.data_size;
+        reader.cached_chunk_size = chunk_decompressed_size;
+        blocks? copy_from_chunk(
+            reader,
+            raw_entries,
+            group_entries,
+            comp_buf,
+            packed_buf,
+            chunk_buf,
+            lit_buf,
+            zstd_state,
+            current_offset,
+            destination,
+            written,
+            offset_in_chunk,
+            available_bytes
+        )
+    }
+
+    machine copy_from_chunk(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64,
+        offset_in_chunk: u64,
+        available_bytes: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written < destination.length
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let remaining: u64 = destination.length - written;
+        let take_bytes: u64 = match available_bytes < remaining {
+            true -> available_bytes,
+            false -> remaining
+        };
+        let fits: bool8 = (take_bytes > 0u64) && (take_bytes <= chunk_buf.length) && (offset_in_chunk <= chunk_buf.length - take_bytes) && (take_bytes <= remaining);
+        transition fits {
+            false -> false,
+            true ->
+                blocks? finish_copy(
+                    reader,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    current_offset,
+                    destination,
+                    written,
+                    offset_in_chunk,
+                    take_bytes
+                )
+        }
+    }
+
+    machine finish_copy(
+        reader: @mutable DiscReaderState,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        current_offset: u64,
+        destination: @mutable [u8],
+        written: u64,
+        offset_in_chunk: u64,
+        take_bytes: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        requires written < destination.length
+            && take_bytes <= destination.length - written
+            && take_bytes <= chunk_buf.length
+            && offset_in_chunk <= chunk_buf.length - take_bytes
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        _ = |slice_ops|::copy_bytes_range(@chunk_buf[..], destination, offset_in_chunk, written, take_bytes);
+        blocks? read_rvz_loop(
+            reader,
+            raw_entries,
+            group_entries,
+            comp_buf,
+            packed_buf,
+            chunk_buf,
+            lit_buf,
+            zstd_state,
+            current_offset +% take_bytes,
+            destination,
+            written + take_bytes
+        )
+    }
+}
+
+// Defaults for uncompressed images and standalone executables.
 public machine empty_wia_file_header(
 ) -> |rvz|::WiaFileHeader
     reaches none
@@ -55,534 +592,5 @@ public machine empty_wia_disc_header(
         group_entries_size: 0u32,
         compressor_data_size: 0u8,
         ..
-    }
-}
-
-public machine gc_stream_read_exact(
-    stream: @mutable GcDiscStream,
-    raw_entries: @[u8],
-    group_entries: @[u8],
-    comp_buf: @mutable [u8],
-    packed_buf: @mutable [u8],
-    chunk_buf: @mutable [u8],
-    lit_buf: @mutable [u8],
-    zstd_state: @mutable |zstd|::ZstdDecoderState,
-    destination: @mutable [u8],
-    byte_count: u64,
-    disc_offset: u64
-) -> bool8
-    blocks?
-    terminates?
-    requires byte_count <= destination.length
-    reaches |fs_auth|::FilesystemContentRead
-{
-    transition stream.is_rvz {
-        false -> blocks? |cli|::read_exact_at(stream.file, destination, byte_count, disc_offset),
-        true ->
-            blocks? read_rvz_loop(
-                stream,
-                raw_entries,
-                group_entries,
-                comp_buf,
-                packed_buf,
-                chunk_buf,
-                lit_buf,
-                zstd_state,
-                disc_offset,
-                @mutable destination[0u64..byte_count],
-                0u64
-            )
-    }
-
-    machine read_rvz_loop(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written <= destination.length
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        transition written < destination.length {
-            false -> true,
-            true ->
-                blocks? read_next_span(
-                    stream,
-                    raw_entries,
-                    group_entries,
-                    comp_buf,
-                    packed_buf,
-                    chunk_buf,
-                    lit_buf,
-                    zstd_state,
-                    current_offset,
-                    destination,
-                    written
-                )
-        }
-    }
-
-    machine read_next_span(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written < destination.length
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        let loc: |rvz|::RvzChunkLocation = |rvz|::rvz_locate_raw_chunk(@stream.file_header, @stream.disc_header, raw_entries, group_entries, current_offset);
-        transition loc {
-            |rvz|::RvzChunkLocation::OutOfRange -> false,
-            |rvz|::RvzChunkLocation::InDiscHeader { header_offset, available_bytes } ->
-                blocks? copy_dhead(
-                    stream,
-                    raw_entries,
-                    group_entries,
-                    comp_buf,
-                    packed_buf,
-                    chunk_buf,
-                    lit_buf,
-                    zstd_state,
-                    current_offset,
-                    destination,
-                    written,
-                    header_offset,
-                    available_bytes
-                ),
-            |rvz|::RvzChunkLocation::InGroupChunk { group, group_offset_in_data, offset_in_chunk, chunk_decompressed_size, available_bytes } ->
-                blocks? handle_group(
-                    stream,
-                    raw_entries,
-                    group_entries,
-                    comp_buf,
-                    packed_buf,
-                    chunk_buf,
-                    lit_buf,
-                    zstd_state,
-                    current_offset,
-                    destination,
-                    written,
-                    group,
-                    group_offset_in_data,
-                    offset_in_chunk,
-                    chunk_decompressed_size,
-                    available_bytes
-                )
-        }
-    }
-
-    machine copy_dhead(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64,
-        header_offset: u64,
-        available_bytes: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written < destination.length
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        let rem: u64 = destination.length - written;
-        let take: u64 = match available_bytes < rem {
-            true -> available_bytes,
-            false -> rem
-        };
-        let dhead: @[u8] = @stream.disc_header.disc_header[..];
-        let ok: bool8 = (take > 0u64) && (take <= dhead.length) && (header_offset <= dhead.length - take) && (take <= rem);
-        transition ok {
-            false -> false,
-            true ->
-                blocks? finish_dhead(
-                    stream,
-                    raw_entries,
-                    group_entries,
-                    comp_buf,
-                    packed_buf,
-                    chunk_buf,
-                    lit_buf,
-                    zstd_state,
-                    current_offset,
-                    destination,
-                    written,
-                    header_offset,
-                    take
-                )
-        }
-    }
-
-    machine finish_dhead(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64,
-        header_offset: u64,
-        take: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written < destination.length && take <= destination.length - written && take <= 128u64 && header_offset <= 128u64 - take
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        |cli|::copy_bytes_bounded(@stream.disc_header.disc_header[..], header_offset, destination, written, take);
-        blocks? read_rvz_loop(
-            stream,
-            raw_entries,
-            group_entries,
-            comp_buf,
-            packed_buf,
-            chunk_buf,
-            lit_buf,
-            zstd_state,
-            current_offset +% take,
-            destination,
-            written + take
-        )
-    }
-
-    machine handle_group(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64,
-        group: |rvz|::RvzGroupEntry,
-        group_offset_in_data: u64,
-        offset_in_chunk: u64,
-        chunk_decompressed_size: u64,
-        available_bytes: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written < destination.length
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        let hit: bool8 = stream.has_cached_chunk && (stream.cached_file_offset == group.data_file_offset) && (stream.cached_group_offset == group_offset_in_data)
-            && (stream.cached_data_size == group.data_size) && (stream.cached_chunk_size == chunk_decompressed_size);
-        transition hit {
-            true ->
-                blocks? copy_chunk_span(
-                    stream,
-                    raw_entries,
-                    group_entries,
-                    comp_buf,
-                    packed_buf,
-                    chunk_buf,
-                    lit_buf,
-                    zstd_state,
-                    current_offset,
-                    destination,
-                    written,
-                    offset_in_chunk,
-                    available_bytes
-                ),
-            false ->
-                blocks? decode_group_chunk(
-                    stream,
-                    raw_entries,
-                    group_entries,
-                    comp_buf,
-                    packed_buf,
-                    chunk_buf,
-                    lit_buf,
-                    zstd_state,
-                    current_offset,
-                    destination,
-                    written,
-                    group,
-                    group_offset_in_data,
-                    offset_in_chunk,
-                    chunk_decompressed_size,
-                    available_bytes
-                )
-        }
-    }
-
-    machine decode_group_chunk(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64,
-        group: |rvz|::RvzGroupEntry,
-        group_offset_in_data: u64,
-        offset_in_chunk: u64,
-        chunk_decompressed_size: u64,
-        available_bytes: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written < destination.length
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        let comp_len: u64 = group.data_size as u64;
-        let fits: bool8 = (comp_len <= comp_buf.length) && (chunk_decompressed_size <= chunk_buf.length);
-        transition fits {
-            false -> false,
-            true ->
-                blocks? fetch_and_decode(
-                    stream,
-                    raw_entries,
-                    group_entries,
-                    comp_buf,
-                    packed_buf,
-                    chunk_buf,
-                    lit_buf,
-                    zstd_state,
-                    current_offset,
-                    destination,
-                    written,
-                    group,
-                    comp_len,
-                    group_offset_in_data,
-                    offset_in_chunk,
-                    chunk_decompressed_size,
-                    available_bytes
-                )
-        }
-    }
-
-    machine fetch_and_decode(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64,
-        group: |rvz|::RvzGroupEntry,
-        comp_len: u64,
-        group_offset_in_data: u64,
-        offset_in_chunk: u64,
-        chunk_decompressed_size: u64,
-        available_bytes: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written < destination.length && comp_len <= comp_buf.length && chunk_decompressed_size <= chunk_buf.length
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        let read_ok: bool8 = match comp_len == 0u64 {
-            true -> true,
-            false -> blocks? |cli|::read_exact_at(stream.file, comp_buf, comp_len, group.data_file_offset)
-        };
-        let dec_ok: bool8 = match read_ok {
-            false -> false,
-            true ->
-                match |rvz|::rvz_decode_raw_chunk(
-                        @comp_buf[0u64..comp_len],
-                        @group,
-                        stream.disc_header.compression,
-                        group_offset_in_data,
-                        chunk_decompressed_size,
-                        chunk_buf,
-                        packed_buf,
-                        lit_buf,
-                        zstd_state
-                    ) {
-                    |rvz|::RvzDecodeResult::Ok { .. } -> true,
-                    _ -> false
-                }
-        };
-        transition dec_ok {
-            false -> false,
-            true ->
-                blocks? latch_and_copy(
-                    stream,
-                    raw_entries,
-                    group_entries,
-                    comp_buf,
-                    packed_buf,
-                    chunk_buf,
-                    lit_buf,
-                    zstd_state,
-                    current_offset,
-                    destination,
-                    written,
-                    group,
-                    group_offset_in_data,
-                    offset_in_chunk,
-                    chunk_decompressed_size,
-                    available_bytes
-                )
-        }
-    }
-
-    machine latch_and_copy(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64,
-        group: |rvz|::RvzGroupEntry,
-        group_offset_in_data: u64,
-        offset_in_chunk: u64,
-        chunk_decompressed_size: u64,
-        available_bytes: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written < destination.length
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        stream.has_cached_chunk = true;
-        stream.cached_file_offset = group.data_file_offset;
-        stream.cached_group_offset = group_offset_in_data;
-        stream.cached_data_size = group.data_size;
-        stream.cached_chunk_size = chunk_decompressed_size;
-        blocks? copy_chunk_span(
-            stream,
-            raw_entries,
-            group_entries,
-            comp_buf,
-            packed_buf,
-            chunk_buf,
-            lit_buf,
-            zstd_state,
-            current_offset,
-            destination,
-            written,
-            offset_in_chunk,
-            available_bytes
-        )
-    }
-
-    machine copy_chunk_span(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64,
-        offset_in_chunk: u64,
-        available_bytes: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written < destination.length
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        let rem: u64 = destination.length - written;
-        let take: u64 = match available_bytes < rem {
-            true -> available_bytes,
-            false -> rem
-        };
-        let ok: bool8 = (take > 0u64) && (take <= chunk_buf.length) && (offset_in_chunk <= chunk_buf.length - take) && (take <= rem);
-        transition ok {
-            false -> false,
-            true ->
-                blocks? finish_chunk(
-                    stream,
-                    raw_entries,
-                    group_entries,
-                    comp_buf,
-                    packed_buf,
-                    chunk_buf,
-                    lit_buf,
-                    zstd_state,
-                    current_offset,
-                    destination,
-                    written,
-                    offset_in_chunk,
-                    take
-                )
-        }
-    }
-
-    machine finish_chunk(
-        stream: @mutable GcDiscStream,
-        raw_entries: @[u8],
-        group_entries: @[u8],
-        comp_buf: @mutable [u8],
-        packed_buf: @mutable [u8],
-        chunk_buf: @mutable [u8],
-        lit_buf: @mutable [u8],
-        zstd_state: @mutable |zstd|::ZstdDecoderState,
-        current_offset: u64,
-        destination: @mutable [u8],
-        written: u64,
-        offset_in_chunk: u64,
-        take: u64
-    ) -> bool8
-        blocks?
-        terminates?
-        requires written < destination.length && take <= destination.length - written && take <= chunk_buf.length && offset_in_chunk <= chunk_buf.length - take
-        reaches |fs_auth|::FilesystemContentRead
-    {
-        |cli|::copy_bytes_bounded(@chunk_buf[..], offset_in_chunk, destination, written, take);
-        blocks? read_rvz_loop(
-            stream,
-            raw_entries,
-            group_entries,
-            comp_buf,
-            packed_buf,
-            chunk_buf,
-            lit_buf,
-            zstd_state,
-            current_offset +% take,
-            destination,
-            written + take
-        )
     }
 }

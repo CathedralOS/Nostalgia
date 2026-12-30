@@ -20,7 +20,7 @@ apps/{desktop, cli, bench, workbench}
 1. **`runtime/` NEVER imports `consoles/`, `host/`, or `apps/`.**
    `runtime/` defines console-agnostic contracts, `UniverseTime`, `ClockIsland` scheduling, wire topology, tiered checkpoint envelopes, and `.ntas` timelines.
 2. **`media/` NEVER imports `consoles/`, `host/`, or `apps/`.**
-   `media/` represents immutable ROM images, optical disc containers, and save storage formats.
+   `media/` represents immutable ROM images, optical disc containers, and save storage formats. Keep OS service requests in host or apps. The [disc probe](../apps/disc_probe/README.md) uses [host streams](../host/probe_io/streams.omg).
 3. **`consoles/<A>/` NEVER imports `apps/` or `host/`** (except optional thin `host/graphics` pixel format constants via `runtime/machines`).
    - In particular, **`consoles/*/hardware/` MUST NEVER import `apps/workbench/`**. Reusable CAD/sculpt/CRT primitives live in `Fabrica` (or a console-local `hardware/` helper), while `apps/workbench/` composes downward onto `consoles/*/hardware/` + `host/web/`.
    - Cross-console imports between `consoles/<A>/` and `consoles/<B>/` are forbidden except where hardware is physically backward-compatible by silicon (e.g., `consoles/wii/` reusing `consoles/gamecube/` Flipper/GX/DSP silicon).

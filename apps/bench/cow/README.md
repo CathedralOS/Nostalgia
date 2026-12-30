@@ -8,4 +8,4 @@ Single-pass retail GameCube disc extraction (`.iso`, `.gcm`, `.rvz`, `.wia`) int
 | --- | --- |
 | [`cow_pool.omg`](cow_pool.omg) | `STLCOW01` immutable boot template codec, synthetic Gekko DOL builder, sparse MEM1 hydration, FNV-1a checksum, and bounded file I/O. |
 | [`disc_template.omg`](disc_template.omg) | Single-pass retail disc loader extracting the `0x440` header, `bi2.bin`, `FST`, and `main.dol` once into the shared template. |
-| [`rvz_reader.omg`](rvz_reader.omg) | Random-access virtual disc reader supporting raw ISO/GCM and Zstd-compressed RVZ/WIA images with last-chunk caching. |
+| [Shared disc reader](../../../host/discs/discs.omg) | Random-access virtual disc reader supporting raw ISO/GCM and Zstd-compressed RVZ/WIA images with last-chunk caching. |

@@ -3,13 +3,13 @@
 ## Xbox 360
 
 The existing disc probe accepts a full XGD2 or XGD3 image or an extracted
-game partition. Run `omega build --offline --build-dir build/disc-probe media/disc_probe/build.omg`
+game partition. Run `omega build --offline --build-dir build/disc-probe apps/disc_probe/build.omg`
 and pass the image path to the resulting program.
 
-Start at [xbox_probe](../disc_probe/xbox_probe.omg). An extracted XBE
-takes precedence. [xbox360_probe](../disc_probe/xbox360_probe.omg)
+Start at [xbox_probe](../../apps/disc_probe/xbox_probe.omg). An extracted XBE
+takes precedence. [xbox360_probe](../../apps/disc_probe/xbox360_probe.omg)
 checks XDVDFS at the appropriate partition base. The shared
-[reader](../probe_io/xiso.omg) returns absolute byte extents even beyond
+[reader](../../host/probe_io/xiso.omg) returns absolute byte extents even beyond
 4 GiB. Directory names use XDVDFS case folding.
 
 [xex2.omg](xex2.omg) inspects the big-endian XEX2 title fields using a
@@ -58,7 +58,7 @@ The parsers use 64-bit partition offsets and reuse the shared [little-endian rea
 From the repository root, build and run the streaming inspector on an extracted game partition.
 
 ```powershell
-omega build --offline --build-dir build/disc-probe media/disc_probe/build.omg
+omega build --offline --build-dir build/disc-probe apps/disc_probe/build.omg
 build/disc-probe/omega-program.exe 'path/to/game.iso'
 ```
 

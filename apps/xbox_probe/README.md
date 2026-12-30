@@ -10,7 +10,7 @@ build/xbox-probe/omega-program.exe --split 'path/to/game.1.iso' 'path/to/game.2.
 
 Use `--split` for exactly two nonempty parts of the same partition in order. The reader uses the first file's length as the boundary and resolves descriptor, root table and executable reads across it. It neither scans for siblings nor joins the files on disk. Preloading validates only the ranges read. It cannot establish that the remaining assets are intact.
 
-The probe opens the image read-only. It reads one volume descriptor, up to 4 MiB of root directory data and up to 64 MiB for `default.xbe`. It frees the directory buffer before reading the payload. The [shared reader](../../media/probe_io/xiso.omg) uses 64-bit offsets and reads in chunks of at most 64 KiB. It also powers the [header-only inspector](../../media/xbox/README.md).
+The probe opens the image read-only. It reads one volume descriptor, up to 4 MiB of root directory data and up to 64 MiB for `default.xbe`. It frees the directory buffer before reading the payload. The [shared reader](../../host/probe_io/xiso.omg) uses 64-bit offsets and reads in chunks of at most 64 KiB. It also powers the [header-only inspector](../../media/xbox/README.md).
 
 The [board](../../consoles/xbox/README.md) validates every section before writing to the 64 MiB guest RAM window. It copies the headers and preloaded sections, clears their uninitialized tails and leaves deferred regions untouched. Both byte counts exclude the headers. XISO mode releases RAM after mapping and never runs guest code.
 
@@ -150,5 +150,5 @@ The compact [packed depth replay](tests.omg) submits two overlapping draws with 
 The app tests checkpoint the sample inside its call and replay the remainder in split windows. They verify the saved return address, argument, restored stack, display pixels and retirement count. A second synthetic guest faults on the first byte beyond RAM. The app build above compares native and Psi results on [a synthetic game partition](tests.omg), malformed mappings and input limits. Its 516-byte executable ends exactly at the partition boundary. It loads one section, defers one, copies four bytes and clears twelve. Check the shared reader separately for large file offsets, truncated tables and invalid directory entries.
 
 ```powershell
-omega build --offline --compare-tests --build-dir build/probe-io media/probe_io/build.omg
+omega build --offline --compare-tests --build-dir build/probe-io host/probe_io/build.omg
 ```
