@@ -1,5 +1,5 @@
-// IM_LOAD and IM_LOAD_IMMEDIATE share this decoder. Expand bounded
-// straight-line clauses once at upload, before rasterization starts.
+// From IM_LOAD to draw. Validate structure on upload and specialize for
+// uniform boolean constants before the first vertex of each draw.
 use memory.omg;
 use shader/isa.omg;
 
@@ -39,39 +39,103 @@ machine control(
     }
 }
 
-machine decode(
-    program: @mutable |isa|::Program,
+// Find the first clause before following branches. A jump into instruction
+// data must never reinterpret those bits as control flow.
+machine boundary(
     ram: @[u8],
     base: u64,
     slots: u64,
     limit: u64,
-    step: u64,
-    pixel: bool8
-) -> bool8
-    terminates by 16u64 -| step
+    pc: u64
+) -> u64
+    terminates by 48u64 -| pc
     reaches none {
-    let pair: u64 = step >> 1u64;
-    let instruction: u64 = control(ram, base +% pair *% 12, (step & 1u64) != 0);
+    let instruction: u64 = control(ram, base +% (pc >> 1u64) *% 12, (pc & 1u64) != 0);
     let opcode: u64 = instruction >> 44u64;
     let address: u64 = instruction & 4095u64;
     let count: u64 = (instruction >> 12u64) & 7u64;
-    let execute: bool8 = opcode == 1 || opcode == 2;
+    let execute: bool8 = (opcode >= 1 && opcode <= 4) || opcode == 13 || opcode == 14;
     let next: u64 = match execute && address < limit {
         true -> address,
         false -> limit
     };
-    let ok: bool8 = match {
-        pair >= next || step >= 16 -> false,
+    let valid: bool8 = match {
+        execute -> count > 0 && count <= 6 && address +% count <= slots,
         opcode == 0 -> instruction == 0,
         opcode == 12 -> (instruction & 0x1FFFFFFFFFFu64) <= 1 && ((instruction >> 41u64) & 3u64) < 3,
-        !execute || count == 0 || count > 6 || address +% count > slots -> false,
-        _ -> clause(program, ram, base +% address *% 12, count, instruction >> 16u64, pixel)
+        opcode == 9 || opcode == 11 -> (instruction & 0x4000u64) == 0,
+        opcode == 10 -> (instruction & 0x7FFFFFFFFFFu64) == 0,
+        _ -> false
     };
     transition {
-        !ok -> false,
-        opcode == 2 -> program.parameter_mask == 15 && (pixel || program.position_mask == 15),
-        step >= 15 -> false,
-        _ -> decode(program, ram, base, slots, next, step + 1, pixel)
+        !valid || (pc >> 1u64) >= next -> 0,
+        pc +% 1 == (next <<% 1u64) -> next <<% 1u64,
+        pc >= 47 -> 0,
+        _ -> boundary(ram, base, slots, next, pc + 1)
+    }
+}
+
+machine condition(
+    instruction: u64,
+    constants: @[u32]
+) -> bool8
+    reaches none {
+    let index: u64 = (instruction >> 34u64) & 255u64;
+    let bank: u64 = index >> 5u64;
+    let mask: u32 = 1u32 <<% ((index & 31u64) as u32);
+    let value: bool8 = bank < constants.length && (constants[bank] & mask) != 0;
+    value == ((instruction & 0x40000000000u64) != 0)
+}
+
+machine decode(
+    program: @mutable |isa|::Program,
+    ram: @[u8],
+    binding: |isa|::Binding,
+    constants: @[u32],
+    pixel: bool8,
+    stack: @mutable [u64],
+    depth: u64,
+    pc: u64,
+    budget: u64
+) -> bool8
+    terminates by budget
+    reaches none {
+    let instruction: u64 = control(ram, binding.address +% (pc >> 1u64) *% 12, (pc & 1u64) != 0);
+    let opcode: u64 = instruction >> 44u64;
+    let address: u64 = instruction & 8191u64;
+    let count: u64 = (instruction >> 12u64) & 7u64;
+    let execute: bool8 = (opcode >= 1 && opcode <= 4) || opcode == 13 || opcode == 14;
+    let selected: bool8 = condition(instruction, constants);
+    let issued: bool8 = execute && (opcode <= 2 || selected);
+    let branch: bool8 = opcode == 9 || opcode == 11;
+    let taken: bool8 = branch && ((instruction & 8192u64) != 0 || selected);
+    let call: bool8 = taken && opcode == 9;
+    let returning: bool8 = opcode == 10 && depth != 0;
+    let next: u64 = match {
+        taken -> address,
+        returning && depth <= stack.length -> stack[depth -| 1],
+        _ -> pc +% 1
+    };
+    let level: u64 = match {
+        call -> depth +% 1,
+        returning -> depth -| 1,
+        _ -> depth
+    };
+    let valid: bool8 = match {
+        pc >= binding.limit || (branch && address >= binding.limit) -> false,
+        call && depth >= stack.length -> false,
+        call && depth < stack.length -> {
+            stack[depth] = pc +% 1;
+            true
+        },
+        issued -> clause(program, ram, binding.address +% (address & 4095u64) *% 12, count, instruction >> 16u64, pixel),
+        _ -> true
+    };
+    transition {
+        !valid -> false,
+        issued && (opcode == 2 || opcode == 4 || opcode == 14) -> program.parameter_mask == 15 && (pixel || program.position_mask == 15),
+        budget <= 1 || next >= binding.limit -> false,
+        _ -> decode(program, ram, binding, constants, pixel, stack, level, next, budget - 1)
     }
 }
 
@@ -79,26 +143,34 @@ public machine upload(
     program: @mutable |isa|::Program,
     ram: @[u8],
     base: u64,
-    words: u64,
-    pixel: bool8
+    words: u64
 ) -> bool8
     reaches none {
+    let slots: u64 = words / 3u64;
     match {
         words < 6 || words > 72 || words % 3u64 != 0 || !|memory|::fits(ram, base, words *% 4) -> false,
         _ -> {
-            mutable candidate: |isa|::Program;
-            let ok: bool8 = decode(@mutable candidate, ram, base, words / 3u64, words / 3u64, 0, pixel);
-            match ok {
-                true -> {
-                    program.slots = candidate.slots;
-                    program.count = candidate.count;
-                    program.position_mask = candidate.position_mask;
-                    program.parameter_mask = candidate.parameter_mask;
-                    program.texture = candidate.texture;
-                },
-                false -> {}
-            };
-            ok
+            let limit: u64 = boundary(ram, base, slots, slots, 0);
+            program.binding = |isa|::Binding { address: base, limit: limit };
+            limit != 0
         }
     }
+}
+
+// Guest RAM stays immutable for a submission. Resolve uniform control flow
+// once at draw time, including constants changed since IM_LOAD.
+public machine prepare(
+    program: @mutable |isa|::Program,
+    ram: @[u8],
+    constants: @[u32],
+    pixel: bool8
+) -> bool8
+    reaches none {
+    let binding: |isa|::Binding = program.binding;
+    mutable stack: [u64; 4];
+    program.count = 0;
+    program.position_mask = 0;
+    program.parameter_mask = 0;
+    program.texture = false;
+    binding.limit == 0 || decode(program, ram, binding, constants, pixel, @mutable stack[..], 0, 0, 64)
 }
