@@ -1,0 +1,19 @@
+# Original Xbox disc preload sweep
+
+Run the [Xbox probe](../../apps/xbox_probe/README.md) against each XISO in a local directory of 7z archives. Use Python 3.11 or later with py7zr 1.1.4. Run from the Nostalgia root with a sibling Silicon checkout.
+
+```powershell
+omega build --offline --compare-tests --build-dir build/xbox-probe apps/xbox_probe/build.omg
+python tools/xbox/test_sweep.py
+python tools/xbox/sweep.py 'D:/Xbox' build/xbox-probe/nostalgia_xbox_probe.exe build/xbox-compatibility.json
+```
+
+The report is saved before extraction and replaced after each archive. The runner reads the originals and unpacks one archive at a time into a temporary directory beside the report. Allow 16 GiB of scratch space. Use a separate output file for a new run. After an interrupted run, append `--resume` to reuse checked rows from the same library with matching probe digest, archive length, member names, sizes and CRCs. This is a cache check. Use a fresh output for independent verification.
+
+For a single title, add `--archive 'Title.7z'` and choose a new output. The report will also inventory the other archives. Specify the exact filename including its extension.
+
+## Reading results
+
+* Each top-level `.7z` file gets a row. Partial downloads, unreadable archives and unsupported layouts get a blocker. The runner accepts regular, nonempty ISO members at the archive root. It groups `Title.1.iso` and `Title.2.iso` as one disc in numerical order and passes them to `--split`. Separately named discs get separate probe runs.
+* A checked archive can still contain a failed disc. Read each disc's milestone, exit code, blocker and optional diagnostics. The runner records `XBE preloaded` only after the probe reports both the XBE extent and a successful section map. A timeout, missing summary or probe failure cannot advance the milestone.
+* Preload stops before execution. Boot, framebuffer, input and gameplay fields remain unverified. No guest storage is attached and the runner never executes an archive member on the host.
