@@ -37,11 +37,35 @@ are saved as guest memory and ring indices.
    in r0 and r1. Pixel export 0 supplies RGBA for the existing depth and
    scanout path.
 5. [Texture sampling](texture.omg) reads fetch group 1 (0x4806–0x480B).
-   Supply a 4 KiB-aligned base, pitch in 32-texel units, unsigned 8_8_8_8
-   texels, RGBA or BGRA swizzle, normalized xy and a 2D base level. Linear
+   Supply a 4 KiB-aligned base, pitch in 32-texel units, RGBA or BGRA
+   swizzle, normalized xy and a 2D base level. Linear
    and tiled storage, repeat or edge clamp and matching point or bilinear
    min/mag filters are supported. The fetch inherits filter settings.
-   The implementation omits mip selection, compression and derivatives.
+   The implementation omits mip selection and derivatives.
+
+## Texture storage
+
+The sampler accepts unsigned 8_8_8_8 (6), BC1 (18), BC2 (19) and BC3 (20).
+The [block decoder](blocks.omg) selects the requested texel within a
+4×4 block. BC1 uses 8 bytes per block and supports transparent black.
+BC2 uses explicit alpha and BC3 interpolates it. Both use 16 bytes per
+block. Filtering samples across blocks after decompression. Palette
+interpolation uses binary32 and does not reproduce hardware rounding.
+
+The pitch counts pixels even for compressed textures. For tiled surfaces
+use multiples of 32 blocks (128 pixels for compressed formats). The
+sampler checks the entire padded extent before drawing. For linear
+surfaces the homebrew profile accepts pitches smaller than hardware's
+usual 256-byte row alignment.
+
+Run `python -B -m tools.xbox360.xenos.blocks build/xbox360/omega-program.exe`
+from Nostalgia. The [test guest](../../../../tools/xbox360/xenos/blocks.py)
+uses a 135×133 image to cross macro tiles and end on partial blocks.
+It exports alpha through blue so P6 capture checks all selector modes.
+See Microsoft's [block compression guide](https://learn.microsoft.com/en-us/windows/win32/direct3d10/d3d10-graphics-programming-guide-resources-block-compression)
+for palette layouts.
+
+## Verification
 
 Run the [probe checks](../../../../apps/xbox360_probe/README.md) for a
 projective quad with analytically computed sample positions. See the
