@@ -8,6 +8,42 @@ $200000–$203FFF and $200000–$20FFFF windows, respectively.
 device type and range. [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L400-L412)
 also enables separate SRAM at power-on.
 
+## Lock-on cartridges
+
+The [MK-1563 board](lock_on.omg) places a 2 MiB ROM at zero.
+The connector receives the upper half of the cartridge select.
+At `$200000–$3FFFFF` an attached cartridge sees the original address
+and mirrors its ROM according to its own chip size. With no attachment,
+68000 data reads sample the undriven bus. Mirroring the base ROM
+would expose a second header at `$200100` and signal a false insertion.
+Fetches and DMA from the empty connector remain unsupported.
+
+The [lock-on wiring](https://www.plutiedev.com/lockon) shares bit 0
+of register `$A130F1` between the guest save switch and a separate
+256 KiB ROM. At power the guest ROM is visible. Setting the bit
+enables guest SRAM when present and selects the patch chip, when
+supplied, at `$300000–$3FFFFF`. Its four mirrors take priority over
+the guest. Clearing the bit restores the attached ROM. The CPU, DMA
+and banked Z80 share these selects. A copied board keeps its latch
+and save bytes independently.
+
+| Packed length | First attachment at `$200000` | Second at `$400000` | Patch offset |
+| --- | --- | --- | --- |
+| 2 MiB | Empty | — | — |
+| 2.5 MiB | 512 KiB | — | — |
+| 3.25 MiB | 1 MiB | — | `$300000` |
+| 4 MiB | 2 MiB | — | — |
+| 5.25 MiB | 2 MiB | 1 MiB | `$500000` |
+
+These layouts come from local image comparisons. Require the base
+product field and zero-based ROM declarations matching the chip sizes.
+The two attachments in the largest layout are alternatives. Choose
+one at power with [the probe](../../../apps/genesis_probe/README.md#lock-on-selection).
+The base and first attachment exactly match the combined 4 MiB
+image. The base, second attachment and patch exactly match the
+3.25 MiB image. A missing patch is never synthesized. Other guest
+sizes, arbitrary add-on boards and hot swapping are unverified.
+
 ## Extended linear ROM
 
 Some cartridges also supply contiguous ROM above `$3FFFFF`. Compare

@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,638 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 1 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,639 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -1133,6 +1133,53 @@ next tutorial prompt. Replacing B with C left Yuki by the stairs.
 All 30 runs completed with zero unmapped Z80 accesses. Later
 levels and audio fidelity remain unverified.
 
+## Lock-on selection
+
+The [stacked board](../../consoles/genesis/core/SRAM.md#lock-on-cartridges)
+removed the last image rejection. All 1,682 earlier limit runs still
+reached one million instructions. The nine changed reports in that
+group were eight standalone MK-1563 images and the combined Sonic 3
+cartridge. The latter now sees its guest save device. Six June betas
+and the retail standalone game reached the first level at 1800.
+The Sonic Classic Collection copy remained black and silent.
+
+For each [probe selection](README.md#lock-on-selection), compare
+the 5.25 MiB bundle with the separate file listed below. Use the
+empty expansion run's NTSC export tape with P2 released. Press
+Start on P1 for six fields every 90 from 300 through 1020. From
+1350 hold Right, adding B when `field % 37 < 6`. The control tape
+omits Right and B. The base game paused on these tapes. For its
+3000-field comparison add another six fields of Start at 1810 on
+both tapes and delay Right and B to 1900.
+
+| Selection and separate image | Fields | Movement compared with released input |
+| --- | ---: | --- |
+| Default, Sonic & Knuckles + Sonic 3 | 3600 | 100 points and 12 rings versus zero of each |
+| `--slot2`, Sonic & Knuckles + Sonic 2 | 1800, 3600 | Reached the waterfall and scored 200 by 3600. Released input stayed at the start. |
+| `--base`, Sonic & Knuckles | 1800, 3000 | Matched at 1800. After resume, collected four rings versus zero at 3000. |
+
+All ten bundle comparisons matched their separate images in
+framebuffer bytes, retirement counts and audio reports. The same
+3000-field base replay pair produced distinct pictures in each of
+the six June beta builds. Across 45 captures the only one without
+FM, DAC and PSG activity was the Sonic Classic Collection build.
+None reported unmapped Z80 transfers.
+
+On the Sonic 1 attachment, press A+B+C on 1830–1845 from the released
+branch, then Start on 2100–2110. Compare released input with
+Right and the same B pulses from 2220. Both reached Blue Sphere
+by 2900, with different directions and counters.
+
+On the default bundle and separate Sonic 3 combination, a local
+diagnostic exported all 512 SRAM bytes at 1800 on the released
+branch and at 3600 on the movement branch. For each, a freshly
+powered board imported the bytes and exported the identical buffer,
+including 336 bytes differing from erased storage. Loading a saved
+level after a restart remains unverified. The two-thread fleet
+matched serial execution on the bundle, standalone and Sonic 3
+combination at 1800. All four 6000-field regression anchors retained
+the same pictures and sound counters.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
@@ -1144,7 +1191,6 @@ The Beavis and Butt-Head beta scans 2,097,152 words starting at
 `$400000` before faulting at `$800000`, still at PC `$1E4EE`.
 The retail release completes the same replay.
 
-Of 21 files stopping early, one is firmware and four are provisionally
-classified as utilities or peripheral software. The other 16 include
-seven betas. The Virtual Console Sonic & Knuckles compilation is
-the only remaining unsupported image layout.
+Of 20 files stopping early, one is firmware and four are provisionally
+classified as utilities or peripheral software. The other 15 include
+seven betas. All images loaded, including duplicates and firmware.
