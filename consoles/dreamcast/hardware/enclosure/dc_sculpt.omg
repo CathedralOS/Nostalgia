@@ -7,12 +7,14 @@ use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/math/math.omg;
 use {omega}/language/core/numeric/numeric_conversion.omg as cv;
 use {omega}/language/core/numeric/numeric_policy.omg;
+use {geometry}/contour_shell.omg as csh;
 use {geometry}/loft.omg;
 use {geometry}/sculpt.omg;
 use {geometry}/tessellate.omg as tess;
 use {fabrica_rendering}/mesh_packet.omg as mp;
 use {fabrica_rendering}/mesh_scene.omg as ms;
 use {fabrica_rendering}/pcba_mesh.omg as pcba;
+use {fabrica_rendering}/primitives.omg as prim;
 
 public const PI: f64 = 3.14159265358979323846;
 public const HALF_PI: f64 = 1.57079632679489661923;
@@ -24,9 +26,9 @@ public const MM_TO_CM: f64 = 0.1;
 // + Grounded Studio PVM-14 CRT + Bench + 4L VA1 PCBA + Internal Switching PSU + GD-ROM.
 public const MAX_VERTS: u64 = 163840u64;
 public const MAX_OPAQUE_IDX: u64 = 491520u64;
-public const MAX_XRAY_IDX: u64 = 98304u64;
+public const MAX_XRAY_IDX: u64 = 262144u64;
 public const MAX_TRANS_IDX: u64 = 16384u64;
-public const MAX_GPU_IDX: u64 = 606208u64;
+public const MAX_GPU_IDX: u64 = 770048u64;
 
 // Square 512x512 RGBA8 baked 3D texture for the 162 x 165 mm VA1 4L mainboard.
 public const PCB_TEX_W: u32 = 512u32;
@@ -99,9 +101,9 @@ public const COL_BENCH_MAT: u32 = 0x202530u32; // Grounded studio ESD bench mat
 public data MeshPool {
     verts: [|mp|::MeshVertex; 163840];
     opaque_idx: [u32; 491520];
-    xray_idx: [u32; 98304];
+    xray_idx: [u32; 262144];
     trans_idx: [u32; 16384];
-    gpu_indices: [u32; 606208];
+    gpu_indices: [u32; 770048];
     pcb_tex: [u8; 1048576];
     screen_bgr555: [u16; 19200];
     cs_up_v: [|loft|::LoftVertex; 16384];
@@ -592,8 +594,8 @@ machine mm_to_um_i32(
     |cv|::narrow_i64_to_i32_saturating(n)
 }
 
-// Emit a smooth beveled-edge box/slab directly into `MeshScene` with flat-face normals
-// (zero polar-pinch triangles, zero z-fighting, Gate 14 pinch_tris = 0!).
+// Emit a smooth rounded-corner box/slab directly into `MeshScene` via 8-seg rounded-rect
+// contour loft (`11.25 deg` corner step <= 12 deg, crisp 90 deg caps -> 0 faceted edges & 0 pinch tris!).
 public machine emit_rounded_box(
     s: @mutable |ms|::MeshScene,
     pool: @mutable MeshPool,
@@ -611,27 +613,22 @@ public machine emit_rounded_box(
 )
     reaches none
 {
-    let max_b: f64 = |math|::min_f64(w_mm, |math|::min_f64(h_mm, d_mm)) * 0.35;
-    let bev: f64 = match {
-        r_mm < 0.15 -> 0.15,
-        r_mm > max_b -> max_b,
+    let max_r: f64 = |math|::min_f64(w_mm, d_mm) * 0.42;
+    let rad: f64 = match {
+        r_mm < 0.20 -> 0.20,
+        r_mm > max_r -> max_r,
         _ -> r_mm
     };
-    mutable lverts: [|loft|::LoftVertex; 128];
-    mutable lidx: [u32; 384];
+    let hh: f64 = |math|::max_f64(h_mm * 0.5, 0.10);
+    let lp: |csh|::ContourLoop = |csh|::make_rounded_rect_contour(cx_mm, 0.0 - cz_mm, w_mm, d_mm, rad, 8u64);
+    let slices: [|csh|::ContourSlice; 2] = [
+        |csh|::ContourSlice { z_mm: cy_mm - hh, loop: lp, crease_after: false },
+        |csh|::ContourSlice { z_mm: cy_mm + hh, loop: lp, crease_after: true }
+    ];
+    mutable lverts: [|loft|::LoftVertex; 512];
+    mutable lidx: [u32; 2048];
     mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
-    _ = |loft|::append_beveled_box(
-        mm_to_um_i32(cx_mm),
-        mm_to_um_i32(0.0 - cz_mm),
-        mm_to_um_i32(cy_mm),
-        mm_to_um_i32(w_mm),
-        mm_to_um_i32(d_mm),
-        mm_to_um_i32(h_mm),
-        mm_to_um_i32(bev),
-        @mutable lverts[..],
-        @mutable lidx[..],
-        @mutable cur
-    );
+    _ = |csh|::emit_contour_loft_solid(@slices[..], 2u64, 0.0, 0.0, true, true, @mutable lverts[..], @mutable lidx[..], @mutable cur);
     append_loft_to_scene(s, pool, @lverts[..], cur.vcount, @lidx[..], cur.icount, 0.0, 0.0, 0.0, true, part_id, color_rgb, alpha, mat_flags, false);
 }
 
@@ -859,6 +856,74 @@ public machine emit_cyl_y(
         transition k == n {
             true -> {},
             false -> link_cap(s, pool, center, ring, n, is_top, trans, k + 1u32)
+        }
+    }
+}
+
+// Partition any opaque triangles carrying `MAT_XRAY` into `pool.xray_idx` so every
+// outer console & controller shell primitive (boxes, lofts, cylinders, decals) ghosts
+// cleanly when X-Ray mode is toggled while internal PCBs/PSU/drive/VMU stay solid!
+public machine partition_xray_triangles(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool
+)
+    reaches none
+{
+    let total_tris: u64 = (s.opaque_icount / 3u32) as u64;
+    let new_op: u32 = scan(s, pool, total_tris, 0u64, 0u32);
+    s.opaque_icount = new_op;
+
+    machine scan(
+        s: @mutable |ms|::MeshScene,
+        pool: @mutable MeshPool,
+        n_tris: u64,
+        t: u64,
+        w_op: u32
+    ) -> u32
+        requires t <= n_tris
+        terminates by n_tris - t
+        reaches none
+    {
+        let next_w: u32 = match t < n_tris {
+            false -> w_op,
+            true -> {
+                let k0: u64 = t *| 3u64;
+                let k1: u64 = k0 +| 1u64;
+                let k2: u64 = k0 +| 2u64;
+                match k0 < pool.opaque_idx.length && k1 < pool.opaque_idx.length && k2 < pool.opaque_idx.length {
+                    false -> w_op,
+                    true -> {
+                        let a: u32 = pool.opaque_idx[k0];
+                        let b: u32 = pool.opaque_idx[k1];
+                        let c: u32 = pool.opaque_idx[k2];
+                        let is_xr: bool8 = (a as u64) < pool.verts.length && (|mp|::meta_mat_flags(pool.verts[a as u64].meta) & |prim|::MAT_XRAY) != 0u32;
+                        match is_xr {
+                            true -> {
+                                push_tri_bucket(s, pool, 1u32, a, b, c);
+                                w_op
+                            },
+                            false -> {
+                                let d0: u64 = w_op as u64;
+                                let d1: u64 = d0 +| 1u64;
+                                let d2: u64 = d0 +| 2u64;
+                                match d0 < pool.opaque_idx.length && d1 < pool.opaque_idx.length && d2 < pool.opaque_idx.length {
+                                    true -> {
+                                        pool.opaque_idx[d0] = a;
+                                        pool.opaque_idx[d1] = b;
+                                        pool.opaque_idx[d2] = c;
+                                    },
+                                    false -> {}
+                                };
+                                w_op +| 3u32
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        transition t == n_tris {
+            true -> w_op,
+            false -> scan(s, pool, n_tris, t + 1u64, next_w)
         }
     }
 }
