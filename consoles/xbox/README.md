@@ -67,6 +67,17 @@ The [AGP bridge](core/agp.omg) at bus 0 device 30 accepts byte, word and dword w
 
 Two vendor dwords have observed values but unverified hardware effects. The bridge at offset `0x4C` reads `1` and the host at offset `0x84` reads `0x07FFFFFF`. [xemu delegates bridge writes](https://github.com/xemu-project/xemu/blob/master/hw/xbox/xbox_pci.c#L436-L456) to [standard PCI storage](https://github.com/xemu-project/xemu/blob/master/hw/pci/pci.c#L977-L989). Here the configured profile only accepts writes that leave those values unchanged. It counts them in `xbox.config.vendor_reassertions` and records the selected bus, device, function and register bits in `last_vendor_key`. Changing either value exits. Set `xbox.config.strict_vendor = true` before running to stop on either vendor access. No DRAM capacity change or undocumented register action is inferred.
 
+## MCPX SMBus
+
+[The host controller](core/smbus.omg) uses the [Xbox I/O layout](https://xboxdevwiki.net/SMBus#SMBus_Controller_Port_Layout) at `0xC000` for byte and word data cycles. The status, control, target, data and command offsets are 0, 2, 4, 6 and 8. PCI function 00:01.1 gates both fixed I/O windows. A BAR size probe disables only the selected window. Unsupported access widths and commands remain port exits.
+
+* With the address LSB clear, control `0x0A` writes the low data byte. `0x0B` writes a pair in little-endian order. Set the address LSB to read instead. The start bit self-clears. Synchronous completion latches status bit 4. Writing one to a status bit clears that bit. The register layout and protocol/error distinction follow the [Xbox guide](https://xboxdevwiki.net/SMBus#SMBus_Controller_Programming) and [xemu host](https://github.com/xemu-project/xemu/blob/master/hw/xbox/amd_smbus.c#L80-L162). Transfer timing, arbitration, abort and IRQ signaling remain unmodeled.
+* The retail 1.0 profile selects a [Conexant encoder](https://github.com/xemu-project/xemu/blob/master/hw/xbox/smbus_cx25871.c#L51-L83) at seven-bit address `0x45`. Writes update register bytes. Only initialized bytes can be read. Word access at the last index stops. Alternate encoder addresses `0x6A` and `0x70` signal protocol error, bit 2. The register file does not transform video.
+* [PIC register 1](https://xboxdevwiki.net/PIC#PIC_version_string) at address `0x10` returns successive bytes of P01, wrapping after the third. Writing a zero byte rewinds the sequence. This identifies the modeled PIC profile only. No power, tray or thermal commands are implemented.
+* The startup diagnostic also sets `smbus.capture_aux`. A separate byte output at BAR2 port `0xC200` records a count and value, matching the location of [Cromwell's early output](https://github.com/XboxDev/cromwell/blob/86f547387184d1001d377cce97d3756c8acf91cc/boot_rom/Xcodes.h#L87-L91). Its physical meaning is unverified. Other offsets and reads in this window still exit.
+
+[Tests](tests/smbus.omg) cover byte lanes, failed transactions without partial commits, both PCI windows and an interpreted port exchange replayed across the start strobe.
+
 ## LPC power management
 
 The [LPC model](core/lpc_pm.omg) follows the [Xbox I/O map](https://xboxdevwiki.net/Memory#I/O_ports) and [xemu PM regions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/acpi_xbox.c#L161-L179). ISA bridge command bit 0 enables the fixed BAR0 window at `0x8000`. Disabled accesses return their original port exit.
