@@ -229,10 +229,80 @@ run collected nine. At 3900 the moving player scored 300 and the idle
 player remained at the start. All four titles had FM activity. Mega Qbert drove
 FM while the Z80 retired no instructions. Audio quality remains open.
 
-Super Skidmarks still stops on a counter read. Registers 0, 1 and 12
+Super Skidmarks stops on an NTSC counter read. Registers 0, 1 and 12
 were `$04`, `$7C` and `$81` at the stop, selecting 240 lines on NTSC.
-A local diagnostic with `power` set to PAL export reached one million
-instructions. The capture tool needs PAL support to verify play.
+See the PAL run below.
+
+## Regional replays
+
+The [region options](README.md) left all 1,703 default reports unchanged.
+The four regression anchors matched at 6,000 fields. As a separate
+experiment, run both `--pal --batch 1000000` and `--japan --batch 1000000`
+on all 127 early stops and any other image with region text exactly
+`E`, `8`, `J` or `1` after trimming. This gave 158 files. All 31
+previous limit results in this group still reached the limit.
+
+| Prior early stops | PAL export | NTSC domestic |
+| --- | ---: | ---: |
+| Reached the limit | 16 | 14 |
+| Stopped early | 111 | 113 |
+
+Five Sega CD firmware images and the GEMS program account for six
+of the new limit results in each run. At field 800 eight more images
+showed an NTSC Genesis region warning in both runs. These were College
+Slam, Greatest Heavyweights, the June 20 and 22 Jurassic Park Rampage
+Edition betas, Sonic 3 from Sonic Classic Collection, Triple Play Gold
+Edition and the January 14 and 18 World Series Baseball '95 betas.
+Keep their original faults open. In PAL, Ya Se Chuan Shuo stopped with
+an address error after 1,116,316 instructions. That leaves Super
+Skidmarks for a longer PAL comparison.
+
+### Super Skidmarks
+
+Export PAL produced 240 rows but initially rejected every row at
+registration. Register 16 was `$31`, selecting 64×128 tiles. Applying
+the [name table address mask](../../consoles/genesis/core/video/PLANES.md#addressing-and-composition)
+allowed a complete 320×240 picture. Use `--pal --frame 4130`, a
+96,000,000 instruction limit and a two-pad tape with P2 released.
+
+1. Use six-field Start presses every 90 fields from 300 through 1020.
+2. Press C for ten fields every 80 fields from 1120 through 1600.
+3. Press Start for 20 fields at 1760, then for 12 fields every 220
+   fields from 2200 through 3300. Release P1 between presses.
+4. From 3400 compare released P1, held B and held B with Right whenever
+   `field % 180 < 60`.
+
+At 4130 the released car remained near the start. B took the car to
+the bridge and the steering run placed it on a different bend. FM and
+DAC were active with no unmapped Z80 transfers. The NTSC 240-line stop
+is still open. The PAL replay verifies early race control only.
+
+### Input observations
+
+Use the [controller comparison](#controller-comparisons) at 1800 in the
+specified region. For a second pair at 2700 retain the original Start
+presses through 1025 and use the extra input in the table on both runs.
+Release the pads afterward on the control run. On the other run hold
+Right from 1900 through 2399, then Left. Starting at 1900 also press B
+when `field % 37 < 6` and C when `field % 51 < 6`. A single Start means
+six fields beginning at 1200. Repeated C means six fields every 90
+starting at 1200 through the press at 1830.
+
+| Image | Region | Extra input | Evidence |
+| --- | --- | --- | --- |
+| Super Fantasy Zone (Ja) and Eliminate Down translation | Japan | First pair only | Ships moved in both. Eliminate Down scored 2,400 on the movement run. |
+| Sonic Eraser translation | Japan | Start | Resumed from pause and produced different stacks. |
+| FIFA 98 (Europe) | PAL | Repeated C | Left match selection and reached a friendly with different player positions. |
+| Waterworld prototype | PAL | Repeated C | Boat turned and the counter fell to 24 versus 30. |
+| Fantastic Dizzy and beta | PAL | Start | Changed position in the treehouse. The beta logged no active sound in either run. |
+| Stargate beta | PAL | Start | Left the status screen and scrolled beyond the tower. |
+| Nigel Mansell's World Championship Racing (Europe) | PAL | Start | Remained at grid positions. |
+| Scrabble prototype and The Chaos Engine 2 prototype | PAL | Repeated C | Language and character selection respectively. |
+| Pete Sampras Tennis and Rev 1 | PAL | Repeated C | Menu or opponent selection. Additional J-Cart controllers remain untested. |
+| Cosmic Spacehead and Zhong Guo Xiang Qi | PAL | First pair only | Command cursor and board position changed respectively. |
+
+These checks cover early interaction. Later progression, audio quality,
+save retention and required accessories still need testing.
 
 ## Remaining groups
 

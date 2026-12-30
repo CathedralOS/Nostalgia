@@ -50,8 +50,11 @@ resolves transparency, priority and color independently. No decoded
 data is retained across scanlines.
 
 * Register 16 selects the common dimensions of the two planes. Each axis
-  supports 32, 64 or 128 tiles, up to 4,096 entries overall. Tile coordinates
-  wrap independently on each axis.
+  supports 32, 64 or 128 tiles. After wrapping each coordinate, the VDP
+  limits the table offset to 4,096 words before adding the base, following
+  [BlastEm's scroll table addressing](https://github.com/libretro/blastem/blob/master/vdp.c#L1108-L1125).
+  A 64×128 layout repeats after 64 tile rows. Both 128×64 and 128×128
+  repeat after 32 rows. Axis encoding 2 is still unsupported.
 * Registers 2 and 4 select the A and B name tables. An entry selects one of
   2,048 patterns, horizontal and vertical flips, one of four palettes and
   priority. Pattern rows contain two big-endian words. The leftmost pixel
