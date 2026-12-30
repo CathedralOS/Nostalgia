@@ -29,6 +29,8 @@ Substitute `--paired-irq` for `--paired` to start DMACINTEN at 1. The summary la
 
 For a requested budget above ten million instructions, [the probe](progress.omg) advances the same CPUs and memory in slices of up to ten million instructions. After execution it prints one `checkpoint` line per completed intermediate slice, followed by the usual `EE reset` summary. There are at most nine checkpoints. The final slice appears only in the summary, including when a guest fault occurs exactly at a slice boundary. Shorter runs retain the single-line format.
 
+The final line on long paired runs includes [SIF0](../../consoles/ps2/README.md#iop-sif0-send) registers from both sides. `madr9`, `tadr9` and `tbcr9` are the IOP source cursor, next descriptor and remaining words. `ee_chcr5`, `ee_madr5` and `ee_qwc5` describe the EE destination channel, address and remaining quadwords. `ee_dstat` includes channel 5 status in bit 5 and its mask in bit 21. The probe samples controller state without reading packet contents.
+
 Each checkpoint shows cumulative retired EE instructions, both PCs, IOP cycles and completed serial bytes. Long runs also show these fields at each checkpoint and on the final line.
 
 | Field | Meaning |
@@ -69,6 +71,8 @@ A paired SCPH-39001 reset with the [retail MPU board ID](../../consoles/ps2/PROV
 With [SIF1 reception](../../consoles/ps2/README.md#iop-sif1-receive), two SCPH-39001 paired repeats produced identical reports. At 77,742,455 retired EE instructions both flags were `0x00010000` and CHCR10 was `0x41000300`. An instrumented repeat counted one publication from each CPU, SMCOM `0x00019600` and zero received tags or payload words. The EE stopped on a [SetupThread syscall](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L72-L73) at PC `0x00082064` with `v1=0x3C`. This earlier build stopped before exception entry. The evidence establishes initialization and an armed listener. Payload movement is verified separately with synthetic guests.
 
 With guest syscall entry, a paired SCPH-39001 run stopped after 82,006,039 EE retirements at PC `0x00084148` on [CACHE DHWBIN](https://studylib.net/doc/28989088/ee-insns) targeting `0x00093700`. An instrumented repeat observed `v1=0x3C` at the first entry and the common vector at `0x80000180`. It counted 166 syscall entries and 166 retired ERETs from that point. SMFLAG reached `0x00030000` at the stop. The receiver consumed no SIF1 tags or payload. These checkpoints show guest firmware executing its own handlers. They do not establish completed boot.
+
+With the [IOP SIF0 sender](../../consoles/ps2/README.md#iop-sif0-send), local SCPH-39001 USA 1.60 and SCPH-70012 USA 2.00 resets with matched NVM and `--paired-irq` both reached a 100-million budget. Channel 9 finished at MADR `0x19888` with TBCR zero. EE channel 5 finished at MADR `0x93660` and `0x935E0` respectively, both with QWC zero and CHCR `0x90000084`. D_STAT `0x00A00060` still had the channel 5 interrupt flag and mask set. These runs show a completed DMA transfer under the experimental reset profile. They do not establish firmware boot or servicing of the EE interrupt.
 
 ## Exit codes
 
