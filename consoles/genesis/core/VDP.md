@@ -23,6 +23,43 @@ only their color and scroll bits. The next slot in a four-word history of
 raw data writes supplies the remaining readback bits. Copying a console
 includes that history, the pending word, the registers and the beam phase.
 
+## Mode 5 command completion and discarded writes
+
+When register 1 bit 4 disables DMA, the second word still completes the
+command. The VDP updates address bits 15–14, keeps CD0–4 and clears the
+pending latch. CD5 cannot arm a fill or start a transfer. For example,
+`$0000,$00FF` selects address `$C000` and leaves code `$1C`. A subsequent
+command can replace it. Data accesses with that code still stop. With DMA
+enabled, unsupported transfer commands continue to stop at the second word.
+This separation of command latching and DMA initiation follows
+[Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L805-L822)
+and [ares](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/io.cpp#L162-L182).
+
+With VRAM read selected (code `$00`), a CPU data write consumes a port
+transfer without changing VRAM, CRAM or VSRAM. It enters the raw write
+history, clears any pending second word and increments the address.
+This also works when the DMA enable bit is set but no DMA is running.
+The model follows [VDP research](https://board.mddc.dev/threads/md-vdp-research-thread.76/),
+the [ares FIFO model](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/fifo.cpp#L36-L49)
+and [data port](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/io.cpp#L133-L139).
+Discarding the word is an emulator assumption without a hardware capture
+here. Writes to other read targets and reads from write targets still stop.
+
+## Vertical scroll RAM
+
+VSRAM decodes address bits 6–1. As described in section 10 of
+[Charles MacDonald’s VDP notes](https://www.neperos.com/article/picoxo1fc33c8979),
+only slots 0–39 have storage. Writes to byte offsets `$50–$7F` within
+each 128-byte window leave VSRAM unchanged. At `$80` the selected slot
+returns to zero. The full 16-bit port address keeps advancing.
+
+The model treats a discarded word as an ordinary data transfer for
+command cancellation, raw write history and auto-increment. External DMA
+also consumes its source word, length and transfer time. These effects
+follow the shared data path and have no independent hardware capture here.
+Tests cover [CPU writes](../tests/vdp.omg) at both boundaries and
+[external DMA](../tests/transfer.omg) crossing into the next window.
+
 ## Timing and limits
 
 Power starts with zeroed memory and registers, an empty FIFO and display
@@ -41,11 +78,49 @@ commit immediately, so FIFO empty stays set. FIFO stalls, live sprite flags
 and open bus on the upper status bits remain unmodeled.
 
 Unsupported accesses surface as bus faults for the caller to diagnose.
-Examples include instruction fetches, HV counters, Mode 4
+Examples include instruction fetches, latched HV reads, Mode 4
 data, register numbers above 10 before Mode 5, register numbers above 23,
 128 KiB mode, interlace, VRAM copy, unimplemented transfer codes,
-direction mismatches and VSRAM slots above 39. These stops mark emulator
-limits. They do not assert that physical hardware raises an exception.
+direction mismatches except for the code `$00` write above, and reads
+from VSRAM slots above 39. These stops mark emulator limits. They do
+not assert that physical hardware raises an exception.
+
+## Free-running HV counter
+
+The [counter port](counters.omg) is read-only at `$C00008` with word
+mirrors at `$C0000A`, `$C0000C` and `$C0000E`. V is the upper byte
+(even addresses) and H is the lower byte (odd addresses). Reading leaves
+a pending command, the data address and the FIFO history untouched.
+See [Sega Technical Overview, page 35](https://www.backoldgaming.com/data/medias/files/documents/Genesis_Technical_Overview.pdf#page=35)
+and [Charles MacDonald’s VDP notes, port map and section 5](https://www.neperos.com/article/picoxo1fc33c8979).
+
+The phase origin is the HINT edge where V increments. The H32 counter
+starts at `$85` and advances every 20 master clocks. It jumps from
+`$93` to `$E9` at tick 300 and wraps at 760. H40 starts at `$A5`,
+jumps from `$B6` to `$E4` at 280 and wraps at 780. Each side of that
+jump lasts eight ticks. Other H40 counts normally last 16 ticks.
+External clock stretching adds 60 ticks across `$E6–$F7`.
+[Nemesis’s hardware measurements](https://gendev.spritesmind.net/forum/viewtopic.php?t=768)
+give the sequences and half-count transitions. [Kabuto’s notes](https://www.plutiedev.com/mirror/kabuto-hardware-notes)
+describe the H40 clock change. Exact edge placement follows the
+[Genesis Plus GX timing tables](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/hvc.h#L139-L640).
+The [tests](../tests/vdp.omg) fold the 3,420 consecutive H bytes for each
+width, starting at zero and multiplying by 257 before adding each byte
+modulo 2^64. The expected folds were computed independently from those tables.
+
+| Mode | V byte across a frame | First line after jump |
+| --- | --- | ---: |
+| NTSC 224 | 00–EA, E5–FF | 235 |
+| PAL 224 | 00–FF, 00–02, CA–FF | 259 |
+| PAL 240 | 00–FF, 00–0A, D2–FF | 267 |
+
+These [vertical sequences](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/hvc.h#L55-L123)
+include blanking, where the byte alone cannot identify a unique line.
+The model samples the current mode and phase at instruction boundaries.
+It cannot reproduce changes within a bus transfer or the delay between
+two halves of a long read. It rejects Mode 4, NTSC 30-row mode, interlace,
+nonstandard clock combinations and M3 latch mode. There is no external
+HL trigger in this board.
 
 ## Interrupts
 

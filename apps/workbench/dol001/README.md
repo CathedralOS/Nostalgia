@@ -6,7 +6,7 @@ Currently ships the **Nintendo GameCube `DOL-001` + 14" Broadcast CRT + Drag-and
 
 ## Architecture & Dependency Boundaries
 
-`apps/workbench/` strictly obeys [docs/dependency-rules.md](../../docs/dependency-rules.md) — zero hardware mesh duplication and zero reverse edges:
+`apps/workbench/` strictly obeys [docs/dependency-rules.md](../../../docs/dependency-rules.md) — zero hardware mesh duplication and zero reverse edges:
 
 - **`consoles/gamecube/hardware`** (`nostalgia_console_gamecube_hardware`): owns the 1:1 sculpted `DOL-001` CAD mesh (`dol_sculpt.omg`, `dol_mesh.omg`), 4-layer `DOL-CPU-01` & 2-layer `DOL-CTRL-01` PCBs (`dol_pcb.omg`), and `DOL-002` 12V 4-rail power/thermal model (`dol_power.omg`).
 - **`consoles/gamecube`** (`nostalgia_console_gamecube`): owns the pure-Omega Gekko PowerPC + Flipper + GX + DSP emulation engine and Tier 1/Tier 2 superblock execution cache.

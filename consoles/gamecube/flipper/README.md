@@ -1,6 +1,6 @@
 # `gamecube/flipper` — Flipper Northbridge I/O Subsystems
 
-Per-chip Flipper I/O register blocks composed by [`../flipper_io.omg`](../flipper_io.omg). All machines are statically crash-free (`reaches none`) and use hardware domains from [`../domains.omg`](../domains.omg) and `{silicon_core}/domains.omg`.
+Per-chip Flipper I/O register blocks composed by [`../flipper_io.omg`](../core/flipper_io.omg). All machines are statically crash-free (`reaches none`) and use hardware domains from [`../domains.omg`](../domains.omg) and `{silicon_core}/domains.omg`.
 
 | File | MMIO Window | Responsibility |
 | --- | --- | --- |

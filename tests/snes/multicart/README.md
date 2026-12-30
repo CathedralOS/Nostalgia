@@ -1,6 +1,6 @@
 # Multicart replays
 
-Each `slotN.sgc` tape waits 100 fields, moves down N−1 times and presses Start. Use the default `[p1]` member. [Board notes](../../../consoles/snes/core/multicart/README.md) describe the mapping assumptions. The table covers all 45 menu positions. Numbers identify menu positions, including repeated entries. The 21 in-range selections passed headless checkpoint replay. The other 24 stopped with exit 3 in both headless playback and catalog replay. These results describe the listed files, without establishing how much data was on the original boards.
+Each `slotN.sgc` tape waits 100 fields, moves down N−1 times and presses Start. Use the default `[p1]` member. [Board notes](../../../consoles/snes/core/cartridge/multicart/README.md) describe the mapping assumptions. The table covers all 45 menu positions. Numbers identify menu positions, including repeated entries. The 21 in-range selections passed headless checkpoint replay. The other 24 stopped with exit 3 in both headless playback and catalog replay. These results describe the listed files, without establishing how much data was on the original boards.
 
 | Archive | Image SHA-256 prefix | In-range selections | Outside image |
 | --- | --- | --- | --- |

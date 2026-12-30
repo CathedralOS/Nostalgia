@@ -23,7 +23,7 @@ Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
 ./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel-rom 'D:\Firmware\ROM0.bin'
 ```
 
-The optional second argument sets a per-run instruction limit. Use one to nine decimal digits in the range 1–100,000,000. Dreamcast runs with `--gdrom` or any of its variants accept up to 200,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state. To check a possible startup wait, compare a short run with the same disc and flags at a higher limit. Compare completed transfers, interrupts and service calls alongside the PC. A limit alone cannot distinguish loading, waiting or rendering. PS2 kernel runs above 10,000,000 also print SIF commands, flags and both channel controls. Direct entry leaves the IOP idle.
+The optional second argument sets a per-run instruction limit. Use one to nine decimal digits in the range 1–100,000,000. Dreamcast runs with `--gdrom` or any of its variants accept up to 200,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state. To check a possible startup wait, compare a short run with the same disc and flags at a higher limit. Compare completed transfers, interrupts and service calls alongside the PC. A limit alone cannot distinguish loading, waiting or rendering. PS2 kernel runs above 10,000,000 also print SIF commands, flags and both channel controls. Direct entry leaves the IOP idle by default.
 
 For PS2, append `--kernel` after the optional limit to opt into [direct-entry startup services](../../consoles/ps2/README.md). The default runner stops at the first syscall. In service mode an accepted syscall consumes one budget unit. Positive guest handlers installed by SetSyscall execute under the remaining budget. The probe prints the number of completed services and the last completed selector. If a guest handler is still running or faulted, `active` and `target` identify its selector and entry address. The PC and address below identify the current instruction and access. A rejected or unimplemented syscall remains at its original PC. In service mode, the syscall stop line shows the low 32 bits of a0 through a3. A nonzero `handler` field on a syscall exception identifies a registered target whose invocation was refused. Passing the flag for a Dreamcast image is an error.
 
@@ -47,7 +47,11 @@ To compare [revision-byte behavior](../../consoles/dreamcast/README.md#optional-
 
 The Dreamcast [ARM7DI sound CPU](../../consoles/dreamcast/README.md#aica-sound-cpu) starts after a guest reset and release sequence. When active the probe prints its steps, cycles and PC. On an ARM fault the direct-entry line gives the SH-4 resume PC followed by the ARM opcode, fault address and ARM PC. For a baseline with the same revision and SB_G2APRO assumptions but no ARM execution, use `--gdrom-g2apro-zero-noarm`.
 
-Use `--gdrom-g2apro-zero` to add [assumed zero reads of SB_G2APRO](../../consoles/dreamcast/README.md#optional-g2-protection-register-reads) to the revision-byte profile. All other profiles still reject reads of this write-only register. Compare both with the same instruction budget.
+When a DSP program runs, the report shows the number of completed [AICA effect samples](../../consoles/dreamcast/README.md#aica-dsp-execution). On a DSP stop the probe reports the slot and, for missing wave RAM, the byte offset. These counters describe arithmetic execution only. The board still lacks active channel synthesis and final audio mixing.
+
+Use `--gdrom-g2apro-zero` to add [assumed zero reads of SB_G2APRO](../../consoles/dreamcast/README.md#optional-g2-protection-register-reads) to the revision-byte profile. The `-noarm` and `-pad` variants share this assumption. The remaining profiles reject reads of this write-only register.
+
+Use `--gdrom-g2apro-zero-pad` to add [diagnostic AICA write capture](../../consoles/dreamcast/README.md#aica-ring-setup-and-diagnostic-writes). It records writes to the two DSP padding ranges and both EXTS slots without exposing readback. The report includes total and nonzero captured writes, the last captured offset and the raw ring control. This profile can pass unsupported writes. Report the profile with any resulting trace and compare against `--gdrom-g2apro-zero` at the same budget.
 
 ```powershell
 ./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 135000000 --gdrom-revisions
@@ -74,7 +78,20 @@ Every PS2 direct-entry run supplies 4 MiB of initially zero GS local memory to t
 
 Use an explicit instruction limit followed by `--kernel-rom <ROM0>` to run the same services with a local 4 MiB PS2 boot ROM. The probe opens the file read-only and extracts the raw KERNEL module using its ROMDIR. A missing or malformed module fails the load. The reported byte count excludes alignment padding. The probe never loads the module from the network or writes it out.
 
-This is still direct ELF entry. The board copies kernel data to low EE RAM and mirrors SetSyscall into a recognized table. With a recognized table the board zeroes reserved data up to the first patch page and can execute the supplied [SIF register routines](../../consoles/ps2/README.md#sif-register-routines-in-a-supplied-kernel). The CPU skips the firmware reset path and leaves the IOP idle. A bus fault inside a routine identifies the unresolved hardware access. ELF segments must start at or above physical `0x000FC000` to leave the seeded kernel and callback stack intact. Keep ROMs and reports local.
+This is still direct ELF entry. The board copies kernel data to low EE RAM and mirrors SetSyscall into a recognized table. With a recognized table the board zeroes reserved data up to the first patch page and can execute the supplied [SIF register routines](../../consoles/ps2/README.md#sif-register-routines-in-a-supplied-kernel). With this flag the EE skips firmware reset and the IOP stays idle. A bus fault inside a routine identifies the unresolved hardware access. ELF segments must start at or above physical `0x000FC000` to leave the seeded kernel and callback stack intact. Keep ROMs and reports local.
+
+To execute an IOP from reset alongside the ELF, use one of these commands with an explicit limit.
+
+```powershell
+./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel-rom-paired 'D:\Firmware\ROM0.bin' --nvm 'D:\Firmware\ROM0.NVM'
+./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel-rom-paired-offline 'D:\Firmware\ROM0.bin' --nvm 'D:\Firmware\ROM0.NVM'
+```
+
+Both [paired direct-entry profiles](../../consoles/ps2/README.md#direct-entry-with-a-reset-iop) retain the complete ROM0 and a separate 2 MiB of zeroed IOP RAM. Use the first command for strict kernel dispatch and the second for the disconnected DECI2 service. The optional `--nvm` works only after the ROM0 path on paired runs. The [shared reader](../ps2_probe_io/nvm.omg) takes a matching, read-only 1,024-byte image and reads three configuration banks using ROMVER. The caller must verify the match. Without it the IOP can fault on CD/DVD configuration.
+
+Paired reports always include IOP cycles, PC, DMA channel controls, SIF mailbox values and EE channel controls. For an IOP fault inspect the IOP opcode and address separately from the EE stop PC. Starting the EE at the ELF skips its firmware setup, which can leave the processors waiting for different SIF flags. Neither profile seeds a handshake or supplies an IOP DMA response. Use the [ROM probe](../ps2_rom_probe/README.md) to run both processors from reset.
+
+For a disconnected debug service use `<image.chd> <instructions> --kernel-rom-deci2-offline <ROM0>`. This opts into [one local DECI2 socket](../../consoles/ps2/README.md#disconnected-deci2) when the supplied Deci2Call slot shares a handler with unused slots. The extra report gives the number of local calls, their most recent request and the current socket and protocol. Zero calls means the local service handled nothing. Use `--kernel-rom` for a strict comparison with the supplied routines.
 
 ## Verification
 

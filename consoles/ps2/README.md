@@ -1,5 +1,11 @@
 # PlayStation 2 execution
 
+Start at [console.omg](console.omg) for entry and stepping. [The EE memory map](core/memory/memory_map.omg) routes register accesses to the device that owns them.
+
+- Follow [kernel calls](core/kernel/kernel.omg) to [scheduling](core/kernel/scheduler.omg) and [saved thread frames](core/kernel/thread_context.omg).
+- Follow [DMAC](core/dma/dmac.omg) to [GIF DMA](core/dma/gif_dma.omg), [packet handling](core/graphics/gif.omg) and [GS state](core/graphics/gs.omg).
+- [Interrupt delivery](core/interrupts/delivery.omg) connects [timers](core/devices/timers.omg) and devices to the CPU. [SIF](core/sif/sif.omg) connects the [IOP](core/iop/iop.omg).
+
 ## EE reset
 
 The [ROM0 probe](../../apps/ps2_rom_probe/README.md) exercises an EE firmware reset independently of the direct ELF loader. Call `reset_ee(@mutable ps2)` and then `run_with_rom(@mutable ps2, ram, rom, budget)`. Supply fresh zeroed RAM for a cold boot. Keep the same RAM and immutable 4 MiB ROM across slices. The board allows short ROM backing for [synthetic tests](tests/rom_tests.omg) and faults on every unbacked access.
@@ -10,11 +16,21 @@ For an EE reset with the shared IOP RAM window attached, use `run_with_iop_ram(@
 
 With the window detached, an SCPH-39001 ROM0 reset stopped at a word read from `0xBC0003F0` after 6,297,658 EE instructions. Attaching zeroed IOP RAM reached the ten-million-instruction budget at `0x9FC42944` with 68 serial bytes sent. This establishes access to the mapped word. The IOP had not executed any instructions.
 
+## Direct entry with a reset IOP
+
+Use `boot_elf_paired(@mutable ps2, file, ram, seed)` to start the EE at the mapped ELF entry with the IOP at the ROM0 reset vector. Supply the raw KERNEL bytes in `seed`, or an empty slice for a synthetic image. A rejected load leaves the previous state and EE RAM intact. Attach any [configuration banks](#optional-read-only-configuration) after a successful load.
+
+Call `run_paired_graphics(@mutable ps2, ram, vram, rom, iop, budget)` from tick zero. The kernel service path is enabled. Preserve the board, EE RAM, [GS local memory](#flat-sprites-and-local-memory), immutable ROM0 and IOP RAM across slices. The host probe uses 32 MiB, 4 MiB, 4 MiB and 2 MiB respectively. Tests can use shorter buffers with checked access. Empty or oversized ROM0 and IOP RAM, a late join, or a switch between paired direct entry and the other runners returns `IopUnavailable` without advancing. The [paired reset schedule](#paired-ee-and-iop-reset) determines issue order and faults.
+
+This combines two different startup points for diagnostics. The EE skips firmware initialization. The IOP runs real instructions from reset. No one sets MSFLAG or SMFLAG on their behalf. An IOP waiting for [the EE's SIFINIT](https://github.com/ps2dev/ps2sdk/blob/88b94d2e9f33ac94eaa78cff827dcd7b7502bb8c/iop/system/sifman/src/sifman.c#L113-L140) can therefore wait indefinitely while the EE checks for an IOP response. The two CPUs share the mailbox and IOP RAM. The IOP DMA engine still lacks SIF channel transfers. No RPC completion or disc service is implied.
+
+[Direct-entry tests](tests/paired_entry_tests.omg) execute a synthetic ELF and independent IOP reset program. The EE publishes at tick 16. The IOP receives on that edge, computes the response, writes memory and publishes at ticks 80 and 96. The EE observes the new values one tick after those writes. The tests split at both load and branch delays and check that removing the sender leaves the receiver polling.
+
 ## Paired EE and IOP reset
 
 Call `reset_ee(@mutable ps2)` and then `run_paired(@mutable ps2, ram, rom, iop, budget)` from tick zero. Preserve the console and both caller-owned RAM buffers between budgets. A late attempt to start the IOP after advancing the EE alone returns `IopUnavailable` without advancing either processor. The EE-only calls continue to leave the IOP idle.
 
-The [IOP driver](core/iop/iop.omg) runs Silicon's R3000A from `0xBFC00000` with PRId `0x1F` and Status.BEV set. Both processors fetch from the same immutable ROM0. The [IOP bus](core/iop/memory.omg) maps the 2 MiB IOP RAM at zero and its KSEG0 and KSEG1 aliases. An IOP store at offset `0x3F0` is visible to the EE at `0xBC0003F0`. Both buses use [checked little-endian transfers](core/memory_io.omg). No data is copied between separate images of the shared memory.
+The [IOP driver](core/iop/iop.omg) runs Silicon's R3000A from `0xBFC00000` with PRId `0x1F` and Status.BEV set. Both processors fetch from the same immutable ROM0. The [IOP bus](core/iop/memory.omg) maps the 2 MiB IOP RAM at zero and its KSEG0 and KSEG1 aliases. An IOP store at offset `0x3F0` is visible to the EE at `0xBC0003F0`. Both buses use [checked little-endian transfers](core/memory/memory_io.omg). No data is copied between separate images of the shared memory.
 
 One IOP cycle corresponds to eight EE ticks. On coincident events the EE instruction completes, the SIF beat runs if due, then the IOP issues an instruction. The first IOP issue is at tick eight. The next edge advances by eight times Silicon's step cost. This ordering assumes the current zero-wait-state EE bus. It does not model bus contention, cache timing or pipeline overlap. The IOP interrupt controller receives CD/DVD IRQ2, DMA IRQ3, timer IRQs 14–16 and i.Link IRQ24. Other IOP interrupt sources remain idle. An unsupported IOP bus transaction latches `IopFault` and preserves the separate EE report. Inspect `ps2.io_processor.cpu.last_fault` and `ps2.io_processor.opcode`.
 
@@ -114,11 +130,11 @@ The [tests](tests/iop_dma_tests.omg) check register rejection, priority rotation
 
 The EE and IOP can both read the TOOL board ID byte at physical `0x1F803204` and its KSEG0/KSEG1 aliases. This retail profile assumes an absent board returns `0xFF` on a pulled-high bus. The exact byte on retail hardware is unverified. Wider loads, stores, instruction fetches and neighboring addresses remain unmapped.
 
-The EE can write two [DEV9 halfword registers](core/dev9.omg) through the IOP window and its KSEG0/KSEG1 aliases. Physical `0x1F801470` accepts zero. Physical `0x1F801472` accepts zero or one. A first store establishes a known level. Subsequent changes advance the edge count and record the transaction tick in `ps2.dev9`. Repeating the same level preserves the timestamp. These latches do not drive a simulated expansion device. Reads, other values, other widths and adjacent DEV9 registers fault.
+The EE can write two [DEV9 halfword registers](core/devices/dev9.omg) through the IOP window and its KSEG0/KSEG1 aliases. Physical `0x1F801470` accepts zero. Physical `0x1F801472` accepts zero or one. A first store establishes a known level. Subsequent changes advance the edge count and record the transaction tick in `ps2.dev9`. Repeating the same level preserves the timestamp. These latches do not drive a simulated expansion device. Reads, other values, other widths and adjacent DEV9 registers fault.
 
 ### Video encoder transactions
 
-[EE decode](core/dve.omg) connects two register layouts to a single [serial device](core/dve/serial.omg). Both accept physical, KSEG0 and KSEG1 addresses subject to the normal access checks. The separate IOP EECONF strobe is unchanged. All device and controller state travels with the board across execution slices.
+[EE decode](core/graphics/dve.omg) connects two register layouts to a single [serial device](core/graphics/dve/serial.omg). Both accept physical, KSEG0 and KSEG1 addresses subject to the normal access checks. The separate IOP EECONF strobe is unchanged. All device and controller state travels with the board across execution slices.
 
 * At `0x1A000000`, use halfwords. Offsets 4 and 8 retain the low halfword of setup writes. At +0A, zero requests standby and one releases it. The initial level reads as one. Actual power transitions are unmodeled.
 * Write 3 at +06 to acknowledge the previous transfer. Select target 0x42 at +02, stage a register number at +10 and issue 0x81 at +00 to select it. For a one-byte write, also stage the payload at +12 and issue 0x82 instead. With target 0x43, command 0x81 moves the selected register into +10. A committed transfer sets +06 bit 1 until acknowledgement. Reading status has no side effects.
@@ -131,7 +147,7 @@ The 256-byte register bank starts at zero as a modeling assumption. The physical
 
 ### EE serial output
 
-The [EE serial port](core/sio.omg) exposes polling and a transmit-only endpoint under `0x1000F100` and its two supervisor aliases. Use 32-bit accesses to the control registers and a byte store for TXFIFO.
+The [EE serial port](core/devices/sio.omg) exposes polling and a transmit-only endpoint under `0x1000F100` and its two supervisor aliases. Use 32-bit accesses to the control registers and a byte store for TXFIFO.
 
 | Offset | Supported behavior |
 | --- | --- |
@@ -150,14 +166,14 @@ With Silicon `6b766ef` and a ten-million-instruction limit, an instrumented rese
 
 ## EE memory initialization
 
-The [memory controller](core/mch.omg) models selected 32-bit registers under physical `0x1000F400` and the supervisor aliases. A successful boot or reset clears pending operations, device IDs and programming history. Include `ps2.memory` in a checkpoint. It contains both the live device chain and any transaction waiting to complete.
+The [memory controller](core/memory/mch.omg) models selected 32-bit registers under physical `0x1000F400` and the supervisor aliases. A successful boot or reset clears pending operations, device IDs and programming history. Include `ps2.memory` in a checkpoint. It contains both the live device chain and any transaction waiting to complete.
 
 - `0x1000F500` accepts the observed cold-start words 1 and `0xFFFFFFFF`. It records the word only. Its meaning is unknown. Reads and other values fault.
 - `D_ENABLER` at `0x1000F520` reports `0x1201` as a fixed reset profile across all input images. No board revision is inferred from a ROM filename. The DMA hold bit follows writes to `D_ENABLEW` at `0x1000F590`.
 - `F400`, `F420`, `F450`, `F460`, `F480`, `F490`, `F4A0` and `F4C0` retain written values for readback. Only `F400` permits a read before its first write, returning zero. `F480` also permits a low halfword read. These latches have no modeled timing or calibration effects. `F410` latches ordinary control words with bit 31 clear. Writing `0x80000000` starts an independent 4,719-tick busy interval. Reads during this interval report bit 31 set, then return zero. Writes while busy and other words with bit 31 set fault. The duration is a functional assumption.
 - `MCH_RICM` at `0x1000F430` starts serial transactions with bit 31 set and reports that bit as busy. `MCH_DRD` at `0x1000F440` supplies the low 16 data bits for writes and receives serial read results. The previous register contents remain visible until the operation completes. Writes to either serial port while busy fault.
 
-The [two-device RDRAM chain](core/rdram.omg) models serial pin initialization, SETR, CLRR, SETF and register transactions. A broadcast INIT write can turn off both serial repeaters. Assigning a new serial ID to the first visible device at ID 31 and enabling its repeater exposes the next device. With both assigned, an INIT read at ID 31 returns zero. Repeated reads of the data port never advance enumeration. Configuration registers 0x23 and 0x24 identify the selected profile. The independently writable DEVID and a subset of timing and test registers retain their programmed fields. Undefined reads, invalid fields, ambiguous responses and unsupported commands fault.
+The [two-device RDRAM chain](core/memory/rdram.omg) models serial pin initialization, SETR, CLRR, SETF and register transactions. A broadcast INIT write can turn off both serial repeaters. Assigning a new serial ID to the first visible device at ID 31 and enabling its repeater exposes the next device. With both assigned, an INIT read at ID 31 returns zero. Repeated reads of the data port never advance enumeration. Configuration registers 0x23 and 0x24 identify the selected profile. The independently writable DEVID and a subset of timing and test registers retain their programmed fields. Undefined reads, invalid fields, ambiguous responses and unsupported commands fault.
 
 CCA and CCB (`0x43`, `0x44`) retain seven current bits and one asymmetry bit each. Both clear on SETR or serial initialization. TEST34 and TEST78 (`0x22`, `0x4E`) are opaque 16-bit latches that clear on serial initialization and survive SETR. The [register sources](PROVENANCE.md#rdram-and-reset-profile) describe the limits of this approximation.
 
@@ -211,13 +227,13 @@ A successful load resets the CPU, counters and 16 KiB scratchpad. A rejected ima
 
 ### Unaligned doubleword stores
 
-The board opts into Silicon's masked stores for SWL, SWR, [SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) and [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101). The [EE memory map](core/memory_map.omg) checks access privileges and requires the aligned span to be fully backed in EE RAM, VU memory or scratchpad. Word stores require four bytes and doubleword stores require eight. The IOP bridge does not support masked transfers. It writes only enabled bytes. Handler copies into installation pages mark those same bytes as covered. ROM and MMIO reject the transfer without device reads or writes.
+The board opts into Silicon's masked stores for SWL, SWR, [SDL](https://docs.alexrp.com/mips/ee_insns.pdf#page=99) and [SDR](https://docs.alexrp.com/mips/ee_insns.pdf#page=101). The [EE memory map](core/memory/memory_map.omg) checks access privileges and requires the aligned span to be fully backed in EE RAM, VU memory or scratchpad. Word stores require four bytes and doubleword stores require eight. The IOP bridge does not support masked transfers. It writes only enabled bytes. Handler copies into installation pages mark those same bytes as covered. ROM and MMIO reject the transfer without device reads or writes.
 
 Each instruction commits independently. A fault on the second instruction leaves the first store in place. The report retains the effective address before alignment. The usual RAM and scratchpad snapshots include partially completed copies.
 
 ## Optional startup services
 
-`run` always reports a syscall exception. Use `run_with_kernel(console, ram, budget)` from the start to enable [direct-entry services](core/kernel.omg). Both entry points preserve a latched stop. Each accepted syscall consumes one attempt and one tick plus bus waits. Guest handler instructions have their own ordinary costs. The report counts retired CPU instructions in `retired` and completed calls separately in `services`. `last_service` records the last completed selector or zero if none.
+`run` always reports a syscall exception. Use `run_with_kernel(console, ram, budget)` from the start to enable [direct-entry services](core/kernel/kernel.omg). Both entry points preserve a latched stop. Each accepted syscall consumes one attempt and one tick plus bus waits. Guest handler instructions have their own ordinary costs. The report counts retired CPU instructions in `retired` and completed calls separately in `services`. `last_service` records the last completed selector or zero if none.
 
 Only plain `syscall` instructions outside delay slots can be handled. The selector is the low 32 bits of `v1`. Return values go into `v0`.
 
@@ -229,7 +245,7 @@ Thread and heap setup require low RAM addresses, 16-byte stack alignment and a n
 
 ### Thread descriptors
 
-After `SetupThread`, the [thread table](core/threads.omg) has one running application at priority 0 and ID 1. Slot 0 is reserved for idle. Each successful ELF load resets all slots. Repeating `SetupThread` updates the running descriptor and retains dormant children.
+After `SetupThread`, the [thread table](core/kernel/threads.omg) has one running application at priority 0 and ID 1. Slot 0 is reserved for idle. Each successful ELF load resets all slots. Repeating `SetupThread` updates the running descriptor and retains dormant children.
 
 | Service | Direct-entry behavior |
 | --- | --- |
@@ -244,20 +260,20 @@ For live IDs, nonzero `a1` must address a word-aligned 48-byte `ee_thread_status
 
 ### Cooperative scheduling
 
-The [scheduler](core/scheduler.omg) supports positive user-mode calls after thread setup. The [ready queue](core/ready_queue.omg) contains the running thread and its runnable peers. Smaller priority numbers run first. Equal priorities retain FIFO order. An interrupt-form signal can leave a higher-priority thread at the head until the next rescheduling call.
+The [scheduler](core/kernel/scheduler.omg) supports positive user-mode calls after thread setup. The [ready queue](core/kernel/ready_queue.omg) contains the running thread and its runnable peers. Smaller priority numbers run first. Equal priorities retain FIFO order. An interrupt-form signal can leave a higher-priority thread at the head until the next rescheduling call.
 
 - `0x22 StartThread` starts dormant child `a0` with argument `a1`. The caller receives the child ID when it runs again. A higher-priority child takes over immediately. A peer waits behind the caller.
 - `0x29 ChangeThreadPriority` moves a runnable thread to the tail of priority `a1` and returns its old priority. ID zero selects the caller.
 - `0x2B RotateThreadReadyQueue` moves the first thread at priority `a0` to the back of that priority and returns the priority.
 - `0x23 ExitThread` resets the caller to dormant. `0x24 ExitDeleteThread` clears its slot. Both require a runnable successor. The model has no idle thread.
 
-A new child receives a [guest frame](core/thread_context.omg) at stack top minus `0x2A0`. Its initial SP and FP equal top minus `0x20`. GP comes from the descriptor and RA from the root supplied to `SetupThread`. A yielding thread saves its register frame at SP minus `0x2A0` and resumes after the syscall. CP0, the shared heap, memory and hardware clocks remain global. Switches add no time beyond the ordinary service charge.
+A new child receives a [guest frame](core/kernel/thread_context.omg) at stack top minus `0x2A0`. Its initial SP and FP equal top minus `0x20`. GP comes from the descriptor and RA from the root supplied to `SetupThread`. A yielding thread saves its register frame at SP minus `0x2A0` and resumes after the syscall. CP0, the shared heap, memory and hardware clocks remain global. Switches add no time beyond the ordinary service charge.
 
 The model checks guest backing, alignment, physical alias overlap between live stacks, entry and resume addresses, and the incoming SP before committing a switch. Seeded sessions exclude the reserved first MiB. Repeating `SetupThread` requires the main thread with no ready or waiting peers. Privileged scheduling remains unsupported. [Scheduler tests](tests/scheduler_tests.omg) cover guest return through the root, mid-delay-slot replay, ready order, stack images, restart, cleanup and atomic rejection.
 
 ### Semaphores
 
-After `SetupThread`, the [shared semaphore table](core/semaphores.omg) supports creation, deletion, signaling, waits, polling and status queries. The table has 256 slots and assigns the lowest free ID from 1 through 256. Reinitializing the thread preserves the table. A successful ELF boot clears it.
+After `SetupThread`, the [shared semaphore table](core/kernel/semaphores.omg) supports creation, deletion, signaling, waits, polling and status queries. The table has 256 slots and assigns the lowest free ID from 1 through 256. Reinitializing the thread preserves the table. A successful ELF boot clears it.
 
 - `0x40 CreateSema` takes a 24-byte `ee_sema_t` pointer in `a0`. It requires a positive signed maximum and a nonnegative initial count at most that maximum.
 - `0x41 DeleteSema` cancels all waits on the semaphore with −1, releases its ID and reschedules when waiters were present.
@@ -268,7 +284,7 @@ After `SetupThread`, the [shared semaphore table](core/semaphores.omg) supports 
 
 Operations on existing semaphores take the ID in `a0`. Successful calls return the ID except that `iSignalSema` returns −2 when it releases a waiter. Interrupt forms defer switching. Invalid IDs, invalid counts and table exhaustion return −1. Descriptor pointers must be word-aligned and fully backed by accessible RAM. Invalid pointers leave the syscall unhandled without partial output.
 
-The [wait queue](core/semaphore_wait.omg) records blocked thread IDs in arrival order. A queued wait counts as a completed service only when signaled or cancelled. Its result is written to the saved guest frame. The releasing syscall is reported as `last_service`. [Guest tests](tests/wait_tests.omg) cover split execution, FIFO selection with different priorities, direct handoff, saved return values and cancellation after failed frame validation.
+The [wait queue](core/kernel/semaphore_wait.omg) records blocked thread IDs in arrival order. A queued wait counts as a completed service only when signaled or cancelled. Its result is written to the saved guest frame. The releasing syscall is reported as `last_service`. [Guest tests](tests/wait_tests.omg) cover split execution, FIFO selection with different priorities, direct handoff, saved return values and cancellation after failed frame validation.
 
 ### OSD settings
 
@@ -286,7 +302,7 @@ On successful SetupThread, the direct-entry profile sets only [Status.CU0](https
 
 Direct entry accepts slots 1 through 255 and word-aligned targets with a complete instruction in accessible, backed EE RAM above the reserved first MiB. Null targets, unsupported indices, inaccessible kernel aliases and incomplete targets leave the syscall exception and previous registration intact.
 
-A positive registered selector takes priority over any built-in service. The [direct-entry trampoline](core/handler.omg) rechecks the target against current permissions and the RAM slice. It saves the caller's next PC, privilege, `sp` and `ra`, then runs the registered guest instructions in supervisor mode with the argument registers unchanged. This applies equally to slots such as `0x83` and `0x5A`. Their results come from the installed code.
+A positive registered selector takes priority over any built-in service. The [direct-entry trampoline](core/kernel/handler.omg) rechecks the target against current permissions and the RAM slice. It saves the caller's next PC, privilege, `sp` and `ra`, then runs the registered guest instructions in supervisor mode with the argument registers unchanged. This applies equally to slots such as `0x83` and `0x5A`. Their results come from the installed code.
 
 The synthetic stack occupies physical RAM `0x000F8000..0x000FBFFF`. Its initial `sp` is `0x800FBFC0`. Handler reads and writes in the remaining first MiB require backed kernel data or the guest installation pages described below.
 
@@ -294,13 +310,13 @@ The synthetic stack occupies physical RAM `0x000F8000..0x000FBFFF`. Its initial 
 
 Following [PS2SDK's table lookup](https://ps2dev.github.io/ps2sdk/getkernel_8c_source.html), the board checks the vector at `0x800002F0` for a matching LUI and LW and verifies space for 256 slots in the module. SetSyscall mirrors accepted overrides into the RAM table when recognized. The direct-entry dispatcher checks registered handlers first. SetGsCrt, both GS interrupt mask calls, the two SIF register calls and Deci2Call can fall back to reading a slot from the supplied image. An unrecognized vector leaves the RAM table untouched. The application reports direct-entry stops separately from ROM reset.
 
-[TLB initialization](https://ps2dev.github.io/ps2sdk/tlbfunc_8c_source.html) uses the guest's copy handler at selector `0x5A` and registers the newly installed lookup routine at `0x80075000` as selector `0x5B`. [Alarm initialization](https://ps2dev.github.io/ps2sdk/alarm_8c_source.html) installs guest code at physical `0x76000` and EENULL data at `0x82000`. The board permits scalar stores from a handler into one 4 KiB page at each destination. The [installation map](core/installed.omg) tracks written bytes independently of RAM. Reads require coverage of the whole transfer. Only complete words written on the TLB and alarm pages can be registered and fetched as handler instructions. EENULL remains data only. Tracking installation does not emulate the TLB itself. These pages are available even without a kernel seed. The guest supplies the code and all arguments. Quadword transfers to unseeded installation pages remain unsupported. A fresh ELF boot clears the map. Save it with the board for replay.
+[TLB initialization](https://ps2dev.github.io/ps2sdk/tlbfunc_8c_source.html) uses the guest's copy handler at selector `0x5A` and registers the newly installed lookup routine at `0x80075000` as selector `0x5B`. [Alarm initialization](https://ps2dev.github.io/ps2sdk/alarm_8c_source.html) installs guest code at physical `0x76000` and EENULL data at `0x82000`. The board permits scalar stores from a handler into one 4 KiB page at each destination. The [installation map](core/kernel/installed.omg) tracks written bytes independently of RAM. Reads require coverage of the whole transfer. Only complete words written on the TLB and alarm pages can be registered and fetched as handler instructions. EENULL remains data only. Tracking installation does not emulate the TLB itself. These pages are available even without a kernel seed. The guest supplies the code and all arguments. Quadword transfers to unseeded installation pages remain unsupported. A fresh ELF boot clears the map. Save it with the board for replay.
 
 SetSyscall also accepts `0x12C` to record the INTC 12 interrupt vector, mirroring the value when the seeded table has room. This slot is never dispatched as a syscall. Calling the vector on an interrupt remains unimplemented.
 
 ### EE interrupts
 
-The [interrupt controller](core/intc.omg) models the fifteen [EE interrupt sources](https://psi-rockin.github.io/ps2tek/#eeinterrupts). Aligned 32-bit accesses use `0x1000F000` for STAT and `0x1000F010` for MASK, or their supervisor aliases. A one in STAT acknowledges that source. A one in MASK toggles the corresponding enable. Timer 0 through timer 3 feed bits 9 through 12. Status latches independently of the mask. Clearing a timer's mode flag and acknowledging STAT are separate operations. The counters and remembered edges survive budget boundaries.
+The [interrupt controller](core/interrupts/intc.omg) models the fifteen [EE interrupt sources](https://psi-rockin.github.io/ps2tek/#eeinterrupts). Aligned 32-bit accesses use `0x1000F000` for STAT and `0x1000F010` for MASK, or their supervisor aliases. A one in STAT acknowledges that source. A one in MASK toggles the corresponding enable. Timer 0 through timer 3 feed bits 9 through 12. Status latches independently of the mask. Clearing a timer's mode flag and acknowledging STAT are separate operations. The counters and remembered edges survive budget boundaries.
 
 After thread setup, the [direct-entry queues](core/interrupts/interrupts.omg) support [AddIntcHandler and RemoveIntcHandler](https://ps2dev.github.io/ps2sdk/kernel_8h_source.html) (`0x10`, `0x11`). A shared pool of 32 entries assigns the lowest available positive ID. This capacity and ID policy are local choices. Zero inserts at the front, minus one appends, and another ID inserts before that handler on the same cause. The model records the callback, argument, flag and global pointer. It accepts only aligned entries in backed user RAM above the reserved MiB. Failure returns minus one. Removal returns zero on success.
 
@@ -316,7 +332,7 @@ The SCPH-30000 reset loop writes zero to offsets including 0x80 on VIF0 and 0x30
 
 ### DMAC interrupt status
 
-The [DMA interrupt controller](core/dmac.omg) accepts aligned 32-bit accesses to `D_STAT` at `0x1000E010` and the supervisor aliases `0x9000E010` and `0xB000E010`. Each ELF boot or EE reset starts with zero status and enables. Save `console.dma` with the machine when pausing. Reading does not consume an event.
+The [DMA interrupt controller](core/dma/dmac.omg) accepts aligned 32-bit accesses to `D_STAT` at `0x1000E010` and the supervisor aliases `0x9000E010` and `0xB000E010`. Each ELF boot or EE reset starts with zero status and enables. Save `console.dma` with the machine when pausing. Reading does not consume an event.
 
 Bits 0–9 record channel ends, bit 13 a stall, bit 14 an empty MFIFO and bit 15 a DMA bus error. Writing one clears a flag. Ones in bits 16–25, 29 and 30 toggle the corresponding enables. Reserved bits read zero and ignore writes. The two operations can share one write.
 
@@ -326,7 +342,7 @@ Bits 0–9 record channel ends, bit 13 a stall, bit 14 an empty MFIFO and bit 15
 
 After SetupThread, `AddDmacHandler` (0x12) and `RemoveDmacHandler` (0x13) use a separate 32-entry queue pool. Registration checks user RAM and ordering as for INTC. Removal returns the remaining number for the cause. Invalid registrations or removals return minus one. Channels 0–9, stall (13) and empty (14) share the exact enables exposed by D_STAT. `_EnableDmac` and `_DisableDmac` (0x16 and 0x17, interrupt forms −0x1C and −0x1D) return one on change and zero otherwise. Invalid mask requests preserve the syscall exception. None of these calls clear a pending event.
 
-Only `run_with_kernel` delivers [guest DMA callbacks](core/interrupts/delivery.omg). Delivery requires a user-mode thread, Status.IE, EIE and IM1 set, EXL and ERL clear, and a masked-in pending cause. The runner waits through delay slots and existing kernel frames. It defers on BUSERR, competing enabled INTC requests and a missing handler for the highest numbered pending cause. It acknowledges only the selected flag before the first callback. A new event on that channel remains latched. Direct entry leaves the guest's interrupt enables alone.
+Runners with kernel services enabled deliver [guest DMA callbacks](core/interrupts/delivery.omg). Delivery requires a user-mode thread, Status.IE, EIE and IM1 set, EXL and ERL clear, and a masked-in pending cause. The runner waits through delay slots and existing kernel frames. It defers on BUSERR, competing enabled INTC requests and a missing handler for the highest numbered pending cause. It acknowledges only the selected flag before the first callback. A new event on that channel remains latched. Direct entry leaves the guest's interrupt enables alone.
 
 The local callback profile suspends the thread's registers, uses the same reserved stack as a syscall handler, sets EXL and supplies the cause in a0, saved argument in a1 and saved gp. Return through the local marker `0x800F7FE0` takes effect after a successful delay instruction. A negative signed 32-bit v0 ends the chain early. The thread resumes with its original Status and registers. CPU-wide clock and TLB changes and guest RAM survive. Save `console.state.dma_frame` alongside the device and kernel state. Actual callback instructions consume the normal budget. Entry and exit add no firmware cycle cost.
 
@@ -411,6 +427,18 @@ With a recognized kernel table [Deci2Call](https://github.com/ps2dev/ps2sdk/blob
 
 Direct entry bypasses the firmware's serial initialization. With a recognized table the board starts the EE serial port with an empty queue, LCR `0x20`, FCR zero and BGR `0x1D`, matching a local SCPH-39001 paired reset. At an EE limit of 2,210,000, 17 of 20 local ROMs showed this configuration and three used BGR `0x1E`. The single direct-entry profile does not detect the revision. Byte stores still use the clocked FIFO. Cold reset and images without a recognized table retain the original unconfigured port.
 
+### Disconnected DECI2
+
+For direct entry only, set `state.deci2.offline` after loading an ELF with a KERNEL. The [disconnected profile](core/kernel/deci2.omg) only replaces a valid table entry shared by `0x7C` and both unused slots 0 and 3 in [PS2SDK syscall numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h). This is a diagnostic heuristic for an uninitialized dispatch table, observed with a local SCPH-39001 KERNEL. A distinct target still executes, installed handlers retain priority and the table itself stays intact. Fresh boots clear the option and registration. Preserve the full console and RAM for replay.
+
+The [PS2SDK request layout](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/src/deci2.c#L18-L57) and [error numbers](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/deci2.h#L16-L42) define the guest interface. The local capacity, descriptor 1 and zero on successful close are profile choices. One socket has [emulator precedent](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/R5900OpcodeImpl.cpp#L174-L206).
+
+- Open registers the protocol, context, callback and user area. A duplicate protocol returns `-3`. Another protocol with no slot available returns `-4`.
+- Close releases the matching socket. Request-send returns `-10` (no route). Both return `-2` for an unknown socket. Poll is void and has no pending events. No packet, callback, serial output, IOP activity or ready flag is produced.
+- The argument words and callback must be aligned and backed by user EE RAM at or above physical 1 MiB. Context and user area are opaque. Unsupported requests, including kputs and extended operations, and unsupported argument layouts retain the syscall exception.
+
+With the same SCPH-39001 KERNEL and a 10,000,000-step budget, Final Fantasy X (USA) stayed in the shared routine after 37 completed services by default. With the option enabled, two runs opened protocol `0x0210`, requested a send and progressed to `sceSifGetReg` at PC `0x80006CD8`. Amagami made no local DECI2 calls and kept its original stop at `0x80005F14`. Both titles remained in SIF routines with the IOP idle. The GS coverage counts stayed at the prior one and three screen clears respectively. This establishes progress through a startup service only.
+
 ### GS and SIF routines in a supplied kernel
 
 After thread setup, the optional kernel runner can execute [GsGetIMR and GsPutIMR](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L133-L136) (positive selectors `0x70` and `0x71`) and [sceSifSetReg and sceSifGetReg](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/syscallnr.h#L155-L158) (positive selectors `0x79` and `0x7A`). With a recognized table and no override, the runner reads the current entry from RAM and enters the guest routine on the reserved stack. The entry must point to a complete aligned KSEG0 word at a nonzero offset inside the module. Every instruction fetch in this frame must stay within the supplied KSEG0 image. Nested calls are refused.
@@ -427,11 +455,11 @@ The raw module has no memory-size field. With a recognized table, boot zeroes th
 
 A branch to the synthetic return address `0x800F7FF0` completes the call only after its delay instruction retires. The trampoline restores the saved caller state, leaves the guest's other register changes including `v0` intact, and resumes at the instruction following the syscall. No synthetic instruction retires. Faults and budget stops preserve the pending frame in `state.frame`. Save it with the rest of the console and RAM for replay. Resuming a paused handler with raw `run` returns `KernelRequired` without latching or advancing. Continue with `run_with_kernel`.
 
-Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. Guest handlers cannot reschedule. The trampoline does not construct a BIOS exception frame. Only the positive selectors in the [seeded allowlist](core/handler.omg) can use the supplied firmware table.
+Nested calls, negative registered selectors and invalid targets stop with the original syscall exception. If a registered selector was refused, `blocked_handler` holds the target. The raw runner never processes registrations. Guest handlers cannot reschedule. The trampoline does not construct a BIOS exception frame. Only the positive selectors in the [seeded allowlist](core/kernel/handler.omg) can use the supplied firmware table.
 
 ## Graphics Interface and PATH3
 
-The [GIF control block](core/gif.omg) accepts aligned 32-bit data accesses through physical, KSEG0 and KSEG1 addresses. Save `ps2.gif` with the console. The register directions, bit positions and initial status follow the [EE User's Manual v6.0, section 7.6, pp. 161–165](https://studylib.net/doc/25813272/emotion-engine-user-s-manual), [gsKit](https://github.com/ps2dev/gsKit/blob/19e43bcfb40a1ab76feab170385334122e0fe648/ee/gs/include/gsInit.h#L471-L502) and [PS2tek](https://psi-rockin.github.io/ps2tek/#gifio).
+The [GIF control block](core/graphics/gif.omg) accepts aligned 32-bit data accesses through physical, KSEG0 and KSEG1 addresses. Save `ps2.gif` with the console. The register directions, bit positions and initial status follow the [EE User's Manual v6.0, section 7.6, pp. 161–165](https://studylib.net/doc/25813272/emotion-engine-user-s-manual), [gsKit](https://github.com/ps2dev/gsKit/blob/19e43bcfb40a1ab76feab170385334122e0fe648/ee/gs/include/gsInit.h#L471-L502) and [PS2tek](https://psi-rockin.github.io/ps2tek/#gifio).
 
 | Address | Access | Behavior |
 | --- | --- | --- |
@@ -440,19 +468,19 @@ The [GIF control block](core/gif.omg) accepts aligned 32-bit data accesses throu
 | `0x10003020` GIF_STAT | Read | Bits 0–3 report M3R, M3P, IMT and PSE. Bit 6 reports queued PATH3 data. Bits 9–11 report OPH and APATH. Bits 24–28 count buffered quadwords. |
 | `0x10006000` GIF FIFO | Write | One aligned 128-bit SQ or SQC2 transaction. |
 
-The [EE bus](core/memory_map.omg) accepts the FIFO at the physical address and its two supervisor aliases. A rejected write leaves both the decoder and GS unchanged. GIF reset drops any buffered data and current packet, preserving both VIFs, GS state and line timing. A simultaneous reset and pause restores the initial state, following PCSX2's [control dispatch](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/HwWrite.cpp#L82-L106) and [register reset](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Gif_Unit.h#L523-L552).
+The [EE bus](core/memory/memory_map.omg) accepts the FIFO at the physical address and its two supervisor aliases. A rejected write leaves both the decoder and GS unchanged. GIF reset drops any buffered data and current packet, preserving both VIFs, GS state and line timing. A simultaneous reset and pause restores the initial state, following PCSX2's [control dispatch](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/HwWrite.cpp#L82-L106) and [register reset](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Gif_Unit.h#L523-L552).
 
 This is a synchronous single-path model. An open packet owns PATH3 through EOP, including gaps between CPU writes. A mask requested mid-packet starts holding data at EOP. Pause takes effect immediately. A paused or masked path buffers up to [16 quadwords](https://psi-rockin.github.io/ps2tek/#gifpath3masking). A full queue faults a CPU store and holds a DMA grant. A release drains queued data in order, staging the changes until the entire eligible prefix succeeds. An unsupported queued operation faults the release and leaves the queue intact. Timing within a transfer, other paths, debug registers and GIF interrupts remain open.
 
-The [decoder](core/gif/path3.omg) follows the [EE User's Manual, sections 7.2–7.4](https://studylib.net/doc/25813272/emotion-engine-user-s-manual). It tracks NLOOP, NREG, descriptor position, EOP and packed Q across calls. PACKED supports PRE, PRIM, RGBA, STQ, UV, TEX0, CLAMP, FOG, A+D and NOP. REGLIST consumes the lower then upper doubleword, treats A+D as NOP, ignores PRE and drops the last half on an odd count. A zero-loop tag outputs no registers. Either unsupported half rejects the entire quadword.
+The [decoder](core/graphics/gif/path3.omg) follows the [EE User's Manual, sections 7.2–7.4](https://studylib.net/doc/25813272/emotion-engine-user-s-manual). It tracks NLOOP, NREG, descriptor position, EOP and packed Q across calls. PACKED supports PRE, PRIM, RGBA, STQ, UV, TEX0, CLAMP, FOG, A+D and NOP. REGLIST consumes the lower then upper doubleword, treats A+D as NOP, ignores PRE and drops the last half on an odd count. A zero-loop tag outputs no registers. Either unsupported half rejects the entire quadword.
 
-Checkpoint `ps2.display.drawing` with `ps2.gif`. The [GS setup registers](core/gif/drawing.omg) retain raw words at their [GS indices](https://psi-rockin.github.io/ps2tek/#gsregisterlist), merge TEX2 into TEX0 and select primitive attributes via PRMODECONT. TEXFLUSH has no cached data to invalidate. [TRXDIR](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/GS/GSState.cpp#L2131-L2153) can arm a host upload by capturing the buffer, coordinates and extent or deactivate it. Palette loads, local copies, readback, HWREG, IMAGE and GS events remain unsupported. Without attached GS memory all vertex kicks remain unsupported.
+Checkpoint `ps2.display.drawing` with `ps2.gif`. The [GS setup registers](core/graphics/gif/drawing.omg) retain raw words at their [GS indices](https://psi-rockin.github.io/ps2tek/#gsregisterlist), merge TEX2 into TEX0 and select primitive attributes via PRMODECONT. TEXFLUSH has no cached data to invalidate. [TRXDIR](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/GS/GSState.cpp#L2131-L2153) can arm a host upload by capturing the buffer, coordinates and extent or deactivate it. Palette loads, local copies, readback, HWREG, IMAGE and GS events remain unsupported. Without attached GS memory all vertex kicks remain unsupported.
 
 ### Flat sprites and local memory
 
 Use `run_with_graphics(console, ram, vram, budget, enabled)` for direct entry with GS drawing. `enabled` selects the same kernel services as `run_with_kernel`. Pass 4 MiB of caller-owned, native-layout GS memory. The console never zeroes or owns this buffer. A page-aligned prefix in whole 8 KiB units is also accepted for focused tests. An unbacked drawing destination rejects the second vertex before any pixel writes. Preserve the same bytes and size across slices and save them alongside the console, including the GIF queue and `display.drawing.raster`. A missing or resized attachment returns `VramRequired` without advancing execution. CSR RESET abandons pending vertices and raster work but preserves the attachment and the contents of VRAM.
 
-[Sprite assembly](core/gif/sprite.omg) accepts untextured flat PRIM 6 through A+D or REGLIST XYZ2/XYZF2, for either drawing context. PRIM restarts the vertex pair. The second kick supplies RGBAQ and Z. XYOFFSET is applied at each kick, rounding bounds up to integer pixel centers and clipping against inclusive SCISSOR. Top and left edges are inclusive. Color and depth use the display's 64×32 page layout, with Z block numbers XOR 24. PSMCT32/24 honor FBMSK and PSMZ32/24 honor ZMSK. Both 24-bit formats preserve the high byte. See the [GS User's Manual, §§3.2.7–3.2.9 and 8.3.1 and the TEST register](https://www.scribd.com/document/784545197/GS-Users-Manual).
+[Sprite assembly](core/graphics/gif/sprite.omg) accepts untextured flat PRIM 6 through A+D or REGLIST XYZ2/XYZF2, for either drawing context. PRIM restarts the vertex pair. The second kick supplies RGBAQ and Z. XYOFFSET is applied at each kick, rounding bounds up to integer pixel centers and clipping against inclusive SCISSOR. Top and left edges are inclusive. Color and depth use the display's 64×32 page layout, with Z block numbers XOR 24. PSMCT32/24 honor FBMSK and PSMZ32/24 honor ZMSK. Both 24-bit formats preserve the high byte. See the [GS User's Manual, §§3.2.7–3.2.9 and 8.3.1 and the TEST register](https://www.scribd.com/document/784545197/GS-Users-Manual).
 
 The supported source alpha test is disabled or ALWAYS. Depth must be ALWAYS, with one compatibility case for startup clears. The manual warns against ZTE=0. With ZMSK=1 only, this implementation skips depth comparison and depth writes as in [PCSX2's software renderer](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/GS/Renderers/SW/GSRendererSW.cpp#L894-L945). That case is a deterministic emulator choice. Direct PACKED XYZ, destination alpha testing, forced alpha, blending, fog, antialiasing, scan masking, textures, context changes between vertices, page wrap, and overlapping color and writable depth page ranges are unsupported.
 
@@ -462,14 +490,14 @@ The functional scheduler processes up to 16 covered pixels after each successful
 
 ## GS timing setup
 
-The [GS display registers](core/gs.omg) accept aligned 64-bit stores to physical `0x12000000–0x120000A0` at 16-byte intervals and the corresponding supervisor aliases. Checkpoint `ps2.display`, `ps2.timers` and `ps2.state.interrupts` together.
+The [GS display registers](core/graphics/gs.omg) accept aligned 64-bit stores to physical `0x12000000–0x120000A0` at 16-byte intervals and the corresponding supervisor aliases. Checkpoint `ps2.display`, `ps2.timers` and `ps2.state.interrupts` together.
 
 - SMODE1 selects NTSC (CMOD 2, 18,740 EE ticks per line) or PAL (CMOD 3, 18,872 ticks). Other CMOD values and bits above 36 fault. SINT high holds the line clock. Changing the period, suspending or resuming starts a fresh line after accounting for edges through the write tick. Repeated writes at the same rate preserve phase.
 - SMODE2 bit 0 selects interlace. The remaining SMODE2 bits, SRFSH, SYNCH1, SYNCH2, SYNCV and SMODE1.PRST retain their programmed values. The model uses nominal timing without deriving custom modes, simulating PLL lock or generating separate EE VBlank interrupts.
 
 ### GS status and interrupts
 
-The [status controller](core/gs_status.omg) shares the EE timer clock. CSR at `0x12001000` permits 32-bit and 64-bit reads and writes. IMR at `0x12001010` is write-only at the same widths. Both also accept KSEG0 and KSEG1 addresses in privileged mode. The [GS User's Manual, pp. 145–146, 154 and 157](https://www.scribd.com/document/784545197/GS-Users-Manual) describes the register fields. The fixed [PCSX2 identity profile](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/GS.h#L122-L137) uses ID `0x55` and revision `0x1B` for all machines. No external NFIELD signal is connected. The GS host FIFO reads empty because decoded writes commit synchronously, including submission to the bounded raster job. Queued PATH3 words remain upstream in GIF.
+The [status controller](core/graphics/gs_status.omg) shares the EE timer clock. CSR at `0x12001000` permits 32-bit and 64-bit reads and writes. IMR at `0x12001010` is write-only at the same widths. Both also accept KSEG0 and KSEG1 addresses in privileged mode. The [GS User's Manual, pp. 145–146, 154 and 157](https://www.scribd.com/document/784545197/GS-Users-Manual) describes the register fields. The fixed [PCSX2 identity profile](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/GS.h#L122-L137) uses ID `0x55` and revision `0x1B` for all machines. No external NFIELD signal is connected. The GS host FIFO reads empty because decoded writes commit synchronously, including submission to the bounded raster job. Queued PATH3 words remain upstream in GIF.
 
 HSINT latches on a completed line. VSINT latches after one full nominal field from mode start, then once per field. This phase convention omits the exact vertical porch and sync pulse positions. [Nominal half-line counts](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Counters.h#L77-L88) are 525 NTSC and 625 PAL in interlace, 526 and 628 otherwise. FIELD begins clear, [toggles in interlace and sets on progressive sync](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/Counters.cpp#L506-L522). Changing the field period restarts vertical phase. Suspended synchronization generates no events.
 
@@ -479,7 +507,7 @@ CSR bits 0–4 are [write-one-to-clear](https://github.com/PCSX2/pcsx2/blob/f6ed
 
 ### GS display read circuits
 
-The [scanout sampler](core/scanout.omg) uses PMODE, both DISPFB and DISPLAY pairs and BGCOLOR at `0x120000E0`. The EE programs the same fields as the [PS2SDK privileged register definitions](https://github.com/ps2dev/ps2sdk/blob/master/common/include/gs_privileged.h). Reserved bits must be zero. CSR reset clears the mixer with the timing registers.
+The [scanout sampler](core/graphics/scanout.omg) uses PMODE, both DISPFB and DISPLAY pairs and BGCOLOR at `0x120000E0`. The EE programs the same fields as the [PS2SDK privileged register definitions](https://github.com/ps2dev/ps2sdk/blob/master/common/include/gs_privileged.h). Reserved bits must be zero. CSR reset clears the mixer with the timing registers.
 
 Use `sample(@console.display.mixer, local_memory, x, y)` for one progressive raster position. Supply a GS local memory snapshot in native layout, separate from EE RAM. The caller owns this buffer and saves it alongside the display. Coordinates are in output clocks and lines. DX and DY set the origin. A width of DW+1 and height of DH+1 delimit each rectangle. A pixel is repeated MAGH+1 times horizontally and MAGV+1 times vertically. DBX and DBY select the initial source position.
 
@@ -491,7 +519,7 @@ The RGB result uses red in bits 0–7. Circuit one blends over circuit two or th
 
 ## EE hardware timers
 
-[Four independent counters](core/timers.omg) are available in both runners. The [timer registers](core/timer_io.omg) accept aligned 32-bit data accesses at `0x10000000 + 0x800 * n` and the corresponding supervisor aliases. COUNT, MODE and COMP are at offsets 0, 0x10 and 0x20. HOLD at 0x30 exists only for channels 0 and 1. Each successful direct boot starts with disabled, zeroed counters and COMP set to 0xFFFF. It does not synthesize firmware setup of timer 3.
+[Four independent counters](core/devices/timers.omg) are available in both runners. The [timer registers](core/devices/timer_io.omg) accept aligned 32-bit data accesses at `0x10000000 + 0x800 * n` and the corresponding supervisor aliases. COUNT, MODE and COMP are at offsets 0, 0x10 and 0x20. HOLD at 0x30 exists only for channels 0 and 1. Each successful direct boot starts with disabled, zeroed counters and COMP set to 0xFFFF. It does not synthesize firmware setup of timer 3.
 
 The model uses the runner's logical ticks as EE cycles. BUSCLK, BUSCLK/16 and BUSCLK/256 thus advance a counter every 2, 32 or 512 ticks. Dividers share the absolute clock phase. Each MMIO access samples the timer at the bus transaction tick. Returning from a run also synchronizes counters to the reported tick, including when a fault ends the run. Splitting an instruction budget does not reset the phase.
 
@@ -502,7 +530,7 @@ The model uses the runner's logical ticks as EE cycles. BUSCLK, BUSCLK/16 and BU
 
 ## Vector memory on the EE bus
 
-The [EE User’s Manual v6, sections 2.2.2 and 6.2](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) describes four banks visible to the EE. The [address decoder](core/address.omg) maps the physical window and its privileged KSEG0 and KSEG1 aliases to a single 40 KiB store in `console.vu_ram`. Preserve this array across run budgets. Successful ELF boot and EE reset clear it deterministically.
+The [EE User’s Manual v6, sections 2.2.2 and 6.2](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) describes four banks visible to the EE. The [address decoder](core/memory/address.omg) maps the physical window and its privileged KSEG0 and KSEG1 aliases to a single 40 KiB store in `console.vu_ram`. Preserve this array across run budgets. Successful ELF boot and EE reset clear it deterministically.
 
 | Physical address | Bank | Backing offset | Capacity |
 | --- | --- | --- | --- |
@@ -511,13 +539,13 @@ The [EE User’s Manual v6, sections 2.2.2 and 6.2](https://studylib.net/doc/258
 | `0x11008000` | MicroMem1 | 8192 | 16 KiB |
 | `0x1100C000` | VU Mem1 | 24576 | 16 KiB |
 
-The [EE bus](core/memory_map.omg) supports ordinary little-endian data transfers, masked stores and preflighted quadwords. EE instruction fetches fault. Both VUs are stopped in this profile. The board rejects access during processing on the corresponding VIF. For VU1 it also rejects access with an active or queued GIF packet. These conservative stops do not implement arbitration or wait timing. [Tests](tests/vu_memory_tests.omg) cover aliasing, separate banks, full-width lane order, split execution, reset and rejected transfers. There is no vector microprogram execution, VIF packet upload or VU-local instruction access to these banks yet.
+The [EE bus](core/memory/memory_map.omg) supports ordinary little-endian data transfers, masked stores and preflighted quadwords. EE instruction fetches fault. Both VUs are stopped in this profile. The board rejects access during processing on the corresponding VIF. For VU1 it also rejects access with an active or queued GIF packet. These conservative stops do not implement arbitration or wait timing. [Tests](tests/vu_memory_tests.omg) cover aliasing, separate banks, full-width lane order, split execution, reset and rejected transfers. There is no vector microprogram execution, VIF packet upload or VU-local instruction access to these banks yet.
 
 ## Vector interface control
 
-The [VIF register block](core/vif.omg) holds separate interface state in `console.vector`. The EE can read STAT, ERR, MARK and command results at the register blocks starting at `0x10003800` and `0x10003C00`, including their KSEG aliases. Word writes select VIF1 FIFO direction, mask errors, set MARK and acknowledge MRK, or use write-only FBRST for break, stop, cancel and reset. See [PS2tek VIF registers](https://psi-rockin.github.io/ps2tek/#vifioregisters) and the [EE User's Manual, chapters 2 and 6](https://studylib.net/doc/25813272/emotion-engine-user-s-manual).
+The [VIF register block](core/graphics/vif.omg) holds separate interface state in `console.vector`. The EE can read STAT, ERR, MARK and command results at the register blocks starting at `0x10003800` and `0x10003C00`, including their KSEG aliases. Word writes select VIF1 FIFO direction, mask errors, set MARK and acknowledge MRK, or use write-only FBRST for break, stop, cancel and reset. See [PS2tek VIF registers](https://psi-rockin.github.io/ps2tek/#vifioregisters) and the [EE User's Manual, chapters 2 and 6](https://studylib.net/doc/25813272/emotion-engine-user-s-manual).
 
-The [FIFO decoder](core/vif_fifo.omg) accepts aligned SQ and SQC2 stores at `0x10004000` (VIF0) and `0x10005000` (VIF1), plus privileged KSEG aliases. It processes each quadword as four little-endian words in address order.
+The [FIFO decoder](core/graphics/vif_fifo.omg) accepts aligned SQ and SQC2 stores at `0x10004000` (VIF0) and `0x10005000` (VIF1), plus privileged KSEG aliases. It processes each quadword as four little-endian words in address order.
 
 - Each command updates CODE. NOP has no further effect. STCYCL, ITOP, STMOD and MARK update their respective latches. MARK raises STAT.MRK. ITOP writes ITOPS. Without a microprogram launch or MPG/UNPACK transfer, ITOP, TOP and NUM remain zero.
 - STMASK consumes one data word. STROW and STCOL consume four. VPS reports a wait for data across stores. The decoder saves the remaining count and keeps CODE on the command during the payload.
@@ -534,7 +562,7 @@ Combined FBRST writes follow the order in [PCSX2 Vif.cpp](https://github.com/PCS
 - The parser accepts the first line-leading `BOOT2` assignment with a case-insensitive key and `cdrom0:` or `cdrom:` device. It supports printable ASCII paths without whitespace or quotes up to 255 bytes, normalizes separators to `/`, and rejects dot components and empty internal components. It ignores PS1 `BOOT` directives.
 - The loader supports static little-endian ELF32 MIPS executables with up to 128 program headers. It uses virtual addresses, checks alignment and extent, and rejects unmapped addresses and dynamic linking. The strict inspection and RAM-only APIs reject overlapping initialized bytes. It coalesces entirely zero-filled ranges at the same physical base. Two successive read-write, non-executable loads in low RAM may share a zero-fill tail when their initialized destinations are adjacent, their file ranges are ordered and disjoint, and the second load fully covers the first tail. The loader omits the redundant clear. Each segment passes independent validation and counts toward the reported total. The PC must be word-aligned with an entire instruction in an executable file-backed segment.
 - Console boot also supports LOADFILE-style transfers for initialized RW or RWX segments in direct RAM with 16-byte-aligned file offsets and destinations. These copies need no page-offset match. The alignment field must still be zero or a power of two. Distinct sources may overlay the same destination if the entry instruction is unambiguous. The board validates every range first, clears zero-fill tails and copies in increasing file-offset order. Later transfers replace earlier bytes. These rules model the final RAM contents, omitting SIF traffic and transfer timing.
-- The [EE bus](core/memory_map.omg) shares the loader's [RAM map](core/address.omg) and handles aligned little-endian byte, halfword, word and doubleword transfers. It checks the entire backing range before writes. User access to kernel aliases faults. The scratchpad is a separate window at `0x70000000`.
+- The [EE bus](core/memory/memory_map.omg) shares the loader's [RAM map](core/memory/address.omg) and handles aligned little-endian byte, halfword, word and doubleword transfers. It checks the entire backing range before writes. User access to kernel aliases faults. The scratchpad is a separate window at `0x70000000`.
 - The CPU uses the R5900 interpreter in the sibling Silicon repository. In addition to scalar transfers, `LQ` and `SQ` round the effective address down to a 16-byte boundary and transfer both register lanes. The board checks the entire 16-byte span in RAM, VU memory, scratchpad or read-only ROM before transfer. A ROM store faults on its first lane. Full kernel services, full address translation and cache simulation, drawing, scanout and audio remain unimplemented. These tests demonstrate bounded execution of synthetic programs. They establish no game compatibility.
 
 ## Verification

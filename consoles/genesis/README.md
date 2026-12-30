@@ -4,7 +4,7 @@
 
 ## Run the checks
 
-Use a sibling Silicon checkout with [MC68000 interrupt entry and RTE](https://github.com/CathedralOS/Silicon/tree/f7db1f37964cda84d96fe71bb82c16e1b31da511/processors/m68k).
+Use a sibling Silicon checkout with [MC68000 multiply and divide](https://github.com/CathedralOS/Silicon/tree/6be36267fceb5ba1e7d050931f57d8f0dd4a421b/processors/m68k).
 
 ~~~sh
 omega build --offline --compare-tests media/cartridges/build.omg
@@ -18,10 +18,12 @@ omega build --offline --build-dir build/genesis apps/genesis_probe/build.omg
 Each `step` checks the [video interrupt lines](core/VDP.md#interrupts) against the CPU mask before fetching an instruction. Successful interrupt entry consumes 44 CPU clocks and advances both video and sound before fetching the handler. Only the handler instruction counts toward the instruction budget. Failed entry leaves the request pending.
 
 * `power` clears volatile state, sets the region pins and reads SSP and PC from the first eight bytes in big-endian order. `reset` restarts the processor and its cycle count while retaining board memory. Processor reset currently charges the four vector reads only. The board maps each CPU clock to seven [master ticks](../../runtime/machines/clocks.omg). External reset, prefetch and bus contention timing remain open.
-* `run` stops on the first unimplemented instruction, privilege violation, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
-* The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. Word transfers use the even byte as the high byte. Unbacked addresses stop. The board implements no speculative cartridge mirroring, mapper writes or save RAM.
-* The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. Serial I/O, six-button phases and electrical settling are unmodeled.
-* A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent save codec and whole-session replay remain open.
+* `run` stops on the first unimplemented instruction, privilege violation, zero divisor, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
+* The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. ROM and work RAM words use the even byte as the high byte. Unbacked addresses and mapper writes stop.
+* [Backup SRAM](core/SRAM.md) supports non-overlapping odd-lane `RA F8 20` declarations. Each `power` initializes a blank device when supported. `sram_size`, `import_sram` and `export_sram` let the caller provide or retrieve a packed save payload. `reset` retains its contents.
+* The [cartridge memory mode](PROVENANCE.md#cartridge-memory-mode) port at `$A11000` accepts a word with bit 8 clear or an even-byte write with bit 0 clear. This selects the existing ROM mapping independently of Z80 ownership. Development DRAM mode, reads and odd-byte accesses remain unsupported.
+* The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. The [serial registers](core/SERIAL.md) support disconnected operation. Active transmission, six-button phases and electrical settling are unmodeled.
+* A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent checkpoint codec and whole-session replay remain open.
 
 The [Mode 5 video ports](core/VDP.md) support register and video memory transfers, memory DMA, clocked VRAM fills and approximate beam status. The [background renderer](core/PLANES.md) reads a VDP snapshot and returns one row of plane A, plane B and window pixels with palette and priority information. The [sprite renderer](core/SPRITES.md) composes the linked sprite list over that row and reports per-line limits and collisions. VRAM copy, Z80 execution and FM synthesis remain unimplemented. No gameplay or real-time throughput has been verified.
 
@@ -50,13 +52,15 @@ The MC68000 writes to `$C00011`, `$C00013`, `$C00015` or `$C00017` by byte, or t
 
 ## Z80 bus from the MC68000
 
-The [sound bus](core/zbus.omg) stores two control lines and 8 KiB of RAM per console. Power clears the RAM, holds the Z80 in reset and leaves the bus request inactive. A CPU-only `reset` preserves all three. At `$A11100` and `$A11200`, the signal is word bit 8 or even-byte bit 0. Unconnected read bits return zero.
+The [sound bus](core/zbus.omg) stores the YM2612, two control lines and 8 KiB of RAM per console. Power clears the RAM, holds the Z80 in reset and leaves the bus request inactive. A CPU-only `reset` preserves RAM and the control lines and advances the YM2612 when released. At `$A11100` and `$A11200`, the signal is word bit 8 or even-byte bit 0. Unconnected read bits return zero.
 
 | Address | Write 1 | Write 0 | Read |
 | --- | --- | --- | --- |
 | `$A11100` | Request bus | Cancel request | 0 when granted, 1 otherwise |
 | `$A11200` | Release reset | Assert reset | Unsupported |
 
-The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage. Transfers without a grant, RAM words, odd control addresses, instruction fetches, FM, banking and the banked window stop at the first unsupported access.
+The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage. Transfers without a grant, RAM words, odd control addresses, instruction fetches, banking and the banked window stop at the first unsupported access.
+
+The [YM2612](core/YM2612.md) exposes byte ports for address and register writes, busy status, two timers and the channel six DAC. Call `dac_sample(@g)` for its last signed stereo output and edge count. Sound reset clears the device. Releasing bus ownership leaves it running. Key-on and CSM stop as unsupported. No FM synthesis, host playback or Z80 timer interrupt delivery is implemented.
 
 Releasing the bus changes ownership only. No Z80 instructions run or update shared memory. A guest waiting on a sound driver can reach its instruction budget. [Tests](tests/zbus.omg) exercise polling, upload, mirror readback, denied writes and checkpoint isolation. See [implementation sources](PROVENANCE.md) for the reset assumption.

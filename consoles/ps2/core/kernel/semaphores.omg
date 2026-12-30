@@ -1,0 +1,179 @@
+// Shared EE semaphores for the cooperative direct-entry profile.
+use core/kernel/threads.omg;
+use core/kernel/semaphore_wait.omg as waits;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {silicon_r5900}/registers.omg;
+use core/memory/address.omg;
+
+const LIMIT: u64 = 256u64;
+const ERROR: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+const MAX_COUNT: u32 = 0x7FFF_FFFFu32;
+
+public data Entry [copy] {
+    count: u32;
+    maximum: u32;
+    option: u32;
+}
+
+public data Table [copy] {
+    slots: [Entry; 256];
+}
+
+// A maximum of zero marks a free entry. Reuse the lowest available ID.
+machine free_slot(
+    table: @Table,
+    index: u64
+) -> u64
+    terminates by LIMIT -| index
+    reaches none {
+    transition {
+        index >= LIMIT -> LIMIT,
+        table.slots[index].maximum == 0u32 -> index,
+        _ -> free_slot(table, index + 1u64)
+    }
+}
+
+// The whole ee_sema_t must be accessible before touching guest memory.
+machine descriptor(
+    cpu: @|registers|::Cpu,
+    ptr: u64
+) -> u64
+    reaches none {
+    let offset: u64 = |address|::ram_offset(ptr);
+    transition {
+        ptr == 0u64 || (ptr & 3u64) != 0u64 -> |address|::RAM_BYTES,
+        !cpu.supervisor && ptr >= 0x8000_0000u64 -> |address|::RAM_BYTES,
+        offset > |address|::RAM_BYTES - 24u64 -> |address|::RAM_BYTES,
+        _ -> offset
+    }
+}
+
+machine finish(
+    cpu: @mutable |registers|::Cpu,
+    value: u64
+) -> bool8
+    reaches none {
+    |registers|::write(cpu, 2u32, value);
+    true
+}
+
+machine create(
+    table: @mutable Table,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    ptr: u64
+) -> bool8
+    reaches none {
+    let off: u64 = descriptor(@$cpu, ptr);
+    transition {
+        off >= |address|::RAM_BYTES || ram.length < 24u64 || off > ram.length - 24u64 -> false,
+        _ -> {
+            let maximum: u32 = |bytes|::load_u32_le(@ram[..], off + 4u64);
+            let initial: u32 = |bytes|::load_u32_le(@ram[..], off + 8u64);
+            let option: u32 = |bytes|::load_u32_le(@ram[..], off + 20u64);
+            let index: u64 = free_slot(@$table, 0u64);
+            transition {
+                maximum == 0u32 || maximum > MAX_COUNT || initial > maximum || index >= LIMIT -> finish(cpu, ERROR),
+                _ -> {
+                    table.slots[index] = Entry { count: initial, maximum: maximum, option: option };
+                    finish(cpu, index + 1u64)
+                }
+            }
+        }
+    }
+}
+
+machine status(
+    entry: Entry,
+    waiting: u32,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    id: u64
+) -> bool8
+    reaches none {
+    let off: u64 = descriptor(@$cpu, cpu.lo[5] & 0xFFFF_FFFFu64);
+    transition {
+        off >= |address|::RAM_BYTES || ram.length < 24u64 || off > ram.length - 24u64 -> false,
+        _ -> {
+            // Preserve init_count and attr.
+            |bytes|::store_u32_le(ram, off, entry.count);
+            |bytes|::store_u32_le(ram, off + 4u64, entry.maximum);
+            |bytes|::store_u32_le(ram, off + 12u64, waiting);
+            |bytes|::store_u32_le(ram, off + 20u64, entry.option);
+            finish(cpu, id)
+        }
+    }
+}
+
+// Recognize the SDK's signed interrupt selectors and the corresponding
+// positive entries through 0x48. Positive 0x49 is reserved.
+machine selector(
+    service: u64
+) -> u64
+    reaches none {
+    transition {
+        service >= 0x40u64 && service <= 0x48u64 -> service,
+        service == 0xFFFF_FFBDu64 -> 0x43u64,
+        service == 0xFFFF_FFBAu64 -> 0x46u64,
+        service == 0xFFFF_FFB8u64 -> 0x48u64,
+        service == 0xFFFF_FFB7u64 -> 0x49u64,
+        _ -> 0u64
+    }
+}
+
+public machine dispatch(
+    table: @mutable Table,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    service: u64,
+    threads: @mutable |threads|::Table,
+    root: u64
+) -> bool8
+    reaches none {
+    let op: u64 = selector(service);
+    let id: u64 = cpu.lo[4] & 0xFFFF_FFFFu64;
+    transition {
+        op == 0u64 -> false,
+        op == 0x40u64 -> create(table, cpu, ram, id),
+        id == 0u64 || id > LIMIT -> finish(cpu, ERROR),
+        _ -> {
+            let index: u64 = id - 1u64;
+            let entry: Entry = table.slots[index];
+            let waiting: u32 = |waits|::count(@$threads, id);
+            transition {
+                entry.maximum == 0u32 -> finish(cpu, ERROR),
+                op == 0x41u64 || op == 0x49u64 -> {
+                    transition {
+                        waiting != 0u32 && !|waits|::release(threads, cpu, ram, id, op, root) -> false,
+                        _ -> {
+                            table.slots[index] = Entry { .. };
+                            transition waiting == 0u32 {
+                                true -> finish(cpu, id),
+                                false -> true
+                            }
+                        }
+                    }
+                },
+                op == 0x47u64 || op == 0x48u64 -> status(entry, waiting, cpu, ram, id),
+                (op == 0x42u64 || op == 0x43u64) && waiting != 0u32 -> |waits|::release(threads, cpu, ram, id, op, root),
+                op == 0x42u64 || op == 0x43u64 -> {
+                    // The EE permits signals past max_count. Stop the count at
+                    // the largest representable positive signed value.
+                    transition entry.count >= MAX_COUNT {
+                        true -> finish(cpu, ERROR),
+                        false -> {
+                            table.slots[index].count = entry.count + 1u32;
+                            finish(cpu, id)
+                        }
+                    }
+                },
+                op == 0x44u64 && entry.count == 0u32 -> |waits|::park(threads, cpu, ram, id, root),
+                entry.count == 0u32 -> finish(cpu, ERROR),
+                _ -> {
+                    table.slots[index].count = entry.count - 1u32;
+                    finish(cpu, id)
+                }
+            }
+        }
+    }
+}

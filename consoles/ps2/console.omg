@@ -1,30 +1,31 @@
-use core/intc.omg;
+use core/interrupts/intc.omg;
 use core/iop/iop.omg as io_processor;
+use core/memory/address.omg;
 use core/sif/sif.omg;
-use core/dmac.omg;
+use core/dma/dmac.omg;
 use core/dma/gif_dma.omg;
 use core/interrupts/delivery.omg;
 use core/sif/registers.omg as sif_regs;
 use {nostalgia_runtime_machines}/clocks.omg;
 use {silicon_core}/fault.omg;
-use {silicon_r5900}/registers.omg as r;
+use {silicon_r5900}/registers.omg;
 use {silicon_r5900}/r5900.omg as ee;
 use boot/elf.omg;
 use {omega}/language/core/collections/slice.omg;
-use core/kernel.omg;
-use core/osd.omg;
-use core/handler.omg as guest;
-use core/installed.omg;
-use core/timers.omg;
-use core/mch.omg;
-use core/sio.omg;
-use core/gs.omg;
-use core/dev9.omg;
-use core/dve.omg;
-use core/vif.omg;
-use core/gif.omg;
-use core/gif/sprite.omg;
-use core/memory_map.omg as mem;
+use core/kernel/kernel.omg;
+use core/kernel/osd.omg;
+use core/kernel/handler.omg as guest;
+use core/kernel/installed.omg;
+use core/devices/timers.omg;
+use core/memory/mch.omg;
+use core/devices/sio.omg;
+use core/graphics/gs.omg;
+use core/devices/dev9.omg;
+use core/graphics/dve.omg;
+use core/graphics/vif.omg;
+use core/graphics/gif.omg;
+use core/graphics/gif/sprite.omg;
+use core/memory/memory_map.omg as mem;
 
 public machine clock(
 ) -> |clocks|::RationalClock
@@ -65,8 +66,9 @@ public data RunReport [copy] {
 public data Ps2Console {
     patches: |installed|::Map;
     kernel_bytes: u64;
-    cpu: |r|::Cpu;
+    cpu: |registers|::Cpu;
     io_processor: |io_processor|::Machine;
+    paired_entry: bool8;
     scratch: [u8; 16384];
     vu_ram: [u8; 40960];
     report: RunReport;
@@ -92,6 +94,26 @@ public machine boot_elf(
 ) -> |elf|::ElfImage
     reaches none {
     boot_elf_seeded(console, file, ram, "")
+}
+
+// Direct EE entry with a cold IOP. Only a successful load commits the
+// new pairing. No prior firmware handshake or mailbox traffic is implied.
+public machine boot_elf_paired(
+    console: @mutable Ps2Console,
+    file: @[u8],
+    ram: @mutable [u8],
+    seed: @[u8]
+) -> |elf|::ElfImage
+    reaches none {
+    let image: |elf|::ElfImage = boot_elf_seeded(console, file, ram, seed);
+    match image.status == |elf|::ElfStatus::Ready {
+        true -> {
+            console.io_processor = |io_processor|::reset();
+            console.paired_entry = true;
+        },
+        false -> {}
+    };
+    image
 }
 
 // Caller supplies the raw KERNEL module, not a ROM or a running BIOS.
@@ -144,7 +166,7 @@ public machine boot_elf_seeded(
                 },
                 false -> {}
             };
-            fresh.cpu = |r|::create(image.entry);
+            fresh.cpu = |registers|::create(image.entry);
             fresh.state.threads.slots[1].entry = image.entry;
             match seed.length != 0u64 {
                 true -> {
@@ -175,7 +197,7 @@ public machine register(
 ) -> u64
     reaches none {
     transition index < 32u32 {
-        true -> |r|::read(@console.cpu, index),
+        true -> |registers|::read(@console.cpu, index),
         false -> 0u64
     }
 }
@@ -183,7 +205,7 @@ public machine register(
 // Observe timer edges at this boundary even if an earlier budget split
 // did not already synchronize the board. Wait through an enabled INT0.
 machine poll_dma<'mem, 'io>(
-    cpu: @mutable |r|::Cpu,
+    cpu: @mutable |registers|::Cpu,
     board: @mutable |mem|::Board<'mem, 'io>,
     state: @mutable |kernel|::State,
     tick: u64
@@ -212,7 +234,7 @@ machine poll_dma<'mem, 'io>(
 }
 
 machine service_call<'mem, 'io>(
-    cpu: @mutable |r|::Cpu,
+    cpu: @mutable |registers|::Cpu,
     board: @mutable |mem|::Board<'mem, 'io>,
     state: @mutable |kernel|::State
 ) -> u32
@@ -254,7 +276,7 @@ machine grant_dma<'mem, 'io>(
 }
 
 machine execute<'mem, 'io>(
-    cpu: @mutable |r|::Cpu,
+    cpu: @mutable |registers|::Cpu,
     board: @mutable |mem|::Board<'mem, 'io>,
     report: @mutable RunReport,
     state: @mutable |kernel|::State,
@@ -445,13 +467,14 @@ machine run_mode<'mem, 'io>(
 ) -> RunReport
     reaches none {
     mutable detached: [u8; 1];
-    transition console.display.drawing.raster.capacity != 0u64 {
-        true -> {
+    transition {
+        console.paired_entry -> unavailable(@console.report),
+        console.display.drawing.raster.capacity != 0u64 -> {
             mutable refused: RunReport = console.report;
             refused.status = RunStatus::VramRequired;
             refused
         },
-        false -> run_memory(console, ram, budget, enabled, rom, iop, paired, @mutable detached[..0])
+        _ -> run_memory(console, ram, budget, enabled, rom, iop, paired, @mutable detached[..0])
     }
 }
 
@@ -466,14 +489,60 @@ public machine run_with_graphics<'mem>(
 ) -> RunReport
     reaches none {
     mutable detached: [u8; 1];
+    graphics(console, ram, vram, budget, enabled, "", @mutable detached[..0], false)
+}
+
+machine unavailable(
+    report: @RunReport
+) -> RunReport
+    reaches none {
+    mutable refused: RunReport = $report;
+    refused.status = RunStatus::IopUnavailable;
+    refused
+}
+
+// Supply the same ROM, EE RAM, IOP RAM and GS local memory from tick
+// zero on every slice. The EE still uses direct-entry kernel dispatch.
+public machine run_paired_graphics<'mem, 'io>(
+    console: @'mem mutable Ps2Console,
+    ram: @'mem mutable [u8],
+    vram: @mutable [u8],
+    rom: @'mem [u8],
+    iop: @'io mutable [u8],
+    budget: u64
+) -> RunReport
+    reaches none {
+    transition {
+        !console.io_processor.booted || console.io_processor.ee_tick != console.report.ticks -> unavailable(@console.report),
+        rom.length == 0u64 || rom.length > |address|::ROM_BYTES || iop.length == 0u64 || iop.length > |address|::IOP_BYTES -> unavailable(@console.report),
+        _ -> {
+            let result: RunReport = graphics(console, ram, vram, budget, true, rom, iop, true);
+            console.io_processor.ee_tick = result.ticks;
+            result
+        }
+    }
+}
+
+machine graphics<'mem, 'io>(
+    console: @'mem mutable Ps2Console,
+    ram: @'mem mutable [u8],
+    vram: @mutable [u8],
+    budget: u64,
+    enabled: bool8,
+    rom: @'mem [u8],
+    iop: @'io mutable [u8],
+    paired: bool8
+) -> RunReport
+    reaches none {
     let capacity: u64 = console.display.drawing.raster.capacity;
-    transition vram.length == 0u64 || vram.length > 4194304u64 || (vram.length & 8191u64) != 0u64 || (capacity != 0u64 && capacity != vram.length) {
-        true -> {
+    transition {
+        console.paired_entry != paired -> unavailable(@console.report),
+        vram.length == 0u64 || vram.length > 4194304u64 || (vram.length & 8191u64) != 0u64 || (capacity != 0u64 && capacity != vram.length) -> {
             mutable refused: RunReport = console.report;
             refused.status = RunStatus::VramRequired;
             refused
         },
-        false -> run_memory(console, ram, budget, enabled, "", @mutable detached[..0], false, vram)
+        _ -> run_memory(console, ram, budget, enabled, rom, iop, paired, vram)
     }
 }
 
@@ -504,7 +573,7 @@ public machine reset_ee(
 )
     reaches none {
     mutable fresh: Ps2Console;
-    fresh.cpu = |r|::reset();
+    fresh.cpu = |registers|::reset();
     fresh.io_processor = |io_processor|::reset();
     fresh.timers = |timers|::create();
     fresh.report.status = RunStatus::Budget;

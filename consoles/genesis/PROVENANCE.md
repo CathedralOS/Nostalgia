@@ -2,9 +2,13 @@
 
 Original Omega implementation in Nostalgia and Silicon. No emulator code, firmware or game payloads were imported. The tests use synthetic headers and short purpose-written machine instructions.
 
-* [Mega Drive cartridge fields](https://plutiedev.com/rom-header) inform [header parsing](../../media/cartridges/genesis_header.omg). The export title falls back to the domestic field. The 32-byte catalog title is a prefix. Region mask bits 0 through 3 indicate domestic 60, domestic 50, overseas 60 and overseas 50 Hz. A lone E selects Europe. An RA declaration with E0, F0 or F8 suggests persistent RAM. These hints do not instantiate hardware.
+* [Mega Drive cartridge fields](https://plutiedev.com/rom-header) inform [header parsing](../../media/cartridges/genesis_header.omg). The export title falls back to the domestic field. The 32-byte catalog title is a prefix. Region mask bits 0 through 3 indicate domestic 60, domestic 50, overseas 60 and overseas 50 Hz. A lone E selects Europe. An RA declaration with E0, F0 or F8 suggests persistent RAM. The [backup SRAM model](core/SRAM.md) validates the F8 subtype, address range and ROM separation before enabling a device.
 * [Memory map](https://plutiedev.com/memory-map) and [three-button protocol](https://plutiedev.com/controllers) describe register placement and active-low button multiplexing. The initial direction and data latches and mirrored word reads follow the behavior documented by [Genesis Plus GX I/O](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/io_ctrl.c#L294-L315) and its [68000 bus implementation](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L487-L494). This is emulator evidence. No hardware capture was used.
 * [Silicon MC68000 verification](https://github.com/CathedralOS/Silicon/blob/f43737e6f2f841e691bf3d28c947fdecad8ca21c/processors/m68k/README.md) lists the instruction subset and independent vector comparisons.
+
+## Cartridge memory mode
+
+[Sega Technical Overview, page 76](https://www.backoldgaming.com/data/medias/files/documents/Genesis_Technical_Overview.pdf#page=76) defines a write-only memory mode selector at `$A11000`. Only D8 counts. Zero selects production ROM, while one requests refresh for a DRAM development cartridge. The [M68000 user manual, figures 5-6 and 5-7](https://www.nxp.com/docs/en/reference-manual/MC68000UM.pdf#page=51) places the even byte on D15–D8. That maps bit 0 of the even byte to D8. The [fixed-ROM board](core/memory.omg) already exposes the sole supported mapping, so selecting it changes no stored state. Rejection of the other lane and unsupported modes is an emulator boundary.
 
 ## Sound bus
 

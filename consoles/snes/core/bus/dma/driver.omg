@@ -1,0 +1,190 @@
+use chips/sdd1/driver.omg as sdd1;
+use chips/sa1/arbitration.omg;
+use board.omg;
+use bus/memory.omg;
+use clock/timing.omg;
+
+// DMA and HDMA share eight 16-byte register banks. Only a channel index
+// can select a bank. A channel mask is a different value.
+public domain u64::DmaChannel requires self < 8u64;
+
+public machine register_base(channel: u64 in DmaChannel) -> u64
+    reaches none
+{
+    (channel as - DmaChannel) <<% 4u64
+}
+
+public machine channel_mask(channel: u64 in DmaChannel) -> u64
+    reaches none
+{
+    1u64 <<% (channel as - DmaChannel)
+}
+
+machine first_channel(mask: u64) -> u64 in DmaChannel
+    reaches none
+{
+    let selected: u64 = match {
+        (mask & 1u64) != 0u64 -> 0u64,
+        (mask & 2u64) != 0u64 -> 1u64,
+        (mask & 4u64) != 0u64 -> 2u64,
+        (mask & 8u64) != 0u64 -> 3u64,
+        (mask & 16u64) != 0u64 -> 4u64,
+        (mask & 32u64) != 0u64 -> 5u64,
+        (mask & 64u64) != 0u64 -> 6u64,
+        _ -> 7u64
+    };
+    selected as + DmaChannel
+}
+
+machine offset(
+    mode: u64,
+    byte_index: u64
+) -> u64
+    reaches none
+{
+    let matched_value: u64 = match mode & 7u64 {
+        1u64 -> byte_index & 1u64,
+        3u64 -> (byte_index >> 1u64) & 1u64,
+        4u64 -> byte_index & 3u64,
+        5u64 -> byte_index & 1u64,
+        7u64 -> (byte_index >> 1u64) & 1u64,
+        _ -> 0u64
+    };
+    matched_value
+}
+
+public machine transfer<'a>(
+    board: @mutable |board|::Board<'a>,
+    mode: u64,
+    bank: u64,
+    addr: u64,
+    port: u64,
+    byte_index: u64,
+    lane: u64,
+    last: bool8
+) -> u64
+    reaches none
+{
+    let bus_address: u64 = bank | addr;
+    match board.s.sa1.present {
+        true -> {
+            board.s.sa1.host_device = |arbitration|::device(bus_address, true);
+        },
+        false -> {}
+    };
+    let reg: u64 = 0x2100u64 | ((port +% offset(mode, byte_index)) & 255u64);
+    let invalid: bool8 = (bus_address & 0x400000u64) == 0u64 && ((bus_address & 0xff00u64) == 0x2100u64 || (bus_address & 0xfff0u64) == 0x4200u64 || (bus_address & 0xff80u64) == 0x4300u64);
+    |timing|::advance(@mutable board.s, 4u64);
+    match (mode & 128u64) != 0u64 {
+        true -> {
+            let port_value: u64 = |memory|::read(board, reg);
+            |timing|::advance(@mutable board.s, 4u64);
+            match !invalid {
+                true -> |memory|::write(board, bus_address, port_value),
+                false -> {}
+            };
+        },
+        false -> {
+            let memory_value: u64 = match {
+                invalid -> 0u64,
+                board.s.sdd1.present && bus_address >= 0xc00000u64 && (mode & 8u64) != 0u64 && (lane & board.s.sdd1.enabled & board.s.sdd1.armed) != 0u64 ->
+                    |sdd1|::dma(board, bus_address, lane, byte_index, last),
+                _ -> |memory|::read(board, bus_address)
+            };
+            |timing|::advance(@mutable board.s, 4u64);
+            |memory|::write(board, reg, memory_value);
+        }
+    };
+    let next: u64 = match {
+        (mode & 8u64) != 0u64 -> addr,
+        (mode & 16u64) != 0u64 -> (addr -% 1u64) & 65535u64,
+        _ -> (addr +% 1u64) & 65535u64
+    };
+    next
+}
+
+public machine get(
+    board_state: @|board|::State,
+    base: u64
+) -> u64
+    reaches none
+{
+    (board_state.dma[base & 127u64] as u64) | ((board_state.dma[(base +% 1u64) & 127u64] as u64) <<% 8u64)
+}
+
+public machine put(
+    board_state: @mutable |board|::State,
+    base: u64,
+    value: u64
+)
+    reaches none
+{
+    board_state.dma[base & 127u64] = (value & 255u64) as u8;
+    board_state.dma[(base +% 1u64) & 127u64] = ((value >> 8u64) & 255u64) as u8;
+}
+
+// One CPU bus cycle follows the trigger. The next CPU cycle after
+// the transfer sets the phase for resumption. A zero remainder costs
+// a whole cycle. See https://wiki.superfamicom.org/timing#dma
+public machine cpu_cycle(
+    board_state: @mutable |board|::State,
+    duration: u64
+)
+    reaches none
+{
+    board_state.dma_pending = false;
+    match board_state.dma_active && duration != 0u64 {
+        true -> {
+            let ticks: u64 = duration -% ((board_state.clock -% board_state.dma_pause) % duration);
+            board_state.dma_active = false;
+            board_state.sa1.host_device = 0u64;
+            |timing|::advance(board_state, ticks);
+        },
+        false -> {}
+    };
+}
+
+// A general DMA request owns the bus until the last channel finishes.
+// Yield between bytes so HDMA, frame boundaries and snapshots can intervene.
+public machine step<'a>(
+    board: @mutable |board|::Board<'a>
+)
+    reaches none
+{
+    let mask: u64 = board.s.mdma;
+    match !board.s.dma_active {
+        true -> {
+            board.s.dma_active = true;
+            board.s.dma_pause = board.s.clock;
+            board.s.sa1.host_device = 0u64;
+            let setup: u64 = 16u64 -% (board.s.clock & 7u64);
+            |timing|::advance(@mutable board.s, setup);
+        },
+        false -> {}
+    };
+    let channel: u64 in DmaChannel = first_channel(mask);
+    let base: u64 = register_base(channel);
+    let channel_bit: u64 = channel_mask(channel);
+    let mode: u64 = board.s.dma[base & 127u64] as u64;
+    let port: u64 = board.s.dma[(base | 1u64) & 127u64] as u64;
+    let addr: u64 = get(@board.s, base | 2u64);
+    let bank: u64 = (board.s.dma[(base | 4u64) & 127u64] as u64) <<% 16u64;
+    let count: u64 = (get(@board.s, base | 5u64) -% 1u64) & 65535u64;
+    let index: u64 = board.s.dma_index;
+    match index == 0u64 {
+        true -> |timing|::advance(@mutable board.s, 8u64),
+        false -> {}
+    };
+    let next: u64 = transfer(board, mode, bank, addr, port, index, channel_bit, count == 0u64);
+    put(@mutable board.s, base | 2u64, next);
+    put(@mutable board.s, base | 5u64, count);
+    match count == 0u64 {
+        true -> {
+            board.s.dma_index = 0u64;
+            board.s.mdma = mask ^ channel_bit;
+        },
+        false -> {
+            board.s.dma_index = index +% 1u64;
+        }
+    };
+}
