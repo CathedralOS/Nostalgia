@@ -49,9 +49,11 @@ The Dreamcast [ARM7DI sound CPU](../../consoles/dreamcast/README.md#aica-sound-c
 
 When a DSP program runs, the report shows the number of completed [AICA effect samples](../../consoles/dreamcast/README.md#aica-dsp-execution). On a DSP stop the probe reports the slot and, for missing wave RAM, the byte offset. These counters describe arithmetic execution only. The board still lacks active channel synthesis and final audio mixing.
 
-Use `--gdrom-g2apro-zero` to add [assumed zero reads of SB_G2APRO](../../consoles/dreamcast/README.md#optional-g2-protection-register-reads) to the revision-byte profile. The `-noarm` and `-pad` variants share this assumption. The remaining profiles reject reads of this write-only register.
+Use `--gdrom-g2apro-zero` to add [assumed zero reads of SB_G2APRO](../../consoles/dreamcast/README.md#optional-g2-protection-register-reads) to the revision-byte profile. The `-noarm`, `-pad` and `-pad-extended` variants share this assumption. The remaining profiles reject reads of this write-only register.
 
 Use `--gdrom-g2apro-zero-pad` to add [diagnostic AICA write capture](../../consoles/dreamcast/README.md#aica-ring-setup-and-diagnostic-writes). It records writes to the two DSP padding ranges and both EXTS slots without exposing readback. The report includes total and nonzero captured writes, the last captured offset and the raw ring control. This profile can pass unsupported writes. Report the profile with any resulting trace and compare against `--gdrom-g2apro-zero` at the same budget.
+
+The experimental `--gdrom-g2apro-zero-pad-extended` profile also records writes to the undocumented AICA slot at `0x45C8`. The trailing write count is a subset of the total. Captured data never reaches the guest or audio pipeline. Compare against `--gdrom-g2apro-zero-pad` at the same budget to identify progress that depends on this assumption.
 
 ```powershell
 ./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 135000000 --gdrom-revisions
