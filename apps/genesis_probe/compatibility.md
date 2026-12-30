@@ -1358,6 +1358,68 @@ transfers per run, first at `$8000`. The two-thread fleet matched
 serial execution for Super Skidmarks and Micro Machines. The four
 6000-field anchors retained their pictures and sound counters.
 
+## Phantasy Star IV layout check
+
+The November 7 beta stopped on `$C80B` at `$4229E` after 65,881
+instructions on both 1800-field tapes. The unmodified file still
+counts as an unsupported instruction. A local comparison reproduced
+every byte of the US retail image by permuting this file alone.
+The two raw payloads remain distinct in the inventory.
+
+To reproduce the comparison, split each 1 MiB region into 64 blocks
+of 16 KiB. Number the blocks from zero. Within a block, a lane holds
+the 8192 bytes at either even or odd offsets. Keep both lanes of
+block zero. In a separate comparison buffer, place the remaining
+lanes in this order, starting at block one and filling even then
+odd in each destination block.
+
+1. Take the odd lanes of source blocks 1 through 63 in order.
+2. Take the even lanes of source blocks 1 through 63 in order.
+
+Repeat independently for each region. Of 1,176 distinct whole-MiB
+payloads, 36 shared a size and first block with another payload.
+Only this rearrangement of the November 7 file matched a different
+payload byte for byte. The sample differs from retail at 15 bytes,
+all at `$1C8–$1D6`. Keep this comparison outside the loader. A
+matching header alone is insufficient to infer the layout.
+
+### Sample and retail controller checks
+
+Use export NTSC, 288,000,000 instructions and P2 released. On P1
+press Start for six fields every 90 from 300 through 1020. At 1800
+the opening dialogue was still on a black background. With Right
+from 1350 and B when `field % 37 < 6`, the party appeared indoors.
+
+Keep the latter sequence through 2999. Releasing all buttons at
+3000 left the party in dialogue outside a building at 4200.
+Instead hold Down on 3000–3299, then Right on 3300–4199, adding C
+when `field % 37 < 6` throughout both intervals. At 4200 the party
+was in dialogue on the world map.
+
+From the world map branch, pulse C when `field % 24 < 6` from
+4200 through 5599. Then release all buttons or hold Left, Right or
+Down. All four pictures at 6200 showed the same opening narration.
+
+For longer checks, continue the C pulses through 8999 and add Start
+at fields 4750–8499 when `80 <= field % 180 < 86`. At 9000 either
+release all buttons or hold Down. Both pictures at 9600 showed the
+same interaction text inside a room.
+
+To dismiss that text, press B when `field % 30 < 6` on 9000–9199.
+Compare three branches at 9800.
+
+* Released input kept the player between the tables.
+* Down through 9309 and then Left moved the player to the west wall.
+* Left through 9249 and then Down moved the player to the south wall.
+
+From the second branch, switch to Up at 9800, Left at 10000, Down
+at 10200 and Right at 10300. At 11000 the player stood in an adjoining
+room with bookshelves. The sample and retail versions gave identical
+pictures and execution reports on all 14 tapes. All runs of 4200
+fields or more had FM, DAC and PSG activity with zero unmapped
+Z80 transfers. Combat, saving, audio fidelity and
+longer play remain unverified.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
@@ -1371,4 +1433,5 @@ The retail release completes the same replay.
 
 Of 11 NTSC files stopping early, one is firmware and three are provisionally
 classified as utilities or peripheral software. The other seven include
-four betas. All images loaded, including duplicates and firmware.
+four beta labels, one with the [layout match](#phantasy-star-iv-layout-check)
+above. All images loaded, including duplicates and firmware.
