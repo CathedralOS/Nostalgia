@@ -1,13 +1,17 @@
 # Genesis in-process fleet check
 
-From the Nostalgia root, with Silicon beside it, build and run the native executable. This target has no registered interpreter comparisons. Its checks run at process entry and failures return a nonzero exit status.
+From the Nostalgia root, with Silicon beside it, build and run the native executable. The build compares thread parsing and ticket accounting on the interpreter and native backend. The fleet runs at process entry and failures return a nonzero exit status.
 
 ```powershell
 omega build --offline --compare-tests --build-dir build/genesis-fleet tests/genesis_fleet/build.omg
 & build/genesis-fleet/omega-program.exe
 ```
 
-[The driver](main.omg) runs three NTSC fields in each configuration. It records 128 single-threaded headless boards, then uses a coordinator and a persistent worker for 128 headless boards and 32 boards with offscreen output. With no arguments each run powers on during field zero. All slots finish one field before any advance to the next. The ticket counts show the actual work split, which can vary between runs.
+[The driver](main.omg) runs three NTSC fields in each configuration. It records 128 single-threaded headless boards, then uses the selected thread count for 128 headless boards and 32 boards with offscreen output. Without cartridge arguments each run powers on during field zero. All slots finish one field before any advance to the next.
+
+Use an optional leading `--threads N` in any mode. The default is 2. Choose 1 through 4 total threads, including the coordinator. For example, `& build/genesis-fleet/omega-program.exe --threads 1` uses the coordinator alone and still compares against the original serial run. Other counts add persistent workers. A failed worker start or invalid count fails the run.
+
+The `tickets` field lists completed boards per thread, separated by slashes, with the coordinator last. The split can vary and a thread can receive zero tickets. The counts must add up to the number of boards for that field.
 
 [The synthetic guest](scene.omg) shares one immutable 384-byte program across slots. It loads a palette by DMA, polls both controllers, stores their values in work RAM and selects the backdrop from the first controller. Inputs vary by slot and field. At each barrier the host checks the two RAM bytes, backdrop, row count, field count and clock phases. The 480 parallel results per invocation also match the corresponding serial observations of CPU registers, retirement, clocks, video interrupt state and PSG shift register. This samples specific state, without comparing every byte.
 
@@ -41,7 +45,7 @@ The headerless branch file contains 128 consecutive recordings, each the same nu
 
 For a short [Columns replay](../../apps/genesis_probe/README.md#checking-player-control), end the common recording at field 1177 with the four documented Start presses. An eight-field branch file is 2,048 bytes. Leave slot zero released. Try P1 Left (04 hex), Right (08) or B (10) in fields 0 through 4 of other slots. Leave all remaining bytes zero. The shared checkpoint ends after field 1169 and branch field 0 is cartridge field 1170. Results depend on the game and revision.
 
-[The branch runner](diverge.omg) replays 128 headless boards, then restarts the first 32 slots from the same checkpoint with offscreen rendering. Each dispatch uses the same coordinator and worker as the original parallel runs. Before starting another field the coordinator steps each corresponding serial board from its own previous state and checks the MC68000 registers, clocks, retirement, both controller masks, work RAM, VRAM, video interrupt state and PSG shift register. Rendered rows must also match their individual serial reference in status, width and every active color. Serial replay and validation are outside [the timed dispatch](dispatch.omg).
+[The branch runner](diverge.omg) replays 128 headless boards, then restarts the first 32 slots from the same checkpoint with offscreen rendering. Both passes reuse the selected pool. Before starting another field the coordinator steps each corresponding serial board from its own previous state and checks the MC68000 registers, clocks, retirement, both controller masks, work RAM, VRAM, video interrupt state and PSG shift register. Rendered rows must also match their individual serial reference in status, width and every active color. Serial replay and validation are outside [the timed dispatch](dispatch.omg).
 
 `ram_diff` counts slots whose work RAM differs from slot zero. `picture_diff` counts rendered slots whose visible rows differ from slot zero. Multiple slots can share the same outcome. Zero is valid when inputs have no effect. A serial mismatch, incomplete field or invalid recording returns a nonzero exit. Comparisons cover selected device state and cannot establish hardware accuracy.
 
