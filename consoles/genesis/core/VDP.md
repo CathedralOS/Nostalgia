@@ -78,12 +78,49 @@ commit immediately, so FIFO empty stays set. FIFO stalls, live sprite flags
 and open bus on the upper status bits remain unmodeled.
 
 Unsupported accesses surface as bus faults for the caller to diagnose.
-Examples include instruction fetches, HV counters, Mode 4
+Examples include instruction fetches, latched HV reads, Mode 4
 data, register numbers above 10 before Mode 5, register numbers above 23,
 128 KiB mode, interlace, VRAM copy, unimplemented transfer codes,
 direction mismatches except for the code `$00` write above, and reads
 from VSRAM slots above 39. These stops mark emulator limits. They do
 not assert that physical hardware raises an exception.
+
+## Free-running HV counter
+
+The [counter port](counters.omg) is read-only at `$C00008` with word
+mirrors at `$C0000A`, `$C0000C` and `$C0000E`. V is the upper byte
+(even addresses) and H is the lower byte (odd addresses). Reading leaves
+a pending command, the data address and the FIFO history untouched.
+See [Sega Technical Overview, page 35](https://www.backoldgaming.com/data/medias/files/documents/Genesis_Technical_Overview.pdf#page=35)
+and [Charles MacDonald’s VDP notes, port map and section 5](https://www.neperos.com/article/picoxo1fc33c8979).
+
+The phase origin is the HINT edge where V increments. The H32 counter
+starts at `$85` and advances every 20 master clocks. It jumps from
+`$93` to `$E9` at tick 300 and wraps at 760. H40 starts at `$A5`,
+jumps from `$B6` to `$E4` at 280 and wraps at 780. Each side of that
+jump lasts eight ticks. Other H40 counts normally last 16 ticks.
+External clock stretching adds 60 ticks across `$E6–$F7`.
+[Nemesis’s hardware measurements](https://gendev.spritesmind.net/forum/viewtopic.php?t=768)
+give the sequences and half-count transitions. [Kabuto’s notes](https://www.plutiedev.com/mirror/kabuto-hardware-notes)
+describe the H40 clock change. Exact edge placement follows the
+[Genesis Plus GX timing tables](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/hvc.h#L139-L640).
+The [tests](../tests/vdp.omg) fold the 3,420 consecutive H bytes for each
+width, starting at zero and multiplying by 257 before adding each byte
+modulo 2^64. The expected folds were computed independently from those tables.
+
+| Mode | V byte across a frame | First line after jump |
+| --- | --- | ---: |
+| NTSC 224 | 00–EA, E5–FF | 235 |
+| PAL 224 | 00–FF, 00–02, CA–FF | 259 |
+| PAL 240 | 00–FF, 00–0A, D2–FF | 267 |
+
+These [vertical sequences](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/hvc.h#L55-L123)
+include blanking, where the byte alone cannot identify a unique line.
+The model samples the current mode and phase at instruction boundaries.
+It cannot reproduce changes within a bus transfer or the delay between
+two halves of a long read. It rejects Mode 4, NTSC 30-row mode, interlace,
+nonstandard clock combinations and M3 latch mode. There is no external
+HL trigger in this board.
 
 ## Interrupts
 
