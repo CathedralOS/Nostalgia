@@ -33,7 +33,7 @@ The scalar `step` and `run` paths advance every device after each instruction, i
 
 * [VDP](core/vdp.omg) runs any active VRAM fill first. An advance ending strictly inside its starting line cannot wrap or clock the horizontal counter. The first blank line always uses the full scheduler because VINT can rise partway through it. [Interrupt tests](tests/interrupts.omg) compare phase, counter and pending lines with the scheduler directly.
 * [YM2612](core/ym2612.omg) always counts down busy time. Before the next 1,008-tick prescaler edge, both timers and the DAC hold their state. [Timer tests](tests/ym2612.omg) check busy expiry between edges, the common 16,128-tick wrap and split advances.
-* [PSG](core/psg.omg) can cross at most one divider edge in less than 240 master ticks. [Sound tests](tests/psg.omg) compare short advances with one longer call across tone and noise transitions.
+* [PSG](core/psg.omg) counts tone toggles between writes. Each channel finishes its current interval before using a new reload. The noise register shifts on fixed divider boundaries or rising tone 2 edges, including when muted. [Sound tests](tests/psg.omg) compare all PSG fields against short advances that cross at most one divider edge.
 
 ### Fixed-work measurements
 
