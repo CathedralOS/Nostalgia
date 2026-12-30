@@ -1,4 +1,4 @@
-"""Inventory original Xbox archives and verify XISO preload with the native probe."""
+"""Inventory Xbox archives, verify XISO preload and optionally run a firmware reset."""
 import argparse
 import hashlib
 import json
@@ -7,8 +7,11 @@ from pathlib import Path, PureWindowsPath
 import re
 import subprocess
 import tempfile
+import zlib
 
 import py7zr
+
+import firmware
 
 
 ARCHIVE_ERRORS = (OSError, ValueError, EOFError, lzma.LZMAError, py7zr.exceptions.ArchiveError)
@@ -92,10 +95,46 @@ def preload(probe, paths, disc):
                     diagnostic=(run.stdout + run.stderr).strip()[:1024])
         return
     disc.update(milestone="XBE preloaded", preload=dict(zip(FIELDS, map(int, summary.groups()))),
-                blocker="disc boot not yet connected to the firmware probe")
+                blocker="firmware run pending")
 
 
-def check(path, row, probe, scratch):
+def matching_files(path, members):
+    # A split disc is usable only when every part matches the archive.
+    for name, member in members.items():
+        image = path.parent / name
+        if (image.is_symlink() or not image.is_file() or member["crc32"] is None or
+                image.stat().st_size != member["bytes"]):
+            return False
+        before = image.stat().st_mtime_ns
+        checksum = 0
+        with image.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(4 << 20), b""):
+                checksum = zlib.crc32(chunk, checksum)
+        if checksum != member["crc32"] or before != image.stat().st_mtime_ns:
+            return False
+    return True
+
+
+def run_discs(row, directory, probe, boot):
+    for disc in row["discs"]:
+        paths = [directory / name for name in disc["images"]]
+        preload(probe, paths, disc)
+        if boot and "preload" in disc:
+            firmware.attempt(probe, paths, disc, boot)
+    row["status"] = "checked"
+
+
+def check(path, row, probe, scratch, boot=None, loose=False):
+    use_loose = False
+    if loose:
+        try:
+            use_loose = matching_files(path, row["members"])
+        except OSError:
+            pass  # A missing or busy loose part falls back to the source archive.
+    if use_loose:
+        row["source"] = "matching loose images"
+        run_discs(row, path.parent, probe, boot)
+        return
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
         with py7zr.SevenZipFile(path) as archive:
             members, _ = describe(archive)
@@ -105,10 +144,7 @@ def check(path, row, probe, scratch):
         for name, member in row["members"].items():
             if (Path(directory) / name).stat().st_size != member["bytes"]:
                 raise ValueError("extracted length mismatch")
-        for disc in row["discs"]:
-            paths = [Path(directory) / name for name in disc["images"]]
-            preload(probe, paths, disc)
-    row["status"] = "checked"
+        run_discs(row, Path(directory), probe, boot)
 
 
 def save(path, report):
@@ -119,6 +155,8 @@ def save(path, report):
 
 
 def restore(report, previous):
+    if previous.get("firmware_run") or report.get("firmware_run"):
+        return
     if any(report[key] != previous.get(key) for key in ("library", "probe_sha256")):
         return
     checked = {row["archive"]: row for row in previous["archives"] if row["status"] == "checked"}
@@ -138,7 +176,20 @@ def main():
     parser.add_argument("--resume", action="store_true",
                         help="reuse checked rows with matching probe, sizes and member CRCs")
     parser.add_argument("--archive", help="only preload this archive, keeping the full inventory")
+    parser.add_argument("--boot", nargs=4, type=Path, metavar=("FLASH", "MCPX", "EEPROM", "HDD"),
+                        help="boot firmware with the disc mounted after successful preload")
+    parser.add_argument("--steps", type=int, default=40_000_000)
+    parser.add_argument("--expanded", action="store_true", help="use the 128 MiB reset profile")
+    parser.add_argument("--loose", action="store_true",
+                        help="reuse adjacent ISO files after length and CRC checks")
     args = parser.parse_args()
+    if args.boot and args.resume:
+        parser.error("firmware observations require a fresh report")
+    if not 1 <= args.steps <= 100_000_000:
+        parser.error("steps must be between 1 and 100000000")
+    boot = firmware.Boot(*args.boot, steps=args.steps, expanded=args.expanded) if args.boot else None
+    if args.boot and any(not path.is_file() for path in args.boot):
+        parser.error("expected four readable firmware input files")
     library = args.library.resolve(strict=True)
     probe = args.probe.resolve(strict=True)
     output = args.output.resolve()
@@ -155,15 +206,20 @@ def main():
     rows = [inventory(path) for path in paths]
     report = dict(probe=str(probe), probe_sha256=hashlib.sha256(probe.read_bytes()).hexdigest(),
                   library=str(library), archives=rows)
+    if boot:
+        report["firmware_run"] = dict(steps=boot.steps, ram_mib=128 if boot.expanded else 64)
     if args.resume and output.is_file():
-        restore(report, json.loads(output.read_text(encoding="utf8")))
+        previous = json.loads(output.read_text(encoding="utf8"))
+        if previous.get("firmware_run"):
+            parser.error("choose a separate preload report to preserve firmware results")
+        restore(report, previous)
     save(output, report)
     for path, row in zip(paths, rows):
         if row["status"] != "listed" or (args.archive and path.name != args.archive):
             continue
         print("Checking", path.name, flush=True)
         try:
-            check(path, row, probe, output.parent)
+            check(path, row, probe, output.parent, boot, args.loose)
         except ARCHIVE_ERRORS as error:
             row.update(status="unavailable", blocker=str(error) or type(error).__name__)
         save(output, report)
