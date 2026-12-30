@@ -27,6 +27,27 @@ Each `step` checks the [video interrupt lines](core/VDP.md#interrupts) against t
 
 The [Mode 5 video ports](core/VDP.md) support register and video memory transfers, memory DMA, clocked VRAM fills and approximate beam status. The [background renderer](core/PLANES.md) reads a VDP snapshot and returns one row of plane A, plane B and window pixels with palette and priority information. The [sprite renderer](core/SPRITES.md) composes the linked sprite list over that row and reports per-line limits and collisions. VRAM copy, Z80 execution and FM synthesis remain unimplemented. [Short controller replays](../../apps/genesis_probe/README.md#checking-player-control) demonstrated movement and scoring in Columns and movement in Altered Beast. The [in-process fleet check](../../tests/genesis_fleet/README.md) measures synthetic offscreen and headless work. Sustained real-time throughput remains open.
 
+## Short clock advances
+
+The board advances every device after each instruction, interrupt entry and DMA stall. Three common cases use the same clocks with less arithmetic.
+
+* [VDP](core/vdp.omg) runs any active VRAM fill first. An advance ending strictly inside its starting line cannot wrap or clock the horizontal counter. The first blank line always uses the full scheduler because VINT can rise partway through it. [Interrupt tests](tests/interrupts.omg) compare phase, counter and pending lines with the scheduler directly.
+* [YM2612](core/ym2612.omg) always counts down busy time. Before the next 1,008-tick prescaler edge, both timers and the DAC hold their state. [Timer tests](tests/ym2612.omg) check busy expiry between edges, the common 16,128-tick wrap and split advances.
+* [PSG](core/psg.omg) can cross at most one divider edge in less than 240 master ticks. [Sound tests](tests/psg.omg) compare short advances with one longer call across tone and noise transitions.
+
+### Fixed-work measurements
+
+The Windows x86-64 probe ran one worker pinned to logical CPU 6 on a shared host. Each game used eight paired runs of the baseline (`7535038`) and the three clock changes, four pairs in each order. Times cover the whole process, including ZIP loading. The probe ran headless through the previous field and rendered just the target.
+
+| USA/Europe game | Field | Mean CPU ms before / after | Median elapsed ms before / after |
+| --- | ---: | ---: | ---: |
+| Columns | 1200 | 789.06 / 701.17 | 838.89 / 735.05 |
+| Altered Beast | 1140 | 746.09 / 652.34 | 787.43 / 717.42 |
+
+Use `--frame FIELD game.zip new.ppm --tape input.bin` with the [probe tape format](../../apps/genesis_probe/README.md#replay-two-controllers). Hold P1 Start on fields 430–437 in both games. For Columns, also hold Start on 540–547, 650–657 and 760–767, then Left on 1170–1175. For Altered Beast, hold Right on 1110–1122. All ranges include both endpoints. Release all other buttons.
+
+Mean CPU time fell 11.1% and 12.6%, respectively. Final images and retired instruction counts matched. Separate diagnostic runs also matched CPU clocks, RAM and VRAM fingerprints, interrupt requests and selected sound state. These runs do not measure concurrent throughput, sustained rendering or full audio accuracy.
+
 ## Frame stepping
 
 Call [raster.run](raster.omg) with a board, its cartridge, an output slice and an instruction limit. Execution stops at the first frame wrap, CPU stop or exhausted budget. Check both `stop.status` and `wrapped`. A successful partial call can resume with the same board and output. The phase overshoot is retained. There is no host clock or sleep.
