@@ -1723,8 +1723,9 @@ showed play while their released controls showed introductions.
 
 Dune showed black at 2700 with movement on both builds. At 4200 the
 cursor, credits and map appeared over a mostly black area. Check
-terrain rendering. The Demolition Man beta stayed solid red and silent
-at 4200 despite a matching header checksum. Sonic Jam 6 and the four
+terrain rendering. The [Demolition Man beta](#revision-one-replays)
+stayed solid red and silent at 4200 despite a matching header
+checksum. Sonic Jam 6 and the four
 Sonic Classic Collection images remained single-color and silent on
 both 2700-field tapes. See the [collection follow-up](#jenesisds-collection-replays).
 
@@ -1766,6 +1767,50 @@ four black, silent captures at 2700. All 1,703 native first-million
 reports matched the FIFO build, with 1,694 reaching the limit
 (1,650 of 1,659 distinct payloads). The four retail anchor pictures
 and sound counters matched at 6000.
+
+## Revision one replays
+
+The Demolition Man USA/Europe beta reads `$A10001` at `$19A044`,
+masks the low two bits and indexes a table containing `JUxE`.
+Revision zero selects J. Its header lists only U. A failed match
+sets the red palette and loops at `$19A090`, waiting for the video
+counter each field. This still reaches the instruction limit.
+[Revision one](../../consoles/genesis/PROVENANCE.md#revision-one-io)
+selects U with the same export NTSC region and input image.
+
+Use `--rev1`, export NTSC, P2 released and 288,000,000 instructions.
+Both beta and retail showed a dark four-color picture at 1800 and
+3600 with the standard Start pulses. Instead leave P1 released until
+the title animation at 2100. Press Start at 2250–2255 and 2430–2435.
+
+* Keep P1 released after Start. The player remained at the opening
+  position at 4200.
+* Hold Right from 2700 with B whenever the one-based field modulo
+  37 is below six. At 3450 the player was airborne between rooftops.
+  At 4200 the view had scrolled to a health pickup.
+* On a third run switch Right to Left at 3720 and continue the same
+  B pulses. At 4200 the player was back at the previous building.
+
+The beta and retail pictures matched byte for byte on each of those
+comparisons. All three branches had active FM, DAC and PSG samples
+and zero unmapped Z80 accesses. On revision zero retail kept its
+movement picture at 4200 and the beta still showed silent red.
+Later levels and audio fidelity remain unverified.
+
+Revision zero remains the default. Its 1,703 first-million reports
+matched the previous build, as did the four retail anchor pictures
+and sound counters at 6000. Revision one reached the limit for 1,657
+files (1,614 distinct payloads). The nine default stops persisted.
+Another 37 files accessed locked video ports, with 34 writes and
+two reads at `$C00004` and one read at `$C00008`. These are results
+from direct cartridge reset without boot firmware. Do not infer
+physical console compatibility from the extra stops.
+
+With the same 6000-field anchor tapes on revision one, Sonic, Ristar
+and Gunstar Heroes kept their pictures. Shinobi III was in the cave
+on both revisions with two lives, scoring 4700 on revision one and
+4900 on revision zero. All four had active FM, DAC and PSG with zero
+unmapped Z80 accesses. The cause of the Shinobi III divergence is open.
 
 ## Remaining groups
 

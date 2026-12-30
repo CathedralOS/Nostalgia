@@ -6,6 +6,25 @@ Original Omega implementation in Nostalgia and Silicon. No emulator code, firmwa
 * [Memory map](https://plutiedev.com/memory-map) and [three-button protocol](https://plutiedev.com/controllers) describe register placement and active-low button multiplexing. The initial direction and data latches and mirrored word reads follow the behavior documented by [Genesis Plus GX I/O](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/io_ctrl.c#L294-L315) and its [68000 bus implementation](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L487-L494). This is emulator evidence. No hardware capture was used.
 * [Silicon MC68000 verification](https://github.com/CathedralOS/Silicon/blob/f43737e6f2f841e691bf3d28c947fdecad8ca21c/processors/m68k/README.md) lists the instruction subset and independent vector comparisons.
 
+## Revision one I/O
+
+The [Genesis Software Manual](https://nemesis.hacking-cult.org/MegaDrive/Documentation/GenesisSoftwareManual.pdf#page=79)
+assigns the low nibble of `$A10001` to hardware version. The
+[probe](../../apps/genesis_probe/README.md) selects revision zero by
+default. With `--rev1`, the [I/O device](core/ports.omg) reports one
+independently of the territory and video pins.
+
+The revision-one option models the [TMSS word register](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L1294-L1302)
+and [VDP enable comparison](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/genesis.c#L391-L423).
+The two words on the `$A140xx` page use address bit 1. Byte writes
+have no effect and reads sample the floating bus. A matching pair
+enables video ports and a later mismatch disables them again.
+The [bus](core/memory.omg) reports a blocked 68000 access as a
+fault. The [Z80 bank](core/audio/sound.omg) counts a blocked PSG
+write as unmapped. Neither models an indefinite hardware lockup.
+Cartridge execution starts directly at reset. System ROM execution
+and the `$A14101` bank switch remain unimplemented.
+
 ## Cartridge memory mode
 
 [Sega Technical Overview, page 76](https://www.backoldgaming.com/data/medias/files/documents/Genesis_Technical_Overview.pdf#page=76) defines a write-only memory mode selector at `$A11000`. Only D8 counts. Zero selects production ROM, while one requests refresh for a DRAM development cartridge. The [M68000 user manual, figures 5-6 and 5-7](https://www.nxp.com/docs/en/reference-manual/MC68000UM.pdf#page=51) places the even byte on D15–D8. That maps bit 0 of the even byte to D8. The [fixed-ROM board](core/memory.omg) already exposes the sole supported mapping, so selecting it changes no stored state. Rejection of the other lane and unsupported modes is an emulator boundary.
