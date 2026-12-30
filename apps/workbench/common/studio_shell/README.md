@@ -15,6 +15,7 @@ Shared two-mode (`Console Hero` <-> `Hardware Workbench`) UI shell built directl
   - [tool_dock.omg](chrome/tool_dock.omg) — Bottom 3D dock (`Pause`, `Step`, `Power`, `Cutaway`, fixed-label `Explode`, `X-Ray`, live-swatch `Shell` trigger, `Screen` trigger), sliders tray, and camera presets.
 - `panels/`
   - [outliner_rail.omg](panels/outliner_rail.omg) — Collapsible spring-animated right rail with live case-insensitive Outliner search (`Gui/core/text_input`), snapped row list, hardware probe table, and contextual actions.
+  - [isolation_eye.omg](panels/isolation_eye.omg) draws the isolation control beside each component in the 3D view.
   - [pickers.omg](panels/pickers.omg) — Anchored frosted-glass **Shell Finish** swatch picker and **Display Profile** picker popovers (`Gui/core/layout::place_overlay`).
   - [input_hud.omg](panels/input_hud.omg) shows live keyboard and gamepad input. [remap.omg](../../../../host/input/remap.omg) owns the bindings.
 - `modals/`
