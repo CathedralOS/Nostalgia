@@ -67,6 +67,16 @@ def main():
         args.require_links = True
         check(False)
         check(True)
+        # Different layouts must write through before the target loads.
+        # With X=1, $ff,X aliases $00. The target reads it as a plain
+        # zero-page operand and writes a different cell.
+        code = bytes.fromhex("78 a9 18 8d 01 20 a2 01 4c 0d 80 ea ea "
+                             "b5 ff 69 01 95 ff 4c 18 80 ea ea "
+                             "a5 00 49 55 85 42 4c 01 80")
+        args.image.write_bytes(rom[:16] + code + rom[16 + len(code):])
+        expected = run(args, 3, True, directory)[:2]
+        check(False)
+        check(True)
         print("Profile, pack, corruption, zero-warmup and compiled link checks passed.")
 
 
