@@ -44,6 +44,26 @@ and [MAME's four documented page selections](https://github.com/mamedev/mame/blo
 Mirroring throughout each 64 KiB page is an assumption. No other pages
 are enabled on those boards.
 
+## LK3 cartridge boards
+
+The [board list](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L140-L157)
+identifies eight local images with both registers and bank selection.
+Pokémon Stadium has only the bank selector. A write to the low byte in
+`$700000–$7FFFFF` latches D0–D5. In the first MiB those bits force the
+corresponding ROM lines A15–A20 high. For example, writing 1 makes the
+first two 32 KiB blocks both read from the second block. Writing zero
+restores the original mapping. Addresses from `$100000` upward are unchanged.
+See the [32 KiB mapper](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1962-L1990)
+and [MAME's address calculation](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L650-L679).
+
+On the full board, low bytes in `$600000–$6FFFFF` select the data latch
+at +1, mode latch at +3 and readout at +5. The low two mode bits select
+left shift by one, right shift by one, nibble exchange or bit reversal.
+Both latches power up at zero. The [register logic](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L2340-L2377)
+and board list suggest aliases every eight bytes. MAME uses a wider
+decode. The exact mirrors, zero on the high lane and low-byte behavior
+on word writes still need hardware confirmation.
+
 ## Cartridge /TIME select
 
 The cartridge receives /TIME for accesses in $A13000–$A130FF.

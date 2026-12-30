@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,595 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 16 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 14 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,601 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 14 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -582,6 +582,39 @@ lasts six fields. In both games press B at 1300, 1370 and 1440.
   C at 3900 and Start at 4160, 4640 and 5020. The speed shop appeared
   with $10,000 available. Adding Right at 5260, Down at 5340 and 5420
   and B at 5540 and 5780 left $8,000 at 6000. Driving is unverified.
+
+## LK3 cartridge replays
+
+The [bank and register decoder](../../consoles/genesis/core/SRAM.md#lk3-cartridge-boards)
+cleared six early writes. All other 1,697 reports matched the previous
+scan. Of 60 remaining early stops, 58 are unique payloads. The four
+anchor runs at 6,000 fields retained the same pictures and sound counters.
+
+Run the controller comparison above through field 1800. Six games
+were paused on both runs. For the longer pairs add a six-field Start
+pulse at 1200 on both tapes for those six (all except the two fighters
+and Pokémon Stadium). From 1350 onward leave P1 released on the control.
+On the other tape hold Right when `field % 480 < 415`, otherwise Left.
+Add B when `field % 37 < 6` and C when `field % 67 < 6`. All nine
+pairs differed at both 2400 and 4200.
+
+| Cartridge | Observations and follow-up controls |
+| --- | --- |
+| Lion King 3 | Five pickups and a different area by 2400. The control stayed at the start. |
+| Pocket Monsters 2 | The stage scrolled and the pickup counter reached four by 4200. |
+| Soul Edge VS Samurai Spirits | Still in round one at 2400 while the control reached round two. At 4200 the control showed Continue and the movement run showed a knockout. |
+| Top Fighter 2000 MK VIII | Different attacks and health bars at 2400. At 4200 the clocks read 50 and 91. |
+| Gunfight 3 in 1 | Aim moved. With only A when `field % 14 < 6`, ammunition fell to two at 2400 and stage two appeared by 4200. Check hits and the other two games separately. |
+| Mulan | Right with B when `field % 26 < 6` reached the waterfall with four pickups at 2400. |
+| Super Donkey Kong 99 and Super King Kong 99 | Right with C when `field % 75 < 6` scrolled to the barrel by 2400 and reached Continue by 4200. |
+| Pokémon Stadium | The longer pair changed menu selection. The sequence below advanced combat. |
+
+Follow-up controls replace movement from 1350. For Pokémon Stadium
+start at 1350 and repeat Down, B, B, C, Right, A, B, Up, C, B,
+pressing each for six fields every 45 fields. P1 alone and both pads
+together each reduced the first fighter's health from 150 to 88 by 3000.
+All 66 runs had FM and DAC activity with no unmapped Z80 accesses.
+Sound fidelity, later stages and complete peripheral support remain open.
 
 ## Remaining groups
 
