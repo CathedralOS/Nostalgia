@@ -1,6 +1,6 @@
 # Sega Genesis / Mega Drive
 
-[GenesisConsole](console.omg) executes a bounded number of MC68000 instructions from a linear cartridge. The [probe](../../apps/genesis_probe/README.md) accepts a raw image or ZIP32. The console borrows immutable bytes and keeps registers, RAM and controller lines private to each instance. It has no file or host clock dependencies.
+[GenesisConsole](console.omg) executes a bounded number of MC68000 instructions from a linear or Sega banked cartridge. The [probe](../../apps/genesis_probe/README.md) accepts a raw image or ZIP32. The console borrows immutable bytes and keeps registers, RAM and controller lines private to each instance. It has no file or host clock dependencies.
 
 ## Run the checks
 
@@ -18,7 +18,7 @@ omega build --offline --build-dir build/genesis apps/genesis_probe/build.omg
 Each `step` checks the [video interrupt lines](core/VDP.md#interrupts) against the CPU mask before fetching an instruction. Successful interrupt entry consumes 44 CPU clocks and advances both video and sound before fetching the handler. Only the handler instruction counts toward the instruction budget. Failed entry leaves the request pending.
 
 Guest `RESET` reports a pulse on VRES and advances 132 processor clocks.
-The current linear cartridge has no reset-sensitive mapper. The board
+Only power initializes the ROM page registers. The board
 keeps the VDP and sound hardware running, following the
 [reset wiring observations](https://gendev.spritesmind.net/forum/viewtopic.php?t=1262).
 This is separate from calling the board's `reset` function.
@@ -33,7 +33,8 @@ interrupt was accepted. The idle clocks count toward master time only.
 * `power` clears volatile state, sets the region pins and reads SSP and PC from the first eight bytes in big-endian order. `reset` restarts the processor and its cycle count while retaining board memory. Processor reset currently charges the four vector reads only. The board maps each CPU clock to seven [master ticks](../../runtime/machines/clocks.omg). External reset, prefetch and bus contention timing remain open.
 * `run` stops on the first unimplemented instruction, privilege violation, zero divisor, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
 * The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. ROM and work RAM words use the even byte as the high byte. For recognized cartridges up to 4 MiB, the [linear decoder](core/linear.omg) pads the image to the next power of two with `$FF`, mirrors it across the cartridge window and ignores ROM writes. The CPU, DMA and Z80 bank share this mapping. This follows [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L326-L358). A complete headerless image with plausible reset, HINT and VINT vectors uses the same linear mapping. Other raw slices retain exact bounds. Special mappers and [lock-on additions](https://www.plutiedev.com/lockon) need separate hardware.
-* [Backup SRAM](core/SRAM.md) supports odd-lane `RA F8 20` declarations and register zero at `$A130F1` for ROM and SRAM selection and write protection on matching 2–4 MiB cartridges. Each `power` initializes a blank device when supported. `sram_size`, `import_sram` and `export_sram` let the caller provide or retrieve a packed save payload. `reset` retains its contents.
+* The [Sega mapper](core/SRAM.md#rom-pages) switches seven 512 KiB banks in that window on cartridges up to 8 MiB. Each board keeps its own page selections.
+* [Backup SRAM](core/SRAM.md) supports odd-lane `RA F8 20` declarations and register zero at `$A130F1` for ROM and SRAM selection and write protection. Each `power` initializes a blank device when supported. `sram_size`, `import_sram` and `export_sram` let the caller provide or retrieve a packed save payload. `reset` retains its contents.
 * The [cartridge memory mode](PROVENANCE.md#cartridge-memory-mode) port at `$A11000` accepts a word with bit 8 clear or an even-byte write with bit 0 clear. This selects the existing ROM mapping independently of Z80 ownership. Development DRAM mode, reads and odd-byte accesses remain unsupported.
 * The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. The [serial registers](core/SERIAL.md) support disconnected operation. Active transmission, six-button phases and electrical settling are unmodeled.
 * A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent checkpoint codec and whole-session replay remain open.
