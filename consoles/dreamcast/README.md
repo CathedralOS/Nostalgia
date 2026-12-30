@@ -175,7 +175,9 @@ The option survives reload and restore. It leaves privilege and MMU checks intac
 
 Provide 2 MiB of caller-owned wave memory alongside RAM and VRAM by calling `run_with_memory(@mutable dc, ram, vram, wave, limit)`. Include all three slices in a checkpoint. The two earlier entry points leave wave memory unbacked. The SH-4 can access the linear wave memory window at physical addresses `0x00800000–0x009FFFFF`.
 
-The [G2 controller](core/devices/g2.omg) retains four channels of 32-byte aligned address and length settings. Channel zero supports transfers between backed Area 3 RAM and wave memory within the configured address range. In the existing ADTSEL zero profile either direction completes at the starting instruction. A one-shot transfer clears enable. Completion sets Holly normal bit 15. Unsupported endpoints, enabled expansion channel starts, automatic triggers, zero lengths and invalid ranges stop before transferring data.
+The [G2 controller](core/devices/g2.omg) retains four channels of 32-byte aligned address and length settings. Channel zero supports transfers between backed Area 3 RAM and wave memory within the configured address range. With [ADTSEL](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=38) zero, writing one to ADST while enabled starts a manual transfer. ADDIR zero writes to wave RAM and ADDIR one reads it back to system RAM. Both directions advance in 32-byte bursts without FIFO request gating. The last burst sets Holly normal bit 15 and clears enable for a one-shot transfer. Unsupported endpoints, enabled expansion channel starts, automatic triggers, zero lengths and invalid ranges stop before transferring data.
+
+The [transfer clock](core/devices/wave_dma.omg) derives its earliest completion from the [25 MHz, 16-bit G2 bus](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=14). Each 32-byte burst costs 16 G2 cycles or 128 nominal 200 MHz SH-4 ticks. A 4 KiB transfer therefore takes 16,384 ticks in this model. [Flycast](https://github.com/flyinghead/flycast/blob/master/core/hw/aica/aica_if.cpp) independently schedules the interrupt for large transfers at the same rate, but copies at launch. This board reads and writes each burst on its scheduled edge, including short transfers. Arbitration, turnaround and physical timing remain unverified. [Guest tests](tests/g2.omg) check ADST polling, both directions, a short backing buffer on the due edge and split replay.
 
 ### Optional G2 protection register reads
 
@@ -185,7 +187,7 @@ The setting survives a reload or snapshot restore. It leaves the [protected DMA 
 
 ### FIFO-controlled AICA uploads
 
-ADTSEL 5 enables [FIFO-controlled wave DMA](core/devices/wave_dma.omg) from system RAM to wave memory. Set SB_G2APRO and the channel zero addresses, length, direction and trigger while disabled, enable with SB_ADEN and write one to SB_ADST. The model uses the bandwidth limit of a 25 MHz, 16-bit bus to schedule 32 bytes every 128 nominal 200 MHz CPU ticks. Each burst reads its own source bytes at the scheduled edge. When retiring an instruction reaches the last edge, the data and interrupt are already visible at that budget boundary.
+ADTSEL 5 enables FIFO-controlled wave DMA from system RAM to wave memory. Set SB_G2APRO and the channel zero addresses, length, direction and trigger while disabled, enable with SB_ADEN and write one to SB_ADST. It shares the manual transfer clock while the receiver is ready. When retiring an instruction reaches the last edge, the data and interrupt are already visible at that budget boundary.
 
 SB_ADST reads one while a transfer is pending. Read the current device address, root address and remaining length at `0xA05F78C0`, `0xA05F78C4` and `0xA05F78C8`. These return the programmed values when idle. Write one to SB_ADSUSP to suspend or zero to resume. Read bit 4 for stopped status and bit 5 for the transfer request. Clearing SB_ADEN cancels the pending upload without posting completion. The model rejects changes to active channel registers other than suspend and disable.
 
@@ -284,6 +286,8 @@ A later connector change affects the pins only. Guest software can copy the sens
 On an access fault, `requested_sectors(@dc, report)` may identify a candidate data window at a pending DMA start or final PIO packet word. A zero count means the host should stop. Supply the complete range to `run_with_sectors` and retry only if the range was missing. Keep the window alive for subsequent PIO reads. The retry checks the packet, target range and actual store again. Host reads never advance the guest clock.
 
 ## PowerVR display registers
+
+Start at [display.omg](core/graphics/display/display.omg) for status reads and interrupt deadlines. Follow [scan_clock.omg](core/graphics/display/scan_clock.omg) for scan geometry, half-dot timing and comparator crossings, or [scanout.omg](core/graphics/display/scanout.omg) for framebuffer pixels.
 
 The [display bus](core/graphics/display/display_bus.omg) and [palette controller](core/graphics/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation.
 
