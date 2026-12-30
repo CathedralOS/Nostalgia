@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,581 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 19 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 25 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,595 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 16 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 14 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -496,11 +496,98 @@ that the writes reached the synth. Audio fidelity still needs a reference
 comparison. Sonic, Ristar, Shinobi III and Gunstar Heroes retained their
 previous 6000-field frames and sound reports.
 
+## Cartridge /TIME and sound bus replays
+
+The [cartridge select](../../consoles/genesis/core/SRAM.md#cartridge-time-select)
+cleared 12 stops on the `$A130xx` page. Two more images read the upper
+cartridge pages at `$488880`. All 14 distinct payloads reached the limit.
+All 1,623 previous passes still reached it. There are now 66 early stops
+on 64 distinct payloads. Neither this count nor a frame difference
+establishes full playability.
+
+The Street Fighter II collection kept polling `$A11100`. The grant is on
+D8, but the loop also samples D0. With the [other bits floating](../../consoles/genesis/PROVENANCE.md#sound-bus)
+the menu completes. After this bus change, nine reports changed relative
+to the mapper-only build. All nine remained at the instruction limit.
+They include this collection, both Game Genie revisions, both copies
+each of Star Control and Super Off Road, ToeJam & Earl and the Indy Heat
+prototype. On the released branch of the [1800-field pair](#controller-comparisons)
+Indy Heat and Super Off Road went from black frames with no active
+sound source to the pit menu and name entry with FM activity.
+The other four distinct images with changed scan reports matched their
+previous released frames. The four 6000-field anchor frames and sound
+reports still match. The 84 replays of the cartridge group had no
+unmapped Z80 transfers, including the NTSC region warning.
+
+### Selecting games in the collections
+
+* The first Arcade Legends collection starts on Sonic. With the original
+  Start pulses through 1025, run to 3300. From 1950 on the movement
+  branch only, hold Right when `field % 480 < 415` and Left
+  otherwise, plus B when `field % 37 < 6` and C when
+  `field % 67 < 6`. Sonic scored 200 and collected 16 rings
+  versus zero of each.
+* To check the five other first-collection banks, use Start every 90
+  fields from 390 through 1110. Press Right at 300 for the right column,
+  Down at 330 for the second or third row and Down again at 360 for the
+  third. All pulses last six fields. From 1600 on the movement branch
+  hold Right, B when `field % 37 < 6` and C when `field % 73 < 6`.
+  At 2600 Golden Axe advanced past dialogue, Mean Bean Machine entered
+  a round and Flicky changed the score. Altered Beast and Kid Chameleon
+  needed another Start at 1200. At 3200 Altered Beast scored 1,400
+  versus zero. Kid Chameleon was still on a stage card in both runs.
+* The Street Fighter II collection is labeled World. The selected game
+  shows a region warning on export NTSC. Use export PAL. From power,
+  use the original Start pulses and press C for six fields every 40 from
+  750 through 1270. From 1400 on the movement branch, hold Right when
+  `field % 300 < 230` and Left otherwise. Add B when
+  `field % 23 < 6` and C when `field % 47 < 6`.
+  At 2650 the fighters' positions and health bars differed.
+* To select Ghouls'n Ghosts on that collection, replace the menu inputs
+  with Down at 270 and Start at 320, 750, 930 and 1150, each for six
+  fields. Keep the same movement sequence from 1400. At 2320 the score
+  was 200 versus zero. At 2700 it was 500 on the movement branch.
+
+### Other cartridge boards
+
+Use the Sonic 3300-field pair above. For both Pocket Monsters revisions
+also press Start for six fields at 1200 to resume from pause.
+
+| Images | Observation |
+| --- | --- |
+| Pocket Monsters and Alt 1 | Both scrolled past the tree and changed the item count. |
+| A Bug's Life | The player moved from the ledge and the score changed. |
+| Super Mario 2 | The movement branch earned a coin and points. |
+| Dragon Ball Final Bout (two images) | Both reached combat with different health and round progress. |
+| King of Fighters '98, '99 and 2000 | Attack poses, positions or health changed during combat. |
+| Yi Men Ying Lie | The score reached 100 versus zero. |
+| Rockman X3 | The branches diverged between gameplay and title. Confirm actual player control separately. |
+| Super Mario Bros. | Both stayed at the crate. Add Start for six fields at 1200. Instead of moving at 1950, hold Right from 2500 with B when `field % 53 < 6` and C when `field % 87 < 10`. This scrolled past the crate by 3600. |
+
+Longer progression, audio fidelity and required peripherals remain open.
+
+### Racing menus and bus grant
+
+Use the standard Start presses through 1025. Each additional press below
+lasts six fields. In both games press B at 1300, 1370 and 1440.
+
+* For the Indy Heat prototype press B at 1550, C at 1700, Up at 1840,
+  Left at 1950 and 2060, Down at 2200, B at 2350, A at 2640 and Start
+  at 2870. The race appeared by 3200. From 3430 on the movement run
+  hold A and C and add Right when `field % 200 < 50`. At 4300 the car
+  had moved away from the start.
+* For Super Off Road press Right at 1510 and 1580, Down every 70 from
+  1650 through 2000, Right at 2120 and 2190, then Down at 2260.
+  Press B at 2370, 2640, 2870 and 3100, Start at 3380, A at 3640,
+  C at 3900 and Start at 4160, 4640 and 5020. The speed shop appeared
+  with $10,000 available. Adding Right at 5260, Down at 5340 and 5420
+  and B at 5540 and 5780 left $8,000 at 6000. Driving is unverified.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
-require separate verification. Seven reads stop at `$A13000` and three
-writes at `$A13002`. Three NBA Action '95 images read `$6C6261`.
+require separate verification. Both copies of Star Odyssey read `$A13001`
+on a different board. Three NBA Action '95 images read `$6C6261`.
 Caesars Palace and Ex-Mutants stop on memory TAS. All six reads at
 `$A12001` are Sega CD firmware probes, tracked separately from games.
 Of ten ZIP payloads over 4 MiB,
