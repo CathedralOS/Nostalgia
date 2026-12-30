@@ -94,11 +94,20 @@ def profile_components(options, checked):
     for name in groups:
         us = row[name] * 1e6 / (options.count * options.fields * row["hz"])
         print(f"  {name:<8} {row[name] / total:6.2%} {us:9.2f} us/field", file=sys.stderr)
-    if row["sampled"] and row["apu"]:
-        share = row["dsp"] / row["apu"]
+    restore = row["restore_median_us"]
+    print("  Median serial restore", f"{restore} us" if restore <= 1000 else ">1000 us",
+          file=sys.stderr)
+    if row["timed_windows"] and row["apu"]:
+        share = row["dsp_median_permille"] / 1000
         print(f"  Paired APU replay covered {row['sampled'] / row['sound_cycles']:.2%} of sound cycles,"
-              f" skipped {row['skipped']} fields. DSP/APU {share:.2%},"
-              f" estimated SPC700 and bus {1 - share:.2%}.", file=sys.stderr)
+              f" skipped {row['skipped']} fields. Aggregate DSP/APU {row['dsp'] / row['apu']:.2%}.",
+              file=sys.stderr)
+        if share <= 1:
+            print(f"  Median window DSP/APU {share:.1%}, estimated SPC700 and bus {1 - share:.1%}.",
+                  file=sys.stderr)
+        else:
+            print("  DSP replay exceeded combined time in the median window. Repeat under lighter load.",
+                  file=sys.stderr)
     else:
         print("  No measurable paired sound window.", file=sys.stderr)
     print("Profile includes timer overhead. Throughput runs use ordinary execution.",

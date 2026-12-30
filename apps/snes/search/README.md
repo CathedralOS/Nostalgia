@@ -59,7 +59,9 @@ The [sound replay](../../../consoles/snes/lab/sound_replay.omg) samples each fie
 
 The recorder runs Silicon's SPC700 on the ordinary streaming bus. It records DSP flush lengths and CPU writes. The two timed runs execute the same window from identical memory. `apu` covers processor, timers, bus and DSP. `dsp` replays the flushes and writes alone. Both runs must match the recorder's clock, phase, frame count and entire PCM ring. `errors` fails the command on disagreement. `sampled / sound_cycles` measures coverage and `skipped` counts fields with no replay.
 
-These timings are separate from the field breakdown. Use `dsp / apu` as an estimate. The remainder includes CPU and bus work and is sensitive to replay overhead and preemption. Neither auxiliary run contributes any throughput fields.
+These timings are separate from the field breakdown. Neither auxiliary run contributes throughput fields. The remainder after DSP replay estimates CPU and bus work. Replay overhead and preemption affect the estimate. A stall can even push aggregate `dsp / apu` above one.
+
+Use `dsp_median_permille` for the typical window. It gives every window with positive combined time one vote. `timed_windows` counts those votes. The raw ratio weights longer windows more heavily. `restore_median_us` measures a serial compact restore after a full reference ticket. It includes different cache effects from the worker probe. Both medians use the lower middle bucket, rounded down to whole units. Bucket 1001 means over 1000. An empty sample reports zero.
 
 ## What runs in parallel
 
@@ -217,3 +219,27 @@ For 256 Mario branches of 26 fields each, the same three paired rounds produced 
 | Chained Tier 2 | 513 | 740 | 10,468 | 10,382 |
 
 The shared segment covers roughly 3.3% of the emulated time in a 26-field branch. The ranges overlap and the host remained saturated. The one-field target of 15,000 candidates/s was met. The longer targets of 2,000 fields/s on one worker and 25,000 aggregate remain open. Keep sharing opt-in and measure representative checkpoint workloads before selecting an engine.
+
+## Paired sound and rollback measurements
+
+Tested on the shared Windows x64 host with Omega `05825ff962779` and Silicon [#154](https://github.com/CathedralOS/Silicon/pull/154). Use the island setup above, 24 threads, three rounds, `--skip-full --omega $omega --reuse-pack --pack-cache $cache --share-prefix --parallel-only`. Run 4,096 × 1 for branch rate and 256 × 26 for gameplay. Compare serial Tier 1 separately with the same warm-up, tape, offset and `--share-prefix`.
+
+| Diagnostic | Windows | Sound clocks sampled | Median DSP / APU | Median serial restore |
+| --- | ---: | ---: | ---: | ---: |
+| Mario 32 × 26 | 832 | 85.9% | 60.7% | 45 µs |
+| F-Zero 16 × 8 | 128 | 91.6% | 54.0% | 38 µs |
+
+Every window agreed with the recorded clock and stereo ring. The DSP takes about half of sound time. Its share of the whole field is smaller. Batching complete voice groups and skipping zero mix contributions lowered process cycles in four of five alternating 96 × 26 Tier 1 pairs, with a median paired reduction of 2.45%. Windows process cycles include warm-up. Wall times were much noisier.
+
+The compiler staged the 128 KiB WRAM assignment on the stack. Copying directly with the same byte-range primitive used for SRAM reduced median serial restore time from 56 and 64 µs to 45 and 40 µs in a control, change, change, control sequence on a 256 × 1 synthetic loop. The short-batch probe also includes worker scheduling. Dispatch-only medians were below 0.2% in shared modes, but the full probe was variable.
+
+| Engine | 1-field original candidates/s | 1-field shared candidates/s | Shared probe / batch | 26-field shared fields/s |
+| --- | ---: | ---: | ---: | ---: |
+| Compact | 8,093 | 34,026 | 4.76% | 9,830 |
+| Tier 1 | 8,533 | 32,534 | 4.44% | 8,735 |
+| Single-block Tier 2 | 9,522 | 35,268 | 4.70% | 8,163 |
+| Chained Tier 2 | 8,460 | 41,535 | 54.78% | 8,929 |
+
+The shared Tier 1 serial control alternated three 256 × 26 batches per build against [#497](https://github.com/CathedralOS/Nostalgia/pull/497). Median throughput went from 335 to 412 fields/s. Median process cycles fell only 0.95% and the new wall rates ranged from 346 to 677 fields/s. Treat wall differences on this saturated host with caution. The 24-worker runs were separate, with other jobs active. All verification passes matched the serial interpreter and preserved the ordered digests.
+
+The 15,000 one-field target and sub-10% median probe held together for compact, Tier 1 and single-block Tier 2. All engines spent about 0.11% on the probe in the longer workload. Chained Tier 2 retired 28.15% of lifted instructions there and avoided 33.47% of native calls, yet compact led. Retain opt-in selection. For 2,000 serial and 25,000 aggregate gameplay fields/s, focus on sustained processor, sound and DMA cost. Additional rollback tuning mostly helps very short branches.
