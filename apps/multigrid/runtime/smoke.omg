@@ -1,0 +1,572 @@
+// runtime/driver.omg selects this bounded run. Warm up before measuring the cells.
+use gpu_present_host.omg as mg_gpu;
+use pool.omg;
+use render.omg;
+use {nostalgia_gba_core}/bus/memory_map.omg as gba_mem;
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/authority/time_authority.omg as time_auth;
+use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/process_exit.omg as proc_exit;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use {window}/window.omg as win_api;
+use host/text.omg;
+use startup/config.omg;
+use host/metrics.omg;
+use host/events.omg;
+
+data SmokeStats [copy] {
+    emu_ns: u64;
+    comp_ns: u64;
+    pres_ns: u64;
+    presented_ok: bool8;
+}
+
+// ============================================================================
+// Telemetry Summary Helper
+// ============================================================================
+
+data GridSummary [copy] {
+    cells_nonzero: u64;
+    cells_dynamic: u64;
+    cells_crashed: u64;
+    xor_fb_hash: u64;
+}
+
+machine summarize_cells(
+    telemetry: @[|pool|::CellTelemetry],
+    active_cells: u64
+) -> GridSummary
+    reaches none {
+    let lim: u64 = |text|::min_u64(active_cells, telemetry.length);
+    loop (telemetry, 0u64, lim, 0u64, 0u64, 0u64, 0u64)
+
+    machine loop(
+        telemetry: @[|pool|::CellTelemetry],
+        idx: u64,
+        lim: u64,
+        nz: u64,
+        dyn: u64,
+        cr: u64,
+        acc: u64
+    ) -> GridSummary
+        requires lim <= telemetry.length && idx <= lim
+        terminates by lim - idx
+        reaches none {
+        transition idx < lim {
+            false -> GridSummary {
+                    cells_nonzero: nz,
+                    cells_dynamic: dyn,
+                    cells_crashed: cr,
+                    xor_fb_hash: acc
+                },
+            true -> step(telemetry, idx, lim, nz, dyn, cr, acc)
+        }
+    }
+
+    machine step(
+        telemetry: @[|pool|::CellTelemetry],
+        idx: u64,
+        lim: u64,
+        nz: u64,
+        dyn: u64,
+        cr: u64,
+        acc: u64
+    ) -> GridSummary
+        requires lim <= telemetry.length && idx < lim
+        terminates by lim - idx
+        reaches none {
+        let cell_stats: |pool|::CellTelemetry = telemetry[idx];
+        let inc_nz: u64 = match ((cell_stats.nonzero_pixels > 0u64) && (cell_stats.fb_hash != 0u64)) || (cell_stats.first_nonzero_hash != 0u64) {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let inc_dyn: u64 = match cell_stats.hash_changes > 0u64 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let inc_cr: u64 = match cell_stats.crashed != 0u64 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let rot: u64 = (acc <<% 1u64) | (acc >> 63u64);
+        let salt: u64 = (idx +% 1u64) *% 0x9E37_79B9_7F4A_7C15u64;
+        let mixed: u64 = (cell_stats.fb_hash ^ salt) *% 0xBF58_476D_1CE4_E5B9u64;
+        let next_acc: u64 = rot ^ mixed;
+        loop (telemetry, idx + 1u64, lim, nz +% inc_nz, dyn +% inc_dyn, cr +% inc_cr, next_acc)
+    }
+}
+
+public machine run_smoke_loop(
+    config: @|config|::GridConfig,
+    tps: u64,
+    pool_val: @|pool_state|::WorkerPoolState,
+    live_workers: u64,
+    ctx: @|pool|::GridSharedContext,
+    link_state: @mutable |pool|::LinkClusterState,
+    link_mailboxes: @mutable [|pool|::CellLinkMailbox],
+    surface: @mutable [u32],
+    gba_rams: @[|gba_mem|::GbaRamBuffers],
+    gbc_mems: @[|gbc_mem|::GbcMemory],
+    n64_bufs: @[|pool|::N64CellBuffers],
+    telemetry: @[|pool|::CellTelemetry]
+) -> i32
+    requires surface.length >= |render|::SURFACE_PIXELS
+    blocks?
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake {
+    mutable window: |win_api|::Window;
+    window.minimum_width = |render|::SURFACE_W;
+    window.minimum_height = |render|::SURFACE_H;
+    mutable win_opened: bool8 = false;
+    mutable win_shown: bool8 = false;
+    mutable win_closed: bool8 = false;
+
+    match !config.headless_smoke {
+        true -> {
+            let bounds: |win_api|::WindowBounds = |win_api|::WindowBounds {
+                left: 40i32,
+                top: 30i32,
+                width: |render|::SURFACE_W,
+                height: |render|::SURFACE_H
+            };
+            let win_title: @[u8] = match config.link_enabled {
+                true -> "Nostalgia 4x4 Multi-Console GPU Grid [GBA SIO LINK]",
+                false -> "Nostalgia 4x4 Multi-Console GPU Grid"
+            };
+            win_opened = |win_api|::WindowHost::open_hidden(@mutable window, win_title, bounds);
+            match win_opened {
+                true -> {
+                    win_shown = |win_api|::WindowHost::show(@mutable window);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    mutable gpu_state: |mg_gpu|::MultigridGpuState = |mg_gpu|::empty_multigrid_gpu_state();
+    match win_opened {
+        true -> {
+            _ = blocks? |mg_gpu|::init_multigrid_gpu(@window, @mutable gpu_state, |render|::SURFACE_W, |render|::SURFACE_H, false);
+        },
+        false -> {
+            _ = blocks? |mg_gpu|::init_multigrid_gpu(@window, @mutable gpu_state, |render|::SURFACE_W, |render|::SURFACE_H, true);
+        }
+    };
+
+    let active_cells: u64 = |pool|::active_cell_count(config.mode);
+    let has_n64: bool8 = (config.mode == |pool|::MODE_N64) || (config.mode == |pool|::MODE_ALL) || (config.mode == |pool|::MODE_N64_8);
+    let warmup_frames: u64 = match has_n64 {
+        true -> 240u64,
+        false ->
+            match !ctx.is_gba_demo && (config.mode != |pool|::MODE_GBC) {
+                true -> 60u64,
+                false -> 0u64
+            }
+    };
+    blocks? smoke_warmup_loop(pool_val, live_workers, active_cells, config.mode, ctx.link_slices, link_state, link_mailboxes, 0u64, warmup_frames);
+
+    mutable stats: SmokeStats = SmokeStats {
+        emu_ns: 0u64,
+        comp_ns: 0u64,
+        pres_ns: 0u64,
+        presented_ok: true
+    };
+    let t_start: u64 = |time_host|::TimeHost::monotonic_ticks();
+    blocks? smoke_frames_loop(
+        config,
+        tps,
+        pool_val,
+        live_workers,
+        ctx,
+        link_state,
+        link_mailboxes,
+        @mutable window,
+        @mutable gpu_state,
+        win_opened,
+        surface,
+        gba_rams,
+        gbc_mems,
+        n64_bufs,
+        telemetry,
+        t_start,
+        0u64,
+        config.smoke_frames,
+        @mutable stats
+    );
+    let t_end: u64 = |time_host|::TimeHost::monotonic_ticks();
+
+    match win_opened {
+        true -> {
+            |win_api|::WindowHost::close(@mutable window);
+            win_closed = window.backend == 0u32;
+        },
+        false -> {}
+    };
+
+    let total_ns: u64 = |metrics|::ticks_to_ns(t_end -| t_start, tps);
+    let raw_total_us: u64 = total_ns / 1000u64;
+    let safe_us: u64 = match raw_total_us > 0u64 {
+        true -> raw_total_us,
+        false -> 1u64
+    };
+    let wall_fps_x10: u64 = (config.smoke_frames *% 10_000_000u64) / safe_us;
+    let agg_fps_x10: u64 = (config.smoke_frames *% active_cells *% 10_000_000u64) / safe_us;
+    let emu_comp_ns: u64 = stats.emu_ns +% stats.comp_ns;
+    let raw_ec_us: u64 = emu_comp_ns / 1000u64;
+    let safe_ec_us: u64 = match raw_ec_us > 0u64 {
+        true -> raw_ec_us,
+        false -> 1u64
+    };
+    let ec_wall_fps_x10: u64 = (config.smoke_frames *% 10_000_000u64) / safe_ec_us;
+    let ec_agg_fps_x10: u64 = (config.smoke_frames *% active_cells *% 10_000_000u64) / safe_ec_us;
+    let safe_frames: u64 = match config.smoke_frames == 0u64 {
+        true -> 1u64,
+        false -> config.smoke_frames
+    };
+    let avg_frame_ms_x10: u64 = (total_ns / safe_frames) / 100_000u64;
+
+    let summary: GridSummary = summarize_cells(telemetry, active_cells);
+    let surf_view: @[u32] = @surface[0u64..|render|::SURFACE_PIXELS];
+    let surf_nz: u64 = |render|::count_nonzero_surface_pixels(surf_view);
+    let surf_hash: u64 = |render|::hash_surface_pixels(surf_view);
+    let link_irqs: u64 = |pool|::sum_link_irqs(@$link_mailboxes);
+    let link_rx_cells: u64 = |pool|::count_linked_rx_cells(@$link_mailboxes);
+    let expected_linked_cells: u64 = link_state.cluster_count *% link_state.players_per_cluster;
+    let mode_str: @[u8] = match config.mode {
+        1u64 -> "gba",
+        2u64 -> "gbc",
+        3u64 -> "n64",
+        4u64 -> "all",
+        5u64 -> "n64-8",
+        _ -> "mixed"
+    };
+    let link_ok: bool8 = match config.link_enabled && (link_state.cluster_count > 0u64) {
+        false -> true,
+        true ->
+            match ctx.is_gba_demo {
+                true -> (link_state.total_xfers > 0u64) && (link_state.total_errors == 0u64) && (link_irqs > 0u64) && (link_rx_cells == expected_linked_cells),
+                false -> link_state.total_errors == 0u64
+            }
+    };
+    let win_ok: bool8 = config.headless_smoke || (win_opened && win_shown && stats.presented_ok && win_closed);
+    let smoke_ok: bool8 = win_ok && link_ok && (summary.cells_nonzero == active_cells) && (summary.cells_dynamic == active_cells) && (summary.cells_crashed == 0u64)
+        && (surf_nz > 0u64);
+
+    |console|::Console::write_line("=== Nostalgia 4x4 Multi-Console GPU Grid Smoke Test ===");
+    |console|::Console::write("mode=");
+    |console|::Console::write_line(mode_str);
+    match config.link_enabled {
+        true -> |console|::Console::write("link=on link_xfers="),
+        false -> |console|::Console::write("link=off link_xfers=")
+    };
+    |metrics|::write_u64_dec(link_state.total_xfers);
+    |console|::Console::write_line("");
+    match config.link_enabled {
+        true -> {
+            |console|::Console::write("link_clusters=");
+            |metrics|::write_u64_dec(link_state.cluster_count);
+            |console|::Console::write_line("");
+            |console|::Console::write("link_players=");
+            |metrics|::write_u64_dec(link_state.players_per_cluster);
+            |console|::Console::write_line("");
+            |console|::Console::write("link_slices=");
+            |metrics|::write_u64_dec(ctx.link_slices);
+            |console|::Console::write_line("");
+            |console|::Console::write("link_irqs=");
+            |metrics|::write_u64_dec(link_irqs);
+            |console|::Console::write_line("");
+            |console|::Console::write("link_rx_cells=");
+            |metrics|::write_u64_dec(link_rx_cells);
+            |console|::Console::write("/");
+            |metrics|::write_u64_dec(expected_linked_cells);
+            |console|::Console::write_line("");
+            |console|::Console::write("link_errors=");
+            |metrics|::write_u64_dec(link_state.total_errors);
+            |console|::Console::write_line("");
+            |console|::Console::write("link_packet_hash=");
+            |metrics|::write_hex_u64(link_state.last_packet_checksum);
+            |console|::Console::write_line("");
+        },
+        false -> {}
+    };
+    |console|::Console::write("warmup_frames=");
+    |metrics|::write_u64_dec(warmup_frames);
+    |console|::Console::write_line("");
+    |console|::Console::write("frames=");
+    |metrics|::write_u64_dec(config.smoke_frames);
+    |console|::Console::write_line("");
+    |console|::Console::write("cells=");
+    |metrics|::write_u64_dec(active_cells);
+    |console|::Console::write_line("");
+    match ctx.use_rom_table {
+        true -> {
+            |console|::Console::write("distinct_gba_roms=");
+            |metrics|::write_u64_dec(ctx.rom_table_len);
+            |console|::Console::write_line("");
+        },
+        false -> {}
+    };
+    |console|::Console::write("workers=");
+    |metrics|::write_u64_dec(live_workers);
+    |console|::Console::write_line("");
+    |console|::Console::write("hw_threads=");
+    |metrics|::write_u64_dec(|pool|::hardware_concurrency());
+    |console|::Console::write_line("");
+    |console|::Console::write("elapsed_ms=");
+    |metrics|::write_fixed1(total_ns / 100_000u64);
+    |console|::Console::write_line("");
+    |console|::Console::write("emulation_ms=");
+    |metrics|::write_fixed1(stats.emu_ns / 100_000u64);
+    |console|::Console::write_line("");
+    |console|::Console::write("composite_ms=");
+    |metrics|::write_fixed1(stats.comp_ns / 100_000u64);
+    |console|::Console::write_line("");
+    |console|::Console::write("present_ms=");
+    |metrics|::write_fixed1(stats.pres_ns / 100_000u64);
+    |console|::Console::write_line("");
+    |console|::Console::write("avg_frame_ms=");
+    |metrics|::write_fixed1(avg_frame_ms_x10);
+    |console|::Console::write_line("");
+    |console|::Console::write("headful_16_wall_fps=");
+    |metrics|::write_fixed1(wall_fps_x10);
+    |console|::Console::write_line("");
+    |console|::Console::write("headful_16_aggregate_fps=");
+    |metrics|::write_fixed1(agg_fps_x10);
+    |console|::Console::write_line("");
+    |console|::Console::write("emu_composite_wall_fps=");
+    |metrics|::write_fixed1(ec_wall_fps_x10);
+    |console|::Console::write_line("");
+    |console|::Console::write("emu_composite_aggregate_fps=");
+    |metrics|::write_fixed1(ec_agg_fps_x10);
+    |console|::Console::write_line("");
+    |console|::Console::write("cells_nonzero=");
+    |metrics|::write_u64_dec(summary.cells_nonzero);
+    |console|::Console::write("/");
+    |metrics|::write_u64_dec(active_cells);
+    |console|::Console::write_line("");
+    |console|::Console::write("cells_dynamic=");
+    |metrics|::write_u64_dec(summary.cells_dynamic);
+    |console|::Console::write("/");
+    |metrics|::write_u64_dec(active_cells);
+    |console|::Console::write_line("");
+    |console|::Console::write("cells_crashed=");
+    |metrics|::write_u64_dec(summary.cells_crashed);
+    |console|::Console::write_line("");
+    |console|::Console::write("surface_nonzero_pixels=");
+    |metrics|::write_u64_dec(surf_nz);
+    |console|::Console::write_line("");
+    |console|::Console::write("surface_hash=");
+    |metrics|::write_hex_u64(surf_hash);
+    |console|::Console::write_line("");
+    |console|::Console::write("xor_fb_hash=");
+    |metrics|::write_hex_u64(summary.xor_fb_hash);
+    |console|::Console::write_line("");
+    |metrics|::write_kv_bool("window_opened", win_opened);
+    |metrics|::write_kv_bool("window_shown", win_shown);
+    |metrics|::write_kv_bool("window_presented", stats.presented_ok && win_opened);
+    |metrics|::write_kv_bool("window_closed", win_closed);
+    |metrics|::write_kv_bool("smoke_ok", smoke_ok);
+
+    transition smoke_ok {
+        true -> 0i32,
+        false -> 1i32
+    }
+}
+
+machine smoke_warmup_loop(
+    pool_val: @|pool_state|::WorkerPoolState,
+    live_workers: u64,
+    active_cells: u64,
+    mode: u64,
+    link_slices: u64,
+    link_state: @mutable |pool|::LinkClusterState,
+    link_mailboxes: @mutable [|pool|::CellLinkMailbox],
+    frame_idx: u64,
+    remaining: u64
+)
+    terminates?
+    blocks?
+    reaches |core_wait|::WaitWake {
+    transition remaining == 0u64 {
+        true -> {},
+        false -> blocks? step_warmup(pool_val, live_workers, active_cells, mode, link_slices, link_state, link_mailboxes, frame_idx, remaining)
+    }
+}
+
+machine step_warmup(
+    pool_val: @|pool_state|::WorkerPoolState,
+    live_workers: u64,
+    active_cells: u64,
+    mode: u64,
+    link_slices: u64,
+    link_state: @mutable |pool|::LinkClusterState,
+    link_mailboxes: @mutable [|pool|::CellLinkMailbox],
+    frame_idx: u64,
+    remaining: u64
+)
+    requires remaining > 0u64
+    terminates?
+    blocks?
+    reaches |core_wait|::WaitWake {
+    blocks? |pool|::dispatch_linked_frame(pool_val, live_workers, active_cells, frame_idx, mode, link_slices, link_state, link_mailboxes);
+    blocks? smoke_warmup_loop(pool_val, live_workers, active_cells, mode, link_slices, link_state, link_mailboxes, frame_idx +% 1u64, remaining - 1u64);
+}
+
+machine smoke_frames_loop(
+    config: @|config|::GridConfig,
+    tps: u64,
+    pool_val: @|pool_state|::WorkerPoolState,
+    live_workers: u64,
+    ctx: @|pool|::GridSharedContext,
+    link_state: @mutable |pool|::LinkClusterState,
+    link_mailboxes: @mutable [|pool|::CellLinkMailbox],
+    window: @mutable |win_api|::Window,
+    gpu_state: @mutable |mg_gpu|::MultigridGpuState,
+    win_opened: bool8,
+    surface: @mutable [u32],
+    gba_rams: @[|gba_mem|::GbaRamBuffers],
+    gbc_mems: @[|gbc_mem|::GbcMemory],
+    n64_bufs: @[|pool|::N64CellBuffers],
+    telemetry: @[|pool|::CellTelemetry],
+    t_start: u64,
+    frame_idx: u64,
+    remaining: u64,
+    stats: @mutable SmokeStats
+)
+    requires surface.length >= |render|::SURFACE_PIXELS
+    terminates?
+    blocks?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake {
+    transition remaining == 0u64 {
+        true -> {},
+        false ->
+            blocks? step_smoke_frame(
+                config,
+                tps,
+                pool_val,
+                live_workers,
+                ctx,
+                link_state,
+                link_mailboxes,
+                window,
+                gpu_state,
+                win_opened,
+                surface,
+                gba_rams,
+                gbc_mems,
+                n64_bufs,
+                telemetry,
+                t_start,
+                frame_idx,
+                remaining,
+                stats
+            )
+    }
+}
+
+machine step_smoke_frame(
+    config: @|config|::GridConfig,
+    tps: u64,
+    pool_val: @|pool_state|::WorkerPoolState,
+    live_workers: u64,
+    ctx: @|pool|::GridSharedContext,
+    link_state: @mutable |pool|::LinkClusterState,
+    link_mailboxes: @mutable [|pool|::CellLinkMailbox],
+    window: @mutable |win_api|::Window,
+    gpu_state: @mutable |mg_gpu|::MultigridGpuState,
+    win_opened: bool8,
+    surface: @mutable [u32],
+    gba_rams: @[|gba_mem|::GbaRamBuffers],
+    gbc_mems: @[|gbc_mem|::GbcMemory],
+    n64_bufs: @[|pool|::N64CellBuffers],
+    telemetry: @[|pool|::CellTelemetry],
+    t_start: u64,
+    frame_idx: u64,
+    remaining: u64,
+    stats: @mutable SmokeStats
+)
+    requires surface.length >= |render|::SURFACE_PIXELS && remaining > 0u64
+    terminates?
+    blocks?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost + |core_wait|::WaitWake {
+    let active_cells: u64 = |pool|::active_cell_count(config.mode);
+    let t0: u64 = |time_host|::TimeHost::monotonic_ticks();
+    blocks? |pool|::dispatch_linked_frame(pool_val, live_workers, active_cells, frame_idx, config.mode, ctx.link_slices, link_state, link_mailboxes);
+    let t1: u64 = |time_host|::TimeHost::monotonic_ticks();
+    stats.emu_ns = stats.emu_ns +% |metrics|::ticks_to_ns(t1 -| t0, tps);
+
+    let done_frames: u64 = frame_idx +% 1u64;
+    let raw_us: u64 = |metrics|::ticks_to_ns(t1 -| t_start, tps) / 1000u64;
+    let elapsed_so_far_us: u64 = match raw_us > 0u64 {
+        true -> raw_us,
+        false -> 1u64
+    };
+    let wall_fps_x10: u64 = (done_frames *% 10_000_000u64) / elapsed_so_far_us;
+    let agg_fps_x10: u64 = (done_frames *% active_cells *% 10_000_000u64) / elapsed_so_far_us;
+
+    |render|::render_multigrid_frame(
+        surface,
+        config.mode,
+        ctx.focused_cell,
+        done_frames,
+        wall_fps_x10,
+        agg_fps_x10,
+        live_workers,
+        config.link_enabled,
+        link_state.players_per_cluster,
+        link_state.total_xfers,
+        gba_rams,
+        gbc_mems,
+        n64_bufs,
+        telemetry
+    );
+    let t2: u64 = |time_host|::TimeHost::monotonic_ticks();
+    stats.comp_ns = stats.comp_ns +% |metrics|::ticks_to_ns(t2 -| t1, tps);
+
+    match win_opened {
+        true -> {
+            let p_ok: bool8 = |events|::present_surface_checked(window, gpu_state, @$surface);
+            match !p_ok {
+                true -> {
+                    stats.presented_ok = false;
+                },
+                false -> {}
+            };
+            mutable ev: |win_api|::Event;
+            _ = |win_api|::WindowHost::poll(window, @mutable ev);
+        },
+        false -> {}
+    };
+    let t3: u64 = |time_host|::TimeHost::monotonic_ticks();
+    stats.pres_ns = stats.pres_ns +% |metrics|::ticks_to_ns(t3 -| t2, tps);
+
+    blocks? smoke_frames_loop(
+        config,
+        tps,
+        pool_val,
+        live_workers,
+        ctx,
+        link_state,
+        link_mailboxes,
+        window,
+        gpu_state,
+        win_opened,
+        surface,
+        gba_rams,
+        gbc_mems,
+        n64_bufs,
+        telemetry,
+        t_start,
+        done_frames,
+        remaining - 1u64,
+        stats
+    );
+}
