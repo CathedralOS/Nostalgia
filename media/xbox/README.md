@@ -1,4 +1,27 @@
-# Original Xbox media
+# Xbox disc media
+
+## Xbox 360
+
+The existing disc probe accepts a full XGD2 or XGD3 image or an extracted
+game partition. Run `omega build --offline --build-dir build/disc-probe media/disc_probe/build.omg`
+and pass the image path to the resulting program.
+
+Start at [xbox_probe](../disc_probe/xbox_probe.omg). An extracted XBE
+takes precedence. [xbox360_probe](../disc_probe/xbox360_probe.omg)
+checks XDVDFS at the appropriate partition base. The shared
+[reader](../probe_io/xiso.omg) returns absolute byte extents even beyond
+4 GiB. Directory names use XDVDFS case folding.
+
+[xex2.omg](xex2.omg) inspects the big-endian XEX2 title fields using a
+24-byte prefix and a bounded header retry. It requires unique entry point,
+image base and execution info records. It skips unrelated metadata. The
+probe reports declared addresses, title ID, version and disc number. It
+does not load, authenticate or execute the payload.
+
+See the [XEX format notes](https://github.com/EthanMeep/xboxwiki/blob/master/XEX.md)
+and [XDVDFS layout](https://xboxdevwiki.net/XDVDFS).
+
+## Original Xbox
 
 [inspect_xiso](xbox.omg) accepts a byte slice starting at the original Xbox game partition of an extracted XISO. On success it returns the location of `default.xbe`, its image layout, and the count of sections marked executable. Failures identify the volume, root lookup or executable stage.
 
