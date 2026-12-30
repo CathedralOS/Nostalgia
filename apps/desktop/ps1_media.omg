@@ -18,9 +18,11 @@ use {system}/filesystem/filesystem_host.omg as fs_paths;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {nostalgia_media_discs}/formats/cdrom.omg as disc_cdrom;
+use {nostalgia_media_discs}/formats/chd.omg as chd;
 use {nostalgia_media_discs}/formats/cue_bin.omg as cue_bin;
 use {nostalgia_host_library}/library.omg as host_lib;
 use {nostalgia_host_library}/scanner.omg as lib_scan;
+use {nostalgia_ps1_core}/cdrom/sbi.omg as sbi;
 use {nostalgia_console_ps1}/console.omg as ps1_con;
 use config/config.omg as cfg;
 use desktop_io.omg as dio;
@@ -366,10 +368,58 @@ public machine load_optional_sbi_sidecar(
     blocks? |dio|::read_whole_file_into(@sbi_path[0u64..plen], @mutable out_buf[..], 16384u64)
 }
 
-// Auto-discover PlayStation 1 BIOS: check configured scan directories for retail
-// `SCPH1001.BIN` first, falling back cleanly to bundled MIT `consoles/ps1/bios/openbios.bin`.
-public machine load_ps1_bios_auto(
+// Detect PlayStation 1 disc region (`0x41` NTSC-U SCEA, `0x45` PAL SCEE, `0x49` NTSC-J SCEI)
+// from either raw Mode 2 BIN/CUE bytes or streaming MAME CHD v5 bytes.
+public machine detect_ps1_disc_region(
+    disc_bytes: @[u8],
+    ps1_chd: @mutable |ps1_con|::Ps1ChdBuffers
+) -> u8
+    reaches none
+{
+    let skip_probe: bool8 = (disc_bytes.length == 0u64) || is_psx_exe_magic(disc_bytes);
+    transition skip_probe {
+        true -> |sbi|::REGION_NTSC_U,
+        false -> probe_region(disc_bytes, ps1_chd)
+    }
+
+    machine probe_region(disc_bytes: @[u8], ps1_chd: @mutable |ps1_con|::Ps1ChdBuffers) -> u8 reaches none {
+        let is_chd: bool8 = |chd|::is_chd_magic(disc_bytes);
+        transition is_chd {
+            false -> |sbi|::detect_disc_region(disc_bytes),
+            true -> probe_chd(disc_bytes, ps1_chd)
+        }
+    }
+
+    machine probe_chd(disc_bytes: @[u8], ps1_chd: @mutable |ps1_con|::Ps1ChdBuffers) -> u8 reaches none {
+        let hdr: |chd|::ChdHeader = |chd|::parse_chd_header(disc_bytes);
+        let ok_hdr: bool8 = hdr.valid && (hdr.total_hunks > 0u64) && (hdr.total_hunks <= 49152u64);
+        transition ok_hdr {
+            false -> |sbi|::REGION_NTSC_U,
+            true -> read_chd_s4(disc_bytes, @hdr, ps1_chd)
+        }
+    }
+
+    machine read_chd_s4(disc_bytes: @[u8], hdr: @|chd|::ChdHeader, ps1_chd: @mutable |ps1_con|::Ps1ChdBuffers) -> u8 reaches none {
+        let dec: u64 = |chd|::decode_chd_v5_map(disc_bytes, hdr, @mutable ps1_chd.map[..]);
+        |chd|::reset_chd_cache(@mutable ps1_chd.cache[0u64]);
+        let tracks: |chd|::ChdTrackTable = |chd|::parse_chd_tracks(disc_bytes, hdr);
+        mutable sec4: [u8; 2352];
+        let got: bool8 = (dec == hdr.total_hunks) && |chd|::chd_read_sector(
+            disc_bytes, hdr, @tracks, @ps1_chd.map[..], @mutable ps1_chd.cache[0u64], 4u32, @mutable sec4[..]
+        );
+        transition got {
+            false -> |sbi|::REGION_NTSC_U,
+            true -> |sbi|::detect_license_sector_region(@sec4[..])
+        }
+    }
+}
+
+// Auto-discover PlayStation 1 BIOS matching `region_code` (`0x45` PAL, `0x49` NTSC-J, `0x41` NTSC-U):
+// checks configured scan directories for matching regional retail BIOSes first, falling back to
+// NTSC-U retail BIOS and then bundled MIT `consoles/ps1/bios/openbios.bin`.
+public machine load_ps1_bios_for_region(
     host_cfg: @|cfg|::DesktopHostConfig,
+    region_code: u8,
     bios_dst: @mutable [u8]
 ) -> u64
     blocks?
@@ -377,14 +427,92 @@ public machine load_ps1_bios_auto(
     reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
 {
     let cap: u64 = |dio|::min_u64(bios_dst.length, PS1_BIOS_CAPACITY);
-    let from_scan: u64 = blocks? try_scan_dirs(host_cfg, bios_dst, cap, 0u64);
-    transition from_scan >= 65536u64 {
-        true -> from_scan,
+    let from_region: u64 = blocks? try_scan_dirs(host_cfg, region_code, bios_dst, cap, 0u64);
+    let from_fallback: u64 = match from_region >= 65536u64 {
+        true -> from_region,
+        false -> match region_code != |sbi|::REGION_NTSC_U {
+            true -> blocks? try_scan_dirs(host_cfg, |sbi|::REGION_NTSC_U, bios_dst, cap, 0u64),
+            false -> 0u64
+        }
+    };
+    transition from_fallback >= 65536u64 {
+        true -> from_fallback,
         false -> blocks? try_openbios_paths(bios_dst, cap)
+    }
+
+    machine try_named(
+        dir: @[u8],
+        name: @[u8],
+        bios_dst: @mutable [u8],
+        cap: u64
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable candidate: [u8; 256];
+        let clen: u64 = |dio|::join_path_into(dir, name, @mutable candidate[..]);
+        blocks? |dio|::read_whole_file_into(@candidate[0u64..clen], bios_dst, cap)
+    }
+
+    machine try_dir_for_region(
+        dir: @[u8],
+        region_code: u8,
+        bios_dst: @mutable [u8],
+        cap: u64
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        transition region_code {
+            0x45u8 -> blocks? try_pal_dir(dir, bios_dst, cap),
+            0x49u8 -> blocks? try_jp_dir(dir, bios_dst, cap),
+            _ -> blocks? try_us_dir(dir, bios_dst, cap)
+        }
+    }
+
+    machine try_pal_dir(dir: @[u8], bios_dst: @mutable [u8], cap: u64) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let n0: u64 = blocks? try_named(dir, "SCPH1002.BIN", bios_dst, cap);
+        let n1: u64 = match n0 >= 65536u64 { true -> n0, false -> blocks? try_named(dir, "scph1002.bin", bios_dst, cap) };
+        let n2: u64 = match n1 >= 65536u64 { true -> n1, false -> blocks? try_named(dir, "Sony PlayStation BIOS (E)(v2.0)(1995-05-10)[SCPH-1002].bin", bios_dst, cap) };
+        let n3: u64 = match n2 >= 65536u64 { true -> n2, false -> blocks? try_named(dir, "Sony PlayStation BIOS (E)(v2.2)(1995-12-04)[DTLH-3002].bin", bios_dst, cap) };
+        let n4: u64 = match n3 >= 65536u64 { true -> n3, false -> blocks? try_named(dir, "SCPH5502.BIN", bios_dst, cap) };
+        let n5: u64 = match n4 >= 65536u64 { true -> n4, false -> blocks? try_named(dir, "SCPH7502.BIN", bios_dst, cap) };
+        n5
+    }
+
+    machine try_jp_dir(dir: @[u8], bios_dst: @mutable [u8], cap: u64) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let n0: u64 = blocks? try_named(dir, "SCPH1000.BIN", bios_dst, cap);
+        let n1: u64 = match n0 >= 65536u64 { true -> n0, false -> blocks? try_named(dir, "scph1000.bin", bios_dst, cap) };
+        let n2: u64 = match n1 >= 65536u64 { true -> n1, false -> blocks? try_named(dir, "SCPH5500.BIN", bios_dst, cap) };
+        let n3: u64 = match n2 >= 65536u64 { true -> n2, false -> blocks? try_named(dir, "SCPH7000.BIN", bios_dst, cap) };
+        n3
+    }
+
+    machine try_us_dir(dir: @[u8], bios_dst: @mutable [u8], cap: u64) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let n0: u64 = blocks? try_named(dir, "SCPH1001.BIN", bios_dst, cap);
+        let n1: u64 = match n0 >= 65536u64 { true -> n0, false -> blocks? try_named(dir, "scph1001.bin", bios_dst, cap) };
+        let n2: u64 = match n1 >= 65536u64 { true -> n1, false -> blocks? try_named(dir, "SCPH5501.BIN", bios_dst, cap) };
+        let n3: u64 = match n2 >= 65536u64 { true -> n2, false -> blocks? try_named(dir, "SCPH7501.BIN", bios_dst, cap) };
+        n3
     }
 
     machine try_scan_dirs(
         host_cfg: @|cfg|::DesktopHostConfig,
+        region_code: u8,
         bios_dst: @mutable [u8],
         cap: u64,
         idx: u64
@@ -397,12 +525,13 @@ public machine load_ps1_bios_auto(
         let lim: u64 = |dio|::min_u64(host_cfg.scan_dir_count, |cfg|::MAX_SCAN_DIRECTORIES);
         transition idx < lim {
             false -> 0u64,
-            true -> blocks? try_one_dir(host_cfg, bios_dst, cap, idx)
+            true -> blocks? try_one_dir(host_cfg, region_code, bios_dst, cap, idx)
         }
     }
 
     machine try_one_dir(
         host_cfg: @|cfg|::DesktopHostConfig,
+        region_code: u8,
         bios_dst: @mutable [u8],
         cap: u64,
         idx: u64
@@ -413,12 +542,10 @@ public machine load_ps1_bios_auto(
         reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
     {
         let dir: @[u8] = |host_lib|::fixed_text_view(@host_cfg.scan_dirs[idx]);
-        mutable candidate: [u8; 256];
-        let clen: u64 = |dio|::join_path_into(dir, "SCPH1001.BIN", @mutable candidate[..]);
-        let n: u64 = blocks? |dio|::read_whole_file_into(@candidate[0u64..clen], bios_dst, cap);
+        let n: u64 = blocks? try_dir_for_region(dir, region_code, bios_dst, cap);
         transition n >= 65536u64 {
             true -> n,
-            false -> blocks? try_scan_dirs(host_cfg, bios_dst, cap, idx + 1u64)
+            false -> blocks? try_scan_dirs(host_cfg, region_code, bios_dst, cap, idx + 1u64)
         }
     }
 
@@ -443,6 +570,17 @@ public machine load_ps1_bios_auto(
         };
         found
     }
+}
+
+public machine load_ps1_bios_auto(
+    host_cfg: @|cfg|::DesktopHostConfig,
+    bios_dst: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    blocks? load_ps1_bios_for_region(host_cfg, |sbi|::REGION_NTSC_U, bios_dst)
 }
 
 // Configure a live `Ps1Console<'mem>` with a newly mapped disc/executable + optional
