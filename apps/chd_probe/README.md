@@ -21,8 +21,11 @@ Each worker launches a fresh direct-entry process with `--gdrom-g2apro-zero-pad-
 ```powershell
 python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/ta --previous build/baseline --stop 'bus fault 0xA05F8144' --stop 'bus fault 0xA05F8140'
 python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/long --match Troia --steps 700000000 --timeout 600
+python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/seeded --with-zero-sq --previous build/baseline --stop 'unsupported instruction 0x0083'
 python -B apps/chd_probe/test_sweep.py
 ```
+
+The default leaves the initial store queue contents unknown. The last sweep example retries one encoding of SH-4 PREF with both queues initialized to zero. This models a bootstrap assumption. Keep those results separate when counting boots. The report prints the launch profile recorded in `run.json`.
 
 A numbered JSON file records the stop and any scanout observation for that zero-based row. A nonuniform composed field also gets a PNG for review. A candidate, a successful process exit or a budget stop alone never establishes a boot. Inspect the screen, reproduce it from disc in another directory and record the field hash, milestone, profile and required input locally. Distinguish startup prompts from title, menu and gameplay.
 
