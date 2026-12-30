@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,547 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 38 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 40 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,553 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 33 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 39 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -309,14 +309,14 @@ save retention and required accessories still need testing.
 With the [save boards](../../consoles/genesis/core/SRAM.md#two-wire-eeprom)
 enabled, five read faults and six write faults cleared on eleven distinct
 images. All previous instruction-limit runs still reached the limit.
-There are now 116 early stops on 112 unique payloads.
+That left 116 early stops on 112 unique payloads.
 
 NBA Jam Tournament Edition was the only previous limit report to change.
 At field 1100 the movement replay previously showed blue stripes with
 the Z80 idle. It now shows the Acclaim logo with DAC and PSG activity.
 The old run continued to 1800 on the stripes. The new run stops after
 11,725,738 instructions with a read fault at `$CDDDDC`, PC `$263E7C`.
-Investigate the VDP DMA source before counting this as a successful boot.
+The [DMA replay](#port-and-dma-replays) below revisits this stop.
 
 Both [controller runs](#controller-comparisons) completed 1,800 fields on
 all eleven images with active audio counters. For the second pair use the
@@ -343,6 +343,53 @@ write a save. The board tests cover import and export. In-game reload,
 longer progression and audio accuracy remain open. Sonic, Ristar,
 Shinobi III and Gunstar Heroes retained their 6,000-field framebuffer
 and sound counter results.
+
+## Port and DMA replays
+
+All 1,587 previous instruction-limit reports matched exactly. Six more
+distinct images reached the limit, leaving 110 early stops on 106 unique
+payloads. Four previously stopped on an even-byte PSG write at `$C00010`,
+Earth Defense on a mirrored control write at `$D00004` and the Klax beta
+on a DMA read at `$DF0000`. The [DMA source map](../../consoles/genesis/core/video/VDP.md#memory-dma)
+also cleared the later `$CDDDDC` read in NBA Jam Tournament Edition.
+All seven completed both [1,800-field runs](#controller-comparisons)
+with active sound counters. The four regression anchors matched their
+prior 6,000-field frames and sound reports.
+
+For each comparison below, use the same Start pulses through field
+1025 as above, with no movement until specified. Keep P2 released.
+A press lasts six fields. The control run omits the final movement
+input. All fields are counted from power.
+
+* Moonwalker (World Rev A) reached the stairs and scored 100 with
+  the standard 1800 movement run. Starting Right and periodic B instead
+  at 1500 and continuing to 3000 scrolled past the jukebox and scored
+  300 versus zero. Use `field % 37 < 6` for periodic B.
+* Super Monaco GP (Japan, USA) paused after the opening inputs.
+  Press Start at 1200, then from 1500 hold B and add Right when
+  `field % 180 < 40`. At 3000 the speed was 247 versus 0 km/h.
+* Klax (Tengen beta 1990-06-21) also needed Start at 1200. Holding
+  Right from 1500 moved the paddle and tile to the rightmost column
+  at 1590 versus the center column with no movement. For a longer
+  test, from 1500 alternate Right for `field % 150 < 60` and Left for remainders 60–119,
+  adding periodic B. At 3000 this kept the board in play with 5 points
+  while the control showed high scores.
+* Sword of Vermilion and its Sega Channel release showed the story
+  in both 1800 runs. On the retail version press Start at 1200,
+  C every 90 fields from 1430 through 2060 and Start every 150
+  from 3100 through 4450. At 6000 the control showed town. Holding
+  Right alone from 4600 took the player to the river. From 4600
+  holding Right for `field % 420 < 240`, Down otherwise and C for
+  `field % 37 < 6` moved the view outside and opened the command menu.
+* NBA Jam Tournament Edition now shows the title at 1800 with just
+  the original Start pulses. Add Start every 90 fields from 1750
+  through 2470, then B every 90 from 3080 through 4430. At 6000 the
+  control showed team selection. The same directional and C inputs as
+  Sword of Vermilion changed the selection. Match control is unverified.
+* Earth Defense showed a stationary ship at 1800, 3000 and 6000.
+  Replacing the original inputs with Start at 2100 and 2550, then
+  Right and periodic B from 3000 gave the same result at 6000.
+  Input response is unverified.
 
 ## Remaining groups
 
