@@ -14,8 +14,9 @@ python -B tools/xbox360/copperwing/verify.py build/xbox360/omega-program.exe
 
 Use Python 3.10 or newer. The builder needs only the standard library. Widths
 640, 960, 1280 and 1920 produce 16:9 output. The default loop is 180 frames.
-The verifier runs a full loop at 960×540, checks that every frame differs,
-checks rollover and compares a replayed frame with the uninterrupted stream.
+The verifier compares every frame of the ring and direct paths at 960×540,
+checks that all 180 frames differ, checks rollover and compares a replayed
+frame with the uninterrupted stream.
 
 For video, send the stream to FFmpeg using a binary-safe pipe in cmd.exe
 or PowerShell 7.4 or later.
@@ -36,6 +37,11 @@ or PowerShell 7.4 or later.
   vaddfp128 and computes three vmsum4fp128 dot products per aircraft vertex.
   It performs perspective division in scalar floating point, writes the
   resulting screen vertices, then submits indexed draws.
+- By default the guest calls two [video imports](../../../consoles/xbox360/core/video.omg)
+  to configure a 32-dword ring and readback. Each frame it queues an
+  indirect buffer, writes CP_RB_WPTR and checks completion in RAM. The
+  ring wraps every eight frames. Pass `--direct` to build.py to submit
+  the same draws with the homebrew system call instead.
 - [Xenos](../../../consoles/xbox360/xenos/README.md) fetches the guest buffers,
   rasterizes the triangles and depth-tests the aircraft. The host only reads
   resolved pixels for capture. The scene uses precomputed transformation

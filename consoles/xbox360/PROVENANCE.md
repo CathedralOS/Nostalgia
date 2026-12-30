@@ -12,3 +12,12 @@ and the [Hot Chips presentation](https://old.hotchips.org/wp-content/uploads/hc_
 The flat address space, stop convention, round-robin scheduling and
 snapshot format are emulator choices. All executable test words are
 synthetic. No console firmware or game content is required.
+
+For the homebrew ring path, field references include Xenia's
+[XEX import records](https://github.com/xenia-project/xenia/blob/master/src/xenia/cpu/xex_module.cc),
+[export ordinals](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xboxkrnl/xboxkrnl_table.inc),
+[video calls](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xboxkrnl/xboxkrnl_video.cc),
+[register addresses](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/graphics_system.cc)
+and [ring sizing](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/command_processor.cc).
+Synchronous presentation on a changed write pointer and the fixed vertex
+contract are specific to this emulator.

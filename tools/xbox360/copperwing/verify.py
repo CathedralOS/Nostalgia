@@ -20,10 +20,7 @@ def read_frame(stream, width):
     return hashlib.sha256(header + pixels).digest()
 
 
-def verify(probe, directory, width=960, frames=180):
-    guest = directory / "copperwing.xex"
-    checkpoint = directory / "restored.ppm"
-    guest.write_bytes(build(width, frames))
+def loop(probe, guest, width, frames):
     hashes = []
     with subprocess.Popen([probe, "--stream", str(frames + 1), guest], stdout=subprocess.PIPE) as process:
         try:
@@ -36,11 +33,25 @@ def verify(probe, directory, width=960, frames=180):
                 process.kill()
     if len(set(hashes[:-1])) != frames or hashes[0] != hashes[-1]:
         raise ValueError("Frame sequence failed the uniqueness or rollover check")
+    return hashes
+
+
+def verify(probe, directory, width=960, frames=180):
+    guest = directory / "copperwing.xex"
+    reference = directory / "direct.xex"
+    checkpoint = directory / "restored.ppm"
+    guest.write_bytes(build(width, frames))
+    reference.write_bytes(build(width, frames, ring=False))
+    hashes = loop(probe, guest, width, frames)
+    if hashes != loop(probe, reference, width, frames):
+        raise ValueError("Ring and direct presentation differ")
     middle = frames // 2
     subprocess.run([probe, "--replay", str(middle), guest, checkpoint], check=True, timeout=120)
     if hashlib.sha256(checkpoint.read_bytes()).digest() != hashes[middle - 1]:
         raise ValueError("Stream and replay disagree")
-    print(f"{frames} distinct frames, exact rollover and matching checkpoint capture")
+    print(
+        f"{frames} distinct frames match on both submission paths, exact rollover and matching checkpoint capture"
+    )
     print("First frame SHA-256", hashes[0].hex())
 
 

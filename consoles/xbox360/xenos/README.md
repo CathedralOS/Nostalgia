@@ -7,6 +7,12 @@ Each submission starts with cleared registers, opaque black color and maximum
 identifies the offending physical packet address, raw header and work so far.
 Discard scratch pixels on any failure.
 
+`submit_ring` accepts the same packets between the consumer and producer
+indices of a power-of-two ring. Wrap is allowed between packets. Use padding
+to reach the end if a packet would straddle it. An indirect buffer is linear
+and returns to the next ring packet. The [board](../README.md) handles
+register stores, completion and writeback.
+
 ## Follow a draw
 
 1. [Packets](pm4/packet.omg) decode big-endian PM4 type 0 writes, type 2 padding

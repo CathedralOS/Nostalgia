@@ -24,8 +24,12 @@ def verify(probe: Path, directory: Path) -> None:
         expect(image, 0, f"sc retired 7 PC {IMAGE_BASE + ENTRY_OFFSET + 28}")
         expect(image, 0, "r3 42")
         expect(image[:-1], 8, "unsupported XEX")
-        for offset, value in [(0x34, 7), (0x210, 0), (HEADER_SIZE + 60, 0xFFFFFFFF),
-                              (HEADER_SIZE + 0x98 + 224 + 36, 0)]:
+        for offset, value in [
+            (0x34, 7),
+            (0x210, 0),
+            (HEADER_SIZE + 60, 0xFFFFFFFF),
+            (HEADER_SIZE + 0x98 + 224 + 36, 0),
+        ]:
             invalid = bytearray(image)
             struct.pack_into(">I", invalid, offset, value)
             expect(invalid, 8, "unsupported XEX")
@@ -42,6 +46,24 @@ def verify(probe: Path, directory: Path) -> None:
     expect(linked, 7, "imports")
     linked[0x43F] = 1
     expect(linked, 8, "unsupported XEX")
+    # Bind one xboxkrnl function. All other ordinal, library and thunk
+    # combinations below must stay unresolved.
+    stub = stack_guest().ljust(128, b"\0")
+    slot = ENTRY_OFFSET + 48
+    thunk = ENTRY_OFFSET + 64
+    video = pack_guest(stub, imports=[(0x1C3, slot, thunk)])
+    expect(video, 0, "r3 42")
+    expect(pack_guest(stub, imports=[(0x1C3, slot, 0x800)]), 7, "imports")
+    short_section = bytearray(video)
+    struct.pack_into("<I", short_section, HEADER_SIZE + 0x98 + 224 + 8, 72)
+    expect(short_section, 7, "imports")
+    for offset in (0x40C, HEADER_SIZE + slot + 3, HEADER_SIZE + thunk):
+        invalid = bytearray(video)
+        invalid[offset] ^= 1
+        expect(invalid, 7, "imports")
+    expect(pack_guest(stub, imports=[(0x1C4, slot, thunk)]), 7, "imports")
+    expect(pack_guest(stub, imports=[(0x1C3, slot, thunk), (0x1C3, slot + 4, thunk + 16)]), 7, "imports")
+    expect(pack_guest(stub, imports=[(0x1C3, slot, thunk), (0x1B6, slot + 4, thunk + 8)]), 7, "imports")
     expect(pack_guest(bytes.fromhex("80600000")), 12, "access fault retired 0")
     expect(pack_guest(bytes(4)), 11, "unsupported retired 0")
     expect(pack_guest(bytes.fromhex("48000000")), 10, "budget retired 100000")
