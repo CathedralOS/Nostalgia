@@ -1,6 +1,6 @@
 # Cartridge backup SRAM
 
-[The device](sram.omg) models an always-selected low byte lane on a linear
+[The device](sram.omg) models a low byte lane on a linear
 cartridge. The [Sega Genesis Software Development Manual, v2.0, p. 26](https://gendev.spritesmind.net/files/md/tech/Genesis%20Software%20Development%20Manual%20%5BVersion%202.0%5D%20%5B1991-07-09%5D.pdf#page=26)
 describes 8 KiB and 32 KiB of backup RAM on odd addresses in the
 $200000–$203FFF and $200000–$20FFFF windows, respectively.
@@ -14,13 +14,37 @@ also enables separate SRAM at power-on.
   with bytes `52 41 F8 20` at $1B0. Read the inclusive big-endian addresses
   at $1B4 and $1B8. Both must be odd, strictly increasing and below $400000.
   The supported device holds 2 through 32,768 bytes.
-* The declared ROM starts at zero and includes the header. The entire first
-  SRAM word must follow both the supplied image and the declared ROM end.
+* The declared ROM starts at zero and includes the header. SRAM is selected
+  at power when its first word follows both supplied and declared ROM.
   A mismatch in ROM lengths never supplies additional readable bytes.
+* Overlap requires the switchable configuration below. In that case the
+  upper 2 MiB starts in ROM mode and write protection starts clear.
 * Missing or invalid declarations leave the device disabled. No title
-  overrides, header relocation, mirroring, bank switching, EEPROM, high-lane
+  overrides, header relocation, mirroring, ROM bank switching, EEPROM, high-lane
   or 16-bit devices are inferred. Header metadata alone cannot establish
   which board a particular game used.
+
+## Cartridge register zero
+
+[Sega's Mega Drive Technical Information, Regarding MEGA DRIVE Bank Switching](https://device.report/m/55cc8ed622c4bb453d08032a76b03b32ee4e41a5f3c09382b5fecdd0afe6268d#:~:text=Regarding%20MEGA%20DRIVE%20Bank%20Switching)
+defines register zero and its reset state. We accept this register only for
+SRAM starting at $200001 and a 2–4 MiB image whose length matches the
+declared ROM end plus one. At exactly 2 MiB some boards still use the
+[switch for save RAM](https://www.plutiedev.com/lockon). We allow the switch
+there while preserving initial access for separate RAM. This is a board
+selection heuristic. Headers do not specify the wiring.
+
+Write a byte at $A130F1 or the low byte of a word at $A130F0.
+
+* D0 set selects SRAM and disconnects ROM across $200000–$3FFFFF for
+  CPU and DMA. Reads outside the declared SRAM range stop. D0 clear
+  restores the original ROM mapping and hides SRAM without erasing it.
+* D1 set protects selected SRAM. Valid writes complete without changing
+  the bytes. This follows the Sega register table and
+  [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1201-L1235).
+  [Some boards may omit protection](https://github.com/ares-emulator/ares/blob/master/ares/md/cartridge/board/linear.cpp#L55-L59).
+* Reserved bits must be zero. Reads, upper-byte writes, other mapper
+  registers, lock-on hardware and undeclared save devices stay unsupported.
 
 ## Transfers and state
 
@@ -36,7 +60,8 @@ The [console](../console.omg) owns 32 KiB of storage per instance. Every
 `power` seeds active bytes with $FF, a deterministic blank-state convention
 also used by [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/sram.c#L70-L79).
 An actual battery-backed cartridge can contain arbitrary initial values.
-CPU `reset` preserves SRAM. A checkpoint copy includes the bytes and mapping.
+CPU-only `reset` preserves SRAM and the latch. A checkpoint copy includes
+the bytes and mapping. `power` reconfigures both.
 
 After power, query `sram_size(@g)`. Zero means no supported device. Call
 `import_sram(@mutable g, @input[..])` before running or
