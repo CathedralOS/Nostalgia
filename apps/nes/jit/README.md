@@ -8,7 +8,7 @@ Run from the Nostalgia root with Silicon checked out alongside it.
 ```powershell
 $omega = (Get-Command omega -CommandType Application).Source
 & $omega build --offline --compare-tests --build-dir build/nes-jit/product apps/nes/jit/build.omg
-$runner = (Resolve-Path build/nes-jit/product/omega-program.exe).Path
+$runner = (Resolve-Path build/nes-jit/product/nostalgia_nes_jit.exe).Path
 python apps/nes/jit/verify.py $runner --omega $omega --warm 10 --frames 30 --render 1
 $cache = Join-Path $env:LOCALAPPDATA 'Nostalgia/nes-packs'
 python apps/nes/jit/verify.py $runner $rom --omega $omega --pairs 2 --cpu 20 --cache $cache
@@ -42,22 +42,29 @@ the optional paths. Supply a trusted compiler and a fresh, absolute,
 private pack directory per invocation. The host uses exclusive writes.
 Keep this directory to inspect generated code.
 
-Tier 2 profiles Tier 1 during warmup, freezes up to eight entries, then
-emits Omega. The [shared host](../../../host/tier2/README.md) can reuse
-a compiled library across processes when given the same private cache
-directory. **Anyone who can write the cache can run code as you.**
+A cold Tier 2 launch profiles Tier 1 during warmup, freezes up to
+eight entries and emits Omega. The [shared host](../../../host/tier2/README.md)
+stores both the profile and the compiled library in the private cache.
+On a profile hit, Silicon re-decodes each entry from the cartridge and
+Tier 2 can run from the first field. Requested warmup fields still run
+and consume input normally. Pass zero warmup to the direct runner to
+start timing immediately with an existing profile. For a different
+workload on the same image, use a fresh directory to train a new profile.
+**Anyone who can write the cache can run code as you.**
 Omit the last argument to compile on each launch. The verifier defaults
 to a temporary cache shared by its own subprocesses. Use `--cache` to
-retain it between runs. Each timed Tier 2 process must hit the cache.
+retain it between runs. Each timed Tier 2 process must restore both records.
 [cache_test.py](cache_test.py) checks cold loads, hits, damaged and
-truncated files and a source change under an unchanged ROM path.
+truncated files, code changes, zero warmup and live compiled links.
 
 Missing candidates or a failed build or load select Tier 1.
 Check `native_ops` and `cached_ops` for the measured window. Divide
 `ticks` by `hz` for measured seconds. The separate `compile_ticks`
-(`build` in the verifier) covers preparation, including source generation,
+(`build` in the verifier) covers profile lookup, source generation,
 cache lookup, compilation on a miss and library loading. A successful
-restore reports `cache_hit=1`.
+restore reports `cache_hit=1`. The independent `profile_hit` flag
+records successful profile reconstruction. A profile hit can still
+need compilation after a compiler or emitter change.
 
 ## Execution scope
 
@@ -77,7 +84,13 @@ visible interval ends. Tier 2 emits specialized code for each hot
 block using the shared host's 128-word state and memory calling
 convention. A single LDA poll can collapse all taken iterations into
 one load and flag update because the board guarantees stable RAM.
-A compiled entry can span up to eight visible scanlines. [Video
+Compatible successors can share the same live zero-page cells and
+registers for up to 31 direct transfers per invocation. The board validates
+the immutable bank and destination bytes before supplying a destination
+mask. The generated code debits both cycle and instruction budgets.
+The `links` counter excludes ordinary loop repetitions.
+
+A board interval can span up to 64 visible scanlines. [Video
 scheduling](../../../consoles/nes/core/video/idle.omg) bounds the window
 by the end of the field and the earliest possible mapper interrupt.
 The CPU budget also stops before a frame IRQ or sample fetch.
@@ -89,9 +102,13 @@ sprite-zero collision is impossible and two later complete tiles
 replace every shift-register bit before observation. They retain the
 OAM comparisons, scroll changes, mapper address edges and final
 sprite status sample. Complete hidden lines can advance directly to
-sprite evaluation and prefetch. Ordinary instructions in the tiered
-driver can defer video through sprite fetch and settled vertical blank
-within a scanline. Rendering still performs pixel output.
+sprite evaluation and prefetch. On long intervals the scheduler records
+which rows could contain sprites. It can omit an empty row if the next
+complete line replaces all fetch latches. IRQ timing and scroll still
+advance. Ordinary RAM and ROM cycles share this deadline and batch
+audio clocks up to the next possible IRQ or sample request. Settled
+vertical blank stops at each line boundary. Rendering still performs
+pixel output.
 
 The compiler and library loader run in the app. Other boards can
 reuse the MOS lifter by providing their own memory, timing and interrupt
@@ -101,48 +118,66 @@ No host handles or decoded instructions enter snapshots.
 
 ## Headless measurements
 
-Windows x86-64, Core i9-12900K, logical CPU 20, Omega 0.1.0 dc282c62.
-US images with [run.pads](../../../tests/nes/fleet/run.pads), 480 warmup
-fields and 500 measured fields. The burst control uses the same executable,
-ROM loader, input and reporting with lifting disabled. Each game passed
-the headless and rendered reference checks over 980 fields.
+Windows x86-64, Core i9-12900K, logical CPU 20, Omega development
+compiler from the 05825ff962779 build. US images with
+[run.pads](../../../tests/nes/fleet/run.pads), 480 warmup fields and
+500 measured fields. The burst control uses the same executable,
+ROM loader, input and reporting with lifting disabled. The host was
+under variable CPU contention throughout.
 
-[Raw samples](cache-benchmark.csv) include four timings per tier in
-orders 012210 and 210012 per variant. The audit before timing each image
-populated a fresh cache. Every timed native process reused its pack.
-The table uses the final `edges` variant. Rates divide measured fields
-by mean wall time after warmup and pack preparation.
+[Raw samples](chain-benchmark.csv) include four final timings per tier
+in orders 012210 and 210012. Each audit populated an empty cache.
+All eight timed Tier 2 launches hit both caches. Rates divide 500 by
+mean measured seconds after preparation and warmup.
 
 | Image | Burst fps | Tier 1 fps | Tier 2 fps | Tier 2 / burst | Tier 2 / Tier 1 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Contra | 281.9 | 533.4 | 678.4 | 2.41x | 1.27x |
-| Super Mario Bros. 3 | 336.2 | 518.3 | 633.8 | 1.88x | 1.22x |
+| Contra | 324.1 | 986.7 | 1106.8 | 3.41x | 1.12x |
+| Super Mario Bros. 3 | 298.7 | 811.2 | 810.7 | 2.71x | 1.00x |
 
-The geometric mean was 2.13x burst and 1.25x Tier 1. Mario fell short
-of 2x wall throughput. Host load varied throughout. Compare tiers within
-a run and treat small differences with caution. The [previous loop-only
-benchmark](benchmark.csv) used a fresh build on every native launch.
+The geometric mean was 3.04x burst and 1.06x Tier 1. Mario missed the
+3x wall target. Its Tier 1 and Tier 2 wall times were effectively tied.
+The larger scheduling windows help both tiers. Mario took 1,494 compiled
+links per sample and Contra had no compatible links in the frozen pack.
+The synthetic link program in [cache_test.py](cache_test.py) exercises
+forwarding through a shared zero-page cell.
 
 | Image | Burst Mcycles | Tier 1 Mcycles | Tier 2 Mcycles | Tier 2 / burst work per cycle |
 | --- | ---: | ---: | ---: | ---: |
-| Contra | 3389 | 2136 | 1552 | 2.18x |
-| Super Mario Bros. 3 | 3563 | 2278 | 1738 | 2.05x |
+| Contra | 3388 | 1057 | 990 | 3.42x |
+| Super Mario Bros. 3 | 3527 | 1382 | 1315 | 2.68x |
 
-These are mean measured-window CPU cycle estimates. Windows parent
-process counts exclude the child compiler. The `shared` rows capture
-the preceding run before tightening the MMC3 interrupt deadline.
-With the tighter bound Mario retired 3,037,538 native guest instructions
-instead of 3,001,728 and averaged 1,738 Mcycles versus 1,802. Contra
-uses mapper 2 and retired 3,225,061 native instructions in both runs.
+Measured CPU cycle estimates gave 3.03x burst and 1.06x Tier 1 by
+geometric mean. The process cycle counter excludes the child compiler.
+The small sample and changing load limit precision.
 
 ### Startup and short runs
 
 | Image | Cold preparation (one audit) | Median hit preparation | Mean process seconds for burst / Tier 1 / Tier 2 |
 | --- | ---: | ---: | ---: |
-| Contra | 1.754 s | 13.6 ms | 3.67 / 2.08 / 2.07 |
-| Super Mario Bros. 3 | 1.459 s | 19.3 ms | 3.20 / 2.05 / 2.03 |
+| Contra | 639 ms | 28 ms | 3.19 / 1.14 / 1.06 |
+| Super Mario Bros. 3 | 1466 ms | 64 ms | 3.60 / 1.39 / 1.52 |
 
-The hit avoids compilation. The 480 fields of profiling still run in
-each process. Counting the full launch through exit, warm-cache Tier 2
-averaged 1.67x burst and 1.01x Tier 1 by geometric mean. Reusing a pack
-does little for the steady-state rate once native code is loaded.
+Including launch, preparation and 480 warmup fields, warm Tier 2
+averaged 2.67x burst and 0.99x Tier 1 by geometric mean. The measured
+window and warmup both execute guest work. Restoring the profile allows
+the runner to use native code during warmup and avoid training again.
+
+### Incremental results
+
+The first two variants used SDK dc282c62 and one forward/reverse pair.
+From the third variant onward the runner used the newer compiler and
+two pairs. Compare variants within each SDK. The table shows mean
+parent process cycles for Tier 2, including warmup. A blank column
+in the CSV means a metric was unavailable in that runner.
+
+| CSV variant | Change | Contra Mcycles | Mario 3 Mcycles |
+| --- | --- | ---: | ---: |
+| baseline3 | Loop and one-shot packs with compiler compatibility fix | 3818 | 4104 |
+| profile3 | Profile restore and compiled links | 3063 | 3355 |
+| dev3 | Longer interrupt-bounded windows across CPU and PPU work | 2348 | 2874 |
+| empty3 | Group unoccupied lines during long hidden spans | 2221 | 2797 |
+| audio3 | Share sound deadlines with ordinary RAM and PRG cycles | 2026 | 2665 |
+
+The [original loop samples](benchmark.csv) and [first compiled cache
+samples](cache-benchmark.csv) document earlier implementations.

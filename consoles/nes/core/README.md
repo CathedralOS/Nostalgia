@@ -23,7 +23,11 @@ transfers once and can repeat a compiled loop across visible lines.
 [Video intervals](video/idle.omg) bound possible MMC3 edges and preserve
 the final interrupt sampling dots. During headless execution, a complete
 line with no possible sprite-zero collision can skip background data
-until the two prefetch tiles. Settled vertical blank can defer dots
+until the two prefetch tiles. A 64-line occupancy mask bounds empty
+rows inside an immutable interval. Plain RAM and ROM cycles can defer
+video across visible lines and batch audio until an IRQ or DMC fetch
+could change the bus. A device access drains both clocks first.
+Settled vertical blank can defer dots
 within one line while the interrupt pipeline runs on every CPU cycle.
 The caller owns the native library. Interactive stepping and ordinary
 frame execution leave this headless grouping disabled.

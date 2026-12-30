@@ -18,6 +18,8 @@ public data Engine {
     interpreted: u64;
     compiled: u64;
     calls: u64;
+    linked: u64;
+    sources: u64;
 }
 
 // Return zero without changing the packet on a miss. The binding must
@@ -41,22 +43,24 @@ machine budget(registers: @|cpu|::Cpu, board: @|board|::Board, native: bool8) ->
     reaches none {
     let sound: @|board|::Audio = @board.s.sound;
     let pin: bool8 = board.s.cart.irq || board.s.expansion.irq || sound.irq || sound.dmc_irq;
-    let limit: u64 = match native { true -> |idle|::deadline(board), false -> 255u64 };
+    let limit: u64 = match {
+        board.group_fetches -> board.burst_limit,
+        native -> |idle|::deadline(board),
+        _ -> 255u64
+    };
     let video: u64 = (limit -| board.burst_dot) / 3u64;
-    let until_irq: u64 = 29827u64 -| sound.frame;
-    let available: u64 = match (sound.mode & 192u64) == 0u64 && until_irq < video {
-        true -> until_irq, false -> video
+    let audio: u64 = match board.audio_limit > 0u64 {
+        true -> board.audio_limit -| board.audio_ticks,
+        false -> |clocking|::sound_limit(sound)
     };
     transition {
-        board.burst_dot == 0u64 || available < 5u64 || registers.jammed || registers.vectoring
+        board.burst_dot == 0u64 || video < 5u64 || audio < 5u64 || registers.jammed || registers.vectoring
             || board.s.nmi || board.s.edge || board.s.level || (board.s.p.status & 128u64) != 0u64
             || board.s.irq_poll != pin || board.s.irq_pin != pin
             || (pin && (!registers.irq_masked || (registers.p & 4u64) == 0u64))
-            || board.s.dma || sound.pending || sound.fetching || sound.startup != 0u64 || sound.shutdown != 0u64 -> 0u64,
-        sound.left == 0u64 -> available,
-        !sound.buffered || sound.bits == 0u64 -> 0u64,
-        sound.delay < available -> sound.delay,
-        _ -> available
+            || board.s.dma -> 0u64,
+        audio < video -> audio,
+        _ -> video
     }
 }
 
@@ -84,10 +88,11 @@ machine apply(
     board: @mutable |board|::Board,
     block: @|lifter|::Block,
     words: @mutable [u64; 128],
-    trips: u64
+    trips: u64,
+    prior_cycles: u64
 ) {
     let fall: bool8 = words[3] != 0u64;
-    let cycles: u64 = trips *% block.cycles -% match fall { true -> 1u64, false -> 0u64 };
+    let cycles: u64 = prior_cycles +% trips *% block.cycles -% match fall { true -> 1u64, false -> 0u64 };
     match block.writes != 0u64 {
         true -> cells(block, @mutable board.s.ram, words, true, 0u64),
         false -> {}
@@ -115,7 +120,10 @@ machine apply(
     board.s.prior_nmi = false;
     board.s.cycles = board.s.cycles +% cycles;
     board.burst_dot = board.burst_dot +% cycles *% 3u64;
-    |apu|::span_base(board, cycles)
+    match board.audio_limit > 0u64 {
+        true -> { board.audio_ticks = board.audio_ticks +% cycles; },
+        false -> |apu|::span_base(board, cycles)
+    };
 }
 
 // Resolve code while the immutable cartridge window is borrowed. A
@@ -151,7 +159,7 @@ machine try_block<Context, const Provider: Dispatch<Context>>(
         true -> 0u64,
         false -> {
             let available: u64 = budget(registers, board, slot >= 256u64);
-            let width: u64 = match block.branch == 0u64 { true -> block.body, false -> block.body +| 1u64 };
+            let width: u64 = |lifter|::width(block);
             let trips: u64 = match {
                 available < cost -> 0u64,
                 block.target == block.pc -> available / cost,
@@ -168,6 +176,22 @@ machine try_block<Context, const Provider: Dispatch<Context>>(
                     words[13] = registers.y;
                     cells(block, @mutable board.s.ram, @mutable words, false, 0u64);
                     words[31] = slot & 7u64;
+                    words[14] = available;
+                    words[15] = steps;
+                    match slot >= 256u64 && (engine.sources & (1u64 <<% (slot & 7u64))) != 0u64 {
+                        true -> {
+                            let base: u64 = registers.pc & 57344u64;
+                            let start: u64 = |cache|::mapping(@engine.pack, slot) & 0xffffffffe000u64;
+                            let end: u64 = start +% 8192u64;
+                            match start < end && end <= image.length {
+                                true -> {
+                                    words[16] = |cache|::destinations(@engine.pack, base, start, @image[start..end], |cache|::count(@engine.pack), 0u64);
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
                     let native: u64 = match slot >= 256u64 {
                         true -> Provider::invoke(context, @mutable words),
                         false -> 0u64
@@ -176,11 +200,19 @@ machine try_block<Context, const Provider: Dispatch<Context>>(
                         true -> |execute|::run(block, @mutable words),
                         false -> native
                     };
-                    let ops: u64 = done *% width;
-                    match done > 0u64 && done <= trips {
+                    let last: @|lifter|::Block = match words[17] != 0u64 {
+                        true -> @engine.pack.blocks[words[31] & 7u64],
+                        false -> block
+                    };
+                    let ops: u64 = (steps -| words[15]) +| done *| |lifter|::width(last);
+                    match done > 0u64 && done <= words[2] && ops <= steps {
                         true -> {
-                            apply(registers, board, block, @mutable words, done);
-                            |idle|::advance(image, board);
+                            engine.linked = engine.linked +% words[17];
+                            apply(registers, board, last, @mutable words, done, available -| words[14]);
+                            match !board.group_fetches {
+                                true -> |idle|::advance(image, board),
+                                false -> {}
+                            };
                             match engine.profiling && !engine.loaded && slot < 256u64 {
                                 true -> |cache|::record(@mutable engine.pack, @engine.cache.entries[slot], done),
                                 false -> {}
@@ -267,5 +299,6 @@ public machine frame<Context, const Provider: Dispatch<Context>>(
     run::<Context, Provider>(image, registers, board, engine, context, board.s.p.frames, 65535u64, 33248u64);
     |console|::finish_frame(image, board);
     board.group_fetches = false;
-    board.through_fetch = false;
+    board.burst_limit = 0u64;
+    board.audio_limit = 0u64;
 }

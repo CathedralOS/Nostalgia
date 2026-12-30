@@ -30,3 +30,14 @@ For the two-pointer path, emit a freestanding module using Silicon's source writ
 3. Join every worker before calling `close`. Discard the table, entries and image together on a mapping change. Callers own cleanup of the directory.
 
 Run the [SNES smoke test](../../apps/snes/search/README.md#generated-omega-packs) with `--omega` to exercise compilation, loading, execution and shutdown.
+
+## Persistent hot slots
+
+[profile_cache.omg](profile_cache.omg) saves Silicon hot-slot keys and
+weights for up to 256 entries. Supply a private root, a versioned ISA
+and mapping identifier, and the immutable image bytes. The profile
+checksum binds the records to that identity. Exclusive creation and two
+alternate names allow recovery after partial writes. Use a separate root
+or identity when changing workload policy. Discard incompatible keys and
+reconstruct every block from the current code before dispatch. The profile
+contains no executable code, guest snapshots or native handles.
