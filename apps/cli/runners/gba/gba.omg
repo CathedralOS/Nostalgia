@@ -1,0 +1,447 @@
+// Game Boy Advance Headless CLI Runner (`apps/cli/runners/gba/gba.omg`).
+//
+// Coordinates clean-room 16 KiB GBA BIOS generation (or explicit `--bios <path>`),
+// automatic cartridge save-media (`SRAM` / `Flash64` / `Flash128` / `EEPROM`) and
+// GPIO peripheral detection, deterministic execution (`Rgb555` 240x160 -> RGBA8),
+// optional `--tier2 [--tier2-out <dir>]` hot-block profiling & zero-`Unsafe`
+// `ArmTier2BlockProvider` component emission (`runners/gba/tier2.omg`), and
+// standard `runners/report.omg` capture & reporting.
+
+use {nostalgia_console_gba}/console.omg as gba;
+use {nostalgia_gba_core}/bios/bios.omg as clean_bios;
+use {nostalgia_gba_core}/io/cartridge.omg as gba_cart;
+use {nostalgia_gba_core}/io/gpio_rtc.omg as gba_gpio;
+use {nostalgia_host_graphics}/graphics.omg as gfx;
+use {nostalgia_host_graphics}/pixel_convert.omg as pix;
+use {nostalgia_runtime_machines}/machines.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/memory/unsafe.omg;
+use {silicon_execution}/profiler.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use cli.omg;
+use runners/gba/tier2.omg as gba_t2;
+use runners/report.omg;
+
+// ---------------------------------------------------------------------------
+// Cartridge Save-Media & GPIO Auto-Detection
+// ---------------------------------------------------------------------------
+
+machine fill_u8_slice(
+    target: @mutable [u8],
+    fill_byte: u8
+)
+    reaches none
+{
+    fill_loop(target, 0u64, fill_byte);
+
+    machine fill_loop(
+        target: @mutable [u8],
+        byte_index: u64,
+        fill_byte: u8
+    )
+        requires byte_index <= target.length
+        terminates by target.length - byte_index
+        reaches none
+    {
+        transition byte_index < target.length {
+            false -> {},
+            true -> write_one(target, byte_index, fill_byte)
+        }
+    }
+
+    machine write_one(
+        target: @mutable [u8],
+        byte_index: u64,
+        fill_byte: u8
+    )
+        requires byte_index < target.length
+        terminates by target.length - byte_index
+        reaches none
+    {
+        target [byte_index] = fill_byte;
+        fill_loop(target, byte_index + 1u64, fill_byte);
+    }
+}
+
+machine detect_gba_save_media(
+    rom_bytes: @[u8]
+) -> |gba|::SaveMediaKind
+    reaches none
+{
+    scan_tags(rom_bytes, 0u64, |gba|::SaveMediaKind::None)
+
+    machine matches_tag(
+        rom_bytes: @[u8],
+        offset: u64,
+        tag: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        transition (offset <= rom_bytes.length) && (tag.length <= rom_bytes.length - offset) {
+            false -> false,
+            true -> check_loop(rom_bytes, offset, tag, 0u64)
+        }
+
+        machine check_loop(
+            rom_bytes: @[u8],
+            offset: u64,
+            tag: @[u8],
+            tag_index: u64
+        ) -> bool8
+            requires offset <= rom_bytes.length && tag.length <= rom_bytes.length - offset && tag_index <= tag.length
+            terminates by tag.length - tag_index
+            reaches none
+        {
+            transition tag_index < tag.length {
+                false -> true,
+                true -> check_byte(rom_bytes, offset, tag, tag_index)
+            }
+        }
+
+        machine check_byte(
+            rom_bytes: @[u8],
+            offset: u64,
+            tag: @[u8],
+            tag_index: u64
+        ) -> bool8
+            requires offset <= rom_bytes.length && tag.length <= rom_bytes.length - offset && tag_index < tag.length
+            terminates by tag.length - tag_index
+            reaches none
+        {
+            transition rom_bytes[offset + tag_index] == tag[tag_index] {
+                false -> false,
+                true -> check_loop(rom_bytes, offset, tag, tag_index + 1u64)
+            }
+        }
+    }
+
+    machine scan_tags(
+        rom_bytes: @[u8],
+        offset: u64,
+        found_kind: |gba|::SaveMediaKind
+    ) -> |gba|::SaveMediaKind
+        requires offset <= rom_bytes.length
+        terminates by rom_bytes.length - offset
+        reaches none
+    {
+        transition (rom_bytes.length < 12u64) || (offset > rom_bytes.length - 12u64) {
+            true -> found_kind,
+            false -> inspect_word(rom_bytes, offset, found_kind)
+        }
+    }
+
+    machine inspect_word(
+        rom_bytes: @[u8],
+        offset: u64,
+        found_kind: |gba|::SaveMediaKind
+    ) -> |gba|::SaveMediaKind
+        requires rom_bytes.length >= 12u64 && offset <= rom_bytes.length - 12u64
+        terminates by rom_bytes.length - offset
+        reaches none
+    {
+        let first_byte: u8 = rom_bytes[offset];
+        let next_kind: |gba|::SaveMediaKind = match first_byte {
+            70u8 ->
+                match matches_tag(rom_bytes, offset, "FLASH1M_V") {
+                    true -> |gba|::SaveMediaKind::Flash128,
+                    false ->
+                        match matches_tag(rom_bytes, offset, "FLASH512_V") || matches_tag(rom_bytes, offset, "FLASH_V") {
+                            true -> |gba|::SaveMediaKind::Flash64,
+                            false -> found_kind
+                        }
+                },
+            69u8 ->
+                match matches_tag(rom_bytes, offset, "EEPROM_V") {
+                    true -> |gba|::SaveMediaKind::EepromAuto,
+                    false -> found_kind
+                },
+            83u8 ->
+                match matches_tag(rom_bytes, offset, "SRAM_V") || matches_tag(rom_bytes, offset, "SRAM_F_V") {
+                    true -> |gba|::SaveMediaKind::Sram,
+                    false -> found_kind
+                },
+            _ -> found_kind
+        };
+        let next_offset: u64 = offset + 4u64;
+        transition next_kind != |gba|::SaveMediaKind::None {
+            true -> next_kind,
+            false -> scan_tags(rom_bytes, next_offset, found_kind)
+        }
+    }
+}
+
+machine save_ram_init_byte(
+    save_kind: |gba|::SaveMediaKind
+) -> u8
+    reaches none
+{
+    transition save_kind == |gba|::SaveMediaKind::None {
+        true -> 0x00u8,
+        false -> 0xFFu8
+    }
+}
+
+machine detect_gba_gpio_device(
+    rom_bytes: @[u8]
+) -> |gba_gpio|::GpioDeviceKind
+    reaches none
+{
+    transition rom_bytes.length < 0xB0u64 {
+        true -> |gba_gpio|::GpioDeviceKind::None,
+        false -> inspect_game_code(rom_bytes)
+    }
+
+    machine inspect_game_code(
+        rom_bytes: @[u8]
+    ) -> |gba_gpio|::GpioDeviceKind
+        requires rom_bytes.length >= 0xB0u64
+        reaches none
+    {
+        let code0: u8 = rom_bytes[0xACu64];
+        let code1: u8 = rom_bytes[0xADu64];
+        let code2: u8 = rom_bytes[0xAEu64];
+        let is_poke_rtc: bool8 = ((code0 == 65u8) && (code1 == 88u8) && ((code2 == 86u8) || (code2 == 80u8))) || ((code0 == 66u8) && (code1 == 80u8)
+            && (code2 == 69u8));
+        let is_boktai: bool8 = (code0 == 85u8) && (code1 == 51u8);
+        let is_wario_gyro: bool8 = (code0 == 82u8) && (code1 == 90u8) && (code2 == 87u8);
+        let is_drill: bool8 = (code0 == 86u8) && (code1 == 52u8) && (code2 == 57u8);
+        transition {
+            is_boktai -> |gba_gpio|::GpioDeviceKind::RtcAndSolar,
+            is_poke_rtc -> |gba_gpio|::GpioDeviceKind::Rtc,
+            is_wario_gyro -> |gba_gpio|::GpioDeviceKind::GyroAndRumble,
+            is_drill -> |gba_gpio|::GpioDeviceKind::RumbleOnly,
+            _ -> |gba_gpio|::GpioDeviceKind::None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GBA Headless Runner Entrypoint (`Rgb555` 240x160 -> RGBA8)
+// ---------------------------------------------------------------------------
+
+public machine run_gba_rom(
+    rom_bytes: @[u8],
+    input_path: @[u8],
+    config: @|cli|::CliConfig
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let ram_alloc: |pages|::ZeroedAllocation<|gba|::GbaRamBuffers> = |pages|::allocate_zeroed::<|gba|::GbaRamBuffers>(1u64);
+    transition ram_alloc {
+        |pages|::ZeroedAllocation::<|gba|::GbaRamBuffers>::Failed -> |cli|::fail_error("failed allocating GbaRamBuffers"),
+        |pages|::ZeroedAllocation::<|gba|::GbaRamBuffers>::Ready { storage } -> blocks? alloc_cache(rom_bytes, input_path, config, move storage)
+    }
+
+    machine alloc_cache(
+        rom_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        ram_storage: |pages|::PageBuffer<|gba|::GbaRamBuffers>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable ram_buf: |pages|::PageBuffer<|gba|::GbaRamBuffers> = move ram_storage;
+        let cache_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(size_of::<|gba|::GbaExecutionCache>());
+        let code: i32 = match cache_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating GbaExecutionCache"),
+            |pages|::ZeroedAllocation::Ready { storage as cache_storage } ->
+                blocks? hold_cache(rom_bytes, input_path, config, @mutable ram_buf, move cache_storage)
+        };
+        |pages|::release_plain::<|gba|::GbaRamBuffers>(move ram_buf);
+        code
+    }
+
+    machine hold_cache(
+        rom_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        ram_buf: @mutable |pages|::PageBuffer<|gba|::GbaRamBuffers>,
+        cache_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable cache_buf: |pages|::PageBuffer<u8> = move cache_storage;
+        let ram_slice: @mutable [|gba|::GbaRamBuffers] = |pages|::as_mut_slice::<|gba|::GbaRamBuffers>(ram_buf);
+        let exec_cache: @mutable |gba|::GbaExecutionCache = |unsafe|::borrow_mutable_at::<|gba|::GbaExecutionCache>(cache_buf.base);
+        $exec_cache = |gba|::create_execution_cache();
+        let code: i32 = match ram_slice.length >= 1u64 {
+            false -> |cli|::fail_error("invalid GBA buffer slice"),
+            true -> blocks? prepare_bios_and_run(rom_bytes, input_path, config, @mutable ram_slice[0u64], exec_cache)
+        };
+        |pages|::release_plain::<u8>(move cache_buf);
+        code
+    }
+
+    machine prepare_bios_and_run(
+        rom_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        ram_buffers: @mutable |gba|::GbaRamBuffers,
+        exec_cache: @mutable |gba|::GbaExecutionCache
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable bios_bytes: [u8; 16384];
+        let bios_ready: bool8 = match config.has_bios {
+            true -> {
+                let loaded_bytes: u64 = blocks? |cli|::read_prefix_from_path(|cli|::cli_path_view(@config.bios_path), @mutable bios_bytes[..]);
+                loaded_bytes == |clean_bios|::CLEANROOM_BIOS_SIZE
+            },
+            false -> {
+                _ = |clean_bios|::generate_cleanroom_gba_bios(@mutable bios_bytes[..]);
+                true
+            }
+        };
+        transition bios_ready {
+            false -> |cli|::fail_error("failed reading 16 KiB GBA BIOS image from --bios"),
+            true -> blocks? exec_gba(@bios_bytes[..], rom_bytes, input_path, config, ram_buffers, exec_cache)
+        }
+    }
+
+    machine step_cached_frames<'mem>(
+        console: @mutable |gba|::GbaConsole<'mem>,
+        exec_cache: @mutable |gba|::GbaExecutionCache,
+        remaining: u64,
+        acc_cycles: u64
+    ) -> u64
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 {
+            false -> acc_cycles,
+            true -> step_one(console, exec_cache, remaining, acc_cycles)
+        }
+
+        machine step_one<'step>(
+            console: @mutable |gba|::GbaConsole<'step>,
+            exec_cache: @mutable |gba|::GbaExecutionCache,
+            remaining: u64,
+            acc_cycles: u64
+        ) -> u64
+            requires remaining > 0u64
+            terminates by remaining
+            reaches none
+        {
+            let outcome: |gba|::GbaStepOutcome = |gba|::step_frame_with_cache(console, exec_cache);
+            step_cached_frames(console, exec_cache, remaining - 1u64, acc_cycles +% outcome.cycles_executed)
+        }
+    }
+
+    machine exec_gba<'mem>(
+        bios_bytes: @'mem [u8],
+        rom_bytes: @'mem [u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        ram_buffers: @'mem mutable |gba|::GbaRamBuffers,
+        exec_cache: @mutable |gba|::GbaExecutionCache
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let save_kind: |gba|::SaveMediaKind = detect_gba_save_media(rom_bytes);
+        fill_u8_slice(@mutable ram_buffers.save_ram[..], save_ram_init_byte(save_kind));
+
+        let backing: |gba|::GbaMemoryBacking<'mem> = |gba|::bind_ram_buffers(bios_bytes, rom_bytes, ram_buffers);
+        mutable profile: |gba|::GbaDeterministicProfile = |gba|::default_deterministic_profile(true);
+        profile.tier1_enabled = !config.force_tier0;
+        profile.tier2_enabled = false;
+        mutable console: |gba|::GbaConsole<'mem> = |gba|::create_console(backing, profile, |machines|::make_machine_id(0u32));
+        let _loaded: |gba|::GbaCartridgeLoadResult = |gba|::load_rom_cartridge(@mutable console, rom_bytes, save_kind);
+        let gpio_dev: |gba_gpio|::GpioDeviceKind = detect_gba_gpio_device(rom_bytes);
+        match gpio_dev != |gba_gpio|::GpioDeviceKind::None {
+            true -> |gba_cart|::set_cartridge_gpio_device(@mutable console.core.board.cartridge, gpio_dev),
+            false -> {}
+        };
+        |gba|::flush_execution_cache(@mutable console, exec_cache);
+
+        let profile_frames: u64 = match config.enable_tier2 {
+            false -> 0u64,
+            true ->
+                match config.frames > |gba_t2|::GBA_TIER2_MAX_PROFILE_FRAMES {
+                    true -> |gba_t2|::GBA_TIER2_MAX_PROFILE_FRAMES,
+                    false -> config.frames
+                }
+        };
+        let fast_frames: u64 = config.frames - profile_frames;
+        mutable hot_profiler: |profiler|::HotBlockProfiler<512> = |profiler|::create_hot_block_profiler::<512u64>();
+
+        let start_inst: |time|::Instant = |time|::instant_now();
+        let fast_cycles: u64 = step_cached_frames(@mutable console, exec_cache, fast_frames, 0u64);
+        let prof_cycles: u64 = match profile_frames > 0u64 {
+            true -> |gba_t2|::run_profiled_gba_frames(@mutable console, @mutable hot_profiler, profile_frames),
+            false -> 0u64
+        };
+        let cycles_exec: u64 = fast_cycles +% prof_cycles;
+        let elapsed_us: u64 = |report|::duration_to_us(|time|::elapsed_since(start_inst));
+        let session_cycles: u64 = |report|::advance_session_for_frames(|machines|::ConsoleKind::Gba, |report|::GBA_FRAME_PS, config.frames);
+
+        match config.enable_tier2 {
+            true -> blocks? |gba_t2|::export_gba_cli_tier2_pack(rom_bytes, @hot_profiler, config),
+            false -> {}
+        };
+
+        let pixel_count: u64 = |gba|::GBA_FRAMEBUFFER_PIXELS;
+        let rgba_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(pixel_count *% 4u64);
+        transition rgba_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating GBA RGBA8 buffer"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? finish_gba(@console, input_path, config, cycles_exec, elapsed_us, session_cycles, move storage)
+        }
+    }
+
+    machine finish_gba<'mem>(
+        console: @|gba|::GbaConsole<'mem>,
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        cycles_exec: u64,
+        elapsed_us: u64,
+        session_cycles: u64,
+        storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable rgba_buf: |pages|::PageBuffer<u8> = move storage;
+        let rgba_mut: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rgba_buf);
+        let fb_rgb555: @[u16] = |gba|::pixel_buffer_rgb555(console);
+        let written: u64 = |pix|::convert_rgb555_words_to_rgba8(fb_rgb555, |gba|::GBA_FRAMEBUFFER_PIXELS, rgba_mut);
+        let frame_hash: u64 = |gfx|::fnv1a_hash_bytes(@rgba_mut[..], written);
+        let ppm_bytes: u64 = blocks? |report|::maybe_write_ppm_capture(@rgba_mut[..], |gba|::GBA_SCREEN_WIDTH, |gba|::GBA_SCREEN_HEIGHT, config);
+        |pages|::release_plain::<u8>(move rgba_buf);
+
+        let summary: |report|::RunSummary = |report|::RunSummary {
+            ok: !config.has_capture || (ppm_bytes > 0u64),
+            frames_completed: console.frame_index,
+            cycles_executed: cycles_exec,
+            session_cycles: session_cycles,
+            state_hash: |gba|::state_hash(console),
+            frame_hash: frame_hash,
+            width: |gba|::GBA_SCREEN_WIDTH,
+            height: |gba|::GBA_SCREEN_HEIGHT,
+            elapsed_us: elapsed_us,
+            dvd_reads: 0u64,
+            dvd_bytes: 0u64,
+            ppm_written: ppm_bytes > 0u64,
+            ppm_bytes: ppm_bytes
+        };
+        |report|::print_run_report("GBA", input_path, config, @summary);
+        transition summary.ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    }
+}

@@ -1,13 +1,14 @@
 # `apps/cli` (`nostalgia_cli`)
 
-Unified headless multi-console CLI for **Nostalgia**, supporting all five Gen III–VII consoles (**NES**, **SNES**, **GBA**, **GameCube**, **Wii**) over shared `runtime/sessions`, `media/{cartridges,discs}`, and `host/{library,graphics}` pillars.
+Unified headless multi-console CLI for **Nostalgia**, supporting **NES**, **SNES**, **N64**, **GBC/GB**, **GBA**, **PlayStation 1**, **GameCube**, and **Wii** over shared `runtime/sessions`, `media/{cartridges,discs}`, and `host/{library,graphics}` pillars.
 
 ## Commands
 
 ```text
 nostalgia inspect <path>
-nostalgia run <path> [--console auto|nes|snes|gba|gc|wii] [--frames N] [--capture out.ppm]
-nostalgia capture <path> --frames N --out <file.ppm>
+nostalgia run <path> [--console auto|nes|snes|n64|gbc|gba|ps1|gc|wii] [--frames N] [--capture out.ppm]
+nostalgia run <rom.gba> [--bios <gba_bios.bin>] [--tier2] [--tier2-out <dir>] [--frames N] [--capture out.ppm]
+nostalgia capture <path> [--console auto|nes|snes|n64|gbc|gba|ps1|gc|wii] --frames N --out <file.ppm>
 nostalgia tas <movie.ntas> [--rom <path>] [--verify]
 nostalgia help
 ```
@@ -17,8 +18,11 @@ nostalgia help
 - `build.omg` — Application manifest producing `nostalgia_cli`.
 - `main.omg` — Entry point (`main`) dispatching CLI commands.
 - `cli.omg` — Argument parsing, `CliConfig`, decimal/hex formatting, and bounded file I/O helpers.
-- `inspect.omg` — Multi-console ROM & optical disc header inspector (iNES/NES 2.0, SNES LoROM/HiROM/ExHiROM/SMC/ZIP, GBA, GameCube/Wii ISO/GCM/RVZ/WIA/WBFS/NKit, standalone `.dol`).
-- `runner.omg` — Unified 5-console headless boot & frame execution over `runtime/sessions::Session` + `UniverseTime`, raw/RVZ optical disc streaming, RGBA8 conversion (`host/graphics`), and binary PPM P6 capture (`host/graphics/ppm.omg`).
+- `inspect.omg` — Multi-console ROM & optical disc header inspector (iNES/NES 2.0, SNES LoROM/HiROM/ExHiROM/SMC/ZIP, N64, Game Boy / Game Boy Color `.gb`/`.gbc`, GBA, PlayStation 1 CUE/BIN/CHD/PS-X EXE, GameCube/Wii ISO/GCM/RVZ/WIA/WBFS/NKit, standalone `.dol`).
+- `runner.omg` — Unified multi-console headless boot & frame execution over `runtime/sessions::Session` + `UniverseTime`, raw/RVZ optical disc streaming, RGBA8 conversion (`host/graphics`), and binary PPM P6 capture (`host/graphics/ppm.omg`).
+- `runners/gba/` — Game Boy Advance headless runner (`gba.omg`: clean-room 16 KiB BIOS by default or `--bios`, save-media & GPIO auto-detection) and hot-block profiler / zero-`Unsafe` `ArmTier2BlockProvider` component emitter (`tier2.omg`).
+- `runners/gbc_player.omg` — Game Boy / Game Boy Color (`CGB-001`) headless runner and `.gb`/`.gbc` extension + Nintendo logo detector.
+- `runners/ps1/` — PlayStation 1 headless runner (`ps1.omg`), media loader (`media.omg`), capture (`capture.omg`), and zero-`Unsafe` `MipsTier2Pack` emitter (`tier2.omg`).
 - `tas_runner.omg` — Deterministic `NTAS0002` (`.ntas` v2) movie parser, validator, and `UniverseTime` replayer.
 
 ## Checking GameCube retail input
@@ -79,4 +83,4 @@ If the budget expires without a match, the CLI returns a nonzero status and stil
 
 ## Dependency Direction
 
-`apps/cli` composes strictly downward onto `consoles/{nes,snes,gba,gamecube,wii}`, `host/{graphics,library}`, `media/{cartridges,discs}`, `runtime/{machines,execution,timeline,sessions}`, external `../Silicon/{core,ppc,arm}`, and `{system}`.
+`apps/cli` composes strictly downward onto `consoles/{nes,snes,n64,gbc,gba,ps1,gamecube,wii}`, `host/{graphics,library}`, `media/{cartridges,discs}`, `runtime/{machines,execution,timeline,sessions}`, external `../Silicon/{core,execution,mips,ppc,arm,sm83}`, and `{system}`.
