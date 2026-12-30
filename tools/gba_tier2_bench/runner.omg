@@ -1,0 +1,688 @@
+// Whole-Frame GBA Tier 0 vs Tier 1 vs Tier 2 Provider Verifier & Benchmark.
+//
+// Runs 180 full GBA frames (+ 1 boot/warmup frame + Frame 182 logic-only
+// re-render parity frame) across all 6 execution configurations:
+//   1. Tier 0 (Full Render)
+//   2. Tier 1 (Full Render)
+//   3. Tier 2 Provider (`GbaHotTier2Provider`, Full Render)
+//   4. Tier 0 (Logic-Only Headless)
+//   5. Tier 1 (Logic-Only Headless)
+//   6. Tier 2 Provider (`GbaHotTier2Provider`, Logic-Only Headless)
+//
+// Asserts 100% bit-exact parity across all 16 GPRs, CPSR, PC, `total_cycles`,
+// full 256 KiB EWRAM / 32 KiB IWRAM / 96 KiB VRAM / 1 KiB OAM FNV-1a hashes,
+// Frame 181 rendered 240x160 RGB555 framebuffer hash, and Frame 182
+// post-logic-only re-rendered framebuffer hash. Zero `unsafe`, zero Python.
+
+use {nostalgia_console_gba}/console.omg as gba;
+use {nostalgia_gba_core}/bios/bios.omg as clean_bios;
+use {nostalgia_gba_core}/bus/memory_map.omg as gba_mem;
+use {nostalgia_runtime_machines}/machines.omg as rt_machines;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {silicon_core}/binary_codec.omg as codec;
+use {silicon_core}/fault.omg as silicon_fault;
+use {silicon_execution}/source_writer.omg as writer;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg;
+use workloads.omg;
+
+data BenchMemory {
+    bios: [u8; 16384];
+    rom: [u8; 4096];
+    ram: |gba|::GbaRamBuffers;
+    cache: |gba|::GbaExecutionCache;
+}
+
+data PrintBuf {
+    bytes: [u8; 16384];
+}
+
+data ConfigResult [copy] {
+    passed_step: bool8;
+    header_valid: bool8;
+    elapsed_ns: u64;
+    gpr: [u32; 16];
+    cpsr: u32;
+    total_cycles: u64;
+    ewram_hash: u64;
+    iwram_hash: u64;
+    vram_hash: u64;
+    oam_hash: u64;
+    fb_hash_frame_n: u64;
+    fb_hash_frame_n1: u64;
+    tier1_blocks: u64;
+    tier2_blocks: u64;
+    guest_frame_counter: u32;
+    guest_checksum: u32;
+}
+
+machine nonzero_u64(
+    v: u64
+) -> u64
+    ensures result > 0u64
+    reaches none
+{
+    transition v > 0u64 {
+        true -> v,
+        false -> 1u64
+    }
+}
+
+machine ticks_to_ns(
+    delta_ticks: u64,
+    ticks_per_sec: u64
+) -> u64
+    reaches none
+{
+    let freq: u64 = nonzero_u64(ticks_per_sec);
+    let secs: u64 = delta_ticks / freq;
+    let rem: u64 = delta_ticks % freq;
+    let rem_ns: u64 = (rem *% 1_000_000_000u64) / freq;
+    (secs *% 1_000_000_000u64) +% rem_ns
+}
+
+machine fps_hundredths(
+    frames: u64,
+    elapsed_ns: u64
+) -> u64
+    reaches none
+{
+    let denom: u64 = nonzero_u64(elapsed_ns);
+    // FPS = frames * 1e9 / elapsed_ns -> hundredths = frames * 1e11 / elapsed_ns
+    // Divide numerator/denominator by 1000 via microsecond scaling to avoid u64 overflow:
+    let elapsed_us: u64 = nonzero_u64(denom / 1000u64);
+    (frames *% 100_000_000u64) / elapsed_us
+}
+
+machine speedup_hundredths(
+    baseline_ns: u64,
+    target_ns: u64
+) -> u64
+    reaches none
+{
+    let denom: u64 = nonzero_u64(target_ns);
+    (baseline_ns *% 100u64) / denom
+}
+
+machine append_fixed2(
+    buf: @mutable [u8],
+    cursor: u64,
+    hundredths: u64
+) -> u64
+    requires cursor <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let whole: u64 = hundredths / 100u64;
+    let frac: u64 = hundredths % 100u64;
+    let c1: u64 = |writer|::append_dec_u64(buf, cursor, whole);
+    let c2: u64 = |writer|::append_byte(buf, c1, 46u8);
+    let c3: u64 = |writer|::append_byte(buf, c2, ((frac / 10u64) as u8) +% 48u8);
+    |writer|::append_byte(buf, c3, ((frac % 10u64) as u8) +% 48u8)
+}
+
+machine append_hex_u64(
+    buf: @mutable [u8],
+    cursor: u64,
+    val: u64
+) -> u64
+    requires cursor <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let c0: u64 = |writer|::append_bytes(buf, cursor, @"0x" [..]);
+    emit_nibbles(buf, c0, val, 16u64)
+
+    machine emit_nibbles(
+        buf: @mutable [u8],
+        cur: u64,
+        val: u64,
+        rem: u64
+    ) -> u64
+        requires cur <= buf.length && rem <= 16u64
+        ensures result <= buf.length
+        terminates by rem
+        reaches none
+    {
+        transition rem > 0u64 {
+            false -> cur,
+            true -> emit_one(buf, cur, val, rem)
+        }
+    }
+
+    machine emit_one(
+        buf: @mutable [u8],
+        cur: u64,
+        val: u64,
+        rem: u64
+    ) -> u64
+        requires cur <= buf.length && rem > 0u64 && rem <= 16u64
+        ensures result <= buf.length
+        terminates by rem
+        reaches none
+    {
+        let shift: u64 = (rem - 1u64) * 4u64;
+        let nib: u8 = ((val >> shift) & 0xFu64) as u8;
+        let ch: u8 = match nib < 10u8 {
+            true -> nib +% 48u8,
+            false -> (nib - 10u8) +% 65u8
+        };
+        let next_cur: u64 = |writer|::append_byte(buf, cur, ch);
+        emit_nibbles(buf, next_cur, val, rem - 1u64)
+    }
+}
+
+machine fnv1a_bytes(
+    data: @[u8]
+) -> u64
+    reaches none
+{
+    hash_step(data, 0u64, |codec|::FNV1A_OFFSET_BASIS_64)
+
+    machine hash_step(
+        data: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx <= data.length
+        terminates by data.length - idx
+        reaches none
+    {
+        transition idx < data.length {
+            false -> acc,
+            true -> mix_one(data, idx, acc)
+        }
+    }
+
+    machine mix_one(
+        data: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx < data.length
+        terminates by data.length - idx
+        reaches none
+    {
+        let next_acc: u64 = (acc ^ (data[idx] as u64)) *% |codec|::FNV1A_PRIME_64;
+        hash_step(data, idx + 1u64, next_acc)
+    }
+}
+
+machine read_u32_le(
+    buf: @[u8],
+    off: u64
+) -> u32
+    reaches none
+{
+    transition (buf.length >= 4u64) && (off <= (buf.length - 4u64)) {
+        false -> 0u32,
+        true -> load_w(buf, off)
+    }
+
+    machine load_w(
+        buf: @[u8],
+        off: u64
+    ) -> u32
+        requires buf.length >= 4u64 && off <= buf.length - 4u64
+        reaches none
+    {
+        (buf[off] as u32) | ((buf[off + 1u64] as u32) <<% 8u32) | ((buf[off + 2u64] as u32) <<% 16u32) | ((buf[off + 3u64] as u32) <<% 24u32)
+    }
+}
+
+machine zero_u8_slice(
+    buf: @mutable [u8]
+)
+    reaches none
+{
+    loop_clear(buf, 0u64);
+
+    machine loop_clear(
+        buf: @mutable [u8],
+        idx: u64
+    )
+        requires idx <= buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        transition idx < buf.length {
+            false -> {},
+            true -> write_zero(buf, idx)
+        }
+    }
+
+    machine write_zero(
+        buf: @mutable [u8],
+        idx: u64
+    )
+        requires idx < buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        buf[idx] = 0u8;
+        loop_clear(buf, idx + 1u64);
+    }
+}
+
+machine zero_u16_slice(
+    buf: @mutable [u16]
+)
+    reaches none
+{
+    loop_clear(buf, 0u64);
+
+    machine loop_clear(
+        buf: @mutable [u16],
+        idx: u64
+    )
+        requires idx <= buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        transition idx < buf.length {
+            false -> {},
+            true -> write_zero(buf, idx)
+        }
+    }
+
+    machine write_zero(
+        buf: @mutable [u16],
+        idx: u64
+    )
+        requires idx < buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        buf[idx] = 0u16;
+        loop_clear(buf, idx + 1u64);
+    }
+}
+
+machine clear_ram_buffers(
+    ram: @mutable |gba|::GbaRamBuffers
+)
+    reaches none
+{
+    zero_u8_slice(@mutable ram.ewram[..]);
+    zero_u8_slice(@mutable ram.iwram[..]);
+    zero_u8_slice(@mutable ram.palette_ram[..]);
+    zero_u8_slice(@mutable ram.vram[..]);
+    zero_u8_slice(@mutable ram.oam[..]);
+    zero_u8_slice(@mutable ram.save_ram[..]);
+    zero_u16_slice(@mutable ram.framebuffer[..]);
+}
+
+machine run_frames_loop<'mem>(
+    console: @mutable |gba|::GbaConsole<'mem>,
+    cache: @mutable |gba|::GbaExecutionCache,
+    use_cache: bool8,
+    remaining_frames: u64
+) -> bool8
+    terminates by remaining_frames
+    reaches none
+{
+    transition remaining_frames > 0u64 {
+        false -> true,
+        true -> step_one(console, cache, use_cache, remaining_frames)
+    }
+
+    machine step_one(
+        console: @mutable |gba|::GbaConsole<'mem>,
+        cache: @mutable |gba|::GbaExecutionCache,
+        use_cache: bool8,
+        remaining_frames: u64
+    ) -> bool8
+        requires remaining_frames > 0u64
+        terminates by remaining_frames
+        reaches none
+    {
+        let out: |gba|::GbaStepOutcome = match use_cache {
+            true -> |gba|::step_frame_with_cache(console, cache),
+            false -> |gba|::step_frame(console)
+        };
+        let ok: bool8 = out.disposition in |silicon_fault|::StepDisposition::Completed;
+        transition ok {
+            false -> false,
+            true -> run_frames_loop(console, cache, use_cache, remaining_frames - 1u64)
+        }
+    }
+}
+
+machine run_configuration(
+    mem: @mutable BenchMemory,
+    ticks_per_sec: u64,
+    tier1_enabled: bool8,
+    tier2_enabled: bool8,
+    logic_only: bool8
+) -> ConfigResult
+    reaches |time_host|::TimeHost
+{
+    clear_ram_buffers(@mutable mem.ram);
+    |gba_mem|::reset_execution_cache(@mutable mem.cache);
+    mem.cache.synced_epoch = 0u64;
+
+    let backing: |gba|::GbaMemoryBacking = |gba|::bind_ram_buffers(@mem.bios[..], @mem.rom[..], @mutable mem.ram);
+    mutable profile: |gba|::GbaDeterministicProfile = |gba|::default_deterministic_profile(true);
+    profile.tier1_enabled = tier1_enabled;
+    profile.tier2_enabled = tier2_enabled;
+
+    mutable console: |gba|::GbaConsole = |gba|::create_console(backing, profile, |rt_machines|::make_machine_id(0u32));
+    let load_res: |gba|::GbaCartridgeLoadResult = |gba|::load_rom_cartridge(@mutable console, @mem.rom[..], |gba|::SaveMediaKind::None);
+    |gba|::set_tier1_enabled(@mutable console, tier1_enabled);
+    |gba|::set_tier2_enabled(@mutable console, tier2_enabled);
+    |gba|::set_logic_only(@mutable console, logic_only);
+
+    let use_cache: bool8 = tier1_enabled || tier2_enabled;
+    let warm_ok: bool8 = run_frames_loop(@mutable console, @mutable mem.cache, use_cache, |workloads|::BENCH_WARMUP_FRAMES);
+
+    let t0: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let run_ok: bool8 = match warm_ok {
+        true -> run_frames_loop(@mutable console, @mutable mem.cache, use_cache, |workloads|::BENCH_MEASURED_FRAMES),
+        false -> false
+    };
+    let t1: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let elapsed_ns: u64 = ticks_to_ns(t1 -% t0, ticks_per_sec);
+
+    // Capture full architectural snapshot at end of Frame 181 (after warmup + 180 measured frames).
+    let snap_gpr: [u32; 16] = console.core.cpu.gpr;
+    let snap_cpsr: u32 = console.core.cpu.cpsr;
+    let snap_cycles: u64 = console.core.cpu.total_cycles;
+    let snap_t1_blocks: u64 = console.core.tier1_blocks_executed;
+    let snap_t2_blocks: u64 = console.core.tier2_blocks_executed;
+    let snap_fb_n: u64 = |gba|::framebuffer_hash(@console);
+    let snap_ewram: u64 = fnv1a_bytes(@console.core.memory.ewram[..]);
+    let snap_iwram: u64 = fnv1a_bytes(@console.core.memory.iwram[..]);
+    let snap_vram: u64 = fnv1a_bytes(@console.core.memory.vram[..]);
+    let snap_oam: u64 = fnv1a_bytes(@console.core.memory.oam[..]);
+    let snap_fc: u32 = read_u32_le(@console.core.memory.iwram[..], 0x6000u64);
+    let snap_chk: u32 = read_u32_le(@console.core.memory.iwram[..], 0x6004u64);
+
+    // Re-enable full pixel rendering and run Frame 182 so logic-only configs prove
+    // bit-exact framebuffer parity when rendering resumes on Frame N+1.
+    |gba|::set_logic_only(@mutable console, false);
+    let rerender_ok: bool8 = match run_ok {
+        true -> run_frames_loop(@mutable console, @mutable mem.cache, use_cache, 1u64),
+        false -> false
+    };
+    let snap_fb_n1: u64 = |gba|::framebuffer_hash(@console);
+
+    ConfigResult {
+        passed_step: warm_ok && run_ok && rerender_ok,
+        header_valid: load_res.header.checksum_valid && load_res.header.arm_branch_valid,
+        elapsed_ns: elapsed_ns,
+        gpr: snap_gpr,
+        cpsr: snap_cpsr,
+        total_cycles: snap_cycles,
+        ewram_hash: snap_ewram,
+        iwram_hash: snap_iwram,
+        vram_hash: snap_vram,
+        oam_hash: snap_oam,
+        fb_hash_frame_n: snap_fb_n,
+        fb_hash_frame_n1: snap_fb_n1,
+        tier1_blocks: snap_t1_blocks,
+        tier2_blocks: snap_t2_blocks,
+        guest_frame_counter: snap_fc,
+        guest_checksum: snap_chk
+    }
+}
+
+machine gprs_equal(
+    left: @[u32; 16],
+    right: @[u32; 16]
+) -> bool8
+    reaches none
+{
+    cmp(left, right, 0u64)
+
+    machine cmp(
+        left: @[u32; 16],
+        right: @[u32; 16],
+        idx: u64
+    ) -> bool8
+        requires idx <= 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition idx < 16u64 {
+            false -> true,
+            true -> check_one(left, right, idx)
+        }
+    }
+
+    machine check_one(
+        left: @[u32; 16],
+        right: @[u32; 16],
+        idx: u64
+    ) -> bool8
+        requires idx < 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition left[idx] == right[idx] {
+            false -> false,
+            true -> cmp(left, right, idx + 1u64)
+        }
+    }
+}
+
+machine architectural_parity(
+    reference: @ConfigResult,
+    candidate: @ConfigResult,
+    check_frame_n_fb: bool8
+) -> bool8
+    reaches none
+{
+    let regs_ok: bool8 = gprs_equal(@reference.gpr, @candidate.gpr)
+        && (reference.cpsr == candidate.cpsr)
+        && (reference.total_cycles == candidate.total_cycles);
+    let ram_ok: bool8 = (reference.ewram_hash == candidate.ewram_hash)
+        && (reference.iwram_hash == candidate.iwram_hash)
+        && (reference.vram_hash == candidate.vram_hash)
+        && (reference.oam_hash == candidate.oam_hash)
+        && (reference.guest_frame_counter == candidate.guest_frame_counter)
+        && (reference.guest_checksum == candidate.guest_checksum);
+    let fb_n_ok: bool8 = match check_frame_n_fb {
+        true -> reference.fb_hash_frame_n == candidate.fb_hash_frame_n,
+        false -> true
+    };
+    let fb_n1_ok: bool8 = reference.fb_hash_frame_n1 == candidate.fb_hash_frame_n1;
+    candidate.passed_step && candidate.header_valid && regs_ok && ram_ok && fb_n_ok && fb_n1_ok
+}
+
+machine append_row(
+    buf: @mutable [u8],
+    cursor: u64,
+    label: @[u8],
+    mode: @[u8],
+    res: @ConfigResult,
+    baseline_ns: u64,
+    ok: bool8
+) -> u64
+    requires cursor <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let ms_hundredths: u64 = (res.elapsed_ns / 10_000u64);
+    let fps_h: u64 = fps_hundredths(|workloads|::BENCH_MEASURED_FRAMES, res.elapsed_ns);
+    let spd_h: u64 = speedup_hundredths(baseline_ns, res.elapsed_ns);
+    let c1: u64 = |writer|::append_bytes(buf, cursor, @"| " [..]);
+    let c2: u64 = |writer|::append_bytes(buf, c1, label);
+    let c3: u64 = |writer|::append_bytes(buf, c2, @" | " [..]);
+    let c4: u64 = |writer|::append_bytes(buf, c3, mode);
+    let c5: u64 = |writer|::append_bytes(buf, c4, @" | " [..]);
+    let c6: u64 = append_fixed2(buf, c5, ms_hundredths);
+    let c7: u64 = |writer|::append_bytes(buf, c6, @" ms | " [..]);
+    let c8: u64 = append_fixed2(buf, c7, fps_h);
+    let c9: u64 = |writer|::append_bytes(buf, c8, @" FPS | " [..]);
+    let c10: u64 = append_fixed2(buf, c9, spd_h);
+    let c11: u64 = |writer|::append_bytes(buf, c10, @"x | " [..]);
+    let c12: u64 = |writer|::append_dec_u64(buf, c11, res.tier2_blocks);
+    let c13: u64 = |writer|::append_bytes(buf, c12, @" | " [..]);
+    let status: @[u8] = match ok {
+        true -> @"PASS (bit-exact)" [..],
+        false -> @"FAIL" [..]
+    };
+    let c14: u64 = |writer|::append_bytes(buf, c13, status);
+    |writer|::append_bytes(buf, c14, @" |\n" [..])
+}
+
+machine append_diag(
+    buf: @mutable [u8],
+    cursor: u64,
+    label: @[u8],
+    res: @ConfigResult
+) -> u64
+    requires cursor <= buf.length
+    ensures result <= buf.length
+    reaches none
+{
+    let c1: u64 = |writer|::append_bytes(buf, cursor, @"  [" [..]);
+    let c2: u64 = |writer|::append_bytes(buf, c1, label);
+    let c3: u64 = |writer|::append_bytes(buf, c2, @"] cyc=" [..]);
+    let c4: u64 = |writer|::append_dec_u64(buf, c3, res.total_cycles);
+    let c5: u64 = |writer|::append_bytes(buf, c4, @" pc=" [..]);
+    let c6: u64 = append_hex_u64(buf, c5, res.gpr[15u64] as u64);
+    let c7: u64 = |writer|::append_bytes(buf, c6, @" cpsr=" [..]);
+    let c8: u64 = append_hex_u64(buf, c7, res.cpsr as u64);
+    let c9: u64 = |writer|::append_bytes(buf, c8, @" frames=" [..]);
+    let c10: u64 = |writer|::append_dec_u64(buf, c9, res.guest_frame_counter as u64);
+    let c11: u64 = |writer|::append_bytes(buf, c10, @" ewram=" [..]);
+    let c12: u64 = append_hex_u64(buf, c11, res.ewram_hash);
+    let c13: u64 = |writer|::append_bytes(buf, c12, @" iwram=" [..]);
+    let c14: u64 = append_hex_u64(buf, c13, res.iwram_hash);
+    let c15: u64 = |writer|::append_bytes(buf, c14, @" vram=" [..]);
+    let c16: u64 = append_hex_u64(buf, c15, res.vram_hash);
+    let c17: u64 = |writer|::append_bytes(buf, c16, @" fbN=" [..]);
+    let c18: u64 = append_hex_u64(buf, c17, res.fb_hash_frame_n);
+    let c19: u64 = |writer|::append_bytes(buf, c18, @" fbN1=" [..]);
+    let c20: u64 = append_hex_u64(buf, c19, res.fb_hash_frame_n1);
+    |writer|::append_bytes(buf, c20, @"\n" [..])
+}
+
+machine write_prefix_stdout(
+    buf: @[u8],
+    len: u64
+)
+    reaches |process|::StandardOutput
+{
+    transition len <= buf.length {
+        true -> write_ok(buf, len),
+        false -> |console|::Console::write(buf)
+    }
+
+    machine write_ok(
+        buf: @[u8],
+        len: u64
+    )
+        requires len <= buf.length
+        reaches |process|::StandardOutput
+    {
+        |console|::Console::write(@buf[0u64..len]);
+    }
+}
+
+public machine main()
+    reaches |process|::StandardOutput + |time_host|::TimeHost + |exit|::ProcessExit
+{
+    mutable mem: BenchMemory = BenchMemory {
+        cache: |gba|::create_execution_cache(),
+        ..
+    };
+    _ = |clean_bios|::generate_cleanroom_gba_bios(@mutable mem.bios[..]);
+    |workloads|::build_gba_bench_rom(@mutable mem.rom[..]);
+
+    let tps: u64 = |time_host|::TimeHost::monotonic_ticks_per_second();
+
+    let r_t0_full: ConfigResult = run_configuration(@mutable mem, tps, false, false, false);
+    let r_t1_full: ConfigResult = run_configuration(@mutable mem, tps, true, false, false);
+    let r_t2_full: ConfigResult = run_configuration(@mutable mem, tps, true, true, false);
+
+    let r_t0_logic: ConfigResult = run_configuration(@mutable mem, tps, false, false, true);
+    let r_t1_logic: ConfigResult = run_configuration(@mutable mem, tps, true, false, true);
+    let r_t2_logic: ConfigResult = run_configuration(@mutable mem, tps, true, true, true);
+
+    let expected_cycles: u64 = (|workloads|::BENCH_WARMUP_FRAMES +% |workloads|::BENCH_MEASURED_FRAMES) *% |gba|::GBA_CYCLES_PER_FRAME;
+    let non_blank_fb: bool8 = (r_t0_full.fb_hash_frame_n != 0u64) && (r_t0_full.fb_hash_frame_n != r_t0_full.fb_hash_frame_n1);
+    let base_ok: bool8 = r_t0_full.passed_step
+        && r_t0_full.header_valid
+        && (r_t0_full.total_cycles == expected_cycles)
+        && (r_t0_full.guest_frame_counter >= (|workloads|::BENCH_MEASURED_FRAMES as u32))
+        && (r_t0_full.tier2_blocks == 0u64)
+        && non_blank_fb;
+
+    let ok_t1_full: bool8 = architectural_parity(@r_t0_full, @r_t1_full, true) && (r_t1_full.tier2_blocks == 0u64);
+    let ok_t2_full: bool8 = architectural_parity(@r_t0_full, @r_t2_full, true) && (r_t2_full.tier2_blocks > 0u64);
+    let ok_t0_logic: bool8 = architectural_parity(@r_t0_full, @r_t0_logic, false) && (r_t0_logic.tier2_blocks == 0u64);
+    let ok_t1_logic: bool8 = architectural_parity(@r_t0_full, @r_t1_logic, false) && (r_t1_logic.tier2_blocks == 0u64);
+    let ok_t2_logic: bool8 = architectural_parity(@r_t0_full, @r_t2_logic, false) && (r_t2_logic.tier2_blocks > 0u64);
+
+    let all_passed: bool8 = base_ok && ok_t1_full && ok_t2_full && ok_t0_logic && ok_t1_logic && ok_t2_logic;
+
+    mutable out: PrintBuf = PrintBuf { .. };
+    mutable cur: u64 = 0u64;
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"\n=== Nostalgia GBA Whole-Frame Tier 0 vs Tier 1 vs Tier 2 Provider Benchmark ===\n" [..]);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"Workload: Mode 0 BG0 + 16 OAM Sprites + VBlank/VCount IRQs + 2,048-Entity Physics + 512-Chunk LDMIA/STMIA\n" [..]);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"Measured Frames: " [..]);
+    cur = |writer|::append_dec_u64(@mutable out.bytes[..], cur, |workloads|::BENCH_MEASURED_FRAMES);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" frames (" [..]);
+    cur = |writer|::append_dec_u64(@mutable out.bytes[..], cur, |workloads|::BENCH_MEASURED_FRAMES *% |gba|::GBA_CYCLES_PER_FRAME);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" GBA cycles, " [..]);
+    cur = |writer|::append_dec_u64(@mutable out.bytes[..], cur, |workloads|::BENCH_MEASURED_FRAMES *% |workloads|::HOT_OPS_PER_FRAME);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" hot Thumb16 ops)\n\n" [..]);
+
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"| Execution Tier | Mode | Elapsed | Whole-Frame FPS | Speedup vs T0 | T2 Blocks | Parity |\n" [..]);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"| --- | --- | ---: | ---: | ---: | ---: | --- |\n" [..]);
+    cur = append_row(@mutable out.bytes[..], cur, @"Tier 0 (Interpreter)  " [..], @"Full Render" [..], @r_t0_full, r_t0_full.elapsed_ns, base_ok);
+    cur = append_row(@mutable out.bytes[..], cur, @"Tier 1 (Superblock)   " [..], @"Full Render" [..], @r_t1_full, r_t0_full.elapsed_ns, ok_t1_full);
+    cur = append_row(@mutable out.bytes[..], cur, @"Tier 2 (Provider)     " [..], @"Full Render" [..], @r_t2_full, r_t0_full.elapsed_ns, ok_t2_full);
+    cur = append_row(@mutable out.bytes[..], cur, @"Tier 0 (Interpreter)  " [..], @"Logic-Only " [..], @r_t0_logic, r_t0_logic.elapsed_ns, ok_t0_logic);
+    cur = append_row(@mutable out.bytes[..], cur, @"Tier 1 (Superblock)   " [..], @"Logic-Only " [..], @r_t1_logic, r_t0_logic.elapsed_ns, ok_t1_logic);
+    cur = append_row(@mutable out.bytes[..], cur, @"Tier 2 (Provider)     " [..], @"Logic-Only " [..], @r_t2_logic, r_t0_logic.elapsed_ns, ok_t2_logic);
+
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"\nArchitectural Parity Proof (Frame 181 State + Frame 182 Re-Render):\n" [..]);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"  total_cycles = " [..]);
+    cur = |writer|::append_dec_u64(@mutable out.bytes[..], cur, r_t0_full.total_cycles);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" | VBlank IRQs = " [..]);
+    cur = |writer|::append_dec_u64(@mutable out.bytes[..], cur, r_t0_full.guest_frame_counter as u64);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" | PC = " [..]);
+    cur = append_hex_u64(@mutable out.bytes[..], cur, r_t0_full.gpr[15u64] as u64);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" | CPSR = " [..]);
+    cur = append_hex_u64(@mutable out.bytes[..], cur, r_t0_full.cpsr as u64);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"\n  EWRAM FNV-1a = " [..]);
+    cur = append_hex_u64(@mutable out.bytes[..], cur, r_t0_full.ewram_hash);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" | IWRAM FNV-1a = " [..]);
+    cur = append_hex_u64(@mutable out.bytes[..], cur, r_t0_full.iwram_hash);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" | VRAM FNV-1a = " [..]);
+    cur = append_hex_u64(@mutable out.bytes[..], cur, r_t0_full.vram_hash);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"\n  OAM FNV-1a   = " [..]);
+    cur = append_hex_u64(@mutable out.bytes[..], cur, r_t0_full.oam_hash);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" | Frame 181 FB = " [..]);
+    cur = append_hex_u64(@mutable out.bytes[..], cur, r_t0_full.fb_hash_frame_n);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @" | Frame 182 FB = " [..]);
+    cur = append_hex_u64(@mutable out.bytes[..], cur, r_t0_full.fb_hash_frame_n1);
+    cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"\n" [..]);
+
+    match !all_passed {
+        true -> {
+            cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"\nPARITY MISMATCH DIAGNOSTICS:\n" [..]);
+            cur = append_diag(@mutable out.bytes[..], cur, @"T0_FULL " [..], @r_t0_full);
+            cur = append_diag(@mutable out.bytes[..], cur, @"T1_FULL " [..], @r_t1_full);
+            cur = append_diag(@mutable out.bytes[..], cur, @"T2_FULL " [..], @r_t2_full);
+            cur = append_diag(@mutable out.bytes[..], cur, @"T0_LOGIC" [..], @r_t0_logic);
+            cur = append_diag(@mutable out.bytes[..], cur, @"T1_LOGIC" [..], @r_t1_logic);
+            cur = append_diag(@mutable out.bytes[..], cur, @"T2_LOGIC" [..], @r_t2_logic);
+        },
+        false -> {
+            cur = |writer|::append_bytes(@mutable out.bytes[..], cur, @"\nVERDICT: ALL 6 CONFIGURATIONS 100% BIT-EXACT (CPU + CYCLES + RAM + FRAMEBUFFER)!\n" [..]);
+        }
+    };
+
+    write_prefix_stdout(@out.bytes[..], cur);
+
+    let exit_code: i32 = match all_passed {
+        true -> 0i32,
+        false -> 1i32
+    };
+    |exit|::ProcessExit::exit_process(exit_code);
+}

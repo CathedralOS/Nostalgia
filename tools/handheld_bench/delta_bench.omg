@@ -1,0 +1,1341 @@
+// Pure-Omega 4 KB Dirty-Page Delta Checkpoint vs Full Savestate Benchmark.
+//
+// Benchmarks full binary savestates (`NGBCST01` on GBC, `ATLSST01` on GBA)
+// against 4 KB dirty-page delta checkpoints (`GbcDeltaBase`/`GbcDeltaSnapshot`
+// and `GbaDeltaBase`/`GbaDeltaSnapshot`), verifying 100% bit-exact CPU and
+// architectural RAM restore parity on every iteration.
+//
+// All large console state, RAM, base, snapshot, and savestate buffers reside
+// in OS virtual memory pages (`{system}/virtual_memory/pages.omg`) so stack
+// usage stays minimal.
+
+use gba_slot.omg;
+use {nostalgia_console_gbc}/state/savestate.omg as gbc_savestate;
+use {nostalgia_gba_core}/bus/memory_map.omg;
+use {nostalgia_gba_core}/console.omg as gba_console;
+use {nostalgia_gba_core}/delta_checkpoint.omg as gba_delta;
+use {nostalgia_gba_core}/io/cartridge.omg;
+use {nostalgia_gba_core}/io/gpio_rtc.omg;
+use {nostalgia_gba_core}/savestate.omg as gba_savestate;
+use {nostalgia_gbc_core}/console.omg as gbc_console;
+use {nostalgia_gbc_core}/delta_checkpoint.omg as gbc_delta;
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/memory/backing.omg;
+use {omega}/language/core/memory/region.omg;
+use {omega}/language/core/memory/resident.omg;
+use {silicon_core}/fault.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/time/time_host.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+
+const GBC_WARMUP_FRAMES: u64 = 20u64;
+const GBC_DELTA_ITERS: u64 = 200u64;
+const GBC_STEP_FRAMES: u64 = 5u64;
+const GBC_FULL_BUF_BYTES: u64 = 133_120u64;
+const GBC_MISC_BYTES: u64 = 415u64;
+
+const GBA_WARMUP_FRAMES: u64 = 60u64;
+const GBA_DELTA_ITERS: u64 = 100u64;
+const GBA_STEP_FRAMES: u64 = 5u64;
+const GBA_FULL_BUF_BYTES: u64 = 655_360u64;
+
+data GbcBenchInstance {
+    console: |gbc_console|::GbcConsole;
+    mem: |gbc_mem|::GbcMemory;
+}
+
+data OsBox<T> [linear]
+    requires embed(live_bytes) == embed(size_of::<T>()), embed(live_bytes) <= embed(byte_length), embed(tail_length) == embed(byte_length) - embed(live_bytes), |region|::no_wrap(base, byte_length), |region|::no_wrap(base, live_bytes), embed(tail_length) == 0
+        || embed(tail_base) == embed(base) + embed(live_bytes), |region|::no_wrap(tail_base, tail_length), embed(base) % embed(align_of::<T>()) == 0
+{
+    base: address;
+    live_bytes: u64;
+    byte_length: u64;
+    tail_base: address;
+    tail_length: u64;
+    live [erased]: |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, T, base> in |resident|::Resident::Live<|resident|::Movable>;
+    tail [erased]: |region|::Region<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, tail_base, tail_length> in |region|::Region::Backed & |region|::Region::Vacant;
+    ticket: |virtual_memory|::OsPageTicket;
+}
+
+data OsBoxAlloc<T> {
+    case Failed;
+    case Ready(storage: OsBox<T>);
+}
+
+machine lemma_os_box_no_wrap_lt(
+    base: address,
+    small: u64,
+    large: u64
+)
+    requires |region|::no_wrap(base, large), small < large
+    ensures embed(base) + embed(small) < address::Bound
+    reaches none
+{
+}
+
+machine os_box_alloc<T>(
+    value: T
+) -> OsBoxAlloc<T>
+    reaches |virtual_memory|::OsPageMemory
+{
+    let sz: u64 = size_of::<T>();
+    let al: u64 = align_of::<T>();
+    let rounded: u64 = |virtual_memory|::page_round_up_4k(sz);
+    transition sz == 0u64 || al == 0u64 || rounded < sz {
+        true -> OsBoxAlloc::<T>::Failed,
+        false -> alloc_with_size::<T>(move value, sz, al, rounded)
+    }
+
+    machine alloc_with_size<U>(
+        val: U,
+        sz: u64,
+        al: u64,
+        rounded: u64
+    ) -> OsBoxAlloc<U>
+        requires sz == size_of::<U>(), al == align_of::<U>(), al > 0u64, sz > 0u64, rounded >= sz
+        reaches |virtual_memory|::OsPageMemory
+    {
+        let res: |virtual_memory|::VirtualMemoryResult = |virtual_memory|::VirtualMemoryHost::try_allocate(rounded);
+        transition res {
+            |virtual_memory|::VirtualMemoryResult::Failed { code as _ } -> OsBoxAlloc::<U>::Failed,
+            |virtual_memory|::VirtualMemoryResult::Ok { mapping } if mapping.length < sz || (mapping.base as u64) % al != 0u64 -> reject_map::<U>(move mapping),
+            |virtual_memory|::VirtualMemoryResult::Ok { mapping } -> init_map::<U>(move mapping, move val, sz)
+        }
+    }
+
+    machine reject_map<U>(
+        mapping: |backing|::AcquiredRegion<|region|::ActiveVirtual, |region|::ReadWrite, |region|::ZeroFilled, |virtual_memory|::OsPageTicket>
+    ) -> OsBoxAlloc<U>
+        reaches |virtual_memory|::OsPageMemory
+    {
+        |virtual_memory|::deallocate_zeroed(move mapping);
+        OsBoxAlloc::<U>::Failed
+    }
+
+    machine init_map<U>(
+        mapping: |backing|::AcquiredRegion<|region|::ActiveVirtual, |region|::ReadWrite, |region|::ZeroFilled, |virtual_memory|::OsPageTicket>,
+        val: U,
+        sz: u64
+    ) -> OsBoxAlloc<U>
+        requires embed(sz) == embed(size_of::<U>()), embed(sz) <= embed(mapping.length), embed(mapping.base) % embed(align_of::<U>()) == 0
+        reaches none
+    {
+        let { base, length, region as r, ticket } = move mapping;
+        let tail_length: u64 = length - sz;
+        let tail_base: address = match sz < length {
+            true -> {
+                lemma_os_box_no_wrap_lt(base, sz, length);
+                ((base as u64) + sz) as address
+            },
+            false -> base
+        };
+        let parts: |region|::VacantRegionParts<|region|::ActiveVirtual, |region|::ReadWrite, |region|::ZeroFilled, base, sz, tail_base, tail_length> = |region|::split_vacant::<|region|::ActiveVirtual, |region|::ReadWrite, |region|::ZeroFilled, base, length, sz, tail_base, tail_length>(move r);
+        let { left, right } = move parts;
+        let live: |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, U, base> in |resident|::Resident::Live<|resident|::Movable> = |resident|::initialize::<|region|::ZeroFilled, U, base, sz>(
+            base,
+            move left,
+            move val
+        );
+        let unknown_tail: |region|::Region<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, tail_base, tail_length> in |region|::Region::Backed & |region|::Region::Vacant = |region|::forget_zeroed::<|region|::ActiveVirtual, |region|::ReadWrite, tail_base, tail_length>(move right);
+        OsBoxAlloc::<U>::Ready {
+            storage: OsBox::<U> {
+                base: base,
+                live_bytes: sz,
+                byte_length: length,
+                tail_base: tail_base,
+                tail_length: tail_length,
+                live: move live,
+                tail: move unknown_tail,
+                ticket: move ticket
+            }
+        }
+    }
+}
+
+machine os_box_mut<'view, T>(
+    boxed: @'view mutable OsBox<T>
+) -> @'view mutable T
+    reaches none
+{
+    let base: address = boxed.base;
+    |resident|::borrow_resident_mut::<T, base>(base, @mutable boxed.live)
+}
+
+machine os_box_free<T>(
+    boxed: OsBox<T>
+)
+    reaches |virtual_memory|::OsPageMemory
+{
+    let {
+        base,
+        live_bytes,
+        byte_length,
+        tail_base,
+        tail_length,
+        live,
+        tail,
+        ticket
+    } = move boxed;
+    let moved: |resident|::MovedOut<|region|::ActiveVirtual, T, base, live_bytes> = |resident|::move_out::<T, base, live_bytes>(base, move live);
+    let { value as _discard, vacated } = move moved;
+    let whole: |region|::Region<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, base, byte_length> in |region|::Region::Backed & |region|::Region::Vacant = |region|::merge_vacant::<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, base, live_bytes, tail_base, tail_length, base, byte_length>(
+        move vacated,
+        move tail
+    );
+    let backing: |backing|::AcquiredRegion<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, |virtual_memory|::OsPageTicket> = |backing|::AcquiredRegion {
+        base: base,
+        length: byte_length,
+        region: move whole,
+        ticket: move ticket
+    };
+    |virtual_memory|::VirtualMemoryHost::deallocate(move backing);
+}
+
+data DeltaBenchTotals [copy] {
+    full_cap_ticks: u64;
+    full_res_ticks: u64;
+    delta_cap_ticks: u64;
+    delta_res_ticks: u64;
+    full_bytes: u64;
+    total_dirty_pages: u64;
+    total_delta_bytes: u64;
+    bit_exact: bool8;
+    io_ok: bool8;
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a <= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine ticks_to_ns(
+    elapsed_ticks: u64,
+    tps: u64
+) -> u64
+    reaches none
+{
+    let safe_tps: u64 = match tps == 0u64 {
+        true -> 1_000_000_000u64,
+        false -> tps
+    };
+    transition safe_tps == 1_000_000_000u64 {
+        true -> elapsed_ticks,
+        false -> ((elapsed_ticks / safe_tps) *% 1_000_000_000u64) +% (((elapsed_ticks % safe_tps) *% 1_000_000_000u64) / safe_tps)
+    }
+}
+
+machine write_u64_dec(
+    val: u64
+)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable digits: [u8; 24];
+    let len: u64 = fmt_digits(val, @mutable digits[..], 0u64);
+    mutable rev: [u8; 24];
+    reverse_digits(@digits[..], @mutable rev[..], 0u64, len);
+    |console|::Console::write(@rev[0u64..len]);
+
+    machine fmt_digits(
+        cur: u64,
+        buf: @mutable [u8],
+        pos: u64
+    ) -> u64
+        requires buf.length >= 24u64 && pos <= 24u64
+        ensures result <= 24u64
+        terminates by 24u64 - pos
+        reaches none
+    {
+        transition {
+            pos == 24u64 -> pos,
+            (cur == 0u64) && (pos > 0u64) -> pos,
+            _ -> write_one(cur, buf, pos)
+        }
+    }
+
+    machine write_one(
+        cur: u64,
+        buf: @mutable [u8],
+        pos: u64
+    ) -> u64
+        requires buf.length >= 24u64 && pos < 24u64
+        ensures result <= 24u64
+        terminates by 24u64 - pos
+        reaches none
+    {
+        buf[pos] = 48u8 +% ((cur % 10u64) as u8);
+        fmt_digits(cur / 10u64, buf, pos + 1u64)
+    }
+
+    machine reverse_digits(
+        src: @[u8],
+        dst: @mutable [u8],
+        idx: u64,
+        len: u64
+    )
+        requires src.length >= 24u64 && dst.length >= 24u64 && len <= 24u64 && idx <= len
+        terminates by len - idx
+        reaches none
+    {
+        transition idx < len {
+            false -> {},
+            true -> step_rev(src, dst, idx, len)
+        }
+    }
+
+    machine step_rev(
+        src: @[u8],
+        dst: @mutable [u8],
+        idx: u64,
+        len: u64
+    )
+        requires src.length >= 24u64 && dst.length >= 24u64 && len <= 24u64 && idx < len
+        terminates by len - idx
+        reaches none
+    {
+        dst[idx] = src[(len - 1u64) - idx];
+        reverse_digits(src, dst, idx + 1u64, len);
+    }
+}
+
+machine write_fixed1(
+    val_x10: u64
+)
+    reaches |proc_auth|::StandardOutput
+{
+    write_u64_dec(val_x10 / 10u64);
+    |console|::Console::write(".");
+    write_u64_dec(val_x10 % 10u64);
+}
+
+machine bytes_eq(
+    a: @[u8],
+    b: @[u8]
+) -> bool8
+    reaches none
+{
+    transition a.length == b.length {
+        false -> false,
+        true -> step8(a, b, 0u64, a.length)
+    }
+
+    machine step8(
+        a: @[u8],
+        b: @[u8],
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires a.length == len && b.length == len && idx <= len
+        terminates by len - idx
+        reaches none
+    {
+        transition (len >= 8u64) && (idx <= (len - 8u64)) {
+            true -> cmp8(a, b, idx, len),
+            false -> step1(a, b, idx, len)
+        }
+    }
+
+    machine cmp8(
+        a: @[u8],
+        b: @[u8],
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires a.length == len && b.length == len && len >= 8u64 && idx <= (len - 8u64)
+        terminates by len - idx
+        reaches none
+    {
+        let eq0: bool8 = (a[idx] == b[idx]) && (a[idx + 1u64] == b[idx + 1u64]) && (a[idx + 2u64] == b[idx + 2u64]) && (a[idx + 3u64] == b[idx + 3u64]);
+        let eq1: bool8 = (a[idx + 4u64] == b[idx + 4u64]) && (a[idx + 5u64] == b[idx + 5u64]) && (a[idx + 6u64] == b[idx + 6u64]) && (a[idx + 7u64] == b[idx + 7u64]);
+        transition eq0 && eq1 {
+            false -> false,
+            true -> step8(a, b, idx + 8u64, len)
+        }
+    }
+
+    machine step1(
+        a: @[u8],
+        b: @[u8],
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires a.length == len && b.length == len && idx <= len
+        terminates by len - idx
+        reaches none
+    {
+        transition idx < len {
+            false -> true,
+            true -> cmp1(a, b, idx, len)
+        }
+    }
+
+    machine cmp1(
+        a: @[u8],
+        b: @[u8],
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires a.length == len && b.length == len && idx < len
+        terminates by len - idx
+        reaches none
+    {
+        transition a[idx] == b[idx] {
+            false -> false,
+            true -> step1(a, b, idx + 1u64, len)
+        }
+    }
+}
+
+machine print_delta_metrics(
+    mode: @[u8],
+    iterations: u64,
+    warmup_frames: u64,
+    step_frames: u64,
+    totals: @DeltaBenchTotals,
+    tps: u64
+)
+    reaches |proc_auth|::StandardOutput
+{
+    let safe_iters: u64 = match iterations == 0u64 {
+        true -> 1u64,
+        false -> iterations
+    };
+    let full_cap_ns: u64 = ticks_to_ns(totals.full_cap_ticks, tps);
+    let full_res_ns: u64 = ticks_to_ns(totals.full_res_ticks, tps);
+    let delta_cap_ns: u64 = ticks_to_ns(totals.delta_cap_ticks, tps);
+    let delta_res_ns: u64 = ticks_to_ns(totals.delta_res_ticks, tps);
+
+    let safe_full_res_ns: u64 = match full_res_ns == 0u64 {
+        true -> 1u64,
+        false -> full_res_ns
+    };
+    let safe_delta_res_ns: u64 = match delta_res_ns == 0u64 {
+        true -> 1u64,
+        false -> delta_res_ns
+    };
+
+    let raw_denom: u64 = safe_iters *% 100u64;
+    let denom_us_x10: u64 = match raw_denom == 0u64 {
+        true -> 1u64,
+        false -> raw_denom
+    };
+    let full_cap_us_x10: u64 = full_cap_ns / denom_us_x10;
+    let full_res_us_x10: u64 = full_res_ns / denom_us_x10;
+    let delta_cap_us_x10: u64 = delta_cap_ns / denom_us_x10;
+    let delta_res_us_x10: u64 = delta_res_ns / denom_us_x10;
+
+    let full_rps: u64 = (safe_iters *% 1_000_000_000u64) / safe_full_res_ns;
+    let delta_rps: u64 = (safe_iters *% 1_000_000_000u64) / safe_delta_res_ns;
+    let avg_dirty_x10: u64 = (totals.total_dirty_pages *% 10u64) / safe_iters;
+    let avg_delta_bytes: u64 = totals.total_delta_bytes / safe_iters;
+    let speedup_x10: u64 = (full_res_ns *% 10u64) / safe_delta_res_ns;
+
+    |console|::Console::write("DELTA_BENCH mode=");
+    |console|::Console::write(mode);
+    |console|::Console::write(" iterations=");
+    write_u64_dec(iterations);
+    |console|::Console::write(" warmup_frames=");
+    write_u64_dec(warmup_frames);
+    |console|::Console::write(" step_frames=");
+    write_u64_dec(step_frames);
+    |console|::Console::write(" full_capture_us=");
+    write_fixed1(full_cap_us_x10);
+    |console|::Console::write(" full_restore_us=");
+    write_fixed1(full_res_us_x10);
+    |console|::Console::write(" full_restores_per_sec=");
+    write_u64_dec(full_rps);
+    |console|::Console::write(" full_bytes=");
+    write_u64_dec(totals.full_bytes);
+    |console|::Console::write(" delta_capture_us=");
+    write_fixed1(delta_cap_us_x10);
+    |console|::Console::write(" delta_restore_us=");
+    write_fixed1(delta_res_us_x10);
+    |console|::Console::write(" delta_restores_per_sec=");
+    write_u64_dec(delta_rps);
+    |console|::Console::write(" avg_dirty_pages=");
+    write_fixed1(avg_dirty_x10);
+    |console|::Console::write(" avg_delta_bytes=");
+    write_u64_dec(avg_delta_bytes);
+    |console|::Console::write(" restore_speedup_x=");
+    write_fixed1(speedup_x10);
+    match totals.bit_exact && totals.io_ok {
+        true -> |console|::Console::write_line(" bit_exact=PASS"),
+        false -> |console|::Console::write_line(" bit_exact=FAIL")
+    };
+}
+
+// ============================================================================
+// GBC Delta Checkpoint vs Full `NGBCST01` Savestate Benchmark
+// ============================================================================
+
+machine gbc_arch_equal(
+    a_con: @|gbc_console|::GbcConsole,
+    a_mem: @|gbc_mem|::GbcMemory,
+    b_con: @|gbc_console|::GbcConsole,
+    b_mem: @|gbc_mem|::GbcMemory
+) -> bool8
+    reaches none
+{
+    let cpu_ok: bool8 = (a_con.cpu.a == b_con.cpu.a) && (a_con.cpu.f == b_con.cpu.f) && (a_con.cpu.b == b_con.cpu.b) && (a_con.cpu.c == b_con.cpu.c)
+        && (a_con.cpu.d == b_con.cpu.d) && (a_con.cpu.e == b_con.cpu.e) && (a_con.cpu.h == b_con.cpu.h) && (a_con.cpu.l == b_con.cpu.l) && (a_con.cpu.sp == b_con.cpu.sp)
+        && (a_con.cpu.pc == b_con.cpu.pc) && (a_con.cpu.ime == b_con.cpu.ime) && (a_con.cpu.halted == b_con.cpu.halted) && (a_con.cpu.halt_bug == b_con.cpu.halt_bug)
+        && (a_con.cpu.stopped == b_con.cpu.stopped) && (a_con.cpu.cycles == b_con.cpu.cycles);
+    let top_ok: bool8 = (a_con.total_dots == b_con.total_dots) && (a_con.total_m_cycles == b_con.total_m_cycles) && (a_con.irq_ie == b_con.irq_ie)
+        && (a_con.irq_if == b_con.irq_if) && (a_con.cgb_mode == b_con.cgb_mode);
+    let ppu_ok: bool8 = (a_con.ppu.lcdc == b_con.ppu.lcdc) && (a_con.ppu.stat == b_con.ppu.stat) && (a_con.ppu.scy == b_con.ppu.scy) && (a_con.ppu.scx == b_con.ppu.scx)
+        && (a_con.ppu.ly == b_con.ppu.ly) && (a_con.ppu.lyc == b_con.ppu.lyc) && (a_con.ppu.dot == b_con.ppu.dot) && (a_con.ppu.mode == b_con.ppu.mode)
+        && (a_con.ppu.win_line == b_con.ppu.win_line) && (a_con.ppu.frame_count == b_con.ppu.frame_count);
+    let io_ok: bool8 = (a_con.io.div_counter == b_con.io.div_counter) && (a_con.io.tima == b_con.io.tima) && (a_con.io.tma == b_con.io.tma) && (a_con.io.tac == b_con.io.tac)
+        && (a_con.io.svbk == b_con.io.svbk) && (a_con.io.double_speed == b_con.io.double_speed) && (a_con.io.hdma_active == b_con.io.hdma_active)
+        && (a_con.apu.nr52 == b_con.apu.nr52) && (a_con.apu.frame_seq_dots == b_con.apu.frame_seq_dots) && (a_con.apu.sample_accum == b_con.apu.sample_accum)
+        && (a_con.apu.total_samples_generated == b_con.apu.total_samples_generated) && (a_con.cart.rom_bank == b_con.cart.rom_bank) && (a_con.cart.ram_bank == b_con.cart.ram_bank)
+        && (a_con.cart.ram_enabled == b_con.cart.ram_enabled);
+    let mem_ok: bool8 = bytes_eq(@a_mem.wram[..], @b_mem.wram[..]) && bytes_eq(@a_mem.vram[..], @b_mem.vram[..]) && bytes_eq(@a_mem.oam[..], @b_mem.oam[..])
+        && bytes_eq(@a_mem.hram[..], @b_mem.hram[..]) && bytes_eq(@a_mem.bg_cram[..], @b_mem.bg_cram[..]) && bytes_eq(@a_mem.obj_cram[..], @b_mem.obj_cram[..])
+        && bytes_eq(@a_mem.sram[..], @b_mem.sram[..]);
+    cpu_ok && top_ok && ppu_ok && io_ok && mem_ok
+}
+
+machine step_gbc_pair(
+    delta_inst: @mutable GbcBenchInstance,
+    full_inst: @mutable GbcBenchInstance,
+    rom: @[u8],
+    frames: u64
+)
+    terminates by frames
+    reaches none
+{
+    transition frames == 0u64 {
+        true -> {},
+        false -> step_one(delta_inst, full_inst, rom, frames)
+    }
+
+    machine step_one(
+        delta_inst: @mutable GbcBenchInstance,
+        full_inst: @mutable GbcBenchInstance,
+        rom: @[u8],
+        remaining: u64
+    )
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        _ = |gbc_console|::step_frame(@mutable delta_inst.console, @mutable delta_inst.mem, rom);
+        _ = |gbc_console|::step_frame(@mutable full_inst.console, @mutable full_inst.mem, rom);
+        step_gbc_pair(delta_inst, full_inst, rom, remaining - 1u64);
+    }
+}
+
+public machine run_gbc_delta_bench(
+    gbc_rom: @[u8],
+    tps: u64,
+    logic_only: bool8
+) -> i32
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |time_host|::TimeHost
+{
+    let rc: i32 = match |pages|::allocate_zeroed::<GbcBenchInstance>(1u64) {
+        |pages|::ZeroedAllocation::<GbcBenchInstance>::Failed -> {
+            |stderr|::ErrorConsole::write_line("nostalgia_handheld_bench: failed to allocate GBC delta instance OS pages");
+            1i32
+        },
+        |pages|::ZeroedAllocation::<GbcBenchInstance>::Ready { storage as d_st } -> {
+            mutable delta_inst_pages: |pages|::PageBuffer<GbcBenchInstance> = move d_st;
+            let rc1: i32 = match |pages|::allocate_zeroed::<GbcBenchInstance>(1u64) {
+                |pages|::ZeroedAllocation::<GbcBenchInstance>::Failed -> 1i32,
+                |pages|::ZeroedAllocation::<GbcBenchInstance>::Ready { storage as f_st } -> {
+                    mutable full_inst_pages: |pages|::PageBuffer<GbcBenchInstance> = move f_st;
+                    let rc2: i32 = match |pages|::allocate_zeroed::<|gbc_delta|::GbcDeltaBase>(1u64) {
+                        |pages|::ZeroedAllocation::<|gbc_delta|::GbcDeltaBase>::Failed -> 1i32,
+                        |pages|::ZeroedAllocation::<|gbc_delta|::GbcDeltaBase>::Ready { storage as b_st } -> {
+                            mutable base_pages: |pages|::PageBuffer<|gbc_delta|::GbcDeltaBase> = move b_st;
+                            let rc3: i32 = match |pages|::allocate_zeroed::<|gbc_delta|::GbcDeltaSnapshot>(1u64) {
+                                |pages|::ZeroedAllocation::<|gbc_delta|::GbcDeltaSnapshot>::Failed -> 1i32,
+                                |pages|::ZeroedAllocation::<|gbc_delta|::GbcDeltaSnapshot>::Ready { storage as s_st } -> {
+                                    mutable snap_pages: |pages|::PageBuffer<|gbc_delta|::GbcDeltaSnapshot> = move s_st;
+                                    let rc4: i32 = match |pages|::allocate_bytes(GBC_FULL_BUF_BYTES) {
+                                        |pages|::ZeroedAllocation::<u8>::Failed -> 1i32,
+                                        |pages|::ZeroedAllocation::<u8>::Ready { storage as fb_st } -> {
+                                            mutable full_base_pages: |pages|::PageBuffer<u8> = move fb_st;
+                                            let rc5: i32 = match |pages|::allocate_bytes(GBC_FULL_BUF_BYTES) {
+                                                |pages|::ZeroedAllocation::<u8>::Failed -> 1i32,
+                                                |pages|::ZeroedAllocation::<u8>::Ready { storage as fs_st } -> {
+                                                    mutable full_snap_pages: |pages|::PageBuffer<u8> = move fs_st;
+                                                    let d_sl: @mutable [GbcBenchInstance] = |pages|::as_mut_slice::<GbcBenchInstance>(@mutable delta_inst_pages);
+                                                    let f_sl: @mutable [GbcBenchInstance] = |pages|::as_mut_slice::<GbcBenchInstance>(@mutable full_inst_pages);
+                                                    let b_sl: @mutable [|gbc_delta|::GbcDeltaBase] = |pages|::as_mut_slice::<|gbc_delta|::GbcDeltaBase>(@mutable base_pages);
+                                                    let s_sl: @mutable [|gbc_delta|::GbcDeltaSnapshot] = |pages|::as_mut_slice::<|gbc_delta|::GbcDeltaSnapshot>(@mutable snap_pages);
+                                                    let fb_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable full_base_pages);
+                                                    let fs_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable full_snap_pages);
+                                                    let rc_exec: i32 = match (d_sl.length >= 1u64) && (f_sl.length >= 1u64) && (b_sl.length >= 1u64)
+                                                            && (s_sl.length >= 1u64) {
+                                                        false -> 1i32,
+                                                        true ->
+                                                            exec_gbc_delta(
+                                                                @mutable d_sl[0u64],
+                                                                @mutable f_sl[0u64],
+                                                                @mutable b_sl[0u64],
+                                                                @mutable s_sl[0u64],
+                                                                fb_sl,
+                                                                fs_sl,
+                                                                gbc_rom,
+                                                                tps,
+                                                                logic_only
+                                                            )
+                                                    };
+                                                    |pages|::release_plain::<u8>(move full_snap_pages);
+                                                    rc_exec
+                                                }
+                                            };
+                                            |pages|::release_plain::<u8>(move full_base_pages);
+                                            rc5
+                                        }
+                                    };
+                                    |pages|::release_plain::<|gbc_delta|::GbcDeltaSnapshot>(move snap_pages);
+                                    rc4
+                                }
+                            };
+                            |pages|::release_plain::<|gbc_delta|::GbcDeltaBase>(move base_pages);
+                            rc3
+                        }
+                    };
+                    |pages|::release_plain::<GbcBenchInstance>(move full_inst_pages);
+                    rc2
+                }
+            };
+            |pages|::release_plain::<GbcBenchInstance>(move delta_inst_pages);
+            rc1
+        }
+    };
+    rc
+
+    machine exec_gbc_delta(
+        delta_inst: @mutable GbcBenchInstance,
+        full_inst: @mutable GbcBenchInstance,
+        delta_base: @mutable |gbc_delta|::GbcDeltaBase,
+        delta_snap: @mutable |gbc_delta|::GbcDeltaSnapshot,
+        full_base_buf: @mutable [u8],
+        full_snap_buf: @mutable [u8],
+        gbc_rom: @[u8],
+        tps: u64,
+        logic_only: bool8
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |time_host|::TimeHost
+    {
+        |gbc_console|::boot_cgb(@mutable delta_inst.console, @mutable delta_inst.mem, gbc_rom);
+        |gbc_console|::boot_cgb(@mutable full_inst.console, @mutable full_inst.mem, gbc_rom);
+        match logic_only {
+            true -> {
+                |gbc_console|::set_logic_only(@mutable delta_inst.console, true);
+                |gbc_console|::set_logic_only(@mutable full_inst.console, true);
+            },
+            false -> {}
+        };
+        step_gbc_pair(delta_inst, full_inst, gbc_rom, GBC_WARMUP_FRAMES);
+
+        |gbc_delta|::capture_gbc_delta_base(delta_base, @mutable delta_inst.console, @delta_inst.mem);
+        let base_enc: |gbc_savestate|::GbcStateEncodeResult = |gbc_savestate|::encode_gbc_state(@full_inst.console, @full_inst.mem, full_base_buf);
+        let base_len: u64 = match base_enc {
+            |gbc_savestate|::GbcStateEncodeResult::Ok { bytes_written,.. } -> min_u64(bytes_written, full_base_buf.length),
+            _ -> 0u64
+        };
+
+        mutable totals: DeltaBenchTotals = DeltaBenchTotals {
+            full_cap_ticks: 0u64,
+            full_res_ticks: 0u64,
+            delta_cap_ticks: 0u64,
+            delta_res_ticks: 0u64,
+            full_bytes: base_len,
+            total_dirty_pages: 0u64,
+            total_delta_bytes: 0u64,
+            bit_exact: base_len > 0u64,
+            io_ok: base_len > 0u64
+        };
+
+        iter_loop(delta_inst, full_inst, delta_base, delta_snap, full_base_buf, base_len, full_snap_buf, gbc_rom, @mutable totals, 0u64, GBC_DELTA_ITERS);
+
+        // Step 1 final frame and confirm identical framebuffer hash when rendering is active
+        step_gbc_pair(delta_inst, full_inst, gbc_rom, 1u64);
+        match (!logic_only) && (|gbc_console|::framebuffer_hash(@delta_inst.mem) != |gbc_console|::framebuffer_hash(@full_inst.mem)) {
+            true -> {
+                totals.bit_exact = false;
+            },
+            false -> {}
+        };
+
+        print_delta_metrics("gbc_demo", GBC_DELTA_ITERS, GBC_WARMUP_FRAMES, GBC_STEP_FRAMES, @totals, tps);
+        transition totals.bit_exact && totals.io_ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+
+        machine iter_loop(
+            delta_inst: @mutable GbcBenchInstance,
+            full_inst: @mutable GbcBenchInstance,
+            delta_base: @|gbc_delta|::GbcDeltaBase,
+            delta_snap: @mutable |gbc_delta|::GbcDeltaSnapshot,
+            full_base_buf: @[u8],
+            base_len: u64,
+            full_snap_buf: @mutable [u8],
+            gbc_rom: @[u8],
+            totals: @mutable DeltaBenchTotals,
+            idx: u64,
+            limit: u64
+        )
+            requires base_len <= full_base_buf.length && idx <= limit
+            terminates by limit - idx
+            reaches |time_host|::TimeHost
+        {
+            transition idx < limit {
+                false -> {},
+                true -> iter_step(delta_inst, full_inst, delta_base, delta_snap, full_base_buf, base_len, full_snap_buf, gbc_rom, totals, idx, limit)
+            }
+        }
+
+        machine iter_step(
+            delta_inst: @mutable GbcBenchInstance,
+            full_inst: @mutable GbcBenchInstance,
+            delta_base: @|gbc_delta|::GbcDeltaBase,
+            delta_snap: @mutable |gbc_delta|::GbcDeltaSnapshot,
+            full_base_buf: @[u8],
+            base_len: u64,
+            full_snap_buf: @mutable [u8],
+            gbc_rom: @[u8],
+            totals: @mutable DeltaBenchTotals,
+            idx: u64,
+            limit: u64
+        )
+            requires base_len <= full_base_buf.length && idx < limit
+            terminates by limit - idx
+            reaches |time_host|::TimeHost
+        {
+            let pad_a: u8 = ((idx & 0x0Fu64) as u8);
+            |gbc_console|::set_keypad(@mutable delta_inst.console, pad_a);
+            |gbc_console|::set_keypad(@mutable full_inst.console, pad_a);
+            step_gbc_pair(delta_inst, full_inst, gbc_rom, GBC_STEP_FRAMES);
+
+            // Timed full savestate capture (`NGBCST01`)
+            let t0_fc: u64 = |time_host|::TimeHost::monotonic_ticks();
+            let enc_res: |gbc_savestate|::GbcStateEncodeResult = |gbc_savestate|::encode_gbc_state(@full_inst.console, @full_inst.mem, full_snap_buf);
+            let t1_fc: u64 = |time_host|::TimeHost::monotonic_ticks();
+            totals.full_cap_ticks = totals.full_cap_ticks +% (t1_fc -| t0_fc);
+            let snap_len: u64 = match enc_res {
+                |gbc_savestate|::GbcStateEncodeResult::Ok { bytes_written,.. } -> min_u64(bytes_written, full_snap_buf.length),
+                _ -> 0u64
+            };
+            match snap_len == 0u64 {
+                true -> {
+                    totals.io_ok = false;
+                },
+                false -> {
+                    totals.full_bytes = snap_len;
+                }
+            };
+
+            // Timed 4 KB dirty-page delta capture
+            let t0_dc: u64 = |time_host|::TimeHost::monotonic_ticks();
+            let packed_pages: u8 = |gbc_delta|::capture_gbc_delta(delta_snap, @delta_inst.console, @delta_inst.mem);
+            let t1_dc: u64 = |time_host|::TimeHost::monotonic_ticks();
+            totals.delta_cap_ticks = totals.delta_cap_ticks +% (t1_dc -| t0_dc);
+
+            let dirty_mask: u64 = delta_snap.dirty_pages;
+            let page_bytes: u64 = (packed_pages as u64) *% |gbc_delta|::DELTA_PAGE_BYTES;
+            let sram_bytes: u64 = match (dirty_mask & |gbc_mem|::DIRTY_BIT_SRAM) != 0u64 {
+                true -> |gbc_mem|::SRAM_BYTES,
+                false -> 0u64
+            };
+            let misc_bytes: u64 = match (dirty_mask & |gbc_mem|::DIRTY_BIT_MISC) != 0u64 {
+                true -> GBC_MISC_BYTES,
+                false -> 0u64
+            };
+            totals.total_dirty_pages = totals.total_dirty_pages +% (packed_pages as u64);
+            totals.total_delta_bytes = totals.total_delta_bytes +% (page_bytes +% sram_bytes +% misc_bytes);
+
+            // Step 5 more frames so both consoles genuinely diverge from checkpoint
+            let pad_b: u8 = (((idx +% 3u64) & 0x0Fu64) as u8);
+            |gbc_console|::set_keypad(@mutable delta_inst.console, pad_b);
+            |gbc_console|::set_keypad(@mutable full_inst.console, pad_b);
+            step_gbc_pair(delta_inst, full_inst, gbc_rom, GBC_STEP_FRAMES);
+
+            // Timed full savestate restore (`NGBCST01`)
+            let t0_fr: u64 = |time_host|::TimeHost::monotonic_ticks();
+            let dec_res: |gbc_savestate|::GbcStateDecodeResult = |gbc_savestate|::decode_gbc_state(
+                @mutable full_inst.console,
+                @mutable full_inst.mem,
+                @full_snap_buf[0u64..snap_len]
+            );
+            let t1_fr: u64 = |time_host|::TimeHost::monotonic_ticks();
+            totals.full_res_ticks = totals.full_res_ticks +% (t1_fr -| t0_fr);
+            match dec_res {
+                |gbc_savestate|::GbcStateDecodeResult::Ok { .. } -> {},
+                _ -> {
+                    totals.io_ok = false;
+                }
+            };
+
+            // Timed 4 KB dirty-page delta restore
+            let t0_dr: u64 = |time_host|::TimeHost::monotonic_ticks();
+            _ = |gbc_delta|::restore_gbc_delta(delta_base, delta_snap, @mutable delta_inst.console, @mutable delta_inst.mem);
+            let t1_dr: u64 = |time_host|::TimeHost::monotonic_ticks();
+            totals.delta_res_ticks = totals.delta_res_ticks +% (t1_dr -| t0_dr);
+
+            // Verify 100% bit-exact CPU + architectural RAM restore parity
+            match gbc_arch_equal(@delta_inst.console, @delta_inst.mem, @full_inst.console, @full_inst.mem) {
+                true -> {},
+                false -> {
+                    totals.bit_exact = false;
+                }
+            };
+
+            // Roll both back to base checkpoint so next iteration explores a fresh 5+5 frame branch
+            _ = |gbc_delta|::restore_gbc_delta_base(delta_base, @mutable delta_inst.console, @mutable delta_inst.mem);
+            let base_dec: |gbc_savestate|::GbcStateDecodeResult = |gbc_savestate|::decode_gbc_state(
+                @mutable full_inst.console,
+                @mutable full_inst.mem,
+                @full_base_buf[0u64..base_len]
+            );
+            match base_dec {
+                |gbc_savestate|::GbcStateDecodeResult::Ok { .. } -> {},
+                _ -> {
+                    totals.io_ok = false;
+                }
+            };
+
+            iter_loop(delta_inst, full_inst, delta_base, delta_snap, full_base_buf, base_len, full_snap_buf, gbc_rom, totals, idx + 1u64, limit);
+        }
+    }
+}
+
+// ============================================================================
+// GBA Delta Checkpoint vs Full `ATLSST01` Savestate Benchmark
+// ============================================================================
+
+machine gba_gprs_equal(
+    a: @[u32; 16],
+    b: @[u32; 16]
+) -> bool8
+    reaches none
+{
+    loop (a, b, 0u64)
+
+    machine loop(
+        a: @[u32; 16],
+        b: @[u32; 16],
+        idx: u64
+    ) -> bool8
+        requires idx <= 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition idx < 16u64 {
+            false -> true,
+            true -> step(a, b, idx)
+        }
+    }
+
+    machine step(
+        a: @[u32; 16],
+        b: @[u32; 16],
+        idx: u64
+    ) -> bool8
+        requires idx < 16u64
+        terminates by 16u64 - idx
+        reaches none
+    {
+        transition a[idx] == b[idx] {
+            false -> false,
+            true -> loop (a, b, idx + 1u64)
+        }
+    }
+}
+
+machine gba_arch_equal<'a, 'b>(
+    a: @|gba_console|::GbaConsole<'a>,
+    b: @|gba_console|::GbaConsole<'b>
+) -> bool8
+    reaches none
+{
+    let cpu_ok: bool8 = gba_gprs_equal(@a.cpu.gpr, @b.cpu.gpr) && (a.cpu.cpsr == b.cpu.cpsr) && (a.cpu.spsr == b.cpu.spsr) && (a.cpu.svc_r13_r14[0u64] == b.cpu.svc_r13_r14[0u64])
+        && (a.cpu.svc_r13_r14[1u64] == b.cpu.svc_r13_r14[1u64]) && (a.cpu.irq_r13_r14[0u64] == b.cpu.irq_r13_r14[0u64]) && (a.cpu.irq_r13_r14[1u64] == b.cpu.irq_r13_r14[1u64])
+        && (a.cpu.halted == b.cpu.halted) && (a.cpu.pipeline_flushed == b.cpu.pipeline_flushed) && (a.cpu.total_cycles == b.cpu.total_cycles);
+    let board_ok: bool8 = (a.board.interrupts.ie == b.board.interrupts.ie) && (a.board.interrupts.if_flags == b.board.interrupts.if_flags) && (a.board.interrupts.ime == b.board.interrupts.ime)
+        && (a.board.dma.total_transfers == b.board.dma.total_transfers) && (a.board.ppu.dispcnt == b.board.ppu.dispcnt) && (a.board.ppu.dispstat == b.board.ppu.dispstat)
+        && (a.board.ppu.vcount == b.board.ppu.vcount) && (a.board.ppu.line_cycle == b.board.ppu.line_cycle) && (a.board.ppu.frame_count == b.board.ppu.frame_count)
+        && (a.board.ppu.bg2_ref_x == b.board.ppu.bg2_ref_x) && (a.board.ppu.bg2_ref_y == b.board.ppu.bg2_ref_y) && (a.board.ppu.bg3_ref_x == b.board.ppu.bg3_ref_x)
+        && (a.board.ppu.bg3_ref_y == b.board.ppu.bg3_ref_y) && (a.board.apu.soundcnt_x == b.board.apu.soundcnt_x) && (a.board.apu.frame_seq_tick == b.board.apu.frame_seq_tick)
+        && (a.board.apu.last_sync_cycle == b.board.apu.last_sync_cycle) && (a.board.apu.audio_pcm_hash == b.board.apu.audio_pcm_hash);
+    let mem_ok: bool8 = bytes_eq(a.memory.ewram[..], b.memory.ewram[..]) && bytes_eq(a.memory.iwram[..], b.memory.iwram[..]) && bytes_eq(
+        a.memory.vram[..],
+        b.memory.vram[..]
+    ) && bytes_eq(a.memory.palette_ram[..], b.memory.palette_ram[..]) && bytes_eq(a.memory.oam[..], b.memory.oam[..]) && bytes_eq(
+        a.memory.save_ram[..],
+        b.memory.save_ram[..]
+    );
+    cpu_ok && board_ok && mem_ok
+}
+
+machine step_gba_pair<'a, 'b>(
+    con_delta: @mutable |gba_console|::GbaConsole<'a>,
+    cache_delta: @mutable |memory_map|::GbaExecutionCache,
+    con_full: @mutable |gba_console|::GbaConsole<'b>,
+    cache_full: @mutable |memory_map|::GbaExecutionCache,
+    frames: u64
+) -> bool8
+    terminates by frames
+    reaches none
+{
+    transition frames == 0u64 {
+        true -> true,
+        false -> step_one(con_delta, cache_delta, con_full, cache_full, frames)
+    }
+
+    machine step_one(
+        con_delta: @mutable |gba_console|::GbaConsole<'a>,
+        cache_delta: @mutable |memory_map|::GbaExecutionCache,
+        con_full: @mutable |gba_console|::GbaConsole<'b>,
+        cache_full: @mutable |memory_map|::GbaExecutionCache,
+        remaining: u64
+    ) -> bool8
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let d0: |fault|::StepDisposition = |gba_console|::run_gba_frame_with_cache(con_delta, cache_delta);
+        let d1: |fault|::StepDisposition = |gba_console|::run_gba_frame_with_cache(con_full, cache_full);
+        let ok: bool8 = (d0 == |fault|::StepDisposition::Completed) && (d1 == |fault|::StepDisposition::Completed);
+        transition ok {
+            false -> false,
+            true -> step_gba_pair(con_delta, cache_delta, con_full, cache_full, remaining - 1u64)
+        }
+    }
+}
+
+public machine run_gba_delta_bench(
+    mode: @[u8],
+    bios: @[u8],
+    rom: @[u8],
+    save_kind: |cartridge|::SaveMediaKind,
+    gpio_dev: |gpio_rtc|::GpioDeviceKind,
+    skip_bios: bool8,
+    logic_only: bool8,
+    tps: u64
+) -> i32
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |time_host|::TimeHost
+{
+    let rc: i32 = match |pages|::allocate_zeroed::<|memory_map|::GbaRamBuffers>(1u64) {
+        |pages|::ZeroedAllocation::<|memory_map|::GbaRamBuffers>::Failed -> {
+            |stderr|::ErrorConsole::write_line("nostalgia_handheld_bench: failed to allocate GBA delta RAM OS pages");
+            1i32
+        },
+        |pages|::ZeroedAllocation::<|memory_map|::GbaRamBuffers>::Ready { storage as rd_st } -> {
+            mutable ram_delta_pages: |pages|::PageBuffer<|memory_map|::GbaRamBuffers> = move rd_st;
+            let rc1: i32 = match |pages|::allocate_zeroed::<|memory_map|::GbaRamBuffers>(1u64) {
+                |pages|::ZeroedAllocation::<|memory_map|::GbaRamBuffers>::Failed -> 1i32,
+                |pages|::ZeroedAllocation::<|memory_map|::GbaRamBuffers>::Ready { storage as rf_st } -> {
+                    mutable ram_full_pages: |pages|::PageBuffer<|memory_map|::GbaRamBuffers> = move rf_st;
+                    let rc2: i32 = match os_box_alloc::<|memory_map|::GbaExecutionCache>(|memory_map|::create_execution_cache()) {
+                        OsBoxAlloc::<|memory_map|::GbaExecutionCache>::Failed -> 1i32,
+                        OsBoxAlloc::<|memory_map|::GbaExecutionCache>::Ready { storage as cd_st } -> {
+                            mutable cache_delta_box: OsBox<|memory_map|::GbaExecutionCache> = move cd_st;
+                            let rc3: i32 = match os_box_alloc::<|memory_map|::GbaExecutionCache>(|memory_map|::create_execution_cache()) {
+                                OsBoxAlloc::<|memory_map|::GbaExecutionCache>::Failed -> 1i32,
+                                OsBoxAlloc::<|memory_map|::GbaExecutionCache>::Ready { storage as cf_st } -> {
+                                    mutable cache_full_box: OsBox<|memory_map|::GbaExecutionCache> = move cf_st;
+                                    let rc4: i32 = match os_box_alloc::<|gba_delta|::GbaDeltaBase>(|gba_delta|::GbaDeltaBase { .. }) {
+                                        OsBoxAlloc::<|gba_delta|::GbaDeltaBase>::Failed -> 1i32,
+                                        OsBoxAlloc::<|gba_delta|::GbaDeltaBase>::Ready { storage as db_st } -> {
+                                            mutable delta_base_box: OsBox<|gba_delta|::GbaDeltaBase> = move db_st;
+                                            let rc5: i32 = match os_box_alloc::<|gba_delta|::GbaDeltaSnapshot>(|gba_delta|::GbaDeltaSnapshot { .. }) {
+                                                OsBoxAlloc::<|gba_delta|::GbaDeltaSnapshot>::Failed -> 1i32,
+                                                OsBoxAlloc::<|gba_delta|::GbaDeltaSnapshot>::Ready { storage as ds_st } -> {
+                                                    mutable delta_snap_box: OsBox<|gba_delta|::GbaDeltaSnapshot> = move ds_st;
+                                                    let rc6: i32 = match |pages|::allocate_bytes(|gba_delta|::DELTA_MAX_STORAGE_BYTES) {
+                                                        |pages|::ZeroedAllocation::<u8>::Failed -> 1i32,
+                                                        |pages|::ZeroedAllocation::<u8>::Ready { storage as buf_st } -> {
+                                                            mutable delta_buf_pages: |pages|::PageBuffer<u8> = move buf_st;
+                                                            let rc7: i32 = match |pages|::allocate_bytes(GBA_FULL_BUF_BYTES) {
+                                                                |pages|::ZeroedAllocation::<u8>::Failed -> 1i32,
+                                                                |pages|::ZeroedAllocation::<u8>::Ready { storage as fb_st } -> {
+                                                                    mutable full_base_pages: |pages|::PageBuffer<u8> = move fb_st;
+                                                                    let rc8: i32 = match |pages|::allocate_bytes(GBA_FULL_BUF_BYTES) {
+                                                                        |pages|::ZeroedAllocation::<u8>::Failed -> 1i32,
+                                                                        |pages|::ZeroedAllocation::<u8>::Ready { storage as fs_st } -> {
+                                                                            mutable full_snap_pages: |pages|::PageBuffer<u8> = move fs_st;
+                                                                            let rd_sl: @mutable [|memory_map|::GbaRamBuffers] = |pages|::as_mut_slice::<|memory_map|::GbaRamBuffers>(@mutable ram_delta_pages);
+                                                                            let rf_sl: @mutable [|memory_map|::GbaRamBuffers] = |pages|::as_mut_slice::<|memory_map|::GbaRamBuffers>(@mutable ram_full_pages);
+                                                                            let cd_ref: @mutable |memory_map|::GbaExecutionCache = os_box_mut::<|memory_map|::GbaExecutionCache>(@mutable cache_delta_box);
+                                                                            let cf_ref: @mutable |memory_map|::GbaExecutionCache = os_box_mut::<|memory_map|::GbaExecutionCache>(@mutable cache_full_box);
+                                                                            let db_ref: @mutable |gba_delta|::GbaDeltaBase = os_box_mut::<|gba_delta|::GbaDeltaBase>(@mutable delta_base_box);
+                                                                            let ds_ref: @mutable |gba_delta|::GbaDeltaSnapshot = os_box_mut::<|gba_delta|::GbaDeltaSnapshot>(@mutable delta_snap_box);
+                                                                            let delta_buf: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable delta_buf_pages);
+                                                                            let full_base_buf: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable full_base_pages);
+                                                                            let full_snap_buf: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable full_snap_pages);
+                                                                            let rc_exec: i32 = match (rd_sl.length >= 1u64) && (rf_sl.length >= 1u64) {
+                                                                                false -> 1i32,
+                                                                                true ->
+                                                                                    exec_gba_delta(
+                                                                                        mode,
+                                                                                        @mutable rd_sl[0u64],
+                                                                                        @mutable rf_sl[0u64],
+                                                                                        cd_ref,
+                                                                                        cf_ref,
+                                                                                        db_ref,
+                                                                                        ds_ref,
+                                                                                        delta_buf,
+                                                                                        full_base_buf,
+                                                                                        full_snap_buf,
+                                                                                        bios,
+                                                                                        rom,
+                                                                                        save_kind,
+                                                                                        gpio_dev,
+                                                                                        skip_bios,
+                                                                                        logic_only,
+                                                                                        tps
+                                                                                    )
+                                                                            };
+                                                                            |pages|::release_plain::<u8>(move full_snap_pages);
+                                                                            rc_exec
+                                                                        }
+                                                                    };
+                                                                    |pages|::release_plain::<u8>(move full_base_pages);
+                                                                    rc8
+                                                                }
+                                                            };
+                                                            |pages|::release_plain::<u8>(move delta_buf_pages);
+                                                            rc7
+                                                        }
+                                                    };
+                                                    os_box_free::<|gba_delta|::GbaDeltaSnapshot>(move delta_snap_box);
+                                                    rc6
+                                                }
+                                            };
+                                            os_box_free::<|gba_delta|::GbaDeltaBase>(move delta_base_box);
+                                            rc5
+                                        }
+                                    };
+                                    os_box_free::<|memory_map|::GbaExecutionCache>(move cache_full_box);
+                                    rc4
+                                }
+                            };
+                            os_box_free::<|memory_map|::GbaExecutionCache>(move cache_delta_box);
+                            rc3
+                        }
+                    };
+                    |pages|::release_plain::<|memory_map|::GbaRamBuffers>(move ram_full_pages);
+                    rc2
+                }
+            };
+            |pages|::release_plain::<|memory_map|::GbaRamBuffers>(move ram_delta_pages);
+            rc1
+        }
+    };
+    rc
+
+    machine exec_gba_delta(
+        mode: @[u8],
+        ram_delta: @mutable |memory_map|::GbaRamBuffers,
+        ram_full: @mutable |memory_map|::GbaRamBuffers,
+        cache_delta: @mutable |memory_map|::GbaExecutionCache,
+        cache_full: @mutable |memory_map|::GbaExecutionCache,
+        delta_base: @mutable |gba_delta|::GbaDeltaBase,
+        delta_snap: @mutable |gba_delta|::GbaDeltaSnapshot,
+        delta_buf: @mutable [u8],
+        full_base_buf: @mutable [u8],
+        full_snap_buf: @mutable [u8],
+        bios: @[u8],
+        rom: @[u8],
+        save_kind: |cartridge|::SaveMediaKind,
+        gpio_dev: |gpio_rtc|::GpioDeviceKind,
+        skip_bios: bool8,
+        logic_only: bool8,
+        tps: u64
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |time_host|::TimeHost
+    {
+        |gba_slot|::prepare_gba_ram(ram_delta, save_kind);
+        |gba_slot|::prepare_gba_ram(ram_full, save_kind);
+        |memory_map|::reset_execution_cache(cache_delta);
+        |memory_map|::reset_execution_cache(cache_full);
+        cache_delta.synced_epoch = 0u64;
+        cache_full.synced_epoch = 0u64;
+
+        let rom_size_u32: u32 = (rom.length & 0xFFFF_FFFFu64) as u32;
+        mutable con_delta: |gba_console|::GbaConsole = |gba_console|::create_gba_console(
+            |memory_map|::bind_ram_buffers(bios, rom, ram_delta),
+            save_kind,
+            rom_size_u32,
+            0u32,
+            |fault|::FaultPolicy::HaltOnFatalCrash
+        );
+        mutable con_full: |gba_console|::GbaConsole = |gba_console|::create_gba_console(
+            |memory_map|::bind_ram_buffers(bios, rom, ram_full),
+            save_kind,
+            rom_size_u32,
+            0u32,
+            |fault|::FaultPolicy::HaltOnFatalCrash
+        );
+        |gba_console|::init_gba_console(@mutable con_delta, save_kind, rom_size_u32, skip_bios);
+        |gba_console|::init_gba_console(@mutable con_full, save_kind, rom_size_u32, skip_bios);
+        |gba_console|::set_tier1_enabled(@mutable con_delta, true);
+        |gba_console|::set_tier1_enabled(@mutable con_full, true);
+        match logic_only {
+            true -> {
+                |gba_console|::set_logic_only(@mutable con_delta, true);
+                |gba_console|::set_logic_only(@mutable con_full, true);
+            },
+            false -> {}
+        };
+        match gpio_dev != |gpio_rtc|::GpioDeviceKind::None {
+            true -> {
+                |cartridge|::set_cartridge_gpio_device(@mutable con_delta.board.cartridge, gpio_dev);
+                |cartridge|::set_cartridge_gpio_device(@mutable con_full.board.cartridge, gpio_dev);
+            },
+            false -> {}
+        };
+
+        let warm_ok: bool8 = step_gba_pair(@mutable con_delta, cache_delta, @mutable con_full, cache_full, GBA_WARMUP_FRAMES);
+
+        |gba_delta|::capture_gba_delta_base(@mutable con_delta, delta_base);
+        let base_ser: |gba_savestate|::SaveStateSerializeResult = |gba_savestate|::serialize_gba_savestate(@con_full, full_base_buf);
+        let base_len: u64 = match base_ser {
+            |gba_savestate|::SaveStateSerializeResult::Ok { bytes_written,.. } -> min_u64(bytes_written, full_base_buf.length),
+            _ -> 0u64
+        };
+
+        mutable totals: DeltaBenchTotals = DeltaBenchTotals {
+            full_cap_ticks: 0u64,
+            full_res_ticks: 0u64,
+            delta_cap_ticks: 0u64,
+            delta_res_ticks: 0u64,
+            full_bytes: base_len,
+            total_dirty_pages: 0u64,
+            total_delta_bytes: 0u64,
+            bit_exact: warm_ok && (base_len > 0u64) && delta_base.valid,
+            io_ok: warm_ok && (base_len > 0u64) && delta_base.valid
+        };
+
+        iter_loop(
+            @mutable con_delta,
+            cache_delta,
+            @mutable con_full,
+            cache_full,
+            delta_base,
+            delta_snap,
+            delta_buf,
+            full_base_buf,
+            base_len,
+            full_snap_buf,
+            @mutable totals,
+            0u64,
+            GBA_DELTA_ITERS
+        );
+
+        // Step 1 final frame and confirm identical framebuffer hash when rendering is active
+        let final_ok: bool8 = step_gba_pair(@mutable con_delta, cache_delta, @mutable con_full, cache_full, 1u64);
+        match (!final_ok) || ((!logic_only) && (|gba_console|::console_framebuffer_hash(@con_delta) != |gba_console|::console_framebuffer_hash(@con_full))) {
+            true -> {
+                totals.bit_exact = false;
+            },
+            false -> {}
+        };
+
+        print_delta_metrics(mode, GBA_DELTA_ITERS, GBA_WARMUP_FRAMES, GBA_STEP_FRAMES, @totals, tps);
+        transition totals.bit_exact && totals.io_ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+
+        machine iter_loop<'a, 'b>(
+            con_delta: @mutable |gba_console|::GbaConsole<'a>,
+            cache_delta: @mutable |memory_map|::GbaExecutionCache,
+            con_full: @mutable |gba_console|::GbaConsole<'b>,
+            cache_full: @mutable |memory_map|::GbaExecutionCache,
+            delta_base: @|gba_delta|::GbaDeltaBase,
+            delta_snap: @mutable |gba_delta|::GbaDeltaSnapshot,
+            delta_buf: @mutable [u8],
+            full_base_buf: @[u8],
+            base_len: u64,
+            full_snap_buf: @mutable [u8],
+            totals: @mutable DeltaBenchTotals,
+            idx: u64,
+            limit: u64
+        )
+            requires base_len <= full_base_buf.length && idx <= limit
+            terminates by limit - idx
+            reaches |time_host|::TimeHost
+        {
+            transition idx < limit {
+                false -> {},
+                true ->
+                    iter_step(
+                        con_delta,
+                        cache_delta,
+                        con_full,
+                        cache_full,
+                        delta_base,
+                        delta_snap,
+                        delta_buf,
+                        full_base_buf,
+                        base_len,
+                        full_snap_buf,
+                        totals,
+                        idx,
+                        limit
+                    )
+            }
+        }
+
+        machine iter_step<'a, 'b>(
+            con_delta: @mutable |gba_console|::GbaConsole<'a>,
+            cache_delta: @mutable |memory_map|::GbaExecutionCache,
+            con_full: @mutable |gba_console|::GbaConsole<'b>,
+            cache_full: @mutable |memory_map|::GbaExecutionCache,
+            delta_base: @|gba_delta|::GbaDeltaBase,
+            delta_snap: @mutable |gba_delta|::GbaDeltaSnapshot,
+            delta_buf: @mutable [u8],
+            full_base_buf: @[u8],
+            base_len: u64,
+            full_snap_buf: @mutable [u8],
+            totals: @mutable DeltaBenchTotals,
+            idx: u64,
+            limit: u64
+        )
+            requires base_len <= full_base_buf.length && idx < limit
+            terminates by limit - idx
+            reaches |time_host|::TimeHost
+        {
+            let key_a: u16 = (((idx & 0x0Fu64) as u16) <<% 4u16);
+            |gba_console|::set_keypad_pressed_mask(con_delta, key_a);
+            |gba_console|::set_keypad_pressed_mask(con_full, key_a);
+            let step1_ok: bool8 = step_gba_pair(con_delta, cache_delta, con_full, cache_full, GBA_STEP_FRAMES);
+            match step1_ok {
+                true -> {},
+                false -> {
+                    totals.io_ok = false;
+                }
+            };
+
+            // Timed full savestate capture (`ATLSST01`)
+            let t0_fc: u64 = |time_host|::TimeHost::monotonic_ticks();
+            let ser_res: |gba_savestate|::SaveStateSerializeResult = |gba_savestate|::serialize_gba_savestate(con_full, full_snap_buf);
+            let t1_fc: u64 = |time_host|::TimeHost::monotonic_ticks();
+            totals.full_cap_ticks = totals.full_cap_ticks +% (t1_fc -| t0_fc);
+            let snap_len: u64 = match ser_res {
+                |gba_savestate|::SaveStateSerializeResult::Ok { bytes_written,.. } -> min_u64(bytes_written, full_snap_buf.length),
+                _ -> 0u64
+            };
+            match snap_len == 0u64 {
+                true -> {
+                    totals.io_ok = false;
+                },
+                false -> {
+                    totals.full_bytes = snap_len;
+                }
+            };
+
+            // Timed 4 KB dirty-page delta capture
+            let t0_dc: u64 = |time_host|::TimeHost::monotonic_ticks();
+            let cap_res: |gba_delta|::GbaDeltaCaptureResult = |gba_delta|::capture_gba_delta(con_delta, delta_base, delta_snap, delta_buf);
+            let t1_dc: u64 = |time_host|::TimeHost::monotonic_ticks();
+            totals.delta_cap_ticks = totals.delta_cap_ticks +% (t1_dc -| t0_dc);
+
+            match cap_res {
+                |gba_delta|::GbaDeltaCaptureResult::Ok { dirty_page_count, bytes_written } -> {
+                    let pal_bytes: u64 = match (delta_snap.dirty_aux_mask & |memory_map|::DIRTY_AUX_PALETTE) != 0u32 {
+                        true -> |memory_map|::PALETTE_SIZE,
+                        false -> 0u64
+                    };
+                    let oam_bytes: u64 = match (delta_snap.dirty_aux_mask & |memory_map|::DIRTY_AUX_OAM) != 0u32 {
+                        true -> |memory_map|::OAM_SIZE,
+                        false -> 0u64
+                    };
+                    totals.total_dirty_pages = totals.total_dirty_pages +% (dirty_page_count as u64);
+                    totals.total_delta_bytes = totals.total_delta_bytes +% (bytes_written +% pal_bytes +% oam_bytes);
+                },
+                _ -> {
+                    totals.io_ok = false;
+                }
+            };
+
+            // Step 5 more frames so both consoles diverge from captured checkpoint
+            let key_b: u16 = ((((idx +% 5u64) & 0x0Fu64) as u16) <<% 4u16);
+            |gba_console|::set_keypad_pressed_mask(con_delta, key_b);
+            |gba_console|::set_keypad_pressed_mask(con_full, key_b);
+            let step2_ok: bool8 = step_gba_pair(con_delta, cache_delta, con_full, cache_full, GBA_STEP_FRAMES);
+            match step2_ok {
+                true -> {},
+                false -> {
+                    totals.io_ok = false;
+                }
+            };
+
+            // Timed full savestate restore (`ATLSST01`)
+            let t0_fr: u64 = |time_host|::TimeHost::monotonic_ticks();
+            let des_res: |gba_savestate|::SaveStateDeserializeResult = |gba_savestate|::deserialize_gba_savestate(con_full, @full_snap_buf[0u64..snap_len]);
+            let t1_fr: u64 = |time_host|::TimeHost::monotonic_ticks();
+            totals.full_res_ticks = totals.full_res_ticks +% (t1_fr -| t0_fr);
+            match des_res {
+                |gba_savestate|::SaveStateDeserializeResult::Ok { .. } -> {},
+                _ -> {
+                    totals.io_ok = false;
+                }
+            };
+
+            // Timed 4 KB dirty-page delta restore
+            let t0_dr: u64 = |time_host|::TimeHost::monotonic_ticks();
+            let res_res: |gba_delta|::GbaDeltaRestoreResult = |gba_delta|::restore_gba_delta(con_delta, delta_base, delta_snap, delta_buf);
+            let t1_dr: u64 = |time_host|::TimeHost::monotonic_ticks();
+            totals.delta_res_ticks = totals.delta_res_ticks +% (t1_dr -| t0_dr);
+            match res_res {
+                |gba_delta|::GbaDeltaRestoreResult::Ok { .. } -> {},
+                _ -> {
+                    totals.io_ok = false;
+                }
+            };
+
+            // Verify 100% bit-exact CPU + architectural RAM restore parity
+            match gba_arch_equal(con_delta, con_full) {
+                true -> {},
+                false -> {
+                    totals.bit_exact = false;
+                }
+            };
+
+            // Roll both back to base checkpoint so next iteration explores a fresh 5+5 frame branch
+            let base_res: |gba_delta|::GbaDeltaRestoreResult = |gba_delta|::restore_gba_delta_base(con_delta, delta_base);
+            let base_des: |gba_savestate|::SaveStateDeserializeResult = |gba_savestate|::deserialize_gba_savestate(con_full, @full_base_buf[0u64..base_len]);
+            match (base_res in |gba_delta|::GbaDeltaRestoreResult::Ok) && (base_des in |gba_savestate|::SaveStateDeserializeResult::Ok) {
+                true -> {},
+                false -> {
+                    totals.io_ok = false;
+                }
+            };
+
+            iter_loop(
+                con_delta,
+                cache_delta,
+                con_full,
+                cache_full,
+                delta_base,
+                delta_snap,
+                delta_buf,
+                full_base_buf,
+                base_len,
+                full_snap_buf,
+                totals,
+                idx + 1u64,
+                limit
+            );
+        }
+    }
+}
