@@ -1,10 +1,11 @@
-// Homebrew-only sc service. CPU execution stops at the system call. Only a
-// successful, complete PM4 submission advances the caller and replaces scanout.
+// Accept a pending ring submission or the test guest's sc convention.
+// Only publish a completed surface. A failed ring keeps its read pointer.
 use {nostalgia_xbox360_xenos}/device.omg;
 use {nostalgia_xbox360_xenos}/xenos.omg;
 use {silicon_core}/binary_codec.omg as codec;
 use console.omg;
 use core/memory.omg;
+use core/video.omg;
 
 public const PRESENT: u64 = 0x360;
 
@@ -51,6 +52,67 @@ machine resolve(
     }
 }
 
+data Request [copy] {
+    target: |device|::Target;
+    start: u64;
+    commands: u64;
+    words: u64;
+    ring: bool8;
+}
+
+machine request(
+    board: @|console|::Console,
+    stop: |console|::Exit
+) -> Request
+    reaches none {
+    let slot: u64 = stop.thread;
+    match {
+        stop.status == |console|::Status::Submission -> {
+            let viewport: u32 = board.graphics.viewport;
+            Request {
+                target: |device|::Target {
+                    width: (viewport >> 16u32) as u64,
+                    height: (viewport & 65535u32) as u64
+                },
+                start: board.graphics.surface as u64,
+                ring: true,
+                ..
+            }
+        },
+        slot < 6 && stop.status == |console|::Status::SystemCall && board.threads[slot].gpr[0] == PRESENT ->
+            Request {
+                target: |device|::Target {
+                    width: board.threads[slot].gpr[6],
+                    height: board.threads[slot].gpr[7]
+                },
+                start: |memory|::offset(board.mapped, board.threads[slot].gpr[5]),
+                commands: |memory|::offset(board.mapped, board.threads[slot].gpr[3]),
+                words: board.threads[slot].gpr[4],
+                ring: false
+            },
+        _ -> Request { .. }
+    }
+}
+
+machine acknowledge(
+    port: @mutable |video|::Port,
+    ram: @mutable [u8]
+)
+    reaches none {
+    let location: u64 = port.writeback as u64;
+    let value: u32 = port.write_index;
+    port.read_index = value;
+    match location != 0 && ram.length >= 4 && location <= ram.length - 4 {
+        true -> {
+            ram[location] = (value >> 24u32) as u8;
+            ram[location + 1] = ((value >> 16u32) & 255u32) as u8;
+            ram[location + 2] = ((value >> 8u32) & 255u32) as u8;
+            ram[location + 3] = (value & 255u32) as u8;
+        },
+        false -> {}
+    }
+}
+
 machine present(
     board: @mutable |console|::Console,
     ram: @mutable [u8],
@@ -59,42 +121,55 @@ machine present(
 ) -> Frame
     reaches none {
     let slot: u64 = stop.thread;
+    let job: Request = request(board, stop);
+    let start: u64 = job.start;
+    let width: u64 = job.target.width;
+    let height: u64 = job.target.height;
+    let count: u64 = width *% height;
+    let length: u64 = count *% 4u64;
+    let end: u64 = start +% length;
+    let writeback: u64 = board.graphics.writeback as u64;
     match {
-        slot >= 6 || stop.status != |console|::Status::SystemCall -> Frame { status: Status::CpuStop, cpu: stop, .. },
-        board.threads[slot].gpr[0] != PRESENT -> Frame { status: Status::CpuStop, cpu: stop, .. },
+        slot >= 6 || (!job.ring && (stop.status != |console|::Status::SystemCall || board.threads[slot].gpr[0] != PRESENT)) ->
+            Frame { status: Status::CpuStop, cpu: stop, .. },
+        !|device|::fits(job.target, pixels.length) || (start & 3u64) != 0 || end < start || end > ram.length || count > pixels.length || width > 2048 || height > 2048 ->
+            Frame { status: Status::InvalidTarget, cpu: stop, .. },
+        job.ring && writeback != 0 && writeback >= start && writeback < start +% length -> Frame { status: Status::InvalidTarget, cpu: stop, .. },
         _ -> {
-            let commands: u64 = |memory|::offset(board.mapped, board.threads[slot].gpr[3]);
-            let words: u64 = board.threads[slot].gpr[4];
-            let start: u64 = |memory|::offset(board.mapped, board.threads[slot].gpr[5]);
-            let width: u64 = board.threads[slot].gpr[6];
-            let height: u64 = board.threads[slot].gpr[7];
-            let target: |device|::Target = |device|::Target { width: width, height: height };
-            let count: u64 = width *% height;
-            let length: u64 = count *% 4u64;
-            match {
-                !|device|::fits(target, pixels.length) || (start & 3u64) != 0 || start > ram.length || length > ram.length - start || count > pixels.length || width > 2048 || height > 2048 ->
-                    Frame { status: Status::InvalidTarget, cpu: stop, .. },
-                _ -> {
-                    let result: |device|::Report = |xenos|::submit(@ram[..], commands, words, target, pixels);
-                    match result.status == |device|::Status::Complete {
-                        false -> Frame { status: Status::GpuStop, cpu: stop, gpu: result, .. },
-                        true -> {
-                            let image: @mutable [u8] = @mutable ram[start..start + length];
-                            resolve(@pixels[..count], image, 0, 0);
+            let result: |device|::Report = match job.ring {
+                true ->
+                    |xenos|::submit_ring(
+                        @ram[..],
+                        board.graphics.base as u64,
+                        board.graphics.capacity as u64,
+                        board.graphics.read_index as u64,
+                        board.graphics.write_index as u64,
+                        job.target,
+                        pixels
+                    ),
+                false -> |xenos|::submit(@ram[..], job.commands, job.words, job.target, pixels)
+            };
+            match result.status == |device|::Status::Complete {
+                false -> Frame { status: Status::GpuStop, cpu: stop, gpu: result, .. },
+                true -> {
+                    resolve(@pixels[..count], @mutable ram[start..end], 0, 0);
+                    match job.ring {
+                        true -> acknowledge(@mutable board.graphics, ram),
+                        false -> {
                             board.threads[slot].pc = board.threads[slot].pc +% 4;
                             board.ticks = board.ticks +% 1;
                             board.next_thread = (slot + 1) % 6u64;
-                            Frame {
-                                status: Status::Presented,
-                                cpu: stop,
-                                gpu: result,
-                                offset: start,
-                                length: length,
-                                width: width as u32,
-                                height: height as u32,
-                                hash: |codec|::fnv1a_hash_bytes(@image[..])
-                            }
                         }
+                    };
+                    Frame {
+                        status: Status::Presented,
+                        cpu: stop,
+                        gpu: result,
+                        offset: start,
+                        length: length,
+                        width: width as u32,
+                        height: height as u32,
+                        hash: |codec|::fnv1a_hash_bytes(@ram[start..end])
                     }
                 }
             }

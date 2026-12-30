@@ -37,6 +37,28 @@ for a runnable example.
 
 ## Present a frame
 
+The [Copperwing guest](../../tools/xbox360/copperwing/README.md) uses the
+[video port](core/video.omg). The board links paired slot and thunk records
+from one xboxkrnl.exe library. Entering a linked thunk consumes one tick
+and returns to LR. The following steps describe the supported guest contract.
+
+1. Call VdInitializeRingBuffer (0x1C3) with the physical ring address in r3
+   and log2 of its size in eight-byte units in r4. For example, 4 selects
+   a 32-dword ring. Optionally call VdEnableRingBufferRPtrWriteBack (0x1B6)
+   with a physical readback address and interval exponent. This synchronous
+   model writes back at completion and ignores the requested cadence.
+2. Store the physical RGBA surface address to 0x7FC86110 and the viewport
+   (width << 16 | height) to 0x7FC86584. Use 32-bit big-endian stores.
+3. Fill the ring, then store the next free dword index to CP_RB_WPTR
+   (0x7FC80714). A change of index ends a homebrew frame. Keep at least
+   one slot free so the new index differs from the read index.
+4. `console.run` stops at Submission with the store retired. [display.run](display.omg)
+   handles the pending draw, resolves the linear surface and publishes the
+   read index in big-endian order. A failed draw leaves the work queued.
+   This convention skips the retail swap and interrupt protocol.
+
+### Direct submission
+
 [display.run](display.omg) recognizes a homebrew service at `sc`. Standard
 `console.run` still returns every system call to its caller.
 
@@ -69,14 +91,16 @@ input. The board can be saved at each presentation boundary.
   loads and stores. Scalar accesses may be unaligned. Full vector transfers
   round down to a 16-byte boundary. All bytes
   must be mapped before a store starts. High addresses never wrap onto RAM.
-- [Snapshots](state/savestate.omg) write NX360S02 for flat guests
-  and NX360V02 for the XEX window. After the scalar header
+- [Snapshots](state/savestate.omg) write NX360S03 for flat guests
+  and NX360V03 for the XEX window. After the scalar header
   and six CPU contexts, [extensions](state/extensions.omg) stores each
   thread's 32 raw FPRs, FPSCR and 128 vectors in guest lane order.
-  RAM follows, then an FNV-1a checksum. Allocate `state_size(ram.length)`
-  bytes (15,616 plus RAM). Restore checks size, version, checksum and
-  scheduler before replacing live state. NX360S01 loads with floating
-  and vector registers cleared. New saves and hashes use version 2.
+  [Nine graphics words](state/graphics.omg) preserve the linked calls,
+  ring and scanout, including pending work. RAM follows, then an FNV-1a
+  checksum. Allocate `state_size(ram.length)` bytes (15,652 plus RAM).
+  Restore checks size, version, checksum, scheduler and video port before
+  replacing live state. Versions 1 and 2 load with an empty port.
+  NX360S01 also clears the floating and vector registers.
 - [Board tests](tests/board.omg) cover a counted loop, subroutine, store,
   load, comparison and sc, six-thread replay, failed loads and tampering.
   [Extended tests](tests/extended.omg) resume a mixed guest between
@@ -86,5 +110,5 @@ input. The board can be saved at each presentation boundary.
 The nominal clock is 3.2 GHz. The initial timing model charges one tick
 per retired instruction and zero RAM wait ticks. This is deterministic
 instruction interleaving. It does not model simultaneous execution, caches,
-MMU, kernel calls, retail boot, audio or frame timing.
+MMU, a general kernel, retail boot, audio or frame timing.
 The single virtual window does not model the retail kernel address space.

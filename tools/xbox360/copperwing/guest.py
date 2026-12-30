@@ -5,6 +5,9 @@ import struct
 ENTRY = 0x1000
 COMMANDS = 0x2000
 SCANOUT = 0x800000
+RING = 0x3000
+WRITEBACK = 0x1A40
+VIDEO_IMPORTS = [(0x1C3, 0x1A20, 0x1A00), (0x1B6, 0x1A24, 0x1A10)]
 
 
 def words(*values):
@@ -109,7 +112,7 @@ class Scene:
         self.width = width
         self.height = height
         self.transforms = [[] for _ in range(frame_count)]
-        self.image = bytearray(COMMANDS + 0x1000)
+        self.image = bytearray(RING + 0x1000)
         self.commands = [0x2000, width, 0x1200E, 0, height << 16 | width, 0x2200, 0]
         self.code = Code()
         self.animated = []
@@ -164,7 +167,44 @@ class Scene:
             ]
         )
 
-    def link(self):
+    def start_ring(self):
+        code = self.code
+        # The two imported thunks are called via ordinary bl and return to LR.
+        for (_, _, thunk), address, exponent in zip(VIDEO_IMPORTS, (RING, WRITEBACK), (4, 6)):
+            code.emit(d_form(14, 3, 0, address), d_form(14, 4, 0, exponent))
+            delta = thunk - (ENTRY + len(code.data) * 4)
+            code.emit(0x48000001 | delta)
+        code.emit(
+            d_form(15, 16, 0, 0x7FC8),  # Xenos MMIO base
+            d_form(15, 12, 0, self.width),
+            d_form(24, 12, 12, self.height),
+            d_form(36, 12, 16, 0x6584),  # viewport
+            d_form(15, 12, 0, SCANOUT >> 16),
+            d_form(36, 12, 16, 0x6110),  # primary surface
+            d_form(14, 17, 0, 0),  # producer index in dwords
+        )
+        # A PM4 indirect-buffer packet and type-2 padding fill one vector.
+        packet = words(0xC0013F00, COMMANDS, len(self.commands), 0x80000000)
+        self.image[0x1A50:0x1A60] = packet
+        code.pointer(9, 0x1A50)
+        code.emit(vmx128(0x100000C3, 125, 0, 9))
+
+    def queue_frame(self):
+        code = self.code
+        code.pointer(10, RING)
+        code.emit(
+            d_form(7, 11, 17, 4),  # mulli r11,r17,4
+            vmx128(0x100001C3, 125, 10, 11),  # stvx128 into the current ring slot
+            d_form(14, 17, 17, 4),
+            d_form(28, 17, 17, 31),  # wrap at 32 dwords
+            d_form(36, 17, 16, 0x714),  # CP_RB_WPTR
+        )
+        # Continue only once the command processor acknowledged the submission.
+        code.label("wait")
+        code.emit(d_form(32, 18, 8, WRITEBACK), 0x7C128800)  # lwz / cmpw r18,r17
+        code.branch("wait", 0x40820000)
+
+    def link(self, ring=True):
         commands = words(*self.commands)
         if len(commands) > 4096:
             raise ValueError("command buffer too large")
@@ -174,6 +214,8 @@ class Scene:
         unit = self.append(struct.pack(">f", 1.0))
         code = self.code
         code.emit(0x3D008200, 0x79080020, 0x3821FFF0)  # lis/zero extend r8, allocate 16 bytes
+        if ring:
+            self.start_ring()
         code.pointer(9, unit)
         code.emit(d_form(48, 8, 9, 0))
         code.pointer(15, table + stride * len(self.transforms))
@@ -182,21 +224,23 @@ class Scene:
         code.label("frame")
         for index, (emit, *parameters) in enumerate(self.animated):
             emit(f"mesh{index}", *parameters)
-        code.pointer(3, COMMANDS)
-        code.pointer(5, SCANOUT)
-        code.emit(
-            d_form(14, 0, 0, 0x360),
-            d_form(14, 4, 0, len(self.commands)),
-            d_form(14, 6, 0, self.width),
-            d_form(14, 7, 0, self.height),
-            0x44000002,
-            d_form(14, 14, 14, stride),
-            0x7C0E7800,
-        )  # sc / addi / cmpw r14,r15
+        if ring:
+            self.queue_frame()
+        else:
+            code.pointer(3, COMMANDS)
+            code.pointer(5, SCANOUT)
+            code.emit(
+                d_form(14, 0, 0, 0x360),
+                d_form(14, 4, 0, len(self.commands)),
+                d_form(14, 6, 0, self.width),
+                d_form(14, 7, 0, self.height),
+                0x44000002,
+            )
+        code.emit(d_form(14, 14, 14, stride), 0x7C0E7800)  # addi / cmpw r14,r15
         code.branch("frame", 0x40820000)  # bne
         code.branch("cycle", 0x48000000)
         program = words(*code.data)
-        if ENTRY + len(program) > COMMANDS or len(self.image) > SCANOUT:
+        if ENTRY + len(program) > 0x1A00 or len(self.image) > SCANOUT:
             raise ValueError("overlapping image sections")
         self.image[ENTRY : ENTRY + len(program)] = program
         return bytes(self.image[ENTRY:])

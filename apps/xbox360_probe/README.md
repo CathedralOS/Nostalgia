@@ -60,8 +60,9 @@ The report prints decimal PC, instruction word, access address and r3.
 Build and run [Copperwing](../../tools/xbox360/copperwing/README.md) for
 an animated scene driven by a guest PPC64 and VMX128 loop.
 
-The [display service](../../consoles/xbox360/README.md) accepts guest PM4
-buffers. Frame modes supply 16 MiB of RAM and allow two million CPU instructions
+The [board](../../consoles/xbox360/README.md) accepts PM4 through the
+linked video ring or a direct homebrew system call. Frame modes supply
+16 MiB of RAM and allow two million CPU instructions
 per frame. Select a count from 1 through 3600.
 
 - `--capture N guest.xex output.ppm` writes the Nth frame as binary P6.
@@ -79,7 +80,7 @@ floating-point reference, including clipped triangles and depth ordering.
 | 0 | System call stop |
 | 2–5 | Usage, allocation, input or demo validation error |
 | 6 | Encrypted XEX |
-| 7 | XEX requires imports |
+| 7 | Invalid or unsupported XEX imports |
 | 8 | Invalid or unsupported XEX layout or image |
 | 10 | Budget exhausted |
 | 11 | Unsupported instruction |
@@ -89,6 +90,7 @@ floating-point reference, including clipped triangles and depth ordering.
 | 15 | Invalid target or GPU stop |
 | 16 | Capture output error |
 | 17 | Snapshot or replay failure |
+| 18 | Pending GPU submission outside frame mode |
 
 Use the [board guide](../../consoles/xbox360/README.md) for scheduling and
 snapshots. For games, use [disc_probe](../../media/xbox/README.md) to
