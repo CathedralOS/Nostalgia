@@ -83,7 +83,8 @@ def profile_components(options, checked):
     row = dict((key, int(value)) for key, value in
                (token.split("=", 1) for token in output.split()))
     if (row["completed"] != options.count or row["mismatches"] or
-            row["fields_each"] != options.fields or row["digest"] != checked["digest"]):
+            row["fields_each"] != options.fields or row["digest"] != checked["digest"] or
+            row["errors"] or row["sampled"] > row["sound_cycles"]):
         raise RuntimeError(output)
     groups = ("restore", "cpu", "dma", "ports", "poll", "finish", "pcm")
     total = sum(row[name] for name in groups)
@@ -93,6 +94,13 @@ def profile_components(options, checked):
     for name in groups:
         us = row[name] * 1e6 / (options.count * options.fields * row["hz"])
         print(f"  {name:<8} {row[name] / total:6.2%} {us:9.2f} us/field", file=sys.stderr)
+    if row["sampled"] and row["apu"]:
+        share = row["dsp"] / row["apu"]
+        print(f"  Paired APU replay covered {row['sampled'] / row['sound_cycles']:.2%} of sound cycles,"
+              f" skipped {row['skipped']} fields. DSP/APU {share:.2%},"
+              f" estimated SPC700 and bus {1 - share:.2%}.", file=sys.stderr)
+    else:
+        print("  No measurable paired sound window.", file=sys.stderr)
     print("Profile includes timer overhead. Throughput runs use ordinary execution.",
           file=sys.stderr, flush=True)
 
@@ -186,8 +194,9 @@ def main():
             print(f"{case} including one prefix setup per batch {amortized:.1f} candidates/s,"
                   f" {amortized * options.fields:.1f} fields/s", file=sys.stderr)
         probe = median(row["probe_ticks"] / row["ticks"] for row in rows)
+        dispatch = median(row["dispatch_ticks"] / row["ticks"] for row in rows)
         print(f"{case} median {rate:.1f} candidates/s, {rate * options.fields:.1f} fields/s,"
-              f" probe/batch {probe:.2%}, range {min(trials) * options.fields:.1f}"
+              f" probe/batch {probe:.2%}, dispatch/batch {dispatch:.2%}, range {min(trials) * options.fields:.1f}"
               f"-{max(trials) * options.fields:.1f} fields/s", file=sys.stderr)
     for workers in thread_counts:
         if options.share_prefix and options.reuse_pack:

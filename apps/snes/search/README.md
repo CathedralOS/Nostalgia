@@ -53,6 +53,14 @@ The mutually exclusive spans cover restore, CPU and bus work, DMA and HDMA, step
 
 A 32 × 26 island sample spent 40% of measured time in port steps, 31% on other CPU work, 13% on transfers, 10% on polling and 6% finishing the field. About 86% of sound cycles ran at ports, also true of the 512 × 1 sample. For F-Zero at field 1490 the fraction was 92%. All samples agreed with the serial reference. These proportions describe the instrumented interpreter only.
 
+### Sound replay
+
+The [sound replay](../../../consoles/snes/lab/sound_replay.omg) samples each field up to the first sound port step or field completion. A single CPU store changes the pins only after synchronization. The profiler skips ambiguous multi-access stores, windows under 256 sound cycles, unaligned clocks and traces exceeding 4,096 flushes. It resumes an initial partial instruction before timing and stops at a whole instruction.
+
+The recorder runs Silicon's SPC700 on the ordinary streaming bus. It records DSP flush lengths and CPU writes. The two timed runs execute the same window from identical memory. `apu` covers processor, timers, bus and DSP. `dsp` replays the flushes and writes alone. Both runs must match the recorder's clock, phase, frame count and entire PCM ring. `errors` fails the command on disagreement. `sampled / sound_cycles` measures coverage and `skipped` counts fields with no replay.
+
+These timings are separate from the field breakdown. Use `dsp / apu` as an estimate. The remainder includes CPU and bus work and is sensitive to replay overhead and preemption. Neither auxiliary run contributes any throughput fields.
+
 ## What runs in parallel
 
 The [shared branch queue](../../../host/threading/branch_queue.omg) assigns each worker a scratch console and each ticket a result slot. The caller retains all backing pages through thread join. The image, tape and checkpoint are shared read-only during a batch. Candidate execution has no heap allocation or per-field barrier. The coordinator reduces results in ticket order.
@@ -75,7 +83,7 @@ By default a fresh process builds a fresh pack. To reuse compiled code across pr
 python apps/snes/search/benchmark.py $app $rom --omega $omega --pack-cache $privateCache --reuse-pack --skip-full --threads 24 --count 256 --fields 26
 ```
 
-The benchmark scopes the directory to the OS, architecture and SHA-256 digests of the compiler and runner binaries. The raw executable expects an existing directory already scoped to those versions. Treat its contents as executable code. The [host cache](../../../host/tier2/pack_cache.omg) detects accidental corruption. It cannot authenticate a malicious writer. Remove damaged files to allow fresh publication.
+The benchmark scopes the directory to the OS, architecture and SHA-256 digests of the compiler and runner binaries. The raw executable expects an existing directory already scoped to those versions. Treat its contents as executable code. The [host cache](../../../host/tier2/pack_cache.omg) detects accidental corruption. It cannot authenticate a malicious writer. On damage it can publish a replacement beside the old file using up to two alternate names.
 
 Each process still profiles the checkpoint and regenerates the dispatch table. Identical generated source and build plan can reuse a checked image. `pack_hit=1` identifies rows backed by that image. The verification process can prime the cache for later timed processes. With `--reuse-pack` all native rows in one comparison share one preparation.
 
@@ -94,7 +102,7 @@ python apps/snes/search/benchmark.py $app $rom --omega $omega --threads 24 --ski
 
 The [benchmark script](benchmark.py) verifies the batch, alternates measurement order and checks the winner, score range and ordered digest across restore modes and worker counts. `ticks / hz` measures the scored batch including dispatch, rollback, simulation, reduction and any verification hashing. It excludes warm-up, profiling, compilation, worker startup, the serial reference, a separate probe and shutdown. `compile_ticks / hz` measures source generation, cache lookup, any compilation and image loading separately. It excludes launcher hashing and profile sampling. Use `--skip-full` to compare compact and Tier 1 with identical rollback. Add `--parallel-only` to omit single-thread timings. Verification always runs before the timed trials. The common digest omits the verification-only state hash.
 
-`probe_ticks` times a separate batch with the same ticket count, dispatch, restoration and score reads but no field execution or reduction. Its ratio to batch time estimates the scale of rollback overhead. Cache residency and scheduling can differ between the two batches. The [fleet scene timer](../fleet/README.md) measures synchronous whole-fleet restores and has different semantics.
+`probe_ticks` times a separate batch with the same ticket count, dispatch, restoration and score reads but no field execution or reduction. Its ratio to batch time estimates the scale of rollback overhead. A second control, `dispatch_ticks`, runs the same worker queue and score reads with restoration disabled. It follows the restore probe, so it can benefit from warm workers. Cache residency and scheduling can differ between epochs. Compare medians rather than treating their difference as exact copy time. The [fleet scene timer](../fleet/README.md) measures synchronous whole-fleet restores and has different semantics.
 
 ### Initial measurements
 
