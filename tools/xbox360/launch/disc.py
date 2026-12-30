@@ -9,15 +9,20 @@ import tempfile
 
 from .process import BASE, DATA, Program
 from .verify import disc
-from ..copperwing.guest import d_form, words
+from ..copperwing.guest import ENTRY, d_form, words
 
 NAME = b"GaMe:\\sCeNeS\\LiGhTs.BiN"
 TRIANGLE = b"".join(struct.pack(">fffI", x, y, 0, 0xFF3366CC) for x, y in [(0, 0), (8, 0), (0, 8)])
 
 
-def guest(name=NAME, *, error=None, render=False, create=False):
+def guest(name=NAME, *, error=None, render=False, create=False, width=4, height=4, size=48):
     code = Program()
-    code.allocate()
+    if not 48 <= size <= 65535 * 16 or size % 48 or not 0 < width <= 1280 or not 0 < height <= 720:
+        raise ValueError("expected a complete triangle list and supported dimensions")
+    title = (0x1CF, 0x1480, 0x1680)
+    code.emit(0x48000001 | (title[2] - ENTRY - 4 * len(code.data)))
+    code.expect(0x4E535447)
+    code.allocate(size + 128)
     code.spawn()
     code.load(3, 24)
     code.expect(1)
@@ -31,9 +36,10 @@ def guest(name=NAME, *, error=None, render=False, create=False):
         code.set(0, 0x360)
         code.set(3, 256, 31)
         code.set(4, 10)
-        code.set(5, 384, 31)
-        code.set(6, 4)
-        code.set(7, 4)
+        # Form the scanout from the zero-extended window pointer in r31.
+        code.emit(d_form(15, 5, 31, 0x40), d_form(14, 5, 5, -DATA))
+        code.set(6, width)
+        code.set(7, height)
     code.emit(0x44000002)
     code.worker()
     code.set(3, 32, 31)
@@ -54,14 +60,14 @@ def guest(name=NAME, *, error=None, render=False, create=False):
                 code.set(register, 0)
             code.set(7, 40, 31)
             code.set(8, destination, 14)
-            code.set(9, length)
+            code.constant(9, length)
             code.set(10, 72 if offset else 0, 31 if offset else 0)
             code.call(0xF0, check=check)
 
         read(4, 0, offset=True)
-        read(128, 4)
+        read(size + 64, 4)
         code.load(3, 44)
-        code.expect(48)
+        code.expect(size)
         read(4, 60, check=False)
         code.emit(d_form(28, 3, 3, 65535))
         code.expect(0x11)  # STATUS_END_OF_FILE
@@ -77,11 +83,22 @@ def guest(name=NAME, *, error=None, render=False, create=False):
     struct.pack_into(">III", data, 48, 0xFFFFFFFD, BASE + DATA + 64, 0)
     struct.pack_into(">HHIQ", data, 64, len(name), len(name), BASE + DATA + 80, 4)
     data[80 : 80 + len(name)] = name
-    data[256:296] = words(0x2000, 4, 0x1200E, 0, 0x40004, 0x14800, 0, 50, 0xC0003600, 0x30084)
-    return code.image(data)
+    data[256:296] = words(
+        0x2000,
+        width,
+        0x1200E,
+        0,
+        height << 16 | width,
+        0x14800,
+        0,
+        size | 2,
+        0xC0003600,
+        (size // 16) << 16 | 0x84,
+    )
+    return code.image(data, xam=[title])
 
 
-def mount(path, program, partition=0, sector=60):
+def mount(path, program, partition=0, sector=60, *, vertices=TRIANGLE):
     disc(path, program, partition)
     with path.open("r+b") as image:
         if os.name == "nt" and sector > 0x200000:
@@ -92,7 +109,7 @@ def mount(path, program, partition=0, sector=60):
         image.seek(root + 32)
         image.write(struct.pack("<HHIIBB", 0, 0, 38, 2048, 16, 6) + b"Scenes")
         image.seek(partition + 38 * 2048)
-        data = words(0, 42) + TRIANGLE
+        data = words(0, 42) + vertices
         image.write(struct.pack("<HHIIBB", 0, 0, sector, len(data), 0, 10) + b"lights.bin")
         image.seek(partition + sector * 2048)
         image.write(data)
