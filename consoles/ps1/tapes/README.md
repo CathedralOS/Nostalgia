@@ -31,3 +31,6 @@ Unified Nostalgia `NTAS0002` binary physical-event & controller input movies (`r
 | `gt2_arcade_3d_race.ntas` | *Gran Turismo 2* (NTSC-U, Disc 1) | 480i Arcade Mode 3D race entry + GTE + SPU pitch-modulation input sequence |
 | `vagrant_story_3d_gouraud.ntas` | *Vagrant Story* (NTSC-U) | Deep 3D Gouraud shading & dithering New Game + movement sequence |
 | `parappa_xa_rhythm.ntas` | *PaRappa the Rapper* (NTSC-U) | XA-ADPCM + VSync rhythm stage entry & timed button sequence |
+| `r4_ridge_racer_type4_3d.ntas` | *R4: Ridge Racer Type 4* (NTSC-U, R1 Disc 1) | 3D Grand Prix race entry, steering & throttle sequence over NostalgiaBIOS 3.0 |
+| `rtype_delta_3d_shmup.ntas` | *R-Type Delta* (NTSC-U, R1) | 3D shmup Stage 1 entry, Force fire & movement sequence |
+| `rayman_cdda_autopause_2d.ntas` | *Rayman* (NTSC-U, R1, 32-track CD-DA) | Multi-track CD-DA AutoPause (`INT4`) progression into main menu & 2D start |

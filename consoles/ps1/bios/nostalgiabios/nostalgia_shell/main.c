@@ -149,7 +149,7 @@ static void wait_vblank(void) {
 }
 
 static void shell_cleanup_for_game(void) {
-    /* Ensure GPU idle, DMA off, SIO0 reset, CD-ROM IRQs clean before game boot */
+    /* Ensure GPU idle, DMA off, SIO0 reset, CD-ROM cleanly initialized & IRQs masked before game boot */
     gpu_wait_cmd();
     for (int c = 0; c < 7; c++) {
         for (unsigned t = 0; t < 100000; t++) {
@@ -161,6 +161,25 @@ static void shell_cleanup_for_game(void) {
     DMA_DICR = DMA_DICR & 0x00bf0000u;
     SIO0_CTRL = 0x0040;    /* Reset SIO0 */
     cd_reset_irqs();
+    /* Issue CD-ROM Init (0x0A) and drain INT3 + INT2 so drive mode/state matches cold boot,
+       then mask CD-ROM IRQ enables (CD_REG2 = 0) and restore index register bank 0 (CD_REG0 = 0). */
+    CD_REG0 = 0;
+    CD_REG1 = 0x0a;
+    for (int phase = 0; phase < 2; phase++) {
+        for (unsigned t = 0; t < 250000; t++) {
+            CD_REG0 = 1;
+            if (CD_REG3 & 0x07) {
+                while (CD_REG0 & 0x20) (void)CD_REG1;
+                CD_REG0 = 1;
+                CD_REG3 = 0x07;
+                busy_wait(40);
+                break;
+            }
+        }
+    }
+    CD_REG0 = 1;
+    CD_REG2 = 0x00;
+    CD_REG0 = 0;
     I_STAT = 0;
 }
 
