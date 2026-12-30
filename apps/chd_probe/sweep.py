@@ -67,8 +67,19 @@ def describe(output):
         stop += " " + address
     elif stop == "unsupported instruction":
         stop += " " + opcode
-    return dict(stop=stop, retired=int(retired, 16), pc=pc, opcode=opcode,
-                address=address, reason=reason)
+    result = dict(stop=stop, retired=int(retired, 16), pc=pc, opcode=opcode,
+                  address=address, reason=reason)
+    if reason == "unsupported instruction" and opcode == "0x0000":
+        registers = re.search(
+            r"^Dreamcast GD-ROM services enabled\..* unhandled R4=(0x[\da-fA-F]+)"
+            r" R5=0x[\da-fA-F]+ R6=(0x[\da-fA-F]+) R7=(0x[\da-fA-F]+)", output, re.M)
+        if registers:
+            argument, group, selector = (int(word, 16) for word in registers.groups())
+            result["gd_group"] = group
+            result["gd_selector"] = selector
+            if group == selector == 0:
+                result["gd_command"] = argument
+    return result
 
 
 def observe(output, destination):
@@ -199,7 +210,11 @@ def report(args, rows):
             if result["image"] != row["image"]:
                 raise ValueError(f"unexpected result at {path}")
             stop = result["stop"]
-            if stop == "rejected":
+            if "gd_command" in result:
+                stop = f"GD-ROM command {result['gd_command']}"
+            elif "gd_selector" in result:
+                stop = f"GD-ROM group {result['gd_group']} selector {result['gd_selector']}"
+            elif stop == "rejected":
                 stop += " " + result["detail"]
             stops[stop] += 1
             fields[result.get("field", "no observation")] += 1

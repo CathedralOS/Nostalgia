@@ -59,6 +59,17 @@ class SweepTests(unittest.TestCase):
         opaque = FIELD.replace("scanout", "opaque replay")
         self.assertEqual(sweep.observe(varied + opaque, output)["field"], "unavailable")
 
+    def test_unhandled_service_distinguishes_commands_from_request_ids(self):
+        service = ("Dreamcast GD-ROM services enabled. Calls=0x00000023 unhandled "
+                   "R4=0x00000010 R5=0x8C002000 R6=0x00000000 R7=0x00000000 PR=0x8C010004\n")
+        entry = ("Dreamcast direct entry. Retired=0x0009 PC=0x8C0010F0 opcode=0x0000 "
+                 "address=0x8C0010F0 unsupported instruction\n")
+        self.assertEqual(sweep.describe(service + entry)["gd_command"], 16)
+        poll = sweep.describe(service.replace("R7=0x00000000", "R7=0x00000001") + entry)
+        self.assertEqual(poll["gd_selector"], 1)
+        self.assertNotIn("gd_command", poll)
+        self.assertNotIn("gd_selector", sweep.describe(entry))
+
     def test_stops(self):
         self.assertEqual(sweep.describe(BUDGET)["retired"], 16)
         instruction = FAULT.replace("bus fault", "unsupported instruction")
