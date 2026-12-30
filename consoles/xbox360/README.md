@@ -39,6 +39,11 @@ for a runnable example.
 The [kernel linker](core/kernel/README.md) accepts up to 384 paired function imports
 across xboxkrnl.exe and xam.xex, including memory services and the video port.
 
+When `run` returns FileRequest, leave the current thread at its thunk.
+Use [file services](core/kernel/files/files.omg) to prepare and complete
+the request, then call `finish_file` to charge the tick and return to LR.
+The [probe](../../apps/xbox360_probe/disc.omg) shows the complete loop.
+
 ## Present a frame
 
 The [Copperwing guest](../../tools/xbox360/copperwing/README.md) uses the
@@ -95,16 +100,19 @@ input. The board can be saved at each presentation boundary.
   loads and stores. Scalar accesses may be unaligned. Full vector transfers
   round down to a 16-byte boundary. All bytes
   must be mapped before a store starts. High addresses never wrap onto RAM.
-- [Snapshots](state/savestate.omg) write NX360S06 for flat guests
-  and NX360V06 for the XEX window. After the scalar header
+- [Snapshots](state/savestate.omg) write NX360S07 for flat guests
+  and NX360V07 for the XEX window. After the scalar header
   and six CPU contexts, [extensions](state/extensions.omg) stores each
   thread's 32 raw FPRs, FPSCR and 128 vectors in guest lane order.
   [Nine graphics words](state/graphics.omg) preserve the linked calls,
   ring and scanout, including pending work. [Kernel state](state/services.omg) stores
-  service bindings, heap bounds and 16 allocation slots. RAM follows, then an FNV-1a
-  checksum. Allocate `state_size(ram.length)` bytes (19,052 plus RAM).
+  service bindings, heap bounds and 16 allocation slots. [Process](state/process.omg)
+  and [disc](state/disc.omg) state preserve page ownership, workers, waits,
+  mounted image size, partition, handles and cursors. RAM follows, then an FNV-1a
+  checksum. Allocate `state_size(ram.length)` bytes (19,228 plus RAM).
   Restore checks size, version, checksum, scheduler and video port before
-  replacing live state. Version 5 restores without worker or virtual mappings.
+  replacing live state. Version 6 restores without a mounted disc.
+  Version 5 restores without worker or virtual mappings.
   Version 4 restores the first 16 bindings without a title ID.
   Versions 1 through 3 load without memory services.
   Versions 1 and 2 also load with an empty port.
