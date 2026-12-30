@@ -13,6 +13,10 @@ Hardware-faithful, statically crash-free (`reaches none`) SNES / Super Famicom c
 | [hardware/](hardware/) | Cartridge edge/slot pin model, external RGB monitor receiver, Fabrica `.fab` circuits, and SHVC-CPU-01 / SNS-001 EDA models (`nostalgia_snes_hardware`) |
 | [tests/tests.omg](tests/tests.omg) | Room-level Psi + native `--compare-tests` covering profile hashing, cartridge loading, cycle/field stepping, warm reset vs. cold power cycle, savestate round-trips, and corruption rejection |
 
+## Tape replay
+
+[Replay](lab/replay.omg) consumes one field at a time through [tape.next](lab/tape.omg). The cursor tracks the current run, power marker and sample rate. Follow [tape_format.omg](lab/tape_format.omg) for SGC1 pad masks and field widths, [record.omg](lab/record.omg) to write a tape, and [checkpoint.omg](lab/checkpoint.omg) to resume playback.
+
 ## Mid-frame checkpoints
 
 The binary codec writes version 3 with the same `NSNSST01` magic. It keeps the fetched OBJ line from version 2 and adds 16 bytes for the mounted image length and FNV-1a fingerprint. The console computes these once per successful mount over the entire borrowed slice, including any copier prefix. A different image, a changed mount status or a direct decoder incompatible with the board fails before CPU or RAM changes. The image identity participates in the live state hash. The existing buffer bounds still apply.
