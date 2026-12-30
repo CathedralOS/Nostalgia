@@ -156,6 +156,7 @@ async function verifyScph1001(optionalChdPath) {
 async function verifyNus001() {
   const html = fs.readFileSync(path.join(siteDir, 'nus001.html'), 'utf8');
   assert(html.includes('createNostalgiaWebBridge') && html.includes('pagehide'), 'nus001 missing shared nostalgia_web_bridge.js');
+  assert(html.includes(') | 9;') && html.includes('else if (effScale > 1 && hasHdFrame)'), 'nus001 missing WebGPU L2 hd_en|hd_only pflags or idle-frame jitter guard');
   const { app, state, sessionSize } = await instantiatePage('nus001.html');
   const guiCount = Number(app.gui_count(state));
   assert(guiCount > 0, 'nus001 gui_count must be > 0');
