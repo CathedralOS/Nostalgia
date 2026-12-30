@@ -21,6 +21,15 @@ with TemporaryDirectory() as directory:
         package.mkdir(parents=True)
         (package / "build.omg").write_text("// package")
     check(root, 0, "scanned 300 build manifests")
+    media = root / "media"
+    media.mkdir()
+    manifest = media / "build.omg"
+    manifest.write_text("Build::service::<|fs|::FilesystemContentRead>(builder)")
+    check(root, 1, "Rule 2")
+    manifest.write_text("Build::enable_unsafe::<|unsafe|::RawMemoryRead>(builder)")
+    check(root, 1, "Rule 2")
+    manifest.unlink()
+    media.rmdir()
     probe = root / "runtime" / "probe_build.omg"
     probe.write_text(" " * 54000 + 'Source::Path { location: "../apps" }')
     check(root, 1, "Rule 1")
