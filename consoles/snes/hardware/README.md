@@ -14,11 +14,11 @@ The receiver in [monitor.omg](monitor.omg) sees only quantized RGB, sync continu
 
 [adapter.omg](adapter.omg) routes CPU address lines to 32 KiB of workspace. Pro Action Replay exposes four 8 KiB pages at $6000–7FFF in banks $00, $02, $04 and $06. X-Terminator 2 exposes 32 pages of 1 KiB at $2C00–2FFF in banks $00–1F. See the Pro Action Replay SRAM and X-Terminator memory map sections of [Fullsnes](https://problemkaputt.de/fullsnes.htm).
 
-[Cartridge identification](../core/adapter/layout.omg) examines reset setup and vectors because these 32 KiB firmware images lack ordinary game headers. [Memory](../core/memory.omg) selects BIOS ROM in bank zero. Unpopulated ROM space retains the data bus value. [Checkpoints](../lab/checkpoint.omg) preserve workspace. Cold power clears it, assuming no battery. These are [menu tests](../../../tests/snes/catalog/SWEEP.md#adapter-menus) with empty slots. Switches, pass-through cartridges, expansion ROMs and code hardware are outside the model. Board mirrors and power retention still need physical checks.
+[Cartridge identification](../core/cartridge/adapter/layout.omg) examines reset setup and vectors because these 32 KiB firmware images lack ordinary game headers. [Memory](../core/bus/memory.omg) selects BIOS ROM in bank zero. Unpopulated ROM space retains the data bus value. [Checkpoints](../lab/checkpoint.omg) preserve workspace. Cold power clears it, assuming no battery. These are [menu tests](../../../tests/snes/catalog/SWEEP.md#adapter-menus) with empty slots. Switches, pass-through cartridges, expansion ROMs and code hardware are outside the model. Board mirrors and power retention still need physical checks.
 
-The [Gamars FC-301](../core/adapter/README.md) has its own 2 KiB RAM window and address-driven BIOS latch. See [tests.omg](tests.omg) for serial and parallel selection checks.
+The [Gamars FC-301](../core/cartridge/adapter/README.md) has its own 2 KiB RAM window and address-driven BIOS latch. See [tests.omg](tests.omg) for serial and parallel selection checks.
 
-[copier.omg](copier.omg) decodes the 8 KiB BIOS pages and workspace selects used by Front Fareast and Sane Ting. [Firmware tests and wiring assumptions](../core/adapter/README.md#paged-copier-firmware) describe the traces behind the latch model.
+[copier.omg](copier.omg) decodes the 8 KiB BIOS pages and workspace selects used by Front Fareast and Sane Ting. [Firmware tests and wiring assumptions](../core/cartridge/adapter/README.md#paged-copier-firmware) describe the traces behind the latch model.
 
 ## Run the checks
 

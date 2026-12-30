@@ -6,11 +6,11 @@ Start in [driver.omg](driver.omg). Mode $32 with type $43 or $45 selects this bo
 
 [map.omg](map.omg) decodes four 1 MiB windows at $C0–FF. Registers $4804–07 select pages 0, 1, 2 and 3 at reset. Their low nibbles select ROM address lines A20–23. In the upper halves of banks $00–3F and $80–BF the CPU sees 32 KiB banks. Bit 7 of $4805 and $4807 independently folds the second MiB over the first in these two regions. The 8 KiB save memory, when populated, appears at $6000–7FFF in the low banks and throughout banks $70–73. Console WRAM takes precedence.
 
-The [ROM reader](../../cartridge.omg) applies physical chip mirroring and skips the optional copier prefix after the translation. Its fold starts at A23 because the page register can produce addresses up to $FFFFFF, even on a 6 MiB board.
+The [ROM reader](../../cartridge/cartridge.omg) applies physical chip mirroring and skips the optional copier prefix after the translation. Its fold starts at A23 because the page register can produce addresses up to $FFFFFF, even on a 6 MiB board.
 
 ## One DMA byte
 
-1. [General DMA](../../dma/driver.omg) chooses a channel and performs the bus timing. For a fixed A-to-B transfer from $C0–FF, the driver supplies bytes when that channel is set in both $4800 and $4801.
+1. [General DMA](../../bus/dma/driver.omg) chooses a channel and performs the bus timing. For a fixed A-to-B transfer from $C0–FF, the driver supplies bytes when that channel is set in both $4800 and $4801.
 2. [stream.omg](stream.omg) starts a new stream from the current ROM map on the first byte. The top four header bits select the plane order and context model. The remaining nibble already contains compressed input.
 3. [codes.omg](codes.omg) selects a context from plane parity and previous bits. The 32 contexts have individual probability states and predictions. Contexts of the same Golomb order share one of eight run counters. Only the last symbol of a run updates the context.
 4. Packed output consumes one bit on each of eight planes. Planar output decodes two bytes together. The next read takes the second byte from history without fetching more input. On the last output byte the driver clears just this channel in $4801.

@@ -1,6 +1,6 @@
 # DSP-2
 
-Start with [driver.omg](driver.omg). The [console](../../console.omg) powers the chip for LoROM mode $20, type $05. [Memory](../../memory.omg) routes byte transactions to the chip ahead of ROM. On SHVC-1B5B, banks $20–3F and $A0–BF select data at $8000–BFFF and status at $C000–FFFF. The 32 KiB save chip repeats in both halves of $70–7D and $F0–FF. See the [board scans](https://snescentral.com/article.php?id=0322) and [ares board database](https://github.com/ares-emulator/ares/blob/master/mia/Database/Super%20Famicom%20Boards.bml#L157-L167).
+Start with [driver.omg](driver.omg). The [console](../../console.omg) powers the chip for LoROM mode $20, type $05. [Memory](../../bus/memory.omg) routes byte transactions to the chip ahead of ROM. On SHVC-1B5B, banks $20–3F and $A0–BF select data at $8000–BFFF and status at $C000–FFFF. The 32 KiB save chip repeats in both halves of $70–7D and $F0–FF. See the [board scans](https://snescentral.com/article.php?id=0322) and [ares board database](https://github.com/ares-emulator/ares/blob/master/mia/Database/Super%20Famicom%20Boards.bml#L157-L167).
 
 The host sends a command followed by its operands. For variable lengths the driver extends the input count as the header arrives. Once input is complete, reads generate each result from the same buffer. A checkpoint includes the buffer, color key, latch, counters and current byte position.
 

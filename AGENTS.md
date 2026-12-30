@@ -18,4 +18,4 @@ Read [the dependency rules](docs/dependency-rules.md) and the closest console gu
 
 Run `omega build --offline --compare-tests consoles/<system>/build.omg` or the affected core plan, plus relevant replay tests. Use separate build directories for concurrent products. For dependency or layout changes run the [boundary scan](tools/boundary_check/README.md) from the repository root. Confirm the manifest count and review path changes in workbenches, runners and test plans.
 
-Run `python tools/boundary_check/review.py .` for changes to the source layout, naming or documentation.
+Run `python tools/boundary_check/review.py . ../Silicon` for changes to the source layout, naming or documentation. Omit the sibling path if it is unavailable. For SNES changes start with the [core map](consoles/snes/core/README.md) and test the core, board and replay plans after moving modules.
