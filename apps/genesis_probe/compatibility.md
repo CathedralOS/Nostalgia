@@ -1891,17 +1891,68 @@ The other August 17 build calls `$1F3EB0` instead. Its first 24
 bytes at that address have no exact match in Alt 1. Check for a
 complete capture or evidence of a development mapping.
 
+## 64 KiB bank replays
+
+Tenchi o Kurau III – Sangoku Gaiden already reached the first
+million instructions. On both 1800-field tapes the previous build
+stopped at `$FFC034` on `$00D7` after 4,279,621 instructions and
+744 writes to the empty expansion window.
+
+The startup code writes four bytes at `$47566F`, `$43452F`,
+`$484322` and `$453D56`. Later `$4C800` copies a routine into RAM
+at `$FFC000`. It writes `$D7` to the
+[64 KiB selector](../../consoles/genesis/core/SRAM.md#64-kib-page-selector)
+and calls `$4C800` again. With linear ROM that reenters the copy
+routine until the stack collides with code. With page seven selected
+the call reaches `$7C800`, returns to RAM and the zero write restores
+the linear map. The cartridge and processor code are unchanged.
+
+Use export NTSC, a limit of 288,000,000 instructions and P2 released.
+Press P1 Start for six fields every 90 from 300 through 1020. Compare
+release with Right from 1350, adding B when the one-based field
+modulo 37 is below six. Both reached a fight. At 1800 the moving
+player had crossed the stage and the opponent was down. At 3600
+the fighters were on opposite sides compared with the released run.
+
+For a later control check use the same Start presses and no other
+input through 3279. At 3280 hold Right, Left or Up through 3310.
+Right moved the blue fighter into the opponent's attack. Left
+kept him near the edge. Up showed him airborne. The timer read 62
+in all three runs. In another branch, leave P1 released after
+Start and press P2 Start only on 1500–1505. At 3310 the fight
+was paused with 92 on the clock.
+
+On the movement tape the timer reached 09 by field 6600. Keep
+the movement inputs through 7949, then replace them with Up
+through 7980. The blue fighter was airborne in the next round
+with 88 on the clock and a round marker on the left.
+
+The Left and Up WAVs each contained 2,942,353 stereo frames.
+Their first differing frame was at zero-based index 2,920,011,
+after the input change. Both channels had signal and neither
+reached the signed 16-bit limits. The probes recorded FM and DAC
+activity, no PSG activity and no unmapped Z80 accesses. This does
+not establish sound fidelity.
+
+The first-million reports matched the previous build on all 1,703
+files. The four 6000-field anchor pictures and sound counters also
+matched. The failure was only visible on the longer controller runs.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
-one color and no active sound. Tenchi o Kurau III reaches the limit
-but stops on `$00D7` at `$FFC034` in the longer runs. Check missing
-cartridge hardware in both.
+one color and no active sound. Its [alternate cartridge entry](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L28513-L28523)
+matches the local CRC. After two writes in the `$40xxxx` range and
+one at `$649000`, the startup call goes to `$1A2000`, outside the
+first MiB. Line A at `$1A2274` then dispatches to the loop at
+`$200`. The 64 KiB selector above would leave that call target
+unchanged. The cartridge wiring remains unresolved.
+
 The Beavis and Butt-Head beta scans 2,097,152 words starting at
 `$400000` before faulting at `$800000`, still at PC `$1E4EE`.
 The retail release completes the same replay.
 
 Of nine NTSC files stopping early, one is firmware and three are provisionally
 classified as utilities or peripheral software. The other five include
-four beta labels, one with the [layout match](#phantasy-star-iv-layout-check)
-above. All images loaded, including duplicates and firmware.
+four beta labels, two with [verified lane layouts](#explicit-lane-replays).
+All images loaded, including duplicates and firmware.

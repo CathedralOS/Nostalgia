@@ -202,6 +202,30 @@ uses the low eight bits of writes and zero-extends word reads.
 Byte lane behavior, undocumented commands and power-on register
 values still need confirmation on a physical cartridge.
 
+## 64 KiB page selector
+
+The [Bank64 decoder](expansion.omg) uses four byte latches and a
+separate page selector. The Tenchi o Kurau III image has CRC-32
+`E833BC6E` and the stored and computed checksums `9490` and `8180`
+from the [Genesis Plus GX board list](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L137-L138).
+The CRC selects the wiring only at insertion.
+
+* In `$400000–$4FFFFF`, A3 and A2 select one of four latches.
+  Byte reads at either parity return the stored byte. Word reads
+  zero-extend it. Writes store the low eight bits. This follows the
+  [byte and word handlers](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L491-L505)
+  and [register logic](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L2285-L2323).
+* [Writes in `$600000–$6FFFFF`](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L2378-L2390)
+  select a [64 KiB page](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1992-L2016).
+  Zero restores the linear map. For any nonzero write, D0–D3 replace
+  A16–A19 throughout the first MiB, even when selecting page zero.
+  Higher ROM addresses retain their original mapping.
+
+The selector and latches power up at zero. Unselected addresses use
+the absent expansion behavior. The wiring is based on emulator
+evidence. Word access and reset behavior need hardware confirmation.
+See the [controller comparisons](../../../apps/genesis_probe/compatibility.md#64-kib-bank-replays).
+
 ## LK3 cartridge boards
 
 The [board list](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L140-L157)
