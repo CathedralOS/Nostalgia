@@ -18,7 +18,7 @@ Follow [the fast data bus](bus/fast_data.omg) for cached ARM and Thumb transfers
 - [DMA transfers](bus/memory/transfers.omg) use those handlers for individual words. The [controller](bus/dma.omg) owns channel state and priority.
 - [Storage](bus/memory/storage.omg) defines the board and borrowed memory. The memory map owns initialization, cache invalidation and CPU bus bindings.
 
-For owned RAM buffers, the [AGB-001](../../../apps/workbench/agb001/gba_core.omg) and [AGS-101](../../../apps/workbench/ags101/gba_core.omg) bridges share [one NGBAST01 codec](savestate/buffers.omg). For a slice-backed console use [savestate.omg](savestate.omg).
+For owned RAM buffers, the [AGB-001 and AGS-101 bridge](../../../apps/workbench/common/gba/gba_core.omg) uses [one NGBAST01 codec](savestate/buffers.omg). For a slice-backed console use [savestate.omg](savestate.omg). Both formats encode registers and events in [payload.omg](savestate/payload.omg). The bridge also owns [delta rewind](../../../apps/workbench/common/gba/rewind_delta.omg).
 
 ## Module Catalog
 
