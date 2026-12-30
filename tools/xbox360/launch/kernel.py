@@ -58,7 +58,7 @@ def verify(probe, path):
     ]:
         path.write_bytes(guest(ordinal))
         result = subprocess.run([probe, path], text=True, capture_output=True, timeout=45)
-        status = {0x126: 11, 0xFFF: 7}.get(ordinal, 0)
+        status = {0x126: 11, 0xFFF: 11}.get(ordinal, 0)
         assert result.returncode == status, (ordinal, result)
         if expected is not None:
             assert str(expected) == result.stdout.split("r3 ")[-1].split()[0], (ordinal, result)

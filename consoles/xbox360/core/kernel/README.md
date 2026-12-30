@@ -1,11 +1,17 @@
 # Xbox 360 kernel services
 
 [Board launch](../../console.omg) calls [imports](imports.omg) to validate
-up to 16 distinct slot and function pairs in one xboxkrnl.exe library.
+up to 384 distinct slot and function pairs across xboxkrnl.exe and xam.xex.
 [Xenon](../xenon.omg) dispatches only at registered thunk PCs.
 [Kernel entry](kernel.omg) reads 32-bit arguments from r3 through r8,
-charges one tick on success and returns to LR. Unsupported imports fail
-at load. Invalid operations stop at the thunk before any write.
+charges one tick on success and returns to LR. Malformed records fail at load.
+Unimplemented functions stop at the thunk on first use. The probe prints
+the library, ordinal and failing thread PC. Bindings are sorted by PC for
+binary search. Data imports and additional libraries remain unsupported.
+
+XAM provides XamGetCurrentTitleId (1CF) from the XEX execution metadata
+and reports no signed-in users for XamUserGetSigninState (210). See the
+[XAM table](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xam/xam_table.inc).
 
 - [Video](../video.omg) configures the [presentation ring](../../README.md).
 - [Physical memory](physical.omg) serves MmAllocatePhysicalMemory (B9),

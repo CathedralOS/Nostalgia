@@ -14,7 +14,7 @@ HEADER_SIZE = 0x1000
 STACK = 0x10000
 
 
-def pack_guest(program: bytes, *, basic: bool = True, imports=()) -> bytes:
+def pack_guest(program: bytes, *, basic: bool = True, imports=(), xam=()) -> bytes:
     if not 4 <= len(program) <= 0xF00000 or len(program) % 4:
         raise ValueError("Provide an aligned guest from 4 bytes through 15 MiB")
     image_size = (ENTRY_OFFSET + len(program) + 65535) & ~65535
@@ -56,18 +56,29 @@ def pack_guest(program: bytes, *, basic: bool = True, imports=()) -> bytes:
         (0x20200, STACK),
         (0x40006, 0x80),
     ]
-    if imports:
+    libraries = [
+        (name, entries) for name, entries in ((b"xboxkrnl.exe", imports), (b"xam.xex", xam)) if entries
+    ]
+    if libraries:
         records.append((0x103FF, 0x400))
-        library_size = 40 + 8 * len(imports)
-        struct.pack_into(">III16s", header, 0x400, 28 + library_size, 16, 1, b"xboxkrnl.exe")
-        struct.pack_into(">I", header, 0x41C, library_size)
-        struct.pack_into(">I", header, security + 0x128, 1)
-        struct.pack_into(">HH", header, 0x440, 0, len(imports) * 2)
-        for index, (ordinal, slot, thunk) in enumerate(imports):
-            struct.pack_into(">II", header, 0x444 + index * 8, IMAGE_BASE + slot, IMAGE_BASE + thunk)
-            struct.pack_into(">I", image, slot, ordinal)
-            struct.pack_into(">I", image, thunk, 0x01000000 | ordinal)
-    struct.pack_into(">4sIIIII", header, 0, b"XEX2", 1, HEADER_SIZE, 0, security, len(records))
+        strings = b"".join(name.ljust((len(name) + 4) & ~3, b"\0") for name, _ in libraries)
+        size = 12 + len(strings) + sum(40 + 8 * len(entries) for _, entries in libraries)
+        if 0x400 + size > len(header):
+            header.extend(bytes(((0x400 + size + 4095) & ~4095) - len(header)))
+        struct.pack_into(">III", header, 0x400, size, len(strings), len(libraries))
+        header[0x40C : 0x40C + len(strings)] = strings
+        struct.pack_into(">I", header, security + 0x128, len(libraries))
+        row = 0x40C + len(strings)
+        for key, (_, entries) in enumerate(libraries):
+            length = 40 + 8 * len(entries)
+            struct.pack_into(">I", header, row, length)
+            struct.pack_into(">HH", header, row + 36, key, len(entries) * 2)
+            for index, (ordinal, slot, thunk) in enumerate(entries):
+                struct.pack_into(">II", header, row + 40 + index * 8, IMAGE_BASE + slot, IMAGE_BASE + thunk)
+                struct.pack_into(">I", image, slot, ordinal)
+                struct.pack_into(">I", image, thunk, 0x01000000 | ordinal)
+            row += length
+    struct.pack_into(">4sIIIII", header, 0, b"XEX2", 1, len(header), 0, security, len(records))
     for index, (key, value) in enumerate(records):
         struct.pack_into(">II", header, 24 + index * 8, key, value)
     if basic:

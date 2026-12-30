@@ -35,8 +35,8 @@ Other RAM outside the image and stack is preserved. On failure guest RAM
 and all threads are preserved. See the [probe](../../apps/xbox360_probe/README.md)
 for a runnable example.
 
-The [kernel linker](core/kernel/README.md) accepts up to 16 paired imports
-from xboxkrnl.exe, including memory services and the video port.
+The [kernel linker](core/kernel/README.md) accepts up to 384 paired function imports
+across xboxkrnl.exe and xam.xex, including memory services and the video port.
 
 ## Present a frame
 
@@ -94,16 +94,17 @@ input. The board can be saved at each presentation boundary.
   loads and stores. Scalar accesses may be unaligned. Full vector transfers
   round down to a 16-byte boundary. All bytes
   must be mapped before a store starts. High addresses never wrap onto RAM.
-- [Snapshots](state/savestate.omg) write NX360S04 for flat guests
-  and NX360V04 for the XEX window. After the scalar header
+- [Snapshots](state/savestate.omg) write NX360S05 for flat guests
+  and NX360V05 for the XEX window. After the scalar header
   and six CPU contexts, [extensions](state/extensions.omg) stores each
   thread's 32 raw FPRs, FPSCR and 128 vectors in guest lane order.
   [Nine graphics words](state/graphics.omg) preserve the linked calls,
   ring and scanout, including pending work. [Kernel state](state/services.omg) stores
   service bindings, heap bounds and 16 allocation slots. RAM follows, then an FNV-1a
-  checksum. Allocate `state_size(ram.length)` bytes (15,916 plus RAM).
+  checksum. Allocate `state_size(ram.length)` bytes (18,864 plus RAM).
   Restore checks size, version, checksum, scheduler and video port before
-  replacing live state. Versions 1 through 3 load without memory services.
+  replacing live state. Version 4 restores the first 16 bindings without a title ID.
+  Versions 1 through 3 load without memory services.
   Versions 1 and 2 also load with an empty port.
   NX360S01 also clears the floating and vector registers.
 - [Board tests](tests/board.omg) cover a counted loop, subroutine, store,
