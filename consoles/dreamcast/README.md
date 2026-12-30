@@ -364,6 +364,8 @@ On success SAR2 and SB_C2DSTAT advance by the byte count, DMATCR2 and SB_C2DLEN 
 
 The [TA writer](core/graphics/ta/ta_output.omg) accepts one complete supported list per transfer. Use an aligned source in the first physical 16 MiB of Area 3. Program SH7750 DMAOR with DDT and DME set, SAR2, DMATCR2 in 32-byte units and CHCR2 `0x12C1` or `0x12C5`. Set SB_C2DSTAT to either polygon aperture and SB_C2DLEN to the matching byte count. Write one to SB_C2DST at `0xA05F6808`. Supply VRAM through the same runner used for rendering.
 
+Channel 2 can begin an opaque list with packed textured Gouraud strips. Each triangle expands to the same 21-word record as a store-queue submission, including reversed edge order for odd triangles. Adjacent records share a Skip 3 array pointer when contiguous in a tile. The DMA path stages the entire list before writing VRAM and supports at most 64 records and 16 triangles per tile.
+
 The writer truncates nonnegative finite screen coordinates for tile selection, uses the inclusive bounding rectangle and discards triangles outside the global tile clip. Each addressed list receives an end link in every tile. Use PARAM_BASE zero for the flat opaque path. The CPU supplies the region array and background separately.
 
 The [group control field](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=180) selects the [strip partition size](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=164). For packed opaque polygons the writer supports the following [object pointers](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=199) with Skip set to 1.
