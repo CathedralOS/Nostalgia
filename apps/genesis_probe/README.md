@@ -48,6 +48,23 @@ All three must point past the vector table to a complete word in the
 supplied image. These checks are a heuristic. Automatic platform
 identification and save detection still require the normal header.
 
+The probe and [fleet runner](../../tests/genesis_fleet/README.md)
+also read two [addressed development layouts](../../media/cartridges/genesis_records.omg).
+These start with 24 or 2,056 linear bytes. A record begins with
+`$01`, a little-endian 32-bit address and a little-endian 32-bit
+length, followed by the payload. A single zero ends the file.
+The first records at known offsets distinguish these layouts from
+linear ROMs. See the [replays](compatibility.md#addressed-development-images)
+for the observed variants.
+
+The decoder checks record bounds and overlap before placing bytes in
+the header's declared ROM range. It rejects writes into the prefix,
+empty records, missing reset instructions, truncated or trailing data
+and outputs over 4 MiB. Unwritten locations read as erased ROM
+(`$FF`), an assumption for these builds. Input hashes cover the
+original member. Neither the archive nor its extracted bytes are
+rewritten on disk.
+
 In single-image report mode exit 0 indicates an emulation report, including fault reports. Codes 1 through 5 mean file read failure, invalid arguments, unrecognized or oversized image, allocation failure and ZIP selection or extraction failure, respectively. The probe never modifies the source or writes save files.
 
 ## Offscreen frame capture

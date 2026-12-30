@@ -27,6 +27,11 @@ Supply a single-member Genesis ZIP and a binary two-controller recording in the 
 
 [The loader](cartridge.omg) accepts linear cartridges from 512 bytes to 4 MiB and [Sega banked images](../../consoles/genesis/core/SRAM.md#rom-pages) up to 8 MiB. The archive size cap is 8 MiB plus 64 KiB. Supply one byte per controller per field, port 1 first, for 3 to 1,800 fields. To measure an earlier scene, end the recording at the desired field. The runner targets NTSC with 224 visible rows and a 35,000-instruction limit per field. It opens both files read-only.
 
+For [addressed development images](../../apps/genesis_probe/README.md),
+the loader reuses the archive buffer to assemble records after ZIP
+verification and copies the result into caller-owned storage before
+releasing the archive.
+
 The caller powers on one board and runs all but the final three recorded fields headless. It copies that checkpoint and the remaining six input bytes to every slot before each configuration. The ROM stays shared and immutable until worker shutdown. Each slot applies the same input before stepping. A report of `warmup=1197` means measured fields 0, 1 and 2 correspond to cartridge fields 1198, 1199 and 1200.
 
 At each barrier every slot must finish its field, reach the expected NTSC clock phase and agree with its serial counterpart on the selected observations above. The first slot's cumulative retirement count and PC are printed in decimal for comparison with a separate probe. The 32 rendered copies must agree on row status, width and every visible color. This tests synchronization and reproducibility. It cannot detect errors common to all copies.
