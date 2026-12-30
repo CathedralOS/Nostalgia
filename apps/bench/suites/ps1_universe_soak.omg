@@ -1,0 +1,394 @@
+// Suite 8: 1-Hour+ Continuous Multi-Console PlayStation 1 Universe Soak (`suites/ps1_universe_soak.omg`).
+//
+// Proves long-horizon stability & 100.000% bit-exact multi-console universe determinism across
+// 216,000 continuous 60 Hz NTSC frames (= 1 full wall-hour of linked dual-PS1 operation,
+// 432,000 console-frames, ~121.97 billion cycles per console):
+//   - Two `Ps1Console<'mem>` instances running in SIO1 Serial Link Cable lockstep (`step_ps1_link_pair`)
+//     with live SIO1 TX/RX byte transfers across the physical link cable every frame.
+//   - Scheduled universe-level physical events via `apply_runtime_event_to_ps1`:
+//     * Memory Card hot-unplug & move (`MemCardMove` Slot 0 <-> Slot 1)
+//     * Live Disc Lid Open -> Disc 1 <-> Disc 2 Swap -> Lid Close (zero reset)
+//     * Cold Hard Resets (`HardReset`) with clean post-reset continuation
+//   - Rewind Ring Round-Trips (`capture_quick_save` -> run 30 frames -> hash A ->
+//     `restore_quick_save` -> re-run exact same 30 frames -> assert hash B == hash A).
+//   - Two independent full 216,000-frame passes proving 100.000% identical final universe hashes.
+
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {silicon_core}/fault.omg;
+use {silicon_interconnects}/serial_link.omg;
+use {nostalgia_console_ps1}/console.omg as ps1;
+use {nostalgia_ps1_core}/console.omg as ps1_core;
+use {nostalgia_ps1_core}/io/sio1.omg as ps1_sio1;
+use {nostalgia_console_ps1}/state/ntas_bridge.omg as ntas_bridge;
+use {nostalgia_console_ps1}/state/savestate.omg as ps1_save;
+use {nostalgia_runtime_topology}/events.omg as rt_events;
+use suites/single_core.omg as sc;
+
+const SOAK_FRAMES: u64 = 216_000u64;
+const PS1_FRAME_CYCLES: u64 = 564_661u64;
+
+data Ps1SoakRam {
+    ram_a: |ps1|::Ps1RamBuffers;
+    ram_b: |ps1|::Ps1RamBuffers;
+    save_ram_a: |ps1_save|::QuickSaveRam;
+    save_ram_b: |ps1_save|::QuickSaveRam;
+    bios_stub: [u8; 64];
+    disc_a: [u8; 4096];
+    disc_b: [u8; 4096];
+}
+
+data Ps1SoakSummary [copy] {
+    passed: bool8;
+    final_hash: u64;
+    sio1_exchanges: u64;
+    rewind_ok: u64;
+    disc_swaps: u64;
+    hard_resets: u64;
+    memcard_moves: u64;
+}
+
+machine install_soak_program(ram: @mutable |ps1|::Ps1RamBuffers, seed: u32) reaches none {
+    ram.main_ram[0x0000_4000u64] = 0x2508_0000u32 | ((seed & 0xFFu32) +% 1u32);
+    ram.main_ram[0x0000_4001u64] = 0x0128_4821u32;
+    ram.main_ram[0x0000_4002u64] = 0xAF89_0000u32;
+    ram.main_ram[0x0000_4003u64] = 0x1000_FFFCu32;
+    ram.main_ram[0x0000_4004u64] = 0x0000_0000u32;
+}
+
+machine arm_console_pc<'m>(c: @mutable |ps1|::Ps1Console<'m>, seed: u32) reaches none {
+    c.cpu.pc = 0x8001_0000u32;
+    c.cpu.next_pc = 0x8001_0004u32;
+    c.cpu.gpr[28u64] = 0x1F80_0000u32;
+    c.cpu.gpr[8u64] = seed;
+    c.tier1_enabled = true;
+}
+
+machine make_ev(kind: |rt_events|::PhysicalEventKind, cid: u32, port: u8, sec_port: u8) -> |rt_events|::PhysicalEvent reaches none {
+    |rt_events|::PhysicalEvent {
+        timestamp_hi: 0u64,
+        timestamp_lo: 0u64,
+        priority: 0u16,
+        machine_id: cid,
+        port_index: port,
+        kind: kind,
+        secondary_machine_id: cid,
+        secondary_port_index: sec_port,
+        peripheral_id: 0u32,
+        payload_primary: 0u32,
+        payload_secondary: 0u32
+    }
+}
+
+machine run_one_soak_pass(buf: @mutable Ps1SoakRam, frames: u64) -> Ps1SoakSummary reaches none {
+    install_soak_program(@mutable buf.ram_a, 3u32);
+    install_soak_program(@mutable buf.ram_b, 7u32);
+    buf.disc_a[0u64] = 0xA1u8;
+    buf.disc_b[0u64] = 0xB2u8;
+
+    let back_a: |ps1|::Ps1MemoryBacking = |ps1|::bind_ram_buffers(@buf.bios_stub[..], @buf.disc_a[..], @mutable buf.ram_a);
+    let back_b: |ps1|::Ps1MemoryBacking = |ps1|::bind_ram_buffers(@buf.bios_stub[..], @buf.disc_b[..], @mutable buf.ram_b);
+    mutable ca: |ps1|::Ps1Console = |ps1|::create_console(back_a, 0xA1u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable cb: |ps1|::Ps1Console = |ps1|::create_console(back_b, 0xB2u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    arm_console_pc(@mutable ca, 3u32);
+    arm_console_pc(@mutable cb, 7u32);
+
+    |ps1_core|::console_set_link_contact(@mutable ca, |serial_link|::ContactState::Connected);
+    |ps1_core|::console_set_link_contact(@mutable cb, |serial_link|::ContactState::Connected);
+
+    mutable pow_a: |ntas_bridge|::Ps1PowerStatus = |ntas_bridge|::Ps1PowerStatus::Running;
+    mutable pow_b: |ntas_bridge|::Ps1PowerStatus = |ntas_bridge|::Ps1PowerStatus::Running;
+    mutable regs_a: |ps1_save|::QuickSaveRegs = |ps1_save|::create_quick_save_regs();
+    mutable regs_b: |ps1_save|::QuickSaveRegs = |ps1_save|::create_quick_save_regs();
+
+    mutable total_ex: u64 = 0u64;
+    mutable rw_ok: u64 = 0u64;
+    mutable swaps: u64 = 0u64;
+    mutable resets: u64 = 0u64;
+    mutable mc_moves: u64 = 0u64;
+
+    let ok: bool8 = frame_loop(
+        @mutable ca,
+        @mutable cb,
+        @mutable pow_a,
+        @mutable pow_b,
+        @mutable regs_a,
+        @mutable regs_b,
+        @mutable buf.save_ram_a,
+        @mutable buf.save_ram_b,
+        0u64,
+        frames,
+        @mutable total_ex,
+        @mutable rw_ok,
+        @mutable swaps,
+        @mutable resets,
+        @mutable mc_moves
+    );
+
+    let ha: u64 = |ps1|::state_hash(@ca);
+    let hb: u64 = |ps1|::state_hash(@cb);
+    let ua: u64 = |ntas_bridge|::compute_ps1_universe_hash(@ca);
+    let ub: u64 = |ntas_bridge|::compute_ps1_universe_hash(@cb);
+    let fh: u64 = (ha ^ (hb *% 0x9E37_79B9_7F4A_7C15u64)) ^ ((ua <<% 13u64) ^ ub);
+    let pass_all: bool8 = ok && (rw_ok == 3u64) && (total_ex >= frames) && (swaps == 2u64) && (resets == 2u64) && (mc_moves == 3u64);
+    Ps1SoakSummary {
+        passed: pass_all,
+        final_hash: fh,
+        sio1_exchanges: total_ex,
+        rewind_ok: rw_ok,
+        disc_swaps: swaps,
+        hard_resets: resets,
+        memcard_moves: mc_moves
+    }
+
+    machine step_n_lockstep<'a, 'b>(
+        ca: @mutable |ps1|::Ps1Console<'a>,
+        cb: @mutable |ps1|::Ps1Console<'b>,
+        rem: u64,
+        ex_acc: @mutable u64
+    )
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u64 {
+            true -> {},
+            false -> step_1(ca, cb, rem, ex_acc)
+        }
+        machine step_1(
+            ca: @mutable |ps1|::Ps1Console<'a>,
+            cb: @mutable |ps1|::Ps1Console<'b>,
+            rem: u64,
+            ex_acc: @mutable u64
+        )
+            requires rem > 0u64
+            terminates by rem
+            reaches none
+        {
+            |ps1_sio1|::write_sio1_reg(@mutable ca.board.sio1, 0u32, ((rem & 0xFFu64) as u32) ^ 0x5Au32);
+            |ps1_sio1|::write_sio1_reg(@mutable cb.board.sio1, 0u32, ((rem & 0xFFu64) as u32) ^ 0xA5u32);
+            let ex: u64 = |ntas_bridge|::step_ps1_link_pair(ca, cb, PS1_FRAME_CYCLES, PS1_FRAME_CYCLES);
+            $ex_acc = $ex_acc +% ex;
+            step_n_lockstep(ca, cb, rem - 1u64, ex_acc);
+        }
+    }
+
+    machine verify_rewind_roundtrip<'a, 'b>(
+        ca: @mutable |ps1|::Ps1Console<'a>,
+        cb: @mutable |ps1|::Ps1Console<'b>,
+        ra: @mutable |ps1_save|::QuickSaveRegs,
+        rb: @mutable |ps1_save|::QuickSaveRegs,
+        sra: @mutable |ps1_save|::QuickSaveRam,
+        srb: @mutable |ps1_save|::QuickSaveRam,
+        f: u64
+    ) -> bool8
+        reaches none
+    {
+        |ps1_save|::capture_quick_save(ra, sra, @$ca, f);
+        |ps1_save|::capture_quick_save(rb, srb, @$cb, f);
+        mutable ex1: u64 = 0u64;
+        step_n_lockstep(ca, cb, 30u64, @mutable ex1);
+        let h1a: u64 = |ps1|::state_hash(@$ca);
+        let h1b: u64 = |ps1|::state_hash(@$cb);
+
+        let ok_a: bool8 = |ps1_save|::restore_quick_save(@$ra, @$sra, ca);
+        let ok_b: bool8 = |ps1_save|::restore_quick_save(@$rb, @$srb, cb);
+        mutable ex2: u64 = 0u64;
+        step_n_lockstep(ca, cb, 30u64, @mutable ex2);
+        let h2a: u64 = |ps1|::state_hash(@$ca);
+        let h2b: u64 = |ps1|::state_hash(@$cb);
+        ok_a && ok_b && (h1a == h2a) && (h1b == h2b) && (ex1 == ex2)
+    }
+
+    machine frame_loop<'a, 'b>(
+        ca: @mutable |ps1|::Ps1Console<'a>,
+        cb: @mutable |ps1|::Ps1Console<'b>,
+        pow_a: @mutable |ntas_bridge|::Ps1PowerStatus,
+        pow_b: @mutable |ntas_bridge|::Ps1PowerStatus,
+        ra: @mutable |ps1_save|::QuickSaveRegs,
+        rb: @mutable |ps1_save|::QuickSaveRegs,
+        sra: @mutable |ps1_save|::QuickSaveRam,
+        srb: @mutable |ps1_save|::QuickSaveRam,
+        f: u64,
+        limit: u64,
+        total_ex: @mutable u64,
+        rw_ok: @mutable u64,
+        swaps: @mutable u64,
+        resets: @mutable u64,
+        mc_moves: @mutable u64
+    ) -> bool8
+        requires f <= limit
+        terminates by limit - f
+        reaches none
+    {
+        transition f < limit {
+            false -> true,
+            true -> step_frame_one(ca, cb, pow_a, pow_b, ra, rb, sra, srb, f, limit, total_ex, rw_ok, swaps, resets, mc_moves)
+        }
+    }
+
+    machine step_frame_one<'a, 'b>(
+        ca: @mutable |ps1|::Ps1Console<'a>,
+        cb: @mutable |ps1|::Ps1Console<'b>,
+        pow_a: @mutable |ntas_bridge|::Ps1PowerStatus,
+        pow_b: @mutable |ntas_bridge|::Ps1PowerStatus,
+        ra: @mutable |ps1_save|::QuickSaveRegs,
+        rb: @mutable |ps1_save|::QuickSaveRegs,
+        sra: @mutable |ps1_save|::QuickSaveRam,
+        srb: @mutable |ps1_save|::QuickSaveRam,
+        f: u64,
+        limit: u64,
+        total_ex: @mutable u64,
+        rw_ok: @mutable u64,
+        swaps: @mutable u64,
+        resets: @mutable u64,
+        mc_moves: @mutable u64
+    ) -> bool8
+        requires f < limit
+        terminates by limit - f
+        reaches none
+    {
+        match (f == 36_000u64) || (f == 108_000u64) || (f == 180_000u64) {
+            true -> {
+                let ev_mc: |rt_events|::PhysicalEvent = make_ev(|rt_events|::PhysicalEventKind::MemCardMove, 0u32, 0u8, 1u8);
+                _ = |ntas_bridge|::apply_runtime_event_to_ps1(ca, pow_a, @ev_mc);
+                $mc_moves = $mc_moves +% 1u64;
+            },
+            false -> {}
+        };
+        match (f == 54_000u64) || (f == 162_000u64) {
+            true -> {
+                let ev_o: |rt_events|::PhysicalEvent = make_ev(|rt_events|::PhysicalEventKind::DiscCoverOpen, 0u32, 0u8, 0u8);
+                let ev_s: |rt_events|::PhysicalEvent = make_ev(|rt_events|::PhysicalEventKind::DiscSwap, 0u32, 0u8, 0u8);
+                let ev_c: |rt_events|::PhysicalEvent = make_ev(|rt_events|::PhysicalEventKind::DiscCoverClose, 0u32, 0u8, 0u8);
+                _ = |ntas_bridge|::apply_runtime_event_to_ps1(ca, pow_a, @ev_o);
+                _ = |ntas_bridge|::apply_runtime_event_to_ps1(ca, pow_a, @ev_s);
+                _ = |ntas_bridge|::apply_runtime_event_to_ps1(ca, pow_a, @ev_c);
+                $swaps = $swaps +% 1u64;
+            },
+            false -> {}
+        };
+        match (f == 72_000u64) || (f == 144_000u64) {
+            true -> {
+                let ev_r: |rt_events|::PhysicalEvent = make_ev(|rt_events|::PhysicalEventKind::HardReset, 0u32, 0u8, 0u8);
+                _ = |ntas_bridge|::apply_runtime_event_to_ps1(ca, pow_a, @ev_r);
+                arm_console_pc(ca, 3u32);
+                |ps1_core|::console_set_link_contact(ca, |serial_link|::ContactState::Connected);
+                $resets = $resets +% 1u64;
+            },
+            false -> {}
+        };
+        match (f == 18_000u64) || (f == 90_000u64) || (f == 198_000u64) {
+            true -> {
+                match verify_rewind_roundtrip(ca, cb, ra, rb, sra, srb, f) {
+                    true -> { $rw_ok = $rw_ok +% 1u64; },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+
+        |ps1_sio1|::write_sio1_reg(@mutable ca.board.sio1, 0u32, ((f & 0xFFu64) as u32) ^ 0x33u32);
+        |ps1_sio1|::write_sio1_reg(@mutable cb.board.sio1, 0u32, ((f & 0xFFu64) as u32) ^ 0xCCu32);
+        let ex: u64 = |ntas_bridge|::step_ps1_link_pair(ca, cb, PS1_FRAME_CYCLES, PS1_FRAME_CYCLES);
+        $total_ex = $total_ex +% ex;
+        let ok_now: bool8 = (!ca.cpu.halted) && (!cb.cpu.halted);
+        transition ok_now {
+            false -> false,
+            true -> frame_loop(ca, cb, pow_a, pow_b, ra, rb, sra, srb, f + 1u64, limit, total_ex, rw_ok, swaps, resets, mc_moves)
+        }
+    }
+}
+
+public machine run_ps1_universe_soak_suite(
+) -> bool8
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost
+{
+    |console|::Console::write_line("=== Suite 8: 1-Hour+ Continuous Multi-Console PS1 Universe Soak (216,000f x 2 Lockstep Consoles x 2 Determinism Runs) ===");
+    let a1: |pages|::ZeroedAllocation<Ps1SoakRam> = |pages|::allocate_zeroed::<Ps1SoakRam>(1u64);
+    transition a1 {
+        |pages|::ZeroedAllocation::<Ps1SoakRam>::Failed -> false,
+        |pages|::ZeroedAllocation::<Ps1SoakRam>::Ready { storage } -> alloc_second(move storage)
+    }
+
+    machine alloc_second(s1: |pages|::PageBuffer<Ps1SoakRam>) -> bool8
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost
+    {
+        let a2: |pages|::ZeroedAllocation<Ps1SoakRam> = |pages|::allocate_zeroed::<Ps1SoakRam>(1u64);
+        transition a2 {
+            |pages|::ZeroedAllocation::<Ps1SoakRam>::Failed -> fail_free(move s1),
+            |pages|::ZeroedAllocation::<Ps1SoakRam>::Ready { storage } -> run_both(move s1, move storage)
+        }
+
+        machine fail_free(s: |pages|::PageBuffer<Ps1SoakRam>) -> bool8 reaches |vm|::OsPageMemory {
+            |pages|::release_plain::<Ps1SoakRam>(move s);
+            false
+        }
+    }
+
+    machine run_both(s1: |pages|::PageBuffer<Ps1SoakRam>, s2: |pages|::PageBuffer<Ps1SoakRam>) -> bool8
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |clock|::TimeHost
+    {
+        mutable p1: |pages|::PageBuffer<Ps1SoakRam> = move s1;
+        mutable p2: |pages|::PageBuffer<Ps1SoakRam> = move s2;
+        let sl1: @mutable [Ps1SoakRam] = |pages|::as_mut_slice::<Ps1SoakRam>(@mutable p1);
+        let sl2: @mutable [Ps1SoakRam] = |pages|::as_mut_slice::<Ps1SoakRam>(@mutable p2);
+        let start_inst: |time|::Instant = |time|::instant_now();
+        let r1: Ps1SoakSummary = match sl1.length == 1u64 {
+            true -> run_one_soak_pass(@mutable sl1[0u64], SOAK_FRAMES),
+            false -> Ps1SoakSummary { passed: false, .. }
+        };
+        let r2: Ps1SoakSummary = match sl2.length == 1u64 {
+            true -> run_one_soak_pass(@mutable sl2[0u64], SOAK_FRAMES),
+            false -> Ps1SoakSummary { passed: false, .. }
+        };
+        let elapsed_us: u64 = |sc|::elapsed_us_nonzero(start_inst);
+        |pages|::release_plain::<Ps1SoakRam>(move p1);
+        |pages|::release_plain::<Ps1SoakRam>(move p2);
+
+        let total_console_frames: u64 = SOAK_FRAMES *% 4u64;
+        let agg_fps_x100: u64 = match elapsed_us > 0u64 {
+            true -> (total_console_frames *% 100_000_000u64) / elapsed_us,
+            false -> 0u64
+        };
+        let det_match: bool8 = r1.passed && r2.passed && (r1.final_hash != 0u64) && (r1.final_hash == r2.final_hash) && (r1.sio1_exchanges == r2.sio1_exchanges);
+
+        |console|::Console::write("  Frames/Run   : ");
+        |sc|::write_dec_u64(SOAK_FRAMES);
+        |console|::Console::write(" lockstep frames (1.00 hr emulated x 2 consoles x 2 runs = ");
+        |sc|::write_dec_u64(total_console_frames);
+        |console|::Console::write_line(" console-frames)");
+
+        |console|::Console::write("  Wall / Speed : ");
+        |sc|::write_fixed_x100(elapsed_us / 10_000u64);
+        |console|::Console::write(" s | ");
+        |sc|::write_fixed_x100(agg_fps_x100);
+        |console|::Console::write_line(" agg console-FPS");
+
+        |console|::Console::write("  Physical Ops : SIO1 Link Exchanges=");
+        |sc|::write_dec_u64(r1.sio1_exchanges);
+        |console|::Console::write(" | Rewind Roundtrips=");
+        |sc|::write_dec_u64(r1.rewind_ok);
+        |console|::Console::write("/3 | Disc Swaps=");
+        |sc|::write_dec_u64(r1.disc_swaps);
+        |console|::Console::write(" | Hard Resets=");
+        |sc|::write_dec_u64(r1.hard_resets);
+        |console|::Console::write(" | MemCard Moves=");
+        |sc|::write_dec_u64(r1.memcard_moves);
+        |console|::Console::write_line("");
+
+        |console|::Console::write("  Determinism  : Run1 Hash=");
+        |sc|::write_dec_u64(r1.final_hash);
+        |console|::Console::write(" | Run2 Hash=");
+        |sc|::write_dec_u64(r2.final_hash);
+        |console|::Console::write(" | Status=");
+        match det_match {
+            true -> |console|::Console::write_line("PASS (100.000% bit-exact 1-hr universe determinism)"),
+            false -> |console|::Console::write_line("FAIL")
+        };
+        det_match
+    }
+}

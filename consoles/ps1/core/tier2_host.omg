@@ -52,6 +52,8 @@ public data Ps1Tier2Table [copy] {
     pack_pages: [u16; 64];
     pack_page_gens: [u32; 64];
     pack_page_count: u64;
+    last_verified_invalidations: u64;
+    smc_verified_once: bool8;
     slot_count: u64;
     total_dispatches: u64;
     total_cycles_executed: u64;
@@ -220,6 +222,8 @@ public machine create_ps1_tier2_table(
     Ps1Tier2Table {
         pc_map_collision: false,
         pack_page_count: 0u64,
+        last_verified_invalidations: 0u64,
+        smc_verified_once: false,
         slot_count: 0u64,
         total_dispatches: 0u64,
         total_cycles_executed: 0u64,
@@ -350,6 +354,7 @@ public machine register_ps1_tier2_slot(
         };
         record_pack_page(table, (code_page & 511u32) as u16, gen, 0u64);
         table.slot_count = idx + 1u64;
+        table.smc_verified_once = false;
         true
 
         machine mark_pg(cp: @mutable |code_gen|::CodePageTracker<512>, p: u64) -> u32
@@ -473,33 +478,39 @@ public machine apply_dirty_pages_to_tracker(
     {
         let mask: u64 = dp[w];
         match mask != 0u64 {
-            true -> walk_bits(cp, w * 64u64, mask, 0u64),
+            true -> {
+                let bp: u64 = w * 64u64;
+                match (mask & 0x0000_0000_0000_FFFFu64) != 0u64 { true -> walk_bits16(cp, bp, mask & 0xFFFFu64, 0u64), false -> {} };
+                match ((mask >>% 16u64) & 0xFFFFu64) != 0u64 { true -> walk_bits16(cp, bp + 16u64, (mask >>% 16u64) & 0xFFFFu64, 0u64), false -> {} };
+                match ((mask >>% 32u64) & 0xFFFFu64) != 0u64 { true -> walk_bits16(cp, bp + 32u64, (mask >>% 32u64) & 0xFFFFu64, 0u64), false -> {} };
+                match ((mask >>% 48u64) & 0xFFFFu64) != 0u64 { true -> walk_bits16(cp, bp + 48u64, (mask >>% 48u64) & 0xFFFFu64, 0u64), false -> {} };
+            },
             false -> {}
         };
         walk_words(dp, cp, w + 1u64);
     }
 
-    machine walk_bits(cp: @mutable |code_gen|::CodePageTracker<512>, base_page: u64, mask: u64, bit: u64)
-        requires base_page <= 448u64 && bit <= 64u64
-        terminates by 64u64 - bit
+    machine walk_bits16(cp: @mutable |code_gen|::CodePageTracker<512>, base_page: u64, mask16: u64, bit: u64)
+        requires base_page <= 496u64 && bit <= 16u64
+        terminates by 16u64 - bit
         reaches none
     {
-        transition bit < 64u64 {
+        transition bit < 16u64 {
             false -> {},
-            true -> step_bit(cp, base_page, mask, bit)
+            true -> step_bit16(cp, base_page, mask16, bit)
         }
     }
 
-    machine step_bit(cp: @mutable |code_gen|::CodePageTracker<512>, base_page: u64, mask: u64, bit: u64)
-        requires base_page <= 448u64 && bit < 64u64
-        terminates by 64u64 - bit
+    machine step_bit16(cp: @mutable |code_gen|::CodePageTracker<512>, base_page: u64, mask16: u64, bit: u64)
+        requires base_page <= 496u64 && bit < 16u64
+        terminates by 16u64 - bit
         reaches none
     {
-        match ((mask >>% bit) & 1u64) != 0u64 {
+        match ((mask16 >>% bit) & 1u64) != 0u64 {
             true -> { _ = |code_gen|::record_code_write::<512u64>(cp, base_page + bit); },
             false -> {}
         };
-        walk_bits(cp, base_page, mask, bit + 1u64);
+        walk_bits16(cp, base_page, mask16, bit + 1u64);
     }
 }
 
@@ -548,6 +559,7 @@ machine invalidate_all_tier2_slots(
     clr_map(table, 0u64);
     table.slot_count = 0u64;
     table.pack_page_count = 0u64;
+    table.smc_verified_once = false;
     table.pc_map_collision = false;
 
     machine clr_slots(t: @mutable Ps1Tier2Table, i: u64) requires i <= PS1_TIER2_MAX_SLOTS terminates by PS1_TIER2_MAX_SLOTS - i reaches none {
@@ -634,7 +646,21 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
         reaches none
     {
         let s: Ps1Tier2Slot = table.slots[i];
-        let fresh: bool8 = check_pack_pages_fresh(@$table, @$code_pages);
+        let fast_fresh: bool8 = table.smc_verified_once && (code_pages.total_invalidations == table.last_verified_invalidations);
+        let fresh: bool8 = match fast_fresh {
+            true -> true,
+            false -> {
+                let ok_p: bool8 = check_pack_pages_fresh(@$table, @$code_pages);
+                match ok_p {
+                    true -> {
+                        table.last_verified_invalidations = code_pages.total_invalidations;
+                        table.smc_verified_once = true;
+                    },
+                    false -> {}
+                };
+                ok_p
+            }
+        };
         transition fresh {
             false -> reject_stale_pack(table),
             true -> check_budget_and_invoke(cpu, gte, code_pages, main_ram, scratchpad, mmio, table, host_context, safe_cycle_budget, i, s)
@@ -705,18 +731,21 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
         table.total_dispatches = table.total_dispatches +% 1u64;
         table.total_cycles_executed = table.total_cycles_executed +% ran;
         match rc == |mips_t2|::TIER2_EXIT_BAIL {
+            true -> { table.bail_count = table.bail_count +% 1u64; },
+            false -> {}
+        };
+        // Auto-prune chronically low-yield slots (either bailing or exiting out-of-pack
+        // after < 256 cycles even when ample horizon budget >= 512 cycles was available)
+        // after 8 consecutive low-yield calls so Tier 2 never ping-pongs against Tier 1's
+        // inline fast chain on short leaf blocks!
+        let low_yield: bool8 = (ran < 256u64) && ((rc == |mips_t2|::TIER2_EXIT_BAIL) || (safe_cycle_budget >= 512u64));
+        match low_yield {
             true -> {
-                table.bail_count = table.bail_count +% 1u64;
-                match ran == 0u64 {
-                    true -> {
-                        let next_st: u8 = table.slots[slot_idx].zero_bail_streak +% 1u8;
-                        table.slots[slot_idx].zero_bail_streak = next_st;
-                        match next_st >= 3u8 {
-                            true -> { table.slots[slot_idx].valid = false; },
-                            false -> {}
-                        };
-                    },
-                    false -> { table.slots[slot_idx].zero_bail_streak = 0u8; }
+                let next_st: u8 = table.slots[slot_idx].zero_bail_streak +% 1u8;
+                table.slots[slot_idx].zero_bail_streak = next_st;
+                match next_st >= 8u8 {
+                    true -> { table.slots[slot_idx].valid = false; },
+                    false -> {}
                 };
             },
             false -> { table.slots[slot_idx].zero_bail_streak = 0u8; }
