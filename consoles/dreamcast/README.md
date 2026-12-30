@@ -130,7 +130,7 @@ The [SH7750 serial port](https://github.com/CathedralOS/Silicon/pull/49) advance
 
 ## Holly system bus
 
-[Holly](core/bus/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6954`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. Channel 2 can deliver a [polygon list](#channel-2-polygon-dma). Unsupported launches including sort DMA fault before any data moves or completion signal is set. The PVR and G2 startup masks retain the low 22 normal and four external source bits. No automatic transfer is scheduled. Two write-only ports at `0x005F68A4` and `0x005F68AC` accept aligned longword zero initialization without a latch. Other values, reads and unimplemented offsets fault.
+[Holly](core/bus/holly.omg) accepts aligned longword accesses to the modeled registers in the physical range `0x005F6800–0x005F6954`. The direct-entry state includes channel 2 and sort DMA configuration, bus arbitration fields, idle FIFO status and interrupt masks. Channel 2 can deliver a [polygon list](#channel-2-polygon-dma) or [upload directly to VRAM](#channel-2-direct-dma). Unsupported launches including sort DMA fault before any data moves or completion signal is set. The PVR and G2 startup masks retain the low 22 normal and four external source bits. No automatic transfer is scheduled. Two write-only ports at `0x005F68A4` and `0x005F68AC` accept aligned longword zero initialization without a latch. Other values, reads and unimplemented offsets fault.
 
 The normal interrupt status includes external and error summaries. Writing ones clears the selected normal and error sources. Each external device must clear its own requests. Maple and AICA DMA completion raise normal bits 12 and 15 respectively.
 
@@ -351,6 +351,12 @@ The standalone decoder returns packets without writing VRAM. [TA tests](tests/ta
 [KallistiOS](https://github.com/KallistiOS/KallistiOS/blob/master/kernel/arch/dreamcast/hardware/pvr/pvr_scene.c#L274-L339) submits a blank global parameter for unused lists. The writer accepts a supported packed header followed by end-of-list without vertices. The first header selects the enabled list. End-of-list requires an active list and no partial strip. Each enabled list may finish once per initialization. Opaque lists accept geometry. Channel 2 can also send up to two translucent strips. Punch-through lists must be empty.
 
 An empty list writes an end link to its own first block in every tile. It preserves previously written lists, strip records and the parameter cursor. Both store queues and channel 2 latch the corresponding [Holly event](https://github.com/KallistiOS/KallistiOS/blob/master/kernel/arch/dreamcast/include/dc/asic.h#L54-L61) at normal bit 7 for opaque, 9 for translucent or 21 for punch-through. Channel 2 also sets DMA completion bit 19. [List tests](tests/ta_lists.omg) cover distinct strides, changing the list order, reserved space, repeated packets, failed transfers and retry. A [guest DMA test](tests/ta_guest.omg) follows a stored strip with a blank translucent list and then renders the opaque pixels.
+
+### Channel 2 direct DMA
+
+[Direct uploads](core/bus/direct_dma.omg) use the SH-4 channel 2 source and the Holly start register. Set SB_C2DSTAT to a 32-byte boundary in `0x11000000–0x117FFFFF` or `0x13000000–0x137FFFFF`. SB_LMMODE0 or SB_LMMODE1 selects the texture or framebuffer view as for [store queues](#sh-4-store-queues). The source must fit in the first 16 MiB of Area 3. The entire transfer must fit one 8 MiB destination window and all referenced RAM and VRAM spans must be backed.
+
+On success SAR2 and SB_C2DSTAT advance by the byte count, DMATCR2 and SB_C2DLEN become zero, CHCR2.TE is set and Holly normal bit 19 latches. This path needs no polygon list. It leaves TA state and list interrupts unchanged. An unsupported span or mismatched transfer count leaves the start instruction available for retry.
 
 ### Channel 2 polygon DMA
 
