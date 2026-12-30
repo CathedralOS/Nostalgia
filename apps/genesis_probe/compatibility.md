@@ -2093,6 +2093,47 @@ at `$DC42` copying a name and at `$102` executing header bytes. Neither
 used the save window on the original movement replay. The
 [August 17 Alt 1 call](#explicit-lane-replays) is also unresolved.
 
+## Truncated split dump
+
+The file labelled **Beavis and Butt-Head (USA) (Beta)** reaches the
+first million. Both [1800-field tapes](#controller-comparisons) stop
+at PC `$1E4EE`. A tile transfer reads 2,097,152 words starting at
+`$400000` before faulting at `$800000`. The first 512 KiB of this
+2 MiB image match retail exactly. The stored checksum is `$A728`
+on both. The computed sums are `$0FF3` for this file and `$A728`
+for retail.
+
+To reproduce the layout check, take each 16 KiB block of each
+image and concatenate its odd bytes followed by its even bytes.
+This reverses the [SMD decoder](../../media/cartridges/genesis_image.omg).
+The resulting stream for the beta label has three embedded 512-byte
+headers. Offsets below are relative to the stream before removal.
+
+| Offset | First three bytes | Bytes at header offsets 8–10 |
+| --- | --- | --- |
+| `$080000` | `20 03 40` | `AA BB 06` |
+| `$100200` | `20 03 40` | `AA BB 06` |
+| `$180400` | `20 03 00` | `AA BB 06` |
+
+Skipping those headers leaves exactly the first 2,095,616 bytes
+of the retail stream. The missing 1,536 bytes belong to the even
+lane of the final block. Of 1,703 inputs only this one had the
+signature in the odd lane at a 256 KiB boundary past the start.
+Keep the original payload and failure in the inventory. Classify
+it as incomplete and leave the missing bytes unknown.
+
+### Retail control
+
+Retail showed the same title screen at field 1800 on both tapes.
+With P2 released, pulse P1 Start for six fields every 90 fields
+from 300 through 1020 and again from 1820 through 2540, inclusive.
+Hold Right from 2650. The pair moved from the living room to the
+bedroom by field 3160. At 4000 either continue Right or switch to
+Left. At 4080 the Left run put both characters at the left edge of
+the room. The Right run left them beside the bed. Both had FM and
+DAC activity and zero unmapped Z80 transfers. Later objectives
+and sound fidelity remain unverified.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
@@ -2102,10 +2143,6 @@ one at `$649000`, the startup call goes to `$1A2000`, outside the
 first MiB. Line A at `$1A2274` then dispatches to the loop at
 `$200`. The 64 KiB selector above would leave that call target
 unchanged. The cartridge wiring remains unresolved.
-
-The Beavis and Butt-Head beta scans 2,097,152 words starting at
-`$400000` before faulting at `$800000`, still at PC `$1E4EE`.
-The retail release completes the same replay.
 
 Of nine NTSC files stopping early, one is firmware and three are provisionally
 classified as utilities or peripheral software. The other five include
