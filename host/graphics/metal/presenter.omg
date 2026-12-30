@@ -1,0 +1,712 @@
+// Level 1 Shared Multi-Viewport Apple Metal Presenter (`host/graphics/metal/presenter.omg`).
+//
+// Zero-copy unified-memory MTLBuffer-backed MTLTextures + CAMetalLayer / offscreen
+// render pass compositing 1x..16x console viewports with Nearest / Linear / CRT / EPX-2x.
+
+use {omega}/language/core/memory/unsafe.omg;
+use {nostalgia_host_graphics}/gpu_present.omg as gpres;
+use device.omg;
+
+// Level 1 Multi-Viewport Presentation Engine on Apple Metal.
+public data MetalPresenter [copy] {
+    ready: bool8;
+    pso: u64;
+    metal_layer: u64;
+    offscreen_tex: u64;
+    surface_w: u32;
+    surface_h: u32;
+    slot_bufs: [|device|::MetalSharedBuffer; 16];
+    slot_texs: [u64; 16];
+    slot_w: [u32; 16];
+    slot_h: [u32; 16];
+    slot_bpr: [u32; 16];
+    slot_is_rgba: [bool8; 16];
+    full_buf: |device|::MetalSharedBuffer;
+    full_tex: u64;
+    full_w: u32;
+    full_h: u32;
+    full_bpr: u32;
+    uniform_buf: |device|::MetalSharedBuffer;
+    frames_presented: u64;
+}
+
+// ============================================================================
+// Level 1: Shared Multi-Viewport Apple Metal Presenter (1x..16x < 0.5 ms/frame)
+// ============================================================================
+
+machine create_bgra_texture_on_buffer(
+    ctx: @|device|::MetalContext,
+    w: u32,
+    h: u32,
+    out_buf: @mutable |device|::MetalSharedBuffer,
+    out_bpr: @mutable u32
+) -> u64
+    reaches |unsafe|::ForeignCodeExecution
+{
+    // Metal linear textures require 256-byte row alignment on macOS.
+    let raw_bpr: u32 = w *% 4u32;
+    let bpr: u32 = (raw_bpr +% 255u32) & 0xFFFF_FF00u32;
+    let total: u64 = (bpr as u64) *% (h as u64);
+    let buf: |device|::MetalSharedBuffer = |device|::alloc_shared_buffer(ctx, total);
+    $out_buf = buf;
+    $out_bpr = bpr;
+    transition buf.handle == 0u64 {
+        true -> 0u64,
+        false -> make_tex(ctx, buf.handle, w, h, bpr)
+    }
+
+    machine make_tex(ctx: @|device|::MetalContext, buf_h: u64, w: u32, h: u32, bpr: u32) -> u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let td_cls: u64 = |device|::cls("MTLTextureDescriptor");
+        // MTLPixelFormatBGRA8Unorm = 80
+        let td: u64 = |device|::MacMetalObjC::msg4(td_cls, |device|::sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80u64, w as u64, h as u64, 0u64);
+        // MTLTextureUsageShaderRead = 1, MTLStorageModeShared = 0
+        |device|::MacMetalObjC::msg_void1(td, |device|::sel("setUsage:"), 1u64);
+        |device|::MacMetalObjC::msg_void1(td, |device|::sel("setStorageMode:"), 0u64);
+        |device|::MacMetalObjC::msg3(buf_h, |device|::sel("newTextureWithDescriptor:offset:bytesPerRow:"), td, 0u64, bpr as u64)
+    }
+}
+
+public machine init_metal_presenter(
+    ctx: @|device|::MetalContext,
+    surface_w: u32,
+    surface_h: u32,
+    content_view: u64 // Pass 0 for offscreen/benchmark mode, or NSWindow contentView for live window!
+) -> MetalPresenter
+    reaches |unsafe|::ForeignCodeExecution
+{
+    transition !ctx.ready {
+        true -> MetalPresenter { ready: false, .. },
+        false -> build_pres(ctx, surface_w, surface_h, content_view)
+    }
+
+    machine build_pres(ctx: @|device|::MetalContext, surface_w: u32, surface_h: u32, content_view: u64) -> MetalPresenter
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let lib: u64 = |device|::compile_metal_library(ctx, |gpres|::msl_present_shader_source());
+        let vs_name: u64 = |device|::make_nsstring_from_slice("nostalgia_present_vs");
+        let fs_name: u64 = |device|::make_nsstring_from_slice("nostalgia_present_fs");
+        let vs_fn: u64 = match lib != 0u64 { true -> |device|::MacMetalObjC::msg1(lib, |device|::sel("newFunctionWithName:"), vs_name), false -> 0u64 };
+        let fs_fn: u64 = match lib != 0u64 { true -> |device|::MacMetalObjC::msg1(lib, |device|::sel("newFunctionWithName:"), fs_name), false -> 0u64 };
+
+        let rpd_cls: u64 = |device|::cls("MTLRenderPipelineDescriptor");
+        let rpd: u64 = |device|::MacMetalObjC::msg0(|device|::MacMetalObjC::msg0(rpd_cls, |device|::sel("alloc")), |device|::sel("init"));
+        |device|::MacMetalObjC::msg_void1(rpd, |device|::sel("setVertexFunction:"), vs_fn);
+        |device|::MacMetalObjC::msg_void1(rpd, |device|::sel("setFragmentFunction:"), fs_fn);
+        let color_atts: u64 = |device|::MacMetalObjC::msg0(rpd, |device|::sel("colorAttachments"));
+        let att0: u64 = |device|::MacMetalObjC::msg1(color_atts, |device|::sel("objectAtIndexedSubscript:"), 0u64);
+        |device|::MacMetalObjC::msg_void1(att0, |device|::sel("setPixelFormat:"), 80u64); // BGRA8Unorm
+
+        mutable err_ptr: u64 = 0u64;
+        let pso: u64 = |device|::MacMetalObjC::msg2(ctx.device, |device|::sel("newRenderPipelineStateWithDescriptor:error:"), rpd, address_of(@mutable err_ptr) as u64);
+
+        // Attach CAMetalLayer if a live NSView was supplied, otherwise create an offscreen render target!
+        let layer: u64 = match content_view != 0u64 {
+            true -> attach_layer(ctx, content_view, surface_w, surface_h),
+            false -> 0u64
+        };
+        let off_tex: u64 = match content_view == 0u64 {
+            true -> make_offscreen_rt(ctx, surface_w, surface_h),
+            false -> 0u64
+        };
+
+        // Allocate uniform ring buffer (16 viewports * 64 bytes aligned = 1024 bytes).
+        let ubuf: |device|::MetalSharedBuffer = |device|::alloc_shared_buffer(ctx, 1024u64);
+        mutable out: MetalPresenter = MetalPresenter {
+            ready: (pso != 0u64) && ((layer != 0u64) || (off_tex != 0u64)) && (ubuf.contents != 0u64),
+            pso: pso,
+            metal_layer: layer,
+            offscreen_tex: off_tex,
+            surface_w: surface_w,
+            surface_h: surface_h,
+            uniform_buf: ubuf,
+            frames_presented: 0u64,
+            ..
+        };
+        // Pre-allocate 16 shared-memory BGRA8 textures (640x480 each — fits PS1/N64/GC/GBA/SNES/NES!).
+        alloc_slots(ctx, @mutable out, 0u64);
+        // Pre-allocate full-window surface texture (up to 1920x1200 BGRA8) for desktop/multigrid direct GPU present!
+        let fw: u32 = match { surface_w == 0u32 -> 1280u32, surface_w > 1920u32 -> 1920u32, _ -> surface_w };
+        let fh: u32 = match { surface_h == 0u32 -> 720u32, surface_h > 1200u32 -> 1200u32, _ -> surface_h };
+        mutable fbuf: |device|::MetalSharedBuffer;
+        mutable fbpr: u32 = 0u32;
+        let ftex: u64 = create_bgra_texture_on_buffer(ctx, fw, fh, @mutable fbuf, @mutable fbpr);
+        out.full_buf = fbuf;
+        out.full_tex = ftex;
+        out.full_w = fw;
+        out.full_h = fh;
+        out.full_bpr = fbpr;
+        out
+    }
+
+    machine attach_layer(ctx: @|device|::MetalContext, view: u64, w: u32, h: u32) -> u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let layer_cls: u64 = |device|::cls("CAMetalLayer");
+        let layer: u64 = |device|::MacMetalObjC::msg0(layer_cls, |device|::sel("layer"));
+        |device|::MacMetalObjC::msg_void1(layer, |device|::sel("setDevice:"), ctx.device);
+        |device|::MacMetalObjC::msg_void1(layer, |device|::sel("setPixelFormat:"), 80u64);
+        |device|::MacMetalObjC::msg_void1(layer, |device|::sel("setFramebufferOnly:"), 1u64);
+        |device|::MacMetalObjC::msg_void1(layer, |device|::sel("setDisplaySyncEnabled:"), 0u64);
+        |device|::MacMetalObjC::msg_set_cgsize(layer, |device|::sel("setDrawableSize:"), w as f64, h as f64);
+        |device|::MacMetalObjC::msg_void1(view, |device|::sel("setWantsLayer:"), 1u64);
+        |device|::MacMetalObjC::msg_void1(view, |device|::sel("setLayer:"), layer);
+        layer
+    }
+
+    machine make_offscreen_rt(ctx: @|device|::MetalContext, w: u32, h: u32) -> u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let td_cls: u64 = |device|::cls("MTLTextureDescriptor");
+        let td: u64 = |device|::MacMetalObjC::msg4(td_cls, |device|::sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 80u64, w as u64, h as u64, 0u64);
+        // MTLTextureUsageRenderTarget (4) | MTLTextureUsageShaderRead (1) = 5
+        |device|::MacMetalObjC::msg_void1(td, |device|::sel("setUsage:"), 5u64);
+        |device|::MacMetalObjC::msg1(ctx.device, |device|::sel("newTextureWithDescriptor:"), td)
+    }
+
+    machine alloc_slots(ctx: @|device|::MetalContext, pres: @mutable MetalPresenter, i: u64)
+        requires i <= 16u64
+        terminates by 16u64 - i
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition i < 16u64 {
+            false -> {},
+            true -> alloc_one_slot(ctx, pres, i)
+        }
+    }
+
+    machine alloc_one_slot(ctx: @|device|::MetalContext, pres: @mutable MetalPresenter, i: u64)
+        requires i < 16u64
+        terminates by 16u64 - i
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        mutable buf: |device|::MetalSharedBuffer;
+        mutable bpr: u32 = 0u32;
+        let tex: u64 = create_bgra_texture_on_buffer(ctx, 640u32, 480u32, @mutable buf, @mutable bpr);
+        pres.slot_bufs[i] = buf;
+        pres.slot_texs[i] = tex;
+        pres.slot_w[i] = 640u32;
+        pres.slot_h[i] = 480u32;
+        pres.slot_bpr[i] = bpr;
+        alloc_slots(ctx, pres, i + 1u64);
+    }
+}
+
+public machine resize_metal_presenter(
+    ctx: @|device|::MetalContext,
+    pres: @mutable MetalPresenter,
+    new_w: u32,
+    new_h: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = ctx.ready && pres.ready && (new_w > 0u32) && (new_h > 0u32) && (new_w <= 1920u32) && (new_h <= 1200u32);
+    transition ok {
+        false -> false,
+        true -> do_resize(ctx, pres, new_w, new_h)
+    }
+
+    machine do_resize(ctx: @|device|::MetalContext, pres: @mutable MetalPresenter, new_w: u32, new_h: u32) -> bool8
+        requires new_w > 0u32 && new_h > 0u32 && new_w <= 1920u32 && new_h <= 1200u32
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        match pres.metal_layer != 0u64 {
+            true -> |device|::MacMetalObjC::msg_set_cgsize(pres.metal_layer, |device|::sel("setDrawableSize:"), new_w as f64, new_h as f64),
+            false -> {}
+        };
+        pres.surface_w = new_w;
+        pres.surface_h = new_h;
+        match (new_w != pres.full_w) || (new_h != pres.full_h) {
+            true -> {
+                mutable fbuf: |device|::MetalSharedBuffer;
+                mutable fbpr: u32 = 0u32;
+                let ftex: u64 = create_bgra_texture_on_buffer(ctx, new_w, new_h, @mutable fbuf, @mutable fbpr);
+                match ftex != 0u64 {
+                    true -> {
+                        pres.full_buf = fbuf;
+                        pres.full_tex = ftex;
+                        pres.full_w = new_w;
+                        pres.full_h = new_h;
+                        pres.full_bpr = fbpr;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        true
+    }
+}
+
+// Present a full-window `0x00RRGGBB` / BGRA8 surface from a raw pixel pointer directly onto
+// `CAMetalLayer` (or offscreen RT) — avoids unsized slices across `boundary trait` seams.
+public machine present_metal_surface_bgra_ptr(
+    ctx: @|device|::MetalContext,
+    pres: @mutable MetalPresenter,
+    src_base: u64,
+    pixel_len: u64,
+    w: u32,
+    h: u32,
+    filter_mode: |gpres|::DisplayFilterMode,
+    wait_gpu: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = ctx.ready && pres.ready && (pres.full_tex != 0u64) && (src_base != 0u64) && (w > 0u32) && (h > 0u32) && (w <= 1920u32) && (h <= 1200u32);
+    transition ok {
+        false -> false,
+        true -> check_and_present_ptr(ctx, pres, src_base, pixel_len, w, h, filter_mode, wait_gpu)
+    }
+
+    machine check_and_present_ptr(
+        ctx: @|device|::MetalContext,
+        pres: @mutable MetalPresenter,
+        src_base: u64,
+        pixel_len: u64,
+        w: u32,
+        h: u32,
+        filter_mode: |gpres|::DisplayFilterMode,
+        wait_gpu: bool8
+    ) -> bool8
+        requires w > 0u32 && h > 0u32 && w <= 1920u32 && h <= 1200u32
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        match (w != pres.full_w) || (h != pres.full_h) {
+            true -> { _ = resize_metal_presenter(ctx, pres, w, h); },
+            false -> {}
+        };
+        let need: u64 = (w as u64) * (h as u64);
+        let ready_copy: bool8 = (pres.full_buf.contents != 0u64) && (pres.full_tex != 0u64) && (need <= pixel_len) && (w == pres.full_w) && (h == pres.full_h);
+        transition ready_copy {
+            false -> false,
+            true -> upload_and_draw_ptr(ctx, pres, src_base, w, h, filter_mode, wait_gpu)
+        }
+    }
+
+    machine upload_and_draw_ptr(
+        ctx: @|device|::MetalContext,
+        pres: @mutable MetalPresenter,
+        src_base: u64,
+        w: u32,
+        h: u32,
+        filter_mode: |gpres|::DisplayFilterMode,
+        wait_gpu: bool8
+    ) -> bool8
+        requires w > 0u32 && h > 0u32 && w <= 1920u32 && h <= 1200u32
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let dst_base: u64 = pres.full_buf.contents;
+        let row_bytes: u64 = (w as u64) * 4u64;
+        let bpr: u64 = pres.full_bpr as u64;
+        copy_rows_ptr(dst_base, bpr, src_base, row_bytes, 0u64, h as u64);
+
+        let pool: u64 = |device|::MacMetalObjC::autorelease_pool_push();
+        let drawable: u64 = match pres.metal_layer != 0u64 {
+            true -> |device|::MacMetalObjC::msg0(pres.metal_layer, ctx.sel_next_drawable),
+            false -> 0u64
+        };
+        let target_tex: u64 = match drawable != 0u64 {
+            true -> |device|::MacMetalObjC::msg0(drawable, ctx.sel_drawable_texture),
+            false -> pres.offscreen_tex
+        };
+        let presented: bool8 = match target_tex == 0u64 {
+            true -> false,
+            false -> {
+                let rp: u64 = |device|::MacMetalObjC::msg0(ctx.cls_render_pass_desc, ctx.sel_render_pass_desc);
+                let atts: u64 = |device|::MacMetalObjC::msg0(rp, ctx.sel_color_attachments);
+                let att0: u64 = |device|::MacMetalObjC::msg1(atts, ctx.sel_obj_at_idx, 0u64);
+                |device|::MacMetalObjC::msg_void1(att0, ctx.sel_set_texture, target_tex);
+                |device|::MacMetalObjC::msg_void1(att0, ctx.sel_set_load_action, 2u64);
+                |device|::MacMetalObjC::msg_void1(att0, ctx.sel_set_store_action, 1u64);
+                |device|::MacMetalObjC::msg_set_clear_color(att0, ctx.sel_set_clear_color, 0.043, 0.055, 0.078, 1.0);
+                let cb: u64 = |device|::MacMetalObjC::msg0(ctx.queue, ctx.sel_command_buffer);
+                let enc: u64 = |device|::MacMetalObjC::msg1(cb, ctx.sel_render_encoder, rp);
+                |device|::MacMetalObjC::msg_void1(enc, ctx.sel_set_render_pso, pres.pso);
+                let f4: [f32; 4] = [-1.0f32, 1.0f32, 1.0f32, -1.0f32];
+                let u3: [u32; 3] = [w, h, |gpres|::filter_mode_id(filter_mode)];
+                let f1: [f32; 1] = [0.22f32];
+                _ = |device|::MacMetalObjC::memcpy_raw(pres.uniform_buf.contents, address_of(@f4[0u64]) as u64, 16u64);
+                _ = |device|::MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% 16u64, address_of(@u3[0u64]) as u64, 12u64);
+                _ = |device|::MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% 28u64, address_of(@f1[0u64]) as u64, 4u64);
+                |device|::MacMetalObjC::msg_void3(enc, ctx.sel_set_vert_buffer, pres.uniform_buf.handle, 0u64, 0u64);
+                |device|::MacMetalObjC::msg_void3(enc, ctx.sel_set_frag_buffer, pres.uniform_buf.handle, 0u64, 0u64);
+                |device|::MacMetalObjC::msg_void2(enc, ctx.sel_set_frag_tex, pres.full_tex, 0u64);
+                |device|::MacMetalObjC::msg_void3(enc, ctx.sel_draw_prims, 4u64, 0u64, 4u64);
+                |device|::MacMetalObjC::msg_void0(enc, ctx.sel_end_encoding);
+                match drawable != 0u64 {
+                    true -> |device|::MacMetalObjC::msg_void1(cb, ctx.sel_present_drawable, drawable),
+                    false -> {}
+                };
+                |device|::MacMetalObjC::msg_void0(cb, ctx.sel_commit);
+                match wait_gpu {
+                    true -> |device|::MacMetalObjC::msg_void0(cb, ctx.sel_wait_completed),
+                    false -> {}
+                };
+                pres.frames_presented = pres.frames_presented +% 1u64;
+                true
+            }
+        };
+        |device|::MacMetalObjC::autorelease_pool_pop(pool);
+        presented
+    }
+
+    machine copy_rows_ptr(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y <= h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition y < h {
+            false -> {},
+            true -> step_rp(dst_base, bpr, src_base, row_bytes, y, h)
+        }
+    }
+
+    machine step_rp(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y < h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        _ = |device|::MacMetalObjC::memcpy_raw(dst_base +% (y *% bpr), src_base +% (y *% row_bytes), row_bytes);
+        copy_rows_ptr(dst_base, bpr, src_base, row_bytes, y + 1u64, h);
+    }
+}
+
+// Present a full-window `0x00RRGGBB` / BGRA8 surface directly onto `CAMetalLayer` (or offscreen RT)
+// with zero CoreGraphics CPU blitting and optional GPU CRT Scanline / EPX-2x shader!
+public machine present_metal_surface_bgra(
+    ctx: @|device|::MetalContext,
+    pres: @mutable MetalPresenter,
+    pixels: @[u32],
+    w: u32,
+    h: u32,
+    filter_mode: |gpres|::DisplayFilterMode,
+    wait_gpu: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = ctx.ready && pres.ready && (pres.full_tex != 0u64) && (w > 0u32) && (h > 0u32) && (w <= 1920u32) && (h <= 1200u32);
+    transition ok {
+        false -> false,
+        true -> check_and_present(ctx, pres, pixels, w, h, filter_mode, wait_gpu)
+    }
+
+    machine check_and_present(
+        ctx: @|device|::MetalContext,
+        pres: @mutable MetalPresenter,
+        pixels: @[u32],
+        w: u32,
+        h: u32,
+        filter_mode: |gpres|::DisplayFilterMode,
+        wait_gpu: bool8
+    ) -> bool8
+        requires w > 0u32 && h > 0u32 && w <= 1920u32 && h <= 1200u32
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        match (w != pres.full_w) || (h != pres.full_h) {
+            true -> { _ = resize_metal_presenter(ctx, pres, w, h); },
+            false -> {}
+        };
+        let need: u64 = (w as u64) * (h as u64);
+        let ready_copy: bool8 = (pres.full_buf.contents != 0u64) && (pres.full_tex != 0u64) && (pixels.length > 0u64) && (need <= pixels.length) && (w == pres.full_w) && (h == pres.full_h);
+        transition ready_copy {
+            false -> false,
+            true -> upload_and_draw(ctx, pres, pixels, w, h, filter_mode, wait_gpu)
+        }
+    }
+
+    machine upload_and_draw(
+        ctx: @|device|::MetalContext,
+        pres: @mutable MetalPresenter,
+        pixels: @[u32],
+        w: u32,
+        h: u32,
+        filter_mode: |gpres|::DisplayFilterMode,
+        wait_gpu: bool8
+    ) -> bool8
+        requires w > 0u32 && h > 0u32 && w <= 1920u32 && h <= 1200u32 && pixels.length > 0u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let src_base: u64 = address_of(@pixels[0u64]) as u64;
+        let dst_base: u64 = pres.full_buf.contents;
+        let row_bytes: u64 = (w as u64) * 4u64;
+        let bpr: u64 = pres.full_bpr as u64;
+        copy_rows(dst_base, bpr, src_base, row_bytes, 0u64, h as u64);
+
+        let pool: u64 = |device|::MacMetalObjC::autorelease_pool_push();
+        let drawable: u64 = match pres.metal_layer != 0u64 {
+            true -> |device|::MacMetalObjC::msg0(pres.metal_layer, ctx.sel_next_drawable),
+            false -> 0u64
+        };
+        let target_tex: u64 = match drawable != 0u64 {
+            true -> |device|::MacMetalObjC::msg0(drawable, ctx.sel_drawable_texture),
+            false -> pres.offscreen_tex
+        };
+        let presented: bool8 = match target_tex == 0u64 {
+            true -> false,
+            false -> {
+                let rp: u64 = |device|::MacMetalObjC::msg0(ctx.cls_render_pass_desc, ctx.sel_render_pass_desc);
+                let atts: u64 = |device|::MacMetalObjC::msg0(rp, ctx.sel_color_attachments);
+                let att0: u64 = |device|::MacMetalObjC::msg1(atts, ctx.sel_obj_at_idx, 0u64);
+                |device|::MacMetalObjC::msg_void1(att0, ctx.sel_set_texture, target_tex);
+                |device|::MacMetalObjC::msg_void1(att0, ctx.sel_set_load_action, 2u64);
+                |device|::MacMetalObjC::msg_void1(att0, ctx.sel_set_store_action, 1u64);
+                |device|::MacMetalObjC::msg_set_clear_color(att0, ctx.sel_set_clear_color, 0.043, 0.055, 0.078, 1.0);
+                let cb: u64 = |device|::MacMetalObjC::msg0(ctx.queue, ctx.sel_command_buffer);
+                let enc: u64 = |device|::MacMetalObjC::msg1(cb, ctx.sel_render_encoder, rp);
+                |device|::MacMetalObjC::msg_void1(enc, ctx.sel_set_render_pso, pres.pso);
+                let f4: [f32; 4] = [-1.0f32, 1.0f32, 1.0f32, -1.0f32];
+                let u3: [u32; 3] = [w, h, |gpres|::filter_mode_id(filter_mode)];
+                let f1: [f32; 1] = [0.22f32];
+                _ = |device|::MacMetalObjC::memcpy_raw(pres.uniform_buf.contents, address_of(@f4[0u64]) as u64, 16u64);
+                _ = |device|::MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% 16u64, address_of(@u3[0u64]) as u64, 12u64);
+                _ = |device|::MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% 28u64, address_of(@f1[0u64]) as u64, 4u64);
+                |device|::MacMetalObjC::msg_void3(enc, ctx.sel_set_vert_buffer, pres.uniform_buf.handle, 0u64, 0u64);
+                |device|::MacMetalObjC::msg_void3(enc, ctx.sel_set_frag_buffer, pres.uniform_buf.handle, 0u64, 0u64);
+                |device|::MacMetalObjC::msg_void2(enc, ctx.sel_set_frag_tex, pres.full_tex, 0u64);
+                |device|::MacMetalObjC::msg_void3(enc, ctx.sel_draw_prims, 4u64, 0u64, 4u64);
+                |device|::MacMetalObjC::msg_void0(enc, ctx.sel_end_encoding);
+                match drawable != 0u64 {
+                    true -> |device|::MacMetalObjC::msg_void1(cb, ctx.sel_present_drawable, drawable),
+                    false -> {}
+                };
+                |device|::MacMetalObjC::msg_void0(cb, ctx.sel_commit);
+                match wait_gpu {
+                    true -> |device|::MacMetalObjC::msg_void0(cb, ctx.sel_wait_completed),
+                    false -> {}
+                };
+                pres.frames_presented = pres.frames_presented +% 1u64;
+                true
+            }
+        };
+        |device|::MacMetalObjC::autorelease_pool_pop(pool);
+        presented
+    }
+
+    machine copy_rows(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y <= h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition y < h {
+            false -> {},
+            true -> step_r(dst_base, bpr, src_base, row_bytes, y, h)
+        }
+    }
+
+    machine step_r(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y < h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        _ = |device|::MacMetalObjC::memcpy_raw(dst_base +% (y *% bpr), src_base +% (y *% row_bytes), row_bytes);
+        copy_rows(dst_base, bpr, src_base, row_bytes, y + 1u64, h);
+    }
+}
+
+// Zero-copy unified-memory framebuffer upload for viewport slot `slot` (`0..15`).
+// Copies `h` rows of `w` `0x00RRGGBB` / `BGRA8` u32 pixels directly into the shared `MTLBuffer`
+// backing `slot_texs[slot]` — zero GPU copy commands needed!
+public machine upload_metal_slot_bgra(
+    pres: @mutable MetalPresenter,
+    slot: u64,
+    pixels: @[u32],
+    w: u32,
+    h: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = pres.ready && (slot < 16u64) && (w > 0u32) && (h > 0u32) && (w <= 640u32) && (h <= 480u32);
+    transition ok {
+        false -> false,
+        true -> copy_rows_check(pres, slot, pixels, w, h)
+    }
+
+    machine copy_rows_check(pres: @mutable MetalPresenter, slot: u64, pixels: @[u32], w: u32, h: u32) -> bool8
+        requires slot < 16u64 && w > 0u32 && h > 0u32 && w <= 640u32 && h <= 480u32
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let need: u64 = (w as u64) * (h as u64);
+        let dst_base: u64 = pres.slot_bufs[slot].contents;
+        let bpr: u64 = pres.slot_bpr[slot] as u64;
+        transition (dst_base != 0u64) && (pixels.length > 0u64) && (need <= pixels.length) {
+            false -> false,
+            true -> copy_all_rows(dst_base, bpr, pixels, w, h)
+        }
+    }
+
+    machine copy_all_rows(dst_base: u64, bpr: u64, pixels: @[u32], w: u32, h: u32) -> bool8
+        requires w > 0u32 && h > 0u32 && w <= 640u32 && h <= 480u32 && pixels.length > 0u64
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let src_base: u64 = address_of(@pixels[0u64]) as u64;
+        let row_bytes: u64 = (w as u64) * 4u64;
+        row_loop(dst_base, bpr, src_base, row_bytes, 0u64, h as u64);
+        true
+    }
+
+    machine row_loop(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y <= h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition y < h {
+            false -> {},
+            true -> copy_one_row(dst_base, bpr, src_base, row_bytes, y, h)
+        }
+    }
+
+    machine copy_one_row(dst_base: u64, bpr: u64, src_base: u64, row_bytes: u64, y: u64, h: u64)
+        requires y < h
+        terminates by h - y
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        _ = |device|::MacMetalObjC::memcpy_raw(dst_base +% (y *% bpr), src_base +% (y *% row_bytes), row_bytes);
+        row_loop(dst_base, bpr, src_base, row_bytes, y + 1u64, h);
+    }
+}
+
+// Composite & present all active viewports in `desc` in ONE single Metal render pass!
+public machine present_metal_frame(
+    ctx: @|device|::MetalContext,
+    pres: @mutable MetalPresenter,
+    desc: @|gpres|::PresentationFrameDesc,
+    wait_gpu: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    transition (!ctx.ready) || (!pres.ready) {
+        true -> false,
+        false -> do_present(ctx, pres, desc, wait_gpu)
+    }
+
+    machine do_present(
+        ctx: @|device|::MetalContext,
+        pres: @mutable MetalPresenter,
+        desc: @|gpres|::PresentationFrameDesc,
+        wait_gpu: bool8
+    ) -> bool8
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let pool: u64 = |device|::MacMetalObjC::autorelease_pool_push();
+        let drawable: u64 = match pres.metal_layer != 0u64 {
+            true -> |device|::MacMetalObjC::msg0(pres.metal_layer, ctx.sel_next_drawable),
+            false -> 0u64
+        };
+        let target_tex: u64 = match drawable != 0u64 {
+            true -> |device|::MacMetalObjC::msg0(drawable, ctx.sel_drawable_texture),
+            false -> pres.offscreen_tex
+        };
+        let ok: bool8 = match target_tex == 0u64 {
+            true -> false,
+            false -> encode_pass(ctx, pres, desc, drawable, target_tex, wait_gpu)
+        };
+        |device|::MacMetalObjC::autorelease_pool_pop(pool);
+        ok
+    }
+
+    machine encode_pass(
+        ctx: @|device|::MetalContext,
+        pres: @mutable MetalPresenter,
+        desc: @|gpres|::PresentationFrameDesc,
+        drawable: u64,
+        target_tex: u64,
+        wait_gpu: bool8
+    ) -> bool8
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let rp: u64 = |device|::MacMetalObjC::msg0(ctx.cls_render_pass_desc, ctx.sel_render_pass_desc);
+        let atts: u64 = |device|::MacMetalObjC::msg0(rp, ctx.sel_color_attachments);
+        let att0: u64 = |device|::MacMetalObjC::msg1(atts, ctx.sel_obj_at_idx, 0u64);
+        |device|::MacMetalObjC::msg_void1(att0, ctx.sel_set_texture, target_tex);
+        |device|::MacMetalObjC::msg_void1(att0, ctx.sel_set_load_action, 2u64);  // MTLLoadActionClear = 2
+        |device|::MacMetalObjC::msg_void1(att0, ctx.sel_set_store_action, 1u64); // MTLStoreActionStore = 1
+        |device|::MacMetalObjC::msg_set_clear_color(att0, ctx.sel_set_clear_color, 0.043, 0.055, 0.078, 1.0);
+
+        let cb: u64 = |device|::MacMetalObjC::msg0(ctx.queue, ctx.sel_command_buffer);
+        let enc: u64 = |device|::MacMetalObjC::msg1(cb, ctx.sel_render_encoder, rp);
+        |device|::MacMetalObjC::msg_void1(enc, ctx.sel_set_render_pso, pres.pso);
+
+        let count: u64 = match (desc.viewport_count as u64) <= 16u64 { true -> desc.viewport_count as u64, false -> 16u64 };
+        draw_viewports(ctx, pres, desc, enc, 0u64, count);
+
+        |device|::MacMetalObjC::msg_void0(enc, ctx.sel_end_encoding);
+        match drawable != 0u64 {
+            true -> |device|::MacMetalObjC::msg_void1(cb, ctx.sel_present_drawable, drawable),
+            false -> {}
+        };
+        |device|::MacMetalObjC::msg_void0(cb, ctx.sel_commit);
+        match wait_gpu {
+            true -> |device|::MacMetalObjC::msg_void0(cb, ctx.sel_wait_completed),
+            false -> {}
+        };
+        pres.frames_presented = pres.frames_presented +% 1u64;
+        true
+    }
+
+    machine draw_viewports(
+        ctx: @|device|::MetalContext,
+        pres: @MetalPresenter,
+        desc: @|gpres|::PresentationFrameDesc,
+        enc: u64,
+        i: u64,
+        count: u64
+    )
+        requires count <= 16u64 && i <= count
+        terminates by count - i
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        transition i < count {
+            false -> {},
+            true -> draw_one_vp(ctx, pres, desc, enc, i, count)
+        }
+    }
+
+    machine u32_to_f32_clamped(v: u32) -> f32 reaches none {
+        let c: u32 = match v > 16384u32 { true -> 16384u32, false -> v };
+        let c16: u16 = (c & 0xFFFFu32) as u16;
+        c16 as f32
+    }
+
+    machine draw_one_vp(
+        ctx: @|device|::MetalContext,
+        pres: @MetalPresenter,
+        desc: @|gpres|::PresentationFrameDesc,
+        enc: u64,
+        i: u64,
+        count: u64
+    )
+        requires count <= 16u64 && i < count
+        terminates by count - i
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let vp: |gpres|::PresentViewport = desc.viewports[i];
+        match vp.active && (pres.slot_texs[i] != 0u64) && (desc.surface_w > 0u32) && (desc.surface_h > 0u32) {
+            true -> {
+                let sw: f32 = u32_to_f32_clamped(desc.surface_w);
+                let sh: f32 = u32_to_f32_clamped(desc.surface_h);
+                let x0: f32 = (u32_to_f32_clamped(vp.dst.x) / sw) * 2.0f32 - 1.0f32;
+                let x1: f32 = (u32_to_f32_clamped(vp.dst.x +% vp.dst.w) / sw) * 2.0f32 - 1.0f32;
+                let y0: f32 = 1.0f32 - (u32_to_f32_clamped(vp.dst.y) / sh) * 2.0f32;
+                let y1: f32 = 1.0f32 - (u32_to_f32_clamped(vp.dst.y +% vp.dst.h) / sh) * 2.0f32;
+                let scan: f32 = (desc.scanline_strength_pct as f32) / 100.0f32;
+                let u_off: u64 = i *% 64u64;
+                // Write PresentUniforms (32 bytes) into slot slice of uniform_buf
+                let f4: [f32; 4] = [x0, y0, x1, y1];
+                let swiz: u32 = match pres.slot_is_rgba[i] { true -> 256u32, false -> 0u32 };
+                let u3: [u32; 3] = [vp.src_w, vp.src_h, |gpres|::filter_mode_id(desc.filter_mode) | swiz];
+                let f1: [f32; 1] = [scan];
+                _ = |device|::MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% u_off, address_of(@f4[0u64]) as u64, 16u64);
+                _ = |device|::MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% u_off +% 16u64, address_of(@u3[0u64]) as u64, 12u64);
+                _ = |device|::MacMetalObjC::memcpy_raw(pres.uniform_buf.contents +% u_off +% 28u64, address_of(@f1[0u64]) as u64, 4u64);
+                |device|::MacMetalObjC::msg_void3(enc, ctx.sel_set_vert_buffer, pres.uniform_buf.handle, u_off, 0u64);
+                |device|::MacMetalObjC::msg_void3(enc, ctx.sel_set_frag_buffer, pres.uniform_buf.handle, u_off, 0u64);
+                |device|::MacMetalObjC::msg_void2(enc, ctx.sel_set_frag_tex, pres.slot_texs[i], 0u64);
+                // MTLPrimitiveTypeTriangleStrip = 4, vertexStart = 0, vertexCount = 4
+                |device|::MacMetalObjC::msg_void3(enc, ctx.sel_draw_prims, 4u64, 0u64, 4u64);
+            },
+            false -> {}
+        };
+        draw_viewports(ctx, pres, desc, enc, i + 1u64, count);
+    }
+}
