@@ -3,11 +3,13 @@
 use core/chipset/pci.omg;
 use core/ide/identify.omg;
 use core/ide/dma.omg;
+use core/ide/atapi.omg;
 use core/ide/journal.omg;
 use {nostalgia_media_xbox}/qcow2.omg;
 
 public data Channel [copy] {
     sectors: u32;
+    dvd: |atapi|::Device;
     master: |dma|::Master;
     dma_wait: bool8;
     control: u8;
@@ -108,9 +110,10 @@ machine command(
     let identify_dvd: bool8 = opcode == 0xA1u8;
     let reading: bool8 = opcode == 0x20u8 || opcode == 0x21u8;
     let direct: bool8 = opcode >= 0xC8u8 && opcode <= 0xCBu8;
+    let sending: bool8 = dvd && opcode == 0xA0u8 && drive.features <= 1u8;
     let setting: bool8 = opcode == 0xEFu8 && drive.features == 3u8;
     let handled: bool8 = match {
-        drive.status == DATA || (!identify_disk && !identify_dvd && !reading && !setting && !direct) -> false,
+        drive.status == DATA || (!identify_disk && !identify_dvd && !reading && !setting && !direct && !sending) -> false,
         _ -> {
             drive.command = opcode;
             drive.commands = drive.commands +% 1u64;
@@ -121,6 +124,13 @@ machine command(
                 direct && !dvd && (drive.select & 64u8) != 0u8 -> {
                     drive.pending = false;
                     drive.dma_wait = true;
+                    drive.status = DATA;
+                },
+                sending -> {
+                    let limit: u32 = (drive.mid as u32) | ((drive.high as u32) <<% 8u32);
+                    |atapi|::begin(@mutable drive.dvd, limit);
+                    drive.pending = false;
+                    drive.count = 1;
                     drive.status = DATA;
                 },
                 setting -> {
@@ -171,8 +181,14 @@ machine control(
             let writes: u64 = drive.writes;
             let commands: u64 = drive.commands;
             let master: |dma|::Master = drive.master;
+            let dvd: |atapi|::Device = drive.dvd;
             $drive = saved;
             drive.master = master;
+            drive.dvd.reads = dvd.reads;
+            drive.dvd.last_lba = dvd.last_lba;
+            drive.dvd.packets = dvd.packets;
+            drive.dvd.unsupported = dvd.unsupported;
+            drive.dvd.last_unknown = dvd.last_unknown;
             drive.commands = commands;
             drive.reads = reads;
             drive.writes = writes;
@@ -187,6 +203,74 @@ machine control(
     drive.control = value;
 }
 
+machine packet_done(
+    drive: @mutable Channel,
+    ok: bool8
+)
+    reaches none {
+    drive.count = 3;
+    drive.pending = true;
+    drive.dma_wait = false;
+    match ok {
+        true -> {
+            |atapi|::complete(@mutable drive.dvd);
+            drive.status = READY;
+        },
+        false -> fail(drive, drive.dvd.sense <<% 4u8)
+    };
+}
+
+machine next_phase(
+    drive: @mutable Channel
+)
+    reaches none {
+    let left: u64 = drive.dvd.length -| drive.dvd.sent;
+    let limit: u64 = drive.dvd.limit as u64;
+    let size: u64 = match limit < left { true -> limit, false -> left };
+    match {
+        left == 0u64 -> packet_done(drive, true),
+        size == 0u64 -> {
+            drive.dvd.sense = 5;
+            drive.dvd.asc = 0x24;
+            packet_done(drive, false);
+        },
+        _ -> {
+            drive.count = 2;
+            drive.mid = (size & 255u64) as u8;
+            drive.high = ((size >>% 8u64) & 255u64) as u8;
+            drive.dvd.phase_end = drive.dvd.sent +% size;
+            drive.pending = true;
+            drive.status = DATA;
+        }
+    };
+}
+
+machine packet_dma(
+    drive: @mutable Channel,
+    config: @|pci|::State,
+    ram: @mutable [u8],
+    disc: @[u8]
+)
+    reaches none {
+    let limit: u64 = |pci|::installed(config);
+    let size: u64 = match limit < ram.length { true -> limit, false -> ram.length };
+    let ok: bool8 = match {
+        size > ram.length || drive.master.command != 9u8 || !|pci|::ide_master(config) -> false,
+        drive.dvd.media -> |dma|::receive(@mutable ram[..size], disc, drive.dvd.start, drive.dvd.length, drive.master.table),
+        _ -> |dma|::receive(@mutable ram[..size], @drive.dvd.reply[..], 0, drive.dvd.length, drive.master.table)
+    };
+    drive.master.status = (drive.master.status & 254u8) | 4u8;
+    match !ok {
+        true -> {
+            drive.master.status = drive.master.status | 2u8;
+            drive.dvd.sense = 0x0B;
+            drive.dvd.asc = 0;
+        },
+        false -> {}
+    };
+    packet_done(drive, ok);
+}
+
 // A DMA command and the start bit can arrive in either order.
 public machine output(
     drive: @mutable Channel,
@@ -194,12 +278,33 @@ public machine output(
     disk: @[u8],
     log: @mutable [u8],
     ram: @mutable [u8],
+    disc: @[u8],
     port: u16,
     width: u8,
     value: u32
 ) -> bool8
     reaches none {
     let handled: bool8 = match {
+        port == 0x1F0u16 && drive.command == 0xA0u8 && drive.count == 1u8 && drive.status == DATA &&
+            |pci|::ide_io(config) && drive.sectors != 0u32 -> {
+            let accepted: bool8 = |atapi|::supply(@mutable drive.dvd, width, value);
+            match accepted && drive.dvd.received == 12u64 {
+                true -> {
+                    let ok: bool8 = |atapi|::dispatch(@mutable drive.dvd, disc.length);
+                    match {
+                        !ok -> packet_done(drive, false),
+                        drive.dvd.length == 0u64 -> packet_done(drive, true),
+                        drive.features == 1u8 -> {
+                            drive.dma_wait = true;
+                            drive.count = 2;
+                        },
+                        _ -> next_phase(drive)
+                    };
+                },
+                false -> {}
+            };
+            accepted
+        },
         port < |dma|::BASE -> write(drive, config, disk, port, width, value),
         drive.sectors == 0u32 || !|pci|::ide_bar(config) -> false,
         port == 0xFF64u16 && width == 4u8 -> {
@@ -217,15 +322,17 @@ public machine output(
         },
         _ -> false
     };
-    match handled && drive.dma_wait && (drive.master.status & 1u8) != 0u8 {
-        true -> {
+    let started: bool8 = handled && drive.dma_wait && (drive.master.status & 1u8) != 0u8;
+    match {
+        started && drive.command == 0xA0u8 -> packet_dma(drive, config, ram, disc),
+        started -> {
             let count: u32 = match drive.count == 0u8 { true -> 256u32, false -> drive.count as u32 };
             let first: u32 = lba(@$drive);
             let limit: u64 = |pci|::installed(config);
             let size: u64 = match limit < ram.length { true -> limit, false -> ram.length };
             let writing: bool8 = drive.command >= 0xCAu8;
             let request: |dma|::Request = |dma|::Request {
-                first: first, sectors: count, writing: writing, committed: drive.writes
+                first: first, sectors: count, writing: writing, committed: drive.writes, ..
             };
             let ok: bool8 = ((drive.master.command & 8u8) == 0u8) == writing && |pci|::ide_master(config) && size <= ram.length &&
                 |dma|::execute(@mutable ram[..size], disk, log, request, drive.master.table);
@@ -248,7 +355,7 @@ public machine output(
                 }
             };
         },
-        false -> {}
+        _ -> {}
     };
     handled
 }
@@ -343,11 +450,42 @@ machine finish(
     };
 }
 
+machine packet_input(
+    drive: @mutable Channel,
+    disc: @[u8],
+    width: u8
+) -> |pci|::Read
+    reaches none {
+    let first: u64 = drive.dvd.sent;
+    let left: u64 = drive.dvd.phase_end -| first;
+    let result: |pci|::Read = match {
+        drive.count != 2u8 || drive.status != DATA || drive.dma_wait || left == 0u64 -> |pci|::Read { .. },
+        (width != 2u8 && width != 4u8) || (width as u64) > left +% (left & 1u64) -> |pci|::Read { .. },
+        _ -> {
+            let low: u32 = |atapi|::byte_at(@drive.dvd, disc, first) |
+                (|atapi|::byte_at(@drive.dvd, disc, first +% 1u64) <<% 8u32);
+            let high: u32 = match width == 4u8 {
+                true -> (|atapi|::byte_at(@drive.dvd, disc, first +% 2u64) <<% 16u32) |
+                    (|atapi|::byte_at(@drive.dvd, disc, first +% 3u64) <<% 24u32),
+                false -> 0u32
+            };
+            drive.dvd.sent = first +% (width as u64);
+            match drive.dvd.sent >= drive.dvd.phase_end {
+                true -> next_phase(drive),
+                false -> {}
+            };
+            |pci|::Read { handled: true, value: low | high }
+        }
+    };
+    result
+}
+
 public machine read(
     drive: @mutable Channel,
     config: @|pci|::State,
     disk: @[u8],
     log: @[u8],
+    disc: @[u8],
     port: u16,
     width: u8
 ) -> |pci|::Read
@@ -359,6 +497,7 @@ public machine read(
         port == 0xFF62u16 && width == 1u8 -> |pci|::Read { handled: true, value: drive.master.status as u32 },
         port == 0xFF64u16 && width == 4u8 -> |pci|::Read { handled: true, value: drive.master.table },
         port >= |dma|::BASE -> |pci|::Read { .. },
+        port == 0x1F0u16 && drive.command == 0xA0u8 -> packet_input(drive, disc, width),
         port == 0x1F0u16 && !drive.dma_wait && drive.status == DATA && (width == 2u8 || width == 4u8) && drive.position <= 512u32 - (width as u32) -> {
             let low: u32 = word(@$drive, disk, log, drive.position);
             let high: u32 = match width == 4u8 {
