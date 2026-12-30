@@ -53,13 +53,19 @@ def run(args, tier, check, directory):
     if tier == 2 and getattr(args, "expect_hit", None) is not None:
         if data["cache_hit"] != args.expect_hit:
             raise SystemExit(f"Unexpected cache result {output}")
+    if tier == 2 and getattr(args, "expect_profile", None) is not None:
+        if data["profile_hit"] != args.expect_profile:
+            raise SystemExit(f"Unexpected profile result {output}")
+    if tier == 2 and getattr(args, "require_links", False) and not data["links"]:
+        raise SystemExit(f"No compiled transfers {output}")
     seconds = data["ticks"] / data["hz"]
     build = data.get("compile_ticks", 0) / data["hz"]
     cpu = f" parent_Mcycles={cycles.value / 1e6:.3f}" if args.cpu is not None else ""
     if warm_cycles.value:
         cpu += f" measured_Mcycles={(cycles.value - warm_cycles.value) / 1e6:.3f}"
     print(f"tier={tier} audit={int(check)} run={seconds:.4f}s build={build:.4f}s{cpu} "
-          f"process={elapsed:.4f}s hit={data.get('cache_hit', 0)} cached={data['cached_ops']} native={data['native_ops']}", flush=True)
+          f"process={elapsed:.4f}s hit={data.get('cache_hit', 0)} "
+          f"profile={data.get('profile_hit', 0)} links={data['links']} cached={data['cached_ops']} native={data['native_ops']}", flush=True)
     return report, data["digest"], seconds
 
 
@@ -122,6 +128,7 @@ def main():
                 raise SystemExit(f"Tier {tier} mismatch at digest {actual} vs {digest}\n{report}\n{expected}")
         print(f"Parity passed. Digest {digest}\n{expected}")
         args.expect_hit = True
+        args.expect_profile = True
         timings = [[], [], []]
         for pair in range(args.pairs):
             for tier in ((2, 1, 0, 0, 1, 2) if pair % 2 else (0, 1, 2, 2, 1, 0)):
