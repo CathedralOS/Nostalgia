@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,608 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 14 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,609 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 17 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -745,17 +745,63 @@ activity with zero unmapped Z80 accesses. The four 6,000-field anchor
 images and sound counters matched. Audio fidelity, later rounds and
 two-player operation need separate checks.
 
+The longer sweep also exposed `$A1001B` writes in College Football's
+National Championship, retail and 19 betas dated April 13 through
+June 20, 1994. Replaying the standard 1800-field pair after the serial
+change produced 40 complete pictures with FM activity and zero unmapped
+Z80 accesses. The first seven pairs matched and the other 13 differed.
+The April 13 beta showed the title, the May 17 beta changed the game
+type, and the retail release changed the home team from Florida State
+to Georgia. On-field control still needs verification.
+
+## Super Fighter cartridge replays
+
+The [SF boards](../../consoles/genesis/core/SRAM.md#super-fighter-cartridges)
+changed only two reports at one million instructions. Both Star Odyssey
+files contain the same SF-004 image and now pass the bank read at
+`$A13001` after 179 instructions. All 1,651 earlier limit reports
+matched. The longer sweep exposed two problems beyond that limit.
+Both Beggar Prince revisions stopped reading past ROM at `$400000`.
+The larger Legend of Wukong image showed a single black frame and no
+audio activity at 1800.
+
+Use export NTSC, a 288,000,000 instruction limit, fresh saves, P2
+released and the [standard Start sequence](#controller-comparisons)
+through field 1025. Release unlisted inputs. For all five images,
+at fields 1950–3999 press C when `field % 43 < 6` and override it with
+Start when `field % 211 < 6`. Apply the additional inputs below.
+Compare each movement branch against leaving P1 released from the
+first directional field of that branch through the capture.
+
+| Image | Additional common inputs | Movement branch and result |
+| --- | --- | --- |
+| Beggar Prince, original and Rev 1 | Use the standard Right and B movement from 1350 through 1800 to reach New Game. | Down 4150–4269, Right 4270–4389, Left 4390–4500. Both players moved from the castle entrance around the fountain and scrolled the courtyard. |
+| Star Odyssey, SF-004 | Down 1850–1855 selects a new game. Press B for six fields at 4380, 4500, 4620 and 4740. | Left 4900–4959, Down 4960–5039, Right 5040–5100. The character moved from the desk to the bottom wall and was partly obscured there. Room exit remains unverified. |
+| Legend of Wukong, `$220000` bytes | C when `field % 29 < 6` at 4050–8199. | Left 8300–8419, Down 8420–8539, Right 8540–8800. The character moved from the house to the trees and the camera followed. |
+| Legend of Wukong, 2 MiB Extras image | C when `field % 29 < 6` at 4050–6499. | Down 6650–6769, Right 6770–6889, Left 6890–7000. The village scrolled to a different group of buildings. This image still uses linear ROM. |
+
+All ten captures showed FM activity. Both Beggar Prince releases also
+used the DAC and both Legend of Wukong images used PSG. Star Odyssey
+recorded 776 unmapped Z80 accesses per run, first at `$6000`, the
+write-only bank latch. The counter was already at 776 by field 1800.
+The other four images recorded zero. Four 6,000-field regression
+anchors retained their pictures and sound counters. The synthetic
+SF-001 test covers save export and import. In-game progress saves,
+later areas and sound fidelity still require verification.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
-require separate verification. Both copies of Star Odyssey read `$A13001`
-on a different board. Three January NBA Action '95 betas read
+require separate verification. The Beavis and Butt-Head beta reads
+`$400000` at PC `$1E4EE` during the longer replay. Its 2 MiB layout
+has no SF marker and the retail release completes the same replay.
+Three January NBA Action '95 betas read
 `$6C6261`. The address matches the low 24 bits of text following
 the college pointer table at offset `$2A4` from its base. Trace the
 index and compare revisions before inferring a bus device.
 
-Of 52 files stopping early, seven are firmware and four provisionally
-classified as utilities or peripheral software. The other 41 include
+Of 50 files stopping early, seven are firmware and four provisionally
+classified as utilities or peripheral software. The other 39 include
 14 betas and one prototype. Two oversized images still lack a supported
 layout, FX-Unit Yuki and the Virtual Console Sonic & Knuckles compilation.
 The loader also rejects two World Series Baseball betas pending inspection.
