@@ -46,7 +46,7 @@ def main(executable, folder, omega):
             if expected is None:
                 expected = signature
             if (signature != expected or signature[:4] != ("1", "49408", "1", "0")
-                    or row["completed"] != "33" or row["mismatches"] != "0"
+                    or "dispatch_ticks" not in row or row["completed"] != "33" or row["mismatches"] != "0"
                     or (int(row["tier1_ops"]) > 0) != (mode in ("tier1", "verify"))
                     or row["verified"] != ("33" if mode == "verify" else "0")
                     or row["compact"] != ("0" if mode == "full" else "1")):
@@ -54,6 +54,9 @@ def main(executable, folder, omega):
     diagnostic = run("profile", 1)
     if (diagnostic["digest"] != expected[-1] or diagnostic["completed"] != "33"
             or diagnostic["mismatches"] != "0" or int(diagnostic["sound_cycles"]) <= 0
+            or diagnostic["errors"] != "0" or diagnostic["skipped"] != "0"
+            or not 0 < int(diagnostic["sampled"]) <= int(diagnostic["sound_cycles"])
+            or min(int(diagnostic[key]) for key in ("apu", "dsp")) <= 0
             or int(diagnostic["steps"]) < 66 or diagnostic["port_cycles"] != "0"):
         raise RuntimeError(diagnostic)
     run("profile", 2, status=2)
@@ -158,13 +161,22 @@ def main(executable, folder, omega):
         if rebuilt["pack_hit"] != "0" or rebuilt["digest"] != table["digest"]:
             raise RuntimeError(rebuilt)
 
+        # The shared cache publishes a replacement alongside the damaged
+        # slot. It must be reusable without overwriting another publisher.
+        repaired = set(cache.iterdir())
+        reused = run("verify2", 2, count=4, offset=16, cache=cache)
+        if (len(repaired) != 2 or artifact.read_bytes() != data
+                or reused["pack_hit"] != "1" or reused["digest"] != table["digest"]
+                or set(cache.iterdir()) != repaired):
+            raise RuntimeError(reused)
+
         # Native width changes the emitted source and cache key. Consume
         # the high byte so a one-byte table implementation cannot pass.
         cartridge(rom, bytes.fromhex(
             "18 fb c2 20 a2 01 bd ff 80 85 10 4c 06 80"), 0x9581)
         wide = run("verify2", 2, count=4, offset=17, cache=cache)
         if (wide["pack_hit"] != "0" or wide["mismatches"] != "0" or wide["score"] != "149"
-                or len(list(cache.iterdir())) != 2 or int(wide["tier2_ops"]) < 1000):
+                or len(set(cache.iterdir()) - repaired) != 1 or int(wide["tier2_ops"]) < 1000):
             raise RuntimeError(wide)
 
         # Single-op polling loop needs no compiler or image.
