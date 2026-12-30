@@ -28,6 +28,14 @@ analog color response or palette output reduction is applied.
 
 ## Addressing and composition
 
+Each draw step decodes one row from each contributing tile. These rows
+are valid until the earlier of the two tile edges or the right window
+boundary. The window on the left ends on an unscrolled tile edge.
+The 16-pixel vertical scroll and repeat boundaries also fall on tile
+edges in the corresponding plane. Within this span each pixel still
+resolves transparency, priority and color independently. No decoded
+data is retained across scanlines.
+
 * Register 16 selects the common dimensions of the two planes. Each axis
   supports 32, 64 or 128 tiles, up to 4,096 entries overall. Tile coordinates
   wrap independently on each axis.
