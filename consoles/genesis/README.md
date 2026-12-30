@@ -60,6 +60,6 @@ The [sound bus](core/zbus.omg) stores the YM2612, two control lines and 8 KiB of
 
 The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage. Transfers without a grant, RAM words, odd control addresses, instruction fetches, banking and the banked window stop at the first unsupported access.
 
-The [YM2612](core/YM2612.md) exposes byte ports for address and register writes, busy status and two timers. Sound reset clears the device. Releasing bus ownership leaves it running. Key-on, CSM and DAC enable stop as unsupported. No FM samples or Z80 timer interrupts are produced.
+The [YM2612](core/YM2612.md) exposes byte ports for address and register writes, busy status, two timers and the channel six DAC. Call `dac_sample(@g)` for its last signed stereo output and edge count. Sound reset clears the device. Releasing bus ownership leaves it running. Key-on and CSM stop as unsupported. No FM synthesis, host playback or Z80 timer interrupt delivery is implemented.
 
 Releasing the bus changes ownership only. No Z80 instructions run or update shared memory. A guest waiting on a sound driver can reach its instruction budget. [Tests](tests/zbus.omg) exercise polling, upload, mirror readback, denied writes and checkpoint isolation. See [implementation sources](PROVENANCE.md) for the reset assumption.
