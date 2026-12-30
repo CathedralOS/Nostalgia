@@ -20,6 +20,12 @@ Start at [rdp.omg](core/rdp/rdp.omg) for DP register writes, command execution a
 - Start at [vu.omg](core/rsp/vu.omg) for arithmetic. Keep the register overlap checks there. The direct and scalar broadcast paths read live registers. The general MAC and lane paths [snapshot operands](core/rsp/vector/operands.omg) before updating the destination.
 - Start at [vmem.omg](core/rsp/vmem.omg) for LWC2 and SWC2. Decode signed offsets and scales once. Keep wrapping and partial-register behavior in [loads](core/rsp/vector/loads.omg) and [stores](core/rsp/vector/stores.omg).
 
+## Portable savestates
+
+Start at [savestate_codec.omg](state/savestate_codec.omg) for I64S v2 offsets, section order, validation and cache invalidation. [wire.omg](state/codec/wire.omg) handles little-endian fields and block copies. Keep each new field in the same position in both directions in its device file.
+
+Follow the register cursor through [VR4300](state/codec/cpu.omg), [RSP](state/codec/rsp.omg), [RDP](state/codec/rdp.omg), [RCP interfaces](state/codec/io.omg) and [PIF and clocks](state/codec/devices.omg). The [board tests](tests.omg) pin file offsets independently of round-trip and replay checks.
+
 ## Room Structure
 
 - `console.omg` — Uniform Nostalgia console facade (`nostalgia_console_n64`) bridging onto `runtime/machines` (`93_750_000 / 1 Hz` `RationalClock`, `DeterministicHardwareProfile`, `FrameDescriptor`, `AudioFormat`) and `media/cartridges` (`N64HeaderInfo`).
