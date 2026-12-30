@@ -334,6 +334,8 @@ Writing `0x80000000` to TA_LIST_INIT snapshots the [TA registers](core/graphics/
 
 `burst(@mutable dc.pvr.ta, physical, bytes)` accepts a complete aligned 32-byte transfer at `0x10000000–0x107FFFFF` or `0x12000000–0x127FFFFF`. The [decoder](core/graphics/ta/ta_packets.omg) handles single-volume packed polygons in opaque, translucent and punch-through lists. It accepts vertex types 0, 3 and 4 and preserves floating-point bit patterns. Each triangle result carries three vertices in arrival order, winding parity, a strip-end flag and the polygon state. Unsupported formats and invalid sequences leave the stream unchanged. A caller must consume each result before advancing.
 
+A later global parameter can replace an unused polygon header before the first vertex. The first header selects the list. The replacement supplies the polygon state without allocating any geometry for its predecessor. This agrees with the [Flycast polygon parser](https://github.com/flyinghead/flycast/blob/master/core/hw/pvr/ta_vtx.cpp#L527-L548) and a guest command sequence observed in a diagnostic run. No hardware capture was available. Changing headers partway through a strip and ending a list without a completed strip remain unsupported.
+
 The standalone decoder returns packets without writing VRAM. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip. Scalar writes to the FIFO fault. The board routes complete packets from channel 2 DMA and the SH-4 store queues through the same polygon decoder and tile writer.
 
 ### Channel 2 polygon DMA
