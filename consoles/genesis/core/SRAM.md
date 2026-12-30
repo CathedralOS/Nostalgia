@@ -155,6 +155,48 @@ Ordinary linear cartridges ignore writes to these page registers.
 Combining this mapper with serial saves, extended page-zero switching and lock-on wiring
 remain outside this model.
 
+## Super Fighter cartridges
+
+[The SF decoder](super_fighter.omg) uses the six bytes from header
+offset `$180`, image length and, for SF-001, the stored checksum.
+Power resets the bank, enable and lock latches. CPU reset keeps
+them. Bank writes use the supplied byte or low byte of a word in
+the first 64 KiB. The 68000, DMA and banked Z80 reads use the same
+mapping. The [board tests](../tests/sram.omg) use synthetic images.
+
+* **SF-001, 4 MiB.** Writes with A11–A8 equal to `$E` control
+  [the first 256 KiB](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1311-L1393).
+  Bit 7 places ROM at `$380000` in that window. Bit 6 disconnects
+  the first 4 MiB. Bit 5 locks the configuration until power.
+  The [save layout](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/sram.c#L190-L205)
+  normally supplies 32 KiB on odd addresses in `$400000–$40FFFF`.
+  Checksum `$3E08` instead overlays the same capacity across
+  `$3C0000–$3FFFFF` while bit 7 selects the alternate bank and bit 6
+  is clear. ROM is visible there at power.
+* **SF-002, `$220000` bytes.** Bit 7 of a write to the first
+  64 KiB [maps the low ROM](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1404-L1426)
+  into `$200000–$3BFFFF`. Clearing the bit exposes the upper
+  image and erased padding. The low lane at `$3C0000` holds 8 KiB
+  of SRAM. The shorter 2 MiB image has a different save header
+  and retains its ordinary linear mapping.
+* **SF-004, 2 MiB.** At [power](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L612-L649)
+  the first 256 KiB repeats throughout the first 2 MiB. For
+  [register writes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1431-L1567)
+  A11–A8 select `$D` for SRAM enable (bit 7), `$E` for ROM mode and
+  `$F` for the starting bank (bits 6–4). Mode bit 6 selects five
+  consecutive banks with wrap, bit 5 disconnects ROM and clearing
+  bit 7 locks the controls. The /TIME low lane reads the starting
+  bank in bits 6–4. SRAM repeats across `$200000–$2FFFFF` when
+  enabled. The physical capacity needs confirmation. This model
+  follows the 32 KiB odd-lane mapping described by the bank handler.
+  The [save header override](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/sram.c#L207-L213)
+  gives a smaller range.
+
+Unselected cartridge data reads use the board's prefetch approximation
+on the 68000 and pull-ups on the Z80. Fetches from these holes or SRAM
+stop. Exact lane behavior, lock timing and save mirrors need physical
+measurements. The common save API transfers only the physical bytes.
+
 ## T-5740 cartridges
 
 The [board](t5740.omg) requires an 8 MiB Genesis image with product

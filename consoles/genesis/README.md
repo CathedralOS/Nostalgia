@@ -1,6 +1,6 @@
 # Sega Genesis / Mega Drive
 
-[GenesisConsole](console.omg) executes a bounded number of MC68000 instructions from a linear, Sega banked or [T-5740 cartridge](core/SRAM.md#t-5740-cartridges). The [probe](../../apps/genesis_probe/README.md) accepts a raw image or ZIP32. The console borrows immutable bytes and keeps registers, RAM and controller lines private to each instance. It has no file or host clock dependencies.
+[GenesisConsole](console.omg) executes a bounded number of MC68000 instructions from a linear, Sega banked, [Super Fighter](core/SRAM.md#super-fighter-cartridges) or [T-5740 cartridge](core/SRAM.md#t-5740-cartridges). The [probe](../../apps/genesis_probe/README.md) accepts a raw image or ZIP32. The console borrows immutable bytes and keeps registers, RAM and controller lines private to each instance. It has no file or host clock dependencies.
 
 Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video ports and DMA timing, or the [sound driver](core/audio/sound.omg) for the Z80 and audio devices. The [audio buffer](core/audio/audio.omg) holds the samples for each field.
 
