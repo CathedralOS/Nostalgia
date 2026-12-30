@@ -1,0 +1,333 @@
+// Freestanding Web Audio DSP Resampler & Dynamic Rate Control (`reaches none`, zero `Unsafe`).
+//
+// Moves 100% of browser audio DSP (fractional linear resampling from any console native
+// rate such as 32,000 / 32,768 / 44,100 Hz to host `AudioContext.sampleRate`, +/-1.2%
+// proportional Dynamic Rate Control locked to ring fill, volume scaling, and smooth
+// exponential starvation fade) out of JavaScript into pure Omega.
+//
+// The thin JS AudioWorklet becomes a ~25-line dumb stereo f32 ring-buffer copy.
+use {omega}/language/core/float/float_operations.omg as floats;
+use resampler.omg;
+
+public const WEB_AUDIO_F32_CAP_FRAMES: u64 = 2048u64;
+public const WEB_AUDIO_F32_CAP_SAMPLES: u64 = 4096u64;
+public const WEB_AUDIO_DRC_MAX_PPM: u64 = 12_000u64; // +/- 1.2% smooth inaudible rate lock
+
+public data WebAudioResampler [copy] {
+    resampler: |resampler|::RationalResampler;
+    src_rate_hz: u32;
+    host_rate_hz: u32;
+    target_fill_frames: u32;
+    last_left: f32;
+    last_right: f32;
+    initialized: bool8;
+}
+
+machine f32_from_i32(
+    v: i32
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_i32(v)
+}
+
+machine compute_target_fill(
+    host_rate_hz: u32
+) -> u32
+    reaches none
+{
+    // Target ~55 ms pre-buffer at host output sample rate, clamped to [512, 6144].
+    let raw: u64 = ((host_rate_hz as u64) *% 55u64) / 1000u64;
+    let clamped: u64 = match {
+        raw < 512u64 -> 512u64,
+        raw > 6144u64 -> 6144u64,
+        _ -> raw
+    };
+    clamped as u32
+}
+
+public machine web_audio_init(
+    src_rate_hz: u32,
+    host_rate_hz: u32
+) -> WebAudioResampler
+    reaches none
+{
+    let safe_src: u32 = match src_rate_hz >= 8000u32 && src_rate_hz <= 192000u32 {
+        true -> src_rate_hz,
+        false -> 44100u32
+    };
+    let safe_host: u32 = match host_rate_hz >= 8000u32 && host_rate_hz <= 192000u32 {
+        true -> host_rate_hz,
+        false -> 48000u32
+    };
+    WebAudioResampler {
+        resampler: |resampler|::resampler_new(safe_src as u64, safe_host as u64),
+        src_rate_hz: safe_src,
+        host_rate_hz: safe_host,
+        target_fill_frames: compute_target_fill(safe_host),
+        last_left: 0.0f32,
+        last_right: 0.0f32,
+        initialized: true
+    }
+}
+
+public machine web_audio_set_rates(
+    state: @mutable WebAudioResampler,
+    src_rate_hz: u32,
+    host_rate_hz: u32
+)
+    reaches none
+{
+    let safe_src: u32 = match src_rate_hz >= 8000u32 && src_rate_hz <= 192000u32 {
+        true -> src_rate_hz,
+        false -> 44100u32
+    };
+    let safe_host: u32 = match host_rate_hz >= 8000u32 && host_rate_hz <= 192000u32 {
+        true -> host_rate_hz,
+        false -> 48000u32
+    };
+    match !state.initialized || state.src_rate_hz != safe_src || state.host_rate_hz != safe_host {
+        true -> {
+            state.resampler = |resampler|::resampler_new(safe_src as u64, safe_host as u64);
+            state.src_rate_hz = safe_src;
+            state.host_rate_hz = safe_host;
+            state.target_fill_frames = compute_target_fill(safe_host);
+            state.initialized = true;
+        },
+        false -> {}
+    };
+}
+
+// Convert and resample `in_frames` stereo `i16` samples into ready-to-play volume-scaled
+// stereo `f32` samples at `state.host_rate_hz`, applying +/-1.2% DRC from `ring_fill_frames`.
+// Returns the number of stereo `f32` frames written into `out_f32`.
+public machine web_audio_resample_i16_to_f32(
+    state: @mutable WebAudioResampler,
+    in_i16: @[i16],
+    in_frames: u64,
+    ring_fill_frames: u32,
+    volume_byte: u32,
+    discard: bool8,
+    out_f32: @mutable [f32]
+) -> u64
+    reaches none
+{
+    let max_in_raw: u64 = in_i16.length / 2u64;
+    let max_in: u64 = match max_in_raw <= 4096u64 {
+        true -> max_in_raw,
+        false -> 4096u64
+    };
+    let clamped_in: u64 = match in_frames <= max_in {
+        true -> in_frames,
+        false -> max_in
+    };
+    let max_out: u64 = out_f32.length / 2u64;
+    let cap_out: u64 = match max_out <= WEB_AUDIO_F32_CAP_FRAMES {
+        true -> max_out,
+        false -> WEB_AUDIO_F32_CAP_FRAMES
+    };
+    match discard {
+        true -> {
+            |resampler|::resampler_reset(@mutable state.resampler);
+            state.last_left = 0.0f32;
+            state.last_right = 0.0f32;
+        },
+        false -> {}
+    };
+    let should_run: bool8 = !discard && (clamped_in > 0u64) && (cap_out > 0u64) && (clamped_in * 2u64 <= in_i16.length) && (cap_out * 2u64 <= out_f32.length);
+    transition should_run {
+        false -> 0u64,
+        true -> run_dsp(state, in_i16, clamped_in, ring_fill_frames, volume_byte, out_f32, cap_out)
+    }
+
+    machine run_dsp(
+        state: @mutable WebAudioResampler,
+        in_i16: @[i16],
+        in_frames: u64,
+        ring_fill_frames: u32,
+        volume_byte: u32,
+        out_f32: @mutable [f32],
+        cap_out: u64
+    ) -> u64
+        requires in_frames <= 4096u64 && in_frames * 2u64 <= in_i16.length && cap_out <= 2048u64 && cap_out * 2u64 <= out_f32.length
+        reaches none
+    {
+        match !state.initialized {
+            true -> {
+                $state = web_audio_init(44100u32, 48000u32);
+            },
+            false -> {}
+        };
+        |resampler|::resampler_apply_drc(
+            @mutable state.resampler,
+            ring_fill_frames as u64,
+            state.target_fill_frames as u64,
+            WEB_AUDIO_DRC_MAX_PPM
+        );
+        mutable scratch_i16: [i16; 4096];
+        let out_frames: u64 = push_loop(@mutable state.resampler, in_i16, in_frames, 0u64, @mutable scratch_i16[..], 0u64, cap_out);
+        let vol_clamped: u32 = match volume_byte <= 255u32 {
+            true -> volume_byte,
+            false -> 255u32
+        };
+        let gain: f32 = (f32_from_i32(vol_clamped as i32) / 255.0f32) * (1.0f32 / 32768.0f32);
+        let safe_out: u64 = match out_frames <= cap_out {
+            true -> out_frames,
+            false -> cap_out
+        };
+        convert_f32(@scratch_i16[..], out_f32, safe_out, 0u64, gain);
+        match safe_out > 0u64 {
+            true -> update_last(state, @out_f32[..], safe_out),
+            false -> {}
+        };
+        safe_out
+    }
+
+    machine update_last(
+        state: @mutable WebAudioResampler,
+        out_f32: @[f32],
+        out_frames: u64
+    )
+        requires out_frames > 0u64 && out_frames <= 2048u64 && out_frames * 2u64 <= out_f32.length
+        reaches none
+    {
+        let last_idx: u64 = (out_frames - 1u64) * 2u64;
+        state.last_left = out_f32[last_idx];
+        state.last_right = out_f32[last_idx + 1u64];
+    }
+
+    machine push_loop(
+        r: @mutable |resampler|::RationalResampler,
+        in_i16: @[i16],
+        in_frames: u64,
+        idx: u64,
+        scratch: @mutable [i16],
+        written: u64,
+        cap_out: u64
+    ) -> u64
+        requires in_frames <= 4096u64 && in_frames * 2u64 <= in_i16.length && idx <= in_frames && written <= cap_out && cap_out <= 2048u64 && cap_out * 2u64 <= scratch.length
+        terminates by in_frames - idx
+        reaches none
+    {
+        transition (idx < in_frames) && (written < cap_out) {
+            false -> written,
+            true -> step_in(r, in_i16, in_frames, idx, scratch, written, cap_out)
+        }
+    }
+
+    machine step_in(
+        r: @mutable |resampler|::RationalResampler,
+        in_i16: @[i16],
+        in_frames: u64,
+        idx: u64,
+        scratch: @mutable [i16],
+        written: u64,
+        cap_out: u64
+    ) -> u64
+        requires in_frames <= 4096u64 && in_frames * 2u64 <= in_i16.length && idx < in_frames && written < cap_out && cap_out <= 2048u64 && cap_out * 2u64 <= scratch.length
+        terminates by in_frames - idx
+        reaches none
+    {
+        let p: u64 = idx * 2u64;
+        let l: i16 = in_i16[p];
+        let rv: i16 = in_i16[p + 1u64];
+        let added: u64 = |resampler|::resampler_push_frame_to_buffer(r, l, rv, scratch, written);
+        let next_w: u64 = match written +| added <= cap_out {
+            true -> written +| added,
+            false -> cap_out
+        };
+        push_loop(r, in_i16, in_frames, idx + 1u64, scratch, next_w, cap_out)
+    }
+
+    machine convert_f32(
+        src: @[i16],
+        dst: @mutable [f32],
+        frames: u64,
+        idx: u64,
+        gain: f32
+    )
+        requires frames <= 2048u64 && frames * 2u64 <= src.length && frames * 2u64 <= dst.length && idx <= frames
+        terminates by frames - idx
+        reaches none
+    {
+        transition idx < frames {
+            false -> {},
+            true -> step_cv(src, dst, frames, idx, gain)
+        }
+    }
+
+    machine step_cv(
+        src: @[i16],
+        dst: @mutable [f32],
+        frames: u64,
+        idx: u64,
+        gain: f32
+    )
+        requires frames <= 2048u64 && frames * 2u64 <= src.length && frames * 2u64 <= dst.length && idx < frames
+        terminates by frames - idx
+        reaches none
+    {
+        let p: u64 = idx * 2u64;
+        dst[p] = f32_from_i32(src[p] as i32) * gain;
+        dst[p + 1u64] = f32_from_i32(src[p + 1u64] as i32) * gain;
+        convert_f32(src, dst, frames, idx + 1u64, gain);
+    }
+}
+
+// Emit smooth exponential decay from `(last_left, last_right)` toward 0.0 on starvation (zero click).
+public machine web_audio_emit_starvation_fade(
+    state: @mutable WebAudioResampler,
+    out_f32: @mutable [f32],
+    frames: u64
+) -> u64
+    reaches none
+{
+    let max_out_raw: u64 = out_f32.length / 2u64;
+    let max_out: u64 = match max_out_raw <= WEB_AUDIO_F32_CAP_FRAMES {
+        true -> max_out_raw,
+        false -> WEB_AUDIO_F32_CAP_FRAMES
+    };
+    let take: u64 = match frames <= max_out {
+        true -> frames,
+        false -> max_out
+    };
+    match take * 2u64 <= out_f32.length {
+        true -> fade_loop(state, out_f32, take, 0u64),
+        false -> {}
+    };
+    take
+
+    machine fade_loop(
+        state: @mutable WebAudioResampler,
+        out_f32: @mutable [f32],
+        lim: u64,
+        idx: u64
+    )
+        requires lim <= 2048u64 && lim * 2u64 <= out_f32.length && idx <= lim
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim {
+            false -> {},
+            true -> step_f(state, out_f32, lim, idx)
+        }
+    }
+
+    machine step_f(
+        state: @mutable WebAudioResampler,
+        out_f32: @mutable [f32],
+        lim: u64,
+        idx: u64
+    )
+        requires lim <= 2048u64 && lim * 2u64 <= out_f32.length && idx < lim
+        terminates by lim - idx
+        reaches none
+    {
+        state.last_left = state.last_left * 0.992f32;
+        state.last_right = state.last_right * 0.992f32;
+        let p: u64 = idx * 2u64;
+        out_f32[p] = state.last_left;
+        out_f32[p + 1u64] = state.last_right;
+        fade_loop(state, out_f32, lim, idx + 1u64);
+    }
+}

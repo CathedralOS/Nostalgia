@@ -7,17 +7,20 @@
 //      receiver bridge (`app.steam_status` / `app.steam_input`) for handheld workbenches.
 //   5. `window.__nostalgiaStudio` diagnostic & save import/export API.
 function createNostalgiaWebBridge(app, state, host) {
-  let activeSlot = 1;
   let lastFlushedHash = 0;
+  const keyDec = new TextDecoder();
 
   function currentRomHash() {
     return typeof app.rom_id_hash === 'function' ? (Number(app.rom_id_hash(state)) >>> 0) : 0;
   }
 
   function qsKey(slot) {
-    const h = currentRomHash();
-    const s = slot || activeSlot;
-    return s === 1 ? ('qs:' + h) : ('qs:' + h + ':s' + s);
+    if (slot && typeof app.set_save_slot === 'function') app.set_save_slot(state, Number(slot));
+    if (typeof app.format_qs_key === 'function' && typeof app.qs_key_ptr === 'function') {
+      const len = Number(app.format_qs_key(state));
+      if (len > 0) return keyDec.decode(new Uint8Array(app.memory.buffer, Number(app.qs_key_ptr(state)), len));
+    }
+    return 'qs:' + currentRomHash();
   }
 
   function flushSaveRam() {
@@ -322,17 +325,11 @@ function createNostalgiaWebBridge(app, state, host) {
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'hidden') flushSaveRam();
   });
-  window.addEventListener('keydown', function (ev) {
-    if (ev.key === 'F1' || ev.key === 'F2' || ev.key === 'F3' || ev.key === 'F4') {
-      activeSlot = Number(ev.key.slice(1));
-      ev.preventDefault();
-    }
-  });
 
   const api = {
     romHash: currentRomHash,
-    activeSlot: function () { return activeSlot; },
-    setSlot: function (s) { activeSlot = Math.max(1, Math.min(4, Number(s) || 1)); return activeSlot; },
+    activeSlot: function () { return typeof app.active_save_slot === 'function' ? Number(app.active_save_slot(state)) : 1; },
+    setSlot: function (s) { return typeof app.set_save_slot === 'function' ? Number(app.set_save_slot(state, Number(s) || 1)) : 1; },
     qsKey: qsKey,
     flushSaveRam: flushSaveRam,
     restoreSaveRam: function () { return host && host.restoreSram ? host.restoreSram() : Promise.resolve(); },
@@ -374,7 +371,9 @@ function createNostalgiaWebBridge(app, state, host) {
     },
     setFastForward: function (on) {
       if (window.__gui2 && typeof window.__gui2.setFastForward === 'function') window.__gui2.setFastForward(on);
-    }
+    },
+    app: app,
+    state: state
   };
   window.__nostalgiaStudio = api;
 

@@ -100,16 +100,27 @@ async function verifyScph1001(optionalChdPath) {
   const verStr = new TextDecoder().decode(new Uint8Array(app.memory.buffer, defBiosPtr + 0x7FF32, 32));
   assert(verStr === 'System ROM Version 3.0 Nostalgia', `expanded NostalgiaBIOS version mismatch: ${verStr}`);
 
-  // 2. WebGPU L2 WGSL + AudioWorklet + Universal ~ Fast-Forward + WebGL2 Full-VRAM checks
+  // 2. Pure-Omega WebGPU L2 Generic Descriptor + Omega Audio DSP + Universal ~ Fast-Forward + Omega VRAM RGBA + Embedded Omega Shaders
   assert(html.includes("registerProcessor('nostalgia-audio'"), 'scph1001 missing off-thread AudioWorkletProcessor');
   assert(html.includes("e.code === 'Backquote'"), 'scph1001 missing universal ~ (Backquote) fast-forward');
-  assert(html.includes('usePs1FullVram'), 'scph1001 missing WebGL2 full-res PS1 VRAM path');
-  assert(html.includes('fetch_l2_rgba'), 'scph1001 missing footprint-filtered WebGPU CRT sampler');
+  assert(html.includes('createGenericL2Runner'), 'scph1001 missing generic data-driven L2 compute runner');
+  assert(html.includes('id="sh-s3d-wgsl" type="text/plain"'), 'scph1001 missing embedded pure-Omega 3D WGSL shader');
+  assert(!html.includes('partitionMeshIndices'), 'JS partitionMeshIndices should be deleted (moved to Omega)');
+  assert(!html.includes('parseCueSheet'), 'JS parseCueSheet should be deleted (moved to Omega)');
+  assert(!html.includes('usePs1FullVram'), 'JS usePs1FullVram should be deleted (moved to Omega)');
+  assert(!html.includes('if (kind === 1)'), 'JS hardcoded PS1/N64 L2 branches should be deleted');
   const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr(state)), Number(app.l2_wgsl_len(state))));
   assert(Number(app.l2_kind(state)) === 1, 'scph1001 l2_kind != 1');
+  const specWords = new Uint32Array(app.memory.buffer, Number(app.l2_spec_ptr(state)), 52);
+  assert(specWords[0] === 0x4C325350 && specWords[1] === 4 && specWords[2] === 2, 'scph1001 generic L2PipelineSpec invalid');
+  const uWords = new Uint32Array(app.memory.buffer, Number(app.mesh_uniforms_ptr(state)), 80);
+  assert((uWords[2] & 128) !== 0, 'scph1001 mesh must be pre-partitioned in pure Omega (MESH_UFLAG_PREPARTITIONED)');
   assert(wgsl.includes('ps1_vram_scanout') && wgsl.includes('ps1_hd_overlay_exec'), 'missing PS1 L2 WGSL entrypoints');
   assert(wgsl.includes('floor(bc0*u0'), 'PS1 L2 HD overlay missing pixel-center floor UV sampling');
   assert(Number(app.target_fps_x100(state)) === 6000, `expected idle target_fps_x100=6000, got ${app.target_fps_x100(state)}`);
+  // Verify pure-Omega Audio DSP resampler (44.1 -> 48 kHz) & Frame Pacer
+  app.audio_set_host_rate(state, 48000);
+  assert(Number(app.plan_frame_steps(state, 16.6667)) >= 1, 'plan_frame_steps failed');
 
   // 3. PS-X EXE Gouraud demo with OpenBIOS out of the box (no retail BIOS required!)
   const exe = makeGouraudPsxExe();
@@ -121,11 +132,13 @@ async function verifyScph1001(optionalChdPath) {
   for (let i = 0; i < 6; i++) {
     app.tick_dt_disc(state, tailPtr, 16.6, 0);
     maxCmds = Math.max(maxCmds, Number(app.l2_cmd_words(state)));
-    totalAudio += Number(app.audio_drain(state));
+    totalAudio += Number(app.audio_drain_f32(state, 2640));
   }
   assert(Number(app.l2_ready(state)) === 1, 'scph1001 l2_ready != 1');
+  assert(Number(app.l2_prepare_frame(state)) === 1, 'scph1001 l2_prepare_frame != 1');
+  assert(Number(app.gpu_screen_rgba_ptr(state)) > 0 && Number(app.gpu_screen_rgba_w(state)) >= 256, 'scph1001 pure-Omega VRAM RGBA scanout failed');
   assert(maxCmds > 0, 'scph1001 GP0 L2 command ring empty on Gouraud demo');
-  assert(totalAudio > 2000, `scph1001 audio frames too low: ${totalAudio}`);
+  assert(totalAudio > 2000, `scph1001 resampled f32 audio frames too low: ${totalAudio}`);
 
   // 4. Quick Save/Load, Rewind Ring, Universal ~ Fast-Forward (no F2 alias), Fast Boot toggle, MemCard (.mcr)
   assert(Number(app.save_state(state)) === 1, 'save_state failed');
@@ -182,19 +195,25 @@ async function verifyScph1001(optionalChdPath) {
 async function verifyNus001() {
   const html = fs.readFileSync(path.join(siteDir, 'nus001.html'), 'utf8');
   assert(html.includes('createNostalgiaWebBridge') && html.includes('pagehide'), 'nus001 missing shared nostalgia_web_bridge.js');
-  assert(html.includes(') | 9;') && html.includes('else if (effScale > 1 && hasHdFrame)'), 'nus001 missing WebGPU L2 hd_en|hd_only pflags or idle-frame jitter guard');
+  assert(html.includes('createGenericL2Runner') && !html.includes('if (kind === 2)'), 'nus001 must use generic data-driven L2 compute runner');
   const { app, state, sessionSize } = await instantiatePage('nus001.html');
   const guiCount = Number(app.gui_count(state));
   assert(guiCount > 0, 'nus001 gui_count must be > 0');
   assert(Number(app.l2_kind(state)) === 2, 'nus001 l2_kind != 2');
+  const specWords = new Uint32Array(app.memory.buffer, Number(app.l2_spec_ptr(state)), 52);
+  assert(specWords[0] === 0x4C325350 && specWords[1] === 7 && specWords[2] === 2, 'nus001 generic L2PipelineSpec invalid');
+  const uWords = new Uint32Array(app.memory.buffer, Number(app.mesh_uniforms_ptr(state)), 80);
+  assert((uWords[2] & 128) !== 0, 'nus001 mesh must be pre-partitioned in pure Omega');
   const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr(state)), Number(app.l2_wgsl_len(state))));
   assert(wgsl.includes('n64_rdp_silicon_exec') && wgsl.includes('n64_vi_scanout'), 'missing N64 L2 WGSL entrypoints');
   app.set_l2_active(state, 1);
+  app.audio_set_host_rate(state, 48000);
   const N = 30;
   const t0 = performance.now();
   for (let i = 0; i < N; i++) app.tick_dt(state, 16.6, 0);
   const elapsed = performance.now() - t0;
   assert(Number(app.l2_ready(state)) === 1, 'nus001 l2_ready != 1');
+  assert(Number(app.l2_prepare_frame(state)) === 1, 'nus001 l2_prepare_frame != 1');
   assert(Number(app.audio_sample_rate(state)) === 44100, 'nus001 audio_sample_rate != 44100');
   assert(Number(app.save_ram_len(state)) === 131072, 'nus001 save_ram_len != 131072');
   assert(Number(app.quick_load(state)) === 0, 'nus001 quick_load before save must return 0');
@@ -226,13 +245,18 @@ async function verifySimple(filename) {
   const { html, app, state, pixelsPtr, sessionSize } = await instantiatePage(filename);
   assert(html.includes("registerProcessor('nostalgia-audio'"), `${filename}: missing AudioWorkletProcessor`);
   assert(html.includes("e.code === 'Backquote'"), `${filename}: missing universal ~ fast-forward`);
+  assert(!html.includes('partitionMeshIndices'), `${filename}: stale JS partitionMeshIndices`);
   const guiCount = Number(app.gui_count(state));
   assert(guiCount > 0, `${filename} gui_count must be > 0`);
+  assert(typeof app.plan_frame_steps === 'function', `${filename}: missing pure-Omega plan_frame_steps`);
+  const uWords = new Uint32Array(app.memory.buffer, Number(app.mesh_uniforms_ptr(state)), 80);
+  assert((uWords[2] & 128) !== 0, `${filename}: mesh not pre-partitioned in pure Omega`);
   app.key(state, 192, 0);
   app.paint(state, pixelsPtr);
+  assert(Number(app.plan_frame_steps(state, 16.6)) === 6, `${filename}: ~ fast-forward must plan 6 steps`);
   app.key_up(state, 192);
   for (let i = 0; i < 4; i++) app.tick_dt(state, 16.6, 0);
-  console.log(`[PASS] site/${filename}: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} audioWorklet+~=OK`);
+  console.log(`[PASS] site/${filename}: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} prepart+pacer+~=OK`);
 }
 
 const chdArg = process.argv[2] || '';
