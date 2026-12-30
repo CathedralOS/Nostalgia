@@ -68,10 +68,10 @@ R6 must be zero. The following R7 selectors operate on one outstanding request.
 | Selector | Behavior |
 | --- | --- |
 | 3 | Initialize the request server, clearing the request ID, status and drive-ready flag. |
-| 0 | Submit drive initialization (R4 = 24), GETTOC2 (19), PIOREAD (16), DMAREAD (17), GETSCD (34), REQ_STAT (36), DMAREAD_STREAM_EX (38), PIOREAD_STREAM_EX (39) or GET_VERS (40). Return a positive request ID in R0, or zero while busy. |
-| 2 | Run the server. Disc commands need caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag. GETTOC2, PIOREAD, DMAREAD, GETSCD, REQ_STAT and GET_VERS report completion only after writing guest RAM. |
+| 0 | Submit drive initialization (R4 = 24), PAUSE (22), GETTOC2 (19), PIOREAD (16), DMAREAD (17), GETSCD (34), REQ_STAT (36), DMAREAD_STREAM_EX (38), PIOREAD_STREAM_EX (39) or GET_VERS (40). Return a positive request ID in R0, or zero while busy. |
+| 2 | Run the server. Disc commands need caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag and resets the drive to standby. PAUSE requires a ready drive, takes no parameters and completes without moving the data position or transferring bytes. GETTOC2, PIOREAD, DMAREAD, GETSCD, REQ_STAT and GET_VERS report completion only after writing guest RAM. |
 | 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1), complete (2) or streaming (3). A matching completion is consumed once. |
-| 4 | With a mounted table and data sector, write the modeled drive state (standby 2 or busy 0) and media type (GD-ROM 0x80 or CD-ROM XA 0x20) at R4. Return zero in R0. Available before server initialization. |
+| 4 | With a mounted table and data sector, write the modeled drive state (standby 2, paused 1 or busy 0) and media type (GD-ROM 0x80 or CD-ROM XA 0x20) at R4. Return zero in R0. Available before server initialization. |
 | 5 | Acknowledge the G1 DMA end interrupt. If R4 is nonzero, run that guest callback with R5 as its argument. |
 | 6 | Transfer part of DMA stream R4 using R5's two-word descriptor (physical destination, byte count). |
 | 7 | Query active DMA stream R4 and write its remaining byte count at R5. |
