@@ -1,5 +1,9 @@
 # Xbox disc media
 
+## Original Xbox hard disk
+
+[QCOW2](qcow2.omg) maps sectors in an immutable [version 3 image](https://www.qemu.org/docs/master/interop/qcow2.html#cluster-mapping). The active L1 table supplies standard L2 descriptors. Unallocated and zero clusters read as zeros. The parser validates the header and 28-bit LBA capacity at attachment, then checks each referenced table and data cluster on demand. It rejects backing chains, encryption and incompatible features. Compressed clusters are unsupported. The [board](../../consoles/xbox/README.md#ide-storage) owns the guest write journal.
+
 ## Xbox 360
 
 The existing disc probe accepts a full XGD2 or XGD3 image or an extracted

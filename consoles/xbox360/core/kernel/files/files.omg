@@ -1,0 +1,258 @@
+// Xenon stops before an external read. The probe services the request
+// against its mounted image and calls complete before resuming execution.
+use {omega}/language/core/collections/slice.omg;
+use {silicon_ppc64}/registers.omg;
+use core/memory.omg;
+use core/kernel/physical.omg;
+use core/kernel/files/path.omg;
+
+public const NOT_FOUND: u32 = 0xC0000034;
+public const IO_ERROR: u32 = 0xC0000185;
+const FAULT: u32 = 0xC0000005;
+const BAD_HANDLE: u32 = 0xC0000008;
+const INVALID: u32 = 0xC000000D;
+const END_OF_FILE: u32 = 0xC0000011;
+const DENIED: u32 = 0xC0000022;
+public domain u64::Slot requires self < 8;
+
+public data File [copy] {
+    handle: u32;
+    start: u64;
+    size: u32;
+    position: u32;
+}
+
+public data Table [copy] {
+    bytes: u64;
+    partition: u32;
+    sequence: u32;
+    slots: [File; 8];
+}
+
+public data Request [copy] {
+    status: u32;
+    slot: u64;
+    open: bool8;
+    destination: u64;
+    notify: bool8;
+    iosb: u64;
+    start: u64;
+    count: u64;
+    position: u64;
+}
+
+public machine valid(
+    files: @Table,
+    mapped: bool8,
+    index: u64
+) -> bool8
+    terminates by 8u64 -| index
+    reaches none {
+    let file: File = match index < 8 {
+        true -> files.slots[index],
+        false -> File { .. }
+    };
+    let serial: u32 = (file.handle >> 3u32) & 0xFFFFFFu32;
+    let ok: bool8 = match {
+        files.bytes == 0 && (files.sequence != 0 || files.partition != 0) -> false,
+        files.bytes != 0 && (!mapped || files.bytes < (files.partition as u64) +% 67584) -> false,
+        files.sequence > 0xFFFFFF -> false,
+        file.handle == 0 -> file.start == 0 && file.position == 0 && file.size == 0,
+        serial == 0 || serial > files.sequence || (file.handle & 0xF8000007u32) != (0x20000000u32 | ((index & 7u64) as u32)) -> false,
+        _ -> file.position <= file.size && file.start >= (files.partition as u64) && file.start <= files.bytes && (file.size as u64) <= files.bytes - file.start
+    };
+    transition {
+        !ok -> false,
+        index >= 7 -> true,
+        _ -> valid(files, mapped, index + 1)
+    }
+}
+
+machine free(
+    files: @Table,
+    index: u64
+) -> u64
+    terminates by 8u64 -| index
+    reaches none {
+    transition {
+        index >= 8 || files.slots[index].handle == 0 -> index,
+        _ -> free(files, index + 1)
+    }
+}
+
+public machine close(
+    files: @mutable Table,
+    handle: u32
+) -> u32
+    reaches none {
+    let index: u64 = (handle & 7u32) as u64;
+    match handle != 0 && index in Slot && files.slots[index].handle == handle {
+        true -> {
+            files.slots[index] = File { .. };
+            0
+        },
+        false -> BAD_HANDLE
+    }
+}
+
+machine open_file(
+    request: @mutable Request,
+    files: @Table,
+    heap: @|physical|::Heap,
+    ram: @[u8],
+    cpu: @|registers|::Cpu,
+    create: bool8
+) -> u32
+    reaches none {
+    let output: u64 = |memory|::pointer(heap, cpu.gpr[3] & 0xFFFFFFFFu64, 4, true);
+    let attrs: u64 = |memory|::pointer(heap, cpu.gpr[5] & 0xFFFFFFFFu64, 12, false);
+    let root: u32 = |memory|::word(ram, attrs);
+    let descriptor: u64 = |memory|::pointer(heap, |memory|::word(ram, attrs +% 4) as u64, 8, false);
+    let lengths: u32 = |memory|::word(ram, descriptor);
+    let size: u64 = (lengths >> 16u32) as u64;
+    let name: u64 = |memory|::pointer(heap, |memory|::word(ram, descriptor +% 4) as u64, size, false);
+    let index: u64 = free(files, 0);
+    match {
+        !|memory|::fits(ram.length, output, 4) || !|memory|::fits(ram.length, attrs, 12) || !|memory|::fits(ram.length, descriptor, 8) -> FAULT,
+        request.notify && request.iosb < output +% 4 && output < request.iosb +% 8 -> INVALID,
+        (cpu.gpr[4] & 0x500D0116u64) != 0 || (create && cpu.gpr[10] != 1) -> DENIED,
+        root != 0 && root != 0xFFFFFFFD -> BAD_HANDLE,
+        size < 7 || size > 255 || size >((lengths & 65535u32) as u64) -> INVALID,
+        name > ram.length || size > ram.length - name -> FAULT,
+        !|path|::valid(@ram[name..name + size]) -> 0xC0000033,
+        files.bytes == 0 -> NOT_FOUND,
+        index >= 8 || files.sequence >= 0xFFFFFF -> 0xC000011F,
+        _ -> {
+            request.open = true;
+            request.slot = index;
+            request.destination = output;
+            request.start = name +% 6;
+            request.count = size -| 6;
+            0
+        }
+    }
+}
+
+machine read_file(
+    request: @mutable Request,
+    files: @Table,
+    heap: @|physical|::Heap,
+    ram: @[u8],
+    cpu: @|registers|::Cpu
+) -> u32
+    reaches none {
+    let handle: u32 = (cpu.gpr[3] & 0xFFFFFFFFu64) as u32;
+    let index: u64 = (handle & 7u32) as u64;
+    let file: File = match index in Slot {
+        true -> files.slots[index],
+        false -> File { .. }
+    };
+    let length: u64 = cpu.gpr[9] & 0xFFFFFFFFu64;
+    let pointer: u64 = cpu.gpr[10] & 0xFFFFFFFFu64;
+    let at: u64 = |memory|::pointer(heap, pointer, 8, false);
+    let explicit_offset: u64 = ((|memory|::word(ram, at) as u64) <<% 32u64) | (|memory|::word(ram, at +% 4) as u64);
+    let position: u64 = match pointer == 0 || explicit_offset == 0xFFFFFFFFFFFFFFFEu64 {
+        true -> file.position as u64,
+        false -> explicit_offset
+    };
+    let available: u64 = (file.size as u64) -| position;
+    let count: u64 = match length < available {
+        true -> length,
+        false -> available
+    };
+    let output: u64 = |memory|::pointer(heap, cpu.gpr[8] & 0xFFFFFFFFu64, count, true);
+    match {
+        handle == 0 || file.handle != handle -> BAD_HANDLE,
+        cpu.gpr[4] != 0 || cpu.gpr[5] != 0 || cpu.gpr[6] != 0 -> 0xC0000002,
+        length > 0x400000 -> INVALID,
+        pointer != 0 && !|memory|::fits(ram.length, at, 8) -> FAULT,
+        length == 0 -> 0,
+        count == 0 -> END_OF_FILE,
+        !|memory|::fits(ram.length, output, count) -> FAULT,
+        request.notify && request.iosb < output +% count && output < request.iosb +% 8 -> INVALID,
+        _ -> {
+            request.slot = index;
+            request.destination = output;
+            request.start = file.start +% position;
+            request.position = position +% count;
+            request.count = count;
+            0
+        }
+    }
+}
+
+public machine prepare(
+    files: @Table,
+    heap: @|physical|::Heap,
+    ram: @[u8],
+    cpu: @|registers|::Cpu,
+    ordinal: u32
+) -> Request
+    reaches none {
+    let raw: u64 = match ordinal == 0xF0 {
+        true -> cpu.gpr[7],
+        false -> cpu.gpr[6]
+    };
+    let io: u64 = |memory|::pointer(heap, raw & 0xFFFFFFFFu64, 8, true);
+    mutable request: Request = Request {
+        iosb: io,
+        notify: raw != 0 && |memory|::fits(ram.length, io, 8),
+        ..
+    };
+    let status: u32 = match {
+        raw != 0 && !request.notify -> FAULT,
+        ordinal == 0xF0 -> read_file(@mutable request, files, heap, ram, cpu),
+        ordinal == 0xDF || ordinal == 0xD2 -> open_file(@mutable request, files, heap, ram, cpu, ordinal == 0xD2),
+        _ -> INVALID
+    };
+    request.status = status;
+    request
+}
+
+public machine complete(
+    files: @mutable Table,
+    ram: @mutable [u8],
+    request: @Request,
+    status: u32,
+    start: u64,
+    size: u64,
+    data: @[u8]
+) -> u32
+    reaches none {
+    let index: u64 = request.slot;
+    mutable transferred: u32 = 0;
+    let result: u32 = match {
+        request.status != 0 -> request.status,
+        status != 0 || request.count == 0 -> status,
+        index >= 8 -> INVALID,
+        request.open ->
+            match {
+                size > 0xFFFFFFFF -> IO_ERROR,
+                start < (files.partition as u64) || start > files.bytes || size > files.bytes - start || files.slots[index].handle != 0 -> IO_ERROR,
+                _ -> {
+                    files.sequence = files.sequence +% 1;
+                    let handle: u32 = 0x20000000u32 | (files.sequence <<% 3u32) | (index as u32);
+                    files.slots[index] = File { handle: handle, start: start, size: size as u32, .. };
+                    |memory|::put(ram, request.destination, handle);
+                    transferred = 1;
+                    0
+                }
+            },
+        request.position > 0xFFFFFFFF -> IO_ERROR,
+        request.count > 0x400000 -> IO_ERROR,
+        !|slice|::copy_bytes_range(data, ram, 0, request.destination, request.count) -> IO_ERROR,
+        _ -> {
+            files.slots[index].position = request.position as u32;
+            transferred = request.count as u32;
+            0
+        }
+    };
+    match request.notify {
+        true -> {
+            |memory|::put(ram, request.iosb, result);
+            |memory|::put(ram, request.iosb +% 4, transferred);
+        },
+        false -> {}
+    };
+    result
+}

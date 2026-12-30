@@ -28,6 +28,7 @@ def cache_directory(options):
 def execute(options, mode, workers):
     command = [options.executable, mode, options.count, options.fields, workers,
                options.warmup, options.offset, options.tape, options.image]
+    extra = ["--share-prefix"] if options.share_prefix and mode not in ("full", "profile") else []
     if mode in ("tier2", "verify2", "compare2"):
         with tempfile.TemporaryDirectory(prefix="snes-pack-") as folder:
             command.extend([options.omega.resolve(strict=True), Path(folder).resolve()])
@@ -35,9 +36,9 @@ def execute(options, mode, workers):
                 command.append(options.rounds)
             if options.pack_cache:
                 command.extend(["--pack-cache", options.pack_cache])
-            output = subprocess.check_output(list(map(str, command)), text=True)
+            output = subprocess.check_output(list(map(str, command + extra)), text=True)
     else:
-        output = subprocess.check_output(list(map(str, command)), text=True)
+        output = subprocess.check_output(list(map(str, command + extra)), text=True)
     return output
 
 
@@ -66,7 +67,8 @@ def measurements(options, modes, thread_counts):
                 trial, position = divmod(index, len(modes))
                 mode = modes[-1 - position] if trial % 2 else modes[position]
                 row = parse(options, mode, workers, line)
-                if bool(row["tier2_slots"]) != (mode in ("single", "tier2")) or (mode == "compact" and row["tier1_ops"]):
+                engine = mode.removeprefix("base-")
+                if bool(row["tier2_slots"]) != (engine in ("single", "tier2")) or (engine == "compact" and row["tier1_ops"]):
                     raise RuntimeError(f"Unexpected mode in {line}")
                 yield trial, mode, workers, row
     else:
@@ -106,6 +108,8 @@ def main():
     parser.add_argument("--fields", type=int, default=1)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--share-prefix", action="store_true",
+                        help="share the input-independent part of the first field across compact branches")
     parser.add_argument("--profile", action="store_true",
                         help="also measure a separate serial breakdown of compact execution")
     parser.add_argument("--parallel-only", action="store_true", help="time only the requested thread count")
@@ -127,6 +131,9 @@ def main():
         options.pack_cache = cache_directory(options)
 
     checked = run(options, "verify", options.threads)
+    if options.share_prefix:
+        print(f"Shared {checked['prefix_cycles']} master clocks per branch,"
+              f" verification setup {1000 * checked['prefix_ticks'] / checked['hz']:.2f} ms", file=sys.stderr)
     if options.profile:
         profile_components(options, checked)
     if options.omega:
@@ -146,15 +153,21 @@ def main():
         if options.reuse_pack:
             modes.append("single")
         modes.append("tier2")
+    if options.share_prefix and options.reuse_pack:
+        modes = [case for mode in modes for case in ("base-" + mode, mode)]
     thread_counts = [options.threads] if options.parallel_only else [1, options.threads]
     cases = [(mode, workers) for workers in thread_counts for mode in modes]
     samples = {case: [] for case in cases}
     for trial, mode, workers, row in measurements(options, modes, thread_counts):
+        engine = mode.removeprefix("base-")
+        expected_prefix = 0 if mode.startswith("base-") or mode == "full" else checked.get("prefix_cycles")
+        if options.share_prefix and row["prefix_cycles"] != expected_prefix:
+            raise RuntimeError("The shared input boundary changed between runs")
         if mode == "tier1" and bool(row["tier1_ops"]) != bool(checked["tier1_ops"]):
             raise RuntimeError(f"Different lifting coverage for {mode} at {workers} threads")
-        if mode == "single" and row["tier2_links"]:
+        if engine == "single" and row["tier2_links"]:
             raise RuntimeError("Unexpected link in single-block control")
-        if mode in ("tier2", "single") and (not row["tier2_ops"] or not row["tier2_calls"] or not row["compile_ticks"]):
+        if engine in ("tier2", "single") and (not row["tier2_ops"] or not row["tier2_calls"] or not row["compile_ticks"]):
             raise RuntimeError("Tier 2 was not exercised")
         for key in ("best_ticket", "buttons", "score", "lowest", "digest"):
             if row[key] != checked[key]:
@@ -167,11 +180,20 @@ def main():
         trials = [row["completed"] * row["hz"] / row["ticks"] for row in rows]
         rate = median(trials)
         rates[case] = rate
+        if options.share_prefix and rows[0]["prefix_cycles"]:
+            amortized = median(row["completed"] * row["hz"] / (row["ticks"] + row["prefix_ticks"])
+                               for row in rows)
+            print(f"{case} including one prefix setup per batch {amortized:.1f} candidates/s,"
+                  f" {amortized * options.fields:.1f} fields/s", file=sys.stderr)
         probe = median(row["probe_ticks"] / row["ticks"] for row in rows)
         print(f"{case} median {rate:.1f} candidates/s, {rate * options.fields:.1f} fields/s,"
               f" probe/batch {probe:.2%}, range {min(trials) * options.fields:.1f}"
               f"-{max(trials) * options.fields:.1f} fields/s", file=sys.stderr)
     for workers in thread_counts:
+        if options.share_prefix and options.reuse_pack:
+            for engine in ("compact", "tier1", "single", "tier2"):
+                speedup = rates[engine, workers] / rates["base-" + engine, workers]
+                print(f"Workers {workers}, {engine} shared / baseline {speedup:.3f}x", file=sys.stderr)
         for mode in ("tier1", "tier2") if options.omega else ("tier1",):
             speedup = rates[mode, workers] / rates["compact", workers]
             print(f"Workers {workers}, {mode} / compact {speedup:.3f}x", file=sys.stderr)

@@ -1,4 +1,4 @@
-// Load only the named ROM pair. The x86 interpreter runs with isolated
+// Load the named ROM pair, optional EEPROM and optional read-only HDD. The interpreter runs with isolated
 // zeroed RAM and stops at its first external event or budget exhaustion.
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/process_authority.omg as proc;
@@ -14,6 +14,9 @@ use {nostalgia_host_probe_io}/streams.omg;
 use probe.omg;
 use diagnostics.omg as diag;
 use input.omg;
+use {nostalgia_media_xbox}/qcow2.omg;
+use {nostalgia_console_xbox}/core/ide/ide.omg;
+use {nostalgia_console_xbox}/core/ide/journal.omg;
 
 public machine flag(
     text: @[u8]
@@ -64,7 +67,19 @@ public machine run(
     mutable a: [u8; 4096];
     mutable b: [u8; 4096];
     mutable extra: [u8; 1];
-    let end: bool8 = |args|::ProcessArgumentReader::read_argument(5u64, @mutable extra[..]) in |args|::ArgumentRead::End;
+    mutable serial_path: [u8; 4096];
+    let serial_length: u64 = match |args|::ProcessArgumentReader::read_argument(5u64, @mutable serial_path[..]) {
+        |args|::ArgumentRead::End -> 0u64,
+        |args|::ArgumentRead::Ok { length } if length > 0u64 -> length,
+        _ -> 4097u64
+    };
+    mutable disk_path: [u8; 4096];
+    let disk_length: u64 = match |args|::ProcessArgumentReader::read_argument(6u64, @mutable disk_path[..]) {
+        |args|::ArgumentRead::End -> 0u64,
+        |args|::ArgumentRead::Ok { length } if length > 0u64 -> length,
+        _ -> 4097u64
+    };
+    let end: bool8 = |args|::ProcessArgumentReader::read_argument(7u64, @mutable extra[..]) in |args|::ArgumentRead::End;
     let x: u64 = match |args|::ProcessArgumentReader::read_argument(2u64, @mutable a[..]) {
         |args|::ArgumentRead::Ok { length } -> length,
         _ -> 0u64
@@ -73,8 +88,8 @@ public machine run(
         |args|::ArgumentRead::Ok { length } -> length,
         _ -> 0u64
     };
-    transition end && profile.steps > 0u64 && x > 0u64 && x <= a.length && y > 0u64 && y <= b.length {
-        true -> blocks? load(@a[..x], @b[..y], profile),
+    transition end && disk_length <= disk_path.length && serial_length <= serial_path.length && profile.steps > 0u64 && x > 0u64 && x <= a.length && y > 0u64 && y <= b.length {
+        true -> blocks? load(@a[..x], @b[..y], @serial_path[..serial_length], @disk_path[..disk_length], profile),
         false -> |probe|::USAGE
     }
 }
@@ -82,6 +97,8 @@ public machine run(
 machine load(
     flash_path: @[u8],
     boot_path: @[u8],
+    serial_path: @[u8],
+    disk_path: @[u8],
     profile: Profile
 ) -> i32
     blocks?
@@ -89,9 +106,19 @@ machine load(
     reaches |fs|::FilesystemMetadataQuery + |vm|::OsPageMemory + |proc|::StandardOutput + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation {
     mutable boot: [u8; 512];
     let overlay: |input|::Input = blocks? |input|::read(boot_path, @mutable boot[..], |input|::Kind::Boot);
-    let exit_code: i32 = match overlay.code != |probe|::OK {
-        true -> overlay.code,
-        false -> {
+    mutable serial: [u8; 256];
+    let attached: bool8 = serial_path.length != 0u64;
+    let serial_code: i32 = match attached && overlay.code == |probe|::OK {
+        true -> {
+            let data: |input|::Input = blocks? |input|::read(serial_path, @mutable serial[..], |input|::Kind::Eeprom);
+            data.code
+        },
+        false -> |probe|::OK
+    };
+    let exit_code: i32 = match {
+        overlay.code != |probe|::OK -> overlay.code,
+        serial_code != |probe|::OK -> serial_code,
+        _ -> {
             let result: i32 = match |pages|::allocate_zeroed::<u8>(1048576u64) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> |probe|::MEMORY,
                 |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
@@ -99,7 +126,7 @@ machine load(
                     let flash: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable memory);
                     let image: |input|::Input = blocks? |input|::read(flash_path, flash, |input|::Kind::Flash);
                     let code: i32 = match image.code == |probe|::OK && image.size <= flash.length {
-                        true -> trace(@flash[..image.size], @boot[..], profile),
+                        true -> blocks? with_disk(@flash[..image.size], @boot[..], @serial, attached, disk_path, profile),
                         false -> image.code
                     };
                     |pages|::release_plain::<u8>(move memory);
@@ -112,13 +139,82 @@ machine load(
     exit_code
 }
 
+machine with_disk(
+    flash: @[u8],
+    boot: @[u8],
+    serial: @[u8; 256],
+    attached: bool8,
+    path: @[u8],
+    profile: Profile
+) -> i32
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemMetadataQuery + |vm|::OsPageMemory + |proc|::StandardOutput + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation {
+    mutable empty: [u8; 1];
+    let result: i32 = match path.length == 0u64 {
+        true -> trace(flash, boot, serial, attached, "", profile),
+        false -> {
+            let info: |input|::Input = blocks? |input|::read(path, @mutable empty[..0], |input|::Kind::Disk);
+            match info.code == |probe|::OK {
+                false -> info.code,
+                true -> match |pages|::allocate_zeroed::<u8>(info.size) {
+                    |pages|::ZeroedAllocation::<u8>::Failed -> |probe|::MEMORY,
+                    |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                        mutable memory: |pages|::PageBuffer<u8> = move storage;
+                        let disk: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable memory);
+                        let image: |input|::Input = blocks? |input|::read(path, disk, |input|::Kind::Disk);
+                        let code: i32 = match {
+                            image.code != |probe|::OK -> image.code,
+                            |qcow2|::capacity(@disk[..]) == 0u32 -> |probe|::DISK,
+                            _ -> trace(flash, boot, serial, attached, @disk[..], profile)
+                        };
+                        |pages|::release_plain::<u8>(move memory);
+                        code
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
 machine trace(
     flash: @[u8],
     boot: @[u8],
+    serial: @[u8; 256],
+    attached: bool8,
+    disk: @[u8],
+    profile: Profile
+) -> i32
+    reaches |vm|::OsPageMemory + |proc|::StandardOutput {
+    let capacity: u64 = match disk.length > 0u64 { true -> 32768u64 * |journal|::ENTRY, false -> 1u64 };
+    let result: i32 = match |pages|::allocate_zeroed::<u8>(capacity) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> |probe|::MEMORY,
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable memory: |pages|::PageBuffer<u8> = move storage;
+            let log: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable memory);
+            let code: i32 = execute(flash, boot, serial, attached, disk, log, profile);
+            |pages|::release_plain::<u8>(move memory);
+            code
+        }
+    };
+    result
+}
+
+machine execute(
+    flash: @[u8],
+    boot: @[u8],
+    serial: @[u8; 256],
+    attached: bool8,
+    disk: @[u8],
+    log: @mutable [u8],
     profile: Profile
 ) -> i32
     reaches |vm|::OsPageMemory + |proc|::StandardOutput {
     mutable xbox: |board|::Console = |board|::create();
+    xbox.ide = |ide|::create(|qcow2|::capacity(disk));
+    xbox.smbus.eeprom = $serial;
+    xbox.smbus.eeprom_present = attached;
     xbox.config.debug_ram = profile.expanded;
     xbox.config.probe_upper_bank = profile.capture && !profile.expanded;
     let size: u64 = |pci|::installed(@xbox.config);
@@ -129,7 +225,7 @@ machine trace(
             xbox.master.startup.enabled = profile.capture;
             xbox.smbus.capture_aux = profile.capture;
             let ram: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable memory);
-            let stop: |cpu|::Exit = |board|::run_with_rom(@mutable xbox, ram, flash, boot, profile.steps);
+            let stop: |cpu|::Exit = |board|::run_with_disk(@mutable xbox, ram, flash, boot, disk, log, profile.steps);
             let linear: u64 = |diag|::location(@xbox.state).linear;
             let kernel: |diag|::KernelImage = |diag|::kernel_image(@ram[..], linear);
             |pages|::release_plain::<u8>(move memory);
@@ -144,7 +240,7 @@ machine trace(
                     |streams|::write_dec_u64(value as u64);
                 },
                 |cpu|::Exit::BusFault { address } -> |diag|::bus_details(address, xbox.mmio_fault),
-                |cpu|::Exit::GeneralProtection -> {
+                |cpu|::Exit::GeneralProtection if !attached -> {
                     |console|::Console::write(" ecx=");
                     |streams|::write_dec_u64(xbox.state.cpu.gpr[1] & 0xFFFFFFFFu64);
                     |console|::Console::write(" eax=");
@@ -157,6 +253,29 @@ machine trace(
                     |streams|::write_dec_u64(opcode as u64);
                 },
                 _ -> {}
+            };
+            match xbox.ide.sectors != 0u32 {
+                true -> {
+                    |console|::Console::write(" ata_commands=");
+                    |streams|::write_dec_u64(xbox.ide.commands);
+                    |console|::Console::write(" ata_command=");
+                    |streams|::write_dec_u64(xbox.ide.command as u64);
+                    |console|::Console::write(" ata_select=");
+                    |streams|::write_dec_u64(xbox.ide.select as u64);
+                    |console|::Console::write(" ata_features=");
+                    |streams|::write_dec_u64(xbox.ide.features as u64);
+                    |console|::Console::write(" ata_count=");
+                    |streams|::write_dec_u64(xbox.ide.count as u64);
+                    |console|::Console::write(" hdd_mode=");
+                    |streams|::write_dec_u64(xbox.ide.disk_mode as u64);
+                    |console|::Console::write(" dvd_mode=");
+                    |streams|::write_dec_u64(xbox.ide.dvd_mode as u64);
+                    |console|::Console::write(" ata_reads=");
+                    |streams|::write_dec_u64(xbox.ide.reads);
+                    |console|::Console::write(" ata_writes=");
+                    |streams|::write_dec_u64(xbox.ide.writes);
+                },
+                false -> {}
             };
             |diag|::reset_details(@xbox.state);
             |console|::Console::write(" limit=");
@@ -192,6 +311,14 @@ machine trace(
                     |streams|::write_dec_u64(xbox.legacy.pit.reload);
                     |console|::Console::write(" pit_pulses=");
                     |streams|::write_dec_u64(xbox.legacy.pit.pulses);
+                    |console|::Console::write(" pm_control=");
+                    |streams|::write_dec_u64(xbox.pm.control as u64);
+                    |console|::Console::write(" pm_enable=");
+                    |streams|::write_dec_u64(xbox.pm.enable as u64);
+                    |console|::Console::write(" pm_gap_reads=");
+                    |streams|::write_dec_u64(xbox.pm.unassigned_reads);
+                    |console|::Console::write(" pm_gap_writes=");
+                    |streams|::write_dec_u64(xbox.pm.unassigned_writes);
                     |console|::Console::write(" absent_reads=");
                     |streams|::write_dec_u64(xbox.config.absent_reads);
                     |console|::Console::write(" absent_writes=");
@@ -224,10 +351,24 @@ machine trace(
                     |streams|::write_dec_u64(xbox.smbus.address as u64);
                     |console|::Console::write(" command=");
                     |streams|::write_dec_u64(xbox.smbus.command as u64);
-                    match xbox.smbus.command < 0x1Cu8 || xbox.smbus.command > 0x21u8 || (xbox.smbus.address >>% 1u8) != 0x10u8 {
+                    match attached {
+                        true -> {
+                            |console|::Console::write(" eeprom_reads=");
+                            |streams|::write_dec_u64(xbox.smbus.eeprom_reads);
+                        },
+                        false -> {}
+                    };
+                    match !attached && (xbox.smbus.command < 0x1Cu8 || xbox.smbus.command > 0x21u8 || (xbox.smbus.address >>% 1u8) != 0x10u8) {
                         true -> {
                             |console|::Console::write(" smbus_data=");
                             |streams|::write_dec_u64(xbox.smbus.payload as u64);
+                        },
+                        false -> {}
+                    };
+                    match xbox.smbus.led_override {
+                        true -> {
+                            |console|::Console::write(" led_sequence=");
+                            |streams|::write_dec_u64(xbox.smbus.led_sequence as u64);
                         },
                         false -> {}
                     };

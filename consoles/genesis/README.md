@@ -6,7 +6,7 @@ Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video por
 
 ## Run the checks
 
-Use a sibling Silicon checkout with `processors/z80` and MC68000 ABCD, SBCD, RESET and STOP support for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
+Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, `processors/z80` and MC68000 ABCD, SBCD, RESET and STOP support for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
 
 ~~~sh
 omega build --offline --compare-tests media/cartridges/build.omg
@@ -36,7 +36,7 @@ interrupt was accepted. The idle clocks count toward master time only.
 * `run` stops on the first unimplemented instruction, privilege violation, zero divisor, alignment error or failed bus transfer. It returns the CPU result and retains the in-progress board state. Earlier transfers in a failed instruction may already have side effects. Restore a checkpoint before retrying. A zero instruction count does no work.
 * The [bus](core/memory.omg) exposes backed ROM bytes in the first 4 MiB and mirrors 64 KiB of work RAM throughout 0xE00000–0xFFFFFF. ROM and work RAM words use the even byte as the high byte. For recognized cartridges up to 4 MiB, the [linear decoder](core/linear.omg) pads the image to the next power of two with `$FF`, mirrors it across the cartridge window and ignores ROM writes. The CPU, DMA and Z80 bank share this mapping. This follows [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L326-L358). A complete headerless image with plausible reset, HINT and VINT vectors uses the same linear mapping. Other raw slices retain exact bounds. Special mappers and [lock-on additions](https://www.plutiedev.com/lockon) need separate hardware.
 * The [Sega mapper](core/SRAM.md#rom-pages) switches seven 512 KiB banks in that window on cartridges up to 8 MiB. Each board keeps its own page selections.
-* [Backup SRAM](core/SRAM.md) supports odd-lane `RA F8 20` declarations and register zero at `$A130F1` for ROM and SRAM selection and write protection. Each `power` initializes a blank device when supported. `sram_size`, `import_sram` and `export_sram` let the caller provide or retrieve a packed save payload. `reset` retains its contents.
+* [Cartridge saves](core/SRAM.md) support odd-lane SRAM, register zero at `$A130F1`, selected parallel EEPROM ranges and [two-wire EEPROM boards](core/SRAM.md#two-wire-eeprom). Each `power` initializes a blank device when supported. `sram_size`, `import_sram` and `export_sram` let the caller provide or retrieve a packed save payload. `reset` retains its contents.
 * The [cartridge memory mode](PROVENANCE.md#cartridge-memory-mode) port at `$A11000` accepts a word with bit 8 clear or an even-byte write with bit 0 clear. This selects the existing ROM mapping independently of Z80 ownership. Development DRAM mode, reads and odd-byte accesses remain unsupported.
 * The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. The [serial registers](core/SERIAL.md) support disconnected operation. Active transmission, six-button phases and electrical settling are unmodeled.
 * A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent checkpoint codec and whole-session replay remain open.
@@ -87,7 +87,7 @@ build/genesis_raster/omega-program
 
 ## Integrated PSG
 
-The MC68000 writes to `$C00011`, `$C00013`, `$C00015` or `$C00017` by byte, or to the corresponding even address by word using its low byte. Reads and even-byte writes stop. The port works independently of the Z80 bus grant.
+The MC68000 writes to `$C00011`, `$C00013`, `$C00015` or `$C00017` by byte, or to the corresponding even address by word using its low byte. The same [mirrors](core/video/VDP.md) apply to banked Z80 writes. Even-byte writes complete without changing the PSG. Reads still stop on the MC68000. The port works independently of the Z80 bus grant. See Genesis Plus GX for [MC68000 lanes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L1449-L1459) and [Z80 lanes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/membnk.c#L276-L302).
 
 [The PSG](core/audio/psg.omg) advances with the board. Call `psg_sample(@g)` for the instantaneous unsigned sum of three tone channels and one noise channel, from 0 through 32,764. The stereo mixer uses a bipolar signal for each channel after its first volume write. The half-wave polarity, register latch, counters, noise state and fractional clocks survive checkpoint copies. A CPU-only reset advances the PSG through the reset cycles and preserves the registers.
 

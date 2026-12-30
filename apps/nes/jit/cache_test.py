@@ -22,22 +22,31 @@ def main():
         args.image = test_image(directory)
         expected = run(args, 3, True, directory)[:2]
 
-        def check(hit):
+        def check(hit, profile=None):
             args.expect_hit = hit
+            args.expect_profile = hit if profile is None else profile
             if run(args, 2, True, directory)[:2] != expected:
                 raise SystemExit("Cached execution diverged")
 
         check(False)
         check(True)
-        entry, = args.cache.iterdir()
+        entry, = (p for p in args.cache.iterdir() if not p.suffix)
+        records, = args.cache.glob("*.profile")
+        records.write_bytes(b"truncated")
+        check(True, False)
+        check(True)
+        # A restored profile should be enough to start with zero warmup.
+        args.warm, args.frames = 0, 40
+        check(True)
+        args.warm, args.frames = 10, 30
         image = bytearray(entry.read_bytes())
         image[-1] ^= 1
         entry.write_bytes(image)
-        check(False)
+        check(False, True)
         check(True)
-        other, = [p for p in args.cache.iterdir() if p != entry]
+        other, = [p for p in args.cache.iterdir() if p != entry and not p.suffix]
         other.write_bytes(b"partial")
-        check(False)
+        check(False, True)
         check(True)
         # Change a lifted immediate while keeping the ROM path fixed.
         rom = args.image.read_bytes()
@@ -48,7 +57,17 @@ def main():
         expected = run(args, 3, True, directory)[:2]
         check(False)
         check(True)
-        print("Cache reuse, damage, truncation and code invalidation checks passed.")
+        # Link two direct transfers with the same zero-page read/write
+        # layout. The second block consumes the first block's stored value.
+        code = bytes.fromhex("78 a9 18 8d 01 20 4c 0b 80 ea ea "
+                             "a5 42 69 01 85 42 4c 16 80 ea ea "
+                             "a5 42 49 55 85 42 4c 01 80")
+        args.image.write_bytes(rom[:16] + code + rom[16 + len(code):])
+        expected = run(args, 3, True, directory)[:2]
+        args.require_links = True
+        check(False)
+        check(True)
+        print("Profile, pack, corruption, zero-warmup and compiled link checks passed.")
 
 
 if __name__ == "__main__":

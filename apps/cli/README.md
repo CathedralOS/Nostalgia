@@ -30,11 +30,32 @@ nostalgia_cli run "melee-usa-1.02.iso" --console gc --frames 1 --cycles 90000000
 nostalgia_cli run "melee-usa-1.02.iso" --console gc --frames 1 --cycles 90000000 --mash 50 --diag --capture menu.ppm
 ```
 
-`--cycles` sets the CPU budget per requested frame. A positive `--mash N` starts at VI rollover N and repeats Start, release, A, release for 12 rollovers each. Omitting the option or passing zero leaves the pad neutral.
+`--cycles` sets the CPU budget per requested frame. A positive `--mash N` starts at VI rollover N and repeats Start, release, A, release for 12 rollovers each. Omit the option to leave the pad neutral.
 
 Compare the captured images and frame hashes. Check `VI_Frames`, `GX_XFB`, `GX_Dropped` and the guest stack if the picture stops changing. A halt or incomplete budget returns a nonzero exit code and still allows a diagnostic capture. A guest spinning in its own error handler can consume the entire budget successfully.
 
-For Melee (GALE01, revision 2), the neutral run stays at the missing memory card prompt. The second run should reach the menu. Increase the second budget to 156000000 to check Classic character selection. Selecting a fighter requires analog stick input in the [GameCube workbench](../workbench/dol001/gc_emu.omg).
+For Melee (GALE01, revision 2), the neutral run stays at the missing memory card prompt. The second run should reach the menu. Increase the second budget to 156000000 to check Classic character selection. Use the timed inputs below or the [GameCube workbench](../workbench/dol001/gc_emu.omg) to move the cursor.
+
+### Timed controller input
+
+Use `--console gc --gc-pad FRAME:BUTTONS:X:Y,...` with `run` or `capture`. Each change replaces the full port 1 button and main stick state at that VI rollover. Frame zero means boot. The initial state is neutral unless `--mash` supplies a sequence up to the first change. The last change stays in effect through the end of the run, so include a release when simulating a tap.
+
+This example moves the stick right at rollover 60, centers it and presses A at 72, then releases A at 84.
+
+```text
+nostalgia_cli run "disc.iso" --console gc --frames 1 --cycles 30000000 --gc-pad 60:0:208:128,72:256:128:128,84:0:128:128 --diag --capture input.ppm
+```
+
+Supply up to 64 changes in one argument (2048 bytes maximum), in strictly increasing frame order. Use unsigned decimal numbers. Frame numbers fit in 32 bits. Both stick axes range from 0 to 255 with 128 at center. Larger values move right and up. The C stick stays centered.
+
+| Buttons | Decimal mask values |
+| --- | --- |
+| D-pad left, right, down, up | 1, 2, 4, 8 |
+| Z, R, L | 16, 32, 64 |
+| A, B, X, Y | 256, 512, 1024, 2048 |
+| Start | 4096 |
+
+Add the masks for simultaneous presses. R and L also fully depress the corresponding analog trigger.
 
 ## Checking GameCube startup
 

@@ -30,6 +30,21 @@ nostalgia_snes_search compare2 COUNT FIELDS THREADS WARMUP WRAM_OFFSET TAPE IMAG
 * `WARMUP` is the number of tape fields to consume before branching. Use `-` for neutral input. The prefix includes power markers and any audio clock selected on the first field. Zero warm-up starts at power-on without reading tape records. No candidate consumes the suffix.
 * Exit 2 indicates invalid arguments or tape loading, 3 indicates execution, image, worker or verification failure, and 4 indicates page allocation failure. Exit 5 indicates a pack preparation, loading or shutdown error. Discard measurements on any nonzero exit.
 
+## Share work before input
+
+For large searches from a single checkpoint, try `--share-prefix`. Append it last on the raw executable after any compiler, pack and cache arguments. It works with compact, Tier 1, Tier 2 and their verification modes. The full interpreter reference always starts at the original checkpoint. To compare both paths in the same process, use the benchmark with `--reuse-pack`.
+
+```powershell
+python apps/snes/search/benchmark.py $app $rom --threads 24 --skip-full --reuse-pack --omega $omega --share-prefix --parallel-only --count 4096 --fields 1
+python apps/snes/search/benchmark.py $app $rom --threads 24 --skip-full --reuse-pack --omega $omega --share-prefix --count 256 --fields 26
+```
+
+The [coordinator](prefix.omg) walks the first field with two connected neutral pads. While the strobe stays low, reads use bits already in the shift register. It excludes the step that raises either latch, changes the poll count or finishes the field. This also covers a short pulse that begins and ends within one step. A second walk reconstructs the state just before that step with the original polling history and remaining watchdog. The sound CPU catches up to that master clock and the PCM cursor stays at the previous field boundary. All workers restore this extra immutable checkpoint, apply their own buttons and finish the field. Subsequent fields run in full.
+
+An already high latch, an immediate observation or a noncompact board leaves the original checkpoint in use. No mid-field state is written to disk. `prefix_cycles` counts shared master clocks per ticket. `prefix_ticks / hz` measures one-time host preparation separately. Include that cost once when estimating total batch time. Only the first field is shared, so longer branches amortize less work per field.
+
+With both flags the CSV pairs each original `base-` mode with its shared counterpart and reverses all eight rows on alternate rounds. Both use the same pack and worker count. Without `--reuse-pack` each timed mode runs in its own process. `--profile` always measures the original compact workload.
+
 ## Where time goes
 
 Add `--profile` to the Python benchmark or run `profile COUNT FIELDS 1 WARMUP WRAM_OFFSET TAPE IMAGE` directly. The [diagnostic runner](costs.omg) replays each ticket with compact restore, checks its state and PCM evidence against the full serial interpreter and reports raw host ticks at `hz`. The benchmark checks the ordered digest and prints microseconds per field. Separate throughput runs use the ordinary field loop without timers.
@@ -167,3 +182,30 @@ A diagnostic run counted 115,962 refused data reads across 64 island branches of
 Both verification modes matched every serial ticket and the earlier ordered digests. Chaining avoided 38% and 34% of native calls. Native blocks retired 28.26% and 28.36% of lifted instructions and averaged 5.32 and 4.83 instructions per call. Single-worker chained throughput ranged from 635 to 823 fields/s while compact ranged from 357 to 736. The ranges overlap and parallel medians are close. Keep Tier 2 opt-in. F-Zero matched 16 eight-field branches and Star Fox matched eight two-field branches on fallback.
 
 With four workers and 64 × 26 island fields, the verification process prepared a new pack in 3.76 s. The comparison process reused it in 39.5 ms. Both chained passes retired 1,042,372 native instructions and reported digest `15686239271157402757`. This comparison measures startup separately from simulation throughput.
+
+### Shared first-field work
+
+On the same Windows x86-64 host with concurrent builds, the shared checkpoint saved 307,068 master clocks per Mario ticket. Three paired rounds with 24 workers gave these median one-field candidates per second. Each row compares the same engine from the original field boundary and from the shared branch point. The last column counts the one-time setup once per batch.
+
+| Image and batch | Engine | Original | Shared | Speedup | Shared including setup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mario, 4,096 | Compact | 4,897 | 17,418 | 3.56× | 17,176 |
+| Mario, 4,096 | Tier 1 | 5,322 | 19,208 | 3.61× | 18,915 |
+| Mario, 4,096 | Single-block Tier 2 | 5,243 | 17,347 | 3.31× | 17,107 |
+| Mario, 4,096 | Chained Tier 2 | 5,023 | 15,573 | 3.10× | 15,380 |
+| F-Zero, 2,048 | Compact | 4,519 | 25,565 | 5.66× | 23,746 |
+| F-Zero, 2,048 | Tier 1 | 4,554 | 22,318 | 4.90× | 20,919 |
+| F-Zero, 2,048 | Chained Tier 2 | 4,496 | 21,401 | 4.76× | 20,111 |
+
+F-Zero used the US image, mute city fleet tape, warm-up 1490 and WRAM byte 148. It shared 307,222 clocks. Both verification modes matched all tickets for both images. The shared Mario Tier 1 probe was 8.00% of batch time. F-Zero's compact probe reached 48.81%. The probe includes worker dispatch, so interpret it as a separate cost estimate on this busy host. The fastest engine depends on the workload.
+
+For 256 Mario branches of 26 fields each, the same three paired rounds produced these medians in fields/s. Both verification passes matched all 256 serial results and the original ordered digest.
+
+| Engine | Original, 1 worker | Shared, 1 worker | Original, 24 workers | Shared, 24 workers |
+| --- | ---: | ---: | ---: | ---: |
+| Compact | 314 | 440 | 8,267 | 10,439 |
+| Tier 1 | 515 | 389 | 9,732 | 9,550 |
+| Single-block Tier 2 | 538 | 520 | 10,904 | 11,862 |
+| Chained Tier 2 | 513 | 740 | 10,468 | 10,382 |
+
+The shared segment covers roughly 3.3% of the emulated time in a 26-field branch. The ranges overlap and the host remained saturated. The one-field target of 15,000 candidates/s was met. The longer targets of 2,000 fields/s on one worker and 25,000 aggregate remain open. Keep sharing opt-in and measure representative checkpoint workloads before selecting an engine.

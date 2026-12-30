@@ -30,8 +30,16 @@ class Program(Code):
     def store(self, register, offset, base=31):
         self.emit(d_form(36, register, base, offset))
 
+    def constant(self, register, value):
+        self.emit(d_form(15, register, 0, value >> 16), d_form(24, register, register, value & 65535))
+
     def expect(self, value=0):
-        self.emit(0x2C030000 | value, 0x41820008, 0)
+        if value >= 32768:
+            self.constant(12, value)
+            self.emit(0x7C036000)  # cmpw r3,r12
+        else:
+            self.emit(0x2C030000 | value)
+        self.emit(0x41820008, 0)
 
     def call(self, ordinal, *, check=True):
         index = len(self.bindings)
@@ -49,15 +57,15 @@ class Program(Code):
         self.set(7, 0)
         self.call(ordinal)
 
-    def allocate(self):
+    def allocate(self, size=4097):
         self.set(9, 0)
         self.store(9, 0)
-        self.set(9, 4097)
+        self.constant(9, size)
         self.store(9, 4)
         self.pages(0xCC, 0x3000, 4)
         self.load(14, 0)
         self.load(3, 4)
-        self.expect(8192)
+        self.expect((size + 4095) & ~4095)
         self.load(3, 0, 14)
         self.expect()
 
@@ -89,13 +97,14 @@ class Program(Code):
         self.set(31, 0, 3)
         self.load(14, 0)
 
-    def image(self, payload=b""):
+    def image(self, payload=b"", *, xam=()):
         code = words(*self.data)
         if len(code) > 0x400:
             raise ValueError("worker too long")
         return pack_guest(
             code.ljust(DATA - ENTRY, b"\0") + payload.ljust(512, b"\0"),
             imports=list(self.bindings.values()),
+            xam=xam,
         )
 
 

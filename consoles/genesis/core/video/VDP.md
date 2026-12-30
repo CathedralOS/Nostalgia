@@ -7,6 +7,12 @@ changes the low address and code bits immediately. A status read cancels
 the pending second word and keeps those changes. The high address latch
 survives a data transfer even when the 16-bit address wraps.
 
+The [decoder](vdp.omg) ignores A8–A15 and A19–A20. Port offsets repeat
+every 256 bytes within the `$C0`, `$C8`, `$D0` and `$D8` 64 KiB banks.
+The low byte still selects the port and lane. Data, control, counters
+and PSG writes share this mapping. See the [Genesis Plus GX bank map](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/genesis.c#L88-L96)
+and [port offsets](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L1434-L1470).
+
 The [bus](../memory.omg) performs one port transfer per byte access. Reads
 select the high byte at even addresses and the low byte at odd addresses.
 For instance, `BTST #3,$C00005` samples the blanking flag and cancels a
@@ -171,11 +177,19 @@ and [acknowledgment](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/
 
 Enable Mode 5 and DMA in register 1. With register 23 bit 7 clear, a write
 command with CD5 set targets VRAM, CRAM or VSRAM. The [transfer](transfer.omg)
-reads aligned words from mapped ROM or mirrored work RAM. Registers 21–23
+reads aligned words from the [DMA bus](../memory.omg). Registers 21–23
 give the 23-bit word address. Incrementing only registers 21–22 wraps the
 source within its 128 KiB bank. Length zero means 65,536 words. Each word
 uses the ordinary data path, including lane swaps, palette masks and stride.
 Unbacked sources and invalid targets stop before committing the failing word.
+
+DMA uses the cartridge mapping below `$400000`. External addresses
+from `$400000` to `$7FFFFF` still stop. From `$800000` up, the low
+16 bits normally select work RAM, even where a CPU read would access
+a VDP port. In `$A00000–$A0FFFF` a sound bus grant instead yields
+`$FFFF`. At `$A10000–$A1001F` the model uses the I/O byte on both lanes
+as a deterministic approximation of bus contention. See the
+[Genesis Plus GX internal DMA handlers](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L3047-L3118).
 
 A guest command arms the transfer. At the next nonempty instruction budget
 the VDP owns the bus before the CPU samples interrupt levels. Each
