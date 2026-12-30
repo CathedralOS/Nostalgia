@@ -36,7 +36,7 @@ lists to fit the host command line.
 
 The [probe](main.omg) runs the board with no expansion, both controllers released by default and a cartridge mapped from address zero. For a single report the optional decimal instruction limit is 1 to 10,000,000. The default is 100,000. The report gives the reset vector, retired instruction count, CPU-derived master ticks, stop PC, opcode, access address and reason. Reaching the budget can indicate an idle loop.
 
-Input files are limited to 16 MiB. Linear images must fit the 4 MiB cartridge window. [Sega banked images](../../consoles/genesis/core/SRAM.md#rom-pages) can contain up to 8 MiB. ZIP32 uses the [shared reader](../../media/cartridges/zip_reader.omg) and verifies the member CRC. Existing cartridge suffixes have priority. If no such member exists, a single .md, .gen or .bin member of at least 512 bytes is eligible. Selection alone does not establish a valid cartridge. Interleaved SMD, custom mappers and add-on systems remain unsupported. Firmware may execute without its required hardware.
+Input files are limited to 16 MiB. Linear images must fit the 4 MiB cartridge window. [Sega banked images](../../consoles/genesis/core/SRAM.md#rom-pages) can contain up to 8 MiB. [T-5740](../../consoles/genesis/core/SRAM.md#t-5740-cartridges) uses an 8 MiB image and SPI saves. ZIP32 uses the [shared reader](../../media/cartridges/zip_reader.omg) and verifies the member CRC. Existing cartridge suffixes have priority. If no such member exists, a single .md, .gen or .bin member of at least 512 bytes is eligible. Selection alone does not establish a valid cartridge. Interleaved SMD, unidentified mappers and add-on systems remain unsupported. Firmware may execute without its required hardware.
 
 The [Genesis loader](../../media/cartridges/genesis_header.omg) restores
 swapped byte lanes in the private image buffer when the system field
@@ -53,8 +53,8 @@ In single-image report mode exit 0 indicates an emulation report, including faul
 ## Offscreen frame capture
 
 Use `--frame <field> <image> <new.ppm> [instructions] [--tape <file>]`.
-Count fields from 1 through 6,000 after reset. Frame mode allows 1 through
-96,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
+Count fields from 1 through 18,000 after reset. Frame mode allows 1 through
+288,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
 driver](frame.omg) advances one native [raster](../../consoles/genesis/raster.omg)
 at a time. Earlier fields advance with no row buffer. The target must wrap
 and supply 224 visible rows (or 240 in PAL 30-row mode) at a uniform
@@ -113,7 +113,7 @@ release both in field 3. Store the bytes themselves without separators.
 Omitting the option leaves both controllers released throughout.
 
 The file must contain whole pairs through the target field. Extra complete
-pairs are allowed up to 6,000 fields (12,000 bytes) so the same replay can
+pairs are allowed up to 18,000 fields (36,000 bytes) so the same replay can
 be inspected at several points. Exit 10 indicates an unreadable, empty,
 incomplete or oversized tape and creates no output. Use identical cartridge
 bytes and tape when comparing runs.
