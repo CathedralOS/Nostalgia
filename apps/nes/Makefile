@@ -43,7 +43,7 @@ $(UI_DEPS):
 
 desktop: $(STUDIO)
 
-$(STUDIO): apps/nes/Makefile $(UI_DEPS) $(CORE_SOURCES) $(wildcard consoles/nes/lab/*.omg apps/nes/host/*.omg apps/nes/studio/*.omg apps/nes/sdl/*.omg)
+$(STUDIO): apps/nes/Makefile $(UI_DEPS) $(CORE_SOURCES) $(wildcard consoles/nes/lab/*.omg apps/nes/host/*.omg apps/nes/host/*/*.omg apps/nes/studio/*.omg apps/nes/studio/*/*.omg apps/nes/sdl/*.omg)
 	$(OMEGA) build --offline --build-dir build/studio apps/nes/studio/build.omg
 
 .PHONY: test-desktop app
@@ -68,7 +68,7 @@ SUITE ?= build/conformance
 MESEN ?= build/mesen
 REFERENCE ?= $(abspath $(MESEN)/Libretro/mesen_libretro.dylib)
 
-$(CHECKS): apps/nes/Makefile $(CORE_SOURCES) $(wildcard consoles/nes/lab/*.omg apps/nes/host/*.omg tests/nes/*.omg)
+$(CHECKS): apps/nes/Makefile $(CORE_SOURCES) $(wildcard consoles/nes/lab/*.omg apps/nes/host/*.omg apps/nes/host/*/*.omg tests/nes/*.omg)
 	$(OMEGA) build --offline --build-dir build/checks tests/nes/build.omg
 
 .PHONY: test-host diagnostics retail replay optical oracle check-kernel powerup inventory
