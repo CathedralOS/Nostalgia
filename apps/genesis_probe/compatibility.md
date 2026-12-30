@@ -390,7 +390,7 @@ input. All fields are counted from power.
 * Earth Defense showed a stationary ship at 1800, 3000 and 6000.
   Replacing the original inputs with Start at 2100 and 2550, then
   Right and periodic B from 3000 gave the same result at 6000.
-  Input response is unverified.
+  See the [Realtec retest](#realtec-startup-and-bank-selection).
 
 ## Video mode and FM replays
 
@@ -1453,6 +1453,63 @@ returned to the title. Right alone and Right with B when
 Treat that scene as a possible demo. All 15 runs reported FM and
 DAC activity, no active PSG samples and zero unmapped Z80 accesses.
 Level completion and audio fidelity remain open. The four 6000-field
+anchors retained their pictures and sound counters.
+
+## Realtec startup and bank selection
+
+Four images already reached one million instructions with the linear
+mapping. [Starting from the final 8 KiB](../../consoles/genesis/core/SRAM.md#realtec-cartridges)
+changed those four reports and preserved the other 1,699 exactly.
+The total remains 1,693 files and 1,649 distinct payloads at the
+limit. Longer runs exposed the difference.
+
+Use export NTSC, 288,000,000 instructions and P2 released. Press
+Start on P1 for six fields every 90 from 300 through 1020. At 1800
+compare that control with holding Right from 1350 and adding B when
+`field % 37 < 6`. The inputs for each branch matched across builds.
+
+| Cartridge | Earlier result on both tapes | With the startup ROM |
+| --- | --- | --- |
+| Earth Defense | Stationary ship | The movement tape moved the ship to the right edge. |
+| Funny World & Balloon Boy | Stopped on `$0AC6` at `$275C` | Balloon Boy moved from the center to the right. |
+| Mallet Legend's Whac-a-Critter | Read fault at `$5B1F22` | Both runs reached the title. |
+| Tom Clown | Stopped on `$0AC6` at `$D94` | The seesaw moved to the right edge. |
+
+For the checks below use the same opening Start presses. Replace
+the movement branch with the listed inputs. Unless specified, all
+other buttons are released.
+
+* For Earth Defense and Balloon Boy, from 1170 hold Right when
+  `field % 240 < 120` and Left otherwise. Add A when `field % 12 < 6`.
+  Earth Defense scored 3,900 by 3600 while the control showed
+  Continue. Balloon Boy scored 9,000 by 2700.
+* To select Funny World press Down on 220–229 before the first
+  Start. From 1350 alternate Right and Left using
+  `field % 300 < 150` for Right. Add B when `field % 18 < 8`.
+  The score reached 500 at 1800 and 3,000 at 3600. The control
+  with just Down and the opening Start presses scored zero.
+* In Whac-a-Critter press A for six fields every 120 from 1200
+  through 2160. The screen still showed the title at 2400.
+  From 2400 select a direction every 12 fields using
+  `(field / 12) % 9` with integer division. In order from index
+  zero use Up-Left, Up, Up-Right, Left, neutral, Right, Down-Left,
+  Down and Down-Right. Add A when `field % 12 < 5`. At 3600 play
+  had begun. At 5100 the hit count was six while releasing all
+  buttons from 3600 left it at zero. This uses a three-button pad.
+  The optional nine-button [Smash Controller](https://www.sega-16.com/2008/11/mallet-legends-whac-a-critter/)
+  remains untested.
+* In Tom Clown, from 1170 hold Right when `field % 136 < 68`
+  and Left otherwise. At 2700 three balloons had disappeared and
+  four hearts remained. The control retained all the balloons and
+  showed three hearts. Both the control and the 300-field movement
+  cycle with B from the Funny World check showed Game Over at 3600.
+
+The 42 new captures all completed with zero unmapped Z80 transfers.
+The four no-input checks of the two-game selector through field 1200
+were silent. The other 38 runs had FM activity, 12 also had PSG
+activity and none had DAC activity. Audio fidelity and later stages
+remain unverified. The two-thread fleet matched serial execution for
+all four movement tapes at 1800. The four 6000-field regression
 anchors retained their pictures and sound counters.
 
 ## Remaining groups

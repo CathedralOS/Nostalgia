@@ -41,7 +41,9 @@ omega build --offline --build-dir build/genesis apps/genesis_probe/build.omg
 Each `step` checks the [video interrupt lines](core/video/VDP.md#interrupts) against the CPU mask before fetching an instruction. Successful interrupt entry consumes 44 CPU clocks and advances both video and sound before fetching the handler. Only the handler instruction counts toward the instruction budget. Failed entry leaves the request pending.
 
 Guest `RESET` reports a pulse on VRES and advances 132 processor clocks.
-Only power initializes the ROM page registers. The board
+Only power initializes the Sega ROM page registers. A board reset
+also reselects the [Realtec startup ROM](core/SRAM.md#realtec-cartridges)
+before reading the vectors. During a guest `RESET` the board
 keeps the VDP and sound hardware running, following the
 [reset wiring observations](https://gendev.spritesmind.net/forum/viewtopic.php?t=1262).
 This is separate from calling the board's `reset` function.
