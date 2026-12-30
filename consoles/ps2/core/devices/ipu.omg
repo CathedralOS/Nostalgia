@@ -1,0 +1,164 @@
+// IPU register interface. The input FIFO supplies SETIQ and SETVQ from guest data.
+// Output, stream decoding and DMA are not implemented.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use core/interrupts/intc.omg;
+use core/dma/channels.omg;
+use core/devices/ipu_input.omg as stream;
+
+public data Unit [copy] {
+    input: |stream|::Input;
+    tables: |stream|::Tables;
+    control: u32;
+    position: u32;
+    transparent: u32;
+    translucent: u32;
+}
+
+public machine mapped(
+    address: u64
+) -> bool8
+    reaches none {
+    let base: u64 = address & 0xFFFF_FFFF_FFFF_FFCFu64;
+    (base == 0x1000_2000u64 || base == 0x9000_2000u64 || base == 0xB000_2000u64) && (address & 0x30u64) != 0x30u64
+}
+
+// EE queue stores reach this point only after alignment and privilege
+// checks on both halves. A full FIFO rejects the whole transaction.
+public machine push(
+    unit: @mutable Unit,
+    interrupts: @mutable |intc|::Controller,
+    low: u64,
+    high: u64
+) -> |bus|::BusWriteResult
+    reaches none {
+    transition |stream|::enqueue(@mutable unit.input, low, high) {
+        false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+        true -> {
+            match |stream|::resume(@mutable unit.input, @mutable unit.position, @mutable unit.tables) {
+                true -> {
+                    interrupts.status = interrupts.status | 0x100u32;
+                },
+                false -> {}
+            };
+            |bus|::ok_write(0u32)
+        }
+    }
+}
+
+public machine read(
+    unit: @Unit,
+    access: |bus|::BusAccess64
+) -> |bus|::BusReadResult64
+    reaches none {
+    let reg: u64 = access.address & 0x30u64;
+    let word: bool8 = access.width == |bus|::BusWidth::Word32;
+    transition {
+        access.kind != |bus|::BusAccessKind::DataRead || !mapped(access.address) -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32),
+        // CMD.BUSY is specific to VDEC/FDEC. Table loads use CTRL.BUSY.
+        reg == 0u64 && (word || access.width == |bus|::BusWidth::Doubleword64) -> |bus|::ok_read64(0u64, 0u32),
+        reg == 0x10u64 && word -> {
+            let busy: u32 = match unit.input.busy {
+                true -> 0x80000000u32,
+                false -> 0u32
+            };
+            |bus|::ok_read64((busy | unit.control | unit.input.count) as u64, 0u32)
+        },
+        reg == 0x20u64 && word -> {
+            let fp: u32 = match unit.input.held {
+                true -> 0x10000u32,
+                false -> 0u32
+            };
+            |bus|::ok_read64((fp | (unit.input.count <<% 8u32) | unit.position) as u64, 0u32)
+        },
+        _ -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
+    }
+}
+
+machine control(
+    unit: @mutable Unit,
+    word: u32
+) -> bool8
+    reaches none {
+    let precision: u32 = (word >>% 16u32) & 3u32;
+    let picture: u32 = (word >>% 24u32) & 7u32;
+    transition {
+        precision == 3u32 || picture > 4u32 -> false,
+        _ -> {
+            // RST discards pending stream data and partial table writes.
+            // The last completed matrices and thresholds are retained.
+            unit.control = word & 0x07F3_0000u32;
+            match (word & 0x4000_0000u32) != 0u32 {
+                true -> {
+                    unit.position = 0u32;
+                    unit.input = |stream|::Input { .. };
+                },
+                false -> {}
+            };
+            true
+        }
+    }
+}
+
+machine command(
+    unit: @mutable Unit,
+    word: u32,
+    to_ipu: u32
+) -> bool8
+    reaches none {
+    transition {
+        unit.input.busy -> false,
+        // BCLR requires an inactive toIPU channel.
+        word <= 127u32 && (to_ipu & |channels|::START) == 0u32 -> {
+            unit.input = |stream|::Input { .. };
+            unit.position = word;
+            true
+        },
+        // SETIQ allows 0 to 32 forward bits. SETVQ has no option bits.
+        word == 0x6000_0000u32 || ((word & 0xF7FF_FFC0u32) == 0x5000_0000u32 && (word & 63u32) <= 32u32) -> {
+            |stream|::begin(@mutable unit.input, word);
+            _ = |stream|::resume(@mutable unit.input, @mutable unit.position, @mutable unit.tables);
+            true
+        },
+        // SETTH has two independent nine-bit thresholds.
+        (word & 0xFE00_FE00u32) == 0x9000_0000u32 -> {
+            unit.transparent = word & 511u32;
+            unit.translucent = (word >>% 16u32) & 511u32;
+            true
+        },
+        _ -> false
+    }
+}
+
+public machine write(
+    unit: @mutable Unit,
+    interrupts: @mutable |intc|::Controller,
+    to_ipu: u32,
+    access: |bus|::BusAccess64,
+    data: u64
+) -> |bus|::BusWriteResult
+    reaches none {
+    let reg: u64 = access.address & 0x30u64;
+    let word: u32 = (data & 0xFFFF_FFFFu64) as u32;
+    let busy: bool8 = unit.input.busy;
+    let accepted: bool8 = match {
+        access.kind != |bus|::BusAccessKind::DataWrite || !mapped(access.address) -> false,
+        reg == 0x10u64 && access.width == |bus|::BusWidth::Word32 -> control(unit, word),
+        reg == 0u64 && (access.width == |bus|::BusWidth::Word32 || access.width == |bus|::BusWidth::Doubleword64) -> command(unit, word, to_ipu),
+        _ -> false
+    };
+    transition {
+        !accepted -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+        _ -> {
+            // A waiting command completes on a later FIFO store, or ends
+            // early on RST. Idle resets do not complete a command.
+            match !unit.input.busy && (reg == 0u64 || busy) {
+                true -> {
+                    interrupts.status = interrupts.status | 0x100u32;
+                },
+                false -> {}
+            };
+            |bus|::ok_write(0u32)
+        }
+    }
+}

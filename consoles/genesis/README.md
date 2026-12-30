@@ -4,7 +4,7 @@
 
 ## Run the checks
 
-Use a sibling Silicon checkout with [MC68000 multiply and divide](https://github.com/CathedralOS/Silicon/tree/6be36267fceb5ba1e7d050931f57d8f0dd4a421b/processors/m68k).
+Use a sibling Silicon checkout with [MC68000 trap and peripheral transfers](https://github.com/CathedralOS/Silicon/tree/423351bc468588a6cb688429c6c6d46aae4e8cfb/processors/m68k).
 
 ~~~sh
 omega build --offline --compare-tests media/cartridges/build.omg
@@ -25,7 +25,28 @@ Each `step` checks the [video interrupt lines](core/VDP.md#interrupts) against t
 * The two [three-button ports](core/ports.omg) expose active-low inputs. Set bits in `memory.io.ports[n].buttons` for pressed buttons. Bits 0 through 7 mean Up, Down, Left, Right, B, C, A and Start. Direction bits select output lines, including TH. An undriven TH reads high. The expansion port has no peripheral attached. Register reads duplicate the data byte across a word and writes use the lower lane. The [serial registers](core/SERIAL.md) support disconnected operation. Active transmission, six-button phases and electrical settling are unmodeled.
 * A copied console plus its original cartridge is an in-memory checkpoint. [Tests](tests/board.omg) fork a guest after a branch, check isolation, resume it as separate steps, compare architectural results and verify a precise stop. A persistent checkpoint codec and whole-session replay remain open.
 
-The [Mode 5 video ports](core/VDP.md) support register and video memory transfers, memory DMA, clocked VRAM fills and approximate beam status. The [background renderer](core/PLANES.md) reads a VDP snapshot and returns one row of plane A, plane B and window pixels with palette and priority information. The [sprite renderer](core/SPRITES.md) composes the linked sprite list over that row and reports per-line limits and collisions. VRAM copy, Z80 execution and FM synthesis remain unimplemented. No gameplay or real-time throughput has been verified.
+The [Mode 5 video ports](core/VDP.md) support register and video memory transfers, memory DMA, clocked VRAM fills and approximate beam status. The [background renderer](core/PLANES.md) reads a VDP snapshot and returns one row of plane A, plane B and window pixels with palette and priority information. The [sprite renderer](core/SPRITES.md) composes the linked sprite list over that row and reports per-line limits and collisions. VRAM copy, Z80 execution and FM synthesis remain unimplemented. [Short controller replays](../../apps/genesis_probe/README.md#checking-player-control) demonstrated movement and scoring in Columns and movement in Altered Beast. The [in-process fleet check](../../tests/genesis_fleet/README.md) measures synthetic offscreen and headless work. Sustained real-time throughput remains open.
+
+## Short clock advances
+
+The board advances every device after each instruction, interrupt entry and DMA stall. Three common cases use the same clocks with less arithmetic.
+
+* [VDP](core/vdp.omg) runs any active VRAM fill first. An advance ending strictly inside its starting line cannot wrap or clock the horizontal counter. The first blank line always uses the full scheduler because VINT can rise partway through it. [Interrupt tests](tests/interrupts.omg) compare phase, counter and pending lines with the scheduler directly.
+* [YM2612](core/ym2612.omg) always counts down busy time. Before the next 1,008-tick prescaler edge, both timers and the DAC hold their state. [Timer tests](tests/ym2612.omg) check busy expiry between edges, the common 16,128-tick wrap and split advances.
+* [PSG](core/psg.omg) can cross at most one divider edge in less than 240 master ticks. [Sound tests](tests/psg.omg) compare short advances with one longer call across tone and noise transitions.
+
+### Fixed-work measurements
+
+The Windows x86-64 probe ran one worker pinned to logical CPU 6 on a shared host. Each game used eight paired runs of the baseline (`7535038`) and the three clock changes, four pairs in each order. Times cover the whole process, including ZIP loading. The probe ran headless through the previous field and rendered just the target.
+
+| USA/Europe game | Field | Mean CPU ms before / after | Median elapsed ms before / after |
+| --- | ---: | ---: | ---: |
+| Columns | 1200 | 789.06 / 701.17 | 838.89 / 735.05 |
+| Altered Beast | 1140 | 746.09 / 652.34 | 787.43 / 717.42 |
+
+Use `--frame FIELD game.zip new.ppm --tape input.bin` with the [probe tape format](../../apps/genesis_probe/README.md#replay-two-controllers). Hold P1 Start on fields 430–437 in both games. For Columns, also hold Start on 540–547, 650–657 and 760–767, then Left on 1170–1175. For Altered Beast, hold Right on 1110–1122. All ranges include both endpoints. Release all other buttons.
+
+Mean CPU time fell 11.1% and 12.6%, respectively. Final images and retired instruction counts matched. Separate diagnostic runs also matched CPU clocks, RAM and VRAM fingerprints, interrupt requests and selected sound state. These runs do not measure concurrent throughput, sustained rendering or full audio accuracy.
 
 ## Frame stepping
 
@@ -59,7 +80,9 @@ The [sound bus](core/zbus.omg) stores the YM2612, two control lines and 8 KiB of
 | `$A11100` | Request bus | Cancel request | 0 when granted, 1 otherwise |
 | `$A11200` | Release reset | Assert reset | Unsupported |
 
-The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage. Transfers without a grant, RAM words, odd control addresses, instruction fetches, banking and the banked window stop at the first unsupported access.
+The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage. Transfers without a grant, RAM words, odd control addresses, instruction fetches and transfers through the banked window stop at the first unsupported access.
+
+With a grant, each MC68000 byte write to `$A06000–$A060FF` shifts bit 0 into the high end of the nine-bit bank latch. After nine writes, least significant bit first, `memory.sound.bank_base` gives the aligned 32 KiB base for the Z80's upper address space. Partial shifts survive bus handoff, sound reset, CPU reset and checkpoint copies. Power selects page zero. Bank reads and word writes stop.
 
 The [YM2612](core/YM2612.md) exposes byte ports for address and register writes, busy status, two timers and the channel six DAC. Call `dac_sample(@g)` for its last signed stereo output and edge count. Sound reset clears the device. Releasing bus ownership leaves it running. Key-on and CSM stop as unsupported. No FM synthesis, host playback or Z80 timer interrupt delivery is implemented.
 

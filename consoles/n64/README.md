@@ -2,6 +2,16 @@
 
 Pure-Omega, hardware-faithful, statically crash-free (`reaches none`, zero `Unsafe`) Nintendo 64 emulation core, deterministic savestate & physical device-event TAS layer, and Fabrica physical hardware model (`NUS-CPU-04` 4-layer mainboard + `NUS-01A-01` cartridge PCB + `.fab` circuits + `NUS-001` shell).
 
+## Signal and display processors
+
+- Start at [rsp.omg](core/rsp/rsp.omg) for single stepping and cached execution. The [scalar decoder](core/rsp/scalar.omg) handles the fallback path. [Vector arithmetic](core/rsp/vu.omg) and [vector memory](core/rsp/vmem.omg) have separate handlers.
+- For pixel output, [blender.omg](core/rdp/blender.omg) selects [specialized paths](core/rdp/blender/fast.omg), [general RGBA16](core/rdp/blender/rgba16.omg) or the [full commit path](core/rdp/blender/fallback.omg). Follow [cycle math](core/rdp/blender/cycle.omg) for weights and [depth](core/rdp/blender/depth.omg) for Z encoding.
+
+## RSP vectors
+
+- Start at [vu.omg](core/rsp/vu.omg) for arithmetic. Keep the register overlap checks there. The direct and scalar broadcast paths read live registers. The general MAC and lane paths [snapshot operands](core/rsp/vector/operands.omg) before updating the destination.
+- Start at [vmem.omg](core/rsp/vmem.omg) for LWC2 and SWC2. Decode signed offsets and scales once. Keep wrapping and partial-register behavior in [loads](core/rsp/vector/loads.omg) and [stores](core/rsp/vector/stores.omg).
+
 ## Room Structure
 
 - `console.omg` — Uniform Nostalgia console facade (`nostalgia_console_n64`) bridging onto `runtime/machines` (`93_750_000 / 1 Hz` `RationalClock`, `DeterministicHardwareProfile`, `FrameDescriptor`, `AudioFormat`) and `media/cartridges` (`N64HeaderInfo`).

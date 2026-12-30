@@ -40,7 +40,15 @@ An empty row can skip directly to the boundary unless mosaic holds the source co
 2. Fetch the selected objects in reverse order. Each consumes one slot per eight-pixel column that intersects the screen, up to 34. X = −256 consumes all its columns even though none display. A further request sets bit 7 at the next line boundary.
 3. Fetch columns from screen left to right even with horizontal flip. Each opaque pixel replaces the previous one. This gives earlier OAM entries priority over later objects regardless of their background priority.
 
-The two flags accumulate until the end of VBlank, when they clear if forced blank is off. STAT77 bit 4 retains the previous PPU1 bus value. See [Anomie's object rules](https://wiki.superfamicom.org/sprites), the [register descriptions](https://wiki.superfamicom.org/registers), [Fullsnes STAT77 timing](https://problemkaputt.de/fullsnes.htm) and the [diagnostic results](../../../../../docs/snes/VERIFICATION.md#object-limits-and-electronics-test). The scanline model samples OAM and VRAM together. It cannot yet reproduce writes between individual fetches, interrupted evaluation or interlaced objects.
+The two flags accumulate until the end of VBlank, when they clear if forced blank is off. STAT77 bit 4 retains the previous PPU1 bus value. See [Anomie's object rules](https://wiki.superfamicom.org/sprites), the [register descriptions](https://wiki.superfamicom.org/registers), [Fullsnes STAT77 timing](https://problemkaputt.de/fullsnes.htm) and the [diagnostic results](../../../../../docs/snes/VERIFICATION.md#object-limits-and-electronics-test). The scanline model samples OAM and VRAM together. It cannot yet reproduce writes between individual fetches or interrupted evaluation.
+
+### Interlaced objects
+
+[SETINI bit 1](https://wiki.superfamicom.org/registers#SETINI) selects alternate sprite rows in every background mode. At HBlank, wrap the distance from OAM Y modulo 256. With OBJ interlace enabled, double that distance and add the low bit of the field count, the same bit reported through [STAT78](../../clock/counters.omg). Thus an 8×8 object occupies four lines per field. Its first line fetches source row 0 or 1, or row 7 or 6 with vertical flip. Partial STAT77 reads and full selection use the same height test even with the display disconnected.
+
+For OBSEL sizes 6 and 7, the small object uses a 16×16 source under OBJ interlace, giving eight lines per field. The large 32×64 object in size 6 still flips its two square halves separately. The small-object behavior follows [ares OAM](https://github.com/ares-emulator/ares/blob/master/ares/sfc/ppu/oam.cpp#L51-L69) and [bsnes](https://github.com/bsnes-emu/bsnes/blob/master/bsnes/sfc/ppu-fast/object.cpp#L15-L57). The [ares fetch path](https://github.com/ares-emulator/ares/blob/master/ares/sfc/ppu/object.cpp#L99-L115) and [SNESdev errata](https://snes.nesdev.org/wiki/Errata) describe the mirror boundaries. These are implementation comparisons and documentation. The [row tests](tests.omg) and [mid-line restore test](../../../tests/tests.omg) use synthetic patterns.
+
+Screen interlace (SETINI bit 0) is independent. Output remains one field at a time. Interlaced video timing, high-resolution background row selection and mid-line SETINI changes still need work.
 
 ## Overscan
 

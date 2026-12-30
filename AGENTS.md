@@ -19,3 +19,7 @@ Read [the dependency rules](docs/dependency-rules.md) and the closest console gu
 Run `omega build --offline --compare-tests consoles/<system>/build.omg` or the affected core plan, plus relevant replay tests. Use separate build directories for concurrent products. For dependency or layout changes run the [boundary scan](tools/boundary_check/README.md) from the repository root. Confirm the manifest count and review path changes in workbenches, runners and test plans.
 
 Run `python tools/boundary_check/review.py . ../Silicon` for changes to the source layout, naming or documentation. Omit the sibling path if it is unavailable. For SNES changes start with the [core map](consoles/snes/core/README.md) and test the core, board and replay plans after moving modules.
+
+For the [multigrid runner](apps/multigrid/README.md), keep page ownership in the caller through worker shutdown. Compare headless smoke runs with the same ROMs, mode and frame count. Use the emulated framebuffer hash for parity because the presentation surface includes live timing.
+
+For [GameCube savestates](consoles/gamecube/state/savestate.omg), keep the wire order visible at the call site and pair each device encoder with its decoder. Run the console plan after changing either side.

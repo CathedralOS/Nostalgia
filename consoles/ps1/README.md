@@ -2,6 +2,16 @@
 
 Pure, crash-free (`reaches none`, zero `Unsafe`) PlayStation 1 (SCPH-1001 / PU-8) console core, physical peripheral lab, savestate snapshot codec, and Fabrica hardware package migrated from `CathedralOS/Yaroze`.
 
+## Geometry and rasterization
+
+Start at [gte.omg](core/io/gte.omg) for COP2 register access and commands. Follow [transform](core/io/gte/transform.omg) for vertex and lighting operations, [arithmetic](core/io/gte/arithmetic.omg) for saturation and flags, and [state](core/io/gte/state.omg) for the precision cache. The [GPU rasterizer](core/gpu/rasterizer.omg) draws triangles, rectangles and lines.
+
+## Display and video decoding
+
+[Scanout](core/gpu/scanout.omg) walks the display window once per row. Keep the origin in VRAM words until the RGB24 path converts it to bytes. The same module handles frame hashing and EPX scaling.
+
+Start at [MDEC](core/io/mdec.omg) for the command and DMA ports. Follow [coefficients](core/io/mdec/coefficients.omg) for run-length decoding, [transform](core/io/mdec/transform.omg) for zigzag order and IDCT, and [pixels](core/io/mdec/pixels.omg) for output packing. All depths share the same FIFO in [decoder state](core/io/mdec/decoder_state.omg).
+
 ## Layout
 
 - `console.omg`: Top-level `Ps1Console<'mem>` assembly — MIPS R3000A (`Silicon/processors/mips`) + Tier 1 SMC-guarded fast-chain cache, COP0, COP2 GTE, memory map, physical lid/disc/memcard/controller/link-cable hooks, and `"PS-X EXE"` sideloading.
