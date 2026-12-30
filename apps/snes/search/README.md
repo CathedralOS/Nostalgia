@@ -291,3 +291,27 @@ All three serial batches ran slower. At 24 workers process cycles dropped in all
 | Chained Tier 2 | 22,560 | 41.95% | 6,787 | 0.09% |
 
 Only Tier 1 cleared both 15,000 candidates/s and a median probe below 10%. The short probe varied from 2.65% to 26.32% even there. Both verification passes matched the serial reference on all 4,352 tickets. Mario and F-Zero profiles preserved the previous field-step counts and all 960 audio windows agreed.
+
+## Bus scheduling across W65C816 instructions
+
+A temporary counter on [the continuous field step](../../../consoles/snes/core/console.omg) saw a live CPU deadline on entry to 1,753,281 of 2,468,591 Mario dispatches (71%) and 664,638 of 950,244 F-Zero dispatches (70%). Both profiles kept the [#515](https://github.com/CathedralOS/Nostalgia/pull/515) step counts and all 960 audio windows matched. The timed builds omit the counters.
+
+Three alternating pairs of single-worker compact searches without prefix sharing used 5.5% fewer process cycles for Mario (96 × 26) and 6.4% fewer for F-Zero (256 × 8). Median paired changes in timed duration were +4.6% and −12.3% respectively. Process cycles include warm-up. The timed batch excludes it.
+
+The Tier 1 control alternated #515 and this build with prefix sharing, 256 island tickets and 26 fields each. Rates and changes in cycle counts compare medians per build.
+
+| Workers | Pairs | #515 fields/s | New fields/s | Process cycles | Faster batches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3 | 476 | 492 | −3.6% | 1 of 3 |
+| 24 | 4 | 7,105 | 7,234 | −3.0% | 3 of 4 |
+
+The separate 24-worker matrix used three rounds with the same prefix. Interpreter and generated-pack verification matched the serial reference on all 4,352 tickets.
+
+| Engine | 4,096 × 1 candidates/s | Short probe / batch | 256 × 26 fields/s | Gameplay probe / batch |
+| --- | ---: | ---: | ---: | ---: |
+| Compact | 35,172 | 4.55% | 7,207 | 0.09% |
+| Tier 1 | 29,195 | 22.49% | 7,006 | 0.09% |
+| Single-block Tier 2 | 28,635 | 22.98% | 6,331 | 0.08% |
+| Chained Tier 2 | 33,726 | 26.92% | 6,547 | 0.09% |
+
+Compact met the 15,000 one-field and sub-10% probe targets in every round. The other modes met the rate target but missed the median probe target. With the host still under load, wall-time differences alone give little reason to change engine selection. The 2,000 serial and 25,000 aggregate gameplay targets remain open.
