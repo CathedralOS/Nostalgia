@@ -26,7 +26,8 @@ Call `load_xex` with the full file and separate disposable scratch space
 for the expanded image. [Launch inspection](../../media/xbox/xex/launch.omg)
 reports its size without expanding the payload. The board accepts a base
 of `0x82000000` and maps that address to byte zero of the supplied RAM.
-The virtual window covers only the RAM slice. It has no low alias. An
+The image window covers the RAM slice except pages owned by the low
+virtual allocator. Low addresses require a live mapping. An
 unmapped vector access fails before either half of the transfer.
 
 On success thread 0 starts at the declared entry. The stack is cleared at
@@ -94,16 +95,17 @@ input. The board can be saved at each presentation boundary.
   loads and stores. Scalar accesses may be unaligned. Full vector transfers
   round down to a 16-byte boundary. All bytes
   must be mapped before a store starts. High addresses never wrap onto RAM.
-- [Snapshots](state/savestate.omg) write NX360S05 for flat guests
-  and NX360V05 for the XEX window. After the scalar header
+- [Snapshots](state/savestate.omg) write NX360S06 for flat guests
+  and NX360V06 for the XEX window. After the scalar header
   and six CPU contexts, [extensions](state/extensions.omg) stores each
   thread's 32 raw FPRs, FPSCR and 128 vectors in guest lane order.
   [Nine graphics words](state/graphics.omg) preserve the linked calls,
   ring and scanout, including pending work. [Kernel state](state/services.omg) stores
   service bindings, heap bounds and 16 allocation slots. RAM follows, then an FNV-1a
-  checksum. Allocate `state_size(ram.length)` bytes (18,864 plus RAM).
+  checksum. Allocate `state_size(ram.length)` bytes (19,052 plus RAM).
   Restore checks size, version, checksum, scheduler and video port before
-  replacing live state. Version 4 restores the first 16 bindings without a title ID.
+  replacing live state. Version 5 restores without worker or virtual mappings.
+  Version 4 restores the first 16 bindings without a title ID.
   Versions 1 through 3 load without memory services.
   Versions 1 and 2 also load with an empty port.
   NX360S01 also clears the floating and vector registers.
@@ -117,4 +119,4 @@ The nominal clock is 3.2 GHz. The initial timing model charges one tick
 per retired instruction and zero RAM wait ticks. This is deterministic
 instruction interleaving. It does not model simultaneous execution, caches,
 MMU, a general kernel, retail boot, audio or frame timing.
-The single virtual window does not model the retail kernel address space.
+The image and user windows model a subset of the retail address space.
