@@ -1,0 +1,646 @@
+// Console-agnostic atomic save-media persistence engine for Nostalgia hosts.
+//
+// Supports arbitrary battery SRAM, EEPROM, FlashRAM, Controller Pak (`.mpk`),
+// Transfer Pak (`.sav`), and Memory Card (`.mcr`/`.mcd`) byte blobs with:
+//   - Deterministic `<dir>/<prefix><sanitized_stem><ext>` path derivation
+//   - Pure `reaches none` FNV-1a dirty tracking (zero redundant disk writes)
+//   - Crash-safe atomic writes (`<path>.tmp` + `Filesystem::rename`).
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+
+public const SAVE_PATH_CAPACITY: u64 = 512u64;
+public const SAVE_READ_CHUNK_BYTES: u64 = 4_194_304u64;
+
+const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01B3u64;
+
+public data SavePathBuf [copy] {
+    bytes: [u8; 512];
+    length: u64;
+}
+
+public data SaveBlobSlot [copy] {
+    active: bool8;
+    path: SavePathBuf;
+    expected_len: u64;
+    last_digest: u64;
+    loaded_bytes: u64;
+    flush_count: u64;
+}
+
+machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    ensures result <= left && result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine append_bytes_bounded(
+    destination: @mutable [u8],
+    cursor: u64,
+    source: @[u8]
+) -> u64
+    requires cursor <= destination.length
+    ensures result <= destination.length
+    reaches none
+{
+    let available: u64 = destination.length - cursor;
+    let total: u64 = min_u64(available, source.length);
+    copy_step(destination, cursor, source, 0u64, total);
+    cursor + total
+
+    machine copy_step(
+        destination: @mutable [u8],
+        base: u64,
+        source: @[u8],
+        byte_index: u64,
+        total: u64
+    )
+        requires base <= destination.length && total <= destination.length - base && total <= source.length && byte_index <= total
+        terminates by total - byte_index
+        reaches none
+    {
+        transition byte_index < total {
+            false -> {},
+            true -> copy_one(destination, base, source, byte_index, total)
+        }
+    }
+
+    machine copy_one(
+        destination: @mutable [u8],
+        base: u64,
+        source: @[u8],
+        byte_index: u64,
+        total: u64
+    )
+        requires base <= destination.length && total <= destination.length - base && total <= source.length && byte_index < total
+        terminates by total - byte_index
+        reaches none
+    {
+        destination[base + byte_index] = source[byte_index];
+        copy_step(destination, base, source, byte_index + 1u64, total);
+    }
+}
+
+public machine empty_save_path(
+) -> SavePathBuf
+    reaches none
+{
+    SavePathBuf { length: 0u64, .. }
+}
+
+public machine save_path_from_slice(
+    raw_path: @[u8]
+) -> SavePathBuf
+    reaches none
+{
+    mutable out_path: SavePathBuf = empty_save_path();
+    out_path.length = append_bytes_bounded(@mutable out_path.bytes[..], 0u64, raw_path);
+    out_path
+}
+
+public machine save_path_view<'path>(
+    path_buf: @'path SavePathBuf
+) -> @'path [u8]
+    reaches none
+{
+    let safe_len: u64 = min_u64(path_buf.length, SAVE_PATH_CAPACITY);
+    @path_buf.bytes[0u64..safe_len]
+}
+
+public machine empty_save_blob_slot(
+) -> SaveBlobSlot
+    reaches none
+{
+    SaveBlobSlot {
+        active: false,
+        path: empty_save_path(),
+        expected_len: 0u64,
+        last_digest: 0u64,
+        loaded_bytes: 0u64,
+        flush_count: 0u64
+    }
+}
+
+public machine fnv1a_slice(
+    blob: @[u8],
+    max_bytes: u64
+) -> u64
+    reaches none
+{
+    let limit: u64 = min_u64(blob.length, max_bytes);
+    hash_loop(blob, 0u64, limit, FNV_OFFSET_BASIS)
+
+    machine hash_loop(
+        buf: @[u8],
+        byte_index: u64,
+        limit: u64,
+        acc: u64
+    ) -> u64
+        requires byte_index <= limit && limit <= buf.length
+        terminates by limit - byte_index
+        reaches none
+    {
+        let active: bool8 = byte_index < limit;
+        let next_acc: u64 = match byte_index < limit {
+            true -> (acc ^ (buf[byte_index] as u64)) *% FNV_PRIME,
+            false -> acc
+        };
+        transition active {
+            false -> next_acc,
+            true -> hash_loop(buf, byte_index + 1u64, limit, next_acc)
+        }
+    }
+}
+
+// Derive a clean save path next to `anchor_path`'s directory:
+//   `<anchor_dir>/<prefix><sanitized_rom_stem><extension>`
+public machine derive_save_path(
+    anchor_path: @[u8],
+    media_path: @[u8],
+    prefix: @[u8],
+    extension: @[u8]
+) -> SavePathBuf
+    reaches none
+{
+    mutable out_path: SavePathBuf = empty_save_path();
+    let dir_end: u64 = find_last_slash(anchor_path, anchor_path.length);
+    let cursor0: u64 = match dir_end > 0u64 {
+        true -> append_bytes_bounded(@mutable out_path.bytes[..], 0u64, @anchor_path[0u64..dir_end]),
+        false -> 0u64
+    };
+    let cursor1: u64 = append_bytes_bounded(@mutable out_path.bytes[..], cursor0, prefix);
+    let media_slash: u64 = find_last_slash(media_path, media_path.length);
+    let base_name: @[u8] = @media_path[media_slash..media_path.length];
+    let dot_pos: u64 = find_last_dot(base_name, base_name.length);
+    let stem: @[u8] = match dot_pos > 0u64 {
+        true -> @base_name[0u64..dot_pos],
+        false -> base_name
+    };
+    let cursor2: u64 = append_sanitized_stem(@mutable out_path.bytes[..], cursor1, stem, 0u64);
+    let cursor3: u64 = match cursor2 == cursor1 {
+        true -> append_bytes_bounded(@mutable out_path.bytes[..], cursor2, "game"),
+        false -> cursor2
+    };
+    let cursor4: u64 = append_bytes_bounded(@mutable out_path.bytes[..], cursor3, extension);
+    out_path.length = cursor4;
+    out_path
+
+    machine find_last_slash(
+        path: @[u8],
+        remaining: u64
+    ) -> u64
+        requires remaining <= path.length
+        ensures result <= path.length
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> 0u64,
+            false -> check_slash(path, remaining)
+        }
+
+        machine check_slash(
+            path: @[u8],
+            remaining: u64
+        ) -> u64
+            requires remaining > 0u64 && remaining <= path.length
+            ensures result <= path.length
+            terminates by remaining
+            reaches none
+        {
+            let ch: u8 = path[remaining - 1u64];
+            transition (ch == 47u8) || (ch == 92u8) {
+                true -> remaining,
+                false -> find_last_slash(path, remaining - 1u64)
+            }
+        }
+    }
+
+    machine find_last_dot(
+        name: @[u8],
+        remaining: u64
+    ) -> u64
+        requires remaining <= name.length
+        ensures result <= name.length
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> 0u64,
+            false -> check_dot(name, remaining)
+        }
+
+        machine check_dot(
+            name: @[u8],
+            remaining: u64
+        ) -> u64
+            requires remaining > 0u64 && remaining <= name.length
+            ensures result <= name.length
+            terminates by remaining
+            reaches none
+        {
+            let ch: u8 = name[remaining - 1u64];
+            transition ch == 46u8 {
+                true -> remaining - 1u64,
+                false -> find_last_dot(name, remaining - 1u64)
+            }
+        }
+    }
+
+    machine append_sanitized_stem(
+        dst: @mutable [u8],
+        cursor: u64,
+        stem: @[u8],
+        byte_index: u64
+    ) -> u64
+        requires cursor <= dst.length && byte_index <= stem.length
+        ensures result <= dst.length
+        terminates by stem.length - byte_index
+        reaches none
+    {
+        let room: bool8 = (byte_index < stem.length) && (cursor < dst.length) && (cursor < 440u64);
+        let next_cursor: u64 = match (byte_index < stem.length) && (cursor < dst.length) && (cursor < 440u64) {
+            false -> cursor,
+            true -> {
+                let raw: u8 = stem[byte_index];
+                let is_alnum: bool8 = ((raw >= 48u8) && (raw <= 57u8))
+                    || ((raw >= 65u8) && (raw <= 90u8))
+                    || ((raw >= 97u8) && (raw <= 122u8))
+                    || (raw == 45u8)
+                    || (raw == 95u8);
+                dst[cursor] = match is_alnum {
+                    true -> raw,
+                    false -> 95u8
+                };
+                cursor + 1u64
+            }
+        };
+        transition room {
+            false -> next_cursor,
+            true -> append_sanitized_stem(dst, next_cursor, stem, byte_index + 1u64)
+        }
+    }
+}
+
+public machine configure_save_blob_slot(
+    slot: @mutable SaveBlobSlot,
+    path: SavePathBuf,
+    expected_len: u64,
+    initial_data: @[u8]
+)
+    reaches none
+{
+    slot.active = (path.length > 0u64) && (expected_len > 0u64);
+    slot.path = path;
+    slot.expected_len = expected_len;
+    slot.loaded_bytes = 0u64;
+    slot.flush_count = 0u64;
+    slot.last_digest = fnv1a_slice(initial_data, expected_len);
+}
+
+public machine save_blob_is_dirty(
+    slot: @SaveBlobSlot,
+    current_data: @[u8]
+) -> bool8
+    reaches none
+{
+    let active_valid: bool8 = slot.active && (slot.path.length > 0u64) && (slot.expected_len > 0u64);
+    let now_digest: u64 = fnv1a_slice(current_data, slot.expected_len);
+    active_valid && (now_digest != slot.last_digest)
+}
+
+public machine mark_save_blob_flushed(
+    slot: @mutable SaveBlobSlot,
+    flushed_data: @[u8]
+)
+    reaches none
+{
+    slot.last_digest = fnv1a_slice(flushed_data, slot.expected_len);
+    slot.flush_count = slot.flush_count +% 1u64;
+}
+
+// ---------------------------------------------------------------------------
+// Atomic Filesystem Backing (`<path>.tmp` + `Filesystem::rename`)
+// ---------------------------------------------------------------------------
+
+public machine read_blob_from_disk(
+    path: @[u8],
+    destination: @mutable [u8],
+    max_bytes: u64
+) -> u64
+    blocks?
+    terminates?
+    ensures result <= destination.length
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let dest_len: u64 = destination.length;
+    let limit: u64 = min_u64(dest_len, max_bytes);
+    let raw_read: u64 = match |byte_obs|::no_nul(path) && (path.length > 0u64) {
+        false -> 0u64,
+        true -> blocks? open_and_read(path as + |fs_paths|::Path, destination, limit)
+    };
+    min_u64(raw_read, dest_len)
+
+    machine open_and_read(
+        valid_path: @[u8] in |fs_paths|::Path,
+        destination: @mutable [u8],
+        limit: u64
+    ) -> u64
+        requires limit <= destination.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opts: |fs|::OpenOptions = |fs|::OpenOptions {
+            read: true,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false
+        };
+        let open_res: |fs|::OpenResult = blocks? |fs|::Filesystem::open_with(valid_path, opts);
+        transition open_res {
+            |fs|::OpenResult::Error { .. } -> 0u64,
+            |fs|::OpenResult::Ok { file } -> blocks? read_and_close(file, destination, limit)
+        }
+    }
+
+    machine read_and_close(
+        file: |fs|::File,
+        destination: @mutable [u8],
+        limit: u64
+    ) -> u64
+        requires limit <= destination.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let total: u64 = blocks? pump_read(file, destination, 0u64, limit);
+        _ = blocks? |fs|::Filesystem::close(file);
+        total
+    }
+
+    machine pump_read(
+        file: |fs|::File,
+        destination: @mutable [u8],
+        offset: u64,
+        limit: u64
+    ) -> u64
+        requires limit <= destination.length && offset <= limit
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition offset < limit {
+            false -> offset,
+            true -> blocks? read_chunk(file, destination, offset, limit)
+        }
+    }
+
+    machine read_chunk(
+        file: |fs|::File,
+        destination: @mutable [u8],
+        offset: u64,
+        limit: u64
+    ) -> u64
+        requires limit <= destination.length && offset < limit
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let chunk_len: u64 = min_u64(limit - offset, SAVE_READ_CHUNK_BYTES);
+        let io_res: |fs|::IoResult = blocks? |fs|::Filesystem::read(file, @mutable destination[offset..(offset + chunk_len)], chunk_len);
+        transition io_res {
+            |fs|::IoResult::Error { .. } -> offset,
+            |fs|::IoResult::Ok { count } -> blocks? advance_read(file, destination, offset, limit, chunk_len, count)
+        }
+    }
+
+    machine advance_read(
+        file: |fs|::File,
+        destination: @mutable [u8],
+        offset: u64,
+        limit: u64,
+        chunk_len: u64,
+        count: u64
+    ) -> u64
+        requires limit <= destination.length && offset < limit && chunk_len <= (limit - offset)
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition (count == 0u64) || (count > (limit - offset)) {
+            true -> offset,
+            false -> blocks? pump_read(file, destination, offset + count, limit)
+        }
+    }
+}
+
+public machine write_blob_to_disk(
+    path: @[u8],
+    contents: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let ok: bool8 = match |byte_obs|::no_nul(path) && (path.length > 0u64) {
+        false -> false,
+        true -> blocks? write_checked(path as + |fs_paths|::Path, contents)
+    };
+    ok
+
+    machine write_checked(
+        valid_path: @[u8] in |fs_paths|::Path,
+        contents: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opts: |fs|::OpenOptions = |fs|::OpenOptions {
+            read: false,
+            write: true,
+            append: false,
+            truncate: true,
+            create: true,
+            create_new: false
+        };
+        let open_res: |fs|::OpenResult = blocks? |fs|::Filesystem::open_with(valid_path, opts);
+        transition open_res {
+            |fs|::OpenResult::Error { .. } -> false,
+            |fs|::OpenResult::Ok { file } -> blocks? write_and_close(file, contents)
+        }
+    }
+
+    machine write_and_close(
+        file: |fs|::File,
+        contents: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let ok: bool8 = blocks? pump_write(file, contents, 0u64);
+        _ = blocks? |fs|::Filesystem::close(file);
+        ok
+    }
+
+    machine pump_write(
+        file: |fs|::File,
+        contents: @[u8],
+        offset: u64
+    ) -> bool8
+        requires offset <= contents.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        transition offset < contents.length {
+            false -> true,
+            true -> blocks? write_chunk(file, contents, offset)
+        }
+    }
+
+    machine write_chunk(
+        file: |fs|::File,
+        contents: @[u8],
+        offset: u64
+    ) -> bool8
+        requires offset < contents.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let rem: u64 = contents.length - offset;
+        let io_res: |fs|::IoResult = blocks? |fs|::Filesystem::write(file, @contents[offset..contents.length]);
+        transition io_res {
+            |fs|::IoResult::Error { .. } -> false,
+            |fs|::IoResult::Ok { count } -> blocks? advance_write(file, contents, offset, rem, count)
+        }
+    }
+
+    machine advance_write(
+        file: |fs|::File,
+        contents: @[u8],
+        offset: u64,
+        rem: u64,
+        count: u64
+    ) -> bool8
+        requires offset < contents.length && rem == (contents.length - offset)
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        transition (count == 0u64) || (count > rem) {
+            true -> false,
+            false -> blocks? pump_write(file, contents, offset + count)
+        }
+    }
+}
+
+public machine write_blob_atomic(
+    path: @[u8],
+    contents: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let valid_len: bool8 = (path.length > 0u64) && (path.length <= 1016u64) && |byte_obs|::no_nul(path);
+    transition !valid_len {
+        true -> false,
+        false -> blocks? write_and_rename(path, contents)
+    }
+
+    machine write_and_rename(
+        path: @[u8],
+        contents: @[u8]
+    ) -> bool8
+        requires path.length > 0u64 && path.length <= 1016u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable tmp_buf: [u8; 1024];
+        let cursor0: u64 = append_bytes_bounded(@mutable tmp_buf[..], 0u64, path);
+        let cursor1: u64 = append_bytes_bounded(@mutable tmp_buf[..], cursor0, ".tmp");
+        let tmp_slice: @[u8] = @tmp_buf[0u64..cursor1];
+        let wrote_tmp: bool8 = blocks? write_blob_to_disk(tmp_slice, contents);
+        let renamed: bool8 = match wrote_tmp && |byte_obs|::no_nul(tmp_slice) && |byte_obs|::no_nul(path) {
+            false -> false,
+            true -> match blocks? |fs|::Filesystem::rename(tmp_slice as + |fs_paths|::Path, path as + |fs_paths|::Path) {
+                |fs|::UnitResult::Ok -> true,
+                |fs|::UnitResult::Error { .. } -> false
+            }
+        };
+        renamed
+    }
+}
+
+public machine init_and_load_save_blob(
+    slot: @mutable SaveBlobSlot,
+    path: SavePathBuf,
+    destination: @mutable [u8],
+    max_bytes: u64
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let safe_len: u64 = min_u64(destination.length, max_bytes);
+    slot.active = (path.length > 0u64) && (safe_len > 0u64);
+    slot.path = path;
+    slot.expected_len = safe_len;
+    slot.flush_count = 0u64;
+    let loaded: u64 = match slot.active {
+        false -> 0u64,
+        true -> blocks? read_blob_from_disk(save_path_view(@slot.path), @mutable destination[0u64..safe_len], safe_len)
+    };
+    slot.loaded_bytes = loaded;
+    slot.last_digest = fnv1a_slice(@$destination, safe_len);
+    loaded
+}
+
+public machine flush_save_blob_if_dirty(
+    slot: @mutable SaveBlobSlot,
+    contents: @[u8],
+    force_write: bool8
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let safe_len: u64 = min_u64(contents.length, slot.expected_len);
+    let now_digest: u64 = fnv1a_slice(contents, safe_len);
+    let should_write: bool8 = slot.active
+        && (slot.path.length > 0u64)
+        && (safe_len > 0u64)
+        && (force_write || (now_digest != slot.last_digest));
+    let wrote_ok: bool8 = match !should_write {
+        true -> false,
+        false -> {
+            let wrote: bool8 = blocks? write_blob_atomic(save_path_view(@slot.path), @contents[0u64..safe_len]);
+            match wrote {
+                true -> {
+                    slot.last_digest = now_digest;
+                    slot.flush_count = slot.flush_count +% 1u64;
+                },
+                false -> {}
+            };
+            wrote
+        }
+    };
+    wrote_ok
+}

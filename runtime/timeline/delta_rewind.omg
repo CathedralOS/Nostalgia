@@ -1,0 +1,1730 @@
+// Console-agnostic pure `reaches none` XOR-RLE & 4 KiB Chunk Delta-Rewind Engine.
+//
+// Unifies rewind state compression and rolling keyframe/generation bookkeeping
+// across all Nostalgia consoles (N64, PS1, GBA, GBC, SNES, NES, GameCube, Wii):
+//   1. Byte-stream XOR-RLE delta codec (`encode_xor_rle_delta` / `decode_xor_rle_delta`
+//      / `apply_xor_rle_delta_in_place`):
+//      - `0x00..0x7E`: skip `(tag + 1)` identical bytes (`1..127` bytes)
+//      - `0x7F, lo, hi`: extended skip `u16_le` identical bytes (`128..65535` bytes)
+//      - `0x80..0xFF`: literal XOR run of `(tag - 127)` bytes (`1..128` bytes)
+//      Unchanged multi-megabyte RAM regions compress to ~3 bytes per 64 KiB!
+//   2. 4 KiB chunk-level XOR diff/apply kernels for `u32`, `u16`, and `u8` backing
+//      stores (used by PS1 Main RAM / VRAM / SPU RAM delta-chunk pools).
+//   3. Generic `DeltaRewindRing` managing up to 128 entries across up to 4 rolling
+//      keyframe/base generations, supporting both ping-pong stack pop (GBA) and
+//      random-access backward/forward scrubbing with branch truncation (PS1/N64).
+
+public const DELTA_REWIND_MAX_SLOTS: u64 = 128u64;
+public const DELTA_REWIND_MAX_BASES: u64 = 4u64;
+public const DELTA_CHUNK_WORDS_4K: u64 = 1024u64; // 4 KiB = 1024 x u32
+
+public data DeltaEncodeResult [copy] {
+    case Ok(bytes_written: u64);
+    case BufferTooSmall;
+    case LengthMismatch;
+}
+
+public data DeltaRewindEntry [copy] {
+    occupied: bool8;
+    is_keyframe: bool8;
+    base_slot: u8;
+    gen_id: u32;
+    arena_off: u64;
+    arena_len: u64;
+    payload_len: u64;
+    frame_number: u64;
+    universe_time_ps: u64;
+    state_hash: u64;
+    dirty_count: u16;
+}
+
+public data DeltaRewindRing {
+    entries: [DeltaRewindEntry; 128];
+    base_gen_id: [u32; 4];
+    arena_used: [u64; 4];
+    max_bases: u8;
+    keyframe_interval: u64;
+    head: u32;
+    count: u32;
+    cursor: u32;
+    active_base: u8;
+    next_gen_id: u32;
+    rebase_count: u32;
+    total_delta_bytes_written: u64;
+    total_raw_bytes_represented: u64;
+}
+
+public machine empty_delta_entry(
+) -> DeltaRewindEntry
+    reaches none
+{
+    DeltaRewindEntry {
+        occupied: false,
+        is_keyframe: false,
+        base_slot: 0u8,
+        gen_id: 0u32,
+        arena_off: 0u64,
+        arena_len: 0u64,
+        payload_len: 0u64,
+        frame_number: 0u64,
+        universe_time_ps: 0u64,
+        state_hash: 0u64,
+        dirty_count: 0u16
+    }
+}
+
+public machine create_delta_rewind_ring(
+    max_bases: u8,
+    keyframe_interval: u64
+) -> DeltaRewindRing
+    reaches none
+{
+    let safe_bases: u8 = match (max_bases >= 1u8) && (max_bases <= 4u8) {
+        true -> max_bases,
+        false -> 2u8
+    };
+    let safe_interval: u64 = match keyframe_interval > 0u64 {
+        true -> keyframe_interval,
+        false -> 8u64
+    };
+    DeltaRewindRing {
+        max_bases: safe_bases,
+        keyframe_interval: safe_interval,
+        head: 0u32,
+        count: 0u32,
+        cursor: 0u32,
+        active_base: 0u8,
+        next_gen_id: 1u32,
+        rebase_count: 0u32,
+        total_delta_bytes_written: 0u64,
+        total_raw_bytes_represented: 0u64,
+        ..
+    }
+}
+
+public machine reset_delta_rewind_ring(
+    ring: @mutable DeltaRewindRing,
+    max_bases: u8,
+    keyframe_interval: u64
+)
+    reaches none
+{
+    let safe_bases: u8 = match (max_bases >= 1u8) && (max_bases <= 4u8) {
+        true -> max_bases,
+        false -> 2u8
+    };
+    let safe_interval: u64 = match keyframe_interval > 0u64 {
+        true -> keyframe_interval,
+        false -> 8u64
+    };
+    ring.max_bases = safe_bases;
+    ring.keyframe_interval = safe_interval;
+    ring.base_gen_id[0u64] = 0u32;
+    ring.base_gen_id[1u64] = 0u32;
+    ring.base_gen_id[2u64] = 0u32;
+    ring.base_gen_id[3u64] = 0u32;
+    ring.arena_used[0u64] = 0u64;
+    ring.arena_used[1u64] = 0u64;
+    ring.arena_used[2u64] = 0u64;
+    ring.arena_used[3u64] = 0u64;
+    ring.head = 0u32;
+    ring.count = 0u32;
+    ring.cursor = 0u32;
+    ring.active_base = 0u8;
+    ring.next_gen_id = 1u32;
+    ring.rebase_count = 0u32;
+    ring.total_delta_bytes_written = 0u64;
+    ring.total_raw_bytes_represented = 0u64;
+    clear_entries(ring, 0u64);
+
+    machine clear_entries(
+        ring: @mutable DeltaRewindRing,
+        slot_index: u64
+    )
+        requires slot_index <= DELTA_REWIND_MAX_SLOTS
+        terminates by DELTA_REWIND_MAX_SLOTS - slot_index
+        reaches none
+    {
+        transition slot_index < DELTA_REWIND_MAX_SLOTS {
+            false -> {},
+            true -> clear_one(ring, slot_index)
+        }
+    }
+
+    machine clear_one(
+        ring: @mutable DeltaRewindRing,
+        slot_index: u64
+    )
+        requires slot_index < DELTA_REWIND_MAX_SLOTS
+        terminates by DELTA_REWIND_MAX_SLOTS - slot_index
+        reaches none
+    {
+        ring.entries[slot_index] = empty_delta_entry();
+        clear_entries(ring, slot_index + 1u64);
+    }
+}
+
+public machine delta_base_index_u64(
+    base_slot: u8
+) -> u64
+    ensures result < DELTA_REWIND_MAX_BASES
+    reaches none
+{
+    (base_slot as u64) & 3u64
+}
+
+public machine delta_next_base_slot(
+    ring: @DeltaRewindRing
+) -> u8
+    reaches none
+{
+    let limit: u8 = match (ring.max_bases >= 1u8) && (ring.max_bases <= 4u8) {
+        true -> ring.max_bases,
+        false -> 2u8
+    };
+    (ring.active_base +% 1u8) % limit
+}
+
+public machine delta_next_generation(
+    ring: @mutable DeltaRewindRing
+) -> u32
+    reaches none
+{
+    let current_gen: u32 = match ring.next_gen_id == 0u32 {
+        true -> 1u32,
+        false -> ring.next_gen_id
+    };
+    let next_val: u32 = current_gen +% 1u32;
+    ring.next_gen_id = match next_val == 0u32 {
+        true -> 1u32,
+        false -> next_val
+    };
+    current_gen
+}
+
+public machine delta_evict_generation(
+    ring: @mutable DeltaRewindRing,
+    gen_id: u32
+)
+    reaches none
+{
+    transition gen_id == 0u32 {
+        true -> {},
+        false -> evict_loop(ring, gen_id, ring.count)
+    }
+
+    machine evict_loop(
+        ring: @mutable DeltaRewindRing,
+        gen_id: u32,
+        remaining: u32
+    )
+        terminates by remaining
+        reaches none
+    {
+        let has_more: bool8 = (remaining > 0u32) && (ring.count > 0u32);
+        transition has_more {
+            false -> {},
+            true -> check_head(ring, gen_id, remaining)
+        }
+    }
+
+    machine check_head(
+        ring: @mutable DeltaRewindRing,
+        gen_id: u32,
+        remaining: u32
+    )
+        requires remaining > 0u32
+        terminates by remaining
+        reaches none
+    {
+        let head_slot: u64 = (ring.head as u64) % DELTA_REWIND_MAX_SLOTS;
+        let matches_gen: bool8 = ring.entries[head_slot].occupied && (ring.entries[head_slot].gen_id == gen_id);
+        transition matches_gen {
+            false -> {},
+            true -> evict_one(ring, gen_id, head_slot, remaining)
+        }
+    }
+
+    machine evict_one(
+        ring: @mutable DeltaRewindRing,
+        gen_id: u32,
+        head_slot: u64,
+        remaining: u32
+    )
+        requires remaining > 0u32 && head_slot < DELTA_REWIND_MAX_SLOTS
+        terminates by remaining
+        reaches none
+    {
+        ring.entries[head_slot].occupied = false;
+        ring.head = ((ring.head +% 1u32) % (DELTA_REWIND_MAX_SLOTS as u32));
+        ring.count = ring.count -| 1u32;
+        evict_loop(ring, gen_id, remaining - 1u32);
+    }
+}
+
+public machine delta_reserve_push_slot(
+    ring: @mutable DeltaRewindRing
+) -> u64
+    ensures result < DELTA_REWIND_MAX_SLOTS
+    reaches none
+{
+    let cap_u32: u32 = DELTA_REWIND_MAX_SLOTS as u32;
+    match ring.count >= cap_u32 {
+        true -> {
+            let evict_slot: u64 = (ring.head % cap_u32) as u64;
+            ring.entries[evict_slot].occupied = false;
+            ring.head = (ring.head +% 1u32) % cap_u32;
+            ring.count = cap_u32 - 1u32;
+        },
+        false -> {}
+    };
+    ((ring.head +% ring.count) % cap_u32) as u64
+}
+
+public machine delta_slot_at_logical_index(
+    ring: @DeltaRewindRing,
+    logical_index: u32
+) -> u64
+    ensures result < DELTA_REWIND_MAX_SLOTS
+    reaches none
+{
+    let cap_u32: u32 = DELTA_REWIND_MAX_SLOTS as u32;
+    ((ring.head +% logical_index) % cap_u32) as u64
+}
+
+public machine delta_begin_base_generation(
+    ring: @mutable DeltaRewindRing,
+    target_base: u8,
+    arena_off: u64,
+    payload_len: u64,
+    frame_number: u64,
+    universe_time_ps: u64,
+    state_hash: u64,
+    count_as_rebase: bool8
+) -> u64
+    ensures result < DELTA_REWIND_MAX_SLOTS
+    reaches none
+{
+    let base_idx: u64 = delta_base_index_u64(target_base);
+    let old_gen: u32 = ring.base_gen_id[base_idx];
+    delta_evict_generation(ring, old_gen);
+    let new_gen: u32 = delta_next_generation(ring);
+    ring.base_gen_id[base_idx] = new_gen;
+    ring.arena_used[base_idx] = 0u64;
+    ring.active_base = (base_idx & 3u64) as u8;
+    match count_as_rebase {
+        true -> {
+            ring.rebase_count = ring.rebase_count +% 1u32;
+        },
+        false -> {}
+    };
+    let slot: u64 = delta_reserve_push_slot(ring);
+    ring.entries[slot] = DeltaRewindEntry {
+        occupied: true,
+        is_keyframe: true,
+        base_slot: ring.active_base,
+        gen_id: new_gen,
+        arena_off: arena_off,
+        arena_len: 0u64,
+        payload_len: payload_len,
+        frame_number: frame_number,
+        universe_time_ps: universe_time_ps,
+        state_hash: state_hash,
+        dirty_count: 0u16
+    };
+    ring.count = ring.count +% 1u32;
+    ring.cursor = ring.count -| 1u32;
+    ring.total_raw_bytes_represented = ring.total_raw_bytes_represented +% payload_len;
+    slot
+}
+
+public machine delta_commit_entry(
+    ring: @mutable DeltaRewindRing,
+    slot: u64,
+    base_slot: u8,
+    arena_off: u64,
+    bytes_written: u64,
+    payload_len: u64,
+    frame_number: u64,
+    universe_time_ps: u64,
+    state_hash: u64,
+    dirty_count: u16
+)
+    requires slot < DELTA_REWIND_MAX_SLOTS
+    reaches none
+{
+    let base_idx: u64 = delta_base_index_u64(base_slot);
+    ring.arena_used[base_idx] = ring.arena_used[base_idx] +| bytes_written;
+    ring.entries[slot] = DeltaRewindEntry {
+        occupied: true,
+        is_keyframe: false,
+        base_slot: (base_idx & 3u64) as u8,
+        gen_id: ring.base_gen_id[base_idx],
+        arena_off: arena_off,
+        arena_len: bytes_written,
+        payload_len: payload_len,
+        frame_number: frame_number,
+        universe_time_ps: universe_time_ps,
+        state_hash: state_hash,
+        dirty_count: dirty_count
+    };
+    ring.count = ring.count +% 1u32;
+    ring.cursor = ring.count -| 1u32;
+    ring.total_delta_bytes_written = ring.total_delta_bytes_written +% bytes_written;
+    ring.total_raw_bytes_represented = ring.total_raw_bytes_represented +% payload_len;
+}
+
+public machine delta_truncate_after_cursor(
+    ring: @mutable DeltaRewindRing
+)
+    reaches none
+{
+    let keep_count: u32 = match ring.count == 0u32 {
+        true -> 0u32,
+        false -> match (ring.cursor +% 1u32) < ring.count {
+            true -> ring.cursor +% 1u32,
+            false -> ring.count
+        }
+    };
+    clear_tail(ring, keep_count, ring.count);
+    ring.count = keep_count;
+
+    machine clear_tail(
+        ring: @mutable DeltaRewindRing,
+        index: u32,
+        limit: u32
+    )
+        terminates by limit -| index
+        reaches none
+    {
+        transition index < limit {
+            false -> {},
+            true -> clear_one(ring, index, limit)
+        }
+    }
+
+    machine clear_one(
+        ring: @mutable DeltaRewindRing,
+        index: u32,
+        limit: u32
+    )
+        requires index < limit
+        terminates by limit - index
+        reaches none
+    {
+        let phys_slot: u64 = delta_slot_at_logical_index(ring, index);
+        ring.entries[phys_slot].occupied = false;
+        clear_tail(ring, index + 1u32, limit);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte-Stream XOR-RLE Delta Codec (`reaches none`)
+// ---------------------------------------------------------------------------
+
+public machine encode_xor_rle_delta(
+    current: @[u8],
+    base: @[u8],
+    out_delta: @mutable [u8]
+) -> DeltaEncodeResult
+    reaches none
+{
+    transition current.length != base.length {
+        true -> DeltaEncodeResult::LengthMismatch,
+        false -> encode_loop(current, base, out_delta, 0u64, 0u64)
+    }
+
+    machine encode_loop(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_pos: u64,
+        dst_pos: u64
+    ) -> DeltaEncodeResult
+        requires current.length == base.length && src_pos <= current.length && dst_pos <= out_delta.length
+        terminates by current.length - src_pos
+        reaches none
+    {
+        transition src_pos < current.length {
+            false -> DeltaEncodeResult::Ok { bytes_written: dst_pos },
+            true -> classify_run(current, base, out_delta, src_pos, dst_pos)
+        }
+    }
+
+    machine classify_run(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_pos: u64,
+        dst_pos: u64
+    ) -> DeltaEncodeResult
+        requires current.length == base.length && src_pos < current.length && dst_pos <= out_delta.length
+        terminates by current.length - src_pos
+        reaches none
+    {
+        transition current[src_pos] == base[src_pos] {
+            true -> emit_zero_run(current, base, out_delta, src_pos, dst_pos),
+            false -> emit_diff_run(current, base, out_delta, src_pos, dst_pos)
+        }
+    }
+
+    machine scan_zero_len(
+        cur_win: @[u8],
+        base_win: @[u8],
+        cur_len: u64
+    ) -> u64
+        requires cur_win.length == base_win.length && cur_win.length >= 1u64 && cur_len >= 1u64 && cur_len <= cur_win.length
+        ensures result >= 1u64 && result <= cur_win.length
+        terminates by cur_win.length - cur_len
+        reaches none
+    {
+        transition cur_len < cur_win.length {
+            false -> cur_len,
+            true -> step_zero(cur_win, base_win, cur_len)
+        }
+    }
+
+    machine step_zero(
+        cur_win: @[u8],
+        base_win: @[u8],
+        cur_len: u64
+    ) -> u64
+        requires cur_win.length == base_win.length && cur_win.length >= 1u64 && cur_len >= 1u64 && cur_len < cur_win.length
+        ensures result >= 1u64 && result <= cur_win.length
+        terminates by cur_win.length - cur_len
+        reaches none
+    {
+        transition (cur_win.length - cur_len) >= 4u64 {
+            true -> check_word_zero(cur_win, base_win, cur_len),
+            false -> check_byte_zero(cur_win, base_win, cur_len)
+        }
+    }
+
+    machine check_word_zero(
+        cur_win: @[u8],
+        base_win: @[u8],
+        cur_len: u64
+    ) -> u64
+        requires cur_win.length == base_win.length && cur_win.length >= 1u64 && cur_len >= 1u64 && cur_len < cur_win.length && (cur_win.length - cur_len) >= 4u64
+        ensures result >= 1u64 && result <= cur_win.length
+        terminates by cur_win.length - cur_len
+        reaches none
+    {
+        let eq4: bool8 = (cur_win[cur_len] == base_win[cur_len])
+            && (cur_win[cur_len + 1u64] == base_win[cur_len + 1u64])
+            && (cur_win[cur_len + 2u64] == base_win[cur_len + 2u64])
+            && (cur_win[cur_len + 3u64] == base_win[cur_len + 3u64]);
+        transition eq4 {
+            true -> scan_zero_len(cur_win, base_win, cur_len + 4u64),
+            false -> check_byte_zero(cur_win, base_win, cur_len)
+        }
+    }
+
+    machine check_byte_zero(
+        cur_win: @[u8],
+        base_win: @[u8],
+        cur_len: u64
+    ) -> u64
+        requires cur_win.length == base_win.length && cur_win.length >= 1u64 && cur_len >= 1u64 && cur_len < cur_win.length
+        ensures result >= 1u64 && result <= cur_win.length
+        terminates by cur_win.length - cur_len
+        reaches none
+    {
+        transition cur_win[cur_len] == base_win[cur_len] {
+            false -> cur_len,
+            true -> scan_zero_len(cur_win, base_win, cur_len + 1u64)
+        }
+    }
+
+    machine min_span(
+        left: u64,
+        right: u64
+    ) -> u64
+        requires left >= 1u64 && right >= 1u64
+        ensures result >= 1u64 && result <= left && result <= right
+        reaches none
+    {
+        transition left <= right {
+            true -> left,
+            false -> right
+        }
+    }
+
+    machine emit_zero_run(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_pos: u64,
+        dst_pos: u64
+    ) -> DeltaEncodeResult
+        requires current.length == base.length && src_pos < current.length && dst_pos <= out_delta.length && current[src_pos] == base[src_pos]
+        terminates by current.length - src_pos
+        reaches none
+    {
+        let rem: u64 = current.length - src_pos;
+        let max_span: u64 = min_span(rem, 65535u64);
+        let run_len: u64 = scan_zero_len(@current[src_pos..(src_pos + max_span)], @base[src_pos..(src_pos + max_span)], 1u64);
+        transition run_len <= 127u64 {
+            true -> write_short_zero(current, base, out_delta, src_pos, dst_pos, run_len),
+            false -> write_long_zero(current, base, out_delta, src_pos, dst_pos, run_len)
+        }
+    }
+
+    machine write_short_zero(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_pos: u64,
+        dst_pos: u64,
+        run_len: u64
+    ) -> DeltaEncodeResult
+        requires current.length == base.length && src_pos < current.length && run_len >= 1u64 && run_len <= 127u64 && run_len <= (current.length - src_pos) && dst_pos <= out_delta.length
+        terminates by current.length - src_pos
+        reaches none
+    {
+        transition dst_pos < out_delta.length {
+            false -> DeltaEncodeResult::BufferTooSmall,
+            true -> commit_short_zero(current, base, out_delta, src_pos, dst_pos, run_len)
+        }
+    }
+
+    machine commit_short_zero(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_pos: u64,
+        dst_pos: u64,
+        run_len: u64
+    ) -> DeltaEncodeResult
+        requires current.length == base.length && src_pos < current.length && run_len >= 1u64 && run_len <= 127u64 && run_len <= (current.length - src_pos) && dst_pos < out_delta.length
+        terminates by current.length - src_pos
+        reaches none
+    {
+        out_delta[dst_pos] = (run_len - 1u64) as u8;
+        encode_loop(current, base, out_delta, src_pos + run_len, dst_pos + 1u64)
+    }
+
+    machine write_long_zero(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_pos: u64,
+        dst_pos: u64,
+        run_len: u64
+    ) -> DeltaEncodeResult
+        requires current.length == base.length && src_pos < current.length && run_len >= 128u64 && run_len <= 65535u64 && run_len <= (current.length - src_pos) && dst_pos <= out_delta.length
+        terminates by current.length - src_pos
+        reaches none
+    {
+        transition (out_delta.length - dst_pos) >= 3u64 {
+            false -> DeltaEncodeResult::BufferTooSmall,
+            true -> commit_long_zero(current, base, out_delta, src_pos, dst_pos, run_len)
+        }
+    }
+
+    machine commit_long_zero(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_pos: u64,
+        dst_pos: u64,
+        run_len: u64
+    ) -> DeltaEncodeResult
+        requires current.length == base.length && src_pos < current.length && run_len >= 128u64 && run_len <= 65535u64 && run_len <= (current.length - src_pos) && dst_pos <= out_delta.length && (out_delta.length - dst_pos) >= 3u64
+        terminates by current.length - src_pos
+        reaches none
+    {
+        out_delta[dst_pos] = 0x7Fu8;
+        out_delta[dst_pos + 1u64] = (run_len & 0xFFu64) as u8;
+        out_delta[dst_pos + 2u64] = ((run_len >>% 8u64) & 0xFFu64) as u8;
+        encode_loop(current, base, out_delta, src_pos + run_len, dst_pos + 3u64)
+    }
+
+    machine scan_diff_len(
+        cur_win: @[u8],
+        base_win: @[u8],
+        cur_len: u64
+    ) -> u64
+        requires cur_win.length == base_win.length && cur_win.length >= 1u64 && cur_len >= 1u64 && cur_len <= cur_win.length
+        ensures result >= 1u64 && result <= cur_win.length
+        terminates by cur_win.length - cur_len
+        reaches none
+    {
+        transition cur_len < cur_win.length {
+            false -> cur_len,
+            true -> check_diff_byte(cur_win, base_win, cur_len)
+        }
+    }
+
+    machine check_diff_byte(
+        cur_win: @[u8],
+        base_win: @[u8],
+        cur_len: u64
+    ) -> u64
+        requires cur_win.length == base_win.length && cur_win.length >= 1u64 && cur_len >= 1u64 && cur_len < cur_win.length
+        ensures result >= 1u64 && result <= cur_win.length
+        terminates by cur_win.length - cur_len
+        reaches none
+    {
+        transition cur_win[cur_len] != base_win[cur_len] {
+            false -> cur_len,
+            true -> scan_diff_len(cur_win, base_win, cur_len + 1u64)
+        }
+    }
+
+    machine emit_diff_run(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_pos: u64,
+        dst_pos: u64
+    ) -> DeltaEncodeResult
+        requires current.length == base.length && src_pos < current.length && dst_pos <= out_delta.length && current[src_pos] != base[src_pos]
+        terminates by current.length - src_pos
+        reaches none
+    {
+        let rem: u64 = current.length - src_pos;
+        let max_span: u64 = min_span(rem, 128u64);
+        let run_len: u64 = scan_diff_len(@current[src_pos..(src_pos + max_span)], @base[src_pos..(src_pos + max_span)], 1u64);
+        let needed: u64 = 1u64 + run_len;
+        transition (out_delta.length - dst_pos) >= needed {
+            false -> DeltaEncodeResult::BufferTooSmall,
+            true -> commit_diff_run(current, base, out_delta, src_pos, dst_pos, run_len)
+        }
+    }
+
+    machine commit_diff_run(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_pos: u64,
+        dst_pos: u64,
+        run_len: u64
+    ) -> DeltaEncodeResult
+        requires current.length == base.length && src_pos < current.length && run_len >= 1u64 && run_len <= 128u64 && run_len <= (current.length - src_pos) && dst_pos <= out_delta.length && (out_delta.length - dst_pos) >= (1u64 + run_len)
+        terminates by current.length - src_pos
+        reaches none
+    {
+        out_delta[dst_pos] = (127u64 + run_len) as u8;
+        write_xor_bytes(current, base, out_delta, src_pos, dst_pos + 1u64, 0u64, run_len);
+        encode_loop(current, base, out_delta, src_pos + run_len, dst_pos + 1u64 + run_len)
+    }
+
+    machine write_xor_bytes(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_base: u64,
+        dst_base: u64,
+        offset: u64,
+        run_len: u64
+    )
+        requires current.length == base.length && src_base <= current.length && run_len <= (current.length - src_base) && dst_base <= out_delta.length && run_len <= (out_delta.length - dst_base) && offset <= run_len
+        terminates by run_len - offset
+        reaches none
+    {
+        transition offset < run_len {
+            false -> {},
+            true -> write_one_xor(current, base, out_delta, src_base, dst_base, offset, run_len)
+        }
+    }
+
+    machine write_one_xor(
+        current: @[u8],
+        base: @[u8],
+        out_delta: @mutable [u8],
+        src_base: u64,
+        dst_base: u64,
+        offset: u64,
+        run_len: u64
+    )
+        requires current.length == base.length && src_base <= current.length && run_len <= (current.length - src_base) && dst_base <= out_delta.length && run_len <= (out_delta.length - dst_base) && offset < run_len
+        terminates by run_len - offset
+        reaches none
+    {
+        out_delta[dst_base + offset] = current[src_base + offset] ^ base[src_base + offset];
+        write_xor_bytes(current, base, out_delta, src_base, dst_base, offset + 1u64, run_len);
+    }
+}
+
+// Reconstruct `dst` from `base` + XOR-RLE `delta` in one pass.
+public machine decode_xor_rle_delta(
+    base: @[u8],
+    delta: @[u8],
+    dst: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    transition base.length != dst.length {
+        true -> false,
+        false -> decode_loop(base, delta, dst, 0u64, 0u64)
+    }
+
+    machine decode_loop(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        delta_pos: u64,
+        out_pos: u64
+    ) -> bool8
+        requires base.length == dst.length && delta_pos <= delta.length && out_pos <= dst.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        transition delta_pos < delta.length {
+            false -> out_pos == dst.length,
+            true -> decode_token(base, delta, dst, delta_pos, out_pos)
+        }
+    }
+
+    machine decode_token(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        delta_pos: u64,
+        out_pos: u64
+    ) -> bool8
+        requires base.length == dst.length && delta_pos < delta.length && out_pos <= dst.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        let tag: u8 = delta[delta_pos];
+        transition {
+            tag < 0x7Fu8 -> decode_skip(base, delta, dst, delta_pos + 1u64, out_pos, (tag as u64) + 1u64),
+            tag == 0x7Fu8 -> decode_long_skip(base, delta, dst, delta_pos, out_pos),
+            _ -> decode_xor_run(base, delta, dst, delta_pos + 1u64, out_pos, (tag as u64) - 127u64)
+        }
+    }
+
+    machine decode_long_skip(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        delta_pos: u64,
+        out_pos: u64
+    ) -> bool8
+        requires base.length == dst.length && delta_pos < delta.length && out_pos <= dst.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        transition (delta.length - delta_pos) >= 3u64 {
+            false -> false,
+            true -> read_long_skip_len(base, delta, dst, delta_pos, out_pos)
+        }
+    }
+
+    machine read_long_skip_len(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        delta_pos: u64,
+        out_pos: u64
+    ) -> bool8
+        requires base.length == dst.length && delta_pos < delta.length && (delta.length - delta_pos) >= 3u64 && out_pos <= dst.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        let skip_len: u64 = (delta[delta_pos + 1u64] as u64) | ((delta[delta_pos + 2u64] as u64) <<% 8u64);
+        decode_skip(base, delta, dst, delta_pos + 3u64, out_pos, skip_len)
+    }
+
+    machine decode_skip(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        next_delta_pos: u64,
+        out_pos: u64,
+        skip_len: u64
+    ) -> bool8
+        requires base.length == dst.length && next_delta_pos <= delta.length && out_pos <= dst.length
+        terminates by delta.length - next_delta_pos
+        reaches none
+    {
+        transition skip_len <= (dst.length - out_pos) {
+            false -> false,
+            true -> copy_base_span(base, delta, dst, next_delta_pos, out_pos, skip_len)
+        }
+    }
+
+    machine copy_base_span(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        next_delta_pos: u64,
+        out_pos: u64,
+        skip_len: u64
+    ) -> bool8
+        requires base.length == dst.length && next_delta_pos <= delta.length && out_pos <= dst.length && skip_len <= (dst.length - out_pos)
+        terminates by delta.length - next_delta_pos
+        reaches none
+    {
+        copy_range(base, dst, out_pos, 0u64, skip_len);
+        decode_loop(base, delta, dst, next_delta_pos, out_pos + skip_len)
+    }
+
+    machine copy_range(
+        base: @[u8],
+        dst: @mutable [u8],
+        start_pos: u64,
+        offset: u64,
+        run_len: u64
+    )
+        requires base.length == dst.length && start_pos <= dst.length && run_len <= (dst.length - start_pos) && offset <= run_len
+        terminates by run_len - offset
+        reaches none
+    {
+        transition offset < run_len {
+            false -> {},
+            true -> copy_one(base, dst, start_pos, offset, run_len)
+        }
+    }
+
+    machine copy_one(
+        base: @[u8],
+        dst: @mutable [u8],
+        start_pos: u64,
+        offset: u64,
+        run_len: u64
+    )
+        requires base.length == dst.length && start_pos <= dst.length && run_len <= (dst.length - start_pos) && offset < run_len
+        terminates by run_len - offset
+        reaches none
+    {
+        dst[start_pos + offset] = base[start_pos + offset];
+        copy_range(base, dst, start_pos, offset + 1u64, run_len);
+    }
+
+    machine decode_xor_run(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        delta_pos: u64,
+        out_pos: u64,
+        run_len: u64
+    ) -> bool8
+        requires base.length == dst.length && delta_pos <= delta.length && out_pos <= dst.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        let fits: bool8 = (run_len <= (delta.length - delta_pos)) && (run_len <= (dst.length - out_pos));
+        transition fits {
+            false -> false,
+            true -> apply_xor_span(base, delta, dst, delta_pos, out_pos, run_len)
+        }
+    }
+
+    machine apply_xor_span(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        delta_pos: u64,
+        out_pos: u64,
+        run_len: u64
+    ) -> bool8
+        requires base.length == dst.length && delta_pos <= delta.length && out_pos <= dst.length && run_len <= (delta.length - delta_pos) && run_len <= (dst.length - out_pos)
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        xor_range(base, delta, dst, delta_pos, out_pos, 0u64, run_len);
+        decode_loop(base, delta, dst, delta_pos + run_len, out_pos + run_len)
+    }
+
+    machine xor_range(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        delta_start: u64,
+        out_start: u64,
+        offset: u64,
+        run_len: u64
+    )
+        requires base.length == dst.length && delta_start <= delta.length && out_start <= dst.length && run_len <= (delta.length - delta_start) && run_len <= (dst.length - out_start) && offset <= run_len
+        terminates by run_len - offset
+        reaches none
+    {
+        transition offset < run_len {
+            false -> {},
+            true -> xor_one(base, delta, dst, delta_start, out_start, offset, run_len)
+        }
+    }
+
+    machine xor_one(
+        base: @[u8],
+        delta: @[u8],
+        dst: @mutable [u8],
+        delta_start: u64,
+        out_start: u64,
+        offset: u64,
+        run_len: u64
+    )
+        requires base.length == dst.length && delta_start <= delta.length && out_start <= dst.length && run_len <= (delta.length - delta_start) && run_len <= (dst.length - out_start) && offset < run_len
+        terminates by run_len - offset
+        reaches none
+    {
+        dst[out_start + offset] = base[out_start + offset] ^ delta[delta_start + offset];
+        xor_range(base, delta, dst, delta_start, out_start, offset + 1u64, run_len);
+    }
+}
+
+// Apply an XOR-RLE delta in-place onto `target` (which currently holds `base`).
+public machine apply_xor_rle_delta_in_place(
+    target: @mutable [u8],
+    delta: @[u8]
+) -> bool8
+    reaches none
+{
+    apply_loop(target, delta, 0u64, 0u64)
+
+    machine apply_loop(
+        target: @mutable [u8],
+        delta: @[u8],
+        delta_pos: u64,
+        out_pos: u64
+    ) -> bool8
+        requires delta_pos <= delta.length && out_pos <= target.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        transition delta_pos < delta.length {
+            false -> out_pos == target.length,
+            true -> apply_token(target, delta, delta_pos, out_pos)
+        }
+    }
+
+    machine apply_token(
+        target: @mutable [u8],
+        delta: @[u8],
+        delta_pos: u64,
+        out_pos: u64
+    ) -> bool8
+        requires delta_pos < delta.length && out_pos <= target.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        let tag: u8 = delta[delta_pos];
+        transition {
+            tag < 0x7Fu8 -> skip_in_place(target, delta, delta_pos + 1u64, out_pos, (tag as u64) + 1u64),
+            tag == 0x7Fu8 -> long_skip_in_place(target, delta, delta_pos, out_pos),
+            _ -> xor_in_place(target, delta, delta_pos + 1u64, out_pos, (tag as u64) - 127u64)
+        }
+    }
+
+    machine long_skip_in_place(
+        target: @mutable [u8],
+        delta: @[u8],
+        delta_pos: u64,
+        out_pos: u64
+    ) -> bool8
+        requires delta_pos < delta.length && out_pos <= target.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        transition (delta.length - delta_pos) >= 3u64 {
+            false -> false,
+            true -> read_long_len(target, delta, delta_pos, out_pos)
+        }
+    }
+
+    machine read_long_len(
+        target: @mutable [u8],
+        delta: @[u8],
+        delta_pos: u64,
+        out_pos: u64
+    ) -> bool8
+        requires delta_pos < delta.length && (delta.length - delta_pos) >= 3u64 && out_pos <= target.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        let skip_len: u64 = (delta[delta_pos + 1u64] as u64) | ((delta[delta_pos + 2u64] as u64) <<% 8u64);
+        skip_in_place(target, delta, delta_pos + 3u64, out_pos, skip_len)
+    }
+
+    machine skip_in_place(
+        target: @mutable [u8],
+        delta: @[u8],
+        next_delta_pos: u64,
+        out_pos: u64,
+        skip_len: u64
+    ) -> bool8
+        requires next_delta_pos <= delta.length && out_pos <= target.length
+        terminates by delta.length - next_delta_pos
+        reaches none
+    {
+        transition skip_len <= (target.length - out_pos) {
+            false -> false,
+            true -> apply_loop(target, delta, next_delta_pos, out_pos + skip_len)
+        }
+    }
+
+    machine xor_in_place(
+        target: @mutable [u8],
+        delta: @[u8],
+        delta_pos: u64,
+        out_pos: u64,
+        run_len: u64
+    ) -> bool8
+        requires delta_pos <= delta.length && out_pos <= target.length
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        let fits: bool8 = (run_len <= (delta.length - delta_pos)) && (run_len <= (target.length - out_pos));
+        transition fits {
+            false -> false,
+            true -> do_xor(target, delta, delta_pos, out_pos, run_len)
+        }
+    }
+
+    machine do_xor(
+        target: @mutable [u8],
+        delta: @[u8],
+        delta_pos: u64,
+        out_pos: u64,
+        run_len: u64
+    ) -> bool8
+        requires delta_pos <= delta.length && out_pos <= target.length && run_len <= (delta.length - delta_pos) && run_len <= (target.length - out_pos)
+        terminates by delta.length - delta_pos
+        reaches none
+    {
+        xor_loop(target, delta, delta_pos, out_pos, 0u64, run_len);
+        apply_loop(target, delta, delta_pos + run_len, out_pos + run_len)
+    }
+
+    machine xor_loop(
+        target: @mutable [u8],
+        delta: @[u8],
+        delta_start: u64,
+        out_start: u64,
+        offset: u64,
+        run_len: u64
+    )
+        requires delta_start <= delta.length && out_start <= target.length && run_len <= (delta.length - delta_start) && run_len <= (target.length - out_start) && offset <= run_len
+        terminates by run_len - offset
+        reaches none
+    {
+        transition offset < run_len {
+            false -> {},
+            true -> xor_byte(target, delta, delta_start, out_start, offset, run_len)
+        }
+    }
+
+    machine xor_byte(
+        target: @mutable [u8],
+        delta: @[u8],
+        delta_start: u64,
+        out_start: u64,
+        offset: u64,
+        run_len: u64
+    )
+        requires delta_start <= delta.length && out_start <= target.length && run_len <= (delta.length - delta_start) && run_len <= (target.length - out_start) && offset < run_len
+        terminates by run_len - offset
+        reaches none
+    {
+        target[out_start + offset] = target[out_start + offset] ^ delta[delta_start + offset];
+        xor_loop(target, delta, delta_start, out_start, offset + 1u64, run_len);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Blob Delta-Rewind Push / Restore (Keyframe + XOR-RLE Arena)
+// ---------------------------------------------------------------------------
+
+machine copy_blob_bytes(
+    src: @[u8],
+    dst: @mutable [u8],
+    count: u64
+)
+    requires count <= src.length && count <= dst.length
+    reaches none
+{
+    copy_loop(src, dst, 0u64, count);
+
+    machine copy_loop(
+        src: @[u8],
+        dst: @mutable [u8],
+        offset: u64,
+        count: u64
+    )
+        requires count <= src.length && count <= dst.length && offset <= count
+        terminates by count - offset
+        reaches none
+    {
+        transition offset < count {
+            false -> {},
+            true -> copy_one(src, dst, offset, count)
+        }
+    }
+
+    machine copy_one(
+        src: @[u8],
+        dst: @mutable [u8],
+        offset: u64,
+        count: u64
+    )
+        requires count <= src.length && count <= dst.length && offset < count
+        terminates by count - offset
+        reaches none
+    {
+        dst[offset] = src[offset];
+        copy_loop(src, dst, offset + 1u64, count);
+    }
+}
+
+// Record a serialized console state blob (`current_blob`) into a ping-pong
+// dual-base keyframe + XOR-RLE delta arena (`base_stride` per base slot,
+// `delta_half_stride` per base generation inside `delta_arena`).
+public machine delta_ring_record_blob(
+    ring: @mutable DeltaRewindRing,
+    base_arena: @mutable [u8],
+    base_stride: u64,
+    delta_arena: @mutable [u8],
+    delta_half_stride: u64,
+    current_blob: @[u8],
+    frame_number: u64,
+    universe_time_ps: u64,
+    state_hash: u64
+) -> bool8
+    reaches none
+{
+    let valid_cfg: bool8 = (current_blob.length > 0u64)
+        && (current_blob.length <= base_stride)
+        && (base_stride <= base_arena.length)
+        && (base_stride <= (base_arena.length - base_stride))
+        && (delta_half_stride > 0u64)
+        && (delta_half_stride <= delta_arena.length)
+        && (delta_half_stride <= (delta_arena.length - delta_half_stride));
+    transition !valid_cfg {
+        true -> false,
+        false -> record_checked(ring, base_arena, base_stride, delta_arena, delta_half_stride, current_blob, frame_number, universe_time_ps, state_hash)
+    }
+
+    machine record_checked(
+        ring: @mutable DeltaRewindRing,
+        base_arena: @mutable [u8],
+        base_stride: u64,
+        delta_arena: @mutable [u8],
+        delta_half_stride: u64,
+        current_blob: @[u8],
+        frame_number: u64,
+        universe_time_ps: u64,
+        state_hash: u64
+    ) -> bool8
+        requires current_blob.length > 0u64 && current_blob.length <= base_stride && base_stride <= base_arena.length && base_stride <= (base_arena.length - base_stride) && delta_half_stride > 0u64 && delta_half_stride <= delta_arena.length && delta_half_stride <= (delta_arena.length - delta_half_stride)
+        reaches none
+    {
+        // Truncate any future branch if caller scrubbed backward before recording.
+        delta_truncate_after_cursor(ring);
+        let active_idx: u64 = (ring.active_base as u64) & 1u64;
+        let has_base: bool8 = (ring.count > 0u32) && (ring.base_gen_id[active_idx] != 0u32);
+        let periodic_rebase: bool8 = (ring.keyframe_interval > 0u64) && (((ring.count as u64) % ring.keyframe_interval) == 0u64);
+        let prev_slot: u64 = match ring.count > 0u32 {
+            true -> delta_slot_at_logical_index(ring, ring.count - 1u32),
+            false -> 0u64
+        };
+        let len_changed: bool8 = has_base && (ring.entries[prev_slot].payload_len != current_blob.length);
+        let need_rebase: bool8 = !has_base || periodic_rebase || len_changed;
+        transition need_rebase {
+            true -> store_keyframe(ring, base_arena, base_stride, delta_half_stride, current_blob, frame_number, universe_time_ps, state_hash, has_base),
+            false -> try_store_delta(ring, base_arena, base_stride, delta_arena, delta_half_stride, current_blob, frame_number, universe_time_ps, state_hash, active_idx)
+        }
+    }
+
+    machine store_keyframe(
+        ring: @mutable DeltaRewindRing,
+        base_arena: @mutable [u8],
+        base_stride: u64,
+        delta_half_stride: u64,
+        current_blob: @[u8],
+        frame_number: u64,
+        universe_time_ps: u64,
+        state_hash: u64,
+        is_rebase: bool8
+    ) -> bool8
+        requires current_blob.length > 0u64 && current_blob.length <= base_stride && base_stride <= base_arena.length && base_stride <= (base_arena.length - base_stride)
+        reaches none
+    {
+        let target_base: u8 = match is_rebase {
+            false -> 0u8,
+            true -> match (ring.active_base & 1u8) == 0u8 {
+                true -> 1u8,
+                false -> 0u8
+            }
+        };
+        let base_off: u64 = match target_base == 0u8 {
+            true -> 0u64,
+            false -> base_stride
+        };
+        let delta_off: u64 = match target_base == 0u8 {
+            true -> 0u64,
+            false -> delta_half_stride
+        };
+        copy_blob_bytes(current_blob, @mutable base_arena[base_off..(base_off + current_blob.length)], current_blob.length);
+        _ = delta_begin_base_generation(ring, target_base, delta_off, current_blob.length, frame_number, universe_time_ps, state_hash, is_rebase);
+        true
+    }
+
+    machine try_store_delta(
+        ring: @mutable DeltaRewindRing,
+        base_arena: @mutable [u8],
+        base_stride: u64,
+        delta_arena: @mutable [u8],
+        delta_half_stride: u64,
+        current_blob: @[u8],
+        frame_number: u64,
+        universe_time_ps: u64,
+        state_hash: u64,
+        active_idx: u64
+    ) -> bool8
+        requires active_idx < 2u64 && current_blob.length > 0u64 && current_blob.length <= base_stride && base_stride <= base_arena.length && base_stride <= (base_arena.length - base_stride) && delta_half_stride > 0u64 && delta_half_stride <= delta_arena.length && delta_half_stride <= (delta_arena.length - delta_half_stride)
+        reaches none
+    {
+        let used: u64 = ring.arena_used[active_idx];
+        transition used >= delta_half_stride {
+            true -> store_keyframe(ring, base_arena, base_stride, delta_half_stride, current_blob, frame_number, universe_time_ps, state_hash, true),
+            false -> encode_into_half(ring, base_arena, base_stride, delta_arena, delta_half_stride, current_blob, frame_number, universe_time_ps, state_hash, active_idx, used)
+        }
+    }
+
+    machine encode_into_half(
+        ring: @mutable DeltaRewindRing,
+        base_arena: @mutable [u8],
+        base_stride: u64,
+        delta_arena: @mutable [u8],
+        delta_half_stride: u64,
+        current_blob: @[u8],
+        frame_number: u64,
+        universe_time_ps: u64,
+        state_hash: u64,
+        active_idx: u64,
+        used: u64
+    ) -> bool8
+        requires active_idx < 2u64 && used < delta_half_stride && current_blob.length > 0u64 && current_blob.length <= base_stride && base_stride <= base_arena.length && base_stride <= (base_arena.length - base_stride) && delta_half_stride <= delta_arena.length && delta_half_stride <= (delta_arena.length - delta_half_stride)
+        reaches none
+    {
+        let base_off: u64 = match active_idx == 0u64 {
+            true -> 0u64,
+            false -> base_stride
+        };
+        let half_off: u64 = match active_idx == 0u64 {
+            true -> 0u64,
+            false -> delta_half_stride
+        };
+        let write_off: u64 = half_off + used;
+        let write_end: u64 = half_off + delta_half_stride;
+        let enc_res: DeltaEncodeResult = encode_xor_rle_delta(
+            current_blob,
+            @base_arena[base_off..(base_off + current_blob.length)],
+            @mutable delta_arena[write_off..write_end]
+        );
+        transition enc_res {
+            DeltaEncodeResult::Ok { bytes_written } -> commit_ok(ring, active_idx, write_off, bytes_written, current_blob.length, frame_number, universe_time_ps, state_hash),
+            _ -> store_keyframe(ring, base_arena, base_stride, delta_half_stride, current_blob, frame_number, universe_time_ps, state_hash, true)
+        }
+    }
+
+    machine commit_ok(
+        ring: @mutable DeltaRewindRing,
+        active_idx: u64,
+        write_off: u64,
+        bytes_written: u64,
+        payload_len: u64,
+        frame_number: u64,
+        universe_time_ps: u64,
+        state_hash: u64
+    ) -> bool8
+        requires active_idx < 2u64
+        reaches none
+    {
+        let slot: u64 = delta_reserve_push_slot(ring);
+        delta_commit_entry(ring, slot, active_idx as u8, write_off, bytes_written, payload_len, frame_number, universe_time_ps, state_hash, 0u16);
+        true
+    }
+}
+
+// Reconstruct logical entry `logical_index` (0 .. ring.count - 1) into `out_blob`.
+// Returns reconstructed byte length (0 on failure).
+public machine delta_ring_restore_blob(
+    ring: @mutable DeltaRewindRing,
+    base_arena: @[u8],
+    base_stride: u64,
+    delta_arena: @[u8],
+    logical_index: u32,
+    out_blob: @mutable [u8]
+) -> u64
+    ensures result <= out_blob.length
+    reaches none
+{
+    let valid_idx: bool8 = (logical_index < ring.count)
+        && (base_stride <= base_arena.length)
+        && (base_stride <= (base_arena.length - base_stride));
+    transition !valid_idx {
+        true -> 0u64,
+        false -> restore_checked(ring, base_arena, base_stride, delta_arena, logical_index, out_blob)
+    }
+
+    machine restore_checked(
+        ring: @mutable DeltaRewindRing,
+        base_arena: @[u8],
+        base_stride: u64,
+        delta_arena: @[u8],
+        logical_index: u32,
+        out_blob: @mutable [u8]
+    ) -> u64
+        requires logical_index < ring.count && base_stride <= base_arena.length && base_stride <= (base_arena.length - base_stride)
+        ensures result <= out_blob.length
+        reaches none
+    {
+        let phys_slot: u64 = delta_slot_at_logical_index(ring, logical_index);
+        let entry: DeltaRewindEntry = ring.entries[phys_slot];
+        let base_idx: u64 = (entry.base_slot as u64) & 1u64;
+        let payload_len: u64 = entry.payload_len;
+        let gen_ok: bool8 = entry.occupied
+            && (entry.gen_id != 0u32)
+            && (entry.gen_id == ring.base_gen_id[base_idx])
+            && (payload_len > 0u64)
+            && (payload_len <= base_stride)
+            && (payload_len <= out_blob.length);
+        transition !gen_ok {
+            true -> 0u64,
+            false -> reconstruct_entry(ring, base_arena, base_stride, delta_arena, logical_index, entry.is_keyframe, entry.arena_off, entry.arena_len, payload_len, base_idx, out_blob)
+        }
+    }
+
+    machine reconstruct_entry(
+        ring: @mutable DeltaRewindRing,
+        base_arena: @[u8],
+        base_stride: u64,
+        delta_arena: @[u8],
+        logical_index: u32,
+        is_keyframe: bool8,
+        arena_off: u64,
+        arena_len: u64,
+        payload_len: u64,
+        base_idx: u64,
+        out_blob: @mutable [u8]
+    ) -> u64
+        requires base_idx < 2u64 && base_stride <= base_arena.length && base_stride <= (base_arena.length - base_stride) && payload_len > 0u64 && payload_len <= base_stride && payload_len <= out_blob.length
+        ensures result <= out_blob.length
+        reaches none
+    {
+        let base_off: u64 = match base_idx == 0u64 {
+            true -> 0u64,
+            false -> base_stride
+        };
+        let base_slice: @[u8] = @base_arena[base_off..(base_off + payload_len)];
+        let ok: bool8 = match is_keyframe {
+            true -> {
+                copy_blob_bytes(base_slice, @mutable out_blob[0u64..payload_len], payload_len);
+                true
+            },
+            false -> match (arena_off <= delta_arena.length) && (arena_len <= (delta_arena.length - arena_off)) {
+                false -> false,
+                true -> decode_xor_rle_delta(
+                    base_slice,
+                    @delta_arena[arena_off..(arena_off + arena_len)],
+                    @mutable out_blob[0u64..payload_len]
+                )
+            }
+        };
+        let written: u64 = match ok {
+            true -> {
+                ring.cursor = logical_index;
+                payload_len
+            },
+            false -> 0u64
+        };
+        written
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4 KiB Chunk XOR Diff / Apply Kernels (`u32`, `u16`, `u8` backing arrays)
+// ---------------------------------------------------------------------------
+
+// Diff one 4 KiB `u32` chunk (`1024 x u32`) against keyframe, writing XOR words into `pool_chunk`.
+public machine xor_diff_chunk_u32(
+    current: @[u32],
+    keyframe: @[u32],
+    pool_chunk: @mutable [u32]
+) -> bool8
+    requires current.length >= DELTA_CHUNK_WORDS_4K && keyframe.length >= DELTA_CHUNK_WORDS_4K && pool_chunk.length >= DELTA_CHUNK_WORDS_4K
+    reaches none
+{
+    scan_loop(current, keyframe, pool_chunk, 0u64, false)
+
+    machine scan_loop(
+        current: @[u32],
+        keyframe: @[u32],
+        pool_chunk: @mutable [u32],
+        word_index: u64,
+        dirty: bool8
+    ) -> bool8
+        requires current.length >= DELTA_CHUNK_WORDS_4K && keyframe.length >= DELTA_CHUNK_WORDS_4K && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index <= DELTA_CHUNK_WORDS_4K
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        transition word_index <= 1020u64 {
+            false -> dirty,
+            true -> step_w4(current, keyframe, pool_chunk, word_index, dirty)
+        }
+    }
+
+    machine step_w4(
+        current: @[u32],
+        keyframe: @[u32],
+        pool_chunk: @mutable [u32],
+        word_index: u64,
+        dirty: bool8
+    ) -> bool8
+        requires current.length >= DELTA_CHUNK_WORDS_4K && keyframe.length >= DELTA_CHUNK_WORDS_4K && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index <= 1020u64
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        let xor0: u32 = current[word_index] ^ keyframe[word_index];
+        let xor1: u32 = current[word_index + 1u64] ^ keyframe[word_index + 1u64];
+        let xor2: u32 = current[word_index + 2u64] ^ keyframe[word_index + 2u64];
+        let xor3: u32 = current[word_index + 3u64] ^ keyframe[word_index + 3u64];
+        pool_chunk[word_index] = xor0;
+        pool_chunk[word_index + 1u64] = xor1;
+        pool_chunk[word_index + 2u64] = xor2;
+        pool_chunk[word_index + 3u64] = xor3;
+        scan_loop(current, keyframe, pool_chunk, word_index + 4u64, dirty || ((xor0 | xor1 | xor2 | xor3) != 0u32))
+    }
+}
+
+public machine xor_apply_chunk_u32(
+    target: @mutable [u32],
+    pool_chunk: @[u32]
+)
+    requires target.length >= DELTA_CHUNK_WORDS_4K && pool_chunk.length >= DELTA_CHUNK_WORDS_4K
+    reaches none
+{
+    apply_loop(target, pool_chunk, 0u64);
+
+    machine apply_loop(
+        target: @mutable [u32],
+        pool_chunk: @[u32],
+        word_index: u64
+    )
+        requires target.length >= DELTA_CHUNK_WORDS_4K && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index <= DELTA_CHUNK_WORDS_4K
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        transition word_index < DELTA_CHUNK_WORDS_4K {
+            false -> {},
+            true -> apply_one(target, pool_chunk, word_index)
+        }
+    }
+
+    machine apply_one(
+        target: @mutable [u32],
+        pool_chunk: @[u32],
+        word_index: u64
+    )
+        requires target.length >= DELTA_CHUNK_WORDS_4K && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index < DELTA_CHUNK_WORDS_4K
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        target[word_index] = target[word_index] ^ pool_chunk[word_index];
+        apply_loop(target, pool_chunk, word_index + 1u64);
+    }
+}
+
+// Diff one 4 KiB `u16` chunk (`2048 x u16`) packed as `1024 x u32` XOR words.
+public machine xor_diff_chunk_u16(
+    current: @[u16],
+    keyframe: @[u16],
+    pool_chunk: @mutable [u32]
+) -> bool8
+    requires current.length >= 2048u64 && keyframe.length >= 2048u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K
+    reaches none
+{
+    scan_loop(current, keyframe, pool_chunk, 0u64, false)
+
+    machine scan_loop(
+        current: @[u16],
+        keyframe: @[u16],
+        pool_chunk: @mutable [u32],
+        word_index: u64,
+        dirty: bool8
+    ) -> bool8
+        requires current.length >= 2048u64 && keyframe.length >= 2048u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index <= DELTA_CHUNK_WORDS_4K
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        transition word_index <= 1020u64 {
+            false -> dirty,
+            true -> step_w4(current, keyframe, pool_chunk, word_index, dirty)
+        }
+    }
+
+    machine step_w4(
+        current: @[u16],
+        keyframe: @[u16],
+        pool_chunk: @mutable [u32],
+        word_index: u64,
+        dirty: bool8
+    ) -> bool8
+        requires current.length >= 2048u64 && keyframe.length >= 2048u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index <= 1020u64
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        let idx0: u64 = word_index * 2u64;
+        let xor0: u32 = ((current[idx0] ^ keyframe[idx0]) as u32) | (((current[idx0 + 1u64] ^ keyframe[idx0 + 1u64]) as u32) <<% 16u32);
+        let xor1: u32 = ((current[idx0 + 2u64] ^ keyframe[idx0 + 2u64]) as u32) | (((current[idx0 + 3u64] ^ keyframe[idx0 + 3u64]) as u32) <<% 16u32);
+        let xor2: u32 = ((current[idx0 + 4u64] ^ keyframe[idx0 + 4u64]) as u32) | (((current[idx0 + 5u64] ^ keyframe[idx0 + 5u64]) as u32) <<% 16u32);
+        let xor3: u32 = ((current[idx0 + 6u64] ^ keyframe[idx0 + 6u64]) as u32) | (((current[idx0 + 7u64] ^ keyframe[idx0 + 7u64]) as u32) <<% 16u32);
+        pool_chunk[word_index] = xor0;
+        pool_chunk[word_index + 1u64] = xor1;
+        pool_chunk[word_index + 2u64] = xor2;
+        pool_chunk[word_index + 3u64] = xor3;
+        scan_loop(current, keyframe, pool_chunk, word_index + 4u64, dirty || ((xor0 | xor1 | xor2 | xor3) != 0u32))
+    }
+}
+
+public machine xor_apply_chunk_u16(
+    target: @mutable [u16],
+    pool_chunk: @[u32]
+)
+    requires target.length >= 2048u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K
+    reaches none
+{
+    apply_loop(target, pool_chunk, 0u64);
+
+    machine apply_loop(
+        target: @mutable [u16],
+        pool_chunk: @[u32],
+        word_index: u64
+    )
+        requires target.length >= 2048u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index <= DELTA_CHUNK_WORDS_4K
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        transition word_index < DELTA_CHUNK_WORDS_4K {
+            false -> {},
+            true -> apply_one(target, pool_chunk, word_index)
+        }
+    }
+
+    machine apply_one(
+        target: @mutable [u16],
+        pool_chunk: @[u32],
+        word_index: u64
+    )
+        requires target.length >= 2048u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index < DELTA_CHUNK_WORDS_4K
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        let packed: u32 = pool_chunk[word_index];
+        let idx0: u64 = word_index * 2u64;
+        target[idx0] = target[idx0] ^ ((packed & 0xFFFFu32) as u16);
+        target[idx0 + 1u64] = target[idx0 + 1u64] ^ (((packed >>% 16u32) & 0xFFFFu32) as u16);
+        apply_loop(target, pool_chunk, word_index + 1u64);
+    }
+}
+
+// Diff one 4 KiB `u8` chunk (`4096 x u8`) packed as `1024 x u32` XOR words.
+public machine xor_diff_chunk_u8(
+    current: @[u8],
+    keyframe: @[u8],
+    pool_chunk: @mutable [u32]
+) -> bool8
+    requires current.length >= 4096u64 && keyframe.length >= 4096u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K
+    reaches none
+{
+    scan_loop(current, keyframe, pool_chunk, 0u64, false)
+
+    machine scan_loop(
+        current: @[u8],
+        keyframe: @[u8],
+        pool_chunk: @mutable [u32],
+        word_index: u64,
+        dirty: bool8
+    ) -> bool8
+        requires current.length >= 4096u64 && keyframe.length >= 4096u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index <= DELTA_CHUNK_WORDS_4K
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        transition word_index <= 1020u64 {
+            false -> dirty,
+            true -> step_w4(current, keyframe, pool_chunk, word_index, dirty)
+        }
+    }
+
+    machine step_w4(
+        current: @[u8],
+        keyframe: @[u8],
+        pool_chunk: @mutable [u32],
+        word_index: u64,
+        dirty: bool8
+    ) -> bool8
+        requires current.length >= 4096u64 && keyframe.length >= 4096u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index <= 1020u64
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        let idx0: u64 = word_index * 4u64;
+        let xor0: u32 = ((current[idx0] ^ keyframe[idx0]) as u32)
+            | (((current[idx0 + 1u64] ^ keyframe[idx0 + 1u64]) as u32) <<% 8u32)
+            | (((current[idx0 + 2u64] ^ keyframe[idx0 + 2u64]) as u32) <<% 16u32)
+            | (((current[idx0 + 3u64] ^ keyframe[idx0 + 3u64]) as u32) <<% 24u32);
+        let xor1: u32 = ((current[idx0 + 4u64] ^ keyframe[idx0 + 4u64]) as u32)
+            | (((current[idx0 + 5u64] ^ keyframe[idx0 + 5u64]) as u32) <<% 8u32)
+            | (((current[idx0 + 6u64] ^ keyframe[idx0 + 6u64]) as u32) <<% 16u32)
+            | (((current[idx0 + 7u64] ^ keyframe[idx0 + 7u64]) as u32) <<% 24u32);
+        let xor2: u32 = ((current[idx0 + 8u64] ^ keyframe[idx0 + 8u64]) as u32)
+            | (((current[idx0 + 9u64] ^ keyframe[idx0 + 9u64]) as u32) <<% 8u32)
+            | (((current[idx0 + 10u64] ^ keyframe[idx0 + 10u64]) as u32) <<% 16u32)
+            | (((current[idx0 + 11u64] ^ keyframe[idx0 + 11u64]) as u32) <<% 24u32);
+        let xor3: u32 = ((current[idx0 + 12u64] ^ keyframe[idx0 + 12u64]) as u32)
+            | (((current[idx0 + 13u64] ^ keyframe[idx0 + 13u64]) as u32) <<% 8u32)
+            | (((current[idx0 + 14u64] ^ keyframe[idx0 + 14u64]) as u32) <<% 16u32)
+            | (((current[idx0 + 15u64] ^ keyframe[idx0 + 15u64]) as u32) <<% 24u32);
+        pool_chunk[word_index] = xor0;
+        pool_chunk[word_index + 1u64] = xor1;
+        pool_chunk[word_index + 2u64] = xor2;
+        pool_chunk[word_index + 3u64] = xor3;
+        scan_loop(current, keyframe, pool_chunk, word_index + 4u64, dirty || ((xor0 | xor1 | xor2 | xor3) != 0u32))
+    }
+}
+
+public machine xor_apply_chunk_u8(
+    target: @mutable [u8],
+    pool_chunk: @[u32]
+)
+    requires target.length >= 4096u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K
+    reaches none
+{
+    apply_loop(target, pool_chunk, 0u64);
+
+    machine apply_loop(
+        target: @mutable [u8],
+        pool_chunk: @[u32],
+        word_index: u64
+    )
+        requires target.length >= 4096u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index <= DELTA_CHUNK_WORDS_4K
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        transition word_index < DELTA_CHUNK_WORDS_4K {
+            false -> {},
+            true -> apply_one(target, pool_chunk, word_index)
+        }
+    }
+
+    machine apply_one(
+        target: @mutable [u8],
+        pool_chunk: @[u32],
+        word_index: u64
+    )
+        requires target.length >= 4096u64 && pool_chunk.length >= DELTA_CHUNK_WORDS_4K && word_index < DELTA_CHUNK_WORDS_4K
+        terminates by DELTA_CHUNK_WORDS_4K - word_index
+        reaches none
+    {
+        let packed: u32 = pool_chunk[word_index];
+        let idx0: u64 = word_index * 4u64;
+        target[idx0] = target[idx0] ^ ((packed & 0xFFu32) as u8);
+        target[idx0 + 1u64] = target[idx0 + 1u64] ^ (((packed >>% 8u32) & 0xFFu32) as u8);
+        target[idx0 + 2u64] = target[idx0 + 2u64] ^ (((packed >>% 16u32) & 0xFFu32) as u8);
+        target[idx0 + 3u64] = target[idx0 + 3u64] ^ (((packed >>% 24u32) & 0xFFu32) as u8);
+        apply_loop(target, pool_chunk, word_index + 1u64);
+    }
+}

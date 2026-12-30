@@ -23,6 +23,7 @@ use {nostalgia_runtime_execution}/universe_time.omg as utime;
 use {nostalgia_runtime_machines}/machines.omg as rt_machines;
 use {nostalgia_runtime_sessions}/sessions.omg as rt_sessions;
 use {nostalgia_runtime_timeline}/checkpoint.omg as rt_ckpt;
+use {nostalgia_runtime_timeline}/delta_rewind.omg as rt_delta;
 use {nostalgia_runtime_timeline}/rewind.omg as rt_rewind;
 use {nostalgia_snes}/console.omg as snes_con;
 use {nostalgia_snes}/state/savestate.omg as snes_state;
@@ -58,6 +59,7 @@ public data SavestateBank {
     rewind_cursor: u64;
     rewind_slots: [SavestateSlotMeta; 8];
     rewind_ntst_blobs: [u8; 36864]; // 8 * 4608 bytes
+    delta_ring: |rt_delta|::DeltaRewindRing;
     last_rewind_restored: bool8;
 }
 
@@ -94,6 +96,7 @@ public machine init_savestate_bank(
     bank.active_slot = 0u64;
     bank.rewind_count = 0u64;
     bank.rewind_cursor = 0u64;
+    |rt_delta|::reset_delta_rewind_ring(@mutable bank.delta_ring, 2u8, 8u64);
     bank.last_rewind_restored = false;
     clear_slots(bank, 0u64);
     clear_rewinds(bank, 0u64);
@@ -735,6 +738,138 @@ public machine load_n64_slot(
             console_bytes: con_len,
             checksum: con_chk
         }
+    }
+}
+
+// Push a compressed XOR-RLE N64 rewind frame into the shared `runtime/timeline/delta_rewind` ring.
+public machine push_n64_delta_rewind(
+    bank: @mutable SavestateBank,
+    session: @|rt_sessions|::Session,
+    n64: @|n64_con|::N64Console,
+    rdram: @mutable [u8],
+    sram: @mutable [u8],
+    frame_count: u64,
+    scratch_blob: @mutable [u8],
+    base_arena: @mutable [u8],
+    base_stride: u64,
+    delta_arena: @mutable [u8],
+    delta_half_stride: u64
+) -> bool8
+    reaches none
+{
+    let encoded: |n64_con|::SaveFileEncodeResult = |n64_con|::encode_state(n64, rdram, sram, 0u32, frame_count, scratch_blob);
+    transition encoded {
+        |n64_con|::SaveFileEncodeResult::BufferTooSmall { .. } -> false,
+        |n64_con|::SaveFileEncodeResult::Encoded { bytes_written, state_hash, memory_hash } ->
+            commit_delta(bank, session, scratch_blob, bytes_written, base_arena, base_stride, delta_arena, delta_half_stride, frame_count, state_hash ^ memory_hash)
+    }
+
+    machine commit_delta(
+        bank: @mutable SavestateBank,
+        session: @|rt_sessions|::Session,
+        scratch_blob: @[u8],
+        bytes_written: u64,
+        base_arena: @mutable [u8],
+        base_stride: u64,
+        delta_arena: @mutable [u8],
+        delta_half_stride: u64,
+        frame_count: u64,
+        combined_hash: u64
+    ) -> bool8
+        reaches none
+    {
+        transition bytes_written <= scratch_blob.length {
+            false -> false,
+            true -> record_checked(bank, session, @scratch_blob[0u64..bytes_written], base_arena, base_stride, delta_arena, delta_half_stride, frame_count, combined_hash)
+        }
+    }
+
+    machine record_checked(
+        bank: @mutable SavestateBank,
+        session: @|rt_sessions|::Session,
+        blob_view: @[u8],
+        base_arena: @mutable [u8],
+        base_stride: u64,
+        delta_arena: @mutable [u8],
+        delta_half_stride: u64,
+        frame_count: u64,
+        combined_hash: u64
+    ) -> bool8
+        reaches none
+    {
+        |rt_delta|::delta_ring_record_blob(
+            @mutable bank.delta_ring,
+            base_arena,
+            base_stride,
+            delta_arena,
+            delta_half_stride,
+            blob_view,
+            frame_count,
+            session.universe_time.lo,
+            combined_hash
+        )
+    }
+}
+
+// Rewind N64 state one step backward using the shared `runtime/timeline/delta_rewind` ring.
+public machine step_back_n64_delta_rewind(
+    bank: @mutable SavestateBank,
+    n64: @mutable |n64_con|::N64Console,
+    rdram: @mutable [u8],
+    sram: @mutable [u8],
+    scratch_blob: @mutable [u8],
+    base_arena: @[u8],
+    base_stride: u64,
+    delta_arena: @[u8]
+) -> bool8
+    reaches none
+{
+    let can_step: bool8 = (bank.delta_ring.count > 1u32) && (bank.delta_ring.cursor > 0u32);
+    transition !can_step {
+        true -> false,
+        false -> restore_index(bank, n64, rdram, sram, scratch_blob, base_arena, base_stride, delta_arena, bank.delta_ring.cursor - 1u32)
+    }
+
+    machine restore_index(
+        bank: @mutable SavestateBank,
+        n64: @mutable |n64_con|::N64Console,
+        rdram: @mutable [u8],
+        sram: @mutable [u8],
+        scratch_blob: @mutable [u8],
+        base_arena: @[u8],
+        base_stride: u64,
+        delta_arena: @[u8],
+        target_index: u32
+    ) -> bool8
+        reaches none
+    {
+        let restored_len: u64 = |rt_delta|::delta_ring_restore_blob(
+            @mutable bank.delta_ring,
+            base_arena,
+            base_stride,
+            delta_arena,
+            target_index,
+            scratch_blob
+        );
+        transition restored_len == 0u64 {
+            true -> false,
+            false -> decode_restored(bank, n64, rdram, sram, @scratch_blob[0u64..restored_len])
+        }
+    }
+
+    machine decode_restored(
+        bank: @mutable SavestateBank,
+        n64: @mutable |n64_con|::N64Console,
+        rdram: @mutable [u8],
+        sram: @mutable [u8],
+        blob: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let dec: |n64_con|::SaveFileDecodeResult = |n64_con|::decode_state(blob, n64, rdram, sram);
+        let ok: bool8 = dec in |n64_con|::SaveFileDecodeResult::Restored;
+        bank.last_rewind_restored = ok;
+        ok
     }
 }
 
