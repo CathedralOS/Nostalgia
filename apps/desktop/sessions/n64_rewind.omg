@@ -1,0 +1,173 @@
+// Real-Time Nintendo 64 XOR-RLE Delta-Rewind Adapter (`reaches none`, zero `Unsafe`).
+//
+// Wires N64 desktop sessions onto Nostalgia's shared `{nostalgia_runtime_timeline}/delta_rewind.omg`
+// `DeltaRewindRing` engine so N64 shares the exact same XOR-RLE delta compression and
+// rolling keyframe/generation bookkeeping as GBA and PS1.
+
+use {nostalgia_console_n64}/console.omg as n64_con;
+use {nostalgia_runtime_timeline}/delta_rewind.omg as shared_rewind;
+
+// Maximum single N64 savestate blob (`N64_SAVESTATE_MAX_BYTES` = 8 MiB RDRAM + 128 KiB SRAM + regs).
+public const N64_REWIND_BASE_STRIDE: u64 = 9_000_000u64;
+public const N64_REWIND_BASE_ARENA_BYTES: u64 = 18_000_000u64; // 2 ping-pong keyframe bases
+public const N64_REWIND_DELTA_HALF_BYTES: u64 = 8_388_608u64;  // 8 MiB per generation half
+public const N64_REWIND_DELTA_ARENA_BYTES: u64 = 16_777_216u64; // 16 MiB total compressed delta pool
+
+public data N64DeltaRewindState {
+    ring: |shared_rewind|::DeltaRewindRing;
+}
+
+public machine init_n64_delta_rewind(
+    state: @mutable N64DeltaRewindState,
+    keyframe_interval: u64
+)
+    reaches none
+{
+    state.ring = |shared_rewind|::create_delta_rewind_ring(2u8, keyframe_interval);
+}
+
+// Capture current live N64 state into `scratch_blob` and record as XOR-RLE delta (or keyframe).
+public machine n64_rewind_record_frame(
+    state: @mutable N64DeltaRewindState,
+    base_arena: @mutable [u8],
+    delta_arena: @mutable [u8],
+    scratch_blob: @mutable [u8],
+    n64: @|n64_con|::N64Console,
+    rdram: @mutable [u8],
+    sram: @mutable [u8],
+    frame_number: u64,
+    universe_time_ps: u64
+) -> bool8
+    reaches none
+{
+    let enc: |n64_con|::SaveFileEncodeResult = |n64_con|::encode_state(n64, rdram, sram, 0u32, frame_number, scratch_blob);
+    transition enc {
+        |n64_con|::SaveFileEncodeResult::Encoded { bytes_written, state_hash, memory_hash } ->
+            commit_encoded(state, base_arena, delta_arena, @scratch_blob[..], bytes_written, state_hash ^ memory_hash, frame_number, universe_time_ps),
+        _ -> false
+    }
+
+    machine commit_encoded(
+        state: @mutable N64DeltaRewindState,
+        base_arena: @mutable [u8],
+        delta_arena: @mutable [u8],
+        scratch_blob: @[u8],
+        bytes_written: u64,
+        checksum: u64,
+        frame_number: u64,
+        universe_time_ps: u64
+    ) -> bool8
+        reaches none
+    {
+        let valid: bool8 = (bytes_written > 0u64) && (bytes_written <= scratch_blob.length) && (bytes_written <= N64_REWIND_BASE_STRIDE);
+        transition !valid {
+            true -> false,
+            false -> do_record(state, base_arena, delta_arena, scratch_blob, bytes_written, checksum, frame_number, universe_time_ps)
+        }
+    }
+
+    machine do_record(
+        state: @mutable N64DeltaRewindState,
+        base_arena: @mutable [u8],
+        delta_arena: @mutable [u8],
+        scratch_blob: @[u8],
+        bytes_written: u64,
+        checksum: u64,
+        frame_number: u64,
+        universe_time_ps: u64
+    ) -> bool8
+        requires bytes_written > 0u64 && bytes_written <= scratch_blob.length
+        reaches none
+    {
+        |shared_rewind|::delta_ring_record_blob(
+            @mutable state.ring,
+            base_arena,
+            N64_REWIND_BASE_STRIDE,
+            delta_arena,
+            N64_REWIND_DELTA_HALF_BYTES,
+            @scratch_blob[0u64..bytes_written],
+            frame_number,
+            universe_time_ps,
+            checksum
+        )
+    }
+}
+
+// Rewind one step backward along the shared XOR-RLE delta timeline and restore N64 state bit-exact.
+public machine n64_rewind_step_back(
+    state: @mutable N64DeltaRewindState,
+    base_arena: @[u8],
+    delta_arena: @[u8],
+    scratch_blob: @mutable [u8],
+    n64: @mutable |n64_con|::N64Console,
+    rdram: @mutable [u8],
+    sram: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let can_back: bool8 = (state.ring.count > 1u32) && (state.ring.cursor > 0u32);
+    transition !can_back {
+        true -> false,
+        false -> restore_idx(state, base_arena, delta_arena, scratch_blob, n64, rdram, sram, state.ring.cursor - 1u32)
+    }
+}
+
+// Scrub one step forward along the shared XOR-RLE delta timeline and restore N64 state bit-exact.
+public machine n64_rewind_step_forward(
+    state: @mutable N64DeltaRewindState,
+    base_arena: @[u8],
+    delta_arena: @[u8],
+    scratch_blob: @mutable [u8],
+    n64: @mutable |n64_con|::N64Console,
+    rdram: @mutable [u8],
+    sram: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let can_fwd: bool8 = (state.ring.count > 1u32) && ((state.ring.cursor +% 1u32) < state.ring.count);
+    transition !can_fwd {
+        true -> false,
+        false -> restore_idx(state, base_arena, delta_arena, scratch_blob, n64, rdram, sram, state.ring.cursor +% 1u32)
+    }
+}
+
+machine restore_idx(
+    state: @mutable N64DeltaRewindState,
+    base_arena: @[u8],
+    delta_arena: @[u8],
+    scratch_blob: @mutable [u8],
+    n64: @mutable |n64_con|::N64Console,
+    rdram: @mutable [u8],
+    sram: @mutable [u8],
+    target_idx: u32
+) -> bool8
+    reaches none
+{
+    let restored_len: u64 = |shared_rewind|::delta_ring_restore_blob(
+        @mutable state.ring,
+        base_arena,
+        N64_REWIND_BASE_STRIDE,
+        delta_arena,
+        target_idx,
+        scratch_blob
+    );
+    let ok_len: bool8 = (restored_len > 0u64) && (restored_len <= scratch_blob.length);
+    transition !ok_len {
+        true -> false,
+        false -> decode_restored(scratch_blob, restored_len, n64, rdram, sram)
+    }
+
+    machine decode_restored(
+        scratch_blob: @[u8],
+        restored_len: u64,
+        n64: @mutable |n64_con|::N64Console,
+        rdram: @mutable [u8],
+        sram: @mutable [u8]
+    ) -> bool8
+        requires restored_len <= scratch_blob.length
+        reaches none
+    {
+        let dec: |n64_con|::SaveFileDecodeResult = |n64_con|::decode_state(@scratch_blob[0u64..restored_len], n64, rdram, sram);
+        dec in |n64_con|::SaveFileDecodeResult::Restored
+    }
+}
