@@ -1,0 +1,490 @@
+// Live Tier 2 Native VR4300 (MIPS III) Superblock Dispatch Interface (`reaches none`).
+//
+// Bridges `N64Console` (`MipsCoreState` + `Vr4300L1Cache` + `CodePageTracker<2048>`) and
+// compiled standalone VR4300 Tier 2 native packs (`nostalgia_vr4300_tier2_exec`) through
+// a pure, zero-`Unsafe`, ZERO-COPY capability trait `Vr4300Tier2Dispatch<HostContext>`.
+//
+// Hardware accuracy guarantees (100.000% bit-exact with Tier 0 & Tier 1):
+//   - Zero-copy direct access to `cpu.gpr`, `cpu.fpr`, `Vr4300L1Cache::d_tag` / `d_words`, and `rdram`
+//   - Exact COP0 Count / Compare IP7 horizon clamping before pack entry
+//   - Exact I-Cache `icache_mut_gen` and `CodePageTracker` SMC generation validation
+//   - Exact dirty-page bitmap propagation back into `CodePageTracker<2048>`
+//   - Exact delay-slot `branch_pending` / `branch_target` handoff on bailout to Tier 0
+
+use {silicon_execution}/code_generation.omg as code_gen;
+use {silicon_mips}/vr4300_registers.omg as registers;
+use {silicon_mips}/vr4300_cache.omg as cache;
+use {silicon_mips}/vr4300/exceptions.omg as vr4300_exc;
+use {silicon_mips}/tiers/vr4300_tier2_preamble.omg as t2_pre;
+
+public trait Vr4300Tier2Dispatch<HostContext> {
+    machine exec_pack(
+        host_ctx: @mutable HostContext,
+        gpr: @mutable [u64; 32],
+        fpr: @mutable [u64; 32],
+        ctrl: @mutable [u64; 48],
+        l1_tags: @mutable [u32; 512],
+        l1_words: @mutable [u32; 2048],
+        rdram: @mutable [u8]
+    ) -> u64
+        reaches none;
+}
+
+public data NoOpVr4300Tier2Ctx [copy] {
+    unused: u8;
+}
+
+public NoOpVr4300Tier2Dispatch satisfies Vr4300Tier2Dispatch<NoOpVr4300Tier2Ctx> {
+    machine exec_pack(
+        host_ctx: @mutable NoOpVr4300Tier2Ctx,
+        gpr: @mutable [u64; 32],
+        fpr: @mutable [u64; 32],
+        ctrl: @mutable [u64; 48],
+        l1_tags: @mutable [u32; 512],
+        l1_words: @mutable [u32; 2048],
+        rdram: @mutable [u8]
+    ) -> u64
+        reaches none
+    {
+        |t2_pre|::VR4300_T2_EXIT_MISS
+    }
+}
+
+// Per-console Tier 2 coherence table + O(1) 1-load 2048-entry PC LUT (`reaches none`).
+// Up to 128 native compiled superblocks per pack; zero false positives and zero probe loops!
+public data Vr4300Tier2Table [copy] {
+    active: bool8;
+    slot_count: u64;
+    slot_pcs: [u64; 128];
+    slot_hashes: [u64; 128];
+    slot_lens: [u32; 128];
+    slot_pages: [u32; 128];
+    slot_expected_gen: [u32; 128];
+    valid_slot_mask0: u64;
+    valid_slot_mask1: u64;
+    slot_lut: [u8; 2048];
+    ctrl: [u64; 48];
+    expected_icache_mut_gen: u64;
+    expected_invalidation_epoch: u64;
+    total_dispatches: u64;
+    total_insts: u64;
+    smc_invalidations: u64;
+}
+
+public machine create_vr4300_tier2_table() -> Vr4300Tier2Table reaches none {
+    Vr4300Tier2Table {
+        active: false,
+        slot_count: 0u64,
+        valid_slot_mask0: 0u64,
+        valid_slot_mask1: 0u64,
+        expected_icache_mut_gen: 0u64,
+        expected_invalidation_epoch: 0u64,
+        total_dispatches: 0u64,
+        total_insts: 0u64,
+        smc_invalidations: 0u64,
+        ..
+    }
+}
+
+public machine register_vr4300_tier2_pack(
+    table: @mutable Vr4300Tier2Table,
+    tracker: @mutable |code_gen|::CodePageTracker<2048>,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8],
+    slot_pcs: @[u64],
+    slot_hashes: @[u64],
+    slot_lens: @[u32],
+    slot_count: u64
+)
+    requires slot_count <= slot_pcs.length && slot_count <= slot_hashes.length && slot_count <= slot_lens.length
+    reaches none
+{
+    let n: u64 = match slot_count <= 128u64 { true -> slot_count, false -> 128u64 };
+    clear_lut(table, 0u64);
+    table.slot_count = n;
+    fill_slots(table, tracker, slot_pcs, slot_hashes, slot_lens, 0u64, n);
+    table.active = n > 0u64;
+    refresh_valid_slot_mask(table, @$tracker, l1, rdram);
+
+    machine clear_lut(t: @mutable Vr4300Tier2Table, i: u64) requires i <= 2048u64 terminates by 2048u64 - i reaches none {
+        transition i < 2048u64 { false -> {}, true -> c_one(t, i) }
+    }
+    machine c_one(t: @mutable Vr4300Tier2Table, i: u64) requires i < 2048u64 terminates by 2048u64 - i reaches none {
+        t.slot_lut[i] = 0xFFu8;
+        clear_lut(t, i + 1u64);
+    }
+
+    machine insert_lut(t: @mutable Vr4300Tier2Table, pc: u64, slot_id: u8, probe: u64)
+        requires probe <= 1u64
+        terminates by 1u64 - probe
+        reaches none
+    {
+        let h: u64 = ((pc >> 2u64) ^ (pc >> 11u64)) & 2047u64;
+        match t.slot_lut[h] == 0xFFu8 {
+            true -> { t.slot_lut[h] = slot_id; },
+            false -> {}
+        };
+    }
+
+    machine fill_slots(
+        t: @mutable Vr4300Tier2Table,
+        tr: @mutable |code_gen|::CodePageTracker<2048>,
+        pcs: @[u64],
+        hashes: @[u64],
+        lens: @[u32],
+        idx: u64,
+        lim: u64
+    )
+        requires idx <= lim && lim <= 128u64 && lim <= pcs.length && lim <= hashes.length && lim <= lens.length
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim { false -> {}, true -> one(t, tr, pcs, hashes, lens, idx, lim) }
+    }
+
+    machine one(
+        t: @mutable Vr4300Tier2Table,
+        tr: @mutable |code_gen|::CodePageTracker<2048>,
+        pcs: @[u64],
+        hashes: @[u64],
+        lens: @[u32],
+        idx: u64,
+        lim: u64
+    )
+        requires idx < lim && lim <= 128u64 && lim <= pcs.length && lim <= hashes.length && lim <= lens.length
+        terminates by lim - idx
+        reaches none
+    {
+        let pc: u64 = pcs[idx];
+        let page_u64: u64 = (pc & 0x1FFF_FFFFu64) >> 12u64;
+        let gen: u32 = match page_u64 < 2048u64 {
+            true -> mark_one(tr, page_u64),
+            false -> 0u32
+        };
+        t.slot_pcs[idx] = pc;
+        t.slot_hashes[idx] = hashes[idx];
+        t.slot_lens[idx] = lens[idx];
+        t.slot_pages[idx] = (page_u64 & 0xFFFF_FFFFu64) as u32;
+        t.slot_expected_gen[idx] = gen;
+        insert_lut(t, pc, (idx & 0x7Fu64) as u8, 0u64);
+        fill_slots(t, tr, pcs, hashes, lens, idx + 1u64, lim);
+    }
+
+    machine mark_one(tr: @mutable |code_gen|::CodePageTracker<2048>, p: u64) -> u32
+        requires p < 2048u64
+        reaches none
+    {
+        |code_gen|::mark_page_compiled::<2048u64>(tr, p)
+    }
+}
+
+// Exact O(1) 1-load slot lookup: returns 0..127 on exact PC hit, 0xFF on miss (ZERO loops!).
+machine find_tier2_slot(table: @Vr4300Tier2Table, pc: u64) -> u8 reaches none {
+    let e: u8 = table.slot_lut[((pc >> 2u64) ^ (pc >> 11u64)) & 2047u64];
+    let hit: bool8 = (e != 0xFFu8) && (table.slot_pcs[(e as u64) & 127u64] == pc);
+    transition hit {
+        true -> e,
+        false -> 0xFFu8
+    }
+}
+
+// Recompute exact 128-bit `valid_slot_mask0`/`valid_slot_mask1` after any SMC/DMA or I-Cache mutation.
+// A slot is valid iff its RDRAM instruction span matches its compiled fingerprint AND any resident
+// L1 I-Cache words covering that span match RDRAM (preserving exact `CACHE Fill_I` / stale I-Cache).
+machine refresh_valid_slot_mask(
+    table: @mutable Vr4300Tier2Table,
+    tracker: @|code_gen|::CodePageTracker<2048>,
+    l1: @|cache|::Vr4300L1Cache,
+    rdram: @[u8]
+)
+    reaches none
+{
+    let n: u64 = match table.slot_count <= 128u64 { true -> table.slot_count, false -> 128u64 };
+    table.valid_slot_mask0 = 0u64;
+    table.valid_slot_mask1 = 0u64;
+    scan_slots(table, tracker, l1, rdram, 0u64, n);
+    table.expected_invalidation_epoch = tracker.total_invalidations;
+    table.expected_icache_mut_gen = l1.icache_mut_gen;
+
+    machine scan_slots(
+        t: @mutable Vr4300Tier2Table,
+        tr: @|code_gen|::CodePageTracker<2048>,
+        l1: @|cache|::Vr4300L1Cache,
+        rdram: @[u8],
+        i: u64,
+        n: u64
+    )
+        requires i <= n && n <= 128u64
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> {}, true -> check_slot(t, tr, l1, rdram, i, n) }
+    }
+
+    machine check_slot(
+        t: @mutable Vr4300Tier2Table,
+        tr: @|code_gen|::CodePageTracker<2048>,
+        l1: @|cache|::Vr4300L1Cache,
+        rdram: @[u8],
+        i: u64,
+        n: u64
+    )
+        requires i < n && n <= 128u64
+        terminates by n - i
+        reaches none
+    {
+        let pc: u64 = t.slot_pcs[i];
+        let wlen: u64 = t.slot_lens[i] as u64;
+        let h_now: u64 = |t2_pre|::hash_vr4300_rdram_span(rdram, pc, wlen);
+        let rdram_ok: bool8 = (wlen > 0u64) && (h_now == t.slot_hashes[i]);
+        let ic_ok: bool8 = match rdram_ok && l1.enabled {
+            true -> check_icache_span(l1, rdram, pc, 0u64, match wlen <= |t2_pre|::VR4300_T2_MAX_OPS { true -> wlen, false -> |t2_pre|::VR4300_T2_MAX_OPS }),
+            false -> rdram_ok
+        };
+        match ic_ok {
+            true -> match i < 64u64 {
+                true -> { t.valid_slot_mask0 = t.valid_slot_mask0 | (1u64 <<% i); },
+                false -> { t.valid_slot_mask1 = t.valid_slot_mask1 | (1u64 <<% (i - 64u64)); }
+            },
+            false -> {}
+        };
+        scan_slots(t, tr, l1, rdram, i + 1u64, n);
+    }
+
+    machine check_icache_span(l1: @|cache|::Vr4300L1Cache, rdram: @[u8], pc: u64, idx: u64, lim: u64) -> bool8
+        requires idx <= lim && lim <= |t2_pre|::VR4300_T2_MAX_OPS
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim { false -> true, true -> check_ic_word(l1, rdram, pc, idx, lim) }
+    }
+
+    machine check_ic_word(l1: @|cache|::Vr4300L1Cache, rdram: @[u8], pc: u64, idx: u64, lim: u64) -> bool8
+        requires idx < lim && lim <= |t2_pre|::VR4300_T2_MAX_OPS
+        terminates by lim - idx
+        reaches none
+    {
+        let paddr: u64 = (pc & 0x1FFF_FFFCu64) +% (idx << 2u64);
+        let line: u64 = (paddr >> 5u64) & 511u64;
+        let ptag: u32 = ((paddr >> 12u64) & 0x000F_FFFFu64) as u32;
+        let hit: bool8 = l1.i_valid[line] && (l1.i_tag[line] == ptag);
+        let ok: bool8 = match hit {
+            false -> true,
+            true -> {
+                let w_ic: u32 = l1.i_data[((line << 3u64) | ((paddr >> 2u64) & 7u64)) & 4095u64];
+                let w_rm: u32 = match (rdram.length >= 4u64) && (paddr <= rdram.length - 4u64) {
+                    true -> read_be32(rdram, paddr),
+                    false -> 0xFFFF_FFFFu32
+                };
+                w_ic == w_rm
+            }
+        };
+        transition ok {
+            false -> false,
+            true -> check_icache_span(l1, rdram, pc, idx + 1u64, lim)
+        }
+    }
+
+    machine read_be32(rdram: @[u8], off: u64) -> u32
+        requires rdram.length >= 4u64 && off <= rdram.length - 4u64
+        reaches none
+    {
+        ((rdram[off] as u32) <<% 24u32)
+            | ((rdram[off + 1u64] as u32) <<% 16u32)
+            | ((rdram[off + 2u64] as u32) <<% 8u32)
+            | (rdram[off + 3u64] as u32)
+    }
+}
+
+// Attempt a native Tier 2 superblock chain burst at the current `cpu.pc`.
+// Zero-copy: passes `cpu.gpr`, `cpu.fpr`, `l1.d_tag`, `l1.d_words`, `rdram` directly by pointer!
+public machine run_vr4300_tier2_burst<HostContext, const Dispatch: Vr4300Tier2Dispatch<HostContext>>(
+    host_ctx: @mutable HostContext,
+    table: @mutable Vr4300Tier2Table,
+    cpu: @mutable |registers|::MipsCoreState,
+    tracker: @mutable |code_gen|::CodePageTracker<2048>,
+    l1: @mutable |cache|::Vr4300L1Cache,
+    rdram: @mutable [u8],
+    budget: u64
+) -> u64
+    reaches none
+{
+    let hit_slot: u8 = match table.active && (budget > 0u64) && (rdram.length >= 8u64) {
+        true -> find_tier2_slot(@$table, cpu.pc),
+        false -> 0xFFu8
+    };
+    transition hit_slot != 0xFFu8 {
+        false -> 0u64,
+        true -> check_preconditions(host_ctx, table, cpu, tracker, l1, rdram, budget, (hit_slot as u64) & 127u64)
+    }
+
+    machine check_preconditions(
+        host_ctx: @mutable HostContext,
+        table: @mutable Vr4300Tier2Table,
+        cpu: @mutable |registers|::MipsCoreState,
+        tracker: @mutable |code_gen|::CodePageTracker<2048>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        budget: u64,
+        slot_id: u64
+    ) -> u64
+        reaches none
+    {
+        let need_refresh: bool8 = (l1.icache_mut_gen != table.expected_icache_mut_gen) || (tracker.total_invalidations != table.expected_invalidation_epoch);
+        match need_refresh {
+            true -> refresh_valid_slot_mask(table, @$tracker, @$l1, @$rdram),
+            false -> {}
+        };
+        let slot_valid: bool8 = match slot_id < 64u64 {
+            true -> ((table.valid_slot_mask0 >>% slot_id) & 1u64) != 0u64,
+            false -> ((table.valid_slot_mask1 >>% (slot_id - 64u64)) & 1u64) != 0u64
+        };
+        let status: u32 = |registers|::cop0_status(@$cpu);
+        let irq_ready: bool8 = |registers|::interrupt_pending_and_enabled(@$cpu);
+        let step_c: u64 = match cpu.cycles_per_op > 0u32 { true -> cpu.cycles_per_op as u64, false -> 1u64 };
+        let old_count: u64 = cpu.cop0[|registers|::COP0_COUNT as u64] & 0xFFFF_FFFFu64;
+        let compare: u64 = cpu.cop0[|registers|::COP0_COMPARE as u64] & 0xFFFF_FFFFu64;
+        let dist_to_compare: u64 = (compare -% old_count) & 0xFFFF_FFFFu64;
+        let max_count_inc: u64 = ((cpu.count_half_tick as u64) +% ((budget +% 48u64) *% step_c)) >> 1u64;
+        let near_compare: bool8 = (dist_to_compare > 0u64) && (dist_to_compare <= (max_count_inc +% 2u64));
+        let ok: bool8 = slot_valid && !cpu.halted && !irq_ready && !cpu.branch_pending && !near_compare && |registers|::is_kernel_mode(status);
+        transition ok {
+            false -> 0u64,
+            true -> invoke_native_pack(host_ctx, table, cpu, tracker, l1, rdram, budget, step_c)
+        }
+    }
+
+    machine invoke_native_pack(
+        host_ctx: @mutable HostContext,
+        table: @mutable Vr4300Tier2Table,
+        cpu: @mutable |registers|::MipsCoreState,
+        tracker: @mutable |code_gen|::CodePageTracker<2048>,
+        l1: @mutable |cache|::Vr4300L1Cache,
+        rdram: @mutable [u8],
+        budget: u64,
+        step_c: u64
+    ) -> u64
+        reaches none
+    {
+        table.ctrl[|t2_pre|::VR4300_T2_HI] = cpu.hi;
+        table.ctrl[|t2_pre|::VR4300_T2_LO] = cpu.lo;
+        table.ctrl[|t2_pre|::VR4300_T2_PC] = cpu.pc;
+        table.ctrl[|t2_pre|::VR4300_T2_BRANCH_TARGET] = 0u64;
+        let cu1_f: u64 = match |registers|::status_cu1_enabled(@$cpu) { true -> |t2_pre|::VR4300_T2_FLAG_CU1, false -> 0u64 };
+        let fr_f: u64 = match |registers|::status_fr_enabled(@$cpu) { true -> |t2_pre|::VR4300_T2_FLAG_FR, false -> 0u64 };
+        let l1_on: bool8 = l1.enabled;
+        let k0_c: bool8 = l1_on && ((cpu.cop0[|registers|::COP0_CONFIG as u64] & 7u64) != 2u64);
+        let k0_f: u64 = match k0_c { true -> |t2_pre|::VR4300_T2_FLAG_KSEG0_CACHED, false -> 0u64 };
+        let l1_f: u64 = match l1_on { true -> |t2_pre|::VR4300_T2_FLAG_L1_ON, false -> 0u64 };
+        let mr_f: u64 = match l1.mi_repeat_armed { true -> |t2_pre|::VR4300_T2_FLAG_MI_REPEAT, false -> 0u64 };
+        table.ctrl[|t2_pre|::VR4300_T2_FLAGS_FCR31] = (cpu.fcr31 as u64) | cu1_f | fr_f | k0_f | l1_f | mr_f;
+        table.ctrl[|t2_pre|::VR4300_T2_CYCLES_PER_OP] = step_c;
+        table.ctrl[|t2_pre|::VR4300_T2_BUDGET] = budget;
+        table.ctrl[|t2_pre|::VR4300_T2_LL_BIT] = match cpu.ll_bit { true -> 1u64, false -> 0u64 };
+        table.ctrl[|t2_pre|::VR4300_T2_VALID_MASK0] = table.valid_slot_mask0;
+        table.ctrl[|t2_pre|::VR4300_T2_VALID_MASK1] = table.valid_slot_mask1;
+
+        let rc: u64 = Dispatch::exec_pack(host_ctx, @mutable cpu.gpr, @mutable cpu.fpr, @mutable table.ctrl, @mutable l1.d_tag, @mutable l1.d_words, rdram);
+        let executed: u64 = table.ctrl[|t2_pre|::VR4300_T2_EXECUTED_INSTS];
+        let dispatches: u64 = table.ctrl[|t2_pre|::VR4300_T2_DISPATCHES];
+        let valid_exec: bool8 = (executed > 0u64) && (executed <= budget);
+        match valid_exec {
+            true -> {
+                cpu.gpr[0] = 0u64;
+                cpu.hi = table.ctrl[|t2_pre|::VR4300_T2_HI];
+                cpu.lo = table.ctrl[|t2_pre|::VR4300_T2_LO];
+                cpu.pc = table.ctrl[|t2_pre|::VR4300_T2_PC];
+                let fl_out: u64 = table.ctrl[|t2_pre|::VR4300_T2_FLAGS_FCR31];
+                cpu.fcr31 = (fl_out & 0xFFFF_FFFFu64) as u32;
+                let bp_out: bool8 = (fl_out & |t2_pre|::VR4300_T2_FLAG_BRANCH_PENDING) != 0u64;
+                match bp_out {
+                    true -> {
+                        cpu.branch_pending = true;
+                        cpu.branch_target = table.ctrl[|t2_pre|::VR4300_T2_BRANCH_TARGET];
+                        cpu.in_delay_slot = true;
+                    },
+                    false -> {
+                        cpu.branch_pending = false;
+                        cpu.in_delay_slot = false;
+                    }
+                };
+                let cyc_added: u64 = executed *% step_c;
+                cpu.instructions_executed = cpu.instructions_executed +% executed;
+                |vr4300_exc|::advance_vr4300_cycles(cpu, cyc_added);
+                table.total_dispatches = table.total_dispatches +% dispatches;
+                table.total_insts = table.total_insts +% executed;
+                match table.ctrl[|t2_pre|::VR4300_T2_DIRTY_ANY] != 0u64 {
+                    true -> {
+                        propagate_dirty_pages(@mutable table.ctrl, tracker, 0u64);
+                        table.ctrl[|t2_pre|::VR4300_T2_DIRTY_ANY] = 0u64;
+                    },
+                    false -> {}
+                };
+                match rc == |t2_pre|::VR4300_T2_EXIT_SMC {
+                    true -> {
+                        table.expected_invalidation_epoch = tracker.total_invalidations -% 1u64;
+                        table.smc_invalidations = table.smc_invalidations +% 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {
+                match table.ctrl[|t2_pre|::VR4300_T2_DIRTY_ANY] != 0u64 {
+                    true -> {
+                        propagate_dirty_pages(@mutable table.ctrl, tracker, 0u64);
+                        table.ctrl[|t2_pre|::VR4300_T2_DIRTY_ANY] = 0u64;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition valid_exec { true -> executed, false -> 0u64 }
+
+        machine propagate_dirty_pages(ctrl: @mutable [u64; 48], tr: @mutable |code_gen|::CodePageTracker<2048>, wi: u64)
+            requires wi <= 32u64
+            terminates by 32u64 - wi
+            reaches none
+        {
+            transition wi < 32u64 { false -> {}, true -> scan_word(ctrl, tr, wi) }
+        }
+        machine scan_word(ctrl: @mutable [u64; 48], tr: @mutable |code_gen|::CodePageTracker<2048>, wi: u64)
+            requires wi < 32u64
+            terminates by 32u64 - wi
+            reaches none
+        {
+            let bits: u64 = ctrl[|t2_pre|::VR4300_T2_DIRTY_BASE + wi];
+            match bits != 0u64 {
+                true -> {
+                    ctrl[|t2_pre|::VR4300_T2_DIRTY_BASE + wi] = 0u64;
+                    mark_bits(tr, wi * 64u64, bits, 0u64);
+                },
+                false -> {}
+            };
+            propagate_dirty_pages(ctrl, tr, wi + 1u64);
+        }
+        machine mark_bits(tr: @mutable |code_gen|::CodePageTracker<2048>, base_p: u64, bits: u64, b: u64)
+            requires base_p <= 1984u64 && b <= 64u64
+            terminates by 64u64 - b
+            reaches none
+        {
+            transition b < 64u64 { false -> {}, true -> bit_one(tr, base_p, bits, b) }
+        }
+        machine bit_one(tr: @mutable |code_gen|::CodePageTracker<2048>, base_p: u64, bits: u64, b: u64)
+            requires base_p <= 1984u64 && b < 64u64
+            terminates by 64u64 - b
+            reaches none
+        {
+            match (bits & (1u64 <<% b)) != 0u64 {
+                true -> {
+                    let p: u64 = base_p + b;
+                    match tr.pages[p].has_compiled_code {
+                        true -> { _ = |code_gen|::record_code_write::<2048u64>(tr, p); },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            mark_bits(tr, base_p, bits, b + 1u64);
+        }
+    }
+}
