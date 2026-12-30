@@ -222,10 +222,23 @@ beam, request latch and device clocks alone until retirement. Other
 status bits retain instruction-start timing. Direct device reads and
 DMA use zero offset.
 
-The board selects the highest enabled request at the next instruction
-boundary. It clears only that request on successful autovector entry.
-Acknowledgment is modeled at the start of entry. Exact bus phase, changes
-of mode during a scanline and Z80 interrupts remain unverified.
+When a CPU control port write raises the interrupt level by enabling
+an already pending request, keep the previous pin sample for the next
+instruction boundary. Both words of a long write share the sample.
+The board tests that level against the CPU mask, then consumes the
+sample when the next instruction starts. A mask change alone introduces
+no delay. See the [hardware timing tests](https://gendev.spritesmind.net/forum/viewtopic.php?f=2&p=27506&t=2202)
+and the Genesis Plus GX implementation of [late enables](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L1545-L1566)
+and [CPU latency](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/m68k/m68kcpu.c#L228-L251).
+
+On successful autovector entry, the VDP clears the highest enabled
+request at acknowledgment. For example, with both requests latched,
+two successive instructions enabling HINT then VINT let the CPU take
+level 4 while the VDP clears level 6. HINT remains pending. Both scalar
+and raster execution stop batching across a saved sample. A board copy
+retains it and a CPU reset discards it. Acknowledgment is modeled at
+the start of entry. Exact bus phase, changes of mode during a scanline
+and Z80 interrupts remain unverified.
 [Tests](../../tests/interrupts.omg) check the edges, priority, masking,
 handler execution, stack faults and checkpoint replay.
 
