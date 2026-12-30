@@ -15,6 +15,8 @@ Hardware-faithful, statically crash-free (`reaches none`) SNES / Super Famicom c
 
 ## Tape replay
 
+The [TAS benchmark](../../apps/snes/search/README.md) forks headless trials at a field boundary. [Rollback](lab/rollback.omg) copies the active hardware on a fixed cartridge and falls back to the complete lab checkpoint on enhancement boards.
+
 [Replay](lab/replay.omg) consumes one field at a time through [tape.next](lab/tape.omg). The cursor tracks the current run, power marker and sample rate. Follow [tape_format.omg](lab/tape_format.omg) for SGC1 pad masks and field widths, [record.omg](lab/record.omg) to write a tape, and [checkpoint.omg](lab/checkpoint.omg) to resume playback.
 
 ## Mid-frame checkpoints
