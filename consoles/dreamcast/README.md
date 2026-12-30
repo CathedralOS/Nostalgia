@@ -408,6 +408,8 @@ Success advances SAR2, clears DMATCR2 and SB_C2DLEN, sets CHCR2.TE and preserves
 
 The translucent list can hold flat four-vertex strips with Strip_Len code 3 and textured pairs with code 1 or 3. Flat pairs occupy 19 words. Textured pairs use Skip 3 and occupy 27 words, with 32-bit U and V before the packed color. For code 3 with offset color, the [object pointer](core/graphics/ta/ta_objects.omg) uses Skip 4. The 31-word record includes a second packed color after each base color. The DMA writer checks each tile against the selected list's block size, reserving the last word for an end link.
 
+Opaque polygon lists also accept four-vertex grouped strips with strip code 3, full UV coordinates, packed base colors and offset colors. Channel 2 and store queues emit the same 124-byte parameter record. The Skip 4 pointer selects one or both triangles. A resumed queue checks the pointer against the original stride before extending the list. [Mesh tests](tests/mesh.omg) cover byte parity, a short destination and retry after guest pointer changes. The opaque renderer still rejects these strips.
+
 The synchronous DMA path accepts up to 2,048 bursts, 256 stored pieces and 40 by 15 tiles. The [tile lists](core/graphics/ta/ta_objects.omg) hold up to 16 pointers within the first allocated block. A textured strip pointer can select both triangles. The parameter limit is exclusive. Split transfers, additional blocks, shadowed objects, nonfinite screen coordinates and incomplete lists stop before publication. The model omits bus latency, hardware overflow interrupts and partial DMA on error. Rendering has further restrictions below.
 
 ## PowerVR tile and fog setup
