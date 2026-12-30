@@ -54,7 +54,13 @@ data is retained across scanlines.
   limits the table offset to 4,096 words before adding the base, following
   [BlastEm's scroll table addressing](https://github.com/libretro/blastem/blob/master/vdp.c#L1108-L1125).
   A 64×128 layout repeats after 64 tile rows. Both 128×64 and 128×128
-  repeat after 32 rows. Axis encoding 2 is still unsupported.
+  repeat after 32 rows. Horizontal encoding 2 remains unsupported.
+  Vertically, bits 5 and 4 of register 16 control bits 9 and 8 of
+  the scrolled Y coordinate independently. This gives the
+  [pixel masks](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L132-L135)
+  `$0FF`, `$1FF`, `$2FF` and `$3FF`. Code 2 therefore maps Y=256
+  to zero and Y=768 to 512 before the name table limit applies.
+  With 64 columns, that limit aliases the latter to row zero as well.
 * Registers 2 and 4 select the A and B name tables. An entry selects one of
   2,048 patterns, horizontal and vertical flips, one of four palettes and
   priority. Pattern rows contain two big-endian words. The leftmost pixel
