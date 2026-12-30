@@ -31,7 +31,9 @@ A numbered JSON file records the stop and any scanout observation for that zero-
 
 ## Initial store queue contents
 
-For a GD-ROM direct launch, append `--with-zero-sq` after the profile and optional `--with-flash`, before field capture or tracing. For example, `65000000 --gdrom-g2apro-zero-pad-extended --with-flash --with-zero-sq --dump-field` starts both SH-4 queues with eight zero words each. The report names this assumption. The default still stops if a first transfer depends on unwritten words. Both modes perform the usual MMU checks and submit all 32 bytes to the destination.
+To probe a missing [ROM font vector](../../consoles/dreamcast/README.md#optional-rom-font-vector), append `--with-romfont` after any flash and queue options and before tracing or field capture. For example, `65000000 --gdrom-g2apro-zero-pad-extended --with-flash --with-romfont --dump-field` enables address lookup and locking. No font data is supplied. The sweep runner accepts the same flag and records it in the launch profile. Use a fresh output directory when changing it.
+
+For a GD-ROM direct launch, append `--with-zero-sq` after the profile and optional `--with-flash`, before any `--with-romfont`, field capture or tracing. For example, `65000000 --gdrom-g2apro-zero-pad-extended --with-flash --with-zero-sq --dump-field` starts both SH-4 queues with eight zero words each. The report names this assumption. The default still stops if a first transfer depends on unwritten words. Both modes perform the usual MMU checks and submit all 32 bytes to the destination.
 
 ## Build and run
 

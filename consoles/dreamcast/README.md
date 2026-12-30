@@ -35,7 +35,17 @@ The vector points to a small guest routine. Calls use the SH-4 interpreter, incl
 | 3 | Return `0x8C000068` in R0. The caller must initialize the data first |
 | Other | Stop on a reserved opcode at `0x8C007F2C`, with R7 unchanged |
 
-The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon, font and flash calls remain unavailable.
+The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon requests remain unavailable. ROMFONT and FLASHROM have separate installers.
+
+## Optional ROM font vector
+
+After loading the executable, [romfont.install](core/services/romfont.omg) requires four blank bytes at `0x8C0000B4` and 49 at `0x8C007F50`. It checks both ranges before writing. The replacement SH-4 routine implements the [font calls](https://www.neperos.com/article/puso83a6ef483ceb) selected by R1.
+
+- 0 returns the [font table address](https://github.com/flyinghead/flycast/blob/master/core/reios/reios.cpp#L44) `0xA0100020` in R0. The ROM remains unmapped. Reading a glyph still faults.
+- 1 attempts a lock with TAS.B on the byte at `0x8C007F80`. R0 is zero on acquisition or -1 when busy.
+- 2 releases that byte in the return delay slot. Other selectors stop at `0x8C007F60`.
+
+The routine can change R0, R2 and T. Its timing follows the replacement instructions. The caller's RAM and CPU state include the lock and calls in progress. There is no BIOS image or shared flash arbitration.
 
 ### Optional flash service
 

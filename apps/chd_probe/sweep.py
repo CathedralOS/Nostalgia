@@ -103,6 +103,8 @@ def launch_profile(args):
     profile = PROFILE.copy()
     if args.with_zero_sq:
         profile.insert(-1, "--with-zero-sq")
+    if args.with_romfont:
+        profile.insert(-1, "--with-romfont")
     return profile
 
 
@@ -254,6 +256,8 @@ def main():
     runner.add_argument("--stop", action="append", help="exact previous stop, repeat to include more")
     runner.add_argument("--with-zero-sq", action="store_true",
                         help="start with both SH-4 store queues cleared before direct entry")
+    runner.add_argument("--with-romfont", action="store_true",
+                        help="install the synthetic ROM font vector without glyph data")
     runner.add_argument("--retry", action="store_true")
     for command in (runner, actions.add_parser("report")):
         command.add_argument("--out", type=Path, required=True)
