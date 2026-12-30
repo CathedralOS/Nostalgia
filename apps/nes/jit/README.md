@@ -76,8 +76,13 @@ needs at least three instructions. Non-looping blocks run once. Each
 positive lookup checks the physical PRG mapping and code bytes,
 including the branch dummy read. The lifter accepts accumulator and
 register operations, transfers, flag changes and selected immediate,
-zero-page and stable zero-page X operands. Mixed indexed and unindexed
-RAM, unstable indexing or a bank boundary limit the decoded span.
+zero-page and stable zero-page X operands. It also handles CPX and CPY
+with immediate or zero-page operands. Absolute LDA and STA can use
+plain, X and Y addressing within the board's 2 KiB of internal RAM.
+These accesses must stay above the zero page and fit for every index.
+Indexed loads require a page-aligned base. Mixed indexed and unindexed
+zero-page operands, a changing zero-page index or a bank boundary
+limit the decoded span.
 
 Tier 1 runs a decoded block until a branch exits or the current
 visible interval ends. Tier 2 emits specialized code for each hot
@@ -86,9 +91,10 @@ convention. A single LDA poll can collapse all taken iterations into
 one load and flag update because the board guarantees stable RAM.
 Generated code can follow up to 31 direct transfers per invocation.
 Identical layouts share live zero-page cells. Other transfers commit
-stores before reading the next layout from the borrowed zero page. The board validates
-the immutable bank and destination bytes before supplying a destination
-mask. The generated code debits both cycle and instruction budgets.
+stores before reading the next layout from the borrowed zero page. The board prepares
+destination masks once per frame while borrowing the immutable image.
+A PC filter skips impossible native lookups. Every positive entry
+still checks the current bank and instruction bytes. The generated code debits both cycle and instruction budgets.
 The `links` counter excludes ordinary loop repetitions.
 
 A board interval can span up to 64 visible scanlines. [Video
@@ -126,7 +132,64 @@ compiler from the 05825ff962779 build. US images with
 ROM loader, input and reporting with lifting disabled. The host was
 under variable CPU contention throughout.
 
-### Current scheduling results
+### Native blocks and chaining
+
+[Raw samples](native-benchmark.csv) cover paired changes and full
+verifier runs. The final build used two forward/reverse pairs per
+image, with 480 warmup fields and 500 timed fields. Rates divide
+500 by mean measured seconds. The 4x goal concerns this window.
+The final geometric mean was **3.93x burst** and **1.11x Tier 1**
+by wall time. Work per measured CPU cycle was 3.61x burst and
+1.09x Tier 1.
+
+| Image | Burst fps | Tier 1 fps | Tier 2 fps | Tier 2 / burst | Tier 2 / Tier 1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Contra | 267.2 | 1021.5 | 1065.8 | 3.99x | 1.04x |
+| Super Mario Bros. 3 | 277.9 | 912.2 | 1077.1 | 3.88x | 1.18x |
+
+| Image | Burst Mcycles | Tier 1 Mcycles | Tier 2 Mcycles | Burst / Tier 2 cycles | Tier 1 / Tier 2 cycles | Native ops | Links |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Contra | 3429 | 982 | 896 | 3.83x | 1.10x | 3,458,271 | 35,523 |
+| Super Mario Bros. 3 | 3553 | 1124 | 1044 | 3.40x | 1.08x | 3,421,173 | 1,492 |
+
+Contra's hottest block at $C057 jumps to itself, so its repetitions
+do not increment the link counter. The fallthrough from $AECC to
+$AED0 reads different zero-page cells ($07 and $05). The old layout
+guard rejected that transfer. Borrowing zero-page RAM allowed 12,585
+transfers per sample. Absolute RAM coverage raised this to 35,523.
+Mario's $FD7F loop writes sprite data with Y indexing. Its pack
+retired 3,140,930 native instructions before the RAM extension and
+3,421,173 after it. All addresses here describe the measured US images.
+
+#### Run history
+
+Each row gives geometric means across the two images. The same
+control and accelerated executables ran in alternating 012210 and
+210012 orders. Tier 2 sometimes lost to Tier 1 by wall time under
+contention. The cycle measurements were more consistent.
+
+| Variant | Change | Samples per tier and image | Wall vs burst | Wall vs Tier 1 | Per cycle vs burst | Per cycle vs Tier 1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| mask5 | RAM operations and prepared link masks | 6 | 3.88x | 1.15x | 3.67x | 1.09x |
+| index5 | CPX and CPY | 6 | 3.43x | 0.97x | 3.67x | 1.09x |
+| split5 | Separate link emission | 8 | 3.94x | 1.05x | 3.65x | 1.08x |
+| native5 | Shared bus latch and frozen source mask | 4 | 3.93x | 1.11x | 3.61x | 1.09x |
+
+All 48 timed native launches in full runs restored both caches.
+Hit preparation ranged from 14.3 to 6210.9 ms under varying
+host load. Including process launch, preparation and warmup, the
+final warm native runs were 3.44x burst for Contra and
+3.16x for Mario. Both games passed separate headless
+and rendered reference comparisons over 980 fields.
+
+In the CSV, rounds other than `full` compare two Tier 2 builds in
+forward and reverse order. `sched4` is the previous scheduler.
+`links5` adds transfers across cell layouts, `ram5` adds absolute
+accesses, and `blank5` tried vertical blank execution. The blank
+experiment showed little change and was dropped. `mask5` compares
+against `ram5`. The last pair compares `index5` against `mask5`.
+
+### Earlier scheduling results
 
 The [scheduling samples](scheduling-benchmark.csv) include a fresh
 baseline and the final run on the same machine. Each full run starts

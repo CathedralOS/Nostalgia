@@ -4,7 +4,7 @@ Start at [console.omg](console.omg). `frame` drives the normal run loop. A debug
 
 | Follow a signal | Entry point | Where it goes |
 | --- | --- | --- |
-| Optional lifted blocks | [tiers.omg](tiers.omg) | [Tiered runner](../../../apps/nes/jit/README.md), Silicon MOS blocks and bounded APU spans. The caller owns the cache and native dispatch outside snapshots. |
+| Optional lifted blocks | [tiers.omg](tiers.omg) | [Tiered runner](../../../apps/nes/jit/README.md), Silicon MOS blocks and bounded APU spans. The caller owns the cache and native dispatch outside snapshots. Silicon MOS validates absolute loads and stores against the borrowed internal RAM window and prepares link masks per frame. |
 | CPU read or write | [cpu_bus.omg](cpu_bus.omg) | CPU RAM, PPU registers, APU, [controller shift registers](controllers.omg), DMA and cartridge windows |
 | Clock and interrupt edges | [clocking.omg](clocking.omg) | PPU dots, APU clocks, cartridge counters and interrupt sampling |
 | Video dot | [video/ppu.omg](video/ppu.omg) | [Background fetch](video/background.omg), [OAM](video/oam.omg), [sprite evaluation](video/sprite_eval.omg), [output units](video/sprite.omg) and [scanout](video/scanout.omg) |
