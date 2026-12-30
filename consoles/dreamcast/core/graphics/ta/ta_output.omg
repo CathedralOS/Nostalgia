@@ -1,15 +1,23 @@
 // Channel 2 publishes a complete list. A store queue publishes one
 // accepted packet at a time, using the same binning and parameter layout.
-// Only independent untextured triangles and one contiguous array per tile.
+// Packed opaque singleton arrays and pieces of two triangles.
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {silicon_sh4}/dmac.omg;
 use core/graphics/ta/ta.omg;
 use core/graphics/ta/ta_packets.omg as packets;
 use core/bus/holly.omg;
+use core/graphics/ta/ta_objects.omg as bins;
+
+data Record [copy] {
+    address: u32;
+    head: |packets|::Vertex;
+    packet: |packets|::Result;
+}
 
 data Batch [copy] {
-    objects: [u32; 600];
-    triangles: [|packets|::Result; 64];
+    objects: [|bins|::Bin; 600];
+    records: [Record; 64];
+    capacity: u64;
     count: u64;
     columns: u32;
     rows: u32;
@@ -53,38 +61,12 @@ machine maximum(
     }
 }
 
-machine append(
-    batch: @mutable Batch,
-    index: u64
-) -> bool8
-    reaches none {
-    transition {
-        index >= 600u64 -> false,
-        _ -> {
-            let entry: u32 = batch.objects[index];
-            let encoded: u32 = (entry >>% 25u32) & 15u32;
-            let address: u32 = (entry & 0x1FFFFFu32) *% 4u32;
-            transition {
-                entry == 0u32 -> {
-                    // Triangle array, count minus one, skip one, PARAM_BASE=0.
-                    batch.objects[index] = 0x80200000u32 | (batch.next >>% 2u32);
-                    true
-                },
-                encoded == 15u32 || address +% (encoded +% 1u32) *% 60u32 != batch.next -> false,
-                _ -> {
-                    batch.objects[index] = entry +% 0x02000000u32;
-                    true
-                }
-            }
-        }
-    }
-}
-
 machine rectangle(
     batch: @mutable Batch,
     left: u32,
     top: u32,
     width: u32,
+    mask: u32,
     remaining: u32
 ) -> bool8
     terminates by remaining
@@ -97,55 +79,122 @@ machine rectangle(
             let column: u32 = left +% (pos % width);
             let row: u32 = top +% (pos / width);
             let index: u64 = (row *% batch.columns +% column) as u64;
-            transition append(batch, index) {
-                true -> rectangle(batch, left, top, width, pos),
-                false -> false
+            let capacity: u64 = batch.capacity;
+            let address: u32 = batch.next;
+            transition {
+                index >= 600u64 -> false,
+                !|bins|::push(@mutable batch.objects[index], capacity, address, mask) -> false,
+                _ -> rectangle(batch, left, top, width, mask, pos)
             }
         }
     }
 }
 
-machine triangle(
-    batch: @mutable Batch,
-    packet: |packets|::Result
-) -> bool8
+data Bounds [copy] {
+    left: u32;
+    top: u32;
+    width: u32;
+    cells: u32;
+    valid: bool8;
+}
+
+machine bounds(
+    batch: @Batch,
+    a: |packets|::Vertex,
+    b: |packets|::Vertex,
+    c: |packets|::Vertex
+) -> Bounds
     reaches none {
-    let ax: u32 = tile_index(packet.a.x);
-    let ay: u32 = tile_index(packet.a.y);
-    let bx: u32 = tile_index(packet.b.x);
-    let by: u32 = tile_index(packet.b.y);
-    let cx: u32 = tile_index(packet.c.x);
-    let cy: u32 = tile_index(packet.c.y);
+    let ax: u32 = tile_index(a.x);
+    let ay: u32 = tile_index(a.y);
+    let bx: u32 = tile_index(b.x);
+    let by: u32 = tile_index(b.y);
+    let cx: u32 = tile_index(c.x);
+    let cy: u32 = tile_index(c.y);
     let left: u32 = minimum(ax, minimum(bx, cx));
     let top: u32 = minimum(ay, minimum(by, cy));
     let right: u32 = maximum(ax, maximum(bx, cx));
     let bottom: u32 = maximum(ay, maximum(by, cy));
+    let width: u32 = minimum(batch.columns, right +% 1u32) -| left;
+    let height: u32 = minimum(batch.rows, bottom +% 1u32) -| top;
+    Bounds {
+        left: left,
+        top: top,
+        width: width,
+        cells: width *| height,
+        valid: right != 255u32 && bottom != 255u32
+    }
+}
+
+// A piece completes on its second triangle even if more vertices
+// follow. The decoder already retains the shared edge for that case.
+machine triangle(
+    batch: @mutable Batch,
+    unit: @mutable |ta|::Unit,
+    packet: |packets|::Result
+) -> bool8
+    reaches none {
+    let current: Bounds = bounds(batch, packet.a, packet.b, packet.c);
+    let first: Bounds = match packet.odd {
+        true -> bounds(batch, unit.strip_head, packet.a, packet.b),
+        false -> Bounds { valid: true, .. }
+    };
+    let mask: u32 = match packet.odd {
+        true -> |bins|::SECOND,
+        false -> 0u32
+    };
     let index: u64 = batch.count;
+    let pair_index: u64 = unit.strips.count;
+    let head: |packets|::Vertex = unit.strip_head;
     transition {
-        !packet.end_strip || right == 255u32 || bottom == 255u32 -> false,
-        left >= batch.columns || top >= batch.rows -> true,
-        index >= 64u64 -> false,
+        !current.valid || !first.valid || packet.odd != unit.pending_pair -> false,
+        !packet.odd && !packet.end_strip -> {
+            transition packet.header.strip_code == 1u32 {
+                true -> {
+                    unit.strip_head = packet.a;
+                    unit.pending_pair = true;
+                    true
+                },
+                false -> false
+            }
+        },
+        first.cells == 0u32 && current.cells == 0u32 -> {
+            unit.pending_pair = false;
+            true
+        },
+        index >= 64u64 || (packet.odd && pair_index >= 64u64) -> false,
+        !rectangle(batch, first.left, first.top, first.width, |bins|::FIRST, first.cells) -> false,
+        !rectangle(batch, current.left, current.top, current.width, mask, current.cells) -> false,
         _ -> {
-            let width: u32 = minimum(batch.columns, right +% 1u32) -| left;
-            let height: u32 = minimum(batch.rows, bottom +% 1u32) -| top;
-            let ok: bool8 = rectangle(batch, left, top, width, width *| height);
-            batch.triangles[index] = packet;
+            let address: u32 = batch.next;
+            batch.records[index] = Record { address: address, head: head, packet: packet };
             batch.count = index + 1u64;
-            batch.next = batch.next +| 60u32;
-            ok
+            match packet.odd && pair_index < 64u64 {
+                true -> {
+                    unit.strips.starts[pair_index] = address;
+                    unit.strips.count = pair_index + 1u64;
+                    batch.next = address +| |bins|::PAIR;
+                },
+                false -> {
+                    batch.next = address +| |bins|::SINGLE;
+                }
+            };
+            unit.pending_pair = false;
+            true
         }
     }
 }
 
 machine accepted(
     batch: @mutable Batch,
+    unit: @mutable |ta|::Unit,
     packet: |packets|::Result
 ) -> bool8
     reaches none {
     transition packet.status {
         |packets|::Status::Polygon -> packet.header.list == 0u32 && (packet.header.control & 0x8Cu32) == 0u32,
         |packets|::Status::VertexAccepted -> true,
-        |packets|::Status::Triangle -> triangle(batch, packet),
+        |packets|::Status::Triangle -> triangle(batch, unit, packet),
         _ -> false
     }
 }
@@ -167,7 +216,7 @@ machine decode(
             let packet: |packets|::Result = |ta|::burst(unit, destination, @memory[offset..offset + 32u64]);
             transition {
                 packet.status == |packets|::Status::EndOfList -> blocks == 1u32,
-                !accepted(batch, packet) -> false,
+                !accepted(batch, unit, packet) -> false,
                 _ -> decode(batch, unit, memory, offset + 32u64, destination, blocks - 1u32)
             }
         }
@@ -201,7 +250,6 @@ machine vertex(
 machine parameters(
     batch: @Batch,
     memory: @mutable [u8],
-    base: u64,
     remaining: u64
 )
     terminates by remaining
@@ -210,15 +258,23 @@ machine parameters(
         remaining == 0u64 || remaining > 64u64 -> {},
         _ -> {
             let index: u64 = remaining - 1u64;
-            let packet: |packets|::Result = batch.triangles[index];
-            let offset: u64 = base +% index *% 60u64;
+            let record: Record = batch.records[index];
+            let packet: |packets|::Result = record.packet;
+            let offset: u64 = record.address as u64;
             put(memory, offset, packet.header.isp);
             put(memory, offset +% 4u64, packet.header.tsp);
             put(memory, offset +% 8u64, packet.header.texture);
-            vertex(memory, offset +% 12u64, @packet.a);
-            vertex(memory, offset +% 28u64, @packet.b);
-            vertex(memory, offset +% 44u64, @packet.c);
-            parameters(batch, memory, base, index)
+            let start: u64 = match packet.odd {
+                true -> {
+                    vertex(memory, offset +% 12u64, @record.head);
+                    offset +% 28u64
+                },
+                false -> offset +% 12u64
+            };
+            vertex(memory, start, @packet.a);
+            vertex(memory, start +% 16u64, @packet.b);
+            vertex(memory, start +% 32u64, @packet.c);
+            parameters(batch, memory, index)
         }
     }
 }
@@ -236,37 +292,38 @@ machine objects(
         remaining == 0u64 || remaining > 600u64 -> {},
         _ -> {
             let index: u64 = remaining - 1u64;
-            let entry: u32 = batch.objects[index];
             let offset: u64 = base +% index *% stride;
-            match entry == 0u32 {
-                true -> put(memory, offset, 0xF0000000u32),
-                false -> {
-                    put(memory, offset, entry);
-                    put(memory, offset +% 4u64, 0xF0000000u32);
-                }
-            };
+            let count: u64 = batch.objects[index].count;
+            put(memory, offset +% count *% 4u64, |bins|::END);
+            write_bin(@batch.objects[index], memory, offset, count);
             objects(batch, memory, base, stride, index)
+        }
+    }
+
+    machine write_bin(
+        bin: @|bins|::Bin,
+        data: @mutable [u8],
+        address: u64,
+        count: u64
+    )
+        terminates by count
+        reaches none {
+        transition count > 0u64 && count <= 16u64 {
+            true -> {
+                let pos: u64 = count - 1u64;
+                put(data, address +% pos *% 4u64, bin.entries[pos]);
+                write_bin(bin, data, address, pos)
+            },
+            false -> {}
         }
     }
 }
 
-// An all-zero pair fails the encoding check below.
-machine object_pair(
-    pixels: @[u8],
-    offset: u64
-) -> u64
-    reaches none {
-    transition offset <= pixels.length && pixels.length - offset >= 8u64 {
-        true -> |bytes|::load_u64_le(pixels, offset),
-        false -> 0u64
-    }
-}
-
-// Reuse the caller's OPBs as the store queue's working tile index. Do
-// not trust pointers read back from a guest-writable buffer. Only resume
-// our one-array layout, within the already committed parameter range.
+// OPBs remain guest-writable. Validate the record type, boundary,
+// per-tile budget and end link before resuming a store-queue submission.
 machine restore_bins(
     batch: @mutable Batch,
+    strips: @|bins|::Strips,
     pixels: @[u8],
     base: u64,
     stride: u64,
@@ -281,18 +338,11 @@ machine restore_bins(
         _ -> {
             let index: u64 = remaining - 1u64;
             let offset: u64 = base +% index *% stride;
-            let pair: u64 = object_pair(pixels, offset);
-            let entry: u32 = (pair & 0xFFFFFFFFu64) as u32;
-            let address: u32 = (entry & 0x1FFFFFu32) *% 4u32;
-            let length: u32 = (((entry >>% 25u32) & 15u32) +% 1u32) *% 60u32;
-            transition {
-                entry == 0xF0000000u32 -> restore_bins(batch, pixels, base, stride, first, index),
-                (entry & 0xE1E00000u32) != 0x80200000u32 || pair >>% 32u64 != 0xF0000000u64 -> false,
-                address < first || (address -% first) % 60u32 != 0u32 || address +% length > batch.next -> false,
-                _ -> {
-                    batch.objects[index] = entry;
-                    restore_bins(batch, pixels, base, stride, first, index)
-                }
+            let limit: u32 = batch.next;
+            let capacity: u64 = batch.capacity;
+            transition |bins|::restore(@mutable batch.objects[index], strips, pixels, offset, first, limit, first, capacity) {
+                true -> restore_bins(batch, strips, pixels, base, stride, first, index),
+                false -> false
             }
         }
     }
@@ -323,26 +373,39 @@ public machine submit(
                 initialized: true,
                 enabled: unit.enabled,
                 stream: unit.stream,
+                strip_head: unit.strip_head,
+                pending_pair: unit.pending_pair,
+                strips: unit.strips,
                 ..
             };
             let packet: |packets|::Result = |ta|::burst(@mutable staged, destination, data);
             let end: bool8 = packet.status == |packets|::Status::EndOfList;
-            let output: bool8 = end || packet.status == |packets|::Status::Triangle;
-            mutable batch: Batch = Batch { columns: columns, rows: rows, next: next, .. };
+            let output: bool8 = end || (packet.status == |packets|::Status::Triangle && (packet.odd || packet.end_strip));
+            mutable batch: Batch = Batch {
+                capacity: (stride >>% 2u64) -| 1u64,
+                columns: columns,
+                rows: rows,
+                next: next,
+                ..
+            };
             transition {
-                output && next > layout.parameter_base && !restore_bins(@mutable batch, @pixels[..], base, stride, layout.parameter_base, count) -> false,
-                !end && !accepted(@mutable batch, packet) -> false,
+                output && next > layout.parameter_base && !restore_bins(@mutable batch, @unit.strips, @pixels[..], base, stride, layout.parameter_base, count) ->
+                    false,
+                !end && !accepted(@mutable batch, @mutable staged, packet) -> false,
                 batch.next > layout.parameter_limit || (batch.next as u64) > pixels.length -> false,
                 _ -> {
                     match output {
                         true -> {
-                            parameters(@batch, pixels, next as u64, batch.count);
+                            parameters(@batch, pixels, batch.count);
                             objects(@batch, pixels, base, stride, count);
                             unit.parameter_end = batch.next;
                         },
                         false -> {}
                     };
                     unit.stream = staged.stream;
+                    unit.pending_pair = staged.pending_pair;
+                    unit.strip_head = staged.strip_head;
+                    unit.strips = staged.strips;
                     match end {
                         true -> {
                             unit.output_ready = true;
@@ -379,15 +442,22 @@ public machine transfer(
         (source.address & 0x1F00001Fu32) != 0x0C000000u32 || offset +| (system.length as u64) > 0x1000000u64 -> false,
         _ -> {
             mutable staged: |ta|::Unit = |ta|::Unit { initialized: true, enabled: unit.enabled, frame: layout, .. };
-            mutable batch: Batch = Batch { columns: columns, rows: rows, next: layout.parameter_base, .. };
+            mutable batch: Batch = Batch {
+                capacity: (stride >>% 2u64) -| 1u64,
+                columns: columns,
+                rows: rows,
+                next: layout.parameter_base,
+                ..
+            };
             let decoded: bool8 = decode(@mutable batch, @mutable staged, @memory[..], offset, system.destination, source.blocks);
             transition {
                 !decoded || batch.next > layout.parameter_limit || (batch.next as u64) > pixels.length -> false,
                 _ -> {
-                    parameters(@batch, pixels, layout.parameter_base as u64, batch.count);
+                    parameters(@batch, pixels, batch.count);
                     objects(@batch, pixels, base, stride, count);
                     unit.stream = staged.stream;
                     unit.parameter_end = batch.next;
+                    unit.strips = staged.strips;
                     unit.output_ready = true;
                     system.length = 0u32;
                     // ISTNRM bit 7 opaque EOL, bit 19 channel 2 DMA end.
