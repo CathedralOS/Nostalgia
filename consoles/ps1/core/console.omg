@@ -692,8 +692,12 @@ machine next_hardware_horizon<'mem>(
     let h4: u64 = match h_sio < h3 { true -> h_sio, false -> h3 };
     let spu_irq9_en: bool8 = ((console.board.spu.spucnt & 0x0040u16) != 0u16)
         && ((console.board.spu.spustat & 0x0040u16) == 0u16);
+    let spu_rem: u64 = match console.board.spu.cycle_accum < |spu|::SPU_CYCLES_PER_SAMPLE {
+        true -> |spu|::SPU_CYCLES_PER_SAMPLE - console.board.spu.cycle_accum,
+        false -> 1u64
+    };
     let h_spu: u64 = match spu_irq9_en {
-        true -> console.board.spu.last_sync_cycle +% |spu|::SPU_CYCLES_PER_SAMPLE,
+        true -> console.board.spu.last_sync_cycle +% spu_rem,
         false -> h4
     };
     let h5: u64 = match h_spu < h4 { true -> h_spu, false -> h4 };
@@ -1270,7 +1274,11 @@ public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tie
     ) -> u64
         reaches none
     {
-        let cpu_ok: bool8 = !console.cpu.halted && !console.cpu.in_delay_slot && !|mips_regs|::is_cache_isolated(@console.cpu);
+        let cpu_ok: bool8 = !console.cpu.halted && !console.cpu.in_delay_slot
+            && !console.cpu.cop0_irq_delay
+            && !console.cpu.icache_stale
+            && ((console.cpu.cop0_dcic & 0x0380_0000u32) == 0u32)
+            && !|mips_regs|::is_cache_isolated(@console.cpu);
         transition cpu_ok {
             false -> 0u64,
             true -> exec_t1_chain(console, tier2_table, horizon, 65_536u64, 0u64, 8u64)
@@ -1327,23 +1335,42 @@ public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tie
             terminates by next_retries
             reaches none
         {
+            let pc: u32 = console.cpu.pc;
             let lift: |mips_fast|::FastLiftResult = |mips_fast|::lift_mips_fast_block_slice::<8192u64, 65536u64, 512u64>(
                 @mutable console.board.memory.tier1_cache[..],
                 @mutable console.board.code_pages,
                 console.board.memory.main_ram[..],
                 console.board.memory.bios[..],
-                console.cpu.pc,
+                pc,
                 !console.hle.enabled
             );
             transition lift {
-                |mips_fast|::FastLiftResult::Lifted { .. } -> exec_t1_chain(console, tier2_table, horizon, ops_budget, ops_done, next_retries),
+                |mips_fast|::FastLiftResult::Lifted { op_count } -> pop_t2_and_resume(console, tier2_table, pc, op_count, horizon, ops_budget, ops_done, next_retries),
                 |mips_fast|::FastLiftResult::CacheFull -> flush_t1_and_stop(console, ops_done),
                 |mips_fast|::FastLiftResult::Empty -> ops_done
             }
         }
 
+        machine pop_t2_and_resume(
+            console: @mutable Ps1Console<'mem>,
+            tier2_table: @|tier2_host|::Ps1Tier2Table,
+            pc: u32,
+            op_count: u64,
+            horizon: u64,
+            ops_budget: u64,
+            ops_done: u64,
+            next_retries: u64
+        ) -> u64
+            terminates by next_retries
+            reaches none
+        {
+            |mips_regs|::icache_populate_ram_block(@mutable console.cpu, console.board.memory.main_ram[..], pc, op_count);
+            exec_t1_chain(console, tier2_table, horizon, ops_budget, ops_done, next_retries)
+        }
+
         machine flush_t1_and_stop(console: @mutable Ps1Console<'mem>, ops_done: u64) -> u64 reaches none {
             |mips_fast|::flush_mips_fast_cache_slice::<8192u64, 65536u64>(@mutable console.board.memory.tier1_cache[..]);
+            |code_gen|::invalidate_all_code_pages::<512u64>(@mutable console.board.code_pages);
             ops_done
         }
     }
@@ -1366,7 +1393,9 @@ public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tie
             let bit31: bool8 = (eff_l < vblank_line) && active_odd;
             let gpu_busy_now: bool8 = now < console.board.gpu.busy_until_cycle;
             let gs_raw: u32 = |gpu|::read_gpustat(@console.board.gpu) & 0x7FFF_FFFFu32;
-            let gs_base: u32 = match gpu_busy_now { true -> gs_raw, false -> gs_raw | 0x1400_0000u32 };
+            let in_cpu_vram: bool8 = console.board.gpu.gp0_state in |gpu|::Gp0State::CpuToVramTransfer;
+            let ready_bits: u32 = match in_cpu_vram { true -> 0x1000_0000u32, false -> 0x1400_0000u32 };
+            let gs_base: u32 = match gpu_busy_now { true -> gs_raw, false -> gs_raw | ready_bits };
             let gs_val: u32 = match bit31 { true -> gs_base | 0x8000_0000u32, false -> gs_base };
             let gs_lines: u64 = match eff_l >= vblank_line {
                 true -> (total_lines -| eff_l) as u64,
@@ -1406,12 +1435,14 @@ public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tie
         // Tier 1 ops so non-lifted cold blocks stay fast while quickly re-entering Tier 2 loops!
         let _ignored_h: u64 = horizon;
         console.tier0_ops_executed = console.tier0_ops_executed +% 1u64;
-        |r3000a|::step_r3000a_fast::<|memory_map|::Ps1Board<'mem>, |memory_map|::Ps1HardwareBus<'mem>, |gte|::GteState, |gte|::Ps1GteCop2>(
+        let s: bool8 = |r3000a|::step_r3000a_fast::<|memory_map|::Ps1Board<'mem>, |memory_map|::Ps1HardwareBus<'mem>, |gte|::GteState, |gte|::Ps1GteCop2>(
             @mutable console.cpu,
             @mutable console.board,
             @mutable console.gte,
             irqs
-        )
+        );
+        console.cpu.icache_enabled = (console.board.cache_ctrl & 0x0800u32) != 0u32;
+        s
     }
 
     machine finish_t2_early(console: @mutable Ps1Console<'mem>) -> |fault|::StepDisposition reaches none {
