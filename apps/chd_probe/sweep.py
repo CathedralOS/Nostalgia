@@ -99,6 +99,13 @@ def observe(output, destination):
             "argb_sha256": hashlib.sha256(pixels).hexdigest()}
 
 
+def launch_profile(args):
+    profile = PROFILE.copy()
+    if args.with_zero_sq:
+        profile.insert(-1, "--with-zero-sq")
+    return profile
+
+
 def probe_image(args, row, destination):
     path = args.library / row["image"]
     try:
@@ -114,7 +121,7 @@ def probe_image(args, row, destination):
     # the child behind the reader under load, skewing host timeout results.
     with tempfile.TemporaryFile(dir=destination.parent) as stream:
         try:
-            result = subprocess.run([args.probe, path, str(args.steps), *PROFILE],
+            result = subprocess.run([args.probe, path, str(args.steps), *launch_profile(args)],
                                     stdout=stream, stderr=subprocess.STDOUT,
                                     timeout=args.timeout)
         except subprocess.TimeoutExpired:
@@ -150,7 +157,7 @@ def fingerprint(path):
 
 def configure(args):
     settings = dict(probe=fingerprint(args.probe), inventory=fingerprint(args.inventory),
-                    steps=args.steps, timeout=args.timeout, profile=PROFILE, input=[])
+                    steps=args.steps, timeout=args.timeout, profile=launch_profile(args), input=[])
     library = args.probe.with_name("chdr.dll")
     if library.is_file():
         settings["chdr"] = fingerprint(library)
@@ -206,7 +213,8 @@ def run(args, rows):
 
 
 def report(args, rows):
-    read_settings(args.out, args.inventory)
+    settings = read_settings(args.out, args.inventory)
+    print("Launch profile", *settings["profile"])
     stops, fields = Counter(), Counter()
     for index, row in enumerate(rows):
         path = args.out / f"{index:05}.json"
@@ -244,6 +252,8 @@ def main():
     runner.add_argument("--match", help="case-insensitive image name regex")
     runner.add_argument("--previous", type=Path, help="select a cohort from a previous run")
     runner.add_argument("--stop", action="append", help="exact previous stop, repeat to include more")
+    runner.add_argument("--with-zero-sq", action="store_true",
+                        help="start with both SH-4 store queues cleared before direct entry")
     runner.add_argument("--retry", action="store_true")
     for command in (runner, actions.add_parser("report")):
         command.add_argument("--out", type=Path, required=True)

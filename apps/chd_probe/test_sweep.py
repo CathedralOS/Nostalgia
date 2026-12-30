@@ -32,7 +32,8 @@ class SweepTests(unittest.TestCase):
         root = Path(folder.name)
         self.args = argparse.Namespace(
             library=root, probe=root / "probe", inventory=root / "images.csv",
-            out=root / "results", steps=16, timeout=60, jobs=2, match=None, retry=False, previous=None)
+            out=root / "results", steps=16, timeout=60, jobs=2, match=None, retry=False,
+            previous=None, with_zero_sq=False)
         self.args.probe.write_bytes(b"probe")
         self.disc = root / "Board, Test (Japan) (Disc 2) (Rev A) (Demo).chd"
         header = bytearray(124)
@@ -131,6 +132,25 @@ class SweepTests(unittest.TestCase):
         sweep.run(self.args, self.rows)
         self.assertEqual(sorted(path.name for path in self.args.out.iterdir()),
                          ["00000.json", "run.json"])
+
+    @patch("sweep.subprocess.run")
+    def test_zero_queues_are_explicit_and_bound_to_the_run(self, launch):
+        launch.side_effect = probe_output(BUDGET)
+        self.args.with_zero_sq = True
+        sweep.run(self.args, self.rows)
+        expected = ["--gdrom-g2apro-zero-pad-extended", "--with-flash", "--with-zero-sq", "--dump-field"]
+        self.assertEqual(launch.call_args.args[0], [self.args.probe, self.disc, "16", *expected])
+        self.assertEqual(sweep.read_settings(self.args.out, self.args.inventory)["profile"], expected)
+        sweep.run(self.args, self.rows)
+        self.args.with_zero_sq = False
+        self.args.retry = True
+        with self.assertRaisesRegex(ValueError, "run settings changed"):
+            sweep.run(self.args, self.rows)
+        launch.assert_called_once()
+        self.args.out = self.args.library / "strict"
+        sweep.run(self.args, self.rows)
+        self.assertNotIn("--with-zero-sq", launch.call_args.args[0])
+        self.assertEqual(sweep.read_settings(self.args.out, self.args.inventory)["profile"], sweep.PROFILE)
 
     def test_run_cannot_mix_binaries_or_budgets(self):
         sweep.configure(self.args)
