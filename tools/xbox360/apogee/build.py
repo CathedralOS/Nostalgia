@@ -5,7 +5,8 @@ from math import sin, cos, tau
 from pathlib import Path
 
 from ..copperwing.guest import VIDEO_IMPORTS
-from ..xenos.assemble import Pipeline, alu, assemble, fetch, move, sample
+from ..xenos.assemble import Pipeline, alu, assemble, fetch, move, sample, switch_pixel
+from ..xenos.resolve import Resolve, ALTERNATE, IMPORTS
 from ..xex import pack_guest
 from . import atlas, maps, satellite, world
 
@@ -30,7 +31,12 @@ def programs(scene, lit):
         alu("mad", "r4", "r0.wwww", "c1", "r3"),
         alu("mad", "o0", "r2", "r1", "r4", saturate=True),
     ]
-    scene.upload(assemble([[sample(2)], fragment], pixel=True), pixel=True)
+    if isinstance(scene, Resolve):
+        fragment[-1] = alu("mad", "r5", "r2", "r1", "r4", saturate=True)
+        shader = switch_pixel([[sample(2)], fragment], "r5", "r5.zyxw", ALTERNATE)
+    else:
+        shader = assemble([[sample(2)], fragment], pixel=True)
+    scene.upload(shader, pixel=True)
 
 
 def satellite_pose(phase):
@@ -83,8 +89,8 @@ def satellite_pose(phase):
     return (*projection, *light, 0, 1.04, 0.83, 0.67, 0, 0.34, 0.445, 0.58, 1)
 
 
-def build(width, frames):
-    scene = Pipeline(width, width * 9 // 16, frames)
+def build(width, frames, *, resolve=False):
+    scene = (Resolve if resolve else Pipeline)(width, width * 9 // 16, frames)
     phases = [index * tau / frames for index in range(frames)]
     scene.commands.extend([0x2200, 0x16])
     # Draw front to back so the early depth test avoids hidden texture reads.
@@ -103,6 +109,8 @@ def build(width, frames):
     scene.constants([(*view, 0.008 * cos(phase), 0.003 * sin(phase), 0, 0) for phase in phases])
     scene.bind(*maps.space())
     scene.draw(*world.sky())
+    if resolve:
+        return pack_guest(scene.finish(), imports=IMPORTS)
     return pack_guest(scene.link(), imports=VIDEO_IMPORTS)
 
 
@@ -111,7 +119,14 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--width", type=int, choices=(480, 640, 960, 1280, 1920), default=960)
     parser.add_argument("--frames", type=int, choices=range(2, 361), metavar="2..360", default=120)
+    parser.add_argument(
+        "--resolve",
+        action="store_true",
+        help="use eDRAM and a guest-allocated tiled texture up to 1280 pixels wide",
+    )
     args = parser.parse_args()
-    data = build(args.width, args.frames)
+    if args.resolve and args.width > 1280:
+        parser.error("the resolve variant fits up to 1280 pixels wide")
+    data = build(args.width, args.frames, resolve=args.resolve)
     args.output.write_bytes(data)
     print(f"{args.output}  {len(data):,} bytes, {args.width}x{args.width * 9 // 16}, {args.frames} frames")
