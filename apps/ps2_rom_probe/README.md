@@ -21,6 +21,16 @@ In paired mode `cdvd_count` counts accepted [CD/DVD port](../../consoles/ps2/REA
 
 The report includes the completed serial byte count (`serial_sent`). For a faulting SW to a memory controller RICM alias it also decodes the pending serial operation, register index and target device or broadcast. The [decoder](policy.omg) reads the source register of the stopped instruction. It does not print the data register or serial contents. Repeated stops at the same address can represent distinct setup operations. The fields describe the attempted operation, which may have failed because of timing, an unsupported setting or an unknown register.
 
+## Optional paired ROM1
+
+```sh
+build/ps2-rom/omega-program path/to/console.ROM0 1000000 --paired --rom1 path/to/console.ROM1 --nvm path/to/console.NVM
+```
+
+Put `--rom1 <file>` immediately after `--paired` or `--paired-irq`, before the optional `--nvm`. Use matching dumps from the same console. The [loader](rom1.omg) checks that the supplied paths share an identical directory and filename stem, with `.BIN` or `.ROM0` for the boot image and `.ROM1` for the sidecar. Extension case is ignored. Names and structure cannot establish provenance.
+
+Supported containers are 256 KiB, 512 KiB and 4 MiB. The loader inspects the first 16 KiB for aligned RESET and ROMDIR entries, a bounded directory and a terminating record. It sums 16-byte-aligned file extents and exposes only the initial ROM1 region up to 512 KiB. The summary reports `rom1_bytes` when attached. Missing or malformed explicit files fail before emulation. Without the flag, the original unmapped IOP fault remains in effect. See [the board contract](../../consoles/ps2/README.md#optional-iop-rom1).
+
 ## Diagnostic DMA interrupt reset
 
 Substitute `--paired-irq` for `--paired` to start DMACINTEN at 1. The summary labels this experiment with `reset_dmacinten=1`. The normal paired run keeps the board default of zero. Both profiles use the same interrupt gates and guest register writes. The [register description](https://israpps.github.io/ps2tek/PS2/IOP/DMA.html) leaves the reset value unspecified. This option tests a hypothesis about cold reset.
