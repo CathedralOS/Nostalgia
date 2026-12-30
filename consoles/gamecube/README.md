@@ -12,6 +12,8 @@ For an interactive check, enter 1-P Mode, Regular Match, Classic. Use the main s
 
 The [EXI IPL device](core/memcard.omg) serves an [original fallback font](core/ipl_font.omg) for games that read Western font data at ROM offset 0x1FCF00. The guest decompresses its Yay0 stream and expands the tiled sheet. Printable ASCII is available. Extended characters use a question mark and the Japanese font region remains unimplemented. A state saved during a font transfer uses IPL phase 5 and requires a reader that recognizes this phase.
 
+Some retail loaders clear MEM1 with `dcbz` while executing from the same cache line. With HID0 instruction caching enabled, the [fetch window](core/fetch_window.omg) retains that line and its sequential neighbor for instruction fetches. Data reads see the cleared memory immediately. This two-line approximation ends on a fetch outside the window, cache disable, `icbi` or `isync`. Only snapshots taken while the window is active require a reader that supports SGCST flag 0x08.
+
 ## Directory Layout & Entry Points
 
 | Path | Role |
