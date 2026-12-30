@@ -16,6 +16,8 @@ build/genesis/omega-program --audio 900 game.zip build/start.wav --tape build/st
 build/genesis/omega-program --pal --batch 1000000 game.md second.zip
 build/genesis/omega-program --pal --frame 1800 game.zip build/pal.ppm 96000000 --tape build/start.pad
 build/genesis/omega-program --japan --frame 900 game.zip build/domestic.ppm
+build/genesis/omega-program --base --frame 1800 bundle.zip build/base.ppm 96000000 --tape build/start.pad
+build/genesis/omega-program --slot2 --batch 1000000 bundle.zip
 ~~~
 
 Region selection comes first and applies to the whole invocation.
@@ -45,6 +47,18 @@ even bytes. The loader restores complete blocks into at most 4 MiB
 and checks the resulting system field. A linear Genesis header takes
 precedence. See [block layout](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/loadrom.c#L216-L230)
 and [copier header size](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/loadrom.c#L666-L680).
+
+## Lock-on selection
+
+For [packed lock-on images](../../consoles/genesis/core/SRAM.md#lock-on-cartridges)
+the default uses the first attachment, if present. Use `--base` for an
+empty connector or `--slot2` for the second attachment in the 5.25 MiB
+bundle. Put the option after the optional region flag and before the
+command or path. It applies to every path in a batch. A selection
+unavailable in the image returns error 3. Use the same slot for every
+part of a replay. The fleet runner uses the default selection.
+
+## Image normalization
 
 The [Genesis loader](../../media/cartridges/genesis_header.omg) restores
 swapped byte lanes in the private image buffer when the system field
