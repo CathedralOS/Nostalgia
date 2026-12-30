@@ -5,9 +5,10 @@ import argparse
 import tempfile
 
 
-def cartridge(path, program):
+def cartridge(path, program, table=0):
     image = bytearray(32768)
     image[:len(program)] = program
+    image[0x100:0x102] = table.to_bytes(2, "little")
     image[0x7FD5:0x7FD9] = bytes([0x20, 2, 5, 1])  # LoROM, 2 KiB battery RAM
     image[0x7FFC:0x7FFE] = bytes([0, 0x80])
     path.write_bytes(image)
@@ -23,11 +24,13 @@ def main(executable, folder, omega):
         "78 a9 01 8d 16 40 9c 16 40 ad 16 40 29 01 "
         "0f 00 00 70 8f 00 00 70 85 00 4c 01 80"))
 
-    def run(mode, threads, count=33, fields=2, offset=0, status=0):
+    def run(mode, threads, count=33, fields=2, offset=0, status=0, cache=None):
         command = [executable, mode, count, fields, threads, 2, offset, tape, rom]
         with tempfile.TemporaryDirectory(dir=folder) as directory:
             if mode in ("tier2", "verify2"):
                 command.extend([omega, Path(directory).resolve()])
+                if cache:
+                    command.extend(["--pack-cache", cache])
             result = subprocess.run(list(map(str, command)), capture_output=True, text=True, timeout=120)
         if result.returncode != status:
             raise RuntimeError((command, result.returncode, result.stdout, result.stderr))
@@ -100,6 +103,36 @@ def main(executable, folder, omega):
             if (chained["mismatches"] != "0" or chained["verified"] != "4"
                     or int(chained["tier2_links"]) < 100):
                 raise RuntimeError(chained)
+        # The same generated source must read the current cartridge even
+        # when a new process reuses the previous process's compiled pack.
+        cache = folder / "images"
+        cache.mkdir()
+        indexed = bytes.fromhex("a2 01 bd ff 80 85 10 4c 02 80")
+        for value, hit in ((43, "0"), (79, "1")):
+            cartridge(rom, indexed, value)
+            table = run("verify2", 2, count=4, offset=16, cache=cache)
+            if (table["score"] != str(value) or table["pack_hit"] != hit
+                    or table["mismatches"] != "0" or int(table["tier2_ops"]) < 1000):
+                raise RuntimeError(table)
+
+        # The checksum covers the image. Damage must force a fresh build.
+        artifact, = cache.iterdir()
+        data = bytearray(artifact.read_bytes())
+        data[-1] ^= 1
+        artifact.write_bytes(data)
+        rebuilt = run("verify2", 2, count=4, offset=16, cache=cache)
+        if rebuilt["pack_hit"] != "0" or rebuilt["digest"] != table["digest"]:
+            raise RuntimeError(rebuilt)
+
+        # Native width changes the emitted source and cache key. Consume
+        # the high byte so a one-byte table implementation cannot pass.
+        cartridge(rom, bytes.fromhex(
+            "18 fb c2 20 a2 01 bd ff 80 85 10 4c 06 80"), 0x9581)
+        wide = run("verify2", 2, count=4, offset=17, cache=cache)
+        if (wide["pack_hit"] != "0" or wide["mismatches"] != "0" or wide["score"] != "149"
+                or len(list(cache.iterdir())) != 2 or int(wide["tier2_ops"]) < 1000):
+            raise RuntimeError(wide)
+
         # Single-op polling loop needs no compiler or image.
         cartridge(rom, bytes.fromhex("80 fe"))
         fallback = run("verify2", 2, count=4)

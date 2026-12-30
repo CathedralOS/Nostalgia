@@ -1,11 +1,28 @@
 """Compare scored SNES branches across restore modes and workers. Run at repo root."""
 import argparse
 import csv
+import hashlib
+import platform
 from pathlib import Path
 from statistics import median
 import subprocess
 import sys
 import tempfile
+
+
+def cache_directory(options):
+    # Namespace executable content by the actual compiler and host ABI. The
+    # host keys each image within it by the emitted source and build plan.
+    digest = hashlib.sha256(f"{sys.platform}/{platform.machine()}".encode())
+    for path in (options.omega, options.executable):
+        with path.open("rb") as stream:
+            binary = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                binary.update(chunk)
+            digest.update(binary.digest())
+    folder = options.pack_cache.resolve() / digest.hexdigest()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder
 
 
 def execute(options, mode, workers):
@@ -16,6 +33,8 @@ def execute(options, mode, workers):
             command.extend([options.omega.resolve(strict=True), Path(folder).resolve()])
             if mode == "compare2":
                 command.append(options.rounds)
+            if options.pack_cache:
+                command.extend(["--pack-cache", options.pack_cache])
             output = subprocess.check_output(list(map(str, command)), text=True)
     else:
         output = subprocess.check_output(list(map(str, command)), text=True)
@@ -71,6 +90,8 @@ def main():
     parser.add_argument("--parallel-only", action="store_true", help="time only the requested thread count")
     parser.add_argument("--skip-full", action="store_true", help="omit full restore from timed trials")
     parser.add_argument("--omega", type=Path, help="also compile, verify and time a fresh Tier 2 pack per batch")
+    parser.add_argument("--pack-cache", type=Path,
+                        help="reuse compiled images across runs in a trusted private directory")
     parser.add_argument("--reuse-pack", action="store_true",
                         help="share one checkpoint and library across timed rounds per worker count")
     options = parser.parse_args()
@@ -78,6 +99,11 @@ def main():
         parser.error("--reuse-pack needs --omega, --skip-full and at most 65535 rounds")
     if options.rounds < 1 or options.threads < 2:
         parser.error("Use positive rounds and at least two threads")
+
+    if options.pack_cache:
+        if not options.omega:
+            parser.error("--pack-cache needs --omega")
+        options.pack_cache = cache_directory(options)
 
     checked = run(options, "verify", options.threads)
     if options.omega:
@@ -129,6 +155,9 @@ def main():
         if options.omega:
             rows = samples["tier2", workers]
             compile_ms = median(1000 * row["compile_ticks"] / row["hz"] for row in rows)
+            if options.pack_cache:
+                print(f"Workers {workers}, pack cache hits {sum(row['pack_hit'] for row in rows)}/{len(rows)}"
+                      " timed rows (one preparation per process)", file=sys.stderr)
             share = median(row["tier2_ops"] / (row["tier2_ops"] + row["tier1_ops"]) for row in rows)
             per_call = median(row["tier2_ops"] / row["tier2_calls"] for row in rows)
             links = median(row["tier2_links"] / row["tier2_calls"] for row in rows)
