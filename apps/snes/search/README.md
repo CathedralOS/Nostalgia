@@ -315,3 +315,27 @@ The separate 24-worker matrix used three rounds with the same prefix. Interprete
 | Chained Tier 2 | 33,726 | 26.92% | 6,547 | 0.09% |
 
 Compact met the 15,000 one-field and sub-10% probe targets in every round. The other modes met the rate target but missed the median probe target. With the host still under load, wall-time differences alone give little reason to change engine selection. The 2,000 serial and 25,000 aggregate gameplay targets remain open.
+
+## Sound bus and echo deadlines
+
+The [sound bus](../../../consoles/snes/core/audio/smp/README.md) can deliver several unobserved DSP clocks together. [DSP phases 22–27](../../../consoles/snes/core/audio/dsp/README.md#catching-up-to-the-sound-cpu) now share one dispatch when all six clocks fit. A separate diagnostic replayed the recorded events through [#527](https://github.com/CathedralOS/Nostalgia/pull/527)'s single-clock DSP. All 832 Mario and 128 F-Zero windows matched on the tick, DSP phase, stereo frame count and entire PCM ring.
+
+In three alternating pairs without prefix sharing, the median change in single-worker compact process cycles was −2.6% for Mario (96 × 26) and −3.0% for F-Zero (256 × 8). The median paired duration of the timed batch changed by +3.7% and −13.9% respectively. Windows process cycles include the warm-up to the checkpoint.
+
+Tier 1 controls alternated the 256 × 26 island workload with prefix sharing. Rates and cycle changes compare medians per build. The serial control had a lower median rate despite winning two pairs. The baseline ranged from 170 to 237 fields/s under load.
+
+| Workers | Pairs | #527 fields/s | New fields/s | Process cycles | Faster batches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3 | 221 | 201 | −3.0% | 2 of 3 |
+| 24 | 4 | 7,673 | 6,949 | −3.0% | 2 of 4 |
+
+Both controls used fewer cycles in every pair. Neither established a wall-time speedup. The separate 24-worker matrix used three rounds with prefix sharing. Both verification runs matched the serial reference for all 4,352 tickets.
+
+| Engine | 4,096 × 1 candidates/s | Short probe / batch | 256 × 26 fields/s | Gameplay probe / batch |
+| --- | ---: | ---: | ---: | ---: |
+| Compact | 29,380 | 3.70% | 12,723 | 0.17% |
+| Tier 1 | 29,103 | 3.84% | 11,801 | 0.14% |
+| Single-block Tier 2 | 27,867 | 3.67% | 12,656 | 0.15% |
+| Chained Tier 2 | 28,004 | 3.65% | 12,560 | 0.15% |
+
+All four modes cleared 15,000 candidates/s and a median probe below 10%. One Tier 1 probe reached 62.06%. Throughput remained below 2,000 serial and 25,000 aggregate gameplay fields/s. Keep mode selection explicit while wall times vary this much.
