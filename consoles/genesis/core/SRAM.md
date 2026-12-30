@@ -8,6 +8,20 @@ $200000–$203FFF and $200000–$20FFFF windows, respectively.
 device type and range. [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L400-L412)
 also enables separate SRAM at power-on.
 
+## Extended linear ROM
+
+Some cartridges also supply contiguous ROM above `$3FFFFF`. Compare
+the [extended map in Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L870-L880).
+After checking the paged boards, the [decoder](linear.omg) accepts
+an even-sized image over 4 MiB through 8 MiB if its Genesis header
+declares the entire image starting at zero. We exclude EP and RA
+save declarations because the extended save wiring is unknown.
+
+CPU data, fetches, DMA and Z80 bank reads use the same ROM offsets.
+Writes to those bytes have no effect. The expansion select past
+the declared end stays empty. This is a conservative bound on a
+board whose physical mirrors have not been measured.
+
 ## Fixed ROM chip selects
 
 The [split ROM decoder](split_rom.omg) selects a layout once at power.
@@ -41,7 +55,7 @@ once at power. The 68000, external DMA and the Z80 bank see the same
 registers. A copy of the board retains the latch values. These volatile
 bytes stay separate from the persistent save buffer.
 
-Without an expansion decoder, bank selector or Super Fighter board,
+Outside any extended ROM and without an expansion decoder, bank selector or Super Fighter board,
 68000 data reads at `$400000–$7FFFFF` sample the next instruction word.
 Byte reads take the addressed lane and writes have no effect. Compare
 the [Genesis Plus GX default map](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L361-L371)
