@@ -27,12 +27,14 @@ A successful load sets PC to `0x8C010000`, sets SR.MD for privileged access, ini
 
 For direct-entry software that calls the system information vector, [sysinfo.install](core/services/sysinfo.omg) takes a writable RAM slice and a 13-byte factory profile. Supply the eight ID bytes followed by the five property bytes. Call it after loading the executable and before running. It requires a blank vector at `0x8C0000B0` and 68 blank bytes at `0x8C007F00`. A short profile, occupied range or short RAM fails without writing.
 
+For a disc entry with system information already initialized, use `sysinfo.install_at_entry`. It also requires a blank 24-byte record at `0x8C000068–0x8C00007F` and copies the same profile there before the first instruction. This follows the [direct boot record layout in Flycast](https://github.com/flyinghead/flycast/blob/master/core/reios/reios.cpp#L110-L126). The synthetic profile leaves the eleven bytes after the properties zero, including user settings. The original `install` leaves this record alone.
+
 The vector points to a small guest routine. Calls use the SH-4 interpreter, including branch slots, ordinary RAM writes and instruction accounting. A snapshot in the middle of a call needs no extra state beyond the CPU, console and memory. Software can replace the vector.
 
 | R7 | Result |
 | --- | --- |
 | 0 | Copy the profile into `0x8C000068–0x8C000074`, clear the remaining bytes through `0x8C00007F` and return zero in R0 |
-| 3 | Return `0x8C000068` in R0. The caller must initialize the data first |
+| 3 | Return `0x8C000068` in R0. The caller must use `install_at_entry` or initialize the data first |
 | Other | Stop on a reserved opcode at `0x8C007F2C`, with R7 unchanged |
 
 The routine uses R0–R2 and the T bit. Its timing is that of the replacement instructions. No flash storage or BIOS image is loaded. Icon requests remain unavailable. ROMFONT and FLASHROM have separate installers.
