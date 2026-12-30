@@ -77,7 +77,24 @@ def main():
         expected = run(args, 3, True, directory)[:2]
         check(False)
         check(True)
-        print("Profile, pack, corruption, zero-warmup and compiled link checks passed.")
+        # A changing index and overlapping absolute loads and stores.
+        # The loop itself is the sole candidate for native execution.
+        args.require_links = False
+        code = bytes.fromhex("78 a9 18 8d 01 20 a2 00 a0 00 "
+                             "a9 5a 99 00 02 bd 00 02 9d 01 03 e8 c8 d0 f1 "
+                             "4c 01 80")
+        args.image.write_bytes(rom[:16] + code + rom[16 + len(code):])
+        expected = run(args, 3, True, directory)[:2]
+        check(False)
+        check(True)
+        code = bytes.fromhex("78 a9 18 8d 01 20 a9 80 85 42 a2 00 a0 00 "
+                             "e8 e0 7f d0 fb c8 c4 42 d0 fb 4c 01 80")
+        args.image.write_bytes(rom[:16] + code + rom[16 + len(code):])
+        expected = run(args, 3, True, directory)[:2]
+        args.require_links = True
+        check(False)
+        check(True)
+        print("Profile, pack, corruption, zero-warmup, RAM and compiled link checks passed.")
 
 
 if __name__ == "__main__":
