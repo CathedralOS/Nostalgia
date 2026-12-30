@@ -4,7 +4,7 @@ This opt-in Windows x86-64 probe reads CHD v5 media using a native [libchdr](htt
 
 ## Build and run
 
-For a private 128 KiB [Dreamcast flash device](../../consoles/dreamcast/README.md#optional-flash-service) alongside SYSINFO and GD-ROM, use `--gdrom-flash` in place of `--gdrom`. To add the same device to any other GD-ROM profile, supply the instruction count and append `--with-flash` after the profile, before an optional `--trace-window`. For example, `150000000 --gdrom-g2apro-zero-pad-extended --with-flash` retains the selected AICA diagnostic behavior and installs the FLASHROM vector at `0x8C0000B8`. Both forms opt in explicitly. Duplicate requests are rejected. The call count includes handled requests that return errors. Changes last for the current run. No flash file is read or written.
+For a private 128 KiB [Dreamcast flash device](../../consoles/dreamcast/README.md#optional-flash-service) alongside SYSINFO and GD-ROM, use `--gdrom-flash` in place of `--gdrom`. To add the same device to any other GD-ROM profile, supply the instruction count and append `--with-flash` after the profile, before an optional field dump or `--trace-window`. For example, `150000000 --gdrom-g2apro-zero-pad-extended --with-flash` retains the selected AICA diagnostic behavior and installs the FLASHROM vector at `0x8C0000B8`. Both forms opt in explicitly. Duplicate requests are rejected. The call count includes handled requests that return errors. Changes last for the current run. No flash file is read or written.
 
 Use PowerShell from the Nostalgia root with Git, CMake, MSVC and Omega on PATH. Build the pinned release locally. The host reads the decoded Win64 header layout from that revision.
 
@@ -23,7 +23,7 @@ Copy-Item build/chd-native/Release/chdr.dll build/chd-probe/
 ./build/chd-probe/omega-program.exe 'D:\Games\ps2.chd' 10000000 --kernel-rom 'D:\Firmware\ROM0.bin'
 ```
 
-The optional second argument sets a per-run instruction limit. Use one to nine decimal digits in the range 1–100,000,000. Dreamcast runs with `--gdrom` or any of its variants accept up to 200,000,000. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state. To check a possible startup wait, compare a short run with the same disc and flags at a higher limit. Compare completed transfers, interrupts and service calls alongside the PC. A limit alone cannot distinguish loading, waiting or rendering. PS2 kernel runs above 10,000,000 also print SIF commands, flags and both channel controls. Direct entry leaves the IOP idle by default.
+The optional second argument sets a per-run instruction limit. Ordinary runs accept one to nine decimal digits in the range 1–100,000,000. Dreamcast runs with `--gdrom` or any of its variants accept up to 200,000,000. Field dumps and trace windows also accept ten-digit budgets up to 4,294,967,295. The default is 100,000. Invalid values and extra arguments return exit 1. Each invocation starts with fresh state. To check a possible startup wait, compare a short run with the same disc and flags at a higher limit. Compare completed transfers, interrupts and service calls alongside the PC. A limit alone cannot distinguish loading, waiting or rendering. PS2 kernel runs above 10,000,000 also print SIF commands, flags and both channel controls. Direct entry leaves the IOP idle by default.
 
 For PS2, append `--kernel` after the optional limit to opt into [direct-entry startup services](../../consoles/ps2/README.md). The default runner stops at the first syscall. In service mode an accepted syscall consumes one budget unit. Positive guest handlers installed by SetSyscall execute under the remaining budget. The probe prints the number of completed services and the last completed selector. If a guest handler is still running or faulted, `active` and `target` identify its selector and entry address. The PC and address below identify the current instruction and access. A rejected or unimplemented syscall remains at its original PC. In service mode, the syscall stop line shows the low 32 bits of a0 through a3. A nonzero `handler` field on a syscall exception identifies a registered target whose invocation was refused. Passing the flag for a Dreamcast image is an error.
 
@@ -72,6 +72,28 @@ PIOREAD_STREAM_EX also uses the window and may request only part of a sector. Th
 
 When Dreamcast execution stops on an unsupported `0xFxxx` instruction, the probe prints the SH-4 floating-point control register (FPSCR), communication register (FPUL) and exception event register (EXPEVT). Use FPSCR to distinguish single and double precision. EXPEVT can describe an earlier exception. The probe reads these registers without retrying the instruction.
 
+### Dreamcast field capture
+
+Append `--dump-field` to an explicit GD-ROM budget and profile to sample the displayed field at the stop. Use `--dump-opaque` separately to replay the current PowerVR list without the translucent layer. Both support up to 4,294,967,295 steps and are mutually exclusive with tracing. Replay copies VRAM into the now idle sector workspace after execution. It requires matching RGB565 display and render targets and a valid list. It reports the scene as an opaque replay because the current list may differ from the last completed draw.
+
+Each dump includes up to 32 hexadecimal ARGB words per `ARGB` line. Pipe the report into [field.py](field.py) to write a new PNG and print a SHA-256 over the unpadded A,R,G,B bytes in row order. The converter rejects incomplete dumps and existing output files. From the repository root after building the probe above, use your own CHD path.
+
+```powershell
+$disc = 'D:\Games\Sekai Fushigi Hakken! Troia (Japan).chd'
+$probe = './build/chd-probe/omega-program.exe'
+& $probe $disc 700000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-field | python apps/chd_probe/field.py build/troia-field.png
+& $probe $disc 165000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-opaque | python apps/chd_probe/field.py build/troia-opaque.png
+```
+
+The two commands capture different points in startup. They require Silicon's SH-4 FIPR support. With a local disc, synthetic flash and the experimental AICA profile, these were the observations.
+
+| Steps | Capture | Result | ARGB SHA-256 |
+| --- | --- | --- | --- |
+| 700,000,000 | Displayed field | 640×480 Japanese memory-card warning at PC `0x8C01793A`, 53,925 nonblack pixels | `af180baac0cd6c364629f3cc665c94e6c4bb57dad8ac7fa4a0077d522702bef5` |
+| 165,000,000 | Opaque replay | Textured character at PC `0x8C01792C`, 50,836 nonblack pixels. The displayed field is black here. | `3b0a19118c9d94030c13417d72092108ca6d580af6b087ad80a3a22c211facc7` |
+
+The first command reads the displayed framebuffer after the guest draws [all layers](../../consoles/dreamcast/README.md#textured-meshes-and-translucent-overlay). No controller input or firmware image is needed. The warning asks for a memory card with at least 15 free blocks. This direct-entry run does not establish firmware boot or gameplay.
+
 ### Dreamcast GD trace window
 
 Append `--trace-window <start> <count>` after an explicit GD-ROM profile and instruction budget. For example, this run logs ticks 50000 through 50015 and continues to the original stop or budget.
@@ -80,7 +102,7 @@ Append `--trace-window <start> <count>` after an explicit GD-ROM profile and ins
 ./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 100000 --gdrom --trace-window 50000 16
 ```
 
-Only this option extends the GD-ROM budget ceiling to 600,000,000. Start is a zero-based decimal tick. Use `0` for the first tick. Count is 1–4096. The requested window must fit inside the budget. Early stops can produce a partial or empty trace. The probe keeps the current sector window and retries media fetches without emitting duplicate ticks.
+Trace and field dump options extend the GD-ROM budget ceiling to 4,294,967,295. Start is a zero-based decimal tick. Use `0` for the first tick. Count is 1–4096. The requested window must fit inside the budget. Early stops can produce a partial or empty trace. The probe keeps the current sector window and retries media fetches without emitting duplicate ticks.
 
 Each `SH4` row uses hexadecimal fields. The tick and PC identify the start of a functional board step. All other fields describe its result, including the next PC, SR, stack pointer, procedure register, R0–R7 and exception registers. SR bit 30 selects privileged execution. Exception registers can retain previous values. Check the actual control transfer before attributing a fault. The trace includes both privilege levels and counts accepted interrupt and service steps under the same rules as the uninterrupted probe. Keep logs with guest state in an ignored local build directory.
 
