@@ -49,10 +49,24 @@ def main(executable, folder, omega):
                     or row["verified"] != ("33" if mode == "verify" else "0")
                     or row["compact"] != ("0" if mode == "full" else "1")):
                 raise RuntimeError(row)
+    diagnostic = run("profile", 1)
+    if (diagnostic["digest"] != expected[-1] or diagnostic["completed"] != "33"
+            or diagnostic["mismatches"] != "0" or int(diagnostic["sound_cycles"]) <= 0
+            or int(diagnostic["steps"]) < 66 or diagnostic["port_cycles"] != "0"):
+        raise RuntimeError(diagnostic)
+    run("profile", 2, status=2)
     run("compact", 1, offset=131072, status=2)
     run("compact", 1, count=4097, status=2)
     run("compact", 1, fields=0, status=2)
     run("compact", 0, status=2)
+    # A port-heavy branch forces audio synchronization inside CPU steps.
+    cartridge(rom, bytes.fromhex("a9 01 8d 40 21 ad 41 21 85 10 4c 00 80"))
+    audio = run("profile", 1, count=4, offset=16)
+    if (audio["digest"] != run("compact", 1, count=4, offset=16)["digest"]
+            or min(int(audio[key]) for key in ("reads", "writes", "port_cycles", "ports")) <= 0
+            or int(audio["port_cycles"]) > int(audio["sound_cycles"])):
+        raise RuntimeError(audio)
+
     # Switch from emulation to native mode. Call a 16-bit WRAM increment
     # subroutine in a loop, crossing refresh and field boundaries.
     cartridge(rom, bytes.fromhex(

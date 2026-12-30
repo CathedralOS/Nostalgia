@@ -30,6 +30,14 @@ nostalgia_snes_search compare2 COUNT FIELDS THREADS WARMUP WRAM_OFFSET TAPE IMAG
 * `WARMUP` is the number of tape fields to consume before branching. Use `-` for neutral input. The prefix includes power markers and any audio clock selected on the first field. Zero warm-up starts at power-on without reading tape records. No candidate consumes the suffix.
 * Exit 2 indicates invalid arguments or tape loading, 3 indicates execution, image, worker or verification failure, and 4 indicates page allocation failure. Exit 5 indicates a pack preparation, loading or shutdown error. Discard measurements on any nonzero exit.
 
+## Where time goes
+
+Add `--profile` to the Python benchmark or run `profile COUNT FIELDS 1 WARMUP WRAM_OFFSET TAPE IMAGE` directly. The [diagnostic runner](costs.omg) replays each ticket with compact restore, checks its state and PCM evidence against the full serial interpreter and reports raw host ticks at `hz`. The benchmark checks the ordered digest and prints microseconds per field. Separate throughput runs use the ordinary field loop without timers.
+
+The mutually exclusive spans cover restore, CPU and bus work, DMA and HDMA, steps touching sound ports, multi-step polling, field completion and PCM hashing. A port step includes the instruction that caused the sync. Field completion includes sound catch-up and any field-end coprocessor sync. Headless execution skips picture output. PPU registers and beam events are charged to the step that runs them. Host preemption and a timer pair per step can skew these wall-clock proportions. Use `port_cycles / sound_cycles` for the exact fraction of emulated sound cycles executed before field completion.
+
+A 32 × 26 island sample spent 40% of measured time in port steps, 31% on other CPU work, 13% on transfers, 10% on polling and 6% finishing the field. About 86% of sound cycles ran at ports, also true of the 512 × 1 sample. For F-Zero at field 1490 the fraction was 92%. All samples agreed with the serial reference. These proportions describe the instrumented interpreter only.
+
 ## What runs in parallel
 
 The [shared branch queue](../../../host/threading/branch_queue.omg) assigns each worker a scratch console and each ticket a result slot. The caller retains all backing pages through thread join. The image, tape and checkpoint are shared read-only during a batch. Candidate execution has no heap allocation or per-field barrier. The coordinator reduces results in ticket order.
