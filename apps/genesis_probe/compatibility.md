@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,603 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 14 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,607 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 10 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 14 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -669,6 +669,44 @@ zero unmapped Z80 accesses. The four 6,000-field regression anchors
 retained their pictures and sound counters. Later levels and audio
 fidelity still need verification.
 
+## T-5740 cartridge replays
+
+The [mapper and SPI save device](../../consoles/genesis/core/SRAM.md#t-5740-cartridges)
+let five more files reach the instruction limit. They contain four
+distinct releases of Pier Solar and the Great Architects, original
+`T-574013-00` and reprints `T-574023-00`, `-01` and `-02`. The Extras
+copy matches reprint B. All 1,645 earlier limit reports matched exactly.
+The only other changes were six Sega CD firmware probes. After the
+absent gate array read at `$A12001` they stop at `$400100`.
+
+For each release, start with a blank save on export NTSC and run
+`--frame 9700` with a 288,000,000 instruction limit and a two-pad tape.
+Leave P2 released. Use six-field P1 presses starting on these one-based
+fields, releasing all buttons between presses.
+
+| Fields | P1 |
+| --- | --- |
+| 1–4399 | Start every 90 fields from 300 through 1020, then at 1550, 2100, 2460, 3000, 3400, 3800 and 4150. C every 180 fields from 1450 through 4330. |
+| 4400–6000 | Up at 4420, 4660, 4900 and 5140. Right at 4510, 4750, 4990 and 5230. Start at 4600, 4850, 5340, 5640 and 5880. C at 5040, 5410, 5560, 5710 and 5960. |
+| 6001–8699 | Hold C whenever the field number modulo 27 is less than six. |
+| 8700–9199 | B at 8750, 8880, 9040 and 9130. |
+
+For the control, release P1 through field 9700. For the movement run,
+hold Down at 9200–9279, Right at 9280–9379, Left at 9380–9499 and
+Down at 9500–9700. All four reached the house dialogue by 6000.
+At 9700 the control character stood near the bed. The movement run
+scrolled the room and moved the character to the lower doorway.
+All eight runs recorded FM, DAC and PSG activity with zero unmapped
+Z80 accesses. The four 6,000-field regression anchors retained their
+frame images and audio counters.
+
+In a separate board check, replay through 2300, export the 65,536
+save bytes, power a fresh board, import the bytes and run 1400 fields
+without input. Each release reached the title instead of asking for
+a language again. This covers initial configuration. Saving and
+resuming character progress, combat, later areas and sound fidelity
+remain unverified.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
@@ -676,8 +714,11 @@ require separate verification. Both copies of Star Odyssey read `$A13001`
 on a different board. Three January NBA Action '95 betas read
 `$6C6261`. The address matches the low 24 bits of text following
 the college pointer table at offset `$2A4` from its base. Trace the
-index and compare revisions before inferring a bus device. All six reads at
-`$A12001` are Sega CD firmware probes, tracked separately from games.
-Of ten ZIP payloads over 4 MiB,
-seven still lack a supported board layout. One other ZIP contains an
-interleaved SMD image.
+index and compare revisions before inferring a bus device.
+
+Of 53 files stopping early, seven are firmware and four provisionally
+classified as utilities or peripheral software. The other 42 include
+14 betas and one prototype. Two oversized images still lack a supported
+layout, FX-Unit Yuki and the Virtual Console Sonic & Knuckles compilation.
+The loader also rejects two World Series Baseball betas pending inspection.
+BERZERK.ZIP contains an interleaved SMD image.
