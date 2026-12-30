@@ -84,6 +84,26 @@ throughout `$200000–$2FFFFF`. The SRAM is always selected there and
 does not initialize the save. As with other low-lane boards, reads
 duplicate the low byte and instruction fetches from SRAM are unsupported.
 
+## Backup RAM without a header
+
+Some images omit the RA descriptor even though their startup routines
+initialize saves. Select the wiring by image CRC at power in
+[expansion](expansion.omg). The existing SRAM device handles odd bytes
+starting at `$200001` with no bank switch. The sizes below cover the
+observed storage. Physical capacity and mirroring still need confirmation.
+
+* Ya Se Chuan Shuo (`095B9A15`, `6C097CB1`) checks markers at
+  `$200001` and `$201001` and clears 2048 odd bytes per invalid slot.
+  Map 4 KiB. Only `095B9A15` also needs the four high-byte registers
+  at `$400000–$400006`. Compare [MAME's board entry](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L34730-L34742)
+  and [register reads](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L587-L598).
+  The RAM mapping comes from the game accesses.
+* Wu Kong Wai Zhuan (`0BD70E54`) uses the same 400-byte blocks at
+  `$320` address intervals as `880A916E`. Map the 8 KiB declared by
+  the latter revision through `$203FFF`. See also the
+  [catalogued range](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L34322-L34329).
+  Keep using the header for `880A916E`.
+
 ## Expansion registers
 
 [The cartridge mapping](linear.omg) selects an [expansion decoder](expansion.omg)
