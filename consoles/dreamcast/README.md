@@ -56,8 +56,8 @@ R6 must be zero. The following R7 selectors operate on one outstanding request.
 | Selector | Behavior |
 | --- | --- |
 | 3 | Initialize the request server, clearing the request ID, status and drive-ready flag. |
-| 0 | Submit drive initialization (R4 = 24), GETTOC2 (19), PIOREAD (16), DMAREAD (17), REQ_STAT (36), DMAREAD_STREAM_EX (38), PIOREAD_STREAM_EX (39) or GET_VERS (40). Return a positive request ID in R0, or zero while busy. |
-| 2 | Run the server. Disc commands need caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag. GETTOC2, PIOREAD, DMAREAD, REQ_STAT and GET_VERS report completion only after writing guest RAM. |
+| 0 | Submit drive initialization (R4 = 24), GETTOC2 (19), PIOREAD (16), DMAREAD (17), GETSCD (34), REQ_STAT (36), DMAREAD_STREAM_EX (38), PIOREAD_STREAM_EX (39) or GET_VERS (40). Return a positive request ID in R0, or zero while busy. |
+| 2 | Run the server. Disc commands need caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag. GETTOC2, PIOREAD, DMAREAD, GETSCD, REQ_STAT and GET_VERS report completion only after writing guest RAM. |
 | 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1), complete (2) or streaming (3). A matching completion is consumed once. |
 | 4 | With a mounted table and data sector, write the modeled drive state (standby 2 or busy 0) and GD-ROM type (0x80) at R4. Return zero in R0. Available before server initialization. |
 | 5 | Acknowledge the G1 DMA end interrupt. If R4 is nonzero, run that guest callback with R5 as its argument. |
@@ -70,6 +70,8 @@ R6 must be zero. The following R7 selectors operate on one outstanding request.
 The four status words hold two error codes, transferred bytes and ATA wait. A matching PIOREAD or DMAREAD reports bytes at completion. Each matching stream reports its cumulative bytes. GETTOC2 and all read commands require a ready drive and a mounted [track table](core/gdrom/gd_toc.omg) in `dc.services.toc`. Keep the mounted disc fixed during execution.
 
 Selector 5 clears only bit 14 of Holly ISTNRM, including when software already cleared that bit. Request status, transferred bytes, the PIO callback and interrupt masks survive. The initialized server accepts this acknowledgement without requiring disc data. A zero callback returns through the marker's RTS. For a nonzero even address, the next SH-4 fetch starts at the callback with the argument in R4 and the caller's PR preserved. The service has no defined return value and the model leaves R0 unchanged. Each invocation supplies its own callback. An odd callback stops before acknowledgement. A fetch fault at an aligned callback occurs after acknowledgement and can be retried at the callback PC. See the [DMA end tests](tests/gd_dma_end.omg).
+
+For [GETSCD](core/gdrom/gd_subcode.omg), R5 points to the format, buffer capacity and CPU destination. This profile accepts format 1 with space for at least 14 bytes after a data read. It returns the Q-channel position with a no-audio status, control and ADR from the table, the physical track number, index 1, the frame offset within that track and the last FAD. Both frame addresses use three bytes in big-endian order. Completion reports 14 bytes. A missing output mapping leaves the entire reply pending. Raw subcode, catalog and recording codes remain unsupported.
 
 For [REQ_STAT](core/gdrom/gd_stat.omg), R5 addresses four little-endian words. Each is a guest pointer to one aligned output word. The server captures all four addresses on submission and checks all four write translations before publishing any data. Rejected translations leave the command pending, RAM intact and the MMU replacement counter unchanged. A matching completion reports ten status bytes in the third command-check word, without a user-sector transfer or DMA interrupt.
 
