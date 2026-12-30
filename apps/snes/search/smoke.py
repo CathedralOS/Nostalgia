@@ -24,13 +24,15 @@ def main(executable, folder, omega):
         "78 a9 01 8d 16 40 9c 16 40 ad 16 40 29 01 "
         "0f 00 00 70 8f 00 00 70 85 00 4c 01 80"))
 
-    def run(mode, threads, count=33, fields=2, offset=0, status=0, cache=None):
-        command = [executable, mode, count, fields, threads, 2, offset, tape, rom]
+    def run(mode, threads, count=33, fields=2, offset=0, status=0, cache=None, share=False, warm=2):
+        command = [executable, mode, count, fields, threads, warm, offset, tape, rom]
         with tempfile.TemporaryDirectory(dir=folder) as directory:
             if mode in ("tier2", "verify2"):
                 command.extend([omega, Path(directory).resolve()])
                 if cache:
                     command.extend(["--pack-cache", cache])
+            if share:
+                command.append("--share-prefix")
             result = subprocess.run(list(map(str, command)), capture_output=True, text=True, timeout=120)
         if result.returncode != status:
             raise RuntimeError((command, result.returncode, result.stdout, result.stderr))
@@ -59,6 +61,17 @@ def main(executable, folder, omega):
     run("compact", 1, count=4097, status=2)
     run("compact", 1, fields=0, status=2)
     run("compact", 0, status=2)
+    # Read B while strobe is still high. Sharing up to the falling
+    # edge would commit the first ticket's live bit for all candidates.
+    cartridge(rom, bytes.fromhex("ea a9 01 8d 16 40 ad 16 40 29 01 85 10 80 fe"))
+    high = run("verify", 2, count=8, offset=16, share=True, warm=0)
+    if (high["score"] != "1" or high["lowest"] != "0" or high["mismatches"] != "0"
+            or int(high["prefix_cycles"]) == 0):
+        raise RuntimeError(high)
+    held = run("verify", 2, count=8, offset=16, share=True)
+    if held["prefix_cycles"] != "0" or held["mismatches"] != "0":
+        raise RuntimeError(held)
+
     # A port-heavy branch forces audio synchronization inside CPU steps.
     cartridge(rom, bytes.fromhex("a9 01 8d 40 21 ad 41 21 85 10 4c 00 80"))
     audio = run("profile", 1, count=4, offset=16)
@@ -66,6 +79,13 @@ def main(executable, folder, omega):
             or min(int(audio[key]) for key in ("reads", "writes", "port_cycles", "ports")) <= 0
             or int(audio["port_cycles"]) > int(audio["sound_cycles"])):
         raise RuntimeError(audio)
+
+    # No controller observation. Resume before the final step, including
+    # the partially executed sound instruction and the original PCM cursor.
+    shared = run("verify", 2, count=4, offset=16, share=True)
+    if (shared["digest"] != audio["digest"] or shared["verified"] != "4"
+            or int(shared["prefix_cycles"]) < 300000 or shared["mismatches"] != "0"):
+        raise RuntimeError(shared)
 
     # Switch from emulation to native mode. Call a 16-bit WRAM increment
     # subroutine in a loop, crossing refresh and field boundaries.
