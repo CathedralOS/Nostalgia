@@ -29,6 +29,22 @@ At each barrier every slot must finish its field, reach the expected NTSC clock 
 
 The `us` measurement includes dispatch and the barrier. ZIP decoding, warm-up, copying, validation and output are outside this interval. The short sample has no pacing, window presentation or audio playback. A failed warm-up, unsupported step, malformed input, incomplete dispatch or comparison failure yields a nonzero exit.
 
+## Replaying different inputs per board
+
+Supply a third file to fork the warmed cartridge scene. The two-argument invocation above still replays one recording on all boards.
+
+```powershell
+& build/genesis-fleet/omega-program.exe 'D:\Games\cartridge.zip' build/inputs/scene.bin build/inputs/branches.bin
+```
+
+The headerless branch file contains 128 consecutive recordings, each the same number of fields N (3 through 32). Use the same two bytes per field as the common recording. The length must be exactly 256 × N bytes. At zero-based slot S and field F, write P1 at byte offset `2 * (S * N + F)` and P2 immediately after. The common recording must contain at least N fields. Its final N pairs are **replaced** for every slot, including slot zero.
+
+For a short [Columns replay](../../apps/genesis_probe/README.md#checking-player-control), end the common recording at field 1177 with the four documented Start presses. An eight-field branch file is 2,048 bytes. Leave slot zero released. Try P1 Left (04 hex), Right (08) or B (10) in fields 0 through 4 of other slots. Leave all remaining bytes zero. The shared checkpoint ends after field 1169 and branch field 0 is cartridge field 1170. Results depend on the game and revision.
+
+[The branch runner](diverge.omg) replays 128 headless boards, then restarts the first 32 slots from the same checkpoint with offscreen rendering. Each dispatch uses the same coordinator and worker as the original parallel runs. Before starting another field the coordinator steps each corresponding serial board from its own previous state and checks the MC68000 registers, clocks, retirement, both controller masks, work RAM, VRAM, video interrupt state and PSG shift register. Rendered rows must also match their individual serial reference in status, width and every active color. Serial replay and validation are outside [the timed dispatch](dispatch.omg).
+
+`ram_diff` counts slots whose work RAM differs from slot zero. `picture_diff` counts rendered slots whose visible rows differ from slot zero. Multiple slots can share the same outcome. Zero is valid when inputs have no effect. A serial mismatch, incomplete field or invalid recording returns a nonzero exit. Comparisons cover selected device state and cannot establish hardware accuracy.
+
 ## Local dispatch measurements
 
 Four Windows x86-64 runs on a shared CPU with the disconnected serial port changes and Silicon 6eebc11. Each row summarizes eight post-power fields. Times include the worker barrier and exclude validation, printing, allocation and thread creation.
