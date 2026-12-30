@@ -9,7 +9,13 @@ Start at [console.omg](console.omg). `frame` drives the normal run loop. A debug
 | Video dot | [video/ppu.omg](video/ppu.omg) | [Background fetch](video/background.omg), [OAM](video/oam.omg), [sprite evaluation](video/sprite_eval.omg), [output units](video/sprite.omg) and [scanout](video/scanout.omg) |
 | PPU register access | [video/registers.omg](video/registers.omg) | Scroll latches and delayed transfers on the [PPU bus](video/ppu_bus.omg) |
 | Audio | [audio/apu.omg](audio/apu.omg) | [Channel state](audio/channel.omg), expansion audio and the [PCM mixer](audio/mixer.omg) |
-| Cartridge access | [cartridge/cartridge.omg](cartridge/cartridge.omg) | [Header decoding](cartridge/ines.omg), [banks](cartridge/banks.omg), [work RAM](cartridge/prg_ram.omg), [fixed wiring](cartridge/rom_bus.omg) and individual mapper chips |
+| Cartridge access | [cartridge/cartridge.omg](cartridge/cartridge.omg) | [Header decoding](cartridge/ines.omg), [banks](cartridge/banks.omg), [work RAM](cartridge/prg_ram.omg), [fixed wiring](cartridge/rom_bus.omg) and the [mapper driver](cartridge/mappers/driver.omg) |
+
+## Following a cartridge write
+
+Start at [cartridge.write](cartridge/cartridge.omg) and follow [driver.write](cartridge/mappers/driver.omg) by mapper number. The same driver owns board limits and power-up. [MMC3](cartridge/mappers/mmc/mmc3.omg) handles bank selection and IRQ registers. [Discrete latches](cartridge/mappers/latches/discrete.omg) handle the fallback. Both update [bank maps](cartridge/banks.omg) used by the next bus read.
+
+Keep chip-specific helpers with their family, such as [VRC IRQs](cartridge/mappers/vrc/vrc_irq.omg) and [Bandai EEPROM](cartridge/mappers/bandai/eeprom.omg). Follow [clocking.omg](clocking.omg) for CPU clocks and [ppu_bus.omg](video/ppu_bus.omg) for PPU address changes.
 
 ## State and replay
 
