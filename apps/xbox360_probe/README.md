@@ -57,8 +57,10 @@ The report prints decimal PC, instruction word, access address and r3.
 
 ## Frame capture
 
-Build and run [Copperwing](../../tools/xbox360/copperwing/README.md) for
-an animated scene driven by a guest PPC64 and VMX128 loop.
+Build and run [Apogee](../../tools/xbox360/apogee/README.md) for an orbital
+scene with programmable Xenos shaders and tiled textures. For a guest loop
+that transforms vertices on the PPC64 using VMX128, run
+[Copperwing](../../tools/xbox360/copperwing/README.md).
 
 The [board](../../consoles/xbox360/README.md) accepts PM4 through the
 linked video ring or a direct homebrew system call. Frame modes supply
