@@ -21,8 +21,8 @@ python apps/snes/search/benchmark.py $app $rom --count 64 --fields 26 > build/sn
 
 ```text
 nostalgia_snes_search full|compact|tier1|verify COUNT FIELDS THREADS WARMUP WRAM_OFFSET TAPE IMAGE
-nostalgia_snes_search tier2|verify2 COUNT FIELDS THREADS WARMUP WRAM_OFFSET TAPE IMAGE OMEGA PACK_DIR
-nostalgia_snes_search compare2 COUNT FIELDS THREADS WARMUP WRAM_OFFSET TAPE IMAGE OMEGA PACK_DIR ROUNDS
+nostalgia_snes_search tier2|verify2 COUNT FIELDS THREADS WARMUP WRAM_OFFSET TAPE IMAGE OMEGA PACK_DIR [--pack-cache TRUSTED_DIR]
+nostalgia_snes_search compare2 COUNT FIELDS THREADS WARMUP WRAM_OFFSET TAPE IMAGE OMEGA PACK_DIR ROUNDS [--pack-cache TRUSTED_DIR]
 ```
 
 * `COUNT` selects 1–4096 distinct masks including opposing directions. Tickets 0 and 1 hold Y+Right and B+Y+Right, the controls from the [island experiment](../../../docs/snes/VERIFICATION.md#gameplay-input). Each subsequent pair differs only in B. The output reports the winning mask in decimal.
@@ -42,7 +42,19 @@ The [shared branch queue](../../../host/threading/branch_queue.omg) assigns each
 
 ## Generated Omega packs
 
-The [coordinator](main.omg) profiles tickets 0 and 1 for up to eight fields each, restoring the root after each sample and flushing the profiling cache. Silicon selects up to 96 entries from those samples and resolves direct successors before compilation. The [host](../../../host/tier2/small_pack.omg) compiles a shared library and checks the export before launching workers. The library stays loaded through the last join. The [worker](tier2.omg) resolves its entry once per candidate. All guest registers, RAM, counters and Tier 1 caches stay worker-local. A fresh process builds a fresh pack.
+The [coordinator](main.omg) profiles tickets 0 and 1 for up to eight fields each, restoring the root after each sample and flushing the profiling cache. Silicon selects up to 96 entries from those samples and resolves direct successors before compilation. The [host](../../../host/tier2/small_pack.omg) compiles a shared library and checks the export before launching workers. The library stays loaded through the last join. The [worker](tier2.omg) resolves its entry once per candidate. All guest registers, RAM, counters and Tier 1 caches stay worker-local.
+
+For a direct-mapped cartridge, both tiers can read absolute and indexed table operands from the same immutable upper bank that supplies the instructions. The complete operand must fit, the data bank must match and each byte costs the current fetch price. An unhandled transfer goes back through the normal storage or bus path. Generated blocks borrow the worker’s current ROM view and never embed table values.
+
+By default a fresh process builds a fresh pack. To reuse compiled code across processes, add `--pack-cache` to a benchmark command. For example, run this twice with a directory writable only by you.
+
+```powershell
+python apps/snes/search/benchmark.py $app $rom --omega $omega --pack-cache $privateCache --reuse-pack --skip-full --threads 24 --count 256 --fields 26
+```
+
+The benchmark scopes the directory to the OS, architecture and SHA-256 digests of the compiler and runner binaries. The raw executable expects an existing directory already scoped to those versions. Treat its contents as executable code. The [host cache](../../../host/tier2/pack_cache.omg) detects accidental corruption. It cannot authenticate a malicious writer. Remove damaged files to allow fresh publication.
+
+Each process still profiles the checkpoint and regenerates the dispatch table. Identical generated source and build plan can reuse a checked image. `pack_hit=1` identifies rows backed by that image. The verification process can prime the cache for later timed processes. With `--reuse-pack` all native rows in one comparison share one preparation.
 
 Code outside the profiled set, refused data transfers and blocks too close to an event continue through Tier 1 and the interpreter. A checkpoint with no eligible blocks needs no compiler and reports zero slots. The benchmark rejects that case when measuring Tier 2. `tier2_calls` counts attempts including guard exits, and `tier2_ops` counts retired native instructions. `tier1_ops` excludes native instructions. `tier2_links` counts additional blocks that committed inside a native call. A target that fails its guard adds no link.
 
@@ -57,7 +69,7 @@ python apps/snes/search/benchmark.py $app $rom --omega $omega --threads 24 --ski
 
 ## Reading the benchmark
 
-The [benchmark script](benchmark.py) verifies the batch, alternates measurement order and checks the winner, score range and ordered digest across restore modes and worker counts. `ticks / hz` measures the scored batch including dispatch, rollback, simulation, reduction and any verification hashing. It excludes warm-up, profiling, compilation, worker startup, the serial reference, a separate probe and shutdown. `compile_ticks / hz` measures source generation, the compiler process and image loading separately. Use `--skip-full` to compare compact and Tier 1 with identical rollback. Add `--parallel-only` to omit single-thread timings. Verification always runs before the timed trials. The common digest omits the verification-only state hash.
+The [benchmark script](benchmark.py) verifies the batch, alternates measurement order and checks the winner, score range and ordered digest across restore modes and worker counts. `ticks / hz` measures the scored batch including dispatch, rollback, simulation, reduction and any verification hashing. It excludes warm-up, profiling, compilation, worker startup, the serial reference, a separate probe and shutdown. `compile_ticks / hz` measures source generation, cache lookup, any compilation and image loading separately. It excludes launcher hashing and profile sampling. Use `--skip-full` to compare compact and Tier 1 with identical rollback. Add `--parallel-only` to omit single-thread timings. Verification always runs before the timed trials. The common digest omits the verification-only state hash.
 
 `probe_ticks` times a separate batch with the same ticket count, dispatch, restoration and score reads but no field execution or reduction. Its ratio to batch time estimates the scale of rollback overhead. Cache residency and scheduling can differ between the two batches. The [fleet scene timer](../fleet/README.md) measures synchronous whole-fleet restores and has different semantics.
 
@@ -133,3 +145,17 @@ Three alternating rounds on Windows x86-64 with concurrent builds gave these med
 The chained trials ranged from 5,760 to 7,145 candidates/s, 483 to 688 single-thread fields/s and 7,473 to 11,694 aggregate fields/s. All three throughput targets remain open. Keep Tier 2 opt-in. The overlapping ranges and lower aggregate median warrant a quiet-host retest.
 
 Chaining reduced calls by 36.61% for short branches and 34.03% over 26 fields. The two cases averaged 5.11 and 4.79 native instructions per call. Native code retired 31.21% and 31.16% of all lifted instructions. The 24-thread verification runs followed 526,336 and 471,475 native links. Both matched every serial candidate and the earlier digests. F-Zero matched all 16 branches with 9,204 links. Star Fox matched all eight branches with no native calls.
+
+### ROM reads and persistent images
+
+A diagnostic run counted 115,962 refused data reads across 64 island branches of 26 fields. Of these, 107,784 were same-bank indexed ROM reads. The new generated pack covered 16 blocks with table reads. The following three-round medians use the same commands and controls as the chaining comparison above. The host was still at 100% CPU utilization. The runs measured the new execution path before adding disk reuse.
+
+| Workload | Threads | Compact | Tier 1 | Single-block Tier 2 | Chained Tier 2 | Chained probe / batch | Target |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4096 × 1, candidates/s | 24 | 4,799 | 4,308 | 6,609 | 4,965 | 1.44% | 15,000 |
+| 256 × 26, fields/s | 1 | 393 | 397 | 654 | 711 | 0.14% | 2,000 |
+| 256 × 26, fields/s | 24 | 8,479 | 8,635 | 8,699 | 8,644 | 0.23% | 25,000 |
+
+Both verification modes matched every serial ticket and the earlier ordered digests. Chaining avoided 38% and 34% of native calls. Native blocks retired 28.26% and 28.36% of lifted instructions and averaged 5.32 and 4.83 instructions per call. Single-worker chained throughput ranged from 635 to 823 fields/s while compact ranged from 357 to 736. The ranges overlap and parallel medians are close. Keep Tier 2 opt-in. F-Zero matched 16 eight-field branches and Star Fox matched eight two-field branches on fallback.
+
+With four workers and 64 × 26 island fields, the verification process prepared a new pack in 3.76 s. The comparison process reused it in 39.5 ms. Both chained passes retired 1,042,372 native instructions and reported digest `15686239271157402757`. This comparison measures startup separately from simulation throughput.

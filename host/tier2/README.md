@@ -17,7 +17,8 @@ Depends strictly downward on `{omega}`, `{system}`, `{silicon_execution}`, and `
 
 - **N64 (`vr4300_loader.omg`)**: `tools/n64_tapes`, `tools/n64_torture`, `tests/fleet_n64`
 - **GameCube & PS1 (`compiler.omg` + `loader.omg`)**: `apps/bench` (`suites/tier2_loader.omg`, `suites/tier2_gamecube.omg`, `suites/tier2_ps1.omg`)
-- **SNES search** uses [small_pack.omg](small_pack.omg) for two fixed-size arguments.
+- **SNES search** uses [small_pack.omg](small_pack.omg) with two fixed-size arguments and a borrowed read-only code window. NES keeps the two-argument entry. Match the entry signature to the emitted module.
+- **Persistent images** are optional. Pass `prepare` a private, trusted cache directory scoped to a single compiler, host ABI and target. The [cache](pack_cache.omg) keys entries by exact source and build plan. It stores a checksum over the key and native bytes followed by the image, capped at 512 KiB. A hit stages a verified copy in the fresh pack directory before loading. Missing, partial and damaged entries fall back to compilation. Publication uses exclusive creation, so remove a damaged entry to repopulate it. Anyone who can write this directory can execute code as the runner.
 
 ## Fixed-size packs
 
