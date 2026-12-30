@@ -119,7 +119,7 @@ Each subsequent field gives a positive CPU cycle offset and the new masks for pl
 
 ## Source map
 
-- [Studio entry](../../apps/nes/studio/main.omg) selects the desktop, SDL checks or [CLI](../../apps/nes/studio/command.omg). [Desktop](../../apps/nes/studio/desktop.omg) owns the clock and presentation. [SDL](../../apps/nes/sdl/sdl.omg) contains platform bindings.
+- [Studio entry](../../apps/nes/studio/main.omg) selects the desktop, SDL checks or [CLI](../../apps/nes/studio/command.omg). [Desktop](../../apps/nes/studio/desktop.omg) owns the clock and presentation. [SDL](../../host/sdl/sdl.omg) contains platform bindings.
 - [Session](../../apps/nes/host/session.omg) loads cartridges and RAM. [Tape](../../apps/nes/host/movies/tape.omg) owns inputs, edits and branching. [Timeline](../../consoles/nes/lab/timeline.omg) stores CPU and board checkpoints. Seeking regenerates the target scanout.
 - The [core guide](../../consoles/nes/core/README.md) maps the [console](../../consoles/nes/core/console.omg) to [video](../../consoles/nes/core/video/ppu.omg), [audio](../../consoles/nes/core/audio/apu.omg) and [cartridge](../../consoles/nes/core/cartridge/cartridge.omg) entry points and describes checkpoint ownership.
 - [Physical](../../tests/nes/physical/README.md) connects an NTSC front loader to Fabrica contacts, an RCA line and an independent receiver. It can stream images or export sampled video voltages.
