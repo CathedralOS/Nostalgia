@@ -1,0 +1,238 @@
+// Shared session timing, capture and reporting for the players selected by runner.omg.
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {nostalgia_runtime_execution}/universe_time.omg;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_runtime_machines}/settings.omg;
+use {nostalgia_runtime_sessions}/sessions.omg;
+use {nostalgia_host_graphics}/graphics.omg as gfx;
+use {nostalgia_host_graphics}/ppm.omg;
+use cli.omg;
+
+
+public const NTSC_FRAME_PS: u64 = 16_666_666_667u64;
+
+public const GBA_FRAME_PS: u64 = 16_742_706_299u64;
+
+public data RunSummary [copy] {
+    ok: bool8;
+    frames_completed: u64;
+    cycles_executed: u64;
+    session_cycles: u64;
+    state_hash: u64;
+    frame_hash: u64;
+    width: u32;
+    height: u32;
+    elapsed_us: u64;
+    dvd_reads: u64;
+    dvd_bytes: u64;
+    ppm_written: bool8;
+    ppm_bytes: u64;
+}
+
+public machine duration_to_us(
+    elapsed: |time|::Duration
+) -> u64
+    reaches none
+{
+    (elapsed.seconds *% 1_000_000u64) +% ((elapsed.subsecond_nanoseconds as u64) / 1_000u64)
+}
+
+// Advance a 1-machine `runtime/sessions::Session` on `UniverseTime` by `frame_count` frames.
+public machine advance_session_for_frames(
+    kind: |machines|::ConsoleKind,
+    frame_ps: u64,
+    frame_count: u64
+) -> u64
+    reaches |vm|::OsPageMemory + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(size_of::<|sessions|::Session>());
+    transition alloc {
+        |pages|::ZeroedAllocation::Failed -> 0u64,
+        |pages|::ZeroedAllocation::Ready { storage } -> run_with_session(kind, frame_ps, frame_count, move storage)
+    }
+
+    machine run_with_session(
+        kind: |machines|::ConsoleKind,
+        frame_ps: u64,
+        frame_count: u64,
+        storage: |pages|::PageBuffer<u8>
+    ) -> u64
+        reaches |vm|::OsPageMemory + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable sess_buf: |pages|::PageBuffer<u8> = move storage;
+        let sess_slice: @mutable [|sessions|::Session] = |unsafe|::borrow_slice_mut_at::<|sessions|::Session>(sess_buf.base as u64, 1u64);
+        let cycles: u64 = dispatch_session(sess_slice, kind, frame_ps, frame_count);
+        |pages|::release_plain::<u8>(move sess_buf);
+        cycles
+    }
+
+    machine dispatch_session(
+        sess_slice: @mutable [|sessions|::Session],
+        kind: |machines|::ConsoleKind,
+        frame_ps: u64,
+        frame_count: u64
+    ) -> u64
+        reaches none
+    {
+        transition sess_slice.length == 1u64 {
+            true -> step_session(@mutable sess_slice[0u64], kind, frame_ps, frame_count),
+            false -> 0u64
+        }
+    }
+
+    machine step_session(
+        session: @mutable |sessions|::Session,
+        kind: |machines|::ConsoleKind,
+        frame_ps: u64,
+        frame_count: u64
+    ) -> u64
+        reaches none
+    {
+        |sessions|::init_session(session);
+        let profile: |settings|::DeterministicHardwareProfile = |settings|::create_hardware_profile(
+            kind,
+            |machines|::Region::NtscU,
+            1u16,
+            0i32,
+            1_700_000_000u64,
+            0u64,
+            |settings|::PROFILE_FLAG_CYCLE_EXACT_BUS | |settings|::PROFILE_FLAG_DETERMINISTIC_OPEN_BUS
+        );
+        let _added: |sessions|::AddMachineResult = |sessions|::add_machine(session, profile);
+        |sessions|::sync_session_islands(session);
+        let target: |universe_time|::UniverseTime = |universe_time|::universe_time_from_ps(frame_ps *% frame_count);
+        let _res: |sessions|::StepSessionResult = |sessions|::step_session_to(session, target);
+        transition session.machine_count > 0u64 {
+            true -> session.machines[0u64].total_cycles,
+            false -> 0u64
+        }
+    }
+}
+
+// Encode RGBA8 pixels to binary PPM P6 via `host/graphics/ppm.omg` and write to `out_path`.
+public machine maybe_write_ppm_capture(
+    rgba_bytes: @[u8],
+    width: u32,
+    height: u32,
+    config: @|cli|::CliConfig
+) -> u64
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let out_path: @[u8] = |cli|::cli_path_view(@config.capture_path);
+    transition config.has_capture && (width > 0u32) && (height > 0u32) {
+        false -> 0u64,
+        true -> blocks? alloc_and_encode(rgba_bytes, width, height, out_path)
+    }
+
+    machine alloc_and_encode(
+        rgba_bytes: @[u8],
+        width: u32,
+        height: u32,
+        out_path: @[u8]
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let max_bytes: u64 = |ppm|::ppm_p6_max_bytes(width, height);
+        let alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(max_bytes);
+        transition alloc {
+            |pages|::ZeroedAllocation::Failed -> 0u64,
+            |pages|::ZeroedAllocation::Ready { storage } -> blocks? encode_and_flush(rgba_bytes, width, height, out_path, move storage)
+        }
+    }
+
+    machine encode_and_flush(
+        rgba_bytes: @[u8],
+        width: u32,
+        height: u32,
+        out_path: @[u8],
+        storage: |pages|::PageBuffer<u8>
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable ppm_buf: |pages|::PageBuffer<u8> = move storage;
+        let ppm_mut: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable ppm_buf);
+        let written: u64 = |gfx|::encode_rgba8_to_ppm_p6(rgba_bytes, width, height, ppm_mut);
+        let safe_written: u64 = match written <= ppm_mut.length {
+            true -> written,
+            false -> 0u64
+        };
+        let ok: bool8 = match safe_written > 0u64 {
+            true -> blocks? |cli|::write_whole_file(out_path, @ppm_mut[0u64..safe_written]),
+            false -> false
+        };
+        |pages|::release_plain::<u8>(move ppm_buf);
+        transition ok {
+            true -> safe_written,
+            false -> 0u64
+        }
+    }
+}
+
+public machine print_run_report(
+    console_name: @[u8],
+    input_path: @[u8],
+    config: @|cli|::CliConfig,
+    summary: @RunSummary
+)
+    reaches |proc_auth|::StandardOutput
+{
+    |console|::Console::write_line("=== Nostalgia Headless Run ===");
+    |console|::Console::write("Console      : ");
+    |console|::Console::write_line(console_name);
+    |console|::Console::write("Media        : ");
+    |console|::Console::write_line(input_path);
+    |console|::Console::write("Frames       : ");
+    |cli|::write_dec_u64(summary.frames_completed);
+    |console|::Console::write(" | Core Cycles: ");
+    |cli|::write_dec_u64(summary.cycles_executed);
+    |console|::Console::write(" | UniverseTime Cycles: ");
+    |cli|::write_dec_u64(summary.session_cycles);
+    |console|::Console::write_line("");
+    |console|::Console::write("Framebuffer  : ");
+    |cli|::write_dec_u64(summary.width as u64);
+    |console|::Console::write("x");
+    |cli|::write_dec_u64(summary.height as u64);
+    |console|::Console::write(" RGBA8 | Frame Hash: ");
+    |cli|::write_hex_u64(summary.frame_hash);
+    |console|::Console::write_line("");
+    |console|::Console::write("State Hash   : ");
+    |cli|::write_hex_u64(summary.state_hash);
+    |console|::Console::write(" | Wall: ");
+    |cli|::write_dec_u64(summary.elapsed_us);
+    |console|::Console::write_line(" us");
+    match summary.dvd_reads > 0u64 {
+        true -> {
+            |console|::Console::write("DI Streaming : DVDReads=");
+            |cli|::write_dec_u64(summary.dvd_reads);
+            |console|::Console::write(" (");
+            |cli|::write_dec_u64(summary.dvd_bytes);
+            |console|::Console::write_line(" B)");
+        },
+        false -> {}
+    };
+    match config.has_capture {
+        true -> {
+            |console|::Console::write("PPM Capture  : ");
+            |console|::Console::write(|cli|::cli_path_view(@config.capture_path));
+            |console|::Console::write(" (");
+            |cli|::write_dec_u64(summary.ppm_bytes);
+            match summary.ppm_written {
+                true -> |console|::Console::write_line(" B written)"),
+                false -> |console|::Console::write_line(" B FAILED)")
+            };
+        },
+        false -> {}
+    };
+}

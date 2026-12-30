@@ -1,6 +1,6 @@
 # Standalone firmware adapters
 
-[driver.omg](driver.omg) handles adapter bus access after the console has selected its own work RAM. [layout.omg](layout.omg) identifies the board from the reset sequence and vectors. [Physical address wiring](../../physical/adapter.omg) selects volatile workspace and decodes the FC-301 BIOS selector. [Pro Action Replay and X-Terminator 2](../../physical/README.md#standalone-adapter-ram) use the same bus entry point.
+[driver.omg](driver.omg) handles adapter bus access after the console has selected its own work RAM. [layout.omg](layout.omg) identifies the board from the reset sequence and vectors. [Physical address wiring](../../hardware/adapter.omg) selects volatile workspace and decodes the FC-301 BIOS selector. [Pro Action Replay and X-Terminator 2](../../hardware/README.md#standalone-adapter-ram) use the same bus entry point.
 
 ## Gamars Super Disk FC-301
 
@@ -36,7 +36,7 @@ build/player/omega-program --replay tests/cartridge/fc6.sgc "$bios"
 build/player/omega-program --replay tests/cartridge/fc7.sgc "$bios" "Gamars Super Disk FC-301 Copier BIOS V7.16 [!].smc"
 ```
 
-[Catalog checks](../../tests/catalog/README.md#reviewed-milestones) cover all three images. The [V6 tape](../../tests/cartridge/fc6.sgc) holds L to change language, then A to enter the English menu. Its drive probe can miss short presses. The [V7 tape](../../tests/cartridge/fc7.sgc) presses A and then Down to select the second menu item.
+[Catalog checks](../../../../tests/snes/catalog/README.md#reviewed-milestones) cover all three images. The [V6 tape](../../tests/cartridge/fc6.sgc) holds L to change language, then A to enter the English menu. Its drive probe can miss short presses. The [V7 tape](../../tests/cartridge/fc7.sgc) presses A and then Down to select the second menu item.
 
 | Revision | Field | No input | Tape |
 | --- | ---: | --- | --- |
@@ -47,7 +47,7 @@ All six headless runs passed checkpoint replay. V6 reports 16M DRAM and V7 repor
 
 ## Paged copier firmware
 
-The [Fullsnes notes on Front Fareast and Sane Ting](https://problemkaputt.de/fullsnes.htm) describe 8 KiB BIOS windows at $E000–FFFF. The reset vector lives at offset $1FFC of the first page. [Layout detection](layout.omg) checks the entry code there and also tries the final 8 KiB of a 32 KiB block for padded dumps. A 512-byte file prefix is independent of that padding. The [edge decoder](../../physical/copier.omg) routes reads to ROM and writes to the selection logic. [paged.omg](paged.omg) connects the decoded windows and ports to board state.
+The [Fullsnes notes on Front Fareast and Sane Ting](https://problemkaputt.de/fullsnes.htm) describe 8 KiB BIOS windows at $E000–FFFF. The reset vector lives at offset $1FFC of the first page. [Layout detection](layout.omg) checks the entry code there and also tries the final 8 KiB of a 32 KiB block for padded dumps. A 512-byte file prefix is independent of that padding. The [edge decoder](../../hardware/copier.omg) routes reads to ROM and writes to the selection logic. [paged.omg](paged.omg) connects the decoded windows and ports to board state.
 
 ### Front Fareast
 
@@ -64,7 +64,7 @@ Both models assume empty sockets, volatile workspace and an empty drive. Expansi
 
 ### Menu checks
 
-Each pair passed headless checkpoint replay. The [archive checks](../../tests/catalog/README.md#reviewed-milestones) reproduce the rightmost column. Image IDs are SHA-256 prefixes. The two picture columns use the catalog digest at the same field.
+Each pair passed headless checkpoint replay. The [archive checks](../../../../tests/snes/catalog/README.md#reviewed-milestones) reproduce the rightmost column. Image IDs are SHA-256 prefixes. The two picture columns use the catalog digest at the same field.
 
 | Firmware | Image | Field | No input | Tape |
 | --- | --- | ---: | --- | --- |

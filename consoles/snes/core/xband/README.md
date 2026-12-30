@@ -8,7 +8,7 @@ The US firmware writes different values to `$E0:0000` and checks for aliasing at
 
 The US bus trace writes X address `$36`, strobes `$8A` at register `$1D`, sets software reset at `$04`, then waits for an empty transmit buffer at `$1E` and reads `$46` at `$19`. Compare the [XBAND register notes](https://wiki.superfamicom.org/xband-registers) and section 3 of the [Rockwell RC96V24DP family data sheet](https://dtsheet.com/doc/755266/etc-rc9624dp). The reset byte is a provisional initial value inferred from firmware and register notes. Writing the port or transferring X data replaces it.
 
-[Tests](tests.omg) cover bus isolation, backup persistence, independent X and Y spaces, software reset and configuration completion. [Replay](../../lab/replay.omg) compares all 32 port bytes and five internal word banks. The [Start tape](../../tests/xband/start.sgc) presses Start for four fields after field 700. With two standard pads, the [catalog checks](../../tests/catalog/README.md#reviewed-milestones) and headless checkpoint replay reached these pictures at field 840.
+[Tests](tests.omg) cover bus isolation, backup persistence, independent X and Y spaces, software reset and configuration completion. [Replay](../../lab/replay.omg) compares all 32 port bytes and five internal word banks. The [Start tape](../../tests/xband/start.sgc) presses Start for four fields after field 700. With two standard pads, the [catalog checks](../../../../tests/snes/catalog/README.md#reviewed-milestones) and headless checkpoint replay reached these pictures at field 840.
 
 | Image | SHA-256 | Picture |
 | --- | --- | --- |

@@ -23,6 +23,19 @@ only their color and scroll bits. The next slot in a four-word history of
 raw data writes supplies the remaining readback bits. Copying a console
 includes that history, the pending word, the registers and the beam phase.
 
+VSRAM decodes address bits 6–1. As described in section 10 of
+[Charles MacDonald’s VDP notes](https://www.neperos.com/article/picoxo1fc33c8979),
+only slots 0–39 have storage. Writes to byte offsets `$50–$7F` within
+each 128-byte window leave VSRAM unchanged. At `$80` the selected slot
+returns to zero. The full 16-bit port address keeps advancing.
+
+The model treats a discarded word as an ordinary data transfer for
+command cancellation, raw write history and auto-increment. External DMA
+also consumes its source word, length and transfer time. These effects
+follow the shared data path and have no independent hardware capture here.
+Tests cover [CPU writes](../tests/vdp.omg) at both boundaries and
+[external DMA](../tests/transfer.omg) crossing into the next window.
+
 ## Timing and limits
 
 Power starts with zeroed memory and registers, an empty FIFO and display
@@ -44,7 +57,7 @@ Unsupported accesses surface as bus faults for the caller to diagnose.
 Examples include instruction fetches, HV counters, Mode 4
 data, register numbers above 10 before Mode 5, register numbers above 23,
 128 KiB mode, interlace, VRAM copy, unimplemented transfer codes,
-direction mismatches and VSRAM slots above 39. These stops mark emulator
+direction mismatches and reads from VSRAM slots above 39. These stops mark emulator
 limits. They do not assert that physical hardware raises an exception.
 
 ## Interrupts

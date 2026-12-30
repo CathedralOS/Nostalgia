@@ -1,6 +1,6 @@
 # SETA DSP replay checks
 
-[ST010 and ST011](../../../consoles/snes/core/setadsp/README.md) both use a 52 KiB image. Match the SHA-256 values below before testing. The [research archive](https://www.caitsith2.com/snes/dsp/) describes the firmware dumps. The [loader](../../../apps/snes/host/firmware.omg) checks the option and size. It cannot distinguish two same-sized files by content. Game and firmware images stay outside the repository.
+[ST010 and ST011](../../../consoles/snes/core/chips/setadsp/README.md) both use a 52 KiB image. Match the SHA-256 values below before testing. The [research archive](https://www.caitsith2.com/snes/dsp/) describes the firmware dumps. The [loader](../../../apps/snes/host/firmware.omg) checks the option and size. It cannot distinguish two same-sized files by content. Game and firmware images stay outside the repository.
 
 | Input | SHA-256 |
 | --- | --- |

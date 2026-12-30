@@ -2,7 +2,7 @@
 
 ## Constant table
 
-[main.omg](main.omg) serializes the same [generated table](../../../consoles/snes/core/cx4/constants.omg) the processor reads, low byte first. All 3,072 bytes matched the [ares Cx4 reference](https://github.com/ares-emulator/ares/blob/master/mia/Firmware/Super%20Famicom/cx4.rom), SHA-256 `ae8d4d1961b93421ff00b3caa1d0f0ce7783e749772a3369c36b3dbf0d37ef18`. Run these commands from the repository root. The last command expects a local reference copy.
+[main.omg](main.omg) serializes the same [generated table](../../../consoles/snes/core/chips/cx4/constants.omg) the processor reads, low byte first. All 3,072 bytes matched the [ares Cx4 reference](https://github.com/ares-emulator/ares/blob/master/mia/Firmware/Super%20Famicom/cx4.rom), SHA-256 `ae8d4d1961b93421ff00b3caa1d0f0ce7783e749772a3369c36b3dbf0d37ef18`. Run these commands from the repository root. The last command expects a local reference copy.
 
 ```sh
 omega build --offline --build-dir build/cx4 tests/snes/cx4/build.omg
@@ -13,7 +13,7 @@ cmp build/cx4/table.bin build/cx4/reference.rom
 
 ## Gameplay tapes
 
-At `a34a492` both US cartridges had the same field-320 digest, `faf7ff38f5ae08b0`, and the same black field-900 picture with [one Start press](../start.sgc). The neutral scan counted both as changing. With the [Cx4 board](../../../consoles/snes/core/cx4/README.md) they reach distinct introductions. At field 900 X2 had completed 86 DSP launches and 1,024 table reads. X3 had completed 62 launches and 1,144 table reads.
+At `a34a492` both US cartridges had the same field-320 digest, `faf7ff38f5ae08b0`, and the same black field-900 picture with [one Start press](../start.sgc). The neutral scan counted both as changing. With the [Cx4 board](../../../consoles/snes/core/chips/cx4/README.md) they reach distinct introductions. At field 900 X2 had completed 86 DSP launches and 1,024 table reads. X3 had completed 62 launches and 1,144 table reads.
 
 [Start](start.sgc) presses Start at fields 520, 850, 1,030 and 1,230. Its second press changes the timing of the introduction. Both field-900 pictures with those extra inputs are black during a transition. The two introduction checks below use only the first press.
 

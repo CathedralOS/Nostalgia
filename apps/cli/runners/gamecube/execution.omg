@@ -1,0 +1,1279 @@
+// Called from gamecube.omg after selecting the executable and disc stream.
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {silicon_core}/fault.omg;
+use {silicon_ppc}/registers.omg as ppc_regs;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_media_discs}/zstd.omg;
+use {nostalgia_host_graphics}/graphics.omg as gfx;
+use {nostalgia_host_graphics}/pixel_convert.omg as pix;
+use {nostalgia_console_gamecube}/console.omg as gc;
+use {nostalgia_console_gamecube}/core/dol_loader.omg;
+use {nostalgia_console_gamecube}/dsp/dsp.omg as gc_dsp;
+use {nostalgia_console_gamecube}/flipper/di.omg as flipper_di;
+use {nostalgia_console_gamecube}/flipper/vi_ai.omg as flipper_vi_ai;
+use {nostalgia_console_gamecube}/gx/rasterizer.omg as gx_rasterizer;
+use {nostalgia_console_gamecube}/core/ppc_cache.omg;
+use cli.omg;
+use runners/gamecube/disc_stream.omg;
+use runners/report.omg;
+
+const GC_RAW_EFB_BYTES: u64 = 65_536u64;
+
+const GC_EFB_PIXELS: u64 = 307_200u64; // 640 x 480
+
+const GC_CYCLES_PER_FRAME_BUDGET: u64 = 250_000u64;
+
+const FNV1A_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64;
+
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3u64;
+
+machine fnv_mix_u64(
+    acc: u64,
+    value: u64
+) -> u64
+    reaches none
+{
+    let b0: u64 = (acc ^ (value & 0xFFu64)) *% FNV1A_PRIME;
+    let b1: u64 = (b0 ^ ((value >> 8u64) & 0xFFu64)) *% FNV1A_PRIME;
+    let b2: u64 = (b1 ^ ((value >> 16u64) & 0xFFu64)) *% FNV1A_PRIME;
+    let b3: u64 = (b2 ^ ((value >> 24u64) & 0xFFu64)) *% FNV1A_PRIME;
+    let b4: u64 = (b3 ^ ((value >> 32u64) & 0xFFu64)) *% FNV1A_PRIME;
+    let b5: u64 = (b4 ^ ((value >> 40u64) & 0xFFu64)) *% FNV1A_PRIME;
+    let b6: u64 = (b5 ^ ((value >> 48u64) & 0xFFu64)) *% FNV1A_PRIME;
+    (b6 ^ ((value >> 56u64) & 0xFFu64)) *% FNV1A_PRIME
+}
+
+machine compute_gc_state_hash(
+    console: @|gc|::GameCubeConsole,
+    mem1: @[u8]
+) -> u64
+    reaches none
+{
+    let h0: u64 = fnv_mix_u64(FNV1A_BASIS, console.cpu.pc as u64);
+    let h1: u64 = fnv_mix_u64(h0, console.cpu.msr as u64);
+    let h2: u64 = fnv_mix_u64(h1, console.cpu.lr as u64);
+    let h3: u64 = fnv_mix_u64(h2, console.cpu.ctr as u64);
+    let h4: u64 = fnv_mix_u64(h3, console.cpu.cr as u64);
+    let h5: u64 = fnv_mix_u64(h4, console.cpu.total_cycles);
+    let h6: u64 = fnv_mix_u64(h5, console.io.vi.frame_count);
+    let h7: u64 = fnv_mix_u64(h6, console.gx.xfb_copies_completed);
+    let h8: u64 = hash_gprs(console, 0u32, h7);
+    let sample_len: u64 = match mem1.length >= 4096u64 {
+        true -> 4096u64,
+        false -> mem1.length
+    };
+    fnv_mix_u64(h8, |gfx|::fnv1a_hash_bytes(mem1, sample_len))
+
+    machine hash_gprs(
+        console: @|gc|::GameCubeConsole,
+        reg_index: u32,
+        acc: u64
+    ) -> u64
+        requires reg_index <= 32u32
+        terminates by 32u32 - reg_index
+        reaches none
+    {
+        transition reg_index < 32u32 {
+            false -> acc,
+            true -> hash_one_gpr(console, reg_index, acc)
+        }
+    }
+
+    machine hash_one_gpr(
+        console: @|gc|::GameCubeConsole,
+        reg_index: u32,
+        acc: u64
+    ) -> u64
+        requires reg_index < 32u32
+        terminates by 32u32 - reg_index
+        reaches none
+    {
+        let next_acc: u64 = fnv_mix_u64(acc, |ppc_regs|::read_gpr(@console.cpu, reg_index) as u64);
+        hash_gprs(console, reg_index + 1u32, next_acc)
+    }
+}
+
+data GcStepCounters [copy] {
+    cycles: u64;
+    dvd_reads: u64;
+    dvd_bytes: u64;
+}
+
+public machine boot_and_step_gc_dol(
+    has_stream: bool8,
+    stream: @mutable |disc_stream|::GcDiscStream,
+    raw_entries: @[u8],
+    group_entries: @[u8],
+    comp_buf: @mutable [u8],
+    packed_buf: @mutable [u8],
+    chunk_buf: @mutable [u8],
+    lit_buf: @mutable [u8],
+    zstd_state: @mutable |zstd|::ZstdDecoderState,
+    has_disc_header: bool8,
+    disc_header: @|dol_loader|::GcDiscHeader,
+    bi2_bytes: @[u8],
+    fst_bytes: @[u8],
+    dol_bytes: @[u8],
+    input_path: @[u8],
+    config: @|cli|::CliConfig
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let mem1_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(|dol_loader|::GC_MEM1_SIZE_BYTES as u64);
+    transition mem1_alloc {
+        |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating 24 MiB GameCube MEM1"),
+        |pages|::ZeroedAllocation::Ready { storage } ->
+            blocks? hold_mem1(
+                has_stream,
+                stream,
+                raw_entries,
+                group_entries,
+                comp_buf,
+                packed_buf,
+                chunk_buf,
+                lit_buf,
+                zstd_state,
+                has_disc_header,
+                disc_header,
+                bi2_bytes,
+                fst_bytes,
+                dol_bytes,
+                input_path,
+                config,
+                move storage
+            )
+    }
+
+    machine hold_mem1(
+        has_stream: bool8,
+        stream: @mutable |disc_stream|::GcDiscStream,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        has_disc_header: bool8,
+        disc_header: @|dol_loader|::GcDiscHeader,
+        bi2_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        mem1_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable mem1_buf: |pages|::PageBuffer<u8> = move mem1_storage;
+        let aram_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(|dol_loader|::GC_ARAM_SIZE_BYTES as u64);
+        let code: i32 = match aram_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating 16 MiB GameCube ARAM"),
+            |pages|::ZeroedAllocation::Ready { storage as aram_storage } ->
+                blocks? hold_aram(
+                    has_stream,
+                    stream,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    has_disc_header,
+                    disc_header,
+                    bi2_bytes,
+                    fst_bytes,
+                    dol_bytes,
+                    input_path,
+                    config,
+                    @mutable mem1_buf,
+                    move aram_storage
+                )
+        };
+        |pages|::release_plain::<u8>(move mem1_buf);
+        code
+    }
+
+    machine hold_aram(
+        has_stream: bool8,
+        stream: @mutable |disc_stream|::GcDiscStream,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        has_disc_header: bool8,
+        disc_header: @|dol_loader|::GcDiscHeader,
+        bi2_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        mem1_buf: @mutable |pages|::PageBuffer<u8>,
+        aram_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable aram_buf: |pages|::PageBuffer<u8> = move aram_storage;
+        let color_alloc: |pages|::ZeroedAllocation<u32> = |pages|::allocate_zeroed::<u32>(GC_EFB_PIXELS);
+        let code: i32 = match color_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating GameCube EFB color buffer"),
+            |pages|::ZeroedAllocation::Ready { storage as color_storage } ->
+                blocks? hold_efb_color(
+                    has_stream,
+                    stream,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    has_disc_header,
+                    disc_header,
+                    bi2_bytes,
+                    fst_bytes,
+                    dol_bytes,
+                    input_path,
+                    config,
+                    mem1_buf,
+                    @mutable aram_buf,
+                    move color_storage
+                )
+        };
+        |pages|::release_plain::<u8>(move aram_buf);
+        code
+    }
+
+    machine hold_efb_color(
+        has_stream: bool8,
+        stream: @mutable |disc_stream|::GcDiscStream,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        has_disc_header: bool8,
+        disc_header: @|dol_loader|::GcDiscHeader,
+        bi2_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        mem1_buf: @mutable |pages|::PageBuffer<u8>,
+        aram_buf: @mutable |pages|::PageBuffer<u8>,
+        color_storage: |pages|::PageBuffer<u32>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable color_buf: |pages|::PageBuffer<u32> = move color_storage;
+        let z_alloc: |pages|::ZeroedAllocation<u32> = |pages|::allocate_zeroed::<u32>(GC_EFB_PIXELS);
+        let code: i32 = match z_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating GameCube EFB depth buffer"),
+            |pages|::ZeroedAllocation::Ready { storage as z_storage } ->
+                blocks? hold_efb_z(
+                    has_stream,
+                    stream,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    has_disc_header,
+                    disc_header,
+                    bi2_bytes,
+                    fst_bytes,
+                    dol_bytes,
+                    input_path,
+                    config,
+                    mem1_buf,
+                    aram_buf,
+                    @mutable color_buf,
+                    move z_storage
+                )
+        };
+        |pages|::release_plain::<u32>(move color_buf);
+        code
+    }
+
+    machine hold_efb_z(
+        has_stream: bool8,
+        stream: @mutable |disc_stream|::GcDiscStream,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        has_disc_header: bool8,
+        disc_header: @|dol_loader|::GcDiscHeader,
+        bi2_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        mem1_buf: @mutable |pages|::PageBuffer<u8>,
+        aram_buf: @mutable |pages|::PageBuffer<u8>,
+        color_buf: @mutable |pages|::PageBuffer<u32>,
+        z_storage: |pages|::PageBuffer<u32>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable z_buf: |pages|::PageBuffer<u32> = move z_storage;
+        let efb_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(GC_RAW_EFB_BYTES);
+        let code: i32 = match efb_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating GameCube raw EFB window"),
+            |pages|::ZeroedAllocation::Ready { storage as efb_storage } ->
+                blocks? hold_raw_efb(
+                    has_stream,
+                    stream,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    has_disc_header,
+                    disc_header,
+                    bi2_bytes,
+                    fst_bytes,
+                    dol_bytes,
+                    input_path,
+                    config,
+                    mem1_buf,
+                    aram_buf,
+                    color_buf,
+                    @mutable z_buf,
+                    move efb_storage
+                )
+        };
+        |pages|::release_plain::<u32>(move z_buf);
+        code
+    }
+
+    machine hold_raw_efb(
+        has_stream: bool8,
+        stream: @mutable |disc_stream|::GcDiscStream,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        has_disc_header: bool8,
+        disc_header: @|dol_loader|::GcDiscHeader,
+        bi2_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        mem1_buf: @mutable |pages|::PageBuffer<u8>,
+        aram_buf: @mutable |pages|::PageBuffer<u8>,
+        color_buf: @mutable |pages|::PageBuffer<u32>,
+        z_buf: @mutable |pages|::PageBuffer<u32>,
+        efb_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable efb_buf: |pages|::PageBuffer<u8> = move efb_storage;
+        let gc_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(size_of::<|gc|::GameCubeConsole>());
+        let code: i32 = match gc_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating GameCubeConsole"),
+            |pages|::ZeroedAllocation::Ready { storage as gc_storage } ->
+                blocks? hold_gc_struct(
+                    has_stream,
+                    stream,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    has_disc_header,
+                    disc_header,
+                    bi2_bytes,
+                    fst_bytes,
+                    dol_bytes,
+                    input_path,
+                    config,
+                    |pages|::as_mut_slice::<u8>(mem1_buf),
+                    |pages|::as_mut_slice::<u8>(aram_buf),
+                    |pages|::as_mut_slice::<u8>(@mutable efb_buf),
+                    |pages|::as_mut_slice::<u32>(color_buf),
+                    |pages|::as_mut_slice::<u32>(z_buf),
+                    move gc_storage
+                )
+        };
+        |pages|::release_plain::<u8>(move efb_buf);
+        code
+    }
+
+    machine hold_gc_struct(
+        has_stream: bool8,
+        stream: @mutable |disc_stream|::GcDiscStream,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        has_disc_header: bool8,
+        disc_header: @|dol_loader|::GcDiscHeader,
+        bi2_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        mem1: @mutable [u8],
+        aram: @mutable [u8],
+        efb: @mutable [u8],
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        gc_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable gc_buf: |pages|::PageBuffer<u8> = move gc_storage;
+        let gc_slot: @mutable |gc|::GameCubeConsole = |unsafe|::borrow_mutable_at::<|gc|::GameCubeConsole>(gc_buf.base);
+        $gc_slot = |gc|::create_gamecube(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        let cache_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(size_of::<|ppc_cache|::PpcExecutionCache>());
+        let code: i32 = match cache_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating PpcExecutionCache"),
+            |pages|::ZeroedAllocation::Ready { storage as cache_storage } ->
+                blocks? run_live_gc(
+                    has_stream,
+                    stream,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    has_disc_header,
+                    disc_header,
+                    bi2_bytes,
+                    fst_bytes,
+                    dol_bytes,
+                    input_path,
+                    config,
+                    mem1,
+                    aram,
+                    efb,
+                    efb_color,
+                    efb_z,
+                    gc_slot,
+                    move cache_storage
+                )
+        };
+        |pages|::release_plain::<u8>(move gc_buf);
+        code
+    }
+
+    machine run_live_gc(
+        has_stream: bool8,
+        stream: @mutable |disc_stream|::GcDiscStream,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        has_disc_header: bool8,
+        disc_header: @|dol_loader|::GcDiscHeader,
+        bi2_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        mem1: @mutable [u8],
+        aram: @mutable [u8],
+        efb: @mutable [u8],
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        console: @mutable |gc|::GameCubeConsole,
+        cache_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable cache_buf: |pages|::PageBuffer<u8> = move cache_storage;
+        let ppc_cache: @mutable |ppc_cache|::PpcExecutionCache = |unsafe|::borrow_mutable_at::<|ppc_cache|::PpcExecutionCache>(cache_buf.base);
+        $ppc_cache = |ppc_cache|::create_ppc_execution_cache();
+
+        match has_disc_header {
+            true -> {
+                let _bs2: |dol_loader|::Bs2MemoryLayout = |dol_loader|::load_bi2_and_fst_into_mem1(mem1, disc_header, bi2_bytes, fst_bytes);
+            },
+            false -> {}
+        };
+        let load_res: |dol_loader|::DolLoadOutcome = |dol_loader|::load_dol_into_mem1(console, mem1, dol_bytes);
+        let code: i32 = match load_res {
+            |dol_loader|::DolLoadOutcome::Loaded { entry_point,.. } ->
+                blocks? step_and_emit_gc(
+                    has_stream,
+                    stream,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    console,
+                    ppc_cache,
+                    mem1,
+                    aram,
+                    efb,
+                    efb_color,
+                    efb_z,
+                    entry_point,
+                    input_path,
+                    config
+                ),
+            _ -> |cli|::fail_error("failed loading GameCube main.dol into 24 MiB MEM1")
+        };
+        |pages|::release_plain::<u8>(move cache_buf);
+        code
+    }
+
+    machine step_gc_budget(
+        has_stream: bool8,
+        stream: @mutable |disc_stream|::GcDiscStream,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        console: @mutable |gc|::GameCubeConsole,
+        ppc_cache: @mutable |ppc_cache|::PpcExecutionCache,
+        mem1: @mutable [u8],
+        aram: @mutable [u8],
+        efb: @mutable [u8],
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        ipl_stub: @[u8],
+        remaining: u64,
+        counters: @mutable GcStepCounters
+    )
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition remaining > 0u64 {
+            false -> {},
+            true ->
+                blocks? step_one(
+                    has_stream,
+                    stream,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    console,
+                    ppc_cache,
+                    mem1,
+                    aram,
+                    efb,
+                    efb_color,
+                    efb_z,
+                    ipl_stub,
+                    remaining,
+                    counters
+                )
+        }
+
+        machine step_one(
+            has_stream: bool8,
+            stream: @mutable |disc_stream|::GcDiscStream,
+            raw_entries: @[u8],
+            group_entries: @[u8],
+            comp_buf: @mutable [u8],
+            packed_buf: @mutable [u8],
+            chunk_buf: @mutable [u8],
+            lit_buf: @mutable [u8],
+            zstd_state: @mutable |zstd|::ZstdDecoderState,
+            console: @mutable |gc|::GameCubeConsole,
+            ppc_cache: @mutable |ppc_cache|::PpcExecutionCache,
+            mem1: @mutable [u8],
+            aram: @mutable [u8],
+            efb: @mutable [u8],
+            efb_color: @mutable [u32],
+            efb_z: @mutable [u32],
+            ipl_stub: @[u8],
+            remaining: u64,
+            counters: @mutable GcStepCounters
+        )
+            blocks?
+            terminates?
+            requires remaining > 0u64
+            reaches |fs_auth|::FilesystemContentRead
+        {
+            let prev_efb_copies: u64 = console.gx.efb_copies_queued;
+            let quantum: |gc|::GameCubeQuantumResult = |gc|::step_gamecube_quantum_with_cache(console, mem1, efb, ipl_stub, ppc_cache, remaining);
+            let stepped: u64 = match (quantum.cycles_executed >= 1u64) && (quantum.cycles_executed <= remaining) {
+                true -> quantum.cycles_executed,
+                false -> 1u64
+            };
+            counters.cycles = counters.cycles +% stepped;
+
+            let flush_gx: bool8 = (!quantum.used_tier1) && ((console.gx.efb_copies_queued != prev_efb_copies) || (console.gx.raster_op_count >= 16u64));
+            match flush_gx {
+                true -> {
+                    let _stats: |gx_rasterizer|::GxRasterStats = |gc|::flush_gamecube_gx_to_mem1(console, efb_color, efb_z, mem1, 640u32, 480u32);
+                },
+                false -> {}
+            };
+
+            let aram_to_mem1: bool8 = console.dsp.ar_dma_pending && ((console.dsp.ar_dma_cnt & |gc_dsp|::ARAM_DMA_DIR_ARAM_TO_MEM1) != 0u32);
+            let aram_addr: u64 = (console.dsp.ar_dma_mmaddr & 0x01FF_FFE0u32) as u64;
+            let aram_moved: u64 = match console.dsp.ar_dma_pending {
+                true -> |gc_dsp|::dsp_service_aram_dma(@mutable console.dsp, @mutable console.io, mem1, aram) as u64,
+                false -> 0u64
+            };
+            match aram_to_mem1 && (aram_moved > 0u64) {
+                true -> |ppc_cache|::invalidate_ppc_mem1_range(ppc_cache, aram_addr, aram_moved),
+                false -> {}
+            };
+
+            let di_req: |flipper_di|::DiscReadRequest = |gc|::poll_pending_disc_read(console, mem1);
+            match di_req {
+                |flipper_di|::DiscReadRequest::None -> {},
+                |flipper_di|::DiscReadRequest::ReadSectors { disc_offset, mem1_offset, byte_length } -> {
+                    let streamed: u64 = blocks? service_dvd_read(
+                        has_stream,
+                        stream,
+                        raw_entries,
+                        group_entries,
+                        comp_buf,
+                        packed_buf,
+                        chunk_buf,
+                        lit_buf,
+                        zstd_state,
+                        console,
+                        mem1,
+                        disc_offset,
+                        mem1_offset,
+                        byte_length
+                    );
+                    match streamed > 0u64 {
+                        true -> |ppc_cache|::invalidate_ppc_mem1_range(ppc_cache, mem1_offset, streamed),
+                        false -> {}
+                    };
+                    counters.dvd_reads = counters.dvd_reads +% 1u64;
+                    counters.dvd_bytes = counters.dvd_bytes +% streamed;
+                }
+            };
+
+            transition quantum.disposition {
+                |fault|::StepDisposition::Completed ->
+                    blocks? step_gc_budget(
+                        has_stream,
+                        stream,
+                        raw_entries,
+                        group_entries,
+                        comp_buf,
+                        packed_buf,
+                        chunk_buf,
+                        lit_buf,
+                        zstd_state,
+                        console,
+                        ppc_cache,
+                        mem1,
+                        aram,
+                        efb,
+                        efb_color,
+                        efb_z,
+                        ipl_stub,
+                        remaining - stepped,
+                        counters
+                    ),
+                _ -> {}
+            }
+        }
+
+        machine service_dvd_read(
+            has_stream: bool8,
+            stream: @mutable |disc_stream|::GcDiscStream,
+            raw_entries: @[u8],
+            group_entries: @[u8],
+            comp_buf: @mutable [u8],
+            packed_buf: @mutable [u8],
+            chunk_buf: @mutable [u8],
+            lit_buf: @mutable [u8],
+            zstd_state: @mutable |zstd|::ZstdDecoderState,
+            console: @mutable |gc|::GameCubeConsole,
+            mem1: @mutable [u8],
+            disc_offset: u64,
+            mem1_offset: u64,
+            byte_length: u32
+        ) -> u64
+            blocks?
+            terminates?
+            reaches |fs_auth|::FilesystemContentRead
+        {
+            let req_len: u64 = byte_length as u64;
+            let can_read: bool8 = has_stream && (req_len <= mem1.length) && (mem1_offset <= mem1.length - req_len);
+            transition can_read {
+                false -> finish_empty(console),
+                true ->
+                    blocks? do_read(
+                        stream,
+                        raw_entries,
+                        group_entries,
+                        comp_buf,
+                        packed_buf,
+                        chunk_buf,
+                        lit_buf,
+                        zstd_state,
+                        console,
+                        mem1,
+                        disc_offset,
+                        mem1_offset,
+                        req_len
+                    )
+            }
+
+            machine finish_empty(
+                console: @mutable |gc|::GameCubeConsole
+            ) -> u64
+                reaches none
+            {
+                |gc|::complete_external_disc_read(console, 0u32);
+                0u64
+            }
+
+            machine do_read(
+                stream: @mutable |disc_stream|::GcDiscStream,
+                raw_entries: @[u8],
+                group_entries: @[u8],
+                comp_buf: @mutable [u8],
+                packed_buf: @mutable [u8],
+                chunk_buf: @mutable [u8],
+                lit_buf: @mutable [u8],
+                zstd_state: @mutable |zstd|::ZstdDecoderState,
+                console: @mutable |gc|::GameCubeConsole,
+                mem1: @mutable [u8],
+                disc_offset: u64,
+                mem1_offset: u64,
+                req_len: u64
+            ) -> u64
+                blocks?
+                terminates?
+                requires req_len <= mem1.length && mem1_offset <= mem1.length - req_len
+                reaches |fs_auth|::FilesystemContentRead
+            {
+                let end_off: u64 = mem1_offset + req_len;
+                let ok: bool8 = blocks? |disc_stream|::gc_stream_read_exact(
+                    stream,
+                    raw_entries,
+                    group_entries,
+                    comp_buf,
+                    packed_buf,
+                    chunk_buf,
+                    lit_buf,
+                    zstd_state,
+                    @mutable mem1[mem1_offset..end_off],
+                    req_len,
+                    disc_offset
+                );
+                let transferred: u64 = match ok {
+                    true -> req_len,
+                    false -> 0u64
+                };
+                |gc|::complete_external_disc_read(console, (transferred & 0xFFFF_FFFFu64) as u32);
+                transferred
+            }
+        }
+    }
+
+    machine step_and_emit_gc(
+        has_stream: bool8,
+        stream: @mutable |disc_stream|::GcDiscStream,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_buf: @mutable [u8],
+        packed_buf: @mutable [u8],
+        chunk_buf: @mutable [u8],
+        lit_buf: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        console: @mutable |gc|::GameCubeConsole,
+        ppc_cache: @mutable |ppc_cache|::PpcExecutionCache,
+        mem1: @mutable [u8],
+        aram: @mutable [u8],
+        efb: @mutable [u8],
+        efb_color: @mutable [u32],
+        efb_z: @mutable [u32],
+        entry_point: u32,
+        input_path: @[u8],
+        config: @|cli|::CliConfig
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable ipl_stub: [u8; 4096];
+        mutable counters: GcStepCounters = GcStepCounters { cycles: 0u64, dvd_reads: 0u64, dvd_bytes: 0u64 };
+        let frame_cycles: u64 = match config.cycles_per_frame > 0u64 {
+            true -> config.cycles_per_frame,
+            false -> GC_CYCLES_PER_FRAME_BUDGET
+        };
+        let total_budget: u64 = config.frames *% frame_cycles;
+
+        let start_inst: |time|::Instant = |time|::instant_now();
+        blocks? step_gc_budget(
+            has_stream,
+            stream,
+            raw_entries,
+            group_entries,
+            comp_buf,
+            packed_buf,
+            chunk_buf,
+            lit_buf,
+            zstd_state,
+            console,
+            ppc_cache,
+            mem1,
+            aram,
+            efb,
+            efb_color,
+            efb_z,
+            @ipl_stub[..],
+            total_budget,
+            @mutable counters
+        );
+        let elapsed_us: u64 = |report|::duration_to_us(|time|::elapsed_since(start_inst));
+        let session_cycles: u64 = |report|::advance_session_for_frames(|machines|::ConsoleKind::GameCube, |report|::NTSC_FRAME_PS, config.frames);
+
+        // Extract XFB dimensions and physical address in MEM1.
+        let tfbl_phys: u32 = |flipper_vi_ai|::vi_xfb_physical_address(console.io.vi.tfbl);
+        let xfb_phys: u32 = match (console.io.vi.tfbl != 0u32) && ((tfbl_phys as u64) < mem1.length) {
+            true -> tfbl_phys,
+            false -> console.gx.last_xfb_copy_addr
+        };
+        let raw_w: u32 = |flipper_vi_ai|::vi_xfb_width(@console.io.vi);
+        let raw_h: u32 = |flipper_vi_ai|::vi_xfb_height(@console.io.vi);
+        let raw_stride: u32 = |flipper_vi_ai|::vi_xfb_stride_bytes(@console.io.vi);
+        let width: u32 = match (raw_w >= 16u32) && (raw_w <= 720u32) && ((raw_w & 1u32) == 0u32) {
+            true -> raw_w,
+            false -> 640u32
+        };
+        let height: u32 = match (raw_h >= 16u32) && (raw_h <= 576u32) {
+            true -> raw_h,
+            false -> 480u32
+        };
+        let stride: u32 = match (raw_stride >= (width *% 2u32)) && (raw_stride <= 4096u32) {
+            true -> raw_stride,
+            false -> width *% 2u32
+        };
+
+        let rgba_bytes_len: u64 = (width as u64) *% (height as u64) *% 4u64;
+        let rgba_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(rgba_bytes_len);
+        transition rgba_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating GameCube RGBA8 buffer"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? finish_gc(
+                    @$console,
+                    @$ppc_cache,
+                    @mem1[..],
+                    xfb_phys,
+                    width,
+                    height,
+                    stride,
+                    entry_point,
+                    input_path,
+                    config,
+                    @counters,
+                    elapsed_us,
+                    session_cycles,
+                    move storage
+                )
+        }
+    }
+
+    machine finish_gc(
+        console: @|gc|::GameCubeConsole,
+        ppc_cache: @|ppc_cache|::PpcExecutionCache,
+        mem1: @[u8],
+        xfb_phys: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        entry_point: u32,
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        counters: @GcStepCounters,
+        elapsed_us: u64,
+        session_cycles: u64,
+        storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable rgba_buf: |pages|::PageBuffer<u8> = move storage;
+        let rgba_mut: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rgba_buf);
+        mutable unused_pal: |pix|::NesMasterPalette;
+        let dims: |gfx|::FrameDimensions = |gfx|::FrameDimensions { width: width, height: height, row_stride_bytes: stride };
+        let xfb_start: u64 = xfb_phys as u64;
+        let xfb_span: u64 = (height as u64) *% (stride as u64);
+        let has_xfb: bool8 = (xfb_phys != 0u32) && (xfb_start < mem1.length) && (xfb_span <= (mem1.length - xfb_start));
+        let written: u64 = match has_xfb {
+            true -> |gfx|::convert_frame_to_rgba8(|gfx|::PixelFormat::Yuyv422, @mem1[xfb_start..(xfb_start + xfb_span)], dims, @unused_pal, rgba_mut),
+            false -> fill_blank_rgba(rgba_mut, (width as u64) *% (height as u64) *% 4u64)
+        };
+        let frame_hash: u64 = |gfx|::fnv1a_hash_bytes(@rgba_mut[..], written);
+        let ppm_bytes: u64 = blocks? |report|::maybe_write_ppm_capture(@rgba_mut[..], width, height, config);
+        |pages|::release_plain::<u8>(move rgba_buf);
+
+        |console|::Console::write("DOL Boot     : Entry=");
+        |cli|::write_hex_u32(entry_point);
+        |console|::Console::write(" -> PC=");
+        |cli|::write_hex_u32(console.cpu.pc);
+        |console|::Console::write(" | Tier1_Ops=");
+        |cli|::write_dec_u64(ppc_cache.ops_executed);
+        |console|::Console::write(" | Lifts=");
+        |cli|::write_dec_u64(ppc_cache.blocks_lifted);
+        |console|::Console::write(" | Execs=");
+        |cli|::write_dec_u64(ppc_cache.blocks_executed);
+        |console|::Console::write(" | Flushes=");
+        |cli|::write_dec_u64(ppc_cache.cache_flushes);
+        |console|::Console::write(" | SMC=");
+        |cli|::write_dec_u64(ppc_cache.smc_invalidations);
+        |console|::Console::write(" | VI_Frames=");
+        |cli|::write_dec_u64(console.io.vi.frame_count);
+        |console|::Console::write(" | GX_XFB=");
+        |cli|::write_dec_u64(console.gx.xfb_copies_completed);
+        |console|::Console::write_line("");
+
+        match config.diag {
+            true -> print_gc_diag(console, mem1),
+            false -> {}
+        };
+
+        let summary: |report|::RunSummary = |report|::RunSummary {
+            ok: !config.has_capture || (ppm_bytes > 0u64),
+            frames_completed: config.frames,
+            cycles_executed: counters.cycles,
+            session_cycles: session_cycles,
+            state_hash: compute_gc_state_hash(console, mem1),
+            frame_hash: frame_hash,
+            width: width,
+            height: height,
+            elapsed_us: elapsed_us,
+            dvd_reads: counters.dvd_reads,
+            dvd_bytes: counters.dvd_bytes,
+            ppm_written: ppm_bytes > 0u64,
+            ppm_bytes: ppm_bytes
+        };
+        |report|::print_run_report("GameCube", input_path, config, @summary);
+        transition summary.ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    }
+
+    machine read_mem1_be32_diag(
+        mem1: @[u8],
+        vaddr: u32
+    ) -> u32
+        reaches none
+    {
+        let phys: u64 = (vaddr & 0x01FF_FFFFu32) as u64;
+        let ok: bool8 = (mem1.length >= 4u64) && (phys <= (mem1.length - 4u64));
+        transition ok {
+            false -> 0u32,
+            true -> load_word(mem1, phys)
+        }
+
+        machine load_word(
+            mem1: @[u8],
+            phys: u64
+        ) -> u32
+            requires mem1.length >= 4u64 && phys <= mem1.length - 4u64
+            reaches none
+        {
+            ((mem1[phys] as u32) <<% 24u32) | ((mem1[phys + 1u64] as u32) <<% 16u32) | ((mem1[phys + 2u64] as u32) <<% 8u32) | (mem1[phys + 3u64] as u32)
+        }
+    }
+
+    machine print_gc_diag(
+        console: @|gc|::GameCubeConsole,
+        mem1: @[u8]
+    )
+        reaches |proc_auth|::StandardOutput
+    {
+        |console|::Console::write("GC Diag CPU  : LR=");
+        |cli|::write_hex_u32(console.cpu.lr);
+        |console|::Console::write(" CTR=");
+        |cli|::write_hex_u32(console.cpu.ctr);
+        |console|::Console::write(" MSR=");
+        |cli|::write_hex_u32(console.cpu.msr);
+        |console|::Console::write(" CR=");
+        |cli|::write_hex_u32(console.cpu.cr);
+        |console|::Console::write(" SP=");
+        |cli|::write_hex_u32(console.cpu.gpr[1u64]);
+        |console|::Console::write(" r3=");
+        |cli|::write_hex_u32(console.cpu.gpr[3u64]);
+        |console|::Console::write(" r4=");
+        |cli|::write_hex_u32(console.cpu.gpr[4u64]);
+        |console|::Console::write(" r5=");
+        |cli|::write_hex_u32(console.cpu.gpr[5u64]);
+        |console|::Console::write_line("");
+
+        |console|::Console::write("GC Diag IRQ  : PI_Cause=");
+        |cli|::write_hex_u32(console.io.pi.int_cause);
+        |console|::Console::write(" PI_Mask=");
+        |cli|::write_hex_u32(console.io.pi.int_mask);
+        |console|::Console::write(" Ext=");
+        |cli|::write_dec_u64(console.external_irq_count);
+        |console|::Console::write(" VI=");
+        |cli|::write_dec_u64(console.vi_irq_count);
+        |console|::Console::write(" DI=");
+        |cli|::write_dec_u64(console.di_irq_count);
+        |console|::Console::write(" DSP=");
+        |cli|::write_dec_u64(console.dsp_irq_count);
+        |console|::Console::write(" EXI=");
+        |cli|::write_dec_u64(console.exi_irq_count);
+        |console|::Console::write(" SI=");
+        |cli|::write_dec_u64(console.si_irq_count);
+        |console|::Console::write(" PE=");
+        |cli|::write_dec_u64(console.pe_irq_count);
+        |console|::Console::write(" DEC=");
+        |cli|::write_dec_u64(console.dec_irq_count);
+        |console|::Console::write_line("");
+
+        |console|::Console::write("GC Diag HW   : DSP_CSR=");
+        |cli|::write_hex_u32(console.dsp.csr as u32);
+        |console|::Console::write(" DSP_Mail=");
+        |cli|::write_hex_u32(console.dsp.dsp_to_cpu_mail);
+        |console|::Console::write(" CPU_Mail=");
+        |cli|::write_hex_u32(console.dsp.cpu_to_dsp_mail);
+        |console|::Console::write(" DI_CR=");
+        |cli|::write_hex_u32(console.io.di.cr);
+        |console|::Console::write(" DI_SR=");
+        |cli|::write_hex_u32(console.io.di.sr);
+        |console|::Console::write(" VI_TFBL=");
+        |cli|::write_hex_u32(console.io.vi.tfbl);
+        |console|::Console::write(" GX_Ops=");
+        |cli|::write_dec_u64(console.gx.raster_op_count);
+        |console|::Console::write(" Halted=");
+        |cli|::write_dec_u64(
+            match console.cpu.halted {
+                true -> 1u64,
+                false -> 0u64
+            }
+        );
+        |console|::Console::write_line("");
+
+        let pc: u32 = console.cpu.pc;
+        |console|::Console::write("GC Diag Ops  : [-8]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, pc -% 8u32));
+        |console|::Console::write(" [-4]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, pc -% 4u32));
+        |console|::Console::write(" [PC]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, pc));
+        |console|::Console::write(" [+4]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, pc +% 4u32));
+        |console|::Console::write(" [+8]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, pc +% 8u32));
+        |console|::Console::write_line("");
+
+        let lr: u32 = console.cpu.lr;
+        |console|::Console::write("GC Diag LR   : [-20]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, lr -% 20u32));
+        |console|::Console::write(" [-16]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, lr -% 16u32));
+        |console|::Console::write(" [-12]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, lr -% 12u32));
+        |console|::Console::write(" [-8]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, lr -% 8u32));
+        |console|::Console::write(" [-4]=");
+        |cli|::write_hex_u32(read_mem1_be32_diag(mem1, lr -% 4u32));
+        |console|::Console::write_line("");
+
+        |console|::Console::write("GC Diag VI   : DCR=");
+        |cli|::write_hex_u32(console.io.vi.dcr as u32);
+        |console|::Console::write(" VCNT=");
+        |cli|::write_hex_u32(console.io.vi.vcount as u32);
+        |console|::Console::write(" DI0=");
+        |cli|::write_hex_u32(console.io.vi.di[0u64]);
+        |console|::Console::write(" DI1=");
+        |cli|::write_hex_u32(console.io.vi.di[1u64]);
+        |console|::Console::write(" FaultAddr=");
+        |cli|::write_hex_u32(console.last_fault.fault_address);
+        |console|::Console::write(" SRR0=");
+        |cli|::write_hex_u32(console.cpu.srr0);
+        |console|::Console::write(" DAR=");
+        |cli|::write_hex_u32(console.cpu.dar);
+        |console|::Console::write(" DSISR=");
+        |cli|::write_hex_u32(console.cpu.dsisr);
+        |console|::Console::write(" GXBadOp=");
+        |cli|::write_hex_u32(console.gx.last_bad_opcode);
+        |console|::Console::write_line("");
+
+        |console|::Console::write("GC Diag Str  : r3=\"");
+        print_mem1_cstr_diag(mem1, console.cpu.gpr[3u64]);
+        |console|::Console::write("\" r5=\"");
+        print_mem1_cstr_diag(mem1, console.cpu.gpr[5u64]);
+        |console|::Console::write("\" r31=\"");
+        print_mem1_cstr_diag(mem1, console.cpu.gpr[31u64]);
+        |console|::Console::write_line("\"");
+    }
+
+    machine print_mem1_cstr_diag(
+        mem1: @[u8],
+        vaddr: u32
+    )
+        reaches |proc_auth|::StandardOutput
+    {
+        let valid_hi: bool8 = (vaddr >= 0x8000_0000u32) && (vaddr < 0x8180_0000u32);
+        let phys: u64 = (vaddr & 0x01FF_FFFFu32) as u64;
+        transition valid_hi && (phys < mem1.length) {
+            false -> {},
+            true -> print_from_slice(@mem1[phys..mem1.length])
+        }
+
+        machine print_from_slice(
+            tail: @[u8]
+        )
+            reaches |proc_auth|::StandardOutput
+        {
+            let limit: u64 = match tail.length >= 80u64 {
+                true -> 80u64,
+                false -> tail.length
+            };
+            let sub: @[u8] = @tail[0u64..limit];
+            let cstr_len: u64 = find_nul(sub, 0u64);
+            match cstr_len > 0u64 {
+                true -> |cli|::write_printable_slice(@sub[0u64..cstr_len]),
+                false -> {}
+            };
+        }
+
+        machine find_nul(
+            sub: @[u8],
+            offset: u64
+        ) -> u64
+            requires offset <= sub.length
+            ensures result <= sub.length
+            terminates by sub.length - offset
+            reaches none
+        {
+            transition offset < sub.length {
+                false -> offset,
+                true -> check_one(sub, offset)
+            }
+        }
+
+        machine check_one(
+            sub: @[u8],
+            offset: u64
+        ) -> u64
+            requires offset < sub.length
+            ensures result <= sub.length
+            terminates by sub.length - offset
+            reaches none
+        {
+            let ch: u8 = sub[offset];
+            transition (ch == 0u8) || (ch < 0x20u8) || (ch > 0x7Eu8) {
+                true -> offset,
+                false -> find_nul(sub, offset + 1u64)
+            }
+        }
+    }
+
+    machine fill_blank_rgba(
+        rgba_mut: @mutable [u8],
+        byte_count: u64
+    ) -> u64
+        reaches none
+    {
+        let limit: u64 = match byte_count <= rgba_mut.length {
+            true -> byte_count,
+            false -> rgba_mut.length
+        };
+        let max_pixels: u64 = rgba_mut.length / 4u64;
+        let req_pixels: u64 = limit / 4u64;
+        let pixel_count: u64 = match req_pixels <= max_pixels {
+            true -> req_pixels,
+            false -> max_pixels
+        };
+        set_alpha(rgba_mut, 0u64, pixel_count);
+        limit
+
+        machine set_alpha(
+            rgba_mut: @mutable [u8],
+            pixel_index: u64,
+            pixel_count: u64
+        )
+            requires pixel_index <= pixel_count
+            terminates by pixel_count - pixel_index
+            reaches none
+        {
+            transition pixel_index < pixel_count {
+                false -> {},
+                true -> store_alpha(rgba_mut, pixel_index, pixel_count)
+            }
+        }
+
+        machine store_alpha(
+            rgba_mut: @mutable [u8],
+            pixel_index: u64,
+            pixel_count: u64
+        )
+            requires pixel_index < pixel_count
+            terminates by pixel_count - pixel_index
+            reaches none
+        {
+            let alpha_offset: u64 = (pixel_index *% 4u64) +% 3u64;
+            match alpha_offset < rgba_mut.length {
+                true -> {
+                    rgba_mut[alpha_offset] = 0xFFu8;
+                },
+                false -> {}
+            };
+            set_alpha(rgba_mut, pixel_index + 1u64, pixel_count);
+        }
+    }
+}

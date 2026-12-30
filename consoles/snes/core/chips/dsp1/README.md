@@ -1,6 +1,6 @@
 # Cartridge DSP-1
 
-This package models the fixed-point geometry used by DSP-1 cartridges. The console [audio processor](../dsp/README.md) has a separate clock and register space.
+This package models the fixed-point geometry used by DSP-1 cartridges. The console [audio processor](../../dsp/README.md) has a separate clock and register space.
 
 | Module | Responsibility |
 | --- | --- |
@@ -12,8 +12,8 @@ This package models the fixed-point geometry used by DSP-1 cartridges. The conso
 | [vectors.omg](vectors.omg) | Attitude matrices, coordinate transforms, dot products, length and rotation |
 | [camera.omg](camera.omg) | Projection setup, screen and ground transforms and raster coefficients |
 | [tests.omg](tests.omg) | Host transfers, register mirrors, coefficient readback, signed extremes and projection limits |
-| [Reference runner](../../tests/dsp1/main.omg) | Optional numerical comparison on macOS ARM64 |
-| [Trace runner](../../tests/dsp1/trace/main.omg) | Boot a PAL demo or run an NTSC tape and compare each DSP result byte with an external log |
+| [Reference runner](../../../../../tests/snes/dsp1/main.omg) | Optional numerical comparison on macOS ARM64 |
+| [Trace runner](../../../../../tests/snes/dsp1/trace/main.omg) | Boot a PAL demo or run an NTSC tape and compare each DSP result byte with an external log |
 
 ## Board and host interface
 
@@ -31,4 +31,4 @@ A scale represents a signed coefficient times two raised to an exponent. Normali
 
 The fixed-point equations, coefficient values and test reference come from [DSP-1 research](https://www.crazysmart.net.au/dsp/dsp1.html) and the [fixed-point math library](https://www.crazysmart.net.au/dsp/files/dsp1.cpp), copyright 2003–2011 Snes9x DSP Team, The Dumper, Neviksti, Overload and Andreas Naive. The [authors permit use and adaptation with credit](https://www.crazysmart.net.au/dsp/). The numerical comparison uses the original library as a separate test dependency. The players use Omega exclusively for geometry.
 
-The library omits object projection. Its alignment, dot products and depth scaling here follow the [Snes9x description of command $06](https://github.com/snes9xgit/snes9x/blob/master/dsp1.cpp#L690-L757). The camera-plane case uses the reciprocal of zero to saturate projected coordinates. See the [numerical comparison](../../VERIFICATION.md#cartridge-dsp-1) and [in-game trace](../../VERIFICATION.md#dsp-1-port-trace).
+The library omits object projection. Its alignment, dot products and depth scaling here follow the [Snes9x description of command $06](https://github.com/snes9xgit/snes9x/blob/master/dsp1.cpp#L690-L757). The camera-plane case uses the reciprocal of zero to saturate projected coordinates. See the [numerical comparison](../../../../../docs/snes/VERIFICATION.md#cartridge-dsp-1) and [in-game trace](../../../../../docs/snes/VERIFICATION.md#dsp-1-port-trace).

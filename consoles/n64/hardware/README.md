@@ -1,6 +1,6 @@
 # `iris64_fabrica` — Physical Nintendo 64 Hardware Workbench
 
-A pure `reaches none`, manufacture-ready physical hardware twin of a retail Nintendo 64 (`NUS-001` console, 4-layer `NUS-CPU-04` motherboard, 2-layer `NUS-01A-01` Game Pak cartridge, `NUS-005` controllers & accessory paks, `NUS-020`/`NUS-021` Voice Recognition Unit microphone, `NUS-002` PSU, and 12-pin Nintendo Multi-Out AV cable), built directly on [`CathedralOS/Fabrica`](https://github.com/CathedralOS/Fabrica) (`fabrica_pcb`, `fabrica_manufacturing`, `geometry`, `electrical`) and driven strictly by [`iris64_n64`](../n64/console.omg).
+A pure `reaches none`, manufacture-ready physical hardware twin of a retail Nintendo 64 (`NUS-001` console, 4-layer `NUS-CPU-04` motherboard, 2-layer `NUS-01A-01` Game Pak cartridge, `NUS-005` controllers & accessory paks, `NUS-020`/`NUS-021` Voice Recognition Unit microphone, `NUS-002` PSU, and 12-pin Nintendo Multi-Out AV cable), built directly on [`CathedralOS/Fabrica`](https://github.com/CathedralOS/Fabrica) (`fabrica_pcb`, `fabrica_manufacturing`, `geometry`, `electrical`) and driven strictly by [`iris64_n64`](../console.omg).
 
 ## Discoverability Architecture
 
