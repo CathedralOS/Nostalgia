@@ -71,7 +71,7 @@ public data Ps1Spu [copy] {
     last_sync_cycle: u64;
     cycle_accum: u64;
     capture_cursor: u32; // 0x000..0x3FE (2 bytes/sample, wraps every 512 samples = 11.6ms)
-    // XA-ADPCM / CD-Audio decoded stereo FIFO (2048 stereo frames @ 44.1 kHz)
+    // CD-DA stereo FIFO (2048 frames @ 44.1 kHz) + 16,384-frame RAM-backed XA ring cursors
     cd_audio: |adpcm|::CdAudioFifo;
     // Hardware 16-bit LFSR Noise Generator state
     noise_level: i16;
@@ -98,7 +98,6 @@ public machine create_spu(
         last_sync_cycle: 0u64,
         cycle_accum: 0u64,
         capture_cursor: 0u32,
-        cd_audio: |adpcm|::create_cd_audio_fifo(),
         noise_level: 1,
         noise_timer: 0u32,
         prev_voice_out: 0,
@@ -523,6 +522,17 @@ public machine decode_xa_adpcm_sector(
     |adpcm|::decode_xa_adpcm_sector(@mutable spu.cd_audio, disc_image, lba);
 }
 
+public machine decode_xa_adpcm_sector_ring(
+    spu: @mutable Ps1Spu,
+    xa_ring: @mutable [i16],
+    disc_image: @[u8],
+    lba: u32
+)
+    reaches none
+{
+    |adpcm|::decode_xa_adpcm_sector_ring(@mutable spu.cd_audio, xa_ring, disc_image, lba);
+}
+
 public machine decode_cdda_sector(
     spu: @mutable Ps1Spu,
     disc_image: @[u8],
@@ -543,9 +553,24 @@ public machine sync_spu(
 )
     reaches none
 {
+    let empty_xa: [i16; 0] = [];
+    sync_spu_with_xa_ring(spu, target_master_cycle, spu_ram, @empty_xa[..], audio_out, audio_cursor, irqs);
+}
+
+public machine sync_spu_with_xa_ring(
+    spu: @mutable Ps1Spu,
+    target_master_cycle: u64,
+    spu_ram: @mutable [u8],
+    xa_ring: @[i16],
+    audio_out: @mutable [i16],
+    audio_cursor: @mutable u64,
+    irqs: @mutable |interrupts|::Ps1Interrupts
+)
+    reaches none
+{
     transition target_master_cycle > spu.last_sync_cycle {
         false -> {},
-        true -> step_spu(spu, target_master_cycle - spu.last_sync_cycle, target_master_cycle, spu_ram, audio_out, audio_cursor, irqs)
+        true -> step_spu(spu, target_master_cycle - spu.last_sync_cycle, target_master_cycle, spu_ram, xa_ring, audio_out, audio_cursor, irqs)
     }
 
     machine step_spu(
@@ -553,6 +578,7 @@ public machine sync_spu(
         elapsed: u64,
         target_master_cycle: u64,
         spu_ram: @mutable [u8],
+        xa_ring: @[i16],
         audio_out: @mutable [i16],
         audio_cursor: @mutable u64,
         irqs: @mutable |interrupts|::Ps1Interrupts
@@ -564,12 +590,13 @@ public machine sync_spu(
         let sample_count: u64 = total / SPU_CYCLES_PER_SAMPLE;
         spu.cycle_accum = total % SPU_CYCLES_PER_SAMPLE;
         let bounded: u64 = match sample_count > 1024u64 { true -> 1024u64, false -> sample_count };
-        generate_samples(spu, spu_ram, audio_out, audio_cursor, irqs, bounded);
+        generate_samples(spu, spu_ram, xa_ring, audio_out, audio_cursor, irqs, bounded);
     }
 
     machine generate_samples(
         spu: @mutable Ps1Spu,
         spu_ram: @mutable [u8],
+        xa_ring: @[i16],
         audio_out: @mutable [i16],
         audio_cursor: @mutable u64,
         irqs: @mutable |interrupts|::Ps1Interrupts,
@@ -580,13 +607,14 @@ public machine sync_spu(
     {
         transition remaining > 0u64 {
             false -> {},
-            true -> step_one_sample(spu, spu_ram, audio_out, audio_cursor, irqs, remaining)
+            true -> step_one_sample(spu, spu_ram, xa_ring, audio_out, audio_cursor, irqs, remaining)
         }
     }
 
     machine step_one_sample(
         spu: @mutable Ps1Spu,
         spu_ram: @mutable [u8],
+        xa_ring: @[i16],
         audio_out: @mutable [i16],
         audio_cursor: @mutable u64,
         irqs: @mutable |interrupts|::Ps1Interrupts,
@@ -617,9 +645,12 @@ public machine sync_spu(
         // Mix decoded CD-Audio / XA-ADPCM stereo samples when `SPUCNT.bit0` (CD Audio Enable) is set.
         let cd_audio_en: bool8 = (spu.spucnt & 0x0001u16) != 0u16;
         let cd_rev_en: bool8 = (spu.spucnt & 0x0004u16) != 0u16;
-        match enabled && unmuted && cd_audio_en && (spu.cd_audio.cd_audio_count > 0u32) {
-            true -> pop_and_mix_cd(spu, cd_rev_en, @mutable mix_l, @mutable mix_r, @mutable rev_in_l, @mutable rev_in_r),
-            false -> {}
+        match {
+            enabled && unmuted && cd_audio_en && (spu.cd_audio.xa_ring_count > 0u32) && (xa_ring.length >= 32768u64) ->
+                pop_and_mix_xa_ring(spu, xa_ring, cd_rev_en, @mutable mix_l, @mutable mix_r, @mutable rev_in_l, @mutable rev_in_r),
+            enabled && unmuted && cd_audio_en && (spu.cd_audio.cd_audio_count > 0u32) ->
+                pop_and_mix_cd(spu, cd_rev_en, @mutable mix_l, @mutable mix_r, @mutable rev_in_l, @mutable rev_in_r),
+            _ -> {}
         };
         // Run PS1 22.05 kHz hardware reverb DSP when reverb output or SPU RAM writes are active.
         let rev_wr_en: bool8 = (spu.spucnt & 0x0080u16) != 0u16;
@@ -677,7 +708,7 @@ public machine sync_spu(
             },
             false -> {}
         };
-        generate_samples(spu, spu_ram, audio_out, audio_cursor, irqs, remaining - 1u64);
+        generate_samples(spu, spu_ram, xa_ring, audio_out, audio_cursor, irqs, remaining - 1u64);
     }
 
     machine write_capture_buffers(
@@ -730,15 +761,51 @@ public machine sync_spu(
         $audio_cursor = cur + 2u64;
     }
 
+    machine pop_and_mix_xa_ring(
+        spu: @mutable Ps1Spu,
+        xa_ring: @[i16],
+        cd_rev_en: bool8,
+        mix_l: @mutable i32,
+        mix_r: @mutable i32,
+        rev_in_l: @mutable i32,
+        rev_in_r: @mutable i32
+    )
+        requires xa_ring.length >= 32768u64
+        reaches none
+    {
+        let ridx: u64 = (spu.cd_audio.xa_ring_read & |adpcm|::XA_RING_MASK) as u64;
+        let cl_i16: i16 = xa_ring[ridx * 2u64];
+        let cr_i16: i16 = xa_ring[ridx * 2u64 + 1u64];
+        spu.cap_cd_l = cl_i16;
+        spu.cap_cd_r = cr_i16;
+        let cl: i64 = cl_i16 as i64;
+        let cr: i64 = cr_i16 as i64;
+        spu.cd_audio.xa_ring_read = (spu.cd_audio.xa_ring_read +% 1u32) & |adpcm|::XA_RING_MASK;
+        spu.cd_audio.xa_ring_count = spu.cd_audio.xa_ring_count -% 1u32;
+        let cvl: i64 = match spu.cd_vol_left == 0 { true -> 0x4000, false -> spu.cd_vol_left as i64 };
+        let cvr: i64 = match spu.cd_vol_right == 0 { true -> 0x4000, false -> spu.cd_vol_right as i64 };
+        let add_l: i32 = ((cl *% cvl) >> 15) as i32;
+        let add_r: i32 = ((cr *% cvr) >> 15) as i32;
+        $mix_l = $mix_l +% add_l;
+        $mix_r = $mix_r +% add_r;
+        match cd_rev_en {
+            true -> {
+                $rev_in_l = $rev_in_l +% add_l;
+                $rev_in_r = $rev_in_r +% add_r;
+            },
+            false -> {}
+        };
+    }
+
     machine pop_and_mix_cd(spu: @mutable Ps1Spu, cd_rev_en: bool8, mix_l: @mutable i32, mix_r: @mutable i32, rev_in_l: @mutable i32, rev_in_r: @mutable i32) reaches none {
-        let ridx: u64 = (spu.cd_audio.cd_audio_read & 2047u32) as u64;
+        let ridx: u64 = (spu.cd_audio.cd_audio_read & |adpcm|::CD_AUDIO_FIFO_MASK) as u64;
         let cl_i16: i16 = spu.cd_audio.cd_audio_l[ridx];
         let cr_i16: i16 = spu.cd_audio.cd_audio_r[ridx];
         spu.cap_cd_l = cl_i16;
         spu.cap_cd_r = cr_i16;
         let cl: i64 = cl_i16 as i64;
         let cr: i64 = cr_i16 as i64;
-        spu.cd_audio.cd_audio_read = (spu.cd_audio.cd_audio_read +% 1u32) & 2047u32;
+        spu.cd_audio.cd_audio_read = (spu.cd_audio.cd_audio_read +% 1u32) & |adpcm|::CD_AUDIO_FIFO_MASK;
         spu.cd_audio.cd_audio_count = spu.cd_audio.cd_audio_count -% 1u32;
         let cvl: i64 = match spu.cd_vol_left == 0 { true -> 0x4000, false -> spu.cd_vol_left as i64 };
         let cvr: i64 = match spu.cd_vol_right == 0 { true -> 0x4000, false -> spu.cd_vol_right as i64 };
