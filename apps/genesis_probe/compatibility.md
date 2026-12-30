@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,607 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 10 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 14 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,608 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 14 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -707,6 +707,44 @@ a language again. This covers initial configuration. Saving and
 resuming character progress, combat, later areas and sound fidelity
 remain unverified.
 
+## Serial output and unused I/O addresses
+
+[Timed output](../../consoles/genesis/core/SERIAL.md) cleared the three
+faults on writes to an enabled transmitter. Magic Bubble reached the
+instruction limit. Aq Renkan Awa next wrote to `$400001` and Sega Channel
+requested development memory mode at `$A11000`. All 1,650 earlier limit
+reports matched exactly.
+
+The longer controller sweep found an I/O read at `$A100FE` in the retail
+release and both betas of Ballz 3D. Each had already passed the first
+million instructions. With the unused I/O page returning the prefetched
+word, all three played through that point.
+
+Use the [standard comparison](#controller-comparisons) on these four
+images. The input branch changed the fight in Ballz 3D Beta 1 at 1800.
+The other two builds showed the same arena and Magic Bubble still
+showed the fish sequence on both tapes. Use two more comparisons to
+check for ongoing player control. Keep P2 released.
+
+1. For retail Ballz 3D, Beta 2 and Magic Bubble, continue six-field
+   Start pulses every 90 fields through the pulse at 2190. Release
+   until 2300. Compare no further input against holding Right from
+   2300 through 2900 with B when `field % 37 < 6` and C when
+   `field % 43 < 6`. At 2900 the two fighters were in different
+   positions and one was airborne on the input branch. In Magic
+   Bubble the vertical stack shifted to the right wall.
+2. From the movement tape through 2900 (standard movement through
+   1800 for Beta 1), compare 500 released fields against 500 fields
+   holding Left, adding A when `field % 31 < 6` and B when
+   `field % 47 < 6`. Also hold Down in Magic Bubble. The two branches
+   produced different combat positions in all three Ballz 3D builds.
+   Magic Bubble scored 50 on the input branch and zero on the control.
+
+All 24 captures across the three comparisons recorded FM, DAC and PSG
+activity with zero unmapped Z80 accesses. The four 6,000-field anchor
+images and sound counters matched. Audio fidelity, later rounds and
+two-player operation need separate checks.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
@@ -716,8 +754,8 @@ on a different board. Three January NBA Action '95 betas read
 the college pointer table at offset `$2A4` from its base. Trace the
 index and compare revisions before inferring a bus device.
 
-Of 53 files stopping early, seven are firmware and four provisionally
-classified as utilities or peripheral software. The other 42 include
+Of 52 files stopping early, seven are firmware and four provisionally
+classified as utilities or peripheral software. The other 41 include
 14 betas and one prototype. Two oversized images still lack a supported
 layout, FX-Unit Yuki and the Virtual Console Sonic & Knuckles compilation.
 The loader also rejects two World Series Baseball betas pending inspection.
