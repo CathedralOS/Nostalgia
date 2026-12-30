@@ -71,15 +71,24 @@ supplied image. These checks are a heuristic. Automatic platform
 identification and save detection still require the normal header.
 
 The probe and [fleet runner](../../tests/genesis_fleet/README.md)
-also read two [addressed development layouts](../../media/cartridges/genesis_records.omg).
-These start with 24 or 2,056 linear bytes. A record begins with
+also read three [addressed development layouts](../../media/cartridges/genesis_records.omg).
+A record begins with
 `$01`, a little-endian 32-bit address and a little-endian 32-bit
-length, followed by the payload. A single zero ends the file.
+length, followed by the payload.
+
+* Files with 24 or 2,056 linear bytes end in a single zero. Their
+  data ranges must be disjoint.
+* Files with 1,852 linear bytes begin their stream with two adjacent
+  load ranges. They end in `$02` and a little-endian 32-bit entry
+  point matching the reset PC in the linear prefix, optionally
+  followed by one zero byte. Later records overwrite earlier data
+  in file order. This is an assumption for overlapping builds.
+
 The first records at known offsets distinguish these layouts from
 linear ROMs. See the [replays](compatibility.md#addressed-development-images)
 for the observed variants.
 
-The decoder checks record bounds and overlap before placing bytes in
+The decoder checks record bounds before placing bytes in
 the header's declared ROM range. It rejects writes into the prefix,
 empty records, missing reset instructions, truncated or trailing data
 and outputs over 4 MiB. Unwritten locations read as erased ROM

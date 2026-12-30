@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,641 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 5 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Entry records | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,688 | 1,644 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 3 | 3 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 3 | 3 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 4 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 | 0 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 0 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -1212,6 +1212,51 @@ save behavior are unverified. The two-thread fleet matched serial
 execution at 1800 on both images.
 All four 6000-field anchor pictures and sound counters matched.
 
+## Development images with entry points
+
+Two Desert Demolition betas and a Jurassic Park beta begin with
+1,852 linear bytes. The [record stream](README.md) that follows
+loads the rest out of order. Each ends with an entry point of
+`$200`, matching its reset vector. Treating the stream as linear
+ROM sent all three into unrelated bytes after about 66,100 instructions.
+
+| Beta | Data records | Gaps in the declared ROM | Previous stop |
+| --- | ---: | ---: | --- |
+| Desert Demolition, December 6, 1994 | 1,897 | 11 | Read at `$BFFFFF` |
+| Desert Demolition, December 12, 1994, Alt 1 | 1,898 | 12 | Unsupported `$110E` |
+| Jurassic Park – Rampage Edition, June 20, 1994 | 1,171 | 6 | Write at `$9FFFFF` |
+
+The December 6 image rewrites 110 bytes starting at `$5BD0`.
+Applying the writes in order changes 95 bytes relative to keeping
+the first write. Both orders gave identical pictures and probe
+reports on the two 1800-field branches and the 6000-field movement
+branch. The file-order choice remains provisional.
+
+Use NTSC export and a 288,000,000 instruction limit. Press Start
+on P1 for six fields every 90 from 300 through 1020. At 1800
+the December 6 build had reached play, the December 12 build
+showed the title screen and Jurassic Park was paused. For the
+3200-field comparison add Start on 1810–1815 in the latter two.
+From 1900 compare released input with holding Right continuously
+and pressing B whenever `field % 37 < 6`. Keep P2 released.
+
+Both Desert Demolition builds scrolled through the level. The
+crate counters showed 14 and 15 respectively against zero on
+both controls. Jurassic Park showed the player at different
+positions in the trees. At 6000 the movement branch had reached a
+different part of the canopy and lost a life relative to the control.
+
+For the 1800-field movement runs start holding Right and pulsing B
+at 1350. Each original ZIP matched an independently assembled linear
+image on that movement tape. The two-thread fleet matched serial
+execution on the released branch for all three. Across 21 captures
+including the linear and overlap comparisons, all reported FM and
+DAC activity, zero active PSG samples and zero unmapped Z80 accesses.
+Audio fidelity and later levels remain unverified.
+
+All three reached one million instructions. All 1,700 other reports
+and the four 6000-field anchor pictures and audio counters matched.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
@@ -1223,6 +1268,6 @@ The Beavis and Butt-Head beta scans 2,097,152 words starting at
 `$400000` before faulting at `$800000`, still at PC `$1E4EE`.
 The retail release completes the same replay.
 
-Of 18 files stopping early, one is firmware and four are provisionally
-classified as utilities or peripheral software. The other 13 include
-seven betas. All images loaded, including duplicates and firmware.
+Of 15 files stopping early, one is firmware and four are provisionally
+classified as utilities or peripheral software. The other ten include
+four betas. All images loaded, including duplicates and firmware.
