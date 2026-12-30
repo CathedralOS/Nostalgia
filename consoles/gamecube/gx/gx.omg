@@ -138,9 +138,16 @@ public data FlipperGx [copy] {
     draw_prim_vertices: [|gx_rasterizer|::GxVertex; 4];
     draw_prim_vertex_count: u32;
     draw_strip_flip: bool8;
+    // Only hosts that drain to a live EFB between CPU quanta may yield
+    // mid-list. CPU-only callers keep synchronous command completion.
+    stream_display_lists: bool8;
     pending_dl_valid: bool8;
     pending_dl_addr: u32;
     pending_dl_size: u32;
+    // A CALL_DL can fill the raster queue in the middle of a single FIFO burst.
+    // The rest of that burst must follow the list, even across a snapshot.
+    deferred_fifo: [u8; 32];
+    deferred_count: u64;
     display_lists_executed: u64;
     raster_ops: [GxQueuedOp; 256];
     raster_op_count: u64;
@@ -235,6 +242,7 @@ public machine gx_clear_desync(
     gx.draw_vertices_remaining = 0u32;
     gx.draw_bytes_remaining = 0u32;
     gx.pending_dl_valid = false;
+    gx.deferred_count = 0u64;
     gx.fifo_desync_detected = false;
     gx.desync_fault_pending = false;
 }
@@ -403,6 +411,23 @@ machine acquire_tev_pipe_slot(
 }
 
 machine enqueue_triangle_op(
+    gx: @mutable FlipperGx,
+    vertex_a: |gx_rasterizer|::GxVertex,
+    vertex_b: |gx_rasterizer|::GxVertex,
+    vertex_c: |gx_rasterizer|::GxVertex,
+    clip_space: bool8
+)
+    reaches none
+{
+    let genmode: u32 = gx.bp.regs[|gx_rasterizer|::BP_REG_GENMODE as u64];
+    let culled: bool8 = |gx_raster_pipeline|::cull_triangle(genmode, vertex_a, vertex_b, vertex_c, clip_space);
+    transition culled {
+        true -> {},
+        false -> queue_visible_triangle(gx, vertex_a, vertex_b, vertex_c, clip_space)
+    }
+}
+
+machine queue_visible_triangle(
     gx: @mutable FlipperGx,
     vertex_a: |gx_rasterizer|::GxVertex,
     vertex_b: |gx_rasterizer|::GxVertex,
@@ -1142,7 +1167,8 @@ machine gx_ingest_byte_inner(
 machine execute_pending_display_list(
     gx: @mutable FlipperGx,
     io: @mutable |flipper_io|::FlipperIo,
-    mem1: @[u8]
+    mem1: @[u8],
+    first_chunk: bool8
 ) -> u32
     reaches none
 {
@@ -1154,7 +1180,7 @@ machine execute_pending_display_list(
         false -> GX_MAX_DISPLAY_LIST_BYTES
     };
     let in_bounds: bool8 = (clamped_size > 0u64) && (clamped_size <= mem1.length) && (dl_addr <= mem1.length - clamped_size);
-    gx.display_lists_executed = gx.display_lists_executed +% match in_bounds {
+    gx.display_lists_executed = gx.display_lists_executed +% match in_bounds && first_chunk {
         true -> 1u64,
         false -> 0u64
     };
@@ -1175,7 +1201,18 @@ machine execute_pending_display_list(
         terminates by remaining
         reaches none
     {
-        transition remaining == 0u64 {
+        // One vertex can complete a quad and enqueue both triangles. Drain
+        // before that byte, or before reusing a live TEV snapshot slot.
+        let full: bool8 = gx.stream_display_lists && ((gx.raster_op_count >= GX_RASTER_QUEUE_CAPACITY - 1u64) || (gx.tev_pipe_count >= 16u8));
+        match full && (remaining > 0u64) {
+            true -> {
+                gx.pending_dl_valid = true;
+                gx.pending_dl_addr = (pos & 0xFFFF_FFFFu64) as u32;
+                gx.pending_dl_size = (remaining & 0xFFFF_FFFFu64) as u32;
+            },
+            false -> {}
+        };
+        transition (remaining == 0u64) || full {
             true -> completed,
             false -> step_dl_byte(gx, io, mem1, pos, remaining, completed)
         }
@@ -1210,10 +1247,45 @@ public machine gx_ingest_byte_with_mem1(
 ) -> GxIngestResult
     reaches none
 {
-    let res: GxIngestResult = gx_ingest_byte_inner(gx, io, mem1, byte_value, true);
-    transition gx.pending_dl_valid && (!res.desynced) {
-        false -> res,
-        true -> run_and_merge(gx, io, mem1, res)
+    transition gx.pending_dl_valid {
+        true -> defer_byte(gx, io, byte_value),
+        false -> ingest_now(gx, io, mem1, byte_value)
+    }
+
+    machine defer_byte(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        byte_value: u8
+    ) -> GxIngestResult
+        reaches none
+    {
+        let index: u64 = gx.deferred_count;
+        match index < 32u64 {
+            true -> {
+                gx.deferred_fifo[index] = byte_value;
+                gx.deferred_count = index + 1u64;
+            },
+            false -> {}
+        };
+        transition index < 32u64 {
+            true -> ok_gx_ingest(0u32),
+            false -> flag_fifo_desync(gx, io, byte_value as u32)
+        }
+    }
+
+    machine ingest_now(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8],
+        byte_value: u8
+    ) -> GxIngestResult
+        reaches none
+    {
+        let res: GxIngestResult = gx_ingest_byte_inner(gx, io, mem1, byte_value, true);
+        transition gx.pending_dl_valid && (!res.desynced) {
+            false -> res,
+            true -> run_and_merge(gx, io, mem1, res)
+        }
     }
 
     machine run_and_merge(
@@ -1224,13 +1296,52 @@ public machine gx_ingest_byte_with_mem1(
     ) -> GxIngestResult
         reaches none
     {
-        let dl_cmds: u32 = execute_pending_display_list(gx, io, mem1);
+        let dl_cmds: u32 = execute_pending_display_list(gx, io, mem1, true);
         GxIngestResult {
             fault_kind: base_res.fault_kind,
             domain: base_res.domain,
             commands_completed: base_res.commands_completed +% dl_cmds,
             desynced: gx.fifo_desync_detected
         }
+    }
+}
+
+// Called after the raster queue has been drained. A later CALL_DL in the
+// same burst may itself suspend, in which case its suffix is deferred again.
+public machine resume_display_list(
+    gx: @mutable FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8]
+)
+    reaches none
+{
+    match gx.pending_dl_valid && !gx.fifo_desync_detected {
+        true -> {
+            _ = execute_pending_display_list(gx, io, mem1, false);
+        },
+        false -> {}
+    };
+    transition !gx.pending_dl_valid && !gx.fifo_desync_detected && (gx.deferred_count > 0u64) {
+        true -> replay(gx, io, mem1),
+        false -> {}
+    }
+
+    machine replay(
+        gx: @mutable FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @[u8]
+    )
+        reaches none
+    {
+        let tail: [u8; 32] = gx.deferred_fifo;
+        let count: u64 = gx.deferred_count;
+        gx.deferred_count = 0u64;
+        match count <= tail.length {
+            true -> {
+                _ = gx_ingest_slice_with_mem1(gx, io, mem1, @tail[0u64..count], 0u64, 0u32);
+            },
+            false -> {}
+        };
     }
 }
 

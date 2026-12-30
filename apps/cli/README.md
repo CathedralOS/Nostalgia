@@ -21,6 +21,21 @@ nostalgia help
 - `runner.omg` — Unified 5-console headless boot & frame execution over `runtime/sessions::Session` + `UniverseTime`, raw/RVZ optical disc streaming, RGBA8 conversion (`host/graphics`), and binary PPM P6 capture (`host/graphics/ppm.omg`).
 - `tas_runner.omg` — Deterministic `NTAS0002` (`.ntas` v2) movie parser, validator, and `UniverseTime` replayer.
 
+## Checking GameCube retail input
+
+The [GameCube runner](runners/gamecube/execution.omg) connects a neutral standard controller to port 1 at boot. Compare two runs of the same local disc with the same cycle budget.
+
+```text
+nostalgia_cli run "melee-usa-1.02.iso" --console gc --frames 1 --cycles 90000000 --diag --capture neutral.ppm
+nostalgia_cli run "melee-usa-1.02.iso" --console gc --frames 1 --cycles 90000000 --mash 50 --diag --capture menu.ppm
+```
+
+`--cycles` sets the CPU budget per requested frame. A positive `--mash N` starts at VI rollover N and repeats Start, release, A, release for 12 rollovers each. Omitting the option or passing zero leaves the pad neutral.
+
+Compare the captured images and frame hashes. Check `VI_Frames`, `GX_XFB`, `GX_Dropped` and the guest stack if the picture stops changing. A halt or incomplete budget returns a nonzero exit code and still allows a diagnostic capture. A guest spinning in its own error handler can consume the entire budget successfully.
+
+For Melee (GALE01, revision 2), the neutral run stays at the missing memory card prompt. The second run should reach the menu. Increase the second budget to 156000000 to check Classic character selection. Selecting a fighter requires analog stick input in the [GameCube workbench](../workbench/dol001/gc_emu.omg).
+
 ## Following a Wii run
 
 [runner.omg](runner.omg) calls [wii_runner.omg](wii_runner.omg). RVZ and WIA follow the disc path below. Other inputs, including standalone DOL files, currently use the built-in fallback program.
