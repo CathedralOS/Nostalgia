@@ -13,7 +13,17 @@ build/genesis/omega-program --frame 2 game.md build/frame-2.ppm 50000
 build/genesis/omega-program --frame 900 game.zip build/start.ppm --tape build/start.pad
 build/genesis/omega-program --frame 3 game.md build/release.ppm 100000 --tape build/start.pad
 build/genesis/omega-program --audio 900 game.zip build/start.wav --tape build/start.pad
+build/genesis/omega-program --pal --batch 1000000 game.md second.zip
+build/genesis/omega-program --pal --frame 1800 game.zip build/pal.ppm 96000000 --tape build/start.pad
+build/genesis/omega-program --japan --frame 900 game.zip build/domestic.ppm
 ~~~
+
+Region selection comes first and applies to the whole invocation.
+The default is export NTSC. Use `--pal` for export PAL or `--japan`
+for domestic NTSC. Each selects the board clock, video timing and
+version register pins at power. Region selection is explicit because
+cartridge headers can disagree with the program. Record the setting
+with each replay and watch for region warnings that run to the limit.
 
 Batch mode takes an explicit instruction limit followed by one or more paths.
 It processes them sequentially in one process. Every cartridge gets a fresh
@@ -24,7 +34,7 @@ the scan continues. Exit 0 means the batch finished, even if some files
 failed. An invalid invocation or unreadable argument exits 2. Split large
 lists to fit the host command line.
 
-The [probe](main.omg) runs the export NTSC board with no expansion, both controllers released by default and a cartridge mapped from address zero. For a single report the optional decimal instruction limit is 1 to 10,000,000. The default is 100,000. The report gives the reset vector, retired instruction count, CPU-derived master ticks, stop PC, opcode, access address and reason. Reaching the budget can indicate an idle loop.
+The [probe](main.omg) runs the board with no expansion, both controllers released by default and a cartridge mapped from address zero. For a single report the optional decimal instruction limit is 1 to 10,000,000. The default is 100,000. The report gives the reset vector, retired instruction count, CPU-derived master ticks, stop PC, opcode, access address and reason. Reaching the budget can indicate an idle loop.
 
 Input files are limited to 16 MiB. Linear images must fit the 4 MiB cartridge window. [Sega banked images](../../consoles/genesis/core/SRAM.md#rom-pages) can contain up to 8 MiB. ZIP32 uses the [shared reader](../../media/cartridges/zip_reader.omg) and verifies the member CRC. Existing cartridge suffixes have priority. If no such member exists, a single .md, .gen or .bin member of at least 512 bytes is eligible. Selection alone does not establish a valid cartridge. Interleaved SMD, custom mappers and add-on systems remain unsupported. Firmware may execute without its required hardware.
 
@@ -47,7 +57,8 @@ Count fields from 1 through 6,000 after reset. Frame mode allows 1 through
 96,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
 driver](frame.omg) advances one native [raster](../../consoles/genesis/raster.omg)
 at a time. Earlier fields advance with no row buffer. The target must wrap
-and supply 224 visible NTSC rows at a uniform width of 256 (H32) or 320 (H40).
+and supply 224 visible rows (or 240 in PAL 30-row mode) at a uniform
+width of 256 (H32) or 320 (H40).
 Blank rows retain the sampled backdrop. The board samples by scanline and
 a complete field can be entirely blank. Inspect captures alongside CPU
 reports before drawing conclusions about progress.
@@ -70,7 +81,9 @@ can leave a partial new file.
 Use `--audio <field> <image> <new.wav> [instructions] [--tape <file>]`
 with the same limits as frame mode. The [WAV writer](wave.omg) records
 from power through the requested field as 16-bit stereo PCM at 53,267 Hz
-(rounded NTSC master clock divided by 1,008). Drawing is skipped. The
+for NTSC or 52,781 Hz for PAL. The [board](../../consoles/genesis/console.omg)
+rounds the master clock divided by 1,008 to the nearest Hz for the WAV
+header. Drawing is skipped. The
 output path must be new. A CPU stop or exhausted budget creates no file.
 An output failure returns 9 and can leave a partial new file.
 
@@ -86,7 +99,7 @@ from that source before final mixing. The sources can overlap.
 ## Replay two controllers
 
 Pass `--tape` followed by a local file path in frame or audio mode. The [reader](tape.omg)
-loads a headerless binary file containing two bytes per NTSC field, P1 then
+loads a headerless binary file containing two bytes per field, P1 then
 P2. Pair one applies after power-on, before the first CPU instruction. Each
 following pair takes effect at the start of the next raster call, including
 fields skipped for drawing. All polls within the same field see the same
