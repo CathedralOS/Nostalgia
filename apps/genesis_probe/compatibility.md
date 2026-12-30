@@ -18,16 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,609 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 17 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,617 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -752,7 +753,34 @@ change produced 40 complete pictures with FM activity and zero unmapped
 Z80 accesses. The first seven pairs matched and the other 13 differed.
 The April 13 beta showed the title, the May 17 beta changed the game
 type, and the retail release changed the home team from Florida State
-to Georgia. On-field control still needs verification.
+to Georgia.
+
+### Assigning a player in College Football
+
+Leaving both players in the tunnel produced identical first-down
+pictures with and without late directional input in the April 13,
+May 17 and retail builds. For a controlled kickoff, use the standard
+Start sequence through 1025, export NTSC, P2 released and a limit of
+288,000,000 instructions. Release unlisted inputs.
+
+1. At fields 1150–1299 and 1800–2489 press Start when
+   `field % 150 < 6` and C when `field % 150` is 70–75.
+2. Between those intervals, hold Right at 1560–1649. At 1730 the
+   yellow P1 ring should be on the home side in the retail release.
+3. Press B at 2510–2515, then whenever `field % 70 < 6` from 2700.
+   Keep these presses in both runs. Add Left from 3050 in one run.
+
+| Build | Field 3660 |
+| --- | --- |
+| April 13–May 11, seven builds | Both branches showed the title. |
+| May 17–June 7, seven builds | Both showed the options screen. |
+| June 8 and 14 | Both showed the kickoff formation. |
+| June 15 | Nine-yard run versus a player near the sideline. |
+| June 18 and 20 | Fourteen-yard return versus a player near the sideline. |
+| Retail | Fifteen-yard return versus a short return at the left sideline. |
+
+The last four pairs provide evidence of on-field input. Later downs,
+earlier builds and P2 still need separate routes.
 
 ## Super Fighter cartridge replays
 
@@ -820,6 +848,51 @@ Sonic Crackers counted 15,872 such reads and 320 other misses starting
 at `$7F00`. Combat Cars counted 270 such reads and two rejected FM
 writes, the first writing `$20` to test register `$2C`.
 
+## MC68000 line A and line F replays
+
+[Silicon's exception handling](https://github.com/CathedralOS/Silicon/pull/155)
+changed 11 first stops. All 1,653 earlier instruction limit reports
+matched. Eight more files reached the limit. Three use a line F
+handler and showed visible progress. The other five still produced
+black pictures with no active sound samples on both standard branches
+at 1800. These are QuackShot Rev A and the Sonic Classic Collection
+versions of Sonic & Knuckles and Sonic 1, 2 and 3.
+
+Both Triple Play games now enter the line F handler for `$FFFF`
+and execute STOP with interrupts masked, leaving PC at `$1CC2`.
+Both branches were black and silent at 1800. The January 18 World
+Series Baseball '95 beta now stops at `$102` on `$4741` after
+fetching a zero vector. Check the image layout and execution leading
+to each exception before treating further execution as progress.
+
+For the three games below, use export NTSC, P2 released, the
+[standard Start presses](#controller-comparisons) through 1025 and a
+limit of 288,000,000 instructions. Release unlisted buttons.
+
+* **Heavy Nova** was paused at 1800. Add Start on fields 1170–1175
+  in both branches. Compare release with the standard Right and B
+  inputs from 1350. The movement run scrolled past the first wall to
+  a floor hazard by 1900. At 3600 its energy bar was empty while
+  the stationary player still had energy.
+* **Warrior of Rome II** reached game selection. Use Down and Right
+  at 1810–1839, Down alone at 1840–1845, B at 1960–1965 and A at
+  2120–2125. At 3800 compare release with Right at 3300–3399.
+  The red map cursor moved from a building to the right edge.
+  Issuing orders and completing a battle remain unverified.
+* **Tecmo Cup Football Game prototype** reached the tournament.
+  Press C when `field % 67 < 6` at 1850–2699 and 3450–4299.
+  Press Down for six fields at 3200 and 3280. Kick Off was selected
+  at 3400. At 5100 compare release with the standard Right and B
+  inputs starting at 4400. The latter opened the Shot command.
+  Continue that branch with P1 released through 5199. From 5200,
+  compare release with Up plus A when `field % 71 < 6` (hold Up
+  continuously). At 5900 the second run had selected Dribble.
+  The clock still showed 30:00 on both branches.
+
+All three had FM, DAC and PSG activity at 3600 with zero unmapped
+Z80 accesses. Sound fidelity and sustained play remain open. The
+four 6000-field anchors retained their pictures and sound counters.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
@@ -831,9 +904,9 @@ Three January NBA Action '95 betas read
 the college pointer table at offset `$2A4` from its base. Trace the
 index and compare revisions before inferring a bus device.
 
-Of 50 files stopping early, seven are firmware and four provisionally
-classified as utilities or peripheral software. The other 39 include
-14 betas and one prototype. Two oversized images still lack a supported
+Of 42 files stopping early, seven are firmware and four provisionally
+classified as utilities or peripheral software. The other 31 include
+14 betas. Two oversized images still lack a supported
 layout, FX-Unit Yuki and the Virtual Console Sonic & Knuckles compilation.
 The loader also rejects two World Series Baseball betas pending inspection.
 BERZERK.ZIP contains an interleaved SMD image.
