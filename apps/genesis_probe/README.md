@@ -105,7 +105,7 @@ Count fields from 1 through 18,000 after reset. Frame mode allows 1 through
 288,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
 driver](frame.omg) advances one native [raster](../../consoles/genesis/raster.omg)
 at a time. Earlier fields advance with no row buffer. The target must wrap
-and supply 224 visible rows (or 240 in PAL 30-row mode) at a uniform
+and supply 224 visible rows (or 240 in 30-row mode) at a uniform
 width of 256 (H32) or 320 (H40).
 Blank rows retain the sampled backdrop. The board samples by scanline and
 a complete field can be entirely blank. Inspect captures alongside CPU
