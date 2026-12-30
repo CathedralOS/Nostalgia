@@ -17,7 +17,7 @@ let status: |planes|::Status = |planes|::scanline(@g.memory.vdp, g.memory.io.pal
 | `Ready` | The visible width is 256 pixels in H32 or 320 in H40. |
 | `Blank` | Display disabled in a supported configuration. Every active pixel contains the backdrop. |
 | `Outside` | The requested row lies outside the visible height of 224 lines or 240 in PAL 30-row mode. |
-| `Unsupported` | The registers select a different video mode, interlace or an invalid plane size. |
+| `Unsupported` | The registers select a different video mode, an unsupported interlace setting or an invalid plane size. |
 
 Use `row.pixels[0..row.width]` for the visible results. Unused entries are
 cleared on every call. Outside and unsupported rows have width zero.
