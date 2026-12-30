@@ -5,6 +5,7 @@ use {nostalgia_runtime_topology}/events.omg;
 use {nostalgia_runtime_topology}/wires.omg;
 use {silicon_memory}/page_store.omg;
 use checkpoint.omg;
+use delta_rewind.omg;
 use ntas.omg;
 use rewind.omg;
 use timeline.omg;
@@ -318,4 +319,117 @@ machine test_rewind_ring_lookup_and_truncation()
     let kept: u64 = |rewind|::truncate_rewind_after(@mutable ring, |universe_time|::universe_time_from_seconds(2u64));
     assert_true(kept == 2u64);
     assert_true(ring.count == 2u64);
+}
+
+data DeltaCodecBuf {
+    base_state: [u8; 4096];
+    live_state: [u8; 4096];
+    rebuilt_state: [u8; 4096];
+    delta_bytes: [u8; 4096];
+    base_arena: [u8; 8192];
+    delta_arena: [u8; 4096];
+}
+
+machine test_xor_rle_delta_codec_and_ring_roundtrip()
+    satisfies RuntimeTimelineTests::run
+{
+    mutable buf: DeltaCodecBuf = DeltaCodecBuf { .. };
+    // Populate deterministic base state and sparse mutations across 4 KiB.
+    buf.base_state[0] = 0x11u8;
+    buf.base_state[512] = 0x22u8;
+    buf.base_state[4095] = 0x33u8;
+    buf.live_state[0] = 0x11u8;
+    buf.live_state[512] = 0x22u8;
+    buf.live_state[4095] = 0x33u8;
+
+    // Mutate only 3 bytes in a 4096-byte blob -> must compress to < 32 bytes!
+    buf.live_state[17] = 0xAAu8;
+    buf.live_state[18] = 0xBBu8;
+    buf.live_state[3500] = 0xCCu8;
+
+    let enc: |delta_rewind|::DeltaEncodeResult = |delta_rewind|::encode_xor_rle_delta(
+        @buf.live_state[..],
+        @buf.base_state[..],
+        @mutable buf.delta_bytes[..]
+    );
+    let delta_len_raw: u64 = match enc {
+        |delta_rewind|::DeltaEncodeResult::Ok { bytes_written } -> bytes_written,
+        _ -> 0u64
+    };
+    let delta_len: u64 = expect_bounded_len(delta_len_raw, 1u64, 32u64);
+
+    assert_true(|delta_rewind|::decode_xor_rle_delta(
+        @buf.base_state[..],
+        @buf.delta_bytes[0u64..delta_len],
+        @mutable buf.rebuilt_state[..]
+    ));
+    assert_true(buf.rebuilt_state[0] == 0x11u8);
+    assert_true(buf.rebuilt_state[17] == 0xAAu8);
+    assert_true(buf.rebuilt_state[18] == 0xBBu8);
+    assert_true(buf.rebuilt_state[512] == 0x22u8);
+    assert_true(buf.rebuilt_state[3500] == 0xCCu8);
+    assert_true(buf.rebuilt_state[4095] == 0x33u8);
+
+    // Exercise rolling multi-frame DeltaRewindRing record + backward/forward scrub.
+    mutable ring: |delta_rewind|::DeltaRewindRing = |delta_rewind|::create_delta_rewind_ring(2u8, 4u64);
+    assert_true(|delta_rewind|::delta_ring_record_blob(@mutable ring, @mutable buf.base_arena[..], 4096u64, @mutable buf.delta_arena[..], 2048u64, @buf.base_state[..], 0u64, 0u64, 0x100u64));
+    assert_true(|delta_rewind|::delta_ring_record_blob(@mutable ring, @mutable buf.base_arena[..], 4096u64, @mutable buf.delta_arena[..], 2048u64, @buf.live_state[..], 1u64, 16_666_667u64, 0x200u64));
+    buf.live_state[2000] = 0x77u8;
+    assert_true(|delta_rewind|::delta_ring_record_blob(@mutable ring, @mutable buf.base_arena[..], 4096u64, @mutable buf.delta_arena[..], 2048u64, @buf.live_state[..], 2u64, 33_333_333u64, 0x300u64));
+
+    // Confirm >95% memory compression on delta frames!
+    assert_true(ring.count == 3u32);
+    assert_true(ring.total_delta_bytes_written < 128u64);
+
+    // Scrub backward to frame 1 and verify byte-exact reconstruction (byte 2000 == 0, byte 3500 == 0xCC).
+    let restored1: u64 = |delta_rewind|::delta_ring_restore_blob(@mutable ring, @buf.base_arena[..], 4096u64, @buf.delta_arena[..], 1u32, @mutable buf.rebuilt_state[..]);
+    assert_true(restored1 == 4096u64);
+    assert_true(buf.rebuilt_state[17] == 0xAAu8);
+    assert_true(buf.rebuilt_state[2000] == 0u8);
+    assert_true(buf.rebuilt_state[3500] == 0xCCu8);
+
+    // Scrub forward to frame 2 and verify byte 2000 == 0x77.
+    let restored2: u64 = |delta_rewind|::delta_ring_restore_blob(@mutable ring, @buf.base_arena[..], 4096u64, @buf.delta_arena[..], 2u32, @mutable buf.rebuilt_state[..]);
+    assert_true(restored2 == 4096u64);
+    assert_true(buf.rebuilt_state[2000] == 0x77u8);
+
+    // Also verify in-place XOR-RLE delta application on base_state.
+    assert_true(|delta_rewind|::apply_xor_rle_delta_in_place(@mutable buf.base_state[..], @buf.delta_bytes[0u64..delta_len]));
+    assert_true(buf.base_state[17] == 0xAAu8);
+    assert_true(buf.base_state[18] == 0xBBu8);
+    assert_true(buf.base_state[3500] == 0xCCu8);
+    assert_true(|timeline|::delta_rewind_entry_count(@ring) == 3u32);
+}
+
+data Chunk4kScratch {
+    kf_u32: [u32; 1024];
+    cur_u32: [u32; 1024];
+    kf_u16: [u16; 2048];
+    cur_u16: [u16; 2048];
+    kf_u8: [u8; 4096];
+    cur_u8: [u8; 4096];
+    pool: [u32; 1024];
+}
+
+machine test_xor_chunk_4k_kernels()
+    satisfies RuntimeTimelineTests::run
+{
+    mutable ch: Chunk4kScratch = Chunk4kScratch { .. };
+    ch.kf_u32[5] = 0x1122_3344u32;
+    ch.cur_u32[5] = 0xDEAD_BEEFu32;
+    assert_true(|delta_rewind|::xor_diff_chunk_u32(@ch.cur_u32[..], @ch.kf_u32[..], @mutable ch.pool[..]));
+    |delta_rewind|::xor_apply_chunk_u32(@mutable ch.kf_u32[..], @ch.pool[..]);
+    assert_true(ch.kf_u32[5] == 0xDEAD_BEEFu32);
+
+    ch.kf_u16[19] = 0x1234u16;
+    ch.cur_u16[19] = 0xABCDu16;
+    assert_true(|delta_rewind|::xor_diff_chunk_u16(@ch.cur_u16[..], @ch.kf_u16[..], @mutable ch.pool[..]));
+    |delta_rewind|::xor_apply_chunk_u16(@mutable ch.kf_u16[..], @ch.pool[..]);
+    assert_true(ch.kf_u16[19] == 0xABCDu16);
+
+    ch.kf_u8[777] = 0x3Au8;
+    ch.cur_u8[777] = 0xF5u8;
+    assert_true(|delta_rewind|::xor_diff_chunk_u8(@ch.cur_u8[..], @ch.kf_u8[..], @mutable ch.pool[..]));
+    |delta_rewind|::xor_apply_chunk_u8(@mutable ch.kf_u8[..], @ch.pool[..]);
+    assert_true(ch.kf_u8[777] == 0xF5u8);
 }
