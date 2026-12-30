@@ -1,0 +1,53 @@
+"""Check real file I/O and precise stops with a built xbox360_probe."""
+
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from xex import HEADER_SIZE, IMAGE_BASE, ENTRY_OFFSET, pack_guest, stack_guest
+
+
+def verify(probe: Path, directory: Path) -> None:
+    guest = directory / "launch.xex"
+
+    def expect(image: bytes, code: int, fragment: str) -> None:
+        guest.write_bytes(image)
+        result = subprocess.run([probe, guest], capture_output=True, text=True, timeout=20)
+        message = result.stdout + result.stderr
+        if result.returncode != code or fragment not in message:
+            raise AssertionError((code, fragment, result.returncode, message))
+
+    for basic in [False, True]:
+        image = pack_guest(stack_guest(), basic=basic)
+        expect(image, 0, f"sc retired 7 PC {IMAGE_BASE + ENTRY_OFFSET + 28}")
+        expect(image, 0, "r3 42")
+        expect(image[:-1], 8, "unsupported XEX")
+        for offset, value in [(0x34, 7), (0x210, 0), (HEADER_SIZE + 60, 0xFFFFFFFF),
+                              (HEADER_SIZE + 0x98 + 224 + 36, 0)]:
+            invalid = bytearray(image)
+            struct.pack_into(">I", invalid, offset, value)
+            expect(invalid, 8, "unsupported XEX")
+        encrypted = bytearray(image)
+        encrypted[0x65] = 1
+        expect(encrypted, 6, "Encrypted")
+    # A valid import record references a word in the mapped image.
+    linked = bytearray(pack_guest(stack_guest()))
+    struct.pack_into(">I", linked, 20, 6)
+    struct.pack_into(">II", linked, 64, 0x103FF, 0x400)
+    struct.pack_into(">III8s", linked, 0x400, 64, 8, 1, b"xam.xex")
+    struct.pack_into(">I", linked, 0x414, 44)
+    struct.pack_into(">HHI", linked, 0x438, 0, 1, IMAGE_BASE + ENTRY_OFFSET)
+    expect(linked, 7, "imports")
+    linked[0x43F] = 1
+    expect(linked, 8, "unsupported XEX")
+    expect(pack_guest(bytes.fromhex("80600000")), 12, "access fault retired 0")
+    expect(pack_guest(bytes(4)), 11, "unsupported retired 0")
+    expect(pack_guest(bytes.fromhex("48000000")), 10, "budget retired 100000")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temporary:
+        verify(Path(sys.argv[1]).resolve(), Path(temporary))
+    print("XEX launch checks passed")

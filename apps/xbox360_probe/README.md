@@ -33,8 +33,24 @@ This program adds 1 and 2 with scalar floating point and computes
 vector result with the scalar result. Expect 15 retired instructions,
 PC 60 and r3 equal to zero at sc.
 
-A supplied file is a flat big-endian PPC64 program of 4 bytes through
-16 MiB. The probe places it at address zero and starts thread 0 there.
+## Plaintext homebrew
+
+Build a synthetic XEX and check the complete file path with Python 3.10+.
+
+```powershell
+python tools/xbox360/xex.py build/xbox360/stack.xex
+./build/xbox360/omega-program.exe build/xbox360/stack.xex
+python -B tools/xbox360/test_launch.py build/xbox360/omega-program.exe
+```
+
+The [builder](../../tools/xbox360/xex.py) wraps a small stack and VMX128 test.
+Expect seven retired instructions and r3 equal to 42. Use `--raw` for a fully
+stored image or `--program` for your own PPC guest linked at 0x82001000.
+This produces an unsigned test container for this emulator.
+
+Input files are limited to 16 MiB. A file beginning with XEX2 uses the
+[virtual window](../../consoles/xbox360/README.md). All other inputs are
+flat big-endian PPC64 programs of at least four bytes. For flat programs the probe places the guest at address zero and starts thread 0 there.
 RAM outside the image and all registers start at zero. There is no stack
 setup or guest access to host services. The instruction budget is 100,000.
 The report prints decimal PC, instruction word, access address and r3.
@@ -43,6 +59,9 @@ The report prints decimal PC, instruction word, access address and r3.
 | --- | --- |
 | 0 | System call stop |
 | 2–5 | Usage, allocation, input or demo validation error |
+| 6 | Encrypted XEX |
+| 7 | XEX requires imports |
+| 8 | Invalid or unsupported XEX layout or image |
 | 10 | Budget exhausted |
 | 11 | Unsupported instruction |
 | 12 | Access fault |
