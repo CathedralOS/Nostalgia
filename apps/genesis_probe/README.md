@@ -206,8 +206,10 @@ When present, `unused_reads` counts reads from the Z80's undriven
 `unmapped` caused by unsupported YM writes. `first_fm_address` and
 `first_fm_value` give the first rejected nine-bit register and byte
 in decimal. A missing counter means zero on this build.
-YM `key_ons` counts writes raising at least one key and `dac_writes`
-counts DAC data writes from either CPU since sound reset. Each
+YM `key_ons` counts writes raising at least one manual key.
+`csm_edges` counts chip sample edges with [automatic channel 3 keys](../../consoles/genesis/core/audio/YM2612.md#automatic-channel-3-keys)
+asserted, including adjacent edges. `dac_writes` counts DAC data
+writes from either CPU. All three reset on sound reset. Each
 `*_active` counter counts stereo pairs with a nonzero contribution
 from that source before final mixing. The sources can overlap.
 

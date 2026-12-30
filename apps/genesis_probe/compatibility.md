@@ -1723,8 +1723,9 @@ cash from zero to 700. B.O.B., Blades of Vengeance and Superman
 showed play while their released controls showed introductions.
 
 Dune showed black at 2700 with movement on both builds. At 4200 the
-cursor, credits and map appeared over a mostly black area. Check
-terrain rendering. The [Demolition Man beta](#revision-one-replays)
+cursor, credits and map appeared over a mostly black area. The
+[return trip](#returning-to-the-base-in-dune) located the terrain.
+The [Demolition Man beta](#revision-one-replays)
 stayed solid red and silent at 4200 despite a matching header
 checksum. Sonic Jam 6 and the four
 Sonic Classic Collection images remained single-color and silent on
@@ -1937,6 +1938,84 @@ not establish sound fidelity.
 The first-million reports matched the previous build on all 1,703
 files. The four 6000-field anchor pictures and sound counters also
 matched. The failure was only visible on the longer controller runs.
+
+## Channel 3 and Micro Machines (USA)
+
+Use export NTSC, a 288,000,000 instruction limit and P2 released.
+With the [standard movement tape](#controller-comparisons) at 1800,
+the first rejected write was `$80` to YM register `$27`. The game
+selected [CSM](../../consoles/genesis/core/audio/YM2612.md#automatic-channel-3-keys)
+with both timers stopped. The probe now reports 438,493 accepted YM
+data writes, up from 438,184, and zero unmapped Z80 transfers. The
+manual key count stayed at 377. No automatic key edges were recorded
+at this checkpoint. Synthetic tests exercise the loaded timer case.
+
+The same comparison in Air Buster, Akira, both Chakan releases,
+Dick Vitale's College Hoops, Jurassic Park (June 1993 beta) and
+Marsupilami kept the same picture and zero unmapped transfers.
+All 1,703 first-million reports matched. The 6000-field pictures and
+sound counters also matched for Sonic, Ristar, Shinobi III and
+Gunstar Heroes.
+
+### Speedboat race
+
+The menu inputs for the [two later games](#micro-machines-race-replays)
+left the original at Select Game at 4200, even with B or B and Right.
+Use these inputs instead. Fields are one-based and inclusive.
+
+1. Press Start for six fields every 90 from 300 through 1020.
+2. Hold Left on 1180–2360. Add Start on 1540–1560, A on 1730–1750,
+   B on 1920–1940 and C on 2110–2130. At 2360 this showed Challenge
+   driver selection. Holding Right instead showed Head to Head.
+   Omitting the direction left the game at Select Game.
+3. Press B for ten fields every 100 from 2400 through 3300.
+4. From 3800 hold B alone, B with Left or B with Right. At 3950
+   the orange boat was pointing up, left of vertical or right of
+   vertical respectively. The inputs match through 3799.
+
+For a longer branch start holding B at 3400 instead. At 4600 the boat
+had moved up to the ladder. With both pads released it remained below
+the ladder. The B replay kept its picture and 68000 retirement count
+across the change. All 1,847 formerly rejected writes were accepted.
+
+**Race audio remains unresolved.** Both 4600-field WAVs have 4,089,071
+stereo pairs. The first difference is at zero-based pair 226,873.
+Neither reaches the signed 16-bit limits. Both go silent after pair
+3,044,392, leaving 19.6 seconds of zeros. At 5650 the FM and DAC
+activity totals still matched 4600 despite additional YM writes.
+The sound CPU retirement count fell from 448 to 446 between those
+captures. Check repeated sound resets and driver startup.
+
+## Returning to the base in Dune
+
+Use the same NTSC settings and the standard movement tape through
+4200. Release both pads afterward unless specified. At 4480 the view
+was still at the eastern edge. Holding Left on 4201–4480 scrolled
+past the base to the other side. Holding Left only on 4201–4350
+showed the construction yard surrounded by terrain, with 990 credits.
+The dark area follows the view into unexplored ground.
+
+From the yard, press A on 4481–4495 and 4600–4605. At 4800 the
+construction panel was open. Press Down on 4801–4806, Right on
+4850–4855 and A on 4900–4905. Credits fell to 917 at 5100 and
+674 at 5700, with a placement outline over the yard. Press Right
+on 5701–5718 and A on 5800–5809. At 6060 the new building stood
+beside the yard. Extending Right through 5737 instead left a
+striped placement outline. FM, DAC and PSG were active.
+
+## Aero the Acro-Bat (USA)
+
+The single-color movement capture at 1800 cleared to the title at
+2700. For a separate first-level replay use the standard Start pulses
+only, then Start on 2701–2706 and 2950–2955. Hold Right from 3150
+through 3800, adding C when `field % 71 < 20`. At 3840, holding Left
+from 3801 moved Aero away from the spikes compared with releasing.
+
+Continue Left through 3859, then hold Right through 4430, adding B
+when `field % 69 < 35`. At 4460 the score was 100. Holding Left
+from 4431 put Aero on the opposite side of the ladder compared with
+releasing. Both runs had FM and DAC activity. The Left run kept its
+picture on the CSM build.
 
 ## Remaining groups
 
