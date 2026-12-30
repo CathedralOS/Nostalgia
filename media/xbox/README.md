@@ -15,8 +15,24 @@ checks XDVDFS at the appropriate partition base. The shared
 [xex2.omg](xex2.omg) inspects the big-endian XEX2 title fields using a
 24-byte prefix and a bounded header retry. It requires unique entry point,
 image base and execution info records. It skips unrelated metadata. The
-probe reports declared addresses, title ID, version and disc number. It
-does not load, authenticate or execute the payload.
+probe reports declared addresses, title ID, version and disc number. The
+[launch inspector](xex/launch.omg) checks image sizing, stack size, library
+and import record counts and reports the first unsupported launch feature.
+Successful disc inspection never implies execution.
+
+The Xbox 360 board calls `expand` separately on a complete file. It accepts
+plaintext application images up to 256 MiB with raw or [basic](xex/segments.omg)
+storage. A final 32 KiB of zero padding is allowed for a 64 KiB-aligned image,
+as observed in two local disc headers. The [layout](xex/layout.omg) checks
+each import library's size, name index and record addresses. Encrypted,
+compressed-stream and linked titles stop before payload expansion. The
+[PE check](xex/pe.omg) expects an image-order Xbox PowerPC PE32 with an
+executable section containing the declared entry. These are structural
+checks only. This path provides no authentication or permission enforcement.
+
+For field layouts see [XEX2 headers](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/util/xex2_info.h)
+and [PE constants](https://github.com/xenia-project/xenia/blob/master/third_party/pe/pe_image.h).
+Run the [launch tests](xex/tests.omg) with the media package.
 
 See the [XEX format notes](https://github.com/EthanMeep/xboxwiki/blob/master/XEX.md)
 and [XDVDFS layout](https://xboxdevwiki.net/XDVDFS).

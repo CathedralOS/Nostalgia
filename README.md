@@ -36,7 +36,7 @@ Nostalgia keeps foundational infrastructure in sibling CathedralOS repositories 
 
 ## Optical media development
 
-The [Windows CHD probe](apps/chd_probe/README.md) reads PS2 and Dreamcast boot files. The [Dreamcast runner](consoles/dreamcast/README.md) steps the SH-4 and reports where execution stops. The [PS2 board](consoles/ps2/README.md) supports direct ELF entry and a separate [EE firmware reset probe](apps/ps2_rom_probe/README.md). The [Xbox media package](media/xbox/README.md) inspects original Xbox partitions and Xbox 360 XGD2 and XGD3 discs. The [Xbox 360 board](consoles/xbox360/README.md) runs freestanding PPC64 guests with floating point, VMX and Xenon VMX128 and supports deterministic replay. Commercial Xbox 360 games are supported for metadata inspection only.
+The [Windows CHD probe](apps/chd_probe/README.md) reads PS2 and Dreamcast boot files. The [Dreamcast runner](consoles/dreamcast/README.md) steps the SH-4 and reports where execution stops. The [PS2 board](consoles/ps2/README.md) supports direct ELF entry and a separate [EE firmware reset probe](apps/ps2_rom_probe/README.md). The [Xbox media package](media/xbox/README.md) inspects original Xbox partitions and Xbox 360 XGD2 and XGD3 discs. The [Xbox 360 board](consoles/xbox360/README.md) runs flat and plaintext homebrew XEX2 guests with floating point, VMX and Xenon VMX128 and supports deterministic replay. Commercial Xbox 360 games are supported for metadata inspection only.
 
 ## NES and SNES
 

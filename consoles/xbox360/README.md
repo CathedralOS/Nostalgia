@@ -20,6 +20,21 @@ runs a small guest from a file or a built-in RAM test. Use the
 4. Use `reset` to stop all threads while preserving RAM. `power_cycle`
    clears the caller's RAM as well.
 
+## Launch a plaintext XEX
+
+Call `load_xex` with the full file and separate disposable scratch space
+for the expanded image. [Launch inspection](../../media/xbox/xex/launch.omg)
+reports its size without expanding the payload. The board accepts a base
+of `0x82000000` and maps that address to byte zero of the supplied RAM.
+The virtual window covers only the RAM slice. It has no low alias. An
+unmapped vector access fails before either half of the transfer.
+
+On success thread 0 starts at the declared entry. The stack is cleared at
+the top of RAM and r1 is 16-byte aligned with 128 bytes of caller space.
+Other RAM outside the image and stack is preserved. On failure guest RAM
+and all threads are preserved. See the [probe](../../apps/xbox360_probe/README.md)
+for a runnable example.
+
 ## Follow execution
 
 - [Xenon scheduling](core/xenon.omg) owns six thread contexts.
@@ -34,7 +49,8 @@ runs a small guest from a file or a built-in RAM test. Use the
   loads and stores. Scalar accesses may be unaligned. Full vector transfers
   round down to a 16-byte boundary. All bytes
   must be mapped before a store starts. High addresses never wrap onto RAM.
-- [Snapshots](state/savestate.omg) write NX360S02. After the scalar header
+- [Snapshots](state/savestate.omg) write NX360S02 for flat guests
+  and NX360V02 for the XEX window. After the scalar header
   and six CPU contexts, [extensions](state/extensions.omg) stores each
   thread's 32 raw FPRs, FPSCR and 128 vectors in guest lane order.
   RAM follows, then an FNV-1a checksum. Allocate `state_size(ram.length)`
@@ -51,4 +67,4 @@ The nominal clock is 3.2 GHz. The initial timing model charges one tick
 per retired instruction and zero RAM wait ticks. This is deterministic
 instruction interleaving. It does not model simultaneous execution, caches,
 MMU, kernel calls, retail boot, Xenos, audio or frame timing.
-A title's XEX2 entry address is a virtual address, outside this flat profile.
+The single virtual window does not model the retail kernel address space.
