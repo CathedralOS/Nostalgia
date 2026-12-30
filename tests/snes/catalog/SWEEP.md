@@ -44,7 +44,7 @@ build/engine/omega-program 1600 --trace tests/snes/start.sgc <build/morita.sfc >
 cmp build/wait.ppm build/start.ppm
 ```
 
-In `891492c` the [cartridge bus](../../../consoles/snes/core/memory.omg) has no ST018 device. The [unmapped read](../../../consoles/snes/core/io.omg) returns $38 from the preceding address fetch. In the [ares port model](https://github.com/ares-emulator/ares/blob/master/ares/sfc/coprocessor/armdsp/io.cpp), $3804 reads [bridge flags](https://github.com/ares-emulator/ares/blob/master/ares/sfc/coprocessor/armdsp/armdsp.hpp) including the ready bit. The game also sends bytes through $3802 and waits for bit 0 before reading $3800. Asserting ready alone would leave the next transaction unresolved. The local archive contains a 512 KiB game image without separate ARM program or data ROMs.
+In `891492c` the [cartridge bus](../../../consoles/snes/core/bus/memory.omg) has no ST018 device. The [unmapped read](../../../consoles/snes/core/bus/io.omg) returns $38 from the preceding address fetch. In the [ares port model](https://github.com/ares-emulator/ares/blob/master/ares/sfc/coprocessor/armdsp/io.cpp), $3804 reads [bridge flags](https://github.com/ares-emulator/ares/blob/master/ares/sfc/coprocessor/armdsp/armdsp.hpp) including the ready bit. The game also sends bytes through $3802 and waits for bit 0 before reading $3800. Asserting ready alone would leave the next transaction unresolved. The local archive contains a 512 KiB game image without separate ARM program or data ROMs.
 
 ## Matched archives
 
@@ -71,7 +71,7 @@ Selecting each of the 21 old members explicitly reproduced its entire 320-field 
 
 ## XBAND rerun
 
-With [XBAND hardware](../../../consoles/snes/core/xband/README.md) enabled, the US BIOS completed 320 fields with a black picture, then produced 80 nonzero samples and 33 changes through field 1,600. Replacing just this row in the last column gives **1,823 changing, 9 rejected, 0 CPU stops, 8 black and 21 static**. The other 1,860 rows retain their earlier measurements.
+With [XBAND hardware](../../../consoles/snes/core/cartridge/xband/README.md) enabled, the US BIOS completed 320 fields with a black picture, then produced 80 nonzero samples and 33 changes through field 1,600. Replacing just this row in the last column gives **1,823 changing, 9 rejected, 0 CPU stops, 8 black and 21 static**. The other 1,860 rows retain their earlier measurements.
 
 ## Adapter menus
 
@@ -87,17 +87,17 @@ Without adapter RAM, the Mk2 firmware could never advance the pointer at direct 
 
 ## FC-301 startup
 
-The [FC-301 controller and BIOS selector](../../../consoles/snes/core/adapter/README.md) let the default V6 firmware leave its RAM test. A neutral run produced five changes by field 320 and 43 by field 1,600. Updating this row gives **1,826 changing, 9 rejected, 0 CPU stops, 5 black and 21 static**. This cumulative result keeps earlier measurements for other rows. The five remaining black rows are broadcast packs, including Radical Dreamers which has a separate [BS-X launch tape](README.md#reviewed-milestones).
+The [FC-301 controller and BIOS selector](../../../consoles/snes/core/cartridge/adapter/README.md) let the default V6 firmware leave its RAM test. A neutral run produced five changes by field 320 and 43 by field 1,600. Updating this row gives **1,826 changing, 9 rejected, 0 CPU stops, 5 black and 21 static**. This cumulative result keeps earlier measurements for other rows. The five remaining black rows are broadcast packs, including Radical Dreamers which has a separate [BS-X launch tape](README.md#reviewed-milestones).
 
 ## Multicart menus
 
-The six Super N-in-1 archives wait for a selection in the neutral run. All six 1,600-field rows matched the earlier sweep byte for byte, so the count stays at 1,826 changing. In `e608f6f` the Super 6-in-1 menu issued a bank write from work RAM, but the CPU kept reading the first game at $80:FFC0. Selecting either Super Mario World or Puzzle Bobble showed the Mega Man X startup terminal at field 1,500. With the [cartridge latch](../../../consoles/snes/core/multicart/README.md), those same tapes reached their own title screens. The [multicart suite](../multicart/README.md) checks all 45 menu positions, including explicit failures when the selected page lies beyond the file.
+The six Super N-in-1 archives wait for a selection in the neutral run. All six 1,600-field rows matched the earlier sweep byte for byte, so the count stays at 1,826 changing. In `e608f6f` the Super 6-in-1 menu issued a bank write from work RAM, but the CPU kept reading the first game at $80:FFC0. Selecting either Super Mario World or Puzzle Bobble showed the Mega Man X startup terminal at field 1,500. With the [cartridge latch](../../../consoles/snes/core/cartridge/multicart/README.md), those same tapes reached their own title screens. The [multicart suite](../multicart/README.md) checks all 45 menu positions, including explicit failures when the selected page lies beyond the file.
 
 ## Paged copier firmware
 
 A one-field check of all 1,861 defaults selected the same members as the [revised picker](#cartridge-and-pack-selection). Only the five copier rows below changed status, map mode or type. The longer counts reuse the previous measurements for the other 1,856 rows.
 
-I reran five defaults with `2623ec3`. Super Wild Card DX2 and Super Disk Interceptor were rejected before. They recorded 7 and 11 changes through field 320, then 87 and 42 through field 1,600. UFO Super Drive PRO 3 went from rejected to static. Super Magicom and Supercom Pro 2 stayed static. All three static menus moved the cursor on the [Down tape](../cartridge/adapter.sgc). See [paired pictures and controls](../../../consoles/snes/core/adapter/README.md#menu-checks) for the input results.
+I reran five defaults with `2623ec3`. Super Wild Card DX2 and Super Disk Interceptor were rejected before. They recorded 7 and 11 changes through field 320, then 87 and 42 through field 1,600. UFO Super Drive PRO 3 went from rejected to static. Super Magicom and Supercom Pro 2 stayed static. All three static menus moved the cursor on the [Down tape](../cartridge/adapter.sgc). See [paired pictures and controls](../../../consoles/snes/core/cartridge/adapter/README.md#menu-checks) for the input results.
 
 Replacing these five measurements gives **1,828 changing, 6 rejected, 0 CPU stops, 5 black and 22 static**. The remaining standalone rejections are five [magazines that launch with BS-X](../../../docs/snes/VERIFICATION.md#bs-x-memory-packs) and Super Air Diver DSP Loader. The local loader is an 8 KiB image containing a nine-byte subroutine ending in RTS followed by zeroes, including the reset vector. It needs a caller.
 

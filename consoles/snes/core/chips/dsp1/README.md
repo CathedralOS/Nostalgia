@@ -1,6 +1,6 @@
 # Cartridge DSP-1
 
-This package models the fixed-point geometry used by DSP-1 cartridges. The console [audio processor](../../dsp/README.md) has a separate clock and register space.
+This package models the fixed-point geometry used by DSP-1 cartridges. The console [audio processor](../../audio/dsp/README.md) has a separate clock and register space.
 
 | Module | Responsibility |
 | --- | --- |

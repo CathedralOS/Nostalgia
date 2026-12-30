@@ -22,15 +22,15 @@ omega build --compare-tests tests/snes/catalog/build.omg
 
 All twenty-two workspace members checked. The 216 tests passed on Psi and native execution. They include reset and banking, DMA across a field boundary, NMI, manual and automatic pad reads, IPL port transfer, arithmetic, beam latching, APU clock phase, OAM writes, window logic and mosaic, cable faults, movie parsing, checkpoint restoration and archive ranking. Ten [SA-1 tests](../../consoles/snes/core/chips/sa1/tests.omg) cover inter-CPU signals, sequential and redirected ROM fetches, bus handoffs, I-RAM waits during refresh, protected memory, packed pixels, arithmetic, timer latching, bit reads, concurrent DMA and planar conversion. A [checkpoint test](../../consoles/snes/lab/tests.omg) restores a prefetched instruction and two in-flight DMA transfers, then verifies the resumed clock, memory, interrupt flag and pad input. Two [desktop tests](../../apps/snes/desktop/controls.omg) feed synthetic key events to the player’s input handler. They cover F10 while paused, single stepping, key repeat, takeover and the A button. Agreement checks two execution paths of the same source.
 
-The [console DMA test](../../consoles/snes/core/dma/tests.omg) also exercises the [documented three-byte transfer](https://wiki.superfamicom.org/timing#dma). A NOP fetched before the pause must still execute if memory changes during the pause. With an eight-clock alignment wait and a six-clock CPU idle cycle, the pause lasts 54 master clocks. The field-boundary test checks that line-zero HDMA initialization can intervene between bytes.
+The [console DMA test](../../consoles/snes/core/bus/dma/tests.omg) also exercises the [documented three-byte transfer](https://wiki.superfamicom.org/timing#dma). A NOP fetched before the pause must still execute if memory changes during the pause. With an eight-clock alignment wait and a six-clock CPU idle cycle, the pause lasts 54 master clocks. The field-boundary test checks that line-zero HDMA initialization can intervene between bytes.
 
 ### Mid-frame HDMA
 
-The [channel tests](../../consoles/snes/core/dma/tests.omg) exercise the two [Fullsnes mid-frame starts](https://patrickjohnston.org/ASM/ROM%20data/snestek.htm) with the same direct table. With no channel enabled at setup, the first blank consumes a count. With another channel enabled at setup, the late channel initially consumes data. The second case is provisional. The hardware notes leave the exact priming condition open. Additional tests exercise an indirect table, disabling and resuming a channel, a terminal zero, a live repeat-bit change and a [same-channel collision with general DMA](https://wiki.superfamicom.org/registers#hdmaen-hdma-enable). These are synthetic register sequences. The controller still services HDMA at CPU instruction or DMA byte boundaries.
+The [channel tests](../../consoles/snes/core/bus/dma/tests.omg) exercise the two [Fullsnes mid-frame starts](https://patrickjohnston.org/ASM/ROM%20data/snestek.htm) with the same direct table. With no channel enabled at setup, the first blank consumes a count. With another channel enabled at setup, the late channel initially consumes data. The second case is provisional. The hardware notes leave the exact priming condition open. Additional tests exercise an indirect table, disabling and resuming a channel, a terminal zero, a live repeat-bit change and a [same-channel collision with general DMA](https://wiki.superfamicom.org/registers#hdmaen-hdma-enable). These are synthetic register sequences. The controller still services HDMA at CPU instruction or DMA byte boundaries.
 
 #### Itoi Shigesato no Bass Tsuri No.1
 
-The Japanese image has SHA-256 `4dfba33201de6b5dec952d0f327aeb44ed784c025a72c982356dd41b52efc219`. In `03653ae` both layer masks stayed zero on line 112 at field 900. The game programs channel 2 for indirect writes to $212C, waits for the beam at $00:84DB, sets $432A to one and loads $4328 with $E5B6 before enabling HDMA. The [controller](../../consoles/snes/core/dma/hdma.omg) previously skipped channels absent at line zero. Tracking table termination independently from $420C allows the channel to start with those live registers. The same sample now shows HDMA $04 and TM $15.
+The Japanese image has SHA-256 `4dfba33201de6b5dec952d0f327aeb44ed784c025a72c982356dd41b52efc219`. In `03653ae` both layer masks stayed zero on line 112 at field 900. The game programs channel 2 for indirect writes to $212C, waits for the beam at $00:84DB, sets $432A to one and loads $4328 with $E5B6 before enabling HDMA. The [controller](../../consoles/snes/core/bus/dma/hdma.omg) previously skipped channels absent at line zero. Tracking table termination independently from $420C allows the channel to start with those live registers. The same sample now shows HDMA $04 and TM $15.
 
 ```sh
 mkdir -p build/bass
@@ -140,15 +140,15 @@ Rerunning the same 35 mode-$23 SA-1 selections before and after the change alter
 
 ## Overscan timing
 
-The [board tests](../../consoles/snes/core/tests.omg) set SETINI bit 2 on line 224. They check the absence of an interrupt or pad request at 225, the last HDMA request and pixel on 239, then VBlank, NMI and automatic pad scheduling on 240. Clearing overscan during the extra lines shortens the display. Re-enabling it during VBlank leaves the field height and acknowledged NMI alone.
+The [board tests](../../consoles/snes/core/tests/tests.omg) set SETINI bit 2 on line 224. They check the absence of an interrupt or pad request at 225, the last HDMA request and pixel on 239, then VBlank, NMI and automatic pad scheduling on 240. Clearing overscan during the extra lines shortens the display. Re-enabling it during VBlank leaves the field height and acknowledged NMI alone.
 
-The US SNES Test Program (SHA-256 prefix `f732685db2bfc93e`) polls RDNMI, latches the beam through $2137 and checks OPVCT for $F0 and $E1 with overscan on and off. The routine at $00:951E left WRAM $70 at zero on `8269d5a`. With [overscan timing](../../consoles/snes/core/raster/README.md#overscan) it stored $FF. At this point the overall electronics test still failed the object checks.
+The US SNES Test Program (SHA-256 prefix `f732685db2bfc93e`) polls RDNMI, latches the beam through $2137 and checks OPVCT for $F0 and $E1 with overscan on and off. The routine at $00:951E left WRAM $70 at zero on `8269d5a`. With [overscan timing](../../consoles/snes/core/video/raster/README.md#overscan) it stored $FF. At this point the overall electronics test still failed the object checks.
 
 I compared the old and new 224-row captures of both [Dragon Quest titles](../../tests/snes/catalog/SWEEP.md#reviewed-inputs) at field 2,450, [Tom & Jerry](../../tests/snes/multicart/README.md) at 1,500 and [two-player Baseball](#bs-x-baseball) at 6,800. In all four cases the first 216 rows now match the old last 216 rows byte for byte. The 239-row field shifts the monitor view up by eight. The altered VBlank timing also changes the outcome of the one-player Baseball tape.
 
 ## Object limits and electronics test
 
-The [service tape](../../tests/snes/raster/electronics.sgc) presses Start for five fields after 120 neutral fields. At field 630 the US test program above displayed FAILED ELECTRONICS TEST in both `8269d5a` and `6c13908`. Overscan corrected WRAM $70, but $73 was still zero. The cartridge checks bits 6–7 of STAT77 after lines containing 32 and 33 small objects, then 17 and 18 wide objects. The old renderer stopped at object 32 and reported neither overflow. With the [two fetch limits](../../consoles/snes/core/raster/README.md#object-pipeline), $73 became $FF and the program displayed PASSED ELECTRONICS TEST. Pressing Select after field 630 returned to the menu. The diagnostic never reads a result supplied by the host.
+The [service tape](../../tests/snes/raster/electronics.sgc) presses Start for five fields after 120 neutral fields. At field 630 the US test program above displayed FAILED ELECTRONICS TEST in both `8269d5a` and `6c13908`. Overscan corrected WRAM $70, but $73 was still zero. The cartridge checks bits 6–7 of STAT77 after lines containing 32 and 33 small objects, then 17 and 18 wide objects. The old renderer stopped at object 32 and reported neither overflow. With the [two fetch limits](../../consoles/snes/core/video/raster/README.md#object-pipeline), $73 became $FF and the program displayed PASSED ELECTRONICS TEST. Pressing Select after field 630 returned to the menu. The diagnostic never reads a result supplied by the host.
 
 ```sh
 7zz x -so "$HOME/Games/SNES/SNES Test Program.7z" 'SNES Test Program (U).smc' | build/engine/omega-program 630 --verify tests/snes/raster/electronics.sgc >build/electronics.ppm
@@ -177,9 +177,9 @@ The test image had SHA-256 prefix `c0fb8f54f703e573`. The former renderer showed
 
 ## Offset per tile
 
-With [NovaSquirrel's Mode 2 explorer](https://code.novasquirrel.com/Maffi/EmulatorTestROMs/src/commit/c875e26624d71e63a435c517c2f8a481ef22658d/SNES/opt-big-map.sfc) (image SHA-256 prefix `439e0ee236baeac6`), the checkerboard had a straight top edge in `5c0935e`. The [offset table](../../consoles/snes/core/raster/README.md#offset-per-tile) produces the programmed staircase. Running `build/engine/omega-program 60 --verify` with this image on stdin changed the PPM prefix from `1120abe1fda3b59a` to `a4ed8e3fb1ea4962`.
+With [NovaSquirrel's Mode 2 explorer](https://code.novasquirrel.com/Maffi/EmulatorTestROMs/src/commit/c875e26624d71e63a435c517c2f8a481ef22658d/SNES/opt-big-map.sfc) (image SHA-256 prefix `439e0ee236baeac6`), the checkerboard had a straight top edge in `5c0935e`. The [offset table](../../consoles/snes/core/video/raster/README.md#offset-per-tile) produces the programmed staircase. Running `build/engine/omega-program 60 --verify` with this image on stdin changed the PPM prefix from `1120abe1fda3b59a` to `a4ed8e3fb1ea4962`.
 
-The [scroll tests](../../consoles/snes/core/raster/scroll_tests.omg) exercise all four map pages, layer selection, 16-pixel BG3 tiles and a Mode 4 scanline with three pixels of fine scroll. The first five pixels take the normal scroll. The two following columns separately change horizontal and vertical position. There is no Mode 4 console comparison yet.
+The [scroll tests](../../consoles/snes/core/video/raster/scroll_tests.omg) exercise all four map pages, layer selection, 16-pixel BG3 tiles and a Mode 4 scanline with three pixels of fine scroll. The first five pixels take the normal scroll. The two following columns separately change horizontal and vertical position. There is no Mode 4 console comparison yet.
 
 Both games below used US [!] images. The [Start tape](../../tests/snes/gsu/start.sgc) selects the Battletoads opening. Tetris Attack uses neutral input. Line 112 selected Mode 2 at each position. The new pictures passed checkpoint replay. These are regression checks, without field-matched console footage.
 
@@ -191,7 +191,7 @@ Both games below used US [!] images. The [Start tape](../../tests/snes/gsu/start
 
 ## Mode 6 console comparison
 
-Use the diagnostic and capture in [NovaSquirrel's hardware report](https://github.com/bsnes-emu/bsnes/issues/384). The attached cartridge starts at BG3 X=$0160, Y=$0008. In `5c0935e` only the sprites appeared. With [Mode 6](../../consoles/snes/core/raster/README.md#high-resolution) the field shows a two-color staircase with a change of direction. The 512 × 224 PPM has SHA-256 prefix `361069146a87bf59` at field 60. The desktop smoke run presented 180 fields and accepted all audio samples.
+Use the diagnostic and capture in [NovaSquirrel's hardware report](https://github.com/bsnes-emu/bsnes/issues/384). The attached cartridge starts at BG3 X=$0160, Y=$0008. In `5c0935e` only the sprites appeared. With [Mode 6](../../consoles/snes/core/video/raster/README.md#high-resolution) the field shows a two-color staircase with a change of direction. The 512 × 224 PPM has SHA-256 prefix `361069146a87bf59` at field 60. The desktop smoke run presented 180 fields and accepted all audio samples.
 
 The [edge measurement](../../tests/snes/raster/main.omg) takes raw RGB24. It samples the center of each of 32 columns across rows 128–160. A red/green difference above 40 identifies the two checker colors and excludes pale text. The console capture has a manually located 708 × 493 aperture at (72,101). The tool maps row and column centers into that rectangle. It prints the first color transition relative to row 128. A missing edge returns 1 and an invalid input length returns 2.
 
@@ -234,17 +234,17 @@ Of 68 previously checked positions, [Fune Tarou](../../tests/snes/catalog/SWEEP.
 
 ## Mode 1 priority
 
-The [BG3 test](../../consoles/snes/core/raster/tests.omg) places four sprites of increasing priority under the same tile pattern. In `14eae65`, promoting BG3 left the last sprite visible because both pixels had rank 12. The test failed under Psi and native execution. With [distinct ranks](../../consoles/snes/core/raster/README.md#mode-1-priority), the promoted tile covers the last sprite on the main screen and in sub-screen color addition. Its transparent neighbor still shows the sprite. This checks the documented ordering with synthetic OAM, VRAM and CGRAM.
+The [BG3 test](../../consoles/snes/core/video/raster/tests.omg) places four sprites of increasing priority under the same tile pattern. In `14eae65`, promoting BG3 left the last sprite visible because both pixels had rank 12. The test failed under Psi and native execution. With [distinct ranks](../../consoles/snes/core/video/raster/README.md#mode-1-priority), the promoted tile covers the last sprite on the main screen and in sub-screen color addition. Its transparent neighbor still shows the sprite. This checks the documented ordering with synthetic OAM, VRAM and CGRAM.
 
 I replayed all 68 catalog and multicart positions. Two pictures changed relative to `14eae65`. Comparing the RGB triples in each PPM, 504 pixels changed in the [Radical Dreamers narration](#bs-x-memory-packs) at field 7,900. Strokes previously lost over the illustration are visible again. In the [TwinBee sample](#popn-twinbee-sample), 20 pixels changed around the second player label at field 3,100. The control without the last button hold retained its old picture. Both affected tapes passed checkpoint replay. Their PCM digests stayed `43e83ee5f675a57f` and `a5dd8cb91996b700` respectively. Neither comparison uses a physical console.
 
 ## Direct color and Mode 7
 
-The [raster tests](../../consoles/snes/core/raster/tests.omg) generate a 256-pixel row with a different eight-bit value in each column. They repeat it for all eight tile palettes in Modes 3 and 4, covering 4,096 outputs including transparent pixels. Separate cases check priority against BG2, switching CGRAM back on, direct color on the sub screen, EXTBG transparency and the two priority levels. These are tests of the specified bit assignments. They use no recorded hardware pixels.
+The [raster tests](../../consoles/snes/core/video/raster/tests.omg) generate a 256-pixel row with a different eight-bit value in each column. They repeat it for all eight tile palettes in Modes 3 and 4, covering 4,096 outputs including transparent pixels. Separate cases check priority against BG2, switching CGRAM back on, direct color on the sub screen, EXTBG transparency and the two priority levels. These are tests of the specified bit assignments. They use no recorded hardware pixels.
 
 ### Game observations
 
-The US Romance of the Three Kingdoms II image (`815bfcf4fd6eb23a`, SHA-256 prefix) selected BG1 in Mode 7 with CGWSEL bit 0 set. Reading every pixel from CGRAM lost the entire opening. With the [direct-color path](../../consoles/snes/core/raster/README.md) the Koei logo is visible at field 320 and the historical series caption at 950. The [scenario tape](../../tests/snes/raster/scenario.sgc) presses Down and A after the Start-only branch.
+The US Romance of the Three Kingdoms II image (`815bfcf4fd6eb23a`, SHA-256 prefix) selected BG1 in Mode 7 with CGWSEL bit 0 set. Reading every pixel from CGRAM lost the entire opening. With the [direct-color path](../../consoles/snes/core/video/raster/README.md) the Koei logo is visible at field 320 and the historical series caption at 950. The [scenario tape](../../tests/snes/raster/scenario.sgc) presses Down and A after the Start-only branch.
 
 ```sh
 build/engine/omega-program 1880 --verify tests/snes/start.sgc < "$ROMANCE" > build/list.ppm
@@ -596,7 +596,7 @@ With the control, the first 103,110 data bytes agreed. At offset $1FA3A the game
 
 ## 5A22 arithmetic
 
-The [register unit](../../consoles/snes/core/arithmetic/driver.omg) shifts one bit per CPU bus cycle. A read samples the partial result before the last edge of its bus cycle. A write arrives after that edge. If it coincides with the last iteration, the registers can change but a new operation cannot start. The [tests](../../consoles/snes/core/arithmetic/tests.omg) exercise the multiply and divide boundaries, 6-, 8- and 12-clock CPU cycles, zero divisors and a refresh pause. The [checkpoint test](../../consoles/snes/lab/tests.omg) branches at the seventh iteration and checks both possible write timings.
+The [register unit](../../consoles/snes/core/bus/arithmetic/driver.omg) shifts one bit per CPU bus cycle. A read samples the partial result before the last edge of its bus cycle. A write arrives after that edge. If it coincides with the last iteration, the registers can change but a new operation cannot start. The [tests](../../consoles/snes/core/bus/arithmetic/tests.omg) exercise the multiply and divide boundaries, 6-, 8- and 12-clock CPU cycles, zero divisors and a refresh pause. The [checkpoint test](../../consoles/snes/lab/tests.omg) branches at the seventh iteration and checks both possible write timings.
 
 [Marcus Rowe's report](https://forums.nesdev.org/viewtopic.php?p=282641) describes zero with seven intervening cycles. A [second console experiment](https://forums.nesdev.org/viewtopic.php?p=282644) also reports the new operands in RDDIV. The [Mesen implementation](https://github.com/SourMesen/Mesen2/blob/master/Core/SNES/AluMulDiv.cpp#L74-L106) models these write effects. The five additional cycles during DRAM refresh follow [ares](https://github.com/ares-emulator/ares/blob/master/ares/sfc/cpu/timing.cpp#L19-L27). Refresh still uses a fixed horizontal position. DMA overlap and mixed multiply/divide writes need hardware measurements.
 
@@ -633,7 +633,7 @@ Two headless runs of the [Batman jump](../../tests/snes/cartridge/jump.sgc) at 2
 
 Batman – Revenge of the Joker (U), image SHA-256 `51cc42c58145f3e33b762e8ff36e9a9b7016ca831306d0d5f84830948a1a5967`, has a HiROM checksum and complement at $FFDC. In that mapping reset leads to $00:8011 inside an audio transfer. The CPU keeps polling $2140 without ever writing a PPU register.
 
-The [cartridge parser](../../consoles/snes/core/cartridge.omg) now awards additional weight to a plausible startup instruction with native NMI, native IRQ and emulation IRQ targets in populated program ROM. The [synthetic conflict test](../../consoles/snes/core/tests.omg) failed on both engines before the change. One blank handler must leave the checksummed candidate ahead. This is a dump identification heuristic. The bus and CPU see the original bytes, with no filename or title check.
+The [cartridge parser](../../consoles/snes/core/cartridge/cartridge.omg) now awards additional weight to a plausible startup instruction with native NMI, native IRQ and emulation IRQ targets in populated program ROM. The [synthetic conflict test](../../consoles/snes/core/tests/tests.omg) failed on both engines before the change. One blank handler must leave the checksummed candidate ahead. This is a dump identification heuristic. The bus and CPU see the original bytes, with no filename or title check.
 
 Here the LoROM vectors select $00:8000 for reset, $00:927C for native NMI and $00:929E for both IRQs. Run from cleared memory with the unmodified image.
 
@@ -655,11 +655,11 @@ build/engine/omega-program 2318 --verify tests/snes/cartridge/jump.sgc < "$JOKER
 
 The 1 MiB image has SHA-256 `aea54542e71c550318461f41c3212f4b98ed0632cceca692af0e116193aad98b`. In `97f1452` the catalog stayed black through 1,600 fields. The program copies code to WRAM and sets the long pointer at $9B to $31:6000. At $7E:9DAC it repeatedly copies initialization bytes to this window. The readback never matched because the unrecognized $20 RAM exponent left those addresses on open bus.
 
-The [cartridge decoder](../../consoles/snes/core/cartridge.omg) now selects a separate 8 KiB window at $31:6000–7FFF. The program itself writes the data. Among 354 mode $20 type $00 entries in the 1,861-archive scan, only this image matched the LoROM size, RAM field and maker combination. [Board tests](../../consoles/snes/core/tests.omg) cover the boundaries, the conventional LoROM alternative and a copier prefix. The exact capacity, aliases and battery wiring still need verification on hardware.
+The [cartridge decoder](../../consoles/snes/core/cartridge/cartridge.omg) now selects a separate 8 KiB window at $31:6000–7FFF. The program itself writes the data. Among 354 mode $20 type $00 entries in the 1,861-archive scan, only this image matched the LoROM size, RAM field and maker combination. [Board tests](../../consoles/snes/core/tests/tests.omg) cover the boundaries, the conventional LoROM alternative and a copier prefix. The exact capacity, aliases and battery wiring still need verification on hardware.
 
 With the new mapping, the title appears by field 320. The [tape](../../tests/snes/cartridge/gamars.sgc) starts a single-player game, moves the cursor to the center and uses 26 swaps to clear the first stage. Use empty cartridge RAM. To reproduce the control, omit the last three-field Up+A record.
 
-After the [controller timing change](../../consoles/snes/core/controllers/README.md), the shuffle at field 900 changed before the first move. Numbering the solved tiles 0 through 8 in reading order, the board changed from `584 316 270` to `784 620 315`. The 24-swap tape from `0f13559` left the first puzzle unsolved (catalog digest `fdeabeb2878d94d5` at 1,100). The revised tape preserves both original milestone hashes. These observations do not establish which shuffle a console will produce.
+After the [controller timing change](../../consoles/snes/core/bus/controllers/README.md), the shuffle at field 900 changed before the first move. Numbering the solved tiles 0 through 8 in reading order, the board changed from `584 316 270` to `784 620 315`. The 24-swap tape from `0f13559` left the first puzzle unsolved (catalog digest `fdeabeb2878d94d5` at 1,100). The revised tape preserves both original milestone hashes. These observations do not establish which shuffle a console will produce.
 
 ```sh
 7zz x -so "$HOME/Games/SNES/Gamars Puzzle.7z" 'Gamars Puzzle (Unl).smc' | build/engine/omega-program 1500 --verify tests/snes/cartridge/gamars.sgc >build/gamars.ppm
@@ -685,7 +685,7 @@ The [quiz tape](../../tests/snes/cartridge/kiwame3.sgc) starts with empty RAM, p
 
 ## BS-X base cartridge
 
-The Japanese 1 MiB BIOS has SHA-256 `3ce321496edc5d77038de2034eb3fb354d7724afd0bc7fd0319f3eb5d57b984d`. In `ad43421`, its jump to $10:597C landed in an unmapped battery RAM window. The catalog stayed black through 1,600 fields, ending at $80:939B. With the [memory controller](../../consoles/snes/core/bsx/README.md), the catalog sees changing video by field 320. The title is visible at 900.
+The Japanese 1 MiB BIOS has SHA-256 `3ce321496edc5d77038de2034eb3fb354d7724afd0bc7fd0319f3eb5d57b984d`. In `ad43421`, its jump to $10:597C landed in an unmapped battery RAM window. The catalog stayed black through 1,600 fields, ending at $80:939B. With the [memory controller](../../consoles/snes/core/cartridge/bsx/README.md), the catalog sees changing video by field 320. The title is visible at 900.
 
 ```sh
 7zz x -so "$HOME/Games/SNES/BS-X BIOS.7z" 'BS-X BIOS.smc' | build/engine/omega-program 3120 --verify tests/snes/bsx/town.sgc >build/town.ppm
@@ -702,7 +702,7 @@ The complete tape with a fresh `--save` wrote 32,768 bytes (SHA-256 prefix `3718
 
 ## BS-X memory packs
 
-Insert a [read-only pack](../../consoles/snes/core/bsx/README.md#broadcast-memory-packs) in the BIOS above. The [launch tape](../../tests/snes/bsx/launch.sgc) starts with empty battery RAM, registers the player, turns toward the house and selects the first program. Each row passed checkpoint replay and the final picture was inspected. Hashes are SHA-256 prefixes.
+Insert a [read-only pack](../../consoles/snes/core/cartridge/bsx/README.md#broadcast-memory-packs) in the BIOS above. The [launch tape](../../tests/snes/bsx/launch.sgc) starts with empty battery RAM, registers the player, turns toward the house and selects the first program. Each row passed checkpoint replay and the final picture was inspected. Hashes are SHA-256 prefixes.
 
 ```sh
 games="$HOME/Games/SNES"
@@ -726,7 +726,7 @@ The local BS Dragon Quest, Fire Emblem, both Marvelous courses, Satella Walker 2
 
 ### BS-X Baseball
 
-The 512 KiB `BS Kirby no Omochabako - Baseball (J).smc` (SHA-256 prefix `5653628818c1c4d1`) specifies blocks 4–7. With the launch tape at field 4,800, placing the bytes at zero gave BIOS error 09 (`c7ba0fe1f51cc40f`). [Mapping the allocated blocks](../../consoles/snes/core/bsx/README.md#broadcast-memory-packs) reached the toy box (`da475b90852d9c8e`). A full image with an erased lower half and the original data above it gave the same picture byte for byte, PCM digest `d503bb524dfef803` and MCC $3A1A. A full image with the halves reversed still gave error 09. These controls test the interpretation of a short dump using the BIOS. They do not establish the physical layout of other dumps.
+The 512 KiB `BS Kirby no Omochabako - Baseball (J).smc` (SHA-256 prefix `5653628818c1c4d1`) specifies blocks 4–7. With the launch tape at field 4,800, placing the bytes at zero gave BIOS error 09 (`c7ba0fe1f51cc40f`). [Mapping the allocated blocks](../../consoles/snes/core/cartridge/bsx/README.md#broadcast-memory-packs) reached the toy box (`da475b90852d9c8e`). A full image with an erased lower half and the original data above it gave the same picture byte for byte, PCM digest `d503bb524dfef803` and MCC $3A1A. A full image with the halves reversed still gave error 09. These controls test the interpretation of a short dump using the BIOS. They do not establish the physical layout of other dumps.
 
 The original [swing after 6,948 fields](../../tests/snes/bsx/baseball-out.sgc) used to put a runner on third (`6226da1a92c037ff`). With [overscan timing](#overscan-timing) it records an out. These Homerun Race tapes start from power-on, use controller one and differ only after the final Start press. Each swing holds A for five fields. The pictures at field 7,500 show the following results.
 
@@ -744,7 +744,7 @@ The headless runner warned of depleted starts for all eight Marvelous course ima
 
 ## Satellaview cartridge slots
 
-The [24 Mbit decoder](../../consoles/snes/core/bsc/README.md) changed both affected images from black through 1,600 fields to changing pictures by field 320. At field 800 Derby Stallion 96 displayed its title. The control, Wizardry VI (image SHA-256 prefix `621180a73a555289`), gave identical final PPM bytes and a byte-identical 128-step trace at field 800 on the two builds.
+The [24 Mbit decoder](../../consoles/snes/core/cartridge/bsc/README.md) changed both affected images from black through 1,600 fields to changing pictures by field 320. At field 800 Derby Stallion 96 displayed its title. The control, Wizardry VI (image SHA-256 prefix `621180a73a555289`), gave identical final PPM bytes and a byte-identical 128-step trace at field 800 on the two builds.
 
 For Sound Novel Tsukuru start with no save. Its first prompt asks for A to initialize memory. The [tape](../../tests/snes/bsc/initialize.sgc) presses A for four fields after field 800. The game initialized 64 KiB and a subsequent power cycle with that save skipped the prompt. The title image matched a single pass with the same tape.
 
@@ -801,11 +801,11 @@ cmp build/data.ppm build/collection.ppm
 
 ## Sufami Turbo
 
-The [PT-923 adapter](../../consoles/snes/core/sufami/README.md) uses a local BIOS with SHA-256 `edacb453da14f825f05d1134d6035f4bf034e55f7cfb97c70c4ee107eabc7342`. Treating that 256 KiB image as a single LoROM mirrored the BIOS into the game sockets. Execution stopped in WRAM at $80:10AB after 290 fields. With an undriven empty slot the BIOS displayed its insert-cartridge message at field 800 and stayed running through 1,600.
+The [PT-923 adapter](../../consoles/snes/core/cartridge/sufami/README.md) uses a local BIOS with SHA-256 `edacb453da14f825f05d1134d6035f4bf034e55f7cfb97c70c4ee107eabc7342`. Treating that 256 KiB image as a single LoROM mirrored the BIOS into the game sockets. Execution stopped in WRAM at $80:10AB after 290 fields. With an undriven empty slot the BIOS displayed its insert-cartridge message at field 800 and stayed running through 1,600.
 
 I extracted the 13 standalone images, each with a member name ending in ` (ST).smc`, from seven local archives. Each reached game code by field 800 with the BIOS in front of it. The pictures showed the Sailor Moon, Kitarou, Car Rangers and Poi Poi title art, the two Shin-chan figures, green animated lettering for Gundam A–F and two different backgrounds for the Ultra Battle titles. These are startup observations. All seven primary selections and two additional images containing embedded BIOS data also had changing samples through 1,600 fields. Counting the common BIOS animation alone would overstate coverage.
 
-With Gundam A and B in the two sockets and zeroed SRAM, the game reported that B needed initialization in slot A. The [socket test](../../consoles/snes/core/sufami/tests.omg) uses synthetic headers and independent save patterns to check capacity, mirrors, truncation, missing sockets, copier prefixes and WRAM priority. The [decoder test](../../consoles/snes/hardware/tests.omg) covers address lines and selection. No electrical measurements were taken.
+With Gundam A and B in the two sockets and zeroed SRAM, the game reported that B needed initialization in slot A. The [socket test](../../consoles/snes/core/cartridge/sufami/tests.omg) uses synthetic headers and independent save patterns to check capacity, mirrors, truncation, missing sockets, copier prefixes and WRAM priority. The [decoder test](../../consoles/snes/hardware/tests.omg) covers address lines and selection. No electrical measurements were taken.
 
 ### Linked cartridges and saves
 
@@ -901,7 +901,7 @@ The [runner](../../tests/snes/gsu/main.omg) boots the unmodified cartridge twice
 | 6–9 | Six MS1 multiply rows for each clock and cache setting | 24 | 4 | 24 | 4 | 1 |
 | Total | | 452 | 58 | 394 | 21 | 2 |
 
-**The nominal run still exits 1.** Its largest discrepancy came from eight plots and a pixel read in 256 colors, $579D against $5788. The slower clock, uncached BRA row gives $17E6 against $17E0. The corresponding [Stunt Race FX capture](https://github.com/paulb-nl/sfx_speed_test/blob/b9df23f310ca94346f6720ff4729832d4f336ea5/reference/sfx_speed_test_StuntRaceFx_10MHz.png) reports $17EE. This spread motivated testing a separate [cartridge oscillator](../../consoles/snes/core/crystal.omg).
+**The nominal run still exits 1.** Its largest discrepancy came from eight plots and a pixel read in 256 colors, $579D against $5788. The slower clock, uncached BRA row gives $17E6 against $17E0. The corresponding [Stunt Race FX capture](https://github.com/paulb-nl/sfx_speed_test/blob/b9df23f310ca94346f6720ff4729832d4f336ea5/reference/sfx_speed_test_StuntRaceFx_10MHz.png) reports $17EE. This spread motivated testing a separate [cartridge oscillator](../../consoles/snes/core/clock/crystal.omg).
 
 For the second run the runner scales 21,477,272 Hz by the ratio of model to hardware for that single BRA row. The inferred value is 21,498,355 Hz. The emulator uses that one value for the full second run. Of the remaining 451 readings, 316 agree exactly and all are within two counts. The inferred rate stays in the runner. Normal playback retains the nominal rate. The fit could absorb other systematic error in the CPU polling loop or refresh model. The measurements also informed the [instruction timings](https://github.com/CathedralOS/Silicon/blob/7d287f032fcc31397730f485e9665bfe1ada4849/processors/gsu/timing.omg), so these comparisons are regression evidence. Independent clock measurements, per-cycle bus traces, MC1 tests and separate arithmetic vectors are still needed.
 
@@ -980,7 +980,7 @@ Both trials initialize matching RAM and registers, then vary register writes whi
 | 12345 | 1,048,576 | 32,768 | 783e |
 | 65816 | 1,048,576 | 32,768 | 7aca |
 
-There were no differences in 268,435,456 register reads, 65,536 pairs or 128 full memory comparisons. In a separate build, flipping bit zero of the right sample at clock 2,048 produced status 1 at exactly that clock. The [five DSP tests](../../consoles/snes/core/dsp/tests.omg) also exercise phase-specific writes and arithmetic. The software reference informed the model's timing. This test cannot validate common assumptions, power-on residues, SPC bus alignment or an analog output path.
+There were no differences in 268,435,456 register reads, 65,536 pairs or 128 full memory comparisons. In a separate build, flipping bit zero of the right sample at clock 2,048 produced status 1 at exactly that clock. The [five DSP tests](../../consoles/snes/core/audio/dsp/tests.omg) also exercise phase-specific writes and arithmetic. The software reference informed the model's timing. This test cannot validate common assumptions, power-on residues, SPC bus alignment or an analog output path.
 
 ## Replays and performance
 
@@ -1014,7 +1014,7 @@ Smoke mode ignores keyboard controls and still handles window close. The 180-fie
 
 ### Character row performance
 
-In a 1 ms sampling profile of the Secret of Mana replay, the background lookup accounted for 496 of 1,553 top-of-stack samples. It decoded map attributes and bitplanes for individual pixels. In `891492c`, both screens use [one character row](../../consoles/snes/core/raster/README.md#background-rows). The sprite fetcher uses the same decoder. Full brightness passes through the 15-bit color.
+In a 1 ms sampling profile of the Secret of Mana replay, the background lookup accounted for 496 of 1,553 top-of-stack samples. It decoded map attributes and bitplanes for individual pixels. In `891492c`, both screens use [one character row](../../consoles/snes/core/video/raster/README.md#background-rows). The sprite fetcher uses the same decoder. Full brightness passes through the 15-bit color.
 
 These are median user CPU seconds from `/usr/bin/time -p` on macOS ARM64. For each input the headless runs alternated in the order old, new, new, old, old, new. Each read an extracted image on stdin and wrote the final PPM without trace or checkpoint verification. Host load varied. Elapsed time and desktop pacing can differ.
 
@@ -1220,9 +1220,9 @@ A 180-field desktop smoke run with Kirby Super Star also returned 0.
 
 For the US release of An American Tail, the old model stopped in field 71 at 32,000 Hz. The end of field 70 showed a late NMI after enabling interrupts. The next IRQ dispatch used an uninitialized table index and jumped into WRAM. Changing the APU oscillator to 32,076 Hz let the game advance. Both rates lie within the [observed hardware range](https://snes.nesdev.org/wiki/Timing).
 
-The [sound scheduler](../../consoles/snes/core/smp/driver.omg) previously completed an SPC instruction even when the console observed a port midway through it. This exposed future writes and let future reads see stale input. The [bus adapter](../../consoles/snes/core/smp/slice.omg) now commits only cycles due by the observation time. On resumption it uses the saved read results for the completed prefix and suppresses repeated side effects. The mid-cycle input sample follows the [ares S-SMP memory model](https://github.com/ares-emulator/ares/blob/master/ares/sfc/smp/memory.cpp). Independent hardware measurements are needed for the exact sampling edge and simultaneous writes.
+The [sound scheduler](../../consoles/snes/core/audio/smp/driver.omg) previously completed an SPC instruction even when the console observed a port midway through it. This exposed future writes and let future reads see stale input. The [bus adapter](../../consoles/snes/core/audio/smp/slice.omg) now commits only cycles due by the observation time. On resumption it uses the saved read results for the completed prefix and suppresses repeated side effects. The mid-cycle input sample follows the [ares S-SMP memory model](https://github.com/ares-emulator/ares/blob/master/ares/sfc/smp/memory.cpp). Independent hardware measurements are needed for the exact sampling edge and simultaneous writes.
 
-[Four tests](../../consoles/snes/core/smp/tests.omg) split a word transfer between its two writes, change the input pins just before and after the modeled sample, resume after a read-to-clear timer access and run all 256 opcodes one cycle at a time against uninterrupted execution. The opcode test checks one setup per opcode, including registers and selected bus effects.
+[Four tests](../../consoles/snes/core/audio/smp/tests.omg) split a word transfer between its two writes, change the input pins just before and after the modeled sample, resume after a read-to-clear timer access and run all 256 opcodes one cycle at a time against uninterrupted execution. The opcode test checks one setup per opcode, including registers and selected bus effects.
 
 Before changing console NMI sampling, a control build with correct cycle boundaries but end-of-cycle input sampling still stopped at field 71. Mid-cycle input sampling let the same image reach field 900. This comparison isolates a difference between models. It cannot determine the actual console sampling phase.
 
