@@ -10,16 +10,16 @@ Open [the standalone page](../../../site/agb001.html) to start the built-in draw
 
 ### Map a controller on the web or macOS
 
-1. Open **Settings → Controller** and press a button while the emulator has focus. Use the standalone page in a browser.
-2. **Auto** selects the Steam profile when the host identifies a Steam Controller. If Steam Input presents a generic gamepad, select **Steam Controller** manually. If the controller only moves the mouse, use a gamepad layout in [Steam Input](https://help.steampowered.com/en/faqs/view/33E8-5EDF-24E6-4CFB).
-3. Select a GBA control, then press a button or move a stick. Reusing a primary input swaps the two bindings. **Esc** cancels capture. Press buttons to see the mapped actions light up without sending them to the game. Increase **Dead zone** if the stick drifts.
-4. Close settings to play. Release any controls held during setup before using them in the game. **Reset profile** restores only the selected layout.
+1. In Chrome or Edge, open **Settings → Controller → Connect Steam Controller**, select the Steam Controller and approve the browser prompt. Wake the controller if the receiver is idle. **Settings → Controller → Disconnect** stops the direct connection.
+2. If your controller already appears as a gamepad, select **Steam Controller** under **Settings → Controller**. **Auto** selects that profile when the host identifies the device. Steam Input can also present a generic gamepad.
+3. Select a handheld control, then press a button or move a stick. Reusing a primary input swaps the two bindings. **Esc** cancels capture. Press buttons to see the mapped actions light up without sending them to the game. Increase **Dead zone** if the stick drifts.
+4. Close settings to play. Release held controls before using them in the game. **Reset profile** restores only the selected layout.
 
-Standard starts with A and B and a 35% stick dead zone. Steam Controller uses A and X and a 20% dead zone. The left stick mirrors the directional pad and the triggers mirror the bumpers until those bindings are reassigned. The profiles save separately in the current browser’s local storage or macOS user defaults. They do not sync across hosts.
+The Steam profile follows the positions on the handheld. Press the controller’s **B** for handheld **A**, and **A** for handheld **B**. **X** and **Y** are free for remapping. The left stick mirrors the directional pad and the triggers mirror the bumpers until those bindings are reassigned. The default dead zone is 20% for Steam Controller and 35% for Standard. Each host saves its own profiles.
 
-[controller.omg](controller.omg) owns capture, profiles, dead zones and button mapping. The browser supplies up to 32 buttons and four axes from the Gamepad API. [controller_macos.omg](controller_macos.omg) supplies the equivalent standard inputs from GCExtendedGamepad. To use grips or trackpads that the host does not expose individually, assign them to gamepad inputs in Steam Input.
+[controller.omg](controller.omg) owns capture, profiles, dead zones and mapping. [steam_controller.omg](steam_controller.omg) decodes Valve’s 2026 controller reports, including grip and trackpad clicks. The browser reads the vendor gamepad collection through WebHID with user permission and sends no commands to the device. It also supports standard gamepads through the Gamepad API. [controller_macos.omg](controller_macos.omg) supplies standard inputs from GCExtendedGamepad on macOS.
 
-Open **Settings → States and devices** for quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
+Open **Settings → Saves and devices** for battery save import and export, quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
 
 **Workbench** opens an angled view of the running handheld. Search the component list (under **Parts** on small screens), fold a group with its arrow, or select a part to fly in and inspect its live readings. The activity graph shows cartridge ROM reads normalized to 100 ms. **Pull back** returns to the overview. The screen stays aligned through 75% on **Explode**. Slide farther to separate the lens and LCD, or choose **Assemble** and **Bottom** to inspect the power switch, headphone jack and volume wheel.
 
@@ -42,6 +42,23 @@ The macOS host [desktop.omg](desktop.omg) submits the background, opaque and tra
 [wasm.omg](wasm.omg) exports the session, input, `tick`, `paint` and pointers into WebAssembly linear memory. The page calls these exports and reads the mesh, part transforms, camera uniforms and 240 × 160 BGR555 framebuffer through typed arrays. Its JavaScript host uploads the buffers to the browser's WebGPU API and runs WGSL shaders. WebGL2 and software rendering are fallbacks. Fullscreen reads the LCD buffer directly and skips rendering the shell. Keyboard, controller, audio and saves all use the same session across views.
 
 The browser replays `studio_overlay` and `studio_diagram` on device-resolution canvases. `studio_outline` returns Scribe glyph outlines and [console icon paths](console_icons.omg) in 26.6 fixed-point coordinates. The browser caches them as local `Path2D` objects. `studio_targets` supplies rectangles, names, roles and values for transparent HTML controls so keyboard focus, screen readers, ranges and text entry work with the browser. `studio_activate` handles the selected target in Omega and returns any required browser operation for the same user gesture.
+
+The browser sizes the overlay and workbench diagrams from the physical content box. Where the browser only reports CSS pixels, it scales the fractional bounds before rounding each edge. Positions stay in logical pixels for input. The renderer aligns text runs to physical pixels and keeps the spacing within each run at Scribe’s full precision. The emulator LCD and pixel-art backdrop have separate resolutions.
+
+PCB and Fit use the same drawing commands in Overview and Detail. [Board information](board_information.omg) supplies the live probe, layer legend and design-rule count. Only the copper, substrate and components use a software surface. The browser reserves a reusable 64 MiB surface on first PCB use and copies its rendered region directly to the canvas at display resolution, up to 16 megapixels and 8192 pixels per side. Changing a layer, board, probe, signal or viewport invalidates the cached pixels. The frame counter can update independently.
+
+### Interface font
+
+[ui_font.omg](ui_font.omg) embeds an ASCII subset of [Inter](https://github.com/google/fonts/tree/main/ofl/inter) by The Inter Project Authors. Both hosts render a single outline per glyph. The subset includes the [SIL Open Font License 1.1](../../../site/Inter-OFL.txt) in its TrueType name table. The font loads from the application image and needs no network access.
+
+To reproduce the subset, start with `Inter[opsz,wght].ttf` (SHA-256 `29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031`). Use FontTools to set the optical size and weight, then keep the printable ASCII characters.
+
+```text
+fonttools varLib.instancer "Inter[opsz,wght].ttf" wght=520 opsz=14 -o InterMedium.ttf
+fonttools subset InterMedium.ttf --unicodes=U+0020-007E --no-hinting --layout-features= --drop-tables+=GSUB,GPOS,GDEF,STAT --output-file=ui.ttf
+```
+
+Store the copyright and license from `Inter-OFL.txt` as name ID 13 (platform 1, encoding 0, language 0). Encode the resulting TrueType bytes with `\xNN` escapes in the Omega literal. The shared font buffer holds 16 KiB.
 
 ### Check shared behavior
 
