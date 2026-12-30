@@ -1,0 +1,1252 @@
+// Pure-Omega Combinatorial RDP Silicon Matrix & Angrylion Oracle Auditor (`nostalgia_n64_rdp_audit`).
+//
+// Usage:
+//   nostalgia_n64_rdp_audit [--matrix] [--oracle /tmp/angrylion_oracle/rdp_oracle] [--cat <0..13>] [--verbose]
+
+use matrix.omg as mat;
+use {nostalgia_n64_core}/rcp/rcp.omg as rcp_io;
+use {nostalgia_n64_core}/rdp/rdp.omg as n64_rdp;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/process/process_exit.omg as proc_exit;
+use {system}/arguments/arguments.omg as args_svc;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/time/time_host.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+
+const MAGIC_IN: u32 = 0x414C_5244u32;  // "DRLA"
+const MAGIC_OUT: u32 = 0x414C_5245u32; // "ERLA"
+const BATCH_IN_CAP: u64 = 48_000_000u64;
+const BATCH_OUT_CAP: u64 = 12_000_000u64;
+
+data AuditOptions {
+    mode: u32; // 0 = emit-batch, 1 = compare-batch
+    batch_path: [u8; 512];
+    batch_len: u64;
+    filter_cat: u32; // 0xFFFF_FFFF = all
+    verbose: bool8;
+}
+
+data CatStats [copy] {
+    total: u32;
+    pass_all: u32;
+    pass_rdram_only: u32;
+    fail_color: u32;
+    fail_z: u32;
+    fail_hidden_only: u32;
+}
+
+data CaseDiff [copy] {
+    color_diff_bytes: u32;
+    z_diff_bytes: u32;
+    hidden_diff_bytes: u32;
+    first_off: u32;
+    first_ours: u8;
+    first_al: u8;
+}
+
+machine min_u64(a: u64, b: u64) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a < b { true -> a, false -> b }
+}
+
+machine copy_bytes(dst: @mutable [u8], dst_off: u64, src: @[u8], src_off: u64, len: u64) reaches none {
+    transition (dst_off <= dst.length) && (src_off <= src.length) {
+        false -> {},
+        true -> start_cp(dst, dst_off, src, src_off, len)
+    }
+
+    machine start_cp(dst: @mutable [u8], dst_off: u64, src: @[u8], src_off: u64, len: u64)
+        requires dst_off <= dst.length && src_off <= src.length
+        reaches none
+    {
+        let lim: u64 = min_u64(len, min_u64(dst.length - dst_off, src.length - src_off));
+        loop_cp(dst, dst_off, src, src_off, 0u64, lim);
+    }
+
+    machine loop_cp(dst: @mutable [u8], dst_off: u64, src: @[u8], src_off: u64, i: u64, lim: u64)
+        requires i <= lim && dst_off <= dst.length && lim <= dst.length - dst_off && src_off <= src.length && lim <= src.length - src_off
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> step_cp(dst, dst_off, src, src_off, i, lim)
+        }
+        machine step_cp(dst: @mutable [u8], dst_off: u64, src: @[u8], src_off: u64, i: u64, lim: u64)
+            requires i < lim && dst_off <= dst.length && lim <= dst.length - dst_off && src_off <= src.length && lim <= src.length - src_off
+            terminates by lim - i
+            reaches none
+        {
+            dst[dst_off + i] = src[src_off + i];
+            loop_cp(dst, dst_off, src, src_off, i + 1u64, lim);
+        }
+    }
+}
+
+machine push_u32_le(buf: @mutable [u8], pos: @mutable u64, v: u32) reaches none {
+    let p: u64 = $pos;
+    transition (p <= buf.length) && ((buf.length - p) >= 4u64) {
+        false -> {},
+        true -> write4(buf, pos, p, v)
+    }
+    machine write4(buf: @mutable [u8], pos: @mutable u64, p: u64, v: u32)
+        requires p <= buf.length && (buf.length - p) >= 4u64
+        reaches none
+    {
+        buf[p] = (v & 0xFFu32) as u8;
+        buf[p + 1u64] = ((v >> 8u32) & 0xFFu32) as u8;
+        buf[p + 2u64] = ((v >> 16u32) & 0xFFu32) as u8;
+        buf[p + 3u64] = ((v >> 24u32) & 0xFFu32) as u8;
+        $pos = p + 4u64;
+    }
+}
+
+machine read_u32_le(buf: @[u8], pos: @mutable u64) -> u32 reaches none {
+    let p: u64 = $pos;
+    transition (p <= buf.length) && ((buf.length - p) >= 4u64) {
+        false -> 0u32,
+        true -> load4(buf, pos, p)
+    }
+    machine load4(buf: @[u8], pos: @mutable u64, p: u64) -> u32
+        requires p <= buf.length && (buf.length - p) >= 4u64
+        reaches none
+    {
+        let b0: u32 = buf[p] as u32;
+        let b1: u32 = buf[p + 1u64] as u32;
+        let b2: u32 = buf[p + 2u64] as u32;
+        let b3: u32 = buf[p + 3u64] as u32;
+        $pos = p + 4u64;
+        b0 | (b1 <<% 8u32) | (b2 <<% 16u32) | (b3 <<% 24u32)
+    }
+}
+
+machine bytes_eq(a: @[u8], b: @[u8]) -> bool8 reaches none {
+    transition a.length != b.length {
+        true -> false,
+        false -> loop_eq(a, b, 0u64)
+    }
+    machine loop_eq(a: @[u8], b: @[u8], i: u64) -> bool8
+        requires a.length == b.length && i <= a.length
+        terminates by a.length - i
+        reaches none
+    {
+        transition i < a.length {
+            false -> true,
+            true -> check_b(a, b, i)
+        }
+        machine check_b(a: @[u8], b: @[u8], i: u64) -> bool8
+            requires a.length == b.length && i < a.length
+            terminates by a.length - i
+            reaches none
+        {
+            transition a[i] == b[i] {
+                false -> false,
+                true -> loop_eq(a, b, i + 1u64)
+            }
+        }
+    }
+}
+
+machine parse_u32_decimal(s: @[u8]) -> u32 reaches none {
+    transition s.length == 0u64 {
+        true -> 0xFFFF_FFFFu32,
+        false -> loop_d(s, 0u64, 0u32)
+    }
+    machine loop_d(s: @[u8], i: u64, acc: u32) -> u32
+        requires i <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        transition i < s.length {
+            false -> acc,
+            true -> step_d(s, i, acc)
+        }
+        machine step_d(s: @[u8], i: u64, acc: u32) -> u32
+            requires i < s.length
+            terminates by s.length - i
+            reaches none
+        {
+            let ch: u8 = s[i];
+            transition (ch >= 48u8) && (ch <= 57u8) {
+                false -> 0xFFFF_FFFFu32,
+                true -> loop_d(s, i + 1u64, (acc *% 10u32) +% ((ch -% 48u8) as u32))
+            }
+        }
+    }
+}
+
+// --- Filesystem helpers ---
+
+machine read_file_bytes(path: @[u8], dst: @mutable [u8]) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
+    transition ok_path {
+        false -> 0u64,
+        true -> blocks? do_open(path as + |fs_paths|::Path, dst)
+    }
+
+    machine do_open(vp: @[u8] in |fs_paths|::Path, dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opts: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
+            read: true,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false
+        };
+        let res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(vp, opts);
+        transition res {
+            |filesystem|::OpenResult::Error { .. } -> 0u64,
+            |filesystem|::OpenResult::Ok { file } -> blocks? read_and_close(file, dst)
+        }
+    }
+
+    machine read_and_close(file: |filesystem|::File, dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let n: u64 = blocks? read_loop(file, dst, 0u64);
+        _ = blocks? |filesystem|::Filesystem::close(file);
+        n
+    }
+
+    machine read_loop(file: |filesystem|::File, dst: @mutable [u8], off: u64) -> u64
+        requires off <= dst.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition off < dst.length {
+            false -> off,
+            true -> blocks? read_chunk(file, dst, off)
+        }
+    }
+
+    machine read_chunk(file: |filesystem|::File, dst: @mutable [u8], off: u64) -> u64
+        requires off < dst.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let cap: u64 = dst.length;
+        let rem: u64 = cap - off;
+        let io: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::read(file, @mutable dst[off..cap], rem);
+        transition io {
+            |filesystem|::IoResult::Error { .. } -> off,
+            |filesystem|::IoResult::Ok { count } -> blocks? adv_r(file, dst, off, count, rem)
+        }
+    }
+
+    machine adv_r(file: |filesystem|::File, dst: @mutable [u8], off: u64, count: u64, rem: u64) -> u64
+        requires off < dst.length && rem == dst.length - off
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition (count == 0u64) || (count > rem) {
+            true -> off,
+            false -> blocks? read_loop(file, dst, off + count)
+        }
+    }
+}
+
+machine write_file_bytes(path: @[u8], data: @[u8]) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
+    transition ok_path {
+        false -> false,
+        true -> blocks? do_write(path as + |fs_paths|::Path, data)
+    }
+
+    machine do_write(vp: @[u8] in |fs_paths|::Path, data: @[u8]) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opts: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
+            read: false,
+            write: true,
+            append: false,
+            truncate: true,
+            create: true,
+            create_new: false
+        };
+        let res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(vp, opts);
+        transition res {
+            |filesystem|::OpenResult::Error { .. } -> false,
+            |filesystem|::OpenResult::Ok { file } -> blocks? emit(file, data)
+        }
+    }
+
+    machine emit(file: |filesystem|::File, data: @[u8]) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let ok: bool8 = blocks? write_loop(file, data, 0u64);
+        _ = blocks? |filesystem|::Filesystem::close(file);
+        ok
+    }
+
+    machine write_loop(file: |filesystem|::File, data: @[u8], written: u64) -> bool8
+        requires written <= data.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        transition written < data.length {
+            false -> true,
+            true -> blocks? write_chunk(file, data, written)
+        }
+    }
+
+    machine write_chunk(file: |filesystem|::File, data: @[u8], written: u64) -> bool8
+        requires written < data.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let rem: u64 = data.length - written;
+        let io: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::write(file, @data[written..data.length]);
+        transition io {
+            |filesystem|::IoResult::Error { .. } -> false,
+            |filesystem|::IoResult::Ok { count } -> blocks? adv_w(file, data, written, count, rem)
+        }
+    }
+
+    machine adv_w(file: |filesystem|::File, data: @[u8], written: u64, count: u64, rem: u64) -> bool8
+        requires written < data.length && rem == data.length - written
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        transition (count == 0u64) || (count > rem) {
+            true -> false,
+            false -> blocks? write_loop(file, data, written + count)
+        }
+    }
+}
+
+// --- CPU RDP runner ---
+
+machine run_case_nostalgia_cpu(
+    c: @|mat|::AuditCase,
+    rdram: @mutable [u8],
+    hidden: @mutable [u8],
+    dmem: @mutable [u8; 4096]
+)
+    reaches none
+{
+    |mat|::seed_case_memory(rdram, hidden, c.seed_variant);
+    mutable rdp: |n64_rdp|::RdpState = |n64_rdp|::create_rdp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    let cmd_words: u64 = c.cmd_len as u64;
+    pack_cmds_be(dmem, c, 0u64, cmd_words);
+    let cmd_bytes: u32 = ((cmd_words *% 4u64) & 0xFFFFu64) as u32;
+    |n64_rdp|::write_dp(@mutable rdp, @mutable io, rdram, hidden, @$dmem, 0x0Cu32, 0x0002u32);
+    |n64_rdp|::write_dp(@mutable rdp, @mutable io, rdram, hidden, @$dmem, 0x00u32, 0u32);
+    |n64_rdp|::write_dp(@mutable rdp, @mutable io, rdram, hidden, @$dmem, 0x04u32, cmd_bytes);
+
+    machine pack_cmds_be(dmem: @mutable [u8; 4096], c: @|mat|::AuditCase, i: u64, lim: u64)
+        requires i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition (i < lim) && (i < |mat|::MAX_CMD_U32) {
+            false -> {},
+            true -> step_pack(dmem, c, i, lim)
+        }
+        machine step_pack(dmem: @mutable [u8; 4096], c: @|mat|::AuditCase, i: u64, lim: u64)
+            requires i < lim && i < |mat|::MAX_CMD_U32
+            terminates by lim - i
+            reaches none
+        {
+            let w: u32 = c.cmds[i];
+            let off: u64 = i * 4u64;
+            dmem[off] = ((w >> 24u32) & 0xFFu32) as u8;
+            dmem[off + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+            dmem[off + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+            dmem[off + 3u64] = (w & 0xFFu32) as u8;
+            pack_cmds_be(dmem, c, i + 1u64, lim);
+        }
+    }
+}
+
+machine compare_case_outputs(
+    ours_rdram: @[u8],
+    ours_hidden: @[u8],
+    al_out: @[u8],
+    al_rdram_off: u64,
+    al_hidden_off: u64,
+    out_bytes: u64,
+    out_hidden_bytes: u64
+) -> CaseDiff
+    reaches none
+{
+    mutable diff: CaseDiff = CaseDiff { .. };
+    match (|mat|::CASE_OUT_OFFSET <= ours_rdram.length) && (al_rdram_off <= al_out.length) {
+        true -> start_dr(ours_rdram, al_out, al_rdram_off, out_bytes, @mutable diff),
+        false -> {}
+    };
+    let h_start: u64 = |mat|::CASE_OUT_OFFSET >> 3u64;
+    match (h_start <= ours_hidden.length) && (al_hidden_off <= al_out.length) {
+        true -> start_dh(ours_hidden, al_out, al_hidden_off, h_start, out_hidden_bytes, @mutable diff),
+        false -> {}
+    };
+    diff
+
+    machine start_dr(ours: @[u8], al: @[u8], al_base: u64, out_bytes: u64, d: @mutable CaseDiff)
+        requires |mat|::CASE_OUT_OFFSET <= ours.length && al_base <= al.length
+        reaches none
+    {
+        let r_lim: u64 = min_u64(out_bytes, min_u64(ours.length - |mat|::CASE_OUT_OFFSET, al.length - al_base));
+        diff_rdram(ours, al, al_base, 0u64, r_lim, d);
+    }
+
+    machine start_dh(ours: @[u8], al: @[u8], al_base: u64, h_start: u64, out_hidden_bytes: u64, d: @mutable CaseDiff)
+        requires h_start <= ours.length && al_base <= al.length
+        reaches none
+    {
+        let h_lim: u64 = min_u64(out_hidden_bytes, min_u64(ours.length - h_start, al.length - al_base));
+        diff_hidden(ours, al, al_base, h_start, 0u64, h_lim, d);
+    }
+
+    machine diff_rdram(
+        ours: @[u8], al: @[u8], al_base: u64, i: u64, lim: u64, d: @mutable CaseDiff
+    )
+        requires i <= lim && |mat|::CASE_OUT_OFFSET <= ours.length && lim <= ours.length - |mat|::CASE_OUT_OFFSET && al_base <= al.length && lim <= al.length - al_base
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> step_dr(ours, al, al_base, i, lim, d)
+        }
+        machine step_dr(
+            ours: @[u8], al: @[u8], al_base: u64, i: u64, lim: u64, d: @mutable CaseDiff
+        )
+            requires i < lim && |mat|::CASE_OUT_OFFSET <= ours.length && lim <= ours.length - |mat|::CASE_OUT_OFFSET && al_base <= al.length && lim <= al.length - al_base
+            terminates by lim - i
+            reaches none
+        {
+            let ov: u8 = ours[|mat|::CASE_OUT_OFFSET + i];
+            let av: u8 = al[al_base + i];
+            match ov != av {
+                true -> record_rdram_diff(d, i, ov, av),
+                false -> {}
+            };
+            diff_rdram(ours, al, al_base, i + 1u64, lim, d);
+        }
+    }
+
+    machine record_rdram_diff(d: @mutable CaseDiff, rel_i: u64, ov: u8, av: u8) reaches none {
+        match (d.color_diff_bytes == 0u32) && (d.z_diff_bytes == 0u32) {
+            true -> {
+                d.first_off = ((|mat|::CASE_OUT_OFFSET +% rel_i) & 0xFFFF_FFFFu64) as u32;
+                d.first_ours = ov;
+                d.first_al = av;
+            },
+            false -> {}
+        };
+        match rel_i < 0x2000u64 {
+            true -> { d.color_diff_bytes = d.color_diff_bytes +% 1u32; },
+            false -> { d.z_diff_bytes = d.z_diff_bytes +% 1u32; }
+        };
+    }
+
+    machine diff_hidden(
+        ours: @[u8], al: @[u8], al_base: u64, h_start: u64, i: u64, lim: u64, d: @mutable CaseDiff
+    )
+        requires i <= lim && h_start <= ours.length && lim <= ours.length - h_start && al_base <= al.length && lim <= al.length - al_base
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> step_dh(ours, al, al_base, h_start, i, lim, d)
+        }
+        machine step_dh(
+            ours: @[u8], al: @[u8], al_base: u64, h_start: u64, i: u64, lim: u64, d: @mutable CaseDiff
+        )
+            requires i < lim && h_start <= ours.length && lim <= ours.length - h_start && al_base <= al.length && lim <= al.length - al_base
+            terminates by lim - i
+            reaches none
+        {
+            let ov: u8 = ours[h_start + i];
+            let av: u8 = al[al_base + i];
+            match ov != av {
+                true -> { d.hidden_diff_bytes = d.hidden_diff_bytes +% 1u32; },
+                false -> {}
+            };
+            diff_hidden(ours, al, al_base, h_start, i + 1u64, lim, d);
+        }
+    }
+}
+
+// --- Console formatting helpers ---
+
+machine append_bytes(dst: @mutable [u8], pos: @mutable u64, s: @[u8]) reaches none {
+    let p: u64 = $pos;
+    copy_bytes(dst, p, s, 0u64, s.length);
+    $pos = min_u64(dst.length, p +% s.length);
+}
+
+machine append_u64(dst: @mutable [u8], pos: @mutable u64, v: u64) reaches none {
+    mutable tmp: [u8; 24];
+    let n: u64 = fmt_rev(@mutable tmp, v, 0u64);
+    emit_rev(dst, pos, @tmp, n);
+
+    machine fmt_rev(tmp: @mutable [u8; 24], val: u64, idx: u64) -> u64
+        requires idx <= 23u64
+        ensures result <= 24u64
+        terminates by 24u64 - idx
+        reaches none
+    {
+        transition (val == 0u64) && (idx > 0u64) {
+            true -> idx,
+            false -> write_dig(tmp, val, idx)
+        }
+        machine write_dig(tmp: @mutable [u8; 24], val: u64, idx: u64) -> u64
+            requires idx <= 23u64
+            ensures result <= 24u64
+            terminates by 24u64 - idx
+            reaches none
+        {
+            transition idx < 23u64 {
+                false -> idx,
+                true -> do_dig(tmp, val, idx)
+            }
+            machine do_dig(tmp: @mutable [u8; 24], val: u64, idx: u64) -> u64
+                requires idx < 23u64
+                ensures result <= 24u64
+                terminates by 23u64 - idx
+                reaches none
+            {
+                tmp[idx] = (48u64 + (val % 10u64)) as u8;
+                fmt_rev(tmp, val / 10u64, idx + 1u64)
+            }
+        }
+    }
+
+    machine emit_rev(dst: @mutable [u8], pos: @mutable u64, tmp: @[u8; 24], rem: u64)
+        requires rem <= 24u64
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u64 {
+            true -> {},
+            false -> step_er(dst, pos, tmp, rem)
+        }
+        machine step_er(dst: @mutable [u8], pos: @mutable u64, tmp: @[u8; 24], rem: u64)
+            requires rem > 0u64 && rem <= 24u64
+            terminates by rem
+            reaches none
+        {
+            let p: u64 = $pos;
+            match p < dst.length {
+                true -> write_one(dst, pos, p, tmp[rem - 1u64]),
+                false -> {}
+            };
+            emit_rev(dst, pos, tmp, rem - 1u64);
+        }
+        machine write_one(dst: @mutable [u8], pos: @mutable u64, p: u64, b: u8)
+            requires p < dst.length
+            reaches none
+        {
+            dst[p] = b;
+            $pos = p + 1u64;
+        }
+    }
+}
+
+machine append_hex_u8(dst: @mutable [u8], pos: @mutable u64, v: u8) reaches none {
+    let hex: @[u8] = @"0123456789ABCDEF"[..];
+    let p: u64 = $pos;
+    transition (p <= dst.length) && ((dst.length - p) >= 2u64) && (hex.length >= 16u64) {
+        false -> {},
+        true -> put2(dst, pos, p, hex, v)
+    }
+    machine put2(dst: @mutable [u8], pos: @mutable u64, p: u64, hex: @[u8], v: u8)
+        requires p <= dst.length && (dst.length - p) >= 2u64 && hex.length >= 16u64
+        reaches none
+    {
+        dst[p] = hex[((v >> 4u8) & 15u8) as u64];
+        dst[p + 1u64] = hex[(v & 15u8) as u64];
+        $pos = p + 2u64;
+    }
+}
+
+machine append_hex_u16(dst: @mutable [u8], pos: @mutable u64, v: u16) reaches none {
+    append_hex_u8(dst, pos, ((v >> 8u16) & 0xFFu16) as u8);
+    append_hex_u8(dst, pos, (v & 0xFFu16) as u8);
+}
+
+machine read_arg_buf(idx: u64, dst: @mutable [u8]) -> u64
+    ensures result <= dst.length
+    reaches |proc_auth|::ProcessArguments
+{
+    let res: |args_svc|::ArgumentRead = |args_svc|::ProcessArgumentReader::read_argument(idx, dst);
+    transition res {
+        |args_svc|::ArgumentRead::Ok { length } -> min_u64(length, dst.length),
+        _ -> 0u64
+    }
+}
+
+machine parse_options(opts: @mutable AuditOptions)
+    reaches |proc_auth|::ProcessArguments
+{
+    let def_b: @[u8] = @"/tmp/n64_rdp_audit_in.bin"[..];
+    copy_bytes(@mutable opts.batch_path[..], 0u64, def_b, 0u64, def_b.length);
+    opts.batch_len = def_b.length;
+    opts.mode = 0u32;
+    opts.filter_cat = 0xFFFF_FFFFu32;
+    opts.verbose = false;
+    parse_loop(1u64, 16u64, opts);
+
+    machine parse_loop(i: u64, lim: u64, opts: @mutable AuditOptions)
+        requires i <= lim
+        terminates by lim - i
+        reaches |proc_auth|::ProcessArguments
+    {
+        transition i < lim {
+            false -> {},
+            true -> step_arg(i, lim, opts)
+        }
+        machine step_arg(i: u64, lim: u64, opts: @mutable AuditOptions)
+            requires i < lim
+            terminates by lim - i
+            reaches |proc_auth|::ProcessArguments
+        {
+            mutable a_buf: [u8; 512];
+            let a_len: u64 = read_arg_buf(i, @mutable a_buf[..]);
+            let next_i: u64 = match a_len == 0u64 {
+                true -> lim,
+                false -> process_one(@a_buf[0u64..a_len], i, lim, opts)
+            };
+            parse_loop(next_i, lim, opts);
+        }
+        machine process_one(arg: @[u8], i: u64, lim: u64, opts: @mutable AuditOptions) -> u64
+            requires i < lim
+            ensures result > i && result <= lim
+            reaches |proc_auth|::ProcessArguments
+        {
+            let next_i: u64 = match bytes_eq(arg, @"--verbose"[..]) || bytes_eq(arg, @"-v"[..]) {
+                true -> {
+                    opts.verbose = true;
+                    i + 1u64
+                },
+                false -> match bytes_eq(arg, @"--emit-batch"[..]) && ((i + 1u64) < lim) {
+                    true -> {
+                        opts.mode = 0u32;
+                        opts.batch_len = read_arg_buf(i + 1u64, @mutable opts.batch_path[..]);
+                        i + 2u64
+                    },
+                    false -> match bytes_eq(arg, @"--compare-batch"[..]) && ((i + 1u64) < lim) {
+                        true -> {
+                            opts.mode = 1u32;
+                            opts.batch_len = read_arg_buf(i + 1u64, @mutable opts.batch_path[..]);
+                            i + 2u64
+                        },
+                        false -> match bytes_eq(arg, @"--cat"[..]) && ((i + 1u64) < lim) {
+                            true -> {
+                                mutable v_buf: [u8; 64];
+                                let v_len: u64 = read_arg_buf(i + 1u64, @mutable v_buf[..]);
+                                opts.filter_cat = parse_u32_decimal(@v_buf[0u64..v_len]);
+                                i + 2u64
+                            },
+                            false -> i + 1u64
+                        }
+                    }
+                }
+            };
+            next_i
+        }
+    }
+}
+
+machine release_opt_u8(alloc: |pages|::ZeroedAllocation<u8>)
+    reaches |virtual_memory|::OsPageMemory
+{
+    match move alloc {
+        |pages|::ZeroedAllocation::Ready { storage as s } -> |pages|::release_plain::<u8>(move s),
+        |pages|::ZeroedAllocation::Failed -> {}
+    };
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments
+        + |proc_auth|::StandardOutput
+        + |proc_auth|::StandardError
+        + |proc_exit|::ProcessExit
+        + |virtual_memory|::OsPageMemory
+        + |time_host|::TimeHost
+        + |fs_auth|::FilesystemContentRead
+        + |fs_auth|::FilesystemContentWrite
+        + |fs_auth|::FilesystemMetadataQuery
+        + |fs_auth|::FilesystemMetadataMutation
+        + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable opts: AuditOptions;
+    parse_options(@mutable opts);
+
+    let a_in: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(BATCH_IN_CAP);
+    let a_out: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(BATCH_OUT_CAP);
+    let a_work: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(131_072u64);
+
+    let rc: i32 = match move a_in {
+        |pages|::ZeroedAllocation::Ready { storage as s_in } -> match move a_out {
+            |pages|::ZeroedAllocation::Ready { storage as s_out } -> match move a_work {
+                |pages|::ZeroedAllocation::Ready { storage as s_work } -> {
+                    mutable b_in: |pages|::PageBuffer<u8> = move s_in;
+                    mutable b_out: |pages|::PageBuffer<u8> = move s_out;
+                    mutable b_work: |pages|::PageBuffer<u8> = move s_work;
+                    let r: i32 = blocks? run_matrix(
+                        @opts,
+                        |pages|::as_mut_slice::<u8>(@mutable b_in),
+                        |pages|::as_mut_slice::<u8>(@mutable b_out),
+                        |pages|::as_mut_slice::<u8>(@mutable b_work)
+                    );
+                    |pages|::release_plain::<u8>(move b_work);
+                    |pages|::release_plain::<u8>(move b_out);
+                    |pages|::release_plain::<u8>(move b_in);
+                    r
+                },
+                |pages|::ZeroedAllocation::Failed -> {
+                    |pages|::release_plain::<u8>(move s_out);
+                    |pages|::release_plain::<u8>(move s_in);
+                    1i32
+                }
+            },
+            |pages|::ZeroedAllocation::Failed -> {
+                release_opt_u8(move a_work);
+                |pages|::release_plain::<u8>(move s_in);
+                1i32
+            }
+        },
+        |pages|::ZeroedAllocation::Failed -> {
+            release_opt_u8(move a_work);
+            release_opt_u8(move a_out);
+            1i32
+        }
+    };
+    |proc_exit|::ProcessExit::exit_process(rc);
+}
+
+machine run_matrix(
+    opts: @AuditOptions,
+    in_buf: @mutable [u8],
+    out_buf: @mutable [u8],
+    work_buf: @mutable [u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput
+        + |proc_auth|::StandardError
+        + |fs_auth|::FilesystemContentRead
+        + |fs_auth|::FilesystemContentWrite
+        + |fs_auth|::FilesystemMetadataQuery
+        + |fs_auth|::FilesystemMetadataMutation
+        + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable all_cases: [|mat|::AuditCase; 640];
+    let total_gen: u64 = |mat|::generate_all_cases(@mutable all_cases[..]);
+
+    mutable sel_indices: [u64; 640];
+    let sel_count: u64 = collect_selected(@all_cases[..], total_gen, opts.filter_cat, @mutable sel_indices[..]);
+
+    let path_len: u64 = min_u64(opts.batch_len, 512u64);
+    let bpath: @[u8] = @opts.batch_path[0u64..path_len];
+
+    let rc_out: i32 = match opts.mode == 0u32 {
+        true -> blocks? emit_batch(@all_cases[..], @sel_indices[..], sel_count, bpath, in_buf, work_buf),
+        false -> blocks? read_and_eval(opts, @all_cases[..], @sel_indices[..], sel_count, bpath, out_buf, work_buf)
+    };
+    rc_out
+
+    machine emit_batch(
+        all_cases: @[|mat|::AuditCase],
+        sel_indices: @[u64],
+        sel_count: u64,
+        in_path: @[u8],
+        in_buf: @mutable [u8],
+        work_buf: @mutable [u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput
+            + |proc_auth|::StandardError
+            + |fs_auth|::FilesystemContentRead
+            + |fs_auth|::FilesystemContentWrite
+            + |fs_auth|::FilesystemMetadataMutation
+            + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable in_pos: u64 = 0u64;
+        push_u32_le(in_buf, @mutable in_pos, MAGIC_IN);
+        push_u32_le(in_buf, @mutable in_pos, (sel_count & 0xFFFF_FFFFu64) as u32);
+        serialize_cases(all_cases, sel_indices, 0u64, sel_count, in_buf, @mutable in_pos, work_buf);
+        let in_len_clamped: u64 = min_u64(in_pos, in_buf.length);
+        let wrote_in: bool8 = blocks? write_file_bytes(in_path, @in_buf[0u64..in_len_clamped]);
+        let rc_e: i32 = match wrote_in {
+            false -> {
+                |stderr|::ErrorConsole::write_line("n64_rdp_audit: failed to write batch input file");
+                2i32
+            },
+            true -> 0i32
+        };
+        rc_e
+    }
+
+    machine read_and_eval(
+        opts: @AuditOptions,
+        all_cases: @[|mat|::AuditCase],
+        sel_indices: @[u64],
+        sel_count: u64,
+        out_path: @[u8],
+        out_buf: @mutable [u8],
+        work_buf: @mutable [u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput
+            + |proc_auth|::StandardError
+            + |fs_auth|::FilesystemContentRead
+            + |fs_auth|::FilesystemContentWrite
+            + |fs_auth|::FilesystemMetadataMutation
+            + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let out_len: u64 = blocks? read_file_bytes(out_path, out_buf);
+        let rc_r: i32 = match out_len < 8u64 {
+            true -> {
+                |stderr|::ErrorConsole::write_line("n64_rdp_audit: failed to read oracle output");
+                4i32
+            },
+            false -> check_and_run(opts, all_cases, sel_indices, sel_count, @out_buf[0u64..min_u64(out_len, out_buf.length)], work_buf)
+        };
+        rc_r
+    }
+
+    machine check_and_run(
+        opts: @AuditOptions,
+        all_cases: @[|mat|::AuditCase],
+        sel_indices: @[u64],
+        sel_count: u64,
+        al_out: @[u8],
+        work_buf: @mutable [u8]
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError
+    {
+        mutable out_pos: u64 = 0u64;
+        let out_magic: u32 = read_u32_le(al_out, @mutable out_pos);
+        let out_count: u32 = read_u32_le(al_out, @mutable out_pos);
+        let rc_c: i32 = match (out_magic != MAGIC_OUT) || ((out_count as u64) != sel_count) {
+            true -> {
+                |stderr|::ErrorConsole::write_line("n64_rdp_audit: oracle magic/count mismatch");
+                5i32
+            },
+            false -> {
+                mutable stats: [CatStats; 14];
+                mutable dmem: [u8; 4096];
+                eval_cases(
+                    all_cases, sel_indices, 0u64, sel_count,
+                    al_out, @mutable out_pos,
+                    work_buf, @mutable dmem, @mutable stats[..], opts.verbose
+                );
+                print_scorecard(@stats[..], sel_count);
+                0i32
+            }
+        };
+        rc_c
+    }
+
+    machine collect_selected(
+        cases: @[|mat|::AuditCase], n: u64, filter_cat: u32, out_idx: @mutable [u64]
+    ) -> u64
+        reaches none
+    {
+        loop_sel(cases, 0u64, n, filter_cat, out_idx, 0u64)
+
+        machine loop_sel(
+            cases: @[|mat|::AuditCase], i: u64, n: u64, filter_cat: u32, out_idx: @mutable [u64], k: u64
+        ) -> u64
+            requires i <= n
+            terminates by n - i
+            reaches none
+        {
+            transition (i < n) && (i < cases.length) && (k < out_idx.length) {
+                false -> k,
+                true -> step_sel(cases, i, n, filter_cat, out_idx, k)
+            }
+            machine step_sel(
+                cases: @[|mat|::AuditCase], i: u64, n: u64, filter_cat: u32, out_idx: @mutable [u64], k: u64
+            ) -> u64
+                requires i < n && i < cases.length && k < out_idx.length
+                terminates by n - i
+                reaches none
+            {
+                let match_c: bool8 = (filter_cat == 0xFFFF_FFFFu32) || (cases[i].cat_id == filter_cat);
+                let next_k: u64 = match match_c {
+                    true -> {
+                        out_idx[k] = i;
+                        k + 1u64
+                    },
+                    false -> k
+                };
+                loop_sel(cases, i + 1u64, n, filter_cat, out_idx, next_k)
+            }
+        }
+    }
+
+    machine serialize_cases(
+        cases: @[|mat|::AuditCase], sel: @[u64], idx: u64, n: u64,
+        in_buf: @mutable [u8], in_pos: @mutable u64, work_buf: @mutable [u8]
+    )
+        requires idx <= n
+        terminates by n - idx
+        reaches none
+    {
+        transition (idx < n) && (idx < sel.length) {
+            false -> {},
+            true -> step_ser(cases, sel, idx, n, in_buf, in_pos, work_buf)
+        }
+        machine step_ser(
+            cases: @[|mat|::AuditCase], sel: @[u64], idx: u64, n: u64,
+            in_buf: @mutable [u8], in_pos: @mutable u64, work_buf: @mutable [u8]
+        )
+            requires idx < n && idx < sel.length
+            terminates by n - idx
+            reaches none
+        {
+            let ci: u64 = sel[idx];
+            match ci < cases.length && work_buf.length >= 73_728u64 {
+                true -> write_one_case(@cases[ci], in_buf, in_pos, work_buf),
+                false -> {}
+            };
+            serialize_cases(cases, sel, idx + 1u64, n, in_buf, in_pos, work_buf);
+        }
+        machine write_one_case(
+            c: @|mat|::AuditCase, in_buf: @mutable [u8], in_pos: @mutable u64, work_buf: @mutable [u8]
+        )
+            requires work_buf.length >= 73_728u64
+            reaches none
+        {
+            |mat|::seed_case_memory(@mutable work_buf[0u64..65_536u64], @mutable work_buf[65_536u64..73_728u64], c.seed_variant);
+            push_u32_le(in_buf, in_pos, |mat|::CASE_RDRAM_BYTES as u32);
+            push_u32_le(in_buf, in_pos, 0u32);
+            push_u32_le(in_buf, in_pos, |mat|::CASE_HIDDEN_BYTES as u32);
+            push_u32_le(in_buf, in_pos, 0u32);
+            push_u32_le(in_buf, in_pos, |mat|::CASE_OUT_OFFSET as u32);
+            push_u32_le(in_buf, in_pos, |mat|::CASE_OUT_BYTES as u32);
+            push_u32_le(in_buf, in_pos, c.cmd_len);
+
+            let p1: u64 = $in_pos;
+            copy_bytes(in_buf, p1, @work_buf[0u64..65_536u64], 0u64, 65_536u64);
+            $in_pos = min_u64(in_buf.length, p1 +% 65_536u64);
+
+            let p2: u64 = $in_pos;
+            copy_bytes(in_buf, p2, @work_buf[65_536u64..73_728u64], 0u64, 8_192u64);
+            $in_pos = min_u64(in_buf.length, p2 +% 8_192u64);
+
+            push_cmds(in_buf, in_pos, c, 0u64, c.cmd_len as u64);
+        }
+        machine push_cmds(in_buf: @mutable [u8], in_pos: @mutable u64, c: @|mat|::AuditCase, j: u64, lim: u64)
+            requires j <= lim
+            terminates by lim - j
+            reaches none
+        {
+            transition (j < lim) && (j < |mat|::MAX_CMD_U32) {
+                false -> {},
+                true -> step_pc(in_buf, in_pos, c, j, lim)
+            }
+            machine step_pc(in_buf: @mutable [u8], in_pos: @mutable u64, c: @|mat|::AuditCase, j: u64, lim: u64)
+                requires j < lim && j < |mat|::MAX_CMD_U32
+                terminates by lim - j
+                reaches none
+            {
+                push_u32_le(in_buf, in_pos, c.cmds[j]);
+                push_cmds(in_buf, in_pos, c, j + 1u64, lim);
+            }
+        }
+    }
+
+    machine eval_cases(
+        cases: @[|mat|::AuditCase], sel: @[u64], idx: u64, n: u64,
+        al_out: @[u8], out_pos: @mutable u64,
+        work_buf: @mutable [u8], dmem: @mutable [u8; 4096],
+        stats: @mutable [CatStats], verbose: bool8
+    )
+        requires idx <= n
+        terminates by n - idx
+        reaches |proc_auth|::StandardOutput
+    {
+        transition (idx < n) && (idx < sel.length) {
+            false -> {},
+            true -> step_eval(cases, sel, idx, n, al_out, out_pos, work_buf, dmem, stats, verbose)
+        }
+        machine step_eval(
+            cases: @[|mat|::AuditCase], sel: @[u64], idx: u64, n: u64,
+            al_out: @[u8], out_pos: @mutable u64,
+            work_buf: @mutable [u8], dmem: @mutable [u8; 4096],
+            stats: @mutable [CatStats], verbose: bool8
+        )
+            requires idx < n && idx < sel.length
+            terminates by n - idx
+            reaches |proc_auth|::StandardOutput
+        {
+            let ci: u64 = sel[idx];
+            let ob: u64 = read_u32_le(al_out, out_pos) as u64;
+            let ohb: u64 = read_u32_le(al_out, out_pos) as u64;
+            let al_rdram_off: u64 = $out_pos;
+            $out_pos = min_u64(al_out.length, al_rdram_off +% ob);
+            let al_hidden_off: u64 = $out_pos;
+            $out_pos = min_u64(al_out.length, al_hidden_off +% ohb);
+
+            match (ci < cases.length) && (work_buf.length >= 73_728u64) {
+                true -> eval_one(@cases[ci], al_out, al_rdram_off, al_hidden_off, ob, ohb, work_buf, dmem, stats, verbose),
+                false -> {}
+            };
+            eval_cases(cases, sel, idx + 1u64, n, al_out, out_pos, work_buf, dmem, stats, verbose);
+        }
+
+        machine eval_one(
+            c: @|mat|::AuditCase, al_out: @[u8], al_rdram_off: u64, al_hidden_off: u64,
+            ob: u64, ohb: u64, work_buf: @mutable [u8], dmem: @mutable [u8; 4096],
+            stats: @mutable [CatStats], verbose: bool8
+        )
+            requires work_buf.length >= 73_728u64
+            reaches |proc_auth|::StandardOutput
+        {
+            run_case_nostalgia_cpu(c, @mutable work_buf[0u64..65_536u64], @mutable work_buf[65_536u64..73_728u64], dmem);
+            let d: CaseDiff = compare_case_outputs(
+                @work_buf[0u64..65_536u64], @work_buf[65_536u64..73_728u64],
+                al_out, al_rdram_off, al_hidden_off, ob, ohb
+            );
+            let cat: u64 = c.cat_id as u64;
+            match cat < stats.length {
+                true -> update_stat(@mutable stats[cat], c, @d, verbose),
+                false -> {}
+            };
+        }
+
+        machine update_stat(st: @mutable CatStats, c: @|mat|::AuditCase, d: @CaseDiff, verbose: bool8)
+            reaches |proc_auth|::StandardOutput
+        {
+            st.total = st.total +% 1u32;
+            let rdram_ok: bool8 = (d.color_diff_bytes == 0u32) && (d.z_diff_bytes == 0u32);
+            let all_ok: bool8 = rdram_ok && (d.hidden_diff_bytes == 0u32);
+            match all_ok {
+                true -> {
+                    st.pass_all = st.pass_all +% 1u32;
+                    st.pass_rdram_only = st.pass_rdram_only +% 1u32;
+                },
+                false -> {
+                    match rdram_ok {
+                        true -> {
+                            st.pass_rdram_only = st.pass_rdram_only +% 1u32;
+                            st.fail_hidden_only = st.fail_hidden_only +% 1u32;
+                        },
+                        false -> {
+                            match d.color_diff_bytes > 0u32 {
+                                true -> { st.fail_color = st.fail_color +% 1u32; },
+                                false -> {}
+                            };
+                            match d.z_diff_bytes > 0u32 {
+                                true -> { st.fail_z = st.fail_z +% 1u32; },
+                                false -> {}
+                            };
+                        }
+                    };
+                    let fail_num: u32 = st.total -% st.pass_all;
+                    match verbose || (fail_num <= 3u32) {
+                        true -> print_case_diff(c, d),
+                        false -> {}
+                    };
+                }
+            };
+        }
+
+        machine print_case_diff(c: @|mat|::AuditCase, d: @CaseDiff)
+            reaches |proc_auth|::StandardOutput
+        {
+            mutable line: [u8; 256];
+            mutable p: u64 = 0u64;
+            append_bytes(@mutable line[..], @mutable p, @"  DIFF "[..]);
+            append_bytes(@mutable line[..], @mutable p, |mat|::category_name(c.cat_id));
+            append_bytes(@mutable line[..], @mutable p, @" #"[..]);
+            append_u64(@mutable line[..], @mutable p, c.sub_id as u64);
+            append_bytes(@mutable line[..], @mutable p, @" color="[..]);
+            append_u64(@mutable line[..], @mutable p, d.color_diff_bytes as u64);
+            append_bytes(@mutable line[..], @mutable p, @" z="[..]);
+            append_u64(@mutable line[..], @mutable p, d.z_diff_bytes as u64);
+            append_bytes(@mutable line[..], @mutable p, @" hid="[..]);
+            append_u64(@mutable line[..], @mutable p, d.hidden_diff_bytes as u64);
+            append_bytes(@mutable line[..], @mutable p, @" @0x"[..]);
+            append_hex_u16(@mutable line[..], @mutable p, (d.first_off & 0xFFFFu32) as u16);
+            append_bytes(@mutable line[..], @mutable p, @" ours=0x"[..]);
+            append_hex_u8(@mutable line[..], @mutable p, d.first_ours);
+            append_bytes(@mutable line[..], @mutable p, @" al=0x"[..]);
+            append_hex_u8(@mutable line[..], @mutable p, d.first_al);
+            append_bytes(@mutable line[..], @mutable p, @"\n"[..]);
+            let plen: u64 = min_u64(p, 256u64);
+            |console|::Console::write(@line[0u64..plen]);
+        }
+    }
+
+    machine print_scorecard(stats: @[CatStats], total_sel: u64)
+        reaches |proc_auth|::StandardOutput
+    {
+        |console|::Console::write_line("");
+        |console|::Console::write_line("=== N64 RDP Combinatorial Silicon Audit vs Angrylion RDP Plus ===");
+        |console|::Console::write_line("Category                 | BitExact (All) | RDRAM Exact | ColorDiff | ZDiff | HidOnly");
+        |console|::Console::write_line("-------------------------+----------------+-------------+-----------+-------+--------");
+        mutable sum_total: u64 = 0u64;
+        mutable sum_all: u64 = 0u64;
+        mutable sum_rdram: u64 = 0u64;
+        mutable sum_color: u64 = 0u64;
+        mutable sum_z: u64 = 0u64;
+        mutable sum_hid: u64 = 0u64;
+        print_rows(stats, 0u64, @mutable sum_total, @mutable sum_all, @mutable sum_rdram, @mutable sum_color, @mutable sum_z, @mutable sum_hid);
+        |console|::Console::write_line("-------------------------+----------------+-------------+-----------+-------+--------");
+
+        mutable line: [u8; 256];
+        mutable p: u64 = 0u64;
+        append_bytes(@mutable line[..], @mutable p, @"TOTAL (" [..]);
+        append_u64(@mutable line[..], @mutable p, total_sel);
+        append_bytes(@mutable line[..], @mutable p, @" cases)"[..]);
+        pad_to(@mutable line[..], @mutable p, 24u64);
+        append_bytes(@mutable line[..], @mutable p, @" | "[..]);
+        append_u64(@mutable line[..], @mutable p, sum_all);
+        append_bytes(@mutable line[..], @mutable p, @"/"[..]);
+        append_u64(@mutable line[..], @mutable p, sum_total);
+        let pct_x100: u64 = match sum_total > 0u64 { true -> (sum_all *% 10_000u64) / sum_total, false -> 0u64 };
+        append_bytes(@mutable line[..], @mutable p, @" ("[..]);
+        append_u64(@mutable line[..], @mutable p, pct_x100 / 100u64);
+        append_bytes(@mutable line[..], @mutable p, @"."[..]);
+        let rem: u64 = pct_x100 % 100u64;
+        match rem < 10u64 { true -> append_bytes(@mutable line[..], @mutable p, @"0"[..]), false -> {} };
+        append_u64(@mutable line[..], @mutable p, rem);
+        append_bytes(@mutable line[..], @mutable p, @"%) | "[..]);
+        append_u64(@mutable line[..], @mutable p, sum_rdram);
+        append_bytes(@mutable line[..], @mutable p, @"/"[..]);
+        append_u64(@mutable line[..], @mutable p, sum_total);
+        append_bytes(@mutable line[..], @mutable p, @" | c="[..]);
+        append_u64(@mutable line[..], @mutable p, sum_color);
+        append_bytes(@mutable line[..], @mutable p, @" z="[..]);
+        append_u64(@mutable line[..], @mutable p, sum_z);
+        append_bytes(@mutable line[..], @mutable p, @" h="[..]);
+        append_u64(@mutable line[..], @mutable p, sum_hid);
+        append_bytes(@mutable line[..], @mutable p, @"\n"[..]);
+        let tlen: u64 = min_u64(p, 256u64);
+        |console|::Console::write(@line[0u64..tlen]);
+
+        machine print_rows(
+            stats: @[CatStats], i: u64,
+            s_tot: @mutable u64, s_all: @mutable u64, s_rd: @mutable u64,
+            s_c: @mutable u64, s_z: @mutable u64, s_h: @mutable u64
+        )
+            requires i <= |mat|::CAT_COUNT
+            terminates by |mat|::CAT_COUNT - i
+            reaches |proc_auth|::StandardOutput
+        {
+            transition (i < |mat|::CAT_COUNT) && (i < stats.length) {
+                false -> {},
+                true -> step_row(stats, i, s_tot, s_all, s_rd, s_c, s_z, s_h)
+            }
+            machine step_row(
+                stats: @[CatStats], i: u64,
+                s_tot: @mutable u64, s_all: @mutable u64, s_rd: @mutable u64,
+                s_c: @mutable u64, s_z: @mutable u64, s_h: @mutable u64
+            )
+                requires i < |mat|::CAT_COUNT && i < stats.length
+                terminates by |mat|::CAT_COUNT - i
+                reaches |proc_auth|::StandardOutput
+            {
+                let st: CatStats = stats[i];
+                match st.total > 0u32 {
+                    true -> {
+                        $s_tot = $s_tot +% (st.total as u64);
+                        $s_all = $s_all +% (st.pass_all as u64);
+                        $s_rd = $s_rd +% (st.pass_rdram_only as u64);
+                        $s_c = $s_c +% (st.fail_color as u64);
+                        $s_z = $s_z +% (st.fail_z as u64);
+                        $s_h = $s_h +% (st.fail_hidden_only as u64);
+
+                        mutable row: [u8; 256];
+                        mutable p: u64 = 0u64;
+                        append_bytes(@mutable row[..], @mutable p, |mat|::category_name((i & 0xFFFF_FFFFu64) as u32));
+                        pad_to(@mutable row[..], @mutable p, 24u64);
+                        append_bytes(@mutable row[..], @mutable p, @" | "[..]);
+                        append_u64(@mutable row[..], @mutable p, st.pass_all as u64);
+                        append_bytes(@mutable row[..], @mutable p, @"/"[..]);
+                        append_u64(@mutable row[..], @mutable p, st.total as u64);
+                        pad_to(@mutable row[..], @mutable p, 41u64);
+                        append_bytes(@mutable row[..], @mutable p, @" | "[..]);
+                        append_u64(@mutable row[..], @mutable p, st.pass_rdram_only as u64);
+                        append_bytes(@mutable row[..], @mutable p, @"/"[..]);
+                        append_u64(@mutable row[..], @mutable p, st.total as u64);
+                        pad_to(@mutable row[..], @mutable p, 55u64);
+                        append_bytes(@mutable row[..], @mutable p, @" | "[..]);
+                        append_u64(@mutable row[..], @mutable p, st.fail_color as u64);
+                        pad_to(@mutable row[..], @mutable p, 67u64);
+                        append_bytes(@mutable row[..], @mutable p, @" | "[..]);
+                        append_u64(@mutable row[..], @mutable p, st.fail_z as u64);
+                        pad_to(@mutable row[..], @mutable p, 75u64);
+                        append_bytes(@mutable row[..], @mutable p, @" | "[..]);
+                        append_u64(@mutable row[..], @mutable p, st.fail_hidden_only as u64);
+                        append_bytes(@mutable row[..], @mutable p, @"\n"[..]);
+                        let rlen: u64 = min_u64(p, 256u64);
+                        |console|::Console::write(@row[0u64..rlen]);
+                    },
+                    false -> {}
+                };
+                print_rows(stats, i + 1u64, s_tot, s_all, s_rd, s_c, s_z, s_h);
+            }
+        }
+
+        machine pad_to(dst: @mutable [u8], pos: @mutable u64, target: u64)
+            reaches none
+        {
+            let cur: u64 = $pos;
+            pad_loop(dst, pos, cur, target);
+
+            machine pad_loop(dst: @mutable [u8], pos: @mutable u64, cur: u64, target: u64)
+                terminates by target -| cur
+                reaches none
+            {
+                transition (cur < target) && (cur < dst.length) {
+                    false -> {},
+                    true -> step_pad(dst, pos, cur, target)
+                }
+            }
+            machine step_pad(dst: @mutable [u8], pos: @mutable u64, cur: u64, target: u64)
+                requires cur < target && cur < dst.length
+                terminates by target -| cur
+                reaches none
+            {
+                dst[cur] = 32u8;
+                $pos = cur + 1u64;
+                pad_loop(dst, pos, cur + 1u64, target);
+            }
+        }
+    }
+}
