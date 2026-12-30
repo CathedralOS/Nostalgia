@@ -8,6 +8,32 @@ $200000–$203FFF and $200000–$20FFFF windows, respectively.
 device type and range. [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L400-L412)
 also enables separate SRAM at power-on.
 
+## Fixed ROM chip selects
+
+The [split ROM decoder](split_rom.omg) selects a layout once at power.
+It keeps the source bytes intact. The CPU, undriven bus preview, VDP
+memory DMA and Z80 bank reads all consult the same mapping. A direct
+read from a file offset would be incorrect even inside the file.
+
+* [Two 256 KiB chips](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L373-L389)
+  with product `00004054-01` and checksum `$A4B3` use A20 for chip
+  selection. Only A0–A17 address bytes within a chip. A18, A19 and
+  A21 repeat the data. The second chip starts at file offset `$40000`
+  in a 512 KiB image or `$100000` in a `$140000`-byte image. The
+  latter local image contains four identical copies of the first chip.
+* [Two ROMs with dedicated backup RAM](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L430-L456)
+  use product `T-172026` or `T-172116`. The first ROM occupies
+  `$000000–$1FFFFF`. The second occupies `$300000–$3FFFFF`. In a
+  3 MiB dump the second ROM follows the first immediately. For 4 MiB
+  dumps we assume the same packing only if the entire last MiB is
+  `$FF` padding. Otherwise ROM offsets match CPU addresses.
+
+On the latter board, 32 KiB of odd-lane SRAM repeats every 64 KiB
+throughout `$200000–$2FFFFF`. The SRAM is always selected there and
+`$A130F1` does not hide it. Data in that part of an expanded dump
+does not initialize the save. As with other low-lane boards, reads
+duplicate the low byte and instruction fetches from SRAM are unsupported.
+
 ## Expansion registers
 
 [The cartridge mapping](linear.omg) selects an [expansion decoder](expansion.omg)
