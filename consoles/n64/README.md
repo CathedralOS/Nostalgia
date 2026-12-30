@@ -7,6 +7,14 @@ Pure-Omega, hardware-faithful, statically crash-free (`reaches none`, zero `Unsa
 - Start at [rsp.omg](core/rsp/rsp.omg) for single stepping and cached execution. The [scalar decoder](core/rsp/scalar.omg) handles the fallback path. [Vector arithmetic](core/rsp/vu.omg) and [vector memory](core/rsp/vmem.omg) have separate handlers.
 - For pixel output, [blender.omg](core/rdp/blender.omg) selects [specialized paths](core/rdp/blender/fast.omg), [general RGBA16](core/rdp/blender/rgba16.omg) or the [full commit path](core/rdp/blender/fallback.omg). Follow [cycle math](core/rdp/blender/cycle.omg) for weights and [depth](core/rdp/blender/depth.omg) for Z encoding.
 
+## RDP commands
+
+Start at [rdp.omg](core/rdp/rdp.omg) for DP register writes, command execution and packet APIs.
+
+- [CPU execution](core/rdp/commands/execute.omg) waits for whole commands before dispatching triangles, rectangles and TMEM loads.
+- [Packet extraction](core/rdp/commands/extract.omg) can advance registers without drawing. Keep register updates shared with the CPU in [settings](core/rdp/commands/settings.omg). Extraction tracks tile bounds and draw counts while the external renderer handles memory writes.
+- [Replay](core/rdp/commands/replay.omg) runs packets through the CPU loop. [Packing](core/rdp/commands/packing.omg) writes the separate register, tile and TMEM buffer.
+
 ## RSP vectors
 
 - Start at [vu.omg](core/rsp/vu.omg) for arithmetic. Keep the register overlap checks there. The direct and scalar broadcast paths read live registers. The general MAC and lane paths [snapshot operands](core/rsp/vector/operands.omg) before updating the destination.
