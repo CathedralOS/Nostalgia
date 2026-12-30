@@ -1,44 +1,33 @@
 # Nostalgia Desktop (`apps/desktop/`)
 
-Unified multi-console desktop application (`nostalgia_desktop`) for **CathedralOS/Nostalgia**, running all 5 Milestone-1 consoles (**NES**, **SNES**, **GBA**, **GameCube**, **Wii**) inside one docked studio built on `{gui}`, `{window}`, and `{audio}`.
+Unified multi-console desktop application (`nostalgia_desktop`) for **CathedralOS/Nostalgia**, running all consoles (**NES**, **SNES**, **N64**, **GBA**, **PS1**, **GameCube**, **Wii**) inside one docked studio built on `{gui}`, `{window}`, Apple Metal, and 48 kHz `{audio}` with lazy per-session virtual-memory allocation.
 
 ## Room Map
 
-- **`main.omg`**: Slim CLI & interactive desktop coordinator (OS demand-paged virtual memory allocation, native `{window}` loop, 48 kHz `{audio}` PCM output, config persistence).
-- **`app_state.omg`**: CLI options, desktop runtime state, `{window}` surface presentation, 60 FPS pacing, and keyboard/mouse event routing.
-- **`desktop_io.omg`**: Bounded byte/number utilities, file I/O, recursive multi-console ROM/disc directory scanner feeding `host/library::LibraryCatalog`, and `DesktopPagePool` OS virtual-memory allocations.
+- **`main.omg`**: Slim unified desktop entry point opening ONE lightweight `DesktopHost` (~8.9 MiB UI/viewport buffers, zero upfront console RAM) and dispatching every console lazily through `session_trampoline`.
+- **`session_host.omg`**: Shared desktop host buffers (`DesktopHostBuffers`), unified `SessionTarget` classifier/trampoline types, shared workspace render+present, 48 kHz `{audio}` PCM flush, and file-drop/dialog polling.
+- **`app_state.omg`**: CLI options, desktop runtime state, `{window}` surface presentation, NTSC/PAL frame pacing, and keyboard/mouse/gamepad event routing.
+- **`desktop_io.omg`**: Bounded byte/number utilities, file I/O, recursive multi-console ROM/disc directory scanner feeding `host/library::LibraryCatalog`, and lazy `LegacyGridPool` OS virtual-memory allocations.
 - **`config/`**:
-  - `config.omg`: Strict type-level separation between `DeterministicHardwareProfile` (console kind, region, silicon revision, crystal ppm trim, initial RTC, RAM seed, flags, verified FNV-1a hash — per-GameID overrides & `.ntas` lock) and `DesktopHostConfig` / `HostPresentationSettings` (scale, aspect ratio, audio volume, vsync, fast-forward %, theme, scan directories — never passed to simulation cores).
+  - `config.omg`: Strict type-level separation between `DeterministicHardwareProfile` and `DesktopHostConfig` / `HostPresentationSettings` (including persisted N64 4-player remap & per-port Pak settings).
   - `persistence.omg`: Pure `reaches none` key=value text serializer/parser + file load/save.
 - **`sessions/`**:
-  - `sessions.omg`: Unified multi-console `DesktopSessionManager` wrapping `runtime/sessions::Session` + all 5 consoles (`NES`, `SNES`, `GBA`, `GameCube`, `Wii`), `.zip`/cartridge/disc loaders, `host/input::PadState` mapping, and `host/audio::RationalResampler` + `StereoRingBuffer`.
-  - `multi_grid.omg`: Live 1×1, 2×2, and 3×2 (up to 6 mixed consoles stepping together on ONE `UniverseTime`) RGBA8 framebuffer conversion via `host/graphics`.
-  - `savestates.omg`: `F1`–`F4` savestate bank (`NTST0001` whole-universe envelope + native `NNESST01`, `NSNSST01`, `NGBAST01`, `SGCST001`, `SWIST001`) + whole-universe `RewindRing` restoration.
-- **`tas/`**:
-  - `tas.omg`: `.ntas` v2 (`NTAS0002`) recording, `ColdBoot` & `FromSavestate` playback, deterministic hardware profile lock, and physical event timeline editor (controller plug/unplug, MemCard pull/insert/swap, disc cover open/close, power cycle).
-- **`ui/`**:
-  - `ui.omg`: Docked multi-panel shell using `{gui}/ui.omg` (`Rect`, `Layout`, `Ui`, `Slot`, `Input`, `Response`), top toolbar (All/NES/SNES/GBA/GC/Wii filter pills, Play/Pause, Reset, Power Cycle, Grid 1×1/2×2/3×2, Rewind, F1–F4, TAS, Settings), and bottom status bar.
-  - `library_panel.omg`: Left dock multi-console Game Library browser.
-  - `viewport_grid.omg`: Center viewport live 1×1 / 2×2 / 3×2 RGBA8 framebuffer canvas + software 5×7 font/panel primitives.
-  - `settings_panel.omg`: Right dock Session Inspector (`UniverseTime`, `ClockIslands`, FPS/cycles) + Hardware Profile vs Presentation Settings.
-  - `tas_panel.omg`: Right/bottom dock TAS Studio status, lock indicator, physical event toggles, and event timeline list.
-- **`tests/`**:
-  - `tests.omg`: Automated test suite (`NostalgiaDesktopTests::run`).
-
-## Hotkeys
-
-- `Space`: Play / Pause
-- `F1`–`F4`: Select savestate slot (`Shift+F1..F4` or `F5`: Save, `F6`: Load)
-- `Backspace`: Rewind whole universe to previous checkpoint
-- `1`–`6`: Focus viewport tile in 2×2 / 3×2 multi-console grid
-- `F9` / `F10`: Toggle `.ntas` v2 recording / playback
-- `Tab`: Toggle Fast-Forward
-- `Esc`: Return to library / quit
+  - `sessions.omg`: Unified multi-console `DesktopSessionManager` wrapping `runtime/sessions::Session`, console stepping adapters, `host/input` mapping, and `host/audio::RationalResampler` + `StereoRingBuffer`.
+  - `n64_session.omg`: Lazy per-session N64 runner wired to `host/saves/media_store.omg`, `sessions/n64_rewind.omg` (`runtime/timeline/delta_rewind.omg`), `host/input/remap.omg`, Metal Level-2 RDP Compute-Silicon (1x/2x/4x HD), `--tier2`, and live `NUS-019` Transfer Pak.
+  - `ps1_session.omg`: Lazy per-session PS1 Single + 6-Console Live Universe runner with zero-copy `mmap` `.chd`/`.cue`/`.bin`/`.psx`, live `F11` disc swap, `.mcr` hot-load, Metal L2 + PGXP, and `ps1_rewind.omg`.
+  - `legacy_grid_session.omg`: Lazy per-session runner for NES / SNES / GBA / GameCube / Wii single-console sessions and mixed Multi-Console Grids (`--grid-6`, `--grid-4`, `--grid-gc-gba`).
+  - `n64_rewind.omg` & `ps1_rewind.omg`: Console adapters onto shared `runtime/timeline/delta_rewind.omg`.
+  - `n64_saves.omg`: Thin N64 cartridge/MemPak/Transfer Pak save adapter onto shared `host/saves/media_store.omg`.
+  - `multi_grid.omg` & `savestates.omg`: Multi-viewport RGBA8 composition and `NTST0001` savestate bank.
+- **`tas/`**: `.ntas` v2 (`NTAS0002`) recording, playback, and physical event timeline.
+- **`ui/`**: Docked `{gui}` panels (`ui.omg`, `library_panel.omg`, `viewport_grid.omg`, `settings_panel.omg`, `tas_panel.omg`).
+- **`tests/`**: Automated pure test suite (`NostalgiaDesktopTests::run`).
 
 ## Build & Verify
 
-```powershell
-omega run tools/boundary_check/build.omg
+```zsh
+./tools/boundary_check/build/nostalgia_boundary_check
 omega build --tests apps/desktop/build.omg
 omega build --build-dir build/desktop apps/desktop/build.omg
+./build/desktop/nostalgia_desktop --verify-n64-saves
 ```

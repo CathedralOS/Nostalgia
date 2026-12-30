@@ -1,0 +1,295 @@
+// Shared Desktop Session Host for `nostalgia_desktop`.
+//
+// Owns ONLY the lightweight host presentation buffers (`surface` + `rgba_bank`, ~8.9 MiB),
+// zero console RAM, plus unified window/Metal/audio/input/drop/trampoline primitives
+// shared by EVERY console session (`N64`, `PS1 Single`, `PS1 6-Universe`, `NES/SNES/GBA/GC/Wii`,
+// `Multi-Grid`, and `LibraryIdle`).
+
+use {audio}/pcm.omg;
+use {nostalgia_host_audio}/audio.omg as host_audio;
+use {nostalgia_host_library}/library.omg as host_lib;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/authority/time_authority.omg as time_auth;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/process_exit.omg as proc_exit;
+use {system}/audio/audio.omg as sound_auth;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+use {window}/window.omg as win_api;
+use app_state.omg;
+use config/config.omg as cfg;
+use desktop_drop.omg as ddrop;
+use desktop_io.omg as dio;
+use ps1_media.omg as ps1m;
+use sessions/sessions.omg as sess;
+use ui/ui.omg as desk_ui;
+
+// 4.9 MiB viewport RGBA bank (fits 6x 320x240 grid tiles OR 1x 1280x960 N64 4x HD frame!).
+public const HOST_RGBA_BANK_BYTES: u64 = 4_915_200u64;
+
+public const GRID_MODE_SINGLE: u8 = 0u8;
+public const GRID_MODE_SIX_MIXED: u8 = 1u8;
+public const GRID_MODE_QUAD_MIXED: u8 = 2u8;
+public const GRID_MODE_GC_FOUR_GBA: u8 = 3u8;
+
+// Unified session trampoline target across ALL consoles and multi-console modes.
+public data SessionTarget [copy] {
+    case Quit;
+    case LibraryIdle;
+    case N64(path: [u8; 256], len: u64);
+    case Ps1Single(path: [u8; 256], len: u64, is_swap: bool8);
+    case Ps1SixUniverse(path: [u8; 256], len: u64);
+    case LegacyOrGrid(path: [u8; 256], len: u64, grid_mode: u8);
+}
+
+// Lightweight host-only page buffers (~8.9 MiB) allocated ONCE per desktop launch.
+// Console-specific RAM pools are allocated lazily per session and freed on switch/exit!
+public data DesktopHostBuffers {
+    surface: |pages|::PageBuffer<u32>;
+    rgba_bank: |pages|::PageBuffer<u8>;
+}
+
+public data DesktopHostAllocation {
+    case Failed;
+    case Ready(bufs: DesktopHostBuffers);
+}
+
+public machine allocate_desktop_host(
+) -> DesktopHostAllocation
+    reaches |virtual_memory|::OsPageMemory
+{
+    let a_surf: |pages|::ZeroedAllocation<u32> = |pages|::allocate_zeroed::<u32>(|dio|::MAX_SURFACE_PIXELS);
+    let a_rgba: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(HOST_RGBA_BANK_BYTES);
+    let res: DesktopHostAllocation = match move a_surf {
+        |pages|::ZeroedAllocation::Ready { storage as s_surf } -> match move a_rgba {
+            |pages|::ZeroedAllocation::Ready { storage as s_rgba } -> DesktopHostAllocation::Ready {
+                bufs: DesktopHostBuffers {
+                    surface: move s_surf,
+                    rgba_bank: move s_rgba
+                }
+            },
+            |pages|::ZeroedAllocation::Failed -> {
+                |pages|::release_plain::<u32>(move s_surf);
+                DesktopHostAllocation::Failed
+            }
+        },
+        |pages|::ZeroedAllocation::Failed -> {
+            release_opt_u8(move a_rgba);
+            DesktopHostAllocation::Failed
+        }
+    };
+    res
+}
+
+public machine release_desktop_host(
+    bufs: DesktopHostBuffers
+)
+    reaches |virtual_memory|::OsPageMemory
+{
+    |pages|::release_plain::<u8>(move bufs.rgba_bank);
+    |pages|::release_plain::<u32>(move bufs.surface);
+}
+
+public machine release_opt_u8(
+    alloc: |pages|::ZeroedAllocation<u8>
+)
+    reaches |virtual_memory|::OsPageMemory
+{
+    match move alloc {
+        |pages|::ZeroedAllocation::Ready { storage } -> |pages|::release_plain::<u8>(move storage),
+        |pages|::ZeroedAllocation::Failed -> {}
+    };
+}
+
+public machine path_is_n64_rom(
+    path: @[u8]
+) -> bool8
+    reaches none
+{
+    transition path.length < 4u64 {
+        true -> false,
+        false -> check_ext(path)
+    }
+
+    machine check_ext(
+        path_bytes: @[u8]
+    ) -> bool8
+        requires path_bytes.length >= 4u64
+        reaches none
+    {
+        let len: u64 = path_bytes.length;
+        let dot: u8 = path_bytes[len - 4u64];
+        let ext0: u8 = path_bytes[len - 3u64];
+        let ext1: u8 = path_bytes[len - 2u64];
+        let ext2: u8 = path_bytes[len - 1u64];
+        let is_z: bool8 = (ext0 == 122u8) || (ext0 == 90u8);
+        let is_v: bool8 = (ext0 == 118u8) || (ext0 == 86u8);
+        let is_n: bool8 = (ext0 == 110u8) || (ext0 == 78u8);
+        (dot == 46u8) && (is_z || is_v || is_n) && (ext1 == 54u8) && (ext2 == 52u8)
+    }
+}
+
+public machine classify_session_target(
+    path: @[u8],
+    is_ps1_swap: bool8
+) -> SessionTarget
+    reaches none
+{
+    mutable pcopy: [u8; 256];
+    let plen: u64 = |dio|::copy_bytes_bounded(@mutable pcopy[..], path);
+    let pview: @[u8] = @pcopy[0u64..plen];
+    let out: SessionTarget = match {
+        plen == 0u64 -> SessionTarget::LibraryIdle,
+        path_is_n64_rom(pview) -> SessionTarget::N64 { path: pcopy, len: plen },
+        |ps1m|::is_ps1_media_path(pview) -> SessionTarget::Ps1Single { path: pcopy, len: plen, is_swap: is_ps1_swap },
+        _ -> SessionTarget::LegacyOrGrid { path: pcopy, len: plen, grid_mode: GRID_MODE_SINGLE }
+    };
+    out
+}
+
+public machine initial_session_target_from_cli(
+    opts: @|app_state|::CliOptions
+) -> SessionTarget
+    reaches none
+{
+    let plen: u64 = |dio|::min_u64(opts.open_path_len, |app_state|::MAX_CLI_PATH_BYTES);
+    mutable pcopy: [u8; 256];
+    let copied: u64 = |dio|::copy_bytes_bounded(@mutable pcopy[..], @opts.open_path[0u64..plen]);
+    let out: SessionTarget = match {
+        opts.launch_ps1_six_grid -> SessionTarget::Ps1SixUniverse { path: pcopy, len: copied },
+        opts.launch_gc_gba_grid -> SessionTarget::LegacyOrGrid { path: pcopy, len: copied, grid_mode: GRID_MODE_GC_FOUR_GBA },
+        opts.launch_six_grid -> SessionTarget::LegacyOrGrid { path: pcopy, len: copied, grid_mode: GRID_MODE_SIX_MIXED },
+        opts.launch_quad_grid -> SessionTarget::LegacyOrGrid { path: pcopy, len: copied, grid_mode: GRID_MODE_QUAD_MIXED },
+        copied > 0u64 -> classify_session_target(@pcopy[0u64..copied], false),
+        _ -> SessionTarget::LibraryIdle
+    };
+    out
+}
+
+// Unified workspace render + Metal/software presentation + FPS counter update.
+public machine render_and_present_workspace(
+    window: @mutable |win_api|::Window,
+    rt: @mutable |app_state|::DesktopAppRuntime,
+    desktop_cfg: @|cfg|::DesktopConfig,
+    catalog: @|host_lib|::LibraryCatalog,
+    mgr: @|sess|::DesktopSessionManager,
+    rgba_bank: @[u8],
+    surf: @mutable [u32]
+)
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::ProcessArguments + |proc_exit|::ProcessExit + |time_host|::TimeHost
+{
+    |desk_ui|::render_desktop_workspace(surf, rt.surface_width, rt.surface_height, desktop_cfg, catalog, mgr, @rt.ui, rgba_bank, rt.fps);
+    _ = |app_state|::present_surface_checked(window, @mutable rt.gpu_present, @surf[..], rt.surface_width, rt.surface_height);
+    |app_state|::update_fps(rt);
+}
+
+// Unified 48 kHz stereo PCM audio ring drain & output write shared across all console sessions.
+public machine flush_audio_ring_to_output(
+    mgr: @|sess|::DesktopSessionManager,
+    audio_out: @mutable |pcm|::Output,
+    want_frames: u64
+)
+    blocks?
+    reaches |sound_auth|::AudioOutput
+{
+    let capped: u64 = match want_frames > 960u64 { true -> 960u64, false -> want_frames };
+    mutable pcm_out: [i16; 1920];
+    let popped: u64 = |host_audio|::ring_pop_frames(@mgr.audio_ring, @mutable pcm_out[..], capped);
+    let sample_count: u64 = popped *% 2u64;
+    match (sample_count > 0u64) && (sample_count <= 1920u64) && !mgr.paused && !mgr.fast_forward {
+        true -> { _ = blocks? |pcm|::write(audio_out, @pcm_out[0u64..sample_count]); },
+        false -> {}
+    };
+}
+
+// Shared file-drop / Open dialog / clipboard paste poller returning whether a new file path arrived.
+public machine poll_host_file_path(
+    window: @|win_api|::Window,
+    rt: @mutable |app_state|::DesktopAppRuntime,
+    drop_state: @mutable |ddrop|::DesktopDropState,
+    out_path: @mutable [u8; 256],
+    out_is_swap: @mutable bool8
+) -> u64
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time_auth|::ClockObservation + |time_auth|::ExecutionDelay + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_exit|::ProcessExit
+{
+    $out_is_swap = false;
+    let n: u64 = match {
+        rt.pending_ps1_disc_swap -> {
+            rt.pending_ps1_disc_swap = false;
+            $out_is_swap = true;
+            |ddrop|::open_native_file_dialog(out_path)
+        },
+        rt.pending_open_dialog -> {
+            rt.pending_open_dialog = false;
+            |ddrop|::open_native_file_dialog(out_path)
+        },
+        rt.pending_paste_file -> {
+            rt.pending_paste_file = false;
+            |ddrop|::read_clipboard_file_path(@$drop_state, out_path)
+        },
+        _ -> |ddrop|::poll_dropped_file_path(window, drop_state, out_path)
+    };
+    n
+}
+
+// Shared decimal u64 printer for smoke benchmarks & telemetry (eliminates 3x duplicates).
+public machine write_u64_decimal(
+    val: u64
+)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable digits: [u8; 20];
+    let count: u64 = format_digits(val, @mutable digits[..], 0u64);
+    mutable rev_buf: [u8; 20];
+    reverse_digits(@digits[..], @mutable rev_buf[..], 0u64, count);
+    |console|::Console::write(@rev_buf[0u64..count]);
+
+    machine format_digits(cur: u64, buf: @mutable [u8], pos: u64) -> u64
+        requires buf.length >= 20u64 && pos <= 20u64
+        ensures result <= 20u64
+        terminates by 20u64 - pos
+        reaches none
+    {
+        transition {
+            pos == 20u64 -> pos,
+            (cur == 0u64) && (pos > 0u64) -> pos,
+            _ -> write_one_digit(cur, buf, pos)
+        }
+    }
+
+    machine write_one_digit(cur: u64, buf: @mutable [u8], pos: u64) -> u64
+        requires buf.length >= 20u64 && pos < 20u64
+        ensures result <= 20u64
+        terminates by 20u64 - pos
+        reaches none
+    {
+        buf[pos] = 48u8 +% ((cur % 10u64) as u8);
+        format_digits(cur / 10u64, buf, pos + 1u64)
+    }
+
+    machine reverse_digits(src: @[u8], dst: @mutable [u8], idx: u64, len: u64)
+        requires src.length >= 20u64 && dst.length >= 20u64 && len <= 20u64 && idx <= len
+        terminates by len - idx
+        reaches none
+    {
+        transition idx < len {
+            false -> {},
+            true -> reverse_one(src, dst, idx, len)
+        }
+    }
+
+    machine reverse_one(src: @[u8], dst: @mutable [u8], idx: u64, len: u64)
+        requires src.length >= 20u64 && dst.length >= 20u64 && len <= 20u64 && idx < len
+        terminates by len - idx
+        reaches none
+    {
+        dst[idx] = src[(len - 1u64) - idx];
+        reverse_digits(src, dst, idx + 1u64, len);
+    }
+}
