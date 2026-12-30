@@ -24,9 +24,13 @@ transfers once and can repeat a compiled loop across visible lines.
 the final interrupt sampling dots. During headless execution, a complete
 line with no possible sprite-zero collision can skip background data
 until the two prefetch tiles. A 64-line occupancy mask bounds empty
-rows inside an immutable interval. Plain RAM and ROM cycles can defer
-video across visible lines and batch audio until an IRQ or DMC fetch
-could change the bus. A device access drains both clocks first.
+rows inside an immutable interval. With another visible line ahead,
+the last prefetch and the boundary dots can complete before the next
+possible rising A12 edge. Plain RAM and ROM cycles can defer video
+across visible lines and batch audio until an IRQ or DMC fetch could
+change the bus. [Cartridge RAM](cartridge/prg_ram.omg) keeps its
+ordinary permissions and open-bus behavior within these intervals.
+Trainer windows and MMC1 retain timed accesses. A device access drains both clocks first.
 After the access, a new interval can start during sprite fetch or
 prefetch if a full CPU cycle fits before the mapper deadline. Low-table
 backgrounds contribute no rising A12 edges. The [APU](audio/apu.omg)
@@ -36,8 +40,10 @@ PCM sample affects that sample. Visible intervals reuse interrupt
 samples only after all pipeline stages agree and until the first
 possible device event.
 
-In settled vertical blank, instruction execution can defer dots within
-a line while still sampling interrupts each cycle. During a CPU halt,
+During forced blank with idle sprite shifters, post-render and settled
+vertical blank, [clocking](clocking.omg) can advance directly to the
+next field, VBlank or pre-render deadline. It samples changing
+interrupt lines on each CPU cycle. During a CPU halt,
 [DMA arbitration](cpu_bus.omg) can transfer 255 bytes of a RAM sprite
 page together if the entire interval is quiet. The [OAM port](video/oam.omg)
 applies its usual attribute mask. The final pair uses the ordinary bus
@@ -45,7 +51,12 @@ to reproduce data latches and decay. Traces, internal register conflicts,
 DMC requests and frame IRQ deadlines retain single-cycle arbitration.
 
 Each tier engine owns its dispatch buffer and a Silicon block cache
-for one immutable cartridge. Rejected entries fall back to CPU stepping.
+for one immutable cartridge. On a miss, the board can lend Silicon's
+MOS `run_window` the rest of the current immutable PRG page and the
+2 KiB CPU RAM. An asserted IRQ limits the window to one instruction.
+A transfer returns to block lookup. Device strobes and unsupported
+instructions return to ordinary stepping. The board commits the final
+data latch and all elapsed cycles before continuing.
 The caller owns the native library. Interactive stepping and ordinary
 frame execution leave this headless grouping disabled.
 
