@@ -334,7 +334,7 @@ Writing `0x80000000` to TA_LIST_INIT snapshots the [TA registers](core/graphics/
 
 `burst(@mutable dc.pvr.ta, physical, bytes)` accepts a complete aligned 32-byte transfer at `0x10000000–0x107FFFFF` or `0x12000000–0x127FFFFF`. The [decoder](core/graphics/ta/ta_packets.omg) handles single-volume packed polygons in opaque, translucent and punch-through lists. It accepts vertex types 0, 3 and 4 and preserves floating-point bit patterns. Each triangle result carries three vertices in arrival order, winding parity, a strip-end flag and the polygon state. Unsupported formats and invalid sequences leave the stream unchanged. A caller must consume each result before advancing.
 
-The standalone decoder returns packets without writing VRAM. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip. Scalar writes to the FIFO fault. Store queue bursts to the polygon FIFO are also unsupported.
+The standalone decoder returns packets without writing VRAM. [TA tests](tests/ta_input.omg) cover the register path from SH-4 instructions, Sega's block address example, invalid input, reset and replay from mid-strip. Scalar writes to the FIFO fault. The board routes complete packets from channel 2 DMA and the SH-4 store queues through the same polygon decoder and tile writer.
 
 ### Channel 2 polygon DMA
 
@@ -385,7 +385,9 @@ The [SH7750 store queues](https://www.renesas.com/en/document/mah/sh7750-sh7750s
 
 The [burst writer](core/bus/store_burst.omg) supports mirrored main RAM, the Area 1 VRAM views and two [Area 4 direct windows](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=19). The physical addresses `0x11000000–0x117FFFFF` select SB_LMMODE0 and `0x13000000–0x137FFFFF` select SB_LMMODE1. Mode zero uses [64-bit texture order](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=48), alternating banks every word. Mode one uses [32-bit display list order](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=58), with contiguous words.
 
-Short backing, direct paths held in TA or SDRAM reset, polygon and YUV inputs, and other devices fault before any bytes change. The synchronous transfer omits FIFO timing and arbitration and raises no DMA completion. [Guest tests](tests/queues.omg) check a user-mode translated upload, RGB565 scanout, retries, bank order and replay from a filled queue.
+Both [Area 4 polygon windows](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=19) accept a 32-byte queue burst after a successful TA_LIST_INIT. [Submission](core/graphics/ta/ta_output.omg) stages each packet independently. The first two vertices stay in the board snapshot. A supported third vertex with End Of Strip writes triangle parameters and bins to caller-owned VRAM. Save VRAM with the board when resuming a partial list. An accepted opaque End Of List publishes the final pointers and latches Holly normal bit 7. Channel 2 and its interrupt remain untouched.
+
+The queue path uses the same independent, packed, untextured opaque triangle profile as DMA. Each tile holds one contiguous array of at most 16 triangles. The writer keeps a provisional end link in each block between packets and checks the array encoding, link and parameter bounds before resuming. This synchronous model omits FIFO timing, arbitration, overflow blocks and mixed DMA and queue lists. A failed packet leaves earlier packets intact. Short backing, TA and SDRAM reset on the direct paths, YUV inputs and unsupported packets fault before retiring PREF. [Queue tests](tests/queues.omg) check a user-mode translated upload, RGB565 scanout, bank order and replay. [Polygon tests](tests/ta_guest.omg) exercise both FIFO windows, exact VRAM bytes, retries and interrupt ordering.
 
 ### VRAM layout and field output
 
