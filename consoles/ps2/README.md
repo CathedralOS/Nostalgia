@@ -8,6 +8,8 @@ Start at [console.omg](console.omg) for entry and stepping. [The EE memory map](
 
 ## EE reset
 
+Firmware reset enables the R5900 [kernel segment 3 mapping](https://docs.alexrp.com/mips/ee.pdf#page=117). Guest TLB entries translate kernel fetches, loads and stores in `E0000000–FFFFFFFF` before the board checks the physical bus. The [ROM tests](tests/rom_tests.omg) map the last virtual page, round-trip both 64-bit lanes of a saved register and verify that write protection faults before any RAM access. Keep the CPU and its TLB with RAM across slices. ELF entry retains direct bus addressing. This does not enable a full MMU, deliver TLB exception vectors or relax CACHE restrictions.
+
 The [ROM0 probe](../../apps/ps2_rom_probe/README.md) exercises an EE firmware reset independently of the direct ELF loader. Call `reset_ee(@mutable ps2)` and then `run_with_rom(@mutable ps2, ram, rom, budget)`. Supply fresh zeroed RAM for a cold boot. Keep the same RAM and immutable 4 MiB ROM across slices. The board allows short ROM backing for [synthetic tests](tests/rom_tests.omg) and faults on every unbacked access.
 
 The reset PC is `0xBFC00000`. ROM0 spans physical `0x1FC00000–0x1FFFFFFF` and the corresponding KSEG0 and KSEG1 aliases. Stores fault. Calls use no host clock, synthetic syscall services or file I/O. The EE-only mode leaves the IOP idle. Neither reset mode initializes a disc or populates the direct-entry kernel.
