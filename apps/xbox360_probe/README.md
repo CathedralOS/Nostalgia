@@ -55,6 +55,22 @@ RAM outside the image and all registers start at zero. There is no stack
 setup or guest access to host services. The instruction budget is 100,000.
 The report prints decimal PC, instruction word, access address and r3.
 
+## Frame capture
+
+The [display service](../../consoles/xbox360/README.md) accepts guest PM4
+buffers. Frame modes supply 16 MiB of RAM and allow two million CPU instructions
+per frame. Select a count from 1 through 3600.
+
+- `--capture N guest.xex output.ppm` writes the Nth frame as binary P6.
+- `--replay N guest.xex output.ppm` checkpoints the machine before the Nth
+  frame and renders that frame twice, comparing RGBA and full state hashes.
+- `--stream N guest.xex` emits N consecutive P6 frames on binary stdout.
+
+For an independent pixel check, run
+`python -B tools/xbox360/test_frames.py build/xbox360/omega-program.exe`.
+It generates an animated test guest and compares every RGB byte with a
+floating-point reference, including clipped triangles and depth ordering.
+
 | Exit | Meaning |
 | --- | --- |
 | 0 | System call stop |
@@ -66,6 +82,10 @@ The report prints decimal PC, instruction word, access address and r3.
 | 11 | Unsupported instruction |
 | 12 | Access fault |
 | 13 | Invalid board state |
+| 14 | CPU stop before presentation |
+| 15 | Invalid target or GPU stop |
+| 16 | Capture output error |
+| 17 | Snapshot or replay failure |
 
 Use the [board guide](../../consoles/xbox360/README.md) for scheduling and
 snapshots. For games, use [disc_probe](../../media/xbox/README.md) to

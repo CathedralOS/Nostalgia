@@ -35,6 +35,26 @@ Other RAM outside the image and stack is preserved. On failure guest RAM
 and all threads are preserved. See the [probe](../../apps/xbox360_probe/README.md)
 for a runnable example.
 
+## Present a frame
+
+[display.run](display.omg) recognizes a homebrew service at `sc`. Standard
+`console.run` still returns every system call to its caller.
+
+| Register | Value |
+| --- | --- |
+| r0 | 0x360 |
+| r3 | Guest pointer to PM4 commands |
+| r4 | Command dword count |
+| r5 | Guest pointer to the 4-byte-aligned output surface |
+| r6, r7 | Width and height, each 1 through 2048 |
+
+Pointers in r3 and r5 use the current CPU address window. The command buffer
+itself uses physical RAM byte offsets. [Xenos](xenos/README.md) renders into
+caller-owned scratch (one u64 per pixel). A successful call resolves row-major
+RGBA bytes to r5, retires the service, and returns the pixel hash. A failed
+submission leaves the service PC and output untouched. Retry with corrected
+input. The board can be saved at each presentation boundary.
+
 ## Follow execution
 
 - [Xenon scheduling](core/xenon.omg) owns six thread contexts.
@@ -66,5 +86,5 @@ for a runnable example.
 The nominal clock is 3.2 GHz. The initial timing model charges one tick
 per retired instruction and zero RAM wait ticks. This is deterministic
 instruction interleaving. It does not model simultaneous execution, caches,
-MMU, kernel calls, retail boot, Xenos, audio or frame timing.
+MMU, kernel calls, retail boot, audio or frame timing.
 The single virtual window does not model the retail kernel address space.
