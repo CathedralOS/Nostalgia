@@ -12,32 +12,32 @@ also enables separate SRAM at power-on.
 
 * Require a [recognized Genesis header](../../../media/cartridges/genesis_header.omg)
   with bytes `52 41 F8 20` at $1B0. Read the inclusive big-endian addresses
-  at $1B4 and $1B8. Both must be odd, strictly increasing and below $400000.
+  at $1B4 and $1B8. F8 selects the odd lane, so set bit zero of both endpoints before checking that they increase and stay below $400000.
   The supported device holds 2 through 32,768 bytes.
 * The declared ROM starts at zero and includes the header. SRAM is selected
   at power when its first word follows both supplied and declared ROM.
-  A mismatch in ROM lengths never supplies additional readable bytes.
+  The ROM mirror mask uses the supplied image length.
 * Overlap requires the switchable configuration below. In that case the
   upper 2 MiB starts in ROM mode and write protection starts clear.
 * Missing or invalid declarations leave the device disabled. No title
-  overrides, header relocation, mirroring, ROM bank switching, EEPROM, high-lane
+  overrides, header relocation, ROM bank switching, EEPROM, high-lane
   or 16-bit devices are inferred. Header metadata alone cannot establish
   which board a particular game used.
 
 ## Cartridge register zero
 
 [Sega's Mega Drive Technical Information, Regarding MEGA DRIVE Bank Switching](https://device.report/m/55cc8ed622c4bb453d08032a76b03b32ee4e41a5f3c09382b5fecdd0afe6268d#:~:text=Regarding%20MEGA%20DRIVE%20Bank%20Switching)
-defines register zero and its reset state. We accept this register only for
+defines register zero and its reset state. This register controls only
 SRAM starting at $200001 and a 2–4 MiB image whose length matches the
 declared ROM end plus one. At exactly 2 MiB some boards still use the
 [switch for save RAM](https://www.plutiedev.com/lockon). We allow the switch
 there while preserving initial access for separate RAM. This is a board
 selection heuristic. Headers do not specify the wiring.
 
-Write a byte at $A130F1 or the low byte of a word at $A130F0.
+Write a byte at $A130F1 or the low byte of a word at $A130F0. On ordinary linear boards without a switch the write has no effect. Serial save declarations remain unsupported.
 
 * D0 set selects SRAM and disconnects ROM across $200000–$3FFFFF for
-  CPU and DMA. Reads outside the declared SRAM range stop. D0 clear
+  CPU, DMA and Z80 bank reads. D0 clear
   restores the original ROM mapping and hides SRAM without erasing it.
 * D1 set protects selected SRAM. Valid writes complete without changing
   the bytes. This follows the Sega register table and
@@ -54,7 +54,9 @@ reads via the shared DMA path. This choice follows the
 [ares linear board read](https://github.com/ares-emulator/ares/blob/master/ares/md/cartridge/board/linear.cpp#L30-L40)
 and [write](https://github.com/ares-emulator/ares/blob/master/ares/md/cartridge/board/linear.cpp#L70-L72)
 model. We have no hardware trace for the undriven upper lane. Standalone
-even-byte transfers, instruction fetches and out-of-range accesses stop.
+even-byte reads repeat the low byte and even-byte writes have no effect. Instruction fetches from SRAM stop.
+
+The [linear decoder](linear.omg) assumes a power-of-two device of at least 512 bytes at $200001 repeats across the selected 64 KiB bank, or across the upper 2 MiB when switched in. This approximates missing upper address lines. Other sizes and placements retain exact device bounds within the selected window.
 
 The [console](../console.omg) owns 32 KiB of storage per instance. Every
 `power` seeds active bytes with $FF, a deterministic blank-state convention
