@@ -980,6 +980,47 @@ The January builds ran with FM and DAC activity but the frame probe
 rejected the first visible row. The linear January 16 build showed
 the same issue. All three ended field 1800 with VDP R16 set to `$21`.
 
+## Vertical scroll mask replays
+
+Compare the [standard control](#controller-comparisons) through
+field 1800, export NTSC with a 288,000,000 instruction limit, across
+24 World Series Baseball '95 builds. Before the [vertical mask
+change](../../consoles/genesis/core/video/PLANES.md#addressing-and-composition),
+21 ended with register 16 set to `$21` and row zero rejected. All
+21 now have complete pictures. The other three reports matched.
+
+| Build | Files | Field 1800 |
+| --- | ---: | --- |
+| December 8 and 28, 1994 | 2 | Previous pictures unchanged |
+| December 14, 1994 | 1 | Still stops on `$4AFC` at PC `$3D3B0` after 7,388,683 instructions |
+| January 1–9, 1995 | 4 | Title |
+| January 10–February 14, 1995 and retail | 17 | Game selection |
+
+The January 14, 16 and 18 builds changed from Exhibition to New
+League under the standard Right and B inputs. To reach the field,
+keep the standard Start sequence through 1025, release P2 throughout
+and release all unlisted inputs. From 1850–3199 press Start whenever
+`field % 150 < 6`. Add six-field A presses beginning at 2020, 2170,
+2320, 2470, 2620, 2770, 2920 and 3070. Press Start again at 3750–3755.
+
+Compare release from 4100 against Right with B when `field % 37 < 6`
+and C when `field % 43 < 6`. At 5400 retail showed the pause menu
+versus a batter with two strikes. The January 14 build changed the
+pitch display. The January 16 and 18 builds reached the plate but
+the paired pictures matched within each build. In a second pair,
+keep P1 released after the last Start press until 5450, then compare
+continued release against Down plus A when `field % 29 < 8` (hold
+Down continuously). At 6400 both builds showed a full count with
+identical pictures across all four runs. Confirm player assignment
+and pitch timing before claiming batting control.
+
+All four builds showed FM and DAC activity with no unmapped Z80
+accesses. The two-thread fleet matched single-threaded execution
+through field 1800 in the January 14 and 16 builds and December 22,
+1993 beta. All four 6000-field regression anchors retained their
+pictures and sound counters. Full innings and save behavior remain
+unverified.
+
 ## Remaining groups
 
 Jiu Ji Ma Jiang II still writes to `$400000`. Its board and dump
