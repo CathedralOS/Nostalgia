@@ -6,7 +6,7 @@ a latch or request an interrupt. A host or diagnostic can reuse the same
 line buffer for every visible row.
 
 ```omega
-use core/planes.omg;
+use core/video/planes.omg;
 
 mutable row: |planes|::Line;
 let status: |planes|::Status = |planes|::scanline(@g.memory.vdp, g.memory.io.pal, y, @mutable row);
@@ -74,7 +74,7 @@ data is retained across scanlines.
 
 This snapshot excludes sprites, borders, raster changes during a line and
 video output timing. Rendering every row from an end-of-frame snapshot
-cannot recover earlier register or memory changes. The [synthetic tests](../tests/planes.omg)
+cannot recover earlier register or memory changes. The [synthetic tests](../../tests/planes.omg)
 verify digital pixel values without a cartridge or display.
 
 ## References

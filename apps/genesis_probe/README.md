@@ -150,7 +150,7 @@ hardware accuracy, audio, later levels and sustained play unverified.
 
 ## Longer gameplay checks
 
-These local NTSC runs used the [YM2612 key and register decoder](../../consoles/genesis/core/YM2612.md)
+These local NTSC runs used the [YM2612 key and register decoder](../../consoles/genesis/core/audio/YM2612.md)
 and a sibling Silicon MC68000 with ABCD. Without ABCD, Shinobi III stops
 at PC `$96CC` after the title menu. Gunstar Heroes also needs the
 [sound RAM word write](../../consoles/genesis/PROVENANCE.md) behavior.
@@ -198,4 +198,4 @@ Z80 PSG writes because the MC68000 also drives that port.
 
 The counts establish sound driver execution and signal activity. Timing,
 instrument timbre, mix levels and effects still need comparison against
-hardware. See the [FM limits](../../consoles/genesis/core/YM2612.md#fm-output).
+hardware. See the [FM limits](../../consoles/genesis/core/audio/YM2612.md#fm-output).
