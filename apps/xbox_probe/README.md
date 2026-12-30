@@ -1,11 +1,11 @@
 # Original Xbox preload, homebrew and reset probe
 
-Build from the repository root with sibling Silicon available. Pass an extracted XISO whose game partition begins at offset zero.
+Use a development build of Omega that supports `--compare-tests`. Run these commands from the repository root with sibling Silicon available. Pass an extracted XISO whose game partition begins at offset zero.
 
 ```powershell
 omega build --offline --compare-tests --build-dir build/xbox-probe apps/xbox_probe/build.omg
-build/xbox-probe/omega-program.exe 'path/to/game.iso'
-build/xbox-probe/omega-program.exe --split 'path/to/game.1.iso' 'path/to/game.2.iso'
+build/xbox-probe/nostalgia_xbox_probe.exe 'path/to/game.iso'
+build/xbox-probe/nostalgia_xbox_probe.exe --split 'path/to/game.1.iso' 'path/to/game.2.iso'
 ```
 
 Use `--split` for exactly two nonempty parts of the same partition in order. The reader uses the first file's length as the boundary and resolves descriptor, root table and executable reads across it. It neither scans for siblings nor joins the files on disk. Preloading validates only the ranges read. It cannot establish that the remaining assets are intact.
@@ -19,8 +19,8 @@ The [board](../../consoles/xbox/README.md) validates every section before writin
 Run the [built-in two-section sample](sample.omg) without a disc or firmware. For your own standalone XBE, use the virtual entry address from your linker map or symbols. Substitute your own address for the example below.
 
 ~~~powershell
-build/xbox-probe/omega-program.exe --demo 12
-build/xbox-probe/omega-program.exe --homebrew 'path/to/program.xbe' 0x11010 100000
+build/xbox-probe/nostalgia_xbox_probe.exe --demo 12
+build/xbox-probe/nostalgia_xbox_probe.exe --homebrew 'path/to/program.xbe' 0x11010 100000
 ~~~
 
 The file-backed command requires both an explicit entry and a positive step limit up to 10,000,000. Each number accepts decimal or a `0x` prefix with at most ten characters total. The probe never recovers or guesses an entry from the XBE. It opens the file read-only with a 64 MiB cap. [Guest startup](../../consoles/xbox/console.omg) requires a file-backed executable byte in a preloaded section. It validates the complete image including deferred reservations against the space below the stack.
@@ -42,19 +42,19 @@ At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 
 Use binary stdout redirection, for example in PowerShell 7.4 or later. The commands through `--swizzle` use built-in guests. The final command accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
 
 ~~~powershell
-build/xbox-probe/omega-program.exe --bars 400000 > build/xbox-bars.ppm
-build/xbox-probe/omega-program.exe --blit 642317 > build/xbox-blit.ppm
-build/xbox-probe/omega-program.exe --clear 561307 > build/xbox-clear.ppm
-build/xbox-probe/omega-program.exe --triangle 614473 > build/xbox-triangle.ppm
-build/xbox-probe/omega-program.exe --depth 614494 > build/xbox-depth.ppm
-build/xbox-probe/omega-program.exe --texture 614512 > build/xbox-texture.ppm
-build/xbox-probe/omega-program.exe --blend 614506 > build/xbox-blend.ppm
-build/xbox-probe/omega-program.exe --zclear 691303 > build/xbox-zclear.ppm
-build/xbox-probe/omega-program.exe --arrays 614492 > build/xbox-arrays.ppm
-build/xbox-probe/omega-program.exe --indexed 614492 > build/xbox-indexed.ppm
-build/xbox-probe/omega-program.exe --uv 614516 > build/xbox-uv.ppm
-build/xbox-probe/omega-program.exe --swizzle 614516 > build/xbox-swizzle.ppm
-build/xbox-probe/omega-program.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --bars 400000 > build/xbox-bars.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --blit 642317 > build/xbox-blit.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --clear 561307 > build/xbox-clear.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --triangle 614473 > build/xbox-triangle.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --depth 614494 > build/xbox-depth.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --texture 614512 > build/xbox-texture.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --blend 614506 > build/xbox-blend.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --zclear 691303 > build/xbox-zclear.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --arrays 614492 > build/xbox-arrays.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --indexed 614492 > build/xbox-indexed.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --uv 614516 > build/xbox-uv.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --swizzle 614516 > build/xbox-swizzle.ppm
+build/xbox-probe/nostalgia_xbox_probe.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
 ~~~
 
 The [CPU color bars guest](bars.omg) programs the [CRTC, pixel format and framebuffer address](../../consoles/xbox/README.md#linear-display-reads). It uses repeated x86 stores into the high RAM alias to draw eight fading bars at 640×480 with 16 bytes of padding per row. The host verifies the mode and all 307,200 pixels against an independent RGB calculation before emitting the picture. The app tests also replay the same instructions on an 8×4 image and check the pixels, padding, step count and display phase.
@@ -83,7 +83,7 @@ The `--uv` guest sends the same strip through [texture coordinate array 9](../..
 
 The `--swizzle` guest reuses the strip with normalized UVs and an [8×4 Morton-ordered texture](../../consoles/xbox/README.md#nv097-swizzled-textures). The texture occupies the last 128 bytes of DMA A. The guest leaves a mismatched linear rectangle and pitch programmed. The host checks all 307,200 pixels against 32 independently calculated 80×120 color blocks. At 614,516 steps it emits the frame. One step earlier it returns 16 with no image. The compact replay changes the pending bottom-left texel after the checkpoint. A separate guest shortens the DMA range by one byte and stalls before the first textured store.
 
-All seven commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
+Each frame command emits one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
 
 ### Controller S to NV097 replay
 
@@ -93,15 +93,36 @@ The next guest instruction crosses the poll deadline. The guest reads the 20-byt
 
 ## Firmware reset
 
-Use `--reset-nv2a-128` to run the same initialization diagnostic with [128 MiB of CPU-addressable memory](../../consoles/xbox/README.md#pci-configuration-and-x86-io). Both diagnostics print `ram_bytes`. The expanded setting is an explicit debug configuration. It does not detect installed hardware or alter the game loader. With the same local 4627/1.0 pair the 128 MiB diagnostic reached a write of `0x03FFFFFF` to the host bridge at offset `0x84` after 5,358 instructions. After retaining this bit change in the diagnostic profile, execution stopped at an SMBus control output to `0xC002` after 5,661 instructions. The host word does not change the installed RAM size.
-
-For an optional [NV2A initialization diagnostic](../../consoles/xbox/README.md#nv2a-startup-diagnostic), replace `--reset` with `--reset-nv2a`. This selects zero initial strap pins and records specific early PBUS and PFB writes. The extra fields give the early store count and slot bitmask, a separate count and bitmask for the later memory sequence, and the current strap override in decimal. The same diagnostic records the auxiliary byte output at port 49664. The SMBus report includes its cycle count, last target address, command and data. A local 4627/1.0 pair recorded all 17 GPU setup offsets, one auxiliary output and nine SMBus cycles, then recorded 29 memory setup writes to 24 locations. Without the extended PCI configuration data the next stop after 3,037 instructions was a read at offset `0x60` of the LPC bridge. With the [configured PCI words](../../consoles/xbox/README.md#pci-configuration-and-x86-io), the same diagnostic reached 3,440 instructions and stopped on a write to BAR0 + `0x100204`. With CFG1 readback enabled the guest programmed `0x11448000` and reached a PCI write to device 2, function 0, offset `0x3C` (decimal 60) after 3,465 instructions. With the interrupt line implemented the same run stopped after 4,417 instructions on an access to `0x04555548`, beyond 64 MiB. `pfb_cfg1` gives the stored word in decimal and `memory_transitions` counts changes to bit 24 of the configured PCI word at `00:00.3` offset `0x6C`. The default run still stopped at 482. These results establish neither correct memory initialization nor successful boot.
+Pass the flash image first and the 512-byte MCPX boot ROM second. The probe opens both read-only and allocates fresh zeroed guest RAM. It accepts 256, 512 and 1024 KiB flash images. Size checks alone cannot identify the firmware.
 
 ```powershell
-build/xbox-probe/omega-program.exe --reset 'path/to/flash.bin' 'path/to/boot.bin'
+$probe = 'build/xbox-probe/nostalgia_xbox_probe.exe'
+& $probe --reset 'path/to/flash.bin' 'path/to/boot.bin'
+& $probe --reset-nv2a 'path/to/flash.bin' 'path/to/boot.bin' 40000000
+& $probe --reset-nv2a-128 'path/to/flash.bin' 'path/to/boot.bin' 40000000
 ```
 
-The reset mode opens just these two files for reading. The board expects a 256, 512 or 1024 KiB flash followed by a 512-byte boot ROM. Size checks cannot verify the contents. The interpreter starts at the [reset mapping](../../consoles/xbox/README.md) with 64 MiB of fresh zeroed guest RAM by default. It has a fixed budget of 100,000 instruction steps and stops on the first CPU exit. The output reports the retired count and stop reason. For PCI configuration data exits, the report also identifies the selected bus, device, function and byte offset, including the port lane. A stopped port output includes the operand in `value`. Numbers are decimal.
+The optional last argument sets the step budget from 1 through 100,000,000 in decimal or hexadecimal. The default is 100,000. Execution stops on the first CPU exit. A repeated string instruction can consume multiple steps per retirement.
+
+### Observed reset progress
+
+The local Complex 4627 and MCPX 1.0 pair produced these results with a 40-million-step budget.
+
+| Mode | RAM | Instructions retired | First stop |
+| --- | ---: | ---: | --- |
+| `--reset` | 64 MiB | 482 | NV2A BAR0 store at offset `0x10B0` |
+| `--reset-nv2a` | 64 MiB | 24,357,748 | PCI read at `00:09.0` offset `0x28` |
+| `--reset-nv2a-128` | 128 MiB | 24,358,183 | PCI read at `00:09.0` offset `0x28` |
+
+For the [PIC watchdog](../../consoles/xbox/README.md#pic-boot-watchdog), run `--reset-nv2a` with step budgets `361862`, `362155` and `362195`. The expected `pic_boot` states are `waiting`, `partial` and `verified`. These checkpoints cover the first challenge read, the first reply write and the completed exchange. The BIOS supplies both reply bytes.
+
+Both [startup diagnostics](../../consoles/xbox/README.md#nv2a-startup-diagnostic) record the GPU setup, use zero strap pins and capture the auxiliary SMBus port. The 64 MiB diagnostic recorded eight writes and four reads to the absent bank and PIC reports 15 and 240. The expanded profile used actual backed RAM for these accesses and reported 255 and 0. Neither profile changes the XBE loader.
+
+Both runs disabled the MCPX overlay and completed 48 memory setup writes. The [kernel image check](diagnostics.omg) reads the PE32 header at physical `0x10000` after execution, using the [early kernel mapping](https://xboxdevwiki.net/Boot_Process). It checks the signatures, architecture, expected base, extent and entry RVA. A matching header adds `kernel_entry`, `kernel_bytes` and `pc_in_kernel`. The last field compares the linear PC with the image range. It does not walk page tables or confirm that initialization finished.
+
+Both profiles found the same 636,160-byte image with entry point `0x8005504C`. A far jump at `0x80055736` installs a code segment with inclusive `cs_limit` of `0xBFFFFFFF`. The kernel loads a bounded FS descriptor at `0x8005574A`, probes for an optional Super I/O board, writes system port B and accesses the [CMOS clock](../../consoles/xbox/README.md#legacy-lpc-ports). The kernel programs [PIT channel 0](../../consoles/xbox/README.md#legacy-interrupts) for 1 kHz (`pit_reload=1125`). Both profiles stop before the first pulse at a four-byte PCI configuration read through port `0xCFC`. The next linear PC is `0x800150E5`. Kernel initialization is incomplete.
+
+Numbers in the report are decimal. For a PCI port exit, the report includes the selected bus, device, function and byte offset including the port lane. A stopped output includes the operand in `value`. Unsupported instructions report the opcode. General protection faults include ECX, EAX and EDX to diagnose register accesses.
 
 Reset reports also include the CPU’s saved code selector (`cs`), hidden segment base (`cs_base`), instruction offset (`ip`), linear instruction address before paging (`linear_pc`) and default code width (`code_bits`). The hidden base matters at reset, where `F000:FFF0` starts at linear `0xFFFFFFF0`. A restartable bus fault retains the faulting instruction’s position. A completed port instruction leaves the next position. The report reads CPU state without fetching instructions or accessing devices.
 
