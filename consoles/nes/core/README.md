@@ -31,9 +31,21 @@ After the access, a new interval can start during sprite fetch or
 prefetch if a full CPU cycle fits before the mapper deadline. Low-table
 backgrounds contribute no rising A12 edges. The [APU](audio/apu.omg)
 clocks the noise register separately between other channel events and
-preserves the mixer phase at each shift.
-Settled vertical blank can defer dots
-within one line while the interrupt pipeline runs on every CPU cycle.
+preserves the mixer phase at each shift. A shift on the last clock of a
+PCM sample affects that sample. Visible intervals reuse interrupt
+samples only after all pipeline stages agree and until the first
+possible device event.
+
+In settled vertical blank, instruction execution can defer dots within
+a line while still sampling interrupts each cycle. During a CPU halt,
+[DMA arbitration](cpu_bus.omg) can transfer 255 bytes of a RAM sprite
+page together if the entire interval is quiet. The [OAM port](video/oam.omg)
+applies its usual attribute mask. The final pair uses the ordinary bus
+to reproduce data latches and decay. Traces, internal register conflicts,
+DMC requests and frame IRQ deadlines retain single-cycle arbitration.
+
+Each tier engine owns its dispatch buffer and a Silicon block cache
+for one immutable cartridge. Rejected entries fall back to CPU stepping.
 The caller owns the native library. Interactive stepping and ordinary
 frame execution leave this headless grouping disabled.
 
