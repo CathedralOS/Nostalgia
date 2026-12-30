@@ -77,10 +77,10 @@ If the budget expires without a match, the CLI returns a nonzero status and stil
 
 ## Following a Wii run
 
-[runner.omg](runner.omg) calls [wii_runner.omg](wii_runner.omg). RVZ and WIA follow the disc path below. Other inputs, including standalone DOL files, currently use the built-in fallback program.
+[runner.omg](runner.omg) calls [wii_runner.omg](wii_runner.omg). RVZ, WIA and plain Wii NKit v1 images follow the disc path below. Other inputs, including standalone DOL files, currently use the built-in fallback program.
 
-1. [Open the disc](runners/wii/disc/open.omg) and allocate buffers. [Table decoding](runners/wii/disc/tables.omg) leads to [boot](runners/wii/disc/boot.omg), which [selects a data partition](runners/wii/disc/partition.omg) and loads the DOL and filesystem table.
-2. [Execution](runners/wii/execution.omg) sets up Broadway and Hollywood. [Frames](runners/wii/frames.omg) service [drive requests](runners/wii/disc/drive.omg) through the same [RVZ stream](runners/wii/disc/stream.omg) as boot.
+1. [Open the disc](runners/wii/disc/open.omg) and allocate buffers. RVZ and WIA use [table decoding](runners/wii/disc/tables.omg) and [partition selection](runners/wii/disc/partition.omg). The [NKit reader](runners/wii/disc/plain.omg) follows the compacted DATA partition offset and requires contiguous, unencrypted bytes without cluster hashes. Both paths [load the DOL and filesystem table](runners/wii/disc/boot.omg).
+2. [Execution](runners/wii/execution.omg) sets up Broadway and Hollywood. [Frames](runners/wii/frames.omg) service [drive requests](runners/wii/disc/drive.omg) through the same [partition stream](runners/wii/disc/stream.omg) as boot.
 3. Follow [video](runners/wii/video.omg) for XFB conversion and PPM output or [diagnostics](runners/wii/diagnostics.omg) for the run report. [layout.omg](runners/wii/layout.omg) defines shared budgets and counters.
 
 ## Dependency Direction
