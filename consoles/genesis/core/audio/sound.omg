@@ -1,0 +1,239 @@
+// memory.advance clocks the Z80 and both chips on the same master timeline.
+// Z80 effects occur at instruction start. The remaining ticks span caller slices.
+use {silicon_z80}/bus.omg;
+use {silicon_z80}/cpu.omg;
+use {silicon_m68k}/bus.omg as main_bus;
+use core/audio/zbus.omg;
+use core/audio/ym2612.omg as ym;
+use core/audio/psg.omg;
+use core/audio/audio.omg;
+use core/sram.omg;
+use core/linear.omg;
+
+data Window<'a> {
+    sound: @'a mutable |zbus|::ZBus;
+    tones: @'a mutable |psg|::Psg;
+    rom: @'a [u8];
+    work: @'a mutable [u8; 65536];
+    save: @'a mutable |sram|::Sram;
+    cartridge: @'a |linear|::Mapping;
+    waits: u64;
+}
+
+machine missed(
+    sound: @mutable |zbus|::ZBus,
+    address: u16
+)
+    reaches none {
+    match sound.unmapped == 0u64 {
+        true -> {
+            sound.first_unmapped = address;
+        },
+        false -> {}
+    };
+    sound.unmapped = sound.unmapped +% 1u64;
+}
+
+machine banked<'a>(
+    port: @mutable Window<'a>,
+    address: u16
+) -> u32
+    reaches none {
+    port.waits = port.waits +% 3u64;
+    port.sound.bank_base | ((address as u32) & 32767u32)
+}
+
+machine bank_read<'a>(
+    port: @mutable Window<'a>,
+    address: u16
+) -> u8
+    reaches none {
+    let location: u32 = banked(port, address);
+    let index: u64 = location as u64;
+    port.sound.bank_reads = port.sound.bank_reads +% 1u64;
+    transition {
+        location >= 0xE00000u32 -> port.work[index & 65535u64],
+        location < 0x400000u32 && !port.cartridge.paged && index < port.rom.length && !(location >= 0x200000u32 && port.save.switchable && port.save.enabled) ->
+            port.rom[index],
+        _ -> {
+            let data: |main_bus|::Read = |linear|::read(port.cartridge, port.rom, @$port.save, location, false, false);
+            match data.valid {
+                true -> (data.value & 255u16) as u8,
+                false -> {
+                    missed(port.sound, address);
+                    255u8
+                }
+            }
+        }
+    }
+}
+
+machine tone_write<'a>(
+    port: @mutable Window<'a>,
+    value: u8
+)
+    reaches none {
+    port.sound.psg_writes = port.sound.psg_writes +% 1u64;
+    |psg|::write(port.tones, value);
+}
+
+Pins<'a> satisfies |bus|::Bus<Window<'a>> {
+    machine read(
+        port: @mutable Window<'a>,
+        address: u16,
+        io: bool8
+    ) -> u8
+        reaches none {
+        transition {
+            io -> 255u8,
+            address < 0x4000u16 -> port.sound.ram[(address as u64) & 8191u64],
+            address < 0x6000u16 -> |ym|::status(@port.sound.fm),
+            address >= 0x8000u16 -> bank_read(port, address),
+            _ -> {
+                missed(port.sound, address);
+                255u8
+            }
+        }
+    }
+
+    machine write(
+        port: @mutable Window<'a>,
+        address: u16,
+        io: bool8,
+        value: u8
+    )
+        reaches none {
+        match {
+            io -> {},
+            address < 0x4000u16 -> {
+                port.sound.ram[(address as u64) & 8191u64] = value;
+            },
+            address < 0x6000u16 -> {
+                let ok: bool8 = |ym|::write(@mutable port.sound.fm, (address as u32) & 3u32, value);
+                match {
+                    !ok -> missed(port.sound, address),
+                    (address & 1u16) != 0u16 -> {
+                        port.sound.fm_writes = port.sound.fm_writes +% 1u64;
+                    },
+                    _ -> {}
+                };
+            },
+            address < 0x6100u16 -> |zbus|::shift_bank(port.sound, value),
+            (address & 0xFF19u16) == 0x7F11u16 -> {
+                port.waits = port.waits +% 3u64;
+                tone_write(port, value);
+            },
+            address >= 0x8000u16 -> {
+                let location: u32 = banked(port, address);
+                match {
+                    location >= 0xE00000u32 -> {
+                        port.work[(location as u64) & 65535u64] = value;
+                    },
+                    (location & 0xFFFFF9u32) == 0xC00011u32 -> tone_write(port, value),
+                    location < 0x400000u32 && |linear|::write(port.cartridge, port.save, location, false, value) -> {},
+                    _ -> missed(port.sound, address)
+                };
+            },
+            _ -> missed(port.sound, address)
+        };
+    }
+}
+
+machine interval<'a>(
+    state: @mutable |bus|::Cpu,
+    port: @mutable Window<'a>,
+    irq: bool8,
+    ticks: u64
+) -> u64
+    reaches none {
+    match port.sound.remaining_ticks == 0u64 {
+        true -> {
+            match irq && state.iff1 && !state.ei_delay && state.prefix == 0u8 {
+                true -> {
+                    port.sound.interrupts = port.sound.interrupts +% 1u64;
+                },
+                false -> {}
+            };
+            port.waits = 0u64;
+            let cycles: u64 = |cpu|::step::<Window<'a>, Pins::<'a>>(state, port, irq, 255u8);
+            port.sound.remaining_ticks = (cycles +% port.waits) *% 15u64;
+        },
+        false -> {}
+    };
+    let span: u64 = match port.sound.remaining_ticks < ticks {
+        true -> port.sound.remaining_ticks,
+        false -> ticks
+    };
+    |audio|::advance(@mutable port.sound.output, @mutable port.sound.fm, port.tones, true, span);
+    port.sound.remaining_ticks = port.sound.remaining_ticks -% span;
+    span
+}
+
+machine run<'a>(
+    state: @mutable |bus|::Cpu,
+    port: @mutable Window<'a>,
+    phase: u64,
+    frame: u64,
+    trigger: u64,
+    end: u64,
+    ticks: u64
+)
+    terminates by ticks
+    reaches none {
+    let span: u64 = interval(state, port, phase >= trigger && phase < end, ticks);
+    let next: u64 = match phase +% span >= frame {
+        true -> phase +% span -% frame,
+        false -> phase +% span
+    };
+    transition span > 0u64 && span < ticks {
+        true -> run(state, port, next, frame, trigger, end, ticks - span),
+        false -> {}
+    }
+}
+
+public machine advance<'a>(
+    sound: @'a mutable |zbus|::ZBus,
+    tones: @'a mutable |psg|::Psg,
+    rom: @'a [u8],
+    work: @'a mutable [u8; 65536],
+    save: @'a mutable |sram|::Sram,
+    cartridge: @'a |linear|::Mapping,
+    phase: u64,
+    pal: bool8,
+    regs: @[u8; 24],
+    ticks: u64
+)
+    reaches none {
+    match {
+        ticks == 0u64 -> {},
+        !sound.reset_released || sound.requested -> {
+            |audio|::advance(@mutable sound.output, @mutable sound.fm, tones, sound.reset_released, ticks);
+        },
+        _ -> {
+            let frame: u64 = match pal {
+                true -> 1070460u64,
+                false -> 896040u64
+            };
+            let blank: u64 = match pal && (regs[1] & 8u8) != 0u8 {
+                true -> 240u64 *% 3420u64,
+                false -> 224u64 *% 3420u64
+            };
+            let delay: u64 = match (regs[12] & 1u8) != 0u8 {
+                true -> 788u64,
+                false -> 770u64
+            };
+            mutable state: |bus|::Cpu = sound.cpu;
+            mutable port: Window<'a> = Window {
+                sound: sound,
+                tones: tones,
+                rom: rom,
+                work: work,
+                save: save,
+                cartridge: cartridge,
+                ..
+            };
+            run(@mutable state, @mutable port, phase, frame, blank +% delay, blank +% 3420u64, ticks);
+            port.sound.cpu = state;
+        }
+    };
+}

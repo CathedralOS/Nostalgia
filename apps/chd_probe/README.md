@@ -26,6 +26,10 @@ python -B apps/chd_probe/test_sweep.py
 
 A numbered JSON file records the stop and any scanout observation for that zero-based row. A nonuniform composed field also gets a PNG for review. A candidate, a successful process exit or a budget stop alone never establishes a boot. Inspect the screen, reproduce it from disc in another directory and record the field hash, milestone, profile and required input locally. Distinguish startup prompts from title, menu and gameplay.
 
+## Initial store queue contents
+
+For a GD-ROM direct launch, append `--with-zero-sq` after the profile and optional `--with-flash`, before field capture or tracing. For example, `65000000 --gdrom-g2apro-zero-pad-extended --with-flash --with-zero-sq --dump-field` starts both SH-4 queues with eight zero words each. The report names this assumption. The default still stops if a first transfer depends on unwritten words. Both modes perform the usual MMU checks and submit all 32 bytes to the destination.
+
 ## Build and run
 
 For a private 128 KiB [Dreamcast flash device](../../consoles/dreamcast/README.md#optional-flash-service) alongside SYSINFO and GD-ROM, use `--gdrom-flash` in place of `--gdrom`. To add the same device to any other GD-ROM profile, supply the instruction count and append `--with-flash` after the profile, before an optional field dump or `--trace-window`. For example, `150000000 --gdrom-g2apro-zero-pad-extended --with-flash` retains the selected AICA diagnostic behavior and installs the FLASHROM vector at `0x8C0000B8`. Both forms opt in explicitly. Duplicate requests are rejected. The call count includes handled requests that return errors. Changes last for the current run. No flash file is read or written.

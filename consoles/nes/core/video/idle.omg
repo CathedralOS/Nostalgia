@@ -1,0 +1,293 @@
+// A lifted CPU loop cannot observe intermediate nametable and pattern
+// data. Leave two complete fetches to rebuild both halves of each lane.
+// The caller has checked the simple mapper, settled NTSC and CPU window.
+use board.omg;
+use video/scroll.omg;
+use video/background.omg;
+use video/sprite_eval.omg;
+use video/sprite.omg;
+use video/ppu_bus.omg as bus;
+use video/ppu.omg;
+
+public machine prefix(image: @[u8], board: @mutable |board|::Board)
+    reaches none {
+    let video: @|board|::Video = @board.s.p;
+    let end: u64 = match board.burst_dot < 251u64 { true -> board.burst_dot -| 2u64, false -> 249u64 };
+    let align: u64 = (1u64 -% video.dot) & 7u64;
+    let span: u64 = end -| (video.dot +| align);
+    let collide: bool8 = video.zero_active && (video.status & 64u64) == 0u64
+        && ((video.planes0 | video.planes1) & 255u64) != 0u64;
+    match span >= 24u64 && board.discard_picture && !collide && video.tint <= 15u64 {
+        true -> {
+            |ppu|::visible_span(image, board, align);
+            skip_tiles(image, board, (span - 16u64) >>% 3u64)
+        },
+        false -> {}
+    }
+}
+
+// Each byte counts independently. When no lane starts in the middle
+// of this tile, subtract eight from waiting lanes and drain ready lanes.
+machine shift_tile(video: @mutable |board|::Video) -> bool8 {
+    let counters: u64 = video.counters;
+    transition {
+        video.delayed_start -> false,
+        !video.counting || counters == 0u64 -> {
+            video.counting = false;
+            video.planes0 = 0u64;
+            video.planes1 = 0u64;
+            true
+        },
+        _ -> {
+            let bits: u64 = counters & 0x7f7f7f7f7f7f7f7fu64;
+            let high: u64 = 0x8080808080808080u64;
+            let waiting: u64 = ((bits +% 0x7f7f7f7f7f7f7f7fu64) | counters) & high;
+            let full: u64 = ((bits +% 0x7878787878787878u64) | counters) & high;
+            transition full == waiting {
+                true -> {
+                    let mask: u64 = (waiting >>% 7u64) *% 255u64;
+                    video.counters = counters -% (waiting >>% 4u64);
+                    video.planes0 = video.planes0 & mask;
+                    video.planes1 = video.planes1 & mask;
+                    true
+                },
+                false -> false
+            }
+        }
+    }
+}
+
+machine skip_tiles(image: @[u8], board: @mutable |board|::Board, left: u64)
+    terminates by left
+    reaches none {
+    transition left > 0u64 {
+        true -> {
+            let dot: u64 = board.s.p.dot;
+            match shift_tile(@mutable board.s.p) {
+                false -> |ppu|::visible_span(image, board, 8u64),
+                true -> {
+                    |sprite_eval|::tile(@mutable board.s.p, dot);
+                    // The two nametable strobes are both low. The two
+                    // pattern strobes share A12. Keep each transition.
+                    match board.s.cart.watch_a12 {
+                        true -> {
+                            |bus|::observe(board, 8192u64);
+                            board.s.p.ticks = board.s.p.ticks +% 4u64;
+                            |bus|::observe(board, (board.s.p.ctrl & 16u64) <<% 8u64);
+                            board.s.p.ticks = board.s.p.ticks +% 4u64;
+                        },
+                        false -> { board.s.p.ticks = board.s.p.ticks +% 8u64; }
+                    };
+                    |scroll|::horizontal(@mutable board.s.p);
+                    board.s.p.dot = dot +% 8u64;
+                }
+            };
+            skip_tiles(image, board, left - 1u64)
+        },
+        false -> {}
+    }
+}
+
+// After begin_visible's A12 guard, only sprite fetch and background
+// prefetch can clock MMC3. Consecutive high-table tiles have just four
+// low dots between them, short of the ten-dot filter. Eight 8x16 slots
+// can qualify at most four times, then once at prefetch. For 8x8 the
+// sprite table is fixed, so only one of those two regions can qualify.
+// Reserve one more edge for the first background tile of each new line.
+public machine deadline(board: @|board|::Board) -> u64 {
+    let cart: @|board|::Cart = @board.s.cart;
+    let lines: u64 = 239u64 -| board.s.p.line;
+    let extra: u64 = match lines < 7u64 { true -> lines, false -> 7u64 };
+    let edges: u64 = match cart.reload || cart.counter == 0u64 {
+        true -> cart.period, false -> cart.counter -% 1u64
+    };
+    transition {
+        !cart.watch_a12 || !cart.enabled || cart.irq -> 337u64 +% extra *% 341u64,
+        _ -> {
+            let tall: bool8 = (board.s.p.ctrl & 32u64) != 0u64;
+            let bound: u64 = match tall { true -> 5u64, false -> 1u64 };
+            transition edges < bound {
+                true -> 255u64,
+                false -> {
+                    let safe: u64 = match tall {
+                        true -> (edges - bound) / 6u64,
+                        false -> (edges - bound) / 2u64
+                    };
+                    337u64 +% 341u64 *% match safe < extra { true -> safe, false -> extra }
+                }
+            }
+        }
+    }
+}
+
+// Stop two dots short to sample sprite status at the last CPU clock.
+// VBlank, short frames and the field boundary lie outside the deadline.
+public machine advance(image: @[u8], board: @mutable |board|::Board)
+    reaches none {
+    let end: u64 = board.burst_dot;
+    transition end <= 255u64 {
+        true -> {},
+        false -> {
+            let dots: u64 = (end - 2u64) -| board.s.p.dot;
+            run(image, board, dots);
+            board.s.sprite_status = board.s.p.status & 96u64;
+            |ppu|::tick_image(image, board);
+            |ppu|::tick_image(image, board);
+            board.burst_dot = 0u64;
+        }
+    }
+}
+
+machine run(image: @[u8], board: @mutable |board|::Board, left: u64)
+    terminates by left
+    reaches none {
+    let start: u64 = board.s.p.dot;
+    transition {
+        left == 0u64 -> {},
+        start == 1u64 && left >= 336u64 && board.discard_picture && whole_line(@board.s.p) -> {
+            scanline(image, board);
+            run(image, board, left - 336u64)
+        },
+        start > 0u64 && start <= 336u64 -> {
+            let length: u64 = match left < 337u64 - start { true -> left, false -> 337u64 - start };
+            let end: u64 = start +% length;
+            board.burst_dot = end +% 2u64;
+            prefix(image, board);
+            |ppu|::visible_span(image, board, end -| board.s.p.dot);
+            transition length > 0u64 && length <= left {
+                true -> run(image, board, left - length),
+                false -> {}
+            }
+        },
+        _ -> {
+            |ppu|::tick_image(image, board);
+            run(image, board, left - 1u64)
+        }
+    }
+}
+
+// A complete hidden line has no observer of the background before the
+// next two prefetches. Only sprite zero can make pattern data observable.
+machine whole_line(video: @|board|::Video) -> bool8 {
+    video.tint <= 15u64 && !video.delayed_start && video.index == 0u64 && video.oam2_addr == 0u64 && !video.oam2_full
+        && (!video.zero_active || (video.status & 64u64) != 0u64 || ((video.planes0 | video.planes1) & 255u64) == 0u64)
+}
+
+machine scanline(image: @[u8], board: @mutable |board|::Board)
+    reaches none {
+    // At most one rising edge qualifies in the 32 background tiles.
+    // Keep the first transition and the last falling timestamp.
+    match board.s.cart.watch_a12 {
+        true -> {
+            let start: u64 = board.s.p.ticks;
+            |bus|::observe(board, 8192u64);
+            match (board.s.p.ctrl & 16u64) != 0u64 {
+                true -> {
+                    board.s.p.ticks = start +% 4u64;
+                    |bus|::observe(board, 4096u64);
+                    board.s.p.ticks = start +% 248u64;
+                    |bus|::observe(board, 8192u64);
+                    board.s.p.ticks = start +% 252u64;
+                    |bus|::observe(board, 4096u64);
+                },
+                false -> {}
+            };
+            board.s.p.ticks = start +% 256u64;
+        },
+        false -> { board.s.p.ticks = board.s.p.ticks +% 256u64; }
+    };
+    // Evaluation still determines overflow and the next line's fetches.
+    // After 256 output clocks all counters have expired. Sprite fetch
+    // overwrites every lane before the next pixel.
+    clear(@mutable board.s.p, 32u64);
+    board.s.p.clear_armed = true;
+    board.s.p.counting = false;
+    evaluate(@mutable board.s.p, 65u64, 23u64);
+    // Dot 257 reloads horizontal scroll, so the 32 column advances
+    // cannot affect a subsequent data fetch. Keep the vertical step.
+    board.s.p.v = |scroll|::next_row(board.s.p.v);
+    board.s.p.v = (board.s.p.v & 31712u64) | (board.s.p.t & 1055u64);
+    board.s.p.zero_active = board.s.p.zero_candidate;
+    board.s.p.counters = 0u64;
+    board.s.p.planes0 = 0u64;
+    board.s.p.planes1 = 0u64;
+    board.s.p.index = 0u64;
+    fetch_rows(image, board, 0u64);
+    board.s.p.oam2_full = true;
+    board.s.p.oam_bus = board.s.p.sprite_data[3];
+    board.s.p.planes = 0u64;
+    |background|::fetch_tile(image, board, 321u64);
+    board.s.p.planes = board.s.p.planes <<% 8u64;
+    |background|::fetch_tile(image, board, 329u64);
+    board.s.p.dot = 337u64;
+}
+
+machine clear(video: @mutable |board|::Video, left: u64)
+    requires left <= 32u64
+    terminates by left {
+    transition left >= 4u64 {
+        true -> {
+            video.secondary[left - 1u64] = 255u8;
+            video.secondary[left - 2u64] = 255u8;
+            video.secondary[left - 3u64] = 255u8;
+            video.secondary[left - 4u64] = 255u8;
+            clear(video, left - 4u64)
+        },
+        false -> {}
+    }
+}
+
+machine evaluate(video: @mutable |board|::Video, dot: u64, left: u64)
+    terminates by left {
+    |sprite_eval|::tile(video, dot);
+    // The fetcher replaces index and bus. With a primary start of zero
+    // even eight accepted sprites plus overflow finish before dot 255.
+    transition left > 0u64 && !video.done {
+        true -> evaluate(video, dot +% 8u64, left - 1u64),
+        false -> {
+            video.oam2_addr = 0u64;
+            video.oam2_full = false;
+        }
+    }
+}
+
+// The two nametable strobes drive the same A12 level. For unused
+// secondary rows, only the last low pattern byte survives. All eight
+// slots still present both address levels at the original timestamps.
+machine fetch_rows(image: @[u8], board: @mutable |board|::Board, slot: u64)
+    requires slot < 8u64
+    terminates by 8u64 - slot {
+    let offset: u64 = slot <<% 2u64;
+    let row: u64 = board.s.p.secondary[offset & 31u64] as u64;
+    let tile: u64 = board.s.p.secondary[(offset +% 1u64) & 31u64] as u64;
+    let attr: u64 = board.s.p.secondary[(offset +% 2u64) & 31u64] as u64;
+    let delta: u64 = board.s.p.line -% row;
+    let valid: bool8 = delta < (8u64 +% ((board.s.p.ctrl & 32u64) >>% 2u64));
+    let number: u64 = match valid { true -> tile, false -> 255u64 };
+    let address: u64 = |sprite|::address(board.s.p.ctrl, number, attr, delta);
+    |bus|::observe(board, 8192u64);
+    board.s.p.ticks = board.s.p.ticks +% 4u64;
+    match valid || slot == 7u64 {
+        true -> {
+            board.s.p.sprite_data[0] = row;
+            board.s.p.sprite_data[1] = tile;
+            board.s.p.sprite_data[2] = attr;
+            board.s.p.sprite_data[3] = board.s.p.secondary[(offset +% 3u64) & 31u64] as u64;
+            let low: u64 = |bus|::fast_video(image, board, address);
+            board.s.p.sprite_low = low;
+            match valid {
+                true -> {
+                    let high: u64 = |bus|::fast_video(image, board, address | 8u64);
+                    |sprite|::load(@mutable board.s.p, slot, attr, high, true);
+                },
+                false -> {}
+            };
+        },
+        false -> |bus|::observe(board, address)
+    };
+    board.s.p.ticks = board.s.p.ticks +% 4u64;
+    transition slot < 7u64 {
+        true -> fetch_rows(image, board, slot + 1u64),
+        false -> {}
+    }
+}

@@ -23,7 +23,7 @@ register stores, completion and writeback.
    nonnegative screen scissor TL/BR (0x200e and 0x200f, exclusive end),
    24-bit index offset (0x2102), depth control (0x2200) and the first vertex
    fetch descriptor (0x4800 and 0x4801). [Programmable draws](shader/README.md)
-   also consume two float constant banks and texture descriptor 1.
+   also consume two float constant banks, 256 booleans and texture descriptor 1.
    Set pitch equal to the target width.
    Enable depth test, writes and less-than comparison with 0x16.
 3. [Assembly](draw/draw.omg) accepts triangle lists, strips and fans using
@@ -45,9 +45,34 @@ register stores, completion and writeback.
    [Device limits](device.omg) bound dimensions, packet words, primitives and
    candidate samples, including those submitted through indirect buffers.
 
-The fallback vertex layout, synchronous submission and linear resolve are
-homebrew conventions. The implementation omits hardware eDRAM layout, asynchronous ring scheduling,
-interrupts, blending and multisampling.
+## Resolve a color target
+
+Without color or copy registers, the board keeps its original linear
+presentation path. For an explicit [eDRAM submission](edram/edram.omg)
+use the following sequence.
+
+1. Set RB_COLOR_INFO (0x2001) to the base tile and RB_MODECONTROL (0x2208)
+   to 4 before drawing. The [layout](edram/layout.omg) uses up to 2048
+   tiles of 80×16 single-sample RGBA8 colors. Supply 1280 scratch words
+   per tile including base and edge padding. Each word also carries the
+   software depth value. That depth is separate from the color budget.
+2. Set vertex fetch 0 to three float2 corners in pixels (top left, top
+   right, bottom left) covering the target. Select mode 6 and write
+   RB_COPY_CONTROL through RB_COPY_DEST_INFO (0x2318–0x231B). Use raw
+   target zero, a page-aligned physical address, pitch and height in
+   pixels, and format 6 at bit 7. Endian modes 0 and 2 and red/blue
+   exchange at bit 24 are supported.
+3. Issue an auto-indexed three-vertex rectangle list (0x30088). After
+   the submission succeeds, [publication](edram/resolve.omg) writes
+   the guest texture using the sampler's 32×32 tiling, then reads it
+   back for the linear RGBA primary. The two surfaces and the ring
+   writeback must be disjoint. Padding bytes remain unchanged.
+
+This models one frame-local target and one final full-surface resolve.
+It omits persistent eDRAM, partial rectangles, clears on copy, blending,
+multisampling, asynchronous ring scheduling and interrupts. See the
+[Apogee workload](../../../tools/xbox360/apogee/README.md) for a guest
+that allocates and checks the resolved texture.
 
 ## Verification and references
 
@@ -58,5 +83,6 @@ The [probe](../../../apps/xbox360_probe/README.md) checks complete images.
 
 Field and opcode references include Xenia's [Xenos definitions](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/xenos.h),
 [register numbers](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/register_table.inc),
-[register fields](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/registers.h)
+[register fields](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/registers.h),
+[resolve geometry](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/draw_util.cc)
 and [command processor](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/command_processor.cc).

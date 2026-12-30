@@ -1,0 +1,592 @@
+use {nostalgia_host_discs}/discs.omg as reader;
+// Formatting, file I/O, RVZ virtual range streaming, and Raw ISO / WBFS
+// container probes for `nostalgia_media_disc_probe`.
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+use {nostalgia_media_discs}/disc.omg;
+use {nostalgia_media_discs}/iso.omg;
+use {nostalgia_media_discs}/formats/wbfs.omg;
+use {nostalgia_media_discs}/rvz.omg;
+use {nostalgia_media_discs}/zstd.omg;
+
+use {nostalgia_host_probe_io}/streams.omg;
+public const MAX_DOL_SIZE: u64 = 16_777_216u64;
+public const MAX_FST_SIZE: u64 = 16_777_216u64;
+
+// ---------------------------------------------------------------------------
+// Console formatting helpers
+// ---------------------------------------------------------------------------
+
+machine hex_nibble(
+    nibble: u32
+) -> u8
+    reaches none {
+    let masked: u32 = nibble & 0xFu32;
+    transition masked < 10u32 {
+        true -> (48u32 +% masked) as u8,
+        false -> (87u32 +% masked) as u8
+    }
+}
+
+public machine write_hex_u32(
+    value: u32
+)
+    reaches |proc_auth|::StandardOutput {
+    let text: [u8; 10] = [
+        48u8,
+        120u8,
+        hex_nibble(value >> 28u32),
+        hex_nibble(value >> 24u32),
+        hex_nibble(value >> 20u32),
+        hex_nibble(value >> 16u32),
+        hex_nibble(value >> 12u32),
+        hex_nibble(value >> 8u32),
+        hex_nibble(value >> 4u32),
+        hex_nibble(value)
+    ];
+    |console|::Console::write(@text[..]);
+}
+
+public machine write_sha1_hex(
+    digest: @[u8; 20]
+)
+    reaches |proc_auth|::StandardOutput {
+    mutable out: [u8; 40];
+    format_loop(digest, @mutable out, 0u64);
+    |console|::Console::write(@out[..]);
+
+    machine format_loop(
+        digest: @[u8; 20],
+        out: @mutable [u8; 40],
+        index: u64
+    )
+        requires index <= 20u64
+        terminates by 20u64 - index
+        reaches none {
+        transition index < 20u64 {
+            false -> {},
+            true -> step_byte(digest, out, index)
+        }
+    }
+
+    machine step_byte(
+        digest: @[u8; 20],
+        out: @mutable [u8; 40],
+        index: u64
+    )
+        requires index < 20u64
+        terminates by 20u64 - index
+        reaches none {
+        let byte_value: u32 = digest[index] as u32;
+        out[index * 2u64] = hex_nibble(byte_value >> 4u32);
+        out[(index * 2u64) + 1u64] = hex_nibble(byte_value);
+        format_loop(digest, out, index + 1u64);
+    }
+}
+
+public machine write_dec_u64(
+    value: u64
+)
+    reaches |proc_auth|::StandardOutput {
+    |streams|::write_dec_u64(value)
+}
+
+public machine format_label(
+    format: |disc|::DiscFormat
+) -> @[u8]
+    reaches none {
+    transition format {
+        |disc|::DiscFormat::Unknown -> "Unknown",
+        |disc|::DiscFormat::RawGameCube -> "Raw GameCube (.gcm/.iso)",
+        |disc|::DiscFormat::RawWii -> "Raw Wii (.iso)",
+        |disc|::DiscFormat::Wbfs -> "WBFS (.wbfs)",
+        |disc|::DiscFormat::Wia -> "WIA v1 (.wia)",
+        |disc|::DiscFormat::Rvz -> "RVZ v1 (.rvz)"
+    }
+}
+
+public machine compression_label(
+    comp: |rvz|::WiaCompressionType
+) -> @[u8]
+    reaches none {
+    transition comp {
+        |rvz|::WiaCompressionType::None -> "None",
+        |rvz|::WiaCompressionType::Purge -> "Purge",
+        |rvz|::WiaCompressionType::Bzip2 -> "Bzip2",
+        |rvz|::WiaCompressionType::Lzma -> "LZMA",
+        |rvz|::WiaCompressionType::Lzma2 -> "LZMA2",
+        |rvz|::WiaCompressionType::Zstd -> "Zstandard"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded file I/O helper using `Filesystem::read_at`
+// ---------------------------------------------------------------------------
+
+public machine read_exact_at(
+    file: |filesystem|::File,
+    destination: @mutable [u8],
+    byte_count: u64,
+    file_offset: u64
+) -> bool8
+    blocks?
+    terminates?
+    requires byte_count <= destination.length
+    reaches |fs_auth|::FilesystemContentRead {
+    blocks? |streams|::read_exact_at(file, destination, byte_count, file_offset)
+}
+
+public machine copy_bytes_local(
+    source: @[u8],
+    src_pos: u64,
+    destination: @mutable [u8],
+    dst_pos: u64,
+    remaining: u64
+)
+    requires remaining <= source.length && src_pos <= source.length - remaining && remaining <= destination.length && dst_pos <= destination.length - remaining
+    terminates by remaining
+    reaches none {
+    transition remaining == 0u64 {
+        true -> {},
+        false -> copy_one(source, src_pos, destination, dst_pos, remaining)
+    }
+
+    machine copy_one(
+        source: @[u8],
+        src_pos: u64,
+        destination: @mutable [u8],
+        dst_pos: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64
+            && remaining <= source.length
+            && src_pos <= source.length - remaining
+            && remaining <= destination.length
+            && dst_pos <= destination.length - remaining
+        terminates by remaining
+        reaches none {
+        destination[dst_pos] = source[src_pos];
+        copy_bytes_local(source, src_pos + 1u64, destination, dst_pos + 1u64, remaining - 1u64);
+    }
+}
+
+// Compute exact `.dol` image size directly from its 0x100-byte header.
+public machine compute_dol_size_from_header(
+    dol_header_bytes: @[u8]
+) -> u64
+    reaches none {
+    transition dol_header_bytes.length >= 0x100u64 {
+        false -> 0u64,
+        true -> scan_sections(dol_header_bytes, 0u64, 0x100u64)
+    }
+
+    machine scan_sections(
+        bytes: @[u8],
+        section_index: u64,
+        running_max: u64
+    ) -> u64
+        requires bytes.length >= 0x100u64 && section_index <= 18u64
+        terminates by 18u64 - section_index
+        reaches none {
+        transition section_index < 18u64 {
+            false -> running_max,
+            true -> step_section(bytes, section_index, running_max)
+        }
+    }
+
+    machine step_section(
+        bytes: @[u8],
+        section_index: u64,
+        running_max: u64
+    ) -> u64
+        requires bytes.length >= 0x100u64 && section_index < 18u64
+        terminates by 18u64 - section_index
+        reaches none {
+        let off: u64 = |iso|::read_be_u32(bytes, section_index * 4u64) as u64;
+        let sz: u64 = |iso|::read_be_u32(bytes, 0x90u64 + (section_index * 4u64)) as u64;
+        let end: u64 = off +% sz;
+        let next_max: u64 = match (sz > 0u64) && (end > running_max) {
+            true -> end,
+            false -> running_max
+        };
+        scan_sections(bytes, section_index + 1u64, next_max)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RVZ virtual reader over a real file
+// ---------------------------------------------------------------------------
+
+public machine rvz_read_virtual_range(
+    file: |filesystem|::File,
+    file_header: @|rvz|::WiaFileHeader,
+    disc_header: @|rvz|::WiaDiscHeader,
+    raw_entries: @[u8],
+    group_entries: @[u8],
+    disc_offset: u64,
+    destination: @mutable [u8],
+    comp_buf: @mutable [u8],
+    packed_buf: @mutable [u8],
+    chunk_buf: @mutable [u8],
+    lit_buf: @mutable [u8],
+    zstd_state: @mutable |zstd|::ZstdDecoderState
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead {
+    // Probe calls borrow fresh scratch space. Keep the cache local to this range.
+    mutable stream: |reader|::DiscReaderState = |reader|::DiscReaderState {
+        file: file,
+        file_header: $file_header,
+        disc_header: $disc_header,
+        is_rvz: true,
+        ..
+    };
+    let count: u64 = destination.length;
+    blocks? |reader|::read_virtual_disc_exact(
+        @mutable stream, raw_entries, group_entries, comp_buf, packed_buf, chunk_buf, lit_buf,
+        zstd_state, destination, count, disc_offset
+    )
+}
+
+public machine print_common_info(
+    path: @[u8],
+    info: @|disc|::DiscHeaderInfo
+)
+    reaches |proc_auth|::StandardOutput {
+    |console|::Console::write("File        : ");
+    |console|::Console::write_line(path);
+    |console|::Console::write("Format      : ");
+    match info.is_nkit {
+        true -> |console|::Console::write_line("NKit v1 (.nkit.iso)"),
+        false -> |console|::Console::write_line(format_label(info.format))
+    };
+    |console|::Console::write("Game ID     : ");
+    |console|::Console::write(@info.game_id[..]);
+    |console|::Console::write(" | Title: ");
+    let title_len: u64 = match info.title_length <= 64u64 {
+        true -> info.title_length,
+        false -> 64u64
+    };
+    |console|::Console::write_line(@info.title[0..title_len]);
+    |console|::Console::write("Compression : ");
+    |console|::Console::write(compression_label(info.compression));
+    |console|::Console::write(" | Chunk: ");
+    write_dec_u64(info.chunk_size);
+    |console|::Console::write(" | ISO Size: ");
+    write_dec_u64(info.iso_disc_size);
+    |console|::Console::write_line("");
+}
+
+public machine print_gc_sections_summary(
+    boot_header: @[u8],
+    iso_hdr: @|iso|::IsoDiscHeader,
+    bi2_bytes: @[u8],
+    app_bytes: @[u8],
+    fst_bytes: @[u8],
+    dol_bytes: @[u8]
+)
+    reaches |proc_auth|::StandardOutput {
+    let boot_sha: [u8; 20] = |rvz|::sha1_digest(boot_header);
+    let bi2_sha: [u8; 20] = |rvz|::sha1_digest(bi2_bytes);
+    let fst_sha: [u8; 20] = |rvz|::sha1_digest(fst_bytes);
+    let dol_sha: [u8; 20] = |rvz|::sha1_digest(dol_bytes);
+
+    |console|::Console::write("Boot 0x440  : SHA1=");
+    write_sha1_hex(@boot_sha);
+    |console|::Console::write(" | dol_off=");
+    write_hex_u32((iso_hdr.dol_offset & 0xFFFF_FFFFu64) as u32);
+    |console|::Console::write(" | fst_off=");
+    write_hex_u32((iso_hdr.fst_offset & 0xFFFF_FFFFu64) as u32);
+    |console|::Console::write(" | fst_sz=");
+    write_dec_u64(iso_hdr.fst_size);
+    |console|::Console::write_line("");
+
+    |console|::Console::write("bi2.bin     : SHA1=");
+    write_sha1_hex(@bi2_sha);
+    let bi2_country: u32 = match |iso|::parse_bi2(bi2_bytes) {
+        |iso|::Bi2ParseResult::Ok { info } -> info.country_code,
+        _ -> 0u32
+    };
+    |console|::Console::write(" | country=");
+    write_dec_u64(bi2_country as u64);
+    |console|::Console::write_line("");
+
+    let app_entry: u32 = match |iso|::parse_apploader_header(app_bytes) {
+        |iso|::ApploaderParseResult::Ok { header } -> header.entry_point,
+        _ -> 0u32
+    };
+    let app_size: u32 = match |iso|::parse_apploader_header(app_bytes) {
+        |iso|::ApploaderParseResult::Ok { header } -> header.size,
+        _ -> 0u32
+    };
+    |console|::Console::write("apploader   : entry=");
+    write_hex_u32(app_entry);
+    |console|::Console::write(" | size=");
+    write_dec_u64(app_size as u64);
+    |console|::Console::write_line("");
+
+    let fst_entries: u32 = match |iso|::parse_fst_summary(fst_bytes, iso_hdr.offset_shift) {
+        |iso|::FstSummaryResult::Ok { summary } -> summary.total_entries,
+        _ -> 0u32
+    };
+    |console|::Console::write("FST         : entries=");
+    write_dec_u64(fst_entries as u64);
+    |console|::Console::write(" | SHA1=");
+    write_sha1_hex(@fst_sha);
+    |console|::Console::write_line("");
+
+    let dol_entry: u32 = |iso|::read_be_u32(dol_bytes, 0xE0u64);
+    |console|::Console::write("main.dol    : size=");
+    write_dec_u64(dol_bytes.length);
+    |console|::Console::write(" | entry=");
+    write_hex_u32(dol_entry);
+    |console|::Console::write(" | SHA1=");
+    write_sha1_hex(@dol_sha);
+    |console|::Console::write_line("");
+}
+
+public machine probe_raw_iso(
+    file: |filesystem|::File,
+    head_bytes: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+    let parsed: |iso|::IsoHeaderParseResult = |iso|::parse_iso_header(head_bytes);
+    transition parsed {
+        |iso|::IsoHeaderParseResult::Ok { header } -> blocks? read_gc_parts(file, head_bytes, @header),
+        _ -> fail_probe("nostalgia_media_disc_probe: failed to parse ISO header")
+    }
+
+    machine read_gc_parts(
+        file: |filesystem|::File,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable bi2_buf: [u8; 8192];
+        mutable app_buf: [u8; 32];
+        mutable dol_hdr: [u8; 256];
+        let ok1: bool8 = blocks? read_exact_at(file, @mutable bi2_buf[..], |iso|::BI2_SIZE, |iso|::BI2_OFFSET);
+        let ok2: bool8 = blocks? read_exact_at(file, @mutable app_buf[..], |iso|::APPLOADER_HEADER_SIZE, |iso|::APPLOADER_OFFSET);
+        let ok3: bool8 = blocks? read_exact_at(file, @mutable dol_hdr[..], 256u64, iso_hdr.dol_offset);
+        let dol_size: u64 = compute_dol_size_from_header(@dol_hdr[..]);
+        let sizes_ok: bool8 = ok1 && ok2 && ok3 && (iso_hdr.fst_size > 0u64) && (iso_hdr.fst_size <= MAX_FST_SIZE) && (dol_size >= 256u64) && (dol_size <= MAX_DOL_SIZE);
+        transition sizes_ok {
+            false -> fail_probe("nostalgia_media_disc_probe: failed to read raw ISO bi2/apploader/dol header"),
+            true -> blocks? alloc_and_read(file, boot_header, iso_hdr, @bi2_buf[..], @app_buf[..], iso_hdr.fst_size, dol_size)
+        }
+    }
+
+    machine alloc_and_read(
+        file: |filesystem|::File,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_size: u64,
+        dol_size: u64
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let total_alloc: u64 = fst_size +% dol_size;
+        let alloc_res: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(total_alloc);
+        transition alloc_res {
+            |pages|::ZeroedAllocation::Failed -> fail_probe("nostalgia_media_disc_probe: OS allocation failed"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? use_alloc(file, boot_header, iso_hdr, bi2_bytes, app_bytes, fst_size, dol_size, move storage)
+        }
+    }
+
+    machine use_alloc(
+        file: |filesystem|::File,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_size: u64,
+        dol_size: u64,
+        storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable buf: |pages|::PageBuffer<u8> = move storage;
+        let code: i32 = blocks? read_fst_and_dol(file, boot_header, iso_hdr, bi2_bytes, app_bytes, fst_size, dol_size, @mutable buf);
+        |pages|::release_plain::<u8>(move buf);
+        code
+    }
+
+    machine read_fst_and_dol(
+        file: |filesystem|::File,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_size: u64,
+        dol_size: u64,
+        buf: @mutable |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead {
+        let slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(buf);
+        let fits: bool8 = (fst_size <= slice.length) && (dol_size <= slice.length - fst_size);
+        transition fits {
+            false -> fail_probe("nostalgia_media_disc_probe: allocated slice too small"),
+            true -> blocks? perform_reads(file, boot_header, iso_hdr, bi2_bytes, app_bytes, fst_size, dol_size, slice)
+        }
+    }
+
+    machine perform_reads(
+        file: |filesystem|::File,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_size: u64,
+        dol_size: u64,
+        slice: @mutable [u8]
+    ) -> i32
+        blocks?
+        terminates?
+        requires fst_size <= slice.length && dol_size <= slice.length - fst_size
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead {
+        let ok_fst: bool8 = blocks? read_exact_at(file, @mutable slice[0..fst_size], fst_size, iso_hdr.fst_offset);
+        let ok_dol: bool8 = blocks? read_exact_at(file, @mutable slice[fst_size..(fst_size + dol_size)], dol_size, iso_hdr.dol_offset);
+        transition ok_fst && ok_dol {
+            false -> fail_probe("nostalgia_media_disc_probe: failed reading raw FST or main.dol"),
+            true -> finish_print(boot_header, iso_hdr, bi2_bytes, app_bytes, @slice[0..fst_size], @slice[fst_size..(fst_size + dol_size)])
+        }
+    }
+
+    machine finish_print(
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8]
+    ) -> i32
+        reaches |proc_auth|::StandardOutput {
+        print_gc_sections_summary(boot_header, iso_hdr, bi2_bytes, app_bytes, fst_bytes, dol_bytes);
+        0i32
+    }
+}
+
+public machine probe_wbfs(
+    file: |filesystem|::File,
+    head_bytes: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead {
+    let parsed: |wbfs|::WbfsHeaderParseResult = |wbfs|::parse_wbfs_header(head_bytes);
+    transition parsed {
+        |wbfs|::WbfsHeaderParseResult::Ok { header } -> blocks? inspect_wbfs_data(file, @header),
+        _ -> fail_probe("nostalgia_media_disc_probe: invalid WBFS header")
+    }
+
+    machine inspect_wbfs_data(
+        file: |filesystem|::File,
+        header: @|wbfs|::WbfsHeader
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead {
+        let layout: |wbfs|::WbfsDiscLayout = |wbfs|::wbfs_disc_layout(header, header.first_active_slot);
+        mutable wlba_buf: [u8; 16384];
+        let wlba_len: u64 = match layout.wlba_table_byte_size <= 16384u64 {
+            true -> layout.wlba_table_byte_size,
+            false -> 16384u64
+        };
+        let wlba_ok: bool8 = blocks? read_exact_at(file, @mutable wlba_buf[..], wlba_len, layout.wlba_table_file_offset);
+        transition wlba_ok {
+            false -> fail_probe("nostalgia_media_disc_probe: failed reading WBFS WLBA table"),
+            true -> blocks? translate_and_verify(file, header, @wlba_buf[0..wlba_len])
+        }
+    }
+
+    machine translate_and_verify(
+        file: |filesystem|::File,
+        header: @|wbfs|::WbfsHeader,
+        wlba_bytes: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead {
+        let span0: |wbfs|::WbfsReadSpan = |wbfs|::wbfs_translate_offset(header, wlba_bytes, 0u64, |iso|::DISC_HEADER_SIZE);
+        transition span0 {
+            |wbfs|::WbfsReadSpan::Physical { file_offset, byte_count, wbfs_block } -> blocks? read_virtual_header(file, file_offset, byte_count, wbfs_block),
+            _ -> fail_probe("nostalgia_media_disc_probe: WBFS virtual offset 0x0 not mapped to physical block")
+        }
+    }
+
+    machine read_virtual_header(
+        file: |filesystem|::File,
+        file_offset: u64,
+        byte_count: u64,
+        wbfs_block: u16
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead {
+        mutable disc_hdr: [u8; 1088];
+        let read_ok: bool8 = (byte_count >= |iso|::DISC_HEADER_SIZE) && blocks? read_exact_at(file, @mutable disc_hdr[..], |iso|::DISC_HEADER_SIZE, file_offset);
+        transition read_ok {
+            false -> fail_probe("nostalgia_media_disc_probe: failed reading mapped WBFS virtual disc header"),
+            true -> report_wbfs(@disc_hdr[..], file_offset, wbfs_block)
+        }
+    }
+
+    machine report_wbfs(
+        disc_hdr: @[u8],
+        file_offset: u64,
+        wbfs_block: u16
+    ) -> i32
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError {
+        let parsed: |iso|::IsoHeaderParseResult = |iso|::parse_iso_header(disc_hdr);
+        transition parsed {
+            |iso|::IsoHeaderParseResult::Ok { header } -> print_wbfs_ok(disc_hdr, @header, file_offset, wbfs_block),
+            _ -> fail_probe("nostalgia_media_disc_probe: mapped WBFS block 0 did not contain valid Wii/GC header")
+        }
+    }
+
+    machine print_wbfs_ok(
+        disc_hdr: @[u8],
+        header: @|iso|::IsoDiscHeader,
+        file_offset: u64,
+        wbfs_block: u16
+    ) -> i32
+        reaches |proc_auth|::StandardOutput {
+        let sha: [u8; 20] = |rvz|::sha1_digest(disc_hdr);
+        |console|::Console::write("WBFS Map 0x0: block=");
+        write_dec_u64(wbfs_block as u64);
+        |console|::Console::write(" | phys_off=");
+        write_hex_u32((file_offset & 0xFFFF_FFFFu64) as u32);
+        |console|::Console::write(" | WiiMagic=");
+        write_hex_u32(header.wii_magic);
+        |console|::Console::write(" | SHA1=");
+        write_sha1_hex(@sha);
+        |console|::Console::write_line("");
+        0i32
+    }
+}
+
+public machine fail_probe(
+    message: @[u8]
+) -> i32
+    reaches |proc_auth|::StandardError {
+    |stderr|::ErrorConsole::write_line(message);
+    1i32
+}

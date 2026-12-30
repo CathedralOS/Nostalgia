@@ -1,6 +1,6 @@
 # Cartridge backup SRAM
 
-[The device](sram.omg) models a low byte lane on a linear
+[The device](sram.omg) models a low byte lane on a linear or banked
 cartridge. The [Sega Genesis Software Development Manual, v2.0, p. 26](https://gendev.spritesmind.net/files/md/tech/Genesis%20Software%20Development%20Manual%20%5BVersion%202.0%5D%20%5B1991-07-09%5D.pdf#page=26)
 describes 8 KiB and 32 KiB of backup RAM on odd addresses in the
 $200000–$203FFF and $200000–$20FFFF windows, respectively.
@@ -12,39 +12,61 @@ also enables separate SRAM at power-on.
 
 * Require a [recognized Genesis header](../../../media/cartridges/genesis_header.omg)
   with bytes `52 41 F8 20` at $1B0. Read the inclusive big-endian addresses
-  at $1B4 and $1B8. Both must be odd, strictly increasing and below $400000.
+  at $1B4 and $1B8. F8 selects the odd lane, so set bit zero of both endpoints before checking that they increase and stay below $400000.
   The supported device holds 2 through 32,768 bytes.
 * The declared ROM starts at zero and includes the header. SRAM is selected
   at power when its first word follows both supplied and declared ROM.
-  A mismatch in ROM lengths never supplies additional readable bytes.
+  The ROM mirror mask uses the supplied image length.
 * Overlap requires the switchable configuration below. In that case the
   upper 2 MiB starts in ROM mode and write protection starts clear.
 * Missing or invalid declarations leave the device disabled. No title
-  overrides, header relocation, mirroring, ROM bank switching, EEPROM, high-lane
+  overrides, header relocation, ROM bank switching, EEPROM, high-lane
   or 16-bit devices are inferred. Header metadata alone cannot establish
   which board a particular game used.
+
+## ROM pages
+
+The [cartridge decoder](linear.omg) follows the
+[Sega mapper register layout](https://plutiedev.com/beyond-4mb).
+Power maps pages 0–7 in order across the 4 MiB window. The first
+512 KiB stays fixed. Odd byte writes at `$A130F3` through `$A130FF`
+or the low byte of aligned word writes select pages for banks 1–7.
+The 68000, DMA and Z80 read the same selection. Physical address bits
+wrap at the next power of two, following the
+[Genesis Plus GX page mask](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1275-L1306).
+Unpopulated bytes below that bound read as `$FF`.
+
+The decoder accepts the `SEGA SSF` system marker. For older headers
+it also infers the board when the declared ROM spans `$000000–$3FFFFF`
+and the image has whole extra 512 KiB pages, up to 8 MiB total.
+This heuristic can misidentify other boards with the same layout.
+Ordinary linear cartridges ignore writes to these page registers.
+Serial save devices, extended page-zero switching and lock-on wiring
+remain outside this model.
 
 ## Cartridge register zero
 
 [Sega's Mega Drive Technical Information, Regarding MEGA DRIVE Bank Switching](https://device.report/m/55cc8ed622c4bb453d08032a76b03b32ee4e41a5f3c09382b5fecdd0afe6268d#:~:text=Regarding%20MEGA%20DRIVE%20Bank%20Switching)
-defines register zero and its reset state. We accept this register only for
+defines register zero and its reset state. This register controls only
 SRAM starting at $200001 and a 2–4 MiB image whose length matches the
-declared ROM end plus one. At exactly 2 MiB some boards still use the
+declared ROM end plus one. On Sega banked images of at least 2 MiB
+the header can describe just the initially visible ROM. Switching back
+from SRAM restores the selected pages. At exactly 2 MiB some boards still use the
 [switch for save RAM](https://www.plutiedev.com/lockon). We allow the switch
 there while preserving initial access for separate RAM. This is a board
 selection heuristic. Headers do not specify the wiring.
 
-Write a byte at $A130F1 or the low byte of a word at $A130F0.
+Write a byte at $A130F1 or the low byte of a word at $A130F0. On ordinary linear boards without a switch the write has no effect. Serial save declarations remain unsupported.
 
 * D0 set selects SRAM and disconnects ROM across $200000–$3FFFFF for
-  CPU and DMA. Reads outside the declared SRAM range stop. D0 clear
+  CPU, DMA and Z80 bank reads. D0 clear
   restores the original ROM mapping and hides SRAM without erasing it.
 * D1 set protects selected SRAM. Valid writes complete without changing
   the bytes. This follows the Sega register table and
   [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1201-L1235).
   [Some boards may omit protection](https://github.com/ares-emulator/ares/blob/master/ares/md/cartridge/board/linear.cpp#L55-L59).
-* Reserved bits must be zero. Reads, upper-byte writes, other mapper
-  registers, lock-on hardware and undeclared save devices stay unsupported.
+* Reserved bits must be zero. Reads, upper-byte writes and undeclared
+  save devices stay unsupported.
 
 ## Transfers and state
 
@@ -54,7 +76,9 @@ reads via the shared DMA path. This choice follows the
 [ares linear board read](https://github.com/ares-emulator/ares/blob/master/ares/md/cartridge/board/linear.cpp#L30-L40)
 and [write](https://github.com/ares-emulator/ares/blob/master/ares/md/cartridge/board/linear.cpp#L70-L72)
 model. We have no hardware trace for the undriven upper lane. Standalone
-even-byte transfers, instruction fetches and out-of-range accesses stop.
+even-byte reads repeat the low byte and even-byte writes have no effect. Instruction fetches from SRAM stop.
+
+The [linear decoder](linear.omg) assumes a power-of-two device of at least 512 bytes at $200001 repeats across the selected 64 KiB bank, or across the upper 2 MiB when switched in. This approximates missing upper address lines. Other sizes and placements retain exact device bounds within the selected window.
 
 The [console](../console.omg) owns 32 KiB of storage per instance. Every
 `power` seeds active bytes with $FF, a deterministic blank-state convention

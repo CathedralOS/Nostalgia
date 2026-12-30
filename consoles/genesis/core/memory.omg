@@ -1,14 +1,18 @@
 use {silicon_m68k}/bus.omg;
 use core/ports.omg;
-use core/vdp.omg;
-use core/counters.omg;
-use core/zbus.omg;
-use core/psg.omg;
+use core/video/vdp.omg;
+use core/video/counters.omg;
+use core/audio/zbus.omg;
+use core/audio/sound.omg;
+use core/audio/psg.omg;
 use core/sram.omg;
+use core/linear.omg;
 
 public data Memory [copy] {
     ram: [u8; 65536];
     sram: |sram|::Sram;
+    cartridge: |linear|::Mapping;
+    next_fetch: u32;
     io: |ports|::Io;
     vdp: |vdp|::Vdp;
     sound: |zbus|::ZBus;
@@ -24,12 +28,23 @@ public data Window<'a> {
 
 public machine advance(
     memory: @mutable Memory,
+    rom: @[u8],
     ticks: u64
 )
     reaches none {
+    |sound|::advance(
+        @mutable memory.sound,
+        @mutable memory.psg,
+        rom,
+        @mutable memory.ram,
+        @mutable memory.sram,
+        @memory.cartridge,
+        memory.vdp.phase,
+        memory.io.pal,
+        @memory.vdp.regs,
+        ticks
+    );
     |vdp|::advance(@mutable memory.vdp, ticks, memory.io.pal);
-    |psg|::advance(@mutable memory.psg, ticks);
-    |zbus|::advance(@mutable memory.sound, ticks);
 }
 
 // The current instruction always sees time at its start. Commit earlier
@@ -39,12 +54,14 @@ machine synchronize<'a>(
     address: u32
 )
     reaches none {
-    match address >= 0x400000u32 && address < 0xE00000u32 {
+    // The sound processor can observe work RAM and the selected save device.
+    match (address >= 0x400000u32 && address < 0xE00000u32) || (port.memory.sound.reset_released && !port.memory.sound.requested && (address >= 0xE00000u32
+            || (address >= 0x200000u32 && port.memory.sram.enabled))) {
         true -> {
             port.touched_device = true;
             match port.pending_ticks != 0u64 {
                 true -> {
-                    advance(port.memory, port.pending_ticks);
+                    advance(port.memory, port.rom, port.pending_ticks);
                     port.pending_ticks = 0u64;
                 },
                 false -> {}
@@ -80,6 +97,12 @@ public Pins<'a> satisfies |bus|::Bus<Window<'a>> {
     ) -> |bus|::Read
         reaches none {
         synchronize(m, address);
+        match fetch {
+            true -> {
+                m.memory.next_fetch = (address +% 2u32) & 0xFFFFFEu32;
+            },
+            false -> {}
+        };
         read_bus(m.rom, m.memory, address, word, fetch)
     }
 
@@ -95,6 +118,30 @@ public Pins<'a> satisfies |bus|::Bus<Window<'a>> {
     }
 }
 
+// Approximate the undriven data pins with the next instruction word.
+// Never issue a speculative transaction against a port or peripheral.
+machine floating(
+    rom: @[u8],
+    memory: @Memory,
+    address: u32,
+    word: bool8
+) -> |bus|::Read
+    reaches none {
+    let next: u32 = memory.next_fetch;
+    let pins: |bus|::Read = match {
+        next >= 0xE00000u32 -> sample(@memory.ram[..], (next & 65535u32) as u64, true),
+        next < 0x400000u32 && memory.cartridge.paged -> |linear|::read(@memory.cartridge, rom, @memory.sram, next, true, true),
+        next < 0x400000u32 && !(next >= 0x200000u32 && memory.sram.switchable && memory.sram.enabled) -> sample(rom, next as u64, true),
+        _ -> |bus|::Read { .. }
+    };
+    let data: u16 = match {
+        word -> pins.value,
+        (address & 1u32) == 0u32 -> pins.value >>% 8u16,
+        _ -> pins.value & 255u16
+    };
+    |bus|::Read { valid: true, value: data }
+}
+
 public machine read_bus(
     rom: @[u8],
     mem: @mutable Memory,
@@ -106,14 +153,14 @@ public machine read_bus(
     transition {
         address > 0xFFFFFFu32 || (word && (address & 1u32) != 0u32) -> |bus|::Read { .. },
         // Register zero disconnects the upper ROM even outside the backed RAM.
-        address < 0x400000u32 && (address as u64) < rom.length && !(address >= 0x200000u32 && mem.sram.switchable && mem.sram.enabled) ->
+        address < 0x400000u32 && !mem.cartridge.paged && (address as u64) < rom.length && !(address >= 0x200000u32 && mem.sram.switchable && mem.sram.enabled) ->
             sample(rom, address as u64, word),
-        address < 0x400000u32 && !fetch -> |sram|::read(@mem.sram, address, word),
+        address < 0x400000u32 -> |linear|::read(@mem.cartridge, rom, @mem.sram, address, word, fetch),
         address >= 0xE00000u32 -> sample(@mem.ram[..], (address & 65535u32) as u64, word),
         !fetch && address >= 0xC00000u32 && address < 0xC00010u32 -> {
             // A single port access even when the CPU samples just one lane.
             let port: |bus|::Read = match address >= 0xC00008u32 {
-                true -> |counters|::read(@mem.vdp.regs, mem.vdp.phase, mem.io.pal),
+                true -> |counters|::read(@mem.vdp.regs, @mem.vdp.latch, mem.vdp.phase, mem.io.pal),
                 false -> |vdp|::read(@mutable mem.vdp, (address & 4u32) != 0u32, mem.io.pal)
             };
             let value: u16 = match {
@@ -131,7 +178,11 @@ public machine read_bus(
             };
             |bus|::Read { valid: true, value: lanes }
         },
-        !fetch && address >= 0xA00000u32 && address <= 0xA11200u32 -> |zbus|::read(@mem.sound, address, word),
+        !fetch && address >= 0xA00000u32 && address < 0xA11300u32 ->
+            match |zbus|::undriven(@mem.sound, address) {
+                true -> floating(rom, @$mem, address, word),
+                false -> |zbus|::read(@mem.sound, address, word)
+            },
         _ -> |bus|::Read { .. }
     }
 }
@@ -146,7 +197,7 @@ public machine write_bus(
     let low: u8 = (value & 255u16) as u8;
     transition {
         address > 0xFFFFFFu32 || (word && (address & 1u32) != 0u32) -> false,
-        address < 0x400000u32 -> |sram|::write(@mutable mem.sram, address, word, low),
+        address < 0x400000u32 -> |linear|::write(@mem.cartridge, @mutable mem.sram, address, word, low),
         address >= 0xE00000u32 -> {
             let offset: u64 = (address & 65535u32) as u64;
             match word {
@@ -160,6 +211,7 @@ public machine write_bus(
             };
             true
         },
+        address == 0xC00006u32 && word && mem.vdp.transfer.remaining != 0u64 -> |vdp|::defer_control(@mutable mem.vdp, value),
         address >= 0xC00000u32 && address < 0xC00008u32 -> {
             let lanes: u16 = match word {
                 true -> value,
@@ -171,7 +223,7 @@ public machine write_bus(
             |psg|::write(@mutable mem.psg, low);
             true
         },
-        address >= 0xA10002u32 && address < 0xA10020u32 && (word || (address & 1u32) != 0u32) ->
+        address >= 0xA10000u32 && address < 0xA10020u32 && (word || (address & 1u32) != 0u32 || address == 0xA10000u32) ->
             |ports|::write(@mutable mem.io, (address >>% 1u32) & 15u32, low),
         // Write-only memory mode. D8 clear selects the fixed ROM mapping
         // already in use. D8 set requires a development DRAM cartridge.
@@ -180,8 +232,10 @@ public machine write_bus(
                 true -> (value & 0x0100u16) == 0u16,
                 false -> (low & 1u8) == 0u8
             },
-        address >= 0xA00000u32 && address <= 0xA11200u32 -> |zbus|::write(@mutable mem.sound, address, word, value),
-        (address == 0xA130F1u32 && !word) || (address == 0xA130F0u32 && word) -> |sram|::control(@mutable mem.sram, low),
+        address >= 0xA00000u32 && address < 0xA11300u32 -> |zbus|::write(@mutable mem.sound, address, word, value),
+        (address == 0xA130F1u32 && !word) || (address == 0xA130F0u32 && word) ->
+            |sram|::control(@mutable mem.sram, low) || (mem.cartridge.mask != 0u32 && !mem.sram.switchable && !mem.cartridge.serial),
+        address >= 0xA130F2u32 && address <= 0xA130FFu32 -> |linear|::select_page(@mutable mem.cartridge, address, word, low),
         _ -> false
     }
 }

@@ -8,8 +8,9 @@ use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {silicon_x86}/cpu.omg;
 use {nostalgia_console_xbox}/console.omg as board;
-use {nostalgia_console_xbox}/core/pci.omg;
-use {nostalgia_media_probe_io}/streams.omg;
+use {nostalgia_console_xbox}/core/chipset/pci.omg;
+use {nostalgia_console_xbox}/core/chipset/pic_boot.omg;
+use {nostalgia_host_probe_io}/streams.omg;
 use probe.omg;
 use diagnostics.omg as diag;
 use input.omg;
@@ -24,6 +25,29 @@ public machine flag(
 data Profile [copy] {
     capture: bool8;
     expanded: bool8;
+    steps: u64;
+}
+
+public machine step_limit(
+    text: @[u8]
+) -> u64
+    reaches none {
+    let steps: u64 = |input|::number(text);
+    transition steps <= 100000000u64 {
+        true -> steps,
+        false -> 0u64
+    }
+}
+
+machine budget() -> u64
+    reaches |proc|::ProcessArguments {
+    mutable text: [u8; 10];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(4u64, @mutable text[..]);
+    transition arg {
+        |args|::ArgumentRead::End -> 100000u64,
+        |args|::ArgumentRead::Ok { length } if length <= text.length -> step_limit(@text[..length]),
+        _ -> 0u64
+    }
 }
 
 public machine run(
@@ -34,12 +58,13 @@ public machine run(
     reaches |fs|::FilesystemMetadataQuery + |proc|::ProcessArguments + |proc|::StandardOutput + |vm|::OsPageMemory + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation {
     let profile: Profile = Profile {
         capture: !|input|::matches(option, "--reset"),
-        expanded: |input|::matches(option, "--reset-nv2a-128")
+        expanded: |input|::matches(option, "--reset-nv2a-128"),
+        steps: budget()
     };
     mutable a: [u8; 4096];
     mutable b: [u8; 4096];
     mutable extra: [u8; 1];
-    let end: bool8 = |args|::ProcessArgumentReader::read_argument(4u64, @mutable extra[..]) in |args|::ArgumentRead::End;
+    let end: bool8 = |args|::ProcessArgumentReader::read_argument(5u64, @mutable extra[..]) in |args|::ArgumentRead::End;
     let x: u64 = match |args|::ProcessArgumentReader::read_argument(2u64, @mutable a[..]) {
         |args|::ArgumentRead::Ok { length } -> length,
         _ -> 0u64
@@ -48,7 +73,7 @@ public machine run(
         |args|::ArgumentRead::Ok { length } -> length,
         _ -> 0u64
     };
-    transition end && x > 0u64 && x <= a.length && y > 0u64 && y <= b.length {
+    transition end && profile.steps > 0u64 && x > 0u64 && x <= a.length && y > 0u64 && y <= b.length {
         true -> blocks? load(@a[..x], @b[..y], profile),
         false -> |probe|::USAGE
     }
@@ -64,7 +89,7 @@ machine load(
     reaches |fs|::FilesystemMetadataQuery + |vm|::OsPageMemory + |proc|::StandardOutput + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation {
     mutable boot: [u8; 512];
     let overlay: |input|::Input = blocks? |input|::read(boot_path, @mutable boot[..], |input|::Kind::Boot);
-    transition overlay.code != |probe|::OK {
+    let exit_code: i32 = match overlay.code != |probe|::OK {
         true -> overlay.code,
         false -> {
             let result: i32 = match |pages|::allocate_zeroed::<u8>(1048576u64) {
@@ -83,7 +108,8 @@ machine load(
             };
             result
         }
-    }
+    };
+    exit_code
 }
 
 machine trace(
@@ -94,6 +120,7 @@ machine trace(
     reaches |vm|::OsPageMemory + |proc|::StandardOutput {
     mutable xbox: |board|::Console = |board|::create();
     xbox.config.debug_ram = profile.expanded;
+    xbox.config.probe_upper_bank = profile.capture && !profile.expanded;
     let size: u64 = |pci|::installed(@xbox.config);
     let result: i32 = match |pages|::allocate_zeroed::<u8>(size) {
         |pages|::ZeroedAllocation::<u8>::Failed -> |probe|::MEMORY,
@@ -101,7 +128,10 @@ machine trace(
             mutable memory: |pages|::PageBuffer<u8> = move storage;
             xbox.master.startup.enabled = profile.capture;
             xbox.smbus.capture_aux = profile.capture;
-            let stop: |cpu|::Exit = |board|::run_with_rom(@mutable xbox, |pages|::as_mut_slice::<u8>(@mutable memory), flash, boot, 100000u64);
+            let ram: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable memory);
+            let stop: |cpu|::Exit = |board|::run_with_rom(@mutable xbox, ram, flash, boot, profile.steps);
+            let linear: u64 = |diag|::location(@xbox.state).linear;
+            let kernel: |diag|::KernelImage = |diag|::kernel_image(@ram[..], linear);
             |pages|::release_plain::<u8>(move memory);
             |console|::Console::write("Xbox reset retired=");
             |streams|::write_dec_u64(xbox.state.cpu.retired);
@@ -114,13 +144,62 @@ machine trace(
                     |streams|::write_dec_u64(value as u64);
                 },
                 |cpu|::Exit::BusFault { address } -> |diag|::bus_details(address, xbox.mmio_fault),
+                |cpu|::Exit::GeneralProtection -> {
+                    |console|::Console::write(" ecx=");
+                    |streams|::write_dec_u64(xbox.state.cpu.gpr[1] & 0xFFFFFFFFu64);
+                    |console|::Console::write(" eax=");
+                    |streams|::write_dec_u64(xbox.state.cpu.gpr[0] & 0xFFFFFFFFu64);
+                    |console|::Console::write(" edx=");
+                    |streams|::write_dec_u64(xbox.state.cpu.gpr[2] & 0xFFFFFFFFu64);
+                },
+                |cpu|::Exit::Unsupported { opcode } -> {
+                    |console|::Console::write(" opcode=");
+                    |streams|::write_dec_u64(opcode as u64);
+                },
                 _ -> {}
             };
             |diag|::reset_details(@xbox.state);
+            |console|::Console::write(" limit=");
+            |streams|::write_dec_u64(profile.steps);
+            let pic_status: @[u8] = match xbox.smbus.boot.phase {
+                |pic_boot|::Phase::Inactive -> "inactive",
+                |pic_boot|::Phase::Waiting -> "waiting",
+                |pic_boot|::Phase::Partial -> "partial",
+                |pic_boot|::Phase::Verified -> "verified",
+                |pic_boot|::Phase::Rejected -> "rejected",
+                |pic_boot|::Phase::Expired -> "expired"
+            };
+            |console|::Console::write(" pic_boot=");
+            |console|::Console::write(pic_status);
+            match kernel.size > 0u64 {
+                true -> {
+                    |console|::Console::write(" kernel_entry=");
+                    |streams|::write_dec_u64(kernel.entry);
+                    |console|::Console::write(" kernel_bytes=");
+                    |streams|::write_dec_u64(kernel.size);
+                    match kernel.contains_pc {
+                        true -> |console|::Console::write(" pc_in_kernel=yes"),
+                        false -> |console|::Console::write(" pc_in_kernel=no")
+                    };
+                },
+                false -> {}
+            };
             match profile.capture {
                 true -> {
                     |console|::Console::write(" ram_bytes=");
                     |streams|::write_dec_u64(size);
+                    |console|::Console::write(" pit_reload=");
+                    |streams|::write_dec_u64(xbox.legacy.pit.reload);
+                    |console|::Console::write(" pit_pulses=");
+                    |streams|::write_dec_u64(xbox.legacy.pit.pulses);
+                    |console|::Console::write(" absent_reads=");
+                    |streams|::write_dec_u64(xbox.config.absent_reads);
+                    |console|::Console::write(" absent_writes=");
+                    |streams|::write_dec_u64(xbox.config.absent_writes);
+                    match xbox.config.boot_rom_disabled {
+                        true -> |console|::Console::write(" mcpx_rom=off"),
+                        false -> |console|::Console::write(" mcpx_rom=on")
+                    };
                     |console|::Console::write(" nv2a_setup_stores=");
                     |streams|::write_dec_u64(xbox.master.startup.writes);
                     |console|::Console::write(" present=");
@@ -145,8 +224,27 @@ machine trace(
                     |streams|::write_dec_u64(xbox.smbus.address as u64);
                     |console|::Console::write(" command=");
                     |streams|::write_dec_u64(xbox.smbus.command as u64);
-                    |console|::Console::write(" smbus_data=");
-                    |streams|::write_dec_u64(xbox.smbus.payload as u64);
+                    match xbox.smbus.command < 0x1Cu8 || xbox.smbus.command > 0x21u8 || (xbox.smbus.address >>% 1u8) != 0x10u8 {
+                        true -> {
+                            |console|::Console::write(" smbus_data=");
+                            |streams|::write_dec_u64(xbox.smbus.payload as u64);
+                        },
+                        false -> {}
+                    };
+                    match xbox.smbus.reported_13 {
+                        true -> {
+                            |console|::Console::write(" pic_13=");
+                            |streams|::write_dec_u64(xbox.smbus.report_13 as u64);
+                        },
+                        false -> {}
+                    };
+                    match xbox.smbus.reported_12 {
+                        true -> {
+                            |console|::Console::write(" pic_12=");
+                            |streams|::write_dec_u64(xbox.smbus.report_12 as u64);
+                        },
+                        false -> {}
+                    };
                 },
                 false -> {}
             };

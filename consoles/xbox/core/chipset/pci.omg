@@ -1,0 +1,635 @@
+// PCI configuration mechanism 1. Address is a full dword at CF8.
+// Data supports naturally aligned bus lanes in CFC..CFF.
+// https://wiki.osdev.org/PCI#Configuration_Space_Access_Mechanism_#1
+use core/chipset/pci_devices.omg as devices;
+use core/chipset/agp.omg;
+use core/nv2a/display/scanout.omg;
+
+public data State [copy] {
+    address: u32;
+    probes: u32;
+    bridge: |agp|::Bridge;
+    debug_ram: bool8;
+    probe_upper_bank: bool8;
+    absent_reads: u64;
+    absent_writes: u64;
+    mmio_delta: u32;
+    shadow_delta: u32;
+    strict_vendor: bool8;
+    memory_mode_delta: u32;
+    host_narrow: bool8;
+    host_6c_delta: u32;
+    host_agp_delta: u32;
+    gpu_agp_delta: u32;
+    lpc_8c_delta: u32;
+    boot_rom_disabled: bool8;
+    memory_transitions: u64;
+    vendor_reassertions: u64;
+    last_vendor_key: u32;
+    // Changed bits relative to the configured profile, indexed by function.
+    // A zero-initialized State therefore starts with all observed defaults.
+    command_status_delta: [u32; 13];
+    line_delta: [u8; 13];
+    pirq_delta: u32;
+    internal_delta: u32;
+}
+
+// Configured DVT4 routes. The PCI line byte remains metadata.
+public machine internal_routes(
+    state: @State
+) -> u32
+    reaches none {
+    state.internal_delta ^ 0x0E065491u32
+}
+
+public machine pirq_routes(
+    state: @State
+) -> u32
+    reaches none {
+    state.pirq_delta ^ 0x00031000u32
+}
+
+public machine intx(
+    state: @State,
+    bdf: u32
+) -> bool8
+    reaches none {
+    let dev: |devices|::Header = |devices|::header(bdf);
+    dev.identity != 0u32 && (command_status(state, dev) & 0x400u32) == 0u32
+}
+
+public data Read [copy] {
+    handled: bool8;
+    value: u32;
+}
+
+machine mask(
+    port: u16,
+    width: u8
+) -> u32
+    reaches none {
+    transition {
+        port < 0xCFCu16 || port > 0xCFFu16 -> 0u32,
+        width == 1u8 -> 0xFFu32,
+        width == 2u8 && (port & 1u16) == 0u16 -> 0xFFFFu32,
+        width == 4u8 && port == 0xCFCu16 -> 0xFFFFFFFFu32,
+        _ -> 0u32
+    }
+}
+
+machine lane(
+    word: u32,
+    shift: u64,
+    bits: u32
+) -> Read
+    reaches none {
+    Read { handled: true, value: (word >>% shift) & bits }
+}
+
+// Model the common xemu PCI command bits (I/O, memory, master, SERR,
+// INTx disable). Preserve other observed bits, including ISA special
+// cycles. The six latched status error flags are write-one-to-clear.
+// https://github.com/xemu-project/xemu/blob/master/hw/pci/pci.c#L977-L1000
+const COMMAND: u32 = 0x00000507u32;
+const ERRORS: u32 = 0xF9000000u32;
+
+machine command_status(
+    state: @State,
+    dev: |devices|::Header
+) -> u32
+    reaches none {
+    transition dev.slot < 13u64 {
+        true -> dev.status_command ^ state.command_status_delta[dev.slot],
+        false -> dev.status_command
+    }
+}
+
+machine set_command_status(
+    state: @mutable State,
+    dev: |devices|::Header,
+    bits: u32,
+    value: u32
+) -> bool8
+    reaches none {
+    let handled: bool8 = match dev.slot < 13u64 {
+        true -> {
+            let old: u32 = command_status(@$state, dev);
+            let replace: u32 = bits & COMMAND;
+            let clear: u32 = bits & value & ERRORS;
+            let next: u32 = (old & ((replace | clear) ^ 0xFFFFFFFFu32)) | (value & replace);
+            state.command_status_delta[dev.slot] = next ^ dev.status_command;
+            true
+        },
+        false -> false
+    };
+    handled
+}
+
+// PCI interrupt line is writable for functions with an interrupt pin.
+// Upper bytes are fixed by the device. Bridges have a different layout.
+machine set_interrupt_line(
+    state: @mutable State,
+    slot: u64,
+    bdf: u32,
+    port: u16,
+    value: u32
+) -> bool8
+    reaches none {
+    let initial: u32 = |devices|::interrupt_header(bdf);
+    let handled: bool8 = match {
+        slot >= 13u64 -> false,
+        port == 0xCFCu16 && (initial & 0xFF00u32) != 0u32 -> {
+            state.line_delta[slot] = ((initial ^ value) & 255u32) as u8;
+            true
+        },
+        _ -> true
+    };
+    handled
+}
+
+// The bus-1 memory windows require both the AGP bridge and NV2A.
+public machine nv2a_memory(
+    state: @State
+) -> bool8
+    reaches none {
+    let bridge: u32 = command_status(state, |devices|::header(0x0F0u32));
+    let gpu: u32 = command_status(state, |devices|::header(0x100u32));
+    (bridge & gpu & 2u32) != 0u32
+}
+
+// PBUS exposes three NV2A configuration words at BAR0 + 0x1800.
+// These hit the endpoint directly, independent of the guest CF8 latch
+// and of the bus number assigned by the bridge.
+public machine pbus_header(
+    location: u64
+) -> bool8
+    reaches none {
+    location == 0xFD001800u64 || location == 0xFD001804u64 || location == 0xFD001808u64
+}
+
+public machine pbus_read(
+    state: @State,
+    location: u64
+) -> u32
+    reaches none {
+    let dev: |devices|::Header = |devices|::header(0x100u32);
+    transition location {
+        0xFD001800u64 -> dev.identity,
+        0xFD001804u64 -> command_status(state, dev),
+        0xFD001808u64 -> dev.class_revision,
+        _ -> 0u32
+    }
+}
+
+public machine pbus_command(
+    state: @mutable State,
+    value: u32
+) -> bool8
+    reaches none {
+    set_command_status(state, |devices|::header(0x100u32), 0xFFFFFFFFu32, value)
+}
+
+// NV2A BAR0 selects a 16 MiB register aperture. Keep register offsets
+// relative to their canonical address inside the existing device models.
+machine mmio_base(
+    state: @State
+) -> u32
+    reaches none {
+    |devices|::bar(0x010010u32).assigned ^ state.mmio_delta
+}
+
+public machine register_address(
+    state: @State,
+    address: u64
+) -> u64
+    reaches none {
+    let offset: u64 = address -% (mmio_base(state) as u64);
+    let mapped: bool8 = offset < 0x01000000u64 && (state.probes & |devices|::bar(0x010010u32).bit) == 0u32;
+    transition mapped {
+        true -> 0xFD000000u64 | offset,
+        false -> 0u64
+    }
+}
+
+// BAR1 reports a 128 MiB aperture in the DVT4 dump. Only the installed
+// RAM is backed. The prefetch flag is fixed and never enters an address.
+const SHADOW_MASK: u32 = 0xF8000000u32;
+
+machine shadow_base(
+    state: @State
+) -> u32
+    reaches none {
+    (|devices|::bar(0x010014u32).assigned & SHADOW_MASK) ^ state.shadow_delta
+}
+
+public machine shadow_address(
+    state: @State,
+    address: u64,
+    installed: u64
+) -> u64
+    reaches none {
+    let offset: u64 = address -% (shadow_base(state) as u64);
+    let mapped: bool8 = offset < installed && (state.probes & |devices|::bar(0x010014u32).bit) == 0u32;
+    transition mapped {
+        true -> offset,
+        false -> address
+    }
+}
+
+// xemu uses ordinary configuration storage here. No chipset-specific
+// effects are inferred from DVT4 register contents. Limit the profile
+// to matching writes except for observed single-bit changes.
+// https://xboxdevwiki.net/PCI#Devices
+machine observed(
+    key: u32
+) -> u32
+    reaches none {
+    transition key {
+        0x00084Cu32 -> 0x0000FDDEu32,
+        0x000854u32 -> 0x88880070u32,
+        0x000860u32 -> 0x00000400u32,
+        0x000864u32 -> 0x00000B0Cu32,
+        0x00088Cu32 -> 0x48000000u32,
+        0x00089Cu32 -> 0x871CC707u32,
+        0x0008B4u32 -> 0x00010F12u32,
+        0x000340u32 -> 0xF0F0C0C0u32,
+        0x000344u32 -> 0x00C00000u32,
+        0x00035Cu32 -> 0x04070000u32,
+        0x00036Cu32 -> 0x01230801u32,
+        0x00F04Cu32 -> 1u32,
+        0x000044u32 -> 0x1F000217u32,
+        0x000048u32 -> 0x00000014u32,
+        0x000064u32 -> 0x88880120u32,
+        0x00006Cu32 -> 0x0F0F0F21u32,
+        0x000080u32 -> 0x00000100u32,
+        0x000084u32 -> 0x07FFFFFFu32,
+        _ -> 0u32
+    }
+}
+
+// Retain the programmed host word independently of installed memory.
+// In the startup diagnostics only bit 26 differs between the observed
+// host configuration and the later guest write.
+machine vendor_word(
+    state: @State,
+    key: u32
+) -> u32
+    reaches none {
+    let initial: u32 = observed(key);
+    transition {
+        key == 0x00036Cu32 -> initial ^ state.memory_mode_delta,
+        key == 0x00088Cu32 -> initial ^ state.lpc_8c_delta,
+        key == 0x000048u32 -> initial ^ state.host_agp_delta,
+        key == 0x00006Cu32 -> initial ^ state.host_6c_delta,
+        key == 0x000084u32 && state.host_narrow -> 0x03FFFFFFu32,
+        _ -> initial
+    }
+}
+
+machine vendor_write(
+    state: @mutable State,
+    key: u32,
+    mask: u32,
+    operand: u32
+) -> bool8
+    reaches none {
+    let change: u32 = (vendor_word(@$state, key) ^ operand) & mask;
+    let handled: bool8 = match {
+        change == 0u32 -> {
+            state.vendor_reassertions = state.vendor_reassertions +| 1u64;
+            state.last_vendor_key = key;
+            true
+        },
+        // Only AGP_ENABLE changes on the host. This is configuration
+        // state, independent of the bridge forwarding windows.
+        // https://github.com/torvalds/linux/blob/master/include/uapi/linux/pci_regs.h
+        key == 0x000048u32 && change == 0x100u32 -> {
+            state.host_agp_delta = state.host_agp_delta ^ change;
+            true
+        },
+        (state.debug_ram || state.probe_upper_bank) && key == 0x00006Cu32 && change == 1u32 -> {
+            state.host_6c_delta = state.host_6c_delta ^ change;
+            true
+        },
+        (state.debug_ram || state.probe_upper_bank) && key == 0x000084u32 && change == 0x04000000u32 -> {
+            state.host_narrow = !state.host_narrow;
+            true
+        },
+        // The second-stage loader clears LPC bit 27 after PIC verification.
+        (state.debug_ram || state.probe_upper_bank) && key == 0x00088Cu32 && change == 0x08000000u32 -> {
+            state.lpc_8c_delta = state.lpc_8c_delta ^ change;
+            true
+        },
+        key == 0x00036Cu32 && change == 0x01000000u32 -> {
+            state.memory_mode_delta = state.memory_mode_delta ^ change;
+            state.memory_transitions = state.memory_transitions +| 1u64;
+            true
+        },
+        _ -> false
+    };
+    handled
+}
+
+// NV2A advertises a maximum AGP request queue field of 0x1F.
+// Retain the negotiated limit for configuration reads and snapshots.
+// The GPU submission path does not model bus queue latency.
+machine gpu_configuration(
+    state: @State,
+    reg: u32
+) -> u32
+    reaches none {
+    let initial: u32 = |devices|::gpu_word(reg);
+    transition reg == 0x4Cu32 {
+        true -> initial ^ state.gpu_agp_delta,
+        false -> initial
+    }
+}
+
+machine write_gpu_configuration(
+    state: @mutable State,
+    reg: u32,
+    mask: u32,
+    value: u32
+) -> bool8
+    reaches none {
+    let change: u32 = (gpu_configuration(@$state, reg) ^ value) & mask;
+    let handled: bool8 = match {
+        change == 0u32 -> true,
+        reg == 0x4Cu32 && (change & 0xE0FFFFFFu32) == 0u32 -> {
+            state.gpu_agp_delta = state.gpu_agp_delta ^ change;
+            true
+        },
+        _ -> false
+    };
+    handled
+}
+
+public machine read(
+    state: @State,
+    port: u16,
+    width: u8
+) -> Read
+    reaches none {
+    let bits: u32 = mask(port, width);
+    let shift: u64 = ((port as u64) & 3u64) <<% 3u64;
+    let key: u32 = |agp|::route(@state.bridge, state.address);
+    let reg: u32 = key & 255u32;
+    let dev: |devices|::Header = |devices|::header(key >> 8u64);
+    let response: Read = match {
+        port == 0xCF8u16 && width == 4u8 -> Read { handled: true, value: state.address },
+        bits == 0u32 -> Read { .. },
+        (state.address & 0x80000000u32) == 0u32 || dev.identity == 0u32 -> Read { handled: true, value: bits },
+        reg == 0u32 -> lane(dev.identity, shift, bits),
+        reg == 4u32 -> lane(command_status(state, dev), shift, bits),
+        reg == 8u32 -> lane(dev.class_revision, shift, bits),
+        reg == 12u32 -> lane(dev.layout, shift, bits),
+        !state.strict_vendor && key == 0x000868u32 -> lane(pirq_routes(state), shift, bits),
+        !state.strict_vendor && key == 0x00086Cu32 -> lane(internal_routes(state), shift, bits),
+        // DVT4 LPC configuration byte +81. The adjacent ROM disable
+        // strobe at +80 remains write-only.
+        !state.strict_vendor && key == 0x000880u32 && port == 0xCFDu16 && width == 1u8 ->
+            Read { handled: true, value: 0x18u32 },
+        reg == 0x34u32 && (dev.layout & 0x00010000u32) == 0u32 ->
+            lane(|devices|::capability_pointer(key >> 8u64), shift, bits),
+        reg >= 0x28u32 && reg <= 0x38u32 && (dev.layout & 0x00010000u32) == 0u32 ->
+            lane(0u32, shift, bits),
+        reg == 0x3Cu32 && (dev.layout & 0x00010000u32) == 0u32 && dev.slot < 13u64 ->
+            lane(|devices|::interrupt_header(key >> 8u64) ^ (state.line_delta[dev.slot] as u32), shift, bits),
+        !state.strict_vendor && reg >= 0x40u32 && |devices|::peripheral(key >> 8u64) ->
+            lane(|devices|::peripheral_word(key), shift, bits),
+        !state.strict_vendor && reg >= 0x40u32 && (key >> 8u64) == 0x100u32 ->
+            lane(gpu_configuration(state, reg), shift, bits),
+        !state.strict_vendor && observed(key) != 0u32 -> lane(vendor_word(state, key), shift, bits),
+        (key >> 8u64) == 0xF0u32 && (reg < 0x40u32 || !state.strict_vendor) && |agp|::mapped(reg) -> lane(|agp|::read(@state.bridge, reg), shift, bits),
+        key == 0x004018u32 -> lane(0u32, shift, bits),
+        reg >= 16u32 && reg <= 36u32 && (dev.layout & 0x00010000u32) == 0u32 -> {
+            let bar: |devices|::Bar = |devices|::bar(key);
+            let value: u32 = match {
+                (state.probes & bar.bit) != 0u32 -> bar.probe,
+                key == 0x010010u32 -> mmio_base(state),
+                key == 0x010014u32 -> bar.assigned ^ state.shadow_delta,
+                _ -> bar.assigned
+            };
+            lane(value, shift, bits)
+        },
+        _ -> Read { .. }
+    };
+    response
+}
+
+public const DEBUG_BYTES: u64 = 134217728u64;
+
+// A retail board can test for an absent bank while the host bridge
+// window still covers 128 MiB. Never swallow a reserved BAR0 access.
+public machine absent_bank(
+    state: @State,
+    address: u64
+) -> bool8
+    reaches none {
+    state.probe_upper_bank && !state.debug_ram && !state.host_narrow && !state.boot_rom_disabled
+        && address >= |scanout|::RAM_BYTES && address < DEBUG_BYTES && (address & 3u64) == 0u64
+        && (address & 0xFF000000u64) != (mmio_base(state) as u64)
+}
+
+// Select before the first transaction. Guest BAR writes cannot change capacity.
+public machine installed(
+    state: @State
+) -> u64
+    reaches none {
+    transition state.debug_ram {
+        true -> DEBUG_BYTES,
+        false -> |scanout|::RAM_BYTES
+    }
+}
+
+// Only the upper byte of BAR0 is writable. Limit relocation to the gap
+// above installed RAM and below the host aperture, or the original address.
+// A sizing probe disables live register access and never maps over flash.
+machine set_mmio(
+    state: @mutable State,
+    bits: u32,
+    value: u32
+) -> bool8
+    reaches none {
+    let bar: |devices|::Bar = |devices|::bar(0x010010u32);
+    let next: u32 = value & bar.probe;
+    let handled: bool8 = match {
+        (bits & bar.probe) == 0u32 -> true,
+        next == bar.probe -> {
+            state.probes = state.probes | bar.bit;
+            true
+        },
+        (next & SHADOW_MASK) == shadow_base(@$state) -> false,
+        next == bar.assigned || ((next as u64) >= installed(@$state) && next < 0x40000000u32) -> {
+            state.mmio_delta = next ^ bar.assigned;
+            state.probes = state.probes & (bar.bit ^ 0xFFFFFFFFu32);
+            true
+        },
+        _ -> false
+    };
+    handled
+}
+
+// BAR1's five address bits all belong to the high byte. Keep the
+// other BAR's last assignment reserved even during a sizing probe.
+// Accept only nonoverlapping windows in the same gap as BAR0 or
+// the initial high alias. A refused relocation changes no state.
+machine set_shadow(
+    state: @mutable State,
+    bits: u32,
+    value: u32
+) -> bool8
+    reaches none {
+    let bar: |devices|::Bar = |devices|::bar(0x010014u32);
+    let next: u32 = value & SHADOW_MASK;
+    let handled: bool8 = match {
+        (bits & SHADOW_MASK) == 0u32 -> true,
+        next == SHADOW_MASK -> {
+            state.probes = state.probes | bar.bit;
+            true
+        },
+        next == (mmio_base(@$state) & SHADOW_MASK) -> false,
+        next == (bar.assigned & SHADOW_MASK) || (next >= 0x08000000u32 && next < 0x40000000u32) -> {
+            state.shadow_delta = next ^ (bar.assigned & SHADOW_MASK);
+            state.probes = state.probes & (bar.bit ^ 0xFFFFFFFFu32);
+            true
+        },
+        _ -> false
+    };
+    handled
+}
+
+// Other bus mappings are fixed. Accept BAR sizing and restoration but
+// never acknowledge a relocation we cannot honor on the physical bus.
+machine set_bar(
+    state: @mutable State,
+    bar: |devices|::Bar,
+    bits: u32,
+    value: u32
+) -> bool8
+    reaches none {
+    let address_bits: u32 = match (bar.assigned & 1u32) != 0u32 {
+        true -> bar.probe & 0xFFFFFFFCu32,
+        false -> bar.probe & 0xFFFFFFF0u32
+    };
+    let old: u32 = match (state.probes & bar.bit) != 0u32 {
+        true -> bar.probe,
+        false -> bar.assigned
+    };
+    let next: u32 = (old & (bits ^ 0xFFFFFFFFu32)) | (value & bits);
+    let handled: bool8 = match {
+        (next & address_bits) == (bar.assigned & address_bits) -> {
+            state.probes = state.probes & (bar.bit ^ 0xFFFFFFFFu32);
+            true
+        },
+        (next & address_bits) == address_bits -> {
+            state.probes = state.probes | bar.bit;
+            true
+        },
+        _ -> false
+    };
+    handled
+}
+
+public machine write(
+    state: @mutable State,
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none {
+    let bits: u32 = mask(port, width);
+    let shift: u64 = ((port as u64) & 3u64) <<% 3u64;
+    let key: u32 = |agp|::route(@state.bridge, state.address);
+    let reg: u32 = key & 255u32;
+    let dev: |devices|::Header = |devices|::header(key >> 8u64);
+    let handled: bool8 = match {
+        port == 0xCF8u16 && width == 4u8 -> {
+            state.address = value & 0x80FFFFFCu32;
+            true
+        },
+        bits == 0u32 -> false,
+        (state.address & 0x80000000u32) == 0u32 || dev.identity == 0u32 -> true,
+        reg == 0u32 || reg == 8u32 -> true,
+        reg == 4u32 -> set_command_status(state, dev, bits <<% shift, value <<% shift),
+        reg == 12u32 && port == 0xCFEu16 && width == 1u8 -> true,
+        reg == 12u32 -> lane(dev.layout, shift, bits).value == (value & bits),
+        reg >= 0x28u32 && reg <= 0x38u32 && (dev.layout & 0x00010000u32) == 0u32 ->
+            read(@$state, port, width).value == (value & bits),
+        !state.strict_vendor && key == 0x000880u32 && port == 0xCFDu16 && width == 1u8 && (value & bits) == 0x18u32 -> true,
+        // LPC +0x80 bit 1 drops the MCPX overlay until a board reset.
+        !state.strict_vendor && key == 0x000880u32 && port == 0xCFCu16 && (value & bits) == 2u32 -> {
+            state.boot_rom_disabled = true;
+            true
+        },
+        !state.strict_vendor && key == 0x000868u32 -> {
+            state.pirq_delta = state.pirq_delta ^ ((pirq_routes(@$state) ^ (value <<% shift)) & (bits <<% shift));
+            true
+        },
+        !state.strict_vendor && key == 0x00086Cu32 -> {
+            state.internal_delta = state.internal_delta ^ ((internal_routes(@$state) ^ (value <<% shift)) & (bits <<% shift));
+            true
+        },
+        reg == 0x3Cu32 && (dev.layout & 0x00010000u32) == 0u32 -> set_interrupt_line(state, dev.slot, key >> 8u64, port, value),
+        !state.strict_vendor && reg >= 0x40u32 && |devices|::peripheral(key >> 8u64) ->
+            lane(|devices|::peripheral_word(key), shift, bits).value == (value & bits),
+        !state.strict_vendor && reg >= 0x40u32 && (key >> 8u64) == 0x100u32 ->
+            write_gpu_configuration(state, reg, bits <<% shift, value <<% shift),
+        !state.strict_vendor && observed(key) != 0u32 -> vendor_write(state, key, bits <<% shift, value <<% shift),
+        key == 0x010010u32 -> set_mmio(state, bits <<% shift, value <<% shift),
+        key == 0x010014u32 -> set_shadow(state, bits <<% shift, value <<% shift),
+        (key >> 8u64) == 0xF0u32 && (reg < 0x40u32 || !state.strict_vendor) -> |agp|::write(@mutable state.bridge, reg, bits <<% shift, value <<% shift),
+        reg >= 16u32 && reg <= 36u32 && (dev.layout & 0x00010000u32) == 0u32 -> set_bar(state, |devices|::bar(key), bits <<% shift, value <<% shift),
+        _ -> false
+    };
+    handled
+}
+
+public machine smbus_io(
+    state: @State,
+    auxiliary: bool8
+) -> bool8
+    reaches none {
+    let key: u32 = match auxiliary {
+        true -> 0x000918u32,
+        false -> 0x000914u32
+    };
+    (command_status(state, |devices|::header(0x009u32)) & 1u32) != 0u32 && (state.probes & |devices|::bar(key).bit) == 0u32
+}
+
+public machine lpc_io(
+    state: @State
+) -> bool8
+    reaches none {
+    let bridge: u32 = command_status(state, |devices|::header(0x008u32));
+    (bridge & 1u32) != 0u32
+}
+
+// AC'97 and USB0 have independently programmable memory and DMA gates.
+public machine audio_memory(
+    state: @State
+) -> bool8
+    reaches none {
+    (command_status(state, |devices|::header(0x030u32)) & 2u32) != 0u32 && (state.probes & |devices|::bar(0x003018u32).bit) == 0u32
+}
+
+public machine audio_master(
+    state: @State
+) -> bool8
+    reaches none {
+    (command_status(state, |devices|::header(0x030u32)) & 4u32) != 0u32
+}
+
+public machine usb_memory(
+    state: @State
+) -> bool8
+    reaches none {
+    (command_status(state, |devices|::header(0x10u32)) & 2u32) != 0u32 && (state.probes & |devices|::bar(0x001010u32).bit) == 0u32
+}
+
+public machine usb_master(
+    state: @State
+) -> bool8
+    reaches none {
+    (command_status(state, |devices|::header(0x10u32)) & 4u32) != 0u32
+}

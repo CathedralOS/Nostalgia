@@ -1,6 +1,7 @@
 # Genesis cartridge probe
 
 Build from the repository root with the sibling [Silicon dependency](../../consoles/genesis/README.md).
+See the [compatibility runs](compatibility.md) for library totals, video-port fixes and controller checks.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/genesis apps/genesis_probe/build.omg
@@ -11,7 +12,18 @@ build/genesis/omega-program --frame 60 game.zip build/frame-60.ppm
 build/genesis/omega-program --frame 2 game.md build/frame-2.ppm 50000
 build/genesis/omega-program --frame 900 game.zip build/start.ppm --tape build/start.pad
 build/genesis/omega-program --frame 3 game.md build/release.ppm 100000 --tape build/start.pad
+build/genesis/omega-program --audio 900 game.zip build/start.wav --tape build/start.pad
+build/genesis/omega-program --pal --batch 1000000 game.md second.zip
+build/genesis/omega-program --pal --frame 1800 game.zip build/pal.ppm 96000000 --tape build/start.pad
+build/genesis/omega-program --japan --frame 900 game.zip build/domestic.ppm
 ~~~
+
+Region selection comes first and applies to the whole invocation.
+The default is export NTSC. Use `--pal` for export PAL or `--japan`
+for domestic NTSC. Each selects the board clock, video timing and
+version register pins at power. Region selection is explicit because
+cartridge headers can disagree with the program. Record the setting
+with each replay and watch for region warnings that run to the limit.
 
 Batch mode takes an explicit instruction limit followed by one or more paths.
 It processes them sequentially in one process. Every cartridge gets a fresh
@@ -22,28 +34,39 @@ the scan continues. Exit 0 means the batch finished, even if some files
 failed. An invalid invocation or unreadable argument exits 2. Split large
 lists to fit the host command line.
 
-The [probe](main.omg) runs the export NTSC board with no expansion, both controllers released by default and a cartridge mapped from address zero. For a single report the optional decimal instruction limit is 1 to 10,000,000. The default is 100,000. The report gives the reset vector, retired instruction count, CPU-derived master ticks, stop PC, opcode, access address and reason. Reaching the budget can indicate an idle loop.
+The [probe](main.omg) runs the board with no expansion, both controllers released by default and a cartridge mapped from address zero. For a single report the optional decimal instruction limit is 1 to 10,000,000. The default is 100,000. The report gives the reset vector, retired instruction count, CPU-derived master ticks, stop PC, opcode, access address and reason. Reaching the budget can indicate an idle loop.
 
-Input files are limited to 16 MiB. Linear images must fit the 4 MiB cartridge window. ZIP32 uses the [shared reader](../../media/cartridges/zip_reader.omg) and verifies the member CRC. Existing cartridge suffixes have priority. If no such member exists, a single .md, .gen or .bin member of at least 512 bytes is eligible. Selection alone does not establish a valid cartridge. Raw files are identified from their contents. Interleaved SMD, byte-swapped dumps, banked cartridges and add-on systems are outside this probe. A firmware image with a compatible header can produce a report without its required hardware.
+Input files are limited to 16 MiB. Linear images must fit the 4 MiB cartridge window. [Sega banked images](../../consoles/genesis/core/SRAM.md#rom-pages) can contain up to 8 MiB. ZIP32 uses the [shared reader](../../media/cartridges/zip_reader.omg) and verifies the member CRC. Existing cartridge suffixes have priority. If no such member exists, a single .md, .gen or .bin member of at least 512 bytes is eligible. Selection alone does not establish a valid cartridge. Interleaved SMD, custom mappers and add-on systems remain unsupported. Firmware may execute without its required hardware.
+
+The [Genesis loader](../../media/cartridges/genesis_header.omg) restores
+swapped byte lanes in the private image buffer when the system field
+starts with the word-swapped form of SEGA GEN or SEGA MEG. Hash the
+unmodified payload when comparing scans. For headerless input this
+Genesis-specific probe checks for a zero or aligned work RAM stack and
+even cartridge addresses for reset and the level 4 and 6 handlers.
+All three must point past the vector table to a complete word in the
+supplied image. These checks are a heuristic. Automatic platform
+identification and save detection still require the normal header.
 
 In single-image report mode exit 0 indicates an emulation report, including fault reports. Codes 1 through 5 mean file read failure, invalid arguments, unrecognized or oversized image, allocation failure and ZIP selection or extraction failure, respectively. The probe never modifies the source or writes save files.
 
 ## Offscreen frame capture
 
 Use `--frame <field> <image> <new.ppm> [instructions] [--tape <file>]`.
-Count fields from 1 through 1,800 after reset. Frame mode allows 1 through
-40,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
+Count fields from 1 through 6,000 after reset. Frame mode allows 1 through
+96,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
 driver](frame.omg) advances one native [raster](../../consoles/genesis/raster.omg)
 at a time. Earlier fields advance with no row buffer. The target must wrap
-and supply 224 visible NTSC rows at a uniform width of 256 (H32) or 320 (H40).
+and supply 224 visible rows (or 240 in PAL 30-row mode) at a uniform
+width of 256 (H32) or 320 (H40).
 Blank rows retain the sampled backdrop. The board samples by scanline and
 a complete field can be entirely blank. Inspect captures alongside CPU
 reports before drawing conclusions about progress.
 
 The [writer](picture.omg) creates the requested file exclusively after
 validation. Use an existing directory and a new name. Binary PPM (P6)
-stores RGB triples from the top left, expanding each 3-bit CRAM component
-linearly to the nearest 8-bit value. This is a digital color reference
+stores RGB triples from the top left, expanding levels 0–14 (including
+shadow/highlight) linearly to the nearest 8-bit value. This is a digital color reference
 without aspect correction or analog filtering.
 
 Frame mode exits 0 after closing the image successfully. Codes 1–5 retain
@@ -53,10 +76,30 @@ rows, with a zero-based row diagnostic. Those failures create no image.
 Code 9 indicates a create, write or close failure. A failed write or close
 can leave a partial new file.
 
+## Stereo capture
+
+Use `--audio <field> <image> <new.wav> [instructions] [--tape <file>]`
+with the same limits as frame mode. The [WAV writer](wave.omg) records
+from power through the requested field as 16-bit stereo PCM at 53,267 Hz
+for NTSC or 52,781 Hz for PAL. The [board](../../consoles/genesis/console.omg)
+rounds the master clock divided by 1,008 to the nearest Hz for the WAV
+header. Drawing is skipped. The
+output path must be new. A CPU stop or exhausted budget creates no file.
+An output failure returns 9 and can leave a partial new file.
+
+Both capture modes report Z80 instructions, PC, accepted interrupts,
+bank reads, accepted YM data writes and PSG writes from the Z80.
+`unmapped` counts unsupported Z80 memory transfers and `first` gives
+the first such address in decimal. The CPU count restarts on sound reset.
+YM `key_ons` counts writes raising at least one key and `dac_writes`
+counts DAC data writes from either CPU since sound reset. Each
+`*_active` counter counts stereo pairs with a nonzero contribution
+from that source before final mixing. The sources can overlap.
+
 ## Replay two controllers
 
-Pass `--tape` followed by a local file path in frame mode. The [reader](tape.omg)
-loads a headerless binary file containing two bytes per NTSC field, P1 then
+Pass `--tape` followed by a local file path in frame or audio mode. The [reader](tape.omg)
+loads a headerless binary file containing two bytes per field, P1 then
 P2. Pair one applies after power-on, before the first CPU instruction. Each
 following pair takes effect at the start of the next raster call, including
 fields skipped for drawing. All polls within the same field see the same
@@ -70,7 +113,7 @@ release both in field 3. Store the bytes themselves without separators.
 Omitting the option leaves both controllers released throughout.
 
 The file must contain whole pairs through the target field. Extra complete
-pairs are allowed up to 1,800 fields (3,600 bytes) so the same replay can
+pairs are allowed up to 6,000 fields (12,000 bytes) so the same replay can
 be inspected at several points. Exit 10 indicates an unreadable, empty,
 incomplete or oversized tape and creates no output. Use identical cartridge
 bytes and tape when comparing runs.
@@ -117,3 +160,55 @@ moves closer to the first enemy while the background stays fixed.
 Repeat from power with the same inputs and compare the entire PPM and
 report. This checks repeatability at selected fields. It leaves physical
 hardware accuracy, audio, later levels and sustained play unverified.
+
+## Longer gameplay checks
+
+These local NTSC runs used the [YM2612 key and register decoder](../../consoles/genesis/core/audio/YM2612.md)
+and a sibling Silicon MC68000 with ABCD. Without ABCD, Shinobi III stops
+at PC `$96CC` after the title menu. Gunstar Heroes also needs the
+[sound RAM word write](../../consoles/genesis/PROVENANCE.md) behavior.
+
+Each Start field below begins a six-field press. In the control run,
+release both pads otherwise. In the movement run, also hold P1 Right
+from the listed field through field 1,800 and add C for ten fields
+starting 140 fields after Right begins. At field 1,800 all four games
+showed different player positions or scrolling compared with the control.
+
+| Cartridge | Start fields | First Right | Field 6,000 with continued input |
+| --- | --- | ---: | --- |
+| Sonic The Hedgehog (USA, Europe) | 600 | 980 | Green Hill loop, 24 rings |
+| Ristar (USA, Europe) | 600, 700, 800, 900, 1000 | 1390 | At the first ledge with a hand extended |
+| Shinobi III - Return of the Ninja Master (USA) | 600, 700, 900 | 1630 | Forest, 4,500 points with the Z80 running |
+| Gunstar Heroes (USA) | 600, 700, 800, 900, 1000, 1100, 1200, 1300 | 1470 | Past the forest enemies, 73 vitality |
+
+To continue the movement tape, hold Right and pulse B and C through
+field 6,000. For each field set `offset = field - 1801`. Hold B when
+`offset % 47 < 6` and C when `offset % 97 < 12`. Keep P2 released.
+Use a 12,000-byte tape and an explicit instruction budget.
+
+~~~sh
+build/genesis/omega-program --frame 6000 game.zip build/late.ppm 96000000 --tape build/long.pad
+~~~
+
+These checks sample the target field only. Ristar's untouched intro at
+field 600 also renders directly in shadow/highlight mode at 320 × 224.
+The earlier run with an idle Z80 reached the cave at 4,750 points in
+Shinobi III. The other three final pictures matched their earlier runs.
+
+### Sound driver results
+
+The 6,000-field movement runs each produced 5,333,571 stereo pairs
+with zero unmapped Z80 memory transfers. These are local probe counts
+for the revisions above. All four runs had PSG activity despite zero
+Z80 PSG writes because the MC68000 also drives that port.
+
+| Game | Z80 instructions | YM key-ons | DAC writes | FM active pairs | DAC active pairs | PSG active pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sonic | 38,875,750 | 1,484 | 931,015 | 4,503,487 | 4,908,288 | 3,441,829 |
+| Ristar | 40,101,895 | 2,944 | 555,773 | 4,747,378 | 3,719,764 | 3,814,189 |
+| Shinobi III | 39,303,824 | 1,701 | 585,150 | 4,972,339 | 3,600,905 | 3,409,079 |
+| Gunstar Heroes | 44,796,998 | 1,812 | 608,166 | 4,676,980 | 2,277,758 | 4,335,375 |
+
+The counts establish sound driver execution and signal activity. Timing,
+instrument timbre, mix levels and effects still need comparison against
+hardware. See the [FM limits](../../consoles/genesis/core/audio/YM2612.md#fm-output).

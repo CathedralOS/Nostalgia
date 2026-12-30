@@ -46,8 +46,7 @@ def verify(probe: Path, directory: Path) -> None:
     expect(linked, 7, "imports")
     linked[0x43F] = 1
     expect(linked, 8, "unsupported XEX")
-    # Bind one xboxkrnl function. All other ordinal, library and thunk
-    # combinations below must stay unresolved.
+    # Malformed bindings fail at load. Unused ordinals may remain unresolved.
     stub = stack_guest().ljust(128, b"\0")
     slot = ENTRY_OFFSET + 48
     thunk = ENTRY_OFFSET + 64
@@ -61,9 +60,21 @@ def verify(probe: Path, directory: Path) -> None:
         invalid = bytearray(video)
         invalid[offset] ^= 1
         expect(invalid, 7, "imports")
-    expect(pack_guest(stub, imports=[(0x1C4, slot, thunk)]), 7, "imports")
+    expect(pack_guest(stub, imports=[(0x1C4, slot, thunk)]), 0, "r3 42")
     expect(pack_guest(stub, imports=[(0x1C3, slot, thunk), (0x1C3, slot + 4, thunk + 16)]), 7, "imports")
     expect(pack_guest(stub, imports=[(0x1C3, slot, thunk), (0x1B6, slot + 4, thunk + 8)]), 7, "imports")
+    # 768 records, descending thunk PCs, equal ordinals in different libraries.
+    pairs = [(index + 1, 0x1200 + 4 * index, 0x4000 - 16 * index) for index in range(383)]
+
+    def call(target):
+        return struct.pack(">II", 0x48000001 | (target - ENTRY_OFFSET), 0x44000002).ljust(0x4000, b"\0")
+
+    title = [(0x1CF, 0x1900, 0x4100)]
+    expect(pack_guest(call(0x4100), imports=pairs, xam=title), 0, f"r3 {0x4E535447}")
+    expect(pack_guest(call(0x4000), imports=pairs, xam=title), 11, "xboxkrnl.exe ordinal 1")
+    expect(pack_guest(call(0x4100), imports=pairs, xam=[(1, 0x1900, 0x4100)]), 11, "xam.xex ordinal 1")
+    expect(pack_guest(call(0x4100), imports=pairs, xam=title + [(2, 0x1904, 0x4110)]), 7, "imports")
+    expect(pack_guest(call(0x4100), imports=pairs, xam=[(0x1CF, 0x1900, 0x4000)]), 7, "imports")
     expect(pack_guest(bytes.fromhex("80600000")), 12, "access fault retired 0")
     expect(pack_guest(bytes(4)), 11, "unsupported retired 0")
     expect(pack_guest(bytes.fromhex("48000000")), 10, "budget retired 100000")

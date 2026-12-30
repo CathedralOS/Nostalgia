@@ -1,0 +1,316 @@
+# Genesis compatibility runs
+
+Use the [probe](README.md) with an export NTSC board. Track file loading,
+execution, visible boot, menu navigation, gameplay, audio and save behavior
+separately. A game can reach an instruction limit in a wait loop, display
+a region warning or play a demo without responding to the controller.
+
+## First million instructions
+
+The local library contained 1,702 ZIPs and one raw image. SHA-256 of
+the uncompressed payload identified 44 exact duplicates. The totals
+include revisions, firmware, utilities, prototypes and unlicensed images.
+These are file and payload counts. The number of distinct games is still
+under review.
+
+Run `--batch 1000000` with ordered groups of image paths, no input and a
+fresh board per image. Compare the first stop, PC, retired instructions,
+clock count and opcode for each matching payload. Keep the file names,
+member names and payload hashes in a local inventory.
+
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,536 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 44 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 45 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 |
+
+All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
+payloads that first stopped on a video port write, 38 now reached the
+limit, 14 stopped at a different device or address and nine still stopped
+at a video control port. [Video port changes](../../consoles/genesis/core/video/VDP.md)
+cover early initialization, discarded FIFO writes, VRAM copy, narrow
+fills and a second control word delayed by memory DMA. SBCD cleared the
+first stops in Funny World & Balloon Boy and Wrestle War.
+
+The [cartridge](../../consoles/genesis/core/SRAM.md) and
+[sound bus](../../consoles/genesis/README.md#z80-bus-from-the-mc68000)
+changes preserved all 1,345 previous limit reports byte for byte.
+Another 188 files (181 distinct payloads) reached the limit, including
+28 that wrote to ROM at zero, 15 that wrote to `$A130F1`, 11 that
+polled `$A04002` and six that read `$A00008` without a grant.
+Another 34 reports changed while still stopping early. The table
+shows first stops, so a later exception can appear after fixing a bus
+access. The linear mapping cannot establish correct lock-on operation,
+EEPROM support or the physical wiring of an individual cartridge.
+
+## Controller comparisons
+
+Use the [two-controller format](README.md#replay-two-controllers) with
+P2 released and an instruction limit of 96,000,000. Press P1 Start for
+six fields beginning at 300, 390, 480, 570, 660, 750, 840, 930 and 1020.
+For the control release both pads afterward. For the movement run hold
+Right from field 1350 onward and add B when `field % 37 < 6`. Fields are
+one-based. Compare field 1800 from power in both runs.
+
+| Cartridge | Observation |
+| --- | --- |
+| Viewpoint (USA) | Ship moved from left to upper right. Score rose from 0 to 50. The movement replay still showed play at 3000, a publisher logo at 5900 and a black frame at 6000. |
+| Predator 2 (USA, Europe) | Player moved past the bin toward the wall. The movement replay showed two lives at 3000 and the title at 6000. |
+| A Dinosaur's Tale (USA) | The earlier movement run stopped at PC `$9A78` on `SBCD D0,D1`. With SBCD the bonus items changed and the run reached 6000. Player movement needs a clearer comparison. |
+| World Heroes (USA) | Selection changed from Hanzou to Fuuma. |
+| CrossFire (USA) | The hideout selection and prize changed. |
+| Alien Soldier (USA) (Virtual Console) | The character moved across the control test screen. |
+| Sonic Eraser (SegaNet) | Both runs reached the same paused puzzle. |
+| Warlock (USA, Europe) | Both runs showed the same scene. Input response is unverified. |
+| Space Harrier II (World) | Field 1800 failed row validation at row zero. |
+
+The three longer runs produced nonzero sound output. Audio fidelity,
+reasons for the later title transitions, sustained control and saves
+remain unverified. The separate [6,000-field regression runs](README.md#longer-gameplay-checks)
+for Sonic, Ristar, Shinobi III and Gunstar Heroes retained the same final
+images and sound counters as the Z80 baseline.
+
+## Follow-up on newly advancing games
+
+Repeat the controller comparison above. Shadow Dancer, Joe & Mac and
+Gain Ground were paused at 1800 in both runs. For those three, add
+another six-field Start press at 1200 to both tapes. For the four
+games with visible movement, extend the Right and B run through 3600.
+From 3601 through 3900 compare released buttons against Left held
+with C pressed when `field % 49 < 7`. Keep P2 released throughout.
+
+| Cartridge | Field 1800 | Field 3900 |
+| --- | --- | --- |
+| Golden Axe II (World) | The player moved right and lifted an enemy. | Left and C brought the player back across the screen, away from the door. |
+| Shadow Dancer - The Secret of Shinobi (World) | The scene scrolled and the score rose to 400. | The player and dog returned to the burning street. Both timers showed 2:15. |
+| Alien 3 (USA, Europe) | The player moved inside, fired five rounds and scored 1150. | One run stayed near the ladder. The other showed an alien and the player on the ground. |
+| Joe & Mac (USA) | The player reached a slope and scored 800. | Both runs reached the dinosaur. Left and C moved the player from the right edge toward its mouth. |
+
+All four produced nonzero FM and DAC activity. PSG activity also
+registered in Golden Axe II and Shadow Dancer. This checks two periods
+of input response and sound generation. Audio accuracy, later levels,
+peripherals and persistence still need separate checks.
+
+Gain Ground (USA) showed two characters left after movement and three
+when idle. The controlled character needs a closer check. The Adventures
+of Batman & Robin (USA), ToeJam & Earl (USA, Europe, Korea) and Mega
+Turrican (USA) failed raster validation at row zero of field 1800.
+
+## Shadow/highlight replay
+
+All three invalid captures and Space Harrier II had VDP register 12
+set to `$89` at the field boundary. With [shadow/highlight](../../consoles/genesis/core/video/SPRITES.md)
+enabled in the renderer, all four produced complete pictures and
+nonzero FM activity. Use the original paired tapes through field 1800.
+For the last three games also compare field 2100 with a six-field Start
+press added at 1200 on both tapes.
+
+| Cartridge | Observation |
+| --- | --- |
+| Space Harrier II (World) | At 1800 the player shifted to the right edge. The score changed from 13,700 to 34,400. |
+| The Adventures of Batman & Robin (USA) | At 2100 the idle player was beside a door. Movement scrolled the street to an encounter with enemies. The second player area showed Game Over on both runs. |
+| ToeJam & Earl (USA, Europe, Korea) | Both runs were paused at 1800. With the extra Start press, the characters drew together and the shoreline shifted on the movement run. |
+| Mega Turrican (USA) | At 2100 the movement run showed a different section of the stage and a higher score. |
+
+Repeat the 3601–3900 comparison above, retaining the additional Start
+press for the last three games. Space Harrier II moved from the right
+edge to the left, scoring 144,200 versus 123,800. Mega Turrican moved
+back to the platforms on the left. Batman & Robin showed Game Over
+with released controls and an ongoing encounter with Left and C.
+ToeJam & Earl showed the same inventory screen in both captures, so
+later control needs a different input sequence.
+
+Both late branches logged 27 unmapped sound accesses in Space Harrier II
+(first Z80 address `$8012`) and two in Mega Turrican (first `$4001`).
+Inspect the selected bank and YM data writes respectively. The other
+six games with late comparisons logged zero unmapped sound accesses.
+Ristar's field 600 intro also rendered with both pads released.
+This renderer change applies to captured rows only.
+Headless library scans skip composition.
+
+## RESET, STOP and cartridge loading
+
+The eight images that stopped on RESET and six that stopped on STOP
+all reached the limit. Of 29 rejected images, 25 had plausible vectors
+without a standard header and two had swapped byte lanes. Of those 27,
+21 reached the limit. Both Triple Play images now start but stop on
+`$FFFF`. Two World Series Baseball betas still fail validation. Inspect
+their layouts before treating either as invalid. All 1,533 earlier
+limit reports matched after both changes.
+
+Repeat the 1800-field comparison above. For the following eight images,
+add Start at 1200 on both runs and compare field 1950. Add C when
+`field % 43 < 6` alongside the existing movement inputs from 1350.
+
+| Image | Result |
+| --- | --- |
+| Mr. Nutz (U) | Reached a slope to the right of the starting tree. Still in play at 3600. |
+| Slaughter Sport and Mondu's Fight Palace beta | The fighters closed the gap and the purse changed. Slaughter Sport reached a defeat message at 3600. |
+| Todd's Adventures in Slime World | Moved under the landscape and scored 3900. |
+| Paperboy beta | Striped picture at 1950, restored by 2100. Cycling with 250 points at 3600. Check the transition. |
+| WWF Super WrestleMania | Reached opponent introduction, then a match at 2700 and 3600. |
+| Dragon's Revenge and Boxing Legends of the Ring | Pinball and exhibition selection respectively. Control remains unclear. |
+
+The original comparison showed different routes in Paperboy 2 and
+different archery results in Summer Challenge. Risk and Tecmo Super NBA
+Basketball stayed at setup. HardBall III requested reset after first-time
+initialization. WWF WrestleMania arcade beta showed a black frame with
+no active sound. Test reset, saves and further input before rating these.
+
+Frog Dude scrolled with movement but logged no active audio. Ishido
+changed boards. For Zombie High and the Golden Axe II and Shadow Dancer
+betas, add Start at 1200 and compare field 2000 using Right and B.
+All three scrolled and changed player positions. For Micro Machines,
+both Bao Xiao San Guo variants and World Pro Baseball 94, replace input
+from 1200 with C when `field % 90 < 7`, switching to the usual Right and
+B sequence at 1350 on the movement branch. Micro Machines stayed at
+selection. The other three showed different menus or scenes. Check
+unmapped Z80 transfers at `$4001` in Micro Machines and both fighting
+game builds.
+
+Budokan, Onslaught, Populous and Zany Golf used 40 columns with the
+internal dot clock. Selecting width independently of that clock let
+all four render at 1800. Budokan entered the dojo, Onslaught changed
+the map selection and Populous showed different terrain. Zany Golf
+waited for A with no active sound. Nonstandard line timing remains
+approximate. Longer runs of Whac-a-Critter, Tom Clown and three Xin Qi
+Gai Wang Zi revisions stopped before field 1800 despite reaching the
+first million instructions.
+
+## Sega cartridge pages
+
+The [page registers](../../consoles/genesis/core/SRAM.md#rom-pages)
+preserved all 1,568 previous limit reports and the four regression
+games' pictures and counters at 6,000 fields. Two linear images had
+stopped on register initialization at `$A130F3`. Two 5 MiB images
+previously exceeded the loader limit. All four reached gameplay.
+
+* Super Street Fighter II (USA) and its Virtual Console release used
+  the [controller comparison](#controller-comparisons) above. At 1800
+  Ryu had moved to the right in both movement runs. At 2900 both had
+  scored points. Both idle runs still showed zero points for player one.
+* Beyond Oasis (USA) and its 1994-11-01 beta reached name entry with
+  the same Start sequence. Replace all input after field 1025 with
+  six-field presses of B at 1120, 1240 and 1360 and Start at 1180,
+  1300 and 1420. Release both pads for the control. For movement, hold
+  Up at 1850–1999, Left at 2000–2199, Up at 2200–2449 and Right from
+  2450 onward. Add B when `field % 37 < 6` starting at 1850.
+  At 2450 both controls stayed on the beach and both movement runs
+  reached village dialogue. Both moved on to the market by 3600.
+
+All four movement runs recorded FM, DAC and PSG activity. Check sound
+quality, later levels and Beyond Oasis save and reload before assigning
+full compatibility.
+
+## Video counter replays
+
+The [counter changes](../../consoles/genesis/core/video/VDP.md#free-running-hv-counter)
+cleared four of the five first stops at `$C00008`. All other reports
+matched exactly. The four original games retained the same field 6000
+pictures and counters. Repeat the
+[controller comparison](#controller-comparisons) through field 3100.
+
+| Image | Observation |
+| --- | --- |
+| Prince of Persia 2 prototype | At 1800 the player moved past a guard on the roof. At 3100 the guard was standing over the fallen player. |
+| Mega Qbert | At 1800 the movement run had changed tiles and scored 150. The idle run still showed zero. The movement run reached a loss screen by 3100. |
+| T-Gun II | At 3100 the movement run was still in play. The idle run showed Game Over. |
+| Sonic All-Stars | Both original runs showed 28 rings in the same scene at 3100. Treat this as a demo. Use the additional Start presses below for play. |
+
+For Sonic All-Stars, add six-field Start presses at 1200 and 1400.
+Delay Right and the B pulses until field 2100. At 2560 the idle run
+stayed at the beginning of Green Hill with zero rings and the movement
+run collected nine. At 3900 the moving player scored 300 and the idle
+player remained at the start. All four titles had FM activity. Mega Qbert drove
+FM while the Z80 retired no instructions. Audio quality remains open.
+
+Super Skidmarks stops on an NTSC counter read. Registers 0, 1 and 12
+were `$04`, `$7C` and `$81` at the stop, selecting 240 lines on NTSC.
+See the PAL run below.
+
+## Regional replays
+
+The [region options](README.md) left all 1,703 default reports unchanged.
+The four regression anchors matched at 6,000 fields. As a separate
+experiment, run both `--pal --batch 1000000` and `--japan --batch 1000000`
+on all 127 early stops and any other image with region text exactly
+`E`, `8`, `J` or `1` after trimming. This gave 158 files. All 31
+previous limit results in this group still reached the limit.
+
+| Prior early stops | PAL export | NTSC domestic |
+| --- | ---: | ---: |
+| Reached the limit | 16 | 14 |
+| Stopped early | 111 | 113 |
+
+Five Sega CD firmware images and the GEMS program account for six
+of the new limit results in each run. At field 800 eight more images
+showed an NTSC Genesis region warning in both runs. These were College
+Slam, Greatest Heavyweights, the June 20 and 22 Jurassic Park Rampage
+Edition betas, Sonic 3 from Sonic Classic Collection, Triple Play Gold
+Edition and the January 14 and 18 World Series Baseball '95 betas.
+Keep their original faults open. In PAL, Ya Se Chuan Shuo stopped with
+an address error after 1,116,316 instructions. That leaves Super
+Skidmarks for a longer PAL comparison.
+
+### Super Skidmarks
+
+Export PAL produced 240 rows but initially rejected every row at
+registration. Register 16 was `$31`, selecting 64×128 tiles. Applying
+the [name table address mask](../../consoles/genesis/core/video/PLANES.md#addressing-and-composition)
+allowed a complete 320×240 picture. Use `--pal --frame 4130`, a
+96,000,000 instruction limit and a two-pad tape with P2 released.
+
+1. Use six-field Start presses every 90 fields from 300 through 1020.
+2. Press C for ten fields every 80 fields from 1120 through 1600.
+3. Press Start for 20 fields at 1760, then for 12 fields every 220
+   fields from 2200 through 3300. Release P1 between presses.
+4. From 3400 compare released P1, held B and held B with Right whenever
+   `field % 180 < 60`.
+
+At 4130 the released car remained near the start. B took the car to
+the bridge and the steering run placed it on a different bend. FM and
+DAC were active with no unmapped Z80 transfers. The NTSC 240-line stop
+is still open. The PAL replay verifies early race control only.
+
+### Input observations
+
+Use the [controller comparison](#controller-comparisons) at 1800 in the
+specified region. For a second pair at 2700 retain the original Start
+presses through 1025 and use the extra input in the table on both runs.
+Release the pads afterward on the control run. On the other run hold
+Right from 1900 through 2399, then Left. Starting at 1900 also press B
+when `field % 37 < 6` and C when `field % 51 < 6`. A single Start means
+six fields beginning at 1200. Repeated C means six fields every 90
+starting at 1200 through the press at 1830.
+
+| Image | Region | Extra input | Evidence |
+| --- | --- | --- | --- |
+| Super Fantasy Zone (Ja) and Eliminate Down translation | Japan | First pair only | Ships moved in both. Eliminate Down scored 2,400 on the movement run. |
+| Sonic Eraser translation | Japan | Start | Resumed from pause and produced different stacks. |
+| FIFA 98 (Europe) | PAL | Repeated C | Left match selection and reached a friendly with different player positions. |
+| Waterworld prototype | PAL | Repeated C | Boat turned and the counter fell to 24 versus 30. |
+| Fantastic Dizzy and beta | PAL | Start | Changed position in the treehouse. The beta logged no active sound in either run. |
+| Stargate beta | PAL | Start | Left the status screen and scrolled beyond the tower. |
+| Nigel Mansell's World Championship Racing (Europe) | PAL | Start | Remained at grid positions. |
+| Scrabble prototype and The Chaos Engine 2 prototype | PAL | Repeated C | Language and character selection respectively. |
+| Pete Sampras Tennis and Rev 1 | PAL | Repeated C | Menu or opponent selection. Additional J-Cart controllers remain untested. |
+| Cosmic Spacehead and Zhong Guo Xiang Qi | PAL | First pair only | Command cursor and board position changed respectively. |
+
+These checks cover early interaction. Later progression, audio quality,
+save retention and required accessories still need testing.
+
+## Remaining groups
+
+Fourteen reads and five writes stop at `$400000`, just past the linear
+window. Inspect the cartridge and expansion hardware before extending
+the mapping. Seven reads stop at `$A13000`. All six reads at
+`$A12001` are Sega CD firmware probes, tracked separately from games.
+The nine VDP control port stops include 128 KiB mode, interlace and
+register changes during an active fill. Of ten ZIP payloads over 4 MiB,
+seven still lack a supported board layout. One other ZIP contains an
+interleaved SMD image.

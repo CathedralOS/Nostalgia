@@ -21,6 +21,9 @@ use {silicon_wdc65816}/cpu.omg;
 use {silicon_wdc65816}/registers.omg;
 use {silicon_wdc65816}/bus.omg;
 use board.omg;
+use bus/tier1.omg;
+use {silicon_wdc65816}/tier1/lifter.omg;
+use {silicon_wdc65816}/tier1/execute.omg as lifted;
 use clock/timing.omg;
 use bus/memory.omg;
 use bus/dma/driver.omg as dma;
@@ -37,7 +40,10 @@ Port<'a> satisfies |bus|::Bus<|board|::Board<'a>> {
         let cycles: u64 = |timing|::duration(address, board.s.fast);
         |dma|::cpu_cycle(@mutable board.s, cycles);
         board.s.nmi_sampled = board.s.nmi;
-        let matched_value: u64 = match board.direct_map && ((address & 0x408000u64) != 0u64 || (address & 65535u64) < 8192u64) && |timing|::quiet(@board.s, cycles) {
+        let matched_value: u64 = match board.direct_map && ((address & 0x408000u64) != 0u64 || (address & 65535u64) < 8192u64) && |timing|::quiet(
+                @board.s,
+                cycles
+            ) {
             true -> {
                 // Storage has no timing side effects in this quiet span.
                 let value: u64 = |memory|::storage_read(board, address);
@@ -207,6 +213,92 @@ public machine frame<'a>(
     finish_field(board);
 }
 
+// The caller owns a cache for this immutable cartridge. Keep the reference
+// field runner available for verification and all special mappings.
+public machine frame_tier1<'rom>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable |board|::Board<'rom>,
+    cache: @mutable |lifter|::Cache,
+    pad1: u64,
+    pad2: u64
+)
+    reaches none {
+    mutable unused: u64;
+    frame_tier1_with::<u64, |tier1|::Plain>(@mutable unused, cpu, board, cache, pad1, pad2)
+}
+
+public machine frame_tier1_with<'rom, Context, const Engine: |lifter|::Specialize<Context, [u8; 131072]>>(
+    context: @mutable Context,
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable |board|::Board<'rom>,
+    cache: @mutable |lifter|::Cache,
+    pad1: u64,
+    pad2: u64
+)
+    reaches none {
+    match board.direct_map && |memory|::ordinary(@$board) {
+        false -> frame(cpu, board, pad1, pad2),
+        true -> {
+            board.s.joy.buttons[0] = pad1;
+            board.s.joy.buttons[1] = pad2;
+            let target: u64 = board.s.frames;
+            run_lifted::<Context, Engine>(context, cpu, board, cache, target, 74000u64, 65536u64, 65536u64);
+            finish_field(board);
+        }
+    };
+}
+
+machine run_lifted<'rom, Context, const Engine: |lifter|::Specialize<Context, [u8; 131072]>>(
+    context: @mutable Context,
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable |board|::Board<'rom>,
+    cache: @mutable |lifter|::Cache,
+    target: u64,
+    remaining: u64,
+    previous: u64,
+    earlier: u64
+)
+    terminates by remaining
+    reaches none {
+    let pc: u64 = cpu.pc;
+    let repeat: bool8 = earlier == pc && remaining >= 4u64;
+    mutable burst: |lifted|::Burst;
+    match !repeat && board.s.mdma == 0u64 && !cpu.waiting && !cpu.stopped {
+        true -> |tier1|::attempt_with::<Context, Engine>(context, cpu, board, cache, remaining, @mutable burst),
+        false -> {}
+    };
+    // A block stopped by an access, deadline or unsupported opcode already
+    // tells us that a second lookup at its exit PC would be fruitless.
+    let resume: u64 = cpu.pc;
+    let interpret: bool8 = burst.fallback && burst.steps > 0u64 && burst.steps < remaining;
+    let used: u64 = match {
+        interpret -> {
+            step(cpu, board);
+            burst.steps +% 1u64
+        },
+        burst.steps != 0u64 -> burst.steps,
+        repeat -> observe(cpu, board, remaining, true),
+        _ -> {
+            step(cpu, board);
+            1u64
+        }
+    };
+    let last: u64 = match {
+        interpret -> resume,
+        burst.steps > 0u64 -> burst.previous,
+        _ -> pc
+    };
+    let prior: u64 = match {
+        interpret -> burst.previous,
+        burst.steps > 1u64 -> burst.earlier,
+        _ -> previous
+    };
+    transition target == board.s.frames && remaining > used && used > 0u64 {
+        true -> run_lifted::<Context, Engine>(context, cpu, board, cache, target, remaining -% used, last, prior),
+        false -> {}
+    }
+}
+
 public machine finish_field<'a>(
     board: @mutable |board|::Board<'a>
 )
@@ -235,19 +327,31 @@ machine run<'a>(
 )
     terminates by n
     reaches none {
+    let pc: u64 = cpu.pc;
+    let used: u64 = field_step(cpu, board, n, earlier);
+    transition target == board.s.frames && n > used && used > 0u64 {
+        true -> run(cpu, board, target, n -% used, pc, previous),
+        false -> {}
+    }
+}
+
+// The diagnostic runner times this same unit of work outside the board.
+public machine field_step<'a>(
+    cpu: @mutable |registers|::Cpu,
+    board: @mutable |board|::Board<'a>,
+    n: u64,
+    earlier: u64
+) -> u64
+    reaches none {
     // A repeated PC is only a hint to start observing the next two
     // instructions. The observed bus traffic and full state decide.
     let pc: u64 = cpu.pc;
-    let used: u64 = match earlier == pc && board.direct_map && n >= 4u64 {
+    transition earlier == pc && board.direct_map && n >= 4u64 {
         true -> observe(cpu, board, n, true),
         false -> {
             step(cpu, board);
             1u64
         }
-    };
-    transition target == board.s.frames && n > used && used > 0u64 {
-        true -> run(cpu, board, target, n -% used, pc, previous),
-        false -> {}
     }
 }
 
@@ -298,9 +402,7 @@ machine observe<'a>(
     let stop: u64 = |timing|::quiet_limit(@board.s);
     let mdr: u64 = board.s.mdr;
     let before: |registers|::Cpu = $cpu;
-    board.storage_only = stop > horizontal_clock && !board.s.irq && !board.s.nmi && !board.s.nmi_sampled && !board.s.hdma_init && !board.s.hdma_line && !board.s.dma_pending && !board.s.dma_active
-        && !board.s.fetched && board.s.mdma == 0u64 && board.s.math.accept_in == 0u64 && !board.s.sa1.present && board.s.gsu.version == 0u64 && !board.cart.cx4 && !board.s.cx4.line
-        && !|gsu|::irq(@board.s.gsu) && board.s.sa1.host_device == 0u64;
+    board.storage_only = stop > horizontal_clock && |tier1|::available(@$board);
     step(cpu, board);
     transition !board.storage_only || (board.s.clock -% start) >= (stop -| horizontal_clock) {
         true -> observe_abort(board),

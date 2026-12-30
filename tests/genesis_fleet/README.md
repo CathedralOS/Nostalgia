@@ -25,7 +25,7 @@ Supply a single-member Genesis ZIP and a binary two-controller recording in the 
 & build/genesis-fleet/omega-program.exe 'D:\Games\cartridge.zip' build/inputs/scene.bin
 ```
 
-[The loader](cartridge.omg) accepts 512 bytes to 4 MiB of uncompressed cartridge data, with an archive size cap of 4 MiB plus 64 KiB. Supply one byte per controller per field, port 1 first, for 3 to 1,800 fields. To measure an earlier scene, end the recording at the desired field. The runner targets NTSC with 224 visible rows and a 35,000-instruction limit per field. It opens both files read-only.
+[The loader](cartridge.omg) accepts linear cartridges from 512 bytes to 4 MiB and [Sega banked images](../../consoles/genesis/core/SRAM.md#rom-pages) up to 8 MiB. The archive size cap is 8 MiB plus 64 KiB. Supply one byte per controller per field, port 1 first, for 3 to 1,800 fields. To measure an earlier scene, end the recording at the desired field. The runner targets NTSC with 224 visible rows and a 35,000-instruction limit per field. It opens both files read-only.
 
 The caller powers on one board and runs all but the final three recorded fields headless. It copies that checkpoint and the remaining six input bytes to every slot before each configuration. The ROM stays shared and immutable until worker shutdown. Each slot applies the same input before stepping. A report of `warmup=1197` means measured fields 0, 1 and 2 correspond to cartridge fields 1198, 1199 and 1200.
 

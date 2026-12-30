@@ -1,0 +1,1133 @@
+// Standalone CLI inspector (`nostalgia_media_disc_probe`) -- entry point and RVZ/WIA
+// decompression probe for real GameCube & Wii disc images on disk.
+//
+// Usage: `nostalgia_media_disc_probe <path-to-iso-gcm-wbfs-wia-or-rvz>`
+//
+// Formatting, file I/O, virtual range reading, and Raw ISO/WBFS probes live in
+// `probe_io.omg`.
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/process/process_exit.omg as proc_exit;
+use {system}/arguments/arguments.omg as args_svc;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+use {nostalgia_media_discs}/disc.omg;
+use {nostalgia_media_discs}/iso.omg;
+use {nostalgia_media_discs}/formats/nkit.omg;
+use {nostalgia_media_discs}/rvz.omg;
+use {nostalgia_media_discs}/formats/wbfs.omg;
+use {nostalgia_media_discs}/zstd.omg;
+use probe_io.omg as io;
+use wii_probe.omg as wii_io;
+use xbox_probe.omg;
+
+machine probe_rvz(
+    file: |filesystem|::File,
+    head_bytes: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+    let h1_res: |rvz|::RvzHeader1Result = |rvz|::parse_rvz_header_1(head_bytes, true);
+    transition h1_res {
+        |rvz|::RvzHeader1Result::Ok { header as h1 } -> blocks? parse_h2(file, head_bytes, @h1),
+        _ -> |io|::fail_probe("nostalgia_media_disc_probe: RVZ/WIA Header 1 invalid or SHA-1 mismatch")
+    }
+
+    machine parse_h2(
+        file: |filesystem|::File,
+        head_bytes: @[u8],
+        h1: @|rvz|::WiaFileHeader
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let h2_end: u64 = |rvz|::WIA_HEADER_1_SIZE +% (h1.header_2_size as u64);
+        transition (h2_end >= |rvz|::WIA_HEADER_1_SIZE) && (h2_end <= head_bytes.length) {
+            false -> |io|::fail_probe("nostalgia_media_disc_probe: RVZ/WIA Header 2 truncated"),
+            true -> blocks? check_h2(file, h1, @head_bytes[|rvz|::WIA_HEADER_1_SIZE..h2_end])
+        }
+    }
+
+    machine check_h2(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2_slice: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let h2_res: |rvz|::RvzHeader2Result = |rvz|::parse_rvz_header_2(h1, h2_slice, true);
+        transition h2_res {
+            |rvz|::RvzHeader2Result::Ok { header as h2 } -> blocks? alloc_rvz_workspace(file, h1, @h2),
+            _ -> |io|::fail_probe("nostalgia_media_disc_probe: RVZ/WIA Header 2 invalid or SHA-1 mismatch")
+        }
+    }
+
+    machine alloc_rvz_workspace(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let raw_table_bytes: u64 = (h2.number_of_raw_data_entries as u64) *% |rvz|::WIA_RAW_DATA_ENTRY_SIZE;
+        let grp_entry_sz: u64 = match h1.is_rvz {
+            true -> |rvz|::RVZ_GROUP_ENTRY_SIZE,
+            false -> |rvz|::WIA_GROUP_ENTRY_SIZE
+        };
+        let grp_table_bytes: u64 = (h2.number_of_group_entries as u64) *% grp_entry_sz;
+        let chunk_sz: u64 = h2.chunk_size as u64;
+        let comp_cap: u64 = match (h2.group_entries_size as u64) >(chunk_sz +% 65_536u64) {
+            true -> h2.group_entries_size as u64,
+            false -> chunk_sz +% 65_536u64
+        };
+        let ok_ws: bool8 = (raw_table_bytes > 0u64) && (raw_table_bytes <= 16_777_216u64) && (grp_table_bytes > 0u64) && (grp_table_bytes <= 16_777_216u64)
+            && (chunk_sz > 0u64) && (chunk_sz <= 4_194_304u64) && (comp_cap <= 16_777_216u64) && ((h2.raw_data_entries_size as u64) <= comp_cap)
+            && ((h2.group_entries_size as u64) <= comp_cap);
+        transition ok_ws {
+            false -> |io|::fail_probe("nostalgia_media_disc_probe: RVZ workspace size out of bounds"),
+            true -> blocks? alloc_raw_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, comp_cap, chunk_sz)
+        }
+    }
+
+    machine alloc_raw_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        comp_cap: u64,
+        chunk_sz: u64
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let a_raw: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(raw_table_bytes);
+        transition a_raw {
+            |pages|::ZeroedAllocation::Failed -> |io|::fail_probe("nostalgia_media_disc_probe: alloc raw_buf failed"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? hold_raw_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, comp_cap, chunk_sz, move storage)
+        }
+    }
+
+    machine hold_raw_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        comp_cap: u64,
+        chunk_sz: u64,
+        raw_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable raw_buf: |pages|::PageBuffer<u8> = move raw_storage;
+        let code: i32 = blocks? alloc_grp_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, comp_cap, chunk_sz, @mutable raw_buf);
+        |pages|::release_plain::<u8>(move raw_buf);
+        code
+    }
+
+    machine alloc_grp_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        comp_cap: u64,
+        chunk_sz: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let a_grp: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(grp_table_bytes);
+        transition a_grp {
+            |pages|::ZeroedAllocation::Failed -> |io|::fail_probe("nostalgia_media_disc_probe: alloc grp_buf failed"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? hold_grp_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, comp_cap, chunk_sz, raw_buf, move storage)
+        }
+    }
+
+    machine hold_grp_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        comp_cap: u64,
+        chunk_sz: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>,
+        grp_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable grp_buf: |pages|::PageBuffer<u8> = move grp_storage;
+        let code: i32 = blocks? alloc_comp_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, comp_cap, chunk_sz, raw_buf, @mutable grp_buf);
+        |pages|::release_plain::<u8>(move grp_buf);
+        code
+    }
+
+    machine alloc_comp_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        comp_cap: u64,
+        chunk_sz: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>,
+        grp_buf: @mutable |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let a_comp: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(comp_cap);
+        transition a_comp {
+            |pages|::ZeroedAllocation::Failed -> |io|::fail_probe("nostalgia_media_disc_probe: alloc comp_buf failed"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? hold_comp_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, chunk_sz, raw_buf, grp_buf, move storage)
+        }
+    }
+
+    machine hold_comp_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        chunk_sz: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>,
+        grp_buf: @mutable |pages|::PageBuffer<u8>,
+        comp_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable comp_buf: |pages|::PageBuffer<u8> = move comp_storage;
+        let code: i32 = blocks? alloc_packed_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, chunk_sz, raw_buf, grp_buf, @mutable comp_buf);
+        |pages|::release_plain::<u8>(move comp_buf);
+        code
+    }
+
+    machine alloc_packed_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        chunk_sz: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>,
+        grp_buf: @mutable |pages|::PageBuffer<u8>,
+        comp_buf: @mutable |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let a_pk: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(chunk_sz);
+        transition a_pk {
+            |pages|::ZeroedAllocation::Failed -> |io|::fail_probe("nostalgia_media_disc_probe: alloc packed_buf failed"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? hold_packed_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, chunk_sz, raw_buf, grp_buf, comp_buf, move storage)
+        }
+    }
+
+    machine hold_packed_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        chunk_sz: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>,
+        grp_buf: @mutable |pages|::PageBuffer<u8>,
+        comp_buf: @mutable |pages|::PageBuffer<u8>,
+        pk_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable packed_buf: |pages|::PageBuffer<u8> = move pk_storage;
+        let code: i32 = blocks? alloc_chunk_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, chunk_sz, raw_buf, grp_buf, comp_buf, @mutable packed_buf);
+        |pages|::release_plain::<u8>(move packed_buf);
+        code
+    }
+
+    machine alloc_chunk_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        chunk_sz: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>,
+        grp_buf: @mutable |pages|::PageBuffer<u8>,
+        comp_buf: @mutable |pages|::PageBuffer<u8>,
+        packed_buf: @mutable |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let a_chk: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(chunk_sz);
+        transition a_chk {
+            |pages|::ZeroedAllocation::Failed -> |io|::fail_probe("nostalgia_media_disc_probe: alloc chunk_buf failed"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? hold_chunk_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, raw_buf, grp_buf, comp_buf, packed_buf, move storage)
+        }
+    }
+
+    machine hold_chunk_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>,
+        grp_buf: @mutable |pages|::PageBuffer<u8>,
+        comp_buf: @mutable |pages|::PageBuffer<u8>,
+        packed_buf: @mutable |pages|::PageBuffer<u8>,
+        chk_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable chunk_buf: |pages|::PageBuffer<u8> = move chk_storage;
+        let code: i32 = blocks? alloc_lit_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, raw_buf, grp_buf, comp_buf, packed_buf, @mutable chunk_buf);
+        |pages|::release_plain::<u8>(move chunk_buf);
+        code
+    }
+
+    machine alloc_lit_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>,
+        grp_buf: @mutable |pages|::PageBuffer<u8>,
+        comp_buf: @mutable |pages|::PageBuffer<u8>,
+        packed_buf: @mutable |pages|::PageBuffer<u8>,
+        chunk_buf: @mutable |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let a_lit: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(|zstd|::ZSTD_MAX_BLOCK_SIZE);
+        transition a_lit {
+            |pages|::ZeroedAllocation::Failed -> |io|::fail_probe("nostalgia_media_disc_probe: alloc lit_buf failed"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? hold_lit_buf(file, h1, h2, raw_table_bytes, grp_table_bytes, raw_buf, grp_buf, comp_buf, packed_buf, chunk_buf, move storage)
+        }
+    }
+
+    machine hold_lit_buf(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        raw_buf: @mutable |pages|::PageBuffer<u8>,
+        grp_buf: @mutable |pages|::PageBuffer<u8>,
+        comp_buf: @mutable |pages|::PageBuffer<u8>,
+        packed_buf: @mutable |pages|::PageBuffer<u8>,
+        chunk_buf: @mutable |pages|::PageBuffer<u8>,
+        lit_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable lit_buf: |pages|::PageBuffer<u8> = move lit_storage;
+        let code: i32 = blocks? load_tables_and_inspect(
+            file,
+            h1,
+            h2,
+            raw_table_bytes,
+            grp_table_bytes,
+            |pages|::as_mut_slice::<u8>(raw_buf),
+            |pages|::as_mut_slice::<u8>(grp_buf),
+            |pages|::as_mut_slice::<u8>(comp_buf),
+            |pages|::as_mut_slice::<u8>(packed_buf),
+            |pages|::as_mut_slice::<u8>(chunk_buf),
+            |pages|::as_mut_slice::<u8>(@mutable lit_buf)
+        );
+        |pages|::release_plain::<u8>(move lit_buf);
+        code
+    }
+
+    machine load_tables_and_inspect(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        raw_slice: @mutable [u8],
+        grp_slice: @mutable [u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let raw_comp_len: u64 = h2.raw_data_entries_size as u64;
+        let grp_comp_len: u64 = h2.group_entries_size as u64;
+        let fits: bool8 = (raw_table_bytes <= raw_slice.length) && (grp_table_bytes <= grp_slice.length) && (raw_comp_len <= comp_slice.length)
+            && (grp_comp_len <= comp_slice.length);
+        transition fits {
+            false -> |io|::fail_probe("nostalgia_media_disc_probe: RVZ table slices too small"),
+            true ->
+                blocks? decode_tables(
+                    file,
+                    h1,
+                    h2,
+                    raw_table_bytes,
+                    grp_table_bytes,
+                    raw_comp_len,
+                    grp_comp_len,
+                    raw_slice,
+                    grp_slice,
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice
+                )
+        }
+    }
+
+    machine decode_tables(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_table_bytes: u64,
+        grp_table_bytes: u64,
+        raw_comp_len: u64,
+        grp_comp_len: u64,
+        raw_slice: @mutable [u8],
+        grp_slice: @mutable [u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8]
+    ) -> i32
+        blocks?
+        terminates?
+        requires raw_table_bytes <= raw_slice.length
+            && grp_table_bytes <= grp_slice.length
+            && raw_comp_len <= comp_slice.length
+            && grp_comp_len <= comp_slice.length
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable zstd_state: |zstd|::ZstdDecoderState = |zstd|::create_zstd_decoder_state();
+
+        let ok_read_raw: bool8 = blocks? |io|::read_exact_at(file, comp_slice, raw_comp_len, h2.raw_data_entries_offset);
+        let raw_dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decompress_payload(
+            @comp_slice[0..raw_comp_len],
+            h2.compression,
+            raw_table_bytes,
+            @mutable raw_slice[0..raw_table_bytes],
+            lit_slice,
+            @mutable zstd_state
+        );
+        let ok_raw_dec: bool8 = match raw_dec {
+            |rvz|::RvzDecodeResult::Ok { .. } -> true,
+            _ -> false
+        };
+
+        let ok_read_grp: bool8 = blocks? |io|::read_exact_at(file, comp_slice, grp_comp_len, h2.group_entries_offset);
+        let grp_dec: |rvz|::RvzDecodeResult = |rvz|::rvz_decompress_payload(
+            @comp_slice[0..grp_comp_len],
+            h2.compression,
+            grp_table_bytes,
+            @mutable grp_slice[0..grp_table_bytes],
+            lit_slice,
+            @mutable zstd_state
+        );
+        let ok_grp_dec: bool8 = match grp_dec {
+            |rvz|::RvzDecodeResult::Ok { .. } -> true,
+            _ -> false
+        };
+
+        transition ok_read_raw && ok_raw_dec && ok_read_grp && ok_grp_dec {
+            false -> |io|::fail_probe("nostalgia_media_disc_probe: failed decompressing RVZ raw_data or group_entries table"),
+            true ->
+                blocks? read_virtual_gc_disc(
+                    file,
+                    h1,
+                    h2,
+                    @raw_slice[0..raw_table_bytes],
+                    @grp_slice[0..grp_table_bytes],
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice,
+                    @mutable zstd_state
+                )
+        }
+    }
+
+    machine read_virtual_gc_disc(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable boot_header: [u8; 1088];
+        let ok_boot: bool8 = blocks? |io|::rvz_read_virtual_range(
+            file,
+            h1,
+            h2,
+            raw_entries,
+            group_entries,
+            0u64,
+            @mutable boot_header[..],
+            comp_slice,
+            packed_slice,
+            chunk_slice,
+            lit_slice,
+            zstd_state
+        );
+        transition ok_boot {
+            false -> |io|::fail_probe("nostalgia_media_disc_probe: failed reading RVZ virtual 0x0000..0x0440 boot header"),
+            true ->
+                blocks? inspect_virtual_boot(
+                    file,
+                    h1,
+                    h2,
+                    @boot_header[..],
+                    raw_entries,
+                    group_entries,
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice,
+                    zstd_state
+                )
+        }
+    }
+
+    machine inspect_virtual_boot(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        boot_header: @[u8],
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let iso_res: |iso|::IsoHeaderParseResult = |iso|::parse_iso_header(boot_header);
+        transition iso_res {
+            |iso|::IsoHeaderParseResult::Ok { header as iso_hdr } ->
+                blocks? dispatch_rvz_system(
+                    file,
+                    h1,
+                    h2,
+                    boot_header,
+                    @iso_hdr,
+                    raw_entries,
+                    group_entries,
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice,
+                    zstd_state
+                ),
+            _ -> |io|::fail_probe("nostalgia_media_disc_probe: RVZ virtual boot header has invalid GC/Wii magic")
+        }
+    }
+
+    machine dispatch_rvz_system(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        transition iso_hdr.system == |iso|::DiscSystem::GameCube {
+            false ->
+                blocks? report_wii_rvz_boot(file, h1, h2, boot_header, raw_entries, group_entries, comp_slice, packed_slice, chunk_slice, lit_slice, zstd_state),
+            true ->
+                blocks? read_rvz_gc_payloads(
+                    file,
+                    h1,
+                    h2,
+                    boot_header,
+                    iso_hdr,
+                    raw_entries,
+                    group_entries,
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice,
+                    zstd_state
+                )
+        }
+    }
+
+    machine report_wii_rvz_boot(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        boot_header: @[u8],
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead {
+        let boot_sha: [u8; 20] = |rvz|::sha1_digest(boot_header);
+        |console|::Console::write("Wii RVZ Boot: SHA1=");
+        |io|::write_sha1_hex(@boot_sha);
+        |console|::Console::write(" | partitions=");
+        |io|::write_dec_u64(h2.number_of_partition_entries as u64);
+        |console|::Console::write(" | raw_entries=");
+        |io|::write_dec_u64(h2.number_of_raw_data_entries as u64);
+        |console|::Console::write(" | groups=");
+        |io|::write_dec_u64(h2.number_of_group_entries as u64);
+        |console|::Console::write_line("");
+
+        mutable pt_buf: [u8; 256];
+        let pt_ok: bool8 = blocks? |io|::rvz_read_virtual_range(
+            file,
+            h1,
+            h2,
+            raw_entries,
+            group_entries,
+            |nkit|::NKIT_WII_PARTITION_INFO_OFFSET,
+            @mutable pt_buf[..],
+            comp_slice,
+            packed_slice,
+            chunk_slice,
+            lit_slice,
+            zstd_state
+        );
+        match pt_ok {
+            false -> {},
+            true ->
+                match |nkit|::parse_nkit_wii_partition_table(@pt_buf[..], |nkit|::NKIT_WII_PARTITION_INFO_OFFSET) {
+                    |nkit|::NKitPartitionParseResult::Ok { table } -> |wii_io|::print_wii_partition_table(@table),
+                    _ -> {}
+                }
+        };
+        0i32
+    }
+
+    machine read_rvz_gc_payloads(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable bi2_buf: [u8; 8192];
+        mutable app_buf: [u8; 32];
+        mutable dol_hdr: [u8; 256];
+        let ok_bi2: bool8 = blocks? |io|::rvz_read_virtual_range(
+            file,
+            h1,
+            h2,
+            raw_entries,
+            group_entries,
+            |iso|::BI2_OFFSET,
+            @mutable bi2_buf[..],
+            comp_slice,
+            packed_slice,
+            chunk_slice,
+            lit_slice,
+            zstd_state
+        );
+        let ok_app: bool8 = blocks? |io|::rvz_read_virtual_range(
+            file,
+            h1,
+            h2,
+            raw_entries,
+            group_entries,
+            |iso|::APPLOADER_OFFSET,
+            @mutable app_buf[..],
+            comp_slice,
+            packed_slice,
+            chunk_slice,
+            lit_slice,
+            zstd_state
+        );
+        let ok_dol_h: bool8 = blocks? |io|::rvz_read_virtual_range(
+            file,
+            h1,
+            h2,
+            raw_entries,
+            group_entries,
+            iso_hdr.dol_offset,
+            @mutable dol_hdr[..],
+            comp_slice,
+            packed_slice,
+            chunk_slice,
+            lit_slice,
+            zstd_state
+        );
+        let dol_size: u64 = |io|::compute_dol_size_from_header(@dol_hdr[..]);
+        let sizes_ok: bool8 = ok_bi2 && ok_app && ok_dol_h && (iso_hdr.fst_size > 0u64) && (iso_hdr.fst_size <= |io|::MAX_FST_SIZE) && (dol_size >= 256u64)
+            && (dol_size <= |io|::MAX_DOL_SIZE);
+        transition sizes_ok {
+            false -> |io|::fail_probe("nostalgia_media_disc_probe: failed reading RVZ bi2/apploader/main.dol header"),
+            true ->
+                blocks? alloc_rvz_fst_dol(
+                    file,
+                    h1,
+                    h2,
+                    boot_header,
+                    iso_hdr,
+                    @bi2_buf[..],
+                    @app_buf[..],
+                    iso_hdr.fst_size,
+                    dol_size,
+                    raw_entries,
+                    group_entries,
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice,
+                    zstd_state
+                )
+        }
+    }
+
+    machine alloc_rvz_fst_dol(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_size: u64,
+        dol_size: u64,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let alloc_res: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(fst_size +% dol_size);
+        transition alloc_res {
+            |pages|::ZeroedAllocation::Failed -> |io|::fail_probe("nostalgia_media_disc_probe: failed allocating FST/DOL buffer"),
+            |pages|::ZeroedAllocation::Ready { storage } ->
+                blocks? use_rvz_fst_dol(
+                    file,
+                    h1,
+                    h2,
+                    boot_header,
+                    iso_hdr,
+                    bi2_bytes,
+                    app_bytes,
+                    fst_size,
+                    dol_size,
+                    raw_entries,
+                    group_entries,
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice,
+                    zstd_state,
+                    move storage
+                )
+        }
+    }
+
+    machine use_rvz_fst_dol(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_size: u64,
+        dol_size: u64,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable buf: |pages|::PageBuffer<u8> = move storage;
+        let code: i32 = blocks? read_and_print_rvz_fst_dol(
+            file,
+            h1,
+            h2,
+            boot_header,
+            iso_hdr,
+            bi2_bytes,
+            app_bytes,
+            fst_size,
+            dol_size,
+            raw_entries,
+            group_entries,
+            comp_slice,
+            packed_slice,
+            chunk_slice,
+            lit_slice,
+            zstd_state,
+            @mutable buf
+        );
+        |pages|::release_plain::<u8>(move buf);
+        code
+    }
+
+    machine read_and_print_rvz_fst_dol(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_size: u64,
+        dol_size: u64,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        buf: @mutable |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead {
+        let slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(buf);
+        let fits: bool8 = (fst_size <= slice.length) && (dol_size <= slice.length - fst_size);
+        transition fits {
+            false -> |io|::fail_probe("nostalgia_media_disc_probe: FST/DOL buffer too small"),
+            true ->
+                blocks? do_rvz_fst_dol(
+                    file,
+                    h1,
+                    h2,
+                    boot_header,
+                    iso_hdr,
+                    bi2_bytes,
+                    app_bytes,
+                    fst_size,
+                    dol_size,
+                    raw_entries,
+                    group_entries,
+                    comp_slice,
+                    packed_slice,
+                    chunk_slice,
+                    lit_slice,
+                    zstd_state,
+                    slice
+                )
+        }
+    }
+
+    machine do_rvz_fst_dol(
+        file: |filesystem|::File,
+        h1: @|rvz|::WiaFileHeader,
+        h2: @|rvz|::WiaDiscHeader,
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_size: u64,
+        dol_size: u64,
+        raw_entries: @[u8],
+        group_entries: @[u8],
+        comp_slice: @mutable [u8],
+        packed_slice: @mutable [u8],
+        chunk_slice: @mutable [u8],
+        lit_slice: @mutable [u8],
+        zstd_state: @mutable |zstd|::ZstdDecoderState,
+        slice: @mutable [u8]
+    ) -> i32
+        blocks?
+        terminates?
+        requires fst_size <= slice.length && dol_size <= slice.length - fst_size
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead {
+        let ok_fst: bool8 = blocks? |io|::rvz_read_virtual_range(
+            file,
+            h1,
+            h2,
+            raw_entries,
+            group_entries,
+            iso_hdr.fst_offset,
+            @mutable slice[0..fst_size],
+            comp_slice,
+            packed_slice,
+            chunk_slice,
+            lit_slice,
+            zstd_state
+        );
+        let ok_dol: bool8 = blocks? |io|::rvz_read_virtual_range(
+            file,
+            h1,
+            h2,
+            raw_entries,
+            group_entries,
+            iso_hdr.dol_offset,
+            @mutable slice[fst_size..(fst_size + dol_size)],
+            comp_slice,
+            packed_slice,
+            chunk_slice,
+            lit_slice,
+            zstd_state
+        );
+        transition ok_fst && ok_dol {
+            false -> |io|::fail_probe("nostalgia_media_disc_probe: failed reading RVZ FST or main.dol"),
+            true -> finish_rvz_print(boot_header, iso_hdr, bi2_bytes, app_bytes, @slice[0..fst_size], @slice[fst_size..(fst_size + dol_size)])
+        }
+    }
+
+    machine finish_rvz_print(
+        boot_header: @[u8],
+        iso_hdr: @|iso|::IsoDiscHeader,
+        bi2_bytes: @[u8],
+        app_bytes: @[u8],
+        fst_bytes: @[u8],
+        dol_bytes: @[u8]
+    ) -> i32
+        reaches |proc_auth|::StandardOutput {
+        |io|::print_gc_sections_summary(boot_header, iso_hdr, bi2_bytes, app_bytes, fst_bytes, dol_bytes);
+        0i32
+    }
+}
+
+machine run_probe(
+    disc_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation {
+    let valid_path: bool8 = |byte_obs|::no_nul(disc_path);
+    transition valid_path {
+        false -> |io|::fail_probe("nostalgia_media_disc_probe: path contains NUL byte"),
+        true -> blocks? open_file(disc_path)
+    }
+
+    machine open_file(
+        disc_path: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        requires |byte_obs|::no_nul(disc_path)
+        reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation {
+        let options: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
+            read: true,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false
+        };
+        let open_res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(disc_path as + |fs_paths|::Path, options);
+        transition open_res {
+            |filesystem|::OpenResult::Error { .. } -> |io|::fail_probe("nostalgia_media_disc_probe: failed to open file"),
+            |filesystem|::OpenResult::Ok { file } -> blocks? inspect_and_close(file, disc_path)
+        }
+    }
+
+    machine inspect_and_close(
+        file: |filesystem|::File,
+        disc_path: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let code: i32 = blocks? inspect_open(file, disc_path);
+        _ = blocks? |filesystem|::Filesystem::close(file);
+        code
+    }
+
+    machine inspect_open(
+        file: |filesystem|::File,
+        disc_path: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        mutable head_bytes: [u8; 1088];
+        let ok_read: bool8 = blocks? |io|::read_exact_at(file, @mutable head_bytes[..], |iso|::DISC_HEADER_SIZE, 0u64);
+        transition ok_read {
+            false -> |io|::fail_probe("nostalgia_media_disc_probe: failed reading initial 0x440 bytes"),
+            true -> blocks? dispatch_container(file, disc_path, @head_bytes[..])
+        }
+    }
+
+    machine dispatch_container(
+        file: |filesystem|::File,
+        disc_path: @[u8],
+        head_bytes: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        let inspect_res: |disc|::DiscInspectResult = |disc|::inspect_disc_header(head_bytes, 0u64);
+        let status: i32 = match inspect_res {
+            |disc|::DiscInspectResult::Ok { info } -> blocks? print_and_probe(file, disc_path, head_bytes, @info),
+            _ -> {
+                let inspected: |xbox_probe|::Inspection = blocks? |xbox_probe|::examine(file);
+                |xbox_probe|::report(inspected);
+                match |xbox_probe|::succeeded(inspected) {
+                    true -> 0i32,
+                    false -> 1i32
+                }
+            }
+        };
+        status
+    }
+
+    machine print_and_probe(
+        file: |filesystem|::File,
+        disc_path: @[u8],
+        head_bytes: @[u8],
+        info: @|disc|::DiscHeaderInfo
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead {
+        |io|::print_common_info(disc_path, info);
+        transition info.format {
+            |disc|::DiscFormat::RawGameCube -> blocks? |io|::probe_raw_iso(file, head_bytes),
+            |disc|::DiscFormat::RawWii -> blocks? |wii_io|::probe_raw_wii_or_nkit(file, head_bytes),
+            |disc|::DiscFormat::Wbfs -> blocks? probe_wbfs_with_partitions(file, head_bytes),
+            |disc|::DiscFormat::Wia -> blocks? probe_rvz(file, head_bytes),
+            |disc|::DiscFormat::Rvz -> blocks? probe_rvz(file, head_bytes),
+            _ -> |io|::fail_probe("nostalgia_media_disc_probe: unsupported disc format")
+        }
+    }
+
+    machine probe_wbfs_with_partitions(
+        file: |filesystem|::File,
+        head_bytes: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead {
+        let code: i32 = blocks? |io|::probe_wbfs(file, head_bytes);
+        transition code == 0i32 {
+            false -> code,
+            true -> blocks? inspect_wbfs_parts(file, head_bytes)
+        }
+
+        machine inspect_wbfs_parts(
+            file: |filesystem|::File,
+            head_bytes: @[u8]
+        ) -> i32
+            blocks?
+            terminates?
+            reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead {
+            match |wbfs|::parse_wbfs_header(head_bytes) {
+                |wbfs|::WbfsHeaderParseResult::Ok { header } -> {
+                    let layout: |wbfs|::WbfsDiscLayout = |wbfs|::wbfs_disc_layout(@header, header.first_active_slot);
+                    mutable wlba_buf: [u8; 16384];
+                    let wlba_len: u64 = match layout.wlba_table_byte_size <= 16384u64 {
+                        true -> layout.wlba_table_byte_size,
+                        false -> 16384u64
+                    };
+                    let ok: bool8 = blocks? |io|::read_exact_at(file, @mutable wlba_buf[..], wlba_len, layout.wlba_table_file_offset);
+                    match ok {
+                        true -> blocks? |wii_io|::probe_wbfs_wii_partitions(file, @header, @wlba_buf[0..wlba_len]),
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+            0i32
+        }
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation {
+    mutable path_buf: [u8; 1024];
+    let arg1: |args_svc|::ArgumentRead = |args_svc|::ProcessArgumentReader::read_argument(1u64, @mutable path_buf[..]);
+    transition arg1 {
+        |args_svc|::ArgumentRead::Ok { length } -> blocks? run_with_arg(@path_buf[..], length),
+        _ -> usage()
+    }
+
+    machine usage()
+        reaches |proc_auth|::StandardError + |proc_exit|::ProcessExit {
+        |stderr|::ErrorConsole::write_line("usage: nostalgia_media_disc_probe <disc_image_path>");
+        |proc_exit|::ProcessExit::exit_process(2i32);
+    }
+
+    machine run_with_arg(
+        path_buf: @[u8],
+        raw_len: u64
+    )
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemMetadataQuery + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation {
+        let safe_len: u64 = match raw_len <= path_buf.length {
+            true -> raw_len,
+            false -> path_buf.length
+        };
+        let code: i32 = blocks? run_probe(@path_buf[0..safe_len]);
+        |proc_exit|::ProcessExit::exit_process(code);
+    }
+}

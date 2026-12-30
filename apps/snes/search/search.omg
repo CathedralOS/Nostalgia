@@ -1,0 +1,285 @@
+// main.omg publishes a single immutable checkpoint through the shared branch
+// queue. Workers own their scratch console and return one result per ticket.
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use {nostalgia_host_threading}/branch_queue.omg as queue;
+use {nostalgia_host_threading}/worker_pool.omg;
+use {nostalgia_snes_boards}/branch.omg;
+use {nostalgia_snes_boards}/instance.omg;
+use {nostalgia_snes_lab}/rollback.omg;
+use {nostalgia_snes_lab}/audio.omg as pcm;
+use {nostalgia_snes_core}/console.omg as snes;
+use {nostalgia_snes_core}/cartridge/multicart/driver.omg as multi;
+use {nostalgia_snes}/state/savestate.omg as snapshot;
+
+use {silicon_wdc65816}/tier1/lifter.omg;
+use {silicon_wdc65816}/tier2/profile.omg;
+use {nostalgia_host_tier2}/small_pack.omg as pack_host;
+use tier2.omg;
+use {nostalgia_snes_core}/bus/tier1.omg as lifted_bus;
+
+public data Root {
+    table: |profile|::Table;
+    image: u64;
+    compile_ticks: u64;
+    pack_hit: bool8;
+    tier1: bool8;
+    mark: |branch|::Mark;
+    frames: u64;
+    address: u64;
+    full: bool8;
+    verify: bool8;
+    probe: bool8;
+}
+
+public data Result [copy] {
+    native_ops: u64;
+    native_calls: u64;
+    native_links: u64;
+    lifted: u64;
+    misses: u64;
+    completed: bool8;
+    score: u64;
+    cycles: u64;
+    polls: u64;
+    samples: u64;
+    state: u64;
+    pcm: u64;
+}
+
+// Each adjacent pair differs only by B. The odd multiplier permutes the
+// remaining eleven bits, starting with Y+Right and B+Y+Right (island.sgc).
+public machine buttons(
+    ticket: u64
+) -> u64 {
+    let other: u64 = (((ticket >> 1u64) *% 1327u64) & 2047u64) << 4u64;
+    0x4100u64 ^ other ^ ((ticket & 1u64) << 15u64)
+}
+
+public machine restore<'rom>(
+    root: @Root,
+    slot: @mutable |instance|::Console<'rom>
+) -> bool8 {
+    transition {
+        !slot.ready || !root.mark.point.valid || root.mark.image != slot.image_id -> false,
+        root.full -> {
+            |branch|::load(@root.mark, slot);
+            true
+        },
+        _ -> {
+            slot.sound = root.mark.sound;
+            |rollback|::rewind(@root.mark.point, @mutable slot.cpu, @mutable slot.board, @mutable slot.cursor)
+        }
+    }
+}
+
+// The warm-up tape ends at the root. Hold one pad word for the entire
+// branch without advancing the cursor or consuming a later power marker.
+machine advance<'rom, Context, const Engine: |lifter|::Specialize<Context, [u8; 131072]>>(
+    context: @mutable Context,
+    slot: @mutable |instance|::Console<'rom>,
+    cache: @mutable |lifter|::Cache,
+    tier1: bool8,
+    pad: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none {
+    transition remaining == 0u64 {
+        true -> true,
+        false -> {
+            let before: u64 = slot.board.s.frames;
+            match tier1 {
+                true -> |snes|::frame_tier1_with::<Context,
+                Engine>(context, @mutable slot.cpu, @mutable slot.board, cache, pad, 0u64), false ->
+                    |snes|::frame(@mutable slot.cpu, @mutable slot.board, pad, 0u64)
+            };
+            |pcm|::observe(@mutable slot.sound, @slot.board.s.audio.ram.dsp.dac);
+            transition slot.cpu.stopped || slot.sound.lost || |multi|::missing(@slot.board) || slot.board.s.frames != before +% 1u64 {
+                true -> false,
+                false -> advance::<Context,
+                Engine>(context, slot, cache, tier1, pad, remaining - 1u64)
+            }
+        }
+    }
+}
+
+public Candidate<'rom> satisfies |queue|::Evaluator<Root, |instance|::Scratch<'rom>, Result> {
+    machine run(
+        root: @Root,
+        scratch: @mutable |instance|::Scratch<'rom>,
+        ticket: u64,
+        result: @mutable Result
+    )
+        terminates?
+        reaches |unsafe|::RawMemoryRead {
+        $result = Result { .. };
+        let ready: bool8 = restore(root, @mutable scratch.slot);
+        let address: u64 = root.address;
+        match ready && address < 131072u64 {
+            true -> {
+                // A probe must never make an unexecuted ticket look complete.
+                // Verification runs its serial pass with the original decoder.
+                let direct: bool8 = scratch.slot.board.direct_map;
+                scratch.slot.board.direct_map = direct && !(root.verify && root.full);
+                let before: u64 = scratch.cache.retired;
+                let misses: u64 = scratch.cache.misses;
+                mutable unused: u64;
+                result.completed = match {
+                    root.probe -> false,
+                    root.image != 0u64 && !root.full -> {
+                        mutable active: |tier2|::Active = |tier2|::Active {
+                            table: root.table,
+                            entry: |pack_host|::resolve(root.image),
+                            ..
+                        };
+                        let ok: bool8 = advance::<|tier2|::Active, |tier2|::Native>(
+                            @mutable active,
+                            @mutable scratch.slot,
+                            @mutable scratch.cache,
+                            true,
+                            buttons(ticket),
+                            root.frames
+                        );
+                        result.native_ops = active.stats.retired;
+                        result.native_calls = active.stats.calls;
+                        result.native_links = active.stats.links;
+                        ok
+                    },
+                    _ -> advance::<u64,
+                    |lifted_bus|::Plain>(@mutable unused, @mutable scratch.slot, @mutable scratch.cache, root.tier1 && !root.full, buttons(ticket), root.frames)
+                };
+                result.lifted = scratch.cache.retired -% before -% result.native_ops;
+                result.misses = scratch.cache.misses -% misses;
+                scratch.slot.board.direct_map = direct;
+                collect(root, @scratch.slot, result, address);
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine collect<'rom>(
+    root: @Root,
+    slot: @|instance|::Console<'rom>,
+    result: @mutable Result,
+    address: u64
+)
+    requires address < 131072u64
+    reaches none {
+    result.score = slot.board.s.wram[address] as u64;
+    result.cycles = slot.board.s.clock;
+    result.polls = slot.board.s.joy.polls;
+    result.samples = slot.sound.position;
+    result.pcm = slot.sound.hash;
+    match root.verify && !root.probe {
+        true -> {
+            let metadata: |snapshot|::SavestateMetadata = |snapshot|::SavestateMetadata {
+                cartridge_loaded: true,
+                master_cycles_executed: result.cycles,
+                fields_completed: slot.board.s.frames,
+                ..
+            };
+            result.state = |snapshot|::compute_state_hash(@metadata, @slot.cpu, @slot.board.s);
+        },
+        false -> {}
+    };
+}
+
+public Dispatch satisfies |worker_pool|::WorkerDispatch {
+    machine execute_item(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        item_index: u64,
+        base_address: u64,
+        item_stride: u64,
+        work_arg: u64
+    )
+        terminates?
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite {
+        evaluate(pool, worker_id, item_index, base_address, item_stride, work_arg);
+    }
+
+    machine evaluate<'rom>(
+        pool: @'rom |pool_state|::WorkerPoolState,
+        worker_id: u64,
+        item_index: u64,
+        base_address: u64,
+        item_stride: u64,
+        work_arg: u64
+    )
+        terminates?
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite {
+        |queue|::evaluate::<Root, |instance|::Scratch<'rom>, Result, Candidate::<'rom>>(worker_id, item_index, base_address, item_stride, work_arg);
+    }
+}
+
+public data Summary [copy] {
+    native_ops: u64;
+    native_calls: u64;
+    native_links: u64;
+    lifted: u64;
+    misses: u64;
+    best: u64;
+    lowest: u64;
+    score: u64;
+    completed: u64;
+    mismatches: u64;
+    digest: u64;
+}
+
+machine equal(
+    actual: Result,
+    expected: Result
+) -> bool8 {
+    actual.completed == expected.completed && actual.score == expected.score && actual.cycles == expected.cycles && actual.polls == expected.polls
+        && actual.samples == expected.samples && actual.state == expected.state && actual.pcm == expected.pcm
+}
+
+// Strict greater-than keeps ties independent of thread scheduling.
+public machine summarize(
+    results: @[Result],
+    reference: @[Result],
+    index: u64,
+    summary: @mutable Summary
+)
+    terminates? {
+    transition index < results.length {
+        true -> {
+            let actual: Result = results[index];
+            match actual.completed {
+                true -> {
+                    match summary.completed == 0u64 || actual.score < summary.lowest {
+                        true -> {
+                            summary.lowest = actual.score;
+                        },
+                        false -> {}
+                    };
+                    match summary.completed == 0u64 || actual.score > summary.score {
+                        true -> {
+                            summary.best = index;
+                            summary.score = actual.score;
+                        },
+                        false -> {}
+                    };
+                    summary.native_ops = summary.native_ops +% actual.native_ops;
+                    summary.native_calls = summary.native_calls +% actual.native_calls;
+                    summary.native_links = summary.native_links +% actual.native_links;
+                    summary.lifted = summary.lifted +% actual.lifted;
+                    summary.misses = summary.misses +% actual.misses;
+                    summary.completed = summary.completed +% 1u64;
+                },
+                false -> {}
+            };
+            match reference.length > 0u64 && (index >= reference.length || !equal(actual, reference[index])) {
+                true -> {
+                    summary.mismatches = summary.mismatches +% 1u64;
+                },
+                false -> {}
+            };
+            summary.digest = (summary.digest ^ actual.score ^ (actual.cycles <<% 8u64) ^ actual.pcm ^ actual.polls ^ actual.samples) *% 1099511628211u64;
+            summarize(results, reference, index + 1u64, summary)
+        },
+        false -> {}
+    }
+}
