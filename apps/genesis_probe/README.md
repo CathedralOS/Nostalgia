@@ -248,6 +248,8 @@ Use a 12,000-byte tape and an explicit instruction budget.
 build/genesis/omega-program --frame 6000 game.zip build/late.ppm 96000000 --tape build/long.pad
 ~~~
 
+These are historical results. See the [FIFO timing retest](compatibility.md#cpu-write-queue)
+for the latest 6000-field pictures and input comparisons.
 These checks sample the target field only. Ristar's untouched intro at
 field 600 also renders directly in shadow/highlight mode at 320 × 224.
 The earlier run with an idle Z80 reached the cave at 4,750 points in

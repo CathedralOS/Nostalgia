@@ -1607,11 +1607,12 @@ directions, and B added visible shots. At 2100 the released run had
 captures had FM activity and zero unmapped Z80 accesses. No DAC
 or PSG output was detected. Later levels and audio fidelity are open.
 
-NTSC still fails. The old stop at 3,356,769 instructions moved to
+At this stage NTSC still failed. The old stop at 3,356,769 instructions moved to
 3,357,177. A fresh vertical request arrives during the palette setup
 routine at `$2765C` before the new pointer write at `$2B7B8`. Check
 elapsed time during the earlier VRAM clear, including data port
 waits. Starting the pulses at 90 also stopped on the null handler.
+See the [later FIFO retest](#cpu-write-queue).
 
 ### Sesame Street Counting Cafe
 
@@ -1648,6 +1649,84 @@ The match was paused at 3300. Replace all buttons with Start from
 3320 through 3325 and then resume the pattern. At 3900 the fighters
 were in contact. Using only the Start inputs after 1800 left the
 fighters apart. Both runs had FM, DAC and PSG activity.
+
+## CPU write queue
+
+The [VDP FIFO](../../consoles/genesis/core/video/VDP.md#cpu-write-queue)
+changed 827 short scan reports (799 distinct payloads). All 1703 files
+retained their outcomes. The same 1694 files met the instruction limit
+and the nine early stops matched exactly. The longer replay sweep is
+still in progress. Timing changes can affect files even when the first
+million instructions match.
+
+### Fatal Rewind on NTSC
+
+Use the export board, a 288 million instruction ceiling and the same
+[Start pulses and movement](#enabling-pending-video-interrupts) as above.
+The VRAM clear at `$275D4` now takes 11,090,919 master clocks to reach
+`$275EE`. The game installs `$28C04` at `$FFE03E` on line 257. The
+following level 6 handler reads that pointer on line 224 of the next
+field. Both NTSC tapes now reach play.
+
+* At 1450 compare Left, released, Right and Right plus B from 1350.
+  The scenery moves in opposite directions and adding B shows shots.
+* At 2100 the released run had 8390 points, Right alone 8380 and
+  Right plus B 9000. At 3600 Right alone showed Game Over with 11140
+  points. The movement run had returned to the opening text.
+* Both 1800-field PAL pictures still matched. All 11 NTSC and five
+  PAL captures had FM activity and zero unmapped Z80 accesses. Later
+  levels and sound fidelity remain unverified.
+
+### Longer input comparisons
+
+Repeat the [6000-field tapes](README.md#longer-gameplay-checks). Fork
+each at 5401 with both controllers released. All four movement runs
+still had FM, DAC and PSG activity and zero unmapped Z80 transfers.
+Audio counters changed on all four.
+
+| Game | Continued input | Released from 5401 |
+| --- | --- | --- |
+| Sonic | Green Hill loop, 25 rings instead of 24 | Standing further left with 25 rings |
+| Ristar | Holding the ledge | Still at the ledge |
+| Shinobi III | Cave, 4900 points instead of forest, 4500 | Forest, 4700 points |
+| Gunstar Heroes | Previous picture matched, 73 vitality | Near the edge, 68 vitality |
+
+Ristar also stayed at the ledge with Left alone. Holding Left and
+pulsing C when `field % 60 < 20` from 5401 returned the player to
+the left edge. At 1800 compare the original movement tape, switching
+to Left at 1600 and releasing after the Start pulses. The player was
+at the wall, at the left edge and near the starting flowers respectively.
+
+At 1800, two-thread and serial results agreed for Fatal Rewind, Double
+Clutch, Soldiers of Fortune, Counting Cafe, Beast Ball, Ya Se Chuan
+Shuo and the WWF arcade beta. Comparing the movement tape to the
+previous build, Beast Ball still showed play at a different position
+and Ya Se still showed the scrolling introduction. Counting Cafe,
+the WWF beta, Double Clutch and Soldiers of Fortune kept their pictures.
+
+### Single-color follow-up
+
+Double Clutch showed one color at 1800 with movement on both builds.
+At 2700 and 3600 a car was on the track. Releasing after Start
+kept the driver selection screen at 2700. Soldiers of Fortune showed
+different mercenary selections with and without movement, with no
+confirmed mission start.
+
+Of 15 files with a single-color capture at 1800 on an earlier build,
+eight had multicolor pictures on the affected tapes at 2700. Along
+with Double Clutch these were both Addams Family revisions, B.O.B.,
+Beauty and the Beast – Roar of the Beast, Blades of Vengeance, The
+Death and Return of Superman and ESWAT Rev A. At 2700 movement took
+both Addams Family players from the doorway to the right and changed
+cash from zero to 700. B.O.B., Blades of Vengeance and Superman
+showed play while their released controls showed introductions.
+
+Dune showed black at 2700 with movement on both builds. At 4200 the
+cursor, credits and map appeared over a mostly black area. Check
+terrain rendering. The Demolition Man beta stayed solid red and silent
+at 4200 despite a matching header checksum. Sonic Jam 6 and the four
+Sonic Classic Collection images remained single-color and silent on
+both 2700-field tapes. These observations need further investigation.
 
 ## Remaining groups
 

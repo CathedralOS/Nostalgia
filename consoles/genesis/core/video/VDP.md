@@ -27,7 +27,35 @@ console. Register 15 sets the byte increment for each accepted data word.
 In normal addressing odd VRAM writes swap bytes. VRAM reads align down. CRAM and VSRAM retain
 only their color and scroll bits. The next slot in a four-word history of
 raw data writes supplies the remaining readback bits. Copying a console
-includes that history, the pending word, the registers and the beam phase.
+includes that history, the pending word, the registers, the beam phase
+and the remaining time for each of the four CPU writes.
+
+## CPU write queue
+
+The [FIFO](fifo.omg) holds four words. An accepted MC68000 data write
+reserves its slots after the preceding word. The fifth write waits until
+the oldest word finishes. Round that wait up to CPU clocks and include it
+in later operands of the same instruction. Both execution paths in
+[console.omg](../../console.omg) charge the wait once, advancing sound,
+the beam and interrupt latches with the retired instruction.
+
+During active display the H32 and H40 schedules offer 16 and 18 slots
+per line. Ordinary Mode 5 VRAM takes two byte slots per word. Extended
+VRAM, CRAM and VSRAM take one. During blanking use 167 or 205 slots
+per line, evenly spaced. See the
+[Sega software manual](https://nemesis.hacking-cult.org/MegaDrive/Documentation/GenesisSoftwareManual.pdf#page=31),
+[active slot times](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L167-L182)
+and [VRAM byte writes](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/fifo.cpp#L20-L38).
+
+Status bit 8 means full and bit 9 means empty. The read samples the
+deadlines at the operand offset without consuming a slot. Control
+writes, rejected transfers and direct device setup bypass this queue.
+External DMA already has a [bus schedule](#memory-dma). Raw data history
+and memory contents still update at acceptance. Individual byte visibility,
+precise blanking slots, read contention and rescheduling outstanding
+slots after a display mode change remain approximate or unmodeled.
+The [tests](../../tests/fifo.omg) cover status, mixed targets, blanking,
+two waits in a long write and copying a full queue.
 
 ## Extended VRAM addressing
 
@@ -119,9 +147,9 @@ analog display roll or mid-line border tricks.
 
 The board samples the beam at instruction boundaries. Interrupt entry and
 external DMA advance the beam and PSG during CPU waits. CPU reset preserves
-VDP state and advances the beam by the reset cycles. Ordinary data transfers
-commit immediately, so FIFO empty stays set. FIFO stalls, live sprite flags
-and open bus on the upper status bits remain unmodeled.
+VDP state and advances the beam by the reset cycles. See the
+[CPU write queue](#cpu-write-queue) for data port waits. Live sprite
+flags and open bus on the upper status bits remain unmodeled.
 
 Unsupported accesses surface as bus faults for the caller to diagnose.
 Examples include instruction fetches, double-density interlace,
@@ -219,7 +247,7 @@ internal address calculation delays, bus waits and subcycle pin timing.
 The offset starts at zero for each instruction in a raster slice.
 Reading status still cancels a pending command. The preview leaves the
 beam, request latch and device clocks alone until retirement. Other
-status bits retain instruction-start timing. Direct device reads and
+status bits except the FIFO flags retain instruction-start timing. Direct device reads and
 DMA use zero offset.
 
 When a CPU control port write raises the interrupt level by enabling
