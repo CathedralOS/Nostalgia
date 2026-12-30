@@ -1,0 +1,451 @@
+// Shared Pure-Omega Apple Metal + GUI2 Dual-Kawase desktop presentation host.
+// Coordinates Metal device/surface/offscreen lifecycle, 4x MSAA 3D mesh backdrop
+// rendering, 2D software backdrop upload, Dual-Kawase frosted-glass blur passes,
+// GUI2 instanced overlay presentation, and CPU software fallback presentation.
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/memory/unsafe.omg;
+use {window}/window.omg;
+use {gpu}/gpu.omg as gpu_types;
+use {gpu}/presentation.omg as gpu_pres;
+use {gpu}/recording.omg as gpu_rec;
+use {gpu}/resources.omg as gpu_res;
+use {gpu}/submission.omg as gpu_sub;
+use {fabrica_rendering}/mesh_packet.omg;
+use {fabrica_rendering_gpu}/mesh_pass.omg;
+use {gui_scene}/atlas.omg as ui_atlas;
+use {gui_scene}/display_list.omg as ui_list;
+use {gui_backend_gpu}/surface_pass.omg as ui_gpu;
+use {nostalgia_studio_shell}/types.omg as shell_types;
+
+public const DEFAULT_START_WIDTH: u32 = 1120u32;
+public const DEFAULT_START_HEIGHT: u32 = 700u32;
+public const DEFAULT_MAX_WIDTH: u32 = 1920u32;
+public const DEFAULT_MAX_HEIGHT: u32 = 1200u32;
+public const DEFAULT_MAX_RGBA_BYTES: u64 = 9216000u64;
+public const DEFAULT_MAX_RGB_WORDS: u64 = 2304000u64;
+
+public data WindowPumpStatus [copy] {
+    case More;
+    case Wait;
+    case Closed;
+    case Failed;
+}
+
+public data MetalHostState {
+    device: |gpu_types|::Device;
+    surface: |gpu_types|::Surface;
+    ui_renderer: |ui_gpu|::MetalSurfaceRenderer;
+    scene_color: |gpu_types|::Texture;
+    bg_2d: |gpu_types|::Texture;
+    scene_width: u32;
+    scene_height: u32;
+    bg_2d_width: u32;
+    bg_2d_height: u32;
+    surface_width: u32;
+    surface_height: u32;
+    uploaded_mesh_generation: u32;
+    uploaded_pcb_generation: u32;
+    active: bool8;
+}
+
+public machine clamp_window_dimension(
+    client_size: u32,
+    default_size: u32,
+    max_size: u32
+) -> u32
+    reaches none
+{
+    transition {
+        client_size == 0u32 -> default_size,
+        client_size < max_size -> client_size,
+        _ -> max_size
+    }
+}
+
+public machine has_blocking_overlay(
+    shell: @|shell_types|::StudioState,
+    include_fullscreen_lcd: bool8
+) -> bool8
+    reaches none
+{
+    shell.modal.open || shell.shell_picker.open || shell.display_picker.open || shell.search_field.focused || shell.input_hud_open || shell.rebind.listening
+        || (include_fullscreen_lcd && shell.fullscreen_lcd)
+}
+
+public machine ensure_scene_color(
+    metal: @mutable MetalHostState,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ready: bool8 = match metal.scene_width == width && metal.scene_height == height && metal.scene_width > 0u32 {
+        true -> true,
+        false -> {
+            _ = |gpu_res|::destroy_texture(@mutable metal.scene_color);
+            let created: bool8 = |gpu_res|::create_texture(@metal.device, @mutable metal.scene_color, width, height, true);
+            match created {
+                true -> {
+                    metal.scene_width = width;
+                    metal.scene_height = height;
+                },
+                false -> {
+                    metal.scene_width = 0u32;
+                    metal.scene_height = 0u32;
+                }
+            };
+            created
+        }
+    };
+    ready
+}
+
+public machine upload_bg_2d(
+    metal: @mutable MetalHostState,
+    rgba_pixels: @[u8],
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let expected_bytes: u64 = (width as u64) *| (height as u64) *| 4u64;
+    let uploaded: bool8 = match {
+        width == 0u32 || height == 0u32 || rgba_pixels.length != expected_bytes -> false,
+        metal.bg_2d_width == width && metal.bg_2d_height == height -> |gpu_res|::update_texture(@mutable metal.bg_2d, rgba_pixels),
+        _ -> {
+            _ = |gpu_res|::destroy_texture(@mutable metal.bg_2d);
+            let created: bool8 = |gpu_res|::sampled_texture(@metal.device, @mutable metal.bg_2d, width, height, rgba_pixels);
+            match created {
+                true -> {
+                    metal.bg_2d_width = width;
+                    metal.bg_2d_height = height;
+                },
+                false -> {
+                    metal.bg_2d_width = 0u32;
+                    metal.bg_2d_height = 0u32;
+                }
+            };
+            created
+        }
+    };
+    uploaded
+}
+
+machine reset_metal_host_counters(
+    metal: @mutable MetalHostState
+)
+    reaches none
+{
+    metal.active = false;
+    metal.surface_width = 0u32;
+    metal.surface_height = 0u32;
+    metal.scene_width = 0u32;
+    metal.scene_height = 0u32;
+    metal.bg_2d_width = 0u32;
+    metal.bg_2d_height = 0u32;
+    metal.uploaded_mesh_generation = 0u32;
+    metal.uploaded_pcb_generation = 0u32;
+}
+
+public machine init_metal_host(
+    win: @|window|::Window,
+    metal: @mutable MetalHostState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    reset_metal_host_counters(metal);
+    let can_mac: bool8 = win.backend == 4u32 && win.mac.view != 0u64 && width > 0u32 && height > 0u32;
+    let opened: bool8 = match can_mac {
+        false -> false,
+        true -> {
+            let device_ok: bool8 = |gpu_res|::open(@mutable metal.device);
+            let surface_ok: bool8 = device_ok && |gpu_pres|::attach(@metal.device, @mutable metal.surface, win.mac.view, width, height);
+            let pass_ok: bool8 = surface_ok && |mesh_pass|::open(renderer, @metal.device) && |mesh_pass|::ensure_msaa_targets(
+                renderer,
+                @metal.device,
+                width,
+                height
+            ) && |ui_gpu|::open(@mutable metal.ui_renderer, @metal.device) && ensure_scene_color(metal, width, height);
+            match pass_ok {
+                true -> {
+                    metal.active = true;
+                    metal.surface_width = width;
+                    metal.surface_height = height;
+                },
+                false -> close_metal_host(metal, renderer)
+            };
+            pass_ok
+        }
+    };
+    opened
+}
+
+public machine init_offscreen_metal_host(
+    metal: @mutable MetalHostState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer,
+    output_texture: @mutable |gpu_types|::Texture,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    reset_metal_host_counters(metal);
+    let opened: bool8 = width > 0u32 && height > 0u32 && |gpu_res|::open(@mutable metal.device) && |mesh_pass|::open(renderer, @metal.device)
+        && |mesh_pass|::ensure_msaa_targets(renderer, @metal.device, width, height) && |ui_gpu|::open(@mutable metal.ui_renderer, @metal.device)
+        && ensure_scene_color(metal, width, height) && |gpu_res|::create_texture(@metal.device, output_texture, width, height, true);
+    match opened {
+        true -> {
+            metal.active = true;
+            metal.surface_width = width;
+            metal.surface_height = height;
+        },
+        false -> {
+            _ = |gpu_res|::destroy_texture(output_texture);
+            close_metal_host(metal, renderer);
+        }
+    };
+    opened
+}
+
+public machine close_metal_host(
+    metal: @mutable MetalHostState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer
+)
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    |ui_gpu|::close(@mutable metal.ui_renderer);
+    _ = |gpu_res|::destroy_texture(@mutable metal.scene_color);
+    _ = |gpu_res|::destroy_texture(@mutable metal.bg_2d);
+    |mesh_pass|::close(renderer);
+    |gpu_pres|::detach(@mutable metal.surface);
+    |gpu_res|::close(@mutable metal.device);
+    reset_metal_host_counters(metal);
+}
+
+public machine resize_metal_surface(
+    win: @|window|::Window,
+    metal: @mutable MetalHostState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    let resized: bool8 = match metal.surface_width == width && metal.surface_height == height {
+        true -> |mesh_pass|::ensure_msaa_targets(renderer, @metal.device, width, height),
+        false -> {
+            |gpu_pres|::detach(@mutable metal.surface);
+            let reattached: bool8 = |gpu_pres|::attach(@metal.device, @mutable metal.surface, win.mac.view, width, height) && |mesh_pass|::ensure_msaa_targets(
+                renderer,
+                @metal.device,
+                width,
+                height
+            );
+            match reattached {
+                true -> {
+                    metal.surface_width = width;
+                    metal.surface_height = height;
+                },
+                false -> {
+                    metal.active = false;
+                }
+            };
+            reattached
+        }
+    };
+    resized
+}
+
+public machine render_metal_3d_backdrop(
+    metal: @mutable MetalHostState,
+    renderer: @mutable |mesh_pass|::MetalMeshRenderer,
+    mesh_verts: @[|mesh_packet|::MeshVertex],
+    vertex_count: u32,
+    opaque_indices: @[u32],
+    opaque_index_count: u32,
+    xray_indices: @[u32],
+    xray_index_count: u32,
+    trans_indices: @[u32],
+    trans_index_count: u32,
+    mesh_generation: u32,
+    pcb_rgba: @[u8],
+    pcb_width: u32,
+    pcb_height: u32,
+    pcb_generation: u32,
+    lcd_bgr555: @[u16],
+    lcd_width: u32,
+    lcd_height: u32,
+    mesh_uniforms: @|mesh_packet|::MeshUniforms,
+    part_matrices: @[|mesh_packet|::PartMatrix],
+    scratch_words: @mutable [u32],
+    lcd_rgba: @mutable [u8],
+    width: u32,
+    height: u32,
+    has_glass: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let mesh_ok: bool8 = match metal.uploaded_mesh_generation == mesh_generation && renderer.mesh_ready {
+        true -> true,
+        false -> {
+            let uploaded: bool8 = |mesh_pass|::upload_mesh(
+                renderer,
+                @metal.device,
+                mesh_verts,
+                vertex_count,
+                opaque_indices,
+                opaque_index_count,
+                xray_indices,
+                xray_index_count,
+                trans_indices,
+                trans_index_count,
+                scratch_words
+            );
+            match uploaded {
+                true -> {
+                    metal.uploaded_mesh_generation = mesh_generation;
+                },
+                false -> {}
+            };
+            uploaded
+        }
+    };
+    let pcb_ok: bool8 = mesh_ok && match metal.uploaded_pcb_generation == pcb_generation && renderer.pcb_width == pcb_width {
+        true -> true,
+        false -> {
+            let uploaded_pcb: bool8 = |mesh_pass|::update_pcb_rgba(renderer, @metal.device, pcb_rgba, pcb_width, pcb_height);
+            match uploaded_pcb {
+                true -> {
+                    metal.uploaded_pcb_generation = pcb_generation;
+                },
+                false -> {}
+            };
+            uploaded_pcb
+        }
+    };
+    let lcd_ok: bool8 = pcb_ok && |mesh_pass|::update_lcd_bgr555(renderer, @metal.device, lcd_bgr555, lcd_width, lcd_height, lcd_rgba);
+    let shadow_ok: bool8 = lcd_ok && |mesh_pass|::render_shadow_pass(renderer, @metal.device, mesh_uniforms, part_matrices);
+    let target_ok: bool8 = shadow_ok && ensure_scene_color(metal, width, height);
+    mutable scene_pass: |gpu_rec|::Pass;
+    let began: bool8 = target_ok && |gpu_rec|::begin_with_msaa_depth(
+        @metal.device,
+        @mutable scene_pass,
+        @mutable metal.scene_color,
+        @renderer.msaa_color,
+        @renderer.msaa_depth,
+        true,
+        true
+    );
+    let drawn: bool8 = began && |mesh_pass|::record(renderer, @metal.device, @mutable scene_pass, mesh_uniforms, @lcd_rgba[..0], width, height);
+    let done_3d: bool8 = match {
+        drawn -> |gpu_sub|::complete(@mutable scene_pass, @mutable metal.scene_color),
+        began -> {
+            _ = |gpu_sub|::cancel(@mutable scene_pass, @mutable metal.scene_color);
+            false
+        },
+        _ -> false
+    };
+    done_3d && match has_glass {
+        true -> |ui_gpu|::run_blur_passes(@mutable metal.ui_renderer, @metal.device, @metal.scene_color, width, height),
+        false -> true
+    }
+}
+
+public machine render_metal_2d_backdrop(
+    metal: @mutable MetalHostState,
+    rgba_pixels: @[u8],
+    width: u32,
+    height: u32,
+    has_glass: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let uploaded: bool8 = upload_bg_2d(metal, rgba_pixels, width, height);
+    uploaded && match has_glass {
+        true -> |ui_gpu|::run_blur_passes(@mutable metal.ui_renderer, @metal.device, @metal.bg_2d, width, height),
+        false -> true
+    }
+}
+
+public machine present_metal_ui_frame(
+    metal: @mutable MetalHostState,
+    use_3d_scene: bool8,
+    display_list: @|ui_list|::DisplayList,
+    display_words: @[u32],
+    atlas: @|ui_atlas|::Atlas,
+    atlas_pixels: @[u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    let backdrop_tex: @|gpu_types|::Texture = match use_3d_scene {
+        true -> @metal.scene_color,
+        false -> @metal.bg_2d
+    };
+    mutable pass: |gpu_rec|::Pass;
+    let began: bool8 = |gpu_pres|::begin(@metal.device, @mutable pass, @metal.surface);
+    let blitted: bool8 = began && |ui_gpu|::record_blit(@metal.ui_renderer, @mutable pass, backdrop_tex);
+    let ui_ok: bool8 = blitted && |ui_gpu|::record_ui(
+        @mutable metal.ui_renderer,
+        @metal.device,
+        @mutable pass,
+        display_list,
+        display_words,
+        atlas,
+        atlas_pixels,
+        backdrop_tex,
+        false
+    );
+    let presented: bool8 = match {
+        ui_ok -> |gpu_pres|::present(@mutable pass),
+        began -> {
+            |gpu_pres|::cancel(@mutable pass);
+            false
+        },
+        _ -> false
+    };
+    presented
+}
+
+public machine render_offscreen_metal_ui_and_readback(
+    metal: @mutable MetalHostState,
+    output_texture: @mutable |gpu_types|::Texture,
+    use_3d_scene: bool8,
+    display_list: @|ui_list|::DisplayList,
+    display_words: @[u32],
+    atlas: @|ui_atlas|::Atlas,
+    atlas_pixels: @[u8],
+    readback_bgra: @mutable [u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let backdrop_tex: @|gpu_types|::Texture = match use_3d_scene {
+        true -> @metal.scene_color,
+        false -> @metal.bg_2d
+    };
+    mutable pass: |gpu_rec|::Pass;
+    let began: bool8 = |gpu_sub|::begin(@metal.device, @mutable pass, output_texture, true);
+    let blitted: bool8 = began && |ui_gpu|::record_blit(@metal.ui_renderer, @mutable pass, backdrop_tex);
+    let ui_ok: bool8 = blitted && |ui_gpu|::record_ui(
+        @mutable metal.ui_renderer,
+        @metal.device,
+        @mutable pass,
+        display_list,
+        display_words,
+        atlas,
+        atlas_pixels,
+        backdrop_tex,
+        false
+    );
+    let completed: bool8 = match {
+        ui_ok -> |gpu_sub|::complete(@mutable pass, output_texture),
+        began -> {
+            _ = |gpu_sub|::cancel(@mutable pass, output_texture);
+            false
+        },
+        _ -> false
+    };
+    completed && |gpu_res|::readback(@$output_texture, readback_bgra)
+}

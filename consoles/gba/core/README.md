@@ -38,7 +38,9 @@ For owned RAM buffers, the [AGB-001 and AGS-101 bridge](../../../apps/workbench/
 | [`ppu_tiled.omg`](ppu/ppu_tiled.omg) | Regular 4bpp/8bpp tiled backgrounds (Modes 0/1) and bitmap Modes 3/4/5 (including direct Mode 4 fast path). |
 | [`ppu_affine.omg`](ppu/ppu_affine.omg) | Affine rotation/scaling 8bpp backgrounds (`BG2`/`BG3` in Modes 1 & 2) with 20.8 fixed-point matrices and wraparound. |
 | [`ppu_sprites.omg`](ppu/ppu_sprites.omg) | 128-entry OAM rasterizer (4bpp/8bpp, 8×8..64×64, 1D/2D mapping, regular & affine double-size sprites, OBJ window, semi-transparent OBJs). |
-| [`apu.omg`](io/apu.omg) | Direct Sound FIFO A/B DMA audio + 4 legacy DMG channels (`Pulse 1/2`, `Wave`, `Noise`), 32,768 Hz stereo PCM synthesizer. |
+| [`apu.omg`](io/apu.omg) | APU public facade (`GbaApu`), MMIO write dispatch (`0x060..0x0A7`), stereo PSG + Direct Sound mixer, and 32,768 Hz 16-bit PCM ring buffer (`sync_apu`, `drain_audio_samples`). |
+| [`apu_psg.omg`](io/apu_psg.omg) | 4 legacy Game Boy PSG channels (`Pulse 1 + Sweep`, `Pulse 2`, `Dual-Bank Wave RAM`, `LFSR Noise`), 512 Hz frame sequencer, and PSG stereo evaluation. |
+| [`apu_dma.omg`](io/apu_dma.omg) | Direct Sound FIFO A/B 32-byte ring queues, timer-driven FIFO popping & DMA refill triggers, and Direct Sound stereo mixing. |
 | [`dma.omg`](bus/dma.omg) | 4-channel GBA DMA controller (`DMA0`–`DMA3`) with Immediate, VBlank, HBlank, and Direct Sound FIFO triggers. |
 | [`timers.omg`](bus/timers.omg) | 4-channel 16-bit hardware timers (`TM0`–`TM3`) with prescalers, cascade chaining, IRQ, and APU FIFO overflow triggers. |
 | [`interrupts.omg`](bus/interrupts.omg) | `IE`/`IF`/`IME` controller, write-1-to-clear acknowledgment, and `HALTCNT` low-power Halt/Stop wake logic. |

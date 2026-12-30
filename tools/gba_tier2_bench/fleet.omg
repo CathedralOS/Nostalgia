@@ -1,0 +1,560 @@
+// 64-instance & 128-instance multi-threaded headless GBA fleet runner
+// (`GbaFleetWorkerDispatch`, `NGBAST01` warmup snapshot seeding, and
+// bit-exact determinism counter across all slots).
+
+use single_core.omg;
+use {nostalgia_console_gba}/console.omg as gba;
+use {nostalgia_gba_core}/bus/memory_map.omg as gba_mem;
+use {nostalgia_gba_core}/io/cartridge.omg as gba_cart;
+use {nostalgia_gba_core}/io/gpio_rtc.omg as gba_gpio;
+use {nostalgia_host_threading}/threading.omg;
+use {nostalgia_host_threading}/worker_pool.omg;
+use {nostalgia_runtime_machines}/machines.omg as rt_machines;
+use {omega}/language/core/concurrency/wait_wake.omg as wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/time/time_host.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+
+public const FLEET_SMALL_SLOTS: u64 = 64u64;
+public const FLEET_LARGE_SLOTS: u64 = 128u64;
+public const MAX_FLEET_WORKERS: u64 = 64u64;
+public const FLEET_CACHE_POOL_SLOTS: u64 = 65u64;
+
+data WorkerCacheSlot {
+    cache: |gba|::GbaExecutionCache;
+}
+
+data SharedGbaFleetContext [copy] {
+    bios_addr: u64;
+    bios_len: u64;
+    rom_addr: u64;
+    rom_len: u64;
+    warmup_snap_addr: u64;
+    warmup_snap_len: u64;
+    caches_addr: u64;
+    cache_stride: u64;
+    hashes_addr: u64;
+    t2_blocks_addr: u64;
+    step_ok_addr: u64;
+    slot_count: u64;
+    measured_frames: u64;
+    save_kind_code: u64;
+    gpio_dev_code: u64;
+    use_tier2: bool8;
+}
+
+public data FleetBenchResult [copy] {
+    slot_count: u64;
+    active_threads: u64;
+    elapsed_ns: u64;
+    completed_slots: u64;
+    matched_slots: u64;
+    total_t2_blocks: u64;
+    golden_hash: u64;
+}
+
+public machine zero_fleet_result(
+) -> FleetBenchResult
+    reaches none
+{
+    FleetBenchResult {
+        slot_count: 0u64,
+        active_threads: 0u64,
+        elapsed_ns: 1u64,
+        completed_slots: 0u64,
+        matched_slots: 0u64,
+        total_t2_blocks: 0u64,
+        golden_hash: 0u64
+    }
+}
+
+machine execute_fleet_slot(
+    bios: @[u8],
+    rom: @[u8],
+    warmup_snap: @[u8],
+    slot_ram: @mutable |gba|::GbaRamBuffers,
+    worker_cache: @mutable |gba|::GbaExecutionCache,
+    hashes: @mutable [u64],
+    t2_blocks: @mutable [u64],
+    step_ok: @mutable [u64],
+    slot_index: u64,
+    measured_frames: u64,
+    save_kind: |gba|::SaveMediaKind,
+    gpio_dev: |gba_gpio|::GpioDeviceKind,
+    use_tier2: bool8
+)
+    requires slot_index < hashes.length && slot_index < t2_blocks.length && slot_index < step_ok.length
+    reaches none
+{
+    |gba_mem|::reset_execution_cache(worker_cache);
+    worker_cache.synced_epoch = 0u64;
+
+    let backing: |gba|::GbaMemoryBacking = |gba|::bind_ram_buffers(bios, rom, slot_ram);
+    mutable profile: |gba|::GbaDeterministicProfile = |gba|::default_deterministic_profile(true);
+    profile.tier1_enabled = true;
+    profile.tier2_enabled = use_tier2;
+
+    mutable console: |gba|::GbaConsole = |gba|::create_console(backing, profile, |rt_machines|::make_machine_id(0u32));
+    let _load_res: |gba|::GbaCartridgeLoadResult = |gba|::load_rom_cartridge(@mutable console, rom, save_kind);
+    match gpio_dev != |gba_gpio|::GpioDeviceKind::None {
+        true -> |gba_cart|::set_cartridge_gpio_device(@mutable console.core.board.cartridge, gpio_dev),
+        false -> {}
+    };
+
+    let decode_res: |gba|::GbaStateDecodeResult = |gba|::decode_state(@mutable console, warmup_snap);
+    let restored_ok: bool8 = decode_res in |gba|::GbaStateDecodeResult::Ok;
+
+    |gba|::set_tier1_enabled(@mutable console, true);
+    |gba|::set_tier2_enabled(@mutable console, use_tier2);
+    |gba|::set_logic_only(@mutable console, true);
+    |gba|::set_keypad_mask(@mutable console, 0u16);
+
+    let t2_before: u64 = console.core.tier2_blocks_executed;
+    let run_ok: bool8 = match restored_ok {
+        true -> |single_core|::run_frames_loop(@mutable console, worker_cache, true, measured_frames),
+        false -> false
+    };
+
+    hashes[slot_index] = |single_core|::compute_console_state_hash(@console);
+    t2_blocks[slot_index] = console.core.tier2_blocks_executed -% t2_before;
+    step_ok[slot_index] = match restored_ok && run_ok {
+        true -> 1u64,
+        false -> 0u64
+    };
+}
+
+machine execute_fleet_item_with_cache(
+    ctx: @SharedGbaFleetContext,
+    slot_ram: @mutable |gba|::GbaRamBuffers,
+    worker_cache: @mutable |gba|::GbaExecutionCache,
+    slot_index: u64,
+    measured_frames: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let bios: @[u8] = |unsafe|::borrow_slice_at::<u8>(ctx.bios_addr, ctx.bios_len);
+    let rom: @[u8] = |unsafe|::borrow_slice_at::<u8>(ctx.rom_addr, ctx.rom_len);
+    let warmup_snap: @[u8] = |unsafe|::borrow_slice_at::<u8>(ctx.warmup_snap_addr, ctx.warmup_snap_len);
+    let hashes: @mutable [u64] = |unsafe|::borrow_slice_mut_at::<u64>(ctx.hashes_addr, ctx.slot_count);
+    let t2_blocks: @mutable [u64] = |unsafe|::borrow_slice_mut_at::<u64>(ctx.t2_blocks_addr, ctx.slot_count);
+    let step_ok: @mutable [u64] = |unsafe|::borrow_slice_mut_at::<u64>(ctx.step_ok_addr, ctx.slot_count);
+    match (warmup_snap.length > 0u64) && (slot_index < hashes.length) && (slot_index < t2_blocks.length) && (slot_index < step_ok.length) {
+        true ->
+            execute_fleet_slot(
+                bios,
+                rom,
+                warmup_snap,
+                slot_ram,
+                worker_cache,
+                hashes,
+                t2_blocks,
+                step_ok,
+                slot_index,
+                measured_frames,
+                |single_core|::decode_save_media_kind(ctx.save_kind_code),
+                |single_core|::decode_gpio_device_kind(ctx.gpio_dev_code),
+                ctx.use_tier2
+            ),
+        false -> {}
+    };
+}
+
+machine execute_fleet_item_with_cache_slice(
+    ctx: @SharedGbaFleetContext,
+    slot_ram: @mutable |gba|::GbaRamBuffers,
+    cache_slots: @mutable [WorkerCacheSlot],
+    slot_index: u64,
+    measured_frames: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    match (cache_slots.length == 1u64) && (slot_index < ctx.slot_count) {
+        true -> execute_fleet_item_with_cache(ctx, slot_ram, @mutable cache_slots[0u64].cache, slot_index, measured_frames),
+        false -> {}
+    };
+}
+
+machine execute_fleet_item_borrowed(
+    ctx: @SharedGbaFleetContext,
+    slot_ram: @mutable |gba|::GbaRamBuffers,
+    worker_id: u64,
+    slot_index: u64,
+    measured_frames: u64
+)
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let cache_addr: u64 = ctx.caches_addr +% (worker_id *% ctx.cache_stride);
+    let cache_slots: @mutable [WorkerCacheSlot] = |unsafe|::borrow_slice_mut_at::<WorkerCacheSlot>(cache_addr, 1u64);
+    execute_fleet_item_with_cache_slice(ctx, slot_ram, cache_slots, slot_index, measured_frames);
+}
+
+public GbaFleetWorkerDispatch satisfies |worker_pool|::WorkerDispatch {
+    machine execute_item(
+        pool: @|pool_state|::WorkerPoolState,
+        worker_id: u64,
+        item_index: u64,
+        base_address: u64,
+        item_stride: u64,
+        work_arg: u64
+    )
+        terminates?
+        reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let ctx_addr: u64 = pool.activations_addr.load(Receive);
+        let ctx_slice: @[SharedGbaFleetContext] = |unsafe|::borrow_slice_at::<SharedGbaFleetContext>(ctx_addr, 1u64);
+        let ram_slice: @mutable [|gba|::GbaRamBuffers] = |unsafe|::borrow_slice_mut_at::<|gba|::GbaRamBuffers>(
+            base_address +% (item_index *% item_stride),
+            1u64
+        );
+        match (ctx_slice.length == 1u64) && (ram_slice.length == 1u64) && (worker_id < FLEET_CACHE_POOL_SLOTS) {
+            true -> execute_fleet_item_borrowed(@ctx_slice[0u64], @mutable ram_slice[0u64], worker_id, item_index, work_arg),
+            false -> {}
+        };
+        _ = pool.shared_accumulator.fetch_add(1u64, Publish);
+    }
+}
+
+public machine run_fleet_pass(
+    pool: @|pool_state|::WorkerPoolState,
+    live_workers: u64,
+    ram_base_addr: u64,
+    ram_stride: u64,
+    caches_base_addr: u64,
+    cache_stride: u64,
+    bios: @[u8],
+    rom: @[u8],
+    warmup_snap: @[u8],
+    save_kind: |gba|::SaveMediaKind,
+    gpio_dev: |gba_gpio|::GpioDeviceKind,
+    slot_count: u64,
+    measured_frames: u64,
+    use_tier2: bool8,
+    golden_hash: u64,
+    ticks_per_sec: u64
+) -> FleetBenchResult
+    requires slot_count <= FLEET_LARGE_SLOTS && bios.length > 0u64 && rom.length > 0u64 && warmup_snap.length > 0u64
+    blocks?
+    terminates?
+    reaches |time_host|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    mutable hashes: [u64; 128];
+    mutable t2_blocks: [u64; 128];
+    mutable step_ok: [u64; 128];
+
+    let shared_ctx: SharedGbaFleetContext = SharedGbaFleetContext {
+        bios_addr: address_of(@bios[0u64]) as u64,
+        bios_len: bios.length,
+        rom_addr: address_of(@rom[0u64]) as u64,
+        rom_len: rom.length,
+        warmup_snap_addr: address_of(@warmup_snap[0u64]) as u64,
+        warmup_snap_len: warmup_snap.length,
+        caches_addr: caches_base_addr,
+        cache_stride: cache_stride,
+        hashes_addr: address_of(@hashes[0u64]) as u64,
+        t2_blocks_addr: address_of(@t2_blocks[0u64]) as u64,
+        step_ok_addr: address_of(@step_ok[0u64]) as u64,
+        slot_count: slot_count,
+        measured_frames: measured_frames,
+        save_kind_code: |single_core|::encode_save_media_kind(save_kind),
+        gpio_dev_code: |single_core|::encode_gpio_device_kind(gpio_dev),
+        use_tier2: use_tier2
+    };
+
+    pool.activations_addr.store(address_of(@shared_ctx) as u64, Publish);
+    pool.activations_len.store(slot_count, Publish);
+    pool.shared_accumulator.store(0u64, Publish);
+
+    let t0: u64 = |time_host|::TimeHost::monotonic_ticks();
+    blocks? |worker_pool|::dispatch_raw(pool, live_workers, ram_base_addr, ram_stride, slot_count, measured_frames);
+    let t1: u64 = |time_host|::TimeHost::monotonic_ticks();
+
+    let elapsed_ns: u64 = |single_core|::ticks_to_ns(t1 -% t0, ticks_per_sec);
+    let completed_slots: u64 = pool.shared_accumulator.load(Receive);
+    let matched_slots: u64 = count_matching(@hashes, @step_ok, golden_hash, 0u64, slot_count, 0u64);
+    let total_t2_blocks: u64 = sum_u64(@t2_blocks, 0u64, slot_count, 0u64);
+
+    FleetBenchResult {
+        slot_count: slot_count,
+        active_threads: live_workers +% 1u64,
+        elapsed_ns: elapsed_ns,
+        completed_slots: completed_slots,
+        matched_slots: matched_slots,
+        total_t2_blocks: total_t2_blocks,
+        golden_hash: golden_hash
+    }
+
+    machine count_matching(
+        hashes: @[u64; 128],
+        step_ok: @[u64; 128],
+        golden: u64,
+        idx: u64,
+        lim: u64,
+        acc: u64
+    ) -> u64
+        requires lim <= 128u64 && idx <= lim
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim {
+            false -> acc,
+            true -> check_slot(hashes, step_ok, golden, idx, lim, acc)
+        }
+    }
+
+    machine check_slot(
+        hashes: @[u64; 128],
+        step_ok: @[u64; 128],
+        golden: u64,
+        idx: u64,
+        lim: u64,
+        acc: u64
+    ) -> u64
+        requires lim <= 128u64 && idx < lim
+        terminates by lim - idx
+        reaches none
+    {
+        let hit: u64 = match (step_ok[idx] == 1u64) && (hashes[idx] == golden) && (golden != 0u64) {
+            true -> 1u64,
+            false -> 0u64
+        };
+        count_matching(hashes, step_ok, golden, idx + 1u64, lim, acc +% hit)
+    }
+
+    machine sum_u64(
+        vals: @[u64; 128],
+        idx: u64,
+        lim: u64,
+        acc: u64
+    ) -> u64
+        requires lim <= 128u64 && idx <= lim
+        terminates by lim - idx
+        reaches none
+    {
+        transition idx < lim {
+            false -> acc,
+            true -> add_one(vals, idx, lim, acc)
+        }
+    }
+
+    machine add_one(
+        vals: @[u64; 128],
+        idx: u64,
+        lim: u64,
+        acc: u64
+    ) -> u64
+        requires lim <= 128u64 && idx < lim
+        terminates by lim - idx
+        reaches none
+    {
+        sum_u64(vals, idx + 1u64, lim, acc +% vals[idx])
+    }
+}
+
+public machine run_all_fleet_sweeps(
+    bios: @[u8],
+    rom: @[u8],
+    warmup_snap_t1: @[u8],
+    warmup_snap_t2: @[u8],
+    save_kind: |gba|::SaveMediaKind,
+    gpio_dev: |gba_gpio|::GpioDeviceKind,
+    measured_frames: u64,
+    golden_t1_hash: u64,
+    golden_t2_hash: u64,
+    ticks_per_sec: u64,
+    out_64_t1: @mutable FleetBenchResult,
+    out_64_t2: @mutable FleetBenchResult,
+    out_128_t1: @mutable FleetBenchResult,
+    out_128_t2: @mutable FleetBenchResult
+) -> bool8
+    requires bios.length > 0u64 && rom.length > 0u64 && warmup_snap_t1.length > 0u64 && warmup_snap_t2.length > 0u64
+    blocks?
+    terminates?
+    reaches |time_host|::TimeHost + |vm|::OsPageMemory + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let ram_alloc: |pages|::ZeroedAllocation<|gba|::GbaRamBuffers> = |pages|::allocate_zeroed::<|gba|::GbaRamBuffers>(FLEET_LARGE_SLOTS);
+    transition ram_alloc {
+        |pages|::ZeroedAllocation::<|gba|::GbaRamBuffers>::Failed -> false,
+        |pages|::ZeroedAllocation::<|gba|::GbaRamBuffers>::Ready { storage as ram_storage } ->
+            blocks? alloc_caches_and_run(
+                bios,
+                rom,
+                warmup_snap_t1,
+                warmup_snap_t2,
+                save_kind,
+                gpio_dev,
+                measured_frames,
+                golden_t1_hash,
+                golden_t2_hash,
+                ticks_per_sec,
+                out_64_t1,
+                out_64_t2,
+                out_128_t1,
+                out_128_t2,
+                move ram_storage
+            )
+    }
+
+    machine alloc_caches_and_run(
+        bios: @[u8],
+        rom: @[u8],
+        warmup_snap_t1: @[u8],
+        warmup_snap_t2: @[u8],
+        save_kind: |gba|::SaveMediaKind,
+        gpio_dev: |gba_gpio|::GpioDeviceKind,
+        measured_frames: u64,
+        golden_t1_hash: u64,
+        golden_t2_hash: u64,
+        ticks_per_sec: u64,
+        out_64_t1: @mutable FleetBenchResult,
+        out_64_t2: @mutable FleetBenchResult,
+        out_128_t1: @mutable FleetBenchResult,
+        out_128_t2: @mutable FleetBenchResult,
+        ram_storage: |pages|::PageBuffer<|gba|::GbaRamBuffers>
+    ) -> bool8
+        requires bios.length > 0u64 && rom.length > 0u64 && warmup_snap_t1.length > 0u64 && warmup_snap_t2.length > 0u64
+        blocks?
+        terminates?
+        reaches |time_host|::TimeHost + |vm|::OsPageMemory + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let cache_stride: u64 = (size_of::<WorkerCacheSlot>() +% 63u64) & (~63u64);
+        let cache_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(cache_stride *% FLEET_CACHE_POOL_SLOTS);
+        let ok: bool8 = match cache_alloc {
+            |pages|::ZeroedAllocation::<u8>::Failed -> false,
+            |pages|::ZeroedAllocation::<u8>::Ready { storage as cache_storage } -> {
+                let ram_base_addr: u64 = ram_storage.base as u64;
+                let ram_stride: u64 = size_of::<|gba|::GbaRamBuffers>();
+                let cache_base_addr: u64 = cache_storage.base as u64;
+                init_worker_caches(cache_base_addr, cache_stride, 0u64, FLEET_CACHE_POOL_SLOTS);
+
+                let hw_threads: u64 = |worker_pool|::hardware_concurrency();
+                let worker_cap: u64 = MAX_FLEET_WORKERS - 1u64;
+                let requested_workers: u64 = match hw_threads > 1u64 {
+                    true ->
+                        match (hw_threads - 1u64) > worker_cap {
+                            true -> worker_cap,
+                            false -> hw_threads - 1u64
+                        },
+                    false -> 1u64
+                };
+
+                mutable pool: |pool_state|::WorkerPoolState;
+                |worker_pool|::initialize(@mutable pool);
+                let handles: |pool_state|::WorkerPoolHandles = blocks? |threading|::start_workers(@pool, requested_workers);
+                let live_workers: u64 = handles.worker_count;
+
+                $out_64_t1 = blocks? run_fleet_pass(
+                    @pool,
+                    live_workers,
+                    ram_base_addr,
+                    ram_stride,
+                    cache_base_addr,
+                    cache_stride,
+                    bios,
+                    rom,
+                    warmup_snap_t1,
+                    save_kind,
+                    gpio_dev,
+                    FLEET_SMALL_SLOTS,
+                    measured_frames,
+                    false,
+                    golden_t1_hash,
+                    ticks_per_sec
+                );
+                $out_64_t2 = blocks? run_fleet_pass(
+                    @pool,
+                    live_workers,
+                    ram_base_addr,
+                    ram_stride,
+                    cache_base_addr,
+                    cache_stride,
+                    bios,
+                    rom,
+                    warmup_snap_t2,
+                    save_kind,
+                    gpio_dev,
+                    FLEET_SMALL_SLOTS,
+                    measured_frames,
+                    true,
+                    golden_t2_hash,
+                    ticks_per_sec
+                );
+                $out_128_t1 = blocks? run_fleet_pass(
+                    @pool,
+                    live_workers,
+                    ram_base_addr,
+                    ram_stride,
+                    cache_base_addr,
+                    cache_stride,
+                    bios,
+                    rom,
+                    warmup_snap_t1,
+                    save_kind,
+                    gpio_dev,
+                    FLEET_LARGE_SLOTS,
+                    measured_frames,
+                    false,
+                    golden_t1_hash,
+                    ticks_per_sec
+                );
+                $out_128_t2 = blocks? run_fleet_pass(
+                    @pool,
+                    live_workers,
+                    ram_base_addr,
+                    ram_stride,
+                    cache_base_addr,
+                    cache_stride,
+                    bios,
+                    rom,
+                    warmup_snap_t2,
+                    save_kind,
+                    gpio_dev,
+                    FLEET_LARGE_SLOTS,
+                    measured_frames,
+                    true,
+                    golden_t2_hash,
+                    ticks_per_sec
+                );
+
+                blocks? |worker_pool|::shutdown_and_join(@pool, move handles);
+                |pages|::release_plain::<u8>(move cache_storage);
+                true
+            }
+        };
+        |pages|::release_plain::<|gba|::GbaRamBuffers>(move ram_storage);
+        ok
+
+        machine init_worker_caches(
+            base_addr: u64,
+            stride: u64,
+            idx: u64,
+            count: u64
+        )
+            requires idx <= count
+            terminates by count - idx
+            reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+        {
+            transition idx < count {
+                false -> {},
+                true -> init_one_cache(base_addr, stride, idx, count)
+            }
+        }
+
+        machine init_one_cache(
+            base_addr: u64,
+            stride: u64,
+            idx: u64,
+            count: u64
+        )
+            requires idx < count
+            terminates by count - idx
+            reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+        {
+            let slot_addr: u64 = base_addr +% (idx *% stride);
+            let cache_slot: @mutable WorkerCacheSlot = |unsafe|::borrow_mutable_at::<WorkerCacheSlot>(slot_addr as address);
+            $cache_slot = WorkerCacheSlot { cache: |gba|::create_execution_cache() };
+            init_worker_caches(base_addr, stride, idx + 1u64, count);
+        }
+    }
+}

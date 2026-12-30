@@ -1,0 +1,795 @@
+// Scripted gameplay input injection, GBA ROM header/save/GPIO detection, and
+// silent-defect diagnostics (stuck APU, stalled IRQ, blank/frozen frame
+// detection) for `nostalgia_rom_sweep`.
+
+use report.omg;
+use {nostalgia_gba_core}/bus/memory_map.omg;
+use {nostalgia_gba_core}/bus/timers.omg;
+use {nostalgia_gba_core}/console.omg as gba_console;
+use {nostalgia_gba_core}/io/cartridge.omg;
+use {nostalgia_gba_core}/io/gpio_rtc.omg;
+use {nostalgia_gba_core}/ppu/ppu.omg;
+use {silicon_core}/fault.omg;
+use {system}/time/time.omg as sys_time;
+use {system}/time/time_host.omg;
+
+public const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64;
+
+public data GameplayRunOptions [copy] {
+    frames: u64;
+    gameplay: bool8;
+    no_tier1: bool8;
+    skip_bios: bool8;
+    allow_early_exit: bool8;
+}
+
+data RunLoopRes [copy] {
+    frames_done: u64;
+    crashed: bool8;
+    saw_video: bool8;
+    prev_fb_hash: u64;
+    fb_changes: u64;
+    audio_nonzero: u64;
+    irq_serviced: u64;
+    timers_active: u64;
+    last_input_mask: u16;
+}
+
+// ============================================================================
+// GBA Header Validation, Save Media Detection & GPIO Peripheral Detection
+// ============================================================================
+
+public machine is_valid_gba_rom_header(
+    rom: @[u8]
+) -> bool8
+    reaches none
+{
+    transition rom.length >= 192u64 {
+        false -> false,
+        true -> check_magic_and_sum(rom)
+    }
+
+    machine check_magic_and_sum(
+        rom: @[u8]
+    ) -> bool8
+        requires rom.length >= 192u64
+        reaches none
+    {
+        // Fixed GBA cartridge header signature `0x96` at offset 0xB2 and a valid ARM branch
+        // opcode (`0xEAxxxxxx`) or non-zero ARM entry word at 0x0000. We intentionally allow
+        // homebrew and ROM hacks whose `0xBD` complement checksum was left unpatched.
+        let fixed_ok: bool8 = rom[0xB2u64] == 0x96u8;
+        let entry_nz: bool8 = (rom[0u64] != 0u8) || (rom[1u64] != 0u8) || (rom[2u64] != 0u8) || (rom[3u64] != 0u8);
+        fixed_ok && entry_nz
+    }
+}
+
+public machine detect_save_media(
+    rom: @[u8]
+) -> |cartridge|::SaveMediaKind
+    reaches none
+{
+    scan(rom, 0u64, |cartridge|::SaveMediaKind::None)
+
+    machine matches_tag(
+        rom: @[u8],
+        pos: u64,
+        tag: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        transition (pos <= rom.length) && (tag.length <= rom.length - pos) {
+            false -> false,
+            true -> loop (rom, pos, tag, 0u64)
+        }
+
+        machine loop(
+            rom: @[u8],
+            pos: u64,
+            tag: @[u8],
+            idx: u64
+        ) -> bool8
+            requires pos <= rom.length && tag.length <= rom.length - pos && idx <= tag.length
+            terminates by tag.length - idx
+            reaches none
+        {
+            transition idx < tag.length {
+                false -> true,
+                true -> step(rom, pos, tag, idx)
+            }
+        }
+
+        machine step(
+            rom: @[u8],
+            pos: u64,
+            tag: @[u8],
+            idx: u64
+        ) -> bool8
+            requires pos <= rom.length && tag.length <= rom.length - pos && idx < tag.length
+            terminates by tag.length - idx
+            reaches none
+        {
+            transition rom[pos + idx] == tag[idx] {
+                false -> false,
+                true -> loop (rom, pos, tag, idx + 1u64)
+            }
+        }
+    }
+
+    machine scan(
+        rom: @[u8],
+        pos: u64,
+        found: |cartridge|::SaveMediaKind
+    ) -> |cartridge|::SaveMediaKind
+        requires pos <= rom.length
+        terminates by rom.length - pos
+        reaches none
+    {
+        transition (rom.length < 12u64) || (pos > rom.length - 12u64) {
+            true -> found,
+            false -> step_word(rom, pos, found)
+        }
+    }
+
+    machine step_word(
+        rom: @[u8],
+        pos: u64,
+        found: |cartridge|::SaveMediaKind
+    ) -> |cartridge|::SaveMediaKind
+        requires rom.length >= 12u64 && pos <= rom.length - 12u64
+        terminates by rom.length - pos
+        reaches none
+    {
+        let b: u8 = rom[pos];
+        let next_found: |cartridge|::SaveMediaKind = match b {
+            70u8 ->
+                match matches_tag(rom, pos, "FLASH1M_V") {
+                    true -> |cartridge|::SaveMediaKind::Flash128,
+                    false ->
+                        match matches_tag(rom, pos, "FLASH512_V") || matches_tag(rom, pos, "FLASH_V") {
+                            true -> |cartridge|::SaveMediaKind::Flash64,
+                            false -> found
+                        }
+                },
+            69u8 ->
+                match matches_tag(rom, pos, "EEPROM_V") {
+                    true -> |cartridge|::SaveMediaKind::EepromAuto,
+                    false -> found
+                },
+            83u8 ->
+                match matches_tag(rom, pos, "SRAM_V") || matches_tag(rom, pos, "SRAM_F_V") {
+                    true -> |cartridge|::SaveMediaKind::Sram,
+                    false -> found
+                },
+            _ -> found
+        };
+        let next_pos: u64 = pos + 4u64;
+        transition next_found != |cartridge|::SaveMediaKind::None {
+            true -> next_found,
+            false -> scan(rom, next_pos, found)
+        }
+    }
+}
+
+public machine detect_gpio_device(
+    rom: @[u8]
+) -> |gpio_rtc|::GpioDeviceKind
+    reaches none
+{
+    transition rom.length < 0xB0u64 {
+        true -> |gpio_rtc|::GpioDeviceKind::None,
+        false -> inspect_code(rom)
+    }
+
+    machine inspect_code(
+        rom: @[u8]
+    ) -> |gpio_rtc|::GpioDeviceKind
+        requires rom.length >= 0xB0u64
+        reaches none
+    {
+        let c0: u8 = rom[0xACu64];
+        let c1: u8 = rom[0xADu64];
+        let c2: u8 = rom[0xAEu64];
+        // Pokemon Ruby/Sapphire/Emerald (AXV, AXP, BPE) -> RTC
+        let is_poke_rtc: bool8 = ((c0 == 65u8) && (c1 == 88u8) && ((c2 == 86u8) || (c2 == 80u8))) || ((c0 == 66u8) && (c1 == 80u8) && (c2 == 69u8));
+        // Boktai 1/2/3 (U3I, U32, U33) -> RTC + Solar
+        let is_boktai: bool8 = (c0 == 85u8) && (c1 == 51u8);
+        // WarioWare Twisted (RZW) -> Gyro + Rumble
+        let is_wario_gyro: bool8 = (c0 == 82u8) && (c1 == 90u8) && (c2 == 87u8);
+        // Drill Dozer (V49) -> Rumble
+        let is_drill: bool8 = (c0 == 86u8) && (c1 == 52u8) && (c2 == 57u8);
+        transition {
+            is_boktai -> |gpio_rtc|::GpioDeviceKind::RtcAndSolar,
+            is_poke_rtc -> |gpio_rtc|::GpioDeviceKind::Rtc,
+            is_wario_gyro -> |gpio_rtc|::GpioDeviceKind::GyroAndRumble,
+            is_drill -> |gpio_rtc|::GpioDeviceKind::RumbleOnly,
+            _ -> |gpio_rtc|::GpioDeviceKind::None
+        }
+    }
+}
+
+// ============================================================================
+// Silent-Defect Diagnostics & Scripted Gameplay Input Injection
+// ============================================================================
+
+public machine count_nonzero_bytes(
+    data: @[u8]
+) -> u64
+    reaches none
+{
+    loop (data, 0u64, 0u64)
+
+    machine loop(
+        data: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx <= data.length
+        terminates by data.length - idx
+        reaches none
+    {
+        transition idx < data.length {
+            false -> acc,
+            true -> step(data, idx, acc)
+        }
+    }
+
+    machine step(
+        data: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx < data.length
+        terminates by data.length - idx
+        reaches none
+    {
+        let inc: u64 = match data[idx] != 0u8 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        loop (data, idx + 1u64, acc +% inc)
+    }
+}
+
+// Count how many pixels differ from pixel 0 (fast non-uniformity check for real rendered video).
+public machine count_distinct_from_corner(
+    fb: @[u16]
+) -> u64
+    reaches none
+{
+    transition fb.length == 0u64 {
+        true -> 0u64,
+        false -> loop (fb, fb[0u64], 1u64, 0u64)
+    }
+
+    machine loop(
+        fb: @[u16],
+        ref_color: u16,
+        idx: u64,
+        diff: u64
+    ) -> u64
+        requires idx <= fb.length
+        terminates by fb.length - idx
+        reaches none
+    {
+        transition idx < fb.length {
+            false -> diff,
+            true -> step(fb, ref_color, idx, diff)
+        }
+    }
+
+    machine step(
+        fb: @[u16],
+        ref_color: u16,
+        idx: u64,
+        diff: u64
+    ) -> u64
+        requires idx < fb.length
+        terminates by fb.length - idx
+        reaches none
+    {
+        let inc: u64 = match fb[idx] != ref_color {
+            true -> 1u64,
+            false -> 0u64
+        };
+        loop (fb, ref_color, idx + 1u64, diff +% inc)
+    }
+}
+
+public machine fill_byte(
+    buf: @mutable [u8],
+    val: u8
+)
+    reaches none
+{
+    loop (buf, 0u64, val);
+
+    machine loop(
+        buf: @mutable [u8],
+        idx: u64,
+        val: u8
+    )
+        requires idx <= buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        transition idx < buf.length {
+            false -> {},
+            true -> step(buf, idx, val)
+        }
+    }
+
+    machine step(
+        buf: @mutable [u8],
+        idx: u64,
+        val: u8
+    )
+        requires idx < buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        buf[idx] = val;
+        loop (buf, idx + 1u64, val);
+    }
+}
+
+public machine fill_u16(
+    buf: @mutable [u16],
+    val: u16
+)
+    reaches none
+{
+    loop (buf, 0u64, val);
+
+    machine loop(
+        buf: @mutable [u16],
+        idx: u64,
+        val: u16
+    )
+        requires idx <= buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        transition idx < buf.length {
+            false -> {},
+            true -> step(buf, idx, val)
+        }
+    }
+
+    machine step(
+        buf: @mutable [u16],
+        idx: u64,
+        val: u16
+    )
+        requires idx < buf.length
+        terminates by buf.length - idx
+        reaches none
+    {
+        buf[idx] = val;
+        loop (buf, idx + 1u64, val);
+    }
+}
+
+public machine count_bytes_not_equal(
+    data: @[u8],
+    baseline: u8
+) -> u64
+    reaches none
+{
+    loop (data, baseline, 0u64, 0u64)
+
+    machine loop(
+        data: @[u8],
+        baseline: u8,
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx <= data.length
+        terminates by data.length - idx
+        reaches none
+    {
+        transition idx < data.length {
+            false -> acc,
+            true -> step(data, baseline, idx, acc)
+        }
+    }
+
+    machine step(
+        data: @[u8],
+        baseline: u8,
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx < data.length
+        terminates by data.length - idx
+        reaches none
+    {
+        let inc: u64 = match data[idx] != baseline {
+            true -> 1u64,
+            false -> 0u64
+        };
+        loop (data, baseline, idx + 1u64, acc +% inc)
+    }
+}
+
+public machine has_nonzero_i16(
+    samples: @[i16],
+    count: u64
+) -> bool8
+    reaches none
+{
+    let limit: u64 = |report|::min_u64(count, samples.length);
+    loop (samples, 0u64, limit)
+
+    machine loop(
+        samples: @[i16],
+        idx: u64,
+        limit: u64
+    ) -> bool8
+        requires limit <= samples.length && idx <= limit
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> false,
+            true -> step(samples, idx, limit)
+        }
+    }
+
+    machine step(
+        samples: @[i16],
+        idx: u64,
+        limit: u64
+    ) -> bool8
+        requires limit <= samples.length && idx < limit
+        terminates by limit - idx
+        reaches none
+    {
+        transition samples[idx] != 0i16 {
+            true -> true,
+            false -> loop (samples, idx + 1u64, limit)
+        }
+    }
+}
+
+public machine any_timer_enabled(
+    t: @|timers|::GbaTimers
+) -> bool8
+    reaches none
+{
+    let t0: bool8 = (t.channels[0u64].control & |timers|::TIMER_CTRL_ENABLE) != 0u16;
+    let t1: bool8 = (t.channels[1u64].control & |timers|::TIMER_CTRL_ENABLE) != 0u16;
+    let t2: bool8 = (t.channels[2u64].control & |timers|::TIMER_CTRL_ENABLE) != 0u16;
+    let t3: bool8 = (t.channels[3u64].control & |timers|::TIMER_CTRL_ENABLE) != 0u16;
+    t0 || t1 || t2 || t3
+}
+
+// Deterministic scripted gameplay button schedule to advance commercial games past
+// copyright/logo/title screens into live menus & gameplay:
+//   frames 60..70   KEY_START
+//   frames 90..100  KEY_A
+//   frames 120..130 KEY_START
+//   frames 150..160 KEY_A
+//   frames 180..195 KEY_RIGHT | KEY_A
+//   frames 220..230 KEY_START
+//   frames 250..260 KEY_A
+//   frames 280..300 KEY_DOWN
+// Repeats every 240 frames starting at frame 60.
+public machine gameplay_input_mask(
+    frame: u64
+) -> u16
+    reaches none
+{
+    transition frame < 60u64 {
+        true -> 0u16,
+        false -> phase_mask((frame - 60u64) % 240u64)
+    }
+
+    machine phase_mask(
+        p: u64
+    ) -> u16
+        reaches none
+    {
+        transition {
+            p < 10u64 -> |gba_console|::KEY_START,
+            (p >= 30u64) && (p < 40u64) -> |gba_console|::KEY_A,
+            (p >= 60u64) && (p < 70u64) -> |gba_console|::KEY_START,
+            (p >= 90u64) && (p < 100u64) -> |gba_console|::KEY_A,
+            (p >= 120u64) && (p < 135u64) -> |gba_console|::KEY_RIGHT | |gba_console|::KEY_A,
+            (p >= 160u64) && (p < 170u64) -> |gba_console|::KEY_START,
+            (p >= 190u64) && (p < 200u64) -> |gba_console|::KEY_A,
+            (p >= 220u64) && (p < 240u64) -> |gba_console|::KEY_DOWN,
+            _ -> 0u16
+        }
+    }
+}
+
+public machine run_one_rom(
+    opts: @GameplayRunOptions,
+    bios_view: @[u8],
+    rom_view: @[u8],
+    ram_buffers: @mutable |memory_map|::GbaRamBuffers,
+    tier1_cache: @mutable |memory_map|::GbaExecutionCache
+) -> |report|::RomRunResult
+    reaches |time_host|::TimeHost
+{
+    let valid_hdr: bool8 = is_valid_gba_rom_header(rom_view);
+    transition valid_hdr {
+        false -> |report|::empty_rom_result(|report|::STATUS_DEFECTIVE, 0u64),
+        true -> boot_and_measure(opts, bios_view, rom_view, ram_buffers, tier1_cache)
+    }
+
+    machine boot_and_measure(
+        opts: @GameplayRunOptions,
+        bios_view: @[u8],
+        rom_view: @[u8],
+        ram_buffers: @mutable |memory_map|::GbaRamBuffers,
+        tier1_cache: @mutable |memory_map|::GbaExecutionCache
+    ) -> |report|::RomRunResult
+        reaches |time_host|::TimeHost
+    {
+        fill_byte(@mutable ram_buffers.ewram[..], 0u8);
+        fill_byte(@mutable ram_buffers.iwram[..], 0u8);
+        fill_byte(@mutable ram_buffers.palette_ram[..], 0u8);
+        fill_byte(@mutable ram_buffers.vram[..], 0u8);
+        fill_byte(@mutable ram_buffers.oam[..], 0u8);
+        fill_u16(@mutable ram_buffers.framebuffer[..], 0u16);
+        let save_kind: |cartridge|::SaveMediaKind = detect_save_media(rom_view);
+        let blank_ff: bool8 = (save_kind == |cartridge|::SaveMediaKind::Sram) || (save_kind == |cartridge|::SaveMediaKind::Flash64) || (save_kind == |cartridge|::SaveMediaKind::Flash128)
+            || (save_kind == |cartridge|::SaveMediaKind::Eeprom512B) || (save_kind == |cartridge|::SaveMediaKind::Eeprom8KB) || (save_kind == |cartridge|::SaveMediaKind::EepromAuto);
+        let save_init: u8 = match blank_ff {
+            true -> 0xFFu8,
+            false -> 0x00u8
+        };
+        fill_byte(@mutable ram_buffers.save_ram[..], save_init);
+
+        let rom_size_u32: u32 = (rom_view.length & 0xFFFF_FFFFu64) as u32;
+        let backing: |memory_map|::GbaMemoryBacking = |memory_map|::bind_ram_buffers(bios_view, rom_view, ram_buffers);
+        |memory_map|::reset_execution_cache(tier1_cache);
+        mutable console: |gba_console|::GbaConsole = |gba_console|::create_gba_console(
+            backing,
+            save_kind,
+            rom_size_u32,
+            0u32,
+            |fault|::FaultPolicy::HaltOnFatalCrash
+        );
+        |gba_console|::init_gba_console(@mutable console, save_kind, rom_size_u32, opts.skip_bios);
+        |gba_console|::set_tier1_enabled(@mutable console, !opts.no_tier1);
+        let gpio_dev: |gpio_rtc|::GpioDeviceKind = detect_gpio_device(rom_view);
+        match gpio_dev != |gpio_rtc|::GpioDeviceKind::None {
+            true -> |cartridge|::set_cartridge_gpio_device(@mutable console.board.cartridge, gpio_dev),
+            false -> {}
+        };
+
+        let init_fb_hash: u64 = |gba_console|::console_framebuffer_hash(@console);
+        mutable pcm_scratch: [i16; 2048];
+        let init_state: RunLoopRes = RunLoopRes {
+            frames_done: 0u64,
+            crashed: false,
+            saw_video: false,
+            prev_fb_hash: init_fb_hash,
+            fb_changes: 0u64,
+            audio_nonzero: 0u64,
+            irq_serviced: 0u64,
+            timers_active: 0u64,
+            last_input_mask: 0u16
+        };
+
+        let t0: |sys_time|::Instant = |sys_time|::instant_now();
+        let outcome: RunLoopRes = frame_loop(
+            @mutable console,
+            tier1_cache,
+            @mutable pcm_scratch[..],
+            opts.frames,
+            opts.gameplay,
+            opts.allow_early_exit,
+            init_state
+        );
+        let elapsed_dur: |sys_time|::Duration = |sys_time|::elapsed_since(t0);
+        let elapsed_us: u64 = match |sys_time|::duration_checked_as_microseconds(@elapsed_dur) {
+            |sys_time|::TotalResult::Ok { total } -> total,
+            |sys_time|::TotalResult::Overflow -> 0u64
+        };
+
+        let fb_hash: u64 = |gba_console|::console_framebuffer_hash(@console);
+        let audio_hash: u64 = |gba_console|::console_audio_hash(@console);
+        let vram_nz: u64 = count_nonzero_bytes(console.memory.vram[..]);
+        let pal_nz: u64 = count_nonzero_bytes(console.memory.palette_ram[..]);
+        let diff_px: u64 = count_distinct_from_corner(console.memory.framebuffer[..]);
+        let save_writes: u64 = count_bytes_not_equal(console.memory.save_ram[..], save_init);
+        let dispcnt: u16 = console.board.ppu.dispcnt;
+        let final_pc: u32 = console.cpu.gpr[15u64];
+        let in_undef: bool8 = ((console.cpu.cpsr & 0x1Fu32) == 0x1Bu32) && (final_pc <= 0x0000_0008u32);
+        let forced_blank: bool8 = (dispcnt & |ppu|::DISPCNT_FORCED_BLANK) != 0u16;
+        let has_video: bool8 = outcome.saw_video || ((!forced_blank) && ((diff_px > 0u64) || (vram_nz > 64u64 && pal_nz > 4u64)));
+        let is_frozen: bool8 = (outcome.frames_done >= 180u64) && (outcome.fb_changes <= 1u64) && (diff_px > 1u64);
+
+        let status: u8 = match {
+            outcome.crashed -> |report|::STATUS_CRASH,
+            in_undef -> |report|::STATUS_HIT_UNDEF,
+            has_video && is_frozen -> |report|::STATUS_FROZEN,
+            has_video -> |report|::STATUS_BOOT_OK,
+            _ -> |report|::STATUS_BOOT_BLANK
+        };
+
+        |report|::RomRunResult {
+            status: status,
+            frames_done: outcome.frames_done,
+            elapsed_us: elapsed_us,
+            fb_hash: fb_hash,
+            audio_hash: audio_hash,
+            dispcnt: dispcnt,
+            final_pc: final_pc,
+            vram_nz: vram_nz,
+            pal_nz: pal_nz,
+            unique_colors: diff_px,
+            fb_changes: outcome.fb_changes,
+            audio_nonzero: outcome.audio_nonzero,
+            audio_hash_active: audio_hash != FNV_OFFSET_BASIS,
+            irq_serviced: outcome.irq_serviced,
+            dma_transfers: console.board.dma.total_transfers,
+            timers_active: outcome.timers_active,
+            save_writes: save_writes,
+            if_flags: console.board.interrupts.if_flags,
+            ie_flags: console.board.interrupts.ie,
+            ime: console.board.interrupts.ime
+        }
+    }
+
+    machine frame_loop<'m>(
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        pcm_buf: @mutable [i16],
+        remaining: u64,
+        gameplay: bool8,
+        allow_early_exit: bool8,
+        st: RunLoopRes
+    ) -> RunLoopRes
+        terminates by remaining
+        reaches none
+    {
+        transition remaining == 0u64 {
+            true -> st,
+            false -> step_frame(console, cache, pcm_buf, remaining, gameplay, allow_early_exit, st)
+        }
+    }
+
+    machine step_frame<'m>(
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        pcm_buf: @mutable [i16],
+        remaining: u64,
+        gameplay: bool8,
+        allow_early_exit: bool8,
+        st: RunLoopRes
+    ) -> RunLoopRes
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let next_mask: u16 = match gameplay {
+            true -> gameplay_input_mask(st.frames_done),
+            false -> st.last_input_mask
+        };
+        match gameplay && (next_mask != st.last_input_mask) {
+            true -> |gba_console|::set_keypad_pressed_mask(console, next_mask),
+            false -> {}
+        };
+        let disp: |fault|::StepDisposition = |gba_console|::run_gba_frame_with_cache(console, cache);
+        transition disp {
+            |fault|::StepDisposition::Completed ->
+                check_video_and_continue(console, cache, pcm_buf, remaining - 1u64, gameplay, allow_early_exit, st, next_mask),
+            _ ->
+                RunLoopRes {
+                    frames_done: st.frames_done +% 1u64,
+                    crashed: true,
+                    saw_video: st.saw_video,
+                    prev_fb_hash: st.prev_fb_hash,
+                    fb_changes: st.fb_changes,
+                    audio_nonzero: st.audio_nonzero,
+                    irq_serviced: st.irq_serviced,
+                    timers_active: st.timers_active,
+                    last_input_mask: next_mask
+                }
+        }
+    }
+
+    machine check_video_and_continue<'m>(
+        console: @mutable |gba_console|::GbaConsole<'m>,
+        cache: @mutable |memory_map|::GbaExecutionCache,
+        pcm_buf: @mutable [i16],
+        remaining: u64,
+        gameplay: bool8,
+        allow_early_exit: bool8,
+        st: RunLoopRes,
+        next_mask: u16
+    ) -> RunLoopRes
+        terminates by remaining
+        reaches none
+    {
+        let done: u64 = st.frames_done +% 1u64;
+        let cur_fb: u64 = |gba_console|::console_framebuffer_hash(@$console);
+        let fb_changed: bool8 = cur_fb != st.prev_fb_hash;
+        let next_fb_changes: u64 = match fb_changed {
+            true -> st.fb_changes +% 1u64,
+            false -> st.fb_changes
+        };
+
+        let n_pcm: u64 = |gba_console|::drain_console_audio(console, pcm_buf);
+        let aud_nz: bool8 = has_nonzero_i16(@$pcm_buf, n_pcm);
+        let next_aud_nz: u64 = match aud_nz {
+            true -> st.audio_nonzero +% 1u64,
+            false -> st.audio_nonzero
+        };
+
+        let irq_on: bool8 = (console.board.interrupts.ime != 0u16) && (console.board.interrupts.ie != 0u16) && (console.cpu.irq_r13_r14[1u64] != 0u32);
+        let next_irq: u64 = match irq_on {
+            true -> st.irq_serviced +% 1u64,
+            false -> st.irq_serviced
+        };
+
+        let tmr_on: bool8 = any_timer_enabled(@console.board.timers);
+        let next_tmr: u64 = match tmr_on {
+            true -> st.timers_active +% 1u64,
+            false -> st.timers_active
+        };
+
+        let should_probe: bool8 = (!st.saw_video) && ((done % 15u64) == 0u64);
+        let now_video: bool8 = match should_probe {
+            false -> st.saw_video,
+            true -> probe_has_video(@$console)
+        };
+        let in_undef: bool8 = ((console.cpu.cpsr & 0x1Fu32) == 0x1Bu32) && (console.cpu.gpr[15u64] <= 0x0000_0008u32);
+        let early_ok: bool8 = allow_early_exit && now_video && (done >= 90u64) && (!in_undef);
+        let next_st: RunLoopRes = RunLoopRes {
+            frames_done: done,
+            crashed: false,
+            saw_video: now_video,
+            prev_fb_hash: cur_fb,
+            fb_changes: next_fb_changes,
+            audio_nonzero: next_aud_nz,
+            irq_serviced: next_irq,
+            timers_active: next_tmr,
+            last_input_mask: next_mask
+        };
+        transition early_ok || in_undef {
+            true -> next_st,
+            false -> frame_loop(console, cache, pcm_buf, remaining, gameplay, allow_early_exit, next_st)
+        }
+    }
+
+    machine probe_has_video<'m>(
+        console: @|gba_console|::GbaConsole<'m>
+    ) -> bool8
+        reaches none
+    {
+        let dispcnt: u16 = console.board.ppu.dispcnt;
+        let forced_blank: bool8 = (dispcnt & |ppu|::DISPCNT_FORCED_BLANK) != 0u16;
+        transition forced_blank {
+            true -> false,
+            false -> check_fb_or_vram(console)
+        }
+    }
+
+    machine check_fb_or_vram<'m>(
+        console: @|gba_console|::GbaConsole<'m>
+    ) -> bool8
+        reaches none
+    {
+        let diff_px: u64 = count_distinct_from_corner(console.memory.framebuffer[..]);
+        transition diff_px > 0u64 {
+            true -> true,
+            false -> check_vram_and_pal(console)
+        }
+    }
+
+    machine check_vram_and_pal<'m>(
+        console: @|gba_console|::GbaConsole<'m>
+    ) -> bool8
+        reaches none
+    {
+        let vnz: u64 = count_nonzero_bytes(console.memory.vram[..]);
+        let pnz: u64 = count_nonzero_bytes(console.memory.palette_ram[..]);
+        (vnz > 64u64) && (pnz > 4u64)
+    }
+}

@@ -1,0 +1,678 @@
+// Console-agnostic delta rewind ring and capture/hold cadence state machine
+// (`reaches none`, zero heap allocations, POD `[copy]` records).
+//
+// Coordinates rolling base anchor slots, circular delta slot indices,
+// monotonic base generations, stale-base eviction and validation, step-back
+// restore planning, and frame-divider cadences shared across emulator hosts.
+
+public const REWIND_RING_MAX_BASES: u32 = 16u32;
+public const REWIND_RING_MAX_DELTAS: u32 = 256u32;
+
+public data RewindRingConfig [copy] {
+    base_capacity: u32;
+    delta_capacity: u32;
+    anchor_stride: u32;
+    capture_interval_frames: u32;
+    rewind_step_interval_frames: u32;
+}
+
+public data RewindCapturePlan [copy] {
+    valid: bool8;
+    needs_new_base: bool8;
+    base_slot_index: u32;
+    delta_slot_index: u32;
+    base_generation: u32;
+    evicted_count: u32;
+    entry_count: u32;
+}
+
+public data RewindRestorePlan [copy] {
+    valid: bool8;
+    is_base_anchor: bool8;
+    base_slot_index: u32;
+    delta_slot_index: u32;
+    base_generation: u32;
+    crossing_base_generation: bool8;
+    remaining_count: u32;
+}
+
+public data RewindRingState [copy] {
+    head_index: u32;
+    entry_count: u32;
+    active_base_slot: u32;
+    active_base_generation: u32;
+    entries_on_active_base: u32;
+    next_base_generation: u32;
+    rebase_count: u32;
+    capture_divider: u32;
+    rewind_step_divider: u32;
+    base_generations: [u32; 16];
+    entry_base_slots: [u8; 256];
+    entry_base_generations: [u32; 256];
+    entry_is_base: [bool8; 256];
+}
+
+machine clamp_u32(
+    value: u32,
+    min_value: u32,
+    max_value: u32
+) -> u32
+    reaches none
+{
+    transition {
+        value < min_value -> min_value,
+        value > max_value -> max_value,
+        _ -> value
+    }
+}
+
+machine max_u32(
+    left: u32,
+    right: u32
+) -> u32
+    reaches none
+{
+    transition left >= right {
+        true -> left,
+        false -> right
+    }
+}
+
+public machine default_rewind_ring_config(
+    base_capacity: u32,
+    delta_capacity: u32,
+    anchor_stride: u32,
+    capture_interval_frames: u32,
+    rewind_step_interval_frames: u32
+) -> RewindRingConfig
+    reaches none
+{
+    RewindRingConfig {
+        base_capacity: clamp_u32(base_capacity, 1u32, REWIND_RING_MAX_BASES),
+        delta_capacity: clamp_u32(delta_capacity, 1u32, REWIND_RING_MAX_DELTAS),
+        anchor_stride: max_u32(anchor_stride, 1u32),
+        capture_interval_frames: max_u32(capture_interval_frames, 1u32),
+        rewind_step_interval_frames: max_u32(rewind_step_interval_frames, 1u32)
+    }
+}
+
+public machine create_rewind_ring_state(
+) -> RewindRingState
+    reaches none
+{
+    RewindRingState {
+        head_index: 0u32,
+        entry_count: 0u32,
+        active_base_slot: 0u32,
+        active_base_generation: 0u32,
+        entries_on_active_base: 0u32,
+        next_base_generation: 1u32,
+        rebase_count: 0u32,
+        capture_divider: 0u32,
+        rewind_step_divider: 0u32,
+        ..
+    }
+}
+
+machine clear_base_generations(
+    state: @mutable RewindRingState
+)
+    reaches none
+{
+    step(state, 0u64);
+
+    machine step(
+        state: @mutable RewindRingState,
+        index: u64
+    )
+        requires index <= 16u64
+        terminates by 16u64 - index
+        reaches none
+    {
+        transition index < 16u64 {
+            false -> {},
+            true -> clear_one(state, index)
+        }
+    }
+
+    machine clear_one(
+        state: @mutable RewindRingState,
+        index: u64
+    )
+        requires index < 16u64
+        terminates by 16u64 - index
+        reaches none
+    {
+        state.base_generations[index] = 0u32;
+        step(state, index + 1u64);
+    }
+}
+
+machine clear_entry_metadata(
+    state: @mutable RewindRingState
+)
+    reaches none
+{
+    step(state, 0u64);
+
+    machine step(
+        state: @mutable RewindRingState,
+        index: u64
+    )
+        requires index <= 256u64
+        terminates by 256u64 - index
+        reaches none
+    {
+        transition index < 256u64 {
+            false -> {},
+            true -> clear_one(state, index)
+        }
+    }
+
+    machine clear_one(
+        state: @mutable RewindRingState,
+        index: u64
+    )
+        requires index < 256u64
+        terminates by 256u64 - index
+        reaches none
+    {
+        state.entry_base_slots[index] = 0u8;
+        state.entry_base_generations[index] = 0u32;
+        state.entry_is_base[index] = false;
+        step(state, index + 1u64);
+    }
+}
+
+public machine reset_rewind_ring(
+    state: @mutable RewindRingState
+)
+    reaches none
+{
+    state.head_index = 0u32;
+    state.entry_count = 0u32;
+    state.active_base_slot = 0u32;
+    state.active_base_generation = 0u32;
+    state.entries_on_active_base = 0u32;
+    state.next_base_generation = 1u32;
+    state.rebase_count = 0u32;
+    state.capture_divider = 0u32;
+    state.rewind_step_divider = 0u32;
+    clear_base_generations(state);
+    clear_entry_metadata(state);
+}
+
+public machine reset_rewind_cadence(
+    state: @mutable RewindRingState
+)
+    reaches none
+{
+    state.capture_divider = 0u32;
+    state.rewind_step_divider = 0u32;
+}
+
+public machine rewind_entry_count(
+    state: @RewindRingState
+) -> u32
+    reaches none
+{
+    state.entry_count
+}
+
+machine allocate_base_generation(
+    state: @mutable RewindRingState
+) -> u32
+    reaches none
+{
+    let assigned: u32 = match state.next_base_generation == 0u32 {
+        true -> 1u32,
+        false -> state.next_base_generation
+    };
+    let next_candidate: u32 = assigned +% 1u32;
+    state.next_base_generation = match next_candidate == 0u32 {
+        true -> 1u32,
+        false -> next_candidate
+    };
+    assigned
+}
+
+machine evict_entries_for_generation(
+    state: @mutable RewindRingState,
+    delta_capacity: u32,
+    stale_generation: u32
+) -> u32
+    requires delta_capacity >= 1u32 && delta_capacity <= REWIND_RING_MAX_DELTAS
+    reaches none
+{
+    transition stale_generation == 0u32 {
+        true -> 0u32,
+        false -> evict_loop(state, delta_capacity, stale_generation, state.entry_count, 0u32)
+    }
+
+    machine evict_loop(
+        state: @mutable RewindRingState,
+        delta_capacity: u32,
+        stale_generation: u32,
+        remaining_checks: u32,
+        evicted: u32
+    ) -> u32
+        requires delta_capacity >= 1u32 && delta_capacity <= REWIND_RING_MAX_DELTAS
+        terminates by remaining_checks
+        reaches none
+    {
+        let keep_checking: bool8 = (remaining_checks > 0u32) && (state.entry_count > 0u32);
+        transition keep_checking {
+            false -> evicted,
+            true -> check_head(state, delta_capacity, stale_generation, remaining_checks, evicted)
+        }
+    }
+
+    machine check_head(
+        state: @mutable RewindRingState,
+        delta_capacity: u32,
+        stale_generation: u32,
+        remaining_checks: u32,
+        evicted: u32
+    ) -> u32
+        requires delta_capacity >= 1u32 && delta_capacity <= REWIND_RING_MAX_DELTAS && remaining_checks > 0u32
+        terminates by remaining_checks
+        reaches none
+    {
+        let head_slot: u32 = state.head_index % delta_capacity;
+        let head_matches: bool8 = state.entry_base_generations[head_slot as u64] == stale_generation;
+        transition head_matches {
+            false -> evicted,
+            true -> pop_head(state, delta_capacity, stale_generation, remaining_checks, evicted)
+        }
+    }
+
+    machine pop_head(
+        state: @mutable RewindRingState,
+        delta_capacity: u32,
+        stale_generation: u32,
+        remaining_checks: u32,
+        evicted: u32
+    ) -> u32
+        requires delta_capacity >= 1u32 && delta_capacity <= REWIND_RING_MAX_DELTAS && remaining_checks > 0u32
+        terminates by remaining_checks
+        reaches none
+    {
+        state.head_index = (state.head_index +% 1u32) % delta_capacity;
+        state.entry_count = state.entry_count -| 1u32;
+        evict_loop(state, delta_capacity, stale_generation, remaining_checks - 1u32, evicted +% 1u32)
+    }
+}
+
+machine count_entries_for_generation(
+    state: @RewindRingState,
+    delta_capacity: u32,
+    target_generation: u32
+) -> u32
+    requires delta_capacity >= 1u32 && delta_capacity <= REWIND_RING_MAX_DELTAS
+    reaches none
+{
+    let bounded_count: u32 = clamp_u32(state.entry_count, 0u32, delta_capacity);
+    scan(state, delta_capacity, target_generation, 0u32, bounded_count, 0u32)
+
+    machine scan(
+        state: @RewindRingState,
+        delta_capacity: u32,
+        target_generation: u32,
+        offset: u32,
+        limit: u32,
+        matched: u32
+    ) -> u32
+        requires delta_capacity >= 1u32 && delta_capacity <= REWIND_RING_MAX_DELTAS && offset <= limit
+        terminates by limit - offset
+        reaches none
+    {
+        transition offset < limit {
+            false -> matched,
+            true -> inspect_one(state, delta_capacity, target_generation, offset, limit, matched)
+        }
+    }
+
+    machine inspect_one(
+        state: @RewindRingState,
+        delta_capacity: u32,
+        target_generation: u32,
+        offset: u32,
+        limit: u32,
+        matched: u32
+    ) -> u32
+        requires delta_capacity >= 1u32 && delta_capacity <= REWIND_RING_MAX_DELTAS && offset < limit
+        terminates by limit - offset
+        reaches none
+    {
+        let slot: u32 = (state.head_index +% offset) % delta_capacity;
+        let next_matched: u32 = match state.entry_base_generations[slot as u64] == target_generation {
+            true -> matched +% 1u32,
+            false -> matched
+        };
+        scan(state, delta_capacity, target_generation, offset + 1u32, limit, next_matched)
+    }
+}
+
+public machine plan_capture_with_rebase(
+    config: RewindRingConfig,
+    state: @mutable RewindRingState,
+    force_new_base: bool8
+) -> RewindCapturePlan
+    reaches none
+{
+    let valid_config: bool8 = (config.base_capacity >= 1u32) && (config.base_capacity <= REWIND_RING_MAX_BASES) && (config.delta_capacity >= 1u32)
+        && (config.delta_capacity <= REWIND_RING_MAX_DELTAS);
+    transition valid_config {
+        false ->
+            RewindCapturePlan {
+                valid: false,
+                needs_new_base: false,
+                base_slot_index: 0u32,
+                delta_slot_index: 0u32,
+                base_generation: 0u32,
+                evicted_count: 0u32,
+                entry_count: state.entry_count
+            },
+        true -> plan_valid(config, state, force_new_base)
+    }
+
+    machine plan_valid(
+        config: RewindRingConfig,
+        state: @mutable RewindRingState,
+        force_new_base: bool8
+    ) -> RewindCapturePlan
+        requires config.base_capacity >= 1u32
+            && config.base_capacity <= REWIND_RING_MAX_BASES
+            && config.delta_capacity >= 1u32
+            && config.delta_capacity <= REWIND_RING_MAX_DELTAS
+        reaches none
+    {
+        let stride: u32 = max_u32(config.anchor_stride, 1u32);
+        let active_slot: u32 = state.active_base_slot % config.base_capacity;
+        let active_gen: u32 = state.base_generations[active_slot as u64];
+        let has_active_base: bool8 = (state.entry_count > 0u32) && (active_gen != 0u32) && (active_gen == state.active_base_generation);
+        let stride_reached: bool8 = (stride <= 1u32) || (state.entries_on_active_base >= stride);
+        let needs_new_base: bool8 = (!has_active_base) || force_new_base || stride_reached;
+        transition needs_new_base {
+            true -> capture_new_base(config, state, active_slot, has_active_base),
+            false -> capture_delta(config, state, active_slot, active_gen)
+        }
+    }
+
+    machine capture_new_base(
+        config: RewindRingConfig,
+        state: @mutable RewindRingState,
+        active_slot: u32,
+        is_rebase: bool8
+    ) -> RewindCapturePlan
+        requires config.base_capacity >= 1u32
+            && config.base_capacity <= REWIND_RING_MAX_BASES
+            && config.delta_capacity >= 1u32
+            && config.delta_capacity <= REWIND_RING_MAX_DELTAS
+        reaches none
+    {
+        let target_base_slot: u32 = match is_rebase {
+            false -> 0u32,
+            true -> (active_slot +% 1u32) % config.base_capacity
+        };
+        let old_gen: u32 = state.base_generations[target_base_slot as u64];
+        let evicted_stale: u32 = evict_entries_for_generation(state, config.delta_capacity, old_gen);
+        let new_gen: u32 = allocate_base_generation(state);
+        state.base_generations[target_base_slot as u64] = new_gen;
+        state.active_base_slot = target_base_slot;
+        state.active_base_generation = new_gen;
+        state.entries_on_active_base = 1u32;
+        match is_rebase {
+            true -> {
+                state.rebase_count = state.rebase_count +% 1u32;
+            },
+            false -> {}
+        };
+        let evicted_full: u32 = match state.entry_count >= config.delta_capacity {
+            true -> {
+                state.head_index = (state.head_index +% 1u32) % config.delta_capacity;
+                state.entry_count = config.delta_capacity - 1u32;
+                1u32
+            },
+            false -> 0u32
+        };
+        let delta_slot: u32 = (state.head_index +% state.entry_count) % config.delta_capacity;
+        state.entry_base_slots[delta_slot as u64] = target_base_slot as u8;
+        state.entry_base_generations[delta_slot as u64] = new_gen;
+        state.entry_is_base[delta_slot as u64] = true;
+        state.entry_count = state.entry_count +% 1u32;
+        RewindCapturePlan {
+            valid: true,
+            needs_new_base: true,
+            base_slot_index: target_base_slot,
+            delta_slot_index: delta_slot,
+            base_generation: new_gen,
+            evicted_count: evicted_stale +% evicted_full,
+            entry_count: state.entry_count
+        }
+    }
+
+    machine capture_delta(
+        config: RewindRingConfig,
+        state: @mutable RewindRingState,
+        active_slot: u32,
+        active_gen: u32
+    ) -> RewindCapturePlan
+        requires config.base_capacity >= 1u32
+            && config.base_capacity <= REWIND_RING_MAX_BASES
+            && config.delta_capacity >= 1u32
+            && config.delta_capacity <= REWIND_RING_MAX_DELTAS
+            && active_slot < config.base_capacity
+        reaches none
+    {
+        let evicted_full: u32 = match state.entry_count >= config.delta_capacity {
+            true -> {
+                state.head_index = (state.head_index +% 1u32) % config.delta_capacity;
+                state.entry_count = config.delta_capacity - 1u32;
+                1u32
+            },
+            false -> 0u32
+        };
+        let delta_slot: u32 = (state.head_index +% state.entry_count) % config.delta_capacity;
+        state.entry_base_slots[delta_slot as u64] = active_slot as u8;
+        state.entry_base_generations[delta_slot as u64] = active_gen;
+        state.entry_is_base[delta_slot as u64] = false;
+        state.entry_count = state.entry_count +% 1u32;
+        state.entries_on_active_base = state.entries_on_active_base +% 1u32;
+        RewindCapturePlan {
+            valid: true,
+            needs_new_base: false,
+            base_slot_index: active_slot,
+            delta_slot_index: delta_slot,
+            base_generation: active_gen,
+            evicted_count: evicted_full,
+            entry_count: state.entry_count
+        }
+    }
+}
+
+public machine plan_capture(
+    config: RewindRingConfig,
+    state: @mutable RewindRingState
+) -> RewindCapturePlan
+    reaches none
+{
+    plan_capture_with_rebase(config, state, false)
+}
+
+public machine plan_restore_step(
+    config: RewindRingConfig,
+    state: @mutable RewindRingState
+) -> RewindRestorePlan
+    reaches none
+{
+    let ready: bool8 = (config.base_capacity >= 1u32) && (config.base_capacity <= REWIND_RING_MAX_BASES) && (config.delta_capacity >= 1u32) && (config.delta_capacity <= REWIND_RING_MAX_DELTAS)
+        && (state.entry_count > 0u32);
+    transition ready {
+        false ->
+            RewindRestorePlan {
+                valid: false,
+                is_base_anchor: false,
+                base_slot_index: 0u32,
+                delta_slot_index: 0u32,
+                base_generation: 0u32,
+                crossing_base_generation: false,
+                remaining_count: 0u32
+            },
+        true -> pop_latest(config, state)
+    }
+
+    machine pop_latest(
+        config: RewindRingConfig,
+        state: @mutable RewindRingState
+    ) -> RewindRestorePlan
+        requires config.base_capacity >= 1u32
+            && config.base_capacity <= REWIND_RING_MAX_BASES
+            && config.delta_capacity >= 1u32
+            && config.delta_capacity <= REWIND_RING_MAX_DELTAS
+            && state.entry_count > 0u32
+        reaches none
+    {
+        let top_slot: u32 = (state.head_index +% (state.entry_count - 1u32)) % config.delta_capacity;
+        let entry_base: u32 = state.entry_base_slots[top_slot as u64] as u32;
+        let entry_gen: u32 = state.entry_base_generations[top_slot as u64];
+        let entry_is_base: bool8 = state.entry_is_base[top_slot as u64];
+        let base_in_range: bool8 = (entry_base < config.base_capacity) && (entry_base < REWIND_RING_MAX_BASES);
+        transition base_in_range {
+            false -> reject_stale(state, entry_base, top_slot, entry_gen),
+            true -> check_base_gen(config, state, entry_base, top_slot, entry_gen, entry_is_base)
+        }
+    }
+
+    machine check_base_gen(
+        config: RewindRingConfig,
+        state: @mutable RewindRingState,
+        entry_base: u32,
+        top_slot: u32,
+        entry_gen: u32,
+        entry_is_base: bool8
+    ) -> RewindRestorePlan
+        requires config.delta_capacity >= 1u32
+            && config.delta_capacity <= REWIND_RING_MAX_DELTAS
+            && state.entry_count > 0u32
+            && entry_base < REWIND_RING_MAX_BASES
+        reaches none
+    {
+        let base_matches: bool8 = (entry_gen != 0u32) && (state.base_generations[entry_base as u64] == entry_gen);
+        transition base_matches {
+            false -> reject_stale(state, entry_base, top_slot, entry_gen),
+            true -> accept_pop(config, state, entry_base, top_slot, entry_gen, entry_is_base)
+        }
+    }
+
+    machine reject_stale(
+        state: @mutable RewindRingState,
+        entry_base: u32,
+        top_slot: u32,
+        entry_gen: u32
+    ) -> RewindRestorePlan
+        requires state.entry_count > 0u32
+        reaches none
+    {
+        state.entry_count = state.entry_count - 1u32;
+        match state.entry_count == 0u32 {
+            true -> {
+                clear_base_generations(state);
+                state.active_base_slot = 0u32;
+                state.active_base_generation = 0u32;
+                state.entries_on_active_base = 0u32;
+            },
+            false -> {}
+        };
+        RewindRestorePlan {
+            valid: false,
+            is_base_anchor: false,
+            base_slot_index: entry_base,
+            delta_slot_index: top_slot,
+            base_generation: entry_gen,
+            crossing_base_generation: false,
+            remaining_count: state.entry_count
+        }
+    }
+
+    machine accept_pop(
+        config: RewindRingConfig,
+        state: @mutable RewindRingState,
+        entry_base: u32,
+        top_slot: u32,
+        entry_gen: u32,
+        entry_is_base: bool8
+    ) -> RewindRestorePlan
+        requires config.delta_capacity >= 1u32 && config.delta_capacity <= REWIND_RING_MAX_DELTAS && state.entry_count > 0u32
+        reaches none
+    {
+        let crossing: bool8 = (entry_base != state.active_base_slot) || (entry_gen != state.active_base_generation);
+        state.entry_count = state.entry_count - 1u32;
+        match state.entry_count == 0u32 {
+            true -> {
+                clear_base_generations(state);
+                state.active_base_slot = 0u32;
+                state.active_base_generation = 0u32;
+                state.entries_on_active_base = 0u32;
+            },
+            false -> {
+                state.active_base_slot = entry_base;
+                state.active_base_generation = entry_gen;
+                state.entries_on_active_base = count_entries_for_generation(@$state, config.delta_capacity, entry_gen);
+            }
+        };
+        RewindRestorePlan {
+            valid: true,
+            is_base_anchor: entry_is_base,
+            base_slot_index: entry_base,
+            delta_slot_index: top_slot,
+            base_generation: entry_gen,
+            crossing_base_generation: crossing,
+            remaining_count: state.entry_count
+        }
+    }
+}
+
+public machine advance_capture_cadence(
+    config: RewindRingConfig,
+    state: @mutable RewindRingState
+) -> bool8
+    reaches none
+{
+    let interval: u32 = max_u32(config.capture_interval_frames, 1u32);
+    let triggered: bool8 = match state.entry_count == 0u32 {
+        true -> {
+            state.capture_divider = 0u32;
+            true
+        },
+        false -> {
+            state.capture_divider = state.capture_divider +% 1u32;
+            match state.capture_divider >= interval {
+                true -> {
+                    state.capture_divider = 0u32;
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    triggered
+}
+
+public machine advance_rewind_hold_cadence(
+    config: RewindRingConfig,
+    state: @mutable RewindRingState
+) -> bool8
+    reaches none
+{
+    let interval: u32 = max_u32(config.rewind_step_interval_frames, 1u32);
+    state.rewind_step_divider = state.rewind_step_divider +% 1u32;
+    let triggered: bool8 = match state.rewind_step_divider >= interval {
+        true -> {
+            state.rewind_step_divider = 0u32;
+            true
+        },
+        false -> false
+    };
+    triggered
+}

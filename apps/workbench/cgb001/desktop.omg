@@ -1,21 +1,16 @@
 // Pure-Omega native desktop host for the Sculpted CGB-001 Game Boy Color Workbench.
-// Features live Apple Metal Hardware Triangle-Mesh PBR + Dual-Kawase GUI2 frosted-glass
-// presentation (automatic CPU fallback), OS-page-backed allocation, `--rom FILE.gbc|FILE.gb|FILE.zip`,
-// and `--snapshot-metal HERO.ppm WB_PICKER.ppm`.
+// Delegates Metal PBR/GUI2 presentation, PPM screenshot export, and CLI argument parsing
+// to `{nostalgia_metal_host}` and USB-HID/gamepad polling to `{nostalgia_desktop_input}`.
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/authority/process_authority.omg as streams;
 use {omega}/language/core/authority/time_authority.omg as time;
-use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/memory/unsafe.omg;
 use {omega}/language/core/process/process_exit.omg as process;
-use {system}/arguments/arguments.omg as argv;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg as err;
-use {system}/filesystem/filesystem.omg as fs;
-use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/time/clock.omg;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
@@ -23,191 +18,58 @@ use {window}/window.omg;
 use {window}/input.omg as keys;
 use {nostalgia_media_archives}/zip.omg as rom_zip;
 use {gpu}/gpu.omg as gpu_types;
-use {gpu}/presentation.omg as gpu_pres;
-use {gpu}/recording.omg as gpu_rec;
 use {gpu}/resources.omg as gpu_res;
-use {gpu}/submission.omg as gpu_sub;
 use {fabrica_rendering_gpu}/mesh_pass.omg;
 use {fabrica_inspector}/chrome.omg;
-use {gui_backend_gpu}/surface_pass.omg as ui_gpu;
 use {nostalgia_console_gbc_hardware}/enclosure/cgb001_mesh.omg as cm;
-use {nostalgia_desktop_keymap}/desktop_keymap.omg as dkeymap;
 use {nostalgia_host_input}/gamepad.omg as host_gamepad;
 use {nostalgia_host_input}/remap.omg as input_remap;
-use {nostalgia_host_input_macos}/gamepad_macos.omg as gpad_mac;
+use {nostalgia_desktop_input}/desktop_input.omg;
+use {nostalgia_desktop_keymap}/desktop_keymap.omg as dkeymap;
+use {nostalgia_metal_host}/cli_args.omg;
+use {nostalgia_metal_host}/metal_host.omg;
+use {nostalgia_metal_host}/screenshot.omg;
 use {nostalgia_studio_shell}/types.omg as shell_types;
 use {nostalgia_studio_shell}/studio_shell.omg;
 use workbench.omg;
 
-const START_WIDTH: u32 = 1120u32;
-const START_HEIGHT: u32 = 700u32;
-const MAX_WIDTH: u32 = 1920u32;
-const MAX_HEIGHT: u32 = 1200u32;
-const MAX_RGBA_BYTES: u64 = 9216000u64;
-const MAX_RGB_WORDS: u64 = 2304000u64;
 const MAX_DESKTOP_ROM_BYTES: u64 = 8388608u64;
 const MESH_SCRATCH_WORDS: u64 = 655360u64;
 const LCD_RGBA_BYTES: u64 = 92160u64;
+const LCD_WIDTH: u32 = 160u32;
+const LCD_HEIGHT: u32 = 144u32;
 
-data MetalState {
-    device: |gpu_types|::Device;
-    surface: |gpu_types|::Surface;
-    ui_renderer: |ui_gpu|::MetalSurfaceRenderer;
-    scene_color: |gpu_types|::Texture;
-    bg_2d: |gpu_types|::Texture;
-    scene_w: u32;
-    scene_h: u32;
-    bg_2d_w: u32;
-    bg_2d_h: u32;
-    width: u32;
-    height: u32;
-    uploaded_gen: u32;
-    uploaded_pcb_gen: u32;
-    active: bool8;
-}
-
-data RomLaunch [copy] {
-    case Builtin;
-    case Loaded(length: u64);
-    case SnapshotMetal;
-    case SnapshotInputHud;
-    case Invalid;
-}
-
-data Pump [copy] {
-    case More;
-    case Wait;
-    case Closed;
-    case Failed;
-}
-
-machine usb_to_key(
-    physical: u32
-) -> u32 {
-    let letter: bool8 = physical >= 4u32 && physical <= 29u32;
-    let digit: bool8 = physical >= 30u32 && physical <= 38u32;
-    transition {
-        letter -> 65u32 +| (physical -| 4u32),
-        digit -> 49u32 +| (physical -| 30u32),
-        physical == 39u32 -> 48u32,
-        physical == 40u32 -> 13u32,
-        physical == 41u32 -> 27u32,
-        physical == 42u32 -> 8u32,
-        physical == 43u32 -> 9u32,
-        physical == 44u32 -> 32u32,
-        physical == 62u32 -> 116u32,
-        physical == 66u32 -> 120u32,
-        physical == 79u32 -> 39u32,
-        physical == 80u32 -> 37u32,
-        physical == 81u32 -> 40u32,
-        physical == 82u32 -> 38u32,
-        physical == 225u32 || physical == 229u32 -> 16u32,
-        _ -> 0u32
-    }
-}
-
-machine read_rom_arg(
-    out: @mutable [u8],
+machine load_gbc_rom_file(
+    path: @[u8],
+    rom_out: @mutable [u8],
     zip_scratch: @mutable [u8]
-) -> RomLaunch
-    blocks?
-    reaches |streams|::ProcessArguments + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable option: [u8; 24];
-    mutable path: [u8; 4096];
-    mutable extra: [u8; 1];
-    let first: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(1u64, @mutable option[..]);
-    let res: RomLaunch = match first {
-        |argv|::ArgumentRead::End -> RomLaunch::Builtin,
-        |argv|::ArgumentRead::Ok { length } if length <= option.length -> {
-            let is_snap: bool8 = |slice|::bytes_equal(@option[..length], "--snapshot-metal");
-            let is_snap_hud: bool8 = |slice|::bytes_equal(@option[..length], "--snapshot-input-hud");
-            let flag: bool8 = |slice|::bytes_equal(@option[..length], "--rom");
-            match {
-                is_snap -> RomLaunch::SnapshotMetal,
-                is_snap_hud -> RomLaunch::SnapshotInputHud,
-                _ -> {
-                    let file: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(2u64, @mutable path[..]);
-                    let end: bool8 = match |argv|::ProcessArgumentReader::read_argument(3u64, @mutable extra[..]) {
-                        |argv|::ArgumentRead::End -> true,
-                        _ -> false
-                    };
-                    match file {
-                        |argv|::ArgumentRead::Ok { length as plen } if flag && end && plen > 0u64 && plen <= path.length -> {
-                            let p: @[u8] = @path[..plen];
-                            match |bytes|::no_nul(p) {
-                                false -> RomLaunch::Invalid,
-                                true ->
-                                    match blocks? |fs|::Filesystem::read_all(p as + |paths|::Path, zip_scratch, zip_scratch.length) {
-                                        |fs|::IoResult::Ok { count } if count > 0u64 && count <= zip_scratch.length ->
-                                            match |rom_zip|::is_zip_archive(@zip_scratch[..count]) {
-                                                true -> {
-                                                    let zres: |rom_zip|::ZipExtractResult = |rom_zip|::extract_member_by_extensions(@zip_scratch[..count], ".gb", ".gbc", out);
-                                                    match zres.status == |rom_zip|::ZipExtractStatus::Ok && zres.bytes_written > 0u64 && zres.bytes_written <= out.length {
-                                                        true -> RomLaunch::Loaded { length: zres.bytes_written },
-                                                        false -> RomLaunch::Invalid
-                                                    }
-                                                },
-                                                false ->
-                                                    match count <= out.length {
-                                                        true -> {
-                                                            _ = |slice|::copy_range::<u8>(@zip_scratch[..count], out, 0u64, 0u64, count);
-                                                            RomLaunch::Loaded { length: count }
-                                                        },
-                                                        false -> RomLaunch::Invalid
-                                                    }
-                                            },
-                                        _ -> RomLaunch::Invalid
-                                    }
-                            }
-                        },
-                        _ -> RomLaunch::Invalid
-                    }
-                }
-            }
-        },
-        _ -> RomLaunch::Invalid
-    };
-    res
-}
-
-machine write_export_file(
-    app: @|workbench|::Session,
-    bufs: @|workbench|::SessionBuffers
-) -> bool8
+) -> |screenshot|::FileReadResult
     blocks?
     terminates?
-    reaches |streams|::StandardOutput + |streams|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    let len: u64 = app.export_len;
-    let nlen: u64 = app.export_name_len;
-    let valid: bool8 = len > 0u64 && len <= bufs.export_buf.length && nlen > 0u64 && nlen <= app.export_name.length;
-    match valid {
-        false -> {},
-        true -> {
-            let name: @[u8] = @app.export_name[..nlen];
-            let data: @[u8] = @bufs.export_buf[..len];
-            let wrote: bool8 = match |bytes|::no_nul(name) {
-                false -> false,
-                true ->
-                    match blocks? |fs|::Filesystem::write_all(name as + |paths|::Path, data) {
-                        |fs|::UnitResult::Ok -> true,
-                        _ -> false
-                    }
-            };
-            match wrote {
+    let result: |screenshot|::FileReadResult = match blocks? |screenshot|::read_file_into_slice(path, zip_scratch) {
+        |screenshot|::FileReadResult::Ok { length } if length > 0u64 && length <= zip_scratch.length ->
+            match |rom_zip|::is_zip_archive(@zip_scratch[..length]) {
                 true -> {
-                    |console|::Console::write("Exported ");
-                    |console|::Console::write_line(name);
+                    let extracted: |rom_zip|::ZipExtractResult = |rom_zip|::extract_member_by_extensions(@zip_scratch[..length], ".gb", ".gbc", rom_out);
+                    match extracted.status == |rom_zip|::ZipExtractStatus::Ok && extracted.bytes_written > 0u64 && extracted.bytes_written <= rom_out.length {
+                        true -> |screenshot|::FileReadResult::Ok { length: extracted.bytes_written },
+                        false -> |screenshot|::FileReadResult::Failed
+                    }
                 },
-                false -> {
-                    |err|::ErrorConsole::write("Failed to write export file: ");
-                    |err|::ErrorConsole::write_line(name);
-                }
-            };
-        }
+                false ->
+                    match length <= rom_out.length {
+                        true -> {
+                            _ = |slice|::copy_range::<u8>(@zip_scratch[..length], rom_out, 0u64, 0u64, length);
+                            |screenshot|::FileReadResult::Ok { length: length }
+                        },
+                        false -> |screenshot|::FileReadResult::Failed
+                    }
+            },
+        _ -> |screenshot|::FileReadResult::Failed
     };
-    valid
+    result
 }
 
 machine flush_export(
@@ -218,9 +80,13 @@ machine flush_export(
     terminates?
     reaches |streams|::StandardOutput + |streams|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    let had: bool8 = blocks? write_export_file(app, bufs);
-    match had {
-        true -> |workbench|::clear_export(app),
+    let len: u64 = app.export_len;
+    let nlen: u64 = app.export_name_len;
+    match len > 0u64 && len <= bufs.export_buf.length && nlen > 0u64 && nlen <= app.export_name.length {
+        true -> {
+            _ = blocks? |screenshot|::write_export_buffer(@app.export_name[..nlen], @bufs.export_buf[..len]);
+            |workbench|::clear_export(app);
+        },
         false -> {}
     };
 }
@@ -249,7 +115,7 @@ machine flush_host_actions(
     }
 }
 
-machine update(
+machine handle_window_event(
     app: @mutable |workbench|::Session,
     bufs: @mutable |workbench|::SessionBuffers,
     event: @|window|::Event
@@ -265,14 +131,14 @@ machine update(
             app.ui_dirty = true;
         },
         kind == |keys|::KEY && event.input.pressed -> {
-            let code: u32 = usb_to_key(event.input.physical);
+            let code: u32 = |desktop_input|::usb_hid_to_nostalgia_key(event.input.physical, false);
             match code != 0u32 {
                 true -> |workbench|::key_down(app, bufs, code, event.input.repeated),
                 false -> {}
             };
         },
         kind == |keys|::KEY && !event.input.pressed -> {
-            let code: u32 = usb_to_key(event.input.physical);
+            let code: u32 = |desktop_input|::usb_hid_to_nostalgia_key(event.input.physical, false);
             match code != 0u32 {
                 true -> |workbench|::key_up(app, code),
                 false -> {}
@@ -285,193 +151,49 @@ machine update(
     };
 }
 
-machine dimensions(
+machine sync_window_dimensions(
     win: @|window|::Window,
     app: @mutable |workbench|::Session
 ) {
-    let width: u32 = win.client_width;
-    let height: u32 = win.client_height;
-    app.width = match {
-        width == 0u32 -> START_WIDTH,
-        width < MAX_WIDTH -> width,
-        _ -> MAX_WIDTH
-    };
-    app.height = match {
-        height == 0u32 -> START_HEIGHT,
-        height < MAX_HEIGHT -> height,
-        _ -> MAX_HEIGHT
-    };
+    app.width = |metal_host|::clamp_window_dimension(win.client_width, |metal_host|::DEFAULT_START_WIDTH, |metal_host|::DEFAULT_MAX_WIDTH);
+    app.height = |metal_host|::clamp_window_dimension(win.client_height, |metal_host|::DEFAULT_START_HEIGHT, |metal_host|::DEFAULT_MAX_HEIGHT);
 }
 
-machine poll(
+machine poll_events(
     win: @mutable |window|::Window,
     app: @mutable |workbench|::Session,
     bufs: @mutable |workbench|::SessionBuffers,
     remaining: u64
-) -> Pump
+) -> |metal_host|::WindowPumpStatus
     terminates?
 {
     mutable event: |window|::Event;
     let ready: bool8 = |window|::WindowHost::poll(win, @mutable event);
-    let has_overlay: bool8 = app.studio_shell.modal.open || app.studio_shell.shell_picker.open || app.studio_shell.display_picker.open || app.studio_shell.search_field.focused
-        || app.studio_shell.input_hud_open || app.studio_shell.rebind.listening;
+    let has_overlay: bool8 = |metal_host|::has_blocking_overlay(@app.studio_shell, false);
     let escape_quit: bool8 = ready && event.kind == |keys|::KEY && event.input.pressed && event.input.physical == 41u32 && !has_overlay;
     match ready {
         true -> {
             match event.kind == |window|::RESIZED {
-                true -> dimensions(win, app),
+                true -> sync_window_dimensions(win, app),
                 false -> {}
             };
-            update(app, bufs, @event);
+            handle_window_event(app, bufs, @event);
         },
         false -> {}
     };
     transition {
-        !ready -> Pump::Wait,
-        event.kind == |window|::DISCONNECTED -> Pump::Failed,
-        event.kind == |window|::CLOSE_REQUESTED || escape_quit -> Pump::Closed,
-        remaining == 0u64 -> Pump::More,
-        _ -> poll(win, app, bufs, remaining - 1u64)
+        !ready -> |metal_host|::WindowPumpStatus::Wait,
+        event.kind == |window|::DISCONNECTED -> |metal_host|::WindowPumpStatus::Failed,
+        event.kind == |window|::CLOSE_REQUESTED || escape_quit -> |metal_host|::WindowPumpStatus::Closed,
+        remaining == 0u64 -> |metal_host|::WindowPumpStatus::More,
+        _ -> poll_events(win, app, bufs, remaining - 1u64)
     }
-}
-
-machine ensure_scene_color(
-    metal: @mutable MetalState,
-    width: u32,
-    height: u32
-) -> bool8
-    reaches |unsafe|::ForeignCodeExecution
-{
-    let ok: bool8 = match metal.scene_w == width && metal.scene_h == height && metal.scene_w > 0u32 {
-        true -> true,
-        false -> {
-            _ = |gpu_res|::destroy_texture(@mutable metal.scene_color);
-            let created: bool8 = |gpu_res|::create_texture(@metal.device, @mutable metal.scene_color, width, height, true);
-            match created {
-                true -> {
-                    metal.scene_w = width;
-                    metal.scene_h = height;
-                },
-                false -> {
-                    metal.scene_w = 0u32;
-                    metal.scene_h = 0u32;
-                }
-            };
-            created
-        }
-    };
-    ok
-}
-
-machine upload_bg_2d(
-    metal: @mutable MetalState,
-    rgba: @[u8],
-    width: u32,
-    height: u32
-) -> bool8
-    reaches |unsafe|::ForeignCodeExecution
-{
-    let expected: u64 = (width as u64) *| (height as u64) *| 4u64;
-    let ok: bool8 = match {
-        width == 0u32 || height == 0u32 || rgba.length != expected -> false,
-        metal.bg_2d_w == width && metal.bg_2d_h == height -> |gpu_res|::update_texture(@mutable metal.bg_2d, rgba),
-        _ -> {
-            _ = |gpu_res|::destroy_texture(@mutable metal.bg_2d);
-            let created: bool8 = |gpu_res|::sampled_texture(@metal.device, @mutable metal.bg_2d, width, height, rgba);
-            match created {
-                true -> {
-                    metal.bg_2d_w = width;
-                    metal.bg_2d_h = height;
-                },
-                false -> {
-                    metal.bg_2d_w = 0u32;
-                    metal.bg_2d_h = 0u32;
-                }
-            };
-            created
-        }
-    };
-    ok
-}
-
-machine init_metal(
-    win: @|window|::Window,
-    app: @mutable |workbench|::Session,
-    metal: @mutable MetalState,
-    renderer: @mutable |mesh_pass|::MetalMeshRenderer
-)
-    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
-{
-    metal.active = false;
-    metal.width = 0u32;
-    metal.height = 0u32;
-    metal.scene_w = 0u32;
-    metal.scene_h = 0u32;
-    metal.bg_2d_w = 0u32;
-    metal.bg_2d_h = 0u32;
-    metal.uploaded_gen = 0u32;
-    metal.uploaded_pcb_gen = 0u32;
-    let can_mac: bool8 = win.backend == 4u32 && win.mac.view != 0u64 && app.width > 0u32 && app.height > 0u32;
-    match can_mac {
-        false -> |workbench|::set_gpu_mode(app, |workbench|::GPU_CPU),
-        true -> {
-            let dev_ok: bool8 = |gpu_res|::open(@mutable metal.device);
-            let surf_ok: bool8 = dev_ok && |gpu_pres|::attach(@metal.device, @mutable metal.surface, win.mac.view, app.width, app.height);
-            let pass_ok: bool8 = surf_ok && |mesh_pass|::open(renderer, @metal.device) && |mesh_pass|::ensure_msaa_targets(
-                renderer,
-                @metal.device,
-                app.width,
-                app.height
-            ) && |ui_gpu|::open(@mutable metal.ui_renderer, @metal.device) && ensure_scene_color(metal, app.width, app.height);
-            match pass_ok {
-                true -> {
-                    metal.active = true;
-                    metal.width = app.width;
-                    metal.height = app.height;
-                    |workbench|::set_gpu_mode(app, |workbench|::GPU_METAL);
-                },
-                false -> {
-                    |ui_gpu|::close(@mutable metal.ui_renderer);
-                    _ = |gpu_res|::destroy_texture(@mutable metal.scene_color);
-                    _ = |gpu_res|::destroy_texture(@mutable metal.bg_2d);
-                    |mesh_pass|::close(renderer);
-                    |gpu_pres|::detach(@mutable metal.surface);
-                    |gpu_res|::close(@mutable metal.device);
-                    metal.active = false;
-                    |workbench|::set_gpu_mode(app, |workbench|::GPU_CPU);
-                }
-            };
-        }
-    };
-}
-
-machine close_metal(
-    metal: @mutable MetalState,
-    renderer: @mutable |mesh_pass|::MetalMeshRenderer
-)
-    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
-{
-    |ui_gpu|::close(@mutable metal.ui_renderer);
-    _ = |gpu_res|::destroy_texture(@mutable metal.scene_color);
-    _ = |gpu_res|::destroy_texture(@mutable metal.bg_2d);
-    |mesh_pass|::close(renderer);
-    |gpu_pres|::detach(@mutable metal.surface);
-    |gpu_res|::close(@mutable metal.device);
-    metal.active = false;
-    metal.width = 0u32;
-    metal.height = 0u32;
-    metal.scene_w = 0u32;
-    metal.scene_h = 0u32;
-    metal.bg_2d_w = 0u32;
-    metal.bg_2d_h = 0u32;
-    metal.uploaded_gen = 0u32;
-    metal.uploaded_pcb_gen = 0u32;
 }
 
 machine prepare_metal_backdrop(
     app: @mutable |workbench|::Session,
     bufs: @mutable |workbench|::SessionBuffers,
-    metal: @mutable MetalState,
+    metal: @mutable |metal_host|::MetalHostState,
     renderer: @mutable |mesh_pass|::MetalMeshRenderer,
     rgba: @mutable [u8],
     scratch_words: @mutable [u32],
@@ -485,89 +207,44 @@ machine prepare_metal_backdrop(
     let painted: bool8 = |workbench|::paint_rgba(app, bufs, rgba);
     let ok: bool8 = match {
         !painted -> false,
-        app.active_view == |chrome|::VIEW_3D -> {
-            let mesh_ok: bool8 = match metal.uploaded_gen == app.mesh_generation && renderer.mesh_ready {
-                true -> true,
-                false -> {
-                    let up: bool8 = |mesh_pass|::upload_mesh(
-                        renderer,
-                        @metal.device,
-                        @bufs.mesh_verts[..],
-                        app.mesh_scene.vcount,
-                        @bufs.opaque_idx[..],
-                        app.mesh_scene.opaque_icount,
-                        @bufs.xray_idx[..],
-                        app.mesh_scene.xray_icount,
-                        @bufs.trans_idx[..],
-                        app.mesh_scene.trans_icount,
-                        scratch_words
-                    );
-                    match up {
-                        true -> {
-                            metal.uploaded_gen = app.mesh_generation;
-                        },
-                        false -> {}
-                    };
-                    up
-                }
-            };
-            let pcb_ok: bool8 = mesh_ok && match metal.uploaded_pcb_gen == app.pcb_tex_gen && renderer.pcb_width == |cm|::PCB_TEX_W {
-                true -> true,
-                false -> {
-                    let up_p: bool8 = |mesh_pass|::update_pcb_rgba(renderer, @metal.device, @bufs.pcb_tex_rgba[..], |cm|::PCB_TEX_W, |cm|::PCB_TEX_H);
-                    match up_p {
-                        true -> {
-                            metal.uploaded_pcb_gen = app.pcb_tex_gen;
-                        },
-                        false -> {}
-                    };
-                    up_p
-                }
-            };
-            let lcd_ok: bool8 = pcb_ok && |mesh_pass|::update_lcd_bgr555(renderer, @metal.device, @bufs.mem.gbc.framebuffer[..], 160u32, 144u32, lcd_rgba);
-            let shadow_ok: bool8 = lcd_ok && |mesh_pass|::render_shadow_pass(renderer, @metal.device, @app.mesh_uniforms, @app.mesh_scene.part_mats[..]);
-            let target_ok: bool8 = shadow_ok && ensure_scene_color(metal, width, height);
-            mutable spass: |gpu_rec|::Pass;
-            let began: bool8 = target_ok && |gpu_rec|::begin_with_msaa_depth(
-                @metal.device,
-                @mutable spass,
-                @mutable metal.scene_color,
-                @renderer.msaa_color,
-                @renderer.msaa_depth,
-                true,
-                true
-            );
-            let drawn: bool8 = began && |mesh_pass|::record(renderer, @metal.device, @mutable spass, @app.mesh_uniforms, @rgba[..0], width, height);
-            let done_3d: bool8 = match {
-                drawn -> |gpu_sub|::complete(@mutable spass, @mutable metal.scene_color),
-                began -> {
-                    _ = |gpu_sub|::cancel(@mutable spass, @mutable metal.scene_color);
-                    false
-                },
-                _ -> false
-            };
-            let blur_ok: bool8 = done_3d && match app.studio_shell.list.has_glass {
-                true -> |ui_gpu|::run_blur_passes(@mutable metal.ui_renderer, @metal.device, @metal.scene_color, width, height),
-                false -> true
-            };
-            blur_ok
-        },
-        _ -> {
-            let up_bg: bool8 = upload_bg_2d(metal, @rgba[..], width, height);
-            up_bg && match app.studio_shell.list.has_glass {
-                true -> |ui_gpu|::run_blur_passes(@mutable metal.ui_renderer, @metal.device, @metal.bg_2d, width, height),
-                false -> true
-            }
-        }
+        app.active_view == |chrome|::VIEW_3D ->
+            |metal_host|::render_metal_3d_backdrop(
+                metal,
+                renderer,
+                @bufs.mesh_verts[..],
+                app.mesh_scene.vcount,
+                @bufs.opaque_idx[..],
+                app.mesh_scene.opaque_icount,
+                @bufs.xray_idx[..],
+                app.mesh_scene.xray_icount,
+                @bufs.trans_idx[..],
+                app.mesh_scene.trans_icount,
+                app.mesh_generation,
+                @bufs.pcb_tex_rgba[..],
+                |cm|::PCB_TEX_W,
+                |cm|::PCB_TEX_H,
+                app.pcb_tex_gen,
+                @bufs.mem.gbc.framebuffer[..],
+                LCD_WIDTH,
+                LCD_HEIGHT,
+                @app.mesh_uniforms,
+                @app.mesh_scene.part_mats[..],
+                scratch_words,
+                lcd_rgba,
+                width,
+                height,
+                app.studio_shell.list.has_glass
+            ),
+        _ -> |metal_host|::render_metal_2d_backdrop(metal, @rgba[..], width, height, app.studio_shell.list.has_glass)
     };
     ok
 }
 
-machine paint_metal(
+machine paint_metal_frame(
     win: @|window|::Window,
     app: @mutable |workbench|::Session,
     bufs: @mutable |workbench|::SessionBuffers,
-    metal: @mutable MetalState,
+    metal: @mutable |metal_host|::MetalHostState,
     renderer: @mutable |mesh_pass|::MetalMeshRenderer,
     rgba: @mutable [u8],
     scratch_words: @mutable [u32],
@@ -578,72 +255,40 @@ machine paint_metal(
     terminates?
     reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
 {
-    let size_ok: bool8 = match metal.width == width && metal.height == height {
-        true -> |mesh_pass|::ensure_msaa_targets(renderer, @metal.device, width, height),
+    let size_ok: bool8 = |metal_host|::resize_metal_surface(win, metal, renderer, width, height);
+    let ok: bool8 = match size_ok {
         false -> {
-            |gpu_pres|::detach(@mutable metal.surface);
-            let reattached: bool8 = |gpu_pres|::attach(@metal.device, @mutable metal.surface, win.mac.view, width, height) && |mesh_pass|::ensure_msaa_targets(
-                renderer,
-                @metal.device,
-                width,
-                height
-            );
-            match reattached {
-                true -> {
-                    metal.width = width;
-                    metal.height = height;
-                },
-                false -> {
-                    metal.active = false;
-                    |workbench|::set_gpu_mode(app, |workbench|::GPU_CPU);
-                }
-            };
-            reattached
-        }
-    };
-    let ready: bool8 = size_ok && prepare_metal_backdrop(app, bufs, metal, renderer, rgba, scratch_words, lcd_rgba, width, height);
-    let ok: bool8 = match ready {
-        false -> false,
+            |workbench|::set_gpu_mode(app, |workbench|::GPU_CPU);
+            false
+        },
         true -> {
-            let bg_tex: @|gpu_types|::Texture = match app.active_view == |chrome|::VIEW_3D {
-                true -> @metal.scene_color,
-                false -> @metal.bg_2d
-            };
-            mutable pass: |gpu_rec|::Pass;
-            let began: bool8 = |gpu_pres|::begin(@metal.device, @mutable pass, @metal.surface);
-            let blitted: bool8 = began && |ui_gpu|::record_blit(@metal.ui_renderer, @mutable pass, bg_tex);
-            let ui_ok: bool8 = blitted && |ui_gpu|::record_ui(
-                @mutable metal.ui_renderer,
-                @metal.device,
-                @mutable pass,
-                @app.studio_shell.list,
-                @bufs.studio_bufs.words[..],
-                @app.studio_shell.atlas,
-                @bufs.studio_bufs.atlas_pixels[..],
-                bg_tex,
-                false
-            );
-            let presented: bool8 = match {
-                ui_ok -> |gpu_pres|::present(@mutable pass),
-                began -> {
-                    |gpu_pres|::cancel(@mutable pass);
-                    false
-                },
-                _ -> false
-            };
-            match presented {
+            let ready: bool8 = prepare_metal_backdrop(app, bufs, metal, renderer, rgba, scratch_words, lcd_rgba, width, height);
+            match ready {
+                false -> false,
                 true -> {
-                    app.dirty = false;
-                },
-                false -> {}
-            };
-            presented
+                    let presented: bool8 = |metal_host|::present_metal_ui_frame(
+                        metal,
+                        app.active_view == |chrome|::VIEW_3D,
+                        @app.studio_shell.list,
+                        @bufs.studio_bufs.words[..],
+                        @app.studio_shell.atlas,
+                        @bufs.studio_bufs.atlas_pixels[..]
+                    );
+                    match presented {
+                        true -> {
+                            app.dirty = false;
+                        },
+                        false -> {}
+                    };
+                    presented
+                }
+            }
         }
     };
     ok
 }
 
-machine paint_cpu(
+machine paint_cpu_frame(
     win: @mutable |window|::Window,
     app: @mutable |workbench|::Session,
     bufs: @mutable |workbench|::SessionBuffers,
@@ -658,7 +303,7 @@ machine paint_cpu(
         !|window|::WindowHost::resize_surface(win, width, height) -> false,
         !|workbench|::paint_rgba(app, bufs, rgba) -> false,
         _ -> {
-            |chrome|::pack_rgba_to_rgb32(rgba, rgb32);
+            |screenshot|::pack_rgba8_to_rgb32(@rgba[..], rgb32);
             app.dirty = !|window|::WindowHost::present(win, rgb32);
             !app.dirty || win.backend == 1u32
         }
@@ -670,7 +315,7 @@ machine paint_frame(
     win: @mutable |window|::Window,
     app: @mutable |workbench|::Session,
     bufs: @mutable |workbench|::SessionBuffers,
-    metal: @mutable MetalState,
+    metal: @mutable |metal_host|::MetalHostState,
     renderer: @mutable |mesh_pass|::MetalMeshRenderer,
     rgba: @mutable [u8],
     rgb32: @mutable [u32],
@@ -689,27 +334,27 @@ machine paint_frame(
         metal.active -> {
             let rgba_view: @mutable [u8] = @mutable rgba[..byte_count];
             let rgb32_view: @mutable [u32] = @mutable rgb32[..pixel_count];
-            match paint_metal(win, app, bufs, metal, renderer, rgba_view, scratch_words, lcd_rgba, width, height) {
+            match paint_metal_frame(win, app, bufs, metal, renderer, rgba_view, scratch_words, lcd_rgba, width, height) {
                 true -> true,
                 false -> {
-                    close_metal(metal, renderer);
+                    |metal_host|::close_metal_host(metal, renderer);
                     |workbench|::set_gpu_mode(app, |workbench|::GPU_CPU);
-                    paint_cpu(win, app, bufs, rgba_view, rgb32_view, width, height)
+                    paint_cpu_frame(win, app, bufs, rgba_view, rgb32_view, width, height)
                 }
             }
         },
-        _ -> paint_cpu(win, app, bufs, @mutable rgba[..byte_count], @mutable rgb32[..pixel_count], width, height)
+        _ -> paint_cpu_frame(win, app, bufs, @mutable rgba[..byte_count], @mutable rgb32[..pixel_count], width, height)
     };
     ok
 }
 
-machine frames(
+machine run_frame_loop(
     win: @mutable |window|::Window,
     app: @mutable |workbench|::Session,
     bufs: @mutable |workbench|::SessionBuffers,
-    metal: @mutable MetalState,
+    metal: @mutable |metal_host|::MetalHostState,
     renderer: @mutable |mesh_pass|::MetalMeshRenderer,
-    gamepad_driver: @mutable |gpad_mac|::MacGamepadDriver,
+    gamepad_host: @mutable |desktop_input|::DesktopGamepadHost,
     rgba: @mutable [u8],
     rgb32: @mutable [u32],
     scratch_words: @mutable [u32],
@@ -718,14 +363,13 @@ machine frames(
     blocks?
     terminates?
 {
-    let result: Pump = poll(win, app, bufs, 63u64);
-    mutable gp_poll: |host_gamepad|::GamepadPollState = |host_gamepad|::empty_gamepad_poll();
-    |gpad_mac|::poll_macos_gamepads(gamepad_driver, @mutable gp_poll);
+    let pump_status: |metal_host|::WindowPumpStatus = poll_events(win, app, bufs, 63u64);
+    let gp_poll: |host_gamepad|::GamepadPollState = |desktop_input|::poll_desktop_gamepads(gamepad_host);
     |workbench|::set_gamepad_pad_state(app, gp_poll.connected[0], @gp_poll.pads[0]);
     blocks? flush_export(app, bufs);
     blocks? flush_host_actions(app, 16u32);
-    let active: bool8 = match result {
-        Pump::Wait ->
+    let active: bool8 = match pump_status {
+        |metal_host|::WindowPumpStatus::Wait ->
             match app.running || app.studio_shell.rewind_held {
                 true -> {
                     |workbench|::tick_dt(app, bufs, 16.666f32, false);
@@ -735,16 +379,16 @@ machine frames(
                 },
                 false -> paint_frame(win, app, bufs, metal, renderer, rgba, rgb32, scratch_words, lcd_rgba) && (blocks? |window|::WindowHost::wait(win))
             },
-        Pump::More -> paint_frame(win, app, bufs, metal, renderer, rgba, rgb32, scratch_words, lcd_rgba),
+        |metal_host|::WindowPumpStatus::More -> paint_frame(win, app, bufs, metal, renderer, rgba, rgb32, scratch_words, lcd_rgba),
         _ -> false
     };
     transition {
-        active -> blocks? frames(win, app, bufs, metal, renderer, gamepad_driver, rgba, rgb32, scratch_words, lcd_rgba),
-        _ -> result in Pump::Closed
+        active -> blocks? run_frame_loop(win, app, bufs, metal, renderer, gamepad_host, rgba, rgb32, scratch_words, lcd_rgba),
+        _ -> pump_status in |metal_host|::WindowPumpStatus::Closed
     }
 }
 
-machine run_with_buffers(
+machine run_window_with_buffers(
     app: @mutable |workbench|::Session,
     bufs: @mutable |workbench|::SessionBuffers,
     renderer: @mutable |mesh_pass|::MetalMeshRenderer,
@@ -759,46 +403,59 @@ machine run_with_buffers(
     terminates?
 {
     match use_external {
-        true -> |workbench|::boot_with_external_rom(app, bufs, rom_bytes, START_WIDTH, START_HEIGHT),
-        false -> |workbench|::boot(app, bufs, START_WIDTH, START_HEIGHT)
+        true -> |workbench|::boot_with_external_rom(app, bufs, rom_bytes, |metal_host|::DEFAULT_START_WIDTH, |metal_host|::DEFAULT_START_HEIGHT),
+        false -> |workbench|::boot(app, bufs, |metal_host|::DEFAULT_START_WIDTH, |metal_host|::DEFAULT_START_HEIGHT)
     };
-    let keymap_loaded: bool8 = blocks? |dkeymap|::load_desktop_keymap("cgb001", @mutable app.studio_shell.keymap_blob[..]);
-    match keymap_loaded {
+    match blocks? |dkeymap|::load_desktop_keymap("cgb001", @mutable app.studio_shell.keymap_blob[..]) {
         true -> {
             _ = |workbench|::load_keymap(app, 64u32);
         },
         false -> {}
     };
-    mutable gamepad_driver: |gpad_mac|::MacGamepadDriver = blocks? |gpad_mac|::init_macos_gamepads();
+    mutable gamepad_host: |desktop_input|::DesktopGamepadHost = blocks? |desktop_input|::init_desktop_gamepads();
     mutable win: |window|::Window;
-    let bounds: |window|::WindowBounds = |window|::WindowBounds { left: 60, top: 60, width: START_WIDTH, height: START_HEIGHT };
+    let bounds: |window|::WindowBounds = |window|::WindowBounds {
+        left: 60,
+        top: 60,
+        width: |metal_host|::DEFAULT_START_WIDTH,
+        height: |metal_host|::DEFAULT_START_HEIGHT
+    };
     win.minimum_width = 900u32;
     win.minimum_height = 624u32;
     let code: i32 = match |window|::WindowHost::open_hidden(@mutable win, "Nostalgia CGB-001 - Hardware Workbench", bounds) {
         false -> 1i32,
         true -> {
             let shown: bool8 = |window|::WindowHost::show(@mutable win);
-            dimensions(@win, app);
-            mutable metal: MetalState;
+            sync_window_dimensions(@win, app);
+            mutable metal: |metal_host|::MetalHostState;
             match shown {
-                true -> init_metal(@win, app, @mutable metal, renderer),
+                true -> {
+                    let metal_ok: bool8 = |metal_host|::init_metal_host(@win, @mutable metal, renderer, app.width, app.height);
+                    |workbench|::set_gpu_mode(
+                        app,
+                        match metal_ok {
+                            true -> |workbench|::GPU_METAL,
+                            false -> |workbench|::GPU_CPU
+                        }
+                    );
+                },
                 false -> {}
             };
             app.dirty = true;
             app.ui_dirty = true;
-            let closed: bool8 = shown && (blocks? frames(
+            let closed: bool8 = shown && (blocks? run_frame_loop(
                 @mutable win,
                 app,
                 bufs,
                 @mutable metal,
                 renderer,
-                @mutable gamepad_driver,
+                @mutable gamepad_host,
                 rgba,
                 rgb32,
                 scratch_words,
                 lcd_rgba
             ));
-            close_metal(@mutable metal, renderer);
+            |metal_host|::close_metal_host(@mutable metal, renderer);
             |window|::WindowHost::close(@mutable win);
             match closed {
                 true -> 0i32,
@@ -823,19 +480,19 @@ machine run_window(
         |pages|::ZeroedAllocation::Failed -> 1i32,
         |pages|::ZeroedAllocation::Ready { storage as bufs_buf } -> {
             mutable bufs_store: |pages|::PageBuffer<|workbench|::SessionBuffers> = move bufs_buf;
-            let c0: i32 = match |pages|::allocate_zeroed::<u8>(MAX_RGBA_BYTES) {
+            let code_0: i32 = match |pages|::allocate_zeroed::<u8>(|metal_host|::DEFAULT_MAX_RGBA_BYTES) {
                 |pages|::ZeroedAllocation::Failed -> 1i32,
                 |pages|::ZeroedAllocation::Ready { storage as pix_buf } -> {
                     mutable pix_store: |pages|::PageBuffer<u8> = move pix_buf;
-                    let c1: i32 = match |pages|::allocate_zeroed::<u32>(MAX_RGB_WORDS) {
+                    let code_1: i32 = match |pages|::allocate_zeroed::<u32>(|metal_host|::DEFAULT_MAX_RGB_WORDS) {
                         |pages|::ZeroedAllocation::Failed -> 1i32,
                         |pages|::ZeroedAllocation::Ready { storage as word_buf } -> {
                             mutable word_store: |pages|::PageBuffer<u32> = move word_buf;
-                            let c2: i32 = match |pages|::allocate_zeroed::<u32>(MESH_SCRATCH_WORDS) {
+                            let code_2: i32 = match |pages|::allocate_zeroed::<u32>(MESH_SCRATCH_WORDS) {
                                 |pages|::ZeroedAllocation::Failed -> 1i32,
                                 |pages|::ZeroedAllocation::Ready { storage as scr_buf } -> {
                                     mutable scr_store: |pages|::PageBuffer<u32> = move scr_buf;
-                                    let c3: i32 = match |pages|::allocate_zeroed::<u8>(LCD_RGBA_BYTES) {
+                                    let code_3: i32 = match |pages|::allocate_zeroed::<u8>(LCD_RGBA_BYTES) {
                                         |pages|::ZeroedAllocation::Failed -> 1i32,
                                         |pages|::ZeroedAllocation::Ready { storage as lcd_buf } -> {
                                             mutable lcd_store: |pages|::PageBuffer<u8> = move lcd_buf;
@@ -846,7 +503,7 @@ machine run_window(
                                             let lcd_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable lcd_store);
                                             let out: i32 = match bufs_slice.length >= 1u64 {
                                                 true ->
-                                                    blocks? run_with_buffers(
+                                                    blocks? run_window_with_buffers(
                                                         @mutable app,
                                                         @mutable bufs_slice[0],
                                                         @mutable renderer,
@@ -864,98 +521,42 @@ machine run_window(
                                         }
                                     };
                                     |pages|::release_plain::<u32>(move scr_store);
-                                    c3
+                                    code_3
                                 }
                             };
                             |pages|::release_plain::<u32>(move word_store);
-                            c2
+                            code_2
                         }
                     };
                     |pages|::release_plain::<u8>(move pix_store);
-                    c1
+                    code_1
                 }
             };
             |pages|::release_plain::<|workbench|::SessionBuffers>(move bufs_store);
-            c0
+            code_0
         }
     };
     code
 }
 
-machine write_ppm_bgra(
-    path: @[u8],
-    bgra: @[u8],
-    w: u32,
-    h: u32,
-    out_buf: @mutable [u8]
-) -> bool8
-    blocks?
-    terminates?
-    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    let hdr: @[u8] = "P6\n1120 700\n255\n";
-    let npx: u64 = (w as u64) *| (h as u64);
-    let total: u64 = hdr.length +| npx *| 3u64;
-    let ok: bool8 = match w == 1120u32 && h == 700u32 && npx *| 4u64 <= bgra.length && total <= out_buf.length && |bytes|::no_nul(path) {
-        false -> false,
-        true -> {
-            _ = |slice|::copy_range::<u8>(hdr, out_buf, 0u64, 0u64, hdr.length);
-            pack_rgb(bgra, out_buf, hdr.length, 0u64, npx);
-            match blocks? |fs|::Filesystem::write_all(path as + |paths|::Path, @out_buf[..total]) {
-                |fs|::UnitResult::Ok -> true,
-                _ -> false
-            }
-        }
-    };
-    ok
-
-    machine pack_rgb(
-        src: @[u8],
-        dst: @mutable [u8],
-        base: u64,
-        i: u64,
-        n: u64
-    )
-        terminates?
-    {
-        let s: u64 = i *| 4u64;
-        let d: u64 = base +| i *| 3u64;
-        let active: bool8 = i < n && s < 1000000000u64 && d < 1000000000u64 && s + 4u64 <= src.length && d + 3u64 <= dst.length;
-        match active {
-            true -> {
-                let sv: @[u8] = @src[s..(s + 4u64)];
-                let dv: @mutable [u8] = @mutable dst[d..(d + 3u64)];
-                dv[0] = sv[2];
-                dv[1] = sv[1];
-                dv[2] = sv[0];
-            },
-            false -> {}
-        };
-        transition active {
-            true -> pack_rgb(src, dst, base, i + 1u64, n),
-            false -> {}
-        }
-    }
-}
-
-machine capture_one_metal_frame(
+machine capture_offscreen_metal_ppm(
     app: @mutable |workbench|::Session,
     bufs: @mutable |workbench|::SessionBuffers,
-    metal: @mutable MetalState,
+    metal: @mutable |metal_host|::MetalHostState,
     renderer: @mutable |mesh_pass|::MetalMeshRenderer,
-    out_tex: @mutable |gpu_types|::Texture,
+    output_texture: @mutable |gpu_types|::Texture,
     rgba: @mutable [u8],
     scratch_words: @mutable [u32],
     lcd_rgba: @mutable [u8],
-    path: @[u8]
+    output_path: @[u8]
 ) -> bool8
     blocks?
     terminates?
     reaches |unsafe|::ForeignCodeExecution + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    let w: u32 = START_WIDTH;
-    let h: u32 = START_HEIGHT;
-    let byte_count: u64 = (w as u64) *| (h as u64) *| 4u64;
+    let width: u32 = |metal_host|::DEFAULT_START_WIDTH;
+    let height: u32 = |metal_host|::DEFAULT_START_HEIGHT;
+    let byte_count: u64 = (width as u64) *| (height as u64) *| 4u64;
     let ready: bool8 = byte_count <= rgba.length && prepare_metal_backdrop(
         app,
         bufs,
@@ -964,205 +565,175 @@ machine capture_one_metal_frame(
         @mutable rgba[..byte_count],
         scratch_words,
         lcd_rgba,
-        w,
-        h
+        width,
+        height
     );
-    let ok: bool8 = match ready {
-        false -> false,
-        true -> {
-            let bg_tex: @|gpu_types|::Texture = match app.active_view == |chrome|::VIEW_3D {
-                true -> @metal.scene_color,
-                false -> @metal.bg_2d
-            };
-            mutable pass: |gpu_rec|::Pass;
-            let began: bool8 = |gpu_sub|::begin(@metal.device, @mutable pass, out_tex, true);
-            let blitted: bool8 = began && |ui_gpu|::record_blit(@metal.ui_renderer, @mutable pass, bg_tex);
-            let ui_ok: bool8 = blitted && |ui_gpu|::record_ui(
-                @mutable metal.ui_renderer,
-                @metal.device,
-                @mutable pass,
-                @app.studio_shell.list,
-                @bufs.studio_bufs.words[..],
-                @app.studio_shell.atlas,
-                @bufs.studio_bufs.atlas_pixels[..],
-                bg_tex,
-                false
-            );
-            let done: bool8 = match {
-                ui_ok -> |gpu_sub|::complete(@mutable pass, out_tex),
-                began -> {
-                    _ = |gpu_sub|::cancel(@mutable pass, out_tex);
-                    false
-                },
-                _ -> false
-            };
-            let rb: bool8 = done && |gpu_res|::readback(@$out_tex, @mutable rgba[..byte_count]);
-            match rb {
-                true -> blocks? write_ppm_bgra(path, @rgba[..byte_count], w, h, @mutable bufs.zip_scratch[..]),
-                false -> false
-            }
-        }
+    let readback_ok: bool8 = ready && |metal_host|::render_offscreen_metal_ui_and_readback(
+        metal,
+        output_texture,
+        app.active_view == |chrome|::VIEW_3D,
+        @app.studio_shell.list,
+        @bufs.studio_bufs.words[..],
+        @app.studio_shell.atlas,
+        @bufs.studio_bufs.atlas_pixels[..],
+        @mutable rgba[..byte_count]
+    );
+    let wrote: bool8 = match readback_ok {
+        true -> blocks? |screenshot|::write_ppm_from_bgra8(output_path, @rgba[..byte_count], width, height, @mutable bufs.zip_scratch[..]),
+        false -> false
     };
-    ok
+    wrote
 }
 
 machine run_snapshot_metal(
-    is_input_hud: bool8
+    is_input_hud: bool8,
+    primary_path: @[u8],
+    secondary_path: @[u8]
 ) -> i32
     blocks?
     terminates?
     reaches |vm|::OsPageMemory + |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::DirectoryEnumeration + |files|::FilesystemNamespaceMutation + |streams|::StandardOutput + |streams|::StandardError + |streams|::ProcessArguments
 {
-    mutable p_main: [u8; 4096];
-    mutable p_io: [u8; 4096];
-    let r2: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(2u64, @mutable p_main[..]);
-    let r3: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(3u64, @mutable p_io[..]);
-    let code: i32 = match r2 {
-        |argv|::ArgumentRead::Ok { length as l2 } if l2 > 0u64 && l2 <= p_main.length ->
-            match r3 {
-                |argv|::ArgumentRead::Ok { length as l3 } if l3 > 0u64 && l3 <= p_io.length -> {
-                    mutable app: |workbench|::Session;
-                    mutable renderer: |mesh_pass|::MetalMeshRenderer;
-                    mutable metal: MetalState;
-                    mutable out_tex: |gpu_types|::Texture;
-                    match |pages|::allocate_zeroed::<|workbench|::SessionBuffers>(1u64) {
+    mutable app: |workbench|::Session;
+    mutable renderer: |mesh_pass|::MetalMeshRenderer;
+    mutable metal: |metal_host|::MetalHostState;
+    mutable out_tex: |gpu_types|::Texture;
+    let code: i32 = match |pages|::allocate_zeroed::<|workbench|::SessionBuffers>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> 1i32,
+        |pages|::ZeroedAllocation::Ready { storage as bufs_buf } -> {
+            mutable bufs_store: |pages|::PageBuffer<|workbench|::SessionBuffers> = move bufs_buf;
+            let code_0: i32 = match |pages|::allocate_zeroed::<u8>(|metal_host|::DEFAULT_MAX_RGBA_BYTES) {
+                |pages|::ZeroedAllocation::Failed -> 1i32,
+                |pages|::ZeroedAllocation::Ready { storage as pix_buf } -> {
+                    mutable pix_store: |pages|::PageBuffer<u8> = move pix_buf;
+                    let code_1: i32 = match |pages|::allocate_zeroed::<u32>(MESH_SCRATCH_WORDS) {
                         |pages|::ZeroedAllocation::Failed -> 1i32,
-                        |pages|::ZeroedAllocation::Ready { storage as bufs_buf } -> {
-                            mutable bufs_store: |pages|::PageBuffer<|workbench|::SessionBuffers> = move bufs_buf;
-                            let c0: i32 = match |pages|::allocate_zeroed::<u8>(MAX_RGBA_BYTES) {
+                        |pages|::ZeroedAllocation::Ready { storage as scr_buf } -> {
+                            mutable scr_store: |pages|::PageBuffer<u32> = move scr_buf;
+                            let code_2: i32 = match |pages|::allocate_zeroed::<u8>(LCD_RGBA_BYTES) {
                                 |pages|::ZeroedAllocation::Failed -> 1i32,
-                                |pages|::ZeroedAllocation::Ready { storage as pix_buf } -> {
-                                    mutable pix_store: |pages|::PageBuffer<u8> = move pix_buf;
-                                    let c1: i32 = match |pages|::allocate_zeroed::<u32>(MESH_SCRATCH_WORDS) {
-                                        |pages|::ZeroedAllocation::Failed -> 1i32,
-                                        |pages|::ZeroedAllocation::Ready { storage as scr_buf } -> {
-                                            mutable scr_store: |pages|::PageBuffer<u32> = move scr_buf;
-                                            let c2: i32 = match |pages|::allocate_zeroed::<u8>(LCD_RGBA_BYTES) {
-                                                |pages|::ZeroedAllocation::Failed -> 1i32,
-                                                |pages|::ZeroedAllocation::Ready { storage as lcd_buf } -> {
-                                                    mutable lcd_store: |pages|::PageBuffer<u8> = move lcd_buf;
-                                                    let bufs_slice: @mutable [|workbench|::SessionBuffers] = |pages|::as_mut_slice::<|workbench|::SessionBuffers>(@mutable bufs_store);
-                                                    let pix_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pix_store);
-                                                    let scr_slice: @mutable [u32] = |pages|::as_mut_slice::<u32>(@mutable scr_store);
-                                                    let lcd_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable lcd_store);
-                                                    let out: i32 = match bufs_slice.length >= 1u64 {
-                                                        false -> 1i32,
-                                                        true -> {
-                                                            |workbench|::boot(@mutable app, @mutable bufs_slice[0], START_WIDTH, START_HEIGHT);
-                                                            |workbench|::tick(@mutable app, @mutable bufs_slice[0]);
-                                                            |workbench|::tick(@mutable app, @mutable bufs_slice[0]);
-                                                            |workbench|::tick(@mutable app, @mutable bufs_slice[0]);
-                                                            |workbench|::set_gpu_mode(@mutable app, |workbench|::GPU_METAL);
-                                                            let opened: bool8 = |gpu_res|::open(@mutable metal.device) && |mesh_pass|::open(
-                                                                @mutable renderer,
-                                                                @metal.device
-                                                            ) && |mesh_pass|::ensure_msaa_targets(@mutable renderer, @metal.device, START_WIDTH, START_HEIGHT)
-                                                                && |ui_gpu|::open(@mutable metal.ui_renderer, @metal.device) && ensure_scene_color(
-                                                                @mutable metal,
-                                                                START_WIDTH,
-                                                                START_HEIGHT
-                                                            ) && |gpu_res|::create_texture(@metal.device, @mutable out_tex, START_WIDTH, START_HEIGHT, true);
-                                                            match is_input_hud {
-                                                                true -> {
-                                                                    |workbench|::key_down(@mutable app, @mutable bufs_slice[0], 9u32, false);
-                                                                    |workbench|::key_down(@mutable app, @mutable bufs_slice[0], 39u32, false);
-                                                                    |workbench|::key_down(@mutable app, @mutable bufs_slice[0], 88u32, false);
-                                                                    app.studio_shell.input_hud_tab = |input_remap|::DEVICE_KEYBOARD;
-                                                                    _ = |studio_shell|::tick(@mutable app.studio_shell, 16.0f32, true);
-                                                                    app.ui_dirty = true;
-                                                                    app.dirty = true;
-                                                                },
-                                                                false -> {}
-                                                            };
-                                                            let ok1: bool8 = opened && (blocks? capture_one_metal_frame(
-                                                                @mutable app,
-                                                                @mutable bufs_slice[0],
-                                                                @mutable metal,
-                                                                @mutable renderer,
-                                                                @mutable out_tex,
-                                                                pix_slice,
-                                                                scr_slice,
-                                                                lcd_slice,
-                                                                @p_main[..l2]
-                                                            ));
-                                                            match is_input_hud {
-                                                                true -> {
-                                                                    |workbench|::cancel(@mutable app);
-                                                                    |workbench|::set_gamepad_raw(
-                                                                        @mutable app,
-                                                                        true,
-                                                                        (1u32 << 1u32) | (1u32 << 12u32),
-                                                                        96,
-                                                                        -72,
-                                                                        -64,
-                                                                        52,
-                                                                        180u32,
-                                                                        0u32
-                                                                    );
-                                                                    _ = |studio_shell|::tick(@mutable app.studio_shell, 16.0f32, true);
-                                                                    app.ui_dirty = true;
-                                                                    app.dirty = true;
-                                                                },
-                                                                false -> {
-                                                                    app.studio_shell.workbench_open = true;
-                                                                    app.studio_shell.shell_picker.open = true;
-                                                                    app.exploded = true;
-                                                                    app.explode_milli = 350;
-                                                                    _ = |studio_shell|::tick(@mutable app.studio_shell, 16.0f32, true);
-                                                                    app.ui_dirty = true;
-                                                                    app.dirty = true;
-                                                                }
-                                                            };
-                                                            let ok2: bool8 = ok1 && (blocks? capture_one_metal_frame(
-                                                                @mutable app,
-                                                                @mutable bufs_slice[0],
-                                                                @mutable metal,
-                                                                @mutable renderer,
-                                                                @mutable out_tex,
-                                                                pix_slice,
-                                                                scr_slice,
-                                                                lcd_slice,
-                                                                @p_io[..l3]
-                                                            ));
-                                                            _ = |gpu_res|::destroy_texture(@mutable out_tex);
-                                                            close_metal(@mutable metal, @mutable renderer);
-                                                            match ok2 {
-                                                                true -> {
-                                                                    |console|::Console::write_line(
-                                                                        match is_input_hud {
-                                                                            true -> "CGB-001 Input HUD Metal snapshot PASS",
-                                                                            false -> "CGB-001 Metal desktop snapshot PASS"
-                                                                        }
-                                                                    );
-                                                                    0i32
-                                                                },
-                                                                false -> {
-                                                                    |err|::ErrorConsole::write_line("CGB-001 Metal desktop snapshot FAILED");
-                                                                    1i32
-                                                                }
-                                                            }
-                                                        }
-                                                    };
-                                                    |pages|::release_plain::<u8>(move lcd_store);
-                                                    out
+                                |pages|::ZeroedAllocation::Ready { storage as lcd_buf } -> {
+                                    mutable lcd_store: |pages|::PageBuffer<u8> = move lcd_buf;
+                                    let bufs_slice: @mutable [|workbench|::SessionBuffers] = |pages|::as_mut_slice::<|workbench|::SessionBuffers>(@mutable bufs_store);
+                                    let pix_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pix_store);
+                                    let scr_slice: @mutable [u32] = |pages|::as_mut_slice::<u32>(@mutable scr_store);
+                                    let lcd_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable lcd_store);
+                                    let out: i32 = match bufs_slice.length >= 1u64 {
+                                        false -> 1i32,
+                                        true -> {
+                                            |workbench|::boot(
+                                                @mutable app,
+                                                @mutable bufs_slice[0],
+                                                |metal_host|::DEFAULT_START_WIDTH,
+                                                |metal_host|::DEFAULT_START_HEIGHT
+                                            );
+                                            |workbench|::tick(@mutable app, @mutable bufs_slice[0]);
+                                            |workbench|::tick(@mutable app, @mutable bufs_slice[0]);
+                                            |workbench|::tick(@mutable app, @mutable bufs_slice[0]);
+                                            |workbench|::set_gpu_mode(@mutable app, |workbench|::GPU_METAL);
+                                            let opened: bool8 = |metal_host|::init_offscreen_metal_host(
+                                                @mutable metal,
+                                                @mutable renderer,
+                                                @mutable out_tex,
+                                                |metal_host|::DEFAULT_START_WIDTH,
+                                                |metal_host|::DEFAULT_START_HEIGHT
+                                            );
+                                            match is_input_hud {
+                                                true -> {
+                                                    |workbench|::key_down(@mutable app, @mutable bufs_slice[0], 9u32, false);
+                                                    |workbench|::key_down(@mutable app, @mutable bufs_slice[0], 39u32, false);
+                                                    |workbench|::key_down(@mutable app, @mutable bufs_slice[0], 88u32, false);
+                                                    app.studio_shell.input_hud_tab = |input_remap|::DEVICE_KEYBOARD;
+                                                    _ = |studio_shell|::tick(@mutable app.studio_shell, 16.0f32, true);
+                                                    app.ui_dirty = true;
+                                                    app.dirty = true;
+                                                },
+                                                false -> {}
+                                            };
+                                            let ok_first: bool8 = opened && (blocks? capture_offscreen_metal_ppm(
+                                                @mutable app,
+                                                @mutable bufs_slice[0],
+                                                @mutable metal,
+                                                @mutable renderer,
+                                                @mutable out_tex,
+                                                pix_slice,
+                                                scr_slice,
+                                                lcd_slice,
+                                                primary_path
+                                            ));
+                                            match is_input_hud {
+                                                true -> {
+                                                    |workbench|::cancel(@mutable app);
+                                                    |workbench|::set_gamepad_raw(
+                                                        @mutable app,
+                                                        true,
+                                                        (1u32 << 1u32) | (1u32 << 12u32),
+                                                        96,
+                                                        -72,
+                                                        -64,
+                                                        52,
+                                                        180u32,
+                                                        0u32
+                                                    );
+                                                    _ = |studio_shell|::tick(@mutable app.studio_shell, 16.0f32, true);
+                                                    app.ui_dirty = true;
+                                                    app.dirty = true;
+                                                },
+                                                false -> {
+                                                    app.studio_shell.workbench_open = true;
+                                                    app.studio_shell.shell_picker.open = true;
+                                                    app.exploded = true;
+                                                    app.explode_milli = 350;
+                                                    _ = |studio_shell|::tick(@mutable app.studio_shell, 16.0f32, true);
+                                                    app.ui_dirty = true;
+                                                    app.dirty = true;
                                                 }
                                             };
-                                            |pages|::release_plain::<u32>(move scr_store);
-                                            c2
+                                            let ok_second: bool8 = ok_first && (blocks? capture_offscreen_metal_ppm(
+                                                @mutable app,
+                                                @mutable bufs_slice[0],
+                                                @mutable metal,
+                                                @mutable renderer,
+                                                @mutable out_tex,
+                                                pix_slice,
+                                                scr_slice,
+                                                lcd_slice,
+                                                secondary_path
+                                            ));
+                                            _ = |gpu_res|::destroy_texture(@mutable out_tex);
+                                            |metal_host|::close_metal_host(@mutable metal, @mutable renderer);
+                                            match ok_second {
+                                                true -> {
+                                                    |console|::Console::write_line(
+                                                        match is_input_hud {
+                                                            true -> "CGB-001 Input HUD Metal snapshot PASS",
+                                                            false -> "CGB-001 Metal desktop snapshot PASS"
+                                                        }
+                                                    );
+                                                    0i32
+                                                },
+                                                false -> {
+                                                    |err|::ErrorConsole::write_line("CGB-001 Metal desktop snapshot FAILED");
+                                                    1i32
+                                                }
+                                            }
                                         }
                                     };
-                                    |pages|::release_plain::<u8>(move pix_store);
-                                    c1
+                                    |pages|::release_plain::<u8>(move lcd_store);
+                                    out
                                 }
                             };
-                            |pages|::release_plain::<|workbench|::SessionBuffers>(move bufs_store);
-                            c0
+                            |pages|::release_plain::<u32>(move scr_store);
+                            code_2
                         }
-                    }
-                },
-                _ -> 2i32
-            },
-        _ -> 2i32
+                    };
+                    |pages|::release_plain::<u8>(move pix_store);
+                    code_1
+                }
+            };
+            |pages|::release_plain::<|workbench|::SessionBuffers>(move bufs_store);
+            code_0
+        }
     };
     code
 }
@@ -1172,33 +743,50 @@ public machine main()
     terminates?
     reaches |vm|::OsPageMemory + |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |clock|::Clock + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::DirectoryEnumeration + |files|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::StandardError + |streams|::ProcessArguments + |process|::ProcessExit
 {
-    let code: i32 = match |pages|::allocate_zeroed::<u8>(MAX_DESKTOP_ROM_BYTES) {
-        |pages|::ZeroedAllocation::Failed -> 1i32,
-        |pages|::ZeroedAllocation::Ready { storage as rom_buf } -> {
-            mutable rom_store: |pages|::PageBuffer<u8> = move rom_buf;
-            let rom_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rom_store);
-            let out: i32 = match |pages|::allocate_zeroed::<u8>(MAX_DESKTOP_ROM_BYTES) {
+    mutable rom_path_buf: [u8; 4096];
+    mutable primary_path_buf: [u8; 4096];
+    mutable secondary_path_buf: [u8; 4096];
+    let cli: |cli_args|::DesktopCliOptions = |cli_args|::parse_desktop_cli_args(
+        @mutable rom_path_buf[..],
+        @mutable primary_path_buf[..],
+        @mutable secondary_path_buf[..]
+    );
+    let exit_code: i32 = match cli.kind {
+        |cli_args|::DesktopLaunchKind::Builtin -> blocks? run_window(false, @rom_path_buf[..0]),
+        |cli_args|::DesktopLaunchKind::RomFile if cli.rom_path_length > 0u64 && cli.rom_path_length <= rom_path_buf.length ->
+            match |pages|::allocate_zeroed::<u8>(MAX_DESKTOP_ROM_BYTES) {
                 |pages|::ZeroedAllocation::Failed -> 1i32,
-                |pages|::ZeroedAllocation::Ready { storage as zip_buf } -> {
-                    mutable zip_store: |pages|::PageBuffer<u8> = move zip_buf;
-                    let zip_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable zip_store);
-                    let launch: RomLaunch = blocks? read_rom_arg(rom_slice, zip_slice);
-                    |pages|::release_plain::<u8>(move zip_store);
-                    match launch {
-                        RomLaunch::Builtin -> blocks? run_window(false, @rom_slice[..0]),
-                        RomLaunch::Loaded { length } if length <= rom_slice.length -> blocks? run_window(true, @rom_slice[..length]),
-                        RomLaunch::SnapshotMetal -> blocks? run_snapshot_metal(false),
-                        RomLaunch::SnapshotInputHud -> blocks? run_snapshot_metal(true),
-                        _ -> {
-                            |err|::ErrorConsole::write_line("usage: cgb001-desktop [--rom FILE.gbc|FILE.gb|FILE.zip | --snapshot-metal HERO.ppm WB_PICKER.ppm | --snapshot-input-hud KBD.ppm PAD.ppm]");
-                            2i32
+                |pages|::ZeroedAllocation::Ready { storage as rom_buf } -> {
+                    mutable rom_store: |pages|::PageBuffer<u8> = move rom_buf;
+                    let rom_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rom_store);
+                    let out: i32 = match |pages|::allocate_zeroed::<u8>(MAX_DESKTOP_ROM_BYTES) {
+                        |pages|::ZeroedAllocation::Failed -> 1i32,
+                        |pages|::ZeroedAllocation::Ready { storage as zip_buf } -> {
+                            mutable zip_store: |pages|::PageBuffer<u8> = move zip_buf;
+                            let zip_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable zip_store);
+                            let loaded: |screenshot|::FileReadResult = blocks? load_gbc_rom_file(@rom_path_buf[..cli.rom_path_length], rom_slice, zip_slice);
+                            |pages|::release_plain::<u8>(move zip_store);
+                            match loaded {
+                                |screenshot|::FileReadResult::Ok { length } if length <= rom_slice.length -> blocks? run_window(true, @rom_slice[..length]),
+                                _ -> {
+                                    |err|::ErrorConsole::write_line("usage: cgb001-desktop [--rom FILE.gbc|FILE.gb|FILE.zip | --snapshot-metal HERO.ppm WB_PICKER.ppm | --snapshot-input-hud KBD.ppm PAD.ppm]");
+                                    2i32
+                                }
+                            }
                         }
-                    }
+                    };
+                    |pages|::release_plain::<u8>(move rom_store);
+                    out
                 }
-            };
-            |pages|::release_plain::<u8>(move rom_store);
-            out
+            },
+        |cli_args|::DesktopLaunchKind::SnapshotMetal if cli.primary_output_length <= primary_path_buf.length && cli.secondary_output_length <= secondary_path_buf.length ->
+            blocks? run_snapshot_metal(false, @primary_path_buf[..cli.primary_output_length], @secondary_path_buf[..cli.secondary_output_length]),
+        |cli_args|::DesktopLaunchKind::SnapshotInputHud if cli.primary_output_length <= primary_path_buf.length && cli.secondary_output_length <= secondary_path_buf.length ->
+            blocks? run_snapshot_metal(true, @primary_path_buf[..cli.primary_output_length], @secondary_path_buf[..cli.secondary_output_length]),
+        _ -> {
+            |err|::ErrorConsole::write_line("usage: cgb001-desktop [--rom FILE.gbc|FILE.gb|FILE.zip | --snapshot-metal HERO.ppm WB_PICKER.ppm | --snapshot-input-hud KBD.ppm PAD.ppm]");
+            2i32
         }
     };
-    |process|::ProcessExit::exit_process(code);
+    |process|::ProcessExit::exit_process(exit_code);
 }
