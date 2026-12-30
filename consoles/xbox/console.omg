@@ -13,6 +13,8 @@ use core/audio/ac97.omg;
 use core/lpc_pm.omg;
 use core/smbus.omg;
 use core/memory_map.omg as map;
+use core/interrupts/interrupts.omg;
+use core/interrupts/pic.omg;
 
 public data Console [copy] {
     state: |reset|::State;
@@ -21,6 +23,7 @@ public data Console [copy] {
     timer: |ptimer|::Timer;
     master: |nv2a|::Master;
     config: |pci|::State;
+    pic: |pic|::Pair;
     audio: |ac97|::Controller;
     usb: |ohci|::Host;
     pm: |lpc_pm|::State;
@@ -56,6 +59,7 @@ machine prepare(
     xbox.audio = |ac97|::create();
     xbox.usb = |ohci|::create();
     xbox.config = |pci|::State { .. };
+    xbox.pic = |pic|::Pair { .. };
     xbox.pm = |lpc_pm|::State { .. };
     xbox.smbus = |smbus|::Host { .. };
     xbox.mmio_fault = |map|::MmioFault::None;
@@ -108,7 +112,7 @@ public machine run_with_rom<'mem>(
         master: @mutable xbox.master,
         timer: @mutable xbox.timer
     };
-    let stop: |cpu|::Exit = window(@mutable xbox.state, @mutable xbox.raster, @mutable board, budget);
+    let stop: |cpu|::Exit = window(@mutable xbox.state, @mutable xbox.raster, @mutable xbox.pic, @mutable board, budget);
     xbox.mmio_fault = match stop in |cpu|::Exit::BusFault {
         true -> board.mmio_fault,
         false -> |map|::MmioFault::None
@@ -123,7 +127,7 @@ public machine run_with_rom<'mem>(
 machine window<'mem>(
     state: @mutable |reset|::State,
     raster: @mutable |timing|::Raster,
-
+    pair: @mutable |pic|::Pair,
     board: @mutable |map|::Board<'mem>,
     budget: u64
 ) -> |cpu|::Exit
@@ -135,13 +139,19 @@ machine window<'mem>(
         false -> budget
     };
     let before: u64 = state.cpu.retired;
-    let stop: |cpu|::Exit = execute(state, board, n);
+    let stop: |cpu|::Exit = execute(state, pair, board, n);
     let elapsed: u64 = state.cpu.retired -% before;
     |ptimer|::sync(board.timer, state.cpu.retired);
     |lpc_pm|::sync(board.pm, state.cpu.retired);
     _ = |timing|::advance(raster, board.display, elapsed);
+    match elapsed > 0u64 && pair.primary.phase == 4u8 {
+        true -> {
+            _ = |interrupts|::boundary(pair, @$board);
+        },
+        false -> {}
+    };
     transition stop in |cpu|::Exit::Budget && !state.long_mode && n > 0u64 && n < budget {
-        true -> window(state, raster, board, budget - n),
+        true -> window(state, raster, pair, board, budget - n),
         false -> stop
     }
 }
@@ -152,7 +162,7 @@ machine window<'mem>(
 // before yielding. The outer window still batches the board clocks.
 machine execute<'mem>(
     state: @mutable |reset|::State,
-
+    pair: @mutable |pic|::Pair,
     board: @mutable |map|::Board<'mem>,
     n: u64
 ) -> |cpu|::Exit
@@ -162,12 +172,20 @@ machine execute<'mem>(
         true -> |cpu|::Exit::Budget,
         false -> {
             let before: u64 = state.cpu.retired;
-            let stop: |cpu|::Exit = |reset|::run::<|map|::Board<'mem>, |map|::MainBus<'mem>>(state, board, 1u64);
+            let entry: |cpu|::Exit = match pair.primary.phase == 4u8 {
+                true -> |interrupts|::enter(pair, state, board),
+                false -> |cpu|::Exit::Budget
+            };
+            let stop: |cpu|::Exit = match entry in |cpu|::Exit::Budget {
+                true -> |reset|::run::<|map|::Board<'mem>,
+                |map|::MainBus<'mem>>(state, board, 1u64), false -> entry
+            };
             let result: |cpu|::Exit = match stop {
                 |cpu|::Exit::Out { port, width, value } -> {
                     let handled: bool8 = match {
                         port >= |smbus|::BASE -> |smbus|::write(board.smbus, @$board.config, port, width, value),
                         port >= |lpc_pm|::BASE -> |lpc_pm|::write(board.pm, @$board.config, port, width, value),
+                        |pic|::mapped(port) -> |pic|::write(pair, port, width, value),
                         _ -> |pci|::write(board.config, port, width, value)
                     };
                     match handled {
@@ -179,6 +197,7 @@ machine execute<'mem>(
                     let read: |pci|::Read = match {
                         port >= |smbus|::BASE -> |smbus|::read(@$board.smbus, @$board.config, port, width),
                         port >= |lpc_pm|::BASE -> |lpc_pm|::read(board.pm, @$board.config, port, width, before),
+                        |pic|::mapped(port) -> |pic|::read(@$pair, port, width),
                         _ -> |pci|::read(@$board.config, port, width)
                     };
                     match read.handled {
@@ -221,7 +240,7 @@ machine execute<'mem>(
                 false -> {}
             };
             transition result in |cpu|::Exit::Budget && n > 1u64 {
-                true -> execute(state, board, n - 1u64),
+                true -> execute(state, pair, board, n - 1u64),
                 false -> result
             }
         }
@@ -252,7 +271,7 @@ machine peripheral_time(
 }
 
 // Explicit elapsed time without retiring guest instructions. In particular
-// a halted CPU has no implicit wall clock and does not resume on a display IRQ.
+// a halted CPU has no implicit wall clock. The next run may accept an IRQ.
 public machine elapse(
     xbox: @mutable Console,
     ram: @mutable [u8],
@@ -263,7 +282,14 @@ public machine elapse(
     peripheral_time(xbox, ram, ticks);
     |ptimer|::advance(@mutable xbox.timer, ticks);
     |lpc_pm|::advance(@mutable xbox.pm, ticks);
-    |timing|::advance(@mutable xbox.raster, @mutable xbox.display, ticks)
+    let blanks: u64 = |timing|::advance(@mutable xbox.raster, @mutable xbox.display, ticks);
+    match ticks > 0u64 && xbox.pic.primary.phase == 4u8 {
+        true -> {
+            _ = |interrupts|::sample(@mutable xbox.pic, @xbox.config, @xbox.usb, @xbox.audio, @xbox.master, @xbox.timer, @xbox.display);
+        },
+        false -> {}
+    };
+    blanks
 }
 
 public machine start(
