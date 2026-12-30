@@ -10,6 +10,8 @@ Follow the [CLI comparison](../../apps/cli/README.md#checking-gamecube-retail-in
 
 For an interactive check, enter 1-P Mode, Regular Match, Classic. Use the main stick to place the cursor over a fighter, press A to select and press Start. Check for a visible stage and both fighters, a running match clock after Go, movement under input and a working pause screen. A moving HUD alone can hide a depth regression. In the Bowser vs. Mario test, projected triangles crossing the camera plane used to occlude the entire stage.
 
+The [EXI IPL device](core/memcard.omg) serves an [original fallback font](core/ipl_font.omg) for games that read Western font data at ROM offset 0x1FCF00. The guest decompresses its Yay0 stream and expands the tiled sheet. Printable ASCII is available. Extended characters use a question mark and the Japanese font region remains unimplemented. A state saved during a font transfer uses IPL phase 5 and requires a reader that recognizes this phase.
+
 ## Directory Layout & Entry Points
 
 | Path | Role |
