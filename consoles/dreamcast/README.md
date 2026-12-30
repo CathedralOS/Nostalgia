@@ -293,7 +293,7 @@ The [display bus](core/graphics/display/display_bus.omg) and [palette controller
 
 | Offsets | Model |
 | --- | --- |
-| `0x000–0x004` | ID and revision are read-only and return `0x17FD11DB` and `0x11`. Writes fault. |
+| `0x000–0x004` | ID and revision are read-only and return `0x17FD11DB` and `0x11`. Aligned longword stores complete without affecting either register. |
 | `0x008` | SOFTRESET retains the low three pins until released. Direct entry starts with the pins released. |
 | `0x014` | STARTRENDER writes execute the supported [display list](#drawing-from-a-core-display-list) in VRAM. Reads fault. |
 | `0x020`, `0x02C–0x030` | PARAM_BASE and REGION_BASE retain 24-bit byte addresses aligned to 1 MiB and 4 bytes respectively. SPAN_SORT_CFG retains bits 0, 8 and 16. |
@@ -321,6 +321,8 @@ The [display bus](core/graphics/display/display_bus.omg) and [palette controller
 | `0x13C–0x144` | Global tile clip, object block allocation and list initialization. |
 | `0x164` | TA_NEXT_OPB_INIT sets the start of the extra object blocks. |
 | `0x200–0x3FC` | The fog table has 128 longword slots, each holding two 8-bit endpoint coefficients. |
+
+[Sega's register descriptions](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=340) mark ID and REVISION read-only and leave the bus response to a store unspecified. The board follows Flycast's [four-byte dispatch](https://github.com/flyinghead/flycast/blob/master/core/hw/holly/sb_mem.cpp#L196-L201) and [discard of stores to these two registers](https://github.com/flyinghead/flycast/blob/master/core/hw/pvr/pvr_regs.cpp#L121-L124). This behavior is an emulator assumption without a hardware capture. Byte and halfword stores still fault even with optional revision reads enabled. The [video tests](tests/video.omg) cover translated stores, SH-4 protection, reset, readback and retry.
 
 Clip and scaler setup affect the renderer's destination. Direct CPU writes to VRAM and framebuffer reads bypass them. No scaling or burst timing is simulated. Direct entry uses scaler `0x400` and burst control `0x90639`.
 
