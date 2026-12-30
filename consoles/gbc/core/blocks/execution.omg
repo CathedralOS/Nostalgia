@@ -1,0 +1,290 @@
+// console.omg enters here for cached execution. Bound work by the next hardware edge,
+// then follow decode.omg for a miss or instructions.omg for a decoded operation.
+use apu.omg;
+use memory.omg;
+use ppu.omg;
+use sm83_block_cache.omg as sm83_cache;
+use timers_io.omg;
+use board.omg;
+use blocks/decode.omg;
+use blocks/instructions.omg;
+use bus/scheduler.omg;
+
+// Compute maximum M-cycles safe to batch before the next PPU mode edge,
+// Timer falling edge, Serial bit, APU sample/sequencer boundary, or `target_dots`.
+public machine compute_safe_m_budget(
+    console: @|board|::GbcConsole,
+    target_dots: u64
+) -> u32
+    reaches none {
+    transition console.io.serial_active || console.io.dma_active || (console.io.dma_pending_delay > 0u8) || (console.total_dots >= target_dots) {
+        true -> 0u32,
+        false -> compute_bounds(console, target_dots)
+    }
+
+    machine compute_bounds(
+        console: @|board|::GbcConsole,
+        target_dots: u64
+    ) -> u32
+        requires console.total_dots < target_dots
+        reaches none {
+        let dots_per_m: u32 = match console.io.double_speed {
+            true -> 2u32,
+            false -> 4u32
+        };
+        let rem64: u64 = target_dots - console.total_dots;
+        let rem_dots: u32 = match rem64 > 512u64 {
+            true -> 512u32,
+            false -> rem64 as u32
+        };
+        let ppu_dots: u32 = |ppu|::ppu_dots_to_next_edge(@console.ppu);
+        mutable min_dots: u32 = match ppu_dots < rem_dots {
+            true -> ppu_dots,
+            false -> rem_dots
+        };
+        match !|apu|::apu_is_silent(@console.apu) {
+            true -> {
+                let apu_samp: u32 = |apu|::apu_dots_to_next_sample(@console.apu);
+                let apu_seq: u32 = match console.apu.frame_seq_dots < |apu|::FRAME_SEQ_DOTS {
+                    true -> |apu|::FRAME_SEQ_DOTS - console.apu.frame_seq_dots,
+                    false -> 1u32
+                };
+                match apu_samp < min_dots {
+                    true -> {
+                        min_dots = apu_samp;
+                    },
+                    false -> {}
+                };
+                match apu_seq < min_dots {
+                    true -> {
+                        min_dots = apu_seq;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        let m_from_dots: u32 = match min_dots > dots_per_m {
+            true -> (min_dots -% 1u32) / dots_per_m,
+            false -> 0u32
+        };
+        let timer_m: u32 = |timers_io|::io_m_cycles_to_next_timer_edge(@console.io);
+        transition timer_m < m_from_dots {
+            true -> timer_m,
+            false -> m_from_dots
+        }
+    }
+}
+
+// Attempt to run a cached SM83 decoded block (with tight superblock self-looping)
+// strictly within `safe_m` interior M-cycles. Returns `true` if >= 1 op executed.
+public machine try_exec_cached_block(
+    console: @mutable |board|::GbcConsole,
+    mem: @mutable |memory|::GbcMemory,
+    rom: @[u8],
+    safe_m: u32
+) -> bool8
+    reaches none {
+    let start_pc: u16 = console.cpu.pc;
+    let bank_key: u16 = |decode|::code_region_bank_key(console, start_pc);
+    transition (bank_key == 0xFFFFu16) || (safe_m < 4u32) {
+        true -> false,
+        false -> lookup_and_run(console, mem, rom, start_pc, bank_key, safe_m)
+    }
+
+    machine lookup_and_run(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        start_pc: u16,
+        bank_key: u16,
+        safe_m: u32
+    ) -> bool8
+        reaches none {
+        let slot: u64 = |sm83_cache|::cache_slot_index(start_pc, bank_key);
+        let want_tag: u32 = |sm83_cache|::make_cache_tag(start_pc, bank_key);
+        mutable entry: |sm83_cache|::Sm83BlockEntry = |sm83_cache|::read_cache_entry(@mem.sm83_cache.entries[..], slot);
+        let hit: bool8 = (entry.tag == want_tag) && (entry.epoch == console.cache_epoch);
+        match hit {
+            true -> {
+                mem.sm83_cache.hits = mem.sm83_cache.hits +% 1u64;
+            },
+            false -> {
+                mem.sm83_cache.misses = mem.sm83_cache.misses +% 1u64;
+                entry = |decode|::compile_sm83_block(console, mem, rom, start_pc, bank_key);
+                |sm83_cache|::write_cache_entry(@mutable mem.sm83_cache.entries[..], slot, entry);
+            }
+        };
+        transition entry.op_count == 0u8 {
+            true -> false,
+            false -> run_superblock(console, mem, rom, @entry, start_pc, safe_m)
+        }
+    }
+
+    machine run_superblock(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        entry: @|sm83_cache|::Sm83BlockEntry,
+        start_pc: u16,
+        safe_m: u32
+    ) -> bool8
+        reaches none {
+        let self_loop: bool8 = (entry.flags & |sm83_cache|::BLOCK_FLAG_SELF_LOOP_JR) != 0u8;
+        let max_iters: u32 = match self_loop {
+            true -> 64u32,
+            false -> 1u32
+        };
+        let final_res: |instructions|::BlockExecStep = iter_loop(console, mem, rom, entry, start_pc, safe_m, 0u32, 0u64, max_iters);
+        |scheduler|::sync_subsystems_interior(console, mem, final_res.acc_m);
+        console.cpu.f = console.cpu.f & 0xF0u8;
+        let executed: bool8 = match final_res.ops_done > 0u64 {
+            true -> {
+                mem.sm83_cache.blocks_executed = mem.sm83_cache.blocks_executed +% 1u64;
+                mem.sm83_cache.ops_executed = mem.sm83_cache.ops_executed +% final_res.ops_done;
+                true
+            },
+            false -> false
+        };
+        executed
+    }
+
+    machine iter_loop(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        entry: @|sm83_cache|::Sm83BlockEntry,
+        start_pc: u16,
+        safe_m: u32,
+        acc_m: u32,
+        ops_done: u64,
+        rem_iters: u32
+    ) -> |instructions|::BlockExecStep
+        terminates by rem_iters
+        reaches none {
+        transition rem_iters == 0u32 {
+            true -> |instructions|::BlockExecStep {
+                    acc_m: acc_m,
+                    ops_done: ops_done,
+                    stop_block: true,
+                    looped_back: false
+                },
+            false -> iter_one(console, mem, rom, entry, start_pc, safe_m, acc_m, ops_done, rem_iters)
+        }
+    }
+
+    machine iter_one(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        entry: @|sm83_cache|::Sm83BlockEntry,
+        start_pc: u16,
+        safe_m: u32,
+        acc_m: u32,
+        ops_done: u64,
+        rem_iters: u32
+    ) -> |instructions|::BlockExecStep
+        requires rem_iters > 0u32
+        terminates by rem_iters
+        reaches none {
+        let count: u64 = match (entry.op_count as u64) <= 8u64 {
+            true -> entry.op_count as u64,
+            false -> 8u64
+        };
+        let pass_res: |instructions|::BlockExecStep = op_loop(console, mem, rom, entry, start_pc, safe_m, acc_m, ops_done, 0u64, count);
+        let min_iter_m: u32 = (entry.total_m as u32) +% 1u32;
+        let can_repeat: bool8 = pass_res.looped_back && (rem_iters > 1u32) && ((pass_res.acc_m +% min_iter_m) <= safe_m);
+        match can_repeat {
+            true -> {
+                mem.sm83_cache.superblock_iters = mem.sm83_cache.superblock_iters +% 1u64;
+            },
+            false -> {}
+        };
+        transition can_repeat {
+            false -> pass_res,
+            true -> iter_loop(console, mem, rom, entry, start_pc, safe_m, pass_res.acc_m, pass_res.ops_done, rem_iters - 1u32)
+        }
+    }
+
+    machine op_loop(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        entry: @|sm83_cache|::Sm83BlockEntry,
+        start_pc: u16,
+        safe_m: u32,
+        acc_m: u32,
+        ops_done: u64,
+        slot_index: u64,
+        count: u64
+    ) -> |instructions|::BlockExecStep
+        requires count <= 8u64 && slot_index <= count
+        terminates by count - slot_index
+        reaches none {
+        transition slot_index < count {
+            false -> |instructions|::BlockExecStep {
+                    acc_m: acc_m,
+                    ops_done: ops_done,
+                    stop_block: false,
+                    looped_back: false
+                },
+            true -> op_body(console, mem, rom, entry, start_pc, safe_m, acc_m, ops_done, slot_index, count)
+        }
+    }
+
+    machine op_body(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        entry: @|sm83_cache|::Sm83BlockEntry,
+        start_pc: u16,
+        safe_m: u32,
+        acc_m: u32,
+        ops_done: u64,
+        slot_index: u64,
+        count: u64
+    ) -> |instructions|::BlockExecStep
+        requires count <= 8u64 && slot_index < count
+        requires slot_index in |sm83_cache|::BlockSlot
+        terminates by count - slot_index
+        reaches none {
+        let packed: u32 = entry.ops[slot_index];
+        let base_m: u32 = |sm83_cache|::unpack_base_m(packed);
+        let max_m: u32 = match |sm83_cache|::is_op_term(packed) {
+            true -> base_m +% 1u32,
+            false -> base_m
+        };
+        transition (acc_m +% max_m) <= safe_m {
+            false -> |instructions|::BlockExecStep {
+                    acc_m: acc_m,
+                    ops_done: ops_done,
+                    stop_block: true,
+                    looped_back: false
+                },
+            true -> run_one_op(console, mem, rom, entry, start_pc, safe_m, acc_m, ops_done, slot_index, count, packed)
+        }
+    }
+
+    machine run_one_op(
+        console: @mutable |board|::GbcConsole,
+        mem: @mutable |memory|::GbcMemory,
+        rom: @[u8],
+        entry: @|sm83_cache|::Sm83BlockEntry,
+        start_pc: u16,
+        safe_m: u32,
+        acc_m: u32,
+        ops_done: u64,
+        slot_index: u64,
+        count: u64,
+        packed: u32
+    ) -> |instructions|::BlockExecStep
+        requires count <= 8u64 && slot_index < count
+        terminates by count - slot_index
+        reaches none {
+        let res: |instructions|::BlockExecStep = |instructions|::exec_decoded_op(console, mem, rom, packed, start_pc, acc_m, ops_done);
+        transition res.stop_block {
+            true -> res,
+            false -> op_loop(console, mem, rom, entry, start_pc, safe_m, res.acc_m, res.ops_done, slot_index + 1u64, count)
+        }
+    }
+}

@@ -1,12 +1,5 @@
-// Canonical entry point for the Game Boy / Game Boy Color (CGB-001) core.
-//
-// `GbcConsole [copy]` holds only lightweight CPU + subsystem register state
-// (zero large RAM arrays inside!), while `GbcMemory` holds all RAM/VRAM/CRAM/
-// framebuffer/PCM buffers. `GbcBus<'a>` implements `silicon_sm83::bus::Bus`
-// and drives exact M-cycle synchronization of timers, serial, PPU, HDMA, APU,
-// and MBC3 RTC.
-
-use {silicon_sm83}/alu.omg as sm83_alu;
+// Start at step_frame or step_dots. Each step chooses cached blocks/execution.omg,
+// halted time or the SM83 interpreter. GbcBusImpl routes timed reads and writes through bus/.
 use {silicon_sm83}/bus.omg as sm83_bus;
 use {silicon_sm83}/cpu.omg as sm83_cpu;
 use apu.omg;
@@ -15,6 +8,13 @@ use memory.omg;
 use ppu.omg;
 use sm83_block_cache.omg as sm83_cache;
 use timers_io.omg;
+use board.omg;
+use bus/scheduler.omg;
+use bus/reads.omg;
+use bus/writes.omg;
+use blocks/execution.omg;
+
+public data GbcConsole = |board|::GbcConsole;
 
 public const KEY_RIGHT: u8 = |timers_io|::KEY_RIGHT;
 public const KEY_LEFT: u8 = |timers_io|::KEY_LEFT;
@@ -25,864 +25,85 @@ public const KEY_B: u8 = |timers_io|::KEY_B;
 public const KEY_SELECT: u8 = |timers_io|::KEY_SELECT;
 public const KEY_START: u8 = |timers_io|::KEY_START;
 
-public data GbcConsole [copy] {
-    cpu: |sm83_bus|::Cpu;
-    cart: |memory|::CartridgeState;
-    ppu: |ppu|::PpuState;
-    apu: |apu|::ApuState;
-    io: |timers_io|::TimersIoState;
-    irq_ie: u8;
-    irq_if: u8;
-    cgb_mode: bool8;
-    total_dots: u64;
-    total_m_cycles: u64;
-    undoc_ff72: u8;
-    undoc_ff73: u8;
-    undoc_ff74: u8;
-    undoc_ff75: u8;
-    cache_epoch: u32;
-    ram_code_cached: bool8;
-    block_cache_enabled: bool8;
-}
-
 public data GbcBus<'a> {
-    console: @'a mutable GbcConsole;
+    console: @'a mutable |board|::GbcConsole;
     mem: @'a mutable |memory|::GbcMemory;
     rom: @'a [u8];
 }
 
-// Raw memory read used by both CPU bus and DMA engines (does not advance cycles).
-public machine bus_peek_byte(
-    console: @GbcConsole,
-    mem: @|memory|::GbcMemory,
-    rom: @[u8],
-    addr: u16
-) -> u8
-    reaches none
-{
-    let out: u8 = match {
-        addr < 0x8000u16 -> |memory|::cart_read_rom(@console.cart, rom, addr),
-        addr < 0xA000u16 -> {
-            // On DMG/CGB hardware, VRAM reads are blocked during Mode 3 and the
-            // 4-dot pre-Mode-3 transition (dot 76..79 of Mode 2).
-            let vram_locked: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && ((console.ppu.mode == |ppu|::MODE_DRAW) || ((console.ppu.mode == |ppu|::MODE_OAM)
-                && (console.ppu.dot >= 76u16)));
-            match vram_locked {
-                true -> 0xFFu8,
-                false -> {
-                    let bank: u64 = match console.cgb_mode {
-                        true -> (console.ppu.vbk & 0x01u8) as u64,
-                        false -> 0u64
-                    };
-                    let idx: u64 = (bank * 8192u64) +% ((addr -% 0x8000u16) as u64);
-                    |memory|::read_slice_u8(@mem.vram[..], idx)
-                }
-            }
-        },
-        addr < 0xC000u16 -> |memory|::cart_read_sram(@console.cart, mem, addr),
-        addr < 0xD000u16 -> |memory|::read_slice_u8(@mem.wram[..], (addr -% 0xC000u16) as u64),
-        addr < 0xE000u16 -> {
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            let idx: u64 = (bank *% 4096u64) +% ((addr -% 0xD000u16) as u64);
-            |memory|::read_slice_u8(@mem.wram[..], idx)
-        },
-        addr < 0xF000u16 -> |memory|::read_slice_u8(@mem.wram[..], (addr -% 0xE000u16) as u64),
-        addr < 0xFE00u16 -> {
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            let idx: u64 = (bank *% 4096u64) +% ((addr -% 0xF000u16) as u64);
-            |memory|::read_slice_u8(@mem.wram[..], idx)
-        },
-        addr < 0xFEA0u16 -> {
-            // On DMG/CGB hardware, OAM reads are blocked during Mode 2, Mode 3, and the
-            // 4-dot pre-Mode-2 transition (dot 452..455 when `ly_early_inc` is set).
-            let ppu_oam_r_lock: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && ((console.ppu.mode == |ppu|::MODE_OAM) || (console.ppu.mode == |ppu|::MODE_DRAW)
-                || console.ppu.ly_early_inc);
-            let oam_locked: bool8 = console.io.dma_active || ppu_oam_r_lock;
-            match oam_locked {
-                true -> 0xFFu8,
-                false -> |memory|::read_slice_u8(@mem.oam[..], (addr -% 0xFE00u16) as u64)
-            }
-        },
-        addr < 0xFF00u16 -> 0x00u8,
-        addr < 0xFF80u16 -> read_io_register(console, mem, addr),
-        addr < 0xFFFFu16 -> |memory|::read_slice_u8(@mem.hram[..], (addr -% 0xFF80u16) as u64),
-        _ -> console.irq_ie
-    };
-    out
-}
-
-machine read_io_register(
-    console: @GbcConsole,
-    mem: @|memory|::GbcMemory,
-    addr: u16
-) -> u8
-    reaches none
-{
-    let out: u8 = match {
-        (addr >= 0xFF10u16) && (addr <= 0xFF3Fu16) -> |apu|::apu_read(@console.apu, addr),
-        _ ->
-            match addr {
-                0xFF00u16 -> |timers_io|::io_read_joyp(@console.io),
-                0xFF01u16 -> console.io.sb,
-                0xFF02u16 -> console.io.sc,
-                0xFF04u16 -> |timers_io|::io_read_div(@console.io),
-                0xFF05u16 -> console.io.tima,
-                0xFF06u16 -> console.io.tma,
-                0xFF07u16 -> console.io.tac | 0xF8u8,
-                0xFF0Fu16 -> 0xE0u8 | (console.irq_if & 0x1Fu8),
-                0xFF40u16 -> console.ppu.lcdc,
-                0xFF41u16 -> |ppu|::ppu_read_stat(@console.ppu),
-                0xFF42u16 -> console.ppu.scy,
-                0xFF43u16 -> console.ppu.scx,
-                0xFF44u16 -> console.ppu.ly,
-                0xFF45u16 -> console.ppu.lyc,
-                0xFF46u16 -> console.io.dma_reg,
-                0xFF47u16 -> console.ppu.bgp,
-                0xFF48u16 -> console.ppu.obp0,
-                0xFF49u16 -> console.ppu.obp1,
-                0xFF4Au16 -> console.ppu.wy,
-                0xFF4Bu16 -> console.ppu.wx,
-                0xFF4Du16 -> |timers_io|::io_read_key1(@console.io, console.cgb_mode),
-                0xFF4Fu16 ->
-                    match console.cgb_mode {
-                        true -> 0xFEu8 | (console.ppu.vbk & 0x01u8),
-                        false -> 0xFFu8
-                    },
-                0xFF55u16 -> |timers_io|::io_read_hdma5(@console.io, console.cgb_mode),
-                0xFF56u16 -> |timers_io|::io_read_rp(@console.io, console.cgb_mode),
-                0xFF68u16 ->
-                    match console.cgb_mode {
-                        true -> 0x40u8 | (console.ppu.bcps & 0xBFu8),
-                        false -> 0xFFu8
-                    },
-                0xFF69u16 ->
-                    match console.cgb_mode {
-                        true -> |ppu|::ppu_read_bcpd(@console.ppu, mem),
-                        false -> 0xFFu8
-                    },
-                0xFF6Au16 ->
-                    match console.cgb_mode {
-                        true -> 0x40u8 | (console.ppu.ocps & 0xBFu8),
-                        false -> 0xFFu8
-                    },
-                0xFF6Bu16 ->
-                    match console.cgb_mode {
-                        true -> |ppu|::ppu_read_ocpd(@console.ppu, mem),
-                        false -> 0xFFu8
-                    },
-                0xFF6Cu16 ->
-                    match console.cgb_mode {
-                        true -> 0xFEu8 | (console.ppu.opri & 0x01u8),
-                        false -> 0xFFu8
-                    },
-                0xFF70u16 -> |timers_io|::io_read_svbk(@console.io, console.cgb_mode),
-                0xFF72u16 ->
-                    match console.cgb_mode {
-                        true -> console.undoc_ff72,
-                        false -> 0xFFu8
-                    },
-                0xFF73u16 ->
-                    match console.cgb_mode {
-                        true -> console.undoc_ff73,
-                        false -> 0xFFu8
-                    },
-                0xFF74u16 ->
-                    match console.cgb_mode {
-                        true -> console.undoc_ff74,
-                        false -> 0xFFu8
-                    },
-                0xFF75u16 ->
-                    match console.cgb_mode {
-                        true -> 0x8Fu8 | (console.undoc_ff75 & 0x70u8),
-                        false -> 0xFFu8
-                    },
-                _ -> 0xFFu8
-            }
-    };
-    out
-}
-
-machine transfer_hdma_block(
-    console: @mutable GbcConsole,
-    mem: @mutable |memory|::GbcMemory,
-    rom: @[u8]
-)
-    reaches none
-{
-    match console.ram_code_cached {
-        true -> invalidate_console_caches(console),
-        false -> {}
-    };
-    let vram_bank: u64 = (console.ppu.vbk & 0x01u8) as u64;
-    step(console, mem, rom, vram_bank, 0u16);
-
-    machine step(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        vram_bank: u64,
-        i: u16
-    )
-        requires i <= 16u16
-        terminates by 16u16 - i
-        reaches none
-    {
-        transition i < 16u16 {
-            false -> {},
-            true -> body(console, mem, rom, vram_bank, i)
-        }
-    }
-
-    machine body(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        vram_bank: u64,
-        i: u16
-    )
-        requires i < 16u16
-        terminates by 16u16 - i
-        reaches none
-    {
-        let src_addr: u16 = console.io.hdma_src;
-        let dst_off: u16 = console.io.hdma_dst & 0x1FFFu16;
-        let byte_val: u8 = bus_peek_byte(console, mem, rom, src_addr);
-        let vram_idx: u64 = (vram_bank *% 8192u64) +% (dst_off as u64);
-        |memory|::write_slice_u8(@mutable mem.vram[..], vram_idx, byte_val);
-        console.io.hdma_src = console.io.hdma_src +% 1u16;
-        console.io.hdma_dst = (console.io.hdma_dst +% 1u16) & 0x1FFFu16;
-        step(console, mem, rom, vram_bank, i + 1u16);
-    }
-}
-
-machine transfer_gdma_blocks(
-    console: @mutable GbcConsole,
-    mem: @mutable |memory|::GbcMemory,
-    rom: @[u8],
-    rem: u32
-)
-    terminates by rem
-    reaches none
-{
-    transition rem == 0u32 {
-        true -> {},
-        false -> body(console, mem, rom, rem)
-    }
-
-    machine body(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        rem: u32
-    )
-        requires rem > 0u32
-        terminates by rem
-        reaches none
-    {
-        transfer_hdma_block(console, mem, rom);
-        transfer_gdma_blocks(console, mem, rom, rem - 1u32);
-    }
-}
-
-// OAM DMA source read: on DMG, source addresses >= 0xE000 mirror WRAM (0xC000..0xDFFF).
-machine oam_dma_read_source_byte(
-    console: @GbcConsole,
-    mem: @|memory|::GbcMemory,
-    rom: @[u8],
-    addr: u16
-) -> u8
-    reaches none
-{
-    let out: u8 = match {
-        addr < 0x8000u16 -> |memory|::cart_read_rom(@console.cart, rom, addr),
-        addr < 0xA000u16 -> {
-            let bank: u64 = match console.cgb_mode {
-                true -> (console.ppu.vbk & 0x01u8) as u64,
-                false -> 0u64
-            };
-            let idx: u64 = (bank * 8192u64) +% ((addr -% 0x8000u16) as u64);
-            |memory|::read_slice_u8(@mem.vram[..], idx)
-        },
-        addr < 0xC000u16 -> |memory|::cart_read_sram(@console.cart, mem, addr),
-        addr < 0xD000u16 -> |memory|::read_slice_u8(@mem.wram[..], (addr -% 0xC000u16) as u64),
-        addr < 0xE000u16 -> {
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            let idx: u64 = (bank *% 4096u64) +% ((addr -% 0xD000u16) as u64);
-            |memory|::read_slice_u8(@mem.wram[..], idx)
-        },
-        addr < 0xF000u16 -> |memory|::read_slice_u8(@mem.wram[..], (addr -% 0xE000u16) as u64),
-        _ -> {
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            let idx: u64 = (bank *% 4096u64) +% ((addr -% 0xF000u16) as u64);
-            |memory|::read_slice_u8(@mem.wram[..], idx)
-        }
-    };
-    out
-}
-
-machine write_io_register(
-    console: @mutable GbcConsole,
-    mem: @mutable |memory|::GbcMemory,
-    rom: @[u8],
-    addr: u16,
-    val: u8
-)
-    reaches none
-{
-    match (addr >= 0xFF10u16) && (addr <= 0xFF3Fu16) {
-        true -> {
-            |apu|::apu_write(@mutable console.apu, addr, val);
-        },
-        false -> {
-            match addr {
-                0xFF00u16 -> {
-                    let irq: u8 = |timers_io|::io_write_joyp(@mutable console.io, val);
-                    console.irq_if = console.irq_if | irq;
-                },
-                0xFF01u16 -> {
-                    console.io.sb = val;
-                },
-                0xFF02u16 -> {
-                    |timers_io|::io_write_sc(@mutable console.io, val, console.cgb_mode);
-                },
-                0xFF04u16 -> {
-                    let irq: u8 = |timers_io|::io_write_div(@mutable console.io);
-                    console.irq_if = console.irq_if | irq;
-                },
-                0xFF05u16 -> {
-                    |timers_io|::io_write_tima(@mutable console.io, val);
-                },
-                0xFF06u16 -> {
-                    |timers_io|::io_write_tma(@mutable console.io, val);
-                },
-                0xFF07u16 -> {
-                    let irq: u8 = |timers_io|::io_write_tac(@mutable console.io, val);
-                    console.irq_if = console.irq_if | irq;
-                },
-                0xFF0Fu16 -> {
-                    console.irq_if = 0xE0u8 | (val & 0x1Fu8);
-                },
-                0xFF40u16 -> {
-                    |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                    let ev: u8 = |ppu|::ppu_write_lcdc(@mutable console.ppu, val);
-                    match (ev & |ppu|::PPU_EVT_STAT_IRQ) != 0u8 {
-                        true -> {
-                            console.irq_if = console.irq_if | |sm83_bus|::IRQ_STAT;
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF41u16 -> {
-                    let ev: u8 = |ppu|::ppu_write_stat(@mutable console.ppu, val);
-                    match (ev & |ppu|::PPU_EVT_STAT_IRQ) != 0u8 {
-                        true -> {
-                            console.irq_if = console.irq_if | |sm83_bus|::IRQ_STAT;
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF42u16 -> {
-                    |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                    console.ppu.scy = val;
-                },
-                0xFF43u16 -> {
-                    |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                    console.ppu.scx = val;
-                },
-                0xFF45u16 -> {
-                    let ev: u8 = |ppu|::ppu_write_lyc(@mutable console.ppu, val);
-                    match (ev & |ppu|::PPU_EVT_STAT_IRQ) != 0u8 {
-                        true -> {
-                            console.irq_if = console.irq_if | |sm83_bus|::IRQ_STAT;
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF46u16 -> {
-                    console.io.dma_reg = val;
-                    console.io.dma_pending_src = (val as u16) <<% 8u16;
-                    console.io.dma_pending_delay = 2u8;
-                },
-                0xFF47u16 -> {
-                    |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                    console.ppu.bgp = val;
-                },
-                0xFF48u16 -> {
-                    |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                    console.ppu.obp0 = val;
-                },
-                0xFF49u16 -> {
-                    |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                    console.ppu.obp1 = val;
-                },
-                0xFF4Au16 -> {
-                    |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                    console.ppu.wy = val;
-                },
-                0xFF4Bu16 -> {
-                    |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                    console.ppu.wx = val;
-                },
-                0xFF4Du16 -> {
-                    |timers_io|::io_write_key1(@mutable console.io, val, console.cgb_mode);
-                },
-                0xFF4Fu16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            console.ppu.vbk = val & 0x01u8;
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF51u16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            console.io.hdma_src = (console.io.hdma_src & 0x00F0u16) | ((val as u16) <<% 8u16);
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF52u16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            console.io.hdma_src = (console.io.hdma_src & 0xFF00u16) | ((val & 0xF0u8) as u16);
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF53u16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            console.io.hdma_dst = (console.io.hdma_dst & 0x00F0u16) | (((val & 0x1Fu8) as u16) <<% 8u16);
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF54u16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            console.io.hdma_dst = (console.io.hdma_dst & 0x1F00u16) | ((val & 0xF0u8) as u16);
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF55u16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            let is_hblank_mode: bool8 = (val & 0x80u8) != 0u8;
-                            match console.io.hdma_active && (!is_hblank_mode) {
-                                true -> {
-                                    console.io.hdma_active = false;
-                                },
-                                false -> {
-                                    match !is_hblank_mode {
-                                        true -> {
-                                            let blocks: u32 = ((val & 0x7Fu8) as u32) +% 1u32;
-                                            transfer_gdma_blocks(console, mem, rom, blocks);
-                                            console.io.hdma_active = false;
-                                            console.io.hdma_rem = 0x7Fu8;
-                                        },
-                                        false -> {
-                                            console.io.hdma_rem = val & 0x7Fu8;
-                                            console.io.hdma_active = true;
-                                        }
-                                    };
-                                }
-                            };
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF56u16 -> {
-                    |timers_io|::io_write_rp(@mutable console.io, val, console.cgb_mode);
-                },
-                0xFF68u16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            console.ppu.bcps = val & 0xBFu8;
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF69u16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                            |ppu|::ppu_write_bcpd(@mutable console.ppu, mem, val);
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF6Au16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            console.ppu.ocps = val & 0xBFu8;
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF6Bu16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                            |ppu|::ppu_write_ocpd(@mutable console.ppu, mem, val);
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF6Cu16 -> {
-                    match console.cgb_mode {
-                        true -> {
-                            console.ppu.opri = val & 0x01u8;
-                        },
-                        false -> {}
-                    };
-                },
-                0xFF70u16 -> {
-                    |timers_io|::io_write_svbk(@mutable console.io, val, console.cgb_mode);
-                },
-                0xFF72u16 -> {
-                    console.undoc_ff72 = val;
-                },
-                0xFF73u16 -> {
-                    console.undoc_ff73 = val;
-                },
-                0xFF74u16 -> {
-                    console.undoc_ff74 = val;
-                },
-                0xFF75u16 -> {
-                    console.undoc_ff75 = val & 0x70u8;
-                },
-                _ -> {}
-            };
-        }
-    };
-}
-
-// Advances all hardware subsystems by exactly 1 CPU M-cycle:
-//   - Timers & Serial advance by 4 CPU T-cycles (runs at 2x speed in CGB double-speed)
-//   - PPU, APU, and MBC3 RTC advance by 4 dots in normal speed, 2 dots in double speed
-machine tick_m_cycle(
-    console: @mutable GbcConsole,
-    mem: @mutable |memory|::GbcMemory,
-    rom: @[u8]
-)
-    reaches none
-{
-    console.total_m_cycles = console.total_m_cycles +% 1u64;
-    let ppu_dots: u32 = match console.io.double_speed {
-        true -> 2u32,
-        false -> 4u32
-    };
-    console.total_dots = console.total_dots +% (ppu_dots as u64);
-
-    let io_irqs: u8 = |timers_io|::io_step_cpu_cycles(@mutable console.io, 4u32, console.cgb_mode);
-    console.irq_if = console.irq_if | io_irqs;
-
-    // Cycle-accurate OAM DMA (1 byte per M-cycle; 2 M-cycle startup/restart pipeline).
-    match console.io.dma_active {
-        true -> {
-            let d_idx: u8 = console.io.dma_index;
-            let d_byte: u8 = oam_dma_read_source_byte(console, mem, rom, console.io.dma_src +% (d_idx as u16));
-            |memory|::write_slice_u8(@mutable mem.oam[..], d_idx as u64, d_byte);
-            let next_d: u8 = d_idx +% 1u8;
-            console.io.dma_index = next_d;
-            match next_d >= 160u8 {
-                true -> {
-                    console.io.dma_active = false;
-                },
-                false -> {}
-            };
-        },
-        false -> {}
-    };
-    match console.io.dma_pending_delay > 0u8 {
-        true -> {
-            let rem_d: u8 = console.io.dma_pending_delay -% 1u8;
-            console.io.dma_pending_delay = rem_d;
-            match rem_d == 0u8 {
-                true -> {
-                    console.io.dma_active = true;
-                    console.io.dma_src = console.io.dma_pending_src;
-                    console.io.dma_index = 0u8;
-                },
-                false -> {}
-            };
-        },
-        false -> {}
-    };
-
-    let ppu_ev: u8 = |ppu|::ppu_step(@mutable console.ppu, mem, ppu_dots);
-    match (ppu_ev & |ppu|::PPU_EVT_VBLANK_IRQ) != 0u8 {
-        true -> {
-            console.irq_if = console.irq_if | |sm83_bus|::IRQ_VBLANK;
-        },
-        false -> {}
-    };
-    match (ppu_ev & |ppu|::PPU_EVT_STAT_IRQ) != 0u8 {
-        true -> {
-            console.irq_if = console.irq_if | |sm83_bus|::IRQ_STAT;
-        },
-        false -> {}
-    };
-    match ((ppu_ev & |ppu|::PPU_EVT_ENTER_HBLANK) != 0u8) && console.io.hdma_active {
-        true -> {
-            transfer_hdma_block(console, mem, rom);
-            match console.io.hdma_rem == 0u8 {
-                true -> {
-                    console.io.hdma_active = false;
-                    console.io.hdma_rem = 0x7Fu8;
-                },
-                false -> {
-                    console.io.hdma_rem = console.io.hdma_rem -% 1u8;
-                }
-            };
-        },
-        false -> {}
-    };
-
-    |apu|::apu_step(@mutable console.apu, mem, ppu_dots);
-    match console.cart.has_rtc {
-        true -> |memory|::cart_tick_rtc(@mutable console.cart, ppu_dots),
-        false -> {}
-    };
-}
-
-public machine invalidate_console_caches(
-    console: @mutable GbcConsole
-)
-    reaches none
-{
-    console.cache_epoch = match console.cache_epoch == 0xFFFF_FFFFu32 {
-        true -> 1u32,
-        false -> console.cache_epoch +% 1u32
-    };
-    console.ram_code_cached = false;
-}
-
 public machine set_block_cache_enabled(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     enabled: bool8
 )
-    reaches none
-{
+    reaches none {
     console.block_cache_enabled = enabled;
-}
-
-// Fast interior-only subsystem catch-up for `m_count` M-cycles that are
-// statically proven NOT to cross any PPU mode edge, Timer falling edge,
-// Serial transfer, APU sample boundary, or APU frame-sequencer boundary.
-machine sync_subsystems_interior(
-    console: @mutable GbcConsole,
-    mem: @mutable |memory|::GbcMemory,
-    m_count: u32
-)
-    reaches none
-{
-    match m_count == 0u32 {
-        true -> {},
-        false -> {
-            let m64: u64 = m_count as u64;
-            console.cpu.cycles = console.cpu.cycles +% m64;
-            console.total_m_cycles = console.total_m_cycles +% m64;
-            let dots_per_m: u32 = match console.io.double_speed {
-                true -> 2u32,
-                false -> 4u32
-            };
-            let ppu_dots: u32 = m_count *% dots_per_m;
-            console.total_dots = console.total_dots +% (ppu_dots as u64);
-
-            let cpu_t: u32 = m_count *% 4u32;
-            let io_irqs: u8 = |timers_io|::io_step_cpu_cycles(@mutable console.io, cpu_t, console.cgb_mode);
-            console.irq_if = console.irq_if | io_irqs;
-
-            let ppu_ev: u8 = |ppu|::ppu_step(@mutable console.ppu, mem, ppu_dots);
-            match (ppu_ev & |ppu|::PPU_EVT_VBLANK_IRQ) != 0u8 {
-                true -> {
-                    console.irq_if = console.irq_if | |sm83_bus|::IRQ_VBLANK;
-                },
-                false -> {}
-            };
-            match (ppu_ev & |ppu|::PPU_EVT_STAT_IRQ) != 0u8 {
-                true -> {
-                    console.irq_if = console.irq_if | |sm83_bus|::IRQ_STAT;
-                },
-                false -> {}
-            };
-
-            |apu|::apu_step(@mutable console.apu, mem, ppu_dots);
-            match console.cart.has_rtc {
-                true -> |memory|::cart_tick_rtc(@mutable console.cart, ppu_dots),
-                false -> {}
-            };
-        }
-    };
-}
-
-machine bus_write_byte(
-    console: @mutable GbcConsole,
-    mem: @mutable |memory|::GbcMemory,
-    rom: @[u8],
-    addr: u16,
-    val: u8
-)
-    reaches none
-{
-    match {
-        addr < 0x8000u16 -> {
-            |memory|::cart_write_rom(@mutable console.cart, addr, val);
-        },
-        addr < 0xA000u16 -> {
-            let vram_locked: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_DRAW);
-            match !vram_locked {
-                true -> {
-                    |ppu|::ppu_flush_mid_scanline(@mutable console.ppu, mem);
-                    let bank: u64 = match console.cgb_mode {
-                        true -> (console.ppu.vbk & 0x01u8) as u64,
-                        false -> 0u64
-                    };
-                    let idx: u64 = (bank * 8192u64) +% ((addr -% 0x8000u16) as u64);
-                    |memory|::write_slice_u8(@mutable mem.vram[..], idx, val);
-                },
-                false -> {}
-            };
-        },
-        addr < 0xC000u16 -> {
-            |memory|::cart_write_sram(@mutable console.cart, mem, addr, val);
-        },
-        addr < 0xD000u16 -> {
-            match console.ram_code_cached {
-                true -> invalidate_console_caches(console),
-                false -> {}
-            };
-            |memory|::write_slice_u8(@mutable mem.wram[..], (addr -% 0xC000u16) as u64, val);
-        },
-        addr < 0xE000u16 -> {
-            match console.ram_code_cached {
-                true -> invalidate_console_caches(console),
-                false -> {}
-            };
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            let idx: u64 = (bank *% 4096u64) +% ((addr -% 0xD000u16) as u64);
-            |memory|::write_slice_u8(@mutable mem.wram[..], idx, val);
-        },
-        addr < 0xF000u16 -> {
-            match console.ram_code_cached {
-                true -> invalidate_console_caches(console),
-                false -> {}
-            };
-            |memory|::write_slice_u8(@mutable mem.wram[..], (addr -% 0xE000u16) as u64, val);
-        },
-        addr < 0xFE00u16 -> {
-            match console.ram_code_cached {
-                true -> invalidate_console_caches(console),
-                false -> {}
-            };
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            let idx: u64 = (bank *% 4096u64) +% ((addr -% 0xF000u16) as u64);
-            |memory|::write_slice_u8(@mutable mem.wram[..], idx, val);
-        },
-        addr < 0xFEA0u16 -> {
-            // On DMG/CGB hardware, OAM writes are allowed during the final M-cycle of Mode 2
-            // (dot 76..79) right before Mode 3 locks OAM again.
-            let ppu_oam_w_lock: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && (((console.ppu.mode == |ppu|::MODE_OAM) && (console.ppu.dot < 76u16))
-                || (console.ppu.mode == |ppu|::MODE_DRAW));
-            let oam_locked: bool8 = console.io.dma_active || ppu_oam_w_lock;
-            match !oam_locked {
-                true -> |memory|::write_slice_u8(@mutable mem.oam[..], (addr -% 0xFE00u16) as u64, val),
-                false -> {}
-            };
-        },
-        addr < 0xFF00u16 -> {},
-        addr < 0xFF80u16 -> {
-            write_io_register(console, mem, rom, addr, val);
-        },
-        addr < 0xFFFFu16 -> {
-            match console.ram_code_cached {
-                true -> invalidate_console_caches(console),
-                false -> {}
-            };
-            |memory|::write_slice_u8(@mutable mem.hram[..], (addr -% 0xFF80u16) as u64, val);
-        },
-        _ -> {
-            console.irq_ie = val;
-        }
-    };
 }
 
 GbcBusImpl<'a> satisfies |sm83_bus|::Bus<GbcBus<'a>> {
     machine read(
-        b: @mutable GbcBus<'a>,
+        bus: @mutable GbcBus<'a>,
         addr: u16
     ) -> u8
-        reaches none
-    {
-        tick_m_cycle(b.console, b.mem, b.rom);
-        bus_peek_byte(b.console, b.mem, b.rom, addr)
+        reaches none {
+        |scheduler|::tick_m_cycle(bus.console, bus.mem, bus.rom);
+        |reads|::bus_peek_byte(bus.console, bus.mem, bus.rom, addr)
     }
 
     machine write(
-        b: @mutable GbcBus<'a>,
+        bus: @mutable GbcBus<'a>,
         addr: u16,
         val: u8
     )
-        reaches none
-    {
-        tick_m_cycle(b.console, b.mem, b.rom);
-        bus_write_byte(b.console, b.mem, b.rom, addr, val);
+        reaches none {
+        |scheduler|::tick_m_cycle(bus.console, bus.mem, bus.rom);
+        |writes|::bus_write_byte(bus.console, bus.mem, bus.rom, addr, val);
     }
 
     machine idle(
-        b: @mutable GbcBus<'a>
+        bus: @mutable GbcBus<'a>
     )
-        reaches none
-    {
-        tick_m_cycle(b.console, b.mem, b.rom);
+        reaches none {
+        |scheduler|::tick_m_cycle(bus.console, bus.mem, bus.rom);
     }
 
     machine irq_flags(
-        b: @GbcBus<'a>
+        bus: @GbcBus<'a>
     ) -> u8
-        reaches none
-    {
-        b.console.irq_ie & b.console.irq_if & 0x1Fu8
+        reaches none {
+        bus.console.irq_ie & bus.console.irq_if & 0x1Fu8
     }
 
     machine clear_irq(
-        b: @mutable GbcBus<'a>,
+        bus: @mutable GbcBus<'a>,
         bit: u8
     )
-        reaches none
-    {
-        b.console.irq_if = b.console.irq_if & (0xFFu8 ^ |sm83_bus|::bit_mask(bit));
+        reaches none {
+        bus.console.irq_if = bus.console.irq_if & (0xFFu8 ^ |sm83_bus|::bit_mask(bit));
     }
 
     machine on_stop(
-        b: @mutable GbcBus<'a>
+        bus: @mutable GbcBus<'a>
     ) -> bool8
-        reaches none
-    {
-        |timers_io|::io_perform_speed_switch(@mutable b.console.io, b.console.cgb_mode)
+        reaches none {
+        |timers_io|::io_perform_speed_switch(@mutable bus.console.io, bus.console.cgb_mode)
     }
 
     machine on_oam_bug(
-        b: @mutable GbcBus<'a>,
+        bus: @mutable GbcBus<'a>,
         addr: u16,
         kind: u8
     )
-        reaches none
-    {
-        |ppu|::ppu_oam_bug(@b.console.ppu, b.mem, addr, kind);
+        reaches none {
+        |ppu|::ppu_oam_bug(@bus.console.ppu, bus.mem, addr, kind);
     }
 }
 
 public machine boot_cgb(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     mem: @mutable |memory|::GbcMemory,
     rom: @[u8]
 )
-    reaches none
-{
+    reaches none {
     |memory|::reset_memory(mem, true);
     let cart: |memory|::CartridgeState = |memory|::detect_cartridge(rom);
     let is_cgb: bool8 = |memory|::cart_is_cgb(@cart);
@@ -890,25 +111,23 @@ public machine boot_cgb(
 }
 
 public machine boot_dmg(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     mem: @mutable |memory|::GbcMemory,
     rom: @[u8]
 )
-    reaches none
-{
+    reaches none {
     |memory|::reset_memory(mem, true);
     let cart: |memory|::CartridgeState = |memory|::detect_cartridge(rom);
     boot_with_mode(console, mem, cart, false);
 }
 
 machine boot_with_mode(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     mem: @mutable |memory|::GbcMemory,
     cart: |memory|::CartridgeState,
     is_cgb: bool8
 )
-    reaches none
-{
+    reaches none {
     |boot_rom|::init_clean_room_palettes(mem, is_cgb);
     console.cpu = |boot_rom|::init_cpu_post_boot(is_cgb);
     console.cart = cart;
@@ -931,1531 +150,12 @@ machine boot_with_mode(
     |sm83_cache|::reset_block_cache_stats(@mutable mem.sm83_cache);
 }
 
-// ============================================================================
-// SM83 Direct-Mapped Decoded Block / Superblock Cache Execution Engine
-// ============================================================================
-
-machine code_region_bank_key(
-    console: @GbcConsole,
-    pc: u16
-) -> u16
-    reaches none
-{
-    let out: u16 = match {
-        (pc < 0x4000u16) && console.cart.cart_present -> console.cart.rom_bank0_idx & 0x03FFu16,
-        (pc < 0x8000u16) && console.cart.cart_present -> 0x1000u16 | (console.cart.rom_bank1_idx & 0x03FFu16),
-        (pc >= 0xC000u16) && (pc < 0xD000u16) -> 0x2000u16,
-        (pc >= 0xD000u16) && (pc < 0xE000u16) -> 0x2000u16 | ((|timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode) & 0x07u64) as u16),
-        (pc >= 0xFF80u16) && (pc < 0xFFFFu16) -> 0x3000u16,
-        _ -> 0xFFFFu16
-    };
-    out
-}
-
-machine code_region_limit(
-    pc: u16
-) -> u32
-    reaches none
-{
-    transition {
-        pc < 0x4000u16 -> 0x4000u32,
-        pc < 0x8000u16 -> 0x8000u32,
-        (pc >= 0xC000u16) && (pc < 0xD000u16) -> 0xD000u32,
-        (pc >= 0xD000u16) && (pc < 0xE000u16) -> 0xE000u32,
-        (pc >= 0xFF80u16) && (pc < 0xFFFFu16) -> 0xFFFFu32,
-        _ -> 0u32
-    }
-}
-
-machine fast_peek_code(
-    console: @GbcConsole,
-    mem: @|memory|::GbcMemory,
-    rom: @[u8],
-    addr: u16
-) -> u8
-    reaches none
-{
-    let out: u8 = match {
-        addr < 0x4000u16 -> |memory|::read_slice_u8(rom, console.cart.rom_bank0_base +% (addr as u64)),
-        addr < 0x8000u16 -> |memory|::read_slice_u8(rom, console.cart.rom_bank1_base +% ((addr & 0x3FFFu16) as u64)),
-        (addr >= 0xC000u16) && (addr < 0xD000u16) -> |memory|::read_slice_u8(@mem.wram[..], (addr -% 0xC000u16) as u64),
-        (addr >= 0xD000u16) && (addr < 0xE000u16) -> {
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            |memory|::read_slice_u8(@mem.wram[..], (bank *% 4096u64) +% ((addr -% 0xD000u16) as u64))
-        },
-        (addr >= 0xFF80u16) && (addr < 0xFFFFu16) -> |memory|::read_slice_u8(@mem.hram[..], (addr -% 0xFF80u16) as u64),
-        _ -> 0xFFu8
-    };
-    out
-}
-
-machine compile_sm83_block(
-    console: @mutable GbcConsole,
-    mem: @|memory|::GbcMemory,
-    rom: @[u8],
-    start_pc: u16,
-    bank_key: u16
-) -> |sm83_cache|::Sm83BlockEntry
-    reaches none
-{
-    let limit: u32 = code_region_limit(start_pc);
-    let is_rom: bool8 = start_pc < 0x8000u16;
-    match !is_rom {
-        true -> {
-            console.ram_code_cached = true;
-        },
-        false -> {}
-    };
-    mutable entry: |sm83_cache|::Sm83BlockEntry = |sm83_cache|::Sm83BlockEntry {
-        tag: |sm83_cache|::make_cache_tag(start_pc, bank_key),
-        epoch: console.cache_epoch,
-        op_count: 0u8,
-        total_bytes: 0u8,
-        total_m: 0u8,
-        flags: match is_rom {
-            true -> |sm83_cache|::BLOCK_FLAG_PURE_REG | |sm83_cache|::BLOCK_FLAG_ROM_REGION,
-            false -> |sm83_cache|::BLOCK_FLAG_PURE_REG
-        },
-        ..
-    };
-    decode_loop(console, mem, rom, start_pc, limit, @mutable entry, start_pc as u32, 0u64);
-    entry
-
-    machine decode_loop(
-        console: @GbcConsole,
-        mem: @|memory|::GbcMemory,
-        rom: @[u8],
-        start_pc: u16,
-        limit: u32,
-        entry: @mutable |sm83_cache|::Sm83BlockEntry,
-        cur_pc: u32,
-        idx: u64
-    )
-        requires idx <= 8u64
-        terminates by 8u64 - idx
-        reaches none
-    {
-        transition (idx < 8u64) && (cur_pc < limit) {
-            false -> {},
-            true -> decode_one(console, mem, rom, start_pc, limit, entry, cur_pc, idx)
-        }
-    }
-
-    machine decode_one(
-        console: @GbcConsole,
-        mem: @|memory|::GbcMemory,
-        rom: @[u8],
-        start_pc: u16,
-        limit: u32,
-        entry: @mutable |sm83_cache|::Sm83BlockEntry,
-        cur_pc: u32,
-        idx: u64
-    )
-        requires idx < 8u64 && cur_pc < limit
-        terminates by 8u64 - idx
-        reaches none
-    {
-        let pc16: u16 = (cur_pc & 0xFFFFu32) as u16;
-        let op: u8 = fast_peek_code(console, mem, rom, pc16);
-        let b1: u8 = match (cur_pc +% 1u32) < limit {
-            true -> fast_peek_code(console, mem, rom, pc16 +% 1u16),
-            false -> 0u8
-        };
-        let info: |sm83_cache|::DecodedInstInfo = |sm83_cache|::classify_sm83_op(op, b1);
-        let next_pc: u32 = cur_pc +% (info.byte_len as u32);
-        transition (!info.supported) || (next_pc > limit) {
-            true -> {},
-            false -> emit_one(console, mem, rom, start_pc, limit, entry, pc16, op, b1, info, next_pc, idx)
-        }
-    }
-
-    machine emit_one(
-        console: @GbcConsole,
-        mem: @|memory|::GbcMemory,
-        rom: @[u8],
-        start_pc: u16,
-        limit: u32,
-        entry: @mutable |sm83_cache|::Sm83BlockEntry,
-        pc16: u16,
-        op: u8,
-        b1: u8,
-        info: |sm83_cache|::DecodedInstInfo,
-        next_pc: u32,
-        idx: u64
-    )
-        requires idx < 8u64
-        terminates by 8u64 - idx
-        reaches none
-    {
-        let b2: u8 = match info.byte_len == 3u8 {
-            true -> fast_peek_code(console, mem, rom, pc16 +% 2u16),
-            false -> 0u8
-        };
-        let stored_op: u8 = match info.is_cb {
-            true -> b1,
-            false -> op
-        };
-        let stored_imm0: u8 = match info.is_cb {
-            true -> 0u8,
-            false -> b1
-        };
-        let packed: u32 = |sm83_cache|::pack_op(stored_op, stored_imm0, b2, info.byte_len, info.base_m, info.is_cb, info.is_mem, info.is_term);
-        entry.ops[idx] = packed;
-        entry.op_count = (idx + 1u64) as u8;
-        entry.total_bytes = entry.total_bytes +% info.byte_len;
-        entry.total_m = entry.total_m +% info.base_m;
-        match info.is_mem {
-            true -> {
-                entry.flags = entry.flags & (0xFFu8 ^ |sm83_cache|::BLOCK_FLAG_PURE_REG);
-            },
-            false -> {}
-        };
-        match info.is_cond_jr {
-            true -> {
-                let target: u16 = ((next_pc & 0xFFFFu32) as u16) +% |sm83_bus|::sign_extend8(b1);
-                match target == start_pc {
-                    true -> {
-                        entry.flags = entry.flags | |sm83_cache|::BLOCK_FLAG_SELF_LOOP_JR;
-                    },
-                    false -> {}
-                };
-            },
-            false -> {}
-        };
-        transition info.is_term {
-            true -> {},
-            false -> decode_loop(console, mem, rom, start_pc, limit, entry, next_pc, idx + 1u64)
-        }
-    }
-}
-
-machine fast_cond(
-    f: u8,
-    cc: u8
-) -> bool8
-    reaches none
-{
-    transition cc & 3u8 {
-        0u8 -> (f & |sm83_bus|::FLAG_Z) == 0u8,
-        1u8 -> (f & |sm83_bus|::FLAG_Z) != 0u8,
-        2u8 -> (f & |sm83_bus|::FLAG_C) == 0u8,
-        _ -> (f & |sm83_bus|::FLAG_C) != 0u8
-    }
-}
-
-machine fast_get_r8(
-    c: @|sm83_bus|::Cpu,
-    idx: u8
-) -> u8
-    reaches none
-{
-    transition idx & 7u8 {
-        0u8 -> c.b,
-        1u8 -> c.c,
-        2u8 -> c.d,
-        3u8 -> c.e,
-        4u8 -> c.h,
-        5u8 -> c.l,
-        _ -> c.a
-    }
-}
-
-machine fast_set_r8(
-    c: @mutable |sm83_bus|::Cpu,
-    idx: u8,
-    val: u8
-)
-    reaches none
-{
-    match idx & 7u8 {
-        0u8 -> {
-            c.b = val;
-        },
-        1u8 -> {
-            c.c = val;
-        },
-        2u8 -> {
-            c.d = val;
-        },
-        3u8 -> {
-            c.e = val;
-        },
-        4u8 -> {
-            c.h = val;
-        },
-        5u8 -> {
-            c.l = val;
-        },
-        _ -> {
-            c.a = val;
-        }
-    };
-}
-
-machine fast_get_rp(
-    c: @|sm83_bus|::Cpu,
-    rp: u8
-) -> u16
-    reaches none
-{
-    transition rp & 3u8 {
-        0u8 -> |sm83_bus|::bc(c),
-        1u8 -> |sm83_bus|::de(c),
-        2u8 -> |sm83_bus|::hl(c),
-        _ -> c.sp
-    }
-}
-
-machine fast_set_rp(
-    c: @mutable |sm83_bus|::Cpu,
-    rp: u8,
-    val: u16
-)
-    reaches none
-{
-    match rp & 3u8 {
-        0u8 -> |sm83_bus|::set_bc(c, val),
-        1u8 -> |sm83_bus|::set_de(c, val),
-        2u8 -> |sm83_bus|::set_hl(c, val),
-        _ -> {
-            c.sp = val;
-        }
-    };
-}
-
-machine fast_exec_cb_reg(
-    c: @mutable |sm83_bus|::Cpu,
-    cb_op: u8
-)
-    reaches none
-{
-    let reg: u8 = cb_op & 7u8;
-    let sub: u8 = (cb_op >> 3u8) & 7u8;
-    let group: u8 = (cb_op >> 6u8) & 3u8;
-    let v: u8 = fast_get_r8(c, reg);
-    match group {
-        0u8 -> {
-            let res: u8 = match sub {
-                0u8 -> {
-                    let b7: u8 = (v >> 7u8) & 1u8;
-                    let r: u8 = (v <<% 1u8) | b7;
-                    c.f = |sm83_alu|::pack_flags(r == 0u8, false, false, b7 != 0u8);
-                    r
-                },
-                1u8 -> {
-                    let b0: u8 = v & 1u8;
-                    let r: u8 = (v >> 1u8) | (b0 <<% 7u8);
-                    c.f = |sm83_alu|::pack_flags(r == 0u8, false, false, b0 != 0u8);
-                    r
-                },
-                2u8 -> {
-                    let b7: u8 = (v >> 7u8) & 1u8;
-                    let cin: u8 = match (c.f & |sm83_bus|::FLAG_C) != 0u8 {
-                        true -> 1u8,
-                        false -> 0u8
-                    };
-                    let r: u8 = (v <<% 1u8) | cin;
-                    c.f = |sm83_alu|::pack_flags(r == 0u8, false, false, b7 != 0u8);
-                    r
-                },
-                3u8 -> {
-                    let b0: u8 = v & 1u8;
-                    let cin: u8 = match (c.f & |sm83_bus|::FLAG_C) != 0u8 {
-                        true -> 0x80u8,
-                        false -> 0u8
-                    };
-                    let r: u8 = (v >> 1u8) | cin;
-                    c.f = |sm83_alu|::pack_flags(r == 0u8, false, false, b0 != 0u8);
-                    r
-                },
-                4u8 -> {
-                    let b7: u8 = (v >> 7u8) & 1u8;
-                    let r: u8 = v <<% 1u8;
-                    c.f = |sm83_alu|::pack_flags(r == 0u8, false, false, b7 != 0u8);
-                    r
-                },
-                5u8 -> {
-                    let b0: u8 = v & 1u8;
-                    let r: u8 = (v >> 1u8) | (v & 0x80u8);
-                    c.f = |sm83_alu|::pack_flags(r == 0u8, false, false, b0 != 0u8);
-                    r
-                },
-                6u8 -> {
-                    let r: u8 = (v >> 4u8) | (v <<% 4u8);
-                    c.f = |sm83_alu|::pack_flags(r == 0u8, false, false, false);
-                    r
-                },
-                _ -> {
-                    let b0: u8 = v & 1u8;
-                    let r: u8 = v >> 1u8;
-                    c.f = |sm83_alu|::pack_flags(r == 0u8, false, false, b0 != 0u8);
-                    r
-                }
-            };
-            fast_set_r8(c, reg, res);
-        },
-        1u8 -> {
-            let zero: bool8 = (v & |sm83_bus|::bit_mask(sub)) == 0u8;
-            let carry: bool8 = (c.f & |sm83_bus|::FLAG_C) != 0u8;
-            c.f = |sm83_alu|::pack_flags(zero, false, true, carry);
-        },
-        2u8 -> {
-            fast_set_r8(c, reg, v & (0xFFu8 ^ |sm83_bus|::bit_mask(sub)));
-        },
-        _ -> {
-            fast_set_r8(c, reg, v | |sm83_bus|::bit_mask(sub));
-        }
-    };
-}
-
-// Check if a read from `addr` is side-effect free (ROM/WRAM/HRAM) and not subject
-// to PPU Mode 2/3 VRAM/OAM blocking or OAM DMA lock.
-machine is_fast_inline_read(
-    addr: u16
-) -> bool8
-    reaches none
-{
-    (addr < 0x8000u16) || ((addr >= 0xC000u16) && (addr < 0xFE00u16)) || ((addr >= 0xFF80u16) && (addr < 0xFFFFu16))
-}
-
-// Check if a write to `addr` is side-effect free (VRAM outside Mode 3, or
-// WRAM/HRAM when no cached RAM code is active). OAM writes always go through
-// `bus_write_byte` so PPU Mode 2/3 & OAM DMA locks remain exact.
-machine is_fast_inline_write(
-    addr: u16,
-    ram_code_cached: bool8,
-    in_mode3: bool8
-) -> bool8
-    reaches none
-{
-    let is_vram: bool8 = (!in_mode3) && (addr >= 0x8000u16) && (addr < 0xA000u16);
-    let is_wram_hram: bool8 = ((addr >= 0xC000u16) && (addr < 0xE000u16)) || ((addr >= 0xFF80u16) && (addr < 0xFFFFu16));
-    is_vram || ((!ram_code_cached) && is_wram_hram)
-}
-
-machine fast_inline_read(
-    console: @GbcConsole,
-    mem: @|memory|::GbcMemory,
-    rom: @[u8],
-    addr: u16
-) -> u8
-    reaches none
-{
-    let out: u8 = match {
-        addr < 0x4000u16 ->
-            match console.cart.cart_present {
-                true -> |memory|::read_slice_u8(rom, console.cart.rom_bank0_base +% (addr as u64)),
-                false -> 0xFFu8
-            },
-        addr < 0x8000u16 ->
-            match console.cart.cart_present {
-                true -> |memory|::read_slice_u8(rom, console.cart.rom_bank1_base +% ((addr & 0x3FFFu16) as u64)),
-                false -> 0xFFu8
-            },
-        addr < 0xA000u16 -> {
-            let bank: u64 = match console.cgb_mode {
-                true -> (console.ppu.vbk & 0x01u8) as u64,
-                false -> 0u64
-            };
-            |memory|::read_slice_u8(@mem.vram[..], (bank *% 8192u64) +% ((addr -% 0x8000u16) as u64))
-        },
-        (addr >= 0xC000u16) && (addr < 0xD000u16) -> |memory|::read_slice_u8(@mem.wram[..], (addr -% 0xC000u16) as u64),
-        (addr >= 0xD000u16) && (addr < 0xE000u16) -> {
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            |memory|::read_slice_u8(@mem.wram[..], (bank *% 4096u64) +% ((addr -% 0xD000u16) as u64))
-        },
-        (addr >= 0xE000u16) && (addr < 0xF000u16) -> |memory|::read_slice_u8(@mem.wram[..], (addr -% 0xE000u16) as u64),
-        (addr >= 0xF000u16) && (addr < 0xFE00u16) -> {
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            |memory|::read_slice_u8(@mem.wram[..], (bank *% 4096u64) +% ((addr -% 0xF000u16) as u64))
-        },
-        (addr >= 0xFE00u16) && (addr < 0xFEA0u16) -> |memory|::read_slice_u8(@mem.oam[..], (addr -% 0xFE00u16) as u64),
-        _ -> |memory|::read_slice_u8(@mem.hram[..], (addr -% 0xFF80u16) as u64)
-    };
-    out
-}
-
-machine fast_inline_write(
-    console: @GbcConsole,
-    mem: @mutable |memory|::GbcMemory,
-    addr: u16,
-    val: u8
-)
-    reaches none
-{
-    match {
-        (addr >= 0x8000u16) && (addr < 0xA000u16) -> {
-            let bank: u64 = match console.cgb_mode {
-                true -> (console.ppu.vbk & 0x01u8) as u64,
-                false -> 0u64
-            };
-            |memory|::write_slice_u8(@mutable mem.vram[..], (bank *% 8192u64) +% ((addr -% 0x8000u16) as u64), val);
-        },
-        (addr >= 0xC000u16) && (addr < 0xD000u16) -> {
-            |memory|::write_slice_u8(@mutable mem.wram[..], (addr -% 0xC000u16) as u64, val);
-        },
-        (addr >= 0xD000u16) && (addr < 0xE000u16) -> {
-            let bank: u64 = |timers_io|::io_effective_wram_bank(@console.io, console.cgb_mode);
-            |memory|::write_slice_u8(@mutable mem.wram[..], (bank *% 4096u64) +% ((addr -% 0xD000u16) as u64), val);
-        },
-        (addr >= 0xFE00u16) && (addr < 0xFEA0u16) -> {
-            |memory|::write_slice_u8(@mutable mem.oam[..], (addr -% 0xFE00u16) as u64, val);
-        },
-        _ -> {
-            |memory|::write_slice_u8(@mutable mem.hram[..], (addr -% 0xFF80u16) as u64, val);
-        }
-    };
-}
-
-data BlockExecStep [copy] {
-    acc_m: u32;
-    ops_done: u64;
-    stop_block: bool8;
-    looped_back: bool8;
-}
-
-// Compute maximum M-cycles safe to batch before the next PPU mode edge,
-// Timer falling edge, Serial bit, APU sample/sequencer boundary, or `target_dots`.
-machine compute_safe_m_budget(
-    console: @GbcConsole,
-    target_dots: u64
-) -> u32
-    reaches none
-{
-    transition console.io.serial_active || console.io.dma_active || (console.io.dma_pending_delay > 0u8) || (console.total_dots >= target_dots) {
-        true -> 0u32,
-        false -> compute_bounds(console, target_dots)
-    }
-
-    machine compute_bounds(
-        console: @GbcConsole,
-        target_dots: u64
-    ) -> u32
-        requires console.total_dots < target_dots
-        reaches none
-    {
-        let dots_per_m: u32 = match console.io.double_speed {
-            true -> 2u32,
-            false -> 4u32
-        };
-        let rem64: u64 = target_dots - console.total_dots;
-        let rem_dots: u32 = match rem64 > 512u64 {
-            true -> 512u32,
-            false -> rem64 as u32
-        };
-        let ppu_dots: u32 = |ppu|::ppu_dots_to_next_edge(@console.ppu);
-        mutable min_dots: u32 = match ppu_dots < rem_dots {
-            true -> ppu_dots,
-            false -> rem_dots
-        };
-        match !|apu|::apu_is_silent(@console.apu) {
-            true -> {
-                let apu_samp: u32 = |apu|::apu_dots_to_next_sample(@console.apu);
-                let apu_seq: u32 = match console.apu.frame_seq_dots < |apu|::FRAME_SEQ_DOTS {
-                    true -> |apu|::FRAME_SEQ_DOTS - console.apu.frame_seq_dots,
-                    false -> 1u32
-                };
-                match apu_samp < min_dots {
-                    true -> {
-                        min_dots = apu_samp;
-                    },
-                    false -> {}
-                };
-                match apu_seq < min_dots {
-                    true -> {
-                        min_dots = apu_seq;
-                    },
-                    false -> {}
-                };
-            },
-            false -> {}
-        };
-        let m_from_dots: u32 = match min_dots > dots_per_m {
-            true -> (min_dots -% 1u32) / dots_per_m,
-            false -> 0u32
-        };
-        let timer_m: u32 = |timers_io|::io_m_cycles_to_next_timer_edge(@console.io);
-        transition timer_m < m_from_dots {
-            true -> timer_m,
-            false -> m_from_dots
-        }
-    }
-}
-
-// Execute a single pre-decoded instruction inside `exec_cached_block`,
-// maintaining 100% M-cycle accuracy by flushing `acc_m` before any MMIO/cart/SMC
-// access and terminating the block immediately on side-effecting writes or taken branches.
-machine exec_decoded_op(
-    console: @mutable GbcConsole,
-    mem: @mutable |memory|::GbcMemory,
-    rom: @[u8],
-    packed: u32,
-    start_pc: u16,
-    acc_m: u32,
-    ops_done: u64
-) -> BlockExecStep
-    reaches none
-{
-    let op: u8 = |sm83_cache|::unpack_op(packed);
-    let imm0: u8 = |sm83_cache|::unpack_imm0(packed);
-    let imm16: u16 = |sm83_cache|::unpack_imm16(packed);
-    let inst_len: u16 = |sm83_cache|::unpack_len(packed);
-    let base_m: u32 = |sm83_cache|::unpack_base_m(packed);
-    let is_cb: bool8 = |sm83_cache|::is_op_cb(packed);
-    let next_pc: u16 = console.cpu.pc +% inst_len;
-
-    let out: BlockExecStep = match is_cb {
-        true -> {
-            console.cpu.pc = next_pc;
-            fast_exec_cb_reg(@mutable console.cpu, op);
-            BlockExecStep {
-                acc_m: acc_m +% base_m,
-                ops_done: ops_done +% 1u64,
-                stop_block: false,
-                looped_back: false
-            }
-        },
-        false -> exec_primary(console, mem, rom, op, imm0, imm16, next_pc, start_pc, base_m, acc_m, ops_done)
-    };
-    out
-
-    machine finish_read(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        addr: u16,
-        acc_m: u32,
-        base_m: u32
-    ) -> u8
-        reaches none
-    {
-        let out: u8 = match is_fast_inline_read(addr) {
-            true -> fast_inline_read(console, mem, rom, addr),
-            false -> {
-                // Flush accumulated interior M-cycles + this instruction's M-cycles
-                // so MMIO registers (`LY`, `STAT`, `DIV`, `TIMA`, `JOYP`, etc.) are
-                // observed at the EXACT M-cycle of the bus read!
-                sync_subsystems_interior(console, mem, acc_m +% base_m);
-                bus_peek_byte(console, mem, rom, addr)
-            }
-        };
-        out
-    }
-
-    machine finish_write(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        addr: u16,
-        val: u8,
-        acc_m: u32,
-        base_m: u32,
-        ops_done: u64
-    ) -> BlockExecStep
-        reaches none
-    {
-        let in_mode3: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_DRAW) && (console.ppu.ly < |ppu|::VISIBLE_LINES);
-        let out: BlockExecStep = match is_fast_inline_write(addr, console.ram_code_cached, in_mode3) {
-            true -> {
-                fast_inline_write(console, mem, addr, val);
-                BlockExecStep {
-                    acc_m: acc_m +% base_m,
-                    ops_done: ops_done +% 1u64,
-                    stop_block: false,
-                    looped_back: false
-                }
-            },
-            false -> {
-                sync_subsystems_interior(console, mem, acc_m +% base_m);
-                bus_write_byte(console, mem, rom, addr, val);
-                BlockExecStep {
-                    acc_m: 0u32,
-                    ops_done: ops_done +% 1u64,
-                    stop_block: true,
-                    looped_back: false
-                }
-            }
-        };
-        out
-    }
-
-    machine exec_primary(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        op: u8,
-        imm0: u8,
-        imm16: u16,
-        next_pc: u16,
-        start_pc: u16,
-        base_m: u32,
-        acc_m: u32,
-        ops_done: u64
-    ) -> BlockExecStep
-        reaches none
-    {
-        let quad: u8 = (op >> 6u8) & 3u8;
-        let col: u8 = op & 7u8;
-        let y: u8 = (op >> 3u8) & 7u8;
-        let rp: u8 = (op >> 4u8) & 3u8;
-
-        transition quad {
-            0u8 -> exec_q0(console, mem, rom, col, y, rp, imm0, imm16, next_pc, start_pc, base_m, acc_m, ops_done),
-            1u8 -> exec_q1(console, mem, rom, col, y, next_pc, base_m, acc_m, ops_done),
-            2u8 -> exec_q2(console, mem, rom, col, y, next_pc, base_m, acc_m, ops_done),
-            _ -> exec_q3(console, mem, rom, op, col, y, imm0, imm16, next_pc, base_m, acc_m, ops_done)
-        }
-    }
-
-    machine exec_q0(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        col: u8,
-        y: u8,
-        rp: u8,
-        imm0: u8,
-        imm16: u16,
-        next_pc: u16,
-        start_pc: u16,
-        base_m: u32,
-        acc_m: u32,
-        ops_done: u64
-    ) -> BlockExecStep
-        reaches none
-    {
-        let out: BlockExecStep = match col {
-            0u8 ->
-                match y {
-                    0u8 -> {
-                        console.cpu.pc = next_pc;
-                        BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: false,
-                            looped_back: false
-                        }
-                    },
-                    3u8 -> {
-                        let target: u16 = next_pc +% |sm83_bus|::sign_extend8(imm0);
-                        console.cpu.pc = target;
-                        BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: true,
-                            looped_back: target == start_pc
-                        }
-                    },
-                    _ ->
-                        match fast_cond(console.cpu.f, y -% 4u8) {
-                            true -> {
-                                let target: u16 = next_pc +% |sm83_bus|::sign_extend8(imm0);
-                                console.cpu.pc = target;
-                                BlockExecStep {
-                                    acc_m: acc_m +% base_m +% 1u32,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: target == start_pc
-                                }
-                            },
-                            false -> {
-                                console.cpu.pc = next_pc;
-                                BlockExecStep {
-                                    acc_m: acc_m +% base_m,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: false
-                                }
-                            }
-                        }
-                },
-            1u8 -> {
-                console.cpu.pc = next_pc;
-                match (y & 1u8) == 0u8 {
-                    true -> fast_set_rp(@mutable console.cpu, rp, imm16),
-                    false -> |sm83_alu|::add_hl(@mutable console.cpu, fast_get_rp(@console.cpu, rp))
-                };
-                BlockExecStep {
-                    acc_m: acc_m +% base_m,
-                    ops_done: ops_done +% 1u64,
-                    stop_block: false,
-                    looped_back: false
-                }
-            },
-            2u8 -> {
-                console.cpu.pc = next_pc;
-                match y {
-                    0u8 -> finish_write(console, mem, rom, |sm83_bus|::bc(@console.cpu), console.cpu.a, acc_m, base_m, ops_done),
-                    1u8 -> {
-                        let addr: u16 = |sm83_bus|::bc(@console.cpu);
-                        let fast: bool8 = is_fast_inline_read(addr);
-                        console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
-                        BlockExecStep {
-                            acc_m: match fast {
-                                true -> acc_m +% base_m,
-                                false -> 0u32
-                            },
-                            ops_done: ops_done +% 1u64,
-                            stop_block: !fast,
-                            looped_back: false
-                        }
-                    },
-                    2u8 -> finish_write(console, mem, rom, |sm83_bus|::de(@console.cpu), console.cpu.a, acc_m, base_m, ops_done),
-                    3u8 -> {
-                        let addr: u16 = |sm83_bus|::de(@console.cpu);
-                        let fast: bool8 = is_fast_inline_read(addr);
-                        console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
-                        BlockExecStep {
-                            acc_m: match fast {
-                                true -> acc_m +% base_m,
-                                false -> 0u32
-                            },
-                            ops_done: ops_done +% 1u64,
-                            stop_block: !fast,
-                            looped_back: false
-                        }
-                    },
-                    4u8 -> {
-                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
-                        |sm83_bus|::set_hl(@mutable console.cpu, addr +% 1u16);
-                        let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
-                            && (addr >= 0xFE00u16) && (addr <= 0xFEFFu16);
-                        match dmg_oam_bug {
-                            true -> {
-                                sync_subsystems_interior(console, mem, acc_m +% base_m);
-                                bus_write_byte(console, mem, rom, addr, console.cpu.a);
-                                |ppu|::ppu_oam_bug(@console.ppu, mem, addr, |sm83_bus|::OAM_BUG_WRITE);
-                                BlockExecStep {
-                                    acc_m: 0u32,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: false
-                                }
-                            },
-                            false -> finish_write(console, mem, rom, addr, console.cpu.a, acc_m, base_m, ops_done)
-                        }
-                    },
-                    5u8 -> {
-                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
-                        let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
-                            && (addr >= 0xFE00u16) && (addr <= 0xFEFFu16);
-                        match dmg_oam_bug {
-                            true -> {
-                                sync_subsystems_interior(console, mem, acc_m +% base_m);
-                                console.cpu.a = bus_peek_byte(console, mem, rom, addr);
-                                |ppu|::ppu_oam_bug(@console.ppu, mem, addr, |sm83_bus|::OAM_BUG_READ_INCDEC);
-                                |sm83_bus|::set_hl(@mutable console.cpu, addr +% 1u16);
-                                BlockExecStep {
-                                    acc_m: 0u32,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: false
-                                }
-                            },
-                            false -> {
-                                let fast: bool8 = is_fast_inline_read(addr);
-                                console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
-                                |sm83_bus|::set_hl(@mutable console.cpu, addr +% 1u16);
-                                BlockExecStep {
-                                    acc_m: match fast {
-                                        true -> acc_m +% base_m,
-                                        false -> 0u32
-                                    },
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: !fast,
-                                    looped_back: false
-                                }
-                            }
-                        }
-                    },
-                    6u8 -> {
-                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
-                        |sm83_bus|::set_hl(@mutable console.cpu, addr -% 1u16);
-                        let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
-                            && (addr >= 0xFE00u16) && (addr <= 0xFEFFu16);
-                        match dmg_oam_bug {
-                            true -> {
-                                sync_subsystems_interior(console, mem, acc_m +% base_m);
-                                bus_write_byte(console, mem, rom, addr, console.cpu.a);
-                                |ppu|::ppu_oam_bug(@console.ppu, mem, addr, |sm83_bus|::OAM_BUG_WRITE);
-                                BlockExecStep {
-                                    acc_m: 0u32,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: false
-                                }
-                            },
-                            false -> finish_write(console, mem, rom, addr, console.cpu.a, acc_m, base_m, ops_done)
-                        }
-                    },
-                    _ -> {
-                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
-                        let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
-                            && (addr >= 0xFE00u16) && (addr <= 0xFEFFu16);
-                        match dmg_oam_bug {
-                            true -> {
-                                sync_subsystems_interior(console, mem, acc_m +% base_m);
-                                console.cpu.a = bus_peek_byte(console, mem, rom, addr);
-                                |ppu|::ppu_oam_bug(@console.ppu, mem, addr, |sm83_bus|::OAM_BUG_READ_INCDEC);
-                                |sm83_bus|::set_hl(@mutable console.cpu, addr -% 1u16);
-                                BlockExecStep {
-                                    acc_m: 0u32,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: false
-                                }
-                            },
-                            false -> {
-                                let fast: bool8 = is_fast_inline_read(addr);
-                                console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
-                                |sm83_bus|::set_hl(@mutable console.cpu, addr -% 1u16);
-                                BlockExecStep {
-                                    acc_m: match fast {
-                                        true -> acc_m +% base_m,
-                                        false -> 0u32
-                                    },
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: !fast,
-                                    looped_back: false
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            3u8 -> {
-                console.cpu.pc = next_pc;
-                let cur: u16 = fast_get_rp(@console.cpu, rp);
-                match (y & 1u8) == 0u8 {
-                    true -> fast_set_rp(@mutable console.cpu, rp, cur +% 1u16),
-                    false -> fast_set_rp(@mutable console.cpu, rp, cur -% 1u16)
-                };
-                let dmg_oam_bug: bool8 = (!console.cgb_mode) && ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_OAM)
-                    && (cur >= 0xFE00u16) && (cur <= 0xFEFFu16);
-                match dmg_oam_bug {
-                    true -> {
-                        sync_subsystems_interior(console, mem, acc_m +% base_m);
-                        |ppu|::ppu_oam_bug(@console.ppu, mem, cur, |sm83_bus|::OAM_BUG_WRITE);
-                        BlockExecStep {
-                            acc_m: 0u32,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: true,
-                            looped_back: false
-                        }
-                    },
-                    false -> BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: false,
-                            looped_back: false
-                        }
-                }
-            },
-            4u8 -> {
-                console.cpu.pc = next_pc;
-                match y == 6u8 {
-                    false -> {
-                        let v: u8 = fast_get_r8(@console.cpu, y);
-                        fast_set_r8(@mutable console.cpu, y, |sm83_alu|::inc8(@mutable console.cpu, v));
-                        BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: false,
-                            looped_back: false
-                        }
-                    },
-                    true -> {
-                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
-                        let in_mode3: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_DRAW) && (console.ppu.ly < |ppu|::VISIBLE_LINES);
-                        match is_fast_inline_read(addr) && is_fast_inline_write(addr, console.ram_code_cached, in_mode3) {
-                            true -> {
-                                let res: u8 = |sm83_alu|::inc8(@mutable console.cpu, fast_inline_read(console, mem, rom, addr));
-                                fast_inline_write(console, mem, addr, res);
-                                BlockExecStep {
-                                    acc_m: acc_m +% base_m,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: false,
-                                    looped_back: false
-                                }
-                            },
-                            false -> {
-                                sync_subsystems_interior(console, mem, acc_m +% 2u32);
-                                let v: u8 = bus_peek_byte(console, mem, rom, addr);
-                                let res: u8 = |sm83_alu|::inc8(@mutable console.cpu, v);
-                                sync_subsystems_interior(console, mem, 1u32);
-                                bus_write_byte(console, mem, rom, addr, res);
-                                BlockExecStep {
-                                    acc_m: 0u32,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: false
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            5u8 -> {
-                console.cpu.pc = next_pc;
-                match y == 6u8 {
-                    false -> {
-                        let v: u8 = fast_get_r8(@console.cpu, y);
-                        fast_set_r8(@mutable console.cpu, y, |sm83_alu|::dec8(@mutable console.cpu, v));
-                        BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: false,
-                            looped_back: false
-                        }
-                    },
-                    true -> {
-                        let addr: u16 = |sm83_bus|::hl(@console.cpu);
-                        let in_mode3: bool8 = ((console.ppu.lcdc & 0x80u8) != 0u8) && (console.ppu.mode == |ppu|::MODE_DRAW) && (console.ppu.ly < |ppu|::VISIBLE_LINES);
-                        match is_fast_inline_read(addr) && is_fast_inline_write(addr, console.ram_code_cached, in_mode3) {
-                            true -> {
-                                let res: u8 = |sm83_alu|::dec8(@mutable console.cpu, fast_inline_read(console, mem, rom, addr));
-                                fast_inline_write(console, mem, addr, res);
-                                BlockExecStep {
-                                    acc_m: acc_m +% base_m,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: false,
-                                    looped_back: false
-                                }
-                            },
-                            false -> {
-                                sync_subsystems_interior(console, mem, acc_m +% 2u32);
-                                let v: u8 = bus_peek_byte(console, mem, rom, addr);
-                                let res: u8 = |sm83_alu|::dec8(@mutable console.cpu, v);
-                                sync_subsystems_interior(console, mem, 1u32);
-                                bus_write_byte(console, mem, rom, addr, res);
-                                BlockExecStep {
-                                    acc_m: 0u32,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: false
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            6u8 -> {
-                console.cpu.pc = next_pc;
-                match y == 6u8 {
-                    false -> {
-                        fast_set_r8(@mutable console.cpu, y, imm0);
-                        BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: false,
-                            looped_back: false
-                        }
-                    },
-                    true -> finish_write(console, mem, rom, |sm83_bus|::hl(@console.cpu), imm0, acc_m, base_m, ops_done)
-                }
-            },
-            _ -> {
-                console.cpu.pc = next_pc;
-                match y {
-                    0u8 -> |sm83_alu|::rlca(@mutable console.cpu),
-                    1u8 -> |sm83_alu|::rrca(@mutable console.cpu),
-                    2u8 -> |sm83_alu|::rla(@mutable console.cpu),
-                    3u8 -> |sm83_alu|::rra(@mutable console.cpu),
-                    4u8 -> |sm83_alu|::daa(@mutable console.cpu),
-                    5u8 -> |sm83_alu|::cpl(@mutable console.cpu),
-                    6u8 -> |sm83_alu|::scf(@mutable console.cpu),
-                    _ -> |sm83_alu|::ccf(@mutable console.cpu)
-                };
-                BlockExecStep {
-                    acc_m: acc_m +% base_m,
-                    ops_done: ops_done +% 1u64,
-                    stop_block: false,
-                    looped_back: false
-                }
-            }
-        };
-        out
-    }
-
-    machine exec_q1(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        col: u8,
-        y: u8,
-        next_pc: u16,
-        base_m: u32,
-        acc_m: u32,
-        ops_done: u64
-    ) -> BlockExecStep
-        reaches none
-    {
-        console.cpu.pc = next_pc;
-        let out: BlockExecStep = match {
-            col == 6u8 -> {
-                let addr: u16 = |sm83_bus|::hl(@console.cpu);
-                let fast: bool8 = is_fast_inline_read(addr);
-                let v: u8 = finish_read(console, mem, rom, addr, acc_m, base_m);
-                fast_set_r8(@mutable console.cpu, y, v);
-                BlockExecStep {
-                    acc_m: match fast {
-                        true -> acc_m +% base_m,
-                        false -> 0u32
-                    },
-                    ops_done: ops_done +% 1u64,
-                    stop_block: !fast,
-                    looped_back: false
-                }
-            },
-            y == 6u8 -> finish_write(console, mem, rom, |sm83_bus|::hl(@console.cpu), fast_get_r8(@console.cpu, col), acc_m, base_m, ops_done),
-            _ -> {
-                let v: u8 = fast_get_r8(@console.cpu, col);
-                fast_set_r8(@mutable console.cpu, y, v);
-                BlockExecStep {
-                    acc_m: acc_m +% base_m,
-                    ops_done: ops_done +% 1u64,
-                    stop_block: false,
-                    looped_back: false
-                }
-            }
-        };
-        out
-    }
-
-    machine exec_q2(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        col: u8,
-        y: u8,
-        next_pc: u16,
-        base_m: u32,
-        acc_m: u32,
-        ops_done: u64
-    ) -> BlockExecStep
-        reaches none
-    {
-        console.cpu.pc = next_pc;
-        let out: BlockExecStep = match col == 6u8 {
-            false -> {
-                let v: u8 = fast_get_r8(@console.cpu, col);
-                |sm83_alu|::alu_op(@mutable console.cpu, y, v);
-                BlockExecStep {
-                    acc_m: acc_m +% base_m,
-                    ops_done: ops_done +% 1u64,
-                    stop_block: false,
-                    looped_back: false
-                }
-            },
-            true -> {
-                let addr: u16 = |sm83_bus|::hl(@console.cpu);
-                let fast: bool8 = is_fast_inline_read(addr);
-                let v: u8 = finish_read(console, mem, rom, addr, acc_m, base_m);
-                |sm83_alu|::alu_op(@mutable console.cpu, y, v);
-                BlockExecStep {
-                    acc_m: match fast {
-                        true -> acc_m +% base_m,
-                        false -> 0u32
-                    },
-                    ops_done: ops_done +% 1u64,
-                    stop_block: !fast,
-                    looped_back: false
-                }
-            }
-        };
-        out
-    }
-
-    machine exec_q3(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        op: u8,
-        col: u8,
-        y: u8,
-        imm0: u8,
-        imm16: u16,
-        next_pc: u16,
-        base_m: u32,
-        acc_m: u32,
-        ops_done: u64
-    ) -> BlockExecStep
-        reaches none
-    {
-        let out: BlockExecStep = match col {
-            0u8 -> {
-                console.cpu.pc = next_pc;
-                match y {
-                    4u8 -> finish_write(console, mem, rom, 0xFF00u16 | (imm0 as u16), console.cpu.a, acc_m, base_m, ops_done),
-                    5u8 -> {
-                        console.cpu.sp = |sm83_alu|::add_sp_signed(@mutable console.cpu, imm0);
-                        BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: false,
-                            looped_back: false
-                        }
-                    },
-                    6u8 -> {
-                        let addr: u16 = 0xFF00u16 | (imm0 as u16);
-                        let fast: bool8 = is_fast_inline_read(addr);
-                        console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
-                        BlockExecStep {
-                            acc_m: match fast {
-                                true -> acc_m +% base_m,
-                                false -> 0u32
-                            },
-                            ops_done: ops_done +% 1u64,
-                            stop_block: !fast,
-                            looped_back: false
-                        }
-                    },
-                    _ -> {
-                        let res: u16 = |sm83_alu|::add_sp_signed(@mutable console.cpu, imm0);
-                        |sm83_bus|::set_hl(@mutable console.cpu, res);
-                        BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: false,
-                            looped_back: false
-                        }
-                    }
-                }
-            },
-            1u8 ->
-                match op == 0xE9u8 {
-                    true -> {
-                        console.cpu.pc = |sm83_bus|::hl(@console.cpu);
-                        BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: true,
-                            looped_back: false
-                        }
-                    },
-                    false -> {
-                        console.cpu.pc = next_pc;
-                        console.cpu.sp = |sm83_bus|::hl(@console.cpu);
-                        BlockExecStep {
-                            acc_m: acc_m +% base_m,
-                            ops_done: ops_done +% 1u64,
-                            stop_block: false,
-                            looped_back: false
-                        }
-                    }
-                },
-            2u8 ->
-                match y {
-                    4u8 -> {
-                        console.cpu.pc = next_pc;
-                        finish_write(console, mem, rom, 0xFF00u16 | (console.cpu.c as u16), console.cpu.a, acc_m, base_m, ops_done)
-                    },
-                    5u8 -> {
-                        console.cpu.pc = next_pc;
-                        finish_write(console, mem, rom, imm16, console.cpu.a, acc_m, base_m, ops_done)
-                    },
-                    6u8 -> {
-                        console.cpu.pc = next_pc;
-                        let addr: u16 = 0xFF00u16 | (console.cpu.c as u16);
-                        let fast: bool8 = is_fast_inline_read(addr);
-                        console.cpu.a = finish_read(console, mem, rom, addr, acc_m, base_m);
-                        BlockExecStep {
-                            acc_m: match fast {
-                                true -> acc_m +% base_m,
-                                false -> 0u32
-                            },
-                            ops_done: ops_done +% 1u64,
-                            stop_block: !fast,
-                            looped_back: false
-                        }
-                    },
-                    7u8 -> {
-                        console.cpu.pc = next_pc;
-                        let fast: bool8 = is_fast_inline_read(imm16);
-                        console.cpu.a = finish_read(console, mem, rom, imm16, acc_m, base_m);
-                        BlockExecStep {
-                            acc_m: match fast {
-                                true -> acc_m +% base_m,
-                                false -> 0u32
-                            },
-                            ops_done: ops_done +% 1u64,
-                            stop_block: !fast,
-                            looped_back: false
-                        }
-                    },
-                    _ ->
-                        match fast_cond(console.cpu.f, y) {
-                            true -> {
-                                console.cpu.pc = imm16;
-                                BlockExecStep {
-                                    acc_m: acc_m +% base_m +% 1u32,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: false
-                                }
-                            },
-                            false -> {
-                                console.cpu.pc = next_pc;
-                                BlockExecStep {
-                                    acc_m: acc_m +% base_m,
-                                    ops_done: ops_done +% 1u64,
-                                    stop_block: true,
-                                    looped_back: false
-                                }
-                            }
-                        }
-                },
-            3u8 -> {
-                console.cpu.pc = imm16;
-                BlockExecStep {
-                    acc_m: acc_m +% base_m,
-                    ops_done: ops_done +% 1u64,
-                    stop_block: true,
-                    looped_back: false
-                }
-            },
-            _ -> {
-                console.cpu.pc = next_pc;
-                |sm83_alu|::alu_op(@mutable console.cpu, y, imm0);
-                BlockExecStep {
-                    acc_m: acc_m +% base_m,
-                    ops_done: ops_done +% 1u64,
-                    stop_block: false,
-                    looped_back: false
-                }
-            }
-        };
-        out
-    }
-}
-
-// Attempt to run a cached SM83 decoded block (with tight superblock self-looping)
-// strictly within `safe_m` interior M-cycles. Returns `true` if >= 1 op executed.
-machine try_exec_cached_block(
-    console: @mutable GbcConsole,
-    mem: @mutable |memory|::GbcMemory,
-    rom: @[u8],
-    safe_m: u32
-) -> bool8
-    reaches none
-{
-    let start_pc: u16 = console.cpu.pc;
-    let bank_key: u16 = code_region_bank_key(console, start_pc);
-    transition (bank_key == 0xFFFFu16) || (safe_m < 4u32) {
-        true -> false,
-        false -> lookup_and_run(console, mem, rom, start_pc, bank_key, safe_m)
-    }
-
-    machine lookup_and_run(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        start_pc: u16,
-        bank_key: u16,
-        safe_m: u32
-    ) -> bool8
-        reaches none
-    {
-        let slot: u64 = |sm83_cache|::cache_slot_index(start_pc, bank_key);
-        let want_tag: u32 = |sm83_cache|::make_cache_tag(start_pc, bank_key);
-        mutable entry: |sm83_cache|::Sm83BlockEntry = |sm83_cache|::read_cache_entry(@mem.sm83_cache.entries[..], slot);
-        let hit: bool8 = (entry.tag == want_tag) && (entry.epoch == console.cache_epoch);
-        match hit {
-            true -> {
-                mem.sm83_cache.hits = mem.sm83_cache.hits +% 1u64;
-            },
-            false -> {
-                mem.sm83_cache.misses = mem.sm83_cache.misses +% 1u64;
-                entry = compile_sm83_block(console, mem, rom, start_pc, bank_key);
-                |sm83_cache|::write_cache_entry(@mutable mem.sm83_cache.entries[..], slot, entry);
-            }
-        };
-        transition entry.op_count == 0u8 {
-            true -> false,
-            false -> run_superblock(console, mem, rom, @entry, start_pc, safe_m)
-        }
-    }
-
-    machine run_superblock(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        entry: @|sm83_cache|::Sm83BlockEntry,
-        start_pc: u16,
-        safe_m: u32
-    ) -> bool8
-        reaches none
-    {
-        let self_loop: bool8 = (entry.flags & |sm83_cache|::BLOCK_FLAG_SELF_LOOP_JR) != 0u8;
-        let max_iters: u32 = match self_loop {
-            true -> 64u32,
-            false -> 1u32
-        };
-        let final_res: BlockExecStep = iter_loop(console, mem, rom, entry, start_pc, safe_m, 0u32, 0u64, max_iters);
-        sync_subsystems_interior(console, mem, final_res.acc_m);
-        console.cpu.f = console.cpu.f & 0xF0u8;
-        let executed: bool8 = match final_res.ops_done > 0u64 {
-            true -> {
-                mem.sm83_cache.blocks_executed = mem.sm83_cache.blocks_executed +% 1u64;
-                mem.sm83_cache.ops_executed = mem.sm83_cache.ops_executed +% final_res.ops_done;
-                true
-            },
-            false -> false
-        };
-        executed
-    }
-
-    machine iter_loop(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        entry: @|sm83_cache|::Sm83BlockEntry,
-        start_pc: u16,
-        safe_m: u32,
-        acc_m: u32,
-        ops_done: u64,
-        rem_iters: u32
-    ) -> BlockExecStep
-        terminates by rem_iters
-        reaches none
-    {
-        transition rem_iters == 0u32 {
-            true -> BlockExecStep {
-                    acc_m: acc_m,
-                    ops_done: ops_done,
-                    stop_block: true,
-                    looped_back: false
-                },
-            false -> iter_one(console, mem, rom, entry, start_pc, safe_m, acc_m, ops_done, rem_iters)
-        }
-    }
-
-    machine iter_one(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        entry: @|sm83_cache|::Sm83BlockEntry,
-        start_pc: u16,
-        safe_m: u32,
-        acc_m: u32,
-        ops_done: u64,
-        rem_iters: u32
-    ) -> BlockExecStep
-        requires rem_iters > 0u32
-        terminates by rem_iters
-        reaches none
-    {
-        let count: u64 = match (entry.op_count as u64) <= 8u64 {
-            true -> entry.op_count as u64,
-            false -> 8u64
-        };
-        let pass_res: BlockExecStep = op_loop(console, mem, rom, entry, start_pc, safe_m, acc_m, ops_done, 0u64, count);
-        let min_iter_m: u32 = (entry.total_m as u32) +% 1u32;
-        let can_repeat: bool8 = pass_res.looped_back && (rem_iters > 1u32) && ((pass_res.acc_m +% min_iter_m) <= safe_m);
-        match can_repeat {
-            true -> {
-                mem.sm83_cache.superblock_iters = mem.sm83_cache.superblock_iters +% 1u64;
-            },
-            false -> {}
-        };
-        transition can_repeat {
-            false -> pass_res,
-            true -> iter_loop(console, mem, rom, entry, start_pc, safe_m, pass_res.acc_m, pass_res.ops_done, rem_iters - 1u32)
-        }
-    }
-
-    machine op_loop(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        entry: @|sm83_cache|::Sm83BlockEntry,
-        start_pc: u16,
-        safe_m: u32,
-        acc_m: u32,
-        ops_done: u64,
-        idx: u64,
-        count: u64
-    ) -> BlockExecStep
-        requires count <= 8u64 && idx <= count
-        terminates by count - idx
-        reaches none
-    {
-        transition idx < count {
-            false -> BlockExecStep {
-                    acc_m: acc_m,
-                    ops_done: ops_done,
-                    stop_block: false,
-                    looped_back: false
-                },
-            true -> op_body(console, mem, rom, entry, start_pc, safe_m, acc_m, ops_done, idx, count)
-        }
-    }
-
-    machine op_body(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        entry: @|sm83_cache|::Sm83BlockEntry,
-        start_pc: u16,
-        safe_m: u32,
-        acc_m: u32,
-        ops_done: u64,
-        idx: u64,
-        count: u64
-    ) -> BlockExecStep
-        requires count <= 8u64 && idx < count
-        terminates by count - idx
-        reaches none
-    {
-        let packed: u32 = entry.ops[idx];
-        let base_m: u32 = |sm83_cache|::unpack_base_m(packed);
-        let max_m: u32 = match |sm83_cache|::is_op_term(packed) {
-            true -> base_m +% 1u32,
-            false -> base_m
-        };
-        transition (acc_m +% max_m) <= safe_m {
-            false -> BlockExecStep {
-                    acc_m: acc_m,
-                    ops_done: ops_done,
-                    stop_block: true,
-                    looped_back: false
-                },
-            true -> run_one_op(console, mem, rom, entry, start_pc, safe_m, acc_m, ops_done, idx, count, packed)
-        }
-    }
-
-    machine run_one_op(
-        console: @mutable GbcConsole,
-        mem: @mutable |memory|::GbcMemory,
-        rom: @[u8],
-        entry: @|sm83_cache|::Sm83BlockEntry,
-        start_pc: u16,
-        safe_m: u32,
-        acc_m: u32,
-        ops_done: u64,
-        idx: u64,
-        count: u64,
-        packed: u32
-    ) -> BlockExecStep
-        requires count <= 8u64 && idx < count
-        terminates by count - idx
-        reaches none
-    {
-        let res: BlockExecStep = exec_decoded_op(console, mem, rom, packed, start_pc, acc_m, ops_done);
-        transition res.stop_block {
-            true -> res,
-            false -> op_loop(console, mem, rom, entry, start_pc, safe_m, res.acc_m, res.ops_done, idx + 1u64, count)
-        }
-    }
-}
-
 public machine step_instruction<'a>(
-    console: @'a mutable GbcConsole,
+    console: @'a mutable |board|::GbcConsole,
     mem: @'a mutable |memory|::GbcMemory,
     rom: @'a [u8]
 ) -> u32
-    reaches none
-{
+    reaches none {
     mutable cpu_copy: |sm83_bus|::Cpu = console.cpu;
     mutable bus: GbcBus<'a> = GbcBus { console: console, mem: mem, rom: rom };
     let m_cycles: u32 = |sm83_cpu|::step::<GbcBus<'a>, GbcBusImpl<'a>>(@mutable cpu_copy, @mutable bus);
@@ -2466,12 +166,11 @@ public machine step_instruction<'a>(
 // Advances all hardware subsystems by `m_count` idle M-cycles while CPU is HALTed
 // (only called when timer & serial & HDMA are inactive and no IRQ is pending).
 machine tick_halted_m_cycles(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     mem: @mutable |memory|::GbcMemory,
     m_count: u32
 )
-    reaches none
-{
+    reaches none {
     let m64: u64 = m_count as u64;
     console.cpu.cycles = console.cpu.cycles +% m64;
     console.total_m_cycles = console.total_m_cycles +% m64;
@@ -2511,29 +210,27 @@ machine tick_halted_m_cycles(
 // dispatch iterations for static termination). Used by both `step_frame` and
 // cycle-granular facade stepping (`step_cycles`).
 public machine step_dots(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     mem: @mutable |memory|::GbcMemory,
     rom: @[u8],
     dot_budget: u64,
     max_steps: u32
 ) -> u64
-    reaches none
-{
+    reaches none {
     let start_dots: u64 = console.total_dots;
     let target_dots: u64 = start_dots +% dot_budget;
     run_until(console, mem, rom, target_dots, max_steps);
     console.total_dots -% start_dots
 
     machine run_until(
-        console: @mutable GbcConsole,
+        console: @mutable |board|::GbcConsole,
         mem: @mutable |memory|::GbcMemory,
         rom: @[u8],
         target_dots: u64,
         budget: u32
     )
         terminates by budget
-        reaches none
-    {
+        reaches none {
         transition (console.total_dots < target_dots) && (budget > 0u32) {
             false -> {},
             true -> step_one(console, mem, rom, target_dots, budget)
@@ -2541,7 +238,7 @@ public machine step_dots(
     }
 
     machine step_one(
-        console: @mutable GbcConsole,
+        console: @mutable |board|::GbcConsole,
         mem: @mutable |memory|::GbcMemory,
         rom: @[u8],
         target_dots: u64,
@@ -2549,8 +246,7 @@ public machine step_dots(
     )
         requires budget > 0u32
         terminates by budget
-        reaches none
-    {
+        reaches none {
         let pending: u8 = console.irq_ie & console.irq_if & 0x1Fu8;
         let timer_safe_m: u32 = |timers_io|::io_m_cycles_to_next_timer_edge(@console.io);
         let dots_per_m_h: u32 = match console.io.double_speed {
@@ -2601,8 +297,8 @@ public machine step_dots(
                     && (console.cpu.ime_delay == 0u8) && (pending == 0u8);
                 let ran_block: bool8 = match can_block {
                     true -> {
-                        let safe_m: u32 = compute_safe_m_budget(console, target_dots);
-                        try_exec_cached_block(console, mem, rom, safe_m)
+                        let safe_m: u32 = |execution|::compute_safe_m_budget(console, target_dots);
+                        |execution|::try_exec_cached_block(console, mem, rom, safe_m)
                     },
                     false -> false
                 };
@@ -2622,69 +318,79 @@ public machine step_dots(
 // Even in double-speed mode (2 dots/M-cycle), 1 frame requires at most 35,112
 // instructions; bounding by `max_steps = 40000` proves static termination.
 public machine step_frame(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     mem: @mutable |memory|::GbcMemory,
     rom: @[u8]
 ) -> u64
-    reaches none
-{
+    reaches none {
     |apu|::apu_begin_frame(@mutable console.apu, mem);
     console.ppu.frame_ready = false;
     step_dots(console, mem, rom, |ppu|::DOTS_PER_FRAME as u64, 40000u32)
 }
 
 public machine set_keypad(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     pressed_mask: u8
 )
-    reaches none
-{
+    reaches none {
     let irq: u8 = |timers_io|::io_set_keypad(@mutable console.io, pressed_mask);
     console.irq_if = console.irq_if | irq;
 }
 
 public machine set_cartridge_present(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     present: bool8
 )
-    reaches none
-{
+    reaches none {
     console.cart.cart_present = present;
-    invalidate_console_caches(console);
+    |board|::invalidate_console_caches(console);
 }
 
 public machine set_audio_volume(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     vol_0_to_255: u8
 )
-    reaches none
-{
+    reaches none {
     |apu|::set_hardware_volume(@mutable console.apu, vol_0_to_255);
 }
 
 public machine drain_console_audio(
-    console: @mutable GbcConsole,
+    console: @mutable |board|::GbcConsole,
     mem: @|memory|::GbcMemory,
     out_pcm_i16: @mutable [i16]
 ) -> u64
     ensures result <= out_pcm_i16.length
-    reaches none
-{
+    reaches none {
     |apu|::drain_audio_pcm(@mutable console.apu, mem, out_pcm_i16)
 }
 
 public machine framebuffer_hash(
     mem: @|memory|::GbcMemory
 ) -> u64
-    reaches none
-{
+    reaches none {
     |ppu|::framebuffer_hash(mem)
 }
 
 public machine audio_hash(
     mem: @|memory|::GbcMemory
 ) -> u64
-    reaches none
-{
+    reaches none {
     |apu|::audio_hash(mem)
+}
+
+public machine bus_peek_byte(
+    console: @GbcConsole,
+    mem: @|memory|::GbcMemory,
+    rom: @[u8],
+    addr: u16
+) -> u8
+    reaches none {
+    |reads|::bus_peek_byte(console, mem, rom, addr)
+}
+
+public machine invalidate_console_caches(
+    console: @mutable GbcConsole
+)
+    reaches none {
+    |board|::invalidate_console_caches(console);
 }
