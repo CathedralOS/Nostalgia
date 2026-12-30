@@ -49,7 +49,7 @@ With both flags the CSV pairs each original `base-` mode with its shared counter
 
 Add `--profile` to the Python benchmark or run `profile COUNT FIELDS 1 WARMUP WRAM_OFFSET TAPE IMAGE` directly. The [diagnostic runner](costs.omg) replays each ticket with compact restore, checks its state and PCM evidence against the full serial interpreter and reports raw host ticks at `hz`. The benchmark checks the ordered digest and prints microseconds per field. Separate throughput runs use the ordinary field loop without timers.
 
-The mutually exclusive spans cover restore, CPU and bus work, DMA and HDMA, steps touching sound ports, multi-step polling, field completion and PCM hashing. A port step includes the instruction that caused the sync. Field completion includes sound catch-up and any field-end coprocessor sync. Headless execution skips picture output. PPU registers and beam events are charged to the step that runs them. Host preemption and a timer pair per step can skew these wall-clock proportions. Use `port_cycles / sound_cycles` for the exact fraction of emulated sound cycles executed before field completion.
+The mutually exclusive spans cover restore, CPU and bus work, DMA and HDMA, steps touching sound ports, multi-step polling, field completion and PCM hashing. A port step includes the instruction that caused the sync. Field completion includes sound catch-up and any field-end coprocessor sync. Headless execution skips picture output. PPU registers and beam events are charged to the step that runs them. Host preemption and a timer pair per step can skew these wall-clock proportions. The `steps` counter counts field-loop calls. `transfers` charges the full number of steps consumed by batched DMA, including each transferred byte. Use `port_cycles / sound_cycles` for the exact fraction of emulated sound cycles executed before field completion.
 
 A 32 × 26 island sample spent 40% of measured time in port steps, 31% on other CPU work, 13% on transfers, 10% on polling and 6% finishing the field. About 86% of sound cycles ran at ports, also true of the 512 × 1 sample. For F-Zero at field 1490 the fraction was 92%. All samples agreed with the serial reference. These proportions describe the instrumented interpreter only.
 
@@ -243,3 +243,27 @@ The compiler staged the 128 KiB WRAM assignment on the stack. Copying directly w
 The shared Tier 1 serial control alternated three 256 × 26 batches per build against [#497](https://github.com/CathedralOS/Nostalgia/pull/497). Median throughput went from 335 to 412 fields/s. Median process cycles fell only 0.95% and the new wall rates ranged from 346 to 677 fields/s. Treat wall differences on this saturated host with caution. The 24-worker runs were separate, with other jobs active. All verification passes matched the serial interpreter and preserved the ordered digests.
 
 The 15,000 one-field target and sub-10% median probe held together for compact, Tier 1 and single-block Tier 2. All engines spent about 0.11% on the probe in the longer workload. Chained Tier 2 retired 28.15% of lifted instructions there and avoided 33.47% of native calls, yet compact led. Retain opt-in selection. For 2,000 serial and 25,000 aggregate gameplay fields/s, focus on sustained processor, sound and DMA cost. Additional rollback tuning mostly helps very short branches.
+
+## Sound timer polls and DMA windows
+
+A temporary opcode counter on the [recording bus](../../../consoles/snes/lab/sound_replay.omg) found that about 30% of sampled Mario instructions belonged to one timer loop. [Silicon](https://github.com/CathedralOS/Silicon/pull/158) recognizes the stable register state. The [sound bus](../../../consoles/snes/core/audio/smp/README.md) limits each skip to whole pairs before the next observable event. In three alternating 96 × 26 Tier 1 pairs against [#502](https://github.com/CathedralOS/Nostalgia/pull/502), a decoder-only experiment saved a median 0.6% of process cycles. The retained implementation with timer polling saved 2.3%. It keeps the original load handlers.
+
+[DMA batching](../../../consoles/snes/core/README.md) reduced field-loop calls from 3,710,650 to 2,468,591 in the 32 × 26 island profile while charging the same 1,375,012 transfer steps. The 16 × 8 Mute City profile went from 1,083,250 to 950,244 calls. All 960 sound windows agreed with the original bus recording.
+
+The same three-round Mario matrix on the shared Windows host gave these medians for 24 workers with prefix sharing. Tier 1 and Tier 2 verification matched every reference ticket and both ordered digests.
+
+| Engine | 4,096 × 1 candidates/s | Short probe / batch | 256 × 26 fields/s | Gameplay probe / batch |
+| --- | ---: | ---: | ---: | ---: |
+| Compact | 27,108 | 3.42% | 11,060 | 0.14% |
+| Tier 1 | 31,258 | 10.24% | 12,844 | 0.15% |
+| Single-block Tier 2 | 36,994 | 32.30% | 9,677 | 0.12% |
+| Chained Tier 2 | 26,016 | 4.03% | 9,687 | 0.12% |
+
+A separate control alternated #502 and this build using identical Tier 1 commands with prefix sharing, 256 tickets and 26 fields each. Windows `QueryProcessCycleTime` measures the entire process including warm-up. Throughput uses only the timed batch.
+
+| Workers | Pairs | Previous fields/s | New fields/s | Change in median process cycles |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 3 | 620 | 643 | −6.4% |
+| 24 | 8 | 11,037 | 11,184 | −5.9% |
+
+The new build used fewer process cycles in all eight 24-worker pairs and ran faster in five. Wall rates ranged from 8,451 to 12,299 fields/s under contention. On F-Zero the median paired change in process cycles was +2.5% for 64 × 8 and −2.2% for 256 × 8 with the original tape setup and one Tier 1 worker. Treat that result as inconclusive. The 2,000 and 25,000 gameplay targets remain open. The 15,000 one-field target held across shared modes, but only compact and chained Tier 2 also cleared the 10% probe target in this sample.
