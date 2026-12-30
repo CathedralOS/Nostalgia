@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Entry records | Vector 4 | NTSC V30 | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,688 | 1,691 | 1,692 | 1,648 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 3 | 3 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 2 | 2 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 1 | 1 | 1 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Entry records | Vector 4 | NTSC V30 | SMW64 | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,688 | 1,691 | 1,692 | 1,693 | 1,649 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 3 | 3 | 3 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 2 | 2 | 2 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 1 | 1 | 1 | 1 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -1420,18 +1420,52 @@ fields or more had FM, DAC and PSG activity with zero unmapped
 Z80 transfers. Combat, saving, audio fidelity and
 longer play remain unverified.
 
+## SMW64 cartridge windows
+
+Super Mario World 64 previously stopped after 248,139 instructions
+on an odd word read at `$035FC1`, following 8,227 empty reads.
+With the [cartridge windows](../../consoles/genesis/core/SRAM.md#smw64-cartridge)
+connected it reached one million instructions at `$6C5C`.
+The other 1,702 reports matched. That brings the total to 1,693
+files or 1,649 distinct payloads at the limit.
+
+Use export NTSC, P2 released and 288,000,000 instructions. On P1
+press Start for six fields every 90 from 300 through 1020.
+At 1800 the released control showed two lives. Holding Right from
+1350 and adding B when `field % 37 < 6` showed a jump with three
+lives. The two-thread fleet matched serial execution on this tape.
+
+Keep the movement tape through 1799, then branch at 1800. At 1980
+the released player stood on the ground and the timer read 296.
+Holding Left moved the player to the left edge. Holding Right with C
+when `field % 45 < 22` scrolled to coins and a large projectile.
+Start alone on 1800–1805 kept the player in the air with 299 on the
+timer.
+
+For a button comparison hold Right from 1350. At 2050 Right alone
+and Right with A showed one life. Adding B or B and C instead showed
+two. With C alone added, the camera had scrolled to the large
+projectile. For each added button press when `field % 45 < 22`.
+
+At 4200 the original control and Right with short B pulses had
+returned to the title. Right alone and Right with B when
+`field % 49 < 18` both showed a castle scene with five lives.
+Treat that scene as a possible demo. All 15 runs reported FM and
+DAC activity, no active PSG samples and zero unmapped Z80 accesses.
+Level completion and audio fidelity remain open. The four 6000-field
+anchors retained their pictures and sound counters.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
-one color and no active sound. Super Mario World 64 now stops on
-an odd word read at `$035FC1` after 8227 empty reads. Tenchi o
-Kurau III reaches the limit but stops on `$00D7` at `$FFC034` in
-the longer runs. Check missing cartridge hardware in all three.
+one color and no active sound. Tenchi o Kurau III reaches the limit
+but stops on `$00D7` at `$FFC034` in the longer runs. Check missing
+cartridge hardware in both.
 The Beavis and Butt-Head beta scans 2,097,152 words starting at
 `$400000` before faulting at `$800000`, still at PC `$1E4EE`.
 The retail release completes the same replay.
 
-Of 11 NTSC files stopping early, one is firmware and three are provisionally
-classified as utilities or peripheral software. The other seven include
+Of 10 NTSC files stopping early, one is firmware and three are provisionally
+classified as utilities or peripheral software. The other six include
 four beta labels, one with the [layout match](#phantasy-star-iv-layout-check)
 above. All images loaded, including duplicates and firmware.

@@ -130,6 +130,33 @@ and [MAME's four documented page selections](https://github.com/mamedev/mame/blo
 Mirroring throughout each 64 KiB page is an assumption. No other pages
 are enabled on those boards.
 
+## SMW64 cartridge
+
+The [SMW64 board](smw64.omg) has a 1 MiB ROM. The lower 512 KiB
+repeats once. The 68000 sees floating data at `$100000–$3FFFFF`.
+The upper 512 KiB supplies four 64 KiB windows at `$600000–$63FFFF`,
+all initially on the last page. A19 is ignored across `$6xxxxx`.
+See the [reference map](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L833-L864)
+and [register behavior](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L1698-L1862).
+
+* With D7 enabled at `$610003`, D2–D4 at `$670001` select the first
+  window. Command 7 at `$600001` uses the same bits at `$600003`
+  for the second window. The last two remain fixed.
+* Commands 0 and 1 update the first and second pairs of outputs at
+  `$66xxxx`. The first uses the change in the data latch, the second
+  uses the written value. Each pair has an even base.
+* A read at `$670001` returns either the complement of the first
+  `$64xxxx` operand or the AND of both operands while enabled. The
+  control bits can also update the first pair or the group of four
+  outputs in the second half of the `$66xxxx` table. Reading `$670003`
+  clears D7 in the result and skips that update.
+
+The 68000, banked Z80 and VDP DMA share the window selection and
+read strobes. Prefetch previews leave the latches alone. The device
+uses the low eight bits of writes and zero-extends word reads.
+Byte lane behavior, undocumented commands and power-on register
+values still need confirmation on a physical cartridge.
+
 ## LK3 cartridge boards
 
 The [board list](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L140-L157)
