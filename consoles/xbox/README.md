@@ -91,6 +91,15 @@ The loader uses additional [DVT4 configuration words](https://xboxdevwiki.net/PC
 
 The 64 MiB firmware diagnostic sets `config.probe_upper_bank`. While the host window is wide and the MCPX overlay remains enabled, aligned dword data accesses at `0x04000000–0x07FFFFFF` model an unpopulated bank. Writes are counted and discarded. Reads are counted and return zero. This follows the [unassigned memory convention](https://github.com/xemu-project/xemu/blob/master/system/memory.c#L1243-L1264) as a diagnostic assumption. Physical readback is unverified. The current BAR0 reservation, instruction fetches, other widths, misaligned transfers and short backing within installed RAM retain their usual decoding and faults. This option has no effect with 128 MiB installed.
 
+## IDE storage
+
+[Primary IDE](core/ide/ide.omg) connects an ATA disk and a DVD device. Initialize `xbox.ide` with `ide::create(qcow2::capacity(disk))` and call `run_with_disk` with the same immutable image and mutable journal throughout a boot. Zero capacity leaves the ports unhandled. [The probe](../../apps/xbox_probe/README.md#firmware-reset) supplies both buffers.
+
+* The [legacy task file](https://wiki.osdev.org/ATA_PIO_Mode) uses ports `0x1F0–0x1F7` and `0x3F6`. Device control handles soft reset and IRQ masking. Status acknowledges IRQ14 while alternate status preserves it. [Identification](core/ide/identify.omg) reports synthetic identities, disk capacity and selected transfer modes. The disk supports 28-bit LBA PIO reads.
+* [Bus master IDE](core/ide/dma.omg) uses PCI 00:09.0 BAR4 at `0xFF60`. [Physical region descriptors](https://wiki.osdev.org/ATA/ATAPI_using_DMA) must describe the exact transfer, stay within installed RAM and respect 64 KiB boundaries. The controller rejects buffers that overlap the table. It checks all descriptors and sector mappings before committing a DMA read or write. Completion is synchronous. There is no seek or rotational timing model.
+* Each DMA write appends an LBA and 512 data bytes to the caller's [journal](core/ide/journal.omg). Both PIO and DMA reads prefer the newest committed record. A full journal fails the next write. Copy the journal along with console state and RAM for independent replays.
+* The DVD device supports identification and mode selection. Packet commands, PIO writes and unsupported ATA commands still produce CPU exits.
+
 ## MCPX SMBus
 
 [The host controller](core/chipset/smbus.omg) uses the [Xbox I/O layout](https://xboxdevwiki.net/SMBus#SMBus_Controller_Port_Layout) at `0xC000` for byte and word data cycles. The status, control, target, data and command offsets are 0, 2, 4, 6 and 8. PCI function 00:01.1 gates both fixed I/O windows. A BAR size probe disables only the selected window. Unsupported access widths and commands remain port exits.

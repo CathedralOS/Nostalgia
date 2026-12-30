@@ -109,6 +109,14 @@ The optional argument after the boot ROM sets the step budget from 1 through 100
 
 An optional final filename after an explicit budget supplies a [serial EEPROM](../../consoles/xbox/README.md#mcpx-smbus). Only an exact 256-byte image is accepted. The probe opens it read-only and uses an in-memory copy. The diagnostic reports the transfer count as `eeprom_reads` and omits the SMBus payload and general protection register dump when the EEPROM is attached. Treat EEPROM files and traces as private. Without the file the board still stops on the first EEPROM transaction.
 
+To attach a hard disk, supply its filename after the EEPROM.
+
+```powershell
+& $probe --reset-nv2a 'path/to/flash.bin' 'path/to/boot.bin' 40000000 'path/to/eeprom.bin' 'path/to/hdd.qcow2'
+```
+
+The probe reads a standalone [QCOW2 v3 image](../../media/xbox/README.md#original-xbox-hard-disk) up to 4 GiB into memory. The virtual disk can be larger. Each run starts with a fresh [IDE journal](../../consoles/xbox/README.md#ide-storage) for up to 32,768 sector writes. The probe discards it at exit. `ata_reads` and `ata_writes` count disk sectors. Identification data does not increase those counters.
+
 ### Observed reset progress
 
 The local Complex 4627 and MCPX 1.0 pair produced these results with a 40-million-step budget.
@@ -120,6 +128,8 @@ The local Complex 4627 and MCPX 1.0 pair produced these results with a 40-millio
 | `--reset-nv2a-128` without EEPROM | 128 MiB | 25,110,707 | First EEPROM read |
 | `--reset-nv2a` with reference EEPROM | 64 MiB | 25,216,594 | ATA control port `0x3F6` |
 | `--reset-nv2a-128` with reference EEPROM | 128 MiB | 25,217,029 | ATA control port `0x3F6` |
+| `--reset-nv2a` with reference EEPROM and HDD | 64 MiB | 25,318,792 | DVD PACKET command |
+| `--reset-nv2a-128` with reference EEPROM and HDD | 128 MiB | 25,319,227 | DVD PACKET command |
 
 For the [PIC watchdog](../../consoles/xbox/README.md#pic-boot-watchdog), run `--reset-nv2a` with step budgets `361862`, `362155` and `362195`. The expected `pic_boot` states are `waiting`, `partial` and `verified`. These checkpoints cover the first challenge read, the first reply write and the completed exchange. The BIOS supplies both reply bytes.
 
@@ -129,7 +139,9 @@ Both runs disabled the MCPX overlay and completed 48 memory setup writes. The [k
 
 Both profiles found the same 636,160-byte image with entry point `0x8005504C`. A far jump at `0x80055736` installs a code segment with inclusive `cs_limit` of `0xBFFFFFFF`. The kernel loads a bounded FS descriptor at `0x8005574A`, probes for an optional Super I/O board, writes system port B and accesses the [CMOS clock](../../consoles/xbox/README.md#legacy-lpc-ports). The kernel programs [PIT channel 0](../../consoles/xbox/README.md#legacy-interrupts) for 1 kHz (`pit_reload=1125`). Both profiles read and write back PCI configuration space, enable the host AGP command and program the NV2A request queue. They enable [PM1 control and timer events](../../consoles/xbox/README.md#lpc-power-management), read the NV2A revision and request the standard A/V cable code. Both record one PIT pulse before the first EEPROM request.
 
-The reference EEPROM was a local 256-byte image from an xemu profile with the same ROM pair. The kernel read 128 words and wrote zero to [ATA device control](https://wiki.osdev.org/ATA_PIO_Mode#Device_Control_Register). The next linear PC was `0x80024F32`. Kernel initialization is incomplete. The probe has no ATA storage attached.
+The reference EEPROM was a local 256-byte image from an xemu profile with the same ROM pair. The kernel read 128 words and wrote zero to [ATA device control](https://wiki.osdev.org/ATA_PIO_Mode#Device_Control_Register). The next linear PC was `0x80024F32`. This is the stopping point without an attached disk.
+
+With an 8 GiB virtual HDD the kernel selected UDMA mode 2 on both devices, read one disk sector and wrote one sector to the in-memory journal. It then issued ATAPI PACKET (`0xA0`) to port `0x1F7` with the DVD drive selected. The next linear PC was `0x80025031`. No game disc was attached. Kernel initialization is incomplete.
 
 The result depends on the EEPROM. A second generated image also received 128 reads but selected PIC LED sequence `0xA0` and reached the step budget. No specific cause is established. Neither EEPROM is bundled.
 
@@ -174,6 +186,7 @@ Successful runs write these two lines to standard output. Failures write a diagn
 | 17 | Built-in sample halted with incorrect stack or scanout |
 | 18 | Unsupported or invalid programmed display |
 | 19 | Frame row write failed |
+| 20 | Unsupported disk header, size or geometry |
 
 ## Regression checks
 

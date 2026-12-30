@@ -1,0 +1,391 @@
+// Primary compatibility channel. console.omg supplies an immutable disk
+// on every window. A checkpoint keeps only task registers and PIO position.
+use core/chipset/pci.omg;
+use core/ide/identify.omg;
+use core/ide/dma.omg;
+use core/ide/journal.omg;
+use {nostalgia_media_xbox}/qcow2.omg;
+
+public data Channel [copy] {
+    sectors: u32;
+    master: |dma|::Master;
+    dma_wait: bool8;
+    control: u8;
+    select: u8;
+    features: u8;
+    disk_mode: u8;
+    dvd_mode: u8;
+    count: u8;
+    low: u8;
+    mid: u8;
+    high: u8;
+    status: u8;
+    error: u8;
+    pending: bool8;
+    command: u8;
+    commands: u64;
+    reads: u64;
+    writes: u64;
+    position: u32;
+    offset: u64;
+}
+
+const READY: u8 = 0x50u8;
+const DATA: u8 = 0x58u8;
+
+public machine create(
+    sectors: u32
+) -> Channel
+    reaches none {
+    Channel { sectors: sectors, select: 0xA0, count: 1, low: 1, status: READY, error: 1, .. }
+}
+
+public machine mapped(
+    port: u16
+) -> bool8
+    reaches none {
+    (port >= |dma|::BASE && port <= 0xFF67u16) || port == 0x3F6u16 || (port >= 0x1F0u16 && port <= 0x1F7u16)
+}
+
+public machine irq(
+    drive: @Channel
+) -> bool8
+    reaches none {
+    drive.pending && (drive.control & 6u8) == 0u8
+}
+
+machine packet(
+    drive: @Channel
+) -> bool8
+    reaches none {
+    (drive.select & 16u8) != 0u8
+}
+
+machine lba(
+    drive: @Channel
+) -> u32
+    reaches none {
+    ((drive.select as u32 & 15u32) <<% 24u32) | ((drive.high as u32) <<% 16u32) |
+        ((drive.mid as u32) <<% 8u32) | (drive.low as u32)
+}
+
+machine fail(
+    drive: @mutable Channel,
+    error: u8
+)
+    reaches none {
+    drive.error = error;
+    drive.status = 0x51;
+    drive.pending = true;
+}
+
+machine fetch(
+    drive: @mutable Channel,
+    disk: @[u8]
+)
+    reaches none {
+    let sector: |qcow2|::Sector = |qcow2|::sector(disk, lba(@$drive));
+    match sector.valid {
+        true -> {
+            drive.position = 0;
+            drive.offset = sector.offset;
+            drive.status = DATA;
+            drive.pending = true;
+            drive.reads = drive.reads +% 1u64;
+        },
+        false -> fail(drive, 0x10)
+    };
+}
+
+machine command(
+    drive: @mutable Channel,
+    disk: @[u8],
+    opcode: u8
+) -> bool8
+    reaches none {
+    let dvd: bool8 = packet(@$drive);
+    let identify_disk: bool8 = opcode == 0xECu8;
+    let identify_dvd: bool8 = opcode == 0xA1u8;
+    let reading: bool8 = opcode == 0x20u8 || opcode == 0x21u8;
+    let direct: bool8 = opcode >= 0xC8u8 && opcode <= 0xCBu8;
+    let setting: bool8 = opcode == 0xEFu8 && drive.features == 3u8;
+    let handled: bool8 = match {
+        drive.status == DATA || (!identify_disk && !identify_dvd && !reading && !setting && !direct) -> false,
+        _ -> {
+            drive.command = opcode;
+            drive.commands = drive.commands +% 1u64;
+            drive.error = 0;
+            drive.position = 0;
+            drive.pending = true;
+            match {
+                direct && !dvd && (drive.select & 64u8) != 0u8 -> {
+                    drive.pending = false;
+                    drive.dma_wait = true;
+                    drive.status = DATA;
+                },
+                setting -> {
+                    let mode: u8 = drive.count;
+                    match {
+                        mode <= 1u8 || (mode >= 8u8 && mode <= 12u8) ||
+                            (mode >= 32u8 && mode <= 34u8) || (mode >= 64u8 && mode <= 69u8) -> {
+                            match dvd {
+                                true -> { drive.dvd_mode = mode; },
+                                false -> { drive.disk_mode = mode; }
+                            };
+                            drive.status = READY;
+                        },
+                        _ -> fail(drive, 4)
+                    };
+                },
+                (identify_disk && !dvd) || (identify_dvd && dvd) -> { drive.status = DATA; },
+                reading && !dvd && (drive.select & 64u8) != 0u8 -> fetch(drive, disk),
+                _ -> {
+                    match dvd && identify_disk {
+                        true -> {
+                            drive.count = 1;
+                            drive.low = 1;
+                            drive.mid = 0x14;
+                            drive.high = 0xEB;
+                        },
+                        false -> {}
+                    };
+                    fail(drive, 4);
+                }
+            };
+            true
+        }
+    };
+    handled
+}
+
+machine control(
+    drive: @mutable Channel,
+    value: u8
+)
+    reaches none {
+    let released: bool8 = (drive.control & 4u8) != 0u8 && (value & 4u8) == 0u8;
+    match {
+        released -> {
+            let saved: Channel = create(drive.sectors);
+            let reads: u64 = drive.reads;
+            let writes: u64 = drive.writes;
+            let commands: u64 = drive.commands;
+            let master: |dma|::Master = drive.master;
+            $drive = saved;
+            drive.master = master;
+            drive.commands = commands;
+            drive.reads = reads;
+            drive.writes = writes;
+        },
+        (value & 4u8) != 0u8 -> {
+            drive.pending = false;
+            drive.dma_wait = false;
+            drive.status = 0x80;
+        },
+        _ -> {}
+    };
+    drive.control = value;
+}
+
+// A DMA command and the start bit can arrive in either order.
+public machine output(
+    drive: @mutable Channel,
+    config: @|pci|::State,
+    disk: @[u8],
+    log: @mutable [u8],
+    ram: @mutable [u8],
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none {
+    let handled: bool8 = match {
+        port < |dma|::BASE -> write(drive, config, disk, port, width, value),
+        drive.sectors == 0u32 || !|pci|::ide_bar(config) -> false,
+        port == 0xFF64u16 && width == 4u8 -> {
+            drive.master.table = value & 0xFFFFFFFCu32;
+            true
+        },
+        port == 0xFF62u16 && width == 1u8 -> {
+            drive.master.status = ((drive.master.status & 7u8) & ((value & 6u32) as u8 ^ 255u8)) | ((value & 96u32) as u8);
+            true
+        },
+        port == |dma|::BASE && width == 1u8 -> {
+            drive.master.command = (value & 9u32) as u8;
+            drive.master.status = (drive.master.status & 254u8) | (drive.master.command & 1u8);
+            true
+        },
+        _ -> false
+    };
+    match handled && drive.dma_wait && (drive.master.status & 1u8) != 0u8 {
+        true -> {
+            let count: u32 = match drive.count == 0u8 { true -> 256u32, false -> drive.count as u32 };
+            let first: u32 = lba(@$drive);
+            let limit: u64 = |pci|::installed(config);
+            let size: u64 = match limit < ram.length { true -> limit, false -> ram.length };
+            let writing: bool8 = drive.command >= 0xCAu8;
+            let request: |dma|::Request = |dma|::Request {
+                first: first, sectors: count, writing: writing, committed: drive.writes
+            };
+            let ok: bool8 = ((drive.master.command & 8u8) == 0u8) == writing && |pci|::ide_master(config) && size <= ram.length &&
+                |dma|::execute(@mutable ram[..size], disk, log, request, drive.master.table);
+            drive.dma_wait = false;
+            drive.master.status = (drive.master.status & 254u8) | 4u8;
+            match ok {
+                true -> {
+                    drive.pending = true;
+                    drive.status = READY;
+                    match writing {
+                        true -> { drive.writes = drive.writes +% (count as u64); },
+                        false -> { drive.reads = drive.reads +% (count as u64); }
+                    };
+                    drive.count = 0;
+                    set_lba(drive, first +% count);
+                },
+                false -> {
+                    drive.master.status = drive.master.status | 2u8;
+                    fail(drive, 4);
+                }
+            };
+        },
+        false -> {}
+    };
+    handled
+}
+
+public machine write(
+    drive: @mutable Channel,
+    config: @|pci|::State,
+    disk: @[u8],
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none {
+    let byte: u8 = (value & 255u32) as u8;
+    let handled: bool8 = match {
+        drive.sectors == 0u32 || !|pci|::ide_io(config) || width != 1u8 -> false,
+        port == 0x3F6u16 && (byte & 0xF1u8) == 0u8 -> { control(drive, byte); true },
+        (drive.control & 4u8) != 0u8 || drive.status == DATA -> false,
+        port == 0x1F1u16 -> { drive.features = byte; true },
+        port == 0x1F2u16 -> { drive.count = byte; true },
+        port == 0x1F3u16 -> { drive.low = byte; true },
+        port == 0x1F4u16 -> { drive.mid = byte; true },
+        port == 0x1F5u16 -> { drive.high = byte; true },
+        port == 0x1F6u16 -> {
+            match ((drive.select ^ byte) & 16u8) != 0u8 {
+                true -> {
+                    drive.mid = match (byte & 16u8) != 0u8 { true -> 0x14u8, false -> 0u8 };
+                    drive.high = match (byte & 16u8) != 0u8 { true -> 0xEBu8, false -> 0u8 };
+                    drive.status = READY;
+                },
+                false -> {}
+            };
+            drive.select = byte | 0xA0u8;
+            true
+        },
+        port == 0x1F7u16 -> command(drive, disk, byte),
+        _ -> false
+    };
+    handled
+}
+
+machine word(
+    drive: @Channel,
+    disk: @[u8],
+    log: @[u8],
+    position: u32
+) -> u32
+    reaches none {
+    let mode: u8 = match packet(drive) { true -> drive.dvd_mode, false -> drive.disk_mode };
+    let saved: u64 = |journal|::find(log, drive.writes, lba(drive));
+    let override_at: u64 = saved +% (position as u64);
+    let address: u64 = drive.offset +% (position as u64);
+    transition {
+        drive.command == 0xECu8 || drive.command == 0xA1u8 ->
+            |identify|::word(drive.command == 0xA1u8, drive.sectors, mode, position >>% 1u32),
+        saved != 0u64 && log.length >= 2u64 && override_at <= log.length - 2u64 ->
+            (log[override_at] as u32) | ((log[override_at + 1u64] as u32) <<% 8u32),
+        drive.offset != 0u64 && disk.length >= 2u64 && address <= disk.length - 2u64 ->
+            (disk[address] as u32) | ((disk[address + 1u64] as u32) <<% 8u32),
+        _ -> 0u32
+    }
+}
+
+machine set_lba(
+    drive: @mutable Channel,
+    next: u32
+)
+    reaches none {
+    drive.low = (next & 255u32) as u8;
+    drive.mid = ((next >>% 8u32) & 255u32) as u8;
+    drive.high = ((next >>% 16u32) & 255u32) as u8;
+    drive.select = (drive.select & 240u8) | (((next >>% 24u32) & 15u32) as u8);
+}
+
+machine finish(
+    drive: @mutable Channel,
+    disk: @[u8]
+)
+    reaches none {
+    drive.status = READY;
+    match drive.command == 0x20u8 || drive.command == 0x21u8 {
+        true -> {
+            let next: u32 = lba(@$drive) +% 1u32;
+            drive.count = drive.count -% 1u8;
+            set_lba(drive, next);
+            match drive.count != 0u8 {
+                true -> fetch(drive, disk),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine read(
+    drive: @mutable Channel,
+    config: @|pci|::State,
+    disk: @[u8],
+    log: @[u8],
+    port: u16,
+    width: u8
+) -> |pci|::Read
+    reaches none {
+    let result: |pci|::Read = match {
+        drive.sectors == 0u32 || !|pci|::ide_io(config) || !mapped(port) -> |pci|::Read { .. },
+        port >= |dma|::BASE && !|pci|::ide_bar(config) -> |pci|::Read { .. },
+        port == |dma|::BASE && width == 1u8 -> |pci|::Read { handled: true, value: drive.master.command as u32 },
+        port == 0xFF62u16 && width == 1u8 -> |pci|::Read { handled: true, value: drive.master.status as u32 },
+        port == 0xFF64u16 && width == 4u8 -> |pci|::Read { handled: true, value: drive.master.table },
+        port >= |dma|::BASE -> |pci|::Read { .. },
+        port == 0x1F0u16 && !drive.dma_wait && drive.status == DATA && (width == 2u8 || width == 4u8) && drive.position <= 512u32 - (width as u32) -> {
+            let low: u32 = word(@$drive, disk, log, drive.position);
+            let high: u32 = match width == 4u8 {
+                true -> word(@$drive, disk, log, drive.position +% 2u32) <<% 16u32,
+                false -> 0u32
+            };
+            drive.position = drive.position +% (width as u32);
+            match drive.position == 512u32 {
+                true -> finish(drive, disk),
+                false -> {}
+            };
+            |pci|::Read { handled: true, value: low | high }
+        },
+        port == 0x1F0u16 || width != 1u8 -> |pci|::Read { .. },
+        _ -> {
+            let byte: u8 = match port {
+                0x1F1u16 -> drive.error,
+                0x1F2u16 -> drive.count,
+                0x1F3u16 -> drive.low,
+                0x1F4u16 -> drive.mid,
+                0x1F5u16 -> drive.high,
+                0x1F6u16 -> drive.select,
+                0x1F7u16 -> { drive.pending = false; drive.status },
+                _ -> drive.status
+            };
+            |pci|::Read { handled: true, value: byte as u32 }
+        }
+    };
+    result
+}

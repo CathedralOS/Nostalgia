@@ -1,0 +1,167 @@
+// Primary PCI IDE bus master. Validate the entire physical region table
+// and disk extent before writing guest RAM. No host file is writable.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {nostalgia_media_xbox}/qcow2.omg;
+use core/ide/journal.omg;
+
+public data Request [copy] {
+    first: u32;
+    sectors: u32;
+    writing: bool8;
+    committed: u64;
+}
+
+public const BASE: u16 = 0xFF60u16;
+
+public data Master [copy] {
+    command: u8;
+    status: u8;
+    table: u32;
+}
+
+data Region [copy] {
+    address: u64;
+    count: u64;
+    last: bool8;
+}
+
+machine region(
+    ram: @[u8],
+    cursor: u64
+) -> Region
+    reaches none {
+    let descriptor: Region = match {
+        ram.length < 8u64 || cursor > ram.length - 8u64 -> Region { .. },
+        _ -> {
+            let address: u64 = |bytes|::load_u32_le(ram, cursor) as u64;
+            let flags: u32 = |bytes|::load_u32_le(ram, cursor + 4u64);
+            let count: u64 = match (flags & 65535u32) == 0u32 {
+                true -> 65536u64,
+                false -> (flags & 65535u32) as u64
+            };
+            match {
+                (address & 1u64) != 0u64 || (flags & 0x7FFF0001u32) != 0u32 -> Region { .. },
+                (address & 65535u64) +% count > 65536u64 || address +% count > ram.length -> Region { .. },
+                _ -> Region { address: address, count: count, last: (flags & 0x80000000u32) != 0u32 }
+            }
+        }
+    };
+    descriptor
+}
+
+// Return the exclusive end of the table. Region sizes must sum to
+// the byte count in the ATA task file, including the final entry.
+machine table_end(
+    ram: @[u8],
+    cursor: u64,
+    limit: u64,
+    left: u64
+) -> u64
+    terminates by left
+    reaches none {
+    let item: Region = region(ram, cursor);
+    transition {
+        cursor +% 8u64 > limit || item.count == 0u64 || item.count > left -> 0u64,
+        item.last && item.count == left -> cursor +% 8u64,
+        item.last || item.count == left -> 0u64,
+        _ -> table_end(ram, cursor +% 8u64, limit, left - item.count)
+    }
+}
+
+machine transfer(
+    ram: @mutable [u8],
+    disk: @[u8],
+    log: @mutable [u8],
+    request: Request,
+    address: u64,
+    destination: u64,
+    left: u64,
+    commit: bool8
+) -> bool8
+    terminates by left
+    reaches none {
+    let lba: u32 = ((address >>% 9u64) & 0xFFFFFFFFu64) as u32;
+    let sector: |qcow2|::Sector = |qcow2|::sector(disk, lba);
+    let saved: u64 = match commit && !request.writing {
+        true -> |journal|::find(@log[..], request.committed, lba),
+        false -> 0u64
+    };
+    let offset: u64 = address & 511u64;
+    let tail: u64 = 512u64 - offset;
+    let count: u64 = match tail < left { true -> tail, false -> left };
+    let ok: bool8 = match {
+        !sector.valid || destination > ram.length || count > ram.length - destination -> false,
+        !commit -> true,
+        request.writing -> {
+            let index: u64 = request.committed +% ((lba -% request.first) as u64);
+            let payload: u64 = |journal|::append(log, index, lba);
+            payload != 0u64 && |slice|::copy_bytes_range(@ram[..], log, destination, payload +% offset, count)
+        },
+        saved != 0u64 -> |slice|::copy_bytes_range(@log[..], ram, saved +% offset, destination, count),
+        sector.offset == 0u64 -> {
+            |slice|::fill_bytes(@mutable ram[destination..destination + count], 0u8);
+            true
+        },
+        _ -> |slice|::copy_bytes_range(disk, ram, sector.offset +% offset, destination, count)
+    };
+    transition {
+        !ok || count == 0u64 || count > left -> false,
+        count == left -> true,
+        _ -> transfer(ram, disk, log, request, address +% count, destination +% count, left - count, commit)
+    }
+}
+
+machine walk(
+    ram: @mutable [u8],
+    disk: @[u8],
+    log: @mutable [u8],
+    request: Request,
+    start: u64,
+    end: u64,
+    cursor: u64,
+    address: u64,
+    left: u64,
+    commit: bool8
+) -> bool8
+    terminates by left
+    reaches none {
+    let item: Region = region(@ram[..], cursor);
+    let ok: bool8 = match {
+        cursor >= end || item.count == 0u64 || item.count > left -> false,
+        item.address < end && item.address +% item.count > start -> false,
+        _ -> transfer(ram, disk, log, request, address, item.address, item.count, commit)
+    };
+    transition {
+        !ok || item.count == 0u64 || item.count > left -> false,
+        item.count == left -> item.last,
+        _ -> walk(ram, disk, log, request, start, end, cursor +% 8u64, address +% item.count, left - item.count, commit)
+    }
+}
+
+public machine execute(
+    ram: @mutable [u8],
+    disk: @[u8],
+    log: @mutable [u8],
+    request: Request,
+    table: u32
+) -> bool8
+    reaches none {
+    let sectors: u32 = request.sectors;
+    let lba: u32 = request.first;
+    let capacity: u64 = log.length / |journal|::ENTRY;
+    let start: u64 = table as u64;
+    let limit: u64 = (start & 0xFFFF0000u64) +% 65536u64;
+    let address: u64 = (lba as u64) <<% 9u64;
+    let count: u64 = (sectors as u64) <<% 9u64;
+    let ok: bool8 = match {
+        request.committed > capacity || (request.writing && (sectors as u64) > capacity - request.committed) -> false,
+        sectors == 0u32 || sectors > 256u32 || (start & 3u64) != 0u64 -> false,
+        _ -> {
+            let end: u64 = table_end(@ram[..], start, limit, count);
+            end > start && walk(ram, disk, log, request, start, end, start, address, count, false) &&
+                walk(ram, disk, log, request, start, end, start, address, count, true)
+        }
+    };
+    ok
+}
