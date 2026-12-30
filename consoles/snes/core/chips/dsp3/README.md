@@ -9,8 +9,8 @@
 | [Stream](stream.omg) | $38 delta-coded symbols, Shannon–Fano code lengths, LZ lengths and distances |
 | [Grid](grid.omg) | Odd-column hex coordinates, ring traversal and provisional movement costs |
 | [Tests](tests.omg) | Board selection, port phases, LZ refills, tiles, neighbors and one terrain ring |
-| [Trace comparison](../../tests/dsp3/main.omg) | Apply recorded writes and check data and ready status against [the external recording](../../VERIFICATION.md#dsp-3-interface) |
-| [Game comparison](../../tests/dsp3/game.omg) | Boot the original image and compare its data reads against the recording using an [inferred controller tape](../../tests/dsp3/intro.sgc) |
+| [Trace comparison](../../../../../tests/snes/dsp3/main.omg) | Apply recorded writes and check data and ready status against [the external recording](../../../../../docs/snes/VERIFICATION.md#dsp-3-interface) |
+| [Game comparison](../../../../../tests/snes/dsp3/game.omg) | Boot the original image and compare its data reads against the recording using an [inferred controller tape](../../tests/dsp3/intro.sgc) |
 
 ## The two streaming commands
 

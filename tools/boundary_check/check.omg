@@ -13,7 +13,7 @@ use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as fs_paths;
 
-const MAX_DIR_QUEUE: u64 = 256u64;
+const MAX_DIR_QUEUE: u64 = 512u64;
 const PATH_STRIDE: u64 = 256u64;
 const MAX_SEGMENTS: u64 = 32u64;
 
@@ -817,7 +817,7 @@ machine inspect_build_file(
                 let target_class: PackageClass = classify_package(target_dir, resolved.escaped_root);
                 check_dependency_edge(source_file, source_dir, source_class, target_dir, @target_class, stats);
             },
-            false -> {}
+            false -> report_violation("Missing dependency path", source_file, "", stats)
         };
         let min_next: u64 = found_pos + 1u64;
         let next_cursor: u64 = match (close_quote < content_len) && ((close_quote + 1u64) > found_pos) {
@@ -847,7 +847,7 @@ machine is_build_manifest(
 
 machine store_queue_path(
     queue_bytes: @mutable [u8],
-    queue_lens: @mutable [u64; 256],
+    queue_lens: @mutable [u64; 512],
     slot_index: u64,
     path: @[u8]
 )
@@ -903,7 +903,7 @@ machine store_queue_path(
 
 machine load_queue_path(
     queue_bytes: @[u8],
-    queue_lens: @[u64; 256],
+    queue_lens: @[u64; 512],
     slot_index: u64
 ) -> PathBuf
     requires slot_index < MAX_DIR_QUEUE
@@ -936,17 +936,16 @@ machine read_and_check_file(
 {
     let safe_path: bool8 = (file_path.length > 0u64) && |byte_obs|::no_nul(file_path);
     match safe_path {
-        false -> {},
+        false -> report_violation("Invalid path", file_path, "", stats),
         true -> {
             match blocks? |fs|::Filesystem::read_all(file_path as + |fs_paths|::Path, file_buf, file_buf.length) {
                 |fs|::IoResult::Ok { count } -> {
-                    let clamped: u64 = match count <= file_buf.length {
-                        true -> count,
-                        false -> file_buf.length
+                    match count < file_buf.length {
+                        true -> inspect_build_file(file_path, dir_path, @file_buf[..], count, stats),
+                        false -> report_violation("Manifest exceeds scan capacity", file_path, "", stats)
                     };
-                    inspect_build_file(file_path, dir_path, @file_buf[..], clamped, stats);
                 },
-                _ -> {}
+                _ -> report_violation("Cannot read manifest", file_path, "", stats)
             };
         }
     };
@@ -955,8 +954,8 @@ machine read_and_check_file(
 machine walk_directory(
     dir_path: @[u8],
     queue_bytes: @mutable [u8],
-    queue_lens: @mutable [u64; 256],
-    queue_tail: @mutable u64,
+    queue_lens: @mutable [u64; 512],
+    pending_count: @mutable u64,
     file_buf: @mutable [u8],
     stats: @mutable ScanStats
 )
@@ -966,13 +965,13 @@ machine walk_directory(
 {
     let safe_dir: bool8 = (dir_path.length > 0u64) && |byte_obs|::no_nul(dir_path);
     match safe_dir {
-        false -> {},
+        false -> report_violation("Invalid directory", dir_path, "", stats),
         true -> {
             match blocks? |fs|::Filesystem::open_dir(dir_path as + |fs_paths|::Path) {
-                |fs|::OpenDirResult::Error { .. } -> {},
+                |fs|::OpenDirResult::Error { .. } -> report_violation("Directory scan failed", dir_path, "", stats),
                 |fs|::OpenDirResult::Ok { directory } -> {
                     mutable cursor: |fs|::ReadDir = move directory;
-                    blocks? drain_entries(dir_path, @mutable cursor, queue_bytes, queue_lens, queue_tail, file_buf, stats);
+                    blocks? drain_entries(dir_path, @mutable cursor, queue_bytes, queue_lens, pending_count, file_buf, stats);
                     _ = blocks? |fs|::Filesystem::close_dir(move cursor);
                 }
             };
@@ -983,8 +982,8 @@ machine walk_directory(
         dir_path: @[u8],
         cursor: @mutable |fs|::ReadDir,
         queue_bytes: @mutable [u8],
-        queue_lens: @mutable [u64; 256],
-        queue_tail: @mutable u64,
+        queue_lens: @mutable [u64; 512],
+        pending_count: @mutable u64,
         file_buf: @mutable [u8],
         stats: @mutable ScanStats
     )
@@ -994,9 +993,9 @@ machine walk_directory(
     {
         let next_res: |fs|::DirEntryResult = blocks? |fs|::Filesystem::read_dir_next(cursor);
         transition next_res {
-            |fs|::DirEntryResult::Error { .. } -> {},
+            |fs|::DirEntryResult::Error { .. } -> report_violation("Directory scan failed", dir_path, "", stats),
             |fs|::DirEntryResult::End -> {},
-            |fs|::DirEntryResult::Ok { entry } -> blocks? handle_entry(dir_path, cursor, entry, queue_bytes, queue_lens, queue_tail, file_buf, stats)
+            |fs|::DirEntryResult::Ok { entry } -> blocks? handle_entry(dir_path, cursor, entry, queue_bytes, queue_lens, pending_count, file_buf, stats)
         }
     }
 
@@ -1005,8 +1004,8 @@ machine walk_directory(
         cursor: @mutable |fs|::ReadDir,
         entry: |fs|::DirEntry,
         queue_bytes: @mutable [u8],
-        queue_lens: @mutable [u64; 256],
-        queue_tail: @mutable u64,
+        queue_lens: @mutable [u64; 512],
+        pending_count: @mutable u64,
         file_buf: @mutable [u8],
         stats: @mutable ScanStats
     )
@@ -1022,16 +1021,22 @@ machine walk_directory(
         let joined: PathBuf = join_rel_path(dir_path, entry_name);
         let child_path: @[u8] = path_buf_view(@joined);
         match {
-            entry.is_dir && !should_skip_dir(entry_name) && ($queue_tail < MAX_DIR_QUEUE) -> {
-                store_queue_path(queue_bytes, queue_lens, $queue_tail, child_path);
-                $queue_tail = $queue_tail + 1u64;
+            entry.is_dir && should_skip_dir(entry_name) -> {},
+            !entry.is_dir && !(entry.is_file && is_build_manifest(entry_name)) -> {},
+            dir_path.length +% 1u64 +% entry.name_len > PATH_STRIDE ->
+                report_violation("Path exceeds scan capacity", dir_path, entry_name, stats),
+            entry.is_dir && $pending_count >= MAX_DIR_QUEUE ->
+                report_violation("Too many pending directories", child_path, "", stats),
+            entry.is_dir && ($pending_count < MAX_DIR_QUEUE) -> {
+                store_queue_path(queue_bytes, queue_lens, $pending_count, child_path);
+                $pending_count = $pending_count + 1u64;
             },
             entry.is_file && is_build_manifest(entry_name) -> {
                 blocks? read_and_check_file(child_path, dir_path, file_buf, stats);
             },
             _ -> {}
         };
-        blocks? drain_entries(dir_path, cursor, queue_bytes, queue_lens, queue_tail, file_buf, stats)
+        blocks? drain_entries(dir_path, cursor, queue_bytes, queue_lens, pending_count, file_buf, stats)
     }
 }
 
@@ -1121,16 +1126,16 @@ machine run_check(
     terminates?
     reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
 {
-    mutable queue_lens: [u64; 256];
+    mutable queue_lens: [u64; 512];
     zero_lens(@mutable queue_lens, 0u64);
     store_queue_path(queue_bytes, @mutable queue_lens, 0u64, ".");
-    mutable queue_tail: u64 = 1u64;
+    mutable pending_count: u64 = 1u64;
     mutable stats: ScanStats = ScanStats { files_checked: 0u64, edges_checked: 0u64, violations: 0u64 };
-    blocks? bfs_loop(queue_bytes, @mutable queue_lens, 0u64, @mutable queue_tail, file_buf, @mutable stats);
+    blocks? visit_pending(queue_bytes, @mutable queue_lens, @mutable pending_count, file_buf, @mutable stats);
     stats
 
     machine zero_lens(
-        lens: @mutable [u64; 256],
+        lens: @mutable [u64; 512],
         index: u64
     )
         requires index <= MAX_DIR_QUEUE
@@ -1144,7 +1149,7 @@ machine run_check(
     }
 
     machine clear_one(
-        lens: @mutable [u64; 256],
+        lens: @mutable [u64; 512],
         index: u64
     )
         requires index < MAX_DIR_QUEUE
@@ -1155,11 +1160,10 @@ machine run_check(
         zero_lens(lens, index + 1u64)
     }
 
-    machine bfs_loop(
+    machine visit_pending(
         queue_bytes: @mutable [u8],
-        queue_lens: @mutable [u64; 256],
-        queue_head: u64,
-        queue_tail: @mutable u64,
+        queue_lens: @mutable [u64; 512],
+        pending_count: @mutable u64,
         file_buf: @mutable [u8],
         stats: @mutable ScanStats
     )
@@ -1167,28 +1171,30 @@ machine run_check(
         terminates?
         reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
     {
-        transition (queue_head < $queue_tail) && (queue_head < MAX_DIR_QUEUE) {
+        transition $pending_count > 0u64 && $pending_count <= MAX_DIR_QUEUE {
             false -> {},
-            true -> blocks? visit_next(queue_bytes, queue_lens, queue_head, queue_tail, file_buf, stats)
+            true -> blocks? visit_next(queue_bytes, queue_lens, $pending_count - 1u64, pending_count, file_buf, stats)
         }
     }
 
     machine visit_next(
         queue_bytes: @mutable [u8],
-        queue_lens: @mutable [u64; 256],
-        queue_head: u64,
-        queue_tail: @mutable u64,
+        queue_lens: @mutable [u64; 512],
+        slot: u64,
+        pending_count: @mutable u64,
         file_buf: @mutable [u8],
         stats: @mutable ScanStats
     )
-        requires queue_head < MAX_DIR_QUEUE
+        requires slot < MAX_DIR_QUEUE
         blocks?
         terminates?
         reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
     {
-        let current_dir: PathBuf = load_queue_path(@queue_bytes[..], queue_lens, queue_head);
-        blocks? walk_directory(path_buf_view(@current_dir), queue_bytes, queue_lens, queue_tail, file_buf, stats);
-        blocks? bfs_loop(queue_bytes, queue_lens, queue_head + 1u64, queue_tail, file_buf, stats)
+        // Pop before visiting so children can reuse this slot.
+        $pending_count = slot;
+        let current_dir: PathBuf = load_queue_path(@queue_bytes[..], queue_lens, slot);
+        blocks? walk_directory(path_buf_view(@current_dir), queue_bytes, queue_lens, pending_count, file_buf, stats);
+        blocks? visit_pending(queue_bytes, queue_lens, pending_count, file_buf, stats)
     }
 }
 
@@ -1197,9 +1203,13 @@ public machine main()
     terminates?
     reaches |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::DirectoryEnumeration + |files|::FilesystemMetadataQuery
 {
-    mutable queue_bytes: [u8; 65536];
-    mutable file_buf: [u8; 32768];
-    let stats: ScanStats = blocks? run_check(@mutable queue_bytes[..], @mutable file_buf[..]);
+    mutable queue_bytes: [u8; 131072];
+    mutable file_buf: [u8; 131073];
+    mutable stats: ScanStats = blocks? run_check(@mutable queue_bytes[..], @mutable file_buf[..]);
+    match stats.files_checked == 0u64 {
+        true -> report_violation("No build manifests found", ".", "", @mutable stats),
+        false -> {}
+    };
     |console|::Console::write("boundary_check: scanned ");
     write_dec_u64(stats.files_checked);
     |console|::Console::write(" build manifests, ");

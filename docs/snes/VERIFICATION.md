@@ -20,7 +20,7 @@ omega build --compare-tests apps/snes/desktop/build.omg
 omega build --compare-tests tests/snes/catalog/build.omg
 ```
 
-All twenty-two workspace members checked. The 216 tests passed on Psi and native execution. They include reset and banking, DMA across a field boundary, NMI, manual and automatic pad reads, IPL port transfer, arithmetic, beam latching, APU clock phase, OAM writes, window logic and mosaic, cable faults, movie parsing, checkpoint restoration and archive ranking. Ten [SA-1 tests](../../consoles/snes/core/sa1/tests.omg) cover inter-CPU signals, sequential and redirected ROM fetches, bus handoffs, I-RAM waits during refresh, protected memory, packed pixels, arithmetic, timer latching, bit reads, concurrent DMA and planar conversion. A [checkpoint test](../../consoles/snes/lab/tests.omg) restores a prefetched instruction and two in-flight DMA transfers, then verifies the resumed clock, memory, interrupt flag and pad input. Two [desktop tests](../../apps/snes/desktop/controls.omg) feed synthetic key events to the player’s input handler. They cover F10 while paused, single stepping, key repeat, takeover and the A button. Agreement checks two execution paths of the same source.
+All twenty-two workspace members checked. The 216 tests passed on Psi and native execution. They include reset and banking, DMA across a field boundary, NMI, manual and automatic pad reads, IPL port transfer, arithmetic, beam latching, APU clock phase, OAM writes, window logic and mosaic, cable faults, movie parsing, checkpoint restoration and archive ranking. Ten [SA-1 tests](../../consoles/snes/core/chips/sa1/tests.omg) cover inter-CPU signals, sequential and redirected ROM fetches, bus handoffs, I-RAM waits during refresh, protected memory, packed pixels, arithmetic, timer latching, bit reads, concurrent DMA and planar conversion. A [checkpoint test](../../consoles/snes/lab/tests.omg) restores a prefetched instruction and two in-flight DMA transfers, then verifies the resumed clock, memory, interrupt flag and pad input. Two [desktop tests](../../apps/snes/desktop/controls.omg) feed synthetic key events to the player’s input handler. They cover F10 while paused, single stepping, key repeat, takeover and the A button. Agreement checks two execution paths of the same source.
 
 The [console DMA test](../../consoles/snes/core/dma/tests.omg) also exercises the [documented three-byte transfer](https://wiki.superfamicom.org/timing#dma). A NOP fetched before the pause must still execute if memory changes during the pause. With an eight-clock alignment wait and a six-clock CPU idle cycle, the pause lasts 54 master clocks. The field-boundary test checks that line-zero HDMA initialization can intervene between bytes.
 
@@ -98,9 +98,9 @@ The [runner](../../tests/snes/sa1/main.omg) powers on the unmodified 64 KiB diag
 
 These are values computed by the diagnostic. The [RTI loop](https://github.com/VitorVilela7/SnesSpeedTest/blob/747003bbdc24b2bb90b02d983825db0706b096de/speed_test.asm#L1481-L1498) pushes and restores flags. Its two increments using ADC add a total of three when carry enters set, two when clear. The preceding measurement can change that flag. In a diagnostic trace, row 19 entered with carry set on fields 303, 345 and 387. Row 20 entered with it clear on fields 305, 347 and 389. The [hardware video](https://github.com/VitorVilela7/SnesSpeedTest/blob/747003bbdc24b2bb90b02d983825db0706b096de/img/hardware/v51-1L8B-10/video.mkv) shows row 19 varying between 15.58648 and 15.58918 around 13–18 seconds.
 
-Keeping shared ROM grants on eight-clock boundaries corrected the RTL loop. A first version still lost carry on the second pass of row 19. Tracing the interrupt handler showed that polling I-RAM also charged the preceding WRAM fetches for contention. Synchronizing when the console CPU changes devices reduced setup from 50 to 34 master clocks for that loop. The [bus tests](../../consoles/snes/core/sa1/tests.omg) cover both cases. See [the chip guide](../../consoles/snes/core/sa1/README.md) for limits of the scheduler.
+Keeping shared ROM grants on eight-clock boundaries corrected the RTL loop. A first version still lost carry on the second pass of row 19. Tracing the interrupt handler showed that polling I-RAM also charged the preceding WRAM fetches for contention. Synchronizing when the console CPU changes devices reduced setup from 50 to 34 master clocks for that loop. The [bus tests](../../consoles/snes/core/chips/sa1/tests.omg) cover both cases. See [the chip guide](../../consoles/snes/core/chips/sa1/README.md) for limits of the scheduler.
 
-In `5614537` all six shared I-RAM measurements fell short. The console held I-RAM busy throughout DRAM refresh. Sampling the [refresh pulses](../../consoles/snes/core/sa1/README.md) reduced the largest error among these six rows from over 3.5% to below 0.56%. The bus test checks reads, writes, retries, the end of the fifth pulse, console DMA and an unaffected BW-RAM wait.
+In `5614537` all six shared I-RAM measurements fell short. The console held I-RAM busy throughout DRAM refresh. Sampling the [refresh pulses](../../consoles/snes/core/chips/sa1/README.md) reduced the largest error among these six rows from over 3.5% to below 0.56%. The bus test checks reads, writes, retries, the end of the fifth pulse, console DMA and an unaffected BW-RAM wait.
 
 Between `5614537` and `77856f1`, only Panic Bomber W changed its sampled picture hash among the 35 selections below. Both builds showed the sunset at field 320 and produced the same tutorial picture at field 1,600 (PPM SHA-256 prefix `4bf4cea46201a0f2`). Both Kirby tapes passed checkpoint replay and retained their field 3,280 pictures.
 
@@ -110,9 +110,9 @@ DMA still uses the existing setup timing. In a separate experiment, treating the
 
 ### SA-1 shared RAM
 
-In `57e1078`, Kirby's Dream Land 3 (U) reached a loop at $C1:0910 waiting for the word at $40:0014. At field 900 the screen was white, only objects were enabled and the first three OAM entries were offscreen. The game set SWEN to $80, CWEN to $00 and BWPA to $02. The emulator rejected cartridge CPU stores to the first KiB even though the console had enabled writes. The [mapper](../../consoles/snes/core/sa1/map.omg) now combines both enables, consistent with [ares' documentation of the same state](https://github.com/ares-emulator/ares/blob/master/ares/sfc/coprocessor/sa1/bwram.cpp).
+In `57e1078`, Kirby's Dream Land 3 (U) reached a loop at $C1:0910 waiting for the word at $40:0014. At field 900 the screen was white, only objects were enabled and the first three OAM entries were offscreen. The game set SWEN to $80, CWEN to $00 and BWPA to $02. The emulator rejected cartridge CPU stores to the first KiB even though the console had enabled writes. The [mapper](../../consoles/snes/core/chips/sa1/map.omg) now combines both enables, consistent with [ares' documentation of the same state](https://github.com/ares-emulator/ares/blob/master/ares/sfc/coprocessor/sa1/bwram.cpp).
 
-The [regression test](../../consoles/snes/core/sa1/tests.omg) runs a cartridge CPU program that stores to $40:03FF. The console reads through the $63FF window, then the processors exchange which side enables writes. It also checks register ownership and both sides of the $0400 boundary. Against the preceding mapper this test alone failed in both engines. The [speed diagnostic](#sa-1-hardware-comparison) was unchanged across the two builds. Neither result is a hardware capture of write permissions.
+The [regression test](../../consoles/snes/core/chips/sa1/tests.omg) runs a cartridge CPU program that stores to $40:03FF. The console reads through the $63FF window, then the processors exchange which side enables writes. It also checks register ownership and both sides of the $0400 boundary. Against the preceding mapper this test alone failed in both engines. The [speed diagnostic](#sa-1-hardware-comparison) was unchanged across the two builds. Neither result is a hardware capture of write permissions.
 
 ```sh
 mkdir -p build/dream
@@ -286,15 +286,15 @@ The image SHA-256 was `879ab3d992129a5a9302b3e21001e7bff095eb86a6f132e12920f843b
 
 ## Cx4
 
-The [HG51B processor](https://github.com/CathedralOS/Silicon/tree/dba6dcd/processors/hg51b) executes the programs in Mega Man X2 and X3. [Board tests](../../consoles/snes/core/cx4/tests.omg) check the IRQ flag and line separately, cache load timing, DMA, vector interception and shared memory. The [table comparison](../../tests/snes/cx4/README.md#constant-table) matched all 1,024 24-bit words. At field 900, the earlier build had produced a black screen in both US games with a single Start press. The [new tapes](../../tests/snes/cx4/README.md#gameplay-tapes) reach playable opening stages in six releases. All 14 positions passed checkpoint replay. Exact timing and electrical bus behavior still need measurements.
+The [HG51B processor](https://github.com/CathedralOS/Silicon/tree/dba6dcd/processors/hg51b) executes the programs in Mega Man X2 and X3. [Board tests](../../consoles/snes/core/chips/cx4/tests.omg) check the IRQ flag and line separately, cache load timing, DMA, vector interception and shared memory. The [table comparison](../../tests/snes/cx4/README.md#constant-table) matched all 1,024 24-bit words. At field 900, the earlier build had produced a black screen in both US games with a single Start press. The [new tapes](../../tests/snes/cx4/README.md#gameplay-tapes) reach playable opening stages in six releases. All 14 positions passed checkpoint replay. Exact timing and electrical bus behavior still need measurements.
 
 ## ST010 and ST011
 
-The [board tests](../../consoles/snes/core/setadsp/tests.omg) cover DSP ROM separation, data and status phases, shared RAM mirrors, clock conversion and power cycling. The [Silicon tests](https://github.com/CathedralOS/Silicon/blob/8220ee0/processors/upd96050/tests.omg) exercise instruction behavior with synthetic vectors. All [seven new replay positions](../../tests/snes/setadsp/README.md) passed alongside the previous 83 catalog checks. The two racing releases reached qualifying and the shogi opponent replied twice. Disabling loop detection preserved the final picture and verification log in the US throttle and shogi runs. No capture from a physical cartridge was used.
+The [board tests](../../consoles/snes/core/chips/setadsp/tests.omg) cover DSP ROM separation, data and status phases, shared RAM mirrors, clock conversion and power cycling. The [Silicon tests](https://github.com/CathedralOS/Silicon/blob/8220ee0/processors/upd96050/tests.omg) exercise instruction behavior with synthetic vectors. All [seven new replay positions](../../tests/snes/setadsp/README.md) passed alongside the previous 83 catalog checks. The two racing releases reached qualifying and the shogi opponent replied twice. Disabling loop detection preserved the final picture and verification log in the US throttle and shogi runs. No capture from a physical cartridge was used.
 
 ## ST018
 
-The [ARM cartridge](../../consoles/snes/core/st018/README.md) passed its startup transactions and reached human versus computer play in Hayazashi Nidan Morita Shougi 2. The [two tapes](../../tests/snes/st018/README.md) follow different pawn advances and include a promotion and recapture. The firmware runs on Silicon's ARM7TDMI in ARM mode. The tests use an independent ARM program for the port round trip, then the actual firmware for replay. This leaves exact ARMv3 instruction timing and the timer signal open.
+The [ARM cartridge](../../consoles/snes/core/chips/st018/README.md) passed its startup transactions and reached human versus computer play in Hayazashi Nidan Morita Shougi 2. The [two tapes](../../tests/snes/st018/README.md) follow different pawn advances and include a promotion and recapture. The firmware runs on Silicon's ARM7TDMI in ARM mode. The tests use an independent ARM program for the port round trip, then the actual firmware for replay. This leaves exact ARMv3 instruction timing and the timer signal open.
 
 ## SPC7110
 
@@ -333,7 +333,7 @@ With 65,536 compressed bytes, the tool emits 8,192 bytes in each of the three mo
 )
 ```
 
-The first run exposed reversed plane order. For example, a two-plane row came out $0C $60 in place of $60 $0C. After correcting the spread of color bits, all 198 comparisons matched (64 random inputs, all zeros and all ones, 1,622,016 output bytes). The [package tests](../../consoles/snes/core/spc7110/tests.omg) pin the all-ones results, including the four-plane split and nonunit row strides.
+The first run exposed reversed plane order. For example, a two-plane row came out $0C $60 in place of $60 $0C. After correcting the spread of color bits, all 198 comparisons matched (64 random inputs, all zeros and all ones, 1,622,016 output bytes). The [package tests](../../consoles/snes/core/chips/spc7110/tests.omg) pin the all-ones results, including the four-plane split and nonunit row strides.
 
 ### SPC7110 cartridge checks
 
@@ -395,7 +395,7 @@ At field 4,660 the original displayed OUT on the field (`87c1f72d9528dd37`). The
 
 ## Dungeon Master
 
-In `a3a5049`, the Japanese 1.0 cartridge gave changing samples through field 320. The US game also showed its title and New Game menu. At field 1,800 on the [entrance tape](../../tests/snes/dsp2/entrance.sgc), the dungeon viewport contained a repeating multicolor pattern (PPM SHA-256 prefix `7303a5f8095fb1cf`). The CPU was reading ordinary ROM where the board should return DSP-2 results. With [DSP-2](../../consoles/snes/core/dsp2/README.md), the same input shows a stone corridor and pointer (`b6a8cbc6783e16f4`). The Japanese catalog row at 320 is unchanged.
+In `a3a5049`, the Japanese 1.0 cartridge gave changing samples through field 320. The US game also showed its title and New Game menu. At field 1,800 on the [entrance tape](../../tests/snes/dsp2/entrance.sgc), the dungeon viewport contained a repeating multicolor pattern (PPM SHA-256 prefix `7303a5f8095fb1cf`). The CPU was reading ordinary ROM where the board should return DSP-2 results. With [DSP-2](../../consoles/snes/core/chips/dsp2/README.md), the same input shows a stone corridor and pointer (`b6a8cbc6783e16f4`). The Japanese catalog row at 320 is unchanged.
 
 The [route tape](../../tests/snes/dsp2/route.sgc) accommodates the different menu timings, waits after one step, then follows the passage and turns to face a wall ring. Movement uses X with the directional controls as described in the [US manual](https://www.retrogames.cz/manualy/SNES/Dungeon_Master_-_Manual_-_SNES.pdf#page=14). All four images passed checkpoint replay at both fields. The first step at 2,700 gave identical pictures across the releases (`adfc9d2657662ae8`), as did the ring at 4,430 (`4e39720d007f73c8`).
 
@@ -430,7 +430,7 @@ A US single pass took 10.15 seconds wall time under concurrent load and reproduc
 
 ## Top Gear 3000
 
-Before [DSP-4](../../consoles/snes/core/dsp4/README.md), the US game waited at $80:8088 for the first of 257 consecutive $FFFF words from $30:8000. In `7e62c0e` it progressed through the intro and championship menus. A targeted catalog rerun changed from status 5 to 0 by field 320. The final picture at 320 is still black during a transition. The intro text is visible at 900, and the title menu at 3,300 without input.
+Before [DSP-4](../../consoles/snes/core/chips/dsp4/README.md), the US game waited at $80:8088 for the first of 257 consecutive $FFFF words from $30:8000. In `7e62c0e` it progressed through the intro and championship menus. A targeted catalog rerun changed from status 5 to 0 by field 320. The final picture at 320 is still black during a transition. The intro text is visible at 900, and the title menu at 3,300 without input.
 
 The [grid tape](../../tests/snes/dsp4/grid.sgc) navigates the menus and stops giving input after field 3,228. The [race tape](../../tests/snes/dsp4/race.sgc) then waits 655 fields and holds X for 1,300 fields. Both US tapes passed checkpoint verification. At field 4,230 a separate single pass matched the verified race picture and DSP-4 digest `9d1703601e3b52a2` in 11.08 seconds wall time on Apple silicon. The desktop smoke run selected the US member and accepted every audio sample through 180 fields with the dummy output driver.
 
@@ -473,7 +473,7 @@ cat build/tg/us.sfc build/tg/capture tests/snes/dsp4/grid.sgc | build/tg/log/ome
 
 ## DSP-3 interface
 
-The [trace runner](../../tests/snes/dsp3/main.omg) drives the [DSP-3 model](../../consoles/snes/core/dsp3/README.md) directly from [Overload’s recorded GX transactions](https://www.crazysmart.net.au/dsp/). Keep the original CRLF line endings. The extracted file has SHA-256 `0503ff5022c04ddb20a004ae0fe1608db3213d1278061d56e23bc8ee2bca4259`.
+The [trace runner](../../tests/snes/dsp3/main.omg) drives the [DSP-3 model](../../consoles/snes/core/chips/dsp3/README.md) directly from [Overload’s recorded GX transactions](https://www.crazysmart.net.au/dsp/). Keep the original CRLF line endings. The extracted file has SHA-256 `0503ff5022c04ddb20a004ae0fe1608db3213d1278061d56e23bc8ee2bca4259`.
 
 ```sh
 mkdir -p build/gx
@@ -489,7 +489,7 @@ All 186 mismatches were among the 9,282 movement weights from command $1E. At re
 
 ### SD Gundam GX
 
-The unmodified Japanese image has SHA-256 `0cfea1ceee12d8276fedaf08f64e9413dccbd71ab83ae404b10276b893d46f6d`. In `adf2d9e` it waited for the memory-test status at $82:EBF5, with black samples through field 1,600. The cartridge data port had been reading ordinary LoROM. The [board selection](../../consoles/snes/core/dsp3/driver.omg) uses the maker byte and image size to distinguish this cartridge from other mode $30 type $05 boards.
+The unmodified Japanese image has SHA-256 `0cfea1ceee12d8276fedaf08f64e9413dccbd71ab83ae404b10276b893d46f6d`. In `adf2d9e` it waited for the memory-test status at $82:EBF5, with black samples through field 1,600. The cartridge data port had been reading ordinary LoROM. The [board selection](../../consoles/snes/core/chips/dsp3/driver.omg) uses the maker byte and image size to distinguish this cartridge from other mode $30 type $05 boards.
 
 ```sh
 7zz x -so "$HOME/Games/SNES/SD Gundam GX.7z" 'SD Gundam GX (J) [!].smc' > build/gx/gx.sfc
@@ -525,7 +525,7 @@ build/engine/omega-program 2900 --verify tests/snes/dsp3/intro.sgc < build/gx/gx
 
 ## Cartridge DSP-1
 
-The [Omega comparison](../../tests/snes/dsp1/main.omg) binds the Snes9x DSP Team's [fixed-point library](https://www.crazysmart.net.au/dsp/files/dsp1.cpp) only in this optional macOS ARM64 executable. The expected SHA-256 of the source is `9aec56f72f1f7834fdba42ed6c2d2220f84b58650be31c29d64b9899c6fbfc13`. See [credits and module notes](../../consoles/snes/core/dsp1/README.md).
+The [Omega comparison](../../tests/snes/dsp1/main.omg) binds the Snes9x DSP Team's [fixed-point library](https://www.crazysmart.net.au/dsp/files/dsp1.cpp) only in this optional macOS ARM64 executable. The expected SHA-256 of the source is `9aec56f72f1f7834fdba42ed6c2d2220f84b58650be31c29d64b9899c6fbfc13`. See [credits and module notes](../../consoles/snes/core/chips/dsp1/README.md).
 
 ```sh
 mkdir -p build/dsp1/compare
@@ -563,7 +563,7 @@ The run exposed four differences. Offsets refer to bytes of the original recordi
 | `$20398` | Alignment at zero shift still multiplies by $7FFF. Bypassing the multiplier gave a scale of 37 in place of 38. |
 | `$9D35E` | A zero projection denominator left the horizontal coordinate at $45A0. Propagating the reciprocal exponent saturated all three outputs to $7FFF. |
 
-The [port tests](../../consoles/snes/core/dsp1/tests.omg) also read both complete coefficient tables through command $1F. Comparing the generated values with the [published tables](https://www.crazysmart.net.au/dsp/dsp1.html) gave zero differences in 2,048 words. A [checkpoint test](../../consoles/snes/lab/tests.omg) restores the DSP between the low and high bytes of a parameter. [Overload's diagnostic](https://www.crazysmart.net.au/dsp/files/dsp1test.zip) displayed DSP1 READY and a zero product for two zero inputs at field 900.
+The [port tests](../../consoles/snes/core/chips/dsp1/tests.omg) also read both complete coefficient tables through command $1F. Comparing the generated values with the [published tables](https://www.crazysmart.net.au/dsp/dsp1.html) gave zero differences in 2,048 words. A [checkpoint test](../../consoles/snes/lab/tests.omg) restores the DSP between the low and high bytes of a parameter. [Overload's diagnostic](https://www.crazysmart.net.au/dsp/files/dsp1test.zip) displayed DSP1 READY and a zero product for two zero inputs at field 900.
 
 ### Super Mario Kart race
 
@@ -835,7 +835,7 @@ build/engine/omega-program 2410 --sufami "$BIOS" build/coast.sgc < "$RANGERS" > 
 
 ## S-DD1
 
-The [board](../../consoles/snes/core/sdd1/README.md) selects the cartridge from its header. Without the mapper both images stayed black through 1,600 fields. The console repeatedly executed code near $00:FE80 and $00:FFAC without polling the controllers. With just the mapper, both started polling, but Street Fighter Alpha 2 displayed stripes at field 240. Adding the data stream produced the scenes below.
+The [board](../../consoles/snes/core/chips/sdd1/README.md) selects the cartridge from its header. Without the mapper both images stayed black through 1,600 fields. The console repeatedly executed code near $00:FE80 and $00:FFAC without polling the controllers. With just the mapper, both started polling, but Street Fighter Alpha 2 displayed stripes at field 240. Adding the data stream produced the scenes below.
 
 ### Decoder comparison
 
@@ -852,7 +852,7 @@ build/ddcompare/omega-program
 
 Each of the 16 header modes ran five streams. Zero, one and patterned bits each produced 4,097 bytes. Two seeded inputs produced 65,535 and 65,536 bytes. All 2,293,792 bytes agreed (`bytes_checked=00230020`). In a separate build, flipping bit zero of reference byte 513 caused status 1 with `offset=0201 expected=01 actual=00 mode=f variant=4`. Both implementations draw on the same reverse engineering. This comparison measures the decoded bytes only.
 
-The [board tests](../../consoles/snes/core/sdd1/tests.omg) also exposed a missing A23 fold. The page-8 alias on a 6 MiB image returned ROM offset zero instead of $123 in both engines before the fix. The [checkpoint test](../../consoles/snes/lab/tests.omg) pauses with an odd planar byte pending, restores the stream and checks the output and elapsed clocks. Physical bus traces remain outstanding.
+The [board tests](../../consoles/snes/core/chips/sdd1/tests.omg) also exposed a missing A23 fold. The page-8 alias on a 6 MiB image returned ROM offset zero instead of $123 in both engines before the fix. The [checkpoint test](../../consoles/snes/lab/tests.omg) pauses with an odd planar byte pending, restores the stream and checks the output and elapsed clocks. Physical bus traces remain outstanding.
 
 ### Input and replay
 
@@ -938,7 +938,7 @@ For each of the nine selected Super FX images, the ordinary 1,990-field run and 
 | Vortex (U) | `41b5561de9e49842` | Title menu | `357b389eb77f110a` | 8.98 |
 | Winter Gold (E) | `aceb9ac7cfd68e67` | Practice menu | `c80eb9efbf821342` | 12.25 |
 
-These captures establish specific milestones. They leave input response, correctness of each layer and timing relative to a physical console open. The [board notes](../../consoles/snes/core/gsu/README.md) describe two separate failures in the prototype and how the shared ROM and RAM model changed.
+These captures establish specific milestones. They leave input response, correctness of each layer and timing relative to a physical console open. The [board notes](../../consoles/snes/core/chips/gsu/README.md) describe two separate failures in the prototype and how the shared ROM and RAM model changed.
 
 
 ## Instruction suites

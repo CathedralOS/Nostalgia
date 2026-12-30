@@ -1,6 +1,6 @@
 # Morita Shougi 2 replay checks
 
-The [ST018 driver](../../../consoles/snes/core/st018/README.md) runs the cartridge’s ARM firmware. Use the Japanese game image with SHA-256 `40cec32f4c1b5a2564b8bb2e825ca1314d2171edb8e934956a74827e14bc9972`. The [hardware research archive](https://www.caitsith2.com/snes/dsp/) identifies the 160 KiB little-endian firmware by SHA-256 `6df209ab5d2524d1839c038be400ae5eb20dafc14a3771a3239cd9e8acd53806`. Neither image is in this repository. Both players accept the raw firmware separately with `--st018` or appended to the game. File length is checked. Verify the digest separately.
+The [ST018 driver](../../../consoles/snes/core/chips/st018/README.md) runs the cartridge’s ARM firmware. Use the Japanese game image with SHA-256 `40cec32f4c1b5a2564b8bb2e825ca1314d2171edb8e934956a74827e14bc9972`. The [hardware research archive](https://www.caitsith2.com/snes/dsp/) identifies the 160 KiB little-endian firmware by SHA-256 `6df209ab5d2524d1839c038be400ae5eb20dafc14a3771a3239cd9e8acd53806`. Neither image is in this repository. Both players accept the raw firmware separately with `--st018` or appended to the game. File length is checked. Verify the digest separately.
 
 ## Two openings
 
@@ -42,6 +42,6 @@ The [original stall](../catalog/SWEEP.md#morita-shougi-2-startup-stall) is the n
 
 ## Timing and scope
 
-The direct interpreter executed every ARM step. Enabling the [wait optimization](../../../consoles/snes/core/st018/waiting.omg) preserved the entire final PPM and headless diagnostic line at the menu, the first center-pawn reply and the exchange recapture. Single passes through the exchange took 25.65 and 5.59 user CPU seconds respectively on macOS ARM64. These runs used an appended image and no checkpoint verification. They establish agreement for these inputs. They leave ARM timing, computer play at other levels and physical console equivalence open.
+The direct interpreter executed every ARM step. Enabling the [wait optimization](../../../consoles/snes/core/chips/st018/waiting.omg) preserved the entire final PPM and headless diagnostic line at the menu, the first center-pawn reply and the exchange recapture. Single passes through the exchange took 25.65 and 5.59 user CPU seconds respectively on macOS ARM64. These runs used an appended image and no checkpoint verification. They establish agreement for these inputs. They leave ARM timing, computer play at other levels and physical console equivalence open.
 
 The desktop smoke run opened the game archive with separate firmware and queued all 180 fields of audio using the dummy device. Separate and appended media matched at field 60. Missing, short, oversized, duplicate and unrelated firmware combinations exited 2 with no headless picture.

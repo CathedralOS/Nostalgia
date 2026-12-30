@@ -6,9 +6,9 @@ Start in [driver.omg](driver.omg). The sound CPU bus in [memory.omg](../smp/memo
 - [voice.omg](voice.omg) fetches source pointers and BRR data, handles key transitions, pitch modulation and noise, then mixes left and right. [brr.omg](brr.omg) reconstructs samples and [gaussian.omg](gaussian.omg) interpolates them.
 - [envelope.omg](envelope.omg) implements the rate counter, ADSR, release and gain.
 - [echo.omg](echo.omg) reads and filters echo RAM, combines the dry and wet paths and writes feedback. The two channels sample the write inhibit signal separately.
-- [tests.omg](tests.omg) exercises individual behaviors. The [reference comparison](../../VERIFICATION.md#s-dsp-comparison) drives the full pipeline.
+- [tests.omg](tests.omg) exercises individual behaviors. The [reference comparison](../../../../docs/snes/VERIFICATION.md#s-dsp-comparison) drives the full pipeline.
 
-The [headless digest](../../lab/audio.omg) and [desktop queue](../../apps/desktop/audio/driver.omg) keep independent read positions outside the chip. The host cannot delay the DSP or disable echo writes by muting playback.
+The [headless digest](../../lab/audio.omg) and [desktop queue](driver.omg) keep independent read positions outside the chip. The host cannot delay the DSP or disable echo writes by muting playback.
 
 ## References
 

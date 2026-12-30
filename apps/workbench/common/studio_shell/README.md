@@ -16,8 +16,8 @@ Shared two-mode (`Console Hero` <-> `Hardware Workbench`) UI shell built directl
 - `panels/`
   - [outliner_rail.omg](panels/outliner_rail.omg) — Collapsible spring-animated right rail with live case-insensitive Outliner search (`Gui/core/text_input`), snapped row list, hardware probe table, and contextual actions.
   - [pickers.omg](panels/pickers.omg) — Anchored frosted-glass **Shell Finish** swatch picker and **Display Profile** picker popovers (`Gui/core/layout::place_overlay`).
+  - [input_hud.omg](panels/input_hud.omg) shows live keyboard and gamepad input. [remap.omg](../../../../host/input/remap.omg) owns the bindings.
 - `modals/`
   - [settings_modal.omg](modals/settings_modal.omg) — Volume/Mute, saves, controls/devices links, shell/display shortcuts, front view, mode switch, and exports.
   - [devices_modal.omg](modals/devices_modal.omg) — Quick Save/Load, Rewind, Link Tabs, Rumble, Boktai Solar, WarioWare Gyro, and local BIOS controls.
-  - [controls_modal.omg](modals/controls_modal.omg) — Keyboard shortcuts and Web Gamepad status.
   - [export_modal.omg](modals/export_modal.omg) — Grouped `.3mf` shell and Gerber `.zip` PCB download actions.

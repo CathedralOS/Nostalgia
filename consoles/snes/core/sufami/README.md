@@ -1,6 +1,6 @@
 # Sufami Turbo
 
-[driver.omg](driver.omg) connects the base ROM, two game ROMs and two independent SRAMs to [the PT-923 decoder](../../physical/sufami.omg). [layout.omg](layout.omg) identifies each image and locates its data. The base supplies the reset and interrupt vectors. The original BIOS checks the sockets, handles its own menu and dispatches into slot A.
+[driver.omg](driver.omg) connects the base ROM, two game ROMs and two independent SRAMs to [the PT-923 decoder](../../hardware/sufami.omg). [layout.omg](layout.omg) identifies each image and locates its data. The base supplies the reset and interrupt vectors. The original BIOS checks the sockets, handles its own menu and dispatches into slot A.
 
 The headless input is the 256 KiB BIOS, then zero to two complete game images in socket order, concatenated without padding. Each component may have its own 512-byte copier prefix. The parser also recognizes the older arrangement with BIOS and game areas spaced 1 MiB apart. A game on its own is incomplete even if it contains plausible console vectors.
 
