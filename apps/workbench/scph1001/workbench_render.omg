@@ -1,0 +1,608 @@
+// Frame Renderer, Telemetry Sync & Studio Snapshot Bridge for the Nostalgia `SCPH-1001` Workbench.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {gui}/ui.omg;
+use {gui_core}/geometry.omg as geo;
+use {gui_software}/painter.omg;
+use {gui_backend_software}/raster.omg as gui_raster;
+use {illumination}/draw.omg;
+use {viewport}/camera.omg;
+use {fabrica_inspector}/chrome.omg;
+use {fabrica_inspector}/pcb_view.omg;
+use {fabrica_inspector}/studio_host.omg as sh;
+use {fabrica_manufacturing}/fab_pack.omg;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/kicad.omg;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use {fabrica_rendering}/mesh_render.omg as mren;
+use {fabrica_rendering}/mesh_scene.omg as ms;
+use {fabrica_rendering}/primitives.omg as prim;
+use {nostalgia_console_ps1_hardware}/board/pu8.omg;
+use {nostalgia_console_ps1_hardware}/drive/ksm440.omg as ksm;
+use {nostalgia_console_ps1_hardware}/ps1_cables_crt.omg as cc;
+use {nostalgia_console_ps1_hardware}/enclosure/ps1_mesh.omg as pmesh;
+use {nostalgia_host_input}/input.omg as host_input;
+use {nostalgia_studio_shell}/types.omg as shell_types;
+use {nostalgia_studio_shell}/studio_shell.omg;
+use {nostalgia_studio_shell}/scenery/night_sky.omg;
+use ps1_emu.omg as pemu;
+use ps1_views.omg as views;
+use studio_adapter.omg as adapter;
+use workbench_types.omg as wt;
+
+machine f64_of(
+    val: f32
+) -> f64 {
+    |floats|::F64::from_f32(val)
+}
+
+public machine lid_deg_f64(
+    wb_state: @|wt|::Session
+) -> f64 {
+    |floats|::F64::from_i32(|views|::clamp_i32(wb_state.lid_mdeg, 0, 82000)) * 0.001
+}
+
+public machine active_net_high_mask(
+    wb_state: @|wt|::Session
+) -> u64 {
+    let base: u64 = match wb_state.power_on {
+        true -> 0x3eu64,
+        false -> 0x00u64
+    };
+    let active_bus: u64 = match wb_state.power_on && wb_state.optical_spin_load {
+        true -> 0x1c0u64,
+        false -> 0x00u64
+    };
+    base | active_bus
+}
+
+public machine step_ksm440_and_power(
+    wb_state: @mutable |wt|::Session,
+    advance_motion: bool8
+) {
+    let lid_open: bool8 = wb_state.lid_mdeg >= 5000;
+    let can_spin: bool8 = wb_state.power_on && wb_state.disc_present && !lid_open && wb_state.optical_spin_load;
+    let target_rpm: u32 = match can_spin {
+        true -> |ksm|::clv_target_rpm_x10(wb_state.sled_radius_um, true),
+        false -> 0u32
+    };
+    match advance_motion {
+        true -> {
+            wb_state.spindle_rpm_x10 = match {
+                wb_state.spindle_rpm_x10 < target_rpm ->
+                    match (target_rpm -% wb_state.spindle_rpm_x10) <= 950u32 {
+                        true -> target_rpm,
+                        false -> wb_state.spindle_rpm_x10 +% 950u32
+                    },
+                wb_state.spindle_rpm_x10 > target_rpm ->
+                    match (wb_state.spindle_rpm_x10 -% target_rpm) <= 750u32 {
+                        true -> target_rpm,
+                        false -> wb_state.spindle_rpm_x10 -% 750u32
+                    },
+                _ -> wb_state.spindle_rpm_x10
+            };
+            wb_state.disc_angle_mdeg = (wb_state.disc_angle_mdeg +% (wb_state.spindle_rpm_x10 *% 10u32)) % 360000u32;
+            match can_spin {
+                true -> {
+                    match wb_state.sled_dir_out {
+                        true -> {
+                            wb_state.sled_radius_um = wb_state.sled_radius_um +% 180u32;
+                            match wb_state.sled_radius_um >= 52000u32 {
+                                true -> {
+                                    wb_state.sled_dir_out = false;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {
+                            wb_state.sled_radius_um = match wb_state.sled_radius_um > 24000u32 {
+                                true -> wb_state.sled_radius_um -% 180u32,
+                                false -> 24000u32
+                            };
+                            match wb_state.sled_radius_um <= 24000u32 {
+                                true -> {
+                                    wb_state.sled_dir_out = true;
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                },
+                false -> {
+                    wb_state.sled_radius_um = match wb_state.sled_radius_um > |ksm|::DISC_INNER_RADIUS_UM +| 1200u32 {
+                        true -> wb_state.sled_radius_um -% 1200u32,
+                        false -> |ksm|::DISC_INNER_RADIUS_UM
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    wb_state.laser_code = match {
+        !wb_state.power_on -> 0u32,
+        lid_open -> 3u32,
+        can_spin -> 2u32,
+        wb_state.disc_present -> 1u32,
+        _ -> 0u32
+    };
+    let spinning_now: bool8 = wb_state.power_on && (wb_state.optical_spin_load || wb_state.spindle_rpm_x10 > 500u32);
+    let gpu_now: bool8 = wb_state.power_on && wb_state.optical_spin_load;
+    match !wb_state.pwr_valid || wb_state.pwr_spin_cached != spinning_now || wb_state.pwr_gpu_cached != gpu_now {
+        true -> {
+            wb_state.pwr = |pu8|::solve_pu8_power_tree(spinning_now, gpu_now);
+            wb_state.pwr_valid = true;
+            wb_state.pwr_spin_cached = spinning_now;
+            wb_state.pwr_gpu_cached = gpu_now;
+        },
+        false -> {}
+    };
+}
+
+public machine sync_scene(
+    wb_state: @mutable |wt|::Session
+) {
+    let lid_d: f64 = lid_deg_f64(wb_state);
+    let disc_d: f64 = |floats|::F64::from_u32(wb_state.disc_angle_mdeg) * 0.001;
+    let sled_cm: f64 = |floats|::F64::from_u32(wb_state.sled_radius_um) * 0.0001;
+    let ef: f64 = f64_of(|sh|::explode_factor_f32(@wb_state.studio));
+    let laser_on: bool8 = wb_state.laser_code == 2u32 || wb_state.laser_code == 1u32;
+
+    |pmesh|::update_ps1_kinematics(@mutable wb_state.mesh_scene, lid_d, disc_d, sled_cm, wb_state.power_on, laser_on, wb_state.disc_present, ef);
+
+    let cut_on: bool8 = wb_state.studio.cut_axis != |sh|::CUT_AXIS_OFF;
+    let cut_plane_cm: f64 = (|floats|::F64::from_i32(|views|::clamp_i32(wb_state.studio.cut_plane_milli, -1000, 1000)) / 1000.0) * 10.5;
+    |ms|::set_cutaway(@mutable wb_state.mesh_scene, cut_on, |prim|::AXIS_Z, cut_plane_cm, true);
+    |ms|::set_xray(@mutable wb_state.mesh_scene, wb_state.studio.xray, 0.30);
+    |ms|::set_selection(@mutable wb_state.mesh_scene, wb_state.studio.selected_part as u32, wb_state.studio.hover_part as u32);
+    |ms|::set_display_profile(@mutable wb_state.mesh_scene, wb_state.display_profile);
+}
+
+public machine sync_gpu_packets(
+    wb_state: @mutable |wt|::Session
+) {
+    let pose: |camera|::Pose = |sh|::studio_camera_pose(@wb_state.studio);
+    let vw: u32 = match wb_state.width > 0u32 {
+        true -> wb_state.width,
+        false -> 1u32
+    };
+    let vh: u32 = match wb_state.height > 0u32 {
+        true -> wb_state.height,
+        false -> 1u32
+    };
+    _ = |pmesh|::pack_ps1_uniforms(@wb_state.mesh_scene, pose, wb_state.width, wb_state.height, 0u32, 0u32, vw, vh, true, @mutable wb_state.mesh_uniforms);
+    _ = |mp|::pack_uniforms_words(@wb_state.mesh_uniforms, @mutable wb_state.gpu_uniforms_words[..]);
+    _ = |mp|::pack_part_matrices_words(@wb_state.mesh_scene.part_mats[..], @mutable wb_state.gpu_parts_words[..]);
+}
+
+public machine refresh_crt_screen(
+    wb_state: @|wt|::Session,
+    mesh_pool: @mutable |pmesh|::MeshPool
+) {
+    match !wb_state.emu.active || !wb_state.power_on || (wb_state.lid_mdeg >= 5000) {
+        true -> {
+            let lid_open: bool8 = wb_state.lid_mdeg >= 5000;
+            |cc|::render_live_ps1_crt_screen(
+                @mutable mesh_pool.screen_bgr555[..],
+                wb_state.power_on,
+                lid_open,
+                wb_state.disc_present,
+                wb_state.spindle_rpm_x10,
+                wb_state.disc_angle_mdeg,
+                wb_state.sled_radius_um
+            );
+        },
+        false -> {}
+    };
+}
+
+public machine make_studio_snapshot(
+    wb_state: @|wt|::Session
+) -> |adapter|::Ps1StudioSnapshot {
+    |adapter|::Ps1StudioSnapshot {
+        viewport_width: wb_state.width,
+        viewport_height: wb_state.height,
+        active_view: wb_state.studio.active_view,
+        active_pcb: wb_state.active_pcb,
+        active_camera_preset: wb_state.studio.active_preset,
+        running: wb_state.running,
+        power_on: wb_state.power_on,
+        cutaway_on: wb_state.studio.cut_axis != |sh|::CUT_AXIS_OFF,
+        exploded_on: wb_state.studio.explode_milli > 0,
+        xray_on: wb_state.studio.xray,
+        explode_milli: wb_state.studio.explode_milli,
+        cut_plane_milli: wb_state.studio.cut_plane_milli,
+        lid_deg: wb_state.lid_mdeg / 1000,
+        display_profile: wb_state.display_profile,
+        selected_part: wb_state.selected_part,
+        gpu_mode: wb_state.gpu_mode,
+        gamepad_connected: wb_state.gamepad_connected,
+        tv_focus: wb_state.tv_focus,
+        disc_present: wb_state.disc_present,
+        optical_spin_load: wb_state.optical_spin_load,
+        spindle_rpm_x10: wb_state.spindle_rpm_x10,
+        laser_code: wb_state.laser_code,
+        total_input_mw: wb_state.pwr.total_input_mw,
+        drc_passed: wb_state.drc_pu8.passed,
+        drc_ctrl_passed: wb_state.drc_ctrl.passed,
+        emu_active: wb_state.emu.active,
+        emu_frames: wb_state.emu.frames,
+        volume_byte: wb_state.emu.volume_byte,
+        muted: wb_state.emu.muted,
+        rumble_active: |pemu|::rumble_active(@wb_state.emu),
+        custom_bios_loaded: wb_state.emu.custom_bios_loaded,
+        render_scale: wb_state.emu.render_scale,
+        pgxp_enabled: wb_state.emu.pgxp_enabled
+    }
+}
+
+machine composite_backdrop_behind_3d(
+    backdrop: @[u8],
+    depth_buf: @[f32],
+    rgba: @mutable [u8],
+    w: u32,
+    h: u32
+)
+    terminates?
+{
+    let total_px: u64 = (w as u64) *| (h as u64);
+    let ok: bool8 = w > 0u32 && h > 0u32 && backdrop.length >= |shell_types|::BACKDROP_BYTES && total_px <= depth_buf.length && total_px *| 4u64 <= rgba.length;
+    match ok {
+        true -> scan_rows(backdrop, depth_buf, rgba, w as u64, h as u64, 0u64),
+        false -> {}
+    };
+
+    machine scan_cols(
+        backdrop: @[u8],
+        depth_buf: @[f32],
+        rgba: @mutable [u8],
+        w: u64,
+        src_row_base: u64,
+        dst_row_px: u64,
+        col: u64
+    )
+        terminates?
+    {
+        let active: bool8 = col < w;
+        match active {
+            true -> {
+                let px_i: u64 = dst_row_px +| col;
+                match px_i < depth_buf.length && depth_buf[px_i] >= 0.9999f32 {
+                    true -> {
+                        let src_x: u64 = (col *| 320u64) / w;
+                        let src_off: u64 = src_row_base +| src_x *| 4u64;
+                        let dst_off: u64 = px_i *| 4u64;
+                        match src_off < 0x10000000u64 && dst_off < 0x10000000u64 {
+                            true -> {
+                                let src_end: u64 = src_off + 4u64;
+                                let dst_end: u64 = dst_off + 4u64;
+                                match src_end <= backdrop.length && dst_end <= rgba.length {
+                                    true -> {
+                                        let source_px: @[u8] = @backdrop[src_off..src_end];
+                                        let dest_px: @mutable [u8] = @mutable rgba[dst_off..dst_end];
+                                        dest_px[0] = source_px[0];
+                                        dest_px[1] = source_px[1];
+                                        dest_px[2] = source_px[2];
+                                        dest_px[3] = 255u8;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> scan_cols(backdrop, depth_buf, rgba, w, src_row_base, dst_row_px, col +| 1u64),
+            false -> {}
+        }
+    }
+
+    machine scan_rows(
+        backdrop: @[u8],
+        depth_buf: @[f32],
+        rgba: @mutable [u8],
+        w: u64,
+        h: u64,
+        row: u64
+    )
+        terminates?
+    {
+        let active: bool8 = row < h;
+        match active {
+            true -> {
+                let src_y: u64 = (row *| 200u64) / h;
+                let src_row_base: u64 = src_y *| 320u64 *| 4u64;
+                let dst_row_px: u64 = row *| w;
+                scan_cols(backdrop, depth_buf, rgba, w, src_row_base, dst_row_px, 0u64);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> scan_rows(backdrop, depth_buf, rgba, w, h, row +| 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine paint_rgba_core(
+    wb_state: @mutable |wt|::Session,
+    pu8_board: @|pcb|::Board,
+    ctrl_board: @|pcb|::Board,
+    mesh_pool: @|pmesh|::MeshPool,
+    depth_buf: @mutable [f32],
+    studio_bufs: @mutable |shell_types|::StudioBuffers,
+    rgba: @mutable [u8]
+) -> u32
+    terminates?
+{
+    let w: u32 = wb_state.width;
+    let h: u32 = wb_state.height;
+    let need: u64 = (w as u64) *| (h as u64) *| 4u64;
+    let ok_buf: bool8 = w > 0u32 && h > 0u32 && need <= rgba.length;
+    let res: u32 = match !ok_buf {
+        true -> 0u32,
+        false -> {
+            match wb_state.ui_dirty || wb_state.studio_ui.list.count == 0u32 {
+                true -> {
+                    let snap: |adapter|::Ps1StudioSnapshot = make_studio_snapshot(@$wb_state);
+                    _ = |adapter|::emit_studio(@mutable wb_state.studio_ui, studio_bufs, @wb_state.parts[..], @snap);
+                    wb_state.ui_dirty = false;
+                },
+                false -> {}
+            };
+
+            let in_3d: bool8 = wb_state.studio.active_view == |wt|::VIEW_3D;
+            match in_3d {
+                true -> {
+                    sync_gpu_packets(wb_state);
+                    match wb_state.gpu_active {
+                        true -> 2u32,
+                        false -> {
+                            let fits_depth: bool8 = ((w as u64) *| (h as u64)) <= depth_buf.length;
+                            match fits_depth {
+                                true -> {
+                                    let pose: |camera|::Pose = |sh|::studio_camera_pose(@wb_state.studio);
+                                    _ = |mren|::render_mesh_rgba_with_pcb(
+                                        @wb_state.mesh_scene,
+                                        @mesh_pool.verts[..],
+                                        @mesh_pool.opaque_idx[..],
+                                        @mesh_pool.xray_idx[..],
+                                        @mesh_pool.trans_idx[..],
+                                        pose,
+                                        @mesh_pool.screen_bgr555[..],
+                                        @mesh_pool.pcb_tex[..],
+                                        |pmesh|::PCB_TEX_W,
+                                        |pmesh|::PCB_TEX_H,
+                                        @mutable rgba[..need],
+                                        depth_buf,
+                                        w,
+                                        h
+                                    );
+                                    match wb_state.studio_ui.backdrop_active {
+                                        true -> composite_backdrop_behind_3d(@studio_bufs.backdrop_rgba[..], @depth_buf[..], @mutable rgba[..need], w, h),
+                                        false -> {}
+                                    };
+                                },
+                                false ->
+                                    match wb_state.studio_ui.backdrop_active {
+                                        true -> |night_sky|::blit_backdrop_rgba(@studio_bufs.backdrop_rgba[..], @mutable rgba[..need], w, h),
+                                        false -> |views|::clear_rgba_frame(@mutable rgba[..need], w, h, false)
+                                    }
+                            };
+                            _ = |gui_raster|::render(
+                                @wb_state.studio_ui.list,
+                                @studio_bufs.words[..],
+                                @wb_state.studio_ui.atlas,
+                                @studio_bufs.atlas_pixels[..],
+                                @mutable rgba[..need],
+                                w,
+                                h
+                            );
+                            3u32
+                        }
+                    }
+                },
+                false -> {
+                    wb_state.mesh_uniforms.magic = 0u32;
+                    wb_state.gpu_uniforms_words[0] = 0u32;
+                    |views|::clear_rgba_frame(@mutable rgba[..need], w, h, false);
+                    let cr: |geo|::Rect = |studio_shell|::content_rect_for_2d(@wb_state.studio_ui, w, h);
+                    let vp2d: |ui|::Rect = |ui|::rect(cr.x, cr.y, cr.w, cr.h);
+                    let flen: u64 = match wb_state.font.length <= wb_state.font.bytes.length {
+                        true -> wb_state.font.length,
+                        false -> wb_state.font.bytes.length
+                    };
+                    let pcb_opts: |pcb_view|::PcbViewOptions = |sh|::studio_pcb_options(@wb_state.studio);
+                    let net_hi: u64 = active_net_high_mask(@$wb_state);
+                    mutable ui_painter: |painter|::Painter = |chrome|::make_painter(
+                        rgba,
+                        @wb_state.font.bytes[..flen],
+                        wb_state.font.face,
+                        @mutable wb_state.scratch
+                    );
+                    let surf: |draw|::Surface = |draw|::surface(w as u64, h as u64, (w as u64) *| 4u64);
+                    match wb_state.studio.active_view == |wt|::VIEW_PCB {
+                        true ->
+                            |views|::paint_active_pcb_view(
+                                @mutable ui_painter,
+                                surf,
+                                vp2d,
+                                pu8_board,
+                                wb_state.drc_pu8,
+                                ctrl_board,
+                                wb_state.drc_ctrl,
+                                wb_state.active_pcb,
+                                net_hi,
+                                pcb_opts
+                            ),
+                        false -> {
+                            _ = |views|::paint_ps1_power_view(@mutable ui_painter, surf, vp2d, wb_state.pwr, wb_state.optical_spin_load);
+                        }
+                    };
+                    match !wb_state.gpu_active {
+                        true -> {
+                            _ = |gui_raster|::render(
+                                @wb_state.studio_ui.list,
+                                @studio_bufs.words[..],
+                                @wb_state.studio_ui.atlas,
+                                @studio_bufs.atlas_pixels[..],
+                                @mutable rgba[..need],
+                                w,
+                                h
+                            );
+                        },
+                        false -> {}
+                    };
+                    3u32
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine export_active_gerber_pack(
+    wb_state: @mutable |wt|::Session,
+    bufs: @mutable |wt|::SessionBuffers
+) -> bool8 {
+    let is_ctrl: bool8 = wb_state.active_pcb == 1u32;
+    let written_bytes: u64 = match is_ctrl {
+        true -> |fab_pack|::write_gerber_zip(@bufs.ctrl_board, @mutable bufs.export_buf[..]),
+        false -> |fab_pack|::write_gerber_zip(@bufs.pu8_board, @mutable bufs.export_buf[..])
+    };
+    let ok: bool8 = written_bytes > 22u64 && written_bytes <= bufs.export_buf.length && bufs.export_buf[0] == 0x50u8 && bufs.export_buf[1] == 0x4bu8;
+    match ok {
+        true -> {
+            wb_state.export_len = written_bytes;
+            let nm: @[u8] = match is_ctrl {
+                true -> "scph1010_ctrl_gerbers.zip",
+                false -> "pu8_gerbers.zip"
+            };
+            _ = |slice|::copy_range::<u8>(nm, @mutable wb_state.export_name[..], 0u64, 0u64, nm.length);
+            wb_state.export_name_len = nm.length;
+        },
+        false -> {
+            wb_state.export_len = 0u64;
+            wb_state.export_name_len = 0u64;
+        }
+    };
+    ok
+}
+
+public machine export_active_kicad_pcb(
+    wb_state: @mutable |wt|::Session,
+    bufs: @mutable |wt|::SessionBuffers
+) -> bool8 {
+    let is_ctrl: bool8 = wb_state.active_pcb == 1u32;
+    let written_bytes: u64 = match is_ctrl {
+        true -> |kicad|::emit_kicad_pcb(@bufs.ctrl_board, @mutable bufs.export_buf[..]),
+        false -> |kicad|::emit_kicad_pcb(@bufs.pu8_board, @mutable bufs.export_buf[..])
+    };
+    let ok: bool8 = written_bytes > 32u64 && written_bytes <= bufs.export_buf.length;
+    match ok {
+        true -> {
+            wb_state.export_len = written_bytes;
+            let nm: @[u8] = match is_ctrl {
+                true -> "scph1010_ctrl.kicad_pcb",
+                false -> "pu8_mainboard.kicad_pcb"
+            };
+            _ = |slice|::copy_range::<u8>(nm, @mutable wb_state.export_name[..], 0u64, 0u64, nm.length);
+            wb_state.export_name_len = nm.length;
+        },
+        false -> {
+            wb_state.export_len = 0u64;
+            wb_state.export_name_len = 0u64;
+        }
+    };
+    ok
+}
+
+public machine pick_3d_part(
+    wb_state: @|wt|::Session,
+    bufs: @|wt|::SessionBuffers,
+    vp_x: f64,
+    vp_y: f64
+) -> u32 {
+    let vw: u32 = match wb_state.width > 0u32 {
+        true -> wb_state.width,
+        false -> 1u32
+    };
+    let vh: u32 = match wb_state.height > 0u32 {
+        true -> wb_state.height,
+        false -> 1u32
+    };
+    let pose: |camera|::Pose = |sh|::studio_camera_pose(@wb_state.studio);
+    |mren|::pick_mesh(
+        @wb_state.mesh_scene,
+        @bufs.mesh_pool.verts[..],
+        @bufs.mesh_pool.opaque_idx[..],
+        @bufs.mesh_pool.xray_idx[..],
+        @bufs.mesh_pool.trans_idx[..],
+        pose,
+        vp_x,
+        vp_y,
+        vw,
+        vh
+    )
+}
+
+public machine clamp_i32_to_i8(
+    value: i32
+) -> i8 {
+    let clamped: i32 = match {
+        value < -128 -> -128,
+        value > 127 -> 127,
+        _ -> value
+    };
+    clamped as i8
+}
+
+public machine clamp_u32_to_u8(
+    value: u32
+) -> u8 {
+    let clamped: u32 = match value > 255u32 {
+        true -> 255u32,
+        false -> value
+    };
+    clamped as u8
+}
+
+public machine sync_emu_pad(
+    wb_state: @mutable |wt|::Session
+) {
+    let pad: |host_input|::PadState = |studio_shell|::evaluate_pad(@wb_state.studio_ui);
+    |pemu|::apply_pad_state(@mutable wb_state.emu, @pad);
+    let lx_i: i32 = (wb_state.studio_ui.live_input.stick_lx as i32) +% 128;
+    let ly_i: i32 = (wb_state.studio_ui.live_input.stick_ly as i32) +% 128;
+    let rx_i: i32 = (wb_state.studio_ui.live_input.stick_rx as i32) +% 128;
+    let ry_i: i32 = (wb_state.studio_ui.live_input.stick_ry as i32) +% 128;
+    wb_state.emu.pad1_lx = clamp_u32_to_u8(
+        match lx_i < 0 {
+            true -> 0u32,
+            false -> lx_i as u32
+        }
+    );
+    wb_state.emu.pad1_ly = clamp_u32_to_u8(
+        match ly_i < 0 {
+            true -> 0u32,
+            false -> ly_i as u32
+        }
+    );
+    wb_state.emu.pad1_rx = clamp_u32_to_u8(
+        match rx_i < 0 {
+            true -> 0u32,
+            false -> rx_i as u32
+        }
+    );
+    wb_state.emu.pad1_ry = clamp_u32_to_u8(
+        match ry_i < 0 {
+            true -> 0u32,
+            false -> ry_i as u32
+        }
+    );
+    wb_state.emu.pad1_analog = wb_state.gamepad_connected;
+}
