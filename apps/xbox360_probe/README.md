@@ -80,6 +80,24 @@ RAM outside the image and all registers start at zero. There is no stack
 setup or guest access to host services. The instruction budget is 100,000.
 The report prints the stopping thread's decimal PC, instruction word, access address and the primary thread's r3.
 
+## Run Overlook
+
+[Overlook](../../tools/xbox360/launch/overlook.py) builds a small test ISO
+containing a plaintext XEX and a separate scene file. Use a new output path.
+
+```powershell
+python -B -m tools.xbox360.launch.overlook build/xbox360/Overlook.iso
+./build/xbox360/omega-program.exe --replay 1 build/xbox360/Overlook.iso build/xbox360/Overlook.ppm
+```
+
+The [guest](../../tools/xbox360/launch/disc.py) verifies its title ID via
+XAM, allocates pages, creates a suspended worker and resumes it. The
+worker opens `game:\Scenes\lights.bin`, reads a marker and the vertex list,
+checks EOF, closes the handle and checks that another read fails. The
+parent waits, translates the returned buffer to a physical GPU address
+and submits the triangle list. Replay runs that sequence twice from
+the same checkpoint. The ISO contains no pre-rendered image.
+
 ## Frame capture
 
 Build and run [Apogee](../../tools/xbox360/apogee/README.md) for an orbital
