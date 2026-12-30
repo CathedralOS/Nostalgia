@@ -27,6 +27,11 @@ until the two prefetch tiles. A 64-line occupancy mask bounds empty
 rows inside an immutable interval. Plain RAM and ROM cycles can defer
 video across visible lines and batch audio until an IRQ or DMC fetch
 could change the bus. A device access drains both clocks first.
+After the access, a new interval can start during sprite fetch or
+prefetch if a full CPU cycle fits before the mapper deadline. Low-table
+backgrounds contribute no rising A12 edges. The [APU](audio/apu.omg)
+clocks the noise register separately between other channel events and
+preserves the mixer phase at each shift.
 Settled vertical blank can defer dots
 within one line while the interrupt pipeline runs on every CPU cycle.
 The caller owns the native library. Interactive stepping and ordinary

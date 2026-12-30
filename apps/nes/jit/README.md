@@ -125,6 +125,62 @@ compiler from the 05825ff962779 build. US images with
 ROM loader, input and reporting with lifting disabled. The host was
 under variable CPU contention throughout.
 
+### Current scheduling results
+
+The [scheduling samples](scheduling-benchmark.csv) include a fresh
+baseline and the final run on the same machine. Each full run starts
+with empty caches. After auditing each tier against the reference,
+the verifier checks the endpoint and both Tier 2 cache hits on every
+timed launch. The final run used `--pairs 4` for eight samples per
+tier and image, alternating 012210 and 210012. Rates divide 500 by
+mean measured seconds after warmup. All 16 timed Tier 2 launches
+restored the profile and compiled library.
+
+| Image | Burst fps | Tier 1 fps | Tier 2 fps | Tier 2 / burst | Tier 2 / Tier 1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Contra | 325.8 | 1315.5 | 1178.5 | 3.62x | 0.90x |
+| Super Mario Bros. 3 | 303.7 | 868.7 | 902.5 | 2.97x | 1.04x |
+
+The geometric mean was 3.28x burst. Mario narrowly missed 3x on
+wall time. Tier 2 ranged from 0.39 to 0.77 seconds for Mario and
+0.29 to 0.59 seconds for Contra. Contra was faster on Tier 1 by
+wall time. Use the cycle estimates below alongside those timings.
+Including process launch, preparation and warmup, warm Tier 2
+averaged 3.32x burst for Contra and 2.81x for Mario.
+
+| Image | Burst Mcycles | Tier 1 Mcycles | Tier 2 Mcycles | Burst / Tier 2 cycles | Compiled links per sample |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Contra | 3348 | 933 | 887 | 3.77x | 0 |
+| Super Mario Bros. 3 | 3600 | 1172 | 1099 | 3.28x | 1494 |
+
+The geometric mean for work per CPU cycle was 3.52x burst. Both tiers
+benefit from scheduling. The native pack saved about 5% of Tier 1
+cycles on Contra and 6% on Mario. Contra had no compatible direct
+successors in the selected pack. Both images also passed separate
+980-field rendered comparisons.
+
+In the CSV, `round=full` identifies full verifier runs. The initial
+`start4` used one pair, `low4` used two and `sched4` used four. Other
+rounds compare two Tier 2 builds in forward and reverse order using
+the same warm cache. Compare within each round given the changing
+host load. The small paired runs measure direction only.
+
+| Round | Change from paired control | Contra Mcycles before / after | Mario Mcycles before / after |
+| --- | --- | ---: | ---: |
+| event4 | Consume the first excluded APU clock immediately | 941 / 892 | 1292 / 1269 |
+| tail4 | Allow CPU bursts to resume during late fetches | 934 / 900 | 1226 / 1136 |
+| collect4 | Experimental sprite evaluator, omitted from subsequent builds | 935 / 947 | 1269 / 1219 |
+| prefetch4 | Group complete background prefetch tiles | 944 / 935 | 1194 / 1182 |
+| low4 | Bound MMC3 edges using the background table | 957 / 930 | 1228 / 1180 |
+| voices4 | Advance noise separately between APU events | 958 / 887 | 1179 / 1109 |
+
+The final `sched4` build retains the normal mixer check on every
+active noise clock, even when the register output bit stays the same.
+The remaining CPU, PPU and APU changes apply to the NES board.
+The Silicon profile format, link guards and host pack ABI are unchanged.
+
+### Earlier profile and chaining results
+
 [Raw samples](chain-benchmark.csv) include four final timings per tier
 in orders 012210 and 210012. Each audit populated an empty cache.
 All eight timed Tier 2 launches hit both caches. Rates divide 500 by

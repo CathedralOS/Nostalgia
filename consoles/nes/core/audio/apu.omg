@@ -183,6 +183,20 @@ machine quarter(
     |channel|::clock_channel(@mutable a.channels[3u64], 3u64, half);
 }
 
+machine clock_noise(a: @mutable |board|::Audio) {
+    let reg: u64 = a.channels[3u64].period;
+    let tap: u64 = match (reg & 128u64) != 0u64 {
+        true -> 6u64,
+        false -> 1u64
+    };
+    a.noise = (a.noise >>% 1u64) | (((a.noise ^ (a.noise >>% tap)) & 1u64) <<% 14u64);
+    let interval: u64 = match a.pal {
+        true -> PAL_NOISE[reg & 15u64],
+        false -> NOISE[reg & 15u64]
+    };
+    a.channels[3u64].timer = interval -% 1u64;
+}
+
 machine clock_audio(
     a: @mutable |board|::Audio
 )
@@ -241,17 +255,7 @@ machine clock_audio(
     match a.channels[3u64].timer == 0u64 {
         true -> {
             a.changed = a.changed || a.channels[3u64].length != 0u64;
-            let reg: u64 = a.channels[3u64].period;
-            let tap: u64 = match (reg & 128u64) != 0u64 {
-                true -> 6u64,
-                false -> 1u64
-            };
-            a.noise = (a.noise >>% 1u64) | (((a.noise ^ (a.noise >>% tap)) & 1u64) <<% 14u64);
-            let interval: u64 = match a.pal {
-                true -> PAL_NOISE[reg & 15u64],
-                false -> NOISE[reg & 15u64]
-            };
-            a.channels[3u64].timer = interval -% 1u64;
+            clock_noise(a)
         },
         false -> {
             a.channels[3u64].timer = a.channels[3u64].timer -% 1u64;
@@ -357,14 +361,13 @@ public machine refill(
     };
 }
 
-// Lifted CPU loops have no intervening register access. Run down the
-// NTSC timers together only until the next audible or sequencer edge.
-// The normal clock handles every edge, including a simultaneous sample.
+// Between CPU register accesses, stop before any clock that needs
+// the full APU. The noise timer runs separately inside this window.
 machine minimum(first: u64, second: u64) -> u64 {
     transition first < second { true -> first, false -> second }
 }
 
-machine quiet(audio: @|board|::Audio, left: u64) -> u64 {
+machine noise_window(audio: @|board|::Audio, left: u64) -> u64 {
     let frame: u64 = audio.frame;
     let event: u64 = match {
         frame < 7457u64 -> 7457u64,
@@ -377,8 +380,7 @@ machine quiet(audio: @|board|::Audio, left: u64) -> u64 {
     let triangle: @|board|::Channel = @audio.channels[2];
     let idle: bool8 = triangle.period == 0u64 && triangle.timer == 0u64 && (triangle.length == 0u64 || triangle.linear == 0u64);
     let pulses: u64 = minimum(audio.channels[0].timer, audio.channels[1].timer);
-    let channels: u64 = minimum(pulses, audio.channels[3].timer);
-    let timers: u64 = match idle { true -> channels, false -> minimum(channels, triangle.timer) };
+    let timers: u64 = match idle { true -> pulses, false -> minimum(pulses, triangle.timer) };
     let until_sample: u64 = (1789772u64 -| audio.phase) / 48000u64;
     let until_frame: u64 = (event -| frame) -| 1u64;
     let span: u64 = minimum(minimum(left, audio.delay), minimum(timers, until_sample));
@@ -389,32 +391,55 @@ machine quiet(audio: @|board|::Audio, left: u64) -> u64 {
     }
 }
 
+// Only the noise generator can change the DAC before the next
+// sample, frame event, DMC bit or tonal edge. Advance its register
+// even when muted. Mix a transition at the start of its CPU cycle.
+machine noise_span(audio: @mutable |board|::Audio, left: u64)
+    terminates by left {
+    let timer: u64 = audio.channels[3].timer;
+    match timer < left {
+        true -> {
+            audio.phase = audio.phase +% timer *% 48000u64;
+            clock_noise(audio);
+            |mixer|::noise_edge(audio)
+        },
+        false -> {
+            audio.channels[3].timer = timer -% left;
+            audio.phase = audio.phase +% left *% 48000u64;
+        }
+    };
+    transition timer < left {
+        true -> noise_span(audio, left - timer - 1u64),
+        false -> {}
+    }
+}
+
 public machine span_base(board: @mutable |board|::Board, left: u64)
     terminates by left
     reaches none {
-    match left > 0u64 {
-        false -> {},
-        true -> {
-            let span: u64 = quiet(@board.s.sound, left);
-            match span > 0u64 && span <= left && !board.s.p.pal {
-                true -> {
-                    let audio: @mutable |board|::Audio = @mutable board.s.sound;
-                    audio.channels[0].timer = audio.channels[0].timer -% span;
-                    audio.channels[1].timer = audio.channels[1].timer -% span;
-                    audio.channels[2].timer = audio.channels[2].timer -| span;
-                    audio.channels[3].timer = audio.channels[3].timer -% span;
-                    audio.delay = audio.delay -% span;
-                    audio.frame = audio.frame +% span;
-                    audio.phase = audio.phase +% span *% 48000u64;
-                    span_base(board, left - span)
-                },
-                false -> {
-                    tick_base(board);
-                    span_base(board, left - 1u64)
-                }
-            }
-        }
+    let span: u64 = match left > 0u64 && !board.s.p.pal {
+        true -> noise_window(@board.s.sound, left),
+        false -> 0u64
     };
+    match span > 0u64 && span <= left {
+        true -> {
+            let audio: @mutable |board|::Audio = @mutable board.s.sound;
+            audio.channels[0].timer = audio.channels[0].timer -% span;
+            audio.channels[1].timer = audio.channels[1].timer -% span;
+            audio.channels[2].timer = audio.channels[2].timer -| span;
+            audio.delay = audio.delay -% span;
+            audio.frame = audio.frame +% span;
+            noise_span(audio, span)
+        },
+        false -> {}
+    };
+    // If clocks remain, the first excluded cycle is an event. Handle
+    // it before recomputing all deadlines.
+    match span < left { true -> tick_base(board), false -> {} };
+    transition span < left {
+        true -> span_base(board, left - span - 1u64),
+        false -> {}
+    }
 }
 
 public machine tick_base(
