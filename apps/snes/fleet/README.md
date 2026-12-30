@@ -1,5 +1,7 @@
 # Multi-console execution
 
+For TAS search, use the [branch benchmark](../search/README.md). It warms one scene and evaluates different controller inputs on worker-local consoles. The fleet's `--scene` mode repeats the original movie with a barrier after every field.
+
 Run from the repository root with the SDK and processor packages described in the [build instructions](../../../docs/snes/README.md#play).
 
 ```sh

@@ -1,0 +1,446 @@
+// One invocation owns all pages through shutdown. See README.md for the
+// benchmark modes and search kernels in search.omg.
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/concurrency/wait_wake.omg as wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/console/console.omg;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use {nostalgia_host_threading}/threading.omg;
+use {nostalgia_host_threading}/worker_pool.omg;
+use {nostalgia_host_threading}/branch_queue.omg as queue;
+use {omega}/language/core/process/program_launch.omg as launch;
+use {nostalgia_snes_boards}/library.omg as media;
+use {nostalgia_snes_boards}/branch.omg;
+use {nostalgia_snes_boards}/movies.omg;
+use {nostalgia_snes_boards}/instance.omg;
+use {nostalgia_snes_host}/options.omg as opt;
+use {nostalgia_snes_lab}/rollback.omg;
+use {nostalgia_snes_core}/cartridge/multicart/driver.omg as multi;
+use search.omg;
+use tier2.omg;
+use {nostalgia_snes_core}/bus/tier1.omg as lifted_bus;
+use {omega}/language/core/authority/native_execution_authority.omg as native_images;
+use {nostalgia_host_tier2}/small_pack.omg as pack_host;
+use {silicon_wdc65816}/tier2/emitter.omg;
+use {silicon_wdc65816}/tier1/lifter.omg;
+use {silicon_wdc65816}/tier2/profile.omg;
+
+data Storage {
+    image: [|media|::Game; 1];
+    tape: [u8; 1048576];
+    root: |search|::Root;
+    results: [|search|::Result; 4096];
+    reference: [|search|::Result; 4096];
+}
+
+data Options [copy] {
+    count: u64;
+    frames: u64;
+    threads: u64;
+    warm: u64;
+    address: u64;
+    rounds: u64;
+    tier2: bool8;
+    tier1: bool8;
+    full: bool8;
+    verify: bool8;
+}
+
+machine populate<'rom>(
+    base: u64,
+    images: @'rom [|media|::Game],
+    tape: @'rom [u8],
+    count: u64,
+    index: u64
+)
+    terminates?
+    reaches |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite {
+    transition index < count && images.length > 0u64 {
+        true -> {
+            let size: u64 = images[0].size;
+            let ptr: u64 = base +% index *% size_of::<|instance|::Scratch<'rom>>();
+            match size <= 8392704u64 {
+                true -> |instance|::place_scratch(ptr, @images[0].bytes[0..size], tape),
+                false -> |instance|::place_scratch(ptr, "", tape)
+            };
+            populate(base, images, tape, count, index + 1u64)
+        },
+        false -> {}
+    }
+}
+
+machine seed<'rom>(
+    slots: @mutable [|instance|::Scratch<'rom>],
+    root: @|search|::Root,
+    index: u64
+) -> bool8
+    terminates? {
+    transition {
+        index >= slots.length -> true,
+        !slots[index].slot.ready || slots[index].slot.image_id != root.mark.image -> false,
+        _ -> {
+            |branch|::load(@root.mark, @mutable slots[index].slot);
+            seed(slots, root, index + 1u64)
+        }
+    }
+}
+
+// Reuse only the immutable checkpoint and compiled image. Recreate the
+// team, seed every worker, and clear decoded blocks before each timed run.
+machine clear_caches<'rom>(
+    slots: @mutable [|instance|::Scratch<'rom>],
+    index: u64
+)
+    terminates by slots.length -| index
+    reaches none {
+    transition index < slots.length {
+        false -> {},
+        true -> {
+            |lifter|::flush(@mutable slots[index].cache);
+            clear_caches(slots, index + 1u64)
+        }
+    }
+}
+
+machine series<'rom>(
+    slots: @mutable [|instance|::Scratch<'rom>],
+    root: @mutable |search|::Root,
+    results: @mutable [|search|::Result],
+    reference: @mutable [|search|::Result],
+    count: u64,
+    trial: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost + |process|::StandardOutput {
+    transition trial < count {
+        false -> 0i32,
+        true -> {
+            let image: u64 = root.image;
+            let slots_used: u64 = root.table.slots;
+            let compilation: u64 = root.compile_ticks;
+            let phase: u64 = trial % 8u64;
+            let mode: u64 = match phase < 4u64 {
+                true -> phase,
+                false -> 7u64 -| phase
+            };
+            clear_caches(slots, 0u64);
+            root.tier1 = mode != 0u64;
+            root.table.single_block = mode == 2u64;
+            match mode < 2u64 {
+                true -> {
+                    root.image = 0u64;
+                    root.table.slots = 0u64;
+                    root.compile_ticks = 0u64;
+                },
+                false -> {}
+            };
+            let status: i32 = blocks? run(slots, root, results, reference);
+            root.image = image;
+            root.table.slots = slots_used;
+            root.compile_ticks = compilation;
+            transition status != 0i32 {
+                true -> status,
+                false -> blocks? series(slots, root, results, reference, count, trial + 1u64)
+            }
+        }
+    }
+}
+
+machine run<'rom>(
+    slots: @mutable [|instance|::Scratch<'rom>],
+    root: @mutable |search|::Root,
+    results: @mutable [|search|::Result],
+    reference: @mutable [|search|::Result]
+) -> i32
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost + |process|::StandardOutput {
+    mutable pool: |pool_state|::WorkerPoolState;
+    |worker_pool|::initialize(@mutable pool);
+    // A serial epoch before launching any threads checks all candidates with
+    // the complete fleet checkpoint on the same image.
+    let checked: bool8 = match root.verify {
+        true -> {
+            root.full = true;
+            let ok: bool8 = blocks? |queue|::dispatch::<|search|::Root, |instance|::Scratch<'rom>, |search|::Result>(@pool, 0u64, @$root, slots, reference);
+            root.full = false;
+            ok
+        },
+        false -> true
+    };
+    let prepared: bool8 = seed(slots, @$root, 0u64);
+    transition !prepared || !checked || slots.length == 0u64 {
+        true -> 3i32,
+        false -> {
+            // Start a fresh pool so newly started listeners see epoch zero.
+            mutable team: |pool_state|::WorkerPoolState;
+            |worker_pool|::initialize(@mutable team);
+            let handles: |pool_state|::WorkerPoolHandles = blocks? |threading|::start_workers(@team, slots.length - 1u64);
+            let workers: u64 = handles.worker_count;
+            // A separate epoch isolates dispatch, rewind and reading the score.
+            // Worker callbacks never need host clock access.
+            root.probe = true;
+            let before: u64 = |clock|::TimeHost::monotonic_ticks();
+            let probed: bool8 = blocks? |queue|::dispatch::<|search|::Root, |instance|::Scratch<'rom>, |search|::Result>(@team, workers, @$root, slots, results);
+            let probe_ticks: u64 = |clock|::TimeHost::monotonic_ticks() -| before;
+            root.probe = false;
+            let start: u64 = |clock|::TimeHost::monotonic_ticks();
+            let ok: bool8 = blocks? |queue|::dispatch::<|search|::Root, |instance|::Scratch<'rom>, |search|::Result>(@team, workers, @$root, slots, results);
+            mutable summary: |search|::Summary = |search|::Summary { digest: 14695981039346656037u64, .. };
+            |search|::summarize(@$results, @$reference, 0u64, @mutable summary);
+            let ticks: u64 = |clock|::TimeHost::monotonic_ticks() -| start;
+            blocks? |worker_pool|::shutdown_and_join(@team, move handles);
+            let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+            |media|::metric("threads=", workers +% 1u64);
+            |media|::metric(" warmup=", root.mark.point.cursor.frames);
+            |media|::metric(" wram_offset=", root.address);
+            |media|::metric(
+                " compact=",
+                match !root.full && |rollback|::compact(@slots[0].slot.board) {
+                    true -> 1u64,
+                    false -> 0u64
+                }
+            );
+            |media|::metric(" completed=", summary.completed);
+            |media|::metric(" fields_each=", root.frames);
+            |media|::metric(" best_ticket=", summary.best);
+            |media|::metric(" buttons=", |search|::buttons(summary.best));
+            |media|::metric(" score=", summary.score);
+            |media|::metric(" lowest=", summary.lowest);
+            |media|::metric(" verified=", reference.length);
+            |media|::metric(" digest=", summary.digest);
+            |media|::metric(" tier2_slots=", root.table.slots);
+            |media|::metric(" tier2_ops=", summary.native_ops);
+            |media|::metric(" tier2_calls=", summary.native_calls);
+            |media|::metric(" tier2_links=", summary.native_links);
+            |media|::metric(" compile_ticks=", root.compile_ticks);
+            |media|::metric(" tier1_ops=", summary.lifted);
+            |media|::metric(" tier1_misses=", summary.misses);
+            |media|::metric(" mismatches=", summary.mismatches);
+            |media|::metric(" probe_ticks=", probe_ticks);
+            |media|::metric(" ticks=", ticks);
+            |media|::metric(" hz=", rate);
+            match ticks > 0u64 {
+                true -> {
+                    |media|::metric(" candidates_per_second=", summary.completed *| rate / ticks);
+                    |media|::metric(" fields_per_second=", summary.completed *| root.frames *| rate / ticks);
+                },
+                false -> {}
+            };
+            |console|::Console::write_line("");
+            match probed && ok && workers +% 1u64 == slots.length && summary.completed == results.length && summary.mismatches == 0u64 {
+                true -> 0i32,
+                false -> 3i32
+            }
+        }
+    }
+}
+
+machine warm<'rom>(
+    slots: @mutable [|instance|::Scratch<'rom>],
+    root: @mutable |search|::Root,
+    results: @mutable [|search|::Result],
+    reference: @mutable [|search|::Result],
+    options: Options
+) -> i32
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost + |process|::StandardOutput + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |process|::ProcessArguments {
+    match slots.length > 0u64 && slots[0].slot.ready {
+        true -> {
+            |instance|::advance(@mutable slots[0].slot, options.warm);
+            match !slots[0].slot.failed && !|multi|::missing(@slots[0].slot.board) && slots[0].slot.cursor.frames == options.warm {
+                true -> {
+                    |branch|::save(@mutable root.mark, @slots[0].slot);
+                    root.frames = options.frames;
+                    root.address = options.address;
+                    root.tier1 = options.tier1 || options.verify || options.tier2;
+                    root.full = options.full;
+                    root.verify = options.verify;
+                    let ready: bool8 = !options.tier2 || blocks? prepare_pack(@mutable slots[0], root);
+                    match ready {
+                        false -> 5i32,
+                        true -> {
+                            let result: i32 = match options.rounds > 0u64 {
+                                true -> blocks? series(slots, root, results, reference, options.rounds *% 4u64, 0u64),
+                                false -> blocks? run(slots, root, results, reference)
+                            };
+                            match blocks? |pack_host|::close(root.image) {
+                                true -> result,
+                                false -> 5i32
+                            }
+                        }
+                    }
+                },
+                false -> 3i32
+            }
+        },
+        false -> 3i32
+    }
+}
+
+machine evaluate<'rom>(
+    images: @'rom [|media|::Game],
+    tape: @'rom [u8],
+    root: @mutable |search|::Root,
+    results: @mutable [|search|::Result],
+    reference: @mutable [|search|::Result],
+    options: Options
+) -> i32
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost + |process|::StandardOutput + |vm|::OsPageMemory + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |process|::ProcessArguments {
+    let stride: u64 = size_of::<|instance|::Scratch<'rom>>();
+    let bytes: u64 = options.threads *| stride;
+    match |pages|::allocate_bytes(bytes) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> 4i32,
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            let base: u64 = storage.base as u64;
+            let alignment: u64 = align_of::<|instance|::Scratch<'rom>>();
+            let status: i32 = match alignment > 0u64 && base % alignment == 0u64 && storage.count >= bytes && options.threads > 0u64 {
+                true -> {
+                    populate(base, images, tape, options.threads, 0u64);
+                    let slots: @mutable [|instance|::Scratch<'rom>] = |unsafe|::borrow_slice_mut_at::<|instance|::Scratch<'rom>>(base, options.threads);
+                    blocks? warm(slots, root, results, reference, options)
+                },
+                false -> 4i32
+            };
+            |pages|::release_plain::<u8>(move storage);
+            status
+        }
+    }
+}
+
+machine prepare(
+    data: @mutable Storage,
+    options: Options
+) -> i32
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost + |process|::StandardOutput + |fs|::FilesystemContentRead + |vm|::OsPageMemory + |process|::ProcessArguments + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::FilesystemMetadataQuery + |process|::StandardError + |process|::StandardInput + |launch|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution {
+    mutable spans: [|movies|::Span; 1];
+    let loaded: bool8 = blocks? |movies|::load(@mutable data.tape[..], @mutable spans[..], 7u64, 0u64, 0u64);
+    let length: u64 = spans[0].end;
+    let count: u64 = options.count;
+    let comparisons: u64 = match options.verify {
+        true -> count,
+        false -> 0u64
+    };
+    transition loaded && length <= 1048576u64 && count <= 4096u64 && comparisons <= 4096u64 {
+        true -> {
+            blocks? |media|::load(@mutable data.image[..], 8u64, 0u64);
+            blocks? evaluate(
+                @data.image[..],
+                @data.tape[..length],
+                @mutable data.root,
+                @mutable data.results[..count],
+                @mutable data.reference[..comparisons],
+                options
+            )
+        },
+        false -> 2i32
+    }
+}
+
+machine allocate(
+    options: Options
+) -> i32
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost + |process|::StandardOutput + |fs|::FilesystemContentRead + |vm|::OsPageMemory + |process|::ProcessArguments + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::FilesystemMetadataQuery + |process|::StandardError + |process|::StandardInput + |launch|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution {
+    match |pages|::allocate_zeroed::<Storage>(1u64) {
+        |pages|::ZeroedAllocation::<Storage>::Failed -> 4i32,
+        |pages|::ZeroedAllocation::<Storage>::Ready { storage } -> {
+            mutable memory: |pages|::PageBuffer<Storage> = move storage;
+            let area: @mutable [Storage] = |pages|::as_mut_slice::<Storage>(@mutable memory);
+            let status: i32 = match area.length > 0u64 {
+                true -> blocks? prepare(@mutable area[0], options),
+                false -> 4i32
+            };
+            |pages|::release_plain::<Storage>(move memory);
+            status
+        }
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |clock|::TimeHost + |process|::StandardOutput + |fs|::FilesystemContentRead + |vm|::OsPageMemory + |process|::ProcessArguments + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::FilesystemMetadataQuery + |process|::StandardError + |process|::StandardInput + |launch|::ProgramLaunch + |exit|::ProcessExit + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution {
+    let mode: |opt|::Path = |media|::argument(1u64);
+    let compare: bool8 = |opt|::equal(|opt|::view(@mode), "compare2", 0u64);
+    let options: Options = Options {
+        rounds: match compare {
+            true -> |media|::number(11u64),
+            false -> 0u64
+        },
+        count: |media|::number(2u64),
+        frames: |media|::number(3u64),
+        threads: |media|::number(4u64),
+        warm: |media|::number(5u64),
+        address: |media|::number(6u64),
+        tier2: compare || |opt|::equal(|opt|::view(@mode), "tier2", 0u64) || |opt|::equal(|opt|::view(@mode), "verify2", 0u64),
+        tier1: |opt|::equal(|opt|::view(@mode), "tier1", 0u64),
+        full: |opt|::equal(|opt|::view(@mode), "full", 0u64),
+        verify: |opt|::equal(|opt|::view(@mode), "verify", 0u64) || |opt|::equal(|opt|::view(@mode), "verify2", 0u64)
+    };
+    let warmup: |opt|::Path = |media|::argument(5u64);
+    let offset: |opt|::Path = |media|::argument(6u64);
+    let code: i32 = match warmup.n > 0u64 && offset.n > 0u64 && (options.full || options.tier2 || options.tier1 || options.verify || |opt|::equal(
+            |opt|::view(@mode),
+            "compact",
+            0u64
+        )) && options.threads > 0u64 && options.threads <= 64u64 && options.count > 0u64 && options.count <= 4096u64 && options.frames > 0u64
+            && options.frames <= 65535u64 && options.warm <= 4294967295u64 && options.address < 131072u64 && (!compare || (options.rounds > 0u64
+            && options.rounds <= 65535u64)) && |media|::count(8u64, 0u64, 5u64) == match {
+        compare -> 4u64,
+        options.tier2 -> 3u64,
+        _ -> 1u64
+    } {
+        true -> blocks? allocate(options),
+        false -> {
+            |console|::Console::write_line("usage: nostalgia_snes_search full|compact|tier1|verify|tier2|verify2|compare2 COUNT FIELDS THREADS WARMUP WRAM_OFFSET TAPE IMAGE [OMEGA PACK_DIR [ROUNDS]]");
+            2i32
+        }
+    };
+    |exit|::ProcessExit::exit_process(code);
+}
+
+machine prepare_pack<'rom>(
+    scratch: @mutable |instance|::Scratch<'rom>,
+    root: @mutable |search|::Root
+) -> bool8
+    blocks?
+    terminates?
+    reaches |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |process|::ProcessArguments + |clock|::TimeHost {
+    let omega: |opt|::Path = |media|::argument(9u64);
+    let directory: |opt|::Path = |media|::argument(10u64);
+    mutable profile: |profile|::Profile;
+    let fields: u64 = match root.frames < 8u64 {
+        true -> root.frames,
+        false -> 8u64
+    };
+    |tier2|::sample(scratch, @mutable profile, |search|::buttons(0u64), fields);
+    |branch|::load(@root.mark, @mutable scratch.slot);
+    |tier2|::sample(scratch, @mutable profile, |search|::buttons(1u64), fields);
+    |branch|::load(@root.mark, @mutable scratch.slot);
+    |lifter|::flush(@mutable scratch.cache);
+    mutable source: [u8; 524288];
+    let start: u64 = |clock|::TimeHost::monotonic_ticks();
+    let size: u64 = |emitter|::emit(@mutable profile, @mutable root.table, |lifted_bus|::native_window(), @mutable source[..]);
+    transition {
+        root.table.slots == 0u64 -> true,
+        size == 0u64 || size >= 524288u64 -> false,
+        _ -> {
+            root.image = blocks? |pack_host|::compile(|opt|::view(@omega), |opt|::view(@directory), @source[..size]);
+            root.compile_ticks = |clock|::TimeHost::monotonic_ticks() -| start;
+            root.image != 0u64
+        }
+    }
+}

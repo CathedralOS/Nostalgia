@@ -1,0 +1,149 @@
+"""Compare scored SNES branches across restore modes and workers. Run at repo root."""
+import argparse
+import csv
+from pathlib import Path
+from statistics import median
+import subprocess
+import sys
+import tempfile
+
+
+def execute(options, mode, workers):
+    command = [options.executable, mode, options.count, options.fields, workers,
+               options.warmup, options.offset, options.tape, options.image]
+    if mode in ("tier2", "verify2", "compare2"):
+        with tempfile.TemporaryDirectory(prefix="snes-pack-") as folder:
+            command.extend([options.omega.resolve(strict=True), Path(folder).resolve()])
+            if mode == "compare2":
+                command.append(options.rounds)
+            output = subprocess.check_output(list(map(str, command)), text=True)
+    else:
+        output = subprocess.check_output(list(map(str, command)), text=True)
+    return output
+
+
+def parse(options, mode, workers, output):
+    row = {name: int(value) for name, value in
+           (token.split("=", 1) for token in output.split())}
+    if (row["mismatches"] or row["completed"] != options.count or
+            row["threads"] != workers or row["fields_each"] != options.fields or
+            row["verified"] != (options.count if mode in ("verify", "verify2") else 0) or
+            row["ticks"] <= 0 or row["hz"] <= 0):
+        raise RuntimeError(output)
+    return row
+
+
+def run(options, mode, workers):
+    return parse(options, mode, workers, execute(options, mode, workers))
+
+
+def measurements(options, modes, thread_counts):
+    if options.reuse_pack:
+        for workers in thread_counts:
+            lines = execute(options, "compare2", workers).splitlines()
+            if len(lines) != len(modes) * options.rounds:
+                raise RuntimeError("Incomplete comparison series")
+            for index, line in enumerate(lines):
+                trial, position = divmod(index, len(modes))
+                mode = modes[-1 - position] if trial % 2 else modes[position]
+                row = parse(options, mode, workers, line)
+                if bool(row["tier2_slots"]) != (mode in ("single", "tier2")) or (mode == "compact" and row["tier1_ops"]):
+                    raise RuntimeError(f"Unexpected mode in {line}")
+                yield trial, mode, workers, row
+    else:
+        cases = [(mode, workers) for workers in thread_counts for mode in modes]
+        for trial in range(options.rounds):
+            for mode, workers in (reversed(cases) if trial % 2 else cases):
+                yield trial, mode, workers, run(options, mode, workers)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--tape", default="tests/snes/island.sgc")
+    parser.add_argument("--warmup", type=int, default=2934)
+    parser.add_argument("--offset", type=int, default=148)
+    parser.add_argument("--count", type=int, default=1024)
+    parser.add_argument("--fields", type=int, default=1)
+    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--parallel-only", action="store_true", help="time only the requested thread count")
+    parser.add_argument("--skip-full", action="store_true", help="omit full restore from timed trials")
+    parser.add_argument("--omega", type=Path, help="also compile, verify and time a fresh Tier 2 pack per batch")
+    parser.add_argument("--reuse-pack", action="store_true",
+                        help="share one checkpoint and library across timed rounds per worker count")
+    options = parser.parse_args()
+    if options.reuse_pack and (not options.omega or not options.skip_full or options.rounds > 65535):
+        parser.error("--reuse-pack needs --omega, --skip-full and at most 65535 rounds")
+    if options.rounds < 1 or options.threads < 2:
+        parser.error("Use positive rounds and at least two threads")
+
+    checked = run(options, "verify", options.threads)
+    if options.omega:
+        native = run(options, "verify2", options.threads)
+        if any(native[key] != checked[key] for key in ("best_ticket", "buttons", "score", "lowest", "digest")):
+            raise RuntimeError("Tier 2 verification disagrees with Tier 1")
+        if not native["tier2_ops"] or not native["tier2_calls"]:
+            raise RuntimeError("No native instructions retired. This workload only exercised fallback.")
+        print("Verified live pack", native, file=sys.stderr, flush=True)
+    if not checked["compact"]:
+        print("This image uses full rollback in all modes.", file=sys.stderr)
+    print("Verified against serial execution", checked, file=sys.stderr, flush=True)
+    report = csv.DictWriter(sys.stdout, ["round", "mode", *checked], lineterminator="\n")
+    report.writeheader()
+    modes = ["compact", "tier1"] if options.skip_full else ["full", "compact", "tier1"]
+    if options.omega:
+        if options.reuse_pack:
+            modes.append("single")
+        modes.append("tier2")
+    thread_counts = [options.threads] if options.parallel_only else [1, options.threads]
+    cases = [(mode, workers) for workers in thread_counts for mode in modes]
+    samples = {case: [] for case in cases}
+    for trial, mode, workers, row in measurements(options, modes, thread_counts):
+        if mode == "tier1" and bool(row["tier1_ops"]) != bool(checked["tier1_ops"]):
+            raise RuntimeError(f"Different lifting coverage for {mode} at {workers} threads")
+        if mode == "single" and row["tier2_links"]:
+            raise RuntimeError("Unexpected link in single-block control")
+        if mode in ("tier2", "single") and (not row["tier2_ops"] or not row["tier2_calls"] or not row["compile_ticks"]):
+            raise RuntimeError("Tier 2 was not exercised")
+        for key in ("best_ticket", "buttons", "score", "lowest", "digest"):
+            if row[key] != checked[key]:
+                raise RuntimeError(f"{mode} {workers} mismatch in {key}: {row[key]} vs {checked[key]}")
+        samples[mode, workers].append(row)
+        report.writerow({"round": trial + 1, "mode": mode, **row})
+        sys.stdout.flush()
+    rates = {}
+    for case, rows in samples.items():
+        trials = [row["completed"] * row["hz"] / row["ticks"] for row in rows]
+        rate = median(trials)
+        rates[case] = rate
+        probe = median(row["probe_ticks"] / row["ticks"] for row in rows)
+        print(f"{case} median {rate:.1f} candidates/s, {rate * options.fields:.1f} fields/s,"
+              f" probe/batch {probe:.2%}, range {min(trials) * options.fields:.1f}"
+              f"-{max(trials) * options.fields:.1f} fields/s", file=sys.stderr)
+    for workers in thread_counts:
+        for mode in ("tier1", "tier2") if options.omega else ("tier1",):
+            speedup = rates[mode, workers] / rates["compact", workers]
+            print(f"Workers {workers}, {mode} / compact {speedup:.3f}x", file=sys.stderr)
+        if options.omega:
+            rows = samples["tier2", workers]
+            compile_ms = median(1000 * row["compile_ticks"] / row["hz"] for row in rows)
+            share = median(row["tier2_ops"] / (row["tier2_ops"] + row["tier1_ops"]) for row in rows)
+            per_call = median(row["tier2_ops"] / row["tier2_calls"] for row in rows)
+            links = median(row["tier2_links"] / row["tier2_calls"] for row in rows)
+            relative = rates["tier2", workers] / rates["tier1", workers]
+            print(f"Workers {workers}, tier2 / tier1 {relative:.3f}x", file=sys.stderr)
+            if options.reuse_pack:
+                chained = rates["tier2", workers] / rates["single", workers]
+                baseline = samples["single", workers]
+                saved = median(1 - row["tier2_calls"] / control["tier2_calls"]
+                               for row, control in zip(rows, baseline))
+                print(f"Workers {workers}, tier2 / single {chained:.3f}x, "
+                      f"native calls avoided {saved:.2%}", file=sys.stderr)
+            print(f"Pack preparation {compile_ms:.1f} ms, native share of lifted ops {share:.2%},"
+                  f" {per_call:.2f} native instructions per call, {links:.3f} links per call", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
