@@ -1978,13 +1978,65 @@ had moved up to the ladder. With both pads released it remained below
 the ladder. The B replay kept its picture and 68000 retirement count
 across the change. All 1,847 formerly rejected writes were accepted.
 
-**Race audio remains unresolved.** Both 4600-field WAVs have 4,089,071
+**Before the [bus timing change](#sound-bus-transfer-time)** both 4600-field WAVs have 4,089,071
 stereo pairs. The first difference is at zero-based pair 226,873.
 Neither reaches the signed 16-bit limits. Both go silent after pair
 3,044,392, leaving 19.6 seconds of zeros. At 5650 the FM and DAC
 activity totals still matched 4600 despite additional YM writes.
 The sound CPU retirement count fell from 448 to 446 between those
-captures. Check repeated sound resets and driver startup.
+captures.
+
+### Sound bus transfer time
+
+Repeat the [speedboat race](#speedboat-race) with B from field 3400.
+In the race interrupt handler at `$6CAC` the 68000 checks whether
+the Z80 cleared the command at `$A00007`. If the previous command
+is still pending it calls `$698C` to upload 8192 bytes and reset the
+sound processor. A [one-clock wait](../../consoles/genesis/PROVENANCE.md#sound-bus)
+for each granted 68000 transfer adds 8192 clocks to the upload alone.
+
+The first Z80 return at `$0289` reads through the RAM mirror at
+`$2000` and enters the bank window at `$C3F3`. Both traces later
+show a halted Z80 at reset. On the earlier build the program then
+reloaded repeatedly before the command completed. Count reset
+assertions from the first race driver upload through field 4600.
+The instrumented runs matched their respective release builds in
+picture, CPU retirement counts and sound counters.
+
+| B held, field 4600 | Before | With wait |
+| --- | ---: | ---: |
+| Reset assertions since race upload | 589 | 3 |
+| Z80 instructions since last reset | 448 | 7,130,334 |
+| Last nonzero stereo pair, zero-based | 3,044,392 | 4,089,070 |
+| Active pairs in the final 1,044,678 | 0 | 1,030,425 |
+
+The longest silence in that final interval was 5260 pairs, about
+99 ms. Holding B produced 3,774,063 active FM pairs by 4600 and
+4,706,765 by 5650. Releasing both pads after the menu pulses gave
+1,043,983 active stereo pairs in the same final interval at 4600.
+With B the boat passed the ladder into open water. With no throttle
+it was still beside the ladder. The three steering branches from
+3800 again gave distinct positions and headings at 3950.
+
+For a local comparison the same B replay in [Genesis Plus GX](https://github.com/libretro/Genesis-Plus-GX/tree/5d0164bc3f6795c84bc1f0035554743d14604acc)
+retained audio at 4600. Its [opcode reads](https://github.com/libretro/Genesis-Plus-GX/blob/5d0164bc3f6795c84bc1f0035554743d14604acc/core/z80/z80.c#L141-L142)
+use a [RAM mirror](https://github.com/libretro/Genesis-Plus-GX/blob/5d0164bc3f6795c84bc1f0035554743d14604acc/core/genesis.c#L144-L150)
+even above `$7FFF`. A second comparison routing opcode and argument
+reads above `$3FFF` through its data bus also recovered after resets.
+Nostalgia retains banked instruction fetches. The transient resets
+and sound fidelity need a physical reference.
+
+All 1,703 export NTSC inputs kept their first-million stop categories.
+Timing or execution reports changed for 1,656 of them. The two
+[explicit lane layouts](#explicit-lane-replays) still matched their
+retail counterparts. The [sixteen NFL builds](#assigning-a-controller)
+retained distinct pictures on each short Left and Right pair.
+At 6000 Sonic, Ristar and Gunstar Heroes kept identical pictures.
+Shinobi III showed 4650 points in the cave instead of 4900. Extending
+the same tape with Left or Right for fields 6001–6080 moved the player
+back to the woods or farther into the cave. All four games had FM,
+DAC and PSG activity and zero unmapped Z80 transfers. Their sound
+counters changed with timing.
 
 ## Returning to the base in Dune
 

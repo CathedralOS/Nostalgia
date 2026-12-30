@@ -132,7 +132,9 @@ The [sound bus](core/audio/zbus.omg) stores the YM2612, two control lines and 8 
 | `$A11100` | Request bus | Cancel request | 0 when granted, 1 otherwise |
 | `$A11200` | Release reset | Assert reset | Open bus |
 
-The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage.
+The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage.
+
+Each successful CPU transfer through the granted `$A0xxxx` window adds one MC68000 clock. A byte or word crosses once and a longword crosses twice. Control registers and accesses without a grant incur no such wait. The [timing model](PROVENANCE.md#sound-bus) still omits arbitration delay, contention and minimum reset pulse duration.
 
 A granted, aligned word write to sound RAM stores only the high byte at the addressed location. A longword write of `$11223344` at `$A00000` stores `$11` at offset 0 and `$33` at offset 2. Both odd bytes keep their previous values. Each word is decoded separately. Granted word reads duplicate the addressed byte. Without a grant, writes to the sound window have no effect and reads sample the open bus. The odd control lanes also ignore writes and read open bus. The [bus model](PROVENANCE.md#sound-bus) approximates prefetch using the word following the latest instruction fetch. Instruction fetches in the sound window and granted accesses to the banked window remain unsupported.
 
