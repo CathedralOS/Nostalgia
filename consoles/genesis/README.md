@@ -51,13 +51,15 @@ The MC68000 writes to `$C00011`, `$C00013`, `$C00015` or `$C00017` by byte, or t
 
 ## Z80 bus from the MC68000
 
-The [sound bus](core/zbus.omg) stores two control lines and 8 KiB of RAM per console. Power clears the RAM, holds the Z80 in reset and leaves the bus request inactive. A CPU-only `reset` preserves all three. At `$A11100` and `$A11200`, the signal is word bit 8 or even-byte bit 0. Unconnected read bits return zero.
+The [sound bus](core/zbus.omg) stores the YM2612, two control lines and 8 KiB of RAM per console. Power clears the RAM, holds the Z80 in reset and leaves the bus request inactive. A CPU-only `reset` preserves RAM and the control lines and advances the YM2612 when released. At `$A11100` and `$A11200`, the signal is word bit 8 or even-byte bit 0. Unconnected read bits return zero.
 
 | Address | Write 1 | Write 0 | Read |
 | --- | --- | --- | --- |
 | `$A11100` | Request bus | Cancel request | 0 when granted, 1 otherwise |
 | `$A11200` | Release reset | Assert reset | Unsupported |
 
-The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage. Transfers without a grant, RAM words, odd control addresses, instruction fetches, FM, banking and the banked window stop at the first unsupported access.
+The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage. Transfers without a grant, RAM words, odd control addresses, instruction fetches, banking and the banked window stop at the first unsupported access.
+
+The [YM2612](core/YM2612.md) exposes byte ports for address and register writes, busy status and two timers. Sound reset clears the device. Releasing bus ownership leaves it running. Key-on, CSM and DAC enable stop as unsupported. No FM samples or Z80 timer interrupts are produced.
 
 Releasing the bus changes ownership only. No Z80 instructions run or update shared memory. A guest waiting on a sound driver can reach its instruction budget. [Tests](tests/zbus.omg) exercise polling, upload, mirror readback, denied writes and checkpoint isolation. See [implementation sources](PROVENANCE.md) for the reset assumption.
