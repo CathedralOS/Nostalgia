@@ -10,6 +10,10 @@ Start in [console.omg](console.omg) for boot, frame stepping and the SM83 bus im
 
 Start at [ppu.omg](ppu.omg) for LCD register writes, mid-line flushes and stepping. [Timing](ppu/timing.omg) computes Mode 3 penalties. [Scanline](ppu/scanline.omg) selects sprites and sends each visible range to the [background](ppu/background.omg) and [sprite](ppu/sprites.omg) renderers. Both use [palette and tile helpers](ppu/palette.omg). DMG [OAM corruption](ppu/oam.omg) runs only after the driver checks the access window.
 
+## Following a sound register
+
+Start at [apu.omg](apu.omg) for bus access, power gating and sample output. [Register writes](apu/writes.omg) and [channel clocks](apu/clocks.omg) share the [channel calculations](apu/channels.omg). The [mixer](apu/mixer.omg) samples the resulting [APU state](apu/state.omg) and routes the four channels to stereo PCM.
+
 ## Module Catalog
 
 | Module | Responsibility |
