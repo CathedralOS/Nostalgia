@@ -132,6 +132,65 @@ compiler from the 05825ff962779 build. US images with
 ROM loader, input and reporting with lifting disabled. The host was
 under variable CPU contention throughout.
 
+### CPU cycles and fallback costs
+
+[Raw timings](cycle-benchmark.csv) include all forward/reverse samples.
+The final run used three pairs per game. Each ratio divides mean burst
+or Tier 1 cost by mean Tier 2 cost for the same 500 fields. The summary
+uses the geometric mean of the two games. Mcycles count host process
+cycles from the measurement marker through exit, including reporting.
+They exclude compilation and warmup. Variable contention and marker
+latency make small differences unreliable.
+
+Tier 2 reached **4.22x burst by CPU cycles** and **1.10x Tier 1**.
+Wall time gave 4.30x burst and 1.02x Tier 1. Super Mario Bros. 3 fell
+just short of 4x on its own by cycles. On Contra, Tier 2 used fewer
+cycles than Tier 1 but took more wall time. Including warmup and
+setup, whole-process CPU cycles gave 3.73x burst across the two games.
+
+The final paired Tier 2 comparison against the prior build (`native5`)
+reduced Contra from 877 to 663 Mcycles and Mario from 1,024 to 811.
+The table below uses only the separate six-run comparison within
+the final binary (`full` rows for `final6`).
+
+| Image | Burst Mcycles | Tier 1 Mcycles | Tier 2 Mcycles | vs burst | vs Tier 1 | Burst fps | Tier 1 fps | Tier 2 fps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Contra | 3039.3 | 751.3 | 680.5 | 4.47x | 1.10x | 344.0 | 1521.5 | 1469.9 |
+| Super Mario Bros. 3 | 3291.4 | 910.5 | 825.0 | 3.99x | 1.10x | 303.5 | 1215.8 | 1315.8 |
+
+A Windows script sampled the main thread's instruction pointer in warmed
+Tier 2 runs using the same images, input and CPU affinity. The sampling
+interval varied from 45 to 100 microseconds between probes. The table
+groups addresses by Omega symbol file. Interpreter includes MOS CPU
+and NES instruction execution. Blocks includes both tier dispatch and
+the Silicon cache and lifter. Addresses outside the symbol map are excluded.
+These are sample counts, so compare shares within each run. Inlining
+can charge work to the caller. The sampler pauses the runner and its
+times are excluded from every throughput comparison.
+
+| Build and image | PPU | Audio | Interpreter | Bus and clocking | Blocks | Other | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before / Contra | 329 | 403 | 240 | 349 | 251 | 9 | 1581 |
+| Before / Super Mario Bros. 3 | 946 | 564 | 421 | 617 | 254 | 28 | 2830 |
+| After / Contra | 166 | 160 | 120 | 151 | 68 | 7 | 672 |
+| After / Super Mario Bros. 3 | 292 | 164 | 110 | 213 | 80 | 32 | 891 |
+
+The early bus and clocking costs led to stable interrupt sampling
+(`pins6`, `steady6`) and a shorter deferred read path (`read6`).
+`sample6`, `noise6` and `audio6` moved sample boundaries inside the
+noise window and reduced mixer work. `edges6`, `bg6` and `last6` reduced
+mapper observations and repeated fetch decoding. `dma6` grouped
+uncontested RAM sprite transfers in vertical blank. `reject6` used
+[Silicon #160](https://github.com/CathedralOS/Silicon/pull/160) to remember
+rejected block starts. `packet6` reused the dispatch buffer.
+
+Each paired round ran the control, candidate, candidate and control
+after a separate candidate audit. Compare within a round because host
+load changed during the session. The sprite shift (`tile6`), VBlank
+block probe (`vbl6`), muted noise (`muted6`), extra read guard
+(`inline6`) and direct pattern fetch (`direct6`) experiments did not
+show consistent gains and are excluded from the final build.
+
 ### Native blocks and chaining
 
 [Raw samples](native-benchmark.csv) cover paired changes and full
