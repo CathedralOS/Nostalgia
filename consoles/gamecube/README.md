@@ -4,6 +4,12 @@ Pure-Omega GameCube (`nostalgia_console_gamecube`) hardware core implementing th
 
 All core silicon machines outside `tests/` are total (`reaches none`, zero `crashes?`, zero `Unsafe`) and verified for bit-exact native/Psi agreement via `omega build --compare-tests consoles/gamecube/build.omg`.
 
+## Retail compatibility checks
+
+Follow the [CLI comparison](../../apps/cli/README.md#checking-gamecube-retail-input) with a local Melee USA revision 2 disc to exercise controller identification, large display lists and asynchronous DVD callbacks. A missing memory card is expected with the default direct boot.
+
+For an interactive check, enter 1-P Mode, Regular Match, Classic. Use the main stick to place the cursor over a fighter, press A to select and press Start. Check for a visible stage and both fighters, a running match clock after Go, movement under input and a working pause screen. A moving HUD alone can hide a depth regression. In the Bowser vs. Mario test, projected triangles crossing the camera plane used to occlude the entire stage.
+
 ## Directory Layout & Entry Points
 
 | Path | Role |

@@ -52,7 +52,16 @@ public data SiChannelRegs [copy] {
     inbuf_l: u32;
 }
 
+// The host supplies a sample independently of the last latched SI input registers.
+// Only one device (a controller or GBA link) occupies a physical port.
+public data StandardPad [copy] {
+    attached: bool8;
+    buttons_and_stick: u32;
+    c_stick_and_triggers: u32;
+}
+
 public data SiState [copy] {
+    pads: [StandardPad; 4];
     channels: [SiChannelRegs; 4];
     poll: u32;
     comcsr: u32;
@@ -156,7 +165,8 @@ machine sync_si_irq(
     reaches none
 {
     let tc_irq: bool8 = ((si.comcsr & SI_COMCSR_TCINT) != 0u32) && ((si.comcsr & SI_COMCSR_TCINTMSK) != 0u32);
-    transition tc_irq {
+    let data_irq: bool8 = ((si.comcsr & SI_COMCSR_RDSTINT) != 0u32) && ((si.comcsr & SI_COMCSR_RDSTINTMSK) != 0u32);
+    transition tc_irq || data_irq {
         true -> |flipper_pi_mi|::pi_assert_irq(pi, |flipper_pi_mi|::PI_IRQ_SI),
         false -> |flipper_pi_mi|::pi_clear_irq(pi, |flipper_pi_mi|::PI_IRQ_SI)
     }
@@ -170,6 +180,7 @@ public machine si_set_port_contact(
     reaches none
 {
     let port_index: u64 = port as - |domains|::GcPort;
+    si.pads[port_index] = StandardPad { .. };
     |joybus_wire|::set_joybus_contact(@mutable si.joybus[port_index], contact);
 }
 
@@ -258,6 +269,202 @@ public machine si_execute_joybus_command(
                 fault_kind: |fault|::HardwareFaultKind::None
             },
         true -> si_execute_port_joybus_command(si, pi, channel_index as + |domains|::GcPort, command, unplug_mid_frame)
+    }
+}
+
+public machine set_standard_pad(
+    si: @mutable SiState,
+    port: u64 in |domains|::GcPort,
+    buttons: u32,
+    stick_x: u8,
+    stick_y: u8,
+    c_x: u8,
+    c_y: u8,
+    trigger_l: u8,
+    trigger_r: u8
+)
+    reaches none
+{
+    let channel: u64 = port as - |domains|::GcPort;
+    match !si.pads[channel].attached {
+        true -> {
+            si.joybus[channel] = |joybus_wire|::create_joybus_endpoint(|serial_link|::ContactState::Disconnected);
+        },
+        false -> {}
+    };
+    si.pads[channel] = StandardPad {
+        attached: true,
+        buttons_and_stick: (((buttons & 0x1F7Fu32) | 0x0080u32) <<% 16u32) | ((stick_x as u32) <<% 8u32) | (stick_y as u32),
+        c_stick_and_triggers: ((c_x as u32) <<% 24u32) | ((c_y as u32) <<% 16u32) | ((trigger_l as u32) <<% 8u32) | (trigger_r as u32)
+    };
+}
+
+// SI direct command mode selects the resolution of each analog channel.
+// The wired standard pad has digital A/B buttons, with zero pressure bytes.
+machine pad_low_word(
+    sample: u32,
+    mode: u32
+) -> u32
+    reaches none
+{
+    let c_stick: u32 = sample & 0xFFFF_0000u32;
+    let c_nibbles: u32 = (sample & 0xF000_0000u32) | ((sample & 0x00F0_0000u32) <<% 4u32);
+    let triggers: u32 = sample & 0xFFFFu32;
+    let trigger_nibbles: u32 = (triggers & 0xF000u32) | ((triggers & 0xF0u32) <<% 4u32);
+    transition mode {
+        1u32 -> c_nibbles | (triggers <<% 8u32),
+        2u32 -> c_nibbles | (trigger_nibbles <<% 8u32),
+        3u32 -> sample,
+        4u32 -> c_stick,
+        _ -> c_stick | trigger_nibbles
+    }
+}
+
+machine refresh_data_irq(
+    si: @mutable SiState,
+    pi: @mutable |flipper_pi_mi|::PiState
+)
+    reaches none
+{
+    si.comcsr = match (si.sr & 0x2020_2020u32) != 0u32 {
+        true -> si.comcsr | SI_COMCSR_RDSTINT,
+        false -> si.comcsr & (SI_COMCSR_RDSTINT ^ 0xFFFF_FFFFu32)
+    };
+    sync_si_irq(@$si, pi);
+}
+
+// Sample enabled channels once per emulated VI rollover, independent of host bursts.
+public machine poll_standard_pads(
+    si: @mutable SiState,
+    pi: @mutable |flipper_pi_mi|::PiState
+)
+    reaches none
+{
+    poll_channel(si, 0u64);
+    refresh_data_irq(si, pi);
+
+    machine poll_channel(
+        si: @mutable SiState,
+        channel: u64
+    )
+        requires channel < 4u64
+        terminates by 4u64 - channel
+        reaches none
+    {
+        let enabled: bool8 = (si.poll & (0x80u32 >>% (channel as u32))) != 0u32;
+        let pad: StandardPad = si.pads[channel];
+        match enabled && pad.attached {
+            true -> {
+                let mode: u32 = (si.channels[channel].outbuf >> 8u32) & 7u32;
+                si.channels[channel].inbuf_h = pad.buttons_and_stick;
+                si.channels[channel].inbuf_l = pad_low_word(pad.c_stick_and_triggers, mode);
+                si.sr = si.sr | (0x2000_0000u32 >>% ((channel as u32) *% 8u32));
+            },
+            false -> {}
+        };
+        transition channel < 3u64 {
+            true -> poll_channel(si, channel + 1u64),
+            false -> {}
+        }
+    }
+}
+
+// CPU reads consume pending data. Debug peeks through si_read remain side-effect free.
+public machine si_bus_read(
+    si: @mutable SiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    offset: u32
+) -> u32
+    reaches none
+{
+    let value: u32 = si_read(@$si, offset);
+    let field: u32 = offset % 12u32;
+    match (offset < 0x30u32) && ((field == 4u32) || (field == 8u32)) {
+        true -> {
+            let ready: u32 = 0x2000_0000u32 >>% ((offset / 12u32) *% 8u32);
+            si.sr = si.sr & (ready ^ 0xFFFF_FFFFu32);
+            refresh_data_irq(si, pi);
+        },
+        false -> {}
+    };
+    value
+}
+
+machine transfer_pad(
+    si: @mutable SiState,
+    pi: @mutable |flipper_pi_mi|::PiState,
+    port: u64 in |domains|::GcPort
+)
+    reaches none
+{
+    let channel: u64 = port as - |domains|::GcPort;
+    let pad: StandardPad = si.pads[channel];
+    let command: u8 = si.io_buffer[0u64];
+    let mode: u32 = (si.io_buffer[1u64] as u32) & 7u32;
+    let identify: bool8 = (command == 0u8) || (command == 0xFFu8);
+    let origin: bool8 = (command == 0x41u8) || (command == 0x42u8);
+    let direct: bool8 = command == 0x40u8;
+    let success: bool8 = identify || origin || direct;
+    let high: u32 = match {
+        identify -> 0x0900_0000u32,
+        origin -> 0x0000_8080u32,
+        _ -> pad.buttons_and_stick
+    };
+    let low: u32 = match origin {
+        true -> 0x8080_0000u32,
+        false -> pad_low_word(pad.c_stick_and_triggers, mode)
+    };
+    let reply_length: u64 = match {
+        identify -> 3u64,
+        origin -> 10u64,
+        direct -> 8u64,
+        _ -> 0u64
+    };
+    let requested: u64 = ((si.comcsr >> 8u32) & 0x7Fu32) as u64;
+    let count: u64 = match (requested != 0u64) && (requested < reply_length) {
+        true -> requested,
+        false -> reply_length
+    };
+    copy_reply(si, high, low, 0u64, count);
+    let no_reply: u32 = 0x0800_0000u32 >>% ((channel as u32) *% 8u32);
+    si.sr = match success {
+        true -> si.sr & (no_reply ^ 0xFFFF_FFFFu32),
+        false -> si.sr | no_reply
+    };
+    let error: u32 = match success {
+        true -> 0u32,
+        false -> SI_COMCSR_COMERR
+    };
+    si.comcsr = (si.comcsr & ((SI_COMCSR_TSTART | SI_COMCSR_COMERR) ^ 0xFFFF_FFFFu32)) | SI_COMCSR_TCINT | error;
+    sync_si_irq(@$si, pi);
+
+    machine copy_reply(
+        si: @mutable SiState,
+        high: u32,
+        low: u32,
+        index: u64,
+        count: u64
+    )
+        requires index <= count && count <= 10u64
+        terminates by count - index
+        reaches none
+    {
+        match index < count {
+            true -> {
+                let word: u32 = match {
+                    index < 4u64 -> high,
+                    index < 8u64 -> low,
+                    _ -> 0u32
+                };
+                let shift: u32 = 24u32 -% (((index as u32) & 3u32) *% 8u32);
+                si.io_buffer[index] = ((word >>% shift) & 0xFFu32) as u8;
+            },
+            false -> {}
+        };
+        transition index < count {
+            true -> copy_reply(si, high, low, index + 1u64, count),
+            false -> {}
+        }
     }
 }
 
@@ -427,7 +634,7 @@ public machine si_write(
     )
         reaches none
     {
-        si.sr = si.sr & (value ^ 0xFFFF_FFFFu32);
+        si.sr = si.sr & ((value & 0x0F0F_0F0Fu32) ^ 0xFFFF_FFFFu32);
     }
 
     machine write_exilk(
@@ -451,8 +658,8 @@ public machine si_write(
             true -> 0u32,
             false -> si.comcsr & SI_COMCSR_TCINT
         };
-        let cfg_bits: u32 = value & (SI_COMCSR_TCINT ^ 0xFFFF_FFFFu32);
-        si.comcsr = cfg_bits | kept_tc;
+        let cfg_bits: u32 = value & ((SI_COMCSR_TCINT | SI_COMCSR_RDSTINT | SI_COMCSR_COMERR) ^ 0xFFFF_FFFFu32);
+        si.comcsr = cfg_bits | kept_tc | (si.comcsr & SI_COMCSR_RDSTINT);
         let start_transfer: bool8 = (value & SI_COMCSR_TSTART) != 0u32;
         transition start_transfer {
             false -> sync_si_irq(@$si, pi),
@@ -471,7 +678,12 @@ public machine si_write(
         let cmd_byte: u8 = si.io_buffer[0u64];
         let payload: u32 = (si.io_buffer[1u64] as u32) | ((si.io_buffer[2u64] as u32) <<% 8u32) | ((si.io_buffer[3u64] as u32) <<% 16u32) | ((si.io_buffer[4u64] as u32) <<% 24u32);
         let decoded_cmd: |joybus_wire|::JoybusCommand = |joybus_wire|::decode_joybus_command(cmd_byte, payload);
-        _ = si_execute_joybus_command(si, pi, channel_index, decoded_cmd, false);
+        match si.pads[channel_index].attached {
+            true -> transfer_pad(si, pi, channel_index as + |domains|::GcPort),
+            false -> {
+                _ = si_execute_joybus_command(si, pi, channel_index, decoded_cmd, false);
+            }
+        };
     }
 
     machine write_io_buffer_word(
