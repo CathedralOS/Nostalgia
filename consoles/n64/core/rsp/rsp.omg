@@ -7,6 +7,10 @@ use rsp/dma.omg;
 use rsp/vmem.omg;
 use rsp/vu.omg;
 use rsp/scalar.omg;
+use rsp/vector/broadcast.omg;
+use rsp/vector/direct.omg;
+use rsp/vector/loads.omg;
+use rsp/vector/stores.omg;
 
 public const SP_STATUS_HALT: u32 = |registers|::SP_STATUS_HALT;
 public const SP_STATUS_BROKE: u32 = |registers|::SP_STATUS_BROKE;
@@ -147,7 +151,7 @@ public machine run_rsp_steps(
         |registers|::sync_imem_words(rsp);
         let ran: u64 = match (rsp.status & |registers|::SP_STATUS_SSTEP) != 0u32 {
             true -> step_sstep(rsp, rdp, io, rdram, rdram_hidden),
-            false -> run_fast_loop(rsp, rdp, io, rdram, rdram_hidden, rsp.pc & 0x0FFCu32, rsp.branch_pending, rsp.branch_target & 0x0FFCu32, max_steps, 0u64)
+            false -> run_outer_loop(rsp, rdp, io, rdram, rdram_hidden, max_steps, 0u64)
         };
         rsp.instructions_executed = rsp.instructions_executed +% ran;
         ran
@@ -174,283 +178,413 @@ public machine run_rsp_steps(
         1u64
     }
 
-    machine flush_and_return(
+    machine pack_pc_state(pc: u32, bp: bool8, bt: u32) -> u64 reaches none {
+        ((pc & 0x0FFCu32) as u64)
+            | (match bp { true -> 0x1000u64, false -> 0u64 })
+            | (((bt & 0x0FFCu32) as u64) <<% 13u64)
+    }
+
+    machine flush_pc_and_return(
         rsp: @mutable |registers|::RspState,
         pc: u32,
         br_pend: bool8,
         br_tgt: u32,
-        executed: u64
+        rem_out: u64
     ) -> u64
+        ensures result == rem_out
         reaches none {
         rsp.pc = pc;
         rsp.branch_pending = br_pend;
         rsp.branch_target = br_tgt;
-        rsp.burst_dp_offset = 0u32;
-        executed
+        rem_out
     }
 
-    machine run_fast_loop(
+    // Outer loop handles rare slow_op exits (MTC0/MFC0/BREAK/MTC2/MFC2/DMA).
+    machine run_outer_loop(
         rsp: @mutable |registers|::RspState,
         rdp: @mutable |rdp|::RdpState,
         io: @mutable |rcp_io|::RcpIoState,
         rdram: @mutable [u8],
         rdram_hidden: @mutable [u8],
-        instr_pc: u32,
-        was_branch: bool8,
-        branch_target: u32,
         remaining: u64,
         executed: u64
     ) -> u64
         requires remaining > 0u64
         terminates by remaining
         reaches none {
-        mutable n_pc: u32 = match was_branch {
+        let init_state: u64 = pack_pc_state(rsp.pc, rsp.branch_pending, rsp.branch_target);
+        let rem_after: u64 = run_fast_burst(rsp, init_state, remaining);
+        let ran_fast: u64 = remaining - rem_after;
+        let exec_before: u64 = executed +% ran_fast;
+        transition rem_after == 0u64 {
+            true -> finish_outer(rsp, exec_before),
+            false -> run_slow_and_continue(rsp, rdp, io, rdram, rdram_hidden, rem_after, exec_before)
+        }
+    }
+
+    machine finish_outer(
+        rsp: @mutable |registers|::RspState,
+        total_exec: u64
+    ) -> u64
+        reaches none {
+        rsp.burst_dp_offset = 0u32;
+        total_exec
+    }
+
+    machine run_slow_and_continue(
+        rsp: @mutable |registers|::RspState,
+        rdp: @mutable |rdp|::RdpState,
+        io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rem_after: u64,
+        exec_before: u64
+    ) -> u64
+        requires rem_after > 0u64
+        terminates by rem_after
+        reaches none {
+        let instr_pc: u32 = rsp.pc & 0x0FFCu32;
+        let next_pc: u32 = match rsp.branch_pending {
+            true -> rsp.branch_target & 0x0FFCu32,
+            false -> (instr_pc +% 4u32) & 0x0FFCu32
+        };
+        rsp.pc = next_pc;
+        rsp.branch_pending = false;
+        rsp.branch_target = 0u32;
+        rsp.burst_dp_offset = (exec_before & 0x00FF_FFFFu64) as u32;
+        |scalar|::execute_rsp_instruction(rsp, rdp, io, rdram, rdram_hidden, rsp.imem_words[(instr_pc >> 2u32) as u64], instr_pc);
+        |registers|::sync_imem_words(rsp);
+        let sstep_set: bool8 = (rsp.status & |registers|::SP_STATUS_SSTEP) != 0u32;
+        let halt_or_sstep: bool8 = (rsp.status & (|registers|::SP_STATUS_HALT | |registers|::SP_STATUS_SSTEP)) != 0u32;
+        match sstep_set {
+            true -> { rsp.status = rsp.status | |registers|::SP_STATUS_HALT; },
+            false -> {}
+        };
+        let next_exec: u64 = exec_before +% 1u64;
+        let next_rem: u64 = rem_after - 1u64;
+        transition halt_or_sstep || rdp.pending_gpu_flush || (next_rem == 0u64) {
+            true -> finish_outer(rsp, next_exec),
+            false -> run_outer_loop(rsp, rdp, io, rdram, rdram_hidden, next_rem, next_exec)
+        }
+    }
+
+    // 3-register hot inner burst (zero stack spills on ARM64, minimal WASM32 locals).
+    // Uses 4-op straight-line unrolling whenever bit 31 is set and not in a delay slot.
+    // Returns remaining step count (0 if all steps consumed, >0 if stopped before a FALLBACK op).
+    machine run_fast_burst(
+        rsp: @mutable |registers|::RspState,
+        pc_state: u64,
+        remaining: u64
+    ) -> u64
+        requires remaining > 0u64
+        ensures result <= remaining
+        terminates by remaining
+        reaches none {
+        let instr_pc: u32 = (pc_state & 0x0FFCu64) as u32;
+        let idx: u64 = ((instr_pc >> 2u32) & 0x3FFu32) as u64;
+        let micro_op: u64 = rsp.imem_uops[idx];
+        let can_s4: bool8 = ((pc_state & 0x1000u64) == 0u64)
+            && (remaining >= 4u64)
+            && ((micro_op & 0x8000_0000u64) != 0u64)
+            && (idx < 1021u64);
+        transition can_s4 {
+            true -> run_straight4(rsp, instr_pc, idx, micro_op, remaining),
+            false -> run_single_uop(rsp, pc_state, instr_pc, micro_op, remaining)
+        }
+    }
+
+    machine run_straight4(
+        rsp: @mutable |registers|::RspState,
+        instr_pc: u32,
+        idx: u64,
+        u0: u64,
+        remaining: u64
+    ) -> u64
+        requires remaining >= 4u64 && idx < 1021u64
+        ensures result <= remaining
+        terminates by remaining
+        reaches none {
+        exec_non_branch_uop(rsp, u0);
+        exec_non_branch_uop(rsp, rsp.imem_uops[idx + 1u64]);
+        exec_non_branch_uop(rsp, rsp.imem_uops[idx + 2u64]);
+        exec_non_branch_uop(rsp, rsp.imem_uops[idx + 3u64]);
+        let next_pc: u32 = (instr_pc +% 16u32) & 0x0FFCu32;
+        let next_rem: u64 = remaining - 4u64;
+        transition next_rem == 0u64 {
+            true -> flush_pc_and_return(rsp, next_pc, false, 0u32, 0u64),
+            false -> run_fast_burst(rsp, next_pc as u64, next_rem)
+        }
+    }
+
+    machine run_single_uop(
+        rsp: @mutable |registers|::RspState,
+        pc_state: u64,
+        instr_pc: u32,
+        micro_op: u64,
+        remaining: u64
+    ) -> u64
+        requires remaining > 0u64
+        ensures result <= remaining
+        terminates by remaining
+        reaches none {
+        let was_branch: bool8 = (pc_state & 0x1000u64) != 0u64;
+        let branch_target: u32 = ((pc_state >> 13u64) & 0x0FFCu64) as u32;
+        let opcode: u8 = (micro_op & 0x3Fu64) as u8;
+        transition opcode >= 48u8 {
+            true -> flush_pc_and_return(rsp, instr_pc, was_branch, branch_target, remaining),
+            false -> step_fast_uop(rsp, instr_pc, was_branch, branch_target, micro_op, opcode, remaining)
+        }
+    }
+
+    machine step_fast_uop(
+        rsp: @mutable |registers|::RspState,
+        instr_pc: u32,
+        was_branch: bool8,
+        branch_target: u32,
+        micro_op: u64,
+        opcode: u8,
+        remaining: u64
+    ) -> u64
+        requires remaining > 0u64 && opcode < 48u8
+        ensures result <= remaining
+        terminates by remaining
+        reaches none {
+        let n_pc: u32 = match was_branch {
             true -> branch_target,
             false -> (instr_pc +% 4u32) & 0x0FFCu32
         };
-        mutable n_bp: bool8 = false;
-        mutable n_bt: u32 = 0u32;
-        let micro_op: u64 = rsp.imem_uops[((instr_pc >> 2u32) & 0x3FFu32) as u64];
-        let opcode: u8 = (micro_op & 0x3Fu64) as u8;
-        // Loads write the target register. Stores and branches read it.
-        let target_register: u64 = (micro_op >> 6u64) & 0x1Fu64;
-        let source_register: u64 = (micro_op >> 11u64) & 0x1Fu64;
-        let register_or_shift: u64 = (micro_op >> 16u64) & 0x1Fu64;
-        let imm: u32 = (micro_op >> 32u64) as u32;
-        let next_exec: u64 = executed +% 1u64;
-        let slow_op: bool8 = opcode >= 33u8;
-        match opcode < 8u8 {
-            true ->
-                match opcode < 4u8 {
-                    true ->
-                        match opcode < 2u8 {
-                            true ->
-                                match opcode == 1u8 {
-                                    true -> |vu|::exec_vu_mac_fast(rsp, imm),
-                                    false -> {}
-                                },
-                            false ->
-                                match opcode == 3u8 {
-                                    true -> |vmem|::exec_lwc2(rsp, imm),
-                                    false -> |vu|::exec_vu_non_mac(rsp, imm)
-                                }
-                        },
-                    false ->
-                        match opcode < 6u8 {
-                            true ->
-                                match opcode == 4u8 {
-                                    true -> |vmem|::exec_swc2(rsp, imm),
-                                    false -> {
-                                        rsp.gpr[target_register] = rsp.gpr[source_register] +% imm;
-                                        rsp.gpr[0] = 0u32;
-                                    }
-                                },
-                            false ->
-                                match opcode == 6u8 {
-                                    true -> {
-                                        let addr: u32 = rsp.gpr[source_register] +% imm;
-                                        rsp.gpr[target_register] = ((rsp.dmem[(addr & 0x0FFFu32) as u64] as u32) <<% 24u32) | ((rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] as u32) <<% 16u32) | ((rsp.dmem[((addr +% 2u32) & 0x0FFFu32) as u64] as u32) <<% 8u32) | (rsp.dmem[((addr +% 3u32) & 0x0FFFu32) as u64] as u32);
-                                        rsp.gpr[0] = 0u32;
-                                    },
-                                    false -> {
-                                        let addr: u32 = rsp.gpr[source_register] +% imm;
-                                        let stored_value: u32 = rsp.gpr[target_register];
-                                        rsp.dmem[(addr & 0x0FFFu32) as u64] = ((stored_value >> 24u32) & 0xFFu32) as u8;
-                                        rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] = ((stored_value >> 16u32) & 0xFFu32) as u8;
-                                        rsp.dmem[((addr +% 2u32) & 0x0FFFu32) as u64] = ((stored_value >> 8u32) & 0xFFu32) as u8;
-                                        rsp.dmem[((addr +% 3u32) & 0x0FFFu32) as u64] = (stored_value & 0xFFu32) as u8;
-                                    }
-                                }
-                        }
-                },
-            false ->
-                match opcode >= 28u8 {
-                    true ->
-                        match slow_op {
-                            true -> {
-                                rsp.pc = n_pc;
-                                rsp.branch_pending = false;
-                                rsp.branch_target = 0u32;
-                                rsp.burst_dp_offset = (executed & 0x00FF_FFFFu64) as u32;
-                                |scalar|::execute_rsp_instruction(rsp, rdp, io, rdram, rdram_hidden, imm, instr_pc);
-                                n_pc = rsp.pc & 0x0FFCu32;
-                                n_bp = rsp.branch_pending;
-                                n_bt = rsp.branch_target & 0x0FFCu32;
-                            },
-                            false ->
-                                match opcode < 30u8 {
-                                    true ->
-                                        match opcode == 28u8 {
-                                            true ->
-                                                match rsp.gpr[source_register] == rsp.gpr[target_register] {
-                                                    true -> {
-                                                        n_bp = true;
-                                                        n_bt = imm;
-                                                    },
-                                                    false -> {}
-                                                },
-                                            false ->
-                                                match rsp.gpr[source_register] != rsp.gpr[target_register] {
-                                                    true -> {
-                                                        n_bp = true;
-                                                        n_bt = imm;
-                                                    },
-                                                    false -> {}
-                                                }
-                                        },
-                                    false ->
-                                        match opcode == 30u8 {
-                                            true -> {
-                                                n_bp = true;
-                                                n_bt = imm;
-                                            },
-                                            false ->
-                                                match opcode == 31u8 {
-                                                    true -> {
-                                                        rsp.gpr[31] = (instr_pc +% 8u32) & 0x0FFCu32;
-                                                        n_bp = true;
-                                                        n_bt = imm;
-                                                    },
-                                                    false -> {
-                                                        n_bp = true;
-                                                        n_bt = rsp.gpr[source_register] & 0x0FFCu32;
-                                                    }
-                                                }
-                                        }
-                                }
-                        },
-                    false ->
-                        match opcode < 18u8 {
-                            true ->
-                                match opcode < 13u8 {
-                                    true ->
-                                        match opcode {
-                                            8u8 -> {
-                                                let addr: u32 = rsp.gpr[source_register] +% imm;
-                                                let halfword: u32 = ((rsp.dmem[(addr & 0x0FFFu32) as u64] as u32) <<% 8u32) | (rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] as u32);
-                                                rsp.gpr[target_register] = match (halfword & 0x8000u32) != 0u32 {
-                                                    true -> halfword | 0xFFFF_0000u32,
-                                                    false -> halfword
-                                                };
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            9u8 -> {
-                                                let addr: u32 = rsp.gpr[source_register] +% imm;
-                                                rsp.gpr[target_register] = ((rsp.dmem[(addr & 0x0FFFu32) as u64] as u32) <<% 8u32) | (rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] as u32);
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            10u8 -> {
-                                                let addr: u32 = rsp.gpr[source_register] +% imm;
-                                                let stored_value: u32 = rsp.gpr[target_register];
-                                                rsp.dmem[(addr & 0x0FFFu32) as u64] = ((stored_value >> 8u32) & 0xFFu32) as u8;
-                                                rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] = (stored_value & 0xFFu32) as u8;
-                                            },
-                                            11u8 -> {
-                                                let loaded_byte: u32 = rsp.dmem[((rsp.gpr[source_register] +% imm) & 0x0FFFu32) as u64] as u32;
-                                                rsp.gpr[target_register] = match (loaded_byte & 0x80u32) != 0u32 {
-                                                    true -> loaded_byte | 0xFFFF_FF00u32,
-                                                    false -> loaded_byte
-                                                };
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            _ -> {
-                                                rsp.gpr[target_register] = rsp.dmem[((rsp.gpr[source_register] +% imm) & 0x0FFFu32) as u64] as u32;
-                                                rsp.gpr[0] = 0u32;
-                                            }
-                                        },
-                                    false ->
-                                        match opcode {
-                                            13u8 -> {
-                                                rsp.dmem[((rsp.gpr[source_register] +% imm) & 0x0FFFu32) as u64] = (rsp.gpr[target_register] & 0xFFu32) as u8;
-                                            },
-                                            14u8 -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] | imm;
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            15u8 -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] & imm;
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            16u8 -> {
-                                                rsp.gpr[target_register] = imm;
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            _ -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] ^ imm;
-                                                rsp.gpr[0] = 0u32;
-                                            }
-                                        }
-                                },
-                            false ->
-                                match opcode < 23u8 {
-                                    true ->
-                                        match opcode {
-                                            18u8 -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] <<% (register_or_shift as u32);
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            19u8 -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] >>% (register_or_shift as u32);
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            20u8 -> {
-                                                rsp.gpr[target_register] = |scalar|::rsp_sra32(rsp.gpr[source_register], register_or_shift as u32);
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            21u8 -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] +% rsp.gpr[register_or_shift];
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            _ -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] -% rsp.gpr[register_or_shift];
-                                                rsp.gpr[0] = 0u32;
-                                            }
-                                        },
-                                    false ->
-                                        match opcode {
-                                            23u8 -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] & rsp.gpr[register_or_shift];
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            24u8 -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] | rsp.gpr[register_or_shift];
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            25u8 -> {
-                                                rsp.gpr[target_register] = rsp.gpr[source_register] ^ rsp.gpr[register_or_shift];
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            26u8 -> {
-                                                rsp.gpr[target_register] = match (rsp.gpr[source_register] ^ 0x8000_0000u32) < (rsp.gpr[register_or_shift] ^ 0x8000_0000u32) {
-                                                    true -> 1u32,
-                                                    false -> 0u32
-                                                };
-                                                rsp.gpr[0] = 0u32;
-                                            },
-                                            _ -> {
-                                                rsp.gpr[target_register] = match rsp.gpr[source_register] < rsp.gpr[register_or_shift] {
-                                                    true -> 1u32,
-                                                    false -> 0u32
-                                                };
-                                                rsp.gpr[0] = 0u32;
-                                            }
-                                        }
-                                }
-                        }
-                }
+        let next_pc_state: u64 = match opcode >= 38u8 {
+            true -> exec_branch_uop(rsp, opcode, instr_pc, n_pc, (micro_op >> 6u64) & 0x1Fu64, (micro_op >> 11u64) & 0x1Fu64, (micro_op >> 32u64) as u32),
+            false -> {
+                exec_non_branch_uop(rsp, micro_op);
+                (n_pc & 0x0FFCu32) as u64
+            }
         };
-        let halt_or_sstep: bool8 = slow_op && ((rsp.status & (|registers|::SP_STATUS_HALT | |registers|::SP_STATUS_SSTEP)) != 0u32);
-        match slow_op && ((rsp.status & |registers|::SP_STATUS_SSTEP) != 0u32) {
-            true -> {
-                rsp.status = rsp.status | |registers|::SP_STATUS_HALT;
-            },
-            false -> {}
-        };
-        let stop_now: bool8 = halt_or_sstep || rdp.pending_gpu_flush;
         let next_rem: u64 = remaining - 1u64;
-        transition stop_now || (next_rem == 0u64) {
-            true -> flush_and_return(rsp, n_pc, n_bp, n_bt, next_exec),
-            false -> run_fast_loop(rsp, rdp, io, rdram, rdram_hidden, n_pc, n_bp, n_bt, next_rem, next_exec)
+        transition next_rem == 0u64 {
+            true -> flush_packed_and_return(rsp, next_pc_state),
+            false -> run_fast_burst(rsp, next_pc_state, next_rem)
+        }
+    }
+
+    machine flush_packed_and_return(
+        rsp: @mutable |registers|::RspState,
+        pc_state: u64
+    ) -> u64
+        ensures result == 0u64
+        reaches none {
+        rsp.pc = (pc_state & 0x0FFCu64) as u32;
+        rsp.branch_pending = (pc_state & 0x1000u64) != 0u64;
+        rsp.branch_target = ((pc_state >> 13u64) & 0x0FFCu64) as u32;
+        0u64
+    }
+
+    // Single collapsed entry for all fast non-branch uops (opcode < 38).
+    machine exec_non_branch_uop(
+        rsp: @mutable |registers|::RspState,
+        micro_op: u64
+    )
+        reaches none {
+        let opcode: u8 = (micro_op & 0x3Fu64) as u8;
+        let a: u64 = (micro_op >> 6u64) & 0x1Fu64;
+        let b: u64 = (micro_op >> 11u64) & 0x1Fu64;
+        let c: u64 = (micro_op >> 16u64) & 0x1Fu64;
+        let imm: u32 = (micro_op >> 32u64) as u32;
+        transition opcode {
+            0u8 -> {},
+            1u8 -> |broadcast|::run_mac_scalar(rsp, b * 8u64, a * 8u64, rsp.vpr[(imm & 0xFFu32) as u64], c as u32),
+            2u8 -> |direct|::run_mac_direct_vv(rsp, b * 8u64, c * 8u64, a * 8u64, imm),
+            3u8 -> |vu|::exec_vu_mac_general_raw(rsp, imm),
+            4u8 -> |vu|::exec_vu_non_mac(rsp, imm),
+            5u8 -> |loads|::load_lqv(rsp, a as u32, 0u32, rsp.gpr[b] +% imm),
+            6u8 -> |stores|::store_sqv(rsp, a as u32, 0u32, rsp.gpr[b] +% imm),
+            7u8 -> |vmem|::exec_lwc2(rsp, imm),
+            8u8 -> |vmem|::exec_swc2(rsp, imm),
+            9u8 -> exec_addiu(rsp, a, b, imm),
+            10u8 -> exec_lw(rsp, a, b, imm),
+            11u8 -> exec_sw(rsp, a, b, imm),
+            _ -> dispatch_cold_non_branch(rsp, opcode, a, b, c, imm)
+        }
+
+        machine dispatch_cold_non_branch(rsp: @mutable |registers|::RspState, opcode: u8, a: u64, b: u64, c: u64, imm: u32)
+            requires a < 32u64 && b < 32u64 && c < 32u64
+            reaches none {
+            transition opcode < 22u8 {
+                true -> exec_scalar_mem_imm(rsp, opcode, a, b, imm),
+                false -> exec_scalar_alu(rsp, opcode, a, b, c, imm)
+            }
+        }
+
+        machine exec_addiu(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32)
+            requires a < 32u64 && b < 32u64
+            reaches none {
+            rsp.gpr[a] = rsp.gpr[b] +% imm;
+            rsp.gpr[0] = 0u32;
+        }
+
+        machine exec_lw(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32)
+            requires a < 32u64 && b < 32u64
+            reaches none {
+            let addr: u32 = rsp.gpr[b] +% imm;
+            rsp.gpr[a] = ((rsp.dmem[(addr & 0x0FFFu32) as u64] as u32) <<% 24u32)
+                | ((rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] as u32) <<% 16u32)
+                | ((rsp.dmem[((addr +% 2u32) & 0x0FFFu32) as u64] as u32) <<% 8u32)
+                | (rsp.dmem[((addr +% 3u32) & 0x0FFFu32) as u64] as u32);
+            rsp.gpr[0] = 0u32;
+        }
+
+        machine exec_sw(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32)
+            requires a < 32u64 && b < 32u64
+            reaches none {
+            let addr: u32 = rsp.gpr[b] +% imm;
+            let v: u32 = rsp.gpr[a];
+            rsp.dmem[(addr & 0x0FFFu32) as u64] = ((v >> 24u32) & 0xFFu32) as u8;
+            rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] = ((v >> 16u32) & 0xFFu32) as u8;
+            rsp.dmem[((addr +% 2u32) & 0x0FFFu32) as u64] = ((v >> 8u32) & 0xFFu32) as u8;
+            rsp.dmem[((addr +% 3u32) & 0x0FFFu32) as u64] = (v & 0xFFu32) as u8;
+        }
+    }
+
+    machine exec_scalar_mem_imm(
+        rsp: @mutable |registers|::RspState,
+        opcode: u8,
+        a: u64,
+        b: u64,
+        imm: u32
+    )
+        requires a < 32u64 && b < 32u64
+        reaches none {
+        transition opcode {
+            12u8 -> do_lh(rsp, a, b, imm),
+            13u8 -> do_lhu(rsp, a, b, imm),
+            14u8 -> do_sh(rsp, a, b, imm),
+            15u8 -> do_lb(rsp, a, b, imm),
+            16u8 -> do_lbu(rsp, a, b, imm),
+            17u8 -> do_sb(rsp, a, b, imm),
+            18u8 -> do_ori(rsp, a, b, imm),
+            19u8 -> do_andi(rsp, a, b, imm),
+            20u8 -> do_lui(rsp, a, imm),
+            _ -> do_xori(rsp, a, b, imm)
+        }
+
+        machine do_lh(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32) requires a < 32u64 && b < 32u64 reaches none {
+            let addr: u32 = rsp.gpr[b] +% imm;
+            let hw: u32 = ((rsp.dmem[(addr & 0x0FFFu32) as u64] as u32) <<% 8u32) | (rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] as u32);
+            rsp.gpr[a] = match (hw & 0x8000u32) != 0u32 { true -> hw | 0xFFFF_0000u32, false -> hw };
+            rsp.gpr[0] = 0u32;
+        }
+        machine do_lhu(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32) requires a < 32u64 && b < 32u64 reaches none {
+            let addr: u32 = rsp.gpr[b] +% imm;
+            rsp.gpr[a] = ((rsp.dmem[(addr & 0x0FFFu32) as u64] as u32) <<% 8u32) | (rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] as u32);
+            rsp.gpr[0] = 0u32;
+        }
+        machine do_sh(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32) requires a < 32u64 && b < 32u64 reaches none {
+            let addr: u32 = rsp.gpr[b] +% imm;
+            let v: u32 = rsp.gpr[a];
+            rsp.dmem[(addr & 0x0FFFu32) as u64] = ((v >> 8u32) & 0xFFu32) as u8;
+            rsp.dmem[((addr +% 1u32) & 0x0FFFu32) as u64] = (v & 0xFFu32) as u8;
+        }
+        machine do_lb(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32) requires a < 32u64 && b < 32u64 reaches none {
+            let lb: u32 = rsp.dmem[((rsp.gpr[b] +% imm) & 0x0FFFu32) as u64] as u32;
+            rsp.gpr[a] = match (lb & 0x80u32) != 0u32 { true -> lb | 0xFFFF_FF00u32, false -> lb };
+            rsp.gpr[0] = 0u32;
+        }
+        machine do_lbu(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32) requires a < 32u64 && b < 32u64 reaches none {
+            rsp.gpr[a] = rsp.dmem[((rsp.gpr[b] +% imm) & 0x0FFFu32) as u64] as u32;
+            rsp.gpr[0] = 0u32;
+        }
+        machine do_sb(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32) requires a < 32u64 && b < 32u64 reaches none {
+            rsp.dmem[((rsp.gpr[b] +% imm) & 0x0FFFu32) as u64] = (rsp.gpr[a] & 0xFFu32) as u8;
+        }
+        machine do_ori(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32) requires a < 32u64 && b < 32u64 reaches none {
+            rsp.gpr[a] = rsp.gpr[b] | imm;
+            rsp.gpr[0] = 0u32;
+        }
+        machine do_andi(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32) requires a < 32u64 && b < 32u64 reaches none {
+            rsp.gpr[a] = rsp.gpr[b] & imm;
+            rsp.gpr[0] = 0u32;
+        }
+        machine do_lui(rsp: @mutable |registers|::RspState, a: u64, imm: u32) requires a < 32u64 reaches none {
+            rsp.gpr[a] = imm;
+            rsp.gpr[0] = 0u32;
+        }
+        machine do_xori(rsp: @mutable |registers|::RspState, a: u64, b: u64, imm: u32) requires a < 32u64 && b < 32u64 reaches none {
+            rsp.gpr[a] = rsp.gpr[b] ^ imm;
+            rsp.gpr[0] = 0u32;
+        }
+    }
+
+    machine exec_scalar_alu(
+        rsp: @mutable |registers|::RspState,
+        opcode: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        imm: u32
+    )
+        requires a < 32u64 && b < 32u64 && c < 32u64
+        reaches none {
+        let vb: u32 = rsp.gpr[b];
+        let vc: u32 = rsp.gpr[c];
+        let res: u32 = match opcode {
+            22u8 -> vb <<% (c as u32),
+            23u8 -> vb >>% (c as u32),
+            24u8 -> |scalar|::rsp_sra32(vb, c as u32),
+            25u8 -> vb +% vc,
+            26u8 -> vb -% vc,
+            27u8 -> vb & vc,
+            28u8 -> vb | vc,
+            29u8 -> vb ^ vc,
+            30u8 -> (vb | vc) ^ 0xFFFF_FFFFu32,
+            31u8 -> match (vb ^ 0x8000_0000u32) < (vc ^ 0x8000_0000u32) { true -> 1u32, false -> 0u32 },
+            32u8 -> match vb < vc { true -> 1u32, false -> 0u32 },
+            33u8 -> match (vb ^ 0x8000_0000u32) < (imm ^ 0x8000_0000u32) { true -> 1u32, false -> 0u32 },
+            34u8 -> match vb < imm { true -> 1u32, false -> 0u32 },
+            35u8 -> vc <<% (vb & 31u32),
+            36u8 -> vc >>% (vb & 31u32),
+            _ -> |scalar|::rsp_sra32(vc, vb & 31u32)
+        };
+        rsp.gpr[a] = res;
+        rsp.gpr[0] = 0u32;
+    }
+
+    machine exec_branch_uop(
+        rsp: @mutable |registers|::RspState,
+        opcode: u8,
+        instr_pc: u32,
+        n_pc: u32,
+        a: u64,
+        b: u64,
+        imm: u32
+    ) -> u64
+        requires a < 32u64 && b < 32u64
+        reaches none {
+        let vb: u32 = rsp.gpr[b];
+        let va: u32 = rsp.gpr[a];
+        transition opcode {
+            38u8 -> pack_pc_state(n_pc, vb == va, imm),
+            39u8 -> pack_pc_state(n_pc, vb != va, imm),
+            40u8 -> pack_pc_state(n_pc, (vb == 0u32) || ((vb & 0x8000_0000u32) != 0u32), imm),
+            41u8 -> pack_pc_state(n_pc, (vb != 0u32) && ((vb & 0x8000_0000u32) == 0u32), imm),
+            42u8 -> pack_pc_state(n_pc, (vb & 0x8000_0000u32) != 0u32, imm),
+            43u8 -> pack_pc_state(n_pc, (vb & 0x8000_0000u32) == 0u32, imm),
+            44u8 -> pack_pc_state(n_pc, true, imm),
+            45u8 -> do_jal(rsp, instr_pc, n_pc, imm),
+            46u8 -> pack_pc_state(n_pc, true, vb & 0x0FFCu32),
+            _ -> do_jalr(rsp, instr_pc, n_pc, a, vb & 0x0FFCu32)
+        }
+
+        machine do_jal(rsp: @mutable |registers|::RspState, instr_pc: u32, n_pc: u32, imm: u32) -> u64 reaches none {
+            rsp.gpr[31] = (instr_pc +% 8u32) & 0x0FFCu32;
+            pack_pc_state(n_pc, true, imm)
+        }
+
+        machine do_jalr(rsp: @mutable |registers|::RspState, instr_pc: u32, n_pc: u32, a: u64, jt: u32) -> u64
+            requires a < 32u64
+            reaches none {
+            rsp.gpr[a] = (instr_pc +% 8u32) & 0x0FFCu32;
+            rsp.gpr[0] = 0u32;
+            pack_pc_state(n_pc, true, jt)
         }
     }
 }
