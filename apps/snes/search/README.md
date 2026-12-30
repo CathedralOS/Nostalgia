@@ -198,3 +198,14 @@ On the same Windows x86-64 host with concurrent builds, the shared checkpoint sa
 | F-Zero, 2,048 | Chained Tier 2 | 4,496 | 21,401 | 4.76× | 20,111 |
 
 F-Zero used the US image, mute city fleet tape, warm-up 1490 and WRAM byte 148. It shared 307,222 clocks. Both verification modes matched all tickets for both images. The shared Mario Tier 1 probe was 8.00% of batch time. F-Zero's compact probe reached 48.81%. The probe includes worker dispatch, so interpret it as a separate cost estimate on this busy host. The fastest engine depends on the workload.
+
+For 256 Mario branches of 26 fields each, the same three paired rounds produced these medians in fields/s. Both verification passes matched all 256 serial results and the original ordered digest.
+
+| Engine | Original, 1 worker | Shared, 1 worker | Original, 24 workers | Shared, 24 workers |
+| --- | ---: | ---: | ---: | ---: |
+| Compact | 314 | 440 | 8,267 | 10,439 |
+| Tier 1 | 515 | 389 | 9,732 | 9,550 |
+| Single-block Tier 2 | 538 | 520 | 10,904 | 11,862 |
+| Chained Tier 2 | 513 | 740 | 10,468 | 10,382 |
+
+The shared segment covers roughly 3.3% of the emulated time in a 26-field branch. The ranges overlap and the host remained saturated. The one-field target of 15,000 candidates/s was met. The longer targets of 2,000 fields/s on one worker and 25,000 aggregate remain open. Keep sharing opt-in and measure representative checkpoint workloads before selecting an engine.
