@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,536 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 44 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 45 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,547 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 38 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 40 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -303,6 +303,46 @@ starting at 1200 through the press at 1830.
 
 These checks cover early interaction. Later progression, audio quality,
 save retention and required accessories still need testing.
+
+## Cartridge save replays
+
+With the [save boards](../../consoles/genesis/core/SRAM.md#two-wire-eeprom)
+enabled, five read faults and six write faults cleared on eleven distinct
+images. All previous instruction-limit runs still reached the limit.
+There are now 116 early stops on 112 unique payloads.
+
+NBA Jam Tournament Edition was the only previous limit report to change.
+At field 1100 the movement replay previously showed blue stripes with
+the Z80 idle. It now shows the Acclaim logo with DAC and PSG activity.
+The old run continued to 1800 on the stripes. The new run stops after
+11,725,738 instructions with a read fault at `$CDDDDC`, PC `$263E7C`.
+Investigate the VDP DMA source before counting this as a successful boot.
+
+Both [controller runs](#controller-comparisons) completed 1,800 fields on
+all eleven images with active audio counters. For the second pair use the
+movement run through 1799. From 1800 through 2700 release both pads in
+one run. In the other hold P1 Left and press C when `field % 37 < 6`.
+
+| Image | Observations |
+| --- | --- |
+| Barkley Shut Up and Jam 2 | Player selection versus live basketball at 1800. At 2700 the ball handler moved to different parts of the court. |
+| Pelé II | Kickoff versus six seconds of play at 1800. At 2700 one camera faced the goal and the other followed a pass upfield. |
+| Evander Holyfield's Real Deal Boxing | B entered letters in the boxer name. |
+| Frank Thomas Big Hurt Baseball | Game setup versus team selection. |
+| College Slam | Title versus high scores. |
+| Mega Man The Wily Wars (Genesis Mini) | Game selection versus title. |
+| Greatest Heavyweights | Both runs showed the ring at 3:00. |
+| Jack Nicklaus' Power Challenge Golf | Player selection in both runs. |
+| NFL Quarterback Club, NFL Quarterback Club 96 and Pelé! | Same title or start screen in each pair. |
+
+At 1800 on the movement run, count committed bytes different from
+`$FF` in the first `sram_size` bytes. Barkley, College Slam, Frank Thomas,
+Jack Nicklaus, The Wily Wars and both Pelé games changed storage.
+The remaining four still had erased devices. Initialization alone can
+write a save. The board tests cover import and export. In-game reload,
+longer progression and audio accuracy remain open. Sonic, Ristar,
+Shinobi III and Gunstar Heroes retained their 6,000-field framebuffer
+and sound counter results.
 
 ## Remaining groups
 

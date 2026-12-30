@@ -1,4 +1,4 @@
-# Cartridge backup SRAM
+# Cartridge backup memory
 
 [The device](sram.omg) models a low byte lane on a linear or banked
 cartridge. The [Sega Genesis Software Development Manual, v2.0, p. 26](https://gendev.spritesmind.net/files/md/tech/Genesis%20Software%20Development%20Manual%20%5BVersion%202.0%5D%20%5B1991-07-09%5D.pdf#page=26)
@@ -8,7 +8,7 @@ $200000–$203FFF and $200000–$20FFFF windows, respectively.
 device type and range. [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L400-L412)
 also enables separate SRAM at power-on.
 
-## Selection at power
+## Parallel memory selection at power
 
 * Require a [recognized Genesis header](../../../media/cartridges/genesis_header.omg)
   with bytes `52 41 F8 20` at $1B0. Read the inclusive big-endian addresses
@@ -19,10 +19,37 @@ also enables separate SRAM at power-on.
   The ROM mirror mask uses the supplied image length.
 * Overlap requires the switchable configuration below. In that case the
   upper 2 MiB starts in ROM mode and write protection starts clear.
-* Missing or invalid declarations leave the device disabled. No title
-  overrides, header relocation, ROM bank switching, EEPROM, high-lane
-  or 16-bit devices are inferred. Header metadata alone cannot establish
-  which board a particular game used.
+* Also accept [parallel EEPROM](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/sram.c#L46-L59)
+  with `RA F8 40` on the odd lane starting at $200001 and spanning
+  at least 512 stored bytes. Treat these ranges as byte storage with
+  immediate writes. High-lane and 16-bit devices remain unsupported.
+
+## Two-wire EEPROM
+
+[Board identification](eeprom.omg) uses the header product field, image
+length and `RA E8 40` declaration. These are heuristics based on the
+[Genesis Plus GX cartridge list](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/eeprom_i2c.c#L117-L140)
+and [bus wiring](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/eeprom_i2c.c#L582-L761).
+The header alone cannot identify the fitted memory. Some EA boards
+and a 3 MiB Acclaim board need identification even without that declaration.
+
+| Board | Chip | Clock | Data in | Data out |
+| --- | --- | --- | --- | --- |
+| Sega, up to 2 MiB | X24C01 | D1 | D0 | D0 |
+| Electronic Arts | X24C01 | D6 | D7 | D7 |
+| Acclaim 16 Mbit | X24C02 | D1 | D0 | D1 |
+| Acclaim 32 Mbit | 24C02, 04, 16 or 65 | Even byte D0 | Odd byte D0 | D0 |
+
+The first three boards decode the upper 2 MiB. On the last board
+an aligned word write in $200000–$2FFFFF selects ROM reads with D0
+set or serial reads with D0 clear. Power selects ROM. Byte writes
+drive the lines independently. The uppermost MiB stays in ROM mode.
+Unused even byte reads return $FF as an open-bus approximation.
+
+Silicon handles the pin transitions. A STOP commits pending writes
+immediately. Busy timing and write protection on the chip remain
+unmodeled. The save API below returns committed bytes in device address
+order. Copy the entire board to preserve an in-flight transaction.
 
 ## ROM pages
 
@@ -41,7 +68,7 @@ it also infers the board when the declared ROM spans `$000000–$3FFFFF`
 and the image has whole extra 512 KiB pages, up to 8 MiB total.
 This heuristic can misidentify other boards with the same layout.
 Ordinary linear cartridges ignore writes to these page registers.
-Serial save devices, extended page-zero switching and lock-on wiring
+Combining this mapper with serial saves, extended page-zero switching and lock-on wiring
 remain outside this model.
 
 ## Cartridge register zero
@@ -56,7 +83,7 @@ from SRAM restores the selected pages. At exactly 2 MiB some boards still use th
 there while preserving initial access for separate RAM. This is a board
 selection heuristic. Headers do not specify the wiring.
 
-Write a byte at $A130F1 or the low byte of a word at $A130F0. On ordinary linear boards without a switch the write has no effect. Serial save declarations remain unsupported.
+Write a byte at $A130F1 or the low byte of a word at $A130F0. On ordinary linear boards without a switch the write has no effect. The serial boards above use separate pin wiring.
 
 * D0 set selects SRAM and disconnects ROM across $200000–$3FFFFF for
   CPU, DMA and Z80 bank reads. D0 clear
@@ -70,7 +97,7 @@ Write a byte at $A130F1 or the low byte of a word at $A130F0. On ordinary linear
 
 ## Transfers and state
 
-An odd-address byte selects one stored byte. An aligned word write keeps
+For parallel storage an odd-address byte selects one stored byte. An aligned word write keeps
 only its low byte. Word reads repeat that byte in both lanes, including
 reads via the shared DMA path. This choice follows the
 [ares linear board read](https://github.com/ares-emulator/ares/blob/master/ares/md/cartridge/board/linear.cpp#L30-L40)
@@ -89,7 +116,7 @@ the bytes and mapping. `power` reconfigures both.
 
 After power, query `sram_size(@g)`. Zero means no supported device. Call
 `import_sram(@mutable g, @input[..])` before running or
-`export_sram(@g, @mutable output[..])` to save. Byte zero corresponds to
+`export_sram(@g, @mutable output[..])` to save. For parallel devices byte zero corresponds to
 the first odd address and each next byte advances two bus addresses.
 Both operations require the exact nonzero size and return false without
 copying on failure. The caller associates data with the correct image,
