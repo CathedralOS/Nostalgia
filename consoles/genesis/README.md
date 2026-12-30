@@ -86,7 +86,9 @@ The [sound bus](core/zbus.omg) stores the YM2612, two control lines and 8 KiB of
 | `$A11100` | Request bus | Cancel request | 0 when granted, 1 otherwise |
 | `$A11200` | Release reset | Assert reset | Unsupported |
 
-The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage. Transfers without a grant, RAM words, odd control addresses, instruction fetches and transfers through the banked window stop at the first unsupported access.
+The MC68000 gains access as soon as both request and reset release are high. Either going low revokes access. No delay, contention, reset pulse duration or extra wait states are modeled. RAM retains its contents across those transitions. Byte addresses `$A00000–$A01FFF` and `$A02000–$A03FFF` select the same storage.
+
+A granted, aligned word write to sound RAM stores only the high byte at the addressed location. A longword write of `$11223344` at `$A00000` stores `$11` at offset 0 and `$33` at offset 2. Both odd bytes keep their previous values. Each word is decoded separately. Transfers without a grant, RAM word reads, odd control addresses, instruction fetches and transfers through the banked window stop at the first unsupported access.
 
 With a grant, each MC68000 byte write to `$A06000–$A060FF` shifts bit 0 into the high end of the nine-bit bank latch. After nine writes, least significant bit first, `memory.sound.bank_base` gives the aligned 32 KiB base for the Z80's upper address space. Partial shifts survive bus handoff, sound reset, CPU reset and checkpoint copies. Power selects page zero. Bank reads and word writes stop.
 

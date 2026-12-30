@@ -44,6 +44,14 @@ One IOP cycle corresponds to eight EE ticks. On coincident events the EE instruc
 
 [Paired tests](tests/iop_tests.omg) execute a shared synthetic ROM. The CPUs select different code using PRId, exchange values in both directions and resume through branch and load delays. Tests also cover memory aliasing, truncated RAM and ROM, ROM writes and a sticky IOP stop.
 
+### Optional IOP ROM1
+
+Use `run_paired_with_rom1(@mutable ps2, ram, rom0, rom1, iop, budget)` from reset to attach the ROM1 filesystem as a separate immutable slice. Keep the same images across all calls. `run_paired` supplies an empty slice. The [ROM probe](../../apps/ps2_rom_probe/README.md) requires explicit input and checks the filesystem extent before attaching it.
+
+[PS2Ident](https://github.com/ps2homebrew/PS2Ident/blob/12e38fdd22bc632859d2492ee306cdcaca42793b/sysman/rom.c#L63-L106) places ROM1 at the beginning of DEV1. The [PCSX2 IOP map](https://github.com/PCSX2/pcsx2/blob/f6ed5cb1964a361da08754f734114db96d1c8327/pcsx2/IopMem.cpp#L65-L78) locates it at physical `0x1E000000`. The supported profile decodes byte, halfword and word data reads at this base and the `0x9E000000` and `0xBE000000` aliases. [SSBUSC](https://github.com/ps2dev/ps2sdk/blob/88b94d2e9f33ac94eaa78cff827dcd7b7502bb8c/iop/system/ssbusc/src/ssbusc.c#L25-L74) must retain the normal DEV1 base at `0x1F801400`. Bits 16–20 of `0x1F80100C` give the [window size exponent](https://github.com/ps2homebrew/PS2Ident/blob/12e38fdd22bc632859d2492ee306cdcaca42793b/sysman/rom.c#L26-L31). The entire read must fit both the window and the supplied bytes.
+
+The [bus](core/iop/memory.omg) limits backing to 512 KiB for this profile. Absent and oversized slices, unbacked reads, remapped bases, instruction fetches and writes fault. It adds no EE mapping, neighboring ROM regions, address mirroring or wait states. [Guest tests](tests/rom1_tests.omg) cover alias and lane selection, load delay and replay, controller settings and rejected accesses.
+
 ### IOP startup bus registers
 
 The [IOP system bus controller](core/iop/control.omg) accepts aligned data words through physical, KSEG0 and KSEG1 aliases. Silicon enforces user-mode access restrictions.
