@@ -6,6 +6,7 @@
 use {silicon_core}/fault.omg;
 use gx/gx.omg as flipper_gx;
 use core/flipper_io.omg;
+use gx/memory/bp.omg as gx_bp;
 
 machine ok_gp_ingest(
     completed: u32
@@ -49,7 +50,7 @@ public machine gx_gather_pipe_flush_burst_with_mem1(
         shift_tail(@mutable gx.gather_pipe_buf, 0u64, clamped_rem);
         gx.gather_pipe_len = clamped_rem as u32;
         gx.gather_pipe_bursts_flushed = gx.gather_pipe_bursts_flushed +% 1u64;
-        ingest_burst(gx, io, mem1, @burst, 0u64, 0u32)
+        ingest_burst(gx, io, mem1, @burst[..], 0u64, 0u32)
     }
 
     machine copy_burst(
@@ -105,49 +106,6 @@ public machine gx_gather_pipe_flush_burst_with_mem1(
         {
             buf[idx] = buf[idx + 32u64];
             shift_tail(buf, idx + 1u64, rem);
-        }
-    }
-
-    machine ingest_burst(
-        gx: @mutable |flipper_gx|::FlipperGx,
-        io: @mutable |flipper_io|::FlipperIo,
-        mem1: @[u8],
-        burst: @[u8; 32],
-        idx: u64,
-        completed: u32
-    ) -> |flipper_gx|::GxIngestResult
-        requires idx <= 32u64
-        terminates by 32u64 - idx
-        reaches none
-    {
-        transition idx < 32u64 {
-            false -> ok_gp_ingest(completed),
-            true -> step_ib(gx, io, mem1, burst, idx, completed)
-        }
-
-        machine step_ib(
-            gx: @mutable |flipper_gx|::FlipperGx,
-            io: @mutable |flipper_io|::FlipperIo,
-            mem1: @[u8],
-            burst: @[u8; 32],
-            idx: u64,
-            completed: u32
-        ) -> |flipper_gx|::GxIngestResult
-            requires idx < 32u64
-            terminates by 32u64 - idx
-            reaches none
-        {
-            let res: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_byte_with_mem1(gx, io, mem1, burst[idx]);
-            let next_done: u32 = completed +% res.commands_completed;
-            transition res.desynced {
-                true -> |flipper_gx|::GxIngestResult {
-                        fault_kind: res.fault_kind,
-                        domain: res.domain,
-                        commands_completed: next_done,
-                        desynced: true
-                    },
-                false -> ingest_burst(gx, io, mem1, burst, idx + 1u64, next_done)
-            }
         }
     }
 }
@@ -307,6 +265,46 @@ machine write_burst_to_mem1(
     }
 }
 
+// Guest MEM1 and the CP pointers retain bursts queued behind a breakpoint.
+// Run one per board step so a resumed display list or copy can flush before
+// the next burst. Never run past a second breakpoint or a malformed span.
+public machine can_resume_fifo(
+    gx: @|flipper_gx|::FlipperGx,
+    capacity: u64
+) -> bool8
+    reaches none
+{
+    let address: u64 = gx.cp.fifo_read_ptr as u64;
+    (gx.cp.fifo_rw_dist >= |flipper_gx|::GX_GATHER_PIPE_BURST_BYTES)
+        && ((gx.cp.control & |gx_bp|::CP_READ_ENABLE) != 0u16)
+        && ((gx.cp.status & |gx_bp|::CP_STATUS_BP_INT) == 0u16)
+        && !gx.pending_dl_valid && !gx.fifo_desync_detected
+        && (address + 32u64 <= capacity)
+}
+
+public machine resume_fifo(
+    gx: @mutable |flipper_gx|::FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8]
+)
+    reaches none
+{
+    let start: u64 = gx.cp.fifo_read_ptr as u64;
+    let end: u64 = start + 32u64;
+    match can_resume_fifo(@$gx, mem1.length) && (end <= mem1.length) {
+        true -> {
+            gx.cp.fifo_read_ptr = match gx.cp.fifo_read_ptr == gx.cp.fifo_end {
+                true -> gx.cp.fifo_base,
+                false -> gx.cp.fifo_read_ptr +% |flipper_gx|::GX_GATHER_PIPE_BURST_BYTES
+            };
+            gx.cp.fifo_rw_dist = gx.cp.fifo_rw_dist -| |flipper_gx|::GX_GATHER_PIPE_BURST_BYTES;
+            |gx_bp|::sync_cp_breakpoint(@mutable gx.cp, io);
+            _ = ingest_burst(gx, io, mem1, @mem1[start..end], 0u64, 0u32);
+        },
+        false -> {}
+    };
+}
+
 public machine gx_gather_pipe_flush_burst_with_mem1_mut(
     gx: @mutable |flipper_gx|::FlipperGx,
     io: @mutable |flipper_io|::FlipperIo,
@@ -363,17 +361,39 @@ public machine gx_gather_pipe_flush_burst_with_mem1_mut(
     ) -> |flipper_gx|::GxIngestResult
         reaches none
     {
-        match io.pi.fifo_write_ptr != 0u32 {
+        transition io.pi.fifo_write_ptr != 0u32 {
+            false -> ingest_burst(gx, io, @mem1[..], @burst[..], 0u64, 0u32),
+            true -> commit_configured(gx, io, mem1, burst)
+        }
+    }
+
+    machine commit_configured(
+        gx: @mutable |flipper_gx|::FlipperGx,
+        io: @mutable |flipper_io|::FlipperIo,
+        mem1: @mutable [u8],
+        burst: @[u8; 32]
+    ) -> |flipper_gx|::GxIngestResult
+        reaches none
+    {
+        let destination: u32 = advance_pi_fifo_wp(io);
+        gx.cp.fifo_write_ptr = io.pi.fifo_write_ptr & PI_FIFO_ADDR_MASK;
+        let blocked: bool8 = (gx.cp.status & |gx_bp|::CP_STATUS_BP_INT) != 0u16;
+        let paused: bool8 = (gx.cp.control & |gx_bp|::CP_READ_ENABLE) == 0u16;
+        let queued: bool8 = blocked || paused || (gx.cp.fifo_rw_dist != 0u32);
+        match queued {
             true -> {
-                _ = advance_pi_fifo_wp(io);
-                let cp_wp: u32 = io.pi.fifo_write_ptr & PI_FIFO_ADDR_MASK;
-                gx.cp.fifo_write_ptr = cp_wp;
-                gx.cp.fifo_read_ptr = cp_wp;
-                gx.cp.fifo_rw_dist = 0u32;
+                write_burst_to_mem1(mem1, destination as u64, burst);
+                gx.cp.fifo_rw_dist = gx.cp.fifo_rw_dist +| |flipper_gx|::GX_GATHER_PIPE_BURST_BYTES;
             },
-            false -> {}
+            false -> {
+                gx.cp.fifo_read_ptr = gx.cp.fifo_write_ptr;
+                |gx_bp|::sync_cp_breakpoint(@mutable gx.cp, io);
+            }
         };
-        ingest_burst_mut(gx, io, @mem1[..], burst, 0u64, 0u32)
+        transition queued {
+            true -> ok_gp_ingest(0u32),
+            false -> ingest_burst(gx, io, @mem1[..], @burst[..], 0u64, 0u32)
+        }
     }
 
     machine copy_burst_mut(
@@ -431,47 +451,47 @@ public machine gx_gather_pipe_flush_burst_with_mem1_mut(
             shift_tail_mut(buf, idx + 1u64, rem);
         }
     }
+}
 
-    machine ingest_burst_mut(
+machine ingest_burst(
+    gx: @mutable |flipper_gx|::FlipperGx,
+    io: @mutable |flipper_io|::FlipperIo,
+    mem1: @[u8],
+    burst: @[u8],
+    byte_index: u64,
+    completed: u32
+) -> |flipper_gx|::GxIngestResult
+    requires burst.length == 32u64 && byte_index <= 32u64
+    terminates by 32u64 - byte_index
+    reaches none
+{
+    transition byte_index < 32u64 {
+        false -> ok_gp_ingest(completed),
+        true -> ingest_next_byte(gx, io, mem1, burst, byte_index, completed)
+    }
+
+    machine ingest_next_byte(
         gx: @mutable |flipper_gx|::FlipperGx,
         io: @mutable |flipper_io|::FlipperIo,
         mem1: @[u8],
-        burst: @[u8; 32],
-        idx: u64,
+        burst: @[u8],
+        byte_index: u64,
         completed: u32
     ) -> |flipper_gx|::GxIngestResult
-        requires idx <= 32u64
-        terminates by 32u64 - idx
+        requires burst.length == 32u64 && byte_index < 32u64
+        terminates by 32u64 - byte_index
         reaches none
     {
-        transition idx < 32u64 {
-            false -> ok_gp_ingest(completed),
-            true -> step_ib(gx, io, mem1, burst, idx, completed)
-        }
-
-        machine step_ib(
-            gx: @mutable |flipper_gx|::FlipperGx,
-            io: @mutable |flipper_io|::FlipperIo,
-            mem1: @[u8],
-            burst: @[u8; 32],
-            idx: u64,
-            completed: u32
-        ) -> |flipper_gx|::GxIngestResult
-            requires idx < 32u64
-            terminates by 32u64 - idx
-            reaches none
-        {
-            let res: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_byte_with_mem1(gx, io, mem1, burst[idx]);
-            let next_done: u32 = completed +% res.commands_completed;
-            transition res.desynced {
-                true -> |flipper_gx|::GxIngestResult {
-                        fault_kind: res.fault_kind,
-                        domain: res.domain,
-                        commands_completed: next_done,
-                        desynced: true
-                    },
-                false -> ingest_burst_mut(gx, io, mem1, burst, idx + 1u64, next_done)
-            }
+        let ingested: |flipper_gx|::GxIngestResult = |flipper_gx|::gx_ingest_byte_with_mem1(gx, io, mem1, burst[byte_index]);
+        let next_done: u32 = completed +% ingested.commands_completed;
+        transition ingested.desynced {
+            true -> |flipper_gx|::GxIngestResult {
+                    fault_kind: ingested.fault_kind,
+                    domain: ingested.domain,
+                    commands_completed: next_done,
+                    desynced: true
+                },
+            false -> ingest_burst(gx, io, mem1, burst, byte_index + 1u64, next_done)
         }
     }
 }
