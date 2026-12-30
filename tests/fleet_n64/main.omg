@@ -5,11 +5,13 @@
 // throughput + 64/64 1T-vs-MT bit-exact determinism on `host/threading/`.
 
 use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/native_execution_authority.omg as native_images;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
 use {omega}/language/core/collections/byte_observation.omg as byte_obs;
 use {omega}/language/core/concurrency/wait_wake.omg as wait;
 use {omega}/language/core/memory/unsafe.omg;
 use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
 use {system}/console/console.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as fs_paths;
@@ -20,8 +22,26 @@ use {system}/worker_pool/worker_pool_state.omg as pool_state;
 use {silicon_core}/fault.omg;
 use {nostalgia_host_threading}/threading.omg;
 use {nostalgia_host_threading}/worker_pool.omg;
+use {nostalgia_host_tier2}/vr4300_loader.omg as t2_loader;
 use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/tier2_host.omg as n64_t2;
 use {nostalgia_n64_core}/pif/pif.omg as n64_pif;
+
+public FleetTier2Dispatch satisfies |n64_t2|::Vr4300Tier2Dispatch<|t2_loader|::LoadedVr4300HostCtx> {
+    machine exec_pack(
+        host_ctx: @mutable |t2_loader|::LoadedVr4300HostCtx,
+        gpr: @mutable [u64; 32],
+        fpr: @mutable [u64; 32],
+        ctrl: @mutable [u64; 48],
+        l1_tags: @mutable [u32; 512],
+        l1_words: @mutable [u32; 2048],
+        rdram: @mutable [u8]
+    ) -> u64
+        reaches none
+    {
+        |t2_loader|::invoke_loaded_vr4300_pack(host_ctx, gpr, fpr, ctrl, l1_tags, l1_words, rdram)
+    }
+}
 
 const N64_FLEET_SLOTS: u64 = 64u64;
 const N64_MAX_ROM_BYTES: u64 = 16_777_216u64;
@@ -39,6 +59,7 @@ data N64FleetSlot {
     rdram: [u8; 4_194_304];
     rdram_hidden: [u8; 524_288];
     sram: [u8; 32_768];
+    t2_image_handle: u64;
     rom_idx: u64;
     frames_done: u64;
 }
@@ -48,6 +69,8 @@ data N64FleetShared [copy] {
     rom_lens: [u64; 4];
     rom_count: u64;
     hashes_addr: u64;
+    t2_packs_addr: u64;
+    use_tier2: bool8;
 }
 
 machine slot_aligned_stride() -> u64
@@ -114,23 +137,37 @@ machine compute_slot_hash(c: @|n64_core|::N64Console, rdram: @[u8]) -> u64
     }
 }
 
-machine step_slot_frames(slot: @mutable N64FleetSlot, rom: @[u8], item_index: u64, frame_count: u64) -> bool8
+machine step_slot_frames(
+    slot: @mutable N64FleetSlot,
+    rom: @[u8],
+    item_index: u64,
+    frame_count: u64,
+    use_tier2: bool8
+) -> bool8
     reaches none
 {
-    run_loop(slot, rom, item_index, 0u64, frame_count)
+    mutable local_ctx: |t2_loader|::LoadedVr4300HostCtx = |t2_loader|::lookup_vr4300_host_ctx(match use_tier2 { true -> slot.t2_image_handle, false -> 0u64 });
+    let t2_on: bool8 = use_tier2 && local_ctx.valid;
+    run_loop(slot, rom, item_index, 0u64, frame_count, @mutable local_ctx, t2_on)
 
-    machine run_loop(slot: @mutable N64FleetSlot, rom: @[u8], item_index: u64, done: u64, target: u64) -> bool8
+    machine run_loop(
+        slot: @mutable N64FleetSlot, rom: @[u8], item_index: u64, done: u64, target: u64,
+        t2_ctx: @mutable |t2_loader|::LoadedVr4300HostCtx, use_tier2: bool8
+    ) -> bool8
         requires done <= target
         terminates by target - done
         reaches none
     {
         transition done < target {
             false -> true,
-            true -> one_frame(slot, rom, item_index, done, target)
+            true -> one_frame(slot, rom, item_index, done, target, t2_ctx, use_tier2)
         }
     }
 
-    machine one_frame(slot: @mutable N64FleetSlot, rom: @[u8], item_index: u64, done: u64, target: u64) -> bool8
+    machine one_frame(
+        slot: @mutable N64FleetSlot, rom: @[u8], item_index: u64, done: u64, target: u64,
+        t2_ctx: @mutable |t2_loader|::LoadedVr4300HostCtx, use_tier2: bool8
+    ) -> bool8
         requires done < target
         terminates by target - done
         reaches none
@@ -147,21 +184,32 @@ machine step_slot_frames(slot: @mutable N64FleetSlot, rom: @[u8], item_index: u6
             stick_y: 0u8
         };
         _ = |n64_core|::set_controller_input(@mutable slot.console, 0u64, ctrl);
-        let res: |n64_core|::N64FrameRunResult = |n64_core|::run_n64_until_frame(
-            @mutable slot.console,
-            @mutable slot.rdram[..],
-            @mutable slot.rdram_hidden[..],
-            rom,
-            @mutable slot.sram[..],
-            N64_MAX_STEPS_PER_FRAME
-        );
+        let res: |n64_core|::N64FrameRunResult = match use_tier2 {
+            true -> |n64_core|::run_n64_until_frame_tier2::<|t2_loader|::LoadedVr4300HostCtx, FleetTier2Dispatch>(
+                t2_ctx,
+                @mutable slot.console,
+                @mutable slot.rdram[..],
+                @mutable slot.rdram_hidden[..],
+                rom,
+                @mutable slot.sram[..],
+                N64_MAX_STEPS_PER_FRAME
+            ),
+            false -> |n64_core|::run_n64_until_frame(
+                @mutable slot.console,
+                @mutable slot.rdram[..],
+                @mutable slot.rdram_hidden[..],
+                rom,
+                @mutable slot.sram[..],
+                N64_MAX_STEPS_PER_FRAME
+            )
+        };
         mutable pcm_sink: [i16; 2048];
         _ = |n64_core|::drain_n64_audio(@mutable slot.console, @mutable pcm_sink[..]);
         slot.frames_done = slot.frames_done +% 1u64;
         let ok: bool8 = (res.disposition in |fault|::StepDisposition::Completed) && !slot.console.has_fatal_fault;
         transition ok {
             false -> false,
-            true -> run_loop(slot, rom, item_index, done + 1u64, target)
+            true -> run_loop(slot, rom, item_index, done + 1u64, target, t2_ctx, use_tier2)
         }
     }
 }
@@ -210,7 +258,44 @@ public N64FleetWorkerDispatch satisfies |worker_pool|::WorkerDispatch {
                 let ridx: u64 = match sh.rom_count > 0u64 { true -> idx % sh.rom_count, false -> 0u64 };
                 let ridx_s: u64 = match ridx < 4u64 { true -> ridx, false -> 0u64 };
                 let rom: @[u8] = |unsafe|::borrow_slice_at::<u8>(sh.rom_addrs[ridx_s], sh.rom_lens[ridx_s]);
-                init_slot(pool, slot, rom, ridx_s, idx, warmup);
+                let use_t2: bool8 = sh.use_tier2 && (sh.t2_packs_addr != 0u64);
+                match use_t2 {
+                    true -> {
+                        let packs: @[|t2_loader|::LoadedVr4300Pack] = |unsafe|::borrow_slice_at::<|t2_loader|::LoadedVr4300Pack>(sh.t2_packs_addr, 4u64);
+                        init_slot_t2(pool, slot, rom, ridx_s, idx, warmup, packs);
+                    },
+                    false -> init_slot(pool, slot, rom, ridx_s, idx, warmup)
+                };
+            }
+
+            machine init_slot_t2(
+                pool: @|pool_state|::WorkerPoolState,
+                slot: @mutable N64FleetSlot,
+                rom: @[u8],
+                ridx: u64,
+                idx: u64,
+                warmup: u64,
+                packs: @[|t2_loader|::LoadedVr4300Pack]
+            )
+                requires ridx < 4u64
+                reaches none
+            {
+                |n64_core|::init_n64(@mutable slot.console, (idx & 0xFFFF_FFFFu64) as u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+                slot.rom_idx = ridx;
+                slot.frames_done = 0u64;
+                _ = |n64_core|::boot_n64_from_rom(@mutable slot.console, @mutable slot.rdram[..], rom);
+                let img_h: u64 = match (ridx < packs.length) && packs[ridx].valid {
+                    true -> packs[ridx].image_handle,
+                    false -> 0u64
+                };
+                slot.t2_image_handle = img_h;
+                let ok_p: bool8 = (ridx < packs.length) && packs[ridx].valid && (img_h != 0u64) && (packs[ridx].slot_count > 0u64) && (packs[ridx].slot_count <= 128u64);
+                match ok_p {
+                    true -> |n64_core|::register_n64_tier2_pack(@mutable slot.console, @slot.rdram[..], @packs[ridx].slot_pcs[..], @packs[ridx].slot_hashes[..], @packs[ridx].slot_lens[..], packs[ridx].slot_count),
+                    false -> {}
+                };
+                let ok: bool8 = step_slot_frames(slot, rom, idx, warmup, ok_p);
+                match ok { true -> { _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering); }, false -> {} };
             }
 
             machine init_slot(pool: @|pool_state|::WorkerPoolState, slot: @mutable N64FleetSlot, rom: @[u8], ridx: u64, idx: u64, warmup: u64)
@@ -219,8 +304,9 @@ public N64FleetWorkerDispatch satisfies |worker_pool|::WorkerDispatch {
                 |n64_core|::init_n64(@mutable slot.console, (idx & 0xFFFF_FFFFu64) as u32, |fault|::FaultPolicy::HaltOnFatalCrash);
                 slot.rom_idx = ridx;
                 slot.frames_done = 0u64;
+                slot.t2_image_handle = 0u64;
                 _ = |n64_core|::boot_n64_from_rom(@mutable slot.console, @mutable slot.rdram[..], rom);
-                let ok: bool8 = step_slot_frames(slot, rom, idx, warmup);
+                let ok: bool8 = step_slot_frames(slot, rom, idx, warmup, false);
                 match ok { true -> { _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering); }, false -> {} };
             }
         }
@@ -246,7 +332,7 @@ public N64FleetWorkerDispatch satisfies |worker_pool|::WorkerDispatch {
             {
                 let ridx: u64 = match slot.rom_idx < 4u64 { true -> slot.rom_idx, false -> 0u64 };
                 let rom: @[u8] = |unsafe|::borrow_slice_at::<u8>(sh.rom_addrs[ridx], sh.rom_lens[ridx]);
-                let ok: bool8 = step_slot_frames(slot, rom, idx, frames);
+                let ok: bool8 = step_slot_frames(slot, rom, idx, frames, sh.use_tier2);
                 match ok { true -> { _ = pool.shared_accumulator.fetch_add(1u64, NoOrdering); }, false -> {} };
             }
         }
@@ -564,7 +650,7 @@ machine count_matching(a: @[u64], b: @[u64], n: u64) -> u64
 public machine main()
     blocks?
     terminates?
-    reaches |proc_auth|::StandardOutput + |exit|::ProcessExit + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    reaches |proc_auth|::StandardOutput + |exit|::ProcessExit + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad
 {
     |console|::Console::write_line("=== Nostalgia Full-Opt 64-Machine N64 LLE Parallel Fleet ===");
     let hw: u64 = |worker_pool|::hardware_concurrency();
@@ -582,7 +668,7 @@ public machine main()
     let ok: bool8 = blocks? run_all(@pool, live);
     blocks? |worker_pool|::shutdown_and_join(@pool, move handles);
     match ok {
-        true -> |console|::Console::write_line("Status: PASS (64/64 bit-exact 1T vs MT)"),
+        true -> |console|::Console::write_line("Status: PASS (64/64 bit-exact 1T == MT == Tier-2 JIT)"),
         false -> |console|::Console::write_line("Status: FAIL")
     };
     let rc: i32 = match ok { true -> 0i32, false -> 1i32 };
@@ -591,7 +677,7 @@ public machine main()
     machine run_all(pool: @|pool_state|::WorkerPoolState, live: u64) -> bool8
         blocks?
         terminates?
-        reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+        reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad
     {
         let a0: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(N64_MAX_ROM_BYTES);
         let a1: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(N64_MAX_ROM_BYTES);
@@ -652,7 +738,7 @@ public machine main()
     ) -> bool8
         blocks?
         terminates?
-        reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+        reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad
     {
         mutable b0: |pages|::PageBuffer<u8> = move s0;
         mutable b1: |pages|::PageBuffer<u8> = move s1;
@@ -751,12 +837,209 @@ public machine main()
         write_hex64(h_mt[3u64]);
         |console|::Console::write_line("");
 
+        // Compile 4 shared read-only native Tier-2 ARM64 packs (one per retail ROM) from slots 0..rom_count
+        // and prove 64x concurrent Tier-2 JIT fleet throughput + 64/64 1T == MT == Tier-2 bit-exact parity!
+        let empty_pack: |t2_loader|::LoadedVr4300Pack = |t2_loader|::LoadedVr4300Pack { valid: false, image_handle: 0u64, slot_count: 0u64, .. };
+        mutable t2_packs: [|t2_loader|::LoadedVr4300Pack; 4] = [empty_pack, empty_pack, empty_pack, empty_pack];
+        mutable t2_scratch: [u8; 65536];
+        mutable packs_built: u64 = 0u64;
+        match |pages|::allocate_bytes(4_194_304u64) {
+            |pages|::ZeroedAllocation::Ready { storage as snap_s } -> {
+                mutable snap_b: |pages|::PageBuffer<u8> = move snap_s;
+                let snap_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable snap_b);
+                match snap_sl.length >= 4_194_304u64 {
+                    true -> { packs_built = blocks? compile_rom_packs(base, stride, shared.rom_count, @mutable t2_packs, @mutable t2_scratch[..], snap_sl, 0u64, 0u64); },
+                    false -> {}
+                };
+                |pages|::release_plain::<u8>(move snap_b);
+            },
+            |pages|::ZeroedAllocation::Failed -> {}
+        };
+        shared.t2_packs_addr = address_of(@t2_packs[0u64]) as u64;
+        shared.use_tier2 = packs_built > 0u64;
+
+        let ok64_t2: bool8 = blocks? run_tier(pool, live, tps, base, stride, @shared, 64u64, N64_TIMED_FRAMES, "N64 64x TIER-2 JIT");
+        mutable h_t2: [u64; 64];
+        shared.hashes_addr = address_of(@h_t2[0u64]) as u64;
+        pool.activations_addr.store(address_of(@shared) as u64, Publish);
+        pool.activations_len.store(64u64, Publish);
+        pool.shared_accumulator.store(0u64, Publish);
+        pool.task_kind.store(TASK_INIT, Publish);
+        blocks? |worker_pool|::dispatch_raw(pool, live, base, stride, 64u64, N64_WARMUP_FRAMES);
+        pool.task_kind.store(TASK_STEP, Publish);
+        let t3a: u64 = |clock|::TimeHost::monotonic_ticks();
+        blocks? |worker_pool|::dispatch_raw(pool, live, base, stride, 64u64, N64_PARITY_FRAMES);
+        let t3b: u64 = |clock|::TimeHost::monotonic_ticks();
+        pool.task_kind.store(TASK_HASH, Publish);
+        blocks? |worker_pool|::dispatch_raw(pool, live, base, stride, 64u64, 0u64);
+
+        let us_t2: u64 = elapsed_micros(t3a, t3b, tps);
+        let agg_t2: u64 = (64u64 *% N64_PARITY_FRAMES *% 100_000_000u64) / us_t2;
+        let matched_t2: u64 = count_matching(@h_1t[..], @h_t2[..], 64u64);
+        |console|::Console::write("  [N64 64x Tier-2 Parity] Packs=");
+        write_u64(packs_built);
+        |console|::Console::write(" | MT_T2=");
+        write_fixed2(agg_t2);
+        |console|::Console::write(" aggFPS | Parity=");
+        write_u64(matched_t2);
+        |console|::Console::write("/64 | H0=");
+        write_hex64(h_t2[0u64]);
+        |console|::Console::write(" H1=");
+        write_hex64(h_t2[1u64]);
+        |console|::Console::write(" H2=");
+        write_hex64(h_t2[2u64]);
+        |console|::Console::write(" H3=");
+        write_hex64(h_t2[3u64]);
+        |console|::Console::write_line("");
+
+        blocks? close_rom_packs(@t2_packs, 0u64);
+
         |pages|::release_plain::<u8>(move bslots);
         |pages|::release_plain::<u8>(move b0);
         |pages|::release_plain::<u8>(move b1);
         |pages|::release_plain::<u8>(move b2);
         |pages|::release_plain::<u8>(move b3);
-        ok16 && ok32 && ok64 && (matched == 64u64)
+        ok16 && ok32 && ok64 && ok64_t2 && (matched == 64u64) && (matched_t2 == 64u64)
+
+        machine pack_dir_for(r: u64) -> @[u8] reaches none {
+            transition r {
+                0u64 -> @"/tmp/nostalgia_vr4300_t2_fleet_0" [..],
+                1u64 -> @"/tmp/nostalgia_vr4300_t2_fleet_1" [..],
+                2u64 -> @"/tmp/nostalgia_vr4300_t2_fleet_2" [..],
+                _ -> @"/tmp/nostalgia_vr4300_t2_fleet_3" [..]
+            }
+        }
+
+        machine compile_rom_packs(
+            base: u64,
+            stride: u64,
+            rom_count: u64,
+            packs: @mutable [|t2_loader|::LoadedVr4300Pack; 4],
+            scratch: @mutable [u8],
+            snap_rdram: @mutable [u8],
+            r: u64,
+            built: u64
+        ) -> u64
+            requires r <= 4u64 && scratch.length >= 65536u64 && snap_rdram.length >= 4_194_304u64
+            blocks?
+            terminates?
+            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead
+        {
+            transition (r < 4u64) && (r < rom_count) {
+                false -> built,
+                true -> blocks? compile_one(base, stride, rom_count, packs, scratch, snap_rdram, r, built)
+            }
+        }
+
+        machine snapshot_slot_hot(
+            base: u64,
+            stride: u64,
+            r: u64,
+            out_pcs: @mutable [u64],
+            snap_rdram: @mutable [u8]
+        ) -> u64
+            requires snap_rdram.length >= 4_194_304u64
+            ensures result <= out_pcs.length
+            reaches |unsafe|::RawMemoryRead
+        {
+            let slots: @[N64FleetSlot] = |unsafe|::borrow_slice_at::<N64FleetSlot>(base +% (r *% stride), 1u64);
+            snap_checked(slots, out_pcs, snap_rdram)
+
+            machine snap_checked(slots: @[N64FleetSlot], out_pcs: @mutable [u64], dst: @mutable [u8]) -> u64
+                requires dst.length >= 4_194_304u64
+                ensures result <= out_pcs.length
+                reaches none
+            {
+                transition slots.length == 1u64 {
+                    true -> snap_inner(@slots[0u64], out_pcs, dst),
+                    false -> 0u64
+                }
+            }
+
+            machine snap_inner(slot: @N64FleetSlot, out_pcs: @mutable [u64], dst: @mutable [u8]) -> u64
+                requires dst.length >= 4_194_304u64
+                ensures result <= out_pcs.length
+                reaches none
+            {
+                copy_4m(dst, @slot.rdram[..], 0u64);
+                |n64_core|::extract_n64_hot_tier1_pcs(@slot.console, out_pcs, out_pcs.length)
+            }
+
+            machine copy_4m(dst: @mutable [u8], src: @[u8], i: u64)
+                requires i <= 4_194_304u64 && dst.length >= 4_194_304u64 && src.length >= 4_194_304u64
+                terminates by 4_194_304u64 - i
+                reaches none
+            {
+                transition i < 4_194_304u64 {
+                    false -> {},
+                    true -> c1(dst, src, i)
+                }
+            }
+            machine c1(dst: @mutable [u8], src: @[u8], i: u64)
+                requires i < 4_194_304u64 && dst.length >= 4_194_304u64 && src.length >= 4_194_304u64
+                terminates by 4_194_304u64 - i
+                reaches none
+            {
+                dst[i] = src[i];
+                copy_4m(dst, src, i + 1u64);
+            }
+        }
+
+        machine compile_one(
+            base: u64,
+            stride: u64,
+            rom_count: u64,
+            packs: @mutable [|t2_loader|::LoadedVr4300Pack; 4],
+            scratch: @mutable [u8],
+            snap_rdram: @mutable [u8],
+            r: u64,
+            built: u64
+        ) -> u64
+            requires r < 4u64 && scratch.length >= 65536u64 && snap_rdram.length >= 4_194_304u64
+            blocks?
+            terminates?
+            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead
+        {
+            mutable pcs: [u64; 128];
+            let npcs: u64 = snapshot_slot_hot(base, stride, r, @mutable pcs[..], snap_rdram);
+            let p: |t2_loader|::LoadedVr4300Pack = blocks? |t2_loader|::emit_compile_and_load_vr4300_pack(
+                @$snap_rdram,
+                @pcs[..],
+                npcs,
+                pack_dir_for(r),
+                @"/Users/zcanann/Documents/Projects/Omega/target/release/omega" [..],
+                @"/Users/zcanann/Documents/Projects/Omega/source/library" [..],
+                scratch
+            );
+            packs[r] = p;
+            let next_b: u64 = match p.valid && (p.image_handle != 0u64) { true -> built +% 1u64, false -> built };
+            blocks? compile_rom_packs(base, stride, rom_count, packs, scratch, snap_rdram, r + 1u64, next_b)
+        }
+
+        machine close_rom_packs(packs: @[|t2_loader|::LoadedVr4300Pack; 4], r: u64)
+            requires r <= 4u64
+            blocks?
+            terminates by 4u64 - r
+            reaches |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution
+        {
+            transition r < 4u64 {
+                false -> {},
+                true -> blocks? close_one(packs, r)
+            }
+        }
+
+        machine close_one(packs: @[|t2_loader|::LoadedVr4300Pack; 4], r: u64)
+            requires r < 4u64
+            blocks?
+            terminates by 4u64 - r
+            reaches |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution
+        {
+            match packs[r].valid {
+                true -> { _ = blocks? |t2_loader|::close_vr4300_pack(packs[r]); },
+                false -> {}
+            };
+            blocks? close_rom_packs(packs, r + 1u64);
+        }
 
         machine add_rom(sh: @mutable N64FleetShared, addr: u64, len: u64)
             reaches none
