@@ -21,7 +21,7 @@ let loaded: bool8 = |console|::load_gd(@mutable dc, ram, file, header.windows_ce
 
 The GD-ROM loader checks the Windows CE flag in IP.BIN's peripheral field. When set, it places the first 2048 bytes at `0x8CE01000` and the remaining executable at `0x8C010000`. Both ranges must fit, be disjoint and include at least one full instruction at entry. The filename has no effect on this decision. Ordinary GD-ROM files and raw images passed to `console.load` start at `0x8C010000` with no separate data sector.
 
-A successful load sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. VBR and GBR start at `0x8C000000` so the guest can install exception handlers in low RAM. These are direct-entry settings. No BIOS vectors or handlers are installed by the loader. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the loaded ranges retain their old contents, so clear RAM before a cold start.
+A successful load sets PC to `0x8C010000`, sets SR.MD for privileged access, initializes R15 to one past RAM at `0x8D000000` and clears the instruction counter. VBR and GBR start at `0x8C000000` so the guest can install exception handlers in low RAM. FPSCR starts at `0x00040001`, the SH-4 reset value. This selects round toward zero and treats subnormal operands as signed zero until the guest changes FPSCR. These are direct-entry settings. No BIOS vectors or handlers are installed by the loader. Failed loads leave the prior CPU and RAM unchanged. All bytes outside the loaded ranges retain their old contents, so clear RAM before a cold start.
 
 ### Optional system information
 
