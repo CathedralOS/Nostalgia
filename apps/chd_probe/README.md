@@ -4,7 +4,7 @@ This opt-in Windows x86-64 probe reads CHD v5 media using a native [libchdr](htt
 
 ## Build and run
 
-For a private 128 KiB [Dreamcast flash device](../../consoles/dreamcast/README.md#optional-flash-service) alongside SYSINFO and GD-ROM, use `--gdrom-flash` in place of `--gdrom`. Only this mode installs the flash vector. The call count includes handled requests that return errors. Changes last for the current run. No flash file is read or written.
+For a private 128 KiB [Dreamcast flash device](../../consoles/dreamcast/README.md#optional-flash-service) alongside SYSINFO and GD-ROM, use `--gdrom-flash` in place of `--gdrom`. To add the same device to any other GD-ROM profile, supply the instruction count and append `--with-flash` after the profile, before an optional `--trace-window`. For example, `150000000 --gdrom-g2apro-zero-pad-extended --with-flash` retains the selected AICA diagnostic behavior and installs the FLASHROM vector at `0x8C0000B8`. Both forms opt in explicitly. Duplicate requests are rejected. The call count includes handled requests that return errors. Changes last for the current run. No flash file is read or written.
 
 Use PowerShell from the Nostalgia root with Git, CMake, MSVC and Omega on PATH. Build the pinned release locally. The host reads the decoded Win64 header layout from that revision.
 
@@ -71,6 +71,18 @@ DMAREAD uses the same CHD sector window as the packet interface. A missing windo
 PIOREAD_STREAM_EX also uses the window and may request only part of a sector. The probe reports total PIO bytes separately from the current stream's starting FAD, length in sectors, consumed bytes and pending transfer bytes. A stream in progress can be waiting on the guest's own SH-4 exception handler to install a mapping.
 
 When Dreamcast execution stops on an unsupported `0xFxxx` instruction, the probe prints the SH-4 floating-point control register (FPSCR), communication register (FPUL) and exception event register (EXPEVT). Use FPSCR to distinguish single and double precision. EXPEVT can describe an earlier exception. The probe reads these registers without retrying the instruction.
+
+### Dreamcast GD trace window
+
+Append `--trace-window <start> <count>` after an explicit GD-ROM profile and instruction budget. For example, this run logs ticks 50000 through 50015 and continues to the original stop or budget.
+
+```powershell
+./build/chd-probe/omega-program.exe 'D:\Games\dreamcast.chd' 100000 --gdrom --trace-window 50000 16
+```
+
+Only this option extends the GD-ROM budget ceiling to 600,000,000. Start is a zero-based decimal tick. Use `0` for the first tick. Count is 1–4096. The requested window must fit inside the budget. Early stops can produce a partial or empty trace. The probe keeps the current sector window and retries media fetches without emitting duplicate ticks.
+
+Each `SH4` row uses hexadecimal fields. The tick and PC identify the start of a functional board step. All other fields describe its result, including the next PC, SR, stack pointer, procedure register, R0–R7 and exception registers. SR bit 30 selects privileged execution. Exception registers can retain previous values. Check the actual control transfer before attributing a fault. The trace includes both privilege levels and counts accepted interrupt and service steps under the same rules as the uninterrupted probe. Keep logs with guest state in an ignored local build directory.
 
 ### PS2 drawing diagnostics
 
