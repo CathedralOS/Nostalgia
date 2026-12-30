@@ -1,0 +1,478 @@
+// Freestanding Pure-Omega DSP Audio Health Analyzer (`reaches none`).
+//
+// Exact pure-Omega mirror of the dumb 16,384-frame 48 kHz stereo `AudioWorklet`
+// ring sink + O(1)-memory streaming DSP health analyzer enforcing:
+//   - 0 hard-zero underrun dropouts (|x| > 0.05 -> >= 12 consecutive exact zeros)
+//   - 0 ring overflows
+//   - Clipping < 0.1%
+//   - DC offset < 0.03
+//   - Bounded 2nd-difference click/pop impulse metric (popRate <= 0.25%)
+//   - Clock-rate lock within [0.985, 1.015]
+//   - Web-vs-Native RMS parity within [0.85, 1.15]
+
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+
+public const SIM_HOST_RATE: u32 = 48000u32;
+public const SIM_QUANTUM: u64 = 128u64;
+public const SIM_RING_CAP: u32 = 16384u32;
+public const SIM_RING_MASK: u32 = 16383u32;
+public const SIM_PRIME_TARGET: u32 = 2640u32; // 55 ms @ 48 kHz
+
+public data SimAudioSink {
+    l: [f32; 16384];
+    r: [f32; 16384];
+    rd: u32;
+    wr: u32;
+    primed: bool8;
+    last_l: f32;
+    last_r: f32;
+    overflows: u32;
+    starvations: u32;
+    pushed_frames: u64;
+    consumed_frames: u64;
+}
+
+public data AudioAnalyzer [copy] {
+    samples: u64;
+    sum_l: f64;
+    sum_r: f64;
+    sq_l: f64;
+    sq_r: f64;
+    clips: u64;
+    hard_zero_dropouts: u32;
+    prev_active: bool8;
+    zero_run: u32;
+    hist_l1: f64;
+    hist_l2: f64;
+    hist_r1: f64;
+    hist_r2: f64;
+    max_d2: f64;
+    pop_count: u64;
+    raw_sq_sum: f64;
+    raw_count: u64;
+}
+
+public data AudioHealthStats [copy] {
+    samples: u64;
+    rms: f64;
+    dc_offset: f64;
+    clip_pct: f64;
+    hard_zero_dropouts: u32;
+    overflows: u32;
+    starvations: u32;
+    max_d2: f64;
+    pop_rate_pct: f64;
+    clock_ratio: f64;
+    parity_ratio: f64;
+    passed: bool8;
+}
+
+machine f64_u64(
+    v: u64
+) -> f64
+    reaches none
+{
+    let i: i64 = match v > 0x7FFF_FFFF_FFFF_FFFFu64 {
+        true -> 0x7FFF_FFFF_FFFF_FFFF,
+        false -> v as i64
+    };
+    |floats|::F64::from_i64(i)
+}
+
+machine abs_f64(
+    v: f64
+) -> f64
+    reaches none
+{
+    transition v < 0.0 {
+        true -> 0.0 - v,
+        false -> v
+    }
+}
+
+public machine init_sim_sink(
+    sink: @mutable SimAudioSink
+)
+    reaches none
+{
+    sink.rd = 0u32;
+    sink.wr = 0u32;
+    sink.primed = false;
+    sink.last_l = |floats|::F32::from_f64(0.0);
+    sink.last_r = |floats|::F32::from_f64(0.0);
+    sink.overflows = 0u32;
+    sink.starvations = 0u32;
+    sink.pushed_frames = 0u64;
+    sink.consumed_frames = 0u64;
+}
+
+public machine sim_sink_avail(
+    sink: @SimAudioSink
+) -> u32
+    reaches none
+{
+    (sink.wr -% sink.rd) & SIM_RING_MASK
+}
+
+public machine sim_sink_flush(
+    sink: @mutable SimAudioSink
+)
+    reaches none
+{
+    sink.rd = 0u32;
+    sink.wr = 0u32;
+    sink.primed = false;
+}
+
+public machine sim_sink_push_f32(
+    sink: @mutable SimAudioSink,
+    interleaved: @[f32],
+    frames: u64
+)
+    reaches none
+{
+    let max_f: u64 = interleaved.length / 2u64;
+    let cap: u64 = match frames <= max_f {
+        true -> frames,
+        false -> max_f
+    };
+    sink.pushed_frames = sink.pushed_frames +% cap;
+    push_loop(sink, interleaved, 0u64, cap);
+
+    machine push_loop(
+        sink: @mutable SimAudioSink,
+        src: @[f32],
+        i: u64,
+        lim: u64
+    )
+        requires i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> step_p(sink, src, i, lim)
+        }
+    }
+
+    machine step_p(
+        sink: @mutable SimAudioSink,
+        src: @[f32],
+        i: u64,
+        lim: u64
+    )
+        requires i < lim
+        terminates by lim - i
+        reaches none
+    {
+        let o0: u64 = i *| 2u64;
+        let o1: u64 = o0 +| 1u64;
+        match (o0 < src.length) && (o1 < src.length) {
+            true -> push_sample(sink, src[o0], src[o1]),
+            false -> {}
+        };
+        push_loop(sink, src, i + 1u64, lim);
+    }
+
+    machine push_sample(
+        sink: @mutable SimAudioSink,
+        sl: f32,
+        sr: f32
+    )
+        reaches none
+    {
+        let nw: u32 = (sink.wr +% 1u32) & SIM_RING_MASK;
+        match nw == sink.rd {
+            true -> {
+                sink.rd = (sink.rd +% 1u32) & SIM_RING_MASK;
+                sink.overflows = sink.overflows +% 1u32;
+            },
+            false -> {}
+        };
+        let widx: u64 = (sink.wr & SIM_RING_MASK) as u64;
+        sink.l[widx] = sl;
+        sink.r[widx] = sr;
+        sink.wr = nw;
+    }
+}
+
+public machine analyzer_observe_raw(
+    an: @mutable AudioAnalyzer,
+    interleaved: @[f32],
+    frames: u64
+)
+    reaches none
+{
+    let n: u64 = match frames *| 2u64 <= interleaved.length {
+        true -> frames *| 2u64,
+        false -> interleaved.length
+    };
+    loop(an, interleaved, 0u64, n);
+
+    machine loop(
+        an: @mutable AudioAnalyzer,
+        src: @[f32],
+        i: u64,
+        n: u64
+    )
+        requires i <= n && n <= src.length
+        terminates by n - i
+        reaches none
+    {
+        transition i < n {
+            false -> {},
+            true -> step_r(an, src, i, n)
+        }
+    }
+
+    machine step_r(
+        an: @mutable AudioAnalyzer,
+        src: @[f32],
+        i: u64,
+        n: u64
+    )
+        requires i < n && n <= src.length
+        terminates by n - i
+        reaches none
+    {
+        let v: f64 = |floats|::F64::from_f32(src[i]);
+        an.raw_sq_sum = an.raw_sq_sum + v * v;
+        an.raw_count = an.raw_count +% 1u64;
+        loop(an, src, i + 1u64, n);
+    }
+}
+
+public machine analyzer_observe_sample(
+    an: @mutable AudioAnalyzer,
+    l: f64,
+    r: f64
+)
+    reaches none
+{
+    an.sum_l = an.sum_l + l;
+    an.sum_r = an.sum_r + r;
+    an.sq_l = an.sq_l + l * l;
+    an.sq_r = an.sq_r + r * r;
+    let al: f64 = abs_f64(l);
+    let ar: f64 = abs_f64(r);
+    match al >= 0.999 || ar >= 0.999 {
+        true -> { an.clips = an.clips +% 1u64; },
+        false -> {}
+    };
+    let mag: f64 = match al >= ar { true -> al, false -> ar };
+    match {
+        mag > 0.05 -> {
+            match an.prev_active && (an.zero_run >= 12u32) {
+                true -> { an.hard_zero_dropouts = an.hard_zero_dropouts +% 1u32; },
+                false -> {}
+            };
+            an.prev_active = true;
+            an.zero_run = 0u32;
+        },
+        l == 0.0 && r == 0.0 -> {
+            an.zero_run = an.zero_run +% 1u32;
+        },
+        _ -> {
+            match an.prev_active && (an.zero_run >= 12u32) {
+                true -> { an.hard_zero_dropouts = an.hard_zero_dropouts +% 1u32; },
+                false -> {}
+            };
+            an.zero_run = 0u32;
+        }
+    };
+    match an.samples >= 2u64 {
+        true -> {
+            let d2l: f64 = abs_f64(l - 2.0 * an.hist_l1 + an.hist_l2);
+            let d2r: f64 = abs_f64(r - 2.0 * an.hist_r1 + an.hist_r2);
+            let d2: f64 = match d2l >= d2r { true -> d2l, false -> d2r };
+            match d2 > an.max_d2 {
+                true -> { an.max_d2 = d2; },
+                false -> {}
+            };
+            match d2 > 0.65 {
+                true -> { an.pop_count = an.pop_count +% 1u64; },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    an.hist_l2 = an.hist_l1;
+    an.hist_l1 = l;
+    an.hist_r2 = an.hist_r1;
+    an.hist_r1 = r;
+    an.samples = an.samples +% 1u64;
+}
+
+// Render one 128-sample AudioWorklet quantum from `sink` and optionally feed `an`.
+public machine sim_sink_render_quantum(
+    sink: @mutable SimAudioSink,
+    an: @mutable AudioAnalyzer,
+    record: bool8
+) -> bool8
+    reaches none
+{
+    let fade: f32 = |floats|::F32::from_f64(0.992);
+    let was_primed: bool8 = sink.primed;
+    let av: u32 = sim_sink_avail(@$sink);
+    match !was_primed {
+        true ->
+            match av >= SIM_PRIME_TARGET {
+                true -> { sink.primed = true; },
+                false -> {
+                    fade_loop(sink, fade, 0u64);
+                }
+            },
+        false -> {}
+    };
+    let active: bool8 = sink.primed;
+    match active {
+        true -> {
+            sink.consumed_frames = sink.consumed_frames +% SIM_QUANTUM;
+            mutable starved: bool8 = false;
+            q_loop(sink, an, fade, record && was_primed, @mutable starved, 0u64);
+        },
+        false -> {}
+    };
+    active
+
+    machine fade_loop(
+        sink: @mutable SimAudioSink,
+        fade: f32,
+        i: u64
+    )
+        requires i <= SIM_QUANTUM
+        terminates by SIM_QUANTUM - i
+        reaches none
+    {
+        transition i < SIM_QUANTUM {
+            false -> {},
+            true -> step_f(sink, fade, i)
+        }
+    }
+
+    machine step_f(
+        sink: @mutable SimAudioSink,
+        fade: f32,
+        i: u64
+    )
+        requires i < SIM_QUANTUM
+        terminates by SIM_QUANTUM - i
+        reaches none
+    {
+        sink.last_l = sink.last_l * fade;
+        sink.last_r = sink.last_r * fade;
+        fade_loop(sink, fade, i + 1u64);
+    }
+
+    machine q_loop(
+        sink: @mutable SimAudioSink,
+        an: @mutable AudioAnalyzer,
+        fade: f32,
+        rec: bool8,
+        starved: @mutable bool8,
+        i: u64
+    )
+        requires i <= SIM_QUANTUM
+        terminates by SIM_QUANTUM - i
+        reaches none
+    {
+        transition i < SIM_QUANTUM {
+            false -> {},
+            true -> step_q(sink, an, fade, rec, starved, i)
+        }
+    }
+
+    machine step_q(
+        sink: @mutable SimAudioSink,
+        an: @mutable AudioAnalyzer,
+        fade: f32,
+        rec: bool8,
+        starved: @mutable bool8,
+        i: u64
+    )
+        requires i < SIM_QUANTUM
+        terminates by SIM_QUANTUM - i
+        reaches none
+    {
+        match sink.rd != sink.wr {
+            true -> {
+                let ridx: u64 = (sink.rd & SIM_RING_MASK) as u64;
+                sink.last_l = sink.l[ridx];
+                sink.last_r = sink.r[ridx];
+                sink.rd = (sink.rd +% 1u32) & SIM_RING_MASK;
+            },
+            false -> {
+                match !$starved {
+                    true -> {
+                        sink.starvations = sink.starvations +% 1u32;
+                        $starved = true;
+                    },
+                    false -> {}
+                };
+                sink.primed = false;
+                sink.last_l = sink.last_l * fade;
+                sink.last_r = sink.last_r * fade;
+            }
+        };
+        match rec {
+            true -> analyzer_observe_sample(an, |floats|::F64::from_f32(sink.last_l), |floats|::F64::from_f32(sink.last_r)),
+            false -> {}
+        };
+        q_loop(sink, an, fade, rec, starved, i + 1u64);
+    }
+}
+
+public machine finalize_audio_health(
+    an: @AudioAnalyzer,
+    sink: @SimAudioSink,
+    effective_run_sec: f64,
+    check_clock: bool8
+) -> AudioHealthStats
+    reaches none
+{
+    let n_safe: u64 = match an.samples > 0u64 { true -> an.samples, false -> 1u64 };
+    let nf: f64 = f64_u64(n_safe);
+    let rms: f64 = |math|::sqrt_f64((an.sq_l + an.sq_r) / (2.0 * nf));
+    let dc_l: f64 = abs_f64(an.sum_l / nf);
+    let dc_r: f64 = abs_f64(an.sum_r / nf);
+    let dc: f64 = match dc_l >= dc_r { true -> dc_l, false -> dc_r };
+    let clip_pct: f64 = (f64_u64(an.clips) * 100.0) / nf;
+    let pop_pct: f64 = (f64_u64(an.pop_count) * 100.0) / nf;
+    let expected: f64 = effective_run_sec * f64_u64(SIM_HOST_RATE as u64);
+    let clk: f64 = match expected > 1.0 {
+        true -> f64_u64(sink.pushed_frames) / expected,
+        false -> 1.0
+    };
+    let raw_rms: f64 = match an.raw_count > 0u64 {
+        true -> |math|::sqrt_f64(an.raw_sq_sum / f64_u64(an.raw_count)),
+        false -> 0.0
+    };
+    let par: f64 = match raw_rms > 0.005 {
+        true -> rms / raw_rms,
+        false -> 1.0
+    };
+    let clk_ok: bool8 = !check_clock || ((clk >= 0.985) && (clk <= 1.015));
+    let ok: bool8 = (an.hard_zero_dropouts == 0u32)
+        && (sink.overflows == 0u32)
+        && (clip_pct < 0.1)
+        && (dc < 0.03)
+        && clk_ok
+        && (pop_pct <= 0.25)
+        && (par >= 0.85) && (par <= 1.15);
+
+    AudioHealthStats {
+        samples: an.samples,
+        rms: rms,
+        dc_offset: dc,
+        clip_pct: clip_pct,
+        hard_zero_dropouts: an.hard_zero_dropouts,
+        overflows: sink.overflows,
+        starvations: sink.starvations,
+        max_d2: an.max_d2,
+        pop_rate_pct: pop_pct,
+        clock_ratio: clk,
+        parity_ratio: par,
+        passed: ok
+    }
+}
