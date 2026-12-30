@@ -18,6 +18,7 @@ build/genesis/omega-program --pal --frame 1800 game.zip build/pal.ppm 96000000 -
 build/genesis/omega-program --japan --frame 900 game.zip build/domestic.ppm
 build/genesis/omega-program --base --frame 1800 bundle.zip build/base.ppm 96000000 --tape build/start.pad
 build/genesis/omega-program --slot2 --batch 1000000 bundle.zip
+build/genesis/omega-program --jenesis --frame 3600 collection.zip build/collection.ppm 288000000 --tape build/play.pad
 ~~~
 
 Region selection comes first and applies to the whole invocation.
@@ -57,6 +58,22 @@ bundle. Put the option after the optional region flag and before the
 command or path. It applies to every path in a batch. A selection
 unavailable in the image returns error 3. Use the same slot for every
 part of a replay. The fleet runner uses the default selection.
+
+## jEnesisDS branch encoding
+
+Use `--jenesis` only for images known to use the
+[jEnesisDS branch encoding](https://gbatemp.net/threads/sonic-classic-collection-dumps-and-opcode-fixes.565585/).
+Place it after any region and slot options and before the command or
+path. It applies to every image in a batch. Reports label these runs
+`jEnesisDS`. The fleet runner and the default probe use native opcodes.
+
+The [decoder](../../media/cartridges/genesis_image.omg) treats a leading
+A or F in a cartridge opcode as a 6. No bytes change in the input or
+the borrowed image. Data, extension words, DMA and work RAM retain their
+original values. On ordinary software the option could turn intentional
+line A and line F exceptions into branches. Keep these
+[replays](compatibility.md#jenesisds-collection-replays) separate from
+hardware compatibility counts.
 
 ## Image normalization
 
