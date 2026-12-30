@@ -104,6 +104,40 @@ observed storage. Physical capacity and mirroring still need confirmation.
   [catalogued range](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L34322-L34329).
   Keep using the header for `880A916E`.
 
+## Development cartridges with large saves
+
+The NFL '95 development images use a 2 MiB ROM and an independent
+odd-byte save window starting at `$200001`. Their RA headers are
+absent, displaced by two bytes or too short for the program's data.
+Compare the [prototype declarations](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L23545-L23769)
+with the [retail window](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L23512-L23524).
+The mapping below is inferred from local CPU traces. The physical
+development boards have not been measured.
+
+| 1994 revision | Save capacity | Evidence from the program |
+| --- | ---: | --- |
+| August 10, both August 12 images, August 17 (regular), August 22 | 32 KiB | Writes team lists as groups of three low bytes for two 12-bit player numbers. Initialization accesses reach at least `$2054C8`. |
+| August 30, August 31, September 1 | 64 KiB | Clears 108 records at `$212297`, stride 82 bytes, then reads the last byte of each record during lineup selection. |
+| September 2, September 4, both September 5 images | 64 KiB | The same array starts at `$2127A7` with a stride of 94 bytes. The final odd byte is `$214F4D`. |
+| September 6–9 | 32 KiB | The array moved down to `$20D857`, ending at `$20FFFD` as in retail. |
+
+The [insertion check](expansion.omg) uses the stored checksum only to
+decide whether to calculate the full CRC. Only matching payloads select
+these boards. August 1 and 5 do not touch the save window in the
+1800-field comparison. August 17 Alt 1 tries to execute there. Leave
+all three on normal header detection. Both September 11 builds and the
+retail image already declare the 32 KiB chip.
+
+The [linear decoder](linear.omg) selects `$200000–$20FFFF` for the
+32 KiB chip. The 64 KiB chip additionally decodes A16 and extends
+through `$21FFFF`. Neither needs a bank register. A word store updates
+one low byte. A read outside the window returns to the ROM mapping.
+Existing 8 KiB saves for the undersized headers no longer match the
+required buffer length. The import API rejects them and cannot
+recover records that previously aliased each other.
+
+See the [controller and save checks](../../../apps/genesis_probe/compatibility.md#nfl-95-development-cartridges).
+
 ## Expansion registers
 
 [The cartridge mapping](linear.omg) selects an [expansion decoder](expansion.omg)

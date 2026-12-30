@@ -2017,6 +2017,82 @@ from 4431 put Aero on the opposite side of the ladder compared with
 releasing. Both runs had FM and DAC activity. The Left run kept its
 picture on the CSM build.
 
+## NFL '95 development cartridges
+
+Sixteen builds need [larger backup RAM](../../consoles/genesis/core/SRAM.md#development-cartridges-with-large-saves).
+All reached the first million both before and after the change. The
+[two 1800-field tapes](#controller-comparisons) exposed later failures.
+Each cell below counts completed runs out of 32, two per image.
+
+| Mapping | Completed runs | Builds completing both |
+| --- | ---: | ---: |
+| Previous header detection | 2 | 1 |
+| 32 KiB on all sixteen | 20 | 10 |
+| Nine 32 KiB and seven 64 KiB | 32 | 16 |
+
+The first group wrote packed roster numbers to an unpopulated or
+mirrored save range. In the August 10 image the resulting name
+copy at `$F34E` ran to `$800000`. On the August 30 through September 5
+builds the 32 KiB trial still left a second player array in ROM
+mirrors. In the September 1 build the loop at `$23EC2` read the last
+byte of each record to decide whether to exclude a player. The
+subsequent lookup read the longword four bytes before the roster
+table at `$326F0`. With the second bank present the program made
+4,428 writes and 216 reads there, all on odd addresses.
+
+For each of the sixteen movement runs a local diagnostic exported
+the full save buffer after field 1800. It differed from erased RAM.
+Import into a fresh board, reset, then export again. All sixteen
+matched byte for byte. Saving and resuming a season in the game
+remains unverified. Previously captured 8 KiB buffers are too short
+for the new mapping.
+
+### Assigning a controller
+
+The Controllers screen initially benches P1. Use export NTSC, a
+288,000,000 instruction limit, P2 released and these P1 inputs.
+Hold Start for six fields at every listed start. The two intervals
+in the Start column give pulse starts every 90 fields, inclusive.
+Add Left on the indicated fields to join the visiting team. From
+1180 press B whenever `field % 53 < 9`. Replace B with continuous
+Left or Right during the last interval and capture its final field.
+
+| Revision in 1994 | Start pulses | Join with Left | Compare Left and Right |
+| --- | --- | --- | --- |
+| August 10, both August 12, August 17 regular, August 22 | 300 and 570–1020 | 481–496 | 1701–1800 |
+| August 30 and 31 | 300 and 570–840 | 481–496 | 1701–1800 |
+| September 1 | 300–390 and 660–930 | 571–586 | 1901–2010 |
+| September 2, 4 and both September 5 | 300–480 and 750–840 | 661–676 | 1901–2010 |
+| September 6–9 | 300–570 and 840–930 | 751–766 | 1901–2010 |
+
+All sixteen pairs changed the picture after an identical prefix.
+The kick target moved across the field on September 1, 4 and 7–9.
+The other runs showed the marked player or the play moving to
+different positions. All had active FM and DAC and zero unmapped
+Z80 transfers.
+
+For a longer comparison use the same Start and join inputs, keep
+the B pattern through 1919 and omit the short direction test. From
+1920 through 3450 take the field number modulo 83. Hold A on 0–8,
+C on 30–38 and B on 60–68. Compare Left and Right on 3451–3540.
+In the August 10 replay the ball carrier ran to opposite sides.
+The September 2 game showed a seven-yard completion with different
+player positions. September 9 showed a tackle summary on Left and
+defensive play selection on Right. All 32 runs reached field 3540
+with active FM and DAC and zero unmapped Z80 transfers. Nine of the
+sixteen pairs had different final pictures. The other seven give
+no independent evidence of control at that point.
+
+The two September 11 images and retail kept their pictures and
+reports on both standard tapes. All 1,703 short scan reports matched,
+as did the 6000-field pictures and sound counters for the four
+regression games. This does not establish audio fidelity.
+
+The August 1 and 5 builds still fail with player input, respectively
+at `$DC42` copying a name and at `$102` executing header bytes. Neither
+used the save window on the original movement replay. The
+[August 17 Alt 1 call](#explicit-lane-replays) is also unresolved.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
