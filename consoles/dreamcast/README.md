@@ -287,6 +287,8 @@ On an access fault, `requested_sectors(@dc, report)` may identify a candidate da
 
 ## PowerVR display registers
 
+Start at [display.omg](core/graphics/display/display.omg) for status reads and interrupt deadlines. Follow [scan_clock.omg](core/graphics/display/scan_clock.omg) for scan geometry, half-dot timing and comparator crossings, or [scanout.omg](core/graphics/display/scanout.omg) for framebuffer pixels.
+
 The [display bus](core/graphics/display/display_bus.omg) and [palette controller](core/graphics/pvr.omg) accept aligned SH-4 longword data accesses at the following physical offsets from `0x005F8000`, including their P1 and P2 aliases. Unmapped offsets, unsupported widths, instruction fetches, writes to SPG_STATUS, strip buffer mode and external sync requests fault before mutation.
 
 | Offsets | Model |
