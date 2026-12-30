@@ -132,6 +132,63 @@ compiler from the 05825ff962779 build. US images with
 ROM loader, input and reporting with lifting disabled. The host was
 under variable CPU contention throughout.
 
+### Interpreter windows and PPU deadlines
+
+Tier 2 reached **5.68x burst by measured CPU cycles** and **1.15x
+Tier 1** across the two games. Both cleared 5x individually. Each
+ratio uses the mean cycle counts for one image, followed by a
+geometric mean across images. Wall time gave 5.95x burst on the
+contended host. Counting the entire process including setup and
+warmup gave 4.89x burst by CPU cycles.
+
+| Image | Burst Mcycles | Tier 1 Mcycles | Tier 2 Mcycles | vs burst | vs Tier 1 | Tier 2 fps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Contra | 3165.5 | 602.5 | 519.0 | 6.10x | 1.16x | 2107.5 |
+| Super Mario Bros. 3 | 3313.7 | 707.6 | 625.9 | 5.29x | 1.13x | 1514.1 |
+
+[All 148 timing samples](window-benchmark.csv) include intermediate
+trials. Use `--pairs 3` with the verifier command above to repeat the
+final comparison. The table uses the `full` rows for `final7`, six
+runs per tier per game. Tier 2 ranged from 513 to 538 Mcycles on
+Contra and 619 to 640 Mcycles on Mario. The separate `final7` paired
+round compares the previous Tier 2 build (`final6`) with this one.
+It went from 692 to 516 Mcycles on Contra and 834 to 618 on Mario.
+
+Temporary counters recorded 1,249,834 ordinary CPU steps on Mario
+and 1,168,045 on Contra in the old Tier 2 timing window. Mario alone
+made 46,848 cartridge RAM reads during deferred intervals. Those reads
+forced the PPU to finish partial rows. The board can now keep ordinary
+cartridge RAM accesses inside an interval while checking protection
+and open bus on each access. In a separate instrumented run with
+the new interpreter windows and before that RAM change, ordinary
+CPU steps fell to 379,776 on Mario and 353,710 on Contra. These
+counters were removed before timing.
+
+The same symbol sampling method as below gave the following shares
+of mapped samples. The MOS interpreter now includes window execution.
+The samples locate hot code and do not measure elapsed cycles.
+
+| Build and game | Mapped samples | PPU | Audio | MOS and console | Bus and clocking | Blocks | Other |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before / Contra | 672 | 24.7% | 23.8% | 17.9% | 22.5% | 10.1% | 1.0% |
+| After / Contra | 745 | 23.2% | 27.1% | 19.3% | 14.5% | 14.9% | 0.9% |
+| Before / Mario | 891 | 32.8% | 18.4% | 12.3% | 23.9% | 9.0% | 3.6% |
+| After / Mario | 1516 | 27.2% | 23.6% | 19.1% | 15.1% | 11.8% | 3.2% |
+
+Each paired trial alternated control, candidate, candidate and control.
+Compare within one round because the available CPU time varied.
+`tail7` allowed the PPU to complete prefetch and boundary dots.
+`linear7`, `run7` and `call7` added plain instructions, sequential
+execution and direct transfers. `window7` consolidated those paths in
+[Silicon #161](https://github.com/CathedralOS/Silicon/pull/161).
+`wram7` cut Mario from 776 to 653 Mcycles by avoiding cartridge RAM
+flushes. `quiet7` cut Contra from 646 to 529 Mcycles by grouping
+blank dots across lines. The final build also supports board-owned
+ROM and commits the sprite status sample at blank synchronization.
+Experiments with whole-row sprite selection (`rows7`), multi-tile
+shifts (`span7`) and additional bank-relative reads (`bank7`) produced
+mixed or small gains and were dropped.
+
 ### CPU cycles and fallback costs
 
 [Raw timings](cycle-benchmark.csv) include all forward/reverse samples.
