@@ -33,7 +33,7 @@ class SweepTests(unittest.TestCase):
         self.args = argparse.Namespace(
             library=root, probe=root / "probe", inventory=root / "images.csv",
             out=root / "results", steps=16, timeout=60, jobs=2, match=None, retry=False,
-            previous=None, with_zero_sq=False)
+            previous=None, with_zero_sq=False, with_romfont=False)
         self.args.probe.write_bytes(b"probe")
         self.disc = root / "Board, Test (Japan) (Disc 2) (Rev A) (Demo).chd"
         header = bytearray(124)
@@ -151,6 +151,21 @@ class SweepTests(unittest.TestCase):
         sweep.run(self.args, self.rows)
         self.assertNotIn("--with-zero-sq", launch.call_args.args[0])
         self.assertEqual(sweep.read_settings(self.args.out, self.args.inventory)["profile"], sweep.PROFILE)
+
+    @patch("sweep.subprocess.run")
+    def test_romfont_profile_is_independent_and_persistent(self, launch):
+        launch.side_effect = probe_output(BUDGET)
+        self.args.with_romfont = True
+        sweep.run(self.args, self.rows)
+        expected = [*sweep.PROFILE[:-1], "--with-romfont", "--dump-field"]
+        self.assertEqual(launch.call_args.args[0], [self.args.probe, self.disc, "16", *expected])
+        self.assertEqual(sweep.read_settings(self.args.out, self.args.inventory)["profile"], expected)
+        self.args.with_romfont = False
+        with self.assertRaisesRegex(ValueError, "run settings changed"):
+            sweep.run(self.args, self.rows)
+        launch.assert_called_once()
+        self.args.with_romfont = self.args.with_zero_sq = True
+        self.assertEqual(sweep.launch_profile(self.args)[-3:], ["--with-zero-sq", "--with-romfont", "--dump-field"])
 
     def test_run_cannot_mix_binaries_or_budgets(self):
         sweep.configure(self.args)
