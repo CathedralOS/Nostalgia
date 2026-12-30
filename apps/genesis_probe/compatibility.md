@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,637 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 2 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,638 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 1 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -1103,6 +1103,36 @@ All 30 captures had DAC activity and zero unmapped Z80 accesses.
 Audio fidelity and later rooms need further checks. The four
 6000-field anchor pictures and sound counters were unchanged.
 
+## Extended ROM and FX-Unit Yuki
+
+The 6 MiB cartridge declares a contiguous ROM ending at `$5FFFFF`.
+With the [extended window](../../consoles/genesis/core/SRAM.md#extended-linear-rom),
+it reached one million instructions at PC `$C660`. All other 1,702
+reports matched. The four 6000-field anchor replays retained their
+pictures and sound counters.
+
+Use export NTSC and leave P2 released. From field 300 press P1
+Start for six fields every 90 through 1020. The title screen is
+visible by 1200. From 1650 through 2400 press a single button when
+`field % 90 < 15`. At field 2640 Start, B and C gave identical
+title screens. Down selected Options. A advanced to dialogue in
+the laboratory. The two-thread fleet matched serial execution on
+the first 1800 fields of the A recording.
+
+Continue the A pulses through field 4050. The HUD is visible by
+3900. Compare released input with Right from 4100, adding B when
+`field % 37 < 6` and C when `field % 95 < 16`. In the released
+run Yuki stood at the starting position at both 4500 and 5400.
+Under movement the pillars scrolled past at 4500 and Yuki reached
+a staircase by 5400. Both runs recorded FM, DAC and PSG activity.
+No empty expansion accesses appeared in these gameplay captures.
+
+To pass the stairs, replace movement from field 4700 with Right
+and hold B while `field % 80 < 57`. At 5700 this reached the
+next tutorial prompt. Replacing B with C left Yuki by the stairs.
+All 30 runs completed with zero unmapped Z80 accesses. Later
+levels and audio fidelity remain unverified.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
@@ -1114,7 +1144,7 @@ The Beavis and Butt-Head beta scans 2,097,152 words starting at
 `$400000` before faulting at `$800000`, still at PC `$1E4EE`.
 The retail release completes the same replay.
 
-Of 22 files stopping early, one is firmware and four are provisionally
-classified as utilities or peripheral software. The other 17 include
-seven betas. Two oversized images still lack a supported
-layout, FX-Unit Yuki and the Virtual Console Sonic & Knuckles compilation.
+Of 21 files stopping early, one is firmware and four are provisionally
+classified as utilities or peripheral software. The other 16 include
+seven betas. The Virtual Console Sonic & Knuckles compilation is
+the only remaining unsupported image layout.
