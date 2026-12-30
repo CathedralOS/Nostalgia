@@ -1381,8 +1381,9 @@ Repeat independently for each region. Of 1,176 distinct whole-MiB
 payloads, 36 shared a size and first block with another payload.
 Only this rearrangement of the November 7 file matched a different
 payload byte for byte. The sample differs from retail at 15 bytes,
-all at `$1C8–$1D6`. Keep this comparison outside the loader. A
-matching header alone is insufficient to infer the layout.
+all at `$1C8–$1D6`. A matching header alone is insufficient to infer
+the layout. The later [explicit lane replays](#explicit-lane-replays)
+require the caller to select the order.
 
 ### Sample and retail controller checks
 
@@ -1811,6 +1812,84 @@ and Gunstar Heroes kept their pictures. Shinobi III was in the cave
 on both revisions with two lives, scoring 4700 on revision one and
 4900 on revision zero. All four had active FM, DAC and PSG with zero
 unmapped Z80 accesses. The cause of the Shinobi III divergence is open.
+
+## Explicit lane replays
+
+Both [lane options](README.md#explicit-byte-lane-layouts) use only
+the selected image. Run the whole export NTSC inventory with each
+option separately using `--batch 1000000`. Each accepted one file
+and returned error 3 for the other 1,702. The two accepted images
+have different raw hashes from retail. Independently reordering
+their bytes produced exact retail matches in both cases. The
+first-million reports matched retail after removing the mode labels.
+Treat the two files as alternate layouts in this comparison. Their
+beta labels alone do not establish distinct program revisions.
+
+The default scan retained all 1,703 previous reports, with 1,694
+files reaching the limit. Explicitly choosing the verified layout
+for each of these two files brings that to 1,696. Both map to
+programs already in the library. The four default retail anchors
+kept their pictures and sound counters at 6000 fields.
+
+* **Mortal Kombat (World) (Beta)** calls `$1FAEDA` from `$CE2`.
+  The raw image encounters an odd word access on the first instruction
+  there. Its first MiB matches the World release. In the second MiB
+  the first 512 KiB hold odd bytes and the last 512 KiB hold even
+  bytes. With `--md-tail` the checksum changes from `$2262` to
+  the stored `$4B3A`.
+* **Phantasy Star IV, November 7 beta** uses the
+  [grouped lanes](#phantasy-star-iv-layout-check) in all three MiB.
+  With `--block16` the checksum changes from `$89A0` to the stored
+  `$05CB`. Compare against the US release with no format flag.
+
+### Controller checks after lane conversion
+
+Use export NTSC with 288,000,000 instructions and P2 released. Keep
+P1 released outside the intervals below. Compare each tape against
+the corresponding retail image in default mode.
+
+For Mortal Kombat, the initial movement test showed two computer
+players with both Start prompts visible at 2180. To start a match,
+press Start for six fields every 90 fields from 300 through 1020.
+Add six-field Start presses at 1840, 2200 and 2540. Press B at
+2780–2785. From 3350, compare release with holding Right and adding
+A when the one-based field modulo 24 is below six.
+At 4100, Kano had 2000 points on the movement tape and zero on
+release. Sonya still showed the P2 Start prompt. At 5150 both had
+lost, with eight and four seconds respectively on the continue
+countdown. Switching Right to Left at 4100 while keeping the A
+pulses left Kano on the opposite side at 5150. All three paths
+matched retail with active FM and DAC, no active PSG samples and
+zero unmapped Z80 accesses.
+
+For Phantasy Star IV, reuse the
+[room and hallway tapes](#sample-and-retail-controller-checks).
+At 9800 the three runs showed the party between the tables, at
+the west wall and at the south wall. The hallway branch reached
+the adjoining room with bookshelves at 11000. All four had FM,
+DAC and PSG activity with no unmapped Z80 accesses. The pictures
+and execution reports matched retail after removing the format label.
+These tests leave combat, saves and audio fidelity open.
+
+### Two unresolved address errors
+
+In **Jurassic Park – Rampage Edition, June 22 beta**, `$6790` calls
+`$1F59B6` and `$1F59C0` attempts a long read at `$C0003F`.
+Compare against the June 30 beta at a displacement of `$4758`.
+From `$1F3836` through `$1F55FF` the even bytes match those one
+word farther ahead in the later image while the odd bytes remain
+aligned. Earlier parts alternate between aligned, shifted and
+unmatched runs. Shifting the even lane back by a word at the
+final routine exposes plausible instruction boundaries. The full
+image order is unknown. No correction was applied.
+
+In **NFL '95, August 17 Alt 1**, `$267C` calls `$2032EC` outside
+the 2 MiB image. The ROM mirror supplies code at `$32EC`. A register
+restore advances the stack past the return address, then RTS at
+`$203300` takes the odd argument `$1BBA69` as its destination.
+The other August 17 build calls `$1F3EB0` instead. Its first 24
+bytes at that address have no exact match in Alt 1. Check for a
+complete capture or evidence of a development mapping.
 
 ## Remaining groups
 
