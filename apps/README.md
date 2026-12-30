@@ -26,3 +26,4 @@ Every user-facing executable in `Nostalgia` lives under `apps/`, composing downw
 | [`chd_probe/`](chd_probe/README.md) | CHD / GD-ROM / PS2 optical boot-file probe |
 | [`ps2_rom_probe/`](ps2_rom_probe/README.md) | PS2 Emotion Engine firmware reset probe |
 | [`xbox_probe/`](xbox_probe/README.md) | Original Xbox XBE / XDVDFS guest bring-up probe |
+| [`xbox360_probe/`](xbox360_probe/README.md) | Xbox 360 flat PPC64 guest runner and 512 MiB RAM demo |
