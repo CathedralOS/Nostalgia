@@ -10,6 +10,10 @@ Inside one `sync`, the streaming bus advances the timers immediately and groups 
 
 [Echo](../dsp/echo.omg) is the only DSP writer to sound RAM. DSP phases 29 and 30 may write the left and right samples. Completing both phases on their own bus cycles ensures that a simultaneous CPU read sees the new value. Those cycles end at sound tick residues 30 and 31 modulo 32. The longest interval between them is 31 cycles, so the low five bits of the tick count minus the next DSP phase give the exact pending count. If the clocks start out of alignment, the bus advances the DSP immediately throughout that sync. No extra checkpoint fields are needed.
 
+## Timer polling
+
+After a backward branch, `stream_step` asks Silicon whether a zero load and branch pair is already at a fixed point. Both instructions must be in ordinary RAM. [The bus](memory.omg) accepts only empty timer counters and leaves every enabled divider edge, DSP echo store and deadline slice to normal execution. Skipped clocks stay pending on the same DSP stream. [Sound replay](../../../lab/sound_replay.omg) records the unaccelerated bus and compares it with this loop.
+
 ## Crossing a port observation
 
 An instruction can straddle the time at which the console samples a port. Running ahead can expose a future output. Waiting to start the instruction can hide an earlier output. A word transfer can update two ports on different cycles.
