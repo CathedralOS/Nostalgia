@@ -18,16 +18,16 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,553 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 33 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 39 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 8 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,563 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 23 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 39 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 8 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -391,13 +391,62 @@ input. All fields are counted from power.
   Right and periodic B from 3000 gave the same result at 6000.
   Input response is unverified.
 
+## Video mode and FM replays
+
+All 1,593 previous instruction-limit reports matched. Ten more distinct
+images reached the limit, leaving 100 early stops on 96 unique payloads.
+The earlier stops clustered around four hardware behaviors.
+
+* Both Swamp Thing prototypes and both Tanglewood images selected
+  [extended VRAM addressing](../../consoles/genesis/core/video/VDP.md#extended-vram-addressing).
+* Both Ultracore images and Zoop wrote a register while a fill was
+  running. The write interrupted the fill after the bytes already transferred.
+* Fix It Felix Jr. and James 'Buster' Douglas Knockout Boxing selected
+  [single-density interlace](../../consoles/genesis/core/video/VDP.md#single-density-interlace).
+  Fix It Felix Jr. then cleared the VDP test register using a read-modify-write.
+* Swamp Thing next stopped at the same [YM2612](../../consoles/genesis/core/audio/YM2612.md)
+  write as Bimini Run. They wrote zero to the unused bank 1 slot `$1A8`.
+
+All ten images completed the [two 1800-field runs](#controller-comparisons).
+Each had at least one active sound source and no unmapped Z80 transfers.
+Sonic, Ristar, Shinobi III and Gunstar Heroes matched their previous
+6000-field frames and sound reports.
+
+For longer pairs retain the original Start pulses through 1025, leave
+P2 released and use the following inputs from power. Both runs use the
+same menu presses. Only the movement run adds the indicated gameplay
+buttons. Periodic B means `field % 37 < 6` and periodic C means
+`field % 83 < 6`.
+
+* At 2700 compare Zoop, boxing and the Extras copy of Ultracore. For
+  Zoop press Start at 1200 for six fields. For boxing press C for six
+  fields every 90 from 1200 through 1920. Ultracore needs no extra
+  presses. From 2000 alternate Right when `field % 360 < 180` and Left
+  otherwise, plus periodic B and C. Player scores were 200, 3,120 and
+  100 respectively versus zero with released controls.
+* At 3600 compare the USA prototype of Swamp Thing and Bimini Run.
+  From 2000 hold Right, then Left from 2700. Add periodic B in both
+  games, periodic C for Swamp Thing and held C for Bimini Run.
+  Swamp Thing reached a cave with 350 points versus a high-score table
+  with zero. Bimini Run showed the same mission failure in both.
+  The boat had turned in the original 1800 comparison.
+* At 4800 compare Fix It Felix Jr. and both Tanglewood images, using
+  the same C presses as boxing. From 3750 hold Right when
+  `field % 360 < 260` and Up otherwise, plus periodic B and C.
+  The Tanglewood character woke on the platform in the root copy
+  and reached a wall in the Extras copy. Both controls showed sleep.
+  Fix It Felix Jr. scrolled to the right edge of the building.
+  Window repair remains unverified.
+
+These comparisons demonstrate early interaction. Longer progression,
+audio fidelity, save retention and accessory checks are still open.
+
 ## Remaining groups
 
 Fourteen reads and five writes stop at `$400000`, just past the linear
 window. Inspect the cartridge and expansion hardware before extending
 the mapping. Seven reads stop at `$A13000`. All six reads at
 `$A12001` are Sega CD firmware probes, tracked separately from games.
-The nine VDP control port stops include 128 KiB mode, interlace and
-register changes during an active fill. Of ten ZIP payloads over 4 MiB,
+Of ten ZIP payloads over 4 MiB,
 seven still lack a supported board layout. One other ZIP contains an
 interleaved SMD image.
