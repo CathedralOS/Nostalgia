@@ -1,0 +1,180 @@
+// GameCube AX command lists enter from ucode.omg on the address mail.
+// Advance looping PCM16 voices in guest memory. No host audio is generated.
+// Byte offsets describe the big-endian GameCube AX parameter block.
+use domains.omg as gc_domains;
+
+// Five milliseconds at 32 kHz. The playback rate is a 16.16 ratio.
+const AX_FRAME_SAMPLES: u64 = 160u64;
+const AX_VOICE_LIMIT: u64 = 64u64;
+const AX_VOICE_BYTES: u64 = 0xACu64;
+
+machine read_half(bytes: @[u8], offset: u64) -> u32
+    requires bytes.length >= 2u64 && offset <= bytes.length - 2u64
+    reaches none
+{
+    ((bytes[offset] as u32) <<% 8u32) | (bytes[offset + 1u64] as u32)
+}
+
+machine read_word(bytes: @[u8], offset: u64) -> u32
+    requires bytes.length >= 4u64 && offset <= bytes.length - 4u64
+    reaches none
+{
+    let high: u32 = read_half(bytes, offset);
+    let low: u32 = read_half(bytes, offset + 2u64);
+    (high <<% 16u32) | low
+}
+
+// The DSP accepts physical and PowerPC cached or uncached MEM1 addresses.
+// Reject other segments instead of folding arbitrary addresses into RAM.
+machine mem1_offset(address: u32) -> u64
+    reaches none
+{
+    let segment: u32 = address & 0xFE00_0000u32;
+    transition (segment == 0u32) || (segment == 0x8000_0000u32) || (segment == 0xC000_0000u32) {
+        true -> (address & 0x01FF_FFFFu32) as u64,
+        false -> 0xFFFF_FFFFu64
+    }
+}
+
+machine advance_voice(voice: @mutable [u8])
+    requires voice.length >= AX_VOICE_BYTES
+    reaches none
+{
+    let running: u32 = read_half(@voice[..], 0x0Eu64);
+    let stream: u32 = read_half(@voice[..], 0x10u64);
+    let looping: u32 = read_half(@voice[..], 0x6Eu64);
+    let format: u32 = read_half(@voice[..], 0x70u64);
+    let loop_start: u64 = read_word(@voice[..], 0x72u64) as u64;
+    let loop_end: u64 = read_word(@voice[..], 0x76u64) as u64;
+    let current: u64 = read_word(@voice[..], 0x7Au64) as u64;
+    let source_type: u32 = read_half(@voice[..], 8u64);
+    let ratio: u64 = match source_type == 2u32 {
+        true -> 65536u64,
+        false -> read_word(@voice[..], 0xA6u64) as u64
+    };
+    let fraction: u64 = read_half(@voice[..], 0xAAu64) as u64;
+    let phase: u64 = fraction +% (ratio *% AX_FRAME_SAMPLES);
+    let next: u64 = current +% (phase >> 16u64);
+    // Streaming voices also require a loop counter and ADPCM has a different address unit.
+    let pcm_loop: bool8 = (running == 1u32) && (stream == 0u32) && (looping == 1u32) && (format == 10u32);
+    transition pcm_loop && (source_type <= 2u32) && (current <= loop_end) && (loop_start <= loop_end) {
+        false -> {},
+        true -> commit_position(voice, loop_start, loop_end, next, phase)
+    }
+
+    machine commit_position(voice: @mutable [u8], loop_start: u64, loop_end: u64, next: u64, phase: u64)
+        requires voice.length >= AX_VOICE_BYTES && loop_start <= loop_end && loop_end <= 0xFFFF_FFFFu64
+        reaches none
+    {
+        // AX end addresses are inclusive, in sample units for PCM16.
+        let span: u64 = (loop_end - loop_start) + 1u64;
+        let position: u64 = match next > loop_end {
+            true -> loop_start +% ((next - loop_start) % span),
+            false -> next
+        };
+        voice[0x7Au64] = ((position >> 24u64) & 255u64) as u8;
+        voice[0x7Bu64] = ((position >> 16u64) & 255u64) as u8;
+        voice[0x7Cu64] = ((position >> 8u64) & 255u64) as u8;
+        voice[0x7Du64] = (position & 255u64) as u8;
+        voice[0xAAu64] = ((phase >> 8u64) & 255u64) as u8;
+        voice[0xABu64] = (phase & 255u64) as u8;
+    }
+}
+
+// Validate the chain before writing. A cycle or truncated tail must not
+// advance the same cursor repeatedly or leave earlier voices half updated.
+machine valid_chain(mem1: @[u8], address: u32, remaining: u64) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let base: u64 = mem1_offset(address);
+    transition {
+        address == 0u32 -> true,
+        (remaining > 0u64) && ((address & 1u32) == 0u32) && (base in |gc_domains|::Mem1Offset) &&
+            (mem1.length >= AX_VOICE_BYTES) && (base <= mem1.length - AX_VOICE_BYTES) -> validate_one(mem1, address, base, remaining),
+        _ -> false
+    }
+
+    machine validate_one(mem1: @[u8], address: u32, base: u64, remaining: u64) -> bool8
+        requires remaining > 0u64 && mem1.length >= AX_VOICE_BYTES && base <= mem1.length - AX_VOICE_BYTES
+        terminates by remaining
+        reaches none
+    {
+        let next: u32 = read_word(mem1, base);
+        let own_address: u32 = read_word(mem1, base + 4u64);
+        transition (own_address == address) && (next != address) {
+            true -> valid_chain(mem1, next, remaining - 1u64),
+            false -> false
+        }
+    }
+}
+
+machine process_voices(mem1: @mutable [u8], address: u32, remaining: u64)
+    terminates by remaining
+    reaches none
+{
+    let base: u64 = mem1_offset(address);
+    transition (remaining > 0u64) && (address != 0u32) && ((address & 1u32) == 0u32) &&
+        (mem1.length >= AX_VOICE_BYTES) && (base <= mem1.length - AX_VOICE_BYTES) {
+        false -> {},
+        true -> process_one(mem1, address, base, remaining)
+    }
+
+    machine process_one(mem1: @mutable [u8], address: u32, base: u64, remaining: u64)
+        requires remaining > 0u64 && mem1.length >= AX_VOICE_BYTES && base <= mem1.length - AX_VOICE_BYTES
+        terminates by remaining
+        reaches none
+    {
+        let next: u32 = read_word(@mem1[..], base);
+        let own_address: u32 = read_word(@mem1[..], base + 4u64);
+        let valid: bool8 = (own_address == address) && (next != address);
+        match valid {
+            true -> advance_voice(@mutable mem1[base..base + AX_VOICE_BYTES]),
+            false -> {}
+        };
+        transition valid {
+            true -> process_voices(mem1, next, remaining - 1u64),
+            false -> {}
+        }
+    }
+}
+
+// Support PB_ADDR followed by PROCESS, optionally preceded by SETUP.
+// Only interpret opcodes at command boundaries in the declared list.
+public machine process_pcm_list(mem1: @mutable [u8], address: u32, byte_count: u16)
+    reaches none
+{
+    let base: u64 = mem1_offset(address);
+    let size: u64 = byte_count as u64;
+    transition (base in |gc_domains|::Mem1Offset) && ((address & 1u32) == 0u32) && ((size & 1u64) == 0u64) && (size >= 8u64) &&
+        (size <= mem1.length) && (base <= mem1.length - size) {
+        false -> {},
+        true -> read_list(mem1, base, size)
+    }
+
+    machine read_list(mem1: @mutable [u8], base: u64, size: u64)
+        requires base in |gc_domains|::Mem1Offset && size >= 8u64 && size <= mem1.length && base <= mem1.length - size
+        reaches none
+    {
+        let first: u32 = read_half(@mem1[..], base);
+        transition {
+            first == 2u32 -> read_order(mem1, base),
+            (first == 0u32) && (size >= 14u64) -> read_order(mem1, base + 6u64),
+            _ -> {}
+        }
+    }
+
+    machine read_order(mem1: @mutable [u8], base: u64)
+        requires base <= 0xFFFF_FFFFu64 && mem1.length >= 8u64 && base <= mem1.length - 8u64
+        reaches none
+    {
+        let order: u32 = read_half(@mem1[..], base);
+        let head: u32 = read_word(@mem1[..], base + 2u64);
+        let process: u32 = read_half(@mem1[..], base + 6u64);
+        let valid: bool8 = (order == 2u32) && (process == 3u32) && valid_chain(@mem1[..], head, AX_VOICE_LIMIT);
+        transition valid {
+            true -> process_voices(mem1, head, AX_VOICE_LIMIT),
+            false -> {}
+        }
+    }
+}
