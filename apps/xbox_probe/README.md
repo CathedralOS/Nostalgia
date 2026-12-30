@@ -102,9 +102,12 @@ $probe = 'build/xbox-probe/nostalgia_xbox_probe.exe'
 & $probe --reset 'path/to/flash.bin' 'path/to/boot.bin'
 & $probe --reset-nv2a 'path/to/flash.bin' 'path/to/boot.bin' 40000000
 & $probe --reset-nv2a-128 'path/to/flash.bin' 'path/to/boot.bin' 40000000
+& $probe --reset-nv2a 'path/to/flash.bin' 'path/to/boot.bin' 40000000 'path/to/eeprom.bin'
 ```
 
-The optional last argument sets the step budget from 1 through 100,000,000 in decimal or hexadecimal. The default is 100,000. Execution stops on the first CPU exit. A repeated string instruction can consume multiple steps per retirement.
+The optional argument after the boot ROM sets the step budget from 1 through 100,000,000 in decimal or hexadecimal. The default is 100,000. Execution stops on the first CPU exit. A repeated string instruction can consume multiple steps per retirement.
+
+An optional final filename after an explicit budget supplies a [serial EEPROM](../../consoles/xbox/README.md#mcpx-smbus). Only an exact 256-byte image is accepted. The probe opens it read-only and uses an in-memory copy. The diagnostic reports the transfer count as `eeprom_reads` and omits the SMBus payload and general protection register dump when the EEPROM is attached. Treat EEPROM files and traces as private. Without the file the board still stops on the first EEPROM transaction.
 
 ### Observed reset progress
 
@@ -113,8 +116,10 @@ The local Complex 4627 and MCPX 1.0 pair produced these results with a 40-millio
 | Mode | RAM | Instructions retired | First stop |
 | --- | ---: | ---: | --- |
 | `--reset` | 64 MiB | 482 | NV2A BAR0 store at offset `0x10B0` |
-| `--reset-nv2a` | 64 MiB | 24,392,566 | 16-bit LPC read at `0x8004` |
-| `--reset-nv2a-128` | 128 MiB | 24,393,001 | 16-bit LPC read at `0x8004` |
+| `--reset-nv2a` without EEPROM | 64 MiB | 25,110,272 | First EEPROM read |
+| `--reset-nv2a-128` without EEPROM | 128 MiB | 25,110,707 | First EEPROM read |
+| `--reset-nv2a` with reference EEPROM | 64 MiB | 25,216,594 | ATA control port `0x3F6` |
+| `--reset-nv2a-128` with reference EEPROM | 128 MiB | 25,217,029 | ATA control port `0x3F6` |
 
 For the [PIC watchdog](../../consoles/xbox/README.md#pic-boot-watchdog), run `--reset-nv2a` with step budgets `361862`, `362155` and `362195`. The expected `pic_boot` states are `waiting`, `partial` and `verified`. These checkpoints cover the first challenge read, the first reply write and the completed exchange. The BIOS supplies both reply bytes.
 
@@ -122,7 +127,11 @@ Both [startup diagnostics](../../consoles/xbox/README.md#nv2a-startup-diagnostic
 
 Both runs disabled the MCPX overlay and completed 48 memory setup writes. The [kernel image check](diagnostics.omg) reads the PE32 header at physical `0x10000` after execution, using the [early kernel mapping](https://xboxdevwiki.net/Boot_Process). It checks the signatures, architecture, expected base, extent and entry RVA. A matching header adds `kernel_entry`, `kernel_bytes` and `pc_in_kernel`. The last field compares the linear PC with the image range. It does not walk page tables or confirm that initialization finished.
 
-Both profiles found the same 636,160-byte image with entry point `0x8005504C`. A far jump at `0x80055736` installs a code segment with inclusive `cs_limit` of `0xBFFFFFFF`. The kernel loads a bounded FS descriptor at `0x8005574A`, probes for an optional Super I/O board, writes system port B and accesses the [CMOS clock](../../consoles/xbox/README.md#legacy-lpc-ports). The kernel programs [PIT channel 0](../../consoles/xbox/README.md#legacy-interrupts) for 1 kHz (`pit_reload=1125`). Both profiles read and write back PCI configuration space, enable the host AGP command and program the NV2A request queue. They stop before the first timer pulse at a word input in the [LPC power management window](../../consoles/xbox/README.md#lpc-power-management). The next linear PC is `0x80054EB7`. Kernel initialization is incomplete.
+Both profiles found the same 636,160-byte image with entry point `0x8005504C`. A far jump at `0x80055736` installs a code segment with inclusive `cs_limit` of `0xBFFFFFFF`. The kernel loads a bounded FS descriptor at `0x8005574A`, probes for an optional Super I/O board, writes system port B and accesses the [CMOS clock](../../consoles/xbox/README.md#legacy-lpc-ports). The kernel programs [PIT channel 0](../../consoles/xbox/README.md#legacy-interrupts) for 1 kHz (`pit_reload=1125`). Both profiles read and write back PCI configuration space, enable the host AGP command and program the NV2A request queue. They enable [PM1 control and timer events](../../consoles/xbox/README.md#lpc-power-management), read the NV2A revision and request the standard A/V cable code. Both record one PIT pulse before the first EEPROM request.
+
+The reference EEPROM was a local 256-byte image from an xemu profile with the same ROM pair. The kernel read 128 words and wrote zero to [ATA device control](https://wiki.osdev.org/ATA_PIO_Mode#Device_Control_Register). The next linear PC was `0x80024F32`. Kernel initialization is incomplete. The probe has no ATA storage attached.
+
+The result depends on the EEPROM. A second generated image also received 128 reads but selected PIC LED sequence `0xA0` and reached the step budget. No specific cause is established. Neither EEPROM is bundled.
 
 Numbers in the report are decimal. For a PCI port exit, the report includes the selected bus, device, function and byte offset including the port lane. A stopped output includes the operand in `value`. Unsupported instructions report the opcode. General protection faults include ECX, EAX and EDX to diagnose register accesses.
 
@@ -158,7 +167,7 @@ Successful runs write these two lines to standard output. Failures write a diagn
 | 10 | Virtual byte ranges overlap |
 | 11 | Image falls outside guest RAM or overlaps the reserved stack |
 | 12 | More than 256 sections |
-| 13 | Reset ROM size mismatch |
+| 13 | Reset ROM or EEPROM size mismatch |
 | 14 | Entry is outside preloaded, executable file bytes |
 | 15 | CPU fault, unhandled I/O, interrupt or unsupported instruction |
 | 16 | Guest step limit reached before HLT |
