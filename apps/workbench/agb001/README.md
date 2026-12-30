@@ -10,14 +10,11 @@ Open [the standalone page](../../../site/agb001.html) to start the built-in draw
 
 ### Map a controller on the web or macOS
 
-1. Open **Settings → Controller** and press a button while the emulator has focus. Use the standalone page in a browser.
-2. **Auto** selects the Steam profile when the host identifies a Steam Controller. If Steam Input presents a generic gamepad, select **Steam Controller** manually. If the controller only moves the mouse, use a gamepad layout in [Steam Input](https://help.steampowered.com/en/faqs/view/33E8-5EDF-24E6-4CFB).
-3. Select a GBA control, then press a button or move a stick. Reusing a primary input swaps the two bindings. **Esc** cancels capture. Press buttons to see the mapped actions light up without sending them to the game. Increase **Dead zone** if the stick drifts.
-4. Close settings to play. Release any controls held during setup before using them in the game. **Reset profile** restores only the selected layout.
+1. Open **Settings → Controls** or press **Tab** and select the gamepad. The [shared remapper](../../../host/input/remap.omg) handles both keyboard and gamepad input.
+2. The default handheld layout follows the positions of the buttons. Steam Controller **B** activates handheld **A**, and **A** activates **B**. Click a control to change its binding, then press the desired input.
+3. For direct Steam Controller Puck input in a browser with WebHID, open the standalone page and choose **Settings → Connect Steam Controller**. Choose the Valve gamepad collection. **Disconnect** returns control to the standard browser gamepad path. Native hosts use the system controller API.
 
-Standard starts with A and B and a 35% stick dead zone. Steam Controller uses A and X and a 20% dead zone. The left stick mirrors the directional pad and the triggers mirror the bumpers until those bindings are reassigned. The profiles save separately in the current browser’s local storage or macOS user defaults. They do not sync across hosts.
-
-The [browser bridge](wasm.omg) passes connection state and a button mask to the [workbench](workbench.omg). The [desktop host](desktop.omg) owns native input. For grips or trackpads that a host cannot expose individually, assign them to standard controls in Steam Input.
+The [browser bridge](../common/studio_bundler/agb001_bridge.js) forwards reports to the [Omega decoder](steam_controller.omg). The host retains the shared keymap across sessions. The **Post** button opens an X composer with a public link to the console or workbench. It sends no cartridge or save data.
 
 Open **Settings → States and devices** for quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
 
@@ -45,9 +42,7 @@ The [Wasm entry points](wasm.omg) expose the display list, atlas and backdrop bu
 
 ### Check shared behavior
 
-Build [view_check_build.omg](view_check_build.omg) for the host, then run the resulting `agb001_view_check` from the repository root. The headless checks cover the workbench button, search, camera focus, all five studio views, the live CPU and VRAM readings and fullscreen. They save `build/agb001_console_check.png` and `build/agb001_studio_check.png` alongside the model snapshots.
-
-The same check swaps two small synthetic cartridges with different instructions at the same address. Each boot advances the console cache epoch so the next cached frame discards decoded instructions from the previous cartridge. The workbench also discards pending PCM on load and suppresses new audio on a CPU fault. Its stereo limiter reduces blocks above a peak of 6,144 or a mean absolute sample value of 1,536 in signed 16-bit PCM. The checks exercise normal samples, sustained noise, recovery and a full-scale transient without opening an audio device.
+Build [view_check_build.omg](view_check_build.omg) for the host, then run the resulting `agb001_view_check` from the repository root. The headless checks cover the hardware audit, mesh and clearance checks, LCD, stereo limiter, and eight diagram modes. The contact sheet and UI capture are in `build/gba_v3_views/`.
 
 To check hover feedback in the browser, sweep across **Workbench**, **Load ROM**, **Settings** and **Fullscreen display**, then move onto the console. Each button should light up in turn and fade out on exit. Repeat on **Reset view** and **Controls**. In Settings, press and release **Mute** without moving the pointer. The button should return to its hover color. Restore the original audio setting before continuing.
 
@@ -55,13 +50,28 @@ For a matching browser check, open the page, enter **Workbench**, search for **C
 
 ### Refresh the standalone page
 
-From the repository root, run the [handheld bundler](../handheld_bundler/bundle_html.omg) with the new Wasm file. The default AGB-001 template is the checked-in page. The bundler replaces only its embedded module, so the result still works offline. An explicit fourth argument selects the generic Fabrica template instead.
+From the repository root, build the [shared studio bundler](../common/studio_bundler/build.omg) and run it with the new Wasm file. It inserts the handheld bridge into the Gui host and embeds the Wasm module. The bridge draws [Omega diagram commands](diagram_canvas.omg) with Scribe outlines at display resolution. It requests physical PCB pixels on demand. The browser reserves 64 MiB on first PCB use and the renderer reuses the pixels until the board, dimensions, layer mask, signal state or probe changes.
+
+The verified build used Gui `e35b122`, Fabrica `3011f1d`, Scribe `348285c`, Vector `0ff3b90` and Silicon `79386c3`. The bundler checks its integration points and fails if a different Gui template omits one.
 
 ```text
-nostalgia_handheld_bundler agb001 path/to/agb001.wasm site/agb001.html
+nostalgia_studio_bundler agb001 path/to/agb001.wasm site/agb001.html
 ```
 
 Check the default page, `?gpu=webgl2` and `?gpu=cpu`. In front view, drag right and down and check the power light moves in the same direction. Change the shell and volume, open the workbench, return to the console, then enter and exit fullscreen. Verify the LCD keeps a 3:2 aspect ratio in portrait and landscape and the cartridge and volume survive the switch.
+
+### Interface font
+
+[ui_font.omg](ui_font.omg) embeds an ASCII subset of [Inter](https://github.com/google/fonts/tree/main/ofl/inter) by The Inter Project Authors. Both hosts render a single outline per glyph. The subset includes the [SIL Open Font License 1.1](../../../site/Inter-OFL.txt) in its TrueType name table. The font loads from the application image and needs no network access.
+
+To reproduce the subset, start with `Inter[opsz,wght].ttf` (SHA-256 `29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031`). Use FontTools to set the optical size and weight, then keep the printable ASCII characters.
+
+```text
+fonttools varLib.instancer "Inter[opsz,wght].ttf" wght=520 opsz=14 -o InterMedium.ttf
+fonttools subset InterMedium.ttf --unicodes=U+0020-007E --no-hinting --layout-features= --drop-tables+=GSUB,GPOS,GDEF,STAT --output-file=ui.ttf
+```
+
+Store the copyright and license from `Inter-OFL.txt` as name ID 13 (platform 1, encoding 0, language 0). Encode the resulting TrueType bytes with `\xNN` escapes in the Omega literal. The shared font buffer holds 16 KiB.
 
 ## Targets
 
