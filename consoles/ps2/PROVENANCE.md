@@ -40,6 +40,12 @@ The [PS2SDK IOP register header](https://github.com/ps2dev/ps2sdk/blob/master/co
 
 [PS2SDK's serial header](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/include/sio.h#L26-L76) names the UART ports, status bits and FIFO resets. Its [initialization and character routines](https://github.com/ps2dev/ps2sdk/blob/master/ee/kernel/src/sio.c#L27-L85) show the framing fields, CPU clock divisor, polling for eight queued bytes and byte stores to TXFIFO. The deterministic queue models the resulting frame duration without a separate shift register, receiver or external cable.
 
+## IPU and EE setup
+
+[EE User's Manual v6](https://studylib.net/doc/25813272/emotion-engine-user-s-manual) sections 8.1.2, 8.3 and 8.4 describe command completion, register fields, BCLR and SETTH. [PS2tek](https://psi-rockin.github.io/ps2tek/) documents the register map, IRQ8 and reset during active execution. [PCSX2 IPU](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/IPU/IPU.cpp#L289-L315) raises an interrupt on soft reset even without checking for an active command. This implementation follows the narrower PS2tek interpretation for idle reset. Both immediate command completion and threshold retention across a soft reset are functional assumptions pending hardware timing and readback tests.
+
+[EE revision observations](https://www.psx-place.com/threads/request-im-collecting-info-about-ps2-consoles-revisions.23276/page-3) describe a write to F510 before VU0 initialization and uncertain side effects. A local SCPH-39001 firmware trace identified a zero word. The write is recorded as an event without inferring VU0 connectivity, DMA status or a general-purpose register.
+
 ## RDRAM and reset profile
 
 [PS2tek's RDRAM notes](https://israpps.github.io/ps2tek/PS2/EE/RDRAM_Init.html) and [PCSX2 hardware reads](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/HwRead.cpp#L136-L172) document the two-device profile and configuration replies `0x0D0D` and `0x0090`. [PCSX2 hardware reset](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Hw.cpp#L35-L36) supplies the fixed D_ENABLER value. [Hardware revision reports](https://www.psx-place.com/threads/request-im-collecting-info-about-ps2-consoles-revisions.23276/page-3) describe variation in this value and the two observed F500 writes. The profile does not identify the actual hardware associated with a ROM.

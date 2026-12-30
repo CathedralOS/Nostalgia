@@ -164,11 +164,22 @@ Set LCR bit 5 and a nonzero BGR divisor before transmitting. Each serialized bit
 
 With Silicon `6b766ef` and a ten-million-instruction limit, an instrumented reset probe recorded two transitions on `0x1472` for 17 local ROM0 images. Three showed no pulse. All 20 transmitted 54–66 bytes before stopping on the same unsupported MCH_RICM broadcast write, `0x80460060` at `0xB000F430`, after 4,175,917–5,571,111 instructions. No external serial device was attached.
 
+## Image Processing Unit
+
+The [IPU](core/devices/ipu.omg) models idle control and commands requiring no bitstream. Keep `ps2.ipu` and `ps2.state.interrupts` in checkpoints. The EE sees physical `0x10002000` and both privileged kernel aliases.
+
+- IPU_CTRL at +0x10 takes word accesses. Writes retain IDP, AS, IVF, QST, MP1 and PCT. Reserved IDP 3 and PCT 5–7 fault. Zero is accepted for the unconfigured picture type. FIFO counts, CBP, ECD, SCD and BUSY read zero on this path. RST (bit 30) clears bit position on the write and reads back clear. This profile treats idle reset as having no command to complete. It leaves thresholds and pending INTC requests intact.
+- IPU_CMD at +0 accepts words and doublewords. Only the low word issues a command. BCLR (command 0) sets the seven-bit position when the input DMA channel is inactive. SETTH (command 9) sets the two nine-bit alpha thresholds. Each finishes on issue and latches INTC status bit 8 even if masked. Acknowledge the line by writing that bit to INTC_STAT. IPU_CMD reads zero in the absence of a decoded result.
+- IPU_BP at +0x20 reports the bit position on word reads. No buffered quadwords or DMA input exist. IPU_TOP, bitstream operations, FIFO transfers, reserved options and unsupported widths fault. No decoder, conversion, stream DMA or command latency is modeled.
+
+[Tests](tests/ipu_tests.omg) cover simultaneous status and mask behavior, a split through command completion and reset, both kernel aliases, rejected user access and the first unsupported FDEC. See [reference notes](PROVENANCE.md#ipu-and-ee-setup).
+
 ## EE memory initialization
 
 The [memory controller](core/memory/mch.omg) models selected 32-bit registers under physical `0x1000F400` and the supervisor aliases. A successful boot or reset clears pending operations, device IDs and programming history. Include `ps2.memory` in a checkpoint. It contains both the live device chain and any transaction waiting to complete.
 
 - `0x1000F500` accepts the observed cold-start words 1 and `0xFFFFFFFF`. It records the word only. Its meaning is unknown. Reads and other values fault.
+- `0x1000F510` records the observed zero-word setup write and its last bus tick. No read mask or effect on other registers is established. Reads, other widths and nonzero writes fault.
 - `D_ENABLER` at `0x1000F520` reports `0x1201` as a fixed reset profile across all input images. No board revision is inferred from a ROM filename. The DMA hold bit follows writes to `D_ENABLEW` at `0x1000F590`.
 - `F400`, `F420`, `F450`, `F460`, `F480`, `F490`, `F4A0` and `F4C0` retain written values for readback. Only `F400` permits a read before its first write, returning zero. `F480` also permits a low halfword read. These latches have no modeled timing or calibration effects. `F410` latches ordinary control words with bit 31 clear. Writing `0x80000000` starts an independent 4,719-tick busy interval. Reads during this interval report bit 31 set, then return zero. Writes while busy and other words with bit 31 set fault. The duration is a functional assumption.
 - `MCH_RICM` at `0x1000F430` starts serial transactions with bit 31 set and reports that bit as busy. `MCH_DRD` at `0x1000F440` supplies the low 16 data bits for writes and receives serial read results. The previous register contents remain visible until the operation completes. Writes to either serial port while busy fault.
