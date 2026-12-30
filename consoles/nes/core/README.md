@@ -4,12 +4,26 @@ Start at [console.omg](console.omg). `frame` drives the normal run loop. A debug
 
 | Follow a signal | Entry point | Where it goes |
 | --- | --- | --- |
+| Optional lifted loops | [tiers.omg](tiers.omg) | [Tiered runner](../../../apps/nes/jit/README.md), Silicon MOS blocks and bounded APU spans. The caller owns the cache and native dispatch outside snapshots. |
 | CPU read or write | [cpu_bus.omg](cpu_bus.omg) | CPU RAM, PPU registers, APU, [controller shift registers](controllers.omg), DMA and cartridge windows |
 | Clock and interrupt edges | [clocking.omg](clocking.omg) | PPU dots, APU clocks, cartridge counters and interrupt sampling |
 | Video dot | [video/ppu.omg](video/ppu.omg) | [Background fetch](video/background.omg), [OAM](video/oam.omg), [sprite evaluation](video/sprite_eval.omg), [output units](video/sprite.omg) and [scanout](video/scanout.omg) |
 | PPU register access | [video/registers.omg](video/registers.omg) | Scroll latches and delayed transfers on the [PPU bus](video/ppu_bus.omg) |
 | Audio | [audio/apu.omg](audio/apu.omg) | [Channel state](audio/channel.omg), expansion audio and the [PCM mixer](audio/mixer.omg) |
 | Cartridge access | [cartridge/cartridge.omg](cartridge/cartridge.omg) | [Header decoding](cartridge/ines.omg), [banks](cartridge/banks.omg), [work RAM](cartridge/prg_ram.omg), [fixed wiring](cartridge/rom_bus.omg) and the [mapper driver](cartridge/mappers/driver.omg) |
+
+## Video during frame execution
+
+The frame loop asks [clocking.omg](clocking.omg) to start a burst on a settled NTSC visible line. During a burst, `burst_dot` tracks the next CPU access while `s.p.dot` marks the first pending video dot. [cpu_bus.omg](cpu_bus.omg) allows RAM and ordinary PRG reads and RAM writes to continue. It synchronizes video before any access that can observe or change the PPU, including a DMA halt. The last two dots preserve the sprite status sample and the early scroll strobe.
+
+[visible_span](video/ppu.omg) groups aligned tiles through dot 248. [Background fetch](video/background.omg) keeps each A12 timestamp, and [sprite evaluation](video/sprite_eval.omg) runs four OAM pairs per tile. The regular scheduler takes over by dot 255. The frame driver drains pending video before returning. Standalone instruction steps and reference execution never start bursts.
+
+[Tiered execution](tiers.omg) can advance a compiled loop through
+sprite fetch and into later visible lines. [Video intervals](video/idle.omg)
+count possible MMC3 edges and keep both the last two background tiles
+and the final interrupt sampling dots. The caller owns the native
+library. Neither interactive stepping nor ordinary frame execution
+enables the headless grouping policy.
 
 ## Following a cartridge write
 
