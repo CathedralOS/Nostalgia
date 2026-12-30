@@ -3,6 +3,7 @@ use core/graphics/display/display.omg;
 use core/graphics/isp.omg;
 use core/graphics/depth.omg;
 use core/graphics/vram.omg;
+use core/graphics/scaler.omg;
 
 public data Target [copy] {
     start: u64;
@@ -14,6 +15,9 @@ public data Target [copy] {
     x1: u32;
     y0: u32;
     y1: u32;
+    step: u32;
+    output_start: u32;
+    output_end: u32;
     bias: i32;
 }
 
@@ -34,13 +38,18 @@ public machine target(
     let pitch: u64 = (v.write_stride as u64) *% 8u64;
     let x1: u32 = (v.clip_x >>% 16u32) +% 1u32;
     let y1: u32 = (v.clip_y >>% 16u32) +% 1u32;
+    // Clip and bound VRAM in output coordinates. Raster and layer
+    // checks use the corresponding source rows before Y enlargement.
+    let step: u32 = match v.scaler == 1025u32 {
+        true -> 1024u32,
+        false -> v.scaler
+    };
+    let y0: u32 = v.clip_y & 0x3FFu32;
     let row: u64 = (x1 as u64) *% size;
     let end: u64 = start +| pitch *| ((y1 -% 1u32) as u64) +| row;
     transition {
         mode == 2u32 || mode == 7u32 -> Target { .. },
-        // SPG interlace selects the field to scan out independently of
-        // framebuffer writeback. Only linear, near-unity writes fit here.
-        (v.scaler & 0xFFFFFFFEu32) != 0x400u32 || pitch < row -> Target { .. },
+        step == 0u32 || step > 1024u32 || pitch < row || x1 > 2048u32 || y1 > 1024u32 -> Target { .. },
         end > length || end > |vram|::BYTES || !|display|::inside_clip(v, x1 -% 1u32, y1 -% 1u32) -> Target { .. },
         _ ->
             Target {
@@ -51,8 +60,11 @@ public machine target(
                 control: v.write_control,
                 x0: v.clip_x & 0x7FFu32,
                 x1: x1,
-                y0: v.clip_y & 0x3FFu32,
-                y1: y1,
+                y0: (y0 *% step) >>% 10u32,
+                y1: (y1 *% step +% 1023u32) >>% 10u32,
+                output_start: y0,
+                output_end: y1,
+                step: step,
                 bias: (half & 1u32) as i32
             }
     }
@@ -227,9 +239,84 @@ machine sample(
     }
 }
 
+machine store_pixel(
+    ram: @mutable [u8],
+    target: @Target,
+    column: u32,
+    row: u32,
+    argb: u32
+)
+    reaches none {
+    let at: u64 = target.start +| (row as u64) *| target.pitch +| (column as u64) *| target.bytes;
+    match at < ram.length && at +| 1u64 < ram.length {
+        true -> {
+            let color: u32 = writeback(target.control, argb, column, row);
+            ram[at] = (color & 255u32) as u8;
+            ram[at +| 1u64] = ((color >>% 8u32) & 255u32) as u8;
+            match target.bytes >= 3u64 && at +| 2u64 < ram.length {
+                true -> {
+                    ram[at +| 2u64] = ((color >>% 16u32) & 255u32) as u8;
+                },
+                false -> {}
+            };
+            match target.bytes == 4u64 && at +| 3u64 < ram.length {
+                true -> {
+                    ram[at +| 3u64] = ((color >>% 24u32) & 255u32) as u8;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine emit(
+    ram: @mutable [u8],
+    target: @Target,
+    history: @mutable |scaler|::History,
+    column: u32,
+    row: u32,
+    argb: u32
+)
+    reaches none {
+    match target.step == 1024u32 {
+        true -> store_pixel(ram, target, column, row, argb),
+        false -> {
+            let span: |scaler|::Span = |scaler|::advance(history, target.step, column, row, argb, row +% 1u32 == target.y1, target.output_end);
+            let start: u32 = match span.start < target.output_start {
+                true -> target.output_start,
+                false -> span.start
+            };
+            write_lines(ram, target, column, row, argb, span, start);
+        }
+    };
+
+    machine write_lines(
+        ram: @mutable [u8],
+        target: @Target,
+        column: u32,
+        row: u32,
+        argb: u32,
+        span: |scaler|::Span,
+        line: u32
+    )
+        terminates by span.end -| line
+        reaches none {
+        transition line < span.end && line < target.output_end {
+            true -> {
+                let color: u32 = |scaler|::interpolate(span.previous, argb, line *% target.step, row);
+                store_pixel(ram, target, column, line, color);
+                write_lines(ram, target, column, row, argb, span, line + 1u32)
+            },
+            false -> {}
+        }
+    }
+}
+
 machine row(
     ram: @mutable [u8],
     t: @Target,
+    history: @mutable |scaler|::History,
     tri: @Array,
     background: u32,
     y: u32,
@@ -248,22 +335,8 @@ machine row(
                 y: ((y & 1023u32) as i32) *% 2i32 +% t.bias
             };
             let argb: u32 = sample(tri, p, background, tri.clear_depth, 0u64);
-            let color: u32 = writeback(t.control, argb, x, y);
-            ram[at] = (color & 255u32) as u8;
-            ram[at +| 1u64] = ((color >>% 8u32) & 255u32) as u8;
-            match t.bytes >= 3u64 && at +| 2u64 < ram.length {
-                true -> {
-                    ram[at +| 2u64] = ((color >>% 16u32) & 255u32) as u8;
-                },
-                false -> {}
-            };
-            match t.bytes == 4u64 && at +| 3u64 < ram.length {
-                true -> {
-                    ram[at +| 3u64] = ((color >>% 24u32) & 255u32) as u8;
-                },
-                false -> {}
-            };
-            row(ram, t, tri, background, y, x + 1u32, end)
+            emit(ram, t, history, x, y, argb);
+            row(ram, t, history, tri, background, y, x + 1u32, end)
         }
     }
 }
@@ -271,6 +344,7 @@ machine row(
 public machine tile(
     ram: @mutable [u8],
     t: @Target,
+    history: @mutable |scaler|::History,
     region: |isp|::Tile,
     tri: @Array,
     background: u32
@@ -292,11 +366,12 @@ public machine tile(
         true -> region.y +| 32u32,
         false -> t.y1
     };
-    lines(ram, t, tri, background, x, right, y, bottom)
+    lines(ram, t, history, tri, background, x, right, y, bottom)
 
     machine lines(
         ram: @mutable [u8],
         t: @Target,
+        history: @mutable |scaler|::History,
         tri: @Array,
         background: u32,
         x: u32,
@@ -308,8 +383,8 @@ public machine tile(
         reaches none {
         transition {
             y >= bottom || x >= right -> true,
-            !row(ram, t, tri, background, y, x, right) -> false,
-            _ -> lines(ram, t, tri, background, x, right, y + 1u32, bottom)
+            !row(ram, t, history, tri, background, y, x, right) -> false,
+            _ -> lines(ram, t, history, tri, background, x, right, y + 1u32, bottom)
         }
     }
 }
