@@ -54,6 +54,7 @@ def main(executable, folder, omega):
     diagnostic = run("profile", 1)
     if (diagnostic["digest"] != expected[-1] or diagnostic["completed"] != "33"
             or diagnostic["mismatches"] != "0" or int(diagnostic["sound_cycles"]) <= 0
+            or int(diagnostic["timed_windows"]) != 66 or int(diagnostic["dsp_median_permille"]) > 1001
             or diagnostic["errors"] != "0" or diagnostic["skipped"] != "0"
             or not 0 < int(diagnostic["sampled"]) <= int(diagnostic["sound_cycles"])
             or min(int(diagnostic[key]) for key in ("apu", "dsp")) <= 0

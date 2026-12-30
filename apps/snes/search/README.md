@@ -59,7 +59,9 @@ The [sound replay](../../../consoles/snes/lab/sound_replay.omg) samples each fie
 
 The recorder runs Silicon's SPC700 on the ordinary streaming bus. It records DSP flush lengths and CPU writes. The two timed runs execute the same window from identical memory. `apu` covers processor, timers, bus and DSP. `dsp` replays the flushes and writes alone. Both runs must match the recorder's clock, phase, frame count and entire PCM ring. `errors` fails the command on disagreement. `sampled / sound_cycles` measures coverage and `skipped` counts fields with no replay.
 
-These timings are separate from the field breakdown. Use `dsp / apu` as an estimate. The remainder includes CPU and bus work and is sensitive to replay overhead and preemption. Neither auxiliary run contributes any throughput fields.
+These timings are separate from the field breakdown. Neither auxiliary run contributes throughput fields. The remainder after DSP replay estimates CPU and bus work. Replay overhead and preemption affect the estimate. A stall can even push aggregate `dsp / apu` above one.
+
+Use `dsp_median_permille` for the typical window. It gives every window with positive combined time one vote. `timed_windows` counts those votes. The raw ratio weights longer windows more heavily. `restore_median_us` measures a serial compact restore after a full reference ticket. It includes different cache effects from the worker probe. Both medians use the lower middle bucket, rounded down to whole units. Bucket 1001 means over 1000. An empty sample reports zero.
 
 ## What runs in parallel
 
