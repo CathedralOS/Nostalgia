@@ -22,25 +22,33 @@ runs a small guest from a file or a built-in RAM test. Use the
 
 ## Follow execution
 
-- [Xenon scheduling](core/xenon.omg) owns six scalar thread contexts.
+- [Xenon scheduling](core/xenon.omg) owns six thread contexts.
   Slot order is core 0 threads 0 and 1, core 1 threads 0 and 1, then core 2
   threads 0 and 1. Each enabled slot retires one instruction per turn.
   The cursor survives budget boundaries. Silicon's
   [PPC64 interpreter](https://github.com/CathedralOS/Silicon/tree/main/processors/ppc64)
-  owns the instruction semantics.
+  owns the instruction semantics. The board selects its Xenon profile
+  for floating point, shared VMX and VMX128, with the full RAM slice
+  available for aligned 16-byte transfers.
 - [Memory](core/memory.omg) exposes flat shared RAM with big-endian numeric
-  loads and stores. It supports unaligned data in this profile. All bytes
+  loads and stores. Scalar accesses may be unaligned. Full vector transfers
+  round down to a 16-byte boundary. All bytes
   must be mapped before a store starts. High addresses never wrap onto RAM.
-- [Snapshots](state/savestate.omg) store NX360S01, RAM size, ticks, active
-  mask, scheduling cursor, all six scalar contexts, RAM and a trailing
-  FNV-1a checksum. Use exactly `state_size(ram.length)` bytes. Restore
-  checks the checksum and scheduler before touching guest state.
+- [Snapshots](state/savestate.omg) write NX360S02. After the scalar header
+  and six CPU contexts, [extensions](state/extensions.omg) stores each
+  thread's 32 raw FPRs, FPSCR and 128 vectors in guest lane order.
+  RAM follows, then an FNV-1a checksum. Allocate `state_size(ram.length)`
+  bytes (15,616 plus RAM). Restore checks size, version, checksum and
+  scheduler before replacing live state. NX360S01 loads with floating
+  and vector registers cleared. New saves and hashes use version 2.
 - [Board tests](tests/board.omg) cover a counted loop, subroutine, store,
   load, comparison and sc, six-thread replay, failed loads and tampering.
+  [Extended tests](tests/extended.omg) resume a mixed guest between
+  vmulfp128 and vaddfp128 and check migration and short stores.
   Run `omega build --offline --compare-tests consoles/xbox360/build.omg`.
 
 The nominal clock is 3.2 GHz. The initial timing model charges one tick
 per retired instruction and zero RAM wait ticks. This is deterministic
 instruction interleaving. It does not model simultaneous execution, caches,
-MMU, VMX128, kernel calls, retail boot, Xenos, audio or frame timing.
+MMU, kernel calls, retail boot, Xenos, audio or frame timing.
 A title's XEX2 entry address is a virtual address, outside this flat profile.

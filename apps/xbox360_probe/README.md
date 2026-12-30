@@ -1,4 +1,4 @@
-# Xbox 360 scalar guest probe
+# Xbox 360 guest probe
 
 Build and run from the Nostalgia root with a sibling Silicon checkout that
 includes `processors/ppc64`.
@@ -11,6 +11,27 @@ omega build --offline --build-dir build/xbox360 apps/xbox360_probe/build.omg
 
 The demo stores all ones at the last eight bytes of 512 MiB RAM, clears r3,
 loads the doubleword into r3 and stops on sc after five retired instructions.
+
+To replay the [mixed guest](../../consoles/xbox360/tests/extended.omg)
+from PowerShell 7.1 or later, run the following in the same directory.
+
+```powershell
+$hex = @'
+38800040 38a00050 38c00060 c0200040
+c0400050 ec61102a d0600070 100020cf
+102028cb 17e00cbe 17ff043f 13e031cf
+80600060 80e00070 7ce31a78 44000002
+3f800000 40000000 40400000 40800000
+40000000 40400000 40800000 40a00000
+'@
+[IO.File]::WriteAllBytes((Join-Path (Get-Location) 'build/xbox360/mixed.bin'), [Convert]::FromHexString(($hex -replace '\s','')))
+./build/xbox360/omega-program.exe build/xbox360/mixed.bin
+```
+
+This program adds 1 and 2 with scalar floating point and computes
+`[3, 8, 15, 24]` with VMX128 registers 96, 65 and 127. It XORs the first
+vector result with the scalar result. Expect 15 retired instructions,
+PC 60 and r3 equal to zero at sc.
 
 A supplied file is a flat big-endian PPC64 program of 4 bytes through
 16 MiB. The probe places it at address zero and starts thread 0 there.
