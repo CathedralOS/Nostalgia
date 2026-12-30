@@ -48,7 +48,28 @@ Expect seven retired instructions and r3 equal to 42. Use `--raw` for a fully
 stored image or `--program` for your own PPC guest linked at 0x82001000.
 This produces an unsigned test container for this emulator.
 
-Input files are limited to 16 MiB. A file beginning with XEX2 uses the
+## Launch from a disc
+
+Pass a single-file `.iso` in any mode. The [XGD reader](../../host/probe_io/xgd.omg)
+checks extracted XDVDFS, XGD2 and XGD3 layouts. Only a validated `default.xex`
+can enter the loader. The runner stops at an encrypted header before reading
+the payload. Raw files and plaintext executables are limited to 16 MiB.
+The disc itself can exceed 4 GiB. The guest has no access to disc files
+after loading.
+
+```powershell
+python -B -m tools.xbox360.launch.sweep build/xbox360/omega-program.exe path/to/library --output launch.json
+python -B -m tools.xbox360.launch.verify build/xbox360/omega-program.exe
+```
+
+The [sweep](../../tools/xbox360/launch/sweep.py) probes each ISO and XEX
+in a separate process, recording the initial stop and trying first-frame
+replay on a system call or GPU submission. A positive presentation requires
+an actual capture and a matching replay. Exit 6 is a pre-execution stop.
+The [fixtures](../../tools/xbox360/launch/verify.py) use a temporary sparse
+disc to check large offsets. Windows requires fsutil and a sparse-capable volume.
+
+A standalone file beginning with XEX2 uses the
 [virtual window](../../consoles/xbox360/README.md). All other inputs are
 flat big-endian PPC64 programs of at least four bytes. For flat programs the probe places the guest at address zero and starts thread 0 there.
 RAM outside the image and all registers start at zero. There is no stack
@@ -98,7 +119,8 @@ constant updates, texture addressing, filtering and rejection diagnostics.
 | 16 | Capture output error |
 | 17 | Snapshot or replay failure |
 | 18 | Pending GPU submission outside frame mode |
+| 19 | Invalid disc layout or missing default.xex |
 
 Use the [board guide](../../consoles/xbox360/README.md) for scheduling and
 snapshots. For games, use [disc_probe](../../media/xbox/README.md) to
-inspect title metadata. This executable accepts only freestanding code.
+inspect title metadata without attempting launch.
