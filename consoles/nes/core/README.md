@@ -20,11 +20,16 @@ The frame loop asks [clocking.omg](clocking.omg) to start a burst on a settled N
 
 [Tiered execution](tiers.omg) runs straight-line prefixes and direct
 transfers once and can repeat a compiled loop across visible lines.
+For long hidden intervals, [sprite evaluation](video/idle.omg) indexes
+OAM once while the CPU cannot write it. Each row holds up to eight
+primary offsets. A full row uses ordinary overflow evaluation. Slots
+on intermediate rows retain attributes and mapper edges. Sprite zero
+still fetches pattern data whenever a collision could be observed.
+
 [Video intervals](video/idle.omg) bound possible MMC3 edges and preserve
 the final interrupt sampling dots. During headless execution, a complete
 line with no possible sprite-zero collision can skip background data
-until the two prefetch tiles. A 64-line occupancy mask bounds empty
-rows inside an immutable interval. With another visible line ahead,
+until the two prefetch tiles. With another visible line ahead,
 the last prefetch and the boundary dots can complete before the next
 possible rising A12 edge. Plain RAM and ROM cycles can defer video
 across visible lines and batch audio until an IRQ or DMC fetch could
@@ -36,7 +41,9 @@ prefetch if a full CPU cycle fits before the mapper deadline. Low-table
 backgrounds contribute no rising A12 edges. The [APU](audio/apu.omg)
 clocks the noise register separately between other channel events and
 preserves the mixer phase at each shift. A shift on the last clock of a
-PCM sample affects that sample. Visible intervals reuse interrupt
+PCM sample affects that sample. With the DMC silent and its reader
+empty, whole runs of bit clocks can advance together. Muted pulses
+still count every reload. Both paths stop for writes and frame events. Visible intervals reuse interrupt
 samples only after all pipeline stages agree and until the first
 possible device event.
 
@@ -52,8 +59,9 @@ DMC requests and frame IRQ deadlines retain single-cycle arbitration.
 
 Each tier engine owns its dispatch buffer and a Silicon block cache
 for one immutable cartridge. On a miss, the board can lend Silicon's
-MOS `run_window` the rest of the current immutable PRG page and the
-2 KiB CPU RAM. An asserted IRQ limits the window to one instruction.
+MOS `run_mapped` the rest of the current immutable PRG page and the
+2 KiB CPU RAM. The read map in [tiers.omg](tiers.omg) accepts indexed
+reads and RTS only when both bus addresses are in simple PRG space. An asserted IRQ limits the window to one instruction.
 A transfer returns to block lookup. Device strobes and unsupported
 instructions return to ordinary stepping. The board commits the final
 data latch and all elapsed cycles before continuing.

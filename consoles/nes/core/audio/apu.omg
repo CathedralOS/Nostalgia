@@ -367,6 +367,35 @@ machine minimum(first: u64, second: u64) -> u64 {
     transition first < second { true -> first, false -> second }
 }
 
+// A silent, empty reader keeps shifting its previous byte. No bit
+// can change the DAC or request a refill until the next CPU write.
+machine free_running(audio: @|board|::Audio) -> bool8 {
+    audio.silent && !audio.buffered && audio.left == 0u64 && audio.rate > 0u64 && audio.bits <= 8u64
+}
+
+machine advance_reader(audio: @mutable |board|::Audio, span: u64) {
+    match audio.delay >= span {
+        true -> { audio.delay = audio.delay -% span; },
+        false -> {
+            let remaining: u64 = span -% audio.delay -% 1u64;
+            let rate: u64 = match audio.rate > 0u64 { true -> audio.rate, false -> 1u64 };
+            let shifts: u64 = 1u64 +% remaining / rate;
+            audio.delay = rate -% 1u64 -% remaining % rate;
+            match shifts < audio.bits {
+                true -> {
+                    audio.bits = audio.bits -% shifts;
+                    audio.sample = audio.sample >>% shifts;
+                },
+                false -> {
+                    let offset: u64 = (shifts -% audio.bits) & 7u64;
+                    audio.bits = 8u64 -% offset;
+                    audio.sample = audio.next_byte >>% offset;
+                }
+            };
+        }
+    };
+}
+
 machine noise_window(audio: @|board|::Audio, left: u64) -> u64 {
     let frame: u64 = audio.frame;
     let event: u64 = match {
@@ -379,10 +408,11 @@ machine noise_window(audio: @|board|::Audio, left: u64) -> u64 {
     };
     let triangle: @|board|::Channel = @audio.channels[2];
     let idle: bool8 = triangle.period == 0u64 && triangle.timer == 0u64 && (triangle.length == 0u64 || triangle.linear == 0u64);
-    let pulses: u64 = minimum(audio.channels[0].timer, audio.channels[1].timer);
+    let pulses: u64 = minimum(pulse_limit(@audio.channels[0], left), pulse_limit(@audio.channels[1], left));
     let timers: u64 = match idle { true -> pulses, false -> minimum(pulses, triangle.timer) };
     let until_frame: u64 = (event -| frame) -| 1u64;
-    let span: u64 = minimum(minimum(left, audio.delay), timers);
+    let reader: u64 = match free_running(audio) { true -> left, false -> minimum(left, audio.delay) };
+    let span: u64 = minimum(reader, timers);
     transition audio.changed || audio.bits == 0u64 || (audio.levels >>% 16u64) != 0u64 || audio.pal ||
         audio.startup != 0u64 || audio.shutdown != 0u64 || audio.fetching || audio.pending || (audio.left != 0u64 && !audio.buffered) {
         true -> 0u64,
@@ -390,42 +420,67 @@ machine noise_window(audio: @|board|::Audio, left: u64) -> u64 {
     }
 }
 
-// Only the noise generator can change the DAC before the next
-// sample, frame event, DMC bit or tonal edge. Advance its register
-// even when muted. Mix a transition at the start of its CPU cycle.
-machine noise_span(audio: @mutable |board|::Audio, left: u64)
-    terminates by left {
-    let timer: u64 = audio.channels[3].timer;
-    match timer < left {
-        true -> {
-            audio.phase = audio.phase +% timer *% 48000u64;
-            let previous: u64 = audio.noise;
-            clock_noise(audio);
-            |mixer|::noise_edge(audio, previous)
-        },
-        false -> {
-            audio.channels[3].timer = timer -% left;
-            audio.phase = audio.phase +% left *% 48000u64;
-        }
-    };
-    transition timer < left {
-        true -> noise_span(audio, left - timer - 1u64),
-        false -> {}
+// Silent pulses still advance their sequencer. Crossing a reload
+// uses the current period, even if it changed during the countdown.
+machine pulse_limit(channel: @|board|::Channel, left: u64) -> u64 {
+    transition channel.period < 8u64 || (channel.length == 0u64 && channel.period < 2048u64) {
+        true -> left,
+        false -> channel.timer
     }
 }
 
-// Inside this window only noise shifts and sample boundaries
-// remain. Apply a simultaneous shift before emitting the sample.
+machine advance_pulse(channel: @mutable |board|::Channel, span: u64) {
+    match channel.timer >= span {
+        true -> { channel.timer = channel.timer -% span; },
+        false -> {
+            let remaining: u64 = span -% channel.timer -% 1u64;
+            let interval: u64 = 2u64 +% (channel.period & 2047u64) *% 2u64;
+            channel.pos = (channel.pos +% 1u64 +% remaining / interval) & 31u64;
+            channel.timer = interval -% 1u64 -% remaining % interval;
+        }
+    };
+}
+
+// With a constant DAC, carry the phase across all complete samples.
+// Each emitted sample still advances the full filter history.
+machine constant_level(board: @mutable |board|::Board, clocks: u64)
+    terminates by clocks {
+    match clocks >= 1789773u64 {
+        true -> {
+            |mixer|::emit_sample(board, 1789773u64);
+            constant_level(board, clocks - 1789773u64)
+        },
+        false -> {}
+    };
+}
+
+// Only noise can change the DAC in this interval. Consume samples
+// up to the next shift. A simultaneous edge precedes the sample.
 machine mix_window(board: @mutable |board|::Board, left: u64)
     terminates by left {
-    let through_sample: u64 = (1789772u64 -| board.s.sound.phase) / 48000u64 + 1u64;
-    match through_sample <= left {
+    let audio: @mutable |board|::Audio = @mutable board.s.sound;
+    let timer: u64 = audio.channels[3].timer;
+    let span: u64 = minimum(timer, left);
+    audio.channels[3].timer = timer -% span;
+    audio.phase = audio.phase +% span *% 48000u64;
+    let phase: u64 = audio.phase;
+    match phase >= 1789773u64 {
+        true -> constant_level(board, phase),
+        false -> {}
+    };
+    match timer < left {
         true -> {
-            noise_span(@mutable board.s.sound, through_sample);
-            |mixer|::emit_sample(board, 1789773u64);
-            mix_window(board, left - through_sample)
+            let sound: @mutable |board|::Audio = @mutable board.s.sound;
+            let previous: u64 = sound.noise;
+            clock_noise(sound);
+            |mixer|::noise_edge(sound, previous);
+            match board.s.sound.phase >= 1789773u64 {
+                true -> |mixer|::emit_sample(board, 1789773u64),
+                false -> {}
+            };
+            mix_window(board, left - timer - 1u64)
         },
-        false -> noise_span(@mutable board.s.sound, left)
+        false -> {}
     };
 }
 
@@ -439,10 +494,10 @@ public machine span_base(board: @mutable |board|::Board, left: u64)
     match span > 0u64 && span <= left {
         true -> {
             let audio: @mutable |board|::Audio = @mutable board.s.sound;
-            audio.channels[0].timer = audio.channels[0].timer -% span;
-            audio.channels[1].timer = audio.channels[1].timer -% span;
+            advance_pulse(@mutable audio.channels[0], span);
+            advance_pulse(@mutable audio.channels[1], span);
             audio.channels[2].timer = audio.channels[2].timer -| span;
-            audio.delay = audio.delay -% span;
+            advance_reader(audio, span);
             audio.frame = audio.frame +% span;
             mix_window(board, span)
         },
