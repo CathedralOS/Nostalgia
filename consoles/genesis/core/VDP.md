@@ -23,6 +23,30 @@ only their color and scroll bits. The next slot in a four-word history of
 raw data writes supplies the remaining readback bits. Copying a console
 includes that history, the pending word, the registers and the beam phase.
 
+## Mode 5 command completion and discarded writes
+
+When register 1 bit 4 disables DMA, the second word still completes the
+command. The VDP updates address bits 15–14, keeps CD0–4 and clears the
+pending latch. CD5 cannot arm a fill or start a transfer. For example,
+`$0000,$00FF` selects address `$C000` and leaves code `$1C`. A subsequent
+command can replace it. Data accesses with that code still stop. With DMA
+enabled, unsupported transfer commands continue to stop at the second word.
+This separation of command latching and DMA initiation follows
+[Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L805-L822)
+and [ares](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/io.cpp#L162-L182).
+
+With VRAM read selected (code `$00`), a CPU data write consumes a port
+transfer without changing VRAM, CRAM or VSRAM. It enters the raw write
+history, clears any pending second word and increments the address.
+This also works when the DMA enable bit is set but no DMA is running.
+The model follows [VDP research](https://board.mddc.dev/threads/md-vdp-research-thread.76/),
+the [ares FIFO model](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/fifo.cpp#L36-L49)
+and [data port](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/io.cpp#L133-L139).
+Discarding the word is an emulator assumption without a hardware capture
+here. Writes to other read targets and reads from write targets still stop.
+
+## Vertical scroll RAM
+
 VSRAM decodes address bits 6–1. As described in section 10 of
 [Charles MacDonald’s VDP notes](https://www.neperos.com/article/picoxo1fc33c8979),
 only slots 0–39 have storage. Writes to byte offsets `$50–$7F` within
@@ -57,8 +81,9 @@ Unsupported accesses surface as bus faults for the caller to diagnose.
 Examples include instruction fetches, HV counters, Mode 4
 data, register numbers above 10 before Mode 5, register numbers above 23,
 128 KiB mode, interlace, VRAM copy, unimplemented transfer codes,
-direction mismatches and reads from VSRAM slots above 39. These stops mark emulator
-limits. They do not assert that physical hardware raises an exception.
+direction mismatches except for the code `$00` write above, and reads
+from VSRAM slots above 39. These stops mark emulator limits. They do
+not assert that physical hardware raises an exception.
 
 ## Interrupts
 
