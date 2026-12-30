@@ -8,6 +8,8 @@ build/xbox-probe/nostalgia_xbox_probe.exe 'path/to/game.iso'
 build/xbox-probe/nostalgia_xbox_probe.exe --split 'path/to/game.1.iso' 'path/to/game.2.iso'
 ```
 
+For local 7z collections, the [disc sweep](../../tools/xbox/README.md) records a preload result for each disc and separates incomplete downloads.
+
 Use `--split` for exactly two nonempty parts of the same partition in order. The reader uses the first file's length as the boundary and resolves descriptor, root table and executable reads across it. It neither scans for siblings nor joins the files on disk. Preloading validates only the ranges read. It cannot establish that the remaining assets are intact.
 
 The probe opens the image read-only. It reads one volume descriptor, up to 4 MiB of root directory data and up to 64 MiB for `default.xbe`. It frees the directory buffer before reading the payload. The [shared reader](../../host/probe_io/xiso.omg) uses 64-bit offsets and reads in chunks of at most 64 KiB. It also powers the [header-only inspector](../../media/xbox/README.md).
@@ -111,8 +113,8 @@ The local Complex 4627 and MCPX 1.0 pair produced these results with a 40-millio
 | Mode | RAM | Instructions retired | First stop |
 | --- | ---: | ---: | --- |
 | `--reset` | 64 MiB | 482 | NV2A BAR0 store at offset `0x10B0` |
-| `--reset-nv2a` | 64 MiB | 24,357,748 | PCI read at `00:09.0` offset `0x28` |
-| `--reset-nv2a-128` | 128 MiB | 24,358,183 | PCI read at `00:09.0` offset `0x28` |
+| `--reset-nv2a` | 64 MiB | 24,392,566 | 16-bit LPC read at `0x8004` |
+| `--reset-nv2a-128` | 128 MiB | 24,393,001 | 16-bit LPC read at `0x8004` |
 
 For the [PIC watchdog](../../consoles/xbox/README.md#pic-boot-watchdog), run `--reset-nv2a` with step budgets `361862`, `362155` and `362195`. The expected `pic_boot` states are `waiting`, `partial` and `verified`. These checkpoints cover the first challenge read, the first reply write and the completed exchange. The BIOS supplies both reply bytes.
 
@@ -120,7 +122,7 @@ Both [startup diagnostics](../../consoles/xbox/README.md#nv2a-startup-diagnostic
 
 Both runs disabled the MCPX overlay and completed 48 memory setup writes. The [kernel image check](diagnostics.omg) reads the PE32 header at physical `0x10000` after execution, using the [early kernel mapping](https://xboxdevwiki.net/Boot_Process). It checks the signatures, architecture, expected base, extent and entry RVA. A matching header adds `kernel_entry`, `kernel_bytes` and `pc_in_kernel`. The last field compares the linear PC with the image range. It does not walk page tables or confirm that initialization finished.
 
-Both profiles found the same 636,160-byte image with entry point `0x8005504C`. A far jump at `0x80055736` installs a code segment with inclusive `cs_limit` of `0xBFFFFFFF`. The kernel loads a bounded FS descriptor at `0x8005574A`, probes for an optional Super I/O board, writes system port B and accesses the [CMOS clock](../../consoles/xbox/README.md#legacy-lpc-ports). The kernel programs [PIT channel 0](../../consoles/xbox/README.md#legacy-interrupts) for 1 kHz (`pit_reload=1125`). Both profiles stop before the first pulse at a four-byte PCI configuration read through port `0xCFC`. The next linear PC is `0x800150E5`. Kernel initialization is incomplete.
+Both profiles found the same 636,160-byte image with entry point `0x8005504C`. A far jump at `0x80055736` installs a code segment with inclusive `cs_limit` of `0xBFFFFFFF`. The kernel loads a bounded FS descriptor at `0x8005574A`, probes for an optional Super I/O board, writes system port B and accesses the [CMOS clock](../../consoles/xbox/README.md#legacy-lpc-ports). The kernel programs [PIT channel 0](../../consoles/xbox/README.md#legacy-interrupts) for 1 kHz (`pit_reload=1125`). Both profiles read and write back PCI configuration space, enable the host AGP command and program the NV2A request queue. They stop before the first timer pulse at a word input in the [LPC power management window](../../consoles/xbox/README.md#lpc-power-management). The next linear PC is `0x80054EB7`. Kernel initialization is incomplete.
 
 Numbers in the report are decimal. For a PCI port exit, the report includes the selected bus, device, function and byte offset including the port lane. A stopped output includes the operand in `value`. Unsupported instructions report the opcode. General protection faults include ECX, EAX and EDX to diagnose register accesses.
 
