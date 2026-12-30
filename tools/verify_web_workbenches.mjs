@@ -101,7 +101,7 @@ async function verifyScph1001(optionalChdPath) {
   assert(verStr === 'System ROM Version 3.0 Nostalgia', `expanded NostalgiaBIOS version mismatch: ${verStr}`);
 
   // 2. WebGPU L2 WGSL check
-  const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr()), Number(app.l2_wgsl_len())));
+  const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr(state)), Number(app.l2_wgsl_len(state))));
   assert(Number(app.l2_kind(state)) === 1, 'scph1001 l2_kind != 1');
   assert(wgsl.includes('ps1_vram_scanout') && wgsl.includes('ps1_hd_overlay_exec'), 'missing PS1 L2 WGSL entrypoints');
 
@@ -160,7 +160,7 @@ async function verifyNus001() {
   const guiCount = Number(app.gui_count(state));
   assert(guiCount > 0, 'nus001 gui_count must be > 0');
   assert(Number(app.l2_kind(state)) === 2, 'nus001 l2_kind != 2');
-  const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr()), Number(app.l2_wgsl_len())));
+  const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr(state)), Number(app.l2_wgsl_len(state))));
   assert(wgsl.includes('n64_rdp_silicon_exec') && wgsl.includes('n64_vi_scanout'), 'missing N64 L2 WGSL entrypoints');
   app.set_l2_active(state, 1);
   const N = 30;
