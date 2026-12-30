@@ -17,15 +17,23 @@ let status: |planes|::Status = |sprites|::scanline(@g.memory.vdp, g.memory.io.pa
 
 The return value uses the plane renderer's `Status`. Only `Ready` evaluates
 the sprite table. A `Blank` row contains backdrop pixels. `Outside` and
-`Unsupported` return width zero. This includes the same limits on interlace,
-shadow/highlight, plane dimensions and mixed width settings as the background.
+`Unsupported` return width zero. This includes the same limits on interlace
+and plane dimensions as the background.
 
 ## Comparing a row
 
 For each x below `row.width`, the final `pixels[x].index`, `color` and
-`high` correspond directly to the fields of a plane-only row. They stay
-identical unless `sprite` is true. The `background` field always records the
-underlying plane's `source`. Colors are raw CRAM words.
+`high` correspond to the fields of a plane-only row. The `background`
+field always records the underlying plane's `source`. The `sprite` flag
+identifies a visible sprite color.
+
+In shadow/highlight mode a low-priority sprite inherits the background
+shadow except for color 14 in palettes 0–2. High-priority sprites use
+normal brightness. Two [sprite operators](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_render.c#L783-L909)
+change the underlying color while retaining its index and priority.
+Index 62 lifts shadow to normal or adds seven to each half-level for a
+highlight. Index 63 forces shadow. Both still claim the sprite position
+and respect the plane priority test. The `shadow` flag records half intensity.
 
 The `entry` field records the earliest opaque sprite in link order, with
 255 for no owner. A low-priority sprite behind a high-priority tile can

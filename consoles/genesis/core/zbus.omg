@@ -1,7 +1,9 @@
-// MC68000 side of the sound bus. No Z80 execution.
+// MC68000 side of the sound bus. See sound.omg for the Z80 side.
 // A zeroed board starts with /RESET low and BUSREQ inactive.
 use {silicon_m68k}/bus.omg;
+use {silicon_z80}/bus.omg as z80;
 use core/ym2612.omg as ym;
+use core/audio.omg;
 
 public data ZBus [copy] {
     ram: [u8; 8192];
@@ -10,17 +12,23 @@ public data ZBus [copy] {
     requested: bool8;
     reset_released: bool8;
     fm: |ym|::Ym2612;
+    output: |audio|::Output;
+    cpu: |z80|::Cpu;
+    remaining_ticks: u64;
+    interrupts: u64;
+    bank_reads: u64;
+    fm_writes: u64;
+    psg_writes: u64;
+    unmapped: u64;
+    first_unmapped: u16;
 }
 
-public machine advance(
-    z: @mutable ZBus,
-    ticks: u64
+public machine shift_bank(
+    sound: @mutable ZBus,
+    value: u8
 )
     reaches none {
-    match z.reset_released {
-        true -> |ym|::advance(@mutable z.fm, ticks),
-        false -> {}
-    };
+    sound.bank_base = ((sound.bank_base >> 1u32) & 0x7F8000u32) | (((value as u32) & 1u32) << 23u32);
 }
 
 public machine granted(
@@ -37,6 +45,27 @@ machine ram_address(
     address >= 0xA00000u32 && address < 0xA04000u32
 }
 
+public machine undriven(
+    z: @ZBus,
+    address: u32
+) -> bool8
+    reaches none {
+    (address >= 0xA00000u32 && address < 0xA10000u32 && !granted(z)) || (address & 0xFFFF00u32) == 0xA11200u32 || (address & 0xFFFF01u32) == 0xA11101u32
+}
+
+machine repeated(
+    data: u8,
+    word: bool8
+) -> |bus|::Read
+    reaches none {
+    let lane: u16 = data as u16;
+    let result: u16 = match word {
+        true -> lane | (lane <<% 8u16),
+        false -> lane
+    };
+    |bus|::Read { valid: true, value: result }
+}
+
 public machine read(
     z: @ZBus,
     address: u32,
@@ -44,7 +73,8 @@ public machine read(
 ) -> |bus|::Read
     reaches none {
     transition {
-        address == 0xA11100u32 -> {
+        word && (address & 1u32) != 0u32 -> |bus|::Read { .. },
+        (address & 0xFFFF01u32) == 0xA11100u32 -> {
             // Active-low /BUSACK. Unconnected lines read zero here.
             let value: u16 = match {
                 granted(z) -> 0u16,
@@ -53,9 +83,11 @@ public machine read(
             };
             |bus|::Read { valid: true, value: value }
         },
-        !word && ram_address(address) && granted(z) -> |bus|::Read { valid: true, value: z.ram[(address as u64) & 8191u64] as u16 },
-        !word && address >= 0xA04000u32 && address < 0xA06000u32 && (address & 3u32) == 0u32 && granted(z) ->
-            |bus|::Read { valid: true, value: |ym|::status(@z.fm) as u16 },
+        !granted(z) -> |bus|::Read { .. },
+        ram_address(address) -> repeated(z.ram[(address as u64) & 8191u64], word),
+        // Integrated OPN2 revisions expose status on all four ports.
+        address >= 0xA04000u32 && address < 0xA06000u32 -> repeated(|ym|::status(@z.fm), word),
+        address >= 0xA06000u32 && address < 0xA07F00u32 -> repeated(255u8, word),
         _ -> |bus|::Read { .. }
     }
 }
@@ -67,37 +99,40 @@ public machine write(
     value: u16
 ) -> bool8
     reaches none {
-    let mask: u16 = match word {
-        true -> 0x0100u16,
-        false -> 1u16
+    // One transfer crosses the 8-bit bridge per MC68000 word.
+    let data: u8 = match word {
+        true -> ((value >>% 8u16) & 255u16) as u8,
+        false -> (value & 255u16) as u8
     };
     transition {
-        address == 0xA11100u32 -> {
-            z.requested = (value & mask) != 0u16;
+        word && (address & 1u32) != 0u32 -> false,
+        (address & 0xFFFF01u32) == 0xA11101u32 || (address & 0xFFFF01u32) == 0xA11201u32 -> true,
+        (address & 0xFFFF00u32) == 0xA11100u32 -> {
+            z.requested = (data & 1u8) != 0u8;
             true
         },
-        address == 0xA11200u32 -> {
-            z.reset_released = (value & mask) != 0u16;
+        (address & 0xFFFF00u32) == 0xA11200u32 -> {
+            z.reset_released = (data & 1u8) != 0u8;
             match !z.reset_released {
                 true -> {
                     z.fm = |ym|::Ym2612 { .. };
+                    z.cpu = |z80|::reset();
+                    z.remaining_ticks = 0u64;
                 },
                 false -> {}
             };
             true
         },
-        !word && address >= 0xA04000u32 && address < 0xA06000u32 && granted(@$z) -> |ym|::write(@mutable z.fm, address & 3u32, (value & 255u16) as u8),
-        !word && address >= 0xA06000u32 && address < 0xA06100u32 && granted(@$z) -> {
-            // D0 enters A23 immediately. After nine writes the first bit is A15.
-            z.bank_base = ((z.bank_base >> 1u32) & 0x7F8000u32) | (((value as u32) & 1u32) << 23u32);
+        // Without BUSACK the write cycle ends on the main bus only.
+        !granted(@$z) -> address >= 0xA00000u32 && address < 0xA10000u32,
+        address >= 0xA04000u32 && address < 0xA06000u32 -> |ym|::write(@mutable z.fm, address & 3u32, data),
+        address >= 0xA06000u32 && address < 0xA06100u32 -> {
+            shift_bank(z, data);
             true
         },
-        ram_address(address) && (!word || (address & 1u32) == 0u32) && granted(@$z) -> {
-            // An MC68000 word drives only its high byte onto the sound RAM bus.
-            z.ram[(address as u64) & 8191u64] = match word {
-                true -> ((value >>% 8u16) & 255u16) as u8,
-                false -> (value & 255u16) as u8
-            };
+        address >= 0xA06100u32 && address < 0xA07F00u32 -> true,
+        ram_address(address) -> {
+            z.ram[(address as u64) & 8191u64] = data;
             true
         },
         _ -> false

@@ -1,4 +1,4 @@
-// Mode 5 bus interface. See VDP.md for timing and unsupported operations.
+// Video ports and DMA scheduling. See VDP.md for timing and supported modes.
 use {silicon_m68k}/bus.omg;
 use core/vram_fill.omg as dma;
 use core/interrupts.omg as irq;
@@ -19,6 +19,8 @@ public data Vdp [copy] {
     fill: |dma|::Fill;
     requests: |irq|::Requests;
     transfer: |transfer|::Transfer;
+    deferred: bool8;
+    control_word: u16;
 }
 
 machine height(
@@ -29,6 +31,21 @@ machine height(
     transition pal && (v.regs[1] & 8u8) != 0u8 {
         true -> 240u64,
         false -> 224u64
+    }
+}
+
+// STOP still clocks the beam. End a wait at the next line or VINT,
+// including when a different, masked request is already latched.
+public machine wait_ticks(
+    video: @Vdp,
+    pal: bool8
+) -> u64
+    reaches none {
+    let line: u64 = 3420u64 -% (video.phase % 3420u64);
+    let trigger: u64 = |irq|::vertical_trigger(@video.regs, height(video, pal));
+    match video.phase < trigger && trigger -% video.phase < line {
+        true -> trigger -% video.phase,
+        false -> line
     }
 }
 
@@ -59,7 +76,7 @@ public machine advance(
     reaches none {
     match v.fill.remaining > 0u64 {
         true -> {
-            v.address = |dma|::advance(@mutable v.fill, @mutable v.vram, @mutable v.regs, v.address, v.phase, ticks, pal);
+            v.address = |dma|::advance(@mutable v.fill, @mutable v.vram, @mutable v.cram, @mutable v.vsram, @mutable v.regs, v.address, v.phase, ticks, pal);
         },
         false -> {}
     };
@@ -122,6 +139,18 @@ machine status(
     0x0200u16 | region | hb | vb | busy | vint
 }
 
+machine supported_register(
+    value: u16,
+    mode5: bool8
+) -> bool8
+    reaches none {
+    transition {
+        (value & 0xDF80u16) == 0x8180u16 -> false,
+        mode5 && (value & 0xDF00u16) == 0x8C00u16 && (value & 6u16) != 0u16 -> false,
+        _ -> true
+    }
+}
+
 machine command(
     v: @mutable Vdp,
     value: u16
@@ -134,23 +163,24 @@ machine command(
         v.pending && !mode5 -> false,
         v.pending -> {
             let code: u16 = (v.code & 3u16) | ((value >>% 2u16) & 60u16);
-            let enabled: bool8 = (v.regs[1] & 16u8) != 0u8;
-            let fill: bool8 = enabled && code == 33u16 && (v.regs[23] & 192u8) == 128u8;
-            let external: bool8 = enabled && (code == 33u16 || code == 35u16 || code == 37u16) && v.regs[23] < 128u8;
-            // With DMA disabled CD5 cannot start a transfer. Latch the
-            // address and CD0-4 even if a later data access must stop.
-            let ordinary: bool8 = code == 0u16 || code == 1u16 || code == 3u16 || code == 4u16 || code == 5u16 || code == 8u16;
-            match !enabled || ordinary || external || fill {
+            let request: bool8 = (v.regs[1] & 16u8) != 0u8 && (code & 32u16) != 0u16;
+            let target: u16 = code & 15u16;
+            let writable: bool8 = target == 1u16 || target == 3u16 || target == 5u16;
+            let fill: bool8 = request && writable && (v.regs[23] & 192u8) == 128u8;
+            let external: bool8 = request && writable && v.regs[23] < 128u8;
+            let copying: bool8 = request && (code & 16u16) != 0u16 && v.regs[23] >= 192u8;
+            match !request || external || fill || copying {
                 false -> false,
                 true -> {
                     v.high = (value & 3u16) <<% 14u16;
                     v.address = v.high | (v.address & 0x3FFFu16);
                     v.fill.armed = fill;
-                    match external {
-                        true -> {
+                    match {
+                        copying -> |dma|::start_copy(@mutable v.fill, @v.regs),
+                        external -> {
                             v.transfer = |transfer|::start(@v.regs);
                         },
-                        false -> {}
+                        _ -> {}
                     };
                     v.code = code & 31u16;
                     v.pending = false;
@@ -158,16 +188,13 @@ machine command(
                 }
             }
         },
-        low == 2u16 && (index >= 24u64 || (!mode5 && index > 10u64)) -> false,
-        low == 2u16 && index == 1u64 && (value & 128u16) != 0u16 -> false,
-        low == 2u16 && index == 12u64 && (value & 6u16) != 0u16 -> false,
-        low != 2u16 && !mode5 -> false,
+        !supported_register(value, mode5) -> false,
         _ -> {
             // The first word takes effect even if status cancels the second.
             v.address = v.high | (value & 0x3FFFu16);
             v.code = (v.code & 60u16) | low;
-            v.pending = low != 2u16;
-            match low == 2u16 {
+            v.pending = mode5 && low != 2u16;
+            match low == 2u16 && index < 24u64 && (mode5 || index <= 10u64) {
                 true -> {
                     v.regs[index] = (value & 255u16) as u8;
                 },
@@ -186,6 +213,38 @@ machine increment(
     v.address = v.address +% (v.regs[15] as u16);
 }
 
+machine lanes(
+    address: u16,
+    value: u16
+) -> u16
+    reaches none {
+    transition (address & 1u16) != 0u16 {
+        true -> (value <<% 8u16) | (value >>% 8u16),
+        false -> value
+    }
+}
+
+// Mode 4 uses one control word and a 16 KiB VRAM window. Convert packed
+// palette bits into the same physical 9-bit cells exposed by Mode 5.
+machine legacy_write(
+    video: @mutable Vdp,
+    value: u16
+) -> bool8
+    reaches none {
+    let index: u64 = video.address as u64;
+    match (video.code & 2u16) != 0u16 {
+        true -> {
+            video.cram[index & 31u64] = (value & 0x0E00u16) | ((value & 56u16) <<% 2u16) | ((value & 7u16) <<% 1u16);
+        },
+        false -> {
+            video.vram[(index >>% 1u64) & 8191u64] = lanes(video.address, value);
+        }
+    };
+    increment(video);
+    video.address = video.address +% 1u16;
+    true
+}
+
 machine store(
     v: @mutable Vdp,
     value: u16
@@ -193,22 +252,17 @@ machine store(
     reaches none {
     let word: u64 = (v.address as u64) >>% 1u64;
     let slot: u64 = word & 63u64;
+    let target: u16 = v.code & 15u16;
     let valid: bool8 = match {
-        // A CPU write with VRAM read selected consumes a FIFO entry,
-        // including address advancement, without changing video RAM.
-        v.code == 0u16 && v.transfer.remaining == 0u64 && !v.fill.armed -> true,
-        v.code == 1u16 -> {
-            v.vram[word & 32767u64] = match (v.address & 1u16) != 0u16 {
-                true -> (value <<% 8u16) | (value >>% 8u16),
-                false -> value
-            };
+        target == 1u16 -> {
+            v.vram[word & 32767u64] = lanes(v.address, value);
             true
         },
-        v.code == 3u16 -> {
+        target == 3u16 -> {
             v.cram[slot] = value & 0x0EEEu16;
             true
         },
-        v.code == 5u16 -> {
+        target == 5u16 -> {
             // All 64 slots consume a transfer, but only 40 hold data.
             match slot < 40u64 {
                 true -> {
@@ -218,7 +272,8 @@ machine store(
             };
             true
         },
-        _ -> false
+        // All CPU writes consume a FIFO slot. Other targets have no RAM select.
+        _ -> v.transfer.remaining == 0u64 && !v.fill.armed
     };
     match valid {
         true -> {
@@ -226,13 +281,44 @@ machine store(
             v.next = (v.next +% 1u64) & 3u64;
             increment(v);
             match v.fill.armed {
-                true -> |dma|::start(@mutable v.fill, @v.regs, value),
+                true -> |dma|::start(@mutable v.fill, @v.regs, target, value, v.history[v.next & 3u64]),
                 false -> {}
             };
         },
         false -> {}
     };
     valid
+}
+
+// The bus driver charges clocks and reads the source only for a completed word.
+// A partial line advances the fraction here. A fault leaves a ready word pending.
+public data DmaSlot [copy] {
+    clocks: u64;
+    scaled: u64;
+    ready: bool8;
+    source: u32;
+}
+
+public machine dma_slot(
+    video: @mutable Vdp,
+    pal: bool8
+) -> DmaSlot
+    reaches none {
+    let vram: bool8 = (video.code & 15u16) == 1u16;
+    let slot: |transfer|::Slot = |transfer|::slot(@video.transfer, @video.regs, video.phase, pal, vram);
+    let ready: bool8 = slot.scaled >= 3420u64;
+    match video.transfer.remaining > 0u64 && !ready {
+        true -> {
+            video.transfer.fraction = slot.scaled;
+        },
+        false -> {}
+    };
+    DmaSlot {
+        clocks: slot.clocks,
+        scaled: slot.scaled,
+        ready: ready,
+        source: |transfer|::source(@video.regs)
+    }
 }
 
 public machine dma_word(
@@ -244,6 +330,31 @@ public machine dma_word(
     transition v.transfer.remaining > 0u64 && scaled >= 3420u64 && store(v, value) {
         true -> {
             |transfer|::commit(@mutable v.transfer, @mutable v.regs, scaled);
+            match v.transfer.remaining == 0u64 && v.deferred {
+                true -> {
+                    let word: u16 = v.control_word;
+                    v.deferred = false;
+                    v.control_word = 0u16;
+                    command(v, word)
+                },
+                false -> true
+            }
+        },
+        false -> false
+    }
+}
+
+// A longword write at $C00004 may hand the bus to DMA on its first
+// word. Keep the second control word until the final transfer commits.
+public machine defer_control(
+    video: @mutable Vdp,
+    value: u16
+) -> bool8
+    reaches none {
+    transition video.transfer.remaining != 0u64 && !video.deferred && !video.pending && supported_register(value, true) {
+        true -> {
+            video.control_word = value;
+            video.deferred = true;
             true
         },
         false -> false
@@ -259,7 +370,7 @@ public machine write(
     transition {
         v.transfer.remaining != 0u64 || v.fill.remaining != 0u64 || (control && v.fill.armed) -> false,
         control -> command(v, value),
-        (v.regs[1] & 4u8) == 0u8 -> false,
+        (v.regs[1] & 4u8) == 0u8 -> legacy_write(v, value),
         _ -> store(v, value)
     }
 }
@@ -278,7 +389,12 @@ public machine read(
             v.pending = false;
             |bus|::Read { valid: true, value: status(@$v, pal) }
         },
-        v.transfer.remaining != 0u64 || v.fill.armed || v.fill.remaining != 0u64 || (v.regs[1] & 4u8) == 0u8 -> |bus|::Read { .. },
+        v.transfer.remaining != 0u64 || v.fill.armed || v.fill.remaining != 0u64 -> |bus|::Read { .. },
+        (v.regs[1] & 4u8) == 0u8 -> {
+            increment(v);
+            v.address = v.address +% 1u16;
+            |bus|::Read { valid: true, value: v.vram[word & 8191u64] }
+        },
         _ -> {
             let result: |bus|::Read = match {
                 v.code == 0u16 -> |bus|::Read { valid: true, value: v.vram[word & 32767u64] },

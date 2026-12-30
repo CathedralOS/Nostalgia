@@ -23,27 +23,38 @@ only their color and scroll bits. The next slot in a four-word history of
 raw data writes supplies the remaining readback bits. Copying a console
 includes that history, the pending word, the registers and the beam phase.
 
+## Initialization before Mode 5
+
+Before register 1 bit 2 selects Mode 5, each control word stands alone.
+Register writes above 10 leave register storage unchanged. In Mode 5 this
+also applies to unimplemented register numbers 24–31. Both paths still
+latch the address and low command bits. See the [control port](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L789-L803)
+and [register decode](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/io.cpp#L185-L200).
+
+The [Mode 4 data path](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L2358-L2413)
+uses the bottom 16 KiB of VRAM or 32 palette cells selected by CD1.
+Reads return aligned VRAM words. Each access advances by register 15
+plus one, a modeling assumption. Mode 4 rendering remains unsupported.
+
 ## Mode 5 command completion and discarded writes
 
 When register 1 bit 4 disables DMA, the second word still completes the
 command. The VDP updates address bits 15–14, keeps CD0–4 and clears the
 pending latch. CD5 cannot arm a fill or start a transfer. For example,
 `$0000,$00FF` selects address `$C000` and leaves code `$1C`. A subsequent
-command can replace it. Data accesses with that code still stop. With DMA
+command can replace it. Reads with that code still stop. With DMA
 enabled, unsupported transfer commands continue to stop at the second word.
 This separation of command latching and DMA initiation follows
 [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L805-L822)
 and [ares](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/io.cpp#L162-L182).
 
-With VRAM read selected (code `$00`), a CPU data write consumes a port
-transfer without changing VRAM, CRAM or VSRAM. It enters the raw write
-history, clears any pending second word and increments the address.
-This also works when the DMA enable bit is set but no DMA is running.
-The model follows [VDP research](https://board.mddc.dev/threads/md-vdp-research-thread.76/),
-the [ares FIFO model](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/fifo.cpp#L36-L49)
-and [data port](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/io.cpp#L133-L139).
-Discarding the word is an emulator assumption without a hardware capture
-here. Writes to other read targets and reads from write targets still stop.
+The low four command bits select VRAM (1), CRAM (3) or VSRAM (5) on
+CPU writes. All other values consume a FIFO slot without changing video
+memory. This includes code 2 after a register write. Each word enters
+the raw write history, cancels a pending command and advances the address.
+The model follows the [ares FIFO](https://github.com/ares-emulator/ares/blob/master/ares/md/vdp/fifo.cpp#L36-L62)
+and [Genesis Plus GX data port](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L2176-L2317).
+Reads from write targets still stop.
 
 ## Vertical scroll RAM
 
@@ -78,10 +89,9 @@ commit immediately, so FIFO empty stays set. FIFO stalls, live sprite flags
 and open bus on the upper status bits remain unmodeled.
 
 Unsupported accesses surface as bus faults for the caller to diagnose.
-Examples include instruction fetches, latched HV reads, Mode 4
-data, register numbers above 10 before Mode 5, register numbers above 23,
-128 KiB mode, interlace, VRAM copy, unimplemented transfer codes,
-direction mismatches except for the code `$00` write above, and reads
+Examples include instruction fetches, latched HV reads,
+128 KiB mode, interlace, unimplemented transfer codes,
+reads from write targets and reads
 from VSRAM slots above 39. These stops mark emulator limits. They do
 not assert that physical hardware raises an exception.
 
@@ -162,6 +172,10 @@ No instruction retires during this interval. [Frame stepping](../raster.omg)
 can return on a wrap with words outstanding. Fractional credit, source,
 length and destination persist in the checkpoint.
 
+If the first word of a long control write at `$C00004` launches memory
+DMA, the second word waits in the checkpoint until the last DMA word
+commits. This follows the [Genesis Plus GX control latch](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L775-L787).
+
 | Destination | H32 active | H32 blank | H40 active | H40 blank |
 | --- | ---: | ---: | ---: | ---: |
 | VRAM words per line | 8 | 83 | 9 | 102 |
@@ -175,7 +189,16 @@ positions, mid-instruction bus handoff and cartridge wait states are open.
 [Tests](../tests/transfer.omg) cover command issue, checkpoints, bank wrap,
 narrow memories, first faults and a change of rate at frame wrap.
 
-## VRAM fill
+## Internal DMA
+
+With register 23 bits 7–6 both set, a DMA command with CD4 set starts a
+[VRAM copy](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L3120-L3161).
+The source is the 16-bit byte address in registers 21–22. Both source
+and destination invert address bit zero. Bytes transfer in order, so
+overlapping copies see earlier writes. Source advances by one, destination
+by register 15. The [copy rates](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L632-L647)
+are 8/83 bytes per active/blank line at H32 and 9/102 at H40.
+Copy starts immediately and shares the fill engine's status and clocks.
 
 Enable DMA and Mode 5 in register 1 and set register 23 bits 7–6 to 10.
 A VRAM write command with CD5 set arms a [fill](vram_fill.omg). The
@@ -184,6 +207,12 @@ byte then repeats at each subsequent address with bit 0 inverted. Register
 15 supplies the stride, including zero. The 16-bit length in registers
 19–20 counts these extra byte writes. Zero selects 65,536. Each byte
 decrements the length and advances the low source word in registers 21–22.
+
+For [CRAM and VSRAM fills](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L3198-L3258)
+the trigger word writes normally. The repeated word comes from the next
+FIFO history slot after the trigger. Each step applies the destination
+mask and stride. Unpopulated VSRAM slots still consume a step. The model
+uses the VRAM fill rate for these words.
 
 Status bit 1 remains high from the command until completion. Status reads
 can observe progress. Other control accesses and competing data transfers

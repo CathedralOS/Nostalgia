@@ -17,16 +17,29 @@ let status: |planes|::Status = |planes|::scanline(@g.memory.vdp, g.memory.io.pal
 | `Ready` | The visible width is 256 pixels in H32 or 320 in H40. |
 | `Blank` | Display disabled in a supported configuration. Every active pixel contains the backdrop. |
 | `Outside` | The requested row lies outside the visible height of 224 lines or 240 in PAL 30-row mode. |
-| `Unsupported` | The registers select a different video mode, interlace, shadow/highlight, a mixed width setting or an invalid plane size. |
+| `Unsupported` | The registers select a different video mode, interlace or an invalid plane size. |
 
 Use `row.pixels[0..row.width]` for the visible results. Unused entries are
 cleared on every call. Outside and unsupported rows have width zero.
-The pixel's `index` selects a 6-bit CRAM address, `color` contains the raw
-CRAM word, `source` identifies A, B, Window or Backdrop, and `high` records
+The pixel's `index` selects a 6-bit CRAM address, `color` contains the
+display word, `source` identifies A, B, Window or Backdrop, and `high` records
 the winning tile's priority for later sprite composition. No RGB conversion,
 analog color response or palette output reduction is applied.
 
+Register 12 bit 3 enables shadow/highlight. Each BGR nibble normally
+retains the even CRAM level from 0 to 14. On active pixels with both
+tile priorities low, halve each level. A transparent high-priority tile
+still suppresses shadow. The [sprite compositor](SPRITES.md) can change
+the result. See [Genesis Plus GX plane priorities](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_render.c#L711-L733)
+and [component levels](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_render.c#L960-L974).
+
 ## Addressing and composition
+
+Register 12 bit 0 (RS1) selects 32 or 40 columns independently of
+the [dot clock source](https://gendev.spritesmind.net/forum/viewtopic.php?start=75&t=1357)
+in bit 7 (RS0). The digital row uses the selected tile and sprite
+budgets even with a nonstandard clock combination. The board still
+approximates line timing at 3420 master ticks in those combinations.
 
 Each draw step decodes one row from each contributing tile. These rows
 are valid until the earlier of the two tile edges or the right window
