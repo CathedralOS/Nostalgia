@@ -16,7 +16,6 @@ use {silicon_execution}/code_generation.omg as code_gen;
 use {silicon_mips}/r3000a.omg;
 use {silicon_mips}/registers.omg as mips_regs;
 use {nostalgia_console_ps1}/console.omg as ps1_con;
-use {nostalgia_console_ps1}/state/savestate.omg as ps1_save;
 use {nostalgia_host_graphics}/compute_silicon.omg as cs;
 use {nostalgia_host_graphics}/ps1_compute_shader.omg as ps1_cs;
 use {nostalgia_host_graphics}/ps1_gp0_bridge.omg as gp0_br;
@@ -47,14 +46,20 @@ public data DiscArena {
     bytes: [u8; 786432000];
 }
 
+public const REWIND_SLOTS: u64 = 4u64;
+
 public data EmuBuffers {
     ps1_ram: |ps1_con|::Ps1RamBuffers;
     chd: |ps1_con|::Ps1ChdBuffers;
     bios_buf: [u8; 524288];
+    default_bios_buf: [u8; 524288];
     sbi_buf: [u8; 16384];
     pcm_out: [i16; 2048];
     cmd_ring: |cs|::SiliconCmdRing;
+    qs_regs: |ps1_con|::QuickSaveRegs;
     qs_ram: |ps1_con|::QuickSaveRam;
+    rw_regs: [|ps1_con|::QuickSaveRegs; 4];
+    rw_ram: [|ps1_con|::QuickSaveRam; 4];
     rom_buf: [u8; 2097152];
 }
 
@@ -92,6 +97,8 @@ public data EmuSession {
     using_arena: bool8;
     needs_reboot: bool8;
     bios_len: u64;
+    default_bios_len: u64;
+    custom_bios_loaded: bool8;
     sbi_len: u64;
     rom_offset: u64;
     rom_len: u64;
@@ -113,7 +120,11 @@ public data EmuSession {
     pad1_ry: u8;
     pad1_analog: bool8;
     qs_valid: bool8;
-    qs_regs: |ps1_con|::QuickSaveRegs;
+    rw_head: u64;
+    rw_count: u64;
+    rw_hold: bool8;
+    rw_cooldown: u32;
+    fast_forward: bool8;
     gp0_enc: |gp0_br|::Ps1Gp0RingEncoder;
     regs: EmuRegs;
 }
@@ -129,6 +140,8 @@ public machine create_emu_session(
         using_arena: false,
         needs_reboot: false,
         bios_len: 0u64,
+        default_bios_len: 0u64,
+        custom_bios_loaded: false,
         sbi_len: 0u64,
         rom_offset: 0u64,
         rom_len: 0u64,
@@ -156,7 +169,11 @@ public machine create_emu_session(
         pad1_ry: 128u8,
         pad1_analog: false,
         qs_valid: false,
-        qs_regs: |ps1_save|::create_quick_save_regs(),
+        rw_head: 0u64,
+        rw_count: 0u64,
+        rw_hold: false,
+        rw_cooldown: 0u32,
+        fast_forward: false,
         gp0_enc: |gp0_br|::create_ps1_gp0_encoder(),
         regs: EmuRegs {
             valid: false,
@@ -688,6 +705,22 @@ public machine set_sbi_len(
     };
 }
 
+public machine load_default_bios_bytes(
+    emu: @mutable EmuSession,
+    len: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = len == BIOS_BUF_CAP;
+    match valid {
+        true -> {
+            emu.default_bios_len = BIOS_BUF_CAP;
+        },
+        false -> {}
+    };
+    valid
+}
+
 public machine load_bios_bytes(
     emu: @mutable EmuSession,
     bufs: @mutable EmuBuffers,
@@ -700,6 +733,7 @@ public machine load_bios_bytes(
     match valid {
         true -> {
             emu.bios_len = len;
+            emu.custom_bios_loaded = len == BIOS_BUF_CAP;
             match emu.active {
                 true -> {
                     emu.needs_reboot = true;
@@ -734,6 +768,8 @@ public machine load_bios_bytes(
                             emu.rom_len = 0u64;
                             emu.frames = 1u64;
                             emu.pcm_frames_ready = 0u32;
+                            emu.rw_head = 0u64;
+                            emu.rw_count = 0u64;
                         },
                         false -> {}
                     }
@@ -855,9 +891,22 @@ machine boot_from_slice(
         true -> 1u64,
         false -> 0u64
     };
+    emu.rw_head = 0u64;
+    emu.rw_count = 0u64;
     emu.pcm_frames_ready = 0u32;
     emu.pad1_mask = 0u16;
     ok
+}
+
+machine active_bios_len(
+    emu: @EmuSession
+) -> u64
+    reaches none
+{
+    transition emu.custom_bios_loaded {
+        true -> emu.bios_len,
+        false -> emu.default_bios_len
+    }
 }
 
 // Legacy 2 MiB drop loader (used by native view_check / small `.exe` callers).
@@ -869,18 +918,37 @@ public machine load_dropped_rom(
 ) -> bool8
     reaches none
 {
-    boot_from_slice(
-        emu,
-        @mutable bufs.ps1_ram,
-        @mutable bufs.chd,
-        @bufs.bios_buf[..],
-        @bufs.sbi_buf[..],
-        @mutable bufs.cmd_ring,
-        @bufs.rom_buf[..],
-        raw_len,
-        false,
-        screen_out
-    )
+    let blen: u64 = active_bios_len(@$emu);
+    let saved_blen: u64 = emu.bios_len;
+    emu.bios_len = blen;
+    let ok: bool8 = match emu.custom_bios_loaded {
+        true -> boot_from_slice(
+            emu,
+            @mutable bufs.ps1_ram,
+            @mutable bufs.chd,
+            @bufs.bios_buf[..],
+            @bufs.sbi_buf[..],
+            @mutable bufs.cmd_ring,
+            @bufs.rom_buf[..],
+            raw_len,
+            false,
+            screen_out
+        ),
+        false -> boot_from_slice(
+            emu,
+            @mutable bufs.ps1_ram,
+            @mutable bufs.chd,
+            @bufs.default_bios_buf[..],
+            @bufs.sbi_buf[..],
+            @mutable bufs.cmd_ring,
+            @bufs.rom_buf[..],
+            raw_len,
+            false,
+            screen_out
+        )
+    };
+    emu.bios_len = saved_blen;
+    ok
 }
 
 // Streamed 750 MiB DiscArena loader (used by the unified zero-DOM web bootloader).
@@ -893,18 +961,37 @@ public machine load_disc_from_arena(
 ) -> bool8
     reaches none
 {
-    boot_from_slice(
-        emu,
-        @mutable bufs.ps1_ram,
-        @mutable bufs.chd,
-        @bufs.bios_buf[..],
-        @bufs.sbi_buf[..],
-        @mutable bufs.cmd_ring,
-        @arena.bytes[..],
-        raw_len,
-        true,
-        screen_out
-    )
+    let blen: u64 = active_bios_len(@$emu);
+    let saved_blen: u64 = emu.bios_len;
+    emu.bios_len = blen;
+    let ok: bool8 = match emu.custom_bios_loaded {
+        true -> boot_from_slice(
+            emu,
+            @mutable bufs.ps1_ram,
+            @mutable bufs.chd,
+            @bufs.bios_buf[..],
+            @bufs.sbi_buf[..],
+            @mutable bufs.cmd_ring,
+            @arena.bytes[..],
+            raw_len,
+            true,
+            screen_out
+        ),
+        false -> boot_from_slice(
+            emu,
+            @mutable bufs.ps1_ram,
+            @mutable bufs.chd,
+            @bufs.default_bios_buf[..],
+            @bufs.sbi_buf[..],
+            @mutable bufs.cmd_ring,
+            @arena.bytes[..],
+            raw_len,
+            true,
+            screen_out
+        )
+    };
+    emu.bios_len = saved_blen;
+    ok
 }
 
 // Live mid-session multi-disc swap (Disc 1 <-> Disc 2) preserving CPU, 2 MiB RAM, VRAM,
@@ -972,6 +1059,7 @@ machine step_with_slice(
     cmd_ring: @mutable |cs|::SiliconCmdRing,
     disc_source: @[u8],
     lid_is_open: bool8,
+    render_output: bool8,
     screen_out: @mutable [u16]
 ) -> bool8
     reaches none
@@ -1011,7 +1099,7 @@ machine step_with_slice(
             restore_regs(@emu.regs, @mutable ps1);
             ps1.tier1_enabled = true;
             ps1.board.cdrom.lid_open = lid_is_open;
-            let trace_hd: bool8 = emu.l2_active && emu.render_scale > 1u32;
+            let trace_hd: bool8 = render_output && emu.l2_active && emu.render_scale > 1u32;
             ps1.gte.pgxp_enabled = emu.pgxp_enabled && trace_hd;
             match trace_hd {
                 true -> {
@@ -1039,7 +1127,11 @@ machine step_with_slice(
                     emu.gp0_enc.skip_vram_uploads = true;
                     |cs|::reset_cmd_ring(cmd_ring);
                 },
-                false -> |cs|::reset_cmd_ring(cmd_ring)
+                false ->
+                    match render_output {
+                        true -> |cs|::reset_cmd_ring(cmd_ring),
+                        false -> {}
+                    }
             };
 
             |ps1_con|::set_pad1_dualshock(
@@ -1079,12 +1171,19 @@ machine step_with_slice(
                 false -> {}
             };
 
-            match !emu.l2_active {
+            match render_output && !emu.l2_active {
                 true -> scanout_vram_to_crt(@ps1.board.gpu, ps1.board.memory.vram[..], screen_out),
                 false -> {}
             };
-            let nf: u64 = |ps1_con|::drain_audio_pcm(@mutable ps1, pcm_out);
-            emu.pcm_frames_ready = (nf & 0xFFFFu64) as u32;
+            match render_output {
+                true -> {
+                    let nf: u64 = |ps1_con|::drain_audio_pcm(@mutable ps1, pcm_out);
+                    emu.pcm_frames_ready = (nf & 0xFFFFu64) as u32;
+                },
+                false -> {
+                    ps1.board.audio_cursor = 0u64;
+                }
+            };
             capture_regs(@mutable emu.regs, @ps1);
             emu.frames = emu.frames +% 1u64;
         },
@@ -1144,18 +1243,196 @@ public machine step_emu_frame(
 ) -> bool8
     reaches none
 {
-    step_with_slice(
-        emu,
-        @mutable bufs.ps1_ram,
-        @mutable bufs.chd,
-        @bufs.bios_buf[..],
-        @bufs.sbi_buf[..],
-        @mutable bufs.pcm_out[..],
-        @mutable bufs.cmd_ring,
-        @bufs.rom_buf[..],
-        false,
-        screen_out
-    )
+    let blen: u64 = active_bios_len(@$emu);
+    let saved_blen: u64 = emu.bios_len;
+    emu.bios_len = blen;
+    let ok: bool8 = match emu.custom_bios_loaded {
+        true -> step_with_slice(
+            emu,
+            @mutable bufs.ps1_ram,
+            @mutable bufs.chd,
+            @bufs.bios_buf[..],
+            @bufs.sbi_buf[..],
+            @mutable bufs.pcm_out[..],
+            @mutable bufs.cmd_ring,
+            @bufs.rom_buf[..],
+            false,
+            true,
+            screen_out
+        ),
+        false -> step_with_slice(
+            emu,
+            @mutable bufs.ps1_ram,
+            @mutable bufs.chd,
+            @bufs.default_bios_buf[..],
+            @bufs.sbi_buf[..],
+            @mutable bufs.pcm_out[..],
+            @mutable bufs.cmd_ring,
+            @bufs.rom_buf[..],
+            false,
+            true,
+            screen_out
+        )
+    };
+    emu.bios_len = saved_blen;
+    ok
+}
+
+machine step_once_arena(
+    emu: @mutable EmuSession,
+    bufs: @mutable EmuBuffers,
+    arena: @DiscArena,
+    lid_is_open: bool8,
+    render_output: bool8,
+    screen_out: @mutable [u16]
+) -> bool8
+    reaches none
+{
+    let blen: u64 = active_bios_len(@$emu);
+    let saved_blen: u64 = emu.bios_len;
+    emu.bios_len = blen;
+    let ok: bool8 = match {
+        emu.using_arena && emu.custom_bios_loaded ->
+            step_with_slice(
+                emu,
+                @mutable bufs.ps1_ram,
+                @mutable bufs.chd,
+                @bufs.bios_buf[..],
+                @bufs.sbi_buf[..],
+                @mutable bufs.pcm_out[..],
+                @mutable bufs.cmd_ring,
+                @arena.bytes[..],
+                lid_is_open,
+                render_output,
+                screen_out
+            ),
+        emu.using_arena && !emu.custom_bios_loaded ->
+            step_with_slice(
+                emu,
+                @mutable bufs.ps1_ram,
+                @mutable bufs.chd,
+                @bufs.default_bios_buf[..],
+                @bufs.sbi_buf[..],
+                @mutable bufs.pcm_out[..],
+                @mutable bufs.cmd_ring,
+                @arena.bytes[..],
+                lid_is_open,
+                render_output,
+                screen_out
+            ),
+        !emu.using_arena && emu.custom_bios_loaded ->
+            step_with_slice(
+                emu,
+                @mutable bufs.ps1_ram,
+                @mutable bufs.chd,
+                @bufs.bios_buf[..],
+                @bufs.sbi_buf[..],
+                @mutable bufs.pcm_out[..],
+                @mutable bufs.cmd_ring,
+                @bufs.rom_buf[..],
+                lid_is_open,
+                render_output,
+                screen_out
+            ),
+        _ ->
+            step_with_slice(
+                emu,
+                @mutable bufs.ps1_ram,
+                @mutable bufs.chd,
+                @bufs.default_bios_buf[..],
+                @bufs.sbi_buf[..],
+                @mutable bufs.pcm_out[..],
+                @mutable bufs.cmd_ring,
+                @bufs.rom_buf[..],
+                lid_is_open,
+                render_output,
+                screen_out
+            )
+    };
+    emu.bios_len = saved_blen;
+    ok
+}
+
+public machine rewind_capture(
+    emu: @mutable EmuSession,
+    bufs: @mutable EmuBuffers
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = emu.active && emu.regs.valid;
+    match ok {
+        true -> {
+            let slot: u64 = emu.rw_head & 3u64;
+            let empty_b: [u8; 0] = [];
+            let backing: |ps1_con|::Ps1MemoryBacking = |ps1_con|::bind_ram_buffers_with_chd(
+                @empty_b[..],
+                @empty_b[..],
+                @mutable bufs.ps1_ram,
+                @mutable bufs.chd
+            );
+            mutable con: |ps1_con|::Ps1Console = |ps1_con|::create_console_hollow(
+                backing,
+                0u32,
+                |fault|::FaultPolicy::HardwareAuthentic
+            );
+            restore_regs(@emu.regs, @mutable con);
+            |ps1_con|::capture_quick_save(@mutable bufs.rw_regs[slot], @mutable bufs.rw_ram[slot], @con, emu.frames);
+            emu.rw_head = (slot + 1u64) & 3u64;
+            match emu.rw_count < REWIND_SLOTS {
+                true -> { emu.rw_count = emu.rw_count + 1u64; },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine rewind_step(
+    emu: @mutable EmuSession,
+    bufs: @mutable EmuBuffers,
+    screen_out: @mutable [u16]
+) -> bool8
+    reaches none
+{
+    let can_rw: bool8 = emu.active && emu.regs.valid && emu.rw_count > 0u64;
+    let ok: bool8 = match can_rw {
+        false -> false,
+        true -> {
+            let slot: u64 = (emu.rw_head +% 3u64) & 3u64;
+            let empty_b: [u8; 0] = [];
+            let backing: |ps1_con|::Ps1MemoryBacking = |ps1_con|::bind_ram_buffers_with_chd(
+                @empty_b[..],
+                @empty_b[..],
+                @mutable bufs.ps1_ram,
+                @mutable bufs.chd
+            );
+            mutable con: |ps1_con|::Ps1Console = |ps1_con|::create_console_hollow(
+                backing,
+                0u32,
+                |fault|::FaultPolicy::HardwareAuthentic
+            );
+            restore_regs(@emu.regs, @mutable con);
+            let restored: bool8 = |ps1_con|::restore_quick_save(@bufs.rw_regs[slot], @bufs.rw_ram[slot], @mutable con);
+            match restored {
+                true -> {
+                    |ps1_con|::flush_caches(@mutable con);
+                    capture_regs(@mutable emu.regs, @con);
+                    emu.frames = bufs.rw_regs[slot].frames_executed;
+                    emu.rw_head = slot;
+                    emu.rw_count = emu.rw_count -| 1u64;
+                    |cs|::reset_cmd_ring(@mutable bufs.cmd_ring);
+                    match !emu.l2_active {
+                        true -> scanout_vram_to_crt(@con.board.gpu, con.board.memory.vram[..], screen_out),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            restored
+        }
+    };
+    ok
 }
 
 public machine step_emu_frame_arena(
@@ -1167,34 +1444,37 @@ public machine step_emu_frame_arena(
 ) -> bool8
     reaches none
 {
-    transition emu.using_arena {
-        true ->
-            step_with_slice(
-                emu,
-                @mutable bufs.ps1_ram,
-                @mutable bufs.chd,
-                @bufs.bios_buf[..],
-                @bufs.sbi_buf[..],
-                @mutable bufs.pcm_out[..],
-                @mutable bufs.cmd_ring,
-                @arena.bytes[..],
-                lid_is_open,
-                screen_out
-            ),
-        false ->
-            step_with_slice(
-                emu,
-                @mutable bufs.ps1_ram,
-                @mutable bufs.chd,
-                @bufs.bios_buf[..],
-                @bufs.sbi_buf[..],
-                @mutable bufs.pcm_out[..],
-                @mutable bufs.cmd_ring,
-                @bufs.rom_buf[..],
-                lid_is_open,
-                screen_out
-            )
-    }
+    let res: bool8 = match emu.rw_hold {
+        true -> {
+            match emu.rw_cooldown == 0u32 {
+                true -> {
+                    emu.rw_cooldown = 8u32;
+                    rewind_step(emu, bufs, screen_out)
+                },
+                false -> {
+                    emu.rw_cooldown = emu.rw_cooldown - 1u32;
+                    true
+                }
+            }
+        },
+        false -> {
+            emu.rw_cooldown = 0u32;
+            match emu.fast_forward {
+                true -> {
+                    _ = step_once_arena(emu, bufs, arena, lid_is_open, false, screen_out);
+                    _ = step_once_arena(emu, bufs, arena, lid_is_open, false, screen_out);
+                },
+                false -> {}
+            };
+            let ok: bool8 = step_once_arena(emu, bufs, arena, lid_is_open, true, screen_out);
+            match ok && (emu.frames % 45u64) == 0u64 {
+                true -> { _ = rewind_capture(emu, bufs); },
+                false -> {}
+            };
+            ok
+        }
+    };
+    res
 }
 
 public machine quick_save(
@@ -1219,7 +1499,7 @@ public machine quick_save(
                 |fault|::FaultPolicy::HardwareAuthentic
             );
             restore_regs(@emu.regs, @mutable con);
-            |ps1_con|::capture_quick_save(@mutable emu.qs_regs, @mutable bufs.qs_ram, @con, emu.frames);
+            |ps1_con|::capture_quick_save(@mutable bufs.qs_regs, @mutable bufs.qs_ram, @con, emu.frames);
             emu.qs_valid = true;
         },
         false -> {}
@@ -1251,12 +1531,12 @@ public machine quick_load(
                 |fault|::FaultPolicy::HardwareAuthentic
             );
             restore_regs(@emu.regs, @mutable con);
-            let restored: bool8 = |ps1_con|::restore_quick_save(@emu.qs_regs, @bufs.qs_ram, @mutable con);
+            let restored: bool8 = |ps1_con|::restore_quick_save(@bufs.qs_regs, @bufs.qs_ram, @mutable con);
             match restored {
                 true -> {
                     |ps1_con|::flush_caches(@mutable con);
                     capture_regs(@mutable emu.regs, @con);
-                    emu.frames = emu.qs_regs.frames_executed;
+                    emu.frames = bufs.qs_regs.frames_executed;
                     |cs|::reset_cmd_ring(@mutable bufs.cmd_ring);
                     match !emu.l2_active {
                         true -> scanout_vram_to_crt(@con.board.gpu, con.board.memory.vram[..], screen_out),
