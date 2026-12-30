@@ -2,9 +2,93 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Grouping sound DSP voice phases
+
+During [sound bus catch-up](../../../consoles/snes/core/audio/smp/README.md), the first 21 DSP clocks contain seven complete three-clock groups. When all three clocks can pass before the next observation, [the driver](../../../consoles/snes/core/audio/dsp/driver.omg) enters those stages together. Partial groups, echo and voice zero's split synthesis still advance one clock at a time. A test compares the streaming path with individual bus clocks every seven clocks for 224 clocks, covering all 32 stopping phases.
+
+These measurements used one worker on logical CPU 6. The baseline was f3fc266. The two replays used the commands in the next section with both render settings. Four paired headless trials and two paired rendered trials per game alternated build order. The isolated sound probe runs a copy with no concurrent CPU writes. Full process CPU time includes warm-up and component probes.
+
+| Scene | Render | Sound ms/field before → after | Full ms/field before → after | Process CPU ms before → after |
+| --- | --- | ---: | ---: | ---: |
+| F-Zero | off | 0.294 → 0.272 | 1.126 → 1.113 | 1234 → 1215 |
+| F-Zero | on | 0.286 → 0.262 | 1.536 → 1.512 | 2227 → 2195 |
+| Super Mario World | off | 0.261 → 0.235 | 0.680 → 0.658 | 1852 → 1813 |
+| Super Mario World | on | 0.253 → 0.233 | 1.253 → 1.258 | 4211 → 4172 |
+
+All 24 observations agreed with uninterrupted reference replays for the same scene and mode, including PCM and any picture. Rendered World wall time increased slightly. The small whole-process changes need a longer run on a quiet host for a fleet estimate.
+
+## Repeating a storage loop across display events
+
+During World fields 2851–2960, a counter build of `651dc7e` attributed 20,203,614 master clocks to verified [read-only polling loops](#read-only-polling-loops), about half the active window. It observed 236,218 attempts to recognize those loops. F-Zero fields 1491–1650 had 4,379,798 clocks in verified loops and 286,319 attempts. The horizontal timer was enabled on every sampled F-Zero CPU read and the board dispatched HDMA 35,840 times including initialization.
+
+Once the [field runner](../../../consoles/snes/core/console.omg) verifies a fixed point, it can now repeat whole instruction pairs across active rows when IRQ, HDMA and controller edges cannot intervene. The [sequencer](../../../consoles/snes/core/clock/timing.omg) runs up to each line boundary, charges the 40 refresh clocks and performs normal HBlank work. Repetition stops before line 225, including in overscan. With IRQ or HDMA enabled, the shorter path can cross refresh only when no horizontal timer event can occur before HBlank. It stops before HBlank. Single stepping and `--reference` still run every instruction.
+
+Compared the baseline (A) against this change (F) without counters. One board and one worker ran pinned to logical CPU 6. World headless pairs ran AF, FA, FA, AF. F-Zero headless pairs ran FA, AF. Rendered pairs used the opposite order for each game. Repeat the following with `--render 1` for rendered playback.
+
+~~~sh
+build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 0 tests/snes/island.sgc world.zip
+build/snes/fleet/omega-program 1 160 1 --profile 1490 --render 0 tests/snes/fleet/mute_city.sgc f-zero.zip
+~~~
+
+Mean wall milliseconds per active field and mean CPU seconds per process follow. Process CPU includes startup, warm-up and both isolated probes.
+
+| Replay | Full board A / F | Isolated video and clocks A / F | Isolated audio A / F | Process CPU A / F |
+| --- | ---: | ---: | ---: | ---: |
+| Super Mario World (USA), headless | 0.777 / 0.676 | 0.187 / 0.188 | 0.263 / 0.251 | 2.043 / 1.906 |
+| Super Mario World (USA), rendered | 1.370 / 1.286 | 0.797 / 0.792 | 0.258 / 0.254 | 4.324 / 4.156 |
+| F-Zero (USA), headless | 1.157 / 1.131 | 0.218 / 0.213 | 0.298 / 0.290 | 1.266 / 1.227 |
+| F-Zero (USA), rendered | 1.529 / 1.545 | 0.821 / 0.839 | 0.283 / 0.282 | 2.273 / 2.250 |
+
+World ran faster in all eight active windows, averaging 13.0% less time headless and 6.1% less rendered. F-Zero was faster once and slower once in each mode. Its mean time fell 2.3% headless and rose 1.1% rendered. Process CPU fell in eleven pairs and tied in one, totaling 32.547 s on A and 31.203 s on F (4.1% less). The unchanged audio probe also varied by up to 4.6% across group means. Shared-host results include that variation. Sustained fleet performance remains unmeasured.
+
+Every measured slot matched its uninterrupted A `--reference` control through field 2960 or 1650 on PC, master clock, input polls, stereo sample count, cumulative PCM, memory and picture when rendered. [Timing tests](../../../consoles/snes/core/tests/polling_tests.omg) compare 85 pairs with 170 individual CPU steps across three refresh stalls and check both OBJ overflow flags, pixels, clock wrap, watchdog limits and event boundaries.
+
+## Event-free bus intervals and Mode 7 priority
+
+The [clock sequencer](../../../consoles/snes/core/clock/timing.omg) reuses the CPU read path's event check for writes, idle cycles and DMA. Both clocks still advance on each interval. Refresh, horizontal IRQ, controller deadlines, HBlank, HDMA and line boundaries use the full sequencer. The [Mode 7 compositor](../../../consoles/snes/core/video/raster/raster.omg) checks BG1 priority before sampling a texel when one screen needs BG1 and neither mosaic nor a layer window affects it. This leaves the higher-priority OBJ sample intact.
+
+Compared `c1aa9e3` (A) with both changes (F). One board and one worker ran pinned to logical CPU 6. Four pairs ran AF, FA, FA, AF for each headless case and in reverse order for the rendered case. Replay from reset with the following active windows. For rendered F-Zero change `--render 0` to `--render 1`.
+
+~~~sh
+build/snes/fleet/omega-program 1 160 1 --profile 1490 --render 0 tests/snes/fleet/mute_city.sgc f-zero.zip
+build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 0 tests/snes/island.sgc world.zip
+~~~
+
+Mean active wall milliseconds per field and mean CPU seconds per process follow. CPU time includes startup, warm-up and isolated probes. The video and clock probe omits CPU writes. The audio probe runs the unchanged sound path.
+
+| Replay | Full board A / F | Isolated video and clocks A / F | Isolated audio A / F | Process CPU A / F |
+| --- | ---: | ---: | ---: | ---: |
+| F-Zero (USA), rendered | 1.699 / 1.658 | 0.905 / 0.883 | 0.305 / 0.307 | 2.301 / 2.230 |
+| F-Zero (USA), headless | 1.189 / 1.172 | 0.248 / 0.210 | 0.299 / 0.301 | 1.324 / 1.273 |
+| Super Mario World (USA), headless | 0.824 / 0.788 | 0.226 / 0.187 | 0.267 / 0.265 | 1.984 / 1.918 |
+
+CPU time fell in eleven pairs and tied in one, totaling 22.438 s on A and 21.688 s on F (3.3% less). Isolated video and clock time fell in every pair. Full-board wall time fell in three of four rendered pairs and two of four pairs per headless game. One unusually slow baseline window in World contributed much of its mean improvement. These short shared-host samples leave sustained fleet throughput unmeasured.
+
+All 24 profile reports matched the uninterrupted A `--reference` controls through field 1650 or 2960 on PC, master clock, polls, audio pair count, cumulative PCM, memory and picture when rendered. The [32,768-row scanline comparison](../../../tests/snes/raster/README.md#comparing-two-renderers) matched the baseline SHA-256.
+
+## Grouped sound clocks during headless play
+
+A temporary counter build observed 2,726,177 sound cycles in F-Zero fields 1491–1650, including 206,486 writes and 8,697 DSP register reads. World fields 2851–2960 had 1,874,247 sound cycles, 94,648 writes and 908 DSP register reads. A separate replay of 17,038 DSP clocks from each field's starting state took about 0.14 ms per field in both games. It omitted concurrent sound CPU writes. The [streaming bus](../../../consoles/snes/core/audio/smp/README.md#shared-ram-and-dsp-order) can group DSP work between observable events while still executing every sound clock.
+
+Compare `d399d6d` (A) against this change (C) with counters removed. One board and one worker ran pinned to logical CPU 6. Four paired runs per game used CA, AC, AC, CA for F-Zero and the reverse order for World. Each replay started at reset. The table shows mean milliseconds per active field after warm-up.
+
+~~~sh
+build/snes/fleet/omega-program 1 160 1 --profile 1490 --render 0 tests/snes/fleet/mute_city.sgc f-zero.zip
+build/snes/fleet/omega-program 1 110 1 --profile 2850 --render 0 tests/snes/island.sgc world.zip
+~~~
+
+| Replay | Full board A / C | Isolated audio A / C | Isolated video and clocks A / C |
+| --- | ---: | ---: | ---: |
+| F-Zero (USA) | 1.167 / 1.099 | 0.325 / 0.286 | 0.237 / 0.229 |
+| Super Mario World (USA) | 0.823 / 0.761 | 0.275 / 0.254 | 0.216 / 0.208 |
+
+Full-board times fell in all eight pairs by an average of 5.8% for F-Zero and 7.5% for World. Isolated audio fell 12.1% and 7.6%. Even the unchanged video and clock probe ran about 3.6% faster on C, so the observed gains include shared-host variation. Sustained throughput with 128 resident boards remains unmeasured for this change.
+
+All eight reports per game matched a fixed-length `--reference` run on A in PC, master clock, input polls, stereo sample count, cumulative PCM and memory. Separate rendered replays on C also matched A's rendered reference pictures at fields 1650 and 2960. Use the baseline executable for this differential because both CPU decoding modes on C use the same sound bus.
+
 ## Color windows during active play
 
-A counter build observed 35,840 fully lit rows with color-window controls enabled during F-Zero fields 1491–1650. On row 144 of the last field, the window's left endpoint was 1 and its right endpoint was 0. CGWSEL was `0x10`, confining math to this empty window. [Output](../../../consoles/snes/core/raster/output.omg) now copies main-screen colors directly on narrow full-brightness rows when clipping is disabled and no dot can use color math. Partial intervals keep the per-dot mixer. World’s 24,640 lit rows in fields 2851–2960 had color-window controls disabled.
+A counter build observed 35,840 fully lit rows with color-window controls enabled during F-Zero fields 1491–1650. On row 144 of the last field, the window's left endpoint was 1 and its right endpoint was 0. CGWSEL was `0x10`, confining math to this empty window. [Output](../../../consoles/snes/core/video/raster/output.omg) now copies main-screen colors directly on narrow full-brightness rows when clipping is disabled and no dot can use color math. Partial intervals keep the per-dot mixer. World’s 24,640 lit rows in fields 2851–2960 had color-window controls disabled.
 
 Compare `d1ab3fb` (A) and the new output path (B), both without counters, with Silicon `729437f`. Four pairs used one board, one worker and logical CPU 6. F-Zero ran AB, BA, BA, AB and World used the reverse order. Times are arithmetic means in milliseconds per active field after warm-up. Isolated probes start with a copy of the board and omit CPU writes, so their times cannot be added to estimate total cost.
 
@@ -24,9 +108,9 @@ Each replay matched its fixed-length rendered `--reference` on PC, master clock,
 
 ## Read-only polling loops
 
-The [field runner](../../../consoles/snes/core/console.omg) on fixed-map boards uses a repeated PC as a hint to observe two more instructions through Silicon. Repetition requires the whole CPU state and the bus data latch to return to their initial values. Every write and every read outside the quiet storage path cancels observation. DMA, interrupt, controller, arithmetic and cartridge activity can also veto it. The runner advances by whole iterations and charges every instruction to the field budget. The [clock limit](../../../consoles/snes/core/timing.omg) leaves the next hardware edge to the normal sequencer. Single stepping and `--reference` playback never combine instructions.
+The [field runner](../../../consoles/snes/core/console.omg) on fixed-map boards uses a repeated PC as a hint to observe two more instructions through Silicon. Repetition requires the whole CPU state and the bus data latch to return to their initial values. Every write and every read outside the quiet storage path cancels observation. DMA, interrupt, controller, arithmetic and cartridge activity can also veto it. The runner advances by whole iterations and charges every instruction to the field budget. This initial version stopped at the next [clock limit](../../../consoles/snes/core/clock/timing.omg). The [later version](#repeating-a-storage-loop-across-display-events) calls the sequencer for eligible display events inside a verified loop.
 
-[Tests](../../../consoles/snes/core/polling_tests.omg) exercise writes of the same byte, serial reads, register changes, pending transfers, IRQ, refresh, HDMA, the short NTSC line and budget limits. A counter build found zero WAI cycles in either full replay. The measured binaries did not contain counters.
+[Tests](../../../consoles/snes/core/tests/polling_tests.omg) exercise writes of the same byte, serial reads, register changes, pending transfers, IRQ, refresh, HDMA, the short NTSC line and budget limits. A counter build found zero WAI cycles in either full replay. The measured binaries did not contain counters.
 
 Compare baseline `53944c3` (A) and this change (C) using one board and one worker on logical CPU 6. Four pairs per title used AC, CA, CA, AC for F-Zero and CA, AC, AC, CA for World. Each run replayed the tape from reset. Process CPU seconds include warm-up, the isolated component probes and observation. Full-board wall time uses only the 160 race fields or 110 island fields after warm-up. This shared host can preempt the measured process.
 
@@ -159,7 +243,7 @@ The order was ABBA at 1250, BAAB at 2960, ABBA at 2960 and BAAB at 1250. Each bu
 
 ### Indexed background row comparison
 
-An active Super Mario World field at line 112 had BGMODE 01, TM/TS 15/02 and TMW/TSW 15/02. The [row compositor](../../../consoles/snes/core/raster/indexed.omg) checks whether a window can mask any dots before taking the indexed path. Merely checking for unset screen mask bits missed this workload.
+An active Super Mario World field at line 112 had BGMODE 01, TM/TS 15/02 and TMW/TSW 15/02. The [row compositor](../../../consoles/snes/core/video/raster/indexed.omg) checks whether a window can mask any dots before taking the indexed path. Merely checking for unset screen mask bits missed this workload.
 
 Compare the baseline at `d728905` (A) with row composition and constant window handling (B). Use the same worker affinity for both binaries. The Windows run pinned the process to logical CPU 2. The timings below cover 110 fields after warm-up. Process CPU time covers the whole run including warm-up and probes.
 
@@ -178,7 +262,7 @@ Mean full-board wall time fell 22% and isolated raster time fell 28% in this sho
 
 ### Narrow color output comparison
 
-World’s island replay reached field 2851 with CGWSEL `$02` and CGADSUB `$20`. In this configuration only a backdrop sample can require sub-screen addition. The [output stage](../../../consoles/snes/core/raster/output.omg) handles opaque samples directly on full-brightness narrow lines with no color window effects and no math on BG or OBJ layers. A transparent main sample with a missing sub pixel uses a fallback computed once per line.
+World’s island replay reached field 2851 with CGWSEL `$02` and CGADSUB `$20`. In this configuration only a backdrop sample can require sub-screen addition. The [output stage](../../../consoles/snes/core/video/raster/output.omg) handles opaque samples directly on full-brightness narrow lines with no color window effects and no math on BG or OBJ layers. A transparent main sample with a missing sub pixel uses a fallback computed once per line.
 
 Compare `fcab13a` (A) and this change (B) with one worker, one rendered board and process affinity set to logical CPU 2. Each row measures the same 110 fields. Process CPU includes the 2850-field warm-up.
 
@@ -199,7 +283,7 @@ At field 2960 all four runs agreed on PC, master clock, 2575 input polls, sample
 
 ### Mode 7 during the Mute City race
 
-A temporary counter in the live renderer counted 28,320 enabled Mode 7 BG1 rows and no Mode 7 BG2 rows among 35,840 lit rows during F-Zero fields 1491–1650. That window sampled 7,249,920 Mode 7 dots. The [affine transform](../../../consoles/snes/core/raster/affine.omg) now prepares the fixed terms once for each participating layer on each line. Both timed binaries ran without the counters.
+A temporary counter in the live renderer counted 28,320 enabled Mode 7 BG1 rows and no Mode 7 BG2 rows among 35,840 lit rows during F-Zero fields 1491–1650. That window sampled 7,249,920 Mode 7 dots. The [affine transform](../../../consoles/snes/core/video/raster/affine.omg) now prepares the fixed terms once for each participating layer on each line. Both timed binaries ran without the counters.
 
 Run the [Mute City tape](../../../tests/snes/fleet/mute_city.sgc) and the USA image with one worker on logical CPU 2. Alternate the baseline at `caa3ca6` (A) and the new renderer (C). Each entry is the mean wall time per field in milliseconds over 160 fields after warm-up.
 
@@ -220,7 +304,7 @@ All eight runs agreed on PC 59502, master clock 589653918, 1557 polls, 878553 au
 
 ### Horizontal timer comparison
 
-An armed horizontal IRQ used to force both halves of every ordinary CPU read through the full timing sequencer. An instrumented F-Zero run at fields 421–470 recorded zero reads on the existing quiet path. [Timing](../../../consoles/snes/core/timing.omg) now tests the programmed edge in the interval from just after the initial beam position through the final clock, including VTIME selection in combined mode. A read crossing the interrupt edge still runs both timing advances. The refresh, HBlank, HDMA, joypad and line boundary guards are unchanged.
+An armed horizontal IRQ used to force both halves of every ordinary CPU read through the full timing sequencer. An instrumented F-Zero run at fields 421–470 recorded zero reads on the existing quiet path. [Timing](../../../consoles/snes/core/clock/timing.omg) now tests the programmed edge in the interval from just after the initial beam position through the final clock, including VTIME selection in combined mode. A read crossing the interrupt edge still runs both timing advances. The refresh, HBlank, HDMA, joypad and line boundary guards are unchanged.
 
 Profile the [F-Zero (USA) race](../../../tests/snes/fleet/mute_city.sgc) headless for 160 fields after 1490 fields of warm-up. The tape accelerates and adds Right for the final 100 fields. These fixed-length runs used one worker with affinity set to logical CPU 2. Compare `eaa1c70` (A) with the shared interrupt predicate (B).
 

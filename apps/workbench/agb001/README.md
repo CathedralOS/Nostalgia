@@ -10,16 +10,13 @@ Open [the standalone page](../../../site/agb001.html) to start the built-in draw
 
 ### Map a controller on the web or macOS
 
-1. In Chrome or Edge, open **Settings → Controller → Connect Steam Controller**, select the Steam Controller and approve the browser prompt. Wake the controller if the receiver is idle. **Settings → Controller → Disconnect** stops the direct connection.
-2. If your controller already appears as a gamepad, select **Steam Controller** under **Settings → Controller**. **Auto** selects that profile when the host identifies the device. Steam Input can also present a generic gamepad.
-3. Select a handheld control, then press a button or move a stick. Reusing a primary input swaps the two bindings. **Esc** cancels capture. Press buttons to see the mapped actions light up without sending them to the game. Increase **Dead zone** if the stick drifts.
-4. Close settings to play. Release held controls before using them in the game. **Reset profile** restores only the selected layout.
+1. Open **Settings → Controls** or press **Tab** and select the gamepad. The [shared remapper](../../../host/input/remap.omg) handles both keyboard and gamepad input.
+2. The default handheld layout follows the positions of the buttons. Steam Controller **B** activates handheld **A**, and **A** activates **B**. Click a control to change its binding, then press the desired input.
+3. For direct Steam Controller Puck input in a browser with WebHID, open the standalone page and choose **Settings → Connect Steam Controller**. Choose the Valve gamepad collection. **Disconnect** returns control to the standard browser gamepad path. Native hosts use the system controller API.
 
-The Steam profile follows the positions on the handheld. Press the controller’s **B** for handheld **A**, and **A** for handheld **B**. **X** and **Y** are free for remapping. The left stick mirrors the directional pad and the triggers mirror the bumpers until those bindings are reassigned. The default dead zone is 20% for Steam Controller and 35% for Standard. Each host saves its own profiles.
+The [browser bridge](../common/studio_bundler/agb001_bridge.js) forwards reports to the [Omega decoder](steam_controller.omg). The host retains the shared keymap across sessions. The **Post** button opens an X composer with a public link to the console or workbench. It sends no cartridge or save data.
 
-[controller.omg](controller.omg) owns capture, profiles, dead zones and mapping. [steam_controller.omg](steam_controller.omg) decodes Valve’s 2026 controller reports, including grip and trackpad clicks. The browser reads the vendor gamepad collection through WebHID with user permission and sends no commands to the device. It also supports standard gamepads through the Gamepad API. [controller_macos.omg](controller_macos.omg) supplies standard inputs from GCExtendedGamepad on macOS.
-
-Open **Settings → Saves and devices** for battery save import and export, quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
+Open **Settings → States and devices** for quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
 
 **Workbench** opens an angled view of the running handheld. Search the component list (under **Parts** on small screens), fold a group with its arrow, or select a part to fly in and inspect its live readings. The activity graph shows cartridge ROM reads normalized to 100 ms. **Pull back** returns to the overview. The screen stays aligned through 75% on **Explode**. Slide farther to separate the lens and LCD, or choose **Assemble** and **Bottom** to inspect the power switch, headphone jack and volume wheel.
 
@@ -31,9 +28,9 @@ Use [#workbench](../../../site/agb001.html#workbench) to open directly in inspec
 
 ### Shared interaction and rendering
 
-[workbench.omg](workbench.omg) runs the emulator and compact workbench. Both hosts share [session state](workbench_state.omg), the [studio commands](studio_input.omg), [live inspector](studio_inspector.omg) and [viewport renderer](studio_views.omg). [motion.omg](motion.omg) drives assembly, part focus, pull-back and LCD zoom from elapsed milliseconds. [layout.omg](layout.omg) fits the handheld and positions the camera as the inspector opens. [scenery.omg](scenery.omg) renders the landscape, wordmark and full-screen LCD. The display clock advances these transitions independently of the emulated frame rate, including while paused.
+Start at [workbench.omg](workbench.omg) for the emulator and the shared [session state](workbench_state.omg). The [studio adapter](studio_adapter.omg) connects the handheld to the [common studio shell](../common/studio_shell/studio_shell.omg). Follow [view rendering](workbench_views.omg) for the hardware diagrams and [workbench controls](workbench_ui.omg) for the compact interface.
 
-[studio.omg](studio.omg) lays out the console, workbench, component list, live probe, Settings, shortcuts, and Export. Each control emits artwork and a matching input target. Both hosts use the same target list and activation handler. [diagrams.omg](diagrams.omg), [signal_scope.omg](signal_scope.omg), and [bus_detail.omg](bus_detail.omg) use the same [drawing commands](diagram_canvas.omg) for the PCB, Fit, Logic and Power screens. **Bus & RTL** opens the connector and cartridge detail view. **Export** groups the four printable parts and the two Gerber downloads separately.
+The [shared shell](../common/studio_shell/README.md) owns navigation, panels and dialogs. The adapter supplies console-specific actions, probes and export choices.
 
 The macOS host [desktop.omg](desktop.omg) submits the background, opaque and translucent meshes and UI overlay through CathedralOS/Gpu to Metal. Software rendering uses the same camera and component identifiers. Desktop fullscreen fills the client area. Load a cartridge at launch with `--rom FILE.gba` or `--rom FILE.zip`. The browser supplies a file picker, audio, gamepad input, local saves, downloads and share links. Omega chooses the corresponding settings for each host.
 
@@ -41,11 +38,27 @@ The macOS host [desktop.omg](desktop.omg) submits the background, opaque and tra
 
 [wasm.omg](wasm.omg) exports the session, input, `tick`, `paint` and pointers into WebAssembly linear memory. The page calls these exports and reads the mesh, part transforms, camera uniforms and 240 × 160 BGR555 framebuffer through typed arrays. Its JavaScript host uploads the buffers to the browser's WebGPU API and runs WGSL shaders. WebGL2 and software rendering are fallbacks. Fullscreen reads the LCD buffer directly and skips rendering the shell. Keyboard, controller, audio and saves all use the same session across views.
 
-The browser replays `studio_overlay` and `studio_diagram` on device-resolution canvases. `studio_outline` returns Scribe glyph outlines and [console icon paths](console_icons.omg) in 26.6 fixed-point coordinates. The browser caches them as local `Path2D` objects. `studio_targets` supplies rectangles, names, roles and values for transparent HTML controls so keyboard focus, screen readers, ranges and text entry work with the browser. `studio_activate` handles the selected target in Omega and returns any required browser operation for the same user gesture.
+The [Wasm entry points](wasm.omg) expose the display list, atlas and backdrop buffers. The browser reads these buffers and polls the shell for host actions.
 
-The browser sizes the overlay and workbench diagrams from the physical content box. Where the browser only reports CSS pixels, it scales the fractional bounds before rounding each edge. Positions stay in logical pixels for input. The renderer aligns text runs to physical pixels and keeps the spacing within each run at Scribe’s full precision. The emulator LCD and pixel-art backdrop have separate resolutions.
+### Check shared behavior
 
-PCB and Fit use the same drawing commands in Overview and Detail. [Board information](board_information.omg) supplies the live probe, layer legend and design-rule count. Only the copper, substrate and components use a software surface. The browser reserves a reusable 64 MiB surface on first PCB use and copies its rendered region directly to the canvas at display resolution, up to 16 megapixels and 8192 pixels per side. Changing a layer, board, probe, signal or viewport invalidates the cached pixels. The frame counter can update independently.
+Build [view_check_build.omg](view_check_build.omg) for the host, then run the resulting `agb001_view_check` from the repository root. The headless checks cover the hardware audit, mesh and clearance checks, LCD, stereo limiter, and eight diagram modes. The contact sheet and UI capture are in `build/gba_v3_views/`.
+
+To check hover feedback in the browser, sweep across **Workbench**, **Load ROM**, **Settings** and **Fullscreen display**, then move onto the console. Each button should light up in turn and fade out on exit. Repeat on **Reset view** and **Controls**. In Settings, press and release **Mute** without moving the pointer. The button should return to its hover color. Restore the original audio setting before continuing.
+
+For a matching browser check, open the page, enter **Workbench**, search for **CPU** and select **CPU AGB (ARM7TDMI)**. Watch the cycle count change. **Pull back** restores the previous camera. With normal motion, 280 ms into the 560 ms opening transition the reveal is 0.875 and separation is 613 out of 1000. The LCD reaches the same eased fraction 215 ms into its 430 ms zoom.
+
+### Refresh the standalone page
+
+From the repository root, build the [shared studio bundler](../common/studio_bundler/build.omg) and run it with the new Wasm file. It inserts the handheld bridge into the Gui host and embeds the Wasm module. The bridge draws [Omega diagram commands](diagram_canvas.omg) with Scribe outlines at display resolution. It requests physical PCB pixels on demand. The browser reserves 64 MiB on first PCB use and the renderer reuses the pixels until the board, dimensions, layer mask, signal state or probe changes.
+
+The verified build used Gui `e35b122`, Fabrica `3011f1d`, Scribe `348285c`, Vector `0ff3b90` and Silicon `79386c3`. The bundler checks its integration points and fails if a different Gui template omits one.
+
+```text
+nostalgia_studio_bundler agb001 path/to/agb001.wasm site/agb001.html
+```
+
+Check the default page, `?gpu=webgl2` and `?gpu=cpu`. In front view, drag right and down and check the power light moves in the same direction. Change the shell and volume, open the workbench, return to the console, then enter and exit fullscreen. Verify the LCD keeps a 3:2 aspect ratio in portrait and landscape and the cartridge and volume survive the switch.
 
 ### Interface font
 
@@ -59,26 +72,6 @@ fonttools subset InterMedium.ttf --unicodes=U+0020-007E --no-hinting --layout-fe
 ```
 
 Store the copyright and license from `Inter-OFL.txt` as name ID 13 (platform 1, encoding 0, language 0). Encode the resulting TrueType bytes with `\xNN` escapes in the Omega literal. The shared font buffer holds 16 KiB.
-
-### Check shared behavior
-
-Build [view_check_build.omg](view_check_build.omg) for the host, then run the resulting `agb001_view_check` from the repository root. The headless checks cover the workbench button, search, camera focus, all five studio views, the live CPU and VRAM readings and fullscreen. They save `build/agb001_console_check.png` and `build/agb001_studio_check.png` alongside the model snapshots.
-
-The same check swaps two small synthetic cartridges with different instructions at the same address. Each boot advances the console cache epoch so the next cached frame discards decoded instructions from the previous cartridge. The workbench also discards pending PCM on load and suppresses new audio on a CPU fault. Its stereo limiter reduces blocks above a peak of 6,144 or a mean absolute sample value of 1,536 in signed 16-bit PCM. The checks exercise normal samples, sustained noise, recovery and a full-scale transient without opening an audio device.
-
-To check hover feedback in the browser, sweep across **Workbench**, **Load ROM**, **Settings** and **Fullscreen display**, then move onto the console. Each button should light up in turn and fade out on exit. Repeat on **Reset view** and **Controls**. In Settings, press and release **Mute** without moving the pointer. The button should return to its hover color. Restore the original audio setting before continuing.
-
-For a matching browser check, open the page, enter **Workbench**, search for **CPU** and select **CPU AGB (ARM7TDMI)**. Watch the cycle count change. **Pull back** restores the previous camera. With normal motion, 280 ms into the 560 ms opening transition the reveal is 0.875 and separation is 613 out of 1000. The LCD reaches the same eased fraction 215 ms into its 430 ms zoom.
-
-### Refresh the standalone page
-
-From the repository root, run the [handheld bundler](../handheld_bundler/bundle_html.omg) with the new Wasm file. The default AGB-001 template is the checked-in page. The bundler replaces only its embedded module, so the result still works offline. An explicit fourth argument selects the generic Fabrica template instead.
-
-```text
-nostalgia_handheld_bundler agb001 path/to/agb001.wasm site/agb001.html
-```
-
-Check the default page, `?gpu=webgl2` and `?gpu=cpu`. In front view, drag right and down and check the power light moves in the same direction. Change the shell and volume, open the workbench, return to the console, then enter and exit fullscreen. Verify the LCD keeps a 3:2 aspect ratio in portrait and landscape and the cartridge and volume survive the switch.
 
 ## Targets
 

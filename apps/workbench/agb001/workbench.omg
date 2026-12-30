@@ -1,33 +1,34 @@
 // Shared pure-Omega AGB-001 Hardware Workbench (zero OS/window deps).
-// Cleanly factored across `< 900`-line modules:
-//   - `workbench_state.omg` : Session / SessionBuffers, part mappings, mesh/PCB sync, exports
-//   - `workbench_ui.omg`    : Zero-overlap decluttered Unified Studio Chrome (`3D / PCB / Power`)
-//   - `workbench_views.omg` : Power/Bus view, telemetry formatter, viewport blitters
-//   - `workbench.omg`       : Boot, ROM load, input/picking, tick/audio/save, frame paint
-use controller.omg;
+// Uses the shared pure-Omega `nostalgia_studio_shell` (`GUI2` DisplayList + Atlas)
+// matching `ags101`'s unified architecture across 5 views (`3D / PCB / Fit / Logic / Power`).
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_conversion.omg as cv;
 use {omega}/language/core/numeric/numeric_policy.omg;
 use {gui}/ui.omg;
-use {gui_software}/painter.omg;
+use diagram_canvas.omg as ink;
+use diagrams.omg;
+use studio_views.omg;
 use {illumination}/draw.omg;
 use {electrical}/network.omg;
 use {fabrica_rendering}/mesh_packet.omg as mp;
 use {fabrica_rendering}/mesh_scene.omg as ms;
 use {fabrica_rendering}/mesh_render.omg as mr;
-use {fabrica_inspection}/catalog.omg;
 use {viewport}/camera.omg;
 use {fabrica_inspector}/chrome.omg;
 use {fabrica_inspector}/pcb_view.omg;
 use {fabrica_inspector}/workbench_host.omg as wh;
-use {fabrica_inspector}/trace_view.omg;
-use {fabrica_inspector}/cart_bus_view.omg as cart_bus;
+use {gui_core}/geometry.omg as geo;
+use {gui_backend_software}/raster.omg as gui_raster;
 use {nostalgia_console_gba_hardware}/enclosure/agb001_mesh.omg as am;
 use {nostalgia_gba_core}/archive/zip.omg as gba_zip;
 use {nostalgia_gba_core}/bios/bios.omg as clean_bios;
+use {nostalgia_host_input}/input.omg as host_input;
+use {nostalgia_host_input}/remap.omg as input_remap;
+use {nostalgia_studio_shell}/types.omg as shell_types;
+use {nostalgia_studio_shell}/studio_shell.omg;
 use device.omg as dev;
-use inventory.omg as inv;
+use studio_adapter.omg as adapter;
 use workbench_state.omg as st;
 use workbench_ui.omg as wui;
 use workbench_views.omg as wv;
@@ -46,6 +47,7 @@ public const GPU_WEBGL2: u32 = |wv|::GPU_WEBGL2;
 
 const UI_TELEMETRY_DIV: u32 = 15u32;
 const CPU_MAX_PIXELS: u64 = 600000u64;
+const VIEW_COUNT: u32 = 5u32;
 
 public data Drag = |st|::Drag;
 public data SessionBuffers = |st|::SessionBuffers;
@@ -121,6 +123,7 @@ public machine boot(
 {
     _ = |dev|::boot_default(@mutable bufs.mem, @mutable session.device);
     |st|::init_session_common(session, bufs, width, height, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    |studio_shell|::set_input_preset(@mutable session.studio_shell, |input_remap|::PRESET_GBA);
 }
 
 public machine load_rom(
@@ -176,6 +179,7 @@ public machine boot_with_large_rom(
     _ = |clean_bios|::generate_cleanroom_gba_bios(@mutable bufs.mem.bios[..]);
     _ = |dev|::load_rom_with_slices(bufs.mem.bios[..], rom_bytes, @mutable bufs.mem.ram, @mutable session.device);
     |st|::init_session_common(session, bufs, width, height, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    |studio_shell|::set_input_preset(@mutable session.studio_shell, |input_remap|::PRESET_GBA);
 }
 
 // === Host Mode & Camera Controls ===
@@ -345,8 +349,29 @@ machine handle_viewport_click(
     y: i32
 ) {
     let inside: bool8 = |ui|::contains (vp, x, y);
+    let control: u32 = match session.active_view == |wh|::UNIFIED_VIEW_3D {
+        true -> 0u32,
+        false -> |ink|::hit(@bufs.diagram, x, y)
+    };
     match {
         !inside -> {},
+        control == 40u32 -> {
+            session.raw_diagram = !session.raw_diagram;
+            session.dirty = true;
+            session.ui_dirty = true;
+        },
+        control == 47u32 -> {
+            apply_detail_command(session, bufs, 5u32);
+            session.dirty = true;
+            session.ui_dirty = true;
+        },
+        control > 0u32 && control <= 32u32 -> {
+            session.contact = match session.contact == control {
+                true -> 0u32,
+                false -> control
+            };
+            session.dirty = true;
+        },
         session.active_view == |wh|::UNIFIED_VIEW_3D -> {
             sync_live_scene(session, bufs);
             let lx: f64 = |floats|::F64::from_i32(x -% vp.x);
@@ -373,8 +398,12 @@ machine handle_viewport_click(
                     let kbit: u32 = |st|::key_bit_for_scene_part(hit);
                     match {
                         kbit != 0u32 -> {
-                            let was_down: bool8 = (session.device.pressed_buttons & kbit) != 0u32;
-                            |dev|::press_button(@mutable session.device, kbit, !was_down);
+                            let was_down: bool8 = (session.clicked_buttons & kbit) != 0u32;
+                            session.clicked_buttons = match was_down {
+                                true -> session.clicked_buttons & (|network|::KEY_MASK ^ kbit),
+                                false -> session.clicked_buttons | kbit
+                            };
+                            sync_input_to_device(session);
                             _ = |dev|::step_frame_cached(@mutable bufs.mem, @mutable session.exec_cache, @mutable session.device);
                         },
                         hit == |am|::PART_POWER_SWITCH -> |dev|::toggle_power(@mutable bufs.mem, @mutable session.device),
@@ -392,7 +421,11 @@ machine handle_viewport_click(
             };
         },
         session.active_view == |wh|::UNIFIED_VIEW_PCB -> {
-            let pill_hit: i32 = |pcb_view|::hit_pcb_layer_pill(vp, x, y);
+            let board: |ui|::Rect = |diagrams|::board_area(vp, session.raw_diagram);
+            let pill_hit: i32 = match control >= 41u32 && control <= 46u32 {
+                true -> (control - 41u32) as i32,
+                false -> -1
+            };
             match pill_hit >= 0 {
                 true -> {
                     |pcb_view|::toggle_pcb_layer(@mutable session.pcb_opts, |pcb_view|::pcb_layer_pill_bit(pill_hit));
@@ -403,8 +436,8 @@ machine handle_viewport_click(
                 },
                 false -> {
                     let pick: |pcb_view|::PcbPickResult = match session.active_pcb_board == |pcb_view|::BOARD_CARTRIDGE {
-                        true -> |pcb_view|::pick_pcb_cross_probe(vp, @session.board_cart, x, y),
-                        false -> |pcb_view|::pick_pcb_cross_probe(vp, @session.board_main, x, y)
+                        true -> |pcb_view|::pick_pcb_cross_probe(board, @session.board_cart, x, y),
+                        false -> |pcb_view|::pick_pcb_cross_probe(board, @session.board_main, x, y)
                     };
                     match pick.hit {
                         true -> {
@@ -431,6 +464,211 @@ machine handle_viewport_click(
     };
 }
 
+// === Shared Pure-Omega Studio Shell Action Bridge ===
+
+machine apply_detail_command(
+    session: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    command_id: u32
+) {
+    match command_id {
+        1u32 -> |dev|::toggle_battery_door(@mutable session.device),
+        2u32 -> {
+            |dev|::toggle_cartridge(@mutable bufs.mem, @mutable session.device);
+            session.cart_eject_milli = match session.device.cartridge_inserted {
+                true -> 0,
+                false -> 1000
+            };
+        },
+        3u32 -> |dev|::cycle_cell_a(@mutable bufs.mem, @mutable session.device),
+        4u32 -> |dev|::cycle_cell_b(@mutable bufs.mem, @mutable session.device),
+        5u32 -> {
+            session.active_pcb_board = match session.active_pcb_board == |pcb_view|::BOARD_CARTRIDGE {
+                true -> |pcb_view|::BOARD_MAINBOARD,
+                false -> |pcb_view|::BOARD_CARTRIDGE
+            };
+            session.pcb_opts.highlight_fp = 0;
+            session.pcb_opts.highlight_net = 0u16;
+        },
+        6u32 -> cycle_display_profile(session),
+        _ -> {}
+    };
+}
+
+machine apply_studio_action(
+    session: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    action: |shell_types|::StudioAction
+) {
+    match {
+        action.kind == |shell_types|::ACTION_SET_VIEW -> {
+            session.active_view = action.arg_u32 % VIEW_COUNT;
+            session.raw_diagram = false;
+            session.contact = 0u32;
+        },
+        action.kind == |shell_types|::ACTION_CAMERA_PRESET -> apply_camera_preset(session, action.arg_u32),
+        action.kind == |shell_types|::ACTION_RESET_VIEW -> apply_camera_preset(session, |chrome|::CAM_PRESET_ISO),
+        action.kind == |shell_types|::ACTION_TOGGLE_PAUSE -> {
+            session.running = !session.running;
+        },
+        action.kind == |shell_types|::ACTION_STEP_FRAME -> {
+            session.running = false;
+            _ = |dev|::step_frame(@mutable bufs.mem, @mutable session.device);
+        },
+        action.kind == |shell_types|::ACTION_TOGGLE_POWER -> |dev|::toggle_power(@mutable bufs.mem, @mutable session.device),
+        action.kind == |shell_types|::ACTION_TOGGLE_CUTAWAY -> {
+            session.cutaway = !session.cutaway;
+        },
+        action.kind == |shell_types|::ACTION_TOGGLE_EXPLODE -> {
+            session.exploded = !session.exploded;
+            session.explode_milli = match session.exploded {
+                true -> 1000,
+                false -> 0
+            };
+        },
+        action.kind == |shell_types|::ACTION_TOGGLE_XRAY -> {
+            session.xray = !session.xray;
+        },
+        action.kind == |shell_types|::ACTION_SELECT_SHELL -> {
+            session.device.shell_style = action.arg_u32;
+        },
+        action.kind == |shell_types|::ACTION_SELECT_DISPLAY -> {
+            session.display_profile = action.arg_u32 % 4u32;
+        },
+        action.kind == |shell_types|::ACTION_SET_EXPLODE_MILLI -> {
+            session.explode_milli = action.arg_i32;
+            session.exploded = action.arg_i32 > 0;
+        },
+        action.kind == |shell_types|::ACTION_SET_CUT_MILLI -> {
+            session.cut_plane_milli = action.arg_i32;
+            session.cutaway = true;
+        },
+        action.kind == |shell_types|::ACTION_SET_EXTRA_SLIDER -> {
+            let pct: i32 = match {
+                action.arg_i32 < 0 -> 0,
+                action.arg_i32 > 100 -> 100,
+                _ -> action.arg_i32
+            };
+            apply_slider(session, bufs, |wui|::SLIDER_CART, pct *% 10);
+        },
+        action.kind == |shell_types|::ACTION_SELECT_PART -> {
+            let idx: u64 = action.arg_u32 as u64;
+            match idx < session.parts.length {
+                true -> {
+                    session.selected_part = idx;
+                    session.pcb_opts.highlight_fp = 0;
+                    session.pcb_opts.highlight_net = 0u16;
+                },
+                false -> {}
+            };
+        },
+        action.kind == |shell_types|::ACTION_DETAIL_COMMAND -> apply_detail_command(session, bufs, action.arg_u32),
+        action.kind == |shell_types|::ACTION_EXPORT_ITEM ->
+            match action.arg_u32 == |adapter|::EXPORT_GERBER_ZIP {
+                true -> {
+                    _ = trigger_export_gerber_zip(session, bufs);
+                    |studio_shell|::notify_toast(@mutable session.studio_shell, "Exported Gerber ZIP");
+                },
+                false -> {
+                    _ = trigger_export_3mf(session, bufs);
+                    |studio_shell|::notify_toast(@mutable session.studio_shell, "Exported 3MF");
+                }
+            },
+        action.kind == |shell_types|::ACTION_SET_VOLUME -> {
+            set_volume(session, action.arg_u32);
+            session.audio_muted = action.arg_u32 == 0u32;
+            match action.arg_u32 > 0u32 {
+                true -> {
+                    session.saved_volume = action.arg_u32;
+                },
+                false -> {}
+            };
+        },
+        action.kind == |shell_types|::ACTION_TOGGLE_MUTE -> {
+            session.audio_muted = !session.audio_muted;
+            let next_vol: u32 = match session.audio_muted {
+                true -> 0u32,
+                false ->
+                    match session.saved_volume > 0u32 {
+                        true -> session.saved_volume,
+                        false -> 204u32
+                    }
+            };
+            set_volume(session, next_vol);
+        },
+        action.kind == |shell_types|::ACTION_SET_SOLAR -> {
+            session.solar_level = action.arg_i32;
+            |dev|::set_solar_level(@mutable session.device, |cv|::narrow_i32_to_u32_saturating(action.arg_i32));
+        },
+        action.kind == |shell_types|::ACTION_SET_GYRO -> {
+            session.gyro_tilt = action.arg_i32;
+            |dev|::set_gyro_tilt(@mutable session.device, action.arg_i32);
+        },
+        action.kind == |shell_types|::ACTION_RESET_BIOS -> {
+            let empty_bios: [u8; 1] = [0u8];
+            _ = |dev|::load_bios(@mutable bufs.mem, @mutable session.device, @empty_bios[..0]);
+            session.local_bios_loaded = false;
+        },
+        action.kind == |shell_types|::ACTION_TOGGLE_LINK -> {
+            session.link_enabled = !session.link_enabled;
+            session.link_players = match session.link_enabled {
+                true -> 1u32,
+                false -> 0u32
+            };
+        },
+        action.kind == |shell_types|::ACTION_TOGGLE_FULLSCREEN -> {
+            match session.studio_shell.fullscreen_lcd {
+                true -> apply_camera_preset(session, |chrome|::CAM_PRESET_FRONT),
+                false -> apply_camera_preset(session, |chrome|::CAM_PRESET_ISO)
+            };
+        },
+        _ -> {}
+    };
+    session.dirty = true;
+    session.ui_dirty = true;
+}
+
+machine apply_studio_batch(
+    session: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    batch: @|shell_types|::StudioActionBatch
+)
+    terminates?
+{
+    apply_loop(session, bufs, batch, 0u64)
+
+    machine apply_loop(
+        session: @mutable Session,
+        bufs: @mutable SessionBuffers,
+        batch: @|shell_types|::StudioActionBatch,
+        index: u64
+    )
+        terminates?
+    {
+        let valid: bool8 = index < batch.count && index < batch.items.length;
+        match valid {
+            true -> apply_studio_action(session, bufs, batch.items[index]),
+            false -> {}
+        };
+        transition valid {
+            true -> apply_loop(session, bufs, batch, index +| 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine step_studio_ui(
+    session: @mutable Session,
+    bufs: @mutable SessionBuffers
+) -> bool8
+    terminates?
+{
+    let batch: |shell_types|::StudioActionBatch = |adapter|::emit_studio(session, bufs);
+    apply_studio_batch(session, bufs, @batch);
+    sync_input_to_device(session);
+    batch.count > 0u64
+}
+
 public machine button(
     session: @mutable Session,
     bufs: @mutable SessionBuffers,
@@ -445,96 +683,23 @@ public machine button(
     let iy: i32 = f64_to_i32(y);
     session.pointer_x = ix;
     session.pointer_y = iy;
-
-    mutable det_buf: [|wh|::UnifiedControl; 4];
-    let det_n: u64 = |wui|::build_detail_actions(
-        session.selected_part,
-        session.active_view,
-        session.active_pcb_board,
-        session.show_bottom_pcb,
-        session.running,
-        @session.device,
-        @mutable det_buf
-    );
-    let safe_det_n: u64 = match det_n <= det_buf.length {
-        true -> det_n,
-        false -> det_buf.length
-    };
-    let lay: |wh|::UnifiedWorkbenchLayout = |wui|::compute_layout(session.width, session.height, session.active_view, safe_det_n);
-    let in_vp: bool8 = |ui|::contains (lay.viewport_3d, ix, iy);
+    let full_vp: |ui|::Rect = |ui|::rect(0, 0, |cv|::narrow_u32_to_i32_saturating(session.width), |cv|::narrow_u32_to_i32_saturating(session.height));
     let left: bool8 = code == LEFT;
     let pan: bool8 = code == MIDDLE || code == RIGHT;
 
     match left {
         true -> {
             session.pointer_down = pressed;
-            mutable sliders: [|chrome|::SliderSpec; 2] = |wui|::build_sliders(session.explode_milli, session.cart_eject_milli);
-            let inp: |chrome|::WorkbenchInput = |chrome|::WorkbenchInput { x: ix, y: iy, down: pressed, wheel_y: 0, .. };
-            let sl_ev: |chrome|::WorkbenchEvent = match session.active_view == |wh|::UNIFIED_VIEW_3D && lay.sliders_card.w > 0 {
-                true -> |chrome|::handle_sliders(@mutable session.ui, lay.sliders_card, inp, @mutable sliders[..]),
-                false -> |chrome|::WorkbenchEvent { kind: |chrome|::EVENT_NONE, .. }
-            };
-            let cam_hit: i32 = match pressed && sl_ev.kind == |chrome|::EVENT_NONE && session.active_view == |wh|::UNIFIED_VIEW_3D {
-                true -> |chrome|::hit_camera_preset(lay.viewport_3d, ix, iy),
-                false -> -1
-            };
-            let top_hit: |wh|::UnifiedHit = match pressed && sl_ev.kind == |chrome|::EVENT_NONE && cam_hit < 0 {
-                true -> |wh|::hit_test_unified_top_bar(@lay, ix, iy),
-                false -> |wh|::UnifiedHit { kind: |wh|::UNIFIED_HIT_NONE, .. }
-            };
-            let bot_spec: |wh|::UnifiedToolbarSpec = |wui|::build_bottom_toolbar(
-                session.device.power_switch,
-                session.xray,
-                session.cutaway,
-                session.active_view == |wh|::UNIFIED_VIEW_3D
-            );
-            let bot_hit: |wh|::UnifiedHit = match pressed && sl_ev.kind == |chrome|::EVENT_NONE && cam_hit < 0 && top_hit.kind == |wh|::UNIFIED_HIT_NONE {
-                true -> |wh|::hit_test_unified_bottom_bar(lay.bottom_bar, @bot_spec, ix, iy),
-                false -> |wh|::UnifiedHit { kind: |wh|::UNIFIED_HIT_NONE, .. }
-            };
-            let det_hit: |wh|::UnifiedHit = match pressed && sl_ev.kind == |chrome|::EVENT_NONE && cam_hit < 0 && top_hit.kind == |wh|::UNIFIED_HIT_NONE
-                    && bot_hit.kind == |wh|::UNIFIED_HIT_NONE {
-                true -> |wh|::hit_test_unified_detail_actions(@lay, @det_buf[..safe_det_n], ix, iy),
-                false -> |wh|::UnifiedHit { kind: |wh|::UNIFIED_HIT_NONE, .. }
-            };
-            mutable out_part: u64 = session.selected_part;
-            let out_hit: u32 = match pressed && sl_ev.kind == |chrome|::EVENT_NONE && cam_hit < 0 && top_hit.kind == |wh|::UNIFIED_HIT_NONE && bot_hit.kind == |wh|::UNIFIED_HIT_NONE
-                    && det_hit.kind == |wh|::UNIFIED_HIT_NONE {
-                true -> |wui|::hit_test_outliner(@mutable session.ui, lay.outliner, @session.parts[..], ix, iy, @mutable out_part),
-                false -> 0u32
-            };
-
+            let hit_ui: bool8 = |studio_shell|::captures_pointer(@session.studio_shell, ix, iy);
+            |studio_shell|::set_pointer(@mutable session.studio_shell, ix, iy, pressed);
+            let acted: bool8 = step_studio_ui(session, bufs);
             match {
-                sl_ev.kind == 7u32 -> {
-                    apply_slider(session, bufs, sl_ev.index, sl_ev.slider_value_milli);
+                acted || hit_ui -> {
                     session.drag = Drag { .. };
+                    session.dirty = true;
+                    session.ui_dirty = true;
                 },
-                cam_hit >= 0 -> {
-                    apply_camera_preset(session, cam_hit as u32);
-                    session.drag = Drag { .. };
-                },
-                top_hit.kind == |wh|::UNIFIED_HIT_TAB -> {
-                    session.active_view = top_hit.index;
-                    session.drag = Drag { .. };
-                },
-                bot_hit.kind == |wh|::UNIFIED_HIT_TOGGLE || bot_hit.kind == |wh|::UNIFIED_HIT_ACTION -> {
-                    dispatch_command(session, bufs, bot_hit.command_id);
-                    session.drag = Drag { .. };
-                },
-                det_hit.kind == |wh|::UNIFIED_HIT_DETAIL_ACTION -> {
-                    dispatch_command(session, bufs, det_hit.command_id);
-                    session.drag = Drag { .. };
-                },
-                out_hit == 1u32 -> {
-                    session.selected_part = out_part;
-                    session.pcb_opts.highlight_fp = 0;
-                    session.pcb_opts.highlight_net = 0u16;
-                    session.drag = Drag { .. };
-                },
-                out_hit == 2u32 -> {
-                    session.drag = Drag { .. };
-                },
-                pressed && in_vp -> {
+                pressed -> {
                     session.drag = Drag {
                         button: LEFT,
                         moved: false,
@@ -547,7 +712,16 @@ public machine button(
                     let was_click: bool8 = !session.drag.moved;
                     session.drag = Drag { .. };
                     match was_click {
-                        true -> handle_viewport_click(session, bufs, lay.viewport_3d, ix, iy),
+                        true -> {
+                            let pick_vp: |ui|::Rect = match session.active_view == |wh|::UNIFIED_VIEW_3D {
+                                true -> full_vp,
+                                false -> {
+                                    let cr: |geo|::Rect = |studio_shell|::content_rect_for_2d(@session.studio_shell, session.width, session.height);
+                                    |ui|::rect(cr.x, cr.y, cr.w, cr.h)
+                                }
+                            };
+                            handle_viewport_click(session, bufs, pick_vp, ix, iy);
+                        },
                         false -> {}
                     };
                 },
@@ -561,10 +735,11 @@ public machine button(
         false ->
             match {
                 pressed && pan -> {
+                    let in_ui: bool8 = |studio_shell|::captures_pointer(@session.studio_shell, ix, iy);
                     session.drag = Drag {
                         button: code,
                         moved: false,
-                        camera: in_vp && session.active_view == |wh|::UNIFIED_VIEW_3D,
+                        camera: !in_ui && session.active_view == |wh|::UNIFIED_VIEW_3D,
                         x: x,
                         y: y
                     };
@@ -595,23 +770,14 @@ public machine motion(
     let dx: f64 = x - session.drag.x;
     let dy: f64 = y - session.drag.y;
     let moving: bool8 = session.drag.moved || (dx * dx + dy * dy >= 9.0);
-    let lay: |wh|::UnifiedWorkbenchLayout = session_layout(@$session);
+    let full_vp: |ui|::Rect = |ui|::rect(0, 0, |cv|::narrow_u32_to_i32_saturating(session.width), |cv|::narrow_u32_to_i32_saturating(session.height));
     match {
-        session.ui.slider_drag_active -> {
-            mutable sliders: [|chrome|::SliderSpec; 2] = |wui|::build_sliders(session.explode_milli, session.cart_eject_milli);
-            let inp: |chrome|::WorkbenchInput = |chrome|::WorkbenchInput { x: ix, y: iy, down: session.pointer_down, wheel_y: 0, .. };
-            let ev: |chrome|::WorkbenchEvent = |chrome|::handle_sliders(@mutable session.ui, lay.sliders_card, inp, @mutable sliders[..]);
-            match ev.kind == 7u32 {
-                true -> apply_slider(session, bufs, ev.index, ev.slider_value_milli),
-                false -> {}
-            };
-        },
         session.drag.button != 0u32 && session.drag.camera && moving -> {
             let mode: u32 = match session.drag.button == LEFT {
                 true -> 1u32,
                 false -> 4u32
             };
-            session.pose = |camera|::apply(session.pose, mode, |st|::viewport_focal(lay.viewport_3d), dx, dy, 0.0, 0.0, 0.0, 0.0);
+            session.pose = |camera|::apply(session.pose, mode, |st|::viewport_focal(full_vp), dx, dy, 0.0, 0.0, 0.0, 0.0);
             session.active_cam_preset = -1;
             session.drag.x = x;
             session.drag.y = y;
@@ -619,10 +785,12 @@ public machine motion(
             session.dirty = true;
         },
         _ -> {
-            let in_chrome: bool8 = !|ui|::contains (lay.viewport_3d, ix, iy);
-            match in_chrome || session.last_hover_in_chrome {
+            let in_ui: bool8 = |studio_shell|::captures_pointer(@session.studio_shell, ix, iy);
+            |studio_shell|::set_pointer(@mutable session.studio_shell, ix, iy, session.pointer_down);
+            match in_ui || session.last_hover_in_chrome || session.pointer_down {
                 true -> {
-                    session.last_hover_in_chrome = in_chrome;
+                    _ = step_studio_ui(session, bufs);
+                    session.last_hover_in_chrome = in_ui;
                     session.dirty = true;
                     session.ui_dirty = true;
                 },
@@ -638,50 +806,163 @@ public machine cancel(
     let was_dragging: bool8 = session.drag.button != 0u32 && session.drag.moved;
     session.drag = Drag { .. };
     session.pointer_down = false;
-    session.ui.slider_drag_active = false;
+    session.studio_shell.rewind_held = false;
+    |studio_shell|::clear_live_keys(@mutable session.studio_shell);
+    sync_input_to_device(session);
     session.dirty = session.dirty || was_dragging;
+    session.ui_dirty = true;
 }
 
 public machine scroll(
     session: @mutable Session,
-    _bufs: @mutable SessionBuffers,
+    bufs: @mutable SessionBuffers,
     delta: f64,
     steps: bool8
 )
     terminates?
 {
-    let lay: |wh|::UnifiedWorkbenchLayout = session_layout(@$session);
     let step_px: f64 = match steps {
         true -> delta * 26.0,
         false -> delta
     };
-    let scrolled_sb: bool8 = |wui|::scroll_sidebar(
-        @mutable session.ui,
-        @lay,
-        @session.parts[..],
-        session.selected_part,
-        @session.properties[..],
-        session.pointer_x,
-        session.pointer_y,
-        f64_to_i32(step_px)
-    );
-    match scrolled_sb {
+    let consumed: bool8 = |studio_shell|::handle_wheel(@mutable session.studio_shell, f64_to_i32(step_px));
+    match consumed {
         true -> {
+            _ = step_studio_ui(session, bufs);
             session.dirty = true;
             session.ui_dirty = true;
         },
         false ->
             match session.active_view == |wh|::UNIFIED_VIEW_3D {
                 true -> {
+                    let full_vp: |ui|::Rect = |ui|::rect(
+                        0,
+                        0,
+                        |cv|::narrow_u32_to_i32_saturating(session.width),
+                        |cv|::narrow_u32_to_i32_saturating(session.height)
+                    );
                     let units: f64 = match steps {
                         true -> 1.0,
                         false -> 0.0
                     };
-                    session.pose = |camera|::apply(session.pose, 7u32, |st|::viewport_focal(lay.viewport_3d), delta, units, 0.0, 0.0, 0.0, 0.0);
+                    session.pose = |camera|::apply(session.pose, 7u32, |st|::viewport_focal(full_vp), delta, units, 0.0, 0.0, 0.0, 0.0);
                     session.dirty = true;
                 },
                 false -> {}
             }
+    };
+}
+
+public machine key_char(
+    session: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    char_code: u32
+)
+    terminates?
+{
+    let consumed: bool8 = |studio_shell|::handle_char_input(@mutable session.studio_shell, char_code);
+    match consumed {
+        true -> {
+            _ = step_studio_ui(session, bufs);
+            session.dirty = true;
+            session.ui_dirty = true;
+        },
+        false -> {}
+    };
+}
+
+public machine set_route_hash(
+    session: @mutable Session,
+    route_code: u32
+) {
+    |studio_shell|::set_route_hash(@mutable session.studio_shell, route_code);
+    match route_code == 2u32 {
+        true -> apply_camera_preset(session, |chrome|::CAM_PRESET_BOTTOM),
+        false -> {}
+    };
+    session.dirty = true;
+    session.ui_dirty = true;
+}
+
+machine pad_to_gba_mask(
+    pad: @|host_input|::PadState
+) -> u32 {
+    let buttons: u32 = pad.buttons;
+    mutable mask: u32 = 0u32;
+    match (buttons & |host_input|::BTN_A) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_A;
+        },
+        false -> {}
+    };
+    match (buttons & |host_input|::BTN_B) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_B;
+        },
+        false -> {}
+    };
+    match (buttons & |host_input|::BTN_SELECT) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_SELECT;
+        },
+        false -> {}
+    };
+    match (buttons & |host_input|::BTN_START) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_START;
+        },
+        false -> {}
+    };
+    match (buttons & |host_input|::BTN_DPAD_RIGHT) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_RIGHT;
+        },
+        false -> {}
+    };
+    match (buttons & |host_input|::BTN_DPAD_LEFT) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_LEFT;
+        },
+        false -> {}
+    };
+    match (buttons & |host_input|::BTN_DPAD_UP) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_UP;
+        },
+        false -> {}
+    };
+    match (buttons & |host_input|::BTN_DPAD_DOWN) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_DOWN;
+        },
+        false -> {}
+    };
+    match (buttons & |host_input|::BTN_R) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_R;
+        },
+        false -> {}
+    };
+    match (buttons & |host_input|::BTN_L) != 0u32 {
+        true -> {
+            mask = mask | |network|::KEY_L;
+        },
+        false -> {}
+    };
+    mask
+}
+
+public machine sync_input_to_device(
+    session: @mutable Session
+) {
+    let pad: |host_input|::PadState = |studio_shell|::evaluate_pad(@session.studio_shell);
+    let combined: u32 = pad_to_gba_mask(@pad) | session.clicked_buttons;
+    match combined != session.device.keyboard_buttons {
+        true -> {
+            |dev|::set_buttons(@mutable session.device, combined);
+            session.dirty = true;
+        },
+        false -> {}
     };
 }
 
@@ -690,56 +971,77 @@ public machine key_down(
     bufs: @mutable SessionBuffers,
     code: u32,
     repeated: bool8
-) {
-    let kbit: u32 = |st|::gba_key_bit(code);
-    match kbit != 0u32 {
+)
+    terminates?
+{
+    let ui_consumed: bool8 = |studio_shell|::handle_key_down(@mutable session.studio_shell, code);
+    match ui_consumed {
         true -> {
-            |dev|::press_button(@mutable session.device, kbit, true);
-            match !session.running {
+            sync_input_to_device(session);
+            session.dirty = true;
+            session.ui_dirty = true;
+        },
+        false -> {
+            sync_input_to_device(session);
+            let is_bound: bool8 = code < 256u32 && |input_remap|::find_action_for_key(@session.studio_shell.control_map, code as u8) >= 0;
+            match is_bound {
                 true -> {
-                    _ = |dev|::step_frame(@mutable bufs.mem, @mutable session.device);
+                    match !session.running {
+                        true -> {
+                            _ = |dev|::step_frame(@mutable bufs.mem, @mutable session.device);
+                        },
+                        false -> {}
+                    };
+                    session.dirty = true;
                     session.ui_dirty = true;
                 },
-                false -> {}
-            };
-            session.dirty = true;
-        },
-        false ->
-            match !repeated {
-                false -> {},
-                true -> {
-                    match code {
-                        80u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_POWER),
-                        19u32 -> dispatch_command(session, bufs, |wui|::CMD_RUN_PAUSE),
-                        67u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_CUTAWAY),
-                        71u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_XRAY),
-                        86u32 ->
-                            apply_slider(
-                                session,
-                                bufs,
-                                |wui|::SLIDER_EXPLODE,
-                                match session.exploded {
-                                    true -> 0,
-                                    false -> 1000
-                                }
-                            ),
-                        84u32 -> cycle_display_profile(session),
-                        79u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_DOOR),
-                        66u32 -> apply_camera_preset(session, |chrome|::CAM_PRESET_BACK),
-                        49u32 -> dispatch_command(session, bufs, |wui|::CMD_CYCLE_CELL_A),
-                        50u32 -> dispatch_command(session, bufs, |wui|::CMD_CYCLE_CELL_B),
-                        75u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_CART),
-                        70u32 -> apply_camera_preset(session, |chrome|::CAM_PRESET_FRONT),
-                        82u32 -> dispatch_command(session, bufs, |wui|::CMD_RESET_VIEW),
-                        9u32 -> {
-                            session.active_view = (session.active_view +| 1u32) % 3u32;
-                            session.dirty = true;
-                            session.ui_dirty = true;
-                        },
-                        _ -> {}
+                false -> {
+                    session.dirty = true;
+                    session.ui_dirty = true;
+                    match !repeated {
+                        false -> {},
+                        true -> {
+                            match code {
+                                116u32 -> {
+                                    |studio_shell|::enqueue_host_action(@mutable session.studio_shell, |shell_types|::HOST_QUICK_SAVE);
+                                    |studio_shell|::notify_toast(@mutable session.studio_shell, "State Saved");
+                                },
+                                120u32 -> {
+                                    |studio_shell|::enqueue_host_action(@mutable session.studio_shell, |shell_types|::HOST_QUICK_LOAD);
+                                },
+                                82u32 -> {
+                                    session.studio_shell.rewind_held = true;
+                                    |studio_shell|::enqueue_host_action(@mutable session.studio_shell, |shell_types|::HOST_REWIND_STEP);
+                                },
+                                80u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_POWER),
+                                32u32 -> dispatch_command(session, bufs, |wui|::CMD_RUN_PAUSE),
+                                19u32 -> dispatch_command(session, bufs, |wui|::CMD_RUN_PAUSE),
+                                67u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_CUTAWAY),
+                                71u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_XRAY),
+                                86u32 ->
+                                    apply_slider(
+                                        session,
+                                        bufs,
+                                        |wui|::SLIDER_EXPLODE,
+                                        match session.exploded {
+                                            true -> 0,
+                                            false -> 1000
+                                        }
+                                    ),
+                                84u32 -> cycle_display_profile(session),
+                                79u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_DOOR),
+                                66u32 -> apply_camera_preset(session, |chrome|::CAM_PRESET_BACK),
+                                49u32 -> dispatch_command(session, bufs, |wui|::CMD_CYCLE_CELL_A),
+                                50u32 -> dispatch_command(session, bufs, |wui|::CMD_CYCLE_CELL_B),
+                                75u32 -> dispatch_command(session, bufs, |wui|::CMD_TOGGLE_CART),
+                                70u32 -> apply_camera_preset(session, |chrome|::CAM_PRESET_FRONT),
+                                _ -> {}
+                            };
+                        }
                     };
                 }
-            }
+            };
+        }
     };
 }
 
@@ -747,20 +1049,86 @@ public machine key_up(
     session: @mutable Session,
     code: u32
 ) {
-    let kbit: u32 = |st|::gba_key_bit(code);
-    match kbit != 0u32 {
+    |studio_shell|::handle_key_up(@mutable session.studio_shell, code);
+    sync_input_to_device(session);
+    match code == 82u32 {
         true -> {
-            |dev|::press_button(@mutable session.device, kbit, false);
-            session.dirty = true;
-            match !session.running {
-                true -> {
-                    session.ui_dirty = true;
-                },
-                false -> {}
-            };
+            session.studio_shell.rewind_held = false;
         },
         false -> {}
     };
+    session.dirty = true;
+    session.ui_dirty = true;
+}
+
+public machine set_gamepad_raw(
+    session: @mutable Session,
+    connected: bool8,
+    buttons: u32,
+    lx: i8,
+    ly: i8,
+    rx: i8,
+    ry: i8,
+    lt: u8,
+    rt: u8
+) {
+    let prev: |input_remap|::LiveRawInput = session.studio_shell.live_input;
+    let prev_conn: bool8 = session.gamepad_connected;
+    let prev_listening: bool8 = session.studio_shell.rebind.listening;
+    |studio_shell|::set_raw_gamepad(@mutable session.studio_shell, connected, buttons, lx, ly, rx, ry, lt, rt);
+    session.gamepad_connected = connected;
+    sync_input_to_device(session);
+    let cur: |input_remap|::LiveRawInput = session.studio_shell.live_input;
+    let changed: bool8 = prev_conn != connected || prev_listening != session.studio_shell.rebind.listening || prev.pad_connected != cur.pad_connected
+        || prev.pad_buttons != cur.pad_buttons || prev.stick_lx != cur.stick_lx || prev.stick_ly != cur.stick_ly || prev.stick_rx != cur.stick_rx
+        || prev.stick_ry != cur.stick_ry || prev.trigger_lt != cur.trigger_lt || prev.trigger_rt != cur.trigger_rt;
+    match changed {
+        true -> {
+            session.dirty = true;
+            session.ui_dirty = true;
+        },
+        false -> {}
+    };
+}
+
+public machine set_gamepad_pad_state(
+    session: @mutable Session,
+    connected: bool8,
+    pad: @|host_input|::PadState
+) {
+    let prev: |input_remap|::LiveRawInput = session.studio_shell.live_input;
+    let prev_conn: bool8 = session.gamepad_connected;
+    let prev_listening: bool8 = session.studio_shell.rebind.listening;
+    |studio_shell|::set_gamepad_from_pad_state(@mutable session.studio_shell, connected, pad);
+    session.gamepad_connected = connected;
+    sync_input_to_device(session);
+    let cur: |input_remap|::LiveRawInput = session.studio_shell.live_input;
+    let changed: bool8 = prev_conn != connected || prev_listening != session.studio_shell.rebind.listening || prev.pad_connected != cur.pad_connected
+        || prev.pad_buttons != cur.pad_buttons || prev.stick_lx != cur.stick_lx || prev.stick_ly != cur.stick_ly || prev.stick_rx != cur.stick_rx
+        || prev.stick_ry != cur.stick_ry || prev.trigger_lt != cur.trigger_lt || prev.trigger_rt != cur.trigger_rt;
+    match changed {
+        true -> {
+            session.dirty = true;
+            session.ui_dirty = true;
+        },
+        false -> {}
+    };
+}
+
+public machine load_keymap(
+    session: @mutable Session,
+    byte_len: u64
+) -> bool8 {
+    let ok: bool8 = |studio_shell|::load_keymap_bytes(@mutable session.studio_shell, byte_len);
+    match ok {
+        true -> {
+            sync_input_to_device(session);
+            session.dirty = true;
+            session.ui_dirty = true;
+        },
+        false -> {}
+    };
+    ok
 }
 
 // === Simulation Tick, Audio, Gamepad & Save RAM ===
@@ -921,29 +1289,6 @@ public machine set_volume(
     };
 }
 
-public machine controller_input(
-    session: @mutable Session,
-    device: u32, buttons: u32,
-    left_horizontal: f64, left_vertical: f64, right_horizontal: f64, right_vertical: f64
-) -> u32 {
-    let previous: u32 = session.controller.preview;
-    let connection: u32 = session.controller.device;
-    let capture: u32 = session.controller.listening;
-    let settings: bool8 = session.studio.settings;
-    let mask: u32 = |controller|::sample(@mutable session.controller, settings, device, buttons, left_horizontal, left_vertical, right_horizontal, right_vertical);
-    let changed: bool8 = mask != session.device.gamepad_buttons || (settings &&
-        (connection != device || capture != session.controller.listening || previous != session.controller.preview));
-    match changed {
-        true -> {
-            set_gamepad_mask(session, mask);
-            session.ui_dirty = true;
-            session.dirty = true;
-        },
-        false -> {}
-    };
-    mask
-}
-
 public machine set_gamepad_mask(
     session: @mutable Session,
     mask: u32
@@ -993,6 +1338,47 @@ public machine load_save_ram(
     ok
 }
 
+public machine tick_dt(
+    session: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    dt_ms: f32,
+    reduced_motion: bool8
+)
+    terminates?
+{
+    let anim: bool8 = |studio_shell|::tick(@mutable session.studio_shell, dt_ms, reduced_motion);
+    match anim {
+        true -> {
+            session.dirty = true;
+            session.ui_dirty = true;
+        },
+        false -> {}
+    };
+    match session.studio_shell.rewind_held {
+        true -> {
+            |studio_shell|::enqueue_host_action(@mutable session.studio_shell, |shell_types|::HOST_REWIND_STEP);
+            session.dirty = true;
+            session.ui_dirty = true;
+        },
+        false -> {
+            tick(session, bufs);
+            match session.running {
+                true -> {
+                    session.rewind_capture_div = session.rewind_capture_div +% 1u32;
+                    match session.rewind_capture_div >= 10u32 {
+                        true -> {
+                            session.rewind_capture_div = 0u32;
+                            |studio_shell|::enqueue_host_action(@mutable session.studio_shell, |shell_types|::HOST_REWIND_CAPTURE);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
 public machine tick(
     session: @mutable Session,
     bufs: @mutable SessionBuffers
@@ -1026,6 +1412,30 @@ public machine tick_with_rom(
 
 // === Master Frame Renderer (RGBA8 + GPU Uniforms / Parts Packing) ===
 
+machine fill_bg_dark(
+    pixels: @mutable [u8],
+    i: u64,
+    limit: u64
+)
+    terminates?
+{
+    let ok: bool8 = i +| 4u64 <= limit && i < 1000000000u64 && i + 4u64 <= pixels.length;
+    match ok {
+        true -> {
+            let p: @mutable [u8] = @mutable pixels[i..(i + 4u64)];
+            p[0] = 15u8;
+            p[1] = 18u8;
+            p[2] = 26u8;
+            p[3] = 255u8;
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> fill_bg_dark(pixels, i + 4u64, limit),
+        false -> {}
+    }
+}
+
 public machine paint_rgba_masked(
     session: @mutable Session,
     bufs: @mutable SessionBuffers,
@@ -1037,110 +1447,49 @@ public machine paint_rgba_masked(
     let h: u64 = session.height as u64;
     let stride: u64 = w *| 4u64;
     let needed: u64 = stride *| h;
-    let fast_3d_only: bool8 = session.gpu_active && session.active_view == |wh|::UNIFIED_VIEW_3D && !session.ui_dirty;
-    let mask: u32 = match {
-        w == 0u64 || h == 0u64 || needed > pixels.length -> 0u32,
-        fast_3d_only -> {
-            let lay: |wh|::UnifiedWorkbenchLayout = session_layout(@$session);
-            sync_live_scene(session, bufs);
-            let vx: u32 = |cv|::narrow_i32_to_u32_saturating(lay.viewport_3d.x);
-            let vy: u32 = |cv|::narrow_i32_to_u32_saturating(lay.viewport_3d.y);
-            let vw: u32 = |cv|::narrow_i32_to_u32_saturating(lay.viewport_3d.w);
-            let vh: u32 = |cv|::narrow_i32_to_u32_saturating(lay.viewport_3d.h);
-            _ = |ms|::pack_uniforms_subrect(
-                @session.mesh_scene,
-                session.pose,
-                session.width,
-                session.height,
-                vx,
-                vy,
-                vw,
-                vh,
-                true,
-                @mutable session.mesh_uniforms
-            );
-            _ = |mp|::pack_uniforms_words(@session.mesh_uniforms, @mutable session.gpu_uniforms_words[..]);
-            _ = |mp|::pack_part_matrices_words(@session.mesh_scene.part_mats[..], @mutable session.gpu_parts_words[..]);
-            1u32
-        },
-        _ -> {
-            mutable det_buf: [|wh|::UnifiedControl; 4];
-            let det_n: u64 = |wui|::build_detail_actions(
-                session.selected_part,
-                session.active_view,
-                session.active_pcb_board,
-                session.show_bottom_pcb,
-                session.running,
-                @session.device,
-                @mutable det_buf
-            );
-            let safe_det_n: u64 = match det_n <= det_buf.length {
-                true -> det_n,
-                false -> det_buf.length
-            };
-            let lay: |wh|::UnifiedWorkbenchLayout = |wui|::compute_layout(session.width, session.height, session.active_view, safe_det_n);
-            let surf: |draw|::Surface = |draw|::surface(w, h, stride);
-            let bot_bar: |wh|::UnifiedToolbarSpec = |wui|::build_bottom_toolbar(
-                session.device.power_switch,
-                session.xray,
-                session.cutaway,
-                session.active_view == |wh|::UNIFIED_VIEW_3D
-            );
-            mutable vals: [|catalog|::Text; 42];
-            |inv|::read_values(@session.device, session.audit_passed, @session.properties[..], @mutable vals[..]);
-            mutable tele_buf: [u8; 48];
-            let tele_len: u64 = |wv|::format_telemetry(
-                @session.device,
-                session.running,
-                session.gpu_active,
-                session.gpu_mode,
-                session.audit_passed,
-                @mutable tele_buf[..]
-            );
-            let safe_tele: u64 = match tele_len <= tele_buf.length {
-                true -> tele_len,
-                false -> tele_buf.length
+    let mask: u32 = match w == 0u64 || h == 0u64 || needed > pixels.length {
+        true -> 0u32,
+        false -> {
+            match session.ui_dirty || session.studio_shell.list.count == 0u32 {
+                true -> {
+                    _ = step_studio_ui(session, bufs);
+                    session.ui_dirty = false;
+                },
+                false -> {}
             };
 
-            let vp_3d_ok: bool8 = match session.active_view == |wh|::UNIFIED_VIEW_3D {
+            match session.active_view == |wh|::UNIFIED_VIEW_3D {
                 true -> {
                     sync_live_scene(session, bufs);
-                    let vx: u32 = |cv|::narrow_i32_to_u32_saturating(lay.viewport_3d.x);
-                    let vy: u32 = |cv|::narrow_i32_to_u32_saturating(lay.viewport_3d.y);
-                    let vw: u32 = |cv|::narrow_i32_to_u32_saturating(lay.viewport_3d.w);
-                    let vh: u32 = |cv|::narrow_i32_to_u32_saturating(lay.viewport_3d.h);
                     _ = |ms|::pack_uniforms_subrect(
                         @session.mesh_scene,
                         session.pose,
                         session.width,
                         session.height,
-                        vx,
-                        vy,
-                        vw,
-                        vh,
+                        0u32,
+                        0u32,
+                        session.width,
+                        session.height,
                         true,
                         @mutable session.mesh_uniforms
                     );
                     _ = |mp|::pack_uniforms_words(@session.mesh_uniforms, @mutable session.gpu_uniforms_words[..]);
                     _ = |mp|::pack_part_matrices_words(@session.mesh_scene.part_mats[..], @mutable session.gpu_parts_words[..]);
                     match session.gpu_active {
-                        true -> {
-                            |wv|::clear_subrect_transparent(pixels, stride, vx as u64, vy as u64, vw as u64, vh as u64);
-                            true
-                        },
+                        true -> 2u32,
                         false -> {
                             let dragging: bool8 = session.drag.button != 0u32 && session.drag.camera && session.drag.moved;
-                            let over_cap: bool8 = (vw as u64) *| (vh as u64) > CPU_MAX_PIXELS;
+                            let over_cap: bool8 = w *| h > CPU_MAX_PIXELS;
                             let div: u32 = match dragging || over_cap {
                                 true -> 2u32,
                                 false -> 1u32
                             };
-                            let rw: u32 = match vw / div > 0u32 {
-                                true -> vw / div,
+                            let rw: u32 = match session.width / div > 0u32 {
+                                true -> session.width / div,
                                 false -> 1u32
                             };
-                            let rh: u32 = match vh / div > 0u32 {
-                                true -> vh / div,
+                            let rh: u32 = match session.height / div > 0u32 {
+                                true -> session.height / div,
                                 false -> 1u32
                             };
                             let rendered: bool8 = |mr|::render_mesh_rgba_with_pcb(
@@ -1160,140 +1509,59 @@ public machine paint_rgba_masked(
                                 rh
                             );
                             match rendered {
-                                true ->
-                                    |wv|::blit_vp_rgba(@bufs.cpu_vp_rgba[..], rw as u64, rh as u64, pixels, stride, vx as u64, vy as u64, vw as u64, vh as u64),
-                                false -> {}
-                            };
-                            rendered
+                                true -> {
+                                    |wv|::blit_vp_rgba(@bufs.cpu_vp_rgba[..], rw as u64, rh as u64, pixels, stride, 0u64, 0u64, w, h);
+                                    _ = |gui_raster|::render(
+                                        @session.studio_shell.list,
+                                        @bufs.studio_bufs.words[..],
+                                        @session.studio_shell.atlas,
+                                        @bufs.studio_bufs.atlas_pixels[..],
+                                        pixels,
+                                        session.width,
+                                        session.height
+                                    );
+                                    3u32
+                                },
+                                false -> 0u32
+                            }
                         }
                     }
                 },
                 false -> {
                     session.mesh_uniforms.magic = 0u32;
                     session.gpu_uniforms_words[0] = 0u32;
-                    true
+                    match !session.browser_diagrams || !session.gpu_active {
+                        true -> fill_bg_dark(pixels, 0u64, needed),
+                        false -> {}
+                    };
+                    let surf: |draw|::Surface = |draw|::surface(w, h, stride);
+                    let cr: |geo|::Rect = |studio_shell|::content_rect_for_2d(@session.studio_shell, session.width, session.height);
+                    let vp2d: |ui|::Rect = |ui|::rect(cr.x, cr.y, cr.w, cr.h);
+
+                    let vp_ok: bool8 = |studio_views|::paint(session, bufs, pixels, surf, vp2d);
+                    match !session.gpu_active && vp_ok {
+                        true -> {
+                            _ = |gui_raster|::render(
+                                @session.studio_shell.list,
+                                @bufs.studio_bufs.words[..],
+                                @session.studio_shell.atlas,
+                                @bufs.studio_bufs.atlas_pixels[..],
+                                pixels,
+                                session.width,
+                                session.height
+                            );
+                        },
+                        false -> {}
+                    };
+                    match vp_ok {
+                        true -> 3u32,
+                        false -> 0u32
+                    }
                 }
-            };
-
-            mutable traces: [|trace_view|::SignalTrace; 8];
-            mutable regs: [|trace_view|::RegisterEntry; 24];
-            let bus_snap: |cart_bus|::CartBusSnapshot = |dev|::cart_bus_snapshot(@session.device);
-            match session.active_view == |wh|::UNIFIED_VIEW_POWER {
-                true -> {
-                    |wv|::populate_waveforms(@session.device, @mutable traces);
-                    |wv|::populate_power_registers(@session.device, session.audit_passed, @mutable regs);
-                },
-                false -> {}
-            };
-
-            let sliders: [|chrome|::SliderSpec; 2] = |wui|::build_sliders(session.explode_milli, session.cart_eject_milli);
-            let flen: u64 = match session.font.length <= session.font.bytes.length {
-                true -> session.font.length,
-                false -> 0u64
-            };
-            mutable p: |painter|::Painter = |chrome|::make_painter(pixels, @session.font.bytes[..flen], session.font.face, @mutable session.scratch);
-
-            let vp_ok: bool8 = vp_3d_ok && match session.active_view {
-                0u32 ->
-                    |chrome|::draw_camera_presets(@mutable p, surf, lay.viewport_3d, session.active_cam_preset) && |wh|::draw_unified_sliders_card(
-                        @mutable p,
-                        surf,
-                        @session.ui,
-                        @lay,
-                        @sliders[..]
-                    ),
-                1u32 ->
-                    match session.active_pcb_board == |pcb_view|::BOARD_CARTRIDGE {
-                        true ->
-                            |pcb_view|::draw_pcb_view_ex(
-                                @mutable p,
-                                surf,
-                                lay.viewport_3d,
-                                @session.board_cart,
-                                session.drc_cart,
-                                session.device.net_high_mask,
-                                |st|::pcb_part_for_outliner(session.selected_part, session.active_pcb_board),
-                                session.pcb_opts
-                            ),
-                        false ->
-                            |pcb_view|::draw_pcb_view_ex(
-                                @mutable p,
-                                surf,
-                                lay.viewport_3d,
-                                @session.board_main,
-                                session.drc_main,
-                                session.device.net_high_mask,
-                                |st|::pcb_part_for_outliner(session.selected_part, session.active_pcb_board),
-                                session.pcb_opts
-                            )
-                    },
-                2u32 -> |wv|::draw_power_view(@mutable p, surf, lay.viewport_3d, @session.device, @bus_snap, @traces[..], @regs[..]),
-                _ -> true
-            };
-
-            let full_ok: bool8 = vp_ok && |wui|::paint_unified_chrome(
-                @mutable p,
-                surf,
-                @session.ui,
-                @lay,
-                @tele_buf[..safe_tele],
-                session.audit_passed,
-                session.active_view,
-                @bot_bar,
-                @session.parts[..],
-                session.selected_part,
-                @session.properties[..],
-                @vals[..],
-                @det_buf[..safe_det_n],
-                session.pointer_x,
-                session.pointer_y,
-                session.pointer_down
-            );
-            match full_ok {
-                true -> {
-                    session.ui_dirty = false;
-                    3u32
-                },
-                false -> 0u32
             }
         }
     };
     mask
-}
-
-public machine dispatch_event(
-    session: @mutable Session,
-    bufs: @mutable SessionBuffers,
-    kind: u32,
-    index: u32,
-    value: i32
-) {
-    match kind {
-        1u32 -> {
-            session.active_view = match index < 3u32 {
-                true -> index,
-                false -> |wh|::UNIFIED_VIEW_3D
-            };
-        },
-        2u32 -> {
-            let idx: u64 = index as u64;
-            match idx < session.parts.length {
-                true -> {
-                    session.selected_part = idx;
-                    session.pcb_opts.highlight_fp = 0;
-                    session.pcb_opts.highlight_net = 0u16;
-                },
-                false -> {}
-            };
-        },
-        3u32 -> dispatch_command(session, bufs, index +% 1u32),
-        4u32 -> dispatch_command(session, bufs, index),
-        7u32 -> apply_slider(session, bufs, index, value),
-        8u32 -> apply_camera_preset(session, index),
-        _ -> {}
-    };
-    session.dirty = true;
-    session.ui_dirty = true;
 }
 
 public machine paint_rgba(

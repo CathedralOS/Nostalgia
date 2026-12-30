@@ -1,0 +1,76 @@
+# Mode 5 background scanlines
+
+[planes.omg](planes.omg) renders a row from an immutable VDP snapshot into
+caller-owned storage. It does not advance a clock, read a VDP port, update
+a latch or request an interrupt. A host or diagnostic can reuse the same
+line buffer for every visible row.
+
+```omega
+use core/planes.omg;
+
+mutable row: |planes|::Line;
+let status: |planes|::Status = |planes|::scanline(@g.memory.vdp, g.memory.io.pal, y, @mutable row);
+```
+
+| Status | Meaning |
+| --- | --- |
+| `Ready` | The visible width is 256 pixels in H32 or 320 in H40. |
+| `Blank` | Display disabled in a supported configuration. Every active pixel contains the backdrop. |
+| `Outside` | The requested row lies outside the visible height of 224 lines or 240 in PAL 30-row mode. |
+| `Unsupported` | The registers select a different video mode, interlace, shadow/highlight, a mixed width setting or an invalid plane size. |
+
+Use `row.pixels[0..row.width]` for the visible results. Unused entries are
+cleared on every call. Outside and unsupported rows have width zero.
+The pixel's `index` selects a 6-bit CRAM address, `color` contains the raw
+CRAM word, `source` identifies A, B, Window or Backdrop, and `high` records
+the winning tile's priority for later sprite composition. No RGB conversion,
+analog color response or palette output reduction is applied.
+
+## Addressing and composition
+
+Each draw step decodes one row from each contributing tile. These rows
+are valid until the earlier of the two tile edges or the right window
+boundary. The window on the left ends on an unscrolled tile edge.
+The 16-pixel vertical scroll and repeat boundaries also fall on tile
+edges in the corresponding plane. Within this span each pixel still
+resolves transparency, priority and color independently. No decoded
+data is retained across scanlines.
+
+* Register 16 selects the common dimensions of the two planes. Each axis
+  supports 32, 64 or 128 tiles, up to 4,096 entries overall. Tile coordinates
+  wrap independently on each axis.
+* Registers 2 and 4 select the A and B name tables. An entry selects one of
+  2,048 patterns, horizontal and vertical flips, one of four palettes and
+  priority. Pattern rows contain two big-endian words. The leftmost pixel
+  occupies the high nibble of the first word.
+* Horizontal scroll comes from the register 13 table, alternating A and B
+  words. Register 11 selects one pair per screen, eight repeating pairs,
+  one pair per eight-line group or one pair per line. Increasing the value
+  moves the picture right. Increasing vertical scroll moves it up.
+* In two-cell vertical mode, VSRAM selects a pair for every 16 pixels after
+  the fine horizontal offset. The partial pair on the left uses zero in H32
+  or the AND of the final two VSRAM words in H40.
+* The window uses register 3 and a fixed 32-cell or 64-cell stride in H32
+  or H40. The horizontal and vertical splits in registers 17 and 18 select
+  the window if either matches. The window replaces A, including transparent
+  pixels. At a left window edge, fine scrolling can repeat part of the
+  first visible A pair.
+* Color nibble zero is transparent before priority comparison. Among opaque
+  pixels, high priority wins and A or Window wins ties with B. Register 7
+  supplies the backdrop. Register 0 bit 5 blanks the first eight pixels.
+
+This snapshot excludes sprites, borders, raster changes during a line and
+video output timing. Rendering every row from an end-of-frame snapshot
+cannot recover earlier register or memory changes. The [synthetic tests](../tests/planes.omg)
+verify digital pixel values without a cartridge or display.
+
+## References
+
+Sega's [Genesis Software Manual](https://nemesis.hacking-cult.org/MegaDrive/Documentation/GenesisSoftwareManual.pdf#page=49)
+describes the scrolling planes and [window priority and edge artifact](https://nemesis.hacking-cult.org/MegaDrive/Documentation/GenesisSoftwareManual.pdf#page=57).
+Plutiedev documents the [register layout and supported plane sizes](https://plutiedev.com/vdp-registers)
+and [tile and palette encoding](https://plutiedev.com/tiles-and-palettes).
+The unusual [scroll row masks](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L132)
+and [partial two-cell columns](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_render.c#L1682-L1810)
+follow Genesis Plus GX as secondary implementation evidence. These tests
+do not constitute a comparison with hardware captures.

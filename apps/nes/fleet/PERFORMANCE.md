@@ -2,6 +2,83 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Sharing the NTSC visible-dot check
+
+The [CPU clock](../../../consoles/nes/core/clocking.omg) checks once whether consecutive [PPU dots](../../../consoles/nes/core/video/ppu.omg) can use the settled visible path. For a cycle starting on dots 1–335, the interrupt sampler still runs between dots one and two. Starts through 334 can reuse eligibility for the deferred third dot. A scroll write can change fine X and temporary scroll before that dot, so the scheduler reads both values live. A pending PPU port change, PAL, pre-render, gun, video connector or reference execution keeps the normal per-dot checks. [Boundary tests](../../../consoles/nes/core/tests/board_tests.omg) compare the timing, bus, sprite and mapper state with the reference around OAM clear, evaluation, scroll reload, sprite fetch and prefetch.
+
+On the shared Windows host, A was `f88ef78` and B added this change. Each process used one worker pinned to logical CPU 6. The command was `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes` with Contra (U). Times are means in milliseconds for the complete process, including startup.
+
+| N | Order | CPU A | CPU B | Elapsed A | Elapsed B |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0 | ABBA BAAB then BAAB ABBA | 1376.95 | 1347.66 | 1447.47 | 1414.80 |
+| 1 | BAAB then ABBA | 1707.03 | 1734.38 | 1840.40 | 1820.04 |
+
+In the eight headless pairs, B used less CPU six times and tied twice at the process timer's resolution. Mean CPU time fell 2.1% and elapsed time fell 2.3%. Rendered CPU time rose 1.6% while elapsed time fell 1.1%, so the measurements support a benefit only for the headless workload. Ordered reports matched a separate uninterrupted `--reference` in each mode, including the rendered picture. A 720-field headless Super Mario Bros. 3 (U) control also matched its reference. These single-worker checks do not measure 128-board scheduling or deadline compliance.
+
+## Headless sprite clocks
+
+On settled NTSC visible dots the [PPU](../../../consoles/nes/core/video/ppu.omg) can omit the collision calculation when no countdown or delayed start is pending and both packed sprite planes are empty. In this state the sprite clock leaves all lanes unchanged and produces no opaque pixel. Emphasis still advances. Background shifts, sprite evaluation, sprite fetches, mapper edges, interrupt samples and audio retain their own schedules. A [dot test](../../../consoles/nes/core/tests/video_tests.omg) checks the dormant state, delayed start, last counter decrement, pattern shift and subsequent sprite-zero collision with both paths.
+
+A is `4de90f2` and C changes the settled display path. Run Contra (U) with `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes`. Each process used one worker pinned to logical CPU 6. Results include launch and all 980 fields. The table lists process CPU milliseconds in execution order, then arithmetic means.
+
+| N | Order | CPU ms in order | A mean | C mean |
+| --- | --- | --- | ---: | ---: |
+| 0 | ACCA CAAC | 2359, 2094, 1594, 1828, 1719, 1750, 1781, 1578 | 1929.7 | 1746.1 |
+| 1 | CAAC | 1906, 1875, 1953, 1828 | 1914.1 | 1867.2 |
+
+The four headless pairs each used less CPU with C, averaging a 9.5% decrease. The rendered pairs disagree on direction. Headless `1 240 1 --profile 740` with the same input in ACCA order measured the last 240 fields separately. Complete-board wall time averaged 2.82 ms per field on A and 2.84 on C. The individual A measurements were 3.58 and 2.06 ms per field. The different shared-host loads limit any inference about gameplay latency or fleet scaling.
+
+All complete slot reports matched within each output mode, including independent `--reference` controls. Both modes reached PC 49243, 29,182,394 cycles, 963 polls and 782,643 samples with PCM digest 12189658740106160480. The rendered picture digest was 12933020947027449425. An earlier experiment that skipped pattern stores on waiting lanes was discarded after its overlapping component profiles failed to show a repeatable gain.
+
+## Direct dispatch for four more discrete boards
+
+Mappers 11, 66, 71 and 79 now share the direct reads and base clock dispatch. The original write path still handles the mapper 11 bus conflict, mapper 79 low register and BF9097 nametable select. Mappers with read latches, mixed CHR RAM/ROM or extra clocks retain their own paths.
+
+Run `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes` on Windows with the Omega 0.1.0 SDK. A is b4ee754 and D extends the dispatch. Each cell gives mean process CPU milliseconds including launch, then the decrease. Processes used one worker on logical CPU 6 in ADDA order for headless and DAAD for rendered. A final D run with `--reference` checks each result separately.
+
+| US image | Mapper | Headless A to D | Rendered A to D | Polls |
+| --- | ---: | --- | --- | ---: |
+| Challenge of the Dragon | 11 | 1898 to 1414 (25.5%) | 2391 to 1789 (25.2%) | 966 |
+| Dragon Power | 66 | 1898 to 1328 (30.0%) | 2172 to 1609 (25.9%) | 912 |
+| Bee 52 | 71 | 1758 to 1328 (24.4%) | 2227 to 1719 (22.8%) | 650 |
+| Blackjack | 79 | 1625 to 1227 (24.5%) | 2102 to 1547 (26.4%) | 976 |
+
+Across two opposite-order blocks the mapper 2 Contra control averaged 1402 to 1426 ms headless (1.7% more) and 1766 to 1672 ms rendered (5.3% less). The headless direction varied by block. All within-mode final reports agreed, including PCM and any picture. These are short single-worker runs.
+
+A second comparison used the baseline reference and the optimized renderer for 192 fields with the raw headers. Of 60 candidate files, 50 decoded to the four new boards. Ten legacy headers decoded to mapper 2 or 7. All final slot reports agreed. Death Race jammed on both at field 15 under mapper 11. The other 59 completed. No sustained fleet or accuracy claim follows from these results.
+
+## AxROM bus dispatch
+
+Mapper 7 uses the same [direct bank reads](../../../consoles/nes/core/board.omg) as mappers 0–4. AxROM switches the 32 KiB PRG bank and single-screen nametable on writes. It has no post-read latch, M2 callback or expansion audio. The ordinary write decoder still resolves bus conflicts against the previous bank. Every CPU, PPU and APU clock and input poll still runs. Use `--reference` for the full decoder.
+
+Windows x86-64, Omega 0.1.0, one worker pinned to logical processor 6 on the shared workstation. Run `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes`. A is `411871c`, C adds the AxROM dispatch. Times are mean process CPU milliseconds for all 980 fields including startup. Each order has two adjacent comparisons with reversed order.
+
+| US image | Rendered | Order | A | C | CPU reduction |
+| --- | --- | --- | ---: | ---: | ---: |
+| Wizards & Warriors | No | CAAC | 1945.31 | 1515.63 | 22.1% |
+| Wizards & Warriors | Yes | ACCA | 2296.88 | 1867.19 | 18.7% |
+| Battletoads | No | ACCA | 2156.25 | 1664.06 | 22.8% |
+| Battletoads | Yes | CAAC | 2359.38 | 2023.44 | 14.2% |
+
+The Wizards & Warriors headless profile used `1 120 1 --profile 740 tests/nes/fleet/run.pads --render 0 game.nes` in ACCA order. The mean isolated PPU fell from 0.962 to 0.750 ms per field, bus cadence from 1.599 to 1.277 and the complete board from 2.416 to 1.965. Isolated audio was nearly unchanged at 0.317 and 0.316. The wall timers overlap and include preemption.
+
+Wizards & Warriors matched the baseline and the reference decoder in both modes. All runs reached 29,182,395 cycles, 973 polls, 782,643 samples and PCM digest 10495313918731569405. Rendered runs matched picture digest 15055445612420751791. With `start.pads`, both builds instead produced PCM 12221060333282929159 and picture 8537924405917975439. Battletoads also matched the reference but polled only once, so those timings cover startup.
+
+Contra (U), mapper 2, used the existing direct path in both builds. Slot reports agreed. Headless ACCA averaged 1421.88 ms on A and 1429.69 on C. Rendered CAAC followed by ACCA averaged 1714.84 and 1738.28 ms. These increases of 0.5% and 1.4% are small compared with the spread of the rendered samples. A small cost on previously optimized boards remains possible. These short single-board measurements do not establish gameplay accuracy or sustained fleet throughput.
+
+## Audio timer and mixer edges
+
+The pulse and triangle oscillators now report a possible DAC change when the timer expires. Each oscillator still runs on every CPU cycle. Length and linear-counter gating can suppress a mixer update without stopping a pulse sequencer. A separate clock fix lets delayed PPUMASK emphasis propagate during NTSC vertical blank. The comparison below includes that fix on both sides.
+
+Windows x86-64, Omega 0.1.0, one worker pinned to logical CPU 6 on a shared host. Run a fixed Contra replay with `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes`. Within each row the order was A B B A A B B A. Times include process setup. A uses the original mixer edge detection at `e963c60`, B the oscillator result.
+
+| Rendered | Mean CPU ms per 980 fields A | Mean B | Pairs favoring B |
+| --- | ---: | ---: | ---: |
+| No | 1,488.28 | 1,421.88 | 4/4 |
+| Yes | 1,796.88 | 1,761.72 | 3/4 |
+
+All slot reports matched the original `9eb5cda` reference, including 782,643 samples and the PCM digest 12189658740106160480. The rendered picture digest was 12933020947027449425. These short single-board comparisons do not establish sustained fleet throughput.
+
 ## Two-thread wall check
 
 The SDL2 wall ran 32 resident consoles with 32 previews, one repeated image and a two-thread cap including the caller. On the shared Windows host, Contra reached 15.405 FPS per preview after 740 warm-up presentations. All 16 measured batches in the one-second sample missed 60 Hz. The p95 batch was 72.35 ms. The hidden accelerated window includes texture upload and presentation without speaker output. Visible compositor behavior and sustained capacity remain unmeasured in this check.
@@ -119,6 +196,26 @@ One board, one thread, one-field barriers. Alternate A, B, B, A in the same sess
 | Contra, run, 2160 | Common visible dot | Plus direct fetch on mappers 0–4 | 3.34 | 2.88 |
 
 The decoder and timing comparisons used headless output. Use `--reference` immediately after the optional render selection to compare the full reference path against all enabled optimizations. Individual changes above were measured while introducing them. The [initial measurements](README.md) give additional context.
+
+### Settled sprite fetches
+
+For NTSC dots 257–320 of visible lines, the [PPU](../../../consoles/nes/core/video/ppu.omg) clocks secondary OAM every dot and dispatches the bus only on odd dots. The first nametable read takes the address before the horizontal reload. The second takes the current address. Mappers 0–4 without socket overrides use the direct nametable read. Both pattern reads still sample live banks. [The sprite bus test](../../../consoles/nes/core/tests/video_tests.omg) checks these addresses, the held data pins, the MMC3 A12 edge and a CHR bank switch between pattern reads on both paths.
+
+Compare base `89674f4` (A) and the shorter fetch path (B) on one worker pinned to logical processor 6. Run each command separately in order ABBA BAAB. The table gives means in ms per field over four runs per build using Contra (U) on the shared Windows host.
+
+~~~sh
+build/nes/fleet/omega-program 1 240 1 --profile 740 tests/nes/fleet/run.pads --render 0 contra.nes
+build/nes/fleet/omega-program 1 980 1 --run 1 tests/nes/fleet/run.pads --render 0 contra.nes
+~~~
+
+| Interval | Measure | A | B | Reduction |
+|---|---|---:|---:|---:|
+| 741–980 | Full board, wall | 1.6664 | 1.6291 | 2.24% |
+| 741–980 | Isolated PPU, wall | 0.6831 | 0.6491 | 4.97% |
+| 1–980 | Process CPU including startup | 1.5505 | 1.4987 | 3.34% |
+| 1–980 | Fleet timer, wall | 1.5257 | 1.4913 | 2.25% |
+
+All four pairs favored B for each measure. The isolated PPU probe repeats part of the full board work, so the times cannot be added. The 980-field slot reports matched `--reference` with output disabled and enabled, including the picture when rendered, 29,182,394 cycles, 963 polls and 782,643 audio samples. Rendered 360-field replays of Kirby’s Adventure (mapper 4) and Castlevania III (mapper 5) also matched the reference. These short runs measure single-board performance on a shared machine. Fleet throughput needs a separate check.
 
 ### Settled background addresses
 

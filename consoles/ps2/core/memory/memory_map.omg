@@ -1,0 +1,356 @@
+use core/interrupts/intc.omg;
+use core/dma/dmac.omg;
+use core/sif/registers.omg as sif_regs;
+use {silicon_r5900}/masked.omg;
+use {silicon_r5900}/quadword.omg;
+use core/kernel/installed.omg;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use core/sif/mailbox.omg;
+use core/memory/memory_io.omg as data_io;
+use core/iop/iop.omg as io_processor;
+use core/iop/control.omg as iop_control;
+use core/memory/address.omg;
+use core/kernel/handler.omg as guest;
+use core/devices/timers.omg;
+use core/devices/timer_io.omg;
+use core/memory/mch.omg;
+use core/devices/sio.omg;
+use core/graphics/gs.omg;
+use core/devices/dev9.omg;
+use core/devices/ipu.omg;
+use core/graphics/dve.omg;
+use core/graphics/vif.omg;
+use core/graphics/vif_fifo.omg;
+use core/graphics/gif.omg;
+
+public data Board<'mem, 'io> {
+    in_handler: bool8;
+    seeded_call: bool8;
+    paired: bool8;
+    io_processor: @'mem mutable |io_processor|::Machine;
+    patches: |installed|::Map;
+    interrupts: |intc|::Controller;
+    dma: |dmac|::Controller;
+    sif: |sif_regs|::Link;
+    kernel_bytes: u64;
+    memory: |mch|::Controller;
+    display: |gs|::Display;
+    dev9: |dev9|::Port;
+    ipu: |ipu|::Unit;
+    dve: |dve|::Port;
+    vector: |vif|::Pair;
+    gif: |gif|::Port;
+    serial: @'mem mutable |sio|::Port;
+    ram: @'mem mutable [u8];
+    iop: @'io mutable [u8];
+    rom: @'mem [u8];
+    scratch: @'mem mutable [u8];
+    vu_ram: @'mem mutable [u8];
+    timers: @'mem mutable |timers|::Bank;
+}
+
+const SCRATCH: u64 = |address|::SCRATCH_BASE;
+const END_SCRATCH: u64 = |address|::SCRATCH_END;
+
+machine data_limit<'mem, 'io>(
+    board: @Board<'mem, 'io>
+) -> u64
+    reaches none {
+    transition board.seeded_call && board.kernel_bytes < |installed|::TLB {
+        true -> |installed|::TLB,
+        false -> board.kernel_bytes
+    }
+}
+
+// VU engines are stopped in this profile. Refuse access when the
+// corresponding VIF is processing, or GIF has work during VU1 access.
+machine vu_offset<'mem, 'io>(
+    board: @Board<'mem, 'io>,
+    address: u64
+) -> u64
+    reaches none {
+    let pos: u64 = |address|::vu_offset(address);
+    transition {
+        pos >= |address|::VU_BYTES -> |address|::VU_BYTES,
+        pos < 0x2000u64 && (board.vector.first.status & 3u32) == 0u32 -> pos,
+        pos >= 0x2000u64 && (board.vector.second.status & 3u32) == 0u32 && !board.gif.path.active && board.gif.queued == 0u64 -> pos,
+        _ -> |address|::VU_BYTES
+    }
+}
+
+machine check_access(
+    access: |bus|::BusAccess64
+) -> |fault|::HardwareFaultKind
+    reaches none {
+    let mask: u64 = match access.width {
+        |bus|::BusWidth::Byte8 -> 0u64,
+        |bus|::BusWidth::Halfword16 -> 1u64,
+        |bus|::BusWidth::Word32 -> 3u64,
+        |bus|::BusWidth::Doubleword64 -> 7u64
+    };
+    transition {
+        (access.address & mask) != 0u64 -> |fault|::HardwareFaultKind::AlignmentFault,
+        access.address >= 0x8000_0000u64 && access.privilege == |bus|::BusPrivilege::User -> |fault|::HardwareFaultKind::MmuPermissionViolation,
+        _ -> |fault|::HardwareFaultKind::None
+    }
+}
+
+// Plain memory is preflighted by EeBus. FIFO ports receive both
+// halves together after alignment and privilege checks.
+public EePorts<'mem, 'io> satisfies |quadword|::QuadwordStores<Board<'mem, 'io>> {
+    machine write128(
+        board: @mutable Board<'mem, 'io>,
+        access: |quadword|::QuadwordWrite
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let addr: u32 = access.address;
+        transition {
+            (addr & 15u32) != 0u32 -> |bus|::fault_write(|fault|::HardwareFaultKind::AlignmentFault, 0u32),
+            addr >= 0x80000000u32 && access.privilege == |bus|::BusPrivilege::User ->
+                |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32),
+            addr == 0x10004000u32 || addr == 0x90004000u32 || addr == 0xB0004000u32 -> {
+                let ok: bool8 = |vif_fifo|::push(
+                    @mutable board.vector.first,
+                    @mutable board.gif,
+                    @mutable board.display.drawing,
+                    false,
+                    access.low,
+                    access.high
+                );
+                transition ok {
+                    true -> |bus|::ok_write(0u32),
+                    false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+                }
+            },
+            addr == 0x10005000u32 || addr == 0x90005000u32 || addr == 0xB0005000u32 -> {
+                let ok: bool8 = |vif_fifo|::push(
+                    @mutable board.vector.second,
+                    @mutable board.gif,
+                    @mutable board.display.drawing,
+                    true,
+                    access.low,
+                    access.high
+                );
+                transition ok {
+                    true -> |bus|::ok_write(0u32),
+                    false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+                }
+            },
+            addr == 0x10007010u32 || addr == 0x90007010u32 || addr == 0xB0007010u32 ->
+                |ipu|::push(@mutable board.ipu, @mutable board.interrupts, access.low, access.high),
+            addr != 0x10006000u32 && addr != 0x90006000u32 && addr != 0xB0006000u32 -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+            |gif|::push(@mutable board.gif, @mutable board.display.drawing, access.low, access.high) -> |bus|::ok_write(0u32),
+            _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+        }
+    }
+}
+
+// Masked stores use fully backed plain memory only. Preflight the
+// entire aligned span before updating any data or patch coverage.
+public EeStores<'mem, 'io> satisfies |masked|::MaskedStores<Board<'mem, 'io>> {
+    machine write_masked64(
+        board: @mutable Board<'mem, 'io>,
+        access: |bus|::BusAccess64,
+        value: u64,
+        enables: u8
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let word: bool8 = access.width == |bus|::BusWidth::Word32;
+        let last: u64 = match word {
+            true -> 3u64,
+            false -> 7u64
+        };
+        let issue: |fault|::HardwareFaultKind = check_access(access);
+        let offset: u64 = |address|::ram_offset(access.address);
+        let vu: u64 = vu_offset(@$board, access.address);
+        let patch: bool8 = board.in_handler && |installed|::mapped(offset) && offset >= board.kernel_bytes;
+        transition {
+            issue != |fault|::HardwareFaultKind::None -> |bus|::fault_write(issue, 0u32),
+            access.kind != |bus|::BusAccessKind::DataWrite || enables == 0u8 || (!word && access.width != |bus|::BusWidth::Doubleword64) || (word && enables > 15u8) ->
+                |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+            board.in_handler && !patch && (|guest|::missing(offset, data_limit(@$board)) || |guest|::missing(offset +| last, data_limit(@$board))) ->
+                |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+            offset < |address|::RAM_BYTES && offset +| last < board.ram.length -> {
+                place(board.ram, offset, value, enables as u64, @mutable board.patches, patch, last);
+                |bus|::ok_write(0u32)
+            },
+            access.address >= SCRATCH && access.address < END_SCRATCH && access.address - SCRATCH +| last < board.scratch.length -> {
+                place(board.scratch, access.address - SCRATCH, value, enables as u64, @mutable board.patches, false, last);
+                |bus|::ok_write(0u32)
+            },
+            vu < |address|::VU_BYTES && vu +| last < board.vu_ram.length -> {
+                place(board.vu_ram, vu, value, enables as u64, @mutable board.patches, false, last);
+                |bus|::ok_write(0u32)
+            },
+            _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+        }
+    }
+}
+
+machine place(
+    dst: @mutable [u8],
+    base: u64,
+    value: u64,
+    enables: u64,
+    patches: @mutable |installed|::Map,
+    patch: bool8,
+    index: u64
+)
+    terminates by index
+    reaches none {
+    let pos: u64 = base +| index;
+    match (enables & (1u64 <<% index)) != 0u64 && pos < dst.length {
+        true -> {
+            dst[pos] = ((value >>% (index *% 8u64)) & 255u64) as u8;
+            match patch {
+                true -> |installed|::mark(patches, pos, |bus|::BusWidth::Byte8),
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+    transition index > 0u64 {
+        true -> place(dst, base, value, enables, patches, patch, index - 1u64),
+        false -> {}
+    }
+}
+
+public EeBus<'mem, 'io> satisfies |bus|::HardwareBus64<Board<'mem, 'io>> {
+    machine allows_atomic16(
+        board: @Board<'mem, 'io>,
+        address: u64
+    ) -> bool8
+        reaches none {
+        let offset: u64 = |address|::ram_offset(address);
+        let source: u64 = |address|::rom_offset(address);
+        let vu: u64 = vu_offset(board, address);
+        transition {
+            (address & 15u64) != 0u64 -> false,
+            board.in_handler && (|guest|::missing(offset, data_limit(@$board)) || |guest|::missing(offset +| 8u64, data_limit(@$board))) -> false,
+            offset < |address|::RAM_BYTES -> offset + 16u64 <= board.ram.length,
+            address >= SCRATCH && address < END_SCRATCH -> address - SCRATCH + 16u64 <= board.scratch.length,
+            vu < |address|::VU_BYTES -> vu + 16u64 <= board.vu_ram.length,
+            !board.in_handler && source < |address|::ROM_BYTES -> source + 16u64 <= board.rom.length,
+            _ -> false
+        }
+    }
+
+    machine read64(
+        board: @mutable Board<'mem, 'io>,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none {
+        let issue: |fault|::HardwareFaultKind = check_access(access);
+        let missing: |fault|::HardwareFaultKind = match access.kind == |bus|::BusAccessKind::InstructionFetch {
+            true -> |fault|::HardwareFaultKind::UnmappedInstructionFetch,
+            false -> |fault|::HardwareFaultKind::UnmappedRead
+        };
+        let offset: u64 = |address|::ram_offset(access.address);
+        transition {
+            issue != |fault|::HardwareFaultKind::None -> |bus|::fault_read64(issue, 0u64, 0u32),
+            board.seeded_call && access.kind == |bus|::BusAccessKind::InstructionFetch -> {
+                transition access.address >= 0x8000_0000u64 && access.address < 0xA000_0000u64 && access.width == |bus|::BusWidth::Word32 && offset +| 4u64 <= board.kernel_bytes {
+                    true -> |data_io|::read_le(@board.ram[..], offset, access.width, missing),
+                    false -> |bus|::fault_read64(missing, 0u64, 0u32)
+                }
+            },
+            board.in_handler && |installed|::mapped(offset) && offset >= board.kernel_bytes -> {
+                let ready: bool8 = match access.kind == |bus|::BusAccessKind::InstructionFetch {
+                    true -> |installed|::executable(@board.patches, offset),
+                    false -> |installed|::covered(@board.patches, offset, access.width)
+                };
+                transition ready {
+                    true -> |data_io|::read_le(@board.ram[..], offset, access.width, missing),
+                    false -> |bus|::fault_read64(missing, 0u64, 0u32)
+                }
+            },
+            board.in_handler && (|guest|::missing(offset, data_limit(@$board)) || (offset < |guest|::RESERVED_END && access.kind == |bus|::BusAccessKind::InstructionFetch)) ->
+                |bus|::fault_read64(missing, 0u64, 0u32),
+            offset < |address|::RAM_BYTES -> |data_io|::read_le(@board.ram[..], offset, access.width, missing),
+            access.address >= SCRATCH && access.address < END_SCRATCH -> |data_io|::read_le(@board.scratch[..], access.address - SCRATCH, access.width, missing),
+            access.kind == |bus|::BusAccessKind::DataRead && |address|::vu_offset(access.address) < |address|::VU_BYTES -> {
+                let vu: u64 = vu_offset(@$board, access.address);
+                transition vu < |address|::VU_BYTES {
+                    true -> |data_io|::read_le(@board.vu_ram[..], vu, access.width, missing),
+                    false -> |bus|::fault_read64(missing, 0u64, 0u32)
+                }
+            },
+            access.kind == |bus|::BusAccessKind::DataRead && access.width != |bus|::BusWidth::Doubleword64 && |address|::iop_offset(access.address) < |address|::IOP_BYTES ->
+                |data_io|::read_le(@board.iop[..], |address|::iop_offset(access.address), access.width, missing),
+            access.kind == |bus|::BusAccessKind::DataRead && access.width == |bus|::BusWidth::Byte8 && |address|::tool_id(access.address) ->
+                |bus|::ok_read64(|address|::NO_TOOL_ID as u64, 0u32),
+            access.kind == |bus|::BusAccessKind::DataRead && |iop_control|::mpu_id_port(@board.io_processor.control, access.address, access.width) ->
+                |bus|::ok_read64(|iop_control|::RETAIL_MPU_ID as u64, 0u32),
+            access.kind == |bus|::BusAccessKind::DataRead && |iop_control|::revision_port(access.address, access.width) ->
+                |bus|::ok_read64(|iop_control|::revision(@board.io_processor.control) as u64, 0u32),
+            access.kind == |bus|::BusAccessKind::DataRead && |gs|::mapped(access.address) -> |gs|::read(board.timers, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |gif|::mapped(access.address) -> |gif|::read(@board.gif, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |vif|::mapped(access.address) -> |vif|::read(@board.vector, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |dve|::mapped(access.address) -> |dve|::read(@board.dve, access),
+            |ipu|::mapped(access.address) -> |ipu|::read(@board.ipu, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |sio|::mapped(access.address) -> |sio|::read(board.serial, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |mch|::mapped(access.address) -> |mch|::read(@mutable board.memory, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |mailbox|::ee_mapped(access.address) -> |mailbox|::ee_read(@board.sif.mailbox, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |sif_regs|::mapped(access.address) -> |sif_regs|::read(@board.sif, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |dmac|::mapped(access.address) -> |dmac|::read(@board.dma, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |intc|::mapped(access.address) -> |intc|::read(@mutable board.interrupts, board.timers, access),
+            access.kind == |bus|::BusAccessKind::DataRead && |timer_io|::mapped(access.address) -> |timer_io|::read(board.timers, access),
+            !board.in_handler && |address|::rom_offset(access.address) < |address|::ROM_BYTES ->
+                |data_io|::read_le(board.rom, |address|::rom_offset(access.address), access.width, missing),
+            _ -> |bus|::fault_read64(missing, 0u64, 0u32)
+        }
+    }
+
+    machine write64(
+        board: @mutable Board<'mem, 'io>,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let issue: |fault|::HardwareFaultKind = check_access(access);
+        let offset: u64 = |address|::ram_offset(access.address);
+        transition {
+            issue != |fault|::HardwareFaultKind::None -> |bus|::fault_write(issue, 0u32),
+            board.in_handler && |installed|::mapped(offset) && offset >= board.kernel_bytes -> {
+                let written: |bus|::BusWriteResult = |data_io|::write_le(board.ram, offset, access.width, value);
+                match written.fault_kind == |fault|::HardwareFaultKind::None {
+                    true -> |installed|::mark(@mutable board.patches, offset, access.width),
+                    false -> {}
+                };
+                written
+            },
+            board.in_handler && |guest|::missing(offset, data_limit(@$board)) -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+            offset < |address|::RAM_BYTES -> |data_io|::write_le(board.ram, offset, access.width, value),
+            access.address >= SCRATCH && access.address < END_SCRATCH -> |data_io|::write_le(board.scratch, access.address - SCRATCH, access.width, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |address|::vu_offset(access.address) < |address|::VU_BYTES -> {
+                let vu: u64 = vu_offset(@$board, access.address);
+                transition vu < |address|::VU_BYTES {
+                    true -> |data_io|::write_le(board.vu_ram, vu, access.width, value),
+                    false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+                }
+            },
+            access.kind == |bus|::BusAccessKind::DataWrite && access.width != |bus|::BusWidth::Doubleword64 && |address|::iop_offset(access.address) < |address|::IOP_BYTES ->
+                |data_io|::write_le(board.iop, |address|::iop_offset(access.address), access.width, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |gif|::mapped(access.address) ->
+                |gif|::write(@mutable board.gif, @mutable board.display.drawing, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |vif|::mapped(access.address) ->
+                |vif_fifo|::control(@mutable board.vector, @mutable board.gif, @mutable board.display.drawing, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |dve|::mapped(access.address) -> |dve|::write(@mutable board.dve, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |dev9|::mapped(access.address) -> |dev9|::write(@mutable board.dev9, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |gs|::mapped(access.address) -> |gs|::write(@mutable board.display, board.timers, access, value),
+            |ipu|::mapped(access.address) -> |ipu|::write(@mutable board.ipu, @mutable board.interrupts, board.dma.ports.to_ipu.chcr, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |sio|::mapped(access.address) -> |sio|::write(board.serial, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |mch|::mapped(access.address) -> |mch|::write(@mutable board.memory, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |mailbox|::ee_mapped(access.address) ->
+                |mailbox|::ee_write(@mutable board.sif.mailbox, access, value),
+            |sif_regs|::sbus_port(access.address) -> |sif_regs|::sbus_write(@mutable board.sif, @mutable board.io_processor.interrupts, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |sif_regs|::mapped(access.address) -> |sif_regs|::write(@mutable board.sif, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |dmac|::mapped(access.address) -> |dmac|::write(@mutable board.dma, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |intc|::mapped(access.address) ->
+                |intc|::write(@mutable board.interrupts, board.timers, access, value),
+            access.kind == |bus|::BusAccessKind::DataWrite && |timer_io|::mapped(access.address) -> |timer_io|::write(board.timers, access, value),
+            _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+        }
+    }
+}

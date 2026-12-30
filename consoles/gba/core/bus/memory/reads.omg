@@ -1,0 +1,576 @@
+// Read dispatch for GbaHardwareBus and DMA. Keep open-bus and BIOS latch behavior here.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/micro_tlb.omg;
+use io/cartridge.omg;
+use bus/mmio_dispatch.omg as mmio;
+use ppu/ppu.omg;
+use bus/memory/storage.omg;
+use bus/memory/timing.omg;
+use bus/memory/access.omg;
+
+public machine gba_bus_read_raw<'mem>(
+    ctx: @mutable |storage|::GbaBus<'mem>,
+    access: |bus|::BusAccess
+) -> |bus|::BusReadResult
+    reaches none {
+    let region: u32 = (access.address >> 24u32) & 0xFFu32;
+    transition region {
+        0x08u32 -> read_rom_ws0_fast(ctx, access),
+        0x03u32 -> read_iwram_fast(ctx, access),
+        0x02u32 -> read_ewram_fast(ctx, access),
+        0x00u32 -> read_bios_region(ctx, access),
+        0x04u32 -> read_mmio_region(ctx, access),
+        0x05u32 -> read_palette_region(ctx, access),
+        0x06u32 -> read_vram_region(ctx, access),
+        0x07u32 -> read_oam_region(ctx, access),
+        0x09u32 -> read_rom_ws0_fast(ctx, access),
+        0x0Au32 -> read_rom_slow(ctx, region, access),
+        0x0Bu32 -> read_rom_slow(ctx, region, access),
+        0x0Cu32 -> read_rom_slow(ctx, region, access),
+        0x0Du32 -> read_rom_slow(ctx, region, access),
+        0x0Eu32 -> read_save_region(ctx, access),
+        0x0Fu32 -> read_save_region(ctx, access),
+        _ -> read_open_bus(ctx, access)
+    }
+
+    machine read_rom_ws0_fast(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let aligned_offset: u64 = match access.width {
+            |bus|::BusWidth::Halfword16 -> (access.address & 0x01FF_FFFEu32) as u64,
+            |bus|::BusWidth::Byte8 -> (access.address & 0x01FF_FFFFu32) as u64,
+            _ -> (access.address & 0x01FF_FFFCu32) as u64
+        };
+        let gpio_clear: bool8 = (!ctx.board.cartridge.gpio.enabled) || ((ctx.board.cartridge.gpio.control & 0x0001u16) == 0u16) || (aligned_offset >= 0x0000_0100u64);
+        let can_fast: bool8 = ctx.board.cartridge.seated && gpio_clear && (ctx.memory.rom.length >= 4u64) && (aligned_offset <= ctx.memory.rom.length - 4u64);
+        transition can_fast {
+            true -> read_rom_ws0_direct(ctx, aligned_offset, access),
+            false -> read_rom_region(ctx, 0x08u32, access)
+        }
+    }
+
+    machine read_rom_ws0_direct(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        rom_offset: u64,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        requires ctx.memory.rom.length >= 4u64 && rom_offset <= ctx.memory.rom.length - 4u64
+        reaches none {
+        let rom: @[u8] = ctx.memory.rom;
+        let val: u32 = match access.width {
+            |bus|::BusWidth::Halfword16 -> (rom[rom_offset] as u32) | ((rom[rom_offset + 1u64] as u32) << 8u32),
+            |bus|::BusWidth::Byte8 -> rom[rom_offset] as u32,
+            _ ->
+                (rom[rom_offset] as u32) | ((rom[rom_offset + 1u64] as u32) << 8u32) | ((rom[rom_offset + 2u64] as u32) << 16u32) | ((rom[rom_offset + 3u64] as u32) << 24u32)
+        };
+        let crossed_128k: bool8 = (access.kind != |bus|::BusAccessKind::DmaRead) && ((access.address & 0x0001_FFFEu32) == 0u32);
+        let is_seq: bool8 = access.sequential && (!crossed_128k);
+        let wait_raw: u32 = match access.width {
+            |bus|::BusWidth::Word32 ->
+                match is_seq {
+                    true -> ctx.board.rom_wait_s32[0u64],
+                    false -> ctx.board.rom_wait_n32[0u64]
+                },
+            |bus|::BusWidth::Doubleword64 ->
+                match is_seq {
+                    true -> ctx.board.rom_wait_s32[0u64],
+                    false -> ctx.board.rom_wait_n32[0u64]
+                },
+            _ ->
+                match is_seq {
+                    true -> ctx.board.rom_wait_s16[0u64],
+                    false -> ctx.board.rom_wait_n16[0u64]
+                }
+        };
+        let wait: u32 = match access.kind == |bus|::BusAccessKind::InstructionFetch {
+            true -> |timing|::prefetch_on_rom_fetch(ctx.board, access.address, access.width, 0u64 as + |timing|::RomWaitBank, wait_raw),
+            false -> wait_raw +% |timing|::prefetch_cancel_with_penalty(ctx.board)
+        };
+        ctx.board.open_bus_latch = val;
+        |bus|::ok_read(val, wait)
+    }
+
+    machine read_ewram_fast(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let ew: @[u8] = ctx.memory.ewram[..];
+        let val: u32 = match ew.length >= 262_144u64 {
+            true -> load_ewram_inline(ew, access.address, access.width),
+            false -> |access|::read_from_slice_with_width(ew, (access.address & 0x0003_FFFFu32) as u64, access.width)
+        };
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 5u32,
+            |bus|::BusWidth::Doubleword64 -> 5u32,
+            _ -> 2u32
+        };
+        |timing|::prefetch_tick_free_cycles(ctx.board, wait +% 1u32);
+        ctx.board.open_bus_latch = val;
+        |bus|::ok_read(val, wait)
+    }
+
+    machine load_ewram_inline(
+        ew: @[u8],
+        address: u32,
+        width: |bus|::BusWidth
+    ) -> u32
+        requires ew.length >= 262_144u64
+        reaches none {
+        let a1: u64 = (address & 0x0003_FFFFu32) as u64;
+        let a2: u64 = (address & 0x0003_FFFEu32) as u64;
+        let a4: u64 = (address & 0x0003_FFFCu32) as u64;
+        transition width {
+            |bus|::BusWidth::Byte8 -> ew[a1] as u32,
+            |bus|::BusWidth::Halfword16 -> (ew[a2] as u32) | ((ew[a2 + 1u64] as u32) << 8u32),
+            _ -> (ew[a4] as u32) | ((ew[a4 + 1u64] as u32) << 8u32) | ((ew[a4 + 2u64] as u32) << 16u32) | ((ew[a4 + 3u64] as u32) << 24u32)
+        }
+    }
+
+    machine read_iwram_fast(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let iw: @[u8] = ctx.memory.iwram[..];
+        let val: u32 = match iw.length >= 32_768u64 {
+            true -> load_iwram_inline(iw, access.address, access.width),
+            false -> |access|::read_from_slice_with_width(iw, (access.address & 0x0000_7FFFu32) as u64, access.width)
+        };
+        |timing|::prefetch_tick_free_cycles(ctx.board, 1u32);
+        ctx.board.open_bus_latch = val;
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine load_iwram_inline(
+        iw: @[u8],
+        address: u32,
+        width: |bus|::BusWidth
+    ) -> u32
+        requires iw.length >= 32_768u64
+        reaches none {
+        let a1: u64 = (address & 0x0000_7FFFu32) as u64;
+        let a2: u64 = (address & 0x0000_7FFEu32) as u64;
+        let a4: u64 = (address & 0x0000_7FFCu32) as u64;
+        transition width {
+            |bus|::BusWidth::Byte8 -> iw[a1] as u32,
+            |bus|::BusWidth::Halfword16 -> (iw[a2] as u32) | ((iw[a2 + 1u64] as u32) << 8u32),
+            _ -> (iw[a4] as u32) | ((iw[a4 + 1u64] as u32) << 8u32) | ((iw[a4 + 2u64] as u32) << 16u32) | ((iw[a4 + 3u64] as u32) << 24u32)
+        }
+    }
+
+    machine read_open_bus(
+        ctx: @|storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let is_cpu_data: bool8 = match access.kind {
+            |bus|::BusAccessKind::DataRead -> true,
+            |bus|::BusAccessKind::DmaRead -> true,
+            _ -> false
+        };
+        let bus_word: u32 = match is_cpu_data && (ctx.board.cpu_pc >= 0x0200_0000u32) {
+            true -> compute_pipeline_open_bus_word(ctx),
+            false -> ctx.board.open_bus_latch
+        };
+        let val: u32 = |access|::extract_lane_from_word(bus_word, access.address, access.width);
+        |bus|::BusReadResult {
+            value: val,
+            wait_cycles: 0u32,
+            fault_kind: |fault|::HardwareFaultKind::None,
+            open_bus: true
+        }
+    }
+
+    // Authentic ARM7TDMI 3-stage pipeline open-bus value (GBATEK):
+    // - ARM mode: 32-bit prefetched instruction word at `PC + 8`.
+    // - Thumb mode on 16-bit bus (ROM / EWRAM): prefetched halfword at `PC + 4`
+    //   duplicated across both 16-bit lanes `(h << 16) | h`.
+    // - Thumb mode on 32-bit bus (IWRAM): 32-bit aligned word at `(PC + 4) & ~3`.
+    machine compute_pipeline_open_bus_word(
+        ctx: @|storage|::GbaBus<'mem>
+    ) -> u32
+        reaches none {
+        let prefetch_addr: u32 = match ctx.board.cpu_thumb {
+            true -> (ctx.board.cpu_pc +% 4u32) & 0xFFFF_FFFEu32,
+            false -> (ctx.board.cpu_pc +% 8u32) & 0xFFFF_FFFCu32
+        };
+        let region: u32 = (prefetch_addr >> 24u32) & 0xFFu32;
+        transition ctx.board.cpu_thumb {
+            true -> prefetch_thumb_word(ctx, prefetch_addr, region),
+            false -> prefetch_arm_word(ctx, prefetch_addr, region)
+        }
+    }
+
+    machine prefetch_thumb_word(
+        ctx: @|storage|::GbaBus<'mem>,
+        addr: u32,
+        region: u32
+    ) -> u32
+        reaches none {
+        transition region {
+            0x08u32 -> prefetch_rom_half_dup(ctx, addr),
+            0x09u32 -> prefetch_rom_half_dup(ctx, addr),
+            0x0Au32 -> prefetch_rom_half_dup(ctx, addr),
+            0x0Bu32 -> prefetch_rom_half_dup(ctx, addr),
+            0x0Cu32 -> prefetch_rom_half_dup(ctx, addr),
+            0x0Du32 -> prefetch_rom_half_dup(ctx, addr),
+            0x02u32 -> prefetch_ewram_half_dup(ctx, addr),
+            0x03u32 -> |access|::slice_read_u32_le(ctx.memory.iwram[..], (addr & 0x0000_7FFCu32) as u64),
+            _ -> ctx.board.open_bus_latch
+        }
+    }
+
+    machine prefetch_ewram_half_dup(
+        ctx: @|storage|::GbaBus<'mem>,
+        addr: u32
+    ) -> u32
+        reaches none {
+        let halfword: u16 = |access|::slice_read_u16_le(ctx.memory.ewram[..], (addr & 0x0003_FFFEu32) as u64);
+        dup_half(halfword)
+    }
+
+    machine prefetch_rom_half_dup(
+        ctx: @|storage|::GbaBus<'mem>,
+        addr: u32
+    ) -> u32
+        reaches none {
+        let halfword: u16 = |cartridge|::cartridge_read_rom_halfword(@ctx.board.cartridge, ctx.memory.rom, addr & 0x01FF_FFFEu32);
+        dup_half(halfword)
+    }
+
+    machine dup_half(
+        half: u16
+    ) -> u32
+        reaches none {
+        let h32: u32 = half as u32;
+        h32 | (h32 << 16u32)
+    }
+
+    machine prefetch_arm_word(
+        ctx: @|storage|::GbaBus<'mem>,
+        addr: u32,
+        region: u32
+    ) -> u32
+        reaches none {
+        transition region {
+            0x08u32 -> read_rom_word(ctx, addr & 0x01FF_FFFCu32),
+            0x09u32 -> read_rom_word(ctx, addr & 0x01FF_FFFCu32),
+            0x0Au32 -> read_rom_word(ctx, addr & 0x01FF_FFFCu32),
+            0x0Bu32 -> read_rom_word(ctx, addr & 0x01FF_FFFCu32),
+            0x0Cu32 -> read_rom_word(ctx, addr & 0x01FF_FFFCu32),
+            0x0Du32 -> read_rom_word(ctx, addr & 0x01FF_FFFCu32),
+            0x02u32 -> |access|::slice_read_u32_le(ctx.memory.ewram[..], (addr & 0x0003_FFFCu32) as u64),
+            0x03u32 -> |access|::slice_read_u32_le(ctx.memory.iwram[..], (addr & 0x0000_7FFCu32) as u64),
+            _ -> ctx.board.open_bus_latch
+        }
+    }
+
+    machine read_bios_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        transition access.address < 0x0000_4000u32 {
+            false -> read_open_bus(ctx, access),
+            true -> read_bios_protected(ctx, access)
+        }
+    }
+
+    machine read_bios_protected(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        // Authentic GBA hardware: DMA can NEVER read BIOS (`< 0x0200_0000`), even if CPU PC < 0x4000.
+        let is_dma: bool8 = match access.kind {
+            |bus|::BusAccessKind::DmaRead -> true,
+            _ -> false
+        };
+        let in_bios_pc: bool8 = (!is_dma) && (ctx.board.cpu_pc < 0x0000_4000u32);
+        transition {
+            is_dma -> read_open_bus(ctx, access),
+            in_bios_pc -> read_bios_allowed(ctx, access),
+            _ -> read_bios_latched(ctx, access)
+        }
+    }
+
+    machine read_bios_allowed(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let word_offset: u64 = (access.address & 0x0000_3FFCu32) as u64;
+        let aligned_word: u32 = |access|::slice_read_u32_le(ctx.memory.bios, word_offset);
+        // Authentic ARM7TDMI 3-stage pipeline BIOS latch: when executing an
+        // instruction inside BIOS (`< 0x4000`), the pipeline has prefetched
+        // `PC + 8` (ARM) or `PC + 4` (Thumb), so the BIOS read-protection latch
+        // captures that prefetched word when leaving BIOS (reset/SWI/IRQ).
+        let is_fetch: bool8 = access.kind == |bus|::BusAccessKind::InstructionFetch;
+        let prefetch_delta: u32 = match ctx.board.cpu_thumb {
+            true -> 4u32,
+            false -> 8u32
+        };
+        let latch_word: u32 = match is_fetch {
+            true -> |access|::slice_read_u32_le(ctx.memory.bios, ((access.address +% prefetch_delta) & 0x0000_3FFCu32) as u64),
+            false -> aligned_word
+        };
+        ctx.board.bios_latch = latch_word;
+        ctx.board.open_bus_latch = aligned_word;
+        let val: u32 = |access|::extract_lane_from_word(aligned_word, access.address, access.width);
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine read_bios_latched(
+        ctx: @|storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let val: u32 = |access|::extract_lane_from_word(ctx.board.bios_latch, access.address, access.width);
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine is_unreadable_mmio(
+        reg_offset: u32,
+        width: |bus|::BusWidth
+    ) -> bool8
+        reaches none {
+        let a2: u32 = reg_offset & 0x03FEu32;
+        let pure_wo_half: bool8 = ((a2 >= 0x010u32) && (a2 <= 0x046u32)) || (a2 == 0x04Cu32) || (a2 == 0x04Eu32) || (a2 == 0x054u32) || ((a2 >= 0x056u32)
+            && (a2 <= 0x05Eu32)) || ((a2 >= 0x0A0u32) && (a2 <= 0x0B6u32)) || ((a2 >= 0x0BCu32) && (a2 <= 0x0C2u32)) || ((a2 >= 0x0C8u32) && (a2 <= 0x0CEu32))
+            || ((a2 >= 0x0D4u32) && (a2 <= 0x0DAu32)) || ((a2 >= 0x0E0u32) && (a2 <= 0x0FEu32)) || (a2 == 0x154u32) || (a2 == 0x156u32);
+        let is_word: bool8 = (width == |bus|::BusWidth::Word32) || (width == |bus|::BusWidth::Doubleword64);
+        let dma_cnt_word_ok: bool8 = is_word && ((a2 == 0x0B8u32) || (a2 == 0x0C4u32) || (a2 == 0x0D0u32) || (a2 == 0x0DCu32));
+        pure_wo_half && (!dma_cnt_word_ok)
+    }
+
+    machine read_mmio_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let reg_offset: u32 = access.address & 0x03FFu32;
+        let unreadable: bool8 = is_unreadable_mmio(reg_offset, access.width);
+        transition {
+            access.address >= 0x0400_0400u32 -> read_open_bus(ctx, access),
+            unreadable -> read_open_bus(ctx, access),
+            _ -> read_mmio_in_range(ctx, access)
+        }
+    }
+
+    machine read_mmio_in_range(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let reg_offset: u32 = access.address & 0x03FFu32;
+        mutable view: |mmio|::MmioView = |mmio|::MmioView {
+            ppu: @mutable ctx.board.ppu,
+            apu: @mutable ctx.board.apu,
+            dma: @mutable ctx.board.dma,
+            timers: @mutable ctx.board.timers,
+            sio: @mutable ctx.board.sio,
+            interrupts: @mutable ctx.board.interrupts,
+            keyinput: ctx.board.keyinput,
+            keycnt: @mutable ctx.board.keycnt,
+            waitcnt: @mutable ctx.board.waitcnt,
+            horizon_invalidated: @mutable ctx.board.horizon_invalidated,
+            in_bios: ctx.board.cpu_pc < 0x0000_4000u32
+        };
+        let val: u32 = |mmio|::read_mmio_register(@mutable view, reg_offset, access.width, access.master_cycle);
+        ctx.board.open_bus_latch = val;
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine read_palette_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let offset: u64 = (access.address & 0x0000_03FFu32) as u64;
+        let val: u32 = |access|::read_from_slice_with_width(ctx.memory.palette_ram[..], offset, access.width);
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 1u32,
+            |bus|::BusWidth::Doubleword64 -> 1u32,
+            _ -> 0u32
+        };
+        ctx.board.open_bus_latch = val;
+        |bus|::ok_read(val, wait)
+    }
+
+    machine read_vram_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let raw_offset: u32 = access.address & 0x0001_FFFFu32;
+        let mode: u16 = ctx.board.ppu.dispcnt & |ppu|::DISPCNT_MODE_MASK;
+        let bitmap_unmapped: bool8 = (mode >= 3u16) && (raw_offset >= 0x0001_8000u32) && (raw_offset < 0x0001_C000u32);
+        let mirrored: u64 = match raw_offset >= 0x0001_8000u32 {
+            true -> (raw_offset - 0x0000_8000u32) as u64,
+            false -> raw_offset as u64
+        };
+        let val: u32 = match bitmap_unmapped {
+            true -> 0u32,
+            false -> |access|::read_from_slice_with_width(ctx.memory.vram[..], mirrored, access.width)
+        };
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 1u32,
+            |bus|::BusWidth::Doubleword64 -> 1u32,
+            _ -> 0u32
+        };
+        ctx.board.open_bus_latch = val;
+        |bus|::ok_read(val, wait)
+    }
+
+    machine read_oam_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let offset: u64 = (access.address & 0x0000_03FFu32) as u64;
+        let val: u32 = |access|::read_from_slice_with_width(ctx.memory.oam[..], offset, access.width);
+        ctx.board.open_bus_latch = val;
+        |bus|::ok_read(val, 0u32)
+    }
+
+    machine read_rom_slow(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        region: u32,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let eeprom_hit: bool8 = |access|::is_eeprom_access(@$ctx.board, access.address);
+        transition eeprom_hit {
+            true -> read_eeprom_val(ctx, region, access),
+            false -> cache_and_read_rom(ctx, region, access)
+        }
+    }
+
+    machine read_eeprom_val(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        region: u32,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let bit_val: u32 = |cartridge|::cartridge_read_eeprom_bit(@mutable ctx.board.cartridge) as u32;
+        let save_busy: bool8 = |cartridge|::cartridge_is_save_busy(@ctx.board.cartridge);
+        ctx.board.horizon_invalidated = ctx.board.horizon_invalidated || save_busy;
+        let wait: u32 = |timing|::rom_wait_cycles(ctx.board.waitcnt, region, access.width, access.sequential);
+        |bus|::ok_read(bit_val, wait)
+    }
+
+    machine cache_and_read_rom(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        region: u32,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let rom_offset: u32 = access.address & 0x01FF_FFFFu32;
+        let can_cache: bool8 = ctx.board.cartridge.seated && (!ctx.board.cartridge.gpio.enabled) && ((rom_offset as u64) < ctx.memory.rom.length);
+        let _cached: bool8 = match can_cache {
+            true -> insert_rom_tlb(ctx, access.address, rom_offset),
+            false -> false
+        };
+        read_rom_region(ctx, region, access)
+    }
+
+    machine insert_rom_tlb(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        virtual_address: u32,
+        rom_offset: u32
+    ) -> bool8
+        reaches none {
+        |micro_tlb|::insert_micro_tlb::<|storage|::GBA_TLB_ENTRIES>(
+            @mutable ctx.board.micro_tlb,
+            |micro_tlb|::virtual_page_of(virtual_address),
+            |micro_tlb|::TLB_PERM_READ | |micro_tlb|::TLB_PERM_EXEC,
+            |micro_tlb|::TlbRegionKind::ReadOnlyRom,
+            |storage|::REGION_ID_ROM,
+            rom_offset & 0xFFFF_F000u32,
+            2u32
+        );
+        true
+    }
+
+    machine read_rom_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        region: u32,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let rom_offset: u32 = access.address & 0x01FF_FFFFu32;
+        let crossed_128k: bool8 = (access.kind != |bus|::BusAccessKind::DmaRead) && ((access.address & 0x0001_FFFEu32) == 0u32);
+        let is_seq: bool8 = access.sequential && (!crossed_128k);
+        let bank: u64 in |timing|::RomWaitBank = |timing|::rom_wait_bank(region);
+        let wait_raw: u32 = |timing|::wait_for_bank(@$ctx.board, bank, access.width, is_seq);
+        let wait: u32 = match access.kind == |bus|::BusAccessKind::InstructionFetch {
+            true -> |timing|::prefetch_on_rom_fetch(ctx.board, access.address, access.width, bank, wait_raw),
+            false -> wait_raw +% |timing|::prefetch_cancel_with_penalty(ctx.board)
+        };
+        let seated: bool8 = ctx.board.cartridge.seated;
+        let val: u32 = match access.width {
+            |bus|::BusWidth::Byte8 -> read_rom_byte(ctx, rom_offset),
+            |bus|::BusWidth::Halfword16 -> |cartridge|::cartridge_read_rom_halfword(@ctx.board.cartridge, ctx.memory.rom, rom_offset) as u32,
+            _ -> read_rom_word(ctx, rom_offset)
+        };
+        ctx.board.open_bus_latch = val;
+        |bus|::BusReadResult {
+            value: val,
+            wait_cycles: wait,
+            fault_kind: |fault|::HardwareFaultKind::None,
+            open_bus: !seated
+        }
+    }
+
+    machine read_rom_byte(
+        ctx: @|storage|::GbaBus<'mem>,
+        rom_offset: u32
+    ) -> u32
+        reaches none {
+        let half: u16 = |cartridge|::cartridge_read_rom_halfword(@ctx.board.cartridge, ctx.memory.rom, rom_offset & 0x01FF_FFFEu32);
+        let shift: u16 = match (rom_offset & 1u32) != 0u32 {
+            true -> 8u16,
+            false -> 0u16
+        };
+        ((half >> shift) & 0x00FFu16) as u32
+    }
+
+    machine read_rom_word(
+        ctx: @|storage|::GbaBus<'mem>,
+        rom_offset: u32
+    ) -> u32
+        reaches none {
+        let aligned: u32 = rom_offset & 0x01FF_FFFCu32;
+        let lo: u32 = |cartridge|::cartridge_read_rom_halfword(@ctx.board.cartridge, ctx.memory.rom, aligned) as u32;
+        let hi: u32 = |cartridge|::cartridge_read_rom_halfword(@ctx.board.cartridge, ctx.memory.rom, aligned +% 2u32) as u32;
+        lo | (hi << 16u32)
+    }
+
+    machine read_save_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none {
+        let offset: u16 = (access.address & 0x0000_FFFFu32) as u16;
+        let byte_val: u32 = |cartridge|::cartridge_read_save_byte(@mutable ctx.board.cartridge, ctx.memory.save_ram[..], offset) as u32;
+        let save_busy: bool8 = |cartridge|::cartridge_is_save_busy(@ctx.board.cartridge);
+        ctx.board.horizon_invalidated = ctx.board.horizon_invalidated || save_busy;
+        let wait: u32 = ctx.board.sram_wait;
+        let val: u32 = match access.width {
+            |bus|::BusWidth::Byte8 -> byte_val,
+            |bus|::BusWidth::Halfword16 -> byte_val | (byte_val << 8u32),
+            _ -> byte_val | (byte_val << 8u32) | (byte_val << 16u32) | (byte_val << 24u32)
+        };
+        ctx.board.open_bus_latch = val;
+        |bus|::BusReadResult {
+            value: val,
+            wait_cycles: wait,
+            fault_kind: |fault|::HardwareFaultKind::None,
+            open_bus: !ctx.board.cartridge.seated
+        }
+    }
+}

@@ -1,0 +1,625 @@
+// Optional direct-entry GD-ROM call interface. The low RAM entry is
+// fetched by the SH-4. Only the installed marker is a service boundary.
+// Return and its delay slot are ordinary guest instructions.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {silicon_sh4}/registers.omg;
+use core/services/gd_memory.omg;
+use core/gdrom/gd_multi.omg;
+use core/gdrom/gd_stream.omg;
+use core/gdrom/gd_toc.omg;
+use core/gdrom/gd_read.omg;
+use core/gdrom/gd_version.omg;
+use core/gdrom/gd_stat.omg;
+
+const ENTRY: u32 = 0x8C0010F0u32;
+const OFFSET: u64 = 0x10F0u64;
+// Reserved opcode, RTS, NOP and a private tag beyond the delay slot.
+const MARKER: u64 = 0x47440009000B0000u64;
+
+public data State [copy] {
+    enabled: bool8;
+    initialized: bool8;
+    drive_ready: bool8;
+    calls: u64;
+    request: u32;
+    status: u32;
+    command: u32;
+    area: u32;
+    destination: u32;
+    toc: |gd_toc|::Table;
+    // FAD of the last user byte copied to RAM. Zero means unknown.
+    data_fad: u32;
+    stat: |gd_stat|::Destinations;
+    read: |gd_read|::Request;
+    dma_bytes: u64;
+    stream: |gd_stream|::Stream;
+    stream_dma_bytes: u64;
+    pio_bytes: u64;
+    pio_callback: u32;
+    pio_argument: u32;
+}
+
+public data Outcome [copy] {
+    case Rejected;
+    case Accepted;
+    case NeedSectors;
+    case DmaComplete;
+    case DmaAcknowledged;
+    case Exception;
+}
+
+public data Call [copy] {
+    at_entry: bool8;
+    r4: u32;
+    r5: u32;
+    r6: u32;
+    r7: u32;
+    pr: u32;
+}
+
+public machine inspect(
+    cpu: @|registers|::Cpu
+) -> Call
+    reaches none {
+    Call {
+        at_entry: cpu.pc == ENTRY || cpu.pc == 0xAC0010F0u32,
+        r4: cpu.r[4],
+        r5: cpu.r[5],
+        r6: cpu.r[6],
+        r7: cpu.r[7],
+        pr: cpu.pr
+    }
+}
+
+public machine install(
+    service: @mutable State,
+    ram: @mutable [u8]
+) -> bool8
+    reaches none {
+    transition {
+        service.enabled || ram.length < OFFSET + 8u64 -> false,
+        _ -> {
+            let vectors: u64 = |bytes|::load_u64_le(@ram[..], 0xBCu64);
+            let code: u64 = |bytes|::load_u64_le(@ram[..], OFFSET);
+            transition vectors == 0u64 && code == 0u64 {
+                false -> false,
+                true -> {
+                    |bytes|::store_u32_le(ram, 0xBCu64, ENTRY);
+                    |bytes|::store_u32_le(ram, 0xC0u64, ENTRY);
+                    |bytes|::store_u64_le(ram, OFFSET, MARKER);
+                    service.enabled = true;
+                    true
+                }
+            }
+        }
+    }
+}
+
+// The service can only access backed Area 3 RAM. Translate each aligned
+// guest word independently, including buffers that cross a page boundary.
+machine offset(
+    cpu: @mutable |registers|::Cpu,
+    address: u32,
+    write: bool8
+) -> u64
+    reaches none {
+    |gd_memory|::offset(cpu, address, 4u32, write)
+}
+
+machine check_request(
+    service: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8]
+) -> bool8
+    reaches none {
+    let dst: u32 = cpu.r[5];
+    let error_offset: u64 = offset(cpu, dst, true);
+    let detail_offset: u64 = offset(cpu, dst +% 4u32, true);
+    let transferred_offset: u64 = offset(cpu, dst +% 8u32, true);
+    let wait_offset: u64 = offset(cpu, dst +% 12u32, true);
+    transition {
+        error_offset <= ram.length && ram.length - error_offset >= 4u64 && detail_offset <= ram.length && ram.length - detail_offset >= 4u64 && transferred_offset <= ram.length && ram.length - transferred_offset >= 4u64 && wait_offset <= ram.length && ram.length - wait_offset >= 4u64 -> {
+            let transferred: u32 = match {
+                cpu.r[4] != service.request || service.status == 0u32 -> 0u32,
+                service.command == 38u32 || service.command == 39u32 -> service.stream.consumed,
+                service.status == 2u32 && service.command == 17u32 -> service.read.count *| 2048u32,
+                service.status == 2u32 && service.command == 36u32 -> 10u32,
+                _ -> 0u32
+            };
+            |bytes|::store_u32_le(ram, error_offset, 0u32);
+            |bytes|::store_u32_le(ram, detail_offset, 0u32);
+            |bytes|::store_u32_le(ram, transferred_offset, transferred);
+            let wait: u32 = match service.command == 38u32 && transferred != 0u32 && service.status == 3u32 {
+                true -> 1u32,
+                false -> 0u32
+            };
+            |bytes|::store_u32_le(ram, wait_offset, wait);
+            cpu.r[0] = match cpu.r[4] == service.request {
+                true -> service.status,
+                false -> 0u32
+            };
+            match {
+                cpu.r[0] == 2u32 -> {
+                    service.status = 0u32;
+                },
+                cpu.r[0] == 3u32 && service.command == 39u32 && |gd_stream|::remaining(@service.stream) == 0u32 -> {
+                    service.status = 2u32;
+                },
+                _ -> {}
+            };
+            true
+        },
+        _ -> false
+    }
+}
+
+// Resolve all four parameter words independently. Only a validated,
+// non-test request is retained in the one-command queue.
+machine capture_read(
+    service: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @[u8]
+) -> bool8
+    reaches none {
+    let ptr: u32 = cpu.r[5];
+    let fad_offset: u64 = offset(cpu, ptr, false);
+    let count_offset: u64 = offset(cpu, ptr +% 4u32, false);
+    let address_offset: u64 = offset(cpu, ptr +% 8u32, false);
+    let reserved_offset: u64 = offset(cpu, ptr +% 12u32, false);
+    transition {
+        !service.drive_ready || ptr == 0u32 || ptr > 0xFFFFFFF0u32 -> false,
+        fad_offset <= ram.length && ram.length - fad_offset >= 4u64 && count_offset <= ram.length && ram.length - count_offset >= 4u64 && address_offset <= ram.length && ram.length - address_offset >= 4u64 && reserved_offset <= ram.length && ram.length - reserved_offset >= 4u64 -> {
+            let request: |gd_read|::Request = |gd_read|::Request {
+                fad: |bytes|::load_u32_le(ram, fad_offset),
+                count: |bytes|::load_u32_le(ram, count_offset),
+                address: |bytes|::load_u32_le(ram, address_offset)
+            };
+            transition |bytes|::load_u32_le(ram, reserved_offset) == 0u32 && |gd_read|::valid(@request, @service.toc, ram.length) {
+                false -> false,
+                true -> {
+                    service.read = request;
+                    true
+                }
+            }
+        },
+        _ -> false
+    }
+}
+
+machine capture_toc(
+    service: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @[u8]
+) -> bool8
+    reaches none {
+    let ptr: u32 = cpu.r[5];
+    let area_offset: u64 = offset(cpu, ptr, false);
+    let destination_offset: u64 = offset(cpu, ptr +% 4u32, false);
+    transition {
+        !service.drive_ready || !|gd_toc|::ready(@service.toc) || ptr == 0u32 -> false,
+        area_offset <= ram.length && ram.length - area_offset >= 4u64 && destination_offset <= ram.length && ram.length - destination_offset >= 4u64 -> {
+            let area: u32 = |bytes|::load_u32_le(ram, area_offset);
+            let dst: u32 = |bytes|::load_u32_le(ram, destination_offset);
+            transition area <= 1u32 && dst != 0u32 && (dst & 3u32) == 0u32 && dst <= 0xFFFFFE68u32 {
+                false -> false,
+                true -> {
+                    service.area = area;
+                    service.destination = dst;
+                    true
+                }
+            }
+        },
+        _ -> false
+    }
+}
+
+// Resolve all 102 output words once before writing. A rejected second
+// page leaves the first page and the queued command available for retry.
+machine output_toc(
+    service: @State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8]
+) -> bool8
+    reaches none {
+    mutable offsets: [u64; 102];
+    transition |gd_toc|::ready(@service.toc) && resolve(cpu, @mutable offsets, ram.length, service.destination, 0u64) {
+        false -> false,
+        true -> commit(service, @offsets, ram, 0u64)
+    }
+
+    machine resolve(
+        cpu: @mutable |registers|::Cpu,
+        offsets: @mutable [u64; 102],
+        length: u64,
+        dst: u32,
+        word_index: u64
+    ) -> bool8
+        requires word_index <= 102u64
+        terminates by 102u64 -| word_index
+        reaches none {
+        transition word_index < 102u64 {
+            false -> true,
+            true -> {
+                let at: u64 = offset(cpu, dst, true);
+                offsets[word_index] = at;
+                transition at <= length && length - at >= 4u64 {
+                    true -> resolve(cpu, offsets, length, dst +% 4u32, word_index + 1u64),
+                    false -> false
+                }
+            }
+        }
+    }
+
+    machine commit(
+        service: @State,
+        offsets: @[u64; 102],
+        ram: @mutable [u8],
+        word_index: u64
+    ) -> bool8
+        requires word_index <= 102u64
+        terminates by 102u64 -| word_index
+        reaches none {
+        transition word_index < 102u64 {
+            false -> true,
+            true -> {
+                let at: u64 = offsets[word_index];
+                transition at <= ram.length && ram.length - at >= 4u64 {
+                    true -> {
+                        |bytes|::store_u32_le(ram, at, |gd_toc|::word(@service.toc, service.area, word_index));
+                        commit(service, offsets, ram, word_index + 1u64)
+                    },
+                    false -> false
+                }
+            }
+        }
+    }
+}
+
+machine drive_status(
+    service: @State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8]
+) -> bool8
+    reaches none {
+    let dst: u32 = cpu.r[4];
+    let status_offset: u64 = offset(cpu, dst, true);
+    let media_offset: u64 = offset(cpu, dst +% 4u32, true);
+    transition {
+        !|gd_toc|::ready(@service.toc) || dst == 0u32 -> false,
+        status_offset <= ram.length && ram.length - status_offset >= 4u64 && media_offset <= ram.length && ram.length - media_offset >= 4u64 -> {
+            // Standby with mounted GD media, or busy during a queued operation.
+            let status: u32 = match service.status == 1u32 {
+                true -> 0u32,
+                false -> 2u32
+            };
+            |bytes|::store_u32_le(ram, status_offset, status);
+            |bytes|::store_u32_le(ram, media_offset, 0x80u32);
+            cpu.r[0] = 0u32;
+            true
+        },
+        _ -> false
+    }
+}
+
+machine capture_version(
+    service: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @[u8]
+) -> bool8
+    reaches none {
+    let pointer: u32 = cpu.r[5];
+    let dst: |gd_memory|::Word = |gd_memory|::parameter(cpu, ram, pointer);
+    transition pointer != 0u32 && dst.valid && |gd_version|::valid(dst.value) {
+        false -> false,
+        true -> {
+            service.destination = dst.value;
+            true
+        }
+    }
+}
+
+machine submit(
+    service: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @[u8]
+) -> bool8
+    reaches none {
+    transition {
+        cpu.r[4] != 24u32 && cpu.r[4] != 19u32 && cpu.r[4] != 17u32 && cpu.r[4] != 36u32 && cpu.r[4] != 38u32 && cpu.r[4] != 39u32 && cpu.r[4] != 40u32 -> false,
+        service.status != 0u32 -> {
+            cpu.r[0] = 0u32;
+            true
+        },
+        cpu.r[4] == 17u32 && !capture_read(service, cpu, ram) -> false,
+        cpu.r[4] == 19u32 && !capture_toc(service, cpu, ram) -> false,
+        cpu.r[4] == 36u32 && (!service.drive_ready || !|gd_toc|::contains_data(@service.toc, service.data_fad, 1u32) || !|gd_stat|::capture(@mutable service.stat, cpu, ram)) ->
+            false,
+        (cpu.r[4] == 38u32 || cpu.r[4] == 39u32) && (!service.drive_ready || !|gd_stream|::capture(@mutable service.stream, cpu, ram, @service.toc)) -> false,
+        cpu.r[4] == 40u32 && !capture_version(service, cpu, ram) -> false,
+        _ -> {
+            service.command = cpu.r[4];
+            service.request = match service.request >= 0xFFFFFFFEu32 {
+                true -> 1u32,
+                false -> service.request +% 1u32
+            };
+            cpu.r[0] = service.request;
+            service.status = 1u32;
+            true
+        }
+    }
+}
+
+machine stream_call(
+    state: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8]
+) -> bool8
+    reaches none {
+    // A pending transfer prevents a second submission. The remaining
+    // byte count can still be queried while the server is processing it.
+    let progress: bool8 = cpu.r[7] == 13u32 && state.status == 1u32 && state.stream.pending != 0u32;
+    let matching: bool8 = match cpu.r[7] == 7u32 {
+        true -> state.command == 38u32,
+        false -> state.command == 39u32
+    };
+    let active: bool8 = matching && state.request == cpu.r[4] && (state.status == 3u32 || progress);
+    let remaining: u32 = |gd_stream|::remaining(@state.stream);
+    let accepted: bool8 = match {
+        !active -> {
+            cpu.r[0] = 0xFFFFFFFFu32;
+            true
+        },
+        cpu.r[7] == 12u32 -> {
+            let queued: bool8 = |gd_stream|::queue(@mutable state.stream, cpu, @ram[..]);
+            match queued && state.stream.pending != 0u32 {
+                true -> {
+                    state.status = 1u32;
+                },
+                false -> {}
+            };
+            queued
+        },
+        cpu.r[5] == 0u32 -> false,
+        |gd_memory|::write_word(cpu, ram, cpu.r[5], remaining) -> {
+            cpu.r[0] = 0u32;
+            true
+        },
+        _ -> false
+    };
+    accepted
+}
+
+machine serve(
+    service: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    media: bool8
+) -> bool8
+    reaches none {
+    transition {
+        cpu.r[6] != 0u32 -> false,
+        cpu.r[7] == 4u32 && media -> drive_status(service, cpu, ram),
+        cpu.r[7] == 3u32 -> {
+            service.initialized = true;
+            service.drive_ready = false;
+            service.request = 0u32;
+            service.status = 0u32;
+            service.command = 0u32;
+            service.area = 0u32;
+            service.destination = 0u32;
+            service.data_fad = 0u32;
+            service.stat = |gd_stat|::Destinations { .. };
+            service.read = |gd_read|::Request { .. };
+            service.stream = |gd_stream|::Stream { .. };
+            service.pio_callback = 0u32;
+            service.pio_argument = 0u32;
+            true
+        },
+        !service.initialized -> false,
+        cpu.r[7] == 11u32 && (cpu.r[4] & 1u32) == 0u32 -> {
+            service.pio_callback = cpu.r[4];
+            service.pio_argument = cpu.r[5];
+            cpu.r[0] = 0u32;
+            true
+        },
+        cpu.r[7] == 7u32 || cpu.r[7] == 12u32 || cpu.r[7] == 13u32 -> stream_call(service, cpu, ram),
+        cpu.r[7] == 0u32 -> submit(service, cpu, @ram[..]),
+        cpu.r[7] == 1u32 -> check_request(service, cpu, ram),
+        cpu.r[7] == 2u32 && service.status != 1u32 -> true,
+        cpu.r[7] == 2u32 && service.command == 40u32 && |gd_version|::output(cpu, ram, service.destination) -> {
+            service.status = 2u32;
+            true
+        },
+        cpu.r[7] == 2u32 && media && service.command == 19u32 && output_toc(service, cpu, ram) -> {
+            service.status = 2u32;
+            true
+        },
+        cpu.r[7] == 2u32 && media && service.drive_ready && service.command == 36u32 && |gd_stat|::output(@service.stat, cpu, ram, @service.toc, service.data_fad) -> {
+            service.status = 2u32;
+            true
+        },
+        cpu.r[7] == 2u32 && media && service.command == 24u32 -> {
+            // Process the pending drive initialization only when a
+            // complete sector is actually supplied by the board.
+            service.drive_ready = true;
+            service.data_fad = 0u32;
+            service.status = 2u32;
+            true
+        },
+        _ -> false
+    }
+}
+
+// Track the last byte actually delivered. Exact-sector boundaries
+// remain on the preceding sector. The initial media check consumes none.
+machine record_stream(
+    service: @mutable State,
+    previous: u32
+)
+    reaches none {
+    match service.stream.consumed > previous {
+        true -> {
+            service.data_fad = service.stream.fad +| ((service.stream.consumed -| 1u32) / 2048u32);
+        },
+        false -> {}
+    }
+}
+
+machine dma_stream(
+    service: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    idle: bool8,
+    first: u32,
+    sectors: @[u8],
+    need: @mutable |gd_stream|::Range
+) -> Outcome
+    reaches none {
+    let before: u32 = service.stream.consumed;
+    transition {
+        service.command != 38u32 || service.request != cpu.r[4] || service.status != 3u32 -> {
+            cpu.r[0] = 0xFFFFFFFFu32;
+            Outcome::Accepted
+        },
+        !idle || !service.drive_ready -> Outcome::Rejected,
+        _ ->
+            match |gd_multi|::transfer(@mutable service.stream, cpu, ram, first, sectors, @service.toc, need) {
+                |gd_multi|::Result::Rejected -> Outcome::Rejected,
+                |gd_multi|::Result::Missing -> Outcome::NeedSectors,
+                |gd_multi|::Result::InvalidLength -> {
+                    cpu.r[0] = 0xFFFFFFFFu32;
+                    Outcome::Accepted
+                },
+                |gd_multi|::Result::Copied -> {
+                    cpu.r[0] = 0u32;
+                    record_stream(service, before);
+                    service.stream_dma_bytes = service.stream_dma_bytes +% ((service.stream.consumed -| before) as u64);
+                    match |gd_stream|::remaining(@service.stream) == 0u32 {
+                        true -> {
+                            service.status = 2u32;
+                        },
+                        false -> {}
+                    };
+                    Outcome::DmaComplete
+                }
+            }
+    }
+}
+
+public machine invoke(
+    service: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    idle: bool8,
+    first: u32,
+    sectors: @[u8]
+) -> Outcome
+    reaches none {
+    mutable need: |gd_stream|::Range = |gd_stream|::Range { .. };
+    invoke_with_window(service, cpu, ram, idle, first, sectors, @mutable need)
+}
+
+public machine invoke_with_window(
+    service: @mutable State,
+    cpu: @mutable |registers|::Cpu,
+    ram: @mutable [u8],
+    idle: bool8,
+    first: u32,
+    sectors: @[u8],
+    need: @mutable |gd_stream|::Range
+) -> Outcome
+    reaches none {
+    transition {
+        !service.enabled || cpu.in_slot || (cpu.sr & 0x40000000u32) == 0u32 -> Outcome::Rejected,
+        cpu.pc != ENTRY && cpu.pc != 0xAC0010F0u32 -> Outcome::Rejected,
+        ram.length < OFFSET + 8u64 -> Outcome::Rejected,
+        _ -> {
+            let tag: u64 = |bytes|::load_u64_le(@ram[..], OFFSET);
+            // Data translation can advance URC. A rejected service is
+            // retryable, so undo that counter along with refusing output.
+            let before: u32 = cpu.mmucr;
+            let server: bool8 = cpu.r[6] == 0u32 && cpu.r[7] == 2u32 && service.status == 1u32 && idle && service.initialized && service.drive_ready;
+            let pio_callback: bool8 = server && service.command == 39u32 && service.stream.pending != 0u32 && service.pio_callback != 0u32;
+            let outcome: Outcome = match {
+                tag != MARKER -> Outcome::Rejected,
+                // G1_DMA_END acknowledges Holly independently of the
+                // request queue. R4/R5 are specific to this call.
+                service.initialized && cpu.r[6] == 0u32 && cpu.r[7] == 5u32 && (cpu.r[4] & 1u32) == 0u32 -> Outcome::DmaAcknowledged,
+                service.initialized && cpu.r[6] == 0u32 && cpu.r[7] == 6u32 -> dma_stream(service, cpu, ram, idle, first, sectors, need),
+                server && (service.command == 39u32 || service.command == 38u32) -> {
+                    let pending: u32 = service.stream.pending;
+                    let consumed: u32 = service.stream.consumed;
+                    let result: |gd_stream|::Result = |gd_stream|::serve(@mutable service.stream, cpu, ram, first, sectors, @service.toc);
+                    record_stream(service, consumed);
+                    match result {
+                        |gd_stream|::Result::Rejected -> Outcome::Rejected,
+                        |gd_stream|::Result::NeedSectors -> Outcome::NeedSectors,
+                        |gd_stream|::Result::Exception -> {
+                            service.pio_bytes = service.pio_bytes +% ((pending -| service.stream.pending) as u64);
+                            Outcome::Exception
+                        },
+                        _ -> {
+                            service.status = 3u32;
+                            service.pio_bytes = service.pio_bytes +% (pending as u64);
+                            Outcome::Accepted
+                        }
+                    }
+                },
+                server && service.command == 17u32 ->
+                    match |gd_read|::transfer(@service.read, @service.toc, ram, first, sectors) {
+                        |gd_read|::Outcome::Rejected -> Outcome::Rejected,
+                        |gd_read|::Outcome::Missing -> Outcome::NeedSectors,
+                        |gd_read|::Outcome::Complete -> {
+                            service.status = 2u32;
+                            service.data_fad = service.read.fad +| (service.read.count -| 1u32);
+                            service.dma_bytes = service.dma_bytes +% ((service.read.count as u64) *| 2048u64);
+                            Outcome::DmaComplete
+                        }
+                    },
+                serve(service, cpu, ram, idle && sectors.length >= 2048u64) -> Outcome::Accepted,
+                _ -> Outcome::Rejected
+            };
+            transition {
+                outcome == Outcome::Exception -> outcome,
+                outcome == Outcome::Rejected || outcome == Outcome::NeedSectors -> {
+                    cpu.mmucr = before;
+                    outcome
+                },
+                _ -> {
+                    service.calls = service.calls +% 1u64;
+                    // Both handlers return via the original caller's PR.
+                    // The next SH-4 fetch performs the usual address checks.
+                    match {
+                        outcome == Outcome::DmaAcknowledged && cpu.r[4] != 0u32 -> {
+                            cpu.pc = cpu.r[4];
+                            cpu.r[4] = cpu.r[5];
+                        },
+                        pio_callback -> {
+                            cpu.r[4] = service.pio_argument;
+                            cpu.pc = service.pio_callback;
+                        },
+                        _ -> |registers|::advance(cpu)
+                    };
+                    outcome
+                }
+            }
+        }
+    }
+}
+
+// Called by console.requested_sectors after a service stops at its marker.
+// Selector 6 already validated the DMA destination and captured its window.
+public machine requested_sectors(
+    service: @State,
+    selector: u32,
+    dma_window: |gd_stream|::Range
+) -> |gd_stream|::Range
+    reaches none {
+    transition {
+        service.command == 38u32 && service.status == 3u32 && selector == 6u32 -> dma_window,
+        service.status != 1u32 -> |gd_stream|::Range { .. },
+        service.command == 38u32 || service.command == 39u32 -> |gd_stream|::needed(@service.stream),
+        service.command == 17u32 -> |gd_stream|::Range { fad: service.read.fad, count: service.read.count },
+        _ -> |gd_stream|::Range { .. }
+    }
+}

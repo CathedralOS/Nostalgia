@@ -1,0 +1,1069 @@
+// Pure-Omega Headless N64 Hardware Torture Test Runner (`nostalgia_n64_torture`).
+//
+// Usage:
+//   nostalgia_n64_torture --isviewer <rom.z64> [--frames 240] [--tier0] [--ppm <out.ppm>]
+//   nostalgia_n64_torture --peterlemon <rom.N64> [--frames 24] [--tier0] [--ppm <out.ppm>]
+
+use {nostalgia_media_cartridges}/n64_header.omg as n64_hdr;
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/process/process_exit.omg as proc_exit;
+use {silicon_core}/fault.omg;
+use {system}/arguments/arguments.omg as args_svc;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/time/time_host.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg;
+
+const MAX_PATH_BYTES: u64 = 1024u64;
+const N64_MAX_ROM_BYTES: u64 = 67_108_864u64;
+const N64_RDRAM_BYTES: u64 = 8_388_608u64;
+const N64_HIDDEN_BYTES: u64 = 1_048_576u64;
+const N64_SRAM_BYTES: u64 = 131_072u64;
+const FB_MAX_RGBA_BYTES: u64 = 1_228_800u64; // 640 * 480 * 4
+
+data TortureOptions {
+    mode: u8; // 0 = isviewer, 1 = peterlemon
+    rom_path: [u8; 1024];
+    rom_len: u64;
+    ppm_path: [u8; 1024];
+    ppm_len: u64;
+    frames: u64;
+    tier0: bool8;
+    cpo1: bool8;
+}
+
+data PixelSummary [copy] {
+    green_px: u64;
+    red_px: u64;
+    nonblack_px: u64;
+}
+
+data IsViewerWatch [copy] {
+    done_seen: bool8;
+    tail: [u8; 8];
+}
+
+machine min_u64(a: u64, b: u64) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a < b { true -> a, false -> b }
+}
+
+machine bytes_eq(a: @[u8], b: @[u8]) -> bool8 reaches none {
+    transition a.length == b.length {
+        false -> false,
+        true -> cmp_loop(a, b, 0u64)
+    }
+
+    machine cmp_loop(a: @[u8], b: @[u8], idx: u64) -> bool8
+        requires a.length == b.length && idx <= a.length
+        terminates by a.length - idx
+        reaches none
+    {
+        transition idx == a.length {
+            true -> true,
+            false -> cmp_step(a, b, idx)
+        }
+
+        machine cmp_step(a: @[u8], b: @[u8], idx: u64) -> bool8
+            requires a.length == b.length && idx < a.length
+            terminates by a.length - idx
+            reaches none
+        {
+            transition a[idx] == b[idx] {
+                false -> false,
+                true -> cmp_loop(a, b, idx + 1u64)
+            }
+        }
+    }
+}
+
+machine parse_u64_decimal(text: @[u8]) -> u64 reaches none {
+    parse_loop(text, 0u64, 0u64)
+
+    machine parse_loop(text: @[u8], idx: u64, acc: u64) -> u64
+        requires idx <= text.length
+        terminates by text.length - idx
+        reaches none
+    {
+        let active: bool8 = idx < text.length;
+        let next_acc: u64 = match idx < text.length {
+            false -> acc,
+            true -> {
+                let ch: u8 = text[idx];
+                match (ch >= 48u8) && (ch <= 57u8) {
+                    true -> (acc *% 10u64) +% ((ch - 48u8) as u64),
+                    false -> acc
+                }
+            }
+        };
+        transition active {
+            false -> next_acc,
+            true -> parse_loop(text, idx + 1u64, next_acc)
+        }
+    }
+}
+
+machine write_u64_dec(val: u64) reaches |proc_auth|::StandardOutput {
+    mutable buf: [u8; 20];
+    let len: u64 = fmt(val, @mutable buf[..], 0u64);
+    mutable out: [u8; 20];
+    rev(@buf[..], @mutable out[..], 0u64, len);
+    |console|::Console::write(@out[0u64..len]);
+
+    machine fmt(cur: u64, dst: @mutable [u8], pos: u64) -> u64
+        requires dst.length >= 20u64 && pos <= 20u64
+        ensures result <= 20u64
+        terminates by 20u64 - pos
+        reaches none
+    {
+        transition {
+            pos == 20u64 -> pos,
+            (cur == 0u64) && (pos > 0u64) -> pos,
+            _ -> step_d(cur, dst, pos)
+        }
+    }
+
+    machine step_d(cur: u64, dst: @mutable [u8], pos: u64) -> u64
+        requires dst.length >= 20u64 && pos < 20u64
+        ensures result <= 20u64
+        terminates by 20u64 - pos
+        reaches none
+    {
+        dst[pos] = 48u8 +% ((cur % 10u64) as u8);
+        fmt(cur / 10u64, dst, pos + 1u64)
+    }
+
+    machine rev(src: @[u8], dst: @mutable [u8], idx: u64, len: u64)
+        requires src.length >= 20u64 && dst.length >= 20u64 && len <= 20u64 && idx <= len
+        terminates by len - idx
+        reaches none
+    {
+        let active: bool8 = idx < len;
+        match idx < len {
+            true -> { dst[idx] = src[(len - 1u64) - idx]; },
+            false -> {}
+        };
+        transition active {
+            false -> {},
+            true -> rev(src, dst, idx + 1u64, len)
+        }
+    }
+}
+
+machine write_hex32(val: u32) reaches |proc_auth|::StandardOutput {
+    mutable hex: [u8; 10];
+    hex[0u64] = 48u8;
+    hex[1u64] = 120u8;
+    fill_nibbles(val, @mutable hex[..], 0u64);
+    |console|::Console::write(@hex[0u64..10u64]);
+
+    machine nibble_ch(n: u32) -> u8 reaches none {
+        let d: u32 = n & 15u32;
+        transition d < 10u32 { true -> (48u32 +% d) as u8, false -> (55u32 +% d) as u8 }
+    }
+
+    machine fill_nibbles(v: u32, dst: @mutable [u8], idx: u64)
+        requires dst.length >= 10u64 && idx <= 8u64
+        terminates by 8u64 - idx
+        reaches none
+    {
+        let active: bool8 = idx < 8u64;
+        match idx < 8u64 {
+            true -> {
+                let shift: u32 = ((7u64 - idx) *% 4u64) as u32;
+                dst[2u64 + idx] = nibble_ch(v >> shift);
+            },
+            false -> {}
+        };
+        transition active {
+            false -> {},
+            true -> fill_nibbles(v, dst, idx + 1u64)
+        }
+    }
+}
+
+machine read_whole_file(path: @[u8], dst: @mutable [u8]) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
+    transition ok_path {
+        false -> 0u64,
+        true -> blocks? do_open(path as + |fs_paths|::Path, dst)
+    }
+
+    machine do_open(vp: @[u8] in |fs_paths|::Path, dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opts: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
+            read: true,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false
+        };
+        let res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(vp, opts);
+        transition res {
+            |filesystem|::OpenResult::Error { .. } -> 0u64,
+            |filesystem|::OpenResult::Ok { file } -> blocks? read_and_close(file, dst)
+        }
+    }
+
+    machine read_and_close(file: |filesystem|::File, dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let total: u64 = blocks? pump(file, dst, 0u64);
+        _ = blocks? |filesystem|::Filesystem::close(file);
+        total
+    }
+
+    machine pump(file: |filesystem|::File, dst: @mutable [u8], filled: u64) -> u64
+        requires filled <= dst.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition filled < dst.length {
+            false -> filled,
+            true -> blocks? read_chunk(file, dst, filled)
+        }
+    }
+
+    machine read_chunk(file: |filesystem|::File, dst: @mutable [u8], filled: u64) -> u64
+        requires filled < dst.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let cap: u64 = dst.length;
+        let rem: u64 = cap - filled;
+        let io: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::read(file, @mutable dst[filled..cap], rem);
+        transition io {
+            |filesystem|::IoResult::Error { .. } -> filled,
+            |filesystem|::IoResult::Ok { count } -> blocks? advance(file, dst, filled, count, rem)
+        }
+    }
+
+    machine advance(file: |filesystem|::File, dst: @mutable [u8], filled: u64, count: u64, rem: u64) -> u64
+        requires filled < dst.length && rem == dst.length - filled
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        transition (count == 0u64) || (count > rem) {
+            true -> filled,
+            false -> blocks? pump(file, dst, filled + count)
+        }
+    }
+}
+
+machine write_all_bytes(file: |filesystem|::File, data: @[u8]) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentWrite
+{
+    blocks? write_loop(file, data, 0u64)
+
+    machine write_loop(file: |filesystem|::File, data: @[u8], written: u64) -> bool8
+        requires written <= data.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        transition written < data.length {
+            false -> true,
+            true -> blocks? write_chunk(file, data, written)
+        }
+    }
+
+    machine write_chunk(file: |filesystem|::File, data: @[u8], written: u64) -> bool8
+        requires written < data.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let rem: u64 = data.length - written;
+        let io: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::write(file, @data[written..data.length]);
+        transition io {
+            |filesystem|::IoResult::Error { .. } -> false,
+            |filesystem|::IoResult::Ok { count } -> blocks? advance_w(file, data, written, count, rem)
+        }
+    }
+
+    machine advance_w(file: |filesystem|::File, data: @[u8], written: u64, count: u64, rem: u64) -> bool8
+        requires written < data.length && rem == data.length - written
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        transition (count == 0u64) || (count > rem) {
+            true -> false,
+            false -> blocks? write_loop(file, data, written + count)
+        }
+    }
+}
+
+machine write_ppm_file(path: @[u8], rgba: @[u8], w: u64, h: u64) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
+    transition !ok_path {
+        true -> false,
+        false -> blocks? do_write(path as + |fs_paths|::Path, rgba, w, h)
+    }
+
+    machine do_write(vp: @[u8] in |fs_paths|::Path, rgba: @[u8], w: u64, h: u64) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opts: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
+            read: false,
+            write: true,
+            append: false,
+            truncate: true,
+            create: true,
+            create_new: false
+        };
+        let res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(vp, opts);
+        transition res {
+            |filesystem|::OpenResult::Error { .. } -> false,
+            |filesystem|::OpenResult::Ok { file } -> blocks? emit_and_close(file, rgba, w, h)
+        }
+    }
+
+    machine emit_and_close(file: |filesystem|::File, rgba: @[u8], w: u64, h: u64) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let hdr: @[u8] = match (w == 640u64) && (h == 480u64) {
+            true -> "P6\n640 480\n255\n",
+            false -> "P6\n320 240\n255\n"
+        };
+        _ = blocks? write_all_bytes(file, hdr);
+        blocks? write_rows(file, rgba, w, h, 0u64);
+        _ = blocks? |filesystem|::Filesystem::close(file);
+        true
+    }
+
+    machine write_rows(file: |filesystem|::File, rgba: @[u8], w: u64, h: u64, row: u64)
+        requires row <= h
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let active: bool8 = row < h;
+        match row < h {
+            true -> {
+                mutable line: [u8; 1920];
+                let row_w: u64 = min_u64(w, 640u64);
+                let out_len: u64 = pack_row(rgba, @mutable line[..], row *% w, 0u64, row_w, 0u64);
+                _ = blocks? write_all_bytes(file, @line[0u64..out_len]);
+            },
+            false -> {}
+        };
+        transition active {
+            false -> {},
+            true -> blocks? write_rows(file, rgba, w, h, row + 1u64)
+        }
+
+        machine pack_row(rgba: @[u8], dst: @mutable [u8], px_base: u64, x: u64, row_w: u64, dst_off: u64) -> u64
+            requires x <= row_w && row_w <= 640u64 && dst.length >= 1920u64 && dst_off <= dst.length
+            ensures result <= dst.length
+            terminates by row_w - x
+            reaches none
+        {
+            let active: bool8 = (x < row_w) && (dst_off <= dst.length - 3u64);
+            let next_dst: u64 = match (x < row_w) && (dst_off <= dst.length - 3u64) {
+                false -> dst_off,
+                true -> {
+                    let src_off: u64 = (px_base +% x) *% 4u64;
+                    copy_px(rgba, dst, src_off, dst_off);
+                    dst_off + 3u64
+                }
+            };
+            transition active {
+                false -> next_dst,
+                true -> pack_row(rgba, dst, px_base, x + 1u64, row_w, next_dst)
+            }
+
+            machine copy_px(rgba: @[u8], dst: @mutable [u8], src_off: u64, dst_off: u64)
+                requires dst.length >= 3u64 && dst_off <= dst.length - 3u64
+                reaches none
+            {
+                let in_rgba: bool8 = (rgba.length >= 4u64) && (src_off <= rgba.length - 4u64);
+                transition in_rgba {
+                    true -> put_rgb(rgba, dst, src_off, dst_off),
+                    false -> put_zero(dst, dst_off)
+                }
+
+                machine put_rgb(rgba: @[u8], dst: @mutable [u8], src_off: u64, dst_off: u64)
+                    requires rgba.length >= 4u64 && src_off <= rgba.length - 4u64 && dst.length >= 3u64 && dst_off <= dst.length - 3u64
+                    reaches none
+                {
+                    dst[dst_off] = rgba[src_off];
+                    dst[dst_off + 1u64] = rgba[src_off + 1u64];
+                    dst[dst_off + 2u64] = rgba[src_off + 2u64];
+                }
+
+                machine put_zero(dst: @mutable [u8], dst_off: u64)
+                    requires dst.length >= 3u64 && dst_off <= dst.length - 3u64
+                    reaches none
+                {
+                    dst[dst_off] = 0u8;
+                    dst[dst_off + 1u64] = 0u8;
+                    dst[dst_off + 2u64] = 0u8;
+                }
+            }
+        }
+    }
+}
+
+machine parse_cli(opts: @mutable TortureOptions) -> bool8
+    terminates?
+    reaches |proc_auth|::ProcessArguments
+{
+    parse_loop(opts, 1u64);
+    opts.rom_len > 0u64
+
+    machine read_arg_into(idx: u64, dst: @mutable [u8]) -> u64
+        reaches |proc_auth|::ProcessArguments
+    {
+        let res: |args_svc|::ArgumentRead = |args_svc|::ProcessArgumentReader::read_argument(idx, dst);
+        transition res {
+            |args_svc|::ArgumentRead::Ok { length } -> min_u64(length, dst.length),
+            _ -> 0u64
+        }
+    }
+
+    machine parse_loop(opts: @mutable TortureOptions, idx: u64)
+        terminates?
+        reaches |proc_auth|::ProcessArguments
+    {
+        mutable arg_buf: [u8; 1024];
+        let res: |args_svc|::ArgumentRead = |args_svc|::ProcessArgumentReader::read_argument(idx, @mutable arg_buf[..]);
+        transition res {
+            |args_svc|::ArgumentRead::Ok { length } -> parse_len(opts, idx, @arg_buf[..], length),
+            _ -> {}
+        }
+    }
+
+    machine parse_len(opts: @mutable TortureOptions, idx: u64, buf: @[u8], length: u64)
+        terminates?
+        reaches |proc_auth|::ProcessArguments
+    {
+        let safe_len: u64 = min_u64(length, buf.length);
+        parse_one(opts, idx, @buf[0u64..safe_len]);
+    }
+
+    machine parse_one(opts: @mutable TortureOptions, idx: u64, arg: @[u8])
+        terminates?
+        reaches |proc_auth|::ProcessArguments
+    {
+        let next_idx: u64 = match {
+            bytes_eq(arg, "--isviewer") -> {
+                opts.mode = 0u8;
+                opts.rom_len = read_arg_into(idx +% 1u64, @mutable opts.rom_path[..]);
+                idx +% 2u64
+            },
+            bytes_eq(arg, "--peterlemon") -> {
+                opts.mode = 1u8;
+                opts.rom_len = read_arg_into(idx +% 1u64, @mutable opts.rom_path[..]);
+                idx +% 2u64
+            },
+            bytes_eq(arg, "--frames") -> {
+                mutable num_buf: [u8; 32];
+                let nlen: u64 = read_arg_into(idx +% 1u64, @mutable num_buf[..]);
+                opts.frames = parse_u64_decimal(@num_buf[0u64..min_u64(nlen, 32u64)]);
+                idx +% 2u64
+            },
+            bytes_eq(arg, "--ppm") -> {
+                opts.ppm_len = read_arg_into(idx +% 1u64, @mutable opts.ppm_path[..]);
+                idx +% 2u64
+            },
+            bytes_eq(arg, "--tier0") -> {
+                opts.tier0 = true;
+                idx +% 1u64
+            },
+            bytes_eq(arg, "--cpo1") -> {
+                opts.cpo1 = true;
+                idx +% 1u64
+            },
+            _ -> idx +% 1u64
+        };
+        parse_loop(opts, next_idx);
+    }
+}
+
+machine drain_isviewer_to_stdout(
+    n64: @mutable |n64_core|::N64Console,
+    watch: @mutable IsViewerWatch
+) -> u64
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    mutable out_chunk: [u8; 1024];
+    drain_pass(n64, watch, @mutable out_chunk[..], 0u64)
+
+    machine drain_pass(
+        n64: @mutable |n64_core|::N64Console,
+        watch: @mutable IsViewerWatch,
+        chunk: @mutable [u8],
+        total: u64
+    ) -> u64
+        requires chunk.length >= 1024u64
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let avail: u32 = n64.io.isviewer_ring_write -% n64.io.isviewer_ring_read;
+        let count: u64 = min_u64(avail as u64, 1024u64);
+        transition count == 0u64 {
+            true -> total,
+            false -> pop_and_write(n64, watch, chunk, count, total)
+        }
+
+        machine pop_and_write(
+            n64: @mutable |n64_core|::N64Console,
+            watch: @mutable IsViewerWatch,
+            chunk: @mutable [u8],
+            count: u64,
+            total: u64
+        ) -> u64
+            requires chunk.length >= 1024u64 && count > 0u64 && count <= 1024u64
+            terminates?
+            reaches |proc_auth|::StandardOutput
+        {
+            pop_loop(n64, watch, chunk, 0u64, count);
+            |console|::Console::write(@chunk[0u64..count]);
+            drain_pass(n64, watch, chunk, total +% count)
+        }
+
+        machine pop_loop(
+            n64: @mutable |n64_core|::N64Console,
+            watch: @mutable IsViewerWatch,
+            chunk: @mutable [u8],
+            idx: u64,
+            count: u64
+        )
+            requires idx <= count && count <= chunk.length
+            terminates by count - idx
+            reaches none
+        {
+            let active: bool8 = idx < count;
+            match idx < count {
+                true -> {
+                    let rd: u32 = n64.io.isviewer_ring_read;
+                    let ch: u8 = n64.io.isviewer_ring[(rd & 8191u32) as u64];
+                    n64.io.isviewer_ring_read = rd +% 1u32;
+                    chunk[idx] = ch;
+                    // Shift 8-byte sliding window to detect "Done!" or "Finished" from n64-systemtest / nemu64-test
+                    watch.tail[0u64] = watch.tail[1u64];
+                    watch.tail[1u64] = watch.tail[2u64];
+                    watch.tail[2u64] = watch.tail[3u64];
+                    watch.tail[3u64] = watch.tail[4u64];
+                    watch.tail[4u64] = watch.tail[5u64];
+                    watch.tail[5u64] = watch.tail[6u64];
+                    watch.tail[6u64] = watch.tail[7u64];
+                    watch.tail[7u64] = ch;
+                    let is_done: bool8 = (watch.tail[3u64] == 68u8) && (watch.tail[4u64] == 111u8)
+                        && (watch.tail[5u64] == 110u8) && (watch.tail[6u64] == 101u8) && (watch.tail[7u64] == 33u8);
+                    let is_fin: bool8 = (watch.tail[0u64] == 70u8) && (watch.tail[1u64] == 105u8)
+                        && (watch.tail[2u64] == 110u8) && (watch.tail[3u64] == 105u8)
+                        && (watch.tail[4u64] == 115u8) && (watch.tail[5u64] == 104u8)
+                        && (watch.tail[6u64] == 101u8) && (watch.tail[7u64] == 100u8);
+                    match is_done || is_fin { true -> { watch.done_seen = true; }, false -> {} };
+                },
+                false -> {}
+            };
+            transition active {
+                false -> {},
+                true -> pop_loop(n64, watch, chunk, idx + 1u64, count)
+            }
+        }
+    }
+}
+
+// Scan PeterLemon's right-hand `Test Result` column (below the top header row)
+// where `FontGreen8x8.bin` (G ~= 128) marks PASS and `FontRed8x8.bin` (R ~= 255) marks FAIL.
+machine analyze_peterlemon_pixels(rgba: @[u8], fb_w: u64, fb_h: u64) -> PixelSummary reaches none {
+    let want_bytes: u64 = min_u64((fb_w *% fb_h) *% 4u64, rgba.length);
+    let min_x: u64 = match fb_w >= 400u64 { true -> 480u64, false -> 220u64 };
+    let min_y: u64 = 20u64;
+    scan_loop(rgba, 0u64, want_bytes, fb_w, min_x, min_y, 0u64, 0u64, 0u64)
+
+    machine scan_loop(
+        rgba: @[u8],
+        off: u64,
+        limit: u64,
+        fb_w: u64,
+        min_x: u64,
+        min_y: u64,
+        green: u64,
+        red: u64,
+        nonblk: u64
+    ) -> PixelSummary
+        requires off <= limit && limit <= rgba.length
+        terminates by limit - off
+        reaches none
+    {
+        let has_px: bool8 = (limit >= 4u64) && (off <= limit - 4u64);
+        transition !has_px {
+            true -> PixelSummary { green_px: green, red_px: red, nonblack_px: nonblk },
+            false -> scan_one(rgba, off, limit, fb_w, min_x, min_y, green, red, nonblk)
+        }
+
+        machine scan_one(
+            rgba: @[u8],
+            off: u64,
+            limit: u64,
+            fb_w: u64,
+            min_x: u64,
+            min_y: u64,
+            green: u64,
+            red: u64,
+            nonblk: u64
+        ) -> PixelSummary
+            requires limit >= 4u64 && off <= limit - 4u64 && limit <= rgba.length
+            terminates by limit - off
+            reaches none
+        {
+            let px_idx: u64 = off >> 2u64;
+            let safe_w: u64 = match fb_w == 0u64 { true -> 1u64, false -> fb_w };
+            let px_x: u64 = px_idx % safe_w;
+            let px_y: u64 = px_idx / safe_w;
+            let in_result_col: bool8 = (px_x >= min_x) && (px_y >= min_y);
+            let r: u8 = rgba[off];
+            let g: u8 = rgba[off + 1u64];
+            let b: u8 = rgba[off + 2u64];
+            let is_g: bool8 = in_result_col && (g >= 80u8) && (r <= 40u8) && (b <= 40u8);
+            let is_r: bool8 = in_result_col && (r >= 120u8) && (g <= 40u8) && (b <= 40u8);
+            let is_nb: bool8 = (r > 12u8) || (g > 12u8) || (b > 12u8);
+            scan_loop(
+                rgba,
+                off + 4u64,
+                limit,
+                fb_w,
+                min_x,
+                min_y,
+                green +% match is_g { true -> 1u64, false -> 0u64 },
+                red +% match is_r { true -> 1u64, false -> 0u64 },
+                nonblk +% match is_nb { true -> 1u64, false -> 0u64 }
+            )
+        }
+    }
+}
+
+machine run_frame_tier0(
+    n64: @mutable |n64_core|::N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    rom: @[u8],
+    sram: @mutable [u8],
+    steps_budget: u64
+)
+    reaches none
+{
+    let start_f: u64 = n64.io.vi_completed_frames;
+    step_loop(n64, rdram, rdram_hidden, rom, sram, start_f, 0u64, steps_budget);
+
+    machine step_loop(
+        n64: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        start_f: u64,
+        done: u64,
+        budget: u64
+    )
+        requires done <= budget
+        terminates by budget - done
+        reaches none
+    {
+        let keep: bool8 = (done < budget) && !n64.has_fatal_fault && (n64.io.vi_completed_frames == start_f);
+        match keep {
+            true -> {
+                _ = |n64_core|::step_n64(n64, rdram, rdram_hidden, rom, sram);
+            },
+            false -> {}
+        };
+        transition keep {
+            false -> {},
+            true -> step_loop(n64, rdram, rdram_hidden, rom, sram, start_f, done + 1u64, budget)
+        }
+    }
+}
+
+machine run_torture_bound(
+    opts: @TortureOptions,
+    rom_buf: @mutable [u8],
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    sram: @mutable [u8],
+    rgba: @mutable [u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |time_host|::TimeHost
+{
+    let rom_path: @[u8] = @opts.rom_path[0u64..min_u64(opts.rom_len, MAX_PATH_BYTES)];
+    let rom_bytes_read: u64 = blocks? read_whole_file(rom_path, rom_buf);
+    let safe_rom_len: u64 = min_u64(rom_bytes_read, rom_buf.length);
+    transition safe_rom_len < 4096u64 {
+        true -> fail_read(),
+        false -> blocks? execute_rom(opts, rom_buf, safe_rom_len, rdram, rdram_hidden, sram, rgba)
+    }
+
+    machine fail_read() -> i32 reaches |proc_auth|::StandardError {
+        |stderr|::ErrorConsole::write_line("nostalgia_n64_torture: failed to read ROM");
+        2i32
+    }
+
+    machine execute_rom(
+        opts: @TortureOptions,
+        rom_buf: @mutable [u8],
+        rom_len: u64,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        sram: @mutable [u8],
+        rgba: @mutable [u8]
+    ) -> i32
+        requires rom_len <= rom_buf.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |time_host|::TimeHost
+    {
+        _ = |n64_hdr|::normalize_n64_rom_to_z64_in_place(@mutable rom_buf[0u64..rom_len]);
+        let rom_view: @[u8] = @rom_buf[0u64..rom_len];
+        mutable n64: |n64_core|::N64Console = |n64_core|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        _ = |n64_core|::boot_n64_from_rom(@mutable n64, rdram, rom_view);
+        match opts.cpo1 { true -> |n64_core|::console_set_cycles_per_op(@mutable n64, 1u32), false -> {} };
+        n64.io.isviewer_enabled = opts.mode == 0u8;
+
+        let max_frames: u64 = match opts.frames > 0u64 {
+            true -> opts.frames,
+            false -> match opts.mode == 0u8 { true -> 240u64, false -> 24u64 }
+        };
+        mutable watch: IsViewerWatch;
+        watch.done_seen = false;
+        let total_log: u64 = frame_loop(@mutable n64, rdram, rdram_hidden, rom_view, sram, opts.mode, opts.tier0, @mutable watch, 0u64, max_frames, 0u64, 0u64);
+
+        let use_hi: bool8 = n64.io.vi_width >= 400u32;
+        let fb_w: u64 = match use_hi { true -> 640u64, false -> 320u64 };
+        let fb_h: u64 = match use_hi { true -> 480u64, false -> 240u64 };
+        _ = |n64_core|::scanout_n64_frame(@n64, @rdram[..], @rdram_hidden[..], rgba, fb_w, fb_h);
+
+        let ppm_len: u64 = min_u64(opts.ppm_len, MAX_PATH_BYTES);
+        match ppm_len > 0u64 {
+            true -> { _ = blocks? write_ppm_file(@opts.ppm_path[0u64..ppm_len], @rgba[..], fb_w, fb_h); },
+            false -> {}
+        };
+
+        let rc: i32 = match opts.mode == 0u8 {
+            true -> {
+                |console|::Console::write("\n[ISVIEWER_SUMMARY] bytes=");
+                write_u64_dec(total_log);
+                |console|::Console::write(" done=");
+                write_u64_dec(match watch.done_seen { true -> 1u64, false -> 0u64 });
+                |console|::Console::write(" frames=");
+                write_u64_dec(n64.io.vi_completed_frames);
+                |console|::Console::write(" pc=");
+                write_hex32((|n64_core|::console_cpu_pc(@n64) & 0xFFFF_FFFFu64) as u32);
+                |console|::Console::write(" cause=");
+                write_hex32(|n64_core|::console_cpu_cop0_cause(@n64));
+                |console|::Console::write(" epc=");
+                write_hex32((|n64_core|::console_cpu_cop0_epc(@n64) & 0xFFFF_FFFFu64) as u32);
+                |console|::Console::write(" badv=");
+                write_hex32((|n64_core|::console_cpu_cop0_badvaddr(@n64) & 0xFFFF_FFFFu64) as u32);
+                |console|::Console::write(" status=");
+                write_hex32(|n64_core|::console_cpu_cop0_status(@n64));
+                |console|::Console::write(" fault=");
+                write_u64_dec(match n64.has_fatal_fault { true -> 1u64, false -> 0u64 });
+                |console|::Console::write(" vi_w=");
+                write_u64_dec(n64.io.vi_width as u64);
+                |console|::Console::write_line("");
+                match !watch.done_seen {
+                    true -> dump_crash_context(@n64, @rdram[..]),
+                    false -> {}
+                };
+                0i32
+            },
+            false -> {
+                let px: PixelSummary = analyze_peterlemon_pixels(@rgba[..], fb_w, fb_h);
+                let is_pass: bool8 = (px.green_px >= 16u64) && (px.red_px == 0u64);
+                let is_fail: bool8 = px.red_px > 0u64;
+                |console|::Console::write(match {
+                    is_pass -> "[PASS] ",
+                    is_fail -> "[FAIL] ",
+                    _ -> "[BLANK] "
+                });
+                |console|::Console::write("green=");
+                write_u64_dec(px.green_px);
+                |console|::Console::write(" red=");
+                write_u64_dec(px.red_px);
+                |console|::Console::write(" nonblack=");
+                write_u64_dec(px.nonblack_px);
+                |console|::Console::write(" pc=");
+                write_hex32((|n64_core|::console_cpu_pc(@n64) & 0xFFFF_FFFFu64) as u32);
+                |console|::Console::write(" cause=");
+                write_hex32(|n64_core|::console_cpu_cop0_cause(@n64));
+                |console|::Console::write(" epc=");
+                write_hex32((|n64_core|::console_cpu_cop0_epc(@n64) & 0xFFFF_FFFFu64) as u32);
+                |console|::Console::write_line("");
+                match is_pass { true -> 0i32, false -> 1i32 }
+            }
+        };
+        rc
+    }
+
+    machine dump_crash_context(
+        n64: @|n64_core|::N64Console,
+        rdram: @[u8]
+    )
+        reaches |proc_auth|::StandardOutput
+    {
+        |console|::Console::write("[CRASH_RSP] pc=");
+        write_hex32(n64.rsp.pc);
+        |console|::Console::write(" status=");
+        write_hex32(n64.rsp.status);
+        |console|::Console::write(" s0=");
+        write_hex32(n64.rsp.gpr[16]);
+        |console|::Console::write(" s1=");
+        write_hex32(n64.rsp.gpr[17]);
+        |console|::Console::write(" insns=");
+        write_u64_dec(n64.rsp.instructions_executed);
+        |console|::Console::write_line("");
+        |console|::Console::write_line("[CRASH_GPRS]");
+        dump_gprs(n64, 0u64);
+        let epc32: u32 = (|n64_core|::console_cpu_cop0_epc(n64) & 0x1FFF_FFFCu64) as u32;
+        let base_addr: u32 = match epc32 >= 32u32 { true -> epc32 - 32u32, false -> 0u32 };
+        |console|::Console::write_line("[CRASH_CODE_AT_EPC-32..+32]");
+        dump_words(rdram, base_addr as u64, 0u64, 20u64);
+        |console|::Console::write_line("[CRASH_CODE_AT_0x180]");
+        dump_words(rdram, 0x180u64, 0u64, 32u64);
+
+        machine dump_gprs(n64: @|n64_core|::N64Console, idx: u64)
+            requires idx <= 32u64
+            terminates by 32u64 - idx
+            reaches |proc_auth|::StandardOutput
+        {
+            transition idx < 32u64 {
+                false -> {},
+                true -> print_gpr(n64, idx)
+            }
+            machine print_gpr(n64: @|n64_core|::N64Console, idx: u64)
+                requires idx < 32u64
+                terminates by 32u64 - idx
+                reaches |proc_auth|::StandardOutput
+            {
+                let v: u64 = |n64_core|::console_cpu_gpr(n64, idx);
+                |console|::Console::write("  r");
+                write_u64_dec(idx);
+                |console|::Console::write("=");
+                write_hex32(((v >> 32u64) & 0xFFFF_FFFFu64) as u32);
+                |console|::Console::write("_");
+                write_hex32((v & 0xFFFF_FFFFu64) as u32);
+                match (idx & 3u64) == 3u64 {
+                    true -> |console|::Console::write_line(""),
+                    false -> {}
+                };
+                dump_gprs(n64, idx + 1u64);
+            }
+        }
+
+        machine dump_words(rdram: @[u8], base: u64, i: u64, count: u64)
+            requires i <= count
+            terminates by count - i
+            reaches |proc_auth|::StandardOutput
+        {
+            transition i < count {
+                false -> {},
+                true -> print_word(rdram, base, i, count)
+            }
+            machine print_word(rdram: @[u8], base: u64, i: u64, count: u64)
+                requires i < count
+                terminates by count - i
+                reaches |proc_auth|::StandardOutput
+            {
+                let off: u64 = base +% (i *% 4u64);
+                let w: u32 = read_be32(rdram, off);
+                |console|::Console::write("  ");
+                write_hex32(((0x8000_0000u64 | off) & 0xFFFF_FFFFu64) as u32);
+                |console|::Console::write(": ");
+                write_hex32(w);
+                |console|::Console::write_line("");
+                dump_words(rdram, base, i + 1u64, count);
+            }
+            machine read_be32(rdram: @[u8], off: u64) -> u32 reaches none {
+                transition (rdram.length >= 4u64) && (off <= rdram.length - 4u64) {
+                    false -> 0u32,
+                    true -> load_w(rdram, off)
+                }
+                machine load_w(rdram: @[u8], off: u64) -> u32
+                    requires rdram.length >= 4u64 && off <= rdram.length - 4u64
+                    reaches none
+                {
+                    ((rdram[off] as u32) <<% 24u32) | ((rdram[off + 1u64] as u32) <<% 16u32) | ((rdram[off + 2u64] as u32) <<% 8u32) | (rdram[off + 3u64] as u32)
+                }
+            }
+        }
+    }
+
+    machine frame_loop(
+        n64: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        mode: u8,
+        tier0: bool8,
+        watch: @mutable IsViewerWatch,
+        frame_idx: u64,
+        max_frames: u64,
+        post_done_frames: u64,
+        log_bytes: u64
+    ) -> u64
+        requires frame_idx <= max_frames
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (mode == 0u8) && watch.done_seen && (post_done_frames >= 6u64);
+        let active: bool8 = (frame_idx < max_frames) && !stop_early && !n64.has_fatal_fault;
+        transition !active {
+            true -> log_bytes,
+            false -> run_one(n64, rdram, rdram_hidden, rom, sram, mode, tier0, watch, frame_idx, max_frames, post_done_frames, log_bytes)
+        }
+
+        machine run_one(
+            n64: @mutable |n64_core|::N64Console,
+            rdram: @mutable [u8],
+            rdram_hidden: @mutable [u8],
+            rom: @[u8],
+            sram: @mutable [u8],
+            mode: u8,
+            tier0: bool8,
+            watch: @mutable IsViewerWatch,
+            frame_idx: u64,
+            max_frames: u64,
+            post_done_frames: u64,
+            log_bytes: u64
+        ) -> u64
+            requires frame_idx < max_frames
+            terminates?
+            reaches |proc_auth|::StandardOutput
+        {
+            match tier0 {
+                true -> run_frame_tier0(n64, rdram, rdram_hidden, rom, sram, 2_500_000u64),
+                false -> { _ = |n64_core|::run_n64_until_frame(n64, rdram, rdram_hidden, rom, sram, 2_500_000u64); }
+            };
+            let got_log: u64 = match mode == 0u8 {
+                true -> drain_isviewer_to_stdout(n64, watch),
+                false -> 0u64
+            };
+            let next_post: u64 = match watch.done_seen { true -> post_done_frames +% 1u64, false -> 0u64 };
+            frame_loop(n64, rdram, rdram_hidden, rom, sram, mode, tier0, watch, frame_idx + 1u64, max_frames, next_post, log_bytes +% got_log)
+        }
+    }
+}
+
+machine release_opt_u8(alloc: |pages|::ZeroedAllocation<u8>) reaches |virtual_memory|::OsPageMemory {
+    match move alloc {
+        |pages|::ZeroedAllocation::Ready { storage } -> |pages|::release_plain::<u8>(move storage),
+        |pages|::ZeroedAllocation::Failed -> {}
+    };
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_exit|::ProcessExit + |virtual_memory|::OsPageMemory + |time_host|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable opts: TortureOptions;
+    opts.mode = 0u8;
+    opts.rom_len = 0u64;
+    opts.ppm_len = 0u64;
+    opts.frames = 0u64;
+    opts.tier0 = false;
+
+    let exit_code: i32 = match parse_cli(@mutable opts) {
+        false -> {
+            |console|::Console::write_line("Usage: nostalgia_n64_torture --isviewer <rom> | --peterlemon <rom> [--frames N] [--tier0] [--ppm <out.ppm>]");
+            2i32
+        },
+        true -> {
+            let a_rom: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_MAX_ROM_BYTES);
+            let a_rdram: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_RDRAM_BYTES);
+            let a_hid: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_HIDDEN_BYTES);
+            let a_sram: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_SRAM_BYTES);
+            let a_rgba: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(FB_MAX_RGBA_BYTES);
+            match move a_rom {
+                |pages|::ZeroedAllocation::Ready { storage as s_rom } -> match move a_rdram {
+                    |pages|::ZeroedAllocation::Ready { storage as s_rdram } -> match move a_hid {
+                        |pages|::ZeroedAllocation::Ready { storage as s_hid } -> match move a_sram {
+                            |pages|::ZeroedAllocation::Ready { storage as s_sram } -> match move a_rgba {
+                                |pages|::ZeroedAllocation::Ready { storage as s_rgba } -> {
+                                    mutable b_rom: |pages|::PageBuffer<u8> = move s_rom;
+                                    mutable b_rdram: |pages|::PageBuffer<u8> = move s_rdram;
+                                    mutable b_hid: |pages|::PageBuffer<u8> = move s_hid;
+                                    mutable b_sram: |pages|::PageBuffer<u8> = move s_sram;
+                                    mutable b_rgba: |pages|::PageBuffer<u8> = move s_rgba;
+                                    let rc: i32 = blocks? run_torture_bound(
+                                        @opts,
+                                        |pages|::as_mut_slice::<u8>(@mutable b_rom),
+                                        |pages|::as_mut_slice::<u8>(@mutable b_rdram),
+                                        |pages|::as_mut_slice::<u8>(@mutable b_hid),
+                                        |pages|::as_mut_slice::<u8>(@mutable b_sram),
+                                        |pages|::as_mut_slice::<u8>(@mutable b_rgba)
+                                    );
+                                    |pages|::release_plain::<u8>(move b_rgba);
+                                    |pages|::release_plain::<u8>(move b_sram);
+                                    |pages|::release_plain::<u8>(move b_hid);
+                                    |pages|::release_plain::<u8>(move b_rdram);
+                                    |pages|::release_plain::<u8>(move b_rom);
+                                    rc
+                                },
+                                |pages|::ZeroedAllocation::Failed -> {
+                                    |pages|::release_plain::<u8>(move s_sram); |pages|::release_plain::<u8>(move s_hid);
+                                    |pages|::release_plain::<u8>(move s_rdram); |pages|::release_plain::<u8>(move s_rom); 1i32
+                                }
+                            },
+                            |pages|::ZeroedAllocation::Failed -> {
+                                release_opt_u8(move a_rgba); |pages|::release_plain::<u8>(move s_hid);
+                                |pages|::release_plain::<u8>(move s_rdram); |pages|::release_plain::<u8>(move s_rom); 1i32
+                            }
+                        },
+                        |pages|::ZeroedAllocation::Failed -> {
+                            release_opt_u8(move a_rgba); release_opt_u8(move a_sram);
+                            |pages|::release_plain::<u8>(move s_rdram); |pages|::release_plain::<u8>(move s_rom); 1i32
+                        }
+                    },
+                    |pages|::ZeroedAllocation::Failed -> {
+                        release_opt_u8(move a_rgba); release_opt_u8(move a_sram); release_opt_u8(move a_hid);
+                        |pages|::release_plain::<u8>(move s_rom); 1i32
+                    }
+                },
+                |pages|::ZeroedAllocation::Failed -> {
+                    release_opt_u8(move a_rgba); release_opt_u8(move a_sram); release_opt_u8(move a_hid); release_opt_u8(move a_rdram); 1i32
+                }
+            }
+        }
+    };
+    |proc_exit|::ProcessExit::exit_process(exit_code);
+}

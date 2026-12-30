@@ -13,4 +13,4 @@
 
 The model draws on [Overload’s interface notes](https://www.crazysmart.net.au/dsp/dsp4.html), the [Snes9x DSP team’s command research](https://github.com/snes9xgit/snes9x/blob/master/dsp4.cpp) and [The Dumper’s recorded reads](https://www.crazysmart.net.au/dsp/). The $11 nibble order is inferred from the first course. Its repeating inputs cannot distinguish the order of the two packed bytes.
 
-The driver runs commands synchronously. It does not execute the NEC firmware or model busy latency. Unknown commands have no payload. See [verification](../../VERIFICATION.md#top-gear-3000) for the independent trace differences and [tests.omg](tests.omg) for synthetic port transactions.
+The driver runs commands synchronously. It does not execute the NEC firmware or model busy latency. Unknown commands have no payload. See [verification](../../../../../docs/snes/VERIFICATION.md#top-gear-3000) for the independent trace differences and [tests.omg](tests.omg) for synthetic port transactions.

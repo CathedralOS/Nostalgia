@@ -39,14 +39,21 @@ At 11 steps the same sample stops immediately before HLT with PC 69667 and exit 
 
 ## Guest-programmed scanout
 
-Use binary stdout redirection, for example in PowerShell 7.4 or later. The first five commands use built-in guests. The sixth accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
+Use binary stdout redirection, for example in PowerShell 7.4 or later. The commands through `--swizzle` use built-in guests. The final command accepts a freestanding program with an entry from its own build, under the same rules as `--homebrew`.
 
 ~~~powershell
 build/xbox-probe/omega-program.exe --bars 400000 > build/xbox-bars.ppm
 build/xbox-probe/omega-program.exe --blit 642317 > build/xbox-blit.ppm
 build/xbox-probe/omega-program.exe --clear 561307 > build/xbox-clear.ppm
 build/xbox-probe/omega-program.exe --triangle 614473 > build/xbox-triangle.ppm
+build/xbox-probe/omega-program.exe --depth 614494 > build/xbox-depth.ppm
+build/xbox-probe/omega-program.exe --texture 614512 > build/xbox-texture.ppm
+build/xbox-probe/omega-program.exe --blend 614506 > build/xbox-blend.ppm
+build/xbox-probe/omega-program.exe --zclear 691303 > build/xbox-zclear.ppm
 build/xbox-probe/omega-program.exe --arrays 614492 > build/xbox-arrays.ppm
+build/xbox-probe/omega-program.exe --indexed 614492 > build/xbox-indexed.ppm
+build/xbox-probe/omega-program.exe --uv 614516 > build/xbox-uv.ppm
+build/xbox-probe/omega-program.exe --swizzle 614516 > build/xbox-swizzle.ppm
 build/xbox-probe/omega-program.exe --frame 'path/to/program.xbe' 0x11010 400000 > build/xbox-frame.ppm
 ~~~
 
@@ -60,9 +67,23 @@ The [clear guest](clear_guest.omg) programs a 640×480 display with 64 padding b
 
 The [triangle guest](triangle_guest.omg) reuses the background clear, sends a red apex and green and blue base vertices through [NV097 immediate methods](../../consoles/xbox/README.md#nv097-immediate-triangles), then polls for 21 completed methods. The GPU writes every framebuffer pixel. The test assumes screen-space positions and direct diffuse output. It does not execute shaders. The host checks all 307,200 scanout values using the triangle’s horizontal spans and color gradients. The guest halts after 614,473 steps. One fewer step returns 16 and emits no image. An 8×4 regression restores during the third row and checks shared state, edge samples, raw alpha, row padding and timing.
 
+The [depth guest](depth_guest.omg) submits 56 push words and polls for 33 completed methods. Two oversized triangles cover the 640×480 frame with opposite winding. The first writes orange and Z = 1000 + 2x with ALWAYS. The second offers cyan at Z = 1320 + y with LESS. The independent probe checks every displayed color and every little-endian depth value against these planes, including orange on the line of equality. Color and Z16 occupy separate ranges of a shared read/write DMA object at pitches 2,624 and 1,344 bytes. The guest halts at 614,494 steps. At 614,493 the probe returns 16 with no frame. The 8×4 fixture scales the second plane to Z = 1004 + y and restores both RAM and console during the second draw. See the [Z16 assumptions](../../consoles/xbox/README.md#nv097-z16-and-z24s8-depth-tests).
+
+The `--texture` variant submits 90 words and waits for 50 methods. It sets up a [linear texture](../../consoles/xbox/README.md#nv097-linear-textures) for the second triangle. Four rows of four ARGB texels sit at DMA A offset 512, with 64 bytes between rows. The oversized triangle spans U from −3 to 13 and V from 0 to 8. Transparent checkerboard texels discard before LESS. The probe calculates the expected colors using eight horizontal intervals and four rows, including repeated edge columns. It checks every pixel and Z16 value before emitting a 640×480 frame at 614,512 steps. One fewer step returns 16 without output. The compact replay restores mid-triangle, varies a pending texel in RAM and checks padding. An overlapping color target stalls before the first textured write.
+
+The `--blend` variant programs [alpha testing and blending](../../consoles/xbox/README.md#nv097-alpha-test-and-blending) in 76 push words and polls for 43 completed methods. The cyan triangle’s alpha rises from 0 at the top to 240 at twice the frame height. Samples at or below 30 leave orange and Z untouched even where LESS would pass. For higher alpha, passing samples blend cyan over orange with source alpha and its complement. The host checks all 307,200 colors and depths using a direct row gradient and the difference between the two colors. At 614,506 steps the guest emits the verified image. One fewer step returns 16 without output. The 8×4 replay also checks the masked framebuffer alpha byte and pitch padding.
+
+The `--zclear` variant inserts a [Z16-only clear](../../consoles/xbox/README.md#nv097-z16-and-z24s8-clears) between those same draws, for 72 push words and 41 completed methods. It disables depth testing and the draw write mask, clears x = 160–479 and y = 120–359 to Z = 23 using `0xABCD0017`, then reenables both controls. The cyan triangle now fails LESS throughout this rectangle, leaving the orange pixels intact. The probe verifies every color and depth value including the unchanged area outside. The 8×4 test checkpoints after the first of two cleared rows, checks the untouched next row and padding, then replays through the second triangle. At 691,303 steps the full guest emits the verified image. One fewer step returns 16 without an image.
+
 The [array guest](array_guest.omg) uses [NV097 DRAW_ARRAYS](../../consoles/xbox/README.md#nv097-vertex-arrays) to fill the frame with two triangles. It starts at index 1 and fetches six records with 12-byte stride, taking XY from DMA A and BGRA from DMA B. Only rasterization writes framebuffer pixels. The host checks the mirrored gradient using distances along each screen axis. Red falls with the larger distance, blue rises with the smaller and green tracks their absolute difference. The guest halts at 614,492 steps. At 614,491 it returns 16 without an image. An 8×4 test restores during triangle one, splits execution across the next fetch and also changes a pending vertex to verify a live RAM read.
 
-All six commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
+The indexed guest draws the same two triangles as a strip with four distinct vertices. It submits indices 2, 1, 3 and 6 through a non-increasing ARRAY_ELEMENT16 packet. The two records skipped between indices 3 and 6 hold off-screen coordinates. After 19 methods the guest halts at 614,492 steps with the same 307,200 independently checked pixels as `--arrays`. One step less emits no frame. The compact test checkpoints in the middle of the second index pair while the first triangle is rasterizing, then restores and splits execution at the last vertex fetch.
+
+The `--uv` guest sends the same strip through [texture coordinate array 9](../../consoles/xbox/README.md#nv097-vertex-arrays) in DMA B, using the 4×4 pitched texture from `--texture` in DMA A. The guest submits 56 words and waits for 31 completed methods. Each of 16 texels covers a 160×120 block. The host verifies every RGB value directly from the block coordinates. At 614,516 steps the guest halts and emits a frame. One step less returns 16 with no image. The 8×4 replay checks raw alpha, padding and display phase and changes the pending fourth UV pair to confirm that the GPU reads the coordinates at fetch time.
+
+The `--swizzle` guest reuses the strip with normalized UVs and an [8×4 Morton-ordered texture](../../consoles/xbox/README.md#nv097-swizzled-textures). The texture occupies the last 128 bytes of DMA A. The guest leaves a mismatched linear rectangle and pitch programmed. The host checks all 307,200 pixels against 32 independently calculated 80×120 color blocks. At 614,516 steps it emits the frame. One step earlier it returns 16 with no image. The compact replay changes the pending bottom-left texel after the checkpoint. A separate guest shortens the DMA range by one byte and stalls before the first textured store.
+
+All seven commands emit one binary PPM (P6) on stdout only after HLT and successful scanout. All built-in frame guests apply independent pattern checks. A short budget or invalid guest display emits no frame. Use `--homebrew` for text diagnostics on a file-backed guest. The built-in tests require no kernel or firmware.
 
 ### Controller S to NV097 replay
 
@@ -72,11 +93,15 @@ The next guest instruction crosses the poll deadline. The guest reads the 20-byt
 
 ## Firmware reset
 
+Use `--reset-nv2a-128` to run the same initialization diagnostic with [128 MiB of CPU-addressable memory](../../consoles/xbox/README.md#pci-configuration-and-x86-io). Both diagnostics print `ram_bytes`. The expanded setting is an explicit debug configuration. It does not detect installed hardware or alter the game loader. With the same local 4627/1.0 pair the 128 MiB diagnostic reached a write of `0x03FFFFFF` to the host bridge at offset `0x84` after 5,358 instructions. After retaining this bit change in the diagnostic profile, execution stopped at an SMBus control output to `0xC002` after 5,661 instructions. The host word does not change the installed RAM size.
+
+For an optional [NV2A initialization diagnostic](../../consoles/xbox/README.md#nv2a-startup-diagnostic), replace `--reset` with `--reset-nv2a`. This selects zero initial strap pins and records specific early PBUS and PFB writes. The extra fields give the early store count and slot bitmask, a separate count and bitmask for the later memory sequence, and the current strap override in decimal. The same diagnostic records the auxiliary byte output at port 49664. The SMBus report includes its cycle count, last target address, command and data. A local 4627/1.0 pair recorded all 17 GPU setup offsets, one auxiliary output and nine SMBus cycles, then recorded 29 memory setup writes to 24 locations. Without the extended PCI configuration data the next stop after 3,037 instructions was a read at offset `0x60` of the LPC bridge. With the [configured PCI words](../../consoles/xbox/README.md#pci-configuration-and-x86-io), the same diagnostic reached 3,440 instructions and stopped on a write to BAR0 + `0x100204`. With CFG1 readback enabled the guest programmed `0x11448000` and reached a PCI write to device 2, function 0, offset `0x3C` (decimal 60) after 3,465 instructions. With the interrupt line implemented the same run stopped after 4,417 instructions on an access to `0x04555548`, beyond 64 MiB. `pfb_cfg1` gives the stored word in decimal and `memory_transitions` counts changes to bit 24 of the configured PCI word at `00:00.3` offset `0x6C`. The default run still stopped at 482. These results establish neither correct memory initialization nor successful boot.
+
 ```powershell
 build/xbox-probe/omega-program.exe --reset 'path/to/flash.bin' 'path/to/boot.bin'
 ```
 
-The reset mode opens just these two files for reading. The board expects a 256, 512 or 1024 KiB flash followed by a 512-byte boot ROM. Size checks cannot verify the contents. The interpreter starts at the [reset mapping](../../consoles/xbox/README.md) with 64 MiB of fresh zeroed guest RAM. It has a fixed budget of 100,000 instruction steps and stops on the first CPU exit. The output reports the retired count and stop reason. For PCI configuration data exits, the report also identifies the selected bus, device, function and byte offset, including the port lane. Numbers are decimal.
+The reset mode opens just these two files for reading. The board expects a 256, 512 or 1024 KiB flash followed by a 512-byte boot ROM. Size checks cannot verify the contents. The interpreter starts at the [reset mapping](../../consoles/xbox/README.md) with 64 MiB of fresh zeroed guest RAM by default. It has a fixed budget of 100,000 instruction steps and stops on the first CPU exit. The output reports the retired count and stop reason. For PCI configuration data exits, the report also identifies the selected bus, device, function and byte offset, including the port lane. A stopped port output includes the operand in `value`. Numbers are decimal.
 
 Reset reports also include the CPU’s saved code selector (`cs`), hidden segment base (`cs_base`), instruction offset (`ip`), linear instruction address before paging (`linear_pc`) and default code width (`code_bits`). The hidden base matters at reset, where `F000:FFF0` starts at linear `0xFFFFFFF0`. A restartable bus fault retains the faulting instruction’s position. A completed port instruction leaves the next position. The report reads CPU state without fetching instructions or accessing devices.
 
@@ -119,6 +144,8 @@ Successful runs write these two lines to standard output. Failures write a diagn
 | 19 | Frame row write failed |
 
 ## Regression checks
+
+The compact [packed depth replay](tests.omg) submits two overlapping draws with a combined Z24S8 clear in between. A checkpoint splits the clear across rows. Both executions check all 32 displayed colors, stored depth values and stencil bytes against the two depth planes, including a stencil sentinel outside the clear.
 
 The app tests checkpoint the sample inside its call and replay the remainder in split windows. They verify the saved return address, argument, restored stack, display pixels and retirement count. A second synthetic guest faults on the first byte beyond RAM. The app build above compares native and Psi results on [a synthetic game partition](tests.omg), malformed mappings and input limits. Its 516-byte executable ends exactly at the partition boundary. It loads one section, defers one, copies four bytes and clears twelve. Check the shared reader separately for large file offsets, truncated tables and invalid directory entries.
 

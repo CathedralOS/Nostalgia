@@ -16,6 +16,10 @@ Pure, statically crash-free (`reaches none`, zero `Unsafe`) Game Boy / Game Boy 
 | [`build.omg`](build.omg) | Package manifest (`nostalgia_console_gbc`) depending only downward on `core/`, `runtime/machines`, `media/cartridges`, and `Silicon`. |
 | [`PROVENANCE.md`](PROVENANCE.md) | Upstream provenance and Nostalgia integration notes. |
 
+## Savestate layout
+
+Start at [savestate.omg](state/savestate.omg) for the NGBCST01 header, checksum, wire order and restore gate. Keep each device writer next to its reader in [fields.omg](state/fields.omg). [Banks](state/banks.omg) checks all nine length prefixes before restore can change the board. [Fingerprint](state/fingerprint.omg) hashes the fields used by replay and rewind independently of the payload checksum.
+
 ## Hardware Specifications
 
 - **CPU**: Sharp SM83 @ exact rational master clock `4,194,304 / 1 Hz` (`1.048576 MHz` M-cycles normal, `2.097152 MHz` in CGB `KEY1` double-speed; `70,224` dots/frame, ~59.7275 Hz).

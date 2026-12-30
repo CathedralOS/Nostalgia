@@ -54,6 +54,7 @@ public data Ps1Gp0RingEncoder [copy] {
     flip_x: bool8;
     flip_y: bool8;
     env_dirty: bool8;
+    skip_vram_uploads: bool8;
     words_fed: u64;
 }
 
@@ -97,6 +98,7 @@ public machine create_ps1_gp0_encoder() -> Ps1Gp0RingEncoder reaches none {
         flip_x: false,
         flip_y: false,
         env_dirty: true,
+        skip_vram_uploads: false,
         words_fed: 0u64,
         ..
     }
@@ -158,9 +160,8 @@ machine flush_env_if_dirty(
     };
 }
 
-// Feed one literal 32-bit GP0 word into the compute-silicon ring encoder.
-// Returns `true` if the word was accepted cleanly (caller should dispatch & reset
-// `ring` between commands if `ring.word_count >= 56000 && !enc.in_vram_write`).
+// Feed one literal 32-bit GP0 word into the compute-silicon ring encoder, optionally
+// resolving HD-only PGXP 16.4 sub-pixel vertex coordinates from a 256-entry GTE cache.
 public machine feed_gp0_word_to_ring(
     enc: @mutable Ps1Gp0RingEncoder,
     ring: @mutable |cs|::SiliconCmdRing,
@@ -168,11 +169,78 @@ public machine feed_gp0_word_to_ring(
 ) -> bool8
     reaches none
 {
+    let empty_u32: [u32; 1] = [0u32];
+    let empty_i32: [i32; 1] = [0];
+    feed_gp0_word_to_ring_pgxp(enc, ring, word, @empty_u32[..], @empty_u32[..], @empty_i32[..], @empty_i32[..], 0u32, false)
+}
+
+public machine feed_gp0_word_to_ring_pgxp(
+    enc: @mutable Ps1Gp0RingEncoder,
+    ring: @mutable |cs|::SiliconCmdRing,
+    word: u32,
+    pgxp_keys: @[u32],
+    pgxp_entry_gen: @[u32],
+    pgxp_fx: @[i32],
+    pgxp_fy: @[i32],
+    pgxp_gen: u32,
+    pgxp_on: bool8
+) -> bool8
+    reaches none
+{
     enc.words_fed = enc.words_fed +% 1u64;
     transition {
         enc.in_vram_write -> feed_vram_data_word(enc, ring, word),
-        enc.collecting -> collect_param(enc, ring, word),
-        _ -> begin_cmd(enc, ring, word)
+        enc.collecting -> collect_param(enc, ring, word, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on),
+        _ -> begin_cmd(enc, ring, word, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on)
+    }
+
+    machine lookup_pgxp(
+        xy: u32,
+        keys: @[u32],
+        gens: @[u32],
+        fxs: @[i32],
+        fys: @[i32],
+        gen: u32,
+        on: bool8,
+        out_fx: @mutable i32,
+        out_fy: @mutable i32
+    ) -> bool8
+        reaches none
+    {
+        let fallback_x: i32 = sign_ext_11(xy) *% 16;
+        let fallback_y: i32 = sign_ext_11(xy >>% 16u32) *% 16;
+        $out_fx = fallback_x;
+        $out_fy = fallback_y;
+        let can: bool8 = on && (keys.length >= 256u64) && (gens.length >= 256u64) && (fxs.length >= 256u64) && (fys.length >= 256u64);
+        transition can {
+            false -> false,
+            true -> check_hit(xy, keys, gens, fxs, fys, gen, out_fx, out_fy)
+        }
+
+        machine check_hit(
+            xy: u32,
+            keys: @[u32],
+            gens: @[u32],
+            fxs: @[i32],
+            fys: @[i32],
+            gen: u32,
+            out_fx: @mutable i32,
+            out_fy: @mutable i32
+        ) -> bool8
+            requires keys.length >= 256u64 && gens.length >= 256u64 && fxs.length >= 256u64 && fys.length >= 256u64
+            reaches none
+        {
+            let idx: u64 = (((xy ^ (xy >>% 8u32) ^ (xy >>% 16u32)) & 0xFFu32) as u64);
+            let hit: bool8 = (gens[idx] == gen) && (keys[idx] == xy);
+            match hit {
+                true -> {
+                    $out_fx = fxs[idx];
+                    $out_fy = fys[idx];
+                },
+                false -> {}
+            };
+            hit
+        }
     }
 
     machine open_vram_chunk(enc: @mutable Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing) -> bool8 reaches none {
@@ -213,34 +281,50 @@ public machine feed_gp0_word_to_ring(
     ) -> bool8
         reaches none
     {
-        let opened_ok: bool8 = match enc.xfer_chunk_open {
-            true -> true,
-            false -> open_vram_chunk(enc, ring)
-        };
-        let ok: bool8 = opened_ok && |cs|::push_cmd_word(ring, word);
-        enc.xfer_chunk_words = enc.xfer_chunk_words +% 1u32;
-        let step_px: u32 = match enc.xfer_rem_pixels >= 2u32 { true -> 2u32, false -> enc.xfer_rem_pixels };
-        enc.xfer_px_done = enc.xfer_px_done +% step_px;
-        enc.xfer_rem_pixels = enc.xfer_rem_pixels - step_px;
-        patch_vram_hdr(enc, ring);
-        match (enc.xfer_rem_pixels == 0u32) || (enc.xfer_chunk_words >= 16384u32) {
+        let res: bool8 = match enc.skip_vram_uploads {
             true -> {
-                |cs|::finish_cmd_packet(ring);
-                enc.xfer_chunk_open = false;
+                let step_px: u32 = match enc.xfer_rem_pixels >= 2u32 { true -> 2u32, false -> enc.xfer_rem_pixels };
+                enc.xfer_px_done = enc.xfer_px_done +% step_px;
+                enc.xfer_rem_pixels = enc.xfer_rem_pixels - step_px;
                 match enc.xfer_rem_pixels == 0u32 {
                     true -> { enc.in_vram_write = false; },
                     false -> {}
                 };
+                true
             },
-            false -> {}
+            false -> {
+                let opened_ok: bool8 = match enc.xfer_chunk_open {
+                    true -> true,
+                    false -> open_vram_chunk(enc, ring)
+                };
+                let ok: bool8 = opened_ok && |cs|::push_cmd_word(ring, word);
+                enc.xfer_chunk_words = enc.xfer_chunk_words +% 1u32;
+                let step_px: u32 = match enc.xfer_rem_pixels >= 2u32 { true -> 2u32, false -> enc.xfer_rem_pixels };
+                enc.xfer_px_done = enc.xfer_px_done +% step_px;
+                enc.xfer_rem_pixels = enc.xfer_rem_pixels - step_px;
+                patch_vram_hdr(enc, ring);
+                match (enc.xfer_rem_pixels == 0u32) || (enc.xfer_chunk_words >= 16384u32) {
+                    true -> {
+                        |cs|::finish_cmd_packet(ring);
+                        enc.xfer_chunk_open = false;
+                        match enc.xfer_rem_pixels == 0u32 {
+                            true -> { enc.in_vram_write = false; },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                ok
+            }
         };
-        ok
+        res
     }
 
     machine begin_cmd(
         enc: @mutable Ps1Gp0RingEncoder,
         ring: @mutable |cs|::SiliconCmdRing,
-        word: u32
+        word: u32,
+        pgxp_keys: @[u32], pgxp_entry_gen: @[u32], pgxp_fx: @[i32], pgxp_fy: @[i32], pgxp_gen: u32, pgxp_on: bool8
     ) -> bool8
         reaches none
     {
@@ -255,7 +339,7 @@ public machine feed_gp0_word_to_ring(
         enc.poly_prev_color = word;
         enc.poly_next_color = word;
         transition exp <= 1u8 {
-            true -> exec_cmd(enc, ring),
+            true -> exec_cmd(enc, ring, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on),
             false -> start_collecting(enc)
         }
     }
@@ -268,7 +352,8 @@ public machine feed_gp0_word_to_ring(
     machine collect_param(
         enc: @mutable Ps1Gp0RingEncoder,
         ring: @mutable |cs|::SiliconCmdRing,
-        word: u32
+        word: u32,
+        pgxp_keys: @[u32], pgxp_entry_gen: @[u32], pgxp_fx: @[i32], pgxp_fy: @[i32], pgxp_gen: u32, pgxp_on: bool8
     ) -> bool8
         reaches none
     {
@@ -276,7 +361,7 @@ public machine feed_gp0_word_to_ring(
         transition {
             end_poly -> stop_polyline(enc),
             enc.is_polyline -> step_polyline(enc, ring, word),
-            _ -> append_word(enc, ring, word)
+            _ -> append_word(enc, ring, word, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on)
         }
     }
 
@@ -327,7 +412,8 @@ public machine feed_gp0_word_to_ring(
     machine append_word(
         enc: @mutable Ps1Gp0RingEncoder,
         ring: @mutable |cs|::SiliconCmdRing,
-        word: u32
+        word: u32,
+        pgxp_keys: @[u32], pgxp_entry_gen: @[u32], pgxp_fx: @[i32], pgxp_fy: @[i32], pgxp_gen: u32, pgxp_on: bool8
     ) -> bool8
         reaches none
     {
@@ -335,7 +421,7 @@ public machine feed_gp0_word_to_ring(
         match idx < 16u64 { true -> store_w(enc, idx, word), false -> {} };
         enc.cmd_len = enc.cmd_len +% 1u8;
         transition enc.cmd_len >= enc.cmd_expected {
-            true -> exec_cmd(enc, ring),
+            true -> exec_cmd(enc, ring, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on),
             false -> true
         }
 
@@ -354,7 +440,8 @@ public machine feed_gp0_word_to_ring(
 
     machine exec_cmd(
         enc: @mutable Ps1Gp0RingEncoder,
-        ring: @mutable |cs|::SiliconCmdRing
+        ring: @mutable |cs|::SiliconCmdRing,
+        pgxp_keys: @[u32], pgxp_entry_gen: @[u32], pgxp_fx: @[i32], pgxp_fy: @[i32], pgxp_gen: u32, pgxp_on: bool8
     ) -> bool8
         reaches none
     {
@@ -364,7 +451,7 @@ public machine feed_gp0_word_to_ring(
         let group: u8 = op >>% 5u8;
         transition group {
             0u8 -> emit_misc(enc, ring, op),
-            1u8 -> emit_poly(enc, ring, op),
+            1u8 -> emit_poly(enc, ring, op, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on),
             2u8 -> emit_line(enc, ring, op),
             3u8 -> emit_rect(enc, ring, op),
             4u8 -> emit_vram_copy(enc, ring),
@@ -445,7 +532,14 @@ public machine feed_gp0_word_to_ring(
         |ps1_cs|::encode_ps1_rect(ring, xy, (h <<% 16u32) | w, enc.cmd_buf[0u64], uv_clut & 0xFFFFu32, clut_xy, is_tex, semi, raw_t)
     }
 
-    machine emit_poly(enc: @mutable Ps1Gp0RingEncoder, ring: @mutable |cs|::SiliconCmdRing, op: u8) -> bool8 reaches none {
+    machine emit_poly(
+        enc: @mutable Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        op: u8,
+        pgxp_keys: @[u32], pgxp_entry_gen: @[u32], pgxp_fx: @[i32], pgxp_fy: @[i32], pgxp_gen: u32, pgxp_on: bool8
+    ) -> bool8
+        reaches none
+    {
         let is_quad: bool8 = (op & 0x08u8) != 0u8;
         let is_tex: bool8 = (op & 0x04u8) != 0u8;
         let is_gouraud: bool8 = (op & 0x10u8) != 0u8;
@@ -485,18 +579,59 @@ public machine feed_gp0_word_to_ring(
             false -> {}
         };
         flush_env_if_dirty(enc, ring);
-        let ok1: bool8 = |ps1_cs|::encode_ps1_tri(
-            ring, xy0, c0, uv0_w & 0xFFFFu32, xy1, c1, uv1_w & 0xFFFFu32, xy2, c2, uv2_w & 0xFFFFu32,
-            t_depth, tp_x, tp_y, clut_x, clut_y, is_tex, is_gouraud, semi, raw_t
-        );
-        let ok2: bool8 = match is_quad {
-            true -> |ps1_cs|::encode_ps1_tri(
-                ring, xy1, c1, uv1_w & 0xFFFFu32, xy2, c2, uv2_w & 0xFFFFu32, xy3, c3, uv3_w & 0xFFFFu32,
-                t_depth, tp_x, tp_y, clut_x, clut_y, is_tex, is_gouraud, semi, raw_t
+        mutable fx0: i32 = 0; mutable fy0: i32 = 0;
+        mutable fx1: i32 = 0; mutable fy1: i32 = 0;
+        mutable fx2: i32 = 0; mutable fy2: i32 = 0;
+        mutable fx3: i32 = 0; mutable fy3: i32 = 0;
+        let h0: bool8 = lookup_pgxp(xy0, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on, @mutable fx0, @mutable fy0);
+        let h1: bool8 = lookup_pgxp(xy1, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on, @mutable fx1, @mutable fy1);
+        let h2: bool8 = lookup_pgxp(xy2, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on, @mutable fx2, @mutable fy2);
+        let use_p1: bool8 = pgxp_on && (h0 || h1 || h2);
+        let ok1: bool8 = match use_p1 {
+            true -> |ps1_cs|::encode_ps1_tri_pgxp(
+                ring, xy0, c0, uv0_w & 0xFFFFu32, xy1, c1, uv1_w & 0xFFFFu32, xy2, c2, uv2_w & 0xFFFFu32,
+                t_depth, tp_x, tp_y, clut_x, clut_y, is_tex, is_gouraud, semi, raw_t,
+                fx0, fy0, fx1, fy1, fx2, fy2
             ),
+            false -> |ps1_cs|::encode_ps1_tri(
+                ring, xy0, c0, uv0_w & 0xFFFFu32, xy1, c1, uv1_w & 0xFFFFu32, xy2, c2, uv2_w & 0xFFFFu32,
+                t_depth, tp_x, tp_y, clut_x, clut_y, is_tex, is_gouraud, semi, raw_t
+            )
+        };
+        let ok2: bool8 = match is_quad {
+            true -> emit_tri2(enc, ring, xy1, c1, uv1_w, xy2, c2, uv2_w, xy3, c3, uv3_w, t_depth, tp_x, tp_y, clut_x, clut_y, is_tex, is_gouraud, semi, raw_t, fx1, fy1, fx2, fy2, h1, h2, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on),
             false -> true
         };
         ok1 && ok2
+    }
+
+    machine emit_tri2(
+        enc: @mutable Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        xy1: u32, c1: u32, uv1_w: u32,
+        xy2: u32, c2: u32, uv2_w: u32,
+        xy3: u32, c3: u32, uv3_w: u32,
+        t_depth: u8, tp_x: u32, tp_y: u32, clut_x: u32, clut_y: u32,
+        is_tex: bool8, is_gouraud: bool8, semi: bool8, raw_t: bool8,
+        fx1: i32, fy1: i32, fx2: i32, fy2: i32, h1: bool8, h2: bool8,
+        pgxp_keys: @[u32], pgxp_entry_gen: @[u32], pgxp_fx: @[i32], pgxp_fy: @[i32], pgxp_gen: u32, pgxp_on: bool8
+    ) -> bool8
+        reaches none
+    {
+        mutable fx3: i32 = 0; mutable fy3: i32 = 0;
+        let h3: bool8 = lookup_pgxp(xy3, pgxp_keys, pgxp_entry_gen, pgxp_fx, pgxp_fy, pgxp_gen, pgxp_on, @mutable fx3, @mutable fy3);
+        let use_p2: bool8 = pgxp_on && (h1 || h2 || h3);
+        transition use_p2 {
+            true -> |ps1_cs|::encode_ps1_tri_pgxp(
+                ring, xy1, c1, uv1_w & 0xFFFFu32, xy2, c2, uv2_w & 0xFFFFu32, xy3, c3, uv3_w & 0xFFFFu32,
+                t_depth, tp_x, tp_y, clut_x, clut_y, is_tex, is_gouraud, semi, raw_t,
+                fx1, fy1, fx2, fy2, fx3, fy3
+            ),
+            false -> |ps1_cs|::encode_ps1_tri(
+                ring, xy1, c1, uv1_w & 0xFFFFu32, xy2, c2, uv2_w & 0xFFFFu32, xy3, c3, uv3_w & 0xFFFFu32,
+                t_depth, tp_x, tp_y, clut_x, clut_y, is_tex, is_gouraud, semi, raw_t
+            )
+        }
     }
 
     machine update_env(enc: @mutable Ps1Gp0RingEncoder, op: u8, w0: u32) -> bool8 reaches none {

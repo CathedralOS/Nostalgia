@@ -1,33 +1,34 @@
-# Atlantis 4×4 Multi-Console Native GPU Grid (`atlantis_multigrid`)
+# Nostalgia multigrid
 
-Pure-Omega native GPU/window desktop application running **16 simultaneous live headful consoles** in a **4×4 grid** (`--mode mixed` for 8 live GBA + 8 live GBC, `--mode gba` for 16 live GBA, or `--mode gbc` for 16 live GBC).
+Run a 4×4 grid of emulated consoles. Start in [main.omg](main.omg) for program entry and ROM selection.
 
-## Architecture
+## Following a frame
 
-- **100% Pure Omega**: Zero C/Python/JS glue; uses `{window}/window.omg`, `{system}/worker_pool`, `{system}/virtual_memory`, `{atlantis_core}`, and `{atlantis_core_gbc}`.
-- **Parallel 16-Console Emulation**: Spawns 16 persistent OS worker threads over `{system}/worker_pool` (`WorkerPoolState` + `AtomicWaitWake`). Each worker permanently owns one cell's live console and Tier-1 `GbaExecutionCache` across all frames with zero serialization or cache flushes.
-- **Single-Pass Batched GPU Presentation**: Composites all 16 RGB555 live framebuffers (pixel-perfect 1:1 `240×160` for GBA, zero-division fixed-point scaled `178×160` for GBC) with per-cell bezels, badges, and a live aggregate/per-cell FPS status bar into one `1040×798` `0x00RRGGBB` GPU surface presented in a single `WindowHost::present` call per frame.
-- **Interactive Controls**: Click any cell to focus it (`Arrows` = D-pad, `Z` = A, `X` = B, `Enter` = Start, `Backspace` = Select, `A`/`S` = L/R, `Space` = Pause, `Esc` = Quit).
+1. [Configuration](startup/config.omg) parses arguments. [Cartridge loading](startup/cartridges.omg) checks files and packs directory entries. [N64 loading](startup/n64_roms.omg) handles `--n64-rom`, the legacy search paths and a built-in fallback.
+2. The [driver](runtime/driver.omg) holds backing pages until the [worker pool](pool.omg) shuts down. It chooses [interactive](runtime/interactive.omg) or [smoke](runtime/smoke.omg) mode.
+3. [Input and presentation](host/events.omg) connect the loop to the window. [Rendering](render.omg) composes the cells. [GPU presentation](gpu_present_host.omg) submits the surface.
 
-## Build
+Keep file access in startup, worker lifetime in the driver, and per-frame input and rendering in the loops. For a new command-line option, follow the value from configuration through main to the driver.
 
-```bash
-export OMEGA=/Users/zcanann/Documents/Projects/Omega/target/release/omega
-export OMEGA_LIBRARY_ROOT=/Users/zcanann/Documents/Projects/Omega/source/library
-$OMEGA build --build-dir build/multigrid apps/multigrid/build.omg
+## Build and run
+
+From the repository root on Linux or macOS, with the Omega SDK configured, run
+
+```sh
+omega build --offline --build-dir build/multigrid apps/multigrid/build.omg
+./build/multigrid/nostalgia_multigrid --mode mixed
+./build/multigrid/nostalgia_multigrid --mode gba --rom "/path/to/game.zip"
 ```
 
-## Usage
+Click a cell to focus it. Use the arrows for the directional pad, Z and X for A and B, Enter for Start, Backspace for Select, and A and S for the shoulder buttons. Space pauses the grid and Escape quits.
 
-```bash
-# Interactive 4x4 mixed grid (8 live GBA + 8 live GBC)
-./build/multigrid/atlantis_multigrid --mode mixed
+## Smoke checks
 
-# Interactive 16x GBA grid running a retail ROM (.zip or .gba)
-./build/multigrid/atlantis_multigrid --mode gba --rom "/path/to/game.zip"
-
-# Automated 120-frame headful GPU window smoke test & FPS benchmark
-./build/multigrid/atlantis_multigrid --mode mixed --smoke-test 120
-./build/multigrid/atlantis_multigrid --mode gbc --smoke-test 120
-./build/multigrid/atlantis_multigrid --mode gba --rom "/path/to/game.zip" --smoke-test 120
+```sh
+./build/multigrid/nostalgia_multigrid --mode mixed --headless-smoke --smoke-frames 12
+./build/multigrid/nostalgia_multigrid --mode gba --headless-smoke --smoke-frames 12
+./build/multigrid/nostalgia_multigrid --mode gbc --headless-smoke --smoke-frames 12
+./build/multigrid/nostalgia_multigrid --mode mixed --smoke-test 120
 ```
+
+Check `smoke_ok`, `cells_crashed` and the active cell count. Compare `xor_fb_hash` for the same inputs and frame count. The composed `surface_hash` includes live timing text. The last command also exercises window presentation. For N64 checks use `--mode n64`, `--mode n64-8` or `--mode all`. These modes warm up for 240 frames before measurement.

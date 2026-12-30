@@ -1,0 +1,323 @@
+// The caller retains the same immutable linear cartridge across steps.
+// CPU state, RAM, region and input pins are private to each console.
+use {silicon_m68k}/bus.omg;
+use {silicon_m68k}/cpu.omg;
+use {nostalgia_runtime_machines}/clocks.omg;
+use core/memory.omg as mem;
+use core/vdp.omg;
+use core/psg.omg;
+use core/ym2612.omg;
+use core/interrupts.omg as irq;
+use core/transfer.omg;
+use core/sram.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data GenesisConsole [copy] {
+    cpu: |bus|::Cpu;
+    memory: |mem|::Memory;
+}
+
+public machine master_clock(
+    g: @GenesisConsole
+) -> |clocks|::RationalClock
+    reaches none {
+    transition g.memory.io.pal {
+        true -> |clocks|::clock_genesis_pal(),
+        false -> |clocks|::clock_genesis_ntsc()
+    }
+}
+
+public machine master_ticks(
+    g: @GenesisConsole
+) -> u64
+    reaches none {
+    g.cpu.cycles *% 7u64
+}
+
+public machine dac_sample(
+    g: @GenesisConsole
+) -> |ym2612|::Stereo
+    reaches none {
+    g.memory.sound.fm.dac
+}
+
+public machine psg_sample(
+    g: @GenesisConsole
+) -> u16
+    reaches none {
+    |psg|::sample(@g.memory.psg)
+}
+
+public machine power(
+    g: @mutable GenesisConsole,
+    image: @[u8],
+    pal: bool8,
+    domestic: bool8
+) -> |bus|::Result
+    reaches none {
+    $g = GenesisConsole { .. };
+    |sram|::configure(@mutable g.memory.sram, image);
+    g.memory.io.pal = pal;
+    g.memory.io.domestic = domestic;
+    g.memory.psg = |psg|::power();
+    g.memory.vdp.requests.counter = 255u8;
+    reset(g, image)
+}
+
+public machine sram_size(
+    g: @GenesisConsole
+) -> u64
+    reaches none {
+    g.memory.sram.size
+}
+
+public machine export_sram(
+    g: @GenesisConsole,
+    output: @mutable [u8]
+) -> bool8
+    reaches none {
+    transition g.memory.sram.size > 0u64 && output.length == g.memory.sram.size {
+        true -> |slice|::copy_bytes_range(@g.memory.sram.bytes[..], output, 0u64, 0u64, output.length),
+        false -> false
+    }
+}
+
+public machine import_sram(
+    g: @mutable GenesisConsole,
+    input: @[u8]
+) -> bool8
+    reaches none {
+    transition g.memory.sram.size > 0u64 && input.length == g.memory.sram.size {
+        true -> |slice|::copy_bytes_range(input, @mutable g.memory.sram.bytes[..], 0u64, 0u64, input.length),
+        false -> false
+    }
+}
+
+machine reset_cpu<'a>(
+    g: @'a mutable GenesisConsole,
+    image: @'a [u8]
+) -> |bus|::Result
+    reaches none {
+    mutable port: |mem|::Window<'a> = |mem|::Window { rom: image, memory: @mutable g.memory, .. };
+    |cpu|::reset::<|mem|::Window<'a>, |mem|::Pins::<'a>>(@mutable g.cpu, @mutable port)
+}
+
+machine enter_interrupt<'a>(
+    g: @'a mutable GenesisConsole,
+    image: @'a [u8],
+    level: u8
+) -> |bus|::Result
+    reaches none {
+    mutable port: |mem|::Window<'a> = |mem|::Window { rom: image, memory: @mutable g.memory, .. };
+    |cpu|::autovector::<|mem|::Window<'a>, |mem|::Pins::<'a>>(@mutable g.cpu, @mutable port, level)
+}
+
+machine step_cpu<'a>(
+    g: @'a mutable GenesisConsole,
+    image: @'a [u8]
+) -> |bus|::Result
+    reaches none {
+    mutable port: |mem|::Window<'a> = |mem|::Window { rom: image, memory: @mutable g.memory, .. };
+    |cpu|::step::<|mem|::Window<'a>, |mem|::Pins::<'a>>(@mutable g.cpu, @mutable port)
+}
+
+public machine reset(
+    g: @mutable GenesisConsole,
+    image: @[u8]
+) -> |bus|::Result
+    reaches none {
+    let result: |bus|::Result = reset_cpu(g, image);
+    match result.status == |bus|::Status::Ok {
+        true -> {
+            |mem|::advance(@mutable g.memory, g.cpu.cycles *% 7u64);
+        },
+        false -> {}
+    };
+    result
+}
+
+// One DMA word or the intervening line edge. No instruction retires.
+public machine stall(
+    g: @mutable GenesisConsole,
+    image: @[u8]
+) -> |bus|::Result
+    reaches none {
+    let active: bool8 = g.memory.vdp.transfer.remaining > 0u64;
+    let ok: |bus|::Result = |bus|::Result { status: |bus|::Status::Ok, pc: g.cpu.pc, .. };
+    let slot: |transfer|::Slot = |transfer|::slot(@g.memory.vdp.transfer, @g.memory.vdp.regs, g.memory.vdp.phase, g.memory.io.pal, g.memory.vdp.code == 1u16);
+    let result: |bus|::Result = match {
+        !active -> ok,
+        slot.scaled < 3420u64 -> {
+            g.memory.vdp.transfer.fraction = slot.scaled;
+            ok
+        },
+        _ -> {
+            let address: u32 = |transfer|::source(@g.memory.vdp.regs);
+            let data: |bus|::Read = match address < 0x400000u32 || address >= 0xE00000u32 {
+                true -> |mem|::read_bus(image, @mutable g.memory, address, true, false),
+                false -> |bus|::Read { .. }
+            };
+            match {
+                !data.valid -> |bus|::Result {
+                        status: |bus|::Status::BusFault,
+                        pc: g.cpu.pc,
+                        address: address,
+                        word: true,
+                        ..
+                    },
+                !|vdp|::dma_word(@mutable g.memory.vdp, data.value, slot.scaled) ->
+                    |bus|::Result {
+                        status: |bus|::Status::BusFault,
+                        pc: g.cpu.pc,
+                        address: 0xC00000u32,
+                        word: true,
+                        write: true,
+                        ..
+                    },
+                _ -> ok
+            }
+        }
+    };
+    match result.status == |bus|::Status::Ok && active {
+        true -> {
+            g.cpu.cycles = g.cpu.cycles +% slot.clocks;
+            |mem|::advance(@mutable g.memory, slot.clocks *% 7u64);
+        },
+        false -> {}
+    };
+    result
+}
+
+// Even the slowest mode completes at least eight words per scanline.
+// A word therefore takes at most two stall calls, including a line edge.
+machine release_bus(
+    g: @mutable GenesisConsole,
+    image: @[u8],
+    slots: u64
+) -> |bus|::Result
+    terminates by slots
+    reaches none {
+    transition {
+        slots == 0u64 -> |bus|::Result {
+                status: |bus|::Status::BusFault,
+                pc: g.cpu.pc,
+                address: 0xC00000u32,
+                ..
+            },
+        _ -> {
+            let result: |bus|::Result = stall(g, image);
+            transition result.status == |bus|::Status::Ok && g.memory.vdp.transfer.remaining > 0u64 {
+                true -> release_bus(g, image, slots - 1u64),
+                false -> result
+            }
+        }
+    }
+}
+
+public machine step(
+    g: @mutable GenesisConsole,
+    image: @[u8]
+) -> |bus|::Result
+    reaches none {
+    let pending: u64 = g.memory.vdp.transfer.remaining;
+    transition pending > 0u64 {
+        false -> instruction(g, image),
+        true -> {
+            let result: |bus|::Result = release_bus(g, image, pending *% 2u64);
+            transition result.status == |bus|::Status::Ok {
+                true -> instruction(g, image),
+                false -> result
+            }
+        }
+    }
+}
+
+// Interrupt entry has its own bus cycles. The instruction budget counts
+// the first handler instruction, with the beam advanced before its fetch.
+machine instruction(
+    g: @mutable GenesisConsole,
+    image: @[u8]
+) -> |bus|::Result
+    reaches none {
+    let before: u64 = g.cpu.cycles;
+    let level: u8 = |irq|::level(@g.memory.vdp.requests, @g.memory.vdp.regs);
+    let service: bool8 = level != 0u8 && |cpu|::accepts_interrupt(@g.cpu, level);
+    let entry: |bus|::Result = match service {
+        true -> enter_interrupt(g, image, level),
+        false -> |bus|::Result { status: |bus|::Status::Ok, .. }
+    };
+    transition entry.status != |bus|::Status::Ok {
+        true -> entry,
+        false -> {
+            match service {
+                true -> {
+                    |irq|::acknowledge(@mutable g.memory.vdp.requests, level);
+                    |mem|::advance(@mutable g.memory, (g.cpu.cycles -% before) *% 7u64);
+                },
+                false -> {}
+            };
+            let start: u64 = g.cpu.cycles;
+            let result: |bus|::Result = step_cpu(g, image);
+            |mem|::advance(@mutable g.memory, (g.cpu.cycles -% start) *% 7u64);
+            result
+        }
+    }
+}
+
+// Execute through the first instruction that reaches an observable edge.
+// No elapsed time or borrowed bus state escapes this call.
+public machine raster_slice<'a>(
+    board: @'a mutable GenesisConsole,
+    image: @'a [u8],
+    limit: u64
+) -> |bus|::Result
+    reaches none {
+    let ticks: u64 = |vdp|::quiet_ticks(@board.memory.vdp, board.memory.io.pal);
+    transition {
+        limit == 0u64 -> |bus|::Result { status: |bus|::Status::Ok, pc: board.cpu.pc, .. },
+        ticks == 0u64 -> step(board, image),
+        _ -> {
+            mutable port: |mem|::Window<'a> = |mem|::Window { rom: image, memory: @mutable board.memory, .. };
+            execute(@mutable board.cpu, @mutable port, limit, ticks)
+        }
+    }
+}
+
+machine execute<'a>(
+    processor: @mutable |bus|::Cpu,
+    port: @mutable |mem|::Window<'a>,
+    limit: u64,
+    edge: u64
+) -> |bus|::Result
+    terminates by limit
+    reaches none {
+    let start: u64 = processor.cycles;
+    let result: |bus|::Result = |cpu|::step::<|mem|::Window<'a>, |mem|::Pins::<'a>>(processor, port);
+    port.pending_ticks = port.pending_ticks +% ((processor.cycles -% start) *% 7u64);
+    transition result.status == |bus|::Status::Ok && !port.touched_device && limit > 1u64 && port.pending_ticks < edge {
+        true -> execute(processor, port, limit - 1u64, edge),
+        false -> {
+            |mem|::advance(port.memory, port.pending_ticks);
+            result
+        }
+    }
+}
+
+public machine run(
+    g: @mutable GenesisConsole,
+    image: @[u8],
+    instructions: u64
+) -> |bus|::Result
+    terminates by instructions
+    reaches none {
+    transition instructions > 0u64 {
+        false -> |bus|::Result { status: |bus|::Status::Ok, pc: g.cpu.pc, .. },
+        true -> {
+            let result: |bus|::Result = step(g, image);
+            match result.status == |bus|::Status::Ok {
+                true -> run(g, image, instructions - 1u64),
+                false -> result
+            }
+        }
+    }
+}

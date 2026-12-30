@@ -1,0 +1,1289 @@
+// PlayStation 1 CLI media loader, inspector, auto-regional BIOS & LibCrypt `.sbi` manager.
+//
+// Shared by `apps/cli/runners/ps1/ps1.omg` (headless runner) and `apps/cli/inspect.omg`
+// (`nostalgia inspect <path>`). Supports zero-copy `mmap` raw `.bin`/`.iso`, single/multi-bin
+// `.cue` sheets, streaming MAME CHD v5 (`.chd`), PS-X executables (`.exe`/`.psx`),
+// Sector-4 region detection, ISO-9660 `SYSTEM.CNF` boot serial extraction, automatic
+// regional retail BIOS discovery (NTSC-U / PAL / NTSC-J -> OpenBIOS fallback), and
+// automatic sibling `.sbi` LibCrypt Q-subchannel loading + PAL missing-`.sbi` warnings.
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/filesystem/mapping.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {nostalgia_media_discs}/formats/cdrom.omg as disc_cdrom;
+use {nostalgia_media_discs}/formats/chd.omg as chd;
+use {nostalgia_media_discs}/formats/cue_bin.omg as cue_bin;
+use {nostalgia_host_library}/scanner.omg;
+use {nostalgia_ps1_core}/cdrom/iso9660.omg as ps1_iso;
+use {nostalgia_ps1_core}/cdrom/sbi.omg as sbi;
+use {nostalgia_ps1_core}/cdrom/sector.omg as sector;
+use {nostalgia_console_ps1}/console.omg as ps1;
+use cli.omg;
+
+public const MAX_BIOS_BYTES: u64 = 524_288u64;
+
+public data MappedDiscFile {
+    case Empty;
+    case Mapped(mapped: |mapping|::MappedReadFile);
+    case Paged(length: u64, storage: |pages|::PageBuffer<u8>);
+}
+
+public data CueTrackList [copy] {
+    count: u8;
+    start_lba: [u32; 32];
+    is_audio: [bool8; 32];
+}
+
+public machine is_psx_exe_magic(
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    transition bytes.length >= 8u64 {
+        false -> false,
+        true -> (bytes[0u64] == 0x50u8) && (bytes[1u64] == 0x53u8) && (bytes[2u64] == 0x2Du8) && (bytes[3u64] == 0x58u8)
+            && (bytes[4u64] == 0x20u8) && (bytes[5u64] == 0x45u8) && (bytes[6u64] == 0x58u8) && (bytes[7u64] == 0x45u8)
+    }
+}
+
+public machine release_mapped_disc(
+    disc: MappedDiscFile
+)
+    blocks?
+    reaches |vm|::OsPageMemory
+{
+    transition disc {
+        MappedDiscFile::Empty -> {},
+        MappedDiscFile::Mapped { mapped } -> blocks? drop_mapped(move mapped),
+        MappedDiscFile::Paged { length as _, storage } -> drop_paged(move storage)
+    }
+
+    machine drop_mapped(mapped: |mapping|::MappedReadFile)
+        blocks?
+        reaches |vm|::OsPageMemory
+    {
+        _ = blocks? |mapping|::unmap_read_slice(move mapped);
+    }
+
+    machine drop_paged(storage: |pages|::PageBuffer<u8>)
+        reaches |vm|::OsPageMemory
+    {
+        |pages|::release_plain::<u8>(move storage);
+    }
+}
+
+public machine map_file_readonly(
+    path: @[u8]
+) -> MappedDiscFile
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
+    transition ok_path {
+        false -> MappedDiscFile::Empty,
+        true -> blocks? open_and_map(path as + |fs_paths|::Path)
+    }
+
+    machine open_and_map(p: @[u8] in |fs_paths|::Path) -> MappedDiscFile
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opened: |fs|::OpenResult = blocks? |fs|::Filesystem::open(p);
+        transition opened {
+            |fs|::OpenResult::Error { kind as _ } -> MappedDiscFile::Empty,
+            |fs|::OpenResult::Ok { file } -> blocks? do_map(file)
+        }
+    }
+
+    machine do_map(file: |fs|::File) -> MappedDiscFile
+        blocks?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let res: |mapping|::MapReadResult = blocks? |mapping|::map_read_slice(file);
+        _ = blocks? |fs|::Filesystem::close(file);
+        transition res {
+            |mapping|::MapReadResult::Ok { mapped } -> MappedDiscFile::Mapped { mapped: move mapped },
+            |mapping|::MapReadResult::Error -> MappedDiscFile::Empty
+        }
+    }
+}
+
+// Build `dir_of(base_path) + rel_name` into `out_path`.
+public machine join_sibling_path(
+    base_path: @[u8],
+    rel_name: @[u8],
+    out_path: @mutable |cli|::CliPath
+)
+    reaches none
+{
+    let slash_pos: u64 = find_last_slash(base_path, base_path.length);
+    let prefix_len: u64 = match slash_pos < base_path.length {
+        true -> slash_pos + 1u64,
+        false -> 0u64
+    };
+    copy_seg(base_path, 0u64, prefix_len, @mutable out_path.bytes[..], 0u64);
+    copy_seg(rel_name, 0u64, rel_name.length, @mutable out_path.bytes[..], prefix_len);
+    let tot: u64 = prefix_len +% rel_name.length;
+    out_path.length = match tot <= |cli|::MAX_PATH_BYTES { true -> tot, false -> |cli|::MAX_PATH_BYTES };
+
+    machine find_last_slash(p: @[u8], pos: u64) -> u64
+        requires pos <= p.length
+        terminates by pos
+        reaches none
+    {
+        transition pos == 0u64 {
+            true -> p.length,
+            false -> chk_sl(p, pos - 1u64)
+        }
+    }
+
+    machine chk_sl(p: @[u8], idx: u64) -> u64
+        requires idx < p.length
+        terminates by idx
+        reaches none
+    {
+        transition (p[idx] == 0x2Fu8) || (p[idx] == 0x5Cu8) {
+            true -> idx,
+            false -> find_last_slash(p, idx)
+        }
+    }
+
+    machine copy_seg(src: @[u8], i: u64, lim: u64, dst: @mutable [u8], dst_off: u64)
+        requires lim <= src.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> step_cp(src, i, lim, dst, dst_off)
+        }
+    }
+
+    machine step_cp(src: @[u8], i: u64, lim: u64, dst: @mutable [u8], dst_off: u64)
+        requires lim <= src.length && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        let di: u64 = dst_off +% i;
+        match di < dst.length {
+            true -> { dst[di] = src[i]; },
+            false -> {}
+        };
+        copy_seg(src, i + 1u64, lim, dst, dst_off);
+    }
+}
+
+// Build `<stem_of(base_path)><ext>` (e.g. `.sbi`, `.bin`, `.iso`) into `out_path`.
+public machine build_stem_ext_path(
+    base_path: @[u8],
+    ext: @[u8],
+    out_path: @mutable |cli|::CliPath
+)
+    reaches none
+{
+    let dot_pos: u64 = find_last_dot(base_path, base_path.length);
+    let stem_len: u64 = match dot_pos < base_path.length {
+        true -> dot_pos,
+        false -> base_path.length
+    };
+    copy_stem(base_path, 0u64, stem_len, @mutable out_path.bytes[..]);
+    copy_sfx(ext, 0u64, @mutable out_path.bytes[..], stem_len);
+    let tot: u64 = stem_len +% ext.length;
+    out_path.length = match tot <= |cli|::MAX_PATH_BYTES { true -> tot, false -> |cli|::MAX_PATH_BYTES };
+
+    machine find_last_dot(p: @[u8], pos: u64) -> u64
+        requires pos <= p.length
+        terminates by pos
+        reaches none
+    {
+        transition pos == 0u64 {
+            true -> p.length,
+            false -> chk_d(p, pos - 1u64)
+        }
+    }
+
+    machine chk_d(p: @[u8], idx: u64) -> u64
+        requires idx < p.length
+        terminates by idx
+        reaches none
+    {
+        transition {
+            p[idx] == 0x2Eu8 -> idx,
+            (p[idx] == 0x2Fu8) || (p[idx] == 0x5Cu8) -> p.length,
+            _ -> find_last_dot(p, idx)
+        }
+    }
+
+    machine copy_stem(src: @[u8], i: u64, lim: u64, dst: @mutable [u8])
+        requires lim <= src.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> step_st(src, i, lim, dst)
+        }
+    }
+
+    machine step_st(src: @[u8], i: u64, lim: u64, dst: @mutable [u8])
+        requires lim <= src.length && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < dst.length { true -> { dst[i] = src[i]; }, false -> {} };
+        copy_stem(src, i + 1u64, lim, dst);
+    }
+
+    machine copy_sfx(src: @[u8], i: u64, dst: @mutable [u8], base: u64)
+        requires i <= src.length
+        terminates by src.length - i
+        reaches none
+    {
+        transition i < src.length {
+            false -> {},
+            true -> step_sx(src, i, dst, base)
+        }
+    }
+
+    machine step_sx(src: @[u8], i: u64, dst: @mutable [u8], base: u64)
+        requires i < src.length
+        terminates by src.length - i
+        reaches none
+    {
+        let di: u64 = base +% i;
+        match di < dst.length { true -> { dst[di] = src[i]; }, false -> {} };
+        copy_sfx(src, i + 1u64, dst, base);
+    }
+}
+
+public machine build_sbi_sidecar_path(
+    base_path: @[u8],
+    out_path: @mutable |cli|::CliPath
+)
+    reaches none
+{
+    build_stem_ext_path(base_path, ".sbi", out_path);
+}
+
+// Load a `.cue` sheet using `media/discs/formats/cue_bin.omg`:
+// - Single-file `.cue`: zero-copy `mmap` of its `.bin`!
+// - Multi-file `.cue`: concatenates all `.bin` tracks into contiguous raw 2352-byte pages
+//   with exact track start LBAs and audio flags.
+public machine load_cue_disc(
+    cue_path: @[u8],
+    out_tracks: @mutable CueTrackList
+) -> MappedDiscFile
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable cue_text: [u8; 65536];
+    let cue_len: u64 = blocks? |cli|::read_prefix_from_path(cue_path, @mutable cue_text[..]);
+    let parsed: |cue_bin|::CueParseResult = |cue_bin|::parse_cue_sheet(@cue_text[0u64..cue_len]);
+    transition parsed {
+        |cue_bin|::CueParseResult::Ok { sheet } -> blocks? load_from_sheet(cue_path, @sheet, out_tracks),
+        _ -> MappedDiscFile::Empty
+    }
+
+    machine load_from_sheet(
+        cue_path: @[u8],
+        sheet: @|cue_bin|::CueSheet,
+        out_tracks: @mutable CueTrackList
+    ) -> MappedDiscFile
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        transition sheet.file_count == 0u64 {
+            true -> MappedDiscFile::Empty,
+            false -> blocks? dispatch_file_count(cue_path, sheet, out_tracks)
+        }
+    }
+
+    machine dispatch_file_count(
+        cue_path: @[u8],
+        sheet: @|cue_bin|::CueSheet,
+        out_tracks: @mutable CueTrackList
+    ) -> MappedDiscFile
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        transition sheet.file_count == 1u64 {
+            true -> blocks? load_single_bin_cue(cue_path, sheet, out_tracks),
+            false -> blocks? load_multi_bin_cue(cue_path, sheet, out_tracks)
+        }
+    }
+
+    machine is_audio_mode(m: |disc_cdrom|::CdTrackMode) -> bool8 reaches none {
+        transition m {
+            |disc_cdrom|::CdTrackMode::Audio2352 -> true,
+            _ -> false
+        }
+    }
+
+    machine load_single_bin_cue(
+        cue_path: @[u8],
+        sheet: @|cue_bin|::CueSheet,
+        out_tracks: @mutable CueTrackList
+    ) -> MappedDiscFile
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let lim: u64 = match sheet.track_count > 32u64 { true -> 32u64, false -> sheet.track_count };
+        copy_single_tracks(sheet, out_tracks, 0u64, lim);
+        out_tracks.count = (lim & 0xFFu64) as u8;
+        let f_len: u64 = match sheet.files[0u64].filename_length <= 128u64 { true -> sheet.files[0u64].filename_length, false -> 128u64 };
+        mutable bin_path: |cli|::CliPath = |cli|::empty_cli_path();
+        join_sibling_path(cue_path, @sheet.files[0u64].filename[0u64..f_len], @mutable bin_path);
+        let mapped0: MappedDiscFile = blocks? map_file_readonly(|cli|::cli_path_view(@bin_path));
+        transition mapped0 {
+            MappedDiscFile::Empty -> blocks? try_stem_fallbacks(cue_path),
+            MappedDiscFile::Mapped { mapped } -> MappedDiscFile::Mapped { mapped: move mapped },
+            MappedDiscFile::Paged { length, storage } -> MappedDiscFile::Paged { length: length, storage: move storage }
+        }
+
+        machine try_stem_fallbacks(cue_path: @[u8]) -> MappedDiscFile
+            blocks?
+            terminates?
+            reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+        {
+            mutable fb_bin: |cli|::CliPath = |cli|::empty_cli_path();
+            build_stem_ext_path(cue_path, ".bin", @mutable fb_bin);
+            let mapped1: MappedDiscFile = blocks? map_file_readonly(|cli|::cli_path_view(@fb_bin));
+            transition mapped1 {
+                MappedDiscFile::Empty -> blocks? try_iso_fallback(cue_path),
+                MappedDiscFile::Mapped { mapped } -> MappedDiscFile::Mapped { mapped: move mapped },
+                MappedDiscFile::Paged { length, storage } -> MappedDiscFile::Paged { length: length, storage: move storage }
+            }
+        }
+
+        machine try_iso_fallback(cue_path: @[u8]) -> MappedDiscFile
+            blocks?
+            terminates?
+            reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+        {
+            mutable fb_iso: |cli|::CliPath = |cli|::empty_cli_path();
+            build_stem_ext_path(cue_path, ".iso", @mutable fb_iso);
+            blocks? map_file_readonly(|cli|::cli_path_view(@fb_iso))
+        }
+    }
+
+    machine copy_single_tracks(sheet: @|cue_bin|::CueSheet, out_tracks: @mutable CueTrackList, i: u64, lim: u64)
+        requires lim <= 32u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> step_t(sheet, out_tracks, i, lim)
+        }
+    }
+
+    machine step_t(sheet: @|cue_bin|::CueSheet, out_tracks: @mutable CueTrackList, i: u64, lim: u64)
+        requires lim <= 32u64 && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        out_tracks.start_lba[i] = sheet.tracks[i].index01_frames;
+        out_tracks.is_audio[i] = is_audio_mode(sheet.tracks[i].mode);
+        copy_single_tracks(sheet, out_tracks, i + 1u64, lim);
+    }
+
+    machine load_multi_bin_cue(
+        cue_path: @[u8],
+        sheet: @|cue_bin|::CueSheet,
+        out_tracks: @mutable CueTrackList
+    ) -> MappedDiscFile
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let fcount: u64 = match sheet.file_count > 32u64 { true -> 32u64, false -> sheet.file_count };
+        let total_bytes: u64 = blocks? sum_file_sizes(cue_path, sheet, 0u64, fcount, 0u64);
+        transition (total_bytes == 0u64) || (total_bytes > 800_000_000u64) {
+            true -> MappedDiscFile::Empty,
+            false -> blocks? alloc_and_concat(cue_path, sheet, fcount, total_bytes, out_tracks)
+        }
+    }
+
+    machine sum_file_sizes(cue_path: @[u8], sheet: @|cue_bin|::CueSheet, i: u64, lim: u64, acc: u64) -> u64
+        blocks?
+        requires lim <= 32u64 && i <= lim
+        terminates by lim - i
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        transition i < lim {
+            false -> acc,
+            true -> blocks? add_one_size(cue_path, sheet, i, lim, acc)
+        }
+    }
+
+    machine add_one_size(cue_path: @[u8], sheet: @|cue_bin|::CueSheet, i: u64, lim: u64, acc: u64) -> u64
+        blocks?
+        requires lim <= 32u64 && i < lim
+        terminates by lim - i
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        let f_len: u64 = match sheet.files[i].filename_length <= 128u64 { true -> sheet.files[i].filename_length, false -> 128u64 };
+        mutable p: |cli|::CliPath = |cli|::empty_cli_path();
+        join_sibling_path(cue_path, @sheet.files[i].filename[0u64..f_len], @mutable p);
+        let sz: |cli|::FileSizeResult = blocks? |cli|::query_file_size(|cli|::cli_path_view(@p));
+        let add: u64 = match sz.valid { true -> sz.size_bytes, false -> 0u64 };
+        blocks? sum_file_sizes(cue_path, sheet, i + 1u64, lim, acc +% add)
+    }
+
+    machine alloc_and_concat(
+        cue_path: @[u8],
+        sheet: @|cue_bin|::CueSheet,
+        fcount: u64,
+        total_bytes: u64,
+        out_tracks: @mutable CueTrackList
+    ) -> MappedDiscFile
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(total_bytes);
+        transition alloc {
+            |pages|::ZeroedAllocation::Failed -> MappedDiscFile::Empty,
+            |pages|::ZeroedAllocation::Ready { storage } -> blocks? fill_concat(cue_path, sheet, fcount, total_bytes, out_tracks, move storage)
+        }
+    }
+
+    machine fill_concat(
+        cue_path: @[u8],
+        sheet: @|cue_bin|::CueSheet,
+        fcount: u64,
+        total_bytes: u64,
+        out_tracks: @mutable CueTrackList,
+        storage: |pages|::PageBuffer<u8>
+    ) -> MappedDiscFile
+        blocks?
+        terminates?
+        reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable buf: |pages|::PageBuffer<u8> = move storage;
+        let dst: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
+        let written: u64 = blocks? concat_loop(cue_path, sheet, 0u64, fcount, dst, 0u64, out_tracks);
+        out_tracks.count = (fcount & 0xFFu64) as u8;
+        let actual: u64 = match written <= total_bytes { true -> written, false -> total_bytes };
+        MappedDiscFile::Paged { length: actual, storage: move buf }
+    }
+
+    machine concat_loop(
+        cue_path: @[u8],
+        sheet: @|cue_bin|::CueSheet,
+        i: u64,
+        lim: u64,
+        dst: @mutable [u8],
+        cursor: u64,
+        out_tracks: @mutable CueTrackList
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        transition (i < lim) && (i < 32u64) && (cursor < dst.length) {
+            false -> cursor,
+            true -> blocks? read_one_bin(cue_path, sheet, i, lim, dst, cursor, out_tracks)
+        }
+    }
+
+    machine read_one_bin(
+        cue_path: @[u8],
+        sheet: @|cue_bin|::CueSheet,
+        i: u64,
+        lim: u64,
+        dst: @mutable [u8],
+        cursor: u64,
+        out_tracks: @mutable CueTrackList
+    ) -> u64
+        blocks?
+        terminates?
+        requires i < 32u64 && cursor < dst.length
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        out_tracks.start_lba[i] = ((cursor / 2352u64) & 0xFFFF_FFFFu64) as u32;
+        out_tracks.is_audio[i] = match i < sheet.track_count { true -> is_audio_mode(sheet.tracks[i].mode), false -> i > 0u64 };
+        let f_len: u64 = match sheet.files[i].filename_length <= 128u64 { true -> sheet.files[i].filename_length, false -> 128u64 };
+        mutable p: |cli|::CliPath = |cli|::empty_cli_path();
+        join_sibling_path(cue_path, @sheet.files[i].filename[0u64..f_len], @mutable p);
+        let dst_end: u64 = dst.length;
+        let n: u64 = blocks? |cli|::read_prefix_from_path(|cli|::cli_path_view(@p), @mutable dst[cursor..dst_end]);
+        blocks? concat_loop(cue_path, sheet, i + 1u64, lim, dst, cursor +% n, out_tracks)
+    }
+}
+
+// Detect PlayStation 1 region (`'A'` SCEA, `'E'` SCEE, `'I'` SCEI) from either raw BIN or CHD v5.
+public machine detect_ps1_region_from_bytes(
+    disc_bytes: @[u8],
+    chd_ptr: @mutable |ps1|::Ps1ChdBuffers
+) -> u8
+    reaches none
+{
+    let is_exe: bool8 = is_psx_exe_magic(disc_bytes);
+    transition is_exe {
+        true -> |sbi|::REGION_NTSC_U,
+        false -> probe_disc(disc_bytes, chd_ptr)
+    }
+
+    machine probe_disc(disc_bytes: @[u8], chd_ptr: @mutable |ps1|::Ps1ChdBuffers) -> u8 reaches none {
+        let is_chd: bool8 = |chd|::is_chd_magic(disc_bytes);
+        transition is_chd {
+            false -> |sbi|::detect_disc_region(disc_bytes),
+            true -> probe_chd(disc_bytes, chd_ptr)
+        }
+    }
+
+    machine probe_chd(disc_bytes: @[u8], chd_ptr: @mutable |ps1|::Ps1ChdBuffers) -> u8 reaches none {
+        let hdr: |chd|::ChdHeader = |chd|::parse_chd_header(disc_bytes);
+        let ok_hdr: bool8 = hdr.valid && (hdr.total_hunks > 0u64) && (hdr.total_hunks <= 49152u64);
+        transition ok_hdr {
+            false -> |sbi|::REGION_NTSC_U,
+            true -> read_chd_s4(disc_bytes, @hdr, chd_ptr)
+        }
+    }
+
+    machine read_chd_s4(disc_bytes: @[u8], hdr: @|chd|::ChdHeader, chd_ptr: @mutable |ps1|::Ps1ChdBuffers) -> u8 reaches none {
+        let dec: u64 = |chd|::decode_chd_v5_map(disc_bytes, hdr, @mutable chd_ptr.map[..]);
+        |chd|::reset_chd_cache(@mutable chd_ptr.cache[0u64]);
+        let tracks: |chd|::ChdTrackTable = |chd|::parse_chd_tracks(disc_bytes, hdr);
+        mutable sec4: [u8; 2352];
+        let got: bool8 = (dec == hdr.total_hunks) && |chd|::chd_read_sector(
+            disc_bytes, hdr, @tracks, @chd_ptr.map[..], @mutable chd_ptr.cache[0u64], 4u32, @mutable sec4[..]
+        );
+        transition got {
+            false -> |sbi|::REGION_NTSC_U,
+            true -> |sbi|::detect_license_sector_region(@sec4[..])
+        }
+    }
+}
+
+// Load PS1 BIOS automatically:
+//   1. Explicit `--bios <path>` when provided
+//   2. Matching regional retail BIOS (PAL / NTSC-J / NTSC-U) next to the disc or in `~/Games`
+//   3. Bundled MIT `consoles/ps1/bios/openbios.bin` fallback
+public machine load_ps1_bios_for_region(
+    input_path: @[u8],
+    region_code: u8,
+    config: @|cli|::CliConfig,
+    bios_dst: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let cap: u64 = match MAX_BIOS_BYTES <= bios_dst.length { true -> MAX_BIOS_BYTES, false -> bios_dst.length };
+    let b0: u64 = match config.has_bios {
+        true -> blocks? |cli|::read_prefix_from_path(|cli|::cli_path_view(@config.bios_path), @mutable bios_dst[0u64..cap]),
+        false -> 0u64
+    };
+    transition b0 >= 65536u64 {
+        true -> b0,
+        false -> blocks? try_regional_then_openbios(input_path, region_code, @mutable bios_dst[0u64..cap])
+    }
+
+    machine try_one(path: @[u8], dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        blocks? |cli|::read_prefix_from_path(path, dst)
+    }
+
+    machine try_sibling(input_path: @[u8], name: @[u8], dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable p: |cli|::CliPath = |cli|::empty_cli_path();
+        join_sibling_path(input_path, name, @mutable p);
+        blocks? try_one(|cli|::cli_path_view(@p), dst)
+    }
+
+    machine try_pal_bios(input_path: @[u8], dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let n0: u64 = blocks? try_sibling(input_path, "SCPH1002.BIN", dst);
+        let n1: u64 = match n0 >= 65536u64 { true -> n0, false -> blocks? try_sibling(input_path, "scph1002.bin", dst) };
+        let n2: u64 = match n1 >= 65536u64 { true -> n1, false -> blocks? try_sibling(input_path, "Sony PlayStation BIOS (E)(v2.0)(1995-05-10)[SCPH-1002].bin", dst) };
+        let n3: u64 = match n2 >= 65536u64 { true -> n2, false -> blocks? try_sibling(input_path, "Sony PlayStation BIOS (E)(v2.2)(1995-12-04)[DTLH-3002].bin", dst) };
+        let n4: u64 = match n3 >= 65536u64 { true -> n3, false -> blocks? try_one("/Users/zcanann/Games/SCPH1002.BIN", dst) };
+        let n5: u64 = match n4 >= 65536u64 { true -> n4, false -> blocks? try_one("/Users/zcanann/Games/Sony PlayStation BIOS (E)(v2.0)(1995-05-10)[SCPH-1002].bin", dst) };
+        let n6: u64 = match n5 >= 65536u64 { true -> n5, false -> blocks? try_one("/Users/zcanann/Games/Sony PlayStation BIOS (E)(v2.2)(1995-12-04)[DTLH-3002].bin", dst) };
+        n6
+    }
+
+    machine try_ntsc_j_bios(input_path: @[u8], dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let n0: u64 = blocks? try_sibling(input_path, "SCPH1000.BIN", dst);
+        let n1: u64 = match n0 >= 65536u64 { true -> n0, false -> blocks? try_sibling(input_path, "scph1000.bin", dst) };
+        let n2: u64 = match n1 >= 65536u64 { true -> n1, false -> blocks? try_one("/Users/zcanann/Games/SCPH1000.BIN", dst) };
+        let n3: u64 = match n2 >= 65536u64 { true -> n2, false -> blocks? try_one("/Users/zcanann/Games/SCPH5500.BIN", dst) };
+        n3
+    }
+
+    machine try_ntsc_u_bios(input_path: @[u8], dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let n0: u64 = blocks? try_sibling(input_path, "SCPH1001.BIN", dst);
+        let n1: u64 = match n0 >= 65536u64 { true -> n0, false -> blocks? try_sibling(input_path, "scph1001.bin", dst) };
+        let n2: u64 = match n1 >= 65536u64 { true -> n1, false -> blocks? try_one("/Users/zcanann/Games/SCPH1001.BIN", dst) };
+        let n3: u64 = match n2 >= 65536u64 { true -> n2, false -> blocks? try_one("/Users/zcanann/Games/SCPH5501.BIN", dst) };
+        n3
+    }
+
+    machine try_regional_then_openbios(input_path: @[u8], region_code: u8, dst: @mutable [u8]) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let reg_n: u64 = match region_code {
+            0x45u8 -> blocks? try_pal_bios(input_path, dst),
+            0x49u8 -> blocks? try_ntsc_j_bios(input_path, dst),
+            _ -> blocks? try_ntsc_u_bios(input_path, dst)
+        };
+        let fallback_retail: u64 = match reg_n >= 65536u64 {
+            true -> reg_n,
+            false -> blocks? try_ntsc_u_bios(input_path, dst)
+        };
+        let open0: u64 = match fallback_retail >= 65536u64 {
+            true -> fallback_retail,
+            false -> blocks? try_one("consoles/ps1/bios/openbios.bin", dst)
+        };
+        let open1: u64 = match open0 >= 65536u64 {
+            true -> open0,
+            false -> blocks? try_one("/Users/zcanann/Documents/Projects/Nostalgia/consoles/ps1/bios/openbios.bin", dst)
+        };
+        open1
+    }
+}
+
+// Print an explicit warning to stderr when a PAL PS1 disc has no sibling `.sbi` file.
+public machine warn_missing_pal_sbi(
+    input_path: @[u8],
+    region_code: u8,
+    sbi_entries: u32
+)
+    reaches |proc_auth|::StandardError
+{
+    match (region_code == |sbi|::REGION_PAL) && (sbi_entries == 0u32) {
+        true -> {
+            |stderr|::ErrorConsole::write("warning: PAL disc ");
+            |stderr|::ErrorConsole::write(input_path);
+            |stderr|::ErrorConsole::write_line(" has no sibling .sbi file (LibCrypt-protected PAL titles require <disc>.sbi)");
+        },
+        false -> {}
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Unified PS1 Media Inspector (`nostalgia inspect <path.cue|chd|bin|exe>`)
+// ---------------------------------------------------------------------------
+
+data IsoSpanLite [copy] {
+    found: bool8;
+    lba: u32;
+    size: u32;
+}
+
+public machine open_ps1_disc_file(
+    path: @[u8],
+    out_tracks: @mutable CueTrackList
+) -> MappedDiscFile
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let is_cue: bool8 = |scanner|::ends_with_icase(path, ".cue");
+    transition is_cue {
+        true -> blocks? load_cue_disc(path, out_tracks),
+        false -> blocks? map_file_readonly(path)
+    }
+}
+
+public machine inspect_ps1_path(
+    path: @[u8],
+    size_bytes: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable cue_tracks: CueTrackList = CueTrackList { count: 0u8, .. };
+    let disc: MappedDiscFile = blocks? open_ps1_disc_file(path, @mutable cue_tracks);
+    let rc: i32 = blocks? alloc_chd_and_inspect(path, size_bytes, @disc, @cue_tracks);
+    blocks? release_mapped_disc(move disc);
+    rc
+
+    machine read_le32(b: @[u8], off: u64) -> u32 reaches none {
+        transition (b.length >= 4u64) && (off <= b.length - 4u64) {
+            false -> 0u32,
+            true -> load4(b, off)
+        }
+
+        machine load4(b: @[u8], o: u64) -> u32 requires b.length >= 4u64 && o <= b.length - 4u64 reaches none {
+            (b[o] as u32)
+                | ((b[o + 1u64] as u32) <<% 8u32)
+                | ((b[o + 2u64] as u32) <<% 16u32)
+                | ((b[o + 3u64] as u32) <<% 24u32)
+        }
+    }
+
+    machine alloc_chd_and_inspect(
+        path: @[u8],
+        size_bytes: u64,
+        disc: @MappedDiscFile,
+        cue_tracks: @CueTrackList
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let chd_alloc: |pages|::ZeroedAllocation<|ps1|::Ps1ChdBuffers> = |pages|::allocate_zeroed::<|ps1|::Ps1ChdBuffers>(1u64);
+        transition chd_alloc {
+            |pages|::ZeroedAllocation::<|ps1|::Ps1ChdBuffers>::Failed -> |cli|::fail_error("failed allocating Ps1ChdBuffers for inspect"),
+            |pages|::ZeroedAllocation::<|ps1|::Ps1ChdBuffers>::Ready { storage } -> blocks? hold_chd(path, size_bytes, disc, cue_tracks, move storage)
+        }
+    }
+
+    machine hold_chd(
+        path: @[u8],
+        size_bytes: u64,
+        disc: @MappedDiscFile,
+        cue_tracks: @CueTrackList,
+        storage: |pages|::PageBuffer<|ps1|::Ps1ChdBuffers>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable buf: |pages|::PageBuffer<|ps1|::Ps1ChdBuffers> = move storage;
+        let sl: @mutable [|ps1|::Ps1ChdBuffers] = |pages|::as_mut_slice::<|ps1|::Ps1ChdBuffers>(@mutable buf);
+        let rc: i32 = match sl.length >= 1u64 {
+            false -> |cli|::fail_error("invalid Ps1ChdBuffers slice"),
+            true -> blocks? unpack_disc(path, size_bytes, disc, cue_tracks, @mutable sl[0u64])
+        };
+        |pages|::release_plain::<|ps1|::Ps1ChdBuffers>(move buf);
+        rc
+    }
+
+    machine unpack_disc(
+        path: @[u8],
+        size_bytes: u64,
+        disc: @MappedDiscFile,
+        cue_tracks: @CueTrackList,
+        chd_ptr: @mutable |ps1|::Ps1ChdBuffers
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        transition disc {
+            MappedDiscFile::Empty -> |cli|::fail_error("failed reading PS1 media image"),
+            MappedDiscFile::Mapped { mapped } -> blocks? inspect_mapped(path, size_bytes, mapped, cue_tracks, chd_ptr),
+            MappedDiscFile::Paged { length, storage } -> blocks? inspect_paged(path, size_bytes, length, storage, cue_tracks, chd_ptr)
+        }
+
+        machine inspect_mapped(
+            path: @[u8],
+            size_bytes: u64,
+            mapped: @|mapping|::MappedReadFile,
+            cue_tracks: @CueTrackList,
+            chd_ptr: @mutable |ps1|::Ps1ChdBuffers
+        ) -> i32
+            blocks?
+            terminates?
+            reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+        {
+            let slice: @[u8] = |mapping|::as_read_slice(mapped);
+            blocks? inspect_bytes(path, size_bytes, slice, cue_tracks, chd_ptr)
+        }
+
+        machine inspect_paged(
+            path: @[u8],
+            size_bytes: u64,
+            length: u64,
+            storage: @|pages|::PageBuffer<u8>,
+            cue_tracks: @CueTrackList,
+            chd_ptr: @mutable |ps1|::Ps1ChdBuffers
+        ) -> i32
+            blocks?
+            terminates?
+            reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+        {
+            let raw: @[u8] = |pages|::as_slice::<u8>(storage);
+            let lim: u64 = match length <= raw.length { true -> length, false -> raw.length };
+            blocks? inspect_bytes(path, size_bytes, @raw[0u64..lim], cue_tracks, chd_ptr)
+        }
+    }
+
+    machine inspect_bytes(
+        path: @[u8],
+        size_bytes: u64,
+        bytes: @[u8],
+        cue_tracks: @CueTrackList,
+        chd_ptr: @mutable |ps1|::Ps1ChdBuffers
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let is_exe: bool8 = is_psx_exe_magic(bytes);
+        transition is_exe {
+            true -> print_psx_exe(bytes),
+            false -> blocks? inspect_optical_disc(path, size_bytes, bytes, cue_tracks, chd_ptr)
+        }
+    }
+
+    machine print_psx_exe(bytes: @[u8]) -> i32
+        reaches |proc_auth|::StandardOutput
+    {
+        let init_pc: u32 = read_le32(bytes, 0x10u64);
+        let init_gp: u32 = read_le32(bytes, 0x14u64);
+        let load_addr: u32 = read_le32(bytes, 0x18u64);
+        let payload_sz: u32 = read_le32(bytes, 0x1Cu64);
+        let sp_base: u32 = read_le32(bytes, 0x30u64);
+        let sp_off: u32 = read_le32(bytes, 0x34u64);
+        let init_sp: u32 = match sp_base != 0u32 { true -> sp_base +% sp_off, false -> 0x801F_FFF0u32 };
+        |console|::Console::write_line("PS1 Media    : PS-X EXE Executable");
+        |console|::Console::write("Entry PC     : ");
+        |cli|::write_hex_u32(init_pc);
+        |console|::Console::write(" | GP=");
+        |cli|::write_hex_u32(init_gp);
+        |console|::Console::write(" | SP=");
+        |cli|::write_hex_u32(init_sp);
+        |console|::Console::write_line("");
+        |console|::Console::write("Load Addr    : ");
+        |cli|::write_hex_u32(load_addr);
+        |console|::Console::write(" | Payload=");
+        |cli|::write_dec_u64(payload_sz as u64);
+        |console|::Console::write_line(" B");
+        0i32
+    }
+
+    machine trim_spaces_len(b: @[u8], lim: u64) -> u64
+        requires lim <= b.length && lim <= 32u64
+        terminates by lim
+        reaches none
+    {
+        transition lim == 0u64 {
+            true -> 0u64,
+            false -> chk_sp(b, lim - 1u64)
+        }
+
+        machine chk_sp(b: @[u8], idx: u64) -> u64
+            requires idx < b.length && idx < 32u64
+            terminates by idx + 1u64
+            reaches none
+        {
+            let c: u8 = b[idx];
+            transition (c == 32u8) || (c == 0u8) {
+                true -> trim_spaces_len(b, idx),
+                false -> idx + 1u64
+            }
+        }
+    }
+
+    machine count_cue_audio(tracks: @CueTrackList, i: u64, lim: u64, acc: u64) -> u64
+        requires lim <= 32u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> acc,
+            true -> step_ca(tracks, i, lim, acc)
+        }
+
+        machine step_ca(tracks: @CueTrackList, i: u64, lim: u64, acc: u64) -> u64
+            requires lim <= 32u64 && i < lim
+            terminates by lim - i
+            reaches none
+        {
+            count_cue_audio(tracks, i + 1u64, lim, acc +% match tracks.is_audio[i] { true -> 1u64, false -> 0u64 })
+        }
+    }
+
+    machine count_chd_audio(tracks: @|chd|::ChdTrackTable, i: u64, lim: u64, acc: u64) -> u64
+        requires lim <= 32u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> acc,
+            true -> step_cha(tracks, i, lim, acc)
+        }
+
+        machine step_cha(tracks: @|chd|::ChdTrackTable, i: u64, lim: u64, acc: u64) -> u64
+            requires lim <= 32u64 && i < lim
+            terminates by lim - i
+            reaches none
+        {
+            count_chd_audio(tracks, i + 1u64, lim, acc +% match tracks.tracks[i].is_audio { true -> 1u64, false -> 0u64 })
+        }
+    }
+
+    machine to_upper_u8(b: u8) -> u8 reaches none {
+        transition (b >= 97u8) && (b <= 122u8) { true -> b -% 32u8, false -> b }
+    }
+
+    machine matches_system_cnf(sec: @[u8], id_off: u64, id_len: u64) -> bool8 reaches none {
+        let tgt: @[u8] = "SYSTEM.CNF";
+        let eff_len: u64 = strip_semi(sec, id_off, id_len, 0u64);
+        transition eff_len == tgt.length {
+            false -> false,
+            true -> cmp_i(sec, id_off, tgt, 0u64)
+        }
+
+        machine strip_semi(s: @[u8], base: u64, len: u64, i: u64) -> u64
+            requires i <= len
+            ensures result <= len
+            terminates by len - i
+            reaches none
+        {
+            transition i < len { false -> len, true -> chk(s, base, len, i) }
+        }
+
+        machine chk(s: @[u8], base: u64, len: u64, i: u64) -> u64
+            requires i < len
+            ensures result <= len
+            terminates by len - i
+            reaches none
+        {
+            let pos: u64 = base +% i;
+            let c: u8 = match pos < s.length { true -> rd_b(s, pos), false -> 0u8 };
+            transition c == 59u8 { true -> i, false -> strip_semi(s, base, len, i + 1u64) }
+        }
+
+        machine rd_b(s: @[u8], i: u64) -> u8 requires i < s.length reaches none { s[i] }
+
+        machine cmp_i(s: @[u8], base: u64, tgt: @[u8], i: u64) -> bool8
+            requires i <= tgt.length
+            terminates by tgt.length - i
+            reaches none
+        {
+            transition i < tgt.length { false -> true, true -> cmp_one(s, base, tgt, i) }
+        }
+
+        machine cmp_one(s: @[u8], base: u64, tgt: @[u8], i: u64) -> bool8
+            requires i < tgt.length
+            terminates by tgt.length - i
+            reaches none
+        {
+            let pos: u64 = base +% i;
+            let c: u8 = match pos < s.length { true -> rd_b(s, pos), false -> 0u8 };
+            let eq: bool8 = to_upper_u8(c) == tgt[i];
+            transition eq { false -> false, true -> cmp_i(s, base, tgt, i + 1u64) }
+        }
+    }
+
+    machine search_dir_sector_cnf(sec: @[u8], off: u64, budget: u64) -> IsoSpanLite
+        terminates by budget
+        reaches none
+    {
+        transition (budget == 0u64) || (off >= 2048u64) || (off >= sec.length) {
+            true -> IsoSpanLite { found: false, lba: 0u32, size: 0u32 },
+            false -> step_rec(sec, off, budget)
+        }
+
+        machine step_rec(sec: @[u8], off: u64, budget: u64) -> IsoSpanLite
+            requires budget > 0u64 && off < 2048u64 && off < sec.length
+            terminates by budget
+            reaches none
+        {
+            let rlen: u64 = sec[off] as u64;
+            transition (rlen < 34u64) || (rlen > (2048u64 - off)) || (rlen > (sec.length - off)) {
+                true -> IsoSpanLite { found: false, lba: 0u32, size: 0u32 },
+                false -> check_rec(sec, off, rlen, budget - 1u64)
+            }
+        }
+
+        machine check_rec(sec: @[u8], off: u64, rlen: u64, next_budget: u64) -> IsoSpanLite
+            requires rlen >= 34u64 && off < 2048u64 && off < sec.length && rlen <= (sec.length - off)
+            terminates by next_budget
+            reaches none
+        {
+            let id_len: u64 = sec[off + 32u64] as u64;
+            let matched: bool8 = (id_len > 0u64) && ((33u64 +% id_len) <= rlen) && matches_system_cnf(sec, off + 33u64, id_len);
+            let hit_lba: u32 = read_le32(sec, off + 2u64);
+            let hit_sz: u32 = read_le32(sec, off + 10u64);
+            transition matched {
+                true -> IsoSpanLite { found: true, lba: hit_lba, size: hit_sz },
+                false -> search_dir_sector_cnf(sec, off + rlen, next_budget)
+            }
+        }
+    }
+
+    machine read_user_sector_2048(
+        disc: @[u8],
+        is_chd: bool8,
+        hdr: @|chd|::ChdHeader,
+        tracks: @|chd|::ChdTrackTable,
+        chd_ptr: @mutable |ps1|::Ps1ChdBuffers,
+        lba: u32,
+        out_buf: @mutable [u8; 2352]
+    ) -> u16
+        reaches none
+    {
+        transition is_chd {
+            false -> |sector|::copy_sector_payload(disc, lba, false, out_buf),
+            true -> read_chd_user(disc, hdr, tracks, chd_ptr, lba, out_buf)
+        }
+
+        machine read_chd_user(
+            disc: @[u8],
+            hdr: @|chd|::ChdHeader,
+            tracks: @|chd|::ChdTrackTable,
+            chd_ptr: @mutable |ps1|::Ps1ChdBuffers,
+            lba: u32,
+            out_buf: @mutable [u8; 2352]
+        ) -> u16
+            reaches none
+        {
+            mutable raw_sec: [u8; 2352];
+            let ok: bool8 = |chd|::chd_read_sector(disc, hdr, tracks, @chd_ptr.map[..], @mutable chd_ptr.cache[0u64], lba, @mutable raw_sec[..]);
+            transition ok {
+                false -> 0u16,
+                true -> |sector|::copy_sector_payload(@raw_sec[..], 0u32, false, out_buf)
+            }
+        }
+    }
+
+    machine find_system_cnf(
+        disc: @[u8],
+        is_chd: bool8,
+        hdr: @|chd|::ChdHeader,
+        tracks: @|chd|::ChdTrackTable,
+        chd_ptr: @mutable |ps1|::Ps1ChdBuffers,
+        dir_lba: u32,
+        sec_rem: u64,
+        sec_buf: @mutable [u8; 2352]
+    ) -> IsoSpanLite
+        terminates by sec_rem
+        reaches none
+    {
+        transition sec_rem == 0u64 {
+            true -> IsoSpanLite { found: false, lba: 0u32, size: 0u32 },
+            false -> check_sec(disc, is_chd, hdr, tracks, chd_ptr, dir_lba, sec_rem, sec_buf)
+        }
+
+        machine check_sec(
+            disc: @[u8],
+            is_chd: bool8,
+            hdr: @|chd|::ChdHeader,
+            tracks: @|chd|::ChdTrackTable,
+            chd_ptr: @mutable |ps1|::Ps1ChdBuffers,
+            dir_lba: u32,
+            sec_rem: u64,
+            sec_buf: @mutable [u8; 2352]
+        ) -> IsoSpanLite
+            requires sec_rem > 0u64
+            terminates by sec_rem
+            reaches none
+        {
+            let got: u16 = read_user_sector_2048(disc, is_chd, hdr, tracks, chd_ptr, dir_lba, sec_buf);
+            let res: IsoSpanLite = match got >= 2048u16 {
+                true -> search_dir_sector_cnf(@sec_buf[0u64..2048u64], 0u64, 64u64),
+                false -> IsoSpanLite { found: false, lba: 0u32, size: 0u32 }
+            };
+            transition res.found {
+                true -> res,
+                false -> find_system_cnf(disc, is_chd, hdr, tracks, chd_ptr, dir_lba +% 1u32, sec_rem - 1u64, sec_buf)
+            }
+        }
+    }
+
+    machine inspect_optical_disc(
+        path: @[u8],
+        size_bytes: u64,
+        disc_bytes: @[u8],
+        cue_tracks: @CueTrackList,
+        chd_ptr: @mutable |ps1|::Ps1ChdBuffers
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let _ignored_sz: u64 = size_bytes;
+        let maybe_chd: bool8 = |chd|::is_chd_magic(disc_bytes);
+        let hdr: |chd|::ChdHeader = match maybe_chd {
+            true -> |chd|::parse_chd_header(disc_bytes),
+            false -> |chd|::ChdHeader { valid: false, .. }
+        };
+        let dec_hunks: u64 = match maybe_chd && hdr.valid && (hdr.total_hunks > 0u64) && (hdr.total_hunks <= 49152u64) {
+            true -> |chd|::decode_chd_v5_map(disc_bytes, @hdr, @mutable chd_ptr.map[..]),
+            false -> 0u64
+        };
+        let is_chd: bool8 = maybe_chd && hdr.valid && (hdr.total_hunks > 0u64) && (dec_hunks == hdr.total_hunks);
+        match is_chd {
+            true -> |chd|::reset_chd_cache(@mutable chd_ptr.cache[0u64]),
+            false -> {}
+        };
+        let chd_tracks: |chd|::ChdTrackTable = match is_chd {
+            true -> |chd|::parse_chd_tracks(disc_bytes, @hdr),
+            false -> |chd|::ChdTrackTable { track_count: 0u64, total_disc_frames: 0u32, .. }
+        };
+        mutable sec_buf: [u8; 2352];
+        let region_code: u8 = match is_chd {
+            false -> |sbi|::detect_disc_region(disc_bytes),
+            true -> {
+                let got4: bool8 = |chd|::chd_read_sector(disc_bytes, @hdr, @chd_tracks, @chd_ptr.map[..], @mutable chd_ptr.cache[0u64], 4u32, @mutable sec_buf[..]);
+                match got4 {
+                    true -> |sbi|::detect_license_sector_region(@sec_buf[..]),
+                    false -> |sbi|::REGION_NTSC_U
+                }
+            }
+        };
+
+        let total_sectors: u64 = match is_chd {
+            true -> chd_tracks.total_disc_frames as u64,
+            false -> disc_bytes.length / 2352u64
+        };
+        let track_count: u64 = match is_chd {
+            true -> match chd_tracks.track_count <= 32u64 { true -> chd_tracks.track_count, false -> 32u64 },
+            false -> match cue_tracks.count > 0u8 {
+                true -> match (cue_tracks.count as u64) <= 32u64 { true -> cue_tracks.count as u64, false -> 32u64 },
+                false -> 1u64
+            }
+        };
+        let audio_tracks: u64 = match is_chd {
+            true -> count_chd_audio(@chd_tracks, 0u64, track_count, 0u64),
+            false -> match cue_tracks.count > 0u8 {
+                true -> count_cue_audio(cue_tracks, 0u64, track_count, 0u64),
+                false -> 0u64
+            }
+        };
+        let data_tracks: u64 = track_count -| audio_tracks;
+
+        // Read Sector 16 PVD (2048-byte Mode 2 Form 1 user payload) transparently from BIN or CHD!
+        let pvd_got: u16 = read_user_sector_2048(disc_bytes, is_chd, @hdr, @chd_tracks, chd_ptr, 16u32, @mutable sec_buf);
+        let pvd_ok: bool8 = (pvd_got >= 2048u16)
+            && (sec_buf[0u64] == 1u8) && (sec_buf[1u64] == 67u8) && (sec_buf[2u64] == 68u8)
+            && (sec_buf[3u64] == 48u8) && (sec_buf[4u64] == 48u8) && (sec_buf[5u64] == 49u8);
+        let root_lba: u32 = match pvd_ok { true -> read_le32(@sec_buf[0u64..2048u64], 158u64), false -> 0u32 };
+        let root_size: u32 = match pvd_ok { true -> read_le32(@sec_buf[0u64..2048u64], 166u64), false -> 0u32 };
+        mutable vol_id: [u8; 32];
+        let vol_len: u64 = match pvd_ok {
+            true -> {
+                copy_32(@sec_buf[40u64..72u64], @mutable vol_id, 0u64);
+                trim_spaces_len(@vol_id[..], 32u64)
+            },
+            false -> 0u64
+        };
+
+        // Locate & parse `SYSTEM.CNF` for PS1 boot executable / disc serial (`SLUS_xxx.xx;1`).
+        mutable boot_path: |ps1_iso|::IsoPathBuf = |ps1_iso|::IsoPathBuf { length: 0u64, .. };
+        match pvd_ok && (root_lba > 0u32) {
+            true -> {
+                let dir_secs_raw: u64 = ((root_size as u64) +| 2047u64) / 2048u64;
+                let dir_secs: u64 = match dir_secs_raw > 16u64 { true -> 16u64, false -> match dir_secs_raw == 0u64 { true -> 1u64, false -> dir_secs_raw } };
+                let cnf_res: IsoSpanLite = find_system_cnf(disc_bytes, is_chd, @hdr, @chd_tracks, chd_ptr, root_lba, dir_secs, @mutable sec_buf);
+                match cnf_res.found {
+                    true -> {
+                        let got_cnf: u16 = read_user_sector_2048(disc_bytes, is_chd, @hdr, @chd_tracks, chd_ptr, cnf_res.lba, @mutable sec_buf);
+                        let cnf_lim: u64 = match (got_cnf as u64) <= 2048u64 { true -> got_cnf as u64, false -> 2048u64 };
+                        boot_path = |ps1_iso|::parse_system_cnf_boot_path(@sec_buf[0u64..cnf_lim]);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+
+        // Check sibling `.sbi` LibCrypt Q-subchannel sidecar.
+        mutable sbi_path: |cli|::CliPath = |cli|::empty_cli_path();
+        build_sbi_sidecar_path(path, @mutable sbi_path);
+        mutable sbi_buf: [u8; 8192];
+        let sbi_len: u64 = blocks? |cli|::read_prefix_from_path(|cli|::cli_path_view(@sbi_path), @mutable sbi_buf[..]);
+        let sbi_tbl: |sbi|::SbiTable = match sbi_len >= 18u64 {
+            true -> |sbi|::parse_sbi_bytes(@sbi_buf[0u64..sbi_len]),
+            false -> |sbi|::create_sbi_table()
+        };
+
+        |console|::Console::write("PS1 Disc     : ");
+        match is_chd {
+            true -> |console|::Console::write_line("MAME CHD v5 (streaming)"),
+            false -> |console|::Console::write_line("Raw Mode 2/2352 BIN/CUE")
+        };
+        |console|::Console::write("License Reg  : ");
+        match region_code {
+            0x45u8 -> |console|::Console::write_line("PAL (SCEE - Europe, 50 Hz)"),
+            0x49u8 -> |console|::Console::write_line("NTSC-J (SCEI - Japan, 60 Hz)"),
+            _ -> |console|::Console::write_line("NTSC-U (SCEA - North America, 60 Hz)")
+        };
+        |console|::Console::write("Volume ID    : ");
+        let safe_vol: u64 = match vol_len <= 32u64 { true -> vol_len, false -> 32u64 };
+        match safe_vol > 0u64 {
+            true -> |cli|::write_printable_slice(@vol_id[0u64..safe_vol]),
+            false -> |console|::Console::write("<none>")
+        };
+        |console|::Console::write_line("");
+        |console|::Console::write("Boot Serial  : ");
+        let blen: u64 = match boot_path.length <= 128u64 { true -> boot_path.length, false -> 128u64 };
+        match blen > 0u64 {
+            true -> |cli|::write_printable_slice(@boot_path.bytes[0u64..blen]),
+            false -> |console|::Console::write("<SYSTEM.CNF not found>")
+        };
+        |console|::Console::write_line("");
+        |console|::Console::write("Track Layout : ");
+        |cli|::write_dec_u64(track_count);
+        |console|::Console::write(" track(s) (");
+        |cli|::write_dec_u64(data_tracks);
+        |console|::Console::write(" data, ");
+        |cli|::write_dec_u64(audio_tracks);
+        |console|::Console::write(" audio) | Sectors=");
+        |cli|::write_dec_u64(total_sectors);
+        |console|::Console::write_line("");
+        |console|::Console::write("LibCrypt SBI : ");
+        match {
+            sbi_tbl.count > 0u32 -> {
+                |cli|::write_dec_u64(sbi_tbl.count as u64);
+                |console|::Console::write(" Q-subchannel entries (");
+                |console|::Console::write(|cli|::cli_path_view(@sbi_path));
+                |console|::Console::write_line(")");
+            },
+            region_code == |sbi|::REGION_PAL ->
+                |console|::Console::write_line("MISSING (Warning: PAL LibCrypt-protected titles require a sibling .sbi file)"),
+            _ -> |console|::Console::write_line("none (not required for NTSC)")
+        };
+        0i32
+    }
+
+    machine copy_32(src: @[u8], dst: @mutable [u8; 32], i: u64)
+        requires src.length == 32u64 && i <= 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        transition i < 32u64 {
+            false -> {},
+            true -> cp1(src, dst, i)
+        }
+
+        machine cp1(src: @[u8], dst: @mutable [u8; 32], i: u64)
+            requires src.length == 32u64 && i < 32u64
+            terminates by 32u64 - i
+            reaches none
+        {
+            dst[i] = src[i];
+            copy_32(src, dst, i + 1u64);
+        }
+    }
+}

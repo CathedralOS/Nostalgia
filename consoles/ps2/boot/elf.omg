@@ -1,7 +1,7 @@
 // PS2 executable loading. Inspect every program header before touching EE RAM.
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
-use core/address.omg;
+use core/memory/address.omg;
 
 public const RAM_BYTES: u64 = |address|::RAM_BYTES;
 const MAX_HEADERS: u64 = 128u64;
@@ -30,10 +30,12 @@ data Segment [copy] {
     mem_size: u64;
     executable: bool8;
     direct_data: bool8;
+    dma_copy: bool8;
+    entry_bytes: bool8;
 }
 
 data Plan {
-    fresh_scratch: bool8;
+    console_boot: bool8;
     reserved: u64;
     loads: [Segment; 128];
     count: u64;
@@ -94,9 +96,19 @@ machine covers_zero_tail(
         && previous.file_start +| previous.file_size <= next.file_start && previous.ram_start +| previous.file_size == next.ram_start && previous.ram_start +| previous.mem_size <= next.ram_start +| next.mem_size
 }
 
+// LOADFILE sends initialized data to p_vaddr in file-offset order.
+// Require independent sources and leave the initial instruction unambiguous.
+machine overlay(
+    old: Segment,
+    next: Segment
+) -> bool8
+    reaches none {
+    old.dma_copy && next.dma_copy && !(old.entry_bytes && next.entry_bytes) && (old.file_start +| old.file_size <= next.file_start || next.file_start +| next.file_size <= old.file_start)
+}
+
 // A linker can reserve the same BSS base twice at different sizes.
 // Keep one zero-fill operation, but check the whole proposed span against
-// every other load before growing it. No initialized bytes may overlap.
+// every other load before growing it.
 machine insert_segment(
     plan: @mutable Plan,
     index: u64,
@@ -133,7 +145,7 @@ machine insert_segment(
                     insert_segment(plan, index - 1u64, slot, next)
                 },
                 old.ram_start == next.ram_start && old.file_size == 0u64 && next.file_size == 0u64 -> insert_segment(plan, index - 1u64, index - 1u64, next),
-                old.ram_start < next.ram_start +| next.mem_size && next.ram_start < old.ram_start +| old.mem_size -> false,
+                old.ram_start < next.ram_start +| next.mem_size && next.ram_start < old.ram_start +| old.mem_size && !overlay(old, next) -> false,
                 _ -> insert_segment(plan, index - 1u64, slot, next)
             }
         }
@@ -146,11 +158,12 @@ machine valid_alignment(
     file_start: u64,
     address: u64,
     alignment: u64,
-    mem_size: u64
+    mem_size: u64,
+    dma_copy: bool8
 ) -> bool8
     reaches none {
     let mask: u64 = alignment -| 1u64;
-    (alignment & mask) == 0u64 && (mem_size == 0u64 || (file_start & mask) == (address & mask))
+    (alignment & mask) == 0u64 && (mem_size == 0u64 || dma_copy || (file_start & mask) == (address & mask))
 }
 
 machine scan(
@@ -179,26 +192,33 @@ machine scan(
             let address: u64 = |bytes|::load_u32_le(file, offset + 8u64) as u64;
             let alignment: u64 = |bytes|::load_u32_le(file, offset + 28u64) as u64;
             let flags: u32 = |bytes|::load_u32_le(file, offset + 24u64);
+            let start: u64 = |bytes|::load_u32_le(file, offset + 4u64) as u64;
+            let size: u64 = |bytes|::load_u32_le(file, offset + 16u64) as u64;
+            let memory: u64 = |bytes|::load_u32_le(file, offset + 20u64) as u64;
+            let dest: u64 = |address|::ram_offset(address);
+            let pc: u64 = |address|::ram_offset(entry as u64);
             let segment: Segment = Segment {
-                file_start: |bytes|::load_u32_le(file, offset + 4u64) as u64,
-                ram_start: |address|::ram_offset(address),
-                file_size: |bytes|::load_u32_le(file, offset + 16u64) as u64,
-                mem_size: |bytes|::load_u32_le(file, offset + 20u64) as u64,
+                file_start: start,
+                ram_start: dest,
+                file_size: size,
+                mem_size: memory,
                 executable: (flags & 1u32) != 0u32,
+                dma_copy: plan.console_boot && address < RAM_BYTES && size != 0u64 && (flags == 6u32 || flags == 7u32) && ((start | address) & 15u64) == 0u64,
+                entry_bytes: dest < pc +| 4u64 && pc < dest +| memory,
                 direct_data: flags == 6u32 && address < RAM_BYTES
             };
             let end: u64 = segment.ram_start +| segment.mem_size;
-            let pc: u64 = |address|::ram_offset(entry as u64);
             let contains: bool8 = segment.executable && pc >= segment.ram_start && pc +| 4u64 <= segment.ram_start +| segment.file_size;
             let invalid: bool8 = segment.file_size > segment.mem_size || segment.file_start +| segment.file_size > file.length || !valid_alignment(
                 segment.file_start,
                 address,
                 alignment,
-                segment.mem_size
+                segment.mem_size,
+                segment.dma_copy
             );
             // Fresh console state provides the entire zero-filled scratchpad.
             // Count its reservations without adding writes to the RAM plan.
-            let scratch_bss: bool8 = plan.fresh_scratch && flags == 6u32 && segment.file_size == 0u64 && segment.mem_size != 0u64 && address >= |address|::SCRATCH_BASE
+            let scratch_bss: bool8 = plan.console_boot && flags == 6u32 && segment.file_size == 0u64 && segment.mem_size != 0u64 && address >= |address|::SCRATCH_BASE
                 && address +| segment.mem_size <= |address|::SCRATCH_END;
             match scratch_bss && !invalid {
                 true -> {
@@ -244,6 +264,45 @@ public machine zero_bss(
     }
 }
 
+// Clear reservations before transferring any file bytes. An overlay
+// may occupy a previous segment's zero-fill tail, in either header order.
+machine prepare(
+    ram: @mutable [u8],
+    plan: @mutable Plan,
+    index: u64
+)
+    terminates by MAX_HEADERS -| index
+    reaches none {
+    transition index < plan.count && index < MAX_HEADERS {
+        false -> {},
+        true -> {
+            let s: Segment = plan.loads[index];
+            zero_bss(ram, s.ram_start +| s.file_size, s.ram_start +| s.mem_size);
+            order(plan, index, s);
+            prepare(ram, plan, index + 1u64)
+        }
+    }
+}
+
+machine order(
+    plan: @mutable Plan,
+    index: u64,
+    s: Segment
+)
+    requires index < MAX_HEADERS
+    terminates by index
+    reaches none {
+    transition {
+        index > 0u64 && plan.loads[index - 1u64].file_start > s.file_start -> {
+            plan.loads[index] = plan.loads[index - 1u64];
+            order(plan, index - 1u64, s)
+        },
+        _ -> {
+            plan.loads[index] = s;
+        }
+    }
+}
+
 machine apply_plan(
     file: @[u8],
     ram: @mutable [u8],
@@ -257,7 +316,6 @@ machine apply_plan(
         true -> {
             let s: Segment = plan.loads[index];
             _ = |slice|::copy_bytes_range(file, ram, s.file_start, s.ram_start, s.file_size);
-            zero_bss(ram, s.ram_start +| s.file_size, s.ram_start +| s.mem_size);
             apply_plan(file, ram, plan, index + 1u64)
         }
     }
@@ -303,15 +361,18 @@ machine load(
     file: @[u8],
     ram: @mutable [u8],
     reserved: u64,
-    fresh_scratch: bool8
+    console_boot: bool8
 ) -> ElfImage
     reaches none {
     mutable plan: Plan;
     plan.reserved = reserved;
-    plan.fresh_scratch = fresh_scratch;
+    plan.console_boot = console_boot;
     let image: ElfImage = inspect(file, ram.length, @mutable plan);
     match image.status == ElfStatus::Ready {
-        true -> apply_plan(file, ram, @plan, 0u64),
+        true -> {
+            prepare(ram, @mutable plan, 0u64);
+            apply_plan(file, ram, @plan, 0u64)
+        },
         false -> {}
     };
     image

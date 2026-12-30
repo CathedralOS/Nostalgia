@@ -273,6 +273,8 @@ public machine write_pi(
     }
 
     // PI_WR_LEN: Cartridge (ROM 0x1000_0000+ or SRAM 0x0800_0000+) -> RDRAM.
+    // Models authentic N64 128-byte FIFO + 2 KiB RDRAM page-boundary block splitting,
+    // first-block misalignment byte drops, odd-length rules, and 8-byte RDRAM address rounding.
     machine do_pi_wr_dma(
         io: @mutable |registers|::RcpIoState,
         code_pages: @mutable |code_generation|::CodePageTracker<2048>,
@@ -284,13 +286,8 @@ public machine write_pi(
         reaches none
     {
         let raw_len: u64 = ((value & 0x00FF_FFFFu32) as u64) + 1u64;
-        // Real N64 PI rounds odd DMA lengths up to an even byte count (when length > 1).
-        let length: u64 = match (raw_len & 1u64) != 0u64 {
-            true -> raw_len + 1u64,
-            false -> raw_len
-        };
-        let dram_start: u64 = (io.pi_dram_addr & 0x007F_FFFEu32) as u64;
-        let cart_addr: u32 = io.pi_cart_addr;
+        let dram_start: u64 = (io.pi_dram_addr & 0x00FF_FFFEu32) as u64;
+        let cart_addr: u32 = io.pi_cart_addr & 0xFFFF_FFFEu32;
         let is_rom: bool8 = cart_addr >= 0x1000_0000u32;
         let cart_off: u64 = match is_rom {
             true -> (cart_addr -% 0x1000_0000u32) as u64,
@@ -303,19 +300,154 @@ public machine write_pi(
         };
         let is_flash_status_dma: bool8 = !is_rom && io.flash_enabled && ((io.flash_mode == 1u8) || (io.flash_mode == 4u8));
         let is_flash_array_dma: bool8 = !is_rom && io.flash_enabled && (io.flash_mode == 0u8);
-        match {
-            is_flash_status_dma -> copy_flash_status_to_rdram(code_pages, rdram, io.flash_status, dram_start, 0u64, length),
-            is_flash_array_dma -> copy_cart_to_rdram(code_pages, rdram, rom, sram, false, io.cart_disconnected, dram_start, (cart_off <<% 1u64) & 0x1_FFFFu64, 0u64, length),
-            _ -> copy_cart_to_rdram(code_pages, rdram, rom, sram, is_rom, io.cart_disconnected, dram_start, cart_off, 0u64, length)
+
+        // Compute block-0 hardware boundary: min(128 - (dram & 7), 2048 - (dram & 0x7FF)).
+        let misalign: u64 = dram_start & 7u64;
+        let blk_cap: u64 = 128u64 - misalign;
+        let page_dist: u64 = 2048u64 - (dram_start & 0x7FFu64);
+        let first_block: u64 = match page_dist < blk_cap { true -> page_dist, false -> blk_cap };
+        let round_thresh: u64 = match first_block >= 2u64 { true -> first_block - 2u64, false -> 0u64 };
+        let round_odd: bool8 = (raw_len >= round_thresh) || (page_dist < 8u64 && raw_len >= page_dist);
+        let rom_len: u64 = match round_odd && ((raw_len & 1u64) != 0u64) {
+            true -> raw_len + 1u64,
+            false -> raw_len
         };
-        io.pi_wr_len = value & 0x00FF_FFFFu32;
-        io.pi_dram_addr = ((dram_start +% length) & 0x00FF_FFFEu64) as u32;
-        io.pi_cart_addr = ((cart_addr as u64 +% length) & 0xFFFF_FFFEu64) as u32;
+        let cart_inc: u64 = (rom_len + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64;
+
+        let final_dram: u64 = match {
+            is_flash_status_dma -> {
+                copy_flash_status_to_rdram(code_pages, rdram, io.flash_status, dram_start, 0u64, rom_len);
+                (dram_start +% rom_len +% 7u64) & 0x00FF_FFF8u64
+            },
+            is_flash_array_dma -> {
+                copy_cart_to_rdram(io, code_pages, rdram, rom, sram, false, io.cart_disconnected, dram_start, (cart_off <<% 1u64) & 0x1_FFFFu64, 0u64, rom_len);
+                (dram_start +% rom_len +% 7u64) & 0x00FF_FFF8u64
+            },
+            misalign == 0u64 -> {
+                copy_cart_to_rdram(io, code_pages, rdram, rom, sram, is_rom, io.cart_disconnected, dram_start, cart_off, 0u64, rom_len);
+                (dram_start +% rom_len +% 7u64) & 0x00FF_FFF8u64
+            },
+            _ -> copy_cart_misaligned_blocks(io, code_pages, rdram, rom, sram, is_rom, io.cart_disconnected, dram_start, cart_off, rom_len, misalign, first_block)
+        };
+
+        io.pi_rd_len = 0x7Fu32;
+        io.pi_wr_len = 0x7Fu32;
+        io.pi_dram_addr = (final_dram & 0x00FF_FFF8u64) as u32;
+        io.pi_cart_addr = ((cart_addr as u64 +% cart_inc) & 0xFFFF_FFFEu64) as u32;
         io.pi_dma_count = io.pi_dma_count +% 1u64;
-        let dma_cycles: u64 = compute_pi_dma_cpu_cycles(@$io, length);
+        let dma_cycles: u64 = compute_pi_dma_cpu_cycles(@$io, rom_len);
         io.pi_dma_pending = true;
         io.pi_dma_complete_cycle = io.current_cycle +% dma_cycles;
         io.pi_status = io.pi_status | 0x01u32;
+
+        // Authentic N64 PI misaligned Cart -> RDRAM transfer (dram & 7 != 0):
+        // Block 0 drops its trailing `misalign` bytes; if `first_block <= misalign` (very end of
+        // a 2 KiB RDRAM page), the entire first block is dropped and a second hole of `misalign`
+        // bytes opens at offset `first_block + 128 - misalign`.
+        machine copy_cart_misaligned_blocks(
+            io: @mutable |registers|::RcpIoState,
+            code_pages: @mutable |code_generation|::CodePageTracker<2048>,
+            rdram: @mutable [u8],
+            rom: @[u8],
+            sram: @mutable [u8],
+            is_rom: bool8,
+            cart_disc: bool8,
+            dram_start: u64,
+            cart_off: u64,
+            rom_len: u64,
+            misalign: u64,
+            first_block: u64
+        ) -> u64
+            reaches none
+        {
+            let short_block: bool8 = rom_len < first_block;
+            let actual_size_base: u64 = match short_block {
+                true -> match rom_len > misalign { true -> rom_len - misalign, false -> 0u64 },
+                false -> rom_len
+            };
+            let tiny_first_page: bool8 = first_block < 8u64;
+            let second_hole: u64 = first_block +% 128u64 -% misalign;
+            let total_span: u64 = match tiny_first_page && (actual_size_base > second_hole) {
+                true -> actual_size_base +% misalign,
+                false -> actual_size_base
+            };
+            let first_hole: u64 = match first_block > misalign { true -> first_block - misalign, false -> 0u64 };
+            copy_mis_loop(io, code_pages, rdram, rom, sram, is_rom, cart_disc, dram_start, cart_off, misalign, first_block, first_hole, tiny_first_page, second_hole, 0u64, total_span);
+            (dram_start +% total_span +% 7u64) & 0x00FF_FFF8u64
+        }
+
+        machine copy_mis_loop(
+            io: @mutable |registers|::RcpIoState,
+            code_pages: @mutable |code_generation|::CodePageTracker<2048>,
+            rdram: @mutable [u8],
+            rom: @[u8],
+            sram: @mutable [u8],
+            is_rom: bool8,
+            cart_disc: bool8,
+            dram_start: u64,
+            cart_off: u64,
+            misalign: u64,
+            first_block: u64,
+            first_hole: u64,
+            tiny_first_page: bool8,
+            second_hole: u64,
+            x: u64,
+            limit: u64
+        )
+            requires x <= limit
+            terminates by limit - x
+            reaches none
+        {
+            transition x < limit {
+                false -> {},
+                true -> step_mis(io, code_pages, rdram, rom, sram, is_rom, cart_disc, dram_start, cart_off, misalign, first_block, first_hole, tiny_first_page, second_hole, x, limit)
+            }
+        }
+
+        machine step_mis(
+            io: @mutable |registers|::RcpIoState,
+            code_pages: @mutable |code_generation|::CodePageTracker<2048>,
+            rdram: @mutable [u8],
+            rom: @[u8],
+            sram: @mutable [u8],
+            is_rom: bool8,
+            cart_disc: bool8,
+            dram_start: u64,
+            cart_off: u64,
+            misalign: u64,
+            first_block: u64,
+            first_hole: u64,
+            tiny_first_page: bool8,
+            second_hole: u64,
+            x: u64,
+            limit: u64
+        )
+            requires x < limit
+            terminates by limit - x
+            reaches none
+        {
+            let in_hole1: bool8 = (x >= first_hole) && (x < first_block);
+            let in_hole2: bool8 = tiny_first_page && (x >= second_hole) && (x < (second_hole +% misalign));
+            match in_hole1 || in_hole2 {
+                true -> {},
+                false -> {
+                    let src_idx: u64 = match tiny_first_page && (x >= second_hole) {
+                        true -> x -% misalign,
+                        false -> x
+                    };
+                    let b: u8 = match cart_disc {
+                        true -> 0u8,
+                        false -> match is_rom {
+                            true -> read_slice_or_zero(rom, cart_off +% src_idx),
+                            false -> read_mut_slice_or_zero(sram, cart_off +% src_idx)
+                        }
+                    };
+                    io.pi_buf[x & 127u64] = b;
+                    write_rdram_and_track(code_pages, rdram, dram_start +% x, b);
+                }
+            };
+            copy_mis_loop(io, code_pages, rdram, rom, sram, is_rom, cart_disc, dram_start, cart_off, misalign, first_block, first_hole, tiny_first_page, second_hole, x + 1u64, limit);
+        }
     }
 
     machine copy_flash_status_to_rdram(
@@ -355,6 +487,7 @@ public machine write_pi(
     }
 
     machine copy_cart_to_rdram(
+        io: @mutable |registers|::RcpIoState,
         code_pages: @mutable |code_generation|::CodePageTracker<2048>,
         rdram: @mutable [u8],
         rom: @[u8],
@@ -372,11 +505,12 @@ public machine write_pi(
     {
         transition idx < length {
             false -> {},
-            true -> copy_one_byte(code_pages, rdram, rom, sram, is_rom, cart_disc, dram_start, cart_off, idx, length)
+            true -> copy_one_byte(io, code_pages, rdram, rom, sram, is_rom, cart_disc, dram_start, cart_off, idx, length)
         }
     }
 
     machine copy_one_byte(
+        io: @mutable |registers|::RcpIoState,
         code_pages: @mutable |code_generation|::CodePageTracker<2048>,
         rdram: @mutable [u8],
         rom: @[u8],
@@ -402,8 +536,9 @@ public machine write_pi(
                     false -> read_mut_slice_or_zero(sram, src_pos)
                 }
         };
+        io.pi_buf[idx & 127u64] = byte_val;
         write_rdram_and_track(code_pages, rdram, dst_pos, byte_val);
-        copy_cart_to_rdram(code_pages, rdram, rom, sram, is_rom, cart_disc, dram_start, cart_off, idx + 1u64, length);
+        copy_cart_to_rdram(io, code_pages, rdram, rom, sram, is_rom, cart_disc, dram_start, cart_off, idx + 1u64, length);
     }
 
     machine read_mut_slice_or_zero(
@@ -493,6 +628,9 @@ public machine write_pi(
     }
 
     // PI_RD_LEN: RDRAM -> Cartridge SRAM/FlashRAM.
+    // Authentic N64 128-byte internal PI FIFO + 2 KiB RDRAM row boundary splitting:
+    // misaligned blocks read `min(blk_len, align8(blk_len) - (dram & 7))` bytes from RDRAM
+    // into `io.pi_buf[0..valid]` leaving trailing FIFO bytes intact, then flush `blk_len` bytes to cart.
     machine do_pi_rd_dma(
         io: @mutable |registers|::RcpIoState,
         rdram: @mutable [u8],
@@ -501,19 +639,134 @@ public machine write_pi(
     )
         reaches none
     {
-        let length: u64 = ((value & 0x00FF_FFFFu32) as u64) + 1u64;
-        let dram_start: u64 = (io.pi_dram_addr & 0x007F_FFFEu32) as u64;
-        let sram_start: u64 = (io.pi_cart_addr & 0x0007_FFFFu32) as u64;
-        match io.flash_enabled && (io.flash_mode == 3u8) {
-            true -> copy_rdram_to_flash_buf(io, rdram, dram_start, 0u64, match length <= 128u64 { true -> length, false -> 128u64 }),
-            false -> copy_rdram_to_sram(rdram, sram, dram_start, sram_start, 0u64, length)
+        let raw_len: u64 = ((value & 0x00FF_FFFFu32) as u64) + 1u64;
+        let even_len: u64 = (raw_len + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64;
+        let dram_start: u64 = (io.pi_dram_addr & 0x00FF_FFFEu32) as u64;
+        let cart_addr: u32 = io.pi_cart_addr & 0xFFFF_FFFEu32;
+        let sram_start: u64 = (cart_addr & 0x0007_FFFFu32) as u64;
+        let final_dram: u64 = match io.flash_enabled && (io.flash_mode == 3u8) {
+            true -> {
+                copy_rdram_to_flash_buf(io, rdram, dram_start, 0u64, match even_len <= 128u64 { true -> even_len, false -> 128u64 });
+                ((dram_start & 0x00FF_FFF8u64) +% even_len +% 7u64) & 0x00FF_FFF8u64
+            },
+            false -> copy_rdram_to_sram_blocks(io, rdram, sram, dram_start, sram_start, even_len)
         };
-        io.pi_rd_len = value & 0x00FF_FFFFu32;
+        io.pi_rd_len = 0x7Fu32;
+        io.pi_wr_len = 0x7Fu32;
+        io.pi_dram_addr = (final_dram & 0x00FF_FFF8u64) as u32;
+        io.pi_cart_addr = ((cart_addr as u64 +% even_len) & 0xFFFF_FFFEu64) as u32;
         io.pi_dma_count = io.pi_dma_count +% 1u64;
-        let dma_cycles: u64 = compute_pi_dma_cpu_cycles(@$io, length);
+        let dma_cycles: u64 = compute_pi_dma_cpu_cycles(@$io, even_len);
         io.pi_dma_pending = true;
         io.pi_dma_complete_cycle = io.current_cycle +% dma_cycles;
         io.pi_status = io.pi_status | 0x01u32;
+    }
+
+    machine copy_rdram_to_sram_blocks(
+        io: @mutable |registers|::RcpIoState,
+        rdram: @mutable [u8],
+        sram: @mutable [u8],
+        dram: u64,
+        sram_off: u64,
+        rem: u64
+    ) -> u64
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u64 {
+            true -> dram,
+            false -> step_rd_block(io, rdram, sram, dram, sram_off, rem)
+        }
+
+        machine step_rd_block(
+            io: @mutable |registers|::RcpIoState,
+            rdram: @mutable [u8],
+            sram: @mutable [u8],
+            dram: u64,
+            sram_off: u64,
+            rem: u64
+        ) -> u64
+            requires rem > 0u64
+            terminates by rem
+            reaches none
+        {
+            let mis: u64 = dram & 7u64;
+            let cap128: u64 = 128u64 - mis;
+            let page_dist: u64 = 2048u64 - (dram & 0x7FFu64);
+            let blk_cap: u64 = match page_dist < cap128 { true -> page_dist, false -> cap128 };
+            let blk_len: u64 = match rem < blk_cap { true -> rem, false -> blk_cap };
+            let qword_bytes: u64 = (blk_len +% 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64;
+            let valid_lim: u64 = match qword_bytes > mis { true -> qword_bytes - mis, false -> 0u64 };
+            let valid: u64 = match blk_len < valid_lim { true -> blk_len, false -> valid_lim };
+            let safe_blk: u64 = match blk_len > 128u64 { true -> 128u64, false -> blk_len };
+            let safe_valid: u64 = match valid > 128u64 { true -> 128u64, false -> valid };
+            load_rd_fifo(io, rdram, dram, 0u64, safe_valid);
+            flush_rd_fifo(io, sram, sram_off, 0u64, safe_blk);
+            let next_dram: u64 = (dram & 0x00FF_FFF8u64) +% qword_bytes;
+            copy_rdram_to_sram_blocks(io, rdram, sram, next_dram, sram_off +% blk_len, rem - blk_len)
+        }
+
+        machine load_rd_fifo(
+            io: @mutable |registers|::RcpIoState,
+            rdram: @mutable [u8],
+            dram: u64,
+            i: u64,
+            limit: u64
+        )
+            requires i <= limit && limit <= 128u64
+            terminates by limit - i
+            reaches none
+        {
+            transition i < limit {
+                false -> {},
+                true -> load_one(io, rdram, dram, i, limit)
+            }
+            machine load_one(
+                io: @mutable |registers|::RcpIoState,
+                rdram: @mutable [u8],
+                dram: u64,
+                i: u64,
+                limit: u64
+            )
+                requires i < limit && limit <= 128u64
+                terminates by limit - i
+                reaches none
+            {
+                io.pi_buf[i] = read_mut_slice_or_zero(rdram, dram +% i);
+                load_rd_fifo(io, rdram, dram, i + 1u64, limit);
+            }
+        }
+
+        machine flush_rd_fifo(
+            io: @mutable |registers|::RcpIoState,
+            sram: @mutable [u8],
+            sram_off: u64,
+            i: u64,
+            limit: u64
+        )
+            requires i <= limit && limit <= 128u64
+            terminates by limit - i
+            reaches none
+        {
+            transition i < limit {
+                false -> {},
+                true -> flush_one(io, sram, sram_off, i, limit)
+            }
+            machine flush_one(
+                io: @mutable |registers|::RcpIoState,
+                sram: @mutable [u8],
+                sram_off: u64,
+                i: u64,
+                limit: u64
+            )
+                requires i < limit && limit <= 128u64
+                terminates by limit - i
+                reaches none
+            {
+                write_sram_safe(sram, sram_off +% i, io.pi_buf[i]);
+                flush_rd_fifo(io, sram, sram_off, i + 1u64, limit);
+            }
+        }
     }
 
     machine copy_rdram_to_flash_buf(

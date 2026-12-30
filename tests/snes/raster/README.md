@@ -20,6 +20,10 @@ shasum -a 256 build/after.bin
 
 The renderer at `dbbad3a` produced 27,244,544 bytes with SHA-256 `84dec84a7f2ba3d93941e2d736c82ed6b9067c59d81e2473a0872da6540a35a7`. This tests output stability across implementations. The generated states can include register combinations that never occur in a game. For accuracy changes, investigate the differences against independent evidence.
 
+The [OBJ interlace update](../../../consoles/snes/core/video/raster/README.md#interlaced-objects) keeps the field count at zero in this generator. At `f88ef78` the stream still matched the reference above. After implementing SETINI bit 1, the same number of bytes produced SHA-256 `eb7cd5a3efcb8a71e1a05c00fb72b040281aa63e3c08ac2c2074fe99e4c3dc88`. For a control, insert `s.ppu.regs[51] = s.ppu.regs[51] & 253u8;` immediately after `registers(@mutable s.ppu, seed, 64u64);` in a temporary copy of [the generator](scanlines/main.omg). Clearing only the OBJ interlace bit reproduced the original 27,244,544-byte stream with SHA-256 `84dec84a7f2ba3d93941e2d736c82ed6b9067c59d81e2473a0872da6540a35a7`.
+
+The [row tests](../../../consoles/snes/core/video/raster/tests.omg) exercise both field parities with known tile data.
+
 ## Controller tapes
 
 | Tape | Target |
