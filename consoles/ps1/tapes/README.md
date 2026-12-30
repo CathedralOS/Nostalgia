@@ -27,3 +27,7 @@ Unified Nostalgia `NTAS0002` binary physical-event & controller input movies (`r
 | `wipeout3_se_cdda_race.ntas` | *WipEout 3: Special Edition* (PAL, 14 tracks) | 512x240 live 3D racing + Redbook CD-DA multi-track streaming |
 | `mgs_codec_and_swap.ntas` | *Metal Gear Solid* (PAL, Disc 1) | Circle-confirm menu navigation -> 140.85 Codec (`GP1(06h)` 320x240 crop) |
 | `sotn_castle_xa.ntas` | *Castlevania: Symphony of the Night* (PAL) | 2D blending + continuous XA-ADPCM audio inside Dracula's Castle |
+| `nostalgiabios_universal_boot.ntas` | Clean-room *NostalgiaBIOS 3.0* shell | Universal region-adaptive boot, Memory Card / CD-DA shell navigation & lid open/close cycle |
+| `gt2_arcade_3d_race.ntas` | *Gran Turismo 2* (NTSC-U, Disc 1) | 480i Arcade Mode 3D race entry + GTE + SPU pitch-modulation input sequence |
+| `vagrant_story_3d_gouraud.ntas` | *Vagrant Story* (NTSC-U) | Deep 3D Gouraud shading & dithering New Game + movement sequence |
+| `parappa_xa_rhythm.ntas` | *PaRappa the Rapper* (NTSC-U) | XA-ADPCM + VSync rhythm stage entry & timed button sequence |

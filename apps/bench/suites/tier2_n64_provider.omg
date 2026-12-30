@@ -1,0 +1,567 @@
+// Zero-`Unsafe` `Provider<Vr4300Tier2Pack>` / `CompositionMode::Independent` Component
+// Emitter, Verifier, & Before-vs-After Benchmark Suite (`apps/bench/suites/tier2_n64_provider.omg`).
+//
+// Proves end-to-end on real retail N64 ROMs (e.g. Super Mario 64):
+//   1. Tier-1 reference execution (records exact FNV-1a state+framebuffer hash `H_ref` + FPS).
+//   2. Fused direct-chained `.dylib` Tier-2 pack (cached via `host/tier2/pack_cache.omg`):
+//      verifies `H_dylib == H_ref` and `t2_inst > 0`.
+//   3. Zero-`Unsafe` `Provider<Vr4300Tier2Pack>` Component Package:
+//      - Emits `<pack_dir>_provider/{runtime.omg, pack.omg, build.omg}` exporting
+//        `GeneratedVr4300Pack satisfies Vr4300Tier2Pack` and verifies via `omega --emit-psi`.
+//      - Emits `<pack_dir>_runner/{main.omg, build.omg}` linking `<pack_dir>_provider` via
+//        `Build::select_provider::<Vr4300Tier2Pack, GeneratedVr4300Pack>(..., CompositionMode::Independent)`
+//        with ZERO `dlopen`, ZERO `NativeImageLoad`, ZERO `ForeignCodeExecution`!
+//      - Runs the compiled Independent Component binary natively, proving `H_prov == H_ref`
+//        and `t2_inst > 0`, and prints the exact Tier-1 vs Fused `.dylib` vs Provider Component table.
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/native_execution_authority.omg as native_images;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/memory/unsafe.omg as native_trust;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/console_process/console_process.omg as proc;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {silicon_core}/fault.omg;
+use {silicon_execution}/source_writer.omg as writer;
+use {silicon_mips}/tiers/vr4300_tier2_chain.omg as t2_chain;
+use {silicon_mips}/tiers/vr4300_tier2_preamble.omg as t2_pre;
+use {nostalgia_n64_core}/console.omg as n64;
+use {nostalgia_n64_core}/tier2_host.omg as n64_t2;
+use {nostalgia_host_tier2}/compiler.omg as compiler;
+use {nostalgia_host_tier2}/vr4300_loader.omg as t2_loader;
+use suites/single_core.omg as sc;
+use suites/tier2_gamecube.omg as t2_opts;
+
+const N64_MAX_ROM_BYTES: u64 = 67_108_864u64;
+const N64_RDRAM_BYTES: u64 = 8_388_608u64;
+const N64_HIDDEN_BYTES: u64 = 1_048_576u64;
+const N64_SRAM_BYTES: u64 = 131_072u64;
+const N64_BENCH_FRAMES: u64 = 180u64;
+
+public BenchN64Tier2Dispatch satisfies |n64_t2|::Vr4300Tier2Dispatch<|t2_loader|::LoadedVr4300HostCtx> {
+    machine exec_pack(
+        host_ctx: @mutable |t2_loader|::LoadedVr4300HostCtx,
+        gpr: @mutable [u64; 32],
+        fpr: @mutable [u64; 32],
+        ctrl: @mutable [u64; 48],
+        l1_tags: @mutable [u32; 512],
+        l1_words: @mutable [u32; 2048],
+        rdram: @mutable [u8]
+    ) -> u64
+        reaches none
+    {
+        |t2_loader|::invoke_loaded_vr4300_pack(host_ctx, gpr, fpr, ctrl, l1_tags, l1_words, rdram)
+    }
+}
+
+machine run_child_process(
+    exe_path: @[u8],
+    args: @[@[u8]],
+    omega_library_root: @[u8],
+    inherit_stdout: bool8
+) -> bool8
+    blocks?
+    reaches |launch_auth|::ProgramLaunch
+{
+    mutable env_entry_buf: [u8; 1024];
+    let p0: u64 = |writer|::append_bytes(@mutable env_entry_buf[..], 0u64, @"OMEGA_LIBRARY_ROOT=" [..]);
+    let p1: u64 = |writer|::append_bytes(@mutable env_entry_buf[..], p0, omega_library_root);
+    let env_with_root: [@[u8]; 1] = [@env_entry_buf[0u64..p1]];
+    let env_empty: [@[u8]; 0] = [];
+    let stdio_cfg: |proc|::StdioConfig = |proc|::StdioConfig {
+        stdin: |proc|::StreamMode::Null,
+        stdout: match inherit_stdout { true -> |proc|::StreamMode::Inherit, false -> |proc|::StreamMode::Null },
+        stderr: match inherit_stdout { true -> |proc|::StreamMode::Inherit, false -> |proc|::StreamMode::Null }
+    };
+    let spawn_outcome: |proc|::SpawnOutcome = match omega_library_root.length > 0u64 {
+        true -> blocks? |proc|::ConsoleProcessService::spawn(exe_path, args, @"" [..], @env_with_root[..], stdio_cfg),
+        false -> blocks? |proc|::ConsoleProcessService::spawn(exe_path, args, @"" [..], @env_empty[..], stdio_cfg)
+    };
+    transition spawn_outcome {
+        |proc|::SpawnOutcome::Error { .. } -> false,
+        |proc|::SpawnOutcome::Ok { child } -> blocks? wait_child(move child)
+    }
+
+    machine wait_child(child: |proc|::SpawnedChild) -> bool8 blocks? reaches none {
+        let |proc|::SpawnedChild { process, stdin, stdout, stderr } = move child;
+        _ = |proc|::ConsoleProcessService::close_writer(move stdin);
+        _ = |proc|::ConsoleProcessService::close_reader(move stdout);
+        _ = |proc|::ConsoleProcessService::close_reader(move stderr);
+        let wait_res: |proc|::WaitOutcome = blocks? |proc|::ConsoleProcessService::wait(move process);
+        let ok: bool8 = match wait_res {
+            |proc|::WaitOutcome::Ok { status } -> match status {
+                |proc|::ExitStatus::Exited { code } -> code == 0u32,
+                _ -> false
+            },
+            |proc|::WaitOutcome::Error { .. } -> false
+        };
+        ok
+    }
+}
+
+machine read_rom_file(path: @[u8], dst: @mutable [u8]) -> u64
+    blocks?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let ok_p: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
+    transition ok_p {
+        false -> 0u64,
+        true -> blocks? do_read(path, dst)
+    }
+
+    machine do_read(p: @[u8], dst: @mutable [u8]) -> u64
+        requires |byte_obs|::no_nul(p)
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let cp: @[u8] in |fs_paths|::Path = p as + |fs_paths|::Path;
+        let res: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(cp, dst, dst.length);
+        let n: u64 = match res {
+            |fs|::IoResult::Ok { count } -> match count <= dst.length { true -> count, false -> 0u64 },
+            _ -> 0u64
+        };
+        n
+    }
+}
+
+machine zero_bytes(buf: @mutable [u8], i: u64)
+    requires i <= buf.length
+    terminates by buf.length - i
+    reaches none
+{
+    transition i < buf.length { false -> {}, true -> z1(buf, i) }
+    machine z1(b: @mutable [u8], idx: u64) requires idx < b.length terminates by b.length - idx reaches none {
+        b[idx] = 0u8;
+        zero_bytes(b, idx + 1u64);
+    }
+}
+
+machine compute_n64_hash(c: @|n64|::N64Console, rdram: @[u8]) -> u64 reaches none {
+    mutable h: u64 = 0xCBF2_9CE4_8422_2325u64;
+    h = (h ^ |n64|::console_cpu_pc(c)) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ |n64|::console_cpu_total_cycles(c)) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ c.io.vi_completed_frames) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ (c.io.vi_origin as u64)) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ c.rdp.triangles_drawn) *% 0x0000_0100_0000_01B3u64;
+    h = (h ^ c.rsp.instructions_executed) *% 0x0000_0100_0000_01B3u64;
+    let base: u64 = (c.io.vi_origin & 0x003F_FFFCu32) as u64;
+    sample_fb(rdram, base, 0u64, h)
+
+    machine sample_fb(rdram: @[u8], base: u64, k: u64, acc: u64) -> u64 requires k <= 256u64 terminates by 256u64 - k reaches none {
+        transition k < 256u64 { false -> acc, true -> s1(rdram, base, k, acc) }
+    }
+    machine s1(rdram: @[u8], base: u64, k: u64, acc: u64) -> u64 requires k < 256u64 terminates by 256u64 - k reaches none {
+        let off: u64 = (base +% (k *% 512u64)) & 0x003F_FFFFu64;
+        let b: u64 = match off < rdram.length { true -> rdram[off] as u64, false -> 0u64 };
+        sample_fb(rdram, base, k + 1u64, (acc ^ b) *% 0x0000_0100_0000_01B3u64)
+    }
+}
+
+machine emit_n64_runner_build_source(
+    provider_dir: @[u8],
+    nostalgia_root: @[u8],
+    silicon_root: @[u8],
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches none
+{
+    let c0: u64 = |writer|::append_bytes(
+        buf,
+        0u64,
+        @"// Auto-generated Zero-ForeignCodeExecution N64 VR4300 Tier 2 Provider Runner Manifest.\nuse {omega}/build/dependency.omg;\nuse {omega}/language/core/authority/filesystem_authority.omg as fs_auth;\nuse {omega}/language/core/authority/process_authority.omg as proc_auth;\nuse {omega}/language/core/process/process_exit.omg as exit;\nuse {system}/time/time_host.omg as clock;\nuse {system}/virtual_memory/virtual_memory.omg as vm;\nuse {silicon_mips}/tiers/vr4300_tier2_contract.omg as t2_contract;\nuse {nostalgia_vr4300_tier2_provider_pack}/pack.omg as pack;\nuse main.omg as app;\n\nmachine build(builder: @mutable BuildPlan) {\n    builder.product = BuildProduct::Application { name: \"n64_provider_bench\" };\n    let sys_allowed: [BoundaryServiceReference; 10] = [\n        Build::service::<|proc_auth|::StandardOutput>(builder),\n        Build::service::<|proc_auth|::StandardError>(builder),\n        Build::service::<|exit|::ProcessExit>(builder),\n        Build::service::<|vm|::OsPageMemory>(builder),\n        Build::service::<|clock|::TimeHost>(builder),\n        Build::service::<|fs_auth|::FilesystemContentRead>(builder),\n        Build::service::<|fs_auth|::FilesystemContentWrite>(builder),\n        Build::service::<|fs_auth|::FilesystemMetadataQuery>(builder),\n        Build::service::<|fs_auth|::FilesystemMetadataMutation>(builder),\n        Build::service::<|fs_auth|::FilesystemNamespaceMutation>(builder)\n    ];\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: \"system\" }), @sys_allowed[..]);\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"" [..]
+    );
+    let c1: u64 = |writer|::append_bytes(buf, c0, silicon_root);
+    let c2: u64 = |writer|::append_bytes(buf, c1, @"/core\" }));\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"" [..]);
+    let c3: u64 = |writer|::append_bytes(buf, c2, silicon_root);
+    let c4: u64 = |writer|::append_bytes(buf, c3, @"/execution\" }));\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"" [..]);
+    let c5: u64 = |writer|::append_bytes(buf, c4, silicon_root);
+    let c6: u64 = |writer|::append_bytes(buf, c5, @"/processors/mips\" }));\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"" [..]);
+    let c7: u64 = |writer|::append_bytes(buf, c6, nostalgia_root);
+    let c8: u64 = |writer|::append_bytes(buf, c7, @"/consoles/n64/core\" }));\n    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"" [..]);
+    let c9: u64 = |writer|::append_bytes(buf, c8, provider_dir);
+    |writer|::append_bytes(
+        buf,
+        c9,
+        @"\" }));\n    Build::select_provider::<|t2_contract|::Vr4300Tier2Pack, |pack|::GeneratedVr4300Pack>(builder, macos_arm64, CompositionMode::Independent);\n    Build::select_provider::<|t2_contract|::Vr4300Tier2Pack, |pack|::GeneratedVr4300Pack>(builder, macos_x86_64, CompositionMode::Independent);\n    Build::select_provider::<|t2_contract|::Vr4300Tier2Pack, |pack|::GeneratedVr4300Pack>(builder, linux_arm64, CompositionMode::Independent);\n    Build::select_provider::<|t2_contract|::Vr4300Tier2Pack, |pack|::GeneratedVr4300Pack>(builder, linux_x86_64, CompositionMode::Independent);\n    Build::select_provider::<|t2_contract|::Vr4300Tier2Pack, |pack|::GeneratedVr4300Pack>(builder, windows_arm64, CompositionMode::Independent);\n    Build::select_provider::<|t2_contract|::Vr4300Tier2Pack, |pack|::GeneratedVr4300Pack>(builder, windows_x86_64, CompositionMode::Independent);\n    Build::bind(builder, macos_arm64::ProgramEntry, |app|::main);\n    Build::bind(builder, macos_x86_64::ProgramEntry, |app|::main);\n    Build::bind(builder, linux_arm64::ProgramEntry, |app|::main);\n    Build::bind(builder, linux_x86_64::ProgramEntry, |app|::main);\n    Build::bind(builder, windows_arm64::ProgramEntry, |app|::main);\n    Build::bind(builder, windows_x86_64::ProgramEntry, |app|::main);\n}\n" [..]
+    )
+}
+
+machine emit_n64_runner_main_source(
+    rom_path: @[u8],
+    slot_pcs: @[u64],
+    slot_hashes: @[u64],
+    slot_lens: @[u32],
+    slot_count: u64,
+    exp_hash: u64,
+    t1_us: u64,
+    dylib_us: u64,
+    buf: @mutable [u8]
+) -> u64
+    requires slot_count <= 128u64 && slot_count <= slot_pcs.length && slot_count <= slot_hashes.length && slot_count <= slot_lens.length
+    ensures result <= buf.length
+    reaches none
+{
+    let c0: u64 = |writer|::append_bytes(
+        buf,
+        0u64,
+        @"// Auto-generated Zero-Unsafe `Provider<Vr4300Tier2Pack>` Independent Component Runner.\nuse {omega}/language/core/authority/filesystem_authority.omg as fs_auth;\nuse {omega}/language/core/authority/process_authority.omg as proc_auth;\nuse {omega}/language/core/collections/byte_observation.omg as byte_obs;\nuse {omega}/language/core/process/process_exit.omg as exit;\nuse {system}/console/console.omg;\nuse {system}/filesystem/filesystem.omg as fs;\nuse {system}/filesystem/filesystem_host.omg as fs_paths;\nuse {system}/time/time.omg;\nuse {system}/time/time_host.omg as clock;\nuse {system}/virtual_memory/pages.omg;\nuse {system}/virtual_memory/virtual_memory.omg as vm;\nuse {silicon_core}/fault.omg;\nuse {nostalgia_n64_core}/console.omg as n64;\n\nconst EXP_HASH: u64 = " [..]
+    );
+    let c1: u64 = |writer|::append_dec_u64(buf, c0, exp_hash);
+    let c2: u64 = |writer|::append_bytes(buf, c1, @"u64;\nconst T1_US: u64 = " [..]);
+    let c3: u64 = |writer|::append_dec_u64(buf, c2, t1_us);
+    let c4: u64 = |writer|::append_bytes(buf, c3, @"u64;\nconst DYLIB_US: u64 = " [..]);
+    let c5: u64 = |writer|::append_dec_u64(buf, c4, dylib_us);
+    let c6: u64 = |writer|::append_bytes(buf, c5, @"u64;\nconst FRAMES: u64 = " [..]);
+    let c7: u64 = |writer|::append_dec_u64(buf, c6, N64_BENCH_FRAMES);
+    let c8: u64 = |writer|::append_bytes(buf, c7, @"u64;\nconst SLOT_COUNT: u64 = " [..]);
+    let c9: u64 = |writer|::append_dec_u64(buf, c8, slot_count);
+    let c10: u64 = |writer|::append_bytes(
+        buf,
+        c9,
+        @"u64;\n\nmachine register_pack(c: @mutable |n64|::N64Console, rdram: @[u8]) reaches none {\n    mutable pcs: [u64; 128];\n    mutable hashes: [u64; 128];\n    mutable lens: [u32; 128];\n" [..]
+    );
+    let c11: u64 = emit_slot_inits(buf, c10, slot_pcs, slot_hashes, slot_lens, 0u64, slot_count);
+    let c12: u64 = |writer|::append_bytes(
+        buf,
+        c11,
+        @"    |n64|::register_n64_tier2_pack(c, rdram, @pcs[..], @hashes[..], @lens[..], SLOT_COUNT);\n}\n\nmachine write_u64(v: u64) reaches |proc_auth|::StandardOutput {\n    mutable d: [u8; 32];\n    let n: u64 = fmt(v, @mutable d, 0u64);\n    pr(@d, n);\n    machine fmt(x: u64, b: @mutable [u8; 32], i: u64) -> u64 requires i <= 32u64 ensures result <= 32u64 terminates by 32u64 - i reaches none {\n        transition (x == 0u64) && (i > 0u64) { true -> i, false -> s1(x, b, i) }\n    }\n    machine s1(x: u64, b: @mutable [u8; 32], i: u64) -> u64 requires i <= 32u64 ensures result <= 32u64 terminates by 32u64 - i reaches none {\n        transition i < 32u64 { false -> i, true -> s2(x, b, i) }\n    }\n    machine s2(x: u64, b: @mutable [u8; 32], i: u64) -> u64 requires i < 32u64 ensures result <= 32u64 terminates by 32u64 - i reaches none {\n        b[i] = ((x % 10u64) as u8) +% 48u8;\n        fmt(x / 10u64, b, i + 1u64)\n    }\n    machine pr(b: @[u8; 32], n: u64) requires n <= 32u64 reaches |proc_auth|::StandardOutput {\n        mutable rev: [u8; 32];\n        cp(b, @mutable rev, 0u64, n);\n        |console|::Console::write(@rev[0u64..n]);\n    }\n    machine cp(src: @[u8; 32], dst: @mutable [u8; 32], i: u64, n: u64) requires i <= n && n <= 32u64 terminates by n - i reaches none {\n        transition i < n { false -> {}, true -> c1(src, dst, i, n) }\n    }\n    machine c1(src: @[u8; 32], dst: @mutable [u8; 32], i: u64, n: u64) requires i < n && n <= 32u64 terminates by n - i reaches none {\n        dst[i] = src[(n - 1u64) - i]; cp(src, dst, i + 1u64, n);\n    }\n}\nmachine write_x100(v: u64) reaches |proc_auth|::StandardOutput {\n    write_u64(v / 100u64); |console|::Console::write(\".\");\n    let f: u64 = v % 100u64; match f < 10u64 { true -> |console|::Console::write(\"0\"), false -> {} }; write_u64(f);\n}\nmachine compute_hash(c: @|n64|::N64Console, rdram: @[u8]) -> u64 reaches none {\n    mutable h: u64 = 0xCBF2_9CE4_8422_2325u64;\n    h = (h ^ |n64|::console_cpu_pc(c)) *% 0x0000_0100_0000_01B3u64;\n    h = (h ^ |n64|::console_cpu_total_cycles(c)) *% 0x0000_0100_0000_01B3u64;\n    h = (h ^ c.io.vi_completed_frames) *% 0x0000_0100_0000_01B3u64;\n    h = (h ^ (c.io.vi_origin as u64)) *% 0x0000_0100_0000_01B3u64;\n    h = (h ^ c.rdp.triangles_drawn) *% 0x0000_0100_0000_01B3u64;\n    h = (h ^ c.rsp.instructions_executed) *% 0x0000_0100_0000_01B3u64;\n    let base: u64 = (c.io.vi_origin & 0x003F_FFFCu32) as u64;\n    sf(rdram, base, 0u64, h)\n    machine sf(rdram: @[u8], base: u64, k: u64, acc: u64) -> u64 requires k <= 256u64 terminates by 256u64 - k reaches none { transition k < 256u64 { false -> acc, true -> s1(rdram, base, k, acc) } }\n    machine s1(rdram: @[u8], base: u64, k: u64, acc: u64) -> u64 requires k < 256u64 terminates by 256u64 - k reaches none {\n        let off: u64 = (base +% (k *% 512u64)) & 0x003F_FFFFu64;\n        let b: u64 = match off < rdram.length { true -> rdram[off] as u64, false -> 0u64 };\n        sf(rdram, base, k + 1u64, (acc ^ b) *% 0x0000_0100_0000_01B3u64)\n    }\n}\nmachine run_frames(c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8], f: u64) requires f <= FRAMES terminates by FRAMES - f reaches none {\n    transition f < FRAMES { false -> {}, true -> r1(c, rdram, hid, rom, sram, f) }\n    machine r1(c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8], f: u64) requires f < FRAMES terminates by FRAMES - f reaches none {\n        _ = |n64|::run_n64_until_frame_tier2_provider(c, rdram, hid, rom, sram, 2_500_000u64);\n        run_frames(c, rdram, hid, rom, sram, f + 1u64);\n    }\n}\n\npublic machine main()\n    blocks? terminates?\n    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |exit|::ProcessExit + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation\n{\n    let a_rom: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(67_108_864u64);\n    let a_ram: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(8_388_608u64);\n    let a_hid: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(1_048_576u64);\n    let a_srm: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(131_072u64);\n    let ok: bool8 = match move a_rom {\n        |pages|::ZeroedAllocation::Ready { storage as s_rom } -> match move a_ram {\n            |pages|::ZeroedAllocation::Ready { storage as s_ram } -> match move a_hid {\n                |pages|::ZeroedAllocation::Ready { storage as s_hid } -> match move a_srm {\n                    |pages|::ZeroedAllocation::Ready { storage as s_srm } -> {\n                        mutable b_rom: |pages|::PageBuffer<u8> = move s_rom;\n                        mutable b_ram: |pages|::PageBuffer<u8> = move s_ram;\n                        mutable b_hid: |pages|::PageBuffer<u8> = move s_hid;\n                        mutable b_srm: |pages|::PageBuffer<u8> = move s_srm;\n                        let r_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_rom);\n                        let p_raw: @[u8] = @\"" [..]
+    );
+    let c13: u64 = |writer|::append_bytes(buf, c12, rom_path);
+    |writer|::append_bytes(
+        buf,
+        c13,
+        @"\" [..];\n                        let n_rom: u64 = match |byte_obs|::no_nul(p_raw) {\n                            true -> {\n                                let res: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(p_raw as + |fs_paths|::Path, r_sl, r_sl.length);\n                                match res { |fs|::IoResult::Ok { count } -> match count <= r_sl.length { true -> count, false -> 0u64 }, _ -> 0u64 }\n                            },\n                            false -> 0u64\n                        };\n                        let res_ok: bool8 = match (n_rom >= 4096u64) && (n_rom <= r_sl.length) {\n                            false -> false,\n                            true -> {\n                                mutable con: |n64|::N64Console = |n64|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);\n                                let ram_m: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_ram);\n                                let hid_m: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_hid);\n                                let srm_m: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_srm);\n                                _ = |n64|::boot_n64_from_rom(@mutable con, ram_m, @r_sl[0u64..n_rom]);\n                                register_pack(@mutable con, @ram_m[..]);\n                                let t0: |time|::Instant = |time|::instant_now();\n                                run_frames(@mutable con, ram_m, hid_m, @r_sl[0u64..n_rom], srm_m, 0u64);\n                                let d: |time|::Duration = |time|::elapsed_since(t0);\n                                let us0: u64 = (d.seconds *% 1_000_000u64) +% ((d.subsecond_nanoseconds as u64) / 1_000u64);\n                                let us: u64 = match us0 == 0u64 { true -> 1u64, false -> us0 };\n                                let h: u64 = compute_hash(@con, @ram_m[..]);\n                                let fps_x100: u64 = match us > 0u64 { true -> (FRAMES *% 100_000_000u64) / us, false -> 0u64 };\n                                let t2_i: u64 = |n64|::console_tier2_insts(@con);\n                                let t2_d: u64 = |n64|::console_tier2_dispatches(@con);\n                                let eq: bool8 = h == EXP_HASH;\n                                |console|::Console::write(\"  Zero-Unsafe Provider<Vr4300Tier2Pack> Component (\"); write_u64(FRAMES); |console|::Console::write(\"f): \");\n                                write_x100(fps_x100); |console|::Console::write(\" FPS (\"); write_u64(us / 1_000u64);\n                                |console|::Console::write(\" ms) | T2 insts=\"); write_u64(t2_i);\n                                |console|::Console::write(\" (disp=\"); write_u64(t2_d);\n                                |console|::Console::write(\") | Parity=\");\n                                match eq { true -> |console|::Console::write_line(\"EXACT (0 diffs, zero Unsafe, zero dlopen)\"), false -> |console|::Console::write_line(\"DIFF\") };\n                                eq && (t2_i > 0u64)\n                            }\n                        };\n                        |pages|::release_plain::<u8>(move b_srm); |pages|::release_plain::<u8>(move b_hid);\n                        |pages|::release_plain::<u8>(move b_ram); |pages|::release_plain::<u8>(move b_rom);\n                        res_ok\n                    },\n                    _ -> { |pages|::release_plain::<u8>(move s_hid); |pages|::release_plain::<u8>(move s_ram); |pages|::release_plain::<u8>(move s_rom); false }\n                },\n                _ -> { rel_opt(move a_srm); |pages|::release_plain::<u8>(move s_ram); |pages|::release_plain::<u8>(move s_rom); false }\n            },\n            _ -> { rel_opt(move a_srm); rel_opt(move a_hid); |pages|::release_plain::<u8>(move s_rom); false }\n        },\n        _ -> { rel_opt(move a_srm); rel_opt(move a_hid); rel_opt(move a_ram); false }\n    };\n    |exit|::ProcessExit::exit_process(match ok { true -> 0i32, false -> 1i32 });\n    machine rel_opt(a: |pages|::ZeroedAllocation<u8>) reaches |vm|::OsPageMemory { match move a { |pages|::ZeroedAllocation::Ready { storage } -> |pages|::release_plain::<u8>(move storage), |pages|::ZeroedAllocation::Failed -> {} }; }\n}\n" [..]
+    )
+
+    machine emit_slot_inits(b: @mutable [u8], c: u64, pcs: @[u64], hashes: @[u64], lens: @[u32], i: u64, n: u64) -> u64
+        requires c <= b.length && i <= n && n <= 128u64 && n <= pcs.length && n <= hashes.length && n <= lens.length
+        ensures result <= b.length
+        terminates by n - i
+        reaches none
+    {
+        transition i < n { false -> c, true -> one_s(b, c, pcs, hashes, lens, i, n) }
+    }
+    machine one_s(b: @mutable [u8], c: u64, pcs: @[u64], hashes: @[u64], lens: @[u32], i: u64, n: u64) -> u64
+        requires c <= b.length && i < n && n <= 128u64 && n <= pcs.length && n <= hashes.length && n <= lens.length
+        ensures result <= b.length
+        terminates by n - i
+        reaches none
+    {
+        let a1: u64 = |writer|::append_bytes(b, c, @"    pcs[" [..]);
+        let a2: u64 = |writer|::append_dec_u64(b, a1, i);
+        let a3: u64 = |writer|::append_bytes(b, a2, @"u64] = " [..]);
+        let a4: u64 = |writer|::append_dec_u64(b, a3, pcs[i]);
+        let a5: u64 = |writer|::append_bytes(b, a4, @"u64; hashes[" [..]);
+        let a6: u64 = |writer|::append_dec_u64(b, a5, i);
+        let a7: u64 = |writer|::append_bytes(b, a6, @"u64] = " [..]);
+        let a8: u64 = |writer|::append_dec_u64(b, a7, hashes[i]);
+        let a9: u64 = |writer|::append_bytes(b, a8, @"u64; lens[" [..]);
+        let a10: u64 = |writer|::append_dec_u64(b, a9, i);
+        let a11: u64 = |writer|::append_bytes(b, a10, @"u64] = " [..]);
+        let a12: u64 = |writer|::append_u32_dec(b, a11, lens[i]);
+        let a13: u64 = |writer|::append_bytes(b, a12, @"u32;\n" [..]);
+        emit_slot_inits(b, a13, pcs, hashes, lens, i + 1u64, n)
+    }
+}
+
+public machine run_n64_tier2_provider_suite(
+    opts: @|t2_opts|::Tier2BenchOptions
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let rom_path: @[u8] = match opts.has_disc && (opts.disc_path_len > 0u64) && (opts.disc_path_len <= 512u64) {
+        true -> @opts.disc_path[0u64..opts.disc_path_len],
+        false -> @"/Users/zcanann/Games/Super Mario 64 (USA).z64" [..]
+    };
+    let omega_exe: @[u8] = match opts.has_omega && (opts.omega_path_len > 0u64) && (opts.omega_path_len <= 512u64) {
+        true -> @opts.omega_path[0u64..opts.omega_path_len],
+        false -> @"/Users/zcanann/Documents/Projects/Omega/target/release/omega" [..]
+    };
+    let omega_lib: @[u8] = match opts.has_omega_lib && (opts.omega_lib_path_len > 0u64) && (opts.omega_lib_path_len <= 512u64) {
+        true -> @opts.omega_lib_path[0u64..opts.omega_lib_path_len],
+        false -> @"/Users/zcanann/Documents/Projects/Omega/source/library" [..]
+    };
+    let pack_root: @[u8] = match opts.has_pack_dir && (opts.pack_dir_len > 0u64) && (opts.pack_dir_len <= 512u64) {
+        true -> @opts.pack_dir[0u64..opts.pack_dir_len],
+        false -> @"/tmp/nostalgia_vr4300_provider_bench" [..]
+    };
+
+    |console|::Console::write_line("=== N64 VR4300 Fused Tier-2 & Zero-Unsafe Provider<Vr4300Tier2Pack> Benchmark ===");
+    let a_rom: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_MAX_ROM_BYTES);
+    let a_ram: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_RDRAM_BYTES);
+    let a_hid: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_HIDDEN_BYTES);
+    let a_srm: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(N64_SRAM_BYTES);
+    let a_scr: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(262_144u64);
+    let ok: bool8 = match move a_rom {
+        |pages|::ZeroedAllocation::Ready { storage as s_rom } -> match move a_ram {
+            |pages|::ZeroedAllocation::Ready { storage as s_ram } -> match move a_hid {
+                |pages|::ZeroedAllocation::Ready { storage as s_hid } -> match move a_srm {
+                    |pages|::ZeroedAllocation::Ready { storage as s_srm } -> match move a_scr {
+                        |pages|::ZeroedAllocation::Ready { storage as s_scr } -> {
+                            mutable b_rom: |pages|::PageBuffer<u8> = move s_rom;
+                            mutable b_ram: |pages|::PageBuffer<u8> = move s_ram;
+                            mutable b_hid: |pages|::PageBuffer<u8> = move s_hid;
+                            mutable b_srm: |pages|::PageBuffer<u8> = move s_srm;
+                            mutable b_scr: |pages|::PageBuffer<u8> = move s_scr;
+                            let r_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_rom);
+                            let scr_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_scr);
+                            let n_rom: u64 = blocks? read_rom_file(rom_path, r_sl);
+                            let res: bool8 = match (n_rom >= 4096u64) && (n_rom <= r_sl.length) && (scr_sl.length >= 262_144u64) {
+                                false -> {
+                                    |stderr|::ErrorConsole::write_line("tier2-n64: failed to read N64 ROM");
+                                    false
+                                },
+                                true -> blocks? run_all(
+                                    rom_path, @r_sl[0u64..n_rom],
+                                    |pages|::as_mut_slice::<u8>(@mutable b_ram),
+                                    |pages|::as_mut_slice::<u8>(@mutable b_hid),
+                                    |pages|::as_mut_slice::<u8>(@mutable b_srm),
+                                    scr_sl,
+                                    pack_root, omega_exe, omega_lib
+                                )
+                            };
+                            |pages|::release_plain::<u8>(move b_scr); |pages|::release_plain::<u8>(move b_srm);
+                            |pages|::release_plain::<u8>(move b_hid); |pages|::release_plain::<u8>(move b_ram);
+                            |pages|::release_plain::<u8>(move b_rom);
+                            res
+                        },
+                        _ -> { |pages|::release_plain::<u8>(move s_srm); |pages|::release_plain::<u8>(move s_hid); |pages|::release_plain::<u8>(move s_ram); |pages|::release_plain::<u8>(move s_rom); false }
+                    },
+                    _ -> { rel_opt(move a_scr); |pages|::release_plain::<u8>(move s_hid); |pages|::release_plain::<u8>(move s_ram); |pages|::release_plain::<u8>(move s_rom); false }
+                },
+                _ -> { rel_opt(move a_scr); rel_opt(move a_srm); |pages|::release_plain::<u8>(move s_ram); |pages|::release_plain::<u8>(move s_rom); false }
+            },
+            _ -> { rel_opt(move a_scr); rel_opt(move a_srm); rel_opt(move a_hid); |pages|::release_plain::<u8>(move s_rom); false }
+        },
+        _ -> { rel_opt(move a_scr); rel_opt(move a_srm); rel_opt(move a_hid); rel_opt(move a_ram); false }
+    };
+    ok
+
+    machine rel_opt(a: |pages|::ZeroedAllocation<u8>) reaches |vm|::OsPageMemory {
+        match move a {
+            |pages|::ZeroedAllocation::Ready { storage } -> |pages|::release_plain::<u8>(move storage),
+            |pages|::ZeroedAllocation::Failed -> {}
+        };
+    }
+
+    machine run_all(
+        rom_path: @[u8],
+        rom: @[u8],
+        rdram: @mutable [u8],
+        hid: @mutable [u8],
+        sram: @mutable [u8],
+        scr: @mutable [u8],
+        pack_root: @[u8],
+        omega_exe: @[u8],
+        omega_lib: @[u8]
+    ) -> bool8
+        requires scr.length >= 262_144u64
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |clock|::TimeHost + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |native_trust|::ForeignCodeExecution + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        // Step 1: Persistent hot-PC sampling, then clean Tier-1 baseline (`run_n64_until_frame`)
+        mutable con: |n64|::N64Console = |n64|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        _ = |n64|::boot_n64_from_rom(@mutable con, rdram, rom);
+        mutable prof: |t2_pre|::Vr4300HotProfiler = |n64|::create_n64_hot_profiler();
+        run_t1_sampled(@mutable con, rdram, hid, rom, sram, @mutable prof, 0u64);
+
+        // Discover 16-block hot CFG cluster (compiles rapidly for both .dylib and Independent Component)
+        mutable seeds: [u64; 64];
+        let n_seeds: u64 = |n64|::top_n64_hot_pcs(@prof, @mutable seeds[..], 64u64);
+        mutable cluster_pcs: [u64; 128];
+        let raw_c: u64 = |t2_chain|::collect_vr4300_cfg_cluster_pcs(@$rdram, @seeds[..], n_seeds, @mutable cluster_pcs[..], 16u64);
+        mutable slot_pcs: [u64; 128];
+        mutable slot_hashes: [u64; 128];
+        mutable slot_lens: [u32; 128];
+        mutable slot_pages: [u32; 128];
+        let n_slots: u64 = |t2_loader|::populate_vr4300_cluster_meta(
+            @$rdram, @cluster_pcs[..], raw_c,
+            @mutable slot_pcs, @mutable slot_hashes, @mutable slot_lens, @mutable slot_pages
+        );
+
+        // Step 2: Emit Zero-Unsafe `Provider<Vr4300Tier2Pack>` Package (using post-sample RDRAM)
+        mutable prov_dir: [u8; 768];
+        let pd0: u64 = |writer|::append_bytes(@mutable prov_dir[..], 0u64, pack_root);
+        let pd_len: u64 = |writer|::append_bytes(@mutable prov_dir[..], pd0, @"_provider" [..]);
+        let prov_sl: @[u8] = @prov_dir[0u64..pd_len];
+
+        mutable run_dir: [u8; 768];
+        let rd0: u64 = |writer|::append_bytes(@mutable run_dir[..], 0u64, pack_root);
+        let rd_len: u64 = |writer|::append_bytes(@mutable run_dir[..], rd0, @"_runner" [..]);
+        let run_sl: @[u8] = @run_dir[0u64..rd_len];
+
+        let w_prov: bool8 = (n_slots > 0u64) && blocks? |t2_loader|::emit_vr4300_provider_pack_files(
+            @$rdram,
+            @slot_pcs[..],
+            @slot_pages[..],
+            n_slots,
+            prov_sl,
+            @"/Users/zcanann/Documents/Projects/Silicon/processors/mips" [..],
+            @"/Users/zcanann/Documents/Projects/Silicon/core" [..],
+            @"/Users/zcanann/Documents/Projects/Silicon/execution" [..],
+            scr
+        );
+
+        // Build/restore Fused `.dylib` pack (using post-sample RDRAM)
+        mutable dylib_dir: [u8; 768];
+        let dd0: u64 = |writer|::append_bytes(@mutable dylib_dir[..], 0u64, pack_root);
+        let dd_len: u64 = |writer|::append_bytes(@mutable dylib_dir[..], dd0, @"_dylib" [..]);
+        let pack: |t2_loader|::LoadedVr4300Pack = blocks? |t2_loader|::emit_compile_and_load_vr4300_pack(
+            @$rdram, @seeds[..], n_seeds, @dylib_dir[0u64..dd_len], omega_exe, omega_lib, scr
+        );
+
+        // Clean Tier-1 Baseline (`run_n64_until_frame`, exact same chunk alignment as Tier-2!)
+        zero_bytes(rdram, 0u64);
+        zero_bytes(hid, 0u64);
+        zero_bytes(sram, 0u64);
+        con = |n64|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        _ = |n64|::boot_n64_from_rom(@mutable con, rdram, rom);
+        let t1_start: |time|::Instant = |time|::instant_now();
+        run_t1_clean(@mutable con, rdram, hid, rom, sram, 0u64);
+        let t1_us: u64 = |sc|::elapsed_us_nonzero(t1_start);
+        let h_ref: u64 = compute_n64_hash(@con, @$rdram);
+        let t1_fps: u64 = match t1_us > 0u64 { true -> (N64_BENCH_FRAMES *% 100_000_000u64) / t1_us, false -> 0u64 };
+        |console|::Console::write("  Tier-1 Baseline (");
+        |sc|::write_dec_u64(N64_BENCH_FRAMES);
+        |console|::Console::write("f): ");
+        |sc|::write_fixed_x100(t1_fps);
+        |console|::Console::write(" FPS (");
+        |sc|::write_dec_u64(t1_us / 1_000u64);
+        |console|::Console::write_line(" ms)");
+
+        // Step 3: Run Fused `.dylib` pack on the exact same ROM
+        zero_bytes(rdram, 0u64);
+        zero_bytes(hid, 0u64);
+        zero_bytes(sram, 0u64);
+        con = |n64|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        _ = |n64|::boot_n64_from_rom(@mutable con, rdram, rom);
+        match pack.valid && (pack.slot_count > 0u64) && (pack.slot_count <= 128u64) {
+            true -> |n64|::register_n64_tier2_pack(@mutable con, @$rdram, @pack.slot_pcs[..], @pack.slot_hashes[..], @pack.slot_lens[..], pack.slot_count),
+            false -> {}
+        };
+        mutable t2_ctx: |t2_loader|::LoadedVr4300HostCtx = |t2_loader|::lookup_vr4300_host_ctx(pack.image_handle);
+        let t2_start: |time|::Instant = |time|::instant_now();
+        run_t2_dylib(@mutable t2_ctx, @mutable con, rdram, hid, rom, sram, 0u64);
+        let dylib_us: u64 = |sc|::elapsed_us_nonzero(t2_start);
+        let h_dylib: u64 = compute_n64_hash(@con, @$rdram);
+        let dylib_insts: u64 = |n64|::console_tier2_insts(@con);
+        let dylib_ok: bool8 = pack.valid && (h_dylib == h_ref) && (dylib_insts > 0u64);
+        let dylib_fps: u64 = match dylib_us > 0u64 { true -> (N64_BENCH_FRAMES *% 100_000_000u64) / dylib_us, false -> 0u64 };
+        |console|::Console::write("  Fused Tier-2 .dylib (");
+        |sc|::write_dec_u64(N64_BENCH_FRAMES);
+        |console|::Console::write("f): ");
+        |sc|::write_fixed_x100(dylib_fps);
+        |console|::Console::write(" FPS (");
+        |sc|::write_dec_u64(dylib_us / 1_000u64);
+        |console|::Console::write(" ms) | T2 insts=");
+        |sc|::write_dec_u64(dylib_insts);
+        |console|::Console::write(" | Parity=");
+        match dylib_ok { true -> |console|::Console::write_line("EXACT"), false -> |console|::Console::write_line("DIFF") };
+        _ = blocks? |t2_loader|::close_vr4300_pack(pack);
+
+        // Step 4: Verify `--emit-psi` on Provider package, then compile & execute Independent Component runner!
+        _ = blocks? |compiler|::ensure_directory_exists(run_sl);
+        mutable pb: [u8; 1024];
+        let rb_n: u64 = emit_n64_runner_build_source(
+            prov_sl,
+            @"/Users/zcanann/Documents/Projects/Nostalgia" [..],
+            @"/Users/zcanann/Documents/Projects/Silicon" [..],
+            scr
+        );
+        let p_rb: u64 = |compiler|::join_path(run_sl, @"build.omg" [..], @mutable pb[..]);
+        let w_rb: bool8 = w_prov && (rb_n > 0u64) && blocks? |compiler|::write_file_at_path(@pb[0u64..p_rb], @scr[0u64..rb_n]);
+
+        let rm_n: u64 = emit_n64_runner_main_source(rom_path, @slot_pcs[..], @slot_hashes[..], @slot_lens[..], n_slots, h_ref, t1_us, dylib_us, scr);
+        let p_rm: u64 = |compiler|::join_path(run_sl, @"main.omg" [..], @mutable pb[..]);
+        let w_rm: bool8 = w_rb && (rm_n > 0u64) && (rm_n < scr.length) && blocks? |compiler|::write_file_at_path(@pb[0u64..p_rm], @scr[0u64..rm_n]);
+
+        mutable prov_bld: [u8; 1024];
+        let pb_len: u64 = |compiler|::join_path(prov_sl, @"build.omg" [..], @mutable prov_bld[..]);
+        mutable prov_psi: [u8; 1024];
+        let pp_len: u64 = |compiler|::join_path(prov_sl, @"pack.psi" [..], @mutable prov_psi[..]);
+        let psi_args: [@[u8]; 3] = [@"--emit-psi" [..], @prov_psi[0u64..pp_len], @prov_bld[0u64..pb_len]];
+        let t_c0: |time|::Instant = |time|::instant_now();
+        let psi_ok: bool8 = w_rm && blocks? run_child_process(omega_exe, @psi_args[..], omega_lib, false);
+
+        mutable run_bld: [u8; 1024];
+        let rbl_len: u64 = |compiler|::join_path(run_sl, @"build.omg" [..], @mutable run_bld[..]);
+        mutable run_out: [u8; 1024];
+        let ro_len: u64 = |compiler|::join_path(run_sl, @"out" [..], @mutable run_out[..]);
+        let bld_args: [@[u8]; 4] = [@"build" [..], @"--build-dir" [..], @run_out[0u64..ro_len], @run_bld[0u64..rbl_len]];
+        let comp_ok: bool8 = psi_ok && blocks? run_child_process(omega_exe, @bld_args[..], omega_lib, false);
+        let comp_us: u64 = |sc|::elapsed_us_nonzero(t_c0);
+
+        |console|::Console::write("  Provider Component Build: ");
+        |sc|::write_dec_u64(comp_us / 1_000u64);
+        |console|::Console::write(" ms | Build::export_provider Psi=");
+        match psi_ok { true -> |console|::Console::write("OK"), false -> |console|::Console::write("FAIL") };
+        |console|::Console::write(" | Independent Component=");
+        match comp_ok { true -> |console|::Console::write_line("OK (zero dlopen, zero ForeignCodeExecution)"), false -> |console|::Console::write_line("FAIL") };
+
+        mutable exe_path: [u8; 1024];
+        let exe_len: u64 = |compiler|::join_path(@run_out[0u64..ro_len], @"n64_provider_bench" [..], @mutable exe_path[..]);
+        let empty_args: [@[u8]; 0] = [];
+        let run_ok: bool8 = comp_ok && blocks? run_child_process(@exe_path[0u64..exe_len], @empty_args[..], @"" [..], true);
+        dylib_ok && run_ok
+
+        machine run_t1_clean(c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8], f: u64)
+            requires f <= N64_BENCH_FRAMES
+            terminates by N64_BENCH_FRAMES - f
+            reaches none
+        {
+            transition f < N64_BENCH_FRAMES { false -> {}, true -> c1(c, rdram, hid, rom, sram, f) }
+            machine c1(c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8], f: u64)
+                requires f < N64_BENCH_FRAMES
+                terminates by N64_BENCH_FRAMES - f
+                reaches none
+            {
+                _ = |n64|::run_n64_until_frame(c, rdram, hid, rom, sram, 2_500_000u64);
+                run_t1_clean(c, rdram, hid, rom, sram, f + 1u64);
+            }
+        }
+
+        machine run_t1_sampled(c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8], prof: @mutable |t2_pre|::Vr4300HotProfiler, f: u64)
+            requires f <= N64_BENCH_FRAMES
+            terminates by N64_BENCH_FRAMES - f
+            reaches none
+        {
+            transition f < N64_BENCH_FRAMES { false -> {}, true -> s1(c, rdram, hid, rom, sram, prof, f) }
+            machine s1(c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8], prof: @mutable |t2_pre|::Vr4300HotProfiler, f: u64)
+                requires f < N64_BENCH_FRAMES
+                terminates by N64_BENCH_FRAMES - f
+                reaches none
+            {
+                _ = |n64|::sample_n64_hot_pcs_frame(c, rdram, hid, rom, sram, prof, 2_500_000u64);
+                run_t1_sampled(c, rdram, hid, rom, sram, prof, f + 1u64);
+            }
+        }
+
+        machine run_t2_dylib(ctx: @mutable |t2_loader|::LoadedVr4300HostCtx, c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8], f: u64)
+            requires f <= N64_BENCH_FRAMES
+            terminates by N64_BENCH_FRAMES - f
+            reaches none
+        {
+            transition f < N64_BENCH_FRAMES { false -> {}, true -> d1(ctx, c, rdram, hid, rom, sram, f) }
+            machine d1(ctx: @mutable |t2_loader|::LoadedVr4300HostCtx, c: @mutable |n64|::N64Console, rdram: @mutable [u8], hid: @mutable [u8], rom: @[u8], sram: @mutable [u8], f: u64)
+                requires f < N64_BENCH_FRAMES
+                terminates by N64_BENCH_FRAMES - f
+                reaches none
+            {
+                _ = |n64|::run_n64_until_frame_tier2::<|t2_loader|::LoadedVr4300HostCtx, BenchN64Tier2Dispatch>(ctx, c, rdram, hid, rom, sram, 2_500_000u64);
+                run_t2_dylib(ctx, c, rdram, hid, rom, sram, f + 1u64);
+            }
+        }
+    }
+}
