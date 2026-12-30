@@ -74,3 +74,46 @@ pairs are allowed up to 1,800 fields (3,600 bytes) so the same replay can
 be inspected at several points. Exit 10 indicates an unreadable, empty,
 incomplete or oversized tape and creates no output. Use identical cartridge
 bytes and tape when comparing runs.
+
+## Checking player control
+
+A title screen can start a demo on its own. Compare the same field after
+the same menu inputs, varying one action during play. Inspect the position,
+score and next piece as well as the report. In the left and right cases
+below the instruction counts were identical despite the different moves.
+
+These are short local observations on the NTSC export board with the
+[controller replay change](https://github.com/CathedralOS/Nostalgia/pull/287)
+and the [sound bank latch](https://github.com/CathedralOS/Nostalgia/pull/289).
+Use a matching cartridge revision. A different revision or a timing fix
+can change when the game accepts input. No cartridge or capture is included.
+
+For each run start with 3,600 zero bytes. Set the P1 byte at zero-based
+offset `2 * (field - 1)` for every field in each inclusive interval. Keep
+P2 released. Use a fresh output path for each run. For example, to check
+the drop case after preparing its input file, run
+
+~~~sh
+build/genesis/omega-program --frame 1320 game.zip build/drop.ppm 40000000 --tape build/drop.pad
+~~~
+
+For Columns (USA, Europe), press Start (hex 80) on fields 430–437,
+540–547, 650–657 and 760–767 in **every** run. The control releases
+everything afterward. Each row starts again from power.
+
+| Extra P1 input, hex | Field | Observation on the left playfield |
+| --- | ---: | --- |
+| None | 1200 | Blue, purple, yellow from top to bottom at x=64 |
+| Left (04) on 1170–1175 | 1200 | Same stack one column left at x=48 |
+| Right (08) on 1170–1175 | 1200 | Same stack one column right at x=80 |
+| B (10) on 1170–1175 | 1200 | Yellow, blue, purple at x=64 |
+| Left on 1170–1175, Down (02) on 1190–1310 | 1320 | Two stacks placed, score 49. Control still at zero |
+| Left on 1170–1175, Down on 1190–1580 | 1640 | Game Over at 82. Control still playing at zero |
+
+For Altered Beast (USA, Europe), press Start **only** on fields 430–437.
+Compare field 1140 with and without Right on fields 1110–1122. The player
+moves closer to the first enemy while the background stays fixed.
+
+Repeat from power with the same inputs and compare the entire PPM and
+report. This checks repeatability at selected fields. It leaves physical
+hardware accuracy, audio, later levels and sustained play unverified.
