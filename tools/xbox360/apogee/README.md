@@ -54,3 +54,24 @@ top-left fill rules. The test limits the fraction of pixels with any channel
 off by more than two to 0.06%, and mean absolute channel error to 0.05
 on a scale of 0 through 255. The [quad check](../xenos/verify.py) tests
 sampling separately with analytically derived coordinates.
+
+## Exercise shader branches and eDRAM
+
+```powershell
+python -B -m tools.xbox360.apogee.build build/xbox360/Resolve.xex --resolve --width 1280 --frames 120
+python -B -m tools.xbox360.apogee.verify build/xbox360/omega-program.exe build/xbox360/Resolve.xex --frames 120
+python -B -m tools.xbox360.xenos.compare build/xbox360/omega-program.exe
+```
+
+The [guest](../xenos/resolve.py) calls MmAllocatePhysicalMemory and
+MmGetPhysicalAddress and patches the indirect buffer with the result.
+It draws into [eDRAM](../../../consoles/xbox360/xenos/README.md) at tile 7,
+issues a rectangle copy, then compares four words of the tiled result
+against the primary using PowerPC loads. A mismatch stops the guest.
+Halfway through each orbit a boolean switches the pixel program to a
+subroutine that exchanges red and blue. Both surfaces share the probe's
+16 MiB RAM, so the largest supported preset for this variant is 1280×720.
+
+The [comparison](../xenos/compare.py) compares every RGB byte with the
+original path for four poses plus wrap, replays the alternate shader
+and checks six malformed copy commands.
