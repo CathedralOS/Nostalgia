@@ -20,6 +20,8 @@ build/genesis/omega-program --rev1 --frame 3000 game.zip build/rev1.ppm 28800000
 build/genesis/omega-program --base --frame 1800 bundle.zip build/base.ppm 96000000 --tape build/start.pad
 build/genesis/omega-program --slot2 --batch 1000000 bundle.zip
 build/genesis/omega-program --jenesis --frame 3600 collection.zip build/collection.ppm 288000000 --tape build/play.pad
+build/genesis/omega-program --md-tail --batch 1000000 split.zip
+build/genesis/omega-program --block16 --frame 1800 grouped.md build/grouped.ppm
 ~~~
 
 Region selection comes first and applies to the whole invocation.
@@ -69,6 +71,33 @@ bundle. Put the option after any region and revision flags and before the
 command or path. It applies to every path in a batch. A selection
 unavailable in the image returns error 3. Use the same slot for every
 part of a replay. The fleet runner uses the default selection.
+
+## Explicit byte lane layouts
+
+Some images have a conventional header followed by data in another
+order. Use at most one format option after any region, revision and
+slot options. The choice applies to the entire batch. The default
+probe and fleet runner never infer these layouts from a title, suffix
+or failed checksum.
+
+* `--md-tail` leaves the first half linear and interleaves the second
+  half from contiguous odd bytes followed by even bytes, using the
+  [MD byte order](https://github.com/franckverrot/EmulationResources/blob/master/consoles/megadrive/genesis_rom.txt)
+  on that half alone. The file size must be divisible by four and
+  the linear half must include the header.
+* `--block16` expects complete 1 MiB regions. In each, leave the first
+  16 KiB block linear. Read the odd lanes of the remaining 63 blocks,
+  then their even lanes. Fill successive blocks with pairs of those
+  lanes, even first. See the [layout check](compatibility.md#phantasy-star-iv-layout-check).
+
+The [decoder](../../media/cartridges/genesis_lanes.omg) requires a
+recognized Genesis header, a backed reset address and a declared ROM
+range from zero through the last byte. Error 3 includes an already
+matching checksum or a mismatch after conversion. The source stays
+intact and only the private scratch buffer is reordered. A 16-bit
+checksum alone cannot establish file identity. Compare the complete
+result with a known image where available. Record the mode printed
+in the report and retain the original hash.
 
 ## jEnesisDS branch encoding
 
