@@ -84,8 +84,9 @@ visible interval ends. Tier 2 emits specialized code for each hot
 block using the shared host's 128-word state and memory calling
 convention. A single LDA poll can collapse all taken iterations into
 one load and flag update because the board guarantees stable RAM.
-Compatible successors can share the same live zero-page cells and
-registers for up to 31 direct transfers per invocation. The board validates
+Generated code can follow up to 31 direct transfers per invocation.
+Identical layouts share live zero-page cells. Other transfers commit
+stores before reading the next layout from the borrowed zero page. The board validates
 the immutable bank and destination bytes before supplying a destination
 mask. The generated code debits both cycle and instruction budgets.
 The `links` counter excludes ordinary loop repetitions.
