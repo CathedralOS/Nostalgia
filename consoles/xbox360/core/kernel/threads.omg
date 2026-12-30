@@ -1,0 +1,353 @@
+// The scheduler owns CPU contexts. A thread object retains a stack until
+// exit and a waitable handle until close. Slot zero belongs to the loader.
+use {silicon_ppc64}/registers.omg;
+use {silicon_ppc64}/ppc64.omg;
+use core/memory.omg;
+use core/kernel/physical.omg;
+use core/kernel/virtual.omg;
+
+public const RETURN_PC: u64 = 0x7FFFFF00;
+const INVALID: u64 = 0xC000000D;
+const BAD_HANDLE: u64 = 0xC0000008;
+const FAULT: u64 = 0xC0000005;
+const RUNNING: u32 = 1;
+const SUSPENDED: u32 = 2;
+const EXITED: u32 = 3;
+public domain u64::Slot requires self < 6;
+
+public data Object [copy] {
+    handle: u32;
+    stack: u32;
+    waiting: u32;
+    phase: u32;
+    result: u32;
+}
+
+public data Table [copy] {
+    sequence: u32;
+    slots: [Object; 6];
+}
+
+machine bit(
+    index: u64
+) -> u32
+    reaches none {
+    1u32 <<% ((index & 7u64) as u32)
+}
+
+machine available(
+    table: @Table,
+    active: u32,
+    index: u64
+) -> u64
+    terminates by 6u64 -| index
+    reaches none {
+    transition {
+        index >= 6 -> 6,
+        (active & bit(index)) == 0 && table.slots[index].phase == 0 && table.slots[index].waiting == 0 -> index,
+        _ -> available(table, active, index + 1)
+    }
+}
+
+machine create(
+    cpu: @|registers|::Cpu,
+    cpus: @mutable [|registers|::Cpu],
+    table: @mutable Table,
+    active: @mutable u32,
+    heap: @mutable |physical|::Heap,
+    ram: @mutable [u8]
+) -> u64
+    reaches none {
+    let output: u64 = |memory|::pointer(heap, cpu.gpr[3] & 0xFFFFFFFFu64, 4, true);
+    let request: u64 = cpu.gpr[4] & 0xFFFFFFFFu64;
+    let bytes: u64 = match request == 0 {
+        true -> 65536,
+        false -> (request +% 4095) & 0x1FFFFF000u64
+    };
+    let id: u64 = cpu.gpr[5] & 0xFFFFFFFFu64;
+    let id_at: u64 = |memory|::pointer(heap, id, 4, true);
+    let startup: u64 = cpu.gpr[6] & 0xFFFFFFFFu64;
+    let start: u64 = cpu.gpr[7] & 0xFFFFFFFFu64;
+    let context: u64 = cpu.gpr[8] & 0xFFFFFFFFu64;
+    let flags: u64 = cpu.gpr[9] & 0xFFFFFFFFu64;
+    let index: u64 = available(table, $active, 1);
+    let block: u64 = |physical|::find(heap, 0, 0);
+    match {
+        flags > 1 || bytes > 0x1000000 || ((start | startup) & 3u64) != 0 -> INVALID,
+        !|memory|::fits(heap.first as u64, |memory|::offset(true, start), 4) -> INVALID,
+        startup != 0 && !|memory|::fits(heap.first as u64, |memory|::offset(true, startup), 4) -> INVALID,
+        (output & 3u64) != 0 || !|memory|::fits(ram.length, output, 4) || (id != 0 && ((id_at & 3u64) != 0 || !|memory|::fits(ram.length, id_at, 4) || output == id_at)) ->
+            FAULT,
+        index >= 6 || index >= cpus.length || block >= 16 || table.sequence >= 0xFFFFFF -> 0xC000009A,
+        _ -> {
+            let stack: u64 = |physical|::allocate(heap, bytes, 4, 0, 0xFFFFFFFF, 0);
+            let offset: u64 = |memory|::offset(true, stack);
+            match stack != 0 && offset < |memory|::RAM_BYTES {
+                false -> 0xC0000017,
+                true -> {
+                    |virtual|::clear(ram, offset, bytes);
+                    heap.blocks[block].kind = |physical|::STACK;
+                    table.sequence = table.sequence +% 1;
+                    let handle: u32 = 0x10000000u32 | (table.sequence <<% 3u32) | (index as u32);
+                    table.slots[index] = Object {
+                        handle: handle,
+                        stack: offset as u32,
+                        phase: match flags == 1 {
+                            true -> SUSPENDED,
+                            false -> RUNNING
+                        },
+                        ..
+                    };
+                    mutable worker: |registers|::Cpu = |registers|::Cpu {
+                        pc: match startup == 0 {
+                            true -> start,
+                            false -> startup
+                        },
+                        lr: RETURN_PC,
+                        ..
+                    };
+                    worker.gpr[1] = stack +% bytes -% 128;
+                    worker.gpr[3] = match startup == 0 {
+                        true -> context,
+                        false -> start
+                    };
+                    worker.gpr[4] = context;
+                    cpus[index] = worker;
+                    |memory|::put(ram, output, handle);
+                    match id != 0 {
+                        true -> |memory|::put(ram, id_at, table.sequence),
+                        false -> {}
+                    };
+                    match flags == 0 {
+                        true -> {
+                            $active = $active | bit(index);
+                        },
+                        false -> {}
+                    };
+                    0
+                }
+            }
+        }
+    }
+}
+
+machine wake(
+    table: @mutable Table,
+    active: @mutable u32,
+    target: u32,
+    index: u64
+)
+    terminates by 6u64 -| index
+    reaches none {
+    match index < 6 && table.slots[index].waiting == target {
+        true -> {
+            table.slots[index].waiting = 0;
+            $active = $active | bit(index);
+        },
+        false -> {}
+    };
+    transition {
+        index >= 5 -> {},
+        _ -> wake(table, active, target, index + 1)
+    }
+}
+
+machine finish(
+    table: @mutable Table,
+    active: @mutable u32,
+    heap: @mutable |physical|::Heap,
+    index: u64 in Slot,
+    result: u32
+)
+    reaches none {
+    let slot: u64 = index as - Slot;
+    let object: Object = table.slots[slot];
+    let block: u64 = |physical|::find(heap, object.stack as u64, 0);
+    match block < 16 && heap.blocks[block].kind == |physical|::STACK {
+        true -> {
+            heap.blocks[block] = |physical|::Block { .. };
+        },
+        false -> {}
+    };
+    table.slots[slot] = match object.handle == 0 {
+        true -> Object { .. },
+        false -> Object { handle: object.handle, phase: EXITED, result: result, .. }
+    };
+    $active = $active & (0xFFFFFFFFu32 ^ bit(slot));
+    match slot != 0 {
+        true -> wake(table, active, slot as u32, 0),
+        false -> {}
+    };
+}
+
+machine control(
+    cpu: @|registers|::Cpu,
+    table: @mutable Table,
+    active: @mutable u32,
+    heap: @|physical|::Heap,
+    ram: @mutable [u8],
+    current: u64 in Slot,
+    ordinal: u32
+) -> u64
+    reaches none {
+    let handle: u32 = (cpu.gpr[3] & 0xFFFFFFFFu64) as u32;
+    let index: u64 = (handle & 7u32) as u64;
+    let slot: u64 = current as - Slot;
+    let argument: u64 = cpu.gpr[4] & 0xFFFFFFFFu64;
+    let output: u64 = |memory|::pointer(heap, argument, 4, true);
+    let timeout: u64 = cpu.gpr[6] & 0xFFFFFFFFu64;
+    let time_at: u64 = |memory|::pointer(heap, timeout, 8, false);
+    match {
+        index >= 6 -> BAD_HANDLE,
+        index == 0 -> BAD_HANDLE,
+        table.slots[index].handle != handle -> BAD_HANDLE,
+        ordinal == 0xCF -> {
+            match table.slots[index].phase == EXITED {
+                true -> {
+                    table.slots[index] = Object { .. };
+                },
+                false -> {
+                    table.slots[index].handle = 0;
+                }
+            };
+            0
+        },
+        ordinal == 0xF5 ->
+            match {
+                argument != 0 && !|memory|::fits(ram.length, output, 4) -> FAULT,
+                table.slots[index].phase == EXITED -> BAD_HANDLE,
+                _ -> {
+                    let suspended: bool8 = table.slots[index].phase == SUSPENDED;
+                    match suspended {
+                        true -> {
+                            table.slots[index].phase = RUNNING;
+                            $active = $active | bit(index);
+                        },
+                        false -> {}
+                    };
+                    match argument != 0 {
+                        true ->
+                            |memory|::put(
+                                ram,
+                                output,
+                                match suspended {
+                                    true -> 1,
+                                    false -> 0
+                                }
+                            ),
+                        false -> {}
+                    };
+                    0
+                }
+            },
+        slot == index || argument > 1 || cpu.gpr[5] != 0 -> INVALID,
+        timeout != 0 && !|memory|::fits(ram.length, time_at, 8) -> FAULT,
+        table.slots[index].phase == EXITED -> 0,
+        timeout != 0 ->
+            match |memory|::word(@ram[..], time_at) == 0 && |memory|::word(@ram[..], time_at +% 4) == 0 {
+                true -> 0x102,
+                false -> 0xC0000002
+            },
+        _ -> {
+            table.slots[slot].waiting = index as u32;
+            $active = $active & (0xFFFFFFFFu32 ^ bit(slot));
+            0
+        }
+    }
+}
+
+public machine invoke(
+    cpus: @mutable [|registers|::Cpu],
+    table: @mutable Table,
+    active: @mutable u32,
+    heap: @mutable |physical|::Heap,
+    ram: @mutable [u8],
+    slot: u64,
+    ordinal: u32
+) -> |ppc64|::Step
+    reaches none {
+    match slot in Slot && slot < cpus.length {
+        false -> |ppc64|::Step { status: |ppc64|::Status::Unsupported, .. },
+        true -> {
+            let cpu: |registers|::Cpu = cpus[slot];
+            let value: u64 = match ordinal {
+                0xD -> create(@cpu, cpus, table, active, heap, ram),
+                0x19 -> {
+                    finish(table, active, heap, slot as + Slot, (cpu.gpr[3] & 0xFFFFFFFFu64) as u32);
+                    0
+                },
+                _ -> control(@cpu, table, active, heap, ram, slot as + Slot, ordinal)
+            };
+            cpus[slot].gpr[3] = value;
+            cpus[slot].pc = cpu.lr & 0xFFFFFFFFFFFFFFFCu64;
+            |ppc64|::Step { pc: cpu.pc, status: |ppc64|::Status::Retired, .. }
+        }
+    }
+}
+
+machine owners(
+    table: @Table,
+    base: u32,
+    index: u64,
+    count: u64
+) -> u64
+    terminates by 6u64 -| index
+    reaches none {
+    let owns: bool8 = index < 6 && table.slots[index].stack == base;
+    let next: u64 = match owns {
+        true -> count +% 1,
+        false -> count
+    };
+    transition {
+        index >= 6 -> count,
+        _ -> owners(table, base, index + 1, next)
+    }
+}
+
+machine stacks(
+    table: @Table,
+    heap: @|physical|::Heap,
+    index: u64
+) -> bool8
+    terminates by 16u64 -| index
+    reaches none {
+    transition {
+        index >= 16 -> true,
+        heap.blocks[index].kind == |physical|::STACK && owners(table, heap.blocks[index].base, 1, 0) != 1 -> false,
+        _ -> stacks(table, heap, index + 1)
+    }
+}
+
+public machine valid(
+    table: @Table,
+    heap: @|physical|::Heap,
+    active: u32,
+    index: u64
+) -> bool8
+    terminates by 6u64 -| index
+    reaches none {
+    let item: Object = match index < 6 {
+        true -> table.slots[index],
+        false -> Object { .. }
+    };
+    let running: bool8 = (active & bit(index)) != 0;
+    let target: u64 = item.waiting as u64;
+    let block: u64 = |physical|::find(heap, item.stack as u64, 0);
+    let generation: u32 = (item.handle >> 3u32) & 0xFFFFFFu32;
+    let ok: bool8 = match {
+        target != 0 && (running || target >= 6 || target == index || table.slots[target].phase == 0 || table.slots[target].phase == EXITED) -> false,
+        item.phase == 0 -> item.handle == 0 && item.stack == 0 && item.result == 0,
+        index == 0 -> false,
+        item.handle != 0 && (generation == 0 || generation > table.sequence || (item.handle & 0xF8000007u32) != (0x10000000u32 | ((index & 7u64) as u32))) ->
+            false,
+        item.phase == EXITED -> item.handle != 0 && !running && target == 0 && item.stack == 0,
+        block >= 16 || heap.blocks[block].kind != |physical|::STACK || item.result != 0 -> false,
+        item.phase == SUSPENDED -> !running && target == 0,
+        _ -> item.phase == RUNNING && running == (target == 0)
+    };
+    transition {
+        !ok || table.sequence > 0xFFFFFF -> false,
+        index >= 5 -> stacks(table, heap, 0),
+        _ -> valid(table, heap, active, index + 1)
+    }
+}
