@@ -18,6 +18,13 @@ FAULT = ("Dreamcast direct entry. Retired=0x0009 PC=0x1000 opcode=0x2452 "
 FIELD = "Dreamcast scanout width=0x0002 height=0x0001\n"
 
 
+def probe_output(text):
+    def emit(command, *, stdout, stderr, timeout):
+        stdout.write(text.encode())
+        return subprocess.CompletedProcess(command, 0)
+    return emit
+
+
 class SweepTests(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
@@ -81,7 +88,7 @@ class SweepTests(unittest.TestCase):
 
     @patch("sweep.subprocess.run")
     def test_resume_and_retry(self, launch):
-        launch.return_value = subprocess.CompletedProcess([], 0, stdout=FAULT.encode())
+        launch.side_effect = probe_output(FAULT)
         sweep.run(self.args, self.rows)
         sweep.run(self.args, self.rows)
         launch.assert_called_once()
@@ -101,17 +108,29 @@ class SweepTests(unittest.TestCase):
 
     @patch("sweep.subprocess.run")
     def test_select_previous_stop(self, launch):
-        launch.return_value = subprocess.CompletedProcess([], 0, stdout=FAULT.encode())
+        launch.side_effect = probe_output(FAULT)
         sweep.run(self.args, self.rows)
         self.args.previous = self.args.out
         self.args.out = self.args.library / "new"
         self.args.stop = ["bus fault 0xA05F8144"]
-        launch.return_value = subprocess.CompletedProcess([], 0, stdout=BUDGET.encode())
+        launch.side_effect = probe_output(BUDGET)
         sweep.run(self.args, self.rows)
         self.assertFalse((self.args.out / "00001.json").exists())
         current = json.loads((self.args.out / "00000.json").read_text())
         self.assertEqual(current["stop"], "budget reached")
         self.assertEqual(launch.call_count, 2)
+
+    @patch("sweep.subprocess.run")
+    def test_field_and_timeout_leave_no_raw_report_or_stale_preview(self, launch):
+        self.args.match = "board"
+        launch.side_effect = probe_output("ARGB FF000000 FFFFFFFF\n" + FIELD + BUDGET)
+        sweep.run(self.args, self.rows)
+        self.assertTrue((self.args.out / "00000.png").exists())
+        self.args.retry = True
+        launch.side_effect = subprocess.TimeoutExpired([], 60)
+        sweep.run(self.args, self.rows)
+        self.assertEqual(sorted(path.name for path in self.args.out.iterdir()),
+                         ["00000.json", "run.json"])
 
     def test_run_cannot_mix_binaries_or_budgets(self):
         sweep.configure(self.args)

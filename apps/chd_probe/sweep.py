@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 from field import capture, png
 
@@ -109,13 +110,17 @@ def probe_image(args, row, destination):
         return {"stop": "unreadable", "detail": type(error).__name__}
     if status != "v5":
         return {"stop": status}
-    try:
-        result = subprocess.run([args.probe, path, str(args.steps), *PROFILE],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=args.timeout)
-    except subprocess.TimeoutExpired:
-        return {"stop": "timeout"}
-    output = result.stdout.decode("utf8", errors="replace")
+    # The probe emits thousands of short writes per field. A pipe can stall
+    # the child behind the reader under load, skewing host timeout results.
+    with tempfile.TemporaryFile(dir=destination.parent) as stream:
+        try:
+            result = subprocess.run([args.probe, path, str(args.steps), *PROFILE],
+                                    stdout=stream, stderr=subprocess.STDOUT,
+                                    timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            return {"stop": "timeout"}
+        stream.seek(0)
+        output = stream.read().decode("utf8", errors="replace")
     report = describe(output)
     report["exit"] = result.returncode
     if result.returncode and report["stop"] != "rejected":
