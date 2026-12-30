@@ -4,11 +4,11 @@ Use [main.omg](main.omg) to warm one headless console from a tape and [search.om
 
 ## Run a trial
 
-From the Nostalgia root, use Omega 0.1.0 `dc282c62` and the sibling Silicon checkout described in the [player guide](../../../docs/snes/README.md). The smoke test generates its own tiny cartridge. The gameplay examples require your own US Super Mario World image.
+From the Nostalgia root, use Omega `05825ff962779` and the sibling Silicon checkout described in the [player guide](../../../docs/snes/README.md). The smoke test generates its own tiny cartridge. The gameplay examples require your own US Super Mario World image.
 
 ```powershell
 omega build --offline --compare-tests --build-dir build/snes/search apps/snes/search/build.omg
-$app = "build/snes/search/omega-program.exe"
+$app = "build/snes/search/nostalgia_snes_search.exe"
 python apps/snes/search/smoke.py $app
 $rom = "Super Mario World (USA).zip"
 & $app verify 64 26 8 2934 148 tests/snes/island.sgc $rom
@@ -115,7 +115,7 @@ A later set of three compact batches at 24 threads with 256 tickets and 26 field
 
 ### W65C816 Tier 1 comparison
 
-US Super Mario World at field 2934, WRAM byte 148, Windows x86-64, Omega 0.1.0 `dc282c62`. These medians use three alternating trials per case on a shared i9-12900K. Both modes used the same executable, compact rollback, checkpoint, masks, headless video and audio. Each batch started with cold worker caches.
+US Super Mario World at field 2934, WRAM byte 148, Windows x86-64, Omega `05825ff962779`. These medians use three alternating trials per case on a shared i9-12900K. Both modes used the same executable, compact rollback, checkpoint, masks, headless video and audio. Each batch started with cold worker caches.
 
 | Workload | Threads | Compact | Tier 1 | Tier 1 change | Tier 1 probe / batch | Target |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
