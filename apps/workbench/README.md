@@ -11,9 +11,10 @@ apps/workbench/<model>/
 ├── build.omg        # Shared workbench state & view package
 ├── workbench.omg    # Main workbench controller
 ├── wasm/            # Wasm32 entry & exports (`build.omg`, `wasm_main.omg`)
-├── bundler/         # Offline HTML bundler using `{nostalgia_host_web}/web.omg`
 └── desktop/         # Optional native desktop runner (`build.omg`, `desktop_main.omg`)
 ```
+
+All single-file offline HTML studio pages are bundled via the shared bundler at [apps/workbench/common/studio_bundler/build.omg](common/studio_bundler/build.omg) (`nostalgia_studio_bundler <console_id> <input.wasm> <output.html>`).
 
 All physical 3D enclosure meshes, PCBs, and `.fab` circuits live under `consoles/<console>/hardware/` (`board/`, `circuits/`, `enclosure/`), never inside `apps/workbench/`.
 
@@ -30,4 +31,4 @@ All physical 3D enclosure meshes, PCBs, and `.fab` circuits live under `consoles
 | `scph1001/` | PlayStation 1 | `consoles/ps1/hardware/` |
 | `dol001/` | GameCube | `consoles/gamecube/hardware/` |
 | `rvl001/` | Wii | `consoles/wii/hardware/` |
-| `handheld_bundler/` | Shared GBC/GBA HTML bundler | `host/web/` |
+| `common/studio_bundler/` | Shared 12-console zero-DOM HTML bundler (`nostalgia_studio_bundler`) | `host/web/` |
