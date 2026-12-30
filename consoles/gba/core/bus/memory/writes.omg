@@ -1,0 +1,462 @@
+// Write dispatch for GbaHardwareBus and DMA. Flush visible pixels before mutating video memory.
+use {silicon_core}/bus.omg;
+use {silicon_execution}/code_generation.omg;
+use io/cartridge.omg;
+use bus/mmio_dispatch.omg as mmio;
+use ppu/ppu.omg;
+use bus/memory/storage.omg;
+use bus/memory/access.omg;
+use bus/memory/keypad.omg;
+use bus/memory/timing.omg;
+
+// Adaptive mid-scanline PPU raster flush: stays completely idle on normal
+// scanlines (`vcount >= 160` or `in_hblank` or `dot_x <= rendered_x`), and
+// automatically flushes `[rendered_x .. dot_x)` with the PREVIOUS PPU/palette
+// state whenever a game mutates visual PPU registers or Palette RAM mid-HDraw.
+machine flush_mid_scanline_if_visible<'mem>(
+    ctx: @mutable |storage|::GbaBus<'mem>,
+    master_cycle: u64
+)
+    reaches none {
+    let visible_hdraw: bool8 = (ctx.board.ppu.vcount < |ppu|::SCANLINES_VISIBLE) && (!ctx.board.ppu.in_hblank);
+    transition visible_hdraw {
+        false -> {},
+        true -> maybe_flush_span(ctx, master_cycle)
+    }
+
+    machine maybe_flush_span(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        master_cycle: u64
+    )
+        reaches none {
+        let elapsed: u32 = match master_cycle > ctx.board.ppu.last_sync_cycle {
+            true -> ((master_cycle - ctx.board.ppu.last_sync_cycle) & 0xFFFF_FFFFu64) as u32,
+            false -> 0u32
+        };
+        let cur_line_cyc: u32 = ctx.board.ppu.line_cycle +% elapsed;
+        let raw_dot_x: u32 = match cur_line_cyc >= |ppu|::CYCLES_VISIBLE_SCANLINE {
+            true -> 240u32,
+            false -> cur_line_cyc >> 2u32
+        };
+        let dot_x: u16 = (raw_dot_x & 0xFFFFu32) as u16;
+        transition dot_x > ctx.board.ppu.rendered_x {
+            false -> {},
+            true -> do_flush(ctx, dot_x)
+        }
+    }
+
+    machine do_flush(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        dot_x: u16
+    )
+        reaches none {
+        |ppu|::render_scanline_span(
+            @ctx.board.ppu,
+            ctx.board.ppu.vcount as u32,
+            ctx.board.ppu.rendered_x,
+            dot_x,
+            ctx.memory.palette_ram[..],
+            ctx.memory.vram[..],
+            ctx.memory.oam[..],
+            @mutable ctx.memory.framebuffer[..]
+        );
+        ctx.board.ppu.rendered_x = dot_x;
+    }
+}
+
+public machine gba_bus_write_raw<'mem>(
+    ctx: @mutable |storage|::GbaBus<'mem>,
+    access: |bus|::BusAccess,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none {
+    let region: u32 = (access.address >> 24u32) & 0xFFu32;
+    transition region {
+        0x03u32 -> write_iwram(ctx, access, value),
+        0x02u32 -> write_ewram(ctx, access, value),
+        0x04u32 -> write_mmio_region(ctx, access, value),
+        0x06u32 -> write_vram_region(ctx, access, value),
+        0x05u32 -> write_palette_region(ctx, access, value),
+        0x07u32 -> write_oam_region(ctx, access, value),
+        0x00u32 -> |bus|::ok_write(0u32),
+        0x08u32 -> write_rom_region(ctx, region, access, value),
+        0x09u32 -> write_rom_region(ctx, region, access, value),
+        0x0Au32 -> write_rom_region(ctx, region, access, value),
+        0x0Bu32 -> write_rom_region(ctx, region, access, value),
+        0x0Cu32 -> write_rom_region(ctx, region, access, value),
+        0x0Du32 -> write_rom_region(ctx, region, access, value),
+        0x0Eu32 -> write_save_region(ctx, access, value),
+        0x0Fu32 -> write_save_region(ctx, access, value),
+        _ -> |bus|::ok_write(0u32)
+    }
+
+    machine write_ewram(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let _stored: bool8 = match ctx.memory.ewram.length >= 262_144u64 {
+            true -> store_ewram_inline(ctx.memory.ewram, access.address, access.width, value),
+            false -> store_slice_fallback(ctx.memory.ewram, (access.address & 0x0003_FFFFu32) as u64, access.width, value)
+        };
+        let page_index: u64 = ((access.address & 0x0003_F000u32) >> 12u32) as u64;
+        _ = |code_generation|::record_code_write::<|storage|::CODE_PAGE_COUNT>(@mutable ctx.board.code_pages, page_index);
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 5u32,
+            |bus|::BusWidth::Doubleword64 -> 5u32,
+            _ -> 2u32
+        };
+        |bus|::ok_write(wait)
+    }
+
+    machine store_ewram_inline(
+        ew: @mutable [u8],
+        address: u32,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        requires ew.length >= 262_144u64
+        reaches none {
+        let a1: u64 = (address & 0x0003_FFFFu32) as u64;
+        let a2: u64 = (address & 0x0003_FFFEu32) as u64;
+        let a4: u64 = (address & 0x0003_FFFCu32) as u64;
+        match width {
+            |bus|::BusWidth::Byte8 -> {
+                ew[a1] = (value & 0xFFu32) as u8;
+            },
+            |bus|::BusWidth::Halfword16 -> {
+                ew[a2] = (value & 0xFFu32) as u8;
+                ew[a2 + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+            },
+            _ -> {
+                ew[a4] = (value & 0xFFu32) as u8;
+                ew[a4 + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+                ew[a4 + 2u64] = ((value >> 16u32) & 0xFFu32) as u8;
+                ew[a4 + 3u64] = ((value >> 24u32) & 0xFFu32) as u8;
+            }
+        };
+        true
+    }
+
+    machine write_iwram(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let _stored: bool8 = match ctx.memory.iwram.length >= 32_768u64 {
+            true -> store_iwram_inline(ctx.memory.iwram, access.address, access.width, value),
+            false -> store_slice_fallback(ctx.memory.iwram, (access.address & 0x0000_7FFFu32) as u64, access.width, value)
+        };
+        let page_index: u64 = 64u64 + (((access.address & 0x0000_7000u32) >> 12u32) as u64);
+        _ = |code_generation|::record_code_write::<|storage|::CODE_PAGE_COUNT>(@mutable ctx.board.code_pages, page_index);
+        |bus|::ok_write(0u32)
+    }
+
+    machine store_iwram_inline(
+        iw: @mutable [u8],
+        address: u32,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        requires iw.length >= 32_768u64
+        reaches none {
+        let a1: u64 = (address & 0x0000_7FFFu32) as u64;
+        let a2: u64 = (address & 0x0000_7FFEu32) as u64;
+        let a4: u64 = (address & 0x0000_7FFCu32) as u64;
+        match width {
+            |bus|::BusWidth::Byte8 -> {
+                iw[a1] = (value & 0xFFu32) as u8;
+            },
+            |bus|::BusWidth::Halfword16 -> {
+                iw[a2] = (value & 0xFFu32) as u8;
+                iw[a2 + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+            },
+            _ -> {
+                iw[a4] = (value & 0xFFu32) as u8;
+                iw[a4 + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+                iw[a4 + 2u64] = ((value >> 16u32) & 0xFFu32) as u8;
+                iw[a4 + 3u64] = ((value >> 24u32) & 0xFFu32) as u8;
+            }
+        };
+        true
+    }
+
+    machine store_slice_fallback(
+        mem: @mutable [u8],
+        offset: u64,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        reaches none {
+        |access|::write_to_slice_with_width(mem, offset, width, value);
+        true
+    }
+
+    machine write_mmio_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        transition access.address < 0x0400_0400u32 {
+            false -> |bus|::ok_write(0u32),
+            true -> dispatch_mmio_write(ctx, access, value)
+        }
+    }
+
+    machine dispatch_mmio_write(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let reg_offset: u32 = access.address & 0x03FFu32;
+        let is_visual_ppu_reg: bool8 = (reg_offset <= 0x056u32) && (reg_offset != 0x004u32) && (reg_offset != 0x005u32) && (reg_offset != 0x006u32)
+            && (reg_offset != 0x007u32);
+        match is_visual_ppu_reg {
+            true -> flush_mid_scanline_if_visible(ctx, access.master_cycle),
+            false -> {}
+        };
+        let outcome: |mmio|::MmioWriteOutcome = invoke_mmio_write(ctx, reg_offset, access.width, value, access.master_cycle);
+        match outcome.waitcnt_changed {
+            true -> apply_waitcnt_update(ctx.board),
+            false -> {}
+        };
+        match outcome.keycnt_changed {
+            true -> |keypad|::update_keypad_irq(ctx.board),
+            false -> {}
+        };
+        ctx.board.dma_pending_immediate = ctx.board.dma_pending_immediate || outcome.dma_immediate;
+        |timing|::prefetch_tick_free_cycles(ctx.board, 1u32);
+        |bus|::ok_write(0u32)
+    }
+
+    machine apply_waitcnt_update(
+        board: @mutable |storage|::GbaBoard
+    )
+        reaches none {
+        |timing|::refresh_waitstate_cache(board);
+        let pf_on: bool8 = |timing|::prefetch_enabled(board);
+        match !pf_on {
+            true -> |timing|::prefetch_reset(board),
+            false -> {}
+        };
+    }
+
+    machine invoke_mmio_write(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        reg_offset: u32,
+        width: |bus|::BusWidth,
+        value: u32,
+        master_cycle: u64
+    ) -> |mmio|::MmioWriteOutcome
+        reaches none {
+        mutable view: |mmio|::MmioView = |mmio|::MmioView {
+            ppu: @mutable ctx.board.ppu,
+            apu: @mutable ctx.board.apu,
+            dma: @mutable ctx.board.dma,
+            timers: @mutable ctx.board.timers,
+            sio: @mutable ctx.board.sio,
+            interrupts: @mutable ctx.board.interrupts,
+            keyinput: ctx.board.keyinput,
+            keycnt: @mutable ctx.board.keycnt,
+            waitcnt: @mutable ctx.board.waitcnt,
+            horizon_invalidated: @mutable ctx.board.horizon_invalidated,
+            in_bios: ctx.board.cpu_pc < 0x0000_4000u32
+        };
+        |mmio|::write_mmio_register(@mutable view, reg_offset, width, value, master_cycle)
+    }
+
+    machine write_palette_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        flush_mid_scanline_if_visible(ctx, access.master_cycle);
+        let offset: u64 = (access.address & 0x0000_03FFu32) as u64;
+        // Authentic GBA 8-bit palette write duplicates byte across the halfword.
+        let _written: bool8 = match access.width {
+            |bus|::BusWidth::Byte8 -> write_pal_byte_doubled(ctx.memory.palette_ram, offset, (value & 0xFFu32) as u8),
+            _ -> write_pal_normal(ctx.memory.palette_ram, offset, access.width, value)
+        };
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 1u32,
+            |bus|::BusWidth::Doubleword64 -> 1u32,
+            _ -> 0u32
+        };
+        |bus|::ok_write(wait)
+    }
+
+    machine write_pal_byte_doubled(
+        pal: @mutable [u8],
+        offset: u64,
+        byte_val: u8
+    ) -> bool8
+        reaches none {
+        let doubled: u16 = (byte_val as u16) | ((byte_val as u16) << 8u16);
+        |access|::slice_write_u16_le(pal, offset & 0x03FEu64, doubled);
+        true
+    }
+
+    machine write_pal_normal(
+        pal: @mutable [u8],
+        offset: u64,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        reaches none {
+        |access|::write_to_slice_with_width(pal, offset, width, value);
+        true
+    }
+
+    machine write_vram_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let raw_offset: u32 = access.address & 0x0001_FFFFu32;
+        let mode: u16 = ctx.board.ppu.dispcnt & |ppu|::DISPCNT_MODE_MASK;
+        let bitmap_unmapped: bool8 = (mode >= 3u16) && (raw_offset >= 0x0001_8000u32) && (raw_offset < 0x0001_C000u32);
+        let mirrored: u32 = match raw_offset >= 0x0001_8000u32 {
+            true -> raw_offset - 0x0000_8000u32,
+            false -> raw_offset
+        };
+        let obj_boundary: u32 = match mode >= 3u16 {
+            true -> 0x0001_4000u32,
+            false -> 0x0001_0000u32
+        };
+        let _written: bool8 = match bitmap_unmapped {
+            true -> false,
+            false ->
+                match access.width {
+                    |bus|::BusWidth::Byte8 -> write_vram_byte(ctx.memory.vram, mirrored, obj_boundary, (value & 0xFFu32) as u8),
+                    _ -> write_vram_normal(ctx.memory.vram, mirrored as u64, access.width, value)
+                }
+        };
+        let wait: u32 = match access.width {
+            |bus|::BusWidth::Word32 -> 1u32,
+            |bus|::BusWidth::Doubleword64 -> 1u32,
+            _ -> 0u32
+        };
+        |bus|::ok_write(wait)
+    }
+
+    machine write_vram_byte(
+        vram: @mutable [u8],
+        mirrored: u32,
+        obj_boundary: u32,
+        byte_val: u8
+    ) -> bool8
+        reaches none {
+        transition mirrored < obj_boundary {
+            false -> false,
+            true -> store_vram_doubled(vram, mirrored, byte_val)
+        }
+    }
+
+    machine store_vram_doubled(
+        vram: @mutable [u8],
+        mirrored: u32,
+        byte_val: u8
+    ) -> bool8
+        reaches none {
+        let doubled: u16 = (byte_val as u16) | ((byte_val as u16) << 8u16);
+        |access|::slice_write_u16_le(vram, (mirrored & 0x0001_FFFEu32) as u64, doubled);
+        true
+    }
+
+    machine write_vram_normal(
+        vram: @mutable [u8],
+        offset: u64,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> bool8
+        reaches none {
+        |access|::write_to_slice_with_width(vram, offset, width, value);
+        true
+    }
+
+    machine write_oam_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        // Authentic GBA hardware ignores 8-bit writes to OAM.
+        transition access.width {
+            |bus|::BusWidth::Byte8 -> |bus|::ok_write(0u32),
+            _ -> write_oam_wide(ctx, access, value)
+        }
+    }
+
+    machine write_oam_wide(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let offset: u64 = (access.address & 0x0000_03FFu32) as u64;
+        |access|::write_to_slice_with_width(ctx.memory.oam, offset, access.width, value);
+        ctx.board.ppu.oam_cache_valid = false;
+        |bus|::ok_write(0u32)
+    }
+
+    machine write_rom_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        region: u32,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let wait: u32 = |timing|::rom_wait_cycles(ctx.board.waitcnt, region, access.width, access.sequential);
+        let eeprom_hit: bool8 = |access|::is_eeprom_access(@$ctx.board, access.address);
+        transition eeprom_hit {
+            true -> write_eeprom_bit(ctx, value, wait),
+            false -> write_rom_gpio(ctx, access.address & 0x01FF_FFFFu32, value, wait)
+        }
+    }
+
+    machine write_eeprom_bit(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        value: u32,
+        wait: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        |cartridge|::cartridge_write_eeprom_bit(@mutable ctx.board.cartridge, ctx.memory.save_ram, (value & 1u32) as u16);
+        let save_busy: bool8 = |cartridge|::cartridge_is_save_busy(@ctx.board.cartridge);
+        ctx.board.horizon_invalidated = ctx.board.horizon_invalidated || save_busy;
+        |bus|::ok_write(wait)
+    }
+
+    machine write_rom_gpio(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        rom_offset: u32,
+        value: u32,
+        wait: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        |cartridge|::cartridge_write_rom_halfword(@mutable ctx.board.cartridge, rom_offset, (value & 0xFFFFu32) as u16);
+        |bus|::ok_write(wait)
+    }
+
+    machine write_save_region(
+        ctx: @mutable |storage|::GbaBus<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none {
+        let offset: u16 = (access.address & 0x0000_FFFFu32) as u16;
+        let lane_byte: u8 = match access.width {
+            |bus|::BusWidth::Byte8 -> (value & 0xFFu32) as u8,
+            _ -> (|access|::extract_lane_from_word(value, access.address, |bus|::BusWidth::Byte8) & 0xFFu32) as u8
+        };
+        |cartridge|::cartridge_write_save_byte(@mutable ctx.board.cartridge, ctx.memory.save_ram, offset, lane_byte);
+        let save_busy: bool8 = |cartridge|::cartridge_is_save_busy(@ctx.board.cartridge);
+        ctx.board.horizon_invalidated = ctx.board.horizon_invalidated || save_busy;
+        |bus|::ok_write(ctx.board.sram_wait)
+    }
+}
