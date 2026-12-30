@@ -1726,7 +1726,46 @@ cursor, credits and map appeared over a mostly black area. Check
 terrain rendering. The Demolition Man beta stayed solid red and silent
 at 4200 despite a matching header checksum. Sonic Jam 6 and the four
 Sonic Classic Collection images remained single-color and silent on
-both 2700-field tapes. These observations need further investigation.
+both 2700-field tapes. See the [collection follow-up](#jenesisds-collection-replays).
+
+## jEnesisDS collection replays
+
+The four Sonic Classic Collection images use an
+[alternate branch encoding](https://gbatemp.net/threads/sonic-classic-collection-dumps-and-opcode-fixes.565585/).
+Stepping the native board from power until the first line A or F
+instruction gave the addresses below. At each address the retail
+counterpart contains the corresponding branch. Across aligned words
+there are 14 such substitutions in Sonic & Knuckles, 23 in Sonic 2
+Rev A and 68 in Sonic 3. The Sonic 1 images differ substantially
+elsewhere. These comparisons do not establish identical revisions.
+
+| Collection image | First PC | Native word | Retail word | Movement at field 3600 |
+| --- | --- | --- | --- | --- |
+| Sonic & Knuckles | `$1368` | `$A6F6` | `$66F6` | Inside a loop with four rings |
+| Sonic 1 | `$107E` | `$A6F6` | `$66F6` | 200 points and two lives left |
+| Sonic 2 Rev A | `$033C` | `$F4FA` | `$64FA` | 300 points and 12 rings |
+| Sonic 3 | `$15F2` | `$A6F6` | `$66F6` | Past the plane introduction with 300 points and 16 rings |
+
+Use [`--jenesis`](README.md#jenesisds-branch-encoding), export NTSC,
+288,000,000 instructions and P2 released. With the standard six-field
+Start presses every 90 fields from 300 through 1025, both branches
+were paused. Their pictures and active sound counts held steady from
+2700 to 4500. Add Start at 1110–1115 to both tapes. From 1350 compare
+release with Right, adding B when the one-based field modulo 37 is
+less than six. Inspect at 2100 and 3600. All four released players
+remained at the start with zero rings and zero score. The movement
+runs showed scrolling, FM, DAC and PSG activity and no unmapped Z80
+accesses. Switching Right to Left at 3000 while keeping the B pulses
+changed all four pictures at 3600. Sonic & Knuckles had five rings
+and 100 points, Sonic 1 was back by the flowers, Sonic 2 had 400
+points near spikes and Sonic 3 was back by the waterfall. Sound
+fidelity, later levels and save persistence remain unverified.
+
+These are software compatibility results only. Native mode still gave
+four black, silent captures at 2700. All 1,703 native first-million
+reports matched the FIFO build, with 1,694 reaching the limit
+(1,650 of 1,659 distinct payloads). The four retail anchor pictures
+and sound counters matched at 6000.
 
 ## Remaining groups
 
