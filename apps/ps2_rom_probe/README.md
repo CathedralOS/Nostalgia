@@ -52,6 +52,8 @@ A separate local instruction trace of SCPH-39001 with Silicon `0402fa4` identifi
 
 A separate 100-million budget on SCPH-39001 reproduced the 30-million sample, then stopped after 32,952,267 retired instructions on a halfword write to `0xBA000008` at `0x8000D3D8`. These runs establish firmware execution through a delay. Neither completed SIF synchronization nor firmware boot has been demonstrated.
 
+A later SCPH-39001 paired reset with matching NVM reached a zero word write to `0x1000F510` after 44,904,910 EE instructions. Recording the [setup strobe](../../consoles/ps2/README.md#ee-memory-initialization) exposed a write of `0x40000000` to IPU_CTRL at 48,245,711. With [IPU reset](../../consoles/ps2/README.md#image-processing-unit), the next stop was a quadword input at `0x10007010` after 48,245,740 instructions. Both SIF flags read zero at each ten-million checkpoint and at the stop. Those samples do not rule out transitions between them.
+
 ## Exit codes
 
 | Exit | Meaning |
