@@ -6,7 +6,7 @@ Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video por
 
 ## Run the checks
 
-Use a sibling Silicon checkout with `processors/z80` and MC68000 ABCD, SBCD, RESET and STOP support for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
+Use a sibling Silicon checkout with `memory/two_wire_eeprom.omg`, `processors/z80` and MC68000 ABCD, SBCD, RESET and STOP support for the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks).
 
 ~~~sh
 omega build --offline --compare-tests media/cartridges/build.omg
@@ -87,7 +87,7 @@ build/genesis_raster/omega-program
 
 ## Integrated PSG
 
-The MC68000 writes to `$C00011`, `$C00013`, `$C00015` or `$C00017` by byte, or to the corresponding even address by word using its low byte. Reads and even-byte writes stop. The port works independently of the Z80 bus grant.
+The MC68000 writes to `$C00011`, `$C00013`, `$C00015` or `$C00017` by byte, or to the corresponding even address by word using its low byte. The same [mirrors](core/video/VDP.md) apply to banked Z80 writes. Even-byte writes complete without changing the PSG. Reads still stop on the MC68000. The port works independently of the Z80 bus grant. See Genesis Plus GX for [MC68000 lanes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L1449-L1459) and [Z80 lanes](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/membnk.c#L276-L302).
 
 [The PSG](core/audio/psg.omg) advances with the board. Call `psg_sample(@g)` for the instantaneous unsigned sum of three tone channels and one noise channel, from 0 through 32,764. The stereo mixer uses a bipolar signal for each channel after its first volume write. The half-wave polarity, register latch, counters, noise state and fractional clocks survive checkpoint copies. A CPU-only reset advances the PSG through the reset cycles and preserves the registers.
 
