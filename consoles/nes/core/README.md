@@ -4,7 +4,7 @@ Start at [console.omg](console.omg). `frame` drives the normal run loop. A debug
 
 | Follow a signal | Entry point | Where it goes |
 | --- | --- | --- |
-| Optional lifted loops | [tiers.omg](tiers.omg) | [Tiered runner](../../../apps/nes/jit/README.md), Silicon MOS blocks and bounded APU spans. The caller owns the cache and native dispatch outside snapshots. |
+| Optional lifted blocks | [tiers.omg](tiers.omg) | [Tiered runner](../../../apps/nes/jit/README.md), Silicon MOS blocks and bounded APU spans. The caller owns the cache and native dispatch outside snapshots. |
 | CPU read or write | [cpu_bus.omg](cpu_bus.omg) | CPU RAM, PPU registers, APU, [controller shift registers](controllers.omg), DMA and cartridge windows |
 | Clock and interrupt edges | [clocking.omg](clocking.omg) | PPU dots, APU clocks, cartridge counters and interrupt sampling |
 | Video dot | [video/ppu.omg](video/ppu.omg) | [Background fetch](video/background.omg), [OAM](video/oam.omg), [sprite evaluation](video/sprite_eval.omg), [output units](video/sprite.omg) and [scanout](video/scanout.omg) |
@@ -18,12 +18,15 @@ The frame loop asks [clocking.omg](clocking.omg) to start a burst on a settled N
 
 [visible_span](video/ppu.omg) groups aligned tiles through dot 248. [Background fetch](video/background.omg) keeps each A12 timestamp, and [sprite evaluation](video/sprite_eval.omg) runs four OAM pairs per tile. The regular scheduler takes over by dot 255. The frame driver drains pending video before returning. Standalone instruction steps and reference execution never start bursts.
 
-[Tiered execution](tiers.omg) can advance a compiled loop through
-sprite fetch and into later visible lines. [Video intervals](video/idle.omg)
-count possible MMC3 edges and keep both the last two background tiles
-and the final interrupt sampling dots. The caller owns the native
-library. Neither interactive stepping nor ordinary frame execution
-enables the headless grouping policy.
+[Tiered execution](tiers.omg) runs straight-line prefixes and direct
+transfers once and can repeat a compiled loop across visible lines.
+[Video intervals](video/idle.omg) bound possible MMC3 edges and preserve
+the final interrupt sampling dots. During headless execution, a complete
+line with no possible sprite-zero collision can skip background data
+until the two prefetch tiles. Settled vertical blank can defer dots
+within one line while the interrupt pipeline runs on every CPU cycle.
+The caller owns the native library. Interactive stepping and ordinary
+frame execution leave this headless grouping disabled.
 
 ## Following a cartridge write
 

@@ -10,7 +10,9 @@ $omega = (Get-Command omega -CommandType Application).Source
 & $omega build --offline --compare-tests --build-dir build/nes-jit/product apps/nes/jit/build.omg
 $runner = (Resolve-Path build/nes-jit/product/omega-program.exe).Path
 python apps/nes/jit/verify.py $runner --omega $omega --warm 10 --frames 30 --render 1
-python apps/nes/jit/verify.py $runner $rom --omega $omega --pairs 3 --cpu 20
+$cache = Join-Path $env:LOCALAPPDATA 'Nostalgia/nes-packs'
+python apps/nes/jit/verify.py $runner $rom --omega $omega --pairs 2 --cpu 20 --cache $cache
+python apps/nes/jit/cache_test.py $runner --omega $omega
 ```
 
 Set `$rom` to a local iNES file. Omitting it runs an in-memory test
@@ -30,40 +32,49 @@ Choose a valid logical CPU for the host.
 
 ```powershell
 $pack = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
-& $runner 2 480 500 0 1 tests/nes/fleet/run.pads $rom $omega $pack
+& $runner 2 480 500 0 1 tests/nes/fleet/run.pads $rom $omega $pack $cache
 ```
 
-Arguments are `TIER WARM FRAMES RENDER AUDIT INPUT IMAGE [OMEGA PACK_DIR]`.
+Arguments are `TIER WARM FRAMES RENDER AUDIT INPUT IMAGE [OMEGA PACK_DIR [CACHE_DIR]]`.
 Use 0 for burst, 1 for cached blocks, 2 for native compilation and 3 for
-the reference dot scheduler. Both switches take 0 or 1. The final two
-paths are only used by Tier 2. Supply a trusted compiler and a fresh,
-absolute, private directory per invocation. The host creates source and
-a build plan there with exclusive writes. Keep it to inspect generated
-code. The Python verifier cleans up its own temporary directories.
+the reference dot scheduler. Both switches take 0 or 1. Only Tier 2 uses
+the optional paths. Supply a trusted compiler and a fresh, absolute,
+private pack directory per invocation. The host uses exclusive writes.
+Keep this directory to inspect generated code.
 
-Tier 2 profiles Tier 1 during warmup, freezes up to eight entries, emits
-Omega and synchronously builds and loads one native library through the
-[shared host](../../../host/tier2/small_pack.omg). No pack is persisted
-for reuse. Missing candidates, build or load failure select Tier 1.
+Tier 2 profiles Tier 1 during warmup, freezes up to eight entries, then
+emits Omega. The [shared host](../../../host/tier2/README.md) can reuse
+a compiled library across processes when given the same private cache
+directory. **Anyone who can write the cache can run code as you.**
+Omit the last argument to compile on each launch. The verifier defaults
+to a temporary cache shared by its own subprocesses. Use `--cache` to
+retain it between runs. Each timed Tier 2 process must hit the cache.
+[cache_test.py](cache_test.py) checks cold loads, hits, damaged and
+truncated files and a source change under an unchanged ROM path.
+
+Missing candidates or a failed build or load select Tier 1.
 Check `native_ops` and `cached_ops` for the measured window. Divide
-`ticks` and `compile_ticks` by `hz` for measured seconds and separate
-source generation, build and load latency.
+`ticks` by `hz` for measured seconds. The separate `compile_ticks`
+(`build` in the verifier) covers preparation, including source generation,
+cache lookup, compilation on a miss and library loading. A successful
+restore reports `cache_hit=1`.
 
 ## Execution scope
 
-[tiers.omg](../../../consoles/nes/core/tiers.omg) probes repeated and
-backward PCs in settled NTSC visible intervals on simple cartridge
-mappings. Silicon MOS caches up to eight instructions followed by a
-direct jump or same-page branch back to the head. It supports immediate,
-zero-page and stable zero-page X accumulator operations plus INX, DEX,
-INY and DEY. Mixing indexed and unindexed RAM operands, changing the
-index inside an indexed loop or crossing a bank boundary selects
-ordinary stepping. Every positive lookup validates both the physical
-PRG mapping and the bytes including any branch dummy read.
+[tiers.omg](../../../consoles/nes/core/tiers.omg) probes likely control
+transfers during settled NTSC visible intervals on simple mappings.
+Silicon MOS decodes up to eight body instructions, with an optional
+absolute jump or same-page conditional branch. A straight-line prefix
+needs at least three instructions. Non-looping blocks run once. Each
+positive lookup checks the physical PRG mapping and code bytes,
+including the branch dummy read. The lifter accepts accumulator and
+register operations, transfers, flag changes and selected immediate,
+zero-page and stable zero-page X operands. Mixed indexed and unindexed
+RAM, unstable indexing or a bank boundary limit the decoded span.
 
 Tier 1 runs a decoded block until a branch exits or the current
 visible interval ends. Tier 2 emits specialized code for each hot
-loop using the shared host's 128-word state and memory calling
+block using the shared host's 128-word state and memory calling
 convention. A single LDA poll can collapse all taken iterations into
 one load and flag update because the board guarantees stable RAM.
 A compiled entry can span up to eight visible scanlines. [Video
@@ -77,7 +88,10 @@ Both accelerated modes omit intermediate headless tile data when
 sprite-zero collision is impossible and two later complete tiles
 replace every shift-register bit before observation. They retain the
 OAM comparisons, scroll changes, mapper address edges and final
-sprite status sample. Rendering still performs pixel output.
+sprite status sample. Complete hidden lines can advance directly to
+sprite evaluation and prefetch. Ordinary instructions in the tiered
+driver can defer video through sprite fetch and settled vertical blank
+within a scanline. Rendering still performs pixel output.
 
 The compiler and library loader run in the app. Other boards can
 reuse the MOS lifter by providing their own memory, timing and interrupt
@@ -87,63 +101,48 @@ No host handles or decoded instructions enter snapshots.
 
 ## Headless measurements
 
-Windows x86–64, Core i9–12900K, logical CPU 20, Omega 0.1.0 dc282c62.
+Windows x86-64, Core i9-12900K, logical CPU 20, Omega 0.1.0 dc282c62.
 US images with [run.pads](../../../tests/nes/fleet/run.pads), 480 warmup
-fields and 500 measured fields. Six timings per tier in orders 012210,
-210012 and 012210. [Raw samples](benchmark.csv) include every timing
-round and exclude the preceding audit. The burst control uses the same
-executable, ROM loader, input and reporting with lifting disabled.
+fields and 500 measured fields. The burst control uses the same executable,
+ROM loader, input and reporting with lifting disabled. Each game passed
+the headless and rendered reference checks over 980 fields.
 
-| Image | Burst fps | Tier 1 fps | Tier 2 fps | Tier 2 vs burst | Tier 2 vs Tier 1 |
-| ––– | –––: | –––: | –––: | –––: | –––: |
-| Contra | 230.5 | 372.5 | 413.2 | +79.3% | +10.9% |
-| Super Mario Bros. 3 | 274.9 | 368.1 | 445.0 | +61.9% | +20.9% |
+[Raw samples](cache-benchmark.csv) include four timings per tier in
+orders 012210 and 210012 per variant. The audit before timing each image
+populated a fresh cache. Every timed native process reused its pack.
+The table uses the final `edges` variant. Rates divide measured fields
+by mean wall time after warmup and pack preparation.
 
-Rates divide measured fields by mean wall time after warmup and compilation.
-Geometric mean throughput gains against burst were 47.1% for cached
-execution and 70.3% for native execution. Native execution exceeded
-cached execution by 15.8%. The target was 50% over burst. The host was
-under variable load, so compare tiers within this set of runs.
+| Image | Burst fps | Tier 1 fps | Tier 2 fps | Tier 2 / burst | Tier 2 / Tier 1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Contra | 281.9 | 533.4 | 678.4 | 2.41x | 1.27x |
+| Super Mario Bros. 3 | 336.2 | 518.3 | 633.8 | 1.88x | 1.22x |
 
-| Image | Burst Mcycles | Tier 1 Mcycles | Tier 2 Mcycles | Tier 1 guest ops | Tier 2 guest ops |
-| ––– | –––: | –––: | –––: | –––: | –––: |
-| Contra | 3411 | 2540 | 1867 | 1,979,968 | 2,995,136 |
-| Super Mario Bros. 3 | 3570 | 2657 | 2059 | 2,167,048 | 2,980,892 |
+The geometric mean was 2.13x burst and 1.25x Tier 1. Mario fell short
+of 2x wall throughput. Host load varied throughout. Compare tiers within
+a run and treat small differences with caution. The [previous loop-only
+benchmark](benchmark.csv) used a fresh build on every native launch.
 
-These are means of the measured–window CPU cycle estimates. Guest ops
-count instructions retired by each accelerator, excluding normal stepping.
-Windows process counts exclude the child compiler. Across both images
-Tier 2 delivered 32.5% more work per measured CPU cycle than Tier 1.
-Counting the full parent process including warmup, this fell to 12.8%.
+| Image | Burst Mcycles | Tier 1 Mcycles | Tier 2 Mcycles | Tier 2 / burst work per cycle |
+| --- | ---: | ---: | ---: | ---: |
+| Contra | 3389 | 2136 | 1552 | 2.18x |
+| Super Mario Bros. 3 | 3563 | 2278 | 1738 | 2.05x |
 
-### Compilation and short runs
+These are mean measured-window CPU cycle estimates. Windows parent
+process counts exclude the child compiler. The `shared` rows capture
+the preceding run before tightening the MMC3 interrupt deadline.
+With the tighter bound Mario retired 3,037,538 native guest instructions
+instead of 3,001,728 and averaged 1,738 Mcycles versus 1,802. Contra
+uses mapper 2 and retired 3,225,061 native instructions in both runs.
 
-| Image | Median compile | Compile range | Median process seconds for burst / Tier 1 / Tier 2 |
-| ––– | –––: | –––: | –––: |
-| Contra | 2.20 s | 1.29–36.33 s | 4.69 / 3.13 / 5.12 |
-| Super Mario Bros. 3 | 1.59 s | 1.31–31.98 s | 4.09 / 2.97 / 4.16 |
+### Startup and short runs
 
-Tier 1 finished these short runs fastest. Every native trial started
-with a fresh directory and paid for compilation. No persistent library
-cache was used. The two long compiler stalls are included in the CSV.
+| Image | Cold preparation (one audit) | Median hit preparation | Mean process seconds for burst / Tier 1 / Tier 2 |
+| --- | ---: | ---: | ---: |
+| Contra | 1.754 s | 13.6 ms | 3.67 / 2.08 / 2.07 |
+| Super Mario Bros. 3 | 1.459 s | 19.3 ms | 3.20 / 2.05 / 2.03 |
 
-### What changed during tuning
-
-A single pass per iteration with the same input tracked whole parent
-process cycles, including warmup. These exploratory runs used an earlier
-host adapter before the shared pack compiler landed.
-
-| Tier 2 iteration | Contra Mcycles | Mario 3 Mcycles |
-| ––– | –––: | –––: |
-| Initial accumulator loops | 6052 | 6072 |
-| Register and indexed coverage, stable load folding | 6040 | 6156 |
-| Extend safe execution through sprite fetch | 5471 | 5867 |
-| Omit unobserved headless tile data | 5047 | 5246 |
-| Bound execution across visible lines using the shared compiler | 4685 | 4910 |
-| Group OAM misses and remaining headless bursts | 4430 | 4749 |
-
-Coverage alone had little effect on these polling loops. The main gain
-came from running to a device deadline and reducing work between
-observable events. Headless and rendered audits agreed with the reference
-over 980 fields for both images. A missing compiler reproduced the Mario
-3 headless digest using cached execution.
+The hit avoids compilation. The 480 fields of profiling still run in
+each process. Counting the full launch through exit, warm-cache Tier 2
+averaged 1.67x burst and 1.01x Tier 1 by geometric mean. Reusing a pack
+does little for the steady-state rate once native code is loaded.
