@@ -1,9 +1,11 @@
 # Mode 5 sprite composition
 
 [The sprite renderer](sprites.omg) accepts the same immutable VDP snapshot,
-PAL flag and zero-based display row as the [plane renderer](PLANES.md). It
-calls that renderer first. Neither API advances the guest or changes VDP
-status. Reuse the output buffer across rows.
+PAL flag and zero-based display row as the [plane renderer](PLANES.md).
+The plane renderer writes the winning background pixels directly into the
+sprite line through a compile-time output binding. Each active pixel starts
+with sprite entry 255 before sprite evaluation. Neither API advances the
+guest or changes VDP status. Reuse the output buffer across rows.
 
 ```omega
 use core/planes.omg;
