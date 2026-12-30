@@ -1,0 +1,889 @@
+// Nintendo 64 Headless CLI Runner (`apps/cli/runners/n64/n64.omg`).
+//
+// Full parity with `apps/cli/runners/ps1/`:
+//   - `.z64`/`.v64`/`.n64` auto-normalization & CIC-6101..6106 + Save HW detection
+//   - `--tier2` live Fused Tier-2 VR4300 execution (SHA-256 `pack_cache.omg`)
+//   - `--tier2-out <dir>` zero-`Unsafe` `Provider<Vr4300Tier2Pack>` component export
+//   - `--gb-rom <path>` live `NUS-019` Transfer Pak docking onto `consoles/gbc/core`
+//   - `--capture` / `--dump-ppm <path>` native VI resolution (320x240 or 640x480i)
+//   - `--inspect` & `--diag` hardware state reporting
+//   - `nostalgia tas <movie.i64m> --rom <rom> [--verify] [--tier2]` bit-exact replay
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/native_execution_authority.omg as native_images;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {silicon_core}/fault.omg as silicon_fault;
+use {nostalgia_runtime_machines}/machines.omg;
+use {nostalgia_media_cartridges}/n64_header.omg as n64_hdr;
+use {nostalgia_host_graphics}/graphics.omg as gfx;
+use {nostalgia_host_tier2}/vr4300_loader.omg as vr4300_t2;
+use {nostalgia_console_n64}/console.omg as n64;
+use {nostalgia_console_n64}/state/tas_movie.omg as n64_tas;
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/pif/pif.omg as n64_pif;
+use {nostalgia_gbc_core}/memory.omg as gbc_mem;
+use cli.omg;
+use runners/n64/tier2.omg as n64_t2;
+use runners/report.omg;
+
+const MAX_GBC_ROM_BYTES: u64 = 4_194_304u64;
+
+data CliTransferPak {
+    active: bool8;
+    cart: |gbc_mem|::CartridgeState;
+    rom_len: u64;
+    reads: u64;
+    writes: u64;
+}
+
+public machine cic_chip_label(cic: |n64_pif|::CicChip) -> @[u8] reaches none {
+    transition cic {
+        |n64_pif|::CicChip::Cic6101 -> "CIC-NUS-6101",
+        |n64_pif|::CicChip::Cic6102 -> "CIC-NUS-6102",
+        |n64_pif|::CicChip::Cic6103 -> "CIC-NUS-6103",
+        |n64_pif|::CicChip::Cic6105 -> "CIC-NUS-6105",
+        |n64_pif|::CicChip::Cic6106 -> "CIC-NUS-6106"
+    }
+}
+
+public machine save_hw_label(kind: |n64_core|::SaveHardwareKind) -> @[u8] reaches none {
+    transition kind {
+        |n64_core|::SaveHardwareKind::Eeprom4K -> "EEPROM 4 Kbit (512 B)",
+        |n64_core|::SaveHardwareKind::Eeprom16K -> "EEPROM 16 Kbit (2 KiB)",
+        |n64_core|::SaveHardwareKind::Sram32K -> "SRAM 256 Kbit (32 KiB)",
+        |n64_core|::SaveHardwareKind::FlashRam128K -> "FlashRAM 1 Mbit (128 KiB)"
+    }
+}
+
+machine service_cli_transfer_pak(
+    tpak: @mutable CliTransferPak,
+    console: @mutable |n64|::N64Console,
+    gbc: @mutable |gbc_mem|::GbcMemory,
+    gb_rom: @[u8]
+)
+    reaches none
+{
+    let ready: bool8 = tpak.active && console.pif.tpak_pending && (console.pif.tpak_port == 0u8);
+    transition ready {
+        false -> {},
+        true -> dispatch_tx(tpak, console, gbc, gb_rom)
+    }
+
+    machine dispatch_tx(
+        tpak: @mutable CliTransferPak,
+        console: @mutable |n64|::N64Console,
+        gbc: @mutable |gbc_mem|::GbcMemory,
+        gb_rom: @[u8]
+    )
+        reaches none
+    {
+        let base_addr: u16 = console.pif.tpak_gb_addr;
+        transition console.pif.tpak_is_write {
+            true -> do_write(tpak, console, gbc, base_addr),
+            false -> do_read(tpak, console, gbc, gb_rom, base_addr)
+        }
+    }
+
+    machine do_write(
+        tpak: @mutable CliTransferPak,
+        console: @mutable |n64|::N64Console,
+        gbc: @mutable |gbc_mem|::GbcMemory,
+        base_addr: u16
+    )
+        reaches none
+    {
+        write_bytes(tpak, console, gbc, base_addr, 0u64);
+        |n64_pif|::pif_complete_tpak_write(@mutable console.pif);
+        tpak.writes = tpak.writes +% 1u64;
+    }
+
+    machine write_bytes(
+        tpak: @mutable CliTransferPak,
+        console: @mutable |n64|::N64Console,
+        gbc: @mutable |gbc_mem|::GbcMemory,
+        base_addr: u16,
+        off: u64
+    )
+        requires off <= 32u64
+        terminates by 32u64 - off
+        reaches none
+    {
+        transition off < 32u64 {
+            false -> {},
+            true -> step_w(tpak, console, gbc, base_addr, off)
+        }
+        machine step_w(
+            tpak: @mutable CliTransferPak,
+            console: @mutable |n64|::N64Console,
+            gbc: @mutable |gbc_mem|::GbcMemory,
+            base_addr: u16,
+            off: u64
+        )
+            requires off < 32u64
+            terminates by 32u64 - off
+            reaches none
+        {
+            let addr: u16 = base_addr +% (off as u16);
+            let bv: u8 = console.pif.tpak_buf[off];
+            match {
+                addr < 0x8000u16 -> |gbc_mem|::cart_write_rom(@mutable tpak.cart, addr, bv),
+                (addr >= 0xA000u16) && (addr < 0xC000u16) -> |gbc_mem|::cart_write_sram(@mutable tpak.cart, gbc, addr, bv),
+                _ -> {}
+            };
+            write_bytes(tpak, console, gbc, base_addr, off + 1u64);
+        }
+    }
+
+    machine do_read(
+        tpak: @mutable CliTransferPak,
+        console: @mutable |n64|::N64Console,
+        gbc: @|gbc_mem|::GbcMemory,
+        gb_rom: @[u8],
+        base_addr: u16
+    )
+        reaches none
+    {
+        mutable page: [u8; 32];
+        read_bytes(@tpak.cart, gbc, gb_rom, base_addr, @mutable page, 0u64);
+        |n64_pif|::pif_complete_tpak_read(@mutable console.pif, @page);
+        tpak.reads = tpak.reads +% 1u64;
+    }
+
+    machine read_bytes(
+        cart: @|gbc_mem|::CartridgeState,
+        gbc: @|gbc_mem|::GbcMemory,
+        gb_rom: @[u8],
+        base_addr: u16,
+        dst: @mutable [u8; 32],
+        off: u64
+    )
+        requires off <= 32u64
+        terminates by 32u64 - off
+        reaches none
+    {
+        transition off < 32u64 {
+            false -> {},
+            true -> step_r(cart, gbc, gb_rom, base_addr, dst, off)
+        }
+        machine step_r(
+            cart: @|gbc_mem|::CartridgeState,
+            gbc: @|gbc_mem|::GbcMemory,
+            gb_rom: @[u8],
+            base_addr: u16,
+            dst: @mutable [u8; 32],
+            off: u64
+        )
+            requires off < 32u64
+            terminates by 32u64 - off
+            reaches none
+        {
+            let addr: u16 = base_addr +% (off as u16);
+            dst[off] = match {
+                addr < 0x8000u16 -> |gbc_mem|::cart_read_rom(cart, gb_rom, addr),
+                (addr >= 0xA000u16) && (addr < 0xC000u16) -> |gbc_mem|::cart_read_sram(cart, gbc, addr),
+                _ -> 0xFFu8
+            };
+            read_bytes(cart, gbc, gb_rom, base_addr, dst, off + 1u64);
+        }
+    }
+}
+
+machine copy_rom_bytes(src: @[u8], dst: @mutable [u8]) reaches none {
+    let limit: u64 = match src.length <= dst.length { true -> src.length, false -> dst.length };
+    step(src, dst, 0u64, limit);
+
+    machine step(src: @[u8], dst: @mutable [u8], idx: u64, limit: u64)
+        requires limit <= src.length && limit <= dst.length && idx <= limit
+        terminates by limit - idx
+        reaches none
+    {
+        transition idx < limit {
+            false -> {},
+            true -> copy_one(src, dst, idx, limit)
+        }
+    }
+
+    machine copy_one(src: @[u8], dst: @mutable [u8], idx: u64, limit: u64)
+        requires limit <= src.length && limit <= dst.length && idx < limit
+        terminates by limit - idx
+        reaches none
+    {
+        dst[idx] = src[idx];
+        step(src, dst, idx + 1u64, limit);
+    }
+}
+
+public machine run_n64_rom(
+    rom_bytes: @[u8],
+    input_path: @[u8],
+    config: @|cli|::CliConfig
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    let norm_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(rom_bytes.length);
+    transition norm_alloc {
+        |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating N64 normalized ROM buffer"),
+        |pages|::ZeroedAllocation::Ready { storage } -> blocks? hold_norm_rom(rom_bytes, input_path, config, move storage)
+    }
+
+    machine hold_norm_rom(
+        rom_bytes: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        rom_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable rom_buf: |pages|::PageBuffer<u8> = move rom_storage;
+        let rom_mut: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rom_buf);
+        let safe_len: u64 = match rom_bytes.length <= rom_mut.length { true -> rom_bytes.length, false -> rom_mut.length };
+        copy_rom_bytes(rom_bytes, @mutable rom_mut[0u64..safe_len]);
+        _ = |n64_hdr|::normalize_n64_rom_to_z64_in_place(@mutable rom_mut[0u64..safe_len]);
+
+        let con_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(size_of::<|n64|::N64Console>());
+        let code: i32 = match con_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating N64Console"),
+            |pages|::ZeroedAllocation::Ready { storage as con_storage } ->
+                blocks? hold_n64_console(@rom_mut[0u64..safe_len], input_path, config, move con_storage)
+        };
+        |pages|::release_plain::<u8>(move rom_buf);
+        code
+    }
+
+    machine hold_n64_console(
+        rom_z64: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        con_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable con_buf: |pages|::PageBuffer<u8> = move con_storage;
+        let console: @mutable |n64|::N64Console = |unsafe|::borrow_mutable_at::<|n64|::N64Console>(con_buf.base);
+        $console = |n64|::create_console(|machines|::make_machine_id(0u32), |n64|::default_deterministic_profile(true));
+        let code: i32 = blocks? alloc_rdram(console, rom_z64, input_path, config);
+        |pages|::release_plain::<u8>(move con_buf);
+        code
+    }
+
+    machine alloc_rdram(
+        console: @mutable |n64|::N64Console,
+        rom_z64: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let rdram_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(|n64|::N64_RDRAM_8MB_BYTES);
+        transition rdram_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating N64 RDRAM"),
+            |pages|::ZeroedAllocation::Ready { storage as rdram_storage } -> blocks? hold_rdram(console, rom_z64, input_path, config, move rdram_storage)
+        }
+    }
+
+    machine hold_rdram(
+        console: @mutable |n64|::N64Console,
+        rom_z64: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        rdram_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable rdram_buf: |pages|::PageBuffer<u8> = move rdram_storage;
+        let hidden_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(|n64|::N64_RDRAM_HIDDEN_BYTES);
+        let code: i32 = match hidden_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating N64 hidden RDRAM"),
+            |pages|::ZeroedAllocation::Ready { storage as hidden_storage } ->
+                blocks? hold_hidden(console, |pages|::as_mut_slice::<u8>(@mutable rdram_buf), rom_z64, input_path, config, move hidden_storage)
+        };
+        |pages|::release_plain::<u8>(move rdram_buf);
+        code
+    }
+
+    machine hold_hidden(
+        console: @mutable |n64|::N64Console,
+        rdram: @mutable [u8],
+        rom_z64: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        hidden_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable hidden_buf: |pages|::PageBuffer<u8> = move hidden_storage;
+        let sram_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(|n64|::N64_SRAM_128KB_BYTES);
+        let code: i32 = match sram_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating N64 SRAM/FlashRAM"),
+            |pages|::ZeroedAllocation::Ready { storage as sram_storage } ->
+                blocks? hold_sram_and_tpak(console, rdram, |pages|::as_mut_slice::<u8>(@mutable hidden_buf), rom_z64, input_path, config, move sram_storage)
+        };
+        |pages|::release_plain::<u8>(move hidden_buf);
+        code
+    }
+
+    machine hold_sram_and_tpak(
+        console: @mutable |n64|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom_z64: @[u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        sram_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable sram_buf: |pages|::PageBuffer<u8> = move sram_storage;
+        let gb_cap: u64 = match config.has_gb_rom { true -> MAX_GBC_ROM_BYTES, false -> 4096u64 };
+        let gb_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(gb_cap);
+        let code: i32 = match gb_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating Transfer Pak GB/GBC ROM buffer"),
+            |pages|::ZeroedAllocation::Ready { storage as gb_storage } ->
+                blocks? exec_n64(console, rdram, hidden, rom_z64, |pages|::as_mut_slice::<u8>(@mutable sram_buf), input_path, config, move gb_storage)
+        };
+        |pages|::release_plain::<u8>(move sram_buf);
+        code
+    }
+
+    machine step_n64_frames(
+        console: @mutable |n64|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom_z64: @[u8],
+        sram: @mutable [u8],
+        tpak: @mutable CliTransferPak,
+        gbc: @mutable |gbc_mem|::GbcMemory,
+        gb_rom: @[u8],
+        t2_ctx: @mutable |vr4300_t2|::LoadedVr4300HostCtx,
+        use_t2: bool8,
+        remaining: u64
+    )
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 {
+            false -> {},
+            true -> step_one(console, rdram, hidden, rom_z64, sram, tpak, gbc, gb_rom, t2_ctx, use_t2, remaining)
+        }
+
+        machine step_one(
+            console: @mutable |n64|::N64Console,
+            rdram: @mutable [u8],
+            hidden: @mutable [u8],
+            rom_z64: @[u8],
+            sram: @mutable [u8],
+            tpak: @mutable CliTransferPak,
+            gbc: @mutable |gbc_mem|::GbcMemory,
+            gb_rom: @[u8],
+            t2_ctx: @mutable |vr4300_t2|::LoadedVr4300HostCtx,
+            use_t2: bool8,
+            remaining: u64
+        )
+            requires remaining > 0u64
+            terminates by remaining
+            reaches none
+        {
+            match use_t2 {
+                true -> {
+                    _ = |n64_core|::run_n64_until_frame_tier2::<|vr4300_t2|::LoadedVr4300HostCtx, |n64_t2|::CliN64Tier2Dispatch>(
+                        t2_ctx, console, rdram, hidden, rom_z64, sram, |n64|::N64_DEFAULT_FRAME_STEP_BUDGET
+                    );
+                },
+                false -> {
+                    _ = |n64|::step_frame(console, rdram, hidden, rom_z64, sram, |n64|::N64_DEFAULT_FRAME_STEP_BUDGET);
+                }
+            };
+            service_cli_transfer_pak(tpak, console, gbc, gb_rom);
+            step_n64_frames(console, rdram, hidden, rom_z64, sram, tpak, gbc, gb_rom, t2_ctx, use_t2, remaining - 1u64);
+        }
+    }
+
+    machine exec_n64(
+        console: @mutable |n64|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom_z64: @[u8],
+        sram: @mutable [u8],
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        gb_storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        mutable gb_buf: |pages|::PageBuffer<u8> = move gb_storage;
+        let gb_mut: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable gb_buf);
+        let profile: |n64|::N64DeterministicProfile = |n64|::default_deterministic_profile(true);
+        |n64|::init_console(console, |machines|::make_machine_id(0u32), profile);
+        let boot: |n64|::N64BootResult = |n64|::boot_rom_cartridge(console, rdram, rom_z64);
+        match config.force_tier0 {
+            true -> { console.tier1_disabled = true; },
+            false -> {}
+        };
+
+        // Optional NUS-019 Transfer Pak GB/GBC cartridge docking (`--gb-rom <path>`).
+        let dummy_rom: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+        mutable tpak: CliTransferPak = CliTransferPak {
+            active: false,
+            cart: |gbc_mem|::detect_cartridge(@dummy_rom[..]),
+            rom_len: 0u64,
+            reads: 0u64,
+            writes: 0u64
+        };
+        mutable gbc_m: |gbc_mem|::GbcMemory;
+        |gbc_mem|::reset_memory(@mutable gbc_m, true);
+        match config.has_gb_rom {
+            true -> {
+                let gb_path: @[u8] = |cli|::cli_path_view(@config.gb_rom_path);
+                let gb_sz: |cli|::FileSizeResult = blocks? |cli|::query_file_size(gb_path);
+                let want_gb: u64 = match gb_sz.valid && (gb_sz.size_bytes >= 32768u64) && (gb_sz.size_bytes <= gb_mut.length) {
+                    true -> gb_sz.size_bytes,
+                    false -> 0u64
+                };
+                match want_gb > 0u64 {
+                    true -> {
+                        let got_gb: u64 = blocks? |cli|::read_prefix_from_path(gb_path, @mutable gb_mut[0u64..want_gb]);
+                        match got_gb == want_gb {
+                            true -> {
+                                tpak.cart = |gbc_mem|::detect_cartridge(@gb_mut[0u64..got_gb]);
+                                tpak.rom_len = got_gb;
+                                tpak.active = true;
+                                _ = |n64|::set_controller_pak(console, 0u64, |n64_pif|::ControllerPakKind::TransferPak);
+                                _ = |n64|::set_transfer_pak_cart_present(console, 0u64, true);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        let gb_view: @[u8] = @gb_mut[0u64..match tpak.rom_len <= gb_mut.length { true -> tpak.rom_len, false -> 0u64 }];
+
+        match config.inspect_mode {
+            true -> print_n64_inspect_banner(@boot, rom_z64.length),
+            false -> {}
+        };
+
+        let start_inst: |time|::Instant = |time|::instant_now();
+        let warmup_frames: u64 = match config.enable_tier2 && !config.force_tier0 {
+            true -> match config.frames > 90u64 { true -> 90u64, false -> config.frames },
+            false -> config.frames
+        };
+        let rem_frames: u64 = config.frames - warmup_frames;
+        mutable empty_ctx: |vr4300_t2|::LoadedVr4300HostCtx = |vr4300_t2|::lookup_vr4300_host_ctx(0u64);
+        step_n64_frames(console, rdram, hidden, rom_z64, sram, @mutable tpak, @mutable gbc_m, gb_view, @mutable empty_ctx, false, warmup_frames);
+
+        mutable t2_pack: |vr4300_t2|::LoadedVr4300Pack = |vr4300_t2|::LoadedVr4300Pack { valid: false, cache_hit: false, image_handle: 0u64, slot_count: 0u64, .. };
+        match config.enable_tier2 && !config.force_tier0 && (rem_frames > 0u64) {
+            true -> {
+                t2_pack = blocks? |n64_t2|::activate_n64_cli_tier2(console, @rdram[..], @"/tmp/nostalgia_cli_n64_t2" [..]);
+                let use_t2: bool8 = t2_pack.valid && (t2_pack.slot_count > 0u64);
+                mutable live_ctx: |vr4300_t2|::LoadedVr4300HostCtx = |vr4300_t2|::lookup_vr4300_host_ctx(t2_pack.image_handle);
+                step_n64_frames(console, rdram, hidden, rom_z64, sram, @mutable tpak, @mutable gbc_m, gb_view, @mutable live_ctx, use_t2, rem_frames);
+            },
+            false -> {}
+        };
+        let elapsed_us: u64 = |report|::duration_to_us(|time|::elapsed_since(start_inst));
+
+        match config.has_tier2_out {
+            true -> blocks? |n64_t2|::export_n64_cli_tier2_provider_pack(@$console, @rdram[..], config),
+            false -> {}
+        };
+        _ = blocks? |vr4300_t2|::close_vr4300_pack(t2_pack);
+
+        let session_cycles: u64 = |report|::advance_session_for_frames(|machines|::ConsoleKind::N64, |report|::NTSC_FRAME_PS, config.frames);
+        let is_hi: bool8 = console.io.vi_width >= 400u32;
+        let width: u32 = match is_hi { true -> 640u32, false -> |n64|::N64_SCREEN_WIDTH };
+        let height: u32 = match is_hi { true -> 480u32, false -> |n64|::N64_SCREEN_HEIGHT };
+        let rgba_len: u64 = (width as u64) *% (height as u64) *% 4u64;
+        let rgba_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(rgba_len);
+        let code: i32 = match rgba_alloc {
+            |pages|::ZeroedAllocation::Failed -> |cli|::fail_error("failed allocating N64 RGBA8 buffer"),
+            |pages|::ZeroedAllocation::Ready { storage as rgba_storage } ->
+                blocks? finish_n64(@$console, @boot, @t2_pack, @tpak, @rdram[..], @hidden[..], width, height, input_path, config, elapsed_us, session_cycles, move rgba_storage)
+        };
+        |pages|::release_plain::<u8>(move gb_buf);
+        code
+    }
+
+    machine print_n64_inspect_banner(boot: @|n64|::N64BootResult, rom_len: u64)
+        reaches |proc_auth|::StandardOutput
+    {
+        |console|::Console::write("N64 Inspect  : CIC=");
+        |console|::Console::write(cic_chip_label(boot.cic));
+        |console|::Console::write(" | Save=");
+        |console|::Console::write(save_hw_label(boot.save_hardware));
+        |console|::Console::write(" | Entry=");
+        |cli|::write_hex_u32(boot.header.program_counter);
+        |console|::Console::write(" | CRC1=");
+        |cli|::write_hex_u32(boot.header.crc1);
+        |console|::Console::write(" CRC2=");
+        |cli|::write_hex_u32(boot.header.crc2);
+        |console|::Console::write(" | Size=");
+        |cli|::write_dec_u64(rom_len);
+        |console|::Console::write_line(" B");
+    }
+
+    machine finish_n64(
+        console: @|n64|::N64Console,
+        boot: @|n64|::N64BootResult,
+        t2_pack: @|vr4300_t2|::LoadedVr4300Pack,
+        tpak: @CliTransferPak,
+        rdram: @[u8],
+        hidden: @[u8],
+        width: u32,
+        height: u32,
+        input_path: @[u8],
+        config: @|cli|::CliConfig,
+        elapsed_us: u64,
+        session_cycles: u64,
+        storage: |pages|::PageBuffer<u8>
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable rgba_buf: |pages|::PageBuffer<u8> = move storage;
+        let rgba_mut: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rgba_buf);
+        _ = |n64|::scanout_rgba8(console, rdram, hidden, rgba_mut, width as u64, height as u64);
+        let frame_bytes: u64 = (width as u64) *% (height as u64) *% 4u64;
+        let frame_hash: u64 = |gfx|::fnv1a_hash_bytes(@rgba_mut[..], frame_bytes);
+        let ppm_bytes: u64 = blocks? |report|::maybe_write_ppm_capture(@rgba_mut[..], width, height, config);
+        |pages|::release_plain::<u8>(move rgba_buf);
+
+        let summary: |report|::RunSummary = |report|::RunSummary {
+            ok: !config.has_capture || (ppm_bytes > 0u64),
+            frames_completed: console.io.vi_completed_frames,
+            cycles_executed: console.master_cycle,
+            session_cycles: session_cycles,
+            state_hash: |n64|::state_hash(console),
+            frame_hash: frame_hash,
+            width: width,
+            height: height,
+            elapsed_us: elapsed_us,
+            dvd_reads: 0u64,
+            dvd_bytes: 0u64,
+            ppm_written: ppm_bytes > 0u64,
+            ppm_bytes: ppm_bytes
+        };
+        |report|::print_run_report("N64", input_path, config, @summary);
+
+        match config.enable_tier2 {
+            true -> {
+                |console|::Console::write("Tier-2 VR4300: slots=");
+                |cli|::write_dec_u64(t2_pack.slot_count);
+                |console|::Console::write(" cache_hit=");
+                |console|::Console::write(match t2_pack.cache_hit { true -> "yes", false -> "no" });
+                |console|::Console::write(" dispatches=");
+                |cli|::write_dec_u64(|n64_core|::console_tier2_dispatches(console));
+                |console|::Console::write(" insts=");
+                |cli|::write_dec_u64(|n64_core|::console_tier2_insts(console));
+                |console|::Console::write_line("");
+            },
+            false -> {}
+        };
+        match tpak.active {
+            true -> {
+                |console|::Console::write("Transfer Pak : NUS-019 Port 1 docked | GB_ROM=");
+                |cli|::write_dec_u64(tpak.rom_len);
+                |console|::Console::write(" B | reads=");
+                |cli|::write_dec_u64(tpak.reads);
+                |console|::Console::write(" writes=");
+                |cli|::write_dec_u64(tpak.writes);
+                |console|::Console::write_line("");
+            },
+            false -> {}
+        };
+        match config.diag {
+            true -> {
+                |console|::Console::write("N64 Diag     : CIC=");
+                |console|::Console::write(cic_chip_label(boot.cic));
+                |console|::Console::write(" Save=");
+                |console|::Console::write(save_hw_label(boot.save_hardware));
+                |console|::Console::write(" PC=");
+                |cli|::write_hex_u32((|n64_core|::console_cpu_pc(console) & 0xFFFF_FFFFu64) as u32);
+                |console|::Console::write(" VI_W=");
+                |cli|::write_dec_u64(console.io.vi_width as u64);
+                |console|::Console::write(" Tris=");
+                |cli|::write_dec_u64(console.rdp.triangles_drawn);
+                |console|::Console::write(" AI_DMAs=");
+                |cli|::write_dec_u64(console.io.ai_dma_count);
+                |console|::Console::write_line("");
+            },
+            false -> {}
+        };
+        transition summary.ok { true -> 0i32, false -> 1i32 }
+    }
+}
+
+// Replay an authentic `.i64m` N64 TAS movie (`I64M` container) from `nostalgia tas <movie.i64m> --rom <rom> [--verify] [--tier2]`.
+public machine run_i64m_tas_movie(
+    movie_path: @[u8],
+    movie_bytes: @[u8],
+    config: @|cli|::CliConfig
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    transition !config.has_rom {
+        true -> |cli|::fail_error("I64M replay requires --rom <path.z64|.v64|.n64>"),
+        false -> blocks? load_rom_and_replay(movie_path, movie_bytes, config)
+    }
+
+    machine load_rom_and_replay(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        config: @|cli|::CliConfig
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let rom_path: @[u8] = |cli|::cli_path_view(@config.rom_path);
+        let sz: |cli|::FileSizeResult = blocks? |cli|::query_file_size(rom_path);
+        let ok_sz: bool8 = sz.valid && (sz.size_bytes >= 4096u64) && (sz.size_bytes <= 67_108_864u64);
+        transition !ok_sz {
+            true -> |cli|::fail_error("failed reading N64 ROM for I64M replay"),
+            false -> blocks? alloc_and_run(movie_path, movie_bytes, rom_path, sz.size_bytes, config)
+        }
+    }
+
+    machine alloc_and_run(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        rom_path: @[u8],
+        rom_size: u64,
+        config: @|cli|::CliConfig
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+    {
+        let a_rom: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(rom_size);
+        let a_rdram: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(|n64|::N64_RDRAM_8MB_BYTES);
+        let a_hid: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(|n64|::N64_RDRAM_HIDDEN_BYTES);
+        let a_sram: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(|n64|::N64_SRAM_128KB_BYTES);
+        let a_con: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(size_of::<|n64_core|::N64Console>());
+        let final_rc: i32 = match move a_rom {
+            |pages|::ZeroedAllocation::Ready { storage as s_rom } -> match move a_rdram {
+                |pages|::ZeroedAllocation::Ready { storage as s_rdram } -> match move a_hid {
+                    |pages|::ZeroedAllocation::Ready { storage as s_hid } -> match move a_sram {
+                        |pages|::ZeroedAllocation::Ready { storage as s_sram } -> match move a_con {
+                            |pages|::ZeroedAllocation::Ready { storage as s_con } -> {
+                                mutable b_rom: |pages|::PageBuffer<u8> = move s_rom;
+                                mutable b_rdram: |pages|::PageBuffer<u8> = move s_rdram;
+                                mutable b_hid: |pages|::PageBuffer<u8> = move s_hid;
+                                mutable b_sram: |pages|::PageBuffer<u8> = move s_sram;
+                                mutable b_con: |pages|::PageBuffer<u8> = move s_con;
+                                let rom_mut: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable b_rom);
+                                let bound_r: u64 = match rom_size <= rom_mut.length { true -> rom_size, false -> rom_mut.length };
+                                let got_r: u64 = blocks? |cli|::read_prefix_from_path(rom_path, @mutable rom_mut[0u64..bound_r]);
+                                let rc: i32 = match got_r == rom_size {
+                                    false -> |cli|::fail_error("incomplete ROM read for I64M replay"),
+                                    true -> {
+                                        _ = |n64_hdr|::normalize_n64_rom_to_z64_in_place(@mutable rom_mut[0u64..got_r]);
+                                        let con: @mutable |n64_core|::N64Console = |unsafe|::borrow_mutable_at::<|n64_core|::N64Console>(b_con.base);
+                                        $con = |n64_core|::create_n64(0u32, |silicon_fault|::FaultPolicy::HardwareAuthentic);
+                                        blocks? decode_and_step(
+                                            movie_path,
+                                            movie_bytes,
+                                            @rom_mut[0u64..got_r],
+                                            con,
+                                            |pages|::as_mut_slice::<u8>(@mutable b_rdram),
+                                            |pages|::as_mut_slice::<u8>(@mutable b_hid),
+                                            |pages|::as_mut_slice::<u8>(@mutable b_sram),
+                                            config
+                                        )
+                                    }
+                                };
+                                |pages|::release_plain::<u8>(move b_con);
+                                |pages|::release_plain::<u8>(move b_sram);
+                                |pages|::release_plain::<u8>(move b_hid);
+                                |pages|::release_plain::<u8>(move b_rdram);
+                                |pages|::release_plain::<u8>(move b_rom);
+                                rc
+                            },
+                            |pages|::ZeroedAllocation::Failed -> {
+                                |pages|::release_plain::<u8>(move s_sram); |pages|::release_plain::<u8>(move s_hid);
+                                |pages|::release_plain::<u8>(move s_rdram); |pages|::release_plain::<u8>(move s_rom);
+                                |cli|::fail_error("failed allocating N64Console for I64M")
+                            }
+                        },
+                        |pages|::ZeroedAllocation::Failed -> {
+                            release_opt(move a_con); |pages|::release_plain::<u8>(move s_hid);
+                            |pages|::release_plain::<u8>(move s_rdram); |pages|::release_plain::<u8>(move s_rom);
+                            |cli|::fail_error("failed allocating SRAM for I64M")
+                        }
+                    },
+                    |pages|::ZeroedAllocation::Failed -> {
+                        release_opt(move a_con); release_opt(move a_sram);
+                        |pages|::release_plain::<u8>(move s_rdram); |pages|::release_plain::<u8>(move s_rom);
+                        |cli|::fail_error("failed allocating Hidden RDRAM for I64M")
+                    }
+                },
+                |pages|::ZeroedAllocation::Failed -> {
+                    release_opt(move a_con); release_opt(move a_sram); release_opt(move a_hid);
+                    |pages|::release_plain::<u8>(move s_rom);
+                    |cli|::fail_error("failed allocating RDRAM for I64M")
+                }
+            },
+            |pages|::ZeroedAllocation::Failed -> {
+                release_opt(move a_con); release_opt(move a_sram); release_opt(move a_hid); release_opt(move a_rdram);
+                |cli|::fail_error("failed allocating ROM for I64M")
+            }
+        };
+        final_rc
+    }
+
+    machine release_opt(alloc: |pages|::ZeroedAllocation<u8>) reaches |vm|::OsPageMemory {
+        match move alloc {
+            |pages|::ZeroedAllocation::Ready { storage } -> |pages|::release_plain::<u8>(move storage),
+            |pages|::ZeroedAllocation::Failed -> {}
+        };
+    }
+
+    machine decode_and_step(
+        movie_path: @[u8],
+        movie_bytes: @[u8],
+        rom: @[u8],
+        con: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        sram: @mutable [u8],
+        config: @|cli|::CliConfig
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution
+    {
+        let dec: |n64_tas|::TasDecodeResult = |n64_tas|::decode_tas_movie(movie_bytes);
+        transition dec {
+            |n64_tas|::TasDecodeResult::Invalid { .. } -> |cli|::fail_error("failed decoding I64M movie"),
+            |n64_tas|::TasDecodeResult::Valid { movie } -> blocks? exec_movie(movie_path, @movie, rom, con, rdram, hidden, sram, config)
+        }
+    }
+
+    machine exec_movie(
+        movie_path: @[u8],
+        movie: @|n64_tas|::TasMovie,
+        rom: @[u8],
+        con: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        sram: @mutable [u8],
+        config: @|cli|::CliConfig
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |launch_auth|::ProgramLaunch + |native_images|::NativeImageLoad + |unsafe|::ForeignCodeExecution
+    {
+        $con = |n64_core|::create_n64(0u32, |silicon_fault|::FaultPolicy::HardwareAuthentic);
+        _ = |n64_core|::boot_n64_from_rom(con, rdram, rom);
+        |n64_tas|::apply_movie_initial_devices(con, movie);
+        mutable player: |n64_tas|::TasPlayer = |n64_tas|::create_tas_player(|n64_tas|::TasMode::Playing);
+
+        let warmup_f: u64 = match config.enable_tier2 && (movie.total_frames > 90u64) {
+            true -> 90u64,
+            false -> movie.total_frames
+        };
+        let rem_f: u64 = movie.total_frames - warmup_f;
+        mutable empty_ctx: |vr4300_t2|::LoadedVr4300HostCtx = |vr4300_t2|::lookup_vr4300_host_ctx(0u64);
+        step_tas(@mutable empty_ctx, false, @mutable player, movie, con, rdram, hidden, rom, sram, warmup_f);
+
+        mutable t2_pack: |vr4300_t2|::LoadedVr4300Pack = |vr4300_t2|::LoadedVr4300Pack { valid: false, cache_hit: false, image_handle: 0u64, slot_count: 0u64, .. };
+        match config.enable_tier2 && (rem_f > 0u64) {
+            true -> {
+                t2_pack = blocks? |n64_t2|::activate_n64_cli_tier2(con, @rdram[..], @"/tmp/nostalgia_cli_i64m_t2" [..]);
+                let use_t2: bool8 = t2_pack.valid && (t2_pack.slot_count > 0u64);
+                mutable live_ctx: |vr4300_t2|::LoadedVr4300HostCtx = |vr4300_t2|::lookup_vr4300_host_ctx(t2_pack.image_handle);
+                step_tas(@mutable live_ctx, use_t2, @mutable player, movie, con, rdram, hidden, rom, sram, rem_f);
+            },
+            false -> {}
+        };
+        _ = blocks? |vr4300_t2|::close_vr4300_pack(t2_pack);
+
+        let has_expected: bool8 = movie.expected_final_hash != 0u64;
+        let ok_verify: bool8 = !config.verify || !has_expected || (player.last_state_hash == movie.expected_final_hash);
+        |console|::Console::write_line("=== Nostalgia N64 I64M Deterministic Replay ===");
+        |console|::Console::write("Movie        : "); |console|::Console::write_line(movie_path);
+        |console|::Console::write("Frames       : "); |cli|::write_dec_u64(movie.total_frames);
+        |console|::Console::write(" | Events="); |cli|::write_dec_u64(movie.event_count);
+        |console|::Console::write(" | Tier2="); |console|::Console::write_line(match config.enable_tier2 { true -> "enabled", false -> "off" });
+        |console|::Console::write("Final Hash   : "); |cli|::write_hex_u64(player.last_state_hash);
+        match has_expected {
+            true -> { |console|::Console::write(" | Expected: "); |cli|::write_hex_u64(movie.expected_final_hash); },
+            false -> {}
+        };
+        |console|::Console::write_line("");
+        |console|::Console::write("Status       : ");
+        |console|::Console::write_line(match ok_verify { true -> "PASS", false -> "FAIL (state hash mismatch)" });
+        transition ok_verify { true -> 0i32, false -> 1i32 }
+    }
+
+    machine step_tas(
+        t2_ctx: @mutable |vr4300_t2|::LoadedVr4300HostCtx,
+        use_t2: bool8,
+        player: @mutable |n64_tas|::TasPlayer,
+        movie: @|n64_tas|::TasMovie,
+        con: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        rem: u64
+    )
+        terminates by rem
+        reaches none
+    {
+        transition rem == 0u64 {
+            true -> {},
+            false -> step_one(t2_ctx, use_t2, player, movie, con, rdram, hidden, rom, sram, rem)
+        }
+        machine step_one(
+            t2_ctx: @mutable |vr4300_t2|::LoadedVr4300HostCtx,
+            use_t2: bool8,
+            player: @mutable |n64_tas|::TasPlayer,
+            movie: @|n64_tas|::TasMovie,
+            con: @mutable |n64_core|::N64Console,
+            rdram: @mutable [u8],
+            hidden: @mutable [u8],
+            rom: @[u8],
+            sram: @mutable [u8],
+            rem: u64
+        )
+            requires rem > 0u64
+            terminates by rem
+            reaches none
+        {
+            _ = |n64_tas|::tas_step_frame_tier2::<|vr4300_t2|::LoadedVr4300HostCtx, |n64_t2|::CliN64Tier2Dispatch>(
+                t2_ctx, use_t2, player, movie, con, rdram, hidden, rom, sram, 2_000_000u64
+            );
+            step_tas(t2_ctx, use_t2, player, movie, con, rdram, hidden, rom, sram, rem - 1u64);
+        }
+    }
+}
