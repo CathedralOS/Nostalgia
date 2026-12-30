@@ -50,7 +50,8 @@ Guest `STOP` retires once and waits with its new interrupt mask. The
 board advances sound and video in whole CPU clocks to the next line or
 VINT. Raster execution samples each row and returns at wrap even if no
 instruction retired during that field. Scalar execution checks up to
-628 edges (two PAL fields including VINT), then reports `Stopped` if no
+628 edges (two PAL fields including VINT) or 1026 edges during a
+512-line NTSC field, then reports `Stopped` if no
 interrupt was accepted. The idle clocks count toward master time only.
 
 * `power` clears volatile state, sets the region pins and reads SSP and PC from the first eight bytes in big-endian order. `reset` restarts the processor and its cycle count while retaining board memory. Processor reset currently charges the four vector reads only. The board maps each CPU clock to seven [master ticks](../../runtime/machines/clocks.omg). External reset, prefetch and bus contention timing remain open.

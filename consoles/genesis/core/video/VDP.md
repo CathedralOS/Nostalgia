@@ -104,10 +104,18 @@ Power starts with zeroed memory and registers, an empty FIFO and display
 disabled. At the end of CPU reset, 112 master clocks have elapsed. The first
 status read at that point yields `$0208` on NTSC or `$0209` on PAL. Display
 disable forces bit 3 high. With display enabled, vertical blank begins at
-line 224 (240 in PAL 30-row mode) and ends at the start of the final line.
+line 224 (240 in 30-row mode) and ends at the start of the final line.
 Each line lasts 3420 master clocks. Bit 2 is high during clocks 280–859
-in H32 or 228–871 in H40. Frame lengths are 262 and 313 lines respectively
-for NTSC and PAL.
+in H32 or 228–871 in H40. PAL fields have 313 lines. NTSC fields
+normally have 262 lines.
+
+In NTSC Mode 5, selecting 30 rows disables the V counter jump after
+line 234. The counter then runs through all 512 lines as described in
+[Kabuto's hardware notes](https://www.plutiedev.com/mirror/kabuto-hardware-notes).
+[Field timing](timing.omg) keeps the chosen sequence through wrap if
+the mode changes after that decision. The active height still follows
+register 1. The raster presents the visible rows without simulating
+analog display roll or mid-line border tricks.
 
 The board samples the beam at instruction boundaries. Interrupt entry and
 external DMA advance the beam and PSG during CPU waits. CPU reset preserves
@@ -166,6 +174,7 @@ modulo 2^64. The expected folds were computed independently from those tables.
 | NTSC Mode 4 | 00–DA, D5–FF | 219 |
 | PAL Mode 4 | 00–F2, BA–FF | 243 |
 | NTSC 224 | 00–EA, E5–FF | 235 |
+| NTSC 240 | 00–FF twice | No jump |
 | PAL 224 | 00–FF, 00–02, CA–FF | 259 |
 | PAL 240 | 00–FF, 00–0A, D2–FF | 267 |
 
@@ -173,7 +182,7 @@ These [vertical sequences](https://github.com/ekeeke/Genesis-Plus-GX/blob/master
 include blanking, where the byte alone cannot identify a unique line.
 The model samples the current mode and phase at instruction boundaries.
 It cannot reproduce changes within a bus transfer or the delay between
-two halves of a long read. NTSC 30-row mode, double-density interlace and nonstandard
+two halves of a long read. Double-density interlace and nonstandard
 clock combinations remain unsupported for free-running Mode 5 reads.
 
 In Mode 4 the V byte runs while H holds its power-on value of zero
