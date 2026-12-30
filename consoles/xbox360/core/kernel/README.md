@@ -3,7 +3,7 @@
 [Board launch](../../console.omg) calls [imports](imports.omg) to validate
 up to 384 distinct slot and function pairs across xboxkrnl.exe and xam.xex.
 [Xenon](../xenon.omg) dispatches only at registered thunk PCs.
-[Kernel entry](kernel.omg) reads 32-bit arguments from r3 through r9,
+[Kernel entry](kernel.omg) reads 32-bit arguments from r3 through r10,
 charges one tick on success and returns to LR. Malformed records fail at load.
 Unimplemented functions stop at the thunk on first use. The probe prints
 the library, ordinal and failing thread PC. Bindings are sorted by PC for
@@ -35,6 +35,15 @@ and reports no signed-in users for XamUserGetSigninState (210). See the
   context in r3. Only non-alertable infinite waits and zero-time polls
   on thread handles are implemented. Normal returns also signal waiters.
   No TLS, affinity or priority model is installed.
+- [Disc I/O](files/files.omg) handles synchronous NtOpenFile (DF),
+  open-existing NtCreateFile (D2), NtReadFile (F0) and NtClose (CF).
+  Eight file handles store an absolute disc extent and a sequential
+  cursor. Reads allow explicit offsets and short final transfers up to
+  4 MiB. The [path parser](files/path.omg) accepts printable ASCII
+  components under game:\ with either separator and up to 16 levels.
+  No directory handles, callbacks, writes or host paths are supported.
+  The [host reader](../../../../host/probe_io/xiso.omg) walks partition-relative
+  XDVDFS entries. See the [disc guest](../../../../tools/xbox360/launch/disc.py).
 - [Runtime](runtime.omg) counts matching bytes for RtlCompareMemory (11A)
   and matching words for RtlCompareMemoryUlong (11B). RtlFillMemoryUlong
   (126) writes big-endian words. Word operations require aligned addresses
@@ -48,5 +57,6 @@ for a linked worker and [wait-state tests](../../tests/process.omg) for snapshot
 
 ABI references from Xenia include the [ordinal table](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xboxkrnl/xboxkrnl_table.inc),
 [memory calls](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc),
-[worker calls](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc)
+[worker calls](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc),
+[file calls](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc)
 and [runtime calls](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc).
