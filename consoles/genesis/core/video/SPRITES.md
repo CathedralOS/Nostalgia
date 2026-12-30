@@ -8,8 +8,8 @@ with sprite entry 255 before sprite evaluation. Neither API advances the
 guest or changes VDP status. Reuse the output buffer across rows.
 
 ```omega
-use core/planes.omg;
-use core/sprites.omg;
+use core/video/planes.omg;
+use core/video/sprites.omg;
 
 mutable row: |sprites|::Line;
 let status: |planes|::Status = |sprites|::scanline(@g.memory.vdp, g.memory.io.pal, y, @mutable row);
@@ -84,5 +84,5 @@ define the table and display ordering. Plutiedev documents the
 [entry encoding](https://plutiedev.com/sprite-table). Genesis Plus GX provides
 a secondary reference for [vertical selection and cache behavior](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_render.c#L4402-L4484)
 and [masking and pixel limits](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_render.c#L3786-L3879).
-The [synthetic tests](../tests/sprites.omg) use generated tile words and
+The [synthetic tests](../../tests/sprites.omg) use generated tile words and
 attribute entries. Hardware capture comparison remains open.

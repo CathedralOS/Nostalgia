@@ -1,5 +1,7 @@
 # Original Xbox board
 
+Start at [console.omg](console.omg). Follow the [memory map](core/memory_map.omg) to [PCI configuration](core/chipset/pci.omg) and [legacy ports](core/chipset/legacy_io.omg). The [NV2A](core/nv2a/nv2a.omg) routes graphics commands to [PGRAPH](core/nv2a/pgraph.omg) and [rasterization](core/nv2a/raster/triangle.omg). [Scanout](core/nv2a/display/scanout.omg) reads the resulting pixels from unified RAM.
+
 For a file-backed XISO, run the [Xbox preload probe](../../apps/xbox_probe/README.md).
 
 Use `boot/loader.omg` to map a complete XBE into an independent RAM slice. XBE load addresses index low RAM directly up to 64 MiB. Pass `Policy::Preload` to install only sections with the preload flag or `Policy::All` to inspect all payloads. A successful load also copies the headers at the image base. Reported byte totals exclude the headers.
@@ -35,11 +37,11 @@ The Xbox enables Silicon’s 36-bit legacy memory type register profile for rese
 
 ## PCI configuration and x86 I/O
 
-Both execution entry points handle [PCI configuration mechanism 1](https://wiki.osdev.org/PCI#Configuration_Space_Access_Mechanism_#1). The [configuration ports](core/pci.omg) retain a per-console address latch, BAR probe bits and per-function command/status changes in `xbox.config`. Creation and successful direct entry restore the initial profile. Include this state when replaying a guest.
+Both execution entry points handle [PCI configuration mechanism 1](https://wiki.osdev.org/PCI#Configuration_Space_Access_Mechanism_#1). The [configuration ports](core/chipset/pci.omg) retain a per-console address latch, BAR probe bits and per-function command/status changes in `xbox.config`. Creation and successful direct entry restore the initial profile. Include this state when replaying a guest.
 
 * Port `0xCF8` accepts aligned 32-bit reads and writes. The latch keeps enable, bus, device, function and dword offset bits with mask `0x80FFFFFC`.
 * Ports `0xCFC–0xCFF` accept naturally aligned 8-, 16- and 32-bit accesses. Reads select little-endian byte lanes. Disabled cycles and absent functions return all ones for the selected width and ignore writes.
-* The [enumeration table](core/pci_devices.omg) follows the [XboxDevWiki DVT4 PCI dump](https://xboxdevwiki.net/PCI#Devices). This fixed profile uses observations from an already configured debug machine. Retail reset register values are unverified. It exposes the first four header dwords for 13 functions and the bridge bus numbers. The NV2A starts at bus 1, device 0, function 0. The two broken functions at `00:00.1` and `00:00.2` are treated as absent. The reported system freeze is unmodeled.
+* The [enumeration table](core/chipset/pci_devices.omg) follows the [XboxDevWiki DVT4 PCI dump](https://xboxdevwiki.net/PCI#Devices). This fixed profile uses observations from an already configured debug machine. Retail reset register values are unverified. It exposes the first four header dwords for 13 functions and the bridge bus numbers. The NV2A starts at bus 1, device 0, function 0. The two broken functions at `00:00.1` and `00:00.2` are treated as absent. The reported system freeze is unmodeled.
 * Non-bridge BAR reads start with the observed assignments. Writing all address bits high selects the observed size mask for that BAR. Restoring the assigned address ends the probe. An unused BAR reads zero. NV2A BAR0 and BAR1 support relocation. A sizing probe suspends decoding of the selected aperture until an accepted address write. The other BAR retains its independent mapping.
 * [Type 0 offset `0x3C`](https://wiki.osdev.org/PCI#Header_Type_0x0) uses the DVT4 line, pin, minimum grant and maximum latency bytes. The [line byte](https://github.com/xemu-project/xemu/blob/master/hw/pci/pci.c#L982) is writable per function when an interrupt pin is present. Other bytes retain the observed values. This is configuration metadata. It does not route interrupts. Type 1 bridge control is outside this model.
 * Function-local command and status share the dword at byte offset 4. The [xemu PCI masks](https://github.com/xemu-project/xemu/blob/master/hw/pci/pci.c#L977-L1000) allow command writes to I/O, memory, bus master, SERR and INTx disable (`0x0507`). Other command bits retain their observed values. Status error bits (`0xF900`) clear on writing ones. Each write affects only the selected byte lanes. USB0 checks the bus master bit before DMA. PCI error generation remains unimplemented. These masks are an emulator profile pending physical device validation.
@@ -66,7 +68,7 @@ In that profile the [primary strap register](https://envytools.readthedocs.io/en
 
 Each execution call replaces `xbox.mmio_fault` with the [unmapped NV2A data access](core/memory_map.omg) that stopped that call, or `None`. The entire transfer must fit inside the live BAR0 aperture and pass the AGP bridge and PCI memory gates. Both `Load` and `Store` carry a BAR-relative offset and byte count. Only `Store` carries the active operand bytes. This observation has no effect on the bus response or instruction retirement.
 
-The [AGP bridge](core/agp.omg) at bus 0 device 30 accepts byte, word and dword writes to three standard Type 1 registers. The initial values come from the [DVT4 profile](https://xboxdevwiki.net/PCI#Devices). Routing follows [xemu PCI bus selection](https://github.com/xemu-project/xemu/blob/master/hw/pci/pci.c#L1986-L2045) and [bridge memory decoding](https://github.com/xemu-project/xemu/blob/master/hw/pci/pci_bridge.c#L82-L149).
+The [AGP bridge](core/chipset/agp.omg) at bus 0 device 30 accepts byte, word and dword writes to three standard Type 1 registers. The initial values come from the [DVT4 profile](https://xboxdevwiki.net/PCI#Devices). Routing follows [xemu PCI bus selection](https://github.com/xemu-project/xemu/blob/master/hw/pci/pci.c#L1986-L2045) and [bridge memory decoding](https://github.com/xemu-project/xemu/blob/master/hw/pci/pci_bridge.c#L82-L149).
 
 * `0x18` holds primary, secondary and subordinate bus numbers and the secondary latency byte. Only the configured secondary bus can address the NV2A, provided it is nonzero and within the subordinate limit. There are no additional downstream bridges. Bus 0 remains local. Latency is stored without timing effects.
 * `0x20` and `0x24` define the ordinary and prefetchable 32-bit memory windows. Each selects inclusive 1 MiB units. A base above the limit closes that window. Both endpoints of a transfer must be forwarded. The shared RAM alias and GPU registers also require the memory command bit on the bridge and endpoint.
@@ -86,7 +88,7 @@ The 64 MiB firmware diagnostic sets `config.probe_upper_bank`. While the host wi
 
 ## MCPX SMBus
 
-[The host controller](core/smbus.omg) uses the [Xbox I/O layout](https://xboxdevwiki.net/SMBus#SMBus_Controller_Port_Layout) at `0xC000` for byte and word data cycles. The status, control, target, data and command offsets are 0, 2, 4, 6 and 8. PCI function 00:01.1 gates both fixed I/O windows. A BAR size probe disables only the selected window. Unsupported access widths and commands remain port exits.
+[The host controller](core/chipset/smbus.omg) uses the [Xbox I/O layout](https://xboxdevwiki.net/SMBus#SMBus_Controller_Port_Layout) at `0xC000` for byte and word data cycles. The status, control, target, data and command offsets are 0, 2, 4, 6 and 8. PCI function 00:01.1 gates both fixed I/O windows. A BAR size probe disables only the selected window. Unsupported access widths and commands remain port exits.
 
 * With the address LSB clear, control `0x0A` writes the low data byte. `0x0B` writes a pair in little-endian order. Set the address LSB to read instead. The start bit self-clears. Synchronous completion latches status bit 4. Writing one to a status bit clears that bit. The register layout and protocol/error distinction follow the [Xbox guide](https://xboxdevwiki.net/SMBus#SMBus_Controller_Programming) and [xemu host](https://github.com/xemu-project/xemu/blob/master/hw/xbox/amd_smbus.c#L80-L162). Transfer timing, arbitration, abort and IRQ signaling remain unmodeled.
 * The retail 1.0 profile selects a [Conexant encoder](https://github.com/xemu-project/xemu/blob/master/hw/xbox/smbus_cx25871.c#L51-L83) at seven-bit address `0x45`. Writes update register bytes. Only initialized bytes can be read. Word access at the last index stops. Alternate encoder addresses `0x6A` and `0x70` signal protocol error, bit 2. The register file does not transform video.
@@ -95,7 +97,7 @@ The 64 MiB firmware diagnostic sets `config.probe_upper_bank`. While the host wi
 
 ### PIC boot watchdog
 
-The [system controller](core/pic_boot.omg) arms on the first positive execution window at reset with a valid ROM pair. Direct guest entry leaves it inactive. The four challenge registers use [xemu's repeatable input](https://github.com/xemu-project/xemu/blob/master/hw/xbox/smbus_xbox_smc.c#L187-L197). The BIOS must read all four bytes and write its two reply bytes in order. The controller checks the complete transaction against the [Cromwell protocol](https://github.com/XboxDev/cromwell/blob/86f547387184d1001d377cce97d3756c8acf91cc/boot_rom/2bPicResponseAction.c#L81-L132). The first write only latches the byte. Invalid widths, directions and ordering leave the transaction intact.
+The [system controller](core/chipset/pic_boot.omg) arms on the first positive execution window at reset with a valid ROM pair. Direct guest entry leaves it inactive. The four challenge registers use [xemu's repeatable input](https://github.com/xemu-project/xemu/blob/master/hw/xbox/smbus_xbox_smc.c#L187-L197). The BIOS must read all four bytes and write its two reply bytes in order. The controller checks the complete transaction against the [Cromwell protocol](https://github.com/XboxDev/cromwell/blob/86f547387184d1001d377cce97d3756c8acf91cc/boot_rom/2bPicResponseAction.c#L81-L132). The first write only latches the byte. Invalid widths, directions and ordering leave the transaction intact.
 
 The [approximate 250 ms deadline](https://xboxdevwiki.net/PIC#PIC_Challenge_(regs_0x1C~0x21)) uses the board's retirement clock and explicit idle ticks. Verification disarms it. A wrong reply stops at the port output. Expiration ends the execution window with a budget exit. Both terminal states block further ticks and execution until reset or restore. The board preserves the stopping state for diagnosis and does not automatically cycle power. Copy `xbox.smbus` with the console to preserve a partial transaction.
 
@@ -103,15 +105,15 @@ The [approximate 250 ms deadline](https://xboxdevwiki.net/PIC#PIC_Challenge_(reg
 
 ## Legacy LPC ports
 
-[Legacy I/O](core/legacy_io.omg) requires the ISA bridge I/O command bit and byte-wide transfers. The [optional debug Super I/O board](https://xboxdevwiki.net/Super_I/O) is absent on both memory profiles. Its configuration ports `0x2E` and `0x2F` follow [unassigned I/O behavior](https://github.com/xemu-project/xemu/blob/master/system/ioport.c#L42-L50). Reads return 255 and writes have no effect.
+[Legacy I/O](core/chipset/legacy_io.omg) requires the ISA bridge I/O command bit and byte-wide transfers. The [optional debug Super I/O board](https://xboxdevwiki.net/Super_I/O) is absent on both memory profiles. Its configuration ports `0x2E` and `0x2F` follow [unassigned I/O behavior](https://github.com/xemu-project/xemu/blob/master/system/ioport.c#L42-L50). Reads return 255 and writes have no effect.
 
 The [system control port](https://github.com/xemu-project/xemu/blob/master/hw/audio/pcspk.c#L126-L158) at `0x61` latches the channel 2 gate and speaker data bits. The refresh indication toggles per read. The unprogrammed timer output is high. This is a diagnostic model without speaker audio. Save `xbox.legacy` with the board to preserve the latch and read phase.
 
-The [CMOS clock](core/rtc.omg) at ports `0x70` and `0x71` starts at midnight on 1 January 2000 for deterministic replay. It uses a 100-year calendar, 24-hour BCD or binary output and the board's retirement and idle ticks. The [register defaults and update window](https://github.com/xemu-project/xemu/blob/master/hw/rtc/mc146818rtc.c#L613-L636) follow the MC146818 model. The index masks bit 7 and records the NMI mask separately. Register C clears its periodic and update flags on read. The model supports divider reset and freezing updates. Setting calendar fields, interrupt delivery, alarm matching and battery-backed persistence remain unimplemented.
+The [CMOS clock](core/chipset/rtc.omg) at ports `0x70` and `0x71` starts at midnight on 1 January 2000 for deterministic replay. It uses a 100-year calendar, 24-hour BCD or binary output and the board's retirement and idle ticks. The [register defaults and update window](https://github.com/xemu-project/xemu/blob/master/hw/rtc/mc146818rtc.c#L613-L636) follow the MC146818 model. The index masks bit 7 and records the NMI mask separately. Register C clears its periodic and update flags on read. The model supports divider reset and freezing updates. Setting calendar fields, interrupt delivery, alarm matching and battery-backed persistence remain unimplemented.
 
 ## LPC power management
 
-The [LPC model](core/lpc_pm.omg) follows the [Xbox I/O map](https://xboxdevwiki.net/Memory#I/O_ports) and [xemu PM regions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/acpi_xbox.c#L161-L179). ISA bridge command bit 0 enables the fixed BAR0 window at `0x8000`. Disabled accesses return their original port exit.
+The [LPC model](core/chipset/lpc_pm.omg) follows the [Xbox I/O map](https://xboxdevwiki.net/Memory#I/O_ports) and [xemu PM regions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/acpi_xbox.c#L161-L179). ISA bridge command bit 0 enables the fixed BAR0 window at `0x8000`. Disabled accesses return their original port exit.
 
 * The free-running PM timer at `0x8008` uses the [Xbox frequency of 3,375,000 Hz](https://github.com/xemu-project/xemu/blob/master/include/hw/acpi/acpi.h#L47-L52) and [32-bit rollover](https://github.com/xemu-project/xemu/blob/master/hw/acpi/core.c#L464-L523). Naturally aligned 1-, 2- and 4-byte reads sample the count before the instruction. Timer writes are ignored. Idle and retired board ticks both contribute. Save `xbox.pm` with the rest of the console for replay.
 * Byte outputs to GPIO at `0x80C0–0x80D9` retain the last byte per pin. External pins and their input values are unmodeled.
@@ -176,9 +178,9 @@ The last 1,024 transferred pairs are available in `xbox.audio.analog.output.ster
 
 ## Linear display reads
 
-Use [scanout::programmed_mode](core/scanout.omg) to size an output slice of u32 pixels, then call `render_programmed` with `xbox.display`, guest RAM and that slice. The guest sets PCRTC_START at `0xFD600800` to a byte offset in RAM. Successful scanout produces opaque `0xFFRRGGBB` pixels in row order, skipping padding. Invalid dimensions, format selection, pitch, backing memory or output bounds leave the output untouched. For a caller-specified mode use `render`.
+Use [scanout::programmed_mode](core/nv2a/display/scanout.omg) to size an output slice of u32 pixels, then call `render_programmed` with `xbox.display`, guest RAM and that slice. The guest sets PCRTC_START at `0xFD600800` to a byte offset in RAM. Successful scanout produces opaque `0xFFRRGGBB` pixels in row order, skipping padding. Invalid dimensions, format selection, pitch, backing memory or output bounds leave the output untouched. For a caller-specified mode use `render`.
 
-The [CRTC decoder](core/crtc.omg) follows xemu's [PRMCIO mapping](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/prmcio.c), [VGA geometry](https://github.com/xemu-project/xemu/blob/master/hw/display/vga.c#L1350-L1364) and [NV2A pitch and depth](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L128-L178). Write a byte index to `0xFD6013D4`, then read or write one byte at `0xFD6013D5`. Unsupported data indices and transfer widths fault. The board saves the index and register values in each console.
+The [CRTC decoder](core/nv2a/display/crtc.omg) follows xemu's [PRMCIO mapping](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/prmcio.c), [VGA geometry](https://github.com/xemu-project/xemu/blob/master/hw/display/vga.c#L1350-L1364) and [NV2A pitch and depth](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L128-L178). Write a byte index to `0xFD6013D4`, then read or write one byte at `0xFD6013D5`. Unsupported data indices and transfer widths fault. The board saves the index and register values in each console.
 
 | Register bits | Linear scanout interpretation |
 | --- | --- |
@@ -212,7 +214,7 @@ Use `elapse(xbox, ram, ticks)` in [console.omg](console.omg) with the same mutab
 
 ## NV2A core clock and master interrupts
 
-The [core clock](core/nv2a/nvpll.omg) follows xemu’s [PRAMDAC programming](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pramdac.c#L85-L97), [coefficient fields](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L720-L723) and [16,666,666 Hz reference](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L1458). The guest reads or writes NVPLL_COEFF at BAR0 + `0x680500`. M occupies bits 7–0, N bits 15–8 and P bits 18–16. NVCLK in integer Hz is the reference times N divided by M and by 2 to the power P, rounded down. A zero M stops the source. Bits above 18 are outside the supported profile.
+The [core clock](core/nv2a/display/nvpll.omg) follows xemu’s [PRAMDAC programming](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pramdac.c#L85-L97), [coefficient fields](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L720-L723) and [16,666,666 Hz reference](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h#L1458). The guest reads or writes NVPLL_COEFF at BAR0 + `0x680500`. M occupies bits 7–0, N bits 15–8 and P bits 18–16. NVCLK in integer Hz is the reference times N divided by M and by 2 to the power P, rounded down. A zero M stops the source. Bits above 18 are outside the supported profile.
 
 A core coefficient write first charges earlier ticks at the old rate. The new rate drives [PTIMER](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/ptimer.c#L67-L92) immediately, retaining the partial core cycle and divider remainder. This model does not simulate analog PLL lock time, physical frequency limits or changes in memory bandwidth. The raster clock stays independent. Full-width idle intervals are split internally into at most eight pieces to avoid intermediate overflow even at the highest encoded rate.
 
@@ -232,7 +234,7 @@ The [legacy interrupt controller](#legacy-interrupts) samples this line. Other N
 
 ## NV2A timer and alarm
 
-[PTIMER](core/ptimer.omg) uses the same synthetic board ticks as the display. Each timer access observes the retirements before the current instruction. Both `run` and `elapse` carry the fractional core clock and divider remainders forward. Idle time never adds retirements. Include `xbox.timer` in replay checkpoints.
+[PTIMER](core/nv2a/display/ptimer.omg) uses the same synthetic board ticks as the display. Each timer access observes the retirements before the current instruction. Both `run` and `elapse` carry the fractional core clock and divider remainders forward. Idle time never adds retirements. Include `xbox.timer` in replay checkpoints.
 
 The board starts with [xemu’s 233,333,324 Hz NVCLK](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a.c#L292-L293) and [initial 1:1 timer ratio](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/ptimer.c). A successful start clears time, alarm, pending and enable. The board supports these 32-bit data accesses following [Envytools’ PTIMER register description](https://envytools.readthedocs.io/en/latest/hw/bus/ptimer.html).
 
@@ -268,7 +270,7 @@ SET_OBJECT selects a graphics context for one of eight subchannels. ENGINE, PULL
 
 ### Linear image copy
 
-[SRCCOPY](core/nv2a/blit.omg) copies a rectangle in unified RAM. NV062 methods `0x184` and `0x188` select DMA handles using [nxdk’s engine-zero entries](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/pbkit.c#L1052-L1089). NV09F method `0x19C` links the active NV062 object. Method `0x2FC` selects operation 3. The input and output points at `0x300` and `0x304` each pack X in the low 16 bits and Y in the high 16 bits. SIZE at `0x308` packs width and height in that order and starts the copy. See [xemu method dispatch](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L734-L788).
+[SRCCOPY](core/nv2a/raster/blit.omg) copies a rectangle in unified RAM. NV062 methods `0x184` and `0x188` select DMA handles using [nxdk’s engine-zero entries](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/pbkit.c#L1052-L1089). NV09F method `0x19C` links the active NV062 object. Method `0x2FC` selects operation 3. The input and output points at `0x300` and `0x304` each pack X in the low 16 bits and Y in the high 16 bits. SIZE at `0x308` packs width and height in that order and starts the copy. See [xemu method dispatch](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L734-L788).
 
 The model follows [xemu’s linear copy](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/gl/blit.c#L66-L195) for row width and XRGB alpha. It clips width to the smaller pitch in whole pixels. A nonzero X that would still cross the row, malformed DMA, out-of-range backing or overlapping source and destination spans stalls SIZE before the first write. This conservative overlap rule includes gaps between rows. Source class 2 and destination class 3 are directional. Class 0x3D works in either direction. Each extent includes the DMA base adjustment, surface offset, point and final row. Only linear local memory is supported. Tiling, overlap semantics, clip objects, other operations and hardware timing remain open.
 
@@ -276,7 +278,7 @@ After the initial SIZE check the scheduler copies one pixel per eligible guest r
 
 ### NV097 color clears
 
-[Clear commands](core/nv2a/clear.omg) support subchannel 0, a zero-origin surface, pitched single-sample A8R8G8B8 and linear local DMA. Bind the graphics object, select the color DMA handle with `0x194` and set clip dimensions, format, pitch and offset at `0x200` through `0x210`. Accepted format words are `0x118` for Z16 and `0x128` for packed Z24S8. Both support [depth clears](#nv097-z16-and-z24s8-clears).
+[Clear commands](core/nv2a/raster/clear.omg) support subchannel 0, a zero-origin surface, pitched single-sample A8R8G8B8 and linear local DMA. Bind the graphics object, select the color DMA handle with `0x194` and set clip dimensions, format, pitch and offset at `0x200` through `0x210`. Accepted format words are `0x118` for Z16 and `0x128` for packed Z24S8. Both support [depth clears](#nv097-z16-and-z24s8-clears).
 
 The model takes 12-bit inclusive minima and maxima at `0x1D98` and `0x1D9C`, intersects the rectangle with the programmed surface and reads the clear color at `0x1D90`. CLEAR_SURFACE (`0x1D94`) selects red, green, blue and alpha independently with bits 4–7. Enabled channels replace the corresponding destination bytes. The complete clipped extent must fit the writable DMA object, physical RAM and caller backing before the first pixel changes. An entirely clipped rectangle consumes the method without a store. Inverted rectangles and unsupported operations stall with a diagnostic. The board holds CLEAR_SURFACE at the head and writes one pixel per eligible retirement. The timing and clip model still need physical Xbox validation.
 
@@ -294,7 +296,7 @@ This follows [nxdk clear methods and masks](https://github.com/XboxDev/nxdk/blob
 
 ### NV097 immediate triangles
 
-[Triangle commands](core/nv2a/triangle.omg) use the same color DMA object, zero-origin clip rectangle and pitched A8R8G8B8 target as clears. The guest explicitly selects a color mask and smooth shading, then sends triangle lists, strips or fans between BEGIN and END. The command subset follows the [nxdk register definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h) and [xemu immediate vertex handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2616-L2641).
+[Triangle commands](core/nv2a/raster/triangle.omg) use the same color DMA object, zero-origin clip rectangle and pitched A8R8G8B8 target as clears. The guest explicitly selects a color mask and smooth shading, then sends triangle lists, strips or fans between BEGIN and END. The command subset follows the [nxdk register definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h) and [xemu immediate vertex handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2616-L2641).
 
 | Method | Supported values |
 | --- | --- |
@@ -310,7 +312,7 @@ The clipped bounding box must fit writable DMA, RAM and caller backing before th
 
 ### NV097 linear textures
 
-The [stage 0 sampler](core/nv2a/texture.omg) accepts a pitched 2D A8R8G8B8 rectangle in readable local DMA A. The guest must select PROJECT2D and route T0 through the final combiner. A passing sample feeds the [fragment stage](#nv097-alpha-test-and-blending), including texture alpha discard before Z writes. Setup outside this subset stalls at the unsupported method or at BEGIN for inconsistent state.
+The [stage 0 sampler](core/nv2a/raster/texture.omg) accepts a pitched 2D A8R8G8B8 rectangle in readable local DMA A. The guest must select PROJECT2D and route T0 through the final combiner. A passing sample feeds the [fragment stage](#nv097-alpha-test-and-blending), including texture alpha discard before Z writes. Setup outside this subset stalls at the unsupported method or at BEGIN for inconsistent state.
 
 | Method | Supported configuration |
 | --- | --- |
@@ -334,7 +336,7 @@ For [PROJECT2D](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pg
 
 ### NV097 alpha test and blending
 
-[Fragment processing](core/nv2a/fragment.omg) snapshots the controls for each triangle. Failed alpha comparisons discard the sample before any depth writes. A passing depth test may update Z even if the color mask is zero. Enabled color channels receive the blend result and the others keep their previous values. These draw controls do not affect clears.
+[Fragment processing](core/nv2a/raster/fragment.omg) snapshots the controls for each triangle. Failed alpha comparisons discard the sample before any depth writes. A passing depth test may update Z even if the color mask is zero. Enabled color channels receive the blend result and the others keep their previous values. These draw controls do not affect clears.
 
 | Method | Supported values |
 | --- | --- |
@@ -348,7 +350,7 @@ Method encodings follow [nxdk](https://github.com/XboxDev/nxdk/blob/master/lib/p
 
 ### NV097 Z16 and Z24S8 depth tests
 
-The [depth unit](core/nv2a/depth.omg) compares screen-space integer Z with a 16-bit value or the upper 24 bits of the packed word for each covered sample. A passing packed depth store preserves the low stencil byte. Draw-time stencil comparisons and operations are unsupported. Use a read/write linear DMA object at `SET_CONTEXT_DMA_ZETA` (`0x0198`), format `0x118` or `0x128`, byte pitch in the upper half of `0x020C` and a 28-bit byte offset at `0x0214`. The draw validates both planes against RAM and their DMA limits before the first sample. The depth base and pitch must be aligned to the sample size (two or four bytes). The depth range must be valid and disjoint from the color range within the conservative clipped bounds. Changing the DMA limit can unblock a stalled vertex without resubmitting its XY pair.
+The [depth unit](core/nv2a/raster/depth.omg) compares screen-space integer Z with a 16-bit value or the upper 24 bits of the packed word for each covered sample. A passing packed depth store preserves the low stencil byte. Draw-time stencil comparisons and operations are unsupported. Use a read/write linear DMA object at `SET_CONTEXT_DMA_ZETA` (`0x0198`), format `0x118` or `0x128`, byte pitch in the upper half of `0x020C` and a 28-bit byte offset at `0x0214`. The draw validates both planes against RAM and their DMA limits before the first sample. The depth base and pitch must be aligned to the sample size (two or four bytes). The depth range must be valid and disjoint from the color range within the conservative clipped bounds. Changing the DMA limit can unblock a stalled vertex without resubmitting its XY pair.
 
 | Method | Supported values |
 | --- | --- |
@@ -361,7 +363,7 @@ The [nxdk method definitions](https://github.com/XboxDev/nxdk/blob/master/lib/pb
 
 ### NV097 vertex arrays
 
-[Vertex fetching](core/nv2a/vertex_arrays.omg) feeds the same screen-space triangle pipeline. The supported method fields follow [nxdk](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h#L477-L511) and [NV2A definitions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h). The [xemu method handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2254-L2303) and [vertex formats](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/gl/vertex.c) inform object selection, byte order and stride.
+[Vertex fetching](core/nv2a/raster/vertex_arrays.omg) feeds the same screen-space triangle pipeline. The supported method fields follow [nxdk](https://github.com/XboxDev/nxdk/blob/master/lib/pbkit/nv_regs.h#L477-L511) and [NV2A definitions](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/nv2a_regs.h). The [xemu method handlers](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/pgraph.c#L2254-L2303) and [vertex formats](https://github.com/xemu-project/xemu/blob/master/hw/xbox/nv2a/pgraph/gl/vertex.c) inform object selection, byte order and stride.
 
 | Method | Supported values |
 | --- | --- |
