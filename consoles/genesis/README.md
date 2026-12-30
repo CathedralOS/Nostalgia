@@ -29,7 +29,7 @@ The [Mode 5 video ports](core/VDP.md) support register and video memory transfer
 
 ## Short clock advances
 
-The board advances every device after each instruction, interrupt entry and DMA stall. Three common cases use the same clocks with less arithmetic.
+The scalar `step` and `run` paths advance every device after each instruction, interrupt entry and DMA stall. Three common cases use the same clocks with less arithmetic.
 
 * [VDP](core/vdp.omg) runs any active VRAM fill first. An advance ending strictly inside its starting line cannot wrap or clock the horizontal counter. The first blank line always uses the full scheduler because VINT can rise partway through it. [Interrupt tests](tests/interrupts.omg) compare phase, counter and pending lines with the scheduler directly.
 * [YM2612](core/ym2612.omg) always counts down busy time. Before the next 1,008-tick prescaler edge, both timers and the DAC hold their state. [Timer tests](tests/ym2612.omg) check busy expiry between edges, the common 16,128-tick wrap and split advances.
@@ -55,6 +55,12 @@ Call [raster.run](raster.omg) with a board, its cartridge, an output slice and a
 Pass 240 caller-owned rows for rendering or an empty slice to skip composition. Both paths count completed visible rows in `samples`. Only rows completed during this call are replaced. Start with a fresh buffer at power or after each wrap, especially if the active height can change. Read pixels up to each row's `width` as raw CRAM words. A zero width can indicate an unsupported mode. Inspect `status` to distinguish blank, visible and unsupported rows.
 
 The renderer samples the VDP at the instruction boundary closing a row. A change within a line affects that entire row. Sprite collisions do not feed back into CPU-visible status. This is a scanline approximation, with no dot timing or host presentation.
+
+Both rendered and headless runs use [raster_slice](console.omg) between DMA stalls. The processor still executes every instruction in order. The [bus](core/memory.omg) accumulates clocks while the processor accesses only the cartridge or work RAM. These accesses cannot change an interrupt enable or observe a running device. The first I/O transfer commits earlier clocks before touching the device. The instruction completes with its own clocks, including when it changes a register or starts a transfer.
+
+The slice stops at that instruction, a fault, the caller's limit or the first instruction to reach the next line. An interrupt request at an enabled level, DMA, an active fill or the first blank line selects ordinary instruction stepping. This keeps interrupt acceptance, beam samples and frame wrap at their existing boundaries. The slice retains no clock debt between calls. The [differential tests](tests/raster.omg) compare it with scalar stepping across HBlank, interrupt entry, timer and PSG edges, counter wrap and a fault following valid instructions.
+
+Using the two controller tapes above, the Windows x86-64 probe ran four paired process comparisons per game against `f22aea2`, two pairs in each order. On a shared host pinned to logical CPU 6, mean CPU time fell from 1179.69 to 933.59 ms for Columns and from 1121.09 to 902.34 ms for Altered Beast. Final PPM files and retirement counts matched. Host contention differed from the earlier measurements, so compare builds within each experiment.
 
 [Boundary tests](tests/raster.omg) cover both output paths, a palette change between calls, wrap, a CPU stop and the last PAL row. The [full-frame check](../../tests/genesis_raster/main.omg) compares a split rendered run with uninterrupted headless execution. It verifies every pixel of a synthetic two-color loop against the instruction schedule. A 65,536-word DMA also compares one instruction step with a transfer split across three frame boundaries.
 
