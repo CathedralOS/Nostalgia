@@ -21,6 +21,10 @@ In paired mode `cdvd_count` counts accepted [CD/DVD port](../../consoles/ps2/REA
 
 The report includes the completed serial byte count (`serial_sent`). For a faulting SW to a memory controller RICM alias it also decodes the pending serial operation, register index and target device or broadcast. The [decoder](policy.omg) reads the source register of the stopped instruction. It does not print the data register or serial contents. Repeated stops at the same address can represent distinct setup operations. The fields describe the attempted operation, which may have failed because of timing, an unsupported setting or an unknown register.
 
+## Diagnostic DMA interrupt reset
+
+Substitute `--paired-irq` for `--paired` to start DMACINTEN at 1. The summary labels this experiment with `reset_dmacinten=1`. The normal paired run keeps the board default of zero. Both profiles use the same interrupt gates and guest register writes. The [register description](https://israpps.github.io/ps2tek/PS2/IOP/DMA.html) leaves the reset value unspecified. This option tests a hypothesis about cold reset.
+
 ## Long paired runs
 
 For a requested budget above ten million instructions, [the probe](progress.omg) advances the same CPUs and memory in slices of up to ten million instructions. After execution it prints one `checkpoint` line per completed intermediate slice, followed by the usual `EE reset` summary. There are at most nine checkpoints. The final slice appears only in the summary, including when a guest fault occurs exactly at a slice boundary. Shorter runs retain the single-line format.
@@ -32,6 +36,10 @@ Each checkpoint shows cumulative retired EE instructions, both PCs, IOP cycles a
 | `msflag`, `smflag` | [SIF requests](../../consoles/ps2/README.md#sif-messages-and-flags) from the EE and IOP. Bit 16 is the hardware initialization flag. |
 | `dpcr2` | IOP DMA priority and enable bits. Bits 11 and 15 enable SIF channels 9 and 10. |
 | `chcr9`, `chcr10` | Channel controls. Bit 24 requests transfer. |
+| `madr10`, `tbcr10` | SIF1 destination cursor and remaining payload words in the current block. |
+| `dmacen`, `dmacinten` | IOP DMA enable and interrupt control. Interrupt control bit 0 enables channel interrupts and bit 1 suppresses the line. |
+| `dicr`, `dicr2` | [IOP DMA interrupt registers](https://israpps.github.io/ps2tek/PS2/IOP/DMA.html). The first includes the computed master flag in bit 31. The second includes the channel 10 flag in bit 27. |
+| `i_stat`, `i_mask`, `i_ctrl` | IOP interrupt status, mask and global enable. Bit 3 of the status records a DMA request. Sampling bypasses the read side effect of I_CTRL. |
 
 These are snapshots. A transient request can be acknowledged between samples. Reading a flag at zero cannot distinguish an idle device from an already acknowledged request. No status sample consumes guest registers or creates a response.
 
