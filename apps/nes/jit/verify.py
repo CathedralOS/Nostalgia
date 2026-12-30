@@ -15,7 +15,7 @@ def run(args, tier, check, directory):
     command = [
         str(args.runner), str(tier), str(args.warm), str(args.frames),
         str(args.render), str(int(check)), str(args.pads), str(args.image),
-        args.omega, pack,
+        args.omega, pack, args.cache or directory,
     ]
     start = time.perf_counter()
     cycles = ctypes.c_ulonglong()
@@ -50,13 +50,16 @@ def run(args, tier, check, directory):
         raise SystemExit("No native instructions retired. Check warmup, compiler and ROM.\n" + output)
     if tier == 1 and not data["cached_ops"]:
         raise SystemExit("No cached instructions retired.\n" + output)
+    if tier == 2 and getattr(args, "expect_hit", None) is not None:
+        if data["cache_hit"] != args.expect_hit:
+            raise SystemExit(f"Unexpected cache result {output}")
     seconds = data["ticks"] / data["hz"]
     build = data.get("compile_ticks", 0) / data["hz"]
     cpu = f" parent_Mcycles={cycles.value / 1e6:.3f}" if args.cpu is not None else ""
     if warm_cycles.value:
         cpu += f" measured_Mcycles={(cycles.value - warm_cycles.value) / 1e6:.3f}"
     print(f"tier={tier} audit={int(check)} run={seconds:.4f}s build={build:.4f}s{cpu} "
-          f"process={elapsed:.4f}s cached={data['cached_ops']} native={data['native_ops']}", flush=True)
+          f"process={elapsed:.4f}s hit={data.get('cache_hit', 0)} cached={data['cached_ops']} native={data['native_ops']}", flush=True)
     return report, data["digest"], seconds
 
 
@@ -70,7 +73,16 @@ def test_image(directory):
     # X=1 makes $ff,X wrap to $00. DEY and DEX terminate separate loops.
     indexed = bytes.fromhex("a2 01 a0 80 b5 ff 69 01 95 ff 88 d0 f7")
     countdown = bytes.fromhex("a2 00 ca d0 fd a0 00 c8 d0 fd a2 00 e8 d0 fd")
-    code = setup + loop + indexed + countdown + bytes.fromhex("4c 01 80")
+    # Enter through a JMP. The first prefix stops at eight instructions.
+    # A forward branch and a non-looping JMP exercise both one-shot exits.
+    prefix = bytes.fromhex("a6 42 8a 18 69 01 a8 84 43 a4 43 98")
+    forward = bytes.fromhex("aa 86 44 38 b0 02 a9 80")
+    seed = setup + loop + indexed + countdown
+    entry = len(seed) + 3
+    jump = bytes([0x4c, entry, 0x80])
+    # Jump over a pair of NOPs so the forward branch has its own entry.
+    link = bytes([0x4c, entry + len(prefix) + 5, 0x80, 0xea, 0xea])
+    code = seed + jump + prefix + link + forward + bytes.fromhex("4c 01 80")
     program[:len(code)] = code
     program[-6:] = bytes.fromhex("00 80") * 3
     image = Path(directory) / "loop.nes"
@@ -82,6 +94,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runner", type=Path)
     parser.add_argument("image", type=Path, nargs="?", help="omit for the built-in NROM loop")
+    parser.add_argument("--cache", type=Path, help="trusted private cache root, temporary by default")
     parser.add_argument("--omega", default=shutil.which("omega"))
     parser.add_argument("--pads", type=Path, default=Path("tests/nes/fleet/run.pads"))
     parser.add_argument("--render", type=int, choices=(0, 1), default=0)
@@ -96,6 +109,9 @@ def main():
         parser.error("Supply an Omega compiler, positive warmup and frames, and nonnegative pairs")
     args.runner = args.runner.resolve(strict=True)
     args.omega = str(Path(args.omega).resolve(strict=True))
+    if args.cache:
+        args.cache = args.cache.resolve()
+        args.cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nes-jit-") as directory:
         if args.image is None:
             args.image = test_image(directory)
@@ -105,6 +121,7 @@ def main():
             if (report, actual) != (expected, digest):
                 raise SystemExit(f"Tier {tier} mismatch at digest {actual} vs {digest}\n{report}\n{expected}")
         print(f"Parity passed. Digest {digest}\n{expected}")
+        args.expect_hit = True
         timings = [[], [], []]
         for pair in range(args.pairs):
             for tier in ((2, 1, 0, 0, 1, 2) if pair % 2 else (0, 1, 2, 2, 1, 0)):
