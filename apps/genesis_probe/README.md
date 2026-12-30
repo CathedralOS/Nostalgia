@@ -16,6 +16,7 @@ build/genesis/omega-program --audio 900 game.zip build/start.wav --tape build/st
 build/genesis/omega-program --pal --batch 1000000 game.md second.zip
 build/genesis/omega-program --pal --frame 1800 game.zip build/pal.ppm 96000000 --tape build/start.pad
 build/genesis/omega-program --japan --frame 900 game.zip build/domestic.ppm
+build/genesis/omega-program --rev1 --frame 3000 game.zip build/rev1.ppm 288000000 --tape build/rev1.pad
 build/genesis/omega-program --base --frame 1800 bundle.zip build/base.ppm 96000000 --tape build/start.pad
 build/genesis/omega-program --slot2 --batch 1000000 bundle.zip
 build/genesis/omega-program --jenesis --frame 3600 collection.zip build/collection.ppm 288000000 --tape build/play.pad
@@ -27,6 +28,16 @@ for domestic NTSC. Each selects the board clock, video timing and
 version register pins at power. Region selection is explicit because
 cartridge headers can disagree with the program. Record the setting
 with each replay and watch for region warnings that run to the limit.
+
+The default board reports revision zero. Use `--rev1` after any region
+option and before slot or image options to select
+[revision one](../../consoles/genesis/PROVENANCE.md#revision-one-io)
+for the entire invocation. This sets the low version bit and gates
+VDP access on the two TMSS words. The probe starts at cartridge
+reset and does not run system firmware. Some programs never write
+those words and will fault on video access in this mode. Record
+the `rev1` report label with the tape. The fleet runner uses revision
+zero.
 
 Batch mode takes an explicit instruction limit followed by one or more paths.
 It processes them sequentially in one process. Every cartridge gets a fresh
@@ -54,7 +65,7 @@ and [copier header size](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/c
 For [packed lock-on images](../../consoles/genesis/core/SRAM.md#lock-on-cartridges)
 the default uses the first attachment, if present. Use `--base` for an
 empty connector or `--slot2` for the second attachment in the 5.25 MiB
-bundle. Put the option after the optional region flag and before the
+bundle. Put the option after any region and revision flags and before the
 command or path. It applies to every path in a batch. A selection
 unavailable in the image returns error 3. Use the same slot for every
 part of a replay. The fleet runner uses the default selection.
@@ -63,7 +74,7 @@ part of a replay. The fleet runner uses the default selection.
 
 Use `--jenesis` only for images known to use the
 [jEnesisDS branch encoding](https://gbatemp.net/threads/sonic-classic-collection-dumps-and-opcode-fixes.565585/).
-Place it after any region and slot options and before the command or
+Place it after any region, revision and slot options and before the command or
 path. It applies to every image in a batch. Reports label these runs
 `jEnesisDS`. The fleet runner and the default probe use native opcodes.
 
