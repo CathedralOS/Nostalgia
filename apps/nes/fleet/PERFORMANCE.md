@@ -2,6 +2,19 @@
 
 Windows x86-64, Intel Core i9-12900K, 16 physical cores, 24 logical processors, RTX 4090. The compiler was Omega 0.1.0 dc282c62 with default optimization. These measurements came from a shared workstation with changing background load. They characterize the runs observed here. They do not certify a dedicated machine or any other host.
 
+## Sharing the NTSC visible-dot check
+
+The [CPU clock](../../../consoles/nes/core/clocking.omg) checks once whether consecutive [PPU dots](../../../consoles/nes/core/video/ppu.omg) can use the settled visible path. For a cycle starting on dots 1–335, the interrupt sampler still runs between dots one and two. Starts through 334 can reuse eligibility for the deferred third dot. A scroll write can change fine X and temporary scroll before that dot, so the scheduler reads both values live. A pending PPU port change, PAL, pre-render, gun, video connector or reference execution keeps the normal per-dot checks. [Boundary tests](../../../consoles/nes/core/tests/board_tests.omg) compare the timing, bus, sprite and mapper state with the reference around OAM clear, evaluation, scroll reload, sprite fetch and prefetch.
+
+On the shared Windows host, A was `f88ef78` and B added this change. Each process used one worker pinned to logical CPU 6. The command was `1 980 1 --run 1 tests/nes/fleet/run.pads --render N game.nes` with Contra (U). Times are means in milliseconds for the complete process, including startup.
+
+| N | Order | CPU A | CPU B | Elapsed A | Elapsed B |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0 | ABBA BAAB then BAAB ABBA | 1376.95 | 1347.66 | 1447.47 | 1414.80 |
+| 1 | BAAB then ABBA | 1707.03 | 1734.38 | 1840.40 | 1820.04 |
+
+In the eight headless pairs, B used less CPU six times and tied twice at the process timer's resolution. Mean CPU time fell 2.1% and elapsed time fell 2.3%. Rendered CPU time rose 1.6% while elapsed time fell 1.1%, so the measurements support a benefit only for the headless workload. Ordered reports matched a separate uninterrupted `--reference` in each mode, including the rendered picture. A 720-field headless Super Mario Bros. 3 (U) control also matched its reference. These single-worker checks do not measure 128-board scheduling or deadline compliance.
+
 ## Headless sprite clocks
 
 On settled NTSC visible dots the [PPU](../../../consoles/nes/core/video/ppu.omg) can omit the collision calculation when no countdown or delayed start is pending and both packed sprite planes are empty. In this state the sprite clock leaves all lanes unchanged and produces no opaque pixel. Emphasis still advances. Background shifts, sprite evaluation, sprite fetches, mapper edges, interrupt samples and audio retain their own schedules. A [dot test](../../../consoles/nes/core/tests/video_tests.omg) checks the dormant state, delayed start, last counter decrement, pattern shift and subsequent sprite-zero collision with both paths.
