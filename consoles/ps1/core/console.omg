@@ -15,7 +15,9 @@ use {silicon_interconnects}/serial_link.omg;
 use {silicon_mips}/fast_chain.omg as mips_fast;
 use {silicon_mips}/r3000a.omg;
 use {silicon_mips}/registers.omg as mips_regs;
+use {silicon_mips}/tier2_emitter.omg as mips_t2;
 use bios_hle.omg;
+use tier2_host.omg;
 use cdrom/cdrom.omg;
 use cdrom/disc_stream.omg as disc_stream;
 use cdrom/drive.omg as cdrom_drive;
@@ -57,6 +59,9 @@ public data Ps1Console<'mem> {
     tier1_ff_cycles: u64;
     tier1_chain_calls: u64;
     tier0_ops_executed: u64;
+    // Lightweight statistical hot-PC profiler for Tier 2 superblock selection (`reaches none`)
+    hot_profiler: |mips_t2|::MipsHotProfiler;
+    profile_hot_pcs: bool8;
 }
 
 public machine create_ps1_console<'mem>(
@@ -112,6 +117,8 @@ public machine create_ps1_console<'mem>(
         tier1_ff_cycles: 0u64,
         tier1_chain_calls: 0u64,
         tier0_ops_executed: 0u64,
+        hot_profiler: |mips_t2|::create_hot_profiler(),
+        profile_hot_pcs: false,
         ..
     }
 }
@@ -141,6 +148,8 @@ public machine create_ps1_console_hollow<'mem>(
         tier1_ff_cycles: 0u64,
         tier1_chain_calls: 0u64,
         tier0_ops_executed: 0u64,
+        hot_profiler: |mips_t2|::create_hot_profiler(),
+        profile_hot_pcs: false,
         ..
     }
 }
@@ -164,6 +173,7 @@ public machine reset_ps1_console<'mem>(
     console.tier1_ff_cycles = 0u64;
     console.tier1_chain_calls = 0u64;
     console.tier0_ops_executed = 0u64;
+    console.hot_profiler = |mips_t2|::create_hot_profiler();
 }
 
 // Flush Tier 1 micro-op cache & SMC page generations (used after save-state restore).
@@ -820,6 +830,10 @@ public machine run_ps1_cycles<'mem>(
             false -> cached_horizon
         };
         let step_budget: u64 = match remaining_steps > 1_048_576u64 { true -> 1_048_576u64, false -> remaining_steps };
+        match console.profile_hot_pcs {
+            true -> |mips_t2|::record_hot_pc(@mutable console.hot_profiler, console.cpu.pc),
+            false -> {}
+        };
         let tier1_ops: u64 = match !hle_handled && console.tier1_enabled && (step_budget >= 1u64) {
             true -> try_run_tier1_chain(console, irqs, horizon, step_budget),
             false -> 0u64
@@ -1017,6 +1031,10 @@ public machine run_ps1_cycles<'mem>(
             reaches none
         {
             let pc: u32 = console.cpu.pc;
+            match console.profile_hot_pcs {
+                true -> |mips_t2|::record_hot_pc(@mutable console.hot_profiler, pc),
+                false -> {}
+            };
             let lift: |mips_fast|::FastLiftResult = |mips_fast|::lift_mips_fast_block_slice::<8192u64, 65536u64, 512u64>(
                 @mutable console.board.memory.tier1_cache[..],
                 @mutable console.board.code_pages,
@@ -1070,4 +1088,286 @@ public machine run_ps1_frame<'mem>(
 {
     let cyc: u64 = |gpu|::cycles_per_frame(@console.board.gpu);
     run_ps1_cycles(console, cyc, cyc)
+}
+
+// Run the PS1 console for `cycle_budget` master cycles with live Tier 2 superblock
+// dispatch (`Ps1Tier2Dispatch<HostContext>`), falling back seamlessly to Tier 1 / Tier 0
+// on cache misses, SMC page invalidations, MMIO/overflow bailouts, or horizon boundaries.
+public machine run_ps1_cycles_with_tier2<'mem, HostContext, const Dispatch: |tier2_host|::Ps1Tier2Dispatch<HostContext>>(
+    console: @mutable Ps1Console<'mem>,
+    tier2_table: @mutable |tier2_host|::Ps1Tier2Table,
+    host_context: @mutable HostContext,
+    cycle_budget: u64,
+    max_steps: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let target_cycle: u64 = console.cpu.total_cycles +% cycle_budget;
+    console.board.horizon_dirty = true;
+    run_t2_loop(console, tier2_table, host_context, target_cycle, max_steps, 0u64)
+
+    machine run_t2_loop(
+        console: @mutable Ps1Console<'mem>,
+        tier2_table: @mutable |tier2_host|::Ps1Tier2Table,
+        host_context: @mutable HostContext,
+        target_cycle: u64,
+        remaining_steps: u64,
+        cached_horizon: u64
+    ) -> |fault|::StepDisposition
+        terminates by remaining_steps
+        reaches none
+    {
+        transition (remaining_steps == 0u64) || (console.cpu.total_cycles >= target_cycle) {
+            true -> finish_t2_batch(console),
+            false -> step_t2_one(console, tier2_table, host_context, target_cycle, remaining_steps, cached_horizon)
+        }
+    }
+
+    machine finish_t2_batch(console: @mutable Ps1Console<'mem>) -> |fault|::StepDisposition reaches none {
+        process_due_console_events(console, 16u64);
+        sync_peripherals(console);
+        |fault|::StepDisposition::Completed
+    }
+
+    machine step_t2_one(
+        console: @mutable Ps1Console<'mem>,
+        tier2_table: @mutable |tier2_host|::Ps1Tier2Table,
+        host_context: @mutable HostContext,
+        target_cycle: u64,
+        remaining_steps: u64,
+        cached_horizon: u64
+    ) -> |fault|::StepDisposition
+        requires remaining_steps > 0u64
+        terminates by remaining_steps
+        reaches none
+    {
+        let has_ev: bool8 = console.event_wheel.count > 0u64;
+        let due_event: bool8 = match has_ev {
+            true -> console.cpu.total_cycles >= |event_wheel|::next_horizon::<64u64>(@console.event_wheel, target_cycle),
+            false -> false
+        };
+        match due_event {
+            true -> {
+                process_due_console_events(console, 16u64);
+                console.board.horizon_dirty = true;
+            },
+            false -> {}
+        };
+        let in_kernel_page: bool8 = (console.cpu.pc & 0x1FFF_FF00u32) == 0u32;
+        let hle_handled: bool8 = match in_kernel_page {
+            true -> {
+                observe_bios_tty(console);
+                |bios_hle|::try_handle_hle_trap(@mutable console.hle, @mutable console.cpu, @mutable console.board)
+            },
+            false -> false
+        };
+        let irqs: |pins|::InterruptLines = |interrupts|::interrupt_lines(@console.board.interrupts);
+        let need_recompute: bool8 = (cached_horizon == 0u64) || console.board.horizon_dirty || (console.cpu.total_cycles >= cached_horizon);
+        let horizon: u64 = match need_recompute {
+            true -> {
+                console.board.horizon_dirty = false;
+                next_hardware_horizon(console, target_cycle)
+            },
+            false -> cached_horizon
+        };
+        let ip2: u32 = match irqs.irq_asserted { true -> |mips_regs|::CAUSE_IP2, false -> 0u32 };
+        let pending_ip: u32 = (console.cpu.cop0_cause & |mips_regs|::CAUSE_IP_SW_MASK) | ip2;
+        let irq_pending: bool8 = ((console.cpu.cop0_sr & |mips_regs|::SR_IEC) != 0u32)
+            && ((pending_ip & console.cpu.cop0_sr & |mips_regs|::SR_IM_MASK) != 0u32);
+        let safe_cyc: u64 = horizon -| console.cpu.total_cycles;
+        let t2_res: |tier2_host|::Ps1Tier2StepResult = match !hle_handled {
+            true -> |tier2_host|::try_execute_ps1_tier2::<HostContext, Dispatch>(
+                @mutable console.cpu,
+                @mutable console.board.code_pages,
+                @mutable console.board.memory.main_ram[..],
+                @mutable console.board.memory.scratchpad[..],
+                tier2_table,
+                host_context,
+                safe_cyc,
+                irq_pending
+            ),
+            false -> |tier2_host|::Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true }
+        };
+        let tier2_cyc: u64 = t2_res.cycles_executed;
+        let t1_ops: u64 = match !hle_handled && (tier2_cyc == 0u64) && t2_res.is_miss && console.tier1_enabled && !irq_pending {
+            true -> try_short_tier1(console, horizon),
+            false -> 0u64
+        };
+        let stopped: bool8 = match !hle_handled && (tier2_cyc == 0u64) && (t1_ops == 0u64) {
+            false -> false,
+            true -> fallback_step(console, irqs, horizon)
+        };
+        let hit_horizon: bool8 = console.cpu.total_cycles >= horizon;
+        let should_sync: bool8 = hit_horizon || (console.board.dma_cycles_accumulated > 0u64) || due_event || console.board.sio0.just_armed;
+        match should_sync {
+            true -> {
+                sync_horizon_peripherals(console);
+                console.board.horizon_dirty = true;
+            },
+            false -> {}
+        };
+        let raw_adv: u64 = match {
+            tier2_cyc > 0u64 -> tier2_cyc,
+            t1_ops > 0u64 -> t1_ops,
+            _ -> 1u64
+        };
+        let step_dec: u64 = match raw_adv <= remaining_steps { true -> raw_adv, false -> remaining_steps };
+        let next_rem: u64 = remaining_steps -| step_dec;
+        let next_h: u64 = match should_sync || console.board.horizon_dirty { true -> 0u64, false -> horizon };
+        transition stopped {
+            false -> run_t2_loop(console, tier2_table, host_context, target_cycle, next_rem, next_h),
+            true -> finish_t2_early(console)
+        }
+    }
+
+    machine try_short_tier1(
+        console: @mutable Ps1Console<'mem>,
+        horizon: u64
+    ) -> u64
+        reaches none
+    {
+        let cpu_ok: bool8 = !console.cpu.halted && !console.cpu.in_delay_slot && !|mips_regs|::is_cache_isolated(@console.cpu);
+        transition cpu_ok {
+            false -> 0u64,
+            true -> exec_t1_short(console, horizon)
+        }
+
+        machine exec_t1_short(console: @mutable Ps1Console<'mem>, horizon: u64) -> u64 reaches none {
+            let mmio_snap: |mips_fast|::FastMmioSnapshot = build_t2_mmio_snapshot(console);
+            let res: |mips_fast|::FastChainResult = |mips_fast|::execute_mips_fast_chain_slice::<8192u64, 65536u64, 512u64, |gte|::GteState, |gte|::Ps1GteCop2>(
+                console.board.memory.tier1_cache[..],
+                @mutable console.board.code_pages,
+                @mutable console.cpu,
+                @mutable console.gte,
+                @mutable console.board.memory.main_ram[..],
+                @mutable console.board.memory.scratchpad[..],
+                console.board.memory.bios[..],
+                mmio_snap,
+                horizon,
+                512u64,
+                !console.hle.enabled
+            );
+            console.tier1_blocks_executed = console.tier1_blocks_executed +% res.blocks_executed;
+            console.tier1_ops_executed = console.tier1_ops_executed +% res.ops_executed;
+            console.tier1_ff_cycles = console.tier1_ff_cycles +% res.ff_cycles;
+            transition res.need_lift && (res.ops_executed == 0u64) {
+                true -> lift_and_retry(console, mmio_snap, horizon),
+                false -> res.ops_executed
+            }
+
+            machine lift_and_retry(console: @mutable Ps1Console<'mem>, mmio_snap: |mips_fast|::FastMmioSnapshot, horizon: u64) -> u64 reaches none {
+                let lift: |mips_fast|::FastLiftResult = |mips_fast|::lift_mips_fast_block_slice::<8192u64, 65536u64, 512u64>(
+                    @mutable console.board.memory.tier1_cache[..],
+                    @mutable console.board.code_pages,
+                    console.board.memory.main_ram[..],
+                    console.board.memory.bios[..],
+                    console.cpu.pc,
+                    !console.hle.enabled
+                );
+                transition lift {
+                    |mips_fast|::FastLiftResult::Lifted { .. } -> retry_exec(console, mmio_snap, horizon),
+                    _ -> 0u64
+                }
+            }
+
+            machine retry_exec(console: @mutable Ps1Console<'mem>, mmio_snap: |mips_fast|::FastMmioSnapshot, horizon: u64) -> u64 reaches none {
+                let res2: |mips_fast|::FastChainResult = |mips_fast|::execute_mips_fast_chain_slice::<8192u64, 65536u64, 512u64, |gte|::GteState, |gte|::Ps1GteCop2>(
+                    console.board.memory.tier1_cache[..],
+                    @mutable console.board.code_pages,
+                    @mutable console.cpu,
+                    @mutable console.gte,
+                    @mutable console.board.memory.main_ram[..],
+                    @mutable console.board.memory.scratchpad[..],
+                    console.board.memory.bios[..],
+                    mmio_snap,
+                    horizon,
+                    64u64,
+                    !console.hle.enabled
+                );
+                console.tier1_blocks_executed = console.tier1_blocks_executed +% res2.blocks_executed;
+                console.tier1_ops_executed = console.tier1_ops_executed +% res2.ops_executed;
+                console.tier1_ff_cycles = console.tier1_ff_cycles +% res2.ff_cycles;
+                res2.ops_executed
+            }
+        }
+
+        machine build_t2_mmio_snapshot(console: @Ps1Console<'mem>) -> |mips_fast|::FastMmioSnapshot reaches none {
+            let now: u64 = console.cpu.total_cycles;
+            let pal: bool8 = |gpu|::is_pal_mode(@console.board.gpu);
+            let cyc_per_line: u64 = match pal { true -> |gpu|::PAL_CYCLES_PER_SCANLINE, false -> |gpu|::NTSC_CYCLES_PER_SCANLINE };
+            let total_lines: u32 = match pal { true -> |gpu|::PAL_SCANLINES_PER_FRAME, false -> |gpu|::NTSC_SCANLINES_PER_FRAME };
+            let vblank_line: u32 = match pal { true -> |gpu|::PAL_VBLANK_START_LINE, false -> |gpu|::NTSC_VBLANK_START_LINE };
+            let elapsed: u64 = now -| console.board.gpu.last_sync_cycle;
+            let total_cyc: u64 = console.board.gpu.scanline_cycle_accum +% elapsed;
+            let lines: u64 = total_cyc / cyc_per_line;
+            let rem_accum: u64 = total_cyc % cyc_per_line;
+            let cur_l: u32 = console.board.gpu.current_scanline;
+            let eff_l: u32 = cur_l +% ((lines & 0xFFFFu64) as u32);
+            let same_phase: bool8 = (lines < (total_lines as u64)) && (eff_l < total_lines) && ((cur_l < vblank_line) == (eff_l < vblank_line));
+            let vres480_i: bool8 = (console.board.gpu.display_mode & 0x24u8) == 0x24u8;
+            let active_odd: bool8 = match vres480_i { true -> console.board.gpu.interlace_odd_field, false -> (eff_l & 1u32) != 0u32 };
+            let bit31: bool8 = (eff_l < vblank_line) && active_odd;
+            let gpu_busy_now: bool8 = now < console.board.gpu.busy_until_cycle;
+            let gs_raw: u32 = |gpu|::read_gpustat(@console.board.gpu) & 0x7FFF_FFFFu32;
+            let gs_base: u32 = match gpu_busy_now { true -> gs_raw, false -> gs_raw | 0x1400_0000u32 };
+            let gs_val: u32 = match bit31 { true -> gs_base | 0x8000_0000u32, false -> gs_base };
+            let gs_lines: u64 = match eff_l >= vblank_line {
+                true -> (total_lines -| eff_l) as u64,
+                false -> match vres480_i { true -> (vblank_line -| eff_l) as u64, false -> 1u64 }
+            };
+            let gs_raw_rem: u64 = gs_lines *% cyc_per_line;
+            let gs_scan_budget: u64 = match same_phase && (gs_raw_rem > rem_accum) { true -> gs_raw_rem - rem_accum, false -> 0u64 };
+            let gs_busy_rem: u64 = match gpu_busy_now { true -> console.board.gpu.busy_until_cycle - now, false -> gs_scan_budget };
+            let gs_budget: u64 = match gs_busy_rem < gs_scan_budget { true -> gs_busy_rem, false -> gs_scan_budget };
+            |mips_fast|::FastMmioSnapshot {
+                gpustat: gs_val,
+                gpustat_budget: gs_budget,
+                i_stat: |interrupts|::read_i_stat(@console.board.interrupts),
+                i_mask: |interrupts|::read_i_mask(@console.board.interrupts),
+                t1_counter: 0u32,
+                t1_budget: 0u64,
+                dma_valid: (!console.board.dma.spu_dma_active) && (!console.board.dma.mdec_dma_active) && (!console.board.dma.gpu_dma_active),
+                d2_chcr: console.board.dma.channels[2u64].chcr,
+                d3_chcr: console.board.dma.channels[3u64].chcr,
+                d4_chcr: console.board.dma.channels[4u64].chcr,
+                d6_chcr: console.board.dma.channels[6u64].chcr,
+                dpcr: console.board.dma.dpcr,
+                dicr: |dma|::read_dma_reg_subword(@console.board.dma, 0x74u32, 4u32)
+            }
+        }
+    }
+
+    machine fallback_step(
+        console: @mutable Ps1Console<'mem>,
+        irqs: |pins|::InterruptLines,
+        horizon: u64
+    ) -> bool8
+        reaches none
+    {
+        // Step one Tier 0 instruction on Tier 2 miss/bail so we immediately land at the next
+        // Tier 2 entry PC or execute MMIO/exception cleanly with exact hardware fidelity.
+        // Note: if `tier1_enabled` is true and this PC is NOT a Tier 2 slot, advance up to 64
+        // Tier 1 ops so non-lifted cold blocks stay fast while quickly re-entering Tier 2 loops!
+        let _ignored_h: u64 = horizon;
+        console.tier0_ops_executed = console.tier0_ops_executed +% 1u64;
+        |r3000a|::step_r3000a_fast::<|memory_map|::Ps1Board<'mem>, |memory_map|::Ps1HardwareBus<'mem>, |gte|::GteState, |gte|::Ps1GteCop2>(
+            @mutable console.cpu,
+            @mutable console.board,
+            @mutable console.gte,
+            irqs
+        )
+    }
+
+    machine finish_t2_early(console: @mutable Ps1Console<'mem>) -> |fault|::StepDisposition reaches none {
+        sync_peripherals(console);
+        let disp: |fault|::StepDisposition = |r3000a|::cpu_stopped_disposition(@console.cpu);
+        match console.cpu.has_fatal_fault {
+            true -> {
+                console.last_fault = console.cpu.last_fault;
+                console.has_fatal_fault = true;
+            },
+            false -> {}
+        };
+        disp
+    }
 }
