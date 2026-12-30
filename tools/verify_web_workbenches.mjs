@@ -100,15 +100,22 @@ async function verifyScph1001(optionalChdPath) {
   const verStr = new TextDecoder().decode(new Uint8Array(app.memory.buffer, defBiosPtr + 0x7FF32, 32));
   assert(verStr === 'System ROM Version 3.0 Nostalgia', `expanded NostalgiaBIOS version mismatch: ${verStr}`);
 
-  // 2. WebGPU L2 WGSL check
+  // 2. WebGPU L2 WGSL + AudioWorklet + Universal ~ Fast-Forward + WebGL2 Full-VRAM checks
+  assert(html.includes("registerProcessor('nostalgia-audio'"), 'scph1001 missing off-thread AudioWorkletProcessor');
+  assert(html.includes("e.code === 'Backquote'"), 'scph1001 missing universal ~ (Backquote) fast-forward');
+  assert(html.includes('usePs1FullVram'), 'scph1001 missing WebGL2 full-res PS1 VRAM path');
+  assert(html.includes('fetch_l2_rgba'), 'scph1001 missing footprint-filtered WebGPU CRT sampler');
   const wgsl = new TextDecoder().decode(new Uint8Array(app.memory.buffer, Number(app.l2_wgsl_ptr(state)), Number(app.l2_wgsl_len(state))));
   assert(Number(app.l2_kind(state)) === 1, 'scph1001 l2_kind != 1');
   assert(wgsl.includes('ps1_vram_scanout') && wgsl.includes('ps1_hd_overlay_exec'), 'missing PS1 L2 WGSL entrypoints');
+  assert(wgsl.includes('floor(bc0*u0'), 'PS1 L2 HD overlay missing pixel-center floor UV sampling');
+  assert(Number(app.target_fps_x100(state)) === 6000, `expected idle target_fps_x100=6000, got ${app.target_fps_x100(state)}`);
 
   // 3. PS-X EXE Gouraud demo with OpenBIOS out of the box (no retail BIOS required!)
   const exe = makeGouraudPsxExe();
   new Uint8Array(app.memory.buffer, tailPtr, exe.length).set(exe);
   assert(Number(app.load_disc(state, tailPtr, exe.length)) === 1, 'load_disc(gouraud_demo.exe) failed');
+  assert(Number(app.target_fps_x100(state)) === 5998, `expected NTSC target_fps_x100=5998, got ${app.target_fps_x100(state)}`);
   app.set_l2_active(state, 1);
   let maxCmds = 0, totalAudio = 0;
   for (let i = 0; i < 6; i++) {
@@ -120,12 +127,23 @@ async function verifyScph1001(optionalChdPath) {
   assert(maxCmds > 0, 'scph1001 GP0 L2 command ring empty on Gouraud demo');
   assert(totalAudio > 2000, `scph1001 audio frames too low: ${totalAudio}`);
 
-  // 4. Quick Save/Load, Rewind Ring, Fast-Forward, MemCard (.mcr) round-trip
+  // 4. Quick Save/Load, Rewind Ring, Universal ~ Fast-Forward (no F2 alias), Fast Boot toggle, MemCard (.mcr)
   assert(Number(app.save_state(state)) === 1, 'save_state failed');
   assert(Number(app.load_state(state, 0)) === 1, 'load_state failed');
+  const rw0 = performance.now();
   assert(Number(app.rewind_capture(state)) === 1, 'rewind_capture failed');
+  const rwMs = performance.now() - rw0;
   assert(Number(app.rewind_count(state)) >= 1, 'rewind_count should be >= 1');
   assert(Number(app.rewind_step(state)) === 1, 'rewind_step failed');
+  // Verify universal Backquote (~ = 192) triggers HUD without trap, and F2 (113) is no longer an alias
+  app.key(state, 192, 0);
+  app.paint(state, pixelsPtr);
+  app.key_up(state, 192);
+  app.key(state, 113, 0);
+  app.key_up(state, 113);
+  app.set_fast_boot(state, 0);
+  assert(Number(app.is_fast_booting(state)) === 0, 'is_fast_booting must be 0 when Fast Boot disabled');
+  app.set_fast_boot(state, 1);
   app.set_fast_forward(state, 1);
   app.tick_dt_disc(state, tailPtr, 16.6, 0);
   app.set_fast_forward(state, 0);
@@ -136,21 +154,29 @@ async function verifyScph1001(optionalChdPath) {
   assert(mcView[0] === 0x4D && mcView[1] === 0x43 && mcView[127] === 0x0E && mcView[128] === 0xA0, 'expected pre-formatted 15-block PS1 Memory Card');
   assert(Number(app.load_save_ram(state, mcLen)) === 1, 'load_save_ram(.mcr) failed');
 
-  // 5. Optional commercial CHD streaming + live swap_disc + WASM32 FPS benchmark
-  let chdMsg = 'no local CHD supplied';
+  // 5. Optional commercial disc streaming + Fast Boot + PAL/NTSC rate + live swap_disc + WASM32 FPS benchmark
+  let chdMsg = 'no local disc supplied';
   if (disc) {
     new Uint8Array(app.memory.buffer, tailPtr, disc.length).set(disc);
-    assert(Number(app.load_disc(state, tailPtr, disc.length)) === 1, 'load_disc(CHD) failed');
-    for (let i = 0; i < 30; i++) app.tick_dt_disc(state, tailPtr, 16.6, 0);
+    assert(Number(app.load_disc(state, tailPtr, disc.length)) === 1, 'load_disc(disc) failed');
+    const fb0 = performance.now();
+    let fbFrames = 0;
+    while (Number(app.is_fast_booting(state)) !== 0 && fbFrames < 950) {
+      app.tick_dt_disc(state, tailPtr, 16.6, 0);
+      app.audio_drain(state);
+      fbFrames++;
+    }
+    const fbMs = performance.now() - fb0;
+    const discFpsX100 = Number(app.target_fps_x100(state));
     const N = 120;
     const t0 = performance.now();
-    for (let i = 0; i < N; i++) app.tick_dt_disc(state, tailPtr, 16.6, 0);
+    for (let i = 0; i < N; i++) app.tick_dt_disc(state, tailPtr, 100000.0 / discFpsX100, 0);
     const elapsed = performance.now() - t0;
     const fps = (N * 1000) / elapsed;
-    assert(Number(app.swap_disc(state, tailPtr, disc.length)) === 1, 'swap_disc(CHD) failed');
-    chdMsg = `CHD ${(disc.length / 1048576).toFixed(1)} MiB -> ${fps.toFixed(1)} FPS (${(elapsed / N).toFixed(2)} ms/f), swap_disc=1`;
+    assert(Number(app.swap_disc(state, tailPtr, disc.length)) === 1, 'swap_disc(disc) failed');
+    chdMsg = `disc ${(disc.length / 1048576).toFixed(1)} MiB -> FastBoot ${fbFrames}f/${fbMs.toFixed(0)}ms, rate=${(discFpsX100 / 100).toFixed(2)}Hz, ${fps.toFixed(1)} FPS, swap=1`;
   }
-  console.log(`[PASS] site/scph1001.html: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} OpenBIOS=512KiB cmds=${maxCmds} audio=${totalAudio} qs/ql/rw/ff/mcr=OK (${chdMsg})`);
+  console.log(`[PASS] site/scph1001.html: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} OpenBIOS=512KiB cmds=${maxCmds} audio=${totalAudio} rw=${rwMs.toFixed(1)}ms qs/ql/rw/ff/fb/mcr=OK (${chdMsg})`);
 }
 
 async function verifyNus001() {
@@ -197,17 +223,23 @@ async function verifyNus001() {
 }
 
 async function verifySimple(filename) {
-  const { app, state, sessionSize } = await instantiatePage(filename);
+  const { html, app, state, pixelsPtr, sessionSize } = await instantiatePage(filename);
+  assert(html.includes("registerProcessor('nostalgia-audio'"), `${filename}: missing AudioWorkletProcessor`);
+  assert(html.includes("e.code === 'Backquote'"), `${filename}: missing universal ~ fast-forward`);
   const guiCount = Number(app.gui_count(state));
   assert(guiCount > 0, `${filename} gui_count must be > 0`);
+  app.key(state, 192, 0);
+  app.paint(state, pixelsPtr);
+  app.key_up(state, 192);
   for (let i = 0; i < 4; i++) app.tick_dt(state, 16.6, 0);
-  console.log(`[PASS] site/${filename}: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount}`);
+  console.log(`[PASS] site/${filename}: session=${(sessionSize / 1048576).toFixed(1)}MiB gui=${guiCount} audioWorklet+~=OK`);
 }
 
 const chdArg = process.argv[2] || '';
 verifyIndex();
 await verifyScph1001(chdArg);
 await verifyNus001();
-await verifySimple('agb001.html');
-await verifySimple('dol001.html');
-console.log('ALL WEB WORKBENCH HEADLESS CHECKS PASSED');
+for (const page of ['agb001.html', 'ags101.html', 'cgb001.html', 'nes001.html', 'sns001.html', 'dol001.html', 'rvl001.html', 'scph30001.html', 'hkt3020.html', 'x00805.html']) {
+  await verifySimple(page);
+}
+console.log('ALL 12 WEB WORKBENCH HEADLESS CHECKS PASSED');

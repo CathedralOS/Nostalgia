@@ -365,6 +365,15 @@ function createNostalgiaWebBridge(app, state, host) {
         ready: typeof app.l2_ready === 'function' ? Number(app.l2_ready(state)) : 0,
         cmdWords: typeof app.l2_cmd_words === 'function' ? Number(app.l2_cmd_words(state)) : 0
       };
+    },
+    targetFpsX100: function () {
+      return typeof app.target_fps_x100 === 'function' ? Number(app.target_fps_x100(state)) : 5994;
+    },
+    isFastForward: function () {
+      return window.__gui2 && typeof window.__gui2.isFastForward === 'function' ? window.__gui2.isFastForward() : false;
+    },
+    setFastForward: function (on) {
+      if (window.__gui2 && typeof window.__gui2.setFastForward === 'function') window.__gui2.setFastForward(on);
     }
   };
   window.__nostalgiaStudio = api;
