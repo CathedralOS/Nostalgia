@@ -466,7 +466,17 @@ length and `RA E8 40` declaration. These are heuristics based on the
 [Genesis Plus GX cartridge list](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/eeprom_i2c.c#L117-L140)
 and [bus wiring](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/eeprom_i2c.c#L582-L761).
 The header alone cannot identify the fitted memory. Some EA boards
-and a 3 MiB Acclaim board need identification even without that declaration.
+and the 3 and 4 MiB Acclaim `T-81406` boards need identification even
+without that declaration.
+
+The [4 MiB board](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L12822-L12835)
+shares the 3 MiB board's product field and 24C04 interface.
+The routine at `$AF8` selects serial reads with a zero word at
+`$200000` and drives SCL low. The loop at `$7CC` drives SDA high and
+low with byte writes to `$200001`, reading back each level 256 times.
+Failure leads to blue stripes and a loop at `$80C`. Success restores
+ROM reads with a word of one. See the [bus test](../tests/sram.omg)
+and [tournament replays](../../../apps/genesis_probe/compatibility.md#acclaim-tournament-boards).
 
 | Board | Chip | Clock | Data in | Data out |
 | --- | --- | --- | --- | --- |

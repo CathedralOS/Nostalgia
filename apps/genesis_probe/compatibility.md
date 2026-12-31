@@ -179,7 +179,8 @@ Budokan, Onslaught, Populous and Zany Golf used 40 columns with the
 internal dot clock. Selecting width independently of that clock let
 all four render at 1800. Budokan entered the dojo, Onslaught changed
 the map selection and Populous showed different terrain. Zany Golf
-waited for A with no active sound. Nonstandard line timing remains
+waited for A with no active sound. See the [two-putt checks](#delayed-audio).
+Nonstandard line timing remains
 approximate. Longer runs of Whac-a-Critter, Tom Clown and three Xin Qi
 Gai Wang Zi revisions stopped before field 1800 despite reaching the
 first million instructions.
@@ -3078,6 +3079,80 @@ pictures and sound counters matched.
   and Supersonic showed a map. The same tape reached the map in
   Asterix and the Power of the Gods. Strategy play and the first
   platform stage still need verification.
+
+## Acclaim tournament boards
+
+Blockbuster World Video Game Championship II previously drew blue
+stripes at startup and stayed in the loop at `$80C` with no Z80
+instructions. Both the 4 MiB tournament image and the 3 MiB standalone
+NBA Jam Tournament Edition use the [same serial pins](../../consoles/genesis/core/SRAM.md#two-wire-eeprom).
+Only Blockbuster changed its one-million-instruction report among 1,703
+images compared with `55b04fa3`. Both versions reached the budget even
+before the change. The four 6000-field anchor pictures and sound
+counters matched.
+
+Generate the pairs below with [`replays.py --gameplay`](replays.py).
+Replace SIDE with `left` or `right`. Use export NTSC, 288,000,000
+instructions and the indicated `--series` interval and target.
+
+| Recording | Interval | Target | Observation |
+| --- | ---: | ---: | --- |
+| `blockbuster-SIDE-6300` | 90 | 6300 | Phoenix and Detroit matched at 5220. Johnson went to opposite sides at 5400. The camera followed different ends of the court at 5940. |
+| `blockbuster-dredd-SIDE-18000` | 150 | 18000 | Both continued the Right run. Detroit won 16–0 at 12000. The tournament displayed the score at 12600 and loaded Judge Dredd. Start at 15380 entered the stage. |
+| `jam-te-SIDE-9000` | 180 | 9000 | The standalone board reached Phoenix and Dallas. The runs matched at 7560, then diverged at 7920. Phoenix scored three on Right. An extra Start at 6300 paused play. |
+
+In the second event the pictures matched at 16950. Left stayed at
+the starting wall. Right moved along the platform, scoring 500 at
+17100 and 2,000 by 17400. All three Right WAVs varied in the last
+second and had FM, DAC and PSG activity over the run. Finishing the
+second event, later standalone play and sound fidelity remain open.
+
+In a separate 7200-field test, a local diagnostic counted 512 reads
+and 524 writes at `$200000–$200001` on the tournament board. The
+EEPROM stayed blank. The standalone board changed its 512 bytes of
+save storage. Import into a fresh board, reset and 2400 fields with
+both pads released preserved the exported bytes. In-game record
+retrieval remains unverified.
+
+## Delayed audio
+
+The same generator, region and budget apply. These tests started
+from recordings that had no sound activity at 1800.
+
+* Use `foreman-williams-SIDE-6200` with `--series 200 6200`.
+  In Foreman for Real both runs reached the exhibition at 5200.
+  At 5600 the fighters were on opposite sides of the ring between
+  runs. The timer advanced to 2:46 at 6200. The Right recording had
+  FM and DAC activity. Later rounds remain open.
+* Williams Arcade's Greatest Hits reached Defender with the same
+  inputs. At 5600 the ships faced opposite directions. At 6200 the
+  scores were 500 on Left and 325 on Right. Use the same interval and
+  target with `defender-ii-SIDE-6200`, `joust-SIDE-6200`,
+  `robotron-SIDE-6200` and `sinistar-SIDE-6200` for the other games.
+  Each pair matched at 5200. At 6200 Defender II scored 200 versus
+  150 and Sinistar scored 150 versus 450. The Joust riders were at
+  opposite edges at 5600. Robotron showed Game Over on Right while
+  Left was still active. Each Left run had DAC activity only.
+  Later waves and two-player operation remain open.
+* On both Zany Golf revisions press A to leave the Wacky Windmill
+  instructions. Use `zany-pull-SIDE-3900` with `--series 60 3900`.
+  The side names the pull, opposite to the initial ball motion.
+  Both runs matched at 2040. At 2280 the balls were apart and four
+  strokes remained. Each Right run had FM activity.
+* Use `zany-second-SIDE-5700` with `--series 60 5700` to continue
+  the Left putt. Both matched at 4020. Three strokes remained at
+  4260 with the balls on different parts of the course. At 5700
+  the Right pull had reached the lighthouse. Hole completion and
+  later courses remain open.
+
+All eight audio captures in this section had varying output in the
+last second. Sound fidelity remains unverified.
+
+Across the tournament and delayed audio checks, 49 runs completed
+2,298 checkpoints with zero unmapped Z80 transfers. All 13 pairs
+matched before the tested direction change and differed afterwards.
+The 11 WAVs matched the picture runs' sound counters. No samples
+reached the signed 16-bit limits.
 
 ## Remaining groups
 

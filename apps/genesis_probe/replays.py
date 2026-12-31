@@ -101,9 +101,74 @@ def exhibitions():
         yield f"sensible-pal-{side}-7350", branch
 
 
+def directions(name, tape, *holds):
+    """Branch the same recording on one or more P1 direction holds."""
+    for side, direction in (("left", LEFT), ("right", RIGHT)):
+        branch = tape.copy()
+        for first, duration in holds:
+            press(branch, first, duration, direction)
+        yield f"{name}-{side}-{len(tape) // 2}", branch
+
+
+def tournament():
+    """Play both Blockbuster events and exercise the smaller standalone board."""
+    starts = (*START_FIELDS, *range(2460, 4261, 180))
+    hoops = intro(6300, starts)
+    for field in range(4370, 5200, 120):
+        press(hoops, field, 6, BUTTON_B)
+    press(hoops, 5500, 12, BUTTON_C)
+    basketball = dict(directions("blockbuster", hoops, (5281, 125), (5731, 200)))
+    yield from basketball.items()
+
+    # Finish the same quarter on both runs, then steer in the second game.
+    dredd = basketball["blockbuster-right-6300"] + bytearray(2 * (18000 - 6300))
+    for field in range(6500, 13000, 120):
+        press(dredd, field, 8, BUTTON_B)
+    press(dredd, 15380, 6, START)
+    press(dredd, 15800, 8, BUTTON_B)
+    press(dredd, 16100, 6, BUTTON_B)
+    press(dredd, 16500, 6, BUTTON_C)
+    press(dredd, 17220, 15, BUTTON_B)
+    press(dredd, 17660, 10, BUTTON_C)
+    yield from directions("blockbuster-dredd", dredd, (16951, 245), (17311, 180))
+
+    jam = intro(9000, (*starts, 5590, 5870, 6120))
+    for field in range(4370, 5300, 120):
+        press(jam, field, 6, BUTTON_B)
+    press(jam, 8000, 12, BUTTON_C)
+    yield from directions("jam-te", jam, (7701, 220), (8221, 200))
+
+
+def delayed_audio():
+    """Use the same pad for Foreman and Williams. Pull back to putt in Zany Golf."""
+    tape = intro(6200, (*START_FIELDS, *range(3000, 4410, 200)))
+    for field in range(4520, 5101, 100):
+        press(tape, field, 6, BUTTON_A)
+    press(tape, 5580, 9, BUTTON_B)
+    yield from directions("foreman-williams", tape, (5201, 300), (5701, 230))
+    # Move down from Defender once per entry before confirming the game.
+    for entry, title in enumerate(("defender-ii", "joust", "robotron", "sinistar")):
+        press(tape, 2260 + 90 * entry, 6, DOWN)
+        yield from directions(title, tape, (5201, 300), (5701, 230))
+
+    golf = intro(3900)
+    press(golf, 1400, 8, BUTTON_A)
+    press(golf, 2010, 185, BUTTON_A)
+    press(golf, 2165, 30, DOWN)
+    putts = dict(directions("zany-pull", golf, (2065, 130)))
+    yield from putts.items()
+
+    second = putts["zany-pull-left-3900"] + bytearray(2 * (5700 - 3900))
+    press(second, 4010, 140, BUTTON_A)
+    press(second, 4115, 35, DOWN)
+    yield from directions("zany-second", second, (4065, 85))
+
+
 def gameplay():
     """Paired routes from compatibility.md."""
     yield from exhibitions()
+    yield from tournament()
+    yield from delayed_audio()
     for side, direction in (("left", LEFT), ("right", RIGHT)):
         tape = intro(5400, (*START_FIELDS, 1200, 1450, 1670))
         press(tape, 1900, 500, RIGHT)

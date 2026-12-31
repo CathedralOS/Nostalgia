@@ -232,9 +232,11 @@ python apps/genesis_probe/split_series.py build/route.ppm build/genesis/checkpoi
 ~~~
 
 Use `--gameplay` for the [five menu follow-ups](compatibility.md#menu-follow-up),
-[HardBall III](compatibility.md#hardball-iii) and
-[Sensible Soccer](compatibility.md#region-and-menu-checks) in place of
-the default ten recordings. Use `--pal` for Sensible Soccer. Store the output
+[HardBall III](compatibility.md#hardball-iii),
+[Sensible Soccer](compatibility.md#region-and-menu-checks),
+[Blockbuster and NBA Jam TE](compatibility.md#acclaim-tournament-boards)
+and the [delayed audio checks](compatibility.md#delayed-audio) in place
+of the default ten recordings. Use `--pal` for Sensible Soccer. Store the output
 locally. A 320×224 picture occupies 215,055 bytes. The splitter needs
 the same disk space again. The probe creates the stream only after
 validating the first checkpoint. Later CPU, budget or raster failures
