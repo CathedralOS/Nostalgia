@@ -38,8 +38,9 @@ and [component levels](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/cor
 Register 12 bit 0 (RS1) selects 32 or 40 columns independently of
 the [dot clock source](https://gendev.spritesmind.net/forum/viewtopic.php?start=75&t=1357)
 in bit 7 (RS0). The digital row uses the selected tile and sprite
-budgets even with a nonstandard clock combination. The board still
-approximates line timing at 3420 master ticks in those combinations.
+budgets even with a nonstandard clock combination. The board uses
+[3360 master ticks per line](VDP.md#timing-and-limits) for internal
+H40 and approximates external H32 at 3420.
 
 Each draw step decodes one row from each contributing tile. These rows
 are valid until the earlier of the two tile edges or the right window

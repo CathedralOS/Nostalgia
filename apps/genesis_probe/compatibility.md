@@ -2403,6 +2403,51 @@ none. Its audio and league progression remain unresolved.
 The 1,703 default first-million reports and the four 6000-field
 anchor pictures and audio counters were unchanged.
 
+## Sub-Terrania and the internal H40 clock
+
+Both US prototypes used register 12 value `$01`. The July 1993 build
+stopped at `$485C` and October at `$4CCF8`, comparing the V byte at
+`$C00008` with 100. Both now pass that wait with the
+[internal dot clock](../../consoles/genesis/core/video/VDP.md#timing-and-limits).
+Those stops occurred after the first million instructions.
+
+For the first mission use export NTSC, 288,000,000 instructions and
+P2 released. Press Start for six fields every 90 fields from 300
+through the last press listed below. Pulse C for 16 fields every
+60 fields from 2401 through 4081. Hold B on 4131–4200, add Left or
+Right on 4147–4160 and add C on 4161–4200. Release all other inputs.
+Only those 14 direction fields differ within each pair.
+
+| US build | Last Start | Field 4200 | Nonzero stereo pairs with Left | Unmapped Z80 accesses |
+| --- | ---: | --- | ---: | ---: |
+| July 1993 | 1110 | Ship and shots travel toward opposite sides | 1,565,121 | 11 |
+| October 1993 | 930 | Ship and shots travel toward opposite sides | 3,343,999 | 0 |
+| Retail | 1020 | Ship and shots travel toward opposite sides | 3,118,149 | 0 |
+
+All six runs showed scrolling terrain and active FM. July first
+reported an unmapped access at Z80 address `$FFFF`. A local trace
+of the Left run mapped all 11 accesses through the Z80 bank window
+to `$7FF331–$7FF334` and `$7FFFFF` on the main bus. Sound fidelity,
+the cause of those accesses and mission completion remain open.
+
+For a longer run use the same Start sequence. Beginning at 2401,
+repeat every 180 fields through the cycle starting at 5821. Hold B
+for 63 fields and C for 75 fields starting 30 fields into each cycle.
+Add 14 fields of steering starting 16 fields into each cycle, alternating
+Left and Right starting with Left. Repeat the final 70 fields of the
+first replay at 5931–6000. October and retail displayed scores of
+1462 and 1200. July showed a transition and recorded 12 unmapped
+accesses. No pair differed at field 6000, so use 4200 to test steering.
+
+The first-million scan still had 1,694 limits and nine earlier stops.
+Fourteen reports changed timing. Replaying the previous and new builds
+with Start on 300–305 and every 90 fields through 1020–1025, Right
+on 1350–1800 and B for six fields every 37 fields beginning at 1369
+gave ten identical pictures at 1800. Berzerk, Budokan, Exodus and
+Populous showed different game positions or animation. No previously
+active sound source went silent. Zany Golf was silent on both runs.
+The four 6000-field anchor pictures and sound counters matched.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
