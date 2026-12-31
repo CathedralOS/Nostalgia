@@ -5396,6 +5396,104 @@ Using the play recordings above in preference to the earlier runs,
 completed without audio measurements and six stopped. These counts
 describe the selected recordings.
 
+## Audio coverage across the library
+
+Repeat the export NTSC `move` comparison for 3600 fields at 300-field
+intervals on the [remaining images](#checking-audio-during-play).
+The last 471 pairs included 470 with missing measurements and one
+NTSC comparison for Micro Machines 2, already measured on PAL.
+
+* All 471 pairs still had different pictures after the P1 split.
+  In 429 cases both streams matched the earlier hashes. In 41 both
+  changed, and in Pete Sampras Tennis Rev 2 (MDSTEE13) one changed.
+  Examples include sky colors in Lotus II and Lotus Turbo Challenge.
+  Micro Machines 2 stopped at name entry instead of reaching the rug.
+  Keep the [PAL race](#pal-races-after-the-j-cart-changes) as the
+  selected pair. The change in NTSC timing still needs investigation.
+* In 452 pairs the mixed output varied at or after the input change
+  on both branches. In 14, variation ended earlier on at least one.
+  Five had no variation on either branch. These were the July 13 F-15
+  Strike Eagle II beta, July 8 Mighty Morphin Power Rangers beta,
+  April NBA Jam beta, Puggsy beta and August 8 Wacky Worlds beta.
+  Check [comparisons with other revisions](#silent-development-images-and-comparisons)
+  before attributing missing audio to a shared hardware fault.
+
+### Rechecking early silence with P1
+
+On `resume` at 120-field intervals, 19 pairs had identical pictures
+and stopped producing varying audio before P1 changed at 2191.
+Several displayed a pause screen after Start at 1200. Use `--gameplay`
+to generate the inputs below. With export NTSC unless specified,
+pass the interval to both `--pairs` and `--review`. File names end in
+the direction and length, for example `slope-left-3600.pad`.
+The split is the first field with different P1 input. P2 is released.
+
+| Pair | Fields | Interval | Split | What to check |
+| --- | ---: | ---: | ---: | --- |
+| porch | 3000 | 30 | 1820 | Battle Mania Daiginjou translation flies to opposite edges before game over. NBA Action '94 players move to different positions on the court. Both Super Fantasy Zone Genesis Mini releases scroll and fire in opposite directions. Use `--japan` for the Japanese version. |
+| jetty | 10500 | 75 | 8600 | The January 22 Traysia beta passes the Play House on Left and reaches the river on Right. |
+| slope | 3600 | 40 | 1950 | Hold A to accelerate. Race Drivin' leaves the road at different positions. MiG-29 steers off opposite sides of the runway. Check flight separately. |
+| boulevard | 3150 | 35 | 1280 | Use `up` and `down`. The Barbie Super Model car changes lanes through traffic. |
+| runway | 4200 | 50 | 1260 | In Winter Olympic Games, one skier hits the trees while the other passes a gate. Both are disqualified. Compare 1300–1750, before the results agree. |
+| coin | 5400 | 60 | 3680 | Unnecessary Roughness '95 leaves the huddle. The Right run shows a fumble and the next lineup differs. |
+| target | 3300 | 30 | 1340 | In Summer Challenge, Left with B releases arrows while Right with C waits at the line. The test changes both direction and button. |
+| fairway | 7200 | 75 | 3910 | In PGA Tour Golf II and Rev A, Left hits water and prompts for a drop or rehit. Right stays in play. Rev A reports 132 yards. |
+| agent | 6600 | 75 | 4470 | X-Perts leaves the station map. Left enters combat while Right stays by the airlock. |
+| orbit | 6900 | 75 | 4720 | WarpSpeed leaves the hangar. The star field moves in different directions in the cockpit. |
+| comic | 4050 | 45 | 2430 | In the May 26 Comix Zone beta the character moves on Left. On Right the last visible change is at 2610 despite varying audio through 4050. |
+
+The same `comic` inputs on the May 30 beta and retail release reach
+combat in the next room on Right. Both continue to change through
+4050. This leaves the cause of the May 26 stall unresolved.
+
+All 32 branches had varying audio after the split and zero unmapped
+Z80 transfers. The two Tecmo Super Bowl builds stayed in setup and
+the Pelé beta still showed its work-in-progress formation screen.
+Keep these three pairs in the matching group. The short skiing run,
+cockpit tests and first room leave sustained control open.
+
+### When steering works but the clock stays still
+
+The original `move` pair had three different pictures in each of
+these four images. Yet OutRun 2019 stayed at READY with zero speed,
+and the Lemmings clock stopped at 4:58 while its cursor still moved.
+Holding A on `slope` or moving the cursor on `porch` reproduced the
+early cutoff. Use shorter Start sequences on export NTSC.
+
+* **OutRun 2019 beta and retail** — With `highway` through 4200 at
+  interval 50, press Start every 90 fields from 300 through 660.
+  Ending at 570 on `congo` left retail at stage selection. Hold B
+  from 1560. Steering changes at 2340 and all 38 samples from 2350
+  through 4200 differ in both builds. Cars leave the tunnel, enter
+  traffic and hit different obstacles. The last audio variation
+  moved from 1012 in the beta and 1009 in retail to 4200 in both.
+* **Lemmings and Rev A** — Use `congo` through 3000 at interval 40.
+  End Start at 570 and change P1 at 1001. The cursor moves across
+  the level, the clock counts down and lemmings leave the hatch.
+  Each pair first differs at 1760. Varying audio now runs through
+  field 3000 instead of ending at 1037. Verify skill assignment
+  and completing the level separately.
+
+### Selected results after the audio checks
+
+Use the 20 follow-up pairs above in preference to the earlier ones.
+All 1681 completed pairs now have measurements on both branches.
+The six stops lack a completed comparison. Continue to keep the
+other 16 inputs outside the 1687 software candidates.
+
+| Picture comparison | Paths | Distinct payloads |
+| --- | ---: | ---: |
+| At least one different picture | 1476 | 1438 |
+| All pictures equal | 205 | 199 |
+| Stopped | 6 | 6 |
+
+Of the 1654 paths with varying audio on both branches, 1604 still
+had variation on both at or after the input change. For 36 paths
+both branches stopped varying earlier, and for 14 only one did.
+The other 27 completed pairs had no variation on either branch.
+These figures include menu responses and the experimental X-Men 2
+configuration. They do not establish sound fidelity or sustained play.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

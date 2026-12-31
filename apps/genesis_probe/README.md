@@ -554,7 +554,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 347 with `--gameplay`.
+output directory. It writes ten input files by default or 367 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
