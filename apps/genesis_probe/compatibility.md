@@ -1409,9 +1409,9 @@ From the world map branch, pulse C when `field % 24 < 6` from
 4200 through 5599. Then release all buttons or hold Left, Right or
 Down. All four pictures at 6200 showed the same opening narration.
 
-For longer checks, continue the C pulses through 8999 and add Start
-at fields 4750–8499 when `80 <= field % 180 < 86`. At 9000 either
-release all buttons or hold Down. Both pictures at 9600 showed the
+For longer checks, continue the C pulses through 8999. From 4750
+through 8499 use Start in place of C when `80 <= field % 180 < 86`.
+At 9000 either release all buttons or hold Down. Both pictures at 9600 showed the
 same interaction text inside a room.
 
 To dismiss that text, press B when `field % 30 < 6` on 9000–9199.
@@ -1426,8 +1426,47 @@ at 10200 and Right at 10300. At 11000 the player stood in an adjoining
 room with bookshelves. The sample and retail versions gave identical
 pictures and execution reports on all 14 tapes. All runs of 4200
 fields or more had FM, DAC and PSG activity with zero unmapped
-Z80 transfers. Combat, saving, audio fidelity and
-longer play remain unverified.
+Z80 transfers. For the save check see below. Combat, audio fidelity
+and longer play remain unverified.
+
+### Academy save and cold boot
+
+Use the [replay generator](README.md#generate-the-regression-tapes)
+with `--gameplay`. Test the May 30, June 8, August 15, October 27 and
+November 7 betas, sample and US release on export NTSC revision zero.
+Keep `--block16` explicit for November 7 only. With `--pairs 100`,
+`academy-left-9800` and `academy-down-9800` first change P1 at 9200.
+All seven pairs differed from 9300 through 9800. Starting with Left
+led to the south wall. Starting with Down led to the west wall.
+
+For each image, run the following recordings separately. The
+[reload](README.md#reload-a-cartridge-save-on-a-fresh-board) starts
+a fresh board with the committed save before field 11701. Both
+recordings supply identical input from that point on.
+
+~~~sh
+build/replays/omega-program --gameplay build/routes
+build/genesis/omega-program --series 100 15000 game.zip build/save.ppm 288000000 --reload 11701 --tape build/routes/academy-save-15000.pad
+build/genesis/omega-program --series 100 15000 game.zip build/skip.ppm 288000000 --reload 11701 --tape build/routes/academy-skip-15000.pad
+~~~
+
+Both recordings walk into the hallway by the bookshelves. Save
+presses Start at 11010 and C at 11350, 11470 and 11590 to write
+slot one. Skip leaves the controller released. All 14 runs copied
+8192 bytes. At 12200 six builds showed an occupied first slot on
+both runs. The August 15 beta only showed it on Save.
+
+After power-on, the first different picture arrived at 12400 in
+six pairs and at 12200 on August 15. Each pair still differed at
+every subsequent checkpoint through 15000.
+
+At 12600 all seven Save runs had returned to the hallway. Six Skip
+runs placed the character between the classroom tables. August 15
+instead started the opening story. Walking from 13100 moved the
+character away from the restored hallway position. Compare location
+before movement to distinguish a manual save from an initial record.
+FM, DAC and PSG were active after power-on in every run. Other slots,
+later progress and sound fidelity remain untested.
 
 ## SMW64 cartridge windows
 
@@ -3715,8 +3754,36 @@ At 1800 all four images had initialized 8 KiB on the odd lane
 from `$200001` through `$203FFF`. Each export differed from a fresh
 board. Import into that board, reset and re-export matched byte
 for byte, including after 2400 more fields with both pads released.
-Restoring progress through Continue, battle controls and sound
-fidelity remain unverified.
+Restoring progress through Continue and sound fidelity remain unverified.
+
+### Battles on Mota
+
+Run the same four images on export NTSC with P2 released and the
+[gameplay recordings](README.md#generate-the-regression-tapes). The
+recordings extend `mota-right-6600`. All four pairs at each length
+completed with FM and DAC activity and no unmapped Z80 transfers.
+
+| Recordings | Interval | First P1 difference | First picture difference |
+| --- | ---: | ---: | ---: |
+| `mota-field-left-10500`, `mota-field-right-10500` | 75 | 7500 | 7575 |
+| `mota-fight-12000`, `mota-wait-12000` | 150 | 8700 | 8850 |
+| `mota-after-left-16200`, `mota-after-right-16200` | 150 | 14900 | 15000 |
+
+For the first pair use a build with [startup blanking](#blank-pictures-before-mode-selection).
+Left entered combat on the original release and both Rev A images.
+The July 28 beta instead reached the item menu.
+
+The next pair walks back and forth until the encounter. Both
+recordings showed the same enemies through 8700. Only Fight taps C
+starting at 8700. Wait remained at the battle prompt through 12000.
+The beta faced three mosquitoes, Steam Rev A faced a mosquito and a
+fire ant, and the other two builds faced three fire ants.
+
+Both 16200 recordings continue Fight. On the beta, enemies were
+gone at 12000 and the map was back at 12450. The other three were
+already back on the map with a menu at 12000. After dismissing the
+menus, steering from 14900 placed the party on opposite sides of
+the trees in all four builds. Other battles and later areas remain open.
 
 ### Virtual Console Rev A
 
@@ -4948,6 +5015,23 @@ have a picture difference and 316 paths (307 payloads) still match.
 The six probe stops are unchanged. The [August 17 stall](#august-17-stall)
 is a separate failure within a completed recording. Retain that
 failure even though a different sequence continues past it.
+
+### Following up role-playing games
+
+On the [eight SegaNet adventures](#phantasy-star-ii-adventures),
+`adventure-north-4500` and `adventure-east-4500` differed at every
+150-field checkpoint from 3450 through 4500. The four [Phantasy
+Star II](#phantasy-star-ii) town pairs differed from 4800 through
+6600. The [academy checks](#academy-save-and-cold-boot) added
+seven more paths. All 19 pairs produced varying sound on both
+branches and no unmapped Z80 transfers.
+
+Each path had previously matched on the general recording. Adding
+one difference per path and per distinct payload brings the
+[comparison counts](#exact-copies-and-totals) to 1384 paths with
+a difference (1349 payloads), 297 matches (288 payloads) and six
+stops. Multiple battles and save tests on the same cartridge do
+not increase the counts.
 
 ## Remaining groups
 
