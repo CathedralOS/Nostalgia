@@ -167,7 +167,7 @@ In single-image report mode exit 0 indicates an emulation report, including faul
 
 ## Offscreen frame capture
 
-Use `--frame <field> <image> <new.ppm> [instructions] [--reset <field>] [--tape <file>]`.
+Use `--frame <field> <image> <new.ppm> [instructions] [--reset N|--reload N] [--tape <file>]`.
 Count fields from 1 through 18,000 after reset. Frame mode allows 1 through
 288,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
 driver](frame.omg) advances one native [raster](../../consoles/genesis/raster.omg)
@@ -218,9 +218,30 @@ instruction limit, reported retirements and audio sample timeline span
 the entire run. The CPU's own cycle counter restarts. The probe reports
 the reset when reached. Exact external reset pulse timing remains open.
 
+### Reload a cartridge save on a fresh board
+
+For frame or series capture use `--reload N` in place of `--reset N`.
+Immediately before field N, the [frame driver](frame.omg) exports
+the committed cartridge save, powers the same image with the same
+region, slot, revision and opcode settings, and imports the bytes.
+Work RAM, mapper registers, CPU and device state start fresh. The
+save stays in memory for this run. No save file is read or written.
+Exit 13 means no persistent device or a failed save transfer.
+
+~~~sh
+build/genesis/omega-program --series 100 900 game.zip build/reload.ppm --reload 301
+~~~
+
+Fields 1–300 run from a blank device. At 301 the tape and instruction
+budget continue while hardware clocks and sound counters start over.
+The reported retired instruction total spans both boots. Compare the
+game's own load screen or record before and after power-on. The
+`restored_bytes` count gives the capacity copied, including unused
+bytes. Initialization alone does not demonstrate restored progress.
+
 ### Capture a series of checkpoints
 
-Use `--series <interval> <target> <image> <new.ppm> [instructions] [--reset <field>] [--tape <file>]`
+Use `--series <interval> <target> <image> <new.ppm> [instructions] [--reset N|--reload N] [--tape <file>]`
 to inspect a route from power-on without replaying the introduction for
 every picture. Choose an interval from 1 through the target field.
 The [driver](series.omg) samples every multiple of the interval and
