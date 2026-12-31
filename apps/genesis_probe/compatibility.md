@@ -3984,8 +3984,8 @@ In [Legend of Wukong](#super-fighter-cartridge-replays) the probe
 rejected the raster at field 480, row 206 of 224, before the input
 split. A single-frame check repeated status 8. Interval 90 skipped
 that checkpoint and both branches reached 3600 with the same village
-conversation. The first varying audio field was 488. Keep the invalid
-frame in the record even though the CPU continued.
+conversation. The first varying audio field was 488. See the
+[capture retest](#width-changes-during-blanking) below.
 
 Of the 504 complete pairs, 16 were silent on both branches. Nine
 images recorded dropped Z80 RAM writes. Both branches of each of
@@ -4721,6 +4721,38 @@ was at 2280. At 2550 Left had returned to the zone entry and Right
 was approaching another opening. Both eventually restarted.
 FM and DAC were active on all four runs. Clearing the zone and
 checking the side-scrolling stages remain open.
+
+## Width changes during blanking
+
+On Legend of Wukong (World), the larger image, use export NTSC
+and the `resume` pair with a 120-field interval. At 480 the field
+opened at 320 pixels. Row 206 was a valid 256-pixel blank scanline.
+The [probe](README.md) now writes that row's backdrop across the
+picture. No change to the board or clock was needed.
+
+The 320×224 black picture from `--frame 480` matched picture four
+of `--series 120 600`. The five pictures matched the beginning of
+the paired run. Both branches completed all 30 pictures through
+3600 with 3071 varying sound fields each. Both reached the same
+village conversation. At interval 90 both streams and the CPU and
+sound reports matched the earlier build byte for byte. The four
+6000-field anchor pictures and reports matched as well.
+
+### Completing the earlier comparisons
+
+Repeat the [two original stops](#stops-during-longer-runs) with
+`move` at interval 300 on the same build. Both completed 3600
+fields. The options menus in NBA Live 98 first differed at 3300.
+In 16 Zhang Mahjong II the marker on the hand differed at 3000.
+These stops had already been fixed separately. At interval 120
+`resume` changed the NBA menu but left both Mahjong runs on a
+portrait.
+
+Keeping the earlier records and selecting one complete pair per
+original path across these checks gives 1503 complete comparisons.
+Of those, 1211 have at least one picture difference and 292 have
+none. This combines multiple builds and routes. It includes menu
+changes and excludes the other 200 library paths.
 
 ## Remaining groups
 
