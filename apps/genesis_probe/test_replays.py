@@ -33,7 +33,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_gameplay_branches(self):
         tapes = dict(replays.gameplay())
-        self.assertEqual(len(tapes), 14)
+        self.assertEqual(len(tapes), 34)
         for title, fields, first, duration in (
             ("phantom", 5400, 4701, 700),
             ("frankenstein", 5400, 4701, 700),
@@ -67,6 +67,40 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(control[span], bytes([before]) * duration)
                 control[span] = bytes([after]) * duration
             self.assertEqual(control, tapes[f"{second}-{fields}"])
+
+    def test_tournament_and_delayed_audio(self):
+        tapes = dict(replays.gameplay())
+        for title, length, holds in (
+            ("blockbuster", 6300, [(5281, 125), (5731, 200)]),
+            ("blockbuster-dredd", 18000, [(16951, 245), (17311, 180)]),
+            ("jam-te", 9000, [(7701, 220), (8221, 200)]),
+            ("foreman-williams", 6200, [(5201, 300), (5701, 230)]),
+            ("zany-pull", 3900, [(2065, 130)]),
+            ("zany-second", 5700, [(4065, 85)]),
+        ):
+            left = tapes[f"{title}-left-{length}"]
+            right = tapes[f"{title}-right-{length}"]
+            with self.subTest(title=title):
+                self.assertEqual(len(left), 2 * length)
+                self.assertFalse(any(left[1::2]))
+                expected = left.copy()
+                for first, duration in holds:
+                    for field in range(first, first + duration):
+                        index = 2 * (field - 1)
+                        mask = replays.LEFT | replays.RIGHT
+                        self.assertEqual(left[index] & mask, replays.LEFT)
+                        expected[index] ^= mask
+                self.assertEqual(right, expected)
+        for side in ("left", "right"):
+            previous = tapes[f"foreman-williams-{side}-6200"].copy()
+            for entry, title in enumerate(("defender-ii", "joust", "robotron", "sinistar")):
+                offset = 2 * (2259 + 90 * entry)
+                previous[offset:offset + 12] = bytes((replays.DOWN, 0)) * 6
+                self.assertEqual(previous, tapes[f"{title}-{side}-6200"])
+            self.assertEqual(tapes[f"blockbuster-dredd-{side}-18000"][:12600],
+                             tapes["blockbuster-right-6300"])
+            self.assertEqual(tapes[f"zany-second-{side}-5700"][:7800],
+                             tapes["zany-pull-left-3900"])
 
     def test_recorded_inputs(self):
         # Hashes of the original local comparison and anchor recordings.
