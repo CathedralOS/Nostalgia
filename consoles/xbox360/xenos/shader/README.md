@@ -62,19 +62,12 @@ sampler checks the entire padded extent before drawing. For linear
 surfaces the homebrew profile accepts pitches smaller than hardware's
 usual 256-byte row alignment.
 
-Run `python -B -m tools.xbox360.xenos.blocks build/xbox360/omega-program.exe`
-from Nostalgia. The [test guest](../../../../tools/xbox360/xenos/blocks.py)
-uses a 135×133 image to cross macro tiles and end on partial blocks.
-It exports alpha through blue so P6 capture checks all selector modes.
 See Microsoft's [block compression guide](https://learn.microsoft.com/en-us/windows/win32/direct3d10/d3d10-graphics-programming-guide-resources-block-compression)
 for palette layouts.
 
 ## Verification
 
-Run the [probe checks](../../../../apps/xbox360_probe/README.md) for a
-projective quad with analytically computed sample positions. See the
-[assembler](../../../../tools/xbox360/xenos/assemble.py) for original
-instruction fixtures. [Native and Psi tests](../tests/shaders.omg) cover
+[Native and Psi tests](../tests/shaders.omg) cover
 program rejection, color order, sampling and a complete textured draw.
 
 Field references include Xenia's [instruction encodings](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/ucode.h),

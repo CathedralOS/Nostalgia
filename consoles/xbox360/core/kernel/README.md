@@ -43,16 +43,13 @@ and reports no signed-in users for XamUserGetSigninState (210). See the
   components under game:\ with either separator and up to 16 levels.
   No directory handles, callbacks, writes or host paths are supported.
   The [host reader](../../../../host/probe_io/xiso.omg) walks partition-relative
-  XDVDFS entries. See the [disc guest](../../../../tools/xbox360/launch/disc.py).
+  XDVDFS entries.
 - [Runtime](runtime.omg) counts matching bytes for RtlCompareMemory (11A)
   and matching words for RtlCompareMemoryUlong (11B). RtlFillMemoryUlong
   (126) writes big-endian words. Word operations require aligned addresses
   and lengths. All lengths are in bytes and capped at 16 MiB per call.
 
-Run `python -B -m tools.xbox360.launch.kernel build/xbox360/omega-program.exe`
-with a built [probe](../../../../apps/xbox360_probe/README.md).
-Run `python -B -m tools.xbox360.launch.process build/xbox360/omega-program.exe`
-for a linked worker and [wait-state tests](../../tests/process.omg) for snapshots.
+See the [wait-state tests](../../tests/process.omg) for snapshots.
 [Board tests](../../tests/kernel.omg) cover allocation bounds and replay.
 
 ABI references from Xenia include the [ordinal table](https://github.com/xenia-project/xenia/blob/master/src/xenia/kernel/xboxkrnl/xboxkrnl_table.inc),

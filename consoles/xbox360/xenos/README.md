@@ -70,9 +70,7 @@ use the following sequence.
 
 This models one frame-local target and one final full-surface resolve.
 It omits persistent eDRAM, partial rectangles, clears on copy, blending,
-multisampling, asynchronous ring scheduling and interrupts. See the
-[Apogee workload](../../../tools/xbox360/apogee/README.md) for a guest
-that allocates and checks the resolved texture.
+multisampling, asynchronous ring scheduling and interrupts.
 
 ## Verification and references
 
