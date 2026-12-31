@@ -6,6 +6,11 @@ Read [the dependency rules](docs/dependency-rules.md) and the closest console gu
 - Keep the runtime dependency order from sessions through timeline, execution, topology and machines. Runtime and media stay independent of boards, host and apps. Keep OS services in host or apps. Preserve deterministic clocks, snapshot bytes, fault ordering and crash-free simulation.
 - Use [execution.omg](runtime/execution/execution.omg) as a small entry point example. For a console-specific bound, check the console package's domains first. Keep console types out of Silicon.
 
+## Use Omega
+
+- Use Omega whenever it can feasibly do the work. This includes application code, scripts, build and verification tools, generators, tests, benchmarks and one-off local automation. Use `omega run` for scripts or an Omega build plan for a native executable.
+- Do not write, generate, run or require Python. Do not substitute another language for work Omega can do. When an external interface or target genuinely requires another language, keep that code to the necessary integration and document the constraint.
+
 ## Keep changes easy to follow
 
 - Give each subsystem one obvious starting file named for the subsystem or its driver. Link back to its caller and forward to the next steps in a short header or local README when imports alone leave that unclear. Avoid circular imports for navigation.
@@ -18,7 +23,7 @@ Read [the dependency rules](docs/dependency-rules.md) and the closest console gu
 
 Run `omega build --offline --compare-tests consoles/<system>/build.omg` or the affected core plan, plus relevant replay tests. Use separate build directories for concurrent products. For dependency or layout changes run the [boundary scan](tools/boundary_check/README.md) from the repository root. Confirm the manifest count and review path changes in workbenches, runners and test plans.
 
-Run `python tools/boundary_check/review.py . ../Silicon` for changes to the source layout, naming or documentation. Omit the sibling path if it is unavailable. For SNES changes start with the [core map](consoles/snes/core/README.md) and test the core, board and replay plans after moving modules.
+For changes to source layout, naming or documentation, check local links, import aliases and package paths in Nostalgia and the sibling Silicon checkout when available. For SNES changes start with the [core map](consoles/snes/core/README.md) and test the core, board and replay plans after moving modules.
 
 For the [multigrid runner](apps/multigrid/README.md), keep page ownership in the caller through worker shutdown. Compare headless smoke runs with the same ROMs, mode and frame count. Use the emulated framebuffer hash for parity because the presentation surface includes live timing.
 
