@@ -103,11 +103,22 @@ Append `--dump-field` to an explicit GD-ROM budget and profile to sample the dis
 
 Each dump includes up to 32 hexadecimal ARGB words per `ARGB` line. The checksums below cover the unpadded A,R,G,B bytes in row order. Use your own CHD path.
 
+To inspect a field, redirect one run to a plain text file, then use the probe's [bitmap converter](field_file.omg). Keep both files local. This example uses PowerShell 7.
+
 ```powershell
 $disc = 'D:\Games\Sekai Fushigi Hakken! Troia (Japan).chd'
 $probe = './build/chd-probe/omega-program.exe'
-& $probe $disc 700000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-field
-& $probe $disc 165000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-opaque
+& $probe $disc 700000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-field > build/field.txt
+& $probe --field-bmp build/field.txt build/field.bmp
+```
+
+The converter requires one complete field in an ASCII or UTF-8 report of at most 64 MiB, with at most 4,194,304 pixels. It creates a new top-down RGB bitmap and refuses to overwrite an existing file. The printed digest covers the original ARGB bytes, including alpha. The output identifies whether the source was a composed scanout or a diagnostic opaque replay.
+
+To inspect the earlier opaque replay, run the probe again with a shorter budget.
+
+```powershell
+& $probe $disc 165000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-opaque > build/opaque.txt
+& $probe --field-bmp build/opaque.txt build/opaque.bmp
 ```
 
 The two commands capture different points in startup. They require Silicon's SH-4 FIPR support. With a local disc, synthetic flash and the experimental AICA profile, these were the observations.
