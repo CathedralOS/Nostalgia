@@ -3286,6 +3286,72 @@ and 111 differing pixels respectively. These routes give no evidence
 of missing sustained audio relative to the reference. Check later
 gameplay before drawing conclusions about intended sound.
 
+## SeaQuest DSV and CHK.W
+
+Both 1800-field tapes on seaQuest DSV (USA) stopped at `$D55E`
+after 9,208,938 instructions. The game doubles a word, checks it
+against 64 with `CHK.W #64,D0` and uses the result to enter a
+sequence of clears. With [Silicon's CHK.W](https://github.com/CathedralOS/Silicon/pull/168)
+both runs completed 1800 fields and 18,557,925 instructions. The
+original Start presses were too early to choose New Game.
+
+Generate the [gameplay recordings](README.md#replay-two-controllers)
+and use `--series 150 6000` with `seaquest-left-6000` and
+`seaquest-right-6000`. The extra Start at 1200 opened the menu.
+At 1800 the submarine entered the command simulation near Pearl
+Harbor. The two runs matched through 4200 with 80% showing. Steering
+at 4300 changed the heading by 4500. At 6000 the display showed
+60% on Left and 55% on Right.
+
+Both `--audio 6000` runs produced 5,333,571 stereo frames with FM,
+DAC and PSG activity. The last second varied on both channels and
+no samples reached either signed limit. Sound counters matched the
+picture runs. Keeping three high bits per RGB channel, Right matched
+a local Genesis Plus GX run at 600, 1200, 1800 and 2400. At 4200
+the smaller craft was on the other side of the submarine. Later
+timing, mission progression, passwords and sound fidelity remain open.
+
+All 1,703 first-million reports were unchanged, including 1,695
+instruction limits. The two explicit lane layouts still matched their
+controls. The four anchor pictures and sound counters matched at 6000.
+
+## From menus to controlled play
+
+Run the following `--gameplay` pairs as `<name>-left-<fields>.pad`
+and `<name>-right-<fields>.pad`. Only `dizzy-pal` needs `--pal`.
+The last three pairs also vary vertical input, Up on Left and Down
+on Right. The first direction in Congo is vertical.
+
+| Name | Series interval | Fields | Last common sample before input | Observation |
+| --- | ---: | ---: | ---: | --- |
+| ninjas | 150 | 5400 | 4050 | 3 Ninjas Kick Back (USA) reached 60 points in the cave. Right reached 90 by 4350 and got a continue prompt at 5400. Left returned to the title. |
+| dizzy-pal | 120 | 3600 | 1440 | Fantastic Dizzy beta left the inventory with Start at 1200. Left crossed the treehouse and reached the table. Right stayed at the door. |
+| lufia | 100 | 3600 | 2400 | The Lufia prototype party moved down past two chests. Left turned toward the wall. Right crossed the cave toward a ladder. |
+| congo | 100 | 3000 | 1000 | The Congo prototype boats separated by 1200. Left reached Game Over at 3000 while Right had returned to a publisher logo. |
+| baby | 150 | 3600 | 2550 | Baby's Day Out prototype 1 split the screen. Left scrolled back to the stairs at 2700. Right stayed by the crates. |
+| moon | 150 | 4200 | 2100 | The Magic School Bus March 14 beta left the Moon lesson with Start at 1200. Aiming moved the reticle to opposite edges. Both cleared the asteroids with scores of 50 and 40. |
+
+Together with seaQuest these seven pairs covered 448 pictures. The
+generated inputs matched the local recordings, the sampled pictures
+matched before each split and no Z80 transfer was unmapped.
+
+The Moon flight had FM, DAC and PSG activity after the earlier
+[silent lesson](#silent-development-builds). The Right WAV still
+varied in the last second. The longer ninjas Right route had FM
+and DAC activity but ended in silence on Continue. Both WAV runs
+matched their picture counters with no samples at the signed limits.
+
+The other four routes had no active sound. Genesis Plus GX was
+also silent after startup on Left for Congo, Dizzy and Baby's Day
+Out and Right for Lufia. Dizzy and Lufia matched all six 600-field
+picture samples after the same color conversion. Later levels and
+intended sound remain unverified.
+
+Combat Aces still cycled through player and connection choices.
+The Elite demo reached a desk display but the tested directions
+did not establish control. Two controllers reached an empty ring
+in the WrestleMania arcade beta, also seen in Genesis Plus GX.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

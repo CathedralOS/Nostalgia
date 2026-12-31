@@ -33,7 +33,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_gameplay_branches(self):
         tapes = dict(replays.gameplay())
-        self.assertEqual(len(tapes), 45)
+        self.assertEqual(len(tapes), 59)
         for title, fields, first, duration in (
             ("phantom", 5400, 4701, 700),
             ("frankenstein", 5400, 4701, 700),
@@ -71,6 +71,10 @@ class ReplayTests(unittest.TestCase):
     def test_direction_holds(self):
         tapes = dict(replays.gameplay())
         for title, length, holds in (
+            ("seaquest", 6000, [(4300, 250), (5000, 200), (5451, 300)]),
+            ("ninjas", 5400, [(4181, 190), (4570, 210), (4900, 100)]),
+            ("dizzy-pal", 3600, [(1441, 140), (1930, 60), (2500, 120), (3110, 80)]),
+            ("lufia", 3600, [(2401, 70), (2810, 90), (3300, 80)]),
             ("resume", 3600, [(2191, 120), (2461, 145), (2711, 120), (3061, 155)]),
             ("mighty-max", 6300, [(4511, 160), (5201, 180)]),
             ("alien-storm", 3900, [(2571, 170), (3051, 160)]),
@@ -94,6 +98,28 @@ class ReplayTests(unittest.TestCase):
                         self.assertEqual(left[index] & mask, replays.LEFT)
                         expected[index] ^= mask
                 self.assertEqual(right, expected)
+
+    def test_development_directions(self):
+        tapes = dict(replays.development_games())
+        for title, length, horizontal, vertical in (
+            ("baby", 3600, [(2600, 70)], [(3100, 100)]),
+            ("congo", 3000, [(1150, 80), (1300, 90), (2020, 45), (2200, 150)],
+             [(1001, 55), (1740, 65)]),
+            ("moon", 4200, [(2101, 150), (2630, 100), (2900, 130), (3300, 130), (3800, 140)],
+             [(2350, 150), (3600, 80)]),
+        ):
+            with self.subTest(title=title):
+                expected = tapes[f"{title}-left-{length}"].copy()
+                self.assertEqual(len(expected), 2 * length)
+                self.assertFalse(any(expected[1::2]))
+                for holds, before, after in ((horizontal, replays.LEFT, replays.RIGHT),
+                                             (vertical, replays.UP, replays.DOWN)):
+                    for first, duration in holds:
+                        for field in range(first, first + duration):
+                            offset = 2 * (field - 1)
+                            self.assertEqual(expected[offset] & 15, before)
+                            expected[offset] ^= before | after
+                self.assertEqual(expected, tapes[f"{title}-right-{length}"])
 
     def test_resume_and_character_selection(self):
         tapes = dict(replays.resume_play())
