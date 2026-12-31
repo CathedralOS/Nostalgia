@@ -59,6 +59,12 @@ The model uses the [five conventional partition extents](https://mc.pp.se/dc/fla
 
 Guest buffers must translate to backed Area 3 RAM. The service checks every affected 1 KiB page before transferring any bytes. Invalid buffers return an error without dispatching a guest page fault. [Tests](tests/flash.omg) cover a guest call and delay slots, checkpoint replay, snapshots, partial pages and protection against partial writes.
 
+### Illegal instruction handling
+
+With SH-4 address translation enabled, the board treats a fetched zero word as an illegal instruction after checking service dispatch. This is an emulation assumption for undefined code. The CPU enters VBR + `0x100` with EXPEVT `0x180`, or `0x1A0` for a branch delay slot. Entry consumes one board step. The guest handler supplies all recovery logic. A blocked exception or RTE delay slot still stops.
+
+Zero words keep their explicit stop behavior with translation off and at the reserved GD-ROM, flash, system information, ROM font and system initialization service sites, including their uncached aliases. Unimplemented instructions retain their existing diagnostics.
+
 ### Optional disc bootstrap
 
 For a GD-ROM, pass all 16 user-data sectors starting at the session base and the named boot file to [console.load_bootstrap](console.omg). This uses the same executable layout as direct entry, copies the 32 KiB IP.BIN into RAM at `0x8C008000` and starts the disc code at `0xAC008300`. SR starts at `0x400000F0` and PR at `0xAC00043C`. The G1 current address points past the sector-rounded executable, excluding the separate Windows CE sector. The handoff raises no DMA interrupt.
