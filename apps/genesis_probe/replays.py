@@ -164,11 +164,23 @@ def delayed_audio():
     yield from directions("zany-second", second, (4065, 85))
 
 
+def racing():
+    """Start the Beginner course and steer under power after pit exit."""
+    drive = intro(4500, (*START_FIELDS, 1200))
+    press(drive, 1700, 2801, BUTTON_B)
+    press(drive, 3500, 6, BUTTON_A)
+    turns = dict(directions("virtua", drive, (2291, 86), (2911, 65), (3801, 85)))
+    yield from turns.items()
+    extended = turns["virtua-right-4500"] + bytes((BUTTON_B, 0)) * 5100
+    yield "virtua-right-9600", extended
+
+
 def gameplay():
     """Paired routes from compatibility.md."""
     yield from exhibitions()
     yield from tournament()
     yield from delayed_audio()
+    yield from racing()
     for side, direction in (("left", LEFT), ("right", RIGHT)):
         tape = intro(5400, (*START_FIELDS, 1200, 1450, 1670))
         press(tape, 1900, 500, RIGHT)
