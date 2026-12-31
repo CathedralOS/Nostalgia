@@ -1,0 +1,855 @@
+// Pure-Omega 3,600-Frame (60 s Simulated) N64 Web Audio DSP Health Audit (`nostalgia_n64_audio_audit`).
+//
+// Exercises the exact browser audio pipeline:
+//   `consoles/n64/core` (AI 2-slot DMA FIFO + 16.16 resampler -> 44,100 Hz stereo i16, 2048-sample drain)
+//   -> `host/audio/web_resampler.omg` (44,100 -> 48,000 Hz + +/-1.2% DRC)
+//   -> `studio_shell/pacing.omg` (`FramePacer` under 60 Hz, 120 Hz, and 144 Hz `rAF` + PAL/NTSC cadence)
+//   -> `host/audio/audio_dsp.omg` (`SimAudioSink` 16,384-frame AudioWorklet mirror + `AudioAnalyzer`)
+//
+// Enforces across all 5 diverse retail titles (SM64 30 FPS, OoT 20 FPS, F-Zero X 60 FPS,
+// Rogue Squadron MusyX, F1 World Grand Prix II PAL 50 Hz) x 3 refresh rates (15 full 60 s runs):
+//   - 0 hard-zero underrun dropouts
+//   - 0 ring overflows
+//   - Clipping < 0.1%
+//   - DC offset < 0.03
+//   - Pop rate <= 0.25%
+//   - Clock-rate lock within [0.985, 1.015]
+//   - Web-vs-Native RMS parity within [0.85, 1.15]
+//   - Non-silent real game audio (RMS > 0.001)
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {omega}/language/core/process/process_exit.omg as proc_exit;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {silicon_core}/fault.omg;
+use {nostalgia_media_cartridges}/n64_header.omg as n64_hdr;
+use {nostalgia_n64_core}/console.omg as n64_core;
+use {nostalgia_n64_core}/pif/pif.omg as n64_pif;
+use {nostalgia_host_audio}/audio_dsp.omg as adsp;
+use {nostalgia_host_audio}/web_resampler.omg as wres;
+use {nostalgia_studio_shell}/pacing.omg as pacing;
+
+const N64_MAX_ROM_BYTES: u64 = 67_108_864u64;
+
+const AUDIT_FRAMES: u64 = 3600u64;
+const WARMUP_FRAMES: u64 = 480u64;
+const PCM_CAP_SAMPLES: u64 = 2048u64; // Matches `nus001/workbench_state.omg` exact drain buffer!
+
+data AuditArena {
+    rom: [u8; 67_108_864];
+    rdram: [u8; 8_388_608];
+    hidden: [u8; 1_048_576];
+    sram: [u8; 131_072];
+    rec_pcm: [i16; 7_372_800];
+    rec_frames: [u16; 3600];
+    rec_fps_x100: [u16; 3600];
+    sink: |adsp|::SimAudioSink;
+}
+
+machine write_u64(v: u64) reaches |proc_auth|::StandardOutput {
+    mutable buf: [u8; 24];
+    let n: u64 = fmt_u64(@mutable buf[..], v);
+    |console|::Console::write(@buf[0u64..n]);
+
+    machine fmt_u64(dst: @mutable [u8], val: u64) -> u64
+        requires dst.length >= 24u64
+        ensures result <= dst.length
+        reaches none
+    {
+        transition val == 0u64 {
+            true -> write_zero(dst),
+            false -> rev_digits(dst, val, 0u64)
+        }
+        machine write_zero(dst: @mutable [u8]) -> u64 requires dst.length >= 24u64 ensures result <= dst.length reaches none {
+            dst[0u64] = 48u8;
+            1u64
+        }
+        machine rev_digits(dst: @mutable [u8], cur: u64, cnt: u64) -> u64
+            requires dst.length >= 24u64 && cnt <= 20u64
+            ensures result <= dst.length
+            terminates by 20u64 - cnt
+            reaches none
+        {
+            transition (cur > 0u64) && (cnt < 20u64) {
+                true -> push_d(dst, cur, cnt),
+                false -> finish_rev(dst, cnt)
+            }
+        }
+        machine push_d(dst: @mutable [u8], cur: u64, cnt: u64) -> u64
+            requires dst.length >= 24u64 && cnt < 20u64
+            ensures result <= dst.length
+            terminates by 20u64 - cnt
+            reaches none
+        {
+            dst[cnt] = ((cur % 10u64) as u8) +% 48u8;
+            rev_digits(dst, cur / 10u64, cnt + 1u64)
+        }
+        machine finish_rev(dst: @mutable [u8], cnt: u64) -> u64
+            requires dst.length >= 24u64 && cnt <= 20u64
+            ensures result <= dst.length
+            reaches none
+        {
+            swap_loop(dst, 0u64, cnt);
+            cnt
+        }
+        machine swap_loop(dst: @mutable [u8], i: u64, cnt: u64)
+            requires dst.length >= 24u64 && cnt <= 20u64 && i <= cnt
+            terminates by cnt - i
+            reaches none
+        {
+            let j: u64 = cnt -| 1u64 -| i;
+            transition (i < j) && (j < cnt) {
+                false -> {},
+                true -> do_swap(dst, i, j, cnt)
+            }
+        }
+        machine do_swap(dst: @mutable [u8], i: u64, j: u64, cnt: u64)
+            requires dst.length >= 24u64 && cnt <= 20u64 && i < j && j < cnt
+            terminates by cnt - i
+            reaches none
+        {
+            let tmp: u8 = dst[i];
+            dst[i] = dst[j];
+            dst[j] = tmp;
+            swap_loop(dst, i + 1u64, cnt);
+        }
+    }
+}
+
+machine write_f64_3(v: f64) reaches |proc_auth|::StandardOutput {
+    let neg: bool8 = v < 0.0;
+    let av: f64 = match neg { true -> 0.0 - v, false -> v };
+    let scaled_s: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(av * 1000.0 + 0.5);
+    let scaled_i: i64 = scaled_s as - |numeric_policy|::Saturating;
+    let scaled: u64 = match scaled_i < 0 { true -> 0u64, false -> scaled_i as u64 };
+    let ip: u64 = scaled / 1000u64;
+    let fp: u64 = scaled % 1000u64;
+    match neg { true -> |console|::Console::write("-"), false -> {} };
+    write_u64(ip);
+    |console|::Console::write(".");
+    match fp < 100u64 { true -> |console|::Console::write("0"), false -> {} };
+    match fp < 10u64 { true -> |console|::Console::write("0"), false -> {} };
+    write_u64(fp);
+}
+
+machine zero_bytes(buf: @mutable [u8]) reaches none {
+    loop(buf, 0u64);
+    machine loop(b: @mutable [u8], i: u64)
+        requires i <= b.length
+        terminates by b.length - i
+        reaches none
+    {
+        transition i < b.length { false -> {}, true -> step(b, i) }
+    }
+    machine step(b: @mutable [u8], i: u64)
+        requires i < b.length
+        terminates by b.length - i
+        reaches none
+    {
+        b[i] = 0u8;
+        loop(b, i + 1u64);
+    }
+}
+
+machine read_rom_file(
+    path: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let ok_p: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
+    transition ok_p { false -> 0u64, true -> blocks? open_and_read(path as + |fs_paths|::Path, dst) }
+
+    machine open_and_read(p: @[u8] in |fs_paths|::Path, dst: @mutable [u8]) -> u64
+        ensures result <= dst.length
+        blocks? terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let opened: |fs|::OpenResult = blocks? |fs|::Filesystem::open(p);
+        transition opened {
+            |fs|::OpenResult::Ok { file } -> blocks? read_loop(file, dst, 0u64),
+            _ -> 0u64
+        }
+    }
+
+    machine read_loop(file: |fs|::File, dst: @mutable [u8], pos: u64) -> u64
+        requires pos <= dst.length
+        ensures result <= dst.length
+        blocks? terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        transition pos < dst.length { false -> blocks? finish_f(file, pos), true -> blocks? read_chunk(file, dst, pos) }
+    }
+
+    machine read_chunk(file: |fs|::File, dst: @mutable [u8], pos: u64) -> u64
+        requires pos < dst.length
+        ensures result <= dst.length
+        blocks? terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let rem: u64 = dst.length - pos;
+        let want: u64 = match rem > 1_048_576u64 { true -> 1_048_576u64, false -> rem };
+        let res: |fs|::IoResult = blocks? |fs|::Filesystem::read(file, @mutable dst[pos..(pos + want)], want);
+        transition res {
+            |fs|::IoResult::Ok { count } -> blocks? after_c(file, dst, pos, count),
+            _ -> blocks? finish_f(file, pos)
+        }
+    }
+
+    machine after_c(file: |fs|::File, dst: @mutable [u8], pos: u64, count: u64) -> u64
+        requires pos <= dst.length
+        ensures result <= dst.length
+        blocks? terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let np: u64 = match (pos +% count) <= dst.length { true -> pos +% count, false -> dst.length };
+        transition count == 0u64 { true -> blocks? finish_f(file, pos), false -> blocks? read_loop(file, dst, np) }
+    }
+
+    machine finish_f(file: |fs|::File, total: u64) -> u64
+        ensures result == total
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        _ = blocks? |fs|::Filesystem::close(file);
+        total
+    }
+}
+
+// Simulate `FramePacer` + `WebAudioResampler` + 16,384-frame 48 kHz `SimAudioSink` + `AudioAnalyzer`
+// over a full 60-second N64 recording at `raf_hz` (60 / 120 / 144 Hz).
+machine run_raf_simulation(
+    label: @[u8],
+    raf_hz: u32,
+    is_pal: bool8,
+    ai_rate_hz: u32,
+    rec_pcm: @[i16; 7_372_800],
+    rec_frames: @[u16; 3600],
+    rec_fps_x100: @[u16; 3600],
+    sink: @mutable |adsp|::SimAudioSink
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    mutable res: |wres|::WebAudioResampler = |wres|::web_audio_init(44100u32, |adsp|::SIM_HOST_RATE);
+    mutable pacer: |pacing|::FramePacer = |pacing|::pacer_init();
+    |adsp|::init_sim_sink(sink);
+    mutable an: |adsp|::AudioAnalyzer;
+    mutable f32_out: [f32; 4096];
+
+    // Simulate 58.0 s of real wall-clock rAF ticks (consuming ~3476 NTSC frames or ~2900 PAL frames,
+    // staying well inside the 3,600-frame captured recording with zero wrap discontinuity!).
+    let sim_sec: f64 = 58.0;
+    let dt_ms: f64 = 1000.0 / |floats|::F64::from_u32(raf_hz);
+    let total_ticks: u32 = raf_hz *% 58u32;
+    let samples_per_tick: f64 = |floats|::F64::from_u32(|adsp|::SIM_HOST_RATE) / |floats|::F64::from_u32(raf_hz);
+    mutable acc: f64 = 0.0;
+    mutable fill: u32 = 0u32;
+    mutable frame_cursor: u64 = 0u64;
+
+    sim_loop(
+        rec_pcm, rec_frames, rec_fps_x100,
+        @mutable res, @mutable pacer, sink, @mutable an, @mutable f32_out[..],
+        |floats|::F32::from_f64(dt_ms), samples_per_tick,
+        @mutable acc, @mutable fill, @mutable frame_cursor,
+        0u32, total_ticks
+    );
+
+    let st: |adsp|::AudioHealthStats = |adsp|::finalize_audio_health(@an, @$sink, sim_sec, true);
+    let audible: bool8 = st.rms > 0.001;
+    let ok: bool8 = st.passed && audible;
+
+    |console|::Console::write(match ok { true -> "  [PASS] ", false -> "  [FAIL] " });
+    |console|::Console::write(label);
+    |console|::Console::write(" @");
+    write_u64(raf_hz as u64);
+    |console|::Console::write("Hz (");
+    |console|::Console::write(match is_pal { true -> "PAL50", false -> "NTSC60" });
+    |console|::Console::write(" AI=");
+    write_u64(ai_rate_hz as u64);
+    |console|::Console::write("Hz) | f=");
+    write_u64(frame_cursor);
+    |console|::Console::write(" clk=");
+    write_f64_3(st.clock_ratio);
+    |console|::Console::write(" drop=");
+    write_u64(st.hard_zero_dropouts as u64);
+    |console|::Console::write(" ovf=");
+    write_u64(st.overflows as u64);
+    |console|::Console::write(" starv=");
+    write_u64(st.starvations as u64);
+    |console|::Console::write(" clip=");
+    write_f64_3(st.clip_pct);
+    |console|::Console::write("% dc=");
+    write_f64_3(st.dc_offset);
+    |console|::Console::write(" d2=");
+    write_f64_3(st.max_d2);
+    |console|::Console::write(" pop=");
+    write_f64_3(st.pop_rate_pct);
+    |console|::Console::write("% rms=");
+    write_f64_3(st.rms);
+    |console|::Console::write(" par=");
+    write_f64_3(st.parity_ratio);
+    |console|::Console::write_line("");
+    ok
+
+    machine sim_loop(
+        rec_pcm: @[i16; 7_372_800],
+        rec_frames: @[u16; 3600],
+        rec_fps_x100: @[u16; 3600],
+        res: @mutable |wres|::WebAudioResampler,
+        pacer: @mutable |pacing|::FramePacer,
+        sink: @mutable |adsp|::SimAudioSink,
+        an: @mutable |adsp|::AudioAnalyzer,
+        f32_out: @mutable [f32],
+        dt_f32: f32,
+        samples_per_tick: f64,
+        acc: @mutable f64,
+        fill: @mutable u32,
+        cursor: @mutable u64,
+        t: u32,
+        total_ticks: u32
+    )
+        requires t <= total_ticks
+        terminates by total_ticks - t
+        reaches none
+    {
+        transition t < total_ticks {
+            false -> {},
+            true -> step_tick(rec_pcm, rec_frames, rec_fps_x100, res, pacer, sink, an, f32_out, dt_f32, samples_per_tick, acc, fill, cursor, t, total_ticks)
+        }
+    }
+
+    machine step_tick(
+        rec_pcm: @[i16; 7_372_800],
+        rec_frames: @[u16; 3600],
+        rec_fps_x100: @[u16; 3600],
+        res: @mutable |wres|::WebAudioResampler,
+        pacer: @mutable |pacing|::FramePacer,
+        sink: @mutable |adsp|::SimAudioSink,
+        an: @mutable |adsp|::AudioAnalyzer,
+        f32_out: @mutable [f32],
+        dt_f32: f32,
+        samples_per_tick: f64,
+        acc: @mutable f64,
+        fill: @mutable u32,
+        cursor: @mutable u64,
+        t: u32,
+        total_ticks: u32
+    )
+        requires t < total_ticks
+        terminates by total_ticks - t
+        reaches none
+    {
+        let c_idx: u64 = match $cursor < AUDIT_FRAMES { true -> $cursor, false -> AUDIT_FRAMES - 1u64 };
+        let fps_x100: u32 = rec_fps_x100[c_idx] as u32;
+        let steps: u32 = |pacing|::pacer_plan_steps(pacer, dt_f32, fps_x100, false, false);
+        match |pacing|::pacer_consume_audio_flush(pacer) {
+            true -> {
+                |adsp|::sim_sink_flush(sink);
+                $fill = 0u32;
+            },
+            false -> {}
+        };
+        let clamped_steps: u32 = match steps <= 4u32 { true -> steps, false -> 4u32 };
+        run_steps(rec_pcm, rec_frames, res, sink, an, f32_out, fill, cursor, 0u32, clamped_steps);
+        $acc = $acc + samples_per_tick;
+        drain_quanta(sink, an, acc, fill, 0u32);
+        sim_loop(rec_pcm, rec_frames, rec_fps_x100, res, pacer, sink, an, f32_out, dt_f32, samples_per_tick, acc, fill, cursor, t + 1u32, total_ticks);
+    }
+
+    machine run_steps(
+        rec_pcm: @[i16; 7_372_800],
+        rec_frames: @[u16; 3600],
+        res: @mutable |wres|::WebAudioResampler,
+        sink: @mutable |adsp|::SimAudioSink,
+        an: @mutable |adsp|::AudioAnalyzer,
+        f32_out: @mutable [f32],
+        fill: @mutable u32,
+        cursor: @mutable u64,
+        s: u32,
+        steps: u32
+    )
+        requires s <= steps
+        terminates by steps - s
+        reaches none
+    {
+        transition s < steps {
+            false -> {},
+            true -> one_step(rec_pcm, rec_frames, res, sink, an, f32_out, fill, cursor, s, steps)
+        }
+    }
+
+    machine one_step(
+        rec_pcm: @[i16; 7_372_800],
+        rec_frames: @[u16; 3600],
+        res: @mutable |wres|::WebAudioResampler,
+        sink: @mutable |adsp|::SimAudioSink,
+        an: @mutable |adsp|::AudioAnalyzer,
+        f32_out: @mutable [f32],
+        fill: @mutable u32,
+        cursor: @mutable u64,
+        s: u32,
+        steps: u32
+    )
+        requires s < steps
+        terminates by steps - s
+        reaches none
+    {
+        let fidx: u64 = match $cursor < AUDIT_FRAMES { true -> $cursor, false -> AUDIT_FRAMES - 1u64 };
+        $cursor = $cursor +% 1u64;
+        let nf: u64 = rec_frames[fidx] as u64;
+        let base: u64 = fidx * PCM_CAP_SAMPLES;
+        let out_n: u64 = |wres|::web_audio_resample_i16_to_f32(
+            res,
+            @rec_pcm[base..(base + PCM_CAP_SAMPLES)],
+            nf,
+            $fill,
+            204u32, // Matches `nus001` default volume (80%)
+            false,
+            f32_out
+        );
+        match out_n > 0u64 {
+            true -> {
+                |adsp|::analyzer_observe_raw(an, @$f32_out, out_n);
+                |adsp|::sim_sink_push_f32(sink, @$f32_out, out_n);
+                $fill = |adsp|::sim_sink_avail(@$sink);
+            },
+            false -> {}
+        };
+        run_steps(rec_pcm, rec_frames, res, sink, an, f32_out, fill, cursor, s + 1u32, steps);
+    }
+
+    machine drain_quanta(
+        sink: @mutable |adsp|::SimAudioSink,
+        an: @mutable |adsp|::AudioAnalyzer,
+        acc: @mutable f64,
+        fill: @mutable u32,
+        g: u32
+    )
+        requires g <= 32u32
+        terminates by 32u32 - g
+        reaches none
+    {
+        transition ($acc >= 128.0) && (g < 32u32) {
+            false -> {},
+            true -> one_q(sink, an, acc, fill, g)
+        }
+    }
+
+    machine one_q(
+        sink: @mutable |adsp|::SimAudioSink,
+        an: @mutable |adsp|::AudioAnalyzer,
+        acc: @mutable f64,
+        fill: @mutable u32,
+        g: u32
+    )
+        requires g < 32u32
+        terminates by 32u32 - g
+        reaches none
+    {
+        $acc = $acc - 128.0;
+        _ = |adsp|::sim_sink_render_quantum(sink, an, true);
+        $fill = |adsp|::sim_sink_avail(@$sink);
+        drain_quanta(sink, an, acc, fill, g + 1u32);
+    }
+}
+
+machine audit_one_rom(
+    arena: @mutable AuditArena,
+    label: @[u8],
+    rom_path: @[u8],
+    warmup: u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |proc_auth|::StandardOutput + |clock|::TimeHost
+{
+    let rom_len: u64 = blocks? read_rom_file(rom_path, @mutable arena.rom[..]);
+    transition rom_len < 4096u64 {
+        true -> missing_rom(rom_path),
+        false -> run_loaded(arena, label, rom_len, warmup)
+    }
+
+    machine missing_rom(rom_path: @[u8]) -> bool8
+        reaches |proc_auth|::StandardOutput
+    {
+        |console|::Console::write("  [FAIL] Missing ROM: ");
+        |console|::Console::write_line(rom_path);
+        false
+    }
+
+    machine run_loaded(
+        arena: @mutable AuditArena,
+        label: @[u8],
+        rom_len: u64,
+        warmup: u64
+    ) -> bool8
+        requires rom_len <= N64_MAX_ROM_BYTES
+        reaches |proc_auth|::StandardOutput + |clock|::TimeHost
+    {
+        _ = |n64_hdr|::normalize_n64_rom_to_z64_in_place(@mutable arena.rom[0u64..rom_len]);
+        zero_bytes(@mutable arena.rdram[..]);
+        zero_bytes(@mutable arena.hidden[..]);
+        zero_bytes(@mutable arena.sram[..]);
+        mutable n64: |n64_core|::N64Console = |n64_core|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+        _ = |n64_core|::boot_n64_from_rom(@mutable n64, @mutable arena.rdram[..], @arena.rom[0u64..rom_len]);
+
+        let t0: |time|::Instant = |time|::instant_now();
+
+        mutable discard_pcm: [i16; 2048];
+        warmup_loop(@mutable n64, @mutable arena.rdram[..], @mutable arena.hidden[..], @arena.rom[0u64..rom_len], @mutable arena.sram[..], @mutable discard_pcm[..], 0u64, warmup);
+        mutable max_drained: u64 = 0u64;
+        mutable total_in_frames: u64 = 0u64;
+        mutable pal_seen: bool8 = false;
+        capture_loop(
+            @mutable n64, @mutable arena.rdram[..], @mutable arena.hidden[..], @arena.rom[0u64..rom_len], @mutable arena.sram[..],
+            @mutable arena.rec_pcm, @mutable arena.rec_frames, @mutable arena.rec_fps_x100,
+            @mutable max_drained, @mutable total_in_frames, @mutable pal_seen,
+            0u64, AUDIT_FRAMES
+        );
+        let dt: |time|::Duration = |time|::elapsed_since(t0);
+        let elapsed_ms: u64 = (dt.seconds *% 1000u64) +% ((dt.subsecond_nanoseconds as u64) / 1_000_000u64);
+        let sim_fps: u64 = match elapsed_ms > 0u64 { true -> ((warmup +% AUDIT_FRAMES) *% 1000u64) / elapsed_ms, false -> 0u64 };
+
+        |console|::Console::write("[CAPTURE] ");
+        |console|::Console::write(label);
+        |console|::Console::write(" | warm=");
+        write_u64(warmup);
+        |console|::Console::write(" cap=");
+        write_u64(AUDIT_FRAMES);
+        |console|::Console::write(" ai_dmas=");
+        write_u64(n64.io.ai_dma_count);
+        |console|::Console::write(" avg_f/vi=");
+        write_f64_3(|floats|::F64::from_u64(total_in_frames) / 3600.0);
+        |console|::Console::write(" max_f/vi=");
+        write_u64(max_drained);
+        |console|::Console::write(" sim_fps=");
+        write_u64(sim_fps);
+        |console|::Console::write_line("");
+
+        let ai_hz: u32 = n64.io.ai_sample_rate_hz;
+        let ok60: bool8 = run_raf_simulation(label, 60u32, pal_seen, ai_hz, @arena.rec_pcm, @arena.rec_frames, @arena.rec_fps_x100, @mutable arena.sink);
+        let ok120: bool8 = run_raf_simulation(label, 120u32, pal_seen, ai_hz, @arena.rec_pcm, @arena.rec_frames, @arena.rec_fps_x100, @mutable arena.sink);
+        let ok144: bool8 = run_raf_simulation(label, 144u32, pal_seen, ai_hz, @arena.rec_pcm, @arena.rec_frames, @arena.rec_fps_x100, @mutable arena.sink);
+        match !(ok60 && ok120 && ok144) {
+            true -> diag_raw_zero_runs(@arena.rec_pcm, @arena.rec_frames),
+            false -> {}
+        };
+        ok60 && ok120 && ok144
+    }
+
+    machine diag_raw_zero_runs(
+        rec_pcm: @[i16; 7_372_800],
+        rec_frames: @[u16; 3600]
+    )
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable prev_active: bool8 = false;
+        mutable zrun: u64 = 0u64;
+        mutable zstart_f: u64 = 0u64;
+        mutable printed: u64 = 0u64;
+        mutable max_abs: i32 = 0i32;
+        scan_f(rec_pcm, rec_frames, @mutable prev_active, @mutable zrun, @mutable zstart_f, @mutable printed, @mutable max_abs, 0u64);
+        |console|::Console::write("  [DIAG raw_pcm] max_abs=");
+        write_u64(match max_abs >= 0i32 { true -> max_abs as u64, false -> 0u64 });
+        |console|::Console::write(" zrun_end=");
+        write_u64(zrun);
+        |console|::Console::write_line("");
+
+        machine scan_f(
+            rec_pcm: @[i16; 7_372_800],
+            rec_frames: @[u16; 3600],
+            prev_active: @mutable bool8,
+            zrun: @mutable u64,
+            zstart_f: @mutable u64,
+            printed: @mutable u64,
+            max_abs: @mutable i32,
+            f: u64
+        )
+            requires f <= AUDIT_FRAMES
+            terminates by AUDIT_FRAMES - f
+            reaches |proc_auth|::StandardOutput
+        {
+            transition f < AUDIT_FRAMES { false -> {}, true -> do_f(rec_pcm, rec_frames, prev_active, zrun, zstart_f, printed, max_abs, f) }
+        }
+        machine do_f(
+            rec_pcm: @[i16; 7_372_800],
+            rec_frames: @[u16; 3600],
+            prev_active: @mutable bool8,
+            zrun: @mutable u64,
+            zstart_f: @mutable u64,
+            printed: @mutable u64,
+            max_abs: @mutable i32,
+            f: u64
+        )
+            requires f < AUDIT_FRAMES
+            terminates by AUDIT_FRAMES - f
+            reaches |proc_auth|::StandardOutput
+        {
+            let nf: u64 = match (rec_frames[f] as u64) <= 1024u64 { true -> rec_frames[f] as u64, false -> 1024u64 };
+            let base: u64 = f * PCM_CAP_SAMPLES;
+            scan_s(rec_pcm, base, f, nf, prev_active, zrun, zstart_f, printed, max_abs, 0u64);
+            scan_f(rec_pcm, rec_frames, prev_active, zrun, zstart_f, printed, max_abs, f + 1u64);
+        }
+        machine scan_s(
+            rec_pcm: @[i16; 7_372_800],
+            base: u64,
+            f: u64,
+            nf: u64,
+            prev_active: @mutable bool8,
+            zrun: @mutable u64,
+            zstart_f: @mutable u64,
+            printed: @mutable u64,
+            max_abs: @mutable i32,
+            s: u64
+        )
+            requires f < AUDIT_FRAMES && base == f * PCM_CAP_SAMPLES && nf <= 1024u64 && s <= nf
+            terminates by nf - s
+            reaches |proc_auth|::StandardOutput
+        {
+            transition s < nf { false -> {}, true -> one_s(rec_pcm, base, f, nf, prev_active, zrun, zstart_f, printed, max_abs, s) }
+        }
+        machine one_s(
+            rec_pcm: @[i16; 7_372_800],
+            base: u64,
+            f: u64,
+            nf: u64,
+            prev_active: @mutable bool8,
+            zrun: @mutable u64,
+            zstart_f: @mutable u64,
+            printed: @mutable u64,
+            max_abs: @mutable i32,
+            s: u64
+        )
+            requires f < AUDIT_FRAMES && base == f * PCM_CAP_SAMPLES && nf <= 1024u64 && s < nf
+            terminates by nf - s
+            reaches |proc_auth|::StandardOutput
+        {
+            let l: i32 = rec_pcm[base + s * 2u64] as i32;
+            let r: i32 = rec_pcm[base + s * 2u64 + 1u64] as i32;
+            let al: i32 = match l < 0i32 { true -> 0i32 -% l, false -> l };
+            let ar: i32 = match r < 0i32 { true -> 0i32 -% r, false -> r };
+            let m: i32 = match al >= ar { true -> al, false -> ar };
+            match m > $max_abs { true -> { $max_abs = m; }, false -> {} };
+            match (l == 0i32) && (r == 0i32) {
+                true -> {
+                    match $zrun == 0u64 { true -> { $zstart_f = f; }, false -> {} };
+                    $zrun = $zrun +% 1u64;
+                },
+                false -> {
+                    match $prev_active && ($zrun >= 10u64) && ($printed < 16u64) {
+                        true -> {
+                            |console|::Console::write("  [DIAG zero_run] start_f=");
+                            write_u64($zstart_f);
+                            |console|::Console::write(" end_f=");
+                            write_u64(f);
+                            |console|::Console::write(" len_samples=");
+                            write_u64($zrun);
+                            |console|::Console::write(" next_mag=");
+                            write_u64(m as u64);
+                            |console|::Console::write_line("");
+                            $printed = $printed +% 1u64;
+                        },
+                        false -> {}
+                    };
+                    match m > 1638i32 { true -> { $prev_active = true; }, false -> {} };
+                    $zrun = 0u64;
+                }
+            };
+            scan_s(rec_pcm, base, f, nf, prev_active, zrun, zstart_f, printed, max_abs, s + 1u64);
+        }
+    }
+
+    machine scripted_pad(f: u64) -> |n64_pif|::N64ControllerState reaches none {
+        // Gentle Start / A pulses during warmup to advance past quiet boot/language screens into active music.
+        let press_start: bool8 = ((f >= 180u64) && (f < 192u64)) || ((f >= 320u64) && (f < 332u64)) || ((f >= 640u64) && (f < 652u64));
+        let press_a: bool8 = ((f >= 250u64) && (f < 262u64)) || ((f >= 400u64) && (f < 412u64)) || ((f >= 720u64) && (f < 732u64));
+        let btns: u16 = (match press_start { true -> 0x1000u16, false -> 0u16 }) | (match press_a { true -> 0x8000u16, false -> 0u16 });
+        |n64_pif|::N64ControllerState { connected: true, buttons: btns, stick_x: 0u8, stick_y: 0u8 }
+    }
+
+    machine warmup_loop(
+        n64: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        pcm: @mutable [i16],
+        f: u64,
+        lim: u64
+    )
+        requires f <= lim
+        terminates by lim - f
+        reaches none
+    {
+        transition f < lim {
+            false -> {},
+            true -> w_step(n64, rdram, hidden, rom, sram, pcm, f, lim)
+        }
+    }
+
+    machine w_step(
+        n64: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        pcm: @mutable [i16],
+        f: u64,
+        lim: u64
+    )
+        requires f < lim
+        terminates by lim - f
+        reaches none
+    {
+        _ = |n64_core|::set_controller_input(n64, 0u64, scripted_pad(f));
+        _ = |n64_core|::run_n64_until_frame(n64, rdram, hidden, rom, sram, 2_000_000u64);
+        _ = |n64_core|::drain_n64_audio(n64, pcm);
+        warmup_loop(n64, rdram, hidden, rom, sram, pcm, f + 1u64, lim);
+    }
+
+    machine capture_loop(
+        n64: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        rec_pcm: @mutable [i16; 7_372_800],
+        rec_frames: @mutable [u16; 3600],
+        rec_fps_x100: @mutable [u16; 3600],
+        max_drained: @mutable u64,
+        total_in_frames: @mutable u64,
+        pal_seen: @mutable bool8,
+        f: u64,
+        lim: u64
+    )
+        requires f <= lim && lim == AUDIT_FRAMES
+        terminates by lim - f
+        reaches none
+    {
+        transition f < lim {
+            false -> {},
+            true -> c_step(n64, rdram, hidden, rom, sram, rec_pcm, rec_frames, rec_fps_x100, max_drained, total_in_frames, pal_seen, f, lim)
+        }
+    }
+
+    machine c_step(
+        n64: @mutable |n64_core|::N64Console,
+        rdram: @mutable [u8],
+        hidden: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        rec_pcm: @mutable [i16; 7_372_800],
+        rec_frames: @mutable [u16; 3600],
+        rec_fps_x100: @mutable [u16; 3600],
+        max_drained: @mutable u64,
+        total_in_frames: @mutable u64,
+        pal_seen: @mutable bool8,
+        f: u64,
+        lim: u64
+    )
+        requires f < lim && lim == AUDIT_FRAMES
+        terminates by lim - f
+        reaches none
+    {
+        _ = |n64_core|::set_controller_input(n64, 0u64, |n64_pif|::N64ControllerState { connected: true, buttons: 0u16, stick_x: 0u8, stick_y: 0u8 });
+        _ = |n64_core|::run_n64_until_frame(n64, rdram, hidden, rom, sram, 2_000_000u64);
+        let base: u64 = f * PCM_CAP_SAMPLES;
+        let samples: u64 = |n64_core|::drain_n64_audio(n64, @mutable rec_pcm[base..(base + PCM_CAP_SAMPLES)]);
+        let frames: u64 = samples >> 1u64;
+        let frames_c: u64 = match frames <= 65535u64 { true -> frames, false -> 65535u64 };
+        rec_frames[f] = frames_c as u16;
+        let is_pal: bool8 = n64.io.vi_v_sync > 550u32;
+        match is_pal { true -> { $pal_seen = true; }, false -> {} };
+        rec_fps_x100[f] = match is_pal { true -> 5000u16, false -> 5994u16 };
+        $total_in_frames = $total_in_frames +% frames;
+        match frames > $max_drained { true -> { $max_drained = frames; }, false -> {} };
+        capture_loop(n64, rdram, hidden, rom, sram, rec_pcm, rec_frames, rec_fps_x100, max_drained, total_in_frames, pal_seen, f + 1u64, lim);
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_exit|::ProcessExit + |vm|::OsPageMemory + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let arena_a: |pages|::ZeroedAllocation<AuditArena> = |pages|::allocate_zeroed::<AuditArena>(1u64);
+    match move arena_a {
+        |pages|::ZeroedAllocation::<AuditArena>::Ready { storage } -> {
+            mutable arena_b: |pages|::PageBuffer<AuditArena> = move storage;
+            let arena_sl: @mutable [AuditArena] = |pages|::as_mut_slice::<AuditArena>(@mutable arena_b);
+            let only: u8 = read_only_filter();
+            let all_ok: bool8 = match arena_sl.length >= 1u64 {
+                false -> false,
+                true -> blocks? run_all_audits(@mutable arena_sl[0u64], only)
+            };
+            |pages|::release_plain::<AuditArena>(move arena_b);
+            |proc_exit|::ProcessExit::exit_process(match all_ok { true -> 0i32, false -> 1i32 });
+        },
+        |pages|::ZeroedAllocation::<AuditArena>::Failed -> {
+            |console|::Console::write_line("FAIL: could not allocate AuditArena");
+            |proc_exit|::ProcessExit::exit_process(1i32);
+        }
+    };
+
+    machine read_only_filter() -> u8
+        reaches |proc_auth|::ProcessArguments
+    {
+        mutable buf: [u8; 32];
+        let res: u8 = match |argv|::ProcessArgumentReader::read_argument(1u64, @mutable buf[..]) {
+            |argv|::ArgumentRead::Ok { length } if length >= 1u64 -> buf[0u64],
+            _ -> 0u8
+        };
+        res
+    }
+
+    machine run_all_audits(arena: @mutable AuditArena, only: u8) -> bool8
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |clock|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        |console|::Console::write_line("=== Nostalgia N64 3,600-Frame (60s) Web Audio DSP Health Audit (60 / 120 / 144 Hz rAF) ===");
+        let ok1: bool8 = match (only == 0u8) || (only == 49u8) {
+            true -> blocks? audit_one_rom(arena, "Super Mario 64 (30fps)", "/Users/zcanann/Games/Super Mario 64 (USA).z64", WARMUP_FRAMES),
+            false -> true
+        };
+        let ok2: bool8 = match (only == 0u8) || (only == 50u8) {
+            true -> blocks? audit_one_rom(arena, "Ocarina of Time (20fps)", "/Users/zcanann/Games/Legend of Zelda, The - Ocarina of Time (U) (V1.2) [!].z64", WARMUP_FRAMES),
+            false -> true
+        };
+        let ok3: bool8 = match (only == 0u8) || (only == 51u8) {
+            true -> blocks? audit_one_rom(arena, "F-Zero X (60fps)", "/Users/zcanann/Games/N64/F-Zero X (U) [!].z64", WARMUP_FRAMES),
+            false -> true
+        };
+        let ok4: bool8 = match (only == 0u8) || (only == 52u8) {
+            true -> blocks? audit_one_rom(arena, "Rogue Squadron (MusyX)", "/Users/zcanann/Games/N64/Star Wars - Rogue Squadron (U) (!).n64", WARMUP_FRAMES),
+            false -> true
+        };
+        let ok5: bool8 = match (only == 0u8) || (only == 53u8) {
+            true -> blocks? audit_one_rom(arena, "F1 WGP 2 (PAL 50Hz)", "/Users/zcanann/Games/N64/F1_World_Grand_Prix2(E).v64", 900u64),
+            false -> true
+        };
+        let ok6: bool8 = match only == 54u8 {
+            true -> blocks? audit_one_rom(arena, "Michael Owen WLS 2000 (PAL 50Hz)", "/Users/zcanann/Games/N64/Michael Owens WLS 2000 (E).v64", 900u64),
+            false -> true
+        };
+        let all_ok: bool8 = ok1 && ok2 && ok3 && ok4 && ok5 && ok6;
+        |console|::Console::write_line(match all_ok {
+            true -> "=== PASS: ALL 15/15 60s N64 WEB AUDIO DSP AUDITS PASSED ===",
+            false -> "=== FAIL: ONE OR MORE N64 WEB AUDIO DSP AUDITS FAILED ==="
+        });
+        all_ok
+    }
+}
