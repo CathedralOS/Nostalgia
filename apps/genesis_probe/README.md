@@ -520,7 +520,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 215 with `--gameplay`.
+output directory. It writes ten input files by default or 223 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -590,6 +590,10 @@ the same commands with these pairs. For example `retry-left-4500.pad` and
 | `escape` | 10800 | 90 | 7741 | Continue `resume-late-right` through 7200, then steer with the same C presses. |
 | `quarry` | 2700 | 30 | 1651 | Leave the lift in the Ocean Flintstones prototype and steer during a jump with A. |
 | `quarry-late` | 5400 | 30 | 2791 | Continue `quarry-right` through 2700, then turn back or jump the gap. |
+| `alley` | 5400 | 90 | 3511 | Enter stage one of [Power Rangers – The Movie](compatibility.md#power-rangers-the-movie) and move along the street. |
+| `alley-late` | 9000 | 90 | 6391 | Continue `alley-right` and change direction during combat. |
+| `industrial` | 2250 | 15 | 1322 | Compare `industrial-long-2250.pad` and `industrial-short-2250.pad` in [The Lawnmower Man](compatibility.md#the-lawnmower-man). |
+| `industrial-late` | 3900 | 30 | 2251 | Continue the short turn and steer Left or Right through the next opening. |
 | `flipper` | 3600 | 90 | 1501 | Hold Down then A before comparing Left with A against Right with C. Both direction and button differ. |
 | `assign-early`, `assign`, `assign-mid`, `assign-late` | 3600 | 90 | 2191 | Select the left team on the Controllers screen in [NBA Action '95](compatibility.md#nba-action-95-controller-assignment). |
 
