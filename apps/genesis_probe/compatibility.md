@@ -3852,6 +3852,24 @@ had varying stereo at 3600. This checks the opening quarter only.
 Season play, saves and the earlier development builds' empty reads
 remain separate checks.
 
+### Coverage across follow-ups
+
+The [coverage report](README.md#join-pair-logs-to-reviews) joined
+the original 22 batches to their reviews and repeated the operation
+on 190 local follow-up batches through the [Taz checks](#taz-frog-dude-and-the-flintstones).
+The original counts reproduced exactly. The 632 follow-up pairs
+included 627 complete captures and five invalid ones. They covered
+261 paths and 260 distinct payloads, including games outside the
+initial 1503. Multiple routes for one game count once per payload.
+
+Of the 716 payloads whose original pictures all matched, **211**
+showed at least one difference on these later recordings, including
+the 124 pause checks. That brings the count with any difference to
+996. The other 505 matches and two incomplete baseline pairs stay
+separate. This comparison uses only these batches. It excludes
+standalone retests, including the two [later fixes](#stops-during-longer-runs).
+Menu responses and continue prompts are among the differences.
+
 ### Sound and display checks
 
 All 3,006 branch reports recorded zero unmapped Z80 accesses. Both
