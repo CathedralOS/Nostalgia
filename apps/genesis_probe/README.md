@@ -274,6 +274,7 @@ Use `--gameplay` for the [early and late direction checks](compatibility.md#dire
 [Phantasy Star II in town and on the world map](compatibility.md#phantasy-star-ii),
 [seaQuest DSV](compatibility.md#seaquest-dsv-and-chkw),
 [NHL All-Star Hockey 95](compatibility.md#nhl-all-star-hockey-95),
+[ATP Tour Championship Tennis](compatibility.md#atp-tour-championship-tennis),
 [World Championship Soccer II](compatibility.md#world-championship-soccer-ii),
 [Soul Blade and Tekken Special](compatibility.md#fighting-game-cartridge-registers),
 [Streets of Rage 3 Stage 1 and Battle](compatibility.md#streets-of-rage-3),
@@ -483,7 +484,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 141 with `--gameplay`.
+output directory. It writes ten input files by default or 157 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg

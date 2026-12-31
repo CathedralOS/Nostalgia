@@ -3949,12 +3949,78 @@ buffer and the final save had matching CRCs within each pair.
 | World Pro Baseball 94 | 0 / 4271 | 0 / 4271 |
 
 Five images skipped some initialization on reload. Both Starflight
-revisions and World Pro Baseball repeated their writes. All eight
-still need a changed record saved and restored through the game UI.
+revisions and World Pro Baseball repeated their writes. The tennis
+test below checks a changed record in the game. The other seven
+still need the equivalent check.
 
 All 1,703 default million-instruction reports matched `9aed446c`
 with the same eight early stops. The four 6000-field anchor replays
 also matched their previous pictures and probe logs.
+
+## ATP Tour Championship Tennis
+
+Use export NTSC and the [gameplay recordings](README.md#generate-the-regression-tapes).
+Retail and the July 19, July 23, August 2, August 5, August 8 and
+September 8 betas initialize four backup slots on a blank cartridge
+and wait for C. The first four betas describe the slots as broken
+and the last two and retail describe them as empty. Powering up with
+the initialized 8192 bytes at field 301 skips this prompt on all seven.
+The May 9 prototype goes straight to the introduction. The probe finds
+no persistent device on that build.
+
+### Exhibition singles
+
+Use `--pairs 100` and `--review 100` on each pair. Append
+`-left-FIELDS.pad` and `-right-FIELDS.pad` to the stems below.
+The May prototype has an extra Practice entry. The first two
+pairs use one player against the CPU on May 9, September 8 and
+retail. July 19 through August 8 default to two human players.
+P2 stays idle on the first two pairs.
+
+| Builds | P1 at 6600 | P1 at 12600 | P2 at 14400 |
+| --- | --- | --- | --- |
+| May 9 | `serve-early` | `rally-early` | `return-early` |
+| July 19 through August 8 | `serve` | `rally` | `return` |
+| September 8 and retail | `serve` | `rally` | `return-retail` |
+
+The first pair changes P1 at 4180. All eight builds matched through
+4100 and differed at all 25 samples from 4200 through 6600. The player
+at the near baseline moved to opposite sides of the court. The second
+pair continues the Right recording with a new direction change at 6851.
+All eight diverged at 6900. May 9 showed the scoreboard at 9700
+and play resumed on the opposite end. September 8 and retail differed
+at all 58 subsequent samples. On the five two-player builds the
+branches differed from 6900 through 10500, then met at the same
+stationary picture with P2 waiting to serve.
+
+The third pair selects two players on every build. It continues
+`rally-right` unchanged through 12600 on the five waiting builds.
+P1 is identical across each pair. P2 moves at 12701 and presses C
+from 12900. The near player moved to opposite sides, served and
+advanced the score. All eight pairs matched through 12700 and
+differed at every sample from 12800 through 14400. All 48
+exhibition runs had FM, DAC and PSG activity and zero unmapped
+Z80 accesses. Every P2 run had varying PCM after 14000.
+
+### Saved player
+
+Use two independent [cold boot runs](README.md#reload-a-cartridge-save-on-a-fresh-board)
+on each of the seven builds with persistent storage.
+
+~~~sh
+build/genesis/omega-program --series 100 12000 game.zip build/empty.ppm 288000000 --reload 5401 --tape build/genesis/routes/tour-empty-12000.pad
+build/genesis/omega-program --series 100 12000 game.zip build/saved.ppm 288000000 --reload 5401 --tape build/genesis/routes/tour-save-12000.pad
+~~~
+
+Both tapes create DEEDEE and allocate ten points to Serve Control.
+Only the save tape presses C at 5030 and 5180 to confirm slot 1.
+Both runs restore 8192 bytes and use identical input after power-on.
+At 7000 the empty run shows four empty slots. The saved run lists
+DEEDEE at rank 33 in slot 1. At 7600 it shows Serve Control 10.
+Confirming the player leads to the tournament draw and a scored match.
+All seven controls remained at the load screen. This verifies a player
+record through the game's own menus. Later tournament saves, complete
+sets, the four-player adapter and sound fidelity remain open.
 
 ## NBA Live 95 through 98
 
