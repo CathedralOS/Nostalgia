@@ -217,6 +217,8 @@ Sega lists [SB_G2APRO at 0x005F78BC](https://segaretro.org/images/7/78/Dreamcast
 
 The setting survives a reload or snapshot restore. It leaves the [protected DMA range](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=73), interrupt status and transfer state unchanged. [Guest tests](tests/g2.omg) exercise a translated read after a keyed write, invalid writes, unsupported widths, privilege and replay. The [probe](../../apps/chd_probe/README.md) combines this setting with the two assumed revision bytes under `--gdrom-g2apro-zero`.
 
+ADTSEL 4 selects a [CPU trigger with suspension enabled](https://github.com/KallistiOS/KallistiOS/blob/master/kernel/arch/dreamcast/hardware/g2dma.c#L48-L65). Both manual directions retain their burst timing while the FIFO is busy. SB_ADSUSP pauses the transfer between bursts. Resume schedules a new burst interval. The [wave tests](tests/wave.omg) cover suspension after the first burst and replay across the completion edge.
+
 ### FIFO-controlled AICA uploads
 
 ADTSEL 5 enables FIFO-controlled wave DMA from system RAM to wave memory. Set SB_G2APRO and the channel zero addresses, length, direction and trigger while disabled, enable with SB_ADEN and write one to SB_ADST. It shares the manual transfer clock while the receiver is ready. When retiring an instruction reaches the last edge, the data and interrupt are already visible at that budget boundary.
