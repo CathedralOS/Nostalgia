@@ -5213,6 +5213,53 @@ Conquer stops at 616 with either direction, 66 fields after Start.
 Using A or C instead of the second Start leaves the four landmarks
 on screen through 2400. None of these menu paths demonstrates play.
 
+## Leaving the opening areas
+
+These pairs extend the [Super Fighter checks](#super-fighter-cartridge-replays)
+beyond the opening conversations. Generate the [gameplay set](README.md),
+use export NTSC with fresh saves and run `--pairs` and `--review` at
+the indicated interval. For example, `castle` uses `castle-left-6300.pad`
+and `castle-right-6300.pad`. The two inputs agree until the P1 field
+shown. P2 stays released. Unlike the earlier manual inputs, overlapping
+Start and C presses are held together.
+
+| Pair | Fields | Interval | P1 | First picture difference | Images |
+| --- | ---: | ---: | ---: | ---: | --- |
+| castle | 6300 | 50 | 5410 | 5450 | Beggar Prince original, Rev 1 and Extras, Xin Qi Gai Wang Zi original, Alt 1 and beta |
+| wukong | 9600 | 80 | 9170 | 9200 | Legend of Wukong World |
+| wukong-short | 7800 | 60 | 7370 | 7380 | Legend of Wukong Extras, Wu Kong Wai Zhuan original and Alt 1 |
+| surprise | 7500 | 50 | 6900 | 6950 | Star Odyssey release, Extras and January 16 beta |
+
+* **Beggar Prince** — The character walks around the fountain.
+  The original and the three Taiwan images reach the guards at
+  the south gate. Left follows the wall toward a house. Right
+  reaches the eastern corner. Rev 1 and Extras turn among the
+  houses earlier and show different streets after the fork.
+* **Legend of Wukong** — After the conversation, the character
+  walks past the village houses and the display switches to a
+  smaller world map. Left meets the trees next to the village.
+  Right moves across open ground toward the water.
+* **Star Odyssey** — Go above the desk, cross to the right and
+  descend the stairs. C advances the birthday conversation but
+  repeated presses open the item menu. B closes it. The character
+  walks left through the dining room and down through the doorway.
+  On the outdoor map Left approaches the fountain and Right heads
+  toward the river.
+
+Every sampled picture from the first difference to the endpoint
+differed on all 13 pairs. Each branch produced varying stereo output
+and logged zero unmapped Z80 accesses. The two Extras copies of
+Beggar Prince and Star Odyssey matched Rev 1 and the USA, Europe release
+respectively on both picture streams. Combat, sound fidelity and
+in-game saves remain open.
+
+These 13 paths represent 11 distinct payloads. Across the 1687
+software candidates, 1430 paths now have some picture difference
+(1392 payloads), 251 still match (245 payloads) and six stop. Keep
+the 16 other inputs separate. The comparison
+includes menu responses and the experimental X-Men 2 configuration.
+It does not establish a playable game count.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

@@ -538,7 +538,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 299 with `--gameplay`.
+output directory. It writes ten input files by default or 307 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -567,6 +567,10 @@ build/replays/omega-program --gameplay build/genesis/play
 build/genesis/omega-program --pairs 100 build/genesis/play/court-left-6600.pad build/genesis/play/court-right-6600.pad build/court game.zip
 build/replays/omega-program --review 100 build/genesis/play/court-left-6600.pad build/genesis/play/court-right-6600.pad build/court 1
 ~~~
+
+The [Super Fighter RPG runs](compatibility.md#leaving-the-opening-areas)
+use the same three commands. Choose the pair and checkpoint interval
+for the release. Start each run with blank cartridge storage.
 
 For [World Series Baseball](compatibility.md#world-series-baseball-batting),
 use the same commands with the take and swing tapes. For example, on
