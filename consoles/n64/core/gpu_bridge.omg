@@ -25,6 +25,7 @@ public machine replay_rdp_packet_ring_isolated(
 
 public machine replay_rdp_packet_ring_offscreen_isolated(
     rdp: @mutable |rdp|::RdpState,
+    dirty_io: @mutable |rcp_io|::RcpIoState,
     rdram: @mutable [u8],
     rdram_hidden: @mutable [u8],
     words: @[u32],
@@ -36,6 +37,10 @@ public machine replay_rdp_packet_ring_offscreen_isolated(
     let saved_sync: u64 = rdp.sync_full_count;
     |rdp|::replay_rdp_packet_ring_offscreen_cpu(rdp, @mutable dummy_io, rdram, rdram_hidden, words, word_count);
     rdp.sync_full_count = saved_sync;
+    dirty_io.dma_dirty_rdram_chunks[0] = dirty_io.dma_dirty_rdram_chunks[0] | dummy_io.dma_dirty_rdram_chunks[0];
+    dirty_io.dma_dirty_rdram_chunks[1] = dirty_io.dma_dirty_rdram_chunks[1] | dummy_io.dma_dirty_rdram_chunks[1];
+    dirty_io.dma_dirty_rdram_chunks[2] = dirty_io.dma_dirty_rdram_chunks[2] | dummy_io.dma_dirty_rdram_chunks[2];
+    dirty_io.dma_dirty_rdram_chunks[3] = dirty_io.dma_dirty_rdram_chunks[3] | dummy_io.dma_dirty_rdram_chunks[3];
 }
 
 public machine set_external_gpu_defer(
@@ -159,16 +164,35 @@ public machine coalesce_dirty_rdram_ranges(
     ensures result <= out_starts.length && result <= out_lens.length
     reaches none
 {
+    let zero_prot: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    coalesce_dirty_rdram_ranges_protected(mask, @zero_prot, out_starts, out_lens, max_ranges)
+}
+
+// Coalesce a 256-bit (256 x 32 KiB = 8 MiB) dirty-RDRAM chunk bitmask into at most
+// `max_ranges` contiguous `(byte_start, byte_len)` upload spans while avoiding merging
+// clean gaps that contain `prot_mask` chunks (GPU-owned framebuffers).
+// Strictly `reaches none`, zero heap allocation, guaranteed to cover 100% of dirty chunks.
+public machine coalesce_dirty_rdram_ranges_protected(
+    mask: @[u64; 4],
+    prot_mask: @[u64; 4],
+    out_starts: @mutable [u32],
+    out_lens: @mutable [u32],
+    max_ranges: u64
+) -> u64
+    ensures result <= out_starts.length && result <= out_lens.length
+    reaches none
+{
     let cap0: u64 = match out_starts.length < out_lens.length { true -> out_starts.length, false -> out_lens.length };
     let cap: u64 = match max_ranges < cap0 { true -> max_ranges, false -> cap0 };
     let any_dirty: bool8 = (mask[0] | mask[1] | mask[2] | mask[3]) != 0u64;
     transition (!any_dirty) || (cap == 0u64) {
         true -> 0u64,
-        false -> run_coalesce(mask, out_starts, out_lens, cap)
+        false -> run_coalesce(mask, prot_mask, out_starts, out_lens, cap)
     }
 
     machine run_coalesce(
         mask: @[u64; 4],
+        prot_mask: @[u64; 4],
         out_starts: @mutable [u32],
         out_lens: @mutable [u32],
         cap: u64
@@ -180,7 +204,7 @@ public machine coalesce_dirty_rdram_ranges(
         mutable starts: [u16; 128];
         mutable ends: [u16; 128];
         let run_count: u64 = extract_runs(mask, @mutable starts, @mutable ends, 0u64, 0u64, false, 0u64);
-        let merged_count: u64 = merge_until_cap(@mutable starts, @mutable ends, run_count, cap);
+        let merged_count: u64 = merge_until_cap(prot_mask, @mutable starts, @mutable ends, run_count, cap);
         emit_runs(@starts, @ends, out_starts, out_lens, 0u64, merged_count);
         merged_count
     }
@@ -192,6 +216,28 @@ public machine coalesce_dirty_rdram_ranges(
         let w: u64 = chunk >> 6u64;
         let b: u64 = chunk & 63u64;
         ((mask[w] >>% b) & 1u64) != 0u64
+    }
+
+    machine gap_hits_prot(prot_mask: @[u64; 4], c: u64, end_c: u64) -> bool8
+        requires c <= end_c && end_c <= 256u64
+        terminates by end_c - c
+        reaches none
+    {
+        transition c < end_c {
+            false -> false,
+            true -> check_c(prot_mask, c, end_c)
+        }
+        machine check_c(pm: @[u64; 4], c: u64, end_c: u64) -> bool8
+            requires c < end_c && end_c <= 256u64
+            terminates by end_c - c
+            reaches none
+        {
+            let hit: bool8 = bit_set(pm, c);
+            transition hit {
+                true -> true,
+                false -> gap_hits_prot(pm, c + 1u64, end_c)
+            }
+        }
     }
 
     machine extract_runs(
@@ -282,6 +328,7 @@ public machine coalesce_dirty_rdram_ranges(
     }
 
     machine merge_until_cap(
+        prot_mask: @[u64; 4],
         starts: @mutable [u16; 128],
         ends: @mutable [u16; 128],
         count: u64,
@@ -294,11 +341,12 @@ public machine coalesce_dirty_rdram_ranges(
     {
         transition count <= cap {
             true -> count,
-            false -> merge_one_gap(starts, ends, count, cap)
+            false -> merge_one_gap(prot_mask, starts, ends, count, cap)
         }
     }
 
     machine merge_one_gap(
+        prot_mask: @[u64; 4],
         starts: @mutable [u16; 128],
         ends: @mutable [u16; 128],
         count: u64,
@@ -309,13 +357,14 @@ public machine coalesce_dirty_rdram_ranges(
         terminates by count
         reaches none
     {
-        let best_i: u64 = find_min_gap(@$starts, @$ends, 0u64, count - 1u64, 0u64, 65535u32);
+        let best_i: u64 = find_min_gap(prot_mask, @$starts, @$ends, 0u64, count - 1u64, 0u64, 65535u32);
         ends[best_i] = ends[best_i + 1u64];
         shift_left(starts, ends, best_i + 1u64, count - 1u64);
-        merge_until_cap(starts, ends, count - 1u64, cap)
+        merge_until_cap(prot_mask, starts, ends, count - 1u64, cap)
     }
 
     machine find_min_gap(
+        prot_mask: @[u64; 4],
         starts: @[u16; 128],
         ends: @[u16; 128],
         i: u64,
@@ -330,11 +379,12 @@ public machine coalesce_dirty_rdram_ranges(
     {
         transition i < pairs {
             false -> best_i,
-            true -> check_gap(starts, ends, i, pairs, best_i, best_gap)
+            true -> check_gap(prot_mask, starts, ends, i, pairs, best_i, best_gap)
         }
     }
 
     machine check_gap(
+        prot_mask: @[u64; 4],
         starts: @[u16; 128],
         ends: @[u16; 128],
         i: u64,
@@ -347,11 +397,18 @@ public machine coalesce_dirty_rdram_ranges(
         terminates by pairs - i
         reaches none
     {
-        let gap: u32 = (starts[i + 1u64] as u32) -| (ends[i] as u32);
+        let e_c: u64 = match (ends[i] as u64) <= 256u64 { true -> ends[i] as u64, false -> 256u64 };
+        let s_c: u64 = match (starts[i + 1u64] as u64) <= 256u64 { true -> starts[i + 1u64] as u64, false -> 256u64 };
+        let hits_p: bool8 = match e_c < s_c {
+            true -> gap_hits_prot(prot_mask, e_c, s_c),
+            false -> false
+        };
+        let raw_gap: u32 = (starts[i + 1u64] as u32) -| (ends[i] as u32);
+        let gap: u32 = match hits_p { true -> raw_gap +| 1024u32, false -> raw_gap };
         let better: bool8 = gap < best_gap;
         let next_bi: u64 = match better { true -> i, false -> best_i };
         let next_bg: u32 = match better { true -> gap, false -> best_gap };
-        find_min_gap(starts, ends, i + 1u64, pairs, next_bi, next_bg)
+        find_min_gap(prot_mask, starts, ends, i + 1u64, pairs, next_bi, next_bg)
     }
 
     machine shift_left(
@@ -420,5 +477,372 @@ public machine coalesce_dirty_rdram_ranges(
         out_starts[i] = s_ch <<% 15u32;
         out_lens[i] = (e_ch -| s_ch) <<% 15u32;
         emit_runs(starts, ends, out_starts, out_lens, i + 1u64, count);
+    }
+}
+
+// Compute GPU-protected dirty RDRAM upload ranges:
+//   1. Any GPU-owned framebuffer `[fb_starts[k], fb_ends[k])` whose strict interior 32 KiB
+//      chunks were written by CPU/DMA is immediately evicted (so CPU FB writes/FMVs upload).
+//   2. Remaining GPU-owned framebuffers protect their interior chunks from clean-gap merging
+//      and trim adjacent boundary chunks to 4-byte alignment so heap/offscreen writes right
+//      next to a GPU framebuffer never overwrite its live GPU pixels.
+public machine filter_and_coalesce_dirty_rdram_ranges(
+    dirty_mask: @[u64; 4],
+    fb_starts: @mutable [u32; 4],
+    fb_ends: @mutable [u32; 4],
+    out_starts: @mutable [u32],
+    out_lens: @mutable [u32],
+    max_ranges: u64
+) -> u64
+    ensures result <= out_starts.length && result <= out_lens.length
+    reaches none
+{
+    mutable prot_mask: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    eval_fb_slots(dirty_mask, fb_starts, fb_ends, @mutable prot_mask, 0u64);
+    let raw_n: u64 = coalesce_dirty_rdram_ranges_protected(dirty_mask, @prot_mask, out_starts, out_lens, max_ranges);
+    trim_all_ranges(@$fb_starts, @$fb_ends, out_starts, out_lens, 0u64, raw_n);
+    raw_n
+
+    machine chunk_is_set(m: @[u64; 4], c: u64) -> bool8
+        requires c < 256u64
+        reaches none
+    {
+        ((m[c >> 6u64] >>% (c & 63u64)) & 1u64) != 0u64
+    }
+
+    machine set_chunk(m: @mutable [u64; 4], c: u64)
+        requires c < 256u64
+        reaches none
+    {
+        let w: u64 = c >> 6u64;
+        m[w] = m[w] | (1u64 <<% (c & 63u64));
+    }
+
+    machine any_chunk_dirty(m: @[u64; 4], c: u64, end_c: u64) -> bool8
+        requires c <= end_c && end_c <= 256u64
+        terminates by end_c - c
+        reaches none
+    {
+        transition c < end_c {
+            false -> false,
+            true -> check_one(m, c, end_c)
+        }
+        machine check_one(m: @[u64; 4], c: u64, end_c: u64) -> bool8
+            requires c < end_c && end_c <= 256u64
+            terminates by end_c - c
+            reaches none
+        {
+            let is_d: bool8 = chunk_is_set(m, c);
+            transition is_d {
+                true -> true,
+                false -> any_chunk_dirty(m, c + 1u64, end_c)
+            }
+        }
+    }
+
+    machine mark_chunks(m: @mutable [u64; 4], c: u64, end_c: u64)
+        requires c <= end_c && end_c <= 256u64
+        terminates by end_c - c
+        reaches none
+    {
+        transition c < end_c {
+            false -> {},
+            true -> step_mk(m, c, end_c)
+        }
+        machine step_mk(m: @mutable [u64; 4], c: u64, end_c: u64)
+            requires c < end_c && end_c <= 256u64
+            terminates by end_c - c
+            reaches none
+        {
+            set_chunk(m, c);
+            mark_chunks(m, c + 1u64, end_c);
+        }
+    }
+
+    machine eval_fb_slots(
+        dm: @[u64; 4],
+        fbs: @mutable [u32; 4],
+        fbe: @mutable [u32; 4],
+        pm: @mutable [u64; 4],
+        k: u64
+    )
+        requires k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        transition k < 4u64 {
+            false -> {},
+            true -> step_slot(dm, fbs, fbe, pm, k)
+        }
+        machine step_slot(
+            dm: @[u64; 4],
+            fbs: @mutable [u32; 4],
+            fbe: @mutable [u32; 4],
+            pm: @mutable [u64; 4],
+            k: u64
+        )
+            requires k < 4u64
+            terminates by 4u64 - k
+            reaches none
+        {
+            let s: u32 = fbs[k];
+            let e: u32 = fbe[k];
+            let valid: bool8 = (s < e) && (e <= 8388608u32);
+            match valid {
+                true -> {
+                    let c0: u64 = ((s as u64) +| 32767u64) >> 15u64;
+                    let c1: u64 = (e as u64) >> 15u64;
+                    let has_int: bool8 = (c0 < c1) && (c1 <= 256u64);
+                    match has_int {
+                        true -> {
+                            let dirty_int: bool8 = any_chunk_dirty(dm, c0, c1);
+                            match dirty_int {
+                                true -> {
+                                    fbs[k] = 0u32;
+                                    fbe[k] = 0u32;
+                                },
+                                false -> mark_chunks(pm, c0, c1)
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            eval_fb_slots(dm, fbs, fbe, pm, k + 1u64);
+        }
+    }
+
+    machine trim_all_ranges(
+        fbs: @[u32; 4],
+        fbe: @[u32; 4],
+        os: @mutable [u32],
+        ol: @mutable [u32],
+        i: u64,
+        n: u64
+    )
+        requires n <= os.length && n <= ol.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        transition i < n {
+            false -> {},
+            true -> step_trim(fbs, fbe, os, ol, i, n)
+        }
+        machine step_trim(
+            fbs: @[u32; 4],
+            fbe: @[u32; 4],
+            os: @mutable [u32],
+            ol: @mutable [u32],
+            i: u64,
+            n: u64
+        )
+            requires n <= os.length && n <= ol.length && i < n
+            terminates by n - i
+            reaches none
+        {
+            mutable rs: u32 = os[i];
+            mutable re: u32 = rs +| ol[i];
+            trim_against_slots(fbs, fbe, @mutable rs, @mutable re, 0u64);
+            os[i] = rs;
+            ol[i] = re -| rs;
+            trim_all_ranges(fbs, fbe, os, ol, i + 1u64, n);
+        }
+    }
+
+    machine trim_against_slots(
+        fbs: @[u32; 4],
+        fbe: @[u32; 4],
+        rs: @mutable u32,
+        re: @mutable u32,
+        k: u64
+    )
+        requires k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        transition k < 4u64 {
+            false -> {},
+            true -> one_fb(fbs, fbe, rs, re, k)
+        }
+        machine one_fb(
+            fbs: @[u32; 4],
+            fbe: @[u32; 4],
+            rs: @mutable u32,
+            re: @mutable u32,
+            k: u64
+        )
+            requires k < 4u64
+            terminates by 4u64 - k
+            reaches none
+        {
+            let fs0: u32 = fbs[k] & 0xFFFF_FFFCu32;
+            let fe0: u32 = (fbe[k] +| 3u32) & 0xFFFF_FFFCu32;
+            let s: u32 = $rs;
+            let e: u32 = $re;
+            match (fs0 < fe0) && (s < e) {
+                true -> match {
+                    (s >= fs0) && (e <= fe0) -> { $re = s; },
+                    (s < fs0) && (e > fs0) && (e <= fe0) -> { $re = fs0; },
+                    (s >= fs0) && (s < fe0) && (e > fe0) -> { $rs = fe0; },
+                    _ -> {}
+                },
+                false -> {}
+            };
+            trim_against_slots(fbs, fbe, rs, re, k + 1u64);
+        }
+    }
+}
+
+// Scan an RDP packet batch and record every full-res color framebuffer `[addr, addr + w*h*bpp)`
+// that receives a non-Z color draw (`Tri`, `Texture_Rectangle`, or non-Z `Fill_Rectangle`) into
+// a 4-slot GPU-owned framebuffer ring.
+public machine record_gpu_drawn_fbs(
+    words: @[u32],
+    word_count: u64,
+    init_sc_h: u32,
+    init_z_addr: u32,
+    fb_starts: @mutable [u32; 4],
+    fb_ends: @mutable [u32; 4],
+    fb_cursor: @mutable u32
+)
+    reaches none
+{
+    let lim: u64 = match word_count <= words.length { true -> word_count, false -> words.length };
+    let sh0: u32 = match (init_sc_h >= 120u32) && (init_sc_h <= 480u32) { true -> init_sc_h, false -> 240u32 };
+    scan(words, 0u64, lim, 0u32, 0u32, 0u32, init_z_addr, 0u32, sh0, fb_starts, fb_ends, fb_cursor);
+
+    machine scan(
+        w: @[u32],
+        pc: u64,
+        lim: u64,
+        ci_addr: u32,
+        ci_sz: u32,
+        ci_w: u32,
+        z_addr: u32,
+        fill_c: u32,
+        sc_h: u32,
+        fbs: @mutable [u32; 4],
+        fbe: @mutable [u32; 4],
+        cur: @mutable u32
+    )
+        requires pc <= lim && lim <= w.length
+        terminates by lim - pc
+        reaches none
+    {
+        transition pc < lim {
+            false -> {},
+            true -> step_rec(w, pc, lim, ci_addr, ci_sz, ci_w, z_addr, fill_c, sc_h, fbs, fbe, cur)
+        }
+    }
+
+    machine read_u(w: @[u32], idx: u64) -> u32 reaches none {
+        transition idx < w.length { true -> load_u(w, idx), false -> 0u32 }
+        machine load_u(w: @[u32], idx: u64) -> u32 requires idx < w.length reaches none { w[idx] }
+    }
+
+    machine add_fb(fbs: @mutable [u32; 4], fbe: @mutable [u32; 4], cur: @mutable u32, s: u32, e: u32)
+        reaches none
+    {
+        let dup: bool8 = (fbs[0] == s && fbe[0] == e)
+            || (fbs[1] == s && fbe[1] == e)
+            || (fbs[2] == s && fbe[2] == e)
+            || (fbs[3] == s && fbe[3] == e);
+        match !dup && (s < e) && (e <= 8388608u32) {
+            true -> {
+                let slot: u64 = ($cur & 3u32) as u64;
+                fbs[slot] = s;
+                fbe[slot] = e;
+                $cur = ($cur +% 1u32) & 3u32;
+            },
+            false -> {}
+        };
+    }
+
+    machine step_rec(
+        w: @[u32],
+        pc: u64,
+        lim: u64,
+        ci_addr: u32,
+        ci_sz: u32,
+        ci_w: u32,
+        z_addr: u32,
+        fill_c: u32,
+        sc_h: u32,
+        fbs: @mutable [u32; 4],
+        fbe: @mutable [u32; 4],
+        cur: @mutable u32
+    )
+        requires pc < lim && lim <= w.length
+        terminates by lim - pc
+        reaches none
+    {
+        let hdr: u32 = w[pc];
+        let op: u32 = (hdr >> 24u32) & 0xFFu32;
+        let cid: u32 = (hdr >> 16u32) & 0x3Fu32;
+        let plen: u64 = (hdr & 0xFFFFu32) as u64;
+        let base: u64 = pc +| 1u64;
+        let next_pc: u64 = base +| plen;
+        let valid: bool8 = (next_pc > pc) && (next_pc <= lim);
+        transition valid {
+            false -> {},
+            true -> handle_pkt(w, pc, base, next_pc, lim, op, cid, plen, ci_addr, ci_sz, ci_w, z_addr, fill_c, sc_h, fbs, fbe, cur)
+        }
+    }
+
+    machine handle_pkt(
+        w: @[u32],
+        pc: u64,
+        base: u64,
+        next_pc: u64,
+        lim: u64,
+        op: u32,
+        cid: u32,
+        plen: u64,
+        ci_addr: u32,
+        ci_sz: u32,
+        ci_w: u32,
+        z_addr: u32,
+        fill_c: u32,
+        sc_h: u32,
+        fbs: @mutable [u32; 4],
+        fbe: @mutable [u32; 4],
+        cur: @mutable u32
+    )
+        requires pc < next_pc && next_pc <= lim && lim <= w.length
+        terminates by lim - pc
+        reaches none
+    {
+        let has_w0: bool8 = (op == 1u32) && (plen >= 3u64) && ((base +| 2u64) < lim);
+        let w0h: u32 = match has_w0 { true -> read_u(w, base +| 1u64), false -> 0u32 };
+        let w0l: u32 = match has_w0 { true -> read_u(w, base +| 2u64), false -> 0u32 };
+        let sc_cand: u32 = (w0l & 0xFFFu32) >> 2u32;
+        let n_sc_h: u32 = match has_w0 && (cid == 0x2Du32) && (sc_cand >= 120u32) && (sc_cand <= 480u32) {
+            true -> sc_cand,
+            false -> sc_h
+        };
+        let n_za: u32 = match has_w0 && (cid == 0x3Eu32) { true -> w0l & 0x00FF_FFFFu32, false -> z_addr };
+        let n_fc: u32 = match has_w0 && (cid == 0x37u32) { true -> w0l, false -> fill_c };
+        let is_ci: bool8 = has_w0 && (cid == 0x3Fu32);
+        let n_ca: u32 = match is_ci { true -> w0l & 0x00FF_FFFFu32, false -> ci_addr };
+        let n_cs: u32 = match is_ci { true -> (w0h >> 19u32) & 3u32, false -> ci_sz };
+        let n_cw: u32 = match is_ci { true -> (w0h & 0x3FFu32) + 1u32, false -> ci_w };
+
+        let is_color_draw: bool8 = has_w0 && (
+            ((cid >= 0x08u32) && (cid <= 0x0Fu32))
+            || (cid == 0x24u32)
+            || (cid == 0x25u32)
+            || ((cid == 0x36u32) && (n_ca != n_za) && (n_fc != 0xFFFC_FFFCu32))
+        );
+        match is_color_draw && (n_cs >= 2u32) && (n_cw >= 256u32) && (n_ca != 0u32) {
+            true -> {
+                let bpp: u32 = match n_cs == 3u32 { true -> 4u32, false -> 2u32 };
+                let raw_end: u32 = n_ca +| (n_cw *| n_sc_h *| bpp);
+                let cl_end: u32 = match raw_end <= 8388608u32 { true -> raw_end, false -> 8388608u32 };
+                add_fb(fbs, fbe, cur, n_ca, cl_end);
+            },
+            false -> {}
+        };
+        scan(w, next_pc, lim, n_ca, n_cs, n_cw, n_za, n_fc, n_sc_h, fbs, fbe, cur);
     }
 }
