@@ -3685,6 +3685,94 @@ would miss 35 pairs. In the 4200-field group only the final checkpoint
 followed the change. A different picture can be a menu selection or
 a pause. Matching pictures can also mean the game needed another input.
 
+### Pause and retry checks
+
+The [reviewer](README.md#review-a-batch) exported a final picture for
+each of the 716 matching pairs. Inspection suggested trying another
+Start press on 124 distinct images, including 46 from the 3600-field
+group and 72 from the 4200-field group on export NTSC. Six used
+Japanese NTSC, two from the first group and four from the second.
+These were candidates selected by eye. Revolution X, for example,
+was showing opening text.
+
+Use the [gameplay tapes](README.md#generate-the-regression-tapes)
+with the intervals in the pause and retry table. With `resume`, 112
+pairs differed at least once after field 2191. Of those, 96 differed
+at all eight later checkpoints. All 248 runs reached 3600, recorded
+some variation in mixed stereo and reported zero unmapped Z80 accesses.
+The following follow-ups cover all 12 pairs that still matched.
+Each row lists the first test here that produced a difference.
+
+| Pair | Images | What changed |
+| --- | ---: | --- |
+| `resume-early` | 6 | Wings of Wor, Task Force Harrier EX and Insector X responded before the original comparison could catch them. Both Kid Chameleon builds moved in the woods. John Madden Football '92 first differed at 1890. |
+| `flipper` | 3 | Crue Ball raised opposite flippers. Dino Land showed different scores and ball paths. At 1800 Hard Drivin' showed an off-road countdown on Left while Right stayed on the pavement. |
+| `retry` | 1 | Revolution X reached the helicopter scene. The P1 crosshair moved to opposite edges. Both scores were still zero at 4500. |
+| `assign` | 2 | The January 18 and 22 NBA Action '95 betas responded on court after [team selection](#nba-action-95-controller-assignment). |
+
+In the original 1,503-image comparison, **909** now have a difference
+on either the baseline or these pause follow-ups, **592** still match
+on the baseline outside this selection and **2** had incomplete
+captures. This tally excludes other follow-ups below. It measures
+picture differences only. For example, Wrestle War differed on
+`resume` at its continue prompt. With `flipper` the wrestlers were
+still fighting on one side while the other offered a continue.
+
+For **Kid Chameleon** (USA, Europe and the December 19 beta), both
+`resume` inputs stopped varying the audio at 1441. The Blue Lake Woods
+card stopped changing by 1620. Moving early delayed the card on Right
+and kept Left in play through 3600. With `retry`, Start at 1800 cleared
+the card. Both builds were back in play by 1890. The runs matched
+through 2070 and differed at all 27 checkpoints from 2160 to 4500.
+Right passed the bridge, while Left stayed near the opening trees.
+Both branches still had varying stereo at 4500.
+
+For a second control check, `resume-late` continues the same Right
+recording before changing direction at 5041. Of 12 pairs, 11 differed
+at all 12 checkpoints from 5220 through 7200. Ranger X had reached a
+countdown followed by credits and matched throughout. Inspect the
+late pictures before drawing conclusions.
+
+* Both Jordan vs Bird images showed the red player on opposite sides
+  again, with the clock running. NHLPA Hockey '93 and Rev A diverged
+  in play. Rev A showed a goal on Right at 6660. Road Rash 3 steered
+  toward different trees. Columns and its Sega Channel build stacked
+  jewels in different columns. Shadow Dancer (World) scrolled toward
+  the building on Right.
+* X-Men 2 reached character selection on the common path. The late
+  change moved the selection. Use `resume` for movement in the snow
+  on retail and all 15 November 23 through December 16 betas.
+* With `--japan`, Two Crude Dudes moved to different heights on the
+  stairs before returning to the opening. The Sonic Eraser translation
+  built different stacks and returned to the title, with the last
+  varying audio at 6423 and 6363. The other 22 runs still varied at
+  7200. Check the sound by ear before rating it.
+
+### NBA Action '95 controller assignment
+
+Use export NTSC, the named tape pair at 3600 and interval 90. Left
+on the Controllers screen assigns P1 to the left team **on both
+branches**. Without assignment, players can score while opposite
+direction inputs produce the same pictures. A mistimed Left can
+select a season instead. Check the screen before moving the pulse.
+
+| Tape stem | Left fields | Extra Start after 1200 | Builds |
+| --- | --- | --- | --- |
+| `assign-early` | 550–557 | None | December 30, January 3, 8 and 12 |
+| `assign` | 640–647 | None | January 18 and 22 |
+| `assign-mid` | 550–557 and 730–737 | 1460–1465 | December 22, January 15 and 21 |
+| `assign-late` | 905–914 | 1460–1465 | December 24, 29 and 31, January 24, both January 27 and both January 28 images, January 30, February 1 and retail |
+
+All 20 builds matched through 2160. P1 first differed at 2191. The
+players or camera then differed on court at every sample from 2250
+through 3600. On January 18, different players drew a shot clock
+violation at 3060. The January 22 Right branch showed a two-point
+scoring message at 3600. The extra Start matters on the January 15
+build. Without it, the pause menu was still up at 2160. All 40 runs
+had varying stereo at 3600. This checks the opening quarter only.
+Season play, saves and the earlier development builds' empty reads
+remain separate checks.
+
 ### Sound and display checks
 
 All 3,006 branch reports recorded zero unmapped Z80 accesses. Both

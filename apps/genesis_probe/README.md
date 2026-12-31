@@ -460,7 +460,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 105 with `--gameplay`.
+output directory. It writes ten input files by default or 121 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -507,6 +507,19 @@ before `--pairs`. The reviewer takes the same interval as the probe.
 For instance the camp files are `camp-left-8700.pad` and
 `camp-right-8700.pad`. Both continue `station-left-6900.pad`.
 Both forest files continue `station-right-6900.pad`.
+
+For [pause and retry checks](compatibility.md#pause-and-retry-checks), use
+the same commands with these pairs. For example `retry-left-4500.pad` and
+`retry-right-4500.pad` test the next life in Kid Chameleon. P2 stays idle.
+
+| Tape stem | Fields | Interval | First P1 difference | What to check |
+| --- | ---: | ---: | ---: | --- |
+| `resume` | 3600 | 180 | 2191 | Press Start at 1200 after the usual introduction. |
+| `resume-early` | 3600 | 90 | 1221 | Move before losing the first life. |
+| `resume-late` | 7200 | 180 | 5041 | Continue `resume-right` through 3600, then test steering again after identical movement. |
+| `retry` | 4500 | 90 | 2091 | Press Start at 1200 and 1800, then use B and movement. |
+| `flipper` | 3600 | 90 | 1501 | Hold Down then A before comparing Left with A against Right with C. Both direction and button differ. |
+| `assign-early`, `assign`, `assign-mid`, `assign-late` | 3600 | 90 | 2191 | Select the left team on the Controllers screen in [NBA Action '95](compatibility.md#nba-action-95-controller-assignment). |
 
 ## Checking player control
 
