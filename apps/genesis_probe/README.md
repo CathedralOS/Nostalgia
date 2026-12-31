@@ -240,7 +240,8 @@ build/genesis/omega-program --series 300 5400 phantom.zip build/route.ppm 288000
 python apps/genesis_probe/split_series.py build/route.ppm build/genesis/checkpoints
 ~~~
 
-Use `--gameplay` for the [five menu follow-ups](compatibility.md#menu-follow-up),
+Use `--gameplay` for the [early and late direction checks](compatibility.md#direction-changes-before-and-after-transitions),
+[five menu follow-ups](compatibility.md#menu-follow-up),
 [HardBall III](compatibility.md#hardball-iii),
 [Sensible Soccer](compatibility.md#region-and-menu-checks),
 [Blockbuster and NBA Jam TE](compatibility.md#acclaim-tournament-boards),
@@ -261,6 +262,29 @@ validating the first checkpoint. Later CPU, budget or raster failures
 leave earlier checkpoints on disk and return the corresponding frame
 exit code. A write failure can leave a partial picture. The splitter
 reports an incomplete header or pixel payload and keeps complete images.
+
+### Compare two recordings
+
+Use [compare_replays.py](compare_replays.py) with the capture interval
+and two pairs of tape and series files. Use the same image, probe,
+region and reset options on both runs. For this comparison each tape
+must run exactly to the target. The two bytes per field determine
+the expected picture count, including the last partial interval.
+
+~~~sh
+python apps/genesis_probe/replays.py --gameplay build/genesis/checks
+build/genesis/omega-program --series 150 7200 game.zip build/left.ppm 288000000 --tape build/genesis/checks/late-left-7200.pad
+build/genesis/omega-program --series 150 7200 game.zip build/right.ppm 288000000 --tape build/genesis/checks/late-right-7200.pad
+python apps/genesis_probe/compare_replays.py 150 build/genesis/checks/late-left-7200.pad build/left.ppm build/genesis/checks/late-right-7200.pad build/right.ppm
+~~~
+
+The JSON records SHA-256 for the tapes and series in argument order,
+the first changed field per pad and every sampled field with different
+picture bytes. It rejects malformed streams, missing or extra pictures
+and differences before the first changed input. The files contain no
+field numbers or cartridge IDs. Keep the probe reports with the result
+to check the run settings. Inspect the scenes themselves for player
+control. Menu changes and delays can also cause differences.
 
 ## Stereo capture
 
