@@ -3957,6 +3957,81 @@ All 1,703 default million-instruction reports matched `9aed446c`
 with the same eight early stops. The four 6000-field anchor replays
 also matched their previous pictures and probe logs.
 
+## The Ooze and Sonic
+
+We tested **42 images** with two independent direction changes during
+play. The three-game lock-on bundle also ran with each alternate selection,
+giving 44 cases. Each case used two pairs of [generated controller
+tapes](README.md#generate-the-regression-tapes) on export NTSC with P2
+released. Run `--pairs` and `--review` at the same interval. The second
+pair starts from power-on and repeats one branch of the first pair exactly
+before testing steering again. Only P1 direction differs within a pair.
+
+All 176 runs reached their final field with varying stereo output, FM,
+DAC and PSG activity and zero unmapped Z80 accesses. Mixed samples still
+varied in the final field on 173 runs. The other three ended on the lives
+screen in The Ooze, with the last variation at 6262 or 6265 of 6300.
+These observations cover opening play. Sound fidelity, later levels and
+loading saved progress still need separate checks.
+
+### The Ooze
+
+The original movements could switch Start to Options. Wait for each
+confirmation through Toxic Dump, Part I and the DNA screen. The June 15,
+19, 22 and 26 betas need one more Start press at 3860. Use `dump-beta`
+and `dump-beta-late` for those four, and `dump` and `dump-late` for both
+June 29 betas and retail. Sample every 90 fields.
+
+* From field 4591, Left stayed by the rocks and Right scrolled away
+  from the pipe. On Right, the first four builds reached a structure
+  beside the water. The other three showed two lives left.
+* Continue Left through 6300 and move Down. Changing direction at 6661
+  changed how the ooze spread around the rocks beside the water.
+  The camera stayed in the same area on this second test.
+
+All seven differed at all 19 checkpoints from 4680 through 6300 and
+all 26 from 6750 through 9000.
+
+### Sonic platformers and Blue Sphere
+
+Use `--jenesis` for the four Sonic Classic Collection images. Count
+the Virtual Console three-game bundle once in the image total. Its
+default, `--base` and `--slot2` runs matched the separate Sonic 3
+combination, standalone Sonic & Knuckles and Sonic 2 combination
+respectively, byte for byte across all 12 sampled picture streams.
+
+| Pair and continuation | Cases | Images or selections |
+| --- | ---: | --- |
+| `resume`, `resume-late` | 12 | Sonic & Knuckles standalone (May 25, six June builds, retail and Collection), the separate Sonic 3 combination, the default bundle and its base selection |
+| Same | 13 | Sonic 1 retail and Collection, Sonic 2 retail, Rev A, Rev B, the Rev A Virtual Console and Collection copies, September 18, 21, 22, both 24 builds and the undated September beta |
+| `retry`, `retry-late` | 7 | Sonic 2 June, July, August 21 and September 14 betas, both Knuckles in Sonic 2 builds and the bundle's Sonic 2 selection |
+| Same | 4 | Sonic 3 retail, Sega Channel and Collection, plus Sonic 3 Complete |
+| `sphere`, `sphere-late` | 1 | Sonic & Knuckles with Sonic 1 attached |
+
+For the **25 resume cases**, sample every 120 fields. All differed
+at 12 of 12 checkpoints from 2280 through 3600 and 18 of 18 from
+5160 through 7200. The May 25 build reached Angel Island after the
+plane sequence. The June builds ran through Mushroom Hill. On Sonic 1
+the later turn changed the route around the water in Green Hill.
+
+For the **11 retry cases**, the extra Start at 1800 matters. In the
+May 24 Knuckles beta the earlier tape even changed position and score
+while the timer stayed at 0:04. With `retry` the timer advanced normally.
+Sample every 90 fields. The three Sonic 3 releases first differed at
+2700 after the introduction, the other eight at 2160. All remained
+different through 4500 and again at all 30 checkpoints from 5490
+through 8100. In Knuckles in Sonic 2, Right reached Game Over and
+returned to the title while Left stayed in Emerald Hill. In Sonic 3,
+Right progressed beyond the waterfall on Angel Island.
+
+For **Blue Sphere**, sample every 45 fields. Both branches entered
+the stage. The turns changed the paths through the spheres. Left
+returned to the code screen while Right was still playing at 4500.
+Repeating Right and then changing direction at 4591 changed when
+the run ended. Pictures differed at all 47 checkpoints from 2430
+through 4500 and all 38 from 4635 through 6300, including the code
+screen after both runs ended.
+
 ## ATP Tour Championship Tennis
 
 Use export NTSC and the [gameplay recordings](README.md#generate-the-regression-tapes).
