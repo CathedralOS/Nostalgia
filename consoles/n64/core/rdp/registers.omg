@@ -136,6 +136,7 @@ public data RdpState [copy] {
     cpu_fb_readback_hits: u64;
     offscreen_rt_pending: bool8;
     offscreen_rt_synced: bool8;
+    fb_hist_watch_dirty: bool8;
     // Silicon feature-coverage telemetry (bitmask of RDP_FEAT_* constants)
     feature_bits: u32;
     track_fb_readbacks: bool8;
@@ -218,6 +219,106 @@ public machine upsert_fb_hist(
     }
 }
 
+// Upsert a full-res color framebuffer from end-of-frame `record_deferred_gpu_replay_frame`:
+// if `s` is already tracked (including `stale == false` after a mid-frame DMA/CoW invalidation),
+// preserve its current `stale` flag; if brand-new (e.g. direct unit test), mark it `stale = true`.
+public machine upsert_fb_hist_if_new_stale(
+    rdp: @mutable RdpState,
+    s: u32,
+    e: u32
+)
+    reaches none
+{
+    match rdp.defer_to_external_gpu && (e > s) && (e <= 0x0080_0000u32) {
+        true -> scan_slot(rdp, s, e, 0u64),
+        false -> {}
+    };
+
+    machine scan_slot(rdp: @mutable RdpState, s: u32, e: u32, k: u64)
+        requires k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        transition k < 4u64 {
+            false -> insert_stale(rdp, s, e),
+            true -> check_one(rdp, s, e, k)
+        }
+    }
+
+    machine check_one(rdp: @mutable RdpState, s: u32, e: u32, k: u64)
+        requires k < 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        transition rdp.fb_hist_start[k] == s {
+            true -> update_existing(rdp, e, k),
+            false -> scan_slot(rdp, s, e, k + 1u64)
+        }
+    }
+
+    machine update_existing(rdp: @mutable RdpState, e: u32, k: u64)
+        requires k < 4u64
+        reaches none
+    {
+        rdp.fb_hist_end[k] = e;
+        rdp.fb_hist_age[k] = 0u32;
+    }
+
+    machine insert_stale(rdp: @mutable RdpState, s: u32, e: u32) reaches none {
+        let slot: u64 = (rdp.fb_hist_cursor & 3u32) as u64;
+        rdp.fb_hist_start[slot] = s;
+        rdp.fb_hist_end[slot] = e;
+        rdp.fb_hist_age[slot] = 0u32;
+        rdp.fb_hist_stale[slot] = true;
+        rdp.fb_hist_cursor = (rdp.fb_hist_cursor +% 1u32) & 3u32;
+    }
+}
+
+// Clear stale GPU-ownership on any tracked framebuffer overlapping a non-RDP RDRAM write
+// (PI Cart->RDRAM DMA, SP DMEM/IMEM->RDRAM DMA, SI PIF->RDRAM DMA) so later VR4300 reads
+// from repurposed framebuffer RAM NEVER replay stale GPU pixels over freshly DMA'd data.
+public machine invalidate_fb_hist_overlap(
+    rdp: @mutable RdpState,
+    start_phys: u32,
+    end_phys: u32
+)
+    reaches none
+{
+    match rdp.defer_to_external_gpu && (end_phys > start_phys) {
+        true -> sweep_inv(rdp, start_phys, end_phys, 0u64),
+        false -> {}
+    };
+
+    machine sweep_inv(rdp: @mutable RdpState, s: u32, e: u32, k: u64)
+        requires k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        transition k < 4u64 {
+            false -> {},
+            true -> check_inv(rdp, s, e, k)
+        }
+    }
+
+    machine check_inv(rdp: @mutable RdpState, s: u32, e: u32, k: u64)
+        requires k < 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        let hs: u32 = rdp.fb_hist_start[k];
+        let he: u32 = rdp.fb_hist_end[k];
+        let overlaps: bool8 = rdp.fb_hist_stale[k] && (he > hs) && (s < he) && (e > hs);
+        match overlaps {
+            true -> {
+                rdp.fb_hist_stale[k] = false;
+                rdp.fb_hist_watch_dirty = true;
+            },
+            false -> {}
+        };
+        sweep_inv(rdp, s, e, k + 1u64);
+    }
+}
+
 // Detect VR4300 reads targeting any active double/triple-buffered RDP color or Z framebuffer
 // in RDRAM while external GPU offload is active (e.g. Banjo-Kazooie jigsaw pause, Perfect Dark
 // menu blur, Paper Mario transitions, Pokemon Snap photos, OoT/MM pause subscreens).
@@ -235,10 +336,10 @@ public machine record_cpu_rdram_read(
     machine check_hit(rdp: @mutable RdpState, phys: u32) reaches none {
         let hit_c0: bool8 = (rdp.fb_track_color_end > rdp.fb_track_color_start)
             && (phys >= rdp.fb_track_color_start) && (phys < rdp.fb_track_color_end);
-        let hit_h0: bool8 = (rdp.fb_hist_end[0] > rdp.fb_hist_start[0]) && (phys >= rdp.fb_hist_start[0]) && (phys < rdp.fb_hist_end[0]);
-        let hit_h1: bool8 = (rdp.fb_hist_end[1] > rdp.fb_hist_start[1]) && (phys >= rdp.fb_hist_start[1]) && (phys < rdp.fb_hist_end[1]);
-        let hit_h2: bool8 = (rdp.fb_hist_end[2] > rdp.fb_hist_start[2]) && (phys >= rdp.fb_hist_start[2]) && (phys < rdp.fb_hist_end[2]);
-        let hit_h3: bool8 = (rdp.fb_hist_end[3] > rdp.fb_hist_start[3]) && (phys >= rdp.fb_hist_start[3]) && (phys < rdp.fb_hist_end[3]);
+        let hit_h0: bool8 = rdp.fb_hist_stale[0] && (rdp.fb_hist_end[0] > rdp.fb_hist_start[0]) && (phys >= rdp.fb_hist_start[0]) && (phys < rdp.fb_hist_end[0]);
+        let hit_h1: bool8 = rdp.fb_hist_stale[1] && (rdp.fb_hist_end[1] > rdp.fb_hist_start[1]) && (phys >= rdp.fb_hist_start[1]) && (phys < rdp.fb_hist_end[1]);
+        let hit_h2: bool8 = rdp.fb_hist_stale[2] && (rdp.fb_hist_end[2] > rdp.fb_hist_start[2]) && (phys >= rdp.fb_hist_start[2]) && (phys < rdp.fb_hist_end[2]);
+        let hit_h3: bool8 = rdp.fb_hist_stale[3] && (rdp.fb_hist_end[3] > rdp.fb_hist_start[3]) && (phys >= rdp.fb_hist_start[3]) && (phys < rdp.fb_hist_end[3]);
         let hit_z: bool8 = (rdp.fb_track_z_end > rdp.fb_track_z_start)
             && (phys >= rdp.fb_track_z_start) && (phys < rdp.fb_track_z_end);
         match hit_c0 || hit_h0 || hit_h1 || hit_h2 || hit_h3 || hit_z {
