@@ -433,7 +433,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 93 with `--gameplay`.
+output directory. It writes ten input files by default or 105 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -462,6 +462,24 @@ build/replays/omega-program --gameplay build/genesis/play
 build/genesis/omega-program --pairs 100 build/genesis/play/court-left-6600.pad build/genesis/play/court-right-6600.pad build/court game.zip
 build/replays/omega-program --review 100 build/genesis/play/court-left-6600.pad build/genesis/play/court-right-6600.pad build/court 1
 ~~~
+
+For the [startup and in-level checks](compatibility.md#startup-and-in-level-checks)
+use the same two commands with the following tape stems and lengths.
+Use a fresh directory for each capture. Only the probe takes `--rev1`,
+before `--pairs`. The reviewer takes the same interval as the probe.
+
+| Game | Tape stem | Fields | Interval | Console |
+| --- | --- | ---: | ---: | --- |
+| Demolition Man beta and retail | `rooftops` | 6000 | 150 | Export NTSC `--rev1` |
+| Busytown, August 17 beta | `station-resume` | 6900 | 100 | Export NTSC |
+| Busytown, other builds | `station` | 6900 | 100 | Export NTSC |
+| Asterix and the Power of the Gods (U), map | `station` | 6900 | 100 | Export NTSC |
+| Asterix, Gaulish Village | `village` | 5500 | 100 | Export NTSC |
+| Asterix, Laudanum or Gaulish Forest | `camp` or `forest` | 8700 | 100 | Export NTSC |
+
+For instance the camp files are `camp-left-8700.pad` and
+`camp-right-8700.pad`. Both continue `station-left-6900.pad`.
+Both forest files continue `station-right-6900.pad`.
 
 ## Checking player control
 

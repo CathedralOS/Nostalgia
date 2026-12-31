@@ -3703,8 +3703,8 @@ Repeating the 4200 pair on PAL at `c255cc6b` restored FM and DAC
 in Sensible Soccer and Golden Axe III. The former reached team
 selection. In the latter the fighter moved to opposite sides and
 PSG was also active. Asterix instead displayed a PAL/SECAM message
-at all seven checkpoints and stayed silent. Verify that image's
-region detection. See the [region and menu checks](#region-and-menu-checks)
+at all seven checkpoints and stayed silent. The [region test](#asterix-and-the-power-of-the-gods)
+in that image rejects PAL. See the [region and menu checks](#region-and-menu-checks)
 for longer routes. Sound activity does not establish the correct
 instruments, pitch or synchronization.
 
@@ -3713,8 +3713,10 @@ branches. These were Demolition Man (USA, Europe) beta, Richard Scarry's
 Busytown (USA) August 26, 1994 beta Alt 1, Phantasy Star II (USA, Europe)
 Rev A Virtual Console and Sonic Jam 6 (Taiwan). Demolition Man ran
 the Z80 and wrote to the PSG four times per run. The other three
-reported zero Z80 instructions. Check the cartridge format and startup
-path before diagnosing the sound chips.
+reported zero Z80 instructions. Two failed a cartridge checksum, one
+needed [revision one](#revision-one-replays) and the Sonic Jam 6
+cartridge remains unresolved. See the [startup checks](#startup-and-in-level-checks)
+and [Virtual Console trace](#virtual-console-rev-a).
 
 ### Stops during longer runs
 
@@ -3813,6 +3815,69 @@ All eight branches still showed motion at 6600. Each generated
 Z80 accesses. These checks demonstrate control and scoring during
 the first quarter. Audio fidelity, finishing a match, multiplayer
 and restoring changed rosters remain open.
+
+## Startup and in-level checks
+
+Use the [paired recordings](README.md#generate-the-regression-tapes)
+on export NTSC. All runs here used a released P2 and had zero unmapped
+Z80 transfers. Sound counters cover the whole run. They cannot verify
+the timing of a particular effect or the fidelity of the mix.
+
+### Demolition Man
+
+Use `--rev1` and `rooftops` for the USA/Europe beta and release.
+The tapes extend the [revision one test](#revision-one-replays).
+After the opening jumps both hold B for six fields every 37 fields.
+At 3720 Left turns back and Right continues. In each build all 24
+checkpoints through 3600 matched within the pair. The next 16 differed.
+At 4200 Left was back by the previous roof and Right had reached the
+health pickup area. At 6000 Left was still on the roof while Right
+showed the continue prompt. All four runs had FM, DAC and PSG activity.
+
+### Richard Scarry's Busytown
+
+The local catalog labels seven USA betas and one release. With
+`station`, the July 21, August 9, 15, 25 and regular August 26
+betas and retail all entered the fire station. The August 17 beta
+stayed paused on the town map. Use `station-resume` for that build,
+adding Start at 4280–4285. In all seven successful pairs the pictures
+matched through 5100 and differed at all 18 later checkpoints. At
+6900 Left had reached the upstairs help phone and Right displayed
+the fire hose label downstairs. All had FM, DAC and PSG activity.
+The other activities and speech quality remain unchecked.
+
+The August 26 **Alt 1** beta failed before the Z80 started. Its word
+sum over `$200–$1FFFFF` is `$17B3`. At `$06B6` the CPU compares D1
+with the stored `$8AA0`. The mismatch fills all 64 palette entries
+with red and branches to itself at `$06D4`. At 5,500,000 instructions
+the PC was still there with D1 equal to `$17B3`. All 69 checkpoints
+on both branches were solid. The other August 26 image and retail
+both sum to their stored `$7DB1`. Leave the images unchanged.
+
+### Asterix and the Power of the Gods
+
+The local (U) image reads `$A10001` at `$0B52`, masks with `$C0`
+and branches to the warning if the result equals `$C0`. Export PAL
+therefore shows the PAL/SECAM message and loops at `$0B9C`, confirmed
+after 5,500,000 instructions. Export NTSC returns from the check.
+This image sums to `$6309` against a stored `$6209`. The mismatch
+alone does not establish a failed boot or the origin of the image.
+
+On NTSC `station` selects different destinations at 5101. At 6000
+Left showed the Roman camp at Laudanum and Right the Gaulish Forest.
+Both reached their respective stages by 6900. Test direction again
+*inside* each stage using the extensions below. The village route
+enters separately. Each pair first runs right for 330 fields and
+then changes only horizontal direction for 320 fields. All six runs
+showed FM activity.
+
+| Route | First changed input | First differing picture | Evidence of control |
+| --- | ---: | ---: | --- |
+| Village | 4131 | 4200 | At 4300 Left was on a platform by the roof while Right ran past the door. At 5500 the scores were 550 and 1070. |
+| Camp | 7331 | 7400 | Left turned back past the lever while Right reached the gate. Seven samples differed through 8000. Both reached the same gate from 8100 onward. |
+| Forest | 7331 | 7400 | At 7600 Left ran by the tree and Right reached the boar. At 8000 Right had lost a life. All 14 samples through 8700 differed. |
+
+These checks leave stage completion, later maps and sound quality open.
 
 ## Remaining groups
 
