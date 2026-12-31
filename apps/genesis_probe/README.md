@@ -423,6 +423,14 @@ When present, `unused_reads` counts reads from the Z80's undriven
 `first_fm_value` give the first rejected nine-bit register and byte
 in decimal. A missing counter means zero on this build.
 
+`dropped_ram_writes` counts MC68000 write transfers to Z80 RAM at
+`$A00000–$A03FFF` without a sound bus grant. Each byte or aligned word
+counts once. `first_dropped_ram` is the original 24-bit bus address in
+decimal, including the mirror bit. The count survives sound and CPU
+reset and clears at power-on. Check this separately from `unmapped`
+when a [driver upload](compatibility.md#interrupted-sound-driver-uploads)
+leaves the Z80 running but silent.
+
 `bank_misses` counts the banked subset of `unmapped`.
 `first_bank_miss` records the first such 24-bit address in decimal,
 using the bank selected at the transfer. The earlier `first` field
