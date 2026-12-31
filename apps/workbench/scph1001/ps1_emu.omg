@@ -35,6 +35,7 @@ use {nostalgia_ps1_core}/spu/spu.omg;
 use {nostalgia_ps1_core}/bus/timers.omg;
 use {nostalgia_host_input}/input.omg as host_input;
 use ps1_emu_helpers.omg as eh;
+use ps1_wasm_jit.omg as wjit;
 
 // Fallback staging buffer inside WasmSession (2 MiB for small `.exe` / legacy loaders).
 public const ROM_BUF_CAP: u64 = 2097152u64;
@@ -62,6 +63,7 @@ public data EmuBuffers {
     rw_regs: [|ps1_con|::QuickSaveRegs; 4];
     rw_ram: [|ps1_con|::QuickSaveRam; 4];
     rom_buf: [u8; 2097152];
+    wasm_jit: |wjit|::WasmJitBuffers;
 }
 
 // Lifetime-free register & peripheral snapshot so `Ps1RamBuffers` stays in place
@@ -132,6 +134,7 @@ public data EmuSession {
     prof_enabled: bool8;
     prof_stats: [u64; 16];
     gp0_enc: |gp0_br|::Ps1Gp0RingEncoder;
+    jit: |wjit|::WasmJitState;
     regs: EmuRegs;
 }
 
@@ -150,6 +153,7 @@ public machine create_emu_session(
         pad1_rx: 128u8,
         pad1_ry: 128u8,
         gp0_enc: |gp0_br|::create_ps1_gp0_encoder(),
+        jit: |wjit|::create_wasm_jit_state(),
         regs: EmuRegs {
             cpu: |r3000a|::create_r3000a(0u32, |fault|::FaultPolicy::HardwareAuthentic),
             gte: |gte|::create_gte(),
@@ -500,6 +504,7 @@ machine boot_from_slice(
     emu.rw_count = 0u64;
     emu.pcm_frames_ready = 0u32;
     emu.pad1_mask = 0u16;
+    |wjit|::reset_wasm_jit(@mutable emu.jit);
     ok
 }
 
@@ -813,6 +818,8 @@ machine step_with_slice(
                     emu.prof_stats[11u64] = dw | (dh <<% 16u64) | (m24 <<% 32u64) | (vis <<% 33u64) | (is_pal <<% 34u64);
                     emu.prof_stats[12u64] = ps1.cpu.pc as u64;
                     emu.prof_stats[13u64] = ps1.board.mdec.blocks_decoded;
+                    emu.prof_stats[14u64] = emu.jit.table.total_dispatches;
+                    emu.prof_stats[15u64] = emu.jit.table.total_cycles_executed;
                 },
                 false -> {}
             };
@@ -1093,6 +1100,7 @@ public machine rewind_step(
                     emu.frames = bufs.rw_regs[slot].frames_executed;
                     emu.rw_head = slot;
                     emu.rw_count = emu.rw_count -| 1u64;
+                    |wjit|::reset_wasm_jit(@mutable emu.jit);
                     |cs|::reset_cmd_ring(@mutable bufs.cmd_ring);
                     match !emu.l2_active {
                         true -> scanout_vram_to_crt(@con.board.gpu, con.board.memory.vram[..], screen_out),
@@ -1152,6 +1160,453 @@ public machine step_emu_frame_arena(
     res
 }
 
+// Live WasmJIT-capable frame runner: returns `0` when the frame completed, or `budget > 0`
+// when execution yielded at a compiled pack PC so the host trampoline runs
+// `jitExec(ctxPtr, ramPtr, dirtyPtr, budget)` and calls `resume_emu_jit_arena`.
+public machine step_emu_frame_arena_jit(
+    emu: @mutable EmuSession,
+    bufs: @mutable EmuBuffers,
+    arena: @DiscArena,
+    lid_is_open: bool8,
+    screen_out: @mutable [u16]
+) -> u32
+    reaches none
+{
+    let use_jit: bool8 = emu.jit.enabled && !emu.rw_hold && emu.active && emu.regs.valid;
+    transition !use_jit {
+        true -> fallback_normal(emu, bufs, arena, lid_is_open, screen_out),
+        false -> run_jit_frame(emu, bufs, arena, lid_is_open, screen_out)
+    }
+
+    machine fallback_normal(
+        emu: @mutable EmuSession,
+        bufs: @mutable EmuBuffers,
+        arena: @DiscArena,
+        lid_is_open: bool8,
+        screen_out: @mutable [u16]
+    ) -> u32
+        reaches none
+    {
+        _ = step_emu_frame_arena(emu, bufs, arena, lid_is_open, screen_out);
+        0u32
+    }
+
+    machine run_jit_frame(
+        emu: @mutable EmuSession,
+        bufs: @mutable EmuBuffers,
+        arena: @DiscArena,
+        lid_is_open: bool8,
+        screen_out: @mutable [u16]
+    ) -> u32
+        reaches none
+    {
+        emu.rw_cooldown = 0u32;
+        match emu.fast_forward {
+            true -> {
+                _ = step_once_arena(emu, bufs, arena, lid_is_open, false, screen_out);
+                _ = step_once_arena(emu, bufs, arena, lid_is_open, false, screen_out);
+            },
+            false -> {}
+        };
+        let blen: u64 = active_bios_len(@$emu);
+        let saved_blen: u64 = emu.bios_len;
+        emu.bios_len = blen;
+        let rc: u32 = match {
+            emu.using_arena && emu.custom_bios_loaded ->
+                step_jit_slice(emu, @mutable bufs.ps1_ram, @mutable bufs.chd, @bufs.bios_buf[..], @bufs.sbi_buf[..], @mutable bufs.pcm_out[..], @mutable bufs.cmd_ring, @mutable bufs.wasm_jit, @arena.bytes[..], lid_is_open, true, screen_out, false),
+            emu.using_arena && !emu.custom_bios_loaded ->
+                step_jit_slice(emu, @mutable bufs.ps1_ram, @mutable bufs.chd, @bufs.default_bios_buf[..], @bufs.sbi_buf[..], @mutable bufs.pcm_out[..], @mutable bufs.cmd_ring, @mutable bufs.wasm_jit, @arena.bytes[..], lid_is_open, true, screen_out, false),
+            !emu.using_arena && emu.custom_bios_loaded ->
+                step_jit_slice(emu, @mutable bufs.ps1_ram, @mutable bufs.chd, @bufs.bios_buf[..], @bufs.sbi_buf[..], @mutable bufs.pcm_out[..], @mutable bufs.cmd_ring, @mutable bufs.wasm_jit, @bufs.rom_buf[..], lid_is_open, true, screen_out, false),
+            _ ->
+                step_jit_slice(emu, @mutable bufs.ps1_ram, @mutable bufs.chd, @bufs.default_bios_buf[..], @bufs.sbi_buf[..], @mutable bufs.pcm_out[..], @mutable bufs.cmd_ring, @mutable bufs.wasm_jit, @bufs.rom_buf[..], lid_is_open, true, screen_out, false)
+        };
+        emu.bios_len = saved_blen;
+        let skip_rw: bool8 = emu.fast_forward || is_fast_booting(@$emu);
+        match (rc == 0u32) && !skip_rw && (emu.frames % 180u64) == 0u64 {
+            true -> { _ = rewind_capture(emu, bufs); },
+            false -> {}
+        };
+        rc
+    }
+}
+
+public machine resume_emu_jit_arena(
+    emu: @mutable EmuSession,
+    bufs: @mutable EmuBuffers,
+    arena: @DiscArena,
+    screen_out: @mutable [u16]
+) -> u32
+    reaches none
+{
+    transition !emu.jit.yield_active || !emu.active || !emu.regs.valid {
+        true -> 0u32,
+        false -> do_resume(emu, bufs, arena, screen_out)
+    }
+
+    machine do_resume(
+        emu: @mutable EmuSession,
+        bufs: @mutable EmuBuffers,
+        arena: @DiscArena,
+        screen_out: @mutable [u16]
+    ) -> u32
+        reaches none
+    {
+        let blen: u64 = active_bios_len(@$emu);
+        let saved_blen: u64 = emu.bios_len;
+        emu.bios_len = blen;
+        let lid_open: bool8 = emu.jit.frame_lid_open;
+        let render_out: bool8 = emu.jit.frame_render;
+        let rc: u32 = match {
+            emu.using_arena && emu.custom_bios_loaded ->
+                step_jit_slice(emu, @mutable bufs.ps1_ram, @mutable bufs.chd, @bufs.bios_buf[..], @bufs.sbi_buf[..], @mutable bufs.pcm_out[..], @mutable bufs.cmd_ring, @mutable bufs.wasm_jit, @arena.bytes[..], lid_open, render_out, screen_out, true),
+            emu.using_arena && !emu.custom_bios_loaded ->
+                step_jit_slice(emu, @mutable bufs.ps1_ram, @mutable bufs.chd, @bufs.default_bios_buf[..], @bufs.sbi_buf[..], @mutable bufs.pcm_out[..], @mutable bufs.cmd_ring, @mutable bufs.wasm_jit, @arena.bytes[..], lid_open, render_out, screen_out, true),
+            !emu.using_arena && emu.custom_bios_loaded ->
+                step_jit_slice(emu, @mutable bufs.ps1_ram, @mutable bufs.chd, @bufs.bios_buf[..], @bufs.sbi_buf[..], @mutable bufs.pcm_out[..], @mutable bufs.cmd_ring, @mutable bufs.wasm_jit, @bufs.rom_buf[..], lid_open, render_out, screen_out, true),
+            _ ->
+                step_jit_slice(emu, @mutable bufs.ps1_ram, @mutable bufs.chd, @bufs.default_bios_buf[..], @bufs.sbi_buf[..], @mutable bufs.pcm_out[..], @mutable bufs.cmd_ring, @mutable bufs.wasm_jit, @bufs.rom_buf[..], lid_open, render_out, screen_out, true)
+        };
+        emu.bios_len = saved_blen;
+        let skip_rw: bool8 = emu.fast_forward || is_fast_booting(@$emu);
+        match (rc == 0u32) && !skip_rw && (emu.frames % 180u64) == 0u64 {
+            true -> { _ = rewind_capture(emu, bufs); },
+            false -> {}
+        };
+        rc
+    }
+}
+
+machine step_jit_slice(
+    emu: @mutable EmuSession,
+    ps1_ram: @mutable |ps1_con|::Ps1RamBuffers,
+    chd: @mutable |ps1_con|::Ps1ChdBuffers,
+    bios_buf: @[u8],
+    sbi_buf: @[u8],
+    pcm_out: @mutable [i16],
+    cmd_ring: @mutable |cs|::SiliconCmdRing,
+    jbufs: @mutable |wjit|::WasmJitBuffers,
+    disc_source: @[u8],
+    lid_is_open: bool8,
+    render_output: bool8,
+    screen_out: @mutable [u16],
+    is_resume: bool8
+) -> u32
+    reaches none
+{
+    let pre_end: u64 = emu.rom_offset +| emu.rom_len;
+    match !is_resume && emu.needs_reboot && emu.active && (emu.rom_offset <= pre_end) && (pre_end <= disc_source.length) {
+        true -> {
+            _ = boot_from_slice(emu, ps1_ram, chd, bios_buf, sbi_buf, cmd_ring, disc_source, emu.rom_len, emu.using_arena, screen_out);
+        },
+        false -> {}
+    };
+    let start_off: u64 = emu.rom_offset;
+    let end_off: u64 = start_off +| emu.rom_len;
+    let can_step: bool8 = emu.active && emu.regs.valid && (start_off <= end_off) && (end_off <= disc_source.length);
+    transition !can_step {
+        true -> 0u32,
+        false -> exec_slice(emu, ps1_ram, chd, bios_buf, pcm_out, cmd_ring, jbufs, disc_source, start_off, end_off, lid_is_open, render_output, screen_out, is_resume)
+    }
+
+    machine exec_slice(
+        emu: @mutable EmuSession,
+        ps1_ram: @mutable |ps1_con|::Ps1RamBuffers,
+        chd: @mutable |ps1_con|::Ps1ChdBuffers,
+        bios_buf: @[u8],
+        pcm_out: @mutable [i16],
+        cmd_ring: @mutable |cs|::SiliconCmdRing,
+        jbufs: @mutable |wjit|::WasmJitBuffers,
+        disc_source: @[u8],
+        start_off: u64,
+        end_off: u64,
+        lid_is_open: bool8,
+        render_output: bool8,
+        screen_out: @mutable [u16],
+        is_resume: bool8
+    ) -> u32
+        requires start_off <= end_off && end_off <= disc_source.length
+        reaches none
+    {
+        let blen: u64 = match emu.bios_len <= bios_buf.length { true -> emu.bios_len, false -> bios_buf.length };
+        let empty_disc: [u8; 0] = [];
+        let disc_sl: @[u8] = match emu.is_exe || emu.rom_len == 0u64 {
+            true -> @empty_disc[..],
+            false -> @disc_source[start_off..end_off]
+        };
+        let backing: |ps1_con|::Ps1MemoryBacking = |ps1_con|::bind_ram_buffers_with_chd(@bios_buf[0u64..blen], disc_sl, ps1_ram, chd);
+        mutable ps1: |ps1_con|::Ps1Console = |ps1_con|::create_console_hollow(backing, 0u32, |fault|::FaultPolicy::HardwareAuthentic);
+        restore_regs(@emu.regs, @mutable ps1);
+        ps1.tier1_enabled = true;
+        ps1.board.cdrom.lid_open = lid_is_open;
+
+        let fast_booting: bool8 = is_fast_booting(@$emu);
+        let trace_hd: bool8 = match is_resume {
+            true -> emu.jit.frame_trace_hd,
+            false -> render_output && !fast_booting && emu.l2_active && emu.render_scale > 1u32
+        };
+        ps1.gte.pgxp_enabled = emu.pgxp_enabled && trace_hd;
+
+        match !is_resume {
+            true -> {
+                emu.jit.frame_lid_open = lid_is_open;
+                emu.jit.frame_render = render_output;
+                emu.jit.frame_trace_hd = trace_hd;
+                emu.jit.yield_count = 0u32;
+                emu.jit.frame_target = ps1.cpu.total_cycles +% |gpu|::cycles_per_frame(@ps1.board.gpu);
+                match trace_hd {
+                    true -> {
+                        |gte|::clear_pgxp_cache(@mutable ps1.gte);
+                        emu.gp0_enc.clip_left = ps1.board.gpu.draw_area_left;
+                        emu.gp0_enc.clip_top = ps1.board.gpu.draw_area_top;
+                        emu.gp0_enc.clip_right = ps1.board.gpu.draw_area_right;
+                        emu.gp0_enc.clip_bottom = ps1.board.gpu.draw_area_bottom;
+                        emu.gp0_enc.off_x = ps1.board.gpu.draw_offset_x;
+                        emu.gp0_enc.off_y = ps1.board.gpu.draw_offset_y;
+                        emu.gp0_enc.tex_depth = ps1.board.gpu.tex_depth;
+                        emu.gp0_enc.tp_x = (ps1.board.gpu.tex_page_x & 0xFFu16) as u8;
+                        emu.gp0_enc.tp_y = (ps1.board.gpu.tex_page_y & 0xFFu16) as u8;
+                        emu.gp0_enc.semi_mode = ps1.board.gpu.semi_trans_mode;
+                        emu.gp0_enc.dither = ps1.board.gpu.dither_enable;
+                        emu.gp0_enc.set_mask = ps1.board.gpu.set_mask_bit;
+                        emu.gp0_enc.chk_mask = ps1.board.gpu.check_mask_bit;
+                        emu.gp0_enc.tw_mx = ps1.board.gpu.tex_window_mask_x;
+                        emu.gp0_enc.tw_my = ps1.board.gpu.tex_window_mask_y;
+                        emu.gp0_enc.tw_ox = ps1.board.gpu.tex_window_off_x;
+                        emu.gp0_enc.tw_oy = ps1.board.gpu.tex_window_off_y;
+                        emu.gp0_enc.flip_x = ps1.board.gpu.tex_rect_flip_x;
+                        emu.gp0_enc.flip_y = ps1.board.gpu.tex_rect_flip_y;
+                        emu.gp0_enc.env_dirty = true;
+                        emu.gp0_enc.skip_vram_uploads = true;
+                        |cs|::reset_cmd_ring(cmd_ring);
+                    },
+                    false -> match render_output {
+                        true -> |cs|::reset_cmd_ring(cmd_ring),
+                        false -> {}
+                    }
+                };
+                |ps1_con|::set_pad1_dualshock(@mutable ps1, emu.pad1_mask, emu.pad1_lx, emu.pad1_ly, emu.pad1_rx, emu.pad1_ry, emu.pad1_analog);
+                ps1.board.gpu.gp0_trace_len = 0u32;
+            },
+            false -> {
+                _ = |ps1_con|::commit_wasm_jit_exit(
+                    @mutable ps1,
+                    @mutable emu.jit.table,
+                    emu.jit.yield_slot,
+                    @jbufs.ctx,
+                    @mutable jbufs.dirty,
+                    emu.jit.yield_budget as u64
+                );
+                // If SMC invalidated the pack during execution, trigger a fresh warmup!
+                match emu.jit.table.slot_count == 0u64 {
+                    true -> { emu.jit.pack_ready = false; emu.jit.warmup_frames = 0u32; },
+                    false -> {}
+                };
+            }
+        };
+
+        ps1.board.gpu.gp0_trace_enabled = trace_hd;
+        ps1.board.gpu.gp0_trace_skip_vram_data = trace_hd;
+
+        let need_warmup: bool8 = !is_resume && (!emu.jit.pack_ready || (emu.jit.table.slot_count == 0u64));
+        mutable yielded_budget: u32 = 0u32;
+        match need_warmup {
+            true -> {
+                ps1.profile_hot_pcs = true;
+                ps1.hot_profiler = emu.jit.profiler;
+                _ = |ps1_con|::step_frame(@mutable ps1);
+                ps1.profile_hot_pcs = false;
+                emu.jit.profiler = ps1.hot_profiler;
+                emu.jit.warmup_frames = emu.jit.warmup_frames +% 1u32;
+                match emu.jit.warmup_frames >= 20u32 {
+                    true -> {
+                        let ok_p: bool8 = |wjit|::compile_hot_wasm_pack(@mutable emu.jit, jbufs, @mutable ps1);
+                        match !ok_p {
+                            true -> { emu.jit.warmup_frames = 0u32; },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {
+                let rem: u64 = emu.jit.frame_target -| ps1.cpu.total_cycles;
+                match rem > 0u64 {
+                    true -> {
+                        let yleft: u32 = match emu.jit.pack_ready && (emu.jit.table.slot_count > 0u64) {
+                            true -> 96u32 -| emu.jit.yield_count,
+                            false -> 0u32
+                        };
+                        mutable yctx: |wjit|::WasmJitYieldCtx = |wjit|::create_yield_ctx(yleft);
+                        _ = |ps1_con|::run_cycles_with_tier2::<|wjit|::WasmJitYieldCtx, |wjit|::WasmJitYieldDispatch>(
+                            @mutable ps1,
+                            @mutable emu.jit.table,
+                            @mutable yctx,
+                            rem,
+                            rem
+                        );
+                        match yctx.yielded {
+                            true -> {
+                                |wjit|::copy_ctx40(@yctx.ctx, @mutable jbufs.ctx, 0u64);
+                                emu.jit.yield_active = true;
+                                emu.jit.yield_budget = yctx.yield_budget;
+                                emu.jit.yield_slot = yctx.yield_slot;
+                                emu.jit.yield_count = emu.jit.yield_count +% 1u32;
+                                yielded_budget = yctx.yield_budget;
+                            },
+                            false -> {
+                                emu.jit.yield_active = false;
+                            }
+                        };
+                    },
+                    false -> {
+                        // Target cycle already reached on WasmJIT exit -> finalize peripheral sync!
+                        _ = |ps1_con|::step_cycles(@mutable ps1, 0u64);
+                        emu.jit.yield_active = false;
+                    }
+                };
+            }
+        };
+
+        ps1.board.gpu.gp0_trace_enabled = false;
+        ps1.board.gpu.gp0_trace_skip_vram_data = false;
+
+        let ret_budget: u32 = match yielded_budget > 0u32 {
+            true -> {
+                capture_regs(@mutable emu.regs, @ps1);
+                yielded_budget
+            },
+            false -> {
+                match trace_hd {
+                    true -> {
+                        let n_gp0: u64 = match (ps1.board.gpu.gp0_trace_len as u64) <= ps1.board.memory.framebuffer.length {
+                            true -> ps1.board.gpu.gp0_trace_len as u64,
+                            false -> ps1.board.memory.framebuffer.length
+                        };
+                        encode_jit_gp0(
+                            @mutable emu.gp0_enc,
+                            cmd_ring,
+                            ps1.board.memory.framebuffer[..],
+                            0u64,
+                            n_gp0,
+                            @ps1.gte.pgxp_keys[..],
+                            @ps1.gte.pgxp_entry_gen[..],
+                            @ps1.gte.pgxp_fx[..],
+                            @ps1.gte.pgxp_fy[..],
+                            ps1.gte.pgxp_gen,
+                            emu.pgxp_enabled
+                        );
+                    },
+                    false -> {}
+                };
+                match !emu.boot_video_seen {
+                    true -> match has_visible_vram(@ps1.board.gpu, ps1.board.memory.vram[..]) {
+                        true -> { emu.boot_video_seen = true; },
+                        false -> {}
+                    },
+                    false -> {}
+                };
+                match render_output && !fast_booting && !emu.l2_active {
+                    true -> scanout_vram_to_crt(@ps1.board.gpu, ps1.board.memory.vram[..], screen_out),
+                    false -> {}
+                };
+                match render_output && !fast_booting {
+                    true -> {
+                        let nf: u64 = |ps1_con|::drain_audio_pcm(@mutable ps1, pcm_out);
+                        emu.pcm_frames_ready = (nf & 0xFFFFu64) as u32;
+                    },
+                    false -> {
+                        ps1.board.audio_cursor = 0u64;
+                        emu.pcm_frames_ready = 0u32;
+                    }
+                };
+                capture_regs(@mutable emu.regs, @ps1);
+                emu.frames = emu.frames +% 1u64;
+                match emu.prof_enabled {
+                    true -> {
+                        let is_pal: u64 = match (ps1.board.gpu.display_mode & 0x08u8) != 0u8 { true -> 1u64, false -> 0u64 };
+                        let m24: u64 = match (ps1.board.gpu.display_mode & 0x10u8) != 0u8 { true -> 1u64, false -> 0u64 };
+                        let vis: u64 = match emu.boot_video_seen { true -> 1u64, false -> 0u64 };
+                        let dw: u64 = |gpu|::display_width_pixels(@ps1.board.gpu) as u64;
+                        let dh: u64 = |gpu|::display_height_pixels(@ps1.board.gpu) as u64;
+                        emu.prof_stats[0u64] = emu.frames;
+                        emu.prof_stats[1u64] = ps1.cpu.total_cycles;
+                        emu.prof_stats[2u64] = emu.prof_stats[2u64] +% ps1.tier1_ops_executed;
+                        emu.prof_stats[3u64] = emu.prof_stats[3u64] +% ps1.tier0_ops_executed;
+                        emu.prof_stats[4u64] = emu.prof_stats[4u64] +% ps1.tier1_blocks_executed;
+                        emu.prof_stats[5u64] = emu.prof_stats[5u64] +% ps1.tier1_ff_cycles;
+                        emu.prof_stats[6u64] = ps1.board.gpu.primitives_drawn;
+                        emu.prof_stats[7u64] = ps1.board.gpu.gp0_trace_len as u64;
+                        emu.prof_stats[8u64] = ps1.board.cdrom.sectors_read;
+                        emu.prof_stats[9u64] = ps1.board.cdrom.xa_sectors_played;
+                        emu.prof_stats[10u64] = ps1.board.cdrom.cdda_sectors_played;
+                        emu.prof_stats[11u64] = dw | (dh <<% 16u64) | (m24 <<% 32u64) | (vis <<% 33u64) | (is_pal <<% 34u64);
+                        emu.prof_stats[12u64] = ps1.cpu.pc as u64;
+                        emu.prof_stats[13u64] = ps1.board.mdec.blocks_decoded;
+                        emu.prof_stats[14u64] = emu.jit.table.total_dispatches;
+                        emu.prof_stats[15u64] = emu.jit.table.total_cycles_executed;
+                    },
+                    false -> {}
+                };
+                0u32
+            }
+        };
+        ret_budget
+    }
+
+    machine encode_jit_gp0(
+        enc: @mutable |gp0_br|::Ps1Gp0RingEncoder,
+        ring: @mutable |cs|::SiliconCmdRing,
+        trace: @[u32],
+        i: u64,
+        lim: u64,
+        pkeys: @[u32],
+        pgens: @[u32],
+        pfx: @[i32],
+        pfy: @[i32],
+        pgen: u32,
+        pon: bool8
+    )
+        requires lim <= trace.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition (i < lim) && (ring.word_count < 60000u64) {
+            false -> {},
+            true -> st_g(enc, ring, trace, i, lim, pkeys, pgens, pfx, pfy, pgen, pon)
+        }
+        machine st_g(
+            enc: @mutable |gp0_br|::Ps1Gp0RingEncoder,
+            ring: @mutable |cs|::SiliconCmdRing,
+            trace: @[u32],
+            i: u64,
+            lim: u64,
+            pkeys: @[u32],
+            pgens: @[u32],
+            pfx: @[i32],
+            pfy: @[i32],
+            pgen: u32,
+            pon: bool8
+        )
+            requires lim <= trace.length && i < lim
+            terminates by lim - i
+            reaches none
+        {
+            _ = |gp0_br|::feed_gp0_word_to_ring_pgxp(enc, ring, trace[i], pkeys, pgens, pfx, pfy, pgen, pon);
+            encode_jit_gp0(enc, ring, trace, i + 1u64, lim, pkeys, pgens, pfx, pfy, pgen, pon);
+        }
+    }
+}
+
+public machine wasm_jit_test_emit_superblock(
+    bufs: @mutable EmuBuffers,
+    entry_pc: u32
+) -> u32
+    reaches none
+{
+    |wjit|::emit_single_test_superblock(@bufs.ps1_ram.main_ram[..], entry_pc, @mutable bufs.wasm_jit)
+}
+
 public machine quick_save(
     emu: @mutable EmuSession,
     bufs: @mutable EmuBuffers
@@ -1195,6 +1650,7 @@ public machine quick_load(
                     |ps1_con|::flush_caches(@mutable con);
                     capture_regs(@mutable emu.regs, @con);
                     emu.frames = bufs.qs_regs.frames_executed;
+                    |wjit|::reset_wasm_jit(@mutable emu.jit);
                     |cs|::reset_cmd_ring(@mutable bufs.cmd_ring);
                     match !emu.l2_active {
                         true -> scanout_vram_to_crt(@con.board.gpu, con.board.memory.vram[..], screen_out),

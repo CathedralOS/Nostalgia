@@ -17,6 +17,7 @@ use io/gte.omg;
 use io/gte/state.omg as gte_state;
 
 public const PS1_TIER2_MAX_SLOTS: u64 = 64u64;
+public const PS1_TIER2_HOST_YIELD: u64 = 0x7FFF_FFFFu64;
 
 // Exact 1:1 ABI match with emitted `t2_runtime.omg` `MipsTier2State`.
 public data Ps1Tier2State [copy] {
@@ -72,6 +73,7 @@ public data Ps1Tier2InvokeRequest [copy] {
 public data Ps1Tier2StepResult [copy] {
     cycles_executed: u64;
     is_miss: bool8;
+    host_yielded: bool8;
 }
 
 public trait Ps1Tier2Dispatch<HostContext> {
@@ -606,7 +608,7 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
         && (table.slot_count > 0u64)
         && (safe_cycle_budget > 0u64);
     transition cpu_ok {
-        false -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true },
+        false -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true, host_yielded: false },
         true -> probe_o1(cpu, gte, code_pages, main_ram, scratchpad, mmio, table, host_context, safe_cycle_budget)
     }
 
@@ -625,7 +627,7 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
     {
         let idx: u64 = lookup_tier2_slot(@$table, cpu.pc);
         transition idx < PS1_TIER2_MAX_SLOTS {
-            false -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true },
+            false -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true, host_yielded: false },
             true -> run_slot(cpu, gte, code_pages, main_ram, scratchpad, mmio, table, host_context, safe_cycle_budget, idx)
         }
     }
@@ -669,7 +671,7 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
         machine reject_stale_pack(table: @mutable Ps1Tier2Table) -> Ps1Tier2StepResult reaches none {
             invalidate_all_tier2_slots(table);
             table.stale_rejections = table.stale_rejections +% 1u64;
-            Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true }
+            Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: true, host_yielded: false }
         }
     }
 
@@ -693,7 +695,7 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
         let cop2_ok: bool8 = (!s.uses_cop2) || cop2_usable;
         let min_req: u64 = s.prologue_max_cycles +% s.max_iter_cycles;
         transition cop2_ok && (min_req > 0u64) && (safe_cycle_budget >= min_req) {
-            false -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: false },
+            false -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: false, host_yielded: false },
             true -> do_invoke(cpu, gte, code_pages, main_ram, scratchpad, mmio, table, host_context, safe_cycle_budget, cop2_usable, slot_idx, s)
         }
     }
@@ -725,8 +727,27 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
             mmio: mmio
         };
         let rc: u64 = Dispatch::invoke_superblock(host_context, req, cpu, gte, main_ram, scratchpad, @mutable dirty_pages);
+        transition rc == PS1_TIER2_HOST_YIELD {
+            true -> Ps1Tier2StepResult { cycles_executed: 0u64, is_miss: false, host_yielded: true },
+            false -> finish_invoke(cpu, code_pages, table, safe_cycle_budget, slot_idx, before_cycles, @dirty_pages, rc)
+        }
+    }
+
+    machine finish_invoke(
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        code_pages: @mutable |code_gen|::CodePageTracker<512>,
+        table: @mutable Ps1Tier2Table,
+        safe_cycle_budget: u64,
+        slot_idx: u64,
+        before_cycles: u64,
+        dirty_pages: @[u64; 8],
+        rc: u64
+    ) -> Ps1Tier2StepResult
+        requires slot_idx < PS1_TIER2_MAX_SLOTS
+        reaches none
+    {
         cpu.gpr[0u64] = 0u32;
-        apply_dirty_pages_to_tracker(@dirty_pages, code_pages);
+        apply_dirty_pages_to_tracker(dirty_pages, code_pages);
         let ran: u64 = cpu.total_cycles -| before_cycles;
         table.total_dispatches = table.total_dispatches +% 1u64;
         table.total_cycles_executed = table.total_cycles_executed +% ran;
@@ -734,10 +755,6 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
             true -> { table.bail_count = table.bail_count +% 1u64; },
             false -> {}
         };
-        // Auto-prune chronically low-yield slots (either bailing or exiting out-of-pack
-        // after < 256 cycles even when ample horizon budget >= 512 cycles was available)
-        // after 8 consecutive low-yield calls so Tier 2 never ping-pongs against Tier 1's
-        // inline fast chain on short leaf blocks!
         let low_yield: bool8 = (ran < 256u64) && ((rc == |mips_t2|::TIER2_EXIT_BAIL) || (safe_cycle_budget >= 512u64));
         match low_yield {
             true -> {
@@ -750,6 +767,101 @@ public machine try_execute_ps1_tier2<HostContext, const Dispatch: Ps1Tier2Dispat
             },
             false -> { table.slots[slot_idx].zero_bail_streak = 0u8; }
         };
-        Ps1Tier2StepResult { cycles_executed: ran, is_miss: false }
+        Ps1Tier2StepResult { cycles_executed: ran, is_miss: false, host_yielded: false }
+    }
+}
+
+// Commit the output of an external WasmJIT superblock/pack invocation (`[u32; 40]` ctx +
+// `[u32; 16]` dirty-page bitmap) back into `MipsCoreState`, `CodePageTracker<512>`, and
+// `Ps1Tier2Table` stats/auto-pruning (`reaches none`, zero `Unsafe`).
+public machine commit_wasm_jit_result(
+    cpu: @mutable |mips_regs|::MipsCoreState,
+    code_pages: @mutable |code_gen|::CodePageTracker<512>,
+    table: @mutable Ps1Tier2Table,
+    slot_idx: u64,
+    ctx: @[u32; 40],
+    dirty_u32: @mutable [u32; 32],
+    safe_budget: u64
+) -> u64
+    reaches none
+{
+    copy_gprs(ctx, @mutable cpu.gpr, 1u64);
+    cpu.gpr[0u64] = 0u32;
+    cpu.pc = ctx[32u64];
+    cpu.next_pc = ctx[33u64];
+    cpu.hi = ctx[34u64];
+    cpu.lo = ctx[35u64];
+    let ran: u64 = ctx[36u64] as u64;
+    let is_bail: bool8 = ctx[38u64] != 0u32;
+    cpu.total_cycles = cpu.total_cycles +% ran;
+
+    mutable dp: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    pack_and_clear_dirty(dirty_u32, @mutable dp, 0u64);
+    apply_dirty_pages_to_tracker(@dp, code_pages);
+
+    table.total_dispatches = table.total_dispatches +% 1u64;
+    table.total_cycles_executed = table.total_cycles_executed +% ran;
+    match is_bail {
+        true -> { table.bail_count = table.bail_count +% 1u64; },
+        false -> {}
+    };
+    match slot_idx < PS1_TIER2_MAX_SLOTS {
+        true -> update_prune(table, slot_idx, ran, is_bail, safe_budget),
+        false -> {}
+    };
+    ran
+
+    machine copy_gprs(c: @[u32; 40], g: @mutable [u32; 32], i: u64)
+        requires i >= 1u64 && i <= 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        transition i < 32u64 { false -> {}, true -> c1(c, g, i) }
+    }
+    machine c1(c: @[u32; 40], g: @mutable [u32; 32], i: u64)
+        requires i >= 1u64 && i < 32u64
+        terminates by 32u64 - i
+        reaches none
+    {
+        g[i] = c[i];
+        copy_gprs(c, g, i + 1u64);
+    }
+
+    machine pack_and_clear_dirty(d32: @mutable [u32; 32], d64: @mutable [u64; 8], w: u64)
+        requires w <= 8u64
+        terminates by 8u64 - w
+        reaches none
+    {
+        transition w < 8u64 { false -> {}, true -> p1(d32, d64, w) }
+    }
+    machine p1(d32: @mutable [u32; 32], d64: @mutable [u64; 8], w: u64)
+        requires w < 8u64
+        terminates by 8u64 - w
+        reaches none
+    {
+        let lo: u64 = d32[w * 2u64] as u64;
+        let hi: u64 = d32[(w * 2u64) + 1u64] as u64;
+        d64[w] = lo | (hi <<% 32u64);
+        d32[w * 2u64] = 0u32;
+        d32[(w * 2u64) + 1u64] = 0u32;
+        pack_and_clear_dirty(d32, d64, w + 1u64);
+    }
+
+    machine update_prune(t: @mutable Ps1Tier2Table, idx: u64, ran: u64, is_bail: bool8, safe_budget: u64)
+        requires idx < PS1_TIER2_MAX_SLOTS
+        reaches none
+    {
+        let low_yield: bool8 = (ran < 128u64) && (is_bail || (safe_budget >= 512u64));
+        match low_yield {
+            true -> {
+                let ns: u8 = t.slots[idx].zero_bail_streak +% 1u8;
+                t.slots[idx].zero_bail_streak = ns;
+                match ns >= 8u8 {
+                    true -> { t.slots[idx].valid = false; },
+                    false -> {}
+                };
+            },
+            false -> { t.slots[idx].zero_bail_streak = 0u8; }
+        };
     }
 }

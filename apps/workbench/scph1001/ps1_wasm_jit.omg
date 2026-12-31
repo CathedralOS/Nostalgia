@@ -1,0 +1,331 @@
+// Freestanding Pure-Omega Zero-`Unsafe` Live MIPS -> WebAssembly JIT Pack Manager
+// (`reaches none`, zero `Unsafe`, zero host pointers).
+//
+// Bridges `Silicon/processors/mips/wasm_jit_emitter.omg` + `consoles/ps1/core/tier2_host.omg`
+// into `apps/workbench/scph1001`:
+//   - Profiles hot guest Main-RAM PCs via `MipsHotProfiler`
+//   - Compiles up to 32 hot MIPS blocks & inner self-loops into ONE fused `.wasm` module
+//     sharing the host's linear `WebAssembly.Memory` (zero copies!)
+//   - Yields cleanly via `Ps1Tier2Dispatch` (`PS1_TIER2_HOST_YIELD`) so the ~20-line
+//     browser trampoline runs `jitExec(ctxPtr, ramPtr, dirtyPtr, budget)` and resumes.
+
+use {silicon_mips}/registers.omg as mips_regs;
+use {silicon_mips}/tier2_emitter.omg as mips_t2;
+use {silicon_mips}/wasm_jit_emitter.omg as wasm_jit;
+use {nostalgia_console_ps1}/console.omg as ps1_con;
+use {nostalgia_ps1_core}/io/gte.omg;
+use {nostalgia_ps1_core}/tier2_host.omg as ps1_t2;
+
+public data WasmJitBuffers {
+    wasm_bytes: [u8; 24576];
+    ctx: [u32; 40];
+    // [0..15]: SMC dirty pages written by WasmJIT (cleared on commit)
+    // [16..31]: compiled_pages 512-bit SMC guard mask read by WasmJIT at `dirty_ptr + 64`
+    dirty: [u32; 32];
+}
+
+public data WasmJitState {
+    enabled: bool8;
+    pack_ready: bool8;
+    pack_gen: u32;
+    pack_byte_len: u32;
+    pack_blocks: u32;
+    pack_self_loops: u32;
+    yield_active: bool8;
+    yield_budget: u32;
+    yield_slot: u64;
+    yield_count: u32;
+    frame_target: u64;
+    frame_lid_open: bool8;
+    frame_render: bool8;
+    frame_trace_hd: bool8;
+    warmup_frames: u32;
+    table: |ps1_t2|::Ps1Tier2Table;
+    profiler: |mips_t2|::MipsHotProfiler;
+}
+
+public machine create_wasm_jit_state() -> WasmJitState reaches none {
+    WasmJitState {
+        enabled: false,
+        pack_ready: false,
+        pack_gen: 0u32,
+        pack_byte_len: 0u32,
+        pack_blocks: 0u32,
+        pack_self_loops: 0u32,
+        yield_active: false,
+        yield_budget: 0u32,
+        yield_slot: 0u64,
+        yield_count: 0u32,
+        frame_target: 0u64,
+        frame_lid_open: false,
+        frame_render: false,
+        frame_trace_hd: false,
+        warmup_frames: 0u32,
+        table: |ps1_t2|::create_ps1_tier2_table(),
+        profiler: |mips_t2|::create_hot_profiler()
+    }
+}
+
+public machine reset_wasm_jit(jit: @mutable WasmJitState) reaches none {
+    jit.pack_ready = false;
+    jit.pack_byte_len = 0u32;
+    jit.pack_blocks = 0u32;
+    jit.pack_self_loops = 0u32;
+    jit.yield_active = false;
+    jit.yield_budget = 0u32;
+    jit.yield_slot = 0u64;
+    jit.yield_count = 0u32;
+    jit.warmup_frames = 0u32;
+    jit.table = |ps1_t2|::create_ps1_tier2_table();
+    jit.profiler = |mips_t2|::create_hot_profiler();
+}
+
+public data WasmJitYieldCtx {
+    yields_left: u32;
+    yielded: bool8;
+    yield_budget: u32;
+    yield_slot: u64;
+    ctx: [u32; 40];
+}
+
+public machine create_yield_ctx(yields_left: u32) -> WasmJitYieldCtx reaches none {
+    WasmJitYieldCtx {
+        yields_left: yields_left,
+        yielded: false,
+        yield_budget: 0u32,
+        yield_slot: 0u64,
+        ..
+    }
+}
+
+public WasmJitYieldDispatch satisfies |ps1_t2|::Ps1Tier2Dispatch<WasmJitYieldCtx> {
+    machine invoke_superblock(
+        host_context: @mutable WasmJitYieldCtx,
+        request: |ps1_t2|::Ps1Tier2InvokeRequest,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        gte: @mutable |gte|::GteState,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        dirty_pages: @mutable [u64; 8]
+    ) -> u64
+        reaches none
+    {
+        let _g: u64 = gte.commands_executed;
+        let _d: u64 = dirty_pages[0u64];
+        transition host_context.yields_left == 0u32 {
+            true -> |mips_t2|::TIER2_EXIT_BAIL,
+            false -> do_yield(host_context, request, cpu)
+        }
+
+        machine do_yield(
+            hc: @mutable WasmJitYieldCtx,
+            req: |ps1_t2|::Ps1Tier2InvokeRequest,
+            cpu: @|mips_regs|::MipsCoreState
+        ) -> u64
+            reaches none
+        {
+            pack_gprs(@cpu.gpr, @mutable hc.ctx, 0u64);
+            hc.ctx[32u64] = cpu.pc;
+            hc.ctx[33u64] = cpu.next_pc;
+            hc.ctx[34u64] = cpu.hi;
+            hc.ctx[35u64] = cpu.lo;
+            hc.ctx[36u64] = 0u32;
+            hc.ctx[37u64] = 0u32;
+            hc.ctx[38u64] = 0u32;
+            hc.ctx[39u64] = 0u32;
+            let b_clamped: u64 = match req.cycle_budget <= 0x7FFF_FFFFu64 { true -> req.cycle_budget, false -> 0x7FFF_FFFFu64 };
+            hc.yield_budget = (b_clamped & 0x7FFF_FFFFu64) as u32;
+            hc.yield_slot = req.slot_id;
+            hc.yielded = true;
+            hc.yields_left = hc.yields_left -| 1u32;
+            |ps1_t2|::PS1_TIER2_HOST_YIELD
+        }
+
+        machine pack_gprs(g: @[u32; 32], c: @mutable [u32; 40], i: u64)
+            requires i <= 32u64
+            terminates by 32u64 - i
+            reaches none
+        {
+            transition i < 32u64 { false -> {}, true -> p1(g, c, i) }
+        }
+        machine p1(g: @[u32; 32], c: @mutable [u32; 40], i: u64)
+            requires i < 32u64
+            terminates by 32u64 - i
+            reaches none
+        {
+            c[i] = g[i];
+            pack_gprs(g, c, i + 1u64);
+        }
+    }
+}
+
+public machine copy_ctx40(src: @[u32; 40], dst: @mutable [u32; 40], i: u64)
+    requires i <= 40u64
+    terminates by 40u64 - i
+    reaches none
+{
+    transition i < 40u64 { false -> {}, true -> c1(src, dst, i) }
+
+    machine c1(s: @[u32; 40], d: @mutable [u32; 40], i: u64)
+        requires i < 40u64
+        terminates by 40u64 - i
+        reaches none
+    {
+        d[i] = s[i];
+        copy_ctx40(s, d, i + 1u64);
+    }
+}
+
+// Compile the hottest profiled MIPS PCs into ONE fused `.wasm` pack and register all
+// slots in `jit.table` with pack-wide SMC page-generation tracking.
+public machine compile_hot_wasm_pack<'mem>(
+    jit: @mutable WasmJitState,
+    jbufs: @mutable WasmJitBuffers,
+    ps1: @mutable |ps1_con|::Ps1Console<'mem>
+) -> bool8
+    reaches none
+{
+    mutable top_pcs: [u32; 32];
+    let n_hot: u64 = |mips_t2|::top_hot_pcs(@jit.profiler, @mutable top_pcs[..], 32u64);
+    transition n_hot == 0u64 {
+        true -> false,
+        false -> emit_and_install(jit, jbufs, ps1, @top_pcs[..], n_hot)
+    }
+
+    machine emit_and_install(
+        jit: @mutable WasmJitState,
+        jbufs: @mutable WasmJitBuffers,
+        ps1: @mutable |ps1_con|::Ps1Console<'mem>,
+        pcs: @[u32],
+        n_hot: u64
+    ) -> bool8
+        reaches none
+    {
+        let ram_ok: bool8 = ps1.board.memory.main_ram.length >= 524288u64;
+        transition !ram_ok {
+            true -> false,
+            false -> do_emit(jit, jbufs, ps1, pcs, n_hot)
+        }
+    }
+
+    machine do_emit(
+        jit: @mutable WasmJitState,
+        jbufs: @mutable WasmJitBuffers,
+        ps1: @mutable |ps1_con|::Ps1Console<'mem>,
+        pcs: @[u32],
+        n_hot: u64
+    ) -> bool8
+        requires ps1.board.memory.main_ram.length >= 524288u64
+        reaches none
+    {
+        mutable pack_pcs: [u32; 32];
+        mutable pack_min: [u32; 32];
+        mutable comp_pages: [u32; 16];
+        let res: |wasm_jit|::WasmJitPackResult = |wasm_jit|::emit_mips_wasm_pack(
+            ps1.board.memory.main_ram[..],
+            pcs,
+            n_hot,
+            @mutable jbufs.wasm_bytes[..],
+            @mutable pack_pcs,
+            @mutable pack_min,
+            @mutable comp_pages
+        );
+        transition !res.ok || (res.block_count == 0u32) {
+            true -> false,
+            false -> install_pack(jit, jbufs, ps1, @pack_pcs, @pack_min, @comp_pages, res)
+        }
+    }
+
+    machine install_pack(
+        jit: @mutable WasmJitState,
+        jbufs: @mutable WasmJitBuffers,
+        ps1: @mutable |ps1_con|::Ps1Console<'mem>,
+        pack_pcs: @[u32; 32],
+        pack_min: @[u32; 32],
+        comp_pages: @[u32; 16],
+        res: |wasm_jit|::WasmJitPackResult
+    ) -> bool8
+        reaches none
+    {
+        init_dirty_and_mask(@mutable jbufs.dirty, comp_pages, 0u64);
+        |ps1_con|::flush_caches(ps1);
+        jit.table = |ps1_t2|::create_ps1_tier2_table();
+        let nb: u64 = match (res.block_count as u64) <= 32u64 { true -> res.block_count as u64, false -> 32u64 };
+        reg_slots(ps1, @mutable jit.table, pack_pcs, pack_min, 0u64, nb);
+        jit.pack_ready = jit.table.slot_count > 0u64;
+        jit.pack_gen = jit.pack_gen +% 1u32;
+        jit.pack_byte_len = (res.byte_len & 0xFFFF_FFFFu64) as u32;
+        jit.pack_blocks = res.block_count;
+        jit.pack_self_loops = res.self_loop_count;
+        jit.warmup_frames = 0u32;
+        jit.profiler = |mips_t2|::create_hot_profiler();
+        jit.pack_ready
+    }
+
+    machine init_dirty_and_mask(dirty: @mutable [u32; 32], mask: @[u32; 16], i: u64)
+        requires i <= 16u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        transition i < 16u64 { false -> {}, true -> s1(dirty, mask, i) }
+    }
+    machine s1(dirty: @mutable [u32; 32], mask: @[u32; 16], i: u64)
+        requires i < 16u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        dirty[i] = 0u32;
+        dirty[16u64 + i] = mask[i];
+        init_dirty_and_mask(dirty, mask, i + 1u64);
+    }
+
+    machine reg_slots(
+        ps1: @mutable |ps1_con|::Ps1Console<'mem>,
+        table: @mutable |ps1_t2|::Ps1Tier2Table,
+        pcs: @[u32; 32],
+        mins: @[u32; 32],
+        i: u64,
+        nb: u64
+    )
+        requires nb <= 32u64 && i <= nb
+        terminates by nb - i
+        reaches none
+    {
+        transition i < nb { false -> {}, true -> r1(ps1, table, pcs, mins, i, nb) }
+    }
+    machine r1(
+        ps1: @mutable |ps1_con|::Ps1Console<'mem>,
+        table: @mutable |ps1_t2|::Ps1Tier2Table,
+        pcs: @[u32; 32],
+        mins: @[u32; 32],
+        i: u64,
+        nb: u64
+    )
+        requires nb <= 32u64 && i < nb
+        terminates by nb - i
+        reaches none
+    {
+        let pc: u32 = pcs[i];
+        let pg: u32 = (pc >>% 12u32) & 511u32;
+        // Require at least `128 + min_cyc` horizon budget before yielding to host WasmJIT
+        // so short end-of-horizon fragments stay inline in Tier 1 with zero boundary cost!
+        _ = |ps1_con|::register_tier2_slot(ps1, table, pc, pg, i, 128u64, mins[i] as u64, true, false);
+        reg_slots(ps1, table, pcs, mins, i + 1u64, nb);
+    }
+}
+
+// Emit a single superblock directly into `jbufs.wasm_bytes` for V8 differential micro-testing.
+public machine emit_single_test_superblock(
+    main_ram: @[u32],
+    entry_pc: u32,
+    jbufs: @mutable WasmJitBuffers
+) -> u32
+    requires main_ram.length >= 524288u64
+    reaches none
+{
+    let r: |wasm_jit|::WasmJitEmitResult = |wasm_jit|::emit_mips_wasm_superblock(main_ram, entry_pc, @mutable jbufs.wasm_bytes[..]);
+    transition r.ok {
+        true -> (r.byte_len & 0xFFFF_FFFFu64) as u32,
+        false -> 0u32
+    }
+}
