@@ -4,11 +4,43 @@ import hashlib
 import io
 import unittest
 
+import compare_replays
 import replays
 import split_series
 
 
 class ReplayTests(unittest.TestCase):
+    def test_series_comparison(self):
+        narrow = b"P6\n256 224\n255\n" + bytes(256 * 224 * 3)
+        wide = b"P6\n320 240\n255\n" + bytes(320 * 240 * 3)
+        first = narrow + wide + narrow
+        second = narrow + narrow + narrow
+        tape = bytearray(10)
+        replays.press(tape, 4, 1, replays.RIGHT, player=2)
+        replays.press(tape, 5, 1, replays.LEFT)
+        result = compare_replays.compare(2, bytes(10), io.BytesIO(first), tape, io.BytesIO(second))
+        self.assertEqual(result["first_input_difference"], {"p2": 4, "p1": 5})
+        self.assertEqual(result["different_pictures"], [4])
+        self.assertEqual(result["pictures_per_run"], 3)
+        self.assertEqual(result["series_sha256"], [hashlib.sha256(run).hexdigest() for run in (first, second)])
+        self.assertEqual(result["tape_sha256"][1], hashlib.sha256(tape).hexdigest())
+
+    def test_invalid_comparisons(self):
+        frame = b"P6\n256 224\n255\n" + bytes(256 * 224 * 3)
+        changed = frame[:-1] + b"\x01"
+        for interval, tape, other in (
+            (0, bytes(4), frame), (3, bytes(4), frame), (2, bytes(2), frame), (2, bytes(4), b""),
+            (2, bytes(4), frame + frame), (2, bytes(4), changed),
+            (2, bytes((0, 0, 8, 0)), frame[:-1]),
+        ):
+            with self.assertRaises(ValueError):
+                compare_replays.compare(interval, bytes(4), io.BytesIO(frame), tape, io.BytesIO(other))
+        with self.assertRaisesRegex(ValueError, "identical input"):
+            compare_replays.compare(1, bytes(4), io.BytesIO(frame * 2),
+                                    bytes((0, 0, 8, 0)), io.BytesIO(changed * 2))
+        with self.assertRaises(ValueError):
+            compare_replays.compare(1, bytes(3), io.BytesIO(frame), bytes(3), io.BytesIO(frame))
+
     def test_series_dimensions_and_partial_writes(self):
         narrow = b"P6\n256 224\n255\n" + bytes(256 * 224 * 3)
         wide = b"P6\n320 240\n255\n" + b"P6\n" * (320 * 240)
@@ -33,7 +65,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_gameplay_branches(self):
         tapes = dict(replays.gameplay())
-        self.assertEqual(len(tapes), 71)
+        self.assertEqual(len(tapes), 75)
         for title, fields, first, duration in (
             ("phantom", 5400, 4701, 700),
             ("frankenstein", 5400, 4701, 700),
@@ -68,9 +100,18 @@ class ReplayTests(unittest.TestCase):
                 control[span] = bytes([after]) * duration
             self.assertEqual(control, tapes[f"{second}-{fields}"])
 
+    def test_followup_prefixes(self):
+        originals = dict(replays.comparisons())
+        tapes = dict(replays.followups())
+        for title, length, prefix in (("move", 3600, "move-1800"), ("late", 7200, "right-6060")):
+            for side in ("left", "right"):
+                self.assertTrue(tapes[f"{title}-{side}-{length}"].startswith(originals[prefix]))
+
     def test_direction_holds(self):
         tapes = dict(replays.gameplay())
         for title, length, holds in (
+            ("move", 3600, [(2701, 200), (3270, 280)]),
+            ("late", 7200, [(6451, 210), (6810, 110), (7020, 134)]),
             ("mota", 6600, [(4661, 115), (4920, 98), (5380, 120), (5970, 156), (6260, 160)]),
             ("streets", 3600, [(2101, 130), (2400, 140), (2900, 180)]),
             ("streets", 4500, [(2701, 130), (3000, 140), (3500, 180), (3980, 170)]),

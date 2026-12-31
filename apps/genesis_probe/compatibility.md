@@ -3508,6 +3508,61 @@ differ in the Virtual Console image. The Steam version also has
 a different sum, but its own code branches from `$232` to `$254`.
 The probe leaves all three images unchanged.
 
+## Direction changes before and after transitions
+
+Use export NTSC, 288,000,000 instructions and the [recording comparison](README.md#compare-two-recordings).
+The two new pairs come from `replays.py --gameplay`. They reuse the
+original inputs up to the indicated field, then add button presses
+and vary only P1's horizontal direction.
+
+| Pair | Series interval | Shared inputs | First direction change |
+| --- | ---: | --- | ---: |
+| `move-{left,right}-3600` | 300 | Starts with `move-1800` | 2701 |
+| `{left,right}-6060` (default) | 300 | Starts with `right-4200` | 5941 |
+| `late-{left,right}-7200` | 150 | Starts with `right-6060` | 6451 |
+
+All five images below matched within each 3600-field pair through
+2700 and differed at 3000, 3300 and 3600. The later comparisons
+show why it matters when the player gets control.
+
+* **B.O.B. Rev A** went back to the wall or fell into a pit at 3600.
+  Both 6060 runs were respawning with two lives. At 6600 the new
+  Left run stayed at the wall and Right scrolled into the corridor.
+  Right was airborne at 6900. The beta still responded on both
+  samples at 6000 and 6060.
+* **Barney's Hide & Seek Game** found a child on Left or watered a
+  flower on Right at 3600. The 7200 pair had already rescued one
+  child. The balloon ride still matched at 6600. At 7200 Left was
+  back near a tree and Right had found a second child above the log.
+* **Captain America and the Avengers**, beta and retail, reached
+  opposite sides of the street and scored zero on Left or 200 on
+  Right at 3600. Both images also responded at 6060 and 6600.
+  The beta had switched characters by 6000. P2 remains untested.
+* **ClayFighter** showed 2,100 points on Left and 1,400 on Right
+  at 3000. By 3300 Bad Mr. Frosty was standing on Left and down
+  on Right. Both later pairs missed combat. The 6060 recordings
+  ended on black after Continue, and the 7200 recordings returned
+  to the menu.
+
+The default 6060 pair also returned to startup in Alien Storm and
+changed only the character selection arrow at 6000 in Mighty Max.
+Use the [dedicated replays](#from-menus-to-controlled-play) for both.
+Across 18 pairs the comparison checked 936 pictures. No pictures
+differed before the input change and no Z80 transfer was unmapped.
+
+The Right WAV runs at 7200 for B.O.B. Rev A and Barney, 6060 for
+both Avengers images and 3600 for ClayFighter had FM and DAC activity
+and both channels varied in the last second. A sixth run, ClayFighter
+at 6060, ended in silence. All six matched the picture counters and
+had no samples at the signed limits.
+
+After retaining the upper three bits per channel, the final Right
+pictures for B.O.B. Rev A at 7200 and both Avengers at 6060 matched
+Genesis Plus GX. Barney also found the second child in the reference,
+but the butterfly differed. ClayFighter showed the same score at
+3000 with different animation timing. Later stages, timing and sound
+fidelity need further testing.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

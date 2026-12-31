@@ -71,6 +71,26 @@ def anchors():
         yield name + "-6000", tape
 
 
+def followups():
+    """Change direction later when the first comparison ends during a transition."""
+    originals = dict(comparisons())
+    move = originals["move-1800"] + bytearray(2 * (3600 - 1800))
+    for field in range(1830, 3580, 70):
+        press(move, field, 6, BUTTON_B)
+    press(move, 2020, 130, RIGHT)
+    press(move, 2360, 18, BUTTON_C)
+    press(move, 3080, 16, BUTTON_C)
+    yield from directions("move", move, (2701, 200), (3270, 280))
+
+    late = originals["right-6060"] + bytearray(2 * (7200 - 6060))
+    press(late, 6150, 135, RIGHT)
+    press(late, 6350, 20, BUTTON_C)
+    press(late, 6420, 25, BUTTON_B)
+    press(late, 6770, 22, BUTTON_C)
+    press(late, 6970, 20, BUTTON_B)
+    yield from directions("late", late, (6451, 210), (6810, 110), (7020, 134))
+
+
 def exhibitions():
     """Compare one pitch on NTSC and a friendly match on PAL."""
     batter = intro(3480)
@@ -396,6 +416,7 @@ def streets():
 
 def gameplay():
     """Paired routes from compatibility.md."""
+    yield from followups()
     yield from exhibitions()
     yield from tournament()
     yield from delayed_audio()
