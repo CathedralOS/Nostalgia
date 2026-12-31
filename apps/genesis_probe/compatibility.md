@@ -5260,6 +5260,57 @@ the 16 other inputs separate. The comparison
 includes menu responses and the experimental X-Men 2 configuration.
 It does not establish a playable game count.
 
+## Timing the first controls
+
+The 3600-field `resume` pair sometimes pauses play, sends directions
+during a cutscene or misses the first chance to move before a loss.
+For example, both Addams Family releases show PAUSE outside the
+residence. The `porch` pair omits Start at 1200 and both respond.
+Cliffhanger starts its fight with three late Start presses but pauses
+on the fourth. Boogerman can change its title selection and then run
+a demo. The `trash` pair selects the left bin and reaches Level 1.
+
+Generate [gameplay recordings](README.md) and run export NTSC with
+blank saves and P2 released. Use the interval below for both
+`--pairs` and `--review`. The pair name and length specify the
+files, for example `porch-left-3000.pad` and `porch-right-3000.pad`.
+P1 gives the first field where the buttons differ.
+
+| Pair | Fields | Interval | P1 | What changed during play |
+| --- | ---: | ---: | ---: | --- |
+| porch | 3000 | 30 | 1820 | Addams Family beta and retail move back toward the residence or out past the ghosts. Chiki Chiki Boys reaches different platforms. Marvel Land jumps toward the castle or past the hills. Wardner moves to opposite sides of the forest clearing. ESWAT Rev A reaches the raised platform on Right. Universal Soldier scrolls to different parts of the pit. |
+| spikes | 4950 | 30 | 4431 | Aero the Acro-Bat lands on different sides of the ladder. |
+| oasis | 5100 | 50 | 3650 | Beyond Oasis and the November 1 beta leave the beach. The player turns by the market stalls and approaches different sides of the building. |
+| thaw | 4200 | 60 | 2950 | The April 26 Batman & Robin beta fights near different groups of enemies. Battletoads–Double Dragon moves across the ship and engages the first opponent. |
+| cliff | 4500 | 50 | 2710 | In Cliffhanger the first opponent falls. Right reaches the next fight while Left stays near the edge. |
+| yard-late | 5400 | 60 | 4080 | Aaahh!!! Real Monsters takes different paths along the slope after the lesson screen. |
+| lagoon | 5100 | 60 | 3400 | Ariel the Little Mermaid and the Sega Channel image swim away from the reef or down beside it. |
+| gallop | 3390 | 30 | 1400 | In Back to the Future III the horse jumps with B. The idle branch reaches the failure screen while the jumping branch is still riding at 3390. Neither shows a successful rescue. |
+| rose | 9200 | 100 | 6980 | Belle's Quest returns to the house or enters town. In Roar of the Beast the player moves and fights after the retry prompt. Right scores 1250. |
+| sortie | 2400 | 30 | 1140 | Elemental Master survives longer on Right. In Sagaia, both Sol-Deace releases and the July 22 Viewpoint beta the ship moves and scores diverge. In Lethal Enforcers II the sight moves across the bank and Right scores two. |
+| mech | 2100 | 30 | 615 | In Final Zone the first visible difference comes at 1590. The mechs take different routes around a building as tanks approach. |
+| trash | 4400 | 40 | 2900 | In Boogerman the character goes in opposite directions after respawning. Right reaches 200 points and loses another life. |
+| sofa | 5800 | 50 | 4030 | In Beavis and Butt-Head both characters get up. Right reaches the bedroom while Left stays by the couch. |
+| flippers | 3600 | 30 | 1380 | In Dragon's Revenge the ball travels through different parts of the table and the scores separate. |
+| jetty | 10500 | 75 | 8600 | In Traysia, A accepts the save slot. Left walks past the Play House while Right leaves town and reaches the river. |
+
+For `gallop` use **jump** and **idle** instead of left and right.
+Only jump pulses B. For `flippers` use **hit** and **idle**. Both
+launch with B and only hit operates A and C. The Lethal Enforcers II
+test uses the controller sight. Light gun operation is still open.
+
+All 30 images had differing pictures at the last checkpoint, with
+varying stereo output and zero unmapped Z80 transfers on all 60
+branches. Some end on a loss or continue screen. The movement,
+combat and scoring observations rely on earlier checkpoints too.
+Later levels, saves and sound fidelity remain unverified.
+
+All 30 had distinct payloads. The [previous totals](#leaving-the-opening-areas)
+now stand at 1460 paths with a difference (1422 payloads), 221 matches
+(215 payloads) and six stops. These counts still include menu responses
+and the experimental X-Men 2 configuration. Keep the other 16 inputs
+separate from the 1687 software candidates.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
