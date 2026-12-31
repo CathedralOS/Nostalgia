@@ -1284,6 +1284,9 @@ The other 1,700 reports matched exactly.
 
 ### Micro Machines race replays
 
+For current PAL timings see [PAL races after the J-Cart changes](#pal-races-after-the-j-cart-changes).
+The original PAL inputs below can now pause the race.
+
 Use an export board with a 288,000,000 instruction limit and P2
 released. On P1 press Start for six fields every 90 from 300 through
 1020. At 1800 the two games showed name entry and driver selection.
@@ -5310,6 +5313,88 @@ now stand at 1460 paths with a difference (1422 payloads), 221 matches
 (215 payloads) and six stops. These counts still include menu responses
 and the experimental X-Men 2 configuration. Keep the other 16 inputs
 separate from the 1687 software candidates.
+
+## Checking audio during play
+
+The [paired probe](README.md) recorded the first and last fields
+with varying mixed output for 278 more paths. Repeat the original
+`move` pair for 3600 fields at 300-field intervals (210 paths) or
+the 4200-field left/right pair at 600-field intervals (68 paths).
+Retain each image's original region.
+
+* All 278 pairs still produced at least one differing picture.
+  Across versions, both captured streams matched their earlier
+  hashes for 249 paths. Both streams changed for 29 paths.
+  Turbo Tournament 96 on PAL reached name entry instead of racing.
+  Other changes include sky colors in the Nigel Mansell releases
+  and a different timing of dialogue in Comix Zone. Exact visual
+  fidelity remains open.
+* For 259 paths both branches had varying output at or after the
+  first input difference. For 16 the last variation was earlier.
+  Baby's Day Out (Proto 1), the April 6 Adventures of Batman & Robin
+  beta and the June 30 Barbie Super Model beta had none in either
+  branch. Silence during a short recording needs a follow-up.
+
+The short `resume` control shows why timing matters. On both branches
+the last variation was at 3600 for Sonic, Ristar and Shinobi III, but
+at 1200 for Gunstar Heroes, which paused. The longer Gunstar replay
+went through 7800 with varying output at the last field.
+
+### PAL races after the J-Cart changes
+
+On PAL, replaying `move` through 3600 with 300-field checkpoints
+changed the name in Turbo Tournament 96. The older recording
+had reached a race. Repeating the [earlier PAL sequence](#micro-machines-race-replays)
+with Start at 2700 paused Turbo Tournament 96 and Micro Machines 2.
+
+Use `--pal` with `--pairs 75`. Compare `heat-idle-5400.pad` and
+`heat-right-5400.pad` for those two games. Use `tank-idle-5400.pad`
+and `tank-right-5400.pad` for Military. End Start presses at 2430 for
+`heat` and 2160 for `tank`. Keep both B sequences through 2880.
+At 3150 release the pad or hold B and periodically steer right.
+The first differing sample was at 3225 on all three.
+
+| Game | Different samples | Last difference | Observation |
+| --- | ---: | ---: | --- |
+| Turbo Tournament 96 | 30 | 5400 | The car enters the water and returns to the grass. The idle car stays at the grid. |
+| Micro Machines 2 | 17 | 4425 | The cars take different paths across the rug. Both screens go black at 4500, then show a failed qualification at 4575. |
+| Military | 25 | 5025 | The moving tank passes the bridge and reaches the hay bales. Both runs reach the standings. |
+
+These runs exercise P1 only. They do not resolve the change in
+timing since the earlier capture or verify the extra ports.
+
+### College Football's National Championship kickoffs
+
+In the first seven betas the 4200-field pair changed options.
+Both branches last produced varying audio at 3374, before the
+input change at 3951. To [assign P1](#assigning-a-player-in-college-football)
+in all 20 builds, select the home side when the players emerge from
+the tunnel. Check that the yellow ring moves to the right.
+Automatic play can reach the field with both players unassigned.
+
+Use export NTSC with `--pairs 50`, for example
+`bowl-early-left-5100.pad` and `bowl-early-right-5100.pad`. The
+setup is identical within each pair. Change direction at 3050.
+
+| Builds | Pair | First different field sampled | On-field evidence |
+| --- | --- | ---: | --- |
+| April 13–May 11 (7) | `bowl-early` | 3500 | Different return paths, including fumble recoveries on Left in some builds. |
+| May 17–June 7 (7) | `bowl-middle` | 3100 | Returns toward opposite sides, then different passing or rushing plays. |
+| June 8–20 (5) | `bowl-late` | 3100 | The June 14 beta reaches a touchback on Left and an extra point on Right. |
+| Retail (1) | `bowl-late` | 3200 | The play after the return ends at play selection on Left and an official on Right. |
+
+Every football pair still differed at 5100. The last Left sample in
+the June 18 and 20 builds was solid during a transition. Check the
+previous plays too. All 46 branches across the 23 football and racing
+images had varying output at the last field and zero unmapped Z80
+transfers. Full games, saves and sound fidelity remain unverified.
+
+The [picture comparison totals](#leaving-the-opening-areas) remain
+1460 different, 221 matching and six stopped across 1687 candidates.
+Using the play recordings above in preference to the earlier runs,
+1189 paths have varying output on both branches, 22 have none, 470
+completed without audio measurements and six stopped. These counts
+describe the selected recordings.
 
 ## Remaining groups
 
