@@ -1,6 +1,6 @@
 # PlayStation 1 Clean-Room BIOS (`NostalgiaBIOS 3.0`)
 
-`consoles/ps1/bios/openbios.bin` is **NostalgiaBIOS 3.0** — a 100% legal, clean-room, reproducibly built PlayStation 1 BIOS forked from MIT-licensed [PCSX-Redux OpenBIOS](https://github.com/pcsx-redux/nugget/tree/main/openbios) with Nostalgia's universal region-adaptive boot, KROM font layout, and trademark-free System Shell.
+`consoles/ps1/bios/openbios.bin` is **NostalgiaBIOS 3.0**, a clean-room PlayStation 1 BIOS based on MIT-licensed [PCSX-Redux OpenBIOS](https://github.com/pcsx-redux/nugget/tree/7d5ee48/openbios) with Nostalgia's region-adaptive boot, KROM font layout and System Shell.
 
 ## Key Features
 1. **Universal Region-Adaptive Auto-Switching (`SCEA` / `SCEE` / `SCEI`)**:
@@ -18,14 +18,14 @@
 4. **Low-RAM Kernel ABI Pinning**:
    - `exceptionHandler` pinned at `0x0000_0C80`, null-pointer zero bands (`0x6EC..0xC80`, `0x140C`), exception stack covering `0x79F8..0x7C00`, kernel heap at `0xA000_E000` (`ExCB`/`PCB`/`TCB`/`EvCB`/`FCB`), and `getConfiguration` instruction layout.
 
-## Reproducible Build
+## Firmware image
 
-```bash
-chmod +x consoles/ps1/bios/nostalgiabios/build_nostalgiabios.sh
-./consoles/ps1/bios/nostalgiabios/build_nostalgiabios.sh
-```
+The repository ships the [BIOS image](openbios.bin) and the
+[System Shell sources](nostalgiabios/nostalgia_shell/). The shell Makefile
+builds only the shell. The full BIOS generator has been removed.
 
-Supports either `mipsel-none-elf-gcc` or macOS Homebrew `llvm` + `mipsel-linux-gnu-binutils`.
+The image uses OpenBIOS revision `7d5ee48`. Its SHA-256 is
+`e008ad7be2662f51ece486deea9ca32c0d842ab1cc0f0e693803498ed79a4051`.
 
 ## Licensing & Provenance
 - **OpenBIOS Kernel Base**: MIT License — see [LICENSE-OpenBIOS.txt](LICENSE-OpenBIOS.txt).
