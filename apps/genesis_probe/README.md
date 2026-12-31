@@ -293,6 +293,34 @@ reserves the files before opening each cartridge. A failed pair may leave
 empty or partial output. Later images still run and the batch returns 11
 if any pair failed. A new invocation requires a fresh directory.
 
+### Review a batch
+
+Use the same interval and tapes, the numbered directory and the expected
+number of cartridges. For the two-image example above, run
+
+~~~sh
+build/replays/omega-program --review 300 build/genesis/pair-inputs/move-left-3600.pad build/genesis/pair-inputs/move-right-3600.pad build/genesis/pairs 2 > build/genesis/review.csv
+~~~
+
+The [reviewer](replays/review.omg) checks pairs 1 through the supplied
+count. Match the `number` column to the probe's image log. Missing,
+truncated or malformed pairs and changes before input diverges produce
+an `invalid` row and a nonzero exit after all rows have been written.
+Check the log for failed writes and CPU stops as well.
+
+* `p1` and `p2` are the first fields with different inputs for each pad.
+  `differences` counts unequal pictures between branches. The first
+  and last such fields are in `first_difference` and `last_difference`.
+* For each branch, `last_motion` is the last field whose sampled picture
+  differs from the preceding one. The first picture has no predecessor.
+  Field zero means no change was observed.
+* `solid_count` counts single-color pictures, including nonblack frames.
+  `final_solid` is 1 if the last picture has only one color.
+
+These columns help select captures for inspection. A moving menu or a
+fade can change every picture. Verify movement in play and listen to
+the sound before assigning a compatibility rating.
+
 ### Compare two recordings
 
 Use the [replay tool](replays/main.omg) with the capture interval
