@@ -5088,6 +5088,53 @@ paths with a picture difference (1359 payloads), 287 matches
 (278 payloads) and six stops. These totals include menu changes
 and the experimental X-Men 2 setting.
 
+### Continuing all four anchors
+
+Use the [gameplay generator](README.md#generate-the-regression-tapes)
+and export NTSC revision zero. Run each pair with `--pairs` and
+`--review` at the listed interval. Replace SIDE with `left` and
+`right`. Both recordings extend the corresponding [6000-field
+tape](README.md#longer-gameplay-checks). The original picture at
+6000 matched in every case. Each pair differed at every checkpoint
+from the first difference through the end. PCM counts give the
+number of fields with changing samples on each branch.
+
+| Game | Tape | Interval | First different picture | PCM fields | Control check |
+| --- | --- | ---: | ---: | ---: | --- |
+| Sonic The Hedgehog | `sonic-loop-SIDE-7200` | 40 | 6040 | 6751 | Left ran back from the loop and reached 33 rings. Right stayed at 28. |
+| Ristar | `ristar-ledge-SIDE-7200` | 40 | 6040 | 6594 | Left moved back across the flowers. Right stayed near the ledge. |
+| Shinobi III | `shinobi-woods-SIDE-7200` | 40 | 6040 | 6912 | Both started at 3700 points in the forest. Left finished at 3900 and Right at 4300. |
+| Gunstar Heroes | `gunstar-return-SIDE-7800` | 50 | 6450 | 7072 | Both continued after defeat. Right reached the enemies first. Movement and firing continued through another direction change. |
+
+For Gunstar Heroes both sides press Start at 6100 for six fields.
+They first differ at 6401. All other pairs first differ at 6001.
+All eight runs still had varying audio in the last field. The four
+pairs had FM, DAC and PSG activity and zero unmapped Z80 transfers.
+This checks ongoing activity and control. It leaves sound fidelity
+and later stages open.
+
+The general Gunstar Heroes recording paused. Seven more previously
+matching paths had [gameplay recordings](README.md#generate-the-regression-tapes)
+that reached different outcomes. Repeating them on the same probe
+gave the following first differences.
+
+| Recording | Interval | First different picture | Observation |
+| --- | ---: | ---: | --- |
+| `ninjas` 5400 | 150 | 4200 | 3 Ninjas Kick Back returned to the title on Left and offered Continue on Right. |
+| `phantom` 5400 | 300 | 4800 | Phantom 2040 crossed the rooftop guard on Left. |
+| `frankenstein` 5400 | 300 | 4800 | Only Left descended the stairs. |
+| `blockbuster` 6300 | 90 | 5310 | The camera followed opposite ends of the court. |
+| `jam-te` 9000 | 180 | 7740 | Phoenix scored three on Right. |
+| `pool` 7200 | 150 | 5550 | The cue angles and subsequent ball positions differed on Up and Down. |
+| `foreman-williams` 6200 | 200 | 5400 | The fighters changed sides while the clock ran down to 2:46. |
+
+Add these seven pairs and Gunstar Heroes to the [town and combat
+results](#town-movement-and-street-combat). The other three anchors
+already had differences. The new totals are 1402 paths with a
+difference (1367 payloads), 279 matches (270 payloads) and six stops.
+These remain picture comparisons, including menu changes and the
+experimental X-Men 2 configuration.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
