@@ -17,6 +17,8 @@ use a sibling Silicon checkout with the following support.
 * `memory/two_wire_eeprom.omg` and [`memory/spi_eeprom.omg`](https://github.com/CathedralOS/Silicon/pull/152)
 * [`processors/ssp1601`](https://github.com/CathedralOS/Silicon/pull/167)
 * `processors/z80` and MC68000 ABCD, SBCD, RESET, STOP and `step_with_tas`
+* MC68000 [CHK.W and vector 6](https://github.com/CathedralOS/Silicon/pull/168)
+  for [seaQuest DSV](../../apps/genesis_probe/compatibility.md#seaquest-dsv-and-chkw)
 * MC68000 [line A and F](https://github.com/CathedralOS/Silicon/pull/155),
   [zero divide](https://github.com/CathedralOS/Silicon/pull/162) and
   [illegal instruction](https://github.com/CathedralOS/Silicon/pull/164) exceptions

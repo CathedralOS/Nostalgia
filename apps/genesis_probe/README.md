@@ -247,8 +247,10 @@ Use `--gameplay` for the [five menu follow-ups](compatibility.md#menu-follow-up)
 [Virtua Racing](compatibility.md#virtua-racing),
 [delayed audio checks](compatibility.md#delayed-audio),
 [pause and character selection](compatibility.md#pause-and-character-selection)
-and the [Phantasy Star II adventures](compatibility.md#phantasy-star-ii-adventures)
-in place of the default ten recordings. Use `--pal` for Sensible Soccer
+[Phantasy Star II adventures](compatibility.md#phantasy-star-ii-adventures),
+[seaQuest DSV](compatibility.md#seaquest-dsv-and-chkw)
+and [six further control checks](compatibility.md#from-menus-to-controlled-play)
+in place of the default ten recordings. Use `--pal` for Sensible Soccer and Fantastic Dizzy
 and `--japan` for Sonic Eraser. Store the output
 locally. A 320×224 picture occupies 215,055 bytes. The splitter needs
 the same disk space again. The probe creates the stream only after

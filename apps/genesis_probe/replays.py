@@ -214,6 +214,95 @@ def adventures():
         yield f"adventure-{side}-4500", branch
 
 
+def command_simulation():
+    """Choose New Game and turn the submarine during the Pearl Harbor simulation."""
+    tape = intro(6000, (*START_FIELDS, 1200, 1420, 1680, 1910, 2250, 2410, 2700, 3100))
+    for field in range(3260, 4200, 120):
+        press(tape, field, 6, BUTTON_C)
+    press(tape, 4630, 8, BUTTON_B)
+    press(tape, 4715, 170, UP)
+    press(tape, 5000, 200, BUTTON_C)
+    press(tape, 5350, 20, BUTTON_A)
+    press(tape, 5451, 300, BUTTON_B)
+    yield from directions("seaquest", tape, (4300, 250), (5000, 200), (5451, 300))
+
+
+def boulder():
+    """Run past the boulder in 3 Ninjas Kick Back, then reverse or keep going."""
+    tape = intro(5400, (*START_FIELDS, 1500, 1800, 2090, 2300, 2550))
+    press(tape, 2830, 1300, RIGHT)
+    for field in range(3040, 4060, 180):
+        press(tape, field, 14, BUTTON_B)
+    press(tape, 4460, 10, BUTTON_C)
+    press(tape, 4570, 210, BUTTON_B)
+    press(tape, 5070, 8, BUTTON_A)
+    yield from directions("ninjas", tape, (4181, 190), (4570, 210), (4900, 100))
+
+
+def development_games():
+    """Test the treehouse, cave, river, stairs and Moon mission."""
+    dizzy = intro(3600, (*START_FIELDS, 1200))
+    press(dizzy, 1700, 24, BUTTON_B)
+    press(dizzy, 1930, 60, BUTTON_C)
+    press(dizzy, 2160, 45, UP)
+    press(dizzy, 2290, 10, BUTTON_A)
+    press(dizzy, 2800, 80, UP)
+    press(dizzy, 3110, 80, BUTTON_B)
+    yield from directions("dizzy-pal", dizzy, (1441, 140), (1930, 60), (2500, 120), (3110, 80))
+
+    party = intro(3600, (300,))
+    press(party, 2100, 90, DOWN | BUTTON_C)
+    press(party, 2250, 90, DOWN)
+    press(party, 2520, 30, UP)
+    press(party, 2650, 10, BUTTON_A)
+    press(party, 2810, 90, BUTTON_C)
+    press(party, 2980, 15, BUTTON_B)
+    press(party, 3100, 100, DOWN)
+    yield from directions("lufia", party, (2401, 70), (2810, 90), (3300, 80))
+
+    for side, horizontal, vertical in (("left", LEFT, UP), ("right", RIGHT, DOWN)):
+        river = intro(3000, (300, 390, 480, 570))
+        press(river, 1001, 55, vertical)
+        press(river, 1150, 80, horizontal)
+        press(river, 1300, 90, horizontal | BUTTON_C)
+        press(river, 1510, 18, BUTTON_A)
+        press(river, 1740, 65, vertical | BUTTON_B)
+        press(river, 2020, 45, horizontal)
+        press(river, 2200, 150, horizontal | BUTTON_C)
+        yield f"congo-{side}-3000", river
+
+        angel = intro(3600)
+        press(angel, 1250, 30, RIGHT)
+        press(angel, 1300, 10, BUTTON_A)
+        press(angel, 1350, 45, DOWN)
+        press(angel, 1450, 100, RIGHT)
+        press(angel, 1600, 15, BUTTON_C)
+        press(angel, 1700, 70, UP)
+        press(angel, 1810, 60, LEFT)
+        press(angel, 1920, 24, BUTTON_A)
+        press(angel, 2000, 90, RIGHT | BUTTON_B)
+        press(angel, 2200, 18, BUTTON_C)
+        press(angel, 2400, 75, DOWN)
+        press(angel, 2600, 70, horizontal)
+        press(angel, 2750, 100, RIGHT)
+        press(angel, 2970, 14, BUTTON_C)
+        press(angel, 3100, 100, vertical)
+        yield f"baby-{side}-3600", angel
+
+        moon = intro(4200, (*START_FIELDS, 1200))
+        press(moon, 1800, 55, UP)
+        press(moon, 1920, 56, BUTTON_B)
+        press(moon, 2101, 150, horizontal)
+        press(moon, 2350, 150, vertical | BUTTON_B)
+        press(moon, 2630, 100, horizontal | BUTTON_C)
+        press(moon, 2900, 130, horizontal)
+        press(moon, 3150, 13, BUTTON_A)
+        press(moon, 3300, 130, horizontal | BUTTON_B)
+        press(moon, 3600, 80, vertical)
+        press(moon, 3800, 140, horizontal)
+        yield f"moon-{side}-4200", moon
+
+
 def gameplay():
     """Paired routes from compatibility.md."""
     yield from exhibitions()
@@ -222,6 +311,9 @@ def gameplay():
     yield from racing()
     yield from resume_play()
     yield from adventures()
+    yield from command_simulation()
+    yield from boulder()
+    yield from development_games()
     for side, direction in (("left", LEFT), ("right", RIGHT)):
         tape = intro(5400, (*START_FIELDS, 1200, 1450, 1670))
         press(tape, 1900, 500, RIGHT)
