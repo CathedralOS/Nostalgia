@@ -5033,6 +5033,61 @@ a difference (1349 payloads), 297 matches (288 payloads) and six
 stops. Multiple battles and save tests on the same cartridge do
 not increase the counts.
 
+### Town movement and street combat
+
+Generate the [gameplay recordings](README.md#generate-the-regression-tapes)
+with `--gameplay`. Use export NTSC revision zero and `--pairs`
+followed by `--review` at the same interval. Use Left then Right
+for each direction pair. Fields start at one. The first picture
+column gives the first sampled difference.
+
+| Game | Recordings | Interval | First input difference | First picture |
+| --- | --- | ---: | ---: | ---: |
+| Phantasy Star III | `wedding-left-8100`, `wedding-right-8100` | 90 | 6500 | 6570 |
+| Shining Force II, upstairs | `bowie-left-4500`, `bowie-right-4500` | 15 retail, 50 betas | 3250 | 3255 retail, 3300 betas |
+| Shining Force II, outside | `morning-left-4800`, `morning-right-4800` | 30 | 4038 | 4050 |
+| Shadowrun, hotel exit | `redmond-left-4800`, `redmond-right-4800` | 50 | 3101 | 3150 |
+| Shadowrun, encounter | `redmond-fire-6300`, `redmond-wait-6300` | 50 | 3900 | 3950 |
+
+**Phantasy Star III** reached the town on the USA/Europe/Korea
+release and the Steam version. The hero walked in opposite directions,
+turned south and continued along the trees. All 18 samples from
+6570 through 8100 differed on each release. The two branches had
+7504 fields of varying PCM each on the original and 7560 on Steam.
+
+**Shining Force II** reached the bedroom on the US release and
+the April 4 and June 7 betas. In the upstairs check, Left took
+the stairs while Right stayed upstairs. At 3450 the hero was
+missing from the upstairs picture on retail and June 7. A separate
+`--frame 3450` with the Right tape reproduced both pictures. The cause of
+that visibility issue is open. The outside pair
+takes the stairs together, passes the conversation and leaves the
+house. The hero moved to different positions by the trees.
+All 26 samples from 4050 through 4800 differed on each build.
+
+**Shadowrun** reached the street on both December betas (28 and
+31), both January 25 betas and US retail. At the hotel, choose
+Check Out and move up to Yes. Repeated confirmation alone can
+leave the player changing attributes. Both street routes on
+December 28 ended at the clinic, with 32 differences through 4700.
+The other four builds differed on all 34 samples from 3150 to 4800.
+
+For a separate combat check, follow the Left route and vary only
+A from 3900. On retail the counter read 12 at 3900, 11 at 3950
+and 10 at 4000 on Fire. Wait still had 12 at 4000. At 5500 all
+five Wait runs showed the clinic message, while Fire stayed on
+the street. Both recordings hold Down from 5500 through 5819.
+All 48 samples from 3950 through 6300 differed on every build.
+Retail had 4411 varying PCM fields on Fire and 3609 on Wait.
+
+All 18 pairs completed with varying PCM on both sides and zero
+unmapped Z80 transfers. Sound accuracy, saves and later progression
+remain unverified. Adding one pair per distinct cartridge to the
+[previous counts](#following-up-role-playing-games) gives 1394
+paths with a picture difference (1359 payloads), 287 matches
+(278 payloads) and six stops. These totals include menu changes
+and the experimental X-Men 2 setting.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
