@@ -296,13 +296,23 @@ and [acknowledgment](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/
 
 ## Memory DMA
 
-Enable Mode 5 and DMA in register 1. With register 23 bit 7 clear, a write
-command with CD5 set targets VRAM, CRAM or VSRAM. The [transfer](transfer.omg)
+Enable Mode 5 and DMA in register 1. With register 23 bit 7 clear, CD5
+requests the external bus. The [transfer](transfer.omg)
 reads aligned words from the [DMA bus](../memory.omg). Registers 21–23
 give the 23-bit word address. Incrementing only registers 21–22 wraps the
 source within its 128 KiB bank. Length zero means 65,536 words. Each word
 uses the ordinary data path, including lane swaps, palette masks and stride.
-Unbacked sources and invalid targets stop before committing the failing word.
+An unbacked source stops before committing the failing word.
+
+When the low command nibble selects no writable RAM, the VDP still
+reads the bus and advances the data history, address, source and length.
+Only codes 1, 3 and 5 write VRAM, CRAM and VSRAM respectively. The timing
+model uses the VRAM rate when CD1 and CD2 are both clear in 64 KiB mode
+and the single-slot rate otherwise. See the
+[VDP research notes](https://board.mddc.dev/threads/md-vdp-research-thread.76/),
+the Genesis Plus GX [rate selection](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L853-L935)
+and [bus write path](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L2236-L2373),
+and the [transfer tests](../../tests/transfer.omg).
 
 DMA uses the cartridge mapping below `$400000`. External addresses
 from `$400000` to `$7FFFFF` still stop. From `$800000` up, the low
