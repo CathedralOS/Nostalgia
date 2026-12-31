@@ -33,7 +33,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_gameplay_branches(self):
         tapes = dict(replays.gameplay())
-        self.assertEqual(len(tapes), 37)
+        self.assertEqual(len(tapes), 45)
         for title, fields, first, duration in (
             ("phantom", 5400, 4701, 700),
             ("frankenstein", 5400, 4701, 700),
@@ -68,9 +68,12 @@ class ReplayTests(unittest.TestCase):
                 control[span] = bytes([after]) * duration
             self.assertEqual(control, tapes[f"{second}-{fields}"])
 
-    def test_tournament_and_delayed_audio(self):
+    def test_direction_holds(self):
         tapes = dict(replays.gameplay())
         for title, length, holds in (
+            ("resume", 3600, [(2191, 120), (2461, 145), (2711, 120), (3061, 155)]),
+            ("mighty-max", 6300, [(4511, 160), (5201, 180)]),
+            ("alien-storm", 3900, [(2571, 170), (3051, 160)]),
             ("blockbuster", 6300, [(5281, 125), (5731, 200)]),
             ("blockbuster-dredd", 18000, [(16951, 245), (17311, 180)]),
             ("jam-te", 9000, [(7701, 220), (8221, 200)]),
@@ -91,6 +94,38 @@ class ReplayTests(unittest.TestCase):
                         self.assertEqual(left[index] & mask, replays.LEFT)
                         expected[index] ^= mask
                 self.assertEqual(right, expected)
+
+    def test_resume_and_character_selection(self):
+        tapes = dict(replays.resume_play())
+        for title, length, starts in (
+            ("resume", 3600, (1200,)),
+            ("mighty-max", 6300, (1560, 1800, 2050, 2300, 2600)),
+            ("alien-storm", 3900, ()),
+        ):
+            with self.subTest(title=title):
+                tape = tapes[f"{title}-left-{length}"]
+                actual = [field for field, buttons in enumerate(tape[::2], 1)
+                          if buttons & replays.START]
+                expected = [field for first in (*replays.START_FIELDS, *starts)
+                            for field in range(first, first + 6)]
+                self.assertEqual(actual, expected)
+        resumed = tapes["resume-left-3600"]
+        self.assertEqual(resumed[2 * 2460:2 * 2605], bytes((replays.LEFT | replays.BUTTON_B, 0)) * 145)
+
+    def test_adventure_commands(self):
+        tapes = dict(replays.adventures())
+        north = tapes["adventure-north-4500"]
+        self.assertEqual(len(north), 9000)
+        self.assertFalse(any(north[1::2]))
+        for field, button in ((1370, replays.BUTTON_C), (3350, replays.UP),
+                              (3850, replays.BUTTON_B), (3950, replays.DOWN)):
+            self.assertEqual(north[2 * (field - 1):2 * (field + 5)], bytes((button, 0)) * 6)
+        expected = north.copy()
+        expected[2 * 3349:2 * 3355] = bytes((replays.RIGHT, 0)) * 6
+        self.assertEqual(expected, tapes["adventure-east-4500"])
+
+    def test_continuations(self):
+        tapes = dict(replays.gameplay())
         for side in ("left", "right"):
             previous = tapes[f"foreman-williams-{side}-6200"].copy()
             for entry, title in enumerate(("defender-ii", "joust", "robotron", "sinistar")):
