@@ -322,6 +322,28 @@ def bouts():
     yield from directions("bout", fight, (1351, 95), (1550, 105), (1870, 80), (2100, 90))
 
 
+def phantasy_star_ii():
+    """Start a new game, leave home with Nei and compare two walks."""
+    town = intro(6600, (300, 390))
+    # Accept the default name by wrapping to End with Up and Left.
+    press(town, 600, 6, BUTTON_C)
+    press(town, 920, 6, BUTTON_C)
+    press(town, 1100, 5, UP)
+    press(town, 1140, 5, LEFT)
+    press(town, 1360, 6, BUTTON_C)
+    for field in range(1480, 4370, 22):
+        press(town, field, 6, BUTTON_C)
+    for field in range(4400, 4560, 27):
+        press(town, field, 5, BUTTON_B)
+    for first, duration in ((4580, 74), (4780, 138), (5020, 320), (5500, 460)):
+        press(town, first, duration, DOWN)
+    press(town, 6140, 95, UP)
+    press(town, 6450, 5, BUTTON_C)
+    yield from directions(
+        "mota", town, (4661, 115), (4920, 98), (5380, 120), (5970, 156), (6260, 160)
+    )
+
+
 def streets():
     """Compare Stage 1 and two-player Battle across the Streets of Rage 3 revisions."""
     for late in (False, True):
@@ -384,6 +406,7 @@ def gameplay():
     yield from boulder()
     yield from development_games()
     yield from bouts()
+    yield from phantasy_star_ii()
     yield from streets()
     for side, direction in (("left", LEFT), ("right", RIGHT)):
         tape = intro(5400, (*START_FIELDS, 1200, 1450, 1670))
