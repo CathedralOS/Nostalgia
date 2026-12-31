@@ -398,6 +398,7 @@ order for each batch, using UTF-8 without a byte order mark.
 
 ~~~sh
 build/replays/omega-program --coverage first.log first.csv second.log second.csv > coverage.csv
+build/replays/omega-program --coverage --audio first.log first.csv second.log second.csv > timing.csv
 ~~~
 
 The [coverage report](replays/coverage.omg) keeps one row per pair,
@@ -417,6 +418,21 @@ can pass these checks even if their reviews were swapped. Keep the
 original manifests, tapes and log paths to verify identity. Compare
 payload digests locally when paths or editions differ. Keep the
 combined report local too.
+
+Pass `--audio` immediately after `--coverage` to include four columns
+after the two PCM counts. `pcm_first_a` and `pcm_last_a` are the first
+and last fields with varying output on the first recording. The
+corresponding `_b` columns describe the second. Fields start at one.
+Both endpoints are zero for measured constant output and blank for
+missing timing. Counts alone cannot locate the signal.
+
+Compare the last active field with the first controller change (`p1`
+or `p2`, ignoring zeros). If both recordings go quiet before then,
+check for a pause or a menu in the pictures. A late active field
+can also be an isolated effect. These ranges do not imply continuous
+music, correct levels or accurate reproduction. The join rejects
+incomplete ranges, endpoints outside the run and counts that cannot
+fit between the endpoints.
 
 ### Compare two recordings
 
