@@ -531,7 +531,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 277 with `--gameplay`.
+output directory. It writes ten input files by default or 285 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -678,6 +678,10 @@ report. This checks repeatability at selected fields. It leaves physical
 hardware accuracy, audio, later levels and sustained play unverified.
 
 ## Longer gameplay checks
+
+For [paired continuations](compatibility.md#continuing-all-four-anchors)
+of all four 6000-field checks, generate the `--gameplay` set. Each
+continuation preserves both controller streams through field 6000.
 
 These local NTSC runs used the [YM2612 key and register decoder](../../consoles/genesis/core/audio/YM2612.md)
 and a sibling Silicon MC68000 with ABCD. Without ABCD, Shinobi III stops
