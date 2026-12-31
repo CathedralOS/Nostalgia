@@ -126,6 +126,18 @@ observed storage. Physical capacity and mirroring still need confirmation.
   the latter revision through `$203FFF`. See also the
   [catalogued range](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L34322-L34329).
   Keep using the header for `880A916E`.
+* Chao Ji Da Fu Weng (`2E2EA687`) writes a marker at `$200FE9` and
+  reads it back before continuing. The board replay accessed odd bytes
+  from `$200001` through `$2012BF`. Use 8 KiB on the low lane within
+  the [provisional 16 KiB window in MAME](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L14423-L14428).
+* NBA Action, January 4, 1994 (`2491DF2F`) declares volatile RAM over
+  program ROM at `$080000–$0FFFFF`. Its statistics code accesses
+  `$200065–$20078F` on the same byte lane as January 16 and retail.
+  Both later headers specify 8 KiB from `$200001` through `$203FFF`.
+  Use that wiring for the earlier board. The overlapping descriptor
+  remains invalid for volatile storage.
+
+See the [readback and controller checks](../../../apps/genesis_probe/compatibility.md#odd-byte-backup-ram).
 
 ## Development cartridges with large saves
 

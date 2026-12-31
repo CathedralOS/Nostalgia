@@ -2484,7 +2484,53 @@ and sound fidelity remain unverified.
 The 1,703 first-million reports and all four 6000-field anchor pictures
 and sound counters were unchanged.
 
+## Odd-byte backup RAM
+
+Two later stops came from missing [cartridge storage](../../consoles/genesis/core/SRAM.md#backup-ram-without-a-header).
+Chao Ji Da Fu Weng wrote `$5A` to `$200FE9` at `$CB62`, read `$44`
+at `$CBD2` and branched into the middle of a drawing routine. That
+produced a rejected VDP command at `$CCF0`. NBA Action, January 4,
+1994, stopped at `$BA64E` after a decimal conversion loop ran off
+the bottom of work RAM. The earlier reads and writes at odd
+cartridge addresses matched the range in January 16 and retail.
+With 8 KiB of low-lane RAM both games completed the 1800-field
+controller comparisons. Only Chao Ji Da Fu Weng changed its
+first-million report. All four 6000-field anchors matched.
+
+Use export NTSC and 288,000,000 instructions. Press Start for six
+fields every 90 fields from 300 through 1020. Release P2 throughout
+and leave other inputs released except as follows.
+
+* **Chao Ji Da Fu Weng** — Pulse C for seven fields every 90 fields
+  from 1150 through 2680. Hold Left on 2851–3100 and add C for seven
+  fields at 2980 and 3070. At the junction hold Up or Down on
+  3101–3208. Resume seven-field C presses every 75 fields from 3230.
+  At 5200 the Up branch had reached another player's turn. Down was
+  still at the junction.
+* **NBA Action** — For a target field N, pulse C from 1150 every 90
+  fields and B from 2400 every 47 fields. Use seven-field presses
+  starting strictly before N minus 75. Hold Left or Right alone for
+  the last 60 fields. At 4200 only January 16 showed a difference.
+  At 6000 all three builds showed the player in different positions
+  between branches, with play and the game clock advancing.
+
+For the save check at 4200, use the NBA Left branch. For Chao Ji Da
+Fu Weng use the same C pulses as NBA, omit B and hold Up for the last
+60 fields. The four runs wrote data that differed from blank storage.
+Importing into a freshly powered board, resetting and exporting again
+returned the same 8192 bytes. The Chao Ji Da Fu Weng and January 4
+captures contained 3,717,832 and 3,653,886 nonzero stereo pairs
+respectively. In-game resumption, later progression and sound
+fidelity remain open.
+
 ## Remaining groups
+
+Ship (World) (Proto) selects VRAM write at `$A800` then executes
+`CLR.W` at `$D002` on the data port. Both 1800-field runs stopped
+on the read half after 3,683,639 instructions. [Sega's manual](https://gendev.spritesmind.net/files/md/tech/Genesis%20Software%20Development%20Manual%20%5BVersion%202.0%5D%20%5B1991-07-09%5D.pdf#page=12)
+describes a missing DTACK in this case. The probe reports a read
+fault instead of waiting indefinitely. Genesis Plus GX progressed
+on the same input. Hardware playability remains unverified.
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
 one color and no active sound. Its [alternate cartridge entry](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L28513-L28523)
