@@ -1,4 +1,4 @@
-# Dreamcast direct executable runner
+# Dreamcast executable and disc bootstrap runner
 
 Start at [console.omg](console.omg) for load, run and retry. The [board bus](core/bus/memory_map.omg) routes guest accesses and [Holly](core/bus/holly.omg) owns interrupt delivery.
 
@@ -12,7 +12,7 @@ The `nostalgia_console_dreamcast` package executes a caller-provided little-endi
 
 1. Read the high-density boot sector at LBA 45000 and pass the user-data payload to [boot.parse](boot.omg). This checks the hardware identifier and reads the 16-byte filename at offset `0x60`. When `valid` is true, use the first `length` bytes of `filename` for lookup. Space or NUL padding is accepted. Unsupported paths, empty names and truncated fields are rejected. For a disc with a different session layout, locate the boot sector using its track metadata.
 2. Obtain the complete named boot file from the disc filesystem. The caller is responsible for the optical container and filesystem.
-3. Allocate and zero `RAM_BYTES` bytes (16 MiB). Pass this same slice to [console.load_gd and console.run](console.omg). The caller may use a shorter backing for tests. Unbacked RAM produces a fault. The optional bootstrap area starts at `0x8C008000` and stays untouched by the loader.
+3. Allocate and zero `RAM_BYTES` bytes (16 MiB). Pass this same slice to [console.load_gd and console.run](console.omg). The caller may use a shorter backing for tests. Unbacked RAM produces a fault. Direct entry leaves the bootstrap area at `0x8C008000` untouched.
 
 ```omega
 mutable dc: |console|::Console = |console|::create();
@@ -58,6 +58,12 @@ R7 selects the operation. R4 is a partition number for INFO, a byte offset other
 The model uses the [five conventional partition extents](https://mc.pp.se/dc/flashmem.html). Programming clears bits. Erase sets all bits. Factory and reserved regions reject changes. Synthetic flash has a zeroed reserved area and two [factory identification records](https://github.com/flyinghead/flycast/blob/master/core/hw/flashrom/flashrom.cpp#L274-L293). The remaining bytes are erased. There are no formatted settings or personal data. SYSINFO remains an independent synthetic profile. Physical chip commands, programming delays and wear are outside this model.
 
 Guest buffers must translate to backed Area 3 RAM. The service checks every affected 1 KiB page before transferring any bytes. Invalid buffers return an error without dispatching a guest page fault. [Tests](tests/flash.omg) cover a guest call and delay slots, checkpoint replay, snapshots, partial pages and protection against partial writes.
+
+### Optional disc bootstrap
+
+For a GD-ROM, pass all 16 user-data sectors starting at the session base and the named boot file to [console.load_bootstrap](console.omg). This uses the same executable layout as direct entry, copies the 32 KiB IP.BIN into RAM at `0x8C008000` and starts the disc code at `0xAC008300`. SR starts at `0x400000F0` and PR at `0xAC00043C`. The G1 current address points past the sector-rounded executable, excluding the separate Windows CE sector. The handoff raises no DMA interrupt.
+
+The [synthetic system initialization service](core/services/system_init.omg) requires a blank vector at `0x8C0000E0` and 32 blank bytes at `0x8C007F90`. With R4 zero it clears the level 2 normal interrupt mask and sets the border color to `0x00C0BEBC` through guest bus writes. Other selectors stop at an unsupported instruction. This path assumes firmware has loaded the disc. It does not execute a boot ROM. The platform licensing screen alone gives no game boot credit.
 
 ### Optional GD-ROM services
 
