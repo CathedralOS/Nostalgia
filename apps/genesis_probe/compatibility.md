@@ -3598,6 +3598,43 @@ and zero unmapped Z80 accesses. The beta matched the reference at
 4200, but retail 3 and 4 differed in timing. Full games, timing and
 sound fidelity still need checking.
 
+## J-Cart controller and serial reads
+
+Run [paired captures](README.md#capture-paired-recordings-in-a-batch) with
+`--pal --pairs 150`, `move-left-3600.pad` and `move-right-3600.pad`.
+On `25f0b8c3` the early Pete Sampras Tennis image (MDST6636) had the
+same picture from 300 through 3600, stuck on Challenge. Rev 1 reached
+the court. The [cartridge port](../../consoles/genesis/core/SRAM.md#codemasters-and-j-cart)
+replaces mirrored ROM reads on these boards.
+
+With the port connected, all three Pete Sampras Tennis revisions and
+Sampras Tennis 96 matched within each pair through 2700. P1 changes
+at 2701. All six later pictures differed in each pair. At 2850 in the
+first three games, the server moved toward the center on Left and
+stayed by the right sideline on Right. In Sampras Tennis 96 the
+players were in a rally at 15–15. Both branches of every game
+reached 3600 with FM and DAC activity and no unmapped Z80 accesses.
+
+Use the export NTSC [race inputs](#micro-machines-race-replays) with
+300-field checkpoints. The first input change was at 3150. Each pair
+first differed at 3300 and remained distinct through 4200. In Turbo
+Tournament 96 the steered vehicle went into the water. In Military
+the tank left the grid, and in Micro Machines 2 the vehicle reached
+the edge of the rug. The released vehicles stayed at the grid. Super Skidmarks
+changed a name on the registration screen. That comparison alone
+does not show racing control.
+
+The default NTSC million-instruction scan still reached budget on
+1695 of 1703 images with all eight earlier stops unchanged. Only
+eight reports changed, all on Codemasters boards (three Micro Machines
+games, two Pete Sampras Tennis revisions, Sampras Tennis 96, Shane
+Warne Cricket and Super Skidmarks). The early Pete Sampras Tennis
+image needed a longer run to show the menu fix.
+
+The four 6000-field anchors retained identical pictures and sound
+counters. Controller ports three and four have bus tests. Multiplayer
+play, game-managed save persistence and sound fidelity remain open.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
