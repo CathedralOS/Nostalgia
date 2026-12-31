@@ -175,12 +175,53 @@ def racing():
     yield "virtua-right-9600", extended
 
 
+def resume_play():
+    """Resume a paused game, leave character select or continue an encounter."""
+    resumed = intro(3600, (*START_FIELDS, 1200))
+    for field in range(1370, 2170, 35):
+        press(resumed, field, 6, BUTTON_B)
+    press(resumed, 2350, 14, BUTTON_C)
+    press(resumed, 2461, 145, BUTTON_B)
+    press(resumed, 2880, 8, BUTTON_B)
+    yield from directions("resume", resumed, (2191, 120), (2461, 145), (2711, 120), (3061, 155))
+
+    max_stage = intro(6300, (*START_FIELDS, 1560, 1800, 2050, 2300, 2600))
+    for field in range(2740, 4091, 150):
+        press(max_stage, field, 6, BUTTON_C)
+    press(max_stage, 4810, 10, BUTTON_B)
+    yield from directions("mighty-max", max_stage, (4511, 160), (5201, 180))
+
+    storm = intro(3900)
+    for field in range(1370, 2551, 70):
+        press(storm, field, 6, BUTTON_B)
+    press(storm, 2820, 18, BUTTON_B)
+    press(storm, 3330, 10, BUTTON_C)
+    yield from directions("alien-storm", storm, (2571, 170), (3051, 160))
+
+
+def adventures():
+    """Advance the opening text and choose a direction in Phantasy Star II."""
+    tape = intro(4500)
+    for field in range(1370, 3300, 75):
+        press(tape, field, 6, BUTTON_C)
+    for field in (3450, 3550, 3650, 3750, 4050, 4150, 4250):
+        press(tape, field, 6, BUTTON_C)
+    press(tape, 3850, 6, BUTTON_B)
+    press(tape, 3950, 6, DOWN)
+    for side, direction in (("north", UP), ("east", RIGHT)):
+        branch = tape.copy()
+        press(branch, 3350, 6, direction)
+        yield f"adventure-{side}-4500", branch
+
+
 def gameplay():
     """Paired routes from compatibility.md."""
     yield from exhibitions()
     yield from tournament()
     yield from delayed_audio()
     yield from racing()
+    yield from resume_play()
+    yield from adventures()
     for side, direction in (("left", LEFT), ("right", RIGHT)):
         tape = intro(5400, (*START_FIELDS, 1200, 1450, 1670))
         press(tape, 1900, 500, RIGHT)

@@ -3196,6 +3196,96 @@ each RGB channel. The Right pictures matched exactly at 180, 900
 4500 they matched the preceding reference field instead. Timing,
 audio fidelity, other courses and two-player operation remain open.
 
+## Pause and character selection
+
+Generate the [gameplay tapes](README.md#replay-two-controllers) with
+`replays.py --gameplay`. Use `--series 120 3600` with `resume-left-3600`
+and `resume-right-3600`. Only Sonic Eraser needs `--japan` here.
+The standard intro left the first three games paused. One more Start
+at 1200 let play continue. The tapes first diverge at 2191 and
+include a second direction hold with B at 2461.
+
+| Cartridge | Visible response |
+| --- | --- |
+| After Burner II (USA, Europe) | The horizon banked in opposite directions at 2280. Both planes reached stage 2 by 3600. |
+| Undead Line (translation) | Both runs showed Ready at 2280. By 2640 the player was on opposite edges. The final scores were 3,800 and 4,400. |
+| Sonic Eraser (SegaNet translation) | The falling piece moved to opposite sides at 2280. Different stacks remained with 2:13 left. |
+| The Adventures of Batman & Robin (USA) | Left kept Batman by the door. Right scrolled to the bins and into combat, scoring 300 by 2640. |
+| Altered Beast (USA, Europe) | Both scored 400 before the split. Right took a hit at 2280 and stood among enemies at 3600 while Left was airborne. |
+
+For **The Adventures of Mighty Max (USA)**, the standard 4200-field
+tapes only changed character selection. Use `--series 150 6300` with
+`mighty-max-left-6300` and `mighty-max-right-6300`. Both stood on the
+same platform at 4500. Left reached a hint at 5100. Right moved toward
+a gap and the timer reached 84 at 6300.
+
+For **Alien Storm (World)** use `--series 150 3900` with
+`alien-storm-left-3900` and `alien-storm-right-3900`. Both were fighting
+near the left edge at 2550. Right reached the barrels at 2700 and
+was still fighting there at 3900. Left stayed near the starting side.
+
+## Phantasy Star II adventures
+
+For all eight translated SegaNet adventures use `--series 150 4500`
+and the `adventure-north-4500` and `adventure-east-4500` tapes on
+export NTSC. Use C to advance the text. The only input difference is
+a six-field Up or Right press at 3350 in Move. The first 22 pictures
+matched in each pair. At 3900 one branch had moved while the other
+still showed the original location. After B and Down, further C
+presses exercised Look.
+
+| Adventure | Direction | Observation on the advancing branch |
+| --- | --- | --- |
+| Amia | East | Passed the dome farm and examined the mountains. |
+| Anne | East | Reached the passage with the pharmacy door. |
+| Eusis | East | Entered the orphanage hallway and opened Look with Doors available. |
+| Huey | North | Reached the crossroads and could inspect a sign. |
+| Kinds | North | Reached a wall with an elevator to the north. |
+| Nei | North | Entered Tree-lined Way with palm trees and houses in Look. |
+| Rudger | North | Reached the road with the wall in Look. |
+| Shilka | North | Left room 1457 and could inspect the floor. |
+
+### Audio and replay checks
+
+Across these 15 games the generated tapes matched all 30 local inputs
+byte for byte. All paired screenshots matched before the first direction
+change. Each pair differed during play at 2640, 4650, 2700 or 3900
+as appropriate. No Z80 accesses were unmapped.
+
+Repeat each Right recording with `--audio` at its full length. For
+the adventures use East for Amia and Anne and North for the other
+six, including the stationary branch for Eusis. All 15 WAV files
+had varying samples in both channels in the last second. None reached
+a signed 16-bit limit. The sound counters matched the picture runs.
+All 15 used FM. The adventures also had PSG activity. These checks
+cover early play. Later progression, saves and sound fidelity remain
+unverified.
+
+## Silent development builds
+
+Use the default `right-4200` recording with `--series 600 4200`.
+Run Fantastic Dizzy in PAL and the other seven in export NTSC.
+All eight had zero FM, DAC and PSG activity. On a local Genesis Plus
+GX comparison with the same inputs, audio peaked at 768 on the first
+field. All samples after field six were zero, including the PAL run.
+
+| Cartridge | Picture at 4200 |
+| --- | --- |
+| Combat Aces prototype | Player selection |
+| Congo – The Game prototype | Boat on the river |
+| Elite demo | Logo |
+| Baby's Day Out (USA, Proto 1) | Help dialog |
+| Fantastic Dizzy (USA, Europe, Beta) | Inventory in the treehouse |
+| Lufia & the Fortress of Doom (USA, Proto) | Party near two chests |
+| The Magic School Bus (USA, March 14 beta) | Moon blackboard |
+| WWF WrestleMania – The Arcade Game (USA, Europe, Beta) | Wrestler selection |
+
+Keeping the upper three bits of each RGB channel produced six exact
+matches. Congo and Baby's Day Out showed the same scenes with 46,627
+and 111 differing pixels respectively. These routes give no evidence
+of missing sustained audio relative to the reference. Check later
+gameplay before drawing conclusions about intended sound.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

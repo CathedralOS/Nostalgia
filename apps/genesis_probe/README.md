@@ -244,9 +244,12 @@ Use `--gameplay` for the [five menu follow-ups](compatibility.md#menu-follow-up)
 [HardBall III](compatibility.md#hardball-iii),
 [Sensible Soccer](compatibility.md#region-and-menu-checks),
 [Blockbuster and NBA Jam TE](compatibility.md#acclaim-tournament-boards),
-[Virtua Racing](compatibility.md#virtua-racing)
-and the [delayed audio checks](compatibility.md#delayed-audio) in place
-of the default ten recordings. Use `--pal` for Sensible Soccer. Store the output
+[Virtua Racing](compatibility.md#virtua-racing),
+[delayed audio checks](compatibility.md#delayed-audio),
+[pause and character selection](compatibility.md#pause-and-character-selection)
+and the [Phantasy Star II adventures](compatibility.md#phantasy-star-ii-adventures)
+in place of the default ten recordings. Use `--pal` for Sensible Soccer
+and `--japan` for Sonic Eraser. Store the output
 locally. A 320×224 picture occupies 215,055 bytes. The splitter needs
 the same disk space again. The probe creates the stream only after
 validating the first checkpoint. Later CPU, budget or raster failures
