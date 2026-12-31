@@ -2587,6 +2587,70 @@ press lasts six fields. Release both pads otherwise and use only P1.
   short gain at the right sideline. The default Start sequence
   leaves P1 unassigned and also shows a kickoff.
 
+## Retesting later stops
+
+A sample of 1,013 pairs from the earlier FIFO sweep included 26 distinct
+images that stopped on at least one [controller run](#controller-comparisons).
+The retest at `a746c103` used matching payload and tape hashes, export
+NTSC, 1800 fields and a limit of 288,000,000 instructions.
+
+Of 50 runs that stopped earlier, 42 finished. The two successful
+control runs also finished again. Both inputs reached
+1800 on 21 images. These include 15 NFL '95 builds, the January 4
+NBA Action beta, Chao Ji Da Fu Weng, Tenchi o Kurau III, both
+Sub-Terrania betas and Universal Soldier. Finishing the replay alone
+does not establish playability.
+
+| Image | Input still stopping | Observation |
+| --- | --- | --- |
+| Command & Conquer (Unlicensed) | Both | At `$17F37C` the long read targets odd address `$186329`, beyond the `$186286`-byte payload. |
+| [Beavis and Butt-Head beta](#truncated-split-dump) | Both | Word read at `$800000` from `$1E4EE`. |
+| [NFL '95, August 1 and 5](#nfl-95-development-cartridges) | Movement | August 1 reads `$800000` at `$DC42`. August 5 stops at `$102` on `$4741`. |
+| [Ship prototype](#remaining-groups) | Both | Read at `$C00000` from `$D002`. |
+
+### Checking single-color frames
+
+The next check covers six images with single-color frames on both
+earlier runs. From power, use the same Start presses as the
+[controller comparison](#controller-comparisons).
+Leave P2 and unlisted inputs released. Press B for six fields every
+70 fields from 1370 through 3890. Hold Left or Right on 3951–4200.
+Use export NTSC unless indicated and the same 288,000,000 limit.
+
+* The Pagemaster (USA) beta stayed black and silent. At `$30A` it
+  reads the version register. Only bit 6 clears the flag at
+  `$FFFFFAD4`. With the flag set execution loops at `$29E40`.
+  Replaying **the same tapes with `--pal`** showed movement by
+  the gravestones and active FM on both branches. The header lists
+  all three regions. Keep PAL selection explicit for this beta.
+* NBA Action '95, December 2, stayed black and silent in NTSC.
+  The first and third million instruction samples were in the
+  `$23DA` wait for the byte at `$FFC03C` set by the level 6 handler.
+  Both PAL attempts stopped in a string read at `$1DDB26` after
+  56,197,152 instructions. The pointer had reached `$800000`.
+
+For field 6000, retain Right on 3951–4200. In Roar of the Beast
+only, also press Start for six fields at 4290, 4470 and 4650.
+Press C for six fields every 90 fields from 4350 through 5610.
+Compare Left against Right on 5881–6000. Keep PAL for The Pagemaster.
+
+| Image | Field 4200 | Field 6000 |
+| --- | --- | --- |
+| The Pagemaster beta, PAL | Movement near the door and gravestones. | Direction still changes the character position in the same area. |
+| The Death and Return of Superman | At the left edge versus approaching enemies. | Opposite sides of the fight with three lives left. |
+| Zero the Kamikaze Squirrel | By the plane versus further along the beach. | Direction changed position again. The score rose to 50 and a life was lost. |
+| Zombies Ate My Neighbors | Open lawn versus hedge corner. | Direction still changed the visible area and player location. |
+| Beauty and the Beast – Roar of the Beast | Same story text. | Same cutscene. |
+
+All five pairs had active FM and zero unmapped Z80 accesses at both
+checkpoints. These runs establish directional control in four games.
+Stage completion and sound fidelity remain open.
+
+In Roar of the Beast, retain Right through field 6000, pulse Start
+for six fields every 300 fields from 6600 through 10500 and hold
+Left or Right on 11761–12000. Both runs showed the same room and
+HUD at 12000 with identical frame hashes. Control remains unverified.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
