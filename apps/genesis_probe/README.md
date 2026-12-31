@@ -265,6 +265,34 @@ leave earlier checkpoints on disk and return the corresponding frame
 exit code. A write failure can leave a partial picture. The splitter
 reports an incomplete header or pixel payload and keeps complete images.
 
+### Capture paired recordings in a batch
+
+Use `--pairs <interval> <first.pad> <second.pad> <new-directory> <image> ...`
+to run two equal-length recordings on each cartridge. The tape length sets
+the target. Region, revision, slot and format options apply to every image.
+Group images by those settings. Each starts from a newly powered board.
+
+~~~sh
+build/replays/omega-program --gameplay build/genesis/pair-inputs
+build/genesis/omega-program --pairs 300 build/genesis/pair-inputs/move-left-3600.pad build/genesis/pair-inputs/move-right-3600.pad build/genesis/pairs game.zip revision.zip
+build/replays/omega-program --compare 300 build/genesis/pair-inputs/move-left-3600.pad build/genesis/pairs/00001-a.ppm build/genesis/pair-inputs/move-right-3600.pad build/genesis/pairs/00001-b.ppm
+~~~
+
+The [paired driver](pairs.omg) writes shared pictures to both files up to
+the last checkpoint before either controller changes. It copies the board
+and the remaining instruction budget at that checkpoint. Each branch gets
+288,000,000 instructions including the shared part. In the example, inputs
+first differ at 2701. Each cartridge requires 4,500 simulated fields
+instead of 7,200. Identical tapes share the entire run, including a partial
+last interval. Use two independent `--series` runs to test determinism.
+
+In argument order, `00001-a.ppm` holds the first image's first recording,
+`00001-b.ppm` its second, and `00002-a.ppm` starts the next pair. Keep
+the log for the image names, branch status and sound counters. The probe
+reserves the files before opening each cartridge. A failed pair may leave
+empty or partial output. Later images still run and the batch returns 11
+if any pair failed. A new invocation requires a fresh directory.
+
 ### Compare two recordings
 
 Use the [replay tool](replays/main.omg) with the capture interval
