@@ -248,7 +248,8 @@ Use `--gameplay` for the [five menu follow-ups](compatibility.md#menu-follow-up)
 [delayed audio checks](compatibility.md#delayed-audio),
 [pause and character selection](compatibility.md#pause-and-character-selection)
 [Phantasy Star II adventures](compatibility.md#phantasy-star-ii-adventures),
-[seaQuest DSV](compatibility.md#seaquest-dsv-and-chkw)
+[seaQuest DSV](compatibility.md#seaquest-dsv-and-chkw),
+[Soul Blade and Tekken Special](compatibility.md#fighting-game-cartridge-registers)
 and [six further control checks](compatibility.md#from-menus-to-controlled-play)
 in place of the default ten recordings. Use `--pal` for Sensible Soccer and Fantastic Dizzy
 and `--japan` for Sonic Eraser. Store the output

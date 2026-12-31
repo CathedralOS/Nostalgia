@@ -287,7 +287,8 @@ Poker has the same hardware as the 1 MiB image. No ROM bytes change.
 | --- | --- | --- |
 | Creaton A1 or A12 | $400000 and either $400002 or $401000 | $90, $D3 |
 | Two latches | $400000 through $400007, A2 selects the latch, A1 is ignored | Last byte written, initially zero |
-| Fixed outputs | $400000, $400002, $400004, $400006 | $55 $0F $AA $F0, $55 $0F $C9 $18 or $63 $98 $C9 $18 |
+| Fixed outputs | $400000, $400002, $400004, $400006 | $55 $0F $AA $F0, $55 $0F $C9 $18, $63 $98 $C9 $18 or $63 $98 $C9 $F0 |
+| Four-bit latch | $400002 repeated every 16 bytes on page $40 | Latched value minus one, wrapping to $FF at zero |
 | Partial fixed outputs | First pair, only $400004 or last pair | $55 $0F, $C9 or $C9 $F0 |
 | Upper pages | $48xxxx, $4Axxxx, $4Cxxxx, $4Fxxxx | $AA, $0A, $F0, $00 |
 
@@ -299,6 +300,23 @@ Only the documented register words are decoded here. Wider mirrors,
 the undriven low lane (modeled as zero) and word writes to the byte
 latches need hardware confirmation. Unselected addresses, instruction
 fetches and writes to fixed outputs still fault.
+
+For the [two fighting games](../../../apps/genesis_probe/compatibility.md#fighting-game-cartridge-registers)
+the CRC identifies different circuits at the same addresses.
+
+* Soul Blade (`F26F88D1`, `0000/0C5B`) uses the fixed `$63 $98 $C9 $F0`
+  [output sequence](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L227-L228).
+  [MAME](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L777-L787)
+  agrees on the last three bytes. The first output remains uncertain.
+* Tekken Special (`010F6369`, `0000/C2F0`) writes the upper byte at
+  `$400000` to reset a four-bit latch. Writes with bit zero set at
+  offsets 4, 6, 8 and 10 set bits 0 through 3 respectively. Zero
+  writes leave them set. The output is at offset 2. Compare
+  [MAME's data lane](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L1087-L1126)
+  and the [Genesis Plus GX registers](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L2393-L2446).
+  The decoder ignores writes to the output, the lower byte and
+  offsets 12 and 14. The latter two may be mode pins. Their effects,
+  the zero readback and the extent of mirroring need hardware confirmation.
 
 Two boards use the same registers through Z80 bank `$400000`.
 The checksum pairs below are the stored value followed by the sum
