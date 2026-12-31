@@ -3389,6 +3389,78 @@ checks. All 232 pictures were complete and no Z80 transfer was
 unmapped. The 1,703 first-million reports, two explicit lane checks
 and four 6000-field anchor pictures and sound counters were unchanged.
 
+## Streets of Rage 3
+
+Ten of eleven US images reached sustained Stage 1 combat and responded
+to the second controller in Battle. Use `replays.py --gameplay` on
+export NTSC with `--series 150` and the length in the recording name.
+The April 8 and later builds need longer to get through the introduction.
+
+| Builds | Recording pair | Last matching sample | First different sample |
+| --- | --- | ---: | ---: |
+| March 8, 18, 28 and April 1, 4 | `streets-{left,right}-3600` | 2100 | 2250 |
+| Same five | `streets-battle-{toward,away}-3600` | 1650 | 1800 |
+| April 8, 11, 12, 13 and retail | `streets-{left,right}-4500` | 2700 | 2850 |
+| Same five | `streets-battle-{toward,away}-4050` | 1950 | 2100 |
+
+In Stage 1, changing pad one's horizontal holds changed Axel's
+position and the ensuing fight. On March 18 his score at 3600
+was 50 on Left and 200 on Right. In Battle, leave Axel's inputs
+identical and change only Skate's horizontal direction on pad two.
+Skate crossed the court and grappled Axel on Toward, scoring 80 or
+150 depending on the revision. On Away the fighters stayed apart
+and Skate scored zero. The 40 completed recordings yielded 1,050
+pictures. All ten Stage 1 Right WAV runs matched the picture runs'
+sound counters. FM, DAC and PSG were active, both channels varied in
+the last second and no sample reached a signed limit. Later stages,
+cooperative play and sound fidelity remain unverified.
+
+### March 17 beta
+
+On the local image with CRC32 `39AD962B`, both standard 1800-field
+tapes stopped after 13,044,002 instructions. All four early recordings
+above and separate selections of Blaze, Skate and Zan hit the same
+address error. In Genesis Plus GX the standard control run matched
+at 600, 750 and 900 after retaining the upper three bits per color
+channel, then showed black at 1200 through 1800. The Stage 1 Right
+run also showed black at 2400 and 3600.
+
+At `$3647A` the program loads `$288C2A` into A1, adds the signed
+word there, sets A2 to `$FFFFFA40` and calls `$22E2`. The word
+is `$FFFF`, so `MOVE.L (A1)+,(A2)+` reads from odd address
+`$288C29`. The entire range `$27DBE8` through `$2EFFFF` contains
+`$FF`, even though the word sum from `$200` matches the header's
+`$D333`. The other ten images use `$3534` at that offset and
+read from `$28C15E`. The expected table is absent in this input.
+Its origin is unknown. The address error remains visible.
+
+## Completed FIFO sweep and retest
+
+The earlier [FIFO](#retesting-later-stops) sweep finished with 1,643
+distinct images after excluding duplicate payloads, firmware, utilities
+and one truncated input. Of the two 1800-field recordings per image,
+926 pairs ended on different multicolor pictures, 625 on identical
+multicolor pictures and 54 had a single color on at least one tape.
+Both tapes stopped on 36 images. Only movement stopped on two more.
+
+At `91b6c75d` I replayed all 38 affected pairs on export NTSC with
+matching image and tape hashes and a 288,000,000 instruction limit.
+Of the 74 stopped runs, 58 reached field 1800. Both successful controls
+also finished again, giving 30 complete pairs. The other eight stopped
+on both inputs.
+
+* The [two explicit lane layouts](#explicit-lane-replays) let both
+  tapes reach 1800 for the Mortal Kombat and Phantasy Star IV betas.
+* [Jurassic Park and NFL '95](#two-unresolved-address-errors) still
+  hit address errors. Command & Conquer and the Beavis and Butt-Head
+  beta still read [beyond their payloads](#retesting-later-stops).
+* The [March 17 beta](#march-17-beta) lacks the offset table.
+  [Ship](#remaining-groups) still reads the VDP data port in write mode.
+
+The earlier successful pairs need separate regression coverage.
+Differences at 1800 can be menu or demo changes. None of these
+counts alone establishes control.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
