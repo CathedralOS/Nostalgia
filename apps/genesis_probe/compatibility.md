@@ -2298,7 +2298,15 @@ both pads released through 5100 showed an instant replay in both.
 Use the earlier P2 comparison to avoid these transitions.
 
 All 42 runs comparing directions had FM and DAC activity and zero
-unmapped Z80 transfers. Full matches, tournament progression, extra
+unmapped Z80 transfers.
+
+The February 28 build and March 3 Alt 1 also showed play by 1920
+on the idle tape. Repeat the March 3 two-player recipe including
+the 400-field offset. Both builds reached formation selection at
+3510. P1 changed player positions and scrolling at 4720, then P2
+did the same at 4850 after P1 Left. All eight direction runs had
+active FM and DAC and zero unmapped Z80 transfers.
+Full matches, tournament progression, extra
 controllers and sound fidelity remain unchecked.
 
 ## Volatile cartridge RAM
@@ -2436,8 +2444,10 @@ for 63 fields and C for 75 fields starting 30 fields into each cycle.
 Add 14 fields of steering starting 16 fields into each cycle, alternating
 Left and Right starting with Left. Repeat the final 70 fields of the
 first replay at 5931–6000. October and retail displayed scores of
-1462 and 1200. July showed a transition and recorded 12 unmapped
-accesses. No pair differed at field 6000, so use 4200 to test steering.
+1462 and 1200. July showed a transition and recorded 12 accesses
+later traced to [empty expansion space](#z80-bank-addresses) on
+the Right branch. No pair differed at field 6000, so use 4200 to
+test steering.
 
 The first-million scan still had 1,694 limits and nine earlier stops.
 Fourteen reports changed timing. Replaying the previous and new builds
@@ -2746,7 +2756,8 @@ Exhibition and one controller with the Bills visiting the Cowboys.
   defensive plays changed. The ball was on the 27 and 41 respectively.
 
 Both longer pairs had active FM and PSG. August 5 had no DAC writes.
-August 1 had 14,812 DAC writes but 12,590 unmapped Z80 accesses.
+August 1 had 14,812 DAC writes and originally reported 12,590
+[unmapped Z80 accesses](#z80-bank-addresses).
 The first came from PC `$0271` at banked address `$9A4A2C`.
 Later reads include `$47E0AB` from `$0283`. Sample addressing
 and fidelity remain open.
@@ -2798,6 +2809,92 @@ were 2,270,897 on December 2 at 2940 and 2,616,189 on January 8 at
 3560. The corresponding NFL counts at 3020 were 2,049,662 on August 1
 and 2,336,715 on August 5. These are activity checks. Sound fidelity,
 full games and season progress remain open.
+
+## Z80 bank addresses
+
+Use the [August 1 and 5](#nfl-95-august-1-and-5) Left tapes to
+3020. The [probe](README.md#stereo-capture) distinguishes accesses
+to an empty expansion window from unsupported bank transfers. The
+August 1 frame and stereo stream matched `72201e95` byte for byte.
+Of the 12,590 previously reported misses, 12,078 read empty space
+starting at `$47B181`. The other 512 are still unsupported. This
+change does not fix the sample playback.
+
+On August 1 the 68000 supplies `$1A5627` as the sample table base.
+The Z80 routine at `$1333` multiplies an index by 12, then copies
+a descriptor to `$1421`. At `$13B7` it adds the three-byte offset
+and two-byte skip to the base. The first offset is `$168`, enough
+for 30 descriptors before the sample bytes. A local transfer trace
+showed these source addresses in order after kickoff.
+
+| Index | Descriptor address | First sample address |
+| ---: | --- | --- |
+| 24 | `$1A5747` | `$1B33AB` |
+| 21 | `$1A5723` | `$1B0FE0` |
+| 48 | `$1A5867` | `$9A4A2C` |
+| 53 | `$1A58A3` | `$B98E67` |
+| 69 | `$1A5963` | `$47B181` |
+
+The final three addresses follow directly from interpreting sample
+bytes as descriptors. The Z80's first reported address, `$CA2C`,
+only identifies the offset within the selected bank. Why the
+program selected those indices still needs investigation.
+August 5 uploads the same `$1886` bytes of driver code. Its sequence
+data differs. For example, command 22 selects a one-track record
+on August 1, but the corresponding byte at `$1A2912` is `$33` on
+August 5. No descriptors were fetched on the August 5 tape.
+
+The [July Sub-Terrania](#sub-terrania-and-the-internal-h40-clock)
+Right replay at 6000 had 12 empty bank reads starting at `$7FFFFF`
+and zero remaining misses. The October build had neither. Both
+pictures matched their earlier replays. At 1800 on the movement
+tape, Sonic Crackers still had 320 local misses and Combat Cars
+still had two rejected FM writes.
+
+## Following single-color transitions
+
+On the [standard movement tape](#controller-comparisons), The Tick,
+Toy Story, Tyrants – Fight Through Time and WWF WrestleMania – The
+Arcade Game had single-color pictures at 1800. For a separate pair
+from power, use export NTSC, P2 released and the 288,000,000 limit.
+Press Start for six fields every 90 fields from 300 through 1020.
+Pulse B for six fields every 70 fields from 1370 through 3890.
+Hold Left or Right on 3951–4200. Leave other inputs released.
+
+| Retail build | Field 4200 |
+| --- | --- |
+| The Tick, USA | Characters moved to different positions on the bus. |
+| Toy Story, USA | Woody moved between the edge of the room and the desk lamp. |
+| Tyrants, USA | Different selection on the player screen. |
+| WWF WrestleMania – The Arcade Game, USA/Europe | Fighters together at the corner versus apart. |
+
+On The Tick, retain Left and press B for seven fields every 50
+fields from 4300 through 4650. Compare Left and Right on 4751–4920.
+Position and the HUD counters differed. On Toy Story retain Right.
+From 4300 through 5800 start a 70-field press every 100 fields.
+Hold Right with C on the first press, then Right with B and keep
+alternating. Compare Left and Right on 5941–6060. Woody moved in
+opposite directions near the shelves with three stars remaining.
+The same long input on The Tick gave a black picture at 6060
+and the Sega logo at 6840 after releasing the pad through 6690
+and holding Left or Right for the final 150 fields. The reason for
+that return is open.
+
+For Tyrants, retain Right through 4200 and pulse C for seven fields
+at 4310 and 4480. Hold Left on 4880–4959, Down on 5000–5025 and
+B on 5190–5198. This selects Play Island. Hold Up on 5480–5488,
+then B on 5550–5719. At 5780 the allocation had changed from
+zero to 98, leaving two in reserve. Hold Up on 5800–5837 and B
+on 5940–5948 to place the settlement. The island appeared at 6220
+and the population had grown to 100 at 6840. Holding Left on 6260–6274 and
+Down on 6320–6346 placed the cursor by the light bulb. Adding C
+on 6460–6466 gave the same picture as leaving it released at 6840.
+That comparison does not establish control of research.
+
+All four 4200 pairs had FM and DAC activity and zero unmapped
+Z80 transfers. These tests leave later progression and sound
+fidelity open. The full 1,703-file short scan and all four anchor
+pictures and sound counters at 6000 matched `72201e95`.
 
 ## Remaining groups
 

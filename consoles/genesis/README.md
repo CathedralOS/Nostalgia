@@ -165,6 +165,17 @@ Both count toward `unmapped`. Rejected FM writes also record the
 first latched register and value. Separate I/O ports read $FF and
 discard writes.
 
+The [bank decoder](core/audio/sound.omg) gives the cartridge the
+first chance to respond. If the [expansion window](core/linear.omg)
+at `$400000–$7FFFFF` is empty, Z80 reads return `$FF` and writes
+have no effect. The wait cost is unchanged. This follows the
+[default cartridge map](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L361-L371)
+and [unused bank handlers](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/membnk.c#L49-L62)
+in Genesis Plus GX. The MC68000 uses its own floating bus model.
+An unsupported register on a known board can still be a bank miss.
+The [probe](../../apps/genesis_probe/README.md#stereo-capture) reports
+both kinds of traffic separately.
+
 The [mixer](core/audio/audio.omg) produces a stereo pair every 1,008 master ticks, even during sound reset. Read `memory.sound.output.frames` for the cumulative count. For zero-based frame `n`, left and right start at `2 * (n % 2048)` in `output.pcm` as signed 16-bit samples stored in unsigned words. Drain once per field to avoid overwriting older pairs. The [probe](../../apps/genesis_probe/README.md#stereo-capture) can save a WAV. Analog filtering, resampling and live playback remain open.
 
 [Bus tests](tests/zbus.omg) exercise uploads and grants. [Sound tests](tests/sound.omg) cover execution, timing, shared RAM, interrupts, mixing and checkpoint isolation.

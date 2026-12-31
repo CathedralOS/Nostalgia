@@ -216,6 +216,17 @@ When present, `unused_reads` counts reads from the Z80's undriven
 `unmapped` caused by unsupported YM writes. `first_fm_address` and
 `first_fm_value` give the first rejected nine-bit register and byte
 in decimal. A missing counter means zero on this build.
+
+`bank_misses` counts the banked subset of `unmapped`.
+`first_bank_miss` records the first such 24-bit address in decimal,
+using the bank selected at the transfer. The earlier `first` field
+still uses the Z80's 16-bit address and can refer to a local fault.
+`empty_bank_reads` and `empty_bank_writes` count [unused expansion
+space](../../consoles/genesis/README.md) separately from `unmapped`.
+`first_empty_bank` gives the first address of either kind in decimal.
+Check both groups for unexpected sample pointers, as in the
+[NFL '95 trace](compatibility.md#z80-bank-addresses).
+
 YM `key_ons` counts writes raising at least one manual key.
 `csm_edges` counts chip sample edges with [automatic channel 3 keys](../../consoles/genesis/core/audio/YM2612.md#automatic-channel-3-keys)
 asserted, including adjacent edges. `dac_writes` counts DAC data
