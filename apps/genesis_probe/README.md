@@ -231,13 +231,14 @@ picture's dimensions and the cumulative sound counters.
 
 The output is a stream of consecutive P6 images. Each has its own
 header and may differ in dimensions. Some viewers only show the first
-image. The [splitter](split_series.py) writes one file per image in
+image. The [splitter](replays/capture.omg) writes one file per image in
 order, beginning with `00001.ppm`. Use new destinations for both steps.
 
 ~~~sh
-python apps/genesis_probe/replays.py --gameplay build/genesis/routes
+omega build --offline --build-dir build/replays apps/genesis_probe/replays/build.omg
+build/replays/omega-program --gameplay build/genesis/routes
 build/genesis/omega-program --series 300 5400 phantom.zip build/route.ppm 288000000 --tape build/genesis/routes/phantom-right-5400.pad
-python apps/genesis_probe/split_series.py build/route.ppm build/genesis/checkpoints
+build/replays/omega-program --split build/route.ppm build/genesis/checkpoints
 ~~~
 
 Use `--gameplay` for the [early and late direction checks](compatibility.md#direction-changes-before-and-after-transitions),
@@ -253,7 +254,8 @@ Use `--gameplay` for the [early and late direction checks](compatibility.md#dire
 [seaQuest DSV](compatibility.md#seaquest-dsv-and-chkw),
 [Soul Blade and Tekken Special](compatibility.md#fighting-game-cartridge-registers),
 [Streets of Rage 3 Stage 1 and Battle](compatibility.md#streets-of-rage-3),
-and [six further control checks](compatibility.md#from-menus-to-controlled-play)
+[six further control checks](compatibility.md#from-menus-to-controlled-play)
+and [R.B.I. Baseball](compatibility.md#rbi-baseball)
 in place of the default ten recordings. Use `--pal` for Sensible Soccer and Fantastic Dizzy
 and `--japan` for Sonic Eraser. Store the output
 locally. A 320×224 picture occupies 215,055 bytes. The splitter needs
@@ -265,17 +267,17 @@ reports an incomplete header or pixel payload and keeps complete images.
 
 ### Compare two recordings
 
-Use [compare_replays.py](compare_replays.py) with the capture interval
+Use the [replay tool](replays/main.omg) with the capture interval
 and two pairs of tape and series files. Use the same image, probe,
 region and reset options on both runs. For this comparison each tape
 must run exactly to the target. The two bytes per field determine
 the expected picture count, including the last partial interval.
 
 ~~~sh
-python apps/genesis_probe/replays.py --gameplay build/genesis/checks
+build/replays/omega-program --gameplay build/genesis/checks
 build/genesis/omega-program --series 150 7200 game.zip build/left.ppm 288000000 --tape build/genesis/checks/late-left-7200.pad
 build/genesis/omega-program --series 150 7200 game.zip build/right.ppm 288000000 --tape build/genesis/checks/late-right-7200.pad
-python apps/genesis_probe/compare_replays.py 150 build/genesis/checks/late-left-7200.pad build/left.ppm build/genesis/checks/late-right-7200.pad build/right.ppm
+build/replays/omega-program --compare 150 build/genesis/checks/late-left-7200.pad build/left.ppm build/genesis/checks/late-right-7200.pad build/right.ppm
 ~~~
 
 The JSON records SHA-256 for the tapes and series in argument order,
@@ -284,7 +286,9 @@ picture bytes. It rejects malformed streams, missing or extra pictures
 and differences before the first changed input. The files contain no
 field numbers or cartridge IDs. Keep the probe reports with the result
 to check the run settings. Inspect the scenes themselves for player
-control. Menu changes and delays can also cause differences.
+control. Menu changes and delays can also cause differences. The tool
+holds both series in memory during comparison. Allow about 21 MiB per
+100 pictures at 320×224 for each file.
 
 ## Stereo capture
 
@@ -353,12 +357,12 @@ bytes and tape when comparing runs.
 
 ### Generate the regression tapes
 
-Run the [generator](replays.py) from the repository root with a new
-output directory. It needs only Python and writes ten input files.
+Run the [generator](replays/routes.omg) from the repository root with a new
+output directory. It writes ten input files by default or 89 with `--gameplay`.
 
 ~~~sh
-python -m unittest discover -s apps/genesis_probe
-python apps/genesis_probe/replays.py build/genesis/pads
+omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
+build/replays/omega-program build/genesis/pads
 build/genesis/omega-program --frame 4200 game.zip build/left.ppm 288000000 --tape build/genesis/pads/left-4200.pad
 build/genesis/omega-program --frame 4200 game.zip build/right.ppm 288000000 --tape build/genesis/pads/right-4200.pad
 ~~~
@@ -370,7 +374,7 @@ The [late direction tests](compatibility.md#late-direction-tests) use
 `right-6060.pad`. Each longer tape continues **Right** at 4200.
 The four [anchor replays](#longer-gameplay-checks) use
 `sonic-6000.pad`, `ristar-6000.pad`, `shinobi-iii-6000.pad` and
-`gunstar-heroes-6000.pad`. The [tests](test_replays.py) compare each
+`gunstar-heroes-6000.pad`. The [tests](replays/tests.omg) compare each
 tape against the digest of the original recording.
 
 ## Checking player control

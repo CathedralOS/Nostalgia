@@ -2996,7 +2996,7 @@ on all five.
 ## Menu follow-up
 
 Generate the [gameplay pairs](README.md#capture-a-series-of-checkpoints)
-with `replays.py --gameplay`. Use export NTSC, 288,000,000 instructions
+with `build/replays/omega-program --gameplay`. Use export NTSC, 288,000,000 instructions
 and the interval and target below. Each row compares two tapes with
 identical inputs outside the indicated branch. Fields count from one.
 
@@ -3032,7 +3032,7 @@ the publisher sequence at 1950, title at 3000 and attract mode at 4200.
 
 For player control, start from power without a reset. Generate
 `hardball-watch-3480` and `hardball-swing-3480` with
-[`replays.py --gameplay`](replays.py). Both tap Start for six fields
+[`build/replays/omega-program --gameplay`](replays/main.omg). Both tap Start for six fields
 every 90 fields from 300 through 1020, then B for six fields
 every 120 fields from 1370 through 3050. Compare two runs with
 `--series 12 3480` and 288,000,000 instructions. Keep both pads released
@@ -3059,7 +3059,7 @@ pictures and sound counters matched.
 * Sensible Soccer - International Edition showed a region warning on
   export NTSC despite the UE header. Use `--pal --series 75 7350`,
   288,000,000 instructions and the `sensible-pal-left-7350` and
-  `sensible-pal-right-7350` tapes from [`replays.py --gameplay`](replays.py).
+  `sensible-pal-right-7350` tapes from [`build/replays/omega-program --gameplay`](replays/main.omg).
   Both chose a friendly between Malta and Nigeria and matched at 4800.
   Steering from 4801 moved the view in opposite directions at 4875.
   Steering again from 5531 followed by B at 5760 put the ball near
@@ -3091,7 +3091,7 @@ images compared with `55b04fa3`. Both versions reached the budget even
 before the change. The four 6000-field anchor pictures and sound
 counters matched.
 
-Generate the pairs below with [`replays.py --gameplay`](replays.py).
+Generate the pairs below with [`build/replays/omega-program --gameplay`](replays/main.omg).
 Replace SIDE with `left` or `right`. Use export NTSC, 288,000,000
 instructions and the indicated `--series` interval and target.
 
@@ -3163,7 +3163,7 @@ million at `$FF0010`. This was the only changed report among 1,703
 images compared with `b664cf15`. The Sonic, Ristar, Shinobi III and
 Gunstar Heroes pictures and sound counters matched at 6000.
 
-Generate the three tapes with [`replays.py --gameplay`](replays.py).
+Generate the three tapes with [`build/replays/omega-program --gameplay`](replays/main.omg).
 Use export NTSC, 288,000,000 instructions and `--series 90 4500` with
 `virtua-left-4500` and `virtua-right-4500`. Both entered the Beginner
 race and held B from 1700. All 25 pictures through 2250 matched.
@@ -3199,7 +3199,7 @@ audio fidelity, other courses and two-player operation remain open.
 ## Pause and character selection
 
 Generate the [gameplay tapes](README.md#replay-two-controllers) with
-`replays.py --gameplay`. Use `--series 120 3600` with `resume-left-3600`
+`build/replays/omega-program --gameplay`. Use `--series 120 3600` with `resume-left-3600`
 and `resume-right-3600`. Only Sonic Eraser needs `--japan` here.
 The standard intro left the first three games paused. One more Start
 at 1200 let play continue. The tapes first diverge at 2191 and
@@ -3363,7 +3363,7 @@ million with or without the [cartridge registers](../../consoles/genesis/core/SR
 | Soul Blade | Four empty reads beginning at `$400006`. The long read at PC `$9E6FE` used odd address `$37F03`. | The fixed outputs supplied the missing bytes. Both recordings reached 1800 with active FM and DAC. |
 | Tekken Special | Writes at `$400000` and reads at `$400002` went to the empty window. A scan at PC `$A4C6C` reached `$800000`. | Reset and repeated input strobes populated the latch. Both recordings reached 1800 with active FM and DAC. |
 
-Use `replays.py --gameplay` and `--series 150 4500` with
+Use `build/replays/omega-program --gameplay` and `--series 150 4500` with
 `bout-left-4500` and `bout-right-4500` on export NTSC. Both pairs
 matched through 1350. Starting at 1351, four horizontal holds
 change direction. The same action buttons remain pressed on both
@@ -3392,7 +3392,7 @@ and four 6000-field anchor pictures and sound counters were unchanged.
 ## Streets of Rage 3
 
 Ten of eleven US images reached sustained Stage 1 combat and responded
-to the second controller in Battle. Use `replays.py --gameplay` on
+to the second controller in Battle. Use `build/replays/omega-program --gameplay` on
 export NTSC with `--series 150` and the length in the recording name.
 The April 8 and later builds need longer to get through the introduction.
 
@@ -3463,7 +3463,7 @@ counts alone establishes control.
 
 ## Phantasy Star II
 
-Use `replays.py --gameplay` and `--series 150 6600` on export NTSC
+Use `build/replays/omega-program --gameplay` and `--series 150 6600` on export NTSC
 with `mota-left-6600` and `mota-right-6600`. The July 28 beta,
 original retail, Rev A and Steam Rev A all started a new game
 with the default name. Rolf and Nei left home together. The first
@@ -3511,7 +3511,7 @@ The probe leaves all three images unchanged.
 ## Direction changes before and after transitions
 
 Use export NTSC, 288,000,000 instructions and the [recording comparison](README.md#compare-two-recordings).
-The two new pairs come from `replays.py --gameplay`. They reuse the
+The two new pairs come from `build/replays/omega-program --gameplay`. They reuse the
 original inputs up to the indicated field, then add button presses
 and vary only P1's horizontal direction.
 
@@ -3562,6 +3562,41 @@ Genesis Plus GX. Barney also found the second child in the reference,
 but the butterfly differed. ClayFighter showed the same score at
 3000 with different animation timing. Later stages, timing and sound
 fidelity need further testing.
+
+## R.B.I. Baseball
+
+Generate [the recordings](replays/routes.omg) with
+`build/replays/omega-program --gameplay`. Run each Left/Right pair
+on export NTSC with `--series 150` and a 288,000,000 instruction limit.
+For example, the batting pair for R.B.I. 4 is `rbi4-left-4200.pad`
+and `rbi4-right-4200.pad`. For pitching use `rbi4-pitch-left-11700.pad`
+and `rbi4-pitch-right-11700.pad`. The beta uses the retail batting pair.
+
+| Image | Batting prefix | Pitching prefix | Pitching target | First change to P1 while pitching |
+| --- | --- | --- | ---: | ---: |
+| R.B.I. 3 (July 18 beta) | rbi3 | rbi3-beta-pitch | 6900 | 4501 |
+| R.B.I. 3 | rbi3 | rbi3-pitch | 6900 | 4501 |
+| R.B.I. 4 | rbi4 | rbi4-pitch | 11700 | 9301 |
+| R.B.I. '94 | rbi94 | rbi94-pitch | 14100 | 11701 |
+
+The batting pairs first change P1 at field 1951. In the beta, Left
+put the ball in play at 2250 while Right took an 89 MPH strike. The
+retail pictures first differed at 2400. Left reached the bottom of
+the first by 3750 while Right was still batting at 4200. In R.B.I. 4
+the extra Start presses cleared pitcher selection. At 3450 Left showed
+an out and Right showed the ball in play. In '94 the two positions
+were visible for Polonia at 2100 and Easley at 3450.
+
+The pitching pairs share the same batting inputs within each pair.
+The first differing pictures showed the pitcher on opposite sides
+of the mound at 4650, 9450 or 11850. In '94 the fielder was already
+at the ball on Right at 12150 while still running toward it on Left.
+All eight pairs matched at every checkpoint before the input changed.
+
+The four Right batting runs had FM and DAC activity through the run
+and zero unmapped Z80 accesses. The beta matched the reference at
+4200, but retail 3 and 4 differed in timing. Full games, timing and
+sound fidelity still need checking.
 
 ## Remaining groups
 
