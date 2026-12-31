@@ -9,24 +9,10 @@ Run from the Nostalgia root with Silicon checked out alongside it.
 $omega = (Get-Command omega -CommandType Application).Source
 & $omega build --offline --compare-tests --build-dir build/nes-jit/product apps/nes/jit/build.omg
 $runner = (Resolve-Path build/nes-jit/product/nostalgia_nes_jit.exe).Path
-python apps/nes/jit/verify.py $runner --omega $omega --warm 10 --frames 30 --render 1
 $cache = Join-Path $env:LOCALAPPDATA 'Nostalgia/nes-packs'
-python apps/nes/jit/verify.py $runner $rom --omega $omega --pairs 2 --cpu 20 --cache $cache
-python apps/nes/jit/cache_test.py $runner --omega $omega
 ```
 
-Set `$rom` to a local iNES file. Omitting it runs an in-memory test
-program written to a temporary NROM image. [verify.py](verify.py)
-compares the endpoint report and a rolling digest over each field's
-snapshot hash, pixel and emphasis buffers and PCM buffer. It requires
-both accelerated paths to retire work. Use `--render 1` to check rendered
-output. Timing rounds disable per-field auditing and still compare
-endpoints. On Windows, `--cpu 20` pins to logical CPU 20 and prints
-whole-process cycles. It also samples the Windows process cycle counter
-when the runner prints `measuring`, after warmup and compilation.
-The difference through process exit includes final reporting and cleanup.
-The marker is read asynchronously, so use sufficiently long runs.
-Choose a valid logical CPU for the host.
+Set `$rom` to a local iNES file. Compare endpoint hashes across tiers and check that accelerated paths retire work.
 
 ## Direct invocation
 
@@ -51,16 +37,12 @@ and consume input normally. Pass zero warmup to the direct runner to
 start timing immediately with an existing profile. For a different
 workload on the same image, use a fresh directory to train a new profile.
 **Anyone who can write the cache can run code as you.**
-Omit the last argument to compile on each launch. The verifier defaults
-to a temporary cache shared by its own subprocesses. Use `--cache` to
-retain it between runs. Each timed Tier 2 process must restore both records.
-[cache_test.py](cache_test.py) checks cold loads, hits, damaged and
-truncated files, code changes, zero warmup and live compiled links.
+Omit the last argument to compile on each launch. Check both records when measuring a warm cache.
 
 Missing candidates or a failed build or load select Tier 1.
 Check `native_ops` and `cached_ops` for the measured window. Divide
 `ticks` by `hz` for measured seconds. The separate `compile_ticks`
-(`build` in the verifier) covers profile lookup, source generation,
+covers profile lookup, source generation,
 cache lookup, compilation on a miss and library loading. A successful
 restore reports `cache_hit=1`. The independent `profile_hit` flag
 records successful profile reconstruction. A profile hit can still
@@ -197,8 +179,7 @@ warmup gave 4.89x burst by CPU cycles.
 | Super Mario Bros. 3 | 3313.7 | 707.6 | 625.9 | 5.29x | 1.13x | 1514.1 |
 
 [All 148 timing samples](window-benchmark.csv) include intermediate
-trials. Use `--pairs 3` with the verifier command above to repeat the
-final comparison. The table uses the `full` rows for `final7`, six
+trials. The table uses the `full` rows for `final7`, six
 runs per tier per game. Tier 2 ranged from 513 to 538 Mcycles on
 Contra and 619 to 640 Mcycles on Mario. The separate `final7` paired
 round compares the previous Tier 2 build (`final6`) with this one.
@@ -425,8 +406,6 @@ The geometric mean was 3.04x burst and 1.06x Tier 1. Mario missed the
 3x wall target. Its Tier 1 and Tier 2 wall times were effectively tied.
 The larger scheduling windows help both tiers. Mario took 1,494 compiled
 links per sample and Contra had no compatible links in the frozen pack.
-The synthetic link program in [cache_test.py](cache_test.py) exercises
-forwarding through a shared zero-page cell.
 
 | Image | Burst Mcycles | Tier 1 Mcycles | Tier 2 Mcycles | Tier 2 / burst work per cycle |
 | --- | ---: | ---: | ---: | ---: |

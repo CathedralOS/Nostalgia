@@ -46,8 +46,7 @@ The [probe](../../apps/xbox360_probe/disc.omg) shows the complete loop.
 
 ## Present a frame
 
-The [Copperwing guest](../../tools/xbox360/copperwing/README.md) uses the
-[video port](core/video.omg). The board links paired slot and thunk records
+Guests use the [video port](core/video.omg). The board links paired slot and thunk records
 from one xboxkrnl.exe library. Entering a linked thunk consumes one tick
 and returns to LR. The following steps describe the supported guest contract.
 

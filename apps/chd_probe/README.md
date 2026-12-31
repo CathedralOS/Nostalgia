@@ -2,33 +2,6 @@
 
 This opt-in Windows x86-64 probe reads CHD v5 media using a native [libchdr](https://github.com/rtissera/libchdr/tree/72db197125ab29f1ef3bec4066884ec0e10851c8) build. The native dependency is confined to [host/chd](../../host/chd). No external DLL is required for the pure [track](../../media/discs/formats/chd_tracks.omg) and [ISO 9660](../../media/discs/formats/iso9660.omg) tests.
 
-## Dreamcast compatibility sweep
-
-After [building the probe](#build-and-run), use [sweep.py](sweep.py) with Python 3.10 or later. Keep the inventory, results and PNGs under an ignored local directory. The example uses an existing directory of top-level CHDs in `$library`.
-
-```powershell
-$probe = 'build/chd-probe/omega-program.exe'
-$inventory = 'build/images.csv'
-python apps/chd_probe/sweep.py inventory --library $library --inventory $inventory
-python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/baseline --jobs 2
-python apps/chd_probe/sweep.py report --inventory $inventory --out build/baseline
-```
-
-The inventory is created once. It records the size and v5 header digest where readable, without verifying every hunk. Filename tags are hints. Each regional release, disc, demo and unreadable entry retains its own row. Use a separate local catalog for reviewed game identities and non-game media. Image counts alone cannot establish unique game coverage.
-
-Each worker launches a fresh direct-entry process with `--gdrom-g2apro-zero-pad-extended --with-flash --dump-field` and no input. This profile uses synthetic services and assumed register behavior. The default 65 million instructions are for finding early stops. A timeout measures host wall time. Repeat the command to resume after interruption. Use one writer per output directory. The runner checks the inventory, probe, adjacent chdr.dll, profile, budget and timeout before reusing results. Use a new directory for each changed configuration. Use `--retry` with `--match` to replace a subset in place.
-
-```powershell
-python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/ta --previous build/baseline --stop 'bus fault 0xA05F8144' --stop 'bus fault 0xA05F8140'
-python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/long --match Troia --steps 700000000 --timeout 600
-python apps/chd_probe/sweep.py run --inventory $inventory --library $library --probe $probe --out build/seeded --with-zero-sq --previous build/baseline --stop 'unsupported instruction 0x0083'
-python -B apps/chd_probe/test_sweep.py
-```
-
-The default leaves the initial store queue contents unknown. The last sweep example retries one encoding of SH-4 PREF with both queues initialized to zero. This models a bootstrap assumption. Keep those results separate when counting boots. The report prints the launch profile recorded in `run.json`.
-
-A numbered JSON file records the stop and any scanout observation for that zero-based row. A nonuniform composed field also gets a PNG for review. A candidate, a successful process exit or a budget stop alone never establishes a boot. Inspect the screen, reproduce it from disc in another directory and record the field hash, milestone, profile and required input locally. Distinguish startup prompts from title, menu and gameplay.
-
 ## Initial store queue contents
 
 To probe a missing [ROM font vector](../../consoles/dreamcast/README.md#optional-rom-font-vector), append `--with-romfont` after any flash and queue options and before tracing or field capture. For example, `65000000 --gdrom-g2apro-zero-pad-extended --with-flash --with-romfont --dump-field` enables address lookup and locking. No font data is supplied. The sweep runner accepts the same flag and records it in the launch profile. Use a fresh output directory when changing it.
@@ -110,13 +83,13 @@ When Dreamcast execution stops on an unsupported `0xFxxx` instruction, the probe
 
 Append `--dump-field` to an explicit GD-ROM budget and profile to sample the displayed field at the stop. Use `--dump-opaque` separately to replay the current PowerVR list without the translucent layer. Both support up to 4,294,967,295 steps and are mutually exclusive with tracing. Replay copies VRAM into the now idle sector workspace after execution. It requires matching RGB565 display and render targets and a valid list. It reports the scene as an opaque replay because the current list may differ from the last completed draw.
 
-Each dump includes up to 32 hexadecimal ARGB words per `ARGB` line. Pipe the report into [field.py](field.py) to write a new PNG and print a SHA-256 over the unpadded A,R,G,B bytes in row order. The converter rejects incomplete dumps and existing output files. From the repository root after building the probe above, use your own CHD path.
+Each dump includes up to 32 hexadecimal ARGB words per `ARGB` line. The checksums below cover the unpadded A,R,G,B bytes in row order. Use your own CHD path.
 
 ```powershell
 $disc = 'D:\Games\Sekai Fushigi Hakken! Troia (Japan).chd'
 $probe = './build/chd-probe/omega-program.exe'
-& $probe $disc 700000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-field | python apps/chd_probe/field.py build/troia-field.png
-& $probe $disc 165000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-opaque | python apps/chd_probe/field.py build/troia-opaque.png
+& $probe $disc 700000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-field
+& $probe $disc 165000000 --gdrom-g2apro-zero-pad-extended --with-flash --dump-opaque
 ```
 
 The two commands capture different points in startup. They require Silicon's SH-4 FIPR support. With a local disc, synthetic flash and the experimental AICA profile, these were the observations.

@@ -4,19 +4,16 @@ Use [main.omg](main.omg) to warm one headless console from a tape and [search.om
 
 ## Run a trial
 
-From the Nostalgia root, use Omega `05825ff962779` and the sibling Silicon checkout described in the [player guide](../../../docs/snes/README.md). The smoke test generates its own tiny cartridge. The gameplay examples require your own US Super Mario World image.
+From the Nostalgia root, use Omega `05825ff962779` and the sibling Silicon checkout described in the [player guide](../../../docs/snes/README.md). The gameplay examples require your own US Super Mario World image.
 
 ```powershell
 omega build --offline --compare-tests --build-dir build/snes/search apps/snes/search/build.omg
 $app = "build/snes/search/nostalgia_snes_search.exe"
-python apps/snes/search/smoke.py $app
 $rom = "Super Mario World (USA).zip"
 & $app verify 64 26 8 2934 148 tests/snes/island.sgc $rom
 & $app verify 4096 1 24 2934 148 tests/snes/island.sgc $rom
 & $app compact 4096 1 24 2934 148 tests/snes/island.sgc $rom
 & $app tier1 4096 1 24 2934 148 tests/snes/island.sgc $rom
-python apps/snes/search/benchmark.py $app $rom --count 2048 > build/snes/short.csv
-python apps/snes/search/benchmark.py $app $rom --count 64 --fields 26 > build/snes/long.csv
 ```
 
 ```text
@@ -32,22 +29,15 @@ nostalgia_snes_search compare2 COUNT FIELDS THREADS WARMUP WRAM_OFFSET TAPE IMAG
 
 ## Share work before input
 
-For large searches from a single checkpoint, try `--share-prefix`. Append it last on the raw executable after any compiler, pack and cache arguments. It works with compact, Tier 1, Tier 2 and their verification modes. The full interpreter reference always starts at the original checkpoint. To compare both paths in the same process, use the benchmark with `--reuse-pack`.
-
-```powershell
-python apps/snes/search/benchmark.py $app $rom --threads 24 --skip-full --reuse-pack --omega $omega --share-prefix --parallel-only --count 4096 --fields 1
-python apps/snes/search/benchmark.py $app $rom --threads 24 --skip-full --reuse-pack --omega $omega --share-prefix --count 256 --fields 26
-```
+For large searches from a single checkpoint, try `--share-prefix`. Append it last on the raw executable after any compiler, pack and cache arguments. It works with compact, Tier 1, Tier 2 and their verification modes. The full interpreter reference always starts at the original checkpoint.
 
 The [coordinator](prefix.omg) walks the first field with two connected neutral pads. While the strobe stays low, reads use bits already in the shift register. It excludes the step that raises either latch, changes the poll count or finishes the field. This also covers a short pulse that begins and ends within one step. A second walk reconstructs the state just before that step with the original polling history and remaining watchdog. The sound CPU catches up to that master clock and the PCM cursor stays at the previous field boundary. All workers restore this extra immutable checkpoint, apply their own buttons and finish the field. Subsequent fields run in full.
 
 An already high latch, an immediate observation or a noncompact board leaves the original checkpoint in use. No mid-field state is written to disk. `prefix_cycles` counts shared master clocks per ticket. `prefix_ticks / hz` measures one-time host preparation separately. Include that cost once when estimating total batch time. Only the first field is shared, so longer branches amortize less work per field.
 
-With both flags the CSV pairs each original `base-` mode with its shared counterpart and reverses all eight rows on alternate rounds. Both use the same pack and worker count. Without `--reuse-pack` each timed mode runs in its own process. `--profile` always measures the original compact workload.
-
 ## Where time goes
 
-Add `--profile` to the Python benchmark or run `profile COUNT FIELDS 1 WARMUP WRAM_OFFSET TAPE IMAGE` directly. The [diagnostic runner](costs.omg) replays each ticket with compact restore, checks its state and PCM evidence against the full serial interpreter and reports raw host ticks at `hz`. The benchmark checks the ordered digest and prints microseconds per field. Separate throughput runs use the ordinary field loop without timers.
+Run `profile COUNT FIELDS 1 WARMUP WRAM_OFFSET TAPE IMAGE` directly. The [diagnostic runner](costs.omg) replays each ticket with compact restore, checks its state and PCM evidence against the full serial interpreter and reports raw host ticks at `hz`.
 
 The mutually exclusive spans cover restore, CPU and bus work, DMA and HDMA, steps touching sound ports, multi-step polling, field completion and PCM hashing. A port step includes the instruction that caused the sync. Field completion includes sound catch-up and any field-end coprocessor sync. Headless execution skips picture output. PPU registers and beam events are charged to the step that runs them. Host preemption and a timer pair per step can skew these wall-clock proportions. The `steps` counter counts field-loop calls. `transfers` charges the full number of steps consumed by batched DMA, including each transferred byte. Use `port_cycles / sound_cycles` for the exact fraction of emulated sound cycles executed before field completion.
 
@@ -79,30 +69,17 @@ The [coordinator](main.omg) profiles tickets 0 and 1 for up to eight fields each
 
 For a direct-mapped cartridge, both tiers can read absolute and indexed table operands from the same immutable upper bank that supplies the instructions. The complete operand must fit, the data bank must match and each byte costs the current fetch price. An unhandled transfer goes back through the normal storage or bus path. Generated blocks borrow the worker’s current ROM view and never embed table values.
 
-By default a fresh process builds a fresh pack. To reuse compiled code across processes, add `--pack-cache` to a benchmark command. For example, run this twice with a directory writable only by you.
-
-```powershell
-python apps/snes/search/benchmark.py $app $rom --omega $omega --pack-cache $privateCache --reuse-pack --skip-full --threads 24 --count 256 --fields 26
-```
-
-The benchmark scopes the directory to the OS, architecture and SHA-256 digests of the compiler and runner binaries. The raw executable expects an existing directory already scoped to those versions. Treat its contents as executable code. The [host cache](../../../host/tier2/pack_cache.omg) detects accidental corruption. It cannot authenticate a malicious writer. On damage it can publish a replacement beside the old file using up to two alternate names.
+For cross-process reuse, choose a private cache directory scoped to the OS, architecture and compiler and runner versions. Treat its contents as executable code. The [host cache](../../../host/tier2/pack_cache.omg) detects accidental corruption. It cannot authenticate a malicious writer. On damage it can publish a replacement beside the old file using up to two alternate names.
 
 Each process still profiles the checkpoint and regenerates the dispatch table. Identical generated source and build plan can reuse a checked image. `pack_hit=1` identifies rows backed by that image. The verification process can prime the cache for later timed processes. With `--reuse-pack` all native rows in one comparison share one preparation.
 
 Code outside the profiled set, refused data transfers and blocks too close to an event continue through Tier 1 and the interpreter. A checkpoint with no eligible blocks needs no compiler and reports zero slots. The benchmark rejects that case when measuring Tier 2. `tier2_calls` counts attempts including guard exits, and `tier2_ops` counts retired native instructions. `tier1_ops` excludes native instructions. `tier2_links` counts additional blocks that committed inside a native call. A target that fails its guard adds no link.
 
-For matched comparisons, `--reuse-pack --skip-full --omega $omega` runs `compare2` after the separate verification passes. A worker count shares one warm-up and compilation across all timed rounds. Every round runs compact, Tier 1, single-block Tier 2 and chained Tier 2, reversing the order on alternate rounds. The single-block control uses the same compiled entries and limits each call to one block. Each measurement starts with a new team, the same checkpoint and cold Tier 1 caches. The two native rows repeat the one preparation cost for that process. Valid round counts are 1 through 65535. Omit `--reuse-pack` for fresh-process timings.
-
-```powershell
-$omega = (Get-Command omega).Source
-python apps/snes/search/smoke.py $app --omega $omega
-python apps/snes/search/benchmark.py $app $rom --omega $omega --threads 24 --skip-full --count 4096 --fields 1 --parallel-only
-python apps/snes/search/benchmark.py $app $rom --omega $omega --threads 24 --skip-full --count 256 --fields 26
-```
+Run `compare2` after verification. A worker count shares one warm-up and compilation across all timed rounds. Every round runs compact, Tier 1, single-block Tier 2 and chained Tier 2, reversing the order on alternate rounds. The single-block control uses the same compiled entries and limits each call to one block. Each measurement starts with a new team, the same checkpoint and cold Tier 1 caches. The two native rows repeat the one preparation cost for that process. Valid round counts are 1 through 65535.
 
 ## Reading the benchmark
 
-The [benchmark script](benchmark.py) verifies the batch, alternates measurement order and checks the winner, score range and ordered digest across restore modes and worker counts. `ticks / hz` measures the scored batch including dispatch, rollback, simulation, reduction and any verification hashing. It excludes warm-up, profiling, compilation, worker startup, the serial reference, a separate probe and shutdown. `compile_ticks / hz` measures source generation, cache lookup, any compilation and image loading separately. It excludes launcher hashing and profile sampling. Use `--skip-full` to compare compact and Tier 1 with identical rollback. Add `--parallel-only` to omit single-thread timings. Verification always runs before the timed trials. The common digest omits the verification-only state hash.
+Compare the winner, score range and ordered digest across restore modes and worker counts. `ticks / hz` measures the scored batch including dispatch, rollback, simulation, reduction and any verification hashing. It excludes warm-up, profiling, compilation, worker startup, the serial reference, a separate probe and shutdown. `compile_ticks / hz` measures source generation, cache lookup, any compilation and image loading separately. It excludes launcher hashing and profile sampling.
 
 `probe_ticks` times a separate batch with the same ticket count, dispatch, restoration and score reads but no field execution or reduction. Its ratio to batch time estimates the scale of rollback overhead. A second control, `dispatch_ticks`, runs the same worker queue and score reads with restoration disabled. It follows the restore probe, so it can benefit from warm workers. Cache residency and scheduling can differ between epochs. Compare medians rather than treating their difference as exact copy time. The [fleet scene timer](../fleet/README.md) measures synchronous whole-fleet restores and has different semantics.
 
@@ -137,13 +114,6 @@ The short case cleared its target in all three Tier 1 trials, ranging from 17,69
 
 Serial verification reported zero mismatches for both workloads. Their ordered digests were `1242888874546029349` and `778764332017868111`. The 24-thread verification passes retired 14,915,584 and 14,057,911 lifted instructions respectively. Counts can vary with cache replacement and worker scheduling. F-Zero also matched serial execution for 16 eight-field branches at field 1490. The Star Fox check at field 180 used full rollback and retired zero lifted instructions as expected for Super FX.
 
-To repeat the two comparisons, use the executable and image from the example above.
-
-```powershell
-python apps/snes/search/benchmark.py $app $rom --threads 24 --skip-full --count 4096 --fields 1 --parallel-only
-python apps/snes/search/benchmark.py $app $rom --threads 24 --skip-full --count 256 --fields 26
-```
-
 ### Generated Omega comparison
 
 The commands under [Generated Omega packs](#generated-omega-packs) use the same island checkpoint, image, compiler and ticket sets as the Tier 1 comparison. The table gives medians of three alternating runs per case on the shared Windows x86-64 host. Concurrent builds put the host under heavy load. Even compact rollback reached only 7,462 candidates/s here versus 18,250 in the earlier run. Use the controls from this table when comparing modes. The timing run used the stack-capable build before formatting and an explicit fallback check. The final build repeated both parity checks.
@@ -161,11 +131,6 @@ Both Tier 1 and Tier 2 matched all 4,352 serial results and the two ordered dige
 ### Native chaining comparison
 
 Repeat the island workloads with the same compiler and ROM as above. The current pack selects up to 96 entries. Earlier 32-entry results also used a narrower instruction set. Use the single-block column to isolate the effect of linking within the new pack.
-
-```powershell
-python apps/snes/search/benchmark.py $app $rom --omega $omega --threads 24 --skip-full --reuse-pack --count 4096 --fields 1 --parallel-only
-python apps/snes/search/benchmark.py $app $rom --omega $omega --threads 24 --skip-full --reuse-pack --count 256 --fields 26
-```
 
 Three alternating rounds on Windows x86-64 with concurrent builds gave these medians. The host reported 100% CPU use before timing. The measurements used the initial two-pointer loader. The PR integrates the same calling convention with the shared host compiler and loader.
 
