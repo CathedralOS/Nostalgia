@@ -19,6 +19,7 @@ build/genesis/omega-program --japan --frame 900 game.zip build/domestic.ppm
 build/genesis/omega-program --rev1 --frame 3000 game.zip build/rev1.ppm 288000000 --tape build/rev1.pad
 build/genesis/omega-program --base --frame 1800 bundle.zip build/base.ppm 96000000 --tape build/start.pad
 build/genesis/omega-program --slot2 --batch 1000000 bundle.zip
+build/genesis/omega-program --ram128 --frame 600 prototype.zip build/prototype.ppm 96000000 --tape build/prototype.pad
 build/genesis/omega-program --jenesis --frame 3600 collection.zip build/collection.ppm 288000000 --tape build/play.pad
 build/genesis/omega-program --md-tail --batch 1000000 split.zip
 build/genesis/omega-program --block16 --frame 1800 grouped.md build/grouped.ppm
@@ -40,6 +41,15 @@ reset and does not run system firmware. Some programs never write
 those words and will fault on video access in this mode. Record
 the `rev1` report label with the tape. The fleet runner uses revision
 zero.
+
+Use `--ram128` after any region and revision options to supply
+[volatile cartridge RAM](../../consoles/genesis/core/SRAM.md#volatile-cartridge-ram)
+at `$3E0000–$3FFFFF` for a linear image missing its RAM descriptor.
+It applies to the entire invocation. Choose it separately from slot,
+opcode and lane options. Existing RAM or EEPROM declarations, special
+mappers and conflicting ROM ranges give error 3. The default follows
+the cartridge wiring and header. Record the `ram128` label with the
+input tape because an ordinary ROM can run a different program path.
 
 Batch mode takes an explicit instruction limit followed by one or more paths.
 It processes them sequentially in one process. Every cartridge gets a fresh
