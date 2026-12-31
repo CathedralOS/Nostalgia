@@ -4187,6 +4187,37 @@ showed FM activity.
 
 These checks leave stage completion, later maps and sound quality open.
 
+## Interrupted sound driver uploads
+
+Where in the World Is Carmen Sandiego can run the Z80 and accept
+thousands of YM data writes without producing any sound. The startup
+timing matters in both releases. Use export NTSC, revision zero,
+`--series 120 1200` and a 288,000,000 instruction limit. Leave P2
+released. On P1 press Start for six fields every 90 fields from the
+indicated first press through the last press at or before field 1020.
+The 300 run uses the first 1200 fields of `control-1800.pad`.
+
+| Image | First Start | Dropped RAM writes | First address | Bank reads | FM key-ons | DAC writes |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| Brazil | 300 | 651 | `$A001B3` | 0 | 0 | 0 |
+| Brazil | 130 | 0 | — | 13121 | 407 | 13118 |
+| USA, Europe | 300 | 0 | — | 13121 | 407 | 13118 |
+| USA, Europe | 130 | 645 | `$A001B9` | 0 | 0 | 0 |
+
+In a local trace of the first run the MC68000 began the 1086-byte
+driver copy at field phase 695832 master ticks. During vertical blank
+the guest wrote zero to `$A11100` before resuming the copy. The next
+write at phase 772559 targeted `$A001B3`. The remaining transfers
+through `$A0043D` lacked a grant. The Z80 later executed zero-filled
+RAM. With the earlier input, the copy started at phase 432560 and
+finished without losing the bus. Both runs had zero unmapped Z80
+transfers. The [probe](README.md) now counts the main CPU's dropped
+RAM writes separately.
+
+These are replay results on the current [bus timing model](../../consoles/genesis/PROVENANCE.md#sound-bus).
+Whether the same interrupt overlaps the upload on hardware is open.
+The four 6000-field anchors retained their pictures and sound reports.
+
 ## Mixed output during replays
 
 The [paired probe](README.md#capture-paired-recordings-in-a-batch)
@@ -4261,7 +4292,7 @@ prototype showed the Quarry 1 password. Together with the seven
 earlier images above, Demolition Man beta on revision zero and
 Busytown Alt 1, these account for 15 of the 19 silent 3600 pairs.
 The other four were Phantasy Star II Virtual Console, Sonic Jam 6,
-R.B.I. Baseball 4 and Where in the World Is Carmen Sandiego (Brazil).
+R.B.I. Baseball 4 and [Where in the World Is Carmen Sandiego (Brazil)](#interrupted-sound-driver-uploads).
 Check intended sound separately from the controller results.
 
 ## Remaining groups
