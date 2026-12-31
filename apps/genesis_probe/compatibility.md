@@ -4032,6 +4032,26 @@ the run ended. Pictures differed at all 47 checkpoints from 2430
 through 4500 and all 38 from 4635 through 6300, including the code
 screen after both runs ended.
 
+### Spinball and the compilations
+
+Use the same export NTSC setup with [generated pairs](README.md#generate-the-regression-tapes)
+every 90 fields. Each continuation replays the original Right branch
+before changing direction again.
+
+| Images | Pair and continuation | Evidence |
+| --- | --- | --- |
+| Sonic Spinball, September 22 Sega Channel, October beta and retail | `retry`, `retry-late` | In all three, Left stayed by the water while Right entered the tables and hit a worm. On the next life Left showed 462,500 and Right 487,500 at 8100. |
+| Sonic Classic Heroes | `retry`, `retry-late` | The team moved through Green Hill. Left restarted the act while Right kept going. |
+| Sonic All-Stars and Sonic Compilation Rev A | `resume`, `resume-late` | Both ran Sonic 1. The second turn sent Left back toward the flowers while Right reached a loop. |
+
+In Spinball the picture stayed common through 5940 after the second
+change at 5401, then differed at all 24 checkpoints from 6030 through
+8100. All three had FM and DAC activity with PSG writes but no active
+PSG samples. Classic Heroes differed from 5490 through 8100. The other
+two differed from 5130 through 7200. All 24 runs reached their target
+without dropped sound RAM writes or unmapped Z80 accesses. Check the
+other compilation selections separately.
+
 ## ATP Tour Championship Tennis
 
 Use export NTSC and the [gameplay recordings](README.md#generate-the-regression-tapes).
@@ -4217,6 +4237,57 @@ RAM writes separately.
 These are replay results on the current [bus timing model](../../consoles/genesis/PROVENANCE.md#sound-bus).
 Whether the same interrupt overlaps the upload on hardware is open.
 The four 6000-field anchors retained their pictures and sound reports.
+
+### Witness interviews and flights
+
+Generate the [investigation tapes](README.md#generate-the-regression-tapes)
+and compare at 90-field intervals on export NTSC, revision zero.
+Use `case-early` and `flight-early` for Brazil, `case` and `flight`
+for USA, Europe. These start at 130 and 300 respectively, using the
+two successful upload timings above. Enter a new detective, start
+the assignment and open the investigation menu. At 3501 Up selected
+the exit. Down led to a flight attendant in Buenos Aires and an
+archivist in Moscow. Both Down runs advanced the clock from 9 to
+11 a.m. and produced 884 fields with varying stereo output, compared
+with 826 on Up. All 22 pictures from 3510 through 5400 differed.
+
+Repeating Down and then changing the flight selection at 6211 gave
+different destinations and local times by 7200.
+
+| Starting city | Left | Right |
+| --- | --- | --- |
+| Buenos Aires | New York, 3 p.m. | Budapest, 4 p.m. |
+| Moscow | New York, 4 p.m. | New Delhi, 2 p.m. |
+
+Both pairs differed at all 31 checkpoints from 6300 through 9000.
+The four flight runs each had 1070 fields with varying stereo output
+and 38,581 DAC writes. None of the eight runs dropped sound RAM writes
+or reported unmapped Z80 transfers. Warrant issuance, catching the
+suspect, returning detectives and sound fidelity remain open.
+
+## Where in Time Is Carmen Sandiego
+
+Use the [time tapes](README.md#generate-the-regression-tapes) with
+90-field checkpoints, export NTSC and P2 released. Take the elevator
+to Personnel on floor two, sign up as a new detective and follow the
+alert to Mexico. The two tests change only the direction at one point
+in the case, keeping subsequent button presses identical.
+
+* At field 10111 Left selected Travel. The detective went to France
+  and learned about the suspect's hair from a witness. Right opened
+  Data and changed a suspect detail while staying in Mexico. All
+  48 checkpoints from 10170 to 14400 differed.
+* Repeat Left through 14400. Reopen Search and change direction at
+  14941. Up moved to Travel and the detective visited a different
+  period in France. Down selected Informant and led to clues from
+  a barber and a soldier. All 34 checkpoints from 15030 through
+  18000 differed. Moving the pointer before reopening Search in
+  an earlier trial changed only its position.
+
+All four runs reached the target with varying stereo output through
+the last field, active DAC and PSG samples, no dropped sound RAM
+writes and no unmapped Z80 transfers. Completing the case and
+resuming a career remain unchecked.
 
 ## Mixed output during replays
 

@@ -492,7 +492,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 171 with `--gameplay`.
+output directory. It writes ten input files by default or 183 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -565,6 +565,18 @@ pairs append `-left` or `-right` and the field count, as in
 | `dump-late`, `dump-beta-late` | 9000 | 90 | 6661 | Continue the corresponding Left run through 6300, then move Down before steering. |
 | `sphere` | 4500 | 45 | 2381 | With Sonic 1 attached, press A+B+C then Start to enter Blue Sphere. |
 | `sphere-late` | 6300 | 45 | 4591 | Continue `sphere-right` through 4500, then turn again. |
+
+For [Carmen Sandiego](compatibility.md#witness-interviews-and-flights)
+use interval 90. In Where in the World use the early tapes for
+Brazil and the ordinary ones for USA, Europe. For Where in Time
+use the last two pairs. All three releases start with a new detective.
+
+| Tape stem | Fields | First P1 difference | What to check |
+| --- | ---: | ---: | --- |
+| `case-early`, `case` | 5400 | 3501 | Compare `-up` with `-down` for the exit and witness interview. |
+| `flight-early`, `flight` | 9000 | 6211 | Continue Down, then compare `-left` with `-right` for the destination and clock. |
+| `time` | 14400 | 10111 | Compare `-left` and `-right` for Travel and Data in Mexico. |
+| `time-late` | 18000 | 14941 | Continue Left to France and compare `-up` and `-down` in the search menu. |
 
 ## Checking player control
 
