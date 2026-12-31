@@ -298,8 +298,18 @@ documents these layouts by stored and calculated ROM checksums. Compare
 and [PicoDrive's latch masks](https://github.com/notaz/picodrive/blob/master/pico/carthw.cfg#L418-L462).
 Only the documented register words are decoded here. Wider mirrors,
 the undriven low lane (modeled as zero) and word writes to the byte
-latches need hardware confirmation. Unselected addresses, instruction
-fetches and writes to fixed outputs still fault.
+latches need hardware confirmation.
+
+For partial fixed outputs, unpopulated words inside the four-word
+block leave the CPU bus undriven. The board uses the same next-word
+approximation as an empty expansion slot and counts the read. For
+example a board with only the `$C9` output drives `$400004` and leaves
+`$400006` open. See the [register selection](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L198-L209),
+[unmatched reads](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L2327-L2341)
+and [bus sampling](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/mem68k.c#L42-L62)
+in Genesis Plus GX. This is an emulator comparison. The physical
+boards have not been measured. The fallback does not apply to writes,
+instruction fetches, DMA or addresses outside the block.
 
 For the [two fighting games](../../../apps/genesis_probe/compatibility.md#fighting-game-cartridge-registers)
 the CRC identifies different circuits at the same addresses.

@@ -3652,6 +3652,24 @@ three rows still matched. All 14 pictures from 2100 through 4050
 differed. Both runs produced FM and DAC activity with zero unmapped
 Z80 accesses. This checks the two extra ports at registration only.
 
+## Partial cartridge outputs
+
+On 16 Zhang Mahjong II (Taiwan), use export NTSC, the `move-left-3600`
+and `move-right-3600` recordings, and 300-field checkpoints. Both runs
+previously stopped at 2381, before the inputs diverged. A separate
+`--series` run on `2417db89` reproduced all seven completed pictures
+and the read fault at PC `$1626`, opcode `$3039`, after 24,296,129
+instructions. The board drives `$400004`. The CPU read `$400006`.
+
+With [unconnected outputs](../../consoles/genesis/core/SRAM.md)
+returning the prefetched word, each run logged one empty read at
+`$400006` and reached 3600. The first nine pictures matched across
+the pair. After P1 changed at 2701 the hand cursor pointed at
+different tiles at 3000, 3300 and 3600. Both runs recorded FM, DAC
+and PSG activity with no unmapped Z80 accesses. This demonstrates
+tile selection movement. A completed hand and audio fidelity still
+need verification.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
