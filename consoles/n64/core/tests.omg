@@ -2893,3 +2893,91 @@ machine test_gpu_protected_dirty_ranges_and_fb_recording()
         && (r_fbs[5] == 0x0030_0000u32)
     );
 }
+
+// Regression test: L2 deferred-GPU DP_END flushes mid-RSP burst must preserve
+// remaining RCP ticks (no RSP cycle starvation) and match CPU DP_STATUS GCLK/PIPE_BUSY.
+public machine test_l2_rsp_tick_preservation_and_dp_status()
+    satisfies Iris64N64Tests::run
+    crashes? Trap
+{
+    mutable mem_a: TestMem8K = TestMem8K { .. };
+    mutable mem_b: TestMem8K = TestMem8K { .. };
+    mutable con_a: |console|::N64Console = |console|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable con_b: |console|::N64Console = |console|::create_n64(1u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    |console|::set_n64_external_gpu_defer(@mutable con_b, true);
+
+    // Seed a trivial RDP command (Set_Fill_Color at RDRAM 0x0200..0x0208) and an RSP program
+    // that writes DP_START=0x0200, DP_END=0x0208, then executes 10 ADDIU ops and BREAKs.
+    poke_be32_slice(@mutable mem_a.rdram[..], 0x0200u64, 0xF700_0000u32);
+    poke_be32_slice(@mutable mem_a.rdram[..], 0x0204u64, 0x1234_5678u32);
+    poke_be32_slice(@mutable mem_b.rdram[..], 0x0200u64, 0xF700_0000u32);
+    poke_be32_slice(@mutable mem_b.rdram[..], 0x0204u64, 0x1234_5678u32);
+
+    // VR4300 NOP loop at 0x8000_0000 so CPU advances 256 steps cleanly on both consoles.
+    con_a.cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+    con_b.cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+    con_a.tier1_disabled = true;
+    con_b.tier1_disabled = true;
+
+    // RSP IMEM:
+    //   0x00: ADDIU r1, r0, 0x0200   (0x24010200)
+    //   0x04: MTC0  r1, c8 (DP_START) (0x40814000)
+    //   0x08: ADDIU r2, r0, 0x0208   (0x24020208)
+    //   0x0C: MTC0  r2, c9 (DP_END)   (0x40824800)
+    //   0x10..0x34: 10x ADDIU r3, r3, 1 (0x24630001)
+    //   0x38: BREAK                   (0x0000000D)
+    let prog: [u32; 15] = [
+        0x2401_0200u32, 0x4081_4000u32, 0x2402_0208u32, 0x4082_4800u32,
+        0x2463_0001u32, 0x2463_0001u32, 0x2463_0001u32, 0x2463_0001u32,
+        0x2463_0001u32, 0x2463_0001u32, 0x2463_0001u32, 0x2463_0001u32,
+        0x2463_0001u32, 0x2463_0001u32, 0x0000_000Du32
+    ];
+    load_imem(@mutable con_a.rsp.imem, @prog, 0u64);
+    load_imem(@mutable con_b.rsp.imem, @prog, 0u64);
+    con_a.rsp.imem_dirty = true;
+    con_b.rsp.imem_dirty = true;
+    con_a.rsp.status = 0u32;
+    con_b.rsp.status = 0u32;
+
+    mutable rom: [u8; 64];
+    mutable sram: [u8; 64];
+    mutable words: [u32; 64];
+    mutable wc: u64 = 0u64;
+    mutable cc: u64 = 0u64;
+
+    // Run 64 CPU steps (~85 RCP ticks): CPU mode executes all 15 RSP ops in one batch.
+    _ = |console|::run_n64_until_frame(@mutable con_a, @mutable mem_a.rdram[..], @mutable mem_a.hidden[..], @rom[..], @mutable sram[..], 64u64);
+    assert_true((con_a.rsp.gpr[3] == 10u32) && ((con_a.rsp.status & |rsp|::SP_STATUS_HALT) != 0u32));
+    assert_true((con_a.rdp.dp_status & (|rdp|::DP_STATUS_START_GCLK | |rdp|::DP_STATUS_PIPE_BUSY)) == (|rdp|::DP_STATUS_START_GCLK | |rdp|::DP_STATUS_PIPE_BUSY));
+
+    // L2 deferred mode stops on MTC0 DP_END at op #4, preserves remaining ticks in `pending_gpu_ticks`,
+    // extracts the packet (setting identical DP_STATUS bits), and finishes ops #5..15 on resume with 0 extra CPU steps!
+    _ = |console|::run_n64_until_frame(@mutable con_b, @mutable mem_b.rdram[..], @mutable mem_b.hidden[..], @rom[..], @mutable sram[..], 64u64);
+    assert_true(con_b.rdp.pending_gpu_flush && (con_b.rsp.pending_gpu_ticks > 0u64));
+    _ = |console|::extract_n64_pending_rdp_packets_with_sync(@mutable con_b, @mutable mem_b.rdram[..], @mutable mem_b.hidden[..], @mutable words[..], @mutable wc, @mutable cc);
+    assert_true((cc == 1u64) && ((con_b.rdp.dp_status & (|rdp|::DP_STATUS_START_GCLK | |rdp|::DP_STATUS_PIPE_BUSY)) == (|rdp|::DP_STATUS_START_GCLK | |rdp|::DP_STATUS_PIPE_BUSY)));
+    let r2: |console|::N64FrameRunResult = |console|::run_n64_until_frame(@mutable con_b, @mutable mem_b.rdram[..], @mutable mem_b.hidden[..], @rom[..], @mutable sram[..], 0u64);
+    assert_true((r2.steps_executed == 0u64) && (con_b.rsp.gpr[3] == 10u32) && ((con_b.rsp.status & |rsp|::SP_STATUS_HALT) != 0u32));
+    assert_true((con_b.rsp.instructions_executed == con_a.rsp.instructions_executed) && (con_b.rdp.fill_color == con_a.rdp.fill_color));
+
+    machine load_imem(imem: @mutable [u8; 4096], prog: @[u32; 15], i: u64)
+        requires i <= 15u64
+        terminates by 15u64 - i
+        reaches none
+    {
+        transition i < 15u64 { false -> {}, true -> st(imem, prog, i) }
+    }
+    machine st(imem: @mutable [u8; 4096], prog: @[u32; 15], i: u64)
+        requires i < 15u64
+        terminates by 15u64 - i
+        reaches none
+    {
+        let w: u32 = prog[i];
+        let o: u64 = i * 4u64;
+        imem[o] = ((w >> 24u32) & 0xFFu32) as u8;
+        imem[o + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+        imem[o + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+        imem[o + 3u64] = (w & 0xFFu32) as u8;
+        load_imem(imem, prog, i + 1u64);
+    }
+}
