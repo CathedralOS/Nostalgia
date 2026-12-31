@@ -256,6 +256,28 @@ be inspected at several points. Exit 10 indicates an unreadable, empty,
 incomplete or oversized tape and creates no output. Use identical cartridge
 bytes and tape when comparing runs.
 
+### Generate the regression tapes
+
+Run the [generator](replays.py) from the repository root with a new
+output directory. It needs only Python and writes ten input files.
+
+~~~sh
+python -m unittest discover -s apps/genesis_probe
+python apps/genesis_probe/replays.py build/genesis/pads
+build/genesis/omega-program --frame 4200 game.zip build/left.ppm 288000000 --tape build/genesis/pads/left-4200.pad
+build/genesis/omega-program --frame 4200 game.zip build/right.ppm 288000000 --tape build/genesis/pads/right-4200.pad
+~~~
+
+Use `control-1800.pad` and `move-1800.pad` for the
+[initial comparisons](compatibility.md#controller-comparisons).
+The [late direction tests](compatibility.md#late-direction-tests) use
+`left-4200.pad` and `right-4200.pad`, then `left-6060.pad` and
+`right-6060.pad`. Each longer tape continues **Right** at 4200.
+The four [anchor replays](#longer-gameplay-checks) use
+`sonic-6000.pad`, `ristar-6000.pad`, `shinobi-iii-6000.pad` and
+`gunstar-heroes-6000.pad`. The [tests](test_replays.py) compare each
+tape against the digest of the original recording.
+
 ## Checking player control
 
 A title screen can start a demo on its own. Compare the same field after
