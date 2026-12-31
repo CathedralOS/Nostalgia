@@ -3632,8 +3632,25 @@ Warne Cricket and Super Skidmarks). The early Pete Sampras Tennis
 image needed a longer run to show the menu fix.
 
 The four 6000-field anchors retained identical pictures and sound
-counters. Controller ports three and four have bus tests. Multiplayer
-play, game-managed save persistence and sound fidelity remain open.
+counters. Multiplayer races, game-managed save persistence and
+sound fidelity remain open.
+
+### Super Skidmarks registration
+
+Use the [four-controller replay](README.md#replay-four-j-cart-controllers)
+on export NTSC with 150-field checkpoints through 4050. Keep
+`left-4200.pad` on the console. For the cartridge use the two
+`streets-battle-away-4050.pad` and `streets-battle-toward-4050.pad`
+recordings from `--gameplay`. They vary only the horizontal input
+on the second cartridge pad, starting at field 2011.
+
+At 1200 the first and third rows accepted input while rows two and
+four still prompted for Start. At 1500 the fourth row was active.
+All 13 pictures through 1950 matched. At 2100 the fourth row showed
+a preset name in the first run and a cursor in the second. The other
+three rows still matched. All 14 pictures from 2100 through 4050
+differed. Both runs produced FM and DAC activity with zero unmapped
+Z80 accesses. This checks the two extra ports at registration only.
 
 ## Remaining groups
 
