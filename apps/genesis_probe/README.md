@@ -551,6 +551,23 @@ With the `--gameplay` recordings in `build/routes`, repeat this command with
 build/genesis/omega-program --series 60 3600 game.zip build/idle.ppm 288000000 --six build/routes/move-left-3600.pad build/routes/six-idle-3600.pad
 ~~~
 
+Use `--six-pairs <interval> <system.pad> <extras-a.pad> <extras-b.pad> <new-directory> <image> ...`
+to isolate the extra buttons across several cartridges. The two extra
+tapes must have the same length. The system tape drives both runs and
+must cover that length. Both inputs on both ports participate in deciding
+whether a checkpoint can be shared. The first field of each run sets its
+own Mode configuration, which survives the shared checkpoint.
+
+~~~sh
+build/genesis/omega-program --six-pairs 40 build/routes/spar-left-4800.pad build/routes/arena-idle-4800.pad build/routes/arena-x-4800.pad build/spar game.zip > build/spar.log
+build/replays/omega-program --review 40 build/routes/arena-idle-4800.pad build/routes/arena-x-4800.pad build/spar 1 > build/spar.csv
+build/replays/omega-program --coverage --audio build/spar.log build/spar.csv
+~~~
+
+Use the extra tapes in the same order for `--review` and `--compare`.
+See the [combat checks](compatibility.md#checking-extra-buttons-during-combat)
+for the Mode control and menu sequences.
+
 ### Replay four J-Cart controllers
 
 Use `--jcart <system.pad> <cartridge.pad>` in place of `--tape <file>` in
@@ -573,7 +590,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 369 with `--gameplay`.
+output directory. It writes ten input files by default or 379 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg

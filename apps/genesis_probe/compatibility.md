@@ -5532,6 +5532,67 @@ and sound counters. The longer `gunstar-return` pair also matched its
 baseline through field 7800. Both branches had varying PCM through the
 last field and the first different picture after continuing was at 6450.
 
+## Checking extra buttons during combat
+
+Use [paired six-button captures](README.md#replay-six-button-controllers)
+on export NTSC, every 40 fields through 4800. Compare `arena-idle-4800.pad`
+against each of `arena-x-4800.pad`, `arena-y-4800.pad` and `arena-z-4800.pad`.
+Each presses one P1 button for ten fields every 41 fields from 3110.
+Both branches share the first 3080 fields. The counts below are per
+button out of 120 pictures. The system tape stays the same within each pair.
+
+| Game and system tape | First different field | X | Y | Z | Observed response |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Eternal Champions, `spar-left-4800.pad` | 3160 | 42 | 42 | 42 | The fight diverged after the opening exchange. |
+| Mortal Kombat II, `extra-default-4800.pad` | None | 0 | 0 | 0 | P1 stayed on Activator. |
+| Mortal Kombat II, `extra-six-4800.pad` | 3200 | 40 | 41 | 41 | Liu Kang punched with X, blocked with Y and kicked with Z against Baraka. |
+| Mortal Kombat 3, `agent-left-6600.pad` | 3160 | 38 | 38 | 38 | The second round had already started when the fighters diverged. |
+
+Mortal Kombat II needs a selection in Options → Extra Controls.
+The two `extra` tapes differ only by pressing Start for six fields
+at 1260 to switch Port 1 from Activator to 6 Button. Both leave the
+menus through Done and choose the same fighter. This explains the
+earlier matching runs. The [controller guide](https://gamefaqs.gamespot.com/genesis/563224-mortal-kombat-ii/faqs/2802)
+describes the port choices.
+
+For the compatibility control, compare `arena-mode-4800.pad` against
+`arena-mode-x-4800.pad`. These hold P1 Mode only on field 1, long before
+the shared checkpoint. All 120 pictures and the sound counters matched
+within each pair for Eternal Champions and Mortal Kombat II with
+`extra-six`. The regular X runs on both games differed during combat.
+PCM varied through 4800 on both branches for these games. In Mortal
+Kombat 3 the last variation came at 4759 on idle and 4800 with each
+extra button. This measures activity and leaves audio fidelity open.
+
+The three-button Eternal Champions check uses `--pairs 40` with
+`spar-left-4800.pad` and `spar-right-4800.pad`. Up at 2020 wraps from
+the first practice option to Fight. Changing direction at 3800 changed
+25 pictures from 3840 through 4800. Both branches had 3797 fields of
+varying PCM, including the last one. A trial moving Down eight times
+instead produced 25 differences while adjusting a menu option.
+Only the in-fight route replaces the previous matching recording.
+
+Three more previously matching paths responded at interval 80 through
+4800. George Foreman's KO Boxing used the same three-button `spar` pair.
+The boxers shifted position for four samples from 3840 to 4080, then
+the pictures matched again. Justice League Task Force and WeaponLord
+used `agent-left-6600.pad` with `arena-idle` against `arena-x`. The first
+differences were at 3680 after the pause in Justice League and 3280
+in WeaponLord. The pairs differed on 15 and 20 pictures respectively,
+including the final picture. Both branches of all three checks had
+varying PCM through 4800.
+
+The `spar` pair still matched for Doom Troopers (dim scene from 3040),
+the WWF WrestleMania arcade beta (silent character selection), the
+June 29 Street Smart beta (already at Game Over) and Beast Wrestler
+(last motion at 2080). Keep the earlier evidence for these four.
+
+Replacing four rows in the [library comparison](#audio-coverage-across-the-library)
+gives 1480 differing paths (1442 payloads), 201 matches (195 payloads)
+and six stops. The audio totals are unchanged. Each image counts once
+regardless of the number of controller configurations. These totals
+still include menu changes and brief responses.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
