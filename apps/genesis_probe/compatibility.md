@@ -5494,6 +5494,44 @@ The other 27 completed pairs had no variation on either branch.
 These figures include menu responses and the experimental X-Men 2
 configuration. They do not establish sound fidelity or sustained play.
 
+## Six-button controls
+
+Run the [two-pad six-button check](README.md#replay-six-button-controllers)
+twice on export NTSC with `move-left-3600.pad` on both runs. Supply
+`six-idle-3600.pad` and `six-x-3600.pad` as the respective extra inputs.
+P1 presses X for six fields every 31 fields starting at field 1600.
+P2's extra buttons remain released. Compare the two independent series
+with the extra tapes in the input positions of `--compare`. Every pair
+matched through field 1560, the last sample before the first X press.
+
+| Image | First different field | Different pictures of 60 | Observation |
+| --- | ---: | ---: | --- |
+| Street Fighter II' Champion Edition, July 30 beta | 1680 | 33 | Ryu's attacks changed his score and the round progression. |
+| Street Fighter II' Special Champion Edition, USA and Virtual Console | 1680 | 33 each | Ryu and Dhalsim moved to different parts of the stage. |
+| Super Street Fighter II, USA and Virtual Console | 1740 | 32 each | The fights diverged against Dee Jay and Zangief respectively. |
+| Mortal Kombat 3 | 1920 | 29 | The first difference came during setup. The two fights started at different times. |
+| Mortal Kombat II | None | 0 | Both runs reached the fight. This route did not isolate an X response. |
+| Eternal Champions | None | 0 | Both showed the introduction. |
+
+Repeating the two matches with `resume-left-3600.pad` reached a fight
+in Mortal Kombat II and the main menu in Eternal Champions. Both pairs
+again matched at all 60 samples. The first 3600 fields of
+`agent-left-6600.pad` also matched in both games. Mortal Kombat II
+advanced to the next round and Eternal Champions reached Practice Options.
+Try another extra button in the former and navigate past setup in the latter.
+
+These are eight image paths. Five showed differences during a fight and
+one responded before combat. All six still differed at field 3600. This
+checks a single extra input. Other button bindings, latency and audio
+fidelity remain open. Keep these checks separate from the three-button
+inventory totals.
+
+With three-button pads, the two `resume` runs at 3600 fields for Sonic,
+Ristar, Shinobi III and Gunstar Heroes kept the previous picture hashes
+and sound counters. The longer `gunstar-return` pair also matched its
+baseline through field 7800. Both branches had varying PCM through the
+last field and the first different picture after continuing was at 6450.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

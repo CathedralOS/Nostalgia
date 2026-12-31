@@ -532,6 +532,25 @@ be inspected at several points. Exit 10 indicates an unreadable, empty,
 incomplete or oversized tape and creates no output. Use identical cartridge
 bytes and tape when comparing runs.
 
+### Replay six-button controllers
+
+Use `--six <system.pad> <extras.pad>` in place of `--tape <file>` in frame,
+series or audio mode. The first tape retains the ordinary P1 and P2 inputs.
+The second has one byte per player in the same order on every field.
+Add 1 for Z, 2 for Y, 4 for X and 8 for Mode. Bits 4 through 7 must be zero.
+Both files must cover the target. The probe ignores any later fields.
+
+Holding Mode on the first field or the field of a cold reload selects
+three-button mode independently for each pad. A board reset or a series
+boundary preserves that choice. J-Cart inputs remain released.
+
+With the `--gameplay` recordings in `build/routes`, repeat this command with
+`six-x-3600.pad` and a fresh output name to isolate the effect of P1 X.
+
+~~~sh
+build/genesis/omega-program --series 60 3600 game.zip build/idle.ppm 288000000 --six build/routes/move-left-3600.pad build/routes/six-idle-3600.pad
+~~~
+
 ### Replay four J-Cart controllers
 
 Use `--jcart <system.pad> <cartridge.pad>` in place of `--tape <file>` in
@@ -554,7 +573,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 367 with `--gameplay`.
+output directory. It writes ten input files by default or 369 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
