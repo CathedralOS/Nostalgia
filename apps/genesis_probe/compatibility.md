@@ -2450,7 +2450,7 @@ P2 stays released.
 
 ### Original release
 
-Eight betas had identical pictures on the [extra Start check](#another-start-press-on-the-505-matches).
+Nine betas and retail had identical pictures on the [extra Start check](#another-start-press-on-the-505-matches).
 On `plate` all eleven builds first differed at 1380 after C at 1361.
 All 23 samples from 1380 through 2700 differed. In the October 1 beta C
 advanced the scoreboard before play. In the December 22 beta the
@@ -3971,6 +3971,15 @@ That includes menu changes and games with video defects. Of the
 remaining 310, 307 matched again, one had an incomplete follow-up
 and two had incomplete original captures.
 
+Two later checks account for 16 of the 307 matching paths. The
+[batting tests](#world-series-baseball-batting) covered nine original
+betas, the original release and '96. The [street](#power-rangers-the-movie)
+and [flight](#the-lawnmower-man) tests covered four more Movie builds
+and The Lawnmower Man. The July 13 Movie beta had already differed.
+Counting each original path once gives 1209 with some difference,
+291 still matching and the same three incomplete comparisons.
+These are replay coverage counts. They do not measure playability.
+
 In [Legend of Wukong](#super-fighter-cartridge-replays) the probe
 rejected the raster at field 480, row 206 of 224, before the input
 split. A single-frame check repeated status 8. Interval 90 skipped
@@ -4656,6 +4665,62 @@ race controls in those three games.
 Across all 1703 files the default million-instruction reports matched
 the [partial-output retest](#partial-cartridge-outputs). All four
 6000-field anchor pictures and sound reports matched as well.
+
+## Power Rangers The Movie
+
+Use [the gameplay tapes](README.md) on export NTSC at interval 90.
+On the July 17, 22 and 24, 1995 betas and USA retail, the black
+picture at 3600 on `resume` is the fade after the opening crawl.
+On retail `resume-late` the title appears before a two-player demo.
+The July 13 beta instead has a stage selector. On `retry` the
+directions can change the highlighted character without starting
+a fight.
+
+On all five builds `alley` presses Start at 1200 and every 180
+fields from 1800 through 2880 after the usual introduction. Leave
+P2 released. Both sides entered stage one. P1 first changes direction
+at 3511. All 21 pictures from 3600 through 5400 differed. Left kept
+the red player near the first storefront. Right scrolled down the
+street to the purple enemies.
+
+Continue Right with `alley-late`. After moving back toward the
+enemies, vary horizontal direction at 6391 while keeping the same
+vertical movement and A and C presses. In retail at 8370 an enemy
+was down on Left and the player was airborne on Right. At 9000 the
+player stood to the enemy's left on one branch and was being hit
+against the right edge on the other.
+
+| Build | First late picture difference | Varying audio fields through 5400 / 9000 on each branch |
+| --- | ---: | ---: |
+| July 13 | 6570 | 3864 / 7459 |
+| July 17 | 6480 | 4018 / 7615 |
+| July 22, July 24 and retail | 6480 | 4018 / 7608 |
+
+All five still differed at 9000 with FM, DAC and PSG activity.
+Check the stage exit, later fights, two-player control and sound
+quality separately.
+
+## The Lawnmower Man
+
+On export NTSC the USA/Europe release paused at 1200 on `resume`.
+The earlier recording showed vertical stripes across the Industrial
+Zone. With [latched vertical scroll](../../consoles/genesis/core/video/PLANES.md#vertical-scroll-during-raster-execution)
+the same scene shows a gray sky, dark obstacles and a white floor.
+The 3600-field processor and audio counters matched the earlier run.
+
+Omit the extra Start. Use interval 15 for `industrial-long-2250`
+and `industrial-short-2250`. Both hold Down at 1051–1625, turn
+right for 110 fields at 1081 and left at 1246. Long holds Left for
+93 fields. Short releases it after 76. The first input difference
+at 1322 changed the picture at 1335. At 2250 Long showed the zone
+entry again and Short was still flying.
+
+At interval 30, both `industrial-late` tapes continue Short. At
+2251 steer Left or Right for 58 fields. The first different picture
+was at 2280. At 2550 Left had returned to the zone entry and Right
+was approaching another opening. Both eventually restarted.
+FM and DAC were active on all four runs. Clearing the zone and
+checking the side-scrolling stages remain open.
 
 ## Remaining groups
 
