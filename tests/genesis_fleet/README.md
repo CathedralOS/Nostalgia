@@ -32,6 +32,11 @@ the loader reuses the archive buffer to restore linear bytes after ZIP
 verification and copies the result into caller-owned storage before
 releasing the archive.
 
+At each line end the raster records whether the VDP used internal H40.
+Each such line takes 60 fewer master clocks. The elapsed time check allows
+up to 60 ticks per clock switch for the partially elapsed sync interval.
+Fields without a switch must match exactly.
+
 The caller powers on one board and runs all but the final three recorded fields headless. It copies that checkpoint and the remaining six input bytes to every slot before each configuration. The ROM stays shared and immutable until worker shutdown. Each slot applies the same input before stepping. A report of `warmup=1197` means measured fields 0, 1 and 2 correspond to cartridge fields 1198, 1199 and 1200.
 
 At each barrier every slot must finish its field, reach the expected NTSC clock phase and agree with its serial counterpart on the selected observations above. The first slot's cumulative retirement count and PC are printed in decimal for comparison with a separate probe. The 32 rendered copies must agree on row status, width and every visible color. This tests synchronization and reproducibility. It cannot detect errors common to all copies.

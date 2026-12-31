@@ -133,9 +133,25 @@ disabled. At the end of CPU reset, 112 master clocks have elapsed. The first
 status read at that point yields `$0208` on NTSC or `$0209` on PAL. Display
 disable forces bit 3 high. With display enabled, vertical blank begins at
 line 224 (240 in 30-row mode) and ends at the start of the final line.
-Each line lasts 3420 master clocks. Bit 2 is high during clocks 280–859
-in H32 or 228–871 in H40. PAL fields have 313 lines. NTSC fields
-normally have 262 lines.
+PAL fields have 313 lines. NTSC fields normally have 262 lines.
+Register 12 selects the column count and dot clock separately.
+[Hardware tests](https://gendev.spritesmind.net/forum/viewtopic.php?start=75&t=1357)
+and [Kabuto's timing notes](https://www.plutiedev.com/mirror/kabuto-hardware-notes)
+describe the internal H40 clock. The 420 dots each take eight master
+ticks. The table gives master ticks from the start of each line.
+
+| Register 12 masked by `$81` | Mode | Line length | Bit 2 high | H wraps |
+| --- | --- | ---: | --- | ---: |
+| `$00` | H32 | 3420 | 280–859 | 760 |
+| `$81` | External H40 | 3420 | 228–871 | 780 |
+| `$01` | Internal H40 | 3360 | 228–811 | 720 |
+
+The [timing model](timing.omg) expresses phase in ticks using the
+current line length. A clock switch preserves the row and adjusts the
+position after sync by 60 ticks. Inside sync it approximates the
+fraction of the pulse elapsed. The internal H40 slot during sync is
+estimated at tick 344. Exact mid-line changes and external H32 timing
+remain open.
 
 In NTSC Mode 5, selecting 30 rows disables the V counter jump after
 line 234. The counter then runs through all 512 lines as described in
@@ -186,7 +202,7 @@ and [Charles MacDonald’s VDP notes, port map and section 5](https://www.nepero
 The phase origin is the HINT edge where V increments. The H32 counter
 starts at `$85` and advances every 20 master clocks. It jumps from
 `$93` to `$E9` at tick 300 and wraps at 760. H40 starts at `$A5`,
-jumps from `$B6` to `$E4` at 280 and wraps at 780. Each side of that
+jumps from `$B6` to `$E4` at 280 and wraps as shown above. Each side of that
 jump lasts eight ticks. Other H40 counts normally last 16 ticks.
 External clock stretching adds 60 ticks across `$E6–$F7`.
 [Nemesis’s hardware measurements](https://gendev.spritesmind.net/forum/viewtopic.php?t=768)
@@ -210,8 +226,9 @@ These [vertical sequences](https://github.com/ekeeke/Genesis-Plus-GX/blob/master
 include blanking, where the byte alone cannot identify a unique line.
 The model samples the current mode and phase at instruction boundaries.
 It cannot reproduce changes within a bus transfer or the delay between
-two halves of a long read. Double-density interlace and nonstandard
-clock combinations remain unsupported for free-running Mode 5 reads.
+two halves of a long read. Double-density interlace, external H32
+and H40 with register 12 bit 5 set remain unsupported for free-running
+Mode 5 reads.
 
 In Mode 4 the V byte runs while H holds its power-on value of zero
 or the last sample taken on leaving Mode 5. In Mode 5 a rising M3 bit
@@ -230,7 +247,8 @@ The [line counter](../interrupts.omg) starts at 255. At each line start
 through the first blank line it decrements or, if already zero, requests
 level 4 and reloads from register 10. Later blank lines reload it.
 Level 6 arrives 770 master clocks into the first blank line in H32,
-788 in H40. Status bit 7 tracks the pending vertical request across reads
+788 in external H40 and 728 in internal H40. The Z80 sees its pulse
+from that point to the next line. Status bit 7 tracks the pending vertical request across reads
 and frame boundaries. Both requests latch even with their enables off.
 Register 0 bit 4 gates level 4 and register 1 bit 5 gates level 6.
 
