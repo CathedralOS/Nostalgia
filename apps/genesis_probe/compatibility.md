@@ -2523,6 +2523,70 @@ captures contained 3,717,832 and 3,653,886 nonzero stereo pairs
 respectively. In-game resumption, later progression and sound
 fidelity remain open.
 
+### Ten more cartridges with undeclared storage
+
+The [backup mappings](../../consoles/genesis/core/SRAM.md#backup-ram-without-a-header)
+cover ten distinct images and one duplicate of Slam. In the default
+first-million scan only Madden and both copies of Slam changed timing
+or PC. The same 1,694 files reached the limit and nine stopped early.
+Sonic, Ristar, Shinobi III and Gunstar Heroes retained their field
+6000 pictures and Z80 and sound counters.
+
+Both [controller runs](#controller-comparisons) completed 1800 fields
+on all ten images. With the Start-only input, Madden NFL 98 previously
+faulted reading `$800000` after 4,350,212 instructions. NHL 96 hit an
+address error at `$7C0001` after 9,624,313. Buck Rogers displayed
+`000FE006 03` and now shows character creation. Barver Battle Saga
+advanced from the title to dialogue.
+
+On each Start-only run at 1800, export SRAM, power a fresh board and
+check that the two saves differ. Import the first save on the new
+board, reset and export again. All ten matched the original export
+byte for byte, 32768 bytes for Madden and 8192 for each other image.
+The instrumented runs matched the uninstrumented frames. Physical
+capacity, loading progress from inside each game and sound fidelity
+still need verification.
+
+Use export NTSC with a 288,000,000 instruction limit for the following
+replays. Press Start every 90 fields from 300 through 1020. Each
+press lasts six fields. Release both pads otherwise and use only P1.
+
+* **NHL 96** — Press C every 90 fields from 1100 through 2630.
+  End at 3000 or 4200, holding Left or Right for the final 60 fields.
+  Detroit's selected skater moved with the input at both checkpoints.
+  The clock advanced from 4:26 to 3:57. The longer Right run had
+  2,924,996 nonzero stereo pairs, including the full final second.
+  In **Slam** the same inputs moved the controller assignment. The
+  final second was silent and play on court remains unverified.
+* **Tun Shi Tian Di III** — Press A every 60 fields from 1100 through
+  2900. Hold Down on 3001–3060 and Left or Right on 3541–3600.
+  Both versions showed the party outside the house at different
+  map positions. **Shui Hu Zhuan** reached the doorway and **Barver**
+  reached another conversation. Neither responded to that last
+  direction during dialogue. Barver already reported unmapped Z80
+  accesses before this change. At 1800 its Start-only run counted
+  23,896, starting at `$8004`.
+* **Madden NFL 98** — Press A at 1100 and 1280, Start at 1580,
+  Left on 1770–1784 to assign Green Bay, Start at 1900 and A at
+  2100. Press Start at 2700, 3100 and 3370, then C at 3500 and
+  3700. Pulse B every 90 fields from 3900 through 4890. Keep the
+  B presses and add Left or Right from 4541. At 4650 the returner
+  moved toward opposite sidelines. For a separate run omit the
+  direction, resume B every 90 fields from 5200 through 6280 and
+  hold Left or Right on 6321–6480. The receiver went in motion
+  before the snap. A third run ending at 5250 with Left only on
+  5161–5250 had 4,091,996 nonzero stereo pairs. Both the 5250 and
+  6480 Left runs had active FM, DAC and PSG with no unmapped Z80
+  accesses.
+* **College Football USA 96** — Stop the initial Start sequence
+  after 750. Hold Right on 710–727 to assign Nebraska. Press Up at
+  980 to select None for the records slot, Start at 1090, 1290 and
+  1450, C at 1710, A at 1870 and B at 2180, 2270 and 2360. Hold
+  Left or Right on 2471–2760. Both the June 21 beta and retail
+  showed the return still in progress with Left. Right ended in a
+  short gain at the right sideline. The default Start sequence
+  leaves P1 unassigned and also shows a kickoff.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

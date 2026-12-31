@@ -136,6 +136,26 @@ observed storage. Physical capacity and mirroring still need confirmation.
   Both later headers specify 8 KiB from `$200001` through `$203FFF`.
   Use that wiring for the earlier board. The overlapping descriptor
   remains invalid for volatile storage.
+* NHL 96 (`8135702C`) sums the low bytes of 8190 words, with two
+  more positions for the sum and its complement. Buck Rogers
+  (`44E3BFFF`) writes two test bytes at `$200005` and `$200007`.
+  When those stick, reads extend to `$203B95`. Map 8 KiB for each.
+  Compare the address windows for [NHL](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L6026-L6031)
+  and [Buck Rogers](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L1318-L1323).
+* Madden NFL 98 (`E051EA62`) accesses odd bytes through `$208003`
+  on the setup route. Use 32 KiB on the low lane of the
+  [provisional 64 KiB window](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L21280-L21285).
+* College Football USA 96 (`E70BD01D`, `B9075385`) clears overlapping
+  groups of four odd bytes with `MOVEP.L`, advancing four addresses
+  per group. The last write reaches `$202003`, two bytes of storage
+  beyond 4 KiB. Use 8 KiB provisionally.
+* Slam (`C19C200E`) tests a word with `MOVEP.W` and initializes odd
+  bytes through `$203FFF`. The dump ends at length `$1F485A`. That
+  length only admits a CRC check. It does not select the device.
+* Barver Battle Saga (`D37A37C6`) fills 8192 positions with `$09`
+  and reads them back. Shui Hu Zhuan (`61E458C3`) and Tun Shi Tian
+  Di III (`EA57B668`, `B23C4166`) clear 8192 odd bytes each. Keep
+  the expansion latches on Shui Hu Zhuan independent of save RAM.
 
 See the [readback and controller checks](../../../apps/genesis_probe/compatibility.md#odd-byte-backup-ram).
 
