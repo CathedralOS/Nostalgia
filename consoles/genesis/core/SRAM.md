@@ -145,6 +145,14 @@ observed storage. Physical capacity and mirroring still need confirmation.
 * Madden NFL 98 (`E051EA62`) accesses odd bytes through `$208003`
   on the setup route. Use 32 KiB on the low lane of the
   [provisional 64 KiB window](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L21280-L21285).
+* HardBall III (`A4F2F011`, `ACLD012`) leaves the descriptor blank.
+  [MAME identifies this dump as an SRAM cartridge](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L19264-L19274).
+  [BlastEm's board table](https://sources.debian.org/src/blastem/0.6.3.4-3/rom.db/)
+  gives 32 KiB on the odd lane. The program at `$1C972` probes
+  `$200001 + $FFFE`, inverting the byte, comparing it and restoring it.
+  The [exhibition replay](../../../apps/genesis_probe/compatibility.md#hardball-iii)
+  accessed odd addresses from `$200001` through `$20FFFF`. Mirroring
+  above this range remains unverified.
 * College Football USA 96 (`E70BD01D`, `B9075385`) clears overlapping
   groups of four odd bytes with `MOVEP.L`, advancing four addresses
   per group. The last write reaches `$202003`, two bytes of storage

@@ -69,8 +69,41 @@ def anchors():
         yield name + "-6000", tape
 
 
+def exhibitions():
+    """Compare one pitch on NTSC and a friendly match on PAL."""
+    batter = intro(3480)
+    for field in range(1370, 3051, 120):
+        press(batter, field, 6, BUTTON_B)
+    yield "hardball-watch-3480", batter
+    swing = batter.copy()
+    press(swing, 3232, 30, BUTTON_B)
+    yield "hardball-swing-3480", swing
+
+    # National teams, Friendly, Malta (P1) against Nigeria (CPU).
+    match = intro(7350)
+    for field in (1130, 1190, 1250, *range(1540, 1750, 35)):
+        press(match, field, 6, UP)
+    for field in (2250, 2690):
+        press(match, field, 6, DOWN)
+    for field in (1370, 1800, 2050, 2400, 2600, 2820):
+        press(match, field, 6, BUTTON_B)
+    press(match, 2920, 5, RIGHT)
+    for field in range(2960, 3201, 40):
+        press(match, field, 5, DOWN)
+    for field in (*range(3300, 4621, 220), 5060, 5280):
+        press(match, field, 6, BUTTON_B)
+    for field in (*range(5760, 6181, 140), *range(6460, 7161, 140)):
+        press(match, field, 10, BUTTON_B)
+    for side, direction in (("left", LEFT), ("right", RIGHT)):
+        branch = match.copy()
+        for field, duration in ((4801, 149), (5531, 170), (6301, 105)):
+            press(branch, field, duration, direction)
+        yield f"sensible-pal-{side}-7350", branch
+
+
 def gameplay():
-    """Paired routes from the menu follow-up in compatibility.md."""
+    """Paired routes from compatibility.md."""
+    yield from exhibitions()
     for side, direction in (("left", LEFT), ("right", RIGHT)):
         tape = intro(5400, (*START_FIELDS, 1200, 1450, 1670))
         press(tape, 1900, 500, RIGHT)
@@ -119,7 +152,7 @@ def gameplay():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gameplay", action="store_true", help="write the five menu follow-up pairs")
+    parser.add_argument("--gameplay", action="store_true", help="write paired gameplay recordings")
     parser.add_argument("directory", type=Path, help="new directory for .pad files")
     options = parser.parse_args()
     directory = options.directory

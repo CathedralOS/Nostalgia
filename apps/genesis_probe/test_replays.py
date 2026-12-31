@@ -33,7 +33,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_gameplay_branches(self):
         tapes = dict(replays.gameplay())
-        self.assertEqual(len(tapes), 10)
+        self.assertEqual(len(tapes), 14)
         for title, fields, first, duration in (
             ("phantom", 5400, 4701, 700),
             ("frankenstein", 5400, 4701, 700),
@@ -50,6 +50,23 @@ class ReplayTests(unittest.TestCase):
                 changed = [index for index in range(2 * fields) if pair[0][index] != pair[1][index]]
                 start = 2 * (first - 1)
                 self.assertEqual(changed, list(range(start, start + 2 * duration, 2)))
+
+    def test_exhibition_controls(self):
+        tapes = dict(replays.exhibitions())
+        for first, second, fields, branches in (
+            ("hardball-watch", "hardball-swing", 3480, [(3232, 30, 0, 16)]),
+            ("sensible-pal-left", "sensible-pal-right", 7350,
+             [(4801, 149, 4, 8), (5531, 170, 4, 8), (6301, 105, 4, 8)]),
+        ):
+            control = tapes[f"{first}-{fields}"].copy()
+            self.assertEqual(len(control), 2 * fields)
+            self.assertFalse(any(control[1::2]))
+            for field, duration, before, after in branches:
+                offset = 2 * (field - 1)
+                span = slice(offset, offset + duration * 2, 2)
+                self.assertEqual(control[span], bytes([before]) * duration)
+                control[span] = bytes([after]) * duration
+            self.assertEqual(control, tapes[f"{second}-{fields}"])
 
     def test_recorded_inputs(self):
         # Hashes of the original local comparison and anchor recordings.
