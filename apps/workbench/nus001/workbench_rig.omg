@@ -18,7 +18,6 @@ use {nostalgia_console_n64_hardware}/electrical/power_tree.omg as n64_pwr;
 use {nostalgia_console_n64_hardware}/manufacturing/exports.omg as mfr;
 use {nostalgia_console_n64_hardware}/n64_rig.omg;
 use {nostalgia_console_n64_hardware}/enclosure/n64_mesh.omg as nmesh;
-use {nostalgia_host_graphics}/compute_silicon.omg as cs;
 use {nostalgia_host_graphics}/n64_rdp_compute_shader.omg as n64_cs;
 use studio_adapter.omg as adapter;
 use workbench_state.omg as st;
@@ -28,7 +27,7 @@ public machine ensure_wgsl_compute_source(
 ) -> u64 {
     match bufs.wgsl_len == 0u64 {
         true -> {
-            let n: u64 = |n64_cs|::emit_wgsl_n64_rdp_compute_silicon(@mutable bufs.wgsl_src[..]);
+            let n: u64 = |n64_cs|::emit_wgsl_hd_n64_rdp_compute_silicon(@mutable bufs.wgsl_src[..]);
             bufs.wgsl_len = n;
             bufs.wgsl_src_len = n;
         },
@@ -257,7 +256,13 @@ public machine load_quick_state(
                 |n64_state|::SaveFileDecodeResult::Restored { frame_index,.. } -> {
                     s.rig.physical_frame_count = frame_index;
                     sync_n64_save_to_sram_buf(@$s, bufs);
-                    |cs|::reset_cmd_ring(@mutable bufs.cmd_ring);
+                    bufs.cmd_ring.word_count = 0u64;
+                    bufs.cmd_ring.cmd_count = 0u64;
+                    bufs.ready_cmd_ring.word_count = 0u64;
+                    bufs.ready_cmd_ring.cmd_count = 0u64;
+                    s.ready_cmd_ring_fresh = false;
+                    s.l2_force_state_upload = true;
+                    s.cmd_ring_last_sync = s.rig.console.rdp.sync_full_count;
                     pack_rdp_state(@$s, bufs);
                     refresh_vi_params(@$s, bufs);
                     s.dirty = true;
@@ -347,11 +352,17 @@ public machine cold_boot_rig(
     apply_av_fault_to_rig(s, bufs);
     _ = |n64_rig|::boot_physical_console(@mutable s.rig, @mutable bufs.rdram[..], @bufs.rom[..rlen]);
     apply_n64_save_from_sram_buf(s, @$bufs, 131072u64);
-    |cs|::reset_cmd_ring(@mutable bufs.cmd_ring);
+    bufs.cmd_ring.word_count = 0u64;
+    bufs.cmd_ring.cmd_count = 0u64;
+    bufs.ready_cmd_ring.word_count = 0u64;
+    bufs.ready_cmd_ring.cmd_count = 0u64;
     pack_rdp_state(@$s, bufs);
     refresh_vi_params(@$s, bufs);
     s.boot_video_seen = false;
     s.boot_frames = 0u32;
+    s.ready_cmd_ring_fresh = false;
+    s.l2_force_state_upload = false;
+    s.cmd_ring_last_sync = s.rig.console.rdp.sync_full_count;
 }
 
 public machine is_fast_booting(
@@ -368,6 +379,12 @@ public machine target_fps_x100(
         true -> 5000u32,
         false -> 5994u32
     }
+}
+
+public machine rdp_sync_full_count(
+    s: @|st|::Session
+) -> u64 {
+    s.rig.console.rdp.sync_full_count
 }
 
 public machine step_n64_into_crt(
@@ -392,7 +409,20 @@ public machine step_n64_into_crt(
         _ -> 900_000u64
     };
     let use_l2: bool8 = s.l2_active && s.render_scale > 0u32;
-    |cs|::reset_cmd_ring(@mutable bufs.cmd_ring);
+    match use_l2 {
+        false -> {
+            bufs.cmd_ring.word_count = 0u64;
+            bufs.cmd_ring.cmd_count = 0u64;
+        },
+        true ->
+            match bufs.cmd_ring.word_count == 0u64 {
+                true -> {
+                    |console|::pack_n64_rdp_state_u32(@s.rig.console, @mutable bufs.pending_rdp_state[..]);
+                    s.cmd_ring_last_sync = s.rig.console.rdp.sync_full_count;
+                },
+                false -> {}
+            }
+    };
     |console|::set_n64_external_gpu_defer(@mutable s.rig.console, use_l2);
     let rep: |n64_rig|::PhysicalFrameReport = match use_l2 {
         false ->
@@ -412,6 +442,26 @@ public machine step_n64_into_crt(
             ),
         true -> step_l2_coalesced_frame(s, bufs, rlen, budget)
     };
+    match use_l2 && (bufs.cmd_ring.word_count > 0u64) {
+        true -> {
+            let sync_now: u64 = s.rig.console.rdp.sync_full_count;
+            let split_end: u64 = find_last_sync_full_end(@bufs.cmd_ring.words[..], bufs.cmd_ring.word_count);
+            let hit_sync: bool8 = split_end > 0u64;
+            let hit_cap: bool8 = bufs.cmd_ring.word_count >= 240000u64;
+            match {
+                hit_sync -> {
+                    publish_ready_cmd_ring_prefix(s, bufs, split_end);
+                    s.cmd_ring_last_sync = sync_now;
+                },
+                hit_cap -> {
+                    publish_ready_cmd_ring_prefix(s, bufs, bufs.cmd_ring.word_count);
+                    s.cmd_ring_last_sync = sync_now;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
     |console|::n64_tick_cpu_readback_cooldown(@mutable s.rig.console);
     poll_n64_save_dirty(s, bufs);
     s.video_sync_locked = rep.video_metrics.sync_locked;
@@ -422,7 +472,7 @@ public machine step_n64_into_crt(
             s.boot_frames = s.boot_frames +% 1u32;
             let vi_type: u32 = s.rig.console.io.vi_control & 3u32;
             let vi_ok: bool8 = ((vi_type == 2u32) || (vi_type == 3u32)) && (s.rig.console.io.vi_width >= 256u32);
-            let l2_drew: bool8 = use_l2 && vi_ok && (bufs.cmd_ring.cmd_count > 0u64);
+            let l2_drew: bool8 = use_l2 && vi_ok && ((bufs.cmd_ring.cmd_count > 0u64) || s.ready_cmd_ring_fresh);
             let cpu_drew: bool8 = vi_ok && vi_has_visible_pixels(@$s, @$bufs);
             match l2_drew || cpu_drew {
                 true -> { s.boot_video_seen = true; },
@@ -483,6 +533,108 @@ public machine step_n64_into_crt(
         bufs.cmd_ring.word_count = wc;
         bufs.cmd_ring.cmd_count = cc;
         rep
+    }
+
+    machine find_last_sync_full_end(
+        words: @[u32],
+        word_count: u64
+    ) -> u64 {
+        let lim: u64 = match word_count <= words.length { true -> word_count, false -> words.length };
+        scan(words, 0u64, lim, 0u64)
+
+        machine scan(w: @[u32], pc: u64, lim: u64, last_end: u64) -> u64
+            requires pc <= lim && lim <= w.length
+            terminates by lim - pc
+        {
+            transition pc < lim {
+                false -> last_end,
+                true -> step_p(w, pc, lim, last_end)
+            }
+        }
+
+        machine step_p(w: @[u32], pc: u64, lim: u64, last_end: u64) -> u64
+            requires pc < lim && lim <= w.length
+            terminates by lim - pc
+        {
+            let hdr: u32 = w[pc];
+            let op: u32 = (hdr >> 24u32) & 0xFFu32;
+            let cid: u32 = (hdr >> 16u32) & 0x3Fu32;
+            let plen: u64 = (hdr & 0xFFFFu32) as u64;
+            let next_pc: u64 = pc +| 1u64 +| plen;
+            let valid: bool8 = (next_pc > pc) && (next_pc <= lim);
+            let next_last: u64 = match valid && (op == 1u32) && (cid == 0x29u32) {
+                true -> next_pc,
+                false -> last_end
+            };
+            transition valid {
+                false -> last_end,
+                true -> scan(w, next_pc, lim, next_last)
+            }
+        }
+    }
+
+    machine publish_ready_cmd_ring_prefix(
+        s: @mutable |st|::Session,
+        bufs: @mutable |st|::SessionBuffers,
+        split_end: u64
+    ) {
+        let total: u64 = match bufs.cmd_ring.word_count <= bufs.cmd_ring.words.length {
+            true -> bufs.cmd_ring.word_count,
+            false -> bufs.cmd_ring.words.length
+        };
+        let n_pub: u64 = match split_end <= total { true -> split_end, false -> total };
+        let tail: u64 = total - n_pub;
+        let can_append: bool8 = s.ready_cmd_ring_fresh
+            && (bufs.ready_cmd_ring.word_count <= bufs.ready_cmd_ring.words.length)
+            && (n_pub <= (bufs.ready_cmd_ring.words.length - bufs.ready_cmd_ring.word_count));
+        match can_append {
+            true -> {
+                let dst_off: u64 = bufs.ready_cmd_ring.word_count;
+                _ = |slice|::copy_range::<u32>(@bufs.cmd_ring.words[..], @mutable bufs.ready_cmd_ring.words[..], 0u64, dst_off, n_pub);
+                bufs.ready_cmd_ring.word_count = dst_off +| n_pub;
+                bufs.ready_cmd_ring.cmd_count = bufs.ready_cmd_ring.cmd_count +| bufs.cmd_ring.cmd_count;
+            },
+            false -> {
+                _ = |slice|::copy_range::<u32>(@bufs.cmd_ring.words[..], @mutable bufs.ready_cmd_ring.words[..], 0u64, 0u64, n_pub);
+                bufs.ready_cmd_ring.word_count = n_pub;
+                bufs.ready_cmd_ring.cmd_count = bufs.cmd_ring.cmd_count;
+                _ = |slice|::copy_range::<u32>(@bufs.pending_rdp_state[..], @mutable bufs.rdp_state[..], 0u64, 0u64, 1152u64);
+                match s.ready_cmd_ring_fresh {
+                    true -> { s.l2_force_state_upload = true; },
+                    false -> {}
+                };
+            }
+        };
+        s.ready_cmd_ring_fresh = true;
+        match tail > 0u64 {
+            true -> {
+                shift_tail_down(@mutable bufs.cmd_ring.words[..], n_pub, 0u64, tail);
+                bufs.cmd_ring.word_count = tail;
+                bufs.cmd_ring.cmd_count = 1u64;
+            },
+            false -> {
+                bufs.cmd_ring.word_count = 0u64;
+                bufs.cmd_ring.cmd_count = 0u64;
+            }
+        };
+
+        machine shift_tail_down(w: @mutable [u32], src_off: u64, dst_i: u64, count: u64)
+            requires dst_i <= count && count <= w.length && src_off <= w.length && count <= (w.length - src_off)
+            terminates by count - dst_i
+        {
+            transition dst_i < count {
+                false -> {},
+                true -> step_sh(w, src_off, dst_i, count)
+            }
+        }
+
+        machine step_sh(w: @mutable [u32], src_off: u64, dst_i: u64, count: u64)
+            requires dst_i < count && count <= w.length && src_off <= w.length && count <= (w.length - src_off)
+            terminates by count - dst_i
+        {
+            w[dst_i] = w[src_off + dst_i];
+            shift_tail_down(w, src_off, dst_i + 1u64, count);
+        }
     }
 }
 
