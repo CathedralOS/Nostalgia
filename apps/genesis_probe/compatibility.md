@@ -6,6 +6,8 @@ separately. A game can reach an instruction limit in a wait loop, display
 a region warning or play a demo without responding to the controller.
 
 For the longer library runs see the [paired replay results](#paired-replay-results).
+The [inventory comparison](#inventory-comparison) includes the remaining
+cartridge paths and separates exact copies from distinct payloads.
 
 ## First million instructions
 
@@ -4753,6 +4755,93 @@ original path across these checks gives 1503 complete comparisons.
 Of those, 1211 have at least one picture difference and 292 have
 none. This combines multiple builds and routes. It includes menu
 changes and excludes the other 200 library paths.
+
+## Inventory comparison
+
+Of 1703 paths, seven contain firmware and nine contain utilities or
+peripheral software. Keep the other 1687 paths in scope, including
+six demos pending review and one known truncated dump. The [original
+1503](#completing-the-earlier-comparisons) and 39 further paths with
+picture differences in earlier batches leave 145 to check.
+
+On [the mixed-width build](https://github.com/CathedralOS/Nostalgia/pull/711),
+use `--pairs 120` with the `--gameplay` recordings `resume-left-3600`
+and `resume-right-3600`. P1 first changes between recordings at 2191.
+Keep P2 released. Use export NTSC revision zero throughout, with
+[`--md-tail` and `--block16`](#explicit-lane-replays) for the two split
+images. [Join](README.md#join-pair-logs-to-reviews) each log to the
+review of the same ordered batch. Of 71 game candidates, 50 betas and
+24 prototypes, 81 pairs differed, 58 matched and six stopped.
+
+All six stops came before the first input difference. They reproduce
+the [earlier failures](#retesting-later-stops). The field is the
+probe's reported stop field.
+
+| Image | Field | What to check |
+| --- | ---: | --- |
+| NFL '95, August 17 Alt 1 | 3 | [Call beyond the image](#two-unresolved-address-errors) |
+| Jurassic Park Rampage Edition, June 22 | 25 | [Misaligned data](#two-unresolved-address-errors) |
+| Ship prototype | 411 | [VDP read while set to write](#remaining-groups) |
+| Command & Conquer prototype | 456 | [Read beyond the payload](#retesting-later-stops) |
+| Streets of Rage 3, March 17 | 1136 | [Missing offsets](#march-17-beta) |
+| Beavis and Butt-Head beta | 1783 | [Truncated input](#truncated-split-dump) |
+
+### Controls and sound
+
+All 20 [Streets of Rage 3](#streets-of-rage-3) pairs on the other ten
+builds reproduced the listed first differences at interval 150.
+The final samples also differed in all 20. In retail Stage 1, Axel
+was down on Left and standing among enemies on Right. In Battle,
+changing only P2 brought Skate into a grapple or left him at the
+opposite edge. Both branches of every pair had varying mixed output
+and zero unmapped Z80 accesses.
+
+Four of the 139 completed `resume` pairs had zero varying fields on
+both branches. See the [silent development builds](#silent-development-builds)
+for Combat Aces and Congo.
+Keep the two other NTSC results alongside the following repeats.
+
+* With `--pal`, The Pagemaster beta reached the Horror book map.
+  The player moved toward the door on Right. Both branches had 2632
+  varying fields.
+* The October 18 X-Men 2 beta stayed blank and silent on PAL,
+  Japanese NTSC and export NTSC revision one. With export NTSC
+  revision zero and [experimental cartridge RAM](#volatile-cartridge-ram),
+  `--ram128` gave different positions and scrolling with 3007 varying
+  fields per branch. Physical cartridge wiring is unconfirmed.
+
+Both repeat pairs first differed at 2280. A quiet ending on another
+route can also reflect the input. Gunstar Heroes showed the same
+paused scene and last varied at 1200 on `resume`. Its [dedicated
+recording](#gameplay-and-menu-transitions) still had activity at 6000.
+
+### Exact copies and totals
+
+Group by SHA-256 of the uncompressed cartridge. Eight payloads each
+had one path with a picture difference on `move` and another with
+matching pictures on `resume`. Use `move-left-3600` and
+`move-right-3600` with interval 300 on both copies. All 16 paths
+differed between directions at 3000, 3300 and 3600. For a given
+direction both copies produced identical picture streams in every
+case. This adds eight paths and zero new payloads with differences.
+
+Count each path once, retaining a complete pair with a difference
+where available, then a complete match, then a stop. Repeat by
+payload. Include the PAL and experimental RAM repeats above.
+
+| Evidence across builds and recordings | Paths | Distinct payloads |
+| --- | ---: | ---: |
+| At least one picture difference | 1341 | 1306 |
+| Complete but all sampled pictures matched between branches | 340 | 331 |
+| Stopped | 6 | 6 |
+| Firmware or utility, outside this comparison | 16 | 16 |
+| Inventory | 1703 | 1659 |
+
+Without the experimental X-Men 2 mapping, move one entry in each
+column from differences to matches. These are comparison counts.
+Menu selections, a pause or a changed demo can account for a
+difference. Use game-specific recordings to check sustained play,
+sound and required peripherals or saves.
 
 ## Remaining groups
 
