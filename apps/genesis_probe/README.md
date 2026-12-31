@@ -492,7 +492,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 183 with `--gameplay`.
+output directory. It writes ten input files by default or 191 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -551,9 +551,15 @@ the same commands with these pairs. For example `retry-left-4500.pad` and
 | `resume-late` | 7200 | 180 | 5041 | Continue `resume-right` through 3600, then test steering again after identical movement. |
 | `retry` | 4500 | 90 | 2091 | Press Start at 1200 and 1800, then use B and movement. |
 | `retry-late` | 8100 | 90 | 5401 | Continue `retry-right` through 4500, jumping on both branches. |
+| `retry-west` | 8100 | 90 | 5401 | Continue `retry-left` through 4500 to avoid the early continue screen in Taz-Mania. |
+| `escape` | 10800 | 90 | 7741 | Continue `resume-late-right` through 7200, then steer with the same C presses. |
+| `quarry` | 2700 | 30 | 1651 | Leave the lift in the Ocean Flintstones prototype and steer during a jump with A. |
+| `quarry-late` | 5400 | 30 | 2791 | Continue `quarry-right` through 2700, then turn back or jump the gap. |
 | `flipper` | 3600 | 90 | 1501 | Hold Down then A before comparing Left with A against Right with C. Both direction and button differ. |
 | `assign-early`, `assign`, `assign-mid`, `assign-late` | 3600 | 90 | 2191 | Select the left team on the Controllers screen in [NBA Action '95](compatibility.md#nba-action-95-controller-assignment). |
 
+For [Taz, Frog Dude and The Flintstones](compatibility.md#taz-frog-dude-and-the-flintstones),
+use interval 90 for both `resume` pairs.
 For [The Ooze and Sonic](compatibility.md#the-ooze-and-sonic), use interval
 120 for both `resume` pairs and 90 for both `retry` pairs. For the following
 pairs append `-left` or `-right` and the field count, as in

@@ -4305,6 +4305,37 @@ gave Golden Axe III 3683 varying fields from 289 through 4200 and
 Sensible Soccer 3590 from 589 through 4200 on each branch. See the
 [menu checks](#delayed-audio) for games waiting for other inputs.
 
+### Sound bus checks on silent runs
+
+Repeating those 33 pairs and ten audible comparisons with the
+[sound RAM counter](README.md#capture-paired-recordings-in-a-batch)
+preserved all 86 picture streams byte for byte. Only the
+[Brazilian Carmen Sandiego release](#interrupted-sound-driver-uploads)
+lost writes, 651 per branch starting at `$A001B3`. None of the 43
+pairs reported an unmapped Z80 transfer.
+
+The silent pairs fell into three groups. Each image gave the same
+classification on both branches. Read these as final counters since
+sound reset. A zero CPU count alone cannot rule out earlier execution.
+
+| Images | Final report | Examples |
+| ---: | --- | --- |
+| 13 | Zero Z80 instructions, YM data writes and PSG writes | Frog Dude, both Dominus images, Ocean Flintstones |
+| 5 | Z80 instructions but zero YM data and PSG writes | Batman & Robin April 6, Congo, Elite demo, Fantastic Dizzy beta, WWF WrestleMania beta |
+| 15 | YM data or PSG writes with no variation in mixed output | March 9 Taz, R.B.I. 4, Golden Axe III on NTSC |
+
+Only two silent pairs reported manual key activation or DAC data.
+Golden Axe III wrote the DAC 782,775 times on each NTSC branch.
+Sensible Soccer had six manual key activations on each. Both
+reported zero active source samples on NTSC and varied on PAL.
+
+In [R.B.I. 4](#rbi-baseball), `move` gave 746,885 YM data writes
+per branch with no manual key activation or DAC data. At interval
+150, `rbi4` cleared pitcher selection and gave 2775 varying fields
+from 1426 through 4200 on both branches. The `rbi4-pitch` pair
+also started varying at 1426 and gave 9429 / 8853 varying fields
+through the 11700-field run. Both pairs had FM and DAC output.
+
 ### Gameplay and menu transitions
 
 Use the [startup recordings](#startup-and-in-level-checks) with the
@@ -4365,6 +4396,86 @@ Busytown Alt 1, these account for 15 of the 19 silent 3600 pairs.
 The other four were Phantasy Star II Virtual Console, Sonic Jam 6,
 R.B.I. Baseball 4 and [Where in the World Is Carmen Sandiego (Brazil)](#interrupted-sound-driver-uploads).
 Check intended sound separately from the controller results.
+
+### Taz, Frog Dude and The Flintstones
+
+Use the [paired recordings](README.md#capture-paired-recordings-in-a-batch)
+on export NTSC at interval 90 except for Quarry 1 at 30. Each second
+pair preserves one complete first run, then changes P1 direction again.
+The two picture columns give the first unequal field sampled in each
+pair. The last column counts fields with varying mixed output in the
+second pair, Left / Right. All dates for Escape from Mars are in 1994.
+
+| Image | First pair → second pair | First picture | Second picture | Varying fields |
+| --- | --- | ---: | ---: | ---: |
+| Escape from Mars, March 9 | resume → resume-late | 2250 | 5130 | 0 / 0 |
+| April 18 | resume-late → escape | 5130 | 7830 | 9498 / 9499 |
+| May 9 | resume → resume-late | 2250 | 5130 | 6161 / 6172 |
+| May 18 | resume → resume-late | 2250 | 5130 | 6565 / 6565 |
+| May 23 | resume → resume-late | 2250 | 5130 | 6222 / 6235 |
+| June 2 | resume → resume-late | 2250 | 5490 | 5358 / 5359 |
+| June 7 | resume → resume-late | 2250 | 5490 | 5404 / 5404 |
+| June 10 | resume → resume-late | 2250 | 5490 | 5401 / 5401 |
+| June 14 | resume → resume-late | 2250 | 5130 | 6530 / 6529 |
+| June 18 | resume → resume-late | 2250 | 5130 | 6525 / 6524 |
+| June 20 | retry → retry-late | 2160 | 5490 | 6936 / 6944 |
+| Taz in Escape from Mars, USA | resume → resume-late | 2520 | 5130 | 6349 / 6347 |
+| Taz-Mania Beta 1 | retry → retry-west | 2160 | 5490 | 6396 / 6523 |
+| Taz-Mania Beta 2 | retry → retry-west | 2160 | 5490 | 6385 / 6511 |
+| Taz-Mania World | retry → retry-west | 2160 | 5490 | 6385 / 6511 |
+| Frog Dude | resume → resume-late | 2250 | 5130 | 0 / 0 |
+| The Flintstones, Taito November 5 beta | resume → resume-late | 2250 | 5130 | 6484 / 6484 |
+| The Flintstones, Taito USA | resume → resume-late | 2250 | 5130 | 6497 / 6497 |
+| The Flintstones, Ocean prototype | quarry → quarry-late | 1680 | 2820 | 0 / 0 |
+
+Start at 1200 returned the March build to a grid of platforms.
+Taz moved and spun on the grid. Neither branch produced a manual
+key activation or DAC write through 7200 despite 4830 YM data and
+432 PSG writes each. The April build was still showing the abduction
+at 3600. By 5130 both paths were in the barred enclosure. Repeating
+the direction test at 7741 moved Taz to opposite sides by 10800.
+
+May 18 opened in a rocky landscape. Right descended from the ledge
+while Left stayed near the starting point. May 9, May 23, June 14,
+June 18 and USA retail scrolled along the barred enclosure. June 20
+paused at 1200 and needed the additional Start at 1800.
+
+**Visibility remains unresolved on June 2, 7 and 10.** Taz passed
+behind striped tiles after the zoo sign. Left returned to the green
+enemy by 7200 while Right stayed obscured. With `escape` continuing
+Right, the next split at 7741 produced no visible difference until
+9810. Taz briefly reappeared on Left at 10170. Check the same path
+on a reference system before attributing the occlusion to the VDP.
+
+In all three Taz-Mania builds, `retry-right` reached a continue
+screen. Continuing Left instead kept the first area available.
+Steering right at 5401 reached the waterfall again while Left
+stayed on the starting side. The Taito games scrolled back to the
+sign on Left and up to the wall on Right. Frog Dude returned to the
+trees on Left and reached the pink passage on Right.
+
+In the Ocean prototype, A launched Fred from the lower path.
+Right crossed the gap on the second test and reached the slope
+below the cliff before losing a life. Left returned to the dinosaur.
+Both this prototype and Frog Dude ended with zero Z80 instructions
+and zero YM data and PSG writes. Their intended audio is unknown.
+These checks establish local control responses. Later levels, sound
+fidelity and complete playability remain open.
+
+### Davis Cup and Dominus
+
+Use the same `resume` and `resume-late` pairs at interval 90.
+In both the June 1993 Davis Cup Tennis beta and retail, the near
+player moved across the baseline on clay. Pictures diverged at
+2250 and again at 5130. The second pair produced 1872 / 1883
+varying fields in the beta and 1935 / 1938 in retail. Verify a
+return and point scoring separately.
+
+On `resume`, both Davis Cup World Tour Tennis 2 and the July 28
+Davis Cup II prototype stayed on the venue map. The two Dominus
+images changed the chosen character on the council screen.
+All four pairs remained silent through 3600. Match and campaign
+entry remain open.
 
 ## Remaining groups
 
