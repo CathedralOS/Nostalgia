@@ -2140,9 +2140,9 @@ reports on both standard tapes. All 1,703 short scan reports matched,
 as did the 6000-field pictures and sound counters for the four
 regression games. This does not establish audio fidelity.
 
-The August 1 and 5 builds still fail with player input, respectively
+The August 1 and 5 builds originally failed with player input, respectively
 at `$DC42` copying a name and at `$102` executing header bytes. Neither
-used the save window on the original movement replay. The
+used the same save window. See the [retest](#relocated-sports-saves). The
 [August 17 Alt 1 call](#explicit-lane-replays) is also unresolved.
 
 ## Truncated split dump
@@ -2658,7 +2658,7 @@ does not establish playability.
 | --- | --- | --- |
 | Command & Conquer (Unlicensed) | Both | At `$17F37C` the long read targets odd address `$186329`, beyond the `$186286`-byte payload. |
 | [Beavis and Butt-Head beta](#truncated-split-dump) | Both | Word read at `$800000` from `$1E4EE`. |
-| [NFL '95, August 1 and 5](#nfl-95-development-cartridges) | Movement | August 1 reads `$800000` at `$DC42`. August 5 stops at `$102` on `$4741`. |
+| [NFL '95, August 1 and 5](#relocated-sports-saves) | Movement | August 1 read `$800000` at `$DC42`. August 5 stopped at `$102` on `$4741`. Both subsequently passed. |
 | [Ship prototype](#remaining-groups) | Both | Read at `$C00000` from `$D002`. |
 
 ### Checking single-color frames
@@ -2676,7 +2676,8 @@ Use export NTSC unless indicated and the same 288,000,000 limit.
   Replaying **the same tapes with `--pal`** showed movement by
   the gravestones and active FM on both branches. The header lists
   all three regions. Keep PAL selection explicit for this beta.
-* NBA Action '95, December 2, stayed black and silent in NTSC.
+* NBA Action '95, December 2, stayed black and silent in NTSC
+  before the [save mapping change](#relocated-sports-saves).
   The first and third million instruction samples were in the
   `$23DA` wait for the byte at `$FFC03C` set by the level 6 handler.
   Both PAL attempts stopped in a string read at `$1DDB26` after
@@ -2703,6 +2704,100 @@ In Roar of the Beast, retain Right through field 6000, pulse Start
 for six fields every 300 fields from 6600 through 10500 and hold
 Left or Right on 11761–12000. Both runs showed the same room and
 HUD at 12000 with identical frame hashes. Control remains unverified.
+
+## Relocated sports saves
+
+These eleven [development boards](../../consoles/genesis/core/SRAM.md#relocated-development-ram)
+use larger or relocated storage. Compared with `f4aeb9e1`, all 1,703
+first-million reports matched, including the nine early stops. All
+four anchor pictures and sound counters matched at field 6000.
+
+The two [standard tapes](#controller-comparisons) reached field 1800
+on every revision below. In NFL '95, the movement tape now reaches
+standings on both builds. August 1 had used an invalid roster index
+before reading past the end of a name. August 5 divided by zero at
+`$11A24` and entered the header through the empty exception vector.
+The December 2 NBA Action '95 [single-color check](#checking-single-color-frames)
+with Left now shows the court with sound at 4200 in both NTSC and PAL.
+The December 30 pause display also changed, with time off the clock.
+
+On the 1800-field movement tape, export the save, compare against a
+newly powered console, import into that console, reset and export
+again. All eleven saves differed from blank and matched byte for byte
+after reset. The diagnostic build reproduced the regular pictures.
+This checks transport of 64 KiB for August 5 and 32 KiB for each
+other build. Restoring a season in the game remains unverified.
+
+For the following pairs use export NTSC, a 288,000,000 instruction
+limit and P1 only. Fields start at one. Pulses last six fields unless
+specified. Leave unlisted buttons released.
+
+### NFL '95, August 1 and 5
+
+Press Start at 300, 390, 1030, 1220 and 1410. Press Right at 550
+and 693, Down at 755, 805 and 855, then Right at 918. This selects
+Exhibition and one controller with the Bills visiting the Cowboys.
+
+* Pulse B at 1490, 1570 and 1650. Hold Left or Right on 1711–1860.
+  Both builds moved the kick target from one sideline to the other.
+* Omit B and the earlier direction test. Press C for seven fields
+  every 75 fields from 1700 through 2450. Hold Left or Right on
+  2911–3020. Both games advanced to first down and the choice of
+  defensive plays changed. The ball was on the 27 and 41 respectively.
+
+Both longer pairs had active FM and PSG. August 5 had no DAC writes.
+August 1 had 14,812 DAC writes but 12,590 unmapped Z80 accesses.
+The first came from PC `$0271` at banked address `$9A4A2C`.
+Later reads include `$47E0AB` from `$0283`. Sample addressing
+and fidelity remain open.
+
+### NBA Action '95, November 18 through January 12
+
+Press Start at 300 and 390. Use the additional Start pulses and
+controller join below. Compare Left and Right only on the last
+interval. The two branches have identical inputs before it.
+
+| Revision | More Start pulses | Join | Other buttons | Final direction |
+| --- | --- | --- | --- | --- |
+| November 18 and 23 | 480 | Left 430–446 | None | 2311–2430 |
+| December 2 and 9 | 570 | Left 470–485 | Alternating B and C | 2821–2940 |
+| December 15 | 480, 660 | Left 560–575 | Alternating B and C | 2821–2940 |
+| December 30, January 3, 8 and 12 | 480, 660, 750, 840, 930, 1020 | Right 560–575 | C | 3441–3560 |
+
+For alternating presses start with B at 900, switch buttons every
+100 fields through 2700 and hold each for eight fields. For C alone
+hold seven fields every 90 fields from 1150 through 3400. For a
+second check in the last row continue through 4120, skip the earlier
+direction test and compare 4231–4350. On December 2 also try this
+longer check with Right at 470–485 and Start at 300, 390 and 570.
+
+For a pass attempt on these same five builds, join on the right,
+keep C through 3400, then pulse B for eight fields every 100 fields
+from 3500 through 4300. Compare Left and Right on 4441–4560.
+
+* November 18 and 23 showed different player and camera positions
+  at 2430. Joining as early as 430 gave identical pairs on the
+  December 2 and 9 builds at that checkpoint.
+* At 2940, December 2 only changed the offscreen indicator.
+  December 9 moved the ball handler to opposite sides. December 15
+  showed a blocking foul on Left and live play on Right.
+* The final four builds needed more Start presses to clear the
+  starters screen. December 30 and January 8 turned the inbound
+  player at 3560. January 3 moved Webber across the court.
+  At 4350, December 30 and January 3 showed different positions.
+* The B presses put the ball back in play on December 2 and
+  January 8. The selected player moved out of view to the right
+  on one branch of each 4560 comparison.
+* January 12 showed only an indicator change during a five-second
+  violation at 3560. After the B pulses the 4560 branches showed
+  different player positions under the basket after a score.
+
+The NBA pairs above had FM, DAC and PSG activity and zero unmapped
+Z80 transfers. On the Left branches, the nonzero stereo pair counts
+were 2,270,897 on December 2 at 2940 and 2,616,189 on January 8 at
+3560. The corresponding NFL counts at 3020 were 2,049,662 on August 1
+and 2,336,715 on August 5. These are activity checks. Sound fidelity,
+full games and season progress remain open.
 
 ## Remaining groups
 

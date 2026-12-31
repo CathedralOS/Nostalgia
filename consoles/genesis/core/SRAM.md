@@ -162,7 +162,7 @@ See the [readback and controller checks](../../../apps/genesis_probe/compatibili
 
 ## Development cartridges with large saves
 
-The NFL '95 development images use a 2 MiB ROM and an independent
+From August 10, the NFL '95 development images below use a 2 MiB ROM and an independent
 odd-byte save window starting at `$200001`. Their RA headers are
 absent, displaced by two bytes or too short for the program's data.
 Compare the [prototype declarations](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L23545-L23769)
@@ -179,9 +179,9 @@ development boards have not been measured.
 
 The [insertion check](expansion.omg) uses the stored checksum only to
 decide whether to calculate the full CRC. Only matching payloads select
-these boards. August 1 and 5 do not touch the save window in the
-1800-field comparison. August 17 Alt 1 tries to execute there. Leave
-all three on normal header detection. Both September 11 builds and the
+these boards. August 1 and 5 use [lower addresses](#relocated-development-ram).
+August 17 Alt 1 tries to execute in the save window and stays on
+normal header detection. Both September 11 builds and the
 retail image already declare the 32 KiB chip.
 
 The [linear decoder](linear.omg) selects `$200000–$20FFFF` for the
@@ -193,6 +193,45 @@ required buffer length. The import API rejects them and cannot
 recover records that previously aliased each other.
 
 See the [controller and save checks](../../../apps/genesis_probe/compatibility.md#nfl-95-development-cartridges).
+
+## Relocated development RAM
+
+CPU traces show five development images using writable space inside
+the padding of a 2 MiB dump. Both processors must go through the
+[cartridge decoder](linear.omg) there, including prefetch and DMA.
+An even first address in the parallel board table selects consecutive
+bytes on both lanes. The exclusive limit bounds this window, while
+the nonzero save length distinguishes it from volatile work RAM.
+
+| NFL '95, 1994 | CRC-32 | Both lanes | Program evidence |
+| --- | --- | --- | --- |
+| August 1 | `5A57EA4E` | `$1F8000–$1FFFFF` | `$DBE0` packs two 12-bit player numbers into three consecutive bytes at `$1F81DE`, with 81 bytes per row. `$DB9A` reads them back. |
+| August 5 | `88D51773` | `$1F0000–$1FFFFF` | `$DED0` uses three words at `$1F04AC`, with 162 bytes per row. `$DE86` retains the high byte of the first word. August 10 masks it off. |
+
+The failing movement runs wrote through `$1FA1EC` and `$1F4DE6`
+respectively. The lower bounds follow initialization. The upper
+bounds assume power-of-two devices ending at the ROM boundary.
+Persistence is inferred from the Save Records option. The
+[prototype listings](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml#L23529-L23543)
+do not confirm the capacity or battery.
+
+These NBA Action '95 images all declare 8 KiB at `$200001`. They
+access a larger array on the low lane. The table uses 32 KiB,
+as on later revisions. Addresses below give the first connected byte.
+
+| Revision | CRC-32 in date order | First byte |
+| --- | --- | --- |
+| November 18 and December 2, 1994 | `2D411E4B`, `04BF6F6E` | `$1F0001` |
+| November 23 | `4650CFCC` | `$1E0001` |
+| December 15 | `10A3B46D` | `$210001` |
+| December 9 and 30, January 3, 8 and 12, 1995 | `2B198487`, `D87956C9`, `374AF160`, `0A6B7B9E`, `B47FF025` | `$200001` |
+
+On December 2, the checksum loop at `$1C184C` visits `$59BF` low
+bytes starting with the word at `$1F0002`. On December 15 the loop
+at `$1C4252` visits `$61D4` starting at `$210002`. An undersized
+mirror can corrupt a record without causing a bus fault. Previous
+8 KiB saves fail the length check and cannot supply the missing data.
+See the [replay checks](../../../apps/genesis_probe/compatibility.md#relocated-sports-saves).
 
 ## Switched backup without a descriptor
 
