@@ -1,0 +1,43 @@
+"""Run with python -m unittest discover -s apps/genesis_probe."""
+
+import hashlib
+import unittest
+
+import replays
+
+
+class ReplayTests(unittest.TestCase):
+    def test_branch_fields(self):
+        tapes = dict(replays.comparisons())
+        for fields, first in ((4200, 3951), (6060, 5941)):
+            left = tapes[f"left-{fields}"]
+            right = tapes[f"right-{fields}"]
+            prefix = 2 * (first - 1)
+            self.assertEqual(left[:prefix], right[:prefix])
+            self.assertEqual(left[prefix:], bytes((4, 0)) * (fields - first + 1))
+            self.assertEqual(right[prefix:], bytes((8, 0)) * (fields - first + 1))
+        self.assertEqual(tapes["left-6060"][:8400], tapes["right-4200"])
+
+    def test_recorded_inputs(self):
+        # Hashes of the original local comparison and anchor recordings.
+        expected = {
+            "control-1800": "257018bbc38afb4f2eaa9fa10d5c804b845b05f2a7c8ba804873cc912efbad0e",
+            "move-1800": "6c9b7b2ad423d50d47b6ed21b5987a7a54eedd7fbb839b7d6d9b7285998b3716",
+            "left-4200": "6b98722a40ac5a9683446857cb2f1f48c30522caa3aed31f3fae094aab83206f",
+            "right-4200": "859c6397fffe3ae98d3e2d55a389b0215f6d1ffed0f0fe8d4c43f16e8d4dcac2",
+            "left-6060": "6b14025355fb0f39e1ceb81469016896cb6aef4947c40928c37117464b2f50cd",
+            "right-6060": "035cb6c114cd291ed2a0b10043f728d8931ba1e0b3a5d33db492dbfa424388fa",
+            "sonic-6000": "50bc4058521da429b869f0d850fbcfade1402be046b5882682c8261690c4083b",
+            "ristar-6000": "ab781c4975cfb45c80d1d6e6cb3c93d5eea1cfd7cb5cf04730bdc5a084385765",
+            "shinobi-iii-6000": "0b56a85a739bc94c0dbd7add2f2d4266bccd62fea12a24b270a45dfb3b8ff6f0",
+            "gunstar-heroes-6000": "624397611ca5b4e477490fade67a1bc2fa16aae98613e60304a4fb354e900b37",
+        }
+        recordings = [*replays.comparisons(), *replays.anchors()]
+        self.assertCountEqual([name for name, tape in recordings], expected.keys())
+        for name, tape in recordings:
+            with self.subTest(name=name):
+                self.assertEqual(hashlib.sha256(tape).hexdigest(), expected[name])
+
+
+if __name__ == "__main__":
+    unittest.main()

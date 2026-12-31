@@ -2935,6 +2935,61 @@ All 24 Combat Cars and six Sonic Crackers final pictures matched
 `40be4aeb`. The 1,703 short reports and the four 6000-field anchor
 pictures and sound counters also matched.
 
+## Late direction tests
+
+Use the [generated tapes](README.md#generate-the-regression-tapes) on
+export NTSC with a 288,000,000 instruction limit. At `ce92e3fe` these
+checks followed 16 images, including 15 that had at least one solid
+picture at 1800 in the earlier FIFO sweep. The 4200 and 6060 pairs
+use the [Sonic Crackers sequence](#combat-cars-pause-and-steering).
+Inputs within each pair first differ at 3951 and 5941 respectively.
+Compare positions and HUD values at equal times. Menu and cinematic
+changes can also give different pixel hashes.
+
+### Sonic 3D Blast
+
+The August 31 and September 4 betas, retail and Director's Cut all
+showed the Flickies introduction on `control-1800` and black on
+`move-1800`. Continue the movement rule through 2700 (hold Right
+and add B when `field % 37 < 6`). All four showed the river by the
+wooden bridge. The black frame was a transition.
+
+| Build | Rings at 4200, Left / Right | Rings at 6060, Left / Right |
+| --- | --- | --- |
+| August 31, September 4 and retail | 0 / 1 | 1 / 1 |
+| Director's Cut | 0 / 3 | 5 / 3 |
+
+At 6060 Left moved inland beside the wall and Right returned to
+the water. All four had active FM, DAC and PSG. Each Right capture
+at 6060 had 5,386,907 stereo pairs, with both sides varying over the
+last second and no samples at either signed 16-bit limit. These checks cover
+first-stage movement. Later progression and audio fidelity remain open.
+
+### Other direction checks
+
+| Image | At 4200 | At 6060 |
+| --- | --- | --- |
+| B.O.B. beta | Different corridors, timer 4:28 | Different corridors, timer 4:54 after losing a life |
+| Blades of Vengeance | Left wall or enemies in the cave | Left wall or combat, one life left |
+| Mickey Mania | Flagpole or crates | Deck under the beams or end of the dock |
+| The Addams Family, beta and retail | Different positions outside the residence | Both on the retry screen |
+| ESWAT Rev A | Different street positions | Game over on both |
+| Universal Soldier | Left edge of forest or spike pit | Same transition on both. Release after Right through 6600 for the continue prompt. |
+
+Five images still lack evidence of player control. At 4200 Bill's
+Tomato Game showed a truck, Mary Shelley's Frankenstein and The
+Pirates of Dark Water showed their titles, Minnesota Fats showed a
+pool table and Phantom 2040 showed a city. At 6060 the pirate title
+had faded to black. Phantom 2040's differences at both checkpoints
+were confined to rows 105–132 of the skyline.
+
+For those five, continue `right-4200` with six-field Start taps at
+4201, 4510, 4870 and 5200. Tap B for six fields every 100 fields from
+5360 through 5960. Hold Left or Right from 6021 through 6260. The
+Pirates of Dark Water switched between control layouts 1 and 2.
+Frankenstein moved a selection in a grid. Neither demonstrates
+in-game movement. The other three still need a route into play.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
