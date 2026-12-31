@@ -8,6 +8,29 @@ $200000–$203FFF and $200000–$20FFFF windows, respectively.
 device type and range. [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L400-L412)
 also enables separate SRAM at power-on.
 
+## Volatile cartridge RAM
+
+The [RAM descriptor](https://www.plutiedev.com/rom-header) with
+`RA A0 20` specifies 16-bit RAM without a battery. The
+[linear decoder](linear.omg) accepts an even first address and an
+inclusive odd last address in `$200000–$3FFFFF`. The window must fit
+128 KiB and start above both the declared ROM end and the image.
+Rejecting overlaps keeps the program visible even when an old header
+describes RAM where the image now contains code.
+
+The [probe](../../../apps/genesis_probe/README.md) can also request
+128 KiB at `$3E0000–$3FFFFF` on a plain linear cartridge with no
+declared RAM or EEPROM. This models a possible development board
+for [software that probes writable memory](../../../apps/genesis_probe/compatibility.md#volatile-cartridge-ram).
+The placement and capacity are an explicit assumption. The image
+alone does not identify the development hardware.
+
+Within the window both byte strobes work. The even byte holds the
+high half of a word. CPU fetches, DMA and banked Z80 accesses see
+the same storage. Power starts it at zero for deterministic replay.
+A reset preserves it and a board copy gets its own bytes. Neither
+save import nor export includes volatile memory.
+
 ## Lock-on cartridges
 
 The [MK-1563 board](lock_on.omg) places a 2 MiB ROM at zero.
@@ -480,15 +503,15 @@ even-byte reads repeat the low byte and even-byte writes have no effect. Instruc
 
 The [linear decoder](linear.omg) assumes a power-of-two device of at least 512 bytes at $200001 repeats across the selected 64 KiB bank, or across the upper 2 MiB when switched in. This approximates missing upper address lines. Other sizes and placements retain exact device bounds within the selected window.
 
-The [console](../console.omg) owns 64 KiB of storage per instance.
-Parallel low-lane devices remain limited to 32 KiB. Every
-`power` seeds active bytes with $FF, a deterministic blank-state convention
+The [console](../console.omg) owns 128 KiB of cartridge storage per
+instance. A persistent device uses up to 64 KiB of that buffer.
+For persistent devices `power` seeds active bytes with $FF, a deterministic blank-state convention
 also used by [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/sram.c#L70-L79).
 An actual battery-backed cartridge can contain arbitrary initial values.
 CPU-only `reset` preserves SRAM and the latch. A checkpoint copy includes
 the bytes and mapping. `power` reconfigures both.
 
-After power, query `sram_size(@g)`. Zero means no supported device. Call
+After power, query `sram_size(@g)`. Zero means no supported persistent device. Call
 `import_sram(@mutable g, @input[..])` before running or
 `export_sram(@g, @mutable output[..])` to save. For parallel devices byte zero corresponds to
 the first odd address and each next byte advances two bus addresses.

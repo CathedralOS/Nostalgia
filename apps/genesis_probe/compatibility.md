@@ -2301,6 +2301,42 @@ All 42 runs comparing directions had FM and DAC activity and zero
 unmapped Z80 transfers. Full matches, tournament progression, extra
 controllers and sound fidelity remain unchecked.
 
+## Volatile cartridge RAM
+
+The October 18, 1994 X-Men 2 – Clone Wars beta has a matching ROM
+checksum and no RAM descriptor. It writes and reads back `$AA` and
+`$55` at `$3FEFFF`, then tries `$1FEFFF` and `$0FEFFF` if necessary.
+With ordinary ROM all three fail and the CPU branches to itself at
+`$3E1E`. The first million instructions finish in that loop. Even
+field 3600 was blank and silent. The local Genesis Plus GX comparison
+also showed a blank picture there.
+
+In a diagnostic build a 64 KiB writable window at the top of the
+cartridge let startup proceed. The next write outside that window
+was a longword at `$3EFCA4` from PC `$35DEC`. Use
+[`--ram128`](../../consoles/genesis/core/SRAM.md#volatile-cartridge-ram)
+to cover both locations with a single volatile 16-bit device.
+This is a possible wiring for the prototype. The physical board
+and exact capacity are unknown. Keep the ordinary ROM result.
+
+Use export NTSC and a 288,000,000 instruction limit. Leave P2
+released. Beginning at field 300, hold P1 Left or Right. At 600
+the player stayed near the starting ledge or reached the high wall.
+For longer runs hold Right from 300 and add the following presses.
+For each target separately replace all P1 input with Left or Right
+alone during the final fields shown.
+
+| Targets | Added buttons before the fork | Final fields | Observation |
+| --- | --- | ---: | --- |
+| 2440, 4000 | C when `field % 61 < 16`, B when `field % 37 < 7` | 120 | Same picture at 2440. At 4000 the player was on the wall or back on the ground |
+| 1320, 3100, 4800 | A when `field % 82 < 7`, C when `field % 73 < 40`, B when `field % 53 < 6` | 85 | Different positions and scrolling at each target |
+
+The 4000 pair had FM, DAC and PSG activity. Both 4800 runs had FM
+and PSG activity without DAC writes. All runs had zero unmapped
+Z80 transfers. Level completion and sound fidelity remain open.
+The default first-million reports for all 1,703 files and all four
+6000-field anchor pictures and sound counters were unchanged.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
