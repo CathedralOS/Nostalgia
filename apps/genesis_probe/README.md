@@ -372,6 +372,34 @@ marks this and subsequent matches `error` and makes the command fail.
 Keep these pictures local. Check `p1` and `p2` before interpreting a
 match, since identical tapes can also produce identical pictures.
 
+### Join pair logs to reviews
+
+Save the probe's standard output from each `--pairs` invocation. Keep
+it together with that run's `--review` CSV. Pass the two paths in that
+order for each batch, using UTF-8 without a byte order mark.
+
+~~~sh
+build/replays/omega-program --coverage first.log first.csv second.log second.csv > coverage.csv
+~~~
+
+The [coverage report](replays/coverage.omg) keeps one row per pair,
+including invalid captures. It adds the log path, image path, system,
+pair status and each branch's count of fields with varying mixed
+output. A blank PCM column means the log lacks a measurement. Zero
+means measured silence or constant output. The optional `still` column
+stays in the original review. Paths may contain commas. Double quotes
+and line breaks in paths are unsupported.
+
+The command checks batch lengths, row order, branch results, field
+counts and input timing. It requires both branch reports even for
+failed pairs. On error, discard partial output. Check `pair_status`
+and `status` before counting responses. A successful join can include
+failed captures. Two runs with the same dimensions and input timing
+can pass these checks even if their reviews were swapped. Keep the
+original manifests, tapes and log paths to verify identity. Compare
+payload digests locally when paths or editions differ. Keep the
+combined report local too.
+
 ### Compare two recordings
 
 Use the [replay tool](replays/main.omg) with the capture interval
