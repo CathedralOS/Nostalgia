@@ -3870,6 +3870,48 @@ separate. This comparison uses only these batches. It excludes
 standalone retests, including the two [later fixes](#stops-during-longer-runs).
 Menu responses and continue prompts are among the differences.
 
+### Another Start press on the 505 matches
+
+On the build before the [vertical scroll change](#outrun-and-top-gear-2),
+repeat `resume-left-3600` and `resume-right-3600` at interval 120,
+preserving the original region. The extra Start is at 1200 and the
+first pad difference at 2191. Compare all 12 pictures from 2280
+through 3600. Some games were also tested separately on other routes.
+
+| Region | Pairs | Any difference | All matched | Incomplete |
+| --- | ---: | ---: | ---: | ---: |
+| Export NTSC | 491 | 188 | 302 | 1 |
+| Japanese NTSC | 8 | 3 | 5 | 0 |
+| PAL | 6 | 6 | 0 | 0 |
+| Total | 505 | 197 | 307 | 1 |
+
+Of the 197, 127 differed at every sample after the input split and
+27 matched at the final sample. This brings the original 1503 to
+1193 with a difference somewhere in the combined comparisons.
+That includes menu changes and games with video defects. Of the
+remaining 310, 307 matched again, one had an incomplete follow-up
+and two had incomplete original captures.
+
+In [Legend of Wukong](#super-fighter-cartridge-replays) the probe
+rejected the raster at field 480, row 206 of 224, before the input
+split. A single-frame check repeated status 8. Interval 90 skipped
+that checkpoint and both branches reached 3600 with the same village
+conversation. The first varying audio field was 488. Keep the invalid
+frame in the record even though the CPU continued.
+
+Of the 504 complete pairs, 16 were silent on both branches. Nine
+images recorded dropped Z80 RAM writes. Both branches of each of
+the nine still produced varying output. Check the individual
+effects before treating these writes as lost sound.
+
+| Images | Dropped transfers per branch |
+| --- | ---: |
+| Aquatic Games | 1 |
+| Last Action Hero, The Smurfs Travel the World, Valis | 2 |
+| European Club Soccer, World Trophy Soccer | 4 |
+| Joe & Mac | 23 |
+| Gain Ground retail and July 27 beta | 64 |
+
 ### Sound and display checks
 
 All 3,006 branch reports recorded zero unmapped Z80 accesses. Both
@@ -4494,6 +4536,47 @@ Davis Cup II prototype stayed on the venue map. The two Dominus
 images changed the chosen character on the council screen.
 All four pairs remained silent through 3600. Match and campaign
 entry remain open.
+
+## OutRun and Top Gear 2
+
+Both USA/Europe OutRun images, including the Sega Smash Pack version,
+put sections of road in the sky. Use `resume` on export NTSC at
+interval 120. At field 2160, the end of line 48 had plane B scroll
+335, selecting row 383. The previous value 336 selected row 384.
+The game decremented the offset again on successive lines. Reading
+the [latched value](../../consoles/genesis/core/video/PLANES.md#vertical-scroll-during-raster-execution)
+restored the blue sky above the palms. The car and HUD kept moving.
+
+Use the following Left and Right pairs on both versions. Within each
+row the recordings change direction with the same action buttons.
+The counts and first differences agreed across the two versions.
+
+| Pair | Fields | Interval | First input / picture difference | Unequal pictures | Varying sound fields, Left / Right |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| resume | 3600 | 120 | 2191 / 2520 | 2 | 2769 / 2769 |
+| resume-late | 7200 | 120 | 5041 / 5160 | 17 | 6289 / 6290 |
+| virtua | 4500 | 90 | 2291 / 2340 | 25 | 3650 / 3660 |
+
+At 2640 the cars hit palms on opposite sides. Continuing the same
+Right input through 3600 and steering again at 5041 put one car
+on the shoulder while the other was on the road at 5160. Both runs
+eventually timed out. With B held from 1700 on `virtua`, steering
+changed the road position and crash sequence through 4500. Check
+the next stage and sound fidelity separately.
+
+Top Gear 2 (USA) exercises a different boundary in 32-column mode.
+The same `resume` check showed a black band above the horizon. An
+intermediate implementation that sampled accepted CPU writes before
+their FIFO slots produced streaks. At 2760 the sky is now continuous
+behind the tachometer and course map. This is a demonstration with
+Press Start visible. Skitchin' reached nickname entry and Turbo
+OutRun paused at the start. The before and after processor and sound
+reports for all three games matched. These pictures do not establish
+race controls in those three games.
+
+Across all 1703 files the default million-instruction reports matched
+the [partial-output retest](#partial-cartridge-outputs). All four
+6000-field anchor pictures and sound reports matched as well.
 
 ## Remaining groups
 
