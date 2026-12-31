@@ -15,9 +15,16 @@ let status: |planes|::Status = |planes|::scanline(@g.memory.vdp, g.memory.io.pal
 | Status | Meaning |
 | --- | --- |
 | `Ready` | The visible width is 256 pixels in H32 or 320 in H40. |
-| `Blank` | Display disabled in a supported configuration. Every active pixel contains the backdrop. |
+| `Blank` | Display disabled in Mode 5 or before mode selection. Pixels contain the backdrop or startup black, respectively. |
 | `Outside` | The requested row lies outside the visible height of 224 lines or 240 in 30-row mode. |
 | `Unsupported` | The registers select a different video mode, an unsupported interlace setting or an invalid plane size. |
+
+With the display off and both M4 (register 0 bit 2) and M5
+(register 1 bit 2) clear, return black even if CRAM holds color.
+This follows the Mega Drive [palette selection](https://github.com/ekeeke/Genesis-Plus-GX/blob/5d0164bc3f6795c84bc1f0035554743d14604acc/core/vdp_render.c#L1057-L1087)
+and [disabled display](https://github.com/ekeeke/Genesis-Plus-GX/blob/5d0164bc3f6795c84bc1f0035554743d14604acc/core/vdp_render.c#L4902-L4921)
+in Genesis Plus GX. It leaves Mode 4 and an enabled display without
+Mode 5 unsupported.
 
 Use `row.pixels[0..row.width]` for the visible results. Unused entries are
 cleared on every call. Outside and unsupported rows have width zero.

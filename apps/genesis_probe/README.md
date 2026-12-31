@@ -177,7 +177,9 @@ and supply 224 visible rows (or 240 in 30-row mode). Each row must be
 width and every other enabled row must agree. When the display is
 disabled, the writer repeats that row's sampled backdrop across the
 output width. This covers [width changes during blanking](compatibility.md#width-changes-during-blanking)
-without stretching graphics. An entirely blank field uses the first
+without stretching graphics. Before the VDP selects a mode, a
+[disabled display](../../consoles/genesis/core/video/PLANES.md) produces black.
+An entirely blank field uses the first
 row's width. The board samples by scanline and
 a complete field can be entirely blank. Inspect captures alongside CPU
 reports before drawing conclusions about progress.
