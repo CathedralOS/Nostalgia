@@ -3787,6 +3787,33 @@ All 1,703 default million-instruction reports matched `9aed446c`
 with the same eight early stops. The four 6000-field anchor replays
 also matched their previous pictures and probe logs.
 
+## NBA Live 95 through 98
+
+Use the [court recordings](README.md#generate-the-regression-tapes)
+on export NTSC from a cold boot, sampling every 100 fields. Both
+branches hold identical inputs through field 3700. P1 then holds
+Left or Right for 140 fields, with the same button presses and
+another five directional holds starting at 4430. P2 stays released.
+
+Use `court-early` for 95. Its final Start press begins at 2690.
+The longer setup opens instant replay in 95 and can leave the clock
+at 4:57.3 while the pictures change. Use `court` for 96–98, with
+the last Start at 3380. Stopping early in 96 leaves the player
+choosing teams. In 98 it leaves the exhibition pairing on screen.
+
+| Release | First differing field sampled | Different pictures out of 66 | Match evidence |
+| --- | ---: | ---: | --- |
+| 95 (USA, Europe) | 4500 | 22 | At 4900 Left showed a steal for Houston while Right had the marked guard moving upcourt. At 6600 the plays were at opposite baskets. |
+| 96 (USA, Europe) | 3800 | 29 | After the Houston–Orlando tip the marked guard moved in opposite directions. At 6500 Left had the ball near the key while Right was inbounding under the basket. |
+| 97 (USA, Europe) | 3800 | 29 | At 6600 Seattle led Chicago 2–0 on Left and 4–0 on Right. Different Chicago players had the ball. |
+| 98 (USA) | 3800 | 29 | After the [save fix](#save-windows-after-a-cold-boot), Left ended with Seattle down 2–6 at 2:20. Right had Seattle ahead 4–0 at 2:24. |
+
+All eight branches still showed motion at 6600. Each generated
+5,866,928 stereo frames with FM and DAC activity and zero unmapped
+Z80 accesses. These checks demonstrate control and scoring during
+the first quarter. Audio fidelity, finishing a match, multiplayer
+and restoring changed rosters remain open.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
