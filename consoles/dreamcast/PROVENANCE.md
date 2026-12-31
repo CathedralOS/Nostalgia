@@ -2,6 +2,8 @@
 
 Original Omega integration for Nostalgia. The CPU implementation lives in [Silicon](https://github.com/CathedralOS/Silicon/pull/30).
 
+- [KallistiOS G2 DMA trigger definitions](https://github.com/KallistiOS/KallistiOS/blob/master/kernel/arch/dreamcast/hardware/g2dma.c#L48-L65) separate the CPU trigger from the suspend-enable bit. ADTSEL 4 uses the manual timing model with suspend control.
+
 - [Renesas SH-4 Software Manual §5.6.2 (9) and (10)](https://www.renesas.com/en/document/mas/sh-4-software-manual?r=1055171#page=129) describes illegal instruction entry, slot handling and the limits on undefined encodings. Delivering this event for a zero word in an MMU-enabled guest is a board model choice. The manual only guarantees the undefined encoding behavior for `0xFFFD`.
 
 - [KallistiOS syscall definitions](https://kos-docs.dreamcast.wiki/syscalls_8h_source.html) identify drive commands 30 and 31. The [mode parameters and completion length](https://github.com/flyinghead/flycast/blob/master/core/reios/gdrom_hle.cpp#L482-L509) and [initial settings](https://github.com/flyinghead/flycast/blob/master/core/hw/gdrom/gdromv3.cpp#L1344-L1349) follow Flycast. These defaults and the initial drive readiness at disc handoff are emulation assumptions.
