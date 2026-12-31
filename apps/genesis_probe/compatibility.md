@@ -5135,6 +5135,59 @@ difference (1367 payloads), 279 matches (270 payloads) and six stops.
 These remain picture comparisons, including menu changes and the
 experimental X-Men 2 configuration.
 
+### Leaving the house and checking other controls
+
+Generate the [gameplay recordings](README.md#generate-the-regression-tapes).
+For each row, run `--pairs` then `--review` with the interval shown.
+Use export NTSC revision zero. Compare Left with Right except for
+the first row, which compares Door with Wait. Use `--md-tail` only
+for the [Mortal Kombat World beta](#controller-checks-after-lane-conversion).
+Each pair differed at every sample from the first listed picture
+difference through its last field.
+
+| Image | Tape prefix | Fields | Interval | First input difference | First picture difference |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pier Solar original and three reprints | `hoston-door`, `hoston-wait` | 9700 | 100 | 9200 | 9300 |
+| Same four and the Extras copy | `hoston` | 15300 | 100 | 14050 | 14100 |
+| Pier Solar beta | `hoston-beta` | 7050 | 75 | 4550 | 4575 |
+| The Magic School Bus, April 25 and 28 betas and retail | `asteroids` | 4500 | 75 | 3151 | 3225 |
+| Mortal Kombat World, World beta and Rev A beta | `kano` | 5250 | 50 | 4100 | 4150 |
+| Technocop, September and September 12 betas and retail | `technocop` | 4200 | 50 | 1980 | 2000 |
+
+* **Pier Solar** reproduced the [bed and doorway check](#t-5740-cartridge-replays).
+  Continue from Door, trigger the conversation, then close the
+  inventory. Left reached the village while Right stayed in the
+  house. Reprint B and Extras gave identical picture streams for
+  each direction. The beta uses A to advance dialogue. Left reached
+  the doorway conversation while Right moved back toward the table.
+* **The Magic School Bus** still showed the lesson with the March
+  beta recording. Start at 2250 reached the flight to the Moon.
+  The reticle moved to opposite sides and the asteroid fields diverged.
+* **Mortal Kombat** started a one-player match against Sonya.
+  Changing direction while continuing to attack changed the fight
+  and the continue countdown. The World beta and retail produced
+  identical streams per direction.
+* **Technocop** displayed a dispatch while the car was stationary
+  with A, B or C alone. Hold Up to accelerate. The steering sequence
+  then changed collisions and the position of the car on the road.
+
+For the four distinct [T-5740 releases](#t-5740-cartridge-replays),
+run `--series 100 3700` twice with `--reload 2301`, once with
+`pier-format-3700.pad` and once with `pier-skip-3700.pad`. Start
+each run with blank storage. Use [the comparison tool](README.md#compare-two-recordings)
+at interval 100. All eight runs restored 65536 bytes. With both pads
+released after the cold boot, Format reached the title and Skip
+asked for the language again. Character saves remain untested.
+
+All 19 movement and combat pairs produced varying audio on both
+sides with zero unmapped Z80 transfers. Later areas, other activities
+and audio fidelity remain open. Counting the longer Pier Solar pair
+once per path gives 15 newly different paths and 14 distinct payloads
+across these four titles. The [comparison totals](#continuing-all-four-anchors)
+now stand at 1417 paths with some difference (1381 payloads), 264
+matches (256 payloads) and six stops. Menu changes and the experimental
+X-Men 2 configuration are still included.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
