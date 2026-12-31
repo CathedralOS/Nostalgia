@@ -4789,6 +4789,23 @@ was approaching another opening. Both eventually restarted.
 FM and DAC were active on all four runs. Clearing the zone and
 checking the side-scrolling stages remain open.
 
+## Blank pictures before mode selection
+
+On the original US Phantasy Star II, run `--frame 75` from power-on
+on export NTSC with no input. All 224 rows were sampled, but the
+probe used to stop at row zero with code 8. Both M4 and M5 are
+clear while the display is off. The [background renderer](../../consoles/genesis/core/video/PLANES.md)
+now produces a black 256×224 picture at 1,180,641 retired instructions.
+It still rejects active output outside Mode 5.
+
+The same stop interrupted a pair of 10500-field controller recordings
+at their first 75-field checkpoint. With the change both runs completed
+all 140 pictures per branch. All 70 pictures per branch sampled at
+interval 150 on the previous build matched the even-numbered pictures
+on the new one. The shared prefix changed from 7350 to 7425 fields.
+Final CPU and sound counters agreed, as did the pictures and reports
+from the four 6000-field regression runs.
+
 ## Width changes during blanking
 
 On Legend of Wukong (World), the larger image, use export NTSC
