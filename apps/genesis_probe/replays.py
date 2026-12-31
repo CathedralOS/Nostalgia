@@ -303,6 +303,23 @@ def development_games():
         yield f"moon-{side}-4200", moon
 
 
+def bouts():
+    """Change movement during round one of both expansion register checks."""
+    fight = intro(4500, (300, 390, 480, 570))
+    for field in range(710, 1300, 50):
+        press(fight, field, 8, BUTTON_B)
+    press(fight, 1480, 12, BUTTON_C)
+    press(fight, 1550, 105, BUTTON_B)
+    press(fight, 1730, 10, BUTTON_A)
+    press(fight, 1870, 80, UP)
+    press(fight, 1980, 16, BUTTON_B)
+    press(fight, 2100, 90, BUTTON_C)
+    press(fight, 2290, 10, BUTTON_A)
+    for field in range(2400, 4400, 45):
+        press(fight, field, 12, BUTTON_B)
+    yield from directions("bout", fight, (1351, 95), (1550, 105), (1870, 80), (2100, 90))
+
+
 def gameplay():
     """Paired routes from compatibility.md."""
     yield from exhibitions()
@@ -314,6 +331,7 @@ def gameplay():
     yield from command_simulation()
     yield from boulder()
     yield from development_games()
+    yield from bouts()
     for side, direction in (("left", LEFT), ("right", RIGHT)):
         tape = intro(5400, (*START_FIELDS, 1200, 1450, 1670))
         press(tape, 1900, 500, RIGHT)

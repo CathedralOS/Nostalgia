@@ -3352,6 +3352,43 @@ The Elite demo reached a desk display but the tested directions
 did not establish control. Two controllers reached an empty ring
 in the WrestleMania arcade beta, also seen in Genesis Plus GX.
 
+## Fighting game cartridge registers
+
+Both original 1800-field recordings booted two unlicensed Taiwanese
+fighters but stopped during round one. Both games reached the first
+million with or without the [cartridge registers](../../consoles/genesis/core/SRAM.md#expansion-registers).
+
+| Game | Previous stop | Observed change with the connected registers |
+| --- | --- | --- |
+| Soul Blade | Four empty reads beginning at `$400006`. The long read at PC `$9E6FE` used odd address `$37F03`. | The fixed outputs supplied the missing bytes. Both recordings reached 1800 with active FM and DAC. |
+| Tekken Special | Writes at `$400000` and reads at `$400002` went to the empty window. A scan at PC `$A4C6C` reached `$800000`. | Reset and repeated input strobes populated the latch. Both recordings reached 1800 with active FM and DAC. |
+
+Use `replays.py --gameplay` and `--series 150 4500` with
+`bout-left-4500` and `bout-right-4500` on export NTSC. Both pairs
+matched through 1350. Starting at 1351, four horizontal holds
+change direction. The same action buttons remain pressed on both
+tapes. At 1500 the fighters were at different positions.
+
+* Soul Blade Right showed a knockout at 2250 while Left was still
+  fighting. Both played a second round. At 4500 Left showed a
+  knockout and Right offered a continue.
+* Tekken Special Left showed Time Up at 3300 while Right had
+  started round two. Both were fighting at 4500.
+
+The four WAV runs each produced 4,000,178 stereo frames. FM and DAC
+were active and both channels varied in the last second. No sample
+reached a signed limit. The sound reports matched the picture runs.
+In a local Genesis Plus GX comparison all four matched at 600 and
+750 after retaining the upper three bits per color channel. Combat
+diverged later. For example, at 1350 Soul Blade already showed a
+knockout in the reference. Round timing, sound fidelity, later
+opponents and two-player controls need more testing.
+
+The 12 local picture runs included four shorter 2400-field combat
+checks. All 232 pictures were complete and no Z80 transfer was
+unmapped. The 1,703 first-million reports, two explicit lane checks
+and four 6000-field anchor pictures and sound counters were unchanged.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
