@@ -191,6 +191,37 @@ rows, with a zero-based row diagnostic. Those failures create no image.
 Code 9 indicates a create, write or close failure. A failed write or close
 can leave a partial new file.
 
+### Capture a series of checkpoints
+
+Use `--series <interval> <target> <image> <new.ppm> [instructions] [--tape <file>]`
+to inspect a route from power-on without replaying the introduction for
+every picture. Choose an interval from 1 through the target field.
+The [driver](series.omg) samples every multiple of the interval and
+always includes the target once. For example, 600 and 1500 capture
+fields 600, 1200 and 1500. The whole run shares one instruction limit
+and one continuous controller recording. The summary reports the last
+picture's dimensions and the cumulative sound counters.
+
+The output is a stream of consecutive P6 images. Each has its own
+header and may differ in dimensions. Some viewers only show the first
+image. The [splitter](split_series.py) writes one file per image in
+order, beginning with `00001.ppm`. Use new destinations for both steps.
+
+~~~sh
+python apps/genesis_probe/replays.py --gameplay build/genesis/routes
+build/genesis/omega-program --series 300 5400 phantom.zip build/route.ppm 288000000 --tape build/genesis/routes/phantom-right-5400.pad
+python apps/genesis_probe/split_series.py build/route.ppm build/genesis/checkpoints
+~~~
+
+The [five gameplay pairs](compatibility.md#menu-follow-up) use
+`--gameplay` in place of the default ten recordings. Store the output
+locally. A 320×224 picture occupies 215,055 bytes. The splitter needs
+the same disk space again. The probe creates the stream only after
+validating the first checkpoint. Later CPU, budget or raster failures
+leave earlier checkpoints on disk and return the corresponding frame
+exit code. A write failure can leave a partial picture. The splitter
+reports an incomplete header or pixel payload and keeps complete images.
+
 ## Stereo capture
 
 Use `--audio <field> <image> <new.wav> [instructions] [--tape <file>]`

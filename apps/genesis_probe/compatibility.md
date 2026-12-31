@@ -2988,7 +2988,36 @@ For those five, continue `right-4200` with six-field Start taps at
 5360 through 5960. Hold Left or Right from 6021 through 6260. The
 Pirates of Dark Water switched between control layouts 1 and 2.
 Frankenstein moved a selection in a grid. Neither demonstrates
-in-game movement. The other three still need a route into play.
+in-game movement. The [next sequence](#menu-follow-up) reached play
+on all five.
+
+## Menu follow-up
+
+Generate the [gameplay pairs](README.md#capture-a-series-of-checkpoints)
+with `replays.py --gameplay`. Use export NTSC, 288,000,000 instructions
+and the interval and target below. Each row compares two tapes with
+identical inputs outside the indicated branch. Fields count from one.
+
+| Image and tape prefix | Interval / target | Input branch | Observation |
+| --- | --- | --- | --- |
+| Phantom 2040, `phantom` | 300 / 5400 | Left or Right, 4701–5400 | The player moved to opposite sides of the guard on the rooftop. An extra Start at 1950 opened the inventory on an earlier attempt. |
+| Mary Shelley's Frankenstein, `frankenstein` | 300 / 5400 | Left or Right, 4701–5400 | Left descended the stairs to another character. Right kept the player on the upper landing. |
+| The Pirates of Dark Water, `pirates` | 150 / 6300 | Left or Right, 5551–5730 | Ren returned from dialogue and jumped the gap with B. Left turned back. Right led to a sword fight by 5850. |
+| Bill's Tomato Game prototype, `tomato` | 175 / 4900 | Left or Right, 2450–2649 | The vine stage scrolled toward a bee or a flying pig by 2800. The opening truck scene had stayed still after the standard Start sequence. |
+| Minnesota Fats – Pool Legend, `pool` | 150 / 7200 | Up or Down, 5401–5442 | A advanced the opening lag. At 5550 the cue angles differed. The ball positions diverged after the shot, then D. Wilson took a turn. |
+
+For example, compare `pool-up-7200.pad` with `pool-down-7200.pad`
+at pictures 37 and 40 (fields 5550 and 6000). The other pairs use
+`left` and `right` in their names.
+
+Across 34 exploratory and comparison runs, all 791 requested pictures
+were complete with zero unmapped Z80 accesses. Each of the ten generated
+tapes matched its single-frame run at the target, including the final
+picture, retirement count and sound counters. Separate WAV runs used
+Phantom Right, Frankenstein Left, Pirates Left, Tomato Right and Pool
+Up. Both sides varied over the final second of each run. The sound
+counters agreed with their picture series. These checks establish
+early control. Later progression and hardware sound fidelity remain open.
 
 ## Remaining groups
 
