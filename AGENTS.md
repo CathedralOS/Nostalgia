@@ -8,8 +8,8 @@ Read [the dependency rules](docs/dependency-rules.md) and the closest console gu
 
 ## Use Omega
 
-- Use Omega whenever it can feasibly do the work. This includes application code, scripts, build and verification tools, generators, tests, benchmarks and one-off local automation. Use `omega run` for scripts or an Omega build plan for a native executable.
-- Do not write, generate, run or require Python. Do not substitute another language for work Omega can do. When an external interface or target genuinely requires another language, keep that code to the necessary integration and document the constraint.
+- Use Omega whenever it can feasibly do the work. This includes application code, scripts, build and verification tools, generators, tests, benchmarks, browser QA harnesses, and one-off local automation. Use `omega run` for scripts or an Omega build plan for a native executable.
+- Do not write, generate, run or require Python or Node/JavaScript (`.js`/`.mjs`) tooling for work Omega can do. When an external browser host target genuinely requires JavaScript, keep that code to the bare-minimum syscall/WebGPU/WebGL2/AudioWorklet/IndexedDB trampoline (zero console-specific helpers or logic) and document the constraint.
 
 ## Keep changes easy to follow
 
