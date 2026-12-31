@@ -246,10 +246,11 @@ Use `--gameplay` for the [five menu follow-ups](compatibility.md#menu-follow-up)
 [Blockbuster and NBA Jam TE](compatibility.md#acclaim-tournament-boards),
 [Virtua Racing](compatibility.md#virtua-racing),
 [delayed audio checks](compatibility.md#delayed-audio),
-[pause and character selection](compatibility.md#pause-and-character-selection)
+[pause and character selection](compatibility.md#pause-and-character-selection),
 [Phantasy Star II adventures](compatibility.md#phantasy-star-ii-adventures),
 [seaQuest DSV](compatibility.md#seaquest-dsv-and-chkw),
-[Soul Blade and Tekken Special](compatibility.md#fighting-game-cartridge-registers)
+[Soul Blade and Tekken Special](compatibility.md#fighting-game-cartridge-registers),
+[Streets of Rage 3 Stage 1 and Battle](compatibility.md#streets-of-rage-3),
 and [six further control checks](compatibility.md#from-menus-to-controlled-play)
 in place of the default ten recordings. Use `--pal` for Sensible Soccer and Fantastic Dizzy
 and `--japan` for Sonic Eraser. Store the output

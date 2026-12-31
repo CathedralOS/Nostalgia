@@ -33,7 +33,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_gameplay_branches(self):
         tapes = dict(replays.gameplay())
-        self.assertEqual(len(tapes), 61)
+        self.assertEqual(len(tapes), 69)
         for title, fields, first, duration in (
             ("phantom", 5400, 4701, 700),
             ("frankenstein", 5400, 4701, 700),
@@ -71,6 +71,8 @@ class ReplayTests(unittest.TestCase):
     def test_direction_holds(self):
         tapes = dict(replays.gameplay())
         for title, length, holds in (
+            ("streets", 3600, [(2101, 130), (2400, 140), (2900, 180)]),
+            ("streets", 4500, [(2701, 130), (3000, 140), (3500, 180), (3980, 170)]),
             ("bout", 4500, [(1351, 95), (1550, 105), (1870, 80), (2100, 90)]),
             ("seaquest", 6000, [(4300, 250), (5000, 200), (5451, 300)]),
             ("ninjas", 5400, [(4181, 190), (4570, 210), (4900, 100)]),
@@ -99,6 +101,32 @@ class ReplayTests(unittest.TestCase):
                         self.assertEqual(left[index] & mask, replays.LEFT)
                         expected[index] ^= mask
                 self.assertEqual(right, expected)
+
+    def test_two_pad_presses(self):
+        tape = bytearray(4)
+        replays.press(tape, 1, 2, replays.START, player=2)
+        replays.press(tape, 2, 1, replays.BUTTON_C)
+        replays.press(tape, 2, 1, replays.RIGHT, player=2)
+        self.assertEqual(tape, bytes((0, 128, 32, 136)))
+        for player in (0, 3):
+            with self.assertRaises(ValueError):
+                replays.press(tape, 1, 1, replays.LEFT, player=player)
+
+    def test_battle_isolates_player_two(self):
+        tapes = dict(replays.streets())
+        for fields, delay in ((3600, 0), (4050, 360)):
+            toward = tapes[f"streets-battle-toward-{fields}"]
+            away = tapes[f"streets-battle-away-{fields}"]
+            self.assertEqual(len(toward), 2 * fields)
+            self.assertEqual(toward[::2], away[::2])
+            expected = toward[1::2]
+            self.assertEqual(expected[949 + delay], replays.RIGHT)
+            for first, duration in ((1651, 120), (1920, 140), (2380, 60), (2570, 90), (3100, 50)):
+                start = first + delay - 1
+                for field in range(start, start + duration):
+                    self.assertEqual(expected[field] & 15, replays.LEFT)
+                    expected[field] ^= replays.LEFT | replays.RIGHT
+            self.assertEqual(expected, away[1::2])
 
     def test_development_directions(self):
         tapes = dict(replays.development_games())

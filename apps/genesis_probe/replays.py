@@ -14,12 +14,14 @@ ANCHORS = {
 }
 
 
-def press(tape, first, duration, buttons):
-    """Add P1 buttons starting at a one-based field. Leave P2 released."""
+def press(tape, first, duration, buttons, *, player=1):
+    """Add buttons to one pad starting at a one-based field."""
+    if player not in (1, 2):
+        raise ValueError("select player 1 or 2")
     if first < 1 or duration < 1 or first + duration - 1 > len(tape) // 2:
         raise ValueError("press outside recording")
     for field in range(first, first + duration):
-        tape[2 * (field - 1)] |= buttons
+        tape[2 * (field - 1) + player - 1] |= buttons
 
 
 def intro(fields, starts=START_FIELDS):
@@ -320,6 +322,56 @@ def bouts():
     yield from directions("bout", fight, (1351, 95), (1550, 105), (1870, 80), (2100, 90))
 
 
+def streets():
+    """Compare Stage 1 and two-player Battle across the Streets of Rage 3 revisions."""
+    for late in (False, True):
+        # The April 8 and later introductions need more Start presses.
+        starts = (*START_FIELDS, 1200, 1400, 1600) if late else START_FIELDS[:6]
+        stage = intro(4500 if late else 3600, starts)
+        for field in (range(1760, 2550, 70) if late else range(1000, 2060, 70)):
+            press(stage, field, 8, BUTTON_B)
+        delay = 600 if late else 0
+        press(stage, 2270 + delay, 16, BUTTON_C)
+        press(stage, 2400 + delay, 140, BUTTON_B)
+        press(stage, 2690 + delay, 80, DOWN)
+        press(stage, 3170 + delay, 15, BUTTON_A)
+        holds = [(2101 + delay, 130), (2400 + delay, 140), (2900 + delay, 180)]
+        if late:
+            press(stage, 3980, 170, BUTTON_B)
+            holds.append((3980, 170))
+        yield from directions("streets", stage, *holds)
+
+        delay = 360 if late else 0
+        starts = START_FIELDS[:7] if late else START_FIELDS[:3]
+        battle = intro(4050 if late else 3600, starts)
+        for field in (580, 628, 676):
+            press(battle, field + delay, 6, DOWN)
+        for field in (750, 900, 1100, 1250):
+            press(battle, field + delay, 6, START)
+        press(battle, 1750 + delay, 95, RIGHT)
+        press(battle, 2010 + delay, 20, BUTTON_C)
+        for field in range(2150, 3100, 90):
+            press(battle, field + delay, 10, BUTTON_B)
+        press(battle, 3220 + delay, 110, LEFT)
+
+        # Choose Skate on pad two. Only this pad changes between the runs.
+        for field in (905, 1110, 1250):
+            press(battle, field + delay, 6, START, player=2)
+        press(battle, 950 + delay, 12, RIGHT, player=2)
+        press(battle, 1810 + delay, 12, BUTTON_C, player=2)
+        press(battle, 1920 + delay, 140, BUTTON_B, player=2)
+        press(battle, 2160 + delay, 30, UP, player=2)
+        press(battle, 2470 + delay, 9, BUTTON_A, player=2)
+        press(battle, 2570 + delay, 90, BUTTON_C, player=2)
+        press(battle, 2820 + delay, 10, BUTTON_B, player=2)
+        turns = ((1651, 120), (1920, 140), (2380, 60), (2570, 90), (3100, 50))
+        for side, direction in (("toward", LEFT), ("away", RIGHT)):
+            branch = battle.copy()
+            for first, duration in turns:
+                press(branch, first + delay, duration, direction, player=2)
+            yield f"streets-battle-{side}-{len(battle) // 2}", branch
+
+
 def gameplay():
     """Paired routes from compatibility.md."""
     yield from exhibitions()
@@ -332,6 +384,7 @@ def gameplay():
     yield from boulder()
     yield from development_games()
     yield from bouts()
+    yield from streets()
     for side, direction in (("left", LEFT), ("right", RIGHT)):
         tape = intro(5400, (*START_FIELDS, 1200, 1450, 1670))
         press(tape, 1900, 500, RIGHT)
