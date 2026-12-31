@@ -484,7 +484,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 157 with `--gameplay`.
+output directory. It writes ten input files by default or 171 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -542,8 +542,21 @@ the same commands with these pairs. For example `retry-left-4500.pad` and
 | `resume-early` | 3600 | 90 | 1221 | Move before losing the first life. |
 | `resume-late` | 7200 | 180 | 5041 | Continue `resume-right` through 3600, then test steering again after identical movement. |
 | `retry` | 4500 | 90 | 2091 | Press Start at 1200 and 1800, then use B and movement. |
+| `retry-late` | 8100 | 90 | 5401 | Continue `retry-right` through 4500, jumping on both branches. |
 | `flipper` | 3600 | 90 | 1501 | Hold Down then A before comparing Left with A against Right with C. Both direction and button differ. |
 | `assign-early`, `assign`, `assign-mid`, `assign-late` | 3600 | 90 | 2191 | Select the left team on the Controllers screen in [NBA Action '95](compatibility.md#nba-action-95-controller-assignment). |
+
+For [The Ooze and Sonic](compatibility.md#the-ooze-and-sonic), use interval
+120 for both `resume` pairs and 90 for both `retry` pairs. For the following
+pairs append `-left` or `-right` and the field count, as in
+`dump-beta-late-right-9000.pad`. Only the P1 direction changes.
+
+| Tape stem | Fields | Interval | First P1 difference | What to check |
+| --- | ---: | ---: | ---: | --- |
+| `dump`, `dump-beta` | 6300 | 90 | 4591 | Take opposite paths from the pipe in Toxic Dump Part I. Use `dump-beta` through June 26. |
+| `dump-late`, `dump-beta-late` | 9000 | 90 | 6661 | Continue the corresponding Left run through 6300, then move Down before steering. |
+| `sphere` | 4500 | 45 | 2381 | With Sonic 1 attached, press A+B+C then Start to enter Blue Sphere. |
+| `sphere-late` | 6300 | 45 | 4591 | Continue `sphere-right` through 4500, then turn again. |
 
 ## Checking player control
 
