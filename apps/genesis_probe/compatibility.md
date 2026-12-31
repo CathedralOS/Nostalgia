@@ -2429,6 +2429,85 @@ Z80 transfers. Level completion and sound fidelity remain open.
 The default first-million reports for all 1,703 files and all four
 6000-field anchor pictures and sound counters were unchanged.
 
+## World Series Baseball batting
+
+The local library has 37 USA builds across four releases. Use
+export NTSC, a fresh cartridge state and the [gameplay recordings](README.md).
+For each stem run `-take` and `-swing`, then `-late-take` and
+`-late-swing`. Append `-FIELDS.pad` to each name. Take leaves P1
+released at the comparison point. Swing presses C for seven fields
+at a time. Both late tapes continue the complete earlier Swing tape.
+P2 stays released.
+
+| Builds | Count | Stem | Last opening Start | Fields / interval | Late fields / interval |
+| --- | ---: | --- | ---: | --- | --- |
+| Original, October 1993 through May 1994 and retail | 11 | `plate` | 1200 | 2700 / 60 | 5400 / 90 |
+| '95, December 1994 | 3 | `plate95-dec` | 700 | 4500 / 60 | 9000 / 120 |
+| '95, January 1 through 9, 1995 | 4 | `plate95-jan` | 1400 | 4500 / 60 | 9000 / 120 |
+| '95, January 10 through February 14 including the February 9 alternate, plus retail | 17 | `plate95` | 1200 | 4500 / 60 | 9000 / 120 |
+| '96 | 1 | `plate96` | 800 | 4500 / 60 | 9000 / 120 |
+| 98 | 1 | `plate98` | 1100 | 4500 / 60 | 9000 / 120 |
+
+### Original release
+
+Eight betas had identical pictures on the [extra Start check](#another-start-press-on-the-505-matches).
+On `plate` all eleven builds first differed at 1380 after C at 1361.
+All 23 samples from 1380 through 2700 differed. In the October 1 beta C
+advanced the scoreboard before play. In the December 22 beta the
+batter appeared, hit the ball and the camera followed the play into
+the field. Retail showed the batter swinging against Chicago.
+
+Change C again at 2791. Nine builds first differed at 2880. December
+29 and January 3 were still following plays in the field. Their first
+differences came at 3510 and 3330 respectively as C advanced the
+scoreboard. Swing then returned to the diamond. All eleven pairs
+still differed at 5400.
+
+### Assigning the visiting team
+
+In '95, '96 and 98 the game can pitch and hit with neither team
+assigned to P1. Even C can change the pictures by dismissing a
+scoreboard. Check [Player Control in the '95 manual](https://segaretro.org/images/archive/7/70/20180520123536%21World_Series_Baseball_95_MD_US_Manual.pdf#page=5).
+Press Start for six fields every 100 fields from 300 through the
+last opening press above. Wait on Player Control. Press Left at
+1830–1839 and look for Player 1 under the visiting logo at 1920.
+Both tapes press Start at 2100 and C at 2401 to leave the pause menu.
+
+At 2640 both sides were at the plate. On all 26 builds the first
+change to C at 2671 produced a different picture at 2700. The
+released pad left the batter waiting while C started the pitch
+sequence. All 31 samples from 2700 through 4500 differed.
+
+For '95 and '96, continue pressing C together from 4591 through
+5682 to get past the scoreboard. Change only C at 5707. Across
+these 25 pairs seven first differed at 5760, seventeen at 5880 and
+one at 6000. In both retail games the batter waited on Take and
+swung again on Swing. The January 14 and 16 betas were still
+fielding a hit at 5760. In those two builds C advanced the next
+scoreboard and Swing returned to batting. In 98 make the change at
+4591 while the batter is still at the plate. At 4680 Swing showed
+the bat moving and Take did not. All 26 pairs differed at 9000.
+
+The January 3 beta ended Swing on a black picture. Append 240
+released fields to `plate95-jan-late-swing-9000.pad` and use
+`--series 120 9240`. The first 75 pictures matched the shorter run.
+At 9120 and 9240 the scoreboard showed Atlanta leading 3–0.
+
+### Sound and remaining checks
+
+Of 37 builds, 36 produced varying audio on both branches of both
+tests. In retail '95 the opening Take and Swing runs recorded zero
+and seven FM key-ons respectively. Both also wrote DAC samples.
+The December 8 beta ran the Z80 for over 51 million instructions
+on each late branch. Each recorded 60 YM data writes and 12 PSG
+writes but no key-ons, DAC writes or active mixed sound. Compare
+this build against hardware before deciding whether silence is
+expected. See the separate [save switch checks](#world-series-baseball-95-save-switch).
+
+These checks cover batting and some transitions between batters.
+Pitching, fielding controls, full games, audio fidelity and league
+progress after reloading still need separate tests.
+
 ## World Series Baseball '95 save switch
 
 The December 8 and 14, 1994 betas omit the save descriptor. Both

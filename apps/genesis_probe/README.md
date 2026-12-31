@@ -520,7 +520,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 191 with `--gameplay`.
+output directory. It writes ten input files by default or 215 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -549,6 +549,13 @@ build/replays/omega-program --gameplay build/genesis/play
 build/genesis/omega-program --pairs 100 build/genesis/play/court-left-6600.pad build/genesis/play/court-right-6600.pad build/court game.zip
 build/replays/omega-program --review 100 build/genesis/play/court-left-6600.pad build/genesis/play/court-right-6600.pad build/court 1
 ~~~
+
+For [World Series Baseball](compatibility.md#world-series-baseball-batting),
+use the same commands with the take and swing tapes. For example, on
+retail '95 use `plate95-take-4500.pad` and `plate95-swing-4500.pad`
+at interval 60. Check the visiting team's controller label at field
+1920 before comparing swings. Repeat with `plate95-late-take-9000.pad`
+and `plate95-late-swing-9000.pad` at interval 120.
 
 For the [startup and in-level checks](compatibility.md#startup-and-in-level-checks)
 use the same two commands with the following tape stems and lengths.
