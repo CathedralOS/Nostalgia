@@ -5,6 +5,8 @@ execution, visible boot, menu navigation, gameplay, audio and save behavior
 separately. A game can reach an instruction limit in a wait loop, display
 a region warning or play a demo without responding to the controller.
 
+For the longer library runs see the [paired replay results](#paired-replay-results).
+
 ## First million instructions
 
 The local library contained 1,702 ZIPs and one raw image. SHA-256 of
@@ -3651,6 +3653,85 @@ a preset name in the first run and a cursor in the second. The other
 three rows still matched. All 14 pictures from 2100 through 4050
 differed. Both runs produced FM and DAC activity with zero unmapped
 Z80 accesses. This checks the two extra ports at registration only.
+
+## Paired replay results
+
+The pre-J-Cart [paired probe](https://github.com/CathedralOS/Nostalgia/pull/656)
+ran two input recordings on each of 1,503 distinct cartridge payloads
+from the local follow-up queues. These included 986 game candidates,
+455 betas, 56 prototypes and six demos pending review. Exact copies
+share one row. This subset excludes other images in the instruction
+scan. It is not a retail compatibility percentage.
+
+Use [paired captures](README.md#capture-paired-recordings-in-a-batch)
+and [review each batch](README.md#review-a-batch) with the same inputs
+and interval. The local manifests record the digest, inventory index,
+path, region and argument order. The logs record both stops and sound
+counters. The runs used export NTSC for 1,461 images, Japanese NTSC
+for 27 and PAL for 15. The four Sonic Classic Collection images also
+used `--jenesis`. P2 stayed released.
+
+| P1 tapes | Checkpoint interval | First input difference | Images | Pictures differed | All matched | Incomplete |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `move-left-3600`, `move-right-3600` | 300 | 2701 | 1056 | 717 | 337 | 2 |
+| `left-4200`, `right-4200` | 600 | 3951 | 447 | 68 | 379 | 0 |
+| Total | | | 1503 | 785 | 716 | 2 |
+
+The first pair came from `--gameplay` and the second from the default
+[generator](README.md#generate-the-regression-tapes). In the 3600-field
+group, 619 pairs differed at all three checkpoints after the first
+input change, 59 at two and 39 at one. Comparing only the last picture
+would miss 35 pairs. In the 4200-field group only the final checkpoint
+followed the change. A different picture can be a menu selection or
+a pause. Matching pictures can also mean the game needed another input.
+
+### Sound and display checks
+
+All 3,006 branch reports recorded zero unmapped Z80 accesses. Both
+branches of 33 images reported no active FM, DAC or PSG samples. In
+26 of those 66 runs the Z80 retired no instructions. The other 40
+executed Z80 code. In another 24 runs at least one sound source was
+active despite zero retired Z80 instructions. Check both processors
+and the displayed screen before classifying a sound failure.
+
+For example, Sensible Soccer - International Edition reported six
+key-ons in each run, the only two silent runs with key-ons. Both
+showed a region warning, as did Golden Axe III. Asterix and the
+Power of the Gods waited for a language choice on export NTSC.
+
+Repeating the 4200 pair on PAL at `c255cc6b` restored FM and DAC
+in Sensible Soccer and Golden Axe III. The former reached team
+selection. In the latter the fighter moved to opposite sides and
+PSG was also active. Asterix instead displayed a PAL/SECAM message
+at all seven checkpoints and stayed silent. Verify that image's
+region detection. See the [region and menu checks](#region-and-menu-checks)
+for longer routes. Sound activity does not establish the correct
+instruments, pitch or synchronization.
+
+Four of the 33 also had a single color at every sampled field on both
+branches. These were Demolition Man (USA, Europe) beta, Richard Scarry's
+Busytown (USA) August 26, 1994 beta Alt 1, Phantasy Star II (USA, Europe)
+Rev A Virtual Console and Sonic Jam 6 (Taiwan). Demolition Man ran
+the Z80 and wrote to the PSG four times per run. The other three
+reported zero Z80 instructions. Check the cartridge format and startup
+path before diagnosing the sound chips.
+
+### Stops during longer runs
+
+* NBA Live 98 (USA) reached setup at 2700. Left stopped at field 3316
+  after 33,092,211 instructions. A separate `--series` run reproduced
+  all 11 completed pictures and an address error at PC `$05E5D8`,
+  opcode `$20D9`, address `$010201`. Right reached 3600. The same
+  result persisted on `c255cc6b`. Trace how the copy routine acquired
+  an odd address during the menu transition.
+* 16 Zhang Mahjong II stopped on both branches before the direction
+  changed. The [cartridge fix](#partial-cartridge-outputs) on
+  `c255cc6b` cleared this stop in a targeted retest. All 1,703
+  default million-instruction reports matched the J-Cart build.
+
+These counts preserve the original runs. The [J-Cart](#j-cart-controller-and-serial-reads)
+and partial-output retests are separate. Confirm gameplay with a
+repeatable action and an observable consequence in the game.
 
 ## Partial cartridge outputs
 
