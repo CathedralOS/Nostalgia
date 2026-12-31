@@ -418,7 +418,7 @@ The [TA parser](core/graphics/ta/ta_packets.omg) accepts untextured [sprite head
 
 Opaque store queues and complete opaque or translucent channel 2 lists can carry textured, axis-aligned sprites at constant reciprocal depth. The header supplies packed color. The [vertex parameter](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=179) must set end-of-strip. A, B and C supply truncated U and V pairs in the last three words. For axis-aligned UVs the parser takes D's U from A and V from C. It expands the coordinates to full width and publishes the A, D, B, C strip in the existing 27-word format. The [DMA tests](tests/ta_lists.omg) check vertex order, depth rejection and retry. Translucent store-queue submissions, user clipping and offset color remain unsupported for textured sprites.
 
-A user clip between primitives is accepted only if it covers the full frame, from tile (0, 0) through at least the inclusive limits latched at initialization. It leaves the active list intact. Grouped translucent polygons with inside clipping require that full clip before the first vertex. The [list tests](tests/ta_lists.omg) exercise store queues, interruption between halves, retry, DMA rejection and list completion.
+A user clip between primitives is accepted only if it covers the full frame, from tile (0, 0) through at least the inclusive limits latched at initialization. It leaves the active list intact. Grouped opaque and translucent polygons with inside clipping require that full clip before the first vertex. The [packet tests](tests/ta_input.omg) cover partial clips and retry. The [list tests](tests/ta_lists.omg) exercise store queues, interruption between halves, DMA rejection and list completion.
 
 ### Channel 2 direct DMA
 
