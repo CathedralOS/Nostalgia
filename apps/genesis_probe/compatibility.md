@@ -5738,6 +5738,81 @@ stops. The results include earlier menu responses. PGA Tour Golf
 (PGA07 and PGA09) still needs a route out of the pro shop. In Syndicate
 `salvo` restored audio during the intro without demonstrating control.
 
+## Team selection and live play
+
+Repeating Start can leave both teams under computer control, pause a
+game or skip past the controller screen. Use the [gameplay recordings](README.md#generate-the-regression-tapes)
+on a fresh export NTSC board. For each stem, compare
+`<stem>-left-<fields>.pad` and `<stem>-right-<fields>.pad` with
+`--pairs` and `--review`. Sample every 60 fields except for `campus`
+(every 40). The split is the first P1 difference. P2 stays neutral.
+The last column lists the first different **sample** in cartridge order.
+Every selected pair also differs at the final sample.
+
+| Games or revisions | Stem | Fields | Split | First different sample |
+| --- | --- | ---: | ---: | --- |
+| Madden NFL 97 | `campus` | 4200 | 2471 | 2480 |
+| Bill Walsh College Football, Bill Walsh College Football 95 | `scrimmage` | 6000 | 3570 | 3780, 3660 |
+| College Football USA 96 (June 21 beta, retail) | `scrimmage` | 6000 | 3570 | 3720, 3720 |
+| Madden NFL '94, Madden NFL 95 | `season` | 5400 | 3390 | 3420, 3480 |
+| John Madden Football '93, Championship Edition | `runback` | 4800 | 3730 | 3960, 3960 |
+| Tecmo Super Bowl (beta, retail) | `preseason` | 5400 | 3080 | 3360, 3240 |
+| Tecmo Super Bowl III Final Edition | `snap` | 5400 | 3680 | 4020 |
+| FIFA Soccer 97 | `dribble` | 4800 | 2870 | 2880 |
+| Rugby World Cup 95 | `wing` | 4800 | 2870 | 3180 |
+| FIFA International Soccer | `midfield` | 5400 | 3190 | 3240 |
+| Mario Lemieux Hockey | `forecheck` | 6000 | 3950 | 4020 |
+| NHL 95, NHL 98 | `blue-line` | 5400 | 2790 | 2820, 3240 |
+| Tecmo Super Hockey | `faceoff` | 5400 | 3910 | 4860 |
+| Tecmo Super NBA Basketball | `inbounds` | 5400 | 3650 | 3840 |
+
+### What changed during play
+
+- `campus` assigns P1 with Right at 710. The Madden NFL 97 returns
+  head to opposite sides. The same pair also separates both Bill Walsh
+  games and both College Football USA 96 images. For those four, use
+  `scrimmage` to hold the return direction fixed and vary the next
+  series. Bill Walsh 95 gives a sack on Left and a 32-yard first down
+  on Right. Both College Football images show a two-yard loss before
+  the second-down pass develops differently.
+- Madden NFL '94 gives a ten-yard first down versus a sack. In 95 the
+  runs gain three yards versus one. The earlier John Madden games
+  change returners and gains. The '93 return gains three yards versus
+  five and Championship Edition gains four versus three.
+- In Tecmo Super Bowl, Down at 1210 moves from the preseason settings
+  to player selection. B advances the play calls. The retail Left
+  branch concedes a safety. In III the first pass falls incomplete on
+  both branches, then the receivers separate on second down.
+- The two FIFA games move play to different parts of the pitch.
+  Rugby World Cup 95 sends one branch down the touchline. NHL 95
+  follows play to opposite ends. NHL 98 calls tripping versus holding.
+  Mario Lemieux Hockey diverges around a faceoff and the clock advances
+  at different times. Tecmo Super Hockey separates only on the second
+  direction hold at 4800. In Tecmo Super NBA Basketball the C sequence
+  led to repeated five-second violations. Switching to A after setup
+  lets play cross the court and the Right branch goes out of bounds.
+
+Of 83 trials on 29 images, these 20 previously matching paths showed
+responses during play. Keep the prior results for Madden NFL 96 and
+98 and Tecmo Super Bowl II, where differences still involved setup.
+College Football USA 97 returned to the title or paused. Tecmo Super
+Baseball still needs a way through lineup selection.
+
+All 20 had varying PCM on both sides after the split. Repeating the
+two Tecmo Super Bowl tests on the same build with `resume` (3600
+fields, interval 120) left both games in the menus. The beta and
+retail image each had just 68 varying fields per branch, ending at
+459 and 460 respectively. With `preseason` the last varying fields
+were 5400 and 5227 for the beta and 5400 and 5393 for retail. The
+extra audio followed progress into play without a chip change.
+
+Across the [rolling comparison](#selected-results-after-detune), 1532
+paths differ (1494 distinct payloads), 149 match (143 payloads) and
+six stop early. Of 1681 completed pairs, 1607 have varying PCM on both
+sides at or after the split, 47 only earlier and 27 have no variation.
+The totals include earlier menu responses. These checks leave extended
+play, sound accuracy, peripheral support and saves unverified.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
