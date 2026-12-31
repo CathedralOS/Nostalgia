@@ -2150,7 +2150,72 @@ regression games. This does not establish audio fidelity.
 The August 1 and 5 builds originally failed with player input, respectively
 at `$DC42` copying a name and at `$102` executing header bytes. Neither
 used the same save window. See the [retest](#relocated-sports-saves). The
-[August 17 Alt 1 call](#explicit-lane-replays) is also unresolved.
+[August 17 Alt 1 call](#two-unresolved-address-errors) is also unresolved.
+
+### Replaying the development cartridges
+
+Use the [generated recordings](README.md#generate-the-regression-tapes)
+from `--gameplay`. Each row of the [controller table](#assigning-a-controller)
+uses the date of its first build. In order, the names start with
+`nfl-aug10`, `nfl-aug30`, `nfl-sep01`, `nfl-sep02` and `nfl-sep06`.
+For example, compare `nfl-aug10-left-1800.pad` and
+`nfl-aug10-right-1800.pad` for the August 22 kickoff.
+Keep the August 17 Alt 1 [address error](#two-unresolved-address-errors)
+separate from the regular build below.
+
+The following runs used the [mixed-width probe](https://github.com/CathedralOS/Nostalgia/pull/711)
+on export NTSC revision zero. For the 5760 pair, continue the
+83-field button pattern through field 5751. Leave horizontal input
+neutral after joining until 5221, then steer through 5760. Each
+comparison starts from reset.
+
+| Fields | Interval | First steering difference | Any picture difference | Final picture difference |
+| --- | ---: | ---: | ---: | ---: |
+| August 1800, September 2010 | 30 | 1701 or 1901 | 16/16 | 16/16 |
+| 3540 | 30 | 3451 | 7/16 | 7/16 |
+| 5760 | 60 | 5221 | 15/16 | 14/16 |
+
+The 3540 recordings match the archived input bytes. The earlier
+nine final differences changed to seven. August 22, September 2,
+September 5 Alt 1, September 7 and September 9 lost the difference.
+August 30, September 1 and September 6 gained one. Separate September 2
+`--frame 3540` runs reproduced the new matching picture and CPU
+and sound counters. Sharing the prefix does not explain that change.
+
+In the longer run, August 10 showed the ball carrier on opposite
+sides of the field. September 8 showed a tackle summary on Left
+while play continued on Right. September 2 differed only at 5340
+during a tackle. Check multiple fields before inferring control.
+All 96 branches had varying mixed output, active FM and DAC and
+no unmapped Z80 accesses. Season saves and sound fidelity remain open.
+
+#### August 17 stall
+
+On the regular August 17 beta both 5760 streams stopped changing
+after 3420. The Z80 interrupt count stayed at 3370 from 3540
+through 5760. PSG output still varied. The CPU kept retiring
+instructions while the play stayed frozen.
+
+In a local diagnostic at field 3360, A6 held the VDP control port
+`$C00004`. At 3420, 3540 and 5760 A6 held work RAM `$FFFFA4`.
+The loop at `$2A7E` reads through A6 and tests bit 1 of the word.
+The low word of D1 was `$0083` and the VDP had no pending fill or
+transfer. Reproduce the loop with the 5760 Left tape and instruction
+limits 31160402, 31160403 and 61131739. The stops are `$2A80`,
+`$2A84` and `$2A7E`. The cause of the register change remains open.
+
+To test another play, use `nfl-return-aug10` on August 17 or
+`nfl-return-sep02` on September 2, with the same 5760 length and
+60-field interval. Both add Right from 2461 through 2760 on the
+common path. The direction comparison still begins at 5221.
+
+* August 17 advanced beyond the frozen play. The two runs diverged
+  at 5280 during a pass and matched again at 5580. Both returned
+  to the field after play selection. The Z80 took 5756 interrupts.
+* September 2 differed at every checkpoint from 5400 to 5760.
+  At 5640 Left was between plays and Right showed the run summary.
+
+The earlier input still triggers the stall. Keep both recordings.
 
 ## Truncated split dump
 
@@ -4842,6 +4907,30 @@ column from differences to matches. These are comparison counts.
 Menu selections, a pause or a changed demo can account for a
 difference. Use game-specific recordings to check sustained play,
 sound and required peripherals or saves.
+
+### Following up the matching pictures
+
+The [NFL '95 runs](#replaying-the-development-cartridges) give
+differences on 16 previously matching paths. On the same build,
+the following 15 pairs cover eight more. Use export NTSC revision
+zero unless indicated. The interval is in fields.
+
+| Image | Recordings and interval | Observation |
+| --- | --- | --- |
+| Golden Axe III | Default 4200 pair, 75, `--japan` | The fighter moved to opposite sides. Both runs had 3768 varying fields. |
+| Sensible Soccer International Edition | `sensible-pal` 7350, 75, `--pal` | The view diverged at 4875. Both runs still showed play at 7350. |
+| Demolition Man beta | `rooftops` 6000, 150, `--rev1` | Only Right showed the continue prompt at 6000. |
+| Asterix | `camp` and `forest` 8700, 100 | Camp converged at the gate by 8100. Forest differed through 8700. |
+| Lufia prototype | `lufia` 3600, 100 | The party reached different parts of the cave. Both runs remained [silent](#silent-development-builds). |
+| Zany Golf, both revisions | `zany-pull` 3900 and `zany-second` 5700, 60 | Both putts changed the ball position. The Right pull on the second shot reached the lighthouse. |
+| Williams Arcade's Greatest Hits | `foreman-williams`, `joust`, `defender-ii`, `sinistar`, `robotron` 6200, 200 | All five games differed after 5200 and produced varying output. Robotron showed Game Over earlier on Right. |
+
+These 24 paths have 24 distinct payloads. With the same selections
+as [above](#exact-copies-and-totals), 1365 paths (1330 payloads)
+have a picture difference and 316 paths (307 payloads) still match.
+The six probe stops are unchanged. The [August 17 stall](#august-17-stall)
+is a separate failure within a completed recording. Retain that
+failure even though a different sequence continues past it.
 
 ## Remaining groups
 

@@ -270,6 +270,7 @@ build/replays/omega-program --split build/route.ppm build/genesis/checkpoints
 Use `--gameplay` for the [early and late direction checks](compatibility.md#direction-changes-before-and-after-transitions),
 [five menu follow-ups](compatibility.md#menu-follow-up),
 [HardBall III](compatibility.md#hardball-iii),
+[NFL '95 controller assignment and later plays](compatibility.md#replaying-the-development-cartridges),
 [Sensible Soccer](compatibility.md#region-and-menu-checks),
 [Blockbuster and NBA Jam TE](compatibility.md#acclaim-tournament-boards),
 [Virtua Racing](compatibility.md#virtua-racing),
@@ -525,7 +526,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 223 with `--gameplay`.
+output directory. It writes ten input files by default or 257 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
