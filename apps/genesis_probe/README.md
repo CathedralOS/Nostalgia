@@ -433,7 +433,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 89 with `--gameplay`.
+output directory. It writes ten input files by default or 93 with `--gameplay`.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -451,6 +451,17 @@ The four [anchor replays](#longer-gameplay-checks) use
 `sonic-6000.pad`, `ristar-6000.pad`, `shinobi-iii-6000.pad` and
 `gunstar-heroes-6000.pad`. The [tests](replays/tests.omg) compare each
 tape against the digest of the original recording.
+
+For [NBA Live 95–98](compatibility.md#nba-live-95-through-98), generate the
+gameplay set. The example checks the 1998 release. Use the same
+pair for 96 and 97. For 95 substitute `court-early-left-6600.pad`
+and `court-early-right-6600.pad` in both commands.
+
+~~~sh
+build/replays/omega-program --gameplay build/genesis/play
+build/genesis/omega-program --pairs 100 build/genesis/play/court-left-6600.pad build/genesis/play/court-right-6600.pad build/court game.zip
+build/replays/omega-program --review 100 build/genesis/play/court-left-6600.pad build/genesis/play/court-right-6600.pad build/court 1
+~~~
 
 ## Checking player control
 
