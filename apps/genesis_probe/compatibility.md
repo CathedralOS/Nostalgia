@@ -3879,6 +3879,83 @@ showed FM activity.
 
 These checks leave stage completion, later maps and sound quality open.
 
+## Mixed output during replays
+
+The [paired probe](README.md#capture-paired-recordings-in-a-batch)
+counts video fields with variation in either mixed stereo channel.
+These are observations from cold starts, with every field checked
+even when the picture interval is longer. No audio files are needed.
+
+Replaying all 33 [apparently silent images](#sound-and-display-checks)
+with the original settings reproduced all 66 picture streams and
+found zero varying fields on both branches. This covered 19 images
+on the 3600 pair and 14 on the 4200 pair. There were no unmapped
+Z80 transfers. The same 4200 pair on PAL instead of export NTSC
+gave Golden Axe III 3683 varying fields from 289 through 4200 and
+Sensible Soccer 3590 from 589 through 4200 on each branch. See the
+[menu checks](#delayed-audio) for games waiting for other inputs.
+
+### Gameplay and menu transitions
+
+Use the [startup recordings](#startup-and-in-level-checks) with the
+same region, revision and intervals. Both branches first varied on
+the same field in each pair.
+
+| Image and route | First | Varying fields, Left / Right | Last, Left / Right |
+| --- | ---: | ---: | ---: |
+| Demolition Man beta, revision one, rooftops | 243 | 5718 / 5578 | 6000 / 5860 |
+| Busytown retail, station | 461 | 4944 / 4944 | 6900 / 6900 |
+| Asterix (U), village | 1868 | 3519 / 3424 | 5500 / 5500 |
+
+The continue prompt on the Demolition Man Right route coincided
+with a quiet ending. In Asterix the first variation followed Start
+at 1850. Repeating at interval 331 instead of 100 changed the shared
+prefix from 4100 to 3972 fields but left both sound summaries and
+instruction counts unchanged. All six original picture streams
+matched the previous probe.
+
+For the [four anchors](README.md#longer-gameplay-checks), use each
+6000-field tape twice with interval 6000 to exercise full sharing.
+Both copies of every final picture and all Z80 reports matched the
+single-run baseline. Each signal still varied at field 6000.
+
+| Image | First varying field | Number of varying fields |
+| --- | ---: | ---: |
+| Sonic The Hedgehog | 165 | 5551 |
+| Ristar | 227 | 5394 |
+| Shinobi III | 246 | 5712 |
+| Gunstar Heroes | 682 | 5292 |
+
+### Silent development images and comparisons
+
+Use export NTSC, `move-left-3600` and `move-right-3600` at interval
+300. The following early images had zero varying fields on both
+branches. Each comparison image still varied at 3600. Both branches
+agreed on the counts for each comparison. The menu timing and content
+can differ by build. The numbers do not establish that an earlier
+version contains or should play the same sound.
+
+| Game | Silent image | Observed response | Comparison image | First / total varying fields |
+| --- | --- | --- | --- | ---: |
+| Adventures of Batman & Robin | April 6, 1995 | Debug X value reached `01E8` versus `0FE0`. | April 10 beta | 14 / 3578 |
+| Barbie Super Model | June 30, 1993 | The driving scores diverged to 190 and 350. | USA retail | 344 / 3056 |
+| F-15 Strike Eagle II | July 13, 1992 | The horizon banked in opposite directions. | USA retail | 404 / 3165 |
+| Mighty Morphin Power Rangers | July 8, 1994 | At 3000 the ranger was standing on Left and knocked down on Right. | July 18 beta | 332 / 3269 |
+| NBA Jam | April 1993 | The ball moved to opposite ends of the court. | USA/Europe original and Rev 1, each | 966 / 1956 |
+| Puggsy | USA beta | Left climbed the stairs while Right stayed beside the ramp. | USA retail | 693 / 2771 |
+| Wacky Worlds Creativity Studio | August 8, 1994 | Different positions on the planet selector. | August 17 beta | 325 / 2103 |
+
+Frog Dude also scrolled in one direction while the other run stayed
+at the bottom of the gap. Davis Cup World Tour Tennis 2 and both
+Dominus images showed selection changes only. The March 9 Taz beta
+remained on its actor status screen and the Ocean Flintstones
+prototype showed the Quarry 1 password. Together with the seven
+earlier images above, Demolition Man beta on revision zero and
+Busytown Alt 1, these account for 15 of the 19 silent 3600 pairs.
+The other four were Phantasy Star II Virtual Console, Sonic Jam 6,
+R.B.I. Baseball 4 and Where in the World Is Carmen Sandiego (Brazil).
+Check intended sound separately from the controller results.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
