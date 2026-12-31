@@ -172,9 +172,13 @@ Count fields from 1 through 18,000 after reset. Frame mode allows 1 through
 288,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
 driver](frame.omg) advances one native [raster](../../consoles/genesis/raster.omg)
 at a time. Earlier fields advance with no row buffer. The target must wrap
-and supply 224 visible rows (or 240 in 30-row mode) at a uniform
-width of 256 (H32) or 320 (H40).
-Blank rows retain the sampled backdrop. The board samples by scanline and
+and supply 224 visible rows (or 240 in 30-row mode). Each row must be
+256 pixels (H32) or 320 (H40). The first enabled row sets the output
+width and every other enabled row must agree. When the display is
+disabled, the writer repeats that row's sampled backdrop across the
+output width. This covers [width changes during blanking](compatibility.md#width-changes-during-blanking)
+without stretching graphics. An entirely blank field uses the first
+row's width. The board samples by scanline and
 a complete field can be entirely blank. Inspect captures alongside CPU
 reports before drawing conclusions about progress.
 
@@ -186,8 +190,9 @@ without aspect correction or analog filtering.
 
 Frame mode exits 0 after closing the image successfully. Codes 1–5 retain
 the meanings above. Code 6 indicates an early CPU stop and 7 an exhausted
-instruction budget. Code 8 indicates incomplete, unsupported or mixed-width
-rows, with a zero-based row diagnostic. Those failures create no image.
+instruction budget. Code 8 indicates incomplete or unsupported rows,
+invalid widths or conflicting widths on enabled lines. The diagnostic
+uses zero-based rows. Those failures create no image.
 Code 9 indicates a create, write or close failure. A failed write or close
 can leave a partial new file.
 
