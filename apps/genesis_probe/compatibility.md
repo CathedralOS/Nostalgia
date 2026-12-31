@@ -2448,6 +2448,42 @@ Populous showed different game positions or animation. No previously
 active sound source went silent. Zany Golf was silent on both runs.
 The four 6000-field anchor pictures and sound counters matched.
 
+## Tony La Russa Baseball
+
+The USA/Australia release stopped after 1,485,089 instructions at
+`$4C9A0` while writing `$9329` to the control port. A VRAM fill at
+`$E000` was still waiting for a trigger. Allowing the register write
+to [interrupt the fill](../../consoles/genesis/core/video/VDP.md)
+lets the game program the next transfer. The pitch menu at field 1800
+agreed visually with a local Genesis Plus GX run.
+
+Use export NTSC, 288,000,000 instructions, P2 released and no other
+inputs. Press Start for six fields every 90 fields from 300 through
+1020. At 1810 press Up for six fields. Holding Left or Right from
+1824 through 1920 moved the pitch to opposite sides of the plate.
+
+For the longer check keep the Start sequence. From 1810, repeat
+this 150-field sequence and stop at 2800 or 4200.
+
+| Offset from each cycle start | P1 |
+| --- | --- |
+| 0–5 | Up |
+| 14–48 | Left |
+| 49–56 | Left and B |
+| 80–85 | B |
+| Other | Released |
+
+The batter hit a 93 mph pitch into play. The 4200-field run produced
+2,933,841 nonzero stereo pairs. To test late fielding, replace the
+final 60 fields with Left alone or Right alone. The field scrolled
+at 2800. At 4200 only the selected fielder and marker changed, within
+x 49–130 and y 34–65. All 26 frame checks finished with DAC activity
+and zero unmapped Z80 transfers. Completing an inning, save behavior
+and sound fidelity remain unverified.
+
+The 1,703 first-million reports and all four 6000-field anchor pictures
+and sound counters were unchanged.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have

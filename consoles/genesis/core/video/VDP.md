@@ -365,8 +365,18 @@ Status bit 1 remains high until completion or interruption. Status reads
 can observe progress. A supported register write during an active fill
 or copy [aborts the internal transfer](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L677-L678).
 Completed writes and partially advanced length and source registers
-survive. Competing data transfers, control writes while waiting for the
-trigger word and new commands during the transfer still stop.
+survive. The model applies the same interruption rule to a fill waiting
+for its trigger. The new register value takes effect without a FIFO
+write or fill byte. An unsupported register write leaves the pending
+fill intact. Other control commands while waiting for the trigger,
+competing data transfers during a running fill and new commands during
+the transfer still stop.
+
+[Kabuto's hardware notes](https://www.plutiedev.com/mirror/kabuto-hardware-notes)
+describe CPU access to the control port during internal DMA. The exact
+pre-trigger cancellation point is an assumption. Keeping the fill
+request through a new ordinary VRAM command caused the second half of
+a longword write to stop in [Tony La Russa Baseball](../../../../apps/genesis_probe/compatibility.md#tony-la-russa-baseball).
 A checkpoint preserves the armed state, fill byte, count
 and partial byte time. Power clears those fields. CPU-only reset advances
 them with the same beam clock as normal execution.
