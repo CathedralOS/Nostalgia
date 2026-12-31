@@ -391,7 +391,7 @@ from that source before final mixing. The sources can overlap.
 
 ## Replay two controllers
 
-Pass `--tape` followed by a local file path in frame or audio mode. The [reader](tape.omg)
+Pass `--tape` followed by a local file path in frame, series or audio mode. The [reader](tape.omg)
 loads a headerless binary file containing two bytes per field, P1 then
 P2. Pair one applies after power-on, before the first CPU instruction. Each
 following pair takes effect at the start of the next raster call, including
@@ -410,6 +410,25 @@ pairs are allowed up to 18,000 fields (36,000 bytes) so the same replay can
 be inspected at several points. Exit 10 indicates an unreadable, empty,
 incomplete or oversized tape and creates no output. Use identical cartridge
 bytes and tape when comparing runs.
+
+### Replay four J-Cart controllers
+
+Use `--jcart <system.pad> <cartridge.pad>` in place of `--tape <file>` in
+frame, series or audio mode. Both files have the same two-byte format.
+The first drives P1 and P2. The second drives P3 and P4 through the
+[cartridge connector](../../consoles/genesis/core/SRAM.md#codemasters-and-j-cart).
+Each tape must cover the target. Extra fields in either file are ignored.
+The probe returns 12 without creating a capture if the board lacks
+cartridge controller ports. Ordinary `--tape` keeps P3 and P4 released.
+
+~~~sh
+build/genesis/omega-program --series 150 4050 game.zip build/four.ppm 288000000 --jcart build/pads/left-4200.pad build/routes/streets-battle-away-4050.pad
+~~~
+
+Keep the console tape fixed and vary the cartridge tape to check the
+extra controllers. For `--compare`, supply the two cartridge tapes with
+their respective series. The comparison's P1 and P2 then refer to P3
+and P4. The separate `--pairs` batch command accepts only console tapes.
 
 ### Generate the regression tapes
 
