@@ -293,6 +293,23 @@ reserves the files before opening each cartridge. A failed pair may leave
 empty or partial output. Later images still run and the batch returns 11
 if any pair failed. A new invocation requires a fresh directory.
 
+Successful `First` and `Second` lines also summarize the
+[mixed stereo output](activity.omg). These measurements cover the
+shared prefix and every completed video field on that branch,
+including the fields between picture checkpoints.
+
+* `pcm_fields` counts video fields where either channel changed
+  between samples within that field.
+* `pcm_first` and `pcm_last` give the first and last such field,
+  numbered from one. Both are zero when the count is zero.
+
+Constant output on either channel can raise a chip's active sample
+counter without producing a varying signal. These measurements ignore
+steps exactly between fields, count even a one-unit change and cannot
+tell whether the output is audible or correct. Use the
+[mixed output comparisons](compatibility.md#mixed-output-during-replays)
+to distinguish a silent menu from a later loss of sound.
+
 ### Review a batch
 
 Use the same interval and tapes, the numbered directory and the expected
