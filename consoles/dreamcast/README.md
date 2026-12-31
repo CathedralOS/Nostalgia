@@ -319,11 +319,15 @@ The default `board.g2.expansion` is `Expansion::Empty` from [core/devices/g2.omg
 
 The functional model reports a timeout at the access instruction boundary. A store retires with no device to retain its payload. The returned read data is **assumed zero** as in Flycast with no broadband adapter. Sega documents the error signal and leaves these data bits unspecified. Set `board.g2.expansion` to `Expansion::Strict` to stop on the first such access with the previous unmapped fault. Neither policy supplies DMA, instruction fetches, paired transfers or an Area 5 device. The G2 timeout registers at `0x005F7890–0x005F789C` retain 12, 12, 8 and 8 bits. DS and TR reset to `0x3FF`. The model omits FIFO timing, elapsed bus wait cycles and validation of prohibited debug settings. The [guest tests](tests/g2.omg) check level 4 interrupt delivery, acknowledgement, unsupported access faults and split-run replay.
 
-### Modem identification
+### Modem identification and reset
 
 The [modem slot](core/devices/modem.omg) exposes an identification window at physical `0x00600000–0x006003FF` and its image at `0x02600000` through the SH-4 address aliases. Byte reads select one of two fields by address bit 2. At offset 0 the region is 2 for the default `Rockwell336Us` profile and 1 for `Rockwell336Japan`. At offset 4 the high nibble identifies Rockwell and the low nibble selects 33.6 kbps, giving `0x10`. This pair repeats every eight bytes. The board never selects a profile based on the disc.
 
-Set `board.modem` using `Profile` from `core/devices/modem.omg`. The selection survives loading a new executable and is part of each snapshot. `Profile::Unmapped` retains strict bus faults for the entire slot. Wider accesses, fetches, writes and controller accesses from offset `0x400` remain unsupported. The [G2 tests](tests/g2.omg) check guest reads through aliases, profile changes, replay, privilege and bus faults. There is no modem protocol, line state, expansion device or networking.
+Set `board.modem` using `Profile` from `core/devices/modem.omg`. The selection survives loading a new executable. A successful load clears the reset latch and pending diagnostics. Snapshots retain both the profile and the diagnostic state.
+
+Write zero to offset `0x480` to assert reset. A nonzero byte releases it. The controller and DSP each report diagnostic results for ten million retired ticks, modeling 50 ms per stage. Setting SFRES at `0x468` and then NEWC at `0x47C` after the tests restarts the sequence. The [G2 tests](tests/g2.omg) cover both stage boundaries, translated accesses, aliases, replay and fault retry.
+
+`Profile::Unmapped` retains strict bus faults for the entire slot. Fetches, wider accesses, writes to the identity window and unsupported controller operations still fault. There is no line connection or host networking.
 
 ## Video connector
 
