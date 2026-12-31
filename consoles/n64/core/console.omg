@@ -397,6 +397,13 @@ public machine step_n64(
         // Execute one VR4300 instruction over the static zero-vtable N64 physical bus.
         console.io.current_cycle = console.cpu.total_cycles;
         let disp: |fault|::StepDisposition = step_cpu_on_bus(console, rdram, rdram_hidden, rom, sram);
+        match console.rdp.fb_hist_watch_dirty {
+            true -> {
+                console.rdp.fb_hist_watch_dirty = false;
+                |vr4300_cache|::sync_l1_read_watches(@mutable console.l1_cache, @console.rdp.fb_hist_start, @console.rdp.fb_hist_end, @console.rdp.fb_hist_stale);
+            },
+            false -> {}
+        };
         console.master_cycle = console.cpu.total_cycles;
         console.io.current_cycle = console.master_cycle;
 
@@ -497,6 +504,61 @@ public machine step_n64(
 // Run up to `max_steps` VR4300 steps in fast 64-instruction batches (sharing one
 // static `N64BusContext` per batch and syncing VI/AI/RSP once per batch), stopping
 // immediately on VI frame completion, halt, power-off, or fatal fault.
+machine run_rsp_preserve_ticks(
+    console: @mutable N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    ticks: u64
+)
+    reaches none
+{
+    let halted: bool8 = |rsp|::rsp_is_halted(@console.rsp);
+    match halted || (ticks == 0u64) {
+        true -> { console.rsp.pending_gpu_ticks = 0u64; },
+        false -> match console.rdp.pending_gpu_flush {
+            true -> { console.rsp.pending_gpu_ticks = console.rsp.pending_gpu_ticks +% ticks; },
+            false -> {
+                let ran: u64 = |rsp|::run_rsp_steps(@mutable console.rsp, @mutable console.rdp, @mutable console.io, rdram, rdram_hidden, ticks);
+                let still_running: bool8 = !|rsp|::rsp_is_halted(@console.rsp);
+                match console.rdp.pending_gpu_flush && still_running && (ran < ticks) {
+                    true -> { console.rsp.pending_gpu_ticks = ticks - ran; },
+                    false -> { console.rsp.pending_gpu_ticks = 0u64; }
+                };
+            }
+        }
+    };
+}
+
+machine resume_pending_rsp_ticks(
+    console: @mutable N64Console,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let rem: u64 = console.rsp.pending_gpu_ticks;
+    transition rem > 0u64 {
+        false -> false,
+        true -> do_resume(console, rdram, rdram_hidden, rem)
+    }
+
+    machine do_resume(
+        console: @mutable N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rem: u64
+    ) -> bool8
+        reaches none
+    {
+        console.rsp.pending_gpu_ticks = 0u64;
+        run_rsp_preserve_ticks(console, rdram, rdram_hidden, rem);
+        invalidate_sp_dma_pages_if_dirty(console);
+        let mi_post: bool8 = |rcp_io|::mi_irq_pending(@console.io);
+        |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_post);
+        console.rdp.pending_gpu_flush
+    }
+}
+
 public machine run_n64_until_frame(
     console: @mutable N64Console,
     rdram: @mutable [u8],
@@ -516,7 +578,30 @@ public machine run_n64_until_frame(
                 completed_frames: start_frames,
                 disposition: |fault|::StepDisposition::GuestHalted
             },
-        false -> batch_loop(console, rdram, rdram_hidden, rom, sram, start_frames, 0u64, max_steps)
+        false -> start_or_resume(console, rdram, rdram_hidden, rom, sram, start_frames, max_steps)
+    }
+
+    machine start_or_resume(
+        console: @mutable N64Console,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        rom: @[u8],
+        sram: @mutable [u8],
+        start_frames: u64,
+        max_steps: u64
+    ) -> N64FrameRunResult
+        reaches none
+    {
+        let hit_dp: bool8 = resume_pending_rsp_ticks(console, rdram, rdram_hidden);
+        transition hit_dp {
+            true -> N64FrameRunResult {
+                frame_completed: false,
+                steps_executed: 0u64,
+                completed_frames: console.io.vi_completed_frames,
+                disposition: |fault|::StepDisposition::Completed
+            },
+            false -> batch_loop(console, rdram, rdram_hidden, rom, sram, start_frames, 0u64, max_steps)
+        }
     }
 
     machine batch_loop(
@@ -591,8 +676,9 @@ public machine run_n64_until_frame(
         let frame_hit: bool8 = console.io.vi_completed_frames > start_frames;
         let tpak_hit: bool8 = console.pif.tpak_pending;
         let rdp_hit: bool8 = console.rdp.pending_gpu_flush;
+        let watch_hit: bool8 = console.l1_cache.read_watch_hit;
         let stopped: bool8 = !(disp in |fault|::StepDisposition::Completed);
-        transition frame_hit || tpak_hit || rdp_hit || stopped {
+        transition frame_hit || tpak_hit || rdp_hit || watch_hit || stopped {
             true ->
                 N64FrameRunResult {
                     frame_completed: frame_hit,
@@ -676,9 +762,12 @@ public machine run_n64_until_frame(
                 )
             };
             let valid_burst: bool8 = (burst_done > 0u64) && (burst_done <= rem_budget);
-            transition valid_burst {
-                true -> inner_step(console, rdram, rdram_hidden, rom, sram, done + burst_done, budget, was_rsp_halted, out_executed),
-                false -> slow_bus_step(console, rdram, rdram_hidden, rom, sram, done, budget, was_rsp_halted, out_executed)
+            let watch_hit: bool8 = console.l1_cache.read_watch_hit;
+            let done_after: u64 = done + (match valid_burst { true -> burst_done, false -> 0u64 });
+            transition {
+                watch_hit -> finish_ok(done_after, out_executed),
+                valid_burst -> inner_step(console, rdram, rdram_hidden, rom, sram, done + burst_done, budget, was_rsp_halted, out_executed),
+                _ -> slow_bus_step(console, rdram, rdram_hidden, rom, sram, done, budget, was_rsp_halted, out_executed)
             }
         }
 
@@ -698,14 +787,23 @@ public machine run_n64_until_frame(
             reaches none
         {
             let disp: |fault|::StepDisposition = exec_on_bus(console, rdram, rdram_hidden, rom, sram);
+            match console.rdp.fb_hist_watch_dirty {
+                true -> {
+                    console.rdp.fb_hist_watch_dirty = false;
+                    |vr4300_cache|::sync_l1_read_watches(@mutable console.l1_cache, @console.rdp.fb_hist_start, @console.rdp.fb_hist_end, @console.rdp.fb_hist_stale);
+                },
+                false -> {}
+            };
+            let watch_hit: bool8 = console.l1_cache.read_watch_hit;
             let next_done: u64 = done + 1u64;
+            let early_done: u64 = match watch_hit { true -> done, false -> next_done };
             let stopped: bool8 = !(disp in |fault|::StepDisposition::Completed);
             let rsp_just_woke: bool8 = was_rsp_halted && !|rsp|::rsp_is_halted(@console.rsp);
             let rdp_flush: bool8 = console.rdp.pending_gpu_flush;
             let mi_irq: bool8 = |rcp_io|::mi_irq_pending(@console.io);
             |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_irq);
-            transition stopped || rsp_just_woke || rdp_flush {
-                true -> finish_early(next_done, out_executed, disp),
+            transition stopped || rsp_just_woke || rdp_flush || watch_hit {
+                true -> finish_early(early_done, out_executed, disp),
                 false -> inner_step(console, rdram, rdram_hidden, rom, sram, next_done, budget, was_rsp_halted, out_executed)
             }
         }
@@ -755,7 +853,7 @@ public machine run_n64_until_frame(
         }
 
         machine run_rsp_exact(console: @mutable N64Console, rdram: @mutable [u8], rdram_hidden: @mutable [u8], rcp_ticks: u64) reaches none {
-            _ = |rsp|::run_rsp_steps(@mutable console.rsp, @mutable console.rdp, @mutable console.io, rdram, rdram_hidden, rcp_ticks);
+            run_rsp_preserve_ticks(console, rdram, rdram_hidden, rcp_ticks);
         }
     }
 
@@ -1012,6 +1110,15 @@ machine invalidate_si_dma_pages_if_ready(console: @mutable N64Console) reaches n
     machine do_inv_si(console: @mutable N64Console) reaches none {
         let base: u64 = (console.io.si_dma_dram_addr & 0x007F_FFF8u32) as u64;
         invalidate_code_page_range(@mutable console.code_pages, base >> 12u64, (base +% 63u64) >> 12u64);
+        let b32: u32 = console.io.si_dma_dram_addr & 0x007F_FFF8u32;
+        |rdp|::invalidate_fb_hist_overlap(@mutable console.rdp, b32, b32 +| 64u32);
+        match console.rdp.fb_hist_watch_dirty {
+            true -> {
+                console.rdp.fb_hist_watch_dirty = false;
+                |vr4300_cache|::sync_l1_read_watches(@mutable console.l1_cache, @console.rdp.fb_hist_start, @console.rdp.fb_hist_end, @console.rdp.fb_hist_stale);
+            },
+            false -> {}
+        };
     }
 }
 
@@ -1023,11 +1130,23 @@ machine invalidate_sp_dma_pages_if_dirty(console: @mutable N64Console) reaches n
 
     machine do_inv_sp(console: @mutable N64Console) reaches none {
         console.rsp.rdram_dma_dirty = false;
-        let p0: u64 = (console.rsp.rdram_dma_start as u64) >> 12u64;
-        let p1: u64 = (console.rsp.rdram_dma_end as u64) >> 12u64;
+        let s0: u32 = console.rsp.rdram_dma_start;
+        let e0: u32 = console.rsp.rdram_dma_end;
+        let p0: u64 = (s0 as u64) >> 12u64;
+        let p1: u64 = (e0 as u64) >> 12u64;
         let lo: u64 = match p0 <= p1 { true -> p0, false -> p1 };
         let hi: u64 = match p0 <= p1 { true -> p1, false -> p0 };
         invalidate_code_page_range(@mutable console.code_pages, lo, hi);
+        let lo_b: u32 = match s0 <= e0 { true -> s0, false -> e0 };
+        let hi_b: u32 = match s0 <= e0 { true -> e0, false -> s0 };
+        |rdp|::invalidate_fb_hist_overlap(@mutable console.rdp, lo_b, hi_b +| 8u32);
+        match console.rdp.fb_hist_watch_dirty {
+            true -> {
+                console.rdp.fb_hist_watch_dirty = false;
+                |vr4300_cache|::sync_l1_read_watches(@mutable console.l1_cache, @console.rdp.fb_hist_start, @console.rdp.fb_hist_end, @console.rdp.fb_hist_stale);
+            },
+            false -> {}
+        };
     }
 }
 
@@ -1156,7 +1275,18 @@ public machine run_n64_until_frame_tier2<HostContext, const Dispatch: |tier2_hos
     let start_frames: u64 = console.io.vi_completed_frames;
     transition console.cpu.halted || !console.powered_on {
         true -> N64FrameRunResult { frame_completed: false, steps_executed: 0u64, completed_frames: start_frames, disposition: |fault|::StepDisposition::GuestHalted },
-        false -> batch_loop(host_ctx, console, rdram, rdram_hidden, rom, sram, start_frames, 0u64, max_steps)
+        false -> start_or_resume_t2(host_ctx, console, rdram, rdram_hidden, rom, sram, start_frames, max_steps)
+    }
+
+    machine start_or_resume_t2(
+        host_ctx: @mutable HostContext, console: @mutable N64Console, rdram: @mutable [u8], rdram_hidden: @mutable [u8],
+        rom: @[u8], sram: @mutable [u8], start_frames: u64, max_steps: u64
+    ) -> N64FrameRunResult reaches none {
+        let hit_dp: bool8 = resume_pending_rsp_ticks(console, rdram, rdram_hidden);
+        transition hit_dp {
+            true -> N64FrameRunResult { frame_completed: false, steps_executed: 0u64, completed_frames: console.io.vi_completed_frames, disposition: |fault|::StepDisposition::Completed },
+            false -> batch_loop(host_ctx, console, rdram, rdram_hidden, rom, sram, start_frames, 0u64, max_steps)
+        }
     }
 
     machine batch_loop(
@@ -1198,7 +1328,7 @@ public machine run_n64_until_frame_tier2<HostContext, const Dispatch: |tier2_hos
         let rcp_ticks: u64 = |clock|::sync_clock_domain(@mutable console.rcp_clock, console.master_cycle);
         let rsp_active: bool8 = !|rsp|::rsp_is_halted(@console.rsp) && (rcp_ticks > 0u64);
         match rsp_active {
-            true -> { _ = |rsp|::run_rsp_steps(@mutable console.rsp, @mutable console.rdp, @mutable console.io, rdram, rdram_hidden, rcp_ticks); },
+            true -> { run_rsp_preserve_ticks(console, rdram, rdram_hidden, rcp_ticks); },
             false -> {}
         };
         invalidate_sp_dma_pages_if_dirty(console);
@@ -1212,8 +1342,9 @@ public machine run_n64_until_frame_tier2<HostContext, const Dispatch: |tier2_hos
         let frame_hit: bool8 = console.io.vi_completed_frames > start_frames;
         let tpak_hit: bool8 = console.pif.tpak_pending;
         let rdp_hit: bool8 = console.rdp.pending_gpu_flush;
+        let watch_hit: bool8 = console.l1_cache.read_watch_hit;
         let stopped: bool8 = !(disp in |fault|::StepDisposition::Completed);
-        transition frame_hit || tpak_hit || rdp_hit || stopped {
+        transition frame_hit || tpak_hit || rdp_hit || watch_hit || stopped {
             true -> N64FrameRunResult { frame_completed: frame_hit, steps_executed: next_done, completed_frames: console.io.vi_completed_frames, disposition: disp },
             false -> batch_loop(host_ctx, console, rdram, rdram_hidden, rom, sram, start_frames, next_done, max_steps)
         }
@@ -1345,7 +1476,18 @@ public machine run_n64_until_frame_tier2_provider(
     let start_frames: u64 = console.io.vi_completed_frames;
     transition console.cpu.halted || !console.powered_on {
         true -> N64FrameRunResult { frame_completed: false, steps_executed: 0u64, completed_frames: start_frames, disposition: |fault|::StepDisposition::GuestHalted },
-        false -> batch_loop(console, rdram, rdram_hidden, rom, sram, start_frames, 0u64, max_steps)
+        false -> start_or_resume_prov(console, rdram, rdram_hidden, rom, sram, start_frames, max_steps)
+    }
+
+    machine start_or_resume_prov(
+        console: @mutable N64Console, rdram: @mutable [u8], rdram_hidden: @mutable [u8],
+        rom: @[u8], sram: @mutable [u8], start_frames: u64, max_steps: u64
+    ) -> N64FrameRunResult reaches none {
+        let hit_dp: bool8 = resume_pending_rsp_ticks(console, rdram, rdram_hidden);
+        transition hit_dp {
+            true -> N64FrameRunResult { frame_completed: false, steps_executed: 0u64, completed_frames: console.io.vi_completed_frames, disposition: |fault|::StepDisposition::Completed },
+            false -> batch_loop(console, rdram, rdram_hidden, rom, sram, start_frames, 0u64, max_steps)
+        }
     }
 
     machine batch_loop(
@@ -1387,7 +1529,7 @@ public machine run_n64_until_frame_tier2_provider(
         let rcp_ticks: u64 = |clock|::sync_clock_domain(@mutable console.rcp_clock, console.master_cycle);
         let rsp_active: bool8 = !|rsp|::rsp_is_halted(@console.rsp) && (rcp_ticks > 0u64);
         match rsp_active {
-            true -> { _ = |rsp|::run_rsp_steps(@mutable console.rsp, @mutable console.rdp, @mutable console.io, rdram, rdram_hidden, rcp_ticks); },
+            true -> { run_rsp_preserve_ticks(console, rdram, rdram_hidden, rcp_ticks); },
             false -> {}
         };
         invalidate_sp_dma_pages_if_dirty(console);
@@ -1401,8 +1543,9 @@ public machine run_n64_until_frame_tier2_provider(
         let frame_hit: bool8 = console.io.vi_completed_frames > start_frames;
         let tpak_hit: bool8 = console.pif.tpak_pending;
         let rdp_hit: bool8 = console.rdp.pending_gpu_flush;
+        let watch_hit: bool8 = console.l1_cache.read_watch_hit;
         let stopped: bool8 = !(disp in |fault|::StepDisposition::Completed);
-        transition frame_hit || tpak_hit || rdp_hit || stopped {
+        transition frame_hit || tpak_hit || rdp_hit || watch_hit || stopped {
             true -> N64FrameRunResult { frame_completed: frame_hit, steps_executed: next_done, completed_frames: console.io.vi_completed_frames, disposition: disp },
             false -> batch_loop(console, rdram, rdram_hidden, rom, sram, start_frames, next_done, max_steps)
         }
@@ -1665,6 +1808,17 @@ public machine extract_n64_pending_rdp_packets_with_sync(
         },
         _ -> {}
     };
+    match has_new && !full_sync {
+        true -> |gpu_bridge|::mark_batch_fbs_stale_for_watch(
+            @mutable console.rdp,
+            @mutable console.l1_cache,
+            @out_words[prev_wc..cur_wc],
+            cur_wc - prev_wc,
+            pre_rdp.scissor_yl >> 2u32,
+            pre_rdp.z_addr
+        ),
+        false -> {}
+    };
     more
 }
 
@@ -1758,4 +1912,98 @@ public machine n64_record_gpu_drawn_fbs(
 {
     let init_sh: u32 = console.rdp.scissor_yl >> 2u32;
     |gpu_bridge|::record_gpu_drawn_fbs(words, word_count, init_sh, console.rdp.z_addr, fb_starts, fb_ends, fb_cursor);
+}
+
+public machine n64_has_read_watch_hit(
+    console: @N64Console
+) -> bool8
+    reaches none
+{
+    console.l1_cache.read_watch_hit
+}
+
+public machine n64_read_watch_hit_phys(
+    console: @N64Console
+) -> u32
+    reaches none
+{
+    console.l1_cache.read_watch_hit_phys
+}
+
+public machine n64_clear_fb_replay_ring(
+    console: @mutable N64Console,
+    ring: @mutable |gpu_bridge|::N64FbReplayRing
+)
+    reaches none
+{
+    |gpu_bridge|::clear_fb_replay_ring(ring, @mutable console.rdp, @mutable console.l1_cache);
+}
+
+public machine n64_record_deferred_gpu_replay_frame(
+    console: @mutable N64Console,
+    ring: @mutable |gpu_bridge|::N64FbReplayRing,
+    replay_words: @mutable [u32],
+    pre_state: @|rdp|::RdpState,
+    frame_words: @[u32],
+    frame_wc: u64
+)
+    reaches none
+{
+    |gpu_bridge|::record_deferred_gpu_replay_frame(
+        @mutable console.rdp,
+        @mutable console.l1_cache,
+        ring,
+        replay_words,
+        pre_state,
+        frame_words,
+        frame_wc
+    );
+}
+
+public machine n64_mark_active_fb_stale_for_watch(
+    console: @mutable N64Console
+)
+    reaches none
+{
+    |gpu_bridge|::mark_active_fb_stale_for_watch(@mutable console.rdp, @mutable console.l1_cache);
+}
+
+public machine n64_materialize_stale_fb_for_phys(
+    console: @mutable N64Console,
+    ring: @mutable |gpu_bridge|::N64FbReplayRing,
+    replay_words: @[u32],
+    cur_pre_state: @|rdp|::RdpState,
+    cur_words: @[u32],
+    cur_wc: u64,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    phys: u32
+) -> bool8
+    reaches none
+{
+    |gpu_bridge|::materialize_stale_fb_for_phys(
+        @mutable console.rdp,
+        @mutable console.l1_cache,
+        ring,
+        replay_words,
+        cur_pre_state,
+        cur_words,
+        cur_wc,
+        rdram,
+        rdram_hidden,
+        phys
+    )
+}
+
+public machine n64_sync_l1_read_watches(
+    console: @mutable N64Console
+)
+    reaches none
+{
+    |vr4300_cache|::sync_l1_read_watches(
+        @mutable console.l1_cache,
+        @console.rdp.fb_hist_start,
+        @console.rdp.fb_hist_end,
+        @console.rdp.fb_hist_stale
+    );
 }

@@ -51,11 +51,14 @@ Status bit 8 means full and bit 9 means empty. The read samples the
 deadlines at the operand offset without consuming a slot. Control
 writes, rejected transfers and direct device setup bypass this queue.
 External DMA already has a [bus schedule](#memory-dma). Raw data history
-and memory contents still update at acceptance. Individual byte visibility,
+and memory contents still update at acceptance. The [whole-plane scroll
+fetch](PLANES.md#vertical-scroll-during-raster-execution) sees the pair
+from before the first change due after that fetch. Individual byte visibility,
 precise blanking slots, read contention and rescheduling outstanding
 slots after a display mode change remain approximate or unmodeled.
 The [tests](../../tests/fifo.omg) cover status, mixed targets, blanking,
-two waits in a long write and copying a full queue.
+two waits in a long write, a scroll write split by the fetch and copying
+a full queue.
 
 ## Extended VRAM addressing
 
@@ -296,13 +299,23 @@ and [acknowledgment](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/
 
 ## Memory DMA
 
-Enable Mode 5 and DMA in register 1. With register 23 bit 7 clear, a write
-command with CD5 set targets VRAM, CRAM or VSRAM. The [transfer](transfer.omg)
+Enable Mode 5 and DMA in register 1. With register 23 bit 7 clear, CD5
+requests the external bus. The [transfer](transfer.omg)
 reads aligned words from the [DMA bus](../memory.omg). Registers 21–23
 give the 23-bit word address. Incrementing only registers 21–22 wraps the
 source within its 128 KiB bank. Length zero means 65,536 words. Each word
 uses the ordinary data path, including lane swaps, palette masks and stride.
-Unbacked sources and invalid targets stop before committing the failing word.
+An unbacked source stops before committing the failing word.
+
+When the low command nibble selects no writable RAM, the VDP still
+reads the bus and advances the data history, address, source and length.
+Only codes 1, 3 and 5 write VRAM, CRAM and VSRAM respectively. The timing
+model uses the VRAM rate when CD1 and CD2 are both clear in 64 KiB mode
+and the single-slot rate otherwise. See the
+[VDP research notes](https://board.mddc.dev/threads/md-vdp-research-thread.76/),
+the Genesis Plus GX [rate selection](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L853-L935)
+and [bus write path](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/vdp_ctrl.c#L2236-L2373),
+and the [transfer tests](../../tests/transfer.omg).
 
 DMA uses the cartridge mapping below `$400000`. External addresses
 from `$400000` to `$7FFFFF` still stop. From `$800000` up, the low

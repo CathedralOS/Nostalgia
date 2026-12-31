@@ -8,11 +8,20 @@ use core/video/timing.omg;
 use core/video/fifo.omg;
 use core/video/vram.omg as storage;
 
+public data Scroll [copy] {
+    front: u16;
+    back: u16;
+}
+
 public data Vdp [copy] {
     regs: [u8; 24];
     vram: [u16; 32768];
     cram: [u16; 64];
     vsram: [u16; 40];
+    line_scroll: Scroll;
+    completed_scroll: Scroll;
+    before_slot: Scroll;
+    scroll_pending: bool8;
     address: u16;
     high: u16;
     upper: bool8;
@@ -141,12 +150,103 @@ public machine advance(
     };
 }
 
+public machine scroll(video: @Vdp) -> Scroll reaches none {
+    Scroll { front: video.vsram[0], back: video.vsram[1] }
+}
+
+// Relative to the HINT edge, H40 slot $A5 is tick zero and H32
+// slot $F3 is tick 500. See PLANES.md for the timing approximation.
+machine scroll_tick(clock: u8) -> u64
+    ensures result <= 500u64
+    reaches none {
+    match (clock & 1u8) != 0u8 { true -> 0u64, false -> 500u64 }
+}
+
+machine until_scroll(phase: u64, clock: u8) -> u64 reaches none {
+    let period: u64 = |timing|::line_ticks(clock);
+    let offset: u64 = phase % period;
+    let sample: u64 = scroll_tick(clock);
+    match offset < sample {
+        true -> sample - offset,
+        false -> period - offset + sample
+    }
+}
+
+// The bus stores words on acceptance. The display must still see the
+// older pair if the next fetch precedes the first outstanding write.
+// FIFO slots are ordered, so later writes cannot overtake this one.
+public machine queued_scroll(v: @mutable Vdp, before: Scroll) reaches none {
+    match !v.scroll_pending && (v.vsram[0] != before.front || v.vsram[1] != before.back)
+        && v.queue.due[3] > until_scroll(v.phase, v.regs[12]) {
+        true -> {
+            v.before_slot = before;
+            v.scroll_pending = true;
+        },
+        false -> {}
+    };
+}
+
+machine fetch_scroll(v: @mutable Vdp) reaches none {
+    v.line_scroll = match v.scroll_pending {
+        true -> v.before_slot,
+        false -> scroll(@$v)
+    };
+    v.scroll_pending = false;
+}
+
+// Whole-plane scroll is fetched before active display.
+// Retain the completed row because the raster samples after advancing.
+machine latch_scroll(v: @mutable Vdp, ticks: u64, period: u64)
+    requires period >= 3360u64 && period <= 3420u64
+    reaches none {
+    let offset: u64 = v.phase % period;
+    let left: u64 = period - offset;
+    let sample: u64 = scroll_tick(v.regs[12]);
+    match offset < sample && ticks >= sample - offset {
+        true -> fetch_scroll(v),
+        false -> {}
+    };
+    match ticks >= left {
+        true -> {
+            v.completed_scroll = match ticks - left >= period {
+                true -> scroll(@$v),
+                false -> v.line_scroll
+            };
+            match ticks - left >= sample {
+                true -> fetch_scroll(v),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
 machine advance_field(
     v: @mutable Vdp,
     ticks: u64,
     pal: bool8,
     frame: u64
 )
+    requires frame > 0u64
+    terminates by ticks
+    reaches none {
+    // A VSRAM fill can write on both sides of the fetch in a single
+    // clock advance. Stop at each fetch until the fill has drained.
+    let span: u64 = match v.scroll_pending || (v.fill.remaining != 0u64 && v.fill.target == 5u16) {
+        false -> ticks,
+        true -> {
+            let distance: u64 = until_scroll(v.phase, v.regs[12]);
+            match ticks < distance { true -> ticks, false -> distance }
+        }
+    };
+    advance_span(v, span, pal, frame);
+    transition span > 0u64 && span < ticks {
+        true -> advance_field(v, ticks - span, pal, frame),
+        false -> {}
+    }
+}
+
+machine advance_span(v: @mutable Vdp, ticks: u64, pal: bool8, frame: u64)
     requires frame > 0u64
     reaches none {
     match v.fill.remaining > 0u64 {
@@ -159,6 +259,7 @@ machine advance_field(
         false -> {}
     };
     let period: u64 = |timing|::line_ticks(v.regs[12]);
+    latch_scroll(v, ticks, period);
     let rows: u64 = height(@$v, pal);
     // HINT clocks on the next line and VINT only inside the first
     // blank line. Otherwise an advance strictly within one line
@@ -280,7 +381,8 @@ machine command(
             let target: u16 = code & 15u16;
             let writable: bool8 = target == 1u16 || target == 3u16 || target == 5u16;
             let fill: bool8 = request && writable && (v.regs[23] & 192u8) == 128u8;
-            let external: bool8 = request && writable && v.regs[23] < 128u8;
+            // CD5 requests the bus even when CD0–CD3 select no write target.
+            let external: bool8 = request && v.regs[23] < 128u8;
             let copying: bool8 = request && (code & 16u16) != 0u16 && v.regs[23] >= 192u8;
             match !request || external || fill || copying {
                 false -> false,
@@ -401,8 +503,9 @@ machine store(
             };
             true
         },
-        // All CPU writes consume a FIFO slot. Other targets have no RAM select.
-        _ -> v.transfer.remaining == 0u64 && !v.fill.armed
+        // A CPU or external DMA word still advances history and address
+        // without a RAM select. Internal fill requires a real destination.
+        _ -> !v.fill.armed
     };
     match valid {
         true -> {
@@ -433,7 +536,8 @@ public machine dma_slot(
     pal: bool8
 ) -> DmaSlot
     reaches none {
-    let vram: bool8 = (video.code & 15u16) == 1u16 && (video.regs[1] & 128u8) == 0u8;
+    // CD1 and CD2 select the transfer rate independently of write enable.
+    let vram: bool8 = (video.code & 6u16) == 0u16 && (video.regs[1] & 128u8) == 0u8;
     let slot: |transfer|::Slot = |transfer|::slot(@video.transfer, @video.regs, video.phase, pal, video.latch.tail, vram);
     let ready: bool8 = slot.scaled >= |timing|::line_ticks(video.regs[12]);
     match video.transfer.remaining > 0u64 && !ready {

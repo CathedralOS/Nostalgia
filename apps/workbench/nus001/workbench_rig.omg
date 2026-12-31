@@ -259,10 +259,12 @@ public machine load_quick_state(
                     s.rig.physical_frame_count = frame_index;
                     sync_n64_save_to_sram_buf(@$s, bufs);
                     |console|::n64_mark_all_rdram_dirty(@mutable s.rig.console);
+        |console|::n64_clear_fb_replay_ring(@mutable s.rig.console, @mutable bufs.fb_replay_ring);
                     bufs.cmd_ring.word_count = 0u64;
                     bufs.cmd_ring.cmd_count = 0u64;
                     bufs.ready_cmd_ring.word_count = 0u64;
                     bufs.ready_cmd_ring.cmd_count = 0u64;
+                    |console|::n64_clear_fb_replay_ring(@mutable s.rig.console, @mutable bufs.fb_replay_ring);
                     s.ready_cmd_ring_fresh = false;
                     s.l2_force_state_upload = true;
                     s.boot_video_seen = true;
@@ -580,10 +582,20 @@ public machine cold_boot_rig(
     bufs.cmd_ring.cmd_count = 0u64;
     bufs.ready_cmd_ring.word_count = 0u64;
     bufs.ready_cmd_ring.cmd_count = 0u64;
+    |console|::n64_clear_fb_replay_ring(@mutable s.rig.console, @mutable bufs.fb_replay_ring);
     pack_rdp_state(@$s, bufs);
     refresh_vi_params(@$s, bufs);
     s.boot_video_seen = false;
     s.boot_frames = 0u32;
+    s.boot_gen = s.boot_gen +% 1u32;
+    match !s.crt_blanked {
+        true -> {
+            |st|::fill_crt_no_signal(@mutable bufs.screen_bgr555[..], 0u64, false);
+            s.crt_blanked = true;
+        },
+        false -> {}
+    };
+    s.video_sync_locked = false;
     s.ready_cmd_ring_fresh = false;
     s.l2_force_state_upload = false;
     s.fb_copy_tail_pending = false;
@@ -620,6 +632,10 @@ public machine step_n64_into_crt(
         true -> s.rom_len,
         false -> |st|::DEMO_ROM_LEN
     };
+    match s.audit_active {
+        true -> apply_audit_inputs(s),
+        false -> {}
+    };
     let ctrl_p1: |pif|::N64ControllerState = |pif|::N64ControllerState {
         connected: true,
         buttons: merged_buttons(s),
@@ -629,7 +645,7 @@ public machine step_n64_into_crt(
     _ = |console|::set_controller_input(@mutable s.rig.console, 0u64, ctrl_p1);
     let pre_vi_boot: bool8 = is_fast_booting(@$s) && (s.rig.console.io.vi_v_sync == 0u32);
     let budget: u64 = match {
-        pre_vi_boot -> 350_000u64,
+        pre_vi_boot -> 180_000u64,
         s.rom_is_user -> 2_000_000u64,
         _ -> 900_000u64
     };
@@ -638,11 +654,13 @@ public machine step_n64_into_crt(
         false -> {
             bufs.cmd_ring.word_count = 0u64;
             bufs.cmd_ring.cmd_count = 0u64;
+            |console|::n64_clear_fb_replay_ring(@mutable s.rig.console, @mutable bufs.fb_replay_ring);
         },
         true ->
             match bufs.cmd_ring.word_count == 0u64 {
                 true -> {
                     |console|::pack_n64_rdp_state_u32(@s.rig.console, @mutable bufs.pending_rdp_state[..]);
+                    bufs.pending_rdp_state_struct = s.rig.console.rdp;
                     s.cmd_ring_last_sync = s.rig.console.rdp.sync_full_count;
                 },
                 false -> {}
@@ -702,6 +720,10 @@ public machine step_n64_into_crt(
         false -> {}
     };
     |console|::n64_tick_cpu_readback_cooldown(@mutable s.rig.console);
+    match use_l2 {
+        true -> |console|::n64_sync_l1_read_watches(@mutable s.rig.console),
+        false -> {}
+    };
     poll_n64_save_dirty(s, bufs);
     s.video_sync_locked = rep.video_metrics.sync_locked;
     s.pcm_frames_ready = ((rep.audio_metrics.samples_captured >> 1u64) & 0xFFFFu64) as u32;
@@ -742,8 +764,23 @@ public machine step_n64_into_crt(
         false -> {}
     };
     match rep.video_metrics.sync_locked {
-        true -> {},
-        false -> |st|::fill_crt_no_signal(@mutable bufs.screen_bgr555[..], s.tick_counter, s.power_on)
+        true -> {
+            s.crt_blanked = false;
+        },
+        false -> match !s.crt_blanked {
+            true -> {
+                |st|::fill_crt_no_signal(@mutable bufs.screen_bgr555[..], s.tick_counter, s.power_on);
+                s.crt_blanked = true;
+            },
+            false -> {}
+        }
+    };
+    match s.audit_active {
+        true -> {
+            s.audit_frame = s.audit_frame +% 1u32;
+            check_audit_completion(s, bufs);
+        },
+        false -> {}
     };
 
     machine run_one_tpak(
@@ -825,6 +862,9 @@ public machine step_n64_into_crt(
             @mutable bufs.cmd_ring.words[..],
             @mutable wc,
             @mutable cc,
+            @mutable bufs.fb_replay_ring,
+            @bufs.fb_replay_words[..],
+            @bufs.pending_rdp_state_struct,
             budget
         );
         bufs.cmd_ring.word_count = wc;
@@ -1020,6 +1060,17 @@ machine publish_ready_cmd_ring_prefix(
     };
     let n_pub: u64 = match split_end <= total { true -> split_end, false -> total };
     let tail: u64 = total - n_pub;
+    match n_pub > 0u64 {
+        true -> |console|::n64_record_deferred_gpu_replay_frame(
+            @mutable s.rig.console,
+            @mutable bufs.fb_replay_ring,
+            @mutable bufs.fb_replay_words[..],
+            @bufs.pending_rdp_state_struct,
+            @bufs.cmd_ring.words[..],
+            n_pub
+        ),
+        false -> {}
+    };
     let can_append: bool8 = s.ready_cmd_ring_fresh
         && (bufs.ready_cmd_ring.word_count <= bufs.ready_cmd_ring.words.length)
         && (n_pub <= (bufs.ready_cmd_ring.words.length - bufs.ready_cmd_ring.word_count));
@@ -1099,6 +1150,10 @@ public machine publish_pending_fb_copy_tail(
                         false -> {
                             publish_ready_cmd_ring_prefix(s, bufs, tail_end);
                             s.fb_copy_tail_pending = false;
+                            match s.audit_active {
+                                true -> check_audit_completion(s, bufs),
+                                false -> {}
+                            };
                         }
                     };
                     s.dirty = true;
@@ -1138,8 +1193,23 @@ public machine boot_burst_n64_into_crt(
     pack_rdp_state(@$s, bufs);
     refresh_vi_params(@$s, bufs);
     match rep.video_metrics.sync_locked {
-        true -> {},
-        false -> |st|::fill_crt_no_signal(@mutable bufs.screen_bgr555[..], s.tick_counter, s.power_on)
+        true -> {
+            s.crt_blanked = false;
+        },
+        false -> match !s.crt_blanked {
+            true -> {
+                |st|::fill_crt_no_signal(@mutable bufs.screen_bgr555[..], s.tick_counter, s.power_on);
+                s.crt_blanked = true;
+            },
+            false -> {}
+        }
+    };
+    match s.audit_active {
+        true -> {
+            s.audit_frame = s.audit_frame +% 1u32;
+            check_audit_completion(s, bufs);
+        },
+        false -> {}
     };
 }
 
@@ -1771,6 +1841,317 @@ public machine apply_n64_camera_preset(
     s.ui_dirty = true;
 }
 
+// --- Pure-Omega Deterministic Frame-Locked Audit Script Engine ---
+// Format: `<stop_frame>[:<f0>-<f1>:<hex_mask>:<sx>:<sy>,...]`
+// Example: `600:120-130:1000:0:0,240-250:8000:0:0`
+
+public machine configure_audit_script(
+    s: @mutable |st|::Session,
+    bufs: @mutable |st|::SessionBuffers,
+    byte_len: u64
+) {
+    let lim: u64 = match byte_len <= bufs.audit_buf.length { true -> byte_len, false -> bufs.audit_buf.length };
+    s.audit_active = false;
+    s.audit_done = false;
+    s.audit_stop_frame = 0u32;
+    s.audit_frame = 0u32;
+    s.audit_ev_count = 0u32;
+    s.audit_report_len = 0u32;
+    mutable pos: u64 = 0u64;
+    let stop_f: u32 = parse_u32_dec(@bufs.audit_buf[..], @mutable pos, lim);
+    match stop_f > 0u32 {
+        true -> {
+            s.audit_stop_frame = stop_f;
+            match (pos < lim) && (byte_at(@bufs.audit_buf[..], pos) == 58u8) {
+                true -> {
+                    pos = pos +| 1u64;
+                    parse_events(@bufs.audit_buf[..], @mutable pos, lim, s, 0u32);
+                },
+                false -> {}
+            };
+            s.audit_active = true;
+            s.fast_boot_enabled = false;
+            s.studio_ui.fast_boot_enabled = false;
+            s.tv_focus = true;
+            apply_tv_camera_preset(s);
+            sync_scene(s);
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        false -> {}
+    };
+
+    machine byte_at(b: @[u8], i: u64) -> u8 {
+        transition i < b.length { true -> load_b(b, i), false -> 0u8 }
+        machine load_b(b: @[u8], i: u64) -> u8 requires i < b.length { b[i] }
+    }
+
+    machine parse_u32_dec(b: @[u8], pos: @mutable u64, lim: u64) -> u32 {
+        loop_dec(b, pos, lim, 0u32, 0u32)
+
+        machine loop_dec(b: @[u8], pos: @mutable u64, lim: u64, acc: u32, g: u32) -> u32
+            requires g <= 16u32
+            terminates by 16u32 - g
+        {
+            let p: u64 = $pos;
+            let ch: u8 = match (p < lim) && (g < 16u32) { true -> byte_at(b, p), false -> 0u8 };
+            let is_d: bool8 = (ch >= 48u8) && (ch <= 57u8);
+            transition is_d {
+                false -> acc,
+                true -> step_dec(b, pos, lim, acc *% 10u32 +% ((ch - 48u8) as u32), g)
+            }
+        }
+
+        machine step_dec(b: @[u8], pos: @mutable u64, lim: u64, nacc: u32, g: u32) -> u32
+            requires g < 16u32
+            terminates by 16u32 - g
+        {
+            $pos = $pos +| 1u64;
+            loop_dec(b, pos, lim, nacc, g + 1u32)
+        }
+    }
+
+    machine parse_u32_hex(b: @[u8], pos: @mutable u64, lim: u64) -> u32 {
+        loop_hex(b, pos, lim, 0u32, 0u32)
+
+        machine loop_hex(b: @[u8], pos: @mutable u64, lim: u64, acc: u32, g: u32) -> u32
+            requires g <= 16u32
+            terminates by 16u32 - g
+        {
+            let p: u64 = $pos;
+            let ch: u8 = match (p < lim) && (g < 16u32) { true -> byte_at(b, p), false -> 0u8 };
+            let v: i32 = match {
+                (ch >= 48u8) && (ch <= 57u8) -> (ch - 48u8) as i32,
+                (ch >= 65u8) && (ch <= 70u8) -> ((ch - 65u8) as i32) + 10,
+                (ch >= 97u8) && (ch <= 102u8) -> ((ch - 97u8) as i32) + 10,
+                _ -> -1
+            };
+            transition v >= 0 {
+                false -> acc,
+                true -> step_hex(b, pos, lim, (acc <<% 4u32) | (v as u32), g)
+            }
+        }
+
+        machine step_hex(b: @[u8], pos: @mutable u64, lim: u64, nacc: u32, g: u32) -> u32
+            requires g < 16u32
+            terminates by 16u32 - g
+        {
+            $pos = $pos +| 1u64;
+            loop_hex(b, pos, lim, nacc, g + 1u32)
+        }
+    }
+
+    machine parse_i8_u8(b: @[u8], pos: @mutable u64, lim: u64) -> u8 {
+        let neg: bool8 = ($pos < lim) && (byte_at(b, $pos) == 45u8);
+        match neg { true -> { $pos = $pos +| 1u64; }, false -> {} };
+        let mag: u32 = parse_u32_dec(b, pos, lim) & 0x7Fu32;
+        let signed_v: u32 = match neg { true -> (0u32 -% mag) & 0xFFu32, false -> mag & 0xFFu32 };
+        signed_v as u8
+    }
+
+    machine parse_events(b: @[u8], pos: @mutable u64, lim: u64, s: @mutable |st|::Session, idx: u32)
+        requires idx <= 24u32
+        terminates by 24u32 - idx
+    {
+        let go: bool8 = ($pos < lim) && (idx < 24u32);
+        transition go {
+            false -> {},
+            true -> step_ev(b, pos, lim, s, idx)
+        }
+    }
+
+    machine step_ev(b: @[u8], pos: @mutable u64, lim: u64, s: @mutable |st|::Session, idx: u32)
+        requires idx < 24u32
+        terminates by 24u32 - idx
+    {
+        let f0: u32 = parse_u32_dec(b, pos, lim);
+        match ($pos < lim) && (byte_at(b, $pos) == 45u8) { true -> { $pos = $pos +| 1u64; }, false -> {} };
+        let f1: u32 = parse_u32_dec(b, pos, lim);
+        match ($pos < lim) && (byte_at(b, $pos) == 58u8) { true -> { $pos = $pos +| 1u64; }, false -> {} };
+        let mask: u16 = (parse_u32_hex(b, pos, lim) & 0xFFFFu32) as u16;
+        mutable sx: u8 = 0u8;
+        mutable sy: u8 = 0u8;
+        match ($pos < lim) && (byte_at(b, $pos) == 58u8) {
+            true -> {
+                $pos = $pos +| 1u64;
+                sx = parse_i8_u8(b, pos, lim);
+            },
+            false -> {}
+        };
+        match ($pos < lim) && (byte_at(b, $pos) == 58u8) {
+            true -> {
+                $pos = $pos +| 1u64;
+                sy = parse_i8_u8(b, pos, lim);
+            },
+            false -> {}
+        };
+        let k: u64 = idx as u64;
+        s.audit_ev_f0[k] = f0;
+        s.audit_ev_f1[k] = f1;
+        s.audit_ev_mask[k] = mask;
+        s.audit_ev_sx[k] = sx;
+        s.audit_ev_sy[k] = sy;
+        s.audit_ev_count = idx + 1u32;
+        let has_more: bool8 = ($pos < lim) && (byte_at(b, $pos) == 44u8);
+        match has_more { true -> { $pos = $pos +| 1u64; }, false -> {} };
+        transition has_more {
+            true -> parse_events(b, pos, lim, s, idx + 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine apply_audit_inputs(
+    s: @mutable |st|::Session
+) {
+    let f: u32 = s.audit_frame;
+    let cnt: u32 = match s.audit_ev_count <= 24u32 { true -> s.audit_ev_count, false -> 24u32 };
+    mutable btns: u16 = 0u16;
+    mutable sx: u8 = 0u8;
+    mutable sy: u8 = 0u8;
+    scan_ev(@$s, f, 0u32, cnt, @mutable btns, @mutable sx, @mutable sy);
+    s.held_buttons = btns;
+    s.stick_x = sx;
+    s.stick_y = sy;
+    s.gp_buttons = 0u16;
+    s.gp_stick_x = 0u8;
+    s.gp_stick_y = 0u8;
+
+    machine scan_ev(s: @|st|::Session, f: u32, i: u32, cnt: u32, btns: @mutable u16, sx: @mutable u8, sy: @mutable u8)
+        requires i <= cnt && cnt <= 24u32
+        terminates by cnt - i
+    {
+        transition i < cnt {
+            false -> {},
+            true -> step_i(s, f, i, cnt, btns, sx, sy)
+        }
+    }
+
+    machine step_i(s: @|st|::Session, f: u32, i: u32, cnt: u32, btns: @mutable u16, sx: @mutable u8, sy: @mutable u8)
+        requires i < cnt && cnt <= 24u32
+        terminates by cnt - i
+    {
+        let k: u64 = i as u64;
+        match (f >= s.audit_ev_f0[k]) && (f < s.audit_ev_f1[k]) {
+            true -> {
+                $btns = $btns | s.audit_ev_mask[k];
+                match s.audit_ev_sx[k] != 0u8 { true -> { $sx = s.audit_ev_sx[k]; }, false -> {} };
+                match s.audit_ev_sy[k] != 0u8 { true -> { $sy = s.audit_ev_sy[k]; }, false -> {} };
+            },
+            false -> {}
+        };
+        scan_ev(s, f, i + 1u32, cnt, btns, sx, sy);
+    }
+}
+
+machine check_audit_completion(
+    s: @mutable |st|::Session,
+    bufs: @mutable |st|::SessionBuffers
+) {
+    let finished: bool8 = s.audit_active && !s.audit_done && (s.audit_frame >= s.audit_stop_frame) && !s.fb_copy_tail_pending;
+    match finished {
+        true -> {
+            s.audit_done = true;
+            s.running = false;
+            s.dirty = true;
+            mutable pos: u64 = 0u64;
+            put_str(@mutable bufs.audit_report_buf[..], @mutable pos, "frame=");
+            put_u64(@mutable bufs.audit_report_buf[..], @mutable pos, s.audit_frame as u64);
+            put_str(@mutable bufs.audit_report_buf[..], @mutable pos, " rb_cd=");
+            put_u64(@mutable bufs.audit_report_buf[..], @mutable pos, s.rig.console.rdp.cpu_fb_readback_frames as u64);
+            put_str(@mutable bufs.audit_report_buf[..], @mutable pos, " l2=");
+            put_u64(@mutable bufs.audit_report_buf[..], @mutable pos, match s.l2_active { true -> 1u64, false -> 0u64 });
+            put_str(@mutable bufs.audit_report_buf[..], @mutable pos, " scale=");
+            put_u64(@mutable bufs.audit_report_buf[..], @mutable pos, s.render_scale as u64);
+            put_str(@mutable bufs.audit_report_buf[..], @mutable pos, " w=");
+            put_u64(@mutable bufs.audit_report_buf[..], @mutable pos, s.rig.console.io.vi_width as u64);
+            put_str(@mutable bufs.audit_report_buf[..], @mutable pos, " cmds=");
+            put_u64(@mutable bufs.audit_report_buf[..], @mutable pos, bufs.ready_cmd_ring.cmd_count);
+            put_str(@mutable bufs.audit_report_buf[..], @mutable pos, " tris=");
+            put_u64(@mutable bufs.audit_report_buf[..], @mutable pos, s.rig.console.rdp.triangles_drawn);
+            put_str(@mutable bufs.audit_report_buf[..], @mutable pos, " sync=");
+            put_u64(@mutable bufs.audit_report_buf[..], @mutable pos, s.rig.console.rdp.sync_full_count);
+            s.audit_report_len = (pos & 0xFFFF_FFFFu64) as u32;
+        },
+        false -> {}
+    };
+
+    machine put_b(dst: @mutable [u8], pos: @mutable u64, ch: u8) {
+        let p: u64 = $pos;
+        match p < dst.length { true -> store_b(dst, pos, p, ch), false -> {} };
+        machine store_b(d: @mutable [u8], pos: @mutable u64, p: u64, ch: u8) requires p < d.length {
+            d[p] = ch;
+            $pos = p + 1u64;
+        }
+    }
+
+    machine put_str(dst: @mutable [u8], pos: @mutable u64, s_txt: @[u8]) {
+        loop_s(dst, pos, s_txt, 0u64)
+        machine loop_s(d: @mutable [u8], pos: @mutable u64, st: @[u8], i: u64)
+            requires i <= st.length
+            terminates by st.length - i
+        {
+            transition i < st.length { false -> {}, true -> step_s(d, pos, st, i) }
+        }
+        machine step_s(d: @mutable [u8], pos: @mutable u64, st: @[u8], i: u64)
+            requires i < st.length
+            terminates by st.length - i
+        {
+            put_b(d, pos, st[i]);
+            loop_s(d, pos, st, i + 1u64);
+        }
+    }
+
+    machine put_u64(dst: @mutable [u8], pos: @mutable u64, v: u64) {
+        mutable tmp: [u8; 24];
+        mutable n: u64 = 0u64;
+        match v == 0u64 {
+            true -> { put_b(dst, pos, 48u8); },
+            false -> {
+                extract(v, @mutable tmp, @mutable n, 0u32);
+                let cn: u64 = match n <= 24u64 { true -> n, false -> 24u64 };
+                emit_rev(dst, pos, @tmp, cn);
+            }
+        };
+
+        machine extract(rem: u64, t: @mutable [u8; 24], n: @mutable u64, g: u32)
+            requires g <= 24u32
+            terminates by 24u32 - g
+        {
+            transition (rem > 0u64) && (g < 24u32) {
+                false -> {},
+                true -> step_e(rem, t, n, g)
+            }
+        }
+        machine step_e(rem: u64, t: @mutable [u8; 24], n: @mutable u64, g: u32)
+            requires g < 24u32
+            terminates by 24u32 - g
+        {
+            let d: u8 = ((rem % 10u64) as u8) + 48u8;
+            let k: u64 = g as u64;
+            t[k] = d;
+            $n = k + 1u64;
+            extract(rem / 10u64, t, n, g + 1u32);
+        }
+        machine emit_rev(dst: @mutable [u8], pos: @mutable u64, t: @[u8; 24], rem: u64)
+            requires rem <= 24u64
+            terminates by rem
+        {
+            transition rem > 0u64 {
+                false -> {},
+                true -> step_r(dst, pos, t, rem - 1u64)
+            }
+        }
+        machine step_r(dst: @mutable [u8], pos: @mutable u64, t: @[u8; 24], idx: u64)
+            requires idx < 24u64
+            terminates by idx + 1u64
+        {
+            put_b(dst, pos, t[idx]);
+            emit_rev(dst, pos, t, idx);
+        }
+    }
+}
+
 public machine reset_view_action(
     s: @mutable |st|::Session
 ) {
@@ -1833,6 +2214,7 @@ public machine quick_load(
         _ = |slice|::copy_range::<u8>(@bufs.qs_rdram_hidden[..], @mutable bufs.rdram_hidden[..], 0u64, 0u64, 1048576u64);
         _ = |slice|::copy_range::<u8>(@bufs.qs_sram[..], @mutable bufs.sram[..], 0u64, 0u64, 131072u64);
         |console|::n64_mark_all_rdram_dirty(@mutable s.rig.console);
+        |console|::n64_clear_fb_replay_ring(@mutable s.rig.console, @mutable bufs.fb_replay_ring);
         bufs.cmd_ring.word_count = 0u64;
         bufs.cmd_ring.cmd_count = 0u64;
         bufs.ready_cmd_ring.word_count = 0u64;

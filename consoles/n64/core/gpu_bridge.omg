@@ -5,8 +5,10 @@
 // derivation (256..640 x 240..480i), and automatic CPU framebuffer readback
 // synchronization cooldowns without coupling the core to any host GPU API.
 
+use {silicon_mips}/vr4300_cache.omg as vr4300_cache;
 use rcp/rcp.omg as rcp_io;
 use rdp/rdp.omg;
+use rdp/registers.omg as rdp_regs;
 
 public machine replay_rdp_packet_ring_isolated(
     rdp: @mutable |rdp|::RdpState,
@@ -20,6 +22,22 @@ public machine replay_rdp_packet_ring_isolated(
     mutable dummy_io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
     let saved_sync: u64 = rdp.sync_full_count;
     |rdp|::replay_rdp_packet_ring_cpu(rdp, @mutable dummy_io, rdram, rdram_hidden, words, word_count);
+    rdp.sync_full_count = saved_sync;
+}
+
+public machine replay_rdp_packet_ring_target_fb_isolated(
+    rdp: @mutable |rdp|::RdpState,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    words: @[u32],
+    word_count: u64,
+    target_color_addr: u32
+)
+    reaches none
+{
+    mutable dummy_io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    let saved_sync: u64 = rdp.sync_full_count;
+    |rdp|::replay_rdp_packet_ring_target_fb_cpu(rdp, @mutable dummy_io, rdram, rdram_hidden, words, word_count, target_color_addr);
     rdp.sync_full_count = saved_sync;
 }
 
@@ -113,9 +131,16 @@ public machine compute_hd_base_dims(
 {
     let cw: u32 = rdp.color_width;
     let vw: u32 = io.vi_width;
+    // Detect classic N64 stride-doubled 480i interlace (e.g. Star Wars Episode I Racer:
+    // RDP renders into a 320x480 framebuffer while VI sets VI_WIDTH=640 to skip alternate rows).
+    let is_stride_doubled_480i: bool8 = (cw >= 256u32) && (cw <= 640u32) && (vw >= ((cw *% 2u32) -| 4u32));
+    let cw_ok: bool8 = (cw >= 256u32) && (cw <= 640u32);
+    let vw_ok: bool8 = (vw >= 256u32) && (vw <= 640u32);
     let base_w: u32 = match {
-        (vw >= 256u32) && (vw <= 640u32) -> vw,
-        (cw >= 256u32) && (cw <= 640u32) -> cw,
+        is_stride_doubled_480i -> cw,
+        cw_ok && vw_ok -> match cw > vw { true -> cw, false -> vw },
+        vw_ok -> vw,
+        cw_ok -> cw,
         _ -> 320u32
     };
     let serrate: bool8 = (io.vi_control & 0x40u32) != 0u32;
@@ -149,6 +174,529 @@ public machine tick_cpu_readback_cooldown(
         true -> { rdp.cpu_fb_readback_frames = rdp.cpu_fb_readback_frames - 1u32; },
         false -> {}
     };
+    age_hist(rdp, 0u64);
+
+    machine age_hist(rdp: @mutable |rdp|::RdpState, k: u64)
+        requires k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        transition k < 4u64 {
+            false -> {},
+            true -> age_one(rdp, k)
+        }
+    }
+
+    machine age_one(rdp: @mutable |rdp|::RdpState, k: u64)
+        requires k < 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        match rdp.fb_hist_end[k] > rdp.fb_hist_start[k] {
+            true -> {
+                rdp.fb_hist_age[k] = rdp.fb_hist_age[k] +% 1u32;
+                match rdp.fb_hist_age[k] > 16u32 {
+                    true -> {
+                        rdp.fb_hist_start[k] = 0u32;
+                        rdp.fb_hist_end[k] = 0u32;
+                        rdp.fb_hist_age[k] = 0u32;
+                        rdp.fb_hist_stale[k] = false;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        age_hist(rdp, k + 1u64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On-Demand CPU Framebuffer Materialization Ring (Zero-Lag Demand-Paging)
+// ---------------------------------------------------------------------------
+// Stores up to 4 recent GPU-deferred RDP packet frames (backed by an external
+// `4 * N64_FB_REPLAY_SLOT_WORDS` u32 slice in `SessionBuffers`, 0 bytes on `N64Console`).
+// When VR4300 executes its very first load from a stale GPU-rendered framebuffer,
+// `materialize_stale_fb_for_phys` replays the matching saved RDP frame on CPU RDP
+// directly into CPU `rdram` BEFORE the load instruction retires, giving 100% Frame-0
+// accuracy for one-shot captures (Banjo-Kazooie jigsaw pause, Perfect Dark menu blur,
+// OoT/MM pause subscreen, Pokemon Snap photos, Paper Mario transitions) at zero steady-state cost.
+
+public const N64_FB_REPLAY_SLOTS: u64 = 4u64;
+public const N64_FB_REPLAY_SLOT_WORDS: u64 = 131072u64;
+public const N64_FB_REPLAY_TOTAL_WORDS: u64 = 524288u64;
+
+public data N64FbReplaySlot {
+    pre_state: |rdp|::RdpState;
+    fb_starts: [u32; 4];
+    fb_ends: [u32; 4];
+    fb_count: u32;
+    word_count: u64;
+    seq: u64;
+    valid: bool8;
+}
+
+public data N64FbReplayRing {
+    slots: [N64FbReplaySlot; 4];
+    cursor: u32;
+    next_seq: u64;
+    materializations: u64;
+}
+
+public machine clear_fb_replay_ring(
+    ring: @mutable N64FbReplayRing,
+    rdp: @mutable |rdp|::RdpState,
+    l1: @mutable |vr4300_cache|::Vr4300L1Cache
+)
+    reaches none
+{
+    ring.slots[0].valid = false; ring.slots[0].word_count = 0u64; ring.slots[0].fb_count = 0u32;
+    ring.slots[1].valid = false; ring.slots[1].word_count = 0u64; ring.slots[1].fb_count = 0u32;
+    ring.slots[2].valid = false; ring.slots[2].word_count = 0u64; ring.slots[2].fb_count = 0u32;
+    ring.slots[3].valid = false; ring.slots[3].word_count = 0u64; ring.slots[3].fb_count = 0u32;
+    ring.cursor = 0u32;
+    ring.next_seq = 1u64;
+    rdp.fb_hist_start[0] = 0u32; rdp.fb_hist_end[0] = 0u32; rdp.fb_hist_age[0] = 0u32; rdp.fb_hist_stale[0] = false;
+    rdp.fb_hist_start[1] = 0u32; rdp.fb_hist_end[1] = 0u32; rdp.fb_hist_age[1] = 0u32; rdp.fb_hist_stale[1] = false;
+    rdp.fb_hist_start[2] = 0u32; rdp.fb_hist_end[2] = 0u32; rdp.fb_hist_age[2] = 0u32; rdp.fb_hist_stale[2] = false;
+    rdp.fb_hist_start[3] = 0u32; rdp.fb_hist_end[3] = 0u32; rdp.fb_hist_age[3] = 0u32; rdp.fb_hist_stale[3] = false;
+    |vr4300_cache|::clear_l1_read_watches(l1);
+}
+
+public machine record_deferred_gpu_replay_frame(
+    rdp: @mutable |rdp|::RdpState,
+    l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+    ring: @mutable N64FbReplayRing,
+    replay_words: @mutable [u32],
+    pre_state: @|rdp|::RdpState,
+    frame_words: @[u32],
+    frame_wc: u64
+)
+    reaches none
+{
+    let raw_slot_cap: u64 = replay_words.length >> 2u64;
+    let slot_cap: u64 = match raw_slot_cap <= N64_FB_REPLAY_SLOT_WORDS { true -> raw_slot_cap, false -> N64_FB_REPLAY_SLOT_WORDS };
+    let wc_src: u64 = match frame_wc <= frame_words.length { true -> frame_wc, false -> frame_words.length };
+    let wc_cap: u64 = match wc_src <= slot_cap { true -> wc_src, false -> slot_cap };
+    let ok_buf: bool8 = (wc_cap > 0u64) && (slot_cap > 0u64) && ((slot_cap * 4u64) <= replay_words.length);
+    match ok_buf {
+        true -> store_slot(rdp, l1, ring, replay_words, slot_cap, pre_state, frame_words, wc_cap),
+        false -> {}
+    };
+
+    machine store_slot(
+        rdp: @mutable |rdp|::RdpState,
+        l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+        ring: @mutable N64FbReplayRing,
+        replay_words: @mutable [u32],
+        slot_cap: u64,
+        pre_state: @|rdp|::RdpState,
+        frame_words: @[u32],
+        wc: u64
+    )
+        requires wc <= frame_words.length && wc <= slot_cap && slot_cap <= N64_FB_REPLAY_SLOT_WORDS && (slot_cap * 4u64) <= replay_words.length
+        reaches none
+    {
+        mutable fbs6: [u32; 6];
+        mutable fbe6: [u32; 6];
+        mutable fbc: u32 = 0u32;
+        let init_sh: u32 = pre_state.scissor_yl >> 2u32;
+        record_gpu_drawn_fbs(frame_words, wc, init_sh, pre_state.z_addr, @mutable fbs6, @mutable fbe6, @mutable fbc);
+        let has_fb: bool8 = (fbe6[0] > fbs6[0]) || (fbe6[1] > fbs6[1]) || (fbe6[2] > fbs6[2]) || (fbe6[3] > fbs6[3]);
+        match has_fb {
+            true -> commit_slot(rdp, l1, ring, replay_words, slot_cap, pre_state, frame_words, wc, @fbs6, @fbe6),
+            false -> {}
+        };
+    }
+
+    machine commit_slot(
+        rdp: @mutable |rdp|::RdpState,
+        l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+        ring: @mutable N64FbReplayRing,
+        replay_words: @mutable [u32],
+        slot_cap: u64,
+        pre_state: @|rdp|::RdpState,
+        frame_words: @[u32],
+        wc: u64,
+        fbs6: @[u32; 6],
+        fbe6: @[u32; 6]
+    )
+        requires wc <= frame_words.length && wc <= slot_cap && slot_cap <= N64_FB_REPLAY_SLOT_WORDS && (slot_cap * 4u64) <= replay_words.length
+        reaches none
+    {
+        let idx: u64 = (ring.cursor & 3u32) as u64;
+        ring.cursor = (ring.cursor +% 1u32) & 3u32;
+        let dst_off: u64 = idx * slot_cap;
+        match (dst_off <= replay_words.length) && (wc <= replay_words.length - dst_off) {
+            true -> copy_u32_range(frame_words, replay_words, dst_off, 0u64, wc),
+            false -> {}
+        };
+        ring.slots[idx].pre_state = $pre_state;
+        ring.slots[idx].word_count = wc;
+        ring.slots[idx].seq = ring.next_seq;
+        ring.next_seq = ring.next_seq +% 1u64;
+        ring.slots[idx].valid = true;
+        mutable cnt: u32 = 0u32;
+        attach_fbs(rdp, l1, ring, idx, fbs6, fbe6, 0u64, @mutable cnt);
+        ring.slots[idx].fb_count = cnt;
+        |vr4300_cache|::sync_l1_read_watches(l1, @rdp.fb_hist_start, @rdp.fb_hist_end, @rdp.fb_hist_stale);
+    }
+
+    machine copy_u32_range(src: @[u32], dst: @mutable [u32], dst_off: u64, i: u64, lim: u64)
+        requires i <= lim && lim <= src.length && dst_off <= dst.length && lim <= dst.length - dst_off
+        terminates by lim - i
+        reaches none
+    {
+        transition i < lim {
+            false -> {},
+            true -> step_cp(src, dst, dst_off, i, lim)
+        }
+    }
+
+    machine step_cp(src: @[u32], dst: @mutable [u32], dst_off: u64, i: u64, lim: u64)
+        requires i < lim && lim <= src.length && dst_off <= dst.length && lim <= dst.length - dst_off
+        terminates by lim - i
+        reaches none
+    {
+        dst[dst_off + i] = src[i];
+        copy_u32_range(src, dst, dst_off, i + 1u64, lim);
+    }
+
+    machine attach_fbs(
+        rdp: @mutable |rdp|::RdpState,
+        l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+        ring: @mutable N64FbReplayRing,
+        idx: u64,
+        fbs6: @[u32; 6],
+        fbe6: @[u32; 6],
+        k: u64,
+        cnt: @mutable u32
+    )
+        requires idx < 4u64 && k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        transition k < 4u64 {
+            false -> {},
+            true -> step_fb(rdp, l1, ring, idx, fbs6, fbe6, k, cnt)
+        }
+    }
+
+    machine step_fb(
+        rdp: @mutable |rdp|::RdpState,
+        l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+        ring: @mutable N64FbReplayRing,
+        idx: u64,
+        fbs6: @[u32; 6],
+        fbe6: @[u32; 6],
+        k: u64,
+        cnt: @mutable u32
+    )
+        requires idx < 4u64 && k < 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        let s: u32 = fbs6[k];
+        let e: u32 = fbe6[k];
+        ring.slots[idx].fb_starts[k] = s;
+        ring.slots[idx].fb_ends[k] = e;
+        match e > s {
+            true -> {
+                $cnt = $cnt +% 1u32;
+                // Preserve any mid-frame DMA/CoW invalidation (`fb_hist_stale == false`) that happened
+                // AFTER the DP flush drew `[s, e)` earlier in this frame; `mark_batch_fbs_stale_for_watch`
+                // arms `fb_hist_stale = true` chronologically at DP-flush time, while brand-new entries
+                // (e.g. standalone unit tests) start stale via `upsert_fb_hist_if_new_stale`.
+                |rdp_regs|::upsert_fb_hist_if_new_stale(rdp, s, e);
+            },
+            false -> {}
+        };
+        attach_fbs(rdp, l1, ring, idx, fbs6, fbe6, k + 1u64, cnt);
+    }
+}
+
+public machine mark_batch_fbs_stale_for_watch(
+    rdp: @mutable |rdp|::RdpState,
+    l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+    batch_words: @[u32],
+    batch_wc: u64,
+    init_sc_h: u32,
+    init_z_addr: u32
+)
+    reaches none
+{
+    mutable fbs6: [u32; 6];
+    mutable fbe6: [u32; 6];
+    mutable fbc: u32 = 0u32;
+    record_gpu_drawn_fbs(batch_words, batch_wc, init_sc_h, init_z_addr, @mutable fbs6, @mutable fbe6, @mutable fbc);
+    mutable any_marked: bool8 = false;
+    mark_loop(rdp, l1, @fbs6, @fbe6, 0u64, @mutable any_marked);
+    match any_marked {
+        true -> |vr4300_cache|::sync_l1_read_watches(l1, @rdp.fb_hist_start, @rdp.fb_hist_end, @rdp.fb_hist_stale),
+        false -> {}
+    };
+
+    machine mark_loop(
+        rdp: @mutable |rdp|::RdpState,
+        l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+        fbs6: @[u32; 6],
+        fbe6: @[u32; 6],
+        k: u64,
+        any_marked: @mutable bool8
+    )
+        requires k <= 6u64
+        terminates by 6u64 - k
+        reaches none
+    {
+        transition k < 6u64 {
+            false -> {},
+            true -> mark_one(rdp, l1, fbs6, fbe6, k, any_marked)
+        }
+    }
+
+    machine mark_one(
+        rdp: @mutable |rdp|::RdpState,
+        l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+        fbs6: @[u32; 6],
+        fbe6: @[u32; 6],
+        k: u64,
+        any_marked: @mutable bool8
+    )
+        requires k < 6u64
+        terminates by 6u64 - k
+        reaches none
+    {
+        let s: u32 = fbs6[k];
+        let e: u32 = fbe6[k];
+        match (e > s) && (e <= 0x0080_0000u32) {
+            true -> {
+                |rdp_regs|::upsert_fb_hist(rdp, s, e, true);
+                |vr4300_cache|::invalidate_l1_dcache_clean_range(l1, s, e);
+                $any_marked = true;
+            },
+            false -> {}
+        };
+        mark_loop(rdp, l1, fbs6, fbe6, k + 1u64, any_marked);
+    }
+}
+
+public machine mark_active_fb_stale_for_watch(
+    rdp: @mutable |rdp|::RdpState,
+    l1: @mutable |vr4300_cache|::Vr4300L1Cache
+)
+    reaches none
+{
+    let s: u32 = rdp.fb_track_color_start;
+    let e: u32 = rdp.fb_track_color_end;
+    match (e > s) && (e <= 0x0080_0000u32) {
+        true -> {
+            |rdp_regs|::upsert_fb_hist(rdp, s, e, true);
+            |vr4300_cache|::invalidate_l1_dcache_clean_range(l1, s, e);
+            |vr4300_cache|::sync_l1_read_watches(l1, @rdp.fb_hist_start, @rdp.fb_hist_end, @rdp.fb_hist_stale);
+        },
+        false -> {}
+    };
+}
+
+public machine materialize_stale_fb_for_phys(
+    rdp: @mutable |rdp|::RdpState,
+    l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+    ring: @mutable N64FbReplayRing,
+    replay_words: @[u32],
+    cur_pre_state: @|rdp|::RdpState,
+    cur_words: @[u32],
+    cur_wc: u64,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    phys: u32
+) -> bool8
+    reaches none
+{
+    mutable hit_idx: u64 = 4u64;
+    find_stale_hist(@$rdp, phys, 0u64, @mutable hit_idx);
+    transition hit_idx < 4u64 {
+        false -> clear_unmatched(rdp, l1),
+        true -> do_materialize(rdp, l1, ring, replay_words, cur_pre_state, cur_words, cur_wc, rdram, rdram_hidden, hit_idx)
+    }
+
+    machine clear_unmatched(rdp: @|rdp|::RdpState, l1: @mutable |vr4300_cache|::Vr4300L1Cache) -> bool8 reaches none {
+        |vr4300_cache|::sync_l1_read_watches(l1, @rdp.fb_hist_start, @rdp.fb_hist_end, @rdp.fb_hist_stale);
+        l1.read_watch_hit = false;
+        false
+    }
+
+    machine find_stale_hist(rdp: @|rdp|::RdpState, phys: u32, k: u64, out_idx: @mutable u64)
+        requires k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        transition k < 4u64 {
+            false -> {},
+            true -> check_h(rdp, phys, k, out_idx)
+        }
+    }
+
+    machine check_h(rdp: @|rdp|::RdpState, phys: u32, k: u64, out_idx: @mutable u64)
+        requires k < 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        let hit: bool8 = rdp.fb_hist_stale[k] && (rdp.fb_hist_end[k] > rdp.fb_hist_start[k])
+            && (phys >= rdp.fb_hist_start[k]) && (phys < rdp.fb_hist_end[k]);
+        match hit {
+            true -> { $out_idx = k; },
+            false -> find_stale_hist(rdp, phys, k + 1u64, out_idx)
+        };
+    }
+
+    machine do_materialize(
+        rdp: @mutable |rdp|::RdpState,
+        l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+        ring: @mutable N64FbReplayRing,
+        replay_words: @[u32],
+        cur_pre_state: @|rdp|::RdpState,
+        cur_words: @[u32],
+        cur_wc: u64,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        h_idx: u64
+    ) -> bool8
+        requires h_idx < 4u64
+        reaches none
+    {
+        let target_s: u32 = rdp.fb_hist_start[h_idx];
+        let target_e: u32 = rdp.fb_hist_end[h_idx];
+        mutable best_slot: u64 = 4u64;
+        mutable best_seq: u64 = 0u64;
+        find_newest_slot(@$ring, target_s, 0u64, @mutable best_slot, @mutable best_seq);
+        let raw_slot_cap: u64 = replay_words.length >> 2u64;
+        let slot_cap: u64 = match raw_slot_cap <= N64_FB_REPLAY_SLOT_WORDS { true -> raw_slot_cap, false -> N64_FB_REPLAY_SLOT_WORDS };
+        mutable tmp_rdp: |rdp|::RdpState = $cur_pre_state;
+        mutable dummy_io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+        let rep_hist: bool8 = match (best_slot < 4u64) && (slot_cap > 0u64) && ((slot_cap * 4u64) <= replay_words.length) {
+            true -> replay_slot(ring, replay_words, slot_cap, target_s, @mutable tmp_rdp, @mutable dummy_io, rdram, rdram_hidden, best_slot),
+            false -> false
+        };
+        // Also overlay any live in-progress current-frame RDP commands targeting `target_s`
+        // (catches same-frame draw-then-CPU-readback such as Perfect Dark's menu blur capture!).
+        let cwc_c: u64 = match cur_wc <= cur_words.length { true -> cur_wc, false -> cur_words.length };
+        let rep_cur: bool8 = match cwc_c > 0u64 {
+            true -> maybe_replay_live(ring, cur_pre_state, cur_words, cwc_c, target_s, @mutable tmp_rdp, @mutable dummy_io, rdram, rdram_hidden),
+            false -> false
+        };
+        let replayed: bool8 = rep_hist || rep_cur;
+        rdp.fb_hist_stale[h_idx] = false;
+        rdp.cpu_fb_readback_hits = rdp.cpu_fb_readback_hits +% 1u64;
+        |vr4300_cache|::invalidate_l1_dcache_clean_range(l1, target_s, target_e);
+        |vr4300_cache|::sync_l1_read_watches(l1, @rdp.fb_hist_start, @rdp.fb_hist_end, @rdp.fb_hist_stale);
+        l1.read_watch_hit = false;
+        replayed
+    }
+
+    machine maybe_replay_live(
+        ring: @mutable N64FbReplayRing,
+        cur_pre_state: @|rdp|::RdpState,
+        cur_words: @[u32],
+        cwc: u64,
+        target_s: u32,
+        tmp_rdp: @mutable |rdp|::RdpState,
+        dummy_io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8]
+    ) -> bool8
+        requires cwc <= cur_words.length
+        reaches none
+    {
+        mutable fbs6: [u32; 6];
+        mutable fbe6: [u32; 6];
+        mutable fbc: u32 = 0u32;
+        let init_sh: u32 = cur_pre_state.scissor_yl >> 2u32;
+        record_gpu_drawn_fbs(cur_words, cwc, init_sh, cur_pre_state.z_addr, @mutable fbs6, @mutable fbe6, @mutable fbc);
+        let hits: bool8 =
+            ((fbe6[0] > fbs6[0]) && (fbs6[0] == target_s))
+            || ((fbe6[1] > fbs6[1]) && (fbs6[1] == target_s))
+            || ((fbe6[2] > fbs6[2]) && (fbs6[2] == target_s))
+            || ((fbe6[3] > fbs6[3]) && (fbs6[3] == target_s))
+            || ((fbe6[4] > fbs6[4]) && (fbs6[4] == target_s))
+            || ((fbe6[5] > fbs6[5]) && (fbs6[5] == target_s));
+        let did_rep: bool8 = match hits {
+            true -> {
+                $tmp_rdp = $cur_pre_state;
+                tmp_rdp.defer_to_external_gpu = false;
+                tmp_rdp.pending_gpu_flush = false;
+                |rdp|::replay_rdp_packet_ring_target_fb_cpu(tmp_rdp, dummy_io, rdram, rdram_hidden, @cur_words[..cwc], cwc, target_s);
+                ring.materializations = ring.materializations +% 1u64;
+                true
+            },
+            false -> false
+        };
+        did_rep
+    }
+
+    machine find_newest_slot(ring: @N64FbReplayRing, target_s: u32, s_i: u64, best_slot: @mutable u64, best_seq: @mutable u64)
+        requires s_i <= 4u64
+        terminates by 4u64 - s_i
+        reaches none
+    {
+        transition s_i < 4u64 {
+            false -> {},
+            true -> check_slot(ring, target_s, s_i, best_slot, best_seq)
+        }
+    }
+
+    machine check_slot(ring: @N64FbReplayRing, target_s: u32, s_i: u64, best_slot: @mutable u64, best_seq: @mutable u64)
+        requires s_i < 4u64
+        terminates by 4u64 - s_i
+        reaches none
+    {
+        let hit_any: bool8 = ring.slots[s_i].valid && (ring.slots[s_i].word_count > 0u64) && (
+            ((ring.slots[s_i].fb_ends[0] > ring.slots[s_i].fb_starts[0]) && (ring.slots[s_i].fb_starts[0] == target_s))
+            || ((ring.slots[s_i].fb_ends[1] > ring.slots[s_i].fb_starts[1]) && (ring.slots[s_i].fb_starts[1] == target_s))
+            || ((ring.slots[s_i].fb_ends[2] > ring.slots[s_i].fb_starts[2]) && (ring.slots[s_i].fb_starts[2] == target_s))
+            || ((ring.slots[s_i].fb_ends[3] > ring.slots[s_i].fb_starts[3]) && (ring.slots[s_i].fb_starts[3] == target_s))
+        );
+        match hit_any && (ring.slots[s_i].seq >= $best_seq) {
+            true -> {
+                $best_slot = s_i;
+                $best_seq = ring.slots[s_i].seq;
+            },
+            false -> {}
+        };
+        find_newest_slot(ring, target_s, s_i + 1u64, best_slot, best_seq);
+    }
+
+    machine replay_slot(
+        ring: @mutable N64FbReplayRing,
+        replay_words: @[u32],
+        slot_cap: u64,
+        target_s: u32,
+        tmp_rdp: @mutable |rdp|::RdpState,
+        dummy_io: @mutable |rcp_io|::RcpIoState,
+        rdram: @mutable [u8],
+        rdram_hidden: @mutable [u8],
+        s_i: u64
+    ) -> bool8
+        requires s_i < 4u64 && slot_cap > 0u64 && slot_cap <= N64_FB_REPLAY_SLOT_WORDS && (slot_cap * 4u64) <= replay_words.length
+        reaches none
+    {
+        let off: u64 = s_i * slot_cap;
+        let wc: u64 = match ring.slots[s_i].word_count <= slot_cap {
+            true -> ring.slots[s_i].word_count,
+            false -> slot_cap
+        };
+        let ok_sl: bool8 = (off <= replay_words.length) && (wc <= replay_words.length - off);
+        match ok_sl {
+            true -> {
+                $tmp_rdp = ring.slots[s_i].pre_state;
+                tmp_rdp.defer_to_external_gpu = false;
+                tmp_rdp.pending_gpu_flush = false;
+                |rdp|::replay_rdp_packet_ring_target_fb_cpu(tmp_rdp, dummy_io, rdram, rdram_hidden, @replay_words[off..(off + wc)], wc, target_s);
+                ring.materializations = ring.materializations +% 1u64;
+            },
+            false -> {}
+        };
+        ok_sl
+    }
 }
 
 // Coalesce a 256-bit (256 x 32 KiB = 8 MiB) dirty-RDRAM chunk bitmask into at most

@@ -15,9 +15,16 @@ let status: |planes|::Status = |planes|::scanline(@g.memory.vdp, g.memory.io.pal
 | Status | Meaning |
 | --- | --- |
 | `Ready` | The visible width is 256 pixels in H32 or 320 in H40. |
-| `Blank` | Display disabled in a supported configuration. Every active pixel contains the backdrop. |
+| `Blank` | Display disabled in Mode 5 or before mode selection. Pixels contain the backdrop or startup black, respectively. |
 | `Outside` | The requested row lies outside the visible height of 224 lines or 240 in 30-row mode. |
 | `Unsupported` | The registers select a different video mode, an unsupported interlace setting or an invalid plane size. |
+
+With the display off and both M4 (register 0 bit 2) and M5
+(register 1 bit 2) clear, return black even if CRAM holds color.
+This follows the Mega Drive [palette selection](https://github.com/ekeeke/Genesis-Plus-GX/blob/5d0164bc3f6795c84bc1f0035554743d14604acc/core/vdp_render.c#L1057-L1087)
+and [disabled display](https://github.com/ekeeke/Genesis-Plus-GX/blob/5d0164bc3f6795c84bc1f0035554743d14604acc/core/vdp_render.c#L4902-L4921)
+in Genesis Plus GX. It leaves Mode 4 and an enabled display without
+Mode 5 unsupported.
 
 Use `row.pixels[0..row.width]` for the visible results. Unused entries are
 cleared on every call. Outside and unsupported rows have width zero.
@@ -86,6 +93,35 @@ This snapshot excludes sprites, borders, raster changes during a line and
 video output timing. Rendering every row from an end-of-frame snapshot
 cannot recover earlier register or memory changes. The [synthetic tests](../../tests/planes.omg)
 verify digital pixel values without a cartridge or display.
+
+## Vertical scroll during raster execution
+
+In whole-plane mode the [VDP](vdp.omg) latches the first two VSRAM
+words before active display. This lets a horizontal interrupt prepare
+the next line while the current line still uses its original offsets.
+The CPU sees the live VSRAM words. At the line boundary the VDP keeps
+the completed pair for the [raster](../../raster.omg), even if the
+next fetch occurs on the same tick. Both pairs survive a pause in
+execution, including a pause between a write and the line boundary.
+The headless path advances the same state.
+
+The timing estimate follows BlastEm's [H40 slot 165](https://github.com/libretro/blastem/blob/master/vdp.c#L2690-L2698)
+and [H32 slot 243](https://github.com/libretro/blastem/blob/master/vdp.c#L2966-L2976).
+With our [H counter origin](VDP.md#timing-and-limits) these are ticks
+0 and 500 respectively. The exact hardware fetch edge still needs
+measurement. VSRAM fills advance up to a fetch before the latch is
+sampled. For CPU writes the display observes the [FIFO](fifo.omg)
+transfer slot. The first change due after the fetch preserves both
+earlier words. Later queued changes cannot overtake that word.
+For example, if a long write on an active H32 line uses slots 230
+and 510, only the first word has arrived by tick 500. See the
+[FIFO test](../../tests/fifo.omg) and the [OutRun and Top Gear 2
+captures](../../../../apps/genesis_probe/compatibility.md#outrun-and-top-gear-2).
+
+The standalone plane and sprite snapshot APIs still use current
+VSRAM. Two-cell scrolling still reads individual columns from the
+row snapshot. Mid-line changes to that mode and per-column fetch
+timing are outside this approximation.
 
 ## References
 

@@ -63,7 +63,7 @@ function createNostalgiaWebBridge(app, state, host) {
     return ok !== 0;
   }
 
-  async function loadRomFromUrl(url) {
+  async function loadRomFromUrl(url, skipSram) {
     if (!url || typeof app.rom_buf_ptr !== 'function' || typeof app.load_rom !== 'function') return false;
     const resolved = new URL(url, location.href);
     if (resolved.origin !== location.origin) return false;
@@ -75,7 +75,7 @@ function createNostalgiaWebBridge(app, state, host) {
     new Uint8Array(app.memory.buffer, Number(app.rom_buf_ptr(state)), buf.length).set(buf);
     const ok = Number(app.load_rom(state, buf.length));
     if (typeof app.host_notify === 'function') app.host_notify(state, 1, ok);
-    if (ok && host && host.restoreSram) await host.restoreSram();
+    if (ok && !skipSram && host && host.restoreSram) await host.restoreSram();
     return ok !== 0;
   }
 
@@ -379,8 +379,37 @@ function createNostalgiaWebBridge(app, state, host) {
 
   try {
     const params = new URLSearchParams(location.search || '');
+    const scaleParam = Number(params.get('scale') || 0);
+    if (scaleParam > 0 && typeof app.set_render_scale === 'function') app.set_render_scale(state, scaleParam);
     const romParam = params.get('rom');
-    if (romParam) { loadRomFromUrl(romParam).catch(function (e) { console.warn('?rom autoload failed:', e); }); }
+    const auditParam = params.get('audit');
+    if (romParam) {
+      loadRomFromUrl(romParam, !!auditParam).then(function (ok) {
+        if (!ok || !auditParam || typeof app.set_audit_script !== 'function' || typeof app.audit_buf_ptr !== 'function') return;
+        if (scaleParam > 0 && typeof app.set_render_scale === 'function') app.set_render_scale(state, scaleParam);
+        const enc = new TextEncoder().encode(auditParam).subarray(0, 511);
+        new Uint8Array(app.memory.buffer, Number(app.audit_buf_ptr(state)), enc.length).set(enc);
+        app.set_audit_script(state, enc.length);
+        let errCount = 0, settle = 0, ticks = 0;
+        window.addEventListener('error', function () { errCount++; });
+        window.addEventListener('unhandledrejection', function () { errCount++; });
+        (function pump() {
+          if (typeof app.audit_done === 'function' && Number(app.audit_done(state))) {
+            if (host && host.renderFrame) host.renderFrame();
+            if (++settle >= 2) {
+              const rlen = typeof app.audit_report_len === 'function' ? Number(app.audit_report_len(state)) : 0;
+              const rep = rlen > 0 ? keyDec.decode(new Uint8Array(app.memory.buffer, Number(app.audit_report_ptr(state)), rlen)) : '';
+              fetch('/audit_done', { method: 'POST', body: rep + ' errs=' + errCount + ' ticks=' + ticks }).catch(function () {});
+              return;
+            }
+          } else {
+            ticks++;
+            if (host && host.renderFrame) host.renderFrame();
+          }
+          setTimeout(pump, 16);
+        })();
+      }).catch(function (e) { console.warn('?rom autoload failed:', e); });
+    }
   } catch (_) {}
 
   return api;

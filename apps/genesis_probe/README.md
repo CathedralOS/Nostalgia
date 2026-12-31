@@ -167,14 +167,20 @@ In single-image report mode exit 0 indicates an emulation report, including faul
 
 ## Offscreen frame capture
 
-Use `--frame <field> <image> <new.ppm> [instructions] [--reset <field>] [--tape <file>]`.
+Use `--frame <field> <image> <new.ppm> [instructions] [--reset N|--reload N] [--tape <file>]`.
 Count fields from 1 through 18,000 after reset. Frame mode allows 1 through
 288,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
 driver](frame.omg) advances one native [raster](../../consoles/genesis/raster.omg)
 at a time. Earlier fields advance with no row buffer. The target must wrap
-and supply 224 visible rows (or 240 in 30-row mode) at a uniform
-width of 256 (H32) or 320 (H40).
-Blank rows retain the sampled backdrop. The board samples by scanline and
+and supply 224 visible rows (or 240 in 30-row mode). Each row must be
+256 pixels (H32) or 320 (H40). The first enabled row sets the output
+width and every other enabled row must agree. When the display is
+disabled, the writer repeats that row's sampled backdrop across the
+output width. This covers [width changes during blanking](compatibility.md#width-changes-during-blanking)
+without stretching graphics. Before the VDP selects a mode, a
+[disabled display](../../consoles/genesis/core/video/PLANES.md) produces black.
+An entirely blank field uses the first
+row's width. The board samples by scanline and
 a complete field can be entirely blank. Inspect captures alongside CPU
 reports before drawing conclusions about progress.
 
@@ -186,8 +192,9 @@ without aspect correction or analog filtering.
 
 Frame mode exits 0 after closing the image successfully. Codes 1–5 retain
 the meanings above. Code 6 indicates an early CPU stop and 7 an exhausted
-instruction budget. Code 8 indicates incomplete, unsupported or mixed-width
-rows, with a zero-based row diagnostic. Those failures create no image.
+instruction budget. Code 8 indicates incomplete or unsupported rows,
+invalid widths or conflicting widths on enabled lines. The diagnostic
+uses zero-based rows. Those failures create no image.
 Code 9 indicates a create, write or close failure. A failed write or close
 can leave a partial new file.
 
@@ -218,9 +225,30 @@ instruction limit, reported retirements and audio sample timeline span
 the entire run. The CPU's own cycle counter restarts. The probe reports
 the reset when reached. Exact external reset pulse timing remains open.
 
+### Reload a cartridge save on a fresh board
+
+For frame or series capture use `--reload N` in place of `--reset N`.
+Immediately before field N, the [frame driver](frame.omg) exports
+the committed cartridge save, powers the same image with the same
+region, slot, revision and opcode settings, and imports the bytes.
+Work RAM, mapper registers, CPU and device state start fresh. The
+save stays in memory for this run. No save file is read or written.
+Exit 13 means no persistent device or a failed save transfer.
+
+~~~sh
+build/genesis/omega-program --series 100 900 game.zip build/reload.ppm --reload 301
+~~~
+
+Fields 1–300 run from a blank device. At 301 the tape and instruction
+budget continue while hardware clocks and sound counters start over.
+The reported retired instruction total spans both boots. Compare the
+game's own load screen or record before and after power-on. The
+`restored_bytes` count gives the capacity copied, including unused
+bytes. Initialization alone does not demonstrate restored progress.
+
 ### Capture a series of checkpoints
 
-Use `--series <interval> <target> <image> <new.ppm> [instructions] [--reset <field>] [--tape <file>]`
+Use `--series <interval> <target> <image> <new.ppm> [instructions] [--reset N|--reload N] [--tape <file>]`
 to inspect a route from power-on without replaying the introduction for
 every picture. Choose an interval from 1 through the target field.
 The [driver](series.omg) samples every multiple of the interval and
@@ -244,6 +272,7 @@ build/replays/omega-program --split build/route.ppm build/genesis/checkpoints
 Use `--gameplay` for the [early and late direction checks](compatibility.md#direction-changes-before-and-after-transitions),
 [five menu follow-ups](compatibility.md#menu-follow-up),
 [HardBall III](compatibility.md#hardball-iii),
+[NFL '95 controller assignment and later plays](compatibility.md#replaying-the-development-cartridges),
 [Sensible Soccer](compatibility.md#region-and-menu-checks),
 [Blockbuster and NBA Jam TE](compatibility.md#acclaim-tournament-boards),
 [Virtua Racing](compatibility.md#virtua-racing),
@@ -251,7 +280,14 @@ Use `--gameplay` for the [early and late direction checks](compatibility.md#dire
 [pause and character selection](compatibility.md#pause-and-character-selection),
 [Phantasy Star II adventures](compatibility.md#phantasy-star-ii-adventures),
 [Phantasy Star II in town and on the world map](compatibility.md#phantasy-star-ii),
+[Phantasy Star II combat](compatibility.md#battles-on-mota),
+[Phantasy Star III, Shining Force II and Shadowrun](compatibility.md#town-movement-and-street-combat),
+[Phantasy Star IV movement and saves](compatibility.md#academy-save-and-cold-boot),
+[Pier Solar, Mortal Kombat, The Magic School Bus and Technocop](compatibility.md#leaving-the-house-and-checking-other-controls),
 [seaQuest DSV](compatibility.md#seaquest-dsv-and-chkw),
+[NHL All-Star Hockey 95](compatibility.md#nhl-all-star-hockey-95),
+[ATP Tour Championship Tennis](compatibility.md#atp-tour-championship-tennis),
+[World Championship Soccer II](compatibility.md#world-championship-soccer-ii),
 [Soul Blade and Tekken Special](compatibility.md#fighting-game-cartridge-registers),
 [Streets of Rage 3 Stage 1 and Battle](compatibility.md#streets-of-rage-3),
 [six further control checks](compatibility.md#from-menus-to-controlled-play)
@@ -292,6 +328,12 @@ the log for the image names, branch status and sound counters. The probe
 reserves the files before opening each cartridge. A failed pair may leave
 empty or partial output. Later images still run and the batch returns 11
 if any pair failed. A new invocation requires a fresh directory.
+
+For a CPU stop (`status=6`), the branch line includes the PC, opcode,
+access address and reason from the single-run report. A stop before
+the fork appears on both lines. After the fork check each line
+independently. `--coverage` accepts older logs without these details
+and leaves the failed branch's PCM field count empty in either case.
 
 Successful `First` and `Second` lines also summarize the
 [mixed stereo output](activity.omg). These measurements cover the
@@ -348,6 +390,50 @@ marks this and subsequent matches `error` and makes the command fail.
 Keep these pictures local. Check `p1` and `p2` before interpreting a
 match, since identical tapes can also produce identical pictures.
 
+### Join pair logs to reviews
+
+Save the probe's standard output from each `--pairs` invocation. Keep
+it together with that run's `--review` CSV. Pass the two paths in that
+order for each batch, using UTF-8 without a byte order mark.
+
+~~~sh
+build/replays/omega-program --coverage first.log first.csv second.log second.csv > coverage.csv
+build/replays/omega-program --coverage --audio first.log first.csv second.log second.csv > timing.csv
+~~~
+
+The [coverage report](replays/coverage.omg) keeps one row per pair,
+including invalid captures. It adds the log path, image path, system,
+pair status and each branch's count of fields with varying mixed
+output. A blank PCM column means the log lacks a measurement. Zero
+means measured silence or constant output. The optional `still` column
+stays in the original review. Paths may contain commas. Double quotes
+and line breaks in paths are unsupported.
+
+The command checks batch lengths, row order, branch results, field
+counts and input timing. It requires both branch reports even for
+failed pairs. On error, discard partial output. Check `pair_status`
+and `status` before counting responses. A successful join can include
+failed captures. Two runs with the same dimensions and input timing
+can pass these checks even if their reviews were swapped. Keep the
+original manifests, tapes and log paths to verify identity. Compare
+payload digests locally when paths or editions differ. Keep the
+combined report local too.
+
+Pass `--audio` immediately after `--coverage` to include four columns
+after the two PCM counts. `pcm_first_a` and `pcm_last_a` are the first
+and last fields with varying output on the first recording. The
+corresponding `_b` columns describe the second. Fields start at one.
+Both endpoints are zero for measured constant output and blank for
+missing timing. Counts alone cannot locate the signal.
+
+Compare the last active field with the first controller change (`p1`
+or `p2`, ignoring zeros). If both recordings go quiet before then,
+check for a pause or a menu in the pictures. A late active field
+can also be an isolated effect. These ranges do not imply continuous
+music, correct levels or accurate reproduction. The join rejects
+incomplete ranges, endpoints outside the run and counts that cannot
+fit between the endpoints.
+
 ### Compare two recordings
 
 Use the [replay tool](replays/main.omg) with the capture interval
@@ -399,6 +485,14 @@ When present, `unused_reads` counts reads from the Z80's undriven
 `first_fm_value` give the first rejected nine-bit register and byte
 in decimal. A missing counter means zero on this build.
 
+`dropped_ram_writes` counts MC68000 write transfers to Z80 RAM at
+`$A00000–$A03FFF` without a sound bus grant. Each byte or aligned word
+counts once. `first_dropped_ram` is the original 24-bit bus address in
+decimal, including the mirror bit. The count survives sound and CPU
+reset and clears at power-on. Check this separately from `unmapped`
+when a [driver upload](compatibility.md#interrupted-sound-driver-uploads)
+leaves the Z80 running but silent.
+
 `bank_misses` counts the banked subset of `unmapped`.
 `first_bank_miss` records the first such 24-bit address in decimal,
 using the bank selected at the transfer. The earlier `first` field
@@ -438,6 +532,42 @@ be inspected at several points. Exit 10 indicates an unreadable, empty,
 incomplete or oversized tape and creates no output. Use identical cartridge
 bytes and tape when comparing runs.
 
+### Replay six-button controllers
+
+Use `--six <system.pad> <extras.pad>` in place of `--tape <file>` in frame,
+series or audio mode. The first tape retains the ordinary P1 and P2 inputs.
+The second has one byte per player in the same order on every field.
+Add 1 for Z, 2 for Y, 4 for X and 8 for Mode. Bits 4 through 7 must be zero.
+Both files must cover the target. The probe ignores any later fields.
+
+Holding Mode on the first field or the field of a cold reload selects
+three-button mode independently for each pad. A board reset or a series
+boundary preserves that choice. J-Cart inputs remain released.
+
+With the `--gameplay` recordings in `build/routes`, repeat this command with
+`six-x-3600.pad` and a fresh output name to isolate the effect of P1 X.
+
+~~~sh
+build/genesis/omega-program --series 60 3600 game.zip build/idle.ppm 288000000 --six build/routes/move-left-3600.pad build/routes/six-idle-3600.pad
+~~~
+
+Use `--six-pairs <interval> <system.pad> <extras-a.pad> <extras-b.pad> <new-directory> <image> ...`
+to isolate the extra buttons across several cartridges. The two extra
+tapes must have the same length. The system tape drives both runs and
+must cover that length. Both inputs on both ports participate in deciding
+whether a checkpoint can be shared. The first field of each run sets its
+own Mode configuration, which survives the shared checkpoint.
+
+~~~sh
+build/genesis/omega-program --six-pairs 40 build/routes/spar-left-4800.pad build/routes/arena-idle-4800.pad build/routes/arena-x-4800.pad build/spar game.zip > build/spar.log
+build/replays/omega-program --review 40 build/routes/arena-idle-4800.pad build/routes/arena-x-4800.pad build/spar 1 > build/spar.csv
+build/replays/omega-program --coverage --audio build/spar.log build/spar.csv
+~~~
+
+Use the extra tapes in the same order for `--review` and `--compare`.
+See the [combat checks](compatibility.md#checking-extra-buttons-during-combat)
+for the Mode control and menu sequences.
+
 ### Replay four J-Cart controllers
 
 Use `--jcart <system.pad> <cartridge.pad>` in place of `--tape <file>` in
@@ -460,7 +590,9 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 105 with `--gameplay`.
+output directory. It writes ten input files by default or 407 with `--gameplay`.
+See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
+for the sports, racing, combat and adventure replay timings.
 
 ~~~sh
 omega build --offline --compare-tests --build-dir build/replays apps/genesis_probe/replays/build.omg
@@ -490,6 +622,22 @@ build/genesis/omega-program --pairs 100 build/genesis/play/court-left-6600.pad b
 build/replays/omega-program --review 100 build/genesis/play/court-left-6600.pad build/genesis/play/court-right-6600.pad build/court 1
 ~~~
 
+The [Super Fighter RPG runs](compatibility.md#leaving-the-opening-areas)
+use the same three commands. Choose the pair and checkpoint interval
+for the release. Start each run with blank cartridge storage.
+
+For games that pause on the last Start press or finish their opening
+sequence later, see [timing the first controls](compatibility.md#timing-the-first-controls).
+Use the interval for the selected pair in both commands. The horse
+and pinball pairs change action buttons instead of direction.
+
+For [World Series Baseball](compatibility.md#world-series-baseball-batting),
+use the same commands with the take and swing tapes. For example, on
+retail '95 use `plate95-take-4500.pad` and `plate95-swing-4500.pad`
+at interval 60. Check the visiting team's controller label at field
+1920 before comparing swings. Repeat with `plate95-late-take-9000.pad`
+and `plate95-late-swing-9000.pad` at interval 120.
+
 For the [startup and in-level checks](compatibility.md#startup-and-in-level-checks)
 use the same two commands with the following tape stems and lengths.
 Use a fresh directory for each capture. Only the probe takes `--rev1`,
@@ -507,6 +655,54 @@ before `--pairs`. The reviewer takes the same interval as the probe.
 For instance the camp files are `camp-left-8700.pad` and
 `camp-right-8700.pad`. Both continue `station-left-6900.pad`.
 Both forest files continue `station-right-6900.pad`.
+
+For [pause and retry checks](compatibility.md#pause-and-retry-checks), use
+the same commands with these pairs. For example `retry-left-4500.pad` and
+`retry-right-4500.pad` test the next life in Kid Chameleon. P2 stays idle.
+
+| Tape stem | Fields | Interval | First P1 difference | What to check |
+| --- | ---: | ---: | ---: | --- |
+| `resume` | 3600 | 180 | 2191 | Press Start at 1200 after the usual introduction. |
+| `resume-early` | 3600 | 90 | 1221 | Move before losing the first life. |
+| `resume-late` | 7200 | 180 | 5041 | Continue `resume-right` through 3600, then test steering again after identical movement. |
+| `retry` | 4500 | 90 | 2091 | Press Start at 1200 and 1800, then use B and movement. |
+| `retry-late` | 8100 | 90 | 5401 | Continue `retry-right` through 4500, jumping on both branches. |
+| `retry-west` | 8100 | 90 | 5401 | Continue `retry-left` through 4500 to avoid the early continue screen in Taz-Mania. |
+| `escape` | 10800 | 90 | 7741 | Continue `resume-late-right` through 7200, then steer with the same C presses. |
+| `quarry` | 2700 | 30 | 1651 | Leave the lift in the Ocean Flintstones prototype and steer during a jump with A. |
+| `quarry-late` | 5400 | 30 | 2791 | Continue `quarry-right` through 2700, then turn back or jump the gap. |
+| `alley` | 5400 | 90 | 3511 | Enter stage one of [Power Rangers – The Movie](compatibility.md#power-rangers-the-movie) and move along the street. |
+| `alley-late` | 9000 | 90 | 6391 | Continue `alley-right` and change direction during combat. |
+| `industrial` | 2250 | 15 | 1322 | Compare `industrial-long-2250.pad` and `industrial-short-2250.pad` in [The Lawnmower Man](compatibility.md#the-lawnmower-man). |
+| `industrial-late` | 3900 | 30 | 2251 | Continue the short turn and steer Left or Right through the next opening. |
+| `flipper` | 3600 | 90 | 1501 | Hold Down then A before comparing Left with A against Right with C. Both direction and button differ. |
+| `assign-early`, `assign`, `assign-mid`, `assign-late` | 3600 | 90 | 2191 | Select the left team on the Controllers screen in [NBA Action '95](compatibility.md#nba-action-95-controller-assignment). |
+
+For [Taz, Frog Dude and The Flintstones](compatibility.md#taz-frog-dude-and-the-flintstones),
+use interval 90 for both `resume` pairs.
+For [The Ooze and Sonic](compatibility.md#the-ooze-and-sonic), use interval
+120 for both `resume` pairs and 90 for both `retry` pairs. For the following
+pairs append `-left` or `-right` and the field count, as in
+`dump-beta-late-right-9000.pad`. Only the P1 direction changes.
+
+| Tape stem | Fields | Interval | First P1 difference | What to check |
+| --- | ---: | ---: | ---: | --- |
+| `dump`, `dump-beta` | 6300 | 90 | 4591 | Take opposite paths from the pipe in Toxic Dump Part I. Use `dump-beta` through June 26. |
+| `dump-late`, `dump-beta-late` | 9000 | 90 | 6661 | Continue the corresponding Left run through 6300, then move Down before steering. |
+| `sphere` | 4500 | 45 | 2381 | With Sonic 1 attached, press A+B+C then Start to enter Blue Sphere. |
+| `sphere-late` | 6300 | 45 | 4591 | Continue `sphere-right` through 4500, then turn again. |
+
+For [Carmen Sandiego](compatibility.md#witness-interviews-and-flights)
+use interval 90. In Where in the World use the early tapes for
+Brazil and the ordinary ones for USA, Europe. For Where in Time
+use the last two pairs. All three releases start with a new detective.
+
+| Tape stem | Fields | First P1 difference | What to check |
+| --- | ---: | ---: | --- |
+| `case-early`, `case` | 5400 | 3501 | Compare `-up` with `-down` for the exit and witness interview. |
+| `flight-early`, `flight` | 9000 | 6211 | Continue Down, then compare `-left` with `-right` for the destination and clock. |
+| `time` | 14400 | 10111 | Compare `-left` and `-right` for Travel and Data in Mexico. |
+| `time-late` | 18000 | 14941 | Continue Left to France and compare `-up` and `-down` in the search menu. |
 
 ## Checking player control
 
@@ -553,6 +749,10 @@ hardware accuracy, audio, later levels and sustained play unverified.
 
 ## Longer gameplay checks
 
+For [paired continuations](compatibility.md#continuing-all-four-anchors)
+of all four 6000-field checks, generate the `--gameplay` set. Each
+continuation preserves both controller streams through field 6000.
+
 These local NTSC runs used the [YM2612 key and register decoder](../../consoles/genesis/core/audio/YM2612.md)
 and a sibling Silicon MC68000 with ABCD. Without ABCD, Shinobi III stops
 at PC `$96CC` after the title menu. Gunstar Heroes also needs the
@@ -596,11 +796,12 @@ Z80 PSG writes because the MC68000 also drives that port.
 
 | Game | Z80 instructions | YM key-ons | DAC writes | FM active pairs | DAC active pairs | PSG active pairs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Sonic | 38,875,750 | 1,484 | 931,015 | 4,503,487 | 4,908,288 | 3,441,829 |
-| Ristar | 40,101,895 | 2,944 | 555,773 | 4,747,378 | 3,719,764 | 3,814,189 |
-| Shinobi III | 39,303,824 | 1,701 | 585,150 | 4,972,339 | 3,600,905 | 3,409,079 |
-| Gunstar Heroes | 44,796,998 | 1,812 | 608,166 | 4,676,980 | 2,277,758 | 4,335,375 |
+| Sonic | 38,804,314 | 1,486 | 929,042 | 4,538,124 | 4,906,253 | 3,405,234 |
+| Ristar | 40,048,047 | 2,944 | 555,256 | 4,742,899 | 3,715,797 | 3,845,350 |
+| Shinobi III | 38,951,382 | 1,711 | 591,282 | 4,962,563 | 3,701,688 | 3,326,740 |
+| Gunstar Heroes | 44,490,197 | 1,910 | 631,400 | 4,693,429 | 2,338,288 | 4,424,105 |
 
 The counts establish sound driver execution and signal activity. Timing,
 instrument timbre, mix levels and effects still need comparison against
-hardware. See the [FM limits](../../consoles/genesis/core/audio/YM2612.md#fm-output).
+hardware. See the [FM detune checks and input sequences](compatibility.md#fm-detune-and-sound-during-play)
+and the [FM limits](../../consoles/genesis/core/audio/YM2612.md#fm-output).

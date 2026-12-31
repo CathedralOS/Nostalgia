@@ -2893,3 +2893,311 @@ machine test_gpu_protected_dirty_ranges_and_fb_recording()
         && (r_fbs[5] == 0x0030_0000u32)
     );
 }
+
+// Regression test: L2 deferred-GPU DP_END flushes mid-RSP burst must preserve
+// remaining RCP ticks (no RSP cycle starvation) and match CPU DP_STATUS GCLK/PIPE_BUSY.
+public machine test_l2_rsp_tick_preservation_and_dp_status()
+    satisfies Iris64N64Tests::run
+    crashes? Trap
+{
+    mutable mem_a: TestMem8K = TestMem8K { .. };
+    mutable mem_b: TestMem8K = TestMem8K { .. };
+    mutable con_a: |console|::N64Console = |console|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable con_b: |console|::N64Console = |console|::create_n64(1u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    |console|::set_n64_external_gpu_defer(@mutable con_b, true);
+
+    // Seed a trivial RDP command (Set_Fill_Color at RDRAM 0x0200..0x0208) and an RSP program
+    // that writes DP_START=0x0200, DP_END=0x0208, then executes 10 ADDIU ops and BREAKs.
+    poke_be32_slice(@mutable mem_a.rdram[..], 0x0200u64, 0xF700_0000u32);
+    poke_be32_slice(@mutable mem_a.rdram[..], 0x0204u64, 0x1234_5678u32);
+    poke_be32_slice(@mutable mem_b.rdram[..], 0x0200u64, 0xF700_0000u32);
+    poke_be32_slice(@mutable mem_b.rdram[..], 0x0204u64, 0x1234_5678u32);
+
+    // VR4300 NOP loop at 0x8000_0000 so CPU advances 256 steps cleanly on both consoles.
+    con_a.cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+    con_b.cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+    con_a.tier1_disabled = true;
+    con_b.tier1_disabled = true;
+
+    // RSP IMEM:
+    //   0x00: ADDIU r1, r0, 0x0200   (0x24010200)
+    //   0x04: MTC0  r1, c8 (DP_START) (0x40814000)
+    //   0x08: ADDIU r2, r0, 0x0208   (0x24020208)
+    //   0x0C: MTC0  r2, c9 (DP_END)   (0x40824800)
+    //   0x10..0x34: 10x ADDIU r3, r3, 1 (0x24630001)
+    //   0x38: BREAK                   (0x0000000D)
+    let prog: [u32; 15] = [
+        0x2401_0200u32, 0x4081_4000u32, 0x2402_0208u32, 0x4082_4800u32,
+        0x2463_0001u32, 0x2463_0001u32, 0x2463_0001u32, 0x2463_0001u32,
+        0x2463_0001u32, 0x2463_0001u32, 0x2463_0001u32, 0x2463_0001u32,
+        0x2463_0001u32, 0x2463_0001u32, 0x0000_000Du32
+    ];
+    load_imem(@mutable con_a.rsp.imem, @prog, 0u64);
+    load_imem(@mutable con_b.rsp.imem, @prog, 0u64);
+    con_a.rsp.imem_dirty = true;
+    con_b.rsp.imem_dirty = true;
+    con_a.rsp.status = 0u32;
+    con_b.rsp.status = 0u32;
+
+    mutable rom: [u8; 64];
+    mutable sram: [u8; 64];
+    mutable words: [u32; 64];
+    mutable wc: u64 = 0u64;
+    mutable cc: u64 = 0u64;
+
+    // Run 64 CPU steps (~85 RCP ticks): CPU mode executes all 15 RSP ops in one batch.
+    _ = |console|::run_n64_until_frame(@mutable con_a, @mutable mem_a.rdram[..], @mutable mem_a.hidden[..], @rom[..], @mutable sram[..], 64u64);
+    assert_true((con_a.rsp.gpr[3] == 10u32) && ((con_a.rsp.status & |rsp|::SP_STATUS_HALT) != 0u32));
+    assert_true((con_a.rdp.dp_status & (|rdp|::DP_STATUS_START_GCLK | |rdp|::DP_STATUS_PIPE_BUSY)) == (|rdp|::DP_STATUS_START_GCLK | |rdp|::DP_STATUS_PIPE_BUSY));
+
+    // L2 deferred mode stops on MTC0 DP_END at op #4, preserves remaining ticks in `pending_gpu_ticks`,
+    // extracts the packet (setting identical DP_STATUS bits), and finishes ops #5..15 on resume with 0 extra CPU steps!
+    _ = |console|::run_n64_until_frame(@mutable con_b, @mutable mem_b.rdram[..], @mutable mem_b.hidden[..], @rom[..], @mutable sram[..], 64u64);
+    assert_true(con_b.rdp.pending_gpu_flush && (con_b.rsp.pending_gpu_ticks > 0u64));
+    _ = |console|::extract_n64_pending_rdp_packets_with_sync(@mutable con_b, @mutable mem_b.rdram[..], @mutable mem_b.hidden[..], @mutable words[..], @mutable wc, @mutable cc);
+    assert_true((cc == 1u64) && ((con_b.rdp.dp_status & (|rdp|::DP_STATUS_START_GCLK | |rdp|::DP_STATUS_PIPE_BUSY)) == (|rdp|::DP_STATUS_START_GCLK | |rdp|::DP_STATUS_PIPE_BUSY)));
+    let r2: |console|::N64FrameRunResult = |console|::run_n64_until_frame(@mutable con_b, @mutable mem_b.rdram[..], @mutable mem_b.hidden[..], @rom[..], @mutable sram[..], 0u64);
+    assert_true((r2.steps_executed == 0u64) && (con_b.rsp.gpr[3] == 10u32) && ((con_b.rsp.status & |rsp|::SP_STATUS_HALT) != 0u32));
+    assert_true((con_b.rsp.instructions_executed == con_a.rsp.instructions_executed) && (con_b.rdp.fill_color == con_a.rdp.fill_color));
+
+    machine load_imem(imem: @mutable [u8; 4096], prog: @[u32; 15], i: u64)
+        requires i <= 15u64
+        terminates by 15u64 - i
+        reaches none
+    {
+        transition i < 15u64 { false -> {}, true -> st(imem, prog, i) }
+    }
+    machine st(imem: @mutable [u8; 4096], prog: @[u32; 15], i: u64)
+        requires i < 15u64
+        terminates by 15u64 - i
+        reaches none
+    {
+        let w: u32 = prog[i];
+        let o: u64 = i * 4u64;
+        imem[o] = ((w >> 24u32) & 0xFFu32) as u8;
+        imem[o + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+        imem[o + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+        imem[o + 3u64] = (w & 0xFFu32) as u8;
+        load_imem(imem, prog, i + 1u64);
+    }
+}
+
+// Verify on-demand CPU framebuffer materialization across double-buffered L2 GPU frames
+// (Banjo-Kazooie jigsaw pause / Perfect Dark menu blur / OoT pause subscreen bug class):
+// Frame 1 draws to FB_A in deferred GPU mode; Frame 2 switches to FB_B; VR4300 then reads FB_A.
+// The read-watchpoint must trap BEFORE the load executes, replay Frame 1 into CPU RDRAM, clear
+// the watch for FB_A, and let the resumed VR4300 load observe the exact non-zero RGBA16 pixels!
+machine test_l2_ondemand_fb_materialization_double_buffer_readback()
+    satisfies Iris64N64Tests::run
+{
+    mutable n64: |console|::N64Console = |console|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable rdram: [u8; 65536];
+    mutable hidden: [u8; 8192];
+    mutable rom: [u8; 64];
+    mutable sram: [u8; 64];
+    mutable replay_ring: |gpu_br|::N64FbReplayRing = |gpu_br|::N64FbReplayRing { .. };
+    mutable replay_words: [u32; 256];
+    |console|::set_n64_external_gpu_defer(@mutable n64, true);
+
+    // Frame 1 packet list: SET_CI(fb_a=0x2000, w=256, sz=16b) + SET_SCISSOR(0..256,0..32) +
+    // SET_OTHER_MODES(FILL) + SET_FILL_COLOR(0xF801F801 red) + FILL_RECT(0,0..8,4)
+    let fb_a: u32 = 0x0000_2000u32;
+    let fb_b: u32 = 0x0000_6000u32;
+    let pre1: |rdp|::RdpState = n64.rdp;
+    let pkts1: [u32; 20] = [
+        (1u32 <<% 24u32) | (0x3Fu32 <<% 16u32) | 3u32, 0u32, (0x3Fu32 <<% 24u32) | (2u32 <<% 19u32) | 255u32, fb_a,
+        (1u32 <<% 24u32) | (0x2Du32 <<% 16u32) | 3u32, 0u32, (0x2Du32 <<% 24u32), (1024u32 <<% 12u32) | 128u32,
+        (1u32 <<% 24u32) | (0x2Fu32 <<% 16u32) | 3u32, 0u32, (0x2Fu32 <<% 24u32) | (3u32 <<% 20u32), 0u32,
+        (1u32 <<% 24u32) | (0x37u32 <<% 16u32) | 3u32, 0u32, (0x37u32 <<% 24u32), 0xF801_F801u32,
+        (1u32 <<% 24u32) | (0x36u32 <<% 16u32) | 3u32, 0u32, (0x36u32 <<% 24u32) | (32u32 <<% 12u32) | 16u32, 0u32
+    ];
+    |console|::n64_record_deferred_gpu_replay_frame(@mutable n64, @mutable replay_ring, @mutable replay_words[..], @pre1, @pkts1[..], 20u64);
+
+    // Frame 2 switches to FB_B with green fill (0x07C1_07C1): FB_A must remain tracked & watched!
+    let pre2: |rdp|::RdpState = n64.rdp;
+    let pkts2: [u32; 20] = [
+        (1u32 <<% 24u32) | (0x3Fu32 <<% 16u32) | 3u32, 0u32, (0x3Fu32 <<% 24u32) | (2u32 <<% 19u32) | 255u32, fb_b,
+        (1u32 <<% 24u32) | (0x2Du32 <<% 16u32) | 3u32, 0u32, (0x2Du32 <<% 24u32), (1024u32 <<% 12u32) | 128u32,
+        (1u32 <<% 24u32) | (0x2Fu32 <<% 16u32) | 3u32, 0u32, (0x2Fu32 <<% 24u32) | (3u32 <<% 20u32), 0u32,
+        (1u32 <<% 24u32) | (0x37u32 <<% 16u32) | 3u32, 0u32, (0x37u32 <<% 24u32), 0x07C1_07C1u32,
+        (1u32 <<% 24u32) | (0x36u32 <<% 16u32) | 3u32, 0u32, (0x36u32 <<% 24u32) | (32u32 <<% 12u32) | 16u32, 0u32
+    ];
+    |console|::n64_record_deferred_gpu_replay_frame(@mutable n64, @mutable replay_ring, @mutable replay_words[..], @pre2, @pkts2[..], 20u64);
+
+    // CPU RDRAM at FB_A is still all zeros (GPU rendered it in hd_only mode!).
+    assert_true((rdram[0x2000u64] == 0u8) && (rdram[0x2001u64] == 0u8));
+
+    // Program VR4300: LW $t0, 0($a0) where $a0 = 0xFFFF_FFFF_8000_2000 (FB_A!)
+    // Store opcode 0x8C88_0000 at 0x0000, NOP at 0x0004.
+    rdram[0u64] = 0x8Cu8; rdram[1u64] = 0x88u8; rdram[2u64] = 0x00u8; rdram[3u64] = 0x00u8;
+    n64.cpu.cycles_per_op = 2u32;
+    n64.cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+    n64.cpu.cop0[|registers|::COP0_STATUS as u64] = 0x2400_0000u64;
+    n64.cpu.cop0[|registers|::COP0_COMPARE as u64] = 0xFFFF_FFFFu64;
+    n64.cpu.gpr[4] = 0xFFFF_FFFF_8000_2000u64;
+
+    // Step 1: Must trap via read_watch_hit BEFORE retiring LW (PC stays 0x8000_0000, $t0 stays 0)!
+    _ = |console|::run_n64_until_frame(@mutable n64, @mutable rdram[..], @mutable hidden[..], @rom[..], @mutable sram[..], 16u64);
+    assert_true(|console|::n64_has_read_watch_hit(@n64));
+    assert_true(|console|::n64_read_watch_hit_phys(@n64) == fb_a);
+    assert_true(n64.cpu.pc == 0xFFFF_FFFF_8000_0000u64);
+    assert_true(n64.cpu.gpr[8] == 0u64);
+
+    // Host materializes FB_A on demand: CPU RDRAM now holds 0xF801_F801 and watch for FB_A is cleared!
+    let mat_ok: bool8 = |console|::n64_materialize_stale_fb_for_phys(
+        @mutable n64, @mutable replay_ring, @replay_words[..], @pre2, @pkts2[..], 0u64, @mutable rdram[..], @mutable hidden[..], fb_a
+    );
+    assert_true(mat_ok && !|console|::n64_has_read_watch_hit(@n64) && (replay_ring.materializations == 1u64));
+    assert_true((rdram[0x2000u64] == 0xF8u8) && (rdram[0x2001u64] == 0x01u8));
+
+    // Resume VR4300: LW now loads the exact materialized 0xF801_F801 pixel on the very first read!
+    _ = |console|::run_n64_until_frame(@mutable n64, @mutable rdram[..], @mutable hidden[..], @rom[..], @mutable sram[..], 2u64);
+    assert_true((n64.cpu.gpr[8] & 0xFFFF_FFFFu64) == 0xF801_F801u64);
+}
+
+// Verify DMA invalidation, Copy-on-Write store watchpoints, and target-scoped replay
+// (Star Fox 64 & Pilotwings 64 repurposed-framebuffer bug class):
+// 1. A recorded frame draws BOTH FB_A (0x2000) and FB_B (0x6000).
+// 2. PI Cart->RDRAM DMA overwrites FB_A with ROM data (0x886A_FBF8): FB_A's stale flag &
+//    L1 read-watchpoint MUST clear immediately so VR4300 reads 0x886A_FBF8 without clobbering.
+// 3. VR4300 executes `SW` into stale FB_B (0x6000): Copy-on-Write traps BEFORE the store,
+//    target-scoped materialization replays ONLY FB_B (leaving FB_A's 0x886A_FBF8 untouched!),
+//    and the resumed `SW` writes 0xCAFE_BABE cleanly on top of FB_B.
+machine test_l2_dma_invalidation_cow_and_target_scoped_replay()
+    satisfies Iris64N64Tests::run
+{
+    mutable n64: |console|::N64Console = |console|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable rdram: [u8; 65536];
+    mutable hidden: [u8; 8192];
+    mutable rom: [u8; 64];
+    mutable sram: [u8; 64];
+    mutable replay_ring: |gpu_br|::N64FbReplayRing = |gpu_br|::N64FbReplayRing { .. };
+    mutable replay_words: [u32; 256];
+    |console|::set_n64_external_gpu_defer(@mutable n64, true);
+
+    rom[0u64] = 0x88u8; rom[1u64] = 0x6Au8; rom[2u64] = 0xFBu8; rom[3u64] = 0xF8u8;
+    rom[4u64] = 0x11u8; rom[5u64] = 0x22u8; rom[6u64] = 0x33u8; rom[7u64] = 0x44u8;
+
+    let fb_a: u32 = 0x0000_2000u32;
+    let fb_b: u32 = 0x0000_6000u32;
+    let pre: |rdp|::RdpState = n64.rdp;
+    // One recorded frame draws BOTH FB_A (red 0xF801) AND FB_B (green 0x07C1):
+    let pkts: [u32; 32] = [
+        (1u32 <<% 24u32) | (0x3Fu32 <<% 16u32) | 3u32, 0u32, (0x3Fu32 <<% 24u32) | (2u32 <<% 19u32) | 255u32, fb_a,
+        (1u32 <<% 24u32) | (0x2Du32 <<% 16u32) | 3u32, 0u32, (0x2Du32 <<% 24u32), (1024u32 <<% 12u32) | 128u32,
+        (1u32 <<% 24u32) | (0x2Fu32 <<% 16u32) | 3u32, 0u32, (0x2Fu32 <<% 24u32) | (3u32 <<% 20u32), 0u32,
+        (1u32 <<% 24u32) | (0x37u32 <<% 16u32) | 3u32, 0u32, (0x37u32 <<% 24u32), 0xF801_F801u32,
+        (1u32 <<% 24u32) | (0x36u32 <<% 16u32) | 3u32, 0u32, (0x36u32 <<% 24u32) | (32u32 <<% 12u32) | 16u32, 0u32,
+        (1u32 <<% 24u32) | (0x3Fu32 <<% 16u32) | 3u32, 0u32, (0x3Fu32 <<% 24u32) | (2u32 <<% 19u32) | 255u32, fb_b,
+        (1u32 <<% 24u32) | (0x37u32 <<% 16u32) | 3u32, 0u32, (0x37u32 <<% 24u32), 0x07C1_07C1u32,
+        (1u32 <<% 24u32) | (0x36u32 <<% 16u32) | 3u32, 0u32, (0x36u32 <<% 24u32) | (32u32 <<% 12u32) | 16u32, 0u32
+    ];
+    |console|::n64_record_deferred_gpu_replay_frame(@mutable n64, @mutable replay_ring, @mutable replay_words[..], @pre, @pkts[..], 32u64);
+
+    // Program VR4300 at 0x0000:
+    //   0x00: SW $a1, 0($a0)   -> PI_DRAM_ADDR (0xA460_0000) = 0x2000 (FB_A)
+    //   0x04: SW $a2, 4($a0)   -> PI_CART_ADDR (0xA460_0004) = 0x1000_0000
+    //   0x08: SW $a3, 12($a0)  -> PI_WR_LEN    (0xA460_000C) = 7 (8 bytes ROM -> FB_A)
+    //   0x0C: LW $t0, 0($s0)   -> Read FB_A (0xA000_2000): must NOT trap & must read 0x886A_FBF8!
+    //   0x10: SW $s2, 0($s1)   -> Write 0xCAFE_BABE into stale FB_B (0xA000_6000): must CoW trap!
+    //   0x14: LW $t1, 4($s1)   -> Read neighbor pixel of FB_B (0xA000_6004): must be 0x07C1_07C1!
+    let prog: [u32; 6] = [
+        0xAC85_0000u32,
+        0xAC86_0004u32,
+        0xAC87_000Cu32,
+        0x8E08_0000u32,
+        0xAE32_0000u32,
+        0x8E29_0004u32
+    ];
+    write_prog(@mutable rdram[..], @prog, 0u64);
+    n64.cpu.cycles_per_op = 2u32;
+    n64.cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+    n64.cpu.cop0[|registers|::COP0_STATUS as u64] = 0x2400_0000u64;
+    n64.cpu.cop0[|registers|::COP0_COMPARE as u64] = 0xFFFF_FFFFu64;
+    n64.cpu.gpr[4] = 0xFFFF_FFFF_A460_0000u64;
+    n64.cpu.gpr[5] = fb_a as u64;
+    n64.cpu.gpr[6] = 0x1000_0000u64;
+    n64.cpu.gpr[7] = 7u64;
+    n64.cpu.gpr[16] = 0xFFFF_FFFF_A000_2000u64;
+    n64.cpu.gpr[17] = 0xFFFF_FFFF_A000_6000u64;
+    n64.cpu.gpr[18] = 0x0000_0000_CAFE_BABEu64;
+
+    // Run until CoW trap on 0x10 (SW into FB_B): PI DMA at 0x08 must have cleared FB_A's watch
+    // so LW at 0x0C ran directly with zero trap and loaded 0x886A_FBF8!
+    _ = |console|::run_n64_until_frame(@mutable n64, @mutable rdram[..], @mutable hidden[..], @rom[..], @mutable sram[..], 32u64);
+    assert_true((n64.cpu.gpr[8] & 0xFFFF_FFFFu64) == 0x886A_FBF8u64);
+    assert_true(|console|::n64_has_read_watch_hit(@n64));
+    assert_true(|console|::n64_read_watch_hit_phys(@n64) == fb_b);
+    assert_true(n64.cpu.pc == 0xFFFF_FFFF_8000_0010u64);
+
+    // Target-scoped materialization of FB_B must fill FB_B with 0x07C1_07C1 WITHOUT touching FB_A!
+    let mat_b: bool8 = |console|::n64_materialize_stale_fb_for_phys(
+        @mutable n64, @mutable replay_ring, @replay_words[..], @pre, @pkts[..], 0u64, @mutable rdram[..], @mutable hidden[..], fb_b
+    );
+    assert_true(mat_b && !|console|::n64_has_read_watch_hit(@n64));
+    assert_true((rdram[0x2000u64] == 0x88u8) && (rdram[0x2001u64] == 0x6Au8) && (rdram[0x2002u64] == 0xFBu8) && (rdram[0x2003u64] == 0xF8u8));
+    assert_true((rdram[0x6000u64] == 0x07u8) && (rdram[0x6001u64] == 0xC1u8));
+
+    // Resume VR4300: SW writes 0xCAFE_BABE to 0x6000, LW reads materialized neighbor 0x07C1_07C1 at 0x6004!
+    _ = |console|::run_n64_until_frame(@mutable n64, @mutable rdram[..], @mutable hidden[..], @rom[..], @mutable sram[..], 2u64);
+    assert_true((rdram[0x6000u64] == 0xCAu8) && (rdram[0x6001u64] == 0xFEu8) && (rdram[0x6002u64] == 0xBAu8) && (rdram[0x6003u64] == 0xBEu8));
+    assert_true((n64.cpu.gpr[9] & 0xFFFF_FFFFu64) == 0x07C1_07C1u64);
+
+    machine write_prog(dst: @mutable [u8], p: @[u32; 6], i: u64)
+        requires i <= 6u64 && dst.length >= 24u64
+        terminates by 6u64 - i
+        reaches none
+    {
+        transition i < 6u64 {
+            false -> {},
+            true -> put_one(dst, p, i)
+        }
+    }
+    machine put_one(dst: @mutable [u8], p: @[u32; 6], i: u64)
+        requires i < 6u64 && dst.length >= 24u64
+        terminates by 6u64 - i
+        reaches none
+    {
+        let w: u32 = p[i];
+        let o: u64 = i * 4u64;
+        dst[o] = ((w >> 24u32) & 0xFFu32) as u8;
+        dst[o + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+        dst[o + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+        dst[o + 3u64] = (w & 0xFFu32) as u8;
+        write_prog(dst, p, i + 1u64);
+    }
+}
+
+// Verify HD base-dimension derivation for both standard 640x480i (Rogue Squadron)
+// and stride-doubled 320x480i interlace (Star Wars Episode I: Racer: cw=320, vi_width=640).
+machine test_hd_base_dims_stride_doubled_480i()
+    satisfies Iris64N64Tests::run
+{
+    mutable n64: |console|::N64Console = |console|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable bw: u32 = 0u32;
+    mutable bh: u32 = 0u32;
+
+    // Stride-doubled 480i (SWE1R): RDP color_width=320, VI width=640, serrate=1 -> 320x480!
+    n64.rdp.color_width = 320u32;
+    n64.io.vi_width = 640u32;
+    n64.io.vi_control = 0x0001_3052u32;
+    n64.rdp.scissor_yl = 464u32 <<% 2u32;
+    |console|::n64_compute_hd_base_dims(@n64, @mutable bw, @mutable bh);
+    assert_true((bw == 320u32) && (bh == 480u32));
+
+    // Full 640x480i (Rogue Squadron): RDP color_width=640, VI width=640, serrate=1 -> 640x480!
+    n64.rdp.color_width = 640u32;
+    n64.io.vi_width = 640u32;
+    n64.io.vi_control = 0x0000_3246u32;
+    n64.rdp.scissor_yl = 339u32 <<% 2u32;
+    |console|::n64_compute_hd_base_dims(@n64, @mutable bw, @mutable bh);
+    assert_true((bw == 640u32) && (bh == 480u32));
+
+    // Multi-width hi-res (Resident Evil 2): RDP renders 512px linear strips into a 436px VI FB -> 512x480!
+    n64.rdp.color_width = 512u32;
+    n64.io.vi_width = 436u32;
+    n64.io.vi_control = 0x0000_3242u32;
+    n64.rdp.scissor_yl = 327u32 <<% 2u32;
+    |console|::n64_compute_hd_base_dims(@n64, @mutable bw, @mutable bh);
+    assert_true((bw == 512u32) && (bh == 480u32));
+}

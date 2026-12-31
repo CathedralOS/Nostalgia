@@ -1,7 +1,9 @@
 // Channel 2 publishes a list or closes a queued list. A store queue publishes one
 // accepted packet at a time, using the same binning and parameter layout.
-// Flat pieces can follow the mesh prefix. Both paths accept
-// flat and UV-mapped translucent strips, each made of two triangles.
+// Queued lists restore a mesh prefix. Complete DMA lists keep submission
+// order in the staged bins, including meshes after flat records.
+// Translucent lists accept flat triangles and rectangle strips.
+// Queued lists can start with UV triangles.
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {silicon_sh4}/dmac.omg;
 use core/graphics/ta/ta.omg;
@@ -95,6 +97,7 @@ machine rectangle(
 
 machine bounds(
     batch: @Batch,
+    stream: @|packets|::Stream,
     a: |packets|::Vertex,
     b: |packets|::Vertex,
     c: |packets|::Vertex
@@ -106,14 +109,23 @@ machine bounds(
     let by: u32 = tile_index(b.y);
     let cx: u32 = tile_index(c.x);
     let cy: u32 = tile_index(c.y);
-    let left: u32 = minimum(ax, minimum(bx, cx));
-    let top: u32 = minimum(ay, minimum(by, cy));
+    let inside: bool8 = (stream.header.control & 0xE0830000u32) == 0x80820000u32;
+    let left: u32 = maximum(minimum(ax, minimum(bx, cx)), match inside { true -> stream.user_clip.left, false -> 0u32 });
+    let top: u32 = maximum(minimum(ay, minimum(by, cy)), match inside { true -> stream.user_clip.top, false -> 0u32 });
     let right: u32 = maximum(ax, maximum(bx, cx));
     let bottom: u32 = maximum(ay, maximum(by, cy));
     // Clamping must not put a fully offscreen primitive in tile zero.
     let outside: bool8 = (((a.x & b.x & c.x) | (a.y & b.y & c.y)) & 0x80000000u32) != 0u32;
-    let width: u32 = minimum(batch.columns, right +% 1u32) -| left;
-    let height: u32 = minimum(batch.rows, bottom +% 1u32) -| top;
+    let columns: u32 = match inside {
+        true -> minimum(batch.columns, stream.user_clip.right +% 1u32),
+        false -> batch.columns
+    };
+    let rows: u32 = match inside {
+        true -> minimum(batch.rows, stream.user_clip.bottom +% 1u32),
+        false -> batch.rows
+    };
+    let width: u32 = minimum(columns, right +% 1u32) -| left;
+    let height: u32 = minimum(rows, bottom +% 1u32) -| top;
     |mesh|::Rectangle {
         left: left,
         top: top,
@@ -165,9 +177,9 @@ machine triangle(
     packet: |packets|::Result
 ) -> bool8
     reaches none {
-    let current: |mesh|::Rectangle = bounds(batch, packet.a, packet.b, packet.c);
+    let current: |mesh|::Rectangle = bounds(batch, @unit.stream, packet.a, packet.b, packet.c);
     let first: |mesh|::Rectangle = match packet.odd {
-        true -> bounds(batch, unit.strip_head, packet.a, packet.b),
+        true -> bounds(batch, @unit.stream, unit.strip_head, packet.a, packet.b),
         false -> |mesh|::Rectangle { valid: true, .. }
     };
     let textured: bool8 = (packet.header.control & 8u32) != 0u32;
@@ -201,7 +213,9 @@ machine triangle(
         // Four- and six-triangle partitions may end after two. Do not
         // publish a pair if the strip would continue past this boundary.
         short_flat && !packet.end_strip -> false,
-        (packet.header.list == 2u32 || skip == |bins|::UV_OFFSET) && (!packet.odd || !packet.end_strip) -> false,
+        // A three-vertex flat strip fits the ordinary 60-byte array
+        // record. Textured singles use the mesh prefix instead.
+        (packet.header.list == 2u32 || skip == |bins|::UV_OFFSET) && ((!packet.odd && textured) || !packet.end_strip) -> false,
         first.cells == 0u32 && current.cells == 0u32 -> {
             unit.pending_pair = false;
             true
@@ -243,7 +257,7 @@ machine opaque_texture(
 ) -> bool8
     reaches none {
     let index: u64 = batch.count;
-    let rect: |mesh|::Rectangle = bounds(@$batch, packet.a, packet.b, packet.c);
+    let rect: |mesh|::Rectangle = bounds(@$batch, @unit.stream, packet.a, packet.b, packet.c);
     transition {
         !rect.valid -> false,
         rect.cells == 0u32 -> true,
@@ -277,9 +291,11 @@ machine accepted(
     let sprite: bool8 = |packets|::sprite(header) && (header.control & 8u32) != 0u32;
     let geometry: bool8 = textured || (flat && (header.list == 0u32 || (header.list == 2u32 && header.strip_code == 3u32)));
     transition packet.status {
-        |packets|::Status::Polygon -> flat || sprite || textured || (opaque && !unit.pending_pair && (batch.next == unit.frame.parameter_base || batch.next == unit.mesh_end)),
+        |packets|::Status::Polygon -> flat || sprite || textured
+            || (opaque && !unit.pending_pair && (!batch.queued || batch.next == unit.frame.parameter_base || batch.next == unit.mesh_end)),
         |packets|::Status::FullClip -> true,
-        |packets|::Status::VertexAccepted -> geometry || opaque || |packets|::sprite(header),
+        |packets|::Status::PartialClip -> true,
+        |packets|::Status::VertexAccepted -> geometry || opaque || |packets|::sprite(header) || (header.list & 1u32) != 0u32,
         |packets|::Status::Sprite -> {
             transition sprite {
                 true -> {
@@ -288,16 +304,20 @@ machine accepted(
                     triangle(batch, unit, packet)
                 },
                 false -> {
-                    let first: |mesh|::Rectangle = bounds(batch, unit.strip_head, packet.a, packet.b);
-                    let second: |mesh|::Rectangle = bounds(batch, unit.strip_head, packet.b, packet.c);
+                    let first: |mesh|::Rectangle = bounds(batch, @unit.stream, unit.strip_head, packet.a, packet.b);
+                    let second: |mesh|::Rectangle = bounds(batch, @unit.stream, unit.strip_head, packet.b, packet.c);
                     first.valid && second.valid && first.cells == 0u32 && second.cells == 0u32
                 }
             }
         },
         |packets|::Status::Triangle -> {
-            transition opaque {
-                true -> opaque_texture(batch, unit, packet),
-                false -> geometry && triangle(batch, unit, flat_partition(packet))
+            transition {
+                (header.list & 1u32) != 0u32 -> {
+                    let region: |mesh|::Rectangle = bounds(batch, @unit.stream, packet.a, packet.b, packet.c);
+                    region.valid && region.cells == 0u32
+                },
+                opaque -> opaque_texture(batch, unit, packet),
+                _ -> geometry && triangle(batch, unit, flat_partition(packet))
             }
         },
         _ -> false
@@ -517,6 +537,37 @@ machine completion(
     }
 }
 
+// A strip entirely left of or above the viewport never needs a
+// parameter record. Keep the shared edge in the ordinary decoder.
+machine outside_edges(
+    vertex: |packets|::Vertex
+) -> u32
+    reaches none {
+    let x: u32 = vertex.x;
+    let y: u32 = vertex.y;
+    let left: u32 = match x > 0x80000000u32 { true -> 1u32, false -> 0u32 };
+    let above: u32 = match y > 0x80000000u32 { true -> 2u32, false -> 0u32 };
+    transition (x & 0x7FFFFFFFu32) >= 0x7F800000u32 || (y & 0x7FFFFFFFu32) >= 0x7F800000u32 {
+        true -> 0u32,
+        false -> left | above
+    }
+}
+
+machine outside_strip(
+    stream: @|packets|::Stream,
+    packet: @|packets|::Result
+) -> bool8
+    reaches none {
+    transition packet.status {
+        |packets|::Status::VertexAccepted -> {
+            let first: u32 = outside_edges(stream.first);
+            first != 0u32 && (stream.count == 1u32 || (first & outside_edges(stream.second)) != 0u32)
+        },
+        |packets|::Status::Triangle -> (outside_edges(packet.a) & outside_edges(packet.b) & outside_edges(packet.c)) != 0u32,
+        _ -> false
+    }
+}
+
 // Stage the parser as well as every touched tile. A rejected PREF must
 // leave the preceding two vertices and all earlier output retryable.
 public machine submit(
@@ -570,25 +621,45 @@ public machine submit(
                 next: next,
                 ..
             };
-            let textured: bool8 = list == 0u32 && (staged.stream.header.control & 0x8Fu32) == 10u32;
+            // Opaque mesh parameters retain the shading bit. Flat and
+            // Gouraud triangles share the same full-UV vertex layout.
+            let textured: bool8 = (staged.stream.header.control & 0x8Du32) == 8u32
+                && (list == 0u32 || (staged.stream.header.control & 2u32) != 0u32);
+            // A three-vertex translucent strip can start or extend the
+            // list's array prefix. Leave four-vertex records on the pair path.
+            let single: bool8 = list == 2u32 && packet.status == |packets|::Status::Triangle
+                && packet.end_strip && !packet.odd && !unit.pending_pair;
             transition {
-                packet.status == |packets|::Status::FullClip || packet.status == |packets|::Status::IdleEnd -> true,
-                // Flat-shaded textured triangles need a complete DMA list.
-                list == 0u32 && (staged.stream.header.control & 0x8Fu32) == 8u32 -> false,
+                packet.status == |packets|::Status::FullClip || packet.status == |packets|::Status::PartialClip -> {
+                    unit.stream.user_clip = staged.stream.user_clip;
+                    unit.stream.full_clip = staged.stream.full_clip;
+                    true
+                },
+                packet.status == |packets|::Status::IdleEnd -> true,
+                (list == 4u32 || (list == 2u32 && staged.stream.header.strip_code != 3u32)) &&
+                    (staged.stream.header.control & 0xE00000FFu32) == 0x80000000u32 && outside_strip(@staged.stream, @packet) -> {
+                    unit.stream = staged.stream;
+                    unit.output_ready = false;
+                    true
+                },
                 // Textured sprites still require an opaque queue list.
                 sprite && list != 0u32 -> false,
-                textured && !end -> {
+                textured && !end && (list == 0u32 || single) -> {
                     let valid: bool8 = match packet.status {
                         |packets|::Status::Polygon -> !unit.pending_pair && (next == unit.mesh_end || next == unit.list_base),
                         |packets|::Status::VertexAccepted -> true,
                         |packets|::Status::Triangle -> {
-                            let rect: |mesh|::Rectangle = bounds(@batch, packet.a, packet.b, packet.c);
+                            let rect: |mesh|::Rectangle = bounds(@batch, @staged.stream, packet.a, packet.b, packet.c);
                             |mesh|::emit(unit, pixels, @packet, rect, count)
                         },
                         _ -> false
                     };
                     match valid {
                         true -> {
+                            match single && next == unit.list_base && unit.parameter_end > next {
+                                true -> { unit.strips = |bins|::Strips { .. }; },
+                                false -> {}
+                            };
                             unit.stream = staged.stream;
                             unit.output_ready = false;
                         },

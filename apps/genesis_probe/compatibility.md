@@ -6,6 +6,8 @@ separately. A game can reach an instruction limit in a wait loop, display
 a region warning or play a demo without responding to the controller.
 
 For the longer library runs see the [paired replay results](#paired-replay-results).
+The [inventory comparison](#inventory-comparison) includes the remaining
+cartridge paths and separates exact copies from distinct payloads.
 
 ## First million instructions
 
@@ -1282,6 +1284,9 @@ The other 1,700 reports matched exactly.
 
 ### Micro Machines race replays
 
+For current PAL timings see [PAL races after the J-Cart changes](#pal-races-after-the-j-cart-changes).
+The original PAL inputs below can now pause the race.
+
 Use an export board with a 288,000,000 instruction limit and P2
 released. On P1 press Start for six fields every 90 from 300 through
 1020. At 1800 the two games showed name entry and driver selection.
@@ -1407,9 +1412,9 @@ From the world map branch, pulse C when `field % 24 < 6` from
 4200 through 5599. Then release all buttons or hold Left, Right or
 Down. All four pictures at 6200 showed the same opening narration.
 
-For longer checks, continue the C pulses through 8999 and add Start
-at fields 4750–8499 when `80 <= field % 180 < 86`. At 9000 either
-release all buttons or hold Down. Both pictures at 9600 showed the
+For longer checks, continue the C pulses through 8999. From 4750
+through 8499 use Start in place of C when `80 <= field % 180 < 86`.
+At 9000 either release all buttons or hold Down. Both pictures at 9600 showed the
 same interaction text inside a room.
 
 To dismiss that text, press B when `field % 30 < 6` on 9000–9199.
@@ -1424,8 +1429,47 @@ at 10200 and Right at 10300. At 11000 the player stood in an adjoining
 room with bookshelves. The sample and retail versions gave identical
 pictures and execution reports on all 14 tapes. All runs of 4200
 fields or more had FM, DAC and PSG activity with zero unmapped
-Z80 transfers. Combat, saving, audio fidelity and
-longer play remain unverified.
+Z80 transfers. For the save check see below. Combat, audio fidelity
+and longer play remain unverified.
+
+### Academy save and cold boot
+
+Use the [replay generator](README.md#generate-the-regression-tapes)
+with `--gameplay`. Test the May 30, June 8, August 15, October 27 and
+November 7 betas, sample and US release on export NTSC revision zero.
+Keep `--block16` explicit for November 7 only. With `--pairs 100`,
+`academy-left-9800` and `academy-down-9800` first change P1 at 9200.
+All seven pairs differed from 9300 through 9800. Starting with Left
+led to the south wall. Starting with Down led to the west wall.
+
+For each image, run the following recordings separately. The
+[reload](README.md#reload-a-cartridge-save-on-a-fresh-board) starts
+a fresh board with the committed save before field 11701. Both
+recordings supply identical input from that point on.
+
+~~~sh
+build/replays/omega-program --gameplay build/routes
+build/genesis/omega-program --series 100 15000 game.zip build/save.ppm 288000000 --reload 11701 --tape build/routes/academy-save-15000.pad
+build/genesis/omega-program --series 100 15000 game.zip build/skip.ppm 288000000 --reload 11701 --tape build/routes/academy-skip-15000.pad
+~~~
+
+Both recordings walk into the hallway by the bookshelves. Save
+presses Start at 11010 and C at 11350, 11470 and 11590 to write
+slot one. Skip leaves the controller released. All 14 runs copied
+8192 bytes. At 12200 six builds showed an occupied first slot on
+both runs. The August 15 beta only showed it on Save.
+
+After power-on, the first different picture arrived at 12400 in
+six pairs and at 12200 on August 15. Each pair still differed at
+every subsequent checkpoint through 15000.
+
+At 12600 all seven Save runs had returned to the hallway. Six Skip
+runs placed the character between the classroom tables. August 15
+instead started the opening story. Walking from 13100 moved the
+character away from the restored hallway position. Compare location
+before movement to distinguish a manual save from an initial record.
+FM, DAC and PSG were active after power-on in every run. Other slots,
+later progress and sound fidelity remain untested.
 
 ## SMW64 cartridge windows
 
@@ -2148,7 +2192,72 @@ regression games. This does not establish audio fidelity.
 The August 1 and 5 builds originally failed with player input, respectively
 at `$DC42` copying a name and at `$102` executing header bytes. Neither
 used the same save window. See the [retest](#relocated-sports-saves). The
-[August 17 Alt 1 call](#explicit-lane-replays) is also unresolved.
+[August 17 Alt 1 call](#two-unresolved-address-errors) is also unresolved.
+
+### Replaying the development cartridges
+
+Use the [generated recordings](README.md#generate-the-regression-tapes)
+from `--gameplay`. Each row of the [controller table](#assigning-a-controller)
+uses the date of its first build. In order, the names start with
+`nfl-aug10`, `nfl-aug30`, `nfl-sep01`, `nfl-sep02` and `nfl-sep06`.
+For example, compare `nfl-aug10-left-1800.pad` and
+`nfl-aug10-right-1800.pad` for the August 22 kickoff.
+Keep the August 17 Alt 1 [address error](#two-unresolved-address-errors)
+separate from the regular build below.
+
+The following runs used the [mixed-width probe](https://github.com/CathedralOS/Nostalgia/pull/711)
+on export NTSC revision zero. For the 5760 pair, continue the
+83-field button pattern through field 5751. Leave horizontal input
+neutral after joining until 5221, then steer through 5760. Each
+comparison starts from reset.
+
+| Fields | Interval | First steering difference | Any picture difference | Final picture difference |
+| --- | ---: | ---: | ---: | ---: |
+| August 1800, September 2010 | 30 | 1701 or 1901 | 16/16 | 16/16 |
+| 3540 | 30 | 3451 | 7/16 | 7/16 |
+| 5760 | 60 | 5221 | 15/16 | 14/16 |
+
+The 3540 recordings match the archived input bytes. The earlier
+nine final differences changed to seven. August 22, September 2,
+September 5 Alt 1, September 7 and September 9 lost the difference.
+August 30, September 1 and September 6 gained one. Separate September 2
+`--frame 3540` runs reproduced the new matching picture and CPU
+and sound counters. Sharing the prefix does not explain that change.
+
+In the longer run, August 10 showed the ball carrier on opposite
+sides of the field. September 8 showed a tackle summary on Left
+while play continued on Right. September 2 differed only at 5340
+during a tackle. Check multiple fields before inferring control.
+All 96 branches had varying mixed output, active FM and DAC and
+no unmapped Z80 accesses. Season saves and sound fidelity remain open.
+
+#### August 17 stall
+
+On the regular August 17 beta both 5760 streams stopped changing
+after 3420. The Z80 interrupt count stayed at 3370 from 3540
+through 5760. PSG output still varied. The CPU kept retiring
+instructions while the play stayed frozen.
+
+In a local diagnostic at field 3360, A6 held the VDP control port
+`$C00004`. At 3420, 3540 and 5760 A6 held work RAM `$FFFFA4`.
+The loop at `$2A7E` reads through A6 and tests bit 1 of the word.
+The low word of D1 was `$0083` and the VDP had no pending fill or
+transfer. Reproduce the loop with the 5760 Left tape and instruction
+limits 31160402, 31160403 and 61131739. The stops are `$2A80`,
+`$2A84` and `$2A7E`. The cause of the register change remains open.
+
+To test another play, use `nfl-return-aug10` on August 17 or
+`nfl-return-sep02` on September 2, with the same 5760 length and
+60-field interval. Both add Right from 2461 through 2760 on the
+common path. The direction comparison still begins at 5221.
+
+* August 17 advanced beyond the frozen play. The two runs diverged
+  at 5280 during a pass and matched again at 5580. Both returned
+  to the field after play selection. The Z80 took 5756 interrupts.
+* September 2 differed at every checkpoint from 5400 to 5760.
+  At 5640 Left was between plays and Right showed the run summary.
+
+The earlier input still triggers the stall. Keep both recordings.
 
 ## Truncated split dump
 
@@ -2245,7 +2354,86 @@ The earlier cave and combat outcomes remain replay differences.
 These checks establish continued control. They leave the accuracy
 of the changed timing and audio open.
 
+## NHL All-Star Hockey 95
+
+Use the existing `--gameplay` pair `seaquest-left-6000.pad` and
+`seaquest-right-6000.pad` with `--pairs 120` and `--review 120`.
+Retail and all 15 USA betas (September 14 to December 1, 1994,
+including December 1 Alt 1) reached the ice. In retail the setup
+screen showed Vancouver under computer control and New York under
+P1. After the scouting report and faceoff the game clock ran.
+
+The September 14, September 29, October 1, October 21 and November 7
+betas previously stopped writing `$74C0` to `$C00004` at fields 1963,
+2448, 2448, 2448 and 2453 respectively. This completed an external
+[DMA command](../../consoles/genesis/core/video/VDP.md#memory-dma)
+for 64 words from work RAM with no writable destination. All five
+now continue through the faceoff. All 50 sampled pictures per branch
+matched the earlier runs for the other 11 builds.
+
+P1 first changes direction at 4300. All 16 pairs matched through
+4200 and diverged at 4320. Skaters and scrolling changed with the
+input. Thirteen pairs differed at every sample through 6000. October 1,
+October 21 and November 29 differed at 14 of 15. Some branches reached
+fights or goals. The November 28 Right branch ended on a blank picture
+after visible play at 5880. All 32 branches had FM and DAC activity,
+varying PCM at 6000 and zero unmapped Z80 accesses.
+
+Continue the Right branch with `rink-left-9600.pad` and
+`rink-right-9600.pad` at the same interval. The November 28 build
+showed a faceoff again at 6120. The two tapes first differ at 7300.
+Eleven builds diverged on the ice at 7320, September 29, November 28,
+November 29 and retail at 7440, and November 21 at 7560. From that
+point every sampled pair differed through 9600. All 32 branches
+had changing pictures and varying PCM at 9600, active FM and DAC,
+and zero unmapped Z80 accesses. Full games, other controllers and
+sound quality still need checking.
+
 ## World Championship Soccer II
+
+### Controller replays for all 20 USA builds
+
+Generate the pairs with `--gameplay`. Append `-left-FIELDS.pad` and
+`-right-FIELDS.pad` to each stem using the field count in that column.
+Use interval 80 for both `--pairs` and `--review` when testing P1.
+Repeat with the P2 pair at interval 50. P2 comparisons continue the
+P1 Left run with P1 released. Dates refer to 1994.
+
+| Builds | P1 stem | Fields | P2 stem | Fields |
+| --- | --- | ---: | --- | ---: |
+| January, February 22 and 23 | `kick-early` | 4320 | `kick-early-p2` | 5400 |
+| February 28 through March 4, including March 3 Alt 1 | `kick-late` | 4720 | `kick-late-p2` | 5800 |
+| March 9 through March 30 including both Alt 1 builds, plus retail | `kick` | 4320 | `kick-p2` | 5400 |
+
+For the first three builds, use B at 1060 to enter team selection.
+After selecting Sweden and Saudi Arabia, use B on both pads to
+confirm formations. Skip the later Start presses used in the
+[exhibition recipe](#two-player-exhibition). With those added,
+the February 22 and 23 builds showed stationary players and neither
+direction comparison changed the picture.
+
+All 20 builds showed player movement and scrolling on the pitch.
+P1 first differs at 4190 and P2 at 4321. Add 400 for the delayed
+pair. All pictures before each input change matched. Both P1 samples
+and all 22 P2 samples after the change differed on every build.
+Check P2 at 4450 (4850 delayed) before the goal sequences. Retail
+showed a 1–0 score on Right at 5400. All 80 runs had FM and DAC
+activity and zero unmapped Z80 accesses.
+
+For a second P1 check after a goal or goal kick, replace `kick` in
+the P1 stem with `restart`. Use 8000 fields (8400 for `restart-late`)
+and interval 100. Both tapes continue the corresponding P2 Left
+branch. Tap B on both pads from 5610 every 90 fields for six fields
+through the last press at 7500. Vary P1 direction from 6451. Apply
+the same 400-field offset for the delayed pair. February 28 went
+blank after a goal replay at 5800, showed a 1–0 score at midfield
+at 5900 and resumed play before the new direction change.
+All 20 builds matched up to the last sample before P1 changed
+direction. The next 16 samples differed in every pair. Players
+moved differently near the penalty area and some branches scored.
+All 40 runs had FM and DAC activity and zero unmapped Z80 accesses.
+
+### Earlier checks
 
 Six USA betas from March 1994 produced single-color pictures at field
 1800. All six recovered by 1920 without further input. On the March 3
@@ -2349,6 +2537,85 @@ and PSG activity without DAC writes. All runs had zero unmapped
 Z80 transfers. Level completion and sound fidelity remain open.
 The default first-million reports for all 1,703 files and all four
 6000-field anchor pictures and sound counters were unchanged.
+
+## World Series Baseball batting
+
+The local library has 37 USA builds across four releases. Use
+export NTSC, a fresh cartridge state and the [gameplay recordings](README.md).
+For each stem run `-take` and `-swing`, then `-late-take` and
+`-late-swing`. Append `-FIELDS.pad` to each name. Take leaves P1
+released at the comparison point. Swing presses C for seven fields
+at a time. Both late tapes continue the complete earlier Swing tape.
+P2 stays released.
+
+| Builds | Count | Stem | Last opening Start | Fields / interval | Late fields / interval |
+| --- | ---: | --- | ---: | --- | --- |
+| Original, October 1993 through May 1994 and retail | 11 | `plate` | 1200 | 2700 / 60 | 5400 / 90 |
+| '95, December 1994 | 3 | `plate95-dec` | 700 | 4500 / 60 | 9000 / 120 |
+| '95, January 1 through 9, 1995 | 4 | `plate95-jan` | 1400 | 4500 / 60 | 9000 / 120 |
+| '95, January 10 through February 14 including the February 9 alternate, plus retail | 17 | `plate95` | 1200 | 4500 / 60 | 9000 / 120 |
+| '96 | 1 | `plate96` | 800 | 4500 / 60 | 9000 / 120 |
+| 98 | 1 | `plate98` | 1100 | 4500 / 60 | 9000 / 120 |
+
+### Original release
+
+Nine betas and retail had identical pictures on the [extra Start check](#another-start-press-on-the-505-matches).
+On `plate` all eleven builds first differed at 1380 after C at 1361.
+All 23 samples from 1380 through 2700 differed. In the October 1 beta C
+advanced the scoreboard before play. In the December 22 beta the
+batter appeared, hit the ball and the camera followed the play into
+the field. Retail showed the batter swinging against Chicago.
+
+Change C again at 2791. Nine builds first differed at 2880. December
+29 and January 3 were still following plays in the field. Their first
+differences came at 3510 and 3330 respectively as C advanced the
+scoreboard. Swing then returned to the diamond. All eleven pairs
+still differed at 5400.
+
+### Assigning the visiting team
+
+In '95, '96 and 98 the game can pitch and hit with neither team
+assigned to P1. Even C can change the pictures by dismissing a
+scoreboard. Check [Player Control in the '95 manual](https://segaretro.org/images/archive/7/70/20180520123536%21World_Series_Baseball_95_MD_US_Manual.pdf#page=5).
+Press Start for six fields every 100 fields from 300 through the
+last opening press above. Wait on Player Control. Press Left at
+1830–1839 and look for Player 1 under the visiting logo at 1920.
+Both tapes press Start at 2100 and C at 2401 to leave the pause menu.
+
+At 2640 both sides were at the plate. On all 26 builds the first
+change to C at 2671 produced a different picture at 2700. The
+released pad left the batter waiting while C started the pitch
+sequence. All 31 samples from 2700 through 4500 differed.
+
+For '95 and '96, continue pressing C together from 4591 through
+5682 to get past the scoreboard. Change only C at 5707. Across
+these 25 pairs seven first differed at 5760, seventeen at 5880 and
+one at 6000. In both retail games the batter waited on Take and
+swung again on Swing. The January 14 and 16 betas were still
+fielding a hit at 5760. In those two builds C advanced the next
+scoreboard and Swing returned to batting. In 98 make the change at
+4591 while the batter is still at the plate. At 4680 Swing showed
+the bat moving and Take did not. All 26 pairs differed at 9000.
+
+The January 3 beta ended Swing on a black picture. Append 240
+released fields to `plate95-jan-late-swing-9000.pad` and use
+`--series 120 9240`. The first 75 pictures matched the shorter run.
+At 9120 and 9240 the scoreboard showed Atlanta leading 3–0.
+
+### Sound and remaining checks
+
+Of 37 builds, 36 produced varying audio on both branches of both
+tests. In retail '95 the opening Take and Swing runs recorded zero
+and seven FM key-ons respectively. Both also wrote DAC samples.
+The December 8 beta ran the Z80 for over 51 million instructions
+on each late branch. Each recorded 60 YM data writes and 12 PSG
+writes but no key-ons, DAC writes or active mixed sound. Compare
+this build against hardware before deciding whether silence is
+expected. See the separate [save switch checks](#world-series-baseball-95-save-switch).
+
+These checks cover batting and some transitions between batters.
+Pitching, fielding controls, full games, audio fidelity and league
+progress after reloading still need separate tests.
 
 ## World Series Baseball '95 save switch
 
@@ -3490,8 +3757,36 @@ At 1800 all four images had initialized 8 KiB on the odd lane
 from `$200001` through `$203FFF`. Each export differed from a fresh
 board. Import into that board, reset and re-export matched byte
 for byte, including after 2400 more fields with both pads released.
-Restoring progress through Continue, battle controls and sound
-fidelity remain unverified.
+Restoring progress through Continue and sound fidelity remain unverified.
+
+### Battles on Mota
+
+Run the same four images on export NTSC with P2 released and the
+[gameplay recordings](README.md#generate-the-regression-tapes). The
+recordings extend `mota-right-6600`. All four pairs at each length
+completed with FM and DAC activity and no unmapped Z80 transfers.
+
+| Recordings | Interval | First P1 difference | First picture difference |
+| --- | ---: | ---: | ---: |
+| `mota-field-left-10500`, `mota-field-right-10500` | 75 | 7500 | 7575 |
+| `mota-fight-12000`, `mota-wait-12000` | 150 | 8700 | 8850 |
+| `mota-after-left-16200`, `mota-after-right-16200` | 150 | 14900 | 15000 |
+
+For the first pair use a build with [startup blanking](#blank-pictures-before-mode-selection).
+Left entered combat on the original release and both Rev A images.
+The July 28 beta instead reached the item menu.
+
+The next pair walks back and forth until the encounter. Both
+recordings showed the same enemies through 8700. Only Fight taps C
+starting at 8700. Wait remained at the battle prompt through 12000.
+The beta faced three mosquitoes, Steam Rev A faced a mosquito and a
+fire ant, and the other two builds faced three fire ants.
+
+Both 16200 recordings continue Fight. On the beta, enemies were
+gone at 12000 and the map was back at 12450. The other three were
+already back on the map with a menu at 12000. After dismissing the
+menus, steering from 14900 placed the party on opposite sides of
+the trees in all four builds. Other battles and later areas remain open.
 
 ### Virtual Console Rev A
 
@@ -3685,6 +3980,163 @@ would miss 35 pairs. In the 4200-field group only the final checkpoint
 followed the change. A different picture can be a menu selection or
 a pause. Matching pictures can also mean the game needed another input.
 
+### Pause and retry checks
+
+The [reviewer](README.md#review-a-batch) exported a final picture for
+each of the 716 matching pairs. Inspection suggested trying another
+Start press on 124 distinct images, including 46 from the 3600-field
+group and 72 from the 4200-field group on export NTSC. Six used
+Japanese NTSC, two from the first group and four from the second.
+These were candidates selected by eye. Revolution X, for example,
+was showing opening text.
+
+Use the [gameplay tapes](README.md#generate-the-regression-tapes)
+with the intervals in the pause and retry table. With `resume`, 112
+pairs differed at least once after field 2191. Of those, 96 differed
+at all eight later checkpoints. All 248 runs reached 3600, recorded
+some variation in mixed stereo and reported zero unmapped Z80 accesses.
+The following follow-ups cover all 12 pairs that still matched.
+Each row lists the first test here that produced a difference.
+
+| Pair | Images | What changed |
+| --- | ---: | --- |
+| `resume-early` | 6 | Wings of Wor, Task Force Harrier EX and Insector X responded before the original comparison could catch them. Both Kid Chameleon builds moved in the woods. John Madden Football '92 first differed at 1890. |
+| `flipper` | 3 | Crue Ball raised opposite flippers. Dino Land showed different scores and ball paths. At 1800 Hard Drivin' showed an off-road countdown on Left while Right stayed on the pavement. |
+| `retry` | 1 | Revolution X reached the helicopter scene. The P1 crosshair moved to opposite edges. Both scores were still zero at 4500. |
+| `assign` | 2 | The January 18 and 22 NBA Action '95 betas responded on court after [team selection](#nba-action-95-controller-assignment). |
+
+In the original 1,503-image comparison, **909** now have a difference
+on either the baseline or these pause follow-ups, **592** still match
+on the baseline outside this selection and **2** had incomplete
+captures. This tally excludes other follow-ups below. It measures
+picture differences only. For example, Wrestle War differed on
+`resume` at its continue prompt. With `flipper` the wrestlers were
+still fighting on one side while the other offered a continue.
+
+For **Kid Chameleon** (USA, Europe and the December 19 beta), both
+`resume` inputs stopped varying the audio at 1441. The Blue Lake Woods
+card stopped changing by 1620. Moving early delayed the card on Right
+and kept Left in play through 3600. With `retry`, Start at 1800 cleared
+the card. Both builds were back in play by 1890. The runs matched
+through 2070 and differed at all 27 checkpoints from 2160 to 4500.
+Right passed the bridge, while Left stayed near the opening trees.
+Both branches still had varying stereo at 4500.
+
+For a second control check, `resume-late` continues the same Right
+recording before changing direction at 5041. Of 12 pairs, 11 differed
+at all 12 checkpoints from 5220 through 7200. Ranger X had reached a
+countdown followed by credits and matched throughout. Inspect the
+late pictures before drawing conclusions.
+
+* Both Jordan vs Bird images showed the red player on opposite sides
+  again, with the clock running. NHLPA Hockey '93 and Rev A diverged
+  in play. Rev A showed a goal on Right at 6660. Road Rash 3 steered
+  toward different trees. Columns and its Sega Channel build stacked
+  jewels in different columns. Shadow Dancer (World) scrolled toward
+  the building on Right.
+* X-Men 2 reached character selection on the common path. The late
+  change moved the selection. Use `resume` for movement in the snow
+  on retail and all 15 November 23 through December 16 betas.
+* With `--japan`, Two Crude Dudes moved to different heights on the
+  stairs before returning to the opening. The Sonic Eraser translation
+  built different stacks and returned to the title, with the last
+  varying audio at 6423 and 6363. The other 22 runs still varied at
+  7200. Check the sound by ear before rating it.
+
+### NBA Action '95 controller assignment
+
+Use export NTSC, the named tape pair at 3600 and interval 90. Left
+on the Controllers screen assigns P1 to the left team **on both
+branches**. Without assignment, players can score while opposite
+direction inputs produce the same pictures. A mistimed Left can
+select a season instead. Check the screen before moving the pulse.
+
+| Tape stem | Left fields | Extra Start after 1200 | Builds |
+| --- | --- | --- | --- |
+| `assign-early` | 550–557 | None | December 30, January 3, 8 and 12 |
+| `assign` | 640–647 | None | January 18 and 22 |
+| `assign-mid` | 550–557 and 730–737 | 1460–1465 | December 22, January 15 and 21 |
+| `assign-late` | 905–914 | 1460–1465 | December 24, 29 and 31, January 24, both January 27 and both January 28 images, January 30, February 1 and retail |
+
+All 20 builds matched through 2160. P1 first differed at 2191. The
+players or camera then differed on court at every sample from 2250
+through 3600. On January 18, different players drew a shot clock
+violation at 3060. The January 22 Right branch showed a two-point
+scoring message at 3600. The extra Start matters on the January 15
+build. Without it, the pause menu was still up at 2160. All 40 runs
+had varying stereo at 3600. This checks the opening quarter only.
+Season play, saves and the earlier development builds' empty reads
+remain separate checks.
+
+### Coverage across follow-ups
+
+The [coverage report](README.md#join-pair-logs-to-reviews) joined
+the original 22 batches to their reviews and repeated the operation
+on 190 local follow-up batches through the [Taz checks](#taz-frog-dude-and-the-flintstones).
+The original counts reproduced exactly. The 632 follow-up pairs
+included 627 complete captures and five invalid ones. They covered
+261 paths and 260 distinct payloads, including games outside the
+initial 1503. Multiple routes for one game count once per payload.
+
+Of the 716 payloads whose original pictures all matched, **211**
+showed at least one difference on these later recordings, including
+the 124 pause checks. That brings the count with any difference to
+996. The other 505 matches and two incomplete baseline pairs stay
+separate. This comparison uses only these batches. It excludes
+standalone retests, including the two [later fixes](#stops-during-longer-runs).
+Menu responses and continue prompts are among the differences.
+
+### Another Start press on the 505 matches
+
+On the build before the [vertical scroll change](#outrun-and-top-gear-2),
+repeat `resume-left-3600` and `resume-right-3600` at interval 120,
+preserving the original region. The extra Start is at 1200 and the
+first pad difference at 2191. Compare all 12 pictures from 2280
+through 3600. Some games were also tested separately on other routes.
+
+| Region | Pairs | Any difference | All matched | Incomplete |
+| --- | ---: | ---: | ---: | ---: |
+| Export NTSC | 491 | 188 | 302 | 1 |
+| Japanese NTSC | 8 | 3 | 5 | 0 |
+| PAL | 6 | 6 | 0 | 0 |
+| Total | 505 | 197 | 307 | 1 |
+
+Of the 197, 127 differed at every sample after the input split and
+27 matched at the final sample. This brings the original 1503 to
+1193 with a difference somewhere in the combined comparisons.
+That includes menu changes and games with video defects. Of the
+remaining 310, 307 matched again, one had an incomplete follow-up
+and two had incomplete original captures.
+
+Two later checks account for 16 of the 307 matching paths. The
+[batting tests](#world-series-baseball-batting) covered nine original
+betas, the original release and '96. The [street](#power-rangers-the-movie)
+and [flight](#the-lawnmower-man) tests covered four more Movie builds
+and The Lawnmower Man. The July 13 Movie beta had already differed.
+Counting each original path once gives 1209 with some difference,
+291 still matching and the same three incomplete comparisons.
+These are replay coverage counts. They do not measure playability.
+
+In [Legend of Wukong](#super-fighter-cartridge-replays) the probe
+rejected the raster at field 480, row 206 of 224, before the input
+split. A single-frame check repeated status 8. Interval 90 skipped
+that checkpoint and both branches reached 3600 with the same village
+conversation. The first varying audio field was 488. See the
+[capture retest](#width-changes-during-blanking) below.
+
+Of the 504 complete pairs, 16 were silent on both branches. Nine
+images recorded dropped Z80 RAM writes. Both branches of each of
+the nine still produced varying output. Check the individual
+effects before treating these writes as lost sound.
+
+| Images | Dropped transfers per branch |
+| --- | ---: |
+| Aquatic Games | 1 |
+| Last Action Hero, The Smurfs Travel the World, Valis | 2 |
+| European Club Soccer, World Trophy Soccer | 4 |
+| Joe & Mac | 23 |
+| Gain Ground retail and July 27 beta | 64 |
+
 ### Sound and display checks
 
 All 3,006 branch reports recorded zero unmapped Z80 accesses. Both
@@ -3782,12 +4234,173 @@ buffer and the final save had matching CRCs within each pair.
 | World Pro Baseball 94 | 0 / 4271 | 0 / 4271 |
 
 Five images skipped some initialization on reload. Both Starflight
-revisions and World Pro Baseball repeated their writes. All eight
-still need a changed record saved and restored through the game UI.
+revisions and World Pro Baseball repeated their writes. The tennis
+test below checks a changed record in the game. The other seven
+still need the equivalent check.
 
 All 1,703 default million-instruction reports matched `9aed446c`
 with the same eight early stops. The four 6000-field anchor replays
 also matched their previous pictures and probe logs.
+
+## The Ooze and Sonic
+
+We tested **42 images** with two independent direction changes during
+play. The three-game lock-on bundle also ran with each alternate selection,
+giving 44 cases. Each case used two pairs of [generated controller
+tapes](README.md#generate-the-regression-tapes) on export NTSC with P2
+released. Run `--pairs` and `--review` at the same interval. The second
+pair starts from power-on and repeats one branch of the first pair exactly
+before testing steering again. Only P1 direction differs within a pair.
+
+All 176 runs reached their final field with varying stereo output, FM,
+DAC and PSG activity and zero unmapped Z80 accesses. Mixed samples still
+varied in the final field on 173 runs. The other three ended on the lives
+screen in The Ooze, with the last variation at 6262 or 6265 of 6300.
+These observations cover opening play. Sound fidelity, later levels and
+loading saved progress still need separate checks.
+
+### The Ooze
+
+The original movements could switch Start to Options. Wait for each
+confirmation through Toxic Dump, Part I and the DNA screen. The June 15,
+19, 22 and 26 betas need one more Start press at 3860. Use `dump-beta`
+and `dump-beta-late` for those four, and `dump` and `dump-late` for both
+June 29 betas and retail. Sample every 90 fields.
+
+* From field 4591, Left stayed by the rocks and Right scrolled away
+  from the pipe. On Right, the first four builds reached a structure
+  beside the water. The other three showed two lives left.
+* Continue Left through 6300 and move Down. Changing direction at 6661
+  changed how the ooze spread around the rocks beside the water.
+  The camera stayed in the same area on this second test.
+
+All seven differed at all 19 checkpoints from 4680 through 6300 and
+all 26 from 6750 through 9000.
+
+### Sonic platformers and Blue Sphere
+
+Use `--jenesis` for the four Sonic Classic Collection images. Count
+the Virtual Console three-game bundle once in the image total. Its
+default, `--base` and `--slot2` runs matched the separate Sonic 3
+combination, standalone Sonic & Knuckles and Sonic 2 combination
+respectively, byte for byte across all 12 sampled picture streams.
+
+| Pair and continuation | Cases | Images or selections |
+| --- | ---: | --- |
+| `resume`, `resume-late` | 12 | Sonic & Knuckles standalone (May 25, six June builds, retail and Collection), the separate Sonic 3 combination, the default bundle and its base selection |
+| Same | 13 | Sonic 1 retail and Collection, Sonic 2 retail, Rev A, Rev B, the Rev A Virtual Console and Collection copies, September 18, 21, 22, both 24 builds and the undated September beta |
+| `retry`, `retry-late` | 7 | Sonic 2 June, July, August 21 and September 14 betas, both Knuckles in Sonic 2 builds and the bundle's Sonic 2 selection |
+| Same | 4 | Sonic 3 retail, Sega Channel and Collection, plus Sonic 3 Complete |
+| `sphere`, `sphere-late` | 1 | Sonic & Knuckles with Sonic 1 attached |
+
+For the **25 resume cases**, sample every 120 fields. All differed
+at 12 of 12 checkpoints from 2280 through 3600 and 18 of 18 from
+5160 through 7200. The May 25 build reached Angel Island after the
+plane sequence. The June builds ran through Mushroom Hill. On Sonic 1
+the later turn changed the route around the water in Green Hill.
+
+For the **11 retry cases**, the extra Start at 1800 matters. In the
+May 24 Knuckles beta the earlier tape even changed position and score
+while the timer stayed at 0:04. With `retry` the timer advanced normally.
+Sample every 90 fields. The three Sonic 3 releases first differed at
+2700 after the introduction, the other eight at 2160. All remained
+different through 4500 and again at all 30 checkpoints from 5490
+through 8100. In Knuckles in Sonic 2, Right reached Game Over and
+returned to the title while Left stayed in Emerald Hill. In Sonic 3,
+Right progressed beyond the waterfall on Angel Island.
+
+For **Blue Sphere**, sample every 45 fields. Both branches entered
+the stage. The turns changed the paths through the spheres. Left
+returned to the code screen while Right was still playing at 4500.
+Repeating Right and then changing direction at 4591 changed when
+the run ended. Pictures differed at all 47 checkpoints from 2430
+through 4500 and all 38 from 4635 through 6300, including the code
+screen after both runs ended.
+
+### Spinball and the compilations
+
+Use the same export NTSC setup with [generated pairs](README.md#generate-the-regression-tapes)
+every 90 fields. Each continuation replays the original Right branch
+before changing direction again.
+
+| Images | Pair and continuation | Evidence |
+| --- | --- | --- |
+| Sonic Spinball, September 22 Sega Channel, October beta and retail | `retry`, `retry-late` | In all three, Left stayed by the water while Right entered the tables and hit a worm. On the next life Left showed 462,500 and Right 487,500 at 8100. |
+| Sonic Classic Heroes | `retry`, `retry-late` | The team moved through Green Hill. Left restarted the act while Right kept going. |
+| Sonic All-Stars and Sonic Compilation Rev A | `resume`, `resume-late` | Both ran Sonic 1. The second turn sent Left back toward the flowers while Right reached a loop. |
+
+In Spinball the picture stayed common through 5940 after the second
+change at 5401, then differed at all 24 checkpoints from 6030 through
+8100. All three had FM and DAC activity with PSG writes but no active
+PSG samples. Classic Heroes differed from 5490 through 8100. The other
+two differed from 5130 through 7200. All 24 runs reached their target
+without dropped sound RAM writes or unmapped Z80 accesses. Check the
+other compilation selections separately.
+
+## ATP Tour Championship Tennis
+
+Use export NTSC and the [gameplay recordings](README.md#generate-the-regression-tapes).
+Retail and the July 19, July 23, August 2, August 5, August 8 and
+September 8 betas initialize four backup slots on a blank cartridge
+and wait for C. The first four betas describe the slots as broken
+and the last two and retail describe them as empty. Powering up with
+the initialized 8192 bytes at field 301 skips this prompt on all seven.
+The May 9 prototype goes straight to the introduction. The probe finds
+no persistent device on that build.
+
+### Exhibition singles
+
+Use `--pairs 100` and `--review 100` on each pair. Append
+`-left-FIELDS.pad` and `-right-FIELDS.pad` to the stems below.
+The May prototype has an extra Practice entry. The first two
+pairs use one player against the CPU on May 9, September 8 and
+retail. July 19 through August 8 default to two human players.
+P2 stays idle on the first two pairs.
+
+| Builds | P1 at 6600 | P1 at 12600 | P2 at 14400 |
+| --- | --- | --- | --- |
+| May 9 | `serve-early` | `rally-early` | `return-early` |
+| July 19 through August 8 | `serve` | `rally` | `return` |
+| September 8 and retail | `serve` | `rally` | `return-retail` |
+
+The first pair changes P1 at 4180. All eight builds matched through
+4100 and differed at all 25 samples from 4200 through 6600. The player
+at the near baseline moved to opposite sides of the court. The second
+pair continues the Right recording with a new direction change at 6851.
+All eight diverged at 6900. May 9 showed the scoreboard at 9700
+and play resumed on the opposite end. September 8 and retail differed
+at all 58 subsequent samples. On the five two-player builds the
+branches differed from 6900 through 10500, then met at the same
+stationary picture with P2 waiting to serve.
+
+The third pair selects two players on every build. It continues
+`rally-right` unchanged through 12600 on the five waiting builds.
+P1 is identical across each pair. P2 moves at 12701 and presses C
+from 12900. The near player moved to opposite sides, served and
+advanced the score. All eight pairs matched through 12700 and
+differed at every sample from 12800 through 14400. All 48
+exhibition runs had FM, DAC and PSG activity and zero unmapped
+Z80 accesses. Every P2 run had varying PCM after 14000.
+
+### Saved player
+
+Use two independent [cold boot runs](README.md#reload-a-cartridge-save-on-a-fresh-board)
+on each of the seven builds with persistent storage.
+
+~~~sh
+build/genesis/omega-program --series 100 12000 game.zip build/empty.ppm 288000000 --reload 5401 --tape build/genesis/routes/tour-empty-12000.pad
+build/genesis/omega-program --series 100 12000 game.zip build/saved.ppm 288000000 --reload 5401 --tape build/genesis/routes/tour-save-12000.pad
+~~~
+
+Both tapes create DEEDEE and allocate ten points to Serve Control.
+Only the save tape presses C at 5030 and 5180 to confirm slot 1.
+Both runs restore 8192 bytes and use identical input after power-on.
+At 7000 the empty run shows four empty slots. The saved run lists
+DEEDEE at rank 33 in slot 1. At 7600 it shows Serve Control 10.
+Confirming the player leads to the tournament draw and a scored match.
+All seven controls remained at the load screen. This verifies a player
+record through the game's own menus. Later tournament saves, complete
+sets, the four-player adapter and sound fidelity remain open.
 
 ## NBA Live 95 through 98
 
@@ -3879,6 +4492,88 @@ showed FM activity.
 
 These checks leave stage completion, later maps and sound quality open.
 
+## Interrupted sound driver uploads
+
+Where in the World Is Carmen Sandiego can run the Z80 and accept
+thousands of YM data writes without producing any sound. The startup
+timing matters in both releases. Use export NTSC, revision zero,
+`--series 120 1200` and a 288,000,000 instruction limit. Leave P2
+released. On P1 press Start for six fields every 90 fields from the
+indicated first press through the last press at or before field 1020.
+The 300 run uses the first 1200 fields of `control-1800.pad`.
+
+| Image | First Start | Dropped RAM writes | First address | Bank reads | FM key-ons | DAC writes |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| Brazil | 300 | 651 | `$A001B3` | 0 | 0 | 0 |
+| Brazil | 130 | 0 | — | 13121 | 407 | 13118 |
+| USA, Europe | 300 | 0 | — | 13121 | 407 | 13118 |
+| USA, Europe | 130 | 645 | `$A001B9` | 0 | 0 | 0 |
+
+In a local trace of the first run the MC68000 began the 1086-byte
+driver copy at field phase 695832 master ticks. During vertical blank
+the guest wrote zero to `$A11100` before resuming the copy. The next
+write at phase 772559 targeted `$A001B3`. The remaining transfers
+through `$A0043D` lacked a grant. The Z80 later executed zero-filled
+RAM. With the earlier input, the copy started at phase 432560 and
+finished without losing the bus. Both runs had zero unmapped Z80
+transfers. The [probe](README.md) now counts the main CPU's dropped
+RAM writes separately.
+
+These are replay results on the current [bus timing model](../../consoles/genesis/PROVENANCE.md#sound-bus).
+Whether the same interrupt overlaps the upload on hardware is open.
+The four 6000-field anchors retained their pictures and sound reports.
+
+### Witness interviews and flights
+
+Generate the [investigation tapes](README.md#generate-the-regression-tapes)
+and compare at 90-field intervals on export NTSC, revision zero.
+Use `case-early` and `flight-early` for Brazil, `case` and `flight`
+for USA, Europe. These start at 130 and 300 respectively, using the
+two successful upload timings above. Enter a new detective, start
+the assignment and open the investigation menu. At 3501 Up selected
+the exit. Down led to a flight attendant in Buenos Aires and an
+archivist in Moscow. Both Down runs advanced the clock from 9 to
+11 a.m. and produced 884 fields with varying stereo output, compared
+with 826 on Up. All 22 pictures from 3510 through 5400 differed.
+
+Repeating Down and then changing the flight selection at 6211 gave
+different destinations and local times by 7200.
+
+| Starting city | Left | Right |
+| --- | --- | --- |
+| Buenos Aires | New York, 3 p.m. | Budapest, 4 p.m. |
+| Moscow | New York, 4 p.m. | New Delhi, 2 p.m. |
+
+Both pairs differed at all 31 checkpoints from 6300 through 9000.
+The four flight runs each had 1070 fields with varying stereo output
+and 38,581 DAC writes. None of the eight runs dropped sound RAM writes
+or reported unmapped Z80 transfers. Warrant issuance, catching the
+suspect, returning detectives and sound fidelity remain open.
+
+## Where in Time Is Carmen Sandiego
+
+Use the [time tapes](README.md#generate-the-regression-tapes) with
+90-field checkpoints, export NTSC and P2 released. Take the elevator
+to Personnel on floor two, sign up as a new detective and follow the
+alert to Mexico. The two tests change only the direction at one point
+in the case, keeping subsequent button presses identical.
+
+* At field 10111 Left selected Travel. The detective went to France
+  and learned about the suspect's hair from a witness. Right opened
+  Data and changed a suspect detail while staying in Mexico. All
+  48 checkpoints from 10170 to 14400 differed.
+* Repeat Left through 14400. Reopen Search and change direction at
+  14941. Up moved to Travel and the detective visited a different
+  period in France. Down selected Informant and led to clues from
+  a barber and a soldier. All 34 checkpoints from 15030 through
+  18000 differed. Moving the pointer before reopening Search in
+  an earlier trial changed only its position.
+
+All four runs reached the target with varying stereo output through
+the last field, active DAC and PSG samples, no dropped sound RAM
+writes and no unmapped Z80 transfers. Completing the case and
+resuming a career remain unchecked.
+
 ## Mixed output during replays
 
 The [paired probe](README.md#capture-paired-recordings-in-a-batch)
@@ -3894,6 +4589,37 @@ Z80 transfers. The same 4200 pair on PAL instead of export NTSC
 gave Golden Axe III 3683 varying fields from 289 through 4200 and
 Sensible Soccer 3590 from 589 through 4200 on each branch. See the
 [menu checks](#delayed-audio) for games waiting for other inputs.
+
+### Sound bus checks on silent runs
+
+Repeating those 33 pairs and ten audible comparisons with the
+[sound RAM counter](README.md#capture-paired-recordings-in-a-batch)
+preserved all 86 picture streams byte for byte. Only the
+[Brazilian Carmen Sandiego release](#interrupted-sound-driver-uploads)
+lost writes, 651 per branch starting at `$A001B3`. None of the 43
+pairs reported an unmapped Z80 transfer.
+
+The silent pairs fell into three groups. Each image gave the same
+classification on both branches. Read these as final counters since
+sound reset. A zero CPU count alone cannot rule out earlier execution.
+
+| Images | Final report | Examples |
+| ---: | --- | --- |
+| 13 | Zero Z80 instructions, YM data writes and PSG writes | Frog Dude, both Dominus images, Ocean Flintstones |
+| 5 | Z80 instructions but zero YM data and PSG writes | Batman & Robin April 6, Congo, Elite demo, Fantastic Dizzy beta, WWF WrestleMania beta |
+| 15 | YM data or PSG writes with no variation in mixed output | March 9 Taz, R.B.I. 4, Golden Axe III on NTSC |
+
+Only two silent pairs reported manual key activation or DAC data.
+Golden Axe III wrote the DAC 782,775 times on each NTSC branch.
+Sensible Soccer had six manual key activations on each. Both
+reported zero active source samples on NTSC and varied on PAL.
+
+In [R.B.I. 4](#rbi-baseball), `move` gave 746,885 YM data writes
+per branch with no manual key activation or DAC data. At interval
+150, `rbi4` cleared pitcher selection and gave 2775 varying fields
+from 1426 through 4200 on both branches. The `rbi4-pitch` pair
+also started varying at 1426 and gave 9429 / 8853 varying fields
+through the 11700-field run. Both pairs had FM and DAC output.
 
 ### Gameplay and menu transitions
 
@@ -3953,8 +4679,1064 @@ prototype showed the Quarry 1 password. Together with the seven
 earlier images above, Demolition Man beta on revision zero and
 Busytown Alt 1, these account for 15 of the 19 silent 3600 pairs.
 The other four were Phantasy Star II Virtual Console, Sonic Jam 6,
-R.B.I. Baseball 4 and Where in the World Is Carmen Sandiego (Brazil).
+R.B.I. Baseball 4 and [Where in the World Is Carmen Sandiego (Brazil)](#interrupted-sound-driver-uploads).
 Check intended sound separately from the controller results.
+
+### Taz, Frog Dude and The Flintstones
+
+Use the [paired recordings](README.md#capture-paired-recordings-in-a-batch)
+on export NTSC at interval 90 except for Quarry 1 at 30. Each second
+pair preserves one complete first run, then changes P1 direction again.
+The two picture columns give the first unequal field sampled in each
+pair. The last column counts fields with varying mixed output in the
+second pair, Left / Right. All dates for Escape from Mars are in 1994.
+
+| Image | First pair → second pair | First picture | Second picture | Varying fields |
+| --- | --- | ---: | ---: | ---: |
+| Escape from Mars, March 9 | resume → resume-late | 2250 | 5130 | 0 / 0 |
+| April 18 | resume-late → escape | 5130 | 7830 | 9498 / 9499 |
+| May 9 | resume → resume-late | 2250 | 5130 | 6161 / 6172 |
+| May 18 | resume → resume-late | 2250 | 5130 | 6565 / 6565 |
+| May 23 | resume → resume-late | 2250 | 5130 | 6222 / 6235 |
+| June 2 | resume → resume-late | 2250 | 5490 | 5358 / 5359 |
+| June 7 | resume → resume-late | 2250 | 5490 | 5404 / 5404 |
+| June 10 | resume → resume-late | 2250 | 5490 | 5401 / 5401 |
+| June 14 | resume → resume-late | 2250 | 5130 | 6530 / 6529 |
+| June 18 | resume → resume-late | 2250 | 5130 | 6525 / 6524 |
+| June 20 | retry → retry-late | 2160 | 5490 | 6936 / 6944 |
+| Taz in Escape from Mars, USA | resume → resume-late | 2520 | 5130 | 6349 / 6347 |
+| Taz-Mania Beta 1 | retry → retry-west | 2160 | 5490 | 6396 / 6523 |
+| Taz-Mania Beta 2 | retry → retry-west | 2160 | 5490 | 6385 / 6511 |
+| Taz-Mania World | retry → retry-west | 2160 | 5490 | 6385 / 6511 |
+| Frog Dude | resume → resume-late | 2250 | 5130 | 0 / 0 |
+| The Flintstones, Taito November 5 beta | resume → resume-late | 2250 | 5130 | 6484 / 6484 |
+| The Flintstones, Taito USA | resume → resume-late | 2250 | 5130 | 6497 / 6497 |
+| The Flintstones, Ocean prototype | quarry → quarry-late | 1680 | 2820 | 0 / 0 |
+
+Start at 1200 returned the March build to a grid of platforms.
+Taz moved and spun on the grid. Neither branch produced a manual
+key activation or DAC write through 7200 despite 4830 YM data and
+432 PSG writes each. The April build was still showing the abduction
+at 3600. By 5130 both paths were in the barred enclosure. Repeating
+the direction test at 7741 moved Taz to opposite sides by 10800.
+
+May 18 opened in a rocky landscape. Right descended from the ledge
+while Left stayed near the starting point. May 9, May 23, June 14,
+June 18 and USA retail scrolled along the barred enclosure. June 20
+paused at 1200 and needed the additional Start at 1800.
+
+**Visibility remains unresolved on June 2, 7 and 10.** Taz passed
+behind striped tiles after the zoo sign. Left returned to the green
+enemy by 7200 while Right stayed obscured. With `escape` continuing
+Right, the next split at 7741 produced no visible difference until
+9810. Taz briefly reappeared on Left at 10170. Check the same path
+on a reference system before attributing the occlusion to the VDP.
+
+In all three Taz-Mania builds, `retry-right` reached a continue
+screen. Continuing Left instead kept the first area available.
+Steering right at 5401 reached the waterfall again while Left
+stayed on the starting side. The Taito games scrolled back to the
+sign on Left and up to the wall on Right. Frog Dude returned to the
+trees on Left and reached the pink passage on Right.
+
+In the Ocean prototype, A launched Fred from the lower path.
+Right crossed the gap on the second test and reached the slope
+below the cliff before losing a life. Left returned to the dinosaur.
+Both this prototype and Frog Dude ended with zero Z80 instructions
+and zero YM data and PSG writes. Their intended audio is unknown.
+These checks establish local control responses. Later levels, sound
+fidelity and complete playability remain open.
+
+### Davis Cup and Dominus
+
+Use the same `resume` and `resume-late` pairs at interval 90.
+In both the June 1993 Davis Cup Tennis beta and retail, the near
+player moved across the baseline on clay. Pictures diverged at
+2250 and again at 5130. The second pair produced 1872 / 1883
+varying fields in the beta and 1935 / 1938 in retail. Verify a
+return and point scoring separately.
+
+On `resume`, both Davis Cup World Tour Tennis 2 and the July 28
+Davis Cup II prototype stayed on the venue map. The two Dominus
+images changed the chosen character on the council screen.
+All four pairs remained silent through 3600. Match and campaign
+entry remain open.
+
+## OutRun and Top Gear 2
+
+Both USA/Europe OutRun images, including the Sega Smash Pack version,
+put sections of road in the sky. Use `resume` on export NTSC at
+interval 120. At field 2160, the end of line 48 had plane B scroll
+335, selecting row 383. The previous value 336 selected row 384.
+The game decremented the offset again on successive lines. Reading
+the [latched value](../../consoles/genesis/core/video/PLANES.md#vertical-scroll-during-raster-execution)
+restored the blue sky above the palms. The car and HUD kept moving.
+
+Use the following Left and Right pairs on both versions. Within each
+row the recordings change direction with the same action buttons.
+The counts and first differences agreed across the two versions.
+
+| Pair | Fields | Interval | First input / picture difference | Unequal pictures | Varying sound fields, Left / Right |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| resume | 3600 | 120 | 2191 / 2520 | 2 | 2769 / 2769 |
+| resume-late | 7200 | 120 | 5041 / 5160 | 17 | 6289 / 6290 |
+| virtua | 4500 | 90 | 2291 / 2340 | 25 | 3650 / 3660 |
+
+At 2640 the cars hit palms on opposite sides. Continuing the same
+Right input through 3600 and steering again at 5041 put one car
+on the shoulder while the other was on the road at 5160. Both runs
+eventually timed out. With B held from 1700 on `virtua`, steering
+changed the road position and crash sequence through 4500. Check
+the next stage and sound fidelity separately.
+
+Top Gear 2 (USA) exercises a different boundary in 32-column mode.
+The same `resume` check showed a black band above the horizon. An
+intermediate implementation that sampled accepted CPU writes before
+their FIFO slots produced streaks. At 2760 the sky is now continuous
+behind the tachometer and course map. This is a demonstration with
+Press Start visible. Skitchin' reached nickname entry and Turbo
+OutRun paused at the start. The before and after processor and sound
+reports for all three games matched. These pictures do not establish
+race controls in those three games.
+
+Across all 1703 files the default million-instruction reports matched
+the [partial-output retest](#partial-cartridge-outputs). All four
+6000-field anchor pictures and sound reports matched as well.
+
+## Power Rangers The Movie
+
+Use [the gameplay tapes](README.md) on export NTSC at interval 90.
+On the July 17, 22 and 24, 1995 betas and USA retail, the black
+picture at 3600 on `resume` is the fade after the opening crawl.
+On retail `resume-late` the title appears before a two-player demo.
+The July 13 beta instead has a stage selector. On `retry` the
+directions can change the highlighted character without starting
+a fight.
+
+On all five builds `alley` presses Start at 1200 and every 180
+fields from 1800 through 2880 after the usual introduction. Leave
+P2 released. Both sides entered stage one. P1 first changes direction
+at 3511. All 21 pictures from 3600 through 5400 differed. Left kept
+the red player near the first storefront. Right scrolled down the
+street to the purple enemies.
+
+Continue Right with `alley-late`. After moving back toward the
+enemies, vary horizontal direction at 6391 while keeping the same
+vertical movement and A and C presses. In retail at 8370 an enemy
+was down on Left and the player was airborne on Right. At 9000 the
+player stood to the enemy's left on one branch and was being hit
+against the right edge on the other.
+
+| Build | First late picture difference | Varying audio fields through 5400 / 9000 on each branch |
+| --- | ---: | ---: |
+| July 13 | 6570 | 3864 / 7459 |
+| July 17 | 6480 | 4018 / 7615 |
+| July 22, July 24 and retail | 6480 | 4018 / 7608 |
+
+All five still differed at 9000 with FM, DAC and PSG activity.
+Check the stage exit, later fights, two-player control and sound
+quality separately.
+
+## The Lawnmower Man
+
+On export NTSC the USA/Europe release paused at 1200 on `resume`.
+The earlier recording showed vertical stripes across the Industrial
+Zone. With [latched vertical scroll](../../consoles/genesis/core/video/PLANES.md#vertical-scroll-during-raster-execution)
+the same scene shows a gray sky, dark obstacles and a white floor.
+The 3600-field processor and audio counters matched the earlier run.
+
+Omit the extra Start. Use interval 15 for `industrial-long-2250`
+and `industrial-short-2250`. Both hold Down at 1051–1625, turn
+right for 110 fields at 1081 and left at 1246. Long holds Left for
+93 fields. Short releases it after 76. The first input difference
+at 1322 changed the picture at 1335. At 2250 Long showed the zone
+entry again and Short was still flying.
+
+At interval 30, both `industrial-late` tapes continue Short. At
+2251 steer Left or Right for 58 fields. The first different picture
+was at 2280. At 2550 Left had returned to the zone entry and Right
+was approaching another opening. Both eventually restarted.
+FM and DAC were active on all four runs. Clearing the zone and
+checking the side-scrolling stages remain open.
+
+## Blank pictures before mode selection
+
+On the original US Phantasy Star II, run `--frame 75` from power-on
+on export NTSC with no input. All 224 rows were sampled, but the
+probe used to stop at row zero with code 8. Both M4 and M5 are
+clear while the display is off. The [background renderer](../../consoles/genesis/core/video/PLANES.md)
+now produces a black 256×224 picture at 1,180,641 retired instructions.
+It still rejects active output outside Mode 5.
+
+The same stop interrupted a pair of 10500-field controller recordings
+at their first 75-field checkpoint. With the change both runs completed
+all 140 pictures per branch. All 70 pictures per branch sampled at
+interval 150 on the previous build matched the even-numbered pictures
+on the new one. The shared prefix changed from 7350 to 7425 fields.
+Final CPU and sound counters agreed, as did the pictures and reports
+from the four 6000-field regression runs.
+
+## Width changes during blanking
+
+On Legend of Wukong (World), the larger image, use export NTSC
+and the `resume` pair with a 120-field interval. At 480 the field
+opened at 320 pixels. Row 206 was a valid 256-pixel blank scanline.
+The [probe](README.md) now writes that row's backdrop across the
+picture. No change to the board or clock was needed.
+
+The 320×224 black picture from `--frame 480` matched picture four
+of `--series 120 600`. The five pictures matched the beginning of
+the paired run. Both branches completed all 30 pictures through
+3600 with 3071 varying sound fields each. Both reached the same
+village conversation. At interval 90 both streams and the CPU and
+sound reports matched the earlier build byte for byte. The four
+6000-field anchor pictures and reports matched as well.
+
+### Completing the earlier comparisons
+
+Repeat the [two original stops](#stops-during-longer-runs) with
+`move` at interval 300 on the same build. Both completed 3600
+fields. The options menus in NBA Live 98 first differed at 3300.
+In 16 Zhang Mahjong II the marker on the hand differed at 3000.
+These stops had already been fixed separately. At interval 120
+`resume` changed the NBA menu but left both Mahjong runs on a
+portrait.
+
+Keeping the earlier records and selecting one complete pair per
+original path across these checks gives 1503 complete comparisons.
+Of those, 1211 have at least one picture difference and 292 have
+none. This combines multiple builds and routes. It includes menu
+changes and excludes the other 200 library paths.
+
+## Inventory comparison
+
+Of 1703 paths, seven contain firmware and nine contain utilities or
+peripheral software. Keep the other 1687 paths in scope, including
+six demos pending review and one known truncated dump. The [original
+1503](#completing-the-earlier-comparisons) and 39 further paths with
+picture differences in earlier batches leave 145 to check.
+
+On [the mixed-width build](https://github.com/CathedralOS/Nostalgia/pull/711),
+use `--pairs 120` with the `--gameplay` recordings `resume-left-3600`
+and `resume-right-3600`. P1 first changes between recordings at 2191.
+Keep P2 released. Use export NTSC revision zero throughout, with
+[`--md-tail` and `--block16`](#explicit-lane-replays) for the two split
+images. [Join](README.md#join-pair-logs-to-reviews) each log to the
+review of the same ordered batch. Of 71 game candidates, 50 betas and
+24 prototypes, 81 pairs differed, 58 matched and six stopped.
+
+All six stops came before the first input difference. They reproduce
+the [earlier failures](#retesting-later-stops). The field is the
+probe's reported stop field.
+
+| Image | Field | What to check |
+| --- | ---: | --- |
+| NFL '95, August 17 Alt 1 | 3 | [Call beyond the image](#two-unresolved-address-errors) |
+| Jurassic Park Rampage Edition, June 22 | 25 | [Misaligned data](#two-unresolved-address-errors) |
+| Ship prototype | 411 | [VDP read while set to write](#remaining-groups) |
+| Command & Conquer prototype | 456 | [Read beyond the payload](#retesting-later-stops) |
+| Streets of Rage 3, March 17 | 1136 | [Missing offsets](#march-17-beta) |
+| Beavis and Butt-Head beta | 1783 | [Truncated input](#truncated-split-dump) |
+
+### Controls and sound
+
+All 20 [Streets of Rage 3](#streets-of-rage-3) pairs on the other ten
+builds reproduced the listed first differences at interval 150.
+The final samples also differed in all 20. In retail Stage 1, Axel
+was down on Left and standing among enemies on Right. In Battle,
+changing only P2 brought Skate into a grapple or left him at the
+opposite edge. Both branches of every pair had varying mixed output
+and zero unmapped Z80 accesses.
+
+Four of the 139 completed `resume` pairs had zero varying fields on
+both branches. See the [silent development builds](#silent-development-builds)
+for Combat Aces and Congo.
+Keep the two other NTSC results alongside the following repeats.
+
+* With `--pal`, The Pagemaster beta reached the Horror book map.
+  The player moved toward the door on Right. Both branches had 2632
+  varying fields.
+* The October 18 X-Men 2 beta stayed blank and silent on PAL,
+  Japanese NTSC and export NTSC revision one. With export NTSC
+  revision zero and [experimental cartridge RAM](#volatile-cartridge-ram),
+  `--ram128` gave different positions and scrolling with 3007 varying
+  fields per branch. Physical cartridge wiring is unconfirmed.
+
+Both repeat pairs first differed at 2280. A quiet ending on another
+route can also reflect the input. Gunstar Heroes showed the same
+paused scene and last varied at 1200 on `resume`. Its [dedicated
+recording](#gameplay-and-menu-transitions) still had activity at 6000.
+
+### Exact copies and totals
+
+Group by SHA-256 of the uncompressed cartridge. Eight payloads each
+had one path with a picture difference on `move` and another with
+matching pictures on `resume`. Use `move-left-3600` and
+`move-right-3600` with interval 300 on both copies. All 16 paths
+differed between directions at 3000, 3300 and 3600. For a given
+direction both copies produced identical picture streams in every
+case. This adds eight paths and zero new payloads with differences.
+
+Count each path once, retaining a complete pair with a difference
+where available, then a complete match, then a stop. Repeat by
+payload. Include the PAL and experimental RAM repeats above.
+
+| Evidence across builds and recordings | Paths | Distinct payloads |
+| --- | ---: | ---: |
+| At least one picture difference | 1341 | 1306 |
+| Complete but all sampled pictures matched between branches | 340 | 331 |
+| Stopped | 6 | 6 |
+| Firmware or utility, outside this comparison | 16 | 16 |
+| Inventory | 1703 | 1659 |
+
+Without the experimental X-Men 2 mapping, move one entry in each
+column from differences to matches. These are comparison counts.
+Menu selections, a pause or a changed demo can account for a
+difference. Use game-specific recordings to check sustained play,
+sound and required peripherals or saves.
+
+### Following up the matching pictures
+
+The [NFL '95 runs](#replaying-the-development-cartridges) give
+differences on 16 previously matching paths. On the same build,
+the following 15 pairs cover eight more. Use export NTSC revision
+zero unless indicated. The interval is in fields.
+
+| Image | Recordings and interval | Observation |
+| --- | --- | --- |
+| Golden Axe III | Default 4200 pair, 75, `--japan` | The fighter moved to opposite sides. Both runs had 3768 varying fields. |
+| Sensible Soccer International Edition | `sensible-pal` 7350, 75, `--pal` | The view diverged at 4875. Both runs still showed play at 7350. |
+| Demolition Man beta | `rooftops` 6000, 150, `--rev1` | Only Right showed the continue prompt at 6000. |
+| Asterix | `camp` and `forest` 8700, 100 | Camp converged at the gate by 8100. Forest differed through 8700. |
+| Lufia prototype | `lufia` 3600, 100 | The party reached different parts of the cave. Both runs remained [silent](#silent-development-builds). |
+| Zany Golf, both revisions | `zany-pull` 3900 and `zany-second` 5700, 60 | Both putts changed the ball position. The Right pull on the second shot reached the lighthouse. |
+| Williams Arcade's Greatest Hits | `foreman-williams`, `joust`, `defender-ii`, `sinistar`, `robotron` 6200, 200 | All five games differed after 5200 and produced varying output. Robotron showed Game Over earlier on Right. |
+
+These 24 paths have 24 distinct payloads. With the same selections
+as [above](#exact-copies-and-totals), 1365 paths (1330 payloads)
+have a picture difference and 316 paths (307 payloads) still match.
+The six probe stops are unchanged. The [August 17 stall](#august-17-stall)
+is a separate failure within a completed recording. Retain that
+failure even though a different sequence continues past it.
+
+### Following up role-playing games
+
+On the [eight SegaNet adventures](#phantasy-star-ii-adventures),
+`adventure-north-4500` and `adventure-east-4500` differed at every
+150-field checkpoint from 3450 through 4500. The four [Phantasy
+Star II](#phantasy-star-ii) town pairs differed from 4800 through
+6600. The [academy checks](#academy-save-and-cold-boot) added
+seven more paths. All 19 pairs produced varying sound on both
+branches and no unmapped Z80 transfers.
+
+Each path had previously matched on the general recording. Adding
+one difference per path and per distinct payload brings the
+[comparison counts](#exact-copies-and-totals) to 1384 paths with
+a difference (1349 payloads), 297 matches (288 payloads) and six
+stops. Multiple battles and save tests on the same cartridge do
+not increase the counts.
+
+### Town movement and street combat
+
+Generate the [gameplay recordings](README.md#generate-the-regression-tapes)
+with `--gameplay`. Use export NTSC revision zero and `--pairs`
+followed by `--review` at the same interval. Use Left then Right
+for each direction pair. Fields start at one. The first picture
+column gives the first sampled difference.
+
+| Game | Recordings | Interval | First input difference | First picture |
+| --- | --- | ---: | ---: | ---: |
+| Phantasy Star III | `wedding-left-8100`, `wedding-right-8100` | 90 | 6500 | 6570 |
+| Shining Force II, upstairs | `bowie-left-4500`, `bowie-right-4500` | 15 retail, 50 betas | 3250 | 3255 retail, 3300 betas |
+| Shining Force II, outside | `morning-left-4800`, `morning-right-4800` | 30 | 4038 | 4050 |
+| Shadowrun, hotel exit | `redmond-left-4800`, `redmond-right-4800` | 50 | 3101 | 3150 |
+| Shadowrun, encounter | `redmond-fire-6300`, `redmond-wait-6300` | 50 | 3900 | 3950 |
+
+**Phantasy Star III** reached the town on the USA/Europe/Korea
+release and the Steam version. The hero walked in opposite directions,
+turned south and continued along the trees. All 18 samples from
+6570 through 8100 differed on each release. The two branches had
+7504 fields of varying PCM each on the original and 7560 on Steam.
+
+**Shining Force II** reached the bedroom on the US release and
+the April 4 and June 7 betas. In the upstairs check, Left took
+the stairs while Right stayed upstairs. At 3450 the hero was
+missing from the upstairs picture on retail and June 7. A separate
+`--frame 3450` with the Right tape reproduced both pictures. The cause of
+that visibility issue is open. The outside pair
+takes the stairs together, passes the conversation and leaves the
+house. The hero moved to different positions by the trees.
+All 26 samples from 4050 through 4800 differed on each build.
+
+**Shadowrun** reached the street on both December betas (28 and
+31), both January 25 betas and US retail. At the hotel, choose
+Check Out and move up to Yes. Repeated confirmation alone can
+leave the player changing attributes. Both street routes on
+December 28 ended at the clinic, with 32 differences through 4700.
+The other four builds differed on all 34 samples from 3150 to 4800.
+
+For a separate combat check, follow the Left route and vary only
+A from 3900. On retail the counter read 12 at 3900, 11 at 3950
+and 10 at 4000 on Fire. Wait still had 12 at 4000. At 5500 all
+five Wait runs showed the clinic message, while Fire stayed on
+the street. Both recordings hold Down from 5500 through 5819.
+All 48 samples from 3950 through 6300 differed on every build.
+Retail had 4411 varying PCM fields on Fire and 3609 on Wait.
+
+All 18 pairs completed with varying PCM on both sides and zero
+unmapped Z80 transfers. Sound accuracy, saves and later progression
+remain unverified. Adding one pair per distinct cartridge to the
+[previous counts](#following-up-role-playing-games) gives 1394
+paths with a picture difference (1359 payloads), 287 matches
+(278 payloads) and six stops. These totals include menu changes
+and the experimental X-Men 2 setting.
+
+### Continuing all four anchors
+
+Use the [gameplay generator](README.md#generate-the-regression-tapes)
+and export NTSC revision zero. Run each pair with `--pairs` and
+`--review` at the listed interval. Replace SIDE with `left` and
+`right`. Both recordings extend the corresponding [6000-field
+tape](README.md#longer-gameplay-checks). The original picture at
+6000 matched in every case. Each pair differed at every checkpoint
+from the first difference through the end. PCM counts give the
+number of fields with changing samples on each branch.
+
+| Game | Tape | Interval | First different picture | PCM fields | Control check |
+| --- | --- | ---: | ---: | ---: | --- |
+| Sonic The Hedgehog | `sonic-loop-SIDE-7200` | 40 | 6040 | 6751 | Left ran back from the loop and reached 33 rings. Right stayed at 28. |
+| Ristar | `ristar-ledge-SIDE-7200` | 40 | 6040 | 6594 | Left moved back across the flowers. Right stayed near the ledge. |
+| Shinobi III | `shinobi-woods-SIDE-7200` | 40 | 6040 | 6912 | Both started at 3700 points in the forest. Left finished at 3900 and Right at 4300. |
+| Gunstar Heroes | `gunstar-return-SIDE-7800` | 50 | 6450 | 7072 | Both continued after defeat. Right reached the enemies first. Movement and firing continued through another direction change. |
+
+For Gunstar Heroes both sides press Start at 6100 for six fields.
+They first differ at 6401. All other pairs first differ at 6001.
+All eight runs still had varying audio in the last field. The four
+pairs had FM, DAC and PSG activity and zero unmapped Z80 transfers.
+This checks ongoing activity and control. It leaves sound fidelity
+and later stages open.
+
+The general Gunstar Heroes recording paused. Seven more previously
+matching paths had [gameplay recordings](README.md#generate-the-regression-tapes)
+that reached different outcomes. Repeating them on the same probe
+gave the following first differences.
+
+| Recording | Interval | First different picture | Observation |
+| --- | ---: | ---: | --- |
+| `ninjas` 5400 | 150 | 4200 | 3 Ninjas Kick Back returned to the title on Left and offered Continue on Right. |
+| `phantom` 5400 | 300 | 4800 | Phantom 2040 crossed the rooftop guard on Left. |
+| `frankenstein` 5400 | 300 | 4800 | Only Left descended the stairs. |
+| `blockbuster` 6300 | 90 | 5310 | The camera followed opposite ends of the court. |
+| `jam-te` 9000 | 180 | 7740 | Phoenix scored three on Right. |
+| `pool` 7200 | 150 | 5550 | The cue angles and subsequent ball positions differed on Up and Down. |
+| `foreman-williams` 6200 | 200 | 5400 | The fighters changed sides while the clock ran down to 2:46. |
+
+Add these seven pairs and Gunstar Heroes to the [town and combat
+results](#town-movement-and-street-combat). The other three anchors
+already had differences. The new totals are 1402 paths with a
+difference (1367 payloads), 279 matches (270 payloads) and six stops.
+These remain picture comparisons, including menu changes and the
+experimental X-Men 2 configuration.
+
+### Leaving the house and checking other controls
+
+Generate the [gameplay recordings](README.md#generate-the-regression-tapes).
+For each row, run `--pairs` then `--review` with the interval shown.
+Use export NTSC revision zero. Compare Left with Right except for
+the first row, which compares Door with Wait. Use `--md-tail` only
+for the [Mortal Kombat World beta](#controller-checks-after-lane-conversion).
+Each pair differed at every sample from the first listed picture
+difference through its last field.
+
+| Image | Tape prefix | Fields | Interval | First input difference | First picture difference |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pier Solar original and three reprints | `hoston-door`, `hoston-wait` | 9700 | 100 | 9200 | 9300 |
+| Same four and the Extras copy | `hoston` | 15300 | 100 | 14050 | 14100 |
+| Pier Solar beta | `hoston-beta` | 7050 | 75 | 4550 | 4575 |
+| The Magic School Bus, April 25 and 28 betas and retail | `asteroids` | 4500 | 75 | 3151 | 3225 |
+| Mortal Kombat World, World beta and Rev A beta | `kano` | 5250 | 50 | 4100 | 4150 |
+| Technocop, September and September 12 betas and retail | `technocop` | 4200 | 50 | 1980 | 2000 |
+
+* **Pier Solar** reproduced the [bed and doorway check](#t-5740-cartridge-replays).
+  Continue from Door, trigger the conversation, then close the
+  inventory. Left reached the village while Right stayed in the
+  house. Reprint B and Extras gave identical picture streams for
+  each direction. The beta uses A to advance dialogue. Left reached
+  the doorway conversation while Right moved back toward the table.
+* **The Magic School Bus** still showed the lesson with the March
+  beta recording. Start at 2250 reached the flight to the Moon.
+  The reticle moved to opposite sides and the asteroid fields diverged.
+* **Mortal Kombat** started a one-player match against Sonya.
+  Changing direction while continuing to attack changed the fight
+  and the continue countdown. The World beta and retail produced
+  identical streams per direction.
+* **Technocop** displayed a dispatch while the car was stationary
+  with A, B or C alone. Hold Up to accelerate. The steering sequence
+  then changed collisions and the position of the car on the road.
+
+For the four distinct [T-5740 releases](#t-5740-cartridge-replays),
+run `--series 100 3700` twice with `--reload 2301`, once with
+`pier-format-3700.pad` and once with `pier-skip-3700.pad`. Start
+each run with blank storage. Use [the comparison tool](README.md#compare-two-recordings)
+at interval 100. All eight runs restored 65536 bytes. With both pads
+released after the cold boot, Format reached the title and Skip
+asked for the language again. Character saves remain untested.
+
+All 19 movement and combat pairs produced varying audio on both
+sides with zero unmapped Z80 transfers. Later areas, other activities
+and audio fidelity remain open. Counting the longer Pier Solar pair
+once per path gives 15 newly different paths and 14 distinct payloads
+across these four titles. The [comparison totals](#continuing-all-four-anchors)
+now stand at 1417 paths with some difference (1381 payloads), 264
+matches (256 payloads) and six stops. Menu changes and the experimental
+X-Men 2 configuration are still included.
+
+## Reproducing the six stops
+
+Use export NTSC and `--pairs 120` with `resume-left-3600.pad` and
+`resume-right-3600.pad`. All six stop before the first directional
+input. Both branches agree with an independent `--series 120 3600`
+run using the left tape and 288,000,000 instructions. The addresses
+below are hexadecimal.
+
+| Image | Field | PC | Opcode | Address | Reason |
+| --- | ---: | --- | --- | --- | --- |
+| NFL '95, August 17 Alt 1 | 3 | 00203300 | 4E75 | 001BBA69 | Address error |
+| Jurassic Park Rampage Edition, June 22 | 25 | 001F59C0 | 2F74 | 00C0003F | Address error |
+| Ship prototype | 411 | 0000D002 | 4279 | 00C00000 | Read fault |
+| Command & Conquer | 456 | 0017F37C | 2028 | 00186329 | Address error |
+| Streets of Rage 3, March 17 | 1136 | 000022E2 | 24D9 | 00288C29 | Address error |
+| Beavis and Butt-Head beta | 1783 | 0001E4EE | 3A18 | 00800000 | Read fault |
+
+To test the menu path, press Start at 300 and 550 for six fields each,
+with Up for eight fields at 435. Ship selects one player and still
+stops at 571, the same 21-field delay as the default two-player start.
+Down in place of Up leads to a working options screen. Command &
+Conquer stops at 616 with either direction, 66 fields after Start.
+Using A or C instead of the second Start leaves the four landmarks
+on screen through 2400. None of these menu paths demonstrates play.
+
+## Leaving the opening areas
+
+These pairs extend the [Super Fighter checks](#super-fighter-cartridge-replays)
+beyond the opening conversations. Generate the [gameplay set](README.md),
+use export NTSC with fresh saves and run `--pairs` and `--review` at
+the indicated interval. For example, `castle` uses `castle-left-6300.pad`
+and `castle-right-6300.pad`. The two inputs agree until the P1 field
+shown. P2 stays released. Unlike the earlier manual inputs, overlapping
+Start and C presses are held together.
+
+| Pair | Fields | Interval | P1 | First picture difference | Images |
+| --- | ---: | ---: | ---: | ---: | --- |
+| castle | 6300 | 50 | 5410 | 5450 | Beggar Prince original, Rev 1 and Extras, Xin Qi Gai Wang Zi original, Alt 1 and beta |
+| wukong | 9600 | 80 | 9170 | 9200 | Legend of Wukong World |
+| wukong-short | 7800 | 60 | 7370 | 7380 | Legend of Wukong Extras, Wu Kong Wai Zhuan original and Alt 1 |
+| surprise | 7500 | 50 | 6900 | 6950 | Star Odyssey release, Extras and January 16 beta |
+
+* **Beggar Prince** — The character walks around the fountain.
+  The original and the three Taiwan images reach the guards at
+  the south gate. Left follows the wall toward a house. Right
+  reaches the eastern corner. Rev 1 and Extras turn among the
+  houses earlier and show different streets after the fork.
+* **Legend of Wukong** — After the conversation, the character
+  walks past the village houses and the display switches to a
+  smaller world map. Left meets the trees next to the village.
+  Right moves across open ground toward the water.
+* **Star Odyssey** — Go above the desk, cross to the right and
+  descend the stairs. C advances the birthday conversation but
+  repeated presses open the item menu. B closes it. The character
+  walks left through the dining room and down through the doorway.
+  On the outdoor map Left approaches the fountain and Right heads
+  toward the river.
+
+Every sampled picture from the first difference to the endpoint
+differed on all 13 pairs. Each branch produced varying stereo output
+and logged zero unmapped Z80 accesses. The two Extras copies of
+Beggar Prince and Star Odyssey matched Rev 1 and the USA, Europe release
+respectively on both picture streams. Combat, sound fidelity and
+in-game saves remain open.
+
+These 13 paths represent 11 distinct payloads. Across the 1687
+software candidates, 1430 paths now have some picture difference
+(1392 payloads), 251 still match (245 payloads) and six stop. Keep
+the 16 other inputs separate. The comparison
+includes menu responses and the experimental X-Men 2 configuration.
+It does not establish a playable game count.
+
+## Timing the first controls
+
+The 3600-field `resume` pair sometimes pauses play, sends directions
+during a cutscene or misses the first chance to move before a loss.
+For example, both Addams Family releases show PAUSE outside the
+residence. The `porch` pair omits Start at 1200 and both respond.
+Cliffhanger starts its fight with three late Start presses but pauses
+on the fourth. Boogerman can change its title selection and then run
+a demo. The `trash` pair selects the left bin and reaches Level 1.
+
+Generate [gameplay recordings](README.md) and run export NTSC with
+blank saves and P2 released. Use the interval below for both
+`--pairs` and `--review`. The pair name and length specify the
+files, for example `porch-left-3000.pad` and `porch-right-3000.pad`.
+P1 gives the first field where the buttons differ.
+
+| Pair | Fields | Interval | P1 | What changed during play |
+| --- | ---: | ---: | ---: | --- |
+| porch | 3000 | 30 | 1820 | Addams Family beta and retail move back toward the residence or out past the ghosts. Chiki Chiki Boys reaches different platforms. Marvel Land jumps toward the castle or past the hills. Wardner moves to opposite sides of the forest clearing. ESWAT Rev A reaches the raised platform on Right. Universal Soldier scrolls to different parts of the pit. |
+| spikes | 4950 | 30 | 4431 | Aero the Acro-Bat lands on different sides of the ladder. |
+| oasis | 5100 | 50 | 3650 | Beyond Oasis and the November 1 beta leave the beach. The player turns by the market stalls and approaches different sides of the building. |
+| thaw | 4200 | 60 | 2950 | The April 26 Batman & Robin beta fights near different groups of enemies. Battletoads–Double Dragon moves across the ship and engages the first opponent. |
+| cliff | 4500 | 50 | 2710 | In Cliffhanger the first opponent falls. Right reaches the next fight while Left stays near the edge. |
+| yard-late | 5400 | 60 | 4080 | Aaahh!!! Real Monsters takes different paths along the slope after the lesson screen. |
+| lagoon | 5100 | 60 | 3400 | Ariel the Little Mermaid and the Sega Channel image swim away from the reef or down beside it. |
+| gallop | 3390 | 30 | 1400 | In Back to the Future III the horse jumps with B. The idle branch reaches the failure screen while the jumping branch is still riding at 3390. Neither shows a successful rescue. |
+| rose | 9200 | 100 | 6980 | Belle's Quest returns to the house or enters town. In Roar of the Beast the player moves and fights after the retry prompt. Right scores 1250. |
+| sortie | 2400 | 30 | 1140 | Elemental Master survives longer on Right. In Sagaia, both Sol-Deace releases and the July 22 Viewpoint beta the ship moves and scores diverge. In Lethal Enforcers II the sight moves across the bank and Right scores two. |
+| mech | 2100 | 30 | 615 | In Final Zone the first visible difference comes at 1590. The mechs take different routes around a building as tanks approach. |
+| trash | 4400 | 40 | 2900 | In Boogerman the character goes in opposite directions after respawning. Right reaches 200 points and loses another life. |
+| sofa | 5800 | 50 | 4030 | In Beavis and Butt-Head both characters get up. Right reaches the bedroom while Left stays by the couch. |
+| flippers | 3600 | 30 | 1380 | In Dragon's Revenge the ball travels through different parts of the table and the scores separate. |
+| jetty | 10500 | 75 | 8600 | In Traysia, A accepts the save slot. Left walks past the Play House while Right leaves town and reaches the river. |
+
+For `gallop` use **jump** and **idle** instead of left and right.
+Only jump pulses B. For `flippers` use **hit** and **idle**. Both
+launch with B and only hit operates A and C. The Lethal Enforcers II
+test uses the controller sight. Light gun operation is still open.
+
+All 30 images had differing pictures at the last checkpoint, with
+varying stereo output and zero unmapped Z80 transfers on all 60
+branches. Some end on a loss or continue screen. The movement,
+combat and scoring observations rely on earlier checkpoints too.
+Later levels, saves and sound fidelity remain unverified.
+
+All 30 had distinct payloads. The [previous totals](#leaving-the-opening-areas)
+now stand at 1460 paths with a difference (1422 payloads), 221 matches
+(215 payloads) and six stops. These counts still include menu responses
+and the experimental X-Men 2 configuration. Keep the other 16 inputs
+separate from the 1687 software candidates.
+
+## Checking audio during play
+
+The [paired probe](README.md) recorded the first and last fields
+with varying mixed output for 278 more paths. Repeat the original
+`move` pair for 3600 fields at 300-field intervals (210 paths) or
+the 4200-field left/right pair at 600-field intervals (68 paths).
+Retain each image's original region.
+
+* All 278 pairs still produced at least one differing picture.
+  Across versions, both captured streams matched their earlier
+  hashes for 249 paths. Both streams changed for 29 paths.
+  Turbo Tournament 96 on PAL reached name entry instead of racing.
+  Other changes include sky colors in the Nigel Mansell releases
+  and a different timing of dialogue in Comix Zone. Exact visual
+  fidelity remains open.
+* For 259 paths both branches had varying output at or after the
+  first input difference. For 16 the last variation was earlier.
+  Baby's Day Out (Proto 1), the April 6 Adventures of Batman & Robin
+  beta and the June 30 Barbie Super Model beta had none in either
+  branch. Silence during a short recording needs a follow-up.
+
+The short `resume` control shows why timing matters. On both branches
+the last variation was at 3600 for Sonic, Ristar and Shinobi III, but
+at 1200 for Gunstar Heroes, which paused. The longer Gunstar replay
+went through 7800 with varying output at the last field.
+
+### PAL races after the J-Cart changes
+
+On PAL, replaying `move` through 3600 with 300-field checkpoints
+changed the name in Turbo Tournament 96. The older recording
+had reached a race. Repeating the [earlier PAL sequence](#micro-machines-race-replays)
+with Start at 2700 paused Turbo Tournament 96 and Micro Machines 2.
+
+Use `--pal` with `--pairs 75`. Compare `heat-idle-5400.pad` and
+`heat-right-5400.pad` for those two games. Use `tank-idle-5400.pad`
+and `tank-right-5400.pad` for Military. End Start presses at 2430 for
+`heat` and 2160 for `tank`. Keep both B sequences through 2880.
+At 3150 release the pad or hold B and periodically steer right.
+The first differing sample was at 3225 on all three.
+
+| Game | Different samples | Last difference | Observation |
+| --- | ---: | ---: | --- |
+| Turbo Tournament 96 | 30 | 5400 | The car enters the water and returns to the grass. The idle car stays at the grid. |
+| Micro Machines 2 | 17 | 4425 | The cars take different paths across the rug. Both screens go black at 4500, then show a failed qualification at 4575. |
+| Military | 25 | 5025 | The moving tank passes the bridge and reaches the hay bales. Both runs reach the standings. |
+
+These runs exercise P1 only. They do not resolve the change in
+timing since the earlier capture or verify the extra ports.
+
+### College Football's National Championship kickoffs
+
+In the first seven betas the 4200-field pair changed options.
+Both branches last produced varying audio at 3374, before the
+input change at 3951. To [assign P1](#assigning-a-player-in-college-football)
+in all 20 builds, select the home side when the players emerge from
+the tunnel. Check that the yellow ring moves to the right.
+Automatic play can reach the field with both players unassigned.
+
+Use export NTSC with `--pairs 50`, for example
+`bowl-early-left-5100.pad` and `bowl-early-right-5100.pad`. The
+setup is identical within each pair. Change direction at 3050.
+
+| Builds | Pair | First different field sampled | On-field evidence |
+| --- | --- | ---: | --- |
+| April 13–May 11 (7) | `bowl-early` | 3500 | Different return paths, including fumble recoveries on Left in some builds. |
+| May 17–June 7 (7) | `bowl-middle` | 3100 | Returns toward opposite sides, then different passing or rushing plays. |
+| June 8–20 (5) | `bowl-late` | 3100 | The June 14 beta reaches a touchback on Left and an extra point on Right. |
+| Retail (1) | `bowl-late` | 3200 | The play after the return ends at play selection on Left and an official on Right. |
+
+Every football pair still differed at 5100. The last Left sample in
+the June 18 and 20 builds was solid during a transition. Check the
+previous plays too. All 46 branches across the 23 football and racing
+images had varying output at the last field and zero unmapped Z80
+transfers. Full games, saves and sound fidelity remain unverified.
+
+The [picture comparison totals](#leaving-the-opening-areas) remain
+1460 different, 221 matching and six stopped across 1687 candidates.
+Using the play recordings above in preference to the earlier runs,
+1189 paths have varying output on both branches, 22 have none, 470
+completed without audio measurements and six stopped. These counts
+describe the selected recordings.
+
+## Audio coverage across the library
+
+Repeat the export NTSC `move` comparison for 3600 fields at 300-field
+intervals on the [remaining images](#checking-audio-during-play).
+The last 471 pairs included 470 with missing measurements and one
+NTSC comparison for Micro Machines 2, already measured on PAL.
+
+* All 471 pairs still had different pictures after the P1 split.
+  In 429 cases both streams matched the earlier hashes. In 41 both
+  changed, and in Pete Sampras Tennis Rev 2 (MDSTEE13) one changed.
+  Examples include sky colors in Lotus II and Lotus Turbo Challenge.
+  Micro Machines 2 stopped at name entry instead of reaching the rug.
+  Keep the [PAL race](#pal-races-after-the-j-cart-changes) as the
+  selected pair. The change in NTSC timing still needs investigation.
+* In 452 pairs the mixed output varied at or after the input change
+  on both branches. In 14, variation ended earlier on at least one.
+  Five had no variation on either branch. These were the July 13 F-15
+  Strike Eagle II beta, July 8 Mighty Morphin Power Rangers beta,
+  April NBA Jam beta, Puggsy beta and August 8 Wacky Worlds beta.
+  Check [comparisons with other revisions](#silent-development-images-and-comparisons)
+  before attributing missing audio to a shared hardware fault.
+
+### Rechecking early silence with P1
+
+On `resume` at 120-field intervals, 19 pairs had identical pictures
+and stopped producing varying audio before P1 changed at 2191.
+Several displayed a pause screen after Start at 1200. Use `--gameplay`
+to generate the inputs below. With export NTSC unless specified,
+pass the interval to both `--pairs` and `--review`. File names end in
+the direction and length, for example `slope-left-3600.pad`.
+The split is the first field with different P1 input. P2 is released.
+
+| Pair | Fields | Interval | Split | What to check |
+| --- | ---: | ---: | ---: | --- |
+| porch | 3000 | 30 | 1820 | Battle Mania Daiginjou translation flies to opposite edges before game over. NBA Action '94 players move to different positions on the court. Both Super Fantasy Zone Genesis Mini releases scroll and fire in opposite directions. Use `--japan` for the Japanese version. |
+| jetty | 10500 | 75 | 8600 | The January 22 Traysia beta passes the Play House on Left and reaches the river on Right. |
+| slope | 3600 | 40 | 1950 | Hold A to accelerate. Race Drivin' leaves the road at different positions. MiG-29 steers off opposite sides of the runway. Check flight separately. |
+| boulevard | 3150 | 35 | 1280 | Use `up` and `down`. The Barbie Super Model car changes lanes through traffic. |
+| runway | 4200 | 50 | 1260 | In Winter Olympic Games, one skier hits the trees while the other passes a gate. Both are disqualified. Compare 1300–1750, before the results agree. |
+| coin | 5400 | 60 | 3680 | Unnecessary Roughness '95 leaves the huddle. The Right run shows a fumble and the next lineup differs. |
+| target | 3300 | 30 | 1340 | In Summer Challenge, Left with B releases arrows while Right with C waits at the line. The test changes both direction and button. |
+| fairway | 7200 | 75 | 3910 | In PGA Tour Golf II and Rev A, Left hits water and prompts for a drop or rehit. Right stays in play. Rev A reports 132 yards. |
+| agent | 6600 | 75 | 4470 | X-Perts leaves the station map. Left enters combat while Right stays by the airlock. |
+| orbit | 6900 | 75 | 4720 | WarpSpeed leaves the hangar. The star field moves in different directions in the cockpit. |
+| comic | 4050 | 45 | 2430 | In the May 26 Comix Zone beta the character moves on Left. On Right the last visible change is at 2610 despite varying audio through 4050. |
+
+The same `comic` inputs on the May 30 beta and retail release reach
+combat in the next room on Right. Both continue to change through
+4050. This leaves the cause of the May 26 stall unresolved.
+
+All 32 branches had varying audio after the split and zero unmapped
+Z80 transfers. The two Tecmo Super Bowl builds stayed in setup and
+the Pelé beta still showed its work-in-progress formation screen.
+Keep these three pairs in the matching group. The short skiing run,
+cockpit tests and first room leave sustained control open.
+
+### When steering works but the clock stays still
+
+The original `move` pair had three different pictures in each of
+these four images. Yet OutRun 2019 stayed at READY with zero speed,
+and the Lemmings clock stopped at 4:58 while its cursor still moved.
+Holding A on `slope` or moving the cursor on `porch` reproduced the
+early cutoff. Use shorter Start sequences on export NTSC.
+
+* **OutRun 2019 beta and retail** — With `highway` through 4200 at
+  interval 50, press Start every 90 fields from 300 through 660.
+  Ending at 570 on `congo` left retail at stage selection. Hold B
+  from 1560. Steering changes at 2340 and all 38 samples from 2350
+  through 4200 differ in both builds. Cars leave the tunnel, enter
+  traffic and hit different obstacles. The last audio variation
+  moved from 1012 in the beta and 1009 in retail to 4200 in both.
+* **Lemmings and Rev A** — Use `congo` through 3000 at interval 40.
+  End Start at 570 and change P1 at 1001. The cursor moves across
+  the level, the clock counts down and lemmings leave the hatch.
+  Each pair first differs at 1760. Varying audio now runs through
+  field 3000 instead of ending at 1037. Verify skill assignment
+  and completing the level separately.
+
+### Selected results after the audio checks
+
+Use the 20 follow-up pairs above in preference to the earlier ones.
+All 1681 completed pairs now have measurements on both branches.
+The six stops lack a completed comparison. Continue to keep the
+other 16 inputs outside the 1687 software candidates.
+
+| Picture comparison | Paths | Distinct payloads |
+| --- | ---: | ---: |
+| At least one different picture | 1476 | 1438 |
+| All pictures equal | 205 | 199 |
+| Stopped | 6 | 6 |
+
+Of the 1654 paths with varying audio on both branches, 1604 still
+had variation on both at or after the input change. For 36 paths
+both branches stopped varying earlier, and for 14 only one did.
+The other 27 completed pairs had no variation on either branch.
+These figures include menu responses and the experimental X-Men 2
+configuration. They do not establish sound fidelity or sustained play.
+
+## Six-button controls
+
+Run the [two-pad six-button check](README.md#replay-six-button-controllers)
+twice on export NTSC with `move-left-3600.pad` on both runs. Supply
+`six-idle-3600.pad` and `six-x-3600.pad` as the respective extra inputs.
+P1 presses X for six fields every 31 fields starting at field 1600.
+P2's extra buttons remain released. Compare the two independent series
+with the extra tapes in the input positions of `--compare`. Every pair
+matched through field 1560, the last sample before the first X press.
+
+| Image | First different field | Different pictures of 60 | Observation |
+| --- | ---: | ---: | --- |
+| Street Fighter II' Champion Edition, July 30 beta | 1680 | 33 | Ryu's attacks changed his score and the round progression. |
+| Street Fighter II' Special Champion Edition, USA and Virtual Console | 1680 | 33 each | Ryu and Dhalsim moved to different parts of the stage. |
+| Super Street Fighter II, USA and Virtual Console | 1740 | 32 each | The fights diverged against Dee Jay and Zangief respectively. |
+| Mortal Kombat 3 | 1920 | 29 | The first difference came during setup. The two fights started at different times. |
+| Mortal Kombat II | None | 0 | Both runs reached the fight. This route did not isolate an X response. |
+| Eternal Champions | None | 0 | Both showed the introduction. |
+
+Repeating the two matches with `resume-left-3600.pad` reached a fight
+in Mortal Kombat II and the main menu in Eternal Champions. Both pairs
+again matched at all 60 samples. The first 3600 fields of
+`agent-left-6600.pad` also matched in both games. Mortal Kombat II
+advanced to the next round and Eternal Champions reached Practice Options.
+Try another extra button in the former and navigate past setup in the latter.
+
+These are eight image paths. Five showed differences during a fight and
+one responded before combat. All six still differed at field 3600. This
+checks a single extra input. Other button bindings, latency and audio
+fidelity remain open. Keep these checks separate from the three-button
+inventory totals.
+
+With three-button pads, the two `resume` runs at 3600 fields for Sonic,
+Ristar, Shinobi III and Gunstar Heroes kept the previous picture hashes
+and sound counters. The longer `gunstar-return` pair also matched its
+baseline through field 7800. Both branches had varying PCM through the
+last field and the first different picture after continuing was at 6450.
+
+## Checking extra buttons during combat
+
+Use [paired six-button captures](README.md#replay-six-button-controllers)
+on export NTSC, every 40 fields through 4800. Compare `arena-idle-4800.pad`
+against each of `arena-x-4800.pad`, `arena-y-4800.pad` and `arena-z-4800.pad`.
+Each presses one P1 button for ten fields every 41 fields from 3110.
+Both branches share the first 3080 fields. The counts below are per
+button out of 120 pictures. The system tape stays the same within each pair.
+
+| Game and system tape | First different field | X | Y | Z | Observed response |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Eternal Champions, `spar-left-4800.pad` | 3160 | 42 | 42 | 42 | The fight diverged after the opening exchange. |
+| Mortal Kombat II, `extra-default-4800.pad` | None | 0 | 0 | 0 | P1 stayed on Activator. |
+| Mortal Kombat II, `extra-six-4800.pad` | 3200 | 40 | 41 | 41 | Liu Kang punched with X, blocked with Y and kicked with Z against Baraka. |
+| Mortal Kombat 3, `agent-left-6600.pad` | 3160 | 38 | 38 | 38 | The second round had already started when the fighters diverged. |
+
+Mortal Kombat II needs a selection in Options → Extra Controls.
+The two `extra` tapes differ only by pressing Start for six fields
+at 1260 to switch Port 1 from Activator to 6 Button. Both leave the
+menus through Done and choose the same fighter. This explains the
+earlier matching runs. The [controller guide](https://gamefaqs.gamespot.com/genesis/563224-mortal-kombat-ii/faqs/2802)
+describes the port choices.
+
+For the compatibility control, compare `arena-mode-4800.pad` against
+`arena-mode-x-4800.pad`. These hold P1 Mode only on field 1, long before
+the shared checkpoint. All 120 pictures and the sound counters matched
+within each pair for Eternal Champions and Mortal Kombat II with
+`extra-six`. The regular X runs on both games differed during combat.
+PCM varied through 4800 on both branches for these games. In Mortal
+Kombat 3 the last variation came at 4759 on idle and 4800 with each
+extra button. This measures activity and leaves audio fidelity open.
+
+The three-button Eternal Champions check uses `--pairs 40` with
+`spar-left-4800.pad` and `spar-right-4800.pad`. Up at 2020 wraps from
+the first practice option to Fight. Changing direction at 3800 changed
+25 pictures from 3840 through 4800. Both branches had 3797 fields of
+varying PCM, including the last one. A trial moving Down eight times
+instead produced 25 differences while adjusting a menu option.
+Only the in-fight route replaces the previous matching recording.
+
+Three more previously matching paths responded at interval 80 through
+4800. George Foreman's KO Boxing used the same three-button `spar` pair.
+The boxers shifted position for four samples from 3840 to 4080, then
+the pictures matched again. Justice League Task Force and WeaponLord
+used `agent-left-6600.pad` with `arena-idle` against `arena-x`. The first
+differences were at 3680 after the pause in Justice League and 3280
+in WeaponLord. The pairs differed on 15 and 20 pictures respectively,
+including the final picture. Both branches of all three checks had
+varying PCM through 4800.
+
+The `spar` pair still matched for Doom Troopers (dim scene from 3040),
+the WWF WrestleMania arcade beta (silent character selection), the
+June 29 Street Smart beta (already at Game Over) and Beast Wrestler
+(last motion at 2080). Keep the earlier evidence for these four.
+
+Replacing four rows in the [library comparison](#audio-coverage-across-the-library)
+gives 1480 differing paths (1442 payloads), 201 matches (195 payloads)
+and six stops. The audio totals are unchanged. Each image counts once
+regardless of the number of controller configurations. These totals
+still include menu changes and brief responses.
+
+## Getting past setup and long introductions
+
+These 23 images previously gave matching pictures. Generate the
+[gameplay tapes](README.md#generate-the-regression-tapes) and use
+`--pairs` with each stem's left and right files. For example,
+`chapter` uses `chapter-left-10800.pad` and `chapter-right-10800.pad`.
+Only P1 changes. Use NTSC except for Shane Warne Cricket (`--pal`).
+The split is the first different input field. The last column gives
+the first different sampled field and what changed in the pictures.
+
+| Tape | Fields | Interval | Split | First difference and observation |
+| --- | ---: | ---: | ---: | --- |
+| congo | 3000 | 30 | 1001 | 1020 in the June 29 Street Smart beta. The fighters move and attack before both runs lose the opening match. The later `spar` split missed it. |
+| lanes | 4200 | 40 | 2950 | 2960 in Championship Pool and Roger Clemens' MVP Baseball. The cue moves on the Freestyle table. In baseball one branch reaches fielding while the other stays with the pitcher and catcher. |
+| innings | 4200 | 40 | 3100 | 3320 in Brian Lara Cricket and 3120 in Brian Lara Cricket 96 and Shane Warne Cricket. Down at 540 selects Quick Start. A advances into play. The deliveries differ, with 15, 28 and 24 different pictures respectively. |
+| patrol | 4800 | 50 | 3170 | 3200 in Doom Troopers. Start at 2770 resumes play. Right climbs past enemies in the jungle while Left stays near the opening encounter. The last 33 pictures differ. |
+| racket | 4800 | 60 | 3270 | 3300 in Wimbledon Championship Tennis and its beta. Start on P2 at 1130 and C on both controllers get through player selection. P1 changes position during play and scoring advances to the next game. |
+| grass | 4800 | 60 | 3380 | 3420 in Andre Agassi Tennis, its August beta and Jennifer Capriati Tennis. The near player moves to opposite sides of the court. At 3480 in Championship Bowling the ball takes different paths. |
+| bridge | 6200 | 50 | 5580 | 5600 in Super Skidmarks. With B held since 3400 and identical earlier turns, steering changes all 13 remaining samples in both NTSC and PAL. |
+| chapter | 10800 | 120 | 7680 | 7800 in Ys III and its beta (street conversation versus walking past a sign), 7920 in Sword of Vermilion and its Sega Channel release (town versus stream), 8640 in Light Crusader and 8760 in its June beta (courtyard versus throne room). |
+| courtyard | 16800 | 140 | 14030 | 14140 in the February Landstalker beta and 14840 in the US and Sega Channel releases. The shorter `chapter` runs ended during the story. Here one path returns toward the platform while the other stays near the cave. |
+
+For Super Skidmarks, compare `bridge-idle-6200.pad` with
+`bridge-drive-6200.pad` separately. B alone at 3400 changes 56 of
+124 samples from 3450 in both regions. In NTSC the idle run stays at
+Continue/Quit. In PAL it stays near the start while the car driven
+with B crosses the bridge. Use the later steering test for the library
+comparison. Brian Lara Cricket 96 also responds in PAL at 3120.
+Count each file once.
+
+Both branches of 22 images had varying PCM at or after the split.
+In Jennifer Capriati Tennis the last variation on both sides was at
+3173, before the split at 3380. The players and ball still moved.
+Check sound during a return before drawing a conclusion. The WWF
+WrestleMania arcade beta stayed silent with an empty ring and changing
+lights on `racket`. The June X-Perts beta changed tactical selections
+on `lanes`. Keep the previous rows for these two.
+
+The [library comparison](#audio-coverage-across-the-library) now has
+1503 differing paths (1465 distinct payloads), 178 matching paths
+(172 payloads) and six stops. Of the 1681 completed pairs, 1603 had
+varying PCM on both sides at or after the input split, 51 only met the
+two-sided audio check earlier and 27 had no variation. The picture
+totals include earlier menu responses. They do not establish sustained
+play, correct sound or save support.
+
+## FM detune and sound during play
+
+The [FM phase increment](../../consoles/genesis/core/audio/YM2612.md#fm-output)
+now includes the signed DT setting of each operator. Repeat the
+[6000-field tapes](README.md#longer-gameplay-checks) on export NTSC.
+Use the same file twice with `--pairs 6000`. Both final pictures
+matched the earlier run in every case. MC68000 and Z80 instruction
+counts, key-ons, DAC writes and DAC and PSG activity also matched.
+
+| Game | Nonzero FM pairs before | After | Fields with varying PCM after |
+| --- | ---: | ---: | ---: |
+| Sonic The Hedgehog | 4538175 | 4538124 | 5551 |
+| Ristar | 4742962 | 4742899 | 5394 |
+| Shinobi III | 4961458 | 4962563 | 5712 |
+| Gunstar Heroes | 4694271 | 4693429 | 5291 |
+
+All four still varied at field 6000. Gunstar Heroes had one fewer
+varying field in this check and in both `gunstar-return` runs (7071
+through 7800, interval 50). The final 28 pictures still differed
+between directions from 6450 onward. Both picture streams matched
+their respective earlier runs. Sonic, Ristar and Shinobi III also
+reproduced every picture of the [longer runs](#continuing-all-four-anchors)
+at interval 40. Changing direction at 6001 affected all 30 samples
+from 6040 through 7200 in each game. Audio still varied at 7200.
+The four `resume` pairs through 3600
+at interval 120 also reproduced every picture. FM activity measures
+nonzero contributions, so these differences alone cannot establish
+how closely the waveforms match the console.
+
+### Serving and returning
+
+In Jennifer Capriati Tennis the `grass-left` run went quiet after 3173
+with the near player holding the ball. Run `toss-a` against `toss-b`
+through 4800 at interval 30. Keep the same movement and C presses.
+Add seven fields of A or B at 3760 and again at 3790. Both players
+serve and the game calls a fault. The branches differ from 3810.
+The last varying audio fields move to 3901 and 3897 respectively.
+
+Keep pressing the same button every 30 fields from 3760 and change
+only direction at 4900. Run left against right through 6600 with
+interval 60. Both pairs show scoring and reach the third game of
+the first set. The `lob` pair (A) differs on 22 samples from 4980
+through 6600 with varying audio as late as 6424 and 6447. The
+`volley` pair (B) differs on 13 samples between 4980 and 6240 with
+audio variation through 6575 on both sides. These sound responses
+were present before the detune change too.
+
+### Resuming MUSHA
+
+Use `patrol` at interval 48 in MUSHA. The pause indicator is visible
+before Start at 2770. The ship resumes firing and moves to opposite
+sides of the stage after the split at 3170. With `salvo` at the same
+interval, stop pressing Start at 660. Change direction at 1950.
+The first difference is at 2112. The score and number of lives diverge
+and Right returns to the title while Left continues on the stage.
+Both sides still have varying PCM at 4800.
+
+### Checking for a pause with one Start press
+
+Use export NTSC, 4800 fields and interval 60. Compare the `raid`
+and `patrol` recordings for the same direction. They differ only by
+six fields of Start at 2770 in `patrol`. Then keep that choice fixed
+and compare Left with Right from 3170. This separates a pause from
+a response to steering or attacks.
+
+| Game | Pair | First different picture | Observation |
+| --- | --- | ---: | --- |
+| CutThroat Island retail and beta | raid | 3180 | Right leaves the cell door and fights guards. Left stays by the door. |
+| The Punisher | raid | 3180 | The fight moves to opposite ends of the bar. |
+| Super Thunder Blade | raid | 3300 | The helicopter moves across the road. The takeoff prompt remains. |
+| Mega Bomberman | raid | 3660 | Right earns 100 points and Left stays at zero. Both lose a life and restart Area 1-1. |
+| Goofy's Hysterical History Tour | patrol | 3180 | The game was already paused. Start resumes play. Right moves past the tree while Left stays near the beginning. |
+| McDonald's Treasure Land Adventure | patrol | 3180 | Right advances past a platform and climbs the slope. Left stays near the start. |
+| Stimpy's Invention | raid | 3180 | Right reaches the birds beyond the fence. Left stays near the opening building. |
+| Greendog | raid | 3180 | Right crosses water and scores points. Left stays on the bank. |
+
+In both CutThroat Island releases, The Punisher and Super Thunder Blade,
+the additional Start left the scene stationary from 2820. In Goofy's
+Hysterical History Tour and McDonald's Treasure Land Adventure,
+omitting Start left the last varying audio at 2151. All nine selected
+pairs still had varying audio on both sides at 4800. Keep the earlier
+results for Trouble Shooter (weapon selection), DEcapAttack (map)
+and Exo Squad (brief differences around the credits).
+
+### Selected results after detune
+
+Update the [library comparison](#audio-coverage-across-the-library)
+with these nine paths, the four long anchor pairs, `lob` for Jennifer
+Capriati Tennis and `salvo` for MUSHA. The two earlier audio cutoffs
+moved past the input split with the revised controls. Of 1681 completed
+pairs, 1605 have varying PCM on both sides at or after the split, 49
+meet the two-sided check only earlier and 27 have no variation.
+
+These are rolling results across builds. There are now 1512 differing
+paths (1474 distinct payloads), 169 matches (163 payloads) and six
+stops. The results include earlier menu responses. PGA Tour Golf
+(PGA07 and PGA09) still needs a route out of the pro shop. In Syndicate
+`salvo` restored audio during the intro without demonstrating control.
 
 ## Remaining groups
 
