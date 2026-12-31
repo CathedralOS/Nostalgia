@@ -155,7 +155,8 @@ observed storage. Physical capacity and mirroring still need confirmation.
 * Barver Battle Saga (`D37A37C6`) fills 8192 positions with `$09`
   and reads them back. Shui Hu Zhuan (`61E458C3`) and Tun Shi Tian
   Di III (`EA57B668`, `B23C4166`) clear 8192 odd bytes each. Keep
-  the expansion latches on Shui Hu Zhuan independent of save RAM.
+  the expansion latches on Barver and Shui Hu Zhuan independent of
+  save RAM.
 
 See the [readback and controller checks](../../../apps/genesis_probe/compatibility.md#odd-byte-backup-ram).
 
@@ -251,6 +252,20 @@ Only the documented register words are decoded here. Wider mirrors,
 the undriven low lane (modeled as zero) and word writes to the byte
 latches need hardware confirmation. Unselected addresses, instruction
 fetches and writes to fixed outputs still fault.
+
+Two boards use the same registers through Z80 bank `$400000`.
+The checksum pairs below are the stored value followed by the sum
+of the big-endian words from `$200` to the end of the cartridge.
+
+* Barver Battle Saga (`D37A37C6`, `30B9/1C2A`) writes at Z80
+  `$8004` and reads the same byte at `$8006`. The A1 alias matches
+  [the paired latches on Shui Hu Zhuan](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L168-L171).
+  Both boards also use 8 KiB of [backup RAM](#backup-ram-without-a-header).
+* Meng Huan Shui Guo Pan – 777 Casino (`42DC03E4`, `0000/F8D9`)
+  reads all four even addresses from Z80 `$8000` through `$8006`.
+  Use the provisional [fixed output table](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/md_cart.c#L223-L224)
+  `$63 $98 $C9 $18`. The trace confirms the reads. It cannot prove
+  the values on the original pins.
 
 The upper pages use the [PicoDrive page values](https://github.com/notaz/picodrive/blob/master/pico/carthw.cfg#L389-L396)
 and [MAME's four documented page selections](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/rom.cpp#L604-L611).

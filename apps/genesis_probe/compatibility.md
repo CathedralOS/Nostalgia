@@ -2587,6 +2587,59 @@ press lasts six fields. Release both pads otherwise and use only P1.
   short gain at the right sideline. The default Start sequence
   leaves P1 unassigned and also shows a kickoff.
 
+## Z80 cartridge registers
+
+The Z80 trace for **Barver Battle Saga** started with a write to
+`$400004` and a read of `$400006` through the same 32 KiB bank.
+Later sample reads reached unmapped addresses including `$408018`.
+With the [cartridge latches](../../consoles/genesis/core/SRAM.md#expansion-registers)
+connected, the first four bank reads returned latch values. The
+next four reads at Z80 PC `$0175` came from ROM at `$1E8520–$1E8523`.
+The board still leaves `$408018` unmapped.
+
+Use the [controller comparisons](#controller-comparisons) with
+export NTSC and a 288,000,000 instruction limit. These are the
+Start-only results at field 1800. The movement tapes gave the same
+unmapped counts.
+
+| Image | Unmapped before | Unmapped after | Audio comparison |
+| --- | ---: | ---: | --- |
+| Barver Battle Saga | 23,896 | 0 | DAC writes rose from 23,159 to 65,505. The final second's mean signed sample across both channels changed from −1167 to −13. |
+| Meng Huan Shui Guo Pan – 777 Casino | 4 | 0 | Identical WAV. The driver reads all four fixed outputs. |
+| Shui Hu Zhuan | 0 | 0 | Identical WAV and final frame. |
+
+For longer runs start with the same nine Start presses, release
+P2 throughout and leave unlisted inputs released. Use six-field
+button presses and hold directions for the intervals shown.
+
+* **Barver and 777 Casino** — Press A every 60 fields from 1100
+  through 3680. Hold Left or Right on 4041–4200. Barver was still
+  in dialogue. Its 213,167 unmapped accesses on each branch fell
+  to zero. In 777 Casino the character moved between storefronts.
+  On the Right tape the audio file remained identical for 777 Casino
+  and changed for Barver.
+* **Barver and 777 Casino** — Instead press A every 43 fields from
+  1100 through 6346 and hold Left or Right on 6441–6600. Barver
+  showed different positions in the bedroom. In 777 Casino, Right
+  triggered a conversation and Left stayed on the street. The two
+  Right captures had 5,850,942 and 5,840,546 nonzero stereo pairs
+  respectively. Neither game reported unmapped Z80 accesses.
+* **777 Casino** — After the nine Start presses hold Right on
+  1801–1900 and Up on 2001–2100 to enter the slot room. Hold Left
+  or Right on 2340–2389 and Up on 2400–2489. Press A at 2540 and
+  2640. At 2800 Left was by the machines and Right had opened
+  dialogue. The machines themselves still need testing.
+
+On Barver at 6600 with Right and Shui Hu Zhuan at 1800 with Start
+only, changed saves survived export, import into a freshly powered
+board and reset. Both 8192-byte exports matched on the second read.
+In-game resumption remains unverified.
+
+Only Barver changed its first-million report across 1,703 files.
+The same 1,694 reached the limit and nine stopped earlier. All
+four field 6000 anchor images and sound counters matched. The
+audio changes need a hardware comparison to establish fidelity.
+
 ## Retesting later stops
 
 A sample of 1,013 pairs from the earlier FIFO sweep included 26 distinct
