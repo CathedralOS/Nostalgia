@@ -514,6 +514,41 @@ immediately. Busy timing and write protection on the chip remain
 unmodeled. The save API below returns committed bytes in device address
 order. Copy the entire board to preserve an in-flight transaction.
 
+### Codemasters and J-Cart
+
+The [port decoder](eeprom.omg) distinguishes the serial clock and data
+writes at `$300000–$37FFFF` from the pad select at `$380000–$3FFFFF`.
+The former drives SCL from D1 and SDA from D0. Reads in that range
+still select ROM. In the upper window D7 returns SDA and a write to
+D0 changes TH for both [cartridge pads](jcart.omg). On a pad-only
+board SDA stays high. Cricket boards have only the serial device.
+
+The caller supplies pressed-button masks with
+[`set_cartridge_pads`](../console.omg). The register at `$38FFFE`
+returns pad three on D0–D5, TH on D6 and pad four on D8–D13.
+The pads use the same [three-button lines](ports.omg) as P1 and P2.
+They leave the expansion port alone.
+
+| Product | Initial stack | Header checksum | Pads | Serial device |
+| --- | --- | --- | --- | --- |
+| `T-120066`, `T-123456` | Any | Any | Yes | None |
+| `00000000` | `$FFFFFFFC` | `$165E` or `$168B` | Yes | None |
+| `00000000` | `DNLD` | `$168B` | Yes | 24C08 |
+| `00000000` | `DNLD` | `$165E` | Yes | 24C16 |
+| `T-120096` | Any | Any | Yes | 24C16 |
+| `T-120106` | Any | Any | No | 24C08 |
+| `T-120146` | Any | Any | No | 24C65 |
+
+These are identification heuristics for unpaged images up to 2 MiB.
+They follow the Genesis Plus GX [board table](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/eeprom_i2c.c#L146-L156),
+[address decoding](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/cart_hw/eeprom_i2c.c#L817-L885)
+and [TH readback](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/input_hw/gamepad.c#L294-L305).
+[MAME](https://github.com/mamedev/mame/blob/master/src/devices/bus/megadrive/jcart.cpp)
+models Micro Machines 2 with a smaller 24C08 and decodes narrower
+addresses. The fitted capacity and aliased addresses need hardware
+confirmation. The [bus tests](../tests/sram.omg) cover byte lanes,
+pad select, serial acknowledgments and a save round trip.
+
 ## ROM pages
 
 The [cartridge decoder](linear.omg) follows the
