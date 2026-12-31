@@ -113,6 +113,26 @@ function startHttpServer(romMap) {
   return new Promise(resolve => {
     const srv = http.createServer((req, res) => {
       const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/roms/test_tpak.gb') {
+        const gb = new Uint8Array(32768);
+        const logo = [
+          0xCE,0xED,0x66,0x66,0xCC,0x0D,0x00,0x0B,0x03,0x73,0x00,0x83,0x00,0x0C,0x00,0x0D,
+          0x00,0x08,0x11,0x1F,0x88,0x89,0x00,0x0E,0xDC,0xCC,0x6E,0xE6,0xDD,0xDD,0xD9,0x99,
+          0xBB,0xBB,0x67,0x63,0x6E,0x0E,0xEC,0xCC,0xDD,0xDC,0x99,0x9F,0xBB,0xB9,0x33,0x3E,
+        ];
+        gb.set(logo, 0x104);
+        const title = 'POKEMON RED';
+        for (let i = 0; i < title.length; i++) gb[0x134 + i] = title.charCodeAt(i);
+        gb[0x147] = 0x13; // MBC3+RAM+BATTERY
+        gb[0x148] = 0x00; // 32 KiB
+        gb[0x149] = 0x03; // 32 KiB SRAM
+        let chk = 0;
+        for (let i = 0x134; i <= 0x14C; i++) chk = (chk - gb[i] - 1) & 0xFF;
+        gb[0x14D] = chk;
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
+        res.end(Buffer.from(gb));
+        return;
+      }
       if (u.pathname.startsWith('/roms/')) {
         const key = decodeURIComponent(u.pathname.slice('/roms/'.length));
         const fp = romMap.get(key);
@@ -177,8 +197,16 @@ async function launchBrowser(userDataDir) {
   });
 
   const debugPort = new URL(wsBrowserUrl).port;
-  const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
-  const pageTarget = targets.find(t => t.type === 'page') || targets[0];
+  let pageTarget = null;
+  for (let i = 0; i < 50; i++) {
+    try {
+      const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+      pageTarget = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl) || targets.find(t => t.webSocketDebuggerUrl);
+      if (pageTarget) break;
+    } catch {}
+    await sleep(100);
+  }
+  if (!pageTarget) throw new Error('Timed out waiting for Brave page target');
   return { proc, debugPort, pageWsUrl: pageTarget.webSocketDebuggerUrl };
 }
 
@@ -363,13 +391,154 @@ async function runGame(cdp, port, game, opts) {
   };
 }
 
+async function runPersistenceSuite(cdp, port) {
+  const errors = [];
+  const onConsole = p => {
+    if (p.type === 'error') errors.push(`console.error: ${p.args.map(a => a.value ?? a.description ?? '').join(' ')}`);
+  };
+  const onException = p => {
+    const desc = p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || 'exception';
+    errors.push(`exception: ${desc}`);
+  };
+  const onLog = p => {
+    if (p.entry?.level === 'error') errors.push(`log.error: ${p.entry.text}`);
+  };
+  cdp.on('Runtime.consoleAPICalled', onConsole);
+  cdp.on('Runtime.exceptionThrown', onException);
+  cdp.on('Log.entryAdded', onLog);
+
+  const waitBoot = async (romPath) => {
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await sleep(150);
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/nus001.html?rom=${encodeURIComponent(romPath)}` });
+    return await cdp.evalJson(`(async () => {
+      const t0 = performance.now();
+      while (performance.now() - t0 < 20000) {
+        const s = window.__nostalgiaStudio;
+        if (s && s.app && s.state && s.romHash() !== 0 && !Number(s.app.is_fast_booting(s.state))) {
+          const w = Number(s.app.l2_cmd_words ? s.app.l2_cmd_words(s.state) : 0);
+          if (w > 0 || Number(s.app.vi_has_visible_pixels(s.state)) !== 0) {
+            return { ok: true, hash: s.romHash(), ms: performance.now() - t0 };
+          }
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+      return { ok: false, hash: window.__nostalgiaStudio ? window.__nostalgiaStudio.romHash() : 0 };
+    })()`);
+  };
+
+  console.log('\n=== NUS-001 Real Browser Persistence, Savestate, Rumble & Transfer Pak Audit ===');
+
+  // 1. IndexedDB Save-RAM persistence across full page reload (real checksum-valid SM64 EEPROM Slot A!)
+  const b1 = await waitBoot('/roms/sm64.z64');
+  if (!b1.ok) throw new Error('SM64 failed to boot for persistence test');
+  const writeRes = await cdp.evalJson(`(async () => {
+    const s = window.__nostalgiaStudio;
+    // Build a genuine checksum-valid SM64 56-byte EEPROM Slot A (primary @ 0x00, backup @ 0x38)
+    // so SM64's boot EEPROM integrity check accepts & preserves the save file!
+    const eep = new Uint8Array(512);
+    const slot = new Uint8Array(56);
+    slot[0x0B] = 0x01; // VALID_SAVE_FILE flag
+    slot[0x0C] = 0x7F; // Bob-omb Battlefield stars
+    slot[0x0D] = 0x7F; // Whomp's Fortress stars
+    slot[0x0E] = 0x55; // Distinctive pattern
+    slot[0x34] = 0x44; // 'D'
+    slot[0x35] = 0x41; // 'A'
+    let sum = 0;
+    for (let i = 0; i < 0x36; i++) sum = (sum + slot[i]) & 0xFFFF;
+    slot[0x36] = (sum >> 8) & 0xFF;
+    slot[0x37] = sum & 0xFF;
+    eep.set(slot, 0x00);
+    eep.set(slot, 0x38);
+    const ok = await s.writeSaveBytes(eep);
+    return { ok, hash: s.romHash(), sum };
+  })()`);
+  const b2 = await waitBoot('/roms/sm64.z64');
+  if (!b2.ok) throw new Error('SM64 failed to reload for IndexedDB save check');
+  const readRes = await cdp.evalJson(`(async () => {
+    const s = window.__nostalgiaStudio;
+    const got = s.readSaveBytes(112);
+    const ok = got.length === 112
+      && got[0x0B] === 0x01 && got[0x0C] === 0x7F && got[0x0D] === 0x7F && got[0x0E] === 0x55
+      && got[0x34] === 0x44 && got[0x35] === 0x41
+      && got[0x38 + 0x0B] === 0x01 && got[0x38 + 0x34] === 0x44 && got[0x38 + 0x35] === 0x41;
+    return { len: got.length, ok, flags: got[0x0B], stars0: got[0x0C], magic: String.fromCharCode(got[0x34], got[0x35]) };
+  })()`);
+  const idbPass = writeRes.ok && readRes.ok;
+  console.log(`  [${idbPass ? 'PASS' : 'FAIL'}] IndexedDB Save Persistence across reload: hash=${writeRes.hash} len=${readRes.len} magic=${readRes.magic} stars0=0x${(readRes.stars0 || 0).toString(16)}`);
+  if (!idbPass) errors.push(`IndexedDB save mismatch: ${JSON.stringify(readRes)}`);
+
+  // 2. F5/F9 Quick Savestate persistence across full page reload
+  const qsSave = await cdp.evalJson(`(async () => {
+    const s = window.__nostalgiaStudio;
+    s.app.prof_set_enabled(s.state, 1);
+    await new Promise(r => setTimeout(r, 800));
+    const ptr = Number(s.app.prof_stats_ptr(s.state));
+    const readFrames = () => Number(new BigUint64Array(s.app.memory.buffer, ptr, 16)[0]);
+    const fSave = readFrames();
+    const okSave = await s.quickSave(1);
+    await new Promise(r => setTimeout(r, 1200));
+    const fAdv = readFrames();
+    return { okSave, fSave, fAdv };
+  })()`);
+  const b3 = await waitBoot('/roms/sm64.z64');
+  if (!b3.ok) throw new Error('SM64 failed to reload for F5/F9 savestate check');
+  const qsLoad = await cdp.evalJson(`(async () => {
+    const s = window.__nostalgiaStudio;
+    s.app.prof_set_enabled(s.state, 1);
+    await new Promise(r => setTimeout(r, 400));
+    const okLoad = await s.quickLoad(1);
+    // Step 2 frames so prof_stats refreshes from restored console
+    await new Promise(r => setTimeout(r, 250));
+    const ptr = Number(s.app.prof_stats_ptr(s.state));
+    const fAfter = Number(new BigUint64Array(s.app.memory.buffer, ptr, 16)[0]);
+    return { okLoad, fAfter };
+  })()`);
+  const qsPass = qsSave.okSave && qsLoad.okLoad && (qsSave.fAdv > qsSave.fSave) && (qsLoad.fAfter >= qsSave.fSave) && (qsLoad.fAfter < qsSave.fSave + 40);
+  console.log(`  [${qsPass ? 'PASS' : 'FAIL'}] F5/F9 Quick Savestate across reload: saved@f${qsSave.fSave} adv@f${qsSave.fAdv} restored@f${qsLoad.fAfter}`);
+  if (!qsPass) errors.push(`F5/F9 quick savestate failed: ${JSON.stringify({ qsSave, qsLoad })}`);
+
+  // 3. Rumble Pak WASM export + Port 1 controller pak switching
+  const rumbleRes = await cdp.evalJson(`(() => {
+    const s = window.__nostalgiaStudio;
+    const hasExport = typeof s.app.get_rumble_active === 'function';
+    const swOk = s.setControllerPak(0, 2); // RumblePak
+    const val = s.rumbleActive();
+    return { hasExport, swOk, val };
+  })()`);
+  const rumblePass = rumbleRes.hasExport && rumbleRes.swOk && (rumbleRes.val === 0 || rumbleRes.val === 1);
+  console.log(`  [${rumblePass ? 'PASS' : 'FAIL'}] Rumble Pak Export & Pak Switch: export=${rumbleRes.hasExport} switch=${rumbleRes.swOk} active=${rumbleRes.val}`);
+  if (!rumblePass) errors.push(`Rumble check failed: ${JSON.stringify(rumbleRes)}`);
+
+  // 4. NUS-019 Transfer Pak (.gb/.gbc) loading on Pokemon Stadium 2 (both direct & drop-routed)
+  const b4 = await waitBoot('/roms/stadium2.z64');
+  if (!b4.ok) throw new Error('Pokemon Stadium 2 failed to boot for Transfer Pak check');
+  const tpakRes = await cdp.evalJson(`(async () => {
+    const s = window.__nostalgiaStudio;
+    const directOk = await s.loadTpakFromUrl('/roms/test_tpak.gb');
+    const dropOk = await s.loadRomFromUrl('/roms/test_tpak.gb'); // Auto-routed into Transfer Pak while N64 ROM stays loaded!
+    await new Promise(r => setTimeout(r, 1500));
+    return { directOk, dropOk, hashAfterDrop: s.romHash(), txCount: s.tpakTxCount() };
+  })()`);
+  const tpakPass = tpakRes.directOk && tpakRes.dropOk && tpakRes.hashAfterDrop === b4.hash;
+  console.log(`  [${tpakPass ? 'PASS' : 'FAIL'}] NUS-019 Transfer Pak (.gb) Load & Drop-Route: direct=${tpakRes.directOk} dropRoute=${tpakRes.dropOk} n64Kept=${tpakRes.hashAfterDrop === b4.hash} tpakTx=${tpakRes.txCount}`);
+  if (!tpakPass) errors.push(`Transfer Pak check failed: ${JSON.stringify(tpakRes)}`);
+
+  console.log(`Persistence/Peripheral errors: ${errors.length}`);
+  if (errors.length > 0) {
+    for (const e of errors) console.error('  ERR:', e);
+    return false;
+  }
+  return true;
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   fs.mkdirSync(opts.outDir, { recursive: true });
 
   const selected = SHOWCASE_ROMS.filter(g => !opts.games || opts.games.has(g.id));
   const romMap = new Map();
-  for (const g of selected) romMap.set(g.id + path.extname(g.path), g.path);
+  for (const g of SHOWCASE_ROMS) romMap.set(g.id + path.extname(g.path), g.path);
 
   const { server, port } = await startHttpServer(romMap);
   const userDataDir = `/tmp/n64_brave_gauntlet_${process.pid}`;
@@ -385,6 +554,12 @@ async function main() {
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 1280, height: 720, deviceScaleFactor: 1, mobile: false,
     });
+
+    if (opts.testPersistence) {
+      const ok = await runPersistenceSuite(cdp, port);
+      if (!ok) process.exitCode = 1;
+      return;
+    }
 
     console.log(`\n=== NUS-001 Real Headless Chromium (Brave) WebGPU Gauntlet (${selected.length} titles) ===`);
     console.log('-------------------------------------------------------------------------------------------------------------------');
