@@ -168,6 +168,26 @@ observed storage. Physical capacity and mirroring still need confirmation.
 
 See the [readback and controller checks](../../../apps/genesis_probe/compatibility.md#odd-byte-backup-ram).
 
+### Save windows detected during play
+
+These eight images lack a usable save descriptor. The address spans
+agree with the SRAM entries in [MAME's Mega Drive catalog](https://github.com/mamedev/mame/blob/master/hash/megadriv.xml).
+The table gives **stored bytes**, one per word. Match the image CRC
+before connecting the device. The extra 768 KiB size in the header
+filter admits the Might and Magic image.
+
+| Image | Capacity | Observed accesses |
+| --- | --- | --- |
+| NBA Live 98 (USA) | 8 KiB | Tests and restores the byte at `$203FFF`. NBA Live 95–97 declare this range on the odd lane. |
+| Starflight (USA, Europe) and Rev A | 8 KiB | Writes 4096 odd bytes from `$201001` through `$203FFF`. |
+| PGA Tour Golf (PGA07) | 8 KiB | Combines word transfers with odd-byte writes and reads through `$203F7D`. The catalog identifies an 8 KiB CXK5864. |
+| ATP Tour Championship Tennis (July 19, 1994) | 8 KiB | Initializes all 8192 odd bytes through `$203FFF`. |
+| Might and Magic – Gates to Another World | 8 KiB | Writes odd bytes across `$200001–$203FFF`. |
+| NHL 98 (USA) | 32 KiB | Scans 32768 positions through `$20FFFF`, then writes words up to `$20FFFE` on first use. |
+| World Pro Baseball 94 (Taiwan) | 32 KiB | Reads through `$20FFFF` and writes words in `$200000–$20293C`. The lane assignment is provisional. |
+
+See the [cold boot comparisons](../../../apps/genesis_probe/compatibility.md#save-windows-after-a-cold-boot).
+
 ## Development cartridges with large saves
 
 From August 10, the NFL '95 development images below use a 2 MiB ROM and an independent

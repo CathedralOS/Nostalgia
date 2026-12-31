@@ -3722,8 +3722,8 @@ path before diagnosing the sound chips.
   after 33,092,211 instructions. A separate `--series` run reproduced
   all 11 completed pictures and an address error at PC `$05E5D8`,
   opcode `$20D9`, address `$010201`. Right reached 3600. The same
-  result persisted on `c255cc6b`. Trace how the copy routine acquired
-  an odd address during the menu transition.
+  result persisted on `c255cc6b`. The [save window retest](#save-windows-after-a-cold-boot)
+  cleared the stop.
 * 16 Zhang Mahjong II stopped on both branches before the direction
   changed. The [cartridge fix](#partial-cartridge-outputs) on
   `c255cc6b` cleared this stop in a targeted retest. All 1,703
@@ -3750,6 +3750,42 @@ different tiles at 3000, 3300 and 3600. Both runs recorded FM, DAC
 and PSG activity with no unmapped Z80 accesses. This demonstrates
 tile selection movement. A completed hand and audio fidelity still
 need verification.
+
+## Save windows after a cold boot
+
+NBA Live 98 (USA) tests `$203FFF` at `$0560FA`. With no save memory,
+the fallback also fails and the game stores a negative base at
+`$FFEF54`. The player record reader at `$054DF4` returns without
+filling the destination. The caller masks a stale word to `$1FF`,
+then uses the resulting table entry as a copy address. Connecting
+the [cartridge RAM](../../consoles/genesis/core/SRAM.md#save-windows-detected-during-play)
+lets both `move-left-3600` and `move-right-3600` runs reach setup
+without changing 68000 address errors.
+
+For each image below, run `move-left-3600` on export NTSC from blank
+RAM. Export the save with `export_sram`, power the board again,
+call `import_sram` before stepping, then repeat the same input.
+Local bus counters count byte and word transfers separately. All
+eight runs reached 3600 twice. The exported buffer, the reloaded
+buffer and the final save had matching CRCs within each pair.
+
+| Image | First run writes (odd byte / word) | After reload (odd byte / word) |
+| --- | ---: | ---: |
+| NBA Live 98 | 12 / 9329 | 12 / 441 |
+| NHL 98 | 4 / 47976 | 0 / 0 |
+| ATP Tour Championship Tennis, July 19 beta | 8192 / 0 | 0 / 0 |
+| PGA Tour Golf, PGA07 | 56 / 5468 | 0 / 1454 |
+| Might and Magic – Gates to Another World | 16304 / 0 | 0 / 0 |
+| Starflight, original and Rev A, each | 4096 / 0 | 4096 / 0 |
+| World Pro Baseball 94 | 0 / 4271 | 0 / 4271 |
+
+Five images skipped some initialization on reload. Both Starflight
+revisions and World Pro Baseball repeated their writes. All eight
+still need a changed record saved and restored through the game UI.
+
+All 1,703 default million-instruction reports matched `9aed446c`
+with the same eight early stops. The four 6000-field anchor replays
+also matched their previous pictures and probe logs.
 
 ## Remaining groups
 
