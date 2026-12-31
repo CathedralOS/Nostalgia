@@ -329,6 +329,12 @@ reserves the files before opening each cartridge. A failed pair may leave
 empty or partial output. Later images still run and the batch returns 11
 if any pair failed. A new invocation requires a fresh directory.
 
+For a CPU stop (`status=6`), the branch line includes the PC, opcode,
+access address and reason from the single-run report. A stop before
+the fork appears on both lines. After the fork check each line
+independently. `--coverage` accepts older logs without these details
+and leaves the failed branch's PCM field count empty in either case.
+
 Successful `First` and `Second` lines also summarize the
 [mixed stereo output](activity.omg). These measurements cover the
 shared prefix and every completed video field on that branch,

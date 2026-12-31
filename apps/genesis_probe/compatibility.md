@@ -5188,6 +5188,31 @@ now stand at 1417 paths with some difference (1381 payloads), 264
 matches (256 payloads) and six stops. Menu changes and the experimental
 X-Men 2 configuration are still included.
 
+## Reproducing the six stops
+
+Use export NTSC and `--pairs 120` with `resume-left-3600.pad` and
+`resume-right-3600.pad`. All six stop before the first directional
+input. Both branches agree with an independent `--series 120 3600`
+run using the left tape and 288,000,000 instructions. The addresses
+below are hexadecimal.
+
+| Image | Field | PC | Opcode | Address | Reason |
+| --- | ---: | --- | --- | --- | --- |
+| NFL '95, August 17 Alt 1 | 3 | 00203300 | 4E75 | 001BBA69 | Address error |
+| Jurassic Park Rampage Edition, June 22 | 25 | 001F59C0 | 2F74 | 00C0003F | Address error |
+| Ship prototype | 411 | 0000D002 | 4279 | 00C00000 | Read fault |
+| Command & Conquer | 456 | 0017F37C | 2028 | 00186329 | Address error |
+| Streets of Rage 3, March 17 | 1136 | 000022E2 | 24D9 | 00288C29 | Address error |
+| Beavis and Butt-Head beta | 1783 | 0001E4EE | 3A18 | 00800000 | Read fault |
+
+To test the menu path, press Start at 300 and 550 for six fields each,
+with Up for eight fields at 435. Ship selects one player and still
+stops at 571, the same 21-field delay as the default two-player start.
+Down in place of Up leads to a working options screen. Command &
+Conquer stops at 616 with either direction, 66 fields after Start.
+Using A or C instead of the second Start leaves the four landmarks
+on screen through 2400. None of these menu paths demonstrates play.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
