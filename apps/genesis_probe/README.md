@@ -338,6 +338,16 @@ These columns help select captures for inspection. A moving menu or a
 fade can change every picture. Verify movement in play and listen to
 the sound before assigning a compatibility rating.
 
+To inspect pairs with zero differences, append a new directory path
+after the count. The reviewer copies the final P6 picture from each
+complete matching pair at its original resolution. The extra `still`
+column maps the original pair number to the file in that directory.
+For example, `still` 3 means `00003.ppm`. Numbering starts at 1 and
+skips differing pairs (0) and invalid pairs (empty). A write failure
+marks this and subsequent matches `error` and makes the command fail.
+Keep these pictures local. Check `p1` and `p2` before interpreting a
+match, since identical tapes can also produce identical pictures.
+
 ### Compare two recordings
 
 Use the [replay tool](replays/main.omg) with the capture interval
