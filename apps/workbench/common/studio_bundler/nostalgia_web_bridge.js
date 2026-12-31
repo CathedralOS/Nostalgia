@@ -350,21 +350,6 @@ function createNostalgiaWebBridge(app, state, host) {
     quickSave: quickSave,
     quickLoad: quickLoad,
     loadRomFromUrl: loadRomFromUrl,
-    rumbleActive: function () { return typeof app.get_rumble_active === 'function' ? Number(app.get_rumble_active(state)) : 0; },
-    setControllerPak: function (port, kind) { return typeof app.set_controller_pak === 'function' ? Number(app.set_controller_pak(state, Number(port) || 0, Number(kind) || 0)) !== 0 : false; },
-    tpakTxCount: function () { return typeof app.tpak_tx_count === 'function' ? Number(app.tpak_tx_count(state)) : 0; },
-    loadTpakFromUrl: async function (url) {
-      if (!url || typeof app.tpak_buf_ptr !== 'function' || typeof app.load_tpak_rom !== 'function') return false;
-      const resolved = new URL(url, location.href);
-      if (resolved.origin !== location.origin) return false;
-      const resp = await fetch(resolved.href);
-      if (!resp.ok) return false;
-      const buf = new Uint8Array(await resp.arrayBuffer());
-      const cap = Number(app.tpak_buf_cap(state));
-      if (buf.length < 32768 || buf.length > cap) return false;
-      new Uint8Array(app.memory.buffer, Number(app.tpak_buf_ptr(state)), buf.length).set(buf);
-      return Number(app.load_tpak_rom(state, buf.length)) !== 0;
-    },
     diagram: diagram,
     uploadGpu: uploadGpu,
     uploadGl: uploadGl,
