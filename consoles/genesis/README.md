@@ -4,12 +4,18 @@
 
 Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video ports and DMA timing, or the [sound driver](core/audio/sound.omg) for the Z80 and audio devices. The [audio buffer](core/audio/audio.omg) holds the samples for each field.
 
+The [SVP cartridge](core/svp/README.md) adds an SSP1601 and
+128 KiB of shared DRAM. Its DSP and memory live in each cartridge
+mapping. The extra storage also increases the size of an ordinary
+console snapshot, even when the DSP is inactive.
+
 ## Run the checks
 
 For the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks)
 use a sibling Silicon checkout with the following support.
 
 * `memory/two_wire_eeprom.omg` and [`memory/spi_eeprom.omg`](https://github.com/CathedralOS/Silicon/pull/152)
+* [`processors/ssp1601`](https://github.com/CathedralOS/Silicon/pull/167)
 * `processors/z80` and MC68000 ABCD, SBCD, RESET, STOP and `step_with_tas`
 * MC68000 [line A and F](https://github.com/CathedralOS/Silicon/pull/155),
   [zero divide](https://github.com/CathedralOS/Silicon/pull/162) and

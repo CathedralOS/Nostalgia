@@ -33,7 +33,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_gameplay_branches(self):
         tapes = dict(replays.gameplay())
-        self.assertEqual(len(tapes), 34)
+        self.assertEqual(len(tapes), 37)
         for title, fields, first, duration in (
             ("phantom", 5400, 4701, 700),
             ("frankenstein", 5400, 4701, 700),
@@ -101,6 +101,24 @@ class ReplayTests(unittest.TestCase):
                              tapes["blockbuster-right-6300"])
             self.assertEqual(tapes[f"zany-second-{side}-5700"][:7800],
                              tapes["zany-pull-left-3900"])
+
+    def test_racing(self):
+        tapes = dict(replays.racing())
+        left = tapes["virtua-left-4500"]
+        right = tapes["virtua-right-4500"]
+        self.assertEqual(len(left), 9000)
+        self.assertEqual(left[:4580], right[:4580])
+        for tape, direction in ((left, replays.LEFT), (right, replays.RIGHT)):
+            self.assertFalse(any(tape[1::2]))
+            self.assertEqual(tape[2398], replays.START)
+            for field in range(1700, 4501):
+                buttons = replays.BUTTON_B
+                if 2291 <= field <= 2376 or 2911 <= field <= 2975 or 3801 <= field <= 3885:
+                    buttons |= direction
+                if 3500 <= field <= 3505:
+                    buttons |= replays.BUTTON_A
+                self.assertEqual(tape[2 * (field - 1)], buttons)
+        self.assertEqual(tapes["virtua-right-9600"], right + bytes((16, 0)) * 5100)
 
     def test_recorded_inputs(self):
         # Hashes of the original local comparison and anchor recordings.

@@ -191,6 +191,15 @@ rows, with a zero-based row diagnostic. Those failures create no image.
 Code 9 indicates a create, write or close failure. A failed write or close
 can leave a partial new file.
 
+### Check the cartridge processor
+
+Frame, series and audio runs with an [SVP cartridge](../../consoles/genesis/core/svp/README.md)
+print an additional `SVP` line before the Z80 report. Check the DSP
+retirement count, word PC, command and flags. An `unsupported` word
+indicates the DSP stopped even if the main CPU reached its limit.
+The [race comparison](compatibility.md#virtua-racing) uses the
+`virtua-left-4500` and `virtua-right-4500` tapes.
+
 ### Schedule a board reset
 
 In frame, series or audio mode, use `--reset N` for a single
@@ -234,7 +243,8 @@ python apps/genesis_probe/split_series.py build/route.ppm build/genesis/checkpoi
 Use `--gameplay` for the [five menu follow-ups](compatibility.md#menu-follow-up),
 [HardBall III](compatibility.md#hardball-iii),
 [Sensible Soccer](compatibility.md#region-and-menu-checks),
-[Blockbuster and NBA Jam TE](compatibility.md#acclaim-tournament-boards)
+[Blockbuster and NBA Jam TE](compatibility.md#acclaim-tournament-boards),
+[Virtua Racing](compatibility.md#virtua-racing)
 and the [delayed audio checks](compatibility.md#delayed-audio) in place
 of the default ten recordings. Use `--pal` for Sensible Soccer. Store the output
 locally. A 320×224 picture occupies 215,055 bytes. The splitter needs

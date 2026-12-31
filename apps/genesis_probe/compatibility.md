@@ -18,17 +18,17 @@ fresh board per image. Compare the first stop, PC, retired instructions,
 clock count and opcode for each matching payload. Keep the file names,
 member names and payload hashes in a local inventory.
 
-| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Entry records | Vector 4 | NTSC V30 | SMW64 | Ya Se | Latest unique payloads |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,688 | 1,691 | 1,692 | 1,693 | 1,694 | 1,650 |
-| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 3 | 3 | 3 | 3 |
-| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 2 | 2 | 2 | 2 |
-| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 1 | 1 | 1 | 1 | 1 |
-| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 3 | 3 |
-| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Outcome | Z80 | VDP | SBCD | Buses | RESET and STOP | Image loading | ROM pages | HV counter | Save devices | Port and DMA decode | Video modes and FM | Cartridge registers | /TIME and BUSACK | LK3 banks | TAS and VINT | T-5740 and CD port | Serial and I/O | SF boards | Line A and F | Split ROM | Addressed records | Empty expansion | SMD | Extended ROM | Lock-on | Zero divide | Entry records | Vector 4 | NTSC V30 | SMW64 | Ya Se | SVP | Latest unique payloads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Instruction limit | 1,304 | 1,343 | 1,345 | 1,533 | 1,547 | 1,568 | 1,572 | 1,576 | 1,587 | 1,593 | 1,603 | 1,623 | 1,637 | 1,643 | 1,645 | 1,650 | 1,651 | 1,653 | 1,661 | 1,663 | 1,667 | 1,680 | 1,681 | 1,682 | 1,683 | 1,685 | 1,688 | 1,691 | 1,692 | 1,693 | 1,694 | 1,695 | 1,651 |
+| Write fault | 228 | 177 | 177 | 44 | 44 | 46 | 44 | 44 | 38 | 33 | 23 | 19 | 16 | 10 | 10 | 10 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 3 | 3 | 3 | 2 | 2 |
+| Read fault | 105 | 117 | 117 | 51 | 51 | 51 | 52 | 48 | 43 | 42 | 42 | 26 | 15 | 15 | 15 | 15 | 15 | 13 | 13 | 13 | 13 | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 2 | 2 | 2 | 2 | 2 |
+| Unsupported instruction | 25 | 25 | 23 | 30 | 16 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 19 | 17 | 17 | 17 | 17 | 7 | 7 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 1 | 1 | 1 | 1 | 1 | 1 |
+| Address error | 1 | 1 | 1 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 4 | 3 | 3 | 3 |
+| Division by zero | 0 | 0 | 0 | 1 | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| CPU stopped | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Image rejected or oversized | 29 | 29 | 29 | 29 | 29 | 2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 4 | 4 | 4 | 4 | 4 | 2 | 2 | 2 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Archive selection or extraction failed | 11 | 11 | 11 | 11 | 11 | 11 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 All 1,304 previous limit results matched exactly. Of 61 unique non-BIOS
 payloads that first stopped on a video port write, 38 now reached the
@@ -3154,6 +3154,48 @@ matched before the tested direction change and differed afterwards.
 The 11 WAVs matched the picture runs' sound counters. No samples
 reached the signed 16-bit limits.
 
+## Virtua Racing
+
+The USA cartridge used to stop at PC `$201F2` on a word write to
+`$A15006` after 148,292 instructions. With the
+[SVP board](../../consoles/genesis/core/svp/README.md), it reached the
+million at `$FF0010`. This was the only changed report among 1,703
+images compared with `b664cf15`. The Sonic, Ristar, Shinobi III and
+Gunstar Heroes pictures and sound counters matched at 6000.
+
+Generate the three tapes with [`replays.py --gameplay`](replays.py).
+Use export NTSC, 288,000,000 instructions and `--series 90 4500` with
+`virtua-left-4500` and `virtua-right-4500`. Both entered the Beginner
+race and held B from 1700. All 25 pictures through 2250 matched.
+Steer at 2291, 2911 and 3801 with a six-field A tap at 3500.
+
+| Field | Left | Right |
+| ---: | --- | --- |
+| 2250 | 11th, 102 km/h | 11th, 102 km/h |
+| 2340 | Turning toward the road | Turning onto the verge |
+| 2610 | 14th, 244 km/h | 15th, 191 km/h |
+| 3960 | Bridge, 166 km/h | Bridge, 220 km/h |
+| 4500 | 129 km/h | 263 km/h |
+
+Continue Right under power with `virtua-right-9600` and
+`--series 300 9600`. All common samples through 4500 matched.
+At 7200 the second lap was underway with a first lap of 1:27.40.
+The timer expired and the result showed 16th place at 9000.
+The Sega logo returned by 9600 after 2,299,979,859 DSP instructions.
+Another tape with repeated Start presses showed pause and resume.
+
+The 4500-field Right WAV contained 4,000,178 stereo frames. FM
+and DAC were active. The last second varied and no sample hit the
+signed 16-bit limits. SVP and Z80 reports matched the video run.
+Five runs covered 182 pictures with no DSP instruction stop or
+unmapped Z80 transfer.
+
+For a local Genesis Plus GX comparison, keep the top three bits of
+each RGB channel. The Right pictures matched exactly at 180, 900
+(black), 1350, 1710, 2250 and 2610. At 1800, 2340, 3060, 3960 and
+4500 they matched the preceding reference field instead. Timing,
+audio fidelity, other courses and two-player operation remain open.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
@@ -3171,7 +3213,9 @@ first MiB. Line A at `$1A2274` then dispatches to the loop at
 `$200`. The 64 KiB selector above would leave that call target
 unchanged. The cartridge wiring remains unresolved.
 
-Of nine NTSC files stopping early, one is firmware and three are provisionally
-classified as utilities or peripheral software. The other five include
-four beta labels, two with [verified lane layouts](#explicit-lane-replays).
-All images loaded, including duplicates and firmware.
+Of eight NTSC files stopping early, one is firmware and three are provisionally
+classified as utilities or peripheral software. The other four have beta
+labels. Using the [verified lane layouts](#explicit-lane-replays) on two
+of them raises the instruction-limit count from 1,695 to 1,697.
+All images loaded, including duplicates and firmware. These counts
+do not establish gameplay.
