@@ -79,6 +79,24 @@ PIOREAD_STREAM_EX also uses the window and may request only part of a sector. Th
 
 When Dreamcast execution stops on an unsupported `0xFxxx` instruction, the probe prints the SH-4 floating-point control register (FPSCR), communication register (FPUL) and exception event register (EXPEVT). Use FPSCR to distinguish single and double precision. EXPEVT can describe an earlier exception. The probe reads these registers without retrying the instruction.
 
+### Dreamcast sweep and replay
+
+Run `nostalgia_chd_probe --sweep <disc-directory> <plan> [first-row]`. Each row starts a fresh direct-entry session with a new console, memory and private flash. Keep plans and output local. The probe prints the row, the usual device diagnostics and a final verdict for each attempt. It continues after a failed row and exits with a failure if any attempted row failed.
+
+The [plan reader](sweep/plan.omg) accepts a nonempty UTF-8 file up to 4 MiB, without a BOM or header. Use LF or CRLF and one space between fields. The rest of the line is a single CHD filename, including any spaces or commas. Choose one of these forms per line.
+
+```text
+steps profile chd_sha1 - filename.chd
+steps profile chd_sha1 pc width height argb_sha256 filename.chd
+```
+
+- Use a decimal budget from 1 through 4294967295. The probe checks the 40 hexadecimal digits of the SHA-1 stored in the CHD v5 header before opening the disc. This checks identity only. It does not verify the entire image.
+- All profiles use `--gdrom-g2apro-zero-pad-extended --with-flash`. Use `base` for those options alone, `sq` for zero-filled store queues, `font` for the synthetic ROM font vector or `both` for both additions. See the [board assumptions](../../consoles/dreamcast/README.md).
+- A dash requests discovery. `Sweep observed` includes early guest faults and blank fields. A nonuniform field produces an ARGB SHA-256. Inspect the [field capture](#dreamcast-field-capture) for recognizable game content before using it as a reference.
+- For regression checks enter the stop PC as eight hexadecimal digits without a prefix, the width and height in decimal and the digest as 64 hexadecimal digits. `Sweep matched` requires a budget stop at that exact tick and PC, matching dimensions and identical nonuniform composed pixels. Opaque replay is unavailable in this mode.
+
+To resume, supply the one-based number of the first row to rerun, including an interrupted row. Earlier rows are skipped without a verdict. Keep the plan and binaries unchanged when combining partial logs. Use disjoint plan files for concurrent runs.
+
 ### Dreamcast field capture
 
 Append `--dump-field` to an explicit GD-ROM budget and profile to sample the displayed field at the stop. Use `--dump-opaque` separately to replay the current PowerVR list without the translucent layer. Both support up to 4,294,967,295 steps and are mutually exclusive with tracing. Replay copies VRAM into the now idle sector workspace after execution. It requires matching RGB565 display and render targets and a valid list. It reports the scene as an opaque replay because the current list may differ from the last completed draw.
