@@ -5593,6 +5593,52 @@ and six stops. The audio totals are unchanged. Each image counts once
 regardless of the number of controller configurations. These totals
 still include menu changes and brief responses.
 
+## Getting past setup and long introductions
+
+These 23 images previously gave matching pictures. Generate the
+[gameplay tapes](README.md#generate-the-regression-tapes) and use
+`--pairs` with each stem's left and right files. For example,
+`chapter` uses `chapter-left-10800.pad` and `chapter-right-10800.pad`.
+Only P1 changes. Use NTSC except for Shane Warne Cricket (`--pal`).
+The split is the first different input field. The last column gives
+the first different sampled field and what changed in the pictures.
+
+| Tape | Fields | Interval | Split | First difference and observation |
+| --- | ---: | ---: | ---: | --- |
+| congo | 3000 | 30 | 1001 | 1020 in the June 29 Street Smart beta. The fighters move and attack before both runs lose the opening match. The later `spar` split missed it. |
+| lanes | 4200 | 40 | 2950 | 2960 in Championship Pool and Roger Clemens' MVP Baseball. The cue moves on the Freestyle table. In baseball one branch reaches fielding while the other stays with the pitcher and catcher. |
+| innings | 4200 | 40 | 3100 | 3320 in Brian Lara Cricket and 3120 in Brian Lara Cricket 96 and Shane Warne Cricket. Down at 540 selects Quick Start. A advances into play. The deliveries differ, with 15, 28 and 24 different pictures respectively. |
+| patrol | 4800 | 50 | 3170 | 3200 in Doom Troopers. Start at 2770 resumes play. Right climbs past enemies in the jungle while Left stays near the opening encounter. The last 33 pictures differ. |
+| racket | 4800 | 60 | 3270 | 3300 in Wimbledon Championship Tennis and its beta. Start on P2 at 1130 and C on both controllers get through player selection. P1 changes position during play and scoring advances to the next game. |
+| grass | 4800 | 60 | 3380 | 3420 in Andre Agassi Tennis, its August beta and Jennifer Capriati Tennis. The near player moves to opposite sides of the court. At 3480 in Championship Bowling the ball takes different paths. |
+| bridge | 6200 | 50 | 5580 | 5600 in Super Skidmarks. With B held since 3400 and identical earlier turns, steering changes all 13 remaining samples in both NTSC and PAL. |
+| chapter | 10800 | 120 | 7680 | 7800 in Ys III and its beta (street conversation versus walking past a sign), 7920 in Sword of Vermilion and its Sega Channel release (town versus stream), 8640 in Light Crusader and 8760 in its June beta (courtyard versus throne room). |
+| courtyard | 16800 | 140 | 14030 | 14140 in the February Landstalker beta and 14840 in the US and Sega Channel releases. The shorter `chapter` runs ended during the story. Here one path returns toward the platform while the other stays near the cave. |
+
+For Super Skidmarks, compare `bridge-idle-6200.pad` with
+`bridge-drive-6200.pad` separately. B alone at 3400 changes 56 of
+124 samples from 3450 in both regions. In NTSC the idle run stays at
+Continue/Quit. In PAL it stays near the start while the car driven
+with B crosses the bridge. Use the later steering test for the library
+comparison. Brian Lara Cricket 96 also responds in PAL at 3120.
+Count each file once.
+
+Both branches of 22 images had varying PCM at or after the split.
+In Jennifer Capriati Tennis the last variation on both sides was at
+3173, before the split at 3380. The players and ball still moved.
+Check sound during a return before drawing a conclusion. The WWF
+WrestleMania arcade beta stayed silent with an empty ring and changing
+lights on `racket`. The June X-Perts beta changed tactical selections
+on `lanes`. Keep the previous rows for these two.
+
+The [library comparison](#audio-coverage-across-the-library) now has
+1503 differing paths (1465 distinct payloads), 178 matching paths
+(172 payloads) and six stops. Of the 1681 completed pairs, 1603 had
+varying PCM on both sides at or after the input split, 51 only met the
+two-sided audio check earlier and 27 had no variation. The picture
+totals include earlier menu responses. They do not establish sustained
+play, correct sound or save support.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
