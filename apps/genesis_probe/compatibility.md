@@ -2268,11 +2268,63 @@ input. Thirteen pairs differed at every sample through 6000. October 1,
 October 21 and November 29 differed at 14 of 15. Some branches reached
 fights or goals. The November 28 Right branch ended on a blank picture
 after visible play at 5880. All 32 branches had FM and DAC activity,
-varying PCM at 6000 and zero unmapped Z80 accesses. This checks early
-control only. Check recovery from stoppages, full games, other
-controllers and sound quality separately.
+varying PCM at 6000 and zero unmapped Z80 accesses.
+
+Continue the Right branch with `rink-left-9600.pad` and
+`rink-right-9600.pad` at the same interval. The November 28 build
+showed a faceoff again at 6120. The two tapes first differ at 7300.
+Eleven builds diverged on the ice at 7320, September 29, November 28,
+November 29 and retail at 7440, and November 21 at 7560. From that
+point every sampled pair differed through 9600. All 32 branches
+had changing pictures and varying PCM at 9600, active FM and DAC,
+and zero unmapped Z80 accesses. Full games, other controllers and
+sound quality still need checking.
 
 ## World Championship Soccer II
+
+### Controller replays for all 20 USA builds
+
+Generate the pairs with `--gameplay`. Append `-left-FIELDS.pad` and
+`-right-FIELDS.pad` to each stem using the field count in that column.
+Use interval 80 for both `--pairs` and `--review` when testing P1.
+Repeat with the P2 pair at interval 50. P2 comparisons continue the
+P1 Left run with P1 released. Dates refer to 1994.
+
+| Builds | P1 stem | Fields | P2 stem | Fields |
+| --- | --- | ---: | --- | ---: |
+| January, February 22 and 23 | `kick-early` | 4320 | `kick-early-p2` | 5400 |
+| February 28 through March 4, including March 3 Alt 1 | `kick-late` | 4720 | `kick-late-p2` | 5800 |
+| March 9 through March 30 including both Alt 1 builds, plus retail | `kick` | 4320 | `kick-p2` | 5400 |
+
+For the first three builds, use B at 1060 to enter team selection.
+After selecting Sweden and Saudi Arabia, use B on both pads to
+confirm formations. Skip the later Start presses used in the
+[exhibition recipe](#two-player-exhibition). With those added,
+the February 22 and 23 builds showed stationary players and neither
+direction comparison changed the picture.
+
+All 20 builds showed player movement and scrolling on the pitch.
+P1 first differs at 4190 and P2 at 4321. Add 400 for the delayed
+pair. All pictures before each input change matched. Both P1 samples
+and all 22 P2 samples after the change differed on every build.
+Check P2 at 4450 (4850 delayed) before the goal sequences. Retail
+showed a 1–0 score on Right at 5400. All 80 runs had FM and DAC
+activity and zero unmapped Z80 accesses.
+
+For a second P1 check after a goal or goal kick, replace `kick` in
+the P1 stem with `restart`. Use 8000 fields (8400 for `restart-late`)
+and interval 100. Both tapes continue the corresponding P2 Left
+branch. Tap B on both pads from 5610 every 90 fields for six fields
+through the last press at 7500. Vary P1 direction from 6451. Apply
+the same 400-field offset for the delayed pair. February 28 went
+blank after a goal replay at 5800, showed a 1–0 score at midfield
+at 5900 and resumed play before the new direction change.
+All 20 builds matched up to the last sample before P1 changed
+direction. The next 16 samples differed in every pair. Players
+moved differently near the penalty area and some branches scored.
+All 40 runs had FM and DAC activity and zero unmapped Z80 accesses.
+
+### Earlier checks
 
 Six USA betas from March 1994 produced single-color pictures at field
 1800. All six recovered by 1920 without further input. On the March 3
