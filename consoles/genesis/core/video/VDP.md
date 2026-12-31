@@ -51,11 +51,14 @@ Status bit 8 means full and bit 9 means empty. The read samples the
 deadlines at the operand offset without consuming a slot. Control
 writes, rejected transfers and direct device setup bypass this queue.
 External DMA already has a [bus schedule](#memory-dma). Raw data history
-and memory contents still update at acceptance. Individual byte visibility,
+and memory contents still update at acceptance. The [whole-plane scroll
+fetch](PLANES.md#vertical-scroll-during-raster-execution) sees the pair
+from before the first change due after that fetch. Individual byte visibility,
 precise blanking slots, read contention and rescheduling outstanding
 slots after a display mode change remain approximate or unmodeled.
 The [tests](../../tests/fifo.omg) cover status, mixed targets, blanking,
-two waits in a long write and copying a full queue.
+two waits in a long write, a scroll write split by the fetch and copying
+a full queue.
 
 ## Extended VRAM addressing
 

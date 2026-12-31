@@ -87,6 +87,35 @@ video output timing. Rendering every row from an end-of-frame snapshot
 cannot recover earlier register or memory changes. The [synthetic tests](../../tests/planes.omg)
 verify digital pixel values without a cartridge or display.
 
+## Vertical scroll during raster execution
+
+In whole-plane mode the [VDP](vdp.omg) latches the first two VSRAM
+words before active display. This lets a horizontal interrupt prepare
+the next line while the current line still uses its original offsets.
+The CPU sees the live VSRAM words. At the line boundary the VDP keeps
+the completed pair for the [raster](../../raster.omg), even if the
+next fetch occurs on the same tick. Both pairs survive a pause in
+execution, including a pause between a write and the line boundary.
+The headless path advances the same state.
+
+The timing estimate follows BlastEm's [H40 slot 165](https://github.com/libretro/blastem/blob/master/vdp.c#L2690-L2698)
+and [H32 slot 243](https://github.com/libretro/blastem/blob/master/vdp.c#L2966-L2976).
+With our [H counter origin](VDP.md#timing-and-limits) these are ticks
+0 and 500 respectively. The exact hardware fetch edge still needs
+measurement. VSRAM fills advance up to a fetch before the latch is
+sampled. For CPU writes the display observes the [FIFO](fifo.omg)
+transfer slot. The first change due after the fetch preserves both
+earlier words. Later queued changes cannot overtake that word.
+For example, if a long write on an active H32 line uses slots 230
+and 510, only the first word has arrived by tick 500. See the
+[FIFO test](../../tests/fifo.omg) and the [OutRun and Top Gear 2
+captures](../../../../apps/genesis_probe/compatibility.md#outrun-and-top-gear-2).
+
+The standalone plane and sprite snapshot APIs still use current
+VSRAM. Two-cell scrolling still reads individual columns from the
+row snapshot. Mid-line changes to that mode and per-column fetch
+timing are outside this approximation.
+
 ## References
 
 Sega's [Genesis Software Manual](https://nemesis.hacking-cult.org/MegaDrive/Documentation/GenesisSoftwareManual.pdf#page=49)
