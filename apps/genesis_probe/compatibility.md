@@ -5813,6 +5813,39 @@ sides at or after the split, 47 only earlier and 27 have no variation.
 The totals include earlier menu responses. These checks leave extended
 play, sound accuracy, peripheral support and saves unverified.
 
+## FM modulation checks
+
+The [YM2612 oscillator](../../consoles/genesis/core/audio/YM2612.md#low-frequency-oscillator)
+now changes pitch and operator volume. The [chip tests](../../consoles/genesis/tests/ym2612.omg)
+exercise all eight rates, both halves of the waveform, the fractional
+pitch bit, frequency wrap, bank selection and attenuation at a fixed
+phase. A sensitivity change leaves the pitch latch and envelope intact.
+
+Repeat the [detune checks](#fm-detune-and-sound-during-play) on export
+NTSC with the same 6000-field files and the four longer input pairs.
+Every captured picture matched its corresponding earlier picture.
+The four 6000-field checks and the 7200 or 7800-field continuations
+retained their instruction counts, sound activity counts and final
+fields with varying PCM. All four long pairs still diverged in play.
+
+For cases that do change FM output, compare `raid-left-4800` and
+`raid-right-4800` at interval 60 with `--pairs` and `--review`.
+
+| Cartridge | Nonzero FM pairs before | After | Fields with varying PCM on each side |
+| --- | ---: | ---: | ---: |
+| Spider-Man and Venom Maximum Carnage | 3785161 | 3785158 | 4260 |
+| Venom and Spider-Man Separation Anxiety | 4075906 | 4075904 | 4586 |
+
+The two directions gave the same results in each game. Maximum Carnage
+was showing its cast and Separation Anxiety was cycling through demos.
+Both still had varying PCM at field 4800. CPU counts, DAC and PSG
+activity and the sampled pictures were unchanged. Repeat with
+`salvo` for DEcapAttack and Trouble Shooter through 4800 and `resume`
+for Streets of Rage 3 and Thunder Force III through 3600, all at
+interval 60. The picture streams and activity counts matched in those
+four comparisons. These counters cannot establish identical PCM or
+accuracy against a physical console.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
