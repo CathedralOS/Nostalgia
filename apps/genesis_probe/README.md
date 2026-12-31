@@ -248,6 +248,7 @@ Use `--gameplay` for the [five menu follow-ups](compatibility.md#menu-follow-up)
 [delayed audio checks](compatibility.md#delayed-audio),
 [pause and character selection](compatibility.md#pause-and-character-selection),
 [Phantasy Star II adventures](compatibility.md#phantasy-star-ii-adventures),
+[Phantasy Star II in town and on the world map](compatibility.md#phantasy-star-ii),
 [seaQuest DSV](compatibility.md#seaquest-dsv-and-chkw),
 [Soul Blade and Tekken Special](compatibility.md#fighting-game-cartridge-registers),
 [Streets of Rage 3 Stage 1 and Battle](compatibility.md#streets-of-rage-3),

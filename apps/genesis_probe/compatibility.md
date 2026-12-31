@@ -3461,6 +3461,53 @@ The earlier successful pairs need separate regression coverage.
 Differences at 1800 can be menu or demo changes. None of these
 counts alone establishes control.
 
+## Phantasy Star II
+
+Use `replays.py --gameplay` and `--series 150 6600` on export NTSC
+with `mota-left-6600` and `mota-right-6600`. The July 28 beta,
+original retail, Rev A and Steam Rev A all started a new game
+with the default name. Rolf and Nei left home together. The first
+31 samples matched within each pair. Five horizontal holds starting
+at 4661 are the only differences in input.
+
+* By 4800 the party was on opposite sides of the building.
+  At 6450 Left was near the hospital. Its sign showed an H in
+  the Steam release and a cross in the other three.
+* Right left town and reached the world map. C opened the command
+  menu in both locations. At 6600 all four Right pictures matched
+  the corresponding local Genesis Plus GX runs after retaining
+  the upper three bits per color channel. Some earlier samples
+  differed, including the transitions during the opening.
+
+All eight recordings completed with no unmapped Z80 accesses.
+Each Right WAV had 5,866,928 stereo frames, active FM and DAC,
+variation in both channels in the final second and no sample at
+either signed limit. The audio counters matched the picture runs.
+
+At 1800 all four images had initialized 8 KiB on the odd lane
+from `$200001` through `$203FFF`. Each export differed from a fresh
+board. Import into that board, reset and re-export matched byte
+for byte, including after 2400 more fields with both pads released.
+Restoring progress through Continue, battle controls and sound
+fidelity remain unverified.
+
+### Virtual Console Rev A
+
+This image reaches the first million in the checksum loop. The
+stored word at `$18E` is `$3792`, but adding the words from `$200`
+through the declared end at `$CFFFF` gives `$BD58`. The branch
+at `$250` takes the error path to `$2E6`, which fills the palette
+with red and loops at `$302`. The Z80 never started. Both the probe
+and Genesis Plus GX stayed red and silent through field 3600 with
+the usual Start presses followed by six fields of B every 70 fields
+from 1300 through 3470.
+
+Retail Rev A ends at `$BFFFF` and sums to `$3792`. Within that
+length only the declared end and 15 bytes starting at `$BFFF0`
+differ in the Virtual Console image. The Steam version also has
+a different sum, but its own code branches from `$232` to `$254`.
+The probe leaves all three images unchanged.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

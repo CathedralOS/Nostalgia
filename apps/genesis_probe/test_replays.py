@@ -33,7 +33,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_gameplay_branches(self):
         tapes = dict(replays.gameplay())
-        self.assertEqual(len(tapes), 69)
+        self.assertEqual(len(tapes), 71)
         for title, fields, first, duration in (
             ("phantom", 5400, 4701, 700),
             ("frankenstein", 5400, 4701, 700),
@@ -71,6 +71,7 @@ class ReplayTests(unittest.TestCase):
     def test_direction_holds(self):
         tapes = dict(replays.gameplay())
         for title, length, holds in (
+            ("mota", 6600, [(4661, 115), (4920, 98), (5380, 120), (5970, 156), (6260, 160)]),
             ("streets", 3600, [(2101, 130), (2400, 140), (2900, 180)]),
             ("streets", 4500, [(2701, 130), (3000, 140), (3500, 180), (3980, 170)]),
             ("bout", 4500, [(1351, 95), (1550, 105), (1870, 80), (2100, 90)]),
