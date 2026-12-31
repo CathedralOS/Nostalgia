@@ -69,12 +69,12 @@ The [synthetic system initialization service](core/services/system_init.omg) req
 
 After a successful load, [gd_service.install](core/gdrom/gd_service.omg) accepts `@mutable dc.services` and the RAM slice. It requires blank vector words at offsets `0xBC` and `0xC0` and eight blank bytes at `0x10F0`. The vectors point to `0x8C0010F0`. The board recognizes the complete installed marker on a privileged fetch from that entry or its P2 alias outside a delay slot. An accepted high-level service consumes one guest step. The SH-4 executes the subsequent RTS and delay slot normally. A fresh executable load disables services. Save both RAM and the console for replay.
 
-R6 must be zero. The following R7 selectors operate on one outstanding request.
+The disc bootstrap assumes the server and drive are ready after the firmware file read. Installing the vectors still requires an explicit call. Direct entry continues to require server initialization before submitting commands. R6 must be zero. The following R7 selectors operate on one outstanding request.
 
 | Selector | Behavior |
 | --- | --- |
 | 3 | Initialize the request server, clearing the request ID, status and drive-ready flag. |
-| 0 | Submit drive initialization (R4 = 24), PAUSE (22), GETTOC2 (19), PIOREAD (16), DMAREAD (17), GETSCD (34), REQ_STAT (36), DMAREAD_STREAM_EX (38), PIOREAD_STREAM_EX (39) or GET_VERS (40). Return a positive request ID in R0, or zero while busy. |
+| 0 | Submit drive initialization (R4 = 24), PAUSE (22), GETTOC2 (19), PIOREAD (16), DMAREAD (17), REQ_MODE (30), SET_MODE (31), GETSCD (34), REQ_STAT (36), DMAREAD_STREAM_EX (38), PIOREAD_STREAM_EX (39) or GET_VERS (40). Return a positive request ID in R0, or zero while busy. |
 | 2 | Run the server. Disc commands need caller-supplied sectors and an idle packet interface. Initialization sets the drive-ready flag and resets the drive to standby. PAUSE requires a ready drive, takes no parameters and completes without moving the data position or transferring bytes. GETTOC2, PIOREAD, DMAREAD, GETSCD, REQ_STAT and GET_VERS report completion only after writing guest RAM. |
 | 1 | Check R4's request ID and write four status words at R5. R0 reports absent (0), processing (1), complete (2) or streaming (3). A matching completion is consumed once. |
 | 4 | With a mounted table and data sector, write the modeled drive state (standby 2, paused 1 or busy 0) and media type (GD-ROM 0x80 or CD-ROM XA 0x20) at R4. Return zero in R0. Available before server initialization. |
@@ -84,6 +84,8 @@ R6 must be zero. The following R7 selectors operate on one outstanding request.
 | 11 | Set the PIO callback address from R4 and its argument from R5. An address of zero disables it. |
 | 12 | Queue a PIO transfer for request R4. R5 points to two words holding a virtual destination and byte count. |
 | 13 | Query the active PIO stream in R4 and write its remaining byte count at R5. |
+
+[Drive mode](core/gdrom/gd_mode.omg) uses four aligned words for speed, standby, read flags and retry count. REQ_MODE takes a pointer to the destination address in R5. SET_MODE takes the four words at R5 and captures their low 8, 16, 8 and 8 bits at submission. Selector 2 commits the change or writes the whole output. Both commands report ten transferred bytes for the drive page. Settings start at 0, 180, 0x19 and 8. They survive server reinitialization. This models parameter readback only. Speed, standby and retries do not change read timing or error handling.
 
 The four status words hold two error codes, transferred bytes and ATA wait. A matching PIOREAD or DMAREAD reports bytes at completion. Each matching stream reports its cumulative bytes. GETTOC2 and all read commands require a ready drive and a mounted [track table](core/gdrom/gd_toc.omg) in `dc.services.toc`. Keep the mounted disc fixed during execution.
 
