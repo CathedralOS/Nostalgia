@@ -1,5 +1,7 @@
 # Reading PS2 and Dreamcast CHDs
 
+For [GD-ROM disc bootstrap](../../consoles/dreamcast/README.md#optional-disc-bootstrap), append `--ip-bin` after the GD-ROM profile and optional flash, queue and font switches, before tracing or field capture. For example, `340000000 --gdrom-g2apro-zero-pad-extended --with-flash --ip-bin --dump-field` executes the on-disc IP.BIN with synthetic system initialization. The default remains direct executable entry. The licensing screen comes from the platform bootstrap and does not establish a game boot.
+
 This opt-in Windows x86-64 probe reads CHD v5 media using a native [libchdr](https://github.com/rtissera/libchdr/tree/72db197125ab29f1ef3bec4066884ec0e10851c8) build. The native dependency is confined to [host/chd](../../host/chd). No external DLL is required for the pure [track](../../media/discs/formats/chd_tracks.omg) and [ISO 9660](../../media/discs/formats/iso9660.omg) tests.
 
 ## Initial store queue contents
@@ -91,7 +93,7 @@ steps profile chd_sha1 pc width height argb_sha256 filename.chd
 ```
 
 - Use a decimal budget from 1 through 4294967295. The probe checks the 40 hexadecimal digits of the SHA-1 stored in the CHD v5 header before opening the disc. This checks identity only. It does not verify the entire image.
-- All profiles use `--gdrom-g2apro-zero-pad-extended --with-flash`. Use `base` for those options alone, `sq` for zero-filled store queues, `font` for the synthetic ROM font vector or `both` for both additions. See the [board assumptions](../../consoles/dreamcast/README.md).
+- All profiles use `--gdrom-g2apro-zero-pad-extended --with-flash`. Use `base` for those options alone, `sq` for zero-filled store queues, `font` for the synthetic ROM font vector or `both` for both additions. Use `ip` for the base options with `--ip-bin`. See the [board assumptions](../../consoles/dreamcast/README.md).
 - A dash requests discovery. `Sweep observed` includes early guest faults and blank fields. A nonuniform field produces an ARGB SHA-256. Inspect the [field capture](#dreamcast-field-capture) for recognizable game content before using it as a reference.
 - For regression checks enter the stop PC as eight hexadecimal digits without a prefix, the width and height in decimal and the digest as 64 hexadecimal digits. `Sweep matched` requires a budget stop at that exact tick and PC, matching dimensions and identical nonuniform composed pixels. Opaque replay is unavailable in this mode.
 
