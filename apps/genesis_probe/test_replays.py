@@ -1,12 +1,25 @@
 """Run with python -m unittest discover -s apps/genesis_probe."""
 
 import hashlib
+import io
 import unittest
 
 import replays
+import split_series
 
 
 class ReplayTests(unittest.TestCase):
+    def test_series_dimensions_and_partial_writes(self):
+        narrow = b"P6\n256 224\n255\n" + bytes(256 * 224 * 3)
+        wide = b"P6\n320 240\n255\n" + b"P6\n" * (320 * 240)
+        stream = io.BytesIO(narrow + wide)
+        self.assertEqual(list(split_series.pictures(stream)), [narrow, wide])
+        for partial in (wide[:14], wide[:-1], b"P6\n320 999\n255\n"):
+            pictures = split_series.pictures(io.BytesIO(narrow + partial))
+            self.assertEqual(next(pictures), narrow)
+            with self.assertRaises(ValueError):
+                next(pictures)
+
     def test_branch_fields(self):
         tapes = dict(replays.comparisons())
         for fields, first in ((4200, 3951), (6060, 5941)):
@@ -17,6 +30,26 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(left[prefix:], bytes((4, 0)) * (fields - first + 1))
             self.assertEqual(right[prefix:], bytes((8, 0)) * (fields - first + 1))
         self.assertEqual(tapes["left-6060"][:8400], tapes["right-4200"])
+
+    def test_gameplay_branches(self):
+        tapes = dict(replays.gameplay())
+        self.assertEqual(len(tapes), 10)
+        for title, fields, first, duration in (
+            ("phantom", 5400, 4701, 700),
+            ("frankenstein", 5400, 4701, 700),
+            ("pirates", 6300, 5551, 180),
+            ("tomato", 4900, 2450, 200),
+            ("pool", 7200, 5401, 42),
+        ):
+            with self.subTest(title=title):
+                sides = ("up", "down") if title == "pool" else ("left", "right")
+                pair = [tapes[f"{title}-{side}-{fields}"] for side in sides]
+                for tape in pair:
+                    self.assertEqual(len(tape), 2 * fields)
+                    self.assertFalse(any(tape[1::2]))
+                changed = [index for index in range(2 * fields) if pair[0][index] != pair[1][index]]
+                start = 2 * (first - 1)
+                self.assertEqual(changed, list(range(start, start + 2 * duration, 2)))
 
     def test_recorded_inputs(self):
         # Hashes of the original local comparison and anchor recordings.

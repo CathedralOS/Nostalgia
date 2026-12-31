@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 
-LEFT, RIGHT, BUTTON_B, BUTTON_C, START = 4, 8, 16, 32, 128
+UP, DOWN, LEFT, RIGHT, BUTTON_B, BUTTON_C, BUTTON_A, START = 1, 2, 4, 8, 16, 32, 64, 128
 START_FIELDS = range(300, 1021, 90)
 ANCHORS = {
     "sonic": ((600,), 980),
@@ -69,14 +69,65 @@ def anchors():
         yield name + "-6000", tape
 
 
+def gameplay():
+    """Paired routes from the menu follow-up in compatibility.md."""
+    for side, direction in (("left", LEFT), ("right", RIGHT)):
+        tape = intro(5400, (*START_FIELDS, 1200, 1450, 1670))
+        press(tape, 1900, 500, RIGHT)
+        for field in range(2410, 3700, 65):
+            press(tape, field, 10, RIGHT | BUTTON_B)
+        press(tape, 4701, 700, direction)
+        yield f"phantom-{side}-5400", tape
+
+        tape = intro(5400, (*START_FIELDS, 1150, 1450, 1700, 1950, 2700))
+        press(tape, 4701, 700, direction)
+        yield f"frankenstein-{side}-5400", tape
+
+        tape = intro(6300, (*START_FIELDS, 1800, 2120, 2360, 2620, 2850))
+        for field in (*range(2900, 3370, 100), *range(3920, 4580, 90)):
+            press(tape, field, 6, BUTTON_B)
+        press(tape, 3451, 450, RIGHT)
+        press(tape, 4701, 270, RIGHT)
+        press(tape, 4811, 45, BUTTON_B)
+        press(tape, 5551, 180, direction)
+        yield f"pirates-{side}-6300", tape
+
+        tape = intro(4900, (150, 350))
+        for field in (530, 680, 1040, 1710):
+            press(tape, field, 6, BUTTON_C)
+        press(tape, 940, 8, RIGHT)
+        press(tape, 1410, 6, BUTTON_B)
+        press(tape, 2450, 200, direction)
+        press(tape, 3100, 12, BUTTON_C)
+        press(tape, 3450, 120, UP)
+        press(tape, 3850, 10, BUTTON_C)
+        press(tape, 4201, 120, RIGHT)
+        yield f"tomato-{side}-4900", tape
+
+    for side, direction in (("up", UP), ("down", DOWN)):
+        tape = intro(7200)
+        for field in range(1370, 3891, 70):
+            press(tape, field, 6, BUTTON_B)
+        for field, duration in ((4100, 45), (4330, 10), (4630, 80)):
+            press(tape, field, duration, BUTTON_A)
+        press(tape, 5100, 130, LEFT)
+        press(tape, 5401, 42, direction)
+        for field, duration in ((5540, 8), (5690, 10), (5910, 6), (6160, 8)):
+            press(tape, field, duration, BUTTON_A)
+        yield f"pool-{side}-7200", tape
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gameplay", action="store_true", help="write the five menu follow-up pairs")
     parser.add_argument("directory", type=Path, help="new directory for .pad files")
-    directory = parser.parse_args().directory
+    options = parser.parse_args()
+    directory = options.directory
     if directory.exists():
         parser.error(f"{directory} already exists")
     directory.mkdir(parents=True)
-    for name, tape in (*comparisons(), *anchors()):
+    recordings = gameplay() if options.gameplay else (*comparisons(), *anchors())
+    for name, tape in recordings:
         with (directory / (name + ".pad")).open("xb") as output:
             output.write(tape)
 
