@@ -453,6 +453,8 @@ The [ISP setup](core/graphics/isp.omg) starts with FPU_PARAM_CFG `0x0007DF77`, H
 
 For a nonnegative finite binary32 reciprocal depth, [fog](core/graphics/fog.omg) exposes `coefficient(@dc.pvr.fog, z_bits)`. It scales depth with the programmed mantissa and signed exponent, clamps the lookup, and interpolates the two coefficients from a single table entry. The functional model uses all remaining fractional bits and rounds to the nearest integer with ties upward. Hardware interpolation precision is unverified.
 
+[Translucent direct-color rectangles](core/graphics/mesh/sprites.omg) use their constant reciprocal depth for table fog. The [compositor](core/graphics/mesh/mesh_render.omg) applies fog to shaded RGB before source-alpha blending. The texture's alpha still determines how much of the underlying pixel remains visible. Vertex fog and fog as texture alpha remain unsupported.
+
 The settings are preserved in console snapshots. [Synthetic tests](tests/geometry.omg) cover aliased SH-4 accesses, split execution, register masks, sort selection, punch-through boundaries and fog interpolation.
 
 ### Drawing from a CORE display list
