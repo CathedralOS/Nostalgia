@@ -5639,6 +5639,105 @@ two-sided audio check earlier and 27 had no variation. The picture
 totals include earlier menu responses. They do not establish sustained
 play, correct sound or save support.
 
+## FM detune and sound during play
+
+The [FM phase increment](../../consoles/genesis/core/audio/YM2612.md#fm-output)
+now includes the signed DT setting of each operator. Repeat the
+[6000-field tapes](README.md#longer-gameplay-checks) on export NTSC.
+Use the same file twice with `--pairs 6000`. Both final pictures
+matched the earlier run in every case. MC68000 and Z80 instruction
+counts, key-ons, DAC writes and DAC and PSG activity also matched.
+
+| Game | Nonzero FM pairs before | After | Fields with varying PCM after |
+| --- | ---: | ---: | ---: |
+| Sonic The Hedgehog | 4538175 | 4538124 | 5551 |
+| Ristar | 4742962 | 4742899 | 5394 |
+| Shinobi III | 4961458 | 4962563 | 5712 |
+| Gunstar Heroes | 4694271 | 4693429 | 5291 |
+
+All four still varied at field 6000. Gunstar Heroes had one fewer
+varying field in this check and in both `gunstar-return` runs (7071
+through 7800, interval 50). The final 28 pictures still differed
+between directions from 6450 onward. Both picture streams matched
+their respective earlier runs. Sonic, Ristar and Shinobi III also
+reproduced every picture of the [longer runs](#continuing-all-four-anchors)
+at interval 40. Changing direction at 6001 affected all 30 samples
+from 6040 through 7200 in each game. Audio still varied at 7200.
+The four `resume` pairs through 3600
+at interval 120 also reproduced every picture. FM activity measures
+nonzero contributions, so these differences alone cannot establish
+how closely the waveforms match the console.
+
+### Serving and returning
+
+In Jennifer Capriati Tennis the `grass-left` run went quiet after 3173
+with the near player holding the ball. Run `toss-a` against `toss-b`
+through 4800 at interval 30. Keep the same movement and C presses.
+Add seven fields of A or B at 3760 and again at 3790. Both players
+serve and the game calls a fault. The branches differ from 3810.
+The last varying audio fields move to 3901 and 3897 respectively.
+
+Keep pressing the same button every 30 fields from 3760 and change
+only direction at 4900. Run left against right through 6600 with
+interval 60. Both pairs show scoring and reach the third game of
+the first set. The `lob` pair (A) differs on 22 samples from 4980
+through 6600 with varying audio as late as 6424 and 6447. The
+`volley` pair (B) differs on 13 samples between 4980 and 6240 with
+audio variation through 6575 on both sides. These sound responses
+were present before the detune change too.
+
+### Resuming MUSHA
+
+Use `patrol` at interval 48 in MUSHA. The pause indicator is visible
+before Start at 2770. The ship resumes firing and moves to opposite
+sides of the stage after the split at 3170. With `salvo` at the same
+interval, stop pressing Start at 660. Change direction at 1950.
+The first difference is at 2112. The score and number of lives diverge
+and Right returns to the title while Left continues on the stage.
+Both sides still have varying PCM at 4800.
+
+### Checking for a pause with one Start press
+
+Use export NTSC, 4800 fields and interval 60. Compare the `raid`
+and `patrol` recordings for the same direction. They differ only by
+six fields of Start at 2770 in `patrol`. Then keep that choice fixed
+and compare Left with Right from 3170. This separates a pause from
+a response to steering or attacks.
+
+| Game | Pair | First different picture | Observation |
+| --- | --- | ---: | --- |
+| CutThroat Island retail and beta | raid | 3180 | Right leaves the cell door and fights guards. Left stays by the door. |
+| The Punisher | raid | 3180 | The fight moves to opposite ends of the bar. |
+| Super Thunder Blade | raid | 3300 | The helicopter moves across the road. The takeoff prompt remains. |
+| Mega Bomberman | raid | 3660 | Right earns 100 points and Left stays at zero. Both lose a life and restart Area 1-1. |
+| Goofy's Hysterical History Tour | patrol | 3180 | The game was already paused. Start resumes play. Right moves past the tree while Left stays near the beginning. |
+| McDonald's Treasure Land Adventure | patrol | 3180 | Right advances past a platform and climbs the slope. Left stays near the start. |
+| Stimpy's Invention | raid | 3180 | Right reaches the birds beyond the fence. Left stays near the opening building. |
+| Greendog | raid | 3180 | Right crosses water and scores points. Left stays on the bank. |
+
+In both CutThroat Island releases, The Punisher and Super Thunder Blade,
+the additional Start left the scene stationary from 2820. In Goofy's
+Hysterical History Tour and McDonald's Treasure Land Adventure,
+omitting Start left the last varying audio at 2151. All nine selected
+pairs still had varying audio on both sides at 4800. Keep the earlier
+results for Trouble Shooter (weapon selection), DEcapAttack (map)
+and Exo Squad (brief differences around the credits).
+
+### Selected results after detune
+
+Update the [library comparison](#audio-coverage-across-the-library)
+with these nine paths, the four long anchor pairs, `lob` for Jennifer
+Capriati Tennis and `salvo` for MUSHA. The two earlier audio cutoffs
+moved past the input split with the revised controls. Of 1681 completed
+pairs, 1605 have varying PCM on both sides at or after the split, 49
+meet the two-sided check only earlier and 27 have no variation.
+
+These are rolling results across builds. There are now 1512 differing
+paths (1474 distinct payloads), 169 matches (163 payloads) and six
+stops. The results include earlier menu responses. PGA Tour Golf
+(PGA07 and PGA09) still needs a route out of the pro shop. In Syndicate
+`salvo` restored audio during the intro without demonstrating control.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes

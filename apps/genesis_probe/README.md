@@ -590,7 +590,7 @@ and P4. The separate `--pairs` batch command accepts only console tapes.
 ### Generate the regression tapes
 
 Run the [generator](replays/routes.omg) from the repository root with a new
-output directory. It writes ten input files by default or 397 with `--gameplay`.
+output directory. It writes ten input files by default or 407 with `--gameplay`.
 See [getting past setup and long introductions](compatibility.md#getting-past-setup-and-long-introductions)
 for the sports, racing, combat and adventure replay timings.
 
@@ -796,11 +796,12 @@ Z80 PSG writes because the MC68000 also drives that port.
 
 | Game | Z80 instructions | YM key-ons | DAC writes | FM active pairs | DAC active pairs | PSG active pairs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Sonic | 38,875,750 | 1,484 | 931,015 | 4,503,487 | 4,908,288 | 3,441,829 |
-| Ristar | 40,101,895 | 2,944 | 555,773 | 4,747,378 | 3,719,764 | 3,814,189 |
-| Shinobi III | 39,303,824 | 1,701 | 585,150 | 4,972,339 | 3,600,905 | 3,409,079 |
-| Gunstar Heroes | 44,796,998 | 1,812 | 608,166 | 4,676,980 | 2,277,758 | 4,335,375 |
+| Sonic | 38,804,314 | 1,486 | 929,042 | 4,538,124 | 4,906,253 | 3,405,234 |
+| Ristar | 40,048,047 | 2,944 | 555,256 | 4,742,899 | 3,715,797 | 3,845,350 |
+| Shinobi III | 38,951,382 | 1,711 | 591,282 | 4,962,563 | 3,701,688 | 3,326,740 |
+| Gunstar Heroes | 44,490,197 | 1,910 | 631,400 | 4,693,429 | 2,338,288 | 4,424,105 |
 
 The counts establish sound driver execution and signal activity. Timing,
 instrument timbre, mix levels and effects still need comparison against
-hardware. See the [FM limits](../../consoles/genesis/core/audio/YM2612.md#fm-output).
+hardware. See the [FM detune checks and input sequences](compatibility.md#fm-detune-and-sound-during-play)
+and the [FM limits](../../consoles/genesis/core/audio/YM2612.md#fm-output).
