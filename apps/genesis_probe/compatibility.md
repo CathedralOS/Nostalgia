@@ -2245,6 +2245,33 @@ The earlier cave and combat outcomes remain replay differences.
 These checks establish continued control. They leave the accuracy
 of the changed timing and audio open.
 
+## NHL All-Star Hockey 95
+
+Use the existing `--gameplay` pair `seaquest-left-6000.pad` and
+`seaquest-right-6000.pad` with `--pairs 120` and `--review 120`.
+Retail and all 15 USA betas (September 14 to December 1, 1994,
+including December 1 Alt 1) reached the ice. In retail the setup
+screen showed Vancouver under computer control and New York under
+P1. After the scouting report and faceoff the game clock ran.
+
+The September 14, September 29, October 1, October 21 and November 7
+betas previously stopped writing `$74C0` to `$C00004` at fields 1963,
+2448, 2448, 2448 and 2453 respectively. This completed an external
+[DMA command](../../consoles/genesis/core/video/VDP.md#memory-dma)
+for 64 words from work RAM with no writable destination. All five
+now continue through the faceoff. All 50 sampled pictures per branch
+matched the earlier runs for the other 11 builds.
+
+P1 first changes direction at 4300. All 16 pairs matched through
+4200 and diverged at 4320. Skaters and scrolling changed with the
+input. Thirteen pairs differed at every sample through 6000. October 1,
+October 21 and November 29 differed at 14 of 15. Some branches reached
+fights or goals. The November 28 Right branch ended on a blank picture
+after visible play at 5880. All 32 branches had FM and DAC activity,
+varying PCM at 6000 and zero unmapped Z80 accesses. This checks early
+control only. Check recovery from stoppages, full games, other
+controllers and sound quality separately.
+
 ## World Championship Soccer II
 
 Six USA betas from March 1994 produced single-color pictures at field
