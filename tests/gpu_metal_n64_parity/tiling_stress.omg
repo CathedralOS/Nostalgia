@@ -1,0 +1,628 @@
+// Synthetic Tiling, Concurrency & Tile-Grid Invariance Torture Suite for N64 Level-2 GPU Compute.
+//
+// Proves exact 0-byte invariance across `wg_dim = 1` (single workgroup, zero tile boundaries or
+// tile culling) vs `wg_dim = 4` vs `wg_dim = 8` vs `wg_dim = 12` on both `hd_out` AND `hd_wb` 1x
+// RDRAM writeback (`flags = 41`: `hd_only | hd_en | hd_wb`), plus 8-pass determinism stress, across
+// odd / non-power-of-two retail resolutions (`292x220`, `304x228`, `320x232`, `436x480`, `640x480`).
+
+use {nostalgia_host_graphics}/compute_silicon.omg as cs;
+use {nostalgia_host_graphics_metal}/device.omg as mbe;
+use {nostalgia_host_graphics_metal}/n64_compute.omg as mn64;
+use {nostalgia_n64_core}/rcp/rcp.omg as rcp_io;
+use {nostalgia_n64_core}/rdp/rdp.omg as n64_rdp;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/console/console.omg;
+
+const TORTURE_RDRAM_BYTES: u64 = 2_097_152u64; // 2 MiB (covers textures, FB A, Z, FB B)
+const TORTURE_HIDDEN_BYTES: u64 = 524_288u64;
+
+machine write_u64_d(v: u64) reaches |proc_auth|::StandardOutput {
+    mutable tmp: [u8; 24];
+    mutable n: u64 = 0u64;
+    match v == 0u64 {
+        true -> |console|::Console::write("0"),
+        false -> {
+            ex(v, @mutable tmp, @mutable n, 0u32);
+            let cn: u64 = match n <= 24u64 { true -> n, false -> 24u64 };
+            mutable out: [u8; 24];
+            rev(@tmp, @mutable out, 0u64, cn);
+            |console|::Console::write(@out[..cn]);
+        }
+    };
+    machine ex(rem: u64, t: @mutable [u8; 24], n: @mutable u64, g: u32) requires g <= 24u32 terminates by 24u32 - g reaches none {
+        transition (rem > 0u64) && (g < 24u32) { false -> {}, true -> exs(rem, t, n, g) }
+    }
+    machine exs(rem: u64, t: @mutable [u8; 24], n: @mutable u64, g: u32) requires g < 24u32 terminates by 24u32 - g reaches none {
+        let k: u64 = g as u64;
+        t[k] = ((rem % 10u64) as u8) + 48u8;
+        $n = k + 1u64;
+        ex(rem / 10u64, t, n, g + 1u32);
+    }
+    machine rev(src: @[u8; 24], dst: @mutable [u8; 24], i: u64, cn: u64) requires i <= cn && cn <= 24u64 terminates by cn - i reaches none {
+        transition i < cn { false -> {}, true -> rs(src, dst, i, cn) }
+    }
+    machine rs(src: @[u8; 24], dst: @mutable [u8; 24], i: u64, cn: u64) requires i < cn && cn <= 24u64 terminates by cn - i reaches none {
+        dst[i] = src[cn - 1u64 - i];
+        rev(src, dst, i + 1u64, cn);
+    }
+}
+
+machine store_be64(buf: @mutable [u8], off: u64, w: u64) reaches none {
+    match (buf.length >= 8u64) && (off <= buf.length - 8u64) {
+        true -> do_st(buf, off, w),
+        false -> {}
+    };
+    machine do_st(buf: @mutable [u8], off: u64, w: u64)
+        requires buf.length >= 8u64 && off <= buf.length - 8u64
+        reaches none
+    {
+        buf[off + 0u64] = ((w >> 56u64) & 0xFFu64) as u8;
+        buf[off + 1u64] = ((w >> 48u64) & 0xFFu64) as u8;
+        buf[off + 2u64] = ((w >> 40u64) & 0xFFu64) as u8;
+        buf[off + 3u64] = ((w >> 32u64) & 0xFFu64) as u8;
+        buf[off + 4u64] = ((w >> 24u64) & 0xFFu64) as u8;
+        buf[off + 5u64] = ((w >> 16u64) & 0xFFu64) as u8;
+        buf[off + 6u64] = ((w >> 8u64) & 0xFFu64) as u8;
+        buf[off + 7u64] = (w & 0xFFu64) as u8;
+    }
+}
+
+machine emit_qw(buf: @mutable [u8], off: @mutable u64, w: u64) reaches none {
+    store_be64(buf, $off, w);
+    $off = $off +% 8u64;
+}
+
+machine zero_slice(buf: @mutable [u8], i: u64, lim: u64)
+    requires lim <= buf.length && i <= lim
+    terminates by lim - i
+    reaches none
+{
+    transition i < lim { false -> {}, true -> step_z(buf, i, lim) }
+    machine step_z(buf: @mutable [u8], i: u64, lim: u64)
+        requires lim <= buf.length && i < lim
+        terminates by lim - i
+        reaches none
+    {
+        buf[i] = 0u8;
+        zero_slice(buf, i + 1u64, lim);
+    }
+}
+
+machine seed_torture_textures(rdram: @mutable [u8])
+    requires rdram.length >= 0x0005_0000u64
+    reaches none
+{
+    // 1. 32x32 RGBA16 texture at 0x0002_0000 (2048 bytes)
+    seed_rgba16(rdram, 0u64);
+    // 2. 16x16 RGBA32 texture at 0x0003_0000 (1024 bytes)
+    seed_rgba32(rdram, 0u64);
+    // 3. 16-entry RGBA16 TLUT at 0x0004_0000 + 32x16 CI4 texture at 0x0004_1000
+    seed_tlut(rdram, 0u64);
+    seed_ci4(rdram, 0u64);
+
+    machine seed_rgba16(r: @mutable [u8], i: u64)
+        requires i <= 1024u64 && r.length >= 0x0005_0000u64
+        terminates by 1024u64 - i
+        reaches none
+    {
+        transition i < 1024u64 { false -> {}, true -> st(r, i) }
+        machine st(r: @mutable [u8], i: u64)
+            requires i < 1024u64 && r.length >= 0x0005_0000u64
+            terminates by 1024u64 - i
+            reaches none
+        {
+            let x: u64 = i & 31u64;
+            let y: u64 = i >> 5u64;
+            let px: u64 = (((x ^ y) & 31u64) << 11u64) | ((((x *% 3u64) +% y) & 31u64) << 6u64) | ((((y *% 5u64) +% 7u64) & 31u64) << 1u64) | 1u64;
+            let a: u64 = 0x0002_0000u64 + (i *% 2u64);
+            r[a] = ((px >> 8u64) & 0xFFu64) as u8;
+            r[a + 1u64] = (px & 0xFFu64) as u8;
+            seed_rgba16(r, i + 1u64);
+        }
+    }
+
+    machine seed_rgba32(r: @mutable [u8], i: u64)
+        requires i <= 256u64 && r.length >= 0x0005_0000u64
+        terminates by 256u64 - i
+        reaches none
+    {
+        transition i < 256u64 { false -> {}, true -> st(r, i) }
+        machine st(r: @mutable [u8], i: u64)
+            requires i < 256u64 && r.length >= 0x0005_0000u64
+            terminates by 256u64 - i
+            reaches none
+        {
+            let a: u64 = 0x0003_0000u64 + (i *% 4u64);
+            r[a + 0u64] = (((i *% 11u64) +% 37u64) & 0xFFu64) as u8;
+            r[a + 1u64] = (((i *% 7u64) +% 91u64) & 0xFFu64) as u8;
+            r[a + 2u64] = (((i *% 13u64) +% 17u64) & 0xFFu64) as u8;
+            r[a + 3u64] = 0xE0u8;
+            seed_rgba32(r, i + 1u64);
+        }
+    }
+
+    machine seed_tlut(r: @mutable [u8], i: u64)
+        requires i <= 16u64 && r.length >= 0x0005_0000u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        transition i < 16u64 { false -> {}, true -> st(r, i) }
+        machine st(r: @mutable [u8], i: u64)
+            requires i < 16u64 && r.length >= 0x0005_0000u64
+            terminates by 16u64 - i
+            reaches none
+        {
+            let px: u64 = (((i *% 2u64) & 31u64) << 11u64) | ((((31u64 - i) & 31u64)) << 6u64) | ((((i *% 5u64) +% 3u64) & 31u64) << 1u64) | 1u64;
+            let a: u64 = 0x0004_0000u64 + (i *% 2u64);
+            r[a] = ((px >> 8u64) & 0xFFu64) as u8;
+            r[a + 1u64] = (px & 0xFFu64) as u8;
+            seed_tlut(r, i + 1u64);
+        }
+    }
+
+    machine seed_ci4(r: @mutable [u8], i: u64)
+        requires i <= 256u64 && r.length >= 0x0005_0000u64
+        terminates by 256u64 - i
+        reaches none
+    {
+        transition i < 256u64 { false -> {}, true -> st(r, i) }
+        machine st(r: @mutable [u8], i: u64)
+            requires i < 256u64 && r.length >= 0x0005_0000u64
+            terminates by 256u64 - i
+            reaches none
+        {
+            let hi: u64 = (i *% 3u64) & 15u64;
+            let lo: u64 = ((i *% 5u64) +% 1u64) & 15u64;
+            r[0x0004_1000u64 + i] = (((hi <<% 4u64) | lo) & 0xFFu64) as u8;
+            seed_ci4(r, i + 1u64);
+        }
+    }
+}
+
+// Emit a steep diagonal Shaded+Textured+Z triangle (0x0F) that deliberately crosses every tile
+// boundary AND produces `h_rows > 0, hd_tot == 0` empty tiles + negative `yh` clipping.
+machine emit_steep_diag_tri(
+    buf: @mutable [u8],
+    off: @mutable u64,
+    lft: u64,
+    yh_s14: u64,
+    ym_s14: u64,
+    yl_s14: u64,
+    xl_fp: u64,
+    dxl_fp: u64,
+    xh_fp: u64,
+    dxh_fp: u64,
+    xm_fp: u64,
+    dxm_fp: u64,
+    r0: u64,
+    g0: u64,
+    b0: u64,
+    a0: u64,
+    z0: u64
+) reaches none {
+    emit_qw(buf, off, (0x0Fu64 << 56u64) | ((lft & 1u64) << 55u64) | ((yl_s14 & 0x3FFFu64) << 32u64) | ((ym_s14 & 0x3FFFu64) << 16u64) | (yh_s14 & 0x3FFFu64));
+    emit_qw(buf, off, ((xl_fp & 0xFFFF_FFFFu64) << 32u64) | (dxl_fp & 0xFFFF_FFFFu64));
+    emit_qw(buf, off, ((xh_fp & 0xFFFF_FFFFu64) << 32u64) | (dxh_fp & 0xFFFF_FFFFu64));
+    emit_qw(buf, off, ((xm_fp & 0xFFFF_FFFFu64) << 32u64) | (dxm_fp & 0xFFFF_FFFFu64));
+    // Shade (8 qwords)
+    emit_qw(buf, off, ((r0 & 0xFFFFu64) << 48u64) | ((g0 & 0xFFFFu64) << 32u64) | ((b0 & 0xFFFFu64) << 16u64) | (a0 & 0xFFFFu64));
+    emit_qw(buf, off, (0x0001u64 << 48u64) | (0xFFFFu64 << 32u64) | (0x0001u64 << 16u64));
+    emit_qw(buf, off, 0u64);
+    emit_qw(buf, off, (0x4000u64 << 48u64) | (0x8000u64 << 32u64) | (0xC000u64 << 16u64));
+    emit_qw(buf, off, (0xFFFFu64 << 48u64) | (0x0001u64 << 32u64));
+    emit_qw(buf, off, 0u64);
+    emit_qw(buf, off, (0x2000u64 << 48u64) | (0x6000u64 << 32u64));
+    emit_qw(buf, off, 0u64);
+    // Texture (8 qwords)
+    emit_qw(buf, off, (0u64 << 48u64) | (0u64 << 32u64) | (0x7FFFu64 << 16u64));
+    emit_qw(buf, off, (4u64 << 48u64) | (1u64 << 32u64));
+    emit_qw(buf, off, 0u64);
+    emit_qw(buf, off, (0x2000u64 << 48u64) | (0x1000u64 << 32u64) | (0x0400u64 << 16u64));
+    emit_qw(buf, off, (1u64 << 48u64) | (4u64 << 32u64));
+    emit_qw(buf, off, (0u64 << 48u64) | (4u64 << 32u64));
+    emit_qw(buf, off, 0u64);
+    emit_qw(buf, off, 0u64);
+    // Z (2 qwords)
+    emit_qw(buf, off, ((z0 & 0xFFFF_FFFFu64) << 32u64) | 0x0001_0000u64);
+    emit_qw(buf, off, (0x0001_0000u64 << 32u64) | 0x0001_0000u64);
+}
+
+machine build_tiling_torture_stream(
+    rdram: @mutable [u8],
+    bw: u32,
+    bh: u32
+) -> u32
+    requires bw >= 128u32 && bw <= 640u32 && bh >= 128u32 && bh <= 480u32
+    reaches none
+{
+    let w: u64 = bw as u64;
+    let h: u64 = bh as u64;
+    let w_m1: u64 = w - 1u64;
+    let h_m1: u64 = h - 1u64;
+    mutable off: u64 = 0x0001_0000u64;
+
+    // 1. Scissor (0..bw, 0..bh), Z-buffer @ 0x0010_0000, FB A @ 0x0008_0000
+    emit_qw(rdram, @mutable off, (0x2Du64 <<% 56u64) | ((w <<% 2u64) <<% 12u64) | (h <<% 2u64));
+    emit_qw(rdram, @mutable off, (0x3Eu64 <<% 56u64) | 0x0010_0000u64);
+    emit_qw(rdram, @mutable off, (0x3Fu64 <<% 56u64) | (2u64 <<% 51u64) | (w_m1 <<% 32u64) | 0x0010_0000u64);
+    // Fill-mode Z clear
+    emit_qw(rdram, @mutable off, (0x2Fu64 <<% 56u64) | ((3u64 <<% 20u64) <<% 32u64));
+    emit_qw(rdram, @mutable off, (0x37u64 <<% 56u64) | 0xFFFC_FFFCu64);
+    emit_qw(rdram, @mutable off, (0x36u64 <<% 56u64) | ((w_m1 <<% 2u64) <<% 44u64) | ((h_m1 <<% 2u64) <<% 32u64));
+    // Switch to FB A + Fill-mode color clear (even/odd distinct RGB5551)
+    emit_qw(rdram, @mutable off, (0x3Fu64 <<% 56u64) | (2u64 <<% 51u64) | (w_m1 <<% 32u64) | 0x0008_0000u64);
+    emit_qw(rdram, @mutable off, (0x37u64 <<% 56u64) | 0x1863_318Cu64);
+    emit_qw(rdram, @mutable off, (0x36u64 <<% 56u64) | ((w_m1 <<% 2u64) <<% 44u64) | ((h_m1 <<% 2u64) <<% 32u64));
+
+    // 2. Load_Block (RGBA16, `par_lb` path!) + Texture_Rectangle + Texture_Rectangle_Flip spanning tiles
+    emit_qw(rdram, @mutable off, (0x3Du64 <<% 56u64) | (2u64 <<% 51u64) | (31u64 <<% 32u64) | 0x0002_0000u64);
+    emit_qw(rdram, @mutable off, (0x35u64 <<% 56u64) | (2u64 <<% 51u64) | (0u64 <<% 41u64) | (5u64 <<% 14u64) | (5u64 <<% 4u64));
+    emit_qw(rdram, @mutable off, (0x33u64 <<% 56u64) | (1023u64 <<% 12u64) | 256u64);
+    // Re-specify tile 0 with line=8 for sampling 32x32 RGBA16
+    emit_qw(rdram, @mutable off, (0x35u64 <<% 56u64) | (2u64 <<% 51u64) | (8u64 <<% 41u64) | (5u64 <<% 14u64) | (5u64 <<% 4u64));
+    emit_qw(rdram, @mutable off, (0x32u64 <<% 56u64) | ((31u64 <<% 2u64) <<% 12u64) | (31u64 <<% 2u64));
+    // 1-cycle bilerp + Z-cmp/Z-upd
+    emit_qw(rdram, @mutable off, (0x2Fu64 <<% 56u64) | (0x0008_2000u64 <<% 32u64) | 0x0044_2078u64);
+    emit_qw(rdram, @mutable off, (0x3Cu64 <<% 56u64) | (0x0012_7E00u64 <<% 32u64) | 0xF000_F000u64);
+    let rx1: u64 = w - 12u64;
+    let ry1: u64 = h - 12u64;
+    emit_qw(rdram, @mutable off, (0x24u64 <<% 56u64) | ((rx1 <<% 2u64) <<% 44u64) | ((ry1 <<% 2u64) <<% 32u64) | ((12u64 <<% 2u64) <<% 12u64) | (12u64 <<% 2u64));
+    emit_qw(rdram, @mutable off, (0x0200u64 <<% 16u64) | 0x0200u64);
+    emit_qw(rdram, @mutable off, (0x25u64 <<% 56u64) | (((w >> 1u64) <<% 2u64) <<% 44u64) | (((h >> 1u64) <<% 2u64) <<% 32u64) | ((20u64 <<% 2u64) <<% 12u64) | (20u64 <<% 2u64));
+    emit_qw(rdram, @mutable off, (0x0400u64 <<% 16u64) | 0x0400u64);
+
+    // 3. Load_Tile (RGBA16, `par_lt_std` path!) -> Copy-mode Texture_Rectangle across tile seams
+    emit_qw(rdram, @mutable off, (0x3Du64 <<% 56u64) | (2u64 <<% 51u64) | (31u64 <<% 32u64) | 0x0002_0000u64);
+    emit_qw(rdram, @mutable off, (0x35u64 <<% 56u64) | (2u64 <<% 51u64) | (8u64 <<% 41u64) | (1u64 <<% 24u64) | (5u64 <<% 14u64) | (5u64 <<% 4u64));
+    emit_qw(rdram, @mutable off, (0x34u64 <<% 56u64) | (1u64 <<% 24u64) | ((31u64 <<% 2u64) <<% 12u64) | (31u64 <<% 2u64));
+    emit_qw(rdram, @mutable off, (0x2Fu64 <<% 56u64) | ((2u64 <<% 20u64) <<% 32u64));
+    emit_qw(rdram, @mutable off, (0x24u64 <<% 56u64) | (((w - 28u64) <<% 2u64) <<% 44u64) | ((88u64 <<% 2u64) <<% 32u64) | (1u64 <<% 24u64) | ((28u64 <<% 2u64) <<% 12u64) | (24u64 <<% 2u64));
+    emit_qw(rdram, @mutable off, (0x1000u64 <<% 16u64) | 0x0400u64);
+
+    // 4. Load_Tile (RGBA32, `par_lt_32` path!) -> 1-cycle Texture_Rectangle across tile seams
+    emit_qw(rdram, @mutable off, (0x3Du64 <<% 56u64) | (3u64 <<% 51u64) | (15u64 <<% 32u64) | 0x0003_0000u64);
+    emit_qw(rdram, @mutable off, (0x35u64 <<% 56u64) | (3u64 <<% 51u64) | (8u64 <<% 41u64) | (2u64 <<% 24u64) | (4u64 <<% 14u64) | (4u64 <<% 4u64));
+    emit_qw(rdram, @mutable off, (0x34u64 <<% 56u64) | (2u64 <<% 24u64) | ((15u64 <<% 2u64) <<% 12u64) | (15u64 <<% 2u64));
+    emit_qw(rdram, @mutable off, (0x2Fu64 <<% 56u64) | (0x0008_2000u64 <<% 32u64) | 0x0044_2078u64);
+    emit_qw(rdram, @mutable off, (0x24u64 <<% 56u64) | (((w - 16u64) <<% 2u64) <<% 44u64) | (((h - 24u64) <<% 2u64) <<% 32u64) | (2u64 <<% 24u64) | ((60u64 <<% 2u64) <<% 12u64) | (72u64 <<% 2u64));
+    emit_qw(rdram, @mutable off, (0x0200u64 <<% 16u64) | 0x0200u64);
+
+    // 5. Load_TLUT (`par_tlut` path!) + Load_Tile (CI4) -> 2-cycle combiner Texture_Rectangle
+    emit_qw(rdram, @mutable off, (0x3Du64 <<% 56u64) | (2u64 <<% 51u64) | (15u64 <<% 32u64) | 0x0004_0000u64);
+    emit_qw(rdram, @mutable off, (0x35u64 <<% 56u64) | (2u64 <<% 51u64) | (256u64 <<% 32u64) | (3u64 <<% 24u64));
+    emit_qw(rdram, @mutable off, (0x30u64 <<% 56u64) | (3u64 <<% 24u64) | ((15u64 <<% 2u64) <<% 12u64));
+    emit_qw(rdram, @mutable off, (0x3Du64 <<% 56u64) | (0u64 <<% 51u64) | (31u64 <<% 32u64) | 0x0004_1000u64);
+    emit_qw(rdram, @mutable off, (0x35u64 <<% 56u64) | (2u64 <<% 53u64) | (0u64 <<% 51u64) | (2u64 <<% 41u64) | (4u64 <<% 24u64) | (4u64 <<% 14u64) | (5u64 <<% 4u64));
+    emit_qw(rdram, @mutable off, (0x34u64 <<% 56u64) | (4u64 <<% 24u64) | ((31u64 <<% 2u64) <<% 12u64) | (15u64 <<% 2u64));
+    // 2-cycle + TLUT RGBA16
+    emit_qw(rdram, @mutable off, (0x2Fu64 <<% 56u64) | (0x0018_A000u64 <<% 32u64) | 0x0044_2078u64);
+    emit_qw(rdram, @mutable off, (0x24u64 <<% 56u64) | (((w - 40u64) <<% 2u64) <<% 44u64) | (((h - 32u64) <<% 2u64) <<% 32u64) | (4u64 <<% 24u64) | ((32u64 <<% 2u64) <<% 12u64) | (100u64 <<% 2u64));
+    emit_qw(rdram, @mutable off, (0x0200u64 <<% 16u64) | 0x0200u64);
+
+    // 6. Reload RGBA16 on tile 0 & draw TWO giant steep crossing diagonal triangles (one with NEGATIVE yh = -48!)
+    emit_qw(rdram, @mutable off, (0x3Du64 <<% 56u64) | (2u64 <<% 51u64) | (31u64 <<% 32u64) | 0x0002_0000u64);
+    emit_qw(rdram, @mutable off, (0x35u64 <<% 56u64) | (2u64 <<% 51u64) | (8u64 <<% 41u64) | (5u64 <<% 14u64) | (5u64 <<% 4u64));
+    emit_qw(rdram, @mutable off, (0x34u64 <<% 56u64) | ((31u64 <<% 2u64) <<% 12u64) | (31u64 <<% 2u64));
+    emit_qw(rdram, @mutable off, (0x2Fu64 <<% 56u64) | (0x0008_2000u64 <<% 32u64) | 0x0044_2078u64);
+    // Triangle 1: yh = -48 (0x3FD0 in s14), ym = h*2, yl = h*4 + 32 — sweeps diagonally top-left -> bottom-right!
+    // Deliberately produces dozens of `h_rows > 0, hd_tot == 0` tiles on 8x8 and 12x12 grids!
+    emit_steep_diag_tri(
+        rdram, @mutable off, 1u64,
+        0x3FD0u64, (h *% 2u64), (h *% 4u64) +% 32u64,
+        (160u64 <<% 16u64), 0x0000_C000u64,
+        0x0FF0_0000u64, 0x0001_4000u64,
+        (36u64 <<% 16u64), 0x0001_6000u64,
+        240u64, 50u64, 60u64, 255u64, 0x1800_0000u64
+    );
+    // Triangle 2: lft = 0, sweeps opposite diagonal top-right -> bottom-left, overlapping Z with Triangle 1!
+    emit_steep_diag_tri(
+        rdram, @mutable off, 0u64,
+        24u64, (h *% 2u64), (h *% 4u64) -% 16u64,
+        ((w - 80u64) <<% 16u64), 0xFFFF_2000u64,
+        ((w - 12u64) <<% 16u64), 0xFFFE_E000u64,
+        ((w - 32u64) <<% 16u64), 0xFFFE_A000u64,
+        40u64, 230u64, 90u64, 255u64, 0x1600_0000u64
+    );
+
+    // 7. 1-cycle Fill_Rectangle across tile seams (tests Fill_Rectangle culling in cyc < 2)
+    emit_qw(rdram, @mutable off, (0x39u64 <<% 56u64) | 0xE040_90A0u64);
+    emit_qw(rdram, @mutable off, (0x2Fu64 <<% 56u64) | (0x0000_0040u64 <<% 32u64) | 0x8000_0000u64);
+    emit_qw(rdram, @mutable off, (0x36u64 <<% 56u64) | (((w - 36u64) <<% 2u64) <<% 44u64) | (((h - 36u64) <<% 2u64) <<% 32u64) | ((36u64 <<% 2u64) <<% 12u64) | (36u64 <<% 2u64));
+
+    // 8. Multi-slot Set_Color_Image switch (FB A -> FB B @ 0x0018_0000 -> FB A) forcing mid-batch `flush_hd_tile_to_rdram`!
+    emit_qw(rdram, @mutable off, (0x3Fu64 <<% 56u64) | (2u64 <<% 51u64) | (w_m1 <<% 32u64) | 0x0018_0000u64);
+    emit_qw(rdram, @mutable off, (0x2Fu64 <<% 56u64) | ((3u64 <<% 20u64) <<% 32u64));
+    emit_qw(rdram, @mutable off, (0x37u64 <<% 56u64) | 0x7C01_03E1u64);
+    emit_qw(rdram, @mutable off, (0x36u64 <<% 56u64) | ((w_m1 <<% 2u64) <<% 44u64) | ((h_m1 <<% 2u64) <<% 32u64));
+    emit_qw(rdram, @mutable off, (0x2Fu64 <<% 56u64) | (0x0008_2000u64 <<% 32u64) | 0x0044_2078u64);
+    emit_steep_diag_tri(
+        rdram, @mutable off, 1u64,
+        16u64, (h *% 2u64), (h *% 4u64) -% 16u64,
+        ((w >> 1u64) <<% 16u64), 0x0000_8000u64,
+        (12u64 <<% 16u64), 0x0000_C000u64,
+        (48u64 <<% 16u64), 0x0001_0000u64,
+        80u64, 140u64, 250u64, 255u64, 0x1400_0000u64
+    );
+    emit_qw(rdram, @mutable off, (0x3Fu64 <<% 56u64) | (2u64 <<% 51u64) | (w_m1 <<% 32u64) | 0x0008_0000u64);
+    emit_qw(rdram, @mutable off, 0x29u64 <<% 56u64);
+    (off & 0xFFFF_FFFFu64) as u32
+}
+
+machine verify_one_grid_geometry(
+    ctx: @|mbe|::MetalContext,
+    runner: @mutable |mn64|::MetalN64Compute,
+    label: @[u8],
+    bw: u32,
+    bh: u32,
+    scale: u32,
+    rdram_init: @mutable [u8],
+    hidden_init: @mutable [u8],
+    rdram_ref: @mutable [u8],
+    rdram_chk: @mutable [u8],
+    hidden_chk: @mutable [u8],
+    ring: @mutable |cs|::SiliconCmdRing,
+    hd_ref: @mutable [u8],
+    hd_chk: @mutable [u8],
+    hd_zero: @[u8]
+) -> bool8
+    requires bw >= 128u32 && bw <= 640u32 && bh >= 128u32 && bh <= 480u32
+          && rdram_init.length >= TORTURE_RDRAM_BYTES
+          && hidden_init.length >= TORTURE_HIDDEN_BYTES
+          && rdram_ref.length >= TORTURE_RDRAM_BYTES
+          && rdram_chk.length >= TORTURE_RDRAM_BYTES
+          && hidden_chk.length >= TORTURE_HIDDEN_BYTES
+    reaches |proc_auth|::StandardOutput + |unsafe|::ForeignCodeExecution
+{
+    zero_slice(rdram_init, 0u64, TORTURE_RDRAM_BYTES);
+    zero_slice(hidden_init, 0u64, TORTURE_HIDDEN_BYTES);
+    seed_torture_textures(rdram_init);
+    let dp_end_addr: u32 = build_tiling_torture_stream(rdram_init, bw, bh);
+
+    mutable rdp: |n64_rdp|::RdpState = |n64_rdp|::create_rdp_state();
+    mutable io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    mutable empty_dmem: [u8; 4096];
+    mutable st_words: [u32; 1152];
+    |n64_rdp|::pack_rdp_state_u32(@rdp, @mutable st_words[..]);
+
+    rdp.defer_to_external_gpu = true;
+    |n64_rdp|::write_dp(@mutable rdp, @mutable io, rdram_init, hidden_init, @empty_dmem, 0x00u32, 0x0001_0000u32);
+    |n64_rdp|::write_dp(@mutable rdp, @mutable io, rdram_init, hidden_init, @empty_dmem, 0x04u32, dp_end_addr);
+
+    |cs|::reset_cmd_ring(ring);
+    mutable wc: u64 = 0u64;
+    mutable cc: u64 = 0u64;
+    _ = |n64_rdp|::extract_pending_rdp_packets(@mutable rdp, @mutable io, rdram_init, @empty_dmem, @mutable ring.words[..], @mutable wc, @mutable cc, false);
+    ring.word_count = wc;
+    ring.cmd_count = cc;
+
+    let hd_bytes: u64 = ((bw *% scale) as u64) *% ((bh *% scale) as u64) *% 4u64;
+    let ok_sz: bool8 = (hd_bytes > 0u64) && (hd_bytes <= hd_ref.length) && (hd_bytes <= hd_chk.length) && (hd_bytes <= hd_zero.length);
+    transition !ok_sz {
+        true -> false,
+        false -> run_checks(ctx, runner, label, bw, bh, scale, hd_bytes, @rdram_init[..], @hidden_init[..], rdram_ref, rdram_chk, hidden_chk, @$ring, @st_words[..], hd_ref, hd_chk, hd_zero)
+    }
+
+    machine run_checks(
+        ctx: @|mbe|::MetalContext,
+        runner: @mutable |mn64|::MetalN64Compute,
+        label: @[u8],
+        bw: u32,
+        bh: u32,
+        scale: u32,
+        hd_bytes: u64,
+        rdram_init: @[u8],
+        hidden_init: @[u8],
+        rdram_ref: @mutable [u8],
+        rdram_chk: @mutable [u8],
+        hidden_chk: @mutable [u8],
+        ring: @|cs|::SiliconCmdRing,
+        st_words: @[u32],
+        hd_ref: @mutable [u8],
+        hd_chk: @mutable [u8],
+        hd_zero: @[u8]
+    ) -> bool8
+        requires hd_bytes <= hd_ref.length && hd_bytes <= hd_chk.length && hd_bytes <= hd_zero.length
+              && rdram_init.length >= TORTURE_RDRAM_BYTES && hidden_init.length >= TORTURE_HIDDEN_BYTES
+              && rdram_ref.length >= TORTURE_RDRAM_BYTES && rdram_chk.length >= TORTURE_RDRAM_BYTES
+              && hidden_chk.length >= TORTURE_HIDDEN_BYTES
+        reaches |proc_auth|::StandardOutput + |unsafe|::ForeignCodeExecution
+    {
+        // Production WebGPU flags: `hd_only (1) | hd_en (8) | hd_wb (32) = 41`!
+        let pflags: u32 = 41u32;
+
+        // 1. Ground truth: `wg_dim = 1` (single workgroup — ZERO tile boundaries, ZERO tile culling!)
+        _ = |mn64|::upload_metal_n64_ram(runner, @rdram_init[0u64..TORTURE_RDRAM_BYTES], @hidden_init[0u64..TORTURE_HIDDEN_BYTES]);
+        _ = |mn64|::clear_metal_n64_hd_buffers(runner, hd_zero, hd_bytes);
+        _ = |mn64|::sync_metal_n64_state_words(runner, st_words);
+        _ = |mn64|::run_metal_n64_compute_dispatch_grid(ctx, runner, ring, TORTURE_RDRAM_BYTES, scale, bw, bh, pflags, 1u32);
+        _ = |mn64|::readback_metal_n64_hd_bytes(@$runner, @mutable hd_ref[0u64..hd_bytes]);
+        _ = |mn64|::readback_metal_n64_ram(@$runner, @mutable rdram_ref[0u64..TORTURE_RDRAM_BYTES], @mutable hidden_chk[0u64..TORTURE_HIDDEN_BYTES]);
+
+        // 2. Tile-Grid Invariance: `4x4`, `8x8`, `12x12` MUST match `1x1` with 0 byte diffs in BOTH `hd_out` AND `rdram`!
+        let d4_hd: u64 = check_grid(ctx, runner, 4u32, scale, bw, bh, pflags, hd_bytes, rdram_init, hidden_init, rdram_ref, rdram_chk, hidden_chk, ring, st_words, @hd_ref[0u64..hd_bytes], hd_chk, hd_zero);
+        let d8_hd: u64 = check_grid(ctx, runner, 8u32, scale, bw, bh, pflags, hd_bytes, rdram_init, hidden_init, rdram_ref, rdram_chk, hidden_chk, ring, st_words, @hd_ref[0u64..hd_bytes], hd_chk, hd_zero);
+        let d12_hd: u64 = check_grid(ctx, runner, 12u32, scale, bw, bh, pflags, hd_bytes, rdram_init, hidden_init, rdram_ref, rdram_chk, hidden_chk, ring, st_words, @hd_ref[0u64..hd_bytes], hd_chk, hd_zero);
+
+        // 3. 8-Pass Concurrency Determinism Stress at `wg_dim = 8` (and `12` for 640x480)!
+        let stress_wg: u32 = match (bw >= 640u32) && (scale >= 4u32) { true -> 12u32, false -> 8u32 };
+        let det_errs: u64 = run_det_loop(ctx, runner, stress_wg, scale, bw, bh, pflags, hd_bytes, rdram_init, hidden_init, rdram_ref, rdram_chk, hidden_chk, ring, st_words, @hd_ref[0u64..hd_bytes], hd_chk, hd_zero, 0u64, 8u64, 0u64);
+
+        let all_ok: bool8 = (d4_hd == 0u64) && (d8_hd == 0u64) && (d12_hd == 0u64) && (det_errs == 0u64);
+        |console|::Console::write("  [Tile Invariance + 8x Stress] ");
+        |console|::Console::write(label);
+        |console|::Console::write(" (");
+        write_u64_d(bw as u64);
+        |console|::Console::write("x");
+        write_u64_d(bh as u64);
+        |console|::Console::write(" @");
+        write_u64_d(scale as u64);
+        |console|::Console::write("x hd_wb): 1v4=");
+        write_u64_d(d4_hd);
+        |console|::Console::write(" 1v8=");
+        write_u64_d(d8_hd);
+        |console|::Console::write(" 1v12=");
+        write_u64_d(d12_hd);
+        |console|::Console::write(" det8x=");
+        write_u64_d(det_errs);
+        match all_ok {
+            true -> |console|::Console::write_line(" [PASS]"),
+            false -> |console|::Console::write_line(" [FAIL]")
+        };
+        all_ok
+    }
+
+    machine check_grid(
+        ctx: @|mbe|::MetalContext,
+        runner: @mutable |mn64|::MetalN64Compute,
+        wg: u32,
+        scale: u32,
+        bw: u32,
+        bh: u32,
+        pflags: u32,
+        hd_bytes: u64,
+        rdram_init: @[u8],
+        hidden_init: @[u8],
+        rdram_ref: @[u8],
+        rdram_chk: @mutable [u8],
+        hidden_chk: @mutable [u8],
+        ring: @|cs|::SiliconCmdRing,
+        st_words: @[u32],
+        hd_ref: @[u8],
+        hd_chk: @mutable [u8],
+        hd_zero: @[u8]
+    ) -> u64
+        requires hd_bytes <= hd_ref.length && hd_bytes <= hd_chk.length && hd_bytes <= hd_zero.length
+              && rdram_init.length >= TORTURE_RDRAM_BYTES && hidden_init.length >= TORTURE_HIDDEN_BYTES
+              && rdram_ref.length >= TORTURE_RDRAM_BYTES && rdram_chk.length >= TORTURE_RDRAM_BYTES
+              && hidden_chk.length >= TORTURE_HIDDEN_BYTES
+        reaches |proc_auth|::StandardOutput + |unsafe|::ForeignCodeExecution
+    {
+        _ = |mn64|::upload_metal_n64_ram(runner, @rdram_init[0u64..TORTURE_RDRAM_BYTES], @hidden_init[0u64..TORTURE_HIDDEN_BYTES]);
+        _ = |mn64|::clear_metal_n64_hd_buffers(runner, hd_zero, hd_bytes);
+        _ = |mn64|::sync_metal_n64_state_words(runner, st_words);
+        _ = |mn64|::run_metal_n64_compute_dispatch_grid(ctx, runner, ring, TORTURE_RDRAM_BYTES, scale, bw, bh, pflags, wg);
+        _ = |mn64|::readback_metal_n64_hd_bytes(@$runner, @mutable hd_chk[0u64..hd_bytes]);
+        _ = |mn64|::readback_metal_n64_ram(@$runner, @mutable rdram_chk[0u64..TORTURE_RDRAM_BYTES], @mutable hidden_chk[0u64..TORTURE_HIDDEN_BYTES]);
+        let dh: |cs|::SiliconDiffResult = |cs|::verify_vram_parity_u8(@hd_ref[0u64..hd_bytes], @hd_chk[0u64..hd_bytes]);
+        let dr: |cs|::SiliconDiffResult = |cs|::verify_vram_parity_u8(@rdram_ref[0u64..TORTURE_RDRAM_BYTES], @rdram_chk[0u64..TORTURE_RDRAM_BYTES]);
+        let hd_d: u64 = dh.diff_count +% (match !dh.matched && (dh.diff_count == 0u64) { true -> 1u64, false -> 0u64 });
+        let r_d: u64 = dr.diff_count +% (match !dr.matched && (dr.diff_count == 0u64) { true -> 1u64, false -> 0u64 });
+        match (hd_d > 0u64) || (r_d > 0u64) {
+            true -> {
+                |console|::Console::write("    [DIFF wg=");
+                write_u64_d(wg as u64);
+                |console|::Console::write("] hd_d=");
+                write_u64_d(hd_d);
+                |console|::Console::write(" (@");
+                write_u64_d(dh.first_diff_index);
+                |console|::Console::write(") rdram_d=");
+                write_u64_d(r_d);
+                |console|::Console::write(" (@");
+                write_u64_d(dr.first_diff_index);
+                |console|::Console::write_line(")");
+            },
+            false -> {}
+        };
+        hd_d +% r_d
+    }
+
+    machine run_det_loop(
+        ctx: @|mbe|::MetalContext,
+        runner: @mutable |mn64|::MetalN64Compute,
+        wg: u32,
+        scale: u32,
+        bw: u32,
+        bh: u32,
+        pflags: u32,
+        hd_bytes: u64,
+        rdram_init: @[u8],
+        hidden_init: @[u8],
+        rdram_ref: @[u8],
+        rdram_chk: @mutable [u8],
+        hidden_chk: @mutable [u8],
+        ring: @|cs|::SiliconCmdRing,
+        st_words: @[u32],
+        hd_ref: @[u8],
+        hd_chk: @mutable [u8],
+        hd_zero: @[u8],
+        iter: u64,
+        lim: u64,
+        acc: u64
+    ) -> u64
+        requires iter <= lim
+              && hd_bytes <= hd_ref.length && hd_bytes <= hd_chk.length && hd_bytes <= hd_zero.length
+              && rdram_init.length >= TORTURE_RDRAM_BYTES && hidden_init.length >= TORTURE_HIDDEN_BYTES
+              && rdram_ref.length >= TORTURE_RDRAM_BYTES && rdram_chk.length >= TORTURE_RDRAM_BYTES
+              && hidden_chk.length >= TORTURE_HIDDEN_BYTES
+        terminates by lim - iter
+        reaches |proc_auth|::StandardOutput + |unsafe|::ForeignCodeExecution
+    {
+        transition iter < lim {
+            false -> acc,
+            true -> step_d(ctx, runner, wg, scale, bw, bh, pflags, hd_bytes, rdram_init, hidden_init, rdram_ref, rdram_chk, hidden_chk, ring, st_words, hd_ref, hd_chk, hd_zero, iter, lim, acc)
+        }
+        machine step_d(
+            ctx: @|mbe|::MetalContext,
+            runner: @mutable |mn64|::MetalN64Compute,
+            wg: u32,
+            scale: u32,
+            bw: u32,
+            bh: u32,
+            pflags: u32,
+            hd_bytes: u64,
+            rdram_init: @[u8],
+            hidden_init: @[u8],
+            rdram_ref: @[u8],
+            rdram_chk: @mutable [u8],
+            hidden_chk: @mutable [u8],
+            ring: @|cs|::SiliconCmdRing,
+            st_words: @[u32],
+            hd_ref: @[u8],
+            hd_chk: @mutable [u8],
+            hd_zero: @[u8],
+            iter: u64,
+            lim: u64,
+            acc: u64
+        ) -> u64
+            requires iter < lim
+                  && hd_bytes <= hd_ref.length && hd_bytes <= hd_chk.length && hd_bytes <= hd_zero.length
+                  && rdram_init.length >= TORTURE_RDRAM_BYTES && hidden_init.length >= TORTURE_HIDDEN_BYTES
+                  && rdram_ref.length >= TORTURE_RDRAM_BYTES && rdram_chk.length >= TORTURE_RDRAM_BYTES
+                  && hidden_chk.length >= TORTURE_HIDDEN_BYTES
+            terminates by lim - iter
+            reaches |proc_auth|::StandardOutput + |unsafe|::ForeignCodeExecution
+        {
+            let d: u64 = check_grid(ctx, runner, wg, scale, bw, bh, pflags, hd_bytes, rdram_init, hidden_init, rdram_ref, rdram_chk, hidden_chk, ring, st_words, hd_ref, hd_chk, hd_zero);
+            run_det_loop(ctx, runner, wg, scale, bw, bh, pflags, hd_bytes, rdram_init, hidden_init, rdram_ref, rdram_chk, hidden_chk, ring, st_words, hd_ref, hd_chk, hd_zero, iter + 1u64, lim, acc +% d)
+        }
+    }
+}
+
+public machine run_synthetic_tiling_and_concurrency_torture(
+    ctx: @|mbe|::MetalContext,
+    runner: @mutable |mn64|::MetalN64Compute,
+    rdram_a: @mutable [u8],
+    hidden_a: @mutable [u8],
+    rdram_b: @mutable [u8],
+    hidden_b: @mutable [u8],
+    rdram_c: @mutable [u8],
+    ring: @mutable |cs|::SiliconCmdRing,
+    hd_ref: @mutable [u8],
+    hd_chk: @mutable [u8],
+    hd_zero: @[u8]
+) -> bool8
+    requires rdram_a.length >= TORTURE_RDRAM_BYTES
+          && hidden_a.length >= TORTURE_HIDDEN_BYTES
+          && rdram_b.length >= TORTURE_RDRAM_BYTES
+          && hidden_b.length >= TORTURE_HIDDEN_BYTES
+          && rdram_c.length >= TORTURE_RDRAM_BYTES
+    reaches |proc_auth|::StandardOutput + |unsafe|::ForeignCodeExecution
+{
+    let ok0: bool8 = verify_one_grid_geometry(ctx, runner, "Banjo-Kazooie odd", 292u32, 220u32, 4u32, rdram_a, hidden_a, rdram_b, rdram_c, hidden_b, ring, hd_ref, hd_chk, hd_zero);
+    let ok1: bool8 = verify_one_grid_geometry(ctx, runner, "Banjo-Tooie odd",   304u32, 228u32, 4u32, rdram_a, hidden_a, rdram_b, rdram_c, hidden_b, ring, hd_ref, hd_chk, hd_zero);
+    let ok2: bool8 = verify_one_grid_geometry(ctx, runner, "SM64/FZX 232p",     320u32, 232u32, 4u32, rdram_a, hidden_a, rdram_b, rdram_c, hidden_b, ring, hd_ref, hd_chk, hd_zero);
+    let ok3: bool8 = verify_one_grid_geometry(ctx, runner, "RE2/GE mid-hi",     436u32, 480u32, 2u32, rdram_a, hidden_a, rdram_b, rdram_c, hidden_b, ring, hd_ref, hd_chk, hd_zero);
+    let ok4: bool8 = verify_one_grid_geometry(ctx, runner, "480i 4x HD",        640u32, 480u32, 4u32, rdram_a, hidden_a, rdram_b, rdram_c, hidden_b, ring, hd_ref, hd_chk, hd_zero);
+    ok0 && ok1 && ok2 && ok3 && ok4
+}
