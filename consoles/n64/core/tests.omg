@@ -3054,3 +3054,116 @@ machine test_l2_ondemand_fb_materialization_double_buffer_readback()
     _ = |console|::run_n64_until_frame(@mutable n64, @mutable rdram[..], @mutable hidden[..], @rom[..], @mutable sram[..], 2u64);
     assert_true((n64.cpu.gpr[8] & 0xFFFF_FFFFu64) == 0xF801_F801u64);
 }
+
+// Verify DMA invalidation, Copy-on-Write store watchpoints, and target-scoped replay
+// (Star Fox 64 & Pilotwings 64 repurposed-framebuffer bug class):
+// 1. A recorded frame draws BOTH FB_A (0x2000) and FB_B (0x6000).
+// 2. PI Cart->RDRAM DMA overwrites FB_A with ROM data (0x886A_FBF8): FB_A's stale flag &
+//    L1 read-watchpoint MUST clear immediately so VR4300 reads 0x886A_FBF8 without clobbering.
+// 3. VR4300 executes `SW` into stale FB_B (0x6000): Copy-on-Write traps BEFORE the store,
+//    target-scoped materialization replays ONLY FB_B (leaving FB_A's 0x886A_FBF8 untouched!),
+//    and the resumed `SW` writes 0xCAFE_BABE cleanly on top of FB_B.
+machine test_l2_dma_invalidation_cow_and_target_scoped_replay()
+    satisfies Iris64N64Tests::run
+{
+    mutable n64: |console|::N64Console = |console|::create_n64(0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    mutable rdram: [u8; 65536];
+    mutable hidden: [u8; 8192];
+    mutable rom: [u8; 64];
+    mutable sram: [u8; 64];
+    mutable replay_ring: |gpu_br|::N64FbReplayRing = |gpu_br|::N64FbReplayRing { .. };
+    mutable replay_words: [u32; 256];
+    |console|::set_n64_external_gpu_defer(@mutable n64, true);
+
+    rom[0u64] = 0x88u8; rom[1u64] = 0x6Au8; rom[2u64] = 0xFBu8; rom[3u64] = 0xF8u8;
+    rom[4u64] = 0x11u8; rom[5u64] = 0x22u8; rom[6u64] = 0x33u8; rom[7u64] = 0x44u8;
+
+    let fb_a: u32 = 0x0000_2000u32;
+    let fb_b: u32 = 0x0000_6000u32;
+    let pre: |rdp|::RdpState = n64.rdp;
+    // One recorded frame draws BOTH FB_A (red 0xF801) AND FB_B (green 0x07C1):
+    let pkts: [u32; 32] = [
+        (1u32 <<% 24u32) | (0x3Fu32 <<% 16u32) | 3u32, 0u32, (0x3Fu32 <<% 24u32) | (2u32 <<% 19u32) | 255u32, fb_a,
+        (1u32 <<% 24u32) | (0x2Du32 <<% 16u32) | 3u32, 0u32, (0x2Du32 <<% 24u32), (1024u32 <<% 12u32) | 128u32,
+        (1u32 <<% 24u32) | (0x2Fu32 <<% 16u32) | 3u32, 0u32, (0x2Fu32 <<% 24u32) | (3u32 <<% 20u32), 0u32,
+        (1u32 <<% 24u32) | (0x37u32 <<% 16u32) | 3u32, 0u32, (0x37u32 <<% 24u32), 0xF801_F801u32,
+        (1u32 <<% 24u32) | (0x36u32 <<% 16u32) | 3u32, 0u32, (0x36u32 <<% 24u32) | (32u32 <<% 12u32) | 16u32, 0u32,
+        (1u32 <<% 24u32) | (0x3Fu32 <<% 16u32) | 3u32, 0u32, (0x3Fu32 <<% 24u32) | (2u32 <<% 19u32) | 255u32, fb_b,
+        (1u32 <<% 24u32) | (0x37u32 <<% 16u32) | 3u32, 0u32, (0x37u32 <<% 24u32), 0x07C1_07C1u32,
+        (1u32 <<% 24u32) | (0x36u32 <<% 16u32) | 3u32, 0u32, (0x36u32 <<% 24u32) | (32u32 <<% 12u32) | 16u32, 0u32
+    ];
+    |console|::n64_record_deferred_gpu_replay_frame(@mutable n64, @mutable replay_ring, @mutable replay_words[..], @pre, @pkts[..], 32u64);
+
+    // Program VR4300 at 0x0000:
+    //   0x00: SW $a1, 0($a0)   -> PI_DRAM_ADDR (0xA460_0000) = 0x2000 (FB_A)
+    //   0x04: SW $a2, 4($a0)   -> PI_CART_ADDR (0xA460_0004) = 0x1000_0000
+    //   0x08: SW $a3, 12($a0)  -> PI_WR_LEN    (0xA460_000C) = 7 (8 bytes ROM -> FB_A)
+    //   0x0C: LW $t0, 0($s0)   -> Read FB_A (0xA000_2000): must NOT trap & must read 0x886A_FBF8!
+    //   0x10: SW $s2, 0($s1)   -> Write 0xCAFE_BABE into stale FB_B (0xA000_6000): must CoW trap!
+    //   0x14: LW $t1, 4($s1)   -> Read neighbor pixel of FB_B (0xA000_6004): must be 0x07C1_07C1!
+    let prog: [u32; 6] = [
+        0xAC85_0000u32,
+        0xAC86_0004u32,
+        0xAC87_000Cu32,
+        0x8E08_0000u32,
+        0xAE32_0000u32,
+        0x8E29_0004u32
+    ];
+    write_prog(@mutable rdram[..], @prog, 0u64);
+    n64.cpu.cycles_per_op = 2u32;
+    n64.cpu.pc = 0xFFFF_FFFF_8000_0000u64;
+    n64.cpu.cop0[|registers|::COP0_STATUS as u64] = 0x2400_0000u64;
+    n64.cpu.cop0[|registers|::COP0_COMPARE as u64] = 0xFFFF_FFFFu64;
+    n64.cpu.gpr[4] = 0xFFFF_FFFF_A460_0000u64;
+    n64.cpu.gpr[5] = fb_a as u64;
+    n64.cpu.gpr[6] = 0x1000_0000u64;
+    n64.cpu.gpr[7] = 7u64;
+    n64.cpu.gpr[16] = 0xFFFF_FFFF_A000_2000u64;
+    n64.cpu.gpr[17] = 0xFFFF_FFFF_A000_6000u64;
+    n64.cpu.gpr[18] = 0x0000_0000_CAFE_BABEu64;
+
+    // Run until CoW trap on 0x10 (SW into FB_B): PI DMA at 0x08 must have cleared FB_A's watch
+    // so LW at 0x0C ran directly with zero trap and loaded 0x886A_FBF8!
+    _ = |console|::run_n64_until_frame(@mutable n64, @mutable rdram[..], @mutable hidden[..], @rom[..], @mutable sram[..], 32u64);
+    assert_true((n64.cpu.gpr[8] & 0xFFFF_FFFFu64) == 0x886A_FBF8u64);
+    assert_true(|console|::n64_has_read_watch_hit(@n64));
+    assert_true(|console|::n64_read_watch_hit_phys(@n64) == fb_b);
+    assert_true(n64.cpu.pc == 0xFFFF_FFFF_8000_0010u64);
+
+    // Target-scoped materialization of FB_B must fill FB_B with 0x07C1_07C1 WITHOUT touching FB_A!
+    let mat_b: bool8 = |console|::n64_materialize_stale_fb_for_phys(
+        @mutable n64, @mutable replay_ring, @replay_words[..], @pre, @pkts[..], 0u64, @mutable rdram[..], @mutable hidden[..], fb_b
+    );
+    assert_true(mat_b && !|console|::n64_has_read_watch_hit(@n64));
+    assert_true((rdram[0x2000u64] == 0x88u8) && (rdram[0x2001u64] == 0x6Au8) && (rdram[0x2002u64] == 0xFBu8) && (rdram[0x2003u64] == 0xF8u8));
+    assert_true((rdram[0x6000u64] == 0x07u8) && (rdram[0x6001u64] == 0xC1u8));
+
+    // Resume VR4300: SW writes 0xCAFE_BABE to 0x6000, LW reads materialized neighbor 0x07C1_07C1 at 0x6004!
+    _ = |console|::run_n64_until_frame(@mutable n64, @mutable rdram[..], @mutable hidden[..], @rom[..], @mutable sram[..], 2u64);
+    assert_true((rdram[0x6000u64] == 0xCAu8) && (rdram[0x6001u64] == 0xFEu8) && (rdram[0x6002u64] == 0xBAu8) && (rdram[0x6003u64] == 0xBEu8));
+    assert_true((n64.cpu.gpr[9] & 0xFFFF_FFFFu64) == 0x07C1_07C1u64);
+
+    machine write_prog(dst: @mutable [u8], p: @[u32; 6], i: u64)
+        requires i <= 6u64 && dst.length >= 24u64
+        terminates by 6u64 - i
+        reaches none
+    {
+        transition i < 6u64 {
+            false -> {},
+            true -> put_one(dst, p, i)
+        }
+    }
+    machine put_one(dst: @mutable [u8], p: @[u32; 6], i: u64)
+        requires i < 6u64 && dst.length >= 24u64
+        terminates by 6u64 - i
+        reaches none
+    {
+        let w: u32 = p[i];
+        let o: u64 = i * 4u64;
+        dst[o] = ((w >> 24u32) & 0xFFu32) as u8;
+        dst[o + 1u64] = ((w >> 16u32) & 0xFFu32) as u8;
+        dst[o + 2u64] = ((w >> 8u32) & 0xFFu32) as u8;
+        dst[o + 3u64] = (w & 0xFFu32) as u8;
+        write_prog(dst, p, i + 1u64);
+    }
+}

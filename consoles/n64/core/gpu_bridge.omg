@@ -25,6 +25,22 @@ public machine replay_rdp_packet_ring_isolated(
     rdp.sync_full_count = saved_sync;
 }
 
+public machine replay_rdp_packet_ring_target_fb_isolated(
+    rdp: @mutable |rdp|::RdpState,
+    rdram: @mutable [u8],
+    rdram_hidden: @mutable [u8],
+    words: @[u32],
+    word_count: u64,
+    target_color_addr: u32
+)
+    reaches none
+{
+    mutable dummy_io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
+    let saved_sync: u64 = rdp.sync_full_count;
+    |rdp|::replay_rdp_packet_ring_target_fb_cpu(rdp, @mutable dummy_io, rdram, rdram_hidden, words, word_count, target_color_addr);
+    rdp.sync_full_count = saved_sync;
+}
+
 public machine replay_rdp_packet_ring_offscreen_isolated(
     rdp: @mutable |rdp|::RdpState,
     dirty_io: @mutable |rcp_io|::RcpIoState,
@@ -380,12 +396,80 @@ public machine record_deferred_gpu_replay_frame(
         match e > s {
             true -> {
                 $cnt = $cnt +% 1u32;
-                |rdp_regs|::upsert_fb_hist(rdp, s, e, true);
-                |vr4300_cache|::invalidate_l1_dcache_clean_range(l1, s, e);
+                // Preserve any mid-frame DMA/CoW invalidation (`fb_hist_stale == false`) that happened
+                // AFTER the DP flush drew `[s, e)` earlier in this frame; `mark_batch_fbs_stale_for_watch`
+                // arms `fb_hist_stale = true` chronologically at DP-flush time, while brand-new entries
+                // (e.g. standalone unit tests) start stale via `upsert_fb_hist_if_new_stale`.
+                |rdp_regs|::upsert_fb_hist_if_new_stale(rdp, s, e);
             },
             false -> {}
         };
         attach_fbs(rdp, l1, ring, idx, fbs6, fbe6, k + 1u64, cnt);
+    }
+}
+
+public machine mark_batch_fbs_stale_for_watch(
+    rdp: @mutable |rdp|::RdpState,
+    l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+    batch_words: @[u32],
+    batch_wc: u64,
+    init_sc_h: u32,
+    init_z_addr: u32
+)
+    reaches none
+{
+    mutable fbs6: [u32; 6];
+    mutable fbe6: [u32; 6];
+    mutable fbc: u32 = 0u32;
+    record_gpu_drawn_fbs(batch_words, batch_wc, init_sc_h, init_z_addr, @mutable fbs6, @mutable fbe6, @mutable fbc);
+    mutable any_marked: bool8 = false;
+    mark_loop(rdp, l1, @fbs6, @fbe6, 0u64, @mutable any_marked);
+    match any_marked {
+        true -> |vr4300_cache|::sync_l1_read_watches(l1, @rdp.fb_hist_start, @rdp.fb_hist_end, @rdp.fb_hist_stale),
+        false -> {}
+    };
+
+    machine mark_loop(
+        rdp: @mutable |rdp|::RdpState,
+        l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+        fbs6: @[u32; 6],
+        fbe6: @[u32; 6],
+        k: u64,
+        any_marked: @mutable bool8
+    )
+        requires k <= 6u64
+        terminates by 6u64 - k
+        reaches none
+    {
+        transition k < 6u64 {
+            false -> {},
+            true -> mark_one(rdp, l1, fbs6, fbe6, k, any_marked)
+        }
+    }
+
+    machine mark_one(
+        rdp: @mutable |rdp|::RdpState,
+        l1: @mutable |vr4300_cache|::Vr4300L1Cache,
+        fbs6: @[u32; 6],
+        fbe6: @[u32; 6],
+        k: u64,
+        any_marked: @mutable bool8
+    )
+        requires k < 6u64
+        terminates by 6u64 - k
+        reaches none
+    {
+        let s: u32 = fbs6[k];
+        let e: u32 = fbe6[k];
+        match (e > s) && (e <= 0x0080_0000u32) {
+            true -> {
+                |rdp_regs|::upsert_fb_hist(rdp, s, e, true);
+                |vr4300_cache|::invalidate_l1_dcache_clean_range(l1, s, e);
+                $any_marked = true;
+            },
+            false -> {}
+        };
+        mark_loop(rdp, l1, fbs6, fbe6, k + 1u64, any_marked);
     }
 }
 
@@ -480,15 +564,17 @@ public machine materialize_stale_fb_for_phys(
         find_newest_slot(@$ring, target_s, 0u64, @mutable best_slot, @mutable best_seq);
         let raw_slot_cap: u64 = replay_words.length >> 2u64;
         let slot_cap: u64 = match raw_slot_cap <= N64_FB_REPLAY_SLOT_WORDS { true -> raw_slot_cap, false -> N64_FB_REPLAY_SLOT_WORDS };
+        mutable tmp_rdp: |rdp|::RdpState = $cur_pre_state;
+        mutable dummy_io: |rcp_io|::RcpIoState = |rcp_io|::create_rcp_io();
         let rep_hist: bool8 = match (best_slot < 4u64) && (slot_cap > 0u64) && ((slot_cap * 4u64) <= replay_words.length) {
-            true -> replay_slot(ring, replay_words, slot_cap, rdram, rdram_hidden, best_slot),
+            true -> replay_slot(ring, replay_words, slot_cap, target_s, @mutable tmp_rdp, @mutable dummy_io, rdram, rdram_hidden, best_slot),
             false -> false
         };
         // Also overlay any live in-progress current-frame RDP commands targeting `target_s`
         // (catches same-frame draw-then-CPU-readback such as Perfect Dark's menu blur capture!).
         let cwc_c: u64 = match cur_wc <= cur_words.length { true -> cur_wc, false -> cur_words.length };
         let rep_cur: bool8 = match cwc_c > 0u64 {
-            true -> maybe_replay_live(ring, cur_pre_state, cur_words, cwc_c, target_s, rdram, rdram_hidden),
+            true -> maybe_replay_live(ring, cur_pre_state, cur_words, cwc_c, target_s, @mutable tmp_rdp, @mutable dummy_io, rdram, rdram_hidden),
             false -> false
         };
         let replayed: bool8 = rep_hist || rep_cur;
@@ -506,6 +592,8 @@ public machine materialize_stale_fb_for_phys(
         cur_words: @[u32],
         cwc: u64,
         target_s: u32,
+        tmp_rdp: @mutable |rdp|::RdpState,
+        dummy_io: @mutable |rcp_io|::RcpIoState,
         rdram: @mutable [u8],
         rdram_hidden: @mutable [u8]
     ) -> bool8
@@ -526,10 +614,10 @@ public machine materialize_stale_fb_for_phys(
             || ((fbe6[5] > fbs6[5]) && (fbs6[5] == target_s));
         let did_rep: bool8 = match hits {
             true -> {
-                mutable tmp_rdp: |rdp|::RdpState = $cur_pre_state;
+                $tmp_rdp = $cur_pre_state;
                 tmp_rdp.defer_to_external_gpu = false;
                 tmp_rdp.pending_gpu_flush = false;
-                replay_rdp_packet_ring_isolated(@mutable tmp_rdp, rdram, rdram_hidden, @cur_words[..cwc], cwc);
+                |rdp|::replay_rdp_packet_ring_target_fb_cpu(tmp_rdp, dummy_io, rdram, rdram_hidden, @cur_words[..cwc], cwc, target_s);
                 ring.materializations = ring.materializations +% 1u64;
                 true
             },
@@ -574,6 +662,9 @@ public machine materialize_stale_fb_for_phys(
         ring: @mutable N64FbReplayRing,
         replay_words: @[u32],
         slot_cap: u64,
+        target_s: u32,
+        tmp_rdp: @mutable |rdp|::RdpState,
+        dummy_io: @mutable |rcp_io|::RcpIoState,
         rdram: @mutable [u8],
         rdram_hidden: @mutable [u8],
         s_i: u64
@@ -589,10 +680,10 @@ public machine materialize_stale_fb_for_phys(
         let ok_sl: bool8 = (off <= replay_words.length) && (wc <= replay_words.length - off);
         match ok_sl {
             true -> {
-                mutable tmp_rdp: |rdp|::RdpState = ring.slots[s_i].pre_state;
+                $tmp_rdp = ring.slots[s_i].pre_state;
                 tmp_rdp.defer_to_external_gpu = false;
                 tmp_rdp.pending_gpu_flush = false;
-                replay_rdp_packet_ring_isolated(@mutable tmp_rdp, rdram, rdram_hidden, @replay_words[off..(off + wc)], wc);
+                |rdp|::replay_rdp_packet_ring_target_fb_cpu(tmp_rdp, dummy_io, rdram, rdram_hidden, @replay_words[off..(off + wc)], wc, target_s);
                 ring.materializations = ring.materializations +% 1u64;
             },
             false -> {}
