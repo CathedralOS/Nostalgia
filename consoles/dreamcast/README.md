@@ -368,6 +368,7 @@ The [display bus](core/graphics/display/display_bus.omg) and [palette controller
 | `0x134–0x138` | Read-only TA_NEXT_OPB and TA_ITP_CURRENT after initialization or complete DMA output. |
 | `0x13C–0x144` | Global tile clip, object block allocation and list initialization. |
 | `0x148–0x150` | [YUV texture base, control and read-only macroblock count](#yuv-uploads). |
+| `0x160` | TA_LIST_CONT begins a new set of fixed tile lists after a completed list. |
 | `0x164` | TA_NEXT_OPB_INIT sets the start of the extra object blocks. |
 | `0x200–0x3FC` | The fog table has 128 longword slots, each holding two 8-bit endpoint coefficients. |
 
@@ -382,6 +383,8 @@ The scan generator starts with horizontal and vertical interrupt controls `0x031
 ## Tile accelerator input
 
 Writing `0x80000000` to TA_LIST_INIT snapshots the [TA registers](core/graphics/ta/ta.omg) and clears the input stream. The active object and parameter writes must be disjoint and fit in 8 MiB VRAM. An initial setup with all five lists disabled establishes the current pointers but accepts no polygons.
+
+After a list finishes, writing `0x80000000` to TA_LIST_CONT starts a fresh input stream at the next set of object blocks. Previously written parameters remain in VRAM and the next pass appends at the current parameter pointer. The supported layout uses ascending fixed blocks, a zero extra-block cursor, unchanged tile dimensions and the same parameter range. The new blocks must begin at or above the end of the old ones. Invalid continuations leave the completed list intact. A zero write does nothing and reads return zero. The [two-pass test](tests/ta_guest.omg) checks the tile pointers and both parameter records.
 
 Fixed blocks for enabled lists advance from TA_OL_BASE. TA_ALLOC_CTRL bit 20 selects the [direction for additional blocks](https://segaretro.org/images/7/78/DreamcastDevBoxSystemArchitecture.pdf#page=170). In ascending mode, a nonzero TA_NEXT_OPB_INIT must be between the fixed end and TA_OL_LIMIT. In descending mode, TA_OL_LIMIT is the lower bound for additional blocks. A zero cursor reserves no additional space. The same applies when the limit lies at or above TA_OL_BASE and the cursor lies at or below it. In those cases parameters starting below the fixed area can grow up to its first block. The programmed limit still reads back unchanged, even if higher. A write crossing that boundary faults before changing VRAM. Otherwise a nonzero cursor can lie between the lower bound and TA_OL_BASE or at or above the end of the fixed blocks. Both the fixed area and the reservation up to the cursor must fit in VRAM without overlapping parameters. The writer still uses only fixed blocks. It preserves zero on cursor readback. These bounds and disabled-list initialization are model assumptions based on guest register sequences. A failed initialization preserves the previous frame. `block_address(@dc.pvr.ta, list, x, y)` locates the first object pointer block for a tile or returns `EMPTY` for a missing block.
 
