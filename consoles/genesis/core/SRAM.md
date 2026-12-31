@@ -161,6 +161,24 @@ recover records that previously aliased each other.
 
 See the [controller and save checks](../../../apps/genesis_probe/compatibility.md#nfl-95-development-cartridges).
 
+## Switched backup without a descriptor
+
+Two World Series Baseball '95 development images contain 3 MiB of
+ROM but declare only 2 MiB and omit the RA field. The December 8
+and 14 builds have CRC-32 `8846B050` and `385BE354` respectively.
+The [board table](expansion.omg) selects a switchable 32 KiB odd-lane
+device at power. ROM starts visible. The same register and storage
+paths handle the later builds with a descriptor.
+
+The December 14 program writes 1 to `$A130F1` at `$3D204`, stores
+a byte at an odd address above `$200000`, then writes 2 at `$3D20E`
+to restore ROM. The read loop at `$3D286` brackets each load the same
+way. The [replays](../../../apps/genesis_probe/compatibility.md#world-series-baseball-95-save-switch)
+reached `$20E587` on December 8 and `$20E5BF` on December 14. All
+observed save transfers used odd addresses. A 16 KiB device would
+alias the upper records. The 32 KiB capacity follows the December 28
+descriptor and remains an inference for the two earlier boards.
+
 ## Expansion registers
 
 [The cartridge mapping](linear.omg) selects an [expansion decoder](expansion.omg)

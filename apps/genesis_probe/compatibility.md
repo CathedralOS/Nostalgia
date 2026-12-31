@@ -2337,6 +2337,72 @@ Z80 transfers. Level completion and sound fidelity remain open.
 The default first-million reports for all 1,703 files and all four
 6000-field anchor pictures and sound counters were unchanged.
 
+## World Series Baseball '95 save switch
+
+The December 8 and 14, 1994 betas omit the save descriptor. Both
+switch between ROM and [odd-lane SRAM](../../consoles/genesis/core/SRAM.md#switched-backup-without-a-descriptor).
+With ROM alone, the December 14 build could read player records
+from ROM and execute `$4AFC` at `$3D3B0`. Vector 4 enters the loop
+at `$7E4`. The earlier [field 1800 check](#vertical-scroll-mask-replays)
+reported the instruction as a stop. With exception handling it
+could run indefinitely with a blank picture.
+
+With no input through 4800 the December 14 build now shows the
+scoreboard and has FM and DAC activity. In a second check press P1
+Start for six fields every 100 fields from 2300 through 4100. At
+4200 the pause menu appeared. A trace counted 2,832 save writes
+and 496 reads. Export the 32 KiB save, confirm it differs from a
+fresh board, import it there, reset and export again. Both exports
+matched. The December 28 and retail builds also passed this check.
+December 8 made no save accesses on that route.
+
+For a league check use six-field Start presses at 300, 390 and 480.
+Hold Right on 535–540. Beginning at 590 press A for six fields every
+115 fields. From 900 also press Start for six fields every 151 fields,
+replacing A on overlaps. Release all inputs after 2800. Both early
+builds wrote save data and passed the export check at 2800. December
+14 previously faulted reading `$AA0666` from `$2B7E8`. It now shows
+the April 6 schedule at 4000. December 8 still shows a blank screen
+at 4000, identical to the previous run. Neither round trip proves
+that a complete season can be resumed.
+
+### Assigning the pitcher
+
+Use export NTSC, P2 released and a 288,000,000 instruction budget.
+Press P1 Start for six fields every 90 fields from 300 through the
+last regular press in the table. Each additional Start and each
+assignment press lasts six fields. Assign P1 with Right. For the
+December builds also press A on 1625–1631 and 1690–1696. Compare
+holding Left or Right alone for the last 120 fields.
+Release all other inputs. Skipping assignment can leave both teams
+under CPU control.
+
+| Builds | Last regular Start | Additional Start fields | Assign | Compare at |
+| --- | ---: | --- | ---: | ---: |
+| December 8, 14 and 28 | 660 | 1320 | 1100 | 1840 |
+| January 1, 3, 5 and 9 | 1020 | 1500, 1690, 2520, 2910 | 2340 | 3360 |
+| January 10 through retail | 1020 | 1200, 1850, 2220 | 1570 | 2820 |
+
+In all 24 builds the pitch target moved between the two sides of
+the strike zone. Only the target area changed in each pair. All
+48 runs completed with zero unmapped Z80 transfers. December 8 was
+silent, January 1 had DAC activity and the other 22 had both FM
+and DAC activity. These observations establish throwing control.
+They leave full innings and sound fidelity open.
+
+For longer checks on December 8 and 14, keep the same setup but
+instead pulse A when `field % 65 < 7` from 1600 through 4070.
+Hold Left or Right alone on 4071–4190. The fielder went toward
+different bases. To bat instead, assign P1 with Left at 1100. At
+1600 start holding Right and add B when `field % 37 < 8` and C
+when `field % 43 < 8`. At 2700 December 14 showed the ball in
+play and December 8 showed the batter swinging. Leaving P1 idle
+after 1325 showed the scoreboard in both. The December 14 batting
+run produced 700,930 nonzero stereo pairs. December 8 produced
+none. Its audio and league progression remain unresolved.
+The 1,703 default first-million reports and the four 6000-field
+anchor pictures and audio counters were unchanged.
+
 ## Remaining groups
 
 Sonic Jam 6 reaches the limit but both 1800-field pictures have
