@@ -160,7 +160,8 @@ add Start at 1200 on both runs and compare field 1950. Add C when
 The original comparison showed different routes in Paperboy 2 and
 different archery results in Summer Challenge. Risk and Tecmo Super NBA
 Basketball stayed at setup. HardBall III requested reset after first-time
-initialization. WWF WrestleMania arcade beta showed a black frame with
+initialization. See the later [SRAM retest](#hardball-iii).
+WWF WrestleMania arcade beta showed a black frame with
 no active sound. Test reset, saves and further input before rating these.
 
 Frog Dude scrolled with movement but logged no active audio. Ishido
@@ -3018,6 +3019,65 @@ Phantom Right, Frankenstein Left, Pirates Left, Tomato Right and Pool
 Up. Both sides varied over the final second of each run. The sound
 counters agreed with their picture series. These checks establish
 early control. Later progression and hardware sound fidelity remain open.
+
+## HardBall III
+
+Al Michaels Announces HardBall III (USA, Europe) previously repeated
+its initialization prompt even with a [board reset](README.md#schedule-a-board-reset)
+at 901 or 1801. With the [odd-lane RAM](../../consoles/genesis/core/SRAM.md#backup-ram-without-a-header)
+connected, no reset is needed. On export NTSC with both pads released,
+the title was visible at 900. Resetting before field 1801 returned to
+the publisher sequence at 1950, title at 3000 and attract mode at 4200.
+
+For player control, start from power without a reset. Generate
+`hardball-watch-3480` and `hardball-swing-3480` with
+[`replays.py --gameplay`](replays.py). Both tap Start for six fields
+every 90 fields from 300 through 1020, then B for six fields
+every 120 fields from 1370 through 3050. Compare two runs with
+`--series 12 3480` and 288,000,000 instructions. Keep both pads released
+after those taps on one run. Hold B on P1 from 3232 through 3261 on
+the other. At 3252 the Minnesota batter started swinging only on the
+second run. At 3288 the control still held the bat back. Both went to
+the fielding view, so the final picture alone misses the action.
+
+Extending the six-field B taps through 3290 and sampling at 3600
+recorded 31,078 writes and 59,236 reads in the save window. A local
+diagnostic exported all 32,768 bytes, powered another board, imported
+the data and reset it. The second board made two writes and 27,146
+reads over 2400 fields with both pads released. The exported bytes
+still matched. Season progress and in-game save selection remain open.
+The 3600-field WAV varied over its last ten seconds. Its last second
+was constant. FM and DAC counters matched the picture run.
+
+Only this image changed its one-million-instruction report among
+1,703 inputs compared with `5deb6f1d`. The four 6000-field anchor
+pictures and sound counters matched.
+
+## Region and menu checks
+
+* Sensible Soccer - International Edition showed a region warning on
+  export NTSC despite the UE header. Use `--pal --series 75 7350`,
+  288,000,000 instructions and the `sensible-pal-left-7350` and
+  `sensible-pal-right-7350` tapes from [`replays.py --gameplay`](replays.py).
+  Both chose a friendly between Malta and Nigeria and matched at 4800.
+  Steering from 4801 moved the view in opposite directions at 4875.
+  Steering again from 5531 followed by B at 5760 put the ball near
+  opposite corners at 5850. Play continued through 7350. A separate
+  Right run through 6600 without the last B taps or third direction
+  had varying FM and DAC output. Match completion and fidelity are open.
+* Golden Axe III warned on export NTSC. With either `--japan` or
+  `--pal`, the default `left-4200` and `right-4200` tapes matched
+  at 3900 and moved the fighter to opposite sides at 4200. FM, DAC
+  and PSG were active. Later stages remain open.
+* Aerobiz and Aerobiz Supersonic were silent at 1800 on export NTSC.
+  Both had FM and PSG activity by 4200. To continue past the intros,
+  use six-field Start taps at 300 through 1020 every 90 fields and
+  1850 through 4100 every 250. Tap C for six fields every 120 from
+  4270 through 5350, then hold Right from 5551 through 5660. Leave
+  both pads released otherwise. At 6600 Aerobiz showed player selection
+  and Supersonic showed a map. The same tape reached the map in
+  Asterix and the Power of the Gods. Strategy play and the first
+  platform stage still need verification.
 
 ## Remaining groups
 

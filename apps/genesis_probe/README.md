@@ -167,7 +167,7 @@ In single-image report mode exit 0 indicates an emulation report, including faul
 
 ## Offscreen frame capture
 
-Use `--frame <field> <image> <new.ppm> [instructions] [--tape <file>]`.
+Use `--frame <field> <image> <new.ppm> [instructions] [--reset <field>] [--tape <file>]`.
 Count fields from 1 through 18,000 after reset. Frame mode allows 1 through
 288,000,000 instructions for the entire run, defaulting to 40,000,000. The [frame
 driver](frame.omg) advances one native [raster](../../consoles/genesis/raster.omg)
@@ -191,9 +191,27 @@ rows, with a zero-based row diagnostic. Those failures create no image.
 Code 9 indicates a create, write or close failure. A failed write or close
 can leave a partial new file.
 
+### Schedule a board reset
+
+In frame, series or audio mode, use `--reset N` for a single
+[board reset](../../consoles/genesis/console.omg) immediately before
+field N. Choose 2 through the target field inclusive. Supply the
+instruction limit first if present and the tape last.
+
+~~~sh
+build/genesis/omega-program --series 300 4200 game.zip build/restart.ppm 96000000 --reset 1801
+~~~
+
+This example captures field 1800, reloads the MC68000 vectors, then
+captures fields 2100 through 4200 on the same board. RAM and cartridge
+save storage persist. Controller input continues at pair 1801. The
+instruction limit, reported retirements and audio sample timeline span
+the entire run. The CPU's own cycle counter restarts. The probe reports
+the reset when reached. Exact external reset pulse timing remains open.
+
 ### Capture a series of checkpoints
 
-Use `--series <interval> <target> <image> <new.ppm> [instructions] [--tape <file>]`
+Use `--series <interval> <target> <image> <new.ppm> [instructions] [--reset <field>] [--tape <file>]`
 to inspect a route from power-on without replaying the introduction for
 every picture. Choose an interval from 1 through the target field.
 The [driver](series.omg) samples every multiple of the interval and
@@ -213,8 +231,10 @@ build/genesis/omega-program --series 300 5400 phantom.zip build/route.ppm 288000
 python apps/genesis_probe/split_series.py build/route.ppm build/genesis/checkpoints
 ~~~
 
-The [five gameplay pairs](compatibility.md#menu-follow-up) use
-`--gameplay` in place of the default ten recordings. Store the output
+Use `--gameplay` for the [five menu follow-ups](compatibility.md#menu-follow-up),
+[HardBall III](compatibility.md#hardball-iii) and
+[Sensible Soccer](compatibility.md#region-and-menu-checks) in place of
+the default ten recordings. Use `--pal` for Sensible Soccer. Store the output
 locally. A 320×224 picture occupies 215,055 bytes. The splitter needs
 the same disk space again. The probe creates the stream only after
 validating the first checkpoint. Later CPU, budget or raster failures
@@ -224,7 +244,7 @@ reports an incomplete header or pixel payload and keeps complete images.
 
 ## Stereo capture
 
-Use `--audio <field> <image> <new.wav> [instructions] [--tape <file>]`
+Use `--audio <field> <image> <new.wav> [instructions] [--reset <field>] [--tape <file>]`
 with the same limits as frame mode. The [WAV writer](wave.omg) records
 from power through the requested field as 16-bit stereo PCM at 53,267 Hz
 for NTSC or 52,781 Hz for PAL. The [board](../../consoles/genesis/console.omg)
