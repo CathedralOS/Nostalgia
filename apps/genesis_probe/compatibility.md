@@ -846,7 +846,8 @@ the data returned. At 1800 the control counted 776 such reads in Star
 Odyssey and 102 in Blades of Vengeance, with no remaining misses.
 Sonic Crackers counted 15,872 such reads and 320 other misses starting
 at `$7F00`. Combat Cars counted 270 such reads and two rejected FM
-writes, the first writing `$20` to test register `$2C`.
+writes, the first writing `$20` to test register `$2C`. See the later
+[pause replay](#combat-cars-pause-and-steering) for the fix.
 
 ## MC68000 line A and line F replays
 
@@ -2849,7 +2850,8 @@ Right replay at 6000 had 12 empty bank reads starting at `$7FFFFF`
 and zero remaining misses. The October build had neither. Both
 pictures matched their earlier replays. At 1800 on the movement
 tape, Sonic Crackers still had 320 local misses and Combat Cars
-still had two rejected FM writes.
+still had two rejected FM writes before the
+[DAC test change](#combat-cars-pause-and-steering).
 
 ## Following single-color transitions
 
@@ -2895,6 +2897,43 @@ All four 4200 pairs had FM and DAC activity and zero unmapped
 Z80 transfers. These tests leave later progression and sound
 fidelity open. The full 1,703-file short scan and all four anchor
 pictures and sound counters at 6000 matched `72201e95`.
+
+## Combat Cars pause and steering
+
+The standard Start taps at fields 840, 930 and 1020 pause, resume
+and pause the race. Both standard tapes end at the grid. The Z80 at
+`$035F` writes `$20`, `$00`, then `$20` to bank 0 `$2C`. Selecting
+[DAC test output](../../consoles/genesis/core/audio/YM2612.md#channel-six-dac)
+eliminated both rejected writes. At 1800 the movement replay still
+had 270 unused reads and now had zero unmapped transfers. Its last
+second was constant on both sides, so the DAC activity counter alone
+does not demonstrate audible playback.
+
+Use six-field P1 Start taps every 90 fields from 300 through 750,
+then hold B from 1020. At 2050 the car had crossed the bridge.
+Separate A, C and neutral runs stayed at the grid. Adding Left or
+Right from 2000 gave different positions and speeds of 34 and 56
+at 2150. For the pause route, extend the Start taps through 1020,
+tap again at 1530 and hold B from 1550. The 2520 stereo capture
+matched the previous build from zero-based sample pair 1,359,977
+to the end, with varying audio in the last second. Adding Left or
+Right from 2680 gave speeds of 54 and 44 at 2850. Later laps and
+hardware output levels remain unverified.
+
+Sonic Crackers reached Time Attack. Use the same Start taps through
+1020, then six-field B taps every 70 fields from 1370 through 3890.
+Holding Left or Right from 3951 changed the scene at 4200. Continue
+the Right run with 76-field Right presses every 100 fields from 4300
+through 5800, adding C on alternate presses starting at 4300.
+Branch to Left or Right at 5941. Both 6060 pictures showed different
+positions, with FM, DAC and PSG activity. The 320 unresolved reads
+start at `$7F00` in the Z80 sample loop. Instructions at `$0EF7`
+and `$0F15` read the same byte for the high and low nibbles.
+Their interaction with the VDP ports and the resulting audio remain open.
+
+All 24 Combat Cars and six Sonic Crackers final pictures matched
+`40be4aeb`. The 1,703 short reports and the four 6000-field anchor
+pictures and sound counters also matched.
 
 ## Remaining groups
 
