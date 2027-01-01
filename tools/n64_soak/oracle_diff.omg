@@ -1,570 +1,20 @@
-// Pure-Omega Hardware Feature-Coverage Telemetry & Retail Angrylion Oracle Diff (`oracle_diff.omg`).
-//
-// Part of `tools/n64_soak/`:
-//   1. Computes & prints the 16-bit RCP/CPU hardware feature-coverage mask and distinct RSP IMEM CRCs.
-//   2. Serializes a live retail frame's pre-frame (RDRAM, Hidden, TMEM, 31-command RDP state-restore
-//      preamble + raw 64-bit RDP commands) into an `rdp_oracle batch` input file (`<prefix>.in.bin`)
-//      plus our isolated CPU replay framebuffer snapshot (`<prefix>.meta.bin`).
-//   3. Compares `<prefix>.meta.bin` against `<prefix>.out.bin` (from Angrylion `rdp_oracle`),
-//      reporting exact RDRAM byte diffs, Hidden byte diffs, pixel diffs, MAE, max channel diff,
-//      and exporting a 3-panel side-by-side PPM (`Ours | Angrylion | 8x Diff`).
-
-use {nostalgia_n64_core}/console.omg as n64_core;
+// Called from diagnostics/oracle.omg. Capture writes input and metadata.
+// Comparison pairs the metadata with reference output and reports the common spans.
 use {nostalgia_n64_core}/rdp/registers.omg as rdp_regs;
 use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
-use {omega}/language/core/collections/byte_observation.omg as byte_obs;
 use {system}/console/console.omg;
-use {system}/filesystem/filesystem.omg;
-use {system}/filesystem/filesystem_host.omg as fs_paths;
+use diagnostics/buffers.omg;
+use oracle/pixels.omg;
+use oracle/preamble.omg;
+use oracle/wire.omg;
+use oracle/capture.omg;
+use oracle/ppm.omg;
+use oracle/report.omg;
 
-public const FEAT_INTERLACE_480I: u32 = 0x2000u32;
-public const FEAT_CPU_FB_READBACK: u32 = 0x4000u32;
-public const FEAT_TLB_MISS: u32 = 0x8000u32;
-
-const MAGIC_DRLA: u32 = 0x414C_5244u32;
-const MAGIC_ERLA: u32 = 0x414C_5245u32;
-const MAGIC_META: u32 = 0x4D36_344Fu32; // "O46M"
-const META_HDR_BYTES: u64 = 64u64;
-
-machine min_u64(a: u64, b: u64) -> u64
-    ensures result <= a && result <= b
-    reaches none
-{
-    transition a < b { true -> a, false -> b }
-}
-
-machine u8_abs_diff(a: u8, b: u8) -> u64 reaches none {
-    transition a >= b { true -> (a - b) as u64, false -> (b - a) as u64 }
-}
-
-machine write_u64_dec(val: u64) reaches |proc_auth|::StandardOutput {
-    mutable buf: [u8; 20];
-    let len: u64 = fmt(val, @mutable buf[..], 0u64);
-    mutable out: [u8; 20];
-    rev(@buf[..], @mutable out[..], 0u64, len);
-    |console|::Console::write(@out[0u64..len]);
-
-    machine fmt(cur: u64, dst: @mutable [u8], pos: u64) -> u64
-        requires dst.length >= 20u64 && pos <= 20u64
-        ensures result <= 20u64
-        terminates by 20u64 - pos
-        reaches none
-    {
-        transition {
-            pos == 20u64 -> pos,
-            (cur == 0u64) && (pos > 0u64) -> pos,
-            _ -> step_d(cur, dst, pos)
-        }
-    }
-    machine step_d(cur: u64, dst: @mutable [u8], pos: u64) -> u64
-        requires dst.length >= 20u64 && pos < 20u64
-        ensures result <= 20u64
-        terminates by 20u64 - pos
-        reaches none
-    {
-        dst[pos] = 48u8 +% ((cur % 10u64) as u8);
-        fmt(cur / 10u64, dst, pos + 1u64)
-    }
-    machine rev(src: @[u8], dst: @mutable [u8], idx: u64, len: u64)
-        requires src.length >= 20u64 && dst.length >= 20u64 && len <= 20u64 && idx <= len
-        terminates by len - idx
-        reaches none
-    {
-        transition idx < len { false -> {}, true -> step_r(src, dst, idx, len) }
-    }
-    machine step_r(src: @[u8], dst: @mutable [u8], idx: u64, len: u64)
-        requires src.length >= 20u64 && dst.length >= 20u64 && len <= 20u64 && idx < len
-        terminates by len - idx
-        reaches none
-    {
-        dst[idx] = src[(len - 1u64) - idx];
-        rev(src, dst, idx + 1u64, len);
-    }
-}
-
-machine write_hex32(val: u32) reaches |proc_auth|::StandardOutput {
-    mutable hex: [u8; 10];
-    hex[0u64] = 48u8;
-    hex[1u64] = 120u8;
-    fill_n(val, @mutable hex[..], 0u64);
-    |console|::Console::write(@hex[0u64..10u64]);
-
-    machine nib(n: u32) -> u8 reaches none {
-        let d: u32 = n & 15u32;
-        transition d < 10u32 { true -> (48u32 +% d) as u8, false -> (55u32 +% d) as u8 }
-    }
-    machine fill_n(v: u32, dst: @mutable [u8], idx: u64)
-        requires dst.length >= 10u64 && idx <= 8u64
-        terminates by 8u64 - idx
-        reaches none
-    {
-        transition idx < 8u64 { false -> {}, true -> step_n(v, dst, idx) }
-    }
-    machine step_n(v: u32, dst: @mutable [u8], idx: u64)
-        requires dst.length >= 10u64 && idx < 8u64
-        terminates by 8u64 - idx
-        reaches none
-    {
-        dst[2u64 + idx] = nib(v >> (((7u64 - idx) *% 4u64) as u32));
-        fill_n(v, dst, idx + 1u64);
-    }
-}
-
-machine write_hex16(val: u32) reaches |proc_auth|::StandardOutput {
-    mutable hex: [u8; 6];
-    hex[0u64] = 48u8;
-    hex[1u64] = 120u8;
-    fill_n(val, @mutable hex[..], 0u64);
-    |console|::Console::write(@hex[0u64..6u64]);
-
-    machine nib(n: u32) -> u8 reaches none {
-        let d: u32 = n & 15u32;
-        transition d < 10u32 { true -> (48u32 +% d) as u8, false -> (55u32 +% d) as u8 }
-    }
-    machine fill_n(v: u32, dst: @mutable [u8], idx: u64)
-        requires dst.length >= 6u64 && idx <= 4u64
-        terminates by 4u64 - idx
-        reaches none
-    {
-        transition idx < 4u64 { false -> {}, true -> step_n(v, dst, idx) }
-    }
-    machine step_n(v: u32, dst: @mutable [u8], idx: u64)
-        requires dst.length >= 6u64 && idx < 4u64
-        terminates by 4u64 - idx
-        reaches none
-    {
-        dst[2u64 + idx] = nib(v >> (((3u64 - idx) *% 4u64) as u32));
-        fill_n(v, dst, idx + 1u64);
-    }
-}
-
-// ============================================================================
-// 1. Hardware Feature Coverage Telemetry
-// ============================================================================
-
-public machine detect_tlb_used(n64: @|n64_core|::N64Console) -> bool8 reaches none {
-    let cached_hit: bool8 = n64.cpu.itlb_valid || n64.cpu.dtlb_r_valid || n64.cpu.dtlb_w_valid;
-    let badv_nz: bool8 = n64.cpu.cop0[8] != 0u64;
-    let mapped_any: bool8 = scan_tlb(n64, 0u64);
-    cached_hit || badv_nz || mapped_any
-
-    machine scan_tlb(n64: @|n64_core|::N64Console, i: u64) -> bool8
-        requires i <= 32u64
-        terminates by 32u64 - i
-        reaches none
-    {
-        transition i < 32u64 {
-            false -> false,
-            true -> check_e(n64, i)
-        }
-    }
-    machine check_e(n64: @|n64_core|::N64Console, i: u64) -> bool8
-        requires i < 32u64
-        terminates by 32u64 - i
-        reaches none
-    {
-        let e_valid: bool8 = ((n64.cpu.tlb[i].entry_lo0 & 2u64) != 0u64) || ((n64.cpu.tlb[i].entry_lo1 & 2u64) != 0u64);
-        transition e_valid {
-            true -> true,
-            false -> scan_tlb(n64, i + 1u64)
-        }
-    }
-}
-
-public machine compute_feature_mask(
-    n64: @|n64_core|::N64Console,
-    saw_interlace_480i: bool8
-) -> u32
-    reaches none
-{
-    let base: u32 = n64.rdp.feature_bits & 0x1FFFu32;
-    let b13: u32 = match saw_interlace_480i { true -> FEAT_INTERLACE_480I, false -> 0u32 };
-    let b14: u32 = match n64.rdp.cpu_fb_readback_hits > 0u64 { true -> FEAT_CPU_FB_READBACK, false -> 0u32 };
-    let b15: u32 = match detect_tlb_used(n64) { true -> FEAT_TLB_MISS, false -> 0u32 };
-    base | b13 | b14 | b15
-}
-
-public machine popcount16(mask: u32) -> u64 reaches none {
-    cnt_loop(mask, 0u32, 0u64)
-
-    machine cnt_loop(m: u32, bit: u32, acc: u64) -> u64
-        requires bit <= 16u32
-        terminates by 16u32 - bit
-        reaches none
-    {
-        transition bit < 16u32 {
-            false -> acc,
-            true -> cnt_loop(m, bit + 1u32, acc +% (((m >> bit) & 1u32) as u64))
-        }
-    }
-}
-
-public machine print_feature_coverage(
-    n64: @|n64_core|::N64Console,
-    mask: u32
-)
-    reaches |proc_auth|::StandardOutput
-{
-    |console|::Console::write("[FEAT] mask=");
-    write_hex16(mask);
-    |console|::Console::write(" (");
-    write_u64_dec(popcount16(mask));
-    |console|::Console::write("/16) [");
-    mutable first: bool8 = true;
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_OFFSCR_8B, "off8", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_OFFSCR_32B, "off32", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_OFFSCR_LT256, "lt256", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_OFFSCR_NE_VI, "ne_vi", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_G_TT_NONE_CI, "ci_nott", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_G_TT_IA16, "ia16", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_YUV_CONVERT, "yuv", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_CHROMA_KEY, "ckey", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_LOD_MIPMAP, "lod", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_COPY_MODE, "copy", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_FILL_MODE, "fill", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_TWO_CYCLE, "2cyc", @mutable first);
-    emit_tag(mask, |rdp_regs|::RDP_FEAT_TEX_RECT_FLIP, "tflip", @mutable first);
-    emit_tag(mask, FEAT_INTERLACE_480I, "480i", @mutable first);
-    emit_tag(mask, FEAT_CPU_FB_READBACK, "fb_rb", @mutable first);
-    emit_tag(mask, FEAT_TLB_MISS, "tlb", @mutable first);
-    |console|::Console::write("] rb_hits=");
-    write_u64_dec(n64.rdp.cpu_fb_readback_hits);
-    |console|::Console::write(" imem(");
-    let ic: u64 = min_u64(n64.rsp.seen_imem_count as u64, 8u64);
-    write_u64_dec(ic);
-    |console|::Console::write(")=");
-    print_imems(n64, 0u64, ic);
-    |console|::Console::write_line("");
-
-    machine emit_tag(m: u32, bit: u32, name: @[u8], first: @mutable bool8)
-        reaches |proc_auth|::StandardOutput
-    {
-        match (m & bit) != 0u32 {
-            true -> {
-                match !$first {
-                    true -> |console|::Console::write(","),
-                    false -> {}
-                };
-                $first = false;
-                |console|::Console::write(name);
-            },
-            false -> {}
-        };
-    }
-
-    machine print_imems(n64: @|n64_core|::N64Console, i: u64, lim: u64)
-        requires i <= lim && lim <= 8u64
-        terminates by lim - i
-        reaches |proc_auth|::StandardOutput
-    {
-        transition i < lim {
-            false -> {},
-            true -> step_im(n64, i, lim)
-        }
-    }
-    machine step_im(n64: @|n64_core|::N64Console, i: u64, lim: u64)
-        requires i < lim && lim <= 8u64
-        terminates by lim - i
-        reaches |proc_auth|::StandardOutput
-    {
-        match i > 0u64 { true -> |console|::Console::write(","), false -> {} };
-        write_hex32(n64.rsp.seen_imem_crcs[i]);
-        print_imems(n64, i + 1u64, lim);
-    }
-}
-
-// ============================================================================
-// 2. Synthetic 31-Command RDP State-Restore Preamble (62 u32 words)
-// ============================================================================
-
-public machine emit_rdp_state_preamble(
-    rdp: @|rdp_regs|::RdpState,
-    dst: @mutable [u32]
-) -> u64
-    requires dst.length >= 64u64
-    ensures result == 62u64
-    reaches none
-{
-    let cw_m1: u64 = match rdp.color_width > 0u32 { true -> (rdp.color_width - 1u32) as u64, false -> 0u64 } & 0x3FFu64;
-    let tw_m1: u64 = match rdp.tex_width > 0u32 { true -> (rdp.tex_width - 1u32) as u64, false -> 0u64 } & 0x3FFu64;
-
-    // 0: Set_Color_Image (0x3F)
-    put64(dst, 0u64, (0x3Fu64 <<% 56u64) | ((rdp.color_format as u64 & 7u64) <<% 53u64) | ((rdp.color_size as u64 & 3u64) <<% 51u64) | (cw_m1 <<% 32u64) | (rdp.color_addr as u64 & 0x00FF_FFFFu64));
-    // 1: Set_Z_Image (0x3E)
-    put64(dst, 2u64, (0x3Eu64 <<% 56u64) | (rdp.z_addr as u64 & 0x00FF_FFFFu64));
-    // 2: Set_Texture_Image (0x3D)
-    put64(dst, 4u64, (0x3Du64 <<% 56u64) | ((rdp.tex_format as u64 & 7u64) <<% 53u64) | ((rdp.tex_size as u64 & 3u64) <<% 51u64) | (tw_m1 <<% 32u64) | (rdp.tex_addr as u64 & 0x00FF_FFFFu64));
-    // 3: Set_Scissor (0x2D)
-    let f_bit: u64 = match rdp.scissor_field { true -> 1u64 <<% 25u64, false -> 0u64 };
-    let o_bit: u64 = match rdp.scissor_odd { true -> 1u64 <<% 24u64, false -> 0u64 };
-    put64(dst, 6u64, (0x2Du64 <<% 56u64) | ((rdp.scissor_xh as u64 & 0xFFFu64) <<% 44u64) | ((rdp.scissor_yh as u64 & 0xFFFu64) <<% 32u64) | f_bit | o_bit | ((rdp.scissor_xl as u64 & 0xFFFu64) <<% 12u64) | (rdp.scissor_yl as u64 & 0xFFFu64));
-    // 4: Set_Other_Modes (0x2F)
-    put64(dst, 8u64, (0x2Fu64 <<% 56u64) | ((rdp.other_modes_hi as u64 & 0x00FF_FFFFu64) <<% 32u64) | (rdp.other_modes_lo as u64));
-    // 5: Set_Combine (0x3C)
-    put64(dst, 10u64, (0x3Cu64 <<% 56u64) | ((rdp.combine_hi as u64 & 0x00FF_FFFFu64) <<% 32u64) | (rdp.combine_lo as u64));
-    // 6..10: Fill/Fog/Blend/Prim/Env Color
-    put64(dst, 12u64, (0x37u64 <<% 56u64) | (rdp.fill_color as u64));
-    put64(dst, 14u64, (0x38u64 <<% 56u64) | (rdp.fog_color as u64));
-    put64(dst, 16u64, (0x39u64 <<% 56u64) | (rdp.blend_color as u64));
-    put64(dst, 18u64, (0x3Au64 <<% 56u64) | ((rdp.prim_min_level as u64 & 0x1Fu64) <<% 40u64) | ((rdp.prim_lod_frac as u64) <<% 32u64) | (rdp.prim_color as u64));
-    put64(dst, 20u64, (0x3Bu64 <<% 56u64) | (rdp.env_color as u64));
-    // 11: Set_Prim_Depth (0x2E)
-    put64(dst, 22u64, (0x2Eu64 <<% 56u64) | ((rdp.prim_depth_z as u64 & 0x7FFFu64) <<% 16u64) | (rdp.prim_depth_dz as u64));
-    // 12: Set_Convert (0x2C)
-    let k4h: u64 = match rdp.k4_hi { true -> 1u64 <<% 17u64, false -> 0u64 };
-    let k5h: u64 = match rdp.k5_hi { true -> 1u64 <<% 8u64, false -> 0u64 };
-    put64(dst, 24u64, (0x2Cu64 <<% 56u64)
-        | ((((rdp.k0 as i32) & 0x1FFi32) as u64) <<% 45u64)
-        | ((((rdp.k1 as i32) & 0x1FFi32) as u64) <<% 36u64)
-        | ((((rdp.k2 as i32) & 0x1FFi32) as u64) <<% 27u64)
-        | ((((rdp.k3 as i32) & 0x1FFi32) as u64) <<% 18u64)
-        | k4h | ((rdp.k4 as u64) <<% 9u64) | k5h | (rdp.k5 as u64));
-    // 13: Set_Key_R (0x2B)
-    put64(dst, 26u64, (0x2Bu64 <<% 56u64) | ((rdp.key_width_r as u64 & 0xFFFu64) <<% 16u64) | ((rdp.key_center_r as u64) <<% 8u64) | (rdp.key_scale_r as u64));
-    // 14: Set_Key_GB (0x2A)
-    put64(dst, 28u64, (0x2Au64 <<% 56u64) | ((rdp.key_width_g as u64 & 0xFFFu64) <<% 44u64) | ((rdp.key_width_b as u64 & 0xFFFu64) <<% 32u64) | ((rdp.key_center_g as u64) <<% 24u64) | ((rdp.key_scale_g as u64) <<% 16u64) | ((rdp.key_center_b as u64) <<% 8u64) | (rdp.key_scale_b as u64));
-    // 15..30: 8 x (Set_Tile + Set_Tile_Size)
-    emit_tiles(rdp, dst, 0u64);
-    62u64
-
-    machine put64(dst: @mutable [u32], off: u64, w: u64)
-        requires dst.length >= 2u64 && off <= dst.length - 2u64
-        reaches none
-    {
-        dst[off] = ((w >> 32u64) & 0xFFFF_FFFFu64) as u32;
-        dst[off + 1u64] = (w & 0xFFFF_FFFFu64) as u32;
-    }
-
-    machine emit_tiles(rdp: @|rdp_regs|::RdpState, dst: @mutable [u32], t: u64)
-        requires dst.length >= 64u64 && t <= 8u64
-        terminates by 8u64 - t
-        reaches none
-    {
-        transition t < 8u64 {
-            false -> {},
-            true -> step_t(rdp, dst, t)
-        }
-    }
-
-    machine step_t(rdp: @|rdp_regs|::RdpState, dst: @mutable [u32], t: u64)
-        requires dst.length >= 64u64 && t < 8u64
-        terminates by 8u64 - t
-        reaches none
-    {
-        let td: |rdp_regs|::RdpTile = rdp.tiles[t];
-        let ct: u64 = match td.clamp_t { true -> 1u64 <<% 19u64, false -> 0u64 };
-        let mt: u64 = match td.mirror_t { true -> 1u64 <<% 18u64, false -> 0u64 };
-        let cs: u64 = match td.clamp_s { true -> 1u64 <<% 9u64, false -> 0u64 };
-        let ms: u64 = match td.mirror_s { true -> 1u64 <<% 8u64, false -> 0u64 };
-        let w_tile: u64 = (0x35u64 <<% 56u64)
-            | ((td.format as u64 & 7u64) <<% 53u64)
-            | ((td.size as u64 & 3u64) <<% 51u64)
-            | ((td.line as u64 & 0x1FFu64) <<% 41u64)
-            | ((td.tmem_addr as u64 & 0x1FFu64) <<% 32u64)
-            | ((t & 7u64) <<% 24u64)
-            | ((td.palette as u64 & 0x0Fu64) <<% 20u64)
-            | ct | mt | ((td.mask_t as u64 & 0x0Fu64) <<% 14u64) | ((td.shift_t as u64 & 0x0Fu64) <<% 10u64)
-            | cs | ms | ((td.mask_s as u64 & 0x0Fu64) <<% 4u64) | (td.shift_s as u64 & 0x0Fu64);
-        let w_sz: u64 = (0x32u64 <<% 56u64)
-            | ((td.sl as u64 & 0xFFFu64) <<% 44u64)
-            | ((td.tl as u64 & 0xFFFu64) <<% 32u64)
-            | ((t & 7u64) <<% 24u64)
-            | ((td.sh as u64 & 0xFFFu64) <<% 12u64)
-            | (td.th as u64 & 0xFFFu64);
-        let base: u64 = 30u64 + (t * 4u64);
-        put64(dst, base, w_tile);
-        put64(dst, base + 2u64, w_sz);
-        emit_tiles(rdp, dst, t + 1u64);
-    }
-}
-
-// ============================================================================
-// 3. Binary Serialization Helpers (LE u32 & Path Concatenation)
-// ============================================================================
-
-machine store_le32(buf: @mutable [u8], off: u64, v: u32) reaches none {
-    match (buf.length >= 4u64) && (off <= buf.length - 4u64) {
-        true -> do_s(buf, off, v),
-        false -> {}
-    };
-    machine do_s(buf: @mutable [u8], off: u64, v: u32)
-        requires buf.length >= 4u64 && off <= buf.length - 4u64
-        reaches none
-    {
-        buf[off] = (v & 0xFFu32) as u8;
-        buf[off + 1u64] = ((v >> 8u32) & 0xFFu32) as u8;
-        buf[off + 2u64] = ((v >> 16u32) & 0xFFu32) as u8;
-        buf[off + 3u64] = ((v >> 24u32) & 0xFFu32) as u8;
-    }
-}
-
-machine load_le32(buf: @[u8], off: u64) -> u32 reaches none {
-    transition (buf.length >= 4u64) && (off <= buf.length - 4u64) {
-        false -> 0u32,
-        true -> do_l(buf, off)
-    }
-    machine do_l(buf: @[u8], off: u64) -> u32
-        requires buf.length >= 4u64 && off <= buf.length - 4u64
-        reaches none
-    {
-        (buf[off] as u32)
-            | ((buf[off + 1u64] as u32) <<% 8u32)
-            | ((buf[off + 2u64] as u32) <<% 16u32)
-            | ((buf[off + 3u64] as u32) <<% 24u32)
-    }
-}
-
-machine concat_path(dst: @mutable [u8], prefix: @[u8], suffix: @[u8]) -> u64
-    ensures result <= dst.length
-    reaches none
-{
-    let n1: u64 = cp(dst, 0u64, prefix);
-    cp(dst, n1, suffix)
-
-    machine cp(dst: @mutable [u8], pos: u64, src: @[u8]) -> u64
-        requires pos <= dst.length
-        ensures result <= dst.length
-        reaches none
-    {
-        let avail: u64 = dst.length - pos;
-        let lim: u64 = min_u64(avail, src.length);
-        lp(dst, pos, src, 0u64, lim);
-        pos + lim
-    }
-    machine lp(dst: @mutable [u8], pos: u64, src: @[u8], i: u64, lim: u64)
-        requires i <= lim && lim <= src.length && pos <= dst.length && lim <= dst.length - pos
-        terminates by lim - i
-        reaches none
-    {
-        transition i < lim { false -> {}, true -> st(dst, pos, src, i, lim) }
-    }
-    machine st(dst: @mutable [u8], pos: u64, src: @[u8], i: u64, lim: u64)
-        requires i < lim && lim <= src.length && pos <= dst.length && lim <= dst.length - pos
-        terminates by lim - i
-        reaches none
-    {
-        dst[pos + i] = src[i];
-        lp(dst, pos, src, i + 1u64, lim);
-    }
-}
-
-machine write_all_f(file: |filesystem|::File, data: @[u8]) -> bool8
-    blocks?
-    terminates?
-    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-{
-    blocks? lp(file, data, 0u64)
-
-    machine lp(file: |filesystem|::File, data: @[u8], pos: u64) -> bool8
-        requires pos <= data.length
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        transition pos < data.length {
-            false -> true,
-            true -> blocks? chunk(file, data, pos)
-        }
-    }
-    machine chunk(file: |filesystem|::File, data: @[u8], pos: u64) -> bool8
-        requires pos < data.length
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        let rem: u64 = data.length - pos;
-        let want: u64 = min_u64(rem, 1_048_576u64);
-        let res: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::write(file, @data[pos..(pos + want)]);
-        transition res {
-            |filesystem|::IoResult::Ok { count } -> blocks? after(file, data, pos, count),
-            _ -> false
-        }
-    }
-    machine after(file: |filesystem|::File, data: @[u8], pos: u64, count: u64) -> bool8
-        requires pos <= data.length
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        let next_p: u64 = match (pos +% count) <= data.length { true -> pos +% count, false -> data.length };
-        transition count == 0u64 {
-            true -> false,
-            false -> blocks? lp(file, data, next_p)
-        }
-    }
-}
-
-machine read_whole_f(path: @[u8], dst: @mutable [u8]) -> u64
-    blocks?
-    terminates?
-    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-{
-    let ok: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
-    transition ok {
-        false -> 0u64,
-        true -> blocks? open_r(path as + |fs_paths|::Path, dst)
-    }
-    machine open_r(vp: @[u8] in |fs_paths|::Path, dst: @mutable [u8]) -> u64
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        let res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open(vp);
-        transition res {
-            |filesystem|::OpenResult::Ok { file } -> blocks? rd_lp(file, dst, 0u64),
-            _ -> 0u64
-        }
-    }
-    machine rd_lp(file: |filesystem|::File, dst: @mutable [u8], pos: u64) -> u64
-        requires pos <= dst.length
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        transition pos < dst.length {
-            false -> blocks? fin(file, pos),
-            true -> blocks? ch(file, dst, pos)
-        }
-    }
-    machine ch(file: |filesystem|::File, dst: @mutable [u8], pos: u64) -> u64
-        requires pos < dst.length
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        let rem: u64 = dst.length - pos;
-        let want: u64 = min_u64(rem, 1_048_576u64);
-        let res: |filesystem|::IoResult = blocks? |filesystem|::Filesystem::read(file, @mutable dst[pos..(pos + want)], want);
-        transition res {
-            |filesystem|::IoResult::Ok { count } -> blocks? aft(file, dst, pos, count),
-            _ -> blocks? fin(file, pos)
-        }
-    }
-    machine aft(file: |filesystem|::File, dst: @mutable [u8], pos: u64, count: u64) -> u64
-        requires pos <= dst.length
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        let np: u64 = match (pos +% count) <= dst.length { true -> pos +% count, false -> dst.length };
-        transition count == 0u64 {
-            true -> blocks? fin(file, pos),
-            false -> blocks? rd_lp(file, dst, np)
-        }
-    }
-    machine fin(file: |filesystem|::File, total: u64) -> u64
-        blocks?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        _ = blocks? |filesystem|::Filesystem::close(file);
-        total
-    }
-}
-
-// ============================================================================
-// 4. Write Retail Angrylion Oracle Input (`<prefix>.in.bin`) & Meta (`<prefix>.meta.bin`)
-// ============================================================================
+// Keep allocation, CLI validation and the comparison contract in sync.
+public const INPUT_BUFFER_BYTES: u64 = 2_097_152u64;
+public const STRIP_BUFFER_BYTES: u64 = 3_686_400u64;
 
 public machine write_oracle_capture_files(
     prefix: @[u8],
@@ -601,273 +51,25 @@ public machine write_oracle_capture_files(
     let out_hid_off: u32 = out_off >> 3u32;
 
     mutable preamble: [u32; 64];
-    let pre_u32: u64 = emit_rdp_state_preamble(pre_rdp, @mutable preamble[..]);
+    let pre_u32: u64 = |preamble|::emit_rdp_state_preamble(pre_rdp, @mutable preamble[..]);
     let total_cmd_u32: u64 = pre_u32 +% raw_cmd_u32_len;
 
-    mutable pbuf: [u8; 1024];
-    let in_len: u64 = concat_path(@mutable pbuf[..], prefix, ".in.bin");
-    let ok_in: bool8 = blocks? write_in_bin(
-        @pbuf[0u64..in_len], pre_rdram, pre_hidden, @pre_rdp.tmem[..],
+    mutable path: [u8; 1024];
+    let in_len: u64 = |wire|::concat_path(@mutable path[..], prefix, ".in.bin");
+    let ok_in: bool8 = blocks? |capture|::write_in_bin(
+        @path[0u64..in_len], pre_rdram, pre_hidden, @pre_rdp.tmem[..],
         @preamble[0u64..pre_u32], raw_cmd_u32, raw_cmd_u32_len,
         out_off, out_bytes, (total_cmd_u32 & 0xFFFF_FFFFu64) as u32
     );
-    let meta_len: u64 = concat_path(@mutable pbuf[..], prefix, ".meta.bin");
-    let ok_meta: bool8 = blocks? write_meta_bin(
-        @pbuf[0u64..meta_len], ours_post_rdram, ours_post_hidden,
+    let meta_len: u64 = |wire|::concat_path(@mutable path[..], prefix, ".meta.bin");
+    let ok_meta: bool8 = blocks? |capture|::write_meta_bin(
+        @path[0u64..meta_len], ours_post_rdram, ours_post_hidden,
         fb_addr, fb_w, fb_h, fb_size as u32, vi_ctrl,
         out_off, out_bytes, out_hid_off, out_hid_bytes,
         (cmd_count & 0xFFFF_FFFFu64) as u32, (tri_count & 0xFFFF_FFFFu64) as u32, (rect_count & 0xFFFF_FFFFu64) as u32
     );
     ok_in && ok_meta
-
-    machine write_in_bin(
-        path: @[u8],
-        pre_rdram: @[u8],
-        pre_hidden: @[u8],
-        pre_tmem: @[u8],
-        preamble: @[u32],
-        raw_cmd_u32: @[u32],
-        raw_len: u64,
-        out_off: u32,
-        out_bytes: u32,
-        total_cmd_u32: u32
-    ) -> bool8
-        requires pre_rdram.length >= 8_388_608u64 && pre_hidden.length >= 1_048_576u64 && pre_tmem.length >= 4096u64 && raw_len <= raw_cmd_u32.length
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        let ok: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
-        transition !ok {
-            true -> false,
-            false -> blocks? do_open(path as + |fs_paths|::Path, pre_rdram, pre_hidden, pre_tmem, preamble, raw_cmd_u32, raw_len, out_off, out_bytes, total_cmd_u32)
-        }
-        machine do_open(
-            vp: @[u8] in |fs_paths|::Path,
-            pre_rdram: @[u8],
-            pre_hidden: @[u8],
-            pre_tmem: @[u8],
-            preamble: @[u32],
-            raw_cmd_u32: @[u32],
-            raw_len: u64,
-            out_off: u32,
-            out_bytes: u32,
-            total_cmd_u32: u32
-        ) -> bool8
-            requires pre_rdram.length >= 8_388_608u64 && pre_hidden.length >= 1_048_576u64 && pre_tmem.length >= 4096u64 && raw_len <= raw_cmd_u32.length
-            blocks?
-            terminates?
-            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-        {
-            let opts: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
-                read: false, write: true, append: false, truncate: true, create: true, create_new: false
-            };
-            let res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(vp, opts);
-            transition res {
-                |filesystem|::OpenResult::Error { .. } -> false,
-                |filesystem|::OpenResult::Ok { file } -> blocks? emit_in(file, pre_rdram, pre_hidden, pre_tmem, preamble, raw_cmd_u32, raw_len, out_off, out_bytes, total_cmd_u32)
-            }
-        }
-        machine emit_in(
-            file: |filesystem|::File,
-            pre_rdram: @[u8],
-            pre_hidden: @[u8],
-            pre_tmem: @[u8],
-            preamble: @[u32],
-            raw_cmd_u32: @[u32],
-            raw_len: u64,
-            out_off: u32,
-            out_bytes: u32,
-            total_cmd_u32: u32
-        ) -> bool8
-            requires pre_rdram.length >= 8_388_608u64 && pre_hidden.length >= 1_048_576u64 && pre_tmem.length >= 4096u64 && raw_len <= raw_cmd_u32.length
-            blocks?
-            terminates?
-            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-        {
-            mutable hdr: [u8; 36];
-            store_le32(@mutable hdr[..], 0u64, MAGIC_DRLA);
-            store_le32(@mutable hdr[..], 4u64, 1u32);
-            store_le32(@mutable hdr[..], 8u64, 8_388_608u32);
-            store_le32(@mutable hdr[..], 12u64, 0u32);
-            store_le32(@mutable hdr[..], 16u64, 1_048_576u32);
-            store_le32(@mutable hdr[..], 20u64, 4096u32);
-            store_le32(@mutable hdr[..], 24u64, out_off);
-            store_le32(@mutable hdr[..], 28u64, out_bytes);
-            store_le32(@mutable hdr[..], 32u64, total_cmd_u32);
-            let a0: bool8 = blocks? write_all_f(file, @hdr[..]);
-            let a1: bool8 = a0 && blocks? write_all_f(file, @pre_rdram[0u64..8_388_608u64]);
-            let a2: bool8 = a1 && blocks? write_all_f(file, @pre_hidden[0u64..1_048_576u64]);
-            let a3: bool8 = a2 && blocks? write_all_f(file, @pre_tmem[0u64..4096u64]);
-            let a4: bool8 = a3 && blocks? write_u32_slice_le(file, preamble, preamble.length);
-            let a5: bool8 = a4 && blocks? write_u32_slice_le(file, raw_cmd_u32, raw_len);
-            _ = blocks? |filesystem|::Filesystem::close(file);
-            a5
-        }
-        machine write_u32_slice_le(file: |filesystem|::File, words: @[u32], count: u64) -> bool8
-            requires count <= words.length
-            blocks?
-            terminates?
-            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-        {
-            mutable chunk_b: [u8; 4096];
-            blocks? lp(file, words, 0u64, count, @mutable chunk_b[..])
-
-            machine lp(file: |filesystem|::File, words: @[u32], idx: u64, lim: u64, cb: @mutable [u8]) -> bool8
-                requires idx <= lim && lim <= words.length && cb.length >= 4096u64
-                blocks?
-                terminates?
-                reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-            {
-                transition idx < lim {
-                    false -> true,
-                    true -> blocks? emit_chunk(file, words, idx, lim, cb)
-                }
-            }
-            machine emit_chunk(file: |filesystem|::File, words: @[u32], idx: u64, lim: u64, cb: @mutable [u8]) -> bool8
-                requires idx < lim && lim <= words.length && cb.length >= 4096u64
-                blocks?
-                terminates?
-                reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-            {
-                let take: u64 = min_u64(lim - idx, 1024u64);
-                pack_le(words, idx, take, cb, 0u64);
-                let ok: bool8 = blocks? write_all_f(file, @cb[0u64..(take * 4u64)]);
-                transition ok {
-                    false -> false,
-                    true -> blocks? lp(file, words, idx + take, lim, cb)
-                }
-            }
-            machine pack_le(words: @[u32], base: u64, take: u64, cb: @mutable [u8], i: u64)
-                requires i <= take && take <= 1024u64 && base <= words.length && take <= words.length - base && cb.length >= 4096u64
-                terminates by take - i
-                reaches none
-            {
-                transition i < take {
-                    false -> {},
-                    true -> step_p(words, base, take, cb, i)
-                }
-            }
-            machine step_p(words: @[u32], base: u64, take: u64, cb: @mutable [u8], i: u64)
-                requires i < take && take <= 1024u64 && base <= words.length && take <= words.length - base && cb.length >= 4096u64
-                terminates by take - i
-                reaches none
-            {
-                store_le32(cb, i * 4u64, words[base + i]);
-                pack_le(words, base, take, cb, i + 1u64);
-            }
-        }
-    }
-
-    machine write_meta_bin(
-        path: @[u8],
-        ours_rdram: @[u8],
-        ours_hidden: @[u8],
-        fb_addr: u32,
-        fb_w: u32,
-        fb_h: u32,
-        fb_size: u32,
-        vi_ctrl: u32,
-        out_off: u32,
-        out_bytes: u32,
-        out_hid_off: u32,
-        out_hid_bytes: u32,
-        cmd_count: u32,
-        tri_count: u32,
-        rect_count: u32
-    ) -> bool8
-        requires ours_rdram.length >= 8_388_608u64 && ours_hidden.length >= 1_048_576u64
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        let ok: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
-        transition !ok {
-            true -> false,
-            false -> blocks? do_m(path as + |fs_paths|::Path, ours_rdram, ours_hidden, fb_addr, fb_w, fb_h, fb_size, vi_ctrl, out_off, out_bytes, out_hid_off, out_hid_bytes, cmd_count, tri_count, rect_count)
-        }
-        machine do_m(
-            vp: @[u8] in |fs_paths|::Path,
-            ours_rdram: @[u8],
-            ours_hidden: @[u8],
-            fb_addr: u32,
-            fb_w: u32,
-            fb_h: u32,
-            fb_size: u32,
-            vi_ctrl: u32,
-            out_off: u32,
-            out_bytes: u32,
-            out_hid_off: u32,
-            out_hid_bytes: u32,
-            cmd_count: u32,
-            tri_count: u32,
-            rect_count: u32
-        ) -> bool8
-            requires ours_rdram.length >= 8_388_608u64 && ours_hidden.length >= 1_048_576u64
-            blocks?
-            terminates?
-            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-        {
-            let opts: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
-                read: false, write: true, append: false, truncate: true, create: true, create_new: false
-            };
-            let res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(vp, opts);
-            transition res {
-                |filesystem|::OpenResult::Error { .. } -> false,
-                |filesystem|::OpenResult::Ok { file } -> blocks? emit_m(file, ours_rdram, ours_hidden, fb_addr, fb_w, fb_h, fb_size, vi_ctrl, out_off, out_bytes, out_hid_off, out_hid_bytes, cmd_count, tri_count, rect_count)
-            }
-        }
-        machine emit_m(
-            file: |filesystem|::File,
-            ours_rdram: @[u8],
-            ours_hidden: @[u8],
-            fb_addr: u32,
-            fb_w: u32,
-            fb_h: u32,
-            fb_size: u32,
-            vi_ctrl: u32,
-            out_off: u32,
-            out_bytes: u32,
-            out_hid_off: u32,
-            out_hid_bytes: u32,
-            cmd_count: u32,
-            tri_count: u32,
-            rect_count: u32
-        ) -> bool8
-            requires ours_rdram.length >= 8_388_608u64 && ours_hidden.length >= 1_048_576u64
-            blocks?
-            terminates?
-            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-        {
-            mutable hdr: [u8; 64];
-            store_le32(@mutable hdr[..], 0u64, MAGIC_META);
-            store_le32(@mutable hdr[..], 4u64, fb_addr);
-            store_le32(@mutable hdr[..], 8u64, fb_w);
-            store_le32(@mutable hdr[..], 12u64, fb_h);
-            store_le32(@mutable hdr[..], 16u64, fb_size);
-            store_le32(@mutable hdr[..], 20u64, vi_ctrl);
-            store_le32(@mutable hdr[..], 24u64, out_off);
-            store_le32(@mutable hdr[..], 28u64, out_bytes);
-            store_le32(@mutable hdr[..], 32u64, out_hid_bytes);
-            store_le32(@mutable hdr[..], 36u64, cmd_count);
-            store_le32(@mutable hdr[..], 40u64, tri_count);
-            store_le32(@mutable hdr[..], 44u64, rect_count);
-            let r_start: u64 = min_u64(out_off as u64, 8_388_608u64);
-            let r_end: u64 = r_start + min_u64(out_bytes as u64, 8_388_608u64 - r_start);
-            let h_start: u64 = min_u64(out_hid_off as u64, 1_048_576u64);
-            let h_end: u64 = h_start + min_u64(out_hid_bytes as u64, 1_048_576u64 - h_start);
-            let a0: bool8 = blocks? write_all_f(file, @hdr[..]);
-            let a1: bool8 = a0 && blocks? write_all_f(file, @ours_rdram[r_start..r_end]);
-            let a2: bool8 = a1 && blocks? write_all_f(file, @ours_hidden[h_start..h_end]);
-            _ = blocks? |filesystem|::Filesystem::close(file);
-            a2
-        }
-    }
 }
-
-// ============================================================================
-// 5. Compare `<prefix>.meta.bin` vs Angrylion `<prefix>.out.bin` & Export 3-Panel PPM
-// ============================================================================
 
 public machine compare_oracle_output(
     prefix: @[u8],
@@ -876,25 +78,25 @@ public machine compare_oracle_output(
     buf_oracle: @mutable [u8],
     ppm_rgb: @mutable [u8]
 ) -> i32
-    requires buf_meta.length >= 2_097_152u64 && buf_oracle.length >= 2_097_152u64 && ppm_rgb.length >= 3_686_400u64
+    requires buf_meta.length >= INPUT_BUFFER_BYTES && buf_oracle.length >= INPUT_BUFFER_BYTES && ppm_rgb.length >= STRIP_BUFFER_BYTES
     blocks?
     terminates?
     reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
 {
-    mutable pbuf: [u8; 1024];
-    let m_len: u64 = concat_path(@mutable pbuf[..], prefix, ".meta.bin");
-    let m_read_raw: u64 = blocks? read_whole_f(@pbuf[0u64..m_len], buf_meta);
-    let m_read: u64 = min_u64(m_read_raw, buf_meta.length);
-    let o_len: u64 = concat_path(@mutable pbuf[..], prefix, ".out.bin");
-    let o_read_raw: u64 = blocks? read_whole_f(@pbuf[0u64..o_len], buf_oracle);
-    let o_read: u64 = min_u64(o_read_raw, buf_oracle.length);
+    mutable path: [u8; 1024];
+    let meta_path_length: u64 = |wire|::concat_path(@mutable path[..], prefix, ".meta.bin");
+    let meta_read: u64 = blocks? |wire|::read_file(@path[0u64..meta_path_length], buf_meta);
+    let meta_length: u64 = |buffers|::min_u64(meta_read, buf_meta.length);
+    let reference_path_length: u64 = |wire|::concat_path(@mutable path[..], prefix, ".out.bin");
+    let reference_read: u64 = blocks? |wire|::read_file(@path[0u64..reference_path_length], buf_oracle);
+    let reference_length: u64 = |buffers|::min_u64(reference_read, buf_oracle.length);
 
-    let m_magic: u32 = load_le32(@buf_meta[..], 0u64);
-    let o_magic: u32 = load_le32(@buf_oracle[..], 0u64);
-    let valid: bool8 = (m_read >= META_HDR_BYTES) && (o_read >= 16u64) && (m_magic == MAGIC_META) && (o_magic == MAGIC_ERLA);
+    let meta_magic: u32 = |wire|::load_le32(@buf_meta[..], 0u64);
+    let reference_magic: u32 = |wire|::load_le32(@buf_oracle[..], 0u64);
+    let valid: bool8 = (meta_length >= |wire|::META_HDR_BYTES) && (reference_length >= |wire|::REFERENCE_HEADER_BYTES) && (meta_magic == |wire|::MAGIC_META) && (reference_magic == |wire|::MAGIC_ERLA);
     transition !valid {
         true -> fail_invalid_oracle(),
-        false -> blocks? do_cmp(prefix, out_ppm, @buf_meta[0u64..m_read], @buf_oracle[0u64..o_read], ppm_rgb)
+        false -> blocks? compare_payloads(prefix, out_ppm, @buf_meta[0u64..meta_length], @buf_oracle[0u64..reference_length], ppm_rgb)
     }
 
     machine fail_invalid_oracle() -> i32 reaches |proc_auth|::StandardOutput {
@@ -902,373 +104,94 @@ public machine compare_oracle_output(
         1i32
     }
 
-    machine do_cmp(
+    machine compare_payloads(
         prefix: @[u8],
         out_ppm: @[u8],
         meta: @[u8],
         oracle: @[u8],
         ppm_rgb: @mutable [u8]
     ) -> i32
-        requires meta.length >= META_HDR_BYTES && oracle.length >= 16u64 && ppm_rgb.length >= 3_686_400u64
+        requires meta.length >= |wire|::META_HDR_BYTES && oracle.length >= |wire|::REFERENCE_HEADER_BYTES && ppm_rgb.length >= STRIP_BUFFER_BYTES
         blocks?
         terminates?
         reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
     {
-        let fb_addr: u32 = load_le32(meta, 4u64);
-        let fb_w: u64 = load_le32(meta, 8u64) as u64;
-        let fb_h: u64 = load_le32(meta, 12u64) as u64;
-        let fb_size: u32 = load_le32(meta, 16u64);
-        let out_off: u32 = load_le32(meta, 24u64);
-        let out_bytes: u64 = load_le32(meta, 28u64) as u64;
-        let out_hid_bytes: u64 = load_le32(meta, 32u64) as u64;
-        let cmd_count: u64 = load_le32(meta, 36u64) as u64;
-        let tri_count: u64 = load_le32(meta, 40u64) as u64;
-        let rect_count: u64 = load_le32(meta, 44u64) as u64;
+        let fb_addr: u32 = |wire|::load_le32(meta, 4u64);
+        let fb_w: u64 = |wire|::load_le32(meta, 8u64) as u64;
+        let fb_h: u64 = |wire|::load_le32(meta, 12u64) as u64;
+        let fb_size: u32 = |wire|::load_le32(meta, 16u64);
+        let out_off: u32 = |wire|::load_le32(meta, 24u64);
+        let out_bytes: u64 = |wire|::load_le32(meta, 28u64) as u64;
+        let out_hid_bytes: u64 = |wire|::load_le32(meta, 32u64) as u64;
+        let cmd_count: u64 = |wire|::load_le32(meta, 36u64) as u64;
+        let tri_count: u64 = |wire|::load_le32(meta, 40u64) as u64;
+        let rect_count: u64 = |wire|::load_le32(meta, 44u64) as u64;
 
-        let o_bytes: u64 = load_le32(oracle, 8u64) as u64;
-        let o_hid_bytes: u64 = load_le32(oracle, 12u64) as u64;
+        let reference_bytes: u64 = |wire|::load_le32(oracle, 8u64) as u64;
+        let reference_hidden_bytes: u64 = |wire|::load_le32(oracle, 12u64) as u64;
 
-        let m_r_off: u64 = min_u64(META_HDR_BYTES, meta.length);
-        let m_h_off: u64 = min_u64(META_HDR_BYTES +% out_bytes, meta.length);
-        let o_r_off: u64 = min_u64(16u64, oracle.length);
-        let o_h_off: u64 = min_u64(16u64 +% o_bytes, oracle.length);
-        let cmp_r: u64 = min_u64(min_u64(out_bytes, o_bytes), min_u64(meta.length - m_r_off, oracle.length - o_r_off));
-        let cmp_h: u64 = min_u64(min_u64(out_hid_bytes, o_hid_bytes), min_u64(meta.length - m_h_off, oracle.length - o_h_off));
-
-        let rdram_diffs: u64 = count_byte_diffs(meta, m_r_off, oracle, o_r_off, cmp_r, 0u64, 0u64);
-        let hidden_diffs: u64 = count_byte_diffs(meta, m_h_off, oracle, o_h_off, cmp_h, 0u64, 0u64);
-
-        // Render 3-panel side-by-side PPM (Ours | Angrylion | 8x Diff) at panel size W x H (clamped <= 640x480)
-        let pw: u64 = match (fb_w > 0u64) && (fb_w <= 640u64) { true -> fb_w, false -> 320u64 };
-        let ph: u64 = match (fb_h > 0u64) && (fb_h <= 480u64) { true -> fb_h, false -> 240u64 };
-        let px_off: u64 = (fb_addr -| out_off) as u64;
-
-        mutable px_diffs: u64 = 0u64;
-        mutable sum_abs: u64 = 0u64;
-        mutable max_ch: u64 = 0u64;
-        mutable first_x: u64 = 0u64;
-        mutable first_y: u64 = 0u64;
-        mutable first_ours: u32 = 0u32;
-        mutable first_al: u32 = 0u32;
-        mutable found_first: bool8 = false;
-
-        build_rows(
-            meta, m_r_off +% px_off, oracle, o_r_off +% px_off,
-            pw, ph, fb_size, ppm_rgb, 0u64,
-            @mutable px_diffs, @mutable sum_abs, @mutable max_ch,
-            @mutable first_x, @mutable first_y, @mutable first_ours, @mutable first_al, @mutable found_first
+        let local_start: u64 = |buffers|::min_u64(|wire|::META_HDR_BYTES, meta.length);
+        let local_hidden_start: u64 = |buffers|::min_u64(|wire|::META_HDR_BYTES +% out_bytes, meta.length);
+        let reference_start: u64 = |buffers|::min_u64(|wire|::REFERENCE_HEADER_BYTES, oracle.length);
+        let reference_hidden_start: u64 = |buffers|::min_u64(|wire|::REFERENCE_HEADER_BYTES +% reference_bytes, oracle.length);
+        // Byte metrics cover only the shared portion of each declared region.
+        let rdram_count: u64 = |buffers|::min_u64(
+            |buffers|::min_u64(out_bytes, reference_bytes),
+            |buffers|::min_u64(meta.length - local_start, oracle.length - reference_start)
+        );
+        let hidden_count: u64 = |buffers|::min_u64(
+            |buffers|::min_u64(out_hid_bytes, reference_hidden_bytes),
+            |buffers|::min_u64(meta.length - local_hidden_start, oracle.length - reference_hidden_start)
+        );
+        let rdram_diffs: u64 = count_byte_diffs(
+            @meta[local_start..(local_start + rdram_count)],
+            @oracle[reference_start..(reference_start + rdram_count)], 0u64, 0u64
+        );
+        let hidden_diffs: u64 = count_byte_diffs(
+            @meta[local_hidden_start..(local_hidden_start + hidden_count)],
+            @oracle[reference_hidden_start..(reference_hidden_start + hidden_count)], 0u64, 0u64
         );
 
-        let total_px: u64 = pw *% ph;
-        let mae_x100: u64 = (sum_abs *% 100u64) / (total_px *% 3u64);
-        let pct_x100: u64 = (px_diffs *% 10000u64) / total_px;
+        // Pixel reads retain the full files and zero-fill only beyond their ends.
+        let width: u64 = match fb_w in |pixels|::PanelWidth { true -> fb_w, false -> 320u64 };
+        let height: u64 = match fb_h in |pixels|::PanelHeight { true -> fb_h, false -> 240u64 };
+        let pixel_offset: u64 = (fb_addr -| out_off) as u64;
+        let stats: |pixels|::PixelStats = |pixels|::render(
+            meta, local_start +% pixel_offset, oracle, reference_start +% pixel_offset,
+            width, height, fb_size, ppm_rgb
+        );
 
         match out_ppm.length > 0u64 {
-            true -> { _ = blocks? write_ppm_rgb(out_ppm, @ppm_rgb[0u64..(pw *% 3u64 *% ph *% 3u64)], pw *% 3u64, ph); },
-            false -> {}
-        };
-
-        |console|::Console::write("[ORACLE_DIFF] ");
-        |console|::Console::write(prefix);
-        |console|::Console::write(": res=");
-        write_u64_dec(pw);
-        |console|::Console::write("x");
-        write_u64_dec(ph);
-        |console|::Console::write(" bpp=");
-        write_u64_dec(match fb_size == 3u32 { true -> 32u64, false -> 16u64 });
-        |console|::Console::write(" cmds=");
-        write_u64_dec(cmd_count);
-        |console|::Console::write(" tris=");
-        write_u64_dec(tri_count);
-        |console|::Console::write(" rects=");
-        write_u64_dec(rect_count);
-        |console|::Console::write(" rdram_diffs=");
-        write_u64_dec(rdram_diffs);
-        |console|::Console::write("/");
-        write_u64_dec(cmp_r);
-        |console|::Console::write(" hid_diffs=");
-        write_u64_dec(hidden_diffs);
-        |console|::Console::write("/");
-        write_u64_dec(cmp_h);
-        |console|::Console::write(" px_diffs=");
-        write_u64_dec(px_diffs);
-        |console|::Console::write("/");
-        write_u64_dec(total_px);
-        |console|::Console::write(" (");
-        write_u64_dec(pct_x100 / 100u64);
-        |console|::Console::write(".");
-        let fp: u64 = pct_x100 % 100u64;
-        match fp < 10u64 { true -> |console|::Console::write("0"), false -> {} };
-        write_u64_dec(fp);
-        |console|::Console::write("%) mae=");
-        write_u64_dec(mae_x100 / 100u64);
-        |console|::Console::write(".");
-        let fm: u64 = mae_x100 % 100u64;
-        match fm < 10u64 { true -> |console|::Console::write("0"), false -> {} };
-        write_u64_dec(fm);
-        |console|::Console::write(" max_ch=");
-        write_u64_dec(max_ch);
-        match found_first {
             true -> {
-                |console|::Console::write(" first=(");
-                write_u64_dec(first_x);
-                |console|::Console::write(",");
-                write_u64_dec(first_y);
-                |console|::Console::write(") ours=");
-                write_hex32(first_ours);
-                |console|::Console::write(" al=");
-                write_hex32(first_al);
+                let strip_width: u64 = width *% 3u64;
+                _ = blocks? |ppm|::write_ppm_rgb(out_ppm, @ppm_rgb[0u64..(strip_width *% height *% 3u64)], strip_width, height);
             },
             false -> {}
         };
-        |console|::Console::write_line("");
+        |report|::print_comparison(
+            prefix, width, height, fb_size, cmd_count, tri_count, rect_count,
+            rdram_diffs, rdram_count, hidden_diffs, hidden_count, @stats
+        );
         0i32
     }
 
-    machine count_byte_diffs(a: @[u8], ao: u64, b: @[u8], bo: u64, n: u64, i: u64, acc: u64) -> u64
-        requires i <= n && ao <= a.length && n <= a.length - ao && bo <= b.length && n <= b.length - bo
-        terminates by n - i
+    machine count_byte_diffs(replay: @[u8], reference: @[u8], index: u64, differences: u64) -> u64
+        requires index <= replay.length && reference.length == replay.length
+        terminates by replay.length - index
         reaches none
     {
-        transition i < n {
-            false -> acc,
-            true -> step_cb(a, ao, b, bo, n, i, acc)
+        transition index < replay.length {
+            false -> differences,
+            true -> compare_byte(replay, reference, index, differences)
         }
     }
-    machine step_cb(a: @[u8], ao: u64, b: @[u8], bo: u64, n: u64, i: u64, acc: u64) -> u64
-        requires i < n && ao <= a.length && n <= a.length - ao && bo <= b.length && n <= b.length - bo
-        terminates by n - i
+
+    machine compare_byte(replay: @[u8], reference: @[u8], index: u64, differences: u64) -> u64
+        requires index < replay.length && reference.length == replay.length
+        terminates by replay.length - index
         reaches none
     {
-        let add: u64 = match a[ao + i] != b[bo + i] { true -> 1u64, false -> 0u64 };
-        count_byte_diffs(a, ao, b, bo, n, i + 1u64, acc +% add)
-    }
-
-    machine rd_u8(buf: @[u8], idx: u64) -> u8 reaches none {
-        transition idx < buf.length { false -> 0u8, true -> at(buf, idx) }
-        machine at(buf: @[u8], idx: u64) -> u8 requires idx < buf.length reaches none { buf[idx] }
-    }
-    machine wr_u8(buf: @mutable [u8], idx: u64, v: u8) reaches none {
-        transition idx < buf.length { false -> {}, true -> set(buf, idx, v) }
-        machine set(buf: @mutable [u8], idx: u64, v: u8) requires idx < buf.length reaches none { buf[idx] = v; }
-    }
-
-    machine decode_px(buf: @[u8], base: u64, fb_size: u32, r_out: @mutable u8, g_out: @mutable u8, b_out: @mutable u8) -> u32 reaches none {
-        transition fb_size == 3u32 {
-            true -> dec32(buf, base, r_out, g_out, b_out),
-            false -> dec16(buf, base, r_out, g_out, b_out)
-        }
-        machine dec32(buf: @[u8], base: u64, r_out: @mutable u8, g_out: @mutable u8, b_out: @mutable u8) -> u32 reaches none {
-            let r: u8 = rd_u8(buf, base);
-            let g: u8 = rd_u8(buf, base +% 1u64);
-            let b: u8 = rd_u8(buf, base +% 2u64);
-            let a: u8 = rd_u8(buf, base +% 3u64);
-            $r_out = r; $g_out = g; $b_out = b;
-            ((r as u32) <<% 24u32) | ((g as u32) <<% 16u32) | ((b as u32) <<% 8u32) | (a as u32)
-        }
-        machine dec16(buf: @[u8], base: u64, r_out: @mutable u8, g_out: @mutable u8, b_out: @mutable u8) -> u32 reaches none {
-            let hi: u32 = rd_u8(buf, base) as u32;
-            let lo: u32 = rd_u8(buf, base +% 1u64) as u32;
-            let raw: u32 = (hi <<% 8u32) | lo;
-            let r5: u32 = (raw >> 11u32) & 31u32;
-            let g5: u32 = (raw >> 6u32) & 31u32;
-            let b5: u32 = (raw >> 1u32) & 31u32;
-            $r_out = (((r5 <<% 3u32) | (r5 >> 2u32)) & 0xFFu32) as u8;
-            $g_out = (((g5 <<% 3u32) | (g5 >> 2u32)) & 0xFFu32) as u8;
-            $b_out = (((b5 <<% 3u32) | (b5 >> 2u32)) & 0xFFu32) as u8;
-            raw
-        }
-    }
-
-    machine amp8(d: u64) -> u8 reaches none {
-        let s: u64 = d *% 8u64;
-        transition s > 255u64 { true -> 255u8, false -> s as u8 }
-    }
-
-    machine build_rows(
-        meta: @[u8], mo: u64, oracle: @[u8], oo: u64,
-        pw: u64, ph: u64, fb_size: u32, ppm_rgb: @mutable [u8], y: u64,
-        px_diffs: @mutable u64, sum_abs: @mutable u64, max_ch: @mutable u64,
-        first_x: @mutable u64, first_y: @mutable u64, first_ours: @mutable u32, first_al: @mutable u32, found_first: @mutable bool8
-    )
-        requires y <= ph
-        terminates by ph - y
-        reaches none
-    {
-        transition y < ph {
-            false -> {},
-            true -> step_row(meta, mo, oracle, oo, pw, ph, fb_size, ppm_rgb, y, px_diffs, sum_abs, max_ch, first_x, first_y, first_ours, first_al, found_first)
-        }
-        machine step_row(
-            meta: @[u8], mo: u64, oracle: @[u8], oo: u64,
-            pw: u64, ph: u64, fb_size: u32, ppm_rgb: @mutable [u8], y: u64,
-            px_diffs: @mutable u64, sum_abs: @mutable u64, max_ch: @mutable u64,
-            first_x: @mutable u64, first_y: @mutable u64, first_ours: @mutable u32, first_al: @mutable u32, found_first: @mutable bool8
-        )
-            requires y < ph
-            terminates by ph - y
-            reaches none
-        {
-            build_cols(meta, mo, oracle, oo, pw, fb_size, ppm_rgb, y, 0u64, px_diffs, sum_abs, max_ch, first_x, first_y, first_ours, first_al, found_first);
-            build_rows(meta, mo, oracle, oo, pw, ph, fb_size, ppm_rgb, y + 1u64, px_diffs, sum_abs, max_ch, first_x, first_y, first_ours, first_al, found_first);
-        }
-    }
-
-    machine build_cols(
-        meta: @[u8], mo: u64, oracle: @[u8], oo: u64,
-        pw: u64, fb_size: u32, ppm_rgb: @mutable [u8], y: u64, x: u64,
-        px_diffs: @mutable u64, sum_abs: @mutable u64, max_ch: @mutable u64,
-        first_x: @mutable u64, first_y: @mutable u64, first_ours: @mutable u32, first_al: @mutable u32, found_first: @mutable bool8
-    )
-        requires x <= pw
-        terminates by pw - x
-        reaches none
-    {
-        transition x < pw {
-            false -> {},
-            true -> step_col(meta, mo, oracle, oo, pw, fb_size, ppm_rgb, y, x, px_diffs, sum_abs, max_ch, first_x, first_y, first_ours, first_al, found_first)
-        }
-    }
-
-    machine step_col(
-        meta: @[u8], mo: u64, oracle: @[u8], oo: u64,
-        pw: u64, fb_size: u32, ppm_rgb: @mutable [u8], y: u64, x: u64,
-        px_diffs: @mutable u64, sum_abs: @mutable u64, max_ch: @mutable u64,
-        first_x: @mutable u64, first_y: @mutable u64, first_ours: @mutable u32, first_al: @mutable u32, found_first: @mutable bool8
-    )
-        requires x < pw
-        terminates by pw - x
-        reaches none
-    {
-        let bpp: u64 = match fb_size == 3u32 { true -> 4u64, false -> 2u64 };
-        let pix_off: u64 = ((y *% pw) +% x) *% bpp;
-        mutable r0: u8 = 0u8; mutable g0: u8 = 0u8; mutable b0: u8 = 0u8;
-        mutable r1: u8 = 0u8; mutable g1: u8 = 0u8; mutable b1: u8 = 0u8;
-        let raw0: u32 = decode_px(meta, mo +% pix_off, fb_size, @mutable r0, @mutable g0, @mutable b0);
-        let raw1: u32 = decode_px(oracle, oo +% pix_off, fb_size, @mutable r1, @mutable g1, @mutable b1);
-
-        let dr: u64 = u8_abs_diff(r0, r1);
-        let dg: u64 = u8_abs_diff(g0, g1);
-        let db: u64 = u8_abs_diff(b0, b1);
-        let d_sum: u64 = dr +% dg +% db;
-        $sum_abs = $sum_abs +% d_sum;
-        match dr > $max_ch { true -> { $max_ch = dr; }, false -> {} };
-        match dg > $max_ch { true -> { $max_ch = dg; }, false -> {} };
-        match db > $max_ch { true -> { $max_ch = db; }, false -> {} };
-        match raw0 != raw1 {
-            true -> {
-                $px_diffs = $px_diffs +% 1u64;
-                match !$found_first {
-                    true -> {
-                        $found_first = true;
-                        $first_x = x;
-                        $first_y = y;
-                        $first_ours = raw0;
-                        $first_al = raw1;
-                    },
-                    false -> {}
-                };
-            },
-            false -> {}
-        };
-
-        let out_w: u64 = pw *% 3u64;
-        let d0: u64 = ((y *% out_w) +% x) *% 3u64;
-        let d1: u64 = ((y *% out_w) +% pw +% x) *% 3u64;
-        let d2: u64 = ((y *% out_w) +% (pw *% 2u64) +% x) *% 3u64;
-        wr_u8(ppm_rgb, d0, r0); wr_u8(ppm_rgb, d0 +% 1u64, g0); wr_u8(ppm_rgb, d0 +% 2u64, b0);
-        wr_u8(ppm_rgb, d1, r1); wr_u8(ppm_rgb, d1 +% 1u64, g1); wr_u8(ppm_rgb, d1 +% 2u64, b1);
-        wr_u8(ppm_rgb, d2, amp8(dr)); wr_u8(ppm_rgb, d2 +% 1u64, amp8(dg)); wr_u8(ppm_rgb, d2 +% 2u64, amp8(db));
-        build_cols(meta, mo, oracle, oo, pw, fb_size, ppm_rgb, y, x + 1u64, px_diffs, sum_abs, max_ch, first_x, first_y, first_ours, first_al, found_first);
-    }
-
-    machine write_ppm_rgb(path: @[u8], rgb: @[u8], w: u64, h: u64) -> bool8
-        blocks?
-        terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-    {
-        let ok: bool8 = (path.length > 0u64) && |byte_obs|::no_nul(path);
-        transition !ok {
-            true -> false,
-            false -> blocks? do_p(path as + |fs_paths|::Path, rgb, w, h)
-        }
-        machine do_p(vp: @[u8] in |fs_paths|::Path, rgb: @[u8], w: u64, h: u64) -> bool8
-            blocks?
-            terminates?
-            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-        {
-            let opts: |filesystem|::OpenOptions = |filesystem|::OpenOptions {
-                read: false, write: true, append: false, truncate: true, create: true, create_new: false
-            };
-            let res: |filesystem|::OpenResult = blocks? |filesystem|::Filesystem::open_with(vp, opts);
-            transition res {
-                |filesystem|::OpenResult::Error { .. } -> false,
-                |filesystem|::OpenResult::Ok { file } -> blocks? emit_p(file, rgb, w, h)
-            }
-        }
-        machine emit_p(file: |filesystem|::File, rgb: @[u8], w: u64, h: u64) -> bool8
-            blocks?
-            terminates?
-            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
-        {
-            mutable hdr: [u8; 32];
-            hdr[0] = 80u8; hdr[1] = 54u8; hdr[2] = 10u8; // "P6\n"
-            let p1: u64 = put_dec(@mutable hdr[..], 3u64, w);
-            let p2: u64 = put_b(@mutable hdr[..], p1, 32u8); // ' '
-            let p3: u64 = put_dec(@mutable hdr[..], p2, h);
-            let p4: u64 = put_b(@mutable hdr[..], p3, 10u8); // '\n'
-            let p5: u64 = put_b(@mutable hdr[..], p4, 50u8); // '2'
-            let p6: u64 = put_b(@mutable hdr[..], p5, 53u8); // '5'
-            let p7: u64 = put_b(@mutable hdr[..], p6, 53u8); // '5'
-            let p8: u64 = put_b(@mutable hdr[..], p7, 10u8); // '\n'
-            let a0: bool8 = blocks? write_all_f(file, @hdr[0u64..p8]);
-            let a1: bool8 = a0 && blocks? write_all_f(file, rgb);
-            _ = blocks? |filesystem|::Filesystem::close(file);
-            a1
-        }
-        machine put_b(dst: @mutable [u8], pos: u64, b: u8) -> u64
-            requires pos <= dst.length
-            ensures result <= dst.length
-            reaches none
-        {
-            transition pos < dst.length { false -> pos, true -> w1(dst, pos, b) }
-            machine w1(dst: @mutable [u8], pos: u64, b: u8) -> u64 requires pos < dst.length ensures result <= dst.length reaches none {
-                dst[pos] = b; pos + 1u64
-            }
-        }
-        machine put_dec(dst: @mutable [u8], pos: u64, val: u64) -> u64
-            requires pos <= dst.length
-            ensures result <= dst.length
-            reaches none
-        {
-            mutable tmp: [u8; 20];
-            let n: u64 = fmt_d(val, @mutable tmp[..], 0u64);
-            copy_rev(dst, pos, @tmp[..], 0u64, n)
-            machine fmt_d(c: u64, t: @mutable [u8], p: u64) -> u64
-                requires t.length >= 20u64 && p <= 20u64 ensures result <= 20u64 terminates by 20u64 - p reaches none
-            {
-                transition { p == 20u64 -> p, (c == 0u64) && (p > 0u64) -> p, _ -> s1(c, t, p) }
-            }
-            machine s1(c: u64, t: @mutable [u8], p: u64) -> u64
-                requires t.length >= 20u64 && p < 20u64 ensures result <= 20u64 terminates by 20u64 - p reaches none
-            {
-                t[p] = 48u8 +% ((c % 10u64) as u8); fmt_d(c / 10u64, t, p + 1u64)
-            }
-            machine copy_rev(dst: @mutable [u8], pos: u64, t: @[u8], i: u64, n: u64) -> u64
-                requires pos <= dst.length && i <= n && n <= 20u64 && t.length >= 20u64
-                ensures result <= dst.length terminates by n - i reaches none
-            {
-                transition (i < n) && (pos < dst.length) {
-                    false -> pos,
-                    true -> s2(dst, pos, t, i, n)
-                }
-            }
-            machine s2(dst: @mutable [u8], pos: u64, t: @[u8], i: u64, n: u64) -> u64
-                requires pos < dst.length && i < n && n <= 20u64 && t.length >= 20u64
-                ensures result <= dst.length terminates by n - i reaches none
-            {
-                dst[pos] = t[(n - 1u64) - i]; copy_rev(dst, pos + 1u64, t, i + 1u64, n)
-            }
-        }
+        let increment: u64 = match replay[index] != reference[index] { true -> 1u64, false -> 0u64 };
+        count_byte_diffs(replay, reference, index + 1u64, differences +% increment)
     }
 }
