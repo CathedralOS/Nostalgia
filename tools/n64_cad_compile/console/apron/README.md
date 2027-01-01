@@ -49,3 +49,20 @@ The [console pose](../../../../consoles/n64/hardware/enclosure/n64_mesh.omg) mov
 The optical check traces 25 rays from five positions on D1 through the finished clear solid. It uses refractive indices of 1.00 for air and 1.49 for PMMA. At the dry miter the critical angle is about 42.2°. The lowest sampled margin in sin² incidence above the critical value is 0.037. Each ray must cross the receiving window, with an axial projection through the front opening. Diffusion, spectral losses, angular distribution, flux and brightness remain unverified. The scene approximates clear PMMA by the glass material and the diffusely transmitting ruby output by a solid colour. Emission tracks the power switch on D1 and on the diffuser while assembled. This display state does not simulate optical transport.
 
 Check adhesive compatibility, crazing, cure shrinkage, mold release, tolerances, heat, shock and lifetime on physical stock. The part geometry and optical test are engineering proposals.
+
+## Front pedestals
+
+The [profile](../shoulder.omg) carries an inclined shelf from the lower perimeter through the drafted upper wall. Use [the section notes](../../../../consoles/n64/hardware/enclosure/console/README.md#inner-end-of-the-shelf) to locate the cuts and the two cases of outward recovery. Recheck either a compiled upper or an earlier anonymous STL in the assembly frame, in millimetres.
+
+```sh
+omega build --offline --build-dir build/trace tools/n64_cad_compile/trace_build.omg
+build/trace/n64_deck_trace --shelf build/n64_cad_top.stl
+```
+
+| Diagnostic | Inspect |
+| --- | --- |
+| `SHELF` | The old wall flared outward by 7.530 mm between the shelf and roof. Check both sides and the front for outward travel. |
+| `SHELF_Z` | A flat ledge can pass the preceding check. Inspect RMS and peak deviations from 46 archived forward sections per height. |
+| `SHELF_PULL` | Look inside the shelf tip as well as outside. The early sloping profile had 0.570 mm of reverse travel on the inner face. Check winding and coverage if the result is incomplete. |
+
+Use `console` for the radial cuts, minimum stock, offsets and assembly. The trace checks the supplied surface and assumes a correctly wound upper. It cannot qualify draft or thickness on other surfaces.
