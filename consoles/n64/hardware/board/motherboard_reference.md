@@ -77,6 +77,42 @@ For this experiment choose 0.300 × 0.900 mm rectangular feet centred 15.650 mm 
 
 The command exits with failure for this proposal. The X shortfall for U10 is close to IPC quantization. Both Y shortfalls are much larger. Even at the best centre a foot extends beyond its copper rectangle. The test says nothing about the reliability of existing soldered consoles. Check actual lead tolerances, toe and side fillets, board revisions, mask and rotation before adopting a layout. Do not move individual leads to satisfy the check.
 
+### Compare community package drawings
+
+Keep the same IPC input and run the same `packages` command. [Package study](../../../../tools/n64_mechanics/donor/packages.omg) also compares a second projection for each part. Both must be fully contained. IPC gives pad bounding boxes. The actual rounded corners can only reduce coverage.
+
+The [nterry board](https://github.com/nterry/n64-kicad/blob/f05435e5e2294b18e32f63cd06fbe7de2d3bc6a5/NUS-03-04/n64.kicad_pcb) associates CPU-NUS with PQFP120 and RCP-NUS with KiCad PQFP160. Both have nominal 28 × 28 mm bodies. These are community substitutions. The OpeN64 footprints have blank datasheet fields. Neither drawing measures an original chip. Do not adopt heights, thermal contact planes, copper positions or tolerances from these models.
+
+| Package | Lower surface in source STEP, mm | Conservative projected width × length, mm | Projected radius, mm | X, Y reserve, µm |
+| --- | --- | --- | --- | --- |
+| U10 | 15.411340–15.986927 radially, 0.050357 heel rise | 0.350 × 0.576 | 15.699 | −27.5, −84.5 |
+| U9 | 14.488163–15.625000 radially, nominally flat | 0.260 × 1.138 | 15.057 | −432, −347 |
+
+Recheck the `CARTESIAN_POINT` records in these local references. Units are mm. Round the footprint outwards to micrometres. The integer grid requires one additional micrometre at the toe for an odd projected length. The U10 foot is inclined. A covered projection would still need a solder and coplanarity analysis.
+
+* [U10 STEP](https://github.com/nterry/n64-kicad/blob/f05435e5e2294b18e32f63cd06fbe7de2d3bc6a5/NUS-03-04/pqfp120_p0-8_l28_w28.stp), SHA-256 `b1fc01b367fc89b15daf542fbb92c87e890eff6c0be89337a1f5ea4a4ae0840d`. Use X for radius, Y for height and Z across the lead. Points 21859 and 21852 give the underside, 22007 and 22014 its opposite edge. Across the lead the coordinates run from 11.425 to 11.775.
+* [KiCad PQFP160 STEP](https://gitlab.com/kicad/libraries/kicad-packages3D/-/blob/6a893991ceb58ce235c7aa67308c4364cec0ac7b/Package_QFP.3dshapes/PQFP-160_28x28mm_P0.65mm.step), SHA-256 `fd4c6316024c982298de124fc0983ff573d5c8b7292b2381955006a86031c878`. The nterry design names the corresponding WRL. This alternative STEP has points 8808 and 8815 on one underside edge and 8875 and 8882 on the other. Use Y for radius and Z for height. Across the lead X runs from 12.545 to 12.805.
+
+The measured lands are asymmetric. Least-squares pitch in each row, using the same pin order, gives these values in µm. This diagnostic leaves the nominal pitch, row positions and full-coverage checks unchanged.
+
+| Part | Right | Top | Left | Bottom | Largest in-row residual | Mean X, Y row radii |
+| --- | --- | --- | --- | --- | --- | --- |
+| U10 | 795.424 | 799.141 | 795.943 | 798.976 | 30.542 on 91 | 15637.483, 15665.000 |
+| U9 | 646.867 | 650.020 | 646.334 | 650.020 | 17.179 on 85 | 15720.000, 15635.000 |
+
+The [RCP breakout flex](https://github.com/programmerta/rcp-n64-flex/blob/d09270c349f324cd0cc4bfb1c4b0770823669cd7/RCP-FLEX.kicad_pcb) spans 9.10 mm from pin 26 to 40 and 11.05 mm from 41 to 58. These independently support a 0.650 mm pitch. The flex taps cannot establish the heel position. The 0.432 mm X miss in the alternative U9 projection comes from the inboard heel relative to the reproduction's copper. Check both edges of an original lead before selecting any package.
+
+### Separate unpowered coupon
+
+Start from a square, nominal 28 mm case. The proposed rectangular lands enclose both plan projections at one common centre with 0.100 mm allowance per edge. These are design choices for an unpowered gauge. Measure the first article, mask registration and actual package spread before considering any electrical use.
+
+| Position | Pitch | Pad width × length | Centre radius | Inter-pad gap |
+| --- | --- | --- | --- | --- |
+| CPU test | 0.800 | 0.550 × 1.100 | 15.650 | 0.250 |
+| RCP test | 0.650 | 0.500 × 1.812 | 15.294 | 0.150 |
+
+All dimensions are mm. The RCP gap reaches the proposed minimum exactly. Avoid adding bleed or replacing the pads by rounded apertures without rerunning fit and process checks. These lands are independent of the reproduction files and the simulation board.
+
 ## Next fit experiment
 
 1. Choose one console revision and capture its board marking. Measure both cartridge mounting holes, P1 guides, all four Joybus centres, the SW1 and SW2 operating axes, connector setbacks and shield contacts on that unit. Include hole diameters, plating, board thickness and standoff heights.
