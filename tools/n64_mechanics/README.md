@@ -152,6 +152,8 @@ Run `../inspect/n64_inspect packages p6.d356` to [check a rigid lead pattern](..
 
 Run [`../inspect/n64_inspect fingers`](edge/gauge/README.md) from a separate directory to generate the passive, two-sided 50-channel continuity coupon and its bench sheet. Pass a KiCad IPC-D-356A export to check the finished terminal geometry. Use [`../inspect/n64_inspect pressure`](edge/socket/README.md) for a separate proposed opposing spring pair, force estimates and limiting gauge dimensions.
 
+Use `../inspect/n64_inspect eight` in a separate empty directory to write the [keyed eight-position trial](edge/README.md). Keep it unpowered. The plain 50-channel gauge must stop at the bridge on this trial guide.
+
 Run `../inspect/n64_inspect mating` from the review directory. It projects the fixture blades onto the dual-row card and checks measured drill strokes against the trial CPU routing. Read the [position map, voltage conflicts and survey limits](edge/README.md) before any fit trial. Keep both designs unpowered.
 
 ## Inspect J1 and the Pak

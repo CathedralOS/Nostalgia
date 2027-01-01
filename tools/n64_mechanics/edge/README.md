@@ -2,11 +2,23 @@
 
 [Fixture dimensions](../../../consoles/n64/hardware/enclosure/console/edge/README.md) · [Mechanical inspector](../README.md) · [Motherboard registration](../../../consoles/n64/hardware/board/motherboard_reference.md)
 
-**Keep the eight-position fixture unpowered and separate from original hardware.** The trial supply blade overlaps the ground position of a standard card. Its read blade sits over a position used for +12 V on revision 03. A donor card can leave this pad disconnected. The actual contact force, continuity and resulting current path are unverified.
+**Keep the eight-position fixture unpowered and separate from original hardware.** With the trial guide removed, the trial supply blade overlaps the ground position of a standard card. Its read blade sits over a position used for +12 V on revision 03. A donor card can leave this pad disconnected. The actual contact force, continuity and resulting current path are unverified.
 
 Build [`n64_inspect`](../README.md), then run `n64_inspect mating`. Exit zero means the survey ran on a valid trial assembly. Any reported conflict remains a blocker. `copper` independently checks the authored eight circuits. `GamePakContactTests` checks the frame, drill coordinates, angled slot and blade projection. The survey makes no artwork changes.
 
 Run [`n64_inspect pressure`](socket/README.md) for a separate opposed-bank mechanical study. It checks the actual [gauge](gauge/README.md) against all 50 proposed metal sections and measured P6 drill stations, including skew and preload limits.
+
+## Export and inspect the keyed trial
+
+From an empty directory beside the inspector build, run
+
+```sh
+../inspect/n64_inspect eight
+kicad-cli pcb drc --all-track-errors --severity-all --format json -o drc.json unpowered-eight.kicad_pcb
+kicad-cli pcb export ipcd356 -o unpowered-eight.d356 unpowered-eight.kicad_pcb
+```
+
+[The exporter](trial.omg) imports the emitted KiCad board again, compares its artwork with the ZIP and verifies the routed key against the trial receiver. Check the 32 perimeter segments, eight exposed fingers and 30 × 7.06 mask opening. Separately run `fingers` to confirm a 50-position plain gauge reaches the outside rails but fails the trial key clearance. Never force this fit. The [guide study](../../../consoles/n64/hardware/enclosure/console/edge/README.md#reject-an-incompatible-edge) explains the rejection depth. The survey below still projects the incompatible blade positions with the bridge absent.
 
 ## Check the four donor exports
 
