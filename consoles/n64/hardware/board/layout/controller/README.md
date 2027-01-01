@@ -7,6 +7,7 @@
 | Place components, terminals and named signals | [population.omg](population.omg) |
 | Set CNT-NUS origin, package dimensions and lead mapping | [cnt_nus.omg](cnt_nus.omg) and [tests](cnt_nus_test.omg) |
 | Verify switch travel and exposed electrodes | [key_contacts.omg](key_contacts.omg) |
+| Check the separate rear Z switch coupon against keeper play | [rear_contact.omg](rear_contact.omg) |
 | Reserve the mounting and bearing areas | [seats.omg](seats.omg) |
 | Load generated copper at boot | [route_asset.omg](route_asset.omg) through [nus_ctrl_pcb.omg](../../nus_ctrl_pcb.omg) |
 | Map controller and motherboard laminate into the same atlas | [laminate.omg](laminate.omg) |
