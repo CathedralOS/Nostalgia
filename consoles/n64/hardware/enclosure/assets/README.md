@@ -14,6 +14,8 @@ The [lower RF tray](base/n64_rf_tray_asset.omg), [upper shield](base/n64_rf_cap_
 
 The [EXT cover](base/n64_ext_cover_asset.omg) and [service recess](../../../../../tools/n64_cad_compile/console/ext_bay.omg) share the dimensions in the [console assembly](../console/README.md). The cover uses two replaceable adhesive strips.
 
+The two [Joybus banks](joybus/) include a housing and six terminals per pair. Use the [assembly notes](../peripherals/joybus.md) and [compiler](../../../../../tools/n64_cad_compile/joybus/README.md) for axes, land placement and installed clearance.
+
 The [Game Pak guide](cartridge/n64_guide_asset.omg) seats on J1 and carries two [hinged dust doors](../peripherals/nus01_door.omg). Their shared [leaf](cartridge/n64_dust_leaf_asset.omg) is exported once. The runtime uses the common solid builder for both instances.
 
 The [axial controls](buttons/) store local visibility separately from the triangle data. See [key datums](../controller/button_stack.omg) and [tooling](../../../../../tools/n64_cad_compile/controller/controls/README.md).

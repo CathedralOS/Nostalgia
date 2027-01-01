@@ -1,19 +1,27 @@
-# Joybus mating geometry
+# Joybus socket pairs and cable
 
-The [plug and port](n64_plug_solid.omg) share the [console axes](../console/nus001_datums.omg). Local +Z points out of the console along the cable. The case cutter uses the outer socket profile. These mating parts belong to the scene and remain separate from the eight mechanical exports.
+[Console datums](../console/nus001_datums.omg) · [Board interface](joybus_board.omg) · [CAD and verification](../../../../../tools/n64_cad_compile/joybus/README.md) · [Installed assets](../assets/joybus/)
 
-## Reference and design choices
+Use millimetres and the assembled NUS-001 frame. Local +Z points out along a port's cable. The four port axes at Y = 31.40 follow the footprint centres in X. Their yaws are −5°, −2.8°, +2.8° and +5° from left to right. The case cutters, sockets, plug tests and P1 cable use these same axes.
 
-FreeCAD inspection of the [loopj aftermarket port STEP](https://github.com/loopj/n64-controller-port/tree/5251c52c45d809484b07b7851a892f735144e4fc/N64_ControllerPort.3dshapes) found three Ø2.00 mm pins at X = −4, 0 and +4 mm. They terminate 3.45 mm behind the front face. The model has Ø3.52 mm contact wells and upper arc radii of 8.555 and 6.415 mm. The [KiCad footprint](https://github.com/loopj/n64-controller-port/tree/5251c52c45d809484b07b7851a892f735144e4fc/N64_ControllerPort.pretty) specifies Ø2.20 mm plated drills at 4 mm pitch. The console board simulates the contacts with simplified pads. A fitted right-angle terminal and PCB drill pattern still require design.
+## Evidence and limits
 
-The [carrier](joybus_carrier.omg) uses three through bores. The [contact model](joybus_contacts.omg) centres the bores on the pin axes and uses a chamfered pin tip and split receiving sleeve. The proposed plastic sections, seat depths and contact geometry assume straight insertion. The sleeve represents its shape under load.
+- The [loopj aftermarket STEP](https://github.com/loopj/n64-controller-port/tree/5251c52c45d809484b07b7851a892f735144e4fc/N64_ControllerPort.3dshapes) has three Ø2.00 pins at X = −4, 0 and +4, recessed 3.45 behind the front face. The contact wells are Ø3.52. The two upper arc radii are 8.555 and 6.415. These are nominal dimensions from another design. No tolerance to a Nintendo donor has been established.
+- The [console interior](https://github.com/borti4938/n64adv2_pcb/blob/fbdcbedef0db11190e296cecda44dcd484c24a69/doc/img/Screws_inside.jpg) shows paired housings with a common bridge and a flange near the case. The [board underside](https://github.com/TharathielCB/BR4N64/blob/47c54bb45c867b08b4c454006a9392df9af588cf/doc/img/Flex-PCB_installation_full.jpg) shows through-hole terminations. The [aftermarket footprint](https://github.com/loopj/n64-controller-port/tree/5251c52c45d809484b07b7851a892f735144e4fc/N64_ControllerPort.pretty) also uses plated holes, Ø2.20 on 4.00 pitch. These references do not establish a common variant.
+- The current [console board](../../board/nus_fabrica_pcb.omg) instead has three rectangular top lands per port. The proposed hardware uses those lands. An OEM or loopj part would require a different board. The copper-free gauge has no connector lands. The assembly still needs electrical qualification.
+
+## Proposed assembly
+
+Install P1/P2 and P3/P4 as separate units. The [formed leads](joybus_board.omg) join a turned pin at the back of each stepped through bore. The Ø2.50 shoulder seats against the rear stop. A Ø2.12 guide admits the Ø2.00 shaft. This is a slip fit. The housing has one continuous guard over six conductors. Seat the U-shaped supports on the board at Y = 16.80, align each 0.64 × 0.70 foot over its 1.00 × 1.20 land and solder the tails. Verify pin numbers and nets before assembly. The order by increasing X is 3.3 V, port data and ground.
+
+The proposed 0.30-thick strips bend through opposite quarter circles of centreline radii 1.10 and 0.50. The CAD represents each pin and strip as one continuous conductive volume. The join requires a fabrication process and retention design. Keep the shoulders seated while fixturing. Assemble the case around the four noses with their retaining flanges inside the apron. The bridges and flanges alone have no verified pull or push rating.
 
 | Interface | Nominal seated relation |
 | --- | --- |
-| Grip and bezel | Grip front at Z = 4.50 mm, bezel at 2.85 mm |
-| Hollow shroud | Tip at −7.25 mm, socket floor at −9.50 mm |
-| Carrier and plug floor | Carrier face at −0.20 mm, plug floor at +0.80 mm |
-| Sleeve and well | Ø2.80 mm sleeve in a Ø3.52 mm bore, 0.36 mm radial gap |
-| Pin and spring | 4.95 mm straight bearing length after the lead-ins |
+| Grip and bezel | Grip front at Z = 4.50, bezel at 2.85 |
+| Hollow shroud | Tip at −7.25, socket floor at −9.50 |
+| Raised carrier and plug floor | Carrier plane at −0.20, plug floor at +0.80 |
+| Sleeve and well | Ø2.80 spring in Ø3.52 bore, 0.36 radial clearance |
+| Pin and spring | 4.95 straight bearing length after the lead-ins |
 
-The [mechanics tests](../../../../../tools/n64_mechanics/README.md) check the yawed seating axes, sampled D sections, contact registration and closed solids. Verify production tolerances, keying, retention, spring preload, plating, termination, strain relief and insertion force against a physical plug and socket before release.
+The [receiving sleeve](joybus_contacts.omg) represents a split spring under load. The [plug, relief and cable](n64_plug_solid.omg) are assembly models. The socket exports stop at the PCB lands. Release requires physical checks of the 0.48 webs between wells, 0.06 radial pin clearance, housing process and shrinkage, plated contact fit, retention, insertion load, spring preload, bend and solder reliability, board mounting, insulation and strain relief.
