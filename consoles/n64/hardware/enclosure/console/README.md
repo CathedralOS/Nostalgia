@@ -1,0 +1,55 @@
+# NUS-001 mechanical model
+
+This is a dimensional prototype based on the original project’s Wesk section measurements. The outer shape is an approximation. The fastener sizes, mounting adaptations and PCB artwork are design proposals. No original scan or manufacturer drawing is required to regenerate the shells.
+
+## Find a dimension
+
+| Part | Authoring source | What to change |
+|---|---|---|
+| Assembly | [nus001_datums.omg](nus001_datums.omg) | Board position, case bolt axes, drill pattern, connector axes, insertion and hinge datums |
+| Profile | [n64_console_surface.omg](n64_console_surface.omg) | Roof sections, shoulder blend and perimeter stations |
+| Shell | [console_compile.omg](../../../../../tools/n64_cad_compile/console_compile.omg) | Wall offset, parting, vents, panel cutouts and export checks |
+| Fasteners | [fastener_stack.omg](../../../../../tools/n64_cad_compile/console/fastener_stack.omg) | Unions, counterbores, pilots and final section tests |
+| Board | [nus_fabrica_pcb.omg](../../board/nus_fabrica_pcb.omg) | Footprints, holes, reliefs, routing and Game Pak contacts |
+| Integration | [motherboard.omg](motherboard.omg), [port_fit.omg](port_fit.omg), [n64_mesh.omg](../n64_mesh.omg) | Substrate, connector envelopes, package and shield positions |
+| Game Pak | [cartridge.omg](../../board/layout/cartridge.omg), [nus01_board.omg](../peripherals/nus01_board.omg), [nus01_shield.omg](../peripherals/nus01_shield.omg), [n64_cartridge_mesh.omg](../peripherals/n64_cartridge_mesh.omg) | Board, guide, RF sheets and open-bottom housing |
+
+The board origin is its front-left corner. Convert micrometres to console millimetres with X = (board X − 109000) / 1000 and Z = (72500 − board Y) / 1000. Y points up. The 218 × 145 × 1.6 mm board rests at Y = 15.2. Scene vertices use centimetres. The compiler emits millimetre solids and the viewer scales them once.
+
+## Mounting design
+
+* Six 3.2 mm PCB holes register with 5.8 mm diameter supports. Proposed M2.5 × 10 screws enter 2.2 mm pilot bores 9.2 mm deep. The nominal penetration after the PCB is 8.4 mm.
+* Six M3 × 30 case screws load separate towers outside the board perimeter. A 6.7 mm counterbore seats each head at Y = 8. A 3.6 mm passage reaches the joint at Y = 30.65. A 2.6 mm pilot ends at Y = 39, leaving 1 mm beyond the screw. The tower faces touch while the perimeter retains its 0.15 mm gap.
+* The rear power-side tower moved from (−54.5, −72.8) to (−88.5, −75) in X,Z to clear the power header and removable brick. The front middle tower moved from (12, 75.7) to (12, 82.3) to clear the PCB edge and expansion recess. The minimum nominal gap between a tower and the PCB perimeter is 1.7 mm. These axes are specific to this design.
+* The preview represents a screw by its head, plain shank and thread root. Validate the tap, screw material, print shrinkage, counterbore access, post strength and tightening torque with the intended fabricator before use.
+
+## Power and reset
+
+The [guide pockets](../../../../../tools/n64_cad_compile/console/guides.omg) merge into the sampled underside of the roof before the compiler cuts stepped openings. Their base is at Y = 48.00 mm and the floor rises from 50.15 to 50.20 mm. The 16.10 × 28.10 mm recess accepts a 15.20 mm wide cap. Only the neck passes through a 4.90 mm wide guide. The power cap travels ±3.50 mm at 4° yaw. Reset plunges 0.40 mm. These are proposed travel and clearance values.
+
+Each [actuator](../../../../../tools/n64_cad_compile/console/actuators.omg) has two printed parts. Insert the 4.00 mm diameter cap stem through the guide from above. With the shell still open, align the separate link from below in a fixture pointing its tip at SW1 or SW2. Fit the 4.30 mm socket over the stem. The nominal 2.35 mm engagement leaves 0.20 mm at the bottom of the socket and 0.15 mm radial allowance for adhesive. Maintain the 0.35 mm gap between the flange and guide base while the adhesive cures. Keep adhesive out of the guide. Check free motion before fitting the upper shell over the board.
+
+The compiler probes guide openings and floor thickness at 32 radial locations per control. A separate Blender triangle collision check sampled 15 positions per control against both shell halves, including both travel limits. No shell interference was detected. This does not establish loaded performance. Confirm the actual switch heights, slider coupling, return force, adhesive and tolerance stack with physical parts. The PCB switch models describe envelopes and the links end at nominal switch heights. The display legends follow the surface mesh and are excluded from the solid exports.
+
+## Interface checks and limits
+
+Joybus sockets use a common 48-point section and a 0.50 mm nominal cutter expansion. The aperture audit compares six connector envelopes against cutout dimensions. The Game Pak edge seats at Z = −35.5. Its 1.2 mm card fits a 1.6 mm slot. The separate expansion slot follows the access opening at Z = 57. The card has eight representative contact nets. Full connector pinouts, connector springs, RF-shield retention, LED light routing and component sourcing remain unverified. A passing DRC checks the authored subset only.
+
+### Game Pak assumptions
+
+The routed nine-footprint variant models nonvolatile storage without a coin cell. The simulator still supports separate battery-backed SRAM cartridges. A battery variant would require a different PCB and an isolated backup supply.
+
+J1 and EDGE1 share eight representative axes, spaced 4 mm apart from X = −28 to 0. These sample positions do not specify the full 50-way connector pitch. The preview shows exposed terminal lands in the seated position, including a 35 µm finger thickness. The hardware audit compares the transformed pad positions independently of the electrical pin map and rejects a 1 mm lateral error. Both 0.4 mm RF shields have 3.4 mm square punched openings centered on the two 3 mm board drills. Retention hardware and internal terminal compliance still need design work.
+
+The dust leaves turn about the [hinges](nus001_datums.omg) at Y = 52.30 mm, 9.35 mm either side of the slot center. The [kinematics](../n64_mesh.omg) keep them folded until the rising board clears the opening. A mesh intersection check sampled 138 insertion positions at coordinates rounded to 0.01 mm. The only board contacts were the intended J1 terminals. This covers the modeled guide and door path. The hinge bearings, return springs, solder joints and insertion force still need verification.
+
+## Regeneration
+
+From the Nostalgia root, with the sibling Fabrica checkout and project Omega toolchain available, run the [standalone mechanical tests](../../../../../tools/n64_mechanics/README.md). To regenerate the console, run
+
+```sh
+omega build --offline --build-dir build/cad tools/n64_cad_compile/build.omg
+build/cad/n64_cad_compile console
+```
+
+The output under `build/` includes `n64_cad_top.stl`, `n64_cad_bot.stl` and two `n64_console_*_asset.omg` files. The same run produces `n64_power`, `n64_reset`, `n64_power_link` and `n64_reset_link` as STL, faceted STEP and FCAD modules. Inspect the export and diagnostic log before promoting those assets into [assets/](../assets/). The compiler checks intermediate solid integrity and volume changes, then samples the centerlines and eight radial sectors per fastening site. These checks do not establish electrical completeness, structural strength or production fit.

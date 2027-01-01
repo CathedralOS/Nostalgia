@@ -1,0 +1,49 @@
+# NUS-005 controller shell
+
+Run the [CAD compiler](../main.omg) with argument `controller` from the Nostalgia root. The parent [controller compiler](../controller_compile.omg) owns the build order. Runtime assets and STL exports use millimeters from the same finished solid.
+
+| Input | Responsibility |
+| --- | --- |
+| [Upper cage](upper_cage.omg) and [lower cage](lower_cage.omg) | Editable coordinates and topology recovered from Nostalgia revision `d047fe99`. Each fit has 145 control points and 124 quads. The source scans, metrology and license for external manufacture require independent confirmation. |
+| [Switch centers](../../../consoles/n64/hardware/board/controller_buttons.omg) | CFS8120-200010-00 button placement. Controller Z is the negative of face Y. |
+| [Fastener datums](../../../consoles/n64/hardware/enclosure/controller/fasteners.omg) and [fastener stack](fastener_stack.omg) with [axial probes](../axial.omg) | Seven coaxial receivers, driver recesses, bearing faces, and shank paths. Two posts also register the board through H1 and H6. |
+| [Pak datums](../../../consoles/n64/hardware/enclosure/controller/pak_datums.omg) | J1 tongue and socket positions, cartridge opening and cap. |
+| [Stick and trigger](../../../consoles/n64/hardware/enclosure/controller/stick_mount.omg) | Upper gate counterbore, gate support, rear aperture and switch axis. |
+| [D-pad](dpad.omg) | Directional rocker, thumb well and arrow tooling, swept travel bound and twelve final edge checks. |
+| [Panel sections](terraces.omg) | Left and right grip steps, raised spine, rolloff, matching inner surfaces and grip stations. |
+| [Face wells](face_wells.omg) | Surface-following D-pad dish, START recess and interrupted C-key groove. |
+| [Feature checks](feature_checks.omg) | Require each cut or addition to change volume in the expected direction by more than 1 mm³. Check each batch against its expected Euler characteristic. |
+
+## Shape constraints
+
+The two original fits disagree near the grip tips. After aligning the mean rim height, one corresponding pair of rows was reversed across the parting plane. At the right grip the upper tangent point sat at 10.257 mm and its lower neighbor at 10.4895 mm. The exterior appeared closed while an inward offset folded over itself. The compiler now orders those rows around the shared rim before subdivision. The 2.30 mm minimum constrains the control rows. Measure the resulting wall thickness independently.
+
+The independently fitted shoulder surface also intersected the side edges of the 140 × 60 mm PCB. The two shoulder stations constrain both halves to accommodate the board corners. These changes deliberately modify the archived fit. Recheck shape against the actual target revision before cutting tooling.
+
+The shoulder buttons have a 24.5 mm inner radius. An earlier 25.4 mm pocket radius cut through the parting surface and left two detached slivers at X ≈ ±53 mm, Z ≈ −56 mm. The current 24 mm radius pocket extends beyond the rounded ends of the buttons. Check that every finished half has a single connected surface. A closed mesh with correctly paired edges alone can still contain several detached parts.
+
+## Face and grip reference
+
+The archived scan-derived FCAD upper at `ee3d767e:consoles/n64/hardware/enclosure/assets/n64_ctrl_upper_asset.omg` supplies section heights and break lines. Its header names `N64_Controller_front_mm.stl` from Thingiverse 5859650. The archive is a processed, approximate fit with left-right differences. Only section parameters and the editable cages enter the compiler. The grip profile is symmetrized. The inner ledges are authored around the board and switches. Check both sides of any donor independently.
+
+A smooth subdivision surface used alone spread a sharp height drop across the grips. A fixed tilted plane for the D-pad dish could skim a corner of the face, and the combined volume change from two cutters could hide a missing ring. The compiler now forms both sides of the panel before hollowing. It samples the actual upper skin for the control cutters. After the bores and final mesh cleanup it rechecks twelve diagonal recess depths against the same pre-cut positions. Eight sections test the grip ledges at X = ±36, ±48 and ±60 and both sides of the central spine. At X = ±48, the observed deck-to-grip drop is about 6.16 mm between Z = −6.65 and −2.65. This is a local shape regression check. It does not establish accuracy against tooling.
+
+## Prototype joints
+
+The nominal screw is a 2.5 × 12 mm screw with a 4.5 mm head. The lower shell includes 5.14 mm diameter counterbores and 3.0 mm diameter shank clearances. The upper receiver has a 2.1 mm pilot, ending 0.9 mm beyond the nominal tip. Pilot, head and thread dimensions require a sample screw and a pull-out test in the chosen material. H1 and H6 carry 4.10 mm locating spigots in 4.80 mm holes. The board contacts the shoulders at Y = 22.40 and 24.00 mm. The other five pairs of posts contact one another directly.
+
+Each post root samples the original wall through its center and 32 radial stations, then extends into the wall before union. Rotating the triangulation of consecutive cutters prevents coincident radial edges. The finished shells must pass axial and eight-sector probes for the shaft, bearing surface, pilot and shoulder. Each face control and the Pak connector must also have a clear centerline. The volume test applies to a whole batch. Inspect each relief separately when the cutter layout changes.
+
+## Optical stick and rear Z button
+
+The upper shell carries an annular boss under the 31.2 mm gate opening. A 27.0 mm throat lets the module barrel pass. The 30.6 mm skirt bears on the 1.4 mm thick ledge at Y = 34.8 mm. The previous Z cutter stopped at Y = 14 mm, below much of the interior wall. A 16.4 × 24.8 mm rounded window now passes through the lower skin at Z = −7 mm. The paddle has 0.7 mm nominal travel to the switch. Sixteen sectors test the gate bearing height and trigger opening after the final cuts. The modeled seat and travel still require a retention design and physical actuator test.
+
+## Limits
+
+These checks cannot establish process allowances, thread strength, draft, shrinkage, optical module travel or mold release. The printed prototype should be gauged with the chosen PCB, membranes, switches and connector before an injection-molded version is specified. Verify drill registration and board perimeter clearance whenever the board revision or cage changes.
+
+## D-pad fit
+
+The rocker rests on the modeled membrane at Y = 25.835 mm. Its 12.64 mm half-span and 4.24 mm arm half-width leave 0.56 mm at the tips and 0.61 mm on the sides of the cross at rest. A tapered flange extends to 14.60 mm at each tip and 6.20 mm either side. The 0.20 mm rise along the underside preserves board clearance at maximum tilt. The bore, pivot, plunge and radial stop use the [same dimensions as the rig](../../../consoles/n64/hardware/board/controller_buttons.omg).
+
+The compiler checks three locations on each arm by casting vertical rays 0.05 mm either side of each nominal boundary. It also bounds motion of the ideal profile over all commanded tilts, reserving at least 0.13 mm to the bore and 0.60 mm to the contact plane. Substituting the earlier 12.85 and 4.45 mm half-dimensions fails this check. The final solid must also pass depth checks at the four engraved arrows, center well and surrounding land. The actual pivot hardware, pull-out strength, switch force and tolerances still require a physical trial.

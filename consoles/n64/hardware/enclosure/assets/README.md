@@ -1,11 +1,14 @@
-# `enclosure/assets/` — Compiled Guaranteed-2-Manifold `solid_kernel` `FCAD` v1 Assets (`NUS-001` & `NUS-005`)
+# Compiled mechanical parts
 
-Every shell in this folder is a compact welded `FCAD` v1 binary/Base64 pure-Omega asset compiled offline by `Nostalgia/tools/n64_cad_compile` directly from Fabrica's guaranteed-2-manifold `solid_kernel` CSG pipeline (calibrated offline against 1:1 OEM scans & STEP geometry — ZERO decimated laser-scan triangle soup, ZERO open edges, ZERO OEM trademarks):
+Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_cad_compile/README.md) to regenerate these nine FCAD v2 assets. Edit the authoring inputs in the [console](../console/README.md) and [controller](../controller/README.md) guides. Each Omega module embeds a compact binary mesh as Base64, with floating-point millimetre coordinates and encoded shading normals.
 
-| File | Function | Pipeline | Geometry |
-|---|---|---|---|
-| `n64_console_top_asset.omg` | `n64_console_top_b64()` | `solid_kernel` zero-pole Coons `MasterSolid` -> parting split -> cavity hollow (`2.2 mm`) -> exact CSG cutouts | `23,494` tris, `0` open edges, `chi=-42`, 17 crescent vents, tapered cart chute, stepped Exp Pak bay, canted POWER/RESET, 4 Joybus arches |
-| `n64_console_bottom_asset.omg` | `n64_console_bottom_b64()` | `solid_kernel` shared `MasterSolid` -> parting split (`0.15 mm` shadow seam) -> cavity hollow -> exact CSG cutouts | `13,104` tris, `0` open edges, `chi=-68`, 4 Joybus arches, 28 side louvers, rear PSU/AV bays, 64DD EXT bay, 6 Gamebit wells |
-| `n64_ctrl_upper_asset.omg` | `n64_ctrl_upper_b64()` | PIA-fitted 250-vert closed `SubdCage` -> f64 Level-2 Catmull-Clark `MasterSolid` -> 3D parting split -> cavity hollow (`1.8 mm`) -> CSG | `13,398` tris, `0` open edges, `chi=-16`, surface-aligned D-pad dish + cross, etched C-groove, smooth bores, curved L/R pockets |
-| `n64_ctrl_lower_asset.omg` | `n64_ctrl_lower_b64()` | Shared closed `MasterSolid` -> 3D parting split (`0.16 mm` seam) -> cavity hollow -> `UNION` hollow U-notched Pak chimney -> CSG | `12,374` tris, `0` open edges, `chi=-2`, U-notched Pak chimney + 32-pin slot, matching L/R pockets, Z-slot, 7 countersunk screw wells |
-| `n64_port_female_asset.omg` | `n64_port_female_b64()` | `loopj/N64_ControllerPort_Female.step` (`38/38` B-Rep faces) | `1,320` analytic B-Rep tris |
+| Part | Lower or power | Upper or reset |
+| --- | --- | --- |
+| NUS-001 case | [Lower](n64_console_bottom_asset.omg) | [Upper](n64_console_top_asset.omg) |
+| NUS-005 controller | [Lower](n64_ctrl_lower_asset.omg) | [Upper](n64_ctrl_upper_asset.omg) |
+| Console switch caps | [Power](n64_power_asset.omg) | [Reset](n64_reset_asset.omg) |
+| Separate links under the deck | [SW1 power](n64_power_link_asset.omg) | [SW2 reset](n64_reset_link_asset.omg) |
+
+The [directional rocker](n64_ctrl_dpad_asset.omg) is a separate moving part. Its [compiler](../../../../../tools/n64_cad_compile/controller/dpad.omg) cuts all four arrows and the central thumb well into the solid.
+
+The [part manifest](../../manufacturing/parts.omg) reads sizes and mesh counts from the current assets. The [3MF exporter](../../manufacturing/nus_cad.omg) rejoins split shading vertices at identical positions within each console half. Refer to the [workbench exports](../../../../../apps/workbench/nus001/README.md) for prototype output and to [provenance](../../PROVENANCE.md) for measurement limits.

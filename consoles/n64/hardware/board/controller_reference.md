@@ -1,0 +1,83 @@
+# NUS-005 controller board
+
+[Hardware](../README.md) · [Assembly](../enclosure/controller/controller_pcba.omg) · [Audit tests](../tests_audit.omg)
+
+Use the **unpowered fit gauge** to test clearance before ordering a populated PCB. The KiCad electrical reference currently fails DRC. The workbench uses a separate reduced circuit for live button highlighting.
+
+| Task | Source | Scope |
+| --- | --- | --- |
+| Check the physical outline and holes | [KiCad gauge](reference/controller_fit_gauge.kicad_pcb) · [STEP](reference/controller_fit_gauge.step) | 140 × 60 × 1.6 mm, 26 line segments, 8 arcs and 10 nonplated holes. No copper or components. |
+| Inspect the 3D assembly | [Board profile](controller_profile.omg) · [Controls](controller_buttons.omg) · [Screw positions](../enclosure/controller/fasteners.omg) · [Pak](../enclosure/controller/pak_datums.omg) | The display uses the measured outline, drill centres and footprint origins. Component bodies, membrane stroke, shell pose and seating heights still need measurement on hardware. |
+| Follow the button signals | [Controller simulation](nus_ctrl_pcb.omg) | 20 logical nets, including collapsed Pak and stick signals. Its DRC and ZIP tests cover the simulator only. |
+| Inspect electrical design | [RWeick CFS8120-200010-00](https://github.com/RWeick/N64-Controller-CFS8120-200010-00/tree/cb21baaaad183410c0439e65bd702f83788aa32f) | Upstream KiCad project, 51 footprints, 64-pad CNT-NUS, 32 Pak contacts and two shield tabs. Use this revision only. |
+
+## Provenance and coordinate system
+
+The gauge is a mechanical extraction from RWeick's [N64_Controller.kicad_pcb](https://github.com/RWeick/N64-Controller-CFS8120-200010-00/blob/cb21baaaad183410c0439e65bd702f83788aa32f/N64_Controller.kicad_pcb), under the [GPL v3](reference/LICENSE). The gauge preserves Edge.Cuts and nonplated drills, replaces each drill's parent footprint with a board-only hole, and removes electrical artwork. Its STEP model extrudes the bottom outline face, including the ten holes, to the nominal finished thickness. Reopening the STEP in FreeCAD yielded one valid solid of 9,944.43 mm³. KiCad's board-only STEP represents just the 1.51 mm dielectric on this stackup. Using that thinner core for fitting would overstate clearance.
+
+The PCB file SHA-256 is `31c4876dde37f904d0ab3fa47077fd844c3e556ece14075b07ad7061848137d2` for the upstream revision. KiCad to local XY in mm is `(x − 75.578, 123.844 − y)`. The STEP uses this local frame. Local XYZ to unposed controller XYZ is `(x − 69.75, 22.4 + z, −7.5 − y)`. The stock moves rigidly. The workbench triangulates KiCad's 106-point outline and 32 chords per drill. Use the analytic gauge for machining.
+
+* H1 and H6 use Ø4.8 mm drills at (34.9735, 36.5) and (104.9235, 36.5). Their footprint library names say 4.5 mm. The drill coordinates govern. The display rounds positions to integer micrometres.
+* The other six H holes are Ø2.2 mm. J1 has two Ø4.3 mm nonplated holes on 40 mm centres and a socket centre at (70.069, 51.05). The gauge omits all plated slots and contacts.
+* Confirm the actual controller revision before fitting. Measure stock thickness, both wing gaps, shoulder heights, connector travel and membrane compression on a donor. Verify the board sits without bending when the screws are tightened.
+
+## Regenerate and check the unpowered gauge CAM
+
+From the Nostalgia root with KiCad 9.0.2, copy the gauge to an empty build directory to keep KiCad's project state local.
+
+```sh
+set -eu
+out=build/n64-controller-gauge
+mkdir -p "$out"
+cp consoles/n64/hardware/board/reference/controller_fit_gauge.kicad_pcb "$out"
+cd "$out"
+pcb=controller_fit_gauge.kicad_pcb
+kicad-cli pcb drc --all-track-errors --exit-code-violations --format json -o gauge-drc.json "$pcb"
+kicad-cli pcb export gerbers --layers Edge.Cuts --no-protel-ext -o ./ "$pcb"
+kicad-cli pcb export drill --format excellon --excellon-separate-th --excellon-units mm --excellon-zeros-format decimal -o ./ "$pcb"
+test "$(grep -c '^X.*D01' controller_fit_gauge-Edge_Cuts.gbr)" -eq 34
+test "$(grep -Ec '^G0[23]' controller_fit_gauge-Edge_Cuts.gbr)" -eq 8
+test "$(grep -c '^X' controller_fit_gauge-NPTH.drl)" -eq 10
+! grep -q '^X' controller_fit_gauge-PTH.drl
+```
+
+The profile Gerber and NPTH file use the same absolute origin. Specify **unclad 1.6 mm stock** with the fabricator. The empty PTH file has no cuts. Gauge DRC passed with zero violations. Comparison against KiCad's upstream Gerber and Excellon output matched all outline moves, arcs, tools and NPTH positions.
+
+## Reproduce the electrical review
+
+Read the [switch, connector and alternate revision review](reference/electrical.md) before interpreting the violation totals.
+
+Use a fresh checkout in the ignored build tree. Run from the Nostalgia root. The final command returns status 5 on the pinned design. Do not order this electrical board.
+
+```sh
+set -eu
+git clone https://github.com/RWeick/N64-Controller-CFS8120-200010-00.git build/controller-review
+cd build/controller-review
+git switch --detach cb21baaaad183410c0439e65bd702f83788aa32f
+pcb=N64_Controller.kicad_pcb
+echo "31c4876dde37f904d0ab3fa47077fd844c3e556ece14075b07ad7061848137d2  $pcb" | sha256sum -c -
+kicad-cli pcb drc --schematic-parity --all-track-errors --exit-code-violations --format json -o drc.json "$pcb"
+```
+
+KiCad 9.0.2 reported 315 errors and 57 warnings plus 14 schematic parity warnings. Review the 31 shorting-item reports, 196 solder-mask bridges, keepouts, clearances, thermal relief and net conflicts against the actual contact process and a donor schematic. Zero unconnected items does not establish correct connectivity. Recheck library mapping and the board house's carbon-contact and mask rules before any electrical release.
+
+[The mechanical test](../tests_audit.omg) checks board area, NPTH sizes and locations, screw registration, slot centre, layer height and emitted triangle counts. Run the registered hardware group from the Nostalgia root.
+
+```sh
+omega build --offline --compare-tests --group Nus001AuditTests::run --psi-work-budget 1000000000 consoles/n64/hardware/build.omg
+```
+
+## Repeat the static fit review
+
+Use the unposed STL pair and the 1.60 mm STEP gauge. Tessellate the gauge, apply the rigid transform above and run triangle contact detection against each shell separately. Keep intended seat contacts visible. In VTK, use all contacts with box and cell tolerances set to zero. Group contact endpoints by height and check the footprint of each group against the two screw axes.
+
+| Reviewed STL | SHA-256 | Gauge contacts |
+| --- | --- | --- |
+| Reinforced upper | `097d8102787d27d37c5b156ff50652f4d00dc37cf6074acaf1192df6398cf9c7` | H1/H6 shoulders at Y = 24.00 mm |
+| Lower | `46ec91227fb10508d1ba4386801637ea2061567e81e006904e1b2c407d9c7c2d` | H1/H6 shoulders at Y = 22.40 mm |
+
+No gauge contacts occurred between Y = 22.401 and 23.999 mm. The same shell pair cleared nominal envelopes for U1 with leads, C1, the 22 smaller passives, Y1/Y2, J1–J6 and the Pak tongue. The seven axial buttons were checked as full-radius cylinders through the bores. The eleven membranes were bounded by Ø7.2 mm cylinders. The two shoulder caps were bounded by their unchamfered crescents from Y = 11.80 through 21.90 mm. Both cleared the gauge and shells with a nominal 0.50 mm vertical gap to the stock.
+
+The Z paddle, dome, switch housing, optical case, three mounting ears and stick barrel cleared the shells and board in their rest positions. The stick rim touched the upper ledge only at Y = 34.80 mm. For the Pak, extend each bounding box 48 mm along negative Y from the seated pose. The swept body, cap, latch, ribs and tongue cleared the lower shell and both nominal socket rails along this straight path.
+
+These are surface contact checks on nominal geometry. Repeat them on geometry changes. See [sampled clearance and travel](../enclosure/controller/README.md#prototype-measurements) for control travel and [wall measurements](../enclosure/controller/README.md#upper-wall-measurements) for the reinforced regions. Manufacturing tolerances, solder fillets, wiring, connector spring contacts and latch deformation still require separate validation.

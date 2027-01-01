@@ -1,15 +1,43 @@
-# `apps/workbench/nus001` — Interactive Nintendo 64 (`NUS-001`) WebGPU Studio Workbench
+# NUS-001 workbench
 
-Self-contained WebGPU/WebGL 2 hardware & emulation workbench for the Nintendo 64 (`NUS-001`), combining:
+The [workbench](workbench.omg) connects the [N64 hardware model](../../../consoles/n64/hardware/README.md) to the studio. Start with [rig and downloads](workbench_rig.omg), [state](workbench_state.omg), [views](workbench_views.omg) or [studio controls](studio_adapter.omg).
 
-- Retail photo-accurate `NUS-001` shell (`n64_sculpt.omg`, `n64_mesh.omg`) with stepped front feet, 4 recessed rounded-D Joybus sockets, gloss-black front logo + ruby LED, matte-charcoal Expansion Pak bay door, 19 curved top vents, 14 flank vents per side, twin dust flaps, oval-scooped `POWER`/`RESET` controls, flush rear `NUS-002` PSU brick, and lofted 3-prong `NUS-005` controller.
-- Full articulated disassembly teardown stack exposing the live-baked 4-layer `NUS-CPU-04` motherboard (`58` footprints, `0` DRC), stamped RF shields, cast heatsink + 3 thermal blocks, and 2-layer `NUS-01A-01` Game Pak cartridge.
-- Live `nostalgia_n64_core` LLE emulation streaming video strictly over the modeled 12-pin Multi-Out AV cable onto the 3D CRT TV (`MAT_SCREEN`), with drag-to-flash `.z64`/`.v64`/`.n64` ROM loading and browser `.3mf` / `.stl` / `gerbers.zip` manufacturing downloads.
+## Mechanical review
 
-## Build & Bundle (`site/nus001.html`)
+Follow the [pinned Omega and CAD regeneration guide](../../../tools/n64_cad_compile/README.md) before rebuilding a changed part. The workbench consumes [nine FCAD v2 assets](../../../consoles/n64/hardware/enclosure/assets/README.md). To export the current prototypes, run from the Nostalgia root.
 
 ```sh
-$OMEGA build --target wasm32_freestanding --build-dir build/nus001/wasm apps/workbench/nus001/wasm/build.omg
-$OMEGA build --build-dir build/studio_bundler apps/workbench/common/studio_bundler/build.omg
+omega build --offline --build-dir build/nus001/export apps/workbench/nus001/export_build.omg
+build/nus001/export/nus001_export build/nus001/prototypes
+```
+
+The [export CLI](export_cli.omg) writes nine individual STL files, a `parts.json` manifest and a two-object `nus001_print_plate.3mf` containing the console halves. Check bed size before slicing. Print the halves separately on a 300 mm square bed. The STL set includes four enclosure halves, the controller D-pad, two switch caps and separate SW1 and SW2 links under the deck. The two KiCad outputs are copper-free [mechanical gauges](../../../tools/n64_cad_compile/README.md#kicad-902-verification). The prototypes still need physical verification.
+
+**Simulation Gerbers** contain reduced circuits for workbench checks. Keep all such CAM out of fabrication orders. For a controller fit trial, use the separate [unpowered gauge and KiCad instructions](../../../consoles/n64/hardware/board/controller_reference.md).
+
+## Browser bundle
+
+With the same toolchain, run from the Nostalgia root. The last command writes the local HTML bundle.
+
+```sh
+omega build --offline --target wasm32_freestanding --build-dir build/nus001/wasm apps/workbench/nus001/wasm/build.omg
+omega build --offline --build-dir build/studio_bundler apps/workbench/common/studio_bundler/build.omg
 build/studio_bundler/nostalgia_studio_bundler nus001 build/nus001/wasm/nus001_workbench.wasm site/nus001.html
 ```
+
+## Verification and performance
+
+The revised workbench uses the same FCAD files as the export CLI. The mechanical assets total 92,742 triangles. The full bench also includes internals, attached peripherals, controls and furniture.
+
+| Cold Node 24.22.3 run | Previously bundled at 7a0afa0b | Revised prototype |
+| --- | ---: | ---: |
+| WASM bytes | 3,101,951 | 3,981,592 |
+| Session memory requested in bytes | 135,219,752 | 141,237,672 |
+| Vertices | 172,829 | 188,102 |
+| Triangles | 147,502 | 187,144 |
+| Median boot time, ms | 370 | 362 |
+| Observed boot range, ms | 352–442 | 331–482 |
+
+Eleven alternating pairs of new Node processes instantiated the modules, allocated memory and timed boot plus GPU activation separately from module compilation. Each process ran 70 idle tick and paint calls. Mesh generation stayed constant. The ranges overlap. Under CPU contention boot can also exceed these observations. There is no demonstrated bound on startup, no GPU draw timing and no game benchmark in these results.
+
+The native view check emits review PNGs before reporting failed scene checks. The last review recorded 1,857 near and 4,387 distant overlap candidates. The printed examples are PCB and screw contacts. A full classification still needs visibility and contact checks for the board artwork, mating surfaces and soldered components. The eight curvature warnings belong to the controller board outline at deliberately sharp transitions. Preserve the source board profile when diagnosing them. The enclosure occlusion check found zero board hits on 1,144 sampled rays. Ray coverage cannot guarantee visual correctness at every angle.

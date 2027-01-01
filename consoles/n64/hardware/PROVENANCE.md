@@ -1,10 +1,15 @@
-# Provenance: `consoles/n64/hardware`
+# N64 hardware sources
 
-- **Source Repository**: `CathedralOS/Iris64` (`fabrica/`)
-- **Source Commit**: `e5d8817`
-- **Target Package**: `nostalgia_console_n64_hardware` (`consoles/n64/hardware/`)
-- **Contents**:
-  - `board/`: 4-layer `NUS-CPU-04` motherboard (58 footprints, 0 DRC) & 2-layer `NUS-01A-01` Game Pak PCB + KiCad 8 / Gerber X2 / Excellon / BOM / CPL export
-  - `circuits/`: 6 Fabrica `.fab` hardware schematics (`n64_board.fab`, `n64_joybus_mux.fab`, `n64_mi_irq.fab`, `n64_multiout_gate.fab`, `n64_power_reset.fab`, `n64_rambus_term.fab`)
-  - `electrical/`: 12-pin Multi-Out AV cable, `NUS-002` PSU power tree, `NUS-005` controllers & accessory paks, `NUS-020`/`NUS-021` VRU mic, `NUS-01` cartridge bus
-  - `mechanics/`, `manufacturing/`, `inventory/`, `render/`, `n64_rig.omg`: physical enclosure CAD, `.3mf`/`.stl`/`.obj` exporters, thermal/voltage telemetry, and physical cable rig
+[Hardware map](README.md) · [Regeneration and pinned compiler](../../../tools/n64_cad_compile/README.md)
+
+| Area | Evidence and limits |
+| --- | --- |
+| Console | The [surface model](enclosure/console/n64_console_surface.omg) uses section approximations inherited from the project's Wesk reference work. The [assembly datums](enclosure/console/nus001_datums.omg) include proposed mounting and switch adaptations. Confirm critical dimensions on the target revision. |
+| Controller | The [controller compiler notes](../../../tools/n64_cad_compile/controller/README.md) record the archived cage source, rim corrections and changes for PCB clearance. External scan provenance and manufacturing rights require independent confirmation. |
+| Controller PCB | The [reference record](board/controller_reference.md) pins RWeick's CFS8120-200010-00 KiCad files by commit and checksum. The [fit gauge](board/reference/README.md) preserves the outline and nonplated holes under the included [GPL v3](board/reference/LICENSE). The [electrical review](board/reference/electrical.md) documents blockers on both examined revisions. |
+| Controller port | The [Joybus notes](enclosure/peripherals/joybus.md) distinguish dimensions measured from an aftermarket connector model from the proposed grip, shroud and contacts. |
+| Console and Game Pak boards | The [integration models](board/nus_fabrica_pcb.omg) exercise partial routed nets, including eight representative Game Pak contacts. Generated CAM is simulation-only. |
+
+## Archive
+
+The original migration record identifies `CathedralOS/Iris64` at `e5d8817`, directory `fabrica/`. Historical renders, scan references and exported meshes describe prior revisions. Regenerate the current [nine FCAD v2 assets](enclosure/assets/README.md) from the tracked Omega sources.

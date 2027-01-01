@@ -1,0 +1,89 @@
+# N64 mechanical compiler
+
+Use the [runtime hardware map](../../consoles/n64/hardware/README.md) to assemble a device. Use this directory to change the solids. All distances are millimetres, with Y up and Z toward the player. Each product has its own local origin.
+
+| Task | Entry point |
+| --- | --- |
+| Choose a target and reserve scratch space | [main.omg](main.omg), [build.omg](build.omg) |
+| Change the case, fasteners and board seats | [console_compile.omg](console_compile.omg), [assembly datums](../../consoles/n64/hardware/enclosure/console/README.md), [fastener stack](console/fastener_stack.omg) |
+| Change the power and reset mechanism | [actuators.omg](console/actuators.omg), [assembly instructions](../../consoles/n64/hardware/enclosure/console/README.md) |
+| Change the trident housing | [controller_compile.omg](controller_compile.omg), [shape, mating and gauges](controller/README.md) |
+| Probe a cross-section | [axial.omg](axial.omg), [mechanical regression tests](../n64_mechanics/README.md) |
+| Export installed assets and PCB gauges | [CLI](../../apps/workbench/nus001/export_cli.omg), [manifest](../../consoles/n64/hardware/manufacturing/parts.omg), [controller outline](../../consoles/n64/hardware/board/controller_reference.md) |
+
+## Toolchain
+
+Use sibling CathedralOS checkouts as in the cloud workspace. Native validation used Linux x86-64 and Omega revision `1b28fc30fa50a30b9b752e21bd0f390475aaca51`. Omega `a6d1df415e0` rejected the page-backed native build at `system/virtual_memory/virtual_memory.omg`. Keep the compiler and standard library from the same revision. In the configured workspace run `source /workspace/.toolchains/omega-1b28/activate` in Bash.
+
+To reproduce from a parent directory containing Omega, Fabrica, Silicon and Nostalgia with Cargo and Rust available, run the following. The archive command leaves the working checkout untouched.
+
+```sh
+pin=1b28fc30fa50a30b9b752e21bd0f390475aaca51
+tool="$PWD/.toolchains/omega-1b28"
+mkdir -p "$tool"
+git -C Omega archive "$pin" | tar -x -C "$tool"
+(cd "$tool" && cargo build --release --locked -p omega -j4)
+export OMEGA_LIBRARY_ROOT="$tool/source/library"
+export PATH="$tool/target/release:$PATH"
+cd Nostalgia
+```
+
+## Regenerate and inspect
+
+Run from the Nostalgia root. Use a clean output directory for each comparison. The compiler writes under `build/` in its working directory. A failed command can leave partial outputs.
+
+```sh
+omega build --offline --build-dir build/n64-compiler tools/n64_cad_compile/build.omg
+build/n64-compiler/n64_cad_compile all
+for src in build/n64_*_asset.omg
+do
+    cmp "$src" "consoles/n64/hardware/enclosure/assets/${src##*/}" || exit 1
+done
+```
+
+`console` rebuilds both halves plus both caps and links. `controller` rebuilds both handset halves and the directional rocker. `controls` isolates the switch components. Each master produces one FCAD v2 Omega module, a binary STL and a faceted solid STEP. FCAD and STL use identical triangle positions at float32 precision. The STEP file retains the master's shared topology. Editable geometry lives in Omega. No scan cache, external CAD application or browser is needed for regeneration.
+
+Compare against the installed assets for an unchanged build. For a deliberate geometry change, inspect the new files first. Require `N64_CAD_COMPILE_OK`, positive volumes, section checks, no unintended contacts, independent solid readback and the assembly views. Promote only the reviewed asset files into [enclosure/assets](../../consoles/n64/hardware/enclosure/assets/), then rebuild the viewer and exporter. A failed probe requires a change to the design or a documented correction to the probe datum. Inspect changed controls at rest and through travel.
+
+## Export for a fit trial
+
+```sh
+omega build --offline --build-dir build/mechanical-export apps/workbench/nus001/export_build.omg
+build/mechanical-export/nus001_export build/prototype
+```
+
+Use a fresh directory. Read `parts.json` only after exit code 0. Its nine individual assembly-coordinate STLs correspond to the following compiler files. The console-only 3MF rotates to Z up and lays the halves out as separate objects. Inspect the build plate size in the slicer and move the objects to separate beds when needed.
+
+| Manifest stem | Compiler STEP stem | Compiler STL stem |
+| --- | --- | --- |
+| nus001_lower, nus001_upper | n64_console_bottom, n64_console_top | n64_cad_bot, n64_cad_top |
+| nus005_lower, nus005_upper | n64_ctrl_lower, n64_ctrl_upper | n64_ctrl_lower, n64_ctrl_upper |
+| nus005_dpad | n64_ctrl_dpad | n64_ctrl_dpad |
+| nus001_power, nus001_reset | n64_power, n64_reset | n64_power, n64_reset |
+| nus001_power_link, nus001_reset_link | n64_power_link, n64_reset_link | n64_power_link, n64_reset_link |
+
+The CLI also writes two copper-free KiCad gauges using the modeled board outlines and mechanical drills. The motherboard uses the same 12 perimeter stations as the rendered board. The cartridge variant assumes a rectangular perimeter. Specify unclad FR-4 at the finished thickness. The separate [controller gauge](../../consoles/n64/hardware/board/reference/) preserves the reference arcs and carries its own license. A passing gauge DRC establishes neither a working circuit nor a tolerance relative to a physical donor.
+
+### KiCad 9.0.2 verification
+
+From the export directory, the following produces each gauge's profile, nonplated holes and lower-left-origin STEP. The empty plated drill file should have no coordinates. Keep each gauge's Gerber and drill origin together. The STEP Y direction follows the local board coordinate system.
+
+```sh
+for part in nus001 nus01
+do
+    height=145
+    if [ "$part" = nus01 ]; then height=56; fi
+    pcb="${part}_fit_gauge.kicad_pcb"
+    mkdir -p "$part"
+    kicad-cli pcb drc --all-track-errors --exit-code-violations --format json -o "$part/gauge-drc.json" "$pcb" || exit 1
+    kicad-cli pcb export gerbers --layers Edge.Cuts --no-protel-ext -o "$part/" "$pcb"
+    kicad-cli pcb export drill --format excellon --excellon-separate-th --excellon-units mm --excellon-zeros-format decimal -o "$part/" "$pcb"
+    kicad-cli pcb export step --board-only --user-origin "0x${height}mm" -o "$part/gauge.step" "$pcb"
+done
+```
+
+Expect 218 × 145 × 1.60 with 14 nonplated holes on the motherboard and 96 × 56 × 1.20 with two on the cartridge. The [workbench](../../apps/workbench/nus001/README.md) uses reduced electrical designs. Do not order its simulated circuits.
+
+## Qualification still required
+
+Measure a single identified donor and its controls, connectors, full populated stack, cable and retention hardware. Register those measurements to the mounting faces and drill axes. Establish a worst-case tolerance stack with the supplier. Verify the printed prototype, actuator travel, cable clearance, torque and assembly sequence. Review wall sections, draft, undercuts, ribs, sink, shrinkage and tool access before considering molds. The current design is a mechanical prototype.
