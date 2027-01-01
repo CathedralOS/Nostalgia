@@ -87,6 +87,7 @@ Use a fresh directory. Read `parts.json` only after exit code 0. Its individual 
 | nus004_body, nus004_cap, nus004_card | n64_pak_body, n64_pak_cap, n64_pak_card | n64_pak_body, n64_pak_cap, n64_pak_card |
 | nus005_grommet | n64_grommet | n64_grommet |
 | nus005_paddle | n64_paddle | n64_paddle |
+| nus005_z_board | n64_z_board | n64_z_board |
 | nus005_dpad | n64_ctrl_dpad | n64_ctrl_dpad |
 | nus005_key_{start,b,a,cu,cd,cl,cr} | n64_key_{start,b,a,cu,cd,cl,cr} | n64_key_{start,b,a,cu,cd,cl,cr} |
 | nus005_stick, nus005_pivot | n64_stick, n64_pivot | n64_stick, n64_pivot |

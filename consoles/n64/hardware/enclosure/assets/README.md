@@ -30,6 +30,6 @@ The [axial controls](buttons/) store local visibility separately from the triang
 
 The [directional rocker](n64_ctrl_dpad_asset.omg) is a separate moving part. Its [compiler](../../../../../tools/n64_cad_compile/controller/dpad.omg) cuts all four arrows and the central thumb well into the solid.
 
-The [four stick components](controls/) share the same [joint, gate and seat](../../../../../tools/n64_cad_compile/controller/controls/README.md) as the export CLI.
+The [four stick components and Z board](controls/) share the same [joint, gate and seat](../../../../../tools/n64_cad_compile/controller/controls/README.md) as the export CLI.
 
 The [part manifest](../../manufacturing/parts.omg) reads sizes and mesh counts from the current assets. The [3MF exporter](../../manufacturing/nus_cad.omg) rejoins split shading vertices at identical positions within each console half. Refer to the [workbench exports](../../../../../apps/workbench/nus001/README.md) for prototype output and to [provenance](../../PROVENANCE.md) for measurement limits.

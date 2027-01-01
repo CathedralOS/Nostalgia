@@ -90,19 +90,26 @@ tests and physical measurements alongside the screenshots.
 
 Two vertical probes within the clear centre of the D-pad bearing measure the finished rocker and laminate from opposite directions. The proposed resting separation is 0.200 mm. This checks the assembled nominal geometry. The [bearing and switch report](../n64_cad_compile/qualification/joints/README.md) treats manufactured tolerances and the open margin separately.
 
-Run `../inspect/n64_inspect switches` from an empty review directory. This explicit command writes thirteen section images and the two bonded parts for a trial. The ordinary `all` image set excludes coupon export. Review the [proposed switch stack](../../consoles/n64/hardware/board/controller_reference.md#proposed-switch-stack) before fabricating anything.
+Run `../inspect/n64_inspect switches` from an empty review directory. This explicit command writes sixteen section images and two pairs of parts for bonding trials. The ordinary `all` image set excludes coupon export. Review the [proposed switch stack](../../consoles/n64/hardware/board/controller_reference.md#proposed-switch-stack) before fabricating anything.
 
 | Output | What to inspect |
 | --- | --- |
 | `sw-rocker-ud.png`, `sw-rocker-lr.png` | Entire rocker and both corresponding recess lips at 0.032 mm pixel spacing. Up is to the right in the first cut. The second looks toward the cord with the A button side to the right. |
 | `sw-1.png` through `sw-4.png` | D-pad resting on each head, two exposed electrodes and open gap beneath the conductive insert |
 | `sw-5.png` through `sw-11.png` | Start, B, C-left, C-up, A, C-down and C-right in electrical order |
+| `sw-z-web.png` | Through the right-hand Z electrode at X = 0.801 mm, showing the pill and paddle at rest |
+| `sw-z-slide.png` | Across both shoes at Z = −6.53 mm, showing the 1.20 mm laminate in a 1.50 mm channel |
+| `sw-z-rib.png` | Through the right support and end stop at X = 3.21 mm |
+| `z-switch-web.step`, `z-switch-web.stl` | Rear silicone web, open at the seat |
+| `z-switch-insert.step`, `z-switch-insert.stl` | Rear conductive insert in the web frame |
 | `switch-web.step`, `switch-web.stl` | Hollow silicone web, matching 16-sided head and skirt |
 | `switch-insert.step`, `switch-insert.stl` | Conductive disk in the same board frame as the web |
 
-Individual switch sections look along −X with the cord to the right. Each plane is 0.001 mm off the switch axis to avoid coincident vertices. Pixel spacing is 0.018 mm. The centre ray includes any lettering or recess. Compare it to a second height sample 0.35 mm beyond the nominal bore toward the cord, or beyond the end of each D-pad arm. Local slope and the choice of rim station affect the reported difference. [The inspector](key_coupon.omg) separately checks the decoded undersides with eleven upward rays. After assembling the board it checks both copper boundaries 0.010 mm to either side, the resting gap and bond height. A missing surface, 0.001 mm or greater position error, open row, reversed interval or overlap fails the command. The position threshold compares numerical geometry only.
+Individual front switch sections look along −X with the cord to the right. Each plane is 0.001 mm off the switch axis to avoid coincident vertices. Pixel spacing is 0.018 mm. The centre ray includes any lettering or recess. Compare it to a second height sample 0.35 mm beyond the nominal bore toward the cord, or beyond the end of each D-pad arm. Local slope and the choice of rim station affect the reported difference. [The inspector](key_coupon.omg) separately checks the decoded undersides with eleven upward rays. After assembling the board it checks both copper boundaries 0.010 mm to either side, the resting gap and bond height. A missing surface, 0.001 mm or greater position error, open row, reversed interval or overlap fails the command. The position threshold compares numerical geometry only.
 
-For both materials use the same origin at the centre of the laminate's upper face under the key, +Z toward the presser, +Y toward the cord. Use millimetres for the binary STL. Both STEP exports are faceted. Joining the web and disk at Z = 0.790 mm leaves the disk 0.455 mm above 0.035 mm copper. Keep the two imported parts in registration. Their surfaces match the resting workbench mesh. These coupons omit the carrier, counterface plating process, adhesive and tooling allowance. Measure the force, assembled height, resistance and return under the intended service conditions. An exported coupon does not qualify the controller for production.
+For the front pair use the same origin at the centre of the laminate's upper face under the key, +Z toward the presser, +Y toward the cord. Use millimetres for the binary STL. Both STEP exports are faceted. Joining the web and disk at Z = 0.790 mm leaves the disk 0.455 mm above 0.035 mm copper. Keep the two imported parts in registration. Their surfaces match the resting workbench mesh. These coupons omit the carrier, counterface plating process, adhesive and tooling allowance. Measure the force, assembled height, resistance and return under the intended service conditions. An exported coupon does not qualify the controller for production.
+
+For the [rear pair](../n64_cad_compile/controller/controls/rear/README.md), place the coupon origin at controller (0, 21.20, −7.00) mm. Local X, Y, Z correspond to controller +X, +Z, −Y. The bond plane is 1.185 mm from the board. Inspect the three rear sections at 0.022 mm pixel spacing. The [probe](key_coupon.omg) checks the split, both lands, insert, web head, board, shoes and paddle in the assembled scene. In the workbench the rear board travels with the keeper. Main PCB visibility counts for part 38 exclude that separate switch. Check these sections independently.
 
 ## Compare the Game Pak fixture with donor hardware
 

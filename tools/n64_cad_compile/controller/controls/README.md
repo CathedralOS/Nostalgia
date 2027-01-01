@@ -16,7 +16,7 @@ The labels are cuts into the body. A and B use closed counters and each arrow fo
 
 ## Stick joint
 
-Use [stick.omg](stick.omg) for the radial profiles and [stick_mount.omg](../../../../consoles/n64/hardware/enclosure/controller/stick_mount.omg) for the pin, bearing, housing and motion datums. Build the [mechanical compiler](../../README.md) and run `build/n64-compiler/n64_cad_compile stick`. The [export driver](compile.omg) emits four FCAD assets, binary STLs and faceted STEPs from the paired solids. The assets go under the hardware package's `enclosure/assets/controls/` directory after review. Use [matched and low views](../../../n64_mechanics/README.md) to compare the assembly.
+Use [stick.omg](stick.omg) for the radial profiles and [stick_mount.omg](../../../../consoles/n64/hardware/enclosure/controller/stick_mount.omg) for the pin, bearing, housing and motion datums. Build the [mechanical compiler](../../README.md) and run `build/n64-compiler/n64_cad_compile stick`. The [export driver](compile.omg) emits five FCAD assets, binary STLs and faceted STEPs from the paired solids. The assets go under the hardware package's `enclosure/assets/controls/` directory after review. Use [matched and low views](../../../n64_mechanics/README.md) to compare the assembly.
 
 ## Proposed fit in millimetres
 
@@ -24,7 +24,7 @@ The bench model uses a split spherical bearing. The cap cannot pass through the 
 
 [Retention](retention.omg) checks the full annular material at radii 13.76–15.32 mm in the collar, ledge and keeper. The upper tool leaves a 1.40 mm web. The keeper reaches Y = 33.28, with 0.12 mm nominal axial endplay. Seat the gate from above before fitting the pickup. Offer the keeper from below, register on the 6.20 mm pilot, and fixture the halves at their equator. Check the sleeve bond outside the race over Y = 29.34–31.09. Keep adhesive out of the bearing. Size and verify the bond on test coupons before applying a load. The first keeper entrance chamfer crossed the pilot by 0.100 mm near the stop. The revised sleeve leaves 0.100 mm at report precision across 48 overlapping axial bands. The equator contact plane is excluded by 0.000001 mm. See [Fabrica bore and engagement](https://github.com/CathedralOS/Fabrica/blob/main/source/design/assembly/README.md).
 
-Read `SWITCH_SOCKET` from the stick run and use the full controller build to check the shell. The Z board follows +Y, ending at 22.40. Its rectangular leading face would meet the retired skirt 2.400 mm before reaching its final position. [The negative fixture](../../qualification/joints/position_test.omg) reproduces the full 32-sided lower band. The new race leaves 4.787 mm on this path. Check Z actuation, harness space and sensor selection before committing hardware.
+Read `SWITCH_SOCKET` for the bare bearing and [the rear switch checks](rear/README.md) for the finished slide. On a +Y path to 22.40 the leading face of the Z board would meet the retired skirt 2.400 mm before seating. [The negative fixture](../../qualification/joints/position_test.omg) reproduces the full 32-sided lower band. The revised bare race leaves 4.787 mm of free space on this path. The integral shoes on the finished keeper deliberately block it. Insert along +Z before installing the keeper.
 
 The wider seat keeps the original pivot, race and switch datums. In the [archived upper](https://github.com/CathedralOS/Nostalgia/blob/ee3d767e/consoles/n64/hardware/enclosure/assets/n64_ctrl_upper_asset.omg) a 48-ray search from the opening centre in the X,Z plane gives mean radius 16.13 mm with extremes 15.81 and 16.27 mm. Search outward to the first projected face, starting at (0, 6), and correct the centre using the cosine and sine first harmonics of the radius twice. The resulting centre (0.42, 5.51) is offset from the board frame. Treat this as a scale check on a historical mesh. The nominal seat radius is 16.15 mm on 56 sides around the assembly axis, the flange is 15.85 mm and the minimum polygon inradius less the flange radius is 0.274 mm. Verify the proposed flange roll and skirt against a sample before tooling.
 
@@ -38,7 +38,7 @@ These are design targets for a mechanical prototype. The internal mechanism has 
 
 The two surfaces intentionally touch at rest. The motion check starts 0.001 mm off the seat. It advances by a fraction of the remaining separation towards the 0.75 mm pressed position. Reverse the direction from 0.25 mm compressed to verify the shoulder blocks withdrawal within 0.001 mm of rest. The workbench also checks the Z matrix with both shoulder keys pressed and released. Emitted files are `n64_paddle.stl` and `n64_paddle.step`.
 
-The backing and elastic pad envelopes are nominal. The renderer does not simulate compression of the pad or return force. Sliding friction, side load, pad travel, retained switch wiring and tactile response require a physical sample.
+The [switch carrier](rear/README.md) checks the pressed position against the keeper and the laminate. The switch study includes an undeformed web and a conductive insert. Sliding friction, side load, switch wiring, return force and tactile response require a physical sample.
 
 ## Controller cord capture
 

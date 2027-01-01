@@ -39,7 +39,7 @@ build/n64-compiler/n64_cad_compile verify
 
 ## Interpret the files
 
-`build/features.json` identifies every STL and faceted STEP for 21 finished controller and Controller Pak parts. It also lists one oversize lower pin blank, two [board reference files](../../../consoles/n64/hardware/board/reference/) and two analytic gauges for the locator and [upright shoulder guides](../controller/shoulder/interface.omg). The reference files remain in the board directory. The compiler re-encodes the six indexed meshes and the five corresponding finished STEP files while their paired geometry is resident. The indexed meshes retain feature ranges. The [delivery check](deliveries.omg) then rereads all 42 finished files after the last export, verifies each against the writer’s SHA-256 receipt and rejects missing, duplicate, unexpected or changed outputs. The other 16 pairs carry file digests only. A digest does not validate mechanical fit.
+`build/features.json` identifies every STL and faceted STEP for 22 finished controller and Controller Pak parts. It also lists one oversize lower pin blank, two [board reference files](../../../consoles/n64/hardware/board/reference/) and two analytic gauges for the locator and [upright shoulder guides](../controller/shoulder/interface.omg). The reference files remain in the board directory. The compiler re-encodes the six indexed meshes and the five corresponding finished STEP files while their paired geometry is resident. The indexed meshes retain feature ranges. The [delivery check](deliveries.omg) then rereads all 44 finished files after the last export, verifies each against the writer’s SHA-256 receipt and rejects missing, duplicate, unexpected or changed outputs. The other 17 pairs carry file digests only. A digest does not validate mechanical fit.
 
 `n64_ctrl_lower_stock.stl` is an alternative machining blank for the lower shell. Its pins cannot enter the board until machined. A STEP exporter may renumber faces. The report’s face numbers are zero-based STL indices. For rocker sweeps the first face belongs to part 3 and its neighbor belongs to part 1.
 
@@ -51,6 +51,7 @@ build/n64-compiler/n64_cad_compile verify
 | Part 7, 8 | Left and right shoulder keys in [assembly coordinates](../controller/shoulder/README.md) |
 | Artifact 26 | `shoulder-gauge.step` is the unpowered contact plate gauge for both lower shell channels. See [installation](../controller/shoulder/README.md). |
 | Artifacts 27–42 and 43–58 | STL and STEP respectively for part IDs 9–24, from the [grommet through the Pak card](deliveries.omg). |
+| Artifacts 59, 60 | STL and STEP respectively for part 25, the bare [Z board coupon](../controller/controls/rear/README.md). |
 | Feature 0, 1–7 | Whole part, screw axes in [fastener order](../../../consoles/n64/hardware/enclosure/controller/fasteners.omg) |
 | 8–9 | H2 and H7 locating posts on the lower and its blank |
 | 10–15 | D-pad, stick, Pak, PCB, Z, START |
