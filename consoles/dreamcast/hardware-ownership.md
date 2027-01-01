@@ -10,7 +10,7 @@ The board chooses the installed devices, memory sizes, connections and physical 
 
 - The [polygon port](core/bus/ta_port.omg) and [YUV port](core/bus/yuv_port.omg) route requests after CPU translation. A list or image can complete independently of channel 2. A rejected transfer must leave the DMA channel retryable.
 - Silicon owns [display timing](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/display/display.omg) and [scanout](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/display/scanout.omg). The [display bus](core/graphics/display/display_bus.omg) selects the physical register bank, sets the launch profile and connects comparator outputs to Holly. Keep cable wiring and host presentation outside the chip.
-- Remaining graphics work includes [ISP registers](core/graphics/isp.omg), [fog](core/graphics/fog.omg) and [rendering](core/graphics/render.omg).
+- Silicon owns [ISP registers](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/raster/isp.omg), [fog](https://github.com/CathedralOS/Silicon/blob/main/processors/powervr2/raster/fog.omg), depth comparison, flat rasterization and scaled writeback. [Display list traversal](core/graphics/render.omg), mesh shading, palette state and DMA programming remain to be separated.
 - Keep the Dreamcast polygon and converter apertures and [video memory windows](core/graphics/vram.omg) here. Once the board selects the texture window, Silicon determines the bank and lane. CPU address translation belongs to the SH-4.
 
 ## Other devices still on the board
