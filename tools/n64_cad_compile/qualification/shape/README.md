@@ -9,6 +9,7 @@ Start from the model that will be exported. Y is up and positive Z points toward
 | Did the cutter or formed panel survive? | [features.omg](features.omg) | Required operation roles per part and feature |
 | Do both sides belong to one control surface? | [deck.omg](deck.omg) | Orientation, common component, continuous seam and anchor coverage |
 | Where does the step disappear? | [deck_trace.omg](deck_trace.omg) | Continuous drop on front rails and curvature on side returns, independent of labels |
+| Does the palm rise into each arch? | [roots.omg](roots.omg) | 234 vertical sections, worst station and bounded trial from independent variations |
 | Is the offset locally folded? | [separation.omg](separation.omg) | Unresolved pairs on the upper, lower, rocker and machining blank |
 | How far does the model depart from the archive? | [metrology.omg](metrology.omg) | Fixed sections and projected silhouettes in the original coordinate system |
 
