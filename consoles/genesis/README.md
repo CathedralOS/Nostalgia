@@ -4,7 +4,7 @@
 
 [Cartridge identification](core/linear.omg) selects [Silicon devices](https://github.com/CathedralOS/Silicon/blob/main/cartridge/README.md) at insertion and connects them through the [Genesis slot](core/slot.omg). The 68000, DMA and Z80 use its shared mapping. The board owns open-bus behavior and the interpretation of encoded instruction fetches.
 
-Follow the [bus](core/memory.omg) to the [VDP](core/video/vdp.omg) for video ports and DMA timing, or the [sound driver](core/audio/sound.omg) for the Z80 and audio devices. The [audio buffer](core/audio/audio.omg) holds the samples for each field.
+Follow the [bus](core/memory.omg) to the [VDP](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/vdp.omg) for video ports and DMA timing, or the [sound driver](core/audio/sound.omg) for the Z80 and audio devices. The [audio buffer](core/audio/audio.omg) holds the samples for each field.
 
 The [SVP cartridge](core/svp/README.md) adds an SSP1601 and
 128 KiB of shared DRAM. Its DSP and memory live in each cartridge
@@ -22,6 +22,7 @@ can latch the beam and request level 2 independently.
 For the [gameplay replays](../../apps/genesis_probe/README.md#longer-gameplay-checks)
 use a sibling Silicon checkout with the following support.
 
+* [Video display processor](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/README.md)
 * [Sound chips](https://github.com/CathedralOS/Silicon/blob/main/audio/README.md) and [cartridge wiring](https://github.com/CathedralOS/Silicon/blob/main/cartridge/README.md)
 
 * `memory/two_wire_eeprom.omg` and [`memory/spi_eeprom.omg`](https://github.com/CathedralOS/Silicon/pull/152)
@@ -106,7 +107,7 @@ The [video ports](core/video/VDP.md) support initialization before Mode 5, regis
 
 The scalar `step` and `run` paths advance every device after each instruction, interrupt entry and DMA stall. Three common cases use the same clocks with less arithmetic.
 
-* [VDP](core/video/vdp.omg) runs any active internal DMA first. An advance ending strictly inside its starting line cannot wrap or clock the horizontal counter. The first blank line always uses the full scheduler because VINT can rise partway through it. [Interrupt tests](tests/interrupts.omg) compare phase, counter and pending lines with the scheduler directly.
+* [VDP](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/vdp.omg) runs any active internal DMA first. An advance ending strictly inside its starting line cannot wrap or clock the horizontal counter. The first blank line always uses the full scheduler because VINT can rise partway through it. [Interrupt tests](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/tests/interrupts.omg) compare phase, counter and pending lines with the scheduler directly.
 * [YM2612](https://github.com/CathedralOS/Silicon/blob/main/audio/ym2612.omg) always counts down busy time. Before the next 1,008-tick prescaler edge, both timers and the DAC hold their state. [Timer tests](https://github.com/CathedralOS/Silicon/blob/main/audio/ym2612_tests.omg) check busy expiry between edges, the common 16,128-tick wrap and split advances.
 * [PSG](https://github.com/CathedralOS/Silicon/blob/main/audio/psg.omg) counts tone toggles between writes. Each channel finishes its current interval before using a new reload. The noise register shifts on fixed divider boundaries or rising tone 2 edges, including when muted. [Sound tests](https://github.com/CathedralOS/Silicon/blob/main/audio/psg_tests.omg) compare all PSG fields against short advances that cross at most one divider edge.
 

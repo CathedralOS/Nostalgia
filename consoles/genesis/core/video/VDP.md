@@ -1,5 +1,9 @@
 # Genesis VDP ports
 
+The [Silicon VDP](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/README.md) owns the port protocol, timing,
+interrupt pins and internal DMA. The board maps the ports, samples the
+interrupts and supplies external DMA words.
+
 The MC68000 can transfer aligned words to the data port at `$C00000` or
 `$C00002` and the control port at `$C00004` or `$C00006`. A long transfer
 performs two word accesses in CPU bus order. The first word of a command
@@ -7,7 +11,7 @@ changes the low address and code bits immediately. A status read cancels
 the pending second word and keeps those changes. The high address latch
 survives a data transfer even when the low 16 bits wrap.
 
-The [decoder](vdp.omg) ignores A8–A15 and A19–A20. Port offsets repeat
+The [decoder](ports.omg) ignores A8–A15 and A19–A20. Port offsets repeat
 every 256 bytes within the `$C0`, `$C8`, `$D0` and `$D8` 64 KiB banks.
 The low byte still selects the port and lane. Data, control, counters
 and PSG writes share this mapping. See the [Genesis Plus GX bank map](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/genesis.c#L88-L96)
@@ -32,7 +36,7 @@ and the remaining time for each of the four CPU writes.
 
 ## CPU write queue
 
-The [FIFO](fifo.omg) holds four words. An accepted MC68000 data write
+The [FIFO](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/fifo.omg) holds four words. An accepted MC68000 data write
 reserves its slots after the preceding word. The fifth write waits until
 the oldest word finishes. Round that wait up to CPU clocks and include it
 in later operands of the same instruction. Both execution paths in
@@ -56,14 +60,14 @@ fetch](PLANES.md#vertical-scroll-during-raster-execution) sees the pair
 from before the first change due after that fetch. Individual byte visibility,
 precise blanking slots, read contention and rescheduling outstanding
 slots after a display mode change remain approximate or unmodeled.
-The [tests](../../tests/fifo.omg) cover status, mixed targets, blanking,
+The [chip tests](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/tests/fifo.omg) and [board tests](../../tests/fifo.omg) cover status, mixed targets, blanking,
 two waits in a long write, a scroll write split by the fetch and copying
 a full queue.
 
 ## Extended VRAM addressing
 
 Register 1 bit 7 selects the 128 KiB address layout. The console still
-has one 64 KiB chip. The [VRAM interface](vram.omg) maps each logical
+has one 64 KiB chip. The [VRAM interface](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/vram.omg) maps each logical
 word to one byte on that chip. Writes keep the low byte and reads repeat
 it in both lanes. Address bit 0 is ignored for word transfers, bit 1
 selects the physical byte and bit 10 selects the low physical word bit.
@@ -126,7 +130,7 @@ The model treats a discarded word as an ordinary data transfer for
 command cancellation, raw write history and auto-increment. External DMA
 also consumes its source word, length and transfer time. These effects
 follow the shared data path and have no independent hardware capture here.
-Tests cover [CPU writes](../../tests/vdp.omg) at both boundaries and
+Tests cover [CPU writes](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/tests/vdp.omg) at both boundaries and
 [external DMA](../../tests/transfer.omg) crossing into the next window.
 
 ## Timing and limits
@@ -149,7 +153,7 @@ ticks. The table gives master ticks from the start of each line.
 | `$81` | External H40 | 3420 | 228–871 | 780 |
 | `$01` | Internal H40 | 3360 | 228–811 | 720 |
 
-The [timing model](timing.omg) expresses phase in ticks using the
+The [timing model](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/timing.omg) expresses phase in ticks using the
 current line length. A clock switch preserves the row and adjusts the
 position after sync by 60 ticks. Inside sync it approximates the
 fraction of the pulse elapsed. The internal H40 slot during sync is
@@ -159,7 +163,7 @@ remain open.
 In NTSC Mode 5, selecting 30 rows disables the V counter jump after
 line 234. The counter then runs through all 512 lines as described in
 [Kabuto's hardware notes](https://www.plutiedev.com/mirror/kabuto-hardware-notes).
-[Field timing](timing.omg) keeps the chosen sequence through wrap if
+[Field timing](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/timing.omg) keeps the chosen sequence through wrap if
 the mode changes after that decision. The active height still follows
 register 1. The raster presents the visible rows without simulating
 analog display roll or mid-line border tricks.
@@ -195,7 +199,7 @@ and [field flag](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/syst
 
 ## Free-running HV counter
 
-The [counter port](counters.omg) is read-only at `$C00008` with word
+The [counter port](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/counters.omg) is read-only at `$C00008` with word
 mirrors at `$C0000A`, `$C0000C` and `$C0000E`. V is the upper byte
 (even addresses) and H is the lower byte (odd addresses). Reading leaves
 a pending command, the data address and the FIFO history untouched.
@@ -212,7 +216,7 @@ External clock stretching adds 60 ticks across `$E6–$F7`.
 give the sequences and half-count transitions. [Kabuto’s notes](https://www.plutiedev.com/mirror/kabuto-hardware-notes)
 describe the H40 clock change. Exact edge placement follows the
 [Genesis Plus GX timing tables](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/hvc.h#L139-L640).
-The [tests](../../tests/vdp.omg) fold the 3,420 consecutive H bytes for each
+The [tests](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/tests/vdp.omg) fold the 3,420 consecutive H bytes for each
 width, starting at zero and multiplying by 257 before adding each byte
 modulo 2^64. The expected folds were computed independently from those tables.
 
@@ -279,7 +283,7 @@ are outside this model.
 
 ## Interrupts
 
-The [line counter](../interrupts.omg) starts at 255. At each line start
+The [line counter](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/interrupts.omg) starts at 255. At each line start
 through the first blank line it decrements or, if already zero, requests
 level 4 and reloads from register 10. Later blank lines reload it.
 Level 6 arrives 770 master clocks into the first blank line in H32,
@@ -333,7 +337,7 @@ and [acknowledgment](https://github.com/ekeeke/Genesis-Plus-GX/blob/master/core/
 ## Memory DMA
 
 Enable Mode 5 and DMA in register 1. With register 23 bit 7 clear, CD5
-requests the external bus. The [transfer](transfer.omg)
+requests the external bus. The [transfer](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/transfer.omg)
 reads aligned words from the [DMA bus](../memory.omg). Registers 21–23
 give the 23-bit word address. Incrementing only registers 21–22 wraps the
 source within its 128 KiB bank. Length zero means 65,536 words. Each word
@@ -394,7 +398,7 @@ are 8/83 bytes per active/blank line at H32 and 9/102 at H40.
 Copy starts immediately and shares the fill engine's status and clocks.
 
 Enable DMA and Mode 5 in register 1 and set register 23 bits 7–6 to 10.
-A VRAM write command with CD5 set arms a [fill](vram_fill.omg). The
+A VRAM write command with CD5 set arms a [fill](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/vram_fill.omg). The
 next data write stores a normal word and increments the address. The high
 byte then repeats at each subsequent address with bit 0 inverted. Register
 15 supplies the stride, including zero. The 16-bit length in registers

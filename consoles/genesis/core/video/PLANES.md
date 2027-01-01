@@ -1,12 +1,12 @@
 # Mode 5 background scanlines
 
-[planes.omg](planes.omg) renders a row from an immutable VDP snapshot into
+[planes.omg](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/planes.omg) renders a row from an immutable VDP snapshot into
 caller-owned storage. It does not advance a clock, read a VDP port, update
 a latch or request an interrupt. A host or diagnostic can reuse the same
 line buffer for every visible row.
 
 ```omega
-use core/video/planes.omg;
+use {silicon_vdp16}/planes.omg;
 
 mutable row: |planes|::Line;
 let status: |planes|::Status = |planes|::scanline(@g.memory.vdp, g.memory.io.pal, y, @mutable row);
@@ -91,12 +91,12 @@ data is retained across scanlines.
 
 This snapshot excludes sprites, borders, raster changes during a line and
 video output timing. Rendering every row from an end-of-frame snapshot
-cannot recover earlier register or memory changes. The [synthetic tests](../../tests/planes.omg)
+cannot recover earlier register or memory changes. The [synthetic tests](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/tests/planes.omg)
 verify digital pixel values without a cartridge or display.
 
 ## Vertical scroll during raster execution
 
-In whole-plane mode the [VDP](vdp.omg) latches the first two VSRAM
+In whole-plane mode the [VDP](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/vdp.omg) latches the first two VSRAM
 words before active display. This lets a horizontal interrupt prepare
 the next line while the current line still uses its original offsets.
 The CPU sees the live VSRAM words. At the line boundary the VDP keeps
@@ -110,7 +110,7 @@ and [H32 slot 243](https://github.com/libretro/blastem/blob/master/vdp.c#L2966-L
 With our [H counter origin](VDP.md#timing-and-limits) these are ticks
 0 and 500 respectively. The exact hardware fetch edge still needs
 measurement. VSRAM fills advance up to a fetch before the latch is
-sampled. For CPU writes the display observes the [FIFO](fifo.omg)
+sampled. For CPU writes the display observes the [FIFO](https://github.com/CathedralOS/Silicon/blob/main/video/vdp16/fifo.omg)
 transfer slot. The first change due after the fetch preserves both
 earlier words. Later queued changes cannot overtake that word.
 For example, if a long write on an active H32 line uses slots 230
