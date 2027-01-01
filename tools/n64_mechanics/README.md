@@ -107,7 +107,7 @@ Run `../inspect/n64_inspect visibility` from the same review directory. Use an e
 
 Use `pak` for a rear and quarter view with the Controller Pak installed and two views with it removed. Only the removable assembly is hidden in the open views. The turntable rotates both camera and model when the camera is below or inverted.
 
-Use `detail` for the forehead, rear trigger and cable seat. Use `all` for the complete rotation and detail set. The separate `visibility` scan only saves images if a ray hits a board.
+Use `detail` for the forehead, rear trigger, left board clamp and cable seat. Check the recessed cross and its surrounding rim in `drive.png` from both `four-detail` and `trace-detail`. Use `all` for the complete rotation and detail set. The separate `visibility` scan only saves images if a ray hits a board.
 
 Run `../inspect/n64_inspect sealed` to check both ray surveys and the assembled views in one command. It omits the two open Pak views, where the exposed socket is intentional. Every populated view reports how many opaque pixels belong to the board or its mounted components. If there is a hit, inspect the first pixel and its approximate position in local millimetres reconstructed from raster depth. Missing targets, empty frames, failed writes, a ray hit or even one exposed board pixel fail the run. A clean result only covers those lines of sight. Inspect the PNGs against the reference views and try additional angles before accepting a change. Intentional external connector contacts, thermal paths and release clearances need separate checks.
 
