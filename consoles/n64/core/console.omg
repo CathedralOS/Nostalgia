@@ -763,15 +763,15 @@ public machine run_n64_until_frame(
             };
             let valid_burst: bool8 = (burst_done > 0u64) && (burst_done <= rem_budget);
             let watch_hit: bool8 = console.l1_cache.read_watch_hit;
-            let done_after: u64 = done + (match valid_burst { true -> burst_done, false -> 0u64 });
+            let done_after: u64 = match valid_burst { true -> done +| burst_done, false -> done };
             transition {
                 watch_hit -> finish_ok(done_after, out_executed),
                 valid_burst -> inner_step(console, rdram, rdram_hidden, rom, sram, done + burst_done, budget, was_rsp_halted, out_executed),
-                _ -> slow_bus_step(console, rdram, rdram_hidden, rom, sram, done, budget, was_rsp_halted, out_executed)
+                _ -> run_slow_and_continue(console, rdram, rdram_hidden, rom, sram, done, budget, was_rsp_halted, out_executed)
             }
         }
 
-        machine slow_bus_step(
+        machine run_slow_and_continue(
             console: @'mem mutable N64Console,
             rdram: @'mem mutable [u8],
             rdram_hidden: @'mem mutable [u8],
@@ -786,6 +786,28 @@ public machine run_n64_until_frame(
             terminates by budget - done
             reaches none
         {
+            mutable stop_now: bool8 = false;
+            mutable early_done: u64 = done;
+            let disp: |fault|::StepDisposition = slow_bus_once(console, rdram, rdram_hidden, rom, sram, done, was_rsp_halted, @mutable stop_now, @mutable early_done);
+            transition stop_now {
+                true -> finish_early(early_done, out_executed, disp),
+                false -> inner_step(console, rdram, rdram_hidden, rom, sram, done + 1u64, budget, was_rsp_halted, out_executed)
+            }
+        }
+
+        machine slow_bus_once(
+            console: @'mem mutable N64Console,
+            rdram: @'mem mutable [u8],
+            rdram_hidden: @'mem mutable [u8],
+            rom: @'mem [u8],
+            sram: @'mem mutable [u8],
+            done: u64,
+            was_rsp_halted: bool8,
+            out_stop: @mutable bool8,
+            out_early_done: @mutable u64
+        ) -> |fault|::StepDisposition
+            reaches none
+        {
             let disp: |fault|::StepDisposition = exec_on_bus(console, rdram, rdram_hidden, rom, sram);
             match console.rdp.fb_hist_watch_dirty {
                 true -> {
@@ -795,17 +817,14 @@ public machine run_n64_until_frame(
                 false -> {}
             };
             let watch_hit: bool8 = console.l1_cache.read_watch_hit;
-            let next_done: u64 = done + 1u64;
-            let early_done: u64 = match watch_hit { true -> done, false -> next_done };
+            $out_early_done = match watch_hit { true -> done, false -> done +| 1u64 };
             let stopped: bool8 = !(disp in |fault|::StepDisposition::Completed);
             let rsp_just_woke: bool8 = was_rsp_halted && !|rsp|::rsp_is_halted(@console.rsp);
             let rdp_flush: bool8 = console.rdp.pending_gpu_flush;
             let mi_irq: bool8 = |rcp_io|::mi_irq_pending(@console.io);
             |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_irq);
-            transition stopped || rsp_just_woke || rdp_flush || watch_hit {
-                true -> finish_early(early_done, out_executed, disp),
-                false -> inner_step(console, rdram, rdram_hidden, rom, sram, next_done, budget, was_rsp_halted, out_executed)
-            }
+            $out_stop = stopped || rsp_just_woke || rdp_flush || watch_hit;
+            disp
         }
 
         machine exec_on_bus(
@@ -1014,13 +1033,85 @@ public machine restore_n64_console(
     console.has_fatal_fault = snap.has_fatal_fault;
     |code_generation|::invalidate_all_code_pages::<2048u64>(@mutable console.code_pages);
     |vr4300_lifter|::clear_vr4300_block_cache::<4096u64>(@mutable console.vr4300_cache);
+    |vr4300_cache|::clear_vr4300_l1_cache(@mutable console.l1_cache, true);
     |rcp_io|::mark_rdram_all_dirty(@mutable console.io);
     console.tier2_table.active = false;
+}
+
+// Overlay every valid+dirty NEC VR4300 L1 D-cache line onto a snapshot RDRAM buffer
+// without disturbing live cache residency (100% hardware-faithful savestate & quick-save capture).
+public machine overlay_n64_l1_dcache_onto_rdram(
+    console: @N64Console,
+    dst_rdram: @mutable [u8]
+)
+    reaches none
+{
+    walk_lines(@console.l1_cache, dst_rdram, 0u64);
+
+    machine walk_lines(l1: @|vr4300_cache|::Vr4300L1Cache, dst: @mutable [u8], idx: u64)
+        requires idx <= 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        transition idx < 512u64 {
+            false -> {},
+            true -> check_line(l1, dst, idx)
+        }
+    }
+
+    machine check_line(l1: @|vr4300_cache|::Vr4300L1Cache, dst: @mutable [u8], idx: u64)
+        requires idx < 512u64
+        terminates by 512u64 - idx
+        reaches none
+    {
+        let tag: u32 = l1.d_tag[idx];
+        let is_dirty: bool8 = (tag & (|vr4300_cache|::DCACHE_VALID_BIT | |vr4300_cache|::DCACHE_DIRTY_BIT))
+            == (|vr4300_cache|::DCACHE_VALID_BIT | |vr4300_cache|::DCACHE_DIRTY_BIT);
+        match is_dirty {
+            true -> {
+                let pa: u64 = ((((tag & |vr4300_cache|::DCACHE_TAG_MASK) <<% 12u32) | (((idx as u32) & 0xFFu32) <<% 4u32)) as u64);
+                match (dst.length >= 16u64) && (pa <= (dst.length - 16u64)) {
+                    true -> write_line16(l1, dst, idx, pa),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        walk_lines(l1, dst, idx + 1u64);
+    }
+
+    machine write_line16(l1: @|vr4300_cache|::Vr4300L1Cache, dst: @mutable [u8], idx: u64, pa: u64)
+        requires idx < 512u64 && dst.length >= 16u64 && pa <= (dst.length - 16u64)
+        reaches none
+    {
+        let wb: u64 = idx * 4u64;
+        let w0: u32 = l1.d_words[wb];
+        let w1: u32 = l1.d_words[wb + 1u64];
+        let w2: u32 = l1.d_words[wb + 2u64];
+        let w3: u32 = l1.d_words[wb + 3u64];
+        dst[pa] = ((w0 >> 24u32) & 0xFFu32) as u8;
+        dst[pa + 1u64] = ((w0 >> 16u32) & 0xFFu32) as u8;
+        dst[pa + 2u64] = ((w0 >> 8u32) & 0xFFu32) as u8;
+        dst[pa + 3u64] = (w0 & 0xFFu32) as u8;
+        dst[pa + 4u64] = ((w1 >> 24u32) & 0xFFu32) as u8;
+        dst[pa + 5u64] = ((w1 >> 16u32) & 0xFFu32) as u8;
+        dst[pa + 6u64] = ((w1 >> 8u32) & 0xFFu32) as u8;
+        dst[pa + 7u64] = (w1 & 0xFFu32) as u8;
+        dst[pa + 8u64] = ((w2 >> 24u32) & 0xFFu32) as u8;
+        dst[pa + 9u64] = ((w2 >> 16u32) & 0xFFu32) as u8;
+        dst[pa + 10u64] = ((w2 >> 8u32) & 0xFFu32) as u8;
+        dst[pa + 11u64] = (w2 & 0xFFu32) as u8;
+        dst[pa + 12u64] = ((w3 >> 24u32) & 0xFFu32) as u8;
+        dst[pa + 13u64] = ((w3 >> 16u32) & 0xFFu32) as u8;
+        dst[pa + 14u64] = ((w3 >> 8u32) & 0xFFu32) as u8;
+        dst[pa + 15u64] = (w3 & 0xFFu32) as u8;
+    }
 }
 
 public machine console_invalidate_code_pages(console: @mutable N64Console) reaches none {
     |code_generation|::invalidate_all_code_pages::<2048u64>(@mutable console.code_pages);
     |vr4300_lifter|::clear_vr4300_block_cache::<4096u64>(@mutable console.vr4300_cache);
+    |vr4300_cache|::clear_vr4300_l1_cache(@mutable console.l1_cache, true);
     |rcp_io|::mark_rdram_all_dirty(@mutable console.io);
     console.tier2_table.active = false;
 }
@@ -1425,16 +1516,30 @@ public machine run_n64_until_frame_tier2<HostContext, const Dispatch: |tier2_hos
             let valid_burst: bool8 = (burst_done > 0u64) && (burst_done <= rem_budget);
             transition valid_burst {
                 true -> inner_step(host_ctx, console, rdram, rdram_hidden, rom, sram, done + burst_done, budget, was_rsp_halted, out_executed),
-                false -> slow_bus_step(host_ctx, console, rdram, rdram_hidden, rom, sram, done, budget, was_rsp_halted, out_executed)
+                false -> run_slow_and_continue(host_ctx, console, rdram, rdram_hidden, rom, sram, done, budget, was_rsp_halted, out_executed)
             }
         }
 
-        machine slow_bus_step(
+        machine run_slow_and_continue(
             host_ctx: @mutable HostContext, console: @'mem mutable N64Console, rdram: @'mem mutable [u8], rdram_hidden: @'mem mutable [u8],
             rom: @'mem [u8], sram: @'mem mutable [u8], done: u64, budget: u64, was_rsp_halted: bool8, out_executed: @mutable u64
         ) -> |fault|::StepDisposition
             requires done < budget
             terminates by budget - done
+            reaches none
+        {
+            mutable stop_now: bool8 = false;
+            let disp: |fault|::StepDisposition = slow_bus_once(console, rdram, rdram_hidden, rom, sram, was_rsp_halted, @mutable stop_now);
+            transition stop_now {
+                true -> finish_early(done + 1u64, out_executed, disp),
+                false -> inner_step(host_ctx, console, rdram, rdram_hidden, rom, sram, done + 1u64, budget, was_rsp_halted, out_executed)
+            }
+        }
+
+        machine slow_bus_once(
+            console: @'mem mutable N64Console, rdram: @'mem mutable [u8], rdram_hidden: @'mem mutable [u8],
+            rom: @'mem [u8], sram: @'mem mutable [u8], was_rsp_halted: bool8, out_stop: @mutable bool8
+        ) -> |fault|::StepDisposition
             reaches none
         {
             console.io.current_cycle = console.cpu.total_cycles;
@@ -1443,16 +1548,13 @@ public machine run_n64_until_frame_tier2<HostContext, const Dispatch: |tier2_hos
                 code_pages: @mutable console.code_pages, rdram: rdram, rdram_hidden: rdram_hidden, rom: rom, sram: sram
             };
             let disp: |fault|::StepDisposition = |vr4300|::step_vr4300::<|memory_map|::N64BusContext<'mem>, |memory_map|::N64PhysicalBus<'mem>>(@mutable console.cpu, @mutable bus_ctx, @mutable console.l1_cache);
-            let next_done: u64 = done + 1u64;
             let stopped: bool8 = !(disp in |fault|::StepDisposition::Completed);
             let rsp_just_woke: bool8 = was_rsp_halted && !|rsp|::rsp_is_halted(@console.rsp);
             let rdp_flush: bool8 = console.rdp.pending_gpu_flush;
             let mi_irq: bool8 = |rcp_io|::mi_irq_pending(@console.io);
             |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_irq);
-            transition stopped || rsp_just_woke || rdp_flush {
-                true -> finish_early(next_done, out_executed, disp),
-                false -> inner_step(host_ctx, console, rdram, rdram_hidden, rom, sram, next_done, budget, was_rsp_halted, out_executed)
-            }
+            $out_stop = stopped || rsp_just_woke || rdp_flush;
+            disp
         }
 
         machine finish_early(done: u64, out_executed: @mutable u64, disp: |fault|::StepDisposition) -> |fault|::StepDisposition reaches none {
@@ -1625,16 +1727,30 @@ public machine run_n64_until_frame_tier2_provider(
             let valid_burst: bool8 = (burst_done > 0u64) && (burst_done <= rem_budget);
             transition valid_burst {
                 true -> inner_step(console, rdram, rdram_hidden, rom, sram, done + burst_done, budget, was_rsp_halted, out_executed),
-                false -> slow_bus_step(console, rdram, rdram_hidden, rom, sram, done, budget, was_rsp_halted, out_executed)
+                false -> run_slow_and_continue(console, rdram, rdram_hidden, rom, sram, done, budget, was_rsp_halted, out_executed)
             }
         }
 
-        machine slow_bus_step(
+        machine run_slow_and_continue(
             console: @'mem mutable N64Console, rdram: @'mem mutable [u8], rdram_hidden: @'mem mutable [u8],
             rom: @'mem [u8], sram: @'mem mutable [u8], done: u64, budget: u64, was_rsp_halted: bool8, out_executed: @mutable u64
         ) -> |fault|::StepDisposition
             requires done < budget
             terminates by budget - done
+            reaches none
+        {
+            mutable stop_now: bool8 = false;
+            let disp: |fault|::StepDisposition = slow_bus_once(console, rdram, rdram_hidden, rom, sram, was_rsp_halted, @mutable stop_now);
+            transition stop_now {
+                true -> finish_early(done + 1u64, out_executed, disp),
+                false -> inner_step(console, rdram, rdram_hidden, rom, sram, done + 1u64, budget, was_rsp_halted, out_executed)
+            }
+        }
+
+        machine slow_bus_once(
+            console: @'mem mutable N64Console, rdram: @'mem mutable [u8], rdram_hidden: @'mem mutable [u8],
+            rom: @'mem [u8], sram: @'mem mutable [u8], was_rsp_halted: bool8, out_stop: @mutable bool8
+        ) -> |fault|::StepDisposition
             reaches none
         {
             console.io.current_cycle = console.cpu.total_cycles;
@@ -1643,16 +1759,13 @@ public machine run_n64_until_frame_tier2_provider(
                 code_pages: @mutable console.code_pages, rdram: rdram, rdram_hidden: rdram_hidden, rom: rom, sram: sram
             };
             let disp: |fault|::StepDisposition = |vr4300|::step_vr4300::<|memory_map|::N64BusContext<'mem>, |memory_map|::N64PhysicalBus<'mem>>(@mutable console.cpu, @mutable bus_ctx, @mutable console.l1_cache);
-            let next_done: u64 = done + 1u64;
             let stopped: bool8 = !(disp in |fault|::StepDisposition::Completed);
             let rsp_just_woke: bool8 = was_rsp_halted && !|rsp|::rsp_is_halted(@console.rsp);
             let rdp_flush: bool8 = console.rdp.pending_gpu_flush;
             let mi_irq: bool8 = |rcp_io|::mi_irq_pending(@console.io);
             |vr4300|::set_external_interrupt(@mutable console.cpu, |registers|::CAUSE_IP2, mi_irq);
-            transition stopped || rsp_just_woke || rdp_flush {
-                true -> finish_early(next_done, out_executed, disp),
-                false -> inner_step(console, rdram, rdram_hidden, rom, sram, next_done, budget, was_rsp_halted, out_executed)
-            }
+            $out_stop = stopped || rsp_just_woke || rdp_flush;
+            disp
         }
 
         machine finish_early(done: u64, out_executed: @mutable u64, disp: |fault|::StepDisposition) -> |fault|::StepDisposition reaches none {
@@ -1716,7 +1829,9 @@ public machine restore_n64_quick_save(
     c.has_fatal_fault = snap.has_fatal_fault;
     |vr4300_lifter|::clear_vr4300_block_cache::<4096u64>(@mutable c.vr4300_cache);
     |vr4300_cache|::clear_vr4300_l1_cache(@mutable c.l1_cache, true);
+    |code_generation|::invalidate_all_code_pages::<2048u64>(@mutable c.code_pages);
     |rcp_io|::mark_rdram_all_dirty(@mutable c.io);
+    c.tier2_table.active = false;
 }
 
 public machine n64_compute_hd_base_dims(
