@@ -34,7 +34,20 @@ The [case joint](../../../../../tools/n64_cad_compile/console/apron/joint.omg) u
 
 The [pedestal profile](../../../../../tools/n64_cad_compile/console/shoulder.omg) sweeps around each front corner. It forms a shelf near Y = 35.6 mm, a neck inset by 5.8 mm and an overhanging hood. The mold reference uses 3.4 mm and 4 mm radii to offset a 2.2 mm web without turning the inside faces through each other. Tighter 0.85 mm and 1.15 mm exterior radii leave extra material on the exposed lips. This is a re-entrant profile. A production mold would need a parting and side-action review.
 
-The compiler checks corresponding triangle orientation before any cut and measures the finished section on both lobes. It rejects the old continuous ramp. The 27-ring loft uses 30° corner samples and omits two straight wall stations. Against a 32-ring trial, Fabrica’s sampled STL comparison reported at most 0.13 mm upper-shell displacement and less than 0.01 mm on the lower shell. This compares two tessellations of the same design, without establishing the accuracy of the design against an original unit.
+The 27-ring loft uses 30° corner samples. The hood turns around a 23.6 mm plan radius and rolls into the deck with a 1.60 mm outside radius. The [outer wings](n64_console_surface.omg) use one sloping plane per side with a tangent blend into the saddle and controls. The cap crowns follow the same deck. The guide seats, switch links and PCB remain at their assembly datums.
+
+The [lower return](../../../../../tools/n64_cad_compile/console/shoulder.omg) steps out beneath the apron just above Y = 12. The Evan-Amos three-quarter view shows this line around both front feet. The return fades into the skirt before the side vents. An early all-around tuck blocked the centre screw land and hit the RF tray near X = 109.3, Y = 11.3, Z = −74.5. The revised draw retains room around the centre boss and the full rear skirt.
+
+Use the `cheek Z` lines in the `console` log to review the final solids. The compiler checks corresponding triangle orientation before cutting and tests finished profiles on both sides. The figures below are right-side measurements in mm using the same assembly frame for all three FCAD pairs. Take the outermost section intersection along the reported axis. The [archived upper](https://github.com/CathedralOS/Nostalgia/blob/ee3d767e/consoles/n64/hardware/enclosure/assets/n64_console_top_asset.omg) and [lower](https://github.com/CathedralOS/Nostalgia/blob/ee3d767e/consoles/n64/hardware/enclosure/assets/n64_console_bottom_asset.omg) are uncalibrated shape references. They fail the stock checks on the new manufactured section.
+
+| Measurement | Archive ee3d767e | Prior d8a17f59 | Revised |
+|---|---:|---:|---:|
+| Front Z at X = 110 and Y = 45.125 | 79.50 | 84.71 | 79.81 |
+| Side X at Y = 48.125 and Z = 65 | 117.85 | 116.89 | 118.05 |
+| Y fall at X = 95 from Z = −20 to +60 | 2.80 | 5.13 | 2.70 |
+| Minimum forward step under the apron | 2.07 | 0.35 | 1.70 |
+
+For the last row, measure the Z advance over 1.30 mm of height starting at Y = 10.70, 11.50 and 12.30. Keep the largest advance at each of X = 0, 48 and 110, then take the minimum across those stations. A uniform taper fails this check. The [mechanics tests](../../../../../tools/n64_mechanics/mechanics_tests.omg) also check the surface transition beside both caps. Rebuild both shells and both cap assets together. These checks distinguish profile regressions. They do not establish original molding tolerances or a global minimum wall thickness.
 
 ## Power and reset
 
