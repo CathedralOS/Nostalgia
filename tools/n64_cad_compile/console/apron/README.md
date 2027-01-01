@@ -6,6 +6,7 @@
 | Change ink paths, layer order or substrate size | [jewel.omg](../../../../consoles/n64/hardware/manufacturing/jewel.omg) owns the print and film outlines. |
 | Review stock or make separations | [transfer.omg](transfer.omg) finishes each connected stroke at 0.001 mm and tests all layers together for unresolved face pairs. |
 | Trace the indicator from D1 to the apron | [light_pipe.omg](light_pipe.omg) makes the clear elbow and diffuser. [optical_fit.omg](optical_fit.omg) tests both finished solids against the [board](../../../../consoles/n64/hardware/board/supply.md) and two shell halves. |
+| Change the case interlock | [joint.omg](joint.omg) sets the gap and edge break. See the [closure and sightline budgets](../../../../consoles/n64/hardware/enclosure/console/README.md#front-corner-shoulders). |
 | Locate the installed parts | [n64_console_details.omg](../../../../consoles/n64/hardware/enclosure/console/n64_console_details.omg) uses the compiled solids in their assembly coordinates. |
 
 Run [the compiler](../../README.md) in `console` mode for the shell and the print stock. The compiler checks the uncut stock and the finished rebate at its centre and 48 outline stations. The test uses the original shell coordinates along Z and requires more than 1.20 mm of sampled wall. An independent surface separation checks the proposed 0.150 mm bond allowance on the final meshes. The proposed plate stock is 1.10 mm, with 0.25 mm nominal clearance around the outside and a rolled outer edge.
