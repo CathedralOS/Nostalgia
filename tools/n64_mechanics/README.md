@@ -16,6 +16,8 @@ Run the independent [switch and indicator regression](supply_tests.omg) with the
 
 For [Game Pak hinge travel](cartridge_tests.omg) use `--group CartridgeTests::run`. The test follows the hinge axes and leaf tips through insertion and disassembly. Moving the rear door off its guide must fail the test. The [CAD compiler](../n64_cad_compile/console/cartridge_guide.omg) separately probes the through bores, rails and roof clearance on the finished solids.
 
+Run `--group GamePakContactTests::run` for the [CPU J1 connection](../../consoles/n64/hardware/enclosure/console/edge/README.md). The negative controls exchange a net, flip and shift a finger, move an SMT pad and allow the earlier loose guide. The [cartridge compiler](../n64_cad_compile/cartridge/terminals.omg) also inspects the formed solids, including the free contact.
+
 ## Inspect the assemblies
 
 Build the native [inspector](inspect.omg) from the same checkout and assets as
