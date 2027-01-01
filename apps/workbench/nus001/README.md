@@ -27,9 +27,9 @@ build/studio_bundler/nostalgia_studio_bundler nus001 build/nus001/wasm/nus001_wo
 
 ## Verification and performance
 
-The revised workbench uses the same FCAD files as the export CLI. The mechanical assets total 92,742 triangles. The full bench also includes internals, attached peripherals, controls and furniture.
+The revised workbench uses the same FCAD files as the export CLI. The wider controller posts bring the mechanical assets to 92,780 triangles. The [qualification compiler](../../../tools/n64_cad_compile/qualification/README.md) runs separately from the viewer. The full bench also includes internals, attached peripherals, controls and furniture.
 
-| Cold Node 24.22.3 run | Previously bundled at 7a0afa0b | Revised prototype |
+| Cold Node 24.22.3 run | Previously bundled at 7a0afa0b | Prototype at f61e05a0 |
 | --- | ---: | ---: |
 | WASM bytes | 3,101,951 | 3,981,592 |
 | Session memory requested in bytes | 135,219,752 | 141,237,672 |

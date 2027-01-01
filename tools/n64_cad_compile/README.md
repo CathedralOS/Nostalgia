@@ -8,6 +8,7 @@ Use the [runtime hardware map](../../consoles/n64/hardware/README.md) to assembl
 | Change the case, fasteners and board seats | [console_compile.omg](console_compile.omg), [assembly datums](../../consoles/n64/hardware/enclosure/console/README.md), [fastener stack](console/fastener_stack.omg) |
 | Change the power and reset mechanism | [actuators.omg](console/actuators.omg), [assembly instructions](../../consoles/n64/hardware/enclosure/console/README.md) |
 | Change the trident housing | [controller_compile.omg](controller_compile.omg), [shape, mating and gauges](controller/README.md) |
+| Qualify a controller build or submit physical readings | [Inspection procedure](qualification/README.md), [driver](qualification/run.omg) |
 | Probe a cross-section | [axial.omg](axial.omg), [mechanical regression tests](../n64_mechanics/README.md) |
 | Export installed assets and PCB gauges | [CLI](../../apps/workbench/nus001/export_cli.omg), [manifest](../../consoles/n64/hardware/manufacturing/parts.omg), [controller outline](../../consoles/n64/hardware/board/controller_reference.md) |
 
@@ -86,4 +87,4 @@ Expect 218 × 145 × 1.60 with 14 nonplated holes on the motherboard and 96 × 5
 
 ## Qualification still required
 
-Measure a single identified donor and its controls, connectors, full populated stack, cable and retention hardware. Register those measurements to the mounting faces and drill axes. Establish a worst-case tolerance stack with the supplier. Verify the printed prototype, actuator travel, cable clearance, torque and assembly sequence. Review wall sections, draft, undercuts, ribs, sink, shrinkage and tool access before considering molds. The current design is a mechanical prototype.
+Measure a single identified donor and its controls, connectors, full populated stack, cable and retention hardware. Register those measurements to the mounting faces and drill axes. Establish a worst-case tolerance stack with the supplier. Verify the printed prototype, actuator travel, cable clearance, torque and assembly sequence. Review wall sections, draft, undercuts, ribs, sink, shrinkage and tool access before considering molds. The current design is a mechanical prototype. See [qualification](qualification/README.md) for automatic checks, open issues and the physical trial protocol.
