@@ -48,4 +48,6 @@ The reference two-layer stack uses 1.11 FR-4, two 0.035 copper layers and two 0.
 
 The trial guide at nominal dimensions allows ±0.120 lateral movement. A centred 0.70-wide strip would retain 0.280 of copper per side at the limit. Placing crowns directly on the measured P6 tail axes would leave only 0.080 at position 20. These are two sensitivity cases, with no tolerance or wear deducted. Do not infer an OEM contact section from drill locations. Measure crown position, play, depth, plating, board registration and etched width. Require positive remaining margin over the full insertion stroke, and measure insertion force separately.
 
+See [the opposed-bank study](../socket/README.md) for a straight-through tail proposal and the calculated consequences of reusing the old rail gap.
+
 Before fitting, confirm all 50 pairs with a continuity meter. Measure isolation between every distinct channel, including front to rear. Then use a loose, isolated socket and record continuity to its tails, inner contacts and shield. A motherboard may tie several channels together. Resolve the KEY1/KEY2 conflict and measure the host separately with power removed. These tests cannot establish timing, logic, contact life, electrical ratings or readiness for a power test.

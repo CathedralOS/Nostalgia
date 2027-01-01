@@ -6,6 +6,8 @@
 
 Build [`n64_inspect`](../README.md), then run `n64_inspect mating`. Exit zero means the survey ran on a valid trial assembly. Any reported conflict remains a blocker. `copper` independently checks the authored eight circuits. `GamePakContactTests` checks the frame, drill coordinates, angled slot and blade projection. The survey makes no artwork changes.
 
+Run [`n64_inspect pressure`](socket/README.md) for a separate opposed-bank mechanical study. It checks the actual [gauge](gauge/README.md) against all 50 proposed metal sections and measured P6 drill stations, including skew and preload limits.
+
 ## Check the four donor exports
 
 Run [`n64_inspect pins`](sources.omg) on locally exported data. [The pin table](pinout.omg) relates schematic signals to each board’s actual net names. The command checks each source independently, including documented disagreements. It fails on a missing, repeated, swapped or misregistered station. A successful run establishes nominal source assignments only.
