@@ -9,7 +9,7 @@ Use the **unpowered fit gauge** to test clearance before ordering a populated PC
 | Check the physical outline and holes | [KiCad gauge](reference/controller_fit_gauge.kicad_pcb) · [STEP](reference/controller_fit_gauge.step) | 140 × 60 × 1.6 mm, 26 line segments, 8 arcs and 10 nonplated holes. No copper or components. |
 | Inspect the 3D assembly | [Board profile](controller_profile.omg) · [Controls](controller_buttons.omg) · [Screw positions](../enclosure/controller/fasteners.omg) · [Pak](../enclosure/controller/pak_datums.omg) | The display uses the measured outline, drill centres and footprint origins. Component bodies, membrane stroke, shell pose and seating heights still need measurement on hardware. |
 | Follow the button signals | [Routed controller](nus_ctrl_pcb.omg) | 57 connected nets. The workbench still highlights selected input and power nets. |
-| Place the 57-net board | [Placement](layout/population.omg) · [Placement tests](../../../../tools/n64_mechanics/population_tests.omg) | 43 footprint sites and 189 terminals. The initial board has 132 missing connections. |
+| Place the 57-net board | [Placement](layout/controller/population.omg) · [Placement tests](../../../../tools/n64_mechanics/population_tests.omg) | 43 footprint sites and 189 terminals. The initial board has 132 missing connections. |
 | Inspect electrical design | [RWeick CFS8120-200010-00](https://github.com/RWeick/N64-Controller-CFS8120-200010-00/tree/cb21baaaad183410c0439e65bd702f83788aa32f) | Upstream KiCad project, 51 footprints, 64-pad CNT-NUS, 32 Pak contacts and two shield tabs. Use this revision only. |
 
 ## Provenance and coordinate system
@@ -28,7 +28,7 @@ The routed board uses positive Y toward the rear of the controller. The old appr
 
 ### Proposed switch stack
 
-Use [the eleven donor centres](controller_buttons.omg), [prototype routing](nus_ctrl_pcb.omg) and [stroke check](layout/key_contacts.omg) together. The centres come from the CFS8120 board. The two-electrode pattern and the bonded silicone parts are new proposals. Neither the KiCad donor artwork nor a stock membrane can validate them.
+Use [the eleven donor centres](controller_buttons.omg), [prototype routing](nus_ctrl_pcb.omg) and [stroke check](layout/controller/key_contacts.omg) together. The centres come from the CFS8120 board. The two-electrode pattern and the bonded silicone parts are new proposals. Neither the KiCad donor artwork nor a stock membrane can validate them.
 
 | Item | Nominal geometry | What to verify |
 | --- | --- | --- |
@@ -49,13 +49,13 @@ The [J1 mating study](../enclosure/controller/socket/README.md) uses the same re
 
 [The socket layout](layout/pak_socket.omg) assigns all 32 contact numbers from the pinned CFS8120 design. Each has one Ø1 mm plated drill and a Ø1.75 mm annular land. The four staggered rows preserve the donor's departure from nominal pitch to the nearest micrometre. J1.1 and J1.17 share GND, J1.15 and J1.31 share VCC (named VDD33 here), and J1.9 routes A2 to U1.41. The workbench still highlights A2 for aggregate Pak activity. The first trial routed the return across the right shoulder switch. At Y = 46.400 mm the revised 450 µm trace leaves 250 µm nominal clearance from the switch trace and leading row.
 
-The former workbench used only 20 U1 lands. Its DRC passed while 27 Pak signals had no peer and 38 expected U1 pins were absent. [The donor check](layout/pak_socket.omg) now requires all 32 contact numbers and their assigned U1 endpoints. This includes the two D5 pads and the multiple supply and ground pads. [The package](layout/cnt_nus.omg) registers all 64 formed leads to their actual lands. The lead bends, package body height and solder process are provisional.
+The former workbench used only 20 U1 lands. Its DRC passed while 27 Pak signals had no peer and 38 expected U1 pins were absent. [The donor check](layout/pak_socket.omg) now requires all 32 contact numbers and their assigned U1 endpoints. This includes the two D5 pads and the multiple supply and ground pads. [The package](layout/controller/cnt_nus.omg) registers all 64 formed leads to their actual lands. The lead bends, package body height and solder process are provisional.
 
 J1.33 and J1.34 are shield slots. Both 2.50 × 4.00 mm lands have ground returns on the lower face. Independent KiCad drill and Gerber exports from the pinned donor locate the slot centres at X = 55.394 and 84.744 mm, Y = 51.050 mm. The Ø1.35 mm tool strokes run 0.85 and 1.40 mm along Y. The 0.30 mm offsets move the **copper** outwards to X = 55.094 and 85.044 mm. The prototype ZIP contains 70 operations in `pth-drill.drl`, including two G85 strokes, and 10 holes in `npth-drill.drl`. Plotting the emitted board separately in KiCad 9 confirmed both tool tables, all positions and both lands. All 34 J1 plated operations agree with donor CAM after translation and rounding to the nearest micrometre. A reversed slot stroke has the same endpoints. The mechanical gauge excludes the plated holes and slots by design. **Do not order the powered controller board from these outputs.**
 
 ## Populate the offline routing input
 
-Call [population.populate](layout/population.omg) with an exclusive mutable
+Call [population.populate](layout/controller/population.omg) with an exclusive mutable
 Fabrica `Board`. The call resets the board and installs the same perimeter,
 ten nonplated holes, eleven split membrane switches and 34 J1 terminals
 as the live circuit. It sets 200 µm minimum trace width and clearance on
@@ -77,7 +77,7 @@ corners and changes mask, stencil and solder wetting requirements.
 
 | Element | Source facts and model assumptions |
 | --- | --- |
-| [U1](layout/cnt_nus.omg) | The 64 land centers retain the 3 µm shift at pins 17–19. Pins 50 and 51 both use D5. Pins 22 and 23 share the internal data net. Pin 60 has C3 to ground. |
+| [U1](layout/controller/cnt_nus.omg) | The 64 land centers retain the 3 µm shift at pins 17–19. Pins 50 and 51 both use D5. Pins 22 and 23 share the internal data net. Pin 60 has C3 to ground. |
 | J1 | The socket body extends from Y = 22.4 to 11.5 mm under the board. Its 50 × 10 mm courtyard is on the bottom. Using the source top courtyard in this placement overlaps C13. Preserve tool and land coordinates in either case. |
 | J2 | Contacts 1, 2 and 4 have Ø1 mm drills. Contact 3 is a surface ground termination. F1, F2 and F3 separate cable and local ground, supply and data respectively. Verify part identities and orientation. |
 | J3, J4, J5 | L, R and Z have signal at pin 1, ground at pin 2. J5 rotates −90°. These terminals locate wires. The switch axes have separate mounting datums. |

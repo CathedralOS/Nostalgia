@@ -21,7 +21,7 @@ The proposed laminate with adhesive totals 0.20 mm. It sits on the Y = 1.60 mm f
 
 ## Render packet reuse
 
-The [board laminate](../../../consoles/n64/hardware/board/layout/laminate.omg) maps both outer layers of the motherboard and controller from their CAM objects. U1 and switch pads retain their separate geometric thickness. Tented routing vias use the covered copper finish. Colours are nominal. The 1024 × 1152 atlas costs 4.5 MiB per resident RGBA8 copy, an increase of 4 MiB. The workbench prepares it with the assembly and leaves live signal highlighting in the 2D views.
+The [board laminate](../../../consoles/n64/hardware/board/layout/controller/laminate.omg) maps both outer layers of the motherboard and controller from their CAM objects. U1 and switch pads retain their separate geometric thickness. Tented routing vias use the covered copper finish. Colours are nominal. The 1024 × 1152 atlas costs 4.5 MiB per resident RGBA8 copy, an increase of 4 MiB. The workbench prepares it with the assembly and leaves live signal highlighting in the 2D views.
 
 The [scene builder](../../../consoles/n64/hardware/enclosure/n64_mesh.omg) finishes vertex edits in two stages. It compacts the console and bench before placing the controller. After attaching the plugs it compacts only appended vertices, then adds the long cord. Preserve the full vertex record and finish any offset-based edits to each stage before compacting it. The [WebAssembly host](wasm/wasm_main.omg) exposes `mesh_valid` to check for overflow after boot. The [RDP and VI frame descriptor](wasm/rdp_frame.omg) is independent of the assembly mesh.
 
