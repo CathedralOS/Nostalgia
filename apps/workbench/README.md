@@ -14,7 +14,7 @@ an entry point.
 For the GameCube runtime shared with the Wii, follow
 [gc_emu.omg](dol001/gc_emu.omg) into [its subsystem guide](dol001/README.md#room-layout).
 
-All single-file offline HTML studio pages are bundled via the shared bundler at [apps/workbench/common/studio_bundler/build.omg](common/studio_bundler/build.omg) (`nostalgia_studio_bundler <console_id> <input.wasm> <output.html>`).
+Use the [release procedure](common/studio_bundler/README.md) to rebuild the offline pages and check the embedded Wasm and shaders.
 
 All physical 3D enclosure meshes, PCBs, and `.fab` circuits live under `consoles/<console>/hardware/` (`board/`, `circuits/`, `enclosure/`), never inside `apps/workbench/`.
 
