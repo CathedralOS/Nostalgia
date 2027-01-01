@@ -58,6 +58,22 @@ orthographic view with uncertain perspective. Pixel residuals cannot certify
 dimensional accuracy or mechanical fit. Keep measured sections, interference
 tests and physical measurements alongside the screenshots.
 
+## Inspect and export a switch coupon
+
+Run `../inspect/n64_inspect switches` from an empty review directory. This explicit command writes thirteen section images and the two bonded parts for a trial. The ordinary `all` image set excludes coupon export. Review the [proposed switch stack](../../consoles/n64/hardware/board/controller_reference.md#proposed-switch-stack) before fabricating anything.
+
+| Output | What to inspect |
+| --- | --- |
+| `sw-rocker-ud.png`, `sw-rocker-lr.png` | Entire rocker and both corresponding recess lips at 0.032 mm pixel spacing. Up is to the right in the first cut. The second looks toward the cord with the A button side to the right. |
+| `sw-1.png` through `sw-4.png` | D-pad resting on each head, two exposed electrodes and open gap beneath the conductive insert |
+| `sw-5.png` through `sw-11.png` | Start, B, C-left, C-up, A, C-down and C-right in electrical order |
+| `switch-web.step`, `switch-web.stl` | Hollow silicone web, matching 16-sided head and skirt |
+| `switch-insert.step`, `switch-insert.stl` | Conductive disk in the same board frame as the web |
+
+Individual switch sections look along −X with the cord to the right. Each plane is 0.001 mm off the switch axis to avoid coincident vertices. Pixel spacing is 0.018 mm. The centre ray includes any lettering or recess. Compare it to a second height sample 0.35 mm beyond the nominal bore toward the cord, or beyond the end of each D-pad arm. Local slope and the choice of rim station affect the reported difference. [The inspector](key_coupon.omg) separately checks the decoded undersides with eleven upward rays. After assembling the board it checks both copper boundaries 0.010 mm to either side, the resting gap and bond height. A missing surface, 0.001 mm or greater position error, open row, reversed interval or overlap fails the command. The position threshold compares numerical geometry only.
+
+For both materials use the same origin at the centre of the laminate's upper face under the key, +Z toward the presser, +Y toward the cord. Use millimetres for the binary STL. Both STEP exports are faceted. Joining the web and disk at Z = 0.790 mm leaves the disk 0.455 mm above 0.035 mm copper. Keep the two imported parts in registration. Their surfaces match the resting workbench mesh. These coupons omit the carrier, counterface plating process, adhesive and tooling allowance. Measure the force, assembled height, resistance and return under the intended service conditions. An exported coupon does not qualify the controller for production.
+
 ## Inspect J1 and the Pak
 
 Run `../inspect/n64_inspect socket` from the review directory. The [mating study](../../consoles/n64/hardware/enclosure/controller/socket/README.md) explains the force estimate, guide offsets and manufacturing limits. The command verifies the 44 openings in the assembled substrate and reports contact registration over a 6 mm withdrawal. It is also included in `all`.
