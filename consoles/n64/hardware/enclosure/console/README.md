@@ -23,6 +23,12 @@ The board origin is its front-left corner. Convert micrometres to console millim
 * The rear power-side tower moved from (−54.5, −72.8) to (−88.5, −75) in X,Z to clear the power header and removable brick. The front middle tower moved from (12, 75.7) to (12, 82.3) to clear the PCB edge and expansion recess. The minimum nominal gap between a tower and the PCB perimeter is 1.7 mm. These axes are specific to this design.
 * The preview represents a screw by its head, plain shank and thread root. Validate the tap, screw material, print shrinkage, counterbore access, post strength and tightening torque with the intended fabricator before use.
 
+## Front corner shoulders
+
+The [pedestal profile](../../../../../tools/n64_cad_compile/console/shoulder.omg) sweeps around each front corner. It forms a shelf near Y = 35.6 mm, a neck inset by 5.8 mm and an overhanging hood. The mold reference uses 3.4 mm and 4 mm radii to offset a 2.2 mm web without turning the inside faces through each other. Tighter 0.85 mm and 1.15 mm exterior radii leave extra material on the exposed lips. This is a re-entrant profile. A production mold would need a parting and side-action review.
+
+The compiler checks corresponding triangle orientation before any cut and measures the finished section on both lobes. It rejects the old continuous ramp. The 27-ring loft uses 30° corner samples and omits two straight wall stations. Against a 32-ring trial, Fabrica’s sampled STL comparison reported at most 0.13 mm upper-shell displacement and less than 0.01 mm on the lower shell. This compares two tessellations of the same design, without establishing the accuracy of the design against an original unit.
+
 ## Power and reset
 
 The [guide pockets](../../../../../tools/n64_cad_compile/console/guides.omg) merge into the sampled underside of the roof before the compiler cuts stepped openings. Their base is at Y = 48.00 mm and the floor rises from 50.15 to 50.20 mm. The 16.10 × 28.10 mm recess accepts a 15.20 mm wide cap. Only the neck passes through a 4.90 mm wide guide. The power cap travels ±3.50 mm at 4° yaw. Reset plunges 0.40 mm. These are proposed travel and clearance values.
