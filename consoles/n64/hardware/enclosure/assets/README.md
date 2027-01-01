@@ -10,6 +10,8 @@ Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_ca
 | Console switch caps | [Power](n64_power_asset.omg) | [Reset](n64_reset_asset.omg) |
 | Separate links under the deck | [SW1 power](n64_power_link_asset.omg) | [SW2 reset](n64_reset_link_asset.omg) |
 
+The [EXT cover](base/n64_ext_cover_asset.omg) and [service recess](../../../../../tools/n64_cad_compile/console/ext_bay.omg) share the dimensions in the [console assembly](../console/README.md). The cover uses two replaceable adhesive strips.
+
 The [Game Pak guide](cartridge/n64_guide_asset.omg) seats on J1 and carries two [hinged dust doors](../peripherals/nus01_door.omg). Their shared [leaf](cartridge/n64_dust_leaf_asset.omg) is exported once. The runtime uses the common solid builder for both instances.
 
 The [axial controls](buttons/) store local visibility separately from the triangle data. See [key datums](../controller/button_stack.omg) and [tooling](../../../../../tools/n64_cad_compile/controller/controls/README.md).
