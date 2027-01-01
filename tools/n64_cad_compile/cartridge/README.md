@@ -1,6 +1,6 @@
 # NUS-01 Game Pak
 
-Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 mm board](../../../consoles/n64/hardware/board/layout/cartridge.omg). All dimensions use millimetres. Keep the edge connector at Y = 21.30 and the split plane at Z = −35.50 in the console assembly. Positive Z faces the label.
+Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 mm board](../../../consoles/n64/hardware/board/layout/cartridge.omg). All dimensions use millimetres. Keep the edge connector at Y = 30.50 and the split plane at Z = −35.50 in the console assembly. Positive Z faces the label.
 
 | Task | Start here |
 |---|---|
@@ -20,6 +20,16 @@ The `cartridge` target also checks the two boards, lateral registration througho
 The [installed-cartridge photo by Céréales Killer](https://commons.wikimedia.org/wiki/File:Nintendo_64_with_Mario_Kart_64_cartridge_20040725.jpg) shows the crown, paired flutes, rounded ends and exposed height. The [SummerCart64 enclosure](https://github.com/Polprzewodnikowy/SummerCart64/tree/a1e7996d2cbece686820a5c785029c68514f17b0/hw/shell) is an independent hardware design. Cross-sections of its published front shell show an overall width of 116, height of 75.99, half-depth of 9.00, label bed inset of 0.20, grooves near X = ±34, a crest drop of 5.66 at X = 42 and an approximately 0.80 radius edge return. These are comparisons with that revision. No source mesh or artwork is embedded. Factory dimensions remain unverified.
 
 Our 114 × 76 × 17.20 body leaves 0.35 lateral and 0.50 front and rear clearance in the lower guide, before tolerances. The 159 radius crown blends into the two faces with a 0.80 radius return. Each half has a 0.18 edge break on the crown. The front bed is 57.40 wide with rounded shoulders. The rear bed is 62 × 31. Both are 0.30 deep and left empty. The five-degree draw and three-chord 0.24 floor radius are proposed tooling choices. Six finished sections per half check the transition to the flat bed. The 0.015 allowance is a geometry regression tolerance. Confirm the draw and the transfer fit on physical coupons. Nominal wall thickness is 2.00 away from pockets, grooves, edge breaks and fasteners.
+
+### Register the mouth to the board
+
+Use the published [back shell](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/hw/shell/sc64_shell_back.stl) and [matching board](https://github.com/Polprzewodnikowy/SummerCart64/blob/a1e7996d2cbece686820a5c785029c68514f17b0/hw/pcb/sc64v2.kicad_pcb#L10063-L10241). In a mouth-to-crown section of that shell, the lower rim lies at −12.00 and the Ø2.50 bores at X = ±47.50 are centered at −3.25. On the donor board these mounting axes lie at drawing Y = 128.25 and the finger edge at 125 + 10.50. The 8.75 shell distance minus the 7.25 board distance gives **1.50 of recession**. This registers the pair using physical holes. It provides no OEM tolerance.
+
+The earlier board protruded 7.70 below our shell. The recessed edge now seats at 30.50, the lip at 29.00 and crest at 105.00. The trial board's own Ø3.00 drills remain at X = ±42. Set them at board Y = 40.80 so the installed bosses, spacers and RF holes coincide at world Y = 71.30. The [raised J1](../../../consoles/n64/hardware/enclosure/console/edge/README.md#routed-mating-edge) supports the tongue inside the shell.
+
+### Check the exposed height
+
+Compare [Evan-Amos’s installed cartridge](../console/controls/README.md) with [`n64_inspect four-loaded`](../../n64_mechanics/README.md). The seven landmarks use the two cartridge ends at deck level but exclude its crest. The 1600 × 859 fit has 9.37 px RMS error. Across 25 columns from X = 1070 through 1310 at 10 px intervals, the median top edge is about 20 px higher in the model. Its lower silhouette is about 12 px higher. The apparent height is therefore about 8 px greater. The comparison uses the first and last samples in rows 0–284 with alpha above 180 and red in 91–224. Grooves and bright reflections can corrupt individual columns. This is an unresolved visual difference. Use measured seating heights before changing the physical stack.
 
 ## Seated and split views
 
