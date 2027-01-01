@@ -13,6 +13,7 @@ This is a dimensional prototype based on the original project’s Wesk section m
 | Board | [nus_fabrica_pcb.omg](../../board/nus_fabrica_pcb.omg) | Footprints, holes, reliefs, routing and Game Pak contacts |
 | Integration | [motherboard.omg](motherboard.omg), [port_fit.omg](port_fit.omg), [n64_mesh.omg](../n64_mesh.omg) | Substrate, connector envelopes, package and shield positions |
 | Game Pak | [cartridge.omg](../../board/layout/cartridge.omg), [nus01_board.omg](../peripherals/nus01_board.omg), [nus01_shield.omg](../peripherals/nus01_shield.omg), [n64_cartridge_mesh.omg](../peripherals/n64_cartridge_mesh.omg) | Board, guide, RF sheets and open-bottom housing |
+| Game Pak guide and dust doors | [cartridge_guide.omg](../../../../../tools/n64_cad_compile/console/cartridge_guide.omg), [nus01_door.omg](../peripherals/nus01_door.omg) | Stepped nest on J1, through pins and hinged leaves |
 
 The board origin is its front-left corner. Convert micrometres to console millimetres with X = (board X − 109000) / 1000 and Z = (72500 − board Y) / 1000. Y points up. The 218 × 145 × 1.6 mm board rests at Y = 15.2. Scene vertices use centimetres. The compiler emits millimetre solids and the viewer scales them once.
 
@@ -60,7 +61,11 @@ The routed nine-footprint variant models nonvolatile storage without a coin cell
 
 J1 and EDGE1 share eight representative axes, spaced 4 mm apart from X = −28 to 0. These sample positions do not specify the full 50-way connector pitch. The preview shows exposed terminal lands in the seated position, including a 35 µm finger thickness. The hardware audit compares the transformed pad positions independently of the electrical pin map and rejects a 1 mm lateral error. Both 0.4 mm RF shields have 3.4 mm square punched openings centered on the two 3 mm board drills. Retention hardware and internal terminal compliance still need design work.
 
-The dust leaves turn about the [hinges](nus001_datums.omg) at Y = 52.30 mm, 9.35 mm either side of the slot center. The [kinematics](../n64_mesh.omg) keep them folded until the rising board clears the opening. A mesh intersection check sampled 138 insertion positions at coordinates rounded to 0.01 mm. The only board contacts were the intended J1 terminals. This covers the modeled guide and door path. The hinge bearings, return springs, solder joints and insertion force still need verification.
+The proposed [stepped guide](../../../../../tools/n64_cad_compile/console/cartridge_guide.omg) seats on the J1 body at Y = 27.80 mm. A 97.00 × 2.10 mm through opening passes the 96 mm board edge. The guide floor ends at Y = 28.75 mm, leaving 0.25 mm under the seated shell. The 114.70 × 18.20 mm lower nest opens up to 115.60 × 20.70 mm at Y = 41.55 mm, where the doors fold down.
+
+Make two [identical leaves](../peripherals/nus01_door.omg) and turn one through 180° about Y. Each runs on a 119.20 mm length of 0.70 mm diameter steel wire in 0.90 mm nominal bores. The [hinges](nus001_datums.omg) sit at Y = 51.70 mm, 9.45 mm either side of the slot center. The 1.36 mm diameter hubs leave 0.17 mm nominal clearance to the cartridge on each side, before pin play and tolerances. The compiler checks the bores, guide steps and the roof at 34 stations. The [kinematics](../n64_mesh.omg) use the board travel relative to the guide, including the exploded view.
+
+These are proposed fit dimensions. A 0.23 mm nominal radial hub wall and a long 0.90 mm bore call for process trials, particularly for extrusion, reaming and straightness. Resolve retention of the guide and pins, spring return, adhesive compatibility, solder joints and insertion force before physical release.
 
 ## Regeneration
 
@@ -71,4 +76,4 @@ omega build --offline --build-dir build/cad tools/n64_cad_compile/build.omg
 build/cad/n64_cad_compile console
 ```
 
-The output under `build/` includes `n64_cad_top.stl`, `n64_cad_bot.stl` and two `n64_console_*_asset.omg` files. The same run produces `n64_power`, `n64_reset`, `n64_power_link` and `n64_reset_link` as STL, faceted STEP and FCAD modules. Inspect the export and diagnostic log before promoting those assets into [assets/](../assets/). The compiler checks intermediate solid integrity and volume changes, then samples the centerlines and eight radial sectors per fastening site. These checks do not establish electrical completeness, structural strength or production fit.
+The output under `build/` includes `n64_cad_top.stl`, `n64_cad_bot.stl` and two `n64_console_*_asset.omg` files. The same run produces `n64_power`, `n64_reset`, `n64_power_link` and `n64_reset_link` as STL, faceted STEP and FCAD modules. It also produces `n64_guide` in all three formats, plus `n64_dust_leaf` as STL and faceted STEP. Inspect the export and diagnostic log before promoting those assets into [assets/](../assets/). The compiler checks intermediate solid integrity and volume changes, then samples the centerlines and eight radial sectors per fastening site. These checks do not establish electrical completeness, structural strength or production fit.

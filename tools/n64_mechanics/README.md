@@ -14,6 +14,8 @@ The hardware audit in `consoles/n64/hardware/tests_audit.omg` covers DRC, connec
 
 Run the independent [switch and indicator regression](supply_tests.omg) with the same command and `--group SupplyTests::run`. See the [source and limits](../../consoles/n64/hardware/board/supply.md) for the reference designators and state table.
 
+For [Game Pak hinge travel](cartridge_tests.omg) use `--group CartridgeTests::run`. The test follows the hinge axes and leaf tips through insertion and disassembly. Moving the rear door off its guide must fail the test. The [CAD compiler](../n64_cad_compile/console/cartridge_guide.omg) separately probes the through bores, rails and roof clearance on the finished solids.
+
 ## Inspect the assemblies
 
 Build the native [inspector](inspect.omg) from the same checkout and assets as
@@ -28,7 +30,7 @@ mkdir -p build/review
 
 Use `reference` for the two matched controller views, `stick` and `face`
 for close views, `shell` for seven controller angles including the underside
-and rear shoulder, `ports` for the power switch, controller sockets and cartridge slot, and `console` for six chassis views. The isolated assemblies
+and rear shoulder, `ports` for the power switch, controller sockets and cartridge slot, and `console` for six chassis views. Both console modes include the motherboard and closed cartridge doors. Use `bare` to repeat the three port views with the case empty. The isolated assemblies
 omit the desk and connecting cable. The image names gray and blue identify
 the reference camera. The material stays the same in both.
 

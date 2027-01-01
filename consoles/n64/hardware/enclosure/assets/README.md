@@ -1,6 +1,6 @@
 # Compiled mechanical parts
 
-Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_cad_compile/README.md) to regenerate these FCAD v2 assets. Edit the authoring inputs in the [console](../console/README.md) and [controller](../controller/README.md) guides. Each Omega module embeds a compact binary mesh as Base64, with floating-point millimetre coordinates and encoded shading normals.
+Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_cad_compile/README.md) to regenerate these FCAD assets. Edit the authoring inputs in the [console](../console/README.md) and [controller](../controller/README.md) guides. Each Omega module embeds a compact binary mesh as Base64, with floating-point millimetre coordinates and encoded shading normals.
 
 | Part | Lower or power | Upper or reset |
 | --- | --- | --- |
@@ -9,6 +9,10 @@ Use the [CAD compiler and pinned build instructions](../../../../../tools/n64_ca
 | NUS-005 shoulders | [Left](shoulders/n64_ctrl_left_shoulder_asset.omg) | [Right](shoulders/n64_ctrl_right_shoulder_asset.omg) |
 | Console switch caps | [Power](n64_power_asset.omg) | [Reset](n64_reset_asset.omg) |
 | Separate links under the deck | [SW1 power](n64_power_link_asset.omg) | [SW2 reset](n64_reset_link_asset.omg) |
+
+The [Game Pak guide](cartridge/n64_guide_asset.omg) seats on J1 and carries two [hinged dust doors](../peripherals/nus01_door.omg). Their shared [leaf](cartridge/n64_dust_leaf_asset.omg) is exported once. The runtime uses the common solid builder for both instances.
+
+The [axial controls](buttons/) store local visibility separately from the triangle data. See [key datums](../controller/button_stack.omg) and [tooling](../../../../../tools/n64_cad_compile/controller/controls/README.md).
 
 The [directional rocker](n64_ctrl_dpad_asset.omg) is a separate moving part. Its [compiler](../../../../../tools/n64_cad_compile/controller/dpad.omg) cuts all four arrows and the central thumb well into the solid.
 
