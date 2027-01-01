@@ -1,0 +1,534 @@
+// Restore the same snapshot for each tier. Compare architectural digests
+// before the fleet run and use the frame search to diagnose divergence.
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/concurrency/wait_wake.omg as wait;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/console/console.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/worker_pool/worker_pool_state.omg as pool_state;
+use {silicon_core}/fault.omg;
+use {nostalgia_console_ps1}/console.omg as ps1;
+use suites/single_core.omg as sc;
+use {nostalgia_host_tier2}/loader.omg as t2_loader;
+use suites/tier2_gamecube.omg as t2_gc;
+use suites/tier2_ps1_provider.omg as t2_prov;
+use suites/tier2_ps1/pack.omg;
+use suites/tier2_ps1/fleet.omg;
+use suites/tier2_ps1/native.omg;
+
+const PS1_T2_PARITY_CYCLES: u64 = 564_661u64; // 1 full NTSC frame for exact 3-tier parity
+const PS1_T2_BENCH_CYCLES: u64 = 564_661u64 * 12u64; // 12 full NTSC frames (~6.78M cycles)
+
+data Ps1Tier2Digest [copy] {
+    elapsed_us: u64;
+    cycles_executed: u64;
+    final_pc: u32;
+    gpr_hash: u64;
+    universe_hash: u64;
+    tier2_dispatches: u64;
+    tier2_cycles: u64;
+    tier2_bails: u64;
+    tier1_ops: u64;
+    tier0_ops: u64;
+}
+
+machine hash_ps1_gprs(
+    gprs: @[u32; 32]
+) -> u64
+    reaches none
+{
+    step(gprs, 0u64, 0xCBF2_9CE4_8422_2325u64)
+
+    machine step(
+        registers: @[u32; 32],
+        index: u64,
+        acc: u64
+    ) -> u64
+        requires index <= 32u64
+        terminates by 32u64 - index
+        reaches none
+    {
+        transition index < 32u64 {
+            false -> acc,
+            true -> hash_register(registers, index, acc)
+        }
+    }
+
+    machine hash_register(
+        registers: @[u32; 32],
+        index: u64,
+        acc: u64
+    ) -> u64
+        requires index < 32u64
+        terminates by 32u64 - index
+        reaches none
+    {
+        step(registers, index + 1u64, |sc|::fnv_mix_u64(acc, registers[index] as u64))
+    }
+}
+
+// Run a single PS1 console from `(snap_regs, snap_ram)` for `cycles` in mode: 0 = Tier 0, 1 = Tier 1, 2 = Live Tier 2.
+machine run_ps1_single_tier(
+    snap_regs: @|ps1|::QuickSaveRegs,
+    snap_ram: @|ps1|::QuickSaveRam,
+    bios: @[u8],
+    disc: @[u8],
+    ram: @mutable |ps1|::Ps1RamBuffers,
+    chd: @mutable |ps1|::Ps1ChdBuffers,
+    manifest: @|pack|::Ps1Tier2Manifest,
+    dll_handle: u64,
+    cycles: u64,
+    tier_mode: u32
+) -> Ps1Tier2Digest
+    reaches |clock|::TimeHost
+{
+    let backing: |ps1|::Ps1MemoryBacking = |ps1|::bind_ram_buffers_with_chd(bios, disc, ram, chd);
+    mutable console: |ps1|::Ps1Console = |ps1|::create_console(backing, 0u32, |fault|::FaultPolicy::HaltOnFatalCrash);
+    _ = |ps1|::restore_quick_save(snap_regs, snap_ram, @mutable console);
+    |ps1|::flush_caches(@mutable console);
+    console.tier1_enabled = tier_mode != 0u32;
+    console.tier1_ops_executed = 0u64;
+    console.tier0_ops_executed = 0u64;
+    mutable table: |ps1|::Ps1Tier2Table = |ps1|::create_tier2_table();
+    match tier_mode == 2u32 {
+        true -> {
+            _ = |pack|::register_ps1_manifest(manifest, @mutable console, @mutable table);
+        },
+        false -> {}
+    };
+    mutable host_ctx: |t2_loader|::LoadedTier2HostContext = |t2_loader|::lookup_loaded_tier2_context(
+        match tier_mode == 2u32 {
+            true -> dll_handle,
+            false -> 0u64
+        }
+    );
+
+    let before_cyc: u64 = console.cpu.total_cycles;
+    let start_inst: |time|::Instant = |time|::instant_now();
+    let _disp: |fault|::StepDisposition = match tier_mode == 2u32 {
+        true -> |ps1|::run_cycles_with_tier2::<|t2_loader|::LoadedTier2HostContext,
+        |native|::LoadedPs1Tier2Dispatch>(@mutable console, @mutable table, @mutable host_ctx, cycles, cycles), false -> |ps1|::step_cycles(@mutable console, cycles)
+    };
+    let elapsed_us: u64 = |sc|::elapsed_us_nonzero(start_inst);
+
+    Ps1Tier2Digest {
+        elapsed_us: elapsed_us,
+        cycles_executed: console.cpu.total_cycles -| before_cyc,
+        final_pc: console.cpu.pc,
+        gpr_hash: hash_ps1_gprs(@console.cpu.gpr),
+        universe_hash: |ps1|::compute_universe_hash(@console),
+        tier2_dispatches: table.total_dispatches,
+        tier2_cycles: table.total_cycles_executed,
+        tier2_bails: table.bail_count,
+        tier1_ops: console.tier1_ops_executed,
+        tier0_ops: console.tier0_ops_executed
+    }
+}
+
+public machine run_parity_and_fleet(
+    pool: @|pool_state|::WorkerPoolState,
+    live_workers: u64,
+    options: @|t2_gc|::Tier2BenchOptions,
+    omega_exe: @[u8],
+    omega_lib: @[u8],
+    pack_dir: @[u8],
+    bios: @[u8],
+    mounted_disc: @[u8],
+    work_slot: @mutable |fleet|::Ps1Tier2FleetSlot,
+    snap_regs: @|ps1|::QuickSaveRegs,
+    snap_ram: @|ps1|::QuickSaveRam,
+    manifest: @|pack|::Ps1Tier2Manifest,
+    dll_handle: u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |vm|::OsPageMemory + |clock|::TimeHost + |wait|::WaitWake + |launch_auth|::ProgramLaunch + |unsafe|::RawMemoryRead + |unsafe|::RawMemoryWrite
+{
+    // Step C: 100.000% Bit-Exact 3-Tier Parity (Tier 0 == Tier 1 == Live Tier 2)
+    let interpreter: Ps1Tier2Digest = run_ps1_single_tier(
+        snap_regs,
+        snap_ram,
+        bios,
+        mounted_disc,
+        @mutable work_slot.ram,
+        @mutable work_slot.chd,
+        manifest,
+        dll_handle,
+        PS1_T2_PARITY_CYCLES,
+        0u32
+    );
+    let cached: Ps1Tier2Digest = run_ps1_single_tier(
+        snap_regs,
+        snap_ram,
+        bios,
+        mounted_disc,
+        @mutable work_slot.ram,
+        @mutable work_slot.chd,
+        manifest,
+        dll_handle,
+        PS1_T2_PARITY_CYCLES,
+        1u32
+    );
+    let native_result: Ps1Tier2Digest = run_ps1_single_tier(
+        snap_regs,
+        snap_ram,
+        bios,
+        mounted_disc,
+        @mutable work_slot.ram,
+        @mutable work_slot.chd,
+        manifest,
+        dll_handle,
+        PS1_T2_PARITY_CYCLES,
+        2u32
+    );
+
+    let cached_matches: bool8 = (interpreter.final_pc == cached.final_pc) && (interpreter.cycles_executed == cached.cycles_executed) && (interpreter.gpr_hash == cached.gpr_hash) && (interpreter.universe_hash == cached.universe_hash);
+    let native_matches: bool8 = (interpreter.final_pc == native_result.final_pc) && (interpreter.cycles_executed == native_result.cycles_executed) && (interpreter.gpr_hash == native_result.gpr_hash) && (interpreter.universe_hash == native_result.universe_hash);
+
+    |console|::Console::write("  Step C (3-Tier Bit-Exact Parity, 1 frame): T0==T1=");
+    match cached_matches {
+        true -> |console|::Console::write("EXACT"),
+        false -> |console|::Console::write("DIFF")
+    };
+    |console|::Console::write(" | T0==T2=");
+    match native_matches {
+        true -> |console|::Console::write("EXACT"),
+        false -> {
+            |console|::Console::write("DIFF(pc=");
+            |sc|::write_dec_u64(interpreter.final_pc as u64);
+            |console|::Console::write("/");
+            |sc|::write_dec_u64(native_result.final_pc as u64);
+            |console|::Console::write(" cyc=");
+            |sc|::write_dec_u64(interpreter.cycles_executed);
+            |console|::Console::write("/");
+            |sc|::write_dec_u64(native_result.cycles_executed);
+            |console|::Console::write(" gpr=");
+            |sc|::write_dec_u64(match interpreter.gpr_hash == native_result.gpr_hash { true -> 1u64, false -> 0u64 });
+            |console|::Console::write(")");
+        }
+    };
+    |console|::Console::write(" | T2 dispatches=");
+    |sc|::write_dec_u64(native_result.tier2_dispatches);
+    |console|::Console::write(" (");
+    |sc|::write_dec_u64(native_result.tier2_cycles);
+    |console|::Console::write(" cyc, bails=");
+    |sc|::write_dec_u64(native_result.tier2_bails);
+    |console|::Console::write_line(")");
+    match !native_matches {
+        true -> bisect_first_diff(snap_regs, snap_ram, bios, mounted_disc, @mutable work_slot.ram, @mutable work_slot.chd, manifest, dll_handle, 0u64, PS1_T2_PARITY_CYCLES, 22u64),
+        false -> {}
+    };
+
+    // Step D1: Single-Console 12-Frame Speedup Benchmark (Tier 0 vs Tier 1 vs Live Tier 2)
+    let interpreter_run: Ps1Tier2Digest = run_ps1_single_tier(
+        snap_regs,
+        snap_ram,
+        bios,
+        mounted_disc,
+        @mutable work_slot.ram,
+        @mutable work_slot.chd,
+        manifest,
+        dll_handle,
+        PS1_T2_BENCH_CYCLES,
+        0u32
+    );
+    let cached_run: Ps1Tier2Digest = run_ps1_single_tier(
+        snap_regs,
+        snap_ram,
+        bios,
+        mounted_disc,
+        @mutable work_slot.ram,
+        @mutable work_slot.chd,
+        manifest,
+        dll_handle,
+        PS1_T2_BENCH_CYCLES,
+        1u32
+    );
+    let native_run: Ps1Tier2Digest = run_ps1_single_tier(
+        snap_regs,
+        snap_ram,
+        bios,
+        mounted_disc,
+        @mutable work_slot.ram,
+        @mutable work_slot.chd,
+        manifest,
+        dll_handle,
+        PS1_T2_BENCH_CYCLES,
+        2u32
+    );
+    let t2_active: bool8 = (native_result.tier2_dispatches > 0u64) || (native_run.tier2_dispatches > 0u64);
+    let cached_run_matches: bool8 = interpreter_run.universe_hash == cached_run.universe_hash;
+    let native_run_matches: bool8 = interpreter_run.universe_hash == native_run.universe_hash;
+    let b_eq: bool8 = cached_run_matches && native_run_matches;
+    let mips0: u64 = |sc|::mips_x100(interpreter_run.cycles_executed, interpreter_run.elapsed_us);
+    let mips1: u64 = |sc|::mips_x100(cached_run.cycles_executed, cached_run.elapsed_us);
+    let mips2: u64 = |sc|::mips_x100(native_run.cycles_executed, native_run.elapsed_us);
+    let fps0: u64 = |fleet|::safe_div(12u64 *% 100_000_000u64, interpreter_run.elapsed_us);
+    let fps1: u64 = |fleet|::safe_div(12u64 *% 100_000_000u64, cached_run.elapsed_us);
+    let fps2: u64 = |fleet|::safe_div(12u64 *% 100_000_000u64, native_run.elapsed_us);
+    let spd_vs_t0: u64 = |fleet|::safe_div(interpreter_run.elapsed_us *% 100u64, native_run.elapsed_us);
+    let spd_vs_t1: u64 = |fleet|::safe_div(cached_run.elapsed_us *% 100u64, native_run.elapsed_us);
+
+    |console|::Console::write("  Step D1 (Single-Console 12f): T0=");
+    |sc|::write_fixed_x100(fps0);
+    |console|::Console::write(" FPS (");
+    |sc|::write_fixed_x100(mips0);
+    |console|::Console::write(" MIPS) | T1=");
+    |sc|::write_fixed_x100(fps1);
+    |console|::Console::write(" FPS (");
+    |sc|::write_fixed_x100(mips1);
+    |console|::Console::write(" MIPS) | Live T2=");
+    |sc|::write_fixed_x100(fps2);
+    |console|::Console::write(" FPS (");
+    |sc|::write_fixed_x100(mips2);
+    |console|::Console::write(" MIPS) | ");
+    |sc|::write_fixed_x100(spd_vs_t0);
+    |console|::Console::write("x vs T0, ");
+    |sc|::write_fixed_x100(spd_vs_t1);
+    |console|::Console::write("x vs T1 | 12f T0==T1=");
+    match cached_run_matches {
+        true -> |console|::Console::write("EXACT"),
+        false -> |console|::Console::write("DIFF")
+    };
+    |console|::Console::write(" T0==T2=");
+    match native_run_matches {
+        true -> |console|::Console::write_line("EXACT"),
+        false -> |console|::Console::write_line("DIFF")
+    };
+    match native_matches && !native_run_matches {
+        true -> bisect_first_diff(snap_regs, snap_ram, bios, mounted_disc, @mutable work_slot.ram, @mutable work_slot.chd, manifest, dll_handle, PS1_T2_PARITY_CYCLES, PS1_T2_BENCH_CYCLES, 24u64),
+        false -> {}
+    };
+
+    // Step D2: 64-Instance Shared-Dylib Parallel PS1 Fleet across 10 OS threads!
+    let expected_6f: Ps1Tier2Digest = run_ps1_single_tier(
+        snap_regs,
+        snap_ram,
+        bios,
+        mounted_disc,
+        @mutable work_slot.ram,
+        @mutable work_slot.chd,
+        manifest,
+        dll_handle,
+        |fleet|::PS1_T2_FLEET_CYCLES,
+        2u32
+    );
+    let fleet_res: |fleet|::Ps1FleetOut = blocks? |fleet|::run_64_shared_dylib_fleet(
+        pool,
+        live_workers,
+        snap_regs,
+        snap_ram,
+        bios,
+        mounted_disc,
+        manifest,
+        dll_handle,
+        expected_6f.universe_hash
+    );
+
+    // Step E: Zero-`Unsafe` `MipsTier2Pack` `CompositionMode::Independent` Component Verification & Benchmark!
+    let slot_n: u64 = match manifest.slot_count <= |pack|::PS1_T2_MAX_SLOTS {
+        true -> manifest.slot_count,
+        false -> |pack|::PS1_T2_MAX_SLOTS
+    };
+    mutable p_pcs: [u32; 64];
+    mutable p_meta: [|t2_prov|::Ps1ProviderSlotMeta; 64];
+    copy_prov_meta(manifest, @mutable p_pcs, @mutable p_meta, 0u64, slot_n);
+    let bios_p_len: u64 = match options.has_bios && (options.bios_path_len <= 512u64) {
+        true -> options.bios_path_len,
+        false -> 0u64
+    };
+    let disc_p_len: u64 = match options.has_disc && (options.disc_path_len <= 512u64) && (mounted_disc.length > 0u64) {
+        true -> options.disc_path_len,
+        false -> 0u64
+    };
+    let exp: |t2_prov|::Ps1ProviderExpectations = |t2_prov|::Ps1ProviderExpectations {
+        expected_1f_hash: interpreter.universe_hash,
+        expected_12f_hash: interpreter_run.universe_hash,
+        expected_6f_hash: expected_6f.universe_hash,
+        dylib_12f_us: native_run.elapsed_us,
+        dylib_fleet_us: fleet_res.elapsed_us
+    };
+    let prov_ok: bool8 = blocks? |t2_prov|::verify_and_bench_ps1_provider_pack(
+        @snap_ram.main_ram[..],
+        @manifest.pack_pages,
+        @p_pcs[..],
+        @p_meta[..],
+        slot_n,
+        manifest.any_cop2,
+        pack_dir,
+        omega_exe,
+        omega_lib,
+        @options.bios_path[0u64..bios_p_len],
+        @options.disc_path[0u64..disc_p_len],
+        snap_regs,
+        snap_ram,
+        exp
+    );
+
+    let all_ok: bool8 = cached_matches && native_matches && b_eq && t2_active && fleet_res.ok && prov_ok;
+    |console|::Console::write("  Suite 7 Status: ");
+    match all_ok {
+        true -> |console|::Console::write_line("PASS (100% bit-exact T0==T1==.dylib==Zero-Unsafe MipsTier2Pack Component + 64/64 fleet)"),
+        false -> |console|::Console::write_line("FAIL")
+    };
+    all_ok
+
+    machine copy_prov_meta(
+        manifest: @|pack|::Ps1Tier2Manifest,
+        pcs: @mutable [u32; 64],
+        meta: @mutable [|t2_prov|::Ps1ProviderSlotMeta; 64],
+        slot_index: u64,
+        lim: u64
+    )
+        requires slot_index <= lim && lim <= 64u64
+        terminates by lim - slot_index
+        reaches none
+    {
+        transition slot_index < lim {
+            false -> {},
+            true -> copy_slot(manifest, pcs, meta, slot_index, lim)
+        }
+    }
+
+    machine copy_slot(
+        manifest: @|pack|::Ps1Tier2Manifest,
+        pcs: @mutable [u32; 64],
+        meta: @mutable [|t2_prov|::Ps1ProviderSlotMeta; 64],
+        slot_index: u64,
+        lim: u64
+    )
+        requires slot_index < lim && lim <= 64u64
+        terminates by lim - slot_index
+        reaches none
+    {
+        let slot: |pack|::Ps1Tier2SlotMeta = manifest.slots[slot_index];
+        pcs[slot_index] = slot.entry_pc;
+        meta[slot_index] = |t2_prov|::Ps1ProviderSlotMeta {
+            entry_pc: slot.entry_pc,
+            code_page: slot.code_page,
+            prologue_max_cycles: slot.prologue_max_cycles,
+            max_iter_cycles: slot.max_iter_cycles,
+            is_loop: slot.is_loop,
+            uses_cop2: slot.uses_cop2,
+            slot_id: slot.slot_id
+        };
+        copy_prov_meta(manifest, pcs, meta, slot_index + 1u64, lim);
+    }
+
+    machine scan_frames_diff(
+        sr: @|ps1|::QuickSaveRegs,
+        sram: @|ps1|::QuickSaveRam,
+        bios: @[u8],
+        disc: @[u8],
+        ram: @mutable |ps1|::Ps1RamBuffers,
+        chd: @mutable |ps1|::Ps1ChdBuffers,
+        man: @|pack|::Ps1Tier2Manifest,
+        dll: u64,
+        frame_i: u64
+    )
+        requires frame_i <= 13u64
+        terminates by 13u64 - frame_i
+        reaches |proc_auth|::StandardOutput + |clock|::TimeHost
+    {
+        transition frame_i <= 12u64 {
+            false -> {},
+            true -> chk_frame(sr, sram, bios, disc, ram, chd, man, dll, frame_i)
+        }
+        machine chk_frame(sr: @|ps1|::QuickSaveRegs, sram: @|ps1|::QuickSaveRam, bios: @[u8], disc: @[u8], ram: @mutable |ps1|::Ps1RamBuffers, chd: @mutable |ps1|::Ps1ChdBuffers, man: @|pack|::Ps1Tier2Manifest, dll: u64, fi: u64)
+            requires fi <= 12u64
+            terminates by 13u64 - fi
+            reaches |proc_auth|::StandardOutput + |clock|::TimeHost
+        {
+            let cyc: u64 = fi *% PS1_T2_PARITY_CYCLES;
+            let reference: Ps1Tier2Digest = run_ps1_single_tier(sr, sram, bios, disc, ram, chd, man, dll, cyc, 0u32);
+            let actual: Ps1Tier2Digest = run_ps1_single_tier(sr, sram, bios, disc, ram, chd, man, dll, cyc, 2u32);
+            let eq: bool8 = (reference.final_pc == actual.final_pc) && (reference.cycles_executed == actual.cycles_executed) && (reference.gpr_hash == actual.gpr_hash) && (reference.universe_hash == actual.universe_hash);
+            |console|::Console::write("  [FRAME ");
+            |sc|::write_dec_u64(fi);
+            |console|::Console::write("] eq=");
+            |sc|::write_dec_u64(match eq { true -> 1u64, false -> 0u64 });
+            |console|::Console::write(" T0_pc=");
+            |sc|::write_dec_u64(reference.final_pc as u64);
+            |console|::Console::write(" T2_pc=");
+            |sc|::write_dec_u64(actual.final_pc as u64);
+            |console|::Console::write(" T0_cyc=");
+            |sc|::write_dec_u64(reference.cycles_executed);
+            |console|::Console::write(" T2_cyc=");
+            |sc|::write_dec_u64(actual.cycles_executed);
+            |console|::Console::write(" gpr_eq=");
+            |sc|::write_dec_u64(match reference.gpr_hash == actual.gpr_hash { true -> 1u64, false -> 0u64 });
+            |console|::Console::write_line("");
+            scan_frames_diff(sr, sram, bios, disc, ram, chd, man, dll, fi + 1u64);
+        }
+    }
+
+    machine bisect_first_diff(
+        sr: @|ps1|::QuickSaveRegs,
+        sram: @|ps1|::QuickSaveRam,
+        bios: @[u8],
+        disc: @[u8],
+        ram: @mutable |ps1|::Ps1RamBuffers,
+        chd: @mutable |ps1|::Ps1ChdBuffers,
+        man: @|pack|::Ps1Tier2Manifest,
+        dll: u64,
+        lo: u64,
+        hi: u64,
+        fuel: u64
+    )
+        terminates by fuel
+        reaches |proc_auth|::StandardOutput + |clock|::TimeHost
+    {
+        transition (fuel == 0u64) || (hi <= lo +% 1u64) {
+            true -> report_diff(sr, sram, bios, disc, ram, chd, man, dll, hi),
+            false -> step_b(sr, sram, bios, disc, ram, chd, man, dll, lo, hi, fuel)
+        }
+        machine step_b(sr: @|ps1|::QuickSaveRegs, sram: @|ps1|::QuickSaveRam, bios: @[u8], disc: @[u8], ram: @mutable |ps1|::Ps1RamBuffers, chd: @mutable |ps1|::Ps1ChdBuffers, man: @|pack|::Ps1Tier2Manifest, dll: u64, lo: u64, hi: u64, fuel: u64)
+            requires fuel > 0u64
+            terminates by fuel
+            reaches |proc_auth|::StandardOutput + |clock|::TimeHost
+        {
+            let mid: u64 = lo +% ((hi -| lo) / 2u64);
+            let actual: Ps1Tier2Digest = run_ps1_single_tier(sr, sram, bios, disc, ram, chd, man, dll, mid, 2u32);
+            let reference: Ps1Tier2Digest = run_ps1_single_tier(sr, sram, bios, disc, ram, chd, man, dll, actual.cycles_executed, 0u32);
+            let eq: bool8 = (reference.final_pc == actual.final_pc) && (reference.cycles_executed == actual.cycles_executed) && (reference.gpr_hash == actual.gpr_hash) && (reference.universe_hash == actual.universe_hash);
+            transition eq {
+                true -> bisect_first_diff(sr, sram, bios, disc, ram, chd, man, dll, mid, hi, fuel - 1u64),
+                false -> bisect_first_diff(sr, sram, bios, disc, ram, chd, man, dll, lo, mid, fuel - 1u64)
+            }
+        }
+        machine report_diff(sr: @|ps1|::QuickSaveRegs, sram: @|ps1|::QuickSaveRam, bios: @[u8], disc: @[u8], ram: @mutable |ps1|::Ps1RamBuffers, chd: @mutable |ps1|::Ps1ChdBuffers, man: @|pack|::Ps1Tier2Manifest, dll: u64, cyc: u64)
+            reaches |proc_auth|::StandardOutput + |clock|::TimeHost
+        {
+            let actual: Ps1Tier2Digest = run_ps1_single_tier(sr, sram, bios, disc, ram, chd, man, dll, cyc, 2u32);
+            let reference: Ps1Tier2Digest = run_ps1_single_tier(sr, sram, bios, disc, ram, chd, man, dll, actual.cycles_executed, 0u32);
+            let previous_native: Ps1Tier2Digest = run_ps1_single_tier(sr, sram, bios, disc, ram, chd, man, dll, cyc -| 1u64, 2u32);
+            |console|::Console::write("  [BISECT EXACT] first_diff_cyc=");
+            |sc|::write_dec_u64(cyc);
+            |console|::Console::write(" prev_pc=");
+            |sc|::write_dec_u64(previous_native.final_pc as u64);
+            |console|::Console::write(" prev_cyc=");
+            |sc|::write_dec_u64(previous_native.cycles_executed);
+            |console|::Console::write(" T0_pc=");
+            |sc|::write_dec_u64(reference.final_pc as u64);
+            |console|::Console::write(" T2_pc=");
+            |sc|::write_dec_u64(actual.final_pc as u64);
+            |console|::Console::write(" T0_cyc=");
+            |sc|::write_dec_u64(reference.cycles_executed);
+            |console|::Console::write(" T2_cyc=");
+            |sc|::write_dec_u64(actual.cycles_executed);
+            |console|::Console::write(" gpr_eq=");
+            |sc|::write_dec_u64(match reference.gpr_hash == actual.gpr_hash { true -> 1u64, false -> 0u64 });
+            |console|::Console::write(" prev_disps=");
+            |sc|::write_dec_u64(previous_native.tier2_dispatches);
+            |console|::Console::write(" T2_disps=");
+            |sc|::write_dec_u64(actual.tier2_dispatches);
+            |console|::Console::write(" T2_bails=");
+            |sc|::write_dec_u64(actual.tier2_bails);
+            |console|::Console::write_line("");
+        }
+    }
+}

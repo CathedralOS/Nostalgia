@@ -1,0 +1,240 @@
+// Pack the guest registers, MMIO and dirty pages into the native ABI.
+// Both parity.omg and fleet.omg call this dispatch with a borrowed library.
+use {silicon_mips}/fast_chain.omg as mips_fast;
+use {silicon_mips}/registers.omg as mips_regs;
+use {silicon_mips}/tier2_emitter.omg as mips_t2;
+use {silicon_mips}/tier2_pack.omg as mips_pack;
+use {nostalgia_ps1_core}/io/gte.omg as ps1_gte;
+use {nostalgia_ps1_core}/tier2_host.omg as ps1_t2_host;
+use {nostalgia_host_tier2}/loader.omg as t2_loader;
+
+public LoadedPs1Tier2Dispatch satisfies |ps1_t2_host|::Ps1Tier2Dispatch<|t2_loader|::LoadedTier2HostContext> {
+    machine invoke_superblock(
+        host_context: @mutable |t2_loader|::LoadedTier2HostContext,
+        request: |ps1_t2_host|::Ps1Tier2InvokeRequest,
+        cpu: @mutable |mips_regs|::MipsCoreState,
+        gte: @mutable |ps1_gte|::GteState,
+        main_ram: @mutable [u32],
+        scratchpad: @mutable [u32],
+        dirty_pages: @mutable [u64; 8]
+    ) -> u64
+        reaches none
+    {
+        let ok_call: bool8 = host_context.active && (main_ram.length >= 524_288u64) && (scratchpad.length >= 256u64);
+        transition ok_call {
+            false -> |mips_t2|::TIER2_EXIT_BAIL,
+            true -> call_native(host_context, request, cpu, gte, main_ram, scratchpad, dirty_pages)
+        }
+
+        machine call_native(
+            host_context: @mutable |t2_loader|::LoadedTier2HostContext,
+            request: |ps1_t2_host|::Ps1Tier2InvokeRequest,
+            cpu: @mutable |mips_regs|::MipsCoreState,
+            gte: @mutable |ps1_gte|::GteState,
+            main_ram: @mutable [u32],
+            scratchpad: @mutable [u32],
+            dirty_pages: @mutable [u64; 8]
+        ) -> u64
+            requires main_ram.length >= 524_288u64 && scratchpad.length >= 256u64
+            reaches none
+        {
+            mutable words: [u64; 128];
+            pack_gprs(@cpu.gpr, @mutable words, 0u64);
+            words[|mips_pack|::MIPS_WORD_HILO] = (cpu.hi as u64) | ((cpu.lo as u64) <<% 32u64);
+            words[|mips_pack|::MIPS_WORD_PC_NEXT] = (cpu.pc as u64) | ((cpu.next_pc as u64) <<% 32u64);
+            words[|mips_pack|::MIPS_WORD_CYCLES] = cpu.total_cycles;
+            words[|mips_pack|::MIPS_WORD_COP2_BUSY] = cpu.cop2_busy_until_cycle;
+            let ds_in: u64 = match cpu.in_delay_slot {
+                true -> 1u64 <<% 40u64,
+                false -> 0u64
+            };
+            words[|mips_pack|::MIPS_WORD_LOAD_DELAY] = (cpu.load_delay_val as u64) | ((cpu.load_delay_reg as u64) <<% 32u64) | ds_in;
+            clear_dirty(@mutable words, 0u64);
+            let m_cnt0: u64 = request.mmio.count as u64;
+            let m_cnt: u64 = match m_cnt0 <= |mips_pack|::MIPS_WORD_MMIO_MAX_ENTRIES {
+                true -> m_cnt0,
+                false -> |mips_pack|::MIPS_WORD_MMIO_MAX_ENTRIES
+            };
+            let fl_c2: u64 = match request.cop2_usable {
+                true -> 1u64 <<% 8u64,
+                false -> 0u64
+            };
+            words[|mips_pack|::MIPS_WORD_MMIO_META] = m_cnt | fl_c2;
+            pack_mmio(@request.mmio, @mutable words, 0u64, m_cnt);
+            words[|mips_pack|::MIPS_WORD_SLOT_ID] = request.slot_id;
+            words[|mips_pack|::MIPS_WORD_CYCLE_BUDGET] = request.cycle_budget;
+
+            let ram_addr: u64 = address_of(@main_ram[0u64]) as u64;
+            let spad_addr: u64 = address_of(@scratchpad[0u64]) as u64;
+            let gte_addr: u64 = address_of(@gte.core) as u64;
+            let rc: u64 = |t2_loader|::Tier2ImageOpener::invoke_state_addrs(@mutable words, ram_addr, spad_addr, gte_addr, @host_context.symbol);
+
+            unpack_gprs(@words, @mutable cpu.gpr, 0u64);
+            let hilo: u64 = words[|mips_pack|::MIPS_WORD_HILO];
+            let pc_w: u64 = words[|mips_pack|::MIPS_WORD_PC_NEXT];
+            let ld_w: u64 = words[|mips_pack|::MIPS_WORD_LOAD_DELAY];
+            cpu.hi = (hilo & 0xFFFF_FFFFu64) as u32;
+            cpu.lo = ((hilo >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+            cpu.pc = (pc_w & 0xFFFF_FFFFu64) as u32;
+            cpu.next_pc = ((pc_w >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+            cpu.total_cycles = words[|mips_pack|::MIPS_WORD_CYCLES];
+            cpu.cop2_busy_until_cycle = words[|mips_pack|::MIPS_WORD_COP2_BUSY];
+            cpu.load_delay_val = (ld_w & 0xFFFF_FFFFu64) as u32;
+            cpu.load_delay_reg = ((ld_w >>% 32u64) & 0xFFu64) as u8;
+            cpu.in_delay_slot = ((ld_w >>% 40u64) & 1u64) != 0u64;
+            unpack_dirty(@words, dirty_pages, 0u64);
+            host_context.invocation_count = host_context.invocation_count +% 1u64;
+            rc
+        }
+
+        machine pack_mmio(
+            mmio: @|mips_fast|::FastMmioSnapshot,
+            words: @mutable [u64; 128],
+            idx: u64,
+            lim: u64
+        )
+            requires idx <= lim && lim <= |mips_pack|::MIPS_WORD_MMIO_MAX_ENTRIES
+            terminates by lim - idx
+            reaches none
+        {
+            transition idx < lim {
+                false -> {},
+                true -> pack_entry(mmio, words, idx, lim)
+            }
+        }
+
+        machine pack_entry(
+            mmio: @|mips_fast|::FastMmioSnapshot,
+            words: @mutable [u64; 128],
+            idx: u64,
+            lim: u64
+        )
+            requires idx < lim && lim <= |mips_pack|::MIPS_WORD_MMIO_MAX_ENTRIES
+            terminates by lim - idx
+            reaches none
+        {
+            let entry: |mips_fast|::FastMmioEntry = mmio.entries[idx];
+            let bud48: u64 = match entry.budget <= 0x0000_FFFF_FFFF_FFFFu64 {
+                true -> entry.budget,
+                false -> 0x0000_FFFF_FFFF_FFFFu64
+            };
+            let ah_bit: u64 = match entry.allow_half { true -> 1u64 <<% 48u64, false -> 0u64 };
+            let wc_bits: u64 = (entry.wait_cycles as u64) <<% 49u64;
+            words[|mips_pack|::MIPS_WORD_MMIO_ENTRIES_BASE + (idx * 2u64)] = (entry.phys_addr as u64) | ((entry.value as u64) <<% 32u64);
+            words[|mips_pack|::MIPS_WORD_MMIO_ENTRIES_BASE + (idx * 2u64) + 1u64] = bud48 | ah_bit | wc_bits;
+            pack_mmio(mmio, words, idx + 1u64, lim);
+        }
+
+        machine pack_gprs(
+            registers: @[u32; 32],
+            words: @mutable [u64; 128],
+            index: u64
+        )
+            requires index <= 16u64
+            terminates by 16u64 - index
+            reaches none
+        {
+            transition index < 16u64 {
+                false -> {},
+                true -> pack_register(registers, words, index)
+            }
+        }
+
+        machine pack_register(
+            registers: @[u32; 32],
+            words: @mutable [u64; 128],
+            index: u64
+        )
+            requires index < 16u64
+            terminates by 16u64 - index
+            reaches none
+        {
+            words[index] = (registers[index * 2u64] as u64) | ((registers[(index * 2u64) + 1u64] as u64) <<% 32u64);
+            pack_gprs(registers, words, index + 1u64);
+        }
+
+        machine unpack_gprs(
+            words: @[u64; 128],
+            registers: @mutable [u32; 32],
+            index: u64
+        )
+            requires index <= 16u64
+            terminates by 16u64 - index
+            reaches none
+        {
+            transition index < 16u64 {
+                false -> {},
+                true -> unpack_register(words, registers, index)
+            }
+        }
+
+        machine unpack_register(
+            words: @[u64; 128],
+            registers: @mutable [u32; 32],
+            index: u64
+        )
+            requires index < 16u64
+            terminates by 16u64 - index
+            reaches none
+        {
+            let pk: u64 = words[index];
+            registers[index * 2u64] = (pk & 0xFFFF_FFFFu64) as u32;
+            registers[(index * 2u64) + 1u64] = ((pk >>% 32u64) & 0xFFFF_FFFFu64) as u32;
+            unpack_gprs(words, registers, index + 1u64);
+        }
+
+        machine clear_dirty(
+            words: @mutable [u64; 128],
+            index: u64
+        )
+            requires index <= 8u64
+            terminates by 8u64 - index
+            reaches none
+        {
+            transition index < 8u64 {
+                false -> {},
+                true -> clear_word(words, index)
+            }
+        }
+
+        machine clear_word(
+            words: @mutable [u64; 128],
+            index: u64
+        )
+            requires index < 8u64
+            terminates by 8u64 - index
+            reaches none
+        {
+            words[|mips_pack|::MIPS_WORD_DIRTY_BASE + index] = 0u64;
+            clear_dirty(words, index + 1u64);
+        }
+
+        machine unpack_dirty(
+            words: @[u64; 128],
+            dp: @mutable [u64; 8],
+            index: u64
+        )
+            requires index <= 8u64
+            terminates by 8u64 - index
+            reaches none
+        {
+            transition index < 8u64 {
+                false -> {},
+                true -> unpack_word(words, dp, index)
+            }
+        }
+
+        machine unpack_word(
+            words: @[u64; 128],
+            dp: @mutable [u64; 8],
+            index: u64
+        )
+            requires index < 8u64
+            terminates by 8u64 - index
+            reaches none
+        {
+            dp[index] = words[|mips_pack|::MIPS_WORD_DIRTY_BASE + index];
+            unpack_dirty(words, dp, index + 1u64);
+        }
+    }
+}

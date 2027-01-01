@@ -40,3 +40,18 @@ On Windows, include `.exe` in the compiler path. The [GameCube suite](suites/tie
 checks the shared library against the reference execution. The [PS1 suite](suites/tier2_ps1.omg)
 also builds a [provider and runner](suites/tier2_ps1_provider.omg) in sibling
 directories with the `_provider` and `_runner` suffixes.
+
+### Tracing a PS1 Tier 2 run
+
+Start with [the suite](suites/tier2_ps1.omg) for input mappings, snapshot
+pages and library lifetime. The built-in workload needs no BIOS or disc.
+
+1. [Warm up the console](suites/tier2_ps1/workload.omg), sample hot PCs
+   and save the state that all three tiers will restore.
+2. [Emit the pack](suites/tier2_ps1/pack.omg) and register the same slot
+   metadata for single-console and worker runs. For the native register
+   layout, follow [the dispatch implementation](suites/tier2_ps1/native.omg).
+3. [Compare digests](suites/tier2_ps1/parity.omg) after one and twelve
+   frames. For a mismatch, start with `bisect_first_diff`.
+4. [Dispatch the fleet](suites/tier2_ps1/fleet.omg). Each worker has its
+   own RAM and shares the loaded library until the workers finish.
