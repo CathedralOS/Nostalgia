@@ -14,7 +14,7 @@ Build a mechanical prototype of the two case halves around the [96 × 56 × 1.2 
 
 Run the [pinned compiler build](../README.md#regenerate-and-inspect) from Nostalgia. Use `build/n64-compiler/n64_cad_compile cartridge` for this pair. The `all` target includes it. Inspect `build/n64_cart_front` and `build/n64_cart_rear` as STL or faceted STEP. Promote both generated `_asset.omg` files together to [assets/cartridge](../../../consoles/n64/hardware/enclosure/assets/cartridge/). Both halves must pass connected shell and non-neighbor separation checks. Independent sections measure the crest and rolled lip, parting edge, blind pilot, through bore, head seat, recesses and grooves on the finished solids.
 
-The `cartridge` target also checks the two boards, lateral registration throughout the inserted band of the 64.50 mm tongue and fastener clearance over the parallel stroke. It exports one unloaded console J1 contact at X = −28.00 in `build/n64_j1_contact.stl` and `.step`. Review all seven CPU_J1 travel reports, heel and tip positions and [stock tolerances](../../../consoles/n64/hardware/enclosure/console/edge/README.md). The free solid is a forming target. The loaded preview uses the same strip at seated deflection. Compile the `console` target for the mating guide.
+The `cartridge` target also checks the two boards, lateral registration throughout the inserted band of the 64.50 mm tongue and fastener clearance over the parallel stroke. It exports one unloaded console J1 contact at X = −28.00 in `build/n64_j1_contact.stl` and `.step`. Review the 51,712-position CPU_J1 tolerance sweep, seven nominal travel reports, heel and tip positions and [stock tolerances](../../../consoles/n64/hardware/enclosure/console/edge/README.md). The free solid is a forming target. The loaded preview uses the same strip at seated deflection. Compile the `console` target for the mating guide.
 
 ## Evidence and departures
 
@@ -39,7 +39,7 @@ The two shells use a shared local coordinate system. Each FCAD contains paired v
 ## Fit trial
 
 1. Put a 0.40 sheet against the two front bosses. Punch 3.40 square holes at the board drill centres, X = ±42, Y = 71.30.
-2. Sandwich the board between insulating spacers with 5.80 outside diameter and 2.30 inside diameter. The label side takes two 4.60 spacers. The rear takes two 2.80 spacers. Add the second punched sheet and close the screw half.
+2. Use 1.20 nominal support stock. Verify the bare core and finished stack separately against the [contact screen](../../../consoles/n64/hardware/enclosure/console/edge/README.md#incoming-dimensions-and-residual-risks). Sandwich the board between insulating spacers with 5.80 outside diameter and 2.30 inside diameter. The label side takes two 4.60 spacers. The rear takes two 2.80 spacers. Add the second punched sheet and close the screw half.
 3. Fit two M2 × 14 fastener envelopes from the rear. The nominal head is 4.00 × 1.90 with a 1.50 hex drive. Head seats are 4.50 across and 2.25 deep. Check 2.05 nominal engagement and 0.20 remaining depth in the blind 1.70 pilots. Only the thread root is modeled inside the pilot.
 4. Confirm insertion and dust door travel with the unpowered board gauge. The workbench moves the entire cartridge vertically before separating the members along their screw axes. Screw envelopes travel with the rear cover and insulating spacers with the board.
 
