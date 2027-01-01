@@ -8,7 +8,7 @@ This is a dimensional prototype based on the original project’s Wesk section m
 |---|---|---|
 | Assembly | [nus001_datums.omg](nus001_datums.omg) | Board position, case bolt axes, drill pattern, connector axes, insertion and hinge datums |
 | Profile | [n64_console_surface.omg](n64_console_surface.omg) | Roof sections, shoulder blend and perimeter stations |
-| Identification plate | [Front identification plate](../../../../../tools/n64_cad_compile/console/apron/README.md) | Recess, film, 1:1 SVG and assembly datum |
+| Identification plate and indicator | [Front plate, polished guide and diffuser](../../../../../tools/n64_cad_compile/console/apron/README.md) | Recess, film, 1:1 SVG and assembly datum |
 | Memory cover | [cover.omg](../../../../../tools/n64_cad_compile/console/expansion/cover.omg) | Roof sampling, cavity stock, finger recess, tactile grip and ledge |
 | Shell | [console_compile.omg](../../../../../tools/n64_cad_compile/console_compile.omg) | Wall offset, parting, vents, panel cutouts and export checks |
 | Heat and shielding | [thermal.omg](thermal.omg), [shields.omg](../../../../../tools/n64_cad_compile/console/shields.omg) | Formed tray and cap, mounting pads, adhesive film, aluminium spreader and vent paths |
