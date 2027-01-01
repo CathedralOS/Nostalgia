@@ -27,5 +27,5 @@ Start at [MDEC](core/io/mdec.omg) for the command and DMA ports. Follow [coeffic
 - `state/`: Full-console savestate snapshot (`savestate.omg` — `QuickSaveRegs` + 3.5 MiB `QuickSaveRam`), multi-console physical lab topology (`world.omg`, `topology.omg`, `peripherals.omg`, `physical_events.omg`), and unified Nostalgia `NTAS0002` runtime bridge (`ntas_bridge.omg`, `tas_engine.omg`).
 - `bios/`: MIT-licensed OpenBIOS (`openbios.bin` + `LICENSE-OpenBIOS.txt`). Proprietary Sony BIOS images are never committed.
 - `tapes/`: Verified deterministic `NTAS0002` (`.ntas`) regression tapes covering cold boot, memory card manager, 480i interlaced audio, multi-disc live lid swap, PAL 50 Hz, and physical hot-unplug scenarios.
-- `hardware/`: Separate `nostalgia_console_ps1_hardware` package (4-layer PU-8 PCB, KSM-440ACM optical drive, AV Multi-Out cables, `.fab` RTL, Fabrica `#82` STEP AP214 / 3MF / SVG Blueprint / KiCad 8 / JLCPCB Gerbers, and sculpted SCPH-1001 3D PBR CAD meshes).
+- `hardware/`: Separate `nostalgia_console_ps1_hardware` package (4-layer PU-8 PCB, KSM-440ACM optical drive, AV Multi-Out cables, `.fab` RTL, Fabrica `#82` STEP AP214 / 3MF / SVG Blueprint / KiCad 8 / bare-board Gerbers, and sculpted SCPH-1001 3D PBR CAD meshes).
 - `tests/`: Psi + native `--compare-tests` suites (`core_tests.omg`, `lab_tests.omg`).

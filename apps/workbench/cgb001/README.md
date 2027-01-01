@@ -35,6 +35,6 @@ export OMEGA_LIBRARY_ROOT=/Users/zcanann/Documents/Projects/Omega/source/library
 # Standalone Wasm + WebGPU HTML workbench
 "$OMEGA" build --target wasm32_freestanding --build-dir build/cgb001/wasm apps/cgb001/wasm_build.omg
 
-# Manufacturing export pack (.3mf, .stl, .obj, print plate, Gerbers, BOM/CPL, KiCad 8)
+# Manufacturing export pack (.3mf, .stl, .obj, print plate, bare-board Gerbers, KiCad 8)
 "$OMEGA" build --target macos_x86_64 --build-dir build/cgb001/export_cli apps/cgb001/export_build.omg
 ```
