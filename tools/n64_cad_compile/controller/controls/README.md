@@ -23,3 +23,11 @@ The bench model uses a split spherical bearing. The cap cannot pass through the 
 The two axial tilts in the workbench compose to a shaft deviation bounded by the length of the tilt pair. For components a,b in this range, cos(a) cos(b) ≥ cos(√(a²+b²)). The [Fabrica sweep](https://github.com/CathedralOS/Fabrica/blob/main/source/design/assembly/sweeps.omg) checks every orientation within 0.45 rad. It uses the actual triangular faces including those on the octagonal stop. A 0.10 mm **nominal** separation is required for each housing. The prior lower exit failed at 0.080 mm. The revised minimum bounds are 0.135 at the ball, 0.203 at the upper pin, 0.202 at the lower pin and 2.704 under the cap. Use `JOINT_MM` in the build log to check the current revision.
 
 These are design targets for a mechanical prototype. The internal mechanism has no verified optical encoders, return spring, shaft bond, socket retention, contact force or wear model. The base plate and attachment locations are envelopes. The switch board, Z contact, travel, manufacturing allowances and assembly access still need independent checks. Use a measured sample to set clearances and validate operation before manufacture.
+
+## Rear paddle
+
+[The paddle](paddle.omg) uses the same corner centres for the exposed face, barrel, opening, retaining flange and matching interior seat. The core receives the seat before hollowing. The trim cutter passes through the lower case. The 1.05 mm flange overhangs the opening by a nominal 1.20 mm. Inspect every profile station across the 0.36 mm nominal running gap and bearing area. Assembly is from inside the lower shell before the switch plate descends.
+
+The two surfaces intentionally touch at rest. The motion check starts 0.001 mm off the seat. It advances by a fraction of the remaining separation towards the 0.75 mm pressed position. Reverse the direction from 0.25 mm compressed to verify the shoulder blocks withdrawal within 0.001 mm of rest. The workbench also checks the Z matrix with both shoulder keys pressed and released. Emitted files are `n64_paddle.stl` and `n64_paddle.step`.
+
+The backing and elastic pad envelopes are nominal. The renderer does not simulate compression of the pad or return force. Sliding friction, side load, pad travel, retained switch wiring and tactile response require a physical sample.

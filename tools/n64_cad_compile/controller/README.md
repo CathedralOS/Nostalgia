@@ -68,7 +68,9 @@ Each post root samples the original wall through its center and 32 radial statio
 
 ## Optical stick and rear Z button
 
-The upper shell carries an annular boss under the 31.2 mm gate opening. A 27.0 mm throat lets the module barrel pass. The 30.6 mm skirt bears on the 1.4 mm thick ledge at Y = 34.8 mm. The previous Z cutter stopped at Y = 14 mm, below much of the interior wall. A 16.4 × 24.8 mm rounded window now passes through the lower skin at Z = −7 mm. The paddle has 0.7 mm nominal travel to the switch. Sixteen sectors test the gate bearing height and trigger opening after the final cuts. The modeled seat and travel still require a retention design and physical actuator test.
+The upper shell carries an annular boss under the 31.2 mm gate opening. A 27.0 mm throat lets the module barrel pass. The 30.6 mm skirt bears on the 1.4 mm thick ledge at Y = 34.8 mm.
+
+The [rear paddle](controls/paddle.omg) uses a 15.92 × 24.32 mm through-opening centred at Z = −7 mm, a flat inner seat at Y = 17.75 mm and 0.75 mm nominal travel. The earlier superellipse ended before the rear edge of the shell opening. Two oblique rays reached the board. [Paddle checks](controls/README.md#rear-paddle) include retention and switch stroke.
 
 ## Limits
 

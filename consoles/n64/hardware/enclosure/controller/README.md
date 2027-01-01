@@ -12,7 +12,7 @@ Start in [n64_controller.omg](n64_controller.omg). The two shells, [compiled D-p
 | Controller Pak and socket | [Joint dimensions](pak_datums.omg) |
 | D-pad | [Rocker solid](../../../../../tools/n64_cad_compile/controller/dpad.omg), 12.64 mm from center to tip and 4.24 mm arm half-width before the 0.65 mm chamfer |
 | L/R keys | [Pivot and paddle](shoulder/layout.omg), [joints](shoulder/motion.omg), [motion checks](../../../../../tools/n64_cad_compile/controller/shoulder/README.md) |
-| Controls | [Control geometry](n64_controller_controls.omg), [solid to scene bridge](n64_controller_solid.omg) |
+| Controls | [Key and paddle geometry](../../../../../tools/n64_cad_compile/controller/controls/README.md), [asset assembly](n64_controller.omg) |
 | Stick seat and rear Z switch | [Common dimensions](stick_mount.omg) |
 
 ## Bench placement
