@@ -8,7 +8,7 @@ Start in [n64_controller.omg](n64_controller.omg). The two shells, [compiled D-p
 | --- | --- |
 | Shells | [Compiler and fitting notes](../../../../../tools/n64_cad_compile/controller/README.md), [scene transform and decoder](n64_controller_loft.omg) |
 | PCB and component envelopes | [Board outline](../../board/controller_profile.omg), [switch positions](../../board/controller_buttons.omg), [assembly](controller_pcba.omg) |
-| Screws and receivers | [Common axes and seats](fasteners.omg) |
+| Screws and receivers | [Common axes and seats](fasteners.omg) and [installation geometry](n64_controller.omg). Inspect `drive.png` from `n64_inspect four-detail`. |
 | Captive cord | [Bore and boot](cord_exit.omg), [assembly check](../../../../../tools/n64_cad_compile/controller/controls/README.md#controller-cord-capture), [routing](harness.omg), [P1 plug and seating](../peripherals/joybus.md#laid-out-controller-lead) |
 | Controller Pak and socket | [Joint dimensions](pak_datums.omg), [assembled hardware](pak_hardware.omg), [carrier, cap and gauge](../../../../../tools/n64_cad_compile/pak/README.md) |
 | D-pad | [Rocker solid](../../../../../tools/n64_cad_compile/controller/dpad.omg), 12.64 mm from center to tip and 4.24 mm arm half-width before the 0.65 mm chamfer |
@@ -69,3 +69,7 @@ The [workbench rig](../n64_mesh.omg) moves the face controls in the pitched cont
 - **Face buttons.** A, B, Start and each C button move 1 mm along the bore, leaving 0.8 mm between stem and contact. Align each [flange tab](../../../../../tools/n64_cad_compile/controller/controls/README.md#seven-captive-keys) with the matching pair of rails before insertion. The nominal rubber geometry stays at rest in the scene. Measure force, compression and return with actual membranes.
 - **L/R.** Each key has its own exported solid, paired journals and actuator bit. See the [measured clearances and remaining trials](../../../../../tools/n64_cad_compile/controller/shoulder/README.md).
 - **Rear Z.** The paddle cleared the shells at 12 axial positions from 0 to 1.1 mm. Nominal lateral gap is 0.60 mm. The dome starts 0.70 mm above the paddle, about 26% of the bonded pads’ 2.70 mm height. The sweep excludes switch compression. Verify return force, adhesive retention and off-center loading. Z and shoulder triggers are static in the rig.
+
+## Check the seven shell fasteners
+
+The [compiler](../../../../../tools/n64_cad_compile/controller/README.md) sizes passages against the nominal Ø2.50 major envelope. The assembly shows the proposed Ø1.96 root inside the Ø2.10 pilot. This leaves 0.07 mm radial room before allowance for polygon error. The 12 mm core shares a continuous boundary with the underside of the Ø4.50 head. The 1.70 mm head carries a four-arm tapered drive with 0.85 mm of material under its floor. These are installation envelopes. Select a stock screw and verify thread forming, drive fit and pull-out before tooling.
