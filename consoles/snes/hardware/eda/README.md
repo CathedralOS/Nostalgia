@@ -14,8 +14,8 @@ Standalone pure-Omega Fabrica manufacturing package inside `consoles/snes/hardwa
 
 | Assembly | Revision | Dimensions | Layers / Stackup | Edge Pitch / Finish | Fab Pack |
 |---|---|---|---|---|---|
-| Motherboard | `SHVC-CPU-01` | `205 × 135 × 1.6 mm` | 4-layer (`F.Cu`, `In1.Cu` GND, `In2.Cu` `+5 V`, `B.Cu`) | `2.50 mm` 62-pin cart socket (`J1`), 6× M3 holes | 13-file JLCPCB ZIP |
-| Cartridge PCB | `SHVC-1A0N` | `92 × 58 × 1.6 mm` | 2-layer (`F.Cu`, `B.Cu`) | `2.50 mm` 62-pin ENIG gold fingers (`J1`), 2× M3 holes | 11-file JLCPCB ZIP |
+| Motherboard | `SHVC-CPU-01` | `205 × 135 × 1.6 mm` | 4-layer (`F.Cu`, `In1.Cu` GND, `In2.Cu` `+5 V`, `B.Cu`) | `2.50 mm` 62-pin cart socket (`J1`), 6× M3 holes | 14-file JLCPCB ZIP |
+| Cartridge PCB | `SHVC-1A0N` | `92 × 58 × 1.6 mm` | 2-layer (`F.Cu`, `B.Cu`) | `2.50 mm` 62-pin ENIG gold fingers (`J1`), 2× M3 holes | 12-file JLCPCB ZIP |
 | Console Shell | `SNS-001` | `200 × 242 × 72 mm` | `2.5 mm` wall (`36 mm` lower + `36 mm` upper), 6 M3 bosses | `136 × 26 mm` cart aperture, zero PCB protrusion | STL, OBJ, 6-part `.3mf` |
 | Cartridge Shell | `SNS-006` | `132 × 86 × 20 mm` | `2.0 mm` wall (`10 mm` front + `10 mm` rear) | `98 × 64 mm` internal PCB pocket, zero protrusion | Included on `.3mf` plate |
 
