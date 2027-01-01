@@ -74,6 +74,8 @@ H2 and H7 locate the board independently on two short pins from the lower half. 
 
 Each post root samples the original wall through its center and 32 radial stations, then extends into the wall before union. Rotating the triangulation of consecutive cutters prevents coincident radial edges. The finished shells must pass axial and eight-sector probes for the shaft, bearing surface, pilot and shoulder. Each face control and the Pak connector must also have a clear centerline. The volume test applies to a whole batch. Inspect each relief separately when the cutter layout changes.
 
+If a final shell or blank fails finishing, inspect `FINISH_FAILED` in the compiler log. Multiple closed components can leave zero open edges. The [diagnostic](../qualification/shape/separation.omg) reports the smallest component's bounds in millimetres and a zero-based face number when the halfedge table is usable. Check the Boolean stock in those coordinates. An earlier sleeve left a sealed void smaller than 0.6 mm in two directions inside the rear left corner.
+
 ## Controller Pak sleeve
 
 The [receiver](pak_bay.omg) shares the [NUS-004 insertion frame](../pak/README.md). Inspect the [empty sleeve in the rear view](https://github.com/Shyri/8bitdo-n64-oem-joystick/blob/61aef646485f0e935c8963657f5b4704329b4a8c/images/5.jpg) for the flaring sides, finger opening and wall running into the cable seat. The cable itself was modified on that specimen. All sizes here are design proposals or measurements of our solids.
