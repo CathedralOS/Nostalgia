@@ -1,0 +1,546 @@
+// console.omg combines CPU and DMA dirty masks. Coalesce their 32 KiB
+// chunks here while protecting color buffers that still live on the GPU.
+use domains.omg;
+
+// Coalesce a 256-bit (256 x 32 KiB = 8 MiB) dirty-RDRAM chunk bitmask into at most
+// `max_ranges` contiguous `(byte_start, byte_len)` upload spans by greedily merging
+// the smallest adjacent clean gaps until `run_count <= max_ranges`.
+// Strictly `reaches none`, zero heap allocation, guaranteed to cover 100% of dirty chunks.
+public machine coalesce_dirty_rdram_ranges(
+    mask: @[u64; 4],
+    out_starts: @mutable [u32],
+    out_lens: @mutable [u32],
+    max_ranges: u64
+) -> u64
+    ensures result <= out_starts.length && result <= out_lens.length
+    reaches none
+{
+    let zero_prot: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    coalesce_dirty_rdram_ranges_protected(mask, @zero_prot, out_starts, out_lens, max_ranges)
+}
+
+// Coalesce a 256-bit (256 x 32 KiB = 8 MiB) dirty-RDRAM chunk bitmask into at most
+// `max_ranges` contiguous `(byte_start, byte_len)` upload spans while avoiding merging
+// clean gaps that contain `prot_mask` chunks (GPU-owned framebuffers).
+// Strictly `reaches none`, zero heap allocation, guaranteed to cover 100% of dirty chunks.
+public machine coalesce_dirty_rdram_ranges_protected(
+    mask: @[u64; 4],
+    prot_mask: @[u64; 4],
+    out_starts: @mutable [u32],
+    out_lens: @mutable [u32],
+    max_ranges: u64
+) -> u64
+    ensures result <= out_starts.length && result <= out_lens.length
+    reaches none
+{
+    let cap0: u64 = match out_starts.length < out_lens.length { true -> out_starts.length, false -> out_lens.length };
+    let cap: u64 = match max_ranges < cap0 { true -> max_ranges, false -> cap0 };
+    let any_dirty: bool8 = (mask[0] | mask[1] | mask[2] | mask[3]) != 0u64;
+    transition (!any_dirty) || (cap == 0u64) {
+        true -> 0u64,
+        false -> run_coalesce(mask, prot_mask, out_starts, out_lens, cap)
+    }
+
+    machine run_coalesce(
+        mask: @[u64; 4],
+        prot_mask: @[u64; 4],
+        out_starts: @mutable [u32],
+        out_lens: @mutable [u32],
+        cap: u64
+    ) -> u64
+        requires cap > 0u64 && cap <= out_starts.length && cap <= out_lens.length
+        ensures result <= out_starts.length && result <= out_lens.length
+        reaches none
+    {
+        mutable starts: [u16; 128];
+        mutable ends: [u16; 128];
+        let run_count: u64 = extract_runs(mask, @mutable starts, @mutable ends, 0u64, 0u64, false, 0u64);
+        let merged_count: u64 = merge_until_cap(prot_mask, @mutable starts, @mutable ends, run_count, cap);
+        emit_runs(@starts, @ends, out_starts, out_lens, 0u64, merged_count);
+        merged_count
+    }
+
+    machine bit_set(mask: @[u64; 4], chunk: u64) -> bool8
+        requires chunk in |domains|::RdramChunk
+        reaches none
+    {
+        let mask_word: u64 = chunk >> 6u64;
+        let bit_offset: u64 = chunk & 63u64;
+        ((mask[mask_word] >>% bit_offset) & 1u64) != 0u64
+    }
+
+    machine gap_hits_prot(prot_mask: @[u64; 4], chunk_index: u64, chunk_limit: u64) -> bool8
+        requires chunk_index <= chunk_limit && chunk_limit <= 256u64
+        terminates by chunk_limit - chunk_index
+        reaches none
+    {
+        transition chunk_index < chunk_limit {
+            false -> false,
+            true -> check_chunk(prot_mask, chunk_index, chunk_limit)
+        }
+        machine check_chunk(protected_chunks: @[u64; 4], chunk_index: u64, chunk_limit: u64) -> bool8
+            requires chunk_index < chunk_limit && chunk_limit <= 256u64
+            terminates by chunk_limit - chunk_index
+            reaches none
+        {
+            let hit: bool8 = bit_set(protected_chunks, chunk_index);
+            transition hit {
+                true -> true,
+                false -> gap_hits_prot(protected_chunks, chunk_index + 1u64, chunk_limit)
+            }
+        }
+    }
+
+    machine extract_runs(
+        mask: @[u64; 4],
+        starts: @mutable [u16; 128],
+        ends: @mutable [u16; 128],
+        chunk_cursor: u64,
+        count: u64,
+        in_run: bool8,
+        run_start: u64
+    ) -> u64
+        requires chunk_cursor <= 256u64 && count <= 128u64 && run_start <= 255u64
+        ensures result <= 128u64
+        terminates by 256u64 - chunk_cursor
+        reaches none
+    {
+        transition chunk_cursor < 256u64 {
+            false -> close_tail(starts, ends, count, in_run, run_start),
+            true -> step_extract(mask, starts, ends, chunk_cursor, count, in_run, run_start)
+        }
+    }
+
+    machine close_tail(
+        starts: @mutable [u16; 128],
+        ends: @mutable [u16; 128],
+        count: u64,
+        in_run: bool8,
+        run_start: u64
+    ) -> u64
+        requires count <= 128u64 && run_start <= 255u64
+        ensures result <= 128u64
+        reaches none
+    {
+        transition in_run && (count < 128u64) {
+            false -> count,
+            true -> put_tail(starts, ends, count, run_start)
+        }
+
+        machine put_tail(starts: @mutable [u16; 128], ends: @mutable [u16; 128], count: u64, run_start: u64) -> u64
+            requires count < 128u64 && run_start <= 255u64
+            ensures result <= 128u64
+            reaches none
+        {
+            starts[count] = run_start as u16;
+            ends[count] = 256u16;
+            count + 1u64
+        }
+    }
+
+    machine step_extract(
+        mask: @[u64; 4],
+        starts: @mutable [u16; 128],
+        ends: @mutable [u16; 128],
+        chunk_cursor: u64,
+        count: u64,
+        in_run: bool8,
+        run_start: u64
+    ) -> u64
+        requires chunk_cursor < 256u64 && count <= 128u64 && run_start <= 255u64
+        ensures result <= 128u64
+        terminates by 256u64 - chunk_cursor
+        reaches none
+    {
+        let dirty: bool8 = bit_set(mask, chunk_cursor);
+        transition {
+            dirty && !in_run -> extract_runs(mask, starts, ends, chunk_cursor + 1u64, count, true, chunk_cursor),
+            !dirty && in_run && (count < 128u64) -> close_and_next(mask, starts, ends, chunk_cursor, count, run_start),
+            _ -> extract_runs(mask, starts, ends, chunk_cursor + 1u64, count, in_run, run_start)
+        }
+    }
+
+    machine close_and_next(
+        mask: @[u64; 4],
+        starts: @mutable [u16; 128],
+        ends: @mutable [u16; 128],
+        chunk_cursor: u64,
+        count: u64,
+        run_start: u64
+    ) -> u64
+        requires chunk_cursor < 256u64 && count < 128u64 && run_start <= 255u64
+        ensures result <= 128u64
+        terminates by 256u64 - chunk_cursor
+        reaches none
+    {
+        starts[count] = run_start as u16;
+        ends[count] = chunk_cursor as u16;
+        extract_runs(mask, starts, ends, chunk_cursor + 1u64, count + 1u64, false, 0u64)
+    }
+
+    machine merge_until_cap(
+        prot_mask: @[u64; 4],
+        starts: @mutable [u16; 128],
+        ends: @mutable [u16; 128],
+        count: u64,
+        cap: u64
+    ) -> u64
+        requires cap > 0u64 && count <= 128u64
+        ensures result <= cap && result <= count
+        terminates by count
+        reaches none
+    {
+        transition count <= cap {
+            true -> count,
+            false -> merge_one_gap(prot_mask, starts, ends, count, cap)
+        }
+    }
+
+    machine merge_one_gap(
+        prot_mask: @[u64; 4],
+        starts: @mutable [u16; 128],
+        ends: @mutable [u16; 128],
+        count: u64,
+        cap: u64
+    ) -> u64
+        requires cap > 0u64 && count > cap && count <= 128u64
+        ensures result <= cap && result <= count
+        terminates by count
+        reaches none
+    {
+        let best_i: u64 = find_min_gap(prot_mask, @$starts, @$ends, 0u64, count - 1u64, 0u64, 65535u32);
+        ends[best_i] = ends[best_i + 1u64];
+        shift_left(starts, ends, best_i + 1u64, count - 1u64);
+        merge_until_cap(prot_mask, starts, ends, count - 1u64, cap)
+    }
+
+    machine find_min_gap(
+        prot_mask: @[u64; 4],
+        starts: @[u16; 128],
+        ends: @[u16; 128],
+        range_index: u64,
+        pairs: u64,
+        best_i: u64,
+        best_gap: u32
+    ) -> u64
+        requires pairs > 0u64 && pairs < 128u64 && range_index <= pairs && best_i < pairs
+        ensures result < pairs
+        terminates by pairs - range_index
+        reaches none
+    {
+        transition range_index < pairs {
+            false -> best_i,
+            true -> check_gap(prot_mask, starts, ends, range_index, pairs, best_i, best_gap)
+        }
+    }
+
+    machine check_gap(
+        prot_mask: @[u64; 4],
+        starts: @[u16; 128],
+        ends: @[u16; 128],
+        range_index: u64,
+        pairs: u64,
+        best_i: u64,
+        best_gap: u32
+    ) -> u64
+        requires pairs > 0u64 && pairs < 128u64 && range_index < pairs && best_i < pairs
+        ensures result < pairs
+        terminates by pairs - range_index
+        reaches none
+    {
+        let gap_start: u64 = match (ends[range_index] as u64) <= 256u64 { true -> ends[range_index] as u64, false -> 256u64 };
+        let gap_end: u64 = match (starts[range_index + 1u64] as u64) <= 256u64 { true -> starts[range_index + 1u64] as u64, false -> 256u64 };
+        let hits_p: bool8 = match gap_start < gap_end {
+            true -> gap_hits_prot(prot_mask, gap_start, gap_end),
+            false -> false
+        };
+        let raw_gap: u32 = (starts[range_index + 1u64] as u32) -| (ends[range_index] as u32);
+        let gap: u32 = match hits_p { true -> raw_gap +| 1024u32, false -> raw_gap };
+        let better: bool8 = gap < best_gap;
+        let next_bi: u64 = match better { true -> range_index, false -> best_i };
+        let next_bg: u32 = match better { true -> gap, false -> best_gap };
+        find_min_gap(prot_mask, starts, ends, range_index + 1u64, pairs, next_bi, next_bg)
+    }
+
+    machine shift_left(
+        starts: @mutable [u16; 128],
+        ends: @mutable [u16; 128],
+        range_index: u64,
+        new_count: u64
+    )
+        requires new_count < 128u64 && range_index <= new_count
+        terminates by new_count - range_index
+        reaches none
+    {
+        transition range_index < new_count {
+            false -> {},
+            true -> step_sh(starts, ends, range_index, new_count)
+        }
+    }
+
+    machine step_sh(
+        starts: @mutable [u16; 128],
+        ends: @mutable [u16; 128],
+        range_index: u64,
+        new_count: u64
+    )
+        requires new_count < 128u64 && range_index < new_count
+        terminates by new_count - range_index
+        reaches none
+    {
+        starts[range_index] = starts[range_index + 1u64];
+        ends[range_index] = ends[range_index + 1u64];
+        shift_left(starts, ends, range_index + 1u64, new_count);
+    }
+
+    machine emit_runs(
+        starts: @[u16; 128],
+        ends: @[u16; 128],
+        out_starts: @mutable [u32],
+        out_lens: @mutable [u32],
+        range_index: u64,
+        count: u64
+    )
+        requires count <= 128u64 && count <= out_starts.length && count <= out_lens.length && range_index <= count
+        terminates by count - range_index
+        reaches none
+    {
+        transition range_index < count {
+            false -> {},
+            true -> step_emit(starts, ends, out_starts, out_lens, range_index, count)
+        }
+    }
+
+    machine step_emit(
+        starts: @[u16; 128],
+        ends: @[u16; 128],
+        out_starts: @mutable [u32],
+        out_lens: @mutable [u32],
+        range_index: u64,
+        count: u64
+    )
+        requires count <= 128u64 && count <= out_starts.length && count <= out_lens.length && range_index < count
+        terminates by count - range_index
+        reaches none
+    {
+        let start_chunk: u32 = starts[range_index] as u32;
+        let end_chunk: u32 = ends[range_index] as u32;
+        out_starts[range_index] = start_chunk <<% 15u32;
+        out_lens[range_index] = (end_chunk -| start_chunk) <<% 15u32;
+        emit_runs(starts, ends, out_starts, out_lens, range_index + 1u64, count);
+    }
+}
+
+// Compute GPU-protected dirty RDRAM upload ranges:
+//   1. Any GPU-owned framebuffer `[fb_starts[k], fb_ends[k])` whose strict interior 32 KiB
+//      chunks were written by CPU/DMA is immediately evicted (so CPU FB writes/FMVs upload).
+//   2. Remaining GPU-owned framebuffers protect their interior chunks from clean-gap merging
+//      and trim adjacent boundary chunks to 4-byte alignment so heap/offscreen writes right
+//      next to a GPU framebuffer never overwrite its live GPU pixels.
+public machine filter_and_coalesce_dirty_rdram_ranges(
+    dirty_mask: @[u64; 4],
+    fb_starts: @mutable [u32; 6],
+    fb_ends: @mutable [u32; 6],
+    out_starts: @mutable [u32],
+    out_lens: @mutable [u32],
+    max_ranges: u64
+) -> u64
+    ensures result <= out_starts.length && result <= out_lens.length
+    reaches none
+{
+    mutable prot_mask: [u64; 4] = [0u64, 0u64, 0u64, 0u64];
+    eval_fb_slots(dirty_mask, fb_starts, fb_ends, @mutable prot_mask, 0u64);
+    let upload_count: u64 = coalesce_dirty_rdram_ranges_protected(dirty_mask, @prot_mask, out_starts, out_lens, max_ranges);
+    trim_all_ranges(@$fb_starts, @$fb_ends, out_starts, out_lens, 0u64, upload_count);
+    upload_count
+
+    machine chunk_is_set(chunk_mask: @[u64; 4], chunk_index: u64) -> bool8
+        requires chunk_index in |domains|::RdramChunk
+        reaches none
+    {
+        ((chunk_mask[chunk_index >> 6u64] >>% (chunk_index & 63u64)) & 1u64) != 0u64
+    }
+
+    machine set_chunk(chunk_mask: @mutable [u64; 4], chunk_index: u64)
+        requires chunk_index in |domains|::RdramChunk
+        reaches none
+    {
+        let mask_word: u64 = chunk_index >> 6u64;
+        chunk_mask[mask_word] = chunk_mask[mask_word] | (1u64 <<% (chunk_index & 63u64));
+    }
+
+    machine any_chunk_dirty(chunk_mask: @[u64; 4], chunk_index: u64, chunk_limit: u64) -> bool8
+        requires chunk_index <= chunk_limit && chunk_limit <= 256u64
+        terminates by chunk_limit - chunk_index
+        reaches none
+    {
+        transition chunk_index < chunk_limit {
+            false -> false,
+            true -> check_one(chunk_mask, chunk_index, chunk_limit)
+        }
+        machine check_one(chunk_mask: @[u64; 4], chunk_index: u64, chunk_limit: u64) -> bool8
+            requires chunk_index < chunk_limit && chunk_limit <= 256u64
+            terminates by chunk_limit - chunk_index
+            reaches none
+        {
+            let is_d: bool8 = chunk_is_set(chunk_mask, chunk_index);
+            transition is_d {
+                true -> true,
+                false -> any_chunk_dirty(chunk_mask, chunk_index + 1u64, chunk_limit)
+            }
+        }
+    }
+
+    machine mark_chunks(chunk_mask: @mutable [u64; 4], chunk_index: u64, chunk_limit: u64)
+        requires chunk_index <= chunk_limit && chunk_limit <= 256u64
+        terminates by chunk_limit - chunk_index
+        reaches none
+    {
+        transition chunk_index < chunk_limit {
+            false -> {},
+            true -> mark_one_chunk(chunk_mask, chunk_index, chunk_limit)
+        }
+        machine mark_one_chunk(chunk_mask: @mutable [u64; 4], chunk_index: u64, chunk_limit: u64)
+            requires chunk_index < chunk_limit && chunk_limit <= 256u64
+            terminates by chunk_limit - chunk_index
+            reaches none
+        {
+            set_chunk(chunk_mask, chunk_index);
+            mark_chunks(chunk_mask, chunk_index + 1u64, chunk_limit);
+        }
+    }
+
+    machine eval_fb_slots(
+        dirty_chunks: @[u64; 4],
+        frame_starts: @mutable [u32; 6],
+        frame_ends: @mutable [u32; 6],
+        protected_chunks: @mutable [u64; 4],
+        frame_slot: u64
+    )
+        requires frame_slot <= 6u64
+        terminates by 6u64 - frame_slot
+        reaches none
+    {
+        transition frame_slot < 6u64 {
+            false -> {},
+            true -> step_slot(dirty_chunks, frame_starts, frame_ends, protected_chunks, frame_slot)
+        }
+        machine step_slot(
+            dirty_chunks: @[u64; 4],
+            frame_starts: @mutable [u32; 6],
+            frame_ends: @mutable [u32; 6],
+            protected_chunks: @mutable [u64; 4],
+            frame_slot: u64
+        )
+            requires frame_slot < 6u64
+            terminates by 6u64 - frame_slot
+            reaches none
+        {
+            let start_address: u32 = frame_starts[frame_slot];
+            let end_address: u32 = frame_ends[frame_slot];
+            let valid: bool8 = (start_address < end_address) && (end_address <= 8388608u32);
+            match valid {
+                true -> {
+                    let first_chunk: u64 = ((start_address as u64) +| 32767u64) >> 15u64;
+                    let past_chunk: u64 = (end_address as u64) >> 15u64;
+                    let has_int: bool8 = (first_chunk < past_chunk) && (past_chunk <= 256u64);
+                    match has_int {
+                        true -> {
+                            let dirty_int: bool8 = any_chunk_dirty(dirty_chunks, first_chunk, past_chunk);
+                            match dirty_int {
+                                true -> {
+                                    frame_starts[frame_slot] = 0u32;
+                                    frame_ends[frame_slot] = 0u32;
+                                },
+                                false -> mark_chunks(protected_chunks, first_chunk, past_chunk)
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            eval_fb_slots(dirty_chunks, frame_starts, frame_ends, protected_chunks, frame_slot + 1u64);
+        }
+    }
+
+    machine trim_all_ranges(
+        frame_starts: @[u32; 6],
+        frame_ends: @[u32; 6],
+        upload_starts: @mutable [u32],
+        upload_lengths: @mutable [u32],
+        range_index: u64,
+        range_count: u64
+    )
+        requires range_count <= upload_starts.length && range_count <= upload_lengths.length && range_index <= range_count
+        terminates by range_count - range_index
+        reaches none
+    {
+        transition range_index < range_count {
+            false -> {},
+            true -> step_trim(frame_starts, frame_ends, upload_starts, upload_lengths, range_index, range_count)
+        }
+        machine step_trim(
+            frame_starts: @[u32; 6],
+            frame_ends: @[u32; 6],
+            upload_starts: @mutable [u32],
+            upload_lengths: @mutable [u32],
+            range_index: u64,
+            range_count: u64
+        )
+            requires range_count <= upload_starts.length && range_count <= upload_lengths.length && range_index < range_count
+            terminates by range_count - range_index
+            reaches none
+        {
+            mutable range_start: u32 = upload_starts[range_index];
+            mutable range_end: u32 = range_start +| upload_lengths[range_index];
+            trim_against_slots(frame_starts, frame_ends, @mutable range_start, @mutable range_end, 0u64);
+            upload_starts[range_index] = range_start;
+            upload_lengths[range_index] = range_end -| range_start;
+            trim_all_ranges(frame_starts, frame_ends, upload_starts, upload_lengths, range_index + 1u64, range_count);
+        }
+    }
+
+    machine trim_against_slots(
+        frame_starts: @[u32; 6],
+        frame_ends: @[u32; 6],
+        range_start: @mutable u32,
+        range_end: @mutable u32,
+        frame_slot: u64
+    )
+        requires frame_slot <= 6u64
+        terminates by 6u64 - frame_slot
+        reaches none
+    {
+        transition frame_slot < 6u64 {
+            false -> {},
+            true -> one_fb(frame_starts, frame_ends, range_start, range_end, frame_slot)
+        }
+        machine one_fb(
+            frame_starts: @[u32; 6],
+            frame_ends: @[u32; 6],
+            range_start: @mutable u32,
+            range_end: @mutable u32,
+            frame_slot: u64
+        )
+            requires frame_slot < 6u64
+            terminates by 6u64 - frame_slot
+            reaches none
+        {
+            let aligned_frame_start: u32 = frame_starts[frame_slot] & 0xFFFF_FFFCu32;
+            let aligned_frame_end: u32 = (frame_ends[frame_slot] +| 3u32) & 0xFFFF_FFFCu32;
+            let start_address: u32 = $range_start;
+            let end_address: u32 = $range_end;
+            match (aligned_frame_start < aligned_frame_end) && (start_address < end_address) {
+                true -> match {
+                    (start_address >= aligned_frame_start) && (end_address <= aligned_frame_end) -> { $range_end = start_address; },
+                    (start_address < aligned_frame_start) && (end_address > aligned_frame_start) && (end_address <= aligned_frame_end) -> { $range_end = aligned_frame_start; },
+                    (start_address >= aligned_frame_start) && (start_address < aligned_frame_end) && (end_address > aligned_frame_end) -> { $range_start = aligned_frame_end; },
+                    _ -> {}
+                },
+                false -> {}
+            };
+            trim_against_slots(frame_starts, frame_ends, range_start, range_end, frame_slot + 1u64);
+        }
+    }
+}
