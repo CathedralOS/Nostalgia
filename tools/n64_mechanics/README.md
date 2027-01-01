@@ -28,7 +28,7 @@ mkdir -p build/review
 
 Use `reference` for the two matched controller views, `stick` and `face`
 for close views, `shell` for seven controller angles including the underside
-and rear shoulder, and `console` for six chassis views. The isolated assemblies
+and rear shoulder, `ports` for the power switch, controller sockets and cartridge slot, and `console` for six chassis views. The isolated assemblies
 omit the desk and connecting cable. The image names gray and blue identify
 the reference camera. The material stays the same in both.
 
