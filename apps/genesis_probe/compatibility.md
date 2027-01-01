@@ -5846,6 +5846,59 @@ interval 60. The picture streams and activity counts matched in those
 four comparisons. These counters cannot establish identical PCM or
 accuracy against a physical console.
 
+## Three-button pad release
+
+DEcapAttack and Trouble Shooter drive TH low and switch it back to
+input before sampling the pad. The port was immediately returning
+C in the bit used to test Start. The [pad selector](../../consoles/genesis/core/ports.omg)
+now stays on Start and A for 172 master ticks after that release.
+TH itself reads high. The [board test](../../consoles/genesis/tests/board.omg)
+forks a 68000 program after release. With Start held the successive
+bytes are `$53` and `$7F`. With C held they are `$73` and `$5F`.
+
+A temporary counter tracked P1 data reads during the delay in an
+export NTSC run without input. With a limit of three million 68000
+instructions per file, only three of the 1703 inputs had such reads.
+DEcapAttack had 212 out of 1272. Each Trouble Shooter build had 182
+out of 364. Longer runs can encounter other readers. On the retail
+`resume` pairs the last such Start sample came 140 ticks after release
+and returned `$53` in both games.
+
+On export NTSC use `--pairs` and `--review` with the listed interval
+and the [generated](README.md#generate-the-regression-tapes) left
+and right files. Compare each pair on the same build. The last two
+columns count differing pictures before and after the change.
+
+| Cartridge | Pair | Fields | Interval | First P1 change | First difference after fix | Before | After |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DEcapAttack | `move` | 3600 | 60 | 2701 | 2760 | 0 | 15 |
+| Trouble Shooter | `move` | 3600 | 60 | 2701 | 2760 | 0 | 15 |
+| DEcapAttack | `ravine` | 6000 | 40 | 3490 | 3520 | 36 | 63 |
+| Trouble Shooter | `sortie` | 6000 | 40 | 3150 | 3160 | 0 | 72 |
+| Trouble Shooter (1991-09-12 beta) | `sortie` | 6000 | 40 | 3150 | 3160 | 0 | 72 |
+
+- The old `ravine` run repeatedly opened the item screen. Now Left
+  enters the passage, loses a life and restarts. Right keeps jumping
+  against the wall. For a second approach use `raid` through 4800 at
+  interval 60. Right clears the pit.
+- Both Trouble Shooter builds cycled through the title on `sortie`.
+  Both now reach the first stage. The Right branch reaches Game Over
+  while Left is still flying at 5200. The beta already had an earlier
+  comparison with different pictures. Count it only once.
+- Both sides of all three long pairs had varying PCM at field 6000.
+  Repeating the longer Sonic, Ristar, Shinobi III and Gunstar Heroes
+  pairs from the [detune checks](#fm-detune-and-sound-during-play)
+  reproduced every sampled picture, instruction count and sound
+  activity count on each branch.
+
+Across the [rolling comparison](#selected-results-after-detune), 1534
+paths now differ (1496 distinct payloads), 147 match (141 payloads)
+and six stop early. The 16 other inputs remain separate. Of 1681
+completed pairs, 1607 had varying PCM on both sides after the split,
+14 had it after the split on just one side, 33 had it only earlier
+and 27 had none. Differences can include menus
+or demos. These totals do not establish playability or audio fidelity.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
