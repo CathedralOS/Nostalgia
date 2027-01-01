@@ -14,7 +14,7 @@ Open [the standalone page](../../../site/agb001.html) to start the built-in draw
 2. The default handheld layout follows the positions of the buttons. Steam Controller **B** activates handheld **A**, and **A** activates **B**. Click a control to change its binding, then press the desired input.
 3. For direct Steam Controller Puck input in a browser with WebHID, open the standalone page and choose **Settings → Connect Steam Controller**. Choose the Valve gamepad collection. **Disconnect** returns control to the standard browser gamepad path. Native hosts use the system controller API.
 
-The [browser bridge](../common/studio_bundler/agb001_bridge.js) forwards reports to the [Omega decoder](steam_controller.omg). The host retains the shared keymap across sessions. The **Post** button opens an X composer with a public link to the console or workbench. It sends no cartridge or save data.
+The [browser bridge](../common/studio_bundler/nostalgia_web_bridge.js) forwards reports to the [Omega decoder](steam_controller.omg). The host retains the shared keymap across sessions. The **Post** button opens an X composer with a public link to the console or workbench. It sends no cartridge or save data.
 
 Open **Settings → States and devices** for quick save (**F5**), quick load (**F9**) and rewind (hold **R**). **Link tabs** connects up to four players on the same browser origin. Each linked tab shows its player number and the number of connected players. The same panel provides solar and gyro sliders, device orientation input, rumble status and local BIOS controls. Drop a 16 KiB BIOS file or use **Load BIOS**. **Reset BIOS** restores the clean-room implementation.
 
