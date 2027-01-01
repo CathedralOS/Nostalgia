@@ -22,7 +22,7 @@ Both halves use the same curved 16 × 16 cell parting surface. [Fabrica's split]
 
 Feature 53 must survive on both sides. The compiler tests axial closure over the last 3 mm to 0.001 mm before post contact, checking seats separately. The old butt joint exposed the main controller board from a low rear angle in the isolated `visibility` run. Verify the assembled housing, the corner behind each lever and both board reports after changing any rim station. This does not prove dust or moisture sealing.
 
-The joint needs larger bend radii at the outer grip tips. The cage keeps the upper and lower tangent rows near the common rim in plan. The rear station leaves clearance for the two extreme corners of the controller PCB. Keep the archived sections and the board frame fixed during review.
+The grip cut follows [independent section fits](deck/README.md#parting-through-the-arches). The cage keeps the upper and lower tangent rows near the common rim in plan. The cut height alone cannot change where the outside of either grip rolls over. Refit the tangent rows and verify the offsets together. The rear station leaves clearance for the two extreme corners of the controller PCB. Keep the archived sections and the board frame fixed during review.
 
 ## Inspect the continuous deck
 
