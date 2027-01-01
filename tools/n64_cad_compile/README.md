@@ -62,6 +62,7 @@ Use a fresh directory. Read `parts.json` only after exit code 0. Its individual 
 | nus001_lower, nus001_upper | n64_console_bottom, n64_console_top | n64_cad_bot, n64_cad_top |
 | nus005_lower, nus005_upper | n64_ctrl_lower, n64_ctrl_upper | n64_ctrl_lower, n64_ctrl_upper |
 | nus005_dpad | n64_ctrl_dpad | n64_ctrl_dpad |
+| nus005_key_{start,b,a,cu,cd,cl,cr} | n64_key_{start,b,a,cu,cd,cl,cr} | n64_key_{start,b,a,cu,cd,cl,cr} |
 | nus005_stick, nus005_pivot | n64_stick, n64_pivot | n64_stick, n64_pivot |
 | nus005_gate, nus005_socket | n64_gate, n64_socket | n64_gate, n64_socket |
 | nus005_left_shoulder, nus005_right_shoulder | n64_ctrl_left_shoulder, n64_ctrl_right_shoulder | n64_ctrl_left_shoulder, n64_ctrl_right_shoulder |
