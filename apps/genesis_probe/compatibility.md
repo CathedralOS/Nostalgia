@@ -6217,6 +6217,40 @@ Earlier comparisons include menus and demos. These checks cover
 opening play and sound activity. Full games, saves and audio fidelity
 remain unverified.
 
+## Compilation controls
+
+Use the [gameplay recordings](README.md#generate-the-regression-tapes)
+with export NTSC and 4800 fields at interval 60. The local paths
+labelled Mega Games 3 and Mega Games 6 Vol. 3 have identical payloads.
+Both show the same three choices at startup. Count them as two paths
+and one payload. The latter filename gives no evidence of a separate
+six-game cartridge.
+
+| Selected game | Pair | P1 change | First different picture | Different pictures | Last varying PCM, Left and Right |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Mega Games, Super Thunder Blade, each path | `raid` | 3170 | 3300 | 26 of 80 | 4800, 4800 |
+| Mega Games, Super Thunder Blade, each path | `patrol` | 3170 | None | 0 of 80 | 4800, 4800 |
+| Sega Sports 1, Wimbledon | `racket` | 3270 | 3300 | 22 of 80 | 4686, 4686 |
+
+The [extra Start press](#checking-for-a-pause-with-one-start-press)
+at 2770 leaves the helicopter on the lift. All four `patrol` series
+match byte for byte and stop changing after 2820 despite continuing
+sound activity. Without that press, the helicopter takes off. At 3600
+the crashes occur on opposite sides of the road. At 3900 the helicopter
+is on opposite sides under the takeoff prompt. Each direction gives
+identical pictures across the two files. Longer flight remains open.
+
+In Wimbledon, P2 joins with Start at 1130. P1 moves to opposite
+sidelines at 3300. Both runs show a game won by the server at 3900
+and continue into the next game. Other selections on both compilations
+and the accuracy of the sound still need verification.
+
+Adding the three responding paths brings the [rolling comparison](#selected-results-after-detune)
+to 1575 differing paths (1535 distinct payloads), 106 matches (102
+payloads), six early stops and 16 inputs outside the candidate set.
+These totals include menus and demos. A response in one game on a
+compilation does not establish playability of the entire cartridge.
+
 ## Remaining groups
 
 Ship (World) (Proto) selects VRAM write at `$A800` then executes
