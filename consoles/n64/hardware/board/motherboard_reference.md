@@ -4,6 +4,22 @@
 
 **The current console is designed around a custom 218 × 145 mm simulation board.** Its `NUS-CPU-04` name does not establish a donor pattern. Do not mount a donor PCB on its posts or transfer those posts onto a drilled reference board.
 
+## Simulation packages
+
+[Package drawings](layout/packages.omg) supply a body and a pin-ordered exit from the package wall. [Placement and nets](nus_fabrica_pcb.omg) produce the actual pad rectangles. The [assembly](../enclosure/console/motherboard.omg) bends one constant-thickness strip per exit and checks the contact against those rectangles. An unregistered pin, duplicated terminal or failed seat invalidates the scene. The 3D face texture excludes the copper already drawn as physical lands. The CAM files retain it.
+
+| Sites | Modeled terminals per package |
+| --- | --- |
+| U1 CPU and U2 RCP | 6 and 16 |
+| U3 and U4 memory | 6 each |
+| U5 interface, U6 video and U7 audio | 10, 6 and 4 |
+| U8 clock and U9 amplifier | 5 and 4 |
+| U10 through U12 | 3 each |
+
+These are proposed reduced packages. No stocked part, CPU transplant or replacement assembly is qualified by these terminal counts. In particular, the three-tab regulator drawings cannot select a TO-220 device. Preserve that distinction in exported inventories.
+
+Measure from the substrate. The epoxy starts at 0.15 mm and retains the existing top height so the thermal interfaces keep their design seats. A 0.12 mm strip, 0.40 mm wide, leaves at 0.75 mm and bends around 0.12 mm inside radii. Its contact runs from 0.86 to 1.55 mm beyond the body, on 0.035 mm of copper. The [package tests](layout/packages_test.omg) require 0.26 mm heel, 0.25 mm toe and at least 0.20 mm side margin on all 72 contacts. Moving any land out by 0.261 mm must break that fit. These are CAD margins before tolerances and solder. Run `MotherboardPackageTests::run` through the [hardware build](../build.omg). The workbench view check also measures component separation from the substrate.
+
 ## What the available data establishes
 
 [OpeN64](https://github.com/cy-888/OpeN64/tree/4c40512f563ce95b60cce6f2ad0be6859ca31008) is a complete two-layer reproduction intended for transfer of components from a revision 03 board. Its author reports support only for that revision. The CPU, RCP, two RDRAMs, PIF, cartridge, expansion, Joybus, power and video footprints are present. The [comparison photo](https://github.com/cy-888/OpeN64/blob/4c40512f563ce95b60cce6f2ad0be6859ca31008/images/FullyAssembledComparison.jpg) shows populated boards.
